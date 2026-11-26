@@ -6945,6 +6945,7 @@ name = "verve-gpui"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "embed-resource",
  "global-hotkey",
  "gpui",
  "gpui_platform",
