@@ -47,6 +47,31 @@ pub enum DialogSpec {
     },
 }
 
+impl DialogSpec {
+    /// What a person who changes nothing and presses Enter answers: the headless shell's answer
+    /// when a test gave none, and a real shell's under `VERVE_NO_SYSTEM_DIALOGS`.
+    pub fn default_answer(&self) -> DialogResult {
+        match self {
+            Self::Open { .. } => DialogResult::Open {
+                canceled: true,
+                file_paths: Vec::new(),
+            },
+            Self::Save { .. } => DialogResult::Save {
+                canceled: true,
+                file_path: None,
+            },
+            Self::MessageBox {
+                default_id,
+                checkbox_checked,
+                ..
+            } => DialogResult::MessageBox {
+                response: usize::try_from(*default_id).unwrap_or(0),
+                checkbox_checked: *checkbox_checked,
+            },
+        }
+    }
+}
+
 /// `showOpenDialog`'s `properties`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpenProps {
