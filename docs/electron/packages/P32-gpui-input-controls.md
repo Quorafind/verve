@@ -228,6 +228,21 @@ pub enum ControlKind {
   - 双击选词后继续拖动按词延伸（`Draft::extend_by_words`），按下时页面自己的选区折成字段前的光标。
 - **`ToRendererInput::Choose { select: NodeId, index: usize }`**，追加在枚举末尾（P02 汇总表那一行早已写了它，这次才有变体）。渲染器收到后调
   `Document::choose_option`（`index` 按 `SelectOption` 的顺序、不含隐藏选项；选项禁用、序号越界或本来就是选中的则什么都不发，否则 `input` + `change`）；节点已不在文档里则丢掉。
+- **`type=file`**（第二部分 b；观察：Electron 39.8.10，隐藏窗口，CDP `Page.setInterceptFileChooserDialog` 加 `DOM.setFileInputFiles`，探针 `p32e/file`）：
+  - 文档决定何时问：没被 `preventDefault` 的点击、焦点在上面时的 Space（`keyup`）和 Enter，都会在 `click` 之后问文件选择器；点击可以是人点的，也可以是脚本在人的瞬时激活
+    （按下、松开或键入之后 5 秒内）里调的 `click()` 或派发的 `click` 事件（观察：`p32f/act`，按钮的 `onclick` 里 `input.click()` 和 `setTimeout(…, 0)` 里的都开选择器，
+    `setTimeout(…, 6000)` 里的和没有激活时从页面脚本调的不开；`showPicker()` 要激活，没有时抛 `NotAllowedError`）。
+    `multiple` 是多选。问法是 verve-dom 的 `Request::ChooseFiles { node, multiple, accept }`（追加在 `Request` 末尾，`accept` 是属性原文）。
+  - 主进程把它变成 P14 的打开对话框（`DialogSpec::Open`，父窗口是页面所在窗口，`multiple` 对应 `multiSelections`；`accept` 按扩展名映射成过滤器，GPUI 的对话框带不了过滤器，所以真实 Shell 里被丢掉，测试模式照常记在 `dialogs()` 里）；
+    答复回给页面的是 **`ToRendererInput::Files { node, paths: Vec<PathBuf> }`**（追加在枚举末尾；空表示取消）。测试模式沿用 P14 的 `queue_dialog_answer`/`hold_dialogs`，没有第二套。
+    答复只属于发问时的那一份文档：对话框开着时页面导航或重载了（节点号在新文档里重新数，同一个号可能是另一个输入框），答复就丢掉，新页面什么也听不到（Chromium 同样在文档没了时丢掉选择器的结果；
+    来自 Chromium 的源码，没有在隐藏窗口里观察）。
+  - 渲染器收到后调 `Document::choose_files(node, paths)`：选了与现有不同的文件则换掉 `files`，依次发 `input`（冒泡、composed）和 `change`（冒泡、不 composed）；
+    选了与现有相同的文件，或取消，则只发 `cancel`（冒泡、不 composed，不可取消；冒泡是这个事件自己带的，不是全局默认，`<dialog>` 的 `cancel` 不冒泡），`files` 不变
+    （观察：再选同一文件只有 `cancel`；`DOM.setFileInputFiles` 传空表什么都不发。**没有观察到**真实对话框的取消：隐藏窗口里不能关掉原生对话框而不动用户的桌面，取消按 Chromium 的 `cancel` 处理，是推断）。
+  - `input.files` 是 `FileList`（数组加 `item`），其中的 `File` 是 P21 的带主机路径的 `File`，`webUtils.getPathForFile` 能还原；同一份未变时 `files === files`。
+    `value` 是 `C:\fakepath\<第一个文件名>`，只能赋 `''`（清空文件），别的值抛 `InvalidStateError`。非 file 的 `<input>` 上 `files` 是 `null`。
+    `input.files = list` 把列表里带主机路径的 `File`（拖放的 `dataTransfer.files`）换成它的文件，不发事件；`form.reset()` 清空所有 file 输入的文件。
 - **`<select>` 弹层的打开与关闭**（第二部分；观察：Electron 39.8.10 隐藏窗口，`p32c-review/sel3-out.json`、`sel4-out.json`，每个用例一个新窗口）：
   - 何时打开由文档决定，在默认动作里：没被 `preventDefault` 的 `mousedown`（按钮 0）、没有 Alt 和 Ctrl 的 F4、Alt+Up、Alt+Down、`keypress` 之后的 Space（前 1 秒内没打字时）和 Enter。
     页面照常听到触发键的 `keydown`；被取消的 `mousedown`/`keydown` 不开，Ctrl+F4 不开。
