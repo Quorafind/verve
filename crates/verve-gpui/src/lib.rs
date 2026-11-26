@@ -19,6 +19,7 @@ mod dialog;
 mod dom_element;
 mod dom_view;
 mod drop;
+mod echo;
 mod font_name;
 mod frame_stats;
 mod ime;

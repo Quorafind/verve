@@ -171,8 +171,8 @@ impl Reporter {
     }
 
     /// Tells the page under the window something.
-    pub fn input(&self, input: ToRendererInput) {
-        self.hub.input(self.contents, input);
+    pub fn input(&self, input: ToRendererInput) -> u64 {
+        self.hub.input(self.contents, input)
     }
 
     /// Whether `FirstPaint` was sent.

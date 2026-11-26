@@ -4,6 +4,7 @@
 //! are not; [`Reporter`] tells the main process what became of it. A window is made hidden and
 //! shown by [`open`] once it has its frame, place and limits, so it never appears in any other.
 
+use crate::GpuiMeasurer;
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
@@ -208,10 +209,14 @@ impl Window {
         let (native, painted) = (Rc::clone(&self.native), Rc::clone(&self.reporter));
         let told = Rc::clone(&self.reporter);
         let route = KeyRoute::new(Arc::clone(hub), self.contents);
+        let jobs = route.jobs();
+        let told_jobs = Rc::clone(&jobs);
         let (seen, contents) = (Arc::clone(hub), self.contents);
         // An error is a window that is gone before it was set up, and it needs nothing then.
         let _ = self.handle.update(cx, move |view, window, cx| {
-            view.on_input(Rc::new(move |input| told.input(input)));
+            let measurer = GpuiMeasurer::new(Arc::clone(cx.text_system()));
+            view.set_echo(Arc::new(measurer), jobs);
+            view.on_input(Rc::new(move |input| told_jobs.set(told.input(input))));
             view.on_keys(Rc::new(move |down, key| route.send(down, key)));
             view.on_report(Rc::new(move |event| {
                 seen.from_shell(FromShell::Page { contents, event });
@@ -418,11 +423,11 @@ impl Window {
     pub fn show_page(
         &self,
         snapshot: verve_dom::Snapshot,
-        caret: Option<verve_dom::Rect>,
+        (caret, applied): (Option<verve_dom::Rect>, u64),
         cx: &mut AsyncApp,
     ) {
         let _ = self.handle.update(cx, |view, window, cx| {
-            if view.set_page(snapshot, caret) {
+            if view.set_page(snapshot, (caret, applied)) {
                 window.invalidate_character_coordinates();
                 cx.notify();
             }
