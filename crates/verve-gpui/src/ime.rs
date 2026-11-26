@@ -55,9 +55,10 @@ impl ImeBridge {
         }
     }
 
-    fn tell(&self, input: ToRendererInput) {
-        if let Some(tell) = &self.state.borrow().tell {
-            tell(input);
+    /// Tells the page, and draws the window again if that changed what is typed over it.
+    fn tell(&self, input: ToRendererInput, window: &mut Window) {
+        if self.state.borrow().tell(input) {
+            window.refresh();
         }
     }
 
@@ -109,21 +110,20 @@ impl EntityInputHandler for ImeBridge {
         draft.marked().map(|range| draft.range_to_utf16(range))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, _: &mut Context<Self>) {
         let Some(composing) = self.take_composing() else {
             return;
         };
         // What is composed stays as it was last spelled.
-        self.tell(ToRendererInput::Composition(CompositionEvent::Commit(
-            composing.spelled,
-        )));
+        let commit = CompositionEvent::Commit(composing.spelled);
+        self.tell(ToRendererInput::Composition(commit), window);
     }
 
     fn replace_text_in_range(
         &mut self,
         _: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) {
         let composing = self.take_composing();
@@ -139,7 +139,7 @@ impl EntityInputHandler for ImeBridge {
         } else {
             ToRendererInput::Text(text.to_owned())
         };
-        self.tell(input);
+        self.tell(input, window);
     }
 
     fn replace_and_mark_text_in_range(
@@ -147,14 +147,17 @@ impl EntityInputHandler for ImeBridge {
         _: Option<Range<usize>>,
         new_text: &str,
         new_selected_range: Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) {
         if new_text.is_empty() {
             // The composition was cleared: abandoned if one was going, nothing otherwise (the
             // platform also clears after a commit).
             if self.take_composing().is_some() {
-                self.tell(ToRendererInput::Composition(CompositionEvent::Cancel));
+                self.tell(
+                    ToRendererInput::Composition(CompositionEvent::Cancel),
+                    window,
+                );
             }
             return;
         }
@@ -164,10 +167,11 @@ impl EntityInputHandler for ImeBridge {
             field,
             spelled: new_text.to_owned(),
         });
-        self.tell(ToRendererInput::Composition(CompositionEvent::Update {
+        let update = CompositionEvent::Update {
             text: new_text.to_owned(),
             selection: new_selected_range,
-        }));
+        };
+        self.tell(ToRendererInput::Composition(update), window);
     }
 
     fn bounds_for_range(

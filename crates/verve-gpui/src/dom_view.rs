@@ -7,7 +7,7 @@
 //! frames of the list are moved by it), and is told to the renderer as
 //! [`ToRendererInput::Wheel`]; the renderer's own offsets arrive with its next list and win.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,12 +17,13 @@ use gpui::{
     KeyUpEvent, ModifiersChangedEvent, ParentElement, Render, Rgba, Styled, Window, div, rgb,
 };
 use verve_dom::{NodeId, Rect, Snapshot};
-use verve_electron::msg::ToRendererInput;
-use verve_layout::{Cursor, DisplayList, ImageTable};
+use verve_electron::msg::{PointerKind, ToRendererInput};
+use verve_layout::{Cursor, DisplayList, ImageTable, TextMeasurer};
 
 use crate::app_region::{self, AppRegion};
 use crate::dom_element::DomElement;
 use crate::drop;
+use crate::echo::Echo;
 use crate::frame_stats::FrameStats;
 use crate::ime::{self, ImeBridge};
 use crate::input::{self, Input};
@@ -38,6 +39,9 @@ type Drawn = Rc<dyn Fn(&Window)>;
 /// What a window tells the page under it: the wheel, for now.
 pub(crate) type Tell = Rc<dyn Fn(ToRendererInput)>;
 
+/// A plan with the list and the stamps (predicted offsets, echo) it was made for.
+type Planned = (Arc<DisplayList>, (u64, u64), Rc<Plan>);
+
 /// What the view and its element share.
 #[derive(Default)]
 pub(crate) struct DomState {
@@ -48,7 +52,7 @@ pub(crate) struct DomState {
     generation: u64,
     /// What the list comes to under the predicted offsets, for the list and the generation it was
     /// made for.
-    plan: Option<(Arc<DisplayList>, u64, Rc<Plan>)>,
+    plan: Option<Planned>,
     pub pictures: Pictures,
     /// What the page has decoded.
     pub images: Arc<ImageTable>,
@@ -84,6 +88,16 @@ pub(crate) struct DomState {
     /// The document the page shows, by the number the hub gives it: the node numbers of a pop-up's
     /// select mean nothing in another one.
     pub document: u64,
+    /// What was typed since the page last answered, shown over its field ([`crate::echo`]).
+    pub echo: RefCell<Echo>,
+    /// How far the page had run when it published `snapshot`.
+    pub applied: u64,
+    /// The number of the job the last input sent became, set by whatever sent it.
+    pub last_job: Rc<Cell<u64>>,
+    /// Moves when the echo does, so that a plan made without it is made again.
+    echo_stamp: Cell<u64>,
+    /// Shapes the text the echo draws.
+    pub measurer: Option<Arc<dyn TextMeasurer>>,
 }
 
 impl DomState {
@@ -111,16 +125,61 @@ impl DomState {
     /// offsets are the same, since the frame is built from it twice (hitboxes, shapes).
     pub(crate) fn plan(&mut self) -> Option<Rc<Plan>> {
         let list = self.list.clone()?;
-        if let Some((seen, generation, plan)) = &self.plan
+        let stamp = (self.generation, self.echo_stamp.get());
+        if let Some((seen, was, plan)) = &self.plan
             && Arc::ptr_eq(seen, &list)
-            && *generation == self.generation
+            && *was == stamp
         {
             return Some(Rc::clone(plan));
         }
         let predicted = &self.predicted;
-        let made = Rc::new(plan::plan(&list, &|node| predicted.get(&node).copied()));
-        self.plan = Some((list, self.generation, Rc::clone(&made)));
+        let echoed = self.echoed(&list);
+        let drawn = echoed.as_ref().unwrap_or(&list);
+        let made = Rc::new(plan::plan(drawn, &|node| predicted.get(&node).copied()));
+        self.plan = Some((list, stamp, Rc::clone(&made)));
         Some(made)
+    }
+
+    /// `list` with what was typed since the page last answered laid over its field, if any was.
+    fn echoed(&self, list: &DisplayList) -> Option<DisplayList> {
+        let echo = self.echo.borrow();
+        if !echo.active() {
+            return None;
+        }
+        echo.over(list, self.snapshot.as_ref()?, self.measurer.as_deref()?)
+    }
+
+    /// An input was sent: the echo hears of it, with the job it became. Answers whether what is
+    /// shown over the page changed, which means that the window is to be drawn again.
+    pub(crate) fn sent(&self, input: &ToRendererInput) -> bool {
+        let job = self.last_job.get();
+        let view = (self.snapshot.as_ref(), self.applied);
+        let changed = self.echo.borrow_mut().note(input, job, view);
+        if changed {
+            self.echo_stamp.set(self.echo_stamp.get() + 1);
+        }
+        changed
+    }
+
+    /// Tells the page `input`, and the echo. Answers whether the echo changed.
+    pub(crate) fn tell(&self, input: ToRendererInput) -> bool {
+        let Some(tell) = &self.tell else {
+            return false;
+        };
+        let echoes = match &input {
+            ToRendererInput::Key { .. }
+            | ToRendererInput::Text(_)
+            | ToRendererInput::Composition(_) => true,
+            ToRendererInput::Pointer { kind, pointer, .. } => match kind {
+                PointerKind::Down | PointerKind::Up => true,
+                PointerKind::Move => pointer.buttons != 0,
+                _ => false,
+            },
+            _ => false,
+        };
+        let kept = echoes.then(|| input.clone());
+        tell(input);
+        kept.is_some_and(|kept| self.sent(&kept))
     }
 }
 
@@ -187,8 +246,24 @@ impl DomView {
 
     /// Keeps the page as its renderer published it, and where the caret is. Answers whether the
     /// field with the keyboard or the caret moved, which the platform's text input must hear of.
-    pub(crate) fn set_page(&mut self, snapshot: Snapshot, caret: Option<Rect>) -> bool {
+    pub(crate) fn set_page(
+        &mut self,
+        snapshot: Snapshot,
+        (caret, applied): (Option<Rect>, u64),
+    ) -> bool {
         let mut state = self.state.borrow_mut();
+        // Job numbers count from 1 in each isolate: a lower `applied` is a new one, whose page
+        // knows nothing of what was typed for the old.
+        let restarted = applied < state.applied;
+        state.applied = applied;
+        let settled = if restarted {
+            state.echo.replace(Echo::default()).active()
+        } else {
+            state.echo.borrow_mut().settle(applied)
+        };
+        if settled {
+            state.echo_stamp.set(state.echo_stamp.get() + 1);
+        }
         let before = state.snapshot.as_ref().map(ime::editable_focus);
         let after = ime::editable_focus(&snapshot);
         if state
@@ -210,7 +285,15 @@ impl DomView {
         // The select of an open pop-up may have lost the focus, or be gone.
         let popup = state.popup.is_some();
         popup::sync(&mut state);
-        moved || popup || before != Some(after)
+        moved || popup || settled || state.echo.borrow().active() || before != Some(after)
+    }
+
+    /// Gives the view what shapes the text the echo draws, and the cell in which whatever sends
+    /// an input leaves the number of the job it became.
+    pub(crate) fn set_echo(&mut self, measurer: Arc<dyn TextMeasurer>, jobs: Rc<Cell<u64>>) {
+        let mut state = self.state.borrow_mut();
+        state.measurer = Some(measurer);
+        state.last_job = jobs;
     }
 
     /// The page shows the document `generation`: a pop-up that belongs to an earlier one goes.
@@ -218,7 +301,15 @@ impl DomView {
     pub(crate) fn note_document(&mut self, generation: u64) -> bool {
         let mut state = self.state.borrow_mut();
         let changed = std::mem::replace(&mut state.document, generation) != generation;
-        changed && state.popup.take().is_some()
+        if !changed {
+            return false;
+        }
+        // What was typed for the old document is shown over nothing of the new one's.
+        let echoed = state.echo.replace(Echo::default()).active();
+        if echoed {
+            state.echo_stamp.set(state.echo_stamp.get() + 1);
+        }
+        state.popup.take().is_some() || echoed
     }
 
     /// Opens the pop-up of the drop-down `select`, which the page asked for. Answers whether it
@@ -417,6 +508,20 @@ mod tests {
         assert_eq!(view.show(list(1)), Shown::Unchanged);
         assert_eq!(view.show(list(2)), Shown::New);
         assert_eq!(view.list().map(|list| list.revision), Some(2));
+    }
+
+    #[test]
+    fn a_new_document_clears_what_was_typed_for_the_old_one_and_says_so() {
+        let mut view = DomView::new(None);
+        view.note_document(1);
+        *view.state.borrow().echo.borrow_mut() = Echo::seeded(3, 5);
+        let stamp = view.state.borrow().echo_stamp.get();
+        // The same document again keeps it; another one drops it and the window is drawn again.
+        assert!(!view.note_document(1));
+        assert!(view.state.borrow().echo.borrow().active());
+        assert!(view.note_document(2));
+        assert!(!view.state.borrow().echo.borrow().active());
+        assert!(view.state.borrow().echo_stamp.get() > stamp);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! display list, the cursor and link reported to the main process, and the order a key takes
 //! ([`KeyRoute`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -264,10 +264,8 @@ pub(crate) fn hit(state: &mut DomState, x: f32, y: f32) -> Option<(NodeId, verve
         .map(|hitbox| (hitbox.node, hitbox.cursor))
 }
 
-fn tell(state: &DomState, input: ToRendererInput) {
-    if let Some(tell) = &state.tell {
-        tell(input);
-    }
+fn tell(state: &DomState, input: ToRendererInput) -> bool {
+    state.tell(input)
 }
 
 /// Reports the cursor and the link under the pointer when they are not the ones last reported.
@@ -341,7 +339,9 @@ pub(crate) fn mouse_down(
     let target = hit(&mut state, x, y).map(|(node, _)| node);
     state.input.buttons |= button_mask(event.button);
     let buttons = state.input.buttons;
-    tell(&state, press(event, origin, target, buttons));
+    if tell(&state, press(event, origin, target, buttons)) {
+        window.refresh();
+    }
 }
 
 /// A button came up over the page, or outside the window it was pressed in. A file dragged in
@@ -430,8 +430,8 @@ pub(crate) fn mouse_exit(state: &Rc<RefCell<DomState>>, _: &MouseExitEvent) {
     report_hover(&mut state, None);
 }
 
-/// A key went down or came up. Answers whether an open pop-up took it, which means that the
-/// window is to be drawn again.
+/// A key went down or came up. Answers whether the window is to be drawn again: an open pop-up
+/// took the key, or the key changed what is typed over a page that has not caught up.
 pub(crate) fn key(
     state: &Rc<RefCell<DomState>>,
     stroke: &Keystroke,
@@ -454,7 +454,12 @@ pub(crate) fn key(
         state.input.keys.clone()
     };
     if let Some(route) = route {
+        let sent = ToRendererInput::Key {
+            down,
+            key: heard.key.clone(),
+        };
         route(down, heard.key);
+        return state.borrow().sent(&sent);
     }
     false
 }
@@ -480,24 +485,37 @@ pub(crate) fn modifiers_changed(state: &Rc<RefCell<DomState>>, event: &Modifiers
 pub(crate) struct KeyRoute {
     hub: Arc<Hub>,
     contents: ContentsId,
+    /// The number of the job the last key became: `0` for a key the main process was asked about.
+    jobs: Rc<Cell<u64>>,
 }
 
 impl KeyRoute {
     pub fn new(hub: Arc<Hub>, contents: ContentsId) -> Self {
-        Self { hub, contents }
+        Self {
+            hub,
+            contents,
+            jobs: Rc::new(Cell::new(0)),
+        }
+    }
+
+    /// Where the job number of what is sent is left.
+    pub fn jobs(&self) -> Rc<Cell<u64>> {
+        Rc::clone(&self.jobs)
     }
 
     /// Sends a key where it goes.
     pub fn send(&self, down: bool, key: Key) {
         let contents = self.contents;
         if self.hub.intercepts_keys(contents) {
+            self.jobs.set(0);
             self.hub.from_shell(FromShell::KeyForContents {
                 contents,
                 down,
                 key,
             });
         } else {
-            self.hub.input(contents, ToRendererInput::Key { down, key });
+            let job = self.hub.input(contents, ToRendererInput::Key { down, key });
+            self.jobs.set(job);
         }
     }
 }

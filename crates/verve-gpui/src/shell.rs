@@ -406,7 +406,7 @@ impl Shell {
             };
             window.note_document(generation, cx);
             if let Some(update) = &view.update {
-                window.show_page(update.snapshot.clone(), view.ime_rect, cx);
+                window.show_page(update.snapshot.clone(), (view.ime_rect, view.applied), cx);
             }
             // The pictures first: the list that names them is drawn with them.
             window.show_images(view.images, cx);
