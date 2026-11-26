@@ -132,11 +132,12 @@ version, LICENSE
 
 ### 6. Windows 资源（build.rs，需新增）
 
+> **清单不由本包嵌入，用 GPUI 的**：GPUI 自己的 build.rs 会给 Windows 上的每个可执行文件链接一份清单，再嵌一份会以 `duplicate resource: type MANIFEST` 链接失败（rust-lld 观测）。GPUI 的 `windows-manifest` feature 由 `gpui_platform` 在 Windows 上强制打开。官方 Electron 39.8.10 的清单是：dpiAware `true/pm`、`disableWindowFiltering`、asInvoker、Common-Controls 6、supportedOS（Vista 到 Win10）、maxversiontested 10.0.18362.0，**没有** `longPathAware`。GPUI 的清单（dpiAware `true/pm`、PerMonitorV2、asInvoker、Common-Controls 6、supportedOS Win10、SegmentHeap）覆盖这些，唯一的差别是没有 `disableWindowFiltering`（只影响 `EnumWindows` 能否看到沉浸式窗口），记在这里不做。Verve 的文件访问走 Rust std，std 自己会把长路径转成 `\?` 形式，所以不需要 `longPathAware`。下文清单一项以此为准，不要求 `longPathAware`。
+
 用 `winresource`（或 `embed-resource`，选体积更小、无运行时依赖的一个）在 build.rs 嵌入：
 `VERSIONINFO`（`FileVersion`/`ProductVersion` = `39.2.0.0`，`FileDescription` = `Electron`，`ProductName` = `Electron`，
 `CompanyName` = `Verve`，`OriginalFilename` = `electron.exe`，`InternalName` = `electron`，`LegalCopyright`）、
-默认图标（`assets/electron.ico`，需新增，用 Verve 自己的图标）、应用清单（DPI 感知 PerMonitorV2、
-`longPathAware`、Common Controls v6、`supportedOS` Win10）。子系统 `windows`（不弹控制台），但支持
+默认图标（`assets/electron.ico`，需新增，用 Verve 自己的图标）、应用清单（由 GPUI 的清单承担，见上方说明；DPI 感知 PerMonitorV2、Common Controls v6、`supportedOS` Win10）。子系统 `windows`（不弹控制台），但支持
 `ELECTRON_ENABLE_LOGGING`/`--enable-logging` 时 `AttachConsole(ATTACH_PARENT_PROCESS)` 把输出接回父终端（与官方行为一致）。
 
 ### 7. Electron fuses
@@ -148,11 +149,26 @@ version, LICENSE
 |---|---|
 | `RunAsNode` | 开：`ELECTRON_RUN_AS_NODE=1` 时等同 `verve run`（Node 模式）；关：忽略该变量 |
 | `EnableCookieEncryption` | P16 的 cookie 落盘时用 safeStorage 加密 |
-| `EnableNodeOptionsEnvironmentVariable` | 关时忽略 `NODE_OPTIONS` |
-| `EnableNodeCliInspectArguments` | 关时 `--inspect*` 直接报错退出；开时按 P43 接受并警告 |
-| `EnableEmbeddedAsarIntegrityValidation` | P10 比对头哈希，`verve-asar` 校验文件摘要 |
-| `OnlyLoadAppFromAsar` | 开时只从 `app.asar` 加载应用，不看 `resources/app/` |
+| `EnableNodeOptionsEnvironmentVariable` | 关时从环境里删掉 `NODE_OPTIONS` 和 `NODE_EXTRA_CA_CERTS`（39.8.10 观测：`process.env` 里也没有了，`--require` 不执行）；Verve 本来就不读这两个变量，开时不变 |
+| `EnableNodeCliInspectArguments` | 关时 `--inspect*` **静默忽略**（39.8.10 观测：不报错、不监听、开关仍在 `process.argv`），Verve 连 P43 的“不支持”警告也不打；开时按 P43 接受并警告 |
+| `EnableEmbeddedAsarIntegrityValidation` | 开时：`verve-asar` 校验文件摘要，P10 比对头哈希与 exe 里的完整性记录（见下）；关时**两者都不做**（Electron 39.8.10 如此；P10 原先对打包形态总是校验文件摘要，改为受此 fuse 控制，`--verve-skip-asar-integrity` 仍可关掉） |
+| `OnlyLoadAppFromAsar` | 开时只从 `app.asar` 加载应用，不看 `resources/app/`，也不加载 `default_app.asar` 和命令行给的路径：没有 `app.asar` 时进程以非零码退出，什么也不显示（39.8.10 观测，`electron.exe` 与带路径参数两种都是） |
 | `LoadBrowserProcessSpecificV8Snapshot`、`GrantFileProtocolExtraPrivileges` | 前者无意义，读取后忽略；后者交给 P16 的 `file://` 权限 |
+
+**线格式（`@electron/fuses` 2.1.3 的 `dist/index.js`、`config.js`、`constants.js`，并在官方 `electron.exe` 39.8.10 里核对）**：哨兵
+`dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX`（32 字节）之后是版本字节（**二进制 `1`**，不是字符 `'1'`）、长度字节、然后每个 fuse 一字节
+（`'0'`=48、`'1'`=49、`'r'`=114）。工具最多接受二份哨兵（通用 macOS 二进制的两个切片），所以 exe 里只能有这一份。39.8.10 的长度是
+**8**（下标 0–7，依次为上表的顺序：`RunAsNode`、`EnableCookieEncryption`、`EnableNodeOptionsEnvironmentVariable`、
+`EnableNodeCliInspectArguments`、`EnableEmbeddedAsarIntegrityValidation`、`OnlyLoadAppFromAsar`、`LoadBrowserProcessSpecificV8Snapshot`、
+`GrantFileProtocolExtraPrivileges`），默认 `10110001`；`WasmTrapHandlers`（下标 8）在 39 里不存在，`@electron/fuses` 对它设值会报“wire 不够长”。
+只有 `'1'` 算开；`'r'`、`'0'` 都算关。
+
+**完整性记录（`EnableEmbeddedAsarIntegrityValidation` 开时，39.8.10 在 Windows 上观测）**：exe 的资源 `INTEGRITY`/`ELECTRONASAR`
+（electron-builder 26 的 `addWinAsarIntegrity` 用 `resedit` 写入）是一个 JSON 数组 `[{"file":"resources\\app.asar","alg":"SHA256","value":"<头 JSON 的 SHA-256>"}]`，
+`file` 是相对 exe 目录的 Windows 路径。没有这个资源：`FATAL archive_win.cc:53 FindResource failed`；有资源但没有该归档的条目：
+`FATAL archive_win.cc:141 Failed to find file integrity info for resources\app.asar`；摘要不符：`FATAL asar_util.cc:143 Integrity check failed for
+asar archive (<记录里的> vs <实际的>)`；三种都是进程以 `0xFFFF7003` 退出。Verve 打同样的信息，退出码保持 P10 的 1。macOS 把同样的
+记录放在 `Info.plist` 的 `ElectronAsarIntegrity` 字典里；Electron 的文档说这个 fuse 只支持 macOS 和 Windows（Linux 上未实测），Verve 在 Linux 上不检查。
 
 必须防止 LTO 把这段数据优化掉（`#[used]` + `#[unsafe(link_section)]`，并用测试在 release 二进制里搜索哨兵）。
 
