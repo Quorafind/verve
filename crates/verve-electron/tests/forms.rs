@@ -5,7 +5,7 @@ mod support;
 
 use support::{App, TIMEOUT};
 use verve_dom::{Key, Modifiers, Pointer};
-use verve_electron::msg::{PointerKind, ToRendererInput};
+use verve_electron::msg::{DialogResult, DialogSpec, PointerKind, ToRendererInput};
 
 /// A checkbox at the top left (13 by 13), a select and a text field under it.
 const PAGE: &str = r#"<style>html,body{margin:0}input,select{display:block;margin:0}</style>
@@ -14,10 +14,12 @@ const PAGE: &str = r#"<style>html,body{margin:0}input,select{display:block;margi
 two
 
 four</textarea><span id="w" style="font:13.3333px Arial;white-space:pre">abc</span>
-<input id="r" type="range" min="0" max="1" step="0.1" style="display:block;width:200px">"#;
+<input id="r" type="range" min="0" max="1" step="0.1" style="display:block;width:200px">
+<input id="fi" type="file" style="display:block"><input id="fm" type="file" multiple accept=".png,image/*" style="display:block">
+<input id="fp" type="file" style="display:block;padding:5px"><button id="bt" onclick="document.getElementById('fi').click()">go</button>"#;
 
 const LISTEN: &str = r#"globalThis.heard = [];
-for (const kind of ['click', 'input', 'change']) {
+for (const kind of ['click', 'input', 'change', 'cancel']) {
   document.addEventListener(kind, (e) => heard.push(kind + '#' + e.target.id));
 }
 0"#;
@@ -31,7 +33,9 @@ fn launch() -> Page {
     let page = serde_json::to_string(PAGE).expect("the page is text");
     let main = format!(
         "const {{ BrowserWindow }} = require('electron');
-         const win = new BrowserWindow({{ title: 'forms', width: 400, height: 300, show: false }});
+         const win = new BrowserWindow({{ title: 'forms', width: 400, height: 1000, show: false }});
+         globalThis.win = win;
+         win.webContents.on('did-finish-load', () => {{ globalThis.loads = (globalThis.loads || 0) + 1; }});
          win.loadURL('data:text/html,' + encodeURIComponent({page}));"
     );
     let app = App::launch_script(&main, &[]);
@@ -43,6 +47,8 @@ fn launch() -> Page {
         ) == "13"
     };
     assert!(app.run_until(ready, TIMEOUT), "the page was laid out");
+    let loaded = |app: &App| app.eval_main("globalThis.loads || 0") == "1";
+    assert!(app.run_until(loaded, TIMEOUT), "the page finished loading");
     app.eval_renderer(contents, LISTEN);
     Page { app, contents }
 }
@@ -149,6 +155,17 @@ impl Page {
             left + border + padding + each * chars as f32 + 0.1,
             top + border + padding + line * (row as f32 + 0.5),
         )
+    }
+
+    /// What `js` answered, a string as it is: the renderer answers JSON, which quotes it.
+    fn text(&self, js: &str) -> String {
+        serde_json::from_str(&self.eval(js)).expect("a string")
+    }
+
+    /// Waits until `js` answers the string `want`.
+    fn says(&self, js: &str, want: &str) {
+        let quoted = serde_json::to_string(want).expect("text");
+        self.until(js, &quoted);
     }
 
     /// Waits until `js` answers `want`.
@@ -602,4 +619,152 @@ fn a_range_follows_the_pointer_in_steps_and_says_change_when_it_is_let_go() {
         "heard.join(' ')",
         "\"input#r change#r input#r change#r input#r change#r\"",
     );
+}
+
+/// The middle of the element with this `id`.
+fn middle(page: &Page, id: &str) -> (f32, f32) {
+    let [x, y, width, height] = page.rect(id);
+    (x + width / 2., y + height / 2.)
+}
+
+fn scratch_file(name: &str, text: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, text).expect("a scratch file");
+    path
+}
+
+#[test]
+fn a_file_dialog_that_is_cancelled_fires_cancel_and_nothing_else() {
+    let page = launch();
+    page.app.shell.queue_dialog_answer(DialogResult::Open {
+        canceled: true,
+        file_paths: Vec::new(),
+    });
+    page.click(middle(&page, "fi"));
+    page.says("heard.join()", "click#fi,cancel#fi");
+    assert_eq!(page.eval("document.getElementById('fi').files.length"), "0");
+    let asked = page.app.shell.dialogs();
+    let (
+        _,
+        DialogSpec::Open {
+            properties,
+            filters,
+            ..
+        },
+    ) = &asked[0]
+    else {
+        panic!("{asked:?}");
+    };
+    assert!(!properties.multi_selections && filters.is_empty());
+}
+
+#[test]
+fn a_chosen_file_is_set_and_input_then_change_fire_and_choosing_it_again_cancels() {
+    let page = launch();
+    let path = scratch_file("verve-p32-forms-a.txt", "hello");
+    let answer = DialogResult::Open {
+        canceled: false,
+        file_paths: vec![path.clone()],
+    };
+    page.app.shell.queue_dialog_answer(answer.clone());
+    page.click(middle(&page, "fi"));
+    page.says("heard.join()", "click#fi,input#fi,change#fi");
+    let named = "(f => [f.files.length, f.files[0].name, f.files[0].size].join())(document.getElementById('fi'))";
+    assert_eq!(page.text(named), "1,verve-p32-forms-a.txt,5");
+    page.eval("heard.length = 0");
+    page.app.shell.queue_dialog_answer(answer);
+    page.click(middle(&page, "fi"));
+    page.says("heard.join()", "click#fi,cancel#fi");
+    std::fs::remove_file(path).ok();
+}
+
+#[test]
+fn a_multiple_file_input_takes_every_file_and_its_accept_becomes_a_filter() {
+    let page = launch();
+    let (a, b) = (
+        scratch_file("verve-p32-forms-b.png", "1"),
+        scratch_file("verve-p32-forms-c.png", "22"),
+    );
+    page.app.shell.queue_dialog_answer(DialogResult::Open {
+        canceled: false,
+        file_paths: vec![a.clone(), b.clone()],
+    });
+    page.click(middle(&page, "fm"));
+    page.says("heard.join()", "click#fm,input#fm,change#fm");
+    let names = "[...document.getElementById('fm').files].map(f => f.name).join()";
+    assert_eq!(
+        page.text(names),
+        "verve-p32-forms-b.png,verve-p32-forms-c.png"
+    );
+    let asked = page.app.shell.dialogs();
+    let (
+        _,
+        DialogSpec::Open {
+            properties,
+            filters,
+            ..
+        },
+    ) = &asked[0]
+    else {
+        panic!("{asked:?}");
+    };
+    assert!(properties.multi_selections);
+    assert_eq!(filters[0].extensions[0], "png");
+    assert!(filters[0].extensions.contains(&"jpg".to_owned()));
+    std::fs::remove_file(a).ok();
+    std::fs::remove_file(b).ok();
+}
+
+#[test]
+fn enter_and_space_on_a_focused_file_input_open_the_dialog() {
+    let page = launch();
+    page.eval("document.getElementById('fi').focus(); 0");
+    page.key("Enter", Modifiers::default());
+    page.says("heard.join()", "click#fi,cancel#fi");
+    page.eval("heard.length = 0");
+    page.key(" ", Modifiers::default());
+    page.says("heard.join()", "click#fi,cancel#fi");
+    assert_eq!(page.app.shell.dialogs().len(), 2);
+}
+
+#[test]
+fn a_scripts_click_opens_the_dialog_only_inside_a_persons_activation() {
+    let page = launch();
+    // From the page itself, with nobody having pressed anything: the click is heard, no dialog.
+    page.eval("document.getElementById('fi').click(); 0");
+    page.says("heard.join()", "click#fi");
+    assert!(page.app.shell.dialogs().is_empty());
+    // From a button's handler, inside the press that gave it activation (the upload pattern).
+    page.click(middle(&page, "bt"));
+    page.says("heard.join()", "click#fi,click#fi,click#bt,cancel#fi");
+    assert_eq!(page.app.shell.dialogs().len(), 1);
+}
+
+#[test]
+fn an_answer_to_a_dialog_is_not_given_to_the_page_that_came_after_it() {
+    let page = launch();
+    page.app.shell.hold_dialogs(true);
+    page.click(middle(&page, "fi"));
+    assert!(
+        page.app
+            .run_until(|app| !app.shell.dialogs().is_empty(), TIMEOUT)
+    );
+    let (call, _) = page.app.shell.dialogs()[0].clone();
+    // The page goes to a new document, which has a file input under the same number.
+    page.app.eval_main("win.reload(); 0");
+    assert!(
+        page.app
+            .run_until(|app| app.eval_main("globalThis.loads || 0") == "2", TIMEOUT)
+    );
+    page.eval(LISTEN);
+    let path = scratch_file("verve-p32-forms-e.txt", "x");
+    let answer = DialogResult::Open {
+        canceled: false,
+        file_paths: vec![path.clone()],
+    };
+    assert!(page.app.shell.answer_dialog(call, answer));
+    // The input that is asked behind it runs after the answer would have.
+    assert_eq!(page.eval("document.getElementById('fi').files.length"), "0");
+    assert_eq!(page.text("heard.join()"), "");
+    std::fs::remove_file(path).ok();
 }
