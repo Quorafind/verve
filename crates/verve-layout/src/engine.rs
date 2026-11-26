@@ -4,10 +4,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use verve_dom::{Align, Changes, NodeId, Rect, ScrollRequest, Snapshot};
+use verve_dom::{Align, Changes, NodeId, OffsetBox, Rect, ScrollRequest, Snapshot};
 
 use crate::display_list::DisplayList;
 use crate::fonts::FontRegistry;
+use crate::geometry::Geometry;
 use crate::inline::query::{self, Placement, View};
 use crate::layout::{Laid, settle};
 use crate::measure::TextMeasurer;
@@ -52,6 +53,9 @@ struct State {
     blocks: Vec<Placement>,
     /// The border box of an inline element on each line it has content on.
     spans: HashMap<NodeId, Vec<Rect>>,
+    /// The same in layout coordinates (neither scrolled nor moved by a `transform`), worked out
+    /// when `offset*` first asks for an inline element or what holds one.
+    lines: OnceLock<HashMap<NodeId, Vec<Rect>>>,
     /// The document order of the nodes, for the questions about ranges; worked out at the first.
     ranks: OnceLock<HashMap<NodeId, usize>>,
     /// The scroll offsets the snapshot had when this was last brought up to date.
@@ -113,7 +117,7 @@ impl LayoutEngine {
         let laid = settle(&mut tree);
         let scroll = snapshot.scroll_offsets.clone();
         let placed = place(&tree, &laid, &scroll);
-        let blocks = placements(&tree, &laid, &placed);
+        let blocks = placements(&tree, &laid, |index| placed.rect[index]);
         let ranks = OnceLock::new();
         let selection = self.selection_boxes(snapshot, &blocks, &ranks);
         let text = Text {
@@ -128,6 +132,7 @@ impl LayoutEngine {
             key,
             snapshot: snapshot.clone(),
             rects: rects_of(&tree, &laid, &placed, &spans, &drawings),
+            lines: OnceLock::new(),
             drawings,
             blocks,
             spans,
@@ -149,7 +154,7 @@ impl LayoutEngine {
             return false;
         };
         let placed = place(&state.tree, &state.laid, &state.scroll);
-        let blocks = placements(&state.tree, &state.laid, &placed);
+        let blocks = placements(&state.tree, &state.laid, |index| placed.rect[index]);
         let selection = self.selection_boxes(&state.snapshot, &blocks, &state.ranks);
         let text = Text {
             measurer: &*self.measurer,
@@ -223,6 +228,32 @@ impl LayoutEngine {
         self.state
             .iter()
             .flat_map(|state| state.rects.iter().map(|(node, rect)| (*node, *rect)))
+    }
+
+    /// The `client*` box of an element: its padding box (the scrollbars overlay, so they take
+    /// nothing off) relative to its border box. `None` for one with no box and an inline one.
+    pub fn client_box(&self, node: NodeId) -> Option<Rect> {
+        self.geometry(|geometry| geometry.client(node))
+    }
+
+    /// An element's place for `offset*`: its `offsetParent` and its border box relative to that
+    /// parent's padding edge, in layout coordinates (see [`OffsetBox`]). `None` for an element that
+    /// is not rendered.
+    pub fn offset_box(&self, node: NodeId) -> Option<OffsetBox> {
+        self.geometry(|geometry| geometry.offset(node))
+    }
+
+    fn geometry<T>(&self, ask: impl FnOnce(&Geometry) -> Option<T>) -> Option<T> {
+        let state = self.state.as_ref()?;
+        let fill = || layout_lines(&state.tree, &state.laid);
+        ask(&Geometry {
+            snapshot: &state.snapshot,
+            tree: &state.tree,
+            laid: &state.laid,
+            sticky: &state.placed.sticky,
+            lines: &state.lines,
+            fill: &fill,
+        })
     }
 
     /// One element's border box.
@@ -565,13 +596,13 @@ fn rects_of(
     rects
 }
 
-/// The lines of every block of inline content, placed in the window.
-fn placements(tree: &BoxTree, laid: &Laid, placed: &Placed) -> Vec<Placement> {
+/// The lines of every block of inline content, in the places `rect_of` says its box is.
+fn placements(tree: &BoxTree, laid: &Laid, rect_of: impl Fn(usize) -> Rect) -> Vec<Placement> {
     tree.holders
         .iter()
         .filter_map(|&index| {
             let layout = tree.inline[index].clone()?;
-            let rect = placed.rect[index];
+            let rect = rect_of(index);
             let [top, _, _, left] = laid.border[index];
             let [pad_top, _, _, pad_left] = laid.padding[index];
             Some(Placement {
@@ -582,6 +613,15 @@ fn placements(tree: &BoxTree, laid: &Laid, placed: &Placed) -> Vec<Placement> {
             })
         })
         .collect()
+}
+
+/// The border box of an inline element on each of its lines in layout coordinates.
+fn layout_lines(tree: &BoxTree, laid: &Laid) -> HashMap<NodeId, Vec<Rect>> {
+    let blocks = placements(tree, laid, |index| {
+        let [x, y] = laid.origin[index];
+        Rect::new(x, y, laid.size[index][0], laid.size[index][1])
+    });
+    query::span_rects(&blocks)
 }
 
 /// The scroll offset that lines a box of `length` at `start` (from the start of the scrollport,

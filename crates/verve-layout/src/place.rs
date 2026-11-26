@@ -31,6 +31,9 @@ pub(crate) struct Placed {
     pub offset: Vec<[f32; 2]>,
     /// The size of the scrolled content of each box.
     pub content: Vec<[f32; 2]>,
+    /// How far each sticky box is pushed from where its place in the flow puts it (`[0, 0]` for
+    /// the others).
+    pub sticky: Vec<[f32; 2]>,
 }
 
 impl Placed {
@@ -68,6 +71,7 @@ pub(crate) fn place(tree: &BoxTree, laid: &Laid, wanted: &HashMap<NodeId, [f32; 
         frame,
         offset,
         content,
+        sticky: Vec::with_capacity(count),
     };
     let mut inside: Vec<[f32; 2]> = Vec::with_capacity(count);
     let mut screen: Vec<[f32; 2]> = Vec::with_capacity(count);
@@ -95,10 +99,12 @@ pub(crate) fn place(tree: &BoxTree, laid: &Laid, wanted: &HashMap<NodeId, [f32; 
         };
         let mut at = natural;
         let size = laid.size[index];
+        let mut shift = [0.; 2];
         if node.props.position == Position::Sticky {
-            let shift = sticky_shift(tree, laid, &placed, &screen, index, natural);
+            shift = sticky_shift(tree, laid, &placed, &screen, index, natural);
             at = [at[0] + shift[0], at[1] + shift[1]];
         }
+        placed.sticky.push(shift);
         if let Some(translation) = &node.props.translation {
             let moved = translation.resolve(size[0], size[1]);
             at = [at[0] + moved[0], at[1] + moved[1]];
