@@ -47,6 +47,7 @@
 | 批次 2 续三（P12、P20、P34 合并后，2026-11-06） | P13、P14、P21（三者都只往 `msg.rs` 的枚举末尾追加变体、往 `api/mod.rs` 的 `require('electron')` 加模块，冲突时后合并者 rebase。P13 与 P21 都碰 `renderer_guest.rs` 与 `webPreferences`：P13 把解析搬进 `api/web_preferences.rs`，P21 只读已有的 `preload`/`sandbox`/`contextIsolation`，缺的字段加在原处。P13 分两段派：先 `BrowserWindow`（步骤 1–5），再 `webContents`（步骤 6–9）。P21 补 P03 没做的 `create_world`/`enter_world`（单独的 `feat(kernel)` 提交）；它属 M2 的渲染器部分，按续二的安排先于 R1 开。P13 合并后插入收拢 P10/P12/P13 API 样板的小重构；R1 在 M1 其余包之后） |
 | **R2** | M2 重构关卡 |
 | 4 | P31、P32、P33、P35、P15、P16 |
+| 4 续（P32 第二部分前半合并后，2026-11-27） | P32 第二部分后半、P36（两者都可能碰 `page_layout.rs` 与 `tests/forms.rs`：按函数分开，冲突时后合并者 rebase）；P33 在 P32 合并后（P33 与 P32 的回显都改 `dom_element.rs` 与 `renderer_guest.rs`）；P40 提前与它们并行（只依赖 P10，改新目录 `crates/verve-electron-npm/`、`verve-gpui` 的 build.rs 与启动器读 fuse 的一处、发行工作流，与 M3 不重叠；用户 2026-11-27 同意它从 npm registry 下载、从 GitHub 克隆公开仓库，不发布任何东西）；P41 在 P33 之后 |
 | **R3** | M3 重构关卡 |
 | 5 | P40、P42、P41（持续）|
 | **RP** | 性能复盘：P41 跑起 L2 应用且 P64–P66 合并后（见 README「性能线」） |
