@@ -548,7 +548,7 @@ pub fn fire_with(
     // crosses shadow boundaries.
     let composed = !matches!(
         kind,
-        "load" | "change" | "scroll" | "scrollend" | "select" | "toggle" | "invalid"
+        "load" | "change" | "scroll" | "scrollend" | "select" | "toggle" | "invalid" | "cancel"
     );
     dict.set(js_string!("composed"), composed, false, context)?;
     if class != "Event" && class != "CustomEvent" {
@@ -793,6 +793,7 @@ pub fn click(
                     "radio" => Some("radio"),
                     "submit" | "image" => Some("submit"),
                     "reset" => Some("reset"),
+                    "file" => Some("file"),
                     _ => None,
                 },
                 Some("button") => match dom
@@ -881,6 +882,11 @@ pub fn click(
             if let Some(form) = form {
                 submit(context, form, Some(activator))?;
             }
+        }
+        // The chooser opens for a person's click and for a script's inside a person's activation,
+        // not for one from a timer without it (Electron 39.8.10, `p32f/act`).
+        Some("file") if trusted || crate::state::shared(context).borrow().has_activation() => {
+            crate::file_input::ask(context, activator);
         }
         Some("reset") => {
             if let Some(form) = form_of(context, activator) {

@@ -36,6 +36,8 @@ mod editing;
 pub mod field;
 mod field_click;
 mod field_undo;
+mod file_input;
+pub use file_input::FileRequest;
 pub mod html;
 mod ime;
 mod inner_text;
@@ -155,6 +157,8 @@ pub enum Request {
     /// An `<img src>` needs its bytes: the embedder fetches them and calls
     /// [`Document::set_image_bytes`] — or [`Document::fail_image`] when there are none.
     Image(String),
+    /// A person pressed a file input: answer with [`Document::choose_files`] or [`Document::cancel_files`].
+    ChooseFiles(FileRequest),
 }
 
 /// Gives the runtime a document: `window` (the global object, made a `Window`), `document`,
@@ -1044,19 +1048,6 @@ impl Document {
         allowed
     }
 
-    fn is_button_like(&self, id: NodeId) -> bool {
-        let state = self.state.borrow();
-        let dom = &state.dom;
-        match dom.get(id).and_then(|n| n.tag()) {
-            Some("button" | "summary") => true,
-            Some("input") => matches!(
-                bind::element::input_type(dom, id).as_str(),
-                "checkbox" | "radio" | "button" | "submit" | "reset" | "image"
-            ),
-            _ => false,
-        }
-    }
-
     fn is_text_field(&self, id: NodeId) -> bool {
         let state = self.state.borrow();
         let dom = &state.dom;
@@ -1136,8 +1127,10 @@ impl Document {
                         .get(target)
                         .is_some_and(|n| n.tag() == Some("a") && n.attr("href").is_some()) =>
             {
-                let checkbox =
-                    self.state.borrow().dom.get(target).and_then(|n| n.tag()) == Some("input");
+                // A checkbox's Enter is not a click, and a file input's is (Electron 39.8.10).
+                let checkbox = self.state.borrow().dom.get(target).and_then(|n| n.tag())
+                    == Some("input")
+                    && !file_input::is_file_input(runtime.context(), target);
                 if !checkbox {
                     let context = runtime.context();
                     let _ = bind::events::click(context, target, &[], true);

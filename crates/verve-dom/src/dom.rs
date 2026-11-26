@@ -9,7 +9,7 @@
 //!
 //! Lifted from su-editor's Obsidian host, where the same arena holds every plugin's DOM.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::field::Draft;
@@ -320,6 +320,8 @@ pub struct Dom {
     sibling_hint: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// 宿主建议的节点上限；创建前可通过 [`Dom::is_full`] 检查。
     pub max_nodes: usize,
+    /// The files each `type=file` input holds (P32).
+    pub(crate) files: HashMap<NodeId, Vec<std::path::PathBuf>>,
 }
 
 /// What changed since the arena was last asked.
@@ -373,6 +375,7 @@ impl Dom {
             styles_revision: 0,
             sibling_hint: Default::default(),
             max_nodes: DEFAULT_MAX_NODES,
+            files: HashMap::new(),
         };
         let document = dom.create_document();
         dom.slots[split(document).0].connected = true;
