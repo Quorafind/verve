@@ -831,3 +831,22 @@ fn an_authors_padding_adds_to_the_file_inputs_own_size() {
     });
     assert_eq!(inset, Some([5.; 4]));
 }
+
+#[test]
+fn an_input_answers_the_number_of_its_job_which_grows_with_each_one() {
+    let page = launch();
+    let first = page
+        .app
+        .hub
+        .input(page.contents, ToRendererInput::Text("a".into()));
+    let second = page
+        .app
+        .hub
+        .input(page.contents, ToRendererInput::Text("b".into()));
+    assert!(first > 0 && second > first, "{first} then {second}");
+    let nobody = page
+        .app
+        .hub
+        .input(page.contents + 1000, ToRendererInput::Text("c".into()));
+    assert_eq!(nobody, 0, "a page that is not there takes no job");
+}

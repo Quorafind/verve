@@ -295,8 +295,9 @@ impl Hub {
     }
 
     /// What a person did to the window, to the page under it: the hot path, and the only
-    /// messages that never touch the main process.
-    pub fn input(&self, contents: ContentsId, msg: ToRendererInput) {
+    /// messages that never touch the main process. Answers the number of the job the page will
+    /// run for it, which a view's `applied` reaches when it has (`0` when no page can).
+    pub fn input(&self, contents: ContentsId, msg: ToRendererInput) -> u64 {
         // The shell says what the system's theme is; the page is told what `themeSource` makes
         // of it.
         let msg = match msg {
@@ -345,22 +346,24 @@ impl Hub {
             if let Some(slot) = slot {
                 lock(&slot.input).pop_front();
             }
-        });
+        })
     }
 
     /// Runs `job` on page `contents`'s thread, in turn. It never waits for the page: a caller
-    /// that needs an answer has the job send it back, from a thread that may wait.
+    /// that needs an answer has the job send it back, from a thread that may wait. Answers the
+    /// job's number, `0` when the page has no isolate to run it.
     pub fn on_renderer(
         &self,
         contents: ContentsId,
         job: impl FnOnce(&mut RendererGuest) + Send + 'static,
-    ) {
+    ) -> u64 {
         let slot = self.slot(contents);
         if let Some(slot) = slot
             && let Some(isolate) = lock(&slot.isolate).as_ref()
         {
-            isolate.send(move |guest, _| job(guest));
+            return isolate.send(move |guest, _| job(guest));
         }
+        0
     }
 
     /// Whether page `contents` has an isolate to answer: one that was never made, has been
