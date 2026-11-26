@@ -1398,6 +1398,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     let array_prototype = context.intrinsics().constructors().array().prototype();
     for (name, methods) in [
         ("NodeList", LIST_METHODS),
+        ("FileList", LIST_METHODS),
         ("HTMLCollection", COLLECTION_METHODS),
     ] {
         let (_, prototype) = webidl_class(

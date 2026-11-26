@@ -177,6 +177,8 @@ pub struct State {
     pub laid: Option<(u64, (f32, f32))>,
     pub scroll_offsets: HashMap<NodeId, [f32; 2]>,
     pub requests: Vec<Request>,
+    /// The `FileList` each file input last answered `files` with, until its files change.
+    pub file_lists: HashMap<NodeId, JsObject>,
     /// What editing keeps between calls: the undo histories and the composition.
     pub editing: crate::editing::EditState,
     /// The selection's revision the page was last told of, and whether telling it is queued.
@@ -290,6 +292,7 @@ impl State {
             laid: None,
             scroll_offsets: HashMap::new(),
             requests: Vec::new(),
+            file_lists: HashMap::new(),
             editing: Default::default(),
             selection_seen: 0,
             selection_queued: false,
@@ -646,6 +649,8 @@ impl State {
             self.scroll_offsets.remove(id);
             self.custom.forget(*id);
             self.field_history.remove(id);
+            self.file_lists.remove(id);
+            self.dom.files.remove(id);
         }
         crate::canvas::forget(self, gone);
         self.load.forget(gone);
