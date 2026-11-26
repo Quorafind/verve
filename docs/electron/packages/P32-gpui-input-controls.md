@@ -190,7 +190,7 @@ pub enum ControlKind {
       Select { options: Arc<[SelectOption]>, multiple: bool, list: Option<f32> /* 列表框：行距；下拉框为 None */ },
       Range { min: f64, max: f64, value: f64 },
       Progress { value: Option<f64> }, Meter { value: f64, min: f64, max: f64, low: f64, high: f64, optimum: f64 },
-      Color { value: Rgba }, Date { kind: DateKind }, File { multiple: bool },
+      Color { value: Rgba }, Date { kind: DateKind }, File { multiple: bool, button: f32, inset: [f32; 4] },
   }
   pub struct SelectOption { pub value: String, pub label: String, pub selected: bool, pub disabled: bool, pub group: Option<String> }
   ```
@@ -243,6 +243,11 @@ pub enum ControlKind {
   - `input.files` 是 `FileList`（数组加 `item`），其中的 `File` 是 P21 的带主机路径的 `File`，`webUtils.getPathForFile` 能还原；同一份未变时 `files === files`。
     `value` 是 `C:\fakepath\<第一个文件名>`，只能赋 `''`（清空文件），别的值抛 `InvalidStateError`。非 file 的 `<input>` 上 `files` 是 `null`。
     `input.files = list` 把列表里带主机路径的 `File`（拖放的 `dataTransfer.files`）换成它的文件，不发事件；`form.reset()` 清空所有 file 输入的文件。
+- **`type=file` 的里面**（观察：Electron 39.8.10，探针 `p32e/inner`，用 CDP `DOM.getDocument` 的 `pierce` 量影子树里的盒子）：盒子 253 × 21（13.3333px），按钮 `Choose File`（`multiple` 时是 `Choose Files`）
+  宽 = 文字宽 + 16（87.14 和 93.8，文字左右各 8），和盒子同高；其后 4px 是文字 `No file chosen`，选了一个文件是文件名，几个是 `N files`（`2 files`），文字顶在盒子顶下 3px（行高 15）。
+  布局把按钮文字和标签当作盒子里的一段生成文字排版：UA 样式表里 `input[type=file]` 没有内边距（和 Chromium 的 `padding: initial` 一样，作者的内边距加在 253 × 21 之外，
+  `* { padding: 0 }` 不改变盒子），文字用 `text-indent: 8px` 和一行 `5 + 1.2 × 字号` 高的行高放（落在盒子顶下 3px），中间隔三个不换行空格，比 Chromium 的 12px 间隔窄约 1px，是近似；
+  **`ControlKind::File` 增加 `button: f32` 和 `inset: [f32; 4]`**：按钮的宽（文字宽 + 16），和盒子在按钮之外留的边（边框加内边距，上右下左）：按钮从内边距内侧的左上角画起，高是剩下的高，壳在文字之下画按钮的底和边。`type=date`/`time`/`datetime-local` 在右边有 17.33（`time` 是 20）见方的图标，`type=color` 的色块是盒子里 40 × 15（左 5、上 6），壳画图标（实测：`p32e/inner-out.json`）。
 - **`<select>` 弹层的打开与关闭**（第二部分；观察：Electron 39.8.10 隐藏窗口，`p32c-review/sel3-out.json`、`sel4-out.json`，每个用例一个新窗口）：
   - 何时打开由文档决定，在默认动作里：没被 `preventDefault` 的 `mousedown`（按钮 0）、没有 Alt 和 Ctrl 的 F4、Alt+Up、Alt+Down、`keypress` 之后的 Space（前 1 秒内没打字时）和 Enter。
     页面照常听到触发键的 `keydown`；被取消的 `mousedown`/`keydown` 不开，Ctrl+F4 不开。
