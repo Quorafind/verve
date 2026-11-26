@@ -20,7 +20,8 @@ impl Painter<'_> {
         {
             return;
         }
-        let Some(kind) = controls::kind_of(snapshot, node, None, [0.; 2]) else {
+        let lines = self.tree.inline[index].as_deref();
+        let Some(kind) = controls::kind_of(snapshot, node, lines, [0.; 2]) else {
             return;
         };
         self.items.push(PaintItem::Control {

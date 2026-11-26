@@ -768,3 +768,66 @@ fn an_answer_to_a_dialog_is_not_given_to_the_page_that_came_after_it() {
     assert_eq!(page.text("heard.join()"), "");
     std::fs::remove_file(path).ok();
 }
+
+/// The `button` width of the file input `id` in the display list the shell last drew.
+fn file_button(page: &Page, id: &str) -> Option<f32> {
+    let window = page.app.window("forms").expect("the window").id;
+    let node = page.node_of(id);
+    let (list, _) = page.app.shell.display_list(window)?;
+    list.items.iter().find_map(|item| match item {
+        verve_layout::PaintItem::Control {
+            node: n,
+            kind: verve_layout::ControlKind::File { button, .. },
+            ..
+        } if *n == node => Some(*button),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_file_input_is_drawn_with_a_button_that_holds_its_text_and_keeps_its_size() {
+    let page = launch();
+    assert_close(page.rect("fi")[2..].to_vec(), [253., 21.]);
+    let empty = file_button(&page, "fi").expect("the file input draws a button");
+    assert!(empty > 40. && empty < 130., "{empty}");
+    let more = file_button(&page, "fm").expect("the multiple one too");
+    assert!(
+        more > empty,
+        "Choose Files is wider than Choose File: {more} and {empty}"
+    );
+    let path = scratch_file("verve-p32-forms-d.txt", "x");
+    page.app.shell.queue_dialog_answer(DialogResult::Open {
+        canceled: false,
+        file_paths: vec![path.clone()],
+    });
+    page.click(middle(&page, "fi"));
+    page.until("document.getElementById('fi').files.length", "1");
+    assert_close(page.rect("fi")[2..].to_vec(), [253., 21.]);
+    std::fs::remove_file(path).ok();
+}
+
+/// `got` is within a 64th of a pixel of `want`: the layout rounds to that.
+fn assert_close(got: Vec<f32>, want: [f32; 2]) {
+    let near = got.len() == 2 && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1. / 64.);
+    assert!(near, "{got:?} is not {want:?}");
+}
+
+#[test]
+fn an_authors_padding_adds_to_the_file_inputs_own_size() {
+    let page = launch();
+    // Chromium's file input has no padding of its own: 5px on each side makes 263 by 31, and
+    // the button starts inside it.
+    assert_close(page.rect("fp")[2..].to_vec(), [263., 31.]);
+    let window = page.app.window("forms").expect("the window").id;
+    let node = page.node_of("fp");
+    let (list, _) = page.app.shell.display_list(window).expect("a list");
+    let inset = list.items.iter().find_map(|item| match item {
+        verve_layout::PaintItem::Control {
+            node: n,
+            kind: verve_layout::ControlKind::File { inset, .. },
+            ..
+        } if *n == node => Some(*inset),
+        _ => None,
+    });
+    assert_eq!(inset, Some([5.; 4]));
+}

@@ -33,6 +33,13 @@ pub struct FileRequest {
     pub accept: String,
 }
 
+impl Dom {
+    /// The files a `type=file` input holds, as chosen.
+    pub fn chosen_files(&self, id: NodeId) -> &[PathBuf] {
+        self.files.get(&id).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// A file input's `value`: the first file's name behind the fake folder a page is told; `None`
 /// for any other element.
 pub(crate) fn value(dom: &Dom, id: NodeId) -> Option<String> {
