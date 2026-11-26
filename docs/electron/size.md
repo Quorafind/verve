@@ -491,3 +491,14 @@ The cap (41,943,040) leaves 3,724,800 bytes.
 The cost is P32's own code, with no new crate: control sizes and baselines and the field's caret, selection and composition rects in
 verve-layout, the UA sheet's control rules and the per-field undo history in verve-dom, the drawing of controls and the caret in
 verve-gpui, and `Choose` in verve-electron.
+
+## P32: form controls (phase 2, part 2a)
+
+`electron/p32-controls` (part 2a) merged on `docs/electron-plan` after part 1: `cargo build --release -p verve-gpui --bin electron
+--features jit` is 38,299,648 bytes against 38,218,240 for part 1's size note, +81,408 bytes, measured at the branch tip (the merged
+tree is the same). P32 has now cost 235,008 bytes of its 400 KB, which leaves 174,592 bytes for part 2b (the pickers, the echo, list
+box clicks and the leftovers). The cap (41,943,040) leaves 3,643,392 bytes.
+
+The cost is P32's own code, with no new crate: caret placement, word and line selection, drags and the caret reveal in verve-dom and
+verve-layout, the drop-down's pop-up (`popup.rs`) and the system file drop (`drop.rs`) in verve-gpui, list box rows in verve-layout,
+and range drags in verve-dom.
