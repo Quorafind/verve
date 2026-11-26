@@ -1,0 +1,15 @@
+{
+  "name": "@verve/electron-__PLATFORM__-__ARCH__",
+  "version": "__VERSION__",
+  "description": "The __PLATFORM__ __ARCH__ binary of @verve/electron: Verve's dist/, laid out like an Electron 39.2.0 release",
+  "os": ["__OS__"],
+  "cpu": ["__CPU__"],
+  "files": [
+    "dist"
+  ],
+  "repository": "https://github.com/Quorafind/verve",
+  "license": "SEE LICENSE IN dist/LICENSE",
+  "publishConfig": {
+    "access": "public"
+  }
+}
