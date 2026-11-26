@@ -13,10 +13,13 @@ use std::ffi::OsString;
 use std::io::Write as _;
 use std::process::ExitCode;
 
+use verve_electron::fuses::Fuses;
 use verve_electron::launcher::{self, Env, Launch, USAGE};
 use verve_electron::log::attach_parent_console;
 
 fn main() -> ExitCode {
+    let fuses = Fuses::embedded();
+    launcher::forget_ignored_env(&fuses);
     let mut args = std::env::args_os();
     let argv0 = args.next().unwrap_or_else(|| OsString::from("electron"));
     let mut rest: Vec<OsString> = args.collect();
@@ -29,7 +32,11 @@ fn main() -> ExitCode {
         Ok(path) => path,
         Err(message) => return fail(&message),
     };
-    match launcher::parse(rest, &launcher::exe_path(), &Env::from_process()) {
+    match launcher::parse(
+        rest,
+        &launcher::exe_path(),
+        &Env::from_process_under(&fuses),
+    ) {
         Ok(Launch::Version) => print_line(&format!("v{}", verve_electron::ELECTRON_VERSION)),
         Ok(Launch::Abi) => print_line(verve_electron::MODULES_VERSION),
         Ok(Launch::Help) => print_line(USAGE),

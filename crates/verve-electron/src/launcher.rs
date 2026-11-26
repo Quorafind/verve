@@ -17,6 +17,7 @@ use serde_json::Value;
 use verve_asar::{AsarOptions, AsarOverlay};
 
 use crate::ElectronOptions;
+use crate::fuses::{Fuse, Fuses};
 use crate::hub::{Hub, Program};
 
 /// The environment a launch is decided in: `std::env::vars` for a real one, a list for a test.
@@ -27,6 +28,25 @@ impl Env {
     /// This process's environment.
     pub fn from_process() -> Self {
         Self(std::env::vars().collect())
+    }
+
+    /// This process's environment as the fuses of this executable leave it: no
+    /// `ELECTRON_RUN_AS_NODE` when `RunAsNode` is off, and no `NODE_OPTIONS` or
+    /// `NODE_EXTRA_CA_CERTS` when `EnableNodeOptionsEnvironmentVariable` is (Electron 39.8.10
+    /// ignores them then).
+    pub fn from_process_under(fuses: &Fuses) -> Self {
+        Self::from_process().under(fuses)
+    }
+
+    /// The same, as the fuses leave it.
+    pub fn under(mut self, fuses: &Fuses) -> Self {
+        if !fuses.is_enabled(Fuse::RunAsNode) {
+            self.0.remove("ELECTRON_RUN_AS_NODE");
+        }
+        for name in fuses.ignored_env() {
+            self.0.remove(*name);
+        }
+        self
     }
 
     /// The same, with `key` set to `value`.
@@ -376,6 +396,18 @@ impl Manifest {
     }
 }
 
+/// Takes the variables the fuses say are ignored out of this process's environment, as Electron
+/// 39.8.10 does, so that `process.env` does not show them.
+///
+/// Call it first thing in `main`, before any thread exists: changing the environment is not safe
+/// beside a thread that reads it.
+pub fn forget_ignored_env(fuses: &Fuses) {
+    for name in fuses.ignored_env() {
+        // SAFETY: the caller is single-threaded, which is what makes removing a variable sound.
+        unsafe { std::env::remove_var(name) };
+    }
+}
+
 /// This executable run as Node (`ELECTRON_RUN_AS_NODE`): `args` are Node's, `argv0` the name
 /// the executable was started as.
 pub fn run_as_node(argv0: OsString, args: Vec<OsString>) -> ExitCode {
@@ -387,15 +419,27 @@ pub fn run_as_node(argv0: OsString, args: Vec<OsString>) -> ExitCode {
 ///
 /// # Errors
 ///
-/// A page of the default app that is not a URL or a file.
-pub fn boot(mut start: Start) -> Result<(Arc<Hub>, Program), String> {
+/// A page of the default app that is not a URL or a file, and what the fuses of this executable
+/// refuse: an app that is not `resources/app.asar` under `OnlyLoadAppFromAsar`.
+pub fn boot(start: Start) -> Result<(Arc<Hub>, Program), String> {
+    boot_with(start, &Fuses::embedded())
+}
+
+/// [`boot`] under the given fuses.
+///
+/// # Errors
+///
+/// As [`boot`].
+pub fn boot_with(mut start: Start, fuses: &Fuses) -> Result<(Arc<Hub>, Program), String> {
+    only_asar(&start.target, fuses)?;
     let skip_integrity = start
         .switches
         .iter()
         .any(|(n, _)| n == "verve-skip-asar-integrity");
     let packed = matches!(start.target, Target::Packaged { .. });
+    let validate = packed && !skip_integrity;
     let overlay = Arc::new(AsarOverlay::new(AsarOptions {
-        validate_integrity: packed && !skip_integrity,
+        validate_integrity: validate,
         on_integrity_failure: Some(Arc::new(|failure| {
             eprintln!(
                 "FATAL: Integrity check failed for asar archive: {}",
@@ -414,7 +458,7 @@ pub fn boot(mut start: Start) -> Result<(Arc<Hub>, Program), String> {
         dark: false,
     });
     hub.set_overlay(overlay);
-    start_logging(&hub, &start.switches);
+    start_logging(&hub, &start.switches, fuses);
     if packed {
         crate::log::diag!(
             hub.log(),
@@ -456,13 +500,25 @@ const UNSUPPORTED_SWITCHES: [&str; 10] = [
     "vmodule",
 ];
 
+/// The switches `EnableNodeCliInspectArguments` governs: Electron 39.8.10 ignores them in silence
+/// when the fuse is off.
+const INSPECT_SWITCHES: [&str; 4] = [
+    "inspect",
+    "inspect-brk",
+    "inspect-port",
+    "inspect-publish-uid",
+];
+
 /// The lines to say at the start about switches Verve accepts and cannot honour: one for each
-/// name, in the order they were given.
-pub fn unsupported_switch_warnings(switches: &[Switch]) -> Vec<String> {
+/// name, in the order they were given. The inspector's are not told when the fuse that turns them
+/// off is off, because then they are not to be honoured by any build.
+pub fn unsupported_switch_warnings(switches: &[Switch], fuses: &Fuses) -> Vec<String> {
+    let inspect_off = !fuses.is_enabled(Fuse::EnableNodeCliInspectArguments);
     let mut told: Vec<&str> = Vec::new();
     for (name, _) in switches {
         let name = name.as_str();
-        if UNSUPPORTED_SWITCHES.contains(&name) && !told.contains(&name) {
+        let silent = inspect_off && INSPECT_SWITCHES.contains(&name);
+        if UNSUPPORTED_SWITCHES.contains(&name) && !silent && !told.contains(&name) {
             told.push(name);
         }
     }
@@ -478,17 +534,30 @@ pub fn unsupported_switch_warnings(switches: &[Switch]) -> Vec<String> {
 /// the terminal), gets a terminal to write to when anything will go there, and says the
 /// unsupported switches. Both write to standard error, where Electron's `=file` forms write to a
 /// file instead.
-fn start_logging(hub: &Hub, switches: &[Switch]) {
+fn start_logging(hub: &Hub, switches: &[Switch], fuses: &Fuses) {
     let log = hub.log();
     if switches.iter().any(|(name, _)| name == "enable-logging") {
         log.set_console(true);
     }
-    let warnings = unsupported_switch_warnings(switches);
+    let warnings = unsupported_switch_warnings(switches, fuses);
     if log.writes_anything() || !warnings.is_empty() {
         crate::log::attach_parent_console();
     }
     for line in warnings {
         log.terminal(&line);
+    }
+}
+
+/// `OnlyLoadAppFromAsar`: the app is `resources/app.asar`, and nothing else is run. Electron
+/// 39.8.10 exits with a failure and shows nothing when there is no such archive, a path on the
+/// command line included (the default app, which reads it, is not loaded).
+fn only_asar(target: &Target, fuses: &Fuses) -> Result<(), String> {
+    if !fuses.is_enabled(Fuse::OnlyLoadAppFromAsar) {
+        return Ok(());
+    }
+    match target {
+        Target::Packaged { app_path } if app_path.is_file() => Ok(()),
+        _ => Err("OnlyLoadAppFromAsar is on and there is no resources/app.asar to load".into()),
     }
 }
 
@@ -754,13 +823,92 @@ mod tests {
             switch("enable-logging", ""),
         ];
         assert_eq!(
-            unsupported_switch_warnings(&given),
+            unsupported_switch_warnings(&given, &Fuses::from_wire(b"")),
             [
                 "Verve: --inspect is not supported; see VERVE_ELECTRON_LOG and webContents.openDevTools()",
                 "Verve: --js-flags is not supported; see VERVE_ELECTRON_LOG and webContents.openDevTools()",
             ]
         );
-        assert!(unsupported_switch_warnings(&[switch("enable-logging", "")]).is_empty());
+        let logging = [switch("enable-logging", "")];
+        assert!(unsupported_switch_warnings(&logging, &Fuses::from_wire(b"")).is_empty());
+    }
+
+    /// Electron 39.8.10 with the fuse off: `--inspect=0` is ignored, with no error and no listener.
+    #[test]
+    fn the_inspector_switches_are_not_told_when_their_fuse_is_off() {
+        let switch = |name: &str| (name.to_owned(), String::new());
+        let given = [switch("inspect"), switch("inspect-brk"), switch("js-flags")];
+        let off = Fuses::from_wire(b"10100001");
+        assert_eq!(
+            unsupported_switch_warnings(&given, &off),
+            [
+                "Verve: --js-flags is not supported; see VERVE_ELECTRON_LOG and webContents.openDevTools()"
+            ]
+        );
+    }
+
+    /// Electron 39.8.10 with `RunAsNode` off: `ELECTRON_RUN_AS_NODE=1` starts the app as usual.
+    #[test]
+    fn run_as_node_is_ignored_when_its_fuse_is_off() {
+        let env = Env::default().with("ELECTRON_RUN_AS_NODE", "1");
+        let off = Fuses::from_wire(b"00110001");
+        let launch = parse(args(&["-v"]), Path::new("e.exe"), &env.clone().under(&off));
+        assert_eq!(launch, Ok(Launch::Version));
+        let on = Fuses::from_wire(b"10110001");
+        let launch = parse(args(&["-v"]), Path::new("e.exe"), &env.under(&on));
+        assert!(matches!(launch, Ok(Launch::RunAsNode { .. })));
+    }
+
+    /// Electron 39.8.10 with the fuse off: `NODE_OPTIONS` and `NODE_EXTRA_CA_CERTS` are gone from
+    /// `process.env`.
+    #[test]
+    fn node_options_leave_the_environment_when_their_fuse_is_off() {
+        let env = Env::default()
+            .with("NODE_OPTIONS", "--require x")
+            .with("NODE_EXTRA_CA_CERTS", "x.pem")
+            .with("PATH", "p");
+        let left = env.clone().under(&Fuses::from_wire(b"10010001"));
+        assert_eq!(left.get("NODE_OPTIONS"), None);
+        assert_eq!(left.get("NODE_EXTRA_CA_CERTS"), None);
+        assert_eq!(left.get("PATH"), Some("p"));
+        let kept = env.under(&Fuses::from_wire(b"10110001"));
+        assert_eq!(kept.get("NODE_OPTIONS"), Some("--require x"));
+    }
+
+    /// Electron 39.8.10 with `OnlyLoadAppFromAsar` on and no `app.asar`: it exits, with `electron.exe`
+    /// alone and with a path alike.
+    #[test]
+    fn only_load_app_from_asar_wants_an_archive_beside_the_executable() {
+        let dir = scratch("only-asar");
+        let on = Fuses::from_wire(b"10110101");
+        let off = Fuses::from_wire(b"10110001");
+        let asar = dir.join("app.asar");
+        std::fs::write(&asar, b"x").expect("an archive");
+        let packed = Target::Packaged { app_path: asar };
+        let folder = Target::Packaged {
+            app_path: dir.clone(),
+        };
+        assert!(only_asar(&packed, &on).is_ok());
+        assert!(only_asar(&folder, &on).is_err());
+        assert!(only_asar(&Target::DefaultApp, &on).is_err());
+        let app = Target::App {
+            app_path: dir.clone(),
+            entry: dir.join("main.js"),
+        };
+        assert!(only_asar(&app, &on).is_err());
+        assert!(only_asar(&folder, &off).is_ok());
+        assert!(only_asar(&Target::DefaultApp, &off).is_ok());
+    }
+
+    #[test]
+    fn booting_under_only_load_app_from_asar_refuses_an_app_that_is_a_folder() {
+        let dir = scratch("boot-only-asar");
+        let start = Start::development(dir);
+        let on = Fuses::from_wire(b"10110101");
+        let Err(error) = boot_with(start, &on) else {
+            panic!("a folder app was booted under OnlyLoadAppFromAsar");
+        };
+        assert!(error.contains("OnlyLoadAppFromAsar"), "{error}");
     }
 
     /// Electron 39.8.10: `electron -- --version` prints the version and `electron -- app.js` runs
