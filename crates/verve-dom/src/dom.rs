@@ -1397,6 +1397,10 @@ impl Dom {
         if node.tag() == Some("textarea") && !node.dirty_value {
             return self.text_content(id);
         }
+        // A range keeps what was set in its draft apart from the default in its attribute.
+        if node.tag() == Some("input") && crate::bind::element::input_type(self, id) == "range" {
+            return self.range_value(id);
+        }
         if let Some(draft) = &node.draft {
             return draft.text().to_owned();
         }
@@ -1504,6 +1508,11 @@ impl Dom {
                 .find(|o| self.get(*o).is_some_and(|n| n.attr("selected").is_some()))
                 .or_else(|| options.first().copied()),
         }
+    }
+
+    /// Whether `option` is chosen, as a `multiple` select or a drop-down holds it.
+    pub fn option_chosen(&self, option: NodeId) -> bool {
+        crate::bind::element::option_selected(self, option)
     }
 
     /// Chooses the `index`th option of a `<select>`.
