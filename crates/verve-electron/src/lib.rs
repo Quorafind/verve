@@ -14,6 +14,7 @@ pub mod accelerator;
 pub mod api;
 mod beat;
 mod files;
+pub mod fuses;
 pub mod headless;
 pub mod hub;
 pub mod ids;
