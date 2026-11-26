@@ -121,7 +121,7 @@ M2 渲染器    P20 页面加载管线 ─ P21 preload/contextBridge
              P22 CSS 补齐   P23 DOM 补齐   P24 编辑与输入法   P25 canvas/图片解码
                │
 M3 布局/GPUI P34 Shell 窗口 ─ P30 盒模型布局与绘制 ─ P31 行内排版与文本 ─ P32 输入与表单控件
-             P33 增量渲染与帧调度   P35 图片/SVG/canvas 表面
+             P33 增量渲染与帧调度   P35 图片/SVG/canvas 表面   P36 元素几何
                │
 M4 交付      P40 npm 包与发行布局   P41 兼容矩阵与真实应用   P42 性能与启动   P43 调试替代
 后续         P50 N-API 原生模块
@@ -167,6 +167,7 @@ M4 交付      P40 npm 包与发行布局   P41 兼容矩阵与真实应用   P4
 | [P33](packages/P33-gpui-incremental.md) | 增量渲染与帧调度 | P30 | | M |
 | [P34](packages/P34-gpui-shell.md) | Shell：窗口管理 | P02 | | M |
 | [P35](packages/P35-gpui-media.md) | 图片 / SVG / canvas 表面 | P30 P25 | ✓ | M |
+| [P36](packages/P36-element-geometry.md) | 元素几何：`client*`、`offset*`、`offsetParent` | P30 P31 | ✓ | S |
 | [P40](packages/P40-npm-dist.md) | npm 包与发行布局 | P10 | ✓ | M |
 | [P41](packages/P41-compat-matrix.md) | 兼容矩阵与真实应用 | M1–M3 | 持续 | 持续 |
 | [P42](packages/P42-perf-startup.md) | 性能与启动 | M1–M3 | | M |
