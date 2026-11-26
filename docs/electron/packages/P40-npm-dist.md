@@ -37,12 +37,35 @@
 | `package.json` | `"name": "@verve/electron"`，`"main": "index.js"`，`"types": "electron.d.ts"`，`"bin": { "electron": "cli.js" }`，`"scripts": { "postinstall": "node install.js" }`；`optionalDependencies` 列全部平台包（见 2），版本精确锁定；**不依赖** `@electron/get` / `extract-zip`。保留 `@types/node` 依赖（官方有）。 |
 | `index.js` | 读同目录 `path.txt`，返回 `path.join(__dirname, 'dist', <path.txt 内容>)`；若设了 `ELECTRON_OVERRIDE_DIST_PATH`，返回 `path.join(ELECTRON_OVERRIDE_DIST_PATH, <path.txt 内容 或 平台默认名>)`。`path.txt` 缺失时抛官方同样的错误文本：`Electron failed to install correctly, please delete node_modules/electron and try installing again`。 |
 | `cli.js` | `#!/usr/bin/env node`；`spawn(require('./'), process.argv.slice(2), { stdio: 'inherit', windowsHide: false })`；转发 `SIGINT`、`SIGTERM` 给子进程；子进程 `close` 时：`code === null` → 打印 `${electron} exited with signal ${signal}` 并 `process.exit(1)`，否则 `process.exit(code)`。与官方 cli.js 逐行对照。 |
-| `install.js` | 不下载。按 `process.platform`/`process.arch`（尊重 `npm_config_platform`、`npm_config_arch`，官方也认）找已安装的平台包 `@verve/electron-<platform>-<arch>`，把它的 `dist/` **硬链接或复制**到本包 `dist/`（esbuild 式：优先直接引用平台包路径，`path.txt` 写相对平台包的路径，可免复制——两种方案选一，写回本文），写 `path.txt`。`ELECTRON_SKIP_BINARY_DOWNLOAD=1` 时什么也不做（官方语义）。找不到平台包时报错并给出 `npm i --include=optional` 提示。 |
+| `install.js` | 不下载。按 `process.platform`/`process.arch`（尊重 `npm_config_platform`、`npm_config_arch`，官方也认）找已安装的平台包 `@verve/electron-<platform>-<arch>`，把它的 `dist/` **复制**到本包 `dist/`（不用 esbuild 式的 `path.txt` 指向平台包，理由见 1.1「选择」），写 `path.txt`。`ELECTRON_SKIP_BINARY_DOWNLOAD=1` 时什么也不做（官方语义）。找不到平台包时报错并给出 `npm i --include=optional` 提示。 |
 | `electron.d.ts` | **原样**取官方 `electron@39.2.0` 的类型定义（MIT），文件头加一行注释说明来源与版本。不手写类型。 |
 | `checksums.json` | 平台包内二进制的 SHA-256，install.js 校验。 |
 | `LICENSE` | Verve 许可 + 官方 electron.d.ts 的 MIT 声明。 |
 
 `path.txt` 内容与官方一致：Windows `electron.exe`；macOS `Electron.app/Contents/MacOS/Electron`；Linux `electron`。
+
+### 1.1 与官方 `electron@39.2.0` 的逐文件对照（2026-11-27，`npm pack electron@39.2.0` 解开实测；tarball integrity `sha512-iISf3nmZYOBb2WZXETNr46Ot7Ny5nq7aTAWxkPnpaFvdVnDTk9ixK4JgC9NNctKR+VS/pXP1Ryp86mudny3sDQ==`）
+
+官方包只有这 9 个文件（安装后多出 `path.txt` 与 `dist/`）。`crates/verve-electron-npm/electron/` 的对应关系：
+
+| 官方文件 | 官方行为（观测） | `@verve/electron` |
+|---|---|---|
+| `package.json` | `main`/`types`/`bin`/`postinstall: node install.js`；依赖 `@electron/get ^2`、`@types/node ^22.7.7`、`extract-zip ^2.0.1`；`engines.node >= 12.20.55`；无 `files`、无 `os`/`cpu` | 同样的字段；依赖只留 `@types/node`；加 `optionalDependencies`（六个平台包，精确版本）、`files`、`publishConfig.access`；发布时 `assemble-npm.mjs` 写入版本 |
+| `index.js` | 读 `path.txt`；`ELECTRON_OVERRIDE_DIST_PATH` 优先，`path.txt` 缺失时回退到**写死的 `'electron'`**（Windows 上是错的）；否则缺失时抛 `Electron failed to install correctly, please delete node_modules/electron and try installing again` | 同；回退名改为当前平台的默认可执行文件名（契约要求），错误文本逐字相同 |
+| `cli.js` | `spawn(require('./'), argv.slice(2), { stdio: 'inherit', windowsHide: false })`；`SIGINT`/`SIGTERM` 转给子进程；`close` 时 `code === null` → `console.error(electron, 'exited with signal', signal)` 且 `exit(1)`，否则 `exit(code)` | **字节相同**（`cmp` 验证） |
+| `install.js` | 用 `@electron/get` 下载 zip，`extract-zip` 解到 `dist/`，`electron.d.ts` 若在 zip 里则上移，写 `path.txt`；`ELECTRON_SKIP_BINARY_DOWNLOAD` 非空即退出；认 `npm_config_platform`/`npm_config_arch`；darwin x64 在 Rosetta 下改用 arm64；`isInstalled` 比 `dist/version`、`path.txt`、可执行文件是否存在 | 不下载：从已装的平台包复制 `dist/`（见下「选择」）；其余同；校验 `checksums.json` |
+| `electron.d.ts` | 1,064,394 字节；首行 `// Type definitions for Electron 39.2.0` | `assemble-npm.mjs` 从官方 tarball 取出（校验 integrity），前面加一行来源注释；不入库（1 MB 的生成文件） |
+| `checksums.json` | 键为官方 zip 文件名（`electron-v39.2.0-win32-x64.zip` 等，含 chromedriver/ffmpeg 等），值为 SHA-256 | 键为平台包名，值为 `{ "<path.txt 内容>": sha256 }`；由 `assemble-npm.mjs` 按平台包里的可执行文件算出 |
+| `abi_version` | `140`（无换行） | 同（等于 `process.versions.modules`，`verve::MODULES_VERSION`） |
+| `LICENSE` | MIT，Electron contributors / GitHub Inc. | Verve 许可（仓库目前没有许可文件，文件里留了待补的说明）+ 官方 MIT 全文 |
+| `README.md` | 官方说明 | 自己写的简短说明 |
+| `path.txt`（安装后） | `electron.exe` / `Electron.app/Contents/MacOS/Electron` / `electron`，无换行 | 同 |
+| `dist/`（安装后） | zip 解开的内容 | 平台包 `dist/` 的副本 |
+
+**选择：复制 `dist/`，不用 esbuild 式的 `path.txt` 指向平台包。** 原因：(1) 许多工具直接找 `node_modules/electron/dist`
+（electron-builder 的 `electronDist` 文档示例、electron-rebuild、VS Code 的 launch 配置、`@electron/fuses` 的 CLI 示例），
+指向别处会让它们找不到版本文件和 `locales/`；(2) `path.txt` 因此与官方逐字相同；(3) 有的工具会原地改 `dist/electron.exe`（翻 fuse、
+rcedit），复制保证不会改到平台包里的原件。代价是每个项目多 38 MB 磁盘（官方是 180 MB），`COPYFILE_FICLONE` 在支持写时复制的文件系统上免这份开销。
 
 ### 2. 平台包
 
