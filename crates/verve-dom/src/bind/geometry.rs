@@ -1,0 +1,113 @@
+//! `clientTop`, `clientLeft`, `clientWidth`, `clientHeight`, `offsetParent`, `offsetTop`,
+//! `offsetLeft`, `offsetWidth`, `offsetHeight`, `scrollWidth` and `scrollHeight`: read from what
+//! the page's layout answers for the element ([`crate::Document::set_geometry_provider`]),
+//! rounded as Electron 39.8.10 rounds them. Which ancestor is the `offsetParent` is the layout's to
+//! say; nothing here works it out.
+//!
+//! Without a provider (a drawer that lays the page out itself and calls
+//! [`crate::Document::set_layout`]) they answer from the painted box: `client*` and `offset*` are
+//! its border box (`clientTop` and `clientLeft` are 0) and the `offsetParent` of a connected
+//! element is the `<body>`.
+
+use boa_engine::{Context, JsResult, JsValue};
+
+use super::element::painted;
+use super::node::{read_dom, wrap_opt};
+use super::node_of;
+use crate::layout_provider::fresh;
+use crate::state::shared;
+use crate::{Geometry, NodeId, Rect};
+
+/// One of the four numbers of a box: where its left and top are, and how wide and high it is.
+#[derive(Clone, Copy)]
+pub(super) enum Part {
+    Left,
+    Top,
+    Width,
+    Height,
+}
+
+impl Part {
+    fn of(self, rect: Rect) -> f32 {
+        match self {
+            Part::Left => rect.x,
+            Part::Top => rect.y,
+            Part::Width => rect.width,
+            Part::Height => rect.height,
+        }
+    }
+
+    fn is_size(self) -> bool {
+        matches!(self, Part::Width | Part::Height)
+    }
+}
+
+/// A number of pixels as the whole number a script reads: the nearest, a half rounded up (so
+/// `-10.5` reads `-10`). Blink does not snap by position: a box 50.5 wide at 14.5 is 51 wide.
+fn whole(value: f32) -> JsValue {
+    f64::from((value + 0.5).floor()).into()
+}
+
+/// What the layout says of `id`, after it is brought up to date; `None` without a provider.
+fn asked(context: &Context, id: NodeId) -> Option<Geometry> {
+    let state = fresh(context);
+    let hook = state.borrow().geometry_hook.clone()?;
+    Some(hook(id))
+}
+
+/// `clientTop`, `clientLeft`, `clientWidth` or `clientHeight` of `this`.
+pub(super) fn client(this: &JsValue, context: &mut Context, part: Part) -> JsResult<JsValue> {
+    let id = node_of(this)?;
+    Ok(match asked(context, id) {
+        Some(found) => whole(found.client.map_or(0., |rect| part.of(rect))),
+        None if part.is_size() => whole(part.of(painted(context, id))),
+        None => 0.into(),
+    })
+}
+
+/// `offsetTop`, `offsetLeft`, `offsetWidth` or `offsetHeight` of `this`.
+pub(super) fn offset(this: &JsValue, context: &mut Context, part: Part) -> JsResult<JsValue> {
+    let id = node_of(this)?;
+    Ok(match asked(context, id) {
+        Some(found) => whole(found.offset.map_or(0., |place| part.of(place.rect))),
+        None => whole(part.of(painted(context, id))),
+    })
+}
+
+/// `offsetParent` of `this`.
+pub(super) fn offset_parent(this: &JsValue, context: &mut Context) -> JsResult<JsValue> {
+    let id = node_of(this)?;
+    let parent = match asked(context, id) {
+        Some(found) => found.offset.and_then(|place| place.parent),
+        None => read_dom(context, |dom| dom.is_connected(id).then_some(dom.body)),
+    };
+    Ok(wrap_opt(context, parent))
+}
+
+/// How big what is inside `this` is on `axis`: `scrollWidth` or `scrollHeight`. An element the
+/// layout gives no `client*` box (no box, or inline) holds nothing to scroll. Otherwise it is what
+/// the layout says of the extent, else what the drawer painted of its content, at least its own box.
+pub(super) fn scroll(this: &JsValue, context: &mut Context, axis: usize) -> JsResult<JsValue> {
+    let id = node_of(this)?;
+    if asked(context, id).is_some_and(|found| found.client.is_none()) {
+        return Ok(0.into());
+    }
+    let own = painted(context, id);
+    let state = shared(context);
+    let state = state.borrow();
+    if let Some(extent) = state.scroll_extents.get(&id) {
+        return Ok(f64::from(extent[axis].round()).into());
+    }
+    let edge = |r: &Rect| {
+        if axis == 0 {
+            r.x + r.width
+        } else {
+            r.y + r.height
+        }
+    };
+    let far = (state.rects.iter())
+        .filter(|(node, _)| **node != id && state.dom.contains(id, **node))
+        .fold(edge(&own), |far, (_, rect)| far.max(edge(rect)));
+    let size = far - if axis == 0 { own.x } else { own.y };
+    Ok(f64::from(size.max(0.).round()).into())
+}
