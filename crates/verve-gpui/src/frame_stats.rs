@@ -57,7 +57,7 @@ impl FrameStats {
 }
 
 /// The value `share` of the way up the sorted values, `0` for none.
-fn percentile(values: &mut [f32], share: f32) -> f32 {
+pub(crate) fn percentile(values: &mut [f32], share: f32) -> f32 {
     values.sort_by(f32::total_cmp);
     match values.len() {
         0 => 0.,

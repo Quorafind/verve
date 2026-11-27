@@ -10,7 +10,7 @@ use super::layer::LayerOrder;
 use super::media::Environment;
 use super::pseudo::PseudoElement;
 use super::scope::{Reach, ScopeIndex};
-use super::selector::Pseudo;
+use super::selector::{Combinator, Compound, Pseudo, Visit};
 use super::sheet::{Rule, Sheet};
 use crate::dom::{Dom, NodeId};
 
@@ -57,8 +57,61 @@ pub struct Styler {
     /// Whether any rule has a `:focus-within` selector: moving the focus then changes the
     /// style of the ancestors of the elements it leaves and reaches.
     focus_within: bool,
+    /// What the selectors of the rules reach beyond the element they are about.
+    features: Features,
     /// Every `@keyframes` the sheets declare, by name; a later one of the same name wins.
     keyframes: HashMap<String, Arc<Keyframes>>,
+}
+
+/// What the selectors of the rules in use read beside the element itself, which decides what
+/// else has to be worked out again when an element changes.
+///
+/// A changed element is worked out again with everything below it, so the combinators that read
+/// ancestors need no flag. What a change reaches beside that is listed here.
+#[derive(Clone, Debug, Default)]
+pub struct Features {
+    /// A selector reads the siblings of its subject, or how many there are (`+`, `~`, `:nth-*`,
+    /// `:first-child`): a change can reach the siblings of an element, and a child coming or
+    /// going those of the other children.
+    pub(super) sibling: bool,
+    /// A selector has `:has()`: a change can reach any ancestor, as the subject of the rule.
+    pub(super) has: bool,
+    /// A `:has()` starts with `+` or `~`: the subject can also be a sibling before the change,
+    /// or before one of its ancestors.
+    pub(super) has_before: bool,
+    /// A selector has `:empty`: a text changing from empty to not, or back, reaches its parent.
+    pub(super) empty: bool,
+    /// A selector has `:active`: the elements a button is held down inside are all reached.
+    pub(crate) active: bool,
+    /// What `:has()`, `:empty` and `:active` stand next to somewhere other than the subject
+    /// (`.callout:has(.x) > .title`): when an element like one of these is reached because its
+    /// answer may have moved, what the selector goes on to may have changed too, so it is worked
+    /// out again with everything below it and beside it. One the anchors do not describe is
+    /// worked out alone.
+    anchors: Vec<Compound>,
+}
+
+impl Features {
+    fn note(&mut self, visit: Visit<'_>, in_has: bool) {
+        match visit {
+            Visit::Combinator(Combinator::Next | Combinator::Subsequent) if !in_has => {
+                self.sibling = true;
+            }
+            Visit::Relative(Combinator::Next | Combinator::Subsequent) => self.has_before = true,
+            Visit::Pseudo(Pseudo::Has(_)) => self.has = true,
+            Visit::Pseudo(Pseudo::Nth { .. }) if !in_has => self.sibling = true,
+            Visit::Pseudo(Pseudo::Empty) => self.empty = true,
+            Visit::Pseudo(Pseudo::Active) => self.active = true,
+            Visit::Anchor(compound) => self.anchors.push(compound.anchor()),
+            _ => {}
+        }
+    }
+
+    /// Whether the style of what is beside and below `id` may follow a change of the answer
+    /// `id` gives to `:has()`, `:empty` or `:active`.
+    pub(super) fn is_anchor(&self, dom: &Dom, id: NodeId) -> bool {
+        self.anchors.iter().any(|anchor| anchor.is_on(dom, id))
+    }
 }
 
 impl Styler {
@@ -88,6 +141,11 @@ impl Styler {
             {
                 out.revert_layer |= rule.declarations.iter().any(says_revert_layer);
                 out.focus_within |= rule.selectors.says(&|p| matches!(p, Pseudo::FocusWithin));
+                for selector in &rule.selectors.0 {
+                    selector.visit(true, false, &mut |visit, in_has| {
+                        out.features.note(visit, in_has);
+                    });
+                }
                 out.add_rule(*origin, *tree, rule, order.place(ordinal, rule.layer));
             }
         }
@@ -120,6 +178,11 @@ impl Styler {
             own,
             rule: rule.clone(),
         });
+    }
+
+    /// What the selectors reach beside the element they are about.
+    pub(crate) fn features(&self) -> &Features {
+        &self.features
     }
 
     /// Whether any rule has a `:focus-within` selector.

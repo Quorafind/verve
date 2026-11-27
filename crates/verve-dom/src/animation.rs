@@ -21,13 +21,13 @@ use crate::state::{FrameClock, State, shared};
 use crate::{Document, Request};
 
 /// Starts and stops the transitions and animations a restyle of `restyled` asks for, given the
-/// styles `before`, and puts the values they give over the cascade's. Answers the nodes whose
+/// styles `before` (by node), and puts the values they give over the cascade's. Answers the nodes whose
 /// shown style that changed.
 pub(crate) fn restyle(
     state: &mut State,
     computed: &mut Computed,
     styler: &Styler,
-    before: &Computed,
+    before: &HashMap<NodeId, Option<Arc<Style>>>,
     restyled: &[NodeId],
 ) -> Vec<NodeId> {
     let was_empty = state.animations.is_empty();

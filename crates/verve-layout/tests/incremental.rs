@@ -1,0 +1,419 @@
+//! The incremental engine against the whole one: after each of many edits, the engine that was
+//! brought up to date with what changed has to be the engine that lays the document out from
+//! nothing, in its display list and in the geometry it answers. The edits are seeded, so a
+//! failure names the seed and the step that reproduce it.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use verve::Runtime;
+use verve_dom::{Changes, Document, NodeId, Options, Rect};
+use verve_layout::{HeadlessMeasurer, LayoutEngine, UpdateStats};
+
+mod common;
+use common::on_page;
+
+/// A page with a scroll container of rows, nested boxes, a flex row and rules that reach
+/// descendants, next siblings and the element itself.
+const PAGE: &str = r##"
+<style>
+  body { margin: 0; font: 14px sans-serif }
+  #scroller { height: 120px; width: 300px; overflow: auto }
+  .row { height: 30px; display: flex; gap: 4px }
+  .hot { background: #f80 }
+  .hot > span { color: #c00 }
+  .hot + div { margin-top: 4px }
+  .card { position: relative; padding: 4px; border: 1px solid #888; margin: 2px }
+  .wide { width: 200px }
+</style>
+<div id="app">
+  <a id="big" href="#x" style="display: block; height: 300px; padding-top: 250px; box-sizing: border-box; cursor: pointer"><div style="height: 20px; background: #ddd"></div></a>
+  <canvas id="cv" width="20" height="20"></canvas>
+  <div hidden id="sprite"><svg><symbol id="ic" viewBox="0 0 10 10"><path id="icp" d="M0 0h10v10z" fill="red"/></symbol></svg></div>
+  <svg width="20" height="20"><use href="#ic"/></svg>
+  <div id="scroller">
+    ROWS
+  </div>
+  <div class="card"><span class="leaf">a</span><div class="card"><span class="leaf">b</span></div></div>
+  <div class="card"><span class="leaf">c</span><span>d</span></div>
+  <div class="row"><div class="card">e</div><div class="card"><span class="leaf">f</span></div></div>
+  <div class="card" style="position: absolute; left: 20px; top: 300px">g</div>
+</div>
+"##;
+
+fn page() -> String {
+    let rows: String = (0..20)
+        .map(|n| {
+            format!(r#"<div class="row"><span class="leaf">row {n}</span><span>x</span></div>"#)
+        })
+        .collect();
+    PAGE.replace("ROWS", &rows)
+}
+
+/// A small seeded generator: xorshift64*.
+struct Seeded(u64);
+
+impl Seeded {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// One edit of the page, as a script: it picks the `n`th element of `#app` and changes it.
+fn edit(rng: &mut Seeded) -> String {
+    let n = rng.below(1000);
+    let v = rng.below(200);
+    let pick = format!(
+        "const E = [...document.querySelectorAll('#app div, #app span')]; const e = E[{n} % E.length];"
+    );
+    let body = match rng.below(19) {
+        0 => format!("e.style.backgroundColor = 'rgb({v}, {}, 90)';", 255 - v),
+        1 => format!(
+            "e.style.boxShadow = '{}';",
+            if v.is_multiple_of(2) {
+                ""
+            } else {
+                "0 0 6px rgba(0,0,0,.4)"
+            }
+        ),
+        2 => format!(
+            "e.style.opacity = '{}';",
+            if v.is_multiple_of(3) { "1" } else { "0.5" }
+        ),
+        3 => format!(
+            "e.style.outline = '{}';",
+            if v.is_multiple_of(2) {
+                ""
+            } else {
+                "2px solid red"
+            }
+        ),
+        4 => format!(
+            "e.style.cursor = '{}';",
+            if v.is_multiple_of(2) {
+                "pointer"
+            } else {
+                "default"
+            }
+        ),
+        5 => format!("e.style.width = '{}px';", 40 + v),
+        6 => format!(
+            "e.style.display = '{}';",
+            if v.is_multiple_of(4) { "none" } else { "" }
+        ),
+        7 => format!(
+            "if (e.classList.contains('leaf')) e.textContent = 'text {v}'.repeat({} + 1);",
+            v % 5
+        ),
+        8 => "const keep = ['app', 'scroller', 'cv', 'sprite'].map((id) => document.getElementById(id)); if (!keep.some((k) => !k || e.contains(k))) e.remove();".to_owned(),
+        9 => format!(
+            "const c = document.createElement('div'); c.className = 'card'; c.textContent = 'new {v}'; e.appendChild(c);"
+        ),
+        10 => format!("e.style.setProperty('--x', '{v}');"),
+        11 => "e.classList.toggle('hot');".to_owned(),
+        12 => format!("document.getElementById('scroller').scrollTop = {};", v),
+        13 => "e.classList.toggle('wide');".to_owned(),
+        14 => format!("e.style.borderColor = 'rgb(0, {v}, 0)';"),
+        // A drawing on a canvas, a change to what a `<use>` copies from a hidden sprite, and a
+        // sprite that is put in or taken out.
+        15 => format!(
+            "const c = document.getElementById('cv'); if (c) {{ const g = c.getContext('2d'); g.fillStyle = 'rgb({v}, 0, 0)'; g.fillRect(0, 0, 10, 10); }}"
+        ),
+        16 => format!(
+            "const p = document.getElementById('icp'); if (p) p.setAttribute('fill', 'rgb(0, {v}, 0)');"
+        ),
+        17 => "const s = document.getElementById('sprite'); if (s) s.innerHTML = s.innerHTML ? '' : '<svg><symbol id=\"ic\" viewBox=\"0 0 10 10\"><path id=\"icp\" d=\"M0 0h10v10z\" fill=\"blue\"/></symbol></svg>';"
+            .to_owned(),
+        _ => format!("e.style.borderRadius = '{}px';", v % 12),
+    };
+    format!("{{ {pick} {body} }}")
+}
+
+fn run(runtime: &mut Runtime, source: &str) {
+    if let Err(error) = runtime.eval(source) {
+        panic!("script failed: {error}\n{source}");
+    }
+}
+
+fn document(runtime: &mut Runtime) -> Document {
+    let document = verve_dom::install(
+        runtime,
+        Options {
+            viewport: (800., 600.),
+            ..Options::default()
+        },
+    )
+    .expect("the document installs");
+    let html = serde_json::to_string(&page()).unwrap();
+    run(runtime, &format!("document.body.innerHTML = {html};"));
+    document
+}
+
+fn engine() -> LayoutEngine {
+    LayoutEngine::new(Arc::new(HeadlessMeasurer))
+}
+
+fn sorted_rects(engine: &LayoutEngine) -> Vec<(NodeId, Rect)> {
+    let mut rects: Vec<_> = engine.rects().collect();
+    rects.sort_by_key(|(node, _)| *node);
+    rects
+}
+
+/// What the two engines answer is the same, or says where it is not.
+fn same(kept: &LayoutEngine, fresh: &LayoutEngine) -> Result<(), String> {
+    let (a, b) = (kept.display_list(), fresh.display_list());
+    if a.items != b.items {
+        let at = a.items.iter().zip(&b.items).position(|(x, y)| x != y);
+        return Err(format!(
+            "the display lists differ: {} and {} items, first difference at {at:?}: {:?} against {:?}",
+            a.items.len(),
+            b.items.len(),
+            at.map(|i| &a.items[i]),
+            at.map(|i| &b.items[i]),
+        ));
+    }
+    if (a.rasters != b.rasters) || (a.vectors != b.vectors) || (a.root != b.root) {
+        return Err("rasters, vectors or root differ".to_owned());
+    }
+    let chunks = a.chunks();
+    let mut next = 0;
+    for chunk in chunks {
+        if chunk.range.start != next || chunk.range.is_empty() {
+            return Err(format!(
+                "the chunks are not a partition at {next}: {chunk:?}"
+            ));
+        }
+        next = chunk.range.end;
+    }
+    if next != a.items.len() {
+        return Err(format!(
+            "the chunks end at {next} of {} items",
+            a.items.len()
+        ));
+    }
+    if sorted_rects(kept) != sorted_rects(fresh) {
+        return Err("the boxes differ".to_owned());
+    }
+    if kept.scroll_offsets() != fresh.scroll_offsets() {
+        return Err("the scroll offsets differ".to_owned());
+    }
+    let sorted = |engine: &LayoutEngine| {
+        let mut all: Vec<_> = engine.fragments().collect();
+        all.sort_by_key(|(node, _)| *node);
+        all
+    };
+    if sorted(kept) != sorted(fresh) {
+        return Err("the fragments differ".to_owned());
+    }
+    Ok(())
+}
+
+/// A page and the engine that is kept up to date with it.
+struct Kept {
+    runtime: Runtime,
+    document: Document,
+    engine: LayoutEngine,
+}
+
+impl Kept {
+    fn new() -> Self {
+        let mut runtime = Runtime::new();
+        let document = document(&mut runtime);
+        let mut engine = engine();
+        let update = document.update();
+        engine.update(&update.snapshot, &update.changes);
+        Self {
+            runtime,
+            document,
+            engine,
+        }
+    }
+
+    /// Runs `script` and brings the engine up to date; what it did, and whether it is what a
+    /// layout from scratch gives.
+    fn edit(&mut self, script: &str) -> UpdateStats {
+        run(&mut self.runtime, script);
+        let update = self.document.update();
+        let stats = self
+            .engine
+            .update_with_stats(&update.snapshot, &update.changes);
+        let mut fresh = engine();
+        fresh.update(&update.snapshot, &Changes::default());
+        if let Err(why) = same(&self.engine, &fresh) {
+            panic!(
+                "{why}
+script: {script}"
+            );
+        }
+        stats
+    }
+}
+
+#[test]
+fn a_background_change_repaints_without_laying_out() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats = page.edit("document.querySelector('.card').style.backgroundColor = 'red';");
+        assert!(stats.changed);
+        assert_eq!(stats.relayout_nodes, 0);
+    });
+}
+
+#[test]
+fn a_background_change_rebuilds_the_one_chunk_it_is_in() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats = page
+            .edit("document.querySelectorAll('#scroller .row')[3].style.backgroundColor = 'red';");
+        assert_eq!(stats.relayout_nodes, 0);
+        assert_eq!(stats.rebuilt_chunks, 1);
+        assert!(stats.reused_chunks > stats.rebuilt_chunks);
+    });
+}
+
+#[test]
+fn a_scroll_lays_nothing_out_and_rebuilds_only_the_chunk_of_the_scroller() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats = page.edit("document.getElementById('scroller').scrollTop = 40;");
+        assert!(stats.changed);
+        assert_eq!(stats.relayout_nodes, 0);
+        assert!(stats.rebuilt_chunks <= 1, "{stats:?}");
+        assert!(stats.reused_chunks > 10, "{stats:?}");
+    });
+}
+
+#[test]
+fn a_change_of_text_keeps_the_chunks_of_the_other_rows() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats =
+            page.edit("document.querySelectorAll('#scroller .leaf')[5].textContent = 'changed';");
+        assert!(stats.relayout_nodes > 0);
+        assert!(stats.reused_chunks > stats.rebuilt_chunks, "{stats:?}");
+    });
+}
+
+#[test]
+fn a_change_of_width_lays_out_again() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats = page.edit("document.querySelector('.card').style.width = '90px';");
+        assert!(stats.changed);
+        assert!(stats.relayout_nodes > 0);
+    });
+}
+
+#[test]
+fn a_custom_property_changes_nothing_that_is_on_show() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats = page.edit("document.querySelector('.card').style.setProperty('--x', '1');");
+        assert!(!stats.changed);
+        assert_eq!(stats.relayout_nodes, 0);
+    });
+}
+
+#[test]
+fn a_change_inside_a_hidden_box_changes_nothing_that_is_on_show() {
+    on_page(|| {
+        let mut page = Kept::new();
+        page.edit("document.querySelector('.card').style.display = 'none';");
+        let stats =
+            page.edit("document.querySelector('.card .leaf').style.backgroundColor = 'red';");
+        assert!(!stats.changed);
+        assert_eq!(stats.relayout_nodes, 0);
+    });
+}
+
+#[test]
+fn after_random_edits_the_kept_engine_is_the_fresh_one() {
+    on_page(|| {
+        let mut repainted = 0;
+        let mut skipped = 0;
+        for seed in 1..=8_u64 {
+            let mut runtime = Runtime::new();
+            let document = document(&mut runtime);
+            let mut kept = engine();
+            let update = document.update();
+            kept.update(&update.snapshot, &update.changes);
+            let mut rng = Seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            for step in 0..60 {
+                let script: String = (0..=rng.below(3)).map(|_| edit(&mut rng)).collect();
+                run(&mut runtime, &script);
+                let update = document.update();
+                let stats: UpdateStats = kept.update_with_stats(&update.snapshot, &update.changes);
+                if stats.relayout_nodes == 0 && stats.changed {
+                    repainted += 1;
+                }
+                if stats.relayout_nodes == 0 && !stats.changed {
+                    skipped += 1;
+                }
+                let mut fresh = engine();
+                fresh.update(&update.snapshot, &Changes::default());
+                if let Err(why) = same(&kept, &fresh) {
+                    panic!("seed {seed}, step {step}: {why}\nscript: {script}");
+                }
+            }
+        }
+        // The test is no use if every edit took the whole layout.
+        assert!(repainted > 0, "no edit was a repaint");
+        assert!(skipped > 0, "no edit was skipped");
+    });
+}
+
+#[test]
+fn what_is_placed_within_a_window_is_all_that_can_be_seen_in_it() {
+    on_page(|| {
+        let page = Kept::new();
+        let list = page.engine.display_list();
+        let window = Rect::new(0., 0., 800., 100.);
+        let all = list.placed(&|_| None);
+        let within = list.placed_within(&|_| None, window);
+        assert!(
+            within.len() < all.len(),
+            "{} of {}",
+            within.len(),
+            all.len()
+        );
+        // A box that paints nothing where the window is, whose hitbox is: the pointer is over it.
+        let big = {
+            let dom = page.document.dom();
+            dom.query(dom.document, "#big").unwrap()
+        };
+        assert!(
+            within.iter().any(|placed| matches!(
+                placed.item,
+                verve_layout::PaintItem::Hitbox { node, .. } if *node == big
+            )),
+            "the hitbox of a box that takes the pointer in the window was left out"
+        );
+        let kept = |placed: &verve_layout::Placed| {
+            within
+                .iter()
+                .any(|other| std::ptr::eq(other.item, placed.item))
+        };
+        for placed in &all {
+            let Some(extent) = placed.item.extent() else {
+                continue;
+            };
+            let at = placed.in_window(extent);
+            let seen = at.intersection(&window).is_some()
+                && placed
+                    .clip
+                    .is_none_or(|clip| at.intersection(&clip).is_some());
+            assert!(
+                !seen || kept(placed),
+                "left out though it shows: {:?}",
+                placed.item
+            );
+        }
+    });
+}

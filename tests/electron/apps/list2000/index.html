@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>list2000</title>
+<style>
+  html, body { margin: 0; height: 100%; font: 14px sans-serif; background: #fff; color: #222 }
+  #list { height: 100vh; overflow-y: auto }
+  .row { display: flex; align-items: center; height: 28px; padding: 0 8px; border-bottom: 1px solid #eee }
+  .icon { flex: none; width: 16px; height: 16px; border-radius: 3px; margin-right: 8px }
+  .name { width: 320px }
+  .kind { width: 160px; color: #666 }
+  .size { color: #888 }
+  .row:hover { background: #f3f6ff }
+</style>
+<div id="list"></div>
+<script src="rows.js"></script>
+<script>
+  const list = document.getElementById('list');
+  buildRows(list, 2000);
+  // 300 frames of scrolling, down and then back up, a few rows a frame.
+  let frame = 0;
+  function step() {
+    const phase = Math.floor(frame / 150) % 2;
+    list.scrollTop += phase === 0 ? 11 : -11;
+    if (++frame < 300) requestAnimationFrame(step);
+  }
+  requestAnimationFrame(step);
+</script>

@@ -988,7 +988,7 @@ impl AnimationStore {
     pub(crate) fn restart(
         &mut self,
         styler: &Styler,
-        (before, after): (&Computed, &Computed),
+        (before, after): (&HashMap<NodeId, Option<Arc<Style>>>, &Computed),
         nodes: &[NodeId],
     ) {
         for node in nodes {
@@ -996,7 +996,7 @@ impl AnimationStore {
             let Some(base) = after.cascaded(*node) else {
                 continue;
             };
-            self.restart_transitions(*node, &base, before.cascaded(*node).as_deref());
+            self.restart_transitions(*node, &base, before.get(node).and_then(Option::as_deref));
             self.restart_animations(styler, *node, &base);
         }
     }

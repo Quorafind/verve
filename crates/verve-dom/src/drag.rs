@@ -467,9 +467,7 @@ impl Document {
         // The pointer's own events end here: it is the drag's now.
         {
             let mut state = self.state.borrow_mut();
-            if let Some(active) = state.dom.active.take() {
-                state.dom.mark(active);
-            }
+            state.set_active(None);
         }
         self.view.borrow_mut().pressed = None;
         self.fire(runtime, source, "PointerEvent", "pointercancel", &[]);

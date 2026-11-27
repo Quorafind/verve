@@ -17,7 +17,7 @@ use crate::input::LastInput;
 
 mod attr_ids;
 mod edit;
-mod marks;
+pub(crate) mod marks;
 mod names;
 mod ranges;
 mod reclaim;
@@ -286,6 +286,8 @@ pub struct Dom {
     /// Nodes changed since the last [`Dom::take_changes`], in the order they changed.
     changed: Vec<NodeId>,
     changed_set: HashSet<NodeId>,
+    /// The nodes in `changed` that changed in less than their own state: see [`marks::Touch`].
+    touched: HashMap<NodeId, marks::Touch>,
     /// 媒体绑定独立消费的变更，不能依赖观察者是否启用，也不能抢走绘制变化。
     media_changed: HashSet<NodeId>,
     /// Subtrees whose place in the document changed: `true` connected, `false` disconnected.
@@ -335,6 +337,8 @@ pub struct Dom {
 pub struct Changes {
     /// Every node changed — its own state, or its list of children.
     pub nodes: Vec<NodeId>,
+    /// The nodes of `nodes` that did not change themselves, and how they were reached.
+    pub touched: HashMap<NodeId, marks::Touch>,
 }
 
 impl Default for Dom {
@@ -363,6 +367,7 @@ impl Dom {
             revision: 0,
             changed: Vec::new(),
             changed_set: HashSet::new(),
+            touched: HashMap::new(),
             media_changed: HashSet::new(),
             moved: Vec::new(),
             attr_log: Vec::new(),
@@ -469,6 +474,7 @@ impl Dom {
         if self.changed_set.insert(id) {
             self.changed.push(id);
         }
+        self.touched.remove(&id);
     }
 
     fn mark_media(&mut self, id: NodeId) {
@@ -490,6 +496,7 @@ impl Dom {
         self.changed_set.clear();
         Changes {
             nodes: std::mem::take(&mut self.changed),
+            touched: std::mem::take(&mut self.touched),
         }
     }
 
@@ -858,7 +865,7 @@ impl Dom {
         }
         self.note_slot_input(None);
         self.unlink(id);
-        self.mark(parent);
+        self.mark_children(parent);
         self.record(Mutation::ChildList {
             target: parent,
             added: Vec::new(),
@@ -906,7 +913,7 @@ impl Dom {
                 next.1 = previous;
             }
             self.unlink(*id);
-            self.mark(parent);
+            self.mark_children(parent);
             self.record(Mutation::ChildList {
                 target: parent,
                 added: Vec::new(),
@@ -1080,7 +1087,7 @@ impl Dom {
                 self.moved.push((child, true));
             }
         }
-        self.mark(parent);
+        self.mark_children(parent);
         self.record(Mutation::ChildList {
             target: parent,
             added: nodes,

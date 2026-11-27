@@ -13,7 +13,7 @@ use crate::fonts::Platform;
 use crate::grid::Areas;
 use crate::inline::style::{self, Env, TextDecoration};
 use crate::inline::{Collector, Plan, has_content};
-use crate::props::{BoxProps, Display, ReadContext, read};
+use crate::props::{BoxProps, Display};
 use crate::tree::{BoxNode, Builder};
 
 /// One thing in the content of a block, before its boxes are made.
@@ -78,18 +78,13 @@ impl Builder<'_> {
 
     fn element(&mut self, child: NodeId, flex: bool, areas: Option<&Areas>, steps: &mut Vec<Step>) {
         let snapshot = self.snapshot;
-        let context = ReadContext {
+        let props = crate::tree::read_props(
             snapshot,
-            root_font_size: self.root_font_size,
-            parent_areas: areas,
-            blockify: flex,
-        };
-        let mut props = read(&context, child);
-        crate::controls::adjust(snapshot, &*self.measurer, child, &mut props, flex);
-        let is_slot = snapshot.dom.get(child).and_then(|n| n.tag()) == Some("slot");
-        if is_slot && snapshot.style(child, "display").is_none() {
-            props.display = Display::Contents;
-        }
+            &*self.measurer,
+            self.root_font_size,
+            child,
+            (areas, flex),
+        );
         self.unsupported += props.unsupported;
         let display = props.display;
         if display == Display::Inline {
