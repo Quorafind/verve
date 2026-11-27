@@ -46,6 +46,9 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# GPUI's test platform: windows, keys and the input handler without a screen (`src/support_tests.rs`).
+# A dev-dependency, so no build of the `electron` binary has it (`cargo tree -e normal`).
+gpui = { workspace = true, features = ["test-support"] }
 
 # Native menu bars and popup menus, tray icons, and global hotkeys (`menu.rs`, `tray.rs`,
 # `shortcut.rs`). Linux has none of them: `muda` and `tray-icon` need GTK there (Linux builds
