@@ -90,6 +90,18 @@ impl AsarError {
         Self::raise(Failure::Integrity, message)
     }
 
+    /// An archive its host's header check refused, in the host's words.
+    pub(super) fn refused(message: String) -> io::Error {
+        Self::raise(Failure::Integrity, message)
+    }
+
+    /// `Failed to read integrity for file in ASAR archive`: a packed file of a validated archive
+    /// whose header record is not one Electron accepts (`archive.cc`, v39.2.0).
+    fn no_digest() -> io::Error {
+        let message = "Failed to read integrity for file in ASAR archive".to_owned();
+        Self::raise(Failure::Integrity, message)
+    }
+
     /// The archive's error `error` carries, if it carries one.
     pub fn of(error: &io::Error) -> Option<&Self> {
         error.get_ref()?.downcast_ref()
@@ -171,29 +183,60 @@ pub struct Archive {
     real_path: PathBuf,
     base: u64,
     len: u64,
-    json_len: u64,
     root: Entry,
     file: File,
     mtime_ms: f64,
+    header_hash: String,
     validate: bool,
 }
 
 impl Archive {
-    /// Opens the archive at `path`, reading and parsing its header. With
-    /// `options.validate_integrity`, every packed file that has a digest is checked against it
-    /// each time it is read.
+    /// Opens the archive at `path`, reading and parsing its header. The header's SHA-256 is
+    /// taken over the very bytes that are parsed, and `options.header_check` is asked about it
+    /// before they are. With `options.validate_integrity`, or when the check says so, every packed
+    /// file must have a digest and is checked against it each time it is read.
     ///
     /// # Errors
-    /// `Invalid package` when the header is not an archive's; the disk's own error when the
-    /// file cannot be read.
+    /// `Invalid package` when the header is not an archive's; an integrity error carrying the
+    /// check's words when `options.header_check` refuses it; the disk's own error when the file
+    /// cannot be read.
     pub fn open(path: &Path, options: &AsarOptions) -> io::Result<Arc<Self>> {
+        let real_path = plain(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        Self::open_real(path, real_path, options)
+    }
+
+    /// [`Archive::open`] for an archive whose real path the caller took before it was opened (the
+    /// overlay's key for it). That path is the archive's [`real_path`](Self::real_path), as it was
+    /// taken, and not read from the disk again after the open, where a link put at the name in
+    /// between would become the path the module loader reads files through. The file that was
+    /// opened must be the one at that path (same volume and file index, or device and inode), or it
+    /// is no archive.
+    ///
+    /// # Errors
+    /// As [`Archive::open`], and `Invalid package` when the opened file is not the one at
+    /// `real_path`.
+    pub(super) fn open_real(
+        path: &Path,
+        real_path: PathBuf,
+        options: &AsarOptions,
+    ) -> io::Result<Arc<Self>> {
         let file = File::open(path)?;
+        if !same_file(&file, &real_path)? {
+            return Err(AsarError::invalid(path));
+        }
         let meta = file.metadata()?;
         let len = meta.len();
         let invalid = || AsarError::invalid(path);
         let (json_len, header_size) = read_sizes(&file, len)?.ok_or_else(invalid)?;
         let mut json = vec![0; json_len as usize];
         read_at(&file, &mut json, JSON_AT)?;
+        let header_hash = hex(&Sha256::digest(&json));
+        let validate = match &options.header_check {
+            Some(check) => {
+                check(path, &real_path, Some(&header_hash)).map_err(AsarError::refused)?
+            }
+            None => false,
+        } || options.validate_integrity;
         let node: Node = serde_json::from_slice(&json).map_err(|_| invalid())?;
         let root = entry(node, false)
             .filter(|root| matches!(root, Entry::Dir(_)))
@@ -205,14 +248,14 @@ impl Archive {
             .map_or(0., |since| since.as_secs_f64() * 1000.);
         Ok(Arc::new(Self {
             path: path.to_path_buf(),
-            real_path: plain(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())),
+            real_path,
             base: 8 + header_size,
             len,
-            json_len,
             root,
             file,
             mtime_ms,
-            validate: options.validate_integrity,
+            header_hash,
+            validate,
         }))
     }
 
@@ -234,14 +277,10 @@ impl Archive {
     }
 
     /// The SHA-256 of the header's JSON as lowercase hex: the digest `ElectronAsarIntegrity`
-    /// holds, and what names this archive's version.
-    ///
-    /// # Errors
-    /// The disk's error, if the header cannot be read again.
-    pub fn header_hash(&self) -> io::Result<String> {
-        let mut json = vec![0; self.json_len as usize];
-        read_at(&self.file, &mut json, JSON_AT)?;
-        Ok(hex(&Sha256::digest(&json)))
+    /// holds, and what names this archive's version. It was taken over the bytes `open` parsed,
+    /// so it describes the tree this archive answers from, whatever the file is by now.
+    pub fn header_hash(&self) -> &str {
+        &self.header_hash
     }
 
     /// The entry at `inner` — a `/`-separated path from the root, empty for the root — with
@@ -279,10 +318,27 @@ impl Archive {
                 }
             }
         }
+        if self.validate
+            && let Entry::File(file) = entry
+        {
+            self.digest_of(file)?;
+        }
         Ok(Resolved {
             entry,
             path: real.join("/"),
         })
+    }
+
+    /// The digest a packed file of a validated archive must have: Electron ends the process on
+    /// the first look at a file without one. An unpacked file is the disk's, and has none.
+    fn digest_of<'a>(&self, file: &'a FileEntry) -> io::Result<Option<&'a Integrity>> {
+        if matches!(file.place, Place::Unpacked) {
+            return Ok(None);
+        }
+        match &file.integrity {
+            Some(integrity) if integrity.is_complete() => Ok(Some(integrity)),
+            _ => Err(AsarError::no_digest()),
+        }
     }
 
     /// The bytes of the file at `inner`.
@@ -317,7 +373,11 @@ impl Archive {
         };
         let mut bytes = vec![0; size];
         read_at(&self.file, &mut bytes, start)?;
-        if self.validate && file.integrity.as_ref().is_some_and(|i| !i.accepts(&bytes)) {
+        if self.validate
+            && self
+                .digest_of(file)?
+                .is_some_and(|integrity| !integrity.accepts(&bytes))
+        {
             return Err(AsarError::integrity(&self.path, &found.path));
         }
         Ok(bytes)
@@ -344,6 +404,50 @@ impl Archive {
         let mut path = PathBuf::from(name);
         path.extend(inner.split('/').filter(|part| !part.is_empty()));
         path
+    }
+}
+
+/// Whether `file`, which is open, is the file at `path`: the same device and inode, or on Windows
+/// the same volume serial number and file index. The handle's own final path is not asked for: the
+/// open file can be moved out of the folder it was in before the question is put.
+fn same_file(file: &File, path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (a, b) = (file.metadata()?, std::fs::metadata(path)?);
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Attributes only: it opens a file that is held with no sharing, as the first open did.
+        let other = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        Ok(file_id(file)? == file_id(&other)?)
+    }
+}
+
+/// A file's volume serial number and file index.
+#[cfg(windows)]
+fn file_id(file: &File) -> io::Result<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: the handle is open for the whole call, and the information is written to a struct
+    // of the size the API expects.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(file.as_raw_handle(), &mut info) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
     }
 }
 
@@ -419,7 +523,9 @@ struct Node {
     #[serde(default)]
     executable: bool,
     link: Option<String>,
-    integrity: Option<Integrity>,
+    /// Kept as JSON: a record that is not one is a file without a digest, as Electron has it,
+    /// not an archive that cannot be read.
+    integrity: Option<serde_json::Value>,
 }
 
 /// An offset is a decimal string, since JSON numbers stop being exact at 2^53; older archives
@@ -465,7 +571,7 @@ fn entry(node: Node, unpacked: bool) -> Option<Entry> {
         size: node.size?,
         place,
         executable: node.executable,
-        integrity: node.integrity,
+        integrity: node.integrity.and_then(Integrity::from_value),
     }))
 }
 
@@ -475,7 +581,7 @@ fn is_plain_name(name: &str) -> bool {
 }
 
 /// `path` without Windows' verbatim prefix, which Node's `realpath` does not carry.
-fn plain(path: PathBuf) -> PathBuf {
+pub(super) fn plain(path: PathBuf) -> PathBuf {
     match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
         Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
         _ => path,

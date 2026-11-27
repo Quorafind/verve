@@ -5,30 +5,61 @@
 //! a version, run as Node (`ELECTRON_RUN_AS_NODE`) before any window system is touched, or start
 //! the app's processes in this one.
 
+// A Windows GUI program, as Electron's `electron.exe` is, so that starting it does not open a console
+// window; what it has to say to a terminal reaches it through `attach_parent_console`, which `main`
+// calls first unless `ELECTRON_NO_ATTACH_CONSOLE` is set, as Electron's does.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::process::ExitCode;
 
+use verve_electron::fuses::Fuses;
 use verve_electron::launcher::{self, Env, Launch, USAGE};
+use verve_electron::log::{attach_parent_console, redirect_stderr};
 
 fn main() -> ExitCode {
+    let fuses = Fuses::embedded();
+    // SAFETY: `main` has only just begun, so no other thread exists to use the environment.
+    let stderr_file = unsafe {
+        launcher::forget_ignored_env(&fuses);
+        launcher::take_stderr_file()
+    };
+    // A process that started this one for an app dropped on its page reads what this one says in
+    // its file, and shows the error itself.
+    let stderr_file = stderr_file.filter(|path| {
+        launcher::is_page_stderr_file(path, &std::env::temp_dir(), launcher::parent_pid())
+    });
+    let started_by_a_page = stderr_file.is_some();
+    if let Some(path) = &stderr_file {
+        // Without the file, standard error is what it was: nowhere to say so.
+        let _ = redirect_stderr(path);
+    }
+    let env = Env::from_process_under(&fuses);
+    if launcher::attaches_console(&env) {
+        attach_parent_console();
+    }
     let mut args = std::env::args_os();
     let argv0 = args.next().unwrap_or_else(|| OsString::from("electron"));
     let mut rest: Vec<OsString> = args.collect();
     let headless = rest.first().is_some_and(|arg| arg == "--headless");
     if headless {
         rest.remove(0);
+        attach_parent_console();
     }
     let screenshot = match screenshot_path(&mut rest) {
         Ok(path) => path,
         Err(message) => return fail(&message),
     };
-    match launcher::parse(rest, &launcher::exe_path(), &Env::from_process()) {
+    match launcher::parse(rest, &launcher::exe_path(), &env) {
         Ok(Launch::Version) => print_line(&format!("v{}", verve_electron::ELECTRON_VERSION)),
         Ok(Launch::Abi) => print_line(verve_electron::MODULES_VERSION),
         Ok(Launch::Help) => print_line(USAGE),
         Ok(Launch::Interactive) => fail("REPL is not supported by Verve"),
-        Ok(Launch::RunAsNode { args }) => launcher::run_as_node(argv0, args),
+        Ok(Launch::RunAsNode { args }) => {
+            attach_parent_console();
+            launcher::run_as_node(argv0, args)
+        }
         Ok(Launch::Start(start)) => match launcher::boot(*start) {
             Ok((hub, program)) if headless => finish(verve_electron::headless::run(&hub, program)),
             Ok((hub, program)) => match screenshot {
@@ -37,7 +68,18 @@ fn main() -> ExitCode {
             },
             Err(message) => fail(&message),
         },
-        Err(message) => fail(&message),
+        // The app named on the command line cannot be loaded. Electron shows a box for it: with no
+        // console (the `.asar` dropped on `electron.exe` in Explorer) it is all that anyone sees.
+        Err(message) => {
+            let boxed = !headless
+                && !started_by_a_page
+                && std::env::var_os("VERVE_NO_SYSTEM_DIALOGS").is_none();
+            let code = fail(&message);
+            if boxed {
+                launcher::show_launch_error(&message);
+            }
+            code
+        }
     }
 }
 
@@ -60,12 +102,13 @@ fn screenshot_path(args: &mut Vec<OsString>) -> Result<Option<std::path::PathBuf
 }
 
 fn print_line(text: &str) -> ExitCode {
-    println!("{text}");
+    // With no console and no file a write fails, and there is nobody to tell.
+    let _ = writeln!(std::io::stdout(), "{text}");
     ExitCode::SUCCESS
 }
 
 fn fail(message: &str) -> ExitCode {
-    eprintln!("{message}");
+    let _ = writeln!(std::io::stderr(), "{message}");
     ExitCode::FAILURE
 }
 

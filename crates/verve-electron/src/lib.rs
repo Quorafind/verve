@@ -14,10 +14,12 @@ pub mod accelerator;
 pub mod api;
 mod beat;
 mod files;
+pub mod fuses;
 pub mod headless;
 pub mod hub;
 pub mod ids;
 mod inspector;
+mod integrity;
 mod ipc;
 pub mod keyed;
 pub mod launcher;
@@ -41,6 +43,8 @@ pub mod renderer_guest;
 mod renderer_net;
 mod renderer_permissions;
 mod single_instance;
+#[cfg(all(test, windows))]
+mod test_util;
 mod window_state;
 
 use std::path::PathBuf;

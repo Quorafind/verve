@@ -164,7 +164,9 @@ fn register_key(context: &mut Context, key: Accelerator, callback: &JsObject) ->
         }
         Ok(false) => false,
         Err(_) => {
-            eprintln!("electron: the shell did not answer globalShortcut.register({key})");
+            crate::log::stderr!(
+                "electron: the shell did not answer globalShortcut.register({key})"
+            );
             super::menu_state::send(context, MenuOp::ShortcutUnregister { id });
             false
         }

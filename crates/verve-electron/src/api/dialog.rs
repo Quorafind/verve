@@ -95,7 +95,7 @@ fn show_error_box(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
     let args = Args::new(args);
     let title = args.string(0, "title", context)?;
     let content = args.string(1, "content", context)?;
-    eprintln!(
+    crate::log::stderr!(
         "{title}
 {content}"
     );

@@ -15,11 +15,23 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use sha2::{Digest, Sha256};
 use verve::vfs::{DirEntry, Kind, Metadata, Overlay};
 
-use super::archive::{Archive, AsarError, Entry, FileEntry, Place};
+use super::archive::{Archive, AsarError, Entry, FileEntry, Place, plain};
 use super::extract::Extracted;
 
 /// What a host is told when a file does not match its archive's digest.
 pub type IntegrityFailure = Arc<dyn Fn(&AsarError) + Send + Sync>;
+
+/// What a host says about an archive as it is opened, given where it was opened, where it really
+/// is, and the SHA-256 of the header bytes that were parsed (lowercase hex). `Ok(true)` makes the
+/// archive a validated one: every packed file in it must have a digest and match it. `Ok(false)`
+/// leaves it alone, as Electron leaves an archive outside its executable's folder. `Err` refuses
+/// the archive with the host's words, as an integrity failure.
+///
+/// A name that ends in `.asar` and is a folder, or a file that cannot be opened at all, is asked
+/// about too, with no hash: Electron's `getOrCreateArchive` does not give such a name an archive,
+/// and a host that validates must not let the disk answer for it instead.
+pub type HeaderCheck =
+    Arc<dyn Fn(&Path, &Path, Option<&str>) -> Result<bool, String> + Send + Sync>;
 
 /// How an [`AsarOverlay`] treats the archives it opens.
 #[derive(Clone, Default)]
@@ -29,6 +41,10 @@ pub struct AsarOptions {
     /// that fails is an error ([`AsarError::is_integrity`]), reported to `on_integrity_failure`
     /// first.
     pub validate_integrity: bool,
+    /// Asked about each archive as it is opened, before its header is parsed. Electron's
+    /// `Archive::Init` does this for the archives under its executable's folder with the header
+    /// it then parses, so the answer is about the tree the overlay will read.
+    pub header_check: Option<HeaderCheck>,
     /// Called, on the thread that read the file, before the read fails. Electron treats this as
     /// fatal (`LOG(FATAL)`); whether to print and exit is the host's to decide.
     pub on_integrity_failure: Option<IntegrityFailure>,
@@ -51,8 +67,16 @@ enum Slot {
 pub struct AsarOverlay {
     options: AsarOptions,
     enabled: bool,
-    archives: Mutex<HashMap<PathBuf, Slot>>,
+    archives: Mutex<Slots>,
     extracted: Extracted,
+}
+
+/// What is known of the names ending in `.asar`: by the real path of the archive, so that no
+/// other spelling of it is opened again unchecked, and the spellings seen.
+#[derive(Default)]
+struct Slots {
+    by_real: HashMap<PathBuf, Slot>,
+    spellings: HashMap<PathBuf, PathBuf>,
 }
 
 impl AsarOverlay {
@@ -66,7 +90,7 @@ impl AsarOverlay {
         }
     }
 
-    fn slots(&self) -> MutexGuard<'_, HashMap<PathBuf, Slot>> {
+    fn slots(&self) -> MutexGuard<'_, Slots> {
         self.archives.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -80,25 +104,90 @@ impl AsarOverlay {
         result
     }
 
-    /// What `prefix`, a path that ends in `.asar`, is. A name that does not exist yet is not
-    /// remembered, since the archive may be put there later.
-    fn slot(&self, prefix: &Path) -> Slot {
-        if let Some(slot) = self.slots().get(prefix) {
-            return slot.clone();
+    /// Opens the archive at `path` now, so that a refusal by the host's header check is found out
+    /// before anything is read. The failure is returned and not reported to
+    /// `on_integrity_failure`: the caller is the one who says what to do with it.
+    ///
+    /// # Errors
+    /// The integrity error of an archive the header check refuses, and `Invalid package` when
+    /// `path` is not an archive that can be opened: a folder, a file that is not one, or one that
+    /// cannot be read.
+    pub fn open(&self, path: &Path) -> io::Result<()> {
+        match self.slot(path)? {
+            Slot::Archive(_) => Ok(()),
+            Slot::Invalid | Slot::Plain => Err(AsarError::invalid(path)),
         }
-        let slot = match std::fs::metadata(prefix) {
-            Ok(meta) if meta.is_file() => match Archive::open(prefix, &self.options) {
-                Ok(archive) => Slot::Archive(archive),
-                Err(error) if AsarError::of(&error).is_some() => Slot::Invalid,
-                Err(_) => return Slot::Plain,
-            },
-            Ok(_) => Slot::Plain,
-            Err(_) => return Slot::Plain,
+    }
+
+    /// What `prefix`, a path that ends in `.asar`, is. A name that does not exist yet is not
+    /// remembered, since the archive may be put there later; nor is an archive that was refused
+    /// (it is asked again, and refused again, on every use), nor a folder or a file that cannot be
+    /// opened (the host is asked again). An archive is remembered by its real path, so that
+    /// another spelling of it is the same, already checked, archive.
+    fn slot(&self, prefix: &Path) -> io::Result<Slot> {
+        {
+            let slots = self.slots();
+            if let Some(slot) = slots
+                .spellings
+                .get(prefix)
+                .and_then(|key| slots.by_real.get(key))
+            {
+                return Ok(slot.clone());
+            }
+        }
+        let Ok(meta) = std::fs::metadata(prefix) else {
+            return self.missing(prefix);
         };
-        self.slots()
-            .entry(prefix.to_path_buf())
-            .or_insert(slot)
-            .clone()
+        let key = plain(std::fs::canonicalize(prefix).unwrap_or_else(|_| prefix.to_path_buf()));
+        // The guard is taken once: the temporary of an `if let` lives through its body, and taking
+        // the lock again there waits for itself.
+        {
+            let mut slots = self.slots();
+            if let Some(slot) = slots.by_real.get(&key).cloned() {
+                slots.spellings.insert(prefix.to_path_buf(), key);
+                return Ok(slot);
+            }
+        }
+        let slot = if meta.is_file() {
+            match Archive::open_real(prefix, key.clone(), &self.options) {
+                Ok(archive) => Slot::Archive(archive),
+                Err(error) => match AsarError::of(&error) {
+                    Some(failure) if failure.is_integrity() => return Err(error),
+                    Some(_) => Slot::Invalid,
+                    None => return self.not_an_archive(prefix, &key),
+                },
+            }
+        } else {
+            return self.not_an_archive(prefix, &key);
+        };
+        let mut slots = self.slots();
+        slots.spellings.insert(prefix.to_path_buf(), key.clone());
+        // The real path itself is a spelling too: the module loader reads through it.
+        slots.spellings.insert(key.clone(), key.clone());
+        Ok(slots.by_real.entry(key).or_insert(slot).clone())
+    }
+
+    /// A folder or an unreadable file under a name that ends in `.asar`: plain, unless the host
+    /// that validates archives refuses it. The refusal is an `Invalid package` error, which an app
+    /// can catch, as Electron's is when `getOrCreateArchive` gives no archive; it is not an
+    /// integrity failure, which ends the process. The disk does not answer for the name.
+    fn not_an_archive(&self, prefix: &Path, real: &Path) -> io::Result<Slot> {
+        if let Some(check) = &self.options.header_check {
+            check(prefix, real, None).map_err(|_| AsarError::invalid(prefix))?;
+        }
+        Ok(Slot::Plain)
+    }
+
+    /// A name that ends in `.asar` and is not there. Where the host validates, one below its
+    /// folder is not there for the disk either: the name could be a folder by the time the disk is
+    /// asked.
+    fn missing(&self, prefix: &Path) -> io::Result<Slot> {
+        if let Some(check) = &self.options.header_check
+            && check(prefix, prefix, None).is_err()
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(Slot::Plain)
     }
 
     /// The archive `path` is in and the path inside it; `None` when it is in none.
@@ -117,29 +206,30 @@ impl AsarOverlay {
                 continue;
             }
             match self.slot(&prefix) {
-                Slot::Archive(archive) => {
+                Err(error) => return Some(Err(error)),
+                Ok(Slot::Archive(archive)) => {
                     return Some(Ok((archive, inner_path(components.as_path()))));
                 }
                 // A file that fails to be an archive is still a file: it reads as one.
-                Slot::Invalid if components.as_path().as_os_str().is_empty() => {}
-                Slot::Invalid => return Some(Err(AsarError::invalid(&prefix))),
-                Slot::Plain => {}
+                Ok(Slot::Invalid) if components.as_path().as_os_str().is_empty() => {}
+                Ok(Slot::Invalid) => return Some(Err(AsarError::invalid(&prefix))),
+                Ok(Slot::Plain) => {}
             }
         }
         None
     }
 
-    /// Runs `ask` on the archive `path` is in, when it is in one.
+    /// Runs `ask` on the archive `path` is in, when it is in one. An integrity failure of the
+    /// archive or of what `ask` read is told to the host before it is returned.
     fn within<T>(
         &self,
         path: &Path,
         ask: impl FnOnce(&Archive, &str) -> io::Result<T>,
     ) -> Option<io::Result<T>> {
-        let (archive, inner) = match self.locate(path)? {
-            Ok(found) => found,
-            Err(error) => return Some(Err(error)),
-        };
-        Some(ask(&archive, &inner))
+        let result = self
+            .locate(path)?
+            .and_then(|(archive, inner)| ask(&archive, &inner));
+        Some(self.report(result))
     }
 
     fn metadata(archive: &Archive, inner: &str, follow: bool) -> io::Result<Metadata> {
@@ -173,7 +263,7 @@ impl AsarOverlay {
         match found.entry {
             Entry::File(file) => match file.place {
                 Place::Unpacked => Ok(archive.unpacked_path(&found.path)),
-                Place::Packed(_) => self.report(self.extracted.file(archive, &found)),
+                Place::Packed(_) => self.extracted.file(archive, &found),
             },
             Entry::Dir(_) => {
                 let folder = archive.unpacked_path(&found.path);
@@ -198,9 +288,7 @@ impl Overlay for AsarOverlay {
     }
 
     fn read(&self, path: &Path) -> Option<io::Result<Cow<'static, [u8]>>> {
-        self.within(path, |archive, inner| {
-            self.report(archive.read(inner)).map(Cow::Owned)
-        })
+        self.within(path, |archive, inner| archive.read(inner).map(Cow::Owned))
     }
 
     fn read_dir(&self, path: &Path) -> Option<io::Result<Vec<DirEntry>>> {

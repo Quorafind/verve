@@ -284,7 +284,7 @@ impl Hub {
             }
             Err(error) => {
                 // No thread to run the app's script on: the app cannot start at all.
-                eprintln!("electron: no thread for the browser process: {error}");
+                crate::log::stderr!("electron: no thread for the browser process: {error}");
                 self.shutdown(1);
             }
         }
@@ -357,7 +357,7 @@ impl Hub {
     fn main_woke(&self) {
         let health = lock(&self.main).as_ref().map(Isolate::health);
         if let Some(Health::Dead(message)) = health {
-            eprintln!("electron: the browser process crashed: {message}");
+            crate::log::stderr!("electron: the browser process crashed: {message}");
             self.shutdown(1);
             return;
         }

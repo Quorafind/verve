@@ -51,7 +51,11 @@ impl App {
             panic!("launch_with runs an app from a folder or a script");
         };
         let (app_path, entry) = (app_path.clone(), entry.clone());
-        Self::start(&app_path, entry, scratch, false, Some(start), None, false)
+        // An app given as an `.asar`, or a folder inside one, is read through the overlay.
+        let packed = app_path
+            .components()
+            .any(|part| part.as_os_str().to_string_lossy().ends_with(".asar"));
+        Self::start(&app_path, entry, scratch, false, Some(start), None, packed)
     }
 
     /// A directory of its own for a test to use, made.
@@ -174,11 +178,7 @@ impl App {
         );
         if packed {
             hub.set_overlay(Arc::new(verve_asar::AsarOverlay::new(
-                verve_asar::AsarOptions {
-                    validate_integrity: false,
-                    on_integrity_failure: None,
-                    disabled: false,
-                },
+                verve_asar::AsarOptions::default(),
             )));
         }
         hub.set_launch(launch);
