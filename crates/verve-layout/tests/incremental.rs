@@ -763,6 +763,29 @@ fn small(body: &str) -> Kept {
     ))
 }
 
+/// Atoms that no edit touched are not sized again, and are what a layout from nothing gives: edits
+/// in the block beside them, then one inside an atom, then another beside them.
+#[test]
+fn an_edit_beside_atoms_leaves_them_as_a_layout_from_nothing_has_them() {
+    on_page(|| {
+        let mut page = small(
+            r##"<div style="width: 220px"><span id="t" class="leaf">text</span>
+<span style="display: inline-block">badge one two three four five six</span>
+<span style="display: inline-block; width: 50%"><span id="in" class="leaf">percent</span></span>
+<img style="width: 20px; height: 10px" alt="">
+<span style="display: inline-flex"><span>flex</span><span>box</span></span> tail</div>"##,
+        );
+        for script in [
+            "document.getElementById('t').textContent = 'a much longer text that wraps the line over';",
+            "document.getElementById('t').textContent = 'short';",
+            "document.getElementById('in').textContent = 'percent atom grows to wrap over lines';",
+            "document.getElementById('t').textContent = 'beside again';",
+        ] {
+            page.edit(script);
+        }
+    });
+}
+
 /// A wrapping inline-block, and an edit somewhere else: the atom is sized again to the room its
 /// block has, not kept at the width it was last measured at.
 #[test]

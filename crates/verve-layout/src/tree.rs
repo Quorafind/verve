@@ -89,6 +89,9 @@ pub(crate) struct BoxTree {
     pub floats: bool,
     /// Whether the tree was laid out once.
     pub laid_once: bool,
+    /// For each atomic inline, the room (`avail`) it was last sized for, once it was: an atom
+    /// whose taffy root has not been made dirty since, offered the same room, is as it was.
+    pub atom_sized: Vec<Option<Option<f32>>>,
 }
 
 /// Where a table cell goes in the grid a table becomes.
@@ -503,6 +506,7 @@ impl Builder<'_> {
             .position(|b| b.node == self.snapshot.dom.body && !b.anonymous);
         let count = self.boxes.len();
         let floats = self.boxes.iter().any(|node| node.props.float);
+        let atoms_count = atoms.len();
         BoxTree {
             boxes: self.boxes,
             taffy,
@@ -518,6 +522,7 @@ impl Builder<'_> {
             atom_at: vec![None; count],
             floats,
             laid_once: false,
+            atom_sized: vec![None; atoms_count],
         }
     }
 
