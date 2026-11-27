@@ -215,12 +215,16 @@ impl LayoutEngine {
                     return state.moved_by(snapshot) && self.scroll();
                 }
                 Step::Paint(patches) => {
+                    let looks: Vec<usize> = patches.iter().map(|(index, _)| *index).collect();
+                    let calm = patches
+                        .iter()
+                        .all(|(index, props)| calm(&state.tree.boxes[*index].props, props));
                     for (index, props) in patches {
                         state.tree.boxes[index].props = props;
                     }
                     state.adopt(snapshot, key);
-                    state.moved_by(snapshot);
-                    return self.replace();
+                    let moved = state.moved_by(snapshot);
+                    return self.repaint(&looks, calm, moved);
                 }
                 Step::Holders(holders) => {
                     let rereads =
@@ -265,6 +269,7 @@ impl LayoutEngine {
         before: Option<Arc<DisplayList>>,
         same_styles: Option<(bool, Scrollers)>,
     ) -> bool {
+        self.stats.moved = true;
         let settled = trace::span("layout", "settle");
         let laid = settle(&mut tree);
         drop(settled);
@@ -333,8 +338,60 @@ impl LayoutEngine {
         true
     }
 
+    /// The boxes `looks` look different and nothing else changed. When the chunks they are in can
+    /// be painted alone (`calm` says the change keeps what the painter keeps outside them) and
+    /// nothing moved, only those chunks are made again, and no box is placed again; otherwise
+    /// [`LayoutEngine::replace`]. Answers whether the list changed.
+    fn repaint(&mut self, looks: &[usize], calm: bool, moved: bool) -> bool {
+        let _span = trace::span("layout", "repaint");
+        if calm && let Some(changed) = self.repaint_chunks(looks, moved) {
+            return changed;
+        }
+        self.replace()
+    }
+
+    fn repaint_chunks(&mut self, looks: &[usize], moved: bool) -> Option<bool> {
+        let state = self.state.as_ref()?;
+        // The document's offsets are the ones the boxes were placed with, or it is a replace.
+        if moved {
+            let now = place::scrolling(&state.tree, &state.laid, &state.scrollers, &state.scroll);
+            if now.iter().any(|at| {
+                at.offset != state.offsets[at.index] || at.frame != state.frames[at.index]
+            }) {
+                return None;
+            }
+        }
+        let placed = &state.located().placed;
+        let selection = HashMap::new();
+        let text = Text {
+            measurer: &*self.measurer,
+            snapshot: &state.snapshot,
+            selection: &selection,
+        };
+        let parts = (&state.tree, &state.laid, placed);
+        let chunks = paint::repaint_chunks(parts, (&text, &state.drawings), looks, &state.list)?;
+        let (items, chunks, rebuilt, reused) = chunks::splice(&state.list, chunks);
+        self.stats.rebuilt_chunks = rebuilt;
+        self.stats.reused_chunks = reused;
+        if rebuilt == 0 {
+            return Some(false);
+        }
+        let list = DisplayList {
+            revision: 0,
+            items: items.into(),
+            chunks: chunks.into(),
+            ..(*state.list).clone()
+        };
+        let list = self.adopt(list);
+        if let Some(state) = &mut self.state {
+            state.list = list;
+        }
+        Some(true)
+    }
+
     /// Places the laid-out boxes again, for new scroll offsets. Answers whether the list changed.
     fn replace(&mut self) -> bool {
+        self.stats.moved = true;
         let Some(state) = self.state.take() else {
             return false;
         };
@@ -417,6 +474,7 @@ impl LayoutEngine {
         if !now.iter().any(moved) {
             return false;
         }
+        self.stats.moved = true;
         let scrolls = scroll_table(
             &state.tree,
             now.iter().map(|at| (at.index, at.offset, at.frame)),
@@ -912,6 +970,19 @@ impl LayoutEngine {
             .as_ref()
             .map_or(0, |state| state.tree.unsupported)
     }
+}
+
+/// Whether a box's looks are all that change between two props, and in a way the painter's chunks
+/// do not depend on: not whether the box is a group of its own (opacity) and not an outline,
+/// which is painted at the end of the stacking context it is in.
+fn calm(old: &crate::props::BoxProps, new: &crate::props::BoxProps) -> bool {
+    // A box that clips cuts its descendants by its rounded corners, which are in their chunks.
+    let clip_kept = !old.clips() || old.paint.same_corners(&new.paint);
+    clip_kept
+        && old.opacity == new.opacity
+        && old.input.visible == new.input.visible
+        && old.paint.outline.is_none()
+        && new.paint.outline.is_none()
 }
 
 fn list_for(
