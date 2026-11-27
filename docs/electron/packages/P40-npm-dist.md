@@ -202,6 +202,7 @@ asar archive (<记录里的> vs <实际的>)`；三种都是进程以 `0xFFFF700
 - **范围是 exe 目录之下的每一个归档**（`Archive::RelativePath()` 有值，即在 `DIR_ASSETS` 之下），不只是 `resources/app.asar`：`app.asar` 里 `require('resources/plugins.asar/x.js')` 或默认应用读 `default_app.asar` 时，这些归档同样查记录，没有记录就是 `FATAL … Failed to find file integrity info for <相对路径>`。exe 目录之外的归档（例如应用放在 `userData` 里的）头和文件都不校验。Verve 在 `verve-asar` 打开每个归档时调用 P40 给的头校验钩子，由它决定这个归档在不在范围内。
 - **记录项**：`file` 非空、`alg` 是 `sha256`（不分大小写）、`value` 非空才算一条记录，别的项被 Electron 跳过（于是该归档按「没有记录」处理）。空的 `alg` 不是 SHA-256。
 - **文件摘要只对头已校验的归档查**（`header_validated_`），并且在这样的归档里，每个**打包的**（非 `unpacked`）文件都必须带 `integrity`：`algorithm` 为 `"SHA256"`、有 `hash`、`blockSize > 0` 和 `blocks`；缺哪一样都是 `FATAL … Failed to read integrity for file in ASAR archive`，不是放行。Electron 在取这个文件的信息时就死（`stat` 也算），Verve 同样在 `stat`、读取、取路径时报。`unpacked` 的文件不查。
+- **打不开的归档不是应用。** Electron 39.2.0 的 `lib/browser/init.ts` 在 `OnlyLoadAppFromAsar` 下对 `app.asar` 做 `if (!getOrCreateArchive(packagePath)) continue;`，最后报 `Unable to find a valid app`（CVE-2023-44402 的修复）。Verve 同：打包的应用在任一 fuse（`OnlyLoadAppFromAsar`、完整性）打开时，`resources/app.asar` 必须以归档打开成功，是目录、不是归档、读不了都拒绝，不退到磁盘上当文件夹读。校验的宿主下，exe 目录之下任何以 `.asar` 结尾的名字是目录或打不开，同样被拒（**比 Electron 严**：Electron 对这样的名字会让 `fs` 当普通文件夹，这里不行；这是有意的）。归档按真实路径缓存，换一种写法（大小写、`..`、`\\?\`、macOS 上 `MacOS/..`）拿到的是同一个已检查的归档。macOS 的 `resources` 是 `Contents/Resources`，不含 `MacOS/..`。
 - Linux 上这些都不查（`#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)`）。
 
 必须防止 LTO 把这段数据优化掉（`#[used]` + `#[unsafe(link_section)]`，并用测试在 release 二进制里搜索哨兵）。
