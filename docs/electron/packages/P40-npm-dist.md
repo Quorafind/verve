@@ -233,7 +233,7 @@ ELECTRON_CUSTOM_DIR=electron-v{{ version }}
 - 内置 JIT 时（P01/P42 决定是否默认开启 `jit` feature），硬化运行时必须带 `com.apple.security.cs.allow-jit`
   （仓库 `ci/macos/allow-jit.entitlements`）。electron-builder 默认的 `entitlements.mac.plist` 已含该项，文档里提醒
   自定义 entitlements 的用户保留它。
-- CI 用 ad-hoc 签名跑 `ci/macos/jit-probe.sh` 同款验证：签名后的 `Electron.app` 启动并编译热函数。
+- CI 用 ad-hoc 签名跑 `ci/macos/jit-probe.sh` 同款验证：签名后的 `Electron.app` 启动并编译热函数。签名在 `assemble-dist` 之后做（那时 `Info.plist` 和占位 Helper 才齐），不签单独的二进制：先签各个 Helper，再签 `Electron.app`。
 - 公证（notarization）由用户自己的打包流程负责；我们的 Release 资产只做 ad-hoc 签名（与官方 zip 一致，官方 zip 是签名过的——
   记录这一差异，评估是否需要 Developer ID 签名）。
 
@@ -243,10 +243,10 @@ ELECTRON_CUSTOM_DIR=electron-v{{ version }}
 |---|---|---|
 | `x86_64-pc-windows-msvc` | windows-latest | 主平台，跑全部无头测试 + 体积门禁 |
 | `aarch64-pc-windows-msvc` | windows-latest 交叉（或 windows-11-arm） | 只构建 + 冒烟 |
-| `aarch64-apple-darwin` / `x86_64-apple-darwin` | macos-14 / macos-13 | 构建、签名、jit 探针；可选再 `lipo` 出 universal |
+| `aarch64-apple-darwin` / `x86_64-apple-darwin` | macos-14 / macos-14（装 Rosetta，与 `macos-jit.yml` 相同；GitHub 已于 2025 年 12 月停掉 macos-13，最后一个 Intel 镜像） | 构建、`ci/macos/jit-probe.sh`、对**整个 `Electron.app`**（先 Helper，再 bundle）做 ad-hoc 签名并 `codesign --verify --strict`；可选再 `lipo` 出 universal |
 | `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` | ubuntu-22.04 / ubuntu-22.04-arm | glibc 基线写明（以 runner 为准）；GPUI 依赖的 X11/Wayland 开发包在 workflow 里装 |
 
-每个 job：`cargo build --release -p verve-gpui --bin electron` → 组装 `dist/` → 打 zip → 计算 SHA-256 →
+每个 job：先检查 `build` 输入是正整数（输入只经环境变量进入 shell），`permissions: contents: read`；`cargo build --release -p verve-gpui --bin electron` → 体积 → 用 `VERVE_RELEASE_EXE` 跑 `release_exe.rs` 的 `--ignored` 测试（哨兵、资源、节：这是 fuse 线能活过 LTO 的唯一检查）→ 组装 `dist/` → 打 zip → 计算 SHA-256 →
 无头冒烟（`electron tests/electron/apps/hello` 退出码 0，P00 的 hello 夹具）→ 体积报告（P01 脚本，超过硬上限即失败）。
 汇总 job：生成 `SHASUMS256.txt`、组装 npm 主包和 6 个平台包、`npm publish --dry-run`（真正发布手动触发）。
 
