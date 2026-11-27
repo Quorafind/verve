@@ -50,8 +50,8 @@ pub fn render_with(
         list,
         images,
         pages: Vec::new(),
-        vectors: Vec::new(),
-        rasters: Vec::new(),
+        vectors: Default::default(),
+        rasters: Default::default(),
         mask: None,
     };
     for command in &plan::plan(list, offset_of).commands {
@@ -522,9 +522,9 @@ mod tests {
     fn list(items: Vec<PaintItem>) -> DisplayList {
         DisplayList {
             revision: 1,
-            items,
-            rasters: Vec::new(),
-            vectors: Vec::new(),
+            items: items.into(),
+            rasters: Default::default(),
+            vectors: Default::default(),
             root: None,
             ..DisplayList::default()
         }
@@ -701,7 +701,7 @@ mod tests {
             fit: verve_layout::ObjectFit::Fill,
             frame: 0,
         }]);
-        page.vectors.push(verve_layout::VectorSpec {
+        std::sync::Arc::make_mut(&mut page.vectors).push(verve_layout::VectorSpec {
             key,
             source: std::sync::Arc::from(&source[..]),
         });

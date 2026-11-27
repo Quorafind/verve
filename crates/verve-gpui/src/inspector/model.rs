@@ -136,7 +136,8 @@ mod tests {
                 bounds,
                 cursor: Cursor::Auto,
                 app_region: None,
-            }],
+            }]
+            .into(),
             ..DisplayList::default()
         })
     }

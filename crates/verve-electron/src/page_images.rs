@@ -85,6 +85,9 @@ pub(crate) struct PageImages {
     /// When the list last changed: the pictures it draws far from the window are let go of once it
     /// has been still for [`RELEASE_AFTER`].
     list_changed: Instant,
+    /// Whether the items the last list was made of draw a picture: the same items (a scroll
+    /// changes a list and not its items) are looked at once.
+    pictured: Option<(Arc<Vec<PaintItem>>, bool)>,
     /// When (by `clock`) each decoded key stopped being named.
     idle: HashMap<ImageKey, u64>,
     clock: u64,
@@ -110,6 +113,7 @@ impl PageImages {
             hidden: None,
             listed: HashSet::new(),
             list_changed: Instant::now(),
+            pictured: None,
             idle: HashMap::new(),
             clock: 0,
             published: Arc::new(ImageTable::default()),
@@ -139,8 +143,15 @@ impl PageImages {
         (list, viewport): (Option<&DisplayList>, (f32, f32)),
     ) {
         if let Some(list) = list {
-            self.named = names_in(list, viewport);
-            self.listed = names_in(list, (0., 0.));
+            // Which pictures are near the window depends on the scroll, but a list with none is
+            // not walked for each scroll of a page of thousands of rows.
+            if self.draws_pictures(list) {
+                self.named = names_in(list, viewport);
+                self.listed = names_in(list, (0., 0.));
+            } else {
+                self.named.clear();
+                self.listed.clear();
+            }
             self.list_changed = Instant::now();
         }
         self.sync_surfaces(canvases);
@@ -196,6 +207,24 @@ impl PageImages {
         self.release_far();
         self.trim_idle();
         self.changed |= self.decoded.len() + self.vectors.len() != before;
+    }
+
+    /// Whether the items of `list` draw a picture, looked at once for the same items.
+    fn draws_pictures(&mut self, list: &DisplayList) -> bool {
+        if let Some((items, any)) = &self.pictured
+            && Arc::ptr_eq(items, &list.items)
+        {
+            return *any;
+        }
+        let any = list.items.iter().any(|item| match item {
+            PaintItem::Image { .. } => true,
+            PaintItem::Box { background, .. } => {
+                background.iter().any(|fill| picture_of(fill).is_some())
+            }
+            _ => false,
+        });
+        self.pictured = Some((Arc::clone(&list.items), any));
+        any
     }
 
     /// Gives the table the pixels of the canvases the list names, at the generation it names, and
@@ -567,9 +596,10 @@ mod tests {
                     fit: verve_layout::ObjectFit::Fill,
                     frame: 0,
                 })
-                .collect(),
-            rasters: Vec::new(),
-            vectors: Vec::new(),
+                .collect::<Vec<_>>()
+                .into(),
+            rasters: Default::default(),
+            vectors: Default::default(),
             root: None,
             ..DisplayList::default()
         }
@@ -706,7 +736,7 @@ mod tests {
     #[test]
     fn only_the_pictures_within_a_viewport_of_the_window_are_named() {
         let mut list = list_naming(&["http://h/near.png", "http://h/far.png"]);
-        if let PaintItem::Image { bounds, .. } = &mut list.items[1] {
+        if let PaintItem::Image { bounds, .. } = &mut std::sync::Arc::make_mut(&mut list.items)[1] {
             *bounds = verve_dom::Rect::new(0., 10_000., 1., 1.);
         }
         let named = names_in(&list, (100., 100.));
@@ -750,7 +780,7 @@ mod tests {
         settle(&mut images, &page, &list);
         assert_eq!(images.table().0.len(), 1);
         // Scrolled away: in the list, not named. Kept while the list is changing, then let go.
-        if let PaintItem::Image { bounds, .. } = &mut list.items[0] {
+        if let PaintItem::Image { bounds, .. } = &mut std::sync::Arc::make_mut(&mut list.items)[0] {
             *bounds = verve_dom::Rect::new(0., 10_000., 1., 1.);
         }
         images.sync(&page, &HashMap::new(), (Some(&list), (100., 100.)));

@@ -48,39 +48,84 @@ pub(crate) fn scrolls(tree: &BoxTree, index: usize) -> bool {
     tree.boxes[index].props.clips() || Some(index) == tree.html
 }
 
+/// The boxes that scroll (a clipping box, or the page), and how big the page's content is: what a
+/// scroll asks of a layout and does not change. Worked out once for each layout, so a scroll
+/// looks at the few boxes that scroll and not at every box of the page.
+pub(crate) struct Scrollers {
+    /// The indices of the boxes that scroll, in tree order.
+    pub boxes: Vec<usize>,
+    page: [f32; 2],
+}
+
+impl Scrollers {
+    pub(crate) fn of(tree: &BoxTree, laid: &Laid) -> Self {
+        Self {
+            boxes: (0..tree.boxes.len())
+                .filter(|index| scrolls(tree, *index))
+                .collect(),
+            page: page_extent(tree, laid),
+        }
+    }
+}
+
 /// The scroll offsets in effect, by node, for the scroll containers: `offset` is each box's.
-pub(crate) fn offsets(tree: &BoxTree, offset: &[[f32; 2]]) -> HashMap<NodeId, [f32; 2]> {
-    tree.boxes
+pub(crate) fn offsets(
+    tree: &BoxTree,
+    scrollers: &Scrollers,
+    offset: &[[f32; 2]],
+) -> HashMap<NodeId, [f32; 2]> {
+    scrollers
+        .boxes
         .iter()
-        .enumerate()
-        .filter(|(index, _)| scrolls(tree, *index))
-        .map(|(index, node)| (node.node, offset[index]))
+        .map(|&index| (tree.boxes[index].node, offset[index]))
         .collect()
 }
 
-/// What `place` makes of the offsets `wanted` without placing anything: how far each box is
-/// scrolled, and which boxes are frames.
+/// One scroll container as `place` makes of it.
+pub(crate) struct Scrolled {
+    pub index: usize,
+    /// How far it is scrolled, clamped to what it can reach.
+    pub offset: [f32; 2],
+    pub frame: bool,
+}
+
+/// What `place` makes of the offsets `wanted` without placing anything: how far each scroll
+/// container is scrolled, and whether it is a frame. The other boxes are at `[0, 0]` and are not
+/// frames.
 pub(crate) fn scrolling(
     tree: &BoxTree,
     laid: &Laid,
+    scrollers: &Scrollers,
     wanted: &HashMap<NodeId, [f32; 2]>,
-) -> (Vec<[f32; 2]>, Vec<bool>) {
-    let state = scroll_state(tree, laid, wanted);
-    let frame = (0..tree.boxes.len())
-        .map(|index| is_frame(tree, index, state.max_offset[index]))
-        .collect();
-    (state.offset, frame)
+) -> Vec<Scrolled> {
+    scrollers
+        .boxes
+        .iter()
+        .map(|&index| {
+            let (offset, most, _) = scroll_of(tree, laid, scrollers, wanted, index);
+            Scrolled {
+                index,
+                offset,
+                frame: is_frame(tree, index, most),
+            }
+        })
+        .collect()
 }
 
 /// Places the boxes with the scroll offsets `wanted` (by node, clamped to what each box can
 /// scroll to).
-pub(crate) fn place(tree: &BoxTree, laid: &Laid, wanted: &HashMap<NodeId, [f32; 2]>) -> Placed {
+pub(crate) fn place(
+    tree: &BoxTree,
+    laid: &Laid,
+    scrollers: &Scrollers,
+    wanted: &HashMap<NodeId, [f32; 2]>,
+) -> Placed {
     let count = tree.boxes.len();
     let ScrollState {
         offset,
         max_offset,
         content,
-    } = scroll_state(tree, laid, wanted);
+    } = scroll_state(tree, laid, scrollers, wanted);
     let frame: Vec<bool> = (0..count)
         .map(|index| is_frame(tree, index, max_offset[index]))
         .collect();
@@ -144,50 +189,63 @@ pub(crate) fn place(tree: &BoxTree, laid: &Laid, wanted: &HashMap<NodeId, [f32; 
 
 /// How far each scroll container is scrolled (the wanted offset clamped to what it can reach), how
 /// far it can scroll, and how big its content is.
-fn scroll_state(tree: &BoxTree, laid: &Laid, wanted: &HashMap<NodeId, [f32; 2]>) -> ScrollState {
+fn scroll_state(
+    tree: &BoxTree,
+    laid: &Laid,
+    scrollers: &Scrollers,
+    wanted: &HashMap<NodeId, [f32; 2]>,
+) -> ScrollState {
     let count = tree.boxes.len();
-    let page = page_extent(tree, laid);
     let (mut offset, mut max_offset, mut content) = (
         vec![[0.; 2]; count],
         vec![[0.; 2]; count],
         vec![[0.; 2]; count],
     );
-    for (index, node) in tree.boxes.iter().enumerate() {
-        let is_page = Some(index) == tree.html;
-        if !node.props.clips() && !is_page {
-            continue;
-        }
-        let (size, client) = if is_page {
-            (page, [tree.viewport.0, tree.viewport.1])
-        } else {
-            (laid.scroll_size(index), laid.client(index))
-        };
-        let most = [(size[0] - client[0]).max(0.), (size[1] - client[1]).max(0.)];
-        let wants = wanted.get(&node.node).copied().unwrap_or([0.; 2]);
-        let axes_scroll = if is_page {
-            [true; 2]
-        } else {
-            [
-                node.props.overflow[0].clips(),
-                node.props.overflow[1].clips(),
-            ]
-        };
-        let clamp = |axis: usize| {
-            if axes_scroll[axis] {
-                wants[axis].clamp(0., most[axis])
-            } else {
-                0.
-            }
-        };
-        offset[index] = [clamp(0), clamp(1)];
-        max_offset[index] = most;
-        content[index] = size;
+    for &index in &scrollers.boxes {
+        (offset[index], max_offset[index], content[index]) =
+            scroll_of(tree, laid, scrollers, wanted, index);
     }
     ScrollState {
         offset,
         max_offset,
         content,
     }
+}
+
+/// One scroll container: how far it is scrolled (the wanted offset clamped), how far it can
+/// scroll, and how big its content is.
+fn scroll_of(
+    tree: &BoxTree,
+    laid: &Laid,
+    scrollers: &Scrollers,
+    wanted: &HashMap<NodeId, [f32; 2]>,
+    index: usize,
+) -> ([f32; 2], [f32; 2], [f32; 2]) {
+    let node = &tree.boxes[index];
+    let is_page = Some(index) == tree.html;
+    let (size, client) = if is_page {
+        (scrollers.page, [tree.viewport.0, tree.viewport.1])
+    } else {
+        (laid.scroll_size(index), laid.client(index))
+    };
+    let most = [(size[0] - client[0]).max(0.), (size[1] - client[1]).max(0.)];
+    let wants = wanted.get(&node.node).copied().unwrap_or([0.; 2]);
+    let axes_scroll = if is_page {
+        [true; 2]
+    } else {
+        [
+            node.props.overflow[0].clips(),
+            node.props.overflow[1].clips(),
+        ]
+    };
+    let clamp = |axis: usize| {
+        if axes_scroll[axis] {
+            wants[axis].clamp(0., most[axis])
+        } else {
+            0.
+        }
+    };
+    ([clamp(0), clamp(1)], most, size)
 }
 
 /// Per box: how far it is scrolled, how far it can scroll, and how big its content is.

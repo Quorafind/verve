@@ -118,6 +118,12 @@ fn scroll(handler: &str, name: &str) {
             let published = guest.publish(n as u64 + 2, true);
             let viewed = began_view.elapsed();
             assert!(published.is_some(), "the scroll was published");
+            // A wheel that moved nothing is not a fast one: the list is at the offset it was due.
+            assert_eq!(
+                guest.eval("list.scrollTop").unwrap(),
+                ((n + 1) as f32 * 11.).to_string(),
+                "step {n}"
+            );
             input.push(millis(heard));
             view.push(millis(viewed));
             both.push(millis(heard + viewed));
@@ -126,6 +132,14 @@ fn scroll(handler: &str, name: &str) {
             guest.eval("list.scrollTop").unwrap(),
             (FRAMES as f32 * 11.).to_string()
         );
+        // The page the scrolls made is the page of a layout from nothing at that offset: the
+        // view's list says the list is where it should be.
+        let list_view = guest.publish(FRAMES as u64 + 3, true);
+        if let Some(view) = list_view {
+            let list_node = guest.find("#list").expect("the list");
+            let scrolls = &view.display_list.expect("a list").scrolls;
+            assert_eq!(scrolls.get(&list_node), Some(&[0., FRAMES as f32 * 11.]));
+        }
         report(&format!("renderer wheel [{name}] input and tick"), input);
         report(&format!("renderer wheel [{name}] publish"), view);
         report(&format!("renderer wheel [{name}] both"), both);

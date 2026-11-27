@@ -230,7 +230,7 @@ fn sorted_rects(engine: &LayoutEngine) -> Vec<(NodeId, Rect)> {
 fn same(kept: &LayoutEngine, fresh: &LayoutEngine) -> Result<(), String> {
     let (a, b) = (kept.display_list(), fresh.display_list());
     if a.items != b.items {
-        let at = a.items.iter().zip(&b.items).position(|(x, y)| x != y);
+        let at = a.items.iter().zip(b.items.iter()).position(|(x, y)| x != y);
         return Err(format!(
             "the display lists differ: {} and {} items, first difference at {at:?}: {:?} against {:?}",
             a.items.len(),
@@ -277,6 +277,32 @@ fn same(kept: &LayoutEngine, fresh: &LayoutEngine) -> Result<(), String> {
     };
     if sorted(kept) != sorted(fresh) {
         return Err("the fragments differ".to_owned());
+    }
+    Ok(())
+}
+
+/// The wheel of a list that has its chunks (which a walk over the point leaves out) is the wheel
+/// of the same list walked whole.
+fn wheel_agrees(kept: &LayoutEngine) -> Result<(), String> {
+    let list = kept.display_list();
+    let whole = verve_layout::DisplayList {
+        chunks: Default::default(),
+        ..(*list).clone()
+    };
+    for x in [10., 150., 400., 790.] {
+        for y in [10., 100., 200., 300., 500., 599.] {
+            for by in [[0., 60.], [0., -60.], [30., 0.], [0., 5000.]] {
+                let (a, b) = (
+                    list.wheel(x, y, by, &|_| None),
+                    whole.wheel(x, y, by, &|_| None),
+                );
+                if a != b {
+                    return Err(format!(
+                        "a wheel at ({x}, {y}) by {by:?}: {a:?} against {b:?}"
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -338,7 +364,7 @@ impl Kept {
             .update_with_stats(&update.snapshot, &Changes::default())
             .relayout_nodes;
         fresh.set_selection(selection);
-        if let Err(why) = same(&self.engine, &fresh) {
+        if let Err(why) = same(&self.engine, &fresh).and_then(|()| wheel_agrees(&self.engine)) {
             panic!(
                 "{why}
 script: {script}"
@@ -383,6 +409,22 @@ fn a_scroll_lays_nothing_out_and_rebuilds_no_chunk() {
         let after = page.edit("document.getElementById('scroller').scrollTop = 70;");
         assert_eq!(after.rebuilt_chunks, 0, "{after:?}");
         assert_eq!(page.engine.scroll_offset(page.scroller()), [0., 70.]);
+    });
+}
+
+/// The list a scroll makes is the one before it with another table of offsets: it does not copy
+/// the items, the chunks or the specs.
+#[test]
+fn a_scroll_shares_the_items_of_the_list_it_comes_from() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let before = page.engine.display_list();
+        page.edit("document.getElementById('scroller').scrollTop = 40;");
+        let after = page.engine.display_list();
+        assert_ne!(before.revision, after.revision);
+        assert!(Arc::ptr_eq(&before.items, &after.items));
+        assert!(Arc::ptr_eq(&before.chunks, &after.chunks));
+        assert_ne!(before.scrolls, after.scrolls);
     });
 }
 
@@ -627,7 +669,7 @@ fn after_random_edits_the_kept_engine_is_the_fresh_one() {
                 let mut fresh = engine();
                 fresh.update(&update.snapshot, &Changes::default());
                 fresh.set_selection(selection);
-                if let Err(why) = same(&kept, &fresh) {
+                if let Err(why) = same(&kept, &fresh).and_then(|()| wheel_agrees(&kept)) {
                     panic!("seed {seed}, floats {floats}, step {step}: {why}\nscript: {script}");
                 }
             }
