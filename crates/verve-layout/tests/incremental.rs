@@ -368,3 +368,52 @@ fn after_random_edits_the_kept_engine_is_the_fresh_one() {
         assert!(skipped > 0, "no edit was skipped");
     });
 }
+
+#[test]
+fn what_is_placed_within_a_window_is_all_that_can_be_seen_in_it() {
+    on_page(|| {
+        let page = Kept::new();
+        let list = page.engine.display_list();
+        let window = Rect::new(0., 0., 800., 100.);
+        let all = list.placed(&|_| None);
+        let within = list.placed_within(&|_| None, window);
+        assert!(
+            within.len() < all.len(),
+            "{} of {}",
+            within.len(),
+            all.len()
+        );
+        // A box that paints nothing where the window is, whose hitbox is: the pointer is over it.
+        let big = {
+            let dom = page.document.dom();
+            dom.query(dom.document, "#big").unwrap()
+        };
+        assert!(
+            within.iter().any(|placed| matches!(
+                placed.item,
+                verve_layout::PaintItem::Hitbox { node, .. } if *node == big
+            )),
+            "the hitbox of a box that takes the pointer in the window was left out"
+        );
+        let kept = |placed: &verve_layout::Placed| {
+            within
+                .iter()
+                .any(|other| std::ptr::eq(other.item, placed.item))
+        };
+        for placed in &all {
+            let Some(extent) = placed.item.extent() else {
+                continue;
+            };
+            let at = placed.in_window(extent);
+            let seen = at.intersection(&window).is_some()
+                && placed
+                    .clip
+                    .is_none_or(|clip| at.intersection(&clip).is_some());
+            assert!(
+                !seen || kept(placed),
+                "left out though it shows: {:?}",
+                placed.item
+            );
+        }
+    });
+}
