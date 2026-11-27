@@ -28,7 +28,7 @@ impl Document {
         while let Some(node) = at {
             let found = dom.get(node)?;
             if matches!(found.tag(), Some("input" | "textarea")) {
-                let live = found.draft.is_some() && found.attr("disabled").is_none();
+                let live = found.draft.is_some() && !dom.is_disabled(node);
                 return live.then_some(node);
             }
             at = dom.parent(node);

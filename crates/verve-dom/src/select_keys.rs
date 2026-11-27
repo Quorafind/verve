@@ -102,7 +102,7 @@ impl Document {
         found.tag() == Some("select")
             && found.attr("multiple").is_none()
             && rows.is_none_or(|rows| rows <= 1)
-            && found.attr("disabled").is_none()
+            && !state.dom.is_disabled(node)
     }
 
     /// The drop-down, or the colour, date or time input, a person asked to open since this was

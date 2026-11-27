@@ -117,7 +117,7 @@ fn range_under(dom: &Dom, target: NodeId) -> Option<NodeId> {
     let found = dom.get(target)?;
     let is = found.tag() == Some("input")
         && crate::bind::element::input_type(dom, target) == "range"
-        && found.attr("disabled").is_none();
+        && !dom.is_disabled(target);
     is.then_some(target)
 }
 

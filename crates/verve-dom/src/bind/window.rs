@@ -1066,7 +1066,7 @@ pub fn form_entries(
             let Some(name) = node.attr("name").filter(|n| !n.is_empty()) else {
                 continue;
             };
-            if node.attr("disabled").is_some() {
+            if dom.is_disabled(control) {
                 continue;
             }
             match node.tag() {

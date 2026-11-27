@@ -30,6 +30,7 @@ pub mod canvas;
 mod clipboard;
 mod cookies;
 pub mod css;
+mod disabled;
 pub mod dom;
 mod drag;
 mod editing;
@@ -1068,7 +1069,7 @@ impl Document {
         let Some(node) = dom.get(id) else {
             return false;
         };
-        if node.attr("readonly").is_some() || node.attr("disabled").is_some() {
+        if node.attr("readonly").is_some() || dom.is_disabled(id) {
             return false;
         }
         match node.tag() {
@@ -1514,9 +1515,7 @@ impl Document {
     pub fn choose_option(&self, runtime: &mut verve::Runtime, select: NodeId, index: usize) {
         let changed = bind::node::with_dom(runtime.context(), |dom| {
             let option = *dom.listed_options(select).get(index)?;
-            let select_off = dom
-                .get(select)
-                .is_some_and(|n| n.attr("disabled").is_some());
+            let select_off = dom.is_disabled(select);
             if select_off
                 || dom.option_disabled(option)
                 || dom.selected_option(select) == Some(option)

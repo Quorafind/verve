@@ -184,3 +184,53 @@ fn a_space_within_a_second_of_typing_is_part_of_a_list_boxs_search_and_otherwise
     press(&mut quiet, &Key::char(' '));
     assert_eq!(chosen(&mut quiet), "", "the chosen row, toggled off");
 }
+
+#[test]
+fn a_control_in_a_disabled_fieldset_is_disabled_except_in_its_first_legend() {
+    let mut page = Page::new(Options::default());
+    page.eval(
+        "document.body.innerHTML = '<fieldset id=f disabled><legend><input id=in_legend></legend>' +
+           '<legend><input id=in_second></legend><input id=text><select id=s><option id=o>a</select>' +
+           '<fieldset><input id=nested></fieldset></fieldset><input id=outside>';
+         globalThis.state = (id) => document.getElementById(id).matches(':disabled');",
+    );
+    for (id, disabled) in [
+        ("in_legend", false),
+        ("in_second", true),
+        ("text", true),
+        ("s", true),
+        // An option is disabled by its own attribute or its optgroup's, not by the fieldset.
+        ("o", false),
+        ("nested", true),
+        ("outside", false),
+    ] {
+        assert_eq!(
+            page.eval(&format!("state('{id}')")),
+            disabled.to_string(),
+            "{id}"
+        );
+    }
+    // A disabled control is left out of the form's data, in a fieldset as by its own attribute.
+    page.eval(
+        "document.body.insertAdjacentHTML('beforeend', '<form id=fm><fieldset disabled>' +
+           '<input name=a value=1></fieldset><input name=b value=2></form>')",
+    );
+    assert_eq!(
+        page.eval("new FormData(document.getElementById('fm')).get('a')"),
+        "null"
+    );
+    assert_eq!(
+        page.eval("new FormData(document.getElementById('fm')).get('b')"),
+        "2"
+    );
+    // A disabled control cannot be focused or typed in, and its own `disabled` stays false.
+    page.eval("document.getElementById('text').focus()");
+    assert_eq!(page.eval("document.activeElement.id"), "");
+    assert_eq!(
+        page.eval("document.getElementById('text').disabled"),
+        "false"
+    );
+    page.eval("document.getElementById('f').removeAttribute('disabled')");
+    page.eval("document.getElementById('text').focus()");
+    assert_eq!(page.eval("document.activeElement.id"), "text");
+}
