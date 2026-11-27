@@ -56,6 +56,7 @@ pub fn parse(args: Vec<OsString>, exe: &Path, env: &Env) -> Result<Launch, Strin
 | `-i` / `--interactive` | 打印 "REPL is not supported by Verve"，退出 1 |
 | `-r <module>` / `--require <module>` | 主进程入口执行前先 `require` 它（可多次） |
 | 第一个非开关参数是目录 | 读 `<dir>/package.json`：`main` 字段（缺省 `index.js`），按 Node 规则解析（无扩展名补 `.js`、目录取 `index.js`）；没有 package.json 但有 `index.js` 照样运行（名字是 `Electron`；39.8.10 观测）；两者都没有才报错 `Unable to find Electron app at <dir>` 退出 1 |
+| 是 `.asar` 文件，或 `.asar` 里的目录（P40 第 12.1 节，Electron 39.8.10 观测） | 与文件夹同样处理：读归档里的 `package.json`、按 Node 规则解析 `main`；`app_path` = 给出的路径（`app.getAppPath()` 是它），`__dirname` 在归档里；`package.json` 解析不了报 `Unable to parse …`，退出 1（文件夹应用同） |
 | 是 `.js`/`.cjs`/`.mjs` 文件 | 直接作入口，`app_path` = 文件所在目录（与 Electron 一致：`app.getAppPath()` 是该目录） |
 | 是 `http(s):`/`file:` URL 或 `.html` 文件 | `OpenUrl` |
 | 无参数 | `DefaultApp` |
@@ -236,6 +237,8 @@ Verve 发行目录自己的 `resources`，P40 保证它存在，里面可以没�
 `DefaultApp`：开一个 800×600 窗口，加载内嵌的一页 HTML（Rust 字符串常量；它是**页面内容**，不是 JS 垫片，
 允许），显示 Verve/Electron/Node 版本和用法。`OpenUrl`：开窗口 `loadURL(url)`。两者 `process.defaultApp = true`，
 窗口全关后退出。
+
+**拖放（P40 第 12.2 节，Verve 的增补）**：Electron 39.8.10 的默认应用没有拖放处理；Verve 的欢迎页（只有它，`OpenUrl` 的页面不是）接受拖入 `.asar`、应用文件夹或 `package.json`，用新进程 `process.execPath <路径>` 启动该应用，错误显示在页面上。欢迎页因此带 `nodeIntegration`。
 
 ### 其他包登记的启动器需求（总控注）
 
