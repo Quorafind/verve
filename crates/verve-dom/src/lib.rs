@@ -709,11 +709,21 @@ impl Document {
     }
 
     fn pointer_target(&self, pointer: &Pointer) -> NodeId {
-        let state = self.laid();
-        hit_test(&state, pointer.x, pointer.y)
-            .first()
-            .copied()
-            .unwrap_or(state.dom.body)
+        let hit = {
+            let state = self.laid();
+            hit_test(&state, pointer.x, pointer.y)
+                .first()
+                .copied()
+                .unwrap_or(state.dom.body)
+        };
+        self.event_target(hit, pointer)
+    }
+
+    /// What a pointer event at `pointer` is for when it landed on `node`, whoever found `node`
+    /// (the hit test here, or a drawer's hitboxes): the row's `<option>` over a list box, the node
+    /// itself anywhere else. A drawer's hitbox over a list box is the `<select>`.
+    pub(crate) fn event_target(&self, node: NodeId, pointer: &Pointer) -> NodeId {
+        self.option_under(node, pointer.y).unwrap_or(node)
     }
 
     /// The fields of a mouse event for `pointer` with `buttons` held; its `detail` is the click
@@ -774,7 +784,7 @@ impl Document {
         node: NodeId,
         pointer: &Pointer,
     ) -> bool {
-        self.press_down(runtime, node, pointer, true)
+        self.press_down(runtime, self.event_target(node, pointer), pointer, true)
     }
 
     fn press_down(
@@ -868,7 +878,7 @@ impl Document {
         node: NodeId,
         pointer: &Pointer,
     ) -> bool {
-        self.release(runtime, node, pointer)
+        self.release(runtime, self.event_target(node, pointer), pointer)
     }
 
     fn release(&self, runtime: &mut verve::Runtime, target: NodeId, pointer: &Pointer) -> bool {

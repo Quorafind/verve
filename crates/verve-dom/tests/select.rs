@@ -155,3 +155,32 @@ fn a_disabled_select_or_a_list_box_asks_for_nothing() {
         .pointer_down_on(&mut page.runtime, select, &Pointer::default());
     assert_eq!(page.document.take_open_select(), None);
 }
+
+#[test]
+fn a_space_within_a_second_of_typing_is_part_of_a_list_boxs_search_and_otherwise_toggles_the_row() {
+    let mut page = Page::new(Options::default());
+    page.eval(
+        "document.body.innerHTML = '<select id=s multiple size=4><option>a b<option>a c<option>ad<option>x</select>';
+         document.getElementById('s').focus();",
+    );
+    let chosen = |page: &mut Page| {
+        page.eval("[...document.getElementById('s').selectedOptions].map(o => o.text).join('|')")
+            .trim_matches('\'')
+            .to_owned()
+    };
+    // Electron 39.8.10 (`p32g/pick`, `typeahead_space`): `a`, Space, `c` choose "a c".
+    for letter in ['a', ' ', 'c'] {
+        press(&mut page, &Key::char(letter));
+    }
+    assert_eq!(chosen(&mut page), "a c");
+    // With nothing typed lately Space turns the active row off again.
+    let mut quiet = Page::new(Options::default());
+    quiet.eval(
+        "document.body.innerHTML = '<select id=s multiple size=4><option>a b<option>a c</select>';
+         document.getElementById('s').focus();",
+    );
+    press(&mut quiet, &Key::named("ArrowDown"));
+    assert_eq!(chosen(&mut quiet), "a b");
+    press(&mut quiet, &Key::char(' '));
+    assert_eq!(chosen(&mut quiet), "", "the chosen row, toggled off");
+}

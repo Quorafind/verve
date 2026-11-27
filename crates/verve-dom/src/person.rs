@@ -57,6 +57,7 @@ impl Document {
     /// came onto hear their events, a `:hover` rule follows, and `target` hears `pointermove` and
     /// `mousemove`.
     pub fn pointer_move_on(&self, runtime: &mut verve::Runtime, target: NodeId, pointer: &Pointer) {
+        let target = self.event_target(target, pointer);
         if self.drag_moved(runtime, target, pointer) {
             return;
         }

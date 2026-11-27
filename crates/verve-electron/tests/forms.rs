@@ -109,7 +109,19 @@ impl Page {
     }
 
     /// One press and release at `(x, y)` with the button count a click number gives.
-    fn press(&self, (x, y): (f32, f32), count: u32, shift: bool) {
+    fn press(&self, at: (f32, f32), count: u32, shift: bool) {
+        self.press_on(at, count, shift, None);
+    }
+
+    /// [`Page::press`] with the node the shell's hitboxes found under the pointer, as the window
+    /// sends it (`None` leaves the finding to the page).
+    fn press_on(
+        &self,
+        (x, y): (f32, f32),
+        count: u32,
+        shift: bool,
+        target: Option<verve_dom::NodeId>,
+    ) {
         let modifiers = Modifiers {
             shift,
             ..Modifiers::default()
@@ -126,7 +138,7 @@ impl Page {
             self.send(ToRendererInput::Pointer {
                 kind,
                 pointer,
-                target: None,
+                target,
             });
         }
     }
@@ -973,13 +985,56 @@ impl Page {
 #[test]
 fn clicking_a_row_of_a_list_box_picks_it_and_says_input_and_change_before_the_click() {
     let page = launch();
+    // The click is on the row: its target is the option, which has no id (Electron 39.8.10,
+    // `p32f/lb2`), where `input` and `change` are on the select.
     page.click(page.row("lb", 4., 2));
-    page.says("heard.join()", "input#lb,change#lb,click#lb");
+    page.says("heard.join()", "input#lb,change#lb,click#");
     assert_eq!(page.chosen("lb"), "C");
     page.eval("heard.length = 0");
     page.click(page.row("lb", 4., 0));
-    page.says("heard.join()", "input#lb,change#lb,click#lb");
+    page.says("heard.join()", "input#lb,change#lb,click#");
     assert_eq!(page.chosen("lb"), "A");
+}
+
+#[test]
+fn the_mouse_events_of_a_list_box_target_the_option_under_the_pointer() {
+    let page = launch();
+    // Electron 39.8.10 (`p32f/lb2`, `target`): `mousedown`, `mouseup` and `click` say OPTION.
+    page.eval(
+        "globalThis.seen = []; for (const kind of ['mousedown', 'mouseup', 'click'])          document.getElementById('lb').addEventListener(kind, (e) =>          seen.push(kind + ':' + e.target.tagName + ':' + e.target.text)); 0",
+    );
+    page.click(page.row("lb", 4., 2));
+    page.says(
+        "seen.join(' ')",
+        "mousedown:OPTION:C mouseup:OPTION:C click:OPTION:C",
+    );
+}
+
+#[test]
+fn the_mouse_events_of_a_list_box_target_the_option_when_the_shell_names_the_select() {
+    let page = launch();
+    // The window's hitbox over a list box is the select (its rows are text, not boxes), and it
+    // sends that node with each pointer message. The row is still the target.
+    page.eval(
+        "globalThis.seen = []; for (const kind of ['mousedown', 'mouseup', 'click', 'mousemove'])          document.getElementById('lb').addEventListener(kind, (e) =>          seen.push(kind + ':' + e.target.tagName + ':' + e.target.text)); 0",
+    );
+    let (x, y) = page.row("lb", 4., 2);
+    let select = page.node_of("lb");
+    let pointer = Pointer {
+        x,
+        y,
+        ..Pointer::default()
+    };
+    page.send(ToRendererInput::Pointer {
+        kind: PointerKind::Move,
+        pointer,
+        target: Some(select),
+    });
+    page.press_on((x, y), 1, false, Some(select));
+    page.says(
+        "seen.join(' ')",
+        "mousemove:OPTION:C mousedown:OPTION:C mouseup:OPTION:C click:OPTION:C",
+    );
 }
 
 #[test]
@@ -993,7 +1048,7 @@ fn a_list_box_has_no_choice_until_a_row_is_picked_and_the_first_row_can_be_picke
         ",-1,0"
     );
     page.click(page.row("ls", 3., 0));
-    page.says("heard.join()", "input#ls,change#ls,click#ls");
+    page.says("heard.join()", "input#ls,change#ls,click#");
     assert_eq!(
         page.text(&format!("{state}(document.getElementById('ls'))")),
         "A,0,1"
@@ -1074,6 +1129,9 @@ fn dragging_over_rows_follows_the_pointer_and_the_page_hears_change_once_when_it
     page.drag_to(page.row("lb", 4., 1));
     assert_eq!(page.chosen("lb"), "AB");
     page.press_at(page.row("lb", 4., 1), PointerKind::Up, Modifiers::default());
+    // The press was on row A and the release is on row B, so the click goes to their nearest
+    // common ancestor, the select (UI Events: not observed in Electron, the `lb2` drag probe logs
+    // selections only). A click on one row keeps `click#`, the option, in the tests above.
     page.says("heard.join()", "input#lb,change#lb,click#lb");
     assert_eq!(page.chosen("lb"), "AB");
 }
@@ -1161,12 +1219,12 @@ fn the_rows_of_a_list_box_are_where_its_border_padding_and_line_height_put_them(
     // A box that guessed 1px and its height over its rows would be a different row.
     let at = |row| page.row_in("lp", (8., 22.), row);
     page.click(at(2));
-    page.says("heard.join()", "input#lp,change#lp,click#lp");
+    page.says("heard.join()", "input#lp,change#lp,click#");
     assert_eq!(page.chosen("lp"), "C");
     page.click(at(7));
     page.until("document.getElementById('lp').value", "\"H\"");
-    // A page is `size` less one, whatever the height (Chromium's `ListBoxSize() - 1`, from its
-    // source and not observed): from A, Page Down reaches D.
+    // A page is `size` less one, whatever the height (Electron 39.8.10, `p32g/pick`: the same box
+    // pages A, D, G): from A, Page Down reaches D.
     page.key("Home", Modifiers::default());
     page.says("document.getElementById('lp').value", "A");
     page.key("PageDown", Modifiers::default());
