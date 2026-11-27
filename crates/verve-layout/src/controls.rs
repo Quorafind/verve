@@ -42,10 +42,17 @@ const SELECT_ARROW: f32 = 20.;
 const SELECT_LIST_BAR: f32 = 19.;
 /// Chromium's default accent colour for form controls.
 const ACCENT: Rgba = [0., 117. / 255., 1., 1.];
+/// The colour of a placeholder, in bytes.
+const PLACEHOLDER_BYTES: [u8; 3] = [117, 117, 117];
 /// The colour of a placeholder.
-const PLACEHOLDER: &str = "#757575";
+pub const PLACEHOLDER: Rgba = [
+    PLACEHOLDER_BYTES[0] as f32 / 255.,
+    PLACEHOLDER_BYTES[1] as f32 / 255.,
+    PLACEHOLDER_BYTES[2] as f32 / 255.,
+    1.,
+];
 /// What a character of a password is shown as.
-const BULLET: &str = "\u{2022}";
+pub const BULLET: char = '\u{2022}';
 
 /// What the shell draws of a control besides its box and text.
 #[derive(Clone, Debug, PartialEq)]
@@ -255,7 +262,7 @@ pub(crate) fn shown_text(snapshot: &Snapshot, node: NodeId) -> Option<(String, A
         Sort::Text { password } => {
             let value = dom.value(node);
             let shown = if password {
-                BULLET.repeat(value.chars().count())
+                BULLET.to_string().repeat(value.chars().count())
             } else {
                 value
             };
@@ -304,7 +311,8 @@ pub(crate) fn shown_text(snapshot: &Snapshot, node: NodeId) -> Option<(String, A
         && let Some(hint) = placeholder.filter(|hint| !hint.is_empty())
     {
         let mut style = base;
-        style.insert("color".into(), PLACEHOLDER.into());
+        let [r, g, b] = PLACEHOLDER_BYTES;
+        style.insert("color".into(), format!("rgb({r}, {g}, {b})"));
         return Some((hint.to_owned(), Arc::new(style)));
     }
     Some((text, plain))
@@ -892,7 +900,7 @@ impl<'a> Field<'a> {
         let password = matches!(sort_of(snapshot, node), Some(Sort::Text { password: true }));
         let single = matches!(sort_of(snapshot, node), Some(Sort::Text { .. }));
         let shown = if password {
-            BULLET.repeat(value.chars().count())
+            BULLET.to_string().repeat(value.chars().count())
         } else {
             value.to_owned()
         };
@@ -913,7 +921,7 @@ impl<'a> Field<'a> {
         if self.password {
             self.value
                 .get(..byte)
-                .map_or(0, |head| head.chars().count() * BULLET.len())
+                .map_or(0, |head| head.chars().count() * BULLET.len_utf8())
         } else {
             byte
         }
@@ -1099,7 +1107,7 @@ impl<'a> Field<'a> {
         if self.password {
             self.value
                 .char_indices()
-                .nth(byte / BULLET.len())
+                .nth(byte / BULLET.len_utf8())
                 .map_or(self.value.len(), |(at, _)| at)
         } else {
             byte

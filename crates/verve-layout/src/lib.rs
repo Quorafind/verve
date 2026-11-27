@@ -31,7 +31,7 @@ mod transform;
 mod tree;
 mod value;
 
-pub use controls::{ControlKind, ControlLook, DateKind, SelectOption};
+pub use controls::{BULLET, ControlKind, ControlLook, DateKind, PLACEHOLDER, SelectOption};
 pub use display_list::{
     AppRegionKind, Border, BorderLine, Cursor, DecorationKind, DisplayList, Fill, ImageKey,
     ObjectFit, PaintItem, Placed, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba, Shadow,

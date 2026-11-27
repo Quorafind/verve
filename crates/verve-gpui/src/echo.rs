@@ -26,7 +26,7 @@ use std::sync::Arc;
 use verve_dom::field::Draft;
 use verve_dom::{Key, NodeId, Snapshot};
 use verve_electron::msg::{PointerKind, ToRendererInput};
-use verve_layout::{ControlKind, DisplayList, PaintItem, Rgba, TextMeasurer};
+use verve_layout::{BULLET, ControlKind, DisplayList, PLACEHOLDER, PaintItem, TextMeasurer};
 
 /// What a person's input does to a field's text and caret.
 #[derive(Clone, Debug, PartialEq)]
@@ -205,11 +205,6 @@ fn echoable(snapshot: &Snapshot) -> Option<crate::cursor::Field> {
     let free = found.attr("maxlength").is_none() && found.attr("disabled").is_none();
     (plain && free).then_some(field)
 }
-
-/// What a placeholder is drawn in, which a typed character is not.
-const PLACEHOLDER: Rgba = [117. / 255., 117. / 255., 117. / 255., 1.];
-/// What a password shows for each character.
-const BULLET: char = '\u{2022}';
 
 /// `list` with the glyphs of the field `node` shaped again from `draft`, and its caret moved to
 /// where the draft's is. The new glyphs take the place of the first of the field's own.
