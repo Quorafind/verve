@@ -14,6 +14,27 @@ use std::path::PathBuf;
 /// the executable.
 const SENTINEL: &[u8] = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX";
 
+/// The numbers and strings of `electron.rc` are Electron's API version, which is what
+/// `process.versions.electron` and `--version` say. No release build is needed to know.
+#[test]
+fn the_resource_script_names_the_electron_version_the_runtime_reports() {
+    let rc = include_str!("../resources/windows/electron.rc");
+    let version = verve_electron::ELECTRON_VERSION;
+    let numbers = format!("{},0", version.replace('.', ","));
+    for key in ["FILEVERSION", "PRODUCTVERSION"] {
+        assert!(
+            rc.contains(&format!("{key} {numbers}")),
+            "{key} is not {numbers}"
+        );
+    }
+    for key in ["FileVersion", "ProductVersion"] {
+        assert!(
+            rc.contains(&format!("VALUE \"{key}\", \"{version}\"")),
+            "{key} is not {version}"
+        );
+    }
+}
+
 fn release_exe() -> Vec<u8> {
     let path = std::env::var_os("VERVE_RELEASE_EXE").expect("VERVE_RELEASE_EXE names the exe");
     std::fs::read(PathBuf::from(path)).unwrap()

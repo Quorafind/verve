@@ -1,5 +1,7 @@
 //! Electron's fuses: the switches a packager flips in the executable after the build
-//! (`@electron/fuses`), which `launcher::boot` and the launch's environment obey.
+//! (`@electron/fuses`), which `launcher::boot` and the launch's environment obey, except
+//! `EnableCookieEncryption` and `GrantFileProtocolExtraPrivileges`: they are read, and nothing is
+//! wired to them yet (docs P40, status).
 //!
 //! The executable carries the fuse wire where `@electron/fuses` 2.1.3 looks for it: the 32-byte
 //! sentinel, a version byte (`1`), a length byte, and one byte per fuse (`'0'` off, `'1'` on,
@@ -52,7 +54,8 @@ static SECTION: Section = Section {
 pub enum Fuse {
     /// `ELECTRON_RUN_AS_NODE` makes the executable Node.
     RunAsNode,
-    /// Cookies are encrypted on disk with `safeStorage`'s key.
+    /// Cookies are to be encrypted on disk with `safeStorage`'s key. Read, not obeyed: the cookie
+    /// jar writes them in the clear.
     EnableCookieEncryption,
     /// `NODE_OPTIONS` and `NODE_EXTRA_CA_CERTS` are read.
     EnableNodeOptionsEnvironmentVariable,
