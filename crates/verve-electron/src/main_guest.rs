@@ -53,7 +53,9 @@ impl MainGuest {
         set_up_process(&mut runtime, &hub);
         runtime.set_vfs(hub.overlay());
         let api = api::install_state(&mut runtime, Arc::clone(&hub));
-        if let Err(error) = api::process::install(runtime.context()) {
+        if let Err(error) = api::process::install(runtime.context())
+            .and_then(|()| api::linked_bindings::install(runtime.context()))
+        {
             eprintln!("electron: process could not be set up: {error}");
         }
         Self {
