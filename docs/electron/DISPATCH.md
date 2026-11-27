@@ -48,6 +48,7 @@
 | **R2** | M2 重构关卡 |
 | 4 | P31、P32、P33、P35、P15、P16 |
 | 4 续（P32 第二部分前半合并后，2026-11-27） | P32 第二部分后半、P36（两者都可能碰 `page_layout.rs` 与 `tests/forms.rs`：按函数分开，冲突时后合并者 rebase）；P33 在 P32 合并后（P33 与 P32 的回显都改 `dom_element.rs` 与 `renderer_guest.rs`）；P40 提前与它们并行（只依赖 P10，改新目录 `crates/verve-electron-npm/`、`verve-gpui` 的 build.rs 与启动器读 fuse 的一处、发行工作流，与 M3 不重叠；用户 2026-11-27 同意它从 npm registry 下载、从 GitHub 克隆公开仓库，不发布任何东西）；P41 在 P33 之后 |
+| 4 续二（P41 评审发现，2026-11-27） | P26（安全：worker 越过页面权限；P41 合并后立即派，碰 `src/worker.rs` 与渲染器的能力设置，排在 P33 之前） |
 | **R3** | M3 重构关卡 |
 | 5 | P40、P42、P41（持续）|
 | **RP** | 性能复盘：P41 跑起 L2 应用且 P64–P66 合并后（见 README「性能线」） |
