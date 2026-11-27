@@ -164,7 +164,7 @@ pub(crate) fn open(opening: Opening, display: &Display, cx: &mut AsyncApp) -> Op
     let handle = match opened {
         Ok(handle) => handle,
         Err(error) => {
-            eprintln!("electron: no window for {id}: {error}");
+            verve_electron::log::stderr_line(format_args!("electron: no window for {id}: {error}"));
             return None;
         }
     };
@@ -507,9 +507,9 @@ impl Window {
 fn user_closes(asked: &Cell<Option<Instant>>, reporter: &Reporter, inbox: &Inbox, id: WindowId) {
     match asked.get() {
         Some(since) if since.elapsed() >= UNRESPONSIVE => {
-            eprintln!(
+            verve_electron::log::stderr_line(format_args!(
                 "electron: window {id} did not answer a close for {UNRESPONSIVE:?}; closing it"
-            );
+            ));
             inbox.push(ToShell::Window {
                 window: id,
                 op: WindowOp::Destroy,
