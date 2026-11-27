@@ -58,7 +58,7 @@ fn note(hub: &Hub, severity: Severity, text: &str) {
     if log.enabled(Category::Shell, severity) {
         log.write(Category::Shell, severity, format_args!("{text}"));
     } else if severity == Severity::Error {
-        eprintln!("electron: {text}");
+        verve_electron::log::stderr_line(format_args!("electron: {text}"));
     }
 }
 

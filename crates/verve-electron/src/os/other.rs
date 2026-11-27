@@ -39,7 +39,8 @@ pub(crate) fn system_color(color: SystemColor) -> String {
 }
 
 pub(crate) fn beep() {
-    eprint!("\x07");
+    // A write that fails has nobody to tell.
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), b"\x07");
 }
 
 /// No key store yet: `safeStorage` is unavailable.

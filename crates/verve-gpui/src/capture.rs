@@ -62,7 +62,7 @@ impl Capture {
         let size = (viewport.0.round() as u32, viewport.1.round() as u32);
         let color = background.map(|c| [c.r, c.g, c.b, c.a]);
         if let Err(error) = screenshot::write(&self.path, &list, &images, size, color) {
-            eprintln!("electron: no screenshot: {error}");
+            verve_electron::log::stderr_line(format_args!("electron: no screenshot: {error}"));
             self.failed.store(true, Ordering::SeqCst);
         }
         true
@@ -71,7 +71,9 @@ impl Capture {
     fn give_up_after_a_while(&self, why: &str) -> bool {
         let gave_up = self.started.elapsed() >= GIVE_UP;
         if gave_up {
-            eprintln!("electron: no screenshot after {GIVE_UP:?}: {why}");
+            verve_electron::log::stderr_line(format_args!(
+                "electron: no screenshot after {GIVE_UP:?}: {why}"
+            ));
             self.failed.store(true, Ordering::SeqCst);
         }
         gave_up

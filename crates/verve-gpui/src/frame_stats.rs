@@ -42,14 +42,14 @@ impl FrameStats {
             self.apart.push((began - last).as_secs_f32() * 1000.);
         }
         if self.built.len() >= REPORT_EVERY {
-            eprintln!(
+            verve_electron::log::stderr_line(format_args!(
                 "frames: {} built p50 {:.2} ms p95 {:.2} ms, apart p50 {:.2} ms p95 {:.2} ms",
                 self.built.len(),
                 percentile(&mut self.built, 0.5),
                 percentile(&mut self.built, 0.95),
                 percentile(&mut self.apart, 0.5),
                 percentile(&mut self.apart, 0.95),
-            );
+            ));
             self.built.clear();
             self.apart.clear();
         }

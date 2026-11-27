@@ -300,6 +300,11 @@ macro_rules! stderr {
 }
 pub(crate) use stderr;
 
+/// A line on standard error, for crates that cannot reach [`stderr!`]; a failed write is dropped.
+pub fn stderr_line(line: fmt::Arguments) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// `println!` that ignores a failed write, for the same reason as [`stderr!`].
 macro_rules! stdout {
     ($($line:tt)+) => {{
