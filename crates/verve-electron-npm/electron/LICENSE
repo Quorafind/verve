@@ -1,12 +1,12 @@
-Verve (the executables in the @verve/electron-* packages, install.js, index.js and the changes to cli.js) is licensed under either of
+Verve (the executables in the @verve/electron-* packages, and what is Verve's own in install.js and index.js) is licensed under either of
 
   - the MIT license, in LICENSE-MIT
   - the Apache License, Version 2.0, in LICENSE-APACHE
 
 at your option (MIT OR Apache-2.0).
 
-The notice below is for the part that is not Verve's: electron.d.ts, cli.js and the layout of this package follow the `electron` npm package 39.2.0,
-which is under the MIT license:
+The notice below is for the part that is not Verve's: electron.d.ts and cli.js are the `electron` npm package 39.2.0's, unchanged (cli.js is byte for byte
+the same), and index.js, install.js and the layout of this package follow it and contain code from it, which is under the MIT license:
 
 Copyright (c) Electron contributors
 Copyright (c) 2013-2020 GitHub Inc.
