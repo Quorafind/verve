@@ -244,7 +244,7 @@ asar 内脚本的缓存键 = `归档真实路径 + 条目 offset + 条目 size +
 ### 给其他包的备注
 
 - **P10**：依赖 `verve-asar`，在主进程与每个渲染器的 runtime 上安装同一个 `Arc<AsarOverlay>`。要做的事：
-  `--verve-skip-asar-integrity` → `validate_integrity: false` 并打印警告；`on_integrity_failure` 里打印并终止进程（Electron 的 `LOG(FATAL)`）；
+  没有跳过校验的开关（P40 删除了 `--verve-skip-asar-integrity`：它只能关掉一个打包时才该决定的 fuse）；`on_integrity_failure` 里打印并终止进程（Electron 的 `LOG(FATAL)`）；
   `ELECTRON_NO_ASAR` 非空且 `process.type` 既非 `browser` 也非 `renderer` 时 `disabled: true`；fuse `EnableEmbeddedAsarIntegrityValidation` 打开时，
   用 `Archive::open(..).header_hash()` 与 exe 资源里的 `ElectronAsarIntegrity` 比对（本包只做文件摘要校验）。`process.noAsar` 由内核提供。
 - **P17**：`Runtime::materialize(path)` 给出可执行的真实路径；`cwd` 在归档内时先 `materialize`，返回 `ENOTDIR` 即报 `spawn ENOTDIR`。

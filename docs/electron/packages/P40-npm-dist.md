@@ -165,7 +165,7 @@ version, LICENSE
 | `EnableCookieEncryption` | P16 的 cookie 落盘时用 safeStorage 加密 |
 | `EnableNodeOptionsEnvironmentVariable` | 关时从环境里删掉 `NODE_OPTIONS` 和 `NODE_EXTRA_CA_CERTS`（39.8.10 观测：`process.env` 里也没有了，`--require` 不执行）；Verve 本来就不读这两个变量，开时不变 |
 | `EnableNodeCliInspectArguments` | 关时 `--inspect*` **静默忽略**（39.8.10 观测：不报错、不监听、开关仍在 `process.argv`），Verve 连 P43 的“不支持”警告也不打；开时按 P43 接受并警告 |
-| `EnableEmbeddedAsarIntegrityValidation` | 开时：`verve-asar` 校验文件摘要，P10 比对头哈希与 exe 里的完整性记录（见下）；关时**两者都不做**（Electron 39.8.10 如此；P10 原先对打包形态总是校验文件摘要，改为受此 fuse 控制，`--verve-skip-asar-integrity` 仍可关掉） |
+| `EnableEmbeddedAsarIntegrityValidation` | 开时：`verve-asar` 校验文件摘要，P10 比对头哈希与 exe 里的完整性记录（见下）；关时**两者都不做**（Electron 39.8.10 如此；P10 原先对打包形态总是校验文件摘要，改为受此 fuse 控制；**没有**命令行开关或环境变量能关掉它：fuse 是打包时的决定，Electron 没有这样的开关，所以 P10 原有的 `--verve-skip-asar-integrity` 删除，否则能写安装目录的人加一个参数就能让改过的 `app.asar` 在已签名的 exe 下静默运行） |
 | `OnlyLoadAppFromAsar` | 开时只从 `app.asar` 加载应用，不看 `resources/app/`，也不加载 `default_app.asar` 和命令行给的路径：没有 `app.asar` 时进程以非零码退出，什么也不显示（39.8.10 观测，`electron.exe` 与带路径参数两种都是） |
 | `LoadBrowserProcessSpecificV8Snapshot`、`GrantFileProtocolExtraPrivileges` | 前者无意义，读取后忽略；后者交给 P16 的 `file://` 权限 |
 
@@ -205,7 +205,7 @@ ELECTRON_CUSTOM_DIR=electron-v{{ version }}
 2. 用 Verve 的 `electron.exe` 覆盖 `<App>.exe`（保留原名）；可选用 `rcedit` 把原 exe 的图标/版本信息拷过来。
 3. 保留 `resources/app.asar` 和 `resources/app.asar.unpacked/`；Chromium 的 dll/pak 可以留着（Verve 不读），也可删。
 4. 已知限制：`app.asar.unpacked` 里的 `.node` 原生模块在 v1 不可用（P50）；启用了 ASAR 完整性 fuse 的应用需要
-   Verve 读取原 exe 的完整性资源（P10），否则用 `--verve-skip-asar-integrity` 调试开关（P10 加，打印警告）。
+   Verve 读取原 exe 的完整性资源（P10）；没有记录就让 fuse 保持关（没有跳过校验的开关，见第 7 节）。
 5. 回滚：恢复备份。
 
 ### 10. macOS 签名
