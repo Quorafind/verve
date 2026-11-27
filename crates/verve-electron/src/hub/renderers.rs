@@ -445,6 +445,7 @@ mod tests {
             applied: 0,
             update: Some(update),
             wants_frame: false,
+            gliding: Vec::new(),
             cursor: None,
             ime_rect: None,
             drop_effect: None,
