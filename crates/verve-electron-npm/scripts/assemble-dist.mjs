@@ -134,10 +134,26 @@ function defaultApp (resources) {
   packFolder(path.join(ROOT, 'default_app'), path.join(resources, 'default_app.asar'));
 }
 
+// Empties `out` for a new dist/. Only a folder that is empty, or was a dist/ of ours (it has the
+// `version` file), is emptied: `--out .` or `--out ~` must not delete what is there.
+function clean (out) {
+  if (fs.existsSync(out)) {
+    const here = process.cwd().toLowerCase();
+    const inside = (parent, child) => !path.relative(parent, child).startsWith('..') && !path.isAbsolute(path.relative(parent, child));
+    if (inside(out.toLowerCase(), here) || inside(out.toLowerCase(), ROOT.toLowerCase())) {
+      throw new Error(`${out} holds the current folder or this package: refusing to empty it`);
+    }
+    if (fs.readdirSync(out).length > 0 && !fs.existsSync(path.join(out, 'version'))) {
+      throw new Error(`${out} is not empty and is not a dist/ (it has no version file): refusing to empty it`);
+    }
+  }
+  fs.rmSync(out, { recursive: true, force: true });
+}
+
 function assemble (options) {
   const [platform] = options.platform.split('-');
   const out = path.resolve(options.out);
-  fs.rmSync(out, { recursive: true, force: true });
+  clean(out);
   const license = fs.readFileSync(path.join(ROOT, 'electron', 'LICENSE'));
   put(path.join(out, 'version'), API_VERSION);
   put(path.join(out, 'LICENSE'), license);
