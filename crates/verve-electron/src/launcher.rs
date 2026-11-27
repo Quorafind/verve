@@ -9,13 +9,14 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use serde_json::Value;
 use verve::vfs::{Kind, Overlay};
-use verve_asar::{AsarOptions, AsarOverlay};
+use verve_asar::{AsarOptions, AsarOverlay, HeaderCheck};
 
 use crate::ElectronOptions;
 use crate::fuses::{Fuse, Fuses};
@@ -516,8 +517,10 @@ pub fn run_as_node(argv0: OsString, args: Vec<OsString>) -> ExitCode {
 /// # Errors
 ///
 /// A page of the default app that is not a URL or a file, and what the fuses of this executable
-/// refuse: an app that is not `resources/app.asar` under `OnlyLoadAppFromAsar`, an archive that
-/// does not match the integrity record under `EnableEmbeddedAsarIntegrityValidation`.
+/// refuse: an app that is not `resources/app.asar` under `OnlyLoadAppFromAsar`, an archive under
+/// the executable's folder that does not match the integrity record under
+/// `EnableEmbeddedAsarIntegrityValidation`. Nothing on the command line or in the environment
+/// turns a fuse off.
 pub fn boot(start: Start) -> Result<(Arc<Hub>, Program), String> {
     boot_with(start, &Fuses::embedded())
 }
@@ -527,30 +530,31 @@ pub fn boot(start: Start) -> Result<(Arc<Hub>, Program), String> {
 /// # Errors
 ///
 /// As [`boot`].
-pub fn boot_with(mut start: Start, fuses: &Fuses) -> Result<(Arc<Hub>, Program), String> {
+pub fn boot_with(start: Start, fuses: &Fuses) -> Result<(Arc<Hub>, Program), String> {
+    let integrity = fuses.is_enabled(Fuse::EnableEmbeddedAsarIntegrityValidation);
+    let check = integrity.then(|| integrity::header_check(&exe_path()));
+    boot_checked(start, fuses, check)
+}
+
+/// [`boot_with`], with the check of archive headers given: `None` when the fuse is off.
+fn boot_checked(
+    mut start: Start,
+    fuses: &Fuses,
+    header_check: Option<HeaderCheck>,
+) -> Result<(Arc<Hub>, Program), String> {
     only_asar(&start.target, fuses)?;
-    let skip_integrity = start
-        .switches
-        .iter()
-        .any(|(n, _)| n == "verve-skip-asar-integrity");
-    let packed = matches!(start.target, Target::Packaged { .. });
-    let validate =
-        packed && !skip_integrity && fuses.is_enabled(Fuse::EnableEmbeddedAsarIntegrityValidation);
-    if validate {
-        check_header_hash(&start)?;
-    }
     let overlay = Arc::new(AsarOverlay::new(AsarOptions {
-        validate_integrity: validate,
-        header_check: None,
+        validate_integrity: false,
+        header_check,
         on_integrity_failure: Some(Arc::new(|failure| {
-            eprintln!(
-                "FATAL: Integrity check failed for asar archive: {}",
-                failure.message()
-            );
+            // A write that fails has nowhere left to say so.
+            let _ = writeln!(std::io::stderr(), "FATAL: {}", failure.message());
             std::process::exit(1);
         })),
         disabled: false,
     }));
+    open_app_archive(&overlay, &start.target)?;
+    let packed = matches!(start.target, Target::Packaged { .. });
     let app_path = match &start.target {
         Target::App { app_path, .. } | Target::Packaged { app_path } => app_path.clone(),
         _ => PathBuf::from("."),
@@ -663,32 +667,24 @@ fn only_asar(target: &Target, fuses: &Fuses) -> Result<(), String> {
     }
 }
 
-/// `EnableEmbeddedAsarIntegrityValidation`: the header hash of `app.asar` against the record a
-/// packager wrote into this executable. An app folder has no hash to check.
-fn check_header_hash(start: &Start) -> Result<(), String> {
-    let Target::Packaged { app_path } = &start.target else {
+/// Opens the app's `app.asar` in the overlay the app will read it through, so that an archive the
+/// integrity fuse refuses is a failed start and not a later fatal error. It is the same open that
+/// the app's reads use: the header that was checked is the one that is read, and a file replaced
+/// after this point is not read as the new one. An app folder has no archive to open.
+fn open_app_archive(overlay: &AsarOverlay, target: &Target) -> Result<(), String> {
+    let Target::Packaged { app_path } = target else {
         return Ok(());
     };
     if !app_path.is_file() {
         return Ok(());
     }
-    if cfg!(not(any(windows, target_os = "macos"))) {
-        // Electron 39 has no integrity record to check against on Linux.
-        return Ok(());
-    }
-    let fatal = |message: String| format!("FATAL: {message}");
-    let records = integrity::embedded_records(&exe_path()).map_err(fatal)?;
-    let options = AsarOptions {
-        validate_integrity: false,
-        header_check: None,
-        on_integrity_failure: None,
-        disabled: false,
-    };
-    let archive = verve_asar::Archive::open(app_path, &options)
-        .map_err(|error| fatal(format!("{}: {error}", app_path.display())))?;
-    let hash = archive.header_hash().to_owned();
-    let base = start.resources_path.parent().unwrap_or(Path::new("."));
-    integrity::check(&records, base, app_path, &hash).map_err(fatal)
+    overlay.open(app_path).map_err(|error| {
+        let words = verve_asar::AsarError::of(&error).map_or_else(
+            || format!("{}: {error}", app_path.display()),
+            |failure| failure.message().to_owned(),
+        );
+        format!("FATAL: {words}")
+    })
 }
 
 /// The entry of a packaged app: the `main` of its `package.json`, found in its `app.asar` or
@@ -1192,29 +1188,97 @@ mod tests {
         std::fs::write(path, bytes).expect("an archive");
     }
 
-    /// Electron 39.8.10 with the fuse on and no `ELECTRONASAR` resource: `FindResource failed`, a
-    /// fatal error. The test executable has none.
-    #[test]
-    #[cfg(windows)]
-    fn an_executable_without_an_integrity_record_is_refused_under_the_integrity_fuse() {
-        let dir = scratch("no-record");
+    /// The relative path the record of `asar` would have, as a packager writes it.
+    fn record_for(file: &str, asar: &Path) -> integrity::Record {
+        let hash = verve_asar::Archive::open(asar, &AsarOptions::default())
+            .expect("an archive")
+            .header_hash()
+            .to_owned();
+        integrity::Record::new(file, "SHA256", &hash)
+    }
+
+    /// A packaged app `resources/app.asar` below a folder, and the start that runs it.
+    fn packaged_start(name: &str) -> (Start, PathBuf, PathBuf) {
+        let dir = scratch(name);
         let asar = dir.join("resources").join("app.asar");
         std::fs::create_dir_all(asar.parent().expect("a folder")).expect("a folder");
-        pack_asar(&asar, &[]);
+        pack_asar(
+            &asar,
+            &[("package.json", r#"{"main":"m.js"}"#), ("m.js", "")],
+        );
         let mut start = Start::development(dir.clone());
         start.resources_path = dir.join("resources");
-        start.target = Target::Packaged { app_path: asar };
-        let error = check_header_hash(&start).expect_err("no record to check against");
-        assert!(error.starts_with("FATAL: FindResource failed"), "{error}");
+        start.target = Target::Packaged {
+            app_path: asar.clone(),
+        };
+        (start, dir.join("electron.exe"), asar)
+    }
+
+    const FUSES_ON: &[u8] = b"10111101";
+
+    /// Electron 39.8.10 with the fuse on and no `ELECTRONASAR` resource: `FindResource failed`, a
+    /// fatal error.
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn an_executable_without_an_integrity_record_is_refused_under_the_integrity_fuse() {
+        let (start, exe, _) = packaged_start("no-record");
+        let none = integrity::header_check_with(&exe, || Err("FindResource failed.".to_owned()));
+        let Err(error) = boot_checked(start, &Fuses::from_wire(FUSES_ON), Some(none)) else {
+            panic!("an app without a record was booted");
+        };
+        assert_eq!(error, "FATAL: FindResource failed.");
+    }
+
+    /// The switch that used to turn the check off is gone: with it on the command line, an
+    /// archive whose header does not match its record is still refused.
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn a_tampered_archive_is_refused_with_or_without_the_old_skip_switch() {
+        for given in [false, true] {
+            let (mut start, exe, _) = packaged_start(&format!("tampered-{given}"));
+            if given {
+                let switch = ("verve-skip-asar-integrity".to_owned(), String::new());
+                start.switches.push(switch);
+            }
+            let record = integrity::Record::new("resources\\app.asar", "SHA256", &"0".repeat(64));
+            let check = integrity::header_check_with(&exe, move || Ok(vec![record.clone()]));
+            let Err(error) = boot_checked(start, &Fuses::from_wire(FUSES_ON), Some(check)) else {
+                panic!("a tampered archive was booted");
+            };
+            assert!(
+                error.starts_with("FATAL: Integrity check failed for asar archive ("),
+                "{error}"
+            );
+        }
+    }
+
+    /// The archive that is opened to be checked is the one the overlay then reads: the overlay
+    /// holds one open, and a record that matches it lets it through.
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn an_archive_with_its_record_opens_in_the_overlay_that_reads_it() {
+        let (start, exe, asar) = packaged_start("matching");
+        let record = record_for("resources\\app.asar", &asar);
+        let overlay = AsarOverlay::new(AsarOptions {
+            header_check: Some(integrity::header_check_with(&exe, move || {
+                Ok(vec![record.clone()])
+            })),
+            ..AsarOptions::default()
+        });
+        assert_eq!(open_app_archive(&overlay, &start.target), Ok(()));
+        let text = overlay
+            .read(&asar.join("package.json"))
+            .expect("in the archive");
+        assert_eq!(text.expect("read").as_ref(), br#"{"main":"m.js"}"#);
     }
 
     /// An app folder has no header to hash.
     #[test]
-    fn an_app_folder_is_not_checked_against_an_integrity_record() {
+    fn an_app_folder_is_not_opened_as_an_archive() {
         let dir = scratch("app-folder");
-        let mut start = Start::development(dir.clone());
-        start.target = Target::Packaged { app_path: dir };
-        assert_eq!(check_header_hash(&start), Ok(()));
+        let overlay = AsarOverlay::new(AsarOptions::default());
+        let target = Target::Packaged { app_path: dir };
+        assert_eq!(open_app_archive(&overlay, &target), Ok(()));
     }
 
     #[test]
