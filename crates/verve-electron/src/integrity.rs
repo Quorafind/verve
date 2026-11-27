@@ -25,7 +25,7 @@ pub(crate) struct Record {
 
 impl Record {
     /// A record, as a test writes one.
-    #[cfg(test)]
+    #[cfg(all(test, any(windows, target_os = "macos")))]
     pub(crate) fn new(file: &str, alg: &str, value: &str) -> Self {
         Self {
             file: file.into(),
@@ -217,6 +217,14 @@ pub(crate) fn header_check_with(
         let Some(relative) = below(&base, opened).or_else(|| below(&base, real)) else {
             return Ok(false);
         };
+        let Some(hash) = hash else {
+            // A folder, or a file that cannot be opened: Electron gives it no archive, and the
+            // disk must not answer for it.
+            return Err(format!(
+                "{} below the executable's folder is not an archive that can be opened",
+                relative.join("\\")
+            ));
+        };
         let records = loaded
             .get_or_init(&records)
             .as_ref()
@@ -253,6 +261,23 @@ fn lookup(records: &[Record], relative: &str, header_hash: &str) -> Result<(), S
         "Integrity check failed for asar archive ({} vs {header_hash})",
         record.value.to_ascii_lowercase()
     ))
+}
+
+/// The executable and the resources folder of a fixture laid out as the platform lays an app out:
+/// `<dir>/electron.exe` with `<dir>/resources`, or `<dir>/X.app/Contents/MacOS/electron` with
+/// `<dir>/X.app/Contents/Resources`, whose assets folder is `Contents`.
+#[cfg(test)]
+pub(crate) fn test_layout(name: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("verve-integrity-{name}-{}", std::process::id()));
+    if cfg!(target_os = "macos") {
+        let contents = dir.join("X.app").join("Contents");
+        (
+            contents.join("MacOS").join("electron"),
+            contents.join("Resources"),
+        )
+    } else {
+        (dir.join("electron.exe"), dir.join("resources"))
+    }
 }
 
 #[cfg(test)]
@@ -339,13 +364,6 @@ mod tests {
         }
     }
 
-    /// The folder the records are relative to, and an archive in it.
-    fn assets(name: &str) -> (PathBuf, PathBuf) {
-        let dir =
-            std::env::temp_dir().join(format!("verve-integrity-{name}-{}", std::process::id()));
-        (dir.join("electron.exe"), dir)
-    }
-
     fn check_of(exe: &Path, records: Vec<Record>) -> HeaderCheck {
         header_check_with(exe, move || Ok(records.clone()))
     }
@@ -356,12 +374,11 @@ mod tests {
     #[test]
     #[cfg(any(windows, target_os = "macos"))]
     fn every_archive_below_the_executables_folder_is_checked_and_one_outside_is_not() {
-        let (exe, dir) = assets("every");
-        let records = vec![record("resources\\app.asar", HASH)];
-        let check = check_of(&exe, records);
+        let (exe, resources) = test_layout("every");
+        let check = check_of(&exe, vec![record("resources\\app.asar", HASH)]);
         let under = |name: &str| {
-            let path = dir.join("resources").join(name);
-            check(&path, &path, HASH)
+            let path = resources.join(name);
+            check(&path, &path, Some(HASH))
         };
         assert_eq!(under("app.asar"), Ok(true));
         let missing = under("plugins.asar").unwrap_err();
@@ -370,10 +387,26 @@ mod tests {
             "Failed to find file integrity info for resources\\plugins.asar"
         );
         let elsewhere = std::env::temp_dir().join("other").join("user.asar");
-        assert_eq!(check(&elsewhere, &elsewhere, "0"), Ok(false));
+        assert_eq!(check(&elsewhere, &elsewhere, Some("0")), Ok(false));
+        assert_eq!(check(&elsewhere, &elsewhere, None), Ok(false));
         // The hash of other bytes is refused.
-        let path = dir.join("resources").join("app.asar");
-        assert!(check(&path, &path, &"0".repeat(64)).is_err());
+        let path = resources.join("app.asar");
+        assert!(check(&path, &path, Some(&"0".repeat(64))).is_err());
+    }
+
+    /// A name below the folder that is a folder, or a file nobody can open, has no archive in
+    /// Electron, and here the disk may not answer for it.
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn a_name_below_the_folder_that_is_no_archive_is_refused() {
+        let (exe, resources) = test_layout("not-archive");
+        let check = check_of(&exe, vec![record("resources\\app.asar", HASH)]);
+        let path = resources.join("app.asar");
+        let refused = check(&path, &path, None).unwrap_err();
+        assert!(
+            refused.contains("not an archive that can be opened"),
+            "{refused}"
+        );
     }
 
     /// A path into the folder by another name (a `..`, another case) is still in it, and so is an
@@ -381,22 +414,28 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn another_spelling_of_the_path_is_still_below_the_folder() {
-        let (exe, dir) = assets("spelling");
+        let (exe, resources) = test_layout("spelling");
         let check = check_of(&exe, vec![record("resources\\app.asar", HASH)]);
-        let spelled = dir.join("x").join("..").join("RESOURCES").join("app.asar");
-        assert_eq!(check(&spelled, &spelled, HASH), Ok(true));
+        let spelled = resources
+            .parent()
+            .expect("a folder")
+            .join("x")
+            .join("..")
+            .join("RESOURCES")
+            .join("app.asar");
+        assert_eq!(check(&spelled, &spelled, Some(HASH)), Ok(true));
         let outside = std::env::temp_dir().join("other").join("link.asar");
-        let real = dir.join("resources").join("app.asar");
-        assert_eq!(check(&outside, &real, HASH), Ok(true));
+        let real = resources.join("app.asar");
+        assert_eq!(check(&outside, &real, Some(HASH)), Ok(true));
     }
 
     #[test]
     #[cfg(not(any(windows, target_os = "macos")))]
     fn nothing_is_checked_where_electron_has_no_record() {
-        let (exe, dir) = assets("linux");
+        let (exe, resources) = test_layout("linux");
         let check = check_of(&exe, Vec::new());
-        let path = dir.join("resources").join("app.asar");
-        assert_eq!(check(&path, &path, HASH), Ok(false));
+        let path = resources.join("app.asar");
+        assert_eq!(check(&path, &path, Some(HASH)), Ok(false));
     }
 
     /// Electron 39.8.10: no resource at all is `FindResource failed.`, once an archive below the
@@ -404,14 +443,14 @@ mod tests {
     #[test]
     #[cfg(any(windows, target_os = "macos"))]
     fn no_records_at_all_fail_the_archives_that_need_them_only() {
-        let (exe, dir) = assets("none");
+        let (exe, resources) = test_layout("none");
         let check = header_check_with(&exe, || Err("FindResource failed.".to_owned()));
-        let under = dir.join("resources").join("app.asar");
+        let under = resources.join("app.asar");
         assert_eq!(
-            check(&under, &under, HASH),
+            check(&under, &under, Some(HASH)),
             Err("FindResource failed.".into())
         );
         let outside = std::env::temp_dir().join("elsewhere.asar");
-        assert_eq!(check(&outside, &outside, HASH), Ok(false));
+        assert_eq!(check(&outside, &outside, Some(HASH)), Ok(false));
     }
 }

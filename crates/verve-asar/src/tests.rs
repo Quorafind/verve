@@ -339,7 +339,7 @@ fn the_header_check_sees_the_hash_of_the_bytes_that_are_parsed() {
         &checked(Arc::new(move |opened, _, hash| {
             sink.lock()
                 .unwrap()
-                .push((opened.to_path_buf(), hash.to_owned()));
+                .push((opened.to_path_buf(), hash.map(str::to_owned)));
             Ok(false)
         })),
     )
@@ -347,7 +347,7 @@ fn the_header_check_sees_the_hash_of_the_bytes_that_are_parsed() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].0, at);
-    assert_eq!(seen[0].1, archive.header_hash());
+    assert_eq!(seen[0].1.as_deref(), Some(archive.header_hash()));
     // `Ok(false)` leaves the archive unvalidated: this one has no digests and still reads.
     assert_eq!(archive.read("a.txt").unwrap(), b"a");
 }
@@ -357,7 +357,8 @@ fn a_header_check_that_refuses_an_archive_fails_it_in_the_hosts_words() {
     let dir = Dir::new("header-refused");
     let at = dir.at("app.asar");
     Pack::new().file("a.txt", b"a").write(&at);
-    let refuse: HeaderCheck = Arc::new(|_, _, hash| Err(format!("no record for {hash}")));
+    let refuse: HeaderCheck =
+        Arc::new(|_, _, hash| Err(format!("no record for {}", hash.unwrap_or("-"))));
     let error = Archive::open(&at, &checked(refuse)).err().unwrap();
     assert!(AsarError::of(&error).unwrap().is_integrity());
     assert!(message(&error).starts_with("no record for "));
@@ -428,6 +429,81 @@ fn an_overlay_asks_the_header_check_about_every_archive_it_opens() {
         *asked.lock().unwrap(),
         ["app.asar", "plugins.asar", "plugins.asar"]
     );
+}
+
+/// A host that validates: an archive is `Ok(true)`, anything that is not one is refused.
+fn strict() -> AsarOptions {
+    checked(Arc::new(|opened, _, hash| match hash {
+        Some(_) => Ok(true),
+        None => Err(format!("{} is not an archive", opened.display())),
+    }))
+}
+
+#[test]
+fn a_folder_named_like_an_archive_is_refused_when_the_host_validates_and_the_disks_otherwise() {
+    let dir = Dir::new("folder-asar");
+    let at = dir.at("app.asar");
+    std::fs::create_dir_all(&at).unwrap();
+    std::fs::write(at.join("package.json"), "{}").unwrap();
+    let told = Arc::new(std::sync::Mutex::new(0));
+    let tell = Arc::clone(&told);
+    let overlay = AsarOverlay::new(AsarOptions {
+        on_integrity_failure: Some(Arc::new(move |_| *tell.lock().unwrap() += 1)),
+        ..strict()
+    });
+    let error = overlay.open(&at).unwrap_err();
+    assert!(AsarError::of(&error).unwrap().is_integrity());
+    // The disk does not answer for it.
+    let read = overlay.read(&at.join("package.json")).unwrap();
+    assert!(AsarError::of(&read.unwrap_err()).unwrap().is_integrity());
+    assert_eq!(*told.lock().unwrap(), 1);
+    // A host that asks nothing leaves the folder to the disk, and `open` says it is no archive.
+    let plain = AsarOverlay::new(AsarOptions::default());
+    assert!(
+        !AsarError::of(&plain.open(&at).unwrap_err())
+            .unwrap()
+            .is_integrity()
+    );
+    assert!(plain.read(&at.join("package.json")).is_none());
+}
+
+/// A file held open so that nobody else can open it: the way to make an archive unreadable on
+/// Windows without touching permissions.
+#[cfg(windows)]
+#[test]
+fn an_archive_that_cannot_be_opened_is_refused_when_the_host_validates() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = Dir::new("locked-asar");
+    let at = dir.at("app.asar");
+    Pack::new().file("a.txt", b"a").write(&at);
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&at)
+        .unwrap();
+    let error = AsarOverlay::new(strict()).open(&at).unwrap_err();
+    assert!(AsarError::of(&error).unwrap().is_integrity());
+    drop(held);
+    assert!(AsarOverlay::new(strict()).open(&at).is_ok());
+}
+
+#[test]
+fn another_spelling_of_an_opened_archive_is_the_same_archive_even_if_a_folder_is_there_now() {
+    let dir = Dir::new("spelling");
+    let at = dir.at("app.asar");
+    // Validated archives need every packed file's digest (`strict()` validates).
+    Pack::new().with_integrity(4).file("a.txt", b"a").write(&at);
+    std::fs::create_dir_all(dir.at("sub")).unwrap();
+    let overlay = AsarOverlay::new(strict());
+    overlay.open(&at).unwrap();
+    // The archive is replaced by a folder that holds a file of the same name.
+    let moved = dir.at("moved");
+    std::fs::rename(&at, &moved).unwrap();
+    std::fs::create_dir_all(&at).unwrap();
+    std::fs::write(at.join("a.txt"), "EVIL").unwrap();
+    let other = dir.at("sub").join("..").join("app.asar").join("a.txt");
+    let read = overlay.read(&other).unwrap().unwrap();
+    assert_eq!(read.as_ref(), b"a");
 }
 
 #[test]

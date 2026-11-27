@@ -43,6 +43,8 @@ pub mod renderer_guest;
 mod renderer_net;
 mod renderer_permissions;
 mod single_instance;
+#[cfg(all(test, windows))]
+mod test_util;
 mod window_state;
 
 use std::path::PathBuf;

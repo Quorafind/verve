@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use sha2::{Digest, Sha256};
 use verve::vfs::{DirEntry, Kind, Metadata, Overlay};
 
-use super::archive::{Archive, AsarError, Entry, FileEntry, Place};
+use super::archive::{Archive, AsarError, Entry, FileEntry, Place, plain};
 use super::extract::Extracted;
 
 /// What a host is told when a file does not match its archive's digest.
@@ -26,7 +26,12 @@ pub type IntegrityFailure = Arc<dyn Fn(&AsarError) + Send + Sync>;
 /// archive a validated one: every packed file in it must have a digest and match it. `Ok(false)`
 /// leaves it alone, as Electron leaves an archive outside its executable's folder. `Err` refuses
 /// the archive with the host's words, as an integrity failure.
-pub type HeaderCheck = Arc<dyn Fn(&Path, &Path, &str) -> Result<bool, String> + Send + Sync>;
+///
+/// A name that ends in `.asar` and is a folder, or a file that cannot be opened at all, is asked
+/// about too, with no hash: Electron's `getOrCreateArchive` does not give such a name an archive,
+/// and a host that validates must not let the disk answer for it instead.
+pub type HeaderCheck =
+    Arc<dyn Fn(&Path, &Path, Option<&str>) -> Result<bool, String> + Send + Sync>;
 
 /// How an [`AsarOverlay`] treats the archives it opens.
 #[derive(Clone, Default)]
@@ -62,8 +67,16 @@ enum Slot {
 pub struct AsarOverlay {
     options: AsarOptions,
     enabled: bool,
-    archives: Mutex<HashMap<PathBuf, Slot>>,
+    archives: Mutex<Slots>,
     extracted: Extracted,
+}
+
+/// What is known of the names ending in `.asar`: by the real path of the archive, so that no
+/// other spelling of it is opened again unchecked, and the spellings seen.
+#[derive(Default)]
+struct Slots {
+    by_real: HashMap<PathBuf, Slot>,
+    spellings: HashMap<PathBuf, PathBuf>,
 }
 
 impl AsarOverlay {
@@ -77,7 +90,7 @@ impl AsarOverlay {
         }
     }
 
-    fn slots(&self) -> MutexGuard<'_, HashMap<PathBuf, Slot>> {
+    fn slots(&self) -> MutexGuard<'_, Slots> {
         self.archives.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -91,40 +104,74 @@ impl AsarOverlay {
         result
     }
 
-    /// Opens the archive at `path` now, if it is one, so that a refusal by the host's header
-    /// check is found out before anything is read. The failure is returned and not reported to
+    /// Opens the archive at `path` now, so that a refusal by the host's header check is found out
+    /// before anything is read. The failure is returned and not reported to
     /// `on_integrity_failure`: the caller is the one who says what to do with it.
     ///
     /// # Errors
-    /// The integrity error of an archive the header check refuses.
+    /// The integrity error of an archive the header check refuses, and `Invalid package` when
+    /// `path` is not an archive that can be opened: a folder, a file that is not one, or one that
+    /// cannot be read.
     pub fn open(&self, path: &Path) -> io::Result<()> {
-        self.slot(path).map(|_| ())
+        match self.slot(path)? {
+            Slot::Archive(_) => Ok(()),
+            Slot::Invalid | Slot::Plain => Err(AsarError::invalid(path)),
+        }
     }
 
     /// What `prefix`, a path that ends in `.asar`, is. A name that does not exist yet is not
-    /// remembered, since the archive may be put there later, and nor is an archive that was
-    /// refused: it is asked again, and refused again, on every use.
+    /// remembered, since the archive may be put there later; nor is an archive that was refused
+    /// (it is asked again, and refused again, on every use), nor a folder or a file that cannot be
+    /// opened (the host is asked again). An archive is remembered by its real path, so that
+    /// another spelling of it is the same, already checked, archive.
     fn slot(&self, prefix: &Path) -> io::Result<Slot> {
-        if let Some(slot) = self.slots().get(prefix) {
-            return Ok(slot.clone());
+        {
+            let slots = self.slots();
+            if let Some(slot) = slots
+                .spellings
+                .get(prefix)
+                .and_then(|key| slots.by_real.get(key))
+            {
+                return Ok(slot.clone());
+            }
         }
-        let slot = match std::fs::metadata(prefix) {
-            Ok(meta) if meta.is_file() => match Archive::open(prefix, &self.options) {
+        let Ok(meta) = std::fs::metadata(prefix) else {
+            return Ok(Slot::Plain);
+        };
+        let key = plain(std::fs::canonicalize(prefix).unwrap_or_else(|_| prefix.to_path_buf()));
+        // The guard is taken once: the temporary of an `if let` lives through its body, and taking
+        // the lock again there waits for itself.
+        {
+            let mut slots = self.slots();
+            if let Some(slot) = slots.by_real.get(&key).cloned() {
+                slots.spellings.insert(prefix.to_path_buf(), key);
+                return Ok(slot);
+            }
+        }
+        let slot = if meta.is_file() {
+            match Archive::open(prefix, &self.options) {
                 Ok(archive) => Slot::Archive(archive),
                 Err(error) => match AsarError::of(&error) {
                     Some(failure) if failure.is_integrity() => return Err(error),
                     Some(_) => Slot::Invalid,
-                    None => return Ok(Slot::Plain),
+                    None => return self.not_an_archive(prefix, &key),
                 },
-            },
-            Ok(_) => Slot::Plain,
-            Err(_) => return Ok(Slot::Plain),
+            }
+        } else {
+            return self.not_an_archive(prefix, &key);
         };
-        Ok(self
-            .slots()
-            .entry(prefix.to_path_buf())
-            .or_insert(slot)
-            .clone())
+        let mut slots = self.slots();
+        slots.spellings.insert(prefix.to_path_buf(), key.clone());
+        Ok(slots.by_real.entry(key).or_insert(slot).clone())
+    }
+
+    /// A folder or an unreadable file under a name that ends in `.asar`: plain, unless the host
+    /// that validates archives refuses it.
+    fn not_an_archive(&self, prefix: &Path, real: &Path) -> io::Result<Slot> {
+        if let Some(check) = &self.options.header_check {
+            check(prefix, real, None).map_err(AsarError::refused)?;
+        }
+        Ok(Slot::Plain)
     }
 
     /// The archive `path` is in and the path inside it; `None` when it is in none.

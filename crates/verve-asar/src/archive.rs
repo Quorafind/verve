@@ -91,7 +91,7 @@ impl AsarError {
     }
 
     /// An archive its host's header check refused, in the host's words.
-    fn refused(message: String) -> io::Error {
+    pub(super) fn refused(message: String) -> io::Error {
         Self::raise(Failure::Integrity, message)
     }
 
@@ -211,7 +211,9 @@ impl Archive {
         let header_hash = hex(&Sha256::digest(&json));
         let real_path = plain(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
         let validate = match &options.header_check {
-            Some(check) => check(path, &real_path, &header_hash).map_err(AsarError::refused)?,
+            Some(check) => {
+                check(path, &real_path, Some(&header_hash)).map_err(AsarError::refused)?
+            }
             None => false,
         } || options.validate_integrity;
         let node: Node = serde_json::from_slice(&json).map_err(|_| invalid())?;
@@ -514,7 +516,7 @@ fn is_plain_name(name: &str) -> bool {
 }
 
 /// `path` without Windows' verbatim prefix, which Node's `realpath` does not carry.
-fn plain(path: PathBuf) -> PathBuf {
+pub(super) fn plain(path: PathBuf) -> PathBuf {
     match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
         Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
         _ => path,
