@@ -540,3 +540,10 @@ dev-dependency only, the forms picture check) merged on `docs/electron-plan` aft
 verve-gpui --bin electron --features jit` is 38,455,808 bytes against the merged plan's 38,405,632, +50,176 bytes, with no new crate in the
 release build (`cargo tree -e normal` gains nothing; Cargo.lock gains dev-only packages). P32 cost 365,056 bytes of its 400 KB in all.
 The merged tree's size is measured by the next merged-tree check.
+
+## P40: the npm package and release layout
+
+`electron/p40-npm-dist` merged on `docs/electron-plan` after P32: on its base de1c04e67, `cargo build --release -p verve-gpui --bin
+electron --features jit` is 38,365,184 bytes against 38,299,648, +65,536 bytes for the Windows resources (VERSIONINFO, icon), the fuse
+section, the integrity checks and the launcher's `.asar` handling; the npm package and scripts add nothing to the binary. The merged tree's
+size is measured by the next merged-tree check.
