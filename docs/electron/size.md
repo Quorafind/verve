@@ -589,3 +589,12 @@ through the renderer 0.13 ms (a `scrollTop` reader 0.13, an editor's caret 0.15,
 On a real window (posted `WM_MOUSEWHEEL`), ten notches over the 2000-row list end at the `scrollTop` Electron 39.8.10 ends at; Verve moves
 each notch at once where Chromium eases it in over ~100 ms, and a `:hover` rule that changes under the pointer while the list scrolls costs
 ~300 ms a notch (a restyle and layout of the whole page): both are the next round's.
+
+## P33: incremental rendering (phase 4, first half)
+
+`electron/p33-phase4` (steps 1 and 2) merged on `docs/electron-plan` on its base 2a909c814 (38,761,984 bytes): the release `electron.exe` is
+38,780,416 bytes, +18,432 bytes of phase 4's own 40 KiB, with no new crate. A hover on the 2000-row list went from about 300 ms (the
+`background` shorthand's longhands were classed as layout, so every hover was a rebuild and a layout of the whole page) to 2.6 ms p50 in the
+engine and 3.2 ms through the renderer (the first hover after a scroll still places the page: ~105 ms); on a real window, ten wheel notches
+with the pointer over hovered rows end at 1.20 s against 2.96 s before (1.15 s with no hover rule; Electron 39.8.10 eases them in and ends at
+1.38 s). A text edit beside 1500 atomic inlines went from 353 ms to 24 ms; a plain text edit is 17.7 ms (p95 20.7); idle 0 ms in 10 s.
