@@ -265,10 +265,10 @@ pub enum ControlKind {
   - 观察到的：点这四种输入框，页面听到 `mousedown`、（没有焦点时）`focus`、`mouseup`、`click`，弹层本身不发任何事件，隐藏窗口里也看不到它，所以**选值时发什么没有观察到**：
     按 Chromium 的做法推断，日期、时间弹层选定一个值发 `input` 再 `change`，颜色弹层在拖动中发 `input`、关闭时发 `change`；Verve 的 v1 在选定时各发一次（值变了才发）。
   - 何时开由文档决定，沿用 `RendererView.open_select`（字段名不变，含义扩成“要打开弹层的控件”）：没被 `preventDefault` 的 `click`（和 `type=file` 同一个门：人的点击，或脚本在人的激活里调的 `click()`）落在非禁用、非 `readonly`
-    的这四种输入框上；Enter/Space 在焦点上的颜色框同样经 `click`（和 Chromium 一致）；日期、时间框在 Chromium 里是 Alt+Down 或 F4 开，不是 Enter/Space，Verve 也没做。脚本的 `click()` 开弹层时，文档先把该输入框设为焦点（Verve 的选择，Chromium 不动焦点），因为壳只为有焦点的控件开弹层、也只收它的答案。Verve 没有日期的分段编辑，所以点在框的哪里都开（Chromium 里只有右边的图标开日历）。壳按该节点的 `ControlKind` 开：`Select` 开选项弹层，`Color`、`Date` 开选值弹层。
+    的这四种输入框上；Enter/Space 在焦点上的颜色框同样经 `click`（和 Chromium 一致）；日期、时间框在 Chromium 里是 Alt+Down 或 F4 开，不是 Enter/Space，Verve 也没做。脚本的 `click()` 开弹层时，文档先把该输入框设为焦点（Verve 的选择，Chromium 不动焦点；没有盒子的输入框（`display: none`、`hidden`、`visibility: hidden`）的 `click()` 什么都不开、也不动焦点，这一条按 Chromium 源码推断，没观察），因为壳只为有焦点的控件开弹层、也只收它的答案。Verve 没有日期的分段编辑，所以点在框的哪里都开（Chromium 里只有右边的图标开日历）。壳按该节点的 `ControlKind` 开：`Select` 开选项弹层，`Color`、`Date` 开选值弹层。
   - `ControlKind::Date` 增加 `value: String`（净化后的值：`2020-03-04`、`13:05`、`2020-03-04T13:05`，时间可带秒和小数秒 `HH:MM[:SS[.fff]]`，空表示没有值），弹层从它起算；布局也用它画框里的字（`mm/dd/yyyy`、`hh:mm AM`）。
   - **`ToRendererInput::Pick { node: NodeId, value: String }`**，追加在枚举末尾：弹层选定的值，写法就是 `input.value` 的写法（颜色 `#rrggbb`，日期 `YYYY-MM-DD`，时间 `HH:MM`，本地日期时间 `YYYY-MM-DDTHH:MM`）。渲染器调
-    `Document::pick_value`：节点已不在、被禁用、`readonly`、不是当前的焦点元素、写法不对、或与现值相同则什么都不发（弹层只为有焦点的控件开、失焦就关，所以对没有焦点的节点的答案是过期的：页面重载后新文档里同号的输入框不会被旧弹层的答案碰到；`Choose` 对没有焦点的 select 同样不理。这是用“焦点元素”而不是“文档代数”挡过期答案，不改消息）；否则设值并依次发 `input`（冒泡、composed）、`change`。
+    `Document::pick_value`：节点已不在、被禁用、`readonly`、不是当前的焦点元素、写法不对、或与现值相同则什么都不发（弹层只为有焦点的控件开、失焦就关，所以对没有焦点的节点的答案是过期的：页面重载后新文档里同号的输入框不会被旧弹层的答案碰到，除非新文档的脚本自己把它设成了焦点；`Choose` 对没有焦点的 select 同样不理。这是用“焦点元素”而不是“文档代数”挡过期答案，不改消息）；否则设值并依次发 `input`（冒泡、composed）、`change`。
   - 弹层的样子（v1）：颜色是色块格加一个十六进制输入行（`#` 加六位，Enter 选定）；日期是月历（上下月按钮、周日起、今天加框、方向键移动一天或一周、PageUp/PageDown 移动一个月、Enter 选定、Esc 关）；
     时间是每 30 分钟一行的列表（现值不在 30 分上时也列出）；`datetime-local` 的日期部分用月历，时间部分沿用现值（没有则 `00:00`）。生命期和 `<select>` 弹层一样（页面变了、失焦、导航、改变窗口大小都关）。
 - **列表框的鼠标事件和预输入**（观察：`p32f/lb2` 的 `target`、`p32g/pick`）：列表框里的 `mousedown`、`mouseup`、`click` 的目标是被按的 `<option>`（行由 `ListRowProvider` 命中，没有行时是 `<select>`）；
@@ -647,3 +647,57 @@ pub enum ControlKind {
 页面忙时（脚本里跑一个 300 ms 的 `while`）在输入框里打字：字立刻出现（不等光标闪），页面空闲后文字不多不少；忙时输入法组字不会显示（已知）；忙的时候页面换了地址，新页面里没有旧页面的字；
 \*`<select>` 弹层压在 `-webkit-app-region: drag` 的区域上时能点中选项；输入法候选窗在点击处附近（`character_index_for_point` 现在有值，Windows 上长按/点选候选文字时用到）；
 `<textarea wrap=off>` 里打一长行，光标一直在可见范围内；`* { padding: 0 }` 的页面里文件框还是 253 × 21。
+
+### 阶段 2 第二部分 c（下半：颜色/日期/时间弹层、第一部分和阶段 1 的零碎、GPUI test-support、夹具的像素比较；阶段 2 到此结束）
+
+观察都取自 Electron 39.8.10（隐藏窗口，每个用例一个新窗口，临时 profile，`--lang=en-US`）。探针：`E:\verve-test\p32g\{pick,cur}`（输出 `pick-out.json`、`cur-out.json`；
+`p32g` 在用户的 C: 盘快满时放在 E:）。第二轮（评审之后，变基到 P36 之上）的探针：`E:\verve-test\p32h\{act,ind,btn}`。**这两轮都没有运行任何测试**（只跑了 `cargo check`，由协调者集中运行）；
+第一次集中运行的失败已按原因改了：测试里 JSON 与裸文本比较的三处、列表框 `click` 目标变成 `<option>` 的三处期望、`select` 在 20px 的 `LINE` 浮点误差（27 而不是 26）、空输入的 `Glyphs` 基线、时间列表测试里不在窗口里的一行。
+
+**做了**
+
+- **颜色、日期、时间、`datetime-local` 的弹层**（契约见上“`color`、`date`、`time`、`datetime-local` 的弹层”）：verve-dom 的 `picker.rs`（`has_picker`、`is_value`、`Document::pick_value`；点击在和 `type=file` 同一个门里
+  要求弹层，沿用 `take_open_select`，Enter/Space 在颜色框上经 `click`）、`ToRendererInput::Pick`、`ControlKind::Date` 的 `value`；壳的 `verve-gpui/src/picker.rs`（色块格加十六进制行、月历、30 分一行的时间列表；
+  生命期、拖动区的洞、键、滚轮都和 `<select>` 弹层一起走 `popup.rs` 里的同一批入口）。日期/时间框里的字现在写出值（`03/04/2020`、`01:05 PM`、`03/04/2020, 09:05 AM`）。
+  **观察到的**只有点击发什么（`mousedown`、`focus`、`mouseup`、`click`，弹层本身不发事件）；**选值时发什么没有观察到**（隐藏窗口里没有弹层可操作，CDP 的键也没能打进日期框的分段）：
+  按 Chromium 的做法推断，v1 选定时发一次 `input` 再 `change`。**要在可见窗口里看**：见下面的探针清单。
+- **列表框的鼠标事件目标是 `<option>`**（`Document::option_under`；`event_target` 在 `pointer_target` 和壳走的 `pointer_down_on`、`pointer_up_on`、`pointer_move_on` 里都用它，壳发来的 `Some(select)` 也一样；观察 `p32f/lb2` `target`；测试 `…when_the_shell_names_the_select`）；**一页是 `size` 减一，不随作者的 `height`**（观察：`size=4`、`height: 200px` 的框 PageDown 是 A、D、G，代码早已如此，这次把
+  “推断”改成观察）；**空格在 1 秒内的预输入里是搜索串的字符**（`a`、空格、`c` 选中 `a c`），否则切换活动行；
+  `executeJavaScript(code, true)` 和 `WebFrameMain.executeJavaScript` 的 `userGesture` 传给页面，脚本同步运行期间有瞬时激活（`Document::with_activation`）；这个激活留满 Blink 的 5 秒（第二轮探针 `p32h/act`：`setTimeout` 0、100ms 和 `await` 之后的 `click()` 在 `executeJavaScript(…, true)` 里都开文件选择器，同样的代码用 `false` 不开；`executeJavaScriptInIsolatedWorld` 的第三个参数同样是这个标志；`1` 当真，不抛），所以不再还原；
+  空的单行输入（没有文字也没有占位符）现在有一个没有字形的 `Glyphs` 项（`controls::empty_glyphs`：字体、字号、颜色、基线），回显因此第一次按键就显示；
+  `PLACEHOLDER`/`BULLET` 只在 verve-layout 里有一份（壳导入）；`textarea[wrap=off i]`；file 输入的作者 `text-indent` 加在按钮和文字的起点上（观察：30px 把按钮推到离盒左 38 处，不是 8）。
+- **文字垂直居中**（观察：`p32g/pick`，60px 高的 input 文字在内容框里下移 22.5，select 21.5；`p32h/btn`：60px 高的 `<input type=submit>`、`<input type=button>` 和 `<button>` 的大写字母占 60 里的第 25–34 行，正中。**日期框没有探过**，按 input 推断）：`BoxProps.centre`（`controls::centred_line`：单行 input、下拉 select、推按钮、日期框），`layout::read` 把多出的一半
+  加到 `laid.padding` 的顶上，所以绘制、光标、选区、命中都跟着；基线也带上这一半（`layout::lowering`，行里的盒子对齐文字基线：Chromium 的图里下拉框在 73、旁边的输入框在 72，基线不算这一半时是 74）；真正的 `<button>`（里面是普通盒子的）**没做**，textarea 和列表框本来就从顶上排。
+- **`webContents.undo()`、Undo 角色、`document.execCommand('undo'/'redo')` 到焦点字段**（`field_undo::undo_in`，`exec_command` 在有可编辑焦点字段时走它）；**脚本设 `value` 清掉该字段的历史**，设成同样的文字也清；
+  **`<fieldset disabled>`**（`Dom::is_disabled`：自己的 `disabled` 或在 disabled 的 fieldset 里、不在它的第一个 `legend` 里；焦点、点击、键、range、列表框、弹层、`:disabled`、绘制的 `look.disabled` 都问它）；
+  **`indeterminate`** 是节点的状态（`Node.indeterminate`）并画成强调色加一横；复选框的点击在 `click` 事件之前清掉它，被 `preventDefault` 的点击还回去，单选框不动（观察：`p32h/ind`）；**组字下划线用文字色，光标用 `caret-color`**（`ControlLook.caret`，契约在“Give ControlLook a caret colour apart from the text colour”那个 `docs(electron)` 提交）；
+  **下拉 select 在 20px 下是 26 高**（行取“半数向下取整”：22，不是 23；列表框的行仍是 23）。
+- **文字上的 I-beam**（观察：`p32g/cur`，`cursor-changed`：普通文字的字上是 `text`，行尾之后、`user-select: none`、按钮上是箭头）：每段 `Glyphs` 在 `Plan.texts` 里加一个框（一行高、到最后一个字形之后；text-shadow 的那一份不算），**事件目标**：`input::hit` 在文字框没被盖住且其元素收指针时，目标是**文字所在的元素**（Chromium 的规则：落在文字上就是落在它的父元素上；行内的 `<a>`、`<label>`、`<span>` 没有盒子，不这样就永远收不到鼠标事件、`a:hover` 不匹配、`update-target-url` 为空），否则是最上面的盒子；永远不是 Text 节点。文字框还用来选光标，
+  而且只在它之后没有别的 hitbox 盖住时才算。光标取文字所在元素的样式：`cursor` 不是 `auto` 就照它（`button { cursor: pointer }` 在按钮的字上是手，`body { cursor: default }` 下是箭头），`auto` 时在可选的文字上是 I-beam
+  （`cursor::selectable`：不在 button/select/option/summary/input 里，且元素自己计算出的 `user-select`（没有则 `-webkit-user-select`）不是 `none`，所以里层的 `user-select: text` 胜过外层的 `none`，和排版的规则一致）；每个文字节点的结果按快照缓存；光标变了（同一元素内从字上移到行尾之后）也重新报 `cursor-changed`；`pointer-events: none` 的元素的字不算，点击穿过去；链接文字仍是手。
+  这条路径在 `src/hit_tests.rs` 里不开窗口测了（用无头度量器排版的页面和壳自己的 hitbox）；**真实窗口里的光标和事件目标没有看过**。
+- **GPUI test-support**：`verve-gpui` 的 dev-dependency（`gpui` 加 `test-support`），一个小文件 `src/support_tests.rs`：`ImeBridge` 的单元测试（用测试平台的窗口，直接调桥的 `EntityInputHandler` 方法，调用顺序是**对输入法行为的推断**；桥作为窗口的输入处理器的注册、平台经它调用都**没测**）：组字状态（更新、提交、清除取消、`unmark`、键已打过的字不再打一遍）。
+  `cargo tree --locked -e normal -p verve-gpui --features jit` 里 gpui 的特性仍是 `default,font-kit,wayland,windows-manifest,x11`，没有 `test-support`，`atomic`、`bit-set 0.8` 等只在 dev 边上；
+  `Cargo.lock` 因此多了 14 个只给测试用的包（`atomic`、`bit-set 0.8` 等，已随该提交）。**没做**：`KeyRoute` 的顺序（要一个带页面的 `Hub`）、弹层/range/回显的窗口路径（模型在窗口之外的单测里有）。
+- **夹具的像素比较**（`verve-gpui/tests/forms.rs`，`#[ignore = "opens real windows"]`，同 P35 的图片夹具）：软件画笔**不画任何文字**，控件的样子也是近似（UA 表的 2px 边框，Chromium 画 1px）。所以阈值是第一次集中运行量出来的值加余量（每个控件一行，注释里有量到的值）：
+  整幅图差超过 48（每通道）的像素 8.0% 量得，上限 10%；每个控件在 ±1px 的最佳对齐下的差异份额（量到 2–46%）加 10 个点再进到 5 的倍数，墨量窗口取量到的 75%–130%。含文字的（select、file、textarea、列表框）墨量只有 22–37%，
+  文本框和数字框 134–210%，原因都是画笔和 UA 表，不是排版的缺口。这个测试发现了一个真缺口：居中的控件的基线没带上居中的那一半（下拉框低了 1px），已修。`PARTS` 里 submit、file、列表框的框按“向外取整”改了。图和档案写在 `CARGO_TARGET_TMPDIR` 下，不在 C: 的临时目录。另有一个不开窗口的测试检查期望图是 480 × 270 且每个控件的框里都有墨。
+
+**没做（留给下一位；阶段 2 的收尾）**
+
+- **弹层要在可见窗口里看**：日期/颜色/时间弹层的外观和位置、选值时 Chromium 到底发什么（颜色在拖动时发 `input`、关闭时发 `change`？）、日期框的分段编辑（Verve 点哪里都开弹层，Chromium 只有右边的图标开）；
+  弹层里 Enter 之后 Chromium 的 `click`；这一轮的 I-beam（按文字的行盒算，不是 Chromium 的行盒）和垂直居中在真实窗口里是否一致。
+- `direction: rtl` 的 file 输入（按钮应在右边）；真正的 `<button>` 里的内容垂直居中（要把内容当一个盒子居中，不是生成文字）；选项卡/`<option>` 的悬停；`showPicker()` 仍是空操作；派发的 `click` 事件不跑激活行为。
+- `KeyRoute` 的顺序测试、弹层/range/回显经窗口的路径（`src/support_tests.rs` 只有输入法）；`accept_filters` 的 MIME 表、`FileList` 是数组、`type` 改回 file 后文件还在、`cloneNode` 不复制文件、大文件读成空；
+  `Dom::files` 仍在 `Dom` 里；列表框的拖到框外自动滚动、Ctrl 拖动、滚动条绘制；`:indeterminate` 选择器仍不匹配（`Pseudo::Never`）。
+- 日历和时间列表忽略 `min`、`max`、`step`；`type=color` 的 `readonly` 在 HTML 里不管它、Chromium 照开，这里 `has_picker` 拒绝；Windows 上 Electron 的颜色选择器很可能是系统的颜色对话框而不是弹层（没看过）；渲染器侧的 `webFrame.executeJavaScript` 的 `userGesture` 没接；
+  脚本把 `value` 设成同样的文字会清掉撤销历史（Chromium 的 `SetValue` 对没变的值不动编辑器，是读源码的推断，没探过）；P36 的缺口：下拉框的 `<option>` 读到的是 select 内容原点（居中后更偏），Chromium 里它没有盒子。
+- 给别的包：P36（几何：`laid.padding` 现在可能比 UA 的多出居中的那一半，`clientHeight` 一类若从它推要小心；`Laid.padding` 只给内容原点用）；P41（CSS 级联：`centre` 在 `BoxProps` 里按 `controls::centred_line` 读，不读样式里的 `align-content`）。
+
+**手测清单（第二部分 c，加在前面的后面；带 * 的只能在可见窗口里看）**：\*点颜色框开色块格，点一格选定（页面听到 `input`、`change`），在十六进制行打六位再 Enter；\*点日期框开月历，上/下月按钮、点一天、方向键和 PageUp/PageDown、Esc、点外面关闭；
+\*时间框的列表和滚轮；\*`datetime-local` 选日期后时间部分不变；\*弹层打开时缩放窗口或切到别的窗口会关；高输入框、下拉框、按钮里的文字居中；`<fieldset disabled>` 里的输入框打不进字、点不了；
+选中的文字上是 I-beam、行尾之后和按钮上是箭头、手形的链接文字上仍是手；`checkbox.indeterminate = true` 画一横，点一下变回普通；`webContents.undo()` 或编辑菜单的撤销能撤销输入框里刚打的字；
+\*`window.open` 之外：`executeJavaScript('input.click()', true)` 打开文件对话框。
+
+**要在可见窗口里跑的探针（给协调者）**：`E:\verve-test\p32g\pick\main.js` 稍改即可：把 `show: false` 改成 `true`，手点日期框、颜色框、时间框的弹层，记下 `log` 里选定时的事件序列（`input`/`change`/`click`）；
+再在 `cur` 里把窗口显示出来，鼠标放在文字上看光标。
