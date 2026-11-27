@@ -183,7 +183,7 @@ pub(crate) fn install_page(
         renderer_module
     };
     runtime.define_builtin_lazy("electron", module);
-    if prefs.node_integration && !prefs.context_isolation && !prefs.sandbox {
+    if crate::preload::page_has_node(prefs) {
         let require = runtime.global_require();
         native::define_global(runtime.context(), "require", require)?;
     }
