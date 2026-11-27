@@ -6,15 +6,18 @@ use std::sync::{Arc, OnceLock};
 
 use verve_dom::{Align, Changes, NodeId, OffsetBox, Rect, ScrollRequest, Snapshot};
 
+use crate::chunks;
 use crate::display_list::DisplayList;
 use crate::fonts::FontRegistry;
 use crate::geometry::Geometry;
+use crate::incremental::{Step, UpdateStats, classify};
 use crate::inline::query::{self, Placement, View};
 use crate::layout::{Laid, settle};
 use crate::measure::TextMeasurer;
 use crate::paint::{self, Text};
 use crate::place::{Placed, padding_box, place};
 use crate::svg::{self, Drawing};
+use crate::trace;
 use crate::tree::{BoxTree, build};
 
 /// The number of the next list: lists are numbered across the process, so that a page that
@@ -29,8 +32,9 @@ pub(crate) fn next_revision() -> u64 {
 
 /// Lays a document out and answers questions about the result.
 ///
-/// [`LayoutEngine::update`] lays the whole tree out again whenever the document changed (the
-/// incremental engine is P33's); a scroll only moves what is already laid out.
+/// [`LayoutEngine::update`] does as little as the change allows (see [`crate::incremental`]): a
+/// change that only moves how some boxes look, or touches nothing on show, keeps the layout, and
+/// anything else lays the whole tree out again; a scroll only moves what is already laid out.
 pub struct LayoutEngine {
     measurer: Arc<dyn TextMeasurer>,
     fonts: FontRegistry,
@@ -39,6 +43,8 @@ pub struct LayoutEngine {
     /// The boxes inside the inline SVGs of the last layout, by the text of the drawing.
     svg_cache: svg::Cache,
     state: Option<State>,
+    /// What the last update did.
+    stats: UpdateStats,
 }
 
 /// The two ends of a selection: a node and an offset each.
@@ -71,6 +77,26 @@ struct State {
     list: Arc<DisplayList>,
 }
 
+impl State {
+    /// Takes the scroll offsets of `snapshot` as the ones to place the boxes with. Answers whether
+    /// they are not the ones the boxes were placed with.
+    fn moved_by(&mut self, snapshot: &Snapshot) -> bool {
+        let moved = self.snapshot_offsets != snapshot.scroll_offsets;
+        if moved {
+            self.snapshot_offsets = snapshot.scroll_offsets.clone();
+            self.scroll = snapshot.scroll_offsets.clone();
+        }
+        moved
+    }
+
+    /// Takes `snapshot` as the document the boxes stand for: what is on show is what it was.
+    fn adopt(&mut self, snapshot: &Snapshot, key: (u64, [u32; 2], u64)) {
+        self.key = key;
+        self.snapshot = snapshot.clone();
+        self.ranks = OnceLock::new();
+    }
+}
+
 impl LayoutEngine {
     pub fn new(measurer: Arc<dyn TextMeasurer>) -> Self {
         Self {
@@ -79,6 +105,7 @@ impl LayoutEngine {
             selection: None,
             svg_cache: svg::Cache::new(),
             state: None,
+            stats: UpdateStats::default(),
         }
     }
 
@@ -97,6 +124,26 @@ impl LayoutEngine {
     /// Brings the layout up to date with `snapshot`, `changes` being what moved since the last
     /// call. Answers whether anything is not what it was.
     pub fn update(&mut self, snapshot: &Snapshot, changes: &Changes) -> bool {
+        self.update_with_stats(snapshot, changes).changed
+    }
+
+    /// [`LayoutEngine::update`], answering what it did.
+    pub fn update_with_stats(&mut self, snapshot: &Snapshot, changes: &Changes) -> UpdateStats {
+        let mut span = trace::span("layout", "renderer.update");
+        let changed = self.bring_up_to_date(snapshot, changes);
+        self.stats.changed = changed;
+        span.arg("relayout_nodes", self.stats.relayout_nodes as u64);
+        span.arg("changed", u64::from(changed));
+        self.stats
+    }
+
+    /// What the last [`LayoutEngine::update`] did.
+    pub fn stats(&self) -> UpdateStats {
+        self.stats
+    }
+
+    fn bring_up_to_date(&mut self, snapshot: &Snapshot, changes: &Changes) -> bool {
+        self.stats = UpdateStats::default();
         let key = (
             snapshot.revision,
             [snapshot.viewport.0.to_bits(), snapshot.viewport.1.to_bits()],
@@ -113,7 +160,33 @@ impl LayoutEngine {
             state.scroll = snapshot.scroll_offsets.clone();
             return self.replace();
         }
+        if let Some(state) = &mut self.state
+            && (state.key.1, state.key.2) == (key.1, key.2)
+        {
+            match classify(
+                (&state.snapshot, snapshot),
+                &state.tree,
+                changes,
+                &*self.measurer,
+            ) {
+                Step::Skip => {
+                    state.adopt(snapshot, key);
+                    return state.moved_by(snapshot) && self.replace();
+                }
+                Step::Paint(patches) => {
+                    for (index, props) in patches {
+                        state.tree.boxes[index].props = props;
+                    }
+                    state.adopt(snapshot, key);
+                    state.moved_by(snapshot);
+                    return self.replace();
+                }
+                Step::Full => {}
+            }
+        }
+        let _layout = trace::span("layout", "layout");
         let mut tree = build(snapshot, &self.measurer, &self.fonts);
+        self.stats.relayout_nodes = tree.boxes.len();
         let laid = settle(&mut tree);
         let scroll = snapshot.scroll_offsets.clone();
         let placed = place(&tree, &laid, &scroll);
@@ -126,7 +199,11 @@ impl LayoutEngine {
             selection: &selection,
         };
         let drawings = svg::drawings(snapshot, &tree, &laid, &placed, &mut self.svg_cache);
-        let list = self.adopt(list_for(&tree, &laid, &placed, &text, &drawings));
+        let before = self.state.as_ref().map(|state| &*state.list);
+        let (built, rebuilt, reused) = list_for(&tree, &laid, &placed, &text, &drawings, before);
+        self.stats.rebuilt_chunks = rebuilt;
+        self.stats.reused_chunks = reused;
+        let list = self.adopt(built);
         let spans = query::span_rects(&blocks);
         self.state = Some(State {
             key,
@@ -161,8 +238,27 @@ impl LayoutEngine {
             snapshot: &state.snapshot,
             selection: &selection,
         };
-        let built = list_for(&state.tree, &state.laid, &placed, &text, &state.drawings);
-        let changed = built.items != state.list.items;
+        let (built, rebuilt, reused) = list_for(
+            &state.tree,
+            &state.laid,
+            &placed,
+            &text,
+            &state.drawings,
+            Some(&state.list),
+        );
+        self.stats.rebuilt_chunks = rebuilt;
+        self.stats.reused_chunks = reused;
+        // Chunks are told apart by comparing their items, so the list is the one it was when
+        // every chunk is the chunk of that name it was (the same revision) in the same place:
+        // comparing the items again is the cost of the list over.
+        let old = state.list.chunks();
+        let changed = built.chunks.len() != old.len()
+            || built.items.len() != state.list.items.len()
+            || built
+                .chunks
+                .iter()
+                .zip(old)
+                .any(|(now, was)| now.id != was.id || now.revision != was.revision);
         let list = if changed {
             self.adopt(built)
         } else {
@@ -578,23 +674,30 @@ fn list_for(
     placed: &Placed,
     text: &Text,
     drawings: &HashMap<usize, Drawing>,
-) -> DisplayList {
+    before: Option<&DisplayList>,
+) -> (DisplayList, usize, usize) {
+    let _span = trace::span("layout", "display_list");
     let paint::Painted {
         items,
         rasters,
         vectors,
+        marks,
     } = paint::build(tree, laid, placed, text, drawings);
     let root = tree
         .html
         .filter(|html| placed.frame[*html])
         .map(|html| tree.boxes[html].node);
-    DisplayList {
+    let first = tree.html.map_or(0, |html| tree.boxes[html].node);
+    let (chunks, rebuilt, reused) = chunks::assemble(&items, &marks, first, before);
+    let list = DisplayList {
         revision: 0,
         items,
         rasters,
         vectors,
         root,
-    }
+        chunks,
+    };
+    (list, rebuilt, reused)
 }
 
 fn rects_of(

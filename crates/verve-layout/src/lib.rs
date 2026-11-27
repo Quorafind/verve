@@ -8,6 +8,7 @@
 
 mod atoms;
 mod background;
+mod chunks;
 mod controls;
 mod display_list;
 mod engine;
@@ -17,6 +18,8 @@ mod geometry;
 mod gradient;
 mod grid;
 mod images;
+mod impact;
+mod incremental;
 mod inline;
 mod layout;
 mod measure;
@@ -27,15 +30,16 @@ mod props;
 mod replaced;
 mod shadow;
 mod svg;
+pub mod trace;
 mod transform;
 mod tree;
 mod value;
 
 pub use controls::{BULLET, ControlKind, ControlLook, DateKind, PLACEHOLDER, SelectOption};
 pub use display_list::{
-    AppRegionKind, Border, BorderLine, Cursor, DecorationKind, DisplayList, Fill, ImageKey,
-    ObjectFit, PaintItem, Placed, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba, Shadow,
-    VectorSpec,
+    AppRegionKind, Border, BorderLine, Chunk, ChunkId, Cursor, DecorationKind, DisplayList, Fill,
+    ImageKey, ObjectFit, PaintItem, Placed, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba,
+    Shadow, VectorSpec,
 };
 pub use engine::LayoutEngine;
 pub use fonts::{FontRegistry, Platform};
@@ -44,6 +48,8 @@ pub use gradient::{
     gradient_line, is_gradient,
 };
 pub use images::{ImageFrames, ImageTable, canvas_key, canvas_slot, key_for_url};
+pub use impact::Impact;
+pub use incremental::UpdateStats;
 pub use inline::{
     DecorationStyle, Fragment, InlineLayout, LineBox, SpanBox, SpanPaint, Stop, TextDecoration,
     TextFragment, TextPaint, TextShadow,

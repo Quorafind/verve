@@ -60,6 +60,8 @@ pub(crate) struct DomState {
     pub viewport: (f32, f32),
     pub tell: Option<Tell>,
     pub stats: Option<FrameStats>,
+    /// When the last frame began to be built, for the `frame` events of `--trace`.
+    pub last_frame: Option<std::time::Instant>,
     /// The page as its renderer last published it: what a link, a field and a cursor are read from.
     pub snapshot: Option<Snapshot>,
     /// Where a candidate window goes: the caret's box in the page.
@@ -164,7 +166,12 @@ impl DomState {
     /// offsets are the same, since the frame is built from it twice (hitboxes, shapes).
     pub(crate) fn plan(&mut self) -> Option<Rc<Plan>> {
         let list = self.list.clone()?;
-        let stamp = (self.generation, self.echo_stamp.get());
+        let (width, height) = self.viewport;
+        let stamp = (
+            self.generation,
+            self.echo_stamp.get()
+                ^ (u64::from(width.to_bits()) << 32 | u64::from(height.to_bits())),
+        );
         if let Some((seen, was, plan)) = &self.plan
             && Arc::ptr_eq(seen, &list)
             && *was == stamp
@@ -174,7 +181,14 @@ impl DomState {
         let predicted = &self.predicted;
         let echoed = self.echoed(&list);
         let drawn = echoed.as_ref().unwrap_or(&list);
-        let made = Rc::new(plan::plan(drawn, &|node| predicted.get(&node).copied()));
+        let offsets = |node| predicted.get(&node).copied();
+        // What lies outside the window is not drawn, so it is left out of the plan, unless the
+        // window has no size yet.
+        let made = Rc::new(if width > 0. && height > 0. {
+            plan::plan_within(drawn, &offsets, Rect::new(0., 0., width, height))
+        } else {
+            plan::plan(drawn, &offsets)
+        });
         self.plan = Some((list, stamp, Rc::clone(&made)));
         Some(made)
     }

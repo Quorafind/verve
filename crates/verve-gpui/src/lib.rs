@@ -241,6 +241,8 @@ impl ShellPort for Port {
 mod hit_tests;
 
 #[cfg(test)]
+mod bench;
+#[cfg(test)]
 mod support_tests;
 
 #[cfg(test)]

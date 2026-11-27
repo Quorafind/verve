@@ -15,7 +15,7 @@ use gpui::{
     Window, linear_color_stop, linear_gradient, point, px, size, transparent_black,
 };
 use verve_dom::Rect;
-use verve_layout::{DisplayList, ImageKey, Rgba, VectorSpec};
+use verve_layout::{DisplayList, ImageKey, Rgba, VectorSpec, trace};
 
 use crate::cursor;
 use crate::dom_view::DomState;
@@ -196,7 +196,9 @@ impl Element for DomElement {
             let mut state = self.state.borrow_mut();
             (state.list.clone(), state.plan())
         };
+        let mut span = trace::span("shell", "shell.paint");
         if let (Some(list), Some(plan)) = (list, plan) {
+            span.arg("commands", plan.commands.len() as u64);
             self.give_back_pictures(window);
             for command in &plan.commands {
                 self.paint_command(command, &list, bounds.origin, window);
@@ -205,6 +207,8 @@ impl Element for DomElement {
             self.blink(&plan, window, cx);
         }
         self.listen(bounds, window, cx);
+        drop(span);
+        self.note_frame();
         if let Some(stats) = self.state.borrow_mut().stats.as_mut() {
             stats.end();
             // Stats want frames one after the other, not only when the page changes.
@@ -214,6 +218,20 @@ impl Element for DomElement {
 }
 
 impl DomElement {
+    /// Says in the trace how long after the frame before this one came: the vsync interval while
+    /// the window is being drawn every frame.
+    fn note_frame(&self) {
+        if !trace::enabled() {
+            return;
+        }
+        let now = Instant::now();
+        let before = self.state.borrow_mut().last_frame.replace(now);
+        if let Some(before) = before {
+            let apart = u64::try_from((now - before).as_micros()).unwrap_or(u64::MAX);
+            trace::instant("shell", "frame", &[("apart_us", apart)]);
+        }
+    }
+
     /// Paints again when the caret is due to flip, if the plan has one.
     fn blink(&self, plan: &crate::plan::Plan, window: &mut Window, cx: &mut App) {
         let has_caret = plan
@@ -272,10 +290,12 @@ impl DomElement {
         let mask = command.clip.map(|clip| ContentMask {
             bounds: in_window(origin, clip),
         });
-        // Text and pictures are the many shapes of a page: the ones outside the window or
+        // Text, boxes and pictures are the many shapes of a page: the ones outside the window or
         // outside their own clip are not asked of the text system or uploaded to the atlas.
         let seen = match &command.shape {
-            Shape::Glyphs { bounds, .. } => Some(Some(*bounds)),
+            Shape::Glyphs { bounds, .. }
+            | Shape::Fill { bounds, .. }
+            | Shape::Border { bounds, .. } => Some(Some(*bounds)),
             Shape::Picture {
                 bounds, visible, ..
             } => Some(visible.intersection(bounds)),

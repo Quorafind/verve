@@ -47,10 +47,18 @@ fn main() -> ExitCode {
         rest.remove(0);
         attach_parent_console();
     }
-    let screenshot = match screenshot_path(&mut rest) {
-        Ok(path) => path,
-        Err(message) => return fail(&message),
+    let (screenshot, trace) = match (
+        path_flag(&mut rest, "--screenshot"),
+        path_flag(&mut rest, "--trace"),
+    ) {
+        (Ok(screenshot), Ok(trace)) => (screenshot, trace),
+        (Err(message), _) | (_, Err(message)) => return fail(&message),
     };
+    if let Some(path) = trace
+        && let Err(error) = verve_layout::trace::start(&path)
+    {
+        return fail(&format!("--trace: {}: {error}", path.display()));
+    }
     match launcher::parse(rest, &launcher::exe_path(), &env) {
         Ok(Launch::Version) => print_line(&format!("v{}", verve_electron::ELECTRON_VERSION)),
         Ok(Launch::Abi) => print_line(verve_electron::MODULES_VERSION),
@@ -83,22 +91,25 @@ fn main() -> ExitCode {
     }
 }
 
-/// Takes `--screenshot <path>` (or `--screenshot=<path>`) out of the arguments: the picture the
-/// first window's page is drawn into before the app ends.
-fn screenshot_path(args: &mut Vec<OsString>) -> Result<Option<std::path::PathBuf>, String> {
-    let Some(at) = args.iter().position(|arg| {
-        arg == "--screenshot" || arg.to_string_lossy().starts_with("--screenshot=")
-    }) else {
+/// Takes `<flag> <path>` (or `<flag>=<path>`) out of the arguments: `--screenshot`, the picture the
+/// first window's page is drawn into before the app ends, and `--trace`, the file the Chrome Trace
+/// Event JSON of the run is written to.
+fn path_flag(args: &mut Vec<OsString>, flag: &str) -> Result<Option<std::path::PathBuf>, String> {
+    let with_value = format!("{flag}=");
+    let Some(at) = args
+        .iter()
+        .position(|arg| arg == flag || arg.to_string_lossy().starts_with(&with_value))
+    else {
         return Ok(None);
     };
     let arg = args.remove(at);
-    if let Some(path) = arg.to_string_lossy().strip_prefix("--screenshot=") {
+    if let Some(path) = arg.to_string_lossy().strip_prefix(&with_value) {
         return Ok(Some(path.into()));
     }
     if at < args.len() {
         return Ok(Some(args.remove(at).into()));
     }
-    Err("--screenshot needs a path".to_owned())
+    Err(format!("{flag} needs a path"))
 }
 
 fn print_line(text: &str) -> ExitCode {
@@ -115,6 +126,7 @@ fn fail(message: &str) -> ExitCode {
 /// Ends the process with the app's code, whole: Windows takes 32 bits, and GPUI's own quit would
 /// have ended a macOS process with 0.
 fn finish(code: i32) -> ! {
+    verve_layout::trace::finish();
     // A flush that fails has nowhere left to say so.
     let _ = (std::io::stdout().flush(), std::io::stderr().flush());
     std::process::exit(code)

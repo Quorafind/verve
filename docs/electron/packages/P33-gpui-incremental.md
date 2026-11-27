@@ -1,6 +1,6 @@
 # P33 增量渲染与帧调度
 
-**依赖**：P30（P31、P32 合并后再做最后的基准）  **规模**：M  **修改**：`crates/verve-layout/src/incremental.rs`（新）、`display_list.rs`；`crates/verve-gpui/src/dom_element.rs`、`frames.rs`（新）、`trace.rs`（新）；`crates/verve-electron/src/renderer_guest.rs`（帧时钟）
+**依赖**：P30（P31、P32 合并后再做最后的基准）  **规模**：M  **修改**：`crates/verve-layout/src/incremental.rs`（新）、`impact.rs`（新）、`trace.rs`（新）、`chunks.rs`（新）、`engine.rs`、`display_list.rs`、`props.rs`、`tree.rs`、`flow.rs`、`replaced.rs`、`paint.rs`；`crates/verve-dom/src/absorb.rs`（新）、`dom.rs`、`dom/marks.rs`、`state.rs`、`css/cascade.rs`、`css/styler.rs`、`css/selector.rs`、`animation.rs`、`css/animate.rs`（样式失效）；`crates/verve-gpui/src/dom_element.rs`、`dom_view.rs`、`plan.rs`、`bin/electron.rs`、`bench.rs`（新；任务书写的 `benches/` 改成了 `src/bench.rs`，见「状态」）、`frames.rs`（新）；`crates/verve-electron/src/renderer_guest.rs`（帧时钟）
 
 ## 目标
 
@@ -78,6 +78,37 @@
 - 基准 `crates/verve-gpui/benches/`（criterion 不引入，避免体积，用简单的 `#[test] #[ignore]` 计时）：
   `list_2000_scroll`（模拟 300 帧滚动，统计 p50/p95/max 帧时间）、`text_edit_latency`、`first_display_list`。
 
+### 契约补充（第一阶段，实现时定下）
+
+**属性影响表**（`verve-layout/src/impact.rs`，`Impact::of(property)`）。三级，取最高：
+
+| 级别 | 属性 | 引擎怎么做 |
+|---|---|---|
+| `Composite` | `opacity` | 不重排；该盒的绘制项重出（`PushOpacity` 是显示列表里的一项，块头的 `opacity` 字段留给 GPUI 方案 B） |
+| `Paint` | `background-color`、`background-image`、`border-{top,right,bottom,left}-color`、`box-shadow`、`outline-color`、`outline-style`、`outline-width`、`outline-offset`、`cursor`、`pointer-events`、`border-*-radius` | 不重排；只重出绘制项 |
+| `Layout` | 其余所有属性（包括 `color`、`visibility`、`text-*`、`font-*`：行内内容的绘制数据存在 `InlineLayout` 里，改它们要重收集行） | 全量布局 |
+| 无 | 自定义属性 `--*`（`var()` 已在级联里代入，值已体现在真正的属性上） | 不做任何事 |
+
+引擎的判据是两层：先用这张表看改了哪些属性，再把该盒的 `BoxProps` 重读一遍，**除了 `paint`、`opacity`、`input` 之外任何字段不同就退回全量**。所以表错了只会慢，不会错。没有盒的节点（`display: none`、行内元素、文本节点）有 `Paint` 级变化也走全量，行内元素的外观存在父块的 `InlineLayout` 里。
+
+除盒与样式之外引擎还读快照里的几样东西，它们变了也是 `Full`，不是靠改动的节点名出来的：`<canvas>` 的像素代（`CanvasFrame.generation`，只看显示着的画布；画布上画了东西节点本身没变）、`images`（按字节的 `Arc` 身份与尺寸，不是个数）、`base_url`、`image_sources`、`focused`、伪元素盒。`display: none` 里的改动只在下面都不成立时才 `Skip`：节点不在 SVG 命名空间、它的 `id` 没变、进出的子树里没有 SVG；因为绘图会从文档里任何位置拷贝 `<use>`、渐变、pattern 的目标（隐藏的图标精灵里的 `<symbol>`），那里的改动要出现在绘图里。
+
+`LayoutEngine::update` 的层级：`Skip`（没有任何能到达盒的变化：`display: none` 子树里的改动、只改自定义属性）、`Replace`（只有滚动偏移变了，今天的 `replace()`）、`Paint`（上表）、`Full`（今天的全量）。`UpdateStats.relayout_nodes` 在 `Skip`/`Replace`/`Paint` 下为 0。**文本改动与结构改动（`changes.nodes`）仍是 `Full`**：taffy 树、`InlineLayout`、原子行内盒与 `settle` 的多遍修正（百分比 padding、图片比例、幽灵定位）彼此牵连，没有在不能跑测试的情况下做安全的子树重排；这条在「状态」里列为未完成。
+
+**显示列表分块**。`DisplayList.items` 保持扁平（~130 处使用，其他包的测试也读它），`chunks: Vec<Chunk>` 是它的一个分区：`Chunk { id: ChunkId { node, phase, ordinal }, revision: u64, range: Range<usize>, bounds: Option<Rect>, cullable: bool }`。绘制器在「滚动容器或 `<body>` 的每个流内子块」处、每个这样的子块里文字开始处、以及这些循环结束处打切点（`phase` 0：该块的背景，1：块之后，2：该块的文字，3：文字之后）；`ordinal` 区分同一 (node, phase) 的多次出现。`revision` 在块的项与上一个列表里同 `id` 的块完全相等时沿用（`PartialEq` 比较，不是靠记账），不等才取新号。`bounds` 是块内各项 `PaintItem::extent()` 的并集（项所在 frame 的坐标）；`extent()` 包括 `Hitbox`（没有可画的东西的盒照样接指针，块被整块跳过就没了命中），盒阴影按 GPUI 的画法算（`blur_radius` 是偏差，画到 3 倍），所以 `bounds` 对「可见」是完备的（`tests/incremental.rs` 的完备性测试守着）；`cullable` 表示块里的 `Push*`/`Pop*` 自成配对且没有滚动 frame，GPUI 只整块跳过 `cullable` 且在视口与当前裁剪之外的块（`DisplayList::placed_within`，`plan::plan_within`）。**与本文「Arc 复用」「translate/opacity/clip」的出入**：块体不另存一份 `Arc<[PaintItem]>`，因为 `items` 仍是扁平的唯一一份；复用靠块的 `revision` 稳定，由 shell 的按块缓存用。块头没有 `translate`/`opacity`/`clip`：滚动的平移由回放按 `Scroller` 项和 shell 自己的偏移算（P30 的契约不变）。**因此一次滚动重建的块不是 0 个而是装着该容器 `Scroller` 项的那一个**（`Scroller.offset` 在项里）：那块的 `revision` 变，其余的不变。
+
+**`revision` 的含义（方案 B 要用它之前先读）**。它只说「这一块的项与同名的上一块相等」。它**不**包含：块之前打开、块里才关的效果（`PushOpacity`/`PushClip`/`PushScroll` 在更早的块里；`<body>` 设了 `opacity: .5`，每个子块都保留原来的 revision）；块在列表里的位置（块前面插进一块，后面的块 `range` 变而 `revision` 不变）。`DisplayList::with_frames`（动画图片）给每个块重新取号，引擎自己的下一个列表又是原来的号：不能拿这两种列表的 revision 互相比。所以按 revision 缓存的东西（方案 B 的块纹理）键必须是 `(revision, 块开头处所处的 Under：裁剪、滚动、不透明度、frame)`，并且只在同一来源的列表之间比。现在没有任何缓存按它取值，引擎自己只用块的 `(id, revision)` 序列判断列表有没有变（`replace()` 不再把两张 `items` 整个比一遍）。
+
+**样式失效**（`verve-dom`，`Computed::refresh`）。一个被改的节点不再重算它父节点的整棵子树，而是**自己连同它的整棵子树**：不因为「某节点的样式重算出来没变」就不往下走。后代的样式不只是父节点样式的函数，它读别处：`fieldset:disabled` 之下的输入框、`:read-write`、`:root` 的字号（`rem`）、`select` 选中的 `option`、`<slot>` 的备用内容、摘下来改过又放回去的子树。`Changes.nodes` 里的节点都是这样的「被改」节点，只有下面的例外。
+- 兄弟：样式表里有 `+`、`~`、`:nth-*`、`:first-child` 等时，被改**元素**在 DOM 里的兄弟（不是扁平树里的：`+`、`~`、`:nth-*` 读 DOM 兄弟，不读插槽里的相邻）也连同整棵子树重算；子节点列表变了（`Dom::mark_children`，`Touch::Children`）的节点，它的各子元素也重算。`:has()` 参数里面的兄弟选择器不算（它们只让主体的匹配变，主体走下面的祖先链）。
+- 祖先、`:has()`：样式表里有 `:has()` 时，被改节点的每个祖先（DOM 的链与扁平树的链并起来）都可能是某条规则的主体，**各自只重算自己，样式变了才往下**（`Reached.own`，一条链，深度级别的量）。有 `:has(+ x)`/`:has(~ x)` 时，被改节点和各祖先前面的兄弟也是主体。
+- 规则**从 `:has()` 所在的复合选择器继续往别处走**（`.callout:has(.x) > .title`、`.a:has(.x) + .b`，`:has()` 不在最右的复合选择器里）时，主体变了，它的子树与兄弟跟着变，所以这样的祖先要连同兄弟和整棵子树重算。`Styler` 记下这类复合选择器（去掉伪类，只剩标签、`id`、类、属性：`Features::anchors`），祖先能匹配其中之一才按整棵算；否则只算自己。`:empty`、`:active` 一样处理。**所以样式表里 `:has()` 的代价取决于它们的锚点能匹配多少元素**：锚点是 `.callout`、`.cm-line`、`section` 这样的，只有那些元素整棵重算；是 `div` 或 `*` 这样的，则任何改动都让文档整棵重算。
+- `:empty`：文本节点的数据变了（`.data`、`appendData`），或子节点列表变了，它的父元素按主体重算（见上）。
+- `:active`：按下与松开（`Dom::set_active`）时，被按元素本身被改，它的每个祖先按 `Touch::Subject` 重算（`:active` 对它们也成立）。只在样式表里有 `:active` 规则时才标祖先。
+- shadow 宿主：被改节点的父节点有 shadow 树、或被改的是子节点列表变了的宿主时，宿主连同它的 shadow 树整棵重算（节点被分到哪个插槽、插槽空了显示备用内容，都跟着变）。
+- `:focus-within` 照旧由焦点切换处理。
+- 守卫：`tests/restyle_oracle.rs` 在种子化的随机编辑与列出的编辑（上面每一条）之后，把每个节点缓存的样式与「从头级联一遍」比较（`Document::restyle_disagreements`），用两份样式表：一份有组合器、`:has()`、`:nth-child(of)`、`:empty`、`:active`、属性选择器、`:not(.a .b)`、`::before` 的 `attr()`；一份没有组合器。
+
 ## 接口契约
 
 - `DisplayList` 追加 `chunks`（P30 已预留字段）与上述 `Chunk` 结构。
@@ -107,4 +138,30 @@ GPU 合成层/离屏纹理缓存（GPUI 不提供）、多线程布局、平滑�
 
 ## 状态
 
-（实现者完成后填写：基线数据、优化后数据）
+### 第一阶段（步骤 1–4）：做了什么
+
+- **步骤 1，追踪与基准**。`--trace=<file>`（`electron.exe` 的命令行，`bin/electron.rs` 取走它）写 Chrome Trace Event JSON：`renderer.update`、`layout`、`display_list`（`verve-layout`），`plan`、`shell.paint`、`frame`（间隔，微秒，`verve-gpui`）。写入器放在 `verve-layout/src/trace.rs` 而不是任务书写的 `verve-gpui/src/trace.rs`：渲染器线程（layout）和 shell 线程（paint）都要写，它们共有的最低一层是 verve-layout。`ipc` 事件、`VERVE_FPS` 叠加曲线**未做**。基准：`crates/verve-gpui/src/bench.rs`（`#[ignore]` 的单元测试 `first_display_list`、`list_2000_scroll`、`text_edit_latency`，打印数字、不断言时间；驱动的是一帧经过的代码：`LayoutEngine` 与 shell 的 `DomState::plan`，没有 GPUI 窗口）、`tests/idle_cpu.rs`（隐藏窗口的 `electron.exe` 空闲 10 秒的处理器时间）、夹具 `tests/electron/apps/list2000/`（2000 行，每行一个图标三个 span，自己滚 300 帧，`VERVE_FRAME_STATS=1` 给出真实窗口的帧时间）。
+- **步骤 2，影响表与增量布局**。`verve-layout/src/impact.rs`（`Impact::of`，见上面「契约补充」）与 `incremental.rs`（`classify`、`UpdateStats`）。`LayoutEngine::update_with_stats` 返回 `UpdateStats`（`update` 仍返回 `bool`，已有测试断言它）；层级：无变化可见 → 跳过；只有外观变（背景、边框色、阴影、轮廓、`opacity`、`cursor`…）→ 不重排，改写那几个盒的 `props` 后重出显示列表；其余 → 全量。**文本改动、结构改动、`color`、`display`、尺寸等仍是全量**，所以「同一页面改一行文字，渲染器布局 < 2 ms」**没有达到**：taffy 树、`InlineLayout`（文字颜色也存在里面）、原子行内盒与 `settle` 的多遍修正彼此牵连，没有在不能跑测试的情况下做子树重排。下一步该做的是：以「持有行内内容的块」为单位重建 `Parts`/`InlineLayout`，对该叶子 `mark_dirty`，把 `settle` 改过的样式（百分比 padding、图片比例、幽灵定位）先还原为 `props.style` 再算。塑形缓存（LRU 8 MB）**未做**，`UpdateStats.shaped_runs`/`cache_hits` 恒为 0。
+- **样式失效（verve-dom）**。规则见「契约补充」。`Computed::refresh` 对被改节点连同整棵子树重算（没有「样式没变就不往下」的剪枝：评审找到六种它会漏的情形，都有 `computed_cache.rs` 的用例）；有兄弟选择器时 DOM 兄弟也重算；`:has()`、`:empty`、`:active` 把可能的主体（被改节点的祖先、文本的父元素、被按元素的祖先）各自只重算自己，只有规则从它们所在的复合选择器继续往别处走（锚点能匹配）时才连同兄弟与整棵子树。`absorb` 不再每次克隆整份 `Computed`，改记被重算节点的旧样式。第一版的说法「每个祖先各自重算、样式变了才往下」是错的（`.a:has(.x) .y` 里 `.a` 自己的样式没变而 `.y` 变了），实现从来不是那样，现在文档与代码一致。代价见契约。`getComputedStyle` 读同一份缓存，所以它的答案由这套失效决定。
+- **步骤 3，分块**。见「契约补充」：`DisplayList.chunks`、`Chunk`、`ChunkId`，块的 `revision` 在内容相等时沿用。**没有**块体的 `Arc<[PaintItem]>` 与块头的 `translate/opacity/clip`（原因见契约）；一次滚动重建 `Scroller` 项所在的那一个块，不是 0 个。
+- **步骤 4，GPUI 视口裁剪（方案 A）**。`DisplayList::placed_within`（整块跳过在窗口与当前裁剪之外的 `cullable` 块）、`plan::plan_within`（`DomState::plan` 用窗口大小），`paint_command` 现在也跳过窗口外的 `Fill`/`Border`（原来只有文字与图片）。方案 B 没有做，要看基线与新数字再定。
+- **正确性守卫**。两份。（1）`crates/verve-layout/tests/incremental.rs`：种子化的随机编辑（8 个种子，每个 60 步，每步 1–4 个编辑：背景、阴影、`opacity`、轮廓、`cursor`、宽度、`display`、文字、删节点、加节点、自定义属性、类切换、滚动、边框色、圆角、画布上画东西、隐藏图标精灵里的 `<symbol>` 改色与整个换掉），每步后把增量引擎与「新建引擎从头布局」比较显示列表、块的分区、盒、滚动偏移和片段；失败信息带种子、步数和脚本。它守的是**布局层级**：增量与从头两个引擎读同一份快照，样式是增量级联给的，所以它看不见样式失效的错。还有 `relayout_nodes`/`rebuilt_chunks` 的定向测试和 `placed_within` 的完备性测试（含命中盒）。（2）`crates/verve-dom/tests/restyle_oracle.rs`：守**样式失效**，见「契约补充」。
+- **测试跑了哪些**。写第一阶段时（不能跑 `cargo test`）一个测试也没有跑过，只有 `cargo check`。总控第一轮：verve-dom（含 `computed_cache`）、verve-gpui、两份像素比较、clippy、linux-check、逐提交检查通过；`verve-layout --test incremental` 9 个里 4 个失败（背景/自定义属性改动都走了全量：`same_but_style` 把 DOM 为 `class`/`style` 留的空占位属性也比了，随机编辑测试里 `seed * 常数` 乘法溢出），`verve-electron --test images` 里画布那个失败（评审的 MUST 1）。修正轮同样不能跑测试，只有 `cargo check` 与一次整个工作区的 clippy，所有修正的测试由总控跑。
+
+### 第一阶段修正轮
+
+评审（7 个 MUST、6 个 SHOULD）与总控的运行之后：
+- **画布**（MUST 1）：`same_inputs` 只比画布的个数，画布画了东西（`CanvasFrame.generation` 变）而节点没变，更新就是 `Skip`，画布停在第一帧。现在显示着的画布的像素代、尺寸变了就是 `Full`；`images` 按字节的 `Arc` 身份、`base_url` 也比（SHOULD 3）。
+- **命中盒**（MUST 2）：`PaintItem::extent()` 包括 `Hitbox`，块的 `bounds` 因此覆盖它的命中盒；盒阴影按 3×blur（SHOULD 2）；文字范围取各字形 `x` 的最大值。
+- **`:active`、`:empty`、剪枝、隐藏的 SVG**（MUST 3、4、5、6）：见「契约补充」。`Dom::set_active`/`Touch::Subject`；文本数据变了标父元素；去掉后代剪枝；`display: none` 里的 SVG 命名空间改动、`id` 变、带 SVG 的子树进出、重绘 `<use>` 目标都是 `Full`。`SHOULD 5`：兄弟读 DOM 兄弟。
+- **样式预言**（MUST 7）：`verve-dom/tests/restyle_oracle.rs`，两份样式表，列出的编辑与种子化随机编辑；布局的随机编辑加了画布与隐藏精灵。
+- **四个失败的 `incremental` 测试**：原因是 `same_but_style` 把 `class`/`style` 的空占位属性（DOM 的 `attrs` 里有，`style="…"` 设过一次就多一个）当成节点属性变了，每个有 `style`/`class` 改动的显示着的节点都走了全量；比较现在跳过这两个名字。随机编辑测试里的 `seed * 0x9E37…` 是 `u64` 乘法溢出，改成 `wrapping_mul`。预期值没有改。画布那个测试由画布的修正过。
+- **`:has()`**（SHOULD 1）：见契约的代价说明。Obsidian 的 `app.css` 里 `:has()` 共 14 处（含嵌套），`:active` 79 处，`:empty` 十几处；其中非主体位置的有 `.callout:has(> .callout-title …)`（锚点 `.callout`）、`.cm-line.HyperMD-header + .cm-line:not(.HyperMD-header):has(>br:only-child) + .cm-line`（锚点 `.cm-line`）、`.annotationLayer section:has(div.annotationContent) canvas`（`section`）、`.popupContent:empty + .popupMeta`、`.workspace-tab-header:active .workspace-tab-header-inner-icon`。没有锚点是 `div`、`*` 或 `body` 的。一次改动的代价是被改节点的祖先链上各一次单元素级联，加上能匹配锚点的祖先（一行编辑器、一个 callout）整棵重算；**没有在 Obsidian 上量过**。
+- **历史**（SHOULD 4）：契约段落（分块、`revision`、样式失效）并入第一个 `docs(electron)` 提交；「修改」列表补全；基准提交在优化之后（任务书要求「先量」，所以要量未优化的基线得挑出 `4974e47d8` 的内容放到 `ec710bf8a` 上，总控的基线就是这样量的）；基准在 `src/bench.rs`，不在 `benches/`。
+- **滚动变慢**：渲染器的滚动 p50 7.9 → 9.7 ms。原因：第一阶段的 `replace()` 多做了三件与列表规模成正比的事：为分块建 `HashMap<ChunkId, &Chunk>`（几千项）、每块逐项比较 + 重新量 `extent`，然后又把两张 `items` 整个比一遍判断列表变没变。现在：块按位置先找（滚动时每块都在原位），找不到才建表；相等的块沿用旧的 `bounds`/`cullable`，不再量；`replace()` 用块的 `(id, revision)` 序列判断变没变，不再比两张 `items`。预期回到基线（7.9 ms）附近；**没有**做到「纯滚动重建 0 个块」：`Scroller` 项在块里，该块要重建，要 0 个得把偏移移出 `items`（P30 的契约），或让 `replace()` 对纯滚动就地改那一项，这样 `items` 要变成可就地改的（今天它在 `Arc<DisplayList>` 里与 shell 共享），留给第二阶段。基线 7.9 ms 的大头是 `place` 与整个绘制器再走一遍，只有不再整张重画才能低于它。
+- **第三轮（总控的第二次运行之后）**：（1）布局随机测试的编辑删掉了 `#cv`/精灵再去画，是测试的错，现在删除前检查、画布与精灵不进删除集。（2）插槽的备用内容那条测试把规则写在文档样式里，shadow 树里的 `b` 吃不到它，测试的错，规则挪进 shadow 树的 `<style>`。（3）`option` 被删/插入/移动后选中项变了，`option:checked` 落到另一个 option 上，而 `select` 的 `selected` 下标没有标记任何节点：现在 `option`/`optgroup` 的改动、`select`/`optgroup` 子节点列表的改动都把所在的 `select` 整棵重算。其余「改了别的元素的状态」：单选组里同组其它按钮的 `checked` 由 `get_mut` 标记（已有）；`:placeholder-shown`、`:required`、`:disabled` 读节点自己与祖先（`fieldset`）的属性，被改节点整棵重算已覆盖；引擎不支持 `:default`、`:valid`、`:invalid`。（4）空闲页面的 trace 里启动之后没有任何事件，空闲时没有定时器或块的遍历在跑，16→31 ms 的差来自启动尾部与测量本身（PowerShell 取计数器），没有找到代码上的原因。（5）滚动剩下的约 1 ms：分块要为每块做一次 `(node, phase)` 的哈希、绘制器每个持有行内内容的盒向上找块、`replace()` 仍整个 `place` 与重走绘制器；预分配了容量，其余要等不再整张重画。
+- **评审的 NIT**：死代码（`Dom::diff_roots`、`Refreshed` 的 `count`/`all`）已删，`dom.rs` 没有再长。留着的：trace 写入器的几处（每个事件 flush、零事件时的 `]`、`finish` 之后的 span、`--version` 不调 `finish`、`path_flag` 扫应用自己的参数）、`idle_cpu` 的默认目录、计划缓存的戳用异或、`absorb` 的模块名、事件里的脏数与块数、`replace()` 的统计；没有一条影响正确性。
+
+### 基线与优化后数据
+
+（等总控的基线与第一阶段数字，第二阶段填。）

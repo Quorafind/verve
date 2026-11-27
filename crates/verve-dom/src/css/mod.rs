@@ -52,7 +52,7 @@ pub(crate) use animate::{
 };
 pub use calc::{LengthCalc, length, length_calc};
 pub(crate) use cascade::style_of_part;
-pub use cascade::{Computed, Origin, Style, style_of};
+pub use cascade::{Computed, Origin, Refreshed, Style, style_of};
 pub use color::{color, color_with};
 pub(crate) use easing::Easing;
 pub use media::{Environment, MediaQuery};

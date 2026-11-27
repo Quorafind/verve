@@ -534,6 +534,13 @@ impl State {
         self.touch();
     }
 
+    /// The button is held down on `now` (or let go, `None`): `:active` follows. The elements it
+    /// is in are marked too when a rule says `:active`, as it is true for each of them.
+    pub fn set_active(&mut self, now: Option<NodeId>) {
+        let rules = self.styler().features().active;
+        self.dom.set_active(now, rules);
+    }
+
     /// The cascade of every sheet now, for the environment now.
     pub fn styler(&mut self) -> Rc<Styler> {
         self.read_style_elements();

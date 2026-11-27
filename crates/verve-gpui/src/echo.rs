@@ -270,8 +270,10 @@ fn redraw(
             other => items.push(other.clone()),
         }
     }
+    // The items are not the ones the chunks of `list` partition.
     Some(DisplayList {
         items,
+        chunks: Vec::new(),
         ..list.clone()
     })
 }

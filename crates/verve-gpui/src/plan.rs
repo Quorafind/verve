@@ -30,7 +30,7 @@ use std::sync::Arc;
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
     BorderLine, DecorationKind, DisplayList, Fill, ImageKey, PaintItem, Placed, PlacedGlyph,
-    ResolvedHitbox, ResolvedScroller, Rgba,
+    ResolvedHitbox, ResolvedScroller, Rgba, trace,
 };
 
 /// The width of the thin scrollbar a scroll container shows, and the gap to its edge.
@@ -157,8 +157,22 @@ pub enum Paint {
 /// The shapes and hitboxes of `list`. `offset_of` answers the offset the shell has scrolled a
 /// container to, if it is not the one in the list.
 pub fn plan(list: &DisplayList, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>) -> Plan {
+    lower(list.placed(offset_of), offset_of)
+}
+
+/// [`plan`] for a window of the given size (its top left is the origin of the page): the chunks of
+/// the list that lie wholly outside it, and so every shape and hitbox in them, are left out.
+pub fn plan_within(
+    list: &DisplayList,
+    offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+    window: Rect,
+) -> Plan {
+    lower(list.placed_within(offset_of, window), offset_of)
+}
+
+fn lower(items: Vec<Placed<'_>>, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>) -> Plan {
+    let _span = trace::span("shell", "plan");
     let mut out = Plan::default();
-    let items = list.placed(offset_of);
     for (at, placed) in items.iter().enumerate() {
         match placed.item {
             PaintItem::Box { .. } => lower_box(placed, &mut out.commands),
@@ -648,6 +662,7 @@ mod tests {
             rasters: Vec::new(),
             vectors: Vec::new(),
             root: None,
+            ..DisplayList::default()
         }
     }
 
