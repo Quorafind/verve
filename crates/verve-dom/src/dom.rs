@@ -103,6 +103,8 @@ pub struct Node {
     pub checked: bool,
     /// `checked` was set or clicked: the `checked` attribute is only its default now.
     pub dirty_checked: bool,
+    /// A checkbox's `indeterminate`: shown as a dash, until a click or a script clears it.
+    pub indeterminate: bool,
     /// A `<select>`'s chosen option, by its place among the options; `None` until one is
     /// chosen, when the first (or the one marked `selected`) is.
     pub selected: Option<usize>,
@@ -127,6 +129,7 @@ impl Node {
             dirty_value: false,
             checked: false,
             dirty_checked: false,
+            indeterminate: false,
             selected: None,
         }
     }
