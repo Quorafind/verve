@@ -1168,3 +1168,22 @@ fn what_is_placed_within_a_window_is_all_that_can_be_seen_in_it() {
         }
     });
 }
+
+/// A caret highlights nothing: moving it, or setting it, leaves the list as it is; a selection
+/// that highlights text changes it, and so does taking that away.
+#[test]
+fn a_caret_moves_without_changing_the_list() {
+    on_page(|| {
+        let mut page = small(r##"<div id="a">one two three</div>"##);
+        let text = text_in(&page, "#a");
+        let before = page.engine.display_list();
+        assert!(!page.engine.set_selection(Some(((text, 1), (text, 1)))));
+        assert!(!page.engine.set_selection(Some(((text, 4), (text, 4)))));
+        assert!(!page.engine.set_selection(None));
+        assert!(Arc::ptr_eq(&before, &page.engine.display_list()));
+        assert!(page.engine.set_selection(Some(((text, 0), (text, 3)))));
+        assert!(page.engine.display_list().items.len() > before.items.len());
+        assert!(page.engine.set_selection(Some(((text, 4), (text, 4)))));
+        assert_eq!(page.engine.display_list().items, before.items);
+    });
+}

@@ -514,8 +514,12 @@ impl LayoutEngine {
         if self.selection == selection {
             return false;
         }
+        // A caret (or no selection) highlights nothing: moving it changes no item, and typing
+        // moves it at every key.
+        let nothing = |it: Option<Selection>| it.is_none_or(|(from, to)| from == to);
+        let quiet = nothing(self.selection) && nothing(selection);
         self.selection = selection;
-        self.replace()
+        if quiet { false } else { self.replace() }
     }
 
     /// The selected parts of the lines of each block, by the block's box.
