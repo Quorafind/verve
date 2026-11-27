@@ -14,6 +14,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use serde_json::Value;
+use verve::vfs::{Kind, Overlay};
 use verve_asar::{AsarOptions, AsarOverlay};
 
 use crate::ElectronOptions;
@@ -294,34 +295,89 @@ fn target_of(given: &str) -> Result<(Target, Manifest), String> {
         return Ok((Target::OpenUrl(given.to_owned()), Manifest::default()));
     }
     let path = std::path::absolute(given).map_err(|error| format!("{given}: {error}"))?;
-    if path.is_dir() {
-        // A folder is an app by its `package.json`, or by an `index.js` Node would load.
-        let manifest = Manifest::read(&path).ok();
-        let entry = resolve_main(
-            &path,
-            manifest
-                .as_ref()
-                .and_then(|m| m.main.as_deref())
-                .unwrap_or("index.js"),
-        );
-        if manifest.is_none() && !entry.is_file() {
-            return Err(not_an_app(&path, "no package.json and no index.js"));
+    let files = AppFiles::new();
+    match files
+        .kind(&path)
+        .map_err(|reason| not_an_app(&path, &reason))?
+    {
+        Some(Kind::Dir) => folder_app(&files, path),
+        Some(Kind::File) => {
+            let app_path = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            let target = Target::App {
+                app_path,
+                entry: path,
+            };
+            Ok((target, Manifest::default()))
         }
-        let target = Target::App {
-            app_path: path,
-            entry,
-        };
-        return Ok((target, manifest.unwrap_or_default()));
+        _ => Err(not_an_app(&path, "no such file or directory")),
     }
-    if path.is_file() {
-        let app_path = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let target = Target::App {
-            app_path,
-            entry: path,
-        };
-        return Ok((target, Manifest::default()));
+}
+
+/// A folder is an app by its `package.json`, or by an `index.js` Node would load. An `.asar`
+/// archive and a folder inside one are folders here as they are to Electron's `fs`
+/// (observed on 39.8.10: `electron app.asar` and `electron app.asar\sub` run).
+fn folder_app(files: &AppFiles, path: PathBuf) -> Result<(Target, Manifest), String> {
+    let manifest = files.manifest(&path)?;
+    let main = manifest.as_ref().and_then(|m| m.main.as_deref());
+    let is_file = |path: &Path| matches!(files.kind(path), Ok(Some(Kind::File)));
+    let entry = resolve_with(&path, main.unwrap_or("index.js"), is_file);
+    if manifest.is_none() && !is_file(&entry) {
+        return Err(not_an_app(&path, "no package.json and no index.js"));
     }
-    Err(not_an_app(&path, "no such file or directory"))
+    let target = Target::App {
+        app_path: path,
+        entry,
+    };
+    Ok((target, manifest.unwrap_or_default()))
+}
+
+/// What the launcher sees of a path: the archives of `verve-asar` laid over the disk, as the
+/// app's own `fs` will see them.
+struct AppFiles(AsarOverlay);
+
+impl AppFiles {
+    fn new() -> Self {
+        Self(AsarOverlay::new(AsarOptions::default()))
+    }
+
+    /// What `path` is, `None` when there is nothing there.
+    ///
+    /// # Errors
+    ///
+    /// The reason an archive on the way cannot be read.
+    fn kind(&self, path: &Path) -> Result<Option<Kind>, String> {
+        match self.0.stat(path) {
+            Some(Ok(meta)) => Ok(Some(meta.kind)),
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Some(Err(error)) => Err(error.to_string()),
+            None => Ok(std::fs::metadata(path)
+                .ok()
+                .map(|meta| if meta.is_dir() { Kind::Dir } else { Kind::File })),
+        }
+    }
+
+    /// The `package.json` in `dir`, if there is one: a file that does not parse is the
+    /// message Electron's default app shows.
+    fn manifest(&self, dir: &Path) -> Result<Option<Manifest>, String> {
+        let json = dir.join("package.json");
+        if !matches!(self.kind(&json), Ok(Some(Kind::File))) {
+            return Ok(None);
+        }
+        let text = match self.0.read(&json) {
+            Some(bytes) => bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            None => std::fs::read_to_string(&json),
+        };
+        let unable = |reason: String| {
+            format!(
+                "Unable to parse {}
+
+{reason}",
+                json.display()
+            )
+        };
+        let text = text.map_err(|error| unable(error.to_string()))?;
+        Manifest::parse(&text).map(Some).map_err(unable)
+    }
 }
 
 fn not_an_app(path: &Path, reason: &str) -> String {
@@ -798,6 +854,124 @@ mod tests {
         );
     }
 
+    /// Electron 39.8.10: `electron app.asar` runs the archive as a folder, with `main` from the
+    /// `package.json` inside it, and `app.getAppPath()` is the archive.
+    #[test]
+    fn an_asar_runs_as_a_folder_with_the_main_of_its_package_json() {
+        let dir = scratch("asar-app");
+        let asar = dir.join("app.asar");
+        let files = [
+            (
+                "package.json",
+                r#"{"name":"packed","version":"2.0.0","main":"lib/start.js"}"#,
+            ),
+            ("lib/start.js", "1"),
+        ];
+        pack_asar(&asar, &files);
+        let launch = start(&[asar.to_str().expect("a path")], &exe_in(&dir));
+        let Target::App { app_path, entry } = &launch.target else {
+            panic!("not an app: {:?}", launch.target);
+        };
+        assert_eq!(app_path, &asar);
+        assert_eq!(entry, &asar.join("lib").join("start.js"));
+        assert_eq!(launch.manifest.name.as_deref(), Some("packed"));
+        assert_eq!(launch.manifest.version.as_deref(), Some("2.0.0"));
+    }
+
+    /// Electron 39.8.10: `electron app.asar\sub` runs the folder inside the archive.
+    #[test]
+    fn a_folder_inside_an_asar_runs_with_its_own_package_json() {
+        let dir = scratch("asar-inside");
+        let asar = dir.join("app.asar");
+        let files = [
+            ("package.json", r#"{"main":"top.js"}"#),
+            ("top.js", "1"),
+            ("sub/package.json", r#"{"main":"x"}"#),
+            ("sub/x.js", "1"),
+        ];
+        pack_asar(&asar, &files);
+        let inside = asar.join("sub");
+        let launch = start(&[inside.to_str().expect("a path")], &exe_in(&dir));
+        let Target::App { app_path, entry } = &launch.target else {
+            panic!("not an app: {:?}", launch.target);
+        };
+        assert_eq!(app_path, &inside);
+        assert_eq!(entry, &inside.join("x.js"));
+    }
+
+    /// Electron 39.8.10: an archive with no `package.json`, or none with a `main`, runs its
+    /// `index.js`.
+    #[test]
+    fn an_asar_without_a_main_runs_its_index() {
+        let dir = scratch("asar-index");
+        let (bare, nameless) = (dir.join("bare.asar"), dir.join("nameless.asar"));
+        pack_asar(&bare, &[("index.js", "1")]);
+        pack_asar(
+            &nameless,
+            &[("package.json", r#"{"name":"n"}"#), ("index.js", "1")],
+        );
+        for asar in [bare, nameless] {
+            let launch = start(&[asar.to_str().expect("a path")], &exe_in(&dir));
+            let Target::App { entry, .. } = &launch.target else {
+                panic!("not an app: {:?}", launch.target);
+            };
+            assert_eq!(entry, &asar.join("index.js"));
+        }
+    }
+
+    /// Electron's default app: `Unable to parse <package.json>` and an exit with 1, for a folder
+    /// and an archive alike.
+    #[test]
+    fn a_package_json_that_does_not_parse_is_refused() {
+        let dir = scratch("bad-package-json");
+        let asar = dir.join("bad.asar");
+        pack_asar(&asar, &[("package.json", "{bad"), ("index.js", "1")]);
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).expect("a folder");
+        std::fs::write(folder.join("package.json"), "{bad").expect("a file");
+        std::fs::write(folder.join("index.js"), "1").expect("a file");
+        for given in [asar, folder] {
+            let error = parse(
+                args(&[given.to_str().expect("a path")]),
+                &exe_in(&dir),
+                &Env::default(),
+            )
+            .expect_err("a refusal");
+            let package_json = given.join("package.json");
+            assert!(
+                error.starts_with(&format!("Unable to parse {}", package_json.display())),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_asar_is_no_app() {
+        let dir = scratch("missing-asar");
+        let given = dir.join("missing.asar");
+        let error = parse(
+            args(&[given.to_str().expect("a path")]),
+            &exe_in(&dir),
+            &Env::default(),
+        )
+        .expect_err("a refusal");
+        assert!(
+            error.starts_with("Unable to find Electron app at "),
+            "{error}"
+        );
+    }
+
+    /// A file called `.asar` that is no archive is a file, as it is to Electron's `fs`: it is the
+    /// script.
+    #[test]
+    fn a_file_called_asar_that_is_no_archive_is_a_script() {
+        let dir = scratch("fake-asar");
+        let fake = dir.join("fake.asar");
+        std::fs::write(&fake, "console.log(1)").expect("a file");
+        let launch = start(&[fake.to_str().expect("a path")], &exe_in(&dir));
+        assert!(matches!(&launch.target, Target::App { entry, .. } if entry == &fake));
+    }
+
     #[test]
     fn urls_and_html_files_open_in_the_default_app() {
         for given in [
@@ -935,18 +1109,35 @@ mod tests {
         assert!(only_asar(&Target::DefaultApp, &off).is_ok());
     }
 
-    /// An `app.asar` with an empty header: the 8-byte size pickle, then the header's own pickle.
-    #[cfg(windows)]
-    fn empty_asar(path: &Path) {
-        let json = br#"{"files":{}}"#;
+    /// An archive of `files` (a `/`-separated name and its text) at `path`: the 8-byte size pickle,
+    /// the header's own pickle, then the files. No digests, which the launcher does not check.
+    fn pack_asar(path: &Path, files: &[(&str, &str)]) {
+        let mut root = serde_json::json!({ "files": {} });
+        let mut body: Vec<u8> = Vec::new();
+        for (name, text) in files {
+            let mut folder = &mut root;
+            let parts: Vec<&str> = name.split('/').collect();
+            for part in &parts[..parts.len() - 1] {
+                folder = &mut folder["files"][*part];
+                if folder.get("files").is_none() {
+                    folder["files"] = serde_json::json!({});
+                }
+            }
+            let record =
+                serde_json::json!({ "size": text.len(), "offset": body.len().to_string() });
+            folder["files"][parts[parts.len() - 1]] = record;
+            body.extend(text.as_bytes());
+        }
+        let json = root.to_string();
         let padded = json.len().div_ceil(4) * 4;
         let mut bytes = Vec::new();
         bytes.extend(4_u32.to_le_bytes());
         bytes.extend(((8 + padded) as u32).to_le_bytes());
         bytes.extend(((4 + padded) as u32).to_le_bytes());
         bytes.extend((json.len() as u32).to_le_bytes());
-        bytes.extend(json);
+        bytes.extend(json.as_bytes());
         bytes.resize(16 + padded, 0);
+        bytes.extend(body);
         std::fs::write(path, bytes).expect("an archive");
     }
 
@@ -958,7 +1149,7 @@ mod tests {
         let dir = scratch("no-record");
         let asar = dir.join("resources").join("app.asar");
         std::fs::create_dir_all(asar.parent().expect("a folder")).expect("a folder");
-        empty_asar(&asar);
+        pack_asar(&asar, &[]);
         let mut start = Start::development(dir.clone());
         start.resources_path = dir.join("resources");
         start.target = Target::Packaged { app_path: asar };
