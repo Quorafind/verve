@@ -12,6 +12,24 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use verve::encoding::hex;
 
+/// Runs `body` on a thread of its own and fails the test if it is not done in `seconds`. A test
+/// that holds a file or makes a junction must not be able to stop a whole run.
+pub fn bounded<F: FnOnce() + Send + 'static>(seconds: u64, body: F) {
+    let (done, wait) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        body();
+        let _ = done.send(());
+    });
+    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+        wait.recv_timeout(std::time::Duration::from_secs(seconds))
+    {
+        panic!("the test did not finish in {seconds} s");
+    }
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// A folder of the test's own, removed when it is done; `.0` is its path.
 pub struct Dir(pub PathBuf);
 

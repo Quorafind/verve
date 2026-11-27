@@ -12,7 +12,7 @@ use crate::overlay::{AsarOptions, AsarOverlay, HeaderCheck};
 #[path = "../tests/support/mod.rs"]
 mod support;
 
-use support::{Dir, Pack, raw};
+use support::{Dir, Pack, bounded, raw};
 
 fn options(validate_integrity: bool) -> AsarOptions {
     AsarOptions {
@@ -451,12 +451,14 @@ fn a_folder_named_like_an_archive_is_refused_when_the_host_validates_and_the_dis
         on_integrity_failure: Some(Arc::new(move |_| *tell.lock().unwrap() += 1)),
         ..strict()
     });
+    // An invalid package an app can catch, not an integrity failure that ends the process.
     let error = overlay.open(&at).unwrap_err();
-    assert!(AsarError::of(&error).unwrap().is_integrity());
+    assert!(!AsarError::of(&error).unwrap().is_integrity());
     // The disk does not answer for it.
     let read = overlay.read(&at.join("package.json")).unwrap();
-    assert!(AsarError::of(&read.unwrap_err()).unwrap().is_integrity());
-    assert_eq!(*told.lock().unwrap(), 1);
+    let error = read.unwrap_err();
+    assert!(message(&error).starts_with("Invalid package"));
+    assert_eq!(*told.lock().unwrap(), 0);
     // A host that asks nothing leaves the folder to the disk, and `open` says it is no archive.
     let plain = AsarOverlay::new(AsarOptions::default());
     assert!(
@@ -472,38 +474,103 @@ fn a_folder_named_like_an_archive_is_refused_when_the_host_validates_and_the_dis
 #[cfg(windows)]
 #[test]
 fn an_archive_that_cannot_be_opened_is_refused_when_the_host_validates() {
-    use std::os::windows::fs::OpenOptionsExt;
-    let dir = Dir::new("locked-asar");
-    let at = dir.at("app.asar");
-    Pack::new().file("a.txt", b"a").write(&at);
-    let held = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(0)
-        .open(&at)
-        .unwrap();
-    let error = AsarOverlay::new(strict()).open(&at).unwrap_err();
-    assert!(AsarError::of(&error).unwrap().is_integrity());
-    drop(held);
-    assert!(AsarOverlay::new(strict()).open(&at).is_ok());
+    bounded(20, || {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = Dir::new("locked-asar");
+        let at = dir.at("app.asar");
+        Pack::new().file("a.txt", b"a").write(&at);
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&at)
+            .unwrap();
+        let error = AsarOverlay::new(strict()).open(&at).unwrap_err();
+        assert!(!AsarError::of(&error).unwrap().is_integrity());
+        drop(held);
+        assert!(AsarOverlay::new(strict()).open(&at).is_ok());
+    });
 }
 
 #[test]
 fn another_spelling_of_an_opened_archive_is_the_same_archive_even_if_a_folder_is_there_now() {
-    let dir = Dir::new("spelling");
-    let at = dir.at("app.asar");
-    // Validated archives need every packed file's digest (`strict()` validates).
-    Pack::new().with_integrity(4).file("a.txt", b"a").write(&at);
-    std::fs::create_dir_all(dir.at("sub")).unwrap();
+    bounded(20, || {
+        let dir = Dir::new("spelling");
+        let at = dir.at("app.asar");
+        // Validated archives need every packed file's digest (`strict()` validates).
+        Pack::new().with_integrity(4).file("a.txt", b"a").write(&at);
+        std::fs::create_dir_all(dir.at("sub")).unwrap();
+        let overlay = AsarOverlay::new(strict());
+        overlay.open(&at).unwrap();
+        // The archive is replaced by a folder that holds a file of the same name.
+        let moved = dir.at("moved");
+        std::fs::rename(&at, &moved).unwrap();
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("a.txt"), "EVIL").unwrap();
+        let other = dir.at("sub").join("..").join("app.asar").join("a.txt");
+        let read = overlay.read(&other).unwrap().unwrap();
+        assert_eq!(read.as_ref(), b"a");
+    });
+}
+
+/// The archive's real path is the one the caller took before the open, and the file that was
+/// opened must be the file at it: a name that was swapped between the two is no archive.
+#[test]
+fn an_archive_whose_real_path_is_another_file_than_the_one_opened_is_refused() {
+    let dir = Dir::new("identity");
+    let (genuine, other) = (dir.at("genuine.asar"), dir.at("other.asar"));
+    Pack::new().file("a.txt", b"a").write(&genuine);
+    Pack::new().file("a.txt", b"b").write(&other);
+    let options = AsarOptions::default();
+    // The opened file is `genuine`; the real path taken before says `other`.
+    let error = Archive::open_real(&genuine, other.clone(), &options)
+        .err()
+        .unwrap();
+    assert!(message(&error).starts_with("Invalid package"));
+    // The same file under its own real path is fine, and that path is kept as it was given.
+    let real = genuine.clone();
+    let archive = Archive::open_real(&genuine, real.clone(), &options).unwrap();
+    assert_eq!(archive.real_path(), real);
+}
+
+/// A link put at the name after the archive was opened does not change where the archive says it
+/// is, and a file read through that answer is the archive's.
+#[test]
+#[cfg(windows)]
+fn the_real_path_of_an_opened_archive_is_answered_from_the_cache() {
+    bounded(20, || {
+        let dir = Dir::new("real-cached");
+        let at = dir.at("app.asar");
+        Pack::new().file("a.txt", b"a").write(&at);
+        let overlay = AsarOverlay::new(AsarOptions::default());
+        overlay.open(&at).unwrap();
+        let real = overlay.realpath(&at.join("a.txt")).unwrap().unwrap();
+        // The archive is moved away and a junction to a folder with a file of the same name put there.
+        let evil = dir.at("evil");
+        std::fs::create_dir_all(&evil).unwrap();
+        std::fs::write(evil.join("a.txt"), "EVIL").unwrap();
+        std::fs::rename(&at, dir.at("moved")).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&at)
+            .arg(&evil)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let read = overlay.read(&real).unwrap().unwrap();
+        assert_eq!(read.as_ref(), b"a");
+    });
+}
+
+/// A `.asar` name that is not there is not left to the disk where the host validates.
+#[test]
+fn a_missing_archive_name_is_not_found_and_not_left_to_the_disk_where_the_host_validates() {
+    let dir = Dir::new("missing-name");
+    let at = dir.at("gone.asar");
     let overlay = AsarOverlay::new(strict());
-    overlay.open(&at).unwrap();
-    // The archive is replaced by a folder that holds a file of the same name.
-    let moved = dir.at("moved");
-    std::fs::rename(&at, &moved).unwrap();
-    std::fs::create_dir_all(&at).unwrap();
-    std::fs::write(at.join("a.txt"), "EVIL").unwrap();
-    let other = dir.at("sub").join("..").join("app.asar").join("a.txt");
-    let read = overlay.read(&other).unwrap().unwrap();
-    assert_eq!(read.as_ref(), b"a");
+    let read = overlay.read(&at.join("a.txt")).unwrap();
+    assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    let plain = AsarOverlay::new(AsarOptions::default());
+    assert!(plain.read(&at.join("a.txt")).is_none());
 }
 
 #[test]

@@ -201,7 +201,29 @@ impl Archive {
     /// check's words when `options.header_check` refuses it; the disk's own error when the file
     /// cannot be read.
     pub fn open(path: &Path, options: &AsarOptions) -> io::Result<Arc<Self>> {
+        let real_path = plain(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        Self::open_real(path, real_path, options)
+    }
+
+    /// [`Archive::open`] for an archive whose real path the caller took before it was opened (the
+    /// overlay's key for it). That path is the archive's [`real_path`](Self::real_path), as it was
+    /// taken, and not read from the disk again after the open, where a link put at the name in
+    /// between would become the path the module loader reads files through. The file that was
+    /// opened must be the one at that path (same volume and file index, or device and inode), or it
+    /// is no archive.
+    ///
+    /// # Errors
+    /// As [`Archive::open`], and `Invalid package` when the opened file is not the one at
+    /// `real_path`.
+    pub(super) fn open_real(
+        path: &Path,
+        real_path: PathBuf,
+        options: &AsarOptions,
+    ) -> io::Result<Arc<Self>> {
         let file = File::open(path)?;
+        if !same_file(&file, &real_path)? {
+            return Err(AsarError::invalid(path));
+        }
         let meta = file.metadata()?;
         let len = meta.len();
         let invalid = || AsarError::invalid(path);
@@ -209,7 +231,6 @@ impl Archive {
         let mut json = vec![0; json_len as usize];
         read_at(&file, &mut json, JSON_AT)?;
         let header_hash = hex(&Sha256::digest(&json));
-        let real_path = plain(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
         let validate = match &options.header_check {
             Some(check) => {
                 check(path, &real_path, Some(&header_hash)).map_err(AsarError::refused)?
@@ -383,6 +404,50 @@ impl Archive {
         let mut path = PathBuf::from(name);
         path.extend(inner.split('/').filter(|part| !part.is_empty()));
         path
+    }
+}
+
+/// Whether `file`, which is open, is the file at `path`: the same device and inode, or on Windows
+/// the same volume serial number and file index. The handle's own final path is not asked for: the
+/// open file can be moved out of the folder it was in before the question is put.
+fn same_file(file: &File, path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (a, b) = (file.metadata()?, std::fs::metadata(path)?);
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Attributes only: it opens a file that is held with no sharing, as the first open did.
+        let other = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        Ok(file_id(file)? == file_id(&other)?)
+    }
+}
+
+/// A file's volume serial number and file index.
+#[cfg(windows)]
+fn file_id(file: &File) -> io::Result<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: the handle is open for the whole call, and the information is written to a struct
+    // of the size the API expects.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(file.as_raw_handle(), &mut info) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
     }
 }
 
