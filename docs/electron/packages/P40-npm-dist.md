@@ -164,7 +164,7 @@ version, LICENSE
 | `> out.txt 2>&1`，设或不设 `ELECTRON_NO_ATTACH_CONSOLE` | 无 | 四行都在文件里 |
 | `2>&1 \| findstr`（管道） | 无 | 四行都在管道里 |
 
-Verve：`main` 开头 `attach_parent_console()`（只填空着的 stdout/stderr，已重定向的不动），除非设了 `ELECTRON_NO_ATTACH_CONSOLE`；`ELECTRON_RUN_AS_NODE` 总是接；判断是个纯函数 `launcher::attaches_console`，有单测。`--headless`（Verve 自己的测试模式）总是接。主进程的控制台输出（`console.*` 的 sink）遇到写错误一律忽略，不 panic：终端关了、管道断了的应用不能因为自己的输出崩溃（`eprintln!` 在管道断了时会 panic）。
+Verve：`main` 开头 `attach_parent_console()`，除非设了 `ELECTRON_NO_ATTACH_CONSOLE`。它照 Chromium `base/process/launch_win.cc` 的 `RouteStdioToConsole`：stdout 或 stderr 已经是有效的流（文件、管道，或 `cli.js` 用 `stdio: 'inherit'` 传下来的控制台句柄）就**什么也不做**，进程不挂到控制台上，所以 `npx electron .` 下终端的 Ctrl+C 只到 `cli.js`，由它转发 `SIGINT`（退出码、`exited with signal SIGINT` 与官方一致）；否则才 `AttachConsole`，把 stdout/stderr 指向以读写方式打开的 `CONOUT$`（Rust 因此认得出这是控制台，中文等非 ASCII 正常），并把原来有效的 stdin 放回（`AttachConsole` 会换掉它；管道进 Node 模式的 stdin 因此可用）；`ELECTRON_RUN_AS_NODE` 总是接；判断是个纯函数 `launcher::attaches_console`，有单测。`--headless`（Verve 自己的测试模式）总是接。主进程的控制台输出（`console.*` 的 sink）遇到写错误一律忽略，不 panic：终端关了、管道断了的应用不能因为自己的输出崩溃（`eprintln!` 在管道断了时会 panic）。
 
 ### 7. Electron fuses
 
@@ -280,7 +280,7 @@ Verve：`target_of` 经 `verve-asar` 的 overlay 看路径，把归档和归档�
 - 只在没有给应用时显示的欢迎页上（不是 `electron <url>` 打开的页面，那是别人的页面）。页面的脚本是页面内容，欢迎页因此需要 `nodeIntegration`
   （只有这一页；`OpenUrl` 页面不变）。
 - 拖入 `.asar` 文件、应用文件夹或 `package.json`（取它所在的文件夹），用 `webUtils.getPathForFile` 取路径，
-  用 `child_process.spawn(process.execPath, [路径])` 起一个新的 Verve 进程，不阻塞，stdin、stdout 不接。**它的 stderr 是 `os.tmpdir()` 下的一个临时文件，不是管道**：管道的读端随欢迎页进程一起消失，被起的应用之后每一次 `console.error`/`console.warn` 都会写在断了的管道上。新进程在约 1.5 秒内以非零码退出，就把这个文件的内容显示在页面上（比如 `Unable to find Electron app at …`）；活过这段时间则认为已启动，关掉默认应用的窗口（窗口全关即退出）。以 0 退出或被信号结束也要说一声，页面不能一直停在「Starting …」。
+  **页面不起进程**：页面的领域没有 `child_process`（插件、页面都不能起程序），所以页面只把路径经 IPC（`ipcRenderer.invoke('verve:start-app', 路径)`）交给默认应用的主进程脚本，显示它回的结果（出错就是错误文本，起来了就关窗口）。主进程脚本（`launcher::welcome_main_script`，欢迎页打开时由主进程载入）校验路径（字符串、绝对路径、无 NUL；`package.json` 取它所在的文件夹），再 `child_process.spawn(process.execPath, [路径])` 起一个新的 Verve 进程，不阻塞，stdin、stdout 不接。主进程因此被授予 `child_process`（Electron 的浏览器进程本来就能起程序；页面的领域仍然没有）。只有带 `nodeIntegration` 的页面发得了这条消息，而只有欢迎页带。**它的 stderr 是 `os.tmpdir()` 下的一个临时文件，不是管道**（主进程脚本用 `wx` 建出这个空文件，名字是 `verve-start-<主进程的进程号>-<毫秒>.log`；被起的进程只在它是 `temp_dir()` 下这个名字、名字里的进程号就是自己的父进程号、文件存在且为空且是普通文件时才用，并且不新建、不截断、不跟随链接地打开；环境变量 `VERVE_STDERR_FILE` 来自别处（注册表的 `Environment`、快捷方式）的一概不理，否则以管理员身份运行的应用会往攻击者指定的文件里写）**：管道的读端随欢迎页进程一起消失，被起的应用之后每一次 `console.error`/`console.warn` 都会写在断了的管道上。新进程在约 1.5 秒内以非零码退出，就把这个文件的内容显示在页面上（比如 `Unable to find Electron app at …`）；活过这段时间则认为已启动，关掉默认应用的窗口（窗口全关即退出）。以 0 退出或被信号结束也要说一声，页面不能一直停在「Starting …」。
 - 与 `electron <path>` 走同一条路，所以错误和 `app.getAppPath()` 完全一样。
 
 ## 步骤
@@ -325,7 +325,7 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 **偏离与备注**
 
 - 图标 `crates/verve-gpui/resources/windows/electron.ico` 是**占位**：蓝紫渐变圆角方块上的白色 V（16/32/48/256，PNG 图像，6,296 字节），原创，请用户换成正式图标。
-- `electron` 现在是 Windows **GUI 子系统**程序（契约第 6 节要求，避免从资源管理器启动时弹控制台）。最初只有 `--version`、`--help`、错误信息、`--headless` 与 `ELECTRON_RUN_AS_NODE` 才接父终端，主进程的 `console.log` 到不了终端（与官方不同，复审指出）；检查点 4 改成官方的做法（`main` 开头接，除非 `ELECTRON_NO_ATTACH_CONSOLE`）。Node 模式下从终端读 stdin 未接（管道 stdin 可用）。
+- `electron` 现在是 Windows **GUI 子系统**程序（契约第 6 节要求，避免从资源管理器启动时弹控制台）。最初只有 `--version`、`--help`、错误信息、`--headless` 与 `ELECTRON_RUN_AS_NODE` 才接父终端，主进程的 `console.log` 到不了终端（与官方不同，复审指出）；检查点 4 改成官方的做法（`main` 开头接，除非 `ELECTRON_NO_ATTACH_CONSOLE`）。（检查点 5 在 Node 模式下实测：`echo x | electron -e …` 的管道 stdin 可读；终端 stdin 仍未接。）
 - P10 原来对打包形态总是校验 `app.asar` 的文件摘要；现在只在 `EnableEmbeddedAsarIntegrityValidation` 开时校验（Electron 如此），默认构建不开。
 - `EnableCookieEncryption`、`GrantFileProtocolExtraPrivileges`：值可由 `Fuses::embedded().is_enabled(..)` 读到，但没有接线——P16 的 cookie 罐现在明文落盘（`hub/cookies.rs`），`file:` 权限没有对应的开关。已记录，留给 P16 的后续。
 - Verve 不读 `NODE_OPTIONS`，所以该 fuse 开时没有可遵守的行为；关时只是像 Electron 一样把两个变量从环境里删掉。
@@ -357,7 +357,7 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 - **手工项里已无人值守检查的**：
   - 属性页：`FileDescription`/`ProductName` = `Electron`，`CompanyName` = `Verve`，`OriginalFilename` = `electron.exe`，版本 `39.2.0`，`LegalCopyright` = `Copyright (C) Verve contributors`；用 `ExtractAssociatedIcon` 取出的 32×32 图标是蓝紫底的白色 V，欢迎页窗口的标题栏也显示它。
   - 启动不弹控制台：用 `Start-Process`（带临时 profile 的环境）起 `electron.exe`，进程没有子进程、没有 conhost，可见窗口只有一个（欢迎页，标题 `Electron`，截图里有「拖入 `.asar`」的提示）。没有用 `explorer.exe` 启动，因为那样用的是用户真实的 `%APPDATA%`。
-  - Ctrl+C：在隐藏的新控制台里起 `node cli.js .`，用 `AttachConsole` + `GenerateConsoleCtrlEvent(CTRL_C_EVENT)` 真发 Ctrl+C：`cli.js` 转发 `SIGINT`，Verve 子进程结束，`cli.js` 打印 `<exe> exited with signal SIGINT`，三个进程都不在了（辅助脚本 `ctrlc2.ps1`，没有用 `CTRL_BREAK_EVENT`，因为 `cli.js` 只处理 `SIGINT`/`SIGTERM`）。
+  - Ctrl+C：在隐藏的新控制台里起 `node cli.js .`，用 `AttachConsole` + `GenerateConsoleCtrlEvent(CTRL_C_EVENT)` 真发 Ctrl+C：`cli.js` 转发 `SIGINT`，Verve 子进程结束，`cli.js` 打印 `<exe> exited with signal SIGINT`，三个进程都不在了（辅助脚本 `ctrlc2.ps1`，没有用 `CTRL_BREAK_EVENT`，因为 `cli.js` 只处理 `SIGINT`/`SIGTERM`。那是控制台还没按官方的方式接上时的结果；检查点 5 在新的接法上重做了一遍：同样的输出，三个进程都不在了。）
 - **仍留给人工**：NSIS 安装包的构建与安装后启动（没有运行任何安装程序）；macOS 上 `electron-builder --mac`、签名、公证、占位 Helper 在签名下的表现；P41 L1 示例应用上的路径 C；往欢迎页拖一个真能启动的应用（`.asar`、文件夹、`package.json` 各一次），看欢迎窗口在约 1.5 秒后关闭、应用的窗口留着（坏路径的两种已有自动化测试）；Explorer 里属性页的目测与双击。
 - **未做**：逐提交检查（`git rebase --exec`）因耗时留给总控；其余检查：`cargo clippy --workspace --all-targets -- -D warnings` 干净，两组 `cargo check` 干净。
 - 备注：`EnableCookieEncryption`、`GrantFileProtocolExtraPrivileges` 没有接线（见检查点 1）；`longPathAware` 不需要（见第 6 节）；许可 MIT OR Apache-2.0。
