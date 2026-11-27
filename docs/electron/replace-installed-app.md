@@ -9,12 +9,14 @@
 2. 把 Verve 发行目录里的 `electron.exe` **覆盖**应用的 `<App>.exe`（保留原来的文件名）。
 3. 保留 `resources/app.asar` 和 `resources/app.asar.unpacked/`。Chromium 的 `*.dll`、`*.pak`、`icudtl.dat`、
    `snapshot_blob.bin` 等可以留着（Verve 不读），也可以删。
-4. 要原来的图标和版本信息：Verve 的 exe 自带 `Electron` 的占位资源，用 `rcedit`（`npm i rcedit`，不必全局安装）
-   写回应用自己的：
+4. 要原来的图标和版本信息：Verve 的 exe 自带 `Electron` 的占位资源，用 `rcedit` 写回应用自己的。npm 上的 `rcedit` 5.0.2
+   **没有**可执行命令（它的 `package.json` 没有 `bin`），装好以后用它带的 exe（`npm i rcedit` 装在一个临时文件夹里，不必全局安装）：
 
    ```sh
-   rcedit "<App>.exe" --set-icon app.ico --set-version-string ProductName "<App>" --set-version-string FileDescription "<App>" --set-file-version 1.2.3 --set-product-version 1.2.3
+   node_modules\rcedit\bin\rcedit-x64.exe "<App>.exe" --set-icon app.ico --set-version-string ProductName "<App>" --set-version-string FileDescription "<App>" --set-file-version 1.2.3 --set-product-version 1.2.3
    ```
+
+   也可以在 Node 里调它的接口：`await require('rcedit')('<App>.exe', { icon: 'app.ico', 'version-string': { ProductName: '<App>' }, 'file-version': '1.2.3' })`。
 
    （`rcedit` 对 Verve 的 exe 能用，试过；改过资源之后不要再用旧 exe 的哈希去核对。）
 5. 双击启动，或在终端里 `<App>.exe`。
