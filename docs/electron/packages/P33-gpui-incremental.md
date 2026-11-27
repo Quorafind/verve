@@ -128,7 +128,19 @@
 
 **第三阶段：滚动的剩余开销与插入点**。（1）`DisplayList` 的 `items`、`chunks`、`rasters`、`vectors` 是 `Arc<Vec<_>>`：一次纯滚动做出的新列表与旧列表共用它们（`Arc::ptr_eq`），不再按项克隆（两万项的页面上，克隆是滚动里最大的一块）；要改它们的人用 `Arc::make_mut`。（2）每次布局（`lay_out`）算一次 `Scrollers`（会滚动的盒的下标，加页面内容的范围），滚动、`place`、`apply_scroll` 只看这几个盒，不再为每次滚动走遍所有盒（`page_extent` 原来每次滚动整树走两遍）。（3）`DisplayList::wheel` 先只走点所在的块（`walk` 带窗口，`1 × 1` 的窗口会跳过不含这一点的块），且只放置命中盒与滚动器；只有这一遍找到了目标、并且目标本身（若它是框：命中盒是边框盒、滚动器是内边距盒，可以在不同的块里）、目标所在的每一层框与页面的滚动器都在这一遍里出现，才采信，否则（含「没有任何容器能再动」）整张列表重走一遍，所以结果与整走一遍相同（`incremental` 测试逐步比较）。（4）`PageImages::sync` 只在 `items` 变了时才看列表里有没有图片；没有图片的列表每次滚动不再整走两遍 `placed`。（5）**插入点不放置页面**：`LayoutEngine::range_rects` 对折叠的范围（插入点）只取它所在的块（沿扁平树（`flat_parent`，插槽的内容在插槽下排版）找到它上面第一个有盒的祖先，它必须是持有者、并且它的行里有这个文字节点的片段，否则（行内弹性盒、里面有块的行内块、没有找到）以及结果为空时走整张布局），块的屏幕位置由布局位置减去它上面各个盒的滚动偏移、加上它与祖先的 `transform` 平移得到（`place::screen_of`，与 `place` 同一条递推，只走这条链）；链上有粘性盒时返回 `None`，走整张布局。所以焦点在可编辑元素里、有（折叠的）选区时，每次滚动之后的 `caret_rect` 不再让引擎放置一次。非折叠的范围仍走整张布局：范围之间可能夹着别的块（原子盒、浮动里的文字），只看一个块会漏。`incremental.rs` 的两个测试把插入点与从头布局的结果逐值比较（嵌套滚动、`transform`、绝对与固定定位），`scroll_bench` 增加「有焦点的 contenteditable 与插入点」一栏。
 
-## 接口契约
+### 契约补充（第四阶段）
+
+真实窗口（总控在 list2000 上量）说明：`:hover` 变化在鼠标下要 ~300 ms，一次滚轮在鼠标停着时每刻都带一次 hover 更新，滚动就落后于 Electron；`text_edit_latency_with_atoms` 353 ms。原因是读代码找到的（没有运行）：（0）`:hover { background: #eee }` 用的是**简写**，样式里于是多出 `background`、`background-position`、`-size`、`-repeat`、`-origin`、`-clip` 这几个键（原来的样式没有它们），而影响表只认 `background-color`/`background-image`，其余全是 `Layout`，所以 `Impact::between` 说这次 hover 是 `Layout`，引擎 `Full`：重读全部盒的样式（~114 ms）加整页布局（~243 ms），与总控量到的两个数吻合。（1）`Step::Paint` 之后的 `replace()` 对整页 `place`、整页重画、再逐块比较，`:hover` 虽是 Paint 级，代价仍是一次整页重画；渲染器的布局提供者（`PageLayout`）每次文档变化又收集整张 `Layout`（`engine.rects()` 在滚动之后要整页放置一次）；`same_inputs` 把任何 `focused` 变化当 `Full`。（2）`holder_candidate` 要求持有者「没有子盒」，而原子行内盒是持有者的子盒（`flow.rs` 的 `fill` 把它们放进 `children`），所以旁边有一个行内块、图片或行内弹性盒的块永远不是持有者，每次编辑都是 `Full`；`reread_inline` 也只认纯行内步骤。
+
+**步骤 1：`:hover` 与别的 Paint 级变化只重画自己所在的块。**
+- **影响表**：只设置已在 `Paint` 里的东西的简写键也是 `Paint`：`background`、`background-{attachment,clip,origin,position,position-x,position-y,repeat,size}`、`border-color`、`border-radius`、`outline`（`border`、`border-width`、`border-style` 仍是 `Layout`）。表错了只会慢，不会错：`patches` 重读 `BoxProps`，除外观外任何字段不同仍是 `Full`。
+- `Step::Paint` 经 `LayoutEngine::repaint`：改写盒的 `props` 后，若变化「平静」（`opacity`、`visibility` 没变，新旧都没有 `outline`：轮廓画在所在层叠上下文的末尾，不在盒自己的块里）且文档的滚动偏移就是盒摆放时的偏移，就只重画盒所在的块（chunk），其余块一项不动；否则就是原来的 `replace()`（整页）。结果与从头布局相同，由种子化测试逐步比较。
+- 每个 `Chunk` 记下它开始处打开着的效果栈（`entry`：裁剪、滚动框），所以一个块可以单独重画：`paint::repaint_chunks` 用 `entry` 起一个绘制器，只做 `paint_box(块)` 与 `flow(块)`，且只在这些条件**全部**成立时才用它的结果：从该盒到「滚动容器或页面的直接子块」这一路上每个盒都在普通流里、不是浮动；这个块里没有滚动容器、表单控件；它上面没有 `opacity < 1` 的盒；没有浮动、没有待画的轮廓、没有渐变光栅或图片（新旧项里都没有）；画完时打开着的效果栈与下一块的 `entry` 相同。任何一条不成立就整页重画。块的位置用 `ChunkId { 盒, phase 0, ordinal 0 }` 找，新项与旧项相同的块保持旧的 `revision`。
+- `UpdateStats.moved`：这次更新有没有可能动了盒、尺寸、范围或行。`lay_out`、`replace` 与真的动了东西的 `scroll` 置真；`Skip`、`repaint`、没有位移的滚动为假。`Layout` 新增 `kept`：渲染器的布局提供者在「`!moved` 且 `changes` 非空」时返回 `kept: true`，文档（`Document::lay_out`）就不读也不重建那几张表，`rects_stale` 也保持不变（滚动之后过期的矩形仍在下一次读矩形时重新取）；`changes` 为空是「读过期的矩形」，仍整张收集。
+- `focused` 变化只在新旧焦点节点里有会自己画的盒（`draws_itself`：表单控件，画插入点与聚焦的样子）时才是 `Full`；没有盒或盒不自画的节点（`div[tabindex]`、链接），`:focus`/`:focus-within`/`:focus-visible` 只经重新计算的样式。`:active` 与改 class 本来就经 `changes.restyled`。
+- `hover_latency` 与 `wheel_under_a_still_pointer` 两个基准（`bench.rs`），目标：list2000 上一次 hover 变化 < 2 ms。
+
+**步骤 2：旁边有原子行内盒的编辑。** 持有者可以有子盒，只要它们全是原子行内盒（`holder_candidate`）；`reread_inline` 接受 `Step::Atomic`，并要求它们就是持有者现有的那些原子盒、同样的顺序（节点相同，个数相同），否则返回 `None`，回到 `Full`。`install` 把旧 `Ifc` 里每个原子的 `size`、`baseline`、`avail`、`min_width`、`max_width` 带到新的 `Ifc` 上，所以 `size_atoms`（`clean` 且 `atom_sized` 等于给它的空间）一个也不再量，`retarget_atoms` 只在块的宽度真变了时才改 `avail`。原子盒里面的编辑仍是 `Full`（`inside_an_atom`）：原子盒的大小是上一次量出来的，重读不会再量它。
 
 - `DisplayList` 追加 `chunks`（P30 已预留字段）与上述 `Chunk` 结构。
 - `RendererView.wants_frame` 语义如上；`ToRendererInput::Frame { now }` 的 `now` **不被渲染器读**（shell 发 `0.`，渲染器用自己的时钟）。
