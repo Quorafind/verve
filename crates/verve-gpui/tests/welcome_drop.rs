@@ -102,17 +102,21 @@ fn a_folder_that_is_no_app_and_a_package_json_that_does_not_parse_are_answered_o
     hub.start(program);
     until("the welcome window", || !shell.windows().is_empty());
     let window = shell.windows().remove(0);
-    // The page's script runs with `require`: `webUtils`, `child_process`, `fs` and `os` are all
-    // things it uses. The started process is this crate's binary, not the test executable.
+    // The page's script runs with `require` (`electron`'s `webUtils` and `ipcRenderer`), and the
+    // main process starts the app: the started process is this crate's binary, not the test
+    // executable.
     until("the welcome page's script", || {
         eval(&hub, window.contents, "typeof require === 'function'") == "true"
     });
     let exe = env!("CARGO_BIN_EXE_electron");
-    eval(
-        &hub,
-        window.contents,
-        &format!("process.execPath = {exe:?}; 1"),
-    );
+    let (set, done) = mpsc::channel();
+    let code = format!("process.execPath = {exe:?}; 1");
+    hub.to_main(move |guest| {
+        let _ = set.send(guest.eval(&code));
+    });
+    done.recv_timeout(TIMEOUT)
+        .expect("the main process answers")
+        .expect("execPath is set");
 
     let said = drop_and_read(&hub, &shell, &window, &bare);
     assert!(

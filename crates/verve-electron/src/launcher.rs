@@ -275,23 +275,46 @@ fn switches_of(args: &[String]) -> Vec<Switch> {
 }
 
 /// What the welcome page does with a drop (docs P40, 12.2): an `.asar`, an app folder or a
-/// `package.json` dropped on it is started as `electron <path>` would start it, in a new process
-/// of this executable. Electron 39.8.10's default app has no drop handling; this is Verve's.
-///
-/// The new process gets a temporary file for its standard error (`VERVE_STDERR_FILE`, which it
-/// opens itself), not a pipe: a pipe's reading end goes with this page's process, and every
-/// `console.error` the started app made after that would write into a broken pipe. One that fails within a moment shows what it said, or how it ended, on
-/// the page; one that lives on ends the welcome window. Files of earlier starts that are a day old
-/// are removed as a drop is handled, because a file an app still writes to cannot be removed
-/// before. It is the page's own script, so the page has `nodeIntegration`. The text is a `data:`
-/// URL's: no percent sign and no number sign.
-const WELCOME_SCRIPT: &str = "const { webUtils } = require('electron');
+/// `package.json` dropped on it is handed to the main process, which starts it as `electron <path>`
+/// would, in a new process of this executable ([`WELCOME_MAIN_SCRIPT`]). Electron 39.8.10's
+/// default app has no drop handling; this is Verve's. A page cannot start programs
+/// (`child_process` is not there for a page's realm), so the page only asks, over IPC, and shows
+/// the answer: what the new process said, or how it ended, if it failed within a moment, and
+/// nothing, with the window closed, if it lived on. The page has `nodeIntegration` for `webUtils`
+/// and `ipcRenderer`, and only this page does. The text is a `data:` URL's: no percent sign and no
+/// number sign.
+const WELCOME_SCRIPT: &str = "const { webUtils, ipcRenderer } = require('electron');
+const note = document.getElementById('note');
+const say = (text) => { note.textContent = text; };
+addEventListener('dragover', (event) => event.preventDefault());
+addEventListener('drop', (event) => {
+  event.preventDefault();
+  const file = event.dataTransfer.files[0];
+  const target = file ? webUtils.getPathForFile(file) : '';
+  if (!target) return say('The dropped item has no path on disk.');
+  say('Starting ' + target + ' ...');
+  ipcRenderer.invoke('verve:start-app', target).then(
+    (answer) => { if (answer && answer.error) say(answer.error); else window.close(); },
+    (error) => say(String(error && error.message)));
+});";
+
+/// The main process's half of the welcome page's drop: the one handler of `verve:start-app`. Only a
+/// page with `nodeIntegration` can send to it, and only the welcome page has that (a page's URL is
+/// not told to the main process for a `data:` page, so it cannot be asked). It takes an absolute
+/// path that is a string, and
+/// starts `process.execPath` on it, as `electron <path>` would (a `package.json` stands for its
+/// folder). The new process gets a file for its standard error, which this makes empty and the
+/// process opens only if it is this one's child (`VERVE_STDERR_FILE`, docs P40, 12.2), not a pipe:
+/// a pipe's reading end goes with this process, and every `console.error` the started app made after
+/// that would write into a broken pipe. The answer is `{ error }` with what the new process said, or
+/// how it ended, if it ended within a moment, and `{ started: true }` otherwise. Files of earlier
+/// starts that are a day old are removed as a drop is handled: a file an app still writes to
+/// cannot be removed before.
+const WELCOME_MAIN_SCRIPT: &str = "const { ipcMain } = require('electron');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const note = document.getElementById('note');
-const say = (text) => { note.textContent = text; };
 const prefix = 'verve-start-';
 const tidy = () => {
   for (const name of fs.readdirSync(os.tmpdir())) {
@@ -299,27 +322,34 @@ const tidy = () => {
     try { if (name.startsWith(prefix) && Date.now() - fs.statSync(old).mtimeMs > 86400000) fs.unlinkSync(old); } catch (error) { /* in use */ }
   }
 };
-addEventListener('dragover', (event) => event.preventDefault());
-addEventListener('drop', (event) => {
-  event.preventDefault();
-  const file = event.dataTransfer.files[0];
-  let target = file ? webUtils.getPathForFile(file) : '';
-  if (!target) return say('The dropped item has no path on disk.');
-  if (path.basename(target) === 'package.json') target = path.dirname(target);
-  say('Starting ' + target + ' ...');
+ipcMain.handle('verve:start-app', (event, dropped) => new Promise((resolve) => {
+  if (typeof dropped !== 'string' || dropped === '' || dropped.includes('\0') || !path.isAbsolute(dropped)) {
+    return resolve({ error: 'The dropped item has no path on disk.' });
+  }
+  const target = path.basename(dropped) === 'package.json' ? path.dirname(dropped) : dropped;
   tidy();
   const log = path.join(os.tmpdir(), prefix + process.pid + '-' + Date.now() + '.log');
+  try { fs.writeFileSync(log, '', { flag: 'wx', mode: 384 }); } catch (error) { return resolve({ error: error.message }); }
   const env = Object.assign({}, process.env, { VERVE_STDERR_FILE: log });
   const child = spawn(process.execPath, [target], { detached: true, stdio: 'ignore', env });
   const said = () => { try { return fs.readFileSync(log, 'utf8').trim(); } catch (error) { return ''; } };
-  child.on('error', (error) => say(error.message));
-  child.on('exit', (code, signal) => say(said() || 'The app ended with ' + (signal ? 'signal ' + signal : 'code ' + code) + '.'));
+  child.on('error', (error) => resolve({ error: error.message }));
+  child.on('exit', (code, signal) => resolve({ error: said() || 'The app ended with ' + (signal ? 'signal ' + signal : 'code ' + code) + '.' }));
   setTimeout(() => {
     if (child.exitCode !== null || child.signalCode !== null) return;
     child.unref();
-    window.close();
+    resolve({ started: true });
   }, 1500);
-});";
+}));";
+
+/// The script the main process runs for the welcome page, and the name it is run under.
+pub fn welcome_main_script() -> (PathBuf, &'static str) {
+    let dir = exe_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    (dir.join("verve-welcome.cjs"), WELCOME_MAIN_SCRIPT)
+}
 
 /// The page the default app shows when it is given nothing to open: the versions this build
 /// reports and a place to drop an app, as a `data:` URL.
@@ -524,9 +554,9 @@ pub unsafe fn forget_ignored_env(fuses: &Fuses) {
     }
 }
 
-/// The variable a process that starts this executable on purpose, the welcome page, sets to a
-/// file that is to receive this process's standard error: a pipe would die with the starter, and a
-/// started app's output belongs to nobody then.
+/// The variable the welcome page sets, for the process it starts, to a file it has made for that
+/// process's standard error: a pipe would die with the page, and a started app's output belongs to
+/// nobody then. Only [`is_page_stderr_file`] files are used.
 pub const STDERR_FILE: &str = "VERVE_STDERR_FILE";
 
 /// The file [`STDERR_FILE`] names, taken out of the environment so that what the app starts
@@ -540,6 +570,70 @@ pub unsafe fn take_stderr_file() -> Option<PathBuf> {
     // SAFETY: the caller promised that nothing else is touching the environment.
     unsafe { std::env::remove_var(STDERR_FILE) };
     Some(PathBuf::from(path)).filter(|path| !path.as_os_str().is_empty())
+}
+
+/// Whether `path` is a file the welcome page made for this process: in `temp`, named
+/// `verve-start-<pid>-<time>.log` with the `<pid>` of this process's parent, which is the page. The
+/// page puts its own pid in the name, so a variable set by anything else (the registry's
+/// `Environment` key, a shortcut, a parent that is not the page) is not honoured: it would make an
+/// elevated app write into a file of the attacker's choosing. [`crate::log::redirect_stderr`] then
+/// takes only an existing, empty, plain file.
+pub fn is_page_stderr_file(path: &Path, temp: &Path, parent: Option<u32>) -> bool {
+    let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+    let in_temp = match (path.parent().and_then(canonical), canonical(temp)) {
+        (Some(folder), Some(temp)) => folder == temp,
+        _ => false,
+    };
+    let numbers = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("verve-start-")?.strip_suffix(".log"))
+        .and_then(|rest| rest.split_once('-'));
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    match numbers {
+        Some((pid, time)) if digits(pid) && digits(time) => {
+            in_temp && parent.is_some() && pid.parse::<u32>().ok() == parent
+        }
+        _ => false,
+    }
+}
+
+/// The process id of this process's parent, if the system says.
+pub fn parent_pid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        // SAFETY: `getppid` takes nothing and cannot fail.
+        u32::try_from(unsafe { libc::getppid() }).ok()
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+        let me = std::process::id();
+        // SAFETY: the snapshot is this call's own and is closed; the entry is sized as the API asks.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut parent = None;
+            let mut more = Process32FirstW(snapshot, &mut entry);
+            while more != 0 {
+                if entry.th32ProcessID == me {
+                    parent = Some(entry.th32ParentProcessID);
+                    break;
+                }
+                more = Process32NextW(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+            parent
+        }
+    }
 }
 
 /// Whether this start takes the console of the process that started it. Electron 39.2.0's

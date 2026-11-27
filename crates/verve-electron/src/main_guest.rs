@@ -135,11 +135,18 @@ impl MainGuest {
     }
 
     /// Electron's default app: a window, on `url` or on the welcome page.
-    /// The welcome page, and only it, has `nodeIntegration`: its script starts an app dropped on it
+    /// The welcome page, and only it, has `nodeIntegration`: its script asks this process, over IPC,
+    /// to start an app dropped on it, and the handler is the main script of the default app
     /// (docs P40, 12.2). A page the user asked for is not given that.
     fn run_default_app(&mut self, url: Option<String>) -> Result<(), String> {
         let welcome = url.is_none();
         let url = url.unwrap_or_else(crate::launcher::welcome_page_url);
+        if welcome {
+            let (name, script) = crate::launcher::welcome_main_script();
+            self.runtime
+                .run_module(&name, script)
+                .map_err(|error| format!("the welcome page's main script: {error}"))?;
+        }
         let electron = self.runtime.require("electron")?;
         let context = self.runtime.context();
         let open = |context: &mut boa_engine::Context| -> boa_engine::JsResult<()> {

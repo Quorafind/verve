@@ -27,6 +27,9 @@ fn main() -> ExitCode {
     };
     // A process that started this one for an app dropped on its page reads what this one says in
     // its file, and shows the error itself.
+    let stderr_file = stderr_file.filter(|path| {
+        launcher::is_page_stderr_file(path, &std::env::temp_dir(), launcher::parent_pid())
+    });
     let started_by_a_page = stderr_file.is_some();
     if let Some(path) = &stderr_file {
         // Without the file, standard error is what it was: nowhere to say so.

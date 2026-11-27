@@ -335,42 +335,49 @@ fn wants_color(force: Option<&str>, no_color: Option<&str>, is_terminal: bool) -
 /// Gives a process that has no console one, so that what it writes on the terminal (what the main
 /// process prints, the logging switches, the diagnostics, the warnings of the switches it cannot
 /// honour) reaches the terminal that started it, as Chromium's `RouteStdioToConsole(false)` does
-/// for Electron's `electron.exe`. A Windows GUI program starts with none: this attaches to the
-/// parent's and points standard output and error at it unless they were redirected to a file or a
-/// pipe, which stay as they are. `AttachConsole` itself replaces the standard handles with the
-/// console's (observed in a debug build, with `> out.txt 2>&1` and `| findstr`), so they are read
-/// before it and put back after it.
+/// for Electron's `electron.exe` (`base/process/launch_win.cc`).
+///
+/// It follows that function. When standard output or standard error is already a valid stream (a
+/// file, a pipe, or the console handles `cli.js` hands on with `stdio: 'inherit'`) it does nothing
+/// at all: the process stays without a console, so a Ctrl+C in the terminal reaches the process
+/// that started it and not this one. Otherwise it attaches to the parent's console and points
+/// standard output and error at `CONOUT$`, opened for reading and writing as Chromium's `freopen`
+/// does, so that Rust sees a console and writes Unicode to it. `AttachConsole` resets the standard
+/// handles, so a standard input that was a pipe or a file is put back.
 #[cfg(windows)]
 pub fn attach_parent_console() {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Foundation::{
+        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_UNKNOWN,
-        GetFileType, OPEN_EXISTING,
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_UNKNOWN, GetFileType,
+        OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Console::{
-        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
-        SetStdHandle,
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetStdHandle,
     };
     let conout: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
     // SAFETY: the calls take no pointer but `conout`, which ends with a NUL and outlives them, and
     // a null security descriptor and template, which they allow.
     unsafe {
-        let before =
-            [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|which| (which, GetStdHandle(which)));
-        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+        let valid = |handle: HANDLE| {
+            !handle.is_null()
+                && handle != INVALID_HANDLE_VALUE
+                && GetFileType(handle) != FILE_TYPE_UNKNOWN
+        };
+        let (out, err, input) = (
+            GetStdHandle(STD_OUTPUT_HANDLE),
+            GetStdHandle(STD_ERROR_HANDLE),
+            GetStdHandle(STD_INPUT_HANDLE),
+        );
+        if valid(out) || valid(err) || AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
             return;
         }
-        for (which, current) in before {
-            let open = !current.is_null()
-                && current != INVALID_HANDLE_VALUE
-                && GetFileType(current) != FILE_TYPE_UNKNOWN;
-            if open {
-                SetStdHandle(which, current);
-                continue;
-            }
+        for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
             let console = CreateFileW(
                 conout.as_ptr(),
-                FILE_GENERIC_WRITE,
+                GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -381,6 +388,9 @@ pub fn attach_parent_console() {
                 SetStdHandle(which, console);
             }
         }
+        if valid(input) {
+            SetStdHandle(STD_INPUT_HANDLE, input);
+        }
     }
 }
 
@@ -388,15 +398,50 @@ pub fn attach_parent_console() {
 #[cfg(not(windows))]
 pub fn attach_parent_console() {}
 
-/// Points this process's standard error at the file `path`, which is made or emptied: what the
-/// process that started it asked for with `VERVE_STDERR_FILE`, so that it can read what this one
-/// said after it is gone and this one does not write into a pipe nobody reads.
+/// `path`, opened for writing without making it, emptying it or following a link.
+fn open_empty_file(path: &std::path::Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    if reparse || !meta.is_file() || meta.len() != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not an empty plain file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Points this process's standard error at the file `path`: what the process that started it asked
+/// for with `VERVE_STDERR_FILE`, so that it can read what this one said after it is gone and this
+/// one does not write into a pipe nobody reads. The file must be there, empty and a plain file; it
+/// is not made, not emptied, and a link is not followed (`O_NOFOLLOW`, or on Windows
+/// `FILE_FLAG_OPEN_REPARSE_POINT` and a refusal of a reparse point).
 ///
 /// # Errors
 ///
-/// The file cannot be made, or the descriptor cannot be replaced.
+/// The file is not an existing, empty, plain file, or the descriptor cannot be replaced.
 pub fn redirect_stderr(path: &std::path::Path) -> std::io::Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = open_empty_file(path)?;
     #[cfg(windows)]
     {
         use std::os::windows::io::IntoRawHandle;
@@ -421,14 +466,22 @@ pub fn redirect_stderr(path: &std::path::Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    /// The two tests that put another handle in place of this process's standard error take turns:
+    /// the process has one, and the tests run on threads.
+    #[cfg(windows)]
+    static STDERR_SWAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// What a started app's standard error is once the welcome page that started it is gone: a
-    /// pipe with no reader. Writing to it must not panic, as `eprintln!` does.
+    /// pipe with no reader. Writing to it must not panic.
     #[test]
     #[cfg(windows)]
     fn a_line_to_a_pipe_nobody_reads_is_dropped_not_a_panic() {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
         use windows_sys::Win32::System::Pipes::CreatePipe;
+        let _turn = STDERR_SWAP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: the handles are this test's own; the original standard error is put back.
         unsafe {
@@ -438,28 +491,89 @@ mod tests {
             SetStdHandle(STD_ERROR_HANDLE, write);
             let wrote = std::io::Write::write_all(&mut std::io::stderr(), b"x\n");
             stderr!("a late warning of the app");
-            stdout!("{}", "a line");
             SetStdHandle(STD_ERROR_HANDLE, saved);
             CloseHandle(write);
             assert!(wrote.is_err(), "the pipe was not broken");
         }
     }
 
+    /// Under libtest's capture `eprintln!` writes into the capture, never to the pipe, so the test
+    /// above could not tell a macro that went back to it. The source can: no line of the runtime
+    /// code of this crate may use the printing macros that panic (those in `headless` are the
+    /// trace of a run that has a terminal by design, and are `stderr!` too).
+    #[test]
+    fn no_runtime_line_of_this_crate_uses_a_print_macro_that_panics() {
+        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("a source folder") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs")
+                {
+                    let text = std::fs::read_to_string(&path).expect("a source file");
+                    let runtime = text.split("#[cfg(test)]").next().unwrap_or("");
+                    for (n, line) in runtime.lines().enumerate() {
+                        let code = line.trim_start();
+                        let doc = code.starts_with("//");
+                        if !doc
+                            && ["eprintln!(", "eprint!(", "println!(", "print!("]
+                                .iter()
+                                .any(|m| code.contains(m))
+                        {
+                            found.push(format!("{}:{}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(found.is_empty(), "panicking print macros at {found:?}");
+    }
+
+    /// The file a page made for its child: it is there, empty and plain, and it is not made.
+    #[test]
+    fn only_an_existing_empty_plain_file_takes_standard_error() {
+        let dir = std::env::temp_dir().join(format!("verve-stderr-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let missing = dir.join("missing.log");
+        assert!(open_empty_file(&missing).is_err());
+        assert!(!missing.exists(), "the file was made");
+        let full = dir.join("full.log");
+        std::fs::write(&full, "x").expect("a file");
+        assert!(open_empty_file(&full).is_err());
+        assert_eq!(
+            std::fs::read(&full).expect("kept"),
+            b"x",
+            "the file was emptied"
+        );
+        assert!(open_empty_file(&dir).is_err());
+        let empty = dir.join("empty.log");
+        std::fs::write(&empty, "").expect("a file");
+        assert!(open_empty_file(&empty).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     #[cfg(windows)]
     fn standard_error_can_be_pointed_at_a_file() {
         use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
+        let _turn = STDERR_SWAP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = std::env::temp_dir().join(format!("verve-stderr-{}.log", std::process::id()));
+        std::fs::write(&path, "").expect("an empty file");
         // SAFETY: the original standard error is put back before the test ends.
         let saved = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
         redirect_stderr(&path).expect("a file");
         stderr!("said by the app");
         // SAFETY: as above.
         unsafe { SetStdHandle(STD_ERROR_HANDLE, saved) };
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("the file").trim(),
-            "said by the app"
-        );
+        let said = std::fs::read_to_string(&path).expect("the file");
+        assert!(said.contains("said by the app"), "{said}");
         let _ = std::fs::remove_file(path);
     }
 
