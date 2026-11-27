@@ -92,5 +92,6 @@ P41 第二轮评审（2026-11-27，`dispatch6/p41-review2.md` 的"这次改动�
   其余照常过授权，`set_local_modules(false)` 的 realm 里 `file:` 脚本直接 `SecurityError`。`file:` 页的 JSON 模块、worker 的兄弟模块、嵌套的本地 worker 与 Electron 一致（已观察）。
 - 编号世界（`executeJavaScriptInIsolatedWorld` 等）现在没有 Node 全局（Electron 同）；但 Web 模块解析是 realm 级的：有 Node 的页面里编号世界的 `import('node:fs')` 仍能成功（Electron 失败）。
 - 未做：把内核的默认值翻成"关"（`set_workers_node` 默认 `true`）。内核里几十个测试和 `verve-dom` 单独运行依赖开的默认值，在不能运行测试时翻它风险太大；渲染器每次都显式声明，`Grant` 现在带着页面的本地规则。留给后续：给 `verve_dom::Options` 一个必填项。
+- `executeJavaScript` 跑的脚本没有自己的地址：里面相对的 `import()` 在 Verve 里按进程工作目录解析，Electron 39.8.10 按文档的 URL 解析（P26 第三轮观察）。没有 Node 的远程页面仍拿不到本地文件（本地模块的闸门照常），但解析基准不同，留给 P20/P21。
 - `N1`：模块 worker 在顶层 `await` 之后才失败的图不触发 `error`；`N2`：运行时抛错的模块被记为"did not run"。
 - 第一轮中央运行（`29ea08983`）：`worker_confinement`（verve-electron 8 个）、`preload`、`worker`、`worker_source`、`permission`、`esm`、verve-dom、verve-gpui、clippy、linux-check 通过；`verve` 的 `worker_confinement` 两个测试失败（测试自身的错：`Permissions::none()` 的 `worker: false`，以及并行测试共用一个临时目录名），第二轮已修。
