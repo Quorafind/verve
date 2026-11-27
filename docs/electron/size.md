@@ -502,3 +502,15 @@ box clicks and the leftovers). The cap (41,943,040) leaves 3,643,392 bytes.
 The cost is P32's own code, with no new crate: caret placement, word and line selection, drags and the caret reveal in verve-dom and
 verve-layout, the drop-down's pop-up (`popup.rs`) and the system file drop (`drop.rs`) in verve-gpui, list box rows in verve-layout,
 and range drags in verve-dom.
+
+## P32: form controls (phase 2, part 2b, first half)
+
+`electron/p32-controls` (part 2b's first half: file inputs, the typing echo, list boxes, the input method's character index, the pop-up
+hole in the drag area, horizontal caret reveal) merged on `docs/electron-plan`: `cargo build --release -p verve-gpui --bin electron
+--features jit` is 38,379,520 bytes at the branch tip against 38,299,648 for part 2a's size note, +79,872 bytes (the merged tree adds only
+the licence files). P32 has now cost 314,880 bytes of its 400 KB, which leaves 94,720 bytes for the second half of part 2b (the colour and
+date pop-ups, part 1's and phase 1's leftovers, GPUI test-support, the forms fixture's pixel comparison). The cap (41,943,040) leaves
+3,563,520 bytes.
+
+The cost is P32's own code, with no new crate: the file input's dialog round trip and `FileList` in verve-dom and verve-electron, the
+echo (`echo.rs`) and the shared "takes text" check in verve-gpui, the list box (`list_box.rs`) in verve-dom and its rows in verve-layout.
