@@ -60,7 +60,8 @@
 
 ### 4. 帧调度
 
-- 渲染器用 `FrameClock::Host`：`requestAnimationFrame` 回调只在收到 `ToRendererInput::Frame { now }` 时跑。
+- **现状（P41 起）**：渲染器用 `FrameClock::Timer`，页面自己的 60 Hz 定时器出帧（窗口不绘制时不出），`RendererGuest` 在这个时钟下**忽略** `ToRendererInput::Frame`，所以shell 提前发 `Frame` 也不会重复出帧。本包让 shell 发 `Frame` 的同一个改动里，把渲染器改回 `FrameClock::Host`，并去掉这个忽略。
+- 目标：渲染器用 `FrameClock::Host`：`requestAnimationFrame` 回调只在收到 `ToRendererInput::Frame { now }` 时跑。
 - 渲染器发布的 `RendererView.wants_frame = document.wants_frame()`（有 rAF 回调、CSS 动画/过渡在跑、或 `Request::Frame`）。
 - Shell：某窗口的 view `wants_frame` 为真时，在该窗口 `window.request_animation_frame()`；在 GPUI 的帧回调（`on_next_frame`）里给对应渲染器发
   `Frame { now }`（`now` 用 `performance.now()` 同一时钟：渲染器 Runtime 的时钟，Hub 提供换算），并画**当前**最新的显示列表（不等渲染器）。
