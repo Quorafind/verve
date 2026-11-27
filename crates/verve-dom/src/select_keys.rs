@@ -105,10 +105,12 @@ impl Document {
             && found.attr("disabled").is_none()
     }
 
-    /// The drop-down a person asked to open since this was last called: the shell opens its
-    /// pop-up (the decision is the document's, as it is Chromium's).
+    /// The drop-down, or the colour, date or time input, a person asked to open since this was
+    /// last called: the shell opens its pop-up (the decision is the document's, as it is
+    /// Chromium's).
     pub fn take_open_select(&self) -> Option<NodeId> {
-        self.view.borrow_mut().select.open.take()
+        let asked = self.state.borrow_mut().picker_open.take();
+        self.view.borrow_mut().select.open.take().or(asked)
     }
 
     /// Asks for the pop-up of the drop-down `select`.

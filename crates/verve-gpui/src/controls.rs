@@ -95,7 +95,7 @@ pub(crate) fn lower(placed: &Placed, out: &mut Vec<Command>) {
             );
             shapes.push(fill(swatch, 0., *value));
         }
-        ControlKind::Date { kind } => date_icon(at, *kind, look, &mut shapes),
+        ControlKind::Date { kind, .. } => date_icon(at, *kind, look, &mut shapes),
         ControlKind::File { button, inset, .. } => file(at, (*button, *inset), look, &mut shapes),
     }
     out.extend(shapes.into_iter().map(|shape| Command {

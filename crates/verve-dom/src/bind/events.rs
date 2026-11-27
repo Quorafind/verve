@@ -794,6 +794,7 @@ pub fn click(
                     "submit" | "image" => Some("submit"),
                     "reset" => Some("reset"),
                     "file" => Some("file"),
+                    "color" | "date" | "time" | "datetime-local" => Some("picker"),
                     _ => None,
                 },
                 Some("button") => match dom
@@ -887,6 +888,10 @@ pub fn click(
         // not for one from a timer without it (Electron 39.8.10, `p32f/act`).
         Some("file") if trusted || crate::state::shared(context).borrow().has_activation() => {
             crate::file_input::ask(context, activator);
+        }
+        // Opens for the same clicks as the file chooser: a person's, or a script's in an activation.
+        Some("picker") if trusted || crate::state::shared(context).borrow().has_activation() => {
+            crate::picker::ask(context, activator);
         }
         Some("reset") => {
             if let Some(form) = form_of(context, activator) {

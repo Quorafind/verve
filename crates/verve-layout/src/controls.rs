@@ -96,6 +96,8 @@ pub enum ControlKind {
     },
     Date {
         kind: DateKind,
+        /// The input's value as `value` writes it, or empty.
+        value: String,
     },
     File {
         multiple: bool,
@@ -339,13 +341,24 @@ fn date_text(value: &str, kind: DateKind) -> String {
         DateKind::Time => "--:-- --",
         DateKind::DateTimeLocal => "mm/dd/yyyy, --:-- --",
     };
-    if kind == DateKind::Date
-        && let [year, month, day] = value.split('-').collect::<Vec<_>>()[..]
-        && !year.is_empty()
-    {
-        return format!("{month}/{day}/{year}");
-    }
-    pattern.to_owned()
+    let date = |text: &str| match text.split('-').collect::<Vec<_>>()[..] {
+        [year, month, day] if !year.is_empty() => Some(format!("{month}/{day}/{year}")),
+        _ => None,
+    };
+    let time = |text: &str| {
+        let (hour, minute) = text.split_once(':')?;
+        let hour: u32 = hour.parse().ok()?;
+        let pm = if hour >= 12 { "PM" } else { "AM" };
+        Some(format!("{:02}:{minute} {pm}", (hour + 11) % 12 + 1))
+    };
+    let shown = match kind {
+        DateKind::Date => date(value),
+        DateKind::Time => time(value),
+        DateKind::DateTimeLocal => value
+            .split_once('T')
+            .and_then(|(d, t)| Some(format!("{}, {}", date(d)?, time(t)?))),
+    };
+    shown.unwrap_or_else(|| pattern.to_owned())
 }
 
 /// An option's label: its `label` attribute, or its text with the white space collapsed.
@@ -703,7 +716,10 @@ pub(crate) fn kind_of(
         Sort::Color => ControlKind::Color {
             value: color_with(dom.value(node).trim(), [0., 0., 0., 1.]).unwrap_or([0., 0., 0., 1.]),
         },
-        Sort::Date(kind) => ControlKind::Date { kind },
+        Sort::Date(kind) => ControlKind::Date {
+            kind,
+            value: dom.value(node),
+        },
         Sort::File => ControlKind::File {
             multiple: found.attr("multiple").is_some(),
             button: file_button(snapshot, node, lines),
@@ -1109,6 +1125,24 @@ impl<'a> Field<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_date_or_time_field_shows_its_value_the_way_en_us_writes_it() {
+        assert_eq!(date_text("2020-03-04", DateKind::Date), "03/04/2020");
+        assert_eq!(date_text("", DateKind::Date), "mm/dd/yyyy");
+        assert_eq!(date_text("13:05", DateKind::Time), "01:05 PM");
+        assert_eq!(date_text("00:30", DateKind::Time), "12:30 AM");
+        assert_eq!(date_text("12:00", DateKind::Time), "12:00 PM");
+        assert_eq!(date_text("", DateKind::Time), "--:-- --");
+        assert_eq!(
+            date_text("2020-03-04T09:05", DateKind::DateTimeLocal),
+            "03/04/2020, 09:05 AM"
+        );
+        assert_eq!(
+            date_text("2020-03-04", DateKind::DateTimeLocal),
+            "mm/dd/yyyy, --:-- --"
+        );
+    }
 
     #[test]
     fn a_date_field_grows_with_its_font() {
