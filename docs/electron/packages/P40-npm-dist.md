@@ -281,3 +281,11 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 **手工检查清单**：在资源管理器里看 `electron.exe` 的属性页（图标、详细信息页的版本字段）；从资源管理器双击 `electron.exe` 不应弹控制台；真实 Ctrl+C（本机自动化环境里的控制台事件被屏蔽，只测了向 `cli.js` 发信号这一路）。
 
 **还没做**：步骤 3（三平台 `dist/` 组装与 release 二进制上的验证）、步骤 4（第 5 节各行实测）、步骤 5（`replace-installed-app.md`、workflow、路径 B）。
+
+
+### 检查点 2（等新 release exe 期间做的部分）
+
+- 步骤 3：`assemble-dist.mjs` 对 win32、darwin（带四个占位 Helper 与由 `.ico` 生成的 `electron.icns`）、linux 三种布局都用基础 exe 做过；macOS、Linux 用的是 Windows 上的替身二进制，没有在对应系统上运行。真实 Windows `dist/` 与新 exe 的组装待新 exe。
+- 步骤 4：第 5 节「实测结果」表已写（基础 exe 与补了版本信息的 exe）。**待新 exe**：builder/forge 的 fuse 翻转（`electronFuses`、`FusesPlugin`）及翻转后行为、ASAR 完整性的运行时校验（fuse 开，资源对/错）、真实资源上的 rcedit 与 builder 的改写。
+- 步骤 5：`docs/electron/replace-installed-app.md`（路径 C 在 packager 产出的 win32 应用上验证过）、`.github/workflows/electron-release.yml`（YAML 能解析，没有运行；`npm publish --dry-run` 只在 CI 里）、路径 B 对本地 `127.0.0.1` 镜像的实测（URL 与 `SHASUMS256.txt` 格式见第 5 节表中 `@electron/get` 一行）。
+- 手工清单补充：用 electron-builder 装好安装包后启动应用（没有运行安装程序）；macOS 上 `electron-builder --mac`、签名与公证；P41 L1 示例应用上的路径 C。
