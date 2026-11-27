@@ -230,6 +230,37 @@ ELECTRON_CUSTOM_DIR=electron-v{{ version }}
 无头冒烟（`electron tests/electron/apps/hello` 退出码 0，P00 的 hello 夹具）→ 体积报告（P01 脚本，超过硬上限即失败）。
 汇总 job：生成 `SHASUMS256.txt`、组装 npm 主包和 6 个平台包、`npm publish --dry-run`（真正发布手动触发）。
 
+### 12. 把 `.asar` 当应用运行，以及往默认应用的窗口上拖放（用户 2026-11-27 加）
+
+目标：一个 Electron 应用不改就能在 Verve 上跑，到「把 `app.asar` 放进来就启动」的程度。
+
+**12.1 `electron <file.asar>`**（P10 的 `launcher::target_of` 负责；Explorer 里把 `.asar` 拖到 `electron.exe` 上，传来的就是 `argv[1]`）。
+Electron 39.8.10 的观测（从一个打包应用的副本起，`default_app` 的源码就在 `resources/default_app.asar` 里，读过 `main.js`）：
+
+| 输入 | 观测 |
+|---|---|
+| `electron.exe app.asar`（`package.json` 的 `main` 为 `lib/start.js`） | 运行；`app.getAppPath()` = 给出的 `.asar` 路径（取绝对路径），`__dirname` = `<asar>\lib`，`app.getName()`/`getVersion()` 取自归档里的 `package.json` |
+| `electron.exe app.asar\sub`（归档里的目录，有自己的 `package.json`） | 运行该目录：归档在 Electron 的 `fs` 里就是目录，路径可以伸进去 |
+| 归档里没有 `package.json` 但有 `index.js` | 运行 `index.js` |
+| 有 `package.json` 但没有 `main` | 运行 `index.js` |
+| `package.json` 不是合法 JSON | 错误框 `Error launching app`，正文 `Unable to parse <归档>\package.json\n\n<原因>`，退出码 1（`main.js` 源码；运行时进程在对话框上等） |
+| 找不到入口 / 归档不存在 | 错误框，正文 `Unable to find Electron app at <路径>\n\n<原因>`，退出码 1（不存在的归档观测到退出码 1） |
+
+Verve：`target_of` 经 `verve-asar` 的 overlay 看路径，把归档和归档里的目录当目录处理（读 `package.json`、按 Node 规则解析 `main`），
+其余与文件夹应用完全相同；`Target::App { app_path: <asar 或其中的目录>, entry: <asar 内的入口> }`，应用经 Hub 的 overlay 读文件。
+一个有 `package.json` 却解析不了的目录或归档，报 `Unable to parse …`（文件夹应用原来悄悄忽略这个错误，改为与 Electron 一致）。
+这样启动的归档**不校验**文件摘要（那是 `resources/app.asar` 与完整性 fuse 的事）。
+
+**12.2 往默认应用的窗口上拖放。** Electron 39.8.10 的默认应用**没有**拖放处理（`default_app.asar` 里的 `index.html`、`preload.js`、`main.js`
+都没有 `drop`/`dragover`）：拖进去什么也不会发生。所以这是 **Verve 的增补**，保持很小：
+
+- 只在没有给应用时显示的欢迎页上（不是 `electron <url>` 打开的页面，那是别人的页面）。页面的脚本是页面内容，欢迎页因此需要 `nodeIntegration`
+  （只有这一页；`OpenUrl` 页面不变）。
+- 拖入 `.asar` 文件、应用文件夹或 `package.json`（取它所在的文件夹），用 `webUtils.getPathForFile` 取路径，
+  用 `child_process.spawn(process.execPath, [路径])` 起一个新的 Verve 进程，不阻塞、不继承 stdio。新进程在约 1.5 秒内以非零码退出，就把它的
+  stderr 显示在页面上（比如 `Unable to find Electron app at …`）；活过这段时间则认为已启动，关掉默认应用的窗口（窗口全关即退出）。
+- 与 `electron <path>` 走同一条路，所以错误和 `app.getAppPath()` 完全一样。
+
 ## 步骤
 
 1. 解开官方 `electron@39.2.0`，逐文件写出对照表，实现 `@verve/electron` 主包与平台包模板，`scripts/assemble-dist`（需新增，
