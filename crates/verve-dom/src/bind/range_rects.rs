@@ -11,7 +11,7 @@ use verve::native;
 use super::element;
 use super::node::read_dom;
 use crate::Rect;
-use crate::layout_provider::fresh;
+use crate::layout_provider::fresh_unscrolled as fresh;
 
 /// The boxes of the text in the range, or `None` when there is no provider.
 fn provided(this: &JsValue, context: &mut Context) -> JsResult<Option<Vec<Rect>>> {

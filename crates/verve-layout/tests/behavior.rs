@@ -293,15 +293,16 @@ fn a_scroll_container_with_overflow_gets_a_scroller_that_follows_scrolling() {
                <div id="fits" style="overflow:auto;width:100px;height:100px"><div style="height:50px"></div></div>
                <div id="quiet" style="overflow:auto;scrollbar-width:none;width:100px;height:100px"><div style="height:300px"></div></div>"#,
         );
+        // Where a box is scrolled is in the list's table of offsets, not in its items.
         let scroller = |page: &Laid, id: &str| {
+            let offset = page.list().scrolls.get(&page.node(id)).copied();
             page.items_of(id).into_iter().find_map(|item| match item {
                 PaintItem::Scroller {
                     viewport,
                     content,
-                    offset,
                     scrollbar,
                     ..
-                } => Some((viewport, content, offset, scrollbar)),
+                } => Some((viewport, content, offset.unwrap_or([0.; 2]), scrollbar)),
                 _ => None,
             })
         };
@@ -322,15 +323,9 @@ fn a_scroll_container_with_overflow_gets_a_scroller_that_follows_scrolling() {
         let moved = page.scroll_to("s", 0., 500.);
         assert_eq!(moved, vec![(page.node("s"), [0., 200.])]);
         assert_eq!(scroller(&page, "s").map(|s| s.2), Some([0., 200.]));
-        // A scroll changes the offset the scroller holds and nothing else in the list.
-        let without_scrollers = |list: &verve_layout::DisplayList| {
-            list.items
-                .iter()
-                .filter(|item| !matches!(item, PaintItem::Scroller { .. }))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(without_scrollers(&before), without_scrollers(&page.list()));
+        // A scroll changes the table of offsets and nothing else in the list.
+        assert_eq!(before.items, page.list().items);
+        assert_ne!(before.scrolls, page.list().scrolls);
         assert!(!Arc::ptr_eq(&before, &page.list()));
         assert!(page.list().revision > before.revision);
         // Nothing moves a second time, and a scroll up is clamped at the top.
@@ -671,6 +666,44 @@ fn of_two_scrollers_on_top_of_each_other_the_one_on_top_takes_the_wheel() {
         assert_eq!(
             wheel_goes(&page, 125., 50.),
             Some(("over".into(), [0., 30.]))
+        );
+    });
+}
+
+/// A wrapping inline-block in a block of 200 px, on a page that also has a box with a percentage
+/// `padding` (which makes the layout settle with a second pass): the atom is as wide as its room,
+/// 200 px, and wraps. Chromium: 200 px on 3 lines (with its fonts; the lines here are the
+/// measurer's). The second pass used to leave the atom at its max-content width.
+#[test]
+fn a_wrapping_inline_block_is_as_wide_as_its_room_when_a_percentage_forces_a_second_pass() {
+    on_page(|| {
+        let page = page(
+            r#"<div style="padding: 5%; height: 10px">x</div>
+            <div style="width: 200px; font: 14px sans-serif"><span id="ib" style="display: inline-block">one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen</span></div>"#,
+        );
+        let [_, _, width, height] = page.rect("ib");
+        assert_eq!(width, 200., "the atom is as wide as the block it is in");
+        assert!(height > 30., "and it wraps: {height} px high");
+    });
+}
+
+/// A float, a block that clears it, and an absolute box with auto insets (which makes the layout
+/// follow ghosts, a later pass): the block that clears starts below the float.
+#[test]
+fn a_block_that_clears_a_float_starts_below_it_when_a_later_pass_runs() {
+    on_page(|| {
+        let page = page(
+            r#"<div style="padding: 5%; height: 10px">x</div>
+            <div style="position: relative"><div id="f" style="float: left; width: 50px; height: 100px"></div>
+            <div id="after" style="clear: both; height: 20px"></div>
+            <div style="position: absolute; width: 10px; height: 10px"></div></div>"#,
+        );
+        let float = page.rect("f");
+        let after = page.rect("after");
+        assert_eq!(
+            after[1],
+            float[1] + float[3],
+            "#after starts below the float"
         );
     });
 }

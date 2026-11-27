@@ -83,6 +83,12 @@ pub(crate) struct BoxTree {
     pub inline: Vec<Option<Arc<InlineLayout>>>,
     /// Where each atomic inline is in its holder's content box.
     pub atom_at: Vec<Option<[f32; 2]>>,
+    /// Whether any box floats. Taffy's cache is keyed by a node's inputs and not by the float
+    /// context it is laid out in, so a hit skips placing the floats inside it: a layout that is
+    /// not the tree's first starts from nothing cached when there are floats.
+    pub floats: bool,
+    /// Whether the tree was laid out once.
+    pub laid_once: bool,
 }
 
 /// Where a table cell goes in the grid a table becomes.
@@ -133,6 +139,28 @@ pub(crate) fn build(
     let mut top = Vec::new();
     builder.visit(snapshot.dom.html, None, None, &mut top);
     builder.finish(snapshot.viewport)
+}
+
+impl<'a> Builder<'a> {
+    /// A builder with no boxes, for reading again what an existing box holds (see
+    /// `Builder::reread_inline`).
+    pub(crate) fn scratch(
+        snapshot: &'a Snapshot,
+        measurer: &Arc<dyn TextMeasurer>,
+        fonts: &'a FontRegistry,
+    ) -> Self {
+        Self {
+            snapshot,
+            root_font_size: root_font_size(snapshot),
+            boxes: Vec::new(),
+            containers: Vec::new(),
+            cell: None,
+            unsupported: 0,
+            measurer: measurer.clone(),
+            fonts,
+            ifcs: Vec::new(),
+        }
+    }
 }
 
 /// What layout and painting read of the element `node`: the style read, the form control's own
@@ -474,6 +502,7 @@ impl Builder<'_> {
             .iter()
             .position(|b| b.node == self.snapshot.dom.body && !b.anonymous);
         let count = self.boxes.len();
+        let floats = self.boxes.iter().any(|node| node.props.float);
         BoxTree {
             boxes: self.boxes,
             taffy,
@@ -487,6 +516,8 @@ impl Builder<'_> {
             holders,
             inline: vec![None; count],
             atom_at: vec![None; count],
+            floats,
+            laid_once: false,
         }
     }
 

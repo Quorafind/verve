@@ -459,7 +459,6 @@ impl Painter<'_> {
             node: node.node,
             viewport,
             content: self.placed.content[index],
-            offset: self.placed.offset[index],
             scrollbar: node.props.input.scrollbar,
         });
     }

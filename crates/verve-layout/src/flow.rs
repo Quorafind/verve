@@ -12,7 +12,7 @@ use verve_dom::css::{ContentItem, PseudoElement};
 use crate::fonts::Platform;
 use crate::grid::Areas;
 use crate::inline::style::{self, Env, TextDecoration};
-use crate::inline::{Collector, Plan, has_content};
+use crate::inline::{Collector, Parts, Plan, has_content};
 use crate::props::{BoxProps, Display};
 use crate::tree::{BoxNode, Builder};
 
@@ -55,6 +55,71 @@ impl Builder<'_> {
             }));
         }
         self.assemble(owner, node, steps, flex, out);
+    }
+
+    /// The inline content the block `node` holds now, read again, when its box (with `props`) is
+    /// the one that lays the lines out, as `Builder::build_content` makes them. `None` when the
+    /// content is not that any more or the box is not a plain one: a block, an atomic inline or
+    /// a box taken out of the flow among the children, nothing left to draw, a control, a
+    /// flex or grid container or a table.
+    pub(crate) fn reread_inline(&mut self, node: NodeId, props: &BoxProps) -> Option<Parts> {
+        if props.display.is_flex_or_grid()
+            || props.display == Display::Table
+            || props.draws_itself
+            || crate::replaced::has_no_inner_boxes(self.snapshot, node)
+        {
+            return None;
+        }
+        let areas = (!props.grid_areas.is_empty()).then(|| props.grid_areas.clone());
+        let mut steps = Vec::new();
+        self.generated(node, PseudoElement::Before, &mut steps);
+        self.flatten(node, false, areas.as_ref(), &mut steps);
+        self.generated(node, PseudoElement::After, &mut steps);
+        if !steps.iter().all(|step| matches!(step, Step::Inline(_))) {
+            return None;
+        }
+        if !self.has_content(&steps) && props.intrinsic == [None; 2] {
+            return None;
+        }
+        // Only inline content, so no atomic inline to make a box for.
+        Some(self.collect_lines(node, steps, |_, _, _| None, |_| props.clips()))
+    }
+
+    /// The lines of the block `owner_node` from `steps`: what `fill` and `reread_inline` both make.
+    /// `atomic` makes the box of an atomic inline and answers its index; `clips` says, once the
+    /// boxes are made, whether the block clips what overflows it.
+    fn collect_lines(
+        &mut self,
+        owner_node: NodeId,
+        steps: Vec<Step>,
+        mut atomic: impl FnMut(&mut Self, NodeId, Box<BoxProps>) -> Option<usize>,
+        clips: impl FnOnce(&Self) -> bool,
+    ) -> Parts {
+        let snapshot = self.snapshot;
+        let measurer = self.measurer.clone();
+        let env = Env {
+            measurer: &*measurer,
+            snapshot,
+            root_font_size: self.root_font_size,
+            platform: Platform::current(),
+            registry: self.fonts,
+        };
+        let mut collector = Collector::new(&env, owner_node, propagated(&env, owner_node));
+        for step in steps {
+            match step {
+                Step::Inline(plan) => collector.plan(&plan),
+                Step::Atomic(node, props) => {
+                    if let Some(box_index) = atomic(self, node, props) {
+                        collector.plan(&Plan::Atomic { node, box_index });
+                    }
+                }
+                Step::Block(..) | Step::Aside(..) => {}
+            }
+        }
+        let webkit_box = snapshot
+            .style(owner_node, "display")
+            .is_some_and(|display| display.trim().starts_with("-webkit-"));
+        collector.finish(clips(self), webkit_box)
     }
 
     /// The steps for the children of `node`: transparent elements are opened up, inline elements
@@ -273,41 +338,20 @@ impl Builder<'_> {
         steps: Vec<Step>,
         children: &mut Vec<usize>,
     ) {
-        let snapshot = self.snapshot;
-        let measurer = self.measurer.clone();
-        let env = Env {
-            measurer: &*measurer,
-            snapshot,
-            root_font_size: self.root_font_size,
-            platform: Platform::current(),
-            registry: self.fonts,
-        };
-        let mut collector = Collector::new(&env, owner_node, propagated(&env, owner_node));
-        for step in steps {
-            match step {
-                Step::Inline(plan) => collector.plan(&plan),
-                Step::Atomic(node, props) => {
-                    let mut made = Vec::new();
-                    self.make_box(node, *props, Some(holder), &mut made);
-                    if let Some(&index) = made.first() {
-                        self.boxes[index].atomic = true;
-                        children.push(index);
-                        collector.plan(&Plan::Atomic {
-                            node,
-                            box_index: index,
-                        });
-                    }
-                }
-                Step::Block(..) | Step::Aside(..) => {}
-            }
-        }
-        let owner = &self.boxes[holder];
-        let clips = owner.props.clips() || self.owner_clips(holder);
-        let webkit_box = snapshot
-            .style(owner_node, "display")
-            .is_some_and(|display| display.trim().starts_with("-webkit-"));
-        self.ifcs
-            .push((holder, collector.finish(clips, webkit_box)));
+        let parts = self.collect_lines(
+            owner_node,
+            steps,
+            |builder, node, props| {
+                let mut made = Vec::new();
+                builder.make_box(node, *props, Some(holder), &mut made);
+                let &index = made.first()?;
+                builder.boxes[index].atomic = true;
+                children.push(index);
+                Some(index)
+            },
+            |builder| builder.boxes[holder].props.clips() || builder.owner_clips(holder),
+        );
+        self.ifcs.push((holder, parts));
     }
 
     /// Whether the block an anonymous box is in clips its overflow.

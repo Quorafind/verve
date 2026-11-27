@@ -35,6 +35,14 @@ use crate::shell::{Inbox, Item};
 /// without it: the page is not responding.
 const UNRESPONSIVE: Duration = Duration::from_secs(5);
 
+/// The period of the frames sent to a page whose window GPUI does not draw: 60 Hz, as Chromium
+/// runs a page it paints without a display.
+const FRAME_PERIOD: Duration = Duration::from_micros(16_667);
+
+/// How long a never-shown window's page runs at 60 Hz before it drops to once a second: Electron
+/// 39.8.10 ran 3 frames in the 300 ms after the load, then one a second.
+const FIRST_PAINT: Duration = Duration::from_millis(300);
+
 /// What a window draws: its display list, the size its page was drawn at, the color under it, and
 /// the pictures the page has decoded.
 pub type Look = (Arc<DisplayList>, (f32, f32), Option<Rgba>, Arc<ImageTable>);
@@ -58,6 +66,16 @@ pub(crate) struct Window {
     regions: Rc<RefCell<Vec<AppRegion>>>,
     /// The place of the open pop-up, which the system's drag area leaves out.
     hole: Rc<Cell<Option<verve_electron::msg::Rect>>>,
+    /// The token of the frame asked for the page and not sent yet; 0 for none.
+    frame_asked: Rc<Cell<u64>>,
+    /// The last token given.
+    frame_token: Cell<u64>,
+    /// When the page first asked for a frame while the window was not drawn: Electron runs such a
+    /// page at 60 Hz until its first paint, then once a second.
+    undrawn_since: Cell<Option<Instant>>,
+    /// When the next frame of an undrawn window is due: frames keep the display's pace by
+    /// deadlines, not by a sleep after each, so the page's own time does not stretch the period.
+    frame_due: Rc<Cell<Instant>>,
 }
 
 /// What a window needs to be made.
@@ -143,6 +161,10 @@ pub(crate) fn gpui_options(options: &WindowOptions, bounds: Rect) -> GpuiOptions
             .min_size
             .map(|(width, height)| size(px(width), px(height))),
         window_decorations: (!options.frame).then_some(gpui::WindowDecorations::Client),
+        // No throttle: GPUI's "inactive" is a window that has no focus, and Chromium does not
+        // throttle a visible one (60 Hz frames for a window shown with `showInactive()`). A
+        // minimized or hidden window is not drawn at all, which is the page's background rule.
+        inactive_frame_interval: None,
         ..Default::default()
     }
 }
@@ -191,6 +213,10 @@ pub(crate) fn open(opening: Opening, display: &Display, cx: &mut AsyncApp) -> Op
         listed: RefCell::default(),
         regions: Rc::default(),
         hole: Rc::default(),
+        frame_asked: Rc::default(),
+        frame_token: Cell::new(0),
+        undrawn_since: Cell::new(None),
+        frame_due: Rc::new(Cell::new(Instant::now())),
     };
     window.guard(cx, options.closable, (hub, inbox), id);
     window.start(options, cx);
@@ -409,6 +435,82 @@ impl Window {
             window.prompt(level, message, detail, answers, cx)
         });
         asked.ok().map(|chosen| async move { chosen.await.ok() })
+    }
+
+    /// The page wants an animation frame (`requestAnimationFrame`, a CSS animation): at GPUI's
+    /// next frame of this window the page is sent `Frame`. One is asked at a time, and none for
+    /// a window GPUI does not draw.
+    ///
+    /// Only `on_next_frame`: it runs at the platform's next frame request whether or not the
+    /// window is dirty, and wakes the platform's frame source. `request_animation_frame` reads
+    /// the rendering view (`current_view`), which does not exist here, outside any render, and
+    /// panics.
+    ///
+    /// A window GPUI does not draw (hidden, minimized: Windows sends it no `WM_PAINT`) never runs
+    /// that callback, yet a page that says it wants frames is visible to Electron, which runs
+    /// them: a `show: false` window with `paintWhenInitiallyHidden`, or `backgroundThrottling:
+    /// false`. So a timer of one frame period backs the callback up and sends the `Frame` itself
+    /// while the window is not drawn; the first of the two to come takes the token and the other
+    /// does nothing. A drawn window's timer only looks again, one period later.
+    ///
+    /// Electron 39.8.10's rates for such a page: `throttled` (`backgroundThrottling` on, so the
+    /// window is one never shown, as a hidden one has a hidden page that asks for nothing) runs
+    /// 60 Hz for its first `FIRST_PAINT` and once a second after; a page that does not throttle
+    /// runs at 60 Hz. A window that is drawn takes over at once through `on_next_frame`.
+    pub fn ask_frame(&self, throttled: bool, cx: &mut AsyncApp) {
+        if self.frame_asked.get() != 0 {
+            return;
+        }
+        let token = self.frame_token.get() + 1;
+        self.frame_token.set(token);
+        self.frame_asked.set(token);
+        let (asked, reporter) = (Rc::clone(&self.frame_asked), Rc::clone(&self.reporter));
+        let send = move || {
+            if asked.replace(0) == token {
+                // The page reads its own clock: the one `performance.now()` is on.
+                reporter.input(ToRendererInput::Frame { now: 0. });
+            }
+        };
+        let (still, native) = (Rc::clone(&self.frame_asked), Rc::clone(&self.native));
+        let since = self.undrawn_since.get().unwrap_or_else(|| {
+            let now = Instant::now();
+            self.undrawn_since.set(Some(now));
+            now
+        });
+        let on_frame = send.clone();
+        let done = self.handle.update(cx, move |_, window, _| {
+            window.on_next_frame(move |_, _| on_frame());
+        });
+        if done.is_err() {
+            self.frame_asked.set(0);
+            return;
+        }
+        let due = Rc::clone(&self.frame_due);
+        let mut deadline = due.get().max(Instant::now());
+        cx.spawn(async move |cx| {
+            while still.get() == token {
+                let look = native.observe();
+                let undrawn = !look.visible || look.minimized;
+                let slow = throttled && since.elapsed() > FIRST_PAINT;
+                let wait = if undrawn && slow {
+                    Duration::from_secs(1)
+                } else {
+                    deadline.saturating_duration_since(Instant::now())
+                };
+                crate::frame_timer::sleep(wait, cx).await;
+                let look = native.observe();
+                if still.get() == token && (!look.visible || look.minimized) {
+                    // The next is a period after this one was due, or after now when this one
+                    // is late: missed periods are skipped, not caught up in a burst.
+                    let (now, next) = (Instant::now(), deadline + FRAME_PERIOD);
+                    due.set(if next > now { next } else { now + FRAME_PERIOD });
+                    send();
+                    return;
+                }
+                deadline = Instant::now() + FRAME_PERIOD;
+            }
+        })
+        .detach();
     }
 
     /// Hands the window the display list its page published, and the regions it is dragged by if

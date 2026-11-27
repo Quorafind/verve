@@ -6,14 +6,17 @@
 //! towards everything: a change it does not recognise, or cannot place on a box, is a full
 //! layout. `tests/incremental.rs` holds it to that by running both after random edits.
 
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use verve_dom::{Changes, Namespace, NodeId, Snapshot};
+use verve_dom::{Changes, Namespace, Node, NodeId, NodeKind, Snapshot};
 
+use crate::fonts::FontRegistry;
 use crate::impact::Impact;
+use crate::inline::{Ifc, Parts};
 use crate::measure::TextMeasurer;
-use crate::props::BoxProps;
-use crate::tree::{BoxTree, read_props, root_font_size};
+use crate::props::{BoxProps, Follow};
+use crate::tree::{BoxTree, Builder, read_props, root_font_size};
 
 /// What one `LayoutEngine::update` did, for the trace and the tests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,9 +30,9 @@ pub struct UpdateStats {
     pub rebuilt_chunks: usize,
     /// How many chunks kept the revision they had.
     pub reused_chunks: usize,
-    /// How many runs of text were shaped. Nothing caches shaping yet, so this stays 0.
+    /// How many runs of text were shaped (asked of the measurer, which was not holding them).
     pub shaped_runs: usize,
-    /// How many times a cached shaping was used instead. 0 for the same reason.
+    /// How many runs of text were found in the cache of shaped runs instead.
     pub cache_hits: usize,
 }
 
@@ -39,6 +42,9 @@ pub(crate) enum Step {
     Skip,
     /// The boxes stay where they are; these boxes (by index) look as their props say.
     Paint(Vec<(usize, BoxProps)>),
+    /// These blocks (by box index) hold inline content that changed, and nothing else did: they
+    /// read it again and the tree around them is the one it was.
+    Holders(Vec<usize>),
     /// Everything is made again.
     Full,
 }
@@ -55,18 +61,31 @@ pub(crate) fn classify(
         return Step::Full;
     }
     let shown = |node: NodeId| old.is_rendered(node) || new.is_rendered(node);
+    // The blocks that hold inline content that changed: text that came, went or was written
+    // again, an inline element whose children or look changed.
+    let mut holders: BTreeSet<usize> = BTreeSet::new();
     // A changed node that is on show may be a new child, a new text, a new attribute. One whose
     // class or inline style changed only is in `changes.nodes` too, and its new look is in
     // `changes.restyled`. One that is not on show changes nothing that is, unless a drawing
     // copies from it.
     for &node in &changes.nodes {
-        let reaches = if shown(node) {
-            !same_but_style(old, new, node)
-        } else {
-            reaches_a_drawing(old, new, node)
-        };
-        if reaches {
+        if !shown(node) {
+            if reaches_a_drawing(old, new, node) {
+                return Step::Full;
+            }
+            continue;
+        }
+        if same_but_style(old, new, node) || is_comment(old, node) || is_comment(new, node) {
+            continue;
+        }
+        let Some(anchors) = content_anchors(old, new, node) else {
             return Step::Full;
+        };
+        for anchor in anchors {
+            match holder_of((old, new), tree, anchor) {
+                Some(holder) => holders.insert(holder),
+                None => return Step::Full,
+            };
         }
     }
     if !same_surfaces(old, new, &shown) {
@@ -84,12 +103,36 @@ pub(crate) fn classify(
             }
             continue;
         }
+        // A text node has no look of its own: the element it is in has it, and that is changed
+        // too if it is.
+        if is_text(old, node) || is_text(new, node) {
+            continue;
+        }
         match (impact, tree.by_node.get(&node)) {
             (Impact::Composite | Impact::Paint, Some(&index)) => looks.push(index),
-            // Layout, or a node with no box of its own (text, an inline element), whose looks
-            // live in the lines of the block that holds it.
-            _ => return Step::Full,
+            // Layout, or a node with no box of its own (an inline element), whose looks live in
+            // the lines of the block that holds it: that block reads its content again.
+            _ => match holder_of((old, new), tree, node) {
+                Some(holder) => {
+                    holders.insert(holder);
+                }
+                None => return Step::Full,
+            },
         }
+    }
+    if !holders.is_empty() {
+        // Taffy's cache does not know the float context a node is laid out in, so a node that
+        // is not dirty keeps the floats it had (or has none): with a float anywhere, a reread
+        // cannot give what a layout from scratch does.
+        if tree.floats {
+            return Step::Full;
+        }
+        // A repaint and a reread in one update is two different things to get right at once.
+        return if looks.is_empty() {
+            Step::Holders(holders.into_iter().collect())
+        } else {
+            Step::Full
+        };
     }
     if looks.is_empty() {
         return Step::Skip;
@@ -97,6 +140,226 @@ pub(crate) fn classify(
     looks.sort_unstable();
     looks.dedup();
     patches(new, tree, &looks, measurer).map_or(Step::Full, Step::Paint)
+}
+
+/// A comment is in the tree and never drawn: a change to one, or to where it is, changes the
+/// children of its parent, which is in the changes itself.
+fn is_comment(snapshot: &Snapshot, id: NodeId) -> bool {
+    snapshot
+        .dom
+        .get(id)
+        .is_some_and(|node| matches!(node.kind, NodeKind::Comment(_)))
+}
+
+fn is_text(snapshot: &Snapshot, id: NodeId) -> bool {
+    snapshot.dom.get(id).is_some_and(Node::is_text)
+}
+
+/// Whether two nodes are texts, or elements of one tag.
+fn same_kind(a: &Node, b: &Node) -> bool {
+    (a.is_text() && b.is_text()) || (a.is_element() && b.is_element() && a.tag() == b.tag())
+}
+
+/// The elements whose inline content a change of the node `id` is a change of: the element a
+/// text is in, an element whose children changed (and the ones it was moved from and to), and
+/// the parent of an element that came or went. `None` when it is a change of something else: a
+/// node of another kind, an element whose attributes or state changed.
+fn content_anchors(old: &Snapshot, new: &Snapshot, id: NodeId) -> Option<Vec<NodeId>> {
+    let (before, after) = (old.dom.get(id), new.dom.get(id));
+    let mut anchors = Vec::new();
+    for found in [before, after].into_iter().flatten() {
+        // A node taken out of the document keeps its place in the snapshot it was taken out of
+        // only: the parent it had is the block that lost it.
+        if found.is_text() {
+            anchors.extend(found.parent);
+        } else if found.is_element() {
+            // An element that stayed is the block (or in one) whose content changed; one that
+            // came or went changed its parent's, which is in the changes itself.
+            if before.is_some() && after.is_some() {
+                anchors.push(id);
+            } else {
+                anchors.extend(found.parent);
+            }
+        } else {
+            return None;
+        }
+    }
+    if let (Some(before), Some(after)) = (before, after)
+        && !(same_kind(before, after) && same_but_children(old, new, id))
+    {
+        return None;
+    }
+    anchors.sort_unstable();
+    anchors.dedup();
+    Some(anchors)
+}
+
+/// Whether the element or text `id` is what it was but for its children (and its text).
+fn same_but_children(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
+    let (Some(before), Some(after)) = (old.dom.get(id), new.dom.get(id)) else {
+        return false;
+    };
+    before.namespace == after.namespace
+        && plain_attrs(&before.attrs).eq(plain_attrs(&after.attrs))
+        && before.draft == after.draft
+        && before.dirty_value == after.dirty_value
+        && before.checked == after.checked
+        && before.dirty_checked == after.dirty_checked
+        && before.indeterminate == after.indeterminate
+        && before.selected == after.selected
+        && old.dom.chosen_files(id) == new.dom.chosen_files(id)
+}
+
+/// Whether the node is an ordinary one for the flat tree: its flat children are its children (it
+/// is no shadow host and no slot).
+fn ordinary(snapshot: &Snapshot, id: NodeId) -> bool {
+    snapshot
+        .dom
+        .get(id)
+        .is_none_or(|node| !node.is_element() || snapshot.dom.flat_children(id) == node.children)
+}
+
+/// The box that holds the inline content `id` is part of: `id`'s own box, or that of the nearest
+/// element above it that has one. `None` unless that box is a plain holder (see
+/// [`holder_candidate`]), none of its ancestors is an atomic inline (the line it is in takes the
+/// atom's size from the last time the atom was sized, and a reread does not size it again), and
+/// no ancestor lets a form control size itself by its content.
+fn holder_of((old, new): (&Snapshot, &Snapshot), tree: &BoxTree, id: NodeId) -> Option<usize> {
+    let mut at = id;
+    let index = loop {
+        if !ordinary(old, at) || !ordinary(new, at) {
+            return None;
+        }
+        if let Some(&index) = tree.by_node.get(&at) {
+            break index;
+        }
+        at = new.dom.parent(at).or_else(|| old.dom.parent(at))?;
+    };
+    if !holder_candidate(tree, index) || inside_an_atom(tree, index) {
+        return None;
+    }
+    // A `<select>` is as wide as its widest option, which is a text in the page.
+    let mut up = Some(tree.boxes[index].node);
+    while let Some(node) = up {
+        let found = new.dom.get(node).or_else(|| old.dom.get(node))?;
+        if matches!(
+            found.tag(),
+            Some("select" | "option" | "optgroup" | "datalist")
+        ) {
+            return None;
+        }
+        up = found.parent;
+    }
+    Some(index)
+}
+
+/// Whether an atomic inline is the box `index` or one of its ancestors.
+fn inside_an_atom(tree: &BoxTree, index: usize) -> bool {
+    let mut at = Some(index);
+    while let Some(up) = at {
+        if tree.boxes[up].atomic {
+            return true;
+        }
+        at = tree.boxes[up].parent;
+    }
+    false
+}
+
+/// Whether the box is a block that lays its own lines out and holds nothing but them: not an
+/// anonymous box, not an atomic inline, no box inside, not a control.
+fn holder_candidate(tree: &BoxTree, index: usize) -> bool {
+    let node = &tree.boxes[index];
+    !node.anonymous
+        && !node.atomic
+        && node.children.is_empty()
+        && !node.props.draws_itself
+        && tree.taffy.get_node_context(node.taffy).is_some()
+}
+
+/// A block's content as read again.
+pub(crate) struct Reread {
+    pub index: usize,
+    pub parts: Parts,
+    pub props: BoxProps,
+}
+
+/// Reads the inline content of each block of `holders` again from `snapshot`. `None` when any of
+/// them is not what a reread can stand for: its box changed in more than its looks, or it no
+/// longer holds only inline content.
+pub(crate) fn reread(
+    snapshot: &Snapshot,
+    tree: &BoxTree,
+    measurer: &Arc<dyn TextMeasurer>,
+    fonts: &FontRegistry,
+    holders: &[usize],
+) -> Option<Vec<Reread>> {
+    let root = root_font_size(snapshot);
+    let mut builder = Builder::scratch(snapshot, measurer, fonts);
+    let mut out = Vec::with_capacity(holders.len());
+    for &index in holders {
+        let node = &tree.boxes[index];
+        let container = node.flat_parent.map(|parent| &tree.boxes[parent].props);
+        let areas = container
+            .map(|props| &props.grid_areas)
+            .filter(|areas| !areas.is_empty());
+        let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
+        let props = read_props(snapshot, &**measurer, root, node.node, (areas, flex));
+        if !node.props.same_but_looks(&props) {
+            return None;
+        }
+        let parts = builder.reread_inline(node.node, &props)?;
+        out.push(Reread {
+            index,
+            parts,
+            props,
+        });
+    }
+    Some(out)
+}
+
+/// Puts the content in place: each block gets its new lines' content and the taffy nodes above
+/// it are dirty. The styles `settle` made are taken back to what the boxes' props say first, so
+/// that the layout from here is the one from scratch would be. Answers how many boxes are laid
+/// out again: the blocks and what they are in.
+pub(crate) fn install(
+    tree: &mut BoxTree,
+    measurer: &Arc<dyn TextMeasurer>,
+    rereads: Vec<Reread>,
+) -> usize {
+    for node in &tree.boxes {
+        let settled = node.props.padding_percent != [None; 2]
+            || node.props.follow != Follow::Nothing
+            || node.follows_ghost != [false; 2];
+        if settled
+            && tree
+                .taffy
+                .style(node.taffy)
+                .is_ok_and(|style| *style != node.props.style)
+        {
+            let _ = tree.taffy.set_style(node.taffy, node.props.style.clone());
+        }
+    }
+    let mut dirty: HashSet<usize> = HashSet::new();
+    for Reread {
+        index,
+        parts,
+        props,
+    } in rereads
+    {
+        let mut ifc = Ifc::new(measurer.clone(), parts);
+        ifc.intrinsic = props.intrinsic;
+        let taffy = tree.boxes[index].taffy;
+        tree.boxes[index].props = props;
+        let _ = tree.taffy.set_node_context(taffy, Some(ifc));
+        let mut at = Some(index);
+        while let Some(up) = at {
+            if !dirty.insert(up) {
+                break;
+            }
+            at = tree.boxes[up].parent;
+        }
+    }
+    dirty.len()
 }
 
 /// Whether the node is what it was but for its classes and inline style, which reach layout and

@@ -14,7 +14,7 @@ use boa_engine::{Context, JsResult, JsValue};
 use super::element::painted;
 use super::node::{read_dom, wrap_opt};
 use super::node_of;
-use crate::layout_provider::fresh;
+use crate::layout_provider::fresh_unscrolled as fresh;
 use crate::state::shared;
 use crate::{Geometry, NodeId, Rect};
 
@@ -92,12 +92,13 @@ pub(super) fn scroll(this: &JsValue, context: &mut Context, axis: usize) -> JsRe
     if asked(context, id).is_some_and(|found| found.client.is_none()) {
         return Ok(0.into());
     }
+    // The extent is the layout's; the painted box (which a scroll moved) is for what has none.
+    if let Some(extent) = shared(context).borrow().scroll_extents.get(&id) {
+        return Ok(f64::from(extent[axis].round()).into());
+    }
     let own = painted(context, id);
     let state = shared(context);
     let state = state.borrow();
-    if let Some(extent) = state.scroll_extents.get(&id) {
-        return Ok(f64::from(extent[axis].round()).into());
-    }
     let edge = |r: &Rect| {
         if axis == 0 {
             r.x + r.width

@@ -149,6 +149,11 @@ impl Document {
         runtime.run_microtasks();
     }
 
+    /// Whether the window is out of sight (`document.hidden`): such a page runs no frames.
+    pub fn is_hidden(&self) -> bool {
+        self.state.borrow().hidden
+    }
+
     /// Whether the window is out of sight: `document.hidden` and `visibilityState`, and
     /// `visibilitychange` when that moves.
     pub fn set_visibility(&self, runtime: &mut verve::Runtime, hidden: bool) {

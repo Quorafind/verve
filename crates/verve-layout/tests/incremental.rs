@@ -34,20 +34,48 @@ const PAGE: &str = r##"
   <div id="scroller">
     ROWS
   </div>
+  <div id="plain" style="height: 60px; width: 200px; overflow: auto"><div style="height: 200px; width: 400px">plain</div></div>
+  <div id="stuck" style="height: 60px; width: 200px; overflow: auto"><div style="position: sticky; top: 0; background: #eee">head</div><div style="height: 200px">body</div></div>
   <div class="card"><span class="leaf">a</span><div class="card"><span class="leaf">b</span></div></div>
   <div class="card"><span class="leaf">c</span><span>d</span></div>
   <div class="row"><div class="card">e</div><div class="card"><span class="leaf">f</span></div></div>
+  MORE
   <div class="card" style="position: absolute; left: 20px; top: 300px">g</div>
 </div>
 "##;
 
-fn page() -> String {
+/// What the page has besides: shapes that the reread, the atoms and `settle` each have their own
+/// way with. A wrapping inline-block, a block inside a fixed-width one, percent padding, an
+/// absolute box that follows its ghost, an image with a ratio, a table, line clamps.
+const MORE: &str = r##"
+  <div style="width: 200px"><span id="ib" class="leaf" style="display: inline-block">one two three four five six seven eight nine ten eleven twelve</span> tail</div>
+  <div>a <span style="display: inline-block; width: 100px; vertical-align: top"><p class="leaf" style="margin: 0">x</p></span> b</div>
+  <div id="next">next</div>
+  <div style="width: 200px"><div style="padding: 5%; border: 1px solid #aaa"><span class="leaf">percent padding</span></div></div>
+  <div style="position: relative; width: 150px"><div><span class="leaf">wrapper</span><div style="position: absolute">ghost</div></div></div>
+  <img style="width: 80px; aspect-ratio: 2 / 1" alt="ratio">
+  <table><tr><td>one</td><td>two <span class="leaf">three</span></td></tr><tr><td class="leaf">four</td><td>five</td></tr></table>
+  <div style="display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; width: 120px"><span class="leaf">some words that wrap on and on and on over three or four lines</span></div>
+  <div style="width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap"><span class="leaf">clipped with an ellipsis at the end</span></div>
+"##;
+
+/// Floats, a float cleared and one beside a block that avoids it: with one, no block of the page
+/// is reread, so the seeded edits run over the page with and without them.
+const FLOATS: &str = r##"
+  <div id="flo"><div style="float: left; width: 50px; height: 100px; background: red"></div></div>
+  <div id="after" class="leaf" style="clear: both; height: 20px; background: blue"></div>
+  <div style="float: left; width: 100px; height: 60px; background: #ccc"></div>
+  <div><div id="bfc" class="leaf" style="overflow: hidden; background: #eee">beside the float</div></div>
+"##;
+
+fn page(floats: bool) -> String {
     let rows: String = (0..20)
         .map(|n| {
             format!(r#"<div class="row"><span class="leaf">row {n}</span><span>x</span></div>"#)
         })
         .collect();
-    PAGE.replace("ROWS", &rows)
+    let more = format!("{MORE}{}", if floats { FLOATS } else { "" });
+    PAGE.replace("ROWS", &rows).replace("MORE", &more)
 }
 
 /// A small seeded generator: xorshift64*.
@@ -66,14 +94,26 @@ impl Seeded {
     }
 }
 
+/// A selection over an element's contents, a caret in it, or none.
+fn selection_script(v: u64) -> String {
+    format!(
+        "const s = getSelection(); s.removeAllRanges(); if ({v} % 3) {{ const r = document.createRange(); r.selectNodeContents(e); if ({v} % 3 == 2) r.collapse(true); s.addRange(r); }}"
+    )
+}
+
+/// The script that picks the `n`th element of `#app` as `e`.
+fn pick_script(n: u64) -> String {
+    format!(
+        "const E = [...document.querySelectorAll('#app div, #app span, #app p, #app td')]; const e = E[{n} % E.length];"
+    )
+}
+
 /// One edit of the page, as a script: it picks the `n`th element of `#app` and changes it.
 fn edit(rng: &mut Seeded) -> String {
     let n = rng.below(1000);
     let v = rng.below(200);
-    let pick = format!(
-        "const E = [...document.querySelectorAll('#app div, #app span')]; const e = E[{n} % E.length];"
-    );
-    let body = match rng.below(19) {
+    let pick = pick_script(n);
+    let body = match rng.below(27) {
         0 => format!("e.style.backgroundColor = 'rgb({v}, {}, 90)';", 255 - v),
         1 => format!(
             "e.style.boxShadow = '{}';",
@@ -118,7 +158,11 @@ fn edit(rng: &mut Seeded) -> String {
         ),
         10 => format!("e.style.setProperty('--x', '{v}');"),
         11 => "e.classList.toggle('hot');".to_owned(),
-        12 => format!("document.getElementById('scroller').scrollTop = {};", v),
+        12 => format!(
+            "const k = document.getElementById(['scroller', 'plain', 'stuck'][{} % 3]); if (k) {{ k.scrollTop = {v}; k.scrollLeft = {}; }}",
+            n,
+            v / 2
+        ),
         13 => "e.classList.toggle('wide');".to_owned(),
         14 => format!("e.style.borderColor = 'rgb(0, {v}, 0)';"),
         // A drawing on a canvas, a change to what a `<use>` copies from a hidden sprite, and a
@@ -131,6 +175,22 @@ fn edit(rng: &mut Seeded) -> String {
         ),
         17 => "const s = document.getElementById('sprite'); if (s) s.innerHTML = s.innerHTML ? '' : '<svg><symbol id=\"ic\" viewBox=\"0 0 10 10\"><path id=\"icp\" d=\"M0 0h10v10z\" fill=\"blue\"/></symbol></svg>';"
             .to_owned(),
+        // Text and structure, as a framework writes them: a text node's data, a child inserted
+        // before another, one moved to the front of its parent, the colour or the font of
+        // something inline, a span put into a block and taken out again.
+        19 => format!(
+            "const t = [...e.childNodes].find((n) => n.nodeType === 3); if (t) t.nodeValue = 'value {v}'.repeat({} + 1);",
+            v % 4
+        ),
+        20 => format!(
+            "const s = document.createElement('span'); s.className = 'leaf'; s.textContent = 'in {v}'; e.insertBefore(s, e.firstChild);"
+        ),
+        21 => "const keep = ['app', 'scroller', 'cv', 'sprite'].map((id) => document.getElementById(id)); const p = e.parentNode; if (p && p !== document.body && !keep.some((k) => !k || e.contains(k))) p.insertBefore(e, p.firstChild);".to_owned(),
+        22 => format!("e.style.color = 'rgb({v}, 40, {})';", 255 - v),
+        23 => format!("e.style.fontSize = '{}px';", 10 + v % 10),
+        24 => "const w = [...e.children].find((c) => c.tagName === 'SPAN'); if (w) w.remove();".to_owned(),
+        25 => format!("e.appendChild(document.createTextNode(' tail {v}'));"),
+        26 => selection_script(v),
         _ => format!("e.style.borderRadius = '{}px';", v % 12),
     };
     format!("{{ {pick} {body} }}")
@@ -142,7 +202,7 @@ fn run(runtime: &mut Runtime, source: &str) {
     }
 }
 
-fn document(runtime: &mut Runtime) -> Document {
+fn document(runtime: &mut Runtime, html: &str) -> Document {
     let document = verve_dom::install(
         runtime,
         Options {
@@ -151,7 +211,7 @@ fn document(runtime: &mut Runtime) -> Document {
         },
     )
     .expect("the document installs");
-    let html = serde_json::to_string(&page()).unwrap();
+    let html = serde_json::to_string(html).unwrap();
     run(runtime, &format!("document.body.innerHTML = {html};"));
     document
 }
@@ -181,6 +241,12 @@ fn same(kept: &LayoutEngine, fresh: &LayoutEngine) -> Result<(), String> {
     }
     if (a.rasters != b.rasters) || (a.vectors != b.vectors) || (a.root != b.root) {
         return Err("rasters, vectors or root differ".to_owned());
+    }
+    if a.scrolls != b.scrolls {
+        return Err(format!(
+            "the scroll tables differ: {:?} and {:?}",
+            a.scrolls, b.scrolls
+        ));
     }
     let chunks = a.chunks();
     let mut next = 0;
@@ -220,12 +286,19 @@ struct Kept {
     runtime: Runtime,
     document: Document,
     engine: LayoutEngine,
+    /// What the last `edit` cost a layout from scratch of the same page, by `relayout_nodes`.
+    from_scratch: usize,
 }
 
 impl Kept {
     fn new() -> Self {
+        Self::of(&page(false))
+    }
+
+    /// The engine of a page of `html` (the body's content).
+    fn of(html: &str) -> Self {
         let mut runtime = Runtime::new();
-        let document = document(&mut runtime);
+        let document = document(&mut runtime, html);
         let mut engine = engine();
         let update = document.update();
         engine.update(&update.snapshot, &update.changes);
@@ -233,7 +306,21 @@ impl Kept {
             runtime,
             document,
             engine,
+            from_scratch: 0,
         }
+    }
+
+    /// Where the first element `selector` matches is, in the engine kept.
+    fn top_of(&self, selector: &str) -> f32 {
+        let dom = self.document.dom();
+        let node = dom.query(dom.document, selector).unwrap();
+        self.engine.rect(node).unwrap().y
+    }
+
+    /// The scroll container `#scroller`.
+    fn scroller(&self) -> NodeId {
+        let dom = self.document.dom();
+        dom.query(dom.document, "#scroller").unwrap()
     }
 
     /// Runs `script` and brings the engine up to date; what it did, and whether it is what a
@@ -244,8 +331,13 @@ impl Kept {
         let stats = self
             .engine
             .update_with_stats(&update.snapshot, &update.changes);
+        let selection = self.document.selection_boundaries(&mut self.runtime);
+        self.engine.set_selection(selection);
         let mut fresh = engine();
-        fresh.update(&update.snapshot, &Changes::default());
+        self.from_scratch = fresh
+            .update_with_stats(&update.snapshot, &Changes::default())
+            .relayout_nodes;
+        fresh.set_selection(selection);
         if let Err(why) = same(&self.engine, &fresh) {
             panic!(
                 "{why}
@@ -279,14 +371,64 @@ fn a_background_change_rebuilds_the_one_chunk_it_is_in() {
 }
 
 #[test]
-fn a_scroll_lays_nothing_out_and_rebuilds_only_the_chunk_of_the_scroller() {
+fn a_scroll_lays_nothing_out_and_rebuilds_no_chunk() {
     on_page(|| {
         let mut page = Kept::new();
         let stats = page.edit("document.getElementById('scroller').scrollTop = 40;");
         assert!(stats.changed);
         assert_eq!(stats.relayout_nodes, 0);
-        assert!(stats.rebuilt_chunks <= 1, "{stats:?}");
+        assert_eq!(stats.rebuilt_chunks, 0, "{stats:?}");
         assert!(stats.reused_chunks > 10, "{stats:?}");
+        // The boxes were not placed again for it, and still say where they are.
+        let after = page.edit("document.getElementById('scroller').scrollTop = 70;");
+        assert_eq!(after.rebuilt_chunks, 0, "{after:?}");
+        assert_eq!(page.engine.scroll_offset(page.scroller()), [0., 70.]);
+    });
+}
+
+/// A selection is no reason to place and paint again for a scroll: its rects are relative to
+/// their block (a caret in an editor is a selection too).
+#[test]
+fn a_scroll_with_a_selection_rebuilds_no_chunk() {
+    on_page(|| {
+        let mut page = Kept::new();
+        page.edit(
+            "{ const r = document.createRange(); r.selectNodeContents(document.querySelectorAll('#scroller .leaf')[4]); getSelection().addRange(r); }",
+        );
+        let stats = page.edit("document.getElementById('scroller').scrollTop = 40;");
+        assert!(stats.changed);
+        assert_eq!(stats.rebuilt_chunks, 0, "{stats:?}");
+        // The same with the selection inside the scroll container's own rows, and a caret.
+        page.edit(
+            "{ const r = document.createRange(); r.setStart(document.querySelectorAll('#scroller .leaf')[2].firstChild, 2); r.collapse(true); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }",
+        );
+        let stats = page.edit("document.getElementById('scroller').scrollTop = 70;");
+        assert_eq!(stats.rebuilt_chunks, 0, "{stats:?}");
+    });
+}
+
+#[test]
+fn a_scroll_that_moves_a_sticky_box_is_painted_again() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats = page.edit("document.getElementById('stuck').scrollTop = 30;");
+        assert!(stats.changed);
+        assert!(stats.rebuilt_chunks > 0, "{stats:?}");
+        // A box that scrolls without being a frame has its offset in its items too.
+        let stats = page.edit(
+            "const c = document.getElementById('plain'); c.style.overflow = 'hidden'; c.scrollTop = 20;",
+        );
+        assert!(stats.changed);
+    });
+}
+
+#[test]
+fn a_scroll_asked_for_again_changes_nothing() {
+    on_page(|| {
+        let mut page = Kept::new();
+        page.edit("document.getElementById('plain').scrollLeft = 20;");
+        let stats = page.edit("document.getElementById('plain').scrollLeft = 20;");
+        assert!(!stats.changed);
     });
 }
 
@@ -302,12 +444,135 @@ fn a_change_of_text_keeps_the_chunks_of_the_other_rows() {
 }
 
 #[test]
+fn a_change_of_text_rereads_only_the_block_it_is_in() {
+    on_page(|| {
+        let mut page = Kept::new();
+        // The data of a text node, in a block of a scroll container.
+        let stats = page.edit(
+            "document.querySelectorAll('#scroller .leaf')[5].firstChild.nodeValue = 'changed';",
+        );
+        assert!(stats.changed);
+        assert!(
+            (1..12).contains(&stats.relayout_nodes),
+            "the block and what it is in: {stats:?}"
+        );
+        assert!(stats.reused_chunks > stats.rebuilt_chunks, "{stats:?}");
+        // The one new text is shaped and nothing else is.
+        assert!((1..=2).contains(&stats.shaped_runs), "{stats:?}");
+        // The same, written as textContent, which makes a new text node.
+        let stats = page.edit(
+            "document.querySelectorAll('#scroller .leaf')[7].textContent = 'a longer text than before';",
+        );
+        assert!((1..12).contains(&stats.relayout_nodes), "{stats:?}");
+    });
+}
+
+#[test]
+fn the_colour_of_inline_text_rereads_the_block_that_holds_it() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats = page.edit("document.querySelectorAll('#app > .card')[1].querySelector('.leaf').style.color = 'red';");
+        assert!(stats.changed);
+        assert!(
+            (1..12).contains(&stats.relayout_nodes),
+            "the block and what it is in: {stats:?}"
+        );
+    });
+}
+
+#[test]
+fn an_inline_element_put_in_and_taken_out_of_a_block_is_what_a_layout_from_nothing_gives() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats = page.edit(
+            "const s = document.createElement('span'); s.id = 'extra'; s.textContent = 'more'; document.querySelectorAll('#app > .card')[1].append(s);",
+        );
+        assert!((1..12).contains(&stats.relayout_nodes), "{stats:?}");
+        let stats = page.edit("document.getElementById('extra').remove();");
+        assert!((1..12).contains(&stats.relayout_nodes), "{stats:?}");
+        // A block put in the same place is another layout: a box that did not exist.
+        let stats = page.edit(
+            "const d = document.createElement('div'); d.textContent = 'block'; document.querySelectorAll('#app > .card')[1].append(d);",
+        );
+        assert!(stats.relayout_nodes > 12, "{stats:?}");
+    });
+}
+
+/// The page the review's cases are made on: no margin, a font that is the same everywhere.
+fn small(body: &str) -> Kept {
+    Kept::of(&format!(
+        "<style>body {{ margin: 0; font: 14px sans-serif }}</style>{body}"
+    ))
+}
+
+/// A wrapping inline-block, and an edit somewhere else: the atom is sized again to the room its
+/// block has, not kept at the width it was last measured at.
+#[test]
+fn an_edit_elsewhere_keeps_a_wrapping_inline_block_at_the_width_of_its_room() {
+    on_page(|| {
+        let mut page = small(
+            r#"<div style="width: 200px"><span id="ib" style="display: inline-block">one two three four five six seven eight nine ten eleven twelve</span></div><p id="p">x</p>"#,
+        );
+        page.edit("document.getElementById('p').firstChild.data = 'y';");
+        page.edit("document.getElementById('p').firstChild.data = 'a longer text than before';");
+    });
+}
+
+/// A block in an inline-block that is edited: the line the atom is in has to take the new size.
+#[test]
+fn a_block_inside_an_inline_block_that_grows_moves_what_follows_the_line() {
+    on_page(|| {
+        let mut page = small(
+            r#"<div>a <span style="display: inline-block; width: 100px; vertical-align: top"><p id="p" style="margin: 0">x</p></span> b</div><div id="next">next</div>"#,
+        );
+        let before = page.top_of("#next");
+        page.edit(
+            "document.getElementById('p').firstChild.data = 'several words that wrap inside a hundred pixels';",
+        );
+        // The line the atom is in took its new height (a reread of the block alone would leave
+        // what follows the line where it was), and `edit` proved all of it equal to a fresh layout.
+        assert!(page.top_of("#next") > before + 20., "{before}");
+    });
+}
+
+/// A float in a block that no edit touches is still there, and clears what clears it, when a block
+/// above it grows.
+#[test]
+fn a_float_in_an_untouched_block_still_clears_after_an_edit_above_it() {
+    on_page(|| {
+        let mut page = small(
+            r#"<p id="p">one line</p><div><div style="float: left; width: 50px; height: 100px; background: red"></div></div><div id="after" style="clear: both; height: 20px; background: blue"></div>"#,
+        );
+        let stats =
+            page.edit("document.getElementById('p').firstChild.data = 'word '.repeat(300);");
+        // A page with a float is laid out whole after an edit: as many boxes as a layout from
+        // scratch has, not the paragraph and its ancestors.
+        assert_eq!(stats.relayout_nodes, page.from_scratch, "{stats:?}");
+    });
+}
+
+/// A block that avoids a float keeps no slot beside it that it had when the float was elsewhere.
+#[test]
+fn a_block_beside_a_float_takes_its_place_again_when_the_float_moves_down() {
+    on_page(|| {
+        let mut page = small(
+            r#"<div style="float: left; width: 100px; height: 300px; background: red"></div><p id="p">one line</p><div><div id="bfc" style="overflow: hidden; background: #eee">beside the float</div></div>"#,
+        );
+        page.edit("document.getElementById('p').firstChild.data = 'word '.repeat(600);");
+        page.edit("document.getElementById('p').firstChild.data = 'one line';");
+    });
+}
+
+#[test]
 fn a_change_of_width_lays_out_again() {
     on_page(|| {
         let mut page = Kept::new();
         let stats = page.edit("document.querySelector('.card').style.width = '90px';");
         assert!(stats.changed);
         assert!(stats.relayout_nodes > 0);
+        // Everything is laid out again, and every run of text it holds was shaped before.
+        assert_eq!(stats.shaped_runs, 0, "{stats:?}");
+        assert!(stats.cache_hits > 0, "{stats:?}");
     });
 }
 
@@ -338,9 +603,9 @@ fn after_random_edits_the_kept_engine_is_the_fresh_one() {
     on_page(|| {
         let mut repainted = 0;
         let mut skipped = 0;
-        for seed in 1..=8_u64 {
+        for (seed, floats) in (1..=8_u64).flat_map(|seed| [(seed, false), (seed, true)]) {
             let mut runtime = Runtime::new();
-            let document = document(&mut runtime);
+            let document = document(&mut runtime, &page(floats));
             let mut kept = engine();
             let update = document.update();
             kept.update(&update.snapshot, &update.changes);
@@ -350,6 +615,9 @@ fn after_random_edits_the_kept_engine_is_the_fresh_one() {
                 run(&mut runtime, &script);
                 let update = document.update();
                 let stats: UpdateStats = kept.update_with_stats(&update.snapshot, &update.changes);
+                // As the page does after each update: the engine is told what is selected.
+                let selection = document.selection_boundaries(&mut runtime);
+                kept.set_selection(selection);
                 if stats.relayout_nodes == 0 && stats.changed {
                     repainted += 1;
                 }
@@ -358,8 +626,9 @@ fn after_random_edits_the_kept_engine_is_the_fresh_one() {
                 }
                 let mut fresh = engine();
                 fresh.update(&update.snapshot, &Changes::default());
+                fresh.set_selection(selection);
                 if let Err(why) = same(&kept, &fresh) {
-                    panic!("seed {seed}, step {step}: {why}\nscript: {script}");
+                    panic!("seed {seed}, floats {floats}, step {step}: {why}\nscript: {script}");
                 }
             }
         }

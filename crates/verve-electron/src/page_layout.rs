@@ -160,16 +160,20 @@ impl PageLayout {
         self.settle_scroll(runtime, document, moved);
     }
 
-    /// Tells the document the boxes that a scroll moved.
+    /// Tells the document that a scroll moved boxes. The boxes' places are not collected here (that
+    /// places every box of the page): the document's layout is stale, and the next read of
+    /// geometry, or the observers that watch the boxes, ask the engine for them.
     fn settle_scroll(
         &self,
         runtime: &mut Runtime,
         document: &Document,
         moved: Vec<(NodeId, [f32; 2])>,
     ) {
-        let rects = self.engine.borrow().rects().collect::<Vec<_>>();
-        document.set_layout(runtime, rects);
+        // The offsets are the document's first: a read that asks the engine again (an observer's
+        // callback) must not put the boxes back where they were.
+        document.invalidate_layout();
         document.set_scroll_offsets(runtime, moved);
+        document.deliver_layout(runtime);
     }
 
     /// An `<input>` that loses the focus is scrolled back to its start and gets its scroll back
@@ -235,4 +239,87 @@ pub(crate) fn split_scrolls(requests: Vec<Request>) -> (Vec<ScrollRequest>, Vec<
         }
     }
     (scrolls, rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verve_dom::Options;
+    use verve_layout::HeadlessMeasurer;
+
+    fn on_page(f: impl FnOnce() + Send + 'static) {
+        const STACK: usize = 64 << 20;
+        std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || {
+                verve::set_thread_stack(STACK);
+                f()
+            })
+            .expect("a thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    /// The page as Electron's renderer holds it: a scroll container of rows, its document, and
+    /// the layout that is the document's provider.
+    fn page() -> (Runtime, Document, PageLayout) {
+        let mut runtime = Runtime::new();
+        let document = verve_dom::install(
+            &mut runtime,
+            Options {
+                viewport: (800., 600.),
+                ..Options::default()
+            },
+        )
+        .expect("the document installs");
+        let rows: String = (0..40)
+            .map(|n| format!("<div style='height: 30px'>row {n}</div>"))
+            .collect();
+        let html =
+            format!("<div id=s style='height: 120px; width: 300px; overflow: auto'>{rows}</div>");
+        let script =
+            format!("document.body.style.margin = '0'; document.body.innerHTML = {html:?};");
+        runtime.eval(&script).expect("the page is made");
+        let layout = PageLayout::install(&document, Arc::new(HeadlessMeasurer));
+        document.ensure_layout();
+        (runtime, document, layout)
+    }
+
+    /// A wheel over a scroll container is a number changed: the boxes are not placed for it, not
+    /// by what the renderer does after it either (the `ensure_layout` that begins every
+    /// `publish`), and not for a script that reads `scrollTop`; they are placed (and right) when a
+    /// script asks where one is.
+    #[test]
+    fn a_wheel_places_nothing_until_a_script_asks_where_a_box_is() {
+        on_page(|| {
+            let (mut runtime, document, mut layout) = page();
+            layout.list();
+            layout.wheel(&mut runtime, &document, [10., 10.], [0., 60.]);
+            // What `RendererGuest::publish` does first, and then the display list.
+            document.ensure_layout();
+            layout.list();
+            assert!(!layout.engine.borrow().is_placed());
+            runtime
+                .eval("if (document.getElementById('s').scrollTop !== 60) throw new Error('scrollTop');")
+                .expect("the container is at 60");
+            assert!(
+                !layout.engine.borrow().is_placed(),
+                "a scrollTop read places nothing"
+            );
+            // A second wheel in the same turn runs no provider either.
+            layout.wheel(&mut runtime, &document, [10., 10.], [0., -30.]);
+            document.ensure_layout();
+            assert!(!layout.engine.borrow().is_placed());
+            layout.wheel(&mut runtime, &document, [10., 10.], [0., 30.]);
+            document.ensure_layout();
+            // Any read of a rect goes to the provider, which places the boxes.
+            runtime
+                .eval("{ const t = document.getElementById('s').children[3].getBoundingClientRect().top; if (t !== 30) throw new Error('top ' + t); }")
+                .expect("the fourth row is at 30 after 60 of scroll");
+            assert!(layout.engine.borrow().is_placed());
+            runtime
+                .eval("if (document.getElementById('s').scrollTop !== 60) throw new Error('scrollTop');")
+                .expect("the container is at 60");
+        });
+    }
 }
