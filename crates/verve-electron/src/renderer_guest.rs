@@ -257,7 +257,7 @@ impl RendererGuest {
                     update,
                 );
                 if let Err(error) = sent {
-                    eprintln!("electron: a media answer was refused: {error}");
+                    crate::log::stderr!("electron: a media answer was refused: {error}");
                 }
             }
         }
@@ -496,7 +496,7 @@ impl RendererGuest {
 /// process hears of them as [`FromRenderer::Console`] events.
 fn set_up_process(runtime: &mut Runtime, outbox: &Outbox) {
     if let Err(error) = runtime.set_process_info(preload::renderer_info()) {
-        eprintln!("electron: process could not be set up: {error}");
+        crate::log::stderr!("electron: process could not be set up: {error}");
     }
     let sink = Rc::clone(outbox);
     runtime.set_console_sink(Some(Box::new(move |level: Level, text, at| {

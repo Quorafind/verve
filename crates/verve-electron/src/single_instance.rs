@@ -78,7 +78,9 @@ impl SingleInstance {
 
     /// An instance that holds the lock and listens to nobody.
     fn unguarded(why: &str, held: imp::Held) -> Self {
-        eprintln!("electron: the single instance lock is held but cannot be listened on ({why})");
+        crate::log::stderr!(
+            "electron: the single instance lock is held but cannot be listened on ({why})"
+        );
         Self {
             stop: Arc::new(AtomicBool::new(true)),
             done: Arc::new(AtomicBool::new(true)),
@@ -350,7 +352,7 @@ mod imp {
             (handle, GetLastError() == ERROR_ALREADY_EXISTS)
         };
         if handle.is_null() {
-            eprintln!("electron: the single instance lock could not be taken (no mutex)");
+            crate::log::stderr!("electron: the single instance lock could not be taken (no mutex)");
             return None;
         }
         let held = Held(handle);
@@ -432,7 +434,9 @@ mod imp {
                 if trusted(&file) {
                     super::send(file, message);
                 } else {
-                    eprintln!("electron: the single instance pipe is not served by this user");
+                    crate::log::stderr!(
+                        "electron: the single instance pipe is not served by this user"
+                    );
                 }
                 return;
             }
@@ -732,7 +736,7 @@ mod imp {
     /// Electron answers `false` when the lock cannot be taken (its `LOCK_ERROR`); so does this,
     /// since an app that runs twice on a profile it cannot lock does harm.
     fn refused(why: &str) -> Option<SingleInstance> {
-        eprintln!("electron: the single instance lock could not be taken ({why})");
+        crate::log::stderr!("electron: the single instance lock could not be taken ({why})");
         None
     }
 
@@ -745,7 +749,9 @@ mod imp {
         while Instant::now() < deadline {
             if let Ok(socket) = std::fs::read_link(link) {
                 if !socket.parent().is_some_and(|dir| is_private(dir, owner)) {
-                    eprintln!("electron: the single instance socket is not in a private folder");
+                    crate::log::stderr!(
+                        "electron: the single instance socket is not in a private folder"
+                    );
                     return;
                 }
                 if let Ok(stream) = UnixStream::connect(&socket) {

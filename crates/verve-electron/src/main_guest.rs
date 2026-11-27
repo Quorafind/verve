@@ -54,7 +54,7 @@ impl MainGuest {
         runtime.set_vfs(hub.overlay());
         let api = api::install_state(&mut runtime, Arc::clone(&hub));
         if let Err(error) = api::process::install(runtime.context()) {
-            eprintln!("electron: process could not be set up: {error}");
+            crate::log::stderr!("electron: process could not be set up: {error}");
         }
         Self {
             runtime,
@@ -82,7 +82,7 @@ impl MainGuest {
             Program::Script(entry) => self.run_script(&entry),
             Program::DefaultApp(url) => {
                 if let Err(error) = self.run_default_app(url) {
-                    eprintln!("electron: {error}");
+                    crate::log::stderr!("electron: {error}");
                 }
             }
         }
@@ -103,7 +103,7 @@ impl MainGuest {
             }
         };
         if let Err(error) = self.runtime.run_module(entry, &source) {
-            eprintln!("App threw an error during load");
+            crate::log::stderr!("App threw an error during load");
             let context = self.runtime.context();
             let missing = error_code(context, &error).as_deref() == Some("MODULE_NOT_FOUND");
             verve::report(context, &error);
@@ -115,7 +115,7 @@ impl MainGuest {
 
     /// The app cannot start at all: said on standard error and in the error box, and it ends with 1.
     fn cannot_start(&mut self, message: &str) {
-        eprintln!(
+        crate::log::stderr!(
             "App threw an error during load
 {message}"
         );
@@ -437,7 +437,7 @@ fn page_family(context: &mut boa_engine::Context, contents: ContentsId, event: F
             );
         }
         FromRenderer::Gone { reason } => {
-            eprintln!("electron: the page of webContents {contents} is gone: {reason:?}");
+            crate::log::stderr!("electron: the page of webContents {contents} is gone: {reason:?}");
             protocol_serve::cancel_all(context, contents);
             page_events::render_process_gone(context, contents, &reason);
         }
@@ -506,7 +506,7 @@ fn set_up_process(runtime: &mut Runtime, hub: &Arc<Hub>) {
         ..default
     };
     if let Err(error) = runtime.set_process_info(info) {
-        eprintln!("electron: process could not be set up: {error}");
+        crate::log::stderr!("electron: process could not be set up: {error}");
     }
     let log = Arc::downgrade(hub);
     runtime.set_console_sink(Some(Box::new(move |level, text, _| {
@@ -514,8 +514,8 @@ fn set_up_process(runtime: &mut Runtime, hub: &Arc<Hub>) {
             hub.log_console(None, text);
         }
         match level {
-            Level::Warn | Level::Error => eprintln!("{text}"),
-            _ => println!("{text}"),
+            Level::Warn | Level::Error => crate::log::stderr!("{text}"),
+            _ => crate::log::stdout!("{text}"),
         }
     })));
 }
