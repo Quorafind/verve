@@ -80,6 +80,9 @@ impl RendererGuest {
         let dark = hub.dark();
         let mut runtime = Runtime::new();
         runtime.set_permissions(preload::permissions_for(&prefs));
+        // A page's workers are new realms: they have Node only where `webPreferences` say so,
+        // and not because the page's own realm keeps it for a preload.
+        runtime.set_workers_node(preload::workers_have_node(&prefs));
         runtime.set_vfs(hub.overlay());
         // A page without Node resolves its modules as a browser does.
         runtime.set_web_modules(!preload::page_has_node(&prefs));
@@ -416,7 +419,7 @@ impl RendererGuest {
     /// the working directory, and is replaced once the page's address is known.
     fn require_from(&mut self, url: &str) {
         let prefs = &self.prefs;
-        if !preload::page_has_node(prefs) || prefs.sandbox {
+        if !preload::page_has_node(prefs) {
             return;
         }
         let folder = preload::page_folder(url);

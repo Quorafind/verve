@@ -163,7 +163,7 @@ impl Document {
   `process.cwd()`）、`module`、`exports`、`__filename`、`__dirname`（file:// 页面时为 HTML 文件路径/目录）、
   `process`（`type: 'renderer'`）、`Buffer`、`global`（=== `window`）、`setImmediate`、`clearImmediate`。
 - `nodeIntegration: true` 但 `contextIsolation: true`：Node 只在 preload 的隔离 world（Electron 行为），页面没有。
-- `nodeIntegrationInWorker`、`nodeIntegrationInSubFrames`：v1 不支持，忽略并登记。
+- `nodeIntegrationInSubFrames`：v1 不支持，忽略并登记。`nodeIntegrationInWorker`（P26）：只有 `nodeIntegration: true`、`nodeIntegrationInWorker: true` 且没有 `sandbox` 的页面，它的 worker 里才有 Node（`require`、`process`、`Buffer`）；其余一律没有（含 `contextIsolation: true` 的页面：Electron 里隔离与否不影响 worker）。页面自己是否有 Node 一律先扣掉 `sandbox`：`sandbox: true` 时 `nodeIntegration` 无效。
 
 ### process（渲染器）
 

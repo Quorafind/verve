@@ -57,6 +57,13 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
     let mut runtime = Runtime::new();
     runtime.set_permissions(grant.permissions.clone());
     runtime.set_worker_permissions(grant.permissions);
+    // What a worker's own workers are, and the page's limits on modules: stated, never left to
+    // the realm's defaults, which are those of `verve run`.
+    runtime.set_workers_node(grant.node);
+    runtime.set_local_modules(!grant.local_refused);
+    if !grant.node {
+        runtime.set_web_modules(true);
+    }
     for pem in &grant.trusted {
         let _ = runtime.add_trusted_certificates(pem);
     }
@@ -118,7 +125,27 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
         let function = function(context, name, length, f);
         context.register_global_property(JsString::from(name), function, Attribute::all())?;
     }
+    if grant.node {
+        let require = runtime.global_require();
+        runtime.context().register_global_property(
+            js_string!("require"),
+            require,
+            Attribute::all(),
+        )?;
+    } else {
+        take_node_globals(runtime.context())?;
+    }
     Ok(runtime)
+}
+
+/// Takes [`crate::NODE_GLOBALS`] off a worker without Node: a realm made by [`Runtime::new`]
+/// has them, and a worker that has them has `process` to reach the rest with.
+fn take_node_globals(context: &mut Context) -> JsResult<()> {
+    let global = context.global_object();
+    for name in crate::NODE_GLOBALS {
+        global.delete_property_or_throw(JsString::from(name), context)?;
+    }
+    Ok(())
 }
 
 fn add_listener(target: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -288,6 +315,11 @@ struct Grant {
     code_cache_protection: crate::code_cache::Protection,
     trusted: Vec<Vec<u8>>,
     proxy: Option<crate::ProxyEnv>,
+    /// Whether the worker has Node: see [`crate::Runtime::set_workers_node`]. A worker without
+    /// it is granted no file and no `file:` module, and resolves modules as the web does.
+    node: bool,
+    /// Whether `file:` modules are refused in the worker.
+    local_refused: bool,
 }
 
 /// What a worker starts with: its name, its script and where it came from, and its grant.
@@ -334,6 +366,12 @@ fn worker_thread(
         runtime
             .load_esm(std::path::Path::new(&url), &script)
             .map(|promise| {
+                // A module whose graph does not load (a static import of what a worker may not
+                // have, say) is a worker that never ran: its page's `Worker` hears `error`.
+                let unloaded = matches!(
+                    promise.state(),
+                    boa_engine::builtins::promise::PromiseState::Rejected(_)
+                );
                 let rejected =
                     crate::native::function(runtime.context(), "", 1, |_, args, context| {
                         crate::report(context, &JsError::from_opaque(arg(args, 0)));
@@ -344,16 +382,17 @@ fn worker_thread(
                     boa_engine::object::builtins::JsFunction::from_object(rejected),
                     runtime.context(),
                 );
-                JsValue::undefined()
+                unloaded
             })
     } else {
         runtime
             .context()
             .eval(boa_engine::Source::from_bytes(&script).with_path(std::path::Path::new(&url)))
+            .map(|_| false)
             .map_err(|error| crate::describe(runtime.context(), &error))
     };
     runtime.run_microtasks();
-    if let Err(error) = evaluated {
+    if let Err(error) = &evaluated {
         let _ = out.send(FromWorker::Console(
             Level::Error,
             format!("Uncaught (in worker) {error}"),
@@ -361,6 +400,12 @@ fn worker_thread(
     }
     if !flush(&mut runtime, &out, &progress) {
         return;
+    }
+    // A module that did not load (a graph that failed to resolve or to link, a static import of
+    // what the worker may not have) or threw as it ran is heard by its page as an `error`
+    // event, as Chromium's `Worker` does. The worker stays, as one whose script threw does.
+    if module && !matches!(evaluated, Ok(false)) {
+        let _ = out.send(FromWorker::Failed("the module did not run".to_owned()));
     }
     drop(startup);
     loop {
@@ -490,7 +535,12 @@ fn local_script(parsed: &url::Url, key: &str, context: &mut Context) -> JsResult
                 "'{parsed}' is no path of this machine"
             )));
         };
-        crate::permission::read(context, &path)?;
+        // A `file:` page without Node starts its workers as it loads its own scripts, and the
+        // origin rule has decided; any other realm (a worker's own workers included) is held
+        // to its grants.
+        if !shared(context).esm.loads_local_unchecked() {
+            crate::permission::read(context, &path)?;
+        }
         crate::fs::sys::read_to_string(&crate::vfs::View::of(context), &path).ok()
     } else {
         script_of(key, context)
@@ -633,8 +683,14 @@ fn resolve_script(
         return Ok((local_script(&parsed, key, context)?, Some(parsed)));
     }
     let (Some(host), Some(document)) = (host, document) else {
-        // No host to fetch from: only what is in hand, and a file only past the permission.
+        // No host to fetch from: only what is in hand, and a file only past the permission, and
+        // never where the realm refuses local files (a worker of a page that is not a local one).
         if scheme == "file" {
+            if shared(context).esm.refuses_local() {
+                // Chromium's `SecurityError` for a script of another origin, which a worker of a
+                // page that is not a local one cannot be said to have (Electron 39.8.10).
+                return Err(cross_origin(parsed.as_str(), "null", context));
+            }
             return Ok((local_script(&parsed, key, context)?, Some(parsed)));
         }
         return Err(not_a_script(url));
@@ -676,14 +732,26 @@ fn grant_of(context: &Context) -> Grant {
     let state = shared(context);
     let network = state.network.borrow();
     // The network is what the embedder granted workers; the disk and workers are the page's
-    // own, so a worker is no way around them.
+    // own, so a worker is no way around them — and a worker without Node has no disk at all,
+    // whatever the page's realm keeps for its preload.
+    let node = state.workers_node.get();
+    let disk = |access: &crate::FsAccess| {
+        if node {
+            access.clone()
+        } else {
+            crate::FsAccess::Only(Vec::new())
+        }
+    };
     Grant {
         permissions: crate::Permissions {
-            fs_read: network.permissions.fs_read.clone(),
-            fs_write: network.permissions.fs_write.clone(),
+            fs_read: disk(&network.permissions.fs_read),
+            fs_write: disk(&network.permissions.fs_write),
             worker: network.permissions.worker,
             ..network.worker_permissions.clone()
         },
+        node,
+        // A worker is as local as its page, and a page that never said is not.
+        local_refused: state.esm.refuses_local() || (!node && !state.esm.local_stated()),
         code_cache_protection: state.code_cache_protection.borrow().clone(),
         trusted: network.trusted.clone(),
         proxy: network.proxy.as_ref().map(|(env, _)| env.clone()),
