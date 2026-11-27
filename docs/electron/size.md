@@ -578,3 +578,14 @@ Benchmarks (release, p50; isolated runs): scroll in the layout engine 0.39 ms (b
 `publish` 2.7 ms (a `scrollTop` reader the same, a `getBoundingClientRect` reader 5.1 ms), a text edit 19 ms (from 271 ms; under one frame
 is the next round), idle 0 ms of CPU in 10 s. Frames match Electron 39.8.10 on a real window: 60 Hz shown (focused or not); hidden, no
 frames and script timers at 1 s; `show: false`, 60 Hz until the first paint and then 1 Hz; `backgroundThrottling: false`, 60 Hz.
+
+## P33: incremental rendering (phase 3)
+
+`electron/p33-phase3` merged on `docs/electron-plan` (d65f1d654) on its base 95f7d4ed2 (38,739,456 bytes): the release `electron.exe` is
+38,761,984 bytes, +22,528 bytes, so P33 has used 153,088 bytes over its three phases, inside its 150 KiB (153,600), with no new crate.
+Benchmarks (release, p50): a scroll in the layout engine 0.001 ms (each step asserted to move, the last compared with a fresh layout), a wheel
+through the renderer 0.13 ms (a `scrollTop` reader 0.13, an editor's caret 0.15, a `getBoundingClientRect` reader 1.47), a text edit 16.9 ms
+(p95 20.1), a text edit on a page of 500 lines with three atomic inlines each 353 ms (the next round), idle 0 ms of CPU in 10 s.
+On a real window (posted `WM_MOUSEWHEEL`), ten notches over the 2000-row list end at the `scrollTop` Electron 39.8.10 ends at; Verve moves
+each notch at once where Chromium eases it in over ~100 ms, and a `:hover` rule that changes under the pointer while the list scrolls costs
+~300 ms a notch (a restyle and layout of the whole page): both are the next round's.
