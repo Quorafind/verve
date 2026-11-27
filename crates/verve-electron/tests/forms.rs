@@ -527,10 +527,9 @@ fn typing_past_the_edge_scrolls_the_field_to_the_caret_and_home_scrolls_back() {
     page.until("document.getElementById('f').scrollLeft > 0", "true");
     // The caret is at the right edge, with the paddings after it: 89 characters in, less the
     // field's client width. (`scrollWidth` is rounded and `scrollLeft` is not, so they are not
-    // compared.) The client width is the border box less its 2px borders, taken by hand:
-    // verve-dom's `clientWidth` is still the border box for every element, a bug of its own.
+    // compared; `clientWidth` is whole too, which the 1px of slack takes.)
     page.until(
-        "(e => Math.abs(e.scrollLeft - (89 * document.getElementById('w').getBoundingClientRect().width / 3 + 4 - (e.getBoundingClientRect().width - 4))) < 1)(document.getElementById('f'))",
+        "(e => Math.abs(e.scrollLeft - (89 * document.getElementById('w').getBoundingClientRect().width / 3 + 4 - e.clientWidth)) < 1)(document.getElementById('f'))",
         "true",
     );
     page.key("Home", Modifiers::default());

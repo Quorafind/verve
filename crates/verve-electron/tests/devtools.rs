@@ -281,11 +281,11 @@ fn open_dev_tools_dumps_the_element_tree_and_sends_the_console_to_the_terminal()
         "{written}"
     );
     // The tree: indent, tag, #id, .classes, the box, the display. The boxes are what verve-layout
-    // gives the page with the headless measurer, in a window of 800 x 600 (the viewport is the
-    // window's size here):
-    // - `html` is a block at the corner, as wide as the viewport (800) and as tall as its content,
+    // gives the page with the headless measurer, in a framed window of 800 x 600 (its page is 784
+    // wide, the frame's 8px on each side taken off, as Electron 39.8.10 shows it):
+    // - `html` is a block at the corner, as wide as the viewport (784) and as tall as its content,
     //   which is the body's 16px line plus the body's UA margin of 8px above and below (32);
-    // - `body` is inset by that 8px margin on every side: 8,8, and 800 - 16 = 784 wide, and 16 tall,
+    // - `body` is inset by that 8px margin on every side: 8,8, and 784 - 16 = 768 wide, and 16 tall,
     //   the paragraph's own `height: 16px`, so the numbers do not depend on how text is laid out;
     // - `div#main` and `p` fill the body's content box, the paragraph's UA margin of 1em being
     //   taken away by its inline `margin:0`, so no margin collapses through the body and div;
@@ -294,11 +294,11 @@ fn open_dev_tools_dumps_the_element_tree_and_sends_the_console_to_the_terminal()
     assert_eq!(
         elements,
         [
-            "html 0,0,800,32 block",
+            "html 0,0,784,32 block",
             "  head - none",
-            "  body 8,8,784,16 block",
-            "    div#main.wide.dark 8,8,784,16 block",
-            "      p 8,8,784,16 block",
+            "  body 8,8,768,16 block",
+            "    div#main.wide.dark 8,8,768,16 block",
+            "      p 8,8,768,16 block",
             "    script - none",
         ],
         "{written}"
@@ -309,7 +309,7 @@ fn open_dev_tools_dumps_the_element_tree_and_sends_the_console_to_the_terminal()
         .iter()
         .filter(|l| l.starts_with("html "))
         .collect();
-    assert_eq!(at_point, [&"html 0,0,800,32 block"], "{written}");
+    assert_eq!(at_point, [&"html 0,0,784,32 block"], "{written}");
     // The console of the page is on the terminal from the open, not before it.
     assert!(written.contains("] late\n"), "{written}");
     assert!(!written.contains("] before\n"), "{written}");

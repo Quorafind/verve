@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use common::{Page, on_page};
-use verve_dom::{Layout, Options, Rect};
+use verve_dom::{Geometry, Layout, OffsetBox, Options, Rect};
 
 /// A provider that gives the first `div` a box as wide as ten pixels for each child of the body,
 /// and counts how often it is asked.
@@ -294,5 +294,44 @@ fn get_bbox_is_the_box_the_provider_measured_in_the_drawings_own_units() {
             "(() => { const b = r.getBBox(), c = r.getBoundingClientRect(); return [b.x, b.y, b.width, b.height, c.x, c.y, c.width, c.height].join(' '); })()",
         );
         assert_eq!(said, "10 5 30 20 30 30 60 40");
+    });
+}
+
+#[test]
+fn client_and_offset_are_asked_of_the_geometry_provider_and_rounded_half_up() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            "document.body.innerHTML = '<div id=\"a\"><div id=\"b\"></div></div><span id=\"i\"></span><p id=\"gone\"></p>'",
+        );
+        let body = page.find("body");
+        let (a, b, inline) = (page.find("#a"), page.find("#b"), page.find("#i"));
+        let rect = Rect::new;
+        let place = |parent, rect| Some(OffsetBox { parent, rect });
+        page.document
+            .set_geometry_provider(Some(Box::new(move |node| match node {
+                n if n == a => Geometry {
+                    client: Some(rect(2., 1.5, 36.5, 10.4)),
+                    offset: place(Some(body), rect(14.5, 10.4, 50.5, 20.4)),
+                },
+                n if n == b => Geometry {
+                    client: Some(rect(0., 0., 10., 10.)),
+                    offset: place(Some(a), rect(-10.5, -0.6, 10., 10.)),
+                },
+                n if n == inline => Geometry {
+                    client: None,
+                    offset: place(Some(a), rect(3., 4., 7., 1.)),
+                },
+                _ => Geometry::default(),
+            })));
+        let said = page.eval(
+            "(() => { const e = (id) => document.getElementById(id); const read = (x) => [x.clientTop, x.clientLeft, x.clientWidth, x.clientHeight, x.offsetTop, x.offsetLeft, x.offsetWidth, x.offsetHeight, String(x.offsetParent && (x.offsetParent.id || x.offsetParent.tagName))].join(' '); return [read(e('a')), read(e('b')), read(e('gone')), e('i').offsetParent.id].join('; '); })()",
+        );
+        // A half rounds up (`-10.5` reads -10, `36.5` reads 37); an element the provider has no
+        // box for reads 0 and has no parent.
+        assert_eq!(
+            said,
+            "2 2 37 10 10 15 51 20 BODY; 0 0 10 10 -1 -10 10 10 a; 0 0 0 0 0 0 0 0 null; a"
+        );
     });
 }

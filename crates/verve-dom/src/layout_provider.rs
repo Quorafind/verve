@@ -38,6 +38,40 @@ pub struct Layout {
     pub svg_boxes: Vec<(NodeId, Rect)>,
 }
 
+/// What `client*` and the `offset*` properties read for one element, in layout coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Geometry {
+    /// Its padding box (less the scrollbars, none in Verve: they overlay) relative to its border
+    /// box's top left: `x` and `y` are `clientLeft` and `clientTop`. Unrounded. `None` for an
+    /// element with no layout box or an inline one: `client*` and `scroll*` read 0.
+    pub client: Option<Rect>,
+    /// Where it is for `offsetTop`, `offsetLeft`, `offsetWidth`, `offsetHeight` and
+    /// `offsetParent`. `None` for an element with no box and nothing on a line.
+    pub offset: Option<OffsetBox>,
+}
+
+/// An element's place for `offset*`: its `offsetParent` and its border box relative to that
+/// parent's padding edge, in layout coordinates, which have neither `transform`s nor the
+/// scrolling of any box between the two (a sticky box's push is in them). Unrounded.
+///
+/// Without a parent the box is relative to the document's origin, or to the viewport when it is
+/// fixed. With the `<body>` as the parent it is relative to the root element's border box, or to
+/// the `<body>`'s when that is positioned. Of an inline element, `x` and `y` are those of its first
+/// line fragment and the size is that of all its fragments' bounding box. Of the `<body>`, `x` and
+/// `y` are 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OffsetBox {
+    /// The `offsetParent`; `None` reads `null`.
+    pub parent: Option<NodeId>,
+    /// The border box, relative to the parent's padding edge.
+    pub rect: Rect,
+}
+
+/// Answers the geometry of one element, from the layout as it is now.
+pub type GeometryProvider = Box<dyn Fn(NodeId) -> Geometry>;
+
+pub(crate) type GeometryHook = Rc<dyn Fn(NodeId) -> Geometry>;
+
 /// Lays the document out for an [`Update`].
 pub type LayoutProvider = Box<dyn FnMut(&Update) -> Layout>;
 
@@ -112,6 +146,15 @@ impl Document {
     pub fn set_range_provider(&self, provider: Option<RangeProvider>) {
         self.state.borrow_mut().range_hook =
             provider.map(|provider| Rc::from(provider) as RangeHook);
+    }
+
+    /// Makes `provider` the one that answers `client*`, `offset*` and `offsetParent` for an element,
+    /// after the layout is brought up to date. Without one they answer from the painted box:
+    /// `client*` and `offset*` are its border box (`clientTop` and `clientLeft` are 0) and the
+    /// `offsetParent` of a connected element is the `<body>`. `None` takes it away.
+    pub fn set_geometry_provider(&self, provider: Option<GeometryProvider>) {
+        self.state.borrow_mut().geometry_hook =
+            provider.map(|provider| Rc::from(provider) as GeometryHook);
     }
 
     /// Makes `provider` the one [`Document::text_position_at`] asks, after the layout is brought

@@ -1,7 +1,8 @@
 //! Geometry a page's script reads right after it changed the document: the page lays itself out
 //! on its own thread, so the numbers are those of the document as it is, not as it was when a
 //! shell last measured it. These are Verve's own rules (the headless text measurer, no text
-//! layout before P31); the pages have no text.
+//! layout before P31); the pages have no text. The last test holds a page to the numbers Electron
+//! 39.8.10 gave for the same page.
 #![allow(clippy::unwrap_used)]
 
 mod support;
@@ -155,4 +156,134 @@ fn a_resize_observer_hears_of_a_box_when_it_is_observed_and_when_it_changes() {
     log(await wc.executeJavaScript('seen.join()'));
     "#);
     assert_eq!(lines, ["100", "100,150"]);
+}
+
+/// What Verve does not do as Electron 39.8.10 does yet, by element: skipped by the fixture test
+/// with the reason, and where the gap is recorded (P36's 「状态」).
+const GAPS: &[(&str, &str)] = &[
+    (
+        "card",
+        "a block in an inline reads as wide as the container: the inline's box is the block's",
+    ),
+    (
+        "empty-span",
+        "an empty inline is where it would flow: the layout puts it at the box's content origin",
+    ),
+    (
+        "ibox4",
+        "a positioned inline is not a box, so it is not the offsetParent of what is in it",
+    ),
+    (
+        "rs",
+        "a positioned inline is not a box, so it is not the offsetParent of what is in it",
+    ),
+    (
+        "ria",
+        "a positioned inline is not a box, so it is not the offsetParent of what is in it",
+    ),
+    (
+        "rsabs",
+        "a positioned inline is not a box, so it is not the offsetParent of what is in it",
+    ),
+];
+
+/// Every element of the fixture page `page` of `tests/electron/apps/geometry` reads `client*`,
+/// `offset*`, `offsetParent` and `scroll*` as Electron 39.8.10 read them (`expected` is what
+/// `measure.js` answered there, written by that app's `main.js` at a device scale factor of 1 and
+/// the language en-US, in a frameless 600 x 400 window), to the pixel. `scrollWidth` and
+/// `scrollHeight` are compared for the boxes that do not overflow, which read their client size;
+/// the extent of what overflows is the layout engine's own (P30) and its numbers are not P36's.
+fn the_page_reads_as_chromium_read_it(page: &str, expected: &str) {
+    const MEASURE: &str = include_str!("../../../tests/electron/apps/geometry/measure.js");
+    let page = serde_json::to_string(page).expect("the page is text");
+    let lines = run(&format!(
+        r#"
+    const win = new BrowserWindow({{ show: false, width: 600, height: 400, frame: false, useContentSize: true }});
+    await load(win, {page});
+    log(await win.webContents.executeJavaScript({}));
+    "#,
+        serde_json::to_string(&format!(
+            "{MEASURE}
+JSON.stringify(measure())"
+        ))
+        .expect("text")
+    ));
+    let read = |text: &str| -> serde_json::Value { serde_json::from_str(text).expect("JSON") };
+    let (ours, theirs) = (read(&lines[0]), read(expected));
+    let mut wrong = Vec::new();
+    for (id, want) in theirs.as_object().expect("an object") {
+        if GAPS.iter().any(|(gap, _)| gap == id) {
+            continue;
+        }
+        let Some(got) = ours.get(id) else {
+            wrong.push(format!("{id}: not measured"));
+            continue;
+        };
+        let overflows = want["scrollWidth"] != want["clientWidth"]
+            || want["scrollHeight"] != want["clientHeight"];
+        let differ: Vec<String> = want
+            .as_object()
+            .expect("the numbers of an element")
+            .iter()
+            .filter(|(name, _)| !(overflows && name.starts_with("scroll")))
+            .filter(|(name, value)| got[name.as_str()] != **value)
+            .map(|(name, value)| format!("{name} {} (Chromium {value})", got[name.as_str()]))
+            .collect();
+        if !differ.is_empty() {
+            wrong.push(format!("{id}: {}", differ.join(", ")));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong.join(
+            "
+"
+        )
+    );
+}
+
+macro_rules! fixture {
+    ($name:ident, $page:literal, $expected:literal) => {
+        #[test]
+        fn $name() {
+            the_page_reads_as_chromium_read_it(
+                include_str!(concat!("../../../tests/electron/apps/geometry/", $page)),
+                include_str!(concat!("../../../tests/electron/apps/geometry/", $expected)),
+            );
+        }
+    };
+}
+
+fixture!(
+    the_geometry_fixture_reads_as_chromium_read_it,
+    "index.html",
+    "expected.json"
+);
+fixture!(
+    a_positioned_body_is_the_origin_of_what_is_in_it,
+    "positioned-body.html",
+    "expected-positioned-body.json"
+);
+fixture!(
+    the_root_element_margin_is_not_in_what_the_body_holds,
+    "html-margin.html",
+    "expected-html-margin.json"
+);
+
+#[test]
+fn a_sticky_box_reads_where_it_was_pushed_after_the_wheel_scrolled_the_page() {
+    let lines = run(r#"
+    const win = new BrowserWindow({ show: false, width: 400, height: 300, frame: false });
+    const wc = win.webContents;
+    await load(win, '<style>html,body{margin:0}</style><div style="height:20px"></div><div id="st" style="position:sticky;top:0;height:10px"></div><div style="height:2000px"></div>');
+    const read = () => wc.executeJavaScript('document.getElementById("st").offsetTop');
+    log(await read());
+    wc.sendInputEvent({ type: 'mouseWheel', x: 10, y: 100, deltaX: 0, deltaY: -40 });
+    await sleep(150);
+    log(await read());
+    "#);
+    // In the flow it is 20 down; the page scrolled by 40 holds it at the top of the viewport, 40
+    // down in the document (Electron 39.8.10: a push counts in `offsetTop`).
+    assert_eq!(lines, ["20", "40"]);
 }

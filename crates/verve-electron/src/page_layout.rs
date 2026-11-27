@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use verve::Runtime;
-use verve_dom::{Document, FontData, Layout, ListRows, NodeId, Request, ScrollRequest};
+use verve_dom::{Document, FontData, Geometry, Layout, ListRows, NodeId, Request, ScrollRequest};
 use verve_layout::{DisplayList, LayoutEngine, TextMeasurer};
 
 /// The layout of one page.
@@ -43,6 +43,15 @@ impl PageLayout {
                     .collect(),
                 fragments: engine.fragments().collect(),
                 svg_boxes: engine.svg_boxes().collect(),
+            }
+        })));
+        // What `client*` and `offset*` read of an element is asked of the engine at the read.
+        let boxes = Rc::clone(&engine);
+        document.set_geometry_provider(Some(Box::new(move |node| {
+            let engine = boxes.borrow();
+            Geometry {
+                client: engine.client_box(node),
+                offset: engine.offset_box(node),
             }
         })));
         // A range's boxes come from the same lines. The provider is asked after the layout is up

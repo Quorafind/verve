@@ -20,6 +20,7 @@ pub mod element;
 pub mod events;
 pub mod fetch;
 pub mod fonts;
+mod geometry;
 pub mod live;
 pub mod node;
 pub mod observers;

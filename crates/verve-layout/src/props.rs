@@ -197,6 +197,9 @@ pub(crate) struct BoxProps {
     /// A box that absolute and fixed descendants are placed in, besides the positioned ones: it
     /// has a transform, a filter, a perspective or contains layout or paint.
     pub contains_fixed: bool,
+    /// A form control that shows what it shows by itself: what scrolls in it is its own text, not
+    /// the intrinsic size layout measures it with.
+    pub draws_itself: bool,
     /// The share (`0.05` for `5%`) of a percentage `padding-top` and `padding-bottom`, which taffy
     /// resolves against the wrong side and layout puts right afterwards.
     pub padding_percent: [Option<f32>; 2],
@@ -269,6 +272,7 @@ impl BoxProps {
             },
             isolated: false,
             contains_fixed: false,
+            draws_itself: false,
             padding_percent: [None; 2],
             unsupported: 0,
             grid_areas: grid::Areas::default(),
@@ -440,6 +444,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         input: input_of(&reader),
         isolated,
         contains_fixed,
+        draws_itself: false,
         padding_percent: reader.padding_percent,
         unsupported: reader.unsupported,
         style,
