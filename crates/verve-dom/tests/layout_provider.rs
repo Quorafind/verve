@@ -87,6 +87,52 @@ fn a_layout_that_is_kept_leaves_the_tables_as_they_were() {
     });
 }
 
+/// A kept layout can patch the tables: its entries replace the document's, the nodes it says are
+/// gone are taken out, and what it does not mention stays.
+#[test]
+fn a_kept_layout_patches_the_tables_it_names() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval("window.el = document.body.appendChild(document.createElement('div')); window.other = document.body.appendChild(document.createElement('div'))");
+        let (div, other) = (page.find("div"), page.find("div + div"));
+        let asked = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&asked);
+        page.document
+            .set_layout_provider(Some(Box::new(move |update| {
+                counted.set(counted.get() + 1);
+                match counted.get() {
+                    1 => Layout {
+                        rects: vec![
+                            (div, Rect::new(0., 0., 10., 5.)),
+                            (other, Rect::new(0., 5., 20., 5.)),
+                        ],
+                        ..Layout::default()
+                    },
+                    2 => Layout {
+                        kept: true,
+                        rects: vec![(div, Rect::new(0., 0., 77., 5.))],
+                        ..Layout::default()
+                    },
+                    _ => {
+                        assert!(!update.changes.is_empty());
+                        Layout {
+                            kept: true,
+                            gone: vec![other],
+                            ..Layout::default()
+                        }
+                    }
+                }
+            })));
+        assert_eq!(page.eval("el.getBoundingClientRect().width"), "10");
+        page.eval("el.style.color = 'red'");
+        assert_eq!(page.eval("el.getBoundingClientRect().width"), "77");
+        assert_eq!(page.eval("other.getBoundingClientRect().width"), "20");
+        page.eval("el.style.color = 'blue'");
+        assert_eq!(page.eval("other.getBoundingClientRect().width"), "0");
+        assert_eq!(page.eval("el.getBoundingClientRect().width"), "77");
+    });
+}
+
 #[test]
 fn what_the_layout_took_is_still_in_the_next_update() {
     on_page(|| {
