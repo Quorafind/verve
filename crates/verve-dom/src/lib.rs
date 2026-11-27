@@ -1511,11 +1511,13 @@ impl Document {
 
     /// One of a `<select>`'s listed options chosen, by its index among the ones the list shows
     /// (hidden options are not counted): `input` and `change`. An option that cannot be chosen,
-    /// or one that is already the chosen, is ignored.
+    /// or one that is already the chosen, is ignored, and so is any choice for a select without
+    /// the focus: the pop-up is open only for the focused one, so that choice is stale (a reload
+    /// may have given its number to another document's select).
     pub fn choose_option(&self, runtime: &mut verve::Runtime, select: NodeId, index: usize) {
         let changed = bind::node::with_dom(runtime.context(), |dom| {
             let option = *dom.listed_options(select).get(index)?;
-            let select_off = dom.is_disabled(select);
+            let select_off = dom.is_disabled(select) || dom.focused != Some(select);
             if select_off
                 || dom.option_disabled(option)
                 || dom.selected_option(select) == Some(option)

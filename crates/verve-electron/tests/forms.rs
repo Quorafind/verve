@@ -226,6 +226,38 @@ fn the_shell_names_the_element_of_the_words_it_is_over_and_the_page_acts_on_it()
 }
 
 #[test]
+fn an_answer_of_a_popup_that_was_open_over_a_reloaded_page_does_not_reach_the_new_document() {
+    let page = launch();
+    // The date input is the one the pop-up is for, and the select's pop-up is open too.
+    page.eval("document.getElementById('pd').focus(); 0");
+    let (date, select) = (page.node_of("pd"), page.node_of("s"));
+    // The page goes to a new document before the shell has drawn it: the numbers of its elements
+    // start again, so the date input and the select have the same ones.
+    page.app.eval_main("win.reload(); 0");
+    let loaded = |app: &App| app.eval_main("globalThis.loads || 0") == "2";
+    assert!(page.app.run_until(loaded, TIMEOUT));
+    page.eval(LISTEN);
+    page.send(ToRendererInput::Pick {
+        node: date,
+        value: "2020-02-29".into(),
+    });
+    page.send(ToRendererInput::Choose { select, index: 1 });
+    // Nothing in the new document was focused or opened, so neither answer was for it. The pick
+    // that follows a real focus proves that the answers were not queued.
+    page.eval("document.getElementById('pd').focus(); 0");
+    page.send(ToRendererInput::Pick {
+        node: date,
+        value: "2021-03-01".into(),
+    });
+    page.until("heard.join(' ')", "\"input#pd change#pd\"");
+    assert_eq!(page.eval("document.getElementById('s').value"), "\"a\"");
+    assert_eq!(
+        page.eval("document.getElementById('pd').value"),
+        "\"2021-03-01\""
+    );
+}
+
+#[test]
 fn a_checkbox_toggles_when_it_is_clicked() {
     let page = launch();
     page.click((6., 6.));
@@ -237,6 +269,8 @@ fn a_checkbox_toggles_when_it_is_clicked() {
 #[test]
 fn choosing_an_option_gives_input_then_change_and_choosing_it_again_gives_nothing() {
     let page = launch();
+    // The pop-up is open for the select that has the focus.
+    page.eval("document.getElementById('s').focus(); 0");
     page.send(ToRendererInput::Choose {
         select: page.node_of("s"),
         index: 1,
@@ -296,6 +330,7 @@ fn a_value_picked_in_a_colour_or_date_popup_is_the_inputs_and_fires_input_then_c
 #[test]
 fn a_disabled_option_or_an_index_past_the_list_chooses_nothing() {
     let page = launch();
+    page.eval("document.getElementById('s').focus(); 0");
     page.eval(
         "document.getElementById('s').insertAdjacentHTML('beforeend', \
          '<optgroup disabled><option value=c>C</option></optgroup><option value=d hidden>D</option>'); 0",
