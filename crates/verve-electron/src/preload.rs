@@ -284,6 +284,7 @@ fn describe_process(context: &mut Context, prefs: &WebPreferences) -> JsResult<(
         return Ok(());
     };
     add_renderer_fields(context, &process, prefs.context_isolation)?;
+    crate::api::linked_bindings::install(context)?;
     set_arguments(context, &process, &prefs.additional_arguments)
 }
 
