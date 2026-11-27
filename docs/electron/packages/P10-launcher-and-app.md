@@ -238,7 +238,7 @@ Verve 发行目录自己的 `resources`，P40 保证它存在，里面可以没�
 允许），显示 Verve/Electron/Node 版本和用法。`OpenUrl`：开窗口 `loadURL(url)`。两者 `process.defaultApp = true`，
 窗口全关后退出。
 
-**拖放（P40 第 12.2 节，Verve 的增补）**：Electron 39.8.10 的默认应用没有拖放处理；Verve 的欢迎页（只有它，`OpenUrl` 的页面不是）接受拖入 `.asar`、应用文件夹或 `package.json`，用新进程 `process.execPath <路径>` 启动该应用，错误显示在页面上。欢迎页因此带 `nodeIntegration`。
+**拖放（P40 第 12.2 节，Verve 的增补）**：Electron 39.8.10 的默认应用没有拖放处理；Verve 的欢迎页（只有它，`OpenUrl` 的页面不是）接受拖入 `.asar`、应用文件夹或 `package.json`，页面经 IPC 把路径交给默认应用的主进程脚本，由主进程用新进程 `process.execPath <路径>` 启动该应用（页面的领域不能起程序），错误回给页面显示。欢迎页因此带 `nodeIntegration`，主进程带 `child_process` 授权。
 
 ### 其他包登记的启动器需求（总控注）
 
