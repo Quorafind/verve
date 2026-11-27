@@ -410,3 +410,12 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 - **S6**：两个改写 stderr 句柄的测试用同一把锁；管道那个在 libtest 的捕获下看不出 `eprintln!`，由上面的源码测试补。
 - **S7**：P11 的契约改了（公开面、头校验钩子、没有摘要的文件、打不开的名字）。
 - 没做：复审的 NIT 里 `names()` 对 `\\.\C:`、UNC 前缀的规整，`lookup` 与 Electron 在重复记录上的先后，`Integrity.blocks` 的元素类型，`start_logging` 在 `ELECTRON_NO_ATTACH_CONSOLE` 下仍接（它是显式要日志），`macOS`/`Linux` 上的错误框（`os/other.rs` 仍是空操作，第 12.1 节写的是 Windows）。
+
+### 检查点 6（第三次复审后）
+
+- **M1**：归档的真实路径在打开之前取一次（`Archive::open_real`，覆盖层用它的槽位键），打开后核对打开的文件就是该路径上的文件（Windows 的 `GetFileInformationByHandle`：卷序列号加文件索引；Unix 的 `dev`/`ino`），不一致就不是归档；真实路径本身记入 `spellings`，ES 模块加载器走它时从缓存回答。测试：`an_archive_whose_real_path_is_another_file_than_the_one_opened_is_refused`、`the_real_path_of_an_opened_archive_is_answered_from_the_cache`（Windows，junction）。
+- **M2**：`header_check_with` 启动时把 assets 目录再取一份真实路径，名字本身、名字自己的位置（真实目录加文件名）、真实路径三者任一在其下就算在 exe 目录之下。测试：`an_executable_started_through_a_junction_is_still_the_folder_of_its_archives`（Windows，junction）。
+- **S1**：校验的宿主下，exe 目录之下不存在的 `.asar` 名答 `NotFound`，不交给磁盘（`a_missing_archive_name_is_not_found_and_not_left_to_the_disk_where_the_host_validates`）。
+- **S2**：目录、打不开的名字现在是 `Invalid package`（应用能捕获），不是会结束进程的完整性 FATAL；启动时仍是 `Unable to find a valid app`。
+- **S3**：`VERVE_STDERR_FILE` 的文件还必须只有一个链接（`nNumberOfLinks`/`st_nlink`，在打开的句柄上查，所以查的就是写的那个文件）；测试在 `log::tests::only_an_existing_empty_plain_file_takes_standard_error`。页面对 `EEXIST` 说出错误，不停在「Starting …」。**接受的残余**：以管理员身份（UAC）启动的进程的环境来自 `HKCU\Environment`，父进程号也是已知的，所以 pid 与临时目录的检查拦不住它；剩下的影响是把应用的 stderr 追加到一个已存在、为空、只有一个链接的普通文件上，打开时不新建、不截断、不跟随最后一级链接。目录里被 junction 换掉的竞态（检查与打开之间）也接受。
+- 没有运行任何测试（只编译）；Linux/macOS 的分支没有编译过。
