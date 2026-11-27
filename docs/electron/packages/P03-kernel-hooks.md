@@ -197,6 +197,23 @@ pub fn fetch_internal(context: &mut Context, head: RequestHead, body: Option<Bod
 - **`file:` 模块的开关**：`Runtime::set_local_modules(bool)`（默认 `true`，`verve run` 不变）。`false` 时内核拒绝每一个 `file:` 模块地址——入口、静态
   `import`、动态 `import()`、import map 的目标——**不论引用者是谁**（含没有 parent 的入口），抛 `TypeError: Failed to fetch dynamically imported module: <url>`
   （`code` 为 `ERR_MODULE_NOT_FOUND`）。这是 Electron 的默认规则：自身地址不是 `file:` 的页面读不到本地文件；由宿主按**文档的 URL** 在装页面时设置（verve-dom 在 `start_load` 里按 scheme 设）。
+- **Worker 宿主钩子**（P41 登记，P20 的 verve-dom 实现）：内核的 `new Worker(url)` 原来只认 `blob:`、`data:`、`file:`，且同步读取。新增
+  `Runtime::set_worker_host(Option<WorkerHost>)`，`WorkerHost { document: Rc<dyn Fn() -> Option<Url>>, origin: Rc<dyn Fn(&Url) -> String>, source: WorkerSource }`，
+  `WorkerSource = Rc<dyn Fn(&Url, WorkerScript)>`，`WorkerScript = Box<dyn FnOnce(Result<String, String>)>`。`document` 给出**文档当前的地址**（不读页面的
+  `location`：它可被脚本改写）；`origin` 按 `location.origin` 的写法给出一个地址的源（自定义的标准协议有源，其余是 `"null"`，宿主知道哪些是标准协议）；
+  `source` 取同源地址上的脚本。
+  - 地址按文档的地址解析；解析不了抛 `SyntaxError: Failed to construct 'Worker': '<url>' is not a valid URL.`。
+  - `blob:`/`data:` 在内核里读，任何页面都可以。`file:` 只给 `file:` 文档（走读权限检查，同步读取）；其他文档要 `file:` 脚本抛 `SecurityError`。
+  - 其他地址：源与文档不同、或文档的源是 `"null"`，**同步**抛 `SecurityError: Failed to construct 'Worker': Script at '<url>' cannot be accessed from origin '<origin>'.`
+    （`<origin>` 是文档的源，不透明时写 `null`）；`file:` 文档要网页地址则不抛，`Worker` 上异步收到 `error` 事件。同源的交给 `source`，**不阻塞**：线程在
+    `WorkerScript` 被调用（`Ok(源码)`）时才启动，此前 `postMessage` 的消息留在通道里，启动后按序送达；`Err(原因)`（以及线程起不来）时 `Worker` 对象上触发一个
+    受信任的普通 `Event`（`type` 为 `error`，`target`、`currentTarget` 是这个 `Worker`）并且不运行任何脚本；`terminate()` 在脚本到达前调用则线程永不启动，到达的脚本被丢弃。
+  - 宿主要自己判定：状态码 200–299 才算脚本，重定向后的最终地址仍须同源（verve-dom 的实现按此）。
+  - `{ type: 'module' }` 的 Worker 在宿主地址上抛 `ERR_NOT_SUPPORTED`（Electron 支持；留待后续），`file:` 与 `blob:`/`data:` 的照旧。
+  - `file:` 脚本不论有没有钩子，都先过读权限检查（`ERR_ACCESS_DENIED`，与改动前一样）再读；`blob:`/`data:`/`file:` 的脚本取不到（文件不存在、`blob:` 没登记、`data:` 解不开）时不抛，`Worker` 上触发 `error` 事件（Electron 39.8.10 实测）。
+  - 没有设钩子的 realm（`verve run`）只认 `blob:`、`data:` 和（过了权限的）`file:` 地址，其他地址仍抛 `TypeError`。
+  - 页面是 `file:` 页时，宿主地址上的 `{ type: 'module' }` 同样抛 `ERR_NOT_SUPPORTED`，经典 Worker 则收到 `error` 事件。
+  跨源规则与错误事件的形状为 Electron 39.8.10 实测。
 - **在新 Realm 里装 Verve 全局**：`Context::create_realm()` 只有 ECMAScript 内建。新增
   `Runtime::create_world(&mut self) -> WorldId` / `Runtime::enter_world(WorldId)`：建 Realm 并装上 `console`、定时器、`fetch`、
   `URL`、`TextEncoder` 等 Verve 全局（共享同一个事件循环与定时器队列）。P21 的 contextIsolation 依赖它。
