@@ -440,7 +440,9 @@ fn udp_send_receive_slice_and_connected_peer() {
         server.on('message',(b,peer)=>server.send(b,peer.port,peer.address));
         server.bind(0,'127.0.0.1',()=>{
             const client=dgram.createSocket('udp4');
-            client.connect(server.address().port,'127.0.0.1',()=>client.send(Buffer.from('xhello!'),1,5));
+            // Bound to loopback first: an unbound socket's connect binds every interface, as in Node, and
+            // on Windows that asks the firewall about each freshly built test binary.
+            client.bind(0,'127.0.0.1',()=>client.connect(server.address().port,'127.0.0.1',()=>client.send(Buffer.from('xhello!'),1,5)));
             client.on('message',(b,peer)=>{globalThis.result=[b.toString(),peer.family,peer.size,client.remoteAddress().address];client.close();server.close()});
         });
     "#,
