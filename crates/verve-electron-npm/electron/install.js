@@ -22,10 +22,14 @@ let arch = process.env.npm_config_arch || process.arch;
 
 if (platform === 'darwin' && process.platform === 'darwin' && arch === 'x64' &&
     process.env.npm_config_arch === undefined) {
-  // Under Rosetta the arm64 build is the one to use, as in electron's own install.js.
+  // Under Rosetta the arm64 build is the one to use, as in electron's own install.js, which only
+  // picks what to download. Here the binary comes from optionalDependencies, which npm filters by
+  // the `process.arch` of the Node that runs it: an x64 Node on Apple Silicon is given the x64
+  // package only. So arm64 is taken when its package is there, and the x64 one, which Rosetta
+  // runs, when it is not.
   try {
     const output = childProcess.execSync('sysctl -in sysctl.proc_translated');
-    if (output.toString().trim() === '1') {
+    if (output.toString().trim() === '1' && isResolvable('@verve/electron-darwin-arm64')) {
       arch = 'arm64';
     }
   } catch {
@@ -37,6 +41,9 @@ const platformPath = getPlatformPath();
 const packageName = `@verve/electron-${platform === 'mas' ? 'darwin' : platform}-${arch}`;
 const apiVersion = version.split('-')[0];
 const distPath = path.join(__dirname, 'dist');
+// The checksum of the executable this dist/ was copied from: tools change the copy in place (fuses,
+// rcedit), so the copy's own checksum says nothing about which package it came from.
+const installedPath = path.join(__dirname, '.installed');
 
 try {
   install();
@@ -62,6 +69,16 @@ function install () {
     });
   }
   fs.writeFileSync(path.join(__dirname, 'path.txt'), platformPath);
+  fs.writeFileSync(installedPath, expected[platformPath]);
+}
+
+function isResolvable (name) {
+  try {
+    require.resolve(`${name}/package.json`, { paths: [__dirname] });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // The dist/ of the installed platform package, or an error saying how to get it.
@@ -100,7 +117,8 @@ function isInstalled (expectedHash) {
     if (fs.readFileSync(path.join(__dirname, 'path.txt'), 'utf-8') !== platformPath) {
       return false;
     }
-    return sha256(path.join(distPath, platformPath)) === expectedHash;
+    return fs.existsSync(path.join(distPath, platformPath)) &&
+      fs.readFileSync(installedPath, 'utf-8') === expectedHash;
   } catch {
     return false;
   }
