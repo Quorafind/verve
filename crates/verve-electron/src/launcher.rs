@@ -274,15 +274,29 @@ fn switches_of(args: &[String]) -> Vec<Switch> {
 
 /// What the welcome page does with a drop (docs P40, 12.2): an `.asar`, an app folder or a
 /// `package.json` dropped on it is started as `electron <path>` would start it, in a new process
-/// of this executable. Electron 39.8.10's default app has no drop handling; this is Verve's. A new
-/// process that fails within a moment shows what it said on the page, and one that lives on
-/// ends the welcome window. It is the page's own script, so the page has `nodeIntegration`. The text
-/// is a `data:` URL's: no percent sign and no number sign.
+/// of this executable. Electron 39.8.10's default app has no drop handling; this is Verve's.
+///
+/// The new process gets a temporary file for its standard error (`VERVE_STDERR_FILE`, which it
+/// opens itself), not a pipe: a pipe's reading end goes with this page's process, and every
+/// `console.error` the started app made after that would write into a broken pipe. One that fails within a moment shows what it said, or how it ended, on
+/// the page; one that lives on ends the welcome window. Files of earlier starts that are a day old
+/// are removed as a drop is handled, because a file an app still writes to cannot be removed
+/// before. It is the page's own script, so the page has `nodeIntegration`. The text is a `data:`
+/// URL's: no percent sign and no number sign.
 const WELCOME_SCRIPT: &str = "const { webUtils } = require('electron');
 const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const note = document.getElementById('note');
 const say = (text) => { note.textContent = text; };
+const prefix = 'verve-start-';
+const tidy = () => {
+  for (const name of fs.readdirSync(os.tmpdir())) {
+    const old = path.join(os.tmpdir(), name);
+    try { if (name.startsWith(prefix) && Date.now() - fs.statSync(old).mtimeMs > 86400000) fs.unlinkSync(old); } catch (error) { /* in use */ }
+  }
+};
 addEventListener('dragover', (event) => event.preventDefault());
 addEventListener('drop', (event) => {
   event.preventDefault();
@@ -291,14 +305,15 @@ addEventListener('drop', (event) => {
   if (!target) return say('The dropped item has no path on disk.');
   if (path.basename(target) === 'package.json') target = path.dirname(target);
   say('Starting ' + target + ' ...');
-  let errors = '';
-  const child = spawn(process.execPath, [target], { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
-  child.stderr.on('data', (chunk) => { errors += chunk; });
+  tidy();
+  const log = path.join(os.tmpdir(), prefix + process.pid + '-' + Date.now() + '.log');
+  const env = Object.assign({}, process.env, { VERVE_STDERR_FILE: log });
+  const child = spawn(process.execPath, [target], { detached: true, stdio: 'ignore', env });
+  const said = () => { try { return fs.readFileSync(log, 'utf8').trim(); } catch (error) { return ''; } };
   child.on('error', (error) => say(error.message));
-  child.on('close', (code) => { if (code) say(errors.trim() || 'The app exited with code ' + code); });
+  child.on('exit', (code, signal) => say(said() || 'The app ended with ' + (signal ? 'signal ' + signal : 'code ' + code) + '.'));
   setTimeout(() => {
-    if (child.exitCode !== null) return;
-    child.stderr.destroy();
+    if (child.exitCode !== null || child.signalCode !== null) return;
     child.unref();
     window.close();
   }, 1500);
@@ -496,13 +511,56 @@ impl Manifest {
 /// Takes the variables the fuses say are ignored out of this process's environment, as Electron
 /// 39.8.10 does, so that `process.env` does not show them.
 ///
-/// Call it first thing in `main`, before any thread exists: changing the environment is not safe
-/// beside a thread that reads it.
-pub fn forget_ignored_env(fuses: &Fuses) {
+/// # Safety
+///
+/// No other thread may exist, or read or write the environment, while this runs: changing the
+/// environment is not sound beside a thread that reads it. Call it first thing in `main`.
+pub unsafe fn forget_ignored_env(fuses: &Fuses) {
     for name in fuses.ignored_env() {
-        // SAFETY: the caller is single-threaded, which is what makes removing a variable sound.
+        // SAFETY: the caller promised that nothing else is touching the environment.
         unsafe { std::env::remove_var(name) };
     }
+}
+
+/// The variable a process that starts this executable on purpose, the welcome page, sets to a
+/// file that is to receive this process's standard error: a pipe would die with the starter, and a
+/// started app's output belongs to nobody then.
+pub const STDERR_FILE: &str = "VERVE_STDERR_FILE";
+
+/// The file [`STDERR_FILE`] names, taken out of the environment so that what the app starts
+/// does not inherit it. It only says where standard error goes; it loads nothing.
+///
+/// # Safety
+///
+/// As [`forget_ignored_env`]: no other thread may be using the environment.
+pub unsafe fn take_stderr_file() -> Option<PathBuf> {
+    let path = std::env::var_os(STDERR_FILE)?;
+    // SAFETY: the caller promised that nothing else is touching the environment.
+    unsafe { std::env::remove_var(STDERR_FILE) };
+    Some(PathBuf::from(path)).filter(|path| !path.as_os_str().is_empty())
+}
+
+/// Whether this start takes the console of the process that started it. Electron 39.2.0's
+/// `electron_main_win.cc` does at the start of every run, `run_as_node || !IsEnvSet("ELECTRON_NO_ATTACH_CONSOLE")`,
+/// and 39.8.10 prints the main process's `console` output to the terminal it was started from
+/// unless the variable is set; standard streams that are redirected are left as they are.
+pub fn attaches_console(env: &Env) -> bool {
+    env.is_on("ELECTRON_RUN_AS_NODE") || !env.is_on("ELECTRON_NO_ATTACH_CONSOLE")
+}
+
+/// What Electron 39.8.10's default app shows when the app it was given cannot be loaded
+/// (`dialog.showErrorBox('Error launching app', message)`): a task dialog titled `Error`, with
+/// `Error launching app` as its main line over the message. A message box has no such line, so it
+/// is the first of the text.
+pub fn launch_error_box(message: &str) -> (&'static str, String) {
+    ("Error", format!("Error launching app\n\n{message}"))
+}
+
+/// Shows [`launch_error_box`] and returns when it is closed. Where there is no system box it does
+/// nothing.
+pub fn show_launch_error(message: &str) {
+    let (title, text) = launch_error_box(message);
+    crate::os::error_box(title, &text);
 }
 
 /// This executable run as Node (`ELECTRON_RUN_AS_NODE`): `args` are Node's, `argv0` the name
@@ -761,6 +819,38 @@ mod tests {
         assert_eq!(launch, Ok(Launch::Version));
     }
 
+    /// Electron 39.8.10 (observed from a console): the main process's output reaches the terminal
+    /// unless `ELECTRON_NO_ATTACH_CONSOLE` is set to something, and Node mode always attaches.
+    #[test]
+    fn the_console_is_attached_unless_electron_is_told_not_to() {
+        let none = Env::default();
+        assert!(attaches_console(&none));
+        assert!(!attaches_console(
+            &none.clone().with("ELECTRON_NO_ATTACH_CONSOLE", "1")
+        ));
+        assert!(!attaches_console(
+            &none.clone().with("ELECTRON_NO_ATTACH_CONSOLE", "0")
+        ));
+        assert!(attaches_console(
+            &none.clone().with("ELECTRON_NO_ATTACH_CONSOLE", "")
+        ));
+        let node = none
+            .with("ELECTRON_NO_ATTACH_CONSOLE", "1")
+            .with("ELECTRON_RUN_AS_NODE", "1");
+        assert!(attaches_console(&node));
+    }
+
+    /// Electron 39.8.10 shows `dialog.showErrorBox('Error launching app', message)`.
+    #[test]
+    fn a_launch_error_is_the_box_electron_shows() {
+        let (title, text) = launch_error_box("Unable to find Electron app at x\n\nbecause");
+        assert_eq!(title, "Error");
+        assert_eq!(
+            text,
+            "Error launching app\n\nUnable to find Electron app at x\n\nbecause"
+        );
+    }
+
     #[test]
     fn the_flags_of_the_default_app_are_answered() {
         for (flag, want) in [
@@ -980,7 +1070,7 @@ mod tests {
         }
     }
 
-    /// The welcome page is a \`data:\` URL, which has no newline and gives \`%\` and \`#\` a meaning.
+    /// The welcome page is a `data:` URL, which has no newline and gives `%` and `#` a meaning.
     #[test]
     fn the_welcome_page_carries_its_drop_script_in_a_data_url() {
         let url = welcome_page_url();
@@ -990,6 +1080,9 @@ mod tests {
         assert!(!page.contains(['%', '#', '\n']), "{page}");
         assert!(page.contains("webUtils.getPathForFile(file)"));
         assert!(page.contains("spawn(process.execPath, [target]"));
+        // The started app's standard error is a file, which outlives this page; a pipe does not.
+        assert!(page.contains("VERVE_STDERR_FILE: log"), "{page}");
+        assert!(!page.contains("'pipe'"), "{page}");
     }
 
     #[test]

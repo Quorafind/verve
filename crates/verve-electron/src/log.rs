@@ -327,16 +327,20 @@ fn wants_color(force: Option<&str>, no_color: Option<&str>, is_terminal: bool) -
     }
 }
 
-/// Gives a process that has no console one, so that what it writes on the terminal (logging
-/// switches, the diagnostics, the warnings of the switches it cannot honour) reaches the terminal
-/// that started it. The executable is a console program, which has one and is left as it is,
-/// until it becomes a Windows GUI program, which starts with none: this then attaches to the
-/// parent's and points standard output and error at it unless they were redirected.
+/// Gives a process that has no console one, so that what it writes on the terminal (what the main
+/// process prints, the logging switches, the diagnostics, the warnings of the switches it cannot
+/// honour) reaches the terminal that started it, as Chromium's `RouteStdioToConsole(false)` does
+/// for Electron's `electron.exe`. A Windows GUI program starts with none: this attaches to the
+/// parent's and points standard output and error at it unless they were redirected to a file or a
+/// pipe, which stay as they are. `AttachConsole` itself replaces the standard handles with the
+/// console's (observed in a debug build, with `> out.txt 2>&1` and `| findstr`), so they are read
+/// before it and put back after it.
 #[cfg(windows)]
 pub fn attach_parent_console() {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_UNKNOWN,
+        GetFileType, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
@@ -346,12 +350,17 @@ pub fn attach_parent_console() {
     // SAFETY: the calls take no pointer but `conout`, which ends with a NUL and outlives them, and
     // a null security descriptor and template, which they allow.
     unsafe {
+        let before =
+            [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|which| (which, GetStdHandle(which)));
         if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
             return;
         }
-        for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            let current = GetStdHandle(which);
-            if !current.is_null() && current != INVALID_HANDLE_VALUE {
+        for (which, current) in before {
+            let open = !current.is_null()
+                && current != INVALID_HANDLE_VALUE
+                && GetFileType(current) != FILE_TYPE_UNKNOWN;
+            if open {
+                SetStdHandle(which, current);
                 continue;
             }
             let console = CreateFileW(
