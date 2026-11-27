@@ -22,7 +22,7 @@
     "@verve/electron-win32-x64": "39.2.0-verve.1"
   },
   "engines": {
-    "node": ">= 12.20.55"
+    "node": ">= 16.7.0"
   },
   "files": [
     "LICENSE",
