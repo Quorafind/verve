@@ -205,21 +205,17 @@ pub(crate) fn tick(context: &mut Context, now: f64) {
     }
 }
 
-/// Asks for a frame because the page changed and its sheets animate: on the realm's own clock,
-/// so a transition begins with no `requestAnimationFrame` loop to carry it.
+/// Asks for a frame because the page changed: on the realm's own clock, so a transition or an
+/// animation begins with no `requestAnimationFrame` loop to carry it. Any change may start one
+/// (an inline `style.transition` is in no sheet to look for), so a frame follows each change; it
+/// asks for no next one unless something moves.
 pub(crate) fn wake(context: &mut Context) {
     let due = {
         let state = shared(context);
         let mut state = state.borrow_mut();
         let changed = state.dom.revision != state.woken;
         state.woken = state.dom.revision;
-        if changed && state.frame_clock == FrameClock::Timer && state.frame_timer.is_none() {
-            // The sheets as they are now, which is what says whether the page animates.
-            state.styler();
-            state.animates
-        } else {
-            false
-        }
+        changed && state.frame_clock == FrameClock::Timer && state.frame_timer.is_none()
     };
     if due {
         bind::window::schedule_frame(context);

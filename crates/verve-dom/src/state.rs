@@ -219,9 +219,6 @@ pub struct State {
     pub animation_records: HashMap<u32, AnimationRecord>,
     /// The time of the last frame, in milliseconds.
     pub now: f64,
-    /// Whether any sheet says something about transitions or animations: a realm with a
-    /// [`FrameClock::Timer`] only keeps a frame coming for the page that does.
-    pub animates: bool,
     /// Whether any sheet has a `:focus-within` rule, as the last cascade saw the sheets.
     pub focus_within: bool,
     /// The revision of the arena a frame was last asked for at.
@@ -324,7 +321,6 @@ impl State {
             animations: AnimationStore::default(),
             animation_records: HashMap::new(),
             now: 0.,
-            animates: false,
             focus_within: false,
             woken: 0,
             media_lists: Vec::new(),
@@ -556,7 +552,6 @@ impl State {
             })
             .collect();
         let styler = Rc::new(Styler::new(&sheets, &self.env));
-        self.animates = styler.animates();
         self.focus_within = styler.focus_within();
         self.styler = Some((self.sheets_key, styler.clone()));
         styler

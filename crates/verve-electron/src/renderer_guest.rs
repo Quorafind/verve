@@ -104,9 +104,10 @@ impl RendererGuest {
             &mut runtime,
             Options {
                 loader: Some(Box::new(loader.clone())),
-                // The shell says when a frame is drawn: there are no timers to drive
-                // `requestAnimationFrame` on a page nobody draws.
-                frames: FrameClock::Host,
+                // The page's own timers beat the frames (60 Hz while a callback or an animation
+                // waits, none while the window is not drawn): no shell sends `Frame` yet, so on
+                // the host's clock `requestAnimationFrame` and CSS animation events never ran.
+                frames: FrameClock::Timer,
                 dark,
                 standard_schemes: crate::hub::scheme_names(&network.privileged, |p| p.standard),
                 secure_schemes: crate::hub::scheme_names(&network.privileged, |p| p.secure),
@@ -337,9 +338,10 @@ impl RendererGuest {
                 self.document.set_visibility(&mut self.runtime, hidden);
                 self.images.set_hidden(hidden, Instant::now());
             }
-            ToRendererInput::Frame { now } => {
-                self.document.frame(&mut self.runtime, now);
-            }
+            // The page beats its own frames (`FrameClock::Timer`, above): a `Frame` from a shell
+            // that sends them would tick it a second time, so it is ignored until P33 switches
+            // the page to the host's clock.
+            ToRendererInput::Frame { .. } => {}
             ToRendererInput::Drag(drag) => self.drag(drag),
             ToRendererInput::ClipboardContents { call, data } => {
                 self.document
@@ -581,6 +583,7 @@ impl Guest for RendererGuest {
         self.layout
             .show_selection(&mut self.runtime, &self.document);
         let update = self.document.update();
+        self.document.wake_frames(&mut self.runtime);
         let changed = !update.changes.is_empty();
         let (list, new_list) = self.layout.list();
         self.images.sync(
