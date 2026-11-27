@@ -246,7 +246,7 @@ fn page_two_groups() -> Vec<PaintItem> {
         r##"<div style="opacity:0.5;width:10px;height:10px;background:red"></div>
             <div style="opacity:0.5;width:10px;height:10px;background:red"></div>"##,
     );
-    page.list().items.clone()
+    page.list().items.to_vec()
 }
 
 #[test]
