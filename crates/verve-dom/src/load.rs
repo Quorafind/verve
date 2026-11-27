@@ -168,13 +168,62 @@ pub(crate) enum Wait {
     Font(FontFaceId),
     /// A page's own `fetch`, answered by the loader: how to resolve and reject it.
     Fetch(JsFunction, JsFunction),
+    /// A worker's script: the runtime's hook hears the text, or why there is none.
+    Worker(verve::WorkerScript),
 }
 
 impl Wait {
     /// Whether `load` waits for it.
     fn holds_load(&self) -> bool {
-        !matches!(self, Wait::Fetch(..))
+        !matches!(self, Wait::Fetch(..) | Wait::Worker(_))
     }
+}
+
+/// Lets the runtime's `new Worker(url)` fetch its script through the page's loader: the request
+/// waits in the state until the next `pump_loads` sends it. The runtime asks this state for the
+/// document's address, and which origin an address has (a custom scheme's, only when it is
+/// standard), instead of reading the page's own `location`, which a script can replace.
+pub(crate) fn install_worker_source(runtime: &mut verve::Runtime, state: &crate::Shared) {
+    if !state.borrow().load.active {
+        return;
+    }
+    let (document, origin, fetch) = (
+        Rc::downgrade(state),
+        Rc::downgrade(state),
+        Rc::downgrade(state),
+    );
+    runtime.set_worker_host(Some(verve::WorkerHost {
+        document: Rc::new(move || document.upgrade().map(|state| state.borrow().url.clone())),
+        origin: Rc::new(move |url| {
+            origin.upgrade().map_or_else(
+                || "null".to_owned(),
+                |state| state.borrow().schemes.origin_of(url),
+            )
+        }),
+        source: Rc::new(move |url, script| {
+            if let Some(state) = fetch.upgrade() {
+                state.borrow_mut().load.workers.push((url.clone(), script));
+            }
+        }),
+    }));
+}
+
+/// What a worker's script fetch comes to: the text, when the answer is a success (a status of
+/// 200 to 299) and its final address, after any redirect, has the document's origin; else why
+/// not. HTML fetches a worker script in same-origin mode.
+fn worker_script(state: &crate::Shared, result: LoadResult) -> Result<String, String> {
+    let bytes = result.body.map_err(|error| error.description)?;
+    if !(200..300).contains(&result.status) {
+        return Err(format!("HTTP status {}", result.status));
+    }
+    let state = state.borrow();
+    if !state.schemes.same_origin(&result.url, &state.url) {
+        return Err(format!(
+            "the script was redirected to {}, which is of another origin",
+            result.url
+        ));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// How far the page's markup has gone.
@@ -281,6 +330,8 @@ pub(crate) struct Load {
     requested: HashSet<String>,
     /// Sheets to ask for once the state is free of the borrow that found them.
     wanted: Vec<(Url, Wait)>,
+    /// Worker scripts the runtime asked for (`new Worker(url)`), and who hears the answer.
+    pub(crate) workers: Vec<(Url, verve::WorkerScript)>,
     /// The modules asked for, so one that several graphs import is fetched once.
     mods: HashMap<String, modules::Mod>,
     /// The module scripts waiting for each module still coming.
@@ -371,7 +422,10 @@ impl Document {
     /// Whether the page still has something coming that [`Document::pump_loads`] has to take.
     pub fn is_loading(&self) -> bool {
         let state = self.state.borrow();
-        state.load.active && (state.load.ready != Ready::Complete || !state.load.waiting.is_empty())
+        state.load.active
+            && (state.load.ready != Ready::Complete
+                || !state.load.waiting.is_empty()
+                || !state.load.workers.is_empty())
     }
 
     fn start_load(&self, runtime: &mut verve::Runtime, url: &Url) {
@@ -436,7 +490,16 @@ impl Document {
     /// The images and fonts the page asked the embedder for are fetched through the loader.
     fn route_requests(&self, runtime: &mut verve::Runtime) -> bool {
         let wanted = std::mem::take(&mut self.state.borrow_mut().load.wanted);
-        let mut did = !wanted.is_empty();
+        let scripts = std::mem::take(&mut self.state.borrow_mut().load.workers);
+        let mut did = !wanted.is_empty() || !scripts.is_empty();
+        for (url, script) in scripts {
+            net::start(
+                runtime.context(),
+                url,
+                Destination::Script,
+                Wait::Worker(script),
+            );
+        }
         for (url, wait) in wanted {
             net::start(runtime.context(), url, Destination::Style, wait);
         }
@@ -513,6 +576,7 @@ impl Document {
                 _ => self.settle_font(runtime, face, FontOutcome::Failed),
             },
             Wait::Fetch(resolve, reject) => net::answer(runtime, resolve, reject, result),
+            Wait::Worker(script) => script(worker_script(&self.state, result)),
         }
     }
 

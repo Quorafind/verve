@@ -25,7 +25,9 @@ impl Schemes {
     /// schemes and the embedder's standard ones, `"null"` for any other.
     pub fn origin_of(&self, url: &Url) -> String {
         if !url.origin().is_tuple() && self.standard.iter().any(|s| s == url.scheme()) {
-            return match (url.host_str(), url.port()) {
+            // Chromium canonicalizes a standard scheme's host to lower case; rust-url keeps a
+            // non-special scheme's host as it was written.
+            return match (url.host_str().map(str::to_ascii_lowercase), url.port()) {
                 (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
                 (Some(host), None) => format!("{}://{host}", url.scheme()),
                 _ => "null".to_owned(),
@@ -83,6 +85,9 @@ mod tests {
             "app://bundle:81"
         );
         assert_eq!(schemes.origin_of(&at("other://bundle/x")), "null");
+        // Electron 39.8.10: `app://Host/` has the origin `app://host`.
+        assert_eq!(schemes.origin_of(&at("app://Host/x")), "app://host");
+        assert!(schemes.same_origin(&at("app://Host/a"), &at("app://host/w.js")));
         assert_eq!(
             schemes.origin_of(&at("https://example.com/x")),
             "https://example.com"
