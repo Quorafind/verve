@@ -330,6 +330,8 @@ fn a_change_of_text_rereads_only_the_block_it_is_in() {
             "the block and what it is in: {stats:?}"
         );
         assert!(stats.reused_chunks > stats.rebuilt_chunks, "{stats:?}");
+        // The one new text is shaped and nothing else is.
+        assert!((1..=2).contains(&stats.shaped_runs), "{stats:?}");
         // The same, written as textContent, which makes a new text node.
         let stats = page.edit(
             "document.querySelectorAll('#scroller .leaf')[7].textContent = 'a longer text than before';",
@@ -376,6 +378,9 @@ fn a_change_of_width_lays_out_again() {
         let stats = page.edit("document.querySelector('.card').style.width = '90px';");
         assert!(stats.changed);
         assert!(stats.relayout_nodes > 0);
+        // Everything is laid out again, and every run of text it holds was shaped before.
+        assert_eq!(stats.shaped_runs, 0, "{stats:?}");
+        assert!(stats.cache_hits > 0, "{stats:?}");
     });
 }
 

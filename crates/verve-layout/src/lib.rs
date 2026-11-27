@@ -29,6 +29,7 @@ mod place;
 mod props;
 mod replaced;
 mod shadow;
+mod shaping;
 mod svg;
 pub mod trace;
 mod transform;

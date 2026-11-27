@@ -16,6 +16,7 @@ use crate::layout::{Laid, settle};
 use crate::measure::TextMeasurer;
 use crate::paint::{self, Text};
 use crate::place::{Placed, padding_box, place};
+use crate::shaping::CachedMeasurer;
 use crate::svg::{self, Drawing};
 use crate::trace;
 use crate::tree::{BoxTree, build};
@@ -36,7 +37,9 @@ pub(crate) fn next_revision() -> u64 {
 /// change that only moves how some boxes look, or touches nothing on show, keeps the layout, and
 /// anything else lays the whole tree out again; a scroll only moves what is already laid out.
 pub struct LayoutEngine {
+    /// What text is measured with: the one the engine was given, behind a cache of shaped runs.
     measurer: Arc<dyn TextMeasurer>,
+    shapes: Arc<CachedMeasurer>,
     fonts: FontRegistry,
     /// The document's selection, as the DOM says its ends.
     selection: Option<Selection>,
@@ -99,8 +102,10 @@ impl State {
 
 impl LayoutEngine {
     pub fn new(measurer: Arc<dyn TextMeasurer>) -> Self {
+        let shapes = Arc::new(CachedMeasurer::new(measurer));
         Self {
-            measurer,
+            measurer: shapes.clone(),
+            shapes,
             fonts: FontRegistry::default(),
             selection: None,
             svg_cache: svg::Cache::new(),
@@ -130,9 +135,13 @@ impl LayoutEngine {
     /// [`LayoutEngine::update`], answering what it did.
     pub fn update_with_stats(&mut self, snapshot: &Snapshot, changes: &Changes) -> UpdateStats {
         let mut span = trace::span("layout", "renderer.update");
+        self.shapes.take_counts();
         let changed = self.bring_up_to_date(snapshot, changes);
         self.stats.changed = changed;
+        (self.stats.shaped_runs, self.stats.cache_hits) = self.shapes.take_counts();
         span.arg("relayout_nodes", self.stats.relayout_nodes as u64);
+        span.arg("shaped_runs", self.stats.shaped_runs as u64);
+        span.arg("cache_hits", self.stats.cache_hits as u64);
         span.arg("changed", u64::from(changed));
         self.stats
     }
