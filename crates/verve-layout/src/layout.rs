@@ -99,11 +99,17 @@ fn read(tree: &BoxTree) -> Laid {
         laid.border.push([b.top, b.right, b.bottom, b.left]);
         let p = layout.padding;
         laid.padding.push([p.top, p.right, p.bottom, p.left]);
-        let mut extent = [layout.content_size.width, layout.content_size.height];
+        // A control's own content size is how big it is made to look, not what is in it.
+        let mut extent = if node.props.draws_itself {
+            [0.; 2]
+        } else {
+            [layout.content_size.width, layout.content_size.height]
+        };
         if let Some(lines) = &tree.inline[index] {
-            // Lines reach as far as they do, past the box's edge if they overflow it.
-            extent[0] = extent[0].max(b.left + p.left + lines.width);
-            extent[1] = extent[1].max(b.top + p.top + lines.height);
+            // Lines reach as far as they do, past the box's edge if they overflow it. The extent
+            // is of the padding box, which has the padding at its end and not the border.
+            extent[0] = extent[0].max(p.left + lines.width + p.right);
+            extent[1] = extent[1].max(p.top + lines.height + p.bottom);
         }
         laid.extent.push(extent);
     }
