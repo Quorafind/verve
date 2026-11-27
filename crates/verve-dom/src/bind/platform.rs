@@ -32,44 +32,7 @@ use crate::state::shared;
 
 // ─── Attributes ─────────────────────────────────────────────────────────────────────────────
 
-/// An `Attr`: its name and value as they were when it was asked for, and its element.
-pub fn attr_object(
-    context: &mut Context,
-    owner: &JsValue,
-    name: &str,
-    value: &str,
-    _document: &JsValue,
-) -> JsResult<JsValue> {
-    let attr = native_instance(context, "Attr", Kind::Plain, 0);
-    let (prefix, local) = match name.split_once(':') {
-        Some((prefix, local)) => (js_text(prefix), local),
-        None => (JsValue::null(), name),
-    };
-    for (key, value) in [
-        ("name", js_text(name)),
-        ("nodeName", js_text(name)),
-        ("localName", js_text(local)),
-        ("prefix", prefix),
-        ("namespaceURI", JsValue::null()),
-        ("value", js_text(value)),
-        ("nodeValue", js_text(value)),
-        ("textContent", js_text(value)),
-        ("specified", true.into()),
-        ("nodeType", 2.into()),
-        ("ownerElement", owner.clone()),
-    ] {
-        attr.define_property_or_throw(
-            JsString::from(key),
-            PropertyDescriptor::builder()
-                .value(value)
-                .writable(true)
-                .enumerable(true)
-                .configurable(true),
-            context,
-        )?;
-    }
-    Ok(attr.into())
-}
+pub use super::attr::attr_object;
 
 /// `element.attributes`: an array of `Attr`s with a named node map's methods, each also under
 /// its name, as `attributes.href`.
@@ -170,6 +133,7 @@ const ATTRIBUTE_METHODS: &[Method] = &[
         super::call_method(this, "setAttribute", &[name, value], cx)?;
         Ok(JsValue::null())
     }),
+    ("removeAttributeNode", 1, super::attr::remove_attribute_node),
     // The namespaced forms, for SVG's `xlink:href` and the like: the local name is the
     // attribute, as an HTML document keeps it.
     ("getAttributeNS", 2, |this, args, cx| {
