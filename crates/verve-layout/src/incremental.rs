@@ -30,9 +30,9 @@ pub struct UpdateStats {
     pub rebuilt_chunks: usize,
     /// How many chunks kept the revision they had.
     pub reused_chunks: usize,
-    /// How many runs of text were shaped. Nothing caches shaping yet, so this stays 0.
+    /// How many runs of text were shaped (asked of the measurer, which was not holding them).
     pub shaped_runs: usize,
-    /// How many times a cached shaping was used instead. 0 for the same reason.
+    /// How many runs of text were found in the cache of shaped runs instead.
     pub cache_hits: usize,
 }
 
