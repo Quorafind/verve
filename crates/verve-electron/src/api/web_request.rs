@@ -132,7 +132,10 @@ fn read_filter(filter: &JsObject, context: &mut Context) -> JsResult<Patterns> {
             types.push(kind);
         }
     }
-    Patterns::parse(&patterns, types).map_err(native::type_error)
+    let standard = super::shared(context)
+        .hub
+        .privileged_schemes(|p| p.standard);
+    Patterns::parse(&patterns, types, &standard).map_err(native::type_error)
 }
 
 /// `onBeforeRequest([filter, ]listener)` and its sisters: the listener replaces the stage's

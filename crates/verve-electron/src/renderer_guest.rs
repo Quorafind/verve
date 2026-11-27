@@ -105,8 +105,8 @@ impl RendererGuest {
                 // `requestAnimationFrame` on a page nobody draws.
                 frames: FrameClock::Host,
                 dark,
-                standard_schemes: renderer_net::scheme_names(&network.privileged, |p| p.standard),
-                secure_schemes: renderer_net::scheme_names(&network.privileged, |p| p.secure),
+                standard_schemes: crate::hub::scheme_names(&network.privileged, |p| p.standard),
+                secure_schemes: crate::hub::scheme_names(&network.privileged, |p| p.secure),
                 cookies: Some(network.cookies),
                 permissions: Some(Box::new(permissions)),
                 ..Options::default()
