@@ -60,13 +60,14 @@
 
 ### 4. 帧调度
 
-- **现状（P41 起）**：渲染器用 `FrameClock::Timer`，页面自己的 60 Hz 定时器出帧（窗口不绘制时不出），`RendererGuest` 在这个时钟下**忽略** `ToRendererInput::Frame`，所以shell 提前发 `Frame` 也不会重复出帧。本包让 shell 发 `Frame` 的同一个改动里，把渲染器改回 `FrameClock::Host`，并去掉这个忽略。
+- **现状（P41 起，本包之前）**：渲染器用 `FrameClock::Timer`，页面自己的 60 Hz 定时器出帧，`RendererGuest` 在这个时钟下**忽略** `ToRendererInput::Frame`。本包让 shell 发 `Frame` 的同一个改动里，把渲染器改回 `FrameClock::Host`，并去掉这个忽略与 Timer 时钟在渲染器里的用法（`verve-dom` 里的选项仍在，默认值）。
 - 目标：渲染器用 `FrameClock::Host`：`requestAnimationFrame` 回调只在收到 `ToRendererInput::Frame { now }` 时跑。
-- 渲染器发布的 `RendererView.wants_frame = document.wants_frame()`（有 rAF 回调、CSS 动画/过渡在跑、或 `Request::Frame`）。
-- Shell：某窗口的 view `wants_frame` 为真时，在该窗口 `window.request_animation_frame()`；在 GPUI 的帧回调（`on_next_frame`）里给对应渲染器发
-  `Frame { now }`（`now` 用 `performance.now()` 同一时钟：渲染器 Runtime 的时钟，Hub 提供换算），并画**当前**最新的显示列表（不等渲染器）。
+- 渲染器发布的 `RendererView.wants_frame = document.wants_frame() && !document.is_hidden()`（有 rAF 回调、CSS 动画/过渡在跑，或 `Request::Frame`；页面不可见时没有）。`Request::Frame` 只给 verve-dom 的嵌入者，渲染器不把它转给主进程（每次 `requestAnimationFrame` 都发一条消息是浪费）。
+- Shell：某窗口的 view `wants_frame` 为真时，用该窗口的 `on_next_frame`（**不是** `request_animation_frame`：它读 `Window::current_view()`，在视图之外调会 panic）要一帧，下一帧到来时给对应渲染器发 `Frame`，并画**当前**最新的显示列表（不等渲染器）。一次只要一帧，每个窗口一个令牌。
+  `Frame.now` 不被读（shell 发 `0.`）：渲染器用自己的时钟（`verve::now`，即 `performance.now()` 的时钟）跑 `Document::frame`，所以没有 shell 与渲染器之间的时钟换算。
+- **GPUI 不画的窗口**（Windows 不给不可见窗口 `WM_PAINT`，`on_next_frame` 的回调不跑）：`show: false` 且 `paintWhenInitiallyHidden` 为默认值的窗口、`backgroundThrottling: false` 的隐藏窗口、离屏页面，它们的页面可见，Electron 照常出帧。shell 在窗口不可见或最小化时，另用定时器发 `Frame`（`on_next_frame` 仍在，先到的拿令牌；窗口在等帧期间被隐藏时定时器接手）。速率照 Electron 39.8.10 的实测：`backgroundThrottling: false` 的页面 60 Hz、`document.hidden` 为假；`show: false` 从未显示过的窗口（`paintWhenInitiallyHidden` 默认）在首次绘制（加载后约 300 ms）前 60 Hz，之后每秒一帧，`document.hidden` 为假，显示后立即回到 60 Hz；显示过又隐藏的窗口页面是 hidden 的，没有帧。页面不要帧时两者都停，空闲 CPU ≈ 0。
 - 渲染器收到 `Frame`：跑 rAF 回调 → 推进 CSS 动画（P22）→ `update` → 布局增量 → 发布。目标是在下一个 vsync 前发布；赶不上就画上一帧（不阻塞 GPUI）。
-- 失焦/最小化窗口：GPUI `inactive_frame_interval` 设 1 s（与 Chromium 后台节流相近）；最小化或 `hide()` 时停止发 `Frame`，
+- 失焦/最小化窗口：GPUI 的 `inactive_frame_interval` 设为 `None`（它的「inactive」是没有焦点，Chromium 不节流可见但没焦点的窗口）。页面不可见（`backgroundThrottling` 开着时窗口最小化、`hide()` 或以 `paintWhenInitiallyHidden: false` 开始）：`document.visibilityState = 'hidden'`、`visibilitychange`、没有帧；`backgroundThrottling: false` 的页面不变（见上）。Chromium 只节流**脚本定时器**：不可见页面的 `setTimeout`/`setInterval` 每秒才跑一次（`HIDDEN_BEAT`），消息（`MessageChannel`、`postMessage`）、图片 `load`/`error`、`setImmediate`、`popstate`、`scroll` 事件、`requestIdleCallback` 与微任务照常跑（`Timer.throttle`，仅 `setTimeout`/`setInterval`/`AbortSignal.timeout`/`timers/promises` 置位）。
   `document.visibilityState = 'hidden'`、`visibilitychange`（P13 的 `backgroundThrottling: false` 时不节流）。
 - 没有任何变化与动画时两边都不出帧（空闲 CPU ≈ 0）：Hub 的 `set_shell_waker` 只在有新 view 时唤醒 GPUI。
 
@@ -128,7 +129,7 @@
 ## 接口契约
 
 - `DisplayList` 追加 `chunks`（P30 已预留字段）与上述 `Chunk` 结构。
-- `RendererView.wants_frame` 语义如上；`ToRendererInput::Frame { now }` 的 `now` 是渲染器时钟的毫秒。
+- `RendererView.wants_frame` 语义如上；`ToRendererInput::Frame { now }` 的 `now` **不被渲染器读**（shell 发 `0.`，渲染器用自己的时钟）。
 - `LayoutEngine::update` 返回 `UpdateStats { relayout_nodes, rebuilt_chunks, reused_chunks, shaped_runs, cache_hits }` 供 trace 使用。
 
 ## 步骤
