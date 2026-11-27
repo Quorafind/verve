@@ -40,7 +40,7 @@
 | `install.js` | 不下载。按 `process.platform`/`process.arch`（尊重 `npm_config_platform`、`npm_config_arch`，官方也认）找已安装的平台包 `@verve/electron-<platform>-<arch>`，把它的 `dist/` **复制**到本包 `dist/`（不用 esbuild 式的 `path.txt` 指向平台包，理由见 1.1「选择」），写 `path.txt`。`ELECTRON_SKIP_BINARY_DOWNLOAD=1` 时什么也不做（官方语义）。找不到平台包时报错并给出 `npm i --include=optional` 提示。 |
 | `electron.d.ts` | **原样**取官方 `electron@39.2.0` 的类型定义（MIT），文件头加一行注释说明来源与版本。不手写类型。 |
 | `checksums.json` | 平台包内二进制的 SHA-256，install.js 校验。 |
-| `LICENSE` | Verve 许可 + 官方 electron.d.ts 的 MIT 声明。 |
+| `LICENSE`、`LICENSE-MIT`、`LICENSE-APACHE` | Verve 的许可是 MIT OR Apache-2.0（用户 2026-11-27 定，根目录的两份文本）；`LICENSE` 说明这一点并保留官方 electron.d.ts 与 cli.js 的 MIT 声明。 |
 
 `path.txt` 内容与官方一致：Windows `electron.exe`；macOS `Electron.app/Contents/MacOS/Electron`；Linux `electron`。
 
@@ -57,7 +57,7 @@
 | `electron.d.ts` | 1,064,394 字节；首行 `// Type definitions for Electron 39.2.0` | `assemble-npm.mjs` 从官方 tarball 取出（校验 integrity），前面加一行来源注释；不入库（1 MB 的生成文件） |
 | `checksums.json` | 键为官方 zip 文件名（`electron-v39.2.0-win32-x64.zip` 等，含 chromedriver/ffmpeg 等），值为 SHA-256 | 键为平台包名，值为 `{ "<path.txt 内容>": sha256 }`；由 `assemble-npm.mjs` 按平台包里的可执行文件算出 |
 | `abi_version` | `140`（无换行） | 同（等于 `process.versions.modules`，`verve::MODULES_VERSION`） |
-| `LICENSE` | MIT，Electron contributors / GitHub Inc. | Verve 许可（仓库目前没有许可文件，文件里留了待补的说明）+ 官方 MIT 全文 |
+| `LICENSE` | MIT，Electron contributors / GitHub Inc. | Verve 许可（MIT OR Apache-2.0，见 `LICENSE-MIT`、`LICENSE-APACHE`）+ 官方 MIT 全文 |
 | `README.md` | 官方说明 | 自己写的简短说明 |
 | `path.txt`（安装后） | `electron.exe` / `Electron.app/Contents/MacOS/Electron` / `electron`，无换行 | 同 |
 | `dist/`（安装后） | zip 解开的内容 | 平台包 `dist/` 的副本 |
@@ -91,7 +91,7 @@ electron.exe            Verve 的 GUI 可执行文件，带 VERSIONINFO 与图�
 resources/
   default_app.asar      Verve 自带的默认应用（没有给应用路径时显示的欢迎页；P10 定义内容，可极简）
 version                 "39.2.0"
-LICENSE                 Verve 许可
+LICENSE                 Verve 许可说明（MIT OR Apache-2.0）与官方 MIT 声明；另有 LICENSE-MIT、LICENSE-APACHE
 LICENSES.chromium.html  空占位（builder 某些版本会复制它；内容写明"Verve 不含 Chromium"）
 locales/en-US.pak       空占位（见 5 的 electronLanguages）
 ```
@@ -289,3 +289,5 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 - 步骤 4：第 5 节「实测结果」表已写（基础 exe 与补了版本信息的 exe）。**待新 exe**：builder/forge 的 fuse 翻转（`electronFuses`、`FusesPlugin`）及翻转后行为、ASAR 完整性的运行时校验（fuse 开，资源对/错）、真实资源上的 rcedit 与 builder 的改写。
 - 步骤 5：`docs/electron/replace-installed-app.md`（路径 C 在 packager 产出的 win32 应用上验证过）、`.github/workflows/electron-release.yml`（YAML 能解析，没有运行；`npm publish --dry-run` 只在 CI 里）、路径 B 对本地 `127.0.0.1` 镜像的实测（URL 与 `SHASUMS256.txt` 格式见第 5 节表中 `@electron/get` 一行）。
 - 手工清单补充：用 electron-builder 装好安装包后启动应用（没有运行安装程序）；macOS 上 `electron-builder --mac`、签名与公证；P41 L1 示例应用上的路径 C。
+
+- 许可：用户定为 MIT OR Apache-2.0（plan 分支 86c537347 加了根目录的 `LICENSE-MIT`、`LICENSE-APACHE`）。两个 npm 包的 `license` 字段、随包的两份文本、`dist/` 里的 `LICENSE`/`LICENSE-MIT`/`LICENSE-APACHE` 已按此更新；官方 electron.d.ts 与 cli.js 的 MIT 声明保留在 `LICENSE`。`longPathAware` 的缺口仍待用户决定。
