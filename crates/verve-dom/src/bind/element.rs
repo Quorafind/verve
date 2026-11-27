@@ -1919,16 +1919,19 @@ const INPUT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "indeterminate",
-        Some(|this, _, cx| get(this, "__indeterminate", cx).map(|v| v.to_boolean().into())),
+        Some(|this, _, cx| {
+            let id = node_of(this)?;
+            Ok(read_dom(cx, |dom| dom.get(id).is_some_and(|n| n.indeterminate)).into())
+        }),
         Some(|this, args, cx| {
-            if let Some(object) = this.as_object() {
-                hidden(
-                    &object,
-                    js_string!("__indeterminate"),
-                    arg(args, 0).to_boolean(),
-                    cx,
-                )?;
-            }
+            let id = node_of(this)?;
+            let on = arg(args, 0).to_boolean();
+            with_dom(cx, |dom| {
+                if let Some(node) = dom.get_mut(id) {
+                    node.indeterminate = on;
+                }
+                dom.mark(id);
+            });
             Ok(JsValue::undefined())
         }),
     ),

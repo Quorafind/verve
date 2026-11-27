@@ -777,7 +777,7 @@ pub(crate) fn kind_of(
         }
         Sort::Checkbox => ControlKind::Checkbox {
             checked: found.checked,
-            indeterminate: false,
+            indeterminate: found.indeterminate,
         },
         Sort::Radio => ControlKind::Radio {
             checked: found.checked,
