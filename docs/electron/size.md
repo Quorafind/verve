@@ -532,3 +532,11 @@ The merged tree after P32 part 2b's first half and P36 (f36d812b4) is 38,404,608
 f36d812b4, `cargo build --release -p verve-gpui --bin electron --features jit` is 38,490,112 bytes against the merged plan's 38,405,632,
 +84,480 bytes, with no new crate: the linked bindings, the worker host and its origin rules in the kernel and verve-dom, the cascade and
 computed-style cache, `removeAttributeNode`, the frame clock. The cap (41,943,040) leaves about 3,452,928 bytes.
+
+## P32: form controls (phase 2, part 2c, the end of the package)
+
+`electron/p32-controls` (part 2c: the colour, date and time pop-ups, the leftovers of parts 1 and 2b and of phase 1, GPUI test-support as a
+dev-dependency only, the forms picture check) merged on `docs/electron-plan` after P41: on its base 9a45ecdf1, `cargo build --release -p
+verve-gpui --bin electron --features jit` is 38,455,808 bytes against the merged plan's 38,405,632, +50,176 bytes, with no new crate in the
+release build (`cargo tree -e normal` gains nothing; Cargo.lock gains dev-only packages). P32 cost 365,056 bytes of its 400 KB in all.
+The merged tree's size is measured by the next merged-tree check.
