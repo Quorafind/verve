@@ -347,7 +347,7 @@ P13 第二段另加两个类型（`msg/page.rs`）：`EditCommand`（`Undo` `Red
 | `ToRendererInput::Choose { select, index }`（`<select>` 下拉弹层选中） | P32 |
 | `ToRendererInput::Files { node, paths }`、`verve_dom::Request::ChooseFiles(FileRequest { node, multiple, accept })`（file 输入问文件；主进程用 P14 的打开对话框，答复经 `Files` 回页面，对话框开着时页面换了文档则丢掉） | P32 |
 | `ToRendererInput::Pick { node, value }`（color/date/time/datetime-local 弹层选定的值；`ControlKind::Date` 增加 `value`；`open_select` 也用于这四种输入框） | P32 |
-| `RendererView.display_list`（`Option<Arc<verve_layout::DisplayList>>`，随 `verve-layout` 接入渲染器时加）；`DisplayList.rasters`、`DisplayList.root`（页面的滚动容器）与进程内唯一的 `revision`、`Hitbox` 的形状、滚动帧 `PushScroll`/`PopScroll`（滚动只改 `Scroller` 的 offset）见 P30 的「契约调整」 | P30 |
+| `RendererView.display_list`（`Option<Arc<verve_layout::DisplayList>>`，随 `verve-layout` 接入渲染器时加）；`DisplayList.rasters`、`DisplayList.root`（页面的滚动容器）与进程内唯一的 `revision`、`Hitbox` 的形状、滚动帧 `PushScroll`/`PopScroll`（滚动只改 `DisplayList.scrolls` 里的偏移（`Scroller` 项不带 offset，见 P33 第二阶段的契约补充））见 P30 的「契约调整」 | P30 |
 | `RendererView.images`（`Arc<verve_layout::ImageTable>`，键是 `ImageKey`，值是 straight-alpha BGRA 的 `ImageFrames`）、`PaintItem::Image.frame`、`Fill::Picture`、`Snapshot.image_sources`/`base_url`（P35，细节见 P35 的「接口契约」）；`DisplayList.vectors`、`DisplayList::same_but_frames`、`Document::commit_canvases`（pub）、`ImageFrames.loops`、`Layout.svg_boxes`、canvas 的键（P35 第二阶段，见 P35 的「第二阶段的契约」）；`DisplayList.chunks`（P33） | P35 / P33 |
 | `Document::set_geometry_provider`、`Geometry`、`OffsetBox`、`GeometryProvider`（P36，`client*`/`offset*`/`offsetParent` 按节点向布局要）；`LayoutEngine::{client_box, offset_box}` | P36 |
 | `FromRenderer::{Protocol, ProtocolPull, ProtocolCancel}`、`ToRenderer::{ProtocolHead, ProtocolChunk, ProtocolEnd}`（页面 `fetch` 自定义 scheme，逐块拉取；见 P16 契约修订） | P16 |

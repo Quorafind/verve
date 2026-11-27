@@ -1,6 +1,6 @@
 # P33 增量渲染与帧调度
 
-**依赖**：P30（P31、P32 合并后再做最后的基准）  **规模**：M  **修改**：`crates/verve-layout/src/incremental.rs`（新）、`impact.rs`（新）、`trace.rs`（新）、`chunks.rs`（新）、`engine.rs`、`display_list.rs`、`props.rs`、`tree.rs`、`flow.rs`、`replaced.rs`、`paint.rs`；`crates/verve-dom/src/absorb.rs`（新）、`dom.rs`、`dom/marks.rs`、`state.rs`、`css/cascade.rs`、`css/styler.rs`、`css/selector.rs`、`animation.rs`、`css/animate.rs`（样式失效）；`crates/verve-gpui/src/dom_element.rs`、`dom_view.rs`、`plan.rs`、`bin/electron.rs`、`bench.rs`（新；任务书写的 `benches/` 改成了 `src/bench.rs`，见「状态」）、`frames.rs`（新）；`crates/verve-electron/src/renderer_guest.rs`（帧时钟）
+**依赖**：P30（P31、P32 合并后再做最后的基准）  **规模**：M  **修改**：`crates/verve-layout/src/incremental.rs`（新）、`shaping.rs`（新）、`place.rs`、`lib.rs`、`impact.rs`（新）、`trace.rs`（新）、`chunks.rs`（新）、`engine.rs`、`display_list.rs`、`props.rs`、`tree.rs`、`flow.rs`、`replaced.rs`、`paint.rs`；`crates/verve-dom/src/absorb.rs`（新）、`dom.rs`、`dom/marks.rs`、`state.rs`、`css/cascade.rs`、`css/styler.rs`、`css/selector.rs`、`animation.rs`、`css/animate.rs`（样式失效）；`crates/verve-gpui/src/dom_element.rs`、`dom_view.rs`、`plan.rs`、`bin/electron.rs`、`bench.rs`（新；任务书写的 `benches/` 改成了 `src/bench.rs`，见「状态」）、`frames.rs`（新）；`crates/verve-electron/src/renderer_guest.rs`（帧时钟）、`beat.rs`、`headless.rs`、`page_layout.rs`；`crates/verve-gpui/src/window.rs`、`shell.rs`、`screenshot.rs`（测试）；`crates/verve-dom/src/layout_provider.rs`、`window_state.rs`；测试 `crates/verve-layout/tests/incremental.rs`、`behavior.rs`、`crates/verve-gpui/tests/real_frames.rs`
 
 ## 目标
 
@@ -123,7 +123,7 @@
 
 **塑形缓存**（`verve-layout/src/shaping.rs`）。`CachedMeasurer` 包着引擎拿到的 `TextMeasurer`：`(文本, FontKey, 字号)` → `Arc<ShapedRun>`，LRU 上限 8 MB（按文本字节与字形个数估算），超出时淘汰最久没用的一批。`letter-spacing` 与 `word-spacing` 不进键：塑形不读它们，加在 `stops_of` 里。`UpdateStats.shaped_runs` 是这次更新里没命中缓存、真正塑形的次数，`cache_hits` 是命中的次数。断行结果按 (块, 可用宽度) 缓存早已在 `Ifc.laid`（一个块的 `Ifc` 在它的内容没变时跨更新保留）。
 
-**滚动偏移移出显示列表项**（P30 契约的变更）。`PaintItem::Scroller` 不再带 `offset`；`DisplayList` 新增 `scrolls: HashMap<NodeId, [f32; 2]>`，是每个「框」（`PushScroll` 的容器）的当前偏移，没有的按 `[0, 0]`。`PushScroll { node }` 的回放、`placed`、`resolved_scrollers`、`wheel`、命中测试都从这张表读，`offset_of`（shell 的预测）照旧优先。**一次纯滚动**（只有框的偏移变了，没有粘性定位的盒，没有选区，变了的容器都是框）引擎不重走 `place` 与绘制器：新列表与旧列表共用同样的 `items`、`chunks`、`rasters`，只有 `scrolls` 与 `revision` 不同，`rebuilt_chunks == 0`、`relayout_nodes == 0`。`rects`、`spans`、`blocks`（几何查询读的、带滚动的坐标）改成第一次被问到才算（`OnceLock`），所以脚本不读几何的滚动一帧里一次 `place` 也不做。有粘性盒、选区、或非框的容器（`overflow: hidden` 被脚本滚动，偏移在项的位置里）仍走 `replace()`。
+**滚动偏移移出显示列表项**（P30 契约的变更）。`PaintItem::Scroller` 不再带 `offset`；`DisplayList` 新增 `scrolls: HashMap<NodeId, [f32; 2]>`，是每个「框」（`PushScroll` 的容器）的当前偏移，没有的按 `[0, 0]`。`PushScroll { node }` 的回放、`placed`、`resolved_scrollers`、`wheel`、命中测试都从这张表读，`offset_of`（shell 的预测）照旧优先。**一次纯滚动**（只有框的偏移变了，没有粘性定位的盒，变了的容器都是框；有选区也一样，选区的矩形相对它所在的块，由绘制器按盒的位置平移，与框的偏移无关，插入点也是选区，编辑器里总有一个）引擎不重走 `place` 与绘制器：新列表与旧列表共用同样的 `items`、`chunks`、`rasters`，只有 `scrolls` 与 `revision` 不同，`rebuilt_chunks == 0`、`relayout_nodes == 0`。`rects`、`spans`、`blocks`（几何查询读的、带滚动的坐标）改成第一次被问到才算（`OnceLock`），所以脚本不读几何的滚动一帧里一次 `place` 也不做。Electron 的渲染器走的是 `PageLayout::settle_scroll`：它不收集全部盒的矩形，只记下偏移、通知观察者，并把文档的**矩形**标成过期（`Document::invalidate_layout` 设 `rects_stale`，**不**丢掉 `laid`）。`laid` 留着，所以每个回合开头的 `Document::ensure_layout`（`publish`、`wheel`、`scroll`、`caret_rect`）在一次纯滚动之后什么也不做，布局提供者（整张 `Layout` 加五张表）不跑。只有读**矩形**的读者看 `rects_stale`：`getBoundingClientRect`、`getClientRects`（`painted`、`fragments_of`）、命中测试、IntersectionObserver，它们才让提供者重新放置（引擎在那时第一次 `place`）。与滚动无关的读者不看它：`scrollTop`/`scrollLeft`（`set_scroll_offsets` 已写进文档）、`scrollWidth`/`scrollHeight`、`client*`/`offset*`、ResizeObserver（只比宽高）、范围与插入点（引擎自己答，引擎自己惰性放置）。`client*`/`offset*` 经 `LayoutEngine::geometry`，它读粘性盒的偏移，所以它们在滚动后的第一次读会让**引擎**放置一次（提供者仍不跑）。`page_layout.rs` 的 `a_wheel_places_nothing_until_a_script_asks_where_a_box_is` 跑 `publish` 开头的 `ensure_layout` 与 `scrollTop`，再断言 `LayoutEngine::is_placed` 为假；`crates/verve-electron/tests/scroll_bench.rs` 量整条路径（`RendererGuest::input`、`tick`、`publish`）。有粘性盒、或非框的容器（`overflow: hidden` 被脚本滚动，偏移在项的位置里）仍走 `replace()`。
 
 ## 接口契约
 
@@ -178,6 +178,29 @@ GPU 合成层/离屏纹理缓存（GPUI 不提供）、多线程布局、平滑�
 - **第三轮（总控的第二次运行之后）**：（1）布局随机测试的编辑删掉了 `#cv`/精灵再去画，是测试的错，现在删除前检查、画布与精灵不进删除集。（2）插槽的备用内容那条测试把规则写在文档样式里，shadow 树里的 `b` 吃不到它，测试的错，规则挪进 shadow 树的 `<style>`。（3）`option` 被删/插入/移动后选中项变了，`option:checked` 落到另一个 option 上，而 `select` 的 `selected` 下标没有标记任何节点：现在 `option`/`optgroup` 的改动、`select`/`optgroup` 子节点列表的改动都把所在的 `select` 整棵重算。其余「改了别的元素的状态」：单选组里同组其它按钮的 `checked` 由 `get_mut` 标记（已有）；`:placeholder-shown`、`:required`、`:disabled` 读节点自己与祖先（`fieldset`）的属性，被改节点整棵重算已覆盖；引擎不支持 `:default`、`:valid`、`:invalid`。（4）空闲页面的 trace 里启动之后没有任何事件，空闲时没有定时器或块的遍历在跑，16→31 ms 的差来自启动尾部与测量本身（PowerShell 取计数器），没有找到代码上的原因。（5）滚动剩下的约 1 ms：分块要为每块做一次 `(node, phase)` 的哈希、绘制器每个持有行内内容的盒向上找块、`replace()` 仍整个 `place` 与重走绘制器；预分配了容量，其余要等不再整张重画。
 - **评审的 NIT**：死代码（`Dom::diff_roots`、`Refreshed` 的 `count`/`all`）已删，`dom.rs` 没有再长。留着的：trace 写入器的几处（每个事件 flush、零事件时的 `]`、`finish` 之后的 span、`--version` 不调 `finish`、`path_flag` 扫应用自己的参数）、`idle_cpu` 的默认目录、计划缓存的戳用异或、`absorb` 的模块名、事件里的脏数与块数、`replace()` 的统计；没有一条影响正确性。
 
+### 第二阶段（步骤 1–3）：做了什么
+
+没有跑任何测试（只有 `cargo check` 与整个工作区的一次 clippy），所有正确性靠总控跑 `incremental`（种子化比较）与 `restyle_oracle`。
+- **步骤 1，重读块**（契约见「契约补充（第二阶段）」）。`Step::Holders`：文字节点的数据、子节点列表变了的行内内容、没有盒的行内元素的任何样式变化（`color`、`font-*`、`background` 在 `span` 上……）与持有该内容的块的 `Layout` 级样式变化（`color` 在块自己上），在条件全部满足时只重读那些块（`Builder::reread_inline`、`incremental::reread/install`），保留盒树与 taffy 树，沿祖先链 `mark_dirty`，再走与 `Full` 同一条 `lay_out`。**没有做**：块级结构（插入、删除、移动盒）仍是 `Full`，因为盒的下标是整个 `BoxTree`、`Laid`、`Placed`、`drawings` 的键，增删盒要整体重排下标，不能跑测试时不敢动；`place` 与绘制器仍整走一遍（所以目标「布局 < 2 ms」只去掉了 `build`（样式读取、盒树、塑形、taffy 树新建），没有去掉 `place`、`settle` 里对全部盒的读取与绘制器），**预期** `text_edit_latency` 渲染器一栏从 270 ms 降到几十毫秒，到不了 2 ms。绘制器的增量（只重出受影响的块）是下一步。
+- **步骤 2，塑形缓存**。`verve-layout/src/shaping.rs`；键没有 `letter-spacing`（塑形不读它）；断行按 (块, 宽度) 缓存本来就在 `Ifc.laid`。GPUI 的 `TextMeasurer` 自己也有一层缓存，所以实机上这一层主要省的是跨页面共享的 `HeadlessMeasurer` 一类的路径与锁。
+- **步骤 3，滚动不重建**。偏移移出 `Scroller` 项，进 `DisplayList.scrolls`；纯滚动（没有粘性盒、变了的都是框，选区不挡）新列表共用旧列表的项，`rebuilt_chunks == 0`，不 `place`、不跑绘制器；几何（`rects`、`spans`、`blocks`）改成第一次被问到才算。`visibility: hidden` 的滚动框原来没有 `Scroller` 项，它的 `PushScroll` 读不到偏移（按 0 回放），现在表里每个框都有。**没有做**：有粘性盒的页面（Obsidian 有）每次滚动仍是 `replace()`；列表本身每次滚动 `clone` 一次 `items`（`Vec`，约几千项，毫秒以内），要零拷贝得把 `items` 改成 `Arc<Vec<_>>`（~15 处使用要改）。
+- **守卫**。`tests/incremental.rs` 的种子化编辑加了：文字节点的数据、`insertBefore`、移动、`color`、`font-size`、删子 `span`、追加文字节点、对三个滚动容器（含粘性与普通）的滚动（含横向）；`same()` 比较 `scrolls`；定向测试数 `relayout_nodes`、`shaped_runs`、`cache_hits`、`rebuilt_chunks == 0`。
+
 ### 基线与优化后数据
 
-（等总控的基线与第一阶段数字，第二阶段填。）
+总控的运行（`p33g`，提交 7024b219f，release，`cargo test --release -p verve-gpui --features jit --lib bench:: -- --ignored --nocapture`），p50：
+
+| | 基线 | 第一阶段后 | 第二阶段（7024b219f） |
+|---|---|---|---|
+| 文字编辑，渲染器（编辑、重算样式、布局、列表） | 270 ms | 271 ms | 16.8 ms（p95 25.3，最大 32.2）；从头布局一次 255.8 ms |
+| 滚动，渲染器 | 7.9 ms | 8.5 ms（p95 10.5） | 0.44 ms（p95 1.28） |
+| 滚动，渲染器 + shell 计划 | | | p50 0.58 ms，p95 1.62 ms |
+| 滚动，shell 计划 | 1.05 ms | 0.37 ms | 0.13 ms |
+| 第一张列表（布局与显示列表） | 240 ms | 248 ms | 262 ms（样式与快照 138.6 ms，脚本 38.2 ms） |
+| 空闲，10 s 的 CPU | 16 ms | 16 ms | 0 ms |
+
+体积：比计划分支多 53,248 字节（P33 共 150 KB 的预算）。测试：`incremental`（16 个种子化运行）、`computed_cache`、`restyle_oracle`、`page_frames`（5 个）、`images`、`jit`、`css_animation`、四个 crate 的全部测试、两个像素对比、clippy、linux-check、逐提交检查都过；Obsidian 的 release 构建 30 s 不崩（0 个 panic），12 s 时打开 Welcome，画面与之前一样。
+
+注意：滚动一栏的 bench 直接调 `apply_scroll`，它没经过 `PageLayout::settle_scroll` 与 `publish`。第二次审查发现，惰性之后 `publish` 开头的 `ensure_layout` 仍因 `laid` 被丢掉而跑一遍完整的布局提供者（比第一次审查之前还多）；现在 `laid` 留着，只有读矩形的才重放（见步骤 3）。走 `RendererGuest` 的 bench 是 `crates/verve-electron/tests/scroll_bench.rs`（三种 `scroll` 处理器：无、读 `scrollTop`、读 `getBoundingClientRect`），**结果待总控运行后填入**。若焦点在可编辑元素里且有选区，`caret_rect` 在每次滚动后会向引擎要范围的矩形，那一回合的引擎放置一次（没有选区或焦点在输入框里则不会）。文字编辑 16.8 ms 里 `place`、`placements`、`rects_of`、`list_for` 仍整树走一遍，是下一步。
+
+`real_frames`（真窗口）的第一次运行失败：失焦的窗口每秒只有一帧（`inactive_frame_interval` 为 1 s），已改为 `None`；被隐藏页面的定时器现在每秒一次（Electron 同样）。数字见该测试，它与 Electron 39.8.10 跑同一份脚本。
