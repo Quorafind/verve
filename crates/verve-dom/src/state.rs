@@ -168,6 +168,8 @@ pub struct State {
     /// Answers the value bytes of a text field under a point, if the page's layout can
     /// ([`crate::Document::set_field_position_provider`]).
     pub field_hook: Option<crate::layout_provider::FieldHook>,
+    /// The provider of [`crate::Document::list_rows`].
+    pub list_hook: Option<crate::layout_provider::ListHook>,
     /// Takes the bytes of a font a page declared, if the page's text can use them
     /// ([`crate::Document::set_font_provider`]).
     pub font_hook: Option<crate::window_state::FontHook>,
@@ -287,6 +289,7 @@ impl State {
             range_hook: None,
             position_hook: None,
             field_hook: None,
+            list_hook: None,
             font_hook: None,
             scroll_extents: HashMap::new(),
             laid: None,

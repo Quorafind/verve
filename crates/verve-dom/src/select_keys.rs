@@ -78,11 +78,18 @@ impl TypeAhead {
 /// the shell is to open.
 #[derive(Default)]
 pub(crate) struct SelectState {
-    typing: Option<(NodeId, TypeAhead)>,
+    pub(crate) typing: Option<(NodeId, TypeAhead)>,
     open: Option<NodeId>,
+    /// The list boxes: where their rows were last pointed at, and a press held on one.
+    pub(crate) lists: crate::list_box::Lists,
 }
 
 impl Document {
+    /// Whether `node` is a select whose keys move its choice: a drop-down or a list box.
+    pub(crate) fn takes_select_keys(&self, node: NodeId) -> bool {
+        self.is_dropdown(node) || self.is_listbox(node)
+    }
+
     /// Whether `node` is a `<select>` that shows one option at a time and is not disabled.
     pub(crate) fn is_dropdown(&self, node: NodeId) -> bool {
         let state = self.state.borrow();
@@ -153,6 +160,9 @@ impl Document {
     /// pop-up unless it follows other letters, anything else goes to the option that starts with
     /// the letters typed in the last second.
     pub(crate) fn select_typed(&self, runtime: &mut verve::Runtime, select: NodeId, text: &str) {
+        if self.is_listbox(select) {
+            return self.list_typed(runtime, select, text);
+        }
         let now = Instant::now();
         let mut typing = match self.view.borrow_mut().select.typing.take() {
             Some((owner, typing)) if owner == select => typing,
@@ -187,8 +197,12 @@ impl Document {
         &self,
         runtime: &mut verve::Runtime,
         select: NodeId,
-        key: &str,
+        key: &Key,
     ) -> bool {
+        if self.is_listbox(select) {
+            return self.list_key(runtime, select, key);
+        }
+        let key = key.key.as_str();
         let target = {
             let state = self.state.borrow();
             let dom = &state.dom;

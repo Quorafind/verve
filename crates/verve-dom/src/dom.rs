@@ -1500,19 +1500,6 @@ impl Dom {
         )
     }
 
-    /// The option a `<select>` has chosen.
-    pub fn selected_option(&self, select: NodeId) -> Option<NodeId> {
-        let options = self.options(select);
-        match self.get(select)?.selected {
-            Some(index) => options.get(index).copied(),
-            None => options
-                .iter()
-                .copied()
-                .find(|o| self.get(*o).is_some_and(|n| n.attr("selected").is_some()))
-                .or_else(|| options.first().copied()),
-        }
-    }
-
     /// Whether `option` is chosen, as a `multiple` select or a drop-down holds it.
     pub fn option_chosen(&self, option: NodeId) -> bool {
         crate::bind::element::option_selected(self, option)

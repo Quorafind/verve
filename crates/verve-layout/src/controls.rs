@@ -521,6 +521,12 @@ fn date_height(kind: DateKind, size: f32) -> f32 {
     }
 }
 
+/// The distance between the rows of the list box `node`; `None` if it is not one.
+pub(crate) fn list_pitch(snapshot: &Snapshot, node: NodeId) -> Option<f32> {
+    (sort_of(snapshot, node) == Some(Sort::Select) && is_list(snapshot, node))
+        .then(|| list_row(snapshot, node))
+}
+
 /// The distance between the rows of a list box: a line of its font and 2px.
 fn list_row(snapshot: &Snapshot, node: NodeId) -> f32 {
     line_height(snapshot, node, font_size(snapshot, node)) + 2.
@@ -724,13 +730,6 @@ fn file_button(snapshot: &Snapshot, node: NodeId, lines: Option<&InlineLayout>) 
 
 fn options_of(snapshot: &Snapshot, select: NodeId) -> Arc<[SelectOption]> {
     let dom = &snapshot.dom;
-    // A list box has no choice until a person or a `selected` attribute makes one, where a
-    // drop-down shows its first option (Chromium's list box shades no row by default).
-    let unchosen = is_list(snapshot, select)
-        && dom.get(select).is_some_and(|n| n.selected.is_none())
-        && dom
-            .get(select)
-            .is_some_and(|n| n.attr("multiple").is_none());
     dom.listed_options(select)
         .into_iter()
         .map(|option| {
@@ -741,11 +740,7 @@ fn options_of(snapshot: &Snapshot, select: NodeId) -> Arc<[SelectOption]> {
             SelectOption {
                 value: dom.option_value(option),
                 label: option_label(snapshot, option),
-                selected: dom.option_chosen(option)
-                    && (!unchosen
-                        || dom
-                            .get(option)
-                            .is_some_and(|n| n.attr("selected").is_some())),
+                selected: dom.option_chosen(option),
                 disabled: dom.option_disabled(option),
                 group,
             }

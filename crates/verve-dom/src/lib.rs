@@ -43,6 +43,7 @@ mod ime;
 mod inner_text;
 mod input;
 mod layout_provider;
+mod list_box;
 mod load;
 mod media;
 mod options;
@@ -61,7 +62,8 @@ mod window_state;
 mod world;
 
 pub use layout_provider::{
-    Boundary, FieldPositionProvider, Layout, LayoutProvider, PositionProvider, RangeProvider,
+    Boundary, FieldPositionProvider, Layout, LayoutProvider, ListRowProvider, ListRows,
+    PositionProvider, RangeProvider,
 };
 pub use update::{Changes, Update};
 pub use window_state::{Align, FontData, FontFaceId, FontOutcome, FontProvider, ScrollRequest};
@@ -681,6 +683,7 @@ impl Document {
         self.state.borrow_mut().forget_nodes(&freed_all, &gone);
         let mut view = self.view.borrow_mut();
         view.computed.forget(&freed_all);
+        view.select.lists.forget(&gone);
         view.changed.retain(|id| !gone.contains(id));
         view.restyled.retain(|id| !gone.contains(id));
         view.partitions.retain(|id| !gone.contains(id));
@@ -1106,7 +1109,7 @@ impl Document {
             );
             if allowed && field {
                 self.insert_into(runtime, target, &key.key, "insertText");
-            } else if allowed && self.is_dropdown(target) {
+            } else if allowed && self.takes_select_keys(target) {
                 self.select_typed(runtime, target, &key.key);
             }
             return;
@@ -1153,10 +1156,10 @@ impl Document {
                 self.acted(moved);
             }
             "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End" | "PageUp"
-            | "PageDown"
-                if self.is_dropdown(target) =>
+            | "PageDown" | " "
+                if self.takes_select_keys(target) =>
             {
-                let moved = self.select_key(runtime, target, &key.key);
+                let moved = self.select_key(runtime, target, key);
                 self.acted(moved);
             }
             "ArrowUp" | "ArrowDown" if field => self.acted(true),

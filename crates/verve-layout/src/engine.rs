@@ -336,6 +336,20 @@ impl LayoutEngine {
         crate::controls::field_hit(&state.snapshot, node, lines, at)
     }
 
+    /// Where the rows of the list box `node` are: the top of its first row while it is not
+    /// scrolled, the distance between rows, and the height of the room they show in, which is
+    /// the content box. `None` for a node that is not a list box with a box.
+    pub fn list_rows(&self, node: NodeId) -> Option<(f32, f32, f32)> {
+        let state = self.state.as_ref()?;
+        let index = *state.tree.by_node.get(&node)?;
+        let pitch = crate::controls::list_pitch(&state.snapshot, node)?;
+        let rect = state.placed.rect[index];
+        let [border_top, _, border_bottom, _] = state.laid.border[index];
+        let [pad_top, _, pad_bottom, _] = state.laid.padding[index];
+        let height = rect.height - border_top - border_bottom - pad_top - pad_bottom;
+        Some((rect.y + border_top + pad_top, pitch, height))
+    }
+
     /// Scrolls the focused text field `node` just far enough that its caret shows, as typing
     /// does. A single line follows the caret sideways (the caret at the right edge once it is
     /// past it, with the paddings after it), a `<textarea>` follows it down the lines (the line
