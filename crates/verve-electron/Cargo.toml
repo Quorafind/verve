@@ -2,6 +2,7 @@
 name = "verve-electron"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 description = "Electron on Verve: the processes, the shell and the messages between them, with every API a native Rust function on Boa."
 publish = false
 

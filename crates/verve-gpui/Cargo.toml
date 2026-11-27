@@ -2,6 +2,7 @@
 name = "verve-gpui"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 description = "The shell of Verve's Electron: GPUI windows that draw what each page's isolate publishes, and nothing else."
 publish = false
 

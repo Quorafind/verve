@@ -2,6 +2,7 @@
 name = "verve-dom"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 description = "A headless web document for Verve: the DOM, CSS's cascade and the window's platform pieces in Rust, so React and DOM-using libraries run unchanged — and a snapshot, input and layout interface for whoever draws it."
 publish = false
 
