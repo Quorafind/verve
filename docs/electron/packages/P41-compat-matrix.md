@@ -139,3 +139,5 @@
 - 已到里程碑 A：主进程无错启动，主窗口（标题 `Obsidian`）打开。「Loading cache...」不是卡死：是级联对 914 个继承的自定义属性逐节点复制、每次布局读取要数秒；已用两个 `perf(dom)` 提交降下。随后卡在 `offsetParent`（对 `body` 也答 `body`，页面里的循环不会结束），已用 `fix(dom)` 权宜修复，P36 合并后换成布局提供者的答案。
 - 已修：`process._linkedBinding('electron_common_v8_util' / 'electron_common_features')`（P10 契约加一行）；`webRequest` 过滤模式接受注册为 `standard` 的自定义协议。
 - 未做：覆盖率表、`prepare.mjs`、场景测试等本包主体；更新器的 RSA 验签（内核 `crypto`，不阻塞）；渲染器启动。
+
+- 里程碑 B、C 已到（工作区出现；输入的文字写到磁盘上的 `Welcome.md`）。里程碑 D（阅读视图）未到：阅读视图由 `animationstart`（`node-inserted` 动画）启动首次渲染，而宿主里任何 CSS 动画都不派发 `animationstart`/`animationend`，见 compat.md 缺口 13。
