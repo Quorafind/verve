@@ -297,8 +297,9 @@ pub(crate) fn shown_text(snapshot: &Snapshot, node: NodeId) -> Option<(String, A
             let (button, label) = file_texts(snapshot, node);
             // The text starts 8px in, and a line of the box's height puts it 3px down, as
             // Chromium's button does inside the content box; an author's padding adds to both.
-            base.insert("text-indent".into(), "8px".into());
             let size = font_size(snapshot, node);
+            let indent = 8. + file_indent(snapshot, node);
+            base.insert("text-indent".into(), format!("{indent}px"));
             let line = FILE_HEIGHT.0 + FILE_HEIGHT.1 * size;
             base.insert("line-height".into(), format!("{line}px"));
             // The button's text, a gap a little narrower than Chromium's 12px, and the label.
@@ -781,12 +782,29 @@ pub(crate) fn kind_of(
             multiple: found.attr("multiple").is_some(),
             button: file_button(snapshot, node, lines),
             inset: ["top", "right", "bottom", "left"].map(|side| {
-                edge(snapshot, node, &format!("padding-{side}"))
-                    + edge(snapshot, node, &format!("border-{side}-width"))
+                let edges = edge(snapshot, node, &format!("padding-{side}"))
+                    + edge(snapshot, node, &format!("border-{side}-width"));
+                // An author's `text-indent` pushes the button along with its text.
+                edges
+                    + if side == "left" {
+                        file_indent(snapshot, node)
+                    } else {
+                        0.
+                    }
             }),
         },
         Sort::Push => return None,
     })
+}
+
+/// How far an author's `text-indent` moves a file input's button and its text (Electron 39.8.10,
+/// `p32g/pick`: 30px puts the button at 38 from the box's left, not at 8 as it is without one).
+fn file_indent(snapshot: &Snapshot, node: NodeId) -> f32 {
+    let units = Units::new(font_size(snapshot, node), 16., snapshot.viewport);
+    let indent = snapshot
+        .style(node, "text-indent")
+        .and_then(|text| pixels(text, &units));
+    indent.unwrap_or(0.).max(0.)
 }
 
 /// The width of a file input's button: the shaped text of its label and 8px on each side.
