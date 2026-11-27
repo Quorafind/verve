@@ -11,7 +11,7 @@ use crate::images::{canvas_key, key_for_url};
 use crate::value::{Dim, Units, length_percent, words};
 
 /// The picture a replaced element shows: an `<img>`'s, or a `<video>`'s poster.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Replaced {
     pub key: ImageKey,
     /// The picture's size in CSS pixels (its pixels over its density).

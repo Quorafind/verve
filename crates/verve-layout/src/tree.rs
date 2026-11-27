@@ -118,10 +118,7 @@ pub(crate) fn build(
     measurer: &Arc<dyn TextMeasurer>,
     fonts: &FontRegistry,
 ) -> BoxTree {
-    let root_font_size = snapshot
-        .style(snapshot.dom.html, "font-size")
-        .and_then(|text| pixels(text, &Units::new(16., 16., snapshot.viewport)))
-        .unwrap_or(16.);
+    let root_font_size = root_font_size(snapshot);
     let mut builder = Builder {
         snapshot,
         root_font_size,
@@ -136,6 +133,40 @@ pub(crate) fn build(
     let mut top = Vec::new();
     builder.visit(snapshot.dom.html, None, None, &mut top);
     builder.finish(snapshot.viewport)
+}
+
+/// What layout and painting read of the element `node`: the style read, the form control's own
+/// sizes put in, and a `<slot>` that no style names given `display: contents`. `areas` are the
+/// grid areas of the box it is an item of, and `flex` is whether that box is a flex or grid
+/// container.
+pub(crate) fn read_props(
+    snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
+    root_font_size: f32,
+    node: NodeId,
+    (areas, flex): (Option<&Areas>, bool),
+) -> BoxProps {
+    let context = ReadContext {
+        snapshot,
+        root_font_size,
+        parent_areas: areas,
+        blockify: flex,
+    };
+    let mut props = read(&context, node);
+    crate::controls::adjust(snapshot, measurer, node, &mut props, flex);
+    let is_slot = snapshot.dom.get(node).and_then(|n| n.tag()) == Some("slot");
+    if is_slot && snapshot.style(node, "display").is_none() {
+        props.display = Display::Contents;
+    }
+    props
+}
+
+/// The font size of the root element, which `rem` is.
+pub(crate) fn root_font_size(snapshot: &Snapshot) -> f32 {
+    snapshot
+        .style(snapshot.dom.html, "font-size")
+        .and_then(|text| pixels(text, &Units::new(16., 16., snapshot.viewport)))
+        .unwrap_or(16.)
 }
 
 impl Builder<'_> {
@@ -154,18 +185,14 @@ impl Builder<'_> {
         if !found.is_element() {
             return;
         }
-        let context = ReadContext {
-            snapshot: self.snapshot,
-            root_font_size: self.root_font_size,
-            parent_areas: areas,
-            blockify: parent.is_some_and(|p| self.boxes[p].props.display.is_flex_or_grid()),
-        };
-        let mut props = read(&context, node);
-        let grows = parent.is_some_and(|p| self.boxes[p].props.display.is_flex_or_grid());
-        crate::controls::adjust(self.snapshot, &*self.measurer, node, &mut props, grows);
-        if found.tag() == Some("slot") && self.snapshot.style(node, "display").is_none() {
-            props.display = Display::Contents;
-        }
+        let flex = parent.is_some_and(|p| self.boxes[p].props.display.is_flex_or_grid());
+        let props = read_props(
+            self.snapshot,
+            &*self.measurer,
+            self.root_font_size,
+            node,
+            (areas, flex),
+        );
         self.unsupported += props.unsupported;
         if props.display.is_transparent() {
             self.visit_children(node, parent, areas, out);

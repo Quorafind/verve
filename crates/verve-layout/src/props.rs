@@ -301,6 +301,57 @@ impl BoxProps {
     pub(crate) fn clips(&self) -> bool {
         self.overflow[0].clips() || self.overflow[1].clips()
     }
+
+    /// Whether `other` is the same box but for its looks: everything but `paint`, `opacity` and
+    /// `input` is equal, so laying the box out again would give what it has. Every field is named
+    /// here, so one that is added and not named is a compile error rather than a stale layout.
+    pub(crate) fn same_but_looks(&self, other: &BoxProps) -> bool {
+        let BoxProps {
+            display,
+            position,
+            float,
+            z_index,
+            order,
+            opacity: _,
+            overflow,
+            translation,
+            sticky,
+            style,
+            paint: _,
+            input: _,
+            isolated,
+            contains_fixed,
+            draws_itself,
+            padding_percent,
+            centre,
+            unsupported,
+            grid_areas,
+            picture,
+            follow,
+            intrinsic,
+            baseline,
+        } = self;
+        *display == other.display
+            && *position == other.position
+            && *float == other.float
+            && *z_index == other.z_index
+            && *order == other.order
+            && *overflow == other.overflow
+            && *translation == other.translation
+            && *sticky == other.sticky
+            && *style == other.style
+            && *isolated == other.isolated
+            && *contains_fixed == other.contains_fixed
+            && *draws_itself == other.draws_itself
+            && *padding_percent == other.padding_percent
+            && *centre == other.centre
+            && *unsupported == other.unsupported
+            && *grid_areas == other.grid_areas
+            && *picture == other.picture
+            && *follow == other.follow
+            && *intrinsic == other.intrinsic
+            && *baseline == other.baseline
+    }
 }
 
 /// What reading a node needs besides the node.
