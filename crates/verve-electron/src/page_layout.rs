@@ -43,6 +43,7 @@ impl PageLayout {
                     .collect(),
                 fragments: engine.fragments().collect(),
                 svg_boxes: engine.svg_boxes().collect(),
+                kept: false,
             }
         })));
         // What `client*` and `offset*` read of an element is asked of the engine at the read.
