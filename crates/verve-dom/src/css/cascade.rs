@@ -488,8 +488,16 @@ impl<'a> Walk<'a> {
         if cascading.hidden {
             style.insert("display".into(), "none".into());
         }
+        // What a node inherits is resolved already, so only a node that declares a custom
+        // property or a `var()` has anything to work out; the rest would copy every inherited
+        // custom property (a theme has hundreds) to find them unchanged.
+        let varied = matched
+            .iter()
+            .any(|(_, d)| d.name.starts_with("--") || d.value.contains("var("));
         let font = apply(&mut style, matched, inherited, cascading.revert);
-        resolve_variables(&mut style, inherited);
+        if varied || style.keys().any(|key| key.starts_with('\u{0}')) {
+            resolve_variables(&mut style, inherited);
+        }
         normalize_colors(&mut style, &mut self.memo.colors);
         font.open(&mut style);
         let root = if cascading.root {
