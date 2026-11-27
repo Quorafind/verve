@@ -321,4 +321,9 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 - 步骤 5：`docs/electron/replace-installed-app.md`（路径 C 在 packager 产出的 win32 应用上验证过）、`.github/workflows/electron-release.yml`（YAML 能解析，没有运行；`npm publish --dry-run` 只在 CI 里）、路径 B 对本地 `127.0.0.1` 镜像的实测（URL 与 `SHASUMS256.txt` 格式见第 5 节表中 `@electron/get` 一行）。
 - 手工清单补充：用 electron-builder 装好安装包后启动应用（没有运行安装程序）；macOS 上 `electron-builder --mac`、签名与公证；P41 L1 示例应用上的路径 C。
 
-- 许可：用户定为 MIT OR Apache-2.0（plan 分支 86c537347 加了根目录的 `LICENSE-MIT`、`LICENSE-APACHE`）。两个 npm 包的 `license` 字段、随包的两份文本、`dist/` 里的 `LICENSE`/`LICENSE-MIT`/`LICENSE-APACHE` 已按此更新；官方 electron.d.ts 与 cli.js 的 MIT 声明保留在 `LICENSE`。`longPathAware` 的缺口仍待用户决定。
+- 许可：用户定为 MIT OR Apache-2.0（plan 分支 86c537347 加了根目录的 `LICENSE-MIT`、`LICENSE-APACHE`）。两个 npm 包的 `license` 字段、随包的两份文本、`dist/` 里的 `LICENSE`/`LICENSE-MIT`/`LICENSE-APACHE` 已按此更新；官方 electron.d.ts 与 cli.js 的 MIT 声明保留在 `LICENSE`。GPUI 的清单与官方 Electron 的等价（见第 6 节），不再有待决事项。
+
+### 检查点 3（`.asar` 参数与拖放）
+
+- `electron <file.asar>` 与 `electron <file.asar>\sub` 把归档当文件夹运行（`launcher::target_of` 经 `verve-asar` 的 overlay 看路径；观测与错误见第 12.1 节）。`package.json` 解析不了的文件夹或归档现在报 `Unable to parse …`（文件夹原先悄悄忽略）。名为 `.asar` 却不是归档的文件仍按脚本处理（Electron 的 `fs` 如此）。单元测试在 `launcher.rs`，无头测试 `hello_packed_in_an_asar_runs_as_the_folder_does` 用 `tests/electron/packed/hello.asar`（`asar-pack.mjs` 打的）。以这种方式起的归档不校验文件摘要。
+- 默认应用的拖放：Electron 39.8.10 的默认应用没有（第 12.2 节），所以是 Verve 的增补：欢迎页（仅它，带 `nodeIntegration`）的脚本在收到 `.asar`/文件夹/`package.json` 时 `spawn(process.execPath, [路径])`，1.5 秒内失败就把 stderr 显示在页面上，否则关闭窗口。未做自动化测试（无头壳不能合成带路径的系统拖放）：放进手工清单——把 `.asar`、文件夹、`package.json` 各拖一次，再拖一个坏的看页面上的错误。
