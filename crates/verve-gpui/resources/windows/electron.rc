@@ -1,9 +1,10 @@
 // The resources of electron.exe: the icon an app without its own shows, and the version
 // information that rcedit (electron-builder, @electron/packager) rewrites. The numbers are
-// Electron's API version, which `crates/verve-electron/src/fuses.rs` checks against
+// Electron's API version, which `crates/verve-gpui/tests/release_exe.rs` checks against
 // `ELECTRON_VERSION`. There is no manifest here: GPUI's own build script links one into every
 // executable on Windows (PerMonitorV2, Common Controls 6, Win10, asInvoker, SegmentHeap), and a
-// second one is a duplicate-resource link error. It lacks only `longPathAware`.
+// second one is a duplicate-resource link error. It lacks `disableWindowFiltering`, which
+// Electron 39.8.10's has (docs P40, section 6), and has no `longPathAware`, which Electron's has not either.
 
 1 ICON "electron.ico"
 
