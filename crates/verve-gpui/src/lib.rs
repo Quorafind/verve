@@ -29,6 +29,7 @@ pub mod keymap;
 mod link;
 mod menu;
 mod native;
+mod picker;
 mod pictures;
 mod plan;
 mod platform;
