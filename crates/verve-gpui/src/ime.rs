@@ -22,9 +22,7 @@ use crate::dom_view::DomState;
 /// The element of the page that takes text from an input method: the focused field or editing
 /// host, if there is one.
 pub(crate) fn editable_focus(snapshot: &Snapshot) -> Option<NodeId> {
-    let dom = &snapshot.dom;
-    let focused = dom.focused.filter(|id| dom.is_connected(*id))?;
-    cursor::takes_text(snapshot, focused).then_some(focused)
+    cursor::focused_field(snapshot).map(|field| field.node)
 }
 
 /// The draft of the field with the keyboard, as the page last published it.
@@ -220,13 +218,10 @@ impl EntityInputHandler for ImeBridge {
 /// `<textarea>` (its lines would need the point's y as well).
 fn index_at(state: &DomState, point: Point<Pixels>) -> Option<usize> {
     let snapshot = state.snapshot.as_ref()?;
-    let node = editable_focus(snapshot)?;
-    let found = snapshot.dom.get(node)?;
-    let draft = found.draft.as_ref()?;
-    let kind = found.attr("type").unwrap_or_default();
-    if found.tag() != Some("input") || kind.eq_ignore_ascii_case("password") {
-        return None;
-    }
+    let field =
+        cursor::focused_field(snapshot).filter(|field| field.is_input() && !field.password())?;
+    let node = field.node;
+    let draft = snapshot.dom.get(node)?.draft.as_ref()?;
     if draft.text().is_empty() {
         return Some(0);
     }
@@ -268,12 +263,7 @@ fn boundary_near(glyphs: &[verve_layout::PlacedGlyph], end: usize, across: f32) 
 /// Whether the field with the keyboard takes an input method: Chromium turns it off for a
 /// password field (from its source; hidden windows cannot show it).
 pub(crate) fn accepts_ime(snapshot: &Snapshot) -> bool {
-    let Some(id) = editable_focus(snapshot) else {
-        return false;
-    };
-    let kind = snapshot.dom.get_attr(id, "type").unwrap_or_default();
-    !(snapshot.dom.get(id).and_then(|n| n.tag()) == Some("input")
-        && kind.eq_ignore_ascii_case("password"))
+    cursor::focused_field(snapshot).is_some_and(|field| field.accepts_ime())
 }
 
 #[cfg(test)]

@@ -130,7 +130,7 @@ impl Echo {
             _ => return false,
         };
         let before = (self.node, self.edits.len());
-        let field = view.and_then(echoable);
+        let field = view.and_then(echoable).map(|field| field.node);
         match (edit, field) {
             _ if job == 0 => self.block(UNKNOWN),
             _ if self.blocked_until == UNKNOWN => self.block(job),
@@ -186,35 +186,24 @@ impl Echo {
         view: &Snapshot,
         measurer: &dyn TextMeasurer,
     ) -> Option<DisplayList> {
-        let node = self.node.filter(|node| echoable(view) == Some(*node))?;
-        let mut draft = view.dom.get(node)?.draft.clone()?;
+        let field = echoable(view).filter(|field| self.node == Some(field.node))?;
+        let mut draft = view.dom.get(field.node)?.draft.clone()?;
         for (_, edit) in &self.edits {
             edit.apply(&mut draft);
         }
-        let kind = view.dom.get_attr(node, "type").unwrap_or_default();
-        let password = kind.eq_ignore_ascii_case("password");
-        redraw(list, (node, password), &draft, measurer)
+        redraw(list, (field.node, field.password()), &draft, measurer)
     }
 }
 
 /// The field with the keyboard, if it is one that can be echoed: a single-line text `<input>`
 /// with nothing selected, no `maxlength`, and neither read-only nor disabled.
-fn echoable(snapshot: &Snapshot) -> Option<NodeId> {
-    let node = crate::ime::editable_focus(snapshot)?;
-    let dom = &snapshot.dom;
-    let found = dom.get(node)?;
-    let kind = dom
-        .get_attr(node, "type")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let typed = matches!(
-        kind.as_str(),
-        "" | "text" | "search" | "url" | "tel" | "email" | "password"
-    );
+fn echoable(snapshot: &Snapshot) -> Option<crate::cursor::Field> {
+    let field = crate::cursor::focused_field(snapshot).filter(crate::cursor::Field::echoable)?;
+    let found = snapshot.dom.get(field.node)?;
     let draft = found.draft.as_ref()?;
     let plain = !draft.has_selection() && draft.marked().is_none();
     let free = found.attr("maxlength").is_none() && found.attr("disabled").is_none();
-    (found.tag() == Some("input") && typed && plain && free).then_some(node)
+    (plain && free).then_some(field)
 }
 
 /// What a placeholder is drawn in, which a typed character is not.
