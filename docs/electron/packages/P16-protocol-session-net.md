@@ -348,7 +348,7 @@ HTTP 缓存（`clearCache` resolve、`getCacheSize` 返回 0）、Chromium Cooki
     页面的 `fetch` 与 XHR 都是 `resourceType: 'xhr'`；重定向的各跳共用一个 `id`；主进程的请求没有 `frame`/`webContents`/`webContentsId`，其 `referrer` 为 `''`；`timestamp` 是毫秒级的浮点时间；
     请求头名是大写词首（`User-Agent`），响应头值是数组；`statusLine` 形如 `HTTP/1.1 200 OK`；`uploadData` 是 `[{ type: 'rawData', bytes: Buffer }]`；通知阶段的监听器只收到 `details`。
   - `webRequest` 的错误：`onX(5)` 是 `TypeError: Must pass null or a Function`；filter 没有 `urls` 数组是 `TypeError: Parameter 'filter' must have property 'urls'.`；坏模式是 `TypeError: Invalid url pattern nonsense: Missing scheme separator.`
-    （模式解析的其余文本取自 `electron.exe` 里的字符串表：`Invalid scheme.`、`Wrong scheme type.`、`Host can not be empty.`、`Invalid host wildcard.`、`Empty path.`、`Invalid port.`、`Invalid host.`）。
+    （模式解析的其余文本取自 `electron.exe` 里的字符串表：`Invalid scheme.`、`Wrong scheme type.`（注册为 `standard` 的自定义协议除外，Electron 接受 `app://*/*`）、`Host can not be empty.`、`Invalid host wildcard.`、`Empty path.`、`Invalid port.`、`Invalid host.`）。
   - 取消的请求在页面里是 `TypeError: Failed to fetch`；`redirectURL` 的跳转被 `fetch` 当作重定向（`response.redirected === true`，`response.url` 是新地址）；
     `onBeforeSendHeaders` 里改的头到达服务器；`onHeadersReceived` 改的响应头页面读得到。
 
