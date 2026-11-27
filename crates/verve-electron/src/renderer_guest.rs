@@ -66,6 +66,11 @@ pub struct RendererGuest {
     drop_effect: Option<verve_dom::DropEffect>,
     /// The app's folder or `app.asar`: where a page that is not a `file:` page resolves modules.
     app_path: PathBuf,
+    /// Whether the last view said the page wants frames: a change of it is published, so that
+    /// the shell stops (or starts) sending them.
+    said_wants_frame: bool,
+    /// When the page's timers last ran: a page that is out of sight runs them once a second.
+    timers_ran: Instant,
 }
 
 impl RendererGuest {
@@ -107,10 +112,9 @@ impl RendererGuest {
             &mut runtime,
             Options {
                 loader: Some(Box::new(loader.clone())),
-                // The page's own timers beat the frames (60 Hz while a callback or an animation
-                // waits, none while the window is not drawn): no shell sends `Frame` yet, so on
-                // the host's clock `requestAnimationFrame` and CSS animation events never ran.
-                frames: FrameClock::Timer,
+                // Frames come from the shell's display (GPUI's next frame of the window), as
+                // `Frame`; `wants_frame` in the published view says when one is wanted.
+                frames: FrameClock::Host,
                 dark,
                 standard_schemes: crate::hub::scheme_names(&network.privileged, |p| p.standard),
                 secure_schemes: crate::hub::scheme_names(&network.privileged, |p| p.secure),
@@ -138,6 +142,8 @@ impl RendererGuest {
             log: Arc::clone(hub.log()),
             drop_effect: None,
             app_path: hub.options().app_path.clone(),
+            said_wants_frame: false,
+            timers_ran: Instant::now(),
         }
     }
 
@@ -355,10 +361,15 @@ impl RendererGuest {
                 self.document.set_visibility(&mut self.runtime, hidden);
                 self.images.set_hidden(hidden, Instant::now());
             }
-            // The page beats its own frames (`FrameClock::Timer`, above): a `Frame` from a shell
-            // that sends them would tick it a second time, so it is ignored until P33 switches
-            // the page to the host's clock.
-            ToRendererInput::Frame { .. } => {}
+            // The shell's display is ready for a frame: the callbacks run and animations move
+            // on, on the renderer's own clock (the shell's `now` is on another one).
+            // A page that is out of sight runs no frames, whatever a late `Frame` says.
+            ToRendererInput::Frame { .. } => {
+                if !self.document.is_hidden() {
+                    let now = verve::now(self.runtime.context());
+                    self.document.frame(&mut self.runtime, now);
+                }
+            }
             ToRendererInput::Drag(drag) => self.drag(drag),
             ToRendererInput::ClipboardContents { call, data } => {
                 self.document
@@ -471,6 +482,9 @@ impl RendererGuest {
                     verve_dom::Request::Reload => FromRenderer::Reload {
                         url: self.document.url(),
                     },
+                    // The renderer reads `wants_frame` and the shell sends `Frame`: the main
+                    // process has no use for a request on every `requestAnimationFrame`.
+                    verve_dom::Request::Frame => continue,
                     other => FromRenderer::Dom(other),
                 });
             }
@@ -552,7 +566,15 @@ impl Guest for RendererGuest {
     type Event = FromRenderer;
 
     fn tick(&mut self) {
-        beat::run(&mut self.runtime);
+        // A page out of sight (`backgroundThrottling` on) has its `setTimeout` and `setInterval`
+        // timers once a second, and everything else as usual; shown again they run at once, as
+        // this is the turn that follows the `Visibility` message.
+        if self.document.is_hidden() && self.timers_ran.elapsed() < beat::HIDDEN_BEAT {
+            beat::run_held(&mut self.runtime);
+        } else {
+            beat::run(&mut self.runtime);
+            self.timers_ran = Instant::now();
+        }
         self.pump();
         // The page lays itself out and nobody reports the boxes: the observers hear once per
         // turn, after the timers, the frames and what the loader ran, and what their callbacks
@@ -562,7 +584,11 @@ impl Guest for RendererGuest {
     }
 
     fn next_due(&self) -> Option<Duration> {
-        let due = beat::next_due(&self.runtime);
+        let held = self
+            .document
+            .is_hidden()
+            .then(|| beat::HIDDEN_BEAT.saturating_sub(self.timers_ran.elapsed()));
+        let due = beat::next_due_held(&self.runtime, held);
         // What the loader answers at once is taken before this is asked. What is left comes
         // from the main process (a custom scheme: its answer is a job, which wakes the page)
         // or from the network (looked at soon, since nothing says when it arrives).
@@ -611,11 +637,22 @@ impl Guest for RendererGuest {
         let (images, new_images) = self.images.table();
         let (list, moved) = self.images.animate(&list, Instant::now());
         let open_select = self.document.take_open_select();
-        let wanted = ran || changed || new_list || new_images || moved || open_select.is_some();
+        // The shell sends frames while the view says the page wants them, so a page that is out
+        // of sight wants none, and a change of what it wants is published.
+        let wants_frame = self.document.wants_frame() && !self.document.is_hidden();
+        let flipped = std::mem::replace(&mut self.said_wants_frame, wants_frame) != wants_frame;
+        let wanted = ran
+            || changed
+            || new_list
+            || new_images
+            || moved
+            || open_select.is_some()
+            || wants_frame
+            || flipped;
         wanted.then(|| RendererView {
             applied,
             update: Some(update),
-            wants_frame: self.document.wants_frame(),
+            wants_frame,
             cursor: None,
             ime_rect: self
                 .document

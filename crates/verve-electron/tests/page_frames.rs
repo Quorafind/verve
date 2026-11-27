@@ -1,5 +1,6 @@
-//! `requestAnimationFrame` callbacks and CSS animation events run in a page of the app: the
-//! page's own 60 Hz timers beat the frames, since no shell sends a frame for a page. Obsidian's
+//! `requestAnimationFrame` callbacks and CSS animation events run in a page of the app: the shell
+//! sends the page a `Frame` while it wants one (the headless shell on a 16 ms gate, the GPUI shell
+//! at the display's next frame, or on a timer for a window it does not draw). Obsidian's
 //! reading view starts its first render from an `animationstart`, so without frames it stayed
 //! blank. The page below is written from scratch for the test.
 #![allow(clippy::unwrap_used)]
@@ -158,10 +159,10 @@ fn a_transition_set_only_by_an_inline_style_runs() {
     assert!(app.run_until(heard, TIMEOUT), "the transition ended");
 }
 
-/// The page beats its own frames, so a `Frame` from a shell that sends them is ignored: the
-/// timestamp of the first frames is the page's own clock, not the one the message carried.
+/// The renderer runs the page's frames on its own clock, whatever `now` the shell's message
+/// carried: the timestamp of the first frames is `performance.now()`'s, not the message's.
 #[test]
-fn a_frame_message_does_not_tick_a_page_that_beats_its_own() {
+fn a_frame_message_ticks_a_page_on_the_renderers_own_clock() {
     let (app, page) = window_with("");
     app.hub.input(page, ToRendererInput::Frame { now: 1.0e9 });
     app.hub.input(page, ToRendererInput::Frame { now: 2.0e9 });
@@ -169,5 +170,52 @@ fn a_frame_message_does_not_tick_a_page_that_beats_its_own() {
     assert_eq!(
         app.eval_renderer(page, "stamps.every((t) => t < 1e8)"),
         "true"
+    );
+}
+
+/// Chromium throttles a hidden page's `setTimeout` and `setInterval` to one a second, and nothing
+/// else: a message channel, an image's `load` and `setImmediate` run as fast as in a shown page
+/// (a 20-hop ping-pong takes a few milliseconds; React's scheduler and an image preloader live on
+/// these). The window is `paintWhenInitiallyHidden: false`, so its page is hidden.
+#[test]
+fn a_hidden_page_throttles_only_its_script_timers() {
+    let (app, page) = window_with(
+        ", paintWhenInitiallyHidden: false, webPreferences: { nodeIntegration: true, contextIsolation: false }",
+    );
+    assert_eq!(app.eval_renderer(page, "document.hidden"), "true");
+    // Let a held beat pass, so what follows is not just riding the first one.
+    let_pass(&app, 100);
+    app.eval_renderer(
+        page,
+        "window.ticks = 0; window.pong = -1; window.loads = -1; window.later = -1; \
+         setInterval(() => ticks++, 100); \
+         { const c = new MessageChannel(); let k = 0; const t = performance.now(); \
+           c.port1.onmessage = () => { if (++k < 20) c.port2.postMessage(0); else pong = performance.now() - t; }; \
+           c.port2.postMessage(0); } \
+         { let k = 0; const t = performance.now(); const gif = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='; \
+           const next = () => { const i = new Image(); i.onload = () => { if (++k < 6) next(); else loads = performance.now() - t; }; i.src = gif; }; next(); } \
+         { const t = performance.now(); let k = 0; \
+           const again = () => { if (++k < 20) setImmediate(again); else later = performance.now() - t; }; setImmediate(again); } \
+         0",
+    );
+    let done = |app: &App| {
+        ["pong", "loads", "later"]
+            .iter()
+            .all(|name| app.eval_renderer(page, name).parse::<f64>().unwrap_or(-1.) >= 0.)
+    };
+    assert!(
+        app.run_until(done, Duration::from_millis(900)),
+        "a message ping-pong, an image chain and setImmediate chain finished within 0.9 s hidden: pong {} loads {} later {}",
+        app.eval_renderer(page, "pong"),
+        app.eval_renderer(page, "loads"),
+        app.eval_renderer(page, "later"),
+    );
+    let pong: f64 = app.eval_renderer(page, "pong").parse().unwrap();
+    assert!(pong < 300., "20 hops took {pong} ms hidden");
+    let_pass(&app, 1300);
+    let ticks: u32 = app.eval_renderer(page, "ticks").parse().unwrap();
+    assert!(
+        (1..=3).contains(&ticks),
+        "a hidden page's setInterval(100) fired {ticks} times in about 2 s: once a second"
     );
 }

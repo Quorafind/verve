@@ -405,6 +405,13 @@ impl Shell {
                 continue;
             };
             window.note_document(generation, cx);
+            if view.wants_frame {
+                let throttled = self
+                    .hub
+                    .preferences_of(window.contents)
+                    .is_none_or(|prefs| prefs.background_throttling);
+                window.ask_frame(throttled, cx);
+            }
             if let Some(update) = &view.update {
                 window.show_page(update.snapshot.clone(), (view.ime_rect, view.applied), cx);
             }
