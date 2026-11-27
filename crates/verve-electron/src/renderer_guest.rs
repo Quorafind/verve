@@ -5,6 +5,7 @@
 //! Nothing here calls the shell or the main process; what a page wants of them leaves as events
 //! through the Hub, which is what keeps the page from ever holding anyone else up.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -63,6 +64,8 @@ pub struct RendererGuest {
     log: Arc<Log>,
     /// What a drop from the system would do now, for the shell's cursor.
     drop_effect: Option<verve_dom::DropEffect>,
+    /// The app's folder or `app.asar`: where a page that is not a `file:` page resolves modules.
+    app_path: PathBuf,
 }
 
 impl RendererGuest {
@@ -101,12 +104,13 @@ impl RendererGuest {
             &mut runtime,
             Options {
                 loader: Some(Box::new(loader.clone())),
-                // The shell says when a frame is drawn: there are no timers to drive
-                // `requestAnimationFrame` on a page nobody draws.
-                frames: FrameClock::Host,
+                // The page's own timers beat the frames (60 Hz while a callback or an animation
+                // waits, none while the window is not drawn): no shell sends `Frame` yet, so on
+                // the host's clock `requestAnimationFrame` and CSS animation events never ran.
+                frames: FrameClock::Timer,
                 dark,
-                standard_schemes: renderer_net::scheme_names(&network.privileged, |p| p.standard),
-                secure_schemes: renderer_net::scheme_names(&network.privileged, |p| p.secure),
+                standard_schemes: crate::hub::scheme_names(&network.privileged, |p| p.standard),
+                secure_schemes: crate::hub::scheme_names(&network.privileged, |p| p.secure),
                 cookies: Some(network.cookies),
                 permissions: Some(Box::new(permissions)),
                 ..Options::default()
@@ -130,6 +134,7 @@ impl RendererGuest {
             url: String::new(),
             log: Arc::clone(hub.log()),
             drop_effect: None,
+            app_path: hub.options().app_path.clone(),
         }
     }
 
@@ -333,9 +338,10 @@ impl RendererGuest {
                 self.document.set_visibility(&mut self.runtime, hidden);
                 self.images.set_hidden(hidden, Instant::now());
             }
-            ToRendererInput::Frame { now } => {
-                self.document.frame(&mut self.runtime, now);
-            }
+            // The page beats its own frames (`FrameClock::Timer`, above): a `Frame` from a shell
+            // that sends them would tick it a second time, so it is ignored until P33 switches
+            // the page to the host's clock.
+            ToRendererInput::Frame { .. } => {}
             ToRendererInput::Drag(drag) => self.drag(drag),
             ToRendererInput::ClipboardContents { call, data } => {
                 self.document
@@ -395,20 +401,35 @@ impl RendererGuest {
         self.collect();
     }
 
-    /// A page's `require` resolves relative names against the folder of the page, as Electron's
-    /// does for a `file:` page: the `require` the page was given at first resolves them against
+    /// A page's `require` resolves names as Electron's does. A `file:` page's looks from the
+    /// folder of the page. Any other page (`app://`, `https:`) finds packages in the app's
+    /// `node_modules` and takes a relative path from the working directory (observed in
+    /// Electron 39.8.10). The `require` the page was given at first resolves everything against
     /// the working directory, and is replaced once the page's address is known.
     fn require_from(&mut self, url: &str) {
         let prefs = &self.prefs;
         if !preload::page_has_node(prefs) || prefs.sandbox {
             return;
         }
-        if let Some(folder) = preload::page_folder(url) {
-            let require = self.runtime.global_require_in(&folder);
-            let context = self.runtime.context();
-            let defined = preload::define_page_node(context, require, url, &folder);
-            api::define::report(context, defined);
-        }
+        let folder = preload::page_folder(url);
+        let require = match &folder {
+            Some(folder) => self.runtime.global_require_in(folder),
+            None => {
+                let app = self.runtime.global_require_in(&self.app_path.clone());
+                let cwd = self.runtime.global_require();
+                let context = self.runtime.context();
+                match preload::split_require(context, &app, &cwd) {
+                    Ok(require) => require,
+                    Err(error) => {
+                        verve::report(context, &error);
+                        app
+                    }
+                }
+            }
+        };
+        let context = self.runtime.context();
+        let defined = preload::define_page_node(context, require, url, folder.as_deref());
+        api::define::report(context, defined);
     }
 
     /// Takes what has arrived for the page and moves its load on.
@@ -562,6 +583,7 @@ impl Guest for RendererGuest {
         self.layout
             .show_selection(&mut self.runtime, &self.document);
         let update = self.document.update();
+        self.document.wake_frames(&mut self.runtime);
         let changed = !update.changes.is_empty();
         let (list, new_list) = self.layout.list();
         self.images.sync(

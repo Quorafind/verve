@@ -436,7 +436,7 @@ pub trait ShellPort: Send + Sync {
 - `MainGuest::new(hub, entry)`：建 `verve::Runtime`（只建，不跑脚本；`MainGuest::run(entry)` 是 Hub 发的第一个
   job）；`process.type = 'browser'`；`define_builtin_lazy("electron", api::main_module)`；`tick` 里依次：处理入站消息队列 → `run_due` →
   `run_workers` → 微任务。`next_due` 合并 Runtime 的定时器和入站消息。
-- `RendererGuest::new(hub, contents, prefs)`：建 Runtime + `verve_dom::install(Options{ frames: FrameClock::Host, .. })`；
+- `RendererGuest::new(hub, contents, prefs)`：建 Runtime + `verve_dom::install(Options{ frames: FrameClock::Timer, .. })`（页面自己的 60 Hz 定时器出帧，窗口不绘制时不出；没有 shell 发 `Frame`，在 P33 让 shell 发 `Frame` 的同一个改动里改回 `FrameClock::Host`；在此之前客户端收到的 `ToRendererInput::Frame` 被忽略，免得与定时器重复出帧）；
   `process.type = 'renderer'`；`define_builtin_lazy("electron", api::renderer_module)`；`publish` 返回
   `RendererView`（只在 `Document::update()` 有变化或 `ran` 时）。
 - 退出条件（与 Electron 一致）：`app.quit()` 或最后一个窗口关闭且无 `window-all-closed` 监听者时
@@ -510,7 +510,7 @@ Electron 有几十个类、几百个方法，绝大多数是"校验参数 → �
   （`Hub`、`ShellPort`、`RendererHandle`）。窗口与页面的对应只有 Hub 记。
 - **两个 Guest**：`MainGuest`：`ProcessInfo { process_type: "browser", exit: ExitBehavior::Host(→ Hub::shutdown) }`，
   控制台走标准输出/错误；入口脚本是 Hub 发给它的第一个 job（isolate 与句柄先就位）。`RendererGuest::new(hub, contents,
-  prefs)`：`process_type: "renderer"`，`verve_dom::install(FrameClock::Host)`，控制台行变成 `FromRenderer::Console`，`data:` URL
+  prefs)`：`process_type: "renderer"`，`verve_dom::install(FrameClock::Timer)`（见上，P33 改回 `Host`），控制台行变成 `FromRenderer::Console`，`data:` URL
   走 `verve::encoding::data_url`。两者的 `Runtime::set_waker` 接的是 `Isolate::poker()`；共用的节拍在 `beat.rs`。
 - **线程的生死**：`Hub::shutdown` 打断并丢掉所有 isolate（主进程、每个页面），线程随之结束并放开 `Arc<Hub>`；
   isolate 的 `Health` 在唤醒时读：主进程死 → `shutdown(1)`，页面死 → 一次 `Gone { Crashed }`。

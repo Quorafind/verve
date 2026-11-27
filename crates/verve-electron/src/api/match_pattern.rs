@@ -6,7 +6,7 @@
 use url::Url;
 
 /// The schemes a pattern may name besides `*`: Chromium's list of valid ones. A custom scheme
-/// is `Wrong scheme type.`
+/// is `Wrong scheme type.` unless the app registered it as `standard`.
 const SCHEMES: &[&str] = &[
     "http",
     "https",
@@ -56,12 +56,13 @@ struct Parts {
 }
 
 impl Pattern {
-    /// Reads `text`; `Err` is the reason Chromium gives.
+    /// Reads `text`; `Err` is the reason Chromium gives. `standard` are the custom schemes the
+    /// app registered as standard: Electron 39.8.10 accepts `app://*/*` for one of them.
     ///
     /// # Errors
     ///
     /// Why the text is not a pattern.
-    pub fn parse(text: &str) -> Result<Self, &'static str> {
+    pub fn parse(text: &str, standard: &[String]) -> Result<Self, &'static str> {
         if text == "<all_urls>" {
             return Ok(Self { parts: None });
         }
@@ -77,7 +78,7 @@ impl Pattern {
         let scheme = scheme.to_ascii_lowercase();
         let scheme = if scheme == "*" {
             Scheme::Web
-        } else if SCHEMES.contains(&scheme.as_str()) {
+        } else if SCHEMES.contains(&scheme.as_str()) || standard.contains(&scheme) {
             Scheme::Named(scheme)
         } else {
             return Err("Wrong scheme type.");
@@ -211,16 +212,17 @@ impl Patterns {
         }
     }
 
-    /// Reads `urls` (each a pattern) and the `types` they are limited to.
+    /// Reads `urls` (each a pattern) and the `types` they are limited to; `standard` are the
+    /// custom schemes registered as standard, which a pattern may name.
     ///
     /// # Errors
     ///
     /// The text Electron's `TypeError` carries, for the first pattern that is not one.
-    pub fn parse(urls: &[String], types: Vec<String>) -> Result<Self, String> {
+    pub fn parse(urls: &[String], types: Vec<String>, standard: &[String]) -> Result<Self, String> {
         let mut list = Vec::new();
         for url in urls {
-            let pattern =
-                Pattern::parse(url).map_err(|why| format!("Invalid url pattern {url}: {why}"))?;
+            let pattern = Pattern::parse(url, standard)
+                .map_err(|why| format!("Invalid url pattern {url}: {why}"))?;
             list.push(pattern);
         }
         Ok(Self { list, types })
@@ -238,7 +240,7 @@ mod tests {
     use super::*;
 
     fn ok(pattern: &str, url: &str) -> bool {
-        Pattern::parse(pattern)
+        Pattern::parse(pattern, &[])
             .unwrap()
             .matches(&Url::parse(url).unwrap())
     }
@@ -271,10 +273,14 @@ mod tests {
 
     #[test]
     fn a_text_that_is_no_pattern_says_why_in_chromiums_words() {
-        let why = |text: &str| Pattern::parse(text).unwrap_err();
+        let why = |text: &str| Pattern::parse(text, &[]).unwrap_err();
         assert_eq!(why("foo"), "Missing scheme separator.");
         assert_eq!(why("*"), "Missing scheme separator.");
         assert_eq!(why("app://*/*"), "Wrong scheme type.");
+        let standard = vec!["app".to_owned()];
+        let pattern = Pattern::parse("app://*/*", &standard).unwrap();
+        assert!(pattern.matches(&Url::parse("app://example.test/a/b.js").unwrap()));
+        assert!(!pattern.matches(&Url::parse("https://example.test/a").unwrap()));
         assert_eq!(why("http://host"), "Empty path.");
         assert_eq!(why("http:///x"), "Host can not be empty.");
         assert_eq!(why("*://*foo/*"), "Invalid host wildcard.");
@@ -285,10 +291,10 @@ mod tests {
     #[test]
     fn a_filter_is_limited_by_its_types() {
         let urls = vec!["<all_urls>".to_owned()];
-        let filter = Patterns::parse(&urls, vec!["xhr".into()]).unwrap();
+        let filter = Patterns::parse(&urls, vec!["xhr".into()], &[]).unwrap();
         let url = Url::parse("http://a/").unwrap();
         assert!(filter.wants(&url, "xhr") && !filter.wants(&url, "image"));
-        let error = Patterns::parse(&["nonsense".to_owned()], Vec::new()).unwrap_err();
+        let error = Patterns::parse(&["nonsense".to_owned()], Vec::new(), &[]).unwrap_err();
         assert_eq!(
             error,
             "Invalid url pattern nonsense: Missing scheme separator."

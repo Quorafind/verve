@@ -379,12 +379,10 @@ fn standard_schemes(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResu
     let mut names: Vec<String> = ["http", "https", "file", "filesystem", "ftp", "ws", "wss"]
         .map(String::from)
         .into();
-    let granted = super::shared(context).hub.privileged();
     names.extend(
-        granted
-            .into_iter()
-            .filter(|p| p.privileges.standard)
-            .map(|p| p.scheme),
+        super::shared(context)
+            .hub
+            .privileged_schemes(|p| p.standard),
     );
     let items = names.iter().map(|name| js_text(name)).collect();
     Ok(native::array(context, items))

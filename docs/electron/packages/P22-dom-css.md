@@ -285,7 +285,7 @@ impl Document { pub fn font_faces(&self) -> Vec<FontFaceRule>; }   // 需新增�
 - 插值：颜色在 sRGB 里混合（Chrome 对现代色彩空间用 oklab）；`transform`、`box-shadow`、`filter` 只在函数列表逐项对得上时才插值（`none` 例外），否则离散，没有矩阵分解；离散属性（`display` 等）不过渡（没有 `transition-behavior: allow-discrete`）；不做过渡的反向缩短；`animation-composition` 与 `composite` 被忽略。
 - `animate()`：`endDelay`/`iterationStart` 被忽略；`effect`/`timeline` 为 `null`，`ready` 立即 resolve，`startTime` 为 `null`，`pending` 为 `false`，`replaceState` 恒为 `active`，没有 `id` 的写入。`finished` 在结算之后每次读都是新的已结算的 promise（Chrome 是同一个）。
 - 样式里 `cancel()` 掉的 CSS 动画不能再 `play()`（它已经不在 store 里）；`display: none` 下的 CSS 动画不被取消，只是不再要帧。
-- `FrameClock::Timer` 只在样式表声明了动画时才会在 DOM 改动后起帧；只靠元素的内联 `style.transition` 的页面需要宿主调用 `update()`/`frame()`。
+- `FrameClock::Timer` 在每次 DOM 改动后起一帧（只靠元素内联 `style.transition` 起的过渡也能开始，不看样式表有没有声明动画）；这一帧里没有东西在动就不再起下一帧。窗口不绘制（`set_visibility(true)` 之前）不起帧；重新显示时，凡 `wants_frame()` 为真（rAF 回调在等，或动画还在动）就起帧，所以隐藏再显示后 CSS 动画照常结束。
 - `getComputedStyle()` 的时间按写的样子回答（`150ms` 不会变成 `0.15s`），没设过的 `transitionProperty`/`transitionTimingFunction` 是空串，Chrome 是 `all`/`ease`；动画 id 是裸 `u32`。
 - 脚本动画在 fill 为 `forwards`/`both` 且已结束时一直留在 store 里，直到被替换或 `cancel()`（和 Chrome 一样），不随对象被回收而放掉。
 - 属于其他包的部分不变：`prefers-reduced-motion` 只影响媒体查询；`@property` 的初始值与过渡不在本包。

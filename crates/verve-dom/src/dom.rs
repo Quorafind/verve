@@ -15,6 +15,7 @@ use std::sync::Arc;
 use crate::field::Draft;
 use crate::input::LastInput;
 
+mod attr_ids;
 mod edit;
 mod marks;
 mod names;
@@ -297,6 +298,8 @@ pub struct Dom {
     attr_log: Vec<AttrChange>,
     /// Whether to keep the attribute log: once a custom element observes attributes.
     pub(crate) watch_attrs: bool,
+    /// The numbers of the attributes an `Attr` was taken of.
+    attr_ids: attr_ids::AttrIds,
     /// Trees in no tree: candidates for reclaiming.
     roots: HashSet<NodeId>,
     /// Nodes the host itself holds — the document, the places it puts things — never reclaimed.
@@ -361,6 +364,7 @@ impl Dom {
             moved: Vec::new(),
             attr_log: Vec::new(),
             watch_attrs: false,
+            attr_ids: attr_ids::AttrIds::default(),
             relinked: Vec::new(),
             mutations: Vec::new(),
             record_mutations: false,
@@ -1254,6 +1258,7 @@ impl Dom {
         if old.is_none() {
             return;
         }
+        self.attr_ids.forget(id, &name);
         if let Some(node) = self.node_mut(id) {
             match name.as_str() {
                 "class" => node.classes.clear(),

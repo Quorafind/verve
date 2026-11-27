@@ -37,6 +37,7 @@
     纯绘制属性（`color/background/opacity/box-shadow/visibility/cursor/outline/transform: translate`）**不重排**，只重出该节点的绘制项。
     建一张"属性 → 影响层级"表：`Layout` / `Paint` / `Composite`（opacity、translate 只改合成参数）。
   - `restyled_all`：保留树结构，所有节点重新取样式、全量标脏。
+- **样式失效（P41 留给本包的决定）**：级联的粒度是「被改节点的父节点的子树」，在这之上的祖先不会重算。`:focus-within` 已由焦点切换处理（样式表里有这种规则时，只标焦点离开与到达的两条祖先链里不共有的祖先）；**`:has()` 没有处理**：某个后代变了，以它为条件的祖先样式保持旧值，直到本包做失效（对被改节点，找出能因它而变的 `:has()` 主体，重算这些主体的子树，而不是整份文档）。`getComputedStyle` 读的是同一份缓存（连接着的节点），所以本包的失效决定了它的答案。钉住这个缺口的测试是 `crates/verve-dom/tests/computed_cache.rs::a_has_rule_restyles_the_subject_when_something_inside_it_changes`（`#[ignore = "P33: :has() invalidation"]`，写着 Chromium 的答案）；本包让它通过时去掉 `ignore`。
 - 塑形缓存：`(文本, FontKey, 字号, letter-spacing)` → `Arc<ShapedRun>`，LRU 上限 8 MB。断行结果按 (块, 可用宽度) 缓存。
 
 ### 2. 显示列表分块（Chunk）
@@ -59,7 +60,8 @@
 
 ### 4. 帧调度
 
-- 渲染器用 `FrameClock::Host`：`requestAnimationFrame` 回调只在收到 `ToRendererInput::Frame { now }` 时跑。
+- **现状（P41 起）**：渲染器用 `FrameClock::Timer`，页面自己的 60 Hz 定时器出帧（窗口不绘制时不出），`RendererGuest` 在这个时钟下**忽略** `ToRendererInput::Frame`，所以shell 提前发 `Frame` 也不会重复出帧。本包让 shell 发 `Frame` 的同一个改动里，把渲染器改回 `FrameClock::Host`，并去掉这个忽略。
+- 目标：渲染器用 `FrameClock::Host`：`requestAnimationFrame` 回调只在收到 `ToRendererInput::Frame { now }` 时跑。
 - 渲染器发布的 `RendererView.wants_frame = document.wants_frame()`（有 rAF 回调、CSS 动画/过渡在跑、或 `Request::Frame`）。
 - Shell：某窗口的 view `wants_frame` 为真时，在该窗口 `window.request_animation_frame()`；在 GPUI 的帧回调（`on_next_frame`）里给对应渲染器发
   `Frame { now }`（`now` 用 `performance.now()` 同一时钟：渲染器 Runtime 的时钟，Hub 提供换算），并画**当前**最新的显示列表（不等渲染器）。

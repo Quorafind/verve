@@ -1,0 +1,132 @@
+//! Custom properties through the cascade: inheritance, `initial`/`inherit`/`unset`, `var()`
+//! with fallbacks, values set by script, and what `getComputedStyle` answers for them. The
+//! benchmark at the end holds the cascade's cost on a page whose theme has hundreds of them,
+//! as an app's stylesheet does.
+
+mod common;
+
+use common::{Page, on_page};
+use verve_dom::Options;
+
+#[test]
+fn custom_properties_inherit_reset_and_are_read_back() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let got = page.eval(
+            r#"
+            (() => {
+              const out = [];
+              const css = (el, p) => getComputedStyle(el).getPropertyValue(p);
+              const host = document.createElement('div');
+              host.innerHTML = '<style>' +
+                '.root { --size: 3px; --gap: calc(var(--size) * 2); --c: var(--size) solid; color: var(--tint, blue); }' +
+                '.mid { --tint: red; }' +
+                '.reset { --size: initial; }' +
+                '.inh { --tint: inherit; }' +
+                '.uns { --tint: unset; }' +
+                '.own { --size: 9px; }' +
+                '.w { width: var(--size); }' +
+                '</style>' +
+                '<div class="root" id="r"><div class="mid" id="m"><span id="leaf" class="w"> text <b id="deep">x</b></span>' +
+                '<i class="reset w" id="rs"></i><i class="inh" id="ih"></i><i class="uns" id="un"></i><i class="own w" id="ow"></i></div>' +
+                '<p id="plain"></p></div>';
+              document.body.appendChild(host);
+              const $ = (id) => document.getElementById(id);
+              out.push('inherit-custom ' + css($('leaf'), '--size') + ',' + css($('deep'), '--size') + ',' + css($('plain'), '--tint') + '|');
+              out.push('derived ' + css($('leaf'), '--gap') + ',' + css($('leaf'), '--c'));
+              out.push('use ' + css($('leaf'), 'width') + ',' + css($('leaf'), 'color') + ',' + css($('plain'), 'color'));
+              out.push('initial ' + JSON.stringify(css($('rs'), '--size')) + ',' + css($('rs'), 'width') + ',' + css($('rs'), '--gap'));
+              out.push('inherit ' + css($('ih'), '--tint') + ',' + css($('ih'), 'color'));
+              out.push('unset ' + css($('un'), '--tint') + ',' + css($('un'), 'color'));
+              out.push('own ' + css($('ow'), '--size') + ',' + css($('ow'), 'width') + ',' + css($('ow'), '--gap'));
+              const p = $('plain');
+              p.style.setProperty('--x', ' 10px ');
+              out.push('set ' + JSON.stringify(p.style.getPropertyValue('--x')) + ',' + JSON.stringify(css(p, '--x')));
+              p.style.width = 'var(--x)';
+              out.push('inline ' + css(p, 'width'));
+              p.style.setProperty('--x', '20px');
+              out.push('re ' + css(p, 'width'));
+              p.style.removeProperty('--x');
+              out.push('gone ' + JSON.stringify(css(p, '--x')) + ',' + css(p, 'width'));
+              const kid = document.createElement('u'); p.appendChild(kid);
+              p.style.setProperty('--y', '4px'); kid.style.height = 'var(--y, 1px)';
+              out.push('kid ' + css(kid, '--y') + ',' + css(kid, 'height'));
+              kid.style.setProperty('--y', 'var(--nope, 7px)');
+              out.push('kidfb ' + css(kid, '--y') + ',' + css(kid, 'height'));
+              p.style.setProperty('--y', '5px');
+              out.push('change ' + css(kid, '--y'));
+              host.remove();
+              return out.join(' ; ');
+            })()
+            "#,
+        );
+        let want = [
+            "inherit-custom 3px,3px,|",
+            "derived calc(3px * 2),3px solid",
+            "use 3px,rgb(0, 0, 255),rgb(0, 0, 255)",
+            r#"initial "",auto,calc(3px * 2)"#,
+            "inherit red,rgb(0, 0, 255)",
+            "unset red,rgb(0, 0, 255)",
+            "own 9px,9px,calc(3px * 2)",
+            r#"set "10px","10px""#,
+            "inline 10px",
+            "re 20px",
+            r#"gone "",auto"#,
+            "kid 4px,4px",
+            "kidfb 7px,7px",
+            "change 7px",
+        ]
+        .join(" ; ");
+        assert_eq!(got, want);
+    });
+}
+
+/// A page's theme declares hundreds of custom properties on one element and every node under
+/// it inherits them: a layout read after a change must not cost a copy of them per node, per
+/// step of the cascade. Held as a ratio against the same page with none, so it does not depend
+/// on the machine. Not asserted: timings flake on a busy machine, so it is run on demand and
+/// prints the ratio (a node's style still copies the inherited custom properties once, the
+/// `Style` map holding them, which is about forty times a page without them).
+#[test]
+#[ignore = "timing benchmark, run on demand: cargo test -p verve-dom --test css_variables -- --ignored --nocapture"]
+fn a_theme_of_many_custom_properties_costs_little_per_node() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let got = page.eval(
+            r#"
+            (() => {
+              const run = (props) => {
+                const host = document.createElement('div');
+                let decl = '';
+                for (let i = 0; i < props; i++) decl += '--p' + i + ': ' + (i % 3 ? 'var(--p' + (i - 1) + ', 1px) 2px' : i + 'px') + ';';
+                host.innerHTML = '<style>.root{' + decl + 'color:red} .a{width:var(--p0,1px)} .b{margin-left:3px}</style>';
+                const root = document.createElement('div'); root.className = 'root';
+                for (let i = 0; i < 20; i++) {
+                  const row = document.createElement('div'); row.className = 'a';
+                  for (let j = 0; j < 20; j++) { const c = document.createElement('span'); c.className = 'b'; c.textContent = 'x'; row.append(c); }
+                  root.append(row);
+                }
+                host.append(root); document.body.append(host);
+                root.clientWidth;
+                const t0 = performance.now();
+                for (let r = 0; r < 3; r++) { root.children[r].className = r % 2 ? 'a b' : 'a'; root.clientWidth; }
+                const spent = performance.now() - t0;
+                const last = getComputedStyle(root.children[3].children[3]).getPropertyValue('--p' + (props - 1));
+                host.remove();
+                return [spent, last];
+              };
+              const plain = run(0), themed = run(900);
+              return plain[0] + "|" + themed[0] + "|" + themed[1];
+            })()
+            "#,
+        );
+        let parts: Vec<&str> = got.split('|').collect();
+        let (plain, themed): (f64, f64) = (parts[0].parse().unwrap(), parts[1].parse().unwrap());
+        // The last custom property is a chain of fallbacks that comes out as a few lengths.
+        assert_eq!(parts[2], "897px 2px 2px");
+        eprintln!(
+            "custom-property theme: plain {plain:.0} ms, themed {themed:.0} ms, ratio {:.1}",
+            themed / plain.max(1.)
+        );
+    });
+}

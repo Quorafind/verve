@@ -242,15 +242,6 @@ pub(crate) fn install(
     }
 }
 
-/// The privileged schemes `pick` selects, by name.
-pub(crate) fn scheme_names(
-    privileged: &[Privileged],
-    pick: fn(&crate::hub::Privileges) -> bool,
-) -> Vec<String> {
-    let chosen = privileged.iter().filter(|p| pick(&p.privileges));
-    chosen.map(|p| p.scheme.clone()).collect()
-}
-
 impl BrowserNet for RendererNet {
     fn custom(&self, url: &url::Url) -> bool {
         self.session.handles(url.scheme())

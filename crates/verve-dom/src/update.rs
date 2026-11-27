@@ -52,6 +52,18 @@ pub struct Update {
 }
 
 impl Document {
+    /// On a page that beats its own frames ([`crate::FrameClock::Timer`]): asks for the frame that
+    /// moves what a restyle began that no change of the DOM brought, as a style does when the
+    /// pointer enters an element, the viewport or the colour scheme changes, or a constructed
+    /// sheet is edited. A frame is asked for only while something is moving, and never for a page
+    /// that is hidden.
+    pub fn wake_frames(&self, runtime: &mut verve::Runtime) {
+        let timer = self.state.borrow().frame_clock == crate::FrameClock::Timer;
+        if timer && self.wants_frame() {
+            crate::bind::window::schedule_frame(runtime.context());
+        }
+    }
+
     /// Brings the styles up to date and answers a snapshot, with what changed since the last
     /// update. That includes what [`Document::set_layout_provider`]'s layout took on the way.
     pub fn update(&self) -> Update {

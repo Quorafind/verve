@@ -98,6 +98,7 @@ Verve 发行目录自己的 `resources`，P40 保证它存在，里面可以没�
 | `process.hang()` | 主进程线程死循环（测试用），可实现为 `loop {}`，被 `InterruptHandle` 停 |
 | `process.setFdLimit(n)` | no-op |
 | `process.takeHeapSnapshot(path)` | 返回 `false` |
+| `process._linkedBinding(name)`（主进程与渲染器） | 只链接 `electron_common_v8_util` 与 `electron_common_features`。`v8_util` 有 Electron 39.8.10 的七个函数，名字与顺序：`getHiddenValue`、`setHiddenValue`、`getObjectHash`、`takeHeapSnapshot`、`requestGarbageCollectionForTesting`、`triggerFatalErrorForTesting`、`runUntilIdle`（长度 0、名字 `""`）。隐藏值按对象身份存在 realm 的弱表里（不是属性：`Reflect.ownKeys` 看不到，冻结对象和 Proxy 可用，不随展开或描述符复制）；非对象参数抛无 `code` 的 `TypeError`（`Error processing argument at index N, conversion failure from …`，少参数抛 `Insufficient number of arguments.`）；`getObjectHash` 给对象一个稳定整数；`requestGarbageCollectionForTesting` 做一次回收（Electron 没有 `--expose-gc` 时是 V8 致命错误）；`runUntilIdle` 清空作业队列；`takeHeapSnapshot` 答 `undefined` 且不写文件（同 Electron）；`triggerFatalErrorForTesting` 抛 `ERR_NOT_SUPPORTED`（不为测试钩子崩进程）。`features` 是六个 `isXxxEnabled()`（Verve 没有的拼写检查、PDF、打印、扩展答 `false`）。其他名字抛 `Error`，`code` 为 `ERR_INVALID_MODULE`，消息 `No such binding was linked: <name>`；同一名字每次返回同一对象；`process._linkedBinding` 是可枚举的自有数据属性（Electron 39.8.10 实测，`@electron/remote` 依赖）。`process.electronBinding` 不存在 |
 | 事件 `'loaded'` | 主进程入口加载前发出 |
 | `process.exit(code)` | **等同 `app.exit(code)`**（见退出流程），不能直接 `std::process::exit` 跳过窗口关闭——需要 P03 提供可替换的退出钩子 |
 

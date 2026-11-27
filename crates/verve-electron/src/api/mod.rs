@@ -22,6 +22,7 @@ pub(crate) mod global_shortcut;
 pub(crate) mod input_events;
 pub(crate) mod ipc_main;
 pub(crate) mod ipc_renderer;
+pub(crate) mod linked_bindings;
 pub(crate) mod main_net;
 pub(crate) mod match_pattern;
 pub(crate) mod menu;
