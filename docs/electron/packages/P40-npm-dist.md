@@ -394,3 +394,16 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 - P11 的 `unpacked_path`（头里写成 `C:` 前缀的条目会替换基路径）不在 P40 范围，没动。
 
 **观测（Electron 39.8.10，Windows）**：控制台的四种形态（第 6 节）；错误框是任务对话框，标题 `Error`，大字 `Error launching app`；`package.json` 解析错误的原因是 V8 的（`Expected double-quoted property name in JSON at position 18 …`），Verve 的是 serde_json 的（`EOF while parsing a value …`），消息里「原因」一段不同，前面的 `Unable to parse <路径>` 相同。
+
+### 检查点 5（第二次复审后）
+
+- **N1（安全）**：不能以归档打开的 `app.asar` 不再被当文件夹从磁盘读。打包应用的 `app.asar` 在 `OnlyLoadAppFromAsar` 或完整性 fuse 下必须成功以归档打开（`AsarOverlay::open` 失败则 `Unable to find a valid app`，完整性拒绝则 `FATAL: …`）；有头校验时，exe 目录之下以 `.asar` 结尾的名字是目录或打不开，也以无哈希问一次宿主并被拒；归档按真实路径缓存，别的写法拿到同一个已检查的 `Archive`；macOS 的 `resources` 是 `Contents/Resources`。契约先改（第 7 节，P11）。测试：`verve-asar` 的 `a_folder_named_like_an_archive_…`、`an_archive_that_cannot_be_opened_…`（Windows，共享模式 0）、`another_spelling_of_an_opened_archive_…`；`verve-electron` 的 `packaged::an_app_asar_that_is_a_folder_is_not_read_from_the_disk`、`an_app_asar_nobody_can_open_…`（Windows）、`integrity::tests::a_name_below_the_folder_that_is_no_archive_is_refused`。
+- **N2**：bad53bd93 现在能编译整个工作区；之后每个提交都 `cargo check` 过 `verve-asar`、`verve-electron`、`verve-gpui`（逐提交跑过）。
+- **N3**：只给 Windows/macOS 测试用的辅助都按同样的 `cfg` 门控；launcher 的测试挪到 `launcher/tests.rs`（文件超过 1500 行）。**Linux 的 clippy 没有跑**（`linux-check.sh` 不允许在这里跑）。
+- **S1**：页面用 `wx` 建出空文件；子进程只在文件在临时目录、名字是 `verve-start-<父进程号>-<数字>.log`、已存在且为空且是普通文件时用它，打开时不新建、不截断、不跟随链接（`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` 加属性检查）。父进程号在 Windows 上由 Toolhelp 快照取，Unix 上 `getppid`。实测：页面命名的文件被用，别的进程号或非空文件不被用。
+- **S2/S4**：控制台接法完全照 `RouteStdioToConsole`：stdout 或 stderr 已有效就什么也不做；否则 `AttachConsole`，`CONOUT$` 以读写打开，并把有效的 stdin 放回。实测（调试构建）：终端、终端加 `ELECTRON_NO_ATTACH_CONSOLE`、文件、管道四种与前相同；`console.log('你好é')` 在控制台里字符正确（官方 39.8.10 在同样的控制台里是乱码，因为它把 UTF-8 字节当 ANSI 写）；`ELECTRON_RUN_AS_NODE=1` 下 `echo x | electron script.js` 读到管道 stdin；`npx electron .`（`ELECTRON_OVERRIDE_DIST_PATH`）下真发 Ctrl+C，`cli.js` 打印 `exited with signal SIGINT`，三个进程都结束。
+- **S3**：macOS 的集成测试夹具按 bundle 布局（`X.app/Contents/MacOS/electron`，`Contents/Resources/app.asar`）；macOS 上没有跑。
+- **S5**：其余运行期 `eprint!`/`eprintln!`（`shell.beep`、headless 的两处、`verve-gpui` 的七处）改成不 panic 的写法；`log::tests::no_runtime_line_of_this_crate_uses_a_print_macro_that_panics` 扫源码，退回去就失败。
+- **S6**：两个改写 stderr 句柄的测试用同一把锁；管道那个在 libtest 的捕获下看不出 `eprintln!`，由上面的源码测试补。
+- **S7**：P11 的契约改了（公开面、头校验钩子、没有摘要的文件、打不开的名字）。
+- 没做：复审的 NIT 里 `names()` 对 `\\.\C:`、UNC 前缀的规整，`lookup` 与 Electron 在重复记录上的先后，`Integrity.blocks` 的元素类型，`start_logging` 在 `ELECTRON_NO_ATTACH_CONSOLE` 下仍接（它是显式要日志），`macOS`/`Linux` 上的错误框（`os/other.rs` 仍是空操作，第 12.1 节写的是 Windows）。
