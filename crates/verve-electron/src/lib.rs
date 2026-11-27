@@ -19,6 +19,7 @@ pub mod headless;
 pub mod hub;
 pub mod ids;
 mod inspector;
+mod integrity;
 mod ipc;
 pub mod keyed;
 pub mod launcher;
