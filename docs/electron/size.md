@@ -514,3 +514,11 @@ date pop-ups, part 1's and phase 1's leftovers, GPUI test-support, the forms fix
 
 The cost is P32's own code, with no new crate: the file input's dialog round trip and `FileList` in verve-dom and verve-electron, the
 echo (`echo.rs`) and the shared "takes text" check in verve-gpui, the list box (`list_box.rs`) in verve-dom and its rows in verve-layout.
+
+## P36: element geometry
+
+`electron/p36-element-geometry` merged on `docs/electron-plan` after P32 part 2b's first half (the two met only in import lists).
+On its own base de1c04e67, `cargo build --release -p verve-gpui --bin electron --features jit` is 38,324,736 bytes against 38,299,648,
++25,088 bytes of its 30 KB budget, with no new crate: the per-node geometry provider (`LayoutEngine::client_box`/`offset_box`,
+`Document::set_geometry_provider`) in verve-layout and verve-dom, table cells grown to their column and row, and scroll extents counted
+as Chromium counts them. The merged tree's size is measured by the merged-tree check.
