@@ -74,3 +74,22 @@ impl Dom {
         false
     }
 }
+
+impl Dom {
+    /// The subtrees to compare after `nodes` changed: each node's parent's, and a subtree inside
+    /// another one only with it (a focus change marks a chain of ancestors, each in the next).
+    pub fn diff_roots(&self, nodes: &[NodeId]) -> Vec<NodeId> {
+        let mut roots: Vec<NodeId> = nodes
+            .iter()
+            .map(|root| self.parent(*root).unwrap_or(*root))
+            .collect();
+        roots.sort_unstable();
+        roots.dedup();
+        let outer = |root: &&NodeId| {
+            !roots
+                .iter()
+                .any(|other| other != *root && self.shadow_including_contains(*other, **root))
+        };
+        roots.iter().filter(outer).copied().collect()
+    }
+}

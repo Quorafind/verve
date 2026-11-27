@@ -644,6 +644,27 @@ fn takes_text(dom: &Dom, id: NodeId) -> bool {
     }
 }
 
+/// The elements whose `:focus-within` differs between the focus being on `before` and on
+/// `after`: the two and the ancestors only one of them has. The ancestors both are below keep
+/// their state, and the document node matches no selector.
+fn focus_within_changed(dom: &Dom, before: Option<NodeId>, after: Option<NodeId>) -> Vec<NodeId> {
+    let chain = |node: Option<NodeId>| {
+        let mut chain = Vec::new();
+        let mut at = node.filter(|node| dom.exists(*node));
+        while let Some(node) = at {
+            chain.push(node);
+            at = dom.flat_parent(node);
+        }
+        chain
+    };
+    let (old, new) = (chain(before), chain(after));
+    let changed = |node: &&NodeId| old.contains(node) != new.contains(node);
+    let held = old.iter().chain(&new).filter(changed);
+    held.filter(|node| **node != dom.document)
+        .copied()
+        .collect()
+}
+
 /// Focus moves to `id` (or away, with `None`), with the events that says.
 pub fn set_focus(context: &mut Context, id: Option<NodeId>) -> JsResult<()> {
     set_focus_from(context, id, false)
@@ -657,11 +678,20 @@ pub fn set_focus_from(context: &mut Context, id: Option<NodeId>, trusted: bool) 
     if let Some(before) = before.filter(|b| read_dom(context, |dom| dom.exists(*b))) {
         crate::ime::end_for_blur(context, before)?;
     }
+    // `:focus-within` styles an element by where the focus is below it: when a sheet has such a
+    // rule, the ancestors that only one of the two elements has (not the ones both are below,
+    // which keep the state they had) are restyled too.
+    let widen = shared(context).borrow().focus_within;
     with_dom(context, |dom| {
         dom.focused = id;
         dom.focus_visible = id.is_some_and(|id| shows_focus_ring(dom, id));
         for node in [before, id].into_iter().flatten() {
             if dom.exists(node) {
+                dom.mark(node);
+            }
+        }
+        if widen {
+            for node in focus_within_changed(dom, before, id) {
                 dom.mark(node);
             }
         }
