@@ -33,7 +33,16 @@ impl PageLayout {
         let provider = Rc::clone(&engine);
         document.set_layout_provider(Some(Box::new(move |update| {
             let mut engine = provider.borrow_mut();
-            engine.update(&update.snapshot, &update.changes);
+            let stats = engine.update_with_stats(&update.snapshot, &update.changes);
+            // An update that moved no box (a hover, a repaint) leaves the document's tables as
+            // they are. One with no changes is a read of rects a scroll made stale: those are
+            // read again.
+            if !stats.moved && !update.changes.is_empty() {
+                return Layout {
+                    kept: true,
+                    ..Layout::default()
+                };
+            }
             Layout {
                 rects: engine.rects().collect(),
                 scroll_offsets: engine.scroll_offsets().into_iter().collect(),
