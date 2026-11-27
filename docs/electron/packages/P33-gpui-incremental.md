@@ -146,6 +146,12 @@
 - `RendererView.wants_frame` 语义如上；`ToRendererInput::Frame { now }` 的 `now` **不被渲染器读**（shell 发 `0.`，渲染器用自己的时钟）。
 - `LayoutEngine::update` 返回 `UpdateStats { relayout_nodes, rebuilt_chunks, reused_chunks, shaped_runs, cache_hits }` 供 trace 使用。
 
+### 契约补充（第四阶段，后半）
+
+**滚动之后的第一次 hover 不放置页面。** 原因（读代码找到的，没有运行）：滚动只把 `State.located`（`rect`、`blocks`、`spans`、`rects`）清空，`repaint_chunks` 却从 `located().placed` 取绘制器要读的位置，第一次 hover 于是整页 `place` 一遍（~105 ms）。绘制器只读 `Placed` 的 `paint_rect`、`frame`、`content`，而一次只动框的滚动（`scroll()` 的快路径：没有粘性盒、没有非框容器动、框的集合没变）按定义不改变它们（`paint_rect` 是框内、各框取偏移 0 的坐标）。所以引擎另存 `State.painted: Arc<Placed>`：`lay_out` 与 `replace` 与 `located` 共用同一份，滚动不丢它；`located` 在滚动后第一次被问到时才另外放置一次。`painted` 里的 `rect`、`offset` 在滚动之后是旧的，只有绘制器读它，别的读者一律走 `located()`。
+
+- `repaint_chunks` 读 `painted`；一次 hover 在滚动之后不再让 `LayoutEngine::is_placed` 变真。`incremental` 测试 `the_first_hover_after_a_scroll_places_nothing` 与 `bench.rs` 的 `hover_after_a_scroll_latency` 断言它，并断言这次更新是块的重画（`changed`、`!moved`、`rebuilt_chunks >= 1`）。
+
 ## 步骤
 
 1. 先做 trace 和基准（没有测量不做优化），记录 P30/P31 全量版本的基线数据写进本文"状态"。
