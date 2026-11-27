@@ -27,6 +27,7 @@ mod props;
 mod replaced;
 mod shadow;
 mod svg;
+pub mod trace;
 mod transform;
 mod tree;
 mod value;
