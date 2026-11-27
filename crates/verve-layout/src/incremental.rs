@@ -9,13 +9,15 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
+use taffy::CompactLength;
 use verve_dom::{Changes, Namespace, Node, NodeId, NodeKind, Snapshot};
 
+use crate::atoms::has_percentages;
 use crate::fonts::FontRegistry;
 use crate::impact::Impact;
 use crate::inline::{Ifc, Parts};
 use crate::measure::TextMeasurer;
-use crate::props::{BoxProps, Follow};
+use crate::props::{BoxProps, Display, Follow, Position};
 use crate::tree::{BoxTree, Builder, read_props, root_font_size};
 
 /// What one `LayoutEngine::update` did, for the trace and the tests.
@@ -315,6 +317,15 @@ pub(crate) fn reread(
         if !node.props.same_but_looks(&props) {
             return None;
         }
+        // An atom with a percentage width, in a block that is only as wide as its content, settles
+        // in rounds from the width it had, and a layout from nothing may end at another.
+        let percent = |&child: &usize| {
+            let style = tree.taffy.style(tree.boxes[child].taffy);
+            style.is_ok_and(has_percentages)
+        };
+        if node.children.iter().any(percent) && shrinks(tree, index, &props, flex) {
+            return None;
+        }
         let atoms: Vec<_> = (node.children.iter())
             .map(|&child| (tree.boxes[child].node, child))
             .collect();
@@ -326,6 +337,33 @@ pub(crate) fn reread(
         });
     }
     Some(out)
+}
+
+/// Whether the block `index`, read as `props` (`flex`: in a flex or grid container), is only as
+/// wide as its content: it or a box it takes its width from is a flex or grid item, a float, out
+/// of the flow, a cell, or no block. A block stretches to the box above it until a width of its own.
+fn shrinks(tree: &BoxTree, index: usize, props: &BoxProps, flex: bool) -> bool {
+    let (mut at, mut props, mut flex) = (index, props, flex);
+    loop {
+        let block = matches!(
+            props.display,
+            Display::Block | Display::FlowRoot | Display::ListItem | Display::Flex | Display::Grid
+        );
+        let out = matches!(props.position, Position::Absolute | Position::Fixed);
+        if flex || !block || out || props.float {
+            return true;
+        }
+        if props.style.size.width.into_raw().tag() == CompactLength::LENGTH_TAG {
+            return false;
+        }
+        let Some(parent) = tree.boxes[at].flat_parent else {
+            return false;
+        };
+        at = parent;
+        props = &tree.boxes[at].props;
+        flex = (tree.boxes[at].flat_parent)
+            .is_some_and(|up| tree.boxes[up].props.display.is_flex_or_grid());
+    }
 }
 
 /// Puts the content in place: each block gets its new lines' content and the taffy nodes above

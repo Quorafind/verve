@@ -1202,6 +1202,36 @@ fn an_edit_beside_atoms_leaves_them_as_a_layout_from_nothing_has_them() {
     });
 }
 
+/// A block as wide as its content, with an atom of a percentage width: the atom settles in rounds
+/// from the width it had, so a longer text is a layout from nothing.
+#[test]
+fn a_percent_atom_in_a_block_as_wide_as_its_content_is_what_a_layout_from_nothing_has() {
+    on_page(|| {
+        let badge = r#"<span style="display: inline-block; width: 50%">badge</span>"#;
+        // The block itself, and one that takes its width from a box that is as wide as its content.
+        for holder in [
+            format!(r#"<div style="display: flex"><div id="h">label {badge}</div></div>"#),
+            format!(r#"<div style="display: flex"><div><p id="h">label {badge}</p></div></div>"#),
+            format!(r#"<table><tr><td><p id="h">label {badge}</p></td></tr></table>"#),
+            format!(
+                r#"<div style="position: absolute"><div><p id="h">label {badge}</p></div></div>"#
+            ),
+        ] {
+            let mut page = small(&format!("{holder}<div>next</div>"));
+            for script in [
+                "document.getElementById('h').firstChild.data = 'label with some more words than before, about fifty pixels more ';",
+                "document.getElementById('h').firstChild.data = 'label';",
+            ] {
+                let stats = page.edit(script);
+                assert!(
+                    !stats.edited && stats.relayout_nodes == page.from_scratch,
+                    "{holder}: {stats:?}"
+                );
+            }
+        }
+    });
+}
+
 /// An atomic inline that came or went, or moved, in a block that holds some: the block is not
 /// the one that was read, and what is laid out is what a layout from nothing gives.
 #[test]
