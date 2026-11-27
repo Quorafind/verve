@@ -42,6 +42,51 @@ fn a_read_after_a_change_is_laid_out_once() {
     });
 }
 
+/// A provider that says what it laid out is what the document has when a change comes with no
+/// box moved, and gives the boxes when asked with no change (what a stale rect is).
+#[test]
+fn a_layout_that_is_kept_leaves_the_tables_as_they_were() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval("window.el = document.body.appendChild(document.createElement('div'))");
+        let div = page.find("div");
+        let (asked, whole) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (counted, laid) = (Rc::clone(&asked), Rc::clone(&whole));
+        page.document
+            .set_layout_provider(Some(Box::new(move |update| {
+                counted.set(counted.get() + 1);
+                if !update.changes.is_empty() && counted.get() > 1 {
+                    return Layout {
+                        kept: true,
+                        ..Layout::default()
+                    };
+                }
+                laid.set(laid.get() + 1);
+                Layout {
+                    rects: vec![(div, Rect::new(0., 0., 10. * counted.get() as f32, 5.))],
+                    ..Layout::default()
+                }
+            })));
+        assert_eq!(page.eval("el.getBoundingClientRect().width"), "10");
+        page.eval("el.style.color = 'red'");
+        assert_eq!(page.eval("el.getBoundingClientRect().width"), "10");
+        assert_eq!((asked.get(), whole.get()), (2, 1), "the change was kept");
+        page.document.invalidate_layout();
+        assert_eq!(page.eval("el.getBoundingClientRect().width"), "30");
+        assert_eq!(
+            (asked.get(), whole.get()),
+            (3, 2),
+            "a stale rect is read again"
+        );
+        // A scroll made the rects stale, then a change came that moved no box (kept): the next
+        // read still gets the boxes as they are.
+        page.document.invalidate_layout();
+        page.eval("el.style.color = 'blue'");
+        assert_eq!(page.eval("el.getBoundingClientRect().width"), "50");
+        assert_eq!(whole.get(), 3, "the stale rects were read again, once");
+    });
+}
+
 #[test]
 fn what_the_layout_took_is_still_in_the_next_update() {
     on_page(|| {

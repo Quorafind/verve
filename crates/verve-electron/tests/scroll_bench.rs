@@ -184,3 +184,129 @@ fn wheel_on_list_2000_with_a_focused_editor_with_a_caret() {
         "caret",
     );
 }
+
+/// A guest on the list2000 page, with its first view taken.
+fn list_guest() -> RendererGuest {
+    let dir = std::env::temp_dir().join("verve-scroll-bench");
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let hub = Hub::new(ElectronOptions {
+        app_path: dir,
+        dark: false,
+    });
+    let mut guest = RendererGuest::new(&hub, 1, 1, WebPreferences::default());
+    guest.input(ToRendererInput::Viewport {
+        width: 1280.,
+        height: 720.,
+        scale: 1.,
+    });
+    let script = format!(
+        "{ROWS}\nconst style = document.createElement('style'); style.textContent = {:?};\n\
+         document.head.append(style);\n\
+         document.body.style.cssText = 'margin: 0; height: 100%';\n\
+         const list = document.createElement('div'); list.id = 'list'; document.body.append(list);\n\
+         buildRows(list, 2000);\n0",
+        style_text()
+    );
+    guest.eval(&script).expect("the page's script runs");
+    guest.tick();
+    assert!(guest.publish(1, true).is_some(), "a first view");
+    guest
+}
+
+/// The pointer moves to the row `n` of the list (a row is 29 pixels with its border), the way the
+/// shell sends it: the move, with the node its hit test found; then the view is taken.
+fn hover_row(guest: &mut RendererGuest, row: usize, at: [f32; 2], applied: u64) -> (f32, f32) {
+    let target = guest.find(&format!("#list .row:nth-child({})", row + 1));
+    assert!(target.is_some(), "row {row} is there");
+    let began = Instant::now();
+    guest.input(ToRendererInput::Pointer {
+        kind: verve_electron::msg::PointerKind::Move,
+        pointer: Pointer {
+            x: at[0],
+            y: at[1],
+            ..Pointer::default()
+        },
+        target,
+    });
+    guest.tick();
+    let heard = millis(began.elapsed());
+    let began = Instant::now();
+    assert!(
+        guest.publish(applied, true).is_some(),
+        "the hover was published"
+    );
+    (heard, millis(began.elapsed()))
+}
+
+/// The pointer moving from row to row of the list, which has a `:hover` background on its rows:
+/// what a hover costs the renderer, through the input, the beat and the view. A `:hover` that
+/// changes a background changes no box, so no layout and no page-wide repaint is due.
+#[test]
+#[ignore = "benchmark: see the module comment"]
+fn hover_on_list_2000_through_the_renderer() {
+    on_thread(|| {
+        let mut guest = list_guest();
+        let (mut input, mut view, mut both) = (Vec::new(), Vec::new(), Vec::new());
+        for n in 0..FRAMES {
+            let row = n % 20;
+            let (heard, viewed) = hover_row(
+                &mut guest,
+                row,
+                [400., 14. + row as f32 * 29.],
+                n as u64 + 2,
+            );
+            input.push(heard);
+            view.push(viewed);
+            both.push(heard + viewed);
+        }
+        report("renderer hover input and tick", input);
+        report("renderer hover publish", view);
+        report("renderer hover both", both);
+    });
+}
+
+/// A wheel turn with the pointer still, then the hover update that follows it (Chromium moves
+/// `:hover` to what is under a pointer that did not move once the scroll ends): the row under the
+/// point changes every turn. This is what a wheel costs with the mouse over a list that has
+/// hover styles; without them it is `wheel_on_list_2000_through_the_renderer`.
+#[test]
+#[ignore = "benchmark: see the module comment"]
+fn wheel_under_a_still_pointer() {
+    on_thread(|| {
+        let mut guest = list_guest();
+        let list = guest.find("#list");
+        let (mut scrolled, mut hovered, mut both) = (Vec::new(), Vec::new(), Vec::new());
+        for n in 0..FRAMES {
+            let began = Instant::now();
+            guest.input(ToRendererInput::Wheel {
+                pointer: Pointer {
+                    x: 400.,
+                    y: 300.,
+                    ..Pointer::default()
+                },
+                dx: 0.,
+                dy: 29.,
+                target: list,
+            });
+            guest.tick();
+            assert!(
+                guest.publish(2 * n as u64 + 2, true).is_some(),
+                "the scroll was published"
+            );
+            let scroll = millis(began.elapsed());
+            // The row under (400, 300) is the one at the scrolled offset.
+            let row = ((300. + (n + 1) as f32 * 29.) / 29.) as usize;
+            let (heard, viewed) = hover_row(&mut guest, row, [400., 300.], 2 * n as u64 + 3);
+            scrolled.push(scroll);
+            hovered.push(heard + viewed);
+            both.push(scroll + heard + viewed);
+        }
+        assert_eq!(
+            guest.eval("list.scrollTop").unwrap(),
+            (FRAMES as f32 * 29.).to_string()
+        );
+        report("renderer wheel and hover: the wheel", scrolled);
+        report("renderer wheel and hover: the hover", hovered);
+        report("renderer wheel and hover: both", both);
+    });
+}
