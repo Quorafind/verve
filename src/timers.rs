@@ -9,13 +9,15 @@
 //! `scheduler.wait` and `scheduler.yield`.
 
 use boa_engine::{
-    Context, JsObject, JsResult, JsSymbol, JsValue, builtins::promise::ResolvingFunctions,
-    js_string, native_function::NativeFunctionPointer, object::builtins::JsPromise,
+    Context, JsNativeError, JsObject, JsResult, JsSymbol, JsValue,
+    builtins::promise::ResolvingFunctions, js_string, native_function::NativeFunctionPointer,
+    object::builtins::JsPromise,
 };
 
 use crate::native::{
     ClassSpec, arg, array, class, closure, exports, function, get, hidden, invoke, js_text, object,
 };
+use crate::{Millis, Timer, hooks, shared};
 
 /// The error an aborted timer rejects with: Node's `AbortError`, `cause` the signal's reason.
 fn abort_error(signal: &JsValue, context: &mut Context) -> JsResult<JsValue> {
@@ -74,7 +76,7 @@ const TIMEOUT_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             let delay = timeout.get(js_string!("_idleTimeout"), cx)?.to_number(cx)?;
             let repeat = timeout.get(js_string!("_repeat"), cx)?.to_boolean();
             let args = crate::native::list_of(&timeout.get(js_string!("_args"), cx)?, cx)?;
-            let id = crate::set_timeout(cx, callback, delay, repeat, args);
+            let id = crate::set_timeout_as(cx, callback, delay, repeat, true, args);
             let refed = get(this, "_ref", cx)?.to_boolean();
             crate::ref_timer(cx, id, refed);
             hidden(&timeout, js_string!("_id"), id, cx)?;
@@ -118,7 +120,7 @@ fn timeout(
         (delay, args.iter().skip(2).cloned().collect())
     };
     let carried = crate::hooks::carry_callback(callback.clone(), context);
-    let id = crate::set_timeout(context, carried, delay, repeat, rest.clone());
+    let id = crate::set_timeout_as(context, carried, delay, repeat, !immediate, rest.clone());
     let module = crate::modules::node_module(context, "timers")?;
     let name = if immediate { "Immediate" } else { "Timeout" };
     let class = get(&module, name, context)?;
@@ -233,7 +235,7 @@ fn delayed(
     }
     let (promise, resolvers) = JsPromise::new_pending(context);
     let callback = closure(context, "", 0, fire, (resolvers.clone(), value));
-    let id = crate::set_timeout(context, callback.into(), delay, false, Vec::new());
+    let id = crate::set_timeout_as(context, callback.into(), delay, false, true, Vec::new());
     if signal.is_object() {
         let listener = closure(
             context,
@@ -335,7 +337,7 @@ fn interval_iterator(delay: f64, value: JsValue, context: &mut Context) -> JsRes
     let waiting = array(context, Vec::new());
     hidden(&iterator, js_string!("__waiting"), waiting, context)?;
     let tick = closure(context, "", 0, interval_tick, iterator.clone());
-    let id = crate::set_timeout(context, tick.into(), delay, true, Vec::new());
+    let id = crate::set_timeout_as(context, tick.into(), delay, true, true, Vec::new());
     hidden(&iterator, js_string!("__id"), id, context)?;
     Ok(iterator.into())
 }
@@ -373,4 +375,96 @@ pub(crate) fn promises_module(context: &mut Context, _: &str) -> JsResult<JsValu
     )?;
     module.set(js_string!("scheduler"), scheduler, false, context)?;
     Ok(module.into())
+}
+
+// ─── Starting and keeping timers ────────────────────────────────────────────────────────────
+
+pub(crate) fn set_timer(
+    args: &[JsValue],
+    repeat: bool,
+    throttle: bool,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let callback = args.first().cloned().unwrap_or_default();
+    if !callback.is_callable() {
+        return Err(JsNativeError::typ()
+            .with_message("The \"callback\" argument must be of type function")
+            .into());
+    }
+    let delay = match args.get(1) {
+        Some(value) => value.to_number(context)?,
+        None => 0.,
+    };
+    // As browsers and Node both do: a delay that is not a positive number is no delay, and an
+    // interval of no delay is one millisecond, or it would never let anything else run.
+    // Run, when it fires, with the `AsyncLocalStorage` stores set as it was started.
+    let callback = hooks::carry_callback(callback, context);
+    let id = set_timeout_as(
+        context,
+        callback,
+        delay,
+        repeat,
+        throttle,
+        args.iter().skip(2).cloned().collect(),
+    );
+    Ok(JsValue::from(id))
+}
+
+/// Starts a timer from a host's native function, as `setTimeout` (or, with `repeat`,
+/// `setInterval`) would: `callback` is called with `args` after `delay` milliseconds on the host's
+/// clock. Answers the timer's id, which `clearTimeout` takes.
+pub fn set_timeout(
+    context: &Context,
+    callback: JsValue,
+    delay: Millis,
+    repeat: bool,
+    args: Vec<JsValue>,
+) -> u32 {
+    set_timeout_as(context, callback, delay, repeat, false, args)
+}
+
+/// [`set_timeout`] for a script's own timer (`throttle`: what `setTimeout` and `setInterval`
+/// start), which a host in the background may hold back; see [`Runtime::run_due_free`]. A host's
+/// own timer (a message, a load, an event) is not one.
+pub fn set_timeout_as(
+    context: &Context,
+    callback: JsValue,
+    delay: Millis,
+    repeat: bool,
+    throttle: bool,
+    args: Vec<JsValue>,
+) -> u32 {
+    let delay = if delay.is_finite() && delay > 0. {
+        delay
+    } else {
+        0.
+    };
+    let state = shared(context);
+    let id = state.next_timer.get();
+    state.next_timer.set(id.wrapping_add(1).max(1));
+    let now = (state.clock)();
+    state.timers.borrow_mut().insert(
+        id,
+        Timer {
+            due: now + delay,
+            repeat: repeat.then_some(delay.max(1.)),
+            callback,
+            args,
+            refed: true,
+            throttle,
+        },
+    );
+    id
+}
+
+/// Whether the timer `id` keeps a process waiting for it; see `Timeout.unref()`.
+pub(crate) fn ref_timer(context: &Context, id: u32, refed: bool) {
+    if let Some(timer) = shared(context).timers.borrow_mut().get_mut(&id) {
+        timer.refed = refed;
+    }
+}
+
+/// Whether any timer keeps a process waiting for it.
+pub(crate) fn has_ref_timers(context: &Context) -> bool {
+    shared(context).timers.borrow().values().any(|t| t.refed)
 }

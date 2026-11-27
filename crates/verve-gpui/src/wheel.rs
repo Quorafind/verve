@@ -103,6 +103,9 @@ pub(crate) fn turned(
     }
     if let Some(tell) = &state.tell {
         tell(wheel_input(event, origin, target));
+        if !state.predicted.is_empty() {
+            state.predicted_job = state.last_job.get();
+        }
     }
 }
 

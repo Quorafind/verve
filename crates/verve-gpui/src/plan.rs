@@ -667,7 +667,19 @@ mod tests {
     }
 
     fn shapes(items: Vec<PaintItem>) -> Vec<Shape> {
-        plan(&list(items), &|_| None)
+        shapes_scrolled(items, [])
+    }
+
+    /// The shapes of `items`, with the frames of the list scrolled to `scrolls`.
+    fn shapes_scrolled<const N: usize>(
+        items: Vec<PaintItem>,
+        scrolls: [(NodeId, [f32; 2]); N],
+    ) -> Vec<Shape> {
+        let list = DisplayList {
+            scrolls: scrolls.into_iter().collect(),
+            ..list(items)
+        };
+        plan(&list, &|_| None)
             .commands
             .into_iter()
             .map(|cmd| cmd.shape)
@@ -791,11 +803,10 @@ mod tests {
                 node: 9,
                 viewport: Rect::new(0., 0., 200., 100.),
                 content: [200., 400.],
-                offset: [0., 15.],
                 scrollbar: true,
             },
         ];
-        let drawn = shapes(items);
+        let drawn = shapes_scrolled(items, [(9, [0., 15.])]);
         assert_eq!(
             drawn[0],
             Shape::Fill {
@@ -844,11 +855,10 @@ mod tests {
                 node: 9,
                 viewport: Rect::new(0., 0., 200., 100.),
                 content: [200., 400.],
-                offset: [0., 15.],
                 scrollbar: false,
             },
         ];
-        let drawn = shapes(items);
+        let drawn = shapes_scrolled(items, [(9, [0., 15.])]);
         let Shape::Glyphs {
             origin,
             color,

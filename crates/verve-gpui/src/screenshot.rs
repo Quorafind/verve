@@ -652,7 +652,7 @@ mod tests {
     #[test]
     fn a_clip_keeps_a_scrolled_box_inside_its_container() {
         let port = Rect::new(0., 0., 20., 20.);
-        let page = list(vec![
+        let mut page = list(vec![
             PaintItem::PushClip {
                 bounds: port,
                 radii: [0.; 4],
@@ -672,10 +672,10 @@ mod tests {
                 node: 9,
                 viewport: port,
                 content: [40., 100.],
-                offset: [0., 20.],
                 scrollbar: false,
             },
         ]);
+        page.scrolls.insert(9, [0., 20.]);
         // Scrolled 20: the box is at 10..50, clipped to the first 20 rows.
         let picture = render(&page, (40, 40), None, &|_| None).unwrap();
         assert_eq!(pixel(&picture, 5, 15), [0, 0, 0, 255]);

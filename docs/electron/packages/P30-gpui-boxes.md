@@ -138,7 +138,7 @@ impl LayoutEngine {
     pub fn display_list(&self) -> Arc<DisplayList>;
 }
 
-pub struct DisplayList { pub revision: u64, pub items: Vec<PaintItem>, pub rasters: Vec<RasterSpec>, pub root: Option<NodeId>, pub vectors: Vec<VectorSpec> /* P35 第二阶段：SVG 文本，Shell 栅格化 */ /* P33 追加 chunks */ }
+pub struct DisplayList { pub revision: u64, pub items: Vec<PaintItem>, pub rasters: Vec<RasterSpec>, pub root: Option<NodeId>, pub vectors: Vec<VectorSpec> /* P35 第二阶段：SVG 文本，Shell 栅格化 */ /* P33 追加 chunks 与 scrolls: HashMap<NodeId, [f32; 2]>（每个滚动框的偏移，`PaintItem::Scroller` 不再带 offset） */ }
 
 pub enum PaintItem {
     Box { node: NodeId, bounds: Rect, radii: [f32; 4], background: Vec<Fill>, border: Border, shadows: Vec<Shadow> },
@@ -150,7 +150,7 @@ pub enum PaintItem {
     PushOpacity(f32), PopOpacity,
     PushScroll { node: NodeId }, PopScroll,          // 滚动帧：其中的项按“该容器及外层帧偏移为 0”摆放，回放时平移 −offset(node)
     Hitbox { node: NodeId, bounds: Rect, cursor: Cursor, app_region: Option<AppRegionKind> },                          // P32/P34
-    Scroller { node: NodeId, viewport: Rect, content: [f32; 2], offset: [f32; 2], scrollbar: bool },                  // 在自己的帧之外
+    Scroller { node: NodeId, viewport: Rect, content: [f32; 2], scrollbar: bool },                  // 在自己的帧之外
 }
 pub enum Fill { Color([f32; 4]), Linear { angle: f32, stops: Vec<([f32; 4], f32)> }, Raster(ImageKey) /* 复杂渐变栅格化 */, Picture { /* P35：background-image: url() 的瓦片，见 P35 */ } }
 pub struct Border { pub widths: [f32; 4], pub colors: [[f32; 4]; 4], pub styles: [BorderLine; 4] }
@@ -216,10 +216,10 @@ pub struct RendererView { /* P02 原有字段 */ pub display_list: Option<Arc<ve
   并只裁到**同一帧里**的裁剪（`overflow: hidden` 而不可手动滚动的祖先）；`cursor` 是计算样式 `cursor` 的枚举（`Cursor`，缺省 `Auto`；`cursor` 本来就继承，所以不必再找祖先）；`app_region` 是 `AppRegionKind`（`Drag`/`NoDrag`），来自
   `-webkit-app-region`（或标准名 `app-region`）。P34 的 `app_region::AppRegion` 是 `{ rect, drag }`：`rect` 取解析后的命中盒的 `bounds`，`drag = (kind == Drag)`。
   `pointer-events: none` 的元素不出 `Hitbox`。`Hitbox` 按绘制顺序排列。**P32、P34 不自己推栈**：用 `DisplayList::resolved_hitboxes(offset_of)`（窗口坐标、已按帧偏移平移并裁到所在裁剪）
-  和 `DisplayList::hit_test(x, y, offset_of)`；`offset_of(node)` 是 Shell 本地预测的偏移（比列表新时），没有就读 `Scroller` 的。
+  和 `DisplayList::hit_test(x, y, offset_of)`；`offset_of(node)` 是 Shell 本地预测的偏移（比列表新时），没有就读 `DisplayList.scrolls` 里的（P33 第二阶段：偏移不再在 `Scroller` 项里）。
 - **滚动帧：`PushScroll { node }` / `PopScroll`（取代契约里的 `PushTranslate`/`PopTranslate`）。** 可手动滚动的容器（`overflow: auto/scroll` 且有内容可滚，页面在
   内）是一个*帧*：帧里的项按“该容器及其外层所有帧的偏移都为 0”摆放，回放方在 `PushScroll` 处平移 −offset(node)；偏移取 Shell 本地预测的（比列表新时），否则取
-  该容器 `Scroller { node, offset }` 里的值。所以**一次滚动只改 `Scroller` 的 offset，列表里别的项一个字节不变**（P33 的块因此不重建，Shell 可以立刻本地滚动，
+  该容器在 `DisplayList.scrolls`（`HashMap<NodeId, [f32; 2]>`，每个帧一项）里的值。所以**一次滚动只改 `scrolls`，列表里的项一个字节不变**（P33 的块因此不重建，Shell 可以立刻本地滚动，
   渲染器的偏移随后为准）。容器自己的 `PushClip` 和 `Scroller` 在它的帧之外；帧里的 `PushClip` 才是帧内裁剪。不可手动滚动的容器（`overflow: hidden/clip`、
   没有内容可滚的）不是帧：它们的滚动偏移、`position: sticky` 的位移、`transform: translate` 都直接加在位置上。`Scroller` 多一个 `scrollbar: bool`
   （`scrollbar-width: none` 时为假）。`LayoutEngine::rect`/`rects`（脚本几何）仍是视口坐标，滚动已计入。

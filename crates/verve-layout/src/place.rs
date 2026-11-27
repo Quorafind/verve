@@ -37,20 +37,39 @@ pub(crate) struct Placed {
 }
 
 impl Placed {
-    /// The scroll offsets in effect, by node, for the scroll containers.
-    pub(crate) fn offsets(&self, tree: &BoxTree) -> HashMap<NodeId, [f32; 2]> {
-        tree.boxes
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| self.scrolls(tree, *index))
-            .map(|(index, node)| (node.node, self.offset[index]))
-            .collect()
-    }
-
     /// Whether the box has a scroll offset of its own: a clipping box, or the page.
     pub(crate) fn scrolls(&self, tree: &BoxTree, index: usize) -> bool {
-        tree.boxes[index].props.clips() || Some(index) == tree.html
+        scrolls(tree, index)
     }
+}
+
+/// Whether the box has a scroll offset of its own: a clipping box, or the page.
+pub(crate) fn scrolls(tree: &BoxTree, index: usize) -> bool {
+    tree.boxes[index].props.clips() || Some(index) == tree.html
+}
+
+/// The scroll offsets in effect, by node, for the scroll containers: `offset` is each box's.
+pub(crate) fn offsets(tree: &BoxTree, offset: &[[f32; 2]]) -> HashMap<NodeId, [f32; 2]> {
+    tree.boxes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| scrolls(tree, *index))
+        .map(|(index, node)| (node.node, offset[index]))
+        .collect()
+}
+
+/// What `place` makes of the offsets `wanted` without placing anything: how far each box is
+/// scrolled, and which boxes are frames.
+pub(crate) fn scrolling(
+    tree: &BoxTree,
+    laid: &Laid,
+    wanted: &HashMap<NodeId, [f32; 2]>,
+) -> (Vec<[f32; 2]>, Vec<bool>) {
+    let state = scroll_state(tree, laid, wanted);
+    let frame = (0..tree.boxes.len())
+        .map(|index| is_frame(tree, index, state.max_offset[index]))
+        .collect();
+    (state.offset, frame)
 }
 
 /// Places the boxes with the scroll offsets `wanted` (by node, clamped to what each box can

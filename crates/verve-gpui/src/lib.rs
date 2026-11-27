@@ -22,6 +22,7 @@ mod drop;
 mod echo;
 mod font_name;
 mod frame_stats;
+mod frame_timer;
 mod ime;
 mod input;
 pub(crate) mod inspector;

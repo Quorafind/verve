@@ -121,6 +121,14 @@ impl BoxTree {
 
     /// Lays out the tree from its root.
     fn compute_page(&mut self) {
+        // What a layout from scratch would place, float by float, is not what a cache hit gives
+        // (see `BoxTree::floats`): every node is laid out again after the first layout.
+        if self.floats && self.laid_once {
+            for index in 0..self.boxes.len() {
+                let _ = self.taffy.mark_dirty(self.boxes[index].taffy);
+            }
+        }
+        self.laid_once = true;
         let (width, height) = self.viewport;
         let space = Size {
             width: AvailableSpace::Definite(width),
@@ -138,12 +146,16 @@ impl BoxTree {
         );
     }
 
-    /// Lays out `node` as a tree of its own, `width` wide (or as wide as it wants).
-    fn layout_alone(&mut self, node: taffy::NodeId, width: AvailableSpace) {
+    /// Lays out the box `index` as a tree of its own, `width` wide (or as wide as it wants).
+    fn layout_alone(&mut self, index: usize, width: AvailableSpace) {
         let space = Size {
             width,
             height: AvailableSpace::MaxContent,
         };
+        let node = self.boxes[index].taffy;
+        if self.floats {
+            self.dirty_below(index);
+        }
         let _ = self.taffy.mark_dirty(node);
         let _ = self.taffy.compute_layout_with_measure(
             node,
@@ -154,6 +166,15 @@ impl BoxTree {
                 })
             },
         );
+    }
+
+    /// Drops what taffy cached for every box below `index` (see `BoxTree::floats`).
+    fn dirty_below(&mut self, index: usize) {
+        let mut stack = self.boxes[index].children.clone();
+        while let Some(at) = stack.pop() {
+            let _ = self.taffy.mark_dirty(self.boxes[at].taffy);
+            stack.extend(self.boxes[at].children.iter().copied());
+        }
     }
 
     /// The width of the border box taffy gave a node.
@@ -230,12 +251,16 @@ impl BoxTree {
         fixed: bool,
     ) -> Atom {
         let before = atom.size;
+        // The box's layout in taffy is the one of its last `layout_alone`: only when none ran in
+        // this call is it the one at the width it was sized to the round before.
+        let mut laid_alone = false;
         match *known {
             Some((min, max)) if fixed => (atom.min_width, atom.max_width) = (min, max),
             _ => {
-                self.layout_alone(node, AvailableSpace::MinContent);
+                laid_alone = true;
+                self.layout_alone(box_index, AvailableSpace::MinContent);
                 atom.min_width = self.border_width(node);
-                self.layout_alone(node, AvailableSpace::MaxContent);
+                self.layout_alone(box_index, AvailableSpace::MaxContent);
                 atom.max_width = self.border_width(node);
                 *known = fixed.then_some((atom.min_width, atom.max_width));
             }
@@ -244,11 +269,11 @@ impl BoxTree {
             + atom.margin[3].resolve(atom.avail.unwrap_or(0.));
         let room = atom.avail.map_or(f32::INFINITY, |avail| avail - margins);
         let fit = atom.max_width.min(room.max(atom.min_width));
-        if known.is_some() && fixed && (before[0] - fit).abs() < SAME && before[1] > 0. {
-            // The same width as before, and the box has nothing in it that moved.
+        if !laid_alone && fixed && (before[0] - fit).abs() < SAME && before[1] > 0. {
+            // The same width as the round before, and the box is as that round laid it out.
             return atom;
         }
-        self.layout_alone(node, AvailableSpace::Definite(fit + margins));
+        self.layout_alone(box_index, AvailableSpace::Definite(fit + margins));
         atom.size = self
             .taffy
             .layout(node)

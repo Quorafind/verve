@@ -1,6 +1,6 @@
 # P33 增量渲染与帧调度
 
-**依赖**：P30（P31、P32 合并后再做最后的基准）  **规模**：M  **修改**：`crates/verve-layout/src/incremental.rs`（新）、`impact.rs`（新）、`trace.rs`（新）、`chunks.rs`（新）、`engine.rs`、`display_list.rs`、`props.rs`、`tree.rs`、`flow.rs`、`replaced.rs`、`paint.rs`；`crates/verve-dom/src/absorb.rs`（新）、`dom.rs`、`dom/marks.rs`、`state.rs`、`css/cascade.rs`、`css/styler.rs`、`css/selector.rs`、`animation.rs`、`css/animate.rs`（样式失效）；`crates/verve-gpui/src/dom_element.rs`、`dom_view.rs`、`plan.rs`、`bin/electron.rs`、`bench.rs`（新；任务书写的 `benches/` 改成了 `src/bench.rs`，见「状态」）、`frames.rs`（新）；`crates/verve-electron/src/renderer_guest.rs`（帧时钟）
+**依赖**：P30（P31、P32 合并后再做最后的基准）  **规模**：M  **修改**：`crates/verve-layout/src/incremental.rs`（新）、`shaping.rs`（新）、`place.rs`、`lib.rs`、`impact.rs`（新）、`trace.rs`（新）、`chunks.rs`（新）、`engine.rs`、`display_list.rs`、`props.rs`、`tree.rs`、`flow.rs`、`replaced.rs`、`paint.rs`；`crates/verve-dom/src/absorb.rs`（新）、`dom.rs`、`dom/marks.rs`、`state.rs`、`css/cascade.rs`、`css/styler.rs`、`css/selector.rs`、`animation.rs`、`css/animate.rs`（样式失效）；`crates/verve-gpui/src/dom_element.rs`、`dom_view.rs`、`plan.rs`、`bin/electron.rs`、`bench.rs`（新；任务书写的 `benches/` 改成了 `src/bench.rs`，见「状态」）、`frames.rs`（新）；`crates/verve-electron/src/renderer_guest.rs`（帧时钟）、`beat.rs`、`headless.rs`、`page_layout.rs`；`crates/verve-gpui/src/window.rs`、`shell.rs`、`screenshot.rs`（测试）；`crates/verve-dom/src/layout_provider.rs`、`window_state.rs`；测试 `crates/verve-layout/tests/incremental.rs`、`behavior.rs`、`crates/verve-gpui/tests/real_frames.rs`
 
 ## 目标
 
@@ -60,13 +60,14 @@
 
 ### 4. 帧调度
 
-- **现状（P41 起）**：渲染器用 `FrameClock::Timer`，页面自己的 60 Hz 定时器出帧（窗口不绘制时不出），`RendererGuest` 在这个时钟下**忽略** `ToRendererInput::Frame`，所以shell 提前发 `Frame` 也不会重复出帧。本包让 shell 发 `Frame` 的同一个改动里，把渲染器改回 `FrameClock::Host`，并去掉这个忽略。
+- **现状（P41 起，本包之前）**：渲染器用 `FrameClock::Timer`，页面自己的 60 Hz 定时器出帧，`RendererGuest` 在这个时钟下**忽略** `ToRendererInput::Frame`。本包让 shell 发 `Frame` 的同一个改动里，把渲染器改回 `FrameClock::Host`，并去掉这个忽略与 Timer 时钟在渲染器里的用法（`verve-dom` 里的选项仍在，默认值）。
 - 目标：渲染器用 `FrameClock::Host`：`requestAnimationFrame` 回调只在收到 `ToRendererInput::Frame { now }` 时跑。
-- 渲染器发布的 `RendererView.wants_frame = document.wants_frame()`（有 rAF 回调、CSS 动画/过渡在跑、或 `Request::Frame`）。
-- Shell：某窗口的 view `wants_frame` 为真时，在该窗口 `window.request_animation_frame()`；在 GPUI 的帧回调（`on_next_frame`）里给对应渲染器发
-  `Frame { now }`（`now` 用 `performance.now()` 同一时钟：渲染器 Runtime 的时钟，Hub 提供换算），并画**当前**最新的显示列表（不等渲染器）。
+- 渲染器发布的 `RendererView.wants_frame = document.wants_frame() && !document.is_hidden()`（有 rAF 回调、CSS 动画/过渡在跑，或 `Request::Frame`；页面不可见时没有）。`Request::Frame` 只给 verve-dom 的嵌入者，渲染器不把它转给主进程（每次 `requestAnimationFrame` 都发一条消息是浪费）。
+- Shell：某窗口的 view `wants_frame` 为真时，用该窗口的 `on_next_frame`（**不是** `request_animation_frame`：它读 `Window::current_view()`，在视图之外调会 panic）要一帧，下一帧到来时给对应渲染器发 `Frame`，并画**当前**最新的显示列表（不等渲染器）。一次只要一帧，每个窗口一个令牌。
+  `Frame.now` 不被读（shell 发 `0.`）：渲染器用自己的时钟（`verve::now`，即 `performance.now()` 的时钟）跑 `Document::frame`，所以没有 shell 与渲染器之间的时钟换算。
+- **GPUI 不画的窗口**（Windows 不给不可见窗口 `WM_PAINT`，`on_next_frame` 的回调不跑）：`show: false` 且 `paintWhenInitiallyHidden` 为默认值的窗口、`backgroundThrottling: false` 的隐藏窗口、离屏页面，它们的页面可见，Electron 照常出帧。shell 在窗口不可见或最小化时，另用定时器发 `Frame`（`on_next_frame` 仍在，先到的拿令牌；窗口在等帧期间被隐藏时定时器接手）。速率照 Electron 39.8.10 的实测：`backgroundThrottling: false` 的页面 60 Hz、`document.hidden` 为假；`show: false` 从未显示过的窗口（`paintWhenInitiallyHidden` 默认）在首次绘制（加载后约 300 ms）前 60 Hz，之后每秒一帧，`document.hidden` 为假，显示后立即回到 60 Hz；显示过又隐藏的窗口页面是 hidden 的，没有帧。页面不要帧时两者都停，空闲 CPU ≈ 0。
 - 渲染器收到 `Frame`：跑 rAF 回调 → 推进 CSS 动画（P22）→ `update` → 布局增量 → 发布。目标是在下一个 vsync 前发布；赶不上就画上一帧（不阻塞 GPUI）。
-- 失焦/最小化窗口：GPUI `inactive_frame_interval` 设 1 s（与 Chromium 后台节流相近）；最小化或 `hide()` 时停止发 `Frame`，
+- 失焦/最小化窗口：GPUI 的 `inactive_frame_interval` 设为 `None`（它的「inactive」是没有焦点，Chromium 不节流可见但没焦点的窗口）。页面不可见（`backgroundThrottling` 开着时窗口最小化、`hide()` 或以 `paintWhenInitiallyHidden: false` 开始）：`document.visibilityState = 'hidden'`、`visibilitychange`、没有帧；`backgroundThrottling: false` 的页面不变（见上）。Chromium 只节流**脚本定时器**：不可见页面的 `setTimeout`/`setInterval` 每秒才跑一次（`HIDDEN_BEAT`），消息（`MessageChannel`、`postMessage`）、图片 `load`/`error`、`setImmediate`、`popstate`、`scroll` 事件、`requestIdleCallback` 与微任务照常跑（`Timer.throttle`，仅 `setTimeout`/`setInterval`/`AbortSignal.timeout`/`timers/promises` 置位）。
   `document.visibilityState = 'hidden'`、`visibilitychange`（P13 的 `backgroundThrottling: false` 时不节流）。
 - 没有任何变化与动画时两边都不出帧（空闲 CPU ≈ 0）：Hub 的 `set_shell_waker` 只在有新 view 时唤醒 GPUI。
 
@@ -109,10 +110,26 @@
 - `:focus-within` 照旧由焦点切换处理。
 - 守卫：`tests/restyle_oracle.rs` 在种子化的随机编辑与列出的编辑（上面每一条）之后，把每个节点缓存的样式与「从头级联一遍」比较（`Document::restyle_disagreements`），用两份样式表：一份有组合器、`:has()`、`:nth-child(of)`、`:empty`、`:active`、属性选择器、`:not(.a .b)`、`::before` 的 `attr()`；一份没有组合器。
 
+### 契约补充（第二阶段）
+
+**文字与结构改动不再一律 `Full`：重读持有行内内容的块**（`incremental.rs` 的 `Step::Holders`，`LayoutEngine::update`）。引擎保留 `BoxTree` 与 taffy 树，只把「行内内容变了的块」的 `Ifc` 换掉，对它的祖先链 `mark_dirty`，再照 `Full` 的同一条路径走（`settle`、`place`、绘制器、分块），所以结果与从头布局是同一份，差别只在没有重建盒树、没有重读全部样式、没有重新塑形没变的文字。条件**全部**成立才走这一步，任何一条不成立都是 `Full`：
+- 变了的节点只是：文字节点（数据变了、新来的、摘下的）；只有子节点列表变了的元素（属性、`draft`、`checked`、`selected` 都没变，也不是 shadow 宿主或 `<slot>`：扁平树的子节点就是 DOM 的子节点）；以及被重新计算样式、自己没有盒的元素（`color`、`font-*`、`text-decoration`、`display: inline` 的 `span` 的任何属性）。这些节点沿 DOM 的父链向上找到的第一个有盒的节点，就是要重读的块；
+- 该块是「持有者」：自己的盒（不是匿名盒、不是原子行内盒），taffy 叶子上有 `Ifc`，没有子盒（没有原子行内盒、没有块子盒、没有脱离文档流的盒），不是表单控件（`draws_itself`），自己与祖先里没有 `select`/`option`/`optgroup`/`datalist`（`<select>` 的大小读选项的文字），祖先里也没有原子行内盒（行内块里的块：原子的大小是上一次量出来的，重读不会再量它，包着它的那一行就留着旧的高度；`holder_of` 沿 `parent` 链查）；
+- 重读该块的 `BoxProps`（`read_props`）与旧的 `same_but_looks`：除外观外一个字段也不能变，否则（宽度、字号换算出的长度、`display`……）是 `Full`；
+- 重读它的行内内容（与 `build_content` 同一段代码）仍然全是行内步骤（文字、行内元素、`<br>`、生成的文字），仍然有可画的内容；出现块、原子行内盒、脱离文档流的盒就是 `Full`；
+- 整棵树里没有浮动（`BoxTree::floats`）：taffy 的缓存只按节点的输入记，不记它所在的浮动上下文，命中时跳过它里面浮动的摆放，所以没脏的块丢掉浮动、或留着旧的避让位置，有浮动一律 `Full`；
+- 没有别的改动：同一次更新里有 `Paint`/`Composite` 级的改写、画布代变了、`images`/`base_url`/`focused`/伪元素变了，都是 `Full`（第一阶段的规则不变）。
+
+`settle` 为百分比 `padding`、图片比例、幽灵定位改过的 taffy 样式，在重算之前先还原成 `props.style`（样式不同才还原，还原会让祖先链变脏），这样热启动的 taffy 与新建的 taffy 对同一份输入给同一个结果（上面的两条排除——原子行内盒的祖先、浮动——是这句话成立的前提；没有浮动时，taffy 的缓存只会命中输入完全相同的节点）。冷路径自己的后续几遍（原子行内盒的第 2 轮起、`settle` 的重算）也一样：有浮动时每遍都先把所有节点标脏，`layout_alone` 先把原子盒以下的节点标脏；原子盒只有在这一回没有跑过 `layout_alone` 时才沿用「同宽就不再量」的捷径（否则 `settle` 的第二遍会把原子盒留在最大内容宽度的布局上）。`UpdateStats.relayout_nodes` 是重读的块数加上它们的祖先链上的盒数。显示列表仍整张重画（`place` 与绘制器照旧整走一遍），靠块的 `revision` 沿用让下游只看到变了的块：**绘制器的增量留给以后**，目标「布局 < 2 ms」指的是 `LayoutEngine` 里 `build` 与塑形的那一段，不含 `place` 与绘制。
+
+**塑形缓存**（`verve-layout/src/shaping.rs`）。`CachedMeasurer` 包着引擎拿到的 `TextMeasurer`：`(文本, FontKey, 字号)` → `Arc<ShapedRun>`，LRU 上限 8 MB（按文本字节与字形个数估算），超出时淘汰最久没用的一批。`letter-spacing` 与 `word-spacing` 不进键：塑形不读它们，加在 `stops_of` 里。`UpdateStats.shaped_runs` 是这次更新里没命中缓存、真正塑形的次数，`cache_hits` 是命中的次数。断行结果按 (块, 可用宽度) 缓存早已在 `Ifc.laid`（一个块的 `Ifc` 在它的内容没变时跨更新保留）。
+
+**滚动偏移移出显示列表项**（P30 契约的变更）。`PaintItem::Scroller` 不再带 `offset`；`DisplayList` 新增 `scrolls: HashMap<NodeId, [f32; 2]>`，是每个「框」（`PushScroll` 的容器）的当前偏移，没有的按 `[0, 0]`。`PushScroll { node }` 的回放、`placed`、`resolved_scrollers`、`wheel`、命中测试都从这张表读，`offset_of`（shell 的预测）照旧优先。**一次纯滚动**（只有框的偏移变了，没有粘性定位的盒，变了的容器都是框；有选区也一样，选区的矩形相对它所在的块，由绘制器按盒的位置平移，与框的偏移无关，插入点也是选区，编辑器里总有一个）引擎不重走 `place` 与绘制器：新列表与旧列表共用同样的 `items`、`chunks`、`rasters`，只有 `scrolls` 与 `revision` 不同，`rebuilt_chunks == 0`、`relayout_nodes == 0`。`rects`、`spans`、`blocks`（几何查询读的、带滚动的坐标）改成第一次被问到才算（`OnceLock`），所以脚本不读几何的滚动一帧里一次 `place` 也不做。Electron 的渲染器走的是 `PageLayout::settle_scroll`：它不收集全部盒的矩形，只记下偏移、通知观察者，并把文档的**矩形**标成过期（`Document::invalidate_layout` 设 `rects_stale`，**不**丢掉 `laid`）。`laid` 留着，所以每个回合开头的 `Document::ensure_layout`（`publish`、`wheel`、`scroll`、`caret_rect`）在一次纯滚动之后什么也不做，布局提供者（整张 `Layout` 加五张表）不跑。只有读**矩形**的读者看 `rects_stale`：`getBoundingClientRect`、`getClientRects`（`painted`、`fragments_of`）、命中测试、IntersectionObserver，它们才让提供者重新放置（引擎在那时第一次 `place`）。与滚动无关的读者不看它：`scrollTop`/`scrollLeft`（`set_scroll_offsets` 已写进文档）、`scrollWidth`/`scrollHeight`、`client*`/`offset*`、ResizeObserver（只比宽高）、范围与插入点（引擎自己答，引擎自己惰性放置）。`client*`/`offset*` 经 `LayoutEngine::geometry`，它读粘性盒的偏移，所以它们在滚动后的第一次读会让**引擎**放置一次（提供者仍不跑）。`page_layout.rs` 的 `a_wheel_places_nothing_until_a_script_asks_where_a_box_is` 跑 `publish` 开头的 `ensure_layout` 与 `scrollTop`，再断言 `LayoutEngine::is_placed` 为假；`crates/verve-electron/tests/scroll_bench.rs` 量整条路径（`RendererGuest::input`、`tick`、`publish`）。有粘性盒、或非框的容器（`overflow: hidden` 被脚本滚动，偏移在项的位置里）仍走 `replace()`。
+
 ## 接口契约
 
 - `DisplayList` 追加 `chunks`（P30 已预留字段）与上述 `Chunk` 结构。
-- `RendererView.wants_frame` 语义如上；`ToRendererInput::Frame { now }` 的 `now` 是渲染器时钟的毫秒。
+- `RendererView.wants_frame` 语义如上；`ToRendererInput::Frame { now }` 的 `now` **不被渲染器读**（shell 发 `0.`，渲染器用自己的时钟）。
 - `LayoutEngine::update` 返回 `UpdateStats { relayout_nodes, rebuilt_chunks, reused_chunks, shaped_runs, cache_hits }` 供 trace 使用。
 
 ## 步骤
@@ -162,6 +179,39 @@ GPU 合成层/离屏纹理缓存（GPUI 不提供）、多线程布局、平滑�
 - **第三轮（总控的第二次运行之后）**：（1）布局随机测试的编辑删掉了 `#cv`/精灵再去画，是测试的错，现在删除前检查、画布与精灵不进删除集。（2）插槽的备用内容那条测试把规则写在文档样式里，shadow 树里的 `b` 吃不到它，测试的错，规则挪进 shadow 树的 `<style>`。（3）`option` 被删/插入/移动后选中项变了，`option:checked` 落到另一个 option 上，而 `select` 的 `selected` 下标没有标记任何节点：现在 `option`/`optgroup` 的改动、`select`/`optgroup` 子节点列表的改动都把所在的 `select` 整棵重算。其余「改了别的元素的状态」：单选组里同组其它按钮的 `checked` 由 `get_mut` 标记（已有）；`:placeholder-shown`、`:required`、`:disabled` 读节点自己与祖先（`fieldset`）的属性，被改节点整棵重算已覆盖；引擎不支持 `:default`、`:valid`、`:invalid`。（4）空闲页面的 trace 里启动之后没有任何事件，空闲时没有定时器或块的遍历在跑，16→31 ms 的差来自启动尾部与测量本身（PowerShell 取计数器），没有找到代码上的原因。（5）滚动剩下的约 1 ms：分块要为每块做一次 `(node, phase)` 的哈希、绘制器每个持有行内内容的盒向上找块、`replace()` 仍整个 `place` 与重走绘制器；预分配了容量，其余要等不再整张重画。
 - **评审的 NIT**：死代码（`Dom::diff_roots`、`Refreshed` 的 `count`/`all`）已删，`dom.rs` 没有再长。留着的：trace 写入器的几处（每个事件 flush、零事件时的 `]`、`finish` 之后的 span、`--version` 不调 `finish`、`path_flag` 扫应用自己的参数）、`idle_cpu` 的默认目录、计划缓存的戳用异或、`absorb` 的模块名、事件里的脏数与块数、`replace()` 的统计；没有一条影响正确性。
 
+### 第二阶段（步骤 1–3）：做了什么
+
+没有跑任何测试（只有 `cargo check` 与整个工作区的一次 clippy），所有正确性靠总控跑 `incremental`（种子化比较）与 `restyle_oracle`。
+- **步骤 1，重读块**（契约见「契约补充（第二阶段）」）。`Step::Holders`：文字节点的数据、子节点列表变了的行内内容、没有盒的行内元素的任何样式变化（`color`、`font-*`、`background` 在 `span` 上……）与持有该内容的块的 `Layout` 级样式变化（`color` 在块自己上），在条件全部满足时只重读那些块（`Builder::reread_inline`、`incremental::reread/install`），保留盒树与 taffy 树，沿祖先链 `mark_dirty`，再走与 `Full` 同一条 `lay_out`。**没有做**：块级结构（插入、删除、移动盒）仍是 `Full`，因为盒的下标是整个 `BoxTree`、`Laid`、`Placed`、`drawings` 的键，增删盒要整体重排下标，不能跑测试时不敢动；`place` 与绘制器仍整走一遍（所以目标「布局 < 2 ms」只去掉了 `build`（样式读取、盒树、塑形、taffy 树新建），没有去掉 `place`、`settle` 里对全部盒的读取与绘制器），**预期** `text_edit_latency` 渲染器一栏从 270 ms 降到几十毫秒，到不了 2 ms。绘制器的增量（只重出受影响的块）是下一步。
+- **步骤 2，塑形缓存**。`verve-layout/src/shaping.rs`；键没有 `letter-spacing`（塑形不读它）；断行按 (块, 宽度) 缓存本来就在 `Ifc.laid`。GPUI 的 `TextMeasurer` 自己也有一层缓存，所以实机上这一层主要省的是跨页面共享的 `HeadlessMeasurer` 一类的路径与锁。
+- **步骤 3，滚动不重建**。偏移移出 `Scroller` 项，进 `DisplayList.scrolls`；纯滚动（没有粘性盒、变了的都是框，选区不挡）新列表共用旧列表的项，`rebuilt_chunks == 0`，不 `place`、不跑绘制器；几何（`rects`、`spans`、`blocks`）改成第一次被问到才算。`visibility: hidden` 的滚动框原来没有 `Scroller` 项，它的 `PushScroll` 读不到偏移（按 0 回放），现在表里每个框都有。**没有做**：有粘性盒的页面（Obsidian 有）每次滚动仍是 `replace()`；列表本身每次滚动 `clone` 一次 `items`（`Vec`，约几千项，毫秒以内），要零拷贝得把 `items` 改成 `Arc<Vec<_>>`（~15 处使用要改）。
+- **守卫**。`tests/incremental.rs` 的种子化编辑加了：文字节点的数据、`insertBefore`、移动、`color`、`font-size`、删子 `span`、追加文字节点、对三个滚动容器（含粘性与普通）的滚动（含横向）；`same()` 比较 `scrolls`；定向测试数 `relayout_nodes`、`shaped_runs`、`cache_hits`、`rebuilt_chunks == 0`。
+
+### 第二阶段，步骤 4：帧时钟
+
+渲染器用 `FrameClock::Host`。shell 在窗口的视图 `wants_frame` 为真时（每次收到视图时看一次）对该窗口 `on_next_frame`（**不**调 `request_animation_frame`：它读 `Window::current_view()`，只能在视图的 render/prepaint 里调，在 shell 的回调里调会 `unwrap` 一个 `None` 而中止进程；`on_next_frame` 在平台下一次帧请求时无论窗口脏不脏都会跑，并唤醒帧源），GPUI 的下一帧到来时给页面发 `Frame`（一次只要一个，`Window::ask_frame`）；渲染器收到后用**自己的时钟**（`verve::now`，即 `performance.now()` 那一个）跑 `Document::frame`，所以 `Frame.now` 不再被读（shell 的时钟与渲染器的不是同一个，换算没做）。页面还要帧时每个回合都发布视图，shell 才会要下一帧；没有动画也没有 rAF 时不发布、不要帧（空闲仍为 0）；`wants_frame` 一变（真变假、假变真）也发布一次，免得 shell 留着过期的「要」。页面不可见（`document.hidden`）时 `wants_frame` 为假，收到迟到的 `Frame` 也不跑。`inactive_frame_interval` 为 `None`（GPUI 的「inactive」是没有焦点，Chromium 不节流可见但没焦点的窗口，用 `showInactive()` 显示的窗口也是 60 Hz；中央运行里设成 1 s 时帧只有每秒一个）；页面不可见（`document.hidden`，`backgroundThrottling` 开着）时它的 `setTimeout`/`setInterval` 每秒才跑一次（`RendererGuest::tick` 与 `next_due` 里的 `HIDDEN_BEAT`），显示时的那一回合马上跑；其余的运行时定时器（`MessagePort`/`BroadcastChannel`、`postMessage`、图片 `load`/`error`、`toBlob`、`popstate`、脚本滚动的 `scroll`、`requestIdleCallback`、`setImmediate`）不节流，如 Chromium（它只节流脚本定时器，且把唤醒对齐到整秒，这里是上次跑过之后一秒）：`Timer.throttle` 只在 `set_timeout_as(.., true, ..)` 置位，`Runtime::run_due_free`/`next_due_held` 是它的读者；最小化、隐藏的窗口 GPUI 不画（Windows 不给它 `WM_PAINT`，`on_next_frame` 的回调不跑），但页面可见的那几种（`show: false` 且 `paintWhenInitiallyHidden` 默认、`backgroundThrottling: false` 的隐藏窗口）Electron 照常出帧，所以 `Window::ask_frame` 在窗口不可见或最小化时另起一个定时器发 `Frame`（不节流的页面 16 ms；从未显示的窗口前 300 ms 16 ms，之后每秒一次）（先到的拿令牌；窗口在等帧期间被隐藏时定时器接手）；`Visibility` 照旧让 `document.hidden`/`visibilitychange` 变。无头 shell（`headless.rs`）每 16 ms 给 `wants_frame` 的页面发一次 `Frame`（看页面自己说的可见与否，不看窗口：`show: false` 的窗口页面是可见的；没到 16 ms 时起一个线程睡到点再看，因为页面发布同一个视图不会再唤醒 shell，不然会停在第二帧），P41 的 `page_frames.rs` 因此仍成立（其中「忽略 Frame」那条改成「用渲染器自己的时钟」）。`backgroundThrottling: false` 且窗口被隐藏的页面也由那个定时器出帧。**没有做**：离屏页面（`webPreferences.offscreen`）没有自己的窗口，不在此列；verve-dom 里的 `FrameClock::Timer` 选项还在（默认值，许多 dom 测试用它），只是渲染器不再用。
+
 ### 基线与优化后数据
 
-（等总控的基线与第一阶段数字，第二阶段填。）
+总控的运行（`p33g`，提交 7024b219f，release，`cargo test --release -p verve-gpui --features jit --lib bench:: -- --ignored --nocapture`），p50：
+
+| | 基线 | 第一阶段后 | 第二阶段（7024b219f） |
+|---|---|---|---|
+| 文字编辑，渲染器（编辑、重算样式、布局、列表） | 270 ms | 271 ms | 16.8 ms（p95 25.3，最大 32.2）；从头布局一次 255.8 ms |
+| 滚动，渲染器 | 7.9 ms | 8.5 ms（p95 10.5） | 0.44 ms（p95 1.28） |
+| 滚动，渲染器 + shell 计划 | | | p50 0.58 ms，p95 1.62 ms |
+| 滚动，shell 计划 | 1.05 ms | 0.37 ms | 0.13 ms |
+| 第一张列表（布局与显示列表） | 240 ms | 248 ms | 262 ms（样式与快照 138.6 ms，脚本 38.2 ms） |
+| 空闲，10 s 的 CPU | 16 ms | 16 ms | 0 ms |
+
+体积：比计划分支多 53,248 字节（P33 共 150 KB 的预算）。测试：`incremental`（16 个种子化运行）、`computed_cache`、`restyle_oracle`、`page_frames`（5 个）、`images`、`jit`、`css_animation`、四个 crate 的全部测试、两个像素对比、clippy、linux-check、逐提交检查都过；Obsidian 的 release 构建 30 s 不崩（0 个 panic），12 s 时打开 Welcome，画面与之前一样。
+
+第五轮（第二次审查之后）：下面的测试都还**没有跑**（只有 `cargo check` 与一次 clippy），总控要跑：`real_frames`（两个，其中 `windows_that_are_not_drawn_still_run_their_visible_pages_frames` 是新的）、`page_frames`（新增 `a_hidden_page_throttles_only_its_script_timers`）、`verve` 的 `a_host_that_holds_script_timers_still_runs_the_others`、`verve-electron` 库测试里的 `page_layout`、`incremental` 与 `behavior`（新增两个）、`restyle_oracle`，以及 `scroll_bench`（三个，release）。第二次审查的 MUST 1–3 与 SHOULD 1、2、5、6、7 在这一轮改了；SHOULD 3（原子盒每次 `compute` 三次 `layout_alone`）与 4（一个浮动就关掉热路径）**没有改**，见下。
+
+**没有改的两条（第二次审查的 SHOULD 3、4），以及它们要什么。**
+- 原子盒的 `layout_alone`：`compute` 每次把 `known` 清空，所以每个原子盒第 1 轮就在最小内容、最大内容与 `fit` 三个宽度各量一次，`settle` 最多跑四次 `compute`；taffy 每个节点只留一份终局缓存，三次宽度不同，每次都重排原子盒的整棵子树。热路径上没有原子盒变过，这是每次按键 O(原子盒子树之和) 的白费（`text_edit_latency` 的页面没有原子盒，16.8 ms 里看不到）。要做的：把 `known` 与每个原子盒上一次 `layout_alone` 的宽度留在 `BoxTree` 里；原子盒的 taffy 根没脏（`taffy.dirty(node)`：重读时的 `mark_dirty` 会一路标到它的根）且 `fit` 没变就跳过；`size_atom` 没解出任何东西时不要还原样式（那个 `set_style` 每次都把它标脏）；然后可以去掉 `inside_an_atom`，让种子化测试证明热路径；再在 bench 页上放原子盒。没有 bench 数字，没有跑。
+- 一个浮动就关掉热路径：`tree.rs` 的 `floats` 对任何有 `float` 的盒置位，`Holders` 全部变 `Full`，之后每遍都把所有盒标脏；Obsidian 阅读视图的 `.list-bullet { float: left }` 就是。要做的：只有同一个块格式化上下文（BFC）里的节点才会因浮动而缓存命中出错，所以记下每个有自己浮动的 BFC 根的「在流后代，直到嵌套的 BFC 根」，只在持有者的祖先链穿过这样的区域时才升到 `Full`，后续各遍也只标脏这些区域；`context.blockify` 之后 flex/grid 的项上 `float` 不起作用，不要算。阅读视图的圆点在 `.markdown-preview-view`（`overflow: auto`，一个 BFC 根）里，不在编辑器的祖先链上。这要在 `BoxTree` 里加 BFC 根的划分与种子化测试里带浮动、嵌套 BFC 的页面来证明，改动面大于这一轮敢不跑测试就动的范围。
+
+注意：滚动一栏的 bench 直接调 `apply_scroll`，它没经过 `PageLayout::settle_scroll` 与 `publish`。第二次审查发现，惰性之后 `publish` 开头的 `ensure_layout` 仍因 `laid` 被丢掉而跑一遍完整的布局提供者（比第一次审查之前还多）；现在 `laid` 留着，只有读矩形的才重放（见步骤 3）。走 `RendererGuest` 的 bench 是 `crates/verve-electron/tests/scroll_bench.rs`（三种 `scroll` 处理器：无、读 `scrollTop`、读 `getBoundingClientRect`），**结果待总控运行后填入**。若焦点在可编辑元素里且有选区，`caret_rect` 在每次滚动后会向引擎要范围的矩形，那一回合的引擎放置一次（没有选区或焦点在输入框里则不会）。文字编辑 16.8 ms 里 `place`、`placements`、`rects_of`、`list_for` 仍整树走一遍，是下一步。
+
+`real_frames`（真窗口）的第一次运行失败：失焦的窗口每秒只有一帧（`inactive_frame_interval` 为 1 s），已改为 `None`；被隐藏页面的定时器现在每秒一次（Electron 同样）。数字见该测试，它与 Electron 39.8.10 跑同一份脚本。

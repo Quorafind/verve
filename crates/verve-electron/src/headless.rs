@@ -16,6 +16,9 @@ use std::time::Duration;
 
 use verve_dom::{ClipboardData, Snapshot};
 
+/// The headless display's frame interval, in milliseconds: 60 Hz.
+const FRAME_MS: u64 = 16;
+
 pub use menu::{HeadlessPopup, HeadlessTray};
 pub use window::HeadlessWindow;
 
@@ -55,6 +58,8 @@ impl Default for HeadlessOptions {
 pub struct HeadlessShell {
     /// Held weakly: the Hub holds the shell, and neither keeps the other alive.
     hub: Weak<Hub>,
+    /// This shell, for the thread that wakes it when a page's next frame is due.
+    me: Weak<HeadlessShell>,
     displays: Mutex<Vec<Display>>,
     trace: bool,
     state: Mutex<State>,
@@ -94,6 +99,11 @@ struct Page {
     /// The display list and the decoded pictures it names, as last published.
     list: Option<Arc<verve_layout::DisplayList>>,
     images: Option<Arc<verve_layout::ImageTable>>,
+    /// The page asked for animation frames in its last view, and when it was sent one.
+    wants_frame: bool,
+    last_frame: Option<std::time::Instant>,
+    /// A thread sleeps until the next frame is due, to look again.
+    frame_waiting: bool,
 }
 
 /// What a message did, to be said to the app once the shell's own state is let go.
@@ -250,8 +260,9 @@ impl HeadlessShell {
     /// A shell that takes this app's messages: from now on the Hub sends them here, and keeps
     /// every console line the app writes.
     pub fn new(hub: &Arc<Hub>, options: HeadlessOptions) -> Arc<Self> {
-        let shell = Arc::new(Self {
+        let shell = Arc::new_cyclic(|me| Self {
             hub: Arc::downgrade(hub),
+            me: me.clone(),
             displays: Mutex::new(options.displays.clone()),
             trace: options.trace,
             state: Mutex::new(State {
@@ -707,6 +718,7 @@ impl HeadlessShell {
             .filter(|window| !window.shown.closed)
             .map(|window| window.shown.contents)
             .collect();
+        let open_pages = open.clone();
         for contents in open {
             let Some(view) = hub.renderer_view(contents) else {
                 continue;
@@ -714,6 +726,7 @@ impl HeadlessShell {
             let page = state.pages.entry(contents).or_default();
             page.list = view.display_list.or(page.list.take());
             page.images = Some(view.images);
+            page.wants_frame = view.wants_frame;
             let Some(update) = view.update else {
                 continue;
             };
@@ -727,7 +740,45 @@ impl HeadlessShell {
                 painted.push(window.shown.id);
             }
         }
+        // The display's frames: one every 16 ms to each page that wants them. The page says when
+        // it is out of sight (`wants_frame` is false then), as a window of `show: false` has a
+        // visible page and runs frames, so the window's own visibility is no test here.
+        let now = std::time::Instant::now();
+        let interval = Duration::from_millis(FRAME_MS);
+        let mut frames = Vec::new();
+        let mut later = Vec::new();
+        for contents in open_pages {
+            let page = state.pages.entry(contents).or_default();
+            if !page.wants_frame {
+                continue;
+            }
+            let since = page.last_frame.map(|last| now.duration_since(last));
+            if since.is_none_or(|since| since >= interval) {
+                page.last_frame = Some(now);
+                frames.push(contents);
+            } else if let (Some(since), false) = (since, page.frame_waiting) {
+                // Nothing wakes the shell when a page's turn publishes the same view again, so a
+                // thread does, when the frame is due.
+                page.frame_waiting = true;
+                later.push((contents, interval - since));
+            }
+        }
         drop(state);
+        for contents in frames {
+            hub.input(contents, ToRendererInput::Frame { now: 0. });
+        }
+        for (contents, wait) in later {
+            let shell = self.me.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(wait);
+                if let Some(shell) = shell.upgrade() {
+                    if let Some(page) = shell.state().pages.get_mut(&contents) {
+                        page.frame_waiting = false;
+                    }
+                    shell.pump();
+                }
+            });
+        }
         for window in painted {
             self.say(FromShell::Window {
                 window,
