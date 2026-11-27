@@ -231,7 +231,12 @@ fn text_edit_latency_with_atoms() {
                 .engine
                 .update_with_stats(&update.snapshot, &update.changes);
             times.push(millis(began.elapsed()));
-            assert!(stats.relayout_nodes > 0 || !stats.changed);
+            // The edit was laid out in place: no box was placed for it, the tables are patched.
+            assert!(
+                stats.edited && !stats.moved && stats.changed,
+                "step {n}: {stats:?}"
+            );
+            assert!(stats.relayout_nodes > 0, "step {n}");
         }
         report("text_edit_latency_with_atoms renderer", times);
     });
@@ -335,8 +340,15 @@ fn text_edit_latency() {
                 ))
                 .expect("the edit runs");
             let update = page.document.update();
-            page.engine.update(&update.snapshot, &update.changes);
+            let stats = page
+                .engine
+                .update_with_stats(&update.snapshot, &update.changes);
             renderer.push(millis(began.elapsed()));
+            // The edit was laid out in place: no box was placed for it, the tables are patched.
+            assert!(
+                stats.edited && !stats.moved && stats.changed,
+                "step {n}: {stats:?}"
+            );
             let began = Instant::now();
             state.list = Some(page.engine.display_list());
             state.plan();

@@ -35,11 +35,16 @@ impl PageLayout {
             let mut engine = provider.borrow_mut();
             let stats = engine.update_with_stats(&update.snapshot, &update.changes);
             // An update that moved no box (a hover, a repaint) leaves the document's tables as
-            // they are. One with no changes is a read of rects a scroll made stale: those are
-            // read again.
+            // they are, and a text edit that laid blocks out in place patches them. One with no
+            // changes is a read of rects a scroll made stale: those are read again.
             if !stats.moved && !update.changes.is_empty() {
+                let edits = engine.take_edits();
                 return Layout {
                     kept: true,
+                    rects: edits.rects,
+                    scroll_extents: edits.scroll_extents,
+                    fragments: edits.fragments,
+                    gone: edits.gone,
                     ..Layout::default()
                 };
             }
@@ -274,6 +279,16 @@ mod tests {
     /// The page as Electron's renderer holds it: a scroll container of rows, its document, and
     /// the layout that is the document's provider.
     fn page() -> (Runtime, Document, PageLayout) {
+        let rows: String = (0..40)
+            .map(|n| format!("<div style='height: 30px'>row {n}</div>"))
+            .collect();
+        page_of(&format!(
+            "<div id=s style='height: 120px; width: 300px; overflow: auto'>{rows}</div>"
+        ))
+    }
+
+    /// A page whose body holds `html`, with the layout that is its document's provider.
+    fn page_of(html: &str) -> (Runtime, Document, PageLayout) {
         let mut runtime = Runtime::new();
         let document = verve_dom::install(
             &mut runtime,
@@ -283,17 +298,93 @@ mod tests {
             },
         )
         .expect("the document installs");
-        let rows: String = (0..40)
-            .map(|n| format!("<div style='height: 30px'>row {n}</div>"))
-            .collect();
-        let html =
-            format!("<div id=s style='height: 120px; width: 300px; overflow: auto'>{rows}</div>");
         let script =
             format!("document.body.style.margin = '0'; document.body.innerHTML = {html:?};");
         runtime.eval(&script).expect("the page is made");
         let layout = PageLayout::install(&document, Arc::new(HeadlessMeasurer));
         document.ensure_layout();
         (runtime, document, layout)
+    }
+
+    /// What a script reads of every element's geometry.
+    const READ: &str = concat!(
+        "JSON.stringify([...document.body.querySelectorAll('*')].map((e) => { ",
+        "const r = e.getBoundingClientRect(); ",
+        "return [e.id, r.x, r.y, r.width, r.height, e.getClientRects().length, ",
+        "e.scrollWidth, e.scrollHeight]; }))"
+    );
+
+    /// Edits the engine lays out in place patch the document's tables, and a script reads after
+    /// each what a page made from the markup it left reads (a layout from nothing). Some edits
+    /// are in place (no box moves, a few atoms move, an inline element goes) and one is not (a
+    /// line wraps), and a hover and a scroll between them leave the tables right too. This is the
+    /// check of the provider itself; the seeded test of `verve-layout` mirrors its rule.
+    #[test]
+    fn what_a_script_reads_after_an_edit_in_place_is_what_a_page_made_of_the_markup_reads() {
+        on_page(|| {
+            let html = concat!(
+                "<style>.h:hover { background: #def }</style>",
+                "<div id=a style='height: 20px'>one</div>",
+                "<div id=b>two <span id=sp>three</span> ",
+                "<span id=bd style='display: inline-block; width: 20px; height: 10px'>x</span> four</div>",
+                "<div id=sc style='height: 40px; overflow: auto'><div id=h class=h style='height: 200px'>row</div></div>",
+                "<div id=c>last</div><div id=d>tail</div>"
+            );
+            let (mut runtime, document, mut layout) = page_of(html);
+            let text = |runtime: &mut Runtime, script: &str| {
+                let value = runtime.eval(script).expect("the script runs");
+                verve::native::text_of(&value, runtime.context()).expect("a string")
+            };
+            let edits = [
+                "document.getElementById('a').firstChild.data = 'one two three'",
+                "document.getElementById('sp').textContent = 'a longer word'",
+                "document.getElementById('sp').style.display = 'none'",
+                "document.getElementById('sp').style.display = ''",
+                "document.getElementById('b').firstChild.data = 'much longer text before it '",
+                "document.getElementById('b').firstChild.data = 'wrapped text '.repeat(80)",
+                "document.getElementById('b').firstChild.data = 'short'",
+                "document.getElementById('c').textContent = 'the end'",
+            ];
+            for (step, edit) in edits.into_iter().enumerate() {
+                text(&mut runtime, &format!("{edit}; ''"));
+                // The renderer's beat: what `publish` does before it takes the list.
+                document.ensure_layout();
+                layout.list();
+                // The first five are laid out in place (the others may be, or not).
+                if step <= 4 {
+                    let stats = layout.engine.borrow().stats();
+                    assert!(
+                        stats.edited,
+                        "step {step} was not in place: {edit}: {stats:?}"
+                    );
+                }
+                let got = text(&mut runtime, READ);
+                let markup = text(&mut runtime, "document.body.innerHTML");
+                let (mut other, _document, _layout) = page_of(&markup);
+                let top = text(
+                    &mut runtime,
+                    "String(document.getElementById('sc').scrollTop)",
+                );
+                text(
+                    &mut other,
+                    &format!("document.getElementById('sc').scrollTop = {top}; ''"),
+                );
+                let want = text(&mut other, READ);
+                assert_eq!(got, want, "after step {step}: {edit}");
+                if step == 2 {
+                    // A hover and a wheel between two edits in place: the boxes are not placed
+                    // for either, and the next edit patches the tables all the same.
+                    let row = {
+                        let dom = document.dom();
+                        dom.query(dom.document, "#h").expect("the row")
+                    };
+                    document.hover(&mut runtime, Some(row), &verve_dom::Pointer::default());
+                    layout.wheel(&mut runtime, &document, [10., 50.], [0., 60.]);
+                    document.ensure_layout();
+                    layout.list();
+                }
+            }
+        });
     }
 
     /// A wheel over a scroll container is a number changed: the boxes are not placed for it, not
