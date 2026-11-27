@@ -557,3 +557,11 @@ after P36: +201,216 for the three, as their notes add up to within link rounding
 38,491,136 bytes against 38,490,112, +1,024 bytes. The merged tree's size is measured by the next merged-tree check.
 The merged tree after P26 (55454031c) is 38,608,896 bytes measured by the merged-tree check (+2,048 over 38,606,848). The cap leaves
 3,334,144 bytes.
+
+## P33: incremental rendering (phase 1)
+
+`electron/p33-incremental` (phase 1) merged on `docs/electron-plan` after P26: on its base ec710bf8a, the release `electron.exe` is
+38,671,872 bytes against 38,606,848, +65,024 bytes of P33's 150 KB, with no new crate (the trace writer, the impact table, the narrowed
+restyle, chunks and culling). The merged tree's size is measured by the next merged-tree check. Benchmarks (release, p50), base → phase 1:
+shell plan of the first list 1.18 ms (10,003 commands) → 0.16 ms (128); scroll, shell 1.05 → 0.37 ms, renderer 7.9 → 8.5 ms; text edit
+270 → 271 ms (still a full layout: phase 2); idle 16 ms of CPU in 10 s (met).
