@@ -175,6 +175,8 @@ fn list_2000_scroll() {
             });
             state.list = Some(page.engine.display_list());
             let published = millis(began.elapsed());
+            // A scroll that did nothing is not a fast one: the list is at the offset asked for.
+            assert_eq!(page.engine.scroll_offset(page.list), [0., offset]);
             assert!(plan.is_some());
             shell.push(drawn);
             renderer.push(published);
@@ -183,6 +185,19 @@ fn list_2000_scroll() {
         report("list_2000_scroll shell plan", shell);
         report("list_2000_scroll renderer scroll", renderer);
         report("list_2000_scroll both", both);
+        // And the list the scrolls made is the one a layout from nothing makes at that offset.
+        page.runtime
+            .eval(&format!(
+                "document.getElementById('list').scrollTop = {offset};"
+            ))
+            .expect("the page scrolls");
+        let update = page.document.update();
+        let mut fresh = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+        fresh.update(&update.snapshot, &Changes::default());
+        assert_eq!(fresh.scroll_offset(page.list), [0., offset]);
+        let (kept, whole) = (page.engine.display_list(), fresh.display_list());
+        assert_eq!(kept.items, whole.items);
+        assert_eq!(kept.scrolls, whole.scrolls);
     });
 }
 

@@ -272,8 +272,8 @@ fn redraw(
     }
     // The items are not the ones the chunks of `list` partition.
     Some(DisplayList {
-        items,
-        chunks: Vec::new(),
+        items: items.into(),
+        chunks: Default::default(),
         ..list.clone()
     })
 }
@@ -383,7 +383,8 @@ mod tests {
                     glyphs: Arc::from(Vec::new()),
                 },
                 field(Rect::new(7., 3., 0., 15.)),
-            ],
+            ]
+            .into(),
             ..DisplayList::default()
         };
         let mut draft = Draft::new("ab");
