@@ -305,10 +305,28 @@ fn the_welcome_page_carries_its_drop_script_in_a_data_url() {
         .expect("a data URL");
     assert!(!page.contains(['%', '#', '\n']), "{page}");
     assert!(page.contains("webUtils.getPathForFile(file)"));
-    assert!(page.contains("spawn(process.execPath, [target]"));
-    // The started app's standard error is a file, which outlives this page; a pipe does not.
-    assert!(page.contains("VERVE_STDERR_FILE: log"), "{page}");
-    assert!(!page.contains("'pipe'"), "{page}");
+    // A page cannot start programs: it asks the main process, over IPC.
+    assert!(
+        page.contains("ipcRenderer.invoke('verve:start-app'"),
+        "{page}"
+    );
+    assert!(
+        !page.contains("child_process") && !page.contains("spawn("),
+        "{page}"
+    );
+}
+
+/// The main process's half starts the app, with a file for its standard error and not a pipe,
+/// and takes only an absolute path.
+#[test]
+fn the_main_process_starts_the_dropped_app_with_a_file_for_its_standard_error() {
+    let (path, script) = welcome_main_script();
+    assert!(path.ends_with("verve-welcome.cjs"));
+    assert!(script.contains("ipcMain.handle('verve:start-app'"));
+    assert!(script.contains("spawn(process.execPath, [target]"));
+    assert!(script.contains("VERVE_STDERR_FILE: log"));
+    assert!(script.contains("path.isAbsolute(dropped)"));
+    assert!(!script.contains("'pipe'"));
 }
 
 #[test]
@@ -783,4 +801,31 @@ fn a_manifest_reads_the_fields_the_app_answers_from() {
 fn the_abi_the_launcher_prints_is_the_one_process_reports() {
     assert_eq!(verve::MODULES_VERSION, "140");
     assert!(USAGE.starts_with(&format!("Electron v{}", verve::ELECTRON_VERSION)));
+}
+
+/// The file a welcome page made for the process it started, and nothing else.
+#[test]
+fn only_a_file_the_welcome_page_named_after_itself_takes_standard_error() {
+    let temp = scratch("page-stderr");
+    let named = |name: &str| {
+        let path = temp.join(name);
+        std::fs::write(&path, "").expect("a file");
+        path
+    };
+    let ok = named("verve-start-4242-1700000000000.log");
+    assert!(is_page_stderr_file(&ok, &temp, Some(4242)));
+    // Another parent, no parent, another name, another folder, not digits.
+    assert!(!is_page_stderr_file(&ok, &temp, Some(4243)));
+    assert!(!is_page_stderr_file(&ok, &temp, None));
+    let other = named("stderr.log");
+    assert!(!is_page_stderr_file(&other, &temp, Some(4242)));
+    let letters = named("verve-start-42x-1.log");
+    assert!(!is_page_stderr_file(&letters, &temp, Some(42)));
+    let elsewhere = scratch("page-stderr-elsewhere");
+    assert!(!is_page_stderr_file(
+        &elsewhere.join("verve-start-4242-1.log"),
+        &temp,
+        Some(4242)
+    ));
+    assert!(parent_pid().is_some());
 }
