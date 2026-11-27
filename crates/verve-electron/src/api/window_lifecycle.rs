@@ -118,9 +118,10 @@ pub(crate) fn close_overdue(context: &mut Context) -> bool {
     let state = shared(context);
     let overdue = state.windows.overdue(Instant::now());
     for record in &overdue {
-        eprintln!(
+        crate::log::stderr!(
             "electron: the page of window {} did not answer a close in {:?}; closing it",
-            record.id, CLOSE_PATIENCE
+            record.id,
+            CLOSE_PATIENCE
         );
         finish_close(context, record);
     }

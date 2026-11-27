@@ -288,6 +288,27 @@ macro_rules! diag {
 }
 pub(crate) use diag;
 
+/// `eprintln!` that ignores a failed write. A program whose terminal has gone, or whose pipe was
+/// closed by the process that started it, must not die of its own output: `eprintln!` panics on
+/// every error but a missing handle (a pipe that is closed answers `EPIPE`, or error 232 on
+/// Windows).
+macro_rules! stderr {
+    ($($line:tt)+) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($line)+);
+    }};
+}
+pub(crate) use stderr;
+
+/// `println!` that ignores a failed write, for the same reason as [`stderr!`].
+macro_rules! stdout {
+    ($($line:tt)+) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($line)+);
+    }};
+}
+pub(crate) use stdout;
+
 /// `ELECTRON_ENABLE_LOGGING` as Electron 39.8.10 reads it on Windows: any value that is set
 /// turns logging on, `0` and `false` too (tests/electron/devtools/expected/logging-env.txt).
 fn enabled_by(value: Option<&str>) -> bool {
@@ -353,9 +374,80 @@ pub fn attach_parent_console() {
 #[cfg(not(windows))]
 pub fn attach_parent_console() {}
 
+/// Points this process's standard error at the file `path`, which is made or emptied: what the
+/// process that started it asked for with `VERVE_STDERR_FILE`, so that it can read what this one
+/// said after it is gone and this one does not write into a pipe nobody reads.
+///
+/// # Errors
+///
+/// The file cannot be made, or the descriptor cannot be replaced.
+pub fn redirect_stderr(path: &std::path::Path) -> std::io::Result<()> {
+    let file = std::fs::File::create(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
+        // SAFETY: the handle is an open file, which this process keeps for the rest of its life.
+        if unsafe { SetStdHandle(STD_ERROR_HANDLE, file.into_raw_handle()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `dup2` takes two descriptors, both open.
+        if unsafe { libc::dup2(file.as_raw_fd(), 2) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a started app's standard error is once the welcome page that started it is gone: a
+    /// pipe with no reader. Writing to it must not panic, as `eprintln!` does.
+    #[test]
+    #[cfg(windows)]
+    fn a_line_to_a_pipe_nobody_reads_is_dropped_not_a_panic() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
+        use windows_sys::Win32::System::Pipes::CreatePipe;
+        let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: the handles are this test's own; the original standard error is put back.
+        unsafe {
+            assert_ne!(CreatePipe(&mut read, &mut write, std::ptr::null(), 0), 0);
+            CloseHandle(read);
+            let saved = GetStdHandle(STD_ERROR_HANDLE);
+            SetStdHandle(STD_ERROR_HANDLE, write);
+            let wrote = std::io::Write::write_all(&mut std::io::stderr(), b"x\n");
+            stderr!("a late warning of the app");
+            stdout!("{}", "a line");
+            SetStdHandle(STD_ERROR_HANDLE, saved);
+            CloseHandle(write);
+            assert!(wrote.is_err(), "the pipe was not broken");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn standard_error_can_be_pointed_at_a_file() {
+        use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
+        let path = std::env::temp_dir().join(format!("verve-stderr-{}.log", std::process::id()));
+        // SAFETY: the original standard error is put back before the test ends.
+        let saved = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        redirect_stderr(&path).expect("a file");
+        stderr!("said by the app");
+        // SAFETY: as above.
+        unsafe { SetStdHandle(STD_ERROR_HANDLE, saved) };
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the file").trim(),
+            "said by the app"
+        );
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn the_filter_reads_names_levels_and_all() {
