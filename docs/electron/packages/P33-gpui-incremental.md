@@ -138,4 +138,30 @@ GPU 合成层/离屏纹理缓存（GPUI 不提供）、多线程布局、平滑�
 
 ## 状态
 
-（实现者完成后填写：基线数据、优化后数据）
+### 第一阶段（步骤 1–4）：做了什么
+
+- **步骤 1，追踪与基准**。`--trace=<file>`（`electron.exe` 的命令行，`bin/electron.rs` 取走它）写 Chrome Trace Event JSON：`renderer.update`、`layout`、`display_list`（`verve-layout`），`plan`、`shell.paint`、`frame`（间隔，微秒，`verve-gpui`）。写入器放在 `verve-layout/src/trace.rs` 而不是任务书写的 `verve-gpui/src/trace.rs`：渲染器线程（layout）和 shell 线程（paint）都要写，它们共有的最低一层是 verve-layout。`ipc` 事件、`VERVE_FPS` 叠加曲线**未做**。基准：`crates/verve-gpui/src/bench.rs`（`#[ignore]` 的单元测试 `first_display_list`、`list_2000_scroll`、`text_edit_latency`，打印数字、不断言时间；驱动的是一帧经过的代码：`LayoutEngine` 与 shell 的 `DomState::plan`，没有 GPUI 窗口）、`tests/idle_cpu.rs`（隐藏窗口的 `electron.exe` 空闲 10 秒的处理器时间）、夹具 `tests/electron/apps/list2000/`（2000 行，每行一个图标三个 span，自己滚 300 帧，`VERVE_FRAME_STATS=1` 给出真实窗口的帧时间）。
+- **步骤 2，影响表与增量布局**。`verve-layout/src/impact.rs`（`Impact::of`，见上面「契约补充」）与 `incremental.rs`（`classify`、`UpdateStats`）。`LayoutEngine::update_with_stats` 返回 `UpdateStats`（`update` 仍返回 `bool`，已有测试断言它）；层级：无变化可见 → 跳过；只有外观变（背景、边框色、阴影、轮廓、`opacity`、`cursor`…）→ 不重排，改写那几个盒的 `props` 后重出显示列表；其余 → 全量。**文本改动、结构改动、`color`、`display`、尺寸等仍是全量**，所以「同一页面改一行文字，渲染器布局 < 2 ms」**没有达到**：taffy 树、`InlineLayout`（文字颜色也存在里面）、原子行内盒与 `settle` 的多遍修正彼此牵连，没有在不能跑测试的情况下做子树重排。下一步该做的是：以「持有行内内容的块」为单位重建 `Parts`/`InlineLayout`，对该叶子 `mark_dirty`，把 `settle` 改过的样式（百分比 padding、图片比例、幽灵定位）先还原为 `props.style` 再算。塑形缓存（LRU 8 MB）**未做**，`UpdateStats.shaped_runs`/`cache_hits` 恒为 0。
+- **样式失效（verve-dom）**。规则见「契约补充」。`Computed::refresh` 对被改节点连同整棵子树重算（没有「样式没变就不往下」的剪枝：评审找到六种它会漏的情形，都有 `computed_cache.rs` 的用例）；有兄弟选择器时 DOM 兄弟也重算；`:has()`、`:empty`、`:active` 把可能的主体（被改节点的祖先、文本的父元素、被按元素的祖先）各自只重算自己，只有规则从它们所在的复合选择器继续往别处走（锚点能匹配）时才连同兄弟与整棵子树。`absorb` 不再每次克隆整份 `Computed`，改记被重算节点的旧样式。第一版的说法「每个祖先各自重算、样式变了才往下」是错的（`.a:has(.x) .y` 里 `.a` 自己的样式没变而 `.y` 变了），实现从来不是那样，现在文档与代码一致。代价见契约。`getComputedStyle` 读同一份缓存，所以它的答案由这套失效决定。
+- **步骤 3，分块**。见「契约补充」：`DisplayList.chunks`、`Chunk`、`ChunkId`，块的 `revision` 在内容相等时沿用。**没有**块体的 `Arc<[PaintItem]>` 与块头的 `translate/opacity/clip`（原因见契约）；一次滚动重建 `Scroller` 项所在的那一个块，不是 0 个。
+- **步骤 4，GPUI 视口裁剪（方案 A）**。`DisplayList::placed_within`（整块跳过在窗口与当前裁剪之外的 `cullable` 块）、`plan::plan_within`（`DomState::plan` 用窗口大小），`paint_command` 现在也跳过窗口外的 `Fill`/`Border`（原来只有文字与图片）。方案 B 没有做，要看基线与新数字再定。
+- **正确性守卫**。两份。（1）`crates/verve-layout/tests/incremental.rs`：种子化的随机编辑（8 个种子，每个 60 步，每步 1–4 个编辑：背景、阴影、`opacity`、轮廓、`cursor`、宽度、`display`、文字、删节点、加节点、自定义属性、类切换、滚动、边框色、圆角、画布上画东西、隐藏图标精灵里的 `<symbol>` 改色与整个换掉），每步后把增量引擎与「新建引擎从头布局」比较显示列表、块的分区、盒、滚动偏移和片段；失败信息带种子、步数和脚本。它守的是**布局层级**：增量与从头两个引擎读同一份快照，样式是增量级联给的，所以它看不见样式失效的错。还有 `relayout_nodes`/`rebuilt_chunks` 的定向测试和 `placed_within` 的完备性测试（含命中盒）。（2）`crates/verve-dom/tests/restyle_oracle.rs`：守**样式失效**，见「契约补充」。
+- **测试跑了哪些**。写第一阶段时（不能跑 `cargo test`）一个测试也没有跑过，只有 `cargo check`。总控第一轮：verve-dom（含 `computed_cache`）、verve-gpui、两份像素比较、clippy、linux-check、逐提交检查通过；`verve-layout --test incremental` 9 个里 4 个失败（背景/自定义属性改动都走了全量：`same_but_style` 把 DOM 为 `class`/`style` 留的空占位属性也比了，随机编辑测试里 `seed * 常数` 乘法溢出），`verve-electron --test images` 里画布那个失败（评审的 MUST 1）。修正轮同样不能跑测试，只有 `cargo check` 与一次整个工作区的 clippy，所有修正的测试由总控跑。
+
+### 第一阶段修正轮
+
+评审（7 个 MUST、6 个 SHOULD）与总控的运行之后：
+- **画布**（MUST 1）：`same_inputs` 只比画布的个数，画布画了东西（`CanvasFrame.generation` 变）而节点没变，更新就是 `Skip`，画布停在第一帧。现在显示着的画布的像素代、尺寸变了就是 `Full`；`images` 按字节的 `Arc` 身份、`base_url` 也比（SHOULD 3）。
+- **命中盒**（MUST 2）：`PaintItem::extent()` 包括 `Hitbox`，块的 `bounds` 因此覆盖它的命中盒；盒阴影按 3×blur（SHOULD 2）；文字范围取各字形 `x` 的最大值。
+- **`:active`、`:empty`、剪枝、隐藏的 SVG**（MUST 3、4、5、6）：见「契约补充」。`Dom::set_active`/`Touch::Subject`；文本数据变了标父元素；去掉后代剪枝；`display: none` 里的 SVG 命名空间改动、`id` 变、带 SVG 的子树进出、重绘 `<use>` 目标都是 `Full`。`SHOULD 5`：兄弟读 DOM 兄弟。
+- **样式预言**（MUST 7）：`verve-dom/tests/restyle_oracle.rs`，两份样式表，列出的编辑与种子化随机编辑；布局的随机编辑加了画布与隐藏精灵。
+- **四个失败的 `incremental` 测试**：原因是 `same_but_style` 把 `class`/`style` 的空占位属性（DOM 的 `attrs` 里有，`style="…"` 设过一次就多一个）当成节点属性变了，每个有 `style`/`class` 改动的显示着的节点都走了全量；比较现在跳过这两个名字。随机编辑测试里的 `seed * 0x9E37…` 是 `u64` 乘法溢出，改成 `wrapping_mul`。预期值没有改。画布那个测试由画布的修正过。
+- **`:has()`**（SHOULD 1）：见契约的代价说明。Obsidian 的 `app.css` 里 `:has()` 共 14 处（含嵌套），`:active` 79 处，`:empty` 十几处；其中非主体位置的有 `.callout:has(> .callout-title …)`（锚点 `.callout`）、`.cm-line.HyperMD-header + .cm-line:not(.HyperMD-header):has(>br:only-child) + .cm-line`（锚点 `.cm-line`）、`.annotationLayer section:has(div.annotationContent) canvas`（`section`）、`.popupContent:empty + .popupMeta`、`.workspace-tab-header:active .workspace-tab-header-inner-icon`。没有锚点是 `div`、`*` 或 `body` 的。一次改动的代价是被改节点的祖先链上各一次单元素级联，加上能匹配锚点的祖先（一行编辑器、一个 callout）整棵重算；**没有在 Obsidian 上量过**。
+- **历史**（SHOULD 4）：契约段落（分块、`revision`、样式失效）并入第一个 `docs(electron)` 提交；「修改」列表补全；基准提交在优化之后（任务书要求「先量」，所以要量未优化的基线得挑出 `4974e47d8` 的内容放到 `ec710bf8a` 上，总控的基线就是这样量的）；基准在 `src/bench.rs`，不在 `benches/`。
+- **滚动变慢**：渲染器的滚动 p50 7.9 → 9.7 ms。原因：第一阶段的 `replace()` 多做了三件与列表规模成正比的事：为分块建 `HashMap<ChunkId, &Chunk>`（几千项）、每块逐项比较 + 重新量 `extent`，然后又把两张 `items` 整个比一遍判断列表变没变。现在：块按位置先找（滚动时每块都在原位），找不到才建表；相等的块沿用旧的 `bounds`/`cullable`，不再量；`replace()` 用块的 `(id, revision)` 序列判断变没变，不再比两张 `items`。预期回到基线（7.9 ms）附近；**没有**做到「纯滚动重建 0 个块」：`Scroller` 项在块里，该块要重建，要 0 个得把偏移移出 `items`（P30 的契约），或让 `replace()` 对纯滚动就地改那一项，这样 `items` 要变成可就地改的（今天它在 `Arc<DisplayList>` 里与 shell 共享），留给第二阶段。基线 7.9 ms 的大头是 `place` 与整个绘制器再走一遍，只有不再整张重画才能低于它。
+- **第三轮（总控的第二次运行之后）**：（1）布局随机测试的编辑删掉了 `#cv`/精灵再去画，是测试的错，现在删除前检查、画布与精灵不进删除集。（2）插槽的备用内容那条测试把规则写在文档样式里，shadow 树里的 `b` 吃不到它，测试的错，规则挪进 shadow 树的 `<style>`。（3）`option` 被删/插入/移动后选中项变了，`option:checked` 落到另一个 option 上，而 `select` 的 `selected` 下标没有标记任何节点：现在 `option`/`optgroup` 的改动、`select`/`optgroup` 子节点列表的改动都把所在的 `select` 整棵重算。其余「改了别的元素的状态」：单选组里同组其它按钮的 `checked` 由 `get_mut` 标记（已有）；`:placeholder-shown`、`:required`、`:disabled` 读节点自己与祖先（`fieldset`）的属性，被改节点整棵重算已覆盖；引擎不支持 `:default`、`:valid`、`:invalid`。（4）空闲页面的 trace 里启动之后没有任何事件，空闲时没有定时器或块的遍历在跑，16→31 ms 的差来自启动尾部与测量本身（PowerShell 取计数器），没有找到代码上的原因。（5）滚动剩下的约 1 ms：分块要为每块做一次 `(node, phase)` 的哈希、绘制器每个持有行内内容的盒向上找块、`replace()` 仍整个 `place` 与重走绘制器；预分配了容量，其余要等不再整张重画。
+- **评审的 NIT**：死代码（`Dom::diff_roots`、`Refreshed` 的 `count`/`all`）已删，`dom.rs` 没有再长。留着的：trace 写入器的几处（每个事件 flush、零事件时的 `]`、`finish` 之后的 span、`--version` 不调 `finish`、`path_flag` 扫应用自己的参数）、`idle_cpu` 的默认目录、计划缓存的戳用异或、`absorb` 的模块名、事件里的脏数与块数、`replace()` 的统计；没有一条影响正确性。
+
+### 基线与优化后数据
+
+（等总控的基线与第一阶段数字，第二阶段填。）
