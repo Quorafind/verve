@@ -150,6 +150,19 @@ pub(crate) fn cascaded(context: &Context, node: NodeId) -> Arc<Style> {
         .unwrap_or_default()
 }
 
+/// [`cascaded`] for a node the cascade holds a style of; `None` for one it does not (a node that
+/// is not in the document).
+pub(crate) fn cached_cascade(context: &Context, node: NodeId) -> Option<Arc<Style>> {
+    let document = Document::at(context)?;
+    document.absorb();
+    // The cascade works out the styles of connected nodes only: what it still holds of a node
+    // that has left the document is the style it had there, and that is no answer.
+    if !document.state.borrow().dom.is_connected(node) {
+        return None;
+    }
+    document.view.borrow().computed.cascaded(node)
+}
+
 /// Moves the transitions and animations to `now`: brings the styles up to date, which begins
 /// what the cascade now asks for, advances the store, and delivers the events it reached.
 /// Answers whether anything is still moving.

@@ -395,8 +395,7 @@ impl Document {
                 }
             }
         } else {
-            for root in &changes.nodes {
-                let root = dom.parent(*root).unwrap_or(*root);
+            for root in dom.diff_roots(&changes.nodes) {
                 for id in dom.subtree(root) {
                     let old = before.cascaded(id);
                     let new = view.computed.cascaded(id);
