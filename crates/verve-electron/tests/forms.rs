@@ -783,13 +783,62 @@ fn enter_and_space_on_a_focused_file_input_open_the_dialog() {
 #[test]
 fn a_scripts_click_opens_the_dialog_only_inside_a_persons_activation() {
     let page = launch();
-    // From the page itself, with nobody having pressed anything: the click is heard, no dialog.
+    // From the page itself, with nobody having pressed anything: the click is heard.
     page.eval("document.getElementById('fi').click(); 0");
     page.says("heard.join()", "click#fi");
-    assert!(page.app.shell.dialogs().is_empty());
     // From a button's handler, inside the press that gave it activation (the upload pattern).
+    // The one `cancel` here is of the dialog this press asked for: a dialog the first click had
+    // asked for would have cancelled before it, and the heard line would have two.
     page.click(middle(&page, "bt"));
     page.says("heard.join()", "click#fi,click#fi,click#bt,cancel#fi");
+    assert_eq!(page.app.shell.dialogs().len(), 1);
+}
+
+#[test]
+fn execute_javascript_with_a_user_gesture_gives_the_script_the_activation() {
+    let page = launch();
+    // Electron 39.8.10 (`p32f/act`, `p32h/act`): `executeJavaScript(code, true)` opens the chooser
+    // from a script, and without the flag the same click opens nothing. The activation is
+    // Blink's five seconds, so a click from a timer or after an `await` has it too. Each answer
+    // is a `cancel` of its own, which the heard line counts: a dialog the click without the flag
+    // asked for would have cancelled before the next one.
+    let click = "document.getElementById('fi').click()";
+    page.app
+        .eval_main(&format!("win.webContents.executeJavaScript(\"{click}\")"));
+    page.says("heard.join()", "click#fi");
+    page.app.eval_main(&format!(
+        "win.webContents.executeJavaScript(\"{click}\", true)"
+    ));
+    page.says("heard.join()", "click#fi,click#fi,cancel#fi");
+    page.eval("heard.length = 0");
+    let later = [
+        format!("setTimeout(() => {click}, 0)"),
+        format!("(async () => {{ await 0; {click} }})()"),
+    ];
+    for code in later {
+        page.app.eval_main(&format!(
+            "win.webContents.executeJavaScript({}, true)",
+            serde_json::to_string(&code).expect("text")
+        ));
+        page.says("heard.join()", "click#fi,cancel#fi");
+        page.eval("heard.length = 0");
+    }
+    assert_eq!(page.app.shell.dialogs().len(), 3);
+}
+
+#[test]
+fn execute_javascript_in_an_isolated_world_takes_the_user_gesture_too() {
+    let page = launch();
+    // Electron 39.8.10 (`p32h/act`, `iso_sync_*`): the third argument is the flag here as well.
+    let click = "[{ code: \"document.getElementById('fi').click()\" }]";
+    page.app.eval_main(&format!(
+        "win.webContents.executeJavaScriptInIsolatedWorld(1, {click})"
+    ));
+    page.says("heard.join()", "click#fi");
+    page.app.eval_main(&format!(
+        "win.webContents.executeJavaScriptInIsolatedWorld(1, {click}, true)"
+    ));
+    page.says("heard.join()", "click#fi,click#fi,cancel#fi");
     assert_eq!(page.app.shell.dialogs().len(), 1);
 }
 
