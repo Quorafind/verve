@@ -50,10 +50,10 @@
 
 | 官方文件 | 官方行为（观测） | `@verve/electron` |
 |---|---|---|
-| `package.json` | `main`/`types`/`bin`/`postinstall: node install.js`；依赖 `@electron/get ^2`、`@types/node ^22.7.7`、`extract-zip ^2.0.1`；`engines.node >= 12.20.55`；无 `files`、无 `os`/`cpu` | 同样的字段；依赖只留 `@types/node`；加 `optionalDependencies`（六个平台包，精确版本）、`files`、`publishConfig.access`；发布时 `assemble-npm.mjs` 写入版本 |
+| `package.json` | `main`/`types`/`bin`/`postinstall: node install.js`；依赖 `@electron/get ^2`、`@types/node ^22.7.7`、`extract-zip ^2.0.1`；`engines.node >= 12.20.55`；无 `files`、无 `os`/`cpu` | 同样的字段，但 `engines.node` 是 `>= 16.7.0`（`install.js` 用 `fs.cpSync`，官方的 12.20.55 是下载的下限；`cpSync` 的 `mode`（写时复制）在 18.17/20.1 之前被忽略，只是少一个优化）；依赖只留 `@types/node`；加 `optionalDependencies`（六个平台包，精确版本）、`files`、`publishConfig.access`；发布时 `assemble-npm.mjs` 写入版本 |
 | `index.js` | 读 `path.txt`；`ELECTRON_OVERRIDE_DIST_PATH` 优先，`path.txt` 缺失时回退到**写死的 `'electron'`**（Windows 上是错的）；否则缺失时抛 `Electron failed to install correctly, please delete node_modules/electron and try installing again` | 同；回退名改为当前平台的默认可执行文件名（契约要求），错误文本逐字相同 |
 | `cli.js` | `spawn(require('./'), argv.slice(2), { stdio: 'inherit', windowsHide: false })`；`SIGINT`/`SIGTERM` 转给子进程；`close` 时 `code === null` → `console.error(electron, 'exited with signal', signal)` 且 `exit(1)`，否则 `exit(code)` | **字节相同**（`cmp` 验证） |
-| `install.js` | 用 `@electron/get` 下载 zip，`extract-zip` 解到 `dist/`，`electron.d.ts` 若在 zip 里则上移，写 `path.txt`；`ELECTRON_SKIP_BINARY_DOWNLOAD` 非空即退出；认 `npm_config_platform`/`npm_config_arch`；darwin x64 在 Rosetta 下改用 arm64；`isInstalled` 比 `dist/version`、`path.txt`、可执行文件是否存在 | 不下载：从已装的平台包复制 `dist/`（见下「选择」）；其余同；校验 `checksums.json` |
+| `install.js` | 用 `@electron/get` 下载 zip，`extract-zip` 解到 `dist/`，`electron.d.ts` 若在 zip 里则上移，写 `path.txt`；`ELECTRON_SKIP_BINARY_DOWNLOAD` 非空即退出；认 `npm_config_platform`/`npm_config_arch`；darwin x64 在 Rosetta 下改用 arm64（官方只是换下载哪个 zip）；`isInstalled` 比 `dist/version`、`path.txt`、可执行文件是否存在 | 不下载：从已装的平台包复制 `dist/`（见下「选择」）；其余同；校验 `checksums.json`。**Rosetta 不同于官方**：这里的二进制来自 `optionalDependencies`，npm 按运行中的 Node 的 `process.arch` 过滤它们，所以 Apple Silicon 上的 x64 Node 只装了 `-darwin-x64`。`install.js` 因此只在 `@verve/electron-darwin-arm64` 能解析时才改用 arm64，否则退回 x64 包（它在 Rosetta 下能跑）；明确设了 `npm_config_arch` 时不替用户选；其余平台没有这种成对的情形，按 `process.arch` 找 |
 | `electron.d.ts` | 1,064,394 字节；首行 `// Type definitions for Electron 39.2.0` | `assemble-npm.mjs` 从官方 tarball 取出（校验 integrity），前面加一行来源注释；不入库（1 MB 的生成文件） |
 | `checksums.json` | 键为官方 zip 文件名（`electron-v39.2.0-win32-x64.zip` 等，含 chromedriver/ffmpeg 等），值为 SHA-256 | 键为平台包名，值为 `{ "<path.txt 内容>": sha256 }`；由 `assemble-npm.mjs` 按平台包里的可执行文件算出 |
 | `abi_version` | `140`（无换行） | 同（等于 `process.versions.modules`，`verve::MODULES_VERSION`） |
@@ -151,8 +151,20 @@ version, LICENSE
 用 `winresource`（或 `embed-resource`，选体积更小、无运行时依赖的一个）在 build.rs 嵌入：
 `VERSIONINFO`（`FileVersion`/`ProductVersion` = `39.2.0.0`，`FileDescription` = `Electron`，`ProductName` = `Electron`，
 `CompanyName` = `Verve`，`OriginalFilename` = `electron.exe`，`InternalName` = `electron`，`LegalCopyright`）、
-默认图标（`assets/electron.ico`，需新增，用 Verve 自己的图标）、应用清单（由 GPUI 的清单承担，见上方说明；DPI 感知 PerMonitorV2、Common Controls v6、`supportedOS` Win10）。子系统 `windows`（不弹控制台），但支持
-`ELECTRON_ENABLE_LOGGING`/`--enable-logging` 时 `AttachConsole(ATTACH_PARENT_PROCESS)` 把输出接回父终端（与官方行为一致）。
+默认图标（`assets/electron.ico`，需新增，用 Verve 自己的图标）、应用清单（由 GPUI 的清单承担，见上方说明；DPI 感知 PerMonitorV2、Common Controls v6、`supportedOS` Win10）。子系统 `windows`（不弹控制台）。
+
+**控制台与官方一致**（先前这里写成只在 `--enable-logging` 时才接，是错的）。Electron 39.2.0 的 `shell/app/electron_main_win.cc` 在每次启动开头：
+`if (run_as_node || !IsEnvSet("ELECTRON_NO_ATTACH_CONSOLE")) base::RouteStdioToConsole(false);`，`RouteStdioToConsole` 不动已经重定向的标准流。
+39.8.10 上观测（从一个隐藏的控制台里启动，应用在 `ready` 前后各打 `console.log`、`console.error`、`console.warn`）：
+
+| 启动方式 | 终端里 | 文件/管道里 |
+|---|---|---|
+| 标准流是终端 | 四行都出现 | 无 |
+| 标准流是终端，`ELECTRON_NO_ATTACH_CONSOLE=1` | 什么也没有 | 无 |
+| `> out.txt 2>&1`，设或不设 `ELECTRON_NO_ATTACH_CONSOLE` | 无 | 四行都在文件里 |
+| `2>&1 \| findstr`（管道） | 无 | 四行都在管道里 |
+
+Verve：`main` 开头 `attach_parent_console()`（只填空着的 stdout/stderr，已重定向的不动），除非设了 `ELECTRON_NO_ATTACH_CONSOLE`；`ELECTRON_RUN_AS_NODE` 总是接；判断是个纯函数 `launcher::attaches_console`，有单测。`--headless`（Verve 自己的测试模式）总是接。主进程的控制台输出（`console.*` 的 sink）遇到写错误一律忽略，不 panic：终端关了、管道断了的应用不能因为自己的输出崩溃（`eprintln!` 在管道断了时会 panic）。
 
 ### 7. Electron fuses
 
@@ -254,6 +266,8 @@ Electron 39.8.10 的观测（从一个打包应用的副本起，`default_app` �
 | `package.json` 不是合法 JSON | 错误框 `Error launching app`，正文 `Unable to parse <归档>\package.json\n\n<原因>`，退出码 1（`main.js` 源码；运行时进程在对话框上等） |
 | 找不到入口 / 归档不存在 | 错误框，正文 `Unable to find Electron app at <路径>\n\n<原因>`，退出码 1（不存在的归档观测到退出码 1） |
 
+**错误框（39.8.10 观测）**：默认应用对这两种错误调 `dialog.showErrorBox('Error launching app', 消息)`（`main.js`）后 `process.exit(1)`。Windows 上是一个任务对话框：窗口标题 `Error`，大字 `Error launching app`，正文是上表的消息，一个确定键、错误图标。拖一个坏的 `.asar` 到 `electron.exe` 上（§12.1 的用法）没有控制台，框是唯一看得到的东西。Verve 同样显示一个框，退出 1：系统的 MessageBox，标题 `Error`，正文是 `Error launching app`、空行、消息（MessageBox 没有单独的大字一行，其余照搬）；消息同时写到 stderr。`--headless` 下不弹框（自动化不能被它卡住），只写 stderr。`OnlyLoadAppFromAsar` 等 fuse 拒绝启动的情形 Electron 不弹框，Verve 也不弹。
+
 Verve：`target_of` 经 `verve-asar` 的 overlay 看路径，把归档和归档里的目录当目录处理（读 `package.json`、按 Node 规则解析 `main`），
 其余与文件夹应用完全相同；`Target::App { app_path: <asar 或其中的目录>, entry: <asar 内的入口> }`，应用经 Hub 的 overlay 读文件。
 一个有 `package.json` 却解析不了的目录或归档，报 `Unable to parse …`（文件夹应用原来悄悄忽略这个错误，改为与 Electron 一致）。
@@ -265,8 +279,7 @@ Verve：`target_of` 经 `verve-asar` 的 overlay 看路径，把归档和归档�
 - 只在没有给应用时显示的欢迎页上（不是 `electron <url>` 打开的页面，那是别人的页面）。页面的脚本是页面内容，欢迎页因此需要 `nodeIntegration`
   （只有这一页；`OpenUrl` 页面不变）。
 - 拖入 `.asar` 文件、应用文件夹或 `package.json`（取它所在的文件夹），用 `webUtils.getPathForFile` 取路径，
-  用 `child_process.spawn(process.execPath, [路径])` 起一个新的 Verve 进程，不阻塞、不继承 stdio。新进程在约 1.5 秒内以非零码退出，就把它的
-  stderr 显示在页面上（比如 `Unable to find Electron app at …`）；活过这段时间则认为已启动，关掉默认应用的窗口（窗口全关即退出）。
+  用 `child_process.spawn(process.execPath, [路径])` 起一个新的 Verve 进程，不阻塞，stdin、stdout 不接。**它的 stderr 是 `os.tmpdir()` 下的一个临时文件，不是管道**：管道的读端随欢迎页进程一起消失，被起的应用之后每一次 `console.error`/`console.warn` 都会写在断了的管道上。新进程在约 1.5 秒内以非零码退出，就把这个文件的内容显示在页面上（比如 `Unable to find Electron app at …`）；活过这段时间则认为已启动，关掉默认应用的窗口（窗口全关即退出）。以 0 退出或被信号结束也要说一声，页面不能一直停在「Starting …」。
 - 与 `electron <path>` 走同一条路，所以错误和 `app.getAppPath()` 完全一样。
 
 ## 步骤
