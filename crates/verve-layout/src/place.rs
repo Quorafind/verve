@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use verve_dom::{NodeId, Rect};
 
-use crate::layout::{Laid, page_extent};
+use crate::layout::{Laid, counted_boxes, extent_of};
 use crate::props::{Clip, Position};
 use crate::tree::BoxTree;
 
@@ -54,16 +54,29 @@ pub(crate) fn scrolls(tree: &BoxTree, index: usize) -> bool {
 pub(crate) struct Scrollers {
     /// The indices of the boxes that scroll, in tree order.
     pub boxes: Vec<usize>,
+    /// The boxes the page's content is made of (see [`counted_boxes`]).
+    counted: Vec<usize>,
     page: [f32; 2],
 }
 
 impl Scrollers {
     pub(crate) fn of(tree: &BoxTree, laid: &Laid) -> Self {
+        let counted = counted_boxes(tree);
         Self {
             boxes: (0..tree.boxes.len())
                 .filter(|index| scrolls(tree, *index))
                 .collect(),
-            page: page_extent(tree, laid),
+            page: extent_of(tree, laid, &counted),
+            counted,
+        }
+    }
+
+    /// The same for a layout of the same boxes and styles, which only moved and resized them:
+    /// only how far the page reaches is worked out again.
+    pub(crate) fn laid_again(self, tree: &BoxTree, laid: &Laid) -> Self {
+        Self {
+            page: extent_of(tree, laid, &self.counted),
+            ..self
         }
     }
 }

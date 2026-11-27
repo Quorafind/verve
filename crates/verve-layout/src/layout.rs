@@ -407,20 +407,30 @@ fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
     moved
 }
 
-/// How far the page scrolls: the viewport, grown to hold every box that is not fixed, not
-/// clipped by an ancestor and not inside something that is.
-pub(crate) fn page_extent(tree: &BoxTree, laid: &Laid) -> [f32; 2] {
-    let mut extent = [tree.viewport.0, tree.viewport.1];
+/// The boxes that make the page's scrollable content: those no clipping box (but the root
+/// element) and no fixed box is above. Which they are depends on the styles and not on the
+/// layout, so it stays as it is while the boxes' places change.
+pub(crate) fn counted_boxes(tree: &BoxTree) -> Vec<usize> {
     let mut counts = vec![true; tree.boxes.len()];
+    let mut counted = Vec::new();
     for (index, node) in tree.boxes.iter().enumerate() {
         let inherited = node.parent.is_none_or(|parent| {
             counts[parent] && (!tree.boxes[parent].props.clips() || Some(parent) == tree.html)
         });
         counts[index] = inherited && node.props.position != Position::Fixed;
         if counts[index] {
-            extent[0] = extent[0].max(laid.origin[index][0] + laid.size[index][0]);
-            extent[1] = extent[1].max(laid.origin[index][1] + laid.size[index][1]);
+            counted.push(index);
         }
+    }
+    counted
+}
+
+/// How far the `counted` boxes reach, at least the viewport.
+pub(crate) fn extent_of(tree: &BoxTree, laid: &Laid, counted: &[usize]) -> [f32; 2] {
+    let mut extent = [tree.viewport.0, tree.viewport.1];
+    for &index in counted {
+        extent[0] = extent[0].max(laid.origin[index][0] + laid.size[index][0]);
+        extent[1] = extent[1].max(laid.origin[index][1] + laid.size[index][1]);
     }
     extent
 }
