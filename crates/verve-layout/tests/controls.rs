@@ -361,3 +361,55 @@ fn an_authors_text_indent_pushes_a_file_inputs_button_and_text_along() {
         assert!(close(moved, 30.), "{moved}");
     });
 }
+
+#[test]
+fn a_tall_input_or_drop_down_centres_its_line_and_its_caret() {
+    on_page(|| {
+        // Electron 39.8.10 (`p32g/pick`): a 60px input puts its text 22.5px lower than a 21px one
+        // does, and a 60px drop-down 21.5px down inside its border where a 19px one has its text 1px down.
+        let page = page(
+            "<input id=a value=x><input id=b value=x style='height:60px'>\
+             <select id=c><option>x</select><select id=d style='height:60px'><option>x</select>\
+             <input id=e style='height:60px'><textarea id=f style='height:60px'>x</textarea>",
+            "document.getElementById('b').focus()",
+        );
+        let top = |id: &str| glyph_items(&page, id)[0].0[1] - page.rect(id)[1];
+        assert!(
+            close(top("b") - top("a"), 22.5),
+            "{} {}",
+            top("a"),
+            top("b")
+        );
+        assert!(
+            close(top("d") - top("c"), 20.5),
+            "{} {}",
+            top("c"),
+            top("d")
+        );
+        // The empty input's glyph item is lowered with the rest.
+        assert!(close(top("e"), top("b")));
+        // A textarea starts at the top.
+        let [_, y, ..] = page.rect("f");
+        let first = glyph_items(&page, "f")[0].0[1] - y;
+        assert!(first < 20., "{first}");
+    });
+}
+
+#[test]
+fn a_field_that_centres_its_line_stands_on_the_baseline_the_line_has_after_it() {
+    on_page(|| {
+        // The text of the boxes of one line is on one baseline, so a box whose text is lowered
+        // in it reaches higher above that baseline. Chromium's picture of the forms fixture
+        // (`expected-chromium.png`, Electron 39.8.10) has the drop-down 1px below the inputs
+        // beside it (73 against 72), where a baseline that ignored the lowering puts it 2 below.
+        let page = page(
+            "<input id=a value=x><input id=b value=x style='height:60px'>\
+             <select id=c><option>x</select><input id=d value=x>",
+            "",
+        );
+        let baseline = |id: &str| glyph_items(&page, id)[0].0[1];
+        assert!(close(baseline("a"), baseline("b")), "{:?}", page.rect("b"));
+        assert!(close(page.rect("a")[1] - page.rect("b")[1], 22.5));
+        assert!(close(page.rect("c")[1] - page.rect("d")[1], 1.));
+    });
+}

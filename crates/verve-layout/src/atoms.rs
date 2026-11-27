@@ -305,10 +305,11 @@ impl BoxTree {
                 Some(line) => line.baseline,
                 None => ifc.empty_baseline()?,
             };
-            let offset = self
-                .taffy
-                .layout(node)
-                .map_or(0., |l| l.border.top + l.padding.top);
+            // The baseline moves with the line a field centres in its box.
+            let centre = self.boxes[index].props.centre;
+            let offset = self.taffy.layout(node).map_or(0., |l| {
+                l.border.top + l.padding.top + crate::layout::lowering(centre, l)
+            });
             return Some(offset + baseline);
         }
         let children: Vec<usize> = self.boxes[index].children.clone();
