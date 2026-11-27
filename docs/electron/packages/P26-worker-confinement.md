@@ -24,6 +24,14 @@ P41 第二轮评审（2026-11-27，`dispatch6/p41-review2.md` 的"这次改动�
 
 具体行为（报什么错、`self.require` 是否存在、`importScripts('file:...')` 怎样）一律**先在 Electron 39.8.10 上观察**，冻结在测试里。
 
+## 契约（实现按此；内核部分的正文在 P03 §4c-3）
+
+- 内核：`Runtime::set_workers_node(bool)`（默认 `true`）与 `verve::NODE_GLOBALS`。`false` 的 realm 起的 worker 没有 Node 全局、没有 `require`、不能 `import` Node 内置模块或 `file:` 模块、文件系统权限为空。
+- 渲染器：`set_workers_node(node_integration && node_integration_in_worker && !sandbox)`。页面自己有没有 Node 先扣 `sandbox`（`page_has_node` 含 `!sandbox`）。
+- 没有 Node 的页面（没有 `nodeIntegration` 且没有 preload，或 `sandbox: true`）的 `fs_read`/`fs_write` 为空；有 preload 的未沙箱页面保持 `All`，因为 preload 与页面共用一个 realm，
+  它们的 worker 由 `set_workers_node(false)` 单独收紧。
+- 这一类问题的名字：**能力随 realm 走，而 realm 是新的**。凡是新开一个 realm（worker、iframe、新 world），它的 Node 能力、模块规则、文件权限必须由开关明说，不可以靠"默认全开"。
+
 ## 步骤
 
 1. **证实**：写无头测试，在没有 Node 的页面（`nodeIntegration: false`；`sandbox: true`；远程 `http://127.0.0.1` 页面）里分别用
