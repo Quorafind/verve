@@ -12,14 +12,19 @@
 //! difference. A scroll frame is a `PushScroll` after the clip of the container: the items inside
 //! are placed as if it were not scrolled, and the replay moves them.
 
+use std::sync::Arc;
+
 use verve_dom::Rect;
 
 mod control;
+mod repaint;
 mod text;
 
 pub(crate) use text::Text;
 
-use crate::display_list::{Border, Fill, ObjectFit, PaintItem, RasterSpec, VectorSpec};
+use crate::display_list::{
+    Border, DisplayList, Fill, ObjectFit, PaintItem, RasterSpec, VectorSpec,
+};
 use crate::layout::Laid;
 use crate::place::{Around, Placed, around, clips_in_frame, padding_box};
 use crate::props::Position;
@@ -29,7 +34,7 @@ use crate::tree::BoxTree;
 
 /// What is open around the items being painted.
 #[derive(Clone, Debug, PartialEq)]
-enum Effect {
+pub(crate) enum Effect {
     Clip(Rect, [f32; 4]),
     /// The content of a scroll frame, moved by the container's offset when replayed.
     Scroll(verve_dom::NodeId),
@@ -71,6 +76,8 @@ struct Painter<'a> {
     canvas_from: Option<usize>,
     /// Where the chunks of the list begin.
     marks: Vec<Mark>,
+    /// What was open at the last mark: shared by the marks that have the same, which are most.
+    entry: Arc<Vec<Effect>>,
 }
 
 /// Where a chunk of the list begins: before the item at `at`, for the box `node`, in part `phase`
@@ -80,6 +87,8 @@ pub(crate) struct Mark {
     pub at: usize,
     pub node: verve_dom::NodeId,
     pub phase: u8,
+    /// The effects that are open where the chunk begins.
+    pub open: Arc<Vec<Effect>>,
 }
 
 /// What a page paints: the items back to front, the gradients they ask the renderer to
@@ -107,21 +116,7 @@ pub(crate) fn build(
             marks: Vec::new(),
         };
     };
-    let mut painter = Painter {
-        text,
-        tree,
-        laid,
-        placed,
-        items: Vec::new(),
-        rasters: Vec::new(),
-        drawings,
-        vectors: Vec::new(),
-        open: Vec::new(),
-        groups: Vec::new(),
-        outlines: Vec::new(),
-        canvas_from: None,
-        marks: Vec::new(),
-    };
+    let mut painter = Painter::new(tree, laid, placed, text, drawings);
     painter.canvas(html);
     painter.context(html);
     painter.enter(&[]);
@@ -130,6 +125,49 @@ pub(crate) fn build(
         rasters: painter.rasters,
         vectors: painter.vectors,
         marks: painter.marks,
+    }
+}
+
+/// The chunks of `before` that hold the boxes `looks`, painted again from the tree as it is now:
+/// for each, its place in the list and its new items. `None` when one is not a chunk that can be
+/// made alone (see [`repaint`]).
+pub(crate) fn repaint_chunks(
+    (tree, laid, placed): (&BoxTree, &Laid, &Placed),
+    (text, drawings): (&Text, &std::collections::HashMap<usize, Drawing>),
+    looks: &[usize],
+    before: &DisplayList,
+) -> Option<Vec<(usize, Vec<PaintItem>)>> {
+    repaint::repaint(
+        Painter::new(tree, laid, placed, text, drawings),
+        looks,
+        before,
+    )
+}
+
+impl<'a> Painter<'a> {
+    fn new(
+        tree: &'a BoxTree,
+        laid: &'a Laid,
+        placed: &'a Placed,
+        text: &'a Text<'a>,
+        drawings: &'a std::collections::HashMap<usize, Drawing>,
+    ) -> Self {
+        Painter {
+            text,
+            tree,
+            laid,
+            placed,
+            items: Vec::new(),
+            rasters: Vec::new(),
+            drawings,
+            vectors: Vec::new(),
+            open: Vec::new(),
+            groups: Vec::new(),
+            outlines: Vec::new(),
+            canvas_from: None,
+            marks: Vec::new(),
+            entry: Arc::default(),
+        }
     }
 }
 
@@ -291,10 +329,14 @@ impl Painter<'_> {
 
     /// The next item begins a chunk.
     fn mark(&mut self, index: usize, phase: u8) {
+        if *self.entry != self.open {
+            self.entry = Arc::new(self.open.clone());
+        }
         self.marks.push(Mark {
             at: self.items.len(),
             node: self.tree.boxes[index].node,
             phase,
+            open: Arc::clone(&self.entry),
         });
     }
 

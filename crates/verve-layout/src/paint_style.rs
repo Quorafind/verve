@@ -92,6 +92,11 @@ impl Paint {
         }
     }
 
+    /// Whether the corners are the same as `other`'s.
+    pub(crate) fn same_corners(&self, other: &Paint) -> bool {
+        self.radii == other.radii
+    }
+
     /// The corner radii in a box of `width` by `height`: an elliptical corner takes the smaller of
     /// its two radii, and radii that would overlap are scaled down together (CSS Backgrounds 3,
     /// "Corner Overlap").
