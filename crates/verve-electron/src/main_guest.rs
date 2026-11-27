@@ -130,14 +130,25 @@ impl MainGuest {
     }
 
     /// Electron's default app: a window, on `url` or on the welcome page.
+    /// The welcome page, and only it, has `nodeIntegration`: its script starts an app dropped on it
+    /// (docs P40, 12.2). A page the user asked for is not given that.
     fn run_default_app(&mut self, url: Option<String>) -> Result<(), String> {
+        let welcome = url.is_none();
         let url = url.unwrap_or_else(crate::launcher::welcome_page_url);
         let electron = self.runtime.require("electron")?;
         let context = self.runtime.context();
         let open = |context: &mut boa_engine::Context| -> boa_engine::JsResult<()> {
             let class = native::get(&electron, "BrowserWindow", context)?;
-            let options =
-                define::record(context, &[("width", 800.into()), ("height", 600.into())])?;
+            let mut fields = vec![("width", 800.into()), ("height", 600.into())];
+            if welcome {
+                let node = [
+                    ("nodeIntegration", true.into()),
+                    ("contextIsolation", false.into()),
+                    ("sandbox", false.into()),
+                ];
+                fields.push(("webPreferences", define::record(context, &node)?.into()));
+            }
+            let options = define::record(context, &fields)?;
             let window = class
                 .as_constructor()
                 .ok_or_else(|| native::type_error("BrowserWindow is not a constructor"))?

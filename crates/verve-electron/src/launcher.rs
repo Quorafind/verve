@@ -271,11 +271,50 @@ fn switches_of(args: &[String]) -> Vec<Switch> {
     switches
 }
 
+/// What the welcome page does with a drop (docs P40, 12.2): an `.asar`, an app folder or a
+/// `package.json` dropped on it is started as `electron <path>` would start it, in a new process
+/// of this executable. Electron 39.8.10's default app has no drop handling; this is Verve's. A new
+/// process that fails within a moment shows what it said on the page, and one that lives on
+/// ends the welcome window. It is the page's own script, so the page has `nodeIntegration`. The text
+/// is a `data:` URL's: no percent sign and no number sign.
+const WELCOME_SCRIPT: &str = "const { webUtils } = require('electron');
+const { spawn } = require('child_process');
+const path = require('path');
+const note = document.getElementById('note');
+const say = (text) => { note.textContent = text; };
+addEventListener('dragover', (event) => event.preventDefault());
+addEventListener('drop', (event) => {
+  event.preventDefault();
+  const file = event.dataTransfer.files[0];
+  let target = file ? webUtils.getPathForFile(file) : '';
+  if (!target) return say('The dropped item has no path on disk.');
+  if (path.basename(target) === 'package.json') target = path.dirname(target);
+  say('Starting ' + target + ' ...');
+  let errors = '';
+  const child = spawn(process.execPath, [target], { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  child.stderr.on('data', (chunk) => { errors += chunk; });
+  child.on('error', (error) => say(error.message));
+  child.on('close', (code) => { if (code) say(errors.trim() || 'The app exited with code ' + code); });
+  setTimeout(() => {
+    if (child.exitCode !== null) return;
+    child.stderr.destroy();
+    child.unref();
+    window.close();
+  }, 1500);
+});";
+
 /// The page the default app shows when it is given nothing to open: the versions this build
-/// reports, as a `data:` URL. It is page content, not script.
+/// reports and a place to drop an app, as a `data:` URL.
 pub fn welcome_page_url() -> String {
+    // One line, because a URL has none: the parser drops newlines.
+    let script = WELCOME_SCRIPT.replace('\n', " ");
     let html = format!(
-        "<!doctype html><html><head><meta charset=utf-8><title>Electron</title></head>         <body style=\"font-family:sans-serif;margin:3em\"><h1>Verve</h1>         <p>Electron {} &middot; Chromium {} &middot; Node.js {}</p>         <p>Run <code>electron path/to/app</code> to start an app.</p></body></html>",
+        "<!doctype html><html><head><meta charset=utf-8><title>Electron</title></head>\
+         <body style=\"font-family:sans-serif;margin:3em\"><h1>Verve</h1>\
+         <p>Electron {} &middot; Chromium {} &middot; Node.js {}</p>\
+         <p>Run <code>electron path/to/app</code> to start an app, or drop an <code>.asar</code>, \
+         an app folder or a <code>package.json</code> here.</p><pre id=note></pre>\
+         <script>{script}</script></body></html>",
         verve::ELECTRON_VERSION,
         verve::CHROME_VERSION,
         verve::NODE_VERSION
@@ -943,6 +982,18 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// The welcome page is a \`data:\` URL, which has no newline and gives \`%\` and \`#\` a meaning.
+    #[test]
+    fn the_welcome_page_carries_its_drop_script_in_a_data_url() {
+        let url = welcome_page_url();
+        let page = url
+            .strip_prefix("data:text/html;charset=utf-8,")
+            .expect("a data URL");
+        assert!(!page.contains(['%', '#', '\n']), "{page}");
+        assert!(page.contains("webUtils.getPathForFile(file)"));
+        assert!(page.contains("spawn(process.execPath, [target]"));
     }
 
     #[test]
