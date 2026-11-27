@@ -291,3 +291,30 @@ fn an_inline_host_of_a_shadow_tree_is_as_big_as_the_blocks_in_it_and_a_row_as_it
         assert!(page.offset("r").1[3] <= 30.);
     });
 }
+
+#[test]
+fn a_block_of_lines_scrolls_as_far_as_it_shows_unless_its_lines_overflow() {
+    on_page(|| {
+        let page = page(
+            r#"<div id="li" style="width:100px;height:40px;line-height:40px;border-top:1px solid;padding:0 3px">item</div>"#,
+            "",
+        );
+        // The border is outside the scrolled area and the end padding is in it: nothing to scroll.
+        assert_eq!(page.client("li").map(|c| [c[2], c[3]]), Some([106., 40.]));
+        page.expect_extent("li", [106., 40.]);
+    });
+}
+
+#[test]
+fn a_block_without_a_border_and_a_control_scroll_by_what_they_show_too() {
+    on_page(|| {
+        let page = page(
+            r#"<div id="plain" style="width:100px;height:40px;line-height:40px;padding:0 3px">item</div>
+               <input id="inp" type="text" style="box-sizing:border-box;width:80px;height:24px">"#,
+            "",
+        );
+        page.expect_extent("plain", [106., 40.]);
+        // A control is not as big as it is made to look: 76 of 80, less its two borders.
+        page.expect_extent("inp", [76., 20.]);
+    });
+}

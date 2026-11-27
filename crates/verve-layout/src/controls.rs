@@ -333,6 +333,7 @@ pub(crate) fn adjust(
     let Some(sort) = sort_of(snapshot, node) else {
         return;
     };
+    props.draws_itself = true;
     let size = font_size(snapshot, node);
     let attribute = |name: &str| {
         snapshot
