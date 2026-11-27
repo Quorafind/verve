@@ -81,6 +81,58 @@ pub(crate) fn offsets(
         .collect()
 }
 
+/// Where box `index` is on the screen, as `place` puts it, without placing the others: its
+/// layout position less what the boxes above it have scrolled, and its translation and theirs.
+/// `None` when a box on the way is sticky, whose place depends on the scrollports around it.
+pub(crate) fn screen_of(
+    tree: &BoxTree,
+    laid: &Laid,
+    offset: &[[f32; 2]],
+    index: usize,
+) -> Option<[f32; 2]> {
+    let mut chain = vec![index];
+    while let Some(parent) = tree.boxes[*chain.last()?].parent {
+        chain.push(parent);
+    }
+    // From the root down, as `place` goes.
+    let mut screen = [0.; 2];
+    for &at in chain.iter().rev() {
+        let node = &tree.boxes[at];
+        if node.props.position == Position::Sticky {
+            return None;
+        }
+        let origin = laid.origin[at];
+        let natural = match node.parent {
+            Some(parent) => {
+                let p = laid.origin[parent];
+                let moved = if Some(parent) == tree.html {
+                    [0.; 2]
+                } else {
+                    offset[parent]
+                };
+                [
+                    screen[0] + origin[0] - p[0] - moved[0],
+                    screen[1] + origin[1] - p[1] - moved[1],
+                ]
+            }
+            None if node.props.position == Position::Fixed => origin,
+            None => {
+                let page = tree.html.map_or([0.; 2], |html| offset[html]);
+                [origin[0] - page[0], origin[1] - page[1]]
+            }
+        };
+        let size = laid.size[at];
+        screen = match &node.props.translation {
+            Some(translation) => {
+                let moved = translation.resolve(size[0], size[1]);
+                [natural[0] + moved[0], natural[1] + moved[1]]
+            }
+            None => natural,
+        };
+    }
+    Some(screen)
+}
+
 /// One scroll container as `place` makes of it.
 pub(crate) struct Scrolled {
     pub index: usize,

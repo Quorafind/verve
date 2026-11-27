@@ -179,7 +179,7 @@ impl DisplayList {
     /// `offset_of` answers the offset the shell has scrolled a container to, if it is not the one
     /// in the list.
     pub fn placed(&self, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>) -> Vec<Placed<'_>> {
-        self.walk(offset_of, None).placed
+        self.walk(offset_of, None, &|_| true).placed
     }
 
     /// [`DisplayList::placed`] without the chunks that lie wholly outside `window` (in window
@@ -190,7 +190,7 @@ impl DisplayList {
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
         window: Rect,
     ) -> Vec<Placed<'_>> {
-        self.walk(offset_of, Some(window)).placed
+        self.walk(offset_of, Some(window), &|_| true).placed
     }
 
     /// The caret of the text field `node` in the window, as wide as the caret is: where the
@@ -200,7 +200,8 @@ impl DisplayList {
         if !self.items.iter().any(is_it) {
             return None;
         }
-        self.placed(&|_| None)
+        self.walk(&|_| None, None, &is_it)
+            .placed
             .into_iter()
             .find_map(|placed| match placed.item {
                 PaintItem::Control {
@@ -214,11 +215,14 @@ impl DisplayList {
             })
     }
 
-    /// [`DisplayList::placed`], and the table of the frames the items are in.
+    /// [`DisplayList::placed`], and the table of the frames the items are in; only the items
+    /// `keep` says yes to are placed (the walk still follows all of them: what is not kept costs
+    /// no room).
     fn walk(
         &self,
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
         window: Option<Rect>,
+        keep: &dyn Fn(&PaintItem) -> bool,
     ) -> Walk<'_> {
         let mut walk = Walk {
             placed: Vec::new(),
@@ -272,6 +276,7 @@ impl DisplayList {
                 PaintItem::PopClip | PaintItem::PopScroll | PaintItem::PopOpacity => {
                     now = open.pop().unwrap_or(Under::OUTSIDE);
                 }
+                item if !keep(item) => {}
                 item => walk.placed.push(Placed {
                     item,
                     shift: now.shift,
@@ -333,7 +338,9 @@ impl DisplayList {
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
         window: Option<Rect>,
     ) -> Option<Option<(NodeId, [f32; 2])>> {
-        let walk = self.walk(offset_of, window);
+        let walk = self.walk(offset_of, window, &|item| {
+            matches!(item, PaintItem::Hitbox { .. } | PaintItem::Scroller { .. })
+        });
         let scrollers = scrollers_of(&walk.placed, offset_of);
         let top = walk.placed.iter().rev().find_map(|placed| {
             let hitbox = placed.hitbox()?;
