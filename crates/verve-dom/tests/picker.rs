@@ -58,6 +58,42 @@ fn a_click_on_a_colour_date_or_time_input_asks_for_its_popup_and_a_script_needs_
     assert_eq!(page.document.take_open_select(), None);
 }
 
+#[test]
+fn a_scripts_click_in_an_activation_opens_the_popup_of_an_input_without_the_focus() {
+    let mut page = page();
+    page.eval("document.body.insertAdjacentHTML('beforeend', '<button id=b>swatch</button>')");
+    page.eval("document.getElementById('b').focus()");
+    let c = node(&mut page, "c");
+    // The button's handler clicks the colour input, inside the press that gave it activation.
+    let document = &page.document;
+    let runtime = &mut page.runtime;
+    document.with_activation(|| runtime.eval("document.getElementById('c').click()").is_ok());
+    assert_eq!(page.document.take_open_select(), Some(c));
+    // The shell opens the pop-up for the focused input and answers for it, so the input has it.
+    assert_eq!(page.eval("document.activeElement.id"), "c");
+    page.document.pick_value(&mut page.runtime, c, "#ff0000");
+    assert_eq!(page.eval("document.getElementById('c').value"), "#ff0000");
+}
+
+#[test]
+fn a_scripts_click_on_an_input_with_no_box_opens_nothing_and_moves_no_focus() {
+    let mut page = page();
+    page.eval(
+        "document.body.insertAdjacentHTML('beforeend', '<button id=b>swatch</button>' +
+            '<input id=h type=color hidden><input id=v type=color style=\"visibility:hidden\">' +
+            '<input id=z type=color style=\"display:none\">')",
+    );
+    for id in ["h", "v", "z"] {
+        page.eval("document.getElementById('b').focus()");
+        let document = &page.document;
+        let runtime = &mut page.runtime;
+        let script = format!("document.getElementById('{id}').click()");
+        document.with_activation(|| runtime.eval(&script).is_ok());
+        assert_eq!(page.document.take_open_select(), None, "{id}");
+        assert_eq!(page.eval("document.activeElement.id"), "b", "{id}");
+    }
+}
+
 fn focus(page: &mut Page, id: &str) {
     page.eval(&format!("document.getElementById('{id}').focus()"));
 }

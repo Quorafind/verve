@@ -180,9 +180,17 @@ impl RendererGuest {
                 }
             }
             ToRenderer::ExecuteJavaScript {
-                call, code, world, ..
+                call,
+                code,
+                world,
+                user_gesture,
             } => {
-                let ran = page_script::run(&mut self.runtime, &code, world);
+                let runtime = &mut self.runtime;
+                let ran = if user_gesture {
+                    (self.document).with_activation(|| page_script::run(runtime, &code, world))
+                } else {
+                    page_script::run(runtime, &code, world)
+                };
                 // A `window.open` is heard before the script's result, as it is in Electron, where it
                 // has been done by then; a navigation after it, as a page that has gone away says nothing.
                 let (opens, rest): (Vec<_>, Vec<_>) = self
