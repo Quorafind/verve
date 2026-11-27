@@ -56,6 +56,13 @@ pub use pixels::{NativeImage, Representation};
 pub use renderer_guest::RendererGuest;
 pub use verve::{ELECTRON_VERSION, MODULES_VERSION};
 
+/// Whether a mouse wheel eases in, as Chromium's does: not on macOS, and not when the system turns
+/// animations off (what `systemPreferences.getAnimationSettings()` says as
+/// `scrollAnimationsEnabledBySystem`).
+pub fn scrolls_smoothly() -> bool {
+    !cfg!(target_os = "macos") && os::animations_enabled()
+}
+
 /// What the app is before its first script runs.
 pub struct ElectronOptions {
     /// The app's directory — `electron <dir>`. A relative entry is resolved against it, and P10

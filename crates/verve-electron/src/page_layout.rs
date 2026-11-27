@@ -9,10 +9,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use verve::Runtime;
 use verve_dom::{Document, FontData, Geometry, Layout, ListRows, NodeId, Request, ScrollRequest};
-use verve_layout::{DisplayList, LayoutEngine, TextMeasurer};
+use verve_layout::{DisplayList, Glides, LayoutEngine, TextMeasurer};
 
 /// The layout of one page.
 pub(crate) struct PageLayout {
@@ -23,6 +24,8 @@ pub(crate) struct PageLayout {
     focus: Option<NodeId>,
     /// How far a one-line field was scrolled when it lost the focus, by field.
     parked: HashMap<NodeId, f32>,
+    /// The containers a mouse wheel is easing along a curve.
+    glides: Glides,
 }
 
 impl PageLayout {
@@ -110,6 +113,7 @@ impl PageLayout {
             published: 0,
             focus: None,
             parked: HashMap::new(),
+            glides: Glides::default(),
         }
     }
 
@@ -168,6 +172,61 @@ impl PageLayout {
             };
             self.scroll(runtime, document, &request);
         }
+    }
+
+    /// [`PageLayout::wheel`] for a mouse wheel: the container eases to where the notch takes it
+    /// along a curve ([`Glides`]) that began when the shell saw the notch (`stamp`), a step a
+    /// frame ([`PageLayout::glide`]).
+    pub(crate) fn wheel_smoothly(
+        &mut self,
+        document: &Document,
+        at: [f32; 2],
+        by: [f32; 2],
+        stamp: Instant,
+    ) {
+        document.ensure_layout();
+        self.settle_glides();
+        let held = &self.glides;
+        let list = self.engine.borrow().display_list();
+        let Some((node, to)) = list.wheel(at[0], at[1], by, &|node| held.target(node)) else {
+            return;
+        };
+        let here = self.engine.borrow().scroll_offset(node);
+        self.glides.aim(node, here, to, stamp);
+    }
+
+    /// Moves each container that glides to where its curve has it at `now`.
+    pub(crate) fn glide(&mut self, runtime: &mut Runtime, document: &Document, now: Instant) {
+        document.ensure_layout();
+        self.settle_glides();
+        for (node, [left, top]) in self.glides.step(now) {
+            document.ensure_layout();
+            let to = ScrollRequest::To {
+                node,
+                left: Some(left),
+                top: Some(top),
+            };
+            let moved = self.engine.borrow_mut().apply_scroll(&to);
+            // Where it is before the page hears of it: a `scroll` handler that scrolls it again is
+            // another scroll, and ends the glide at the next step.
+            let at = self.engine.borrow().scroll_offset(node);
+            self.glides.landed(node, at);
+            if !moved.is_empty() {
+                self.settle_scroll(runtime, document, moved);
+            }
+        }
+    }
+
+    /// A container that was scrolled by anything but its glide (a script, a reveal, a touchpad's
+    /// wheel, the layout clamping it) is not gliding any more.
+    fn settle_glides(&mut self) {
+        let engine = self.engine.borrow();
+        self.glides.settle(|node| engine.scroll_offset(node));
+    }
+
+    /// The containers that glide, which want a frame at a time.
+    pub(crate) fn gliding(&self) -> Vec<NodeId> {
+        self.glides.nodes().collect()
     }
 
     fn scroll(&self, runtime: &mut Runtime, document: &Document, request: &ScrollRequest) {
@@ -260,6 +319,7 @@ pub(crate) fn split_scrolls(requests: Vec<Request>) -> (Vec<ScrollRequest>, Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use verve_dom::Options;
     use verve_layout::HeadlessMeasurer;
 
@@ -422,6 +482,89 @@ mod tests {
             runtime
                 .eval("if (document.getElementById('s').scrollTop !== 60) throw new Error('scrollTop');")
                 .expect("the container is at 60");
+        });
+    }
+
+    fn top(runtime: &mut Runtime) -> f32 {
+        let value = runtime.eval("String(document.getElementById('s').scrollTop)");
+        let text = verve::native::text_of(&value.expect("a value"), runtime.context());
+        text.expect("a string").parse::<f32>().expect("a number")
+    }
+
+    /// A mouse wheel's notch eases in: the container moves a frame at a time, and a notch on the way
+    /// goes on from where it is to the sum of both. It never goes back, whatever the stamp.
+    #[test]
+    fn a_mouse_wheel_eases_in_and_a_notch_on_the_way_adds_to_the_target() {
+        on_page(|| {
+            let (mut runtime, document, mut layout) = page();
+            layout.list();
+            let t0 = Instant::now();
+            let at = |ms: u64| t0 + Duration::from_millis(ms);
+            layout.wheel_smoothly(&document, [10., 10.], [0., 100.], t0);
+            assert_eq!(top(&mut runtime), 0., "the first step is a frame's");
+            assert_eq!(layout.gliding().len(), 1);
+            layout.glide(&mut runtime, &document, at(16));
+            let first = top(&mut runtime);
+            assert!(first > 0. && first < 20., "{first}");
+            layout.glide(&mut runtime, &document, at(80));
+            let middle = top(&mut runtime);
+            assert!(middle > first && middle < 100., "{middle}");
+            // A notch stamped before the frame the page ran last, then frames a few ms apart.
+            layout.wheel_smoothly(&document, [10., 10.], [0., 100.], at(70));
+            let mut last = middle;
+            for ms in [82, 86, 94, 110, 140] {
+                layout.glide(&mut runtime, &document, at(ms));
+                let now = top(&mut runtime);
+                assert!(now >= last, "{ms} ms: {now} after {last}");
+                last = now;
+            }
+            layout.glide(&mut runtime, &document, at(5000));
+            assert_eq!(top(&mut runtime), 200.);
+            assert!(layout.gliding().is_empty());
+        });
+    }
+
+    /// Whatever else scrolls the container ends the glide, and what it did stays: a script, a
+    /// reveal, a touchpad's wheel.
+    #[test]
+    fn a_scroll_of_something_else_ends_the_glide_and_stays() {
+        on_page(|| {
+            let (mut runtime, document, mut layout) = page();
+            layout.list();
+            let t0 = Instant::now();
+            let at = |ms: u64| t0 + Duration::from_millis(ms);
+            for (n, other) in [
+                "document.getElementById('s').scrollTop = 0;",
+                "document.getElementById('s').children[25].scrollIntoView();",
+                "document.getElementById('s').scrollLeft = 0; document.getElementById('s').scrollTop = 7;",
+                "",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                layout.wheel_smoothly(&document, [10., 10.], [0., 300.], at(n as u64 * 1000));
+                layout.glide(&mut runtime, &document, at(n as u64 * 1000 + 40));
+                assert!(top(&mut runtime) > 0.);
+                let after = if other.is_empty() {
+                    layout.wheel(&mut runtime, &document, [10., 10.], [0., 10.]);
+                    document.ensure_layout();
+                    top(&mut runtime)
+                } else {
+                    runtime.eval(other).expect("the script runs");
+                    let (scrolls, _) = split_scrolls(document.take_requests());
+                    layout.reveal(&mut runtime, &document, scrolls);
+                    document.ensure_layout();
+                    top(&mut runtime)
+                };
+                layout.glide(&mut runtime, &document, at(n as u64 * 1000 + 80));
+                assert!(layout.gliding().is_empty(), "{other}");
+                assert_eq!(top(&mut runtime), after, "{other}");
+                layout.glide(&mut runtime, &document, at(n as u64 * 1000 + 500));
+                assert_eq!(top(&mut runtime), after, "{other}");
+                runtime
+                    .eval("document.getElementById('s').scrollTop = 0;")
+                    .expect("back to the top");
+            }
         });
     }
 

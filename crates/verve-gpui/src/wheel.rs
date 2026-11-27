@@ -57,6 +57,7 @@ pub(crate) fn wheel_input(
     event: &ScrollWheelEvent,
     origin: Point<Pixels>,
     target: Option<verve_dom::NodeId>,
+    smooth: Option<std::time::Instant>,
 ) -> ToRendererInput {
     let (x, y) = input::local(event.position, origin);
     let [dx, dy] = page_delta(event);
@@ -70,6 +71,7 @@ pub(crate) fn wheel_input(
         dx,
         dy,
         target,
+        smooth,
     }
 }
 
@@ -102,7 +104,7 @@ pub(crate) fn turned(
         }
     }
     if let Some(tell) = &state.tell {
-        tell(wheel_input(event, origin, target));
+        tell(wheel_input(event, origin, target, None));
         if !state.predicted.is_empty() {
             state.predicted_job = state.last_job.get();
         }
@@ -160,7 +162,7 @@ mod tests {
         let origin = point(px(10.), px(10.));
         let ToRendererInput::Wheel {
             pointer, dx, dy, ..
-        } = wheel_input(&wheel, origin, Some(4))
+        } = wheel_input(&wheel, origin, Some(4), None)
         else {
             panic!("a wheel input");
         };

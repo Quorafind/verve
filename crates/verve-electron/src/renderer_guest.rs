@@ -328,6 +328,7 @@ impl RendererGuest {
                 dx,
                 dy,
                 target,
+                smooth,
             } => {
                 let node = page_script::live(&self.document, target);
                 let allowed = match node {
@@ -351,7 +352,10 @@ impl RendererGuest {
                 } else {
                     [dx, dy]
                 };
-                self.layout.wheel(&mut self.runtime, &self.document, at, by);
+                match smooth {
+                    Some(stamp) => self.layout.wheel_smoothly(&self.document, at, by, stamp),
+                    None => self.layout.wheel(&mut self.runtime, &self.document, at, by),
+                }
             }
             ToRendererInput::Focus(on) => self.document.set_window_focus(&mut self.runtime, on),
             ToRendererInput::Visibility(drawn) => {
@@ -366,6 +370,9 @@ impl RendererGuest {
             // A page that is out of sight runs no frames, whatever a late `Frame` says.
             ToRendererInput::Frame { .. } => {
                 if !self.document.is_hidden() {
+                    // Before the page's frame callbacks: they read the offsets of this frame.
+                    self.layout
+                        .glide(&mut self.runtime, &self.document, Instant::now());
                     let now = verve::now(self.runtime.context());
                     self.document.frame(&mut self.runtime, now);
                 }
@@ -639,7 +646,9 @@ impl Guest for RendererGuest {
         let open_select = self.document.take_open_select();
         // The shell sends frames while the view says the page wants them, so a page that is out
         // of sight wants none, and a change of what it wants is published.
-        let wants_frame = self.document.wants_frame() && !self.document.is_hidden();
+        let gliding = self.layout.gliding();
+        let wants_frame =
+            (self.document.wants_frame() || !gliding.is_empty()) && !self.document.is_hidden();
         let flipped = std::mem::replace(&mut self.said_wants_frame, wants_frame) != wants_frame;
         let wanted = ran
             || changed
@@ -653,6 +662,7 @@ impl Guest for RendererGuest {
             applied,
             update: Some(update),
             wants_frame,
+            gliding,
             cursor: None,
             ime_rect: self
                 .document
