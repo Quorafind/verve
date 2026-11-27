@@ -30,6 +30,12 @@ pub struct Privileges {
     pub code_cache: bool,
 }
 
+/// The privileged schemes `pick` selects, by name.
+pub fn scheme_names(privileged: &[Privileged], pick: fn(&Privileges) -> bool) -> Vec<String> {
+    let chosen = privileged.iter().filter(|p| pick(&p.privileges));
+    chosen.map(|p| p.scheme.clone()).collect()
+}
+
 /// A scheme `registerSchemesAsPrivileged` named.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Privileged {
@@ -276,6 +282,11 @@ impl Hub {
     /// The schemes `registerSchemesAsPrivileged` named.
     pub fn privileged(&self) -> Vec<Privileged> {
         lock(&self.sessions).privileged.clone()
+    }
+
+    /// The names of the privileged schemes `pick` selects.
+    pub fn privileged_schemes(&self, pick: fn(&Privileges) -> bool) -> Vec<String> {
+        scheme_names(&lock(&self.sessions).privileged, pick)
     }
 
     /// Where the app keeps its profile (`userData`), which the sessions' files hang off. The

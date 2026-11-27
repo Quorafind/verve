@@ -39,7 +39,7 @@ pub use proxy::{Config as ProxyConfig, Proxy};
 pub use records::ConsoleLine;
 pub use renderers::RendererHandle;
 use renderers::{RendererSlot, stop};
-pub use sessions::{Privileged, Privileges, Session};
+pub use sessions::{Privileged, Privileges, Session, scheme_names};
 pub use shell::ShellPort;
 use shell::{ShellObserver, Theme};
 
