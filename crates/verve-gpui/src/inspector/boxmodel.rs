@@ -244,7 +244,7 @@ mod tests {
     fn list_with(items: Vec<PaintItem>) -> DisplayList {
         DisplayList {
             revision: 1,
-            items,
+            items: items.into(),
             ..DisplayList::default()
         }
     }

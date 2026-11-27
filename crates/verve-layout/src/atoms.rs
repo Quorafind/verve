@@ -202,7 +202,15 @@ impl BoxTree {
             else {
                 continue;
             };
-            let sized = self.size_atom(node, box_index, before, &mut known[at]);
+            // An atom is laid out as a root of its own, so while nothing in it was made dirty
+            // (an edit inside it marks its root) and it is offered the room it was sized for, its
+            // size is the one it has.
+            let clean = self.taffy.dirty(node).is_ok_and(|dirty| !dirty);
+            if clean && self.atom_sized[at] == Some(before.avail) {
+                continue;
+            }
+            let sized = self.size_atom(node, box_index, before.clone(), &mut known[at]);
+            self.atom_sized[at] = Some(before.avail);
             let changed = self
                 .taffy
                 .get_node_context_mut(holder_node)
@@ -230,13 +238,22 @@ impl BoxTree {
         let fixed = original
             .as_ref()
             .is_some_and(|style| !has_percentages(style) && !self.holds_atoms(box_index));
-        if let (Some(style), Some(avail)) = (&original, atom.avail) {
-            let mut resolved = style.clone();
-            resolve_percentages(&mut resolved, avail);
+        // Only a style that has percentages is changed, and put back: setting a style makes the
+        // box dirty, and a box that was not touched is left clean.
+        let resolved = match (&original, atom.avail) {
+            (Some(style), Some(avail)) => {
+                let mut resolved = style.clone();
+                resolve_percentages(&mut resolved, avail);
+                (resolved != *style).then_some(resolved)
+            }
+            _ => None,
+        };
+        let changed = resolved.is_some();
+        if let Some(resolved) = resolved {
             let _ = self.taffy.set_style(node, resolved);
         }
         let sized = self.fit_atom(node, box_index, atom, known, fixed);
-        if let Some(style) = original {
+        if changed && let Some(style) = original {
             let _ = self.taffy.set_style(node, style);
         }
         sized

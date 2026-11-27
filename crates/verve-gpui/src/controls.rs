@@ -414,7 +414,8 @@ mod tests {
                 bounds: Rect::new(10., 20., 13., 13.),
                 kind,
                 look,
-            }],
+            }]
+            .into(),
             ..DisplayList::default()
         };
         let plan = crate::plan::plan(&list, &|_| None);

@@ -177,9 +177,10 @@ mod tests {
                 hitbox(1, Some(AppRegionKind::Drag), 0.),
                 hitbox(2, None, 20.),
                 hitbox(3, Some(AppRegionKind::NoDrag), 5.),
-            ],
-            rasters: Vec::new(),
-            vectors: Vec::new(),
+            ]
+            .into(),
+            rasters: Default::default(),
+            vectors: Default::default(),
             root: None,
             ..DisplayList::default()
         };

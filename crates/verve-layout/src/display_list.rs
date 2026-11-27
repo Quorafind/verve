@@ -28,19 +28,20 @@ pub type Rgba = [f32; 4];
 pub struct DisplayList {
     /// Different for every list a process makes, so two lists with one number are one list.
     pub revision: u64,
-    pub items: Vec<PaintItem>,
+    /// Shared: the list a scroll makes from another copies none of the items, chunks and specs.
+    pub items: Arc<Vec<PaintItem>>,
     /// The gradients that [`Fill::Raster`] refers to, for the renderer to rasterise.
-    pub rasters: Vec<RasterSpec>,
+    pub rasters: Arc<Vec<RasterSpec>>,
     /// The page's own scroll container, where a wheel ends when nothing under the pointer takes
     /// it. `None` when the page does not scroll.
     pub root: Option<NodeId>,
     /// The SVG text that the pictures of vector images ([`PaintItem::Image`], [`Fill::Picture`])
     /// are drawn from, for the shell to rasterise at its scale (P35, appended).
-    pub vectors: Vec<VectorSpec>,
+    pub vectors: Arc<Vec<VectorSpec>>,
     /// A partition of `items` into the pieces that change one at a time (P33): empty for a list
     /// that was not made by the engine, or whose items were changed since. Use
     /// [`DisplayList::chunks`] to read it.
-    pub chunks: Vec<Chunk>,
+    pub chunks: Arc<Vec<Chunk>>,
     /// How far each scroll container that is a frame ([`PaintItem::PushScroll`]) is scrolled, by
     /// node; one that is not in it is at `[0, 0]`. This is where the offsets are: the items hold
     /// none, so scrolling a frame makes no item different.
@@ -113,11 +114,11 @@ impl DisplayList {
     pub fn with_frames(&self, frames: &std::collections::HashMap<ImageKey, u32>) -> DisplayList {
         let mut list = self.clone();
         list.revision = crate::engine::next_revision();
-        for item in &mut list.items {
+        for item in Arc::make_mut(&mut list.items) {
             reframe(item, &|key| frames.get(&key).copied());
         }
         // The pictures changed, so no chunk is the one a cache of chunks has.
-        for chunk in &mut list.chunks {
+        for chunk in Arc::make_mut(&mut list.chunks) {
             chunk.revision = crate::engine::next_revision();
         }
         list
@@ -140,7 +141,7 @@ impl DisplayList {
             && self
                 .items
                 .iter()
-                .zip(&other.items)
+                .zip(other.items.iter())
                 .all(|(a, b)| a == b || still(a) == still(b))
     }
 
@@ -178,7 +179,7 @@ impl DisplayList {
     /// `offset_of` answers the offset the shell has scrolled a container to, if it is not the one
     /// in the list.
     pub fn placed(&self, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>) -> Vec<Placed<'_>> {
-        self.walk(offset_of, None).placed
+        self.walk(offset_of, None, &|_| true).placed
     }
 
     /// [`DisplayList::placed`] without the chunks that lie wholly outside `window` (in window
@@ -189,7 +190,7 @@ impl DisplayList {
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
         window: Rect,
     ) -> Vec<Placed<'_>> {
-        self.walk(offset_of, Some(window)).placed
+        self.walk(offset_of, Some(window), &|_| true).placed
     }
 
     /// The caret of the text field `node` in the window, as wide as the caret is: where the
@@ -199,7 +200,8 @@ impl DisplayList {
         if !self.items.iter().any(is_it) {
             return None;
         }
-        self.placed(&|_| None)
+        self.walk(&|_| None, None, &is_it)
+            .placed
             .into_iter()
             .find_map(|placed| match placed.item {
                 PaintItem::Control {
@@ -213,11 +215,14 @@ impl DisplayList {
             })
     }
 
-    /// [`DisplayList::placed`], and the table of the frames the items are in.
+    /// [`DisplayList::placed`], and the table of the frames the items are in; only the items
+    /// `keep` says yes to are placed (the walk still follows all of them: what is not kept costs
+    /// no room).
     fn walk(
         &self,
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
         window: Option<Rect>,
+        keep: &dyn Fn(&PaintItem) -> bool,
     ) -> Walk<'_> {
         let mut walk = Walk {
             placed: Vec::new(),
@@ -271,6 +276,7 @@ impl DisplayList {
                 PaintItem::PopClip | PaintItem::PopScroll | PaintItem::PopOpacity => {
                     now = open.pop().unwrap_or(Under::OUTSIDE);
                 }
+                item if !keep(item) => {}
                 item => walk.placed.push(Placed {
                     item,
                     shift: now.shift,
@@ -309,7 +315,32 @@ impl DisplayList {
         delta: [f32; 2],
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
     ) -> Option<(NodeId, [f32; 2])> {
-        let walk = self.walk(offset_of, None);
+        // Only what is at the point can be hit, so the chunks that are not are left out of the
+        // walk: a page of thousands of rows costs the rows near the pointer. What that finds is
+        // taken only when every frame it is in showed its scroller; anything else, and a wheel
+        // that moves nothing, is asked of the whole list.
+        if !self.chunks().is_empty()
+            && let Some(Some(found)) =
+                self.wheel_walk(x, y, delta, offset_of, Some(Rect::new(x, y, 1., 1.)))
+        {
+            return Some(found);
+        }
+        self.wheel_walk(x, y, delta, offset_of, None).flatten()
+    }
+
+    /// [`DisplayList::wheel`] over the items in `window`; the outer `None` when `window` left out
+    /// a scroller the answer needed.
+    fn wheel_walk(
+        &self,
+        x: f32,
+        y: f32,
+        delta: [f32; 2],
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+        window: Option<Rect>,
+    ) -> Option<Option<(NodeId, [f32; 2])>> {
+        let walk = self.walk(offset_of, window, &|item| {
+            matches!(item, PaintItem::Hitbox { .. } | PaintItem::Scroller { .. })
+        });
         let scrollers = scrollers_of(&walk.placed, offset_of);
         let top = walk.placed.iter().rev().find_map(|placed| {
             let hitbox = placed.hitbox()?;
@@ -326,15 +357,32 @@ impl DisplayList {
                 frame = walk.frames[index].parent;
             }
         }
+        // The frames the item is in, the item itself when it is a frame (its hitbox is the border
+        // box and its scroller the padding box: they can be in different chunks), and the page are
+        // scrollers, and a walk that left one out is not whole.
+        let needed: Vec<NodeId> = chain
+            .iter()
+            .enumerate()
+            .filter(|(at, node)| *at > 0 || self.scrolls.contains_key(node))
+            .map(|(_, node)| *node)
+            .chain(self.root)
+            .collect();
         chain.extend(self.root);
-        chain.into_iter().find_map(|node| {
+        if window.is_some()
+            && needed
+                .iter()
+                .any(|node| !scrollers.iter().any(|scroller| scroller.node == *node))
+        {
+            return None;
+        }
+        Some(chain.into_iter().find_map(|node| {
             let scroller = scrollers.iter().find(|scroller| scroller.node == node)?;
             let to = [
                 (scroller.offset[0] + delta[0]).clamp(0., scroller.most[0]),
                 (scroller.offset[1] + delta[1]).clamp(0., scroller.most[1]),
             ];
             (to != scroller.offset).then_some((node, to))
-        })
+        }))
     }
 }
 
@@ -888,11 +936,11 @@ mod tests {
     fn the_last_hitbox_under_the_pointer_wins() {
         let list = DisplayList {
             revision: 1,
-            items: vec![hitbox(1, 0.), hitbox(2, 5.), PaintItem::PopClip],
-            rasters: Vec::new(),
-            vectors: Vec::new(),
+            items: vec![hitbox(1, 0.), hitbox(2, 5.), PaintItem::PopClip].into(),
+            rasters: Default::default(),
+            vectors: Default::default(),
             root: None,
-            chunks: Vec::new(),
+            chunks: Default::default(),
             scrolls: HashMap::new(),
         };
         let none = |_: NodeId| None;
@@ -922,11 +970,12 @@ mod tests {
                     content: [300., 100.],
                     scrollbar: true,
                 },
-            ],
-            rasters: Vec::new(),
-            vectors: Vec::new(),
+            ]
+            .into(),
+            rasters: Default::default(),
+            vectors: Default::default(),
             root: None,
-            chunks: Vec::new(),
+            chunks: Default::default(),
             scrolls: HashMap::from([(9, [120., 0.])]),
         };
         let own = |_: NodeId| None;
@@ -969,11 +1018,12 @@ mod tests {
                 scroller(2, 50., [50., 100.]),
                 PaintItem::PopScroll,
                 scroller(1, 100., [100., 400.]),
-            ],
-            rasters: Vec::new(),
-            vectors: Vec::new(),
+            ]
+            .into(),
+            rasters: Default::default(),
+            vectors: Default::default(),
             root: None,
-            chunks: Vec::new(),
+            chunks: Default::default(),
             scrolls: HashMap::from([(2, [0., 50.])]),
         };
         let own = |_: NodeId| None;
@@ -1006,11 +1056,12 @@ mod tests {
                 PaintItem::PopOpacity,
                 PaintItem::PopOpacity,
                 hitbox(3, 0.),
-            ],
-            rasters: Vec::new(),
-            vectors: Vec::new(),
+            ]
+            .into(),
+            rasters: Default::default(),
+            vectors: Default::default(),
             root: None,
-            chunks: Vec::new(),
+            chunks: Default::default(),
             scrolls: HashMap::new(),
         };
         let seen: Vec<f32> = list
@@ -1046,7 +1097,8 @@ mod frames {
                 image: ImageKey(3),
                 fit: ObjectFit::Fill,
                 frame,
-            }],
+            }]
+            .into(),
             ..DisplayList::default()
         }
     }
@@ -1063,7 +1115,7 @@ mod frames {
 
     fn with_bounds(list: &DisplayList) -> DisplayList {
         let mut list = list.clone();
-        if let PaintItem::Image { bounds, .. } = &mut list.items[0] {
+        if let PaintItem::Image { bounds, .. } = &mut Arc::make_mut(&mut list.items)[0] {
             bounds.x = 5.;
         }
         list

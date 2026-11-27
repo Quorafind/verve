@@ -230,7 +230,7 @@ fn sorted_rects(engine: &LayoutEngine) -> Vec<(NodeId, Rect)> {
 fn same(kept: &LayoutEngine, fresh: &LayoutEngine) -> Result<(), String> {
     let (a, b) = (kept.display_list(), fresh.display_list());
     if a.items != b.items {
-        let at = a.items.iter().zip(&b.items).position(|(x, y)| x != y);
+        let at = a.items.iter().zip(b.items.iter()).position(|(x, y)| x != y);
         return Err(format!(
             "the display lists differ: {} and {} items, first difference at {at:?}: {:?} against {:?}",
             a.items.len(),
@@ -277,6 +277,56 @@ fn same(kept: &LayoutEngine, fresh: &LayoutEngine) -> Result<(), String> {
     };
     if sorted(kept) != sorted(fresh) {
         return Err("the fragments differ".to_owned());
+    }
+    Ok(())
+}
+
+/// The wheel of a list that has its chunks (which a walk over the point leaves out) is the wheel
+/// of the same list walked whole.
+fn wheel_agrees(kept: &LayoutEngine) -> Result<(), String> {
+    let list = kept.display_list();
+    let whole = verve_layout::DisplayList {
+        chunks: Default::default(),
+        ..(*list).clone()
+    };
+    for x in [10., 150., 400., 790.] {
+        for y in [10., 100., 200., 300., 500., 599.] {
+            for by in [[0., 60.], [0., -60.], [30., 0.], [0., 5000.]] {
+                let (a, b) = (
+                    list.wheel(x, y, by, &|_| None),
+                    whole.wheel(x, y, by, &|_| None),
+                );
+                if a != b {
+                    return Err(format!(
+                        "a wheel at ({x}, {y}) by {by:?}: {a:?} against {b:?}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A caret in each text of the page is where a layout from nothing puts it.
+fn carets_agree(
+    document: &Document,
+    kept: &LayoutEngine,
+    fresh: &LayoutEngine,
+) -> Result<(), String> {
+    let dom = document.dom();
+    for node in dom.subtree(dom.body) {
+        if !dom.get(node).is_some_and(|found| found.is_text()) {
+            continue;
+        }
+        for at in [0, 1, 4] {
+            let (a, b) = (
+                kept.range_rects((node, at), (node, at)),
+                fresh.range_rects((node, at), (node, at)),
+            );
+            if a != b {
+                return Err(format!("a caret at ({node}, {at}): {a:?} against {b:?}"));
+            }
+        }
     }
     Ok(())
 }
@@ -338,7 +388,7 @@ impl Kept {
             .update_with_stats(&update.snapshot, &Changes::default())
             .relayout_nodes;
         fresh.set_selection(selection);
-        if let Err(why) = same(&self.engine, &fresh) {
+        if let Err(why) = same(&self.engine, &fresh).and_then(|()| wheel_agrees(&self.engine)) {
             panic!(
                 "{why}
 script: {script}"
@@ -383,6 +433,25 @@ fn a_scroll_lays_nothing_out_and_rebuilds_no_chunk() {
         let after = page.edit("document.getElementById('scroller').scrollTop = 70;");
         assert_eq!(after.rebuilt_chunks, 0, "{after:?}");
         assert_eq!(page.engine.scroll_offset(page.scroller()), [0., 70.]);
+    });
+}
+
+/// The list a scroll makes is the one before it with another table of offsets: it does not copy
+/// the items, the chunks or the specs.
+#[test]
+fn a_scroll_shares_the_items_of_the_list_it_comes_from() {
+    on_page(|| {
+        // A page with a sticky box places its boxes again for every scroll: this has none.
+        let mut page = Kept::of(&page(false).replace("position: sticky; top: 0;", ""));
+        let before = page.engine.display_list();
+        page.edit("document.getElementById('scroller').scrollTop = 40;");
+        let after = page.engine.display_list();
+        assert_ne!(before.revision, after.revision);
+        assert!(Arc::ptr_eq(&before.items, &after.items));
+        assert!(Arc::ptr_eq(&before.chunks, &after.chunks));
+        assert!(Arc::ptr_eq(&before.rasters, &after.rasters));
+        assert!(Arc::ptr_eq(&before.vectors, &after.vectors));
+        assert_ne!(before.scrolls, after.scrolls);
     });
 }
 
@@ -498,11 +567,223 @@ fn an_inline_element_put_in_and_taken_out_of_a_block_is_what_a_layout_from_nothi
     });
 }
 
+/// The pointer on the border of a scroller whose scroller item is in a chunk of its own, with a
+/// layer after it: the wheel scrolls the scroller, as a walk of the whole list says.
+#[test]
+fn a_wheel_on_the_border_of_a_scroller_scrolls_it() {
+    on_page(|| {
+        let page = small(
+            r##"<div id="a" style="height: 100px; overflow: auto; border-top: 20px solid #888"><div style="height: 1000px"></div></div>
+<p>after</p>
+<div style="height: 2000px"></div>
+<div style="position: relative">layer</div>"##,
+        );
+        wheel_agrees(&page.engine).unwrap();
+        let list = page.engine.display_list();
+        let a = {
+            let dom = page.document.dom();
+            dom.query(dom.document, "#a").unwrap()
+        };
+        let hit = list.wheel(100., 10., [0., 60.], &|_| None);
+        assert_eq!(hit.map(|(node, _)| node), Some(a));
+    });
+}
+
+/// The first text node under the first element `selector` matches.
+fn text_in(page: &Kept, selector: &str) -> NodeId {
+    let dom = page.document.dom();
+    let node = dom.query(dom.document, selector).unwrap();
+    dom.subtree(node)
+        .into_iter()
+        .find(|n| dom.get(*n).is_some_and(|found| found.is_text()))
+        .unwrap()
+}
+
+/// What a script that scrolls does to the kept engine: brought up to date, the boxes not placed
+/// for it (nobody asked where one is).
+fn scrolled(page: &mut Kept, script: &str) -> LayoutEngine {
+    run(&mut page.runtime, script);
+    let update = page.document.update();
+    page.engine.update(&update.snapshot, &update.changes);
+    let mut fresh = engine();
+    fresh.update(&update.snapshot, &Changes::default());
+    fresh
+}
+
+/// A caret is where a layout from nothing puts it, after the boxes above it scrolled, and what
+/// asks for it does not place the page: it is the block's lines and how far the boxes above it
+/// are scrolled. A sticky box on the way is the exception, which asks the whole layout.
+#[test]
+fn a_caret_after_a_scroll_is_where_a_layout_from_nothing_puts_it() {
+    on_page(|| {
+        // A page with a sticky box places its boxes again for every scroll, so this has none.
+        let unstuck = page(false).replace("position: sticky; top: 0;", "");
+        let mut page = Kept::of(&unstuck);
+        let carets = [
+            (text_in(&page, "#scroller .row:nth-child(6) .leaf"), 2),
+            (text_in(&page, "#scroller .row:nth-child(2) .leaf"), 0),
+            (text_in(&page, "#plain div"), 3),
+            (text_in(&page, "#next"), 1),
+        ];
+        for (n, top) in [45., 70., 1000., 0., 29.5].into_iter().enumerate() {
+            let fresh = scrolled(
+                &mut page,
+                &format!(
+                    "document.getElementById('scroller').scrollTop = {top}; 
+                     document.getElementById('plain').scrollTop = {}; 
+                     document.getElementById('plain').scrollLeft = {}; 
+                     window.scrollTo(0, {});",
+                    top / 2.,
+                    top / 3.,
+                    if n % 2 == 0 { 0. } else { 30. }
+                ),
+            );
+            for &(node, at) in &carets {
+                let got = page.engine.range_rects((node, at), (node, at));
+                assert!(
+                    !page.engine.is_placed(),
+                    "the caret at step {n} placed the page"
+                );
+                assert_eq!(got.len(), 1, "step {n}");
+                assert_eq!(got, fresh.range_rects((node, at), (node, at)), "step {n}");
+            }
+        }
+        // A caret in a sticky box asks the whole layout, and is right too.
+        let mut page = Kept::new();
+        let head = text_in(&page, "#stuck div");
+        let fresh = scrolled(
+            &mut page,
+            "document.getElementById('stuck').scrollTop = 40;",
+        );
+        assert_eq!(
+            page.engine.range_rects((head, 2), (head, 2)),
+            fresh.range_rects((head, 2), (head, 2))
+        );
+    });
+}
+
+/// The text of an `inline-flex`, of an `inline-block` with a block in it (what Enter in a
+/// `contenteditable` makes) and of a slot's content is in a block of its own, not the paragraph's:
+/// a caret there is a box, where the text is.
+#[test]
+fn a_caret_in_an_atom_or_a_slot_is_a_box_inside_it() {
+    on_page(|| {
+        let mut page = small(
+            r##"<p>Tags: <span id="chip" style="display: inline-flex">chip text</span></p>
+<p>Note: <span id="blk" style="display: inline-block">line one<div>line two</div></span></p>
+<x-tag id="t">slotted</x-tag>"##,
+        );
+        run(
+            &mut page.runtime,
+            "document.getElementById('t').attachShadow({ mode: 'open' }).innerHTML = '<span style=\"display: inline-block\"><slot></slot></span>';",
+        );
+        let update = page.document.update();
+        page.engine.update(&update.snapshot, &update.changes);
+        for (selector, at) in [("#chip", 2), ("#blk", 2), ("#t", 3)] {
+            let text = text_in(&page, selector);
+            let got = page.engine.range_rects((text, at), (text, at));
+            assert_eq!(got.len(), 1, "{selector}: {got:?}");
+            let host = {
+                let dom = page.document.dom();
+                dom.query(dom.document, selector).unwrap()
+            };
+            if let Some(host) = page.engine.rect(host) {
+                let caret = got[0];
+                assert!(
+                    caret.x >= host.x - 1.
+                        && caret.x <= host.x + host.width + 1.
+                        && caret.y >= host.y - 1.
+                        && caret.y <= host.y + host.height + 1.,
+                    "{selector}: the caret {caret:?} is not in {host:?}"
+                );
+            }
+        }
+    });
+}
+
+/// Scroll containers inside each other, a `transform`, an absolute box and a fixed one: the caret
+/// is composed with every offset above it.
+#[test]
+fn a_caret_composes_with_nested_scrolls_translations_and_positions() {
+    on_page(|| {
+        let mut page = Kept::of(
+            r##"<style>body { margin: 0; font: 14px sans-serif }</style>
+<div id="outer" style="height: 100px; width: 200px; overflow: auto; position: relative">
+  <div style="height: 300px; width: 400px">
+    <div id="inner" style="height: 50px; width: 100px; overflow: auto; transform: translate(7px, 3px); margin: 20px 0 0 10px"><div style="height: 200px; width: 300px">inner text</div></div>
+    <div id="abs" style="position: absolute; top: 140px; left: 5px">abs text</div>
+    <p id="p" style="margin-top: 60px">p text</p>
+  </div>
+</div>
+<div style="position: fixed; top: 130px; left: 10px; transform: translate(2px, 2px)"><span id="fixed">fixed text</span></div>
+<div style="height: 900px"></div>"##,
+        );
+        let carets = [
+            (text_in(&page, "#inner div"), 4),
+            (text_in(&page, "#abs"), 2),
+            (text_in(&page, "#p"), 1),
+            (text_in(&page, "#fixed"), 3),
+        ];
+        for (n, (outer, inner, page_top)) in [
+            (30., 10., 0.),
+            (80., 60., 40.),
+            (500., 500., 500.),
+            (0., 0., 0.),
+            (17.5, 33., 11.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fresh = scrolled(
+                &mut page,
+                &format!(
+                    "document.getElementById('outer').scrollTop = {outer}; 
+                     document.getElementById('inner').scrollTop = {inner}; 
+                     document.getElementById('inner').scrollLeft = {inner}; 
+                     window.scrollTo(0, {page_top});"
+                ),
+            );
+            for &(node, at) in &carets {
+                let got = page.engine.range_rects((node, at), (node, at));
+                assert!(
+                    !page.engine.is_placed(),
+                    "the caret at step {n} placed the page"
+                );
+                assert_eq!(got.len(), 1, "step {n}");
+                assert_eq!(got, fresh.range_rects((node, at), (node, at)), "step {n}");
+            }
+        }
+    });
+}
+
 /// The page the review's cases are made on: no margin, a font that is the same everywhere.
 fn small(body: &str) -> Kept {
     Kept::of(&format!(
         "<style>body {{ margin: 0; font: 14px sans-serif }}</style>{body}"
     ))
+}
+
+/// Atoms that no edit touched are not sized again, and are what a layout from nothing gives: edits
+/// in the block beside them, then one inside an atom, then another beside them.
+#[test]
+fn an_edit_beside_atoms_leaves_them_as_a_layout_from_nothing_has_them() {
+    on_page(|| {
+        let mut page = small(
+            r##"<div style="width: 220px"><span id="t" class="leaf">text</span>
+<span style="display: inline-block">badge one two three four five six</span>
+<span style="display: inline-block; width: 50%"><span id="in" class="leaf">percent</span></span>
+<img style="width: 20px; height: 10px" alt="">
+<span style="display: inline-flex"><span>flex</span><span>box</span></span> tail</div>"##,
+        );
+        for script in [
+            "document.getElementById('t').textContent = 'a much longer text that wraps the line over';",
+            "document.getElementById('t').textContent = 'short';",
+            "document.getElementById('in').textContent = 'percent atom grows to wrap over lines';",
+            "document.getElementById('t').textContent = 'beside again';",
+        ] {
+            page.edit(script);
+        }
+    });
 }
 
 /// A wrapping inline-block, and an edit somewhere else: the atom is sized again to the room its
@@ -627,7 +908,13 @@ fn after_random_edits_the_kept_engine_is_the_fresh_one() {
                 let mut fresh = engine();
                 fresh.update(&update.snapshot, &Changes::default());
                 fresh.set_selection(selection);
-                if let Err(why) = same(&kept, &fresh) {
+                if let Err(why) = carets_agree(&document, &kept, &fresh) {
+                    panic!(
+                        "seed {seed}, floats {floats}, step {step}: {why}
+script: {script}"
+                    );
+                }
+                if let Err(why) = same(&kept, &fresh).and_then(|()| wheel_agrees(&kept)) {
                     panic!("seed {seed}, floats {floats}, step {step}: {why}\nscript: {script}");
                 }
             }

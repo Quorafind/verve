@@ -11,11 +11,12 @@ use crate::display_list::DisplayList;
 use crate::fonts::FontRegistry;
 use crate::geometry::Geometry;
 use crate::incremental::{Step, UpdateStats, classify, install, reread};
+use crate::inline::Fragment;
 use crate::inline::query::{self, Placement, View};
 use crate::layout::{Laid, settle};
 use crate::measure::TextMeasurer;
 use crate::paint::{self, Text};
-use crate::place::{self, Placed, padding_box, place};
+use crate::place::{self, Placed, Scrollers, padding_box, place};
 use crate::props::Position;
 use crate::shaping::CachedMeasurer;
 use crate::svg::{self, Drawing};
@@ -77,6 +78,8 @@ struct State {
     snapshot_offsets: HashMap<NodeId, [f32; 2]>,
     tree: BoxTree,
     laid: Laid,
+    /// The boxes that scroll, for this tree and layout.
+    scrollers: Scrollers,
     /// The offsets scroll containers were asked to be at.
     scroll: HashMap<NodeId, [f32; 2]>,
     /// The inline SVGs, by box.
@@ -97,7 +100,7 @@ struct Located {
 impl State {
     fn located(&self) -> &Located {
         self.located.get_or_init(|| {
-            let placed = place(&self.tree, &self.laid, &self.scroll);
+            let placed = place(&self.tree, &self.laid, &self.scrollers, &self.scroll);
             let blocks = placements(&self.tree, &self.laid, |index| placed.rect[index]);
             let spans = query::span_rects(&blocks);
             let rects = rects_of(&self.tree, &self.laid, &placed, &spans, &self.drawings);
@@ -224,10 +227,22 @@ impl LayoutEngine {
                         reread(snapshot, &state.tree, &self.measurer, &self.fonts, &holders);
                     if let Some(rereads) = rereads {
                         let _layout = trace::span("layout", "layout");
-                        let State { mut tree, list, .. } =
-                            self.state.take().expect("the state was just read");
+                        let State {
+                            mut tree,
+                            list,
+                            sticky,
+                            scrollers,
+                            ..
+                        } = self.state.take().expect("the state was just read");
                         self.stats.relayout_nodes = install(&mut tree, &self.measurer, rereads);
-                        return self.lay_out(snapshot, key, tree, Some(list));
+                        // The styles are the same, so are which boxes scroll and are sticky.
+                        return self.lay_out(
+                            snapshot,
+                            key,
+                            tree,
+                            Some(list),
+                            Some((sticky, scrollers)),
+                        );
                     }
                 }
                 Step::Full => {}
@@ -237,7 +252,7 @@ impl LayoutEngine {
         let tree = build(snapshot, &self.measurer, &self.fonts);
         self.stats.relayout_nodes = tree.boxes.len();
         let before = self.state.as_ref().map(|state| state.list.clone());
-        self.lay_out(snapshot, key, tree, before)
+        self.lay_out(snapshot, key, tree, before, None)
     }
 
     /// Lays out `tree`, which stands for `snapshot`, and replaces what the engine keeps with the
@@ -248,11 +263,25 @@ impl LayoutEngine {
         key: (u64, [u32; 2], u64),
         mut tree: BoxTree,
         before: Option<Arc<DisplayList>>,
+        same_styles: Option<(bool, Scrollers)>,
     ) -> bool {
+        let settled = trace::span("layout", "settle");
         let laid = settle(&mut tree);
+        drop(settled);
+        let (sticky, scrollers) = match same_styles {
+            Some((sticky, scrollers)) => (sticky, scrollers.laid_again(&tree, &laid)),
+            None => (
+                tree.boxes
+                    .iter()
+                    .any(|node| node.props.position == Position::Sticky),
+                Scrollers::of(&tree, &laid),
+            ),
+        };
         let scroll = snapshot.scroll_offsets.clone();
-        let placed = place(&tree, &laid, &scroll);
+        let placing = trace::span("layout", "place");
+        let placed = place(&tree, &laid, &scrollers, &scroll);
         let blocks = placements(&tree, &laid, |index| placed.rect[index]);
+        drop(placing);
         let ranks = OnceLock::new();
         let selection = self.selection_boxes(snapshot, &blocks, &ranks);
         let text = Text {
@@ -261,26 +290,32 @@ impl LayoutEngine {
             selection: &selection,
         };
         let drawings = svg::drawings(snapshot, &tree, &laid, &placed, &mut self.svg_cache);
-        let (built, rebuilt, reused) =
-            list_for(&tree, &laid, &placed, &text, &drawings, before.as_deref());
+        let (built, rebuilt, reused) = list_for(
+            &tree,
+            &laid,
+            &scrollers,
+            &placed,
+            &text,
+            &drawings,
+            before.as_deref(),
+        );
         self.stats.rebuilt_chunks = rebuilt;
         self.stats.reused_chunks = reused;
         let list = self.adopt(built);
+        let locating = trace::span("layout", "locate");
         let spans = query::span_rects(&blocks);
         let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
-        let sticky = tree
-            .boxes
-            .iter()
-            .any(|node| node.props.position == Position::Sticky);
+        let located = OnceLock::from(Located {
+            rects: rects_of(&tree, &laid, &placed, &spans, &drawings),
+            placed,
+            blocks,
+            spans,
+        });
+        drop(locating);
         self.state = Some(State {
             key,
             snapshot: snapshot.clone(),
-            located: OnceLock::from(Located {
-                rects: rects_of(&tree, &laid, &placed, &spans, &drawings),
-                placed,
-                blocks,
-                spans,
-            }),
+            located,
             offsets,
             frames,
             sticky,
@@ -290,6 +325,7 @@ impl LayoutEngine {
             snapshot_offsets: snapshot.scroll_offsets.clone(),
             tree,
             laid,
+            scrollers,
             scroll,
             list,
         });
@@ -302,7 +338,7 @@ impl LayoutEngine {
         let Some(state) = self.state.take() else {
             return false;
         };
-        let placed = place(&state.tree, &state.laid, &state.scroll);
+        let placed = place(&state.tree, &state.laid, &state.scrollers, &state.scroll);
         let blocks = placements(&state.tree, &state.laid, |index| placed.rect[index]);
         let selection = self.selection_boxes(&state.snapshot, &blocks, &state.ranks);
         let text = Text {
@@ -313,6 +349,7 @@ impl LayoutEngine {
         let (built, rebuilt, reused) = list_for(
             &state.tree,
             &state.laid,
+            &state.scrollers,
             &placed,
             &text,
             &state.drawings,
@@ -368,20 +405,23 @@ impl LayoutEngine {
         if state.sticky {
             return self.replace();
         }
-        let (offsets, frames) = place::scrolling(&state.tree, &state.laid, &state.scroll);
-        let moved = offsets
+        // Only the boxes that scroll can differ: the rest are at zero and are no frames.
+        let now = place::scrolling(&state.tree, &state.laid, &state.scrollers, &state.scroll);
+        let moved = |at: &place::Scrolled| at.offset != state.offsets[at.index];
+        if now
             .iter()
-            .zip(&state.offsets)
-            .enumerate()
-            .filter(|(_, (now, was))| now != was)
-            .map(|(index, _)| index);
-        if frames != state.frames || moved.clone().any(|index| !frames[index]) {
+            .any(|at| at.frame != state.frames[at.index] || (moved(at) && !at.frame))
+        {
             return self.replace();
         }
-        if moved.count() == 0 {
+        if !now.iter().any(moved) {
             return false;
         }
-        let scrolls = scroll_table(&state.tree, &frames, &offsets);
+        let scrolls = scroll_table(
+            &state.tree,
+            now.iter().map(|at| (at.index, at.offset, at.frame)),
+        );
+        // The list is the old one with another table: its items are shared, not copied.
         let mut list = (*state.list).clone();
         list.scrolls = scrolls;
         let list = self.adopt(list);
@@ -389,7 +429,9 @@ impl LayoutEngine {
         self.stats.reused_chunks = list.chunks().len();
         if let Some(state) = &mut self.state {
             state.list = list;
-            state.offsets = offsets;
+            for at in &now {
+                state.offsets[at.index] = at.offset;
+            }
             state.located = OnceLock::new();
         }
         true
@@ -542,7 +584,68 @@ impl LayoutEngine {
         ) else {
             return Vec::new();
         };
+        // A caret is in one block, and the block is placed from what is laid out and how far the
+        // boxes above it are scrolled: an editor's caret, asked for after every scroll, does not
+        // place the page.
+        if from == to
+            && let Some(block) = self.block_of(state, from.0)
+        {
+            let view = View {
+                snapshot,
+                measurer: &*self.measurer,
+                blocks: std::slice::from_ref(&block),
+                ranks: &state.ranks,
+            };
+            let rects = query::range_rects(&view, from, to);
+            if !rects.is_empty() {
+                return rects;
+            }
+        }
         query::range_rects(&self.view(state), from, to)
+    }
+
+    /// The lines of the block that holds the text node `text`, placed on the screen as
+    /// [`State::located`] would place them but without placing the other boxes. `None` when it
+    /// cannot be told so (the text is in no block, a sticky box is on the way); the caller asks
+    /// the whole layout.
+    fn block_of(&self, state: &State, text: NodeId) -> Option<Placement> {
+        let dom = &state.snapshot.dom;
+        // The first box above the text in the flat tree (a slot's content is laid out under the
+        // slot) is the one that holds it, if it holds any text at all and has a line of it.
+        let mut at = dom.flat_parent(text);
+        let index = loop {
+            let node = at?;
+            if let Some(&index) = state.tree.by_node.get(&node) {
+                break index;
+            }
+            at = dom.flat_parent(node);
+        };
+        let layout = state.tree.inline[index].as_ref()?;
+        let holds = layout.lines.iter().any(|line| {
+            line.fragments
+                .iter()
+                .any(|fragment| matches!(fragment, Fragment::Text(piece) if piece.node == text))
+        });
+        if !holds || state.tree.holders.binary_search(&index).is_err() {
+            return None;
+        }
+        let at = match state.located.get() {
+            Some(located) => {
+                let rect = located.placed.rect[index];
+                [rect.x, rect.y]
+            }
+            None => place::screen_of(&state.tree, &state.laid, &state.offsets, index)?,
+        };
+        let size = state.laid.size[index];
+        let rect = Rect::new(at[0], at[1], size[0], size[1]);
+        let [top, _, _, left] = state.laid.border[index];
+        let [pad_top, _, _, pad_left] = state.laid.padding[index];
+        Some(Placement {
+            holder: index,
+            origin: [rect.x + left + pad_left, rect.y + top + pad_top],
+            layout: state.tree.inline[index].clone()?,
+            bounds: rect,
+        })
     }
 
     fn view<'a>(&'a self, state: &'a State) -> View<'a> {
@@ -578,7 +681,7 @@ impl LayoutEngine {
     pub fn scroll_offsets(&self) -> HashMap<NodeId, [f32; 2]> {
         self.state
             .as_ref()
-            .map(|state| place::offsets(&state.tree, &state.offsets))
+            .map(|state| place::offsets(&state.tree, &state.scrollers, &state.offsets))
             .unwrap_or_default()
     }
 
@@ -673,7 +776,7 @@ impl LayoutEngine {
         let Some(before) = self
             .state
             .as_ref()
-            .map(|state| place::offsets(&state.tree, &state.offsets))
+            .map(|state| place::offsets(&state.tree, &state.scrollers, &state.offsets))
         else {
             return Vec::new();
         };
@@ -814,6 +917,7 @@ impl LayoutEngine {
 fn list_for(
     tree: &BoxTree,
     laid: &Laid,
+    scrollers: &Scrollers,
     placed: &Placed,
     text: &Text,
     drawings: &HashMap<usize, Drawing>,
@@ -832,29 +936,34 @@ fn list_for(
         .map(|html| tree.boxes[html].node);
     let first = tree.html.map_or(0, |html| tree.boxes[html].node);
     let (chunks, rebuilt, reused) = chunks::assemble(&items, &marks, first, before);
+    let scrolls = scroll_table(
+        tree,
+        scrollers
+            .boxes
+            .iter()
+            .map(|&index| (index, placed.offset[index], placed.frame[index])),
+    );
     let list = DisplayList {
         revision: 0,
-        items,
-        rasters,
-        vectors,
+        items: items.into(),
+        rasters: rasters.into(),
+        vectors: vectors.into(),
         root,
-        chunks,
-        scrolls: scroll_table(tree, &placed.frame, &placed.offset),
+        chunks: chunks.into(),
+        scrolls,
     };
     (list, rebuilt, reused)
 }
 
-/// How far each frame is scrolled, by node.
+/// How far each frame is scrolled, by node, from each scroll container's box, offset and whether
+/// it is a frame.
 fn scroll_table(
     tree: &BoxTree,
-    frames: &[bool],
-    offsets: &[[f32; 2]],
+    containers: impl Iterator<Item = (usize, [f32; 2], bool)>,
 ) -> HashMap<NodeId, [f32; 2]> {
-    tree.boxes
-        .iter()
-        .zip(frames.iter().zip(offsets))
-        .filter(|(_, (frame, _))| **frame)
-        .map(|(node, (_, offset))| (node.node, *offset))
+    containers
+        .filter(|(_, _, frame)| *frame)
+        .map(|(index, offset, _)| (tree.boxes[index].node, offset))
         .collect()
 }
 

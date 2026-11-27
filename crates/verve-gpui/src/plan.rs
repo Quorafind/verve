@@ -658,9 +658,9 @@ mod tests {
     fn list(items: Vec<PaintItem>) -> DisplayList {
         DisplayList {
             revision: 1,
-            items,
-            rasters: Vec::new(),
-            vectors: Vec::new(),
+            items: items.into(),
+            rasters: Default::default(),
+            vectors: Default::default(),
             root: None,
             ..DisplayList::default()
         }

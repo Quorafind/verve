@@ -175,6 +175,8 @@ fn list_2000_scroll() {
             });
             state.list = Some(page.engine.display_list());
             let published = millis(began.elapsed());
+            // A scroll that did nothing is not a fast one: the list is at the offset asked for.
+            assert_eq!(page.engine.scroll_offset(page.list), [0., offset]);
             assert!(plan.is_some());
             shell.push(drawn);
             renderer.push(published);
@@ -183,6 +185,53 @@ fn list_2000_scroll() {
         report("list_2000_scroll shell plan", shell);
         report("list_2000_scroll renderer scroll", renderer);
         report("list_2000_scroll both", both);
+        // And the list the scrolls made is the one a layout from nothing makes at that offset.
+        page.runtime
+            .eval(&format!(
+                "document.getElementById('list').scrollTop = {offset};"
+            ))
+            .expect("the page scrolls");
+        let update = page.document.update();
+        let mut fresh = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+        fresh.update(&update.snapshot, &Changes::default());
+        assert_eq!(fresh.scroll_offset(page.list), [0., offset]);
+        let (kept, whole) = (page.engine.display_list(), fresh.display_list());
+        assert_eq!(kept.items, whole.items);
+        assert_eq!(kept.scrolls, whole.scrolls);
+    });
+}
+
+/// A text edit on a page whose lines hold atomic inlines (an inline-block badge and an image
+/// each): what the atoms cost an edit that does not touch them.
+#[test]
+#[ignore = "timing: run in release"]
+fn text_edit_latency_with_atoms() {
+    on_thread(|| {
+        let (mut page, _) = Page::build();
+        page.runtime
+            .eval(
+                "const lines = document.createElement('div'); lines.id = 'lines';                  lines.innerHTML = Array.from({ length: 500 }, (_, i) => `<p class=\"line\"><span class=\"t\">Line ${i}</span>                  <span style=\"display: inline-block; padding: 0 4px; border: 1px solid #888\">badge ${i}</span>                  <img style=\"width: 12px; height: 12px\" alt=\"\"> and <span style=\"display: inline-flex\">flex ${i}</span> more</p>`).join('');                  document.body.append(lines);",
+            )
+            .expect("the lines are added");
+        let update = page.document.update();
+        page.engine.update(&update.snapshot, &update.changes);
+        let mut times = Vec::new();
+        for n in 0..100 {
+            let began = Instant::now();
+            page.runtime
+                .eval(&format!(
+                    "document.querySelectorAll('.line .t')[{}].textContent = 'Edited {n}';",
+                    (n * 17) % 500
+                ))
+                .expect("the edit runs");
+            let update = page.document.update();
+            let stats = page
+                .engine
+                .update_with_stats(&update.snapshot, &update.changes);
+            times.push(millis(began.elapsed()));
+            assert!(stats.relayout_nodes > 0 || !stats.changed);
+        }
+        report("text_edit_latency_with_atoms renderer", times);
     });
 }
 
