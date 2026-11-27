@@ -94,18 +94,33 @@ pub(crate) fn turned(
         return;
     }
     let target = input::hit(&mut state, x, y).map(|(node, _)| node);
+    // A mouse wheel eases in, as Chromium's does (not on macOS, and not when the system turns
+    // animations off); a touchpad's pixels move the page at once.
+    let lines = matches!(event.delta, gpui::ScrollDelta::Lines(_));
+    let smooth = (lines && verve_electron::scrolls_smoothly()).then(std::time::Instant::now);
+    let mut moved = None;
     if !event.modifiers.control
         && let Some(list) = state.list.clone()
     {
-        let scrolls = list.wheel(x, y, delta, &|node| state.predicted.get(&node).copied());
-        if let Some((node, to)) = scrolls {
-            state.predict(node, to);
+        // A container that glides is asked from where it is going: a notch adds to it.
+        let held = |node| {
+            let target = state.glides.target(node);
+            target.or_else(|| state.predicted.get(&node).copied())
+        };
+        if let Some((node, to)) = list.wheel(x, y, delta, &held) {
+            if let Some(stamp) = smooth {
+                state.glide(node, to, stamp);
+            } else {
+                state.glides.end(node);
+                state.predict(node, to);
+            }
+            moved = Some(node);
             window.refresh();
         }
     }
     if let Some(tell) = &state.tell {
-        tell(wheel_input(event, origin, target, None));
-        if !state.predicted.is_empty() {
+        tell(wheel_input(event, origin, target, smooth));
+        if !state.predicted.is_empty() || moved.is_some() {
             state.predicted_job = state.last_job.get();
         }
     }
