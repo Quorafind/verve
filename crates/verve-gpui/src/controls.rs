@@ -227,7 +227,8 @@ fn radio(at: Rect, checked: bool, look: &ControlLook, out: &mut Vec<Shape>) {
     }
 }
 
-/// The rows of a list box that are chosen, shaded over their text (1px of border above).
+/// The rows of a list box that are chosen, shaded over their text. `at` is the content box, in
+/// the box's scroll frame, so the shade moves with the text and is cut with it.
 fn list_rows(
     at: Rect,
     (options, row): (&[SelectOption], f32),
@@ -236,14 +237,8 @@ fn list_rows(
 ) {
     let shade: Rgba = [0., 0.46, 1., if look.disabled { 0.12 } else { 0.28 }];
     for (index, _) in options.iter().enumerate().filter(|(_, o)| o.selected) {
-        let top = at.y + 1. + index as f32 * row;
-        if top + row <= at.y + at.height {
-            out.push(fill(
-                Rect::new(at.x + 1., top, (at.width - 2.).max(0.), row),
-                0.,
-                shade,
-            ));
-        }
+        let top = at.y + index as f32 * row;
+        out.push(fill(Rect::new(at.x, top, at.width, row), 0., shade));
     }
 }
 

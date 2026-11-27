@@ -171,6 +171,7 @@ impl Document {
         if let Some(range) = owed {
             self.fire(runtime, range, "Event", "change", &[]);
         }
+        self.list_changed(runtime);
     }
 
     /// Whether `node` is a range input that can be changed.

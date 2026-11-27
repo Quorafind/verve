@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use verve::Runtime;
-use verve_dom::{Document, FontData, Layout, NodeId, Request, ScrollRequest};
+use verve_dom::{Document, FontData, Layout, ListRows, NodeId, Request, ScrollRequest};
 use verve_layout::{DisplayList, LayoutEngine, TextMeasurer};
 
 /// The layout of one page.
@@ -58,6 +58,11 @@ impl PageLayout {
         let fields = Rc::clone(&engine);
         document.set_field_position_provider(Some(Box::new(move |field, x, y| {
             fields.borrow().field_offset_at(field, x, y)
+        })));
+        let lists = Rc::clone(&engine);
+        document.set_list_row_provider(Some(Box::new(move |select| {
+            let (top, pitch, height) = lists.borrow().list_rows(select)?;
+            Some(ListRows { top, pitch, height })
         })));
         // The bytes of a font the page declared go to the measurer; the layout then takes the face
         // by its family, and the document is laid out again.

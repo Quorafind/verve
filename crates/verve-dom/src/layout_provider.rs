@@ -61,6 +61,22 @@ pub type FieldPositionProvider = Box<dyn Fn(NodeId, f32, f32) -> Option<(usize, 
 
 pub(crate) type FieldHook = Rc<dyn Fn(NodeId, f32, f32) -> Option<(usize, usize)>>;
 
+/// Where the rows of a list box are, in viewport coordinates and as the layout laid them: the
+/// top of its first row while it is not scrolled, the distance between two rows, and the height
+/// of the room the rows show in (the content box, which a border and a padding make smaller than
+/// the box).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ListRows {
+    pub top: f32,
+    pub pitch: f32,
+    pub height: f32,
+}
+
+/// The rows of a list box, if the node is one that has a box.
+pub type ListRowProvider = Box<dyn Fn(NodeId) -> Option<ListRows>>;
+
+pub(crate) type ListHook = Rc<dyn Fn(NodeId) -> Option<ListRows>>;
+
 impl Document {
     /// Makes `provider` the one that works the geometry out whenever a script reads it
     /// (`getBoundingClientRect`, `offset*`, `client*`, `scroll*`, `elementFromPoint`) or a
@@ -109,6 +125,19 @@ impl Document {
     pub fn set_field_position_provider(&self, provider: Option<FieldPositionProvider>) {
         self.state.borrow_mut().field_hook =
             provider.map(|provider| Rc::from(provider) as FieldHook);
+    }
+
+    /// Makes `provider` the one [`Document::list_rows`] asks. `None` takes it away.
+    pub fn set_list_row_provider(&self, provider: Option<ListRowProvider>) {
+        self.state.borrow_mut().list_hook = provider.map(|provider| Rc::from(provider) as ListHook);
+    }
+
+    /// Where the rows of the list box `select` are, after the layout is brought up to date.
+    /// `None` without a list row provider, and for a node that is not a list box with a box.
+    pub fn list_rows(&self, select: NodeId) -> Option<ListRows> {
+        refresh(&self.state);
+        let hook = self.state.borrow().list_hook.clone()?;
+        hook(select)
     }
 
     /// The bytes of the value of the text field `field` that the point `(x, y)` of the viewport
