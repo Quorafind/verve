@@ -35,9 +35,12 @@ pub struct UpdateStats {
     /// How many runs of text were found in the cache of shaped runs instead.
     pub cache_hits: usize,
     /// Whether the update may have moved a box, or changed a size, an extent or a line: whoever
-    /// keeps the boxes' rects has to read them again. A repaint, a skip and a scroll that moved
-    /// nothing leave it false.
+    /// keeps the boxes' rects has to read them again. A repaint, a skip, a scroll that moved
+    /// nothing and a text edit that [`UpdateStats::edited`] says were told leave it false.
     pub moved: bool,
+    /// Whether the blocks that were read again were laid out in place: `moved` is false, and what
+    /// changed in the tables of geometry is in [`crate::LayoutEngine::take_edits`].
+    pub edited: bool,
 }
 
 /// What a change asks of the engine.
