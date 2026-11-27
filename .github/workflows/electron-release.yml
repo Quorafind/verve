@@ -4,21 +4,28 @@ name: Electron release
 # lays each out as an Electron 39.2.0 `dist/`, zips it under the official asset name
 # (`electron-v39.2.0-verve.N-<platform>-<arch>.zip`) and writes `SHASUMS256.txt`. The last job
 # assembles the npm packages and runs `npm publish --dry-run`: nothing here publishes. A real
-# publish is a manual step by the owner, with the tarballs this job uploads.
+# publish is a manual step by the owner, with the tarballs this job uploads. The workflow runs
+# only when someone starts it (`workflow_dispatch`), reads the repository and holds no secret.
 
 on:
   workflow_dispatch:
     inputs:
       build:
-        description: "N of the version 39.2.0-verve.N"
+        description: "N of the version 39.2.0-verve.N (a positive whole number)"
         required: true
         default: "1"
+
+# Nothing in here writes to the repository or to GitHub: the artifacts go through upload-artifact.
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   # The hard cap on electron.exe (docs/electron/README.md, 40 MiB), in bytes.
   MAX_BYTES: "41943040"
   API_VERSION: "39.2.0"
+  # The input reaches a shell only through this variable, which the first step of each job checks.
+  BUILD: ${{ inputs.build }}
 
 jobs:
   build:
@@ -32,15 +39,22 @@ jobs:
           # Cross-built on the x64 runner: built and zipped, not run.
           - { platform: win32, arch: arm64, runner: windows-latest, target: aarch64-pc-windows-msvc, exe: electron.exe, smoke: false }
           - { platform: darwin, arch: arm64, runner: macos-14, target: aarch64-apple-darwin, exe: electron, smoke: true }
-          - { platform: darwin, arch: x64, runner: macos-13, target: x86_64-apple-darwin, exe: electron, smoke: true }
+          # macos-13, the last Intel image, is retired. The x64 build is made on the arm64 runner
+          # and run under Rosetta, as .github/workflows/macos-jit.yml does for the JIT probe.
+          - { platform: darwin, arch: x64, runner: macos-14, target: x86_64-apple-darwin, exe: electron, smoke: true }
           # glibc baseline is the runner's (ubuntu-22.04 = 2.35).
           - { platform: linux, arch: x64, runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, exe: electron, smoke: true }
           - { platform: linux, arch: arm64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, exe: electron, smoke: true }
     env:
       VERSION: 39.2.0-verve.${{ inputs.build }}
       ASSET: electron-v39.2.0-verve.${{ inputs.build }}-${{ matrix.platform }}-${{ matrix.arch }}.zip
-      VERVE_BUILD_COMMIT: ${{ github.sha }}
     steps:
+      - name: Check the build number
+        shell: bash
+        run: |
+          case "$BUILD" in
+            ''|0*|*[!0-9]*) echo "::error::build must be a positive whole number"; exit 1 ;;
+          esac
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95
         with:
@@ -54,6 +68,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev pkg-config
+      - name: Install Rosetta (macOS x64 on the arm64 runner)
+        if: matrix.platform == 'darwin' && matrix.arch == 'x64'
+        run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
       - name: Build
         shell: bash
         run: cargo build --locked --release -p verve-gpui --bin electron --features jit --target ${{ matrix.target }}
@@ -63,17 +80,41 @@ jobs:
           size=$(wc -c < "target/${{ matrix.target }}/release/${{ matrix.exe }}")
           echo "electron: $size bytes (cap $MAX_BYTES)" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$size" -le "$MAX_BYTES" ]
-      # The hardened runtime needs allow-jit for the JIT (ci/macos/allow-jit.entitlements); ad-hoc
-      # signing is what the official zip's unsigned-by-us layout gets here (docs P40, section 10).
-      - name: Sign ad hoc (macOS)
+      # The one check that the fuse wire survives LTO in a release binary of this target, and, on
+      # Windows, that the version information, the manifest and the sections are there
+      # (crates/verve-gpui/tests/release_exe.rs). The PE checks only read the file, so they run on
+      # the cross-built arm64 one as well.
+      - name: Release executable checks (fuse wire, resources)
+        shell: bash
+        env:
+          VERVE_RELEASE_EXE: target/${{ matrix.target }}/release/${{ matrix.exe }}
+        run: cargo test --locked -p verve-gpui --test release_exe -- --ignored
+      # The JIT's memory rules under the signatures an embedder can ship (ci/macos/jit-probe.sh):
+      # unsigned, hardened with allow-jit, hardened without it.
+      - name: JIT probe (macOS)
         if: matrix.platform == 'darwin'
-        run: codesign --force --options runtime --entitlements ci/macos/allow-jit.entitlements --sign - target/${{ matrix.target }}/release/electron
+        run: |
+          cargo build --locked --release --features jit --example jit_probe --target ${{ matrix.target }}
+          sh ci/macos/jit-probe.sh target/${{ matrix.target }}/release/examples/jit_probe
       - name: Assemble dist/
         shell: bash
         run: |
           node crates/verve-electron-npm/scripts/assemble-dist.mjs --platform ${{ matrix.platform }}-${{ matrix.arch }} \
             --binary "target/${{ matrix.target }}/release/${{ matrix.exe }}" --out dist \
             --icon crates/verve-gpui/resources/windows/electron.ico
+      # The bundle is signed once it is whole: Info.plist and the helper stubs are added by
+      # assemble-dist, so signing the bare binary before it would leave Electron.app unsigned. The
+      # hardened runtime needs allow-jit for the JIT (ci/macos/allow-jit.entitlements); ad-hoc
+      # signing is what this layout gets here (docs P40, section 10). Helpers first, as codesign
+      # wants nested code signed before the bundle that holds it.
+      - name: Sign the bundle ad hoc (macOS)
+        if: matrix.platform == 'darwin'
+        run: |
+          for helper in dist/Electron.app/Contents/Frameworks/*.app; do
+            codesign --force --options runtime --sign - "$helper"
+          done
+          codesign --force --options runtime --entitlements ci/macos/allow-jit.entitlements --sign - dist/Electron.app
+          codesign --verify --strict --verbose=2 dist/Electron.app
       - name: Smoke (hello fixture)
         if: matrix.smoke
         shell: bash
@@ -101,6 +142,11 @@ jobs:
     env:
       VERSION: 39.2.0-verve.${{ inputs.build }}
     steps:
+      - name: Check the build number
+        run: |
+          case "$BUILD" in
+            ''|0*|*[!0-9]*) echo "::error::build must be a positive whole number"; exit 1 ;;
+          esac
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -123,7 +169,8 @@ jobs:
             mkdir -p "dists/$name" && unzip -q "$zip" -d "dists/$name"
             args+=(--dist "$name=dists/$name")
           done
-          node crates/verve-electron-npm/scripts/assemble-npm.mjs --out npm --build ${{ inputs.build }} "${args[@]}"
+          node crates/verve-electron-npm/scripts/assemble-npm.mjs --out npm --build "$BUILD" "${args[@]}"
+      # A dry run: the registry is never written. Publishing is the owner's, by hand, with these tarballs.
       - name: Pack and dry-run publish
         run: |
           mkdir -p tarballs
