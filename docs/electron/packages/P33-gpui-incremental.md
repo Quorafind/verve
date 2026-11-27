@@ -161,6 +161,11 @@
 - `LayoutEngine::set_selection` 在新旧选区都为空（`None` 或两端相同的插入点）时只记下选区，不 `replace()`：空选区在列表里没有项（`selection_rects` 对它返回空），打字每按一个键插入点都动，以前每次都整页放置、整页重画。
 - 测试：`incremental` 的种子化测试把页面的形状各放一份到 `<body>` 的直接子节点（它们各自是块的 `top`），断言「有些步骤走了就地路径」（`edited` 或 `!moved` 且 `relayout_nodes > 0`），并在每一步把「按 `Edits` 补过的表」与从头布局的表逐项比较；`verve-electron` 的 `page_layout` 测试经真提供者读 `getBoundingClientRect`、`getClientRects`、`scrollWidth` 与新建页面比较。基准 `text_edit_latency`、`text_edit_latency_with_atoms` 断言走了就地路径（`edited`），目标 p95 < 16 ms。
 
+**鼠标滚轮的缓动（Chromium 的平滑滚轮）。** 真实窗口（Electron 39.8.10，Windows，10 格各 100 px、间隔 120 ms，每 ~60 ms 读一次 `scrollTop`）：27、70、122、165……1.38 s 到 1000，Verve 以前每格立刻跳 100。曲线是**按这组测量拟合的**，不是照抄 Chromium 的源码（源码里只有名字）：一段持续 `sqrt(距离) / 60` 秒（100 px 是 167 ms，一串格子的最后 200 px 是 235 ms），位置按三次 Hermite 缓动，起点速度是容器当时的速度（静止则为 0，终点速度为 0；起点斜率限在 [0, 3] 个距离/段内，所以不会冲过目标）；一格落在一段上，就从容器现在的位置、以现在的速度，向「旧目标加这一格」开始新的一段。`verve_layout::Smooth` 是这条曲线（纯函数，`at`、`retarget`），`verve_layout::Glides` 是容器的表（渲染器与 shell **共用这一个类型**，`aim`/`step`/`settle`/`landed`）。`ten_notches_follow_what_electron_measured` 冻结测量：输入比采样起点晚 50 ms，在 100、160、220、280 ms 上模型与测得的 27、70、122、165 差 ≤ 7 px（最大 6.3），结尾恰为 1000；模型比 Electron 早约 50 ms 到终点，真实窗口里加上帧与输入的延迟约在 1.40 s。
+- **渲染器**：`ToRendererInput::Wheel.smooth` 是 `Option<Instant>`：鼠标滚轮的整格（GPUI 的 `ScrollDelta::Lines`）带 shell 看到这一格的时刻（shell 与渲染器同一进程，一个时钟，两边的曲线是同一个时间的函数，不会漂开又弹回）；触摸板的像素、`sendInputEvent`、macOS（Chromium 在那里不缓动鼠标滚轮）与系统关掉动画时（`verve_electron::scrolls_smoothly()`，读 `os::animations_enabled()`，也就是 `getAnimationSettings().scrollAnimationsEnabledBySystem`）为 `None`，照旧立刻滚。`PageLayout::wheel_smoothly` 用 `DisplayList::wheel` 找到容器与目标（正在滚动的容器以它的目标为底，所以一格叠加），在 `Glides` 里从那个时刻起记一段曲线，**不**立即走一步：页面在下一个 `Frame` 里听到 `scroll`（Chromium 的 `scroll` 也在帧的滚动步骤里）。每个 `Frame` 输入在页面的 `requestAnimationFrame` 回调**之前**调 `PageLayout::glide`：先 `settle`，容器的偏移不是上一步留下的值，就是别的东西滚过它（脚本的 `scrollTop`/`scrollTo`、`scrollIntoView`、焦点的显现、触摸板、CodeMirror 6 的滚动锚定、布局的夹紧），这一段滑动**结束**，别人设的偏移保留（Chromium 里程序化滚动也取消用户的滚动动画）；再 `step`，把每个容器移到曲线上此刻的位置（`ScrollRequest::To`，每个动画帧一个 `scroll` 事件，`scrollTop` 读的是动画中的值；`landed` 记下被夹紧的偏移，在页面听到这个 `scroll` 之前），到了就结束。一格的段起点不早于这条滑动上一次走的时刻，所以向一个方向转的滚轮，`scrollTop` 不会后退（一个隐藏头部的页面不会闪）。`RendererView.gliding` 列出还在缓动的容器；`wants_frame` 在有时为真。
+- **shell**：预测与渲染器是同一条曲线，从同一个时刻开始（`DomState.glides` 是同一个 `Glides`），每一帧的 `prepaint` 把预测移到曲线上的位置并要下一帧，不等渲染器的列表（渲染器落后一两帧，用它的偏移会来回抖）；新的一格由 `list.wheel` 以目标为底。不再用偏移猜页面有没有阻止滚轮：页面跑完 shell 发过的每个滚轮（`applied >= predicted_job`）之后，`RendererView.gliding` 里没有的容器，shell 停止预测（页面 `preventDefault` 了，或别的东西滚了它），所以不会滑完再弹回；换了 isolate（`applied` 变小）则清空。
+- 没做：`prefers-reduced-motion` 的媒体查询值（Verve 的媒体环境有它，但没有东西设它；滚轮自己读系统的动画开关，见上）；键盘与 `scrollBy({behavior: 'smooth'})` 的动画；**栓锁**（Chromium 把一次滚轮手势栓在手势开始时选的容器上，约 500 ms 内不换，也不在手势中途向外传）：这里每一格仍各自选容器，且选容器时内容是按滑动的**目标**位置放置的（比看到的超前 30–130 px），所以指针下方有一个嵌套面板时，下一格可能落在它将在而不是现在在的位置上的面板上。修法是 `DisplayList::wheel` 的两个闭包（放置用看到的偏移，目标只作选中容器的基数）加一个 ~500 ms 的栓锁，没放进这一轮。页面的 `scroll` 处理器若读矩形，缓动期间是每帧一次整页放置（以前每格一次）：`scroll_bench` 的 `glide_on_list_2000_with_a_scroll_handler_that_reads_a_rect` 量它。
+
 ## 步骤
 
 1. 先做 trace 和基准（没有测量不做优化），记录 P30/P31 全量版本的基线数据写进本文"状态"。
@@ -180,7 +185,7 @@
 
 ## 不做
 
-GPU 合成层/离屏纹理缓存（GPUI 不提供）、多线程布局、平滑滚动动画（v1 滚轮即时滚动；`scroll-behavior: smooth` 由渲染器在多帧内插值 `apply_scroll` 实现，可选）。
+GPU 合成层/离屏纹理缓存（GPUI 不提供）、多线程布局、`scroll-behavior: smooth` 与脚本的 smooth 滚动（仍即时；鼠标滚轮的缓动见「契约补充（第四阶段，后半）」）。
 
 ## 状态
 
