@@ -201,7 +201,7 @@ pub enum ControlKind {
   键滚动靠文档自己做（同脚本设 `scrollTop`），不经 `Reveal`；列表框的 `PaintItem::Control` 画在框自己的滚动框里，`bounds` 是**内容框**（不是边框盒），选中行的底色从它的顶按行距往下排，所以随滚动移动，边框和内边距都算；
   其 `SelectOption.selected` 标出每个被选中的选项（多选可以有几个，没有选择时一个都没有，下拉框则总是显示第一项）；
   这是 DOM 自己的状态：没有 `selected` 属性又没被选过的列表框 `value` 是 `''`、`selectedIndex` 是 -1（观察：Electron 39.8.10，`p32f/lb2`），只有下拉框回落到第一项。
-  `SelectOption` 不含 `hidden` 的选项；`<optgroup disabled>` 里的选项算 `disabled`。`PaintItem::Control` 另带 `look: ControlLook { accent, color, disabled }`（`accent-color`、文字色、是否禁用；矩形都在盒子的框架里）。
+  `SelectOption` 不含 `hidden` 的选项；`<optgroup disabled>` 里的选项算 `disabled`。`PaintItem::Control` 另带 `look: ControlLook { accent, color, caret, disabled }`（`accent-color`、文字色、光标色即 `caret-color`（没设则是文字色）、是否禁用；矩形都在盒子的框架里；组字的下划线用文字色，光标用 `caret`）。
   `<button>` 和 `<input type=button|submit|reset>` 不是 `Control`：它们是带 UA 边框和背景的普通盒子，内容是普通行内文字（`value` 当作生成文字）。
   `disabled`、`:hover`、`:active` 由壳按 `Hitbox` 和 `Control` 的节点画；`disabled` 在 `look` 里，不进 `ControlKind`（壳画勾、滑块时要降低对比；文字和边框的颜色取自 UA 样式表的 `:disabled`）。
   `appearance: none` 的控件只出普通的 `Box` 和 `Glyphs`，不出勾、三角、滑块的 `Control`；**文本字段照样出 `TextField`**，所以文字、光标、组字下划线和选区都在。
