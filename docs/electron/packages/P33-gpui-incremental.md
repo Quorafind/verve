@@ -109,6 +109,22 @@
 - `:focus-within` 照旧由焦点切换处理。
 - 守卫：`tests/restyle_oracle.rs` 在种子化的随机编辑与列出的编辑（上面每一条）之后，把每个节点缓存的样式与「从头级联一遍」比较（`Document::restyle_disagreements`），用两份样式表：一份有组合器、`:has()`、`:nth-child(of)`、`:empty`、`:active`、属性选择器、`:not(.a .b)`、`::before` 的 `attr()`；一份没有组合器。
 
+### 契约补充（第二阶段）
+
+**文字与结构改动不再一律 `Full`：重读持有行内内容的块**（`incremental.rs` 的 `Step::Holders`，`LayoutEngine::update`）。引擎保留 `BoxTree` 与 taffy 树，只把「行内内容变了的块」的 `Ifc` 换掉，对它的祖先链 `mark_dirty`，再照 `Full` 的同一条路径走（`settle`、`place`、绘制器、分块），所以结果与从头布局是同一份，差别只在没有重建盒树、没有重读全部样式、没有重新塑形没变的文字。条件**全部**成立才走这一步，任何一条不成立都是 `Full`：
+- 变了的节点只是：文字节点（数据变了、新来的、摘下的）；只有子节点列表变了的元素（属性、`draft`、`checked`、`selected` 都没变，也不是 shadow 宿主或 `<slot>`：扁平树的子节点就是 DOM 的子节点）；以及被重新计算样式、自己没有盒的元素（`color`、`font-*`、`text-decoration`、`display: inline` 的 `span` 的任何属性）。这些节点沿 DOM 的父链向上找到的第一个有盒的节点，就是要重读的块；
+- 该块是「持有者」：自己的盒（不是匿名盒、不是原子行内盒），taffy 叶子上有 `Ifc`，没有子盒（没有原子行内盒、没有块子盒、没有脱离文档流的盒），不是表单控件（`draws_itself`），自己与祖先里没有 `select`/`option`/`optgroup`/`datalist`（`<select>` 的大小读选项的文字），祖先里也没有原子行内盒（行内块里的块：原子的大小是上一次量出来的，重读不会再量它，包着它的那一行就留着旧的高度；`holder_of` 沿 `parent` 链查）；
+- 重读该块的 `BoxProps`（`read_props`）与旧的 `same_but_looks`：除外观外一个字段也不能变，否则（宽度、字号换算出的长度、`display`……）是 `Full`；
+- 重读它的行内内容（与 `build_content` 同一段代码）仍然全是行内步骤（文字、行内元素、`<br>`、生成的文字），仍然有可画的内容；出现块、原子行内盒、脱离文档流的盒就是 `Full`；
+- 整棵树里没有浮动（`BoxTree::floats`）：taffy 的缓存只按节点的输入记，不记它所在的浮动上下文，命中时跳过它里面浮动的摆放，所以没脏的块丢掉浮动、或留着旧的避让位置，有浮动一律 `Full`；
+- 没有别的改动：同一次更新里有 `Paint`/`Composite` 级的改写、画布代变了、`images`/`base_url`/`focused`/伪元素变了，都是 `Full`（第一阶段的规则不变）。
+
+`settle` 为百分比 `padding`、图片比例、幽灵定位改过的 taffy 样式，在重算之前先还原成 `props.style`（样式不同才还原，还原会让祖先链变脏），这样热启动的 taffy 与新建的 taffy 对同一份输入给同一个结果（上面的两条排除——原子行内盒的祖先、浮动——是这句话成立的前提；没有浮动时，taffy 的缓存只会命中输入完全相同的节点）。冷路径自己的后续几遍（原子行内盒的第 2 轮起、`settle` 的重算）也一样：有浮动时每遍都先把所有节点标脏，`layout_alone` 先把原子盒以下的节点标脏；原子盒只有在这一回没有跑过 `layout_alone` 时才沿用「同宽就不再量」的捷径（否则 `settle` 的第二遍会把原子盒留在最大内容宽度的布局上）。`UpdateStats.relayout_nodes` 是重读的块数加上它们的祖先链上的盒数。显示列表仍整张重画（`place` 与绘制器照旧整走一遍），靠块的 `revision` 沿用让下游只看到变了的块：**绘制器的增量留给以后**，目标「布局 < 2 ms」指的是 `LayoutEngine` 里 `build` 与塑形的那一段，不含 `place` 与绘制。
+
+**塑形缓存**（`verve-layout/src/shaping.rs`）。`CachedMeasurer` 包着引擎拿到的 `TextMeasurer`：`(文本, FontKey, 字号)` → `Arc<ShapedRun>`，LRU 上限 8 MB（按文本字节与字形个数估算），超出时淘汰最久没用的一批。`letter-spacing` 与 `word-spacing` 不进键：塑形不读它们，加在 `stops_of` 里。`UpdateStats.shaped_runs` 是这次更新里没命中缓存、真正塑形的次数，`cache_hits` 是命中的次数。断行结果按 (块, 可用宽度) 缓存早已在 `Ifc.laid`（一个块的 `Ifc` 在它的内容没变时跨更新保留）。
+
+**滚动偏移移出显示列表项**（P30 契约的变更）。`PaintItem::Scroller` 不再带 `offset`；`DisplayList` 新增 `scrolls: HashMap<NodeId, [f32; 2]>`，是每个「框」（`PushScroll` 的容器）的当前偏移，没有的按 `[0, 0]`。`PushScroll { node }` 的回放、`placed`、`resolved_scrollers`、`wheel`、命中测试都从这张表读，`offset_of`（shell 的预测）照旧优先。**一次纯滚动**（只有框的偏移变了，没有粘性定位的盒，没有选区，变了的容器都是框）引擎不重走 `place` 与绘制器：新列表与旧列表共用同样的 `items`、`chunks`、`rasters`，只有 `scrolls` 与 `revision` 不同，`rebuilt_chunks == 0`、`relayout_nodes == 0`。`rects`、`spans`、`blocks`（几何查询读的、带滚动的坐标）改成第一次被问到才算（`OnceLock`），所以脚本不读几何的滚动一帧里一次 `place` 也不做。有粘性盒、选区、或非框的容器（`overflow: hidden` 被脚本滚动，偏移在项的位置里）仍走 `replace()`。
+
 ## 接口契约
 
 - `DisplayList` 追加 `chunks`（P30 已预留字段）与上述 `Chunk` 结构。
