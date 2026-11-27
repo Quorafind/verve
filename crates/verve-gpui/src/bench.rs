@@ -201,6 +201,40 @@ fn list_2000_scroll() {
     });
 }
 
+/// A text edit on a page whose lines hold atomic inlines (an inline-block badge and an image
+/// each): what the atoms cost an edit that does not touch them.
+#[test]
+#[ignore = "timing: run in release"]
+fn text_edit_latency_with_atoms() {
+    on_thread(|| {
+        let (mut page, _) = Page::build();
+        page.runtime
+            .eval(
+                "const lines = document.createElement('div'); lines.id = 'lines';                  lines.innerHTML = Array.from({ length: 500 }, (_, i) => `<p class=\"line\"><span class=\"t\">Line ${i}</span>                  <span style=\"display: inline-block; padding: 0 4px; border: 1px solid #888\">badge ${i}</span>                  <img style=\"width: 12px; height: 12px\" alt=\"\"> and <span style=\"display: inline-flex\">flex ${i}</span> more</p>`).join('');                  document.body.append(lines);",
+            )
+            .expect("the lines are added");
+        let update = page.document.update();
+        page.engine.update(&update.snapshot, &update.changes);
+        let mut times = Vec::new();
+        for n in 0..100 {
+            let began = Instant::now();
+            page.runtime
+                .eval(&format!(
+                    "document.querySelectorAll('.line .t')[{}].textContent = 'Edited {n}';",
+                    (n * 17) % 500
+                ))
+                .expect("the edit runs");
+            let update = page.document.update();
+            let stats = page
+                .engine
+                .update_with_stats(&update.snapshot, &update.changes);
+            times.push(millis(began.elapsed()));
+            assert!(stats.relayout_nodes > 0 || !stats.changed);
+        }
+        report("text_edit_latency_with_atoms renderer", times);
+    });
+}
+
 #[test]
 #[ignore = "timing: run in release"]
 fn text_edit_latency() {
