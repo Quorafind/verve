@@ -385,7 +385,8 @@ impl Hub {
     pub fn to_shell(&self, msg: ToShell);                              // 主进程用
     pub fn from_shell(&self, msg: FromShell);                          // Shell 用
     pub fn to_renderer(&self, id: ContentsId, msg: ToRenderer);
-    pub fn input(&self, id: ContentsId, msg: ToRendererInput);         // Shell 用，热路径
+    pub fn input(&self, id: ContentsId, msg: ToRendererInput) -> u64;  // Shell 用，热路径；答复页面为它跑的任务号（`RendererView.applied` 到这个号即已跑完），没有页面接则是 0（P32）
+    pub fn on_renderer(&self, id: ContentsId, job: impl FnOnce(&mut RendererGuest) + Send + 'static) -> u64; // 在页面线程上排一个任务，答复同样的任务号（P32）
     pub fn renderer_view(&self, id: ContentsId) -> Option<RendererView>; // Shell 每帧取（取走；下次没有新的就是 None）
     pub fn has_renderer(&self, id: ContentsId) -> bool;                // 页面有可问的 isolate（没建、已退役或已崩溃的没有）；关闭往返问之前看
     pub fn set_displays(&self, displays: Vec<Display>);                // 外壳报的显示器；`FromShell::Displays` 到时 Hub 自己记
