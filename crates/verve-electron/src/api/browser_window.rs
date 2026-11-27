@@ -225,6 +225,12 @@ fn from_web_contents(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     let Some(contents) = define::id_of(&arg(args, 0), WEB_CONTENTS, context) else {
         return Ok(JsValue::null());
     };
+    owner_window(contents, context)
+}
+
+/// The window that shows page `contents`, or `null` when the page has none; `Object has been
+/// destroyed` for one whose window is gone.
+pub(crate) fn owner_window(contents: u32, context: &mut Context) -> JsResult<JsValue> {
     let state = shared(context);
     let window = state
         .hub

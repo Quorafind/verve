@@ -301,6 +301,10 @@ const METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("getOSProcessId", 0, |this, _, cx| {
         read(this, cx, |_| std::process::id().into())
     }),
+    ("getOwnerBrowserWindow", 0, |this, _, cx| {
+        let record = record_of(this, cx)?;
+        super::browser_window::owner_window(record.page.contents, cx)
+    }),
     ("getType", 0, |this, _, cx| {
         read(this, cx, |_| js_text("window"))
     }),
