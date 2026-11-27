@@ -316,7 +316,7 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 - 步骤 1：`crates/verve-electron-npm/` 里有 `@verve/electron`（`electron/`）、平台包模板（`platform/package.json`）、`scripts/assemble-npm.mjs`（组装主包与平台包、算 `checksums.json`、取官方 `electron.d.ts`）、`scripts/assemble-dist.mjs` 与 `scripts/asar-pack.mjs`（`dist/` 布局与 `default_app.asar`；asar 写入器是 Node 脚本，构建机只需 Node，`verve-asar` 目前只有读取端）。逐文件对照与「复制 dist/」的选择见 1.1。
   在 electron-quick-start 副本里用本地 tgz 安装：`require('electron')` 给出 `node_modules/electron/dist/electron.exe`；`npx --no-install electron .` 启动应用（退出码 0；应用 `app.exit(7)` 时 npx 也以 7 退出）；向 `cli.js` 发 `SIGINT`/`SIGTERM` 后子进程结束，`cli.js` 打印 `<exe> exited with signal SIGINT` 并以 1 退出（与官方规则相同，`cli.js` 与官方字节相同）。
 - 步骤 2：`crates/verve-gpui/build.rs` 用 `embed-resource` 3.0.12 把 `resources/windows/electron.rc`（图标、VERSIONINFO）链接进 `electron` 二进制。选它不选 `winresource`：GPUI 的依赖图里已经有它，`Cargo.lock` 只多一条依赖边，不增加任何 crate；两者都只是构建依赖，运行时零依赖。
-  fuse 段在 `crates/verve-electron/src/fuses.rs`：`#[used]` + `link_section`（PE `.fuses`、Mach-O `__DATA,__fuses`、ELF `.fuses`），`Fuses::embedded()` 用 `read_volatile` 读。`launcher::boot`（经 `boot_with`）遵守 `OnlyLoadAppFromAsar` 与 `EnableEmbeddedAsarIntegrityValidation`（`integrity.rs`：读 `INTEGRITY/ELECTRONASAR` 资源或 `Info.plist`，比对 `Archive::header_hash()`）；`Env::from_process_under` 与 `forget_ignored_env` 处理 `RunAsNode`、`EnableNodeOptionsEnvironmentVariable`；`unsupported_switch_warnings` 处理 `EnableNodeCliInspectArguments`。
+  fuse 段在 `crates/verve-electron/src/fuses.rs`：`#[used]` + `link_section`（PE `.fuses`、Mach-O `__DATA,__fuses`、ELF `.fuses`），`Fuses::embedded()` 用 `read_volatile` 读。`launcher::boot`（经 `boot_with`）遵守 `OnlyLoadAppFromAsar` 与 `EnableEmbeddedAsarIntegrityValidation`（`integrity.rs`：读 `INTEGRITY/ELECTRONASAR` 资源或 `Info.plist`，比对 `Archive::header_hash()`；复审后改成按 `verve-asar` 的头校验钩子逐个归档检查，见检查点 4）；`Env::from_process_under` 与 `forget_ignored_env` 处理 `RunAsNode`、`EnableNodeOptionsEnvironmentVariable`；`unsupported_switch_warnings` 处理 `EnableNodeCliInspectArguments`。
   `crates/verve-gpui/tests/release_exe.rs`（读 `VERVE_RELEASE_EXE`，默认忽略）在 release 的 `electron.exe` 里找哨兵（恰好一份，版本 1，长度 8，`10110001`）、VERSIONINFO 的各字符串、清单、`.fuses`/`.rsrc` 节与 GUI 子系统。
 
 **观测（Electron 39.8.10，Windows；`@electron/fuses` 2.1.3；Node 22.21.1，npm 10.9.4）**：fuse 线格式、各 fuse 关掉后的行为、完整性记录的资源名与三种 FATAL 信息，都已写进第 7 节。
@@ -324,7 +324,7 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 **偏离与备注**
 
 - 图标 `crates/verve-gpui/resources/windows/electron.ico` 是**占位**：蓝紫渐变圆角方块上的白色 V（16/32/48/256，PNG 图像，6,296 字节），原创，请用户换成正式图标。
-- `electron` 现在是 Windows **GUI 子系统**程序（契约第 6 节要求，避免从资源管理器启动时弹控制台）。`--version`、`--help`、错误信息、`--headless` 与 `ELECTRON_RUN_AS_NODE` 先调 `attach_parent_console`，输出仍到终端；重定向到管道时不受影响。Node 模式下从终端读 stdin 未接（管道 stdin 可用）。
+- `electron` 现在是 Windows **GUI 子系统**程序（契约第 6 节要求，避免从资源管理器启动时弹控制台）。最初只有 `--version`、`--help`、错误信息、`--headless` 与 `ELECTRON_RUN_AS_NODE` 才接父终端，主进程的 `console.log` 到不了终端（与官方不同，复审指出）；检查点 4 改成官方的做法（`main` 开头接，除非 `ELECTRON_NO_ATTACH_CONSOLE`）。Node 模式下从终端读 stdin 未接（管道 stdin 可用）。
 - P10 原来对打包形态总是校验 `app.asar` 的文件摘要；现在只在 `EnableEmbeddedAsarIntegrityValidation` 开时校验（Electron 如此），默认构建不开。
 - `EnableCookieEncryption`、`GrantFileProtocolExtraPrivileges`：值可由 `Fuses::embedded().is_enabled(..)` 读到，但没有接线——P16 的 cookie 罐现在明文落盘（`hub/cookies.rs`），`file:` 权限没有对应的开关。已记录，留给 P16 的后续。
 - Verve 不读 `NODE_OPTIONS`，所以该 fuse 开时没有可遵守的行为；关时只是像 Electron 一样把两个变量从环境里删掉。
@@ -347,7 +347,7 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 ### 检查点 3（`.asar` 参数与拖放）
 
 - `electron <file.asar>` 与 `electron <file.asar>\sub` 把归档当文件夹运行（`launcher::target_of` 经 `verve-asar` 的 overlay 看路径；观测与错误见第 12.1 节）。`package.json` 解析不了的文件夹或归档现在报 `Unable to parse …`（文件夹原先悄悄忽略）。名为 `.asar` 却不是归档的文件仍按脚本处理（Electron 的 `fs` 如此）。单元测试在 `launcher.rs`，无头测试 `hello_packed_in_an_asar_runs_as_the_folder_does` 用 `tests/electron/packed/hello.asar`（`asar-pack.mjs` 打的）。以这种方式起的归档不校验文件摘要。
-- 默认应用的拖放：Electron 39.8.10 的默认应用没有（第 12.2 节），所以是 Verve 的增补：欢迎页（仅它，带 `nodeIntegration`）的脚本在收到 `.asar`/文件夹/`package.json` 时 `spawn(process.execPath, [路径])`，1.5 秒内失败就把 stderr 显示在页面上，否则关闭窗口。未做自动化测试（无头壳不能合成带路径的系统拖放）：放进手工清单——把 `.asar`、文件夹、`package.json` 各拖一次，再拖一个坏的看页面上的错误。
+- 默认应用的拖放：Electron 39.8.10 的默认应用没有（第 12.2 节），所以是 Verve 的增补：欢迎页（仅它，带 `nodeIntegration`）的脚本在收到 `.asar`/文件夹/`package.json` 时 `spawn(process.execPath, [路径])`，1.5 秒内失败就把 stderr 显示在页面上，否则关闭窗口。**先前写的「无头壳不能合成带路径的系统拖放」不对**：`HeadlessShell::drag_enter`/`drop_at` 能拖真实路径，检查点 4 补了自动化测试（`crates/verve-gpui/tests/welcome_drop.rs`）；只剩「活过 1.5 秒的真应用把窗口关掉」这一路要人工看。
 
 
 ### 最终（新 release exe 上的实测与手工项）
@@ -357,6 +357,39 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
   - 属性页：`FileDescription`/`ProductName` = `Electron`，`CompanyName` = `Verve`，`OriginalFilename` = `electron.exe`，版本 `39.2.0`，`LegalCopyright` = `Copyright (C) Verve contributors`；用 `ExtractAssociatedIcon` 取出的 32×32 图标是蓝紫底的白色 V，欢迎页窗口的标题栏也显示它。
   - 启动不弹控制台：用 `Start-Process`（带临时 profile 的环境）起 `electron.exe`，进程没有子进程、没有 conhost，可见窗口只有一个（欢迎页，标题 `Electron`，截图里有「拖入 `.asar`」的提示）。没有用 `explorer.exe` 启动，因为那样用的是用户真实的 `%APPDATA%`。
   - Ctrl+C：在隐藏的新控制台里起 `node cli.js .`，用 `AttachConsole` + `GenerateConsoleCtrlEvent(CTRL_C_EVENT)` 真发 Ctrl+C：`cli.js` 转发 `SIGINT`，Verve 子进程结束，`cli.js` 打印 `<exe> exited with signal SIGINT`，三个进程都不在了（辅助脚本 `ctrlc2.ps1`，没有用 `CTRL_BREAK_EVENT`，因为 `cli.js` 只处理 `SIGINT`/`SIGTERM`）。
-- **仍留给人工**：NSIS 安装包的构建与安装后启动（没有运行任何安装程序）；macOS 上 `electron-builder --mac`、签名、公证、占位 Helper 在签名下的表现；P41 L1 示例应用上的路径 C；用 `.asar`、文件夹、`package.json` 各拖一次到欢迎页（无头壳不能合成带路径的系统拖放）；Explorer 里属性页的目测与双击。
+- **仍留给人工**：NSIS 安装包的构建与安装后启动（没有运行任何安装程序）；macOS 上 `electron-builder --mac`、签名、公证、占位 Helper 在签名下的表现；P41 L1 示例应用上的路径 C；往欢迎页拖一个真能启动的应用（`.asar`、文件夹、`package.json` 各一次），看欢迎窗口在约 1.5 秒后关闭、应用的窗口留着（坏路径的两种已有自动化测试）；Explorer 里属性页的目测与双击。
 - **未做**：逐提交检查（`git rebase --exec`）因耗时留给总控；其余检查：`cargo clippy --workspace --all-targets -- -D warnings` 干净，两组 `cargo check` 干净。
 - 备注：`EnableCookieEncryption`、`GrantFileProtocolExtraPrivileges` 没有接线（见检查点 1）；`longPathAware` 不需要（见第 6 节）；许可 MIT OR Apache-2.0。
+
+### 检查点 4（复审后的修复）
+
+复审的 5 条必改和大部分建议改都做了；契约先改（第 1.1、6、7、12 节，P10、P11 的文档，`replace-installed-app.md`），代码在后。历史也整理过：提交标题不再声称嵌清单，清单的决定提前到嵌资源的提交之前，许可那一提交把脚本改动和文本分开。
+
+**必改**
+
+1. **`--verve-skip-asar-integrity` 删除。** 该 fuse 关着时本来就什么也不校验，开着时这个开关只能把它从命令行关掉，Electron 没有这样的开关。P10 保留开关的列表、P10 与 P11 对 `AsarOptions` 的说明、第 7、9 节和替换指南都改了。测试：`launcher::tests::a_tampered_archive_is_refused_with_or_without_the_old_skip_switch`。
+2. **完整性覆盖 Electron 覆盖的范围。** 先读了 Electron v39.2.0 的 `archive.cc`、`archive_win.cc`、`asar_util.cc`（第 7 节「校验的范围」逐条写了）：头哈希是对被解析的那段字节算的；每个在 exe 目录之下的归档都查记录，没有记录是 FATAL；记录项要 `file`、`sha256`、`value` 齐全，不齐的被跳过；头校验过的归档里每个打包文件都必须有完整的 `integrity`（`algorithm` 为 `"SHA256"`，`hash`，`blockSize > 0`，`blocks`），否则 FATAL（先前放行）。实现在 `verve-asar`（P11，独立提交）：`Archive::open` 在被解析的 JSON 缓冲上算哈希并保存，`header_hash()` 返回它，不再读第二遍；`AsarOptions::header_check` 在解析之前被问一次；`AsarOverlay::open` 让启动器在 Hub 建起之前用同一次打开检查 `app.asar`。`verve-electron` 的 `integrity::header_check` 判断归档是否在 exe 目录之下（原路径或真实路径，大小写、`..` 不分），在则查记录并让该归档成为受校验的。测试：`verve-asar` 里的 `an_archive_replaced_after_it_was_opened_is_not_read_as_the_new_one`、`an_overlay_asks_the_header_check_about_every_archive_it_opens`、`a_packed_file_of_a_validated_archive_without_a_complete_digest_is_a_failure`；`verve-electron` 里 `integrity::tests::every_archive_below_the_executables_folder_is_checked_and_one_outside_is_not` 等。
+3. **被拖放启动的应用不会因自己的输出崩溃。** 起因两个，都修了：主进程 console 的 sink 与 `verve-electron` 里其余运行期 `eprintln!`/`println!` 改成忽略写错误的 `log::stderr!`/`log::stdout!`；欢迎页给被起的进程一个临时文件作 stderr（`VERVE_STDERR_FILE`，进程自己 `log::redirect_stderr`，之后从环境里删掉），不是随欢迎页消失的管道。Verve 的 `child_process` 只能继承 0 到 2 号描述符，传不了打开的文件，所以由被起的进程自己打开文件（`kernel` 不动，P41 在改进程绑定）。测试：`log::tests::a_line_to_a_pipe_nobody_reads_is_dropped_not_a_panic`、`standard_error_can_be_pointed_at_a_file`（Windows），和 `verve-gpui/tests/welcome_drop.rs`。
+4. **`install.js` 在 Rosetta 下**只有 `@verve/electron-darwin-arm64` 能解析才用 arm64，否则退回 x64 包。别的平台没有这样成对的情形（Windows 上 arm64 的 x64 Node 的 `process.arch` 就是 `x64`）。**没有在 macOS 上运行**，只做了语法检查与在 Windows 上走通安装。
+5. **控制台的接法与官方一致。** 先在 Electron 39.8.10 上探了（第 6 节的表：终端、终端加 `ELECTRON_NO_ATTACH_CONSOLE`、文件、管道），再照做：`main` 开头 `attach_parent_console()`，除非设了 `ELECTRON_NO_ATTACH_CONSOLE`（`launcher::attaches_console`，有单测）。**这一步发现复审里「只填空着的句柄」的说法不对**：`AttachConsole` 本身会把标准句柄换成控制台的，调试构建在 `> out.txt 2>&1` 和管道下把输出写到了终端而文件是空的。`attach_parent_console` 现在在附着之前读句柄、之后把已打开的放回去。四种形态在调试构建上与 Electron 一致。
+
+**建议改**
+
+- 欢迎页拖放的自动化测试（`verve-gpui/tests/welcome_drop.rs`）：真欢迎页、真 `electron` 二进制、拖一个不是应用的文件夹和一个解析不了的 `package.json`，断言页面上写的是启动器的话；同时证明 `data:` 页上 `require` 可用。**没有运行**（不允许 `cargo test`），只编译过。
+- 拖一个坏的 `.asar` 到 `electron.exe` 上：显示 Electron 的错误框（第 12.1 节）。探了 39.8.10：`dialog.showErrorBox('Error launching app', 消息)`，Windows 上是任务对话框，标题 `Error`。Verve 用系统 MessageBox，标题 `Error`，正文是 `Error launching app`、空行、消息；`--headless`、`VERVE_NO_SYSTEM_DIALOGS` 或由欢迎页启动时不弹。在调试构建上看过框（UIA 读到标题与文字）。
+- 没有摘要的文件按 Electron 处理（见必改 2）。
+- CI：`macos-13` 换成 `macos-14` 加 Rosetta（与 `macos-jit.yml` 一样）；加了 JIT 探针、`release_exe.rs`（每个目标，`VERVE_RELEASE_EXE`）、对整个 `Electron.app` 签名（先 Helper）；`permissions: contents: read`；`inputs.build` 只经环境变量进 shell 并检查是正整数；去掉没人读的 `VERVE_BUILD_COMMIT`。YAML 能解析；**一项也没有运行**，包括占位 Helper（shell 脚本，不是 Mach-O）能否被 `codesign` 接受。
+- `forget_ignored_env` 是 `unsafe fn`（`main` 持有 `unsafe` 块）。
+- `engines.node` 是 `>= 16.7.0`；替换指南的 rcedit 一步写成 `node_modules\rcedit\bin\rcedit-x64.exe`；`electron.rc` 的注释改成真话，并加了测试（`release_exe.rs` 里的 `the_resource_script_names_the_electron_version_the_runtime_reports`）核对它的版本号；`fuses.rs` 的注释改了。
+- 小项：默认应用 `package.json` 去掉 `main`；`assemble-dist.mjs` 不再清空不是 `dist/` 的目录；`isInstalled` 不再因为工具改了 `dist/electron.exe`（翻 fuse、rcedit）而重新复制；欢迎页的脚本对「以 0 退出」和「被信号结束」也说一声；`LICENSE` 说清 `cli.js` 是官方原文。
+
+**没有做**
+
+- `bash scripts/linux-check.sh`：不允许在这里跑。`integrity.rs`、`fuses.rs`、`electron.rs` 里 `cfg` 的 Linux/macOS 分支以及新加的 `log::redirect_stderr`（Unix 用 `libc::dup2`，`libc` 是 `verve-electron` 在 Unix 上新增的依赖边，包本身已在 `Cargo.lock` 里）没有编译过。
+- 欢迎页的 `will-navigate` 防护：没有页面会导航，且欢迎页只能被默认应用打开；留作 Electron 安全清单的后续。
+- `tests/electron/packed/hello.asar` 与 `apps/hello` 的一致性检查：没做（需要在 Rust 里读 asar 并比对两个目录，与本包无关的收益）。
+- 体积门禁仍用 `wc -c`：`scripts/size-report.sh` 只构建根包，不量 `electron`。
+- 提交历史里 `test(gpui)` 单独成提交的 19007bda1（原）没有并回它的三个功能提交：复审说「改写或并入」，改写会与后面的提交冲突，保留。
+- P11 的 `unpacked_path`（头里写成 `C:` 前缀的条目会替换基路径）不在 P40 范围，没动。
+
+**观测（Electron 39.8.10，Windows）**：控制台的四种形态（第 6 节）；错误框是任务对话框，标题 `Error`，大字 `Error launching app`；`package.json` 解析错误的原因是 V8 的（`Expected double-quoted property name in JSON at position 18 …`），Verve 的是 serde_json 的（`EOF while parsing a value …`），消息里「原因」一段不同，前面的 `Unable to parse <路径>` 相同。
