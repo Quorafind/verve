@@ -15,4 +15,4 @@ mod overlay;
 mod tests;
 
 pub use archive::{Archive, AsarError};
-pub use overlay::{AsarOptions, AsarOverlay, IntegrityFailure};
+pub use overlay::{AsarOptions, AsarOverlay, HeaderCheck, IntegrityFailure};

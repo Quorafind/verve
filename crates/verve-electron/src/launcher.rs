@@ -541,6 +541,7 @@ pub fn boot_with(mut start: Start, fuses: &Fuses) -> Result<(Arc<Hub>, Program),
     }
     let overlay = Arc::new(AsarOverlay::new(AsarOptions {
         validate_integrity: validate,
+        header_check: None,
         on_integrity_failure: Some(Arc::new(|failure| {
             eprintln!(
                 "FATAL: Integrity check failed for asar archive: {}",
@@ -679,14 +680,13 @@ fn check_header_hash(start: &Start) -> Result<(), String> {
     let records = integrity::embedded_records(&exe_path()).map_err(fatal)?;
     let options = AsarOptions {
         validate_integrity: false,
+        header_check: None,
         on_integrity_failure: None,
         disabled: false,
     };
     let archive = verve_asar::Archive::open(app_path, &options)
         .map_err(|error| fatal(format!("{}: {error}", app_path.display())))?;
-    let hash = archive
-        .header_hash()
-        .map_err(|error| fatal(format!("{}: {error}", app_path.display())))?;
+    let hash = archive.header_hash().to_owned();
     let base = start.resources_path.parent().unwrap_or(Path::new("."));
     integrity::check(&records, base, app_path, &hash).map_err(fatal)
 }

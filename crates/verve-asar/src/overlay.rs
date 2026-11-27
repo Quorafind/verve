@@ -21,6 +21,13 @@ use super::extract::Extracted;
 /// What a host is told when a file does not match its archive's digest.
 pub type IntegrityFailure = Arc<dyn Fn(&AsarError) + Send + Sync>;
 
+/// What a host says about an archive as it is opened, given where it was opened, where it really
+/// is, and the SHA-256 of the header bytes that were parsed (lowercase hex). `Ok(true)` makes the
+/// archive a validated one: every packed file in it must have a digest and match it. `Ok(false)`
+/// leaves it alone, as Electron leaves an archive outside its executable's folder. `Err` refuses
+/// the archive with the host's words, as an integrity failure.
+pub type HeaderCheck = Arc<dyn Fn(&Path, &Path, &str) -> Result<bool, String> + Send + Sync>;
+
 /// How an [`AsarOverlay`] treats the archives it opens.
 #[derive(Clone, Default)]
 pub struct AsarOptions {
@@ -29,6 +36,10 @@ pub struct AsarOptions {
     /// that fails is an error ([`AsarError::is_integrity`]), reported to `on_integrity_failure`
     /// first.
     pub validate_integrity: bool,
+    /// Asked about each archive as it is opened, before its header is parsed. Electron's
+    /// `Archive::Init` does this for the archives under its executable's folder with the header
+    /// it then parses, so the answer is about the tree the overlay will read.
+    pub header_check: Option<HeaderCheck>,
     /// Called, on the thread that read the file, before the read fails. Electron treats this as
     /// fatal (`LOG(FATAL)`); whether to print and exit is the host's to decide.
     pub on_integrity_failure: Option<IntegrityFailure>,
@@ -80,25 +91,40 @@ impl AsarOverlay {
         result
     }
 
+    /// Opens the archive at `path` now, if it is one, so that a refusal by the host's header
+    /// check is found out before anything is read. The failure is returned and not reported to
+    /// `on_integrity_failure`: the caller is the one who says what to do with it.
+    ///
+    /// # Errors
+    /// The integrity error of an archive the header check refuses.
+    pub fn open(&self, path: &Path) -> io::Result<()> {
+        self.slot(path).map(|_| ())
+    }
+
     /// What `prefix`, a path that ends in `.asar`, is. A name that does not exist yet is not
-    /// remembered, since the archive may be put there later.
-    fn slot(&self, prefix: &Path) -> Slot {
+    /// remembered, since the archive may be put there later, and nor is an archive that was
+    /// refused: it is asked again, and refused again, on every use.
+    fn slot(&self, prefix: &Path) -> io::Result<Slot> {
         if let Some(slot) = self.slots().get(prefix) {
-            return slot.clone();
+            return Ok(slot.clone());
         }
         let slot = match std::fs::metadata(prefix) {
             Ok(meta) if meta.is_file() => match Archive::open(prefix, &self.options) {
                 Ok(archive) => Slot::Archive(archive),
-                Err(error) if AsarError::of(&error).is_some() => Slot::Invalid,
-                Err(_) => return Slot::Plain,
+                Err(error) => match AsarError::of(&error) {
+                    Some(failure) if failure.is_integrity() => return Err(error),
+                    Some(_) => Slot::Invalid,
+                    None => return Ok(Slot::Plain),
+                },
             },
             Ok(_) => Slot::Plain,
-            Err(_) => return Slot::Plain,
+            Err(_) => return Ok(Slot::Plain),
         };
-        self.slots()
+        Ok(self
+            .slots()
             .entry(prefix.to_path_buf())
             .or_insert(slot)
-            .clone()
+            .clone())
     }
 
     /// The archive `path` is in and the path inside it; `None` when it is in none.
@@ -117,29 +143,30 @@ impl AsarOverlay {
                 continue;
             }
             match self.slot(&prefix) {
-                Slot::Archive(archive) => {
+                Err(error) => return Some(Err(error)),
+                Ok(Slot::Archive(archive)) => {
                     return Some(Ok((archive, inner_path(components.as_path()))));
                 }
                 // A file that fails to be an archive is still a file: it reads as one.
-                Slot::Invalid if components.as_path().as_os_str().is_empty() => {}
-                Slot::Invalid => return Some(Err(AsarError::invalid(&prefix))),
-                Slot::Plain => {}
+                Ok(Slot::Invalid) if components.as_path().as_os_str().is_empty() => {}
+                Ok(Slot::Invalid) => return Some(Err(AsarError::invalid(&prefix))),
+                Ok(Slot::Plain) => {}
             }
         }
         None
     }
 
-    /// Runs `ask` on the archive `path` is in, when it is in one.
+    /// Runs `ask` on the archive `path` is in, when it is in one. An integrity failure of the
+    /// archive or of what `ask` read is told to the host before it is returned.
     fn within<T>(
         &self,
         path: &Path,
         ask: impl FnOnce(&Archive, &str) -> io::Result<T>,
     ) -> Option<io::Result<T>> {
-        let (archive, inner) = match self.locate(path)? {
-            Ok(found) => found,
-            Err(error) => return Some(Err(error)),
-        };
-        Some(ask(&archive, &inner))
+        let result = self
+            .locate(path)?
+            .and_then(|(archive, inner)| ask(&archive, &inner));
+        Some(self.report(result))
     }
 
     fn metadata(archive: &Archive, inner: &str, follow: bool) -> io::Result<Metadata> {
@@ -173,7 +200,7 @@ impl AsarOverlay {
         match found.entry {
             Entry::File(file) => match file.place {
                 Place::Unpacked => Ok(archive.unpacked_path(&found.path)),
-                Place::Packed(_) => self.report(self.extracted.file(archive, &found)),
+                Place::Packed(_) => self.extracted.file(archive, &found),
             },
             Entry::Dir(_) => {
                 let folder = archive.unpacked_path(&found.path);
@@ -198,9 +225,7 @@ impl Overlay for AsarOverlay {
     }
 
     fn read(&self, path: &Path) -> Option<io::Result<Cow<'static, [u8]>>> {
-        self.within(path, |archive, inner| {
-            self.report(archive.read(inner)).map(Cow::Owned)
-        })
+        self.within(path, |archive, inner| archive.read(inner).map(Cow::Owned))
     }
 
     fn read_dir(&self, path: &Path) -> Option<io::Result<Vec<DirEntry>>> {
