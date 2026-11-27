@@ -312,6 +312,7 @@ pub(crate) fn open_under(state: &mut DomState, node: NodeId) -> bool {
 /// The page changed under an open pop-up: it follows its select (the options and the place), and
 /// closes when the select is gone, disabled, no longer a drop-down or without the focus.
 pub(crate) fn sync(state: &mut DomState) {
+    crate::picker::sync(state);
     let Some(popup) = state.popup.take() else {
         return;
     };
@@ -350,6 +351,9 @@ fn settle(state: &mut DomState, outcome: Outcome) {
 /// A press at the page point `(x, y)` while a pop-up is open: the pop-up takes it. Answers
 /// whether one was open (then the window needs drawing again).
 pub(crate) fn on_press(state: &mut DomState, x: f32, y: f32) -> bool {
+    if crate::picker::on_press(state, x, y) {
+        return true;
+    }
     let Some(popup) = &state.popup else {
         return false;
     };
@@ -361,6 +365,9 @@ pub(crate) fn on_press(state: &mut DomState, x: f32, y: f32) -> bool {
 /// The pointer moved while a pop-up is open: the option under it is the active one. Answers
 /// whether one was open (then the window needs drawing again).
 pub(crate) fn on_move(state: &mut DomState, x: f32, y: f32) -> bool {
+    if crate::picker::on_move(state, x, y) {
+        return true;
+    }
     let Some(popup) = &mut state.popup else {
         return false;
     };
@@ -371,6 +378,9 @@ pub(crate) fn on_move(state: &mut DomState, x: f32, y: f32) -> bool {
 /// A key while a pop-up is open goes to it. Answers whether the pop-up took the key (the page
 /// then hears nothing of it), so that the window is drawn again.
 pub(crate) fn on_key(state: &mut DomState, key: &verve_dom::Key, down: bool, now: Instant) -> bool {
+    if crate::picker::on_key(state, key, down) {
+        return true;
+    }
     let Some(popup) = &mut state.popup else {
         return false;
     };
@@ -384,6 +394,9 @@ pub(crate) fn on_key(state: &mut DomState, key: &verve_dom::Key, down: bool, now
 /// The wheel turned over the page point `(x, y)`: an open pop-up scrolls its rows when the point
 /// is on it. Answers whether it did.
 pub(crate) fn on_wheel(state: &mut DomState, (x, y): (f32, f32), lines: i32) -> bool {
+    if crate::picker::on_wheel(state, (x, y), lines) {
+        return true;
+    }
     let Some(popup) = &mut state.popup else {
         return false;
     };

@@ -85,6 +85,8 @@ pub(crate) struct DomState {
     pub blink: crate::controls::Blink,
     /// The pop-up of a drop-down that is open.
     pub popup: Option<crate::popup::Popup>,
+    /// The pop-up of a colour, date or time input that is open.
+    pub pick: Option<crate::picker::Picker>,
     /// The document the page shows, by the number the hub gives it: the node numbers of a pop-up's
     /// select mean nothing in another one.
     pub document: u64,
@@ -283,7 +285,7 @@ impl DomView {
         let moved = state.ime_rect != caret;
         state.ime_rect = caret;
         // The select of an open pop-up may have lost the focus, or be gone.
-        let popup = state.popup.is_some();
+        let popup = state.popup.is_some() || state.pick.is_some();
         popup::sync(&mut state);
         moved || popup || settled || state.echo.borrow().active() || before != Some(after)
     }
@@ -309,18 +311,20 @@ impl DomView {
         if echoed {
             state.echo_stamp.set(state.echo_stamp.get() + 1);
         }
-        state.popup.take().is_some() || echoed
+        state.pick.take().is_some() | state.popup.take().is_some() | echoed
     }
 
     /// Opens the pop-up of the drop-down `select`, which the page asked for. Answers whether it
     /// opened.
     pub(crate) fn open_popup(&mut self, select: NodeId) -> bool {
-        popup::open_under(&mut self.state.borrow_mut(), select)
+        let mut state = self.state.borrow_mut();
+        popup::open_under(&mut state, select) || crate::picker::open_under(&mut state, select)
     }
 
     /// Closes the pop-up, if one is open. Answers whether one was.
     pub(crate) fn close_popup(&mut self) -> bool {
-        self.state.borrow_mut().popup.take().is_some()
+        let mut state = self.state.borrow_mut();
+        state.pick.take().is_some() | state.popup.take().is_some()
     }
 
     /// Where the keys and what the pointer shows go.
@@ -435,12 +439,17 @@ pub fn white() -> Rgba {
 
 impl Render for DomView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let hole = (self.state.borrow().popup.as_ref()).map(|popup| verve_electron::msg::Rect {
-            x: popup.rect.x,
-            y: popup.rect.y,
-            width: popup.rect.width,
-            height: popup.rect.height,
-        });
+        let hole = {
+            let state = self.state.borrow();
+            let rect = (state.popup.as_ref().map(|popup| popup.rect))
+                .or(state.pick.as_ref().map(|p| p.rect));
+            rect.map(|rect| verve_electron::msg::Rect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            })
+        };
         if let Some(drawn) = &self.drawn {
             drawn(window, hole);
         }
@@ -482,6 +491,9 @@ impl Render for DomView {
             .child(app_region::layer(&self.regions, hole));
         if let Some(popup) = self.state.borrow().popup.as_ref() {
             page = page.child(popup::layer(popup));
+        }
+        if let Some(open) = self.state.borrow().pick.as_ref() {
+            page = page.child(crate::picker::layer(open));
         }
         if let Some(highlight) = self.highlight {
             page = page.child(overlay::highlight_layer(Rc::clone(&self.state), highlight));

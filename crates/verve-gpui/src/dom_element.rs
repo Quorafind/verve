@@ -144,7 +144,7 @@ impl Element for DomElement {
         let viewport = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         // A window that was resized does not keep a pop-up where it was.
         if std::mem::replace(&mut state.viewport, viewport) != viewport
-            && state.popup.take().is_some()
+            && (state.popup.take().is_some() | state.pick.take().is_some())
         {
             window.refresh();
         }
