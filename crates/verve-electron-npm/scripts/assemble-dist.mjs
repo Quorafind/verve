@@ -95,6 +95,41 @@ function infoPlist () {
 `;
 }
 
+// The helper apps @electron/packager and electron-builder rename and edit the plists of
+// (observed with packager 20.3.0: it stops at Electron Helper.app/Contents/Info.plist when they are
+// missing). Each is a plist and a shell script that exits 0; Verve runs every process in one.
+const HELPERS = ['Electron Helper', 'Electron Helper (GPU)', 'Electron Helper (Plugin)', 'Electron Helper (Renderer)'];
+
+function helperPlist (name) {
+  const suffix = name.replace('Electron Helper', '').trim();
+  const identifier = 'com.github.Electron.helper' + (suffix ? '.' + suffix.replace(/[()]/g, '') : '');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDisplayName</key><string>${name}</string>
+  <key>CFBundleExecutable</key><string>${name}</string>
+  <key>CFBundleIdentifier</key><string>${identifier}</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>${name}</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${API_VERSION}</string>
+  <key>CFBundleVersion</key><string>${API_VERSION}</string>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>
+`;
+}
+
+function helperApps (frameworks) {
+  for (const name of HELPERS) {
+    const contents = path.join(frameworks, `${name}.app`, 'Contents');
+    put(path.join(contents, 'Info.plist'), helperPlist(name));
+    put(path.join(contents, 'MacOS', name), ['#!/bin/sh', 'exit 0', ''].join(String.fromCharCode(10)));
+    fs.chmodSync(path.join(contents, 'MacOS', name), 0o755);
+  }
+}
+
 function defaultApp (resources) {
   packFolder(path.join(ROOT, 'default_app'), path.join(resources, 'default_app.asar'));
 }
@@ -111,6 +146,7 @@ function assemble (options) {
     copyExecutable(options.binary, path.join(contents, 'MacOS', 'Electron'));
     put(path.join(contents, 'Info.plist'), infoPlist());
     defaultApp(path.join(contents, 'Resources'));
+    helperApps(path.join(contents, 'Frameworks'));
     if (options.icon) put(path.join(contents, 'Resources', 'electron.icns'), icnsOf(largestPng(fs.readFileSync(options.icon))));
     return;
   }
