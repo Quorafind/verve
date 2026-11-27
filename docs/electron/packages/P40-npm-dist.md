@@ -184,6 +184,14 @@ version, LICENSE
 asar archive (<记录里的> vs <实际的>)`；三种都是进程以 `0xFFFF7003` 退出。Verve 打同样的信息，退出码保持 P10 的 1。macOS 把同样的
 记录放在 `Info.plist` 的 `ElectronAsarIntegrity` 字典里；Electron 的文档说这个 fuse 只支持 macOS 和 Windows（Linux 上未实测），Verve 在 Linux 上不检查。
 
+**校验的范围（Electron v39.2.0 的 `shell/common/asar/archive.cc`、`archive_win.cc`、`asar_util.cc`，行为与上面的 39.8.10 观测一致）**：
+
+- **哈希算在被解析的那些字节上。** `Archive::Init` 对读进来的头字符串 `header` 先 `ValidateIntegrityOrDie`，再把同一个字符串当 JSON 解析。Verve 同样：`verve-asar` 的 `Archive::open` 对它解析的 JSON 缓冲算 SHA-256 并存下，`header_hash()` 返回这个值，不再另读一遍文件；也没有「先开一次校验、再开一次使用」的两次打开（那样检查与使用之间能被换掉文件）。
+- **范围是 exe 目录之下的每一个归档**（`Archive::RelativePath()` 有值，即在 `DIR_ASSETS` 之下），不只是 `resources/app.asar`：`app.asar` 里 `require('resources/plugins.asar/x.js')` 或默认应用读 `default_app.asar` 时，这些归档同样查记录，没有记录就是 `FATAL … Failed to find file integrity info for <相对路径>`。exe 目录之外的归档（例如应用放在 `userData` 里的）头和文件都不校验。Verve 在 `verve-asar` 打开每个归档时调用 P40 给的头校验钩子，由它决定这个归档在不在范围内。
+- **记录项**：`file` 非空、`alg` 是 `sha256`（不分大小写）、`value` 非空才算一条记录，别的项被 Electron 跳过（于是该归档按「没有记录」处理）。空的 `alg` 不是 SHA-256。
+- **文件摘要只对头已校验的归档查**（`header_validated_`），并且在这样的归档里，每个**打包的**（非 `unpacked`）文件都必须带 `integrity`：`algorithm` 为 `"SHA256"`、有 `hash`、`blockSize > 0` 和 `blocks`；缺哪一样都是 `FATAL … Failed to read integrity for file in ASAR archive`，不是放行。Electron 在取这个文件的信息时就死（`stat` 也算），Verve 同样在 `stat`、读取、取路径时报。`unpacked` 的文件不查。
+- Linux 上这些都不查（`#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)`）。
+
 必须防止 LTO 把这段数据优化掉（`#[used]` + `#[unsafe(link_section)]`，并用测试在 release 二进制里搜索哨兵）。
 
 ### 8. GitHub Release 资产
