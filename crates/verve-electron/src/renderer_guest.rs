@@ -5,6 +5,7 @@
 //! Nothing here calls the shell or the main process; what a page wants of them leaves as events
 //! through the Hub, which is what keeps the page from ever holding anyone else up.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -63,6 +64,8 @@ pub struct RendererGuest {
     log: Arc<Log>,
     /// What a drop from the system would do now, for the shell's cursor.
     drop_effect: Option<verve_dom::DropEffect>,
+    /// The app's folder or `app.asar`: where a page that is not a `file:` page resolves modules.
+    app_path: PathBuf,
 }
 
 impl RendererGuest {
@@ -130,6 +133,7 @@ impl RendererGuest {
             url: String::new(),
             log: Arc::clone(hub.log()),
             drop_effect: None,
+            app_path: hub.options().app_path.clone(),
         }
     }
 
@@ -395,20 +399,35 @@ impl RendererGuest {
         self.collect();
     }
 
-    /// A page's `require` resolves relative names against the folder of the page, as Electron's
-    /// does for a `file:` page: the `require` the page was given at first resolves them against
+    /// A page's `require` resolves names as Electron's does. A `file:` page's looks from the
+    /// folder of the page. Any other page (`app://`, `https:`) finds packages in the app's
+    /// `node_modules` and takes a relative path from the working directory (observed in
+    /// Electron 39.8.10). The `require` the page was given at first resolves everything against
     /// the working directory, and is replaced once the page's address is known.
     fn require_from(&mut self, url: &str) {
         let prefs = &self.prefs;
         if !preload::page_has_node(prefs) || prefs.sandbox {
             return;
         }
-        if let Some(folder) = preload::page_folder(url) {
-            let require = self.runtime.global_require_in(&folder);
-            let context = self.runtime.context();
-            let defined = preload::define_page_node(context, require, url, &folder);
-            api::define::report(context, defined);
-        }
+        let folder = preload::page_folder(url);
+        let require = match &folder {
+            Some(folder) => self.runtime.global_require_in(folder),
+            None => {
+                let app = self.runtime.global_require_in(&self.app_path.clone());
+                let cwd = self.runtime.global_require();
+                let context = self.runtime.context();
+                match preload::split_require(context, &app, &cwd) {
+                    Ok(require) => require,
+                    Err(error) => {
+                        verve::report(context, &error);
+                        app
+                    }
+                }
+            }
+        };
+        let context = self.runtime.context();
+        let defined = preload::define_page_node(context, require, url, folder.as_deref());
+        api::define::report(context, defined);
     }
 
     /// Takes what has arrived for the page and moves its load on.
