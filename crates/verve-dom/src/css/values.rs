@@ -596,6 +596,7 @@ input[type=date], input[type=time], input[type=datetime-local] { font-family: mo
 input[type=file] { padding: 0; border: 0 none; background-color: transparent }
 input[type=button], input[type=submit], input[type=reset], button { box-sizing: border-box; padding: 1px 6px; border: 2px outset #767676; background-color: #f0f0f0; text-align: center; white-space: pre }
 textarea { padding: 2px; border: 1px solid #767676; background-color: #fff; font-family: monospace; overflow: auto }
+textarea[wrap=off] { white-space: pre }
 select { box-sizing: border-box; padding: 0; border: 1px solid #767676; background-color: #fff; white-space: pre }
 select[multiple], select[size] { overflow-x: hidden; overflow-y: auto }
 progress { box-sizing: border-box; width: 10em; height: 1em; vertical-align: -0.2em }

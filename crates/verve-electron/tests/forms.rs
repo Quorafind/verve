@@ -19,7 +19,8 @@ four</textarea><span id="w" style="font:13.3333px Arial;white-space:pre">abc</sp
 <input id="fp" type="file" style="display:block;padding:5px"><button id="bt" onclick="document.getElementById('fi').click()">go</button>
 <select id="lb" multiple size="4" style="display:block"><option>A<option>B<option>C<option>D<option>E<option>F<option>G<option>H</select>
 <select id="ls" size="3" style="display:block"><option>A<option>B<option>C<option>D</select>
-<select id="lp" multiple size="4" style="display:block;height:200px;padding:6px;border:2px solid #000;line-height:20px"><option>A<option>B<option>C<option>D<option>E<option>F<option>G<option>H</select>"#;
+<select id="lp" multiple size="4" style="display:block;height:200px;padding:6px;border:2px solid #000;line-height:20px"><option>A<option>B<option>C<option>D<option>E<option>F<option>G<option>H</select>
+<textarea id="tn" wrap="off" rows="2" cols="8" style="display:block"></textarea>"#;
 
 const LISTEN: &str = r#"globalThis.heard = [];
 for (const kind of ['click', 'input', 'change', 'cancel']) {
@@ -1175,4 +1176,26 @@ fn a_list_box_that_takes_one_option_picks_one_whatever_is_held() {
         page.eval("document.getElementById('ls').selectedOptions.length"),
         "1"
     );
+}
+
+#[test]
+fn a_textarea_that_does_not_wrap_scrolls_along_its_line_to_keep_the_caret_in_sight() {
+    let page = launch();
+    page.eval("document.getElementById('tn').focus(); 0");
+    page.send(ToRendererInput::Text(
+        "abcdefghijklmnopqrstuvwxyz0123456789".into(),
+    ));
+    page.until("document.getElementById('tn').scrollLeft > 0", "true");
+    // The line is still one line: nothing wrapped, and the vertical scroll did not move.
+    assert_eq!(page.eval("document.getElementById('tn').scrollTop"), "0");
+    page.send(ToRendererInput::Key {
+        down: true,
+        key: Key {
+            key: "Home".into(),
+            code: String::new(),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        },
+    });
+    page.until("document.getElementById('tn').scrollLeft", "0");
 }

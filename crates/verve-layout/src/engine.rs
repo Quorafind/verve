@@ -375,7 +375,19 @@ impl LayoutEngine {
         if multiline {
             let top = pad_top + caret.y;
             wanted[1] = nearest_scroll(current[1], top, top + caret.height - client[1]);
-        } else {
+        }
+        // A field that does not wrap (an input, or a textarea with `wrap=off`) follows the caret
+        // along its line as well.
+        let wraps = state
+            .snapshot
+            .style(node, "white-space")
+            .is_none_or(|mode| {
+                matches!(
+                    mode.trim(),
+                    "normal" | "pre-wrap" | "pre-line" | "break-spaces"
+                )
+            });
+        if !multiline || !wraps {
             let right = caret.x + pad_left + pad_right - client[0];
             wanted[0] = nearest_scroll(current[0], caret.x, right);
         }
