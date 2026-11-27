@@ -290,10 +290,12 @@ impl DomElement {
         let mask = command.clip.map(|clip| ContentMask {
             bounds: in_window(origin, clip),
         });
-        // Text and pictures are the many shapes of a page: the ones outside the window or
+        // Text, boxes and pictures are the many shapes of a page: the ones outside the window or
         // outside their own clip are not asked of the text system or uploaded to the atlas.
         let seen = match &command.shape {
-            Shape::Glyphs { bounds, .. } => Some(Some(*bounds)),
+            Shape::Glyphs { bounds, .. }
+            | Shape::Fill { bounds, .. }
+            | Shape::Border { bounds, .. } => Some(Some(*bounds)),
             Shape::Picture {
                 bounds, visible, ..
             } => Some(visible.intersection(bounds)),
