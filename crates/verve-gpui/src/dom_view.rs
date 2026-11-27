@@ -34,7 +34,7 @@ use crate::plan::{self, Plan};
 use crate::popup;
 
 /// What is called as each frame of a window is built.
-type Drawn = Rc<dyn Fn(&Window)>;
+type Drawn = Rc<dyn Fn(&Window, Option<verve_electron::msg::Rect>)>;
 
 /// What a window tells the page under it: the wheel, for now.
 pub(crate) type Tell = Rc<dyn Fn(ToRendererInput)>;
@@ -435,8 +435,14 @@ pub fn white() -> Rgba {
 
 impl Render for DomView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hole = (self.state.borrow().popup.as_ref()).map(|popup| verve_electron::msg::Rect {
+            x: popup.rect.x,
+            y: popup.rect.y,
+            width: popup.rect.width,
+            height: popup.rect.height,
+        });
         if let Some(drawn) = &self.drawn {
-            drawn(window);
+            drawn(window, hole);
         }
         let mut page = div().size_full();
         // The keys go to the page through the window's keyboard handle, whose element this is.
@@ -473,7 +479,7 @@ impl Render for DomView {
         }
         let mut page = page
             .child(DomElement::new(Rc::clone(&self.state)))
-            .child(app_region::layer(&self.regions));
+            .child(app_region::layer(&self.regions, hole));
         if let Some(popup) = self.state.borrow().popup.as_ref() {
             page = page.child(popup::layer(popup));
         }

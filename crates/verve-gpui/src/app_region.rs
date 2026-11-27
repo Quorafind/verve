@@ -69,6 +69,14 @@ fn subtract(rect: Rect, hole: Rect) -> Vec<Rect> {
     .collect()
 }
 
+/// The rectangles a window is dragged by, less `hole`: the place of an open pop-up, which must be
+/// clickable even where the page says `drag`.
+pub fn drag_area_without(regions: &[AppRegion], hole: Option<Rect>) -> Vec<Rect> {
+    let mut all = regions.to_vec();
+    all.extend(hole.map(|rect| AppRegion { rect, drag: false }));
+    drag_area(&all)
+}
+
 /// The rectangles a window is dragged by.
 pub fn drag_area(regions: &[AppRegion]) -> Vec<Rect> {
     let mut area: Vec<Rect> = Vec::new();
@@ -93,8 +101,8 @@ fn bounds_of(rect: Rect) -> Bounds<Pixels> {
 }
 
 /// The layer that puts the drag area into a window's frame: it draws nothing.
-pub(crate) fn layer(regions: &[AppRegion]) -> impl IntoElement {
-    let area = drag_area(regions);
+pub(crate) fn layer(regions: &[AppRegion], hole: Option<Rect>) -> impl IntoElement {
+    let area = drag_area_without(regions, hole);
     canvas(
         move |_, window, _| {
             area.into_iter()
@@ -214,5 +222,18 @@ mod tests {
         let bar = rect(0., 0., 50., 10.);
         let area = drag_area(&[drag(bar), no_drag(rect(0., 20., 50., 10.))]);
         assert_eq!(area, vec![bar]);
+    }
+
+    #[test]
+    fn a_popup_over_a_drag_area_leaves_a_hole_in_it() {
+        let bar = drag(rect(0., 0., 100., 30.));
+        let area = drag_area_without(&[bar], Some(rect(10., 10., 20., 40.)));
+        let covers = |x: f32, y: f32| {
+            area.iter()
+                .any(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+        };
+        assert!(covers(5., 5.) && covers(50., 20.));
+        assert!(!covers(15., 15.), "the popup is not a place to drag from");
+        assert_eq!(drag_area_without(&[bar], None), drag_area(&[bar]));
     }
 }
