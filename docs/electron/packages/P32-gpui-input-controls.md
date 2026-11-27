@@ -85,7 +85,8 @@ GPUI 的动作/快捷键系统不要拦截按键：DomElement 不注册 action�
   - `replace_text_in_range` → `ToRendererInput::Text(text)`（提交）或 `Composition(End)`；
   - `unmark_text` → `Composition(End{committed: current})`；
   - `text_for_range`/`selected_text_range`/`marked_text_range` → 读最近一次快照里焦点字段的 `Draft`（UTF-8 ↔ UTF-16 换算）；
-  - `bounds_for_range` → 返回 `RendererView.ime_rect`（候选框跟随光标）；`character_index_for_point` → 用 P31 的文本命中。
+  - `bounds_for_range` → 返回 `RendererView.ime_rect`（候选框跟随光标）；`character_index_for_point` → 由壳用渲染器上次发布的字段字形算，不问渲染器（平台同步问，页面忙时渲染器不会答）：
+    `<input>` 里取离点最近的字符边界（没有文字的是 0），密码框和 `<textarea>` 是 `None`（后者的行要看点的 y）。
 - 焦点字段的光标位置变化时调用 `window.invalidate_character_coordinates()`。
 - `<input>` 内的组字效果（下划线）由本包画；`contenteditable` 的组字由 P24 负责 DOM 侧，绘制仍由本包按 `marked` 范围画下划线。
 
@@ -194,8 +195,12 @@ pub enum ControlKind {
   }
   pub struct SelectOption { pub value: String, pub label: String, pub selected: bool, pub disabled: bool, pub group: Option<String> }
   ```
-  列表框（`multiple` 或 `size>1`）把选项当作生成文字一行一项地排在框里（行距 = 行高 + 2，框 `overflow: clip`），`list` 就是这个行距；
-  其 `SelectOption.selected` 标出每个被选中的选项（多选可以有几个，没有选择时一个都没有，下拉框则总是显示第一项）。
+  列表框（`multiple` 或 `size>1`）把选项当作生成文字一行一项地排在框里（行距 = 行高 + 2，框 `overflow-x: hidden; overflow-y: auto`：列表框是滚动容器，滚轮和键盘滚到活动行都靠它），`list` 就是这个行距；
+  行在哪里由布局回答，不由 verve-dom 猜：`Document::set_list_row_provider` 装上的 `ListRowProvider` 对一个列表框答 `ListRows { top, pitch, height }`
+  （它的第一行未滚动时的顶，视口坐标；行距；显示行的内容框高），边框、内边距和作者的 `height` 都算在里面，指针命中的行和滚到活动行用它（一页的行数是 `size` 减一，`multiple` 没有 `size` 时按 4 行，来自 Chromium 的 `ListBoxSize() - 1`，没有观察过带作者 `height` 的框）；
+  键滚动靠文档自己做（同脚本设 `scrollTop`），不经 `Reveal`；列表框的 `PaintItem::Control` 画在框自己的滚动框里，`bounds` 是**内容框**（不是边框盒），选中行的底色从它的顶按行距往下排，所以随滚动移动，边框和内边距都算；
+  其 `SelectOption.selected` 标出每个被选中的选项（多选可以有几个，没有选择时一个都没有，下拉框则总是显示第一项）；
+  这是 DOM 自己的状态：没有 `selected` 属性又没被选过的列表框 `value` 是 `''`、`selectedIndex` 是 -1（观察：Electron 39.8.10，`p32f/lb2`），只有下拉框回落到第一项。
   `SelectOption` 不含 `hidden` 的选项；`<optgroup disabled>` 里的选项算 `disabled`。`PaintItem::Control` 另带 `look: ControlLook { accent, color, disabled }`（`accent-color`、文字色、是否禁用；矩形都在盒子的框架里）。
   `<button>` 和 `<input type=button|submit|reset>` 不是 `Control`：它们是带 UA 边框和背景的普通盒子，内容是普通行内文字（`value` 当作生成文字）。
   `disabled`、`:hover`、`:active` 由壳按 `Hitbox` 和 `Control` 的节点画；`disabled` 在 `look` 里，不进 `ControlKind`（壳画勾、滑块时要降低对比；文字和边框的颜色取自 UA 样式表的 `:disabled`）。
@@ -256,11 +261,16 @@ pub enum ControlKind {
   - 弹层的生命期在壳里：它的 select 不在了、被禁用、不再是下拉框或没有焦点，页面导航（节点号可能重复），窗口失去焦点或改变大小，都关闭；选项或位置变了则跟着更新；
     滚轮只在指针位于弹层上时转它；每次状态变化后重画窗口。
   - `verve_dom::TypeAhead` 是关着的 select 和弹层共用的预输入（1 秒内的字母成前缀，同一字母循环）；PageUp/PageDown 在关着的 select 上是 ±3 个选项（跳过禁用项）。
-- **乐观回显**：Shell 给每个发往渲染器的输入记下 `Isolate::send` 返回的任务号（`Hub::input` 改为返回它）。焦点字段的编辑键、文字和组字会在 Shell
-  的本地副本 `Echo { node, text, caret, anchor, marked, from }` 上同样应用，`from` 是最后一个未被看到的输入号；每个快照到达时：`RendererView.applied >= from`
-  则丢掉副本，用快照里的字段；否则重画时把副本叠在快照上（只改这个字段的文字和光标矩形，用 `Draft` 的编辑方法），并且仍在忙。
-  不追的情况：焦点变了、页面取消了 `keydown`（在追上后被纠正，可接受）、`maxlength`/`input` 事件改写值（追上后被纠正）、密码框以外的组字：
-  忙的时候组字只更新 `Echo.marked`，提交时把文字写进副本；渲染器追上后以快照为准。一次只回显一个字段；不回显的键（方向键以外的导航键、`Tab`）立刻丢掉副本以免失真。
+- **乐观回显**：`Hub::input` 和 `Hub::on_renderer` 返回 `Isolate::send` 给的任务号（`0` 是没有页面接）。壳（`verve-gpui/src/echo.rs`）为焦点的单行文字 `<input>`
+  记下发给它的编辑（可打印键、`Backspace`、`Delete`、方向键左右、`Home`、`End`、提交的文字）加任务号，按序存成一个表，不存字段副本；每个视图带 `applied`（页面已经跑到哪一号），
+  壳先丢掉 `job <= applied` 的编辑，剩下的在**这个视图里**的字段 `Draft` 副本上重放，重画这个字段的字形和光标矩形（字体、字号、基线、颜色取自这个字段自己的 `Glyphs` 项，
+  占位符的颜色换成字段的文字色），其余照视图画。所以页面追上时没有丢失也没有重复：追上的编辑已在视图里，不再重放。重放是视图每到一个、每多一个编辑重算一次，不是持续的状态。
+  **不回显，并且让回显停到页面追上它为止**（`blocked_until`）：组字（平台的标记文字要等页面有了才画，提交会变成什么只有页面知道；忙的时候没有下划线和候选字显示）、`<textarea>`、
+  有 `maxlength` 或有选区的字段、`type` 不是 text、search、url、tel、email、password 的字段、不是打字和左右、`Home`、`End` 的键（Ctrl/Alt/Meta 组合、Enter、Tab），指针的按下、松开和按住按键的移动（它们改选区），
+  焦点变化，以及主进程先过目的键（`before-input-event`，任务号是 `0`：主进程稍后以壳看不到的任务转交它，它自己不回显，已经记下的编辑留着（它们在任务序里排在它前面，在没跑过它的视图上重放仍然对），并等到下一个有号的输入被页面跑过才再记新的编辑）。
+  没有字形可取的字段（没有文字又没有占位符：没有字体）在页面答复第一次之前什么都不显示。字段已经滚动时回显不跟着滚。页面取消了 `keydown` 的，追上后被纠正。
+  回显属于一份文档：页面换了文档（`generation` 变）或视图的 `applied` 比上一个小（新的 isolate 从 1 数起）时，回显整个丢掉。
+  每次回显变了（键入、清掉）窗口重画一次，不等光标闪烁或下一个视图。
 - **文件拖入**：GPUI 的 `FileDropEvent::Entered { position, paths }` → `DragInput::Enter { data: ExternalDrag { files: paths, .. }, pointer }`；`Pending { position }`
   → `DragInput::Over`；`Submit { position }` → `DragInput::Drop`；`Exited` → `DragInput::Leave`。`pointer` 的 `x,y` 经与指针相同的 `input::local`
   换算，不带按键；目标节点由渲染器命中。`RendererView.drop_effect` 决定壳显示的拖放光标。`File` 对象的路径由 P24 的 `ExternalDrag` 给出。
