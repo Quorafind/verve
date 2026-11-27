@@ -13,12 +13,13 @@ use super::scope::matched_rules;
 use super::selector::MatchCache;
 use super::sheet::Declaration;
 use super::shorthand::{expansion, longhands, pending};
-use super::styler::Styler;
+use super::styler::{Features, Styler};
 use super::values::{
     FONT_LONGHANDS, font_longhands, format_px, is_inherited, resolve_custom, set_declared,
     substitute,
 };
 use super::{ROOT_FONT_SIZE, font_size_px};
+use crate::dom::marks::Touch;
 use crate::dom::{Dom, Namespace, NodeId};
 
 /// Where a sheet comes from, which decides first between two declarations.
@@ -82,9 +83,10 @@ pub type Style = HashMap<String, String>;
 
 /// Every node's properties, kept from one change to the next.
 ///
-/// Worked out whole when the stylesheets change, and otherwise only for the subtrees whose
-/// nodes changed — a class added, a child put in — each from its parent, since a selector can
-/// read a node's place among its siblings and everything it is in.
+/// Worked out whole when the stylesheets change, and otherwise only for what a change can
+/// reach — a class added, a child put in — each subtree from its parent, since a selector can
+/// read a node's place among its siblings and everything it is in. A cache that is not what a
+/// cascade from nothing gives is a bug: `tests/restyle_oracle.rs` holds it to that.
 ///
 /// Each node's properties are held by an `Arc`, so a copy — the snapshot a drawer reads —
 /// shares them, and a node worked out again gets a map of its own.
@@ -162,55 +164,91 @@ impl Computed {
     /// Cascades `styler` onto every node in the document.
     pub fn cascade(dom: &Dom, styler: &Styler) -> Self {
         let mut out = Computed::default();
-        out.subtree(dom, styler, dom.document, &Style::new());
+        out.subtree(
+            dom,
+            styler,
+            dom.document,
+            &Style::new(),
+            false,
+            &mut HashMap::new(),
+        );
         out.boxes.count(dom, &out.styles);
         out
     }
 
     /// Brings every style up to date with `changed`: everything again when the sheets are not
     /// the ones (`key`, a number that moves when they change) the styles were worked out from,
-    /// otherwise each changed node's subtree from its parent. Answers how many nodes were
-    /// worked out.
-    pub fn refresh(&mut self, dom: &Dom, styler: &Styler, key: u64, changed: &[NodeId]) -> usize {
+    /// otherwise only what a change can reach, as `touched` says each node of `changed` was
+    /// reached.
+    ///
+    /// A changed node is worked out again with everything below it, from its parent's style (a
+    /// selector can read any ancestor, so nothing below it is left out because a style came
+    /// out as it was). Its siblings are too when a selector reads them or counts them. An
+    /// ancestor, for the `:has()` it may be the subject of, is worked out alone and its subtree
+    /// only if its style changed, unless the rule goes on from it to what is beside or below it
+    /// (`.a:has(.x) > .b`); see [`Features`]. What is not reached is what it was.
+    pub fn refresh(
+        &mut self,
+        dom: &Dom,
+        styler: &Styler,
+        key: u64,
+        changed: &[NodeId],
+        touched: &HashMap<NodeId, Touch>,
+    ) -> Refreshed {
+        let mut refreshed = Refreshed::default();
         if self.key != Some(key) {
             self.styles.clear();
             self.pointer.clear();
             self.boxes.clear();
             self.key = Some(key);
-            let count = self.subtree(dom, styler, dom.document, &Style::new());
+            self.subtree(
+                dom,
+                styler,
+                dom.document,
+                &Style::new(),
+                false,
+                &mut refreshed.before,
+            );
             self.boxes.count(dom, &self.styles);
-            return count;
+            return refreshed;
         }
-        let mut roots: Vec<NodeId> = Vec::new();
-        for id in changed {
-            if !dom.exists(*id) || !dom.is_connected(*id) {
-                continue;
-            }
-            let root = dom.flat_parent(*id).unwrap_or(*id);
-            if !roots.contains(&root) {
-                roots.push(root);
-            }
-        }
-        // A root inside another root is worked out with it.
-        let outer: Vec<NodeId> = roots
-            .iter()
-            .copied()
-            .filter(|root| {
-                !roots
-                    .iter()
-                    .any(|other| other != root && dom.shadow_including_contains(*other, *root))
-            })
-            .collect();
-        let mut count = 0;
-        for root in outer {
+        let reached = reached(dom, styler.features(), changed, touched);
+        for (root, prune) in order(dom, reached) {
             let inherited = dom
                 .flat_parent(root)
                 .and_then(|parent| self.styles.get(&parent).map(|style| (**style).clone()))
                 .unwrap_or_default();
-            count += self.subtree(dom, styler, root, &inherited);
+            self.subtree(dom, styler, root, &inherited, prune, &mut refreshed.before);
         }
         self.boxes.count(dom, &self.styles);
-        count
+        refreshed
+    }
+
+    /// The nodes whose style is not the one `fresh`, a cascade from nothing, gives them: what an
+    /// incremental restyle that missed something leaves, for the tests to find. Nodes that
+    /// are in no tree are not looked at.
+    pub fn disagreements(&self, fresh: &Computed) -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = fresh
+            .styles
+            .iter()
+            .filter(|(id, style)| self.styles.get(id) != Some(style))
+            .map(|(id, _)| *id)
+            .collect();
+        let (mine, theirs) = (self.boxes.all(), fresh.boxes.all());
+        out.extend(
+            theirs
+                .iter()
+                .filter(|(key, made)| mine.get(key) != Some(made))
+                .map(|(key, _)| key.0),
+        );
+        out.extend(
+            mine.keys()
+                .filter(|key| !theirs.contains_key(key) && fresh.styles.contains_key(&key.0))
+                .map(|key| key.0),
+        );
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// Whether these styles were worked out from the sheets `key` stands for.
@@ -228,8 +266,18 @@ impl Computed {
         self.boxes.forget(ids);
     }
 
-    fn subtree(&mut self, dom: &Dom, styler: &Styler, root: NodeId, inherited: &Style) -> usize {
-        let mut count = 0;
+    /// Works out `root` and what is below it from `inherited`. With `prune`, the children of a
+    /// node whose style came out as it was are left alone. `before` gets the style each node had,
+    /// the first time the pass reaches it.
+    fn subtree(
+        &mut self,
+        dom: &Dom,
+        styler: &Styler,
+        root: NodeId,
+        inherited: &Style,
+        prune: bool,
+        before: &mut HashMap<NodeId, Option<Arc<Style>>>,
+    ) {
         // A node's style is shared with the children that inherit from it, not copied for each.
         let mut stack = vec![(root, Arc::new(inherited.clone()))];
         let root_font_size = self
@@ -255,9 +303,16 @@ impl Computed {
                     .or_insert_with(|| (Arc::clone(&inherited), Arc::new(inheritable(&inherited))));
                 (Arc::clone(shared), false, Vec::new())
             };
-            for child in dom.flat_children(id) {
-                stack.push((child, Arc::clone(&style)));
+            let old = self.styles.get(&id).cloned();
+            let same = old.as_ref().is_some_and(|old| **old == *style);
+            if !prune || !same {
+                for child in dom.flat_children(id) {
+                    stack.push((child, Arc::clone(&style)));
+                }
             }
+            // A style that came out as it was stays the one the snapshots already share.
+            let style = old.clone().filter(|_| same).unwrap_or(style);
+            before.entry(id).or_insert(old);
             // What is not rendered has no boxes.
             let rendered = style.get("display").is_none_or(|display| display != "none");
             for part in &styler.parts {
@@ -271,10 +326,238 @@ impl Computed {
             } else {
                 self.pointer.remove(&id);
             }
-            count += 1;
         }
-        count
     }
+}
+
+/// What a [`Computed::refresh`] did.
+#[derive(Default)]
+pub struct Refreshed {
+    /// The style each node it worked out had before, `None` for one that had none, by node.
+    pub before: HashMap<NodeId, Option<Arc<Style>>>,
+}
+
+/// What a change reaches: the roots to work out again.
+#[derive(Default)]
+struct Reached {
+    /// Worked out with everything below.
+    whole: Vec<NodeId>,
+    /// Worked out alone, and below only if the style came out different.
+    own: Vec<NodeId>,
+    seen_whole: HashSet<NodeId>,
+    seen_own: HashSet<NodeId>,
+    /// The parents whose children were all taken as siblings: a list of rows put in is each
+    /// other's siblings once, not once for each.
+    expanded: HashSet<NodeId>,
+    /// The elements whose siblings before them were taken, with `:has(+ x)`.
+    before: HashSet<NodeId>,
+}
+
+impl Reached {
+    fn whole(&mut self, id: NodeId) {
+        if self.seen_whole.insert(id) {
+            self.whole.push(id);
+        }
+    }
+
+    fn own(&mut self, id: NodeId) {
+        if self.seen_own.insert(id) {
+            self.own.push(id);
+        }
+    }
+
+    /// The elements `id` is among, worked out with everything below.
+    fn siblings(&mut self, dom: &Dom, id: NodeId) {
+        if let Some(parent) = dom.parent(id)
+            && self.expanded.insert(parent)
+        {
+            siblings(dom, id).for_each(|sibling| self.whole(sibling));
+        }
+    }
+
+    /// `id` is an element whose answer to `:has()`, `:empty` or `:active` may have moved: its own
+    /// style is worked out again, and what a rule goes on to from there when one does.
+    fn subject(&mut self, dom: &Dom, features: &Features, id: NodeId) {
+        if self.seen_own.contains(&id) || self.seen_whole.contains(&id) {
+            return;
+        }
+        if features.is_anchor(dom, id) {
+            self.whole(id);
+            if features.sibling {
+                self.siblings(dom, id);
+            }
+        } else {
+            self.own(id);
+        }
+    }
+
+    /// What `:has()` can make `id` change for: every element it is in, and with `:has(+ x)` the
+    /// siblings before it and before each of them.
+    fn above(&mut self, dom: &Dom, features: &Features, id: NodeId) {
+        if !features.has {
+            return;
+        }
+        let mut chain = vec![id];
+        // Matching reads the tree a node is in, and styles pass down the flat tree: both ways
+        // up reach the host of a shadow tree, and each may reach a node the other does not.
+        for up in [Dom::parent, Dom::flat_parent] {
+            let mut at = up(dom, id);
+            while let Some(ancestor) = at {
+                if !chain.contains(&ancestor) {
+                    chain.push(ancestor);
+                }
+                at = up(dom, ancestor);
+            }
+        }
+        for (n, &node) in chain.iter().enumerate() {
+            if n > 0 {
+                self.subject(dom, features, node);
+            }
+            if features.has_before && self.before.insert(node) {
+                for before in siblings(dom, node).take_while(|sibling| *sibling != node) {
+                    self.subject(dom, features, before);
+                }
+            }
+        }
+    }
+}
+
+/// The elements `id` is among, itself included: what `+`, `~` and `:nth-child` read.
+fn siblings(dom: &Dom, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    dom.parent(id)
+        .into_iter()
+        .flat_map(move |parent| dom.children(parent).iter().copied())
+        .filter(move |sibling| dom.get(*sibling).is_some_and(|node| node.is_element()))
+}
+
+/// What a change to `changed` can reach: the nodes themselves, their siblings when selectors
+/// read them, and what `:has()`, `:empty` and `:active` make of the elements around them. A
+/// node of `touched` did not change itself.
+fn reached(
+    dom: &Dom,
+    features: &Features,
+    changed: &[NodeId],
+    touched: &HashMap<NodeId, Touch>,
+) -> Reached {
+    let mut out = Reached::default();
+    for &id in changed {
+        if !dom.exists(id) || !dom.is_connected(id) {
+            continue;
+        }
+        let element = dom.get(id).is_some_and(|node| node.is_element());
+        // What a host's light children are slotted into, and what its slots show when they have
+        // none, follows them coming, going and changing their `slot`: the host is worked out
+        // whole, the shadow tree with it.
+        let host = if touched.get(&id) == Some(&Touch::Children) {
+            Some(id)
+        } else {
+            dom.parent(id)
+        };
+        if let Some(host) = host.filter(|host| dom.shadow_root(*host).is_some()) {
+            out.whole(host);
+        }
+        // Options come, go and move in their select: which of them is chosen follows, and
+        // `option:checked` is on another one. The select is worked out whole.
+        if let Some(select) = select_of(dom, id) {
+            out.whole(select);
+        }
+        match touched.get(&id) {
+            None => {
+                out.whole(id);
+                if element && features.sibling {
+                    out.siblings(dom, id);
+                }
+            }
+            Some(Touch::Subject) => out.subject(dom, features, id),
+            Some(Touch::Children) => {
+                // The new child, if there is one, is a changed node of its own; the ones that
+                // were there are counted differently, and the element may be empty or not.
+                if features.sibling && out.expanded.insert(id) {
+                    dom.children(id)
+                        .iter()
+                        .filter(|child| dom.get(**child).is_some_and(|node| node.is_element()))
+                        .for_each(|child| out.whole(*child));
+                }
+                if features.has || features.empty {
+                    out.subject(dom, features, id);
+                }
+            }
+        }
+        // A text that gains or loses its data makes its parent empty or not.
+        if !element
+            && features.empty
+            && let Some(parent) = dom.parent(id)
+        {
+            out.subject(dom, features, parent);
+        }
+        if element || features.empty {
+            out.above(dom, features, id);
+        }
+    }
+    out
+}
+
+/// The `<select>` whose chosen option a change to `id` can move: `id` is it, an `<optgroup>` or
+/// an `<option>` of it, or the parent of one that came or went.
+fn select_of(dom: &Dom, id: NodeId) -> Option<NodeId> {
+    let tag = |id: NodeId| dom.get(id).and_then(|node| node.tag());
+    let mut at = Some(id);
+    for _ in 0..3 {
+        let node = at?;
+        match tag(node) {
+            Some("select") => return Some(node),
+            Some("option" | "optgroup") => at = dom.parent(node),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The roots of what `reached` names, as (node, whether to leave what is below alone when its
+/// style came out as it was), ancestors first: a root that is inside another that is worked out
+/// whole is left out, and a root is worked out from the style of its parent as it is by then.
+fn order(dom: &Dom, reached: Reached) -> Vec<(NodeId, bool)> {
+    let Reached {
+        whole,
+        own,
+        seen_whole,
+        ..
+    } = reached;
+    let inside = |id: NodeId| {
+        let mut at = dom.flat_parent(id);
+        while let Some(up) = at {
+            if seen_whole.contains(&up) {
+                return true;
+            }
+            at = dom.flat_parent(up);
+        }
+        false
+    };
+    let depth = |id: NodeId| {
+        let mut depth = 0;
+        let mut at = dom.flat_parent(id);
+        while let Some(up) = at {
+            depth += 1;
+            at = dom.flat_parent(up);
+        }
+        depth
+    };
+    let mut roots: Vec<(usize, NodeId, bool)> = Vec::new();
+    for id in whole {
+        if !inside(id) {
+            roots.push((depth(id), id, false));
+        }
+    }
+    for id in own {
+        if !seen_whole.contains(&id) && !inside(id) {
+            roots.push((depth(id), id, true));
+        }
+    }
+    roots.sort_by_key(|(depth, ..)| *depth);
+    roots
+        .into_iter()
+        .map(|(_, id, prune)| (id, prune))
+        .collect()
 }
 
 /// The style of one node, worked out along its ancestors from the root: what

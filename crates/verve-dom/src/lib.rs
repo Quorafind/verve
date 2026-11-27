@@ -24,6 +24,7 @@
 //! (`createEl`, `setText`, its user agent and `app://obsidian.md`) is left to the embedder,
 //! which can add methods to any class with [`host::extend`].
 
+mod absorb;
 mod animation;
 mod bind;
 pub mod canvas;
@@ -73,7 +74,6 @@ pub use window_state::{Align, FontData, FontFaceId, FontOutcome, FontProvider, S
 use std::cell::{Ref, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use boa_engine::{Context, JsResult, JsValue, js_string};
 
@@ -370,71 +370,6 @@ impl Document {
     pub fn computed(&self) -> Ref<'_, Computed> {
         self.absorb();
         Ref::map(self.view.borrow(), |view| &view.computed)
-    }
-
-    /// Styles and partitions brought up to date with what the document says changed.
-    pub(crate) fn absorb(&self) {
-        let mut state = self.state.borrow_mut();
-        let state = &mut *state;
-        let styler = state.styler();
-        let key = state.sheets_key;
-        let changes = state.dom.take_changes();
-        let mut view = self.view.borrow_mut();
-        let full = !view.computed.is_fresh(key);
-        if changes.nodes.is_empty() && !full {
-            return;
-        }
-        let before = view.computed.clone();
-        view.computed
-            .refresh(&state.dom, &styler, key, &changes.nodes);
-        let dom = &state.dom;
-        let mut restyled = Vec::new();
-        if full {
-            view.restyled_all = true;
-            for id in dom.subtree(dom.document) {
-                if before.cascaded(id) != view.computed.cascaded(id) {
-                    restyled.push(id);
-                }
-            }
-        } else {
-            for root in dom.diff_roots(&changes.nodes) {
-                for id in dom.subtree(root) {
-                    let old = before.cascaded(id);
-                    let new = view.computed.cascaded(id);
-                    let same = match (&old, &new) {
-                        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    if !same {
-                        restyled.push(id);
-                    }
-                }
-            }
-        }
-        for id in &changes.nodes {
-            if dom.exists(*id) {
-                view.changed.insert(*id);
-                let partition = dom.partition_of(*id);
-                view.partitions.insert(partition);
-                if let Some(parent) = dom.parent(*id) {
-                    let partition = dom.partition_of(parent);
-                    view.partitions.insert(partition);
-                }
-            }
-        }
-        // A box that is not what it was looks different, though its element may not.
-        restyled.extend(view.computed.take_pseudo_changes());
-        let began = animation::restyle(state, &mut view.computed, &styler, &before, &restyled);
-        restyled.extend(began);
-        let dom = &state.dom;
-        for id in restyled {
-            if dom.exists(id) {
-                view.restyled.insert(id);
-                let partition = dom.partition_of(id);
-                view.partitions.insert(partition);
-            }
-        }
     }
 
     /// Draws `node`'s subtree as a view of its own: a change inside it marks only it dirty (see
@@ -812,8 +747,7 @@ impl Document {
             pointer_allowed && self.fire(runtime, target, "MouseEvent", "mousedown", &init);
         {
             let mut state = self.state.borrow_mut();
-            state.dom.active = Some(target);
-            state.dom.mark(target);
+            state.set_active(Some(target));
         }
         self.view.borrow_mut().pressed = Some(target);
         if allowed && pointer.button <= 2 {
@@ -893,9 +827,7 @@ impl Document {
         self.fire(runtime, target, "MouseEvent", "mouseup", &init);
         {
             let mut state = self.state.borrow_mut();
-            if let Some(active) = state.dom.active.take() {
-                state.dom.mark(active);
-            }
+            state.set_active(None);
         }
         self.range_changed(runtime);
         let pressed = self.view.borrow_mut().pressed.take();

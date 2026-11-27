@@ -1,7 +1,7 @@
 //! What the host marks on nodes: those it holds itself, those drawn as views of their own, and
 //! the `<script>`s that have run or never will.
 
-use super::{Dom, NodeId};
+use super::{Dom, Node, NodeId};
 
 impl Dom {
     /// The host holds `id` itself: it is never reclaimed.
@@ -75,21 +75,60 @@ impl Dom {
     }
 }
 
+/// How a node that is marked changed was reached when it did not change itself: what the restyle
+/// has to do about it is less than for a node whose own state changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Touch {
+    /// Only its list of children changed: a child came or went.
+    Children,
+    /// Only what a selector asks of it from outside changed (the button is held down on
+    /// something inside it, for `:active`): its own style is worked out again, and what is below
+    /// it only if that came out different.
+    Subject,
+}
+
 impl Dom {
-    /// The subtrees to compare after `nodes` changed: each node's parent's, and a subtree inside
-    /// another one only with it (a focus change marks a chain of ancestors, each in the next).
-    pub fn diff_roots(&self, nodes: &[NodeId]) -> Vec<NodeId> {
-        let mut roots: Vec<NodeId> = nodes
-            .iter()
-            .map(|root| self.parent(*root).unwrap_or(*root))
-            .collect();
-        roots.sort_unstable();
-        roots.dedup();
-        let outer = |root: &&NodeId| {
-            !roots
-                .iter()
-                .any(|other| other != *root && self.shadow_including_contains(*other, **root))
-        };
-        roots.iter().filter(outer).copied().collect()
+    /// Marks `id` changed in its list of children only: a child came or went.
+    pub fn mark_children(&mut self, id: NodeId) {
+        self.mark_touched(id, Touch::Children);
+    }
+
+    /// Marks `id` changed for the selectors that name it as their subject only: see
+    /// [`Touch::Subject`].
+    pub fn mark_subject(&mut self, id: NodeId) {
+        self.mark_touched(id, Touch::Subject);
+    }
+
+    /// Marks `id` changed as `how`; a node that is marked in two ways is changed all over.
+    fn mark_touched(&mut self, id: NodeId, how: Touch) {
+        let keep = !self.changed_set.contains(&id) || self.touched.get(&id) == Some(&how);
+        self.mark(id);
+        if keep {
+            self.touched.insert(id, how);
+        }
+    }
+
+    /// The button is held down on `now` (or let go, `None`): marks it and the one it was held on
+    /// changed so `:active` is applied or taken off. With `ancestors`, the elements they are in
+    /// are marked too, since `:active` is true for each of them.
+    pub fn set_active(&mut self, now: Option<NodeId>, ancestors: bool) {
+        let before = std::mem::replace(&mut self.active, now);
+        for end in [before, now].into_iter().flatten() {
+            if self.exists(end) {
+                self.mark(end);
+            }
+        }
+        if !ancestors {
+            return;
+        }
+        for end in [before, now].into_iter().flatten() {
+            let mut at = self.parent(end);
+            while let Some(id) = at {
+                if self.get(id).is_some_and(Node::is_element) {
+                    self.mark_subject(id);
+                }
+                at = self.parent(id);
+            }
+        }
     }
 }

@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Page, on_page};
+use common::{Page, on_page, style, styled};
 use verve_dom::Options;
 
 #[test]
@@ -153,10 +153,9 @@ fn a_focus_move_restyles_the_cards_it_leaves_and_reaches_and_not_the_common_ance
     });
 }
 
-/// Chromium answers green after the box is checked; the restyle does not reach the `:has()`
-/// subject's own style yet (P33's invalidation does), so the cache answers the old colour.
+/// Chromium answers green after the box is checked: the restyle reaches the `:has()` subject,
+/// which is an ancestor of what changed.
 #[test]
-#[ignore = "P33: :has() invalidation"]
 fn a_has_rule_restyles_the_subject_when_something_inside_it_changes() {
     on_page(|| {
         let mut page = Page::new(Options::default());
@@ -179,4 +178,209 @@ fn a_has_rule_restyles_the_subject_when_something_inside_it_changes() {
         );
         assert_eq!(out, "rgb(0, 0, 0)|rgb(0, 255, 0)");
     });
+}
+
+/// The colours of the elements `read` lists (`-` for one that is not there yet), before and after `change`, from a page whose
+/// style sheet is `sheet` and whose body is `html`.
+fn colours(sheet: &str, html: &str, change: &str, read: &str) -> String {
+    let source = format!(
+        r"
+        (() => {{
+          const style = document.createElement('style');
+          style.textContent = {sheet:?};
+          document.head.append(style);
+          const host = document.createElement('div');
+          host.innerHTML = {html:?};
+          document.body.append(host);
+          const read = () => [{read}].map((e) => (e ? getComputedStyle(e).color : '-')).join(',');
+          const before = read();
+          {change}
+          return before + '|' + read();
+        }})()
+        "
+    );
+    on_page(move || Page::new(Options::default()).eval(&source))
+}
+
+const BLACK: &str = "rgb(0, 0, 0)";
+const RED: &str = "rgb(255, 0, 0)";
+
+#[test]
+fn a_descendant_rule_follows_a_class_put_on_an_ancestor() {
+    let out = colours(
+        ".on .x { color: red }",
+        "<div id=p><div><span class=x></span></div></div>",
+        "host.querySelector('#p').className = 'on';",
+        "host.querySelector('.x')",
+    );
+    assert_eq!(out, format!("{BLACK}|{RED}"));
+}
+
+#[test]
+fn a_sibling_rule_reaches_the_next_sibling_and_a_structural_one_the_rest() {
+    let out = colours(
+        ".a + .b { color: red } .b:first-child { color: red }",
+        "<div id=p><i class=a></i><i class=b></i></div>",
+        "host.querySelector('.a').remove();",
+        "host.querySelector('.b')",
+    );
+    // With `.a` gone `.b` is the first child, whose rule says red; the sibling rule no longer
+    // matches it.
+    assert_eq!(out, format!("{RED}|{RED}"));
+    let out = colours(
+        ".a + .b { color: red }",
+        "<div id=p><i class=a></i><i class=b></i></div>",
+        "host.querySelector('.a').className = 'z';",
+        "host.querySelector('.b')",
+    );
+    assert_eq!(out, format!("{RED}|{BLACK}"));
+}
+
+#[test]
+fn an_empty_rule_restyles_the_element_that_gets_its_first_child() {
+    let out = colours(
+        ".box:empty { color: red }",
+        "<div class=box></div>",
+        "host.querySelector('.box').append(document.createElement('i'));",
+        "host.querySelector('.box')",
+    );
+    assert_eq!(out, format!("{RED}|{BLACK}"));
+}
+
+#[test]
+fn a_value_inherited_reaches_what_is_below_the_changed_element() {
+    let out = colours(
+        ".p { color: red }",
+        "<div id=p><div><span class=x></span></div></div>",
+        "host.querySelector('#p').className = 'p';",
+        "host.querySelector('.x')",
+    );
+    assert_eq!(out, format!("{BLACK}|{RED}"));
+}
+
+#[test]
+fn a_child_put_in_is_styled_from_its_parent() {
+    let out = colours(
+        ".p { color: red }",
+        "<div id=p class=p><i class=old></i></div>",
+        "host.querySelector('#p').append(document.createElement('b'));",
+        "host.querySelector('#p b'), host.querySelector('.old')",
+    );
+    assert_eq!(out, format!("-,{RED}|{RED},{RED}"));
+}
+
+const BLUE: &str = "rgb(0, 0, 255)";
+
+/// The five cases a restyle that stops below an element whose own style came out the same gets
+/// wrong, each on a sheet with no combinator: a restyle that works out only what a change
+/// reaches has to reach what is below the changed element all the same.
+#[test]
+fn a_subtree_changed_out_of_the_page_is_styled_when_it_is_put_back() {
+    let out = colours(
+        ".a { color: red } .b { color: blue }",
+        "<div id=list><div id=row><span class=a></span></div></div>",
+        "const row = host.querySelector('#row'); row.remove(); read();
+         row.firstChild.className = 'b'; read(); host.querySelector('#list').append(row);",
+        "host.querySelector('span')",
+    );
+    assert_eq!(out, format!("{RED}|{BLUE}"));
+}
+
+#[test]
+fn a_field_set_that_is_disabled_reaches_its_inputs() {
+    let out = colours(
+        "input:disabled { color: red }",
+        "<fieldset id=fs><input></fieldset>",
+        "host.querySelector('#fs').setAttribute('disabled', '');",
+        "host.querySelector('input')",
+    );
+    assert_eq!(out, format!("{BLACK}|{RED}"));
+}
+
+#[test]
+fn an_editing_host_reaches_what_it_holds() {
+    let out = colours(
+        "p:read-write { color: red }",
+        "<div id=ed><p></p></div>",
+        "host.querySelector('#ed').setAttribute('contenteditable', 'true');",
+        "host.querySelector('p')",
+    );
+    assert_eq!(out, format!("{BLACK}|{RED}"));
+}
+
+#[test]
+fn the_chosen_option_is_styled_as_chosen() {
+    let out = colours(
+        "option:checked { color: red }",
+        "<select id=s><option>a</option><option>b</option></select>",
+        "host.querySelector('#s').selectedIndex = 1;",
+        "host.querySelectorAll('option')[1]",
+    );
+    assert_eq!(out, format!("{BLACK}|{RED}"));
+}
+
+#[test]
+fn what_a_slot_falls_back_to_is_styled_when_the_last_node_leaves_it() {
+    let out = colours(
+        "b { color: red }",
+        "<i slot=a></i>",
+        "const root = host.attachShadow({ mode: 'open' });
+         root.innerHTML = '<style>b { color: red }</style><slot name=a><b>fallback</b></slot>'; read();
+         host.querySelector('i').remove();",
+        "host.shadowRoot && host.shadowRoot.querySelector('b')",
+    );
+    assert!(out.ends_with(&format!("|{RED}")), "{out}");
+}
+
+#[test]
+fn the_root_font_size_reaches_what_is_in_rem() {
+    on_page(|| {
+        let mut page = styled(
+            "body { font-size: 14px } p { font-size: 1rem } html.big { font-size: 20px }",
+            "<p id=p></p>",
+        );
+        assert_eq!(style(&mut page, "p", "font-size"), "16px");
+        page.eval("document.documentElement.classList.add('big')");
+        assert_eq!(style(&mut page, "p", "font-size"), "20px");
+    });
+}
+
+#[test]
+fn an_empty_rule_follows_the_data_of_a_text_in_the_element() {
+    let out = colours(
+        ".badge:empty { color: red }",
+        "<span class=badge></span>",
+        "const b = host.querySelector('.badge'); const t = document.createTextNode('');
+         b.append(t); read(); t.data = '3';",
+        "host.querySelector('.badge')",
+    );
+    assert_eq!(out, format!("{RED}|{BLACK}"));
+}
+
+/// A rule that goes on from what `:has()` is on (`.card:has(.x) > .title`) reaches what is below
+/// and beside the subject, and one that stops at the subject restyles only the subject.
+#[test]
+fn a_has_rule_that_goes_on_from_its_subject_restyles_what_it_reaches() {
+    let out = colours(
+        ".card:has(.x) > .title { color: red }",
+        "<div class=card><div class=title></div><div class=body><i class=y></i></div></div>",
+        "host.querySelector('.y').className = 'x';",
+        "host.querySelector('.title')",
+    );
+    assert_eq!(out, format!("{BLACK}|{RED}"));
+}
+
+/// Sibling rules read the DOM's siblings: a slotted node and the one after it are not in the
+/// same slot.
+#[test]
+fn a_sibling_rule_reaches_the_next_sibling_though_it_is_in_another_slot() {
+    let out = colours(
+        ".x + .y { color: red }",
+        "<i slot=a class=x></i><i slot=b class=y></i>",
+        "const root = host.attachShadow({ mode: 'open' });
+         root.innerHTML = '<slot name=a></slot><slot name=b></slot>'; read();
+         host.querySelector('.x').classList.remove('x');",
+        "host.querySelector('.y')",
+    );
+    assert_eq!(out, format!("{RED}|{BLACK}"));
 }
