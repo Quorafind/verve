@@ -63,6 +63,11 @@ struct State {
     /// Where the boxes are on the screen and what the questions about geometry read: worked out
     /// when first asked, so that a scroll that moves frames only does not place the boxes.
     located: OnceLock<Located>,
+    /// The places the painter reads (`paint_rect`, `frame`, `content`) of the last layout. A scroll
+    /// that moves frames only changes none of them, so it is kept when `located` is dropped and a
+    /// chunk repaint after a scroll places nothing. Its `rect` and `offset` may be stale: only the
+    /// painter reads it.
+    painted: Arc<Placed>,
     /// How far each box was scrolled (clamped) when the list was made, by box; and which boxes
     /// are frames. A scroll that moves frames only is a new table of offsets over the same items.
     offsets: Vec<[f32; 2]>,
@@ -89,7 +94,7 @@ struct State {
 
 /// The boxes of a layout where the offsets put them.
 struct Located {
-    placed: Placed,
+    placed: Arc<Placed>,
     /// The lines of every block of inline content, placed on the screen.
     blocks: Vec<Placement>,
     /// The border box of an inline element on each line it has content on.
@@ -100,7 +105,7 @@ struct Located {
 impl State {
     fn located(&self) -> &Located {
         self.located.get_or_init(|| {
-            let placed = place(&self.tree, &self.laid, &self.scrollers, &self.scroll);
+            let placed = Arc::new(place(&self.tree, &self.laid, &self.scrollers, &self.scroll));
             let blocks = placements(&self.tree, &self.laid, |index| placed.rect[index]);
             let spans = query::span_rects(&blocks);
             let rects = rects_of(&self.tree, &self.laid, &placed, &spans, &self.drawings);
@@ -284,7 +289,7 @@ impl LayoutEngine {
         };
         let scroll = snapshot.scroll_offsets.clone();
         let placing = trace::span("layout", "place");
-        let placed = place(&tree, &laid, &scrollers, &scroll);
+        let placed = Arc::new(place(&tree, &laid, &scrollers, &scroll));
         let blocks = placements(&tree, &laid, |index| placed.rect[index]);
         drop(placing);
         let ranks = OnceLock::new();
@@ -312,7 +317,7 @@ impl LayoutEngine {
         let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
         let located = OnceLock::from(Located {
             rects: rects_of(&tree, &laid, &placed, &spans, &drawings),
-            placed,
+            placed: placed.clone(),
             blocks,
             spans,
         });
@@ -321,6 +326,7 @@ impl LayoutEngine {
             key,
             snapshot: snapshot.clone(),
             located,
+            painted: placed,
             offsets,
             frames,
             sticky,
@@ -361,7 +367,8 @@ impl LayoutEngine {
                 return None;
             }
         }
-        let placed = &state.located().placed;
+        // The places the painter reads are the ones of the last layout, whatever scrolled since.
+        let placed = &*state.painted;
         let selection = HashMap::new();
         let text = Text {
             measurer: &*self.measurer,
@@ -395,7 +402,12 @@ impl LayoutEngine {
         let Some(state) = self.state.take() else {
             return false;
         };
-        let placed = place(&state.tree, &state.laid, &state.scrollers, &state.scroll);
+        let placed = Arc::new(place(
+            &state.tree,
+            &state.laid,
+            &state.scrollers,
+            &state.scroll,
+        ));
         let blocks = placements(&state.tree, &state.laid, |index| placed.rect[index]);
         let selection = self.selection_boxes(&state.snapshot, &blocks, &state.ranks);
         let text = Text {
@@ -436,10 +448,11 @@ impl LayoutEngine {
         self.state = Some(State {
             located: OnceLock::from(Located {
                 rects: rects_of(&state.tree, &state.laid, &placed, &spans, &state.drawings),
-                placed,
+                placed: placed.clone(),
                 blocks,
                 spans,
             }),
+            painted: placed,
             offsets,
             frames,
             list,

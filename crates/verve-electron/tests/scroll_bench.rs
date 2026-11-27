@@ -61,10 +61,12 @@ fn percentile(times: &mut [f32], at: f32) -> f32 {
 }
 
 fn report(what: &str, mut times: Vec<f32>) {
+    // The first iteration alone: a one-off cost of the first run shows apart from a real path.
+    let first = times.first().copied().unwrap_or(0.);
     let (p50, p95) = (percentile(&mut times, 0.5), percentile(&mut times, 0.95));
     let max = times.last().copied().unwrap_or(0.);
     println!(
-        "{what}: n {} p50 {p50:.3} ms p95 {p95:.3} ms max {max:.3} ms",
+        "{what}: n {} p50 {p50:.3} ms p95 {p95:.3} ms max {max:.3} ms (first {first:.3} ms)",
         times.len()
     );
 }

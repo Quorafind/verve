@@ -520,6 +520,48 @@ fn a_hover_after_a_scroll_is_what_a_layout_from_nothing_gives() {
     });
 }
 
+/// The first hover after a scroll paints the chunks of the rows from the places the last layout
+/// gave them (a scroll of frames moves none of them), so it places nothing, and the list is the
+/// one a layout from nothing gives.
+#[test]
+fn the_first_hover_after_a_scroll_places_nothing() {
+    on_page(|| {
+        // A sticky box places the boxes again for every scroll.
+        let mut page = Kept::of(&page(false).replace("position: sticky; top: 0;", ""));
+        page.edit("document.querySelectorAll('#scroller .row')[10].id = 'r10';");
+        for (n, top) in [150., 20., 70.].into_iter().enumerate() {
+            scrolled(
+                &mut page,
+                &format!("document.getElementById('scroller').scrollTop = {top};"),
+            );
+            assert!(!page.engine.is_placed(), "the scroll placed the page");
+            let selector = ["#r10", "#scroller .leaf", "#r10"][n];
+            let node = {
+                let dom = page.document.dom();
+                dom.query(dom.document, selector).unwrap()
+            };
+            page.document
+                .hover(&mut page.runtime, Some(node), &Pointer::default());
+            let update = page.document.update();
+            let stats = page
+                .engine
+                .update_with_stats(&update.snapshot, &update.changes);
+            assert!(stats.changed && !stats.moved, "step {n}: {stats:?}");
+            assert_eq!(stats.relayout_nodes, 0, "step {n}");
+            assert!(stats.rebuilt_chunks >= 1, "step {n}: {stats:?}");
+            assert!(
+                !page.engine.is_placed(),
+                "the first hover after the scroll {n} placed the page"
+            );
+            // A layout from nothing: an engine that has laid out the snapshot before the hover
+            // would take the empty `Changes` for "nothing changed" and miss it.
+            let mut fresh = engine();
+            fresh.update_with_stats(&update.snapshot, &Changes::default());
+            same(&page.engine, &fresh).unwrap_or_else(|why| panic!("step {n}: {why}"));
+        }
+    });
+}
+
 #[test]
 fn a_background_change_rebuilds_the_one_chunk_it_is_in() {
     on_page(|| {
