@@ -265,13 +265,14 @@ fn inside_an_atom(tree: &BoxTree, index: usize) -> bool {
     false
 }
 
-/// Whether the box is a block that lays its own lines out and holds nothing but them: not an
-/// anonymous box, not an atomic inline, no box inside, not a control.
+/// Whether the box is a block that lays its own lines out and holds nothing but them and the
+/// atomic inlines in them: not an anonymous box, not an atomic inline, no other box inside, not a
+/// control.
 fn holder_candidate(tree: &BoxTree, index: usize) -> bool {
     let node = &tree.boxes[index];
     !node.anonymous
         && !node.atomic
-        && node.children.is_empty()
+        && node.children.iter().all(|child| tree.boxes[*child].atomic)
         && !node.props.draws_itself
         && tree.taffy.get_node_context(node.taffy).is_some()
 }
@@ -307,7 +308,10 @@ pub(crate) fn reread(
         if !node.props.same_but_looks(&props) {
             return None;
         }
-        let parts = builder.reread_inline(node.node, &props)?;
+        let atoms: Vec<_> = (node.children.iter())
+            .map(|&child| (tree.boxes[child].node, child))
+            .collect();
+        let parts = builder.reread_inline(node.node, &props, &atoms)?;
         out.push(Reread {
             index,
             parts,
@@ -349,6 +353,16 @@ pub(crate) fn install(
         let mut ifc = Ifc::new(measurer.clone(), parts);
         ifc.intrinsic = props.intrinsic;
         let taffy = tree.boxes[index].taffy;
+        // The atoms are the ones the block had, and no edit of its content touched them: they
+        // keep the sizes they were given, so none is laid out again for the room it is in.
+        if let Some(old) = tree.taffy.get_node_context(taffy)
+            && old.atoms.len() == ifc.atoms.len()
+        {
+            for (atom, was) in ifc.atoms.iter_mut().zip(&old.atoms) {
+                (atom.size, atom.baseline, atom.avail) = (was.size, was.baseline, was.avail);
+                (atom.max_width, atom.min_width) = (was.max_width, was.min_width);
+            }
+        }
         tree.boxes[index].props = props;
         let _ = tree.taffy.set_node_context(taffy, Some(ifc));
         let mut at = Some(index);

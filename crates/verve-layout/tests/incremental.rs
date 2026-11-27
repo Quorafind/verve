@@ -51,6 +51,7 @@ const MORE: &str = r##"
   <div style="width: 200px"><span id="ib" class="leaf" style="display: inline-block">one two three four five six seven eight nine ten eleven twelve</span> tail</div>
   <div>a <span style="display: inline-block; width: 100px; vertical-align: top"><p class="leaf" style="margin: 0">x</p></span> b</div>
   <div id="next">next</div>
+  <div style="width: 220px"><span class="leaf">beside</span> <span style="display: inline-block; padding: 0 4px">badge <span class="leaf">in</span></span> <img style="width: 12px; height: 12px" alt=""> and <span style="display: inline-flex">flex</span> more</div>
   <div style="width: 200px"><div style="padding: 5%; border: 1px solid #aaa"><span class="leaf">percent padding</span></div></div>
   <div style="position: relative; width: 150px"><div><span class="leaf">wrapper</span><div style="position: absolute">ghost</div></div></div>
   <img style="width: 80px; aspect-ratio: 2 / 1" alt="ratio">
@@ -780,6 +781,35 @@ fn an_edit_beside_atoms_leaves_them_as_a_layout_from_nothing_has_them() {
             "document.getElementById('t').textContent = 'short';",
             "document.getElementById('in').textContent = 'percent atom grows to wrap over lines';",
             "document.getElementById('t').textContent = 'beside again';",
+        ] {
+            let stats = page.edit(script);
+            // Only the edit inside an atom is made again from nothing: the others read the one
+            // block, which does not lay its atoms out again.
+            if script.contains("'in'") {
+                assert_eq!(stats.relayout_nodes, page.from_scratch, "{script}");
+            } else {
+                assert!(stats.relayout_nodes < page.from_scratch, "{script}");
+            }
+        }
+    });
+}
+
+/// An atomic inline that came or went, or moved, in a block that holds some: the block is not
+/// the one that was read, and what is laid out is what a layout from nothing gives.
+#[test]
+fn atoms_that_came_went_or_moved_are_what_a_layout_from_nothing_has() {
+    on_page(|| {
+        let mut page = small(
+            r##"<div id="d" style="width: 220px"><span id="t" class="leaf">text</span>
+<span id="a" style="display: inline-block">badge one two</span> <img id="i" style="width: 20px; height: 10px" alt=""> tail</div>"##,
+        );
+        for script in [
+            "document.getElementById('t').insertAdjacentHTML('afterend', '<span style=\"display: inline-block\">new atom</span>');",
+            "document.getElementById('i').remove();",
+            "const d = document.getElementById('d'); d.insertBefore(document.getElementById('a'), d.firstChild);",
+            "document.getElementById('a').style.display = 'inline';",
+            "document.getElementById('a').style.display = 'inline-block';",
+            "document.getElementById('t').textContent = 'beside the atoms once more';",
         ] {
             page.edit(script);
         }
