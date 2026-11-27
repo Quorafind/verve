@@ -180,6 +180,7 @@ impl App {
             hub.set_overlay(Arc::new(verve_asar::AsarOverlay::new(
                 verve_asar::AsarOptions {
                     validate_integrity: false,
+                    header_check: None,
                     on_integrity_failure: None,
                     disabled: false,
                 },

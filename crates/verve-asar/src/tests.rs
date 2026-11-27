@@ -2,10 +2,12 @@
 
 use sha2::{Digest, Sha256};
 use verve::encoding::hex;
-use verve::vfs::Kind;
+use verve::vfs::{Kind, Overlay as _};
 
 use crate::archive::{Archive, AsarError, Entry, Place};
-use crate::overlay::AsarOptions;
+use std::sync::Arc;
+
+use crate::overlay::{AsarOptions, AsarOverlay, HeaderCheck};
 
 #[path = "../tests/support/mod.rs"]
 mod support;
@@ -263,11 +265,168 @@ fn the_header_hash_is_the_sha256_of_the_json() {
     let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
     let expected = hex(&Sha256::digest(&bytes[16..16 + json_len]));
     assert_eq!(
-        Archive::open(&at, &options(false))
-            .unwrap()
-            .header_hash()
-            .unwrap(),
+        Archive::open(&at, &options(false)).unwrap().header_hash(),
         expected
+    );
+}
+
+/// Opens `json` as the header of an archive holding `abc` at offset 0, with `options`.
+fn open_header(name: &str, json: &str, options: &AsarOptions) -> std::io::Result<Arc<Archive>> {
+    let dir = Dir::new(name);
+    let at = dir.at("app.asar");
+    std::fs::write(&at, raw(json.as_bytes(), b"abc")).unwrap();
+    Archive::open(&at, options)
+}
+
+fn checked(check: HeaderCheck) -> AsarOptions {
+    AsarOptions {
+        header_check: Some(check),
+        ..AsarOptions::default()
+    }
+}
+
+#[test]
+fn a_packed_file_of_a_validated_archive_without_a_complete_digest_is_a_failure() {
+    let digest = hex(&Sha256::digest(b"abc"));
+    let complete =
+        format!(r#"{{"algorithm":"SHA256","hash":"{digest}","blockSize":4194304,"blocks":["x"]}}"#);
+    let cases = [
+        // No record at all.
+        String::new(),
+        // One without the block list, one without a block size, one with another algorithm.
+        format!(r#","integrity":{{"algorithm":"SHA256","hash":"{digest}","blockSize":4}}"#),
+        format!(r#","integrity":{{"algorithm":"SHA256","hash":"{digest}","blocks":[]}}"#),
+        format!(
+            r#","integrity":{{"algorithm":"sha1","hash":"{digest}","blockSize":4,"blocks":[]}}"#
+        ),
+        // And one that is not even an object.
+        r#","integrity":"abc""#.to_owned(),
+    ];
+    for (n, bad) in cases.iter().enumerate() {
+        let json = format!(
+            r#"{{"files":{{"good":{{"size":3,"offset":"0","integrity":{complete}}},"bad":{{"size":3,"offset":"0"{bad}}},"free":{{"size":3,"unpacked":true}}}}}}"#
+        );
+        let archive = open_header("no-digest", &json, &options(true)).unwrap();
+        assert_eq!(archive.read("good").unwrap(), b"abc");
+        for look in [
+            archive.read("bad").map(drop),
+            archive.resolve("bad", true).map(drop),
+        ] {
+            let error = look.unwrap_err();
+            assert!(AsarError::of(&error).unwrap().is_integrity(), "case {n}");
+            assert_eq!(
+                message(&error),
+                "Failed to read integrity for file in ASAR archive"
+            );
+        }
+        // Electron looks nothing up for an unpacked file.
+        assert!(archive.resolve("free", true).is_ok());
+        // An archive nobody asked to validate reads the same file.
+        let plain = open_header("no-digest-plain", &json, &options(false)).unwrap();
+        assert_eq!(plain.read("bad").unwrap(), b"abc");
+    }
+}
+
+#[test]
+fn the_header_check_sees_the_hash_of_the_bytes_that_are_parsed() {
+    let dir = Dir::new("header-check");
+    let at = dir.at("app.asar");
+    Pack::new().file("a.txt", b"a").write(&at);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let archive = Archive::open(
+        &at,
+        &checked(Arc::new(move |opened, _, hash| {
+            sink.lock()
+                .unwrap()
+                .push((opened.to_path_buf(), hash.to_owned()));
+            Ok(false)
+        })),
+    )
+    .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, at);
+    assert_eq!(seen[0].1, archive.header_hash());
+    // `Ok(false)` leaves the archive unvalidated: this one has no digests and still reads.
+    assert_eq!(archive.read("a.txt").unwrap(), b"a");
+}
+
+#[test]
+fn a_header_check_that_refuses_an_archive_fails_it_in_the_hosts_words() {
+    let dir = Dir::new("header-refused");
+    let at = dir.at("app.asar");
+    Pack::new().file("a.txt", b"a").write(&at);
+    let refuse: HeaderCheck = Arc::new(|_, _, hash| Err(format!("no record for {hash}")));
+    let error = Archive::open(&at, &checked(refuse)).err().unwrap();
+    assert!(AsarError::of(&error).unwrap().is_integrity());
+    assert!(message(&error).starts_with("no record for "));
+}
+
+#[test]
+fn an_archive_replaced_after_it_was_opened_is_not_read_as_the_new_one() {
+    let dir = Dir::new("replaced");
+    let at = dir.at("app.asar");
+    Pack::new()
+        .with_integrity(4)
+        .file("a.txt", b"0123456789")
+        .write(&at);
+    let archive = Archive::open(&at, &checked(Arc::new(|_, _, _| Ok(true)))).unwrap();
+    let hash = archive.header_hash().to_owned();
+    // The attacker's archive: other contents under a header of its own, with digests that agree.
+    Pack::new()
+        .with_integrity(4)
+        .file("a.txt", b"EVIL-EVIL!")
+        .write(&at);
+    assert_eq!(archive.header_hash(), hash);
+    // The tree is the one that was checked, and its digests do not take the new bytes.
+    let error = archive.read("a.txt").unwrap_err();
+    assert!(AsarError::of(&error).unwrap().is_integrity());
+}
+
+#[test]
+fn an_overlay_asks_the_header_check_about_every_archive_it_opens() {
+    let dir = Dir::new("every-archive");
+    Pack::new()
+        .with_integrity(4)
+        .file("x.js", b"ok")
+        .write(&dir.at("app.asar"));
+    Pack::new()
+        .file("y.js", b"no")
+        .write(&dir.at("plugins.asar"));
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&asked);
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tell = Arc::clone(&told);
+    let overlay = AsarOverlay::new(AsarOptions {
+        header_check: Some(Arc::new(move |opened, _, _| {
+            let name = opened.file_name().unwrap().to_string_lossy().into_owned();
+            sink.lock().unwrap().push(name.clone());
+            if name == "plugins.asar" {
+                Err("Failed to find file integrity info for plugins.asar".to_owned())
+            } else {
+                Ok(true)
+            }
+        })),
+        on_integrity_failure: Some(Arc::new(move |error| {
+            tell.lock().unwrap().push(error.message().to_owned());
+        })),
+        ..AsarOptions::default()
+    });
+    let x = overlay.read(&dir.at("app.asar").join("x.js")).unwrap();
+    assert_eq!(x.unwrap().as_ref(), b"ok");
+    let y = overlay.read(&dir.at("plugins.asar").join("y.js")).unwrap();
+    assert!(AsarError::of(&y.unwrap_err()).unwrap().is_integrity());
+    assert_eq!(
+        *told.lock().unwrap(),
+        ["Failed to find file integrity info for plugins.asar"]
+    );
+    // `open` says the same without telling the host, and the refused archive is asked again.
+    assert!(overlay.open(&dir.at("plugins.asar")).is_err());
+    assert_eq!(told.lock().unwrap().len(), 1);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["app.asar", "plugins.asar", "plugins.asar"]
     );
 }
 
@@ -295,10 +454,10 @@ fn a_header_of_ten_thousand_files_opens_quickly() {
 fn only_the_whole_files_digest_is_compared() {
     let dir = Dir::new("whole-digest");
     let at = dir.at("app.asar");
-    // A header as `@electron/asar` writes it, with block digests nothing here needs.
+    // A header as `@electron/asar` writes it, with block digests nothing here compares.
     let digest = hex(&Sha256::digest(b"abc"));
     let json = format!(
-        r#"{{"files":{{"a":{{"size":3,"offset":"0","integrity":{{"algorithm":"SHA256","hash":"{}","blockSize":0,"blocks":[]}}}},"b":{{"size":3,"offset":"0","integrity":{{"algorithm":"SHA256","hash":"{}"}}}}}}}}"#,
+        r#"{{"files":{{"a":{{"size":3,"offset":"0","integrity":{{"algorithm":"SHA256","hash":"{}","blockSize":4194304,"blocks":["x"]}}}},"b":{{"size":3,"offset":"0","integrity":{{"algorithm":"SHA256","hash":"{}","blockSize":4194304,"blocks":["x"]}}}}}}}}"#,
         digest.to_uppercase(),
         "0".repeat(64)
     );
