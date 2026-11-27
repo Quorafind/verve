@@ -674,3 +674,41 @@ fn of_two_scrollers_on_top_of_each_other_the_one_on_top_takes_the_wheel() {
         );
     });
 }
+
+/// A wrapping inline-block in a block of 200 px, on a page that also has a box with a percentage
+/// `padding` (which makes the layout settle with a second pass): the atom is as wide as its room,
+/// 200 px, and wraps. Chromium: 200 px on 3 lines (with its fonts; the lines here are the
+/// measurer's). The second pass used to leave the atom at its max-content width.
+#[test]
+fn a_wrapping_inline_block_is_as_wide_as_its_room_when_a_percentage_forces_a_second_pass() {
+    on_page(|| {
+        let page = page(
+            r#"<div style="padding: 5%; height: 10px">x</div>
+            <div style="width: 200px; font: 14px sans-serif"><span id="ib" style="display: inline-block">one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen</span></div>"#,
+        );
+        let [_, _, width, height] = page.rect("ib");
+        assert_eq!(width, 200., "the atom is as wide as the block it is in");
+        assert!(height > 30., "and it wraps: {height} px high");
+    });
+}
+
+/// A float, a block that clears it, and an absolute box with auto insets (which makes the layout
+/// follow ghosts, a later pass): the block that clears starts below the float.
+#[test]
+fn a_block_that_clears_a_float_starts_below_it_when_a_later_pass_runs() {
+    on_page(|| {
+        let page = page(
+            r#"<div style="padding: 5%; height: 10px">x</div>
+            <div style="position: relative"><div id="f" style="float: left; width: 50px; height: 100px"></div>
+            <div id="after" style="clear: both; height: 20px"></div>
+            <div style="position: absolute; width: 10px; height: 10px"></div></div>"#,
+        );
+        let float = page.rect("f");
+        let after = page.rect("after");
+        assert_eq!(
+            after[1],
+            float[1] + float[3],
+            "#after starts below the float"
+        );
+    });
+}

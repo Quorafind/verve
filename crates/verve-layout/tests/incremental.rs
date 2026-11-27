@@ -73,7 +73,7 @@ fn edit(rng: &mut Seeded) -> String {
     let pick = format!(
         "const E = [...document.querySelectorAll('#app div, #app span')]; const e = E[{n} % E.length];"
     );
-    let body = match rng.below(19) {
+    let body = match rng.below(26) {
         0 => format!("e.style.backgroundColor = 'rgb({v}, {}, 90)';", 255 - v),
         1 => format!(
             "e.style.boxShadow = '{}';",
@@ -131,6 +131,21 @@ fn edit(rng: &mut Seeded) -> String {
         ),
         17 => "const s = document.getElementById('sprite'); if (s) s.innerHTML = s.innerHTML ? '' : '<svg><symbol id=\"ic\" viewBox=\"0 0 10 10\"><path id=\"icp\" d=\"M0 0h10v10z\" fill=\"blue\"/></symbol></svg>';"
             .to_owned(),
+        // Text and structure, as a framework writes them: a text node's data, a child inserted
+        // before another, one moved to the front of its parent, the colour or the font of
+        // something inline, a span put into a block and taken out again.
+        19 => format!(
+            "const t = [...e.childNodes].find((n) => n.nodeType === 3); if (t) t.nodeValue = 'value {v}'.repeat({} + 1);",
+            v % 4
+        ),
+        20 => format!(
+            "const s = document.createElement('span'); s.className = 'leaf'; s.textContent = 'in {v}'; e.insertBefore(s, e.firstChild);"
+        ),
+        21 => "const keep = ['app', 'scroller', 'cv', 'sprite'].map((id) => document.getElementById(id)); const p = e.parentNode; if (p && p !== document.body && !keep.some((k) => !k || e.contains(k))) p.insertBefore(e, p.firstChild);".to_owned(),
+        22 => format!("e.style.color = 'rgb({v}, 40, {})';", 255 - v),
+        23 => format!("e.style.fontSize = '{}px';", 10 + v % 10),
+        24 => "const w = [...e.children].find((c) => c.tagName === 'SPAN'); if (w) w.remove();".to_owned(),
+        25 => format!("e.appendChild(document.createTextNode(' tail {v}'));"),
         _ => format!("e.style.borderRadius = '{}px';", v % 12),
     };
     format!("{{ {pick} {body} }}")
@@ -298,6 +313,59 @@ fn a_change_of_text_keeps_the_chunks_of_the_other_rows() {
             page.edit("document.querySelectorAll('#scroller .leaf')[5].textContent = 'changed';");
         assert!(stats.relayout_nodes > 0);
         assert!(stats.reused_chunks > stats.rebuilt_chunks, "{stats:?}");
+    });
+}
+
+#[test]
+fn a_change_of_text_rereads_only_the_block_it_is_in() {
+    on_page(|| {
+        let mut page = Kept::new();
+        // The data of a text node, in a block of a scroll container.
+        let stats = page.edit(
+            "document.querySelectorAll('#scroller .leaf')[5].firstChild.nodeValue = 'changed';",
+        );
+        assert!(stats.changed);
+        assert!(
+            (1..12).contains(&stats.relayout_nodes),
+            "the block and what it is in: {stats:?}"
+        );
+        assert!(stats.reused_chunks > stats.rebuilt_chunks, "{stats:?}");
+        // The same, written as textContent, which makes a new text node.
+        let stats = page.edit(
+            "document.querySelectorAll('#scroller .leaf')[7].textContent = 'a longer text than before';",
+        );
+        assert!((1..12).contains(&stats.relayout_nodes), "{stats:?}");
+    });
+}
+
+#[test]
+fn the_colour_of_inline_text_rereads_the_block_that_holds_it() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats = page.edit("document.querySelectorAll('#app > .card')[1].querySelector('.leaf').style.color = 'red';");
+        assert!(stats.changed);
+        assert!(
+            (1..12).contains(&stats.relayout_nodes),
+            "the block and what it is in: {stats:?}"
+        );
+    });
+}
+
+#[test]
+fn an_inline_element_put_in_and_taken_out_of_a_block_is_what_a_layout_from_nothing_gives() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats = page.edit(
+            "const s = document.createElement('span'); s.id = 'extra'; s.textContent = 'more'; document.querySelectorAll('#app > .card')[1].append(s);",
+        );
+        assert!((1..12).contains(&stats.relayout_nodes), "{stats:?}");
+        let stats = page.edit("document.getElementById('extra').remove();");
+        assert!((1..12).contains(&stats.relayout_nodes), "{stats:?}");
+        // A block put in the same place is another layout: a box that did not exist.
+        let stats = page.edit(
+            "const d = document.createElement('div'); d.textContent = 'block'; document.querySelectorAll('#app > .card')[1].append(d);",
+        );
+        assert!(stats.relayout_nodes > 12, "{stats:?}");
     });
 }
 
