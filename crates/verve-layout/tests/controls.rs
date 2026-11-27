@@ -413,3 +413,20 @@ fn a_field_that_centres_its_line_stands_on_the_baseline_the_line_has_after_it() 
         assert!(close(page.rect("c")[1] - page.rect("d")[1], 1.));
     });
 }
+
+#[test]
+fn a_drop_down_is_19_high_and_26_high_at_20px_but_its_list_rows_stay_25() {
+    on_page(|| {
+        // Electron 39.8.10 (`p32g/pick`, `p32b/size`): 19 at 13.3333px, 26 at 20px (not 27); a list
+        // box of four rows at 20px is 102.
+        let page = page(
+            "<select id=a><option>Hello</select>\
+             <select id=b style='font-size:20px'><option>Hello</select>\
+             <select id=c size=4 style='font-size:20px'><option>Hello</select>",
+            "",
+        );
+        assert!(close(page.rect("a")[3], 19.), "{:?}", page.rect("a"));
+        assert!(close(page.rect("b")[3], 26.), "{:?}", page.rect("b"));
+        assert!(close(page.rect("c")[3], 102.), "{:?}", page.rect("c"));
+    });
+}

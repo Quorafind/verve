@@ -434,16 +434,7 @@ pub(crate) fn adjust(
             width = Some((columns * zero).ceil() + SCROLLBAR);
             height = Some(rows * line);
         }
-        Sort::Select => {
-            let multiple = snapshot
-                .dom
-                .get(node)
-                .is_some_and(|found| found.attr("multiple").is_some());
-            let rows = attribute("size").unwrap_or(if multiple { 4 } else { 1 });
-            let list = multiple || rows > 1;
-            height = Some(if list { rows as f32 } else { 1. } * (line + 2.));
-            width = Some(select_width(snapshot, measurer, node, size, list));
-        }
+        Sort::Select => (width, height) = select_size(snapshot, measurer, node, size, line),
         // A check box with no appearance has nothing to be the size of (Electron 39.8.10: 0 by 0).
         Sort::Checkbox if is_plain(snapshot, node) => (width, height) = (Some(0.), Some(0.)),
         Sort::Checkbox | Sort::Radio => (width, height) = (Some(13.), Some(13.)),
@@ -473,6 +464,45 @@ pub(crate) fn adjust(
     } else {
         write_sizes(snapshot, node, border_box, &mut style.size, [width, height]);
     }
+}
+
+/// The content width and height of a drop-down or list box.
+fn select_size(
+    snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
+    node: NodeId,
+    size: f32,
+    line: f32,
+) -> (Option<f32>, Option<f32>) {
+    let multiple = snapshot
+        .dom
+        .get(node)
+        .is_some_and(|found| found.attr("multiple").is_some());
+    let count = snapshot
+        .dom
+        .get(node)
+        .and_then(|found| found.attr("size"))
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .filter(|count| *count > 0);
+    let rows = count.unwrap_or(if multiple { 4 } else { 1 });
+    let list = multiple || rows > 1;
+    // A drop-down's line is the font's normal one rounded half down: 22px at 20px, so the box is
+    // 26 high, and 15px at 13.3333px (Electron 39.8.10, `p32g/pick`); its own `line-height` and
+    // the rows of a list box keep the rounding of `line_height`. `LINE` is a shade over the exact
+    // ratio, so the half is taken with a small margin.
+    let normal = snapshot
+        .style(node, "line-height")
+        .is_none_or(|text| text.trim() == "normal");
+    let line = if normal && !list {
+        (size * LINE - 0.501).ceil()
+    } else {
+        line
+    };
+    let height = if list { rows as f32 } else { 1. } * (line + 2.);
+    (
+        Some(select_width(snapshot, measurer, node, size, list)),
+        Some(height),
+    )
 }
 
 /// Makes the content sizes of a control the `width` and `height` of its style, where the style
