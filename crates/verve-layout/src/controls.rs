@@ -604,6 +604,22 @@ pub(crate) fn empty_glyphs(
     })
 }
 
+/// The height of the line a text input, drop-down, push button or date field shows, which
+/// Chromium centres in the content box when the box is taller. Observed in Electron 39.8.10:
+/// `p32g/pick` for a 60px input (the text 22.5px down) and a 60px drop-down (21.5px down inside
+/// its border), `p32h/btn` for a 60px `<input type=submit>` and `<input type=button>` (capital
+/// letters from row 25 to 34 of 60, the middle). The date field is not observed and is taken to
+/// be as the input is. `None` for any other element, and for a list box and a textarea, whose
+/// rows start at the top.
+pub(crate) fn centred_line(snapshot: &Snapshot, node: NodeId) -> Option<f32> {
+    let centres = match sort_of(snapshot, node)? {
+        Sort::Text { .. } | Sort::Push | Sort::Date(_) => true,
+        Sort::Select => !is_list(snapshot, node),
+        _ => false,
+    };
+    centres.then(|| line_height(snapshot, node, font_size(snapshot, node)))
+}
+
 /// The line the text of `node` stands on: its `line-height`, or the font's normal one.
 fn line_height(snapshot: &Snapshot, node: NodeId, size: f32) -> f32 {
     let units = Units::new(size, 16., snapshot.viewport);

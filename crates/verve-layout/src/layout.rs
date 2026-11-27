@@ -98,10 +98,23 @@ fn read(tree: &BoxTree) -> Laid {
         let b = layout.border;
         laid.border.push([b.top, b.right, b.bottom, b.left]);
         let p = layout.padding;
-        laid.padding.push([p.top, p.right, p.bottom, p.left]);
+        let lowered = lowering(node.props.centre, layout);
+        laid.padding
+            .push([p.top + lowered, p.right, p.bottom, p.left]);
         laid.extent.push(scroll_extent(tree, index, layout));
     }
     laid
+}
+
+/// How far down a field that centres its one line (see `centred_line`) puts it: half the room a
+/// box taller than the line has over. Room of half a pixel or less is not used and the line stays
+/// on the top edge (Verve's choice, so that a field that fits its line is as it was).
+pub(crate) fn lowering(centre: Option<f32>, layout: &taffy::Layout) -> f32 {
+    let (b, p) = (layout.border, layout.padding);
+    let free = centre.map_or(0., |line| {
+        layout.size.height - b.top - b.bottom - p.top - p.bottom - line
+    });
+    if free > 0.5 { free / 2. } else { 0. }
 }
 
 /// What a box can scroll to, in its padding box's coordinates. As Chromium has it (Electron
