@@ -48,6 +48,9 @@ pub(crate) struct DomState {
     pub list: Option<Arc<DisplayList>>,
     /// The offsets the wheel scrolled containers to since the list came.
     pub predicted: HashMap<NodeId, [f32; 2]>,
+    /// The number of the job of the last wheel that predicted an offset: a list the page made
+    /// before it ran that job (a frame's view, with the old offsets) does not end the prediction.
+    pub predicted_job: u64,
     /// Counts the changes of `predicted`, so a plan is made again only when it must be.
     generation: u64,
     /// What the list comes to under the predicted offsets, for the list and the generation it was
@@ -308,6 +311,9 @@ impl DomView {
         // Job numbers count from 1 in each isolate: a lower `applied` is a new one, whose page
         // knows nothing of what was typed for the old.
         let restarted = applied < state.applied;
+        if restarted {
+            state.predicted_job = 0;
+        }
         state.applied = applied;
         let settled = if restarted {
             state.echo.replace(Echo::default()).active()
@@ -418,7 +424,9 @@ impl DomView {
 
     /// Draws `list` from the next frame on. The renderer's offsets win over the ones the wheel
     /// predicted, so every list that arrives ends the prediction, also the one that is already
-    /// shown: that is what a wheel the page prevented, or one that moved nothing, publishes.
+    /// shown: that is what a wheel the page prevented, or one that moved nothing, publishes. Not a
+    /// list the page published before it ran the wheel's job (`applied` is the last it ran): a
+    /// page that runs an animation frame publishes a view each frame, with the offsets of before.
     pub fn show(&mut self, list: Arc<DisplayList>) -> Shown {
         let shown = self.show_list(list);
         if shown != Shown::Unchanged {
@@ -430,7 +438,7 @@ impl DomView {
 
     fn show_list(&mut self, list: Arc<DisplayList>) -> Shown {
         let mut state = self.state.borrow_mut();
-        let predicted = !state.predicted.is_empty();
+        let predicted = !state.predicted.is_empty() && state.applied >= state.predicted_job;
         if predicted {
             state.predicted.clear();
             state.generation += 1;

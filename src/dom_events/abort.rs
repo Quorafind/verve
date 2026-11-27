@@ -117,7 +117,7 @@ pub(super) const SIGNAL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
             },
             signal.clone(),
         );
-        crate::set_timeout(cx, fire.into(), ms, false, Vec::new());
+        crate::set_timeout_as(cx, fire.into(), ms, false, true, Vec::new());
         Ok(signal.into())
     }),
     ("any", 1, |_, args, cx| {

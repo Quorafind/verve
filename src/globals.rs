@@ -24,15 +24,15 @@ pub(super) fn install(context: &mut Context) -> JsResult<()> {
         boa_engine::native_function::NativeFunctionPointer,
     ); 6] = [
         ("setTimeout", 2, |_, args, context| {
-            set_timer(args, false, context)
+            set_timer(args, false, true, context)
         }),
         ("setInterval", 2, |_, args, context| {
-            set_timer(args, true, context)
+            set_timer(args, true, true, context)
         }),
         ("setImmediate", 1, |_, args, context| {
             let mut with_zero = vec![args.first().cloned().unwrap_or_default(), 0.into()];
             with_zero.extend(args.iter().skip(1).cloned());
-            set_timer(&with_zero, false, context)
+            set_timer(&with_zero, false, false, context)
         }),
         ("clearTimeout", 1, clear_timer_native),
         ("clearInterval", 1, clear_timer_native),

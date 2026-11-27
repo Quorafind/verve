@@ -78,6 +78,8 @@ mod stream;
 mod streams;
 mod string_decoder;
 mod timers;
+pub(crate) use timers::{has_ref_timers, ref_timer, set_timer};
+pub use timers::{set_timeout, set_timeout_as};
 #[cfg(feature = "typescript")]
 mod typescript;
 mod uncaught;
@@ -185,6 +187,10 @@ struct Timer {
     args: Vec<JsValue>,
     /// Whether it keeps a process waiting for it: Node's `ref()` and `unref()`.
     refed: bool,
+    /// Whether a host that holds timers back (a page out of sight) holds this one: the page's own
+    /// `setTimeout` and `setInterval`, which is all a browser's background throttling holds. The
+    /// ones the runtime sets for its messages, events and loads are not.
+    throttle: bool,
 }
 
 /// What a host is told with when work arrives for its realm from another thread — I/O the
@@ -929,12 +935,22 @@ impl Runtime {
 
     /// When the earliest timer is due, on the host's clock; `None` when there are none.
     pub fn next_due(&self) -> Option<Millis> {
+        self.next_due_held(None)
+    }
+
+    /// [`Runtime::next_due`] for a host that holds the timers of `set_timeout_as`'s `throttle`
+    /// kind back until `until` (see [`Runtime::run_due_free`]): the others, and a worker's or the
+    /// network's, are due as they are.
+    pub fn next_due_held(&self, until: Option<Millis>) -> Option<Millis> {
         let state = shared(&self.context);
         let own = state
             .timers
             .borrow()
             .values()
-            .map(|timer| timer.due)
+            .map(|timer| match until {
+                Some(until) if timer.throttle => timer.due.max(until),
+                _ => timer.due,
+            })
             .reduce(f64::min);
         let woken = state.wake.is_set();
         // A worker's, on this realm's clock.
@@ -963,6 +979,16 @@ impl Runtime {
     /// [`Runtime::run_due`], stopping at `deadline` once one has fired: the rest stay due, and
     /// fire on a later call — as a browser spreads a burst of tasks over its frames.
     pub fn run_due_until(&mut self, deadline: Option<std::time::Instant>) -> usize {
+        self.run_timers(deadline, false)
+    }
+
+    /// [`Runtime::run_due`] for the timers a host that throttles does not hold: every one but
+    /// those `set_timeout_as` was told to `throttle`.
+    pub fn run_due_free(&mut self) -> usize {
+        self.run_timers(None, true)
+    }
+
+    fn run_timers(&mut self, deadline: Option<std::time::Instant>, only_free: bool) -> usize {
         network::poll(&mut self.context, deadline);
         let now = self.now();
         let state = shared(&self.context);
@@ -970,7 +996,7 @@ impl Runtime {
             .timers
             .borrow()
             .iter()
-            .filter(|(_, timer)| timer.due <= now)
+            .filter(|(_, timer)| timer.due <= now && !(only_free && timer.throttle))
             .map(|(id, timer)| (timer.due, *id))
             .collect();
         due.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -1302,75 +1328,6 @@ fn console_group(args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::undefined())
 }
 
-fn set_timer(args: &[JsValue], repeat: bool, context: &mut Context) -> JsResult<JsValue> {
-    let callback = args.first().cloned().unwrap_or_default();
-    if !callback.is_callable() {
-        return Err(JsNativeError::typ()
-            .with_message("The \"callback\" argument must be of type function")
-            .into());
-    }
-    let delay = match args.get(1) {
-        Some(value) => value.to_number(context)?,
-        None => 0.,
-    };
-    // As browsers and Node both do: a delay that is not a positive number is no delay, and an
-    // interval of no delay is one millisecond, or it would never let anything else run.
-    // Run, when it fires, with the `AsyncLocalStorage` stores set as it was started.
-    let callback = hooks::carry_callback(callback, context);
-    let id = set_timeout(
-        context,
-        callback,
-        delay,
-        repeat,
-        args.iter().skip(2).cloned().collect(),
-    );
-    Ok(JsValue::from(id))
-}
-
-/// Starts a timer from a host's native function, as `setTimeout` (or, with `repeat`,
-/// `setInterval`) would: `callback` is called with `args` after `delay` milliseconds on the host's
-/// clock. Answers the timer's id, which `clearTimeout` takes.
-pub fn set_timeout(
-    context: &Context,
-    callback: JsValue,
-    delay: Millis,
-    repeat: bool,
-    args: Vec<JsValue>,
-) -> u32 {
-    let delay = if delay.is_finite() && delay > 0. {
-        delay
-    } else {
-        0.
-    };
-    let state = shared(context);
-    let id = state.next_timer.get();
-    state.next_timer.set(id.wrapping_add(1).max(1));
-    let now = (state.clock)();
-    state.timers.borrow_mut().insert(
-        id,
-        Timer {
-            due: now + delay,
-            repeat: repeat.then_some(delay.max(1.)),
-            callback,
-            args,
-            refed: true,
-        },
-    );
-    id
-}
-
-/// Whether the timer `id` keeps a process waiting for it; see `Timeout.unref()`.
-pub(crate) fn ref_timer(context: &Context, id: u32, refed: bool) {
-    if let Some(timer) = shared(context).timers.borrow_mut().get_mut(&id) {
-        timer.refed = refed;
-    }
-}
-
-/// Whether any timer keeps a process waiting for it.
-pub(crate) fn has_ref_timers(context: &Context) -> bool {
-    shared(context).timers.borrow().values().any(|t| t.refed)
-}
-
 fn clear_timer_native(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let given = args.first().cloned().unwrap_or_default();
     // A number, or a `Timeout` from `require('timers')`, which turns into its number.
@@ -1431,6 +1388,32 @@ mod tests {
         assert_eq!(print(&said), "hi string");
         let missing = rt.load_module(Path::new("/plugins/b/main.js"), "require('nope')");
         assert_eq!(missing.unwrap_err(), "Error: Cannot find module 'nope'");
+    }
+
+    #[test]
+    fn a_host_that_holds_script_timers_still_runs_the_others() {
+        let (time, mut rt) = fake_clock();
+        rt.eval(
+            "var log = []; setTimeout(() => log.push('timeout'), 10);
+             setInterval(() => log.push('interval'), 10);
+             setImmediate(() => log.push('immediate'));
+             var c = new MessageChannel(); c.port1.onmessage = () => log.push('message');
+             c.port2.postMessage(0);",
+        )
+        .unwrap();
+        time.set(50.);
+        // Held until 1000: the immediate and the message are due now, the script timers not.
+        assert_eq!(rt.next_due_held(Some(1000.)), Some(0.));
+        rt.run_due_free();
+        assert_eq!(
+            print(&rt.eval("log.join(',')").unwrap()),
+            "immediate,message"
+        );
+        rt.run_due();
+        assert_eq!(
+            print(&rt.eval("log.join(',')").unwrap()),
+            "immediate,message,timeout,interval"
+        );
     }
 
     #[test]
