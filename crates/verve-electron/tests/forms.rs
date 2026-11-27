@@ -20,7 +20,8 @@ four</textarea><span id="w" style="font:13.3333px Arial;white-space:pre">abc</sp
 <select id="lb" multiple size="4" style="display:block"><option>A<option>B<option>C<option>D<option>E<option>F<option>G<option>H</select>
 <select id="ls" size="3" style="display:block"><option>A<option>B<option>C<option>D</select>
 <select id="lp" multiple size="4" style="display:block;height:200px;padding:6px;border:2px solid #000;line-height:20px"><option>A<option>B<option>C<option>D<option>E<option>F<option>G<option>H</select>
-<textarea id="tn" wrap="off" rows="2" cols="8" style="display:block"></textarea>"#;
+<textarea id="tn" wrap="off" rows="2" cols="8" style="display:block"></textarea>
+<input id="pc" type="color" style="display:block"><input id="pd" type="date" style="display:block">"#;
 
 const LISTEN: &str = r#"globalThis.heard = [];
 for (const kind of ['click', 'input', 'change', 'cancel']) {
@@ -212,6 +213,43 @@ fn choosing_an_option_gives_input_then_change_and_choosing_it_again_gives_nothin
     });
     page.until("heard.join(' ')", "\"input#s change#s\"");
     assert_eq!(page.eval("document.getElementById('s').value"), "\"a\"");
+}
+
+#[test]
+fn a_value_picked_in_a_colour_or_date_popup_is_the_inputs_and_fires_input_then_change() {
+    let page = launch();
+    // The pop-up is open for the input that has the focus.
+    page.eval("document.getElementById('pc').focus(); 0");
+    page.send(ToRendererInput::Pick {
+        node: page.node_of("pc"),
+        value: "#ff0000".into(),
+    });
+    page.until("heard.join(' ')", "\"input#pc change#pc\"");
+    page.eval("heard.length = 0");
+    // The same colour again, and a date that is not one, say nothing; the date after them proves
+    // that neither was queued.
+    page.send(ToRendererInput::Pick {
+        node: page.node_of("pc"),
+        value: "#FF0000".into(),
+    });
+    page.eval("document.getElementById('pd').focus(); 0");
+    page.send(ToRendererInput::Pick {
+        node: page.node_of("pd"),
+        value: "2021-02-29".into(),
+    });
+    page.send(ToRendererInput::Pick {
+        node: page.node_of("pd"),
+        value: "2020-02-29".into(),
+    });
+    page.until("heard.join(' ')", "\"input#pd change#pd\"");
+    assert_eq!(
+        page.eval("document.getElementById('pc').value"),
+        "\"#ff0000\""
+    );
+    assert_eq!(
+        page.eval("document.getElementById('pd').value"),
+        "\"2020-02-29\""
+    );
 }
 
 #[test]

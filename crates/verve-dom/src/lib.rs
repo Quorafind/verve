@@ -37,6 +37,7 @@ pub mod field;
 mod field_click;
 mod field_undo;
 mod file_input;
+mod picker;
 pub use file_input::FileRequest;
 pub mod html;
 mod ime;

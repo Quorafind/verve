@@ -219,7 +219,7 @@ impl Document {
             Some("button" | "summary") => true,
             Some("input") => matches!(
                 bind::element::input_type(dom, id).as_str(),
-                "checkbox" | "radio" | "button" | "submit" | "reset" | "image" | "file"
+                "checkbox" | "radio" | "button" | "submit" | "reset" | "image" | "file" | "color"
             ),
             _ => false,
         }
