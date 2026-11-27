@@ -191,13 +191,13 @@ pub enum ControlKind {
       Select { options: Arc<[SelectOption]>, multiple: bool, list: Option<f32> /* 列表框：行距；下拉框为 None */ },
       Range { min: f64, max: f64, value: f64 },
       Progress { value: Option<f64> }, Meter { value: f64, min: f64, max: f64, low: f64, high: f64, optimum: f64 },
-      Color { value: Rgba }, Date { kind: DateKind }, File { multiple: bool, button: f32, inset: [f32; 4] },
+      Color { value: Rgba }, Date { kind: DateKind, value: String }, File { multiple: bool, button: f32, inset: [f32; 4] },
   }
   pub struct SelectOption { pub value: String, pub label: String, pub selected: bool, pub disabled: bool, pub group: Option<String> }
   ```
   列表框（`multiple` 或 `size>1`）把选项当作生成文字一行一项地排在框里（行距 = 行高 + 2，框 `overflow-x: hidden; overflow-y: auto`：列表框是滚动容器，滚轮和键盘滚到活动行都靠它），`list` 就是这个行距；
   行在哪里由布局回答，不由 verve-dom 猜：`Document::set_list_row_provider` 装上的 `ListRowProvider` 对一个列表框答 `ListRows { top, pitch, height }`
-  （它的第一行未滚动时的顶，视口坐标；行距；显示行的内容框高），边框、内边距和作者的 `height` 都算在里面，指针命中的行和滚到活动行用它（一页的行数是 `size` 减一，`multiple` 没有 `size` 时按 4 行，来自 Chromium 的 `ListBoxSize() - 1`，没有观察过带作者 `height` 的框）；
+  （它的第一行未滚动时的顶，视口坐标；行距；显示行的内容框高），边框、内边距和作者的 `height` 都算在里面，指针命中的行和滚到活动行用它（一页的行数是 `size` 减一，`multiple` 没有 `size` 时按 4 行，不随作者的 `height` 变：观察，Electron 39.8.10，`p32g/pick`，`size=4`、`height: 200px` 的框 PageDown 从 A 到 D 再到 G）；
   键滚动靠文档自己做（同脚本设 `scrollTop`），不经 `Reveal`；列表框的 `PaintItem::Control` 画在框自己的滚动框里，`bounds` 是**内容框**（不是边框盒），选中行的底色从它的顶按行距往下排，所以随滚动移动，边框和内边距都算；
   其 `SelectOption.selected` 标出每个被选中的选项（多选可以有几个，没有选择时一个都没有，下拉框则总是显示第一项）；
   这是 DOM 自己的状态：没有 `selected` 属性又没被选过的列表框 `value` 是 `''`、`selectedIndex` 是 -1（观察：Electron 39.8.10，`p32f/lb2`），只有下拉框回落到第一项。
@@ -261,6 +261,19 @@ pub enum ControlKind {
   - 弹层的生命期在壳里：它的 select 不在了、被禁用、不再是下拉框或没有焦点，页面导航（节点号可能重复），窗口失去焦点或改变大小，都关闭；选项或位置变了则跟着更新；
     滚轮只在指针位于弹层上时转它；每次状态变化后重画窗口。
   - `verve_dom::TypeAhead` 是关着的 select 和弹层共用的预输入（1 秒内的字母成前缀，同一字母循环）；PageUp/PageDown 在关着的 select 上是 ±3 个选项（跳过禁用项）。
+- **`color`、`date`、`time`、`datetime-local` 的弹层**（第二部分 b 下半；观察：Electron 39.8.10，隐藏窗口，探针 `p32g/pick`）：
+  - 观察到的：点这四种输入框，页面听到 `mousedown`、（没有焦点时）`focus`、`mouseup`、`click`，弹层本身不发任何事件，隐藏窗口里也看不到它，所以**选值时发什么没有观察到**：
+    按 Chromium 的做法推断，日期、时间弹层选定一个值发 `input` 再 `change`，颜色弹层在拖动中发 `input`、关闭时发 `change`；Verve 的 v1 在选定时各发一次（值变了才发）。
+  - 何时开由文档决定，沿用 `RendererView.open_select`（字段名不变，含义扩成“要打开弹层的控件”）：没被 `preventDefault` 的 `click`（和 `type=file` 同一个门：人的点击，或脚本在人的激活里调的 `click()`）落在非禁用、非 `readonly`
+    的这四种输入框上；Enter/Space 在焦点上的颜色框同样经 `click`（和 Chromium 一致）；日期、时间框在 Chromium 里是 Alt+Down 或 F4 开，不是 Enter/Space，Verve 也没做。脚本的 `click()` 开弹层时，文档先把该输入框设为焦点（Verve 的选择，Chromium 不动焦点），因为壳只为有焦点的控件开弹层、也只收它的答案。Verve 没有日期的分段编辑，所以点在框的哪里都开（Chromium 里只有右边的图标开日历）。壳按该节点的 `ControlKind` 开：`Select` 开选项弹层，`Color`、`Date` 开选值弹层。
+  - `ControlKind::Date` 增加 `value: String`（净化后的值：`2020-03-04`、`13:05`、`2020-03-04T13:05`，时间可带秒和小数秒 `HH:MM[:SS[.fff]]`，空表示没有值），弹层从它起算；布局也用它画框里的字（`mm/dd/yyyy`、`hh:mm AM`）。
+  - **`ToRendererInput::Pick { node: NodeId, value: String }`**，追加在枚举末尾：弹层选定的值，写法就是 `input.value` 的写法（颜色 `#rrggbb`，日期 `YYYY-MM-DD`，时间 `HH:MM`，本地日期时间 `YYYY-MM-DDTHH:MM`）。渲染器调
+    `Document::pick_value`：节点已不在、被禁用、`readonly`、不是当前的焦点元素、写法不对、或与现值相同则什么都不发（弹层只为有焦点的控件开、失焦就关，所以对没有焦点的节点的答案是过期的：页面重载后新文档里同号的输入框不会被旧弹层的答案碰到；`Choose` 对没有焦点的 select 同样不理。这是用“焦点元素”而不是“文档代数”挡过期答案，不改消息）；否则设值并依次发 `input`（冒泡、composed）、`change`。
+  - 弹层的样子（v1）：颜色是色块格加一个十六进制输入行（`#` 加六位，Enter 选定）；日期是月历（上下月按钮、周日起、今天加框、方向键移动一天或一周、PageUp/PageDown 移动一个月、Enter 选定、Esc 关）；
+    时间是每 30 分钟一行的列表（现值不在 30 分上时也列出）；`datetime-local` 的日期部分用月历，时间部分沿用现值（没有则 `00:00`）。生命期和 `<select>` 弹层一样（页面变了、失焦、导航、改变窗口大小都关）。
+- **列表框的鼠标事件和预输入**（观察：`p32f/lb2` 的 `target`、`p32g/pick`）：列表框里的 `mousedown`、`mouseup`、`click` 的目标是被按的 `<option>`（行由 `ListRowProvider` 命中，没有行时是 `<select>`）；
+  空格在 1 秒内的预输入里是搜索串的字符（`a`、空格、`c` 选中 `a c`），不在预输入里时切换活动行。
+- **`type=file` 里面的 `text-indent` 和 `direction`**（观察：`p32g/pick`，CDP `DOM.getBoxModel`，盒子都是 253 × 21）：作者的 `text-indent: 30px` 把按钮推到 x = 8 + 8 + 30（加在 8px 上）；`direction: rtl` 时按钮靠右，右边留 8px（按钮右缘在盒内 245），标签在它左边（Verve 没做 rtl：按钮仍画在左边）。
 - **乐观回显**：`Hub::input` 和 `Hub::on_renderer` 返回 `Isolate::send` 给的任务号（`0` 是没有页面接）。壳（`verve-gpui/src/echo.rs`）为焦点的单行文字 `<input>`
   记下发给它的编辑（可打印键、`Backspace`、`Delete`、方向键左右、`Home`、`End`、提交的文字）加任务号，按序存成一个表，不存字段副本；每个视图带 `applied`（页面已经跑到哪一号），
   壳先丢掉 `job <= applied` 的编辑，剩下的在**这个视图里**的字段 `Draft` 副本上重放，重画这个字段的字形和光标矩形（字体、字号、基线、颜色取自这个字段自己的 `Glyphs` 项，
