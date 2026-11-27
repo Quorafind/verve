@@ -242,6 +242,8 @@ Verve 发行目录自己的 `resources`，P40 保证它存在，里面可以没�
 
 ### 其他包登记的启动器需求（总控注）
 
+- **P17**：主进程的 `Permissions` 含 `child_process`（`main_guest::new` 在 `Permissions::all()` 之上补上，因为 `all()` 不含它）；渲染器、预加载脚本、utilityProcess 的权限不动。
+
 - **Electron Fuses**（P40）：二进制里必须带官方 fuse 哨兵串与线格式（`dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX` + 版本 + 各 fuse 字节），
   否则 electron-builder/forge 配了 `electronFuses` 会打包失败。`main` 一开始读取 fuse 字节并遵守：`RunAsNode`
   （关则忽略 `ELECTRON_RUN_AS_NODE`）、`EnableNodeCliInspectArguments`、`OnlyLoadAppFromAsar`、`EnableEmbeddedAsarIntegrityValidation`
