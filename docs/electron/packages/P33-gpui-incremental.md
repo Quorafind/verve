@@ -152,6 +152,15 @@
 
 - `repaint_chunks` 读 `painted`；一次 hover 在滚动之后不再让 `LayoutEngine::is_placed` 变真。`incremental` 测试 `the_first_hover_after_a_scroll_places_nothing` 与 `bench.rs` 的 `hover_after_a_scroll_latency` 断言它，并断言这次更新是块的重画（`changed`、`!moved`、`rebuilt_chunks >= 1`）。
 
+**一次文字编辑留在一帧里（`Step::Holders` 的就地路径）。** 以前 `Holders` 只省了「重建盒树与重读样式」，之后仍整页 `place`、`placements`、`rects_of`、整页绘制器、逐块比较，渲染器的布局提供者再把整张 `Layout` 收集一遍、文档重建五张表。现在重读的块装进去、`settle` 之后，引擎先比较新旧 `Laid`（稠密数组：`origin`、`size`、`border`、`padding`、`extent`）：
+- **哪些盒动了**：`origin`/`size`/`border`/`padding` 有一项不同的盒（`moved`）；`extent` 不同而不是滚动容器的盒。`moved` 超过 256 个、有盒是滚动容器（包括页面）、页面内容的范围变了、有粘性盒而 `moved` 非空、有盒带内联 SVG 的绘图、文档的滚动偏移（按每个容器夹紧之后，与 `repaint_chunks` 同一个比较）与放置时的不同、选区不是空的（`None` 或两端相同），都回到原来的整页路径（`lay_out`）。一行文字变高、后面的盒都下移，就是这样回去的。
+- **`moved` 为空**（块的高度没变，最常见）：`Placed` 原样沿用（`State.painted`），不 `place`。`moved` 非空但很小（块里原子行内盒被改了的行挤得移了位）：只 `place` 一遍，不 `placements`、不 `rects_of`；`located` 留空，谁问几何谁才算。
+- **只重画受影响的块**（`paint::repaint` 加了文字）：受影响的盒（重读的块与 `moved`）各自找 `top_of`；每个这样的块 `top` 重画它的 `(top, 阶段 0)` 与 `(top, 阶段 2)` 两个块（文字在阶段 2：`inline_content` 在 `flow_with_floats` 里是在浮动之后、按块一段画的）。块里每个盒必须在普通流里且不是浮动（文字块的序号 0 才是流里的那一段：定位的后代的文字是同名的序号 1，而空块不占序号），其余条件同 hover 的重画；新旧项都为空则跳过，一边空一边不空就整页重画。`chunks::splice` 替换，`assemble` 不再整页逐项比较；`PaintItem::Glyphs` 的 `Arc<[PlacedGlyph]>` 比较先看指针（`PlacedGlyph` 补 `Eq`，标准库的 `Arc` 对 `Eq` 先比指针；塑形缓存给同一段文字同一个 `Arc`），整页重画时没变的块也快了。
+- **提供者的表是补丁**：`UpdateStats.edited` 为真、`moved` 为假；`LayoutEngine::take_edits` 给出 `Edits { rects, scroll_extents, fragments, gone }`：`moved` 的盒与重读的块（及 `moved` 里的块）的行内元素的新矩形、片段，`extent` 变了的盒的新 `scrollWidth/Height`，以及不再有片段的行内元素。`Layout.kept` 的意思扩成「文档保留它的表，并把 `rects`、`scroll_extents`、`fragments` 里的项并进去，`gone` 里的节点从三张表里删掉」（hover 时这些都是空的）；`rects_stale` 照旧不动。`screen_of` 给每个块的屏幕位置，所以不放置页面；链上有粘性盒时 `screen_of` 为 `None`，回整页路径。
+- **旧样式留在块外的东西**：重读的块的旧样式把轮廓（画在所在层叠上下文的末尾）、`opacity < 1` 的组（文字在 `(top, 2, 1)`）、`visibility`、裁剪盒的圆角放在这两个块之外，而 `install` 会覆盖样式，所以 `reread_blocks` 在 `install` 之前对每个被重读的盒做 `calm(旧, 新)`（hover 用的同一个规则），不成立就整页。`edits_of` 一次 `span_rects` 算所有受影响的块（行内元素的行跨块合并），任一块是匿名块（行内元素夹着块时，它的片段在两侧的匿名块里，另一侧可能不在集合里）就整页。
+- `LayoutEngine::set_selection` 在新旧选区都为空（`None` 或两端相同的插入点）时只记下选区，不 `replace()`：空选区在列表里没有项（`selection_rects` 对它返回空），打字每按一个键插入点都动，以前每次都整页放置、整页重画。
+- 测试：`incremental` 的种子化测试把页面的形状各放一份到 `<body>` 的直接子节点（它们各自是块的 `top`），断言「有些步骤走了就地路径」（`edited` 或 `!moved` 且 `relayout_nodes > 0`），并在每一步把「按 `Edits` 补过的表」与从头布局的表逐项比较；`verve-electron` 的 `page_layout` 测试经真提供者读 `getBoundingClientRect`、`getClientRects`、`scrollWidth` 与新建页面比较。基准 `text_edit_latency`、`text_edit_latency_with_atoms` 断言走了就地路径（`edited`），目标 p95 < 16 ms。
+
 ## 步骤
 
 1. 先做 trace 和基准（没有测量不做优化），记录 P30/P31 全量版本的基线数据写进本文"状态"。
