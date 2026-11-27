@@ -136,7 +136,7 @@ impl AsarOverlay {
             }
         }
         let Ok(meta) = std::fs::metadata(prefix) else {
-            return Ok(Slot::Plain);
+            return self.missing(prefix);
         };
         let key = plain(std::fs::canonicalize(prefix).unwrap_or_else(|_| prefix.to_path_buf()));
         // The guard is taken once: the temporary of an `if let` lives through its body, and taking
@@ -149,7 +149,7 @@ impl AsarOverlay {
             }
         }
         let slot = if meta.is_file() {
-            match Archive::open(prefix, &self.options) {
+            match Archive::open_real(prefix, key.clone(), &self.options) {
                 Ok(archive) => Slot::Archive(archive),
                 Err(error) => match AsarError::of(&error) {
                     Some(failure) if failure.is_integrity() => return Err(error),
@@ -162,14 +162,30 @@ impl AsarOverlay {
         };
         let mut slots = self.slots();
         slots.spellings.insert(prefix.to_path_buf(), key.clone());
+        // The real path itself is a spelling too: the module loader reads through it.
+        slots.spellings.insert(key.clone(), key.clone());
         Ok(slots.by_real.entry(key).or_insert(slot).clone())
     }
 
     /// A folder or an unreadable file under a name that ends in `.asar`: plain, unless the host
-    /// that validates archives refuses it.
+    /// that validates archives refuses it. The refusal is an `Invalid package` error, which an app
+    /// can catch, as Electron's is when `getOrCreateArchive` gives no archive; it is not an
+    /// integrity failure, which ends the process. The disk does not answer for the name.
     fn not_an_archive(&self, prefix: &Path, real: &Path) -> io::Result<Slot> {
         if let Some(check) = &self.options.header_check {
-            check(prefix, real, None).map_err(AsarError::refused)?;
+            check(prefix, real, None).map_err(|_| AsarError::invalid(prefix))?;
+        }
+        Ok(Slot::Plain)
+    }
+
+    /// A name that ends in `.asar` and is not there. Where the host validates, one below its
+    /// folder is not there for the disk either: the name could be a folder by the time the disk is
+    /// asked.
+    fn missing(&self, prefix: &Path) -> io::Result<Slot> {
+        if let Some(check) = &self.options.header_check
+            && check(prefix, prefix, None).is_err()
+        {
+            return Err(io::ErrorKind::NotFound.into());
         }
         Ok(Slot::Plain)
     }

@@ -643,7 +643,7 @@ mod packaged {
         let Err(error) = boot_checked(start, &Fuses::from_wire(INTEGRITY), Some(check)) else {
             panic!("a folder named app.asar was booted");
         };
-        assert!(error.starts_with("FATAL: "), "{error}");
+        assert_eq!(error, "Unable to find a valid app");
         // Without a check the overlay still says it is no archive, and that is no app.
         let overlay = AsarOverlay::new(AsarOptions::default());
         let target = Target::Packaged { app_path: asar };

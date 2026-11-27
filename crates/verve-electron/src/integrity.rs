@@ -191,6 +191,14 @@ fn names(path: &Path) -> Vec<String> {
     names
 }
 
+/// `path` without Windows' verbatim prefix, as Node's `realpath` gives it.
+fn plain_path(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 /// The names of `path` below `base`, or `None` when it is not below it.
 fn below(base: &Path, path: &Path) -> Option<Vec<String>> {
     let (base, path) = (names(base), names(path));
@@ -207,14 +215,32 @@ pub(crate) fn header_check_with(
     records: impl Fn() -> Result<Vec<Record>, String> + Send + Sync + 'static,
 ) -> HeaderCheck {
     let base = assets_dir(exe);
+    // The same folder as it really is, taken once: the exe may have been started through a
+    // junction, a link, an 8.3 name or a `subst` drive, and the real paths the overlay passes in
+    // are canonical.
+    let real_base = plain_path(std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone()));
     let loaded: OnceLock<Result<Vec<Record>, String>> = OnceLock::new();
     Arc::new(move |opened, real, hash| {
         if cfg!(not(any(windows, target_os = "macos"))) {
             return Ok(false);
         }
-        // Either spelling of the path counts: a link out of the folder does not take an archive
-        // out of it, and a path into it by another name does not either.
-        let Some(relative) = below(&base, opened).or_else(|| below(&base, real)) else {
+        // Every way to say where it is counts: the name as given; the name's own place, which is
+        // its folder as it really is and its file name, where a link at the name is not followed;
+        // and the archive's real path. A link out of the folder does not take an archive out of it,
+        // and a path into it by another name does not either.
+        let place = opened
+            .parent()
+            .zip(opened.file_name())
+            .map(|(folder, name)| {
+                plain_path(std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf()))
+                    .join(name)
+            });
+        let Some(relative) = below(&base, opened)
+            .or_else(|| below(&real_base, opened))
+            .or_else(|| place.as_deref().and_then(|place| below(&real_base, place)))
+            .or_else(|| below(&base, real))
+            .or_else(|| below(&real_base, real))
+        else {
             return Ok(false);
         };
         let Some(hash) = hash else {
@@ -392,6 +418,46 @@ mod tests {
         // The hash of other bytes is refused.
         let path = resources.join("app.asar");
         assert!(check(&path, &path, Some(&"0".repeat(64))).is_err());
+    }
+
+    /// The executable was started through a junction (or a link): the archive's real path is in
+    /// the folder it really is, and a name below the folder as it was reached that is swapped for a
+    /// link to somewhere else is still below it, so the disk is not asked.
+    #[test]
+    #[cfg(windows)]
+    fn an_executable_started_through_a_junction_is_still_the_folder_of_its_archives() {
+        crate::test_util::bounded(20, || {
+            let (_, resources) = test_layout("junction-real");
+            let real = resources.parent().expect("a folder").to_path_buf();
+            std::fs::create_dir_all(&resources).expect("a folder");
+            let alias = real.with_file_name(format!(
+                "{}-alias",
+                real.file_name().unwrap().to_string_lossy()
+            ));
+            let _ = std::fs::remove_dir(&alias);
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&alias)
+                .arg(&real)
+                .output()
+                .expect("cmd");
+            assert!(made.status.success());
+            let check = check_of(
+                &alias.join("electron.exe"),
+                vec![record(r"resources\app.asar", HASH)],
+            );
+            // The archive by its real path, opened by the alias, and a name swapped for a link.
+            let by_real = resources.join("app.asar");
+            assert_eq!(check(&by_real, &by_real, Some(HASH)), Ok(true));
+            let outside = std::env::temp_dir().join("evil-folder");
+            let swapped = resources.join("link.asar");
+            let refused = check(&swapped, &outside, None).unwrap_err();
+            assert!(
+                refused.contains("not an archive that can be opened"),
+                "{refused}"
+            );
+            let _ = std::fs::remove_dir(&alias);
+        });
     }
 
     /// A name below the folder that is a folder, or a file nobody can open, has no archive in

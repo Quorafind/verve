@@ -422,7 +422,29 @@ fn open_empty_file(path: &std::path::Path) -> std::io::Result<File> {
     };
     #[cfg(not(windows))]
     let reparse = false;
-    if reparse || !meta.is_file() || meta.len() != 0 {
+    // What was checked is what was opened, and nothing else is another name for it: a hard link
+    // to a file of someone else's would be written to through this one.
+    #[cfg(unix)]
+    let links = {
+        use std::os::unix::fs::MetadataExt;
+        u64::from(u32::try_from(meta.nlink()).unwrap_or(u32::MAX))
+    };
+    #[cfg(windows)]
+    let links = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        // SAFETY: the handle is open for the call, and the struct is the size the API expects.
+        unsafe {
+            let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+            if GetFileInformationByHandle(file.as_raw_handle(), &mut info) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            u64::from(info.nNumberOfLinks)
+        }
+    };
+    if reparse || !meta.is_file() || meta.len() != 0 || links != 1 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not an empty plain file",
@@ -554,6 +576,11 @@ mod tests {
         let empty = dir.join("empty.log");
         std::fs::write(&empty, "").expect("a file");
         assert!(open_empty_file(&empty).is_ok());
+        // A second name for the same file is a hard link: refused, as is the first name.
+        let linked = dir.join("linked.log");
+        std::fs::hard_link(&empty, &linked).expect("a hard link");
+        assert!(open_empty_file(&linked).is_err());
+        assert!(open_empty_file(&empty).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
