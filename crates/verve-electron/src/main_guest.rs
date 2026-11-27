@@ -48,8 +48,13 @@ impl MainGuest {
     /// [`run`]: MainGuest::run
     pub fn new(hub: Arc<Hub>) -> Self {
         let mut runtime = Runtime::new();
-        // The browser process may reach any network, as Electron's does.
-        runtime.set_permissions(verve::Permissions::all());
+        // The browser process may reach any network and start programs, as Electron's does (it has
+        // all of Node). `Permissions::all()` leaves `child_process` out: a page's realm, a preload
+        // and a utility process are given their own permissions elsewhere, and keep them.
+        runtime.set_permissions(verve::Permissions {
+            child_process: true,
+            ..verve::Permissions::all()
+        });
         set_up_process(&mut runtime, &hub);
         runtime.set_vfs(hub.overlay());
         let api = api::install_state(&mut runtime, Arc::clone(&hub));
