@@ -617,8 +617,91 @@ pub(crate) fn page_folder(url: &str) -> Option<PathBuf> {
         .and_then(|path| path.parent().map(Path::to_path_buf))
 }
 
-/// The globals a page with Node has besides `process`: `require` for the page's folder,
-/// `module`, `__filename` and `__dirname`.
+/// Where Electron keeps the script that sets up a renderer's Node globals; a page that is not a
+/// `file:` page has its `__filename` and `__dirname` there (observed in Electron 39.8.10).
+fn renderer_init() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    folder
+        .join("resources")
+        .join("electron.asar")
+        .join("renderer")
+        .join("init.js")
+}
+
+/// Whether `spec` names a file by path (`./x`, `../x`, an absolute path) and not a package.
+fn is_path_request(spec: &str) -> bool {
+    matches!(spec, "." | "..")
+        || ["./", "../", ".\\", "..\\"]
+            .iter()
+            .any(|start| spec.starts_with(start))
+        || Path::new(spec).is_absolute()
+}
+
+/// The `require` of a page that is not a `file:` page, as Electron 39.8.10 has it: a package
+/// name is looked for from the app's folder (`module.paths` starts at the app's
+/// `node_modules`), and a path is taken from the working directory, because the page's
+/// `module` has no file of its own. `app` and `cwd` are `require` functions for those two
+/// folders.
+///
+/// # Errors
+///
+/// A property that could not be set.
+pub(crate) fn split_require(
+    context: &mut Context,
+    app: &JsValue,
+    cwd: &JsValue,
+) -> JsResult<JsValue> {
+    fn pick(spec: &JsValue, pair: &(JsObject, JsObject), cx: &mut Context) -> JsResult<JsObject> {
+        let spec = native::text_of(spec, cx)?;
+        Ok(if is_path_request(&spec) {
+            pair.1.clone()
+        } else {
+            pair.0.clone()
+        })
+    }
+    let (Some(app), Some(cwd)) = (app.as_object(), cwd.as_object()) else {
+        return Ok(app.clone());
+    };
+    let pair = (app.clone(), cwd.clone());
+    let require = native::closure(
+        context,
+        "require",
+        1,
+        |_, args, pair: &(JsObject, JsObject), cx| {
+            let target = pick(&arg(args, 0), pair, cx)?;
+            target.call(&JsValue::undefined(), args, cx)
+        },
+        pair.clone(),
+    );
+    let resolve = native::closure(
+        context,
+        "resolve",
+        1,
+        |_, args, pair: &(JsObject, JsObject), cx| {
+            let target = pick(&arg(args, 0), pair, cx)?;
+            let resolve = target.get(js_string!("resolve"), cx)?;
+            verve::call(cx, &resolve, &JsValue::undefined(), args)
+        },
+        pair,
+    );
+    let own = app.get(js_string!("resolve"), context)?;
+    if let Some(own) = own.as_object() {
+        let paths = own.get(js_string!("paths"), context)?;
+        resolve.set(js_string!("paths"), paths, false, context)?;
+    }
+    require.set(js_string!("resolve"), resolve, false, context)?;
+    for name in ["cache", "main"] {
+        let value = app.get(JsString::from(name), context)?;
+        require.set(JsString::from(name), value, false, context)?;
+    }
+    Ok(require.into())
+}
+
+/// The globals a page with Node has besides `process`: `require`, `module`, `__filename` and
+/// `__dirname`. A `file:` page (`folder` is where it is) has its own file and folder, and a
+/// `module` that knows its file; any other page has Electron's renderer init script, and a
+/// `module` with no file. `module.paths` is where `require` looks for packages.
 ///
 /// # Errors
 ///
@@ -627,7 +710,7 @@ pub(crate) fn define_page_node(
     context: &mut Context,
     require: JsValue,
     url: &str,
-    folder: &Path,
+    folder: Option<&Path>,
 ) -> JsResult<()> {
     let module = native::object(context);
     let exports = native::object(context);
@@ -638,13 +721,30 @@ pub(crate) fn define_page_node(
         false,
         context,
     )?;
-    let file = url::Url::parse(url)
-        .ok()
-        .and_then(|url| url.to_file_path().ok())
-        .unwrap_or_default();
     let text = |path: &Path| JsString::from(path.to_string_lossy().as_ref());
+    let (file, dir) = match folder {
+        Some(folder) => {
+            let file = url::Url::parse(url)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+                .unwrap_or_default();
+            module.set(js_string!("filename"), text(&file), false, context)?;
+            (file, folder.to_path_buf())
+        }
+        None => {
+            let file = renderer_init();
+            module.set(js_string!("filename"), JsValue::null(), false, context)?;
+            let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+            (file, dir)
+        }
+    };
+    let paths = native::get(&require, "resolve", context)
+        .and_then(|resolve| native::invoke(&resolve, "paths", &[js_string!("x").into()], context));
+    if let Ok(paths) = paths {
+        module.set(js_string!("paths"), paths, false, context)?;
+    }
     native::define_global(context, "require", require)?;
     native::define_global(context, "module", module)?;
     native::define_global(context, "__filename", text(&file))?;
-    native::define_global(context, "__dirname", text(folder))
+    native::define_global(context, "__dirname", text(&dir))
 }
