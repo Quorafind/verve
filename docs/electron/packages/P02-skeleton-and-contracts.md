@@ -285,7 +285,8 @@ pub enum ToRendererInput {
     ScrollOffsets(Vec<(verve_dom::NodeId, [f32; 2])>),
     Frame { now: f64 },
     Pointer { kind: PointerKind, pointer: verve_dom::Pointer, target: Option<verve_dom::NodeId> },
-    Wheel { pointer: verve_dom::Pointer, dx: f32, dy: f32, target: Option<verve_dom::NodeId> },
+    /// `smooth`：鼠标滚轮的整格，带 shell 看到这一格的时刻（同一进程，同一个 `Instant` 时钟）；渲染器沿 `verve_layout::Smooth` 的曲线从这个时刻起一帧一帧滚（P33 第四阶段）。`None`：触摸板的像素、`sendInputEvent`、macOS、系统关掉了动画：立刻滚。
+    Wheel { pointer: verve_dom::Pointer, dx: f32, dy: f32, target: Option<verve_dom::NodeId>, smooth: Option<std::time::Instant> },
     Key { down: bool, key: verve_dom::Key },
     Text(String),                                        // 输入法提交 / 粘贴
     Composition(CompositionEvent),                       // P24
@@ -305,6 +306,8 @@ pub struct RendererView {
     pub display_list: Option<Arc<verve_layout::DisplayList>>,
     pub images: Arc<ImageTable>,               // 解码好的位图（P35）
     pub wants_frame: bool,
+    /// 渲染器还在缓动的容器（鼠标滚轮的滑动，P33 第四阶段）。页面跑完 shell 发过的每个滚轮之后，shell 预测着、而这里没有的容器，不是被滚轮动的（页面 `preventDefault` 了，或别的东西滚了它）或已到位：shell 停止预测。
+    pub gliding: Vec<verve_dom::NodeId>,
     pub cursor: Option<String>,                // 指针下元素的 CSS cursor
     pub ime_rect: Option<verve_dom::Rect>,     // 输入法候选框位置（P24/P32）
     pub drop_effect: Option<verve_dom::DropEffect>, // 从系统拖入时，此刻放下会怎样（Shell 画光标；P24）
