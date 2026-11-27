@@ -564,3 +564,73 @@ pub enum ControlKind {
 点弹层外面关闭；弹层打开时缩放窗口或切到别的窗口会关；弹层压在 `-webkit-app-region: drag` 的区域上时能不能点（上面"没做"）；关着的 select 上按字母、多字母前缀、PageUp/PageDown、Up/Down；
 列表框（`size=4`）里选中项罩着蓝，没选时不罩；range 拖动、方向键、`step=any` 的方向键；\*从资源管理器把文件拖进窗口再放下、拖进再拖出（页面只听到 drag 事件，没有 `mousemove`/`mouseup`）；
 `type=file` 的对话框和页面忙时打字（这两项的实现未做）。
+
+### 阶段 2 第二部分 b（上半：文件框、乐观回显、列表框交互、输入法与弹层的零碎；颜色/日期弹层、第一部分的零碎、阶段 1 的零碎、像素比较未做）
+
+观察都取自 Electron 39.8.10（隐藏窗口，每个用例一个新窗口，临时 profile，`--lang=en-US`）。探针：`p32e/{file,inner,lb}`（上一位）、`p32f/{act,lb2}`（修正轮：`click()` 与用户激活，Ctrl+Shift，无活动行的按键，拖动；
+输出 `act-out.json`、`lb2-out.json`、`lb3-out.json`、`lb4-out.json`）。**写“观察”的只是这些探针里真的看到的；其余写“推断”并给出来源。**
+
+**测试：这一轮和上一轮都没有运行任何测试**（只跑了 `cargo check`，由协调者集中运行测试）。要跑的是 `verve-dom`、`verve-layout`、`verve-gpui` 的单元测试和集成测试，以及 `cargo test -p verve-electron --test forms`、
+`--test file_input`（verve-dom）；新增或改过的测试见下。
+
+**做了**
+
+- **`type=file`**（契约见上“`type=file`”两条）：verve-dom 的 `file_input.rs`（`Request::ChooseFiles(FileRequest)`、`Document::choose_files`/`cancel_files`、`input.files` 是 `FileList`、`value` 是 `C:\fakepath\名字`、只能赋 `''`；
+  `input.files = 列表` 换成列表里带主机路径的文件、不发事件；`form.reset()` 清空；节点被扫掉时文件和 `FileList` 一起释放）；
+  主进程 `api::dialog::page_files` 把它交给 P14 的打开对话框（父窗口是页面所在窗口，`accept` 映射成一个扩展名过滤器，`multiple` 对应多选）；答复经 `ToRendererInput::Files { node, paths }` 回到页面，
+  **答复只给发问时的那份文档**（`Hub::page_generation` 变了就丢）。测试模式没有第二套：无头 Shell 用 `queue_dialog_answer`/`hold_dialogs`（P14 的），真实 Shell 在 `VERVE_NO_SYSTEM_DIALOGS` 下一律按 `DialogSpec::default_answer()`（取消）答。
+  观察：点击、焦点上的 Space（`keyup`）和 Enter 在 `click` 之后问；**脚本的 `click()` 和派发的 `click` 事件在人的瞬时激活里（按钮的 `onclick`、`setTimeout(…, 0)`）同样问，没有激活时（页面脚本直接调、6 秒前的激活）不问**
+  （`p32f/act`；`showPicker()` 同理，没有激活抛 `NotAllowedError`）。**Verve 的缺口**：派发的 `dispatchEvent(new MouseEvent('click'))` 不跑激活行为（只有 `click()` 和人的输入走 `events::click`），`showPicker()` 是空操作，`executeJavaScript(code, true)` 的用户手势没有传给页面（Electron 里它开选择器）；激活按人的按下、松开、键入算，和 Chromium 略有出入（Chromium 不算松开）；选了不同的文件是 `input`（冒泡、composed）、`change`（冒泡、不 composed）；选了同一批文件只有 `cancel`（冒泡、不 composed），`files` 不变。
+  **没有观察到真实对话框的取消**（隐藏窗口里关掉原生对话框要动用户的桌面，不做），按 Chromium 的 `cancel` 处理，是推断；`DOM.setFileInputFiles` 传空表什么都不发。`accept` 在 Windows 对话框里的样子没法观察，
+  GPUI 的对话框也带不了过滤器，所以真实 Shell 里过滤器被丢掉，只在 `DialogSpec` 里（过滤器名 “Custom Files” 是 Verve 的）。
+  里面的字：`Choose File`/`Choose Files` 加 `No file chosen`/文件名/`N files`，作为盒子里的一段生成文字；UA 样式表里 `input[type=file]` **没有内边距**（修正轮前是 `3px 0 0 8px`，作者的内边距会替换它；现在盒子是 253 × 21 的内容，
+  作者的 `padding` 加在外面），文字用 `text-indent: 8px` 和 `5 + 1.2 × 字号` 的行高放在 (8, 3)，`ControlKind::File { multiple, button, inset }` 的 `button` 是按钮宽（文字宽加 16），`inset` 是边框加内边距，
+  壳在文字之下从内边距内侧画按钮的底和边。日期框右边的图标（日历 17.33 见方，`time` 的是 20，右边和上边各留 2px）也画了（`date_icon`）；颜色框的色块 40 × 15 原来就画。
+  **已知缺口**：脚本自己造的 `File`（`new DataTransfer()` 的 `files`）赋给 `input.files` 时没有路径可存，输入框保持原样；`File` 对象在第一次读 `files` 时就读进整个文件内容（上限每个 256 MB、总共 512 MB，超过的 `size` 是 0），不是惰性的；`webkitdirectory` 被忽略；对话框开着时再点会再开一个（Chromium 每个框架一个）；
+  `type` 改成别的再改回来，文件还在；`cloneNode` 不复制文件。
+- **乐观回显**（`verve-gpui/src/echo.rs`，契约见上“乐观回显”）：`Hub::input` 和 `Hub::on_renderer` 返回任务号（`0` 表示没有页面接）；壳按任务号记下发给焦点单行 `<input>` 的编辑，每个视图带 `applied`，
+  重画时把 `applied` 之后的编辑在**这个视图**的字段副本（`Draft`）上重放，所以追上时不丢也不重复；字体、字号、基线、颜色取自字段自己的 `Glyphs` 项（占位符的 `Glyphs` 的颜色换成字段的文字色），光标矩形跟着移。
+  **键入或清掉回显时窗口立刻重画**（`input::key` 返回 `true` 则 `window.refresh()`，输入法路径同样），不等光标闪烁或下一个视图。**回显属于一份文档**：文档的 `generation` 变了，或视图的 `applied` 变小（新 isolate 从 1 数），回显整个丢掉。
+  **不回显**：组字（平台的标记文字要等页面追上才画；忙的时候组字没有下划线、没有候选字显示）、`<textarea>`、有 `maxlength` 或有选区的字段、不是打字和左右、Home、End 的键（Ctrl 组合、Enter、Tab）、点击和焦点变化。
+  这些输入，加上指针的松开和按住按键的移动，**会让回显停止记新的编辑，直到页面追上它**（已经记下的留着，不闪）；被主进程截走的键（`before-input-event`，任务号是 0）本身不回显，已记下的编辑留着，并等到**下一个有号的输入**被页面跑过才继续（主进程稍后以壳看不到的任务转交它）。
+  **没有字形可取的字段（没有文字又没有占位符）在页面答复第一次之前什么都不显示**（不只是第一个字符：重画要从字段自己的 `Glyphs` 项取字体，而视图在页面答复前没有这一项；让布局给空字段发一个零字形的 `Glyphs` 项可以补上，没做）。
+  字段已经滚动时回显不跟着滚（文字照画，光标可能在框外）。页面取消了 `keydown` 的，追上后被纠正。
+  测试：`echo.rs` 的单测（编辑重放、被阻塞的几种、`redraw` 画出的字形和光标位置），`forms.rs` 的任务号测试（`an_input_answers_the_number_of_its_job_…`，现在在让它通过的提交里）。**没有在慢页面上手测过**（见手测清单）。
+- **列表框**（`verve-dom/src/list_box.rs`，走现有的指针路径，没有新的消息变体；契约见上“列表框”）。观察（`p32e/lb`，`p32f/lb2`）：
+  - 点：按下立刻选中那一行；Ctrl+点切换（只能选一个的列表框永远选一个）；Shift+点从锚点（最后一次按下的行；没按过则是已选的选项）到它，**替换**原选区；
+    **Ctrl+Shift+点和 Shift+点一样**（`cs_union`、`cs_selected`、`cs_back`：不是并上，点在已选的行上也不切换）。`input` 和 `change` 在 `mouseup` 之后、`click` 之前发一次，只在选区和按下时不同才发。
+  - 拖：按住移动，选区实时变（`lb4`，两次运行都是 A、AB、ABC、AB；上一位的第二次运行是一直 A，是鼠标移动没有送到）；指针在框外（框下面）选区不变（`drag_out`，三次都是 B），没有自动滚动（没有继续观察）。
+  - 键：Up、Down、Home、End、PageUp、PageDown（一页是显示的行数减一），Shift 从锚点延伸，Ctrl 只移动活动行，Space（带不带 Ctrl）切换活动行，字母预输入。**没有活动行时**（刚聚焦，没选过）：
+    Down 选第一行（再 Down 是第二行，Shift+Home/Shift+End 得 AB 和 BCDEFGH），**Up 选最后一行**（再 Up 是倒数第二），PageDown 选第三行（4 行的框），PageUp 和 Home 选第一行，End 选最后一行，Space 什么都不做，
+    Ctrl+Down 再 Ctrl+Space 选第一行（`lb2-out.json`）。键让选区变了就发 `input`、`change`，并滚到活动行刚好可见（观察：4 行的框第 5 行是 `scrollTop` 17）。Verve 做法：文档经 `request_scroll` 自己设偏移并发 `scroll`（修正轮 2 前只发了一个渲染器丢掉的请求，键从不滚）。禁用的行不选、被跳过。
+  - **行在哪里由布局回答**（`Document::list_rows`，`ListRows { top, pitch, height }`）：边框、内边距和作者的 `height` 都算；**一页是 `size` 减一（推断：Chromium 的 `ListBoxSize() - 1`，没有观察过带作者 `height` 的框；只观察了默认 4 行的框，页是 3）**。选中行的底色画在框自己的滚动框里、从内容框起排（修正轮 2 前画在边框盒上，滚动时不动）。
+  - **没有选择的列表框（没有 `selected` 属性）`value` 是 `''`，`selectedIndex` 是 -1**（观察），只有下拉框回落到第一项（`Dom::selected_option`）；点第 0 行因此照常选中并发事件（修正轮前它不发）。
+  - 修了一个会让渲染器 panic 的重入借用：键处理里 `view` 的可变借用一直拿到页面的 `input`/`change` 处理函数跑完，处理函数读几何时布局要借 `view`（`RefCell already mutably borrowed`）；
+    选项变少之后留下的活动行和锚点会被丢掉，不会越界。
+  - 列表框的 UA `overflow` 是 `overflow-x: hidden; overflow-y: auto`（滚动框：滚轮和滚到活动行都靠它，Shift+滚轮不会横着滚）。
+  - 观察：列表框的鼠标事件的目标是 `<option>`（`lb2` 的 `target` 用例：`mousedown`、`mouseup`、`click` 都是 `OPTION`）；Verve 的目标仍是 `<select>`（没做：要布局让每一行能被命中），所以委托到 `e.target.closest('option')` 的页面代码在 Verve 里不工作。
+    **没做**：拖到框外的自动滚动、Ctrl 拖动、列表框滚动条的绘制。
+- **输入法 `character_index_for_point`**：不问渲染器（平台同步问，页面忙时渲染器可能很久不答），由壳用渲染器上次发布的字段字形算（`ime.rs` 的 `index_at`/`boundary_near`）：`<input>` 里最近的字符边界，没有文字的字段是 0（占位符不算），
+  密码框和 `<textarea>` 是 `None`。
+- **“能输入文字”的判断合并**成 `cursor::Field`（`Field::of`、`takes_text`、`accepts_ime`、`echoable`、`password`），`ime::editable_focus`/`accepts_ime`、`echo::echoable`、`index_at` 都问它。
+- **弹层压在拖动区上**：弹层打开时它的矩形从系统的拖动区里减掉（`app_region::drag_area_without`），GPUI 自己的拖动层同样；窗口记着现在的区域（显示列表的或嵌入者经 `Control::set_app_regions` 给的），弹层开关时用它重算。
+- **`<textarea wrap=off>`**：UA 加了 `textarea[wrap=off] { white-space: pre }`，`reveal_caret` 对不换行的字段也水平跟着光标（`wrap` 属性值区分大小写，Chromium 不区分，没改）。
+
+**没做（留给下一位）**
+
+- 步骤 4：弹层里 Enter 之后 Chromium 发的 `click`（需要给 `Choose` 加一个字段或加变体，也没有在可见窗口里确认过）；
+- 步骤 5：`color` 和 `date`/`time`/`datetime-local` 的窗口内弹层（颜色格子加十六进制框、月历和时间列表）和它们发 `input`+`change` 的观察。图标已画（见上）；
+- 步骤 6：第一部分的零碎一个都没动（输入框、select、按钮里文字的垂直居中；`webContents.undo()`/Undo 角色/`execCommand('undo')` 触及字段；脚本把值设回同样文字时清历史；`<fieldset disabled>`；画 `indeterminate`；组字下划线的 `caret-color`；select 20px 下高 27 对 26）；
+- 步骤 7：文字上的 I-beam（先观察）、GPUI `test-support` 测试文件（回显的纯函数部分有单测，`ImeBridge`、`KeyRoute`、弹层、range 的鼠标路径没有）；
+- 步骤 8：夹具的像素比较；
+- 步骤 9 里没有的：颜色/日期弹层的测试；
+- 修正轮留下的：空字段（无占位符）的回显（要布局发零字形的 `Glyphs`）、`accept_filters` 自己的 MIME 表（和 `clipboard::mime_of` 重复，`application/pdf` 之类给不出过滤器，也没有 “All Files”）、
+  `FileList` 是换了原型的数组（`Array.isArray` 为真）、列表框事件的目标是 `<option>`、`type` 改回 file 后文件还在、`cloneNode` 不复制文件、大文件读成空、`PLACEHOLDER`/`BULLET` 在布局和回显里各有一份
+  （类型不同：字符串和 `Rgba`/`char`）、`textarea[wrap=off]` 的大小写、Space 在列表框预输入里的处理（Chromium 在 1 秒内把它当搜索串的字符）、`Dom::files` 仍在 `Dom` 里（布局从快照读它，所以不能搬到 `State`）。
+
+**手测清单（第二部分 b，加在前面的后面；带 * 的只能在可见窗口里看）**：\*`type=file` 点一下、Space、Enter 各开一次系统打开对话框（`multiple` 的能多选），选完后框里显示文件名或 `N files`、页面听到 `input` 再 `change`，**取消后只听到 `cancel`、什么都不变**（这是推断，要看一眼）；
+隐藏的 `<input type=file>` 加一个 `onclick="input.click()"` 的按钮能开对话框；列表框（`size=4`）里点一行、Ctrl+点、Shift+点、Ctrl+Shift+点、按住拖、Up/Down/Shift+Down/Home/End/PageUp/PageDown、Ctrl+Up 再 Ctrl+Space，
+滚轮滚动、键盘走出可见行时自动滚；一个带 `padding` 和自己 `height` 的列表框里点的行是不是眼睛看到的那一行；
+页面忙时（脚本里跑一个 300 ms 的 `while`）在输入框里打字：字立刻出现（不等光标闪），页面空闲后文字不多不少；忙时输入法组字不会显示（已知）；忙的时候页面换了地址，新页面里没有旧页面的字；
+\*`<select>` 弹层压在 `-webkit-app-region: drag` 的区域上时能点中选项；输入法候选窗在点击处附近（`character_index_for_point` 现在有值，Windows 上长按/点选候选文字时用到）；
+`<textarea wrap=off>` 里打一长行，光标一直在可见范围内；`* { padding: 0 }` 的页面里文件框还是 253 × 21。
