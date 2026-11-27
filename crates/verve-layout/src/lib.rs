@@ -17,6 +17,8 @@ mod geometry;
 mod gradient;
 mod grid;
 mod images;
+mod impact;
+mod incremental;
 mod inline;
 mod layout;
 mod measure;
@@ -45,6 +47,8 @@ pub use gradient::{
     gradient_line, is_gradient,
 };
 pub use images::{ImageFrames, ImageTable, canvas_key, canvas_slot, key_for_url};
+pub use impact::Impact;
+pub use incremental::UpdateStats;
 pub use inline::{
     DecorationStyle, Fragment, InlineLayout, LineBox, SpanBox, SpanPaint, Stop, TextDecoration,
     TextFragment, TextPaint, TextShadow,
