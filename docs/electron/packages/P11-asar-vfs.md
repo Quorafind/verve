@@ -195,11 +195,11 @@ asar 内脚本的缓存键 = `归档真实路径 + 条目 offset + 条目 size +
 ### 完成了什么
 
 - **独立 crate `crates/verve-asar`**（不是 `verve-electron`：P02 尚未合并，两边都建会冲突）。公开面：`Archive::{open, path, header_hash}`、
-  `AsarOverlay`（实现 `verve::vfs::Overlay`）、`AsarOptions { validate_integrity, on_integrity_failure, disabled }`、`AsarError`、`IntegrityFailure`。
+  `AsarOverlay`（实现 `verve::vfs::Overlay`，另有 `open(path)`：现在就打开该归档，打不开则报错）、`AsarOptions { validate_integrity, header_check, on_integrity_failure, disabled }`、`HeaderCheck`、`AsarError`、`IntegrityFailure`。`Archive::header_hash()` 返回 `&str`（P40 改：在 `open` 里对被解析的头字节算一次）。
   P10 依赖它并 `rt.set_vfs(Some(Arc::new(AsarOverlay::new(..))))`；主进程与各渲染器共用同一个 `Arc`，归档只打开一次。
 - 格式解析（Pickle 头、`offset` 十进制字符串按 `u64`、`unpacked`、`executable`、`link` 最多 40 层、目录 `unpacked` 向下继承、
-  头上限 256 MiB 是 Verve 自己的防护）、定位读（无锁）、路径识别（任一段以 `.asar` 结尾且为合法归档；普通目录 `x.asar` 缓存为"不是归档"，
-  不存在的名字不缓存）、归档真实路径在 `open` 时算一次。名字含分隔符或为 `.`/`..` 的头条目被丢弃；链接目标在 Windows 上按 `/` 和 `\` 切分。
+  头上限 256 MiB 是 Verve 自己的防护）、定位读（无锁）、路径识别（任一段以 `.asar` 结尾且为合法归档；普通目录 `x.asar` 与打不开的 `x.asar` 文件是"不是归档"，不缓存、每次问一遍 `header_check`；
+  不存在的名字不缓存；已打开的归档按**真实路径**缓存，同一归档的别的写法（大小写、`..`、`\\?\`）得到同一个已检查的 `Archive`）、归档真实路径在 `open` 时算一次。名字含分隔符或为 `.`/`..` 的头条目被丢弃；链接目标在 Windows 上按 `/` 和 `\` 切分。
 - 覆盖 `stat`/`lstat`/`read`/`read_dir`/`realpath`/`write_denied`/`access_denied`/`materialize`/`error_message`/`cache_key`。
   `fs` 的 sync/回调/promise/流/`openSync`/`opendir`/`copyFile`/`cp`，`require`/`import()`/`require.resolve`、`package.json` 的 `main`、`original-fs`、
   `process.noAsar`、`.asar.unpacked`、归档内写入、归档内缺失文件，均有测试。
@@ -207,6 +207,10 @@ asar 内脚本的缓存键 = `归档真实路径 + 条目 offset + 条目 size +
   `ValidateIntegrityOrDie` 如此；`blocks` 是 Chromium 流式校验用的，不读）。失败返回 `AsarError`（`is_integrity()`），并先调用
   `on_integrity_failure`；**库本身不打印也不退出**，Electron 的 `LOG(FATAL)` 等价物由 P10 在回调里做。
   `Archive::header_hash()` 返回头 JSON 的 SHA-256（十六进制）。
+  **P40 加的**（Electron v39.2.0 `archive.cc` 如此）：`AsarOptions::header_check`（`HeaderCheck`）在每个归档打开时、解析 JSON 之前被问一次，参数是打开时的路径、真实路径和头哈希；
+  返回 `Ok(true)` 使该归档成为受校验的（其中每个打包文件必须带完整的 `integrity`：`algorithm` 为 `SHA256`、有 `hash`、`blockSize > 0`、有 `blocks`，缺则 `stat`、读取、取路径都以
+  `Failed to read integrity for file in ASAR archive` 失败；unpacked 文件不查），`Ok(false)` 不管它，`Err` 以该文本拒绝（`is_integrity()`）。名字以 `.asar` 结尾却是目录、或文件打不开的，
+  也会以无哈希（`None`）问一次：Electron 的 `getOrCreateArchive` 对这样的名字不给归档，校验的宿主不能让磁盘代答。
 - **`materialize`**（`Runtime::materialize`，P17 调用）：unpacked 文件 → `.asar.unpacked` 下真实路径；打包文件 → 解到随机名的私有目录
   （`<temp>/verve-electron-asar-<pid>-<16 位十六进制>`，`DirBuilder` 0o700、必须新建；文件 `create_new`、0o600/0o700，不跟随链接；
   每个条目只解一次，不同条目的解包互不等待；overlay 释放时删除）；目录/归档本身 → `.asar.unpacked` 对应目录（存在时），否则 `ENOTDIR`。
@@ -246,7 +250,7 @@ asar 内脚本的缓存键 = `归档真实路径 + 条目 offset + 条目 size +
 - **P10**：依赖 `verve-asar`，在主进程与每个渲染器的 runtime 上安装同一个 `Arc<AsarOverlay>`。要做的事：
   没有跳过校验的开关（P40 删除了 `--verve-skip-asar-integrity`：它只能关掉一个打包时才该决定的 fuse）；`on_integrity_failure` 里打印并终止进程（Electron 的 `LOG(FATAL)`）；
   `ELECTRON_NO_ASAR` 非空且 `process.type` 既非 `browser` 也非 `renderer` 时 `disabled: true`；fuse `EnableEmbeddedAsarIntegrityValidation` 打开时，
-  用 `Archive::open(..).header_hash()` 与 exe 资源里的 `ElectronAsarIntegrity` 比对（本包只做文件摘要校验）。`process.noAsar` 由内核提供。
+  给 `AsarOptions::header_check` 一个按 exe 资源里的 `ElectronAsarIntegrity` 比对头哈希的函数，并在 Hub 建起之前用 `AsarOverlay::open` 打开 `app.asar`（P40 第 7 节）。`process.noAsar` 由内核提供。
 - **P17**：`Runtime::materialize(path)` 给出可执行的真实路径；`cwd` 在归档内时先 `materialize`，返回 `ENOTDIR` 即报 `spawn ENOTDIR`。
 - **P42**：`Archive::header_hash()` 就是头 JSON 的 SHA-256；`AsarOverlay::cache_key` 可用但未接入 `code_cache`。
 - **P40**：本 crate 没有 `.asar` 写入器（只有测试里的 `tests/support`）；`ElectronAsarIntegrity` 的比对移到了 P10。
