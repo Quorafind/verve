@@ -139,6 +139,52 @@ fn a_text_input_stands_on_its_text_and_a_check_box_on_its_bottom() {
     });
 }
 
+/// The glyph items of the field `id`: where each stands, and how many glyphs it has.
+fn glyph_items(page: &Laid, id: &str) -> Vec<([f32; 2], usize)> {
+    let node = page.node(id);
+    (page.list().items.iter())
+        .filter_map(|item| match item {
+            PaintItem::Glyphs {
+                node: n,
+                origin,
+                glyphs,
+                ..
+            } if *n == node => Some((*origin, glyphs.len())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_empty_input_has_a_glyph_item_without_glyphs_that_stands_where_its_text_would() {
+    on_page(|| {
+        let page = page(
+            "<input id=e><input id=t value=a><input id=p placeholder=hint><textarea id=x></textarea>",
+            "",
+        );
+        let [(spot, glyphs)] = glyph_items(&page, "e")[..] else {
+            panic!("{:?}", glyph_items(&page, "e"));
+        };
+        assert_eq!(glyphs, 0);
+        let [(text, count)] = glyph_items(&page, "t")[..] else {
+            panic!("{:?}", glyph_items(&page, "t"));
+        };
+        assert!(count > 0);
+        // The same baseline and left edge as the characters will have (the fields are alike).
+        assert!(close(
+            spot[0] - page.rect("e")[0],
+            text[0] - page.rect("t")[0]
+        ));
+        assert!(close(
+            spot[1] - page.rect("e")[1],
+            text[1] - page.rect("t")[1]
+        ));
+        // A field with a placeholder has its glyphs, and a textarea is not echoed.
+        assert!(glyph_items(&page, "p").iter().all(|(_, n)| *n > 0));
+        assert!(glyph_items(&page, "x").is_empty());
+    });
+}
+
 #[test]
 fn the_caret_stands_after_the_characters_before_it() {
     on_page(|| {

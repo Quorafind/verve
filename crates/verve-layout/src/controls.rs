@@ -554,6 +554,55 @@ fn list_row(snapshot: &Snapshot, node: NodeId) -> f32 {
     line_height(snapshot, node, font_size(snapshot, node)) + 2.
 }
 
+/// The item that tells the shell how the text of an empty one-line field would be drawn: no
+/// glyphs, in the font, size, colour and baseline its characters will have. The shell shows what
+/// a person types before the page has answered ([`ControlKind::TextField`]'s echo) and needs
+/// them; a field with text or a placeholder has glyphs of its own to take them from.
+pub(crate) fn empty_glyphs(
+    snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
+    node: NodeId,
+    origin: [f32; 2],
+) -> Option<crate::display_list::PaintItem> {
+    let Some(Sort::Text { .. }) = sort_of(snapshot, node) else {
+        return None;
+    };
+    let found = snapshot.dom.get(node)?;
+    let hinted = found
+        .attr("placeholder")
+        .is_some_and(|hint| !hint.is_empty());
+    if !snapshot.dom.value(node).is_empty() || hinted {
+        return None;
+    }
+    let size = font_size(snapshot, node);
+    let families = crate::fonts::split_families(snapshot.style(node, "font-family").unwrap_or(""));
+    let font = measurer.resolve(&families, 400., false);
+    let metrics = measurer.metrics(font, size);
+    // The line of the text the field will hold: the inline layout's own, which is the font's
+    // normal line unrounded (the rounded one is what a field's height is made of).
+    let normal = snapshot
+        .style(node, "line-height")
+        .is_none_or(|text| text.trim() == "normal");
+    let line = if normal {
+        metrics.ascent + metrics.descent + metrics.line_gap
+    } else {
+        line_height(snapshot, node, size)
+    };
+    let leading = line - (metrics.ascent + metrics.descent);
+    let color = snapshot
+        .style(node, "color")
+        .and_then(|text| color_with(text, [0., 0., 0., 1.]))
+        .unwrap_or([0., 0., 0., 1.]);
+    Some(crate::display_list::PaintItem::Glyphs {
+        node,
+        origin: [origin[0], origin[1] + leading / 2. + metrics.ascent],
+        font,
+        size,
+        color,
+        glyphs: Arc::from(Vec::new()),
+    })
+}
+
 /// The line the text of `node` stands on: its `line-height`, or the font's normal one.
 fn line_height(snapshot: &Snapshot, node: NodeId, size: f32) -> f32 {
     let units = Units::new(size, 16., snapshot.viewport);
