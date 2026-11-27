@@ -140,8 +140,10 @@ pub enum DateKind {
 pub struct ControlLook {
     /// `accent-color`, or the default blue.
     pub accent: Rgba,
-    /// The text colour, which a caret and a composition's underline take (`caret-color` if set).
+    /// The text colour, which a composition's underline and a drop-down's chevron take.
     pub color: Rgba,
+    /// The caret's colour: `caret-color` if set, else the text colour.
+    pub caret: Rgba,
     pub disabled: bool,
 }
 
@@ -732,15 +734,20 @@ fn edge(snapshot: &Snapshot, node: NodeId, property: &str) -> f32 {
 
 /// How a control looks: its `accent-color` and whether it is disabled.
 pub(crate) fn look(snapshot: &Snapshot, node: NodeId) -> ControlLook {
+    let ink = snapshot
+        .style(node, "color")
+        .and_then(|text| color_with(text, [0., 0., 0., 1.]))
+        .unwrap_or([0., 0., 0., 1.]);
     ControlLook {
         accent: snapshot
             .style(node, "accent-color")
             .and_then(|text| color_with(text, [0., 0., 0., 1.]))
             .unwrap_or(ACCENT),
-        color: ["caret-color", "color"]
-            .iter()
-            .find_map(|property| color_with(snapshot.style(node, property)?, [0., 0., 0., 1.]))
-            .unwrap_or([0., 0., 0., 1.]),
+        color: ink,
+        caret: snapshot
+            .style(node, "caret-color")
+            .and_then(|text| color_with(text, [0., 0., 0., 1.]))
+            .unwrap_or(ink),
         disabled: snapshot.dom.is_disabled(node),
     }
 }

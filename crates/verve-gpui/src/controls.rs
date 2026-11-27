@@ -128,7 +128,7 @@ fn text_field(
         let caret = placed.in_window(caret);
         out.push(Shape::Caret {
             bounds: Rect::new(caret.x, caret.y, 1., caret.height),
-            color: look.color,
+            color: look.caret,
         });
     }
 }
@@ -401,8 +401,13 @@ mod tests {
         let look = ControlLook {
             accent: [0., 0.4, 1., 1.],
             color: [0., 0., 0., 1.],
+            caret: [0., 0., 0., 1.],
             disabled: false,
         };
+        shapes_with(kind, look)
+    }
+
+    fn shapes_with(kind: ControlKind, look: ControlLook) -> Vec<Shape> {
         let list = DisplayList {
             items: vec![PaintItem::Control {
                 node: 3,
@@ -469,6 +474,30 @@ mod tests {
                 color: [0., 0., 0., 1.]
             }]
         );
+    }
+
+    #[test]
+    fn the_caret_takes_the_caret_colour_and_the_composition_underline_the_text_colour() {
+        let look = ControlLook {
+            accent: [0., 0.4, 1., 1.],
+            color: [0., 0., 0., 1.],
+            caret: [1., 0., 0., 1.],
+            disabled: false,
+        };
+        let drawn = shapes_with(
+            ControlKind::TextField {
+                caret: Some(Rect::new(14., 21., 0., 15.)),
+                marked: vec![Rect::new(4., 21., 10., 15.)],
+                multiline: false,
+                focused: true,
+            },
+            look,
+        );
+        assert!(matches!(
+            &drawn[0],
+            Shape::Fill { paint: Paint::Solid(c), .. } if *c == [0., 0., 0., 1.]
+        ));
+        assert!(matches!(&drawn[1], Shape::Caret { color, .. } if *color == [1., 0., 0., 1.]));
     }
 
     #[test]

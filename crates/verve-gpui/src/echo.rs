@@ -356,6 +356,7 @@ mod tests {
         let look = ControlLook {
             accent: [0., 0., 1., 1.],
             color: [0., 0., 0., 1.],
+            caret: [0., 0., 0., 1.],
             disabled: false,
         };
         let field = |caret| PaintItem::Control {
