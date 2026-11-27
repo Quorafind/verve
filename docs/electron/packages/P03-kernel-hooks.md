@@ -214,6 +214,21 @@ pub fn fetch_internal(context: &mut Context, head: RequestHead, body: Option<Bod
   - 没有设钩子的 realm（`verve run`）只认 `blob:`、`data:` 和（过了权限的）`file:` 地址，其他地址仍抛 `TypeError`。
   - 页面是 `file:` 页时，宿主地址上的 `{ type: 'module' }` 同样抛 `ERR_NOT_SUPPORTED`，经典 Worker 则收到 `error` 事件。
   跨源规则与错误事件的形状为 Electron 39.8.10 实测。
+- **Worker 的权限不得超过页面（P26 登记）**：一个 realm 起的 worker 默认继承它的 Node 能力（`verve run` 不变）；宿主用
+  `Runtime::set_workers_node(bool)`（默认 `true`）声明"这个页面的 worker 里有没有 Node"。`false` 时，这个 realm 之后起的每个 worker（以及 worker 的 worker）：
+  - 没有 Node 的全局：`verve::NODE_GLOBALS`（`process`、`Buffer`、`global`、`setImmediate`、`clearImmediate`）被摘掉，也没有 `require`；
+  - `import`/`import()`/静态依赖按 Web 的规则解析（等同对该 realm 调 `set_web_modules(true)`）：`node:*` 与裸说明符不可加载，`file:` 模块地址的规则同页面的（等同
+    `set_local_modules(页面的设置)`）；`importScripts` 本来就只抛错；
+  - 文件系统读写权限为空（`FsAccess::Only(vec![])`），不论页面的 `fs_read`/`fs_write` 是什么：worker 的 Node 能力只取决于这一个开关，而不是页面有没有 preload；
+  - 网络仍由 `set_worker_permissions` 给。
+  - 模块 worker 的图加载失败（静态依赖被拒、语法错误）或顶层抛错时，页面的 `Worker` 上触发 `error` 事件（worker 留着，与脚本抛错的经典 worker 一样）。
+  `true` 时 worker 与页面的文件系统授权相同、继承页面的 `file:` 模块开关，并有一个全局 `require`（Electron 的 `nodeIntegrationInWorker` worker 里有 `require`、`process`、`Buffer`）。
+  `NODE_GLOBALS` 同时是渲染器摘页面 Node 全局时用的名单，两处不再各有一份。
+  另：Web 模块解析（`set_web_modules(true)`）**且允许本地模块**（`set_local_modules(true)`，即 `file:` 页面）的 realm 读 `file:` 模块——页面自己的脚本依赖、JSON 模块、它的 worker 的兄弟模块、
+  `file:` 页起的 worker 脚本——**不另过 fs 读权限**：这是文档加载，闸门是 `set_local_modules`。其余一切 realm（含 worker 的 worker、没有 host 钩子的 realm）的本地读取照常过授权，
+  并且在 `set_local_modules(false)` 的 realm 里一个 `file:` 脚本地址直接拒绝（`SecurityError`）。这样没有 Node 的页面可以把 `fs_read`/`fs_write` 设为空，而不弄坏它自己的本地脚本。
+  从没声明过 `set_local_modules` 的 realm，它起的没有 Node 的 worker 一律不得加载本地文件（未声明即未授予）。
+  worker 的 `file:` 模块规则取页面的（`file:` 页的 worker 可以 import 兄弟模块，与页面本身一样），不论 worker 有没有 Node。
 - **在新 Realm 里装 Verve 全局**：`Context::create_realm()` 只有 ECMAScript 内建。新增
   `Runtime::create_world(&mut self) -> WorldId` / `Runtime::enter_world(WorldId)`：建 Realm 并装上 `console`、定时器、`fetch`、
   `URL`、`TextEncoder` 等 Verve 全局（共享同一个事件循环与定时器队列）。P21 的 contextIsolation 依赖它。
