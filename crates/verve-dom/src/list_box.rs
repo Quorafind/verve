@@ -53,8 +53,8 @@ impl Dom {
     }
 }
 
-/// The rows a page of `select` moves by: its `size` (4 for a `multiple` one), which is
-/// Chromium's `ListBoxSize()` (from its source; not observed with an author `height`).
+/// The rows a page of `select` moves by: its `size` (4 for a `multiple` one), whatever the
+/// box's own `height` (Electron 39.8.10, `p32g/pick`: a `size=4` box 200px high pages A, D, G).
 fn shown_rows(dom: &Dom, select: NodeId) -> usize {
     let size = dom
         .get_attr(select, "size")
@@ -136,7 +136,7 @@ impl Document {
         };
         found.tag() == Some("select")
             && state.dom.is_list_select(node)
-            && found.attr("disabled").is_none()
+            && !state.dom.is_disabled(node)
     }
 
     /// The list box a press at `target` is on, if there is one.
@@ -161,6 +161,20 @@ impl Document {
         let at = ((inside + scrolled) / rows.pitch).floor();
         (inside >= 0. && inside < rows.height && at >= 0. && (at as usize) < count)
             .then_some(at as usize)
+    }
+
+    /// The `<option>` a pointer event at the viewport's `y` is for when it landed on `target`, a
+    /// list box or something in it: Chromium targets the row's option (Electron 39.8.10,
+    /// `p32f/lb2`, `target`: `mousedown`, `mouseup` and `click` all say `OPTION`).
+    pub(crate) fn option_under(&self, target: NodeId, y: f32) -> Option<NodeId> {
+        let select = self.listbox_under(target)?;
+        let row = self.list_row_at(select, y)?;
+        self.state
+            .borrow()
+            .dom
+            .listed_options(select)
+            .get(row)
+            .copied()
     }
 
     /// The primary button went down on `target`: if it is in a list box, the row under the
@@ -342,6 +356,8 @@ impl Document {
                 let to = active.map_or(0, |at| at.saturating_sub(page));
                 Some(backward(to + 1).or_else(|| forward(to + 1)))
             }
+            // Within a second of typing, Space belongs to the search (`list_typed`).
+            " " if self.is_searching(select) && !held.ctrl => return false,
             " " => return self.list_toggle(runtime, select, active),
             _ => return false,
         };
@@ -455,10 +471,18 @@ impl Document {
         crate::bind::element::request_scroll(runtime.context(), scroll);
     }
 
+    /// Whether letters were typed at the list box `select` in the last second: a Space is then
+    /// part of what is searched for (Electron 39.8.10, `p32g/pick`: `a`, Space, `c` pick `a c`).
+    fn is_searching(&self, select: NodeId) -> bool {
+        let view = self.view.borrow();
+        matches!(&view.select.typing, Some((owner, typing))
+            if *owner == select && typing.is_typing(std::time::Instant::now()))
+    }
+
     /// A character typed at the focused list box, after its `keypress`: the option that starts
     /// with the letters typed in the last second is picked.
     pub(crate) fn list_typed(&self, runtime: &mut verve::Runtime, select: NodeId, text: &str) {
-        if text == " " {
+        if text == " " && !self.is_searching(select) {
             let active = self
                 .view
                 .borrow()

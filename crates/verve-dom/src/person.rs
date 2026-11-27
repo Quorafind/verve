@@ -57,6 +57,7 @@ impl Document {
     /// came onto hear their events, a `:hover` rule follows, and `target` hears `pointermove` and
     /// `mousemove`.
     pub fn pointer_move_on(&self, runtime: &mut verve::Runtime, target: NodeId, pointer: &Pointer) {
+        let target = self.event_target(target, pointer);
         if self.drag_moved(runtime, target, pointer) {
             return;
         }
@@ -219,7 +220,7 @@ impl Document {
             Some("button" | "summary") => true,
             Some("input") => matches!(
                 bind::element::input_type(dom, id).as_str(),
-                "checkbox" | "radio" | "button" | "submit" | "reset" | "image" | "file"
+                "checkbox" | "radio" | "button" | "submit" | "reset" | "image" | "file" | "color"
             ),
             _ => false,
         }

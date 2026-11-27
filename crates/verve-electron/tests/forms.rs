@@ -20,7 +20,9 @@ four</textarea><span id="w" style="font:13.3333px Arial;white-space:pre">abc</sp
 <select id="lb" multiple size="4" style="display:block"><option>A<option>B<option>C<option>D<option>E<option>F<option>G<option>H</select>
 <select id="ls" size="3" style="display:block"><option>A<option>B<option>C<option>D</select>
 <select id="lp" multiple size="4" style="display:block;height:200px;padding:6px;border:2px solid #000;line-height:20px"><option>A<option>B<option>C<option>D<option>E<option>F<option>G<option>H</select>
-<textarea id="tn" wrap="off" rows="2" cols="8" style="display:block"></textarea>"#;
+<textarea id="tn" wrap="off" rows="2" cols="8" style="display:block"></textarea>
+<input id="pc" type="color" style="display:block"><input id="pd" type="date" style="display:block">
+<label id="lab"><input id="lc" type="checkbox"> Remember</label> <a id="ln" href="other.html">more</a>"#;
 
 const LISTEN: &str = r#"globalThis.heard = [];
 for (const kind of ['click', 'input', 'change', 'cancel']) {
@@ -108,7 +110,19 @@ impl Page {
     }
 
     /// One press and release at `(x, y)` with the button count a click number gives.
-    fn press(&self, (x, y): (f32, f32), count: u32, shift: bool) {
+    fn press(&self, at: (f32, f32), count: u32, shift: bool) {
+        self.press_on(at, count, shift, None);
+    }
+
+    /// [`Page::press`] with the node the shell's hitboxes found under the pointer, as the window
+    /// sends it (`None` leaves the finding to the page).
+    fn press_on(
+        &self,
+        (x, y): (f32, f32),
+        count: u32,
+        shift: bool,
+        target: Option<verve_dom::NodeId>,
+    ) {
         let modifiers = Modifiers {
             shift,
             ..Modifiers::default()
@@ -125,7 +139,7 @@ impl Page {
             self.send(ToRendererInput::Pointer {
                 kind,
                 pointer,
-                target: None,
+                target,
             });
         }
     }
@@ -184,6 +198,66 @@ impl Page {
 }
 
 #[test]
+fn the_shell_names_the_element_of_the_words_it_is_over_and_the_page_acts_on_it() {
+    let page = launch();
+    // The words of a label or a link make no box, so the shell sends their element
+    // (`input::hit`): a click on the label's words toggles its checkbox, a click on the link is
+    // the link's, and the link is hovered.
+    let (label, link) = (page.node_of("lab"), page.node_of("ln"));
+    let [x, y, ..] = page.rect("lab");
+    page.press_on((x + 60., y + 6.), 1, false, Some(label));
+    page.until("document.getElementById('lc').checked", "true");
+    let [x, y, ..] = page.rect("ln");
+    let pointer = Pointer {
+        x: x + 4.,
+        y: y + 4.,
+        ..Pointer::default()
+    };
+    page.send(ToRendererInput::Pointer {
+        kind: PointerKind::Move,
+        pointer,
+        target: Some(link),
+    });
+    page.until("document.getElementById('ln').matches(':hover')", "true");
+    // The click is the link's to follow: it is heard, and kept from leaving the page.
+    page.eval("document.getElementById('ln').addEventListener('click', (e) => e.preventDefault()); heard.length = 0");
+    page.press_on((x + 4., y + 4.), 1, false, Some(link));
+    page.says("heard.join()", "click#ln");
+}
+
+#[test]
+fn an_answer_of_a_popup_that_was_open_over_a_reloaded_page_does_not_reach_the_new_document() {
+    let page = launch();
+    // The date input is the one the pop-up is for, and the select's pop-up is open too.
+    page.eval("document.getElementById('pd').focus(); 0");
+    let (date, select) = (page.node_of("pd"), page.node_of("s"));
+    // The page goes to a new document before the shell has drawn it: the numbers of its elements
+    // start again, so the date input and the select have the same ones.
+    page.app.eval_main("win.reload(); 0");
+    let loaded = |app: &App| app.eval_main("globalThis.loads || 0") == "2";
+    assert!(page.app.run_until(loaded, TIMEOUT));
+    page.eval(LISTEN);
+    page.send(ToRendererInput::Pick {
+        node: date,
+        value: "2020-02-29".into(),
+    });
+    page.send(ToRendererInput::Choose { select, index: 1 });
+    // Nothing in the new document was focused or opened, so neither answer was for it. The pick
+    // that follows a real focus proves that the answers were not queued.
+    page.eval("document.getElementById('pd').focus(); 0");
+    page.send(ToRendererInput::Pick {
+        node: date,
+        value: "2021-03-01".into(),
+    });
+    page.until("heard.join(' ')", "\"input#pd change#pd\"");
+    assert_eq!(page.eval("document.getElementById('s').value"), "\"a\"");
+    assert_eq!(
+        page.eval("document.getElementById('pd').value"),
+        "\"2021-03-01\""
+    );
+}
+
+#[test]
 fn a_checkbox_toggles_when_it_is_clicked() {
     let page = launch();
     page.click((6., 6.));
@@ -195,6 +269,8 @@ fn a_checkbox_toggles_when_it_is_clicked() {
 #[test]
 fn choosing_an_option_gives_input_then_change_and_choosing_it_again_gives_nothing() {
     let page = launch();
+    // The pop-up is open for the select that has the focus.
+    page.eval("document.getElementById('s').focus(); 0");
     page.send(ToRendererInput::Choose {
         select: page.node_of("s"),
         index: 1,
@@ -215,8 +291,46 @@ fn choosing_an_option_gives_input_then_change_and_choosing_it_again_gives_nothin
 }
 
 #[test]
+fn a_value_picked_in_a_colour_or_date_popup_is_the_inputs_and_fires_input_then_change() {
+    let page = launch();
+    // The pop-up is open for the input that has the focus.
+    page.eval("document.getElementById('pc').focus(); 0");
+    page.send(ToRendererInput::Pick {
+        node: page.node_of("pc"),
+        value: "#ff0000".into(),
+    });
+    page.until("heard.join(' ')", "\"input#pc change#pc\"");
+    page.eval("heard.length = 0");
+    // The same colour again, and a date that is not one, say nothing; the date after them proves
+    // that neither was queued.
+    page.send(ToRendererInput::Pick {
+        node: page.node_of("pc"),
+        value: "#FF0000".into(),
+    });
+    page.eval("document.getElementById('pd').focus(); 0");
+    page.send(ToRendererInput::Pick {
+        node: page.node_of("pd"),
+        value: "2021-02-29".into(),
+    });
+    page.send(ToRendererInput::Pick {
+        node: page.node_of("pd"),
+        value: "2020-02-29".into(),
+    });
+    page.until("heard.join(' ')", "\"input#pd change#pd\"");
+    assert_eq!(
+        page.eval("document.getElementById('pc').value"),
+        "\"#ff0000\""
+    );
+    assert_eq!(
+        page.eval("document.getElementById('pd').value"),
+        "\"2020-02-29\""
+    );
+}
+
+#[test]
 fn a_disabled_option_or_an_index_past_the_list_chooses_nothing() {
     let page = launch();
+    page.eval("document.getElementById('s').focus(); 0");
     page.eval(
         "document.getElementById('s').insertAdjacentHTML('beforeend', \
          '<optgroup disabled><option value=c>C</option></optgroup><option value=d hidden>D</option>'); 0",
@@ -298,6 +412,33 @@ fn control_z_in_a_field_takes_back_the_typing() {
     // Ctrl+Y (redo) brings it back.
     page.key("y", ctrl);
     page.until("document.getElementById('t').value", "\"hi\"");
+}
+
+#[test]
+fn undo_by_script_menu_or_web_contents_reaches_the_focused_field() {
+    let page = launch();
+    let value = "document.getElementById('t').value";
+    page.eval("document.getElementById('t').focus(); 0");
+    for letter in ["h", "i"] {
+        page.key(letter, Modifiers::default());
+    }
+    page.until(value, "\"hi\"");
+    // `document.execCommand('undo')` goes to the field, as it does in Electron 39.8.10 for a
+    // focused input, and so do redo and `webContents.undo()`.
+    assert_eq!(page.eval("document.execCommand('undo')"), "true");
+    page.until(value, "\"\"");
+    assert_eq!(page.eval("document.execCommand('redo')"), "true");
+    page.until(value, "\"hi\"");
+    page.app.eval_main("win.webContents.undo()");
+    page.until(value, "\"\"");
+    // A script that sets the value ends the history, even when it sets the text it had.
+    for letter in ["y", "o"] {
+        page.key(letter, Modifiers::default());
+    }
+    page.until(value, "\"yo\"");
+    page.eval("document.getElementById('t').value = 'yo'; 0");
+    assert_eq!(page.eval("document.execCommand('undo')"), "false");
+    assert_eq!(page.eval(value), "\"yo\"");
 }
 
 /// Control, its twin, and how the twin's width is taken: as it is, rounded or rounded up.
@@ -733,13 +874,62 @@ fn enter_and_space_on_a_focused_file_input_open_the_dialog() {
 #[test]
 fn a_scripts_click_opens_the_dialog_only_inside_a_persons_activation() {
     let page = launch();
-    // From the page itself, with nobody having pressed anything: the click is heard, no dialog.
+    // From the page itself, with nobody having pressed anything: the click is heard.
     page.eval("document.getElementById('fi').click(); 0");
     page.says("heard.join()", "click#fi");
-    assert!(page.app.shell.dialogs().is_empty());
     // From a button's handler, inside the press that gave it activation (the upload pattern).
+    // The one `cancel` here is of the dialog this press asked for: a dialog the first click had
+    // asked for would have cancelled before it, and the heard line would have two.
     page.click(middle(&page, "bt"));
     page.says("heard.join()", "click#fi,click#fi,click#bt,cancel#fi");
+    assert_eq!(page.app.shell.dialogs().len(), 1);
+}
+
+#[test]
+fn execute_javascript_with_a_user_gesture_gives_the_script_the_activation() {
+    let page = launch();
+    // Electron 39.8.10 (`p32f/act`, `p32h/act`): `executeJavaScript(code, true)` opens the chooser
+    // from a script, and without the flag the same click opens nothing. The activation is
+    // Blink's five seconds, so a click from a timer or after an `await` has it too. Each answer
+    // is a `cancel` of its own, which the heard line counts: a dialog the click without the flag
+    // asked for would have cancelled before the next one.
+    let click = "document.getElementById('fi').click()";
+    page.app
+        .eval_main(&format!("win.webContents.executeJavaScript(\"{click}\")"));
+    page.says("heard.join()", "click#fi");
+    page.app.eval_main(&format!(
+        "win.webContents.executeJavaScript(\"{click}\", true)"
+    ));
+    page.says("heard.join()", "click#fi,click#fi,cancel#fi");
+    page.eval("heard.length = 0");
+    let later = [
+        format!("setTimeout(() => {click}, 0)"),
+        format!("(async () => {{ await 0; {click} }})()"),
+    ];
+    for code in later {
+        page.app.eval_main(&format!(
+            "win.webContents.executeJavaScript({}, true)",
+            serde_json::to_string(&code).expect("text")
+        ));
+        page.says("heard.join()", "click#fi,cancel#fi");
+        page.eval("heard.length = 0");
+    }
+    assert_eq!(page.app.shell.dialogs().len(), 3);
+}
+
+#[test]
+fn execute_javascript_in_an_isolated_world_takes_the_user_gesture_too() {
+    let page = launch();
+    // Electron 39.8.10 (`p32h/act`, `iso_sync_*`): the third argument is the flag here as well.
+    let click = "[{ code: \"document.getElementById('fi').click()\" }]";
+    page.app.eval_main(&format!(
+        "win.webContents.executeJavaScriptInIsolatedWorld(1, {click})"
+    ));
+    page.says("heard.join()", "click#fi");
+    page.app.eval_main(&format!(
+        "win.webContents.executeJavaScriptInIsolatedWorld(1, {click}, true)"
+    ));
+    page.says("heard.join()", "click#fi,click#fi,cancel#fi");
     assert_eq!(page.app.shell.dialogs().len(), 1);
 }
 
@@ -935,13 +1125,56 @@ impl Page {
 #[test]
 fn clicking_a_row_of_a_list_box_picks_it_and_says_input_and_change_before_the_click() {
     let page = launch();
+    // The click is on the row: its target is the option, which has no id (Electron 39.8.10,
+    // `p32f/lb2`), where `input` and `change` are on the select.
     page.click(page.row("lb", 4., 2));
-    page.says("heard.join()", "input#lb,change#lb,click#lb");
+    page.says("heard.join()", "input#lb,change#lb,click#");
     assert_eq!(page.chosen("lb"), "C");
     page.eval("heard.length = 0");
     page.click(page.row("lb", 4., 0));
-    page.says("heard.join()", "input#lb,change#lb,click#lb");
+    page.says("heard.join()", "input#lb,change#lb,click#");
     assert_eq!(page.chosen("lb"), "A");
+}
+
+#[test]
+fn the_mouse_events_of_a_list_box_target_the_option_under_the_pointer() {
+    let page = launch();
+    // Electron 39.8.10 (`p32f/lb2`, `target`): `mousedown`, `mouseup` and `click` say OPTION.
+    page.eval(
+        "globalThis.seen = []; for (const kind of ['mousedown', 'mouseup', 'click'])          document.getElementById('lb').addEventListener(kind, (e) =>          seen.push(kind + ':' + e.target.tagName + ':' + e.target.text)); 0",
+    );
+    page.click(page.row("lb", 4., 2));
+    page.says(
+        "seen.join(' ')",
+        "mousedown:OPTION:C mouseup:OPTION:C click:OPTION:C",
+    );
+}
+
+#[test]
+fn the_mouse_events_of_a_list_box_target_the_option_when_the_shell_names_the_select() {
+    let page = launch();
+    // The window's hitbox over a list box is the select (its rows are text, not boxes), and it
+    // sends that node with each pointer message. The row is still the target.
+    page.eval(
+        "globalThis.seen = []; for (const kind of ['mousedown', 'mouseup', 'click', 'mousemove'])          document.getElementById('lb').addEventListener(kind, (e) =>          seen.push(kind + ':' + e.target.tagName + ':' + e.target.text)); 0",
+    );
+    let (x, y) = page.row("lb", 4., 2);
+    let select = page.node_of("lb");
+    let pointer = Pointer {
+        x,
+        y,
+        ..Pointer::default()
+    };
+    page.send(ToRendererInput::Pointer {
+        kind: PointerKind::Move,
+        pointer,
+        target: Some(select),
+    });
+    page.press_on((x, y), 1, false, Some(select));
+    page.says(
+        "seen.join(' ')",
+        "mousemove:OPTION:C mousedown:OPTION:C mouseup:OPTION:C click:OPTION:C",
+    );
 }
 
 #[test]
@@ -955,7 +1188,7 @@ fn a_list_box_has_no_choice_until_a_row_is_picked_and_the_first_row_can_be_picke
         ",-1,0"
     );
     page.click(page.row("ls", 3., 0));
-    page.says("heard.join()", "input#ls,change#ls,click#ls");
+    page.says("heard.join()", "input#ls,change#ls,click#");
     assert_eq!(
         page.text(&format!("{state}(document.getElementById('ls'))")),
         "A,0,1"
@@ -1036,6 +1269,9 @@ fn dragging_over_rows_follows_the_pointer_and_the_page_hears_change_once_when_it
     page.drag_to(page.row("lb", 4., 1));
     assert_eq!(page.chosen("lb"), "AB");
     page.press_at(page.row("lb", 4., 1), PointerKind::Up, Modifiers::default());
+    // The press was on row A and the release is on row B, so the click goes to their nearest
+    // common ancestor, the select (UI Events: not observed in Electron, the `lb2` drag probe logs
+    // selections only). A click on one row keeps `click#`, the option, in the tests above.
     page.says("heard.join()", "input#lb,change#lb,click#lb");
     assert_eq!(page.chosen("lb"), "AB");
 }
@@ -1123,12 +1359,12 @@ fn the_rows_of_a_list_box_are_where_its_border_padding_and_line_height_put_them(
     // A box that guessed 1px and its height over its rows would be a different row.
     let at = |row| page.row_in("lp", (8., 22.), row);
     page.click(at(2));
-    page.says("heard.join()", "input#lp,change#lp,click#lp");
+    page.says("heard.join()", "input#lp,change#lp,click#");
     assert_eq!(page.chosen("lp"), "C");
     page.click(at(7));
     page.until("document.getElementById('lp').value", "\"H\"");
-    // A page is `size` less one, whatever the height (Chromium's `ListBoxSize() - 1`, from its
-    // source and not observed): from A, Page Down reaches D.
+    // A page is `size` less one, whatever the height (Electron 39.8.10, `p32g/pick`: the same box
+    // pages A, D, G): from A, Page Down reaches D.
     page.key("Home", Modifiers::default());
     page.says("document.getElementById('lp').value", "A");
     page.key("PageDown", Modifiers::default());

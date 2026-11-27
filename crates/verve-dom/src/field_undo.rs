@@ -118,49 +118,73 @@ impl Document {
         field: NodeId,
         redo: bool,
     ) -> bool {
-        // A script that has set the value since the last edit took the history's text away.
-        let now = self
-            .draft_before(field)
-            .map(|draft| draft.text().to_owned());
-        let available = {
-            let mut state = self.state.borrow_mut();
-            if let Some(history) = state.field_history.get_mut(&field)
-                && now.is_some_and(|now| now != history.text)
-            {
-                *history = FieldHistory::default();
-            }
-            (state.field_history.get(&field)).is_some_and(|history| history.has(redo))
-        };
-        if !available {
-            return false;
-        }
-        let input_type = if redo { "historyRedo" } else { "historyUndo" };
-        let init = [
-            ("inputType", verve::native::js_text(input_type)),
-            ("data", JsValue::null()),
-        ];
-        if !self.fire(runtime, field, "InputEvent", "beforeinput", &init) {
-            return true;
-        }
-        let now = bind::node::with_dom(runtime.context(), |dom| {
-            bind::element::ensure_draft(dom, field);
-            dom.get(field).and_then(|n| n.draft.clone())
-        });
-        let step = now.and_then(|now| {
-            let mut state = self.state.borrow_mut();
-            (state.field_history.get_mut(&field)).and_then(|history| history.travel(now, redo))
-        });
-        let Some(step) = step else { return false };
-        bind::node::with_dom(runtime.context(), |dom| {
-            if let Some(node) = dom.get_mut(field) {
-                node.draft = Some(step);
-                node.dirty_value = true;
-            }
-            dom.mark(field);
-        });
-        self.fire(runtime, field, "InputEvent", "input", &init);
-        true
+        undo_in(runtime.context(), field, redo)
     }
+}
+
+/// The text field `dom` has focused that a person can edit, if there is one.
+pub(crate) fn focused_field(dom: &crate::Dom) -> Option<NodeId> {
+    let id = dom.focused?;
+    let node = dom.get(id)?;
+    let field = matches!(node.tag(), Some("input" | "textarea"))
+        && node.draft.is_some()
+        && node.attr("readonly").is_none()
+        && !dom.is_disabled(id);
+    field.then_some(id)
+}
+
+/// Undoes (or redoes) the last edit of `field` (`execCommand('undo')`, the menu's Undo, Ctrl+Z),
+/// and answers whether there was one to take.
+pub(crate) fn undo_in(cx: &mut boa_engine::Context, field: NodeId, redo: bool) -> bool {
+    let state = crate::state::shared(cx);
+    // A script that has set the value since the last edit took the history's text away.
+    let now = (state.borrow().dom.get(field))
+        .and_then(|node| node.draft.as_ref())
+        .map(|draft| draft.text().to_owned());
+    let available = {
+        let mut state = state.borrow_mut();
+        if let Some(history) = state.field_history.get_mut(&field)
+            && now.is_some_and(|now| now != history.text)
+        {
+            *history = FieldHistory::default();
+        }
+        (state.field_history.get(&field)).is_some_and(|history| history.has(redo))
+    };
+    if !available {
+        return false;
+    }
+    let input_type = if redo { "historyRedo" } else { "historyUndo" };
+    let init = [
+        ("inputType", verve::native::js_text(input_type)),
+        ("data", JsValue::null()),
+    ];
+    let fire = |cx: &mut boa_engine::Context, kind: &str| {
+        bind::events::fire_at(cx, field, "InputEvent", kind, &init, true).unwrap_or_else(|error| {
+            verve::report(cx, &error);
+            true
+        })
+    };
+    if !fire(cx, "beforeinput") {
+        return true;
+    }
+    let now = bind::node::with_dom(cx, |dom| {
+        bind::element::ensure_draft(dom, field);
+        dom.get(field).and_then(|n| n.draft.clone())
+    });
+    let step = now.and_then(|now| {
+        let mut state = state.borrow_mut();
+        (state.field_history.get_mut(&field)).and_then(|history| history.travel(now, redo))
+    });
+    let Some(step) = step else { return false };
+    bind::node::with_dom(cx, |dom| {
+        if let Some(node) = dom.get_mut(field) {
+            node.draft = Some(step);
+            node.dirty_value = true;
+        }
+        dom.mark(field);
+    });
+    fire(cx, "input");
+    true
 }
 
 #[cfg(test)]

@@ -74,6 +74,9 @@ pub(crate) struct DomState {
     pub input: Input,
     /// The cursor an `auto` box shows, by node, for the snapshot it was worked out from.
     auto_cursors: HashMap<NodeId, Cursor>,
+    /// What a pointer over the text node of a run is over, by text node, for the snapshot it was
+    /// worked out from: the element and its cursor, `None` if the element takes no pointer.
+    text_cursors: HashMap<NodeId, Option<(NodeId, Cursor)>>,
     /// Whether the input method is composing (the bridge sets it).
     pub composing: bool,
     /// The next frame registers no input handler, so that GPUI ends an input method composition
@@ -85,6 +88,8 @@ pub(crate) struct DomState {
     pub blink: crate::controls::Blink,
     /// The pop-up of a drop-down that is open.
     pub popup: Option<crate::popup::Popup>,
+    /// The pop-up of a colour, date or time input that is open.
+    pub pick: Option<crate::picker::Picker>,
     /// The document the page shows, by the number the hub gives it: the node numbers of a pop-up's
     /// select mean nothing in another one.
     pub document: u64,
@@ -119,6 +124,40 @@ impl DomState {
         let shown = crate::cursor::resolve(self.snapshot.as_ref(), node, asked);
         self.auto_cursors.insert(node, shown);
         shown
+    }
+
+    /// What a pointer over a run of the text node `text` is over: the element the text is in
+    /// (what an event targets, as in Chromium, where a hit on text is a hit on its parent) and
+    /// the cursor, or `None` when the element takes no pointer (`pointer-events: none`). Worked
+    /// out once per element and snapshot. The cursor is the `cursor` of the text's element, as the page's style
+    /// has it (the element's box asks for the same), and where that is `auto` the I-beam if the
+    /// text can be selected ([`crate::cursor::selectable`]).
+    pub(crate) fn text_cursor(&mut self, text: NodeId) -> Option<(NodeId, Cursor)> {
+        if let Some(known) = self.text_cursors.get(&text) {
+            return *known;
+        }
+        let made = self.work_out_text_cursor(text);
+        self.text_cursors.insert(text, made);
+        made
+    }
+
+    fn work_out_text_cursor(&mut self, text: NodeId) -> Option<(NodeId, Cursor)> {
+        let (element, asked) = {
+            let snapshot = self.snapshot.as_ref()?;
+            let element = crate::cursor::element_of(snapshot, text);
+            if snapshot.style(element, "pointer-events").map(str::trim) == Some("none") {
+                return None;
+            }
+            let asked = snapshot
+                .style(element, "cursor")
+                .map_or(Cursor::Auto, Cursor::parse);
+            (element, asked)
+        };
+        let shown = self.cursor_of(element, asked);
+        let over_text = asked == Cursor::Auto
+            && shown == Cursor::Default
+            && crate::cursor::selectable(self.snapshot.as_ref(), element);
+        Some((element, if over_text { Cursor::Text } else { shown }))
     }
 
     /// What the list comes to now: kept from the frame before while the list and the predicted
@@ -272,6 +311,7 @@ impl DomView {
             .is_none_or(|seen| seen.revision != snapshot.revision)
         {
             state.auto_cursors.clear();
+            state.text_cursors.clear();
         }
         // A composition left open by a focus change is over (the page ended it): the next frame
         // gives the platform no handler, which finishes the composition on its side. The typed
@@ -283,7 +323,7 @@ impl DomView {
         let moved = state.ime_rect != caret;
         state.ime_rect = caret;
         // The select of an open pop-up may have lost the focus, or be gone.
-        let popup = state.popup.is_some();
+        let popup = state.popup.is_some() || state.pick.is_some();
         popup::sync(&mut state);
         moved || popup || settled || state.echo.borrow().active() || before != Some(after)
     }
@@ -309,18 +349,20 @@ impl DomView {
         if echoed {
             state.echo_stamp.set(state.echo_stamp.get() + 1);
         }
-        state.popup.take().is_some() || echoed
+        state.pick.take().is_some() | state.popup.take().is_some() | echoed
     }
 
     /// Opens the pop-up of the drop-down `select`, which the page asked for. Answers whether it
     /// opened.
     pub(crate) fn open_popup(&mut self, select: NodeId) -> bool {
-        popup::open_under(&mut self.state.borrow_mut(), select)
+        let mut state = self.state.borrow_mut();
+        popup::open_under(&mut state, select) || crate::picker::open_under(&mut state, select)
     }
 
     /// Closes the pop-up, if one is open. Answers whether one was.
     pub(crate) fn close_popup(&mut self) -> bool {
-        self.state.borrow_mut().popup.take().is_some()
+        let mut state = self.state.borrow_mut();
+        state.pick.take().is_some() | state.popup.take().is_some()
     }
 
     /// Where the keys and what the pointer shows go.
@@ -435,12 +477,17 @@ pub fn white() -> Rgba {
 
 impl Render for DomView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let hole = (self.state.borrow().popup.as_ref()).map(|popup| verve_electron::msg::Rect {
-            x: popup.rect.x,
-            y: popup.rect.y,
-            width: popup.rect.width,
-            height: popup.rect.height,
-        });
+        let hole = {
+            let state = self.state.borrow();
+            let rect = (state.popup.as_ref().map(|popup| popup.rect))
+                .or(state.pick.as_ref().map(|p| p.rect));
+            rect.map(|rect| verve_electron::msg::Rect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            })
+        };
         if let Some(drawn) = &self.drawn {
             drawn(window, hole);
         }
@@ -482,6 +529,9 @@ impl Render for DomView {
             .child(app_region::layer(&self.regions, hole));
         if let Some(popup) = self.state.borrow().popup.as_ref() {
             page = page.child(popup::layer(popup));
+        }
+        if let Some(open) = self.state.borrow().pick.as_ref() {
+            page = page.child(crate::picker::layer(open));
         }
         if let Some(highlight) = self.highlight {
             page = page.child(overlay::highlight_layer(Rc::clone(&self.state), highlight));

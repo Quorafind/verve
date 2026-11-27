@@ -42,10 +42,17 @@ const SELECT_ARROW: f32 = 20.;
 const SELECT_LIST_BAR: f32 = 19.;
 /// Chromium's default accent colour for form controls.
 const ACCENT: Rgba = [0., 117. / 255., 1., 1.];
+/// The colour of a placeholder, in bytes.
+const PLACEHOLDER_BYTES: [u8; 3] = [117, 117, 117];
 /// The colour of a placeholder.
-const PLACEHOLDER: &str = "#757575";
+pub const PLACEHOLDER: Rgba = [
+    PLACEHOLDER_BYTES[0] as f32 / 255.,
+    PLACEHOLDER_BYTES[1] as f32 / 255.,
+    PLACEHOLDER_BYTES[2] as f32 / 255.,
+    1.,
+];
 /// What a character of a password is shown as.
-const BULLET: &str = "\u{2022}";
+pub const BULLET: char = '\u{2022}';
 
 /// What the shell draws of a control besides its box and text.
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +103,8 @@ pub enum ControlKind {
     },
     Date {
         kind: DateKind,
+        /// The input's value as `value` writes it, or empty.
+        value: String,
     },
     File {
         multiple: bool,
@@ -131,8 +140,10 @@ pub enum DateKind {
 pub struct ControlLook {
     /// `accent-color`, or the default blue.
     pub accent: Rgba,
-    /// The text colour, which a caret and a composition's underline take (`caret-color` if set).
+    /// The text colour, which a composition's underline and a drop-down's chevron take.
     pub color: Rgba,
+    /// The caret's colour: `caret-color` if set, else the text colour.
+    pub caret: Rgba,
     pub disabled: bool,
 }
 
@@ -253,7 +264,7 @@ pub(crate) fn shown_text(snapshot: &Snapshot, node: NodeId) -> Option<(String, A
         Sort::Text { password } => {
             let value = dom.value(node);
             let shown = if password {
-                BULLET.repeat(value.chars().count())
+                BULLET.to_string().repeat(value.chars().count())
             } else {
                 value
             };
@@ -288,8 +299,9 @@ pub(crate) fn shown_text(snapshot: &Snapshot, node: NodeId) -> Option<(String, A
             let (button, label) = file_texts(snapshot, node);
             // The text starts 8px in, and a line of the box's height puts it 3px down, as
             // Chromium's button does inside the content box; an author's padding adds to both.
-            base.insert("text-indent".into(), "8px".into());
             let size = font_size(snapshot, node);
+            let indent = 8. + file_indent(snapshot, node);
+            base.insert("text-indent".into(), format!("{indent}px"));
             let line = FILE_HEIGHT.0 + FILE_HEIGHT.1 * size;
             base.insert("line-height".into(), format!("{line}px"));
             // The button's text, a gap a little narrower than Chromium's 12px, and the label.
@@ -302,7 +314,8 @@ pub(crate) fn shown_text(snapshot: &Snapshot, node: NodeId) -> Option<(String, A
         && let Some(hint) = placeholder.filter(|hint| !hint.is_empty())
     {
         let mut style = base;
-        style.insert("color".into(), PLACEHOLDER.into());
+        let [r, g, b] = PLACEHOLDER_BYTES;
+        style.insert("color".into(), format!("rgb({r}, {g}, {b})"));
         return Some((hint.to_owned(), Arc::new(style)));
     }
     Some((text, plain))
@@ -339,13 +352,24 @@ fn date_text(value: &str, kind: DateKind) -> String {
         DateKind::Time => "--:-- --",
         DateKind::DateTimeLocal => "mm/dd/yyyy, --:-- --",
     };
-    if kind == DateKind::Date
-        && let [year, month, day] = value.split('-').collect::<Vec<_>>()[..]
-        && !year.is_empty()
-    {
-        return format!("{month}/{day}/{year}");
-    }
-    pattern.to_owned()
+    let date = |text: &str| match text.split('-').collect::<Vec<_>>()[..] {
+        [year, month, day] if !year.is_empty() => Some(format!("{month}/{day}/{year}")),
+        _ => None,
+    };
+    let time = |text: &str| {
+        let (hour, minute) = text.split_once(':')?;
+        let hour: u32 = hour.parse().ok()?;
+        let pm = if hour >= 12 { "PM" } else { "AM" };
+        Some(format!("{:02}:{minute} {pm}", (hour + 11) % 12 + 1))
+    };
+    let shown = match kind {
+        DateKind::Date => date(value),
+        DateKind::Time => time(value),
+        DateKind::DateTimeLocal => value
+            .split_once('T')
+            .and_then(|(d, t)| Some(format!("{}, {}", date(d)?, time(t)?))),
+    };
+    shown.unwrap_or_else(|| pattern.to_owned())
 }
 
 /// An option's label: its `label` attribute, or its text with the white space collapsed.
@@ -412,16 +436,7 @@ pub(crate) fn adjust(
             width = Some((columns * zero).ceil() + SCROLLBAR);
             height = Some(rows * line);
         }
-        Sort::Select => {
-            let multiple = snapshot
-                .dom
-                .get(node)
-                .is_some_and(|found| found.attr("multiple").is_some());
-            let rows = attribute("size").unwrap_or(if multiple { 4 } else { 1 });
-            let list = multiple || rows > 1;
-            height = Some(if list { rows as f32 } else { 1. } * (line + 2.));
-            width = Some(select_width(snapshot, measurer, node, size, list));
-        }
+        Sort::Select => (width, height) = select_size(snapshot, measurer, node, size, line),
         // A check box with no appearance has nothing to be the size of (Electron 39.8.10: 0 by 0).
         Sort::Checkbox if is_plain(snapshot, node) => (width, height) = (Some(0.), Some(0.)),
         Sort::Checkbox | Sort::Radio => (width, height) = (Some(13.), Some(13.)),
@@ -451,6 +466,45 @@ pub(crate) fn adjust(
     } else {
         write_sizes(snapshot, node, border_box, &mut style.size, [width, height]);
     }
+}
+
+/// The content width and height of a drop-down or list box.
+fn select_size(
+    snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
+    node: NodeId,
+    size: f32,
+    line: f32,
+) -> (Option<f32>, Option<f32>) {
+    let multiple = snapshot
+        .dom
+        .get(node)
+        .is_some_and(|found| found.attr("multiple").is_some());
+    let count = snapshot
+        .dom
+        .get(node)
+        .and_then(|found| found.attr("size"))
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .filter(|count| *count > 0);
+    let rows = count.unwrap_or(if multiple { 4 } else { 1 });
+    let list = multiple || rows > 1;
+    // A drop-down's line is the font's normal one rounded half down: 22px at 20px, so the box is
+    // 26 high, and 15px at 13.3333px (Electron 39.8.10, `p32g/pick`); its own `line-height` and
+    // the rows of a list box keep the rounding of `line_height`. `LINE` is a shade over the exact
+    // ratio, so the half is taken with a small margin.
+    let normal = snapshot
+        .style(node, "line-height")
+        .is_none_or(|text| text.trim() == "normal");
+    let line = if normal && !list {
+        (size * LINE - 0.501).ceil()
+    } else {
+        line
+    };
+    let height = if list { rows as f32 } else { 1. } * (line + 2.);
+    (
+        Some(select_width(snapshot, measurer, node, size, list)),
+        Some(height),
+    )
 }
 
 /// Makes the content sizes of a control the `width` and `height` of its style, where the style
@@ -531,6 +585,71 @@ pub(crate) fn list_pitch(snapshot: &Snapshot, node: NodeId) -> Option<f32> {
 /// The distance between the rows of a list box: a line of its font and 2px.
 fn list_row(snapshot: &Snapshot, node: NodeId) -> f32 {
     line_height(snapshot, node, font_size(snapshot, node)) + 2.
+}
+
+/// The item that tells the shell how the text of an empty one-line field would be drawn: no
+/// glyphs, in the font, size, colour and baseline its characters will have. The shell shows what
+/// a person types before the page has answered ([`ControlKind::TextField`]'s echo) and needs
+/// them; a field with text or a placeholder has glyphs of its own to take them from.
+pub(crate) fn empty_glyphs(
+    snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
+    node: NodeId,
+    origin: [f32; 2],
+) -> Option<crate::display_list::PaintItem> {
+    let Some(Sort::Text { .. }) = sort_of(snapshot, node) else {
+        return None;
+    };
+    let found = snapshot.dom.get(node)?;
+    let hinted = found
+        .attr("placeholder")
+        .is_some_and(|hint| !hint.is_empty());
+    if !snapshot.dom.value(node).is_empty() || hinted {
+        return None;
+    }
+    let size = font_size(snapshot, node);
+    let families = crate::fonts::split_families(snapshot.style(node, "font-family").unwrap_or(""));
+    let font = measurer.resolve(&families, 400., false);
+    let metrics = measurer.metrics(font, size);
+    // The line of the text the field will hold: the inline layout's own, which is the font's
+    // normal line unrounded (the rounded one is what a field's height is made of).
+    let normal = snapshot
+        .style(node, "line-height")
+        .is_none_or(|text| text.trim() == "normal");
+    let line = if normal {
+        metrics.ascent + metrics.descent + metrics.line_gap
+    } else {
+        line_height(snapshot, node, size)
+    };
+    let leading = line - (metrics.ascent + metrics.descent);
+    let color = snapshot
+        .style(node, "color")
+        .and_then(|text| color_with(text, [0., 0., 0., 1.]))
+        .unwrap_or([0., 0., 0., 1.]);
+    Some(crate::display_list::PaintItem::Glyphs {
+        node,
+        origin: [origin[0], origin[1] + leading / 2. + metrics.ascent],
+        font,
+        size,
+        color,
+        glyphs: Arc::from(Vec::new()),
+    })
+}
+
+/// The height of the line a text input, drop-down, push button or date field shows, which
+/// Chromium centres in the content box when the box is taller. Observed in Electron 39.8.10:
+/// `p32g/pick` for a 60px input (the text 22.5px down) and a 60px drop-down (21.5px down inside
+/// its border), `p32h/btn` for a 60px `<input type=submit>` and `<input type=button>` (capital
+/// letters from row 25 to 34 of 60, the middle). The date field is not observed and is taken to
+/// be as the input is. `None` for any other element, and for a list box and a textarea, whose
+/// rows start at the top.
+pub(crate) fn centred_line(snapshot: &Snapshot, node: NodeId) -> Option<f32> {
+    let centres = match sort_of(snapshot, node)? {
+        Sort::Text { .. } | Sort::Push | Sort::Date(_) => true,
+        Sort::Select => !is_list(snapshot, node),
+        _ => false,
+    };
+    centres.then(|| line_height(snapshot, node, font_size(snapshot, node)))
 }
 
 /// The line the text of `node` stands on: its `line-height`, or the font's normal one.
@@ -615,19 +734,21 @@ fn edge(snapshot: &Snapshot, node: NodeId, property: &str) -> f32 {
 
 /// How a control looks: its `accent-color` and whether it is disabled.
 pub(crate) fn look(snapshot: &Snapshot, node: NodeId) -> ControlLook {
+    let ink = snapshot
+        .style(node, "color")
+        .and_then(|text| color_with(text, [0., 0., 0., 1.]))
+        .unwrap_or([0., 0., 0., 1.]);
     ControlLook {
         accent: snapshot
             .style(node, "accent-color")
             .and_then(|text| color_with(text, [0., 0., 0., 1.]))
             .unwrap_or(ACCENT),
-        color: ["caret-color", "color"]
-            .iter()
-            .find_map(|property| color_with(snapshot.style(node, property)?, [0., 0., 0., 1.]))
-            .unwrap_or([0., 0., 0., 1.]),
-        disabled: snapshot
-            .dom
-            .get(node)
-            .is_some_and(|found| found.attr("disabled").is_some()),
+        color: ink,
+        caret: snapshot
+            .style(node, "caret-color")
+            .and_then(|text| color_with(text, [0., 0., 0., 1.]))
+            .unwrap_or(ink),
+        disabled: snapshot.dom.is_disabled(node),
     }
 }
 
@@ -663,7 +784,7 @@ pub(crate) fn kind_of(
         }
         Sort::Checkbox => ControlKind::Checkbox {
             checked: found.checked,
-            indeterminate: false,
+            indeterminate: found.indeterminate,
         },
         Sort::Radio => ControlKind::Radio {
             checked: found.checked,
@@ -703,17 +824,37 @@ pub(crate) fn kind_of(
         Sort::Color => ControlKind::Color {
             value: color_with(dom.value(node).trim(), [0., 0., 0., 1.]).unwrap_or([0., 0., 0., 1.]),
         },
-        Sort::Date(kind) => ControlKind::Date { kind },
+        Sort::Date(kind) => ControlKind::Date {
+            kind,
+            value: dom.value(node),
+        },
         Sort::File => ControlKind::File {
             multiple: found.attr("multiple").is_some(),
             button: file_button(snapshot, node, lines),
             inset: ["top", "right", "bottom", "left"].map(|side| {
-                edge(snapshot, node, &format!("padding-{side}"))
-                    + edge(snapshot, node, &format!("border-{side}-width"))
+                let edges = edge(snapshot, node, &format!("padding-{side}"))
+                    + edge(snapshot, node, &format!("border-{side}-width"));
+                // An author's `text-indent` pushes the button along with its text.
+                edges
+                    + if side == "left" {
+                        file_indent(snapshot, node)
+                    } else {
+                        0.
+                    }
             }),
         },
         Sort::Push => return None,
     })
+}
+
+/// How far an author's `text-indent` moves a file input's button and its text (Electron 39.8.10,
+/// `p32g/pick`: 30px puts the button at 38 from the box's left, not at 8 as it is without one).
+fn file_indent(snapshot: &Snapshot, node: NodeId) -> f32 {
+    let units = Units::new(font_size(snapshot, node), 16., snapshot.viewport);
+    let indent = snapshot
+        .style(node, "text-indent")
+        .and_then(|text| pixels(text, &units));
+    indent.unwrap_or(0.).max(0.)
 }
 
 /// The width of a file input's button: the shaped text of its label and 8px on each side.
@@ -876,7 +1017,7 @@ impl<'a> Field<'a> {
         let password = matches!(sort_of(snapshot, node), Some(Sort::Text { password: true }));
         let single = matches!(sort_of(snapshot, node), Some(Sort::Text { .. }));
         let shown = if password {
-            BULLET.repeat(value.chars().count())
+            BULLET.to_string().repeat(value.chars().count())
         } else {
             value.to_owned()
         };
@@ -897,7 +1038,7 @@ impl<'a> Field<'a> {
         if self.password {
             self.value
                 .get(..byte)
-                .map_or(0, |head| head.chars().count() * BULLET.len())
+                .map_or(0, |head| head.chars().count() * BULLET.len_utf8())
         } else {
             byte
         }
@@ -1083,7 +1224,7 @@ impl<'a> Field<'a> {
         if self.password {
             self.value
                 .char_indices()
-                .nth(byte / BULLET.len())
+                .nth(byte / BULLET.len_utf8())
                 .map_or(self.value.len(), |(at, _)| at)
         } else {
             byte
@@ -1109,6 +1250,24 @@ impl<'a> Field<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_date_or_time_field_shows_its_value_the_way_en_us_writes_it() {
+        assert_eq!(date_text("2020-03-04", DateKind::Date), "03/04/2020");
+        assert_eq!(date_text("", DateKind::Date), "mm/dd/yyyy");
+        assert_eq!(date_text("13:05", DateKind::Time), "01:05 PM");
+        assert_eq!(date_text("00:30", DateKind::Time), "12:30 AM");
+        assert_eq!(date_text("12:00", DateKind::Time), "12:00 PM");
+        assert_eq!(date_text("", DateKind::Time), "--:-- --");
+        assert_eq!(
+            date_text("2020-03-04T09:05", DateKind::DateTimeLocal),
+            "03/04/2020, 09:05 AM"
+        );
+        assert_eq!(
+            date_text("2020-03-04", DateKind::DateTimeLocal),
+            "mm/dd/yyyy, --:-- --"
+        );
+    }
 
     #[test]
     fn a_date_field_grows_with_its_font() {

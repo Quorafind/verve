@@ -72,5 +72,8 @@ impl Painter<'_> {
             kind,
             look: controls::look(snapshot, node),
         });
+        let measurer = self.text.measurer;
+        self.items
+            .extend(controls::empty_glyphs(snapshot, measurer, node, origin));
     }
 }

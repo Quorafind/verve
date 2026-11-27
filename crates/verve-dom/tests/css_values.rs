@@ -486,3 +486,17 @@ fn angles_are_read_with_the_same_units() {
     near(color("hsl(200grad 100% 50%)").unwrap(), [0., 1., 1., 1.]);
     near(color("hwb(3.14159rad 0% 0%)").unwrap(), [0., 1., 1., 1.]);
 }
+
+#[test]
+fn a_textarea_that_does_not_wrap_is_found_whatever_the_case_of_its_wrap_value() {
+    on_page(|| {
+        // Chromium reads `wrap` without regard to case: the user-agent rule matches `OFF` too.
+        let mut page = styled(
+            "",
+            "<textarea id=a wrap=off></textarea><textarea id=b wrap=OFF></textarea><textarea id=c></textarea>",
+        );
+        assert_eq!(style(&mut page, "a", "white-space"), "pre");
+        assert_eq!(style(&mut page, "b", "white-space"), "pre");
+        assert_ne!(style(&mut page, "c", "white-space"), "pre");
+    });
+}

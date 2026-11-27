@@ -238,6 +238,8 @@ pub struct State {
     /// write the clipboard for a few seconds ([`State::has_activation`], set by
     /// `Document::activate`). Menu and keybinding commands do not need it.
     pub activation: Option<std::time::Instant>,
+    /// The input whose pop-up (colour, date, time) a click asked for, until the shell takes it.
+    pub picker_open: Option<NodeId>,
     /// Whether the keydown being handled did something besides type (see `Document::key_down_unhandled`).
     pub key_acted: bool,
     /// What each text field can be taken back to (Ctrl+Z).
@@ -332,6 +334,7 @@ impl State {
             hidden: false,
             window_focused: true,
             activation: None,
+            picker_open: None,
             key_acted: false,
             field_history: HashMap::new(),
             fragments: HashMap::new(),

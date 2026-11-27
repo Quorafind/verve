@@ -64,6 +64,13 @@ pub enum ToRendererInput {
         node: verve_dom::NodeId,
         paths: Vec<std::path::PathBuf>,
     },
+    /// A value was chosen in the pop-up of a colour, date or time input (`value` as the input's
+    /// `value` writes it): the page hears `input` and `change` unless it is the value already
+    /// there (P32).
+    Pick {
+        node: verve_dom::NodeId,
+        value: String,
+    },
 }
 
 /// A drag from outside the window, as the shell sees it.

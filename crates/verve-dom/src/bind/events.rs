@@ -601,9 +601,9 @@ pub fn is_focusable(dom: &Dom, id: NodeId) -> bool {
         Some("input") => {
             node.attr("type")
                 .is_none_or(|t| !t.eq_ignore_ascii_case("hidden"))
-                && node.attr("disabled").is_none()
+                && !dom.is_disabled(id)
         }
-        Some("select" | "textarea" | "button") => node.attr("disabled").is_none(),
+        Some("select" | "textarea" | "button") => !dom.is_disabled(id),
         Some("a" | "area") => node.attr("href").is_some(),
         Some("iframe" | "summary") => true,
         Some("audio" | "video") => node.attr("controls").is_some(),
@@ -792,6 +792,75 @@ fn radio_group(dom: &crate::dom::Dom, id: NodeId) -> Vec<NodeId> {
         })
         .collect()
 }
+/// What a click did to a checkbox or radio before it was heard: the tick of each box of the
+/// group (a radio's group is all its buttons) and whether the checkbox was in the middle state.
+type Ticked = (Vec<(NodeId, bool)>, bool);
+
+/// The tick a click gives `node` before the click event, as HTML's legacy-pre-activation behaviour
+/// has it: a checkbox is toggled and leaves the middle state (a radio has none), a radio is
+/// checked. The click event hears the new state; a prevented click gives the old one back.
+fn tick(context: &mut Context, node: NodeId, kind: &str) -> Ticked {
+    let radio = kind == "radio";
+    let (was, dash) = read_dom(context, |dom| {
+        let group: Vec<(NodeId, bool)> = if radio {
+            radio_group(dom, node)
+                .into_iter()
+                .map(|n| (n, dom.get(n).is_some_and(|x| x.checked)))
+                .collect()
+        } else {
+            vec![(node, dom.get(node).is_some_and(|x| x.checked))]
+        };
+        (group, dom.get(node).is_some_and(|x| x.indeterminate))
+    });
+    let on = radio || !was.iter().any(|(n, checked)| *n == node && *checked);
+    set_checked(context, node, on);
+    if !radio && dash {
+        with_dom(context, |dom| {
+            if let Some(found) = dom.get_mut(node) {
+                found.indeterminate = false;
+            }
+            dom.mark(node);
+        });
+    }
+    (was, dash)
+}
+
+/// What happens to a checkbox or radio once its click was heard: a prevented click puts the ticks
+/// and the middle state back, and one that changed the tick fires `input` and then `change`.
+fn untick_or_fire(
+    context: &mut Context,
+    activator: NodeId,
+    (was, dash): Ticked,
+    allowed: bool,
+    trusted: bool,
+) -> JsResult<()> {
+    if !allowed {
+        with_dom(context, |dom| {
+            for (node, checked) in &was {
+                if let Some(n) = dom.get_mut(*node) {
+                    n.checked = *checked;
+                }
+            }
+            if let Some(n) = dom.get_mut(activator) {
+                n.indeterminate = dash;
+            }
+            dom.mark(activator);
+        });
+        return Ok(());
+    }
+    let changed = read_dom(context, |dom| {
+        dom.get(activator).is_some_and(|n| {
+            was.iter()
+                .find(|(x, _)| *x == activator)
+                .is_none_or(|(_, c)| *c != n.checked)
+        })
+    });
+    if changed {
+        fire_at(context, activator, "Event", "input", &[], trusted)?;
+        fire_at(context, activator, "Event", "change", &[], trusted)?;
+    }
+    Ok(())
+}
 
 /// A click on `id`: the `click` the DOM dispatches, with its activation behaviour — a box
 /// ticked first (and untouched again if the click was prevented), then its `input` and
@@ -806,7 +875,7 @@ pub fn click(
     let disabled = read_dom(context, |dom| {
         dom.get(id).is_some_and(|n| {
             matches!(n.tag(), Some("input" | "button" | "select" | "textarea"))
-                && n.attr("disabled").is_some()
+                && dom.is_disabled(id)
         })
     });
     if disabled {
@@ -824,6 +893,7 @@ pub fn click(
                     "submit" | "image" => Some("submit"),
                     "reset" => Some("reset"),
                     "file" => Some("file"),
+                    "color" | "date" | "time" | "datetime-local" => Some("picker"),
                     _ => None,
                 },
                 Some("button") => match dom
@@ -848,30 +918,8 @@ pub fn click(
         (None, None)
     });
     // A checkbox's or radio's tick, before the click is heard.
-    let before = match kind {
-        Some("checkbox" | "radio") => {
-            let node = activator.expect("found");
-            let was = read_dom(context, |dom| {
-                let group: Vec<(NodeId, bool)> = if kind == Some("radio") {
-                    radio_group(dom, node)
-                        .into_iter()
-                        .map(|n| (n, dom.get(n).is_some_and(|x| x.checked)))
-                        .collect()
-                } else {
-                    vec![(node, dom.get(node).is_some_and(|x| x.checked))]
-                };
-                group
-            });
-            let on = if kind == Some("radio") {
-                true
-            } else {
-                !was.iter()
-                    .find(|(n, _)| *n == node)
-                    .is_some_and(|(_, c)| *c)
-            };
-            set_checked(context, node, on);
-            Some(was)
-        }
+    let before = match (kind, activator) {
+        (Some(kind @ ("checkbox" | "radio")), Some(node)) => Some(tick(context, node, kind)),
         _ => None,
     };
     let mut init: Vec<(&str, JsValue)> = vec![("detail", 1.into())];
@@ -882,29 +930,13 @@ pub fn click(
     };
     match kind {
         Some("checkbox" | "radio") => {
-            let was = before.unwrap_or_default();
-            if !allowed {
-                // Prevented: as it was.
-                with_dom(context, |dom| {
-                    for (node, checked) in &was {
-                        if let Some(n) = dom.get_mut(*node) {
-                            n.checked = *checked;
-                        }
-                    }
-                });
-            } else {
-                let changed = read_dom(context, |dom| {
-                    dom.get(activator).is_some_and(|n| {
-                        was.iter()
-                            .find(|(x, _)| *x == activator)
-                            .is_none_or(|(_, c)| *c != n.checked)
-                    })
-                });
-                if changed {
-                    fire_at(context, activator, "Event", "input", &[], trusted)?;
-                    fire_at(context, activator, "Event", "change", &[], trusted)?;
-                }
-            }
+            untick_or_fire(
+                context,
+                activator,
+                before.unwrap_or_default(),
+                allowed,
+                trusted,
+            )?;
         }
         _ if !allowed => {}
         Some("submit") if read_dom(context, |dom| dom.is_connected(activator)) => {
@@ -917,6 +949,10 @@ pub fn click(
         // not for one from a timer without it (Electron 39.8.10, `p32f/act`).
         Some("file") if trusted || crate::state::shared(context).borrow().has_activation() => {
             crate::file_input::ask(context, activator);
+        }
+        // Opens for the same clicks as the file chooser: a person's, or a script's in an activation.
+        Some("picker") if trusted || crate::state::shared(context).borrow().has_activation() => {
+            crate::picker::ask(context, activator);
         }
         Some("reset") => {
             if let Some(form) = form_of(context, activator) {

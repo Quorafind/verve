@@ -30,6 +30,7 @@ pub mod canvas;
 mod clipboard;
 mod cookies;
 pub mod css;
+mod disabled;
 pub mod dom;
 mod drag;
 mod editing;
@@ -37,6 +38,7 @@ pub mod field;
 mod field_click;
 mod field_undo;
 mod file_input;
+mod picker;
 pub use file_input::FileRequest;
 pub mod html;
 mod ime;
@@ -708,11 +710,21 @@ impl Document {
     }
 
     fn pointer_target(&self, pointer: &Pointer) -> NodeId {
-        let state = self.laid();
-        hit_test(&state, pointer.x, pointer.y)
-            .first()
-            .copied()
-            .unwrap_or(state.dom.body)
+        let hit = {
+            let state = self.laid();
+            hit_test(&state, pointer.x, pointer.y)
+                .first()
+                .copied()
+                .unwrap_or(state.dom.body)
+        };
+        self.event_target(hit, pointer)
+    }
+
+    /// What a pointer event at `pointer` is for when it landed on `node`, whoever found `node`
+    /// (the hit test here, or a drawer's hitboxes): the row's `<option>` over a list box, the node
+    /// itself anywhere else. A drawer's hitbox over a list box is the `<select>`.
+    pub(crate) fn event_target(&self, node: NodeId, pointer: &Pointer) -> NodeId {
+        self.option_under(node, pointer.y).unwrap_or(node)
     }
 
     /// The fields of a mouse event for `pointer` with `buttons` held; its `detail` is the click
@@ -773,7 +785,7 @@ impl Document {
         node: NodeId,
         pointer: &Pointer,
     ) -> bool {
-        self.press_down(runtime, node, pointer, true)
+        self.press_down(runtime, self.event_target(node, pointer), pointer, true)
     }
 
     fn press_down(
@@ -867,7 +879,7 @@ impl Document {
         node: NodeId,
         pointer: &Pointer,
     ) -> bool {
-        self.release(runtime, node, pointer)
+        self.release(runtime, self.event_target(node, pointer), pointer)
     }
 
     fn release(&self, runtime: &mut verve::Runtime, target: NodeId, pointer: &Pointer) -> bool {
@@ -1057,7 +1069,7 @@ impl Document {
         let Some(node) = dom.get(id) else {
             return false;
         };
-        if node.attr("readonly").is_some() || node.attr("disabled").is_some() {
+        if node.attr("readonly").is_some() || dom.is_disabled(id) {
             return false;
         }
         match node.tag() {
@@ -1499,13 +1511,13 @@ impl Document {
 
     /// One of a `<select>`'s listed options chosen, by its index among the ones the list shows
     /// (hidden options are not counted): `input` and `change`. An option that cannot be chosen,
-    /// or one that is already the chosen, is ignored.
+    /// or one that is already the chosen, is ignored, and so is any choice for a select without
+    /// the focus: the pop-up is open only for the focused one, so that choice is stale (a reload
+    /// may have given its number to another document's select).
     pub fn choose_option(&self, runtime: &mut verve::Runtime, select: NodeId, index: usize) {
         let changed = bind::node::with_dom(runtime.context(), |dom| {
             let option = *dom.listed_options(select).get(index)?;
-            let select_off = dom
-                .get(select)
-                .is_some_and(|n| n.attr("disabled").is_some());
+            let select_off = dom.is_disabled(select) || dom.focused != Some(select);
             if select_off
                 || dom.option_disabled(option)
                 || dom.selected_option(select) == Some(option)

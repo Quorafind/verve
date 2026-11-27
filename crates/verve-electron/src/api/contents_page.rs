@@ -57,11 +57,12 @@ pub(crate) fn install(context: &mut Context, prototype: &JsObject) -> JsResult<(
 fn execute(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let record = record_of(this, context)?;
     let code = native::text_of(&arg(args, 0), context)?;
-    run(context, record.page.contents, code, 0)
+    let gesture = arg(args, 1).to_boolean();
+    run(context, record.page.contents, (code, 0), gesture)
 }
 
-/// `executeJavaScriptInIsolatedWorld(worldId, scripts)`: the scripts run one after the other in
-/// the world, and the promise has what the last one gave.
+/// `executeJavaScriptInIsolatedWorld(worldId, scripts[, userGesture])`: the scripts run one after
+/// the other in the world, and the promise has what the last one gave.
 fn execute_in_world(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let record = record_of(this, context)?;
     let world = Args::new(args).f64(0, "worldId", context)? as i32;
@@ -70,17 +71,22 @@ fn execute_in_world(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
         let text = native::get(&script, "code", context)?;
         code.push(native::text_of(&text, context)?);
     }
-    run(context, record.page.contents, code.join(";\n"), world)
+    run(
+        context,
+        record.page.contents,
+        (code.join(";\n"), world),
+        arg(args, 2).to_boolean(),
+    )
 }
 
 fn run(
     context: &mut Context,
     contents: crate::ids::ContentsId,
-    code: String,
-    world: i32,
+    (code, world): (String, i32),
+    gesture: bool,
 ) -> JsResult<JsValue> {
     let calls = &shared(context).calls;
-    calls.execute(context, contents, (code, world))
+    calls.execute(context, contents, (code, world, gesture))
 }
 
 /// `insertCSS(css[, { cssOrigin }])`: the promise of the key `removeInsertedCSS` takes.
