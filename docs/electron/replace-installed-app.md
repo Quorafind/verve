@@ -29,8 +29,8 @@ macOS：把 `Contents/MacOS/<App>` 换成 Verve 的可执行文件（Mach-O，�
 - 应用若用 electron-builder / `@electron/packager` 启用了 `EnableEmbeddedAsarIntegrityValidation`，完整性记录在**原 exe**
   的 `INTEGRITY/ELECTRONASAR` 资源里。换成 Verve 的 exe 之后这个资源没了：Verve 的 fuse 默认是关的，所以应用照常启动；
   如果你用 `@electron/fuses` 把 Verve 的这个 fuse 打开，Verve 会找不到记录并以 `FATAL: FindResource failed.` 退出。要么保持 fuse 关，
-  要么让打包工具写资源（重新打包），要么把资源从原 exe 复制过来（`resedit`）。`--verve-skip-asar-integrity`（隐藏开关，打印警告）
-  可在调试时跳过校验。
+  要么让打包工具写资源（重新打包），要么把资源从原 exe 复制过来（`resedit`）。没有跳过校验的开关：fuse 是打包时的决定，
+  命令行不能撤销它。
 - 原应用 exe 里翻转过的其他 fuse **不会**跟着过来：fuse 在 exe 里，换了 exe 就是 Verve 的默认值。需要的话用
   `npx @electron/fuses write --app <App>.exe <名>=on|off` 对换好的 exe 再设一遍。
 - 没有 Chromium：`webPreferences` 里依赖 Chromium 特有行为的部分按 `P41` 的兼容矩阵处理。

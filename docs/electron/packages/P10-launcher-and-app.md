@@ -20,7 +20,7 @@
 - `src/isolate.rs`：主进程跑在 `Isolate<MainGuest>` 里（P02）。
 - P02 的 `msg.rs`：`AppEvent`、`FromShell`、`ToShell::Quit`。
 - P11：打包形态的 `app.asar` 由 `verve-asar` 的 `AsarOverlay` 提供；本包负责**找到**应用目录/归档，在主进程与每个渲染器的 runtime 上安装同一个 `Arc<AsarOverlay>`，
-  并决定 `AsarOptions`：`--verve-skip-asar-integrity` → `validate_integrity: false`；`on_integrity_failure` 里打印并终止进程（Electron 的 `LOG(FATAL)`）；
+  并决定 `AsarOptions`：`EnableEmbeddedAsarIntegrityValidation` 打开时校验，关着时不校验，**没有**命令行开关能改这一点（P40 删掉了 `--verve-skip-asar-integrity`：fuse 是打包时的决定，Electron 没有对应的开关）；`on_integrity_failure` 里打印并终止进程（Electron 的 `LOG(FATAL)`）；
   `ELECTRON_NO_ASAR` 非空且 `process.type` 既非 `browser` 也非 `renderer` 时 `disabled: true`。
 
 ## 接口契约
@@ -246,7 +246,7 @@ Verve 发行目录自己的 `resources`，P40 保证它存在，里面可以没�
   否则 electron-builder/forge 配了 `electronFuses` 会打包失败。`main` 一开始读取 fuse 字节并遵守：`RunAsNode`
   （关则忽略 `ELECTRON_RUN_AS_NODE`）、`EnableNodeCliInspectArguments`、`OnlyLoadAppFromAsar`、`EnableEmbeddedAsarIntegrityValidation`
   （文件摘要由 `verve-asar` 校验；`ElectronAsarIntegrity` 与 `Archive::header_hash()` 的比对由本包做）、`EnableNodeOptionsEnvironmentVariable`、`GrantFileProtocolExtraPrivileges`。哨兵串与字节布局以 `@electron/fuses` 源码为准。
-- **保留的隐藏开关**：`--verve-dump-api`（P41：打印所有已注册的 Electron API 名后退出）、`--verve-skip-asar-integrity`（P40）、
+- **保留的隐藏开关**：`--verve-dump-api`（P41：打印所有已注册的 Electron API 名后退出）、
   `--headless`（P00）；`--inspect`、`--inspect-brk`、`--remote-debugging-port` 等接受并打印一次警告（P43）。
 - **ABI 号**：`process.versions.modules` / `--abi` 现为 `136`，须对照 Electron 39 的 `NODE_MODULE_VERSION` 核实后修正（P50 依赖它）。
 - **`ELECTRON_RUN_AS_NODE`**：P17 在 `src/cli.rs` 新增 `main_node`，启动器检测到该变量（且 fuse 允许）时直接转入 Node 模式。
@@ -296,7 +296,7 @@ Verve 发行目录自己的 `resources`，P40 保证它存在，里面可以没�
   （`Packaged` 不带 entry：入口要读 asar 里的 package.json，由 `boot` 经 overlay 解析）。`argv` 是命令行原样（含开关与 `--`，
   Electron 观测如此）。`electron <目录>`：有 package.json 按 `main`，没有则 `index.js`，都没有 → `Unable to find Electron app at …`，退出 1。
   `-r/--require`、`--` 与 `-` 被跳过、打包形态忽略所有参数（`--version` 也交给应用）、`ELECTRON_RUN_AS_NODE=0` 仍是 Node 模式（观测）都有单测。`boot` 装一个共享的
-  `AsarOverlay`（所有形态；打包形态且无 `--verve-skip-asar-integrity` 时校验，失败打印 FATAL 并退出 1），
+  `AsarOverlay`（所有形态；`EnableEmbeddedAsarIntegrityValidation` 打开时按 P40 第 7 节校验 exe 目录下的归档，失败打印 FATAL 并退出 1），
   `--inspect`/`--inspect-brk`/`--remote-debugging-port` 打一次警告。
 - **bin**：`--version` → `v39.2.0`，`--abi` → `140`，`--help`、`-i`（"REPL is not supported by Verve"，1）；
   `ELECTRON_RUN_AS_NODE` 在碰 GPUI 之前转 `verve::cli::main_node`；`--headless`（P00）并入。`verve_gpui::run(hub, Program)`、
@@ -391,5 +391,5 @@ Verve 发行目录自己的 `resources`，P40 保证它存在，里面可以没�
 - **P00**：`Hub::start(Program)`；`headless::run(&hub, Program)`；`Start::development` 的 profile 在临时目录，没调用 `set_launch` 的 Hub 不会碰用户目录。
 - **P13**：`MainState::emit_close`/`window_closed` 是窗口关闭的入口；`'close'` 用 `define::emit_cancelable`；`browser-window-created`/`web-contents-created` 在 `browser_window.rs` 的 `init` 末尾发，P13 做 `WebContents` 类后传真对象。
 - **P14**：`ToShell::ErrorBox` 要画框；`app.showAboutPanel`/`dialog` 接这里。**P16**：`app.setProxy/resolveProxy/session-created`。
-- **P40**：`launcher::boot` 是装 overlay、读 fuse 的地方；`--verve-skip-asar-integrity` 已有。**P41**：`app.getPath` 在 Linux/macOS 上的路径未在真机验证。
+- **P40**：`launcher::boot` 是装 overlay、读 fuse 的地方；没有跳过完整性校验的开关（P40 删除）。**P41**：`app.getPath` 在 Linux/macOS 上的路径未在真机验证。
 - **P43**：`--inspect*` 开关已被接受并警告一次。**P50**：`modules` 现在是 `'140'`。
