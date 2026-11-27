@@ -2,6 +2,7 @@
 name = "verve-asar"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 description = "Electron's app.asar for Verve: the archive reader and the virtual filesystem that lets fs, require and import read inside it."
 publish = false
 
