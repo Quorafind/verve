@@ -538,11 +538,11 @@ impl Window {
     pub fn show_page(
         &self,
         snapshot: verve_dom::Snapshot,
-        (caret, applied): (Option<verve_dom::Rect>, u64),
+        (caret, applied, gliding): (Option<verve_dom::Rect>, u64, &[verve_dom::NodeId]),
         cx: &mut AsyncApp,
     ) {
         let _ = self.handle.update(cx, |view, window, cx| {
-            if view.set_page(snapshot, (caret, applied)) {
+            if view.set_page(snapshot, (caret, applied, gliding)) {
                 window.invalidate_character_coordinates();
                 cx.notify();
             }
