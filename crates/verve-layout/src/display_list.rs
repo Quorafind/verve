@@ -74,6 +74,9 @@ pub struct Chunk {
     /// Whether the chunk can be skipped whole: its pushes and pops pair off inside it and none of
     /// them is a scroll frame, so what it draws all lies in the space it starts in.
     pub cullable: bool,
+    /// The clips and scroll frames that are open where the chunk begins, which a painter needs to
+    /// make the chunk alone.
+    pub(crate) entry: Arc<Vec<crate::paint::Effect>>,
 }
 
 /// Sets the frame a picture item shows to what `frame_of` says of its key.

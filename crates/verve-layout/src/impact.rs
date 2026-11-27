@@ -27,9 +27,26 @@ pub enum Impact {
 }
 
 /// The properties that change only what a box draws, or how the pointer treats it.
+///
+/// A shorthand's own key is in the style beside its longhands (`background: #eee` makes
+/// `background`, `background-position`, `-size`, `-repeat`, `-origin` and `-clip` appear in a style
+/// that had none of them), so the shorthands that only set what is here are too: a `:hover` rule
+/// that says `background: #eee` is a repaint, not a layout.
 const PAINT: &[&str] = &[
+    "background",
+    "background-attachment",
+    "background-clip",
     "background-color",
     "background-image",
+    "background-origin",
+    "background-position",
+    "background-position-x",
+    "background-position-y",
+    "background-repeat",
+    "background-size",
+    "border-color",
+    "border-radius",
+    "outline",
     "border-top-color",
     "border-right-color",
     "border-bottom-color",
@@ -96,6 +113,10 @@ mod tests {
         assert_eq!(Impact::of("opacity"), Impact::Composite);
         assert_eq!(Impact::of("background-color"), Impact::Paint);
         assert_eq!(Impact::of("box-shadow"), Impact::Paint);
+        assert_eq!(Impact::of("background"), Impact::Paint);
+        assert_eq!(Impact::of("background-repeat"), Impact::Paint);
+        assert_eq!(Impact::of("border-color"), Impact::Paint);
+        assert_eq!(Impact::of("border"), Impact::Layout);
         assert_eq!(Impact::of("width"), Impact::Layout);
         assert_eq!(Impact::of("color"), Impact::Layout);
         assert_eq!(Impact::of("some-new-property"), Impact::Layout);

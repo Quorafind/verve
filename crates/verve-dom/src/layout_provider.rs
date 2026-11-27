@@ -36,6 +36,11 @@ pub struct Layout {
     /// The box of each element inside an inline `<svg>` in the drawing's own pixels (its content
     /// box's top left is the origin): what `getBBox` answers.
     pub svg_boxes: Vec<(NodeId, Rect)>,
+    /// The update moved no box, so the document keeps the tables it has (and does not read the
+    /// ones above, which are empty): a hover or a repaint changes what is drawn and nothing the
+    /// geometry reads. A rect that is stale because of a scroll stays stale and is asked for at
+    /// its next read.
+    pub kept: bool,
 }
 
 /// What `client*` and the `offset*` properties read for one element, in layout coordinates.
@@ -238,13 +243,15 @@ impl Document {
         let layout = provider(&update);
         {
             let mut state = self.state.borrow_mut();
-            state.rects = layout.rects.into_iter().collect();
-            state.scroll_offsets = layout.scroll_offsets.into_iter().collect();
-            state.scroll_extents = layout.scroll_extents.into_iter().collect();
-            state.fragments = layout.fragments.into_iter().collect();
-            state.svg_boxes = layout.svg_boxes.into_iter().collect();
+            if !layout.kept {
+                state.rects = layout.rects.into_iter().collect();
+                state.scroll_offsets = layout.scroll_offsets.into_iter().collect();
+                state.scroll_extents = layout.scroll_extents.into_iter().collect();
+                state.fragments = layout.fragments.into_iter().collect();
+                state.svg_boxes = layout.svg_boxes.into_iter().collect();
+                state.rects_stale = false;
+            }
             state.laid = Some(key);
-            state.rects_stale = false;
         }
         // The drawer has yet to hear what changed.
         self.view.borrow_mut().carried.merge(update.changes);
@@ -261,6 +268,19 @@ pub(crate) fn refresh_rects(state: &Shared) {
         }
     }
     refresh(state);
+    // An update that moved no box answered `kept` and left the rects stale: ask again, and the
+    // provider gives the boxes (there is nothing new to take this time).
+    let again = {
+        let mut state = state.borrow_mut();
+        let again = state.rects_stale && state.layout_hook.is_some();
+        if again {
+            state.laid = None;
+        }
+        again
+    };
+    if again {
+        refresh(state);
+    }
 }
 
 /// Asks the layout provider, if there is one, to lay the document out when it is out of date by

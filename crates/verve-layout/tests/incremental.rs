@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use verve::Runtime;
-use verve_dom::{Changes, Document, NodeId, Options, Rect};
+use verve_dom::{Changes, Document, NodeId, Options, Pointer, Rect};
 use verve_layout::{HeadlessMeasurer, LayoutEngine, UpdateStats};
 
 mod common;
@@ -25,6 +25,12 @@ const PAGE: &str = r##"
   .hot + div { margin-top: 4px }
   .card { position: relative; padding: 4px; border: 1px solid #888; margin: 2px }
   .wide { width: 200px }
+  .row:hover { background: #def }
+  #scroller > .row:hover { box-shadow: 0 0 4px #888 }
+  .leaf:hover { background: #ffe; cursor: pointer }
+  .card:hover { outline: 2px solid blue }
+  td:hover { color: #c00 }
+  .wide:hover { border-color: red }
 </style>
 <div id="app">
   <a id="big" href="#x" style="display: block; height: 300px; padding-top: 250px; box-sizing: border-box; cursor: pointer"><div style="height: 20px; background: #ddd"></div></a>
@@ -51,6 +57,7 @@ const MORE: &str = r##"
   <div style="width: 200px"><span id="ib" class="leaf" style="display: inline-block">one two three four five six seven eight nine ten eleven twelve</span> tail</div>
   <div>a <span style="display: inline-block; width: 100px; vertical-align: top"><p class="leaf" style="margin: 0">x</p></span> b</div>
   <div id="next">next</div>
+  <div style="width: 220px"><span class="leaf">beside</span> <span style="display: inline-block; padding: 0 4px">badge <span class="leaf">in</span></span> <img style="width: 12px; height: 12px" alt=""> and <span style="display: inline-flex">flex</span> more</div>
   <div style="width: 200px"><div style="padding: 5%; border: 1px solid #aaa"><span class="leaf">percent padding</span></div></div>
   <div style="position: relative; width: 150px"><div><span class="leaf">wrapper</span><div style="position: absolute">ghost</div></div></div>
   <img style="width: 80px; aspect-ratio: 2 / 1" alt="ratio">
@@ -108,12 +115,32 @@ fn pick_script(n: u64) -> String {
     )
 }
 
+/// The shorthands a `:hover` rule says: they add longhands the style did not have.
+fn shorthand_edit(v: u64) -> String {
+    let background = match v % 4 {
+        0 => format!("rgb({v}, 90, 40)"),
+        1 => "linear-gradient(red, blue)".to_owned(),
+        2 => format!("rgb({v}, 20, 20) no-repeat"),
+        _ => String::new(),
+    };
+    let line = if v.is_multiple_of(3) {
+        ""
+    } else {
+        "2px solid #36c"
+    };
+    match v % 2 {
+        0 => format!("e.style.background = '{background}';"),
+        _ if v % 4 == 1 => format!("e.style.borderColor = '{line}';"),
+        _ => format!("e.style.outline = '{line}';"),
+    }
+}
+
 /// One edit of the page, as a script: it picks the `n`th element of `#app` and changes it.
 fn edit(rng: &mut Seeded) -> String {
     let n = rng.below(1000);
     let v = rng.below(200);
     let pick = pick_script(n);
-    let body = match rng.below(27) {
+    let body = match rng.below(29) {
         0 => format!("e.style.backgroundColor = 'rgb({v}, {}, 90)';", 255 - v),
         1 => format!(
             "e.style.boxShadow = '{}';",
@@ -191,6 +218,7 @@ fn edit(rng: &mut Seeded) -> String {
         24 => "const w = [...e.children].find((c) => c.tagName === 'SPAN'); if (w) w.remove();".to_owned(),
         25 => format!("e.appendChild(document.createTextNode(' tail {v}'));"),
         26 => selection_script(v),
+        27 | 28 => shorthand_edit(v),
         _ => format!("e.style.borderRadius = '{}px';", v % 12),
     };
     format!("{{ {pick} {body} }}")
@@ -377,6 +405,22 @@ impl Kept {
     /// layout from scratch gives.
     fn edit(&mut self, script: &str) -> UpdateStats {
         run(&mut self.runtime, script);
+        self.compare(script)
+    }
+
+    /// The pointer is over the first element `selector` matches (over nothing when empty).
+    fn hover(&mut self, selector: &str) -> UpdateStats {
+        let node = {
+            let dom = self.document.dom();
+            (!selector.is_empty()).then(|| dom.query(dom.document, selector).unwrap())
+        };
+        self.document
+            .hover(&mut self.runtime, node, &Pointer::default());
+        self.compare(&format!("hover {selector}"))
+    }
+
+    /// Brings the engine up to date with what `script` did, and checks it against a fresh one.
+    fn compare(&mut self, script: &str) -> UpdateStats {
         let update = self.document.update();
         let stats = self
             .engine
@@ -405,6 +449,74 @@ fn a_background_change_repaints_without_laying_out() {
         let stats = page.edit("document.querySelector('.card').style.backgroundColor = 'red';");
         assert!(stats.changed);
         assert_eq!(stats.relayout_nodes, 0);
+    });
+}
+
+/// The pointer moving from row to row repaints the chunks of the two rows, places nothing and
+/// moves no box; a `:hover` rule that changes more (an outline, a colour) is still what a layout
+/// from nothing gives.
+#[test]
+fn a_hover_repaints_the_chunks_of_the_rows_and_moves_nothing() {
+    on_page(|| {
+        let mut page = Kept::new();
+        page.edit("const r = document.querySelectorAll('#scroller .row'); r[3].id = 'r3'; r[5].id = 'r5';");
+        let first = page.hover("#r3");
+        assert_eq!(first.relayout_nodes, 0);
+        assert_eq!(first.rebuilt_chunks, 1);
+        assert!(!first.moved);
+        let next = page.hover("#r5");
+        assert_eq!(next.relayout_nodes, 0);
+        assert_eq!(next.rebuilt_chunks, 2, "the row left and the row entered");
+        assert!(!next.moved);
+        for selector in [".card", "td", "#r3 .leaf", "#r5", "#scroller", ""] {
+            page.hover(selector);
+        }
+    });
+}
+
+/// Children of a scroll container that paint in another order than the boxes come in (flex
+/// `order`): the chunks of two hovered ones are made again in the list's order.
+#[test]
+fn a_hover_between_boxes_painted_out_of_order_is_what_a_layout_from_nothing_gives() {
+    on_page(|| {
+        let mut page = small(
+            r##"<style>.i { height: 30px } .i:hover { background: #def }</style>
+<div style="display: flex; flex-direction: column; height: 60px; overflow: auto">
+<div class="i" id="a" style="order: 3">a</div><div class="i" id="b" style="order: 1">b</div><div class="i" id="c" style="order: 2">c</div></div>"##,
+        );
+        for selector in ["#a", "#b", "#c", "#a", ""] {
+            page.hover(selector);
+        }
+    });
+}
+
+/// A box that clips with rounded corners cuts its text and descendants by them: they are in
+/// other chunks, so a change of the radii is not a repaint of the box's own.
+#[test]
+fn a_change_of_the_corners_of_a_box_that_clips_is_what_a_layout_from_nothing_gives() {
+    on_page(|| {
+        let mut page = small(
+            r##"<style>.k { height: 40px; overflow: hidden; background: #eee } .k:hover { border-radius: 20px }</style>
+<div style="height: 60px; overflow: auto"><div class="k" id="k"><div style="height: 30px; background: red">inside</div></div><div style="height: 200px">tall</div></div>"##,
+        );
+        page.hover("#k");
+        page.edit("document.getElementById('k').style.borderRadius = '8px';");
+        page.hover("");
+    });
+}
+
+/// A hover under a scroll that happened since: the boxes are the ones the scroll put them in.
+#[test]
+fn a_hover_after_a_scroll_is_what_a_layout_from_nothing_gives() {
+    on_page(|| {
+        let mut page = Kept::new();
+        page.edit("document.querySelectorAll('#scroller .row')[10].id = 'r10';");
+        page.hover("#scroller .row");
+        page.edit("document.getElementById('scroller').scrollTop = 150;");
+        let stats = page.hover("#r10");
+        assert_eq!(stats.relayout_nodes, 0);
+        page.edit("document.getElementById('scroller').scrollTop = 20;");
+        page.hover("#scroller .leaf");
     });
 }
 
@@ -781,6 +893,35 @@ fn an_edit_beside_atoms_leaves_them_as_a_layout_from_nothing_has_them() {
             "document.getElementById('in').textContent = 'percent atom grows to wrap over lines';",
             "document.getElementById('t').textContent = 'beside again';",
         ] {
+            let stats = page.edit(script);
+            // Only the edit inside an atom is made again from nothing: the others read the one
+            // block, which does not lay its atoms out again.
+            if script.contains("'in'") {
+                assert_eq!(stats.relayout_nodes, page.from_scratch, "{script}");
+            } else {
+                assert!(stats.relayout_nodes < page.from_scratch, "{script}");
+            }
+        }
+    });
+}
+
+/// An atomic inline that came or went, or moved, in a block that holds some: the block is not
+/// the one that was read, and what is laid out is what a layout from nothing gives.
+#[test]
+fn atoms_that_came_went_or_moved_are_what_a_layout_from_nothing_has() {
+    on_page(|| {
+        let mut page = small(
+            r##"<div id="d" style="width: 220px"><span id="t" class="leaf">text</span>
+<span id="a" style="display: inline-block">badge one two</span> <img id="i" style="width: 20px; height: 10px" alt=""> tail</div>"##,
+        );
+        for script in [
+            "document.getElementById('t').insertAdjacentHTML('afterend', '<span style=\"display: inline-block\">new atom</span>');",
+            "document.getElementById('i').remove();",
+            "const d = document.getElementById('d'); d.insertBefore(document.getElementById('a'), d.firstChild);",
+            "document.getElementById('a').style.display = 'inline';",
+            "document.getElementById('a').style.display = 'inline-block';",
+            "document.getElementById('t').textContent = 'beside the atoms once more';",
+        ] {
             page.edit(script);
         }
     });
@@ -894,6 +1035,18 @@ fn after_random_edits_the_kept_engine_is_the_fresh_one() {
             for step in 0..60 {
                 let script: String = (0..=rng.below(3)).map(|_| edit(&mut rng)).collect();
                 run(&mut runtime, &script);
+                // The pointer moves over some element of the page now and then, or leaves it.
+                if rng.below(3) == 0 {
+                    let all: Vec<NodeId> = {
+                        let dom = document.dom();
+                        dom.subtree(dom.body)
+                            .into_iter()
+                            .filter(|node| dom.get(*node).is_some_and(|found| found.is_element()))
+                            .collect()
+                    };
+                    let over = rng.below(all.len() as u64 + 1) as usize;
+                    document.hover(&mut runtime, all.get(over).copied(), &Pointer::default());
+                }
                 let update = document.update();
                 let stats: UpdateStats = kept.update_with_stats(&update.snapshot, &update.changes);
                 // As the page does after each update: the engine is told what is selected.

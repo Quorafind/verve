@@ -61,8 +61,14 @@ impl Builder<'_> {
     /// the one that lays the lines out, as `Builder::build_content` makes them. `None` when the
     /// content is not that any more or the box is not a plain one: a block, an atomic inline or
     /// a box taken out of the flow among the children, nothing left to draw, a control, a
-    /// flex or grid container or a table.
-    pub(crate) fn reread_inline(&mut self, node: NodeId, props: &BoxProps) -> Option<Parts> {
+    /// flex or grid container or a table. `atoms` are the atomic inlines the block has, by node and
+    /// box, in order: the content has to be those and no others.
+    pub(crate) fn reread_inline(
+        &mut self,
+        node: NodeId,
+        props: &BoxProps,
+        atoms: &[(NodeId, usize)],
+    ) -> Option<Parts> {
         if props.display.is_flex_or_grid()
             || props.display == Display::Table
             || props.draws_itself
@@ -75,14 +81,32 @@ impl Builder<'_> {
         self.generated(node, PseudoElement::Before, &mut steps);
         self.flatten(node, false, areas.as_ref(), &mut steps);
         self.generated(node, PseudoElement::After, &mut steps);
-        if !steps.iter().all(|step| matches!(step, Step::Inline(_))) {
+        if !steps
+            .iter()
+            .all(|step| matches!(step, Step::Inline(_) | Step::Atomic(..)))
+        {
             return None;
         }
         if !self.has_content(&steps) && props.intrinsic == [None; 2] {
             return None;
         }
-        // Only inline content, so no atomic inline to make a box for.
-        Some(self.collect_lines(node, steps, |_, _, _| None, |_| props.clips()))
+        // The atomic inlines are the boxes the block has, which no edit of its content made or
+        // took: the same ones in the same order, or the block is made again from nothing.
+        let mut have = atoms.iter();
+        let mut matched = true;
+        let parts = self.collect_lines(
+            node,
+            steps,
+            |_, node, _| match have.next() {
+                Some(&(atom, index)) if atom == node => Some(index),
+                _ => {
+                    matched = false;
+                    None
+                }
+            },
+            |_| props.clips(),
+        );
+        (matched && have.next().is_none()).then_some(parts)
     }
 
     /// The lines of the block `owner_node` from `steps`: what `fill` and `reread_inline` both make.

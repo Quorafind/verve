@@ -34,6 +34,10 @@ pub struct UpdateStats {
     pub shaped_runs: usize,
     /// How many runs of text were found in the cache of shaped runs instead.
     pub cache_hits: usize,
+    /// Whether the update may have moved a box, or changed a size, an extent or a line: whoever
+    /// keeps the boxes' rects has to read them again. A repaint, a skip and a scroll that moved
+    /// nothing leave it false.
+    pub moved: bool,
 }
 
 /// What a change asks of the engine.
@@ -57,7 +61,7 @@ pub(crate) fn classify(
     changes: &Changes,
     measurer: &dyn TextMeasurer,
 ) -> Step {
-    if !same_inputs(old, new, changes) {
+    if !same_inputs(old, new, changes, tree) {
         return Step::Full;
     }
     let shown = |node: NodeId| old.is_rendered(node) || new.is_rendered(node);
@@ -265,13 +269,14 @@ fn inside_an_atom(tree: &BoxTree, index: usize) -> bool {
     false
 }
 
-/// Whether the box is a block that lays its own lines out and holds nothing but them: not an
-/// anonymous box, not an atomic inline, no box inside, not a control.
+/// Whether the box is a block that lays its own lines out and holds nothing but them and the
+/// atomic inlines in them: not an anonymous box, not an atomic inline, no other box inside, not a
+/// control.
 fn holder_candidate(tree: &BoxTree, index: usize) -> bool {
     let node = &tree.boxes[index];
     !node.anonymous
         && !node.atomic
-        && node.children.is_empty()
+        && node.children.iter().all(|child| tree.boxes[*child].atomic)
         && !node.props.draws_itself
         && tree.taffy.get_node_context(node.taffy).is_some()
 }
@@ -307,7 +312,10 @@ pub(crate) fn reread(
         if !node.props.same_but_looks(&props) {
             return None;
         }
-        let parts = builder.reread_inline(node.node, &props)?;
+        let atoms: Vec<_> = (node.children.iter())
+            .map(|&child| (tree.boxes[child].node, child))
+            .collect();
+        let parts = builder.reread_inline(node.node, &props, &atoms)?;
         out.push(Reread {
             index,
             parts,
@@ -349,6 +357,16 @@ pub(crate) fn install(
         let mut ifc = Ifc::new(measurer.clone(), parts);
         ifc.intrinsic = props.intrinsic;
         let taffy = tree.boxes[index].taffy;
+        // The atoms are the ones the block had, and no edit of its content touched them: they
+        // keep the sizes they were given, so none is laid out again for the room it is in.
+        if let Some(old) = tree.taffy.get_node_context(taffy)
+            && old.atoms.len() == ifc.atoms.len()
+        {
+            for (atom, was) in ifc.atoms.iter_mut().zip(&old.atoms) {
+                (atom.size, atom.baseline, atom.avail) = (was.size, was.baseline, was.avail);
+                (atom.max_width, atom.min_width) = (was.max_width, was.min_width);
+            }
+        }
         tree.boxes[index].props = props;
         let _ = tree.taffy.set_node_context(taffy, Some(ifc));
         let mut at = Some(index);
@@ -440,13 +458,28 @@ fn holds_svg(snapshot: &Snapshot, id: NodeId) -> bool {
     })
 }
 
+/// Whether moving the keyboard focus between the two snapshots changes nothing but styles: only a
+/// control draws that it has the focus (a caret, a ring the platform draws), and a node with no
+/// box or a box that draws nothing of its own does not.
+fn same_focus(old: &Snapshot, new: &Snapshot, tree: &BoxTree) -> bool {
+    old.dom.focused == new.dom.focused
+        || [old.dom.focused, new.dom.focused]
+            .into_iter()
+            .flatten()
+            .all(|node| {
+                tree.by_node
+                    .get(&node)
+                    .is_none_or(|&index| !tree.boxes[index].props.draws_itself)
+            })
+}
+
 /// Whether what the snapshots hold besides styles and nodes is what it was: the engine reads
 /// each of these while laying out or painting, and none of them is in `changes` by node. The
 /// maps are small and hold `Arc`s, so they are compared by what they hold, not by how many.
-fn same_inputs(old: &Snapshot, new: &Snapshot, changes: &Changes) -> bool {
+fn same_inputs(old: &Snapshot, new: &Snapshot, changes: &Changes, tree: &BoxTree) -> bool {
     !changes.restyled_all
         && changes.removed.is_empty()
-        && old.dom.focused == new.dom.focused
+        && same_focus(old, new, tree)
         && Arc::ptr_eq(&old.pseudo, &new.pseudo)
         && old.base_url == new.base_url
         && old.images.len() == new.images.len()
