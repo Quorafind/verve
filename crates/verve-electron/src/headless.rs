@@ -109,11 +109,14 @@ impl Outcome {
         let shown = &window.shown;
         for event in events {
             let input = match &event {
-                WindowEvent::Resized { width, height } => Some(ToRendererInput::Viewport {
-                    width: *width,
-                    height: *height,
-                    scale,
-                }),
+                WindowEvent::Resized { width, height } => {
+                    let (width, height) = window.viewport_of(*width, *height);
+                    Some(ToRendererInput::Viewport {
+                        width,
+                        height,
+                        scale,
+                    })
+                }
                 WindowEvent::Focus => Some(ToRendererInput::Focus(true)),
                 WindowEvent::Blur => Some(ToRendererInput::Focus(false)),
                 _ => None,
@@ -140,11 +143,12 @@ impl State {
             } => {
                 let created = Window::new(*window, *contents, options, primary);
                 let bounds = created.shown.bounds;
+                let (width, height) = created.viewport_of(bounds.width, bounds.height);
                 out.inputs.push((
                     *contents,
                     ToRendererInput::Viewport {
-                        width: bounds.width,
-                        height: bounds.height,
+                        width,
+                        height,
                         scale: primary.scale_factor,
                     },
                 ));

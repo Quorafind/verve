@@ -92,6 +92,8 @@ struct Cell {
     column: u16,
     row_span: u16,
     column_span: u16,
+    /// Whether the cell's width is the least it takes: only where the columns are known.
+    fill_width: bool,
 }
 
 pub(crate) struct Builder<'a> {
@@ -264,12 +266,24 @@ impl Builder<'_> {
                 column: 1,
                 row_span: 1,
                 column_span: columns.max(1),
+                fill_width: false,
             });
             self.visit(caption, Some(index), None, out);
             self.cell = None;
         }
+        // The widths of the columns can be trusted where the table's own width is given, or the
+        // layout is fixed; an auto-width table is as wide as its room here (Chromium shrinks it
+        // to its content), so a cell keeps its own width there until that lands (P30/P33).
+        let given = |property: &str, none: &str| {
+            let table = self.boxes[index].node;
+            self.snapshot
+                .style(table, property)
+                .is_some_and(|value| value != none)
+        };
+        let fill_width = given("width", "auto")
+            || self.snapshot.style(self.boxes[index].node, "table-layout") == Some("fixed");
         for (cell, slot) in placed {
-            self.cell = Some(slot);
+            self.cell = Some(Cell { fill_width, ..slot });
             self.visit(cell, Some(index), None, out);
             self.cell = None;
         }
@@ -294,6 +308,7 @@ impl Builder<'_> {
                     column,
                     row_span,
                     column_span,
+                    fill_width: false,
                 };
                 placed.push((*cell, slot));
                 column += column_span;
@@ -549,6 +564,16 @@ fn occupy(taken: &mut HashSet<(u16, u16)>, from: (u16, u16), spans: (u16, u16)) 
 }
 
 fn place_cell(props: &mut BoxProps, cell: Cell) {
+    // A cell's `width` and `height` are the least it takes: it grows to its column and its row
+    // (Electron 39.8.10: a 50px cell under a 56px one is 56 wide).
+    let style = &mut props.style;
+    let auto = taffy::Dimension::auto();
+    if cell.fill_width && style.size.width != auto {
+        style.min_size.width = std::mem::replace(&mut style.size.width, auto);
+    }
+    if style.size.height != auto {
+        style.min_size.height = std::mem::replace(&mut style.size.height, auto);
+    }
     props.style.grid_row = taffy::Line {
         start: taffy::style_helpers::line(i16::try_from(cell.row).unwrap_or(1)),
         end: taffy::style_helpers::span(cell.row_span),

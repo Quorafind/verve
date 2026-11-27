@@ -3,7 +3,8 @@
 //! `style`, its `dataset`, its `attributes`.
 //!
 //! Where an element is and how big, it answers from what the drawer last painted (see
-//! [`crate::Document::set_layout`]): `getBoundingClientRect`, `offsetWidth`, `clientHeight`…
+//! [`crate::Document::set_layout`]): `getBoundingClientRect`, `scrollWidth`…; `client*` and
+//! `offset*` are `geometry`'s.
 
 use boa_engine::{
     Context, JsObject, JsResult, JsString, JsValue, js_string,
@@ -14,6 +15,7 @@ use verve::native::{
     self, arg, arg_text, closure, get, hidden, illegal_constructor, js_text, text_of, type_error,
 };
 
+use super::geometry::{self, Part};
 use super::node::{
     CHILD_NODE_ACCESSORS, CHILD_NODE_METHODS, PARENT_NODE_ACCESSORS, PARENT_NODE_METHODS, read_dom,
     with_dom, wrap, wrap_opt,
@@ -247,13 +249,6 @@ pub fn rect_object(context: &mut Context, rect: Rect) -> JsResult<JsValue> {
             f64::from(rect.height),
         ],
     )
-}
-
-fn painted_part(this: &JsValue, context: &mut Context, part: usize) -> JsResult<JsValue> {
-    let id = node_of(this)?;
-    let rect = painted(context, id);
-    let value = [rect.x, rect.y, rect.width, rect.height][part];
-    Ok(f64::from(value.round()).into())
 }
 
 fn scrolled(this: &JsValue, context: &mut Context, axis: usize) -> JsResult<JsValue> {
@@ -849,26 +844,34 @@ const ELEMENT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "scrollHeight",
-        Some(|this, _, cx| content_size(this, cx, 1)),
+        Some(|this, _, cx| geometry::scroll(this, cx, 1)),
         None,
     ),
     (
         "scrollWidth",
-        Some(|this, _, cx| content_size(this, cx, 0)),
+        Some(|this, _, cx| geometry::scroll(this, cx, 0)),
         None,
     ),
     (
         "clientWidth",
-        Some(|this, _, cx| painted_part(this, cx, 2)),
+        Some(|this, _, cx| geometry::client(this, cx, Part::Width)),
         None,
     ),
     (
         "clientHeight",
-        Some(|this, _, cx| painted_part(this, cx, 3)),
+        Some(|this, _, cx| geometry::client(this, cx, Part::Height)),
         None,
     ),
-    ("clientTop", Some(|_, _, _| Ok(0.into())), None),
-    ("clientLeft", Some(|_, _, _| Ok(0.into())), None),
+    (
+        "clientTop",
+        Some(|this, _, cx| geometry::client(this, cx, Part::Top)),
+        None,
+    ),
+    (
+        "clientLeft",
+        Some(|this, _, cx| geometry::client(this, cx, Part::Left)),
+        None,
+    ),
     (
         "attributes",
         Some(|this, _, cx| super::platform::attributes(this, cx)),
@@ -898,30 +901,6 @@ const ELEMENT_ACCESSORS: &[Accessor] = &[
         None,
     ),
 ];
-
-/// How big what is inside `this` is on `axis`: what the layout says (`scrollWidth`,
-/// `scrollHeight`), else what the drawer painted of its content, at least its own box.
-fn content_size(this: &JsValue, context: &mut Context, axis: usize) -> JsResult<JsValue> {
-    let id = node_of(this)?;
-    let own = painted(context, id);
-    let state = shared(context);
-    let state = state.borrow();
-    if let Some(extent) = state.scroll_extents.get(&id) {
-        return Ok(f64::from(extent[axis].round()).into());
-    }
-    let edge = |r: &Rect| {
-        if axis == 0 {
-            r.x + r.width
-        } else {
-            r.y + r.height
-        }
-    };
-    let far = (state.rects.iter())
-        .filter(|(node, _)| **node != id && state.dom.contains(id, **node))
-        .fold(edge(&own), |far, (_, rect)| far.max(edge(rect)));
-    let size = far - if axis == 0 { own.x } else { own.y };
-    Ok(f64::from(size.max(0.).round()).into())
-}
 
 /// `innerHTML = markup`: what was there taken out, `markup` read in. A `<template>`'s goes to
 /// its content.
@@ -1575,31 +1554,27 @@ const HTML_ELEMENT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "offsetWidth",
-        Some(|this, _, cx| painted_part(this, cx, 2)),
+        Some(|this, _, cx| geometry::offset(this, cx, Part::Width)),
         None,
     ),
     (
         "offsetHeight",
-        Some(|this, _, cx| painted_part(this, cx, 3)),
+        Some(|this, _, cx| geometry::offset(this, cx, Part::Height)),
         None,
     ),
     (
         "offsetTop",
-        Some(|this, _, cx| painted_part(this, cx, 1)),
+        Some(|this, _, cx| geometry::offset(this, cx, Part::Top)),
         None,
     ),
     (
         "offsetLeft",
-        Some(|this, _, cx| painted_part(this, cx, 0)),
+        Some(|this, _, cx| geometry::offset(this, cx, Part::Left)),
         None,
     ),
     (
         "offsetParent",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            let parent = read_dom(cx, |dom| dom.is_connected(id).then_some(dom.body));
-            Ok(wrap_opt(cx, parent))
-        }),
+        Some(|this, _, cx| geometry::offset_parent(this, cx)),
         None,
     ),
     (

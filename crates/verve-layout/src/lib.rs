@@ -13,6 +13,7 @@ mod display_list;
 mod engine;
 mod flow;
 pub mod fonts;
+mod geometry;
 mod gradient;
 mod grid;
 mod images;

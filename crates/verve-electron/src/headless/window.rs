@@ -65,6 +65,8 @@ pub(super) struct Window {
     pub(super) shown: HeadlessWindow,
     focusable: bool,
     resizable: bool,
+    /// Whether the window has a frame, which the page's viewport is without.
+    frame: bool,
     min_size: Option<(f32, f32)>,
     max_size: Option<(f32, f32)>,
     /// The bounds `Unmaximize` and leaving full screen go back to.
@@ -109,11 +111,21 @@ impl Window {
             },
             focusable: options.focusable,
             resizable: options.resizable,
+            frame: options.frame,
             min_size: options.min_size,
             max_size: options.max_size,
             normal: bounds,
             painted: false,
         }
+    }
+
+    /// The size of the page in a window of this outside size: what the page's viewport is.
+    pub(super) fn viewport_of(&self, width: f32, height: f32) -> (f32, f32) {
+        crate::window_state::WindowState::inside_of(
+            width,
+            height,
+            self.frame && !self.shown.fullscreen,
+        )
     }
 
     /// Does `op` to the window, answering the events it makes.

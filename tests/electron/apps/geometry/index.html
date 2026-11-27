@@ -1,0 +1,120 @@
+<!doctype html>
+<html id="root"><head><meta charset="utf-8"><title>geometry</title>
+<style>
+  html { margin: 0; overflow: hidden }
+  body { margin: 5px 7px; border: 3px solid #888; padding: 2px 4px; background: #fff }
+  .blk { margin-bottom: 6px }
+  .scroll { overflow: auto; scrollbar-width: none }
+  td, th { vertical-align: top }
+  .atom { display: inline-block; vertical-align: baseline }
+</style></head>
+<body id="body">
+<!-- A block with a different border and padding on each side. -->
+<div id="box" class="blk" style="width:100px;height:50px;border-style:solid;border-width:1px 2px 4px 6px;padding:3px 5px 7px 9px"></div>
+
+<!-- Fractional sizes at fractional positions: what is rounded, and by which rule. -->
+<div id="pre-a" style="height:10.5px"></div>
+<div id="frac-a" style="width:33.3px;height:20.6px;margin-left:10.3px;border:2px solid;padding:1.3px"></div>
+<div id="pre-b" style="height:0.4px"></div>
+<div id="frac-b" style="width:50.5px;height:10.5px;margin-left:0.5px"></div>
+<div id="frac-c" style="width:50.4px;height:10.4px;margin-left:0.6px"></div>
+<div id="frac-d" style="width:50.6px;height:10.6px;margin-left:0.4px;border:1px solid"></div>
+<div id="frac-e" style="width:10.5px;height:10.5px;margin:0.5px 0 0 20.5px"></div>
+
+<!-- offsetParent is the nearest positioned ancestor, and the offsets are from its padding edge. -->
+<div id="o1" class="blk" style="position:relative;left:5px;top:3px;width:150px;height:80px;border:2px solid;padding:4px">
+  <div id="o1-sc" class="scroll" style="width:100px;height:50px;margin:6px 0 0 8px;border:1px solid;padding:2px">
+    <div id="o1-sc-k" style="margin:20px 0 0 5px;width:200px;height:150px"><div style="height:3px"></div><div id="o1-sc-in" style="margin-left:4px;width:10px;height:10px"></div></div>
+  </div>
+</div>
+<div id="o2" class="blk scroll" style="position:relative;width:120px;height:60px;border:3px solid;padding:5px">
+  <div id="o2-k" style="margin-left:10px;width:90px;height:200px"><div style="height:30px"></div><div id="o2-k-in" style="margin-left:6px;width:10px;height:10px"></div></div>
+  <div id="o2-abs" style="position:absolute;top:40px;left:15px;width:10px;height:10px"></div>
+  <div id="o2-abs-auto" style="position:absolute;width:10px;height:10px"></div>
+</div>
+<div id="o3" class="blk" style="position:absolute;left:300px;top:20px;width:80px;height:60px;border:2px solid;padding:3px">
+  <div id="o3-in" style="margin:5px 0 0 7px;width:20px;height:20px"></div>
+  <div id="o3-rel" style="position:relative;top:4px;left:6px;width:20px;height:10px"><div id="o3-rel-in" style="width:5px;height:5px"></div></div>
+</div>
+<div id="fix" style="position:fixed;left:30px;top:20px;width:40px;height:30px"><div id="fix-in" style="width:10px;height:10px;margin:4px"></div></div>
+<div id="fix-rel" style="position:relative;left:3px;top:2px;width:80px;height:40px"><div id="fix-rel-fixed" style="position:fixed;left:200px;top:100px;width:10px;height:10px"></div></div>
+<div id="st" class="scroll" style="width:100px;height:50px;border:1px solid">
+  <div style="height:20px"></div>
+  <div id="st-stick" style="position:sticky;top:0;height:10px;width:30px"><div id="st-stick-in" style="width:5px;height:5px"></div></div>
+  <div style="height:200px"></div>
+</div>
+
+<!-- Transforms and what is said to contain a fixed box: in the specification they do not make an
+     offsetParent, and Chromium may differ. Each has a static child. -->
+<div id="xf-t" style="margin-left:10px;width:60px;height:30px;transform:translate(20px,30px) scale(2)"><div style="height:4px"></div><div id="xf-t-in" style="margin-left:5px;width:10px;height:10px"></div></div>
+<div id="xf-s" style="width:60px;height:30px;transform:scale(0.5)"><div style="height:4px"></div><div id="xf-s-in" style="margin-left:5px;width:10px;height:10px"></div></div>
+<div id="xf-w" style="width:60px;height:30px;will-change:transform"><div id="xf-w-in" style="width:10px;height:10px"></div></div>
+<div id="xf-f" style="width:60px;height:30px;filter:blur(0px)"><div id="xf-f-in" style="width:10px;height:10px"></div></div>
+<div id="xf-cp" style="width:60px;height:30px;contain:paint"><div id="xf-cp-in" style="width:10px;height:10px"></div></div>
+<div id="xf-cl" style="width:60px;height:30px;contain:layout"><div id="xf-cl-in" style="width:10px;height:10px"></div></div>
+<div id="xf-p" style="width:60px;height:30px;perspective:100px"><div id="xf-p-in" style="width:10px;height:10px"></div></div>
+<div id="xf-r" style="position:relative;width:60px;height:30px;transform:translate(7px,9px)"><div style="height:4px"></div><div id="xf-r-in" style="margin-left:5px;width:10px;height:10px"></div></div>
+
+<!-- Table cells, and a positioned cell. -->
+<table id="tbl" style="table-layout:fixed;width:107px;border-spacing:3px;border-collapse:separate;margin-bottom:6px">
+  <tbody id="tb1"><tr id="tr1"><td id="td1" style="width:50px;height:30px;padding:2px;border:1px solid"><div id="td1-in" style="margin:4px 0 0 3px;width:10px;height:10px"></div></td>
+      <th id="th1" style="width:40px;height:30px;padding:1px"><div id="th1-in" style="width:10px;height:10px"></div></th></tr>
+  <tr><td id="td2" style="position:relative;width:50px;height:30px"><div id="td2-in" style="margin:5px 0 0 5px;width:10px;height:10px"></div></td>
+      <td id="td3" style="width:40px;height:30px"><div id="td3-abs" style="position:absolute;width:10px;height:10px"></div></td></tr></tbody>
+</table>
+<table id="btbl" style="table-layout:fixed;width:80px;border:3px solid;border-spacing:2px;margin-bottom:6px"><tr><td id="btd" style="width:70px;height:20px;padding:0"></td></tr></table>
+<div id="rel-tbl" style="position:relative;left:2px;top:2px"><table id="tbl2" style="table-layout:fixed;width:30px;border-spacing:0"><tr><td id="td4" style="width:30px;height:20px;padding:0"><div id="td4-in" style="width:5px;height:5px"></div></td></tr></table></div>
+
+<!-- An inline element across two lines (only atoms in it, so that no text is measured). -->
+<div id="ibox" style="position:relative;width:120px;font:0/0 Arial;margin-bottom:6px"><span id="ispan" style="padding:0 3px"><i id="ia1" class="atom" style="width:50px;height:10px"></i><br><i id="ia2" class="atom" style="width:80px;height:10px"></i></span><span id="ispan2" style="padding:0 2px"><i id="ia3" class="atom" style="width:20px;height:10px"></i></span></div>
+<div id="ibox2" style="font:0/0 Arial;margin-bottom:6px"><span id="ispan3" style="border-left:2px solid;border-right:2px solid;padding:0 3px"><i id="ia4" class="atom" style="width:20px;height:10px"></i></span><i id="ia5" class="atom" style="width:20px;height:10px;margin-left:5px"></i></div>
+
+<div id="ibox3" style="position:relative;font:0/0 Arial;margin-bottom:6px"><i id="ia6" class="atom" style="width:30px;height:10px"></i><span id="ispan4"><i id="ia7" class="atom" style="width:20px;height:10px"></i><br><i id="ia8" class="atom" style="width:50px;height:10px"></i></span></div>
+
+<!-- A form control: its border is 2px in Chromium. -->
+<input id="inp" type="text" style="display:block;box-sizing:border-box;width:80px;height:24px;margin:0 0 6px">
+
+<!-- Inline elements that hold a block, or nothing, and one that is positioned. -->
+<a id="card" href="#"><div id="card-in" style="width:30px;height:12px"></div></a>
+<span id="empty-span"></span>
+<div id="ibox4" style="position:relative;font:0/0 Arial;margin-bottom:6px"><span id="rs" style="position:relative"><i id="ria" class="atom" style="width:10px;height:10px"></i><b id="rsabs" style="position:absolute;left:5px;top:5px;display:block;width:10px;height:10px"></b></span></div>
+
+<!-- Boxes moved to negative, fractional places. -->
+<div id="neg" style="position:relative;left:-10.5px;top:-0.6px;width:10px;height:10px;margin-bottom:6px"></div>
+<div id="neg-box" style="position:relative;width:60px;height:30px;margin-bottom:6px"><div id="neg-a" style="position:absolute;left:-10.5px;top:-10.6px;width:10px;height:10px"></div><div id="neg-b" style="position:absolute;left:-10.4px;top:-0.5px;width:10px;height:10px"></div></div>
+
+<!-- Fixed boxes inside a transformed ancestor, under a positioned one, and slotted. -->
+<div id="trf" style="transform:translate(50px,60px);width:100px;height:100px"><div id="trf-fixed" style="position:fixed;left:7px;top:9px;width:10px;height:10px"></div></div>
+<div id="trf2" style="transform:translate(5px,6px);width:100px;height:100px"><div id="trf2-rel" style="position:relative;left:3px;top:4px;width:50px;height:50px"><div id="trf2-fixed" style="position:fixed;left:7px;top:9px;width:10px;height:10px"></div></div></div>
+<div id="host4" style="width:60px;height:30px"><div id="slotted-fixed" style="position:fixed;left:11px;top:12px;width:10px;height:10px"></div></div>
+
+<!-- No box. -->
+<div id="none" style="display:none;width:50px;height:50px"><div id="none-in" style="width:10px;height:10px"></div></div>
+<div id="contents" style="display:contents"><div id="contents-in" style="width:30px;height:12px"></div></div>
+<div id="hidden-box" style="visibility:hidden;width:30px;height:12px;margin-top:2px"></div>
+<div id="fit" style="width:80px;height:30px;overflow:hidden"></div>
+<div id="over" style="width:80px;height:30px"><div id="over-in" style="width:140px;height:70px"></div></div>
+<div id="clip" class="scroll" style="width:80px;height:30px;padding:2px;border:1px solid"><div id="clip-in" style="width:140px;height:70px"></div></div>
+
+<!-- A shadow tree: a positioned host, elements in it, and one whose candidate is outside. -->
+<div id="host" style="position:relative;left:4px;top:3px;width:60px;height:40px"></div>
+<div id="out" style="position:relative;left:1px;top:1px;width:80px;height:50px"><div style="height:5px"></div><div id="host2" style="margin-left:6px;width:40px;height:30px"></div></div>
+
+<div id="host3" style="width:60px;height:30px"><div id="slotted" style="width:20px;height:10px"></div></div>
+<div id="tall" style="height:900px"></div>
+<script>
+  function shadow(host, markup) {
+    host.attachShadow({ mode: 'open' }).innerHTML = markup;
+  }
+  shadow(document.getElementById('host'),
+    '<div style="height:3px"></div><div id="sh-in" style="margin-left:4px;width:10px;height:10px"></div>' +
+    '<div id="sh-abs" style="position:absolute;left:6px;top:7px;width:10px;height:10px"></div>' +
+    '<div id="sh-rel" style="position:relative;width:20px;height:10px"><div id="sh-rel-in" style="width:5px;height:5px"></div></div>');
+  shadow(document.getElementById('host3'),
+    '<div id="sh3-pos" style="position:relative;margin-left:9px;width:50px;height:30px"><slot></slot></div>');
+  shadow(document.getElementById('host4'),
+    '<div id="sh4-wrap" style="transform:translate(1px,1px);width:50px;height:20px"><slot></slot></div>');
+  shadow(document.getElementById('host2'),
+    '<div style="height:2px"></div><div id="sh2-in" style="margin-left:3px;width:10px;height:10px"></div>');
+</script>
+</body></html>

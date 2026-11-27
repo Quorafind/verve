@@ -165,6 +165,9 @@ pub struct State {
     /// Answers the text position under a point, if the page's layout can
     /// ([`crate::Document::set_position_provider`]).
     pub position_hook: Option<crate::layout_provider::PositionHook>,
+    /// Answers `client*` and `offset*` of an element, if the page's layout can
+    /// ([`crate::Document::set_geometry_provider`]).
+    pub geometry_hook: Option<crate::layout_provider::GeometryHook>,
     /// Answers the value bytes of a text field under a point, if the page's layout can
     /// ([`crate::Document::set_field_position_provider`]).
     pub field_hook: Option<crate::layout_provider::FieldHook>,
@@ -287,6 +290,7 @@ impl State {
             rects: HashMap::new(),
             layout_hook: None,
             range_hook: None,
+            geometry_hook: None,
             position_hook: None,
             field_hook: None,
             list_hook: None,

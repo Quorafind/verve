@@ -1,0 +1,93 @@
+{
+ "root": {
+  "clientTop": 0,
+  "clientLeft": 0,
+  "clientWidth": 600,
+  "clientHeight": 400,
+  "offsetTop": 3,
+  "offsetLeft": 3,
+  "offsetWidth": 594,
+  "offsetHeight": 58,
+  "offsetParent": null,
+  "scrollWidth": 600,
+  "scrollHeight": 400
+ },
+ "body": {
+  "clientTop": 2,
+  "clientLeft": 2,
+  "clientWidth": 574,
+  "clientHeight": 38,
+  "offsetTop": 0,
+  "offsetLeft": 0,
+  "offsetWidth": 578,
+  "offsetHeight": 42,
+  "offsetParent": null,
+  "scrollWidth": 574,
+  "scrollHeight": 38
+ },
+ "flow": {
+  "clientTop": 0,
+  "clientLeft": 0,
+  "clientWidth": 40,
+  "clientHeight": 20,
+  "offsetTop": 6,
+  "offsetLeft": 6,
+  "offsetWidth": 40,
+  "offsetHeight": 20,
+  "offsetParent": "body",
+  "scrollWidth": 40,
+  "scrollHeight": 20
+ },
+ "abs": {
+  "clientTop": 0,
+  "clientLeft": 0,
+  "clientWidth": 10,
+  "clientHeight": 10,
+  "offsetTop": 12,
+  "offsetLeft": 12,
+  "offsetWidth": 10,
+  "offsetHeight": 10,
+  "offsetParent": "body",
+  "scrollWidth": 10,
+  "scrollHeight": 10
+ },
+ "rel": {
+  "clientTop": 0,
+  "clientLeft": 0,
+  "clientWidth": 10,
+  "clientHeight": 10,
+  "offsetTop": 27,
+  "offsetLeft": 8,
+  "offsetWidth": 10,
+  "offsetHeight": 10,
+  "offsetParent": "body",
+  "scrollWidth": 10,
+  "scrollHeight": 10
+ },
+ "fixed": {
+  "clientTop": 0,
+  "clientLeft": 0,
+  "clientWidth": 10,
+  "clientHeight": 10,
+  "offsetTop": 5,
+  "offsetLeft": 6,
+  "offsetWidth": 10,
+  "offsetHeight": 10,
+  "offsetParent": null,
+  "scrollWidth": 10,
+  "scrollHeight": 10
+ },
+ "detached": {
+  "clientTop": 0,
+  "clientLeft": 0,
+  "clientWidth": 0,
+  "clientHeight": 0,
+  "offsetTop": 0,
+  "offsetLeft": 0,
+  "offsetWidth": 0,
+  "offsetHeight": 0,
+  "offsetParent": null,
+  "scrollWidth": 0,
+  "scrollHeight": 0
+ }
+}
