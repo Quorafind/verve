@@ -565,3 +565,6 @@ The merged tree after P26 (55454031c) is 38,608,896 bytes measured by the merged
 restyle, chunks and culling). The merged tree's size is measured by the next merged-tree check. Benchmarks (release, p50), base → phase 1:
 shell plan of the first list 1.18 ms (10,003 commands) → 0.16 ms (128); scroll, shell 1.05 → 0.37 ms, renderer 7.9 → 8.5 ms; text edit
 270 → 271 ms (still a full layout: phase 2); idle 16 ms of CPU in 10 s (met).
+The merged tree after P33 phase 1 (d35fa4c80) is 38,673,920 bytes measured by the merged-tree check (+65,024 over 38,608,896, as the note
+says). The cap leaves 3,269,120 bytes. Obsidian 1.9.14 on the merged release build opens its vault and shows `Welcome.md` within 12 s, drawn
+as before.
