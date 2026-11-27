@@ -318,3 +318,34 @@ fn a_block_without_a_border_and_a_control_scroll_by_what_they_show_too() {
         page.expect_extent("inp", [76., 20.]);
     });
 }
+
+#[test]
+fn a_cell_grows_to_its_column_and_row() {
+    on_page(|| {
+        let page = page(
+            r#"<table style="table-layout:fixed;width:107px;border-spacing:3px"><tr><td style="width:50px;height:30px;padding:2px;border:1px solid"></td><th id="th" style="width:40px;height:30px;padding:1px"></th></tr>
+               <tr><td id="td" style="width:50px;height:30px"></td></tr></table>"#,
+            "",
+        );
+        // Electron: the second row's 50px cell is the 56px of the first row's, and the 36px row
+        // holds a cell given 30px of height.
+        assert_eq!(page.offset("td").1[2], 56.);
+        assert_eq!(page.offset("th").1[3], 36.);
+    });
+}
+
+#[test]
+fn a_cell_keeps_its_width_in_a_table_of_auto_width() {
+    on_page(|| {
+        let page = page(
+            r#"<table id="t" style="border-spacing:3px"><tr><td id="a" style="width:50px;height:20px;padding:0"></td><td id="b" style="width:40px;height:20px;padding:0"></td></tr></table>"#,
+            "",
+        );
+        // The table is as wide as its room here, where Chromium shrinks it to its content (so
+        // there the second cell starts at 56): the cells are not stretched to its columns, each
+        // is as wide as it is given. Where the second starts is the auto-width table's gap
+        // (P30/P33): the free room is shared out between the columns.
+        assert_eq!(page.offset("a").1, [3., 3., 50., 20.]);
+        assert_eq!(page.offset("b").1[2..], [40., 20.]);
+    });
+}
