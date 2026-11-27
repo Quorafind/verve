@@ -30,7 +30,7 @@ impl Calls {
         &self,
         context: &mut Context,
         contents: ContentsId,
-        (code, world): (String, i32),
+        (code, world, user_gesture): (String, i32, bool),
     ) -> JsResult<JsValue> {
         let state = super::shared(context);
         if !state.hub.has_renderer(contents) {
@@ -45,7 +45,7 @@ impl Calls {
             ToRenderer::ExecuteJavaScript {
                 call,
                 code,
-                user_gesture: false,
+                user_gesture,
                 world,
             },
         );

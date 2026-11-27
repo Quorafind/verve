@@ -29,6 +29,7 @@ pub mod keymap;
 mod link;
 mod menu;
 mod native;
+mod picker;
 mod pictures;
 mod plan;
 mod platform;
@@ -235,6 +236,12 @@ impl ShellPort for Port {
         self.inbox.wake();
     }
 }
+
+#[cfg(test)]
+mod hit_tests;
+
+#[cfg(test)]
+mod support_tests;
 
 #[cfg(test)]
 mod tests {

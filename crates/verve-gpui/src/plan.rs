@@ -47,6 +47,26 @@ pub struct Plan {
     pub commands: Vec<Command>,
     /// The page's hitboxes, in paint order (later covers earlier).
     pub hitboxes: Vec<ResolvedHitbox>,
+    /// The runs of text, which take no part in what an event targets: they only say the cursor.
+    pub texts: Vec<TextBox>,
+}
+
+/// Where a run of text is, for the cursor over it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextBox {
+    /// The text node of the run (the element, for the text a pseudo-element generates).
+    pub node: NodeId,
+    pub bounds: Rect,
+    /// How many hitboxes were before the run in paint order: the ones after it cover it.
+    pub after: usize,
+}
+
+impl Plan {
+    /// The run of text a pointer at `(x, y)` is over, if the hitbox `under` (an index of
+    /// [`Plan::hitboxes`]) is the topmost one there and nothing painted after the run covers it.
+    pub fn text_at(&self, x: f32, y: f32, under: usize) -> Option<&TextBox> {
+        (self.texts.iter().rev()).find(|text| text.after > under && text.bounds.contains(x, y))
+    }
 }
 
 /// One shape to draw.
@@ -138,19 +158,26 @@ pub enum Paint {
 /// container to, if it is not the one in the list.
 pub fn plan(list: &DisplayList, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>) -> Plan {
     let mut out = Plan::default();
-    for placed in list.placed(offset_of) {
+    let items = list.placed(offset_of);
+    for (at, placed) in items.iter().enumerate() {
         match placed.item {
-            PaintItem::Box { .. } => lower_box(&placed, &mut out.commands),
+            PaintItem::Box { .. } => lower_box(placed, &mut out.commands),
             PaintItem::Scroller { .. } => {
                 if let Some(scroller) = placed.scroller(offset_of) {
                     lower_scrollbars(&scroller, &mut out.commands);
                 }
             }
-            PaintItem::Glyphs { .. } => lower_glyphs(&placed, &mut out.commands),
-            PaintItem::Image { .. } => lower_image(&placed, &mut out.commands),
-            PaintItem::Decoration { .. } => lower_decoration(&placed, &mut out.commands),
+            PaintItem::Glyphs { .. } => {
+                lower_glyphs(placed, &mut out.commands);
+                if !is_shadow(&items, at) {
+                    let after = out.hitboxes.len();
+                    out.texts.extend(text_box(placed, after));
+                }
+            }
+            PaintItem::Image { .. } => lower_image(placed, &mut out.commands),
+            PaintItem::Decoration { .. } => lower_decoration(placed, &mut out.commands),
             PaintItem::Hitbox { .. } => out.hitboxes.extend(placed.hitbox()),
-            PaintItem::Control { .. } => crate::controls::lower(&placed, &mut out.commands),
+            PaintItem::Control { .. } => crate::controls::lower(placed, &mut out.commands),
             _ => {}
         }
     }
@@ -322,6 +349,47 @@ fn lower_glyphs(placed: &Placed, out: &mut Vec<Command>) {
             bounds: Rect::new(at.x - size * 0.5, at.y - size * 1.2, reach, size * 1.8),
         },
     });
+}
+
+/// The part of the window a run of text covers, for the I-beam: from its start to the end of its
+/// glyphs, a line high (Electron 39.8.10, `p32g/cur`: over the words the cursor is the I-beam,
+/// past the end of the line it is the arrow). `after` is how many hitboxes came before it.
+fn text_box(placed: &Placed, after: usize) -> Option<TextBox> {
+    let PaintItem::Glyphs {
+        node,
+        origin,
+        size,
+        glyphs,
+        ..
+    } = placed.item
+    else {
+        return None;
+    };
+    let end = glyphs.last()?;
+    let at = placed.in_window(Rect::new(origin[0], origin[1], 0., 0.));
+    let seen = Rect::new(at.x, at.y - size * 0.95, end.x + size * 0.6, size * 1.25);
+    let seen = placed
+        .clip
+        .map_or(Some(seen), |clip| clip.intersection(&seen))?;
+    (seen.width > 0. && seen.height > 0.).then_some(TextBox {
+        node: *node,
+        bounds: seen,
+        after,
+    })
+}
+
+/// Whether the run of glyphs at `at` is the shadow of the run that follows it (the same text of
+/// the same node, with only decorations between): a shadow is drawn, but it is not text a pointer
+/// can be over.
+fn is_shadow(items: &[Placed], at: usize) -> bool {
+    let PaintItem::Glyphs { node, glyphs, .. } = items[at].item else {
+        return false;
+    };
+    let next = (items[at + 1..].iter())
+        .map(|placed| placed.item)
+        .find(|item| !matches!(item, PaintItem::Decoration { .. }));
+    matches!(next, Some(PaintItem::Glyphs { node: n, glyphs: g, .. })
+        if n == node && g.len() == glyphs.len() && g.iter().zip(glyphs.iter()).all(|(a, b)| a.byte == b.byte))
 }
 
 fn lower_decoration(placed: &Placed, out: &mut Vec<Command>) {
@@ -557,7 +625,7 @@ fn lower_scrollbars(scroller: &ResolvedScroller, out: &mut Vec<Command>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use verve_layout::{Border, DecorationKind, FontKey, Shadow};
+    use verve_layout::{Border, Cursor, DecorationKind, FontKey, Shadow};
 
     const RED: Rgba = [1., 0., 0., 1.];
     const BLUE: Rgba = [0., 0., 1., 1.];
@@ -589,6 +657,78 @@ mod tests {
             .into_iter()
             .map(|cmd| cmd.shape)
             .collect()
+    }
+
+    fn words(node: NodeId, glyphs: &[f32]) -> PaintItem {
+        PaintItem::Glyphs {
+            node,
+            origin: [10., 30.],
+            font: FontKey(3),
+            size: 10.,
+            color: RED,
+            glyphs: glyphs
+                .iter()
+                .enumerate()
+                .map(|(byte, x)| PlacedGlyph {
+                    id: 7,
+                    x: *x,
+                    byte: byte as u32,
+                    is_emoji: false,
+                    font: FontKey(3),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_run_of_text_is_a_box_for_the_cursor_that_no_event_is_resolved_to() {
+        let hitbox = PaintItem::Hitbox {
+            node: 1,
+            bounds: Rect::new(0., 0., 200., 50.),
+            cursor: Cursor::Pointer,
+            app_region: None,
+        };
+        // The element is node 1 and its words are the text node 2, which is not a hitbox.
+        let made = plan(&list(vec![hitbox, words(2, &[0., 6.])]), &|_| None);
+        assert_eq!(made.hitboxes.len(), 1);
+        assert_eq!(made.hitboxes[0].node, 1);
+        let [text] = &made.texts[..] else {
+            panic!("{:?}", made.texts)
+        };
+        assert_eq!((text.node, text.after), (2, 1));
+        // From the start of the words to a little past the last glyph, and a line high.
+        assert_eq!((text.bounds.x, text.bounds.width), (10., 12.));
+        assert!(text.bounds.contains(15., 30.) && !text.bounds.contains(40., 30.));
+    }
+
+    #[test]
+    fn a_hitbox_painted_after_a_run_covers_it_and_a_shadow_is_not_a_run() {
+        let over = |node| PaintItem::Hitbox {
+            node,
+            bounds: Rect::new(0., 0., 200., 50.),
+            cursor: Cursor::Auto,
+            app_region: None,
+        };
+        // Node 1's words, then a box over them (node 3); the words twice is a text shadow.
+        let made = plan(
+            &list(vec![
+                over(1),
+                words(2, &[0., 6.]),
+                words(2, &[0., 6.]),
+                over(3),
+            ]),
+            &|_| None,
+        );
+        assert_eq!(made.texts.len(), 1, "the shadow is not a run of text");
+        assert_eq!(made.hitboxes.len(), 2);
+        assert!(made.text_at(15., 30., 0).is_some());
+        assert!(made.text_at(15., 30., 1).is_none(), "covered by node 3");
+        // Wrapped lines of one text node are two runs, not a shadow.
+        let wrapped = plan(
+            &list(vec![over(1), words(2, &[0., 6.]), words(2, &[0., 6., 12.])]),
+            &|_| None,
+        );
+        assert_eq!(wrapped.texts.len(), 2);
     }
 
     #[test]

@@ -35,9 +35,9 @@ pub(crate) struct Input {
     cursor: Option<&'static str>,
     /// The address under the pointer last reported.
     link: Option<String>,
-    /// The node the pointer was last over, so that nothing is worked out for a move that stays
-    /// on it.
-    over: Option<NodeId>,
+    /// The node and cursor the pointer was last over, so that nothing is worked out for a move that
+    /// stays on both.
+    over: Option<(NodeId, verve_layout::Cursor)>,
     /// A press began in a drag area of the window: the system moves the window and eats the
     /// release, so the page hears neither.
     area_press: bool,
@@ -257,15 +257,36 @@ pub(crate) fn types(key: &Key) -> Option<String> {
 }
 
 /// The topmost hitbox at `(x, y)` of the page: its node and the cursor it asks for.
+///
+/// Over a box that is the box's node. Over the words of a run of text that takes the pointer it is
+/// the element the words are in (Chromium's rule: a hit on text is a hit on its parent, so an
+/// inline link, label or span gets its events, though it makes no box) and the cursor is the one
+/// their element's style gives (the I-beam where it is `auto`). It is never the text node.
 pub(crate) fn hit(state: &mut DomState, x: f32, y: f32) -> Option<(NodeId, verve_layout::Cursor)> {
     let plan = state.plan()?;
-    (plan.hitboxes.iter().rev())
-        .find(|hitbox| hitbox.bounds.contains(x, y))
-        .map(|hitbox| (hitbox.node, hitbox.cursor))
+    let at = plan
+        .hitboxes
+        .iter()
+        .rposition(|hitbox| hitbox.bounds.contains(x, y))?;
+    let found = &plan.hitboxes[at];
+    let over_text = plan
+        .text_at(x, y, at)
+        .and_then(|text| state.text_cursor(text.node));
+    Some(over_text.unwrap_or((found.node, found.cursor)))
 }
 
 fn tell(state: &DomState, input: ToRendererInput) -> bool {
     state.tell(input)
+}
+
+/// The pointer is over `over` now: what it shows and the link under it are reported when the node
+/// or the cursor changed, so a move from the words of a paragraph to the rest of its box
+/// reports the arrow, though the node is the same.
+pub(crate) fn follow(state: &mut DomState, over: Option<(NodeId, verve_layout::Cursor)>) {
+    if state.input.over != over {
+        state.input.over = over;
+        report_hover(state, over);
+    }
 }
 
 /// Reports the cursor and the link under the pointer when they are not the ones last reported.
@@ -407,11 +428,7 @@ pub(crate) fn mouse_move(
     state.input.in_area = false;
     let over = hit(&mut state, x, y);
     tell(&state, moved(event, origin, over.map(|(node, _)| node)));
-    let node = over.map(|(node, _)| node);
-    if state.input.over != node {
-        state.input.over = node;
-        report_hover(&mut state, over);
-    }
+    follow(&mut state, over);
 }
 
 /// The pointer left the window.

@@ -23,9 +23,10 @@ const METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("executeJavaScript", 1, |this, args, cx| {
         let (_, record) = live_frame(this, cx)?;
         let code = native::text_of(&arg(args, 0), cx)?;
+        let gesture = arg(args, 1).to_boolean();
         shared(cx)
             .calls
-            .execute(cx, record.page.contents, (code, 0))
+            .execute(cx, record.page.contents, (code, 0, gesture))
     }),
     ("reload", 0, |this, _, cx| {
         let (_, record) = live_frame(this, cx)?;

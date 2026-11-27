@@ -10,9 +10,8 @@
 //!
 //! What is not echoed: a composition (the platform's marked text is drawn when the page has it:
 //! the page is the one that knows what a commit makes of it), a `<textarea>`, a field with a
-//! `maxlength` or a selection, any key that is not typing or the caret's keys, and a field that
-//! has no glyphs drawn yet (no text and no placeholder: there is no font to take from it, so
-//! nothing is shown until the page has answered once). Such an input stops the echo until the
+//! `maxlength` or a selection, and any key that is not typing or the caret's keys. Such an input
+//! stops the echo until the
 //! page has caught up with it, so that what follows is not drawn from a view that does not hold
 //! it (the edits already noted stay: they come before it in job order); so do a press or release of the pointer, a move with a button held (they change the
 //! selection), and a key the main process was asked about first (`before-input-event`, job `0`),
@@ -26,7 +25,7 @@ use std::sync::Arc;
 use verve_dom::field::Draft;
 use verve_dom::{Key, NodeId, Snapshot};
 use verve_electron::msg::{PointerKind, ToRendererInput};
-use verve_layout::{ControlKind, DisplayList, PaintItem, Rgba, TextMeasurer};
+use verve_layout::{BULLET, ControlKind, DisplayList, PLACEHOLDER, PaintItem, TextMeasurer};
 
 /// What a person's input does to a field's text and caret.
 #[derive(Clone, Debug, PartialEq)]
@@ -206,11 +205,6 @@ fn echoable(snapshot: &Snapshot) -> Option<crate::cursor::Field> {
     (plain && free).then_some(field)
 }
 
-/// What a placeholder is drawn in, which a typed character is not.
-const PLACEHOLDER: Rgba = [117. / 255., 117. / 255., 117. / 255., 1.];
-/// What a password shows for each character.
-const BULLET: char = '\u{2022}';
-
 /// `list` with the glyphs of the field `node` shaped again from `draft`, and its caret moved to
 /// where the draft's is. The new glyphs take the place of the first of the field's own.
 fn redraw(
@@ -362,6 +356,7 @@ mod tests {
         let look = ControlLook {
             accent: [0., 0., 1., 1.],
             color: [0., 0., 0., 1.],
+            caret: [0., 0., 0., 1.],
             disabled: false,
         };
         let field = |caret| PaintItem::Control {

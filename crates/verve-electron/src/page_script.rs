@@ -219,6 +219,11 @@ pub(crate) fn person(
                 document.choose_files(runtime, node, paths);
             }
         }
+        ToRendererInput::Pick { node, value } => {
+            if let Some(node) = live(document, Some(node)) {
+                document.pick_value(runtime, node, &value);
+            }
+        }
         _ => {}
     }
     None

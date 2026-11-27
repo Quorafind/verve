@@ -203,6 +203,9 @@ pub(crate) struct BoxProps {
     /// The share (`0.05` for `5%`) of a percentage `padding-top` and `padding-bottom`, which taffy
     /// resolves against the wrong side and layout puts right afterwards.
     pub padding_percent: [Option<f32>; 2],
+    /// The height of the one line a field shows when the field centres it in its box (an input,
+    /// a drop-down, a push button), which layout does where it reads the padding.
+    pub centre: Option<f32>,
     /// How many properties fell back to `auto` or to their initial value.
     pub unsupported: u32,
     pub grid_areas: grid::Areas,
@@ -274,6 +277,7 @@ impl BoxProps {
             contains_fixed: false,
             draws_itself: false,
             padding_percent: [None; 2],
+            centre: None,
             unsupported: 0,
             grid_areas: grid::Areas::default(),
             picture: None,
@@ -446,6 +450,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         contains_fixed,
         draws_itself: false,
         padding_percent: reader.padding_percent,
+        centre: crate::controls::centred_line(snapshot, node),
         unsupported: reader.unsupported,
         style,
         grid_areas: grid::areas(reader.text_or("grid-template-areas", "none")),

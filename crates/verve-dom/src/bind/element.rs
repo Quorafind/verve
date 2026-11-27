@@ -1689,6 +1689,11 @@ const FIELD_ACCESSORS: &[Accessor] = &[
             } else {
                 value
             };
+            // A script's value ends the field's undo history, also when it is the text it had.
+            crate::state::shared(cx)
+                .borrow_mut()
+                .field_history
+                .remove(&id);
             with_dom(cx, |dom| {
                 if let Some(node) = dom.get_mut(id) {
                     node.dirty_value = true;
@@ -1914,16 +1919,19 @@ const INPUT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "indeterminate",
-        Some(|this, _, cx| get(this, "__indeterminate", cx).map(|v| v.to_boolean().into())),
+        Some(|this, _, cx| {
+            let id = node_of(this)?;
+            Ok(read_dom(cx, |dom| dom.get(id).is_some_and(|n| n.indeterminate)).into())
+        }),
         Some(|this, args, cx| {
-            if let Some(object) = this.as_object() {
-                hidden(
-                    &object,
-                    js_string!("__indeterminate"),
-                    arg(args, 0).to_boolean(),
-                    cx,
-                )?;
-            }
+            let id = node_of(this)?;
+            let on = arg(args, 0).to_boolean();
+            with_dom(cx, |dom| {
+                if let Some(node) = dom.get_mut(id) {
+                    node.indeterminate = on;
+                }
+                dom.mark(id);
+            });
             Ok(JsValue::undefined())
         }),
     ),

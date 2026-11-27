@@ -144,7 +144,7 @@ impl Element for DomElement {
         let viewport = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         // A window that was resized does not keep a pop-up where it was.
         if std::mem::replace(&mut state.viewport, viewport) != viewport
-            && state.popup.take().is_some()
+            && (state.popup.take().is_some() | state.pick.take().is_some())
         {
             window.refresh();
         }
@@ -153,16 +153,29 @@ impl Element for DomElement {
         };
         // Every hitbox of the page is one of the frame, so the topmost box under the pointer says
         // the cursor; an `auto` one is worked out from the page (a link is a hand).
-        plan.hitboxes
-            .iter()
-            .map(|hitbox| {
-                let at = in_window(bounds.origin, hitbox.bounds);
-                let shown = state.cursor_of(hitbox.node, hitbox.cursor);
-                (
-                    window.insert_hitbox(at, HitboxBehavior::Normal),
-                    cursor::style(shown),
-                )
-            })
+        // A run of text goes in where it was painted, so a box painted after it covers it.
+        let mut texts = plan.texts.iter().peekable();
+        let mut stack = Vec::new();
+        for (index, hitbox) in plan.hitboxes.iter().enumerate() {
+            while let Some(text) = texts.next_if(|text| text.after <= index) {
+                if let Some((_, shown)) = state.text_cursor(text.node) {
+                    let at = in_window(bounds.origin, text.bounds);
+                    stack.push((window.insert_hitbox(at, HitboxBehavior::Normal), shown));
+                }
+            }
+            let at = in_window(bounds.origin, hitbox.bounds);
+            let shown = state.cursor_of(hitbox.node, hitbox.cursor);
+            stack.push((window.insert_hitbox(at, HitboxBehavior::Normal), shown));
+        }
+        for text in texts {
+            if let Some((_, shown)) = state.text_cursor(text.node) {
+                let at = in_window(bounds.origin, text.bounds);
+                stack.push((window.insert_hitbox(at, HitboxBehavior::Normal), shown));
+            }
+        }
+        stack
+            .into_iter()
+            .map(|(hitbox, shown)| (hitbox, cursor::style(shown)))
             .collect()
     }
 

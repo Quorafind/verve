@@ -327,9 +327,19 @@ fn fire_paste(cx: &mut Context, data: &ClipboardData) -> JsResult<Pasted> {
 }
 
 impl Document {
-    /// A person pressed, released or typed: for the next five seconds a script may copy and cut
-    /// (transient activation, as in Chromium). Trusted input sets it; menu and keybinding
-    /// commands need none.
+    /// Runs `script` as Electron runs `executeJavaScript(code, true)`: the page is given a
+    /// transient activation, which stays for its five seconds, so a click the script asks for
+    /// later (a timer, a promise) has it too (Electron 39.8.10, `p32h/act`: a click from
+    /// `setTimeout` at 0 and at 100 ms and one after an `await` open the file chooser, and the
+    /// same code with `false` opens nothing).
+    pub fn with_activation<R>(&self, script: impl FnOnce() -> R) -> R {
+        self.activate();
+        script()
+    }
+
+    /// A person pressed, released or typed: for the next five seconds a script may copy, cut and
+    /// ask for a dialog (transient activation, as in Chromium). Trusted input sets it; menu and
+    /// keybinding commands need none.
     pub(crate) fn activate(&self) {
         self.state.borrow_mut().activation = Some(std::time::Instant::now());
     }

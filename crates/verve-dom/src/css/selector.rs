@@ -637,16 +637,14 @@ fn nth(a: i32, b: i32, index: i32) -> bool {
     n % a == 0 && n / a >= 0
 }
 
+/// Whether `:disabled` holds for the form control or option `id`. An option is disabled by its own
+/// attribute or its `<optgroup>`'s, not by a disabled fieldset around its select.
 fn disabled(dom: &Dom, id: NodeId) -> bool {
-    let mut at = Some(id);
-    while let Some(node) = at {
-        let Some(n) = dom.get(node) else { break };
-        if n.attr("disabled").is_some() && n.tag().is_some_and(is_field) {
-            return true;
-        }
-        at = dom.parent(node);
+    match dom.get(id).and_then(|n| n.tag()) {
+        Some("option") => dom.option_disabled(id),
+        Some("optgroup") => dom.get(id).is_some_and(|n| n.attr("disabled").is_some()),
+        _ => dom.is_disabled(id),
     }
-    false
 }
 
 fn editable(dom: &Dom, id: NodeId) -> bool {

@@ -659,6 +659,12 @@ pub(crate) fn exec_command(
         "cut" => return crate::clipboard::copy_or_cut(cx, true, user),
         _ => {}
     }
+    // In a focused text field, undo and redo go to the field's own history.
+    if let "undo" | "redo" = name.as_str()
+        && let Some(field) = read_dom(cx, crate::field_undo::focused_field)
+    {
+        return Ok(crate::field_undo::undo_in(cx, field, name == "redo"));
+    }
     let Some(host) = selected_host(cx).or_else(|| {
         // `selectAll` with no selection works on the focused host.
         read_dom(cx, |dom| dom.focused.and_then(|f| dom.editing_host(f)))

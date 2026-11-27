@@ -66,7 +66,10 @@ pub(crate) fn lower(placed: &Placed, out: &mut Vec<Command>) {
         ControlKind::TextField { marked, caret, .. } => {
             text_field(placed, (marked, *caret), look, &mut shapes);
         }
-        ControlKind::Checkbox { checked, .. } => checkbox(at, *checked, look, &mut shapes),
+        ControlKind::Checkbox {
+            checked,
+            indeterminate,
+        } => checkbox(at, (*checked, *indeterminate), look, &mut shapes),
         ControlKind::Radio { checked } => radio(at, *checked, look, &mut shapes),
         ControlKind::Select {
             options,
@@ -95,7 +98,7 @@ pub(crate) fn lower(placed: &Placed, out: &mut Vec<Command>) {
             );
             shapes.push(fill(swatch, 0., *value));
         }
-        ControlKind::Date { kind } => date_icon(at, *kind, look, &mut shapes),
+        ControlKind::Date { kind, .. } => date_icon(at, *kind, look, &mut shapes),
         ControlKind::File { button, inset, .. } => file(at, (*button, *inset), look, &mut shapes),
     }
     out.extend(shapes.into_iter().map(|shape| Command {
@@ -125,7 +128,7 @@ fn text_field(
         let caret = placed.in_window(caret);
         out.push(Shape::Caret {
             bounds: Rect::new(caret.x, caret.y, 1., caret.height),
-            color: look.color,
+            color: look.caret,
         });
     }
 }
@@ -200,12 +203,27 @@ fn dimmed(color: Rgba, look: &ControlLook) -> Rgba {
     }
 }
 
-fn checkbox(at: Rect, checked: bool, look: &ControlLook, out: &mut Vec<Shape>) {
+fn checkbox(
+    at: Rect,
+    (checked, indeterminate): (bool, bool),
+    look: &ControlLook,
+    out: &mut Vec<Shape>,
+) {
     let radius = 2.;
-    if checked {
+    let scale = at.width / 13.;
+    if indeterminate {
+        // The accent with a white dash across the middle, whether or not it is checked.
+        out.push(fill(at, radius, dimmed(look.accent, look)));
+        let dash = Rect::new(
+            at.x + 3. * scale,
+            at.y + 5.5 * scale,
+            7. * scale,
+            2. * scale,
+        );
+        out.push(fill(dash, 0., WHITE));
+    } else if checked {
         out.push(fill(at, radius, dimmed(look.accent, look)));
         // The check: a short stroke down and a long one up, drawn for a box 13px wide.
-        let scale = at.width / 13.;
         let stroke = [[3., 6.5], [5.5, 9.], [10., 4.]].map(|[x, y]| [x * scale, y * scale]);
         out.extend(squares(&stroke, 1.7 * scale, at, WHITE));
     } else {
@@ -383,8 +401,13 @@ mod tests {
         let look = ControlLook {
             accent: [0., 0.4, 1., 1.],
             color: [0., 0., 0., 1.],
+            caret: [0., 0., 0., 1.],
             disabled: false,
         };
+        shapes_with(kind, look)
+    }
+
+    fn shapes_with(kind: ControlKind, look: ControlLook) -> Vec<Shape> {
         let list = DisplayList {
             items: vec![PaintItem::Control {
                 node: 3,
@@ -412,6 +435,21 @@ mod tests {
     }
 
     #[test]
+    fn an_indeterminate_box_is_the_accent_with_one_dash_whatever_it_is_checked() {
+        for checked in [false, true] {
+            let drawn = shapes(ControlKind::Checkbox {
+                checked,
+                indeterminate: true,
+            });
+            assert_eq!(drawn.len(), 2, "a fill and a dash");
+            assert!(matches!(
+                &drawn[0],
+                Shape::Fill { paint: Paint::Solid(c), .. } if *c == [0., 0.4, 1., 1.]
+            ));
+        }
+    }
+
+    #[test]
     fn an_unchecked_box_has_an_edge_and_nothing_inside() {
         let drawn = shapes(ControlKind::Checkbox {
             checked: false,
@@ -436,6 +474,30 @@ mod tests {
                 color: [0., 0., 0., 1.]
             }]
         );
+    }
+
+    #[test]
+    fn the_caret_takes_the_caret_colour_and_the_composition_underline_the_text_colour() {
+        let look = ControlLook {
+            accent: [0., 0.4, 1., 1.],
+            color: [0., 0., 0., 1.],
+            caret: [1., 0., 0., 1.],
+            disabled: false,
+        };
+        let drawn = shapes_with(
+            ControlKind::TextField {
+                caret: Some(Rect::new(14., 21., 0., 15.)),
+                marked: vec![Rect::new(4., 21., 10., 15.)],
+                multiline: false,
+                focused: true,
+            },
+            look,
+        );
+        assert!(matches!(
+            &drawn[0],
+            Shape::Fill { paint: Paint::Solid(c), .. } if *c == [0., 0., 0., 1.]
+        ));
+        assert!(matches!(&drawn[1], Shape::Caret { color, .. } if *color == [1., 0., 0., 1.]));
     }
 
     #[test]

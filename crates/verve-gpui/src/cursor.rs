@@ -29,6 +29,48 @@ pub(crate) fn resolve(snapshot: Option<&Snapshot>, node: NodeId, asked: Cursor) 
     }
 }
 
+/// The element a pointer over the text node `node` is over: its parent (the node itself when it
+/// is an element, as the text a pseudo-element generates has).
+pub(crate) fn element_of(snapshot: &Snapshot, node: NodeId) -> NodeId {
+    let dom = &snapshot.dom;
+    match dom.get(node) {
+        Some(found) if found.tag().is_none() => dom.parent(node).unwrap_or(node),
+        _ => node,
+    }
+}
+
+/// Whether the text of `node` can be selected, which makes the `auto` cursor over it the I-beam:
+/// it is not inside a control that draws its own text (a button, a drop-down, a summary) and no
+/// `user-select: none` is on it (Electron 39.8.10, `p32g/cur`: the words of a paragraph give
+/// `text`, a `user-select: none` block and a button give the arrow). The property is inherited, so
+/// the element's own computed value says what is around it, and an inner `user-select: text` wins
+/// over an outer `none`: the layout's rule (`user-select`, else the prefixed name, which Chromium
+/// aliases).
+pub(crate) fn selectable(snapshot: Option<&Snapshot>, node: NodeId) -> bool {
+    let Some(snapshot) = snapshot else {
+        return false;
+    };
+    let own = snapshot
+        .style(node, "user-select")
+        .or_else(|| snapshot.style(node, "-webkit-user-select"));
+    if own.map(str::trim) == Some("none") {
+        return false;
+    }
+    let dom = &snapshot.dom;
+    let mut at = Some(node);
+    while let Some(up) = at {
+        let tag = dom.get(up).and_then(|found| found.tag());
+        if matches!(
+            tag,
+            Some("button" | "select" | "option" | "summary" | "input")
+        ) {
+            return false;
+        }
+        at = dom.parent(up);
+    }
+    true
+}
+
 /// Whether an `<input>` of this `type` takes typed text: the ones that do not are the buttons,
 /// the boxes, the pickers and the files. A `type` nobody knows is a text field, as in Chromium.
 fn text_kind(kind: &str) -> bool {
