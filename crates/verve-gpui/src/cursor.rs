@@ -52,28 +52,89 @@ fn text_kind(kind: &str) -> bool {
     )
 }
 
-/// Whether `node` is a field that shows the I-beam: a text field, read-only or not (observed in
-/// Electron 39.8.10: a read-only input and a `type=foo` one show `text`), or an editing host.
-fn shows_ibeam(snapshot: &Snapshot, node: NodeId) -> bool {
-    let dom = &snapshot.dom;
-    match dom.get(node).and_then(|n| n.tag()) {
-        Some("textarea") => true,
-        Some("input") => {
-            let kind = dom.get_attr(node, "type").unwrap_or_default();
-            text_kind(&kind.to_ascii_lowercase())
-        }
-        _ => dom.editing_host(node).is_some(),
+/// What the page's text fields are to the shell: the one place that says which element takes
+/// typed text, an input method, an echo or an I-beam, so that no two answers part ways.
+#[derive(Clone, Debug)]
+pub(crate) struct Field {
+    pub node: NodeId,
+    kind: Kind,
+    readonly: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Kind {
+    /// An `<input>` of this `type`, lower-cased, `""` when it has none.
+    Input(String),
+    Textarea,
+    /// An editing host (`contenteditable`).
+    Editable,
+}
+
+impl Field {
+    /// The text field `node` is: a text `<input>`, a `<textarea>` (read-only or not: observed in
+    /// Electron 39.8.10, a read-only input and a `type=foo` one show the I-beam), or an editing
+    /// host. `None` for anything else.
+    pub(crate) fn of(snapshot: &Snapshot, node: NodeId) -> Option<Self> {
+        let dom = &snapshot.dom;
+        let kind = match dom.get(node).and_then(|n| n.tag()) {
+            Some("textarea") => Kind::Textarea,
+            Some("input") => {
+                let kind = dom.get_attr(node, "type").unwrap_or_default();
+                let kind = kind.to_ascii_lowercase();
+                if !text_kind(&kind) {
+                    return None;
+                }
+                Kind::Input(kind)
+            }
+            _ => dom.editing_host(node).map(|_| Kind::Editable)?,
+        };
+        let readonly = dom.get(node).is_some_and(|n| n.attr("readonly").is_some());
+        Some(Self {
+            node,
+            kind,
+            readonly,
+        })
+    }
+
+    /// Whether a person can type in it: it is not read-only.
+    pub(crate) fn takes_text(&self) -> bool {
+        !self.readonly
+    }
+
+    /// Whether it is a one-line `<input>`.
+    pub(crate) fn is_input(&self) -> bool {
+        matches!(self.kind, Kind::Input(_))
+    }
+
+    /// Whether it is a password's: Chromium turns the input method off there (from its source;
+    /// hidden windows cannot show it), and what is typed is not shown.
+    pub(crate) fn password(&self) -> bool {
+        matches!(&self.kind, Kind::Input(kind) if kind == "password")
+    }
+
+    /// Whether an input method may compose in it.
+    pub(crate) fn accepts_ime(&self) -> bool {
+        self.takes_text() && !self.password()
+    }
+
+    /// Whether what is typed in it can be shown before the page has it: an `<input>` that holds
+    /// plain text (or a password's bullets).
+    pub(crate) fn echoable(&self) -> bool {
+        matches!(&self.kind, Kind::Input(kind)
+            if matches!(kind.as_str(), "" | "text" | "search" | "url" | "tel" | "email" | "password"))
     }
 }
 
-/// Whether `node` is a field an input method can type in: a text field that is not read-only,
-/// or an editing host.
-pub(crate) fn takes_text(snapshot: &Snapshot, node: NodeId) -> bool {
-    let readonly = snapshot
-        .dom
-        .get(node)
-        .is_some_and(|n| n.attr("readonly").is_some());
-    shows_ibeam(snapshot, node) && !readonly
+/// Whether `node` is a field that shows the I-beam.
+fn shows_ibeam(snapshot: &Snapshot, node: NodeId) -> bool {
+    Field::of(snapshot, node).is_some()
+}
+
+/// The field with the keyboard, if a person can type in it.
+pub(crate) fn focused_field(snapshot: &Snapshot) -> Option<Field> {
+    let dom = &snapshot.dom;
+    let focused = dom.focused.filter(|id| dom.is_connected(*id))?;
+    Field::of(snapshot, focused).filter(Field::takes_text)
 }
 
 /// The GPUI cursor that looks like `cursor`; the ones GPUI has no picture for are the arrow
