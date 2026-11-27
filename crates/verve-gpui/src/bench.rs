@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use verve::Runtime;
-use verve_dom::{Changes, Document, NodeId, Options, ScrollRequest};
+use verve_dom::{Changes, Document, NodeId, Options, Pointer, ScrollRequest};
 use verve_layout::{HeadlessMeasurer, LayoutEngine};
 
 use crate::dom_view::DomState;
@@ -232,6 +232,42 @@ fn text_edit_latency_with_atoms() {
             assert!(stats.relayout_nodes > 0 || !stats.changed);
         }
         report("text_edit_latency_with_atoms renderer", times);
+    });
+}
+
+/// The pointer moving from row to row of the list, which has a `:hover` background on each row: a
+/// restyle of two rows, and an engine that only repaints their chunks. `moved` says no box did.
+#[test]
+#[ignore = "timing: run in release"]
+fn hover_latency() {
+    on_thread(|| {
+        let (mut page, _) = Page::build();
+        let (mut renderer, mut shell) = (Vec::new(), Vec::new());
+        let mut state = page.shell();
+        for n in 0..FRAMES {
+            let row = n % 20;
+            let target = {
+                let dom = page.document.dom();
+                dom.query(dom.document, &format!("#list .row:nth-child({})", row + 1))
+                    .expect("a row")
+            };
+            let began = Instant::now();
+            page.document
+                .hover(&mut page.runtime, Some(target), &Pointer::default());
+            let update = page.document.update();
+            let stats = page
+                .engine
+                .update_with_stats(&update.snapshot, &update.changes);
+            renderer.push(millis(began.elapsed()));
+            assert_eq!(stats.relayout_nodes, 0, "step {n}");
+            assert!(!stats.moved, "step {n}");
+            let began = Instant::now();
+            state.list = Some(page.engine.display_list());
+            state.plan();
+            shell.push(millis(began.elapsed()));
+        }
+        report("hover_latency renderer (hover, restyle, repaint)", renderer);
+        report("hover_latency shell plan", shell);
     });
 }
 
