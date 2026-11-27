@@ -24,6 +24,16 @@ pub struct SourcePos {
     pub column: u32,
 }
 
+/// Node's globals: what a realm without Node does not have, and what a page's embedder takes
+/// off the page when it has none. See [`Runtime::set_workers_node`].
+pub const NODE_GLOBALS: [&str; 5] = [
+    "process",
+    "Buffer",
+    "global",
+    "setImmediate",
+    "clearImmediate",
+];
+
 /// What a host is told of each console line as it is written; see
 /// [`Runtime::set_console_sink`]. The third argument is the line's position, when there is one: where
 /// the script that called the console is, or where an uncaught error was thrown. An uncaught
@@ -181,6 +191,17 @@ impl Runtime {
         *shared(&self.context).worker_host.borrow_mut() = host;
     }
 
+    /// Says whether the workers this realm starts from now on have Node. The default is `true`,
+    /// as `verve run` has it. With `false` a worker is as a page without Node is: none of
+    /// [`NODE_GLOBALS`] and no `require`, `import` of the web's kind only (no `node:` module, no
+    /// bare name, no `file:` module), and no file it may read or write, whatever this realm's own
+    /// grants are, so that a page whose own realm keeps Node for a preload cannot hand it to a
+    /// worker. With `true` the worker's files are this realm's, a refusal of `file:` modules is
+    /// inherited, and the worker has a global `require`. Workers of such a worker are the same.
+    pub fn set_workers_node(&mut self, on: bool) {
+        shared(&self.context).workers_node.set(on);
+    }
+
     /// Says whether the page this realm runs may load local files as modules. With `false`,
     /// every `file:` module address is refused — an entry, a static `import`, an `import()`, an
     /// import map's target — whoever the importer is, with Chromium's `TypeError`: Electron's
@@ -200,7 +221,10 @@ impl Runtime {
     /// importer is — a `file:`, `data:` or `blob:` module as much as a hosted one: addresses
     /// relative to the importer or whole, bare specifiers only through the import map, no
     /// Node builtins, no `node_modules`, no CommonJS. A page without `nodeIntegration` has
-    /// no Node; the default is off, and `verve run` is untouched.
+    /// no Node; the default is off, and `verve run` is untouched. The `file:` modules such a
+    /// realm may load (see [`Runtime::set_local_modules`]) are the document's own, so they are
+    /// read without the filesystem grants: pair this with a narrow `fs_read` only where
+    /// `set_local_modules(false)` is set too, or the grants will not hold a module import.
     pub fn set_web_modules(&mut self, on: bool) {
         shared(&self.context).esm.set_web_only(on);
     }
