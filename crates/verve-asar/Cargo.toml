@@ -18,6 +18,10 @@ sha2 = "0.10"
 # The name of the folder packed files are extracted to: no one can guess it.
 getrandom = "0.3"
 
+# The identity of an open file on Windows, to know that it is the one at a path.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 boa_engine = { version = "=0.22.0", default-features = false, features = ["annex-b"] }
 

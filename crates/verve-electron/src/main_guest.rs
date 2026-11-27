@@ -48,15 +48,20 @@ impl MainGuest {
     /// [`run`]: MainGuest::run
     pub fn new(hub: Arc<Hub>) -> Self {
         let mut runtime = Runtime::new();
-        // The browser process may reach any network, as Electron's does.
-        runtime.set_permissions(verve::Permissions::all());
+        // The browser process may reach any network and start programs, as Electron's does (it has
+        // all of Node). `Permissions::all()` leaves `child_process` out: a page's realm, a preload
+        // and a utility process are given their own permissions elsewhere, and keep them.
+        runtime.set_permissions(verve::Permissions {
+            child_process: true,
+            ..verve::Permissions::all()
+        });
         set_up_process(&mut runtime, &hub);
         runtime.set_vfs(hub.overlay());
         let api = api::install_state(&mut runtime, Arc::clone(&hub));
         if let Err(error) = api::process::install(runtime.context())
             .and_then(|()| api::linked_bindings::install(runtime.context()))
         {
-            eprintln!("electron: process could not be set up: {error}");
+            crate::log::stderr!("electron: process could not be set up: {error}");
         }
         Self {
             runtime,
@@ -84,7 +89,7 @@ impl MainGuest {
             Program::Script(entry) => self.run_script(&entry),
             Program::DefaultApp(url) => {
                 if let Err(error) = self.run_default_app(url) {
-                    eprintln!("electron: {error}");
+                    crate::log::stderr!("electron: {error}");
                 }
             }
         }
@@ -105,7 +110,7 @@ impl MainGuest {
             }
         };
         if let Err(error) = self.runtime.run_module(entry, &source) {
-            eprintln!("App threw an error during load");
+            crate::log::stderr!("App threw an error during load");
             let context = self.runtime.context();
             let missing = error_code(context, &error).as_deref() == Some("MODULE_NOT_FOUND");
             verve::report(context, &error);
@@ -117,7 +122,7 @@ impl MainGuest {
 
     /// The app cannot start at all: said on standard error and in the error box, and it ends with 1.
     fn cannot_start(&mut self, message: &str) {
-        eprintln!(
+        crate::log::stderr!(
             "App threw an error during load
 {message}"
         );
@@ -132,14 +137,32 @@ impl MainGuest {
     }
 
     /// Electron's default app: a window, on `url` or on the welcome page.
+    /// The welcome page, and only it, has `nodeIntegration`: its script asks this process, over IPC,
+    /// to start an app dropped on it, and the handler is the main script of the default app
+    /// (docs P40, 12.2). A page the user asked for is not given that.
     fn run_default_app(&mut self, url: Option<String>) -> Result<(), String> {
+        let welcome = url.is_none();
         let url = url.unwrap_or_else(crate::launcher::welcome_page_url);
+        if welcome {
+            let (name, script) = crate::launcher::welcome_main_script();
+            self.runtime
+                .run_module(&name, script)
+                .map_err(|error| format!("the welcome page's main script: {error}"))?;
+        }
         let electron = self.runtime.require("electron")?;
         let context = self.runtime.context();
         let open = |context: &mut boa_engine::Context| -> boa_engine::JsResult<()> {
             let class = native::get(&electron, "BrowserWindow", context)?;
-            let options =
-                define::record(context, &[("width", 800.into()), ("height", 600.into())])?;
+            let mut fields = vec![("width", 800.into()), ("height", 600.into())];
+            if welcome {
+                let node = [
+                    ("nodeIntegration", true.into()),
+                    ("contextIsolation", false.into()),
+                    ("sandbox", false.into()),
+                ];
+                fields.push(("webPreferences", define::record(context, &node)?.into()));
+            }
+            let options = define::record(context, &fields)?;
             let window = class
                 .as_constructor()
                 .ok_or_else(|| native::type_error("BrowserWindow is not a constructor"))?
@@ -431,7 +454,7 @@ fn page_family(context: &mut boa_engine::Context, contents: ContentsId, event: F
             );
         }
         FromRenderer::Gone { reason } => {
-            eprintln!("electron: the page of webContents {contents} is gone: {reason:?}");
+            crate::log::stderr!("electron: the page of webContents {contents} is gone: {reason:?}");
             protocol_serve::cancel_all(context, contents);
             page_events::render_process_gone(context, contents, &reason);
         }
@@ -500,7 +523,7 @@ fn set_up_process(runtime: &mut Runtime, hub: &Arc<Hub>) {
         ..default
     };
     if let Err(error) = runtime.set_process_info(info) {
-        eprintln!("electron: process could not be set up: {error}");
+        crate::log::stderr!("electron: process could not be set up: {error}");
     }
     let log = Arc::downgrade(hub);
     runtime.set_console_sink(Some(Box::new(move |level, text, _| {
@@ -508,8 +531,8 @@ fn set_up_process(runtime: &mut Runtime, hub: &Arc<Hub>) {
             hub.log_console(None, text);
         }
         match level {
-            Level::Warn | Level::Error => eprintln!("{text}"),
-            _ => println!("{text}"),
+            Level::Warn | Level::Error => crate::log::stderr!("{text}"),
+            _ => crate::log::stdout!("{text}"),
         }
     })));
 }

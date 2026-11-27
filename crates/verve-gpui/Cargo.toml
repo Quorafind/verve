@@ -50,6 +50,11 @@ windows-sys = { version = "0.61", features = [
 # A dev-dependency, so no build of the `electron` binary has it (`cargo tree -e normal`).
 gpui = { workspace = true, features = ["test-support"] }
 
+# The icon, manifest and version information of electron.exe (`build.rs`, Windows only). GPUI
+# already has this crate in the graph for its own manifest, so no crate joins the lockfile.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
 # Native menu bars and popup menus, tray icons, and global hotkeys (`menu.rs`, `tray.rs`,
 # `shortcut.rs`). Linux has none of them: `muda` and `tray-icon` need GTK there (Linux builds
 # would link it), so those arms are no-ops answered the way Electron answers a missing feature.

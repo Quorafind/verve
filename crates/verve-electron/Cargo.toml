@@ -34,6 +34,10 @@ sha2 = "0.10"
 # `Set-Cookie` lines read as RFC 6265 says; the jar that stores them is this crate's own.
 cookie = { version = "0.18", default-features = false }
 
+# Points standard error at a file on Unix (`log::redirect_stderr`); the kernel crate has it already.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # The Windows API the app object answers from: known folders, the registry, the single-instance
 # mutex and pipe, memory and CPU figures, the user's languages.
 [target.'cfg(windows)'.dependencies]
@@ -50,7 +54,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Power",

@@ -165,6 +165,6 @@ fn spawn_detached(exec: &Path, args: &[String]) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Err(error) = command.spawn() {
-        eprintln!("electron: could not relaunch {}: {error}", exec.display());
+        crate::log::stderr!("electron: could not relaunch {}: {error}", exec.display());
     }
 }

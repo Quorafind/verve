@@ -88,7 +88,7 @@ pub(crate) fn show(
 /// standard error, as the headless shell does.
 pub(crate) fn error_box(title: &str, content: &str, window: Option<&Window>, cx: &mut AsyncApp) {
     if !crate::native::touches_desktop() {
-        eprintln!("[app] error box {title:?} {content:?}");
+        verve_electron::log::stderr_line(format_args!("[app] error box {title:?} {content:?}"));
         return;
     }
     let Some(window) = window else {

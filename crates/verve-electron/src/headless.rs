@@ -336,7 +336,7 @@ impl HeadlessShell {
         let selector = selector.to_owned();
         self.on_page(window, move |page| {
             if !page.click(&selector) {
-                eprintln!("headless: no element matches {selector}");
+                crate::log::stderr!("headless: no element matches {selector}");
             }
         });
     }
@@ -795,7 +795,7 @@ fn describe(msg: &ToShell) -> String {
 impl ShellPort for HeadlessShell {
     fn send(&self, msg: ToShell) {
         if self.trace {
-            eprintln!("{}", describe(&msg));
+            crate::log::stderr!("{}", describe(&msg));
         }
         if let ToShell::Dialog {
             call, spec, reply, ..

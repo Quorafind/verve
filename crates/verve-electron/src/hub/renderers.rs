@@ -85,7 +85,7 @@ impl RendererSlot {
         if let Health::Dead(message) = health
             && !self.gone.swap(true, Ordering::SeqCst)
         {
-            eprintln!("electron: page {} crashed: {message}", self.contents);
+            crate::log::stderr!("electron: page {} crashed: {message}", self.contents);
             hub.from_renderer(
                 self.contents,
                 generation,
@@ -185,7 +185,7 @@ impl Hub {
                 *lock(&slot.isolate) = Some(isolate);
             }
             Err(error) => {
-                eprintln!("electron: no thread for page {contents}: {error}");
+                crate::log::stderr!("electron: no thread for page {contents}: {error}");
                 slot.gone.store(true, Ordering::SeqCst);
                 self.from_renderer(
                     contents,

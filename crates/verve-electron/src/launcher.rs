@@ -9,15 +9,19 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use serde_json::Value;
-use verve_asar::{AsarOptions, AsarOverlay};
+use verve::vfs::{Kind, Overlay};
+use verve_asar::{AsarOptions, AsarOverlay, HeaderCheck};
 
 use crate::ElectronOptions;
+use crate::fuses::{Fuse, Fuses};
 use crate::hub::{Hub, Program};
+use crate::integrity;
 
 /// The environment a launch is decided in: `std::env::vars` for a real one, a list for a test.
 #[derive(Clone, Debug, Default)]
@@ -27,6 +31,25 @@ impl Env {
     /// This process's environment.
     pub fn from_process() -> Self {
         Self(std::env::vars().collect())
+    }
+
+    /// This process's environment as the fuses of this executable leave it: no
+    /// `ELECTRON_RUN_AS_NODE` when `RunAsNode` is off, and no `NODE_OPTIONS` or
+    /// `NODE_EXTRA_CA_CERTS` when `EnableNodeOptionsEnvironmentVariable` is (Electron 39.8.10
+    /// ignores them then).
+    pub fn from_process_under(fuses: &Fuses) -> Self {
+        Self::from_process().under(fuses)
+    }
+
+    /// The same, as the fuses leave it.
+    pub fn under(mut self, fuses: &Fuses) -> Self {
+        if !fuses.is_enabled(Fuse::RunAsNode) {
+            self.0.remove("ELECTRON_RUN_AS_NODE");
+        }
+        for name in fuses.ignored_env() {
+            self.0.remove(*name);
+        }
+        self
     }
 
     /// The same, with `key` set to `value`.
@@ -218,7 +241,9 @@ pub fn parse(args: Vec<OsString>, exe: &Path, env: &Env) -> Result<Launch, Strin
 fn packaged_in(exe: &Path) -> (PathBuf, Option<PathBuf>) {
     let dir = exe.parent().unwrap_or(Path::new("."));
     let resources = if cfg!(target_os = "macos") {
-        dir.join("../Resources")
+        // `Contents/Resources`, as Electron's `process.resourcesPath` is: a path with `MacOS/..` in
+        // it is a second spelling of the same archive.
+        dir.parent().unwrap_or(dir).join("Resources")
     } else {
         dir.join("resources")
     };
@@ -249,11 +274,95 @@ fn switches_of(args: &[String]) -> Vec<Switch> {
     switches
 }
 
+/// What the welcome page does with a drop (docs P40, 12.2): an `.asar`, an app folder or a
+/// `package.json` dropped on it is handed to the main process, which starts it as `electron <path>`
+/// would, in a new process of this executable ([`WELCOME_MAIN_SCRIPT`]). Electron 39.8.10's
+/// default app has no drop handling; this is Verve's. A page cannot start programs
+/// (`child_process` is not there for a page's realm), so the page only asks, over IPC, and shows
+/// the answer: what the new process said, or how it ended, if it failed within a moment, and
+/// nothing, with the window closed, if it lived on. The page has `nodeIntegration` for `webUtils`
+/// and `ipcRenderer`, and only this page does. The text is a `data:` URL's: no percent sign and no
+/// number sign.
+const WELCOME_SCRIPT: &str = "const { webUtils, ipcRenderer } = require('electron');
+const note = document.getElementById('note');
+const say = (text) => { note.textContent = text; };
+addEventListener('dragover', (event) => event.preventDefault());
+addEventListener('drop', (event) => {
+  event.preventDefault();
+  const file = event.dataTransfer.files[0];
+  const target = file ? webUtils.getPathForFile(file) : '';
+  if (!target) return say('The dropped item has no path on disk.');
+  say('Starting ' + target + ' ...');
+  ipcRenderer.invoke('verve:start-app', target).then(
+    (answer) => { if (answer && answer.error) say(answer.error); else window.close(); },
+    (error) => say(String(error && error.message)));
+});";
+
+/// The main process's half of the welcome page's drop: the one handler of `verve:start-app`. Only a
+/// page with `nodeIntegration` can send to it, and only the welcome page has that (a page's URL is
+/// not told to the main process for a `data:` page, so it cannot be asked). It takes an absolute
+/// path that is a string, and
+/// starts `process.execPath` on it, as `electron <path>` would (a `package.json` stands for its
+/// folder). The new process gets a file for its standard error, which this makes empty and the
+/// process opens only if it is this one's child (`VERVE_STDERR_FILE`, docs P40, 12.2), not a pipe:
+/// a pipe's reading end goes with this process, and every `console.error` the started app made after
+/// that would write into a broken pipe. The answer is `{ error }` with what the new process said, or
+/// how it ended, if it ended within a moment, and `{ started: true }` otherwise. Files of earlier
+/// starts that are a day old are removed as a drop is handled: a file an app still writes to
+/// cannot be removed before.
+const WELCOME_MAIN_SCRIPT: &str = "const { ipcMain } = require('electron');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const prefix = 'verve-start-';
+const tidy = () => {
+  for (const name of fs.readdirSync(os.tmpdir())) {
+    const old = path.join(os.tmpdir(), name);
+    try { if (name.startsWith(prefix) && Date.now() - fs.statSync(old).mtimeMs > 86400000) fs.unlinkSync(old); } catch (error) { /* in use */ }
+  }
+};
+ipcMain.handle('verve:start-app', (event, dropped) => new Promise((resolve) => {
+  if (typeof dropped !== 'string' || dropped === '' || dropped.includes('\0') || !path.isAbsolute(dropped)) {
+    return resolve({ error: 'The dropped item has no path on disk.' });
+  }
+  const target = path.basename(dropped) === 'package.json' ? path.dirname(dropped) : dropped;
+  tidy();
+  const log = path.join(os.tmpdir(), prefix + process.pid + '-' + Date.now() + '.log');
+  try { fs.writeFileSync(log, '', { flag: 'wx', mode: 384 }); } catch (error) { return resolve({ error: error.message }); }
+  const env = Object.assign({}, process.env, { VERVE_STDERR_FILE: log });
+  const child = spawn(process.execPath, [target], { detached: true, stdio: 'ignore', env });
+  const said = () => { try { return fs.readFileSync(log, 'utf8').trim(); } catch (error) { return ''; } };
+  child.on('error', (error) => resolve({ error: error.message }));
+  child.on('exit', (code, signal) => resolve({ error: said() || 'The app ended with ' + (signal ? 'signal ' + signal : 'code ' + code) + '.' }));
+  setTimeout(() => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.unref();
+    resolve({ started: true });
+  }, 1500);
+}));";
+
+/// The script the main process runs for the welcome page, and the name it is run under.
+pub fn welcome_main_script() -> (PathBuf, &'static str) {
+    let dir = exe_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    (dir.join("verve-welcome.cjs"), WELCOME_MAIN_SCRIPT)
+}
+
 /// The page the default app shows when it is given nothing to open: the versions this build
-/// reports, as a `data:` URL. It is page content, not script.
+/// reports and a place to drop an app, as a `data:` URL.
 pub fn welcome_page_url() -> String {
+    // One line, because a URL has none: the parser drops newlines.
+    let script = WELCOME_SCRIPT.replace('\n', " ");
     let html = format!(
-        "<!doctype html><html><head><meta charset=utf-8><title>Electron</title></head>         <body style=\"font-family:sans-serif;margin:3em\"><h1>Verve</h1>         <p>Electron {} &middot; Chromium {} &middot; Node.js {}</p>         <p>Run <code>electron path/to/app</code> to start an app.</p></body></html>",
+        "<!doctype html><html><head><meta charset=utf-8><title>Electron</title></head>\
+         <body style=\"font-family:sans-serif;margin:3em\"><h1>Verve</h1>\
+         <p>Electron {} &middot; Chromium {} &middot; Node.js {}</p>\
+         <p>Run <code>electron path/to/app</code> to start an app, or drop an <code>.asar</code>, \
+         an app folder or a <code>package.json</code> here.</p><pre id=note></pre>\
+         <script>{script}</script></body></html>",
         verve::ELECTRON_VERSION,
         verve::CHROME_VERSION,
         verve::NODE_VERSION
@@ -273,34 +382,89 @@ fn target_of(given: &str) -> Result<(Target, Manifest), String> {
         return Ok((Target::OpenUrl(given.to_owned()), Manifest::default()));
     }
     let path = std::path::absolute(given).map_err(|error| format!("{given}: {error}"))?;
-    if path.is_dir() {
-        // A folder is an app by its `package.json`, or by an `index.js` Node would load.
-        let manifest = Manifest::read(&path).ok();
-        let entry = resolve_main(
-            &path,
-            manifest
-                .as_ref()
-                .and_then(|m| m.main.as_deref())
-                .unwrap_or("index.js"),
-        );
-        if manifest.is_none() && !entry.is_file() {
-            return Err(not_an_app(&path, "no package.json and no index.js"));
+    let files = AppFiles::new();
+    match files
+        .kind(&path)
+        .map_err(|reason| not_an_app(&path, &reason))?
+    {
+        Some(Kind::Dir) => folder_app(&files, path),
+        Some(Kind::File) => {
+            let app_path = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            let target = Target::App {
+                app_path,
+                entry: path,
+            };
+            Ok((target, Manifest::default()))
         }
-        let target = Target::App {
-            app_path: path,
-            entry,
-        };
-        return Ok((target, manifest.unwrap_or_default()));
+        _ => Err(not_an_app(&path, "no such file or directory")),
     }
-    if path.is_file() {
-        let app_path = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let target = Target::App {
-            app_path,
-            entry: path,
-        };
-        return Ok((target, Manifest::default()));
+}
+
+/// A folder is an app by its `package.json`, or by an `index.js` Node would load. An `.asar`
+/// archive and a folder inside one are folders here as they are to Electron's `fs`
+/// (observed on 39.8.10: `electron app.asar` and `electron app.asar\sub` run).
+fn folder_app(files: &AppFiles, path: PathBuf) -> Result<(Target, Manifest), String> {
+    let manifest = files.manifest(&path)?;
+    let main = manifest.as_ref().and_then(|m| m.main.as_deref());
+    let is_file = |path: &Path| matches!(files.kind(path), Ok(Some(Kind::File)));
+    let entry = resolve_with(&path, main.unwrap_or("index.js"), is_file);
+    if manifest.is_none() && !is_file(&entry) {
+        return Err(not_an_app(&path, "no package.json and no index.js"));
     }
-    Err(not_an_app(&path, "no such file or directory"))
+    let target = Target::App {
+        app_path: path,
+        entry,
+    };
+    Ok((target, manifest.unwrap_or_default()))
+}
+
+/// What the launcher sees of a path: the archives of `verve-asar` laid over the disk, as the
+/// app's own `fs` will see them.
+struct AppFiles(AsarOverlay);
+
+impl AppFiles {
+    fn new() -> Self {
+        Self(AsarOverlay::new(AsarOptions::default()))
+    }
+
+    /// What `path` is, `None` when there is nothing there.
+    ///
+    /// # Errors
+    ///
+    /// The reason an archive on the way cannot be read.
+    fn kind(&self, path: &Path) -> Result<Option<Kind>, String> {
+        match self.0.stat(path) {
+            Some(Ok(meta)) => Ok(Some(meta.kind)),
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Some(Err(error)) => Err(error.to_string()),
+            None => Ok(std::fs::metadata(path)
+                .ok()
+                .map(|meta| if meta.is_dir() { Kind::Dir } else { Kind::File })),
+        }
+    }
+
+    /// The `package.json` in `dir`, if there is one: a file that does not parse is the
+    /// message Electron's default app shows.
+    fn manifest(&self, dir: &Path) -> Result<Option<Manifest>, String> {
+        let json = dir.join("package.json");
+        if !matches!(self.kind(&json), Ok(Some(Kind::File))) {
+            return Ok(None);
+        }
+        let text = match self.0.read(&json) {
+            Some(bytes) => bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            None => std::fs::read_to_string(&json),
+        };
+        let unable = |reason: String| {
+            format!(
+                "Unable to parse {}
+
+{reason}",
+                json.display()
+            )
+        };
+        let text = text.map_err(|error| unable(error.to_string()))?;
+        Manifest::parse(&text).map(Some).map_err(unable)
+    }
 }
 
 fn not_an_app(path: &Path, reason: &str) -> String {
@@ -376,6 +540,125 @@ impl Manifest {
     }
 }
 
+/// Takes the variables the fuses say are ignored out of this process's environment, as Electron
+/// 39.8.10 does, so that `process.env` does not show them.
+///
+/// # Safety
+///
+/// No other thread may exist, or read or write the environment, while this runs: changing the
+/// environment is not sound beside a thread that reads it. Call it first thing in `main`.
+pub unsafe fn forget_ignored_env(fuses: &Fuses) {
+    for name in fuses.ignored_env() {
+        // SAFETY: the caller promised that nothing else is touching the environment.
+        unsafe { std::env::remove_var(name) };
+    }
+}
+
+/// The variable the welcome page sets, for the process it starts, to a file it has made for that
+/// process's standard error: a pipe would die with the page, and a started app's output belongs to
+/// nobody then. Only [`is_page_stderr_file`] files are used.
+pub const STDERR_FILE: &str = "VERVE_STDERR_FILE";
+
+/// The file [`STDERR_FILE`] names, taken out of the environment so that what the app starts
+/// does not inherit it. It only says where standard error goes; it loads nothing.
+///
+/// # Safety
+///
+/// As [`forget_ignored_env`]: no other thread may be using the environment.
+pub unsafe fn take_stderr_file() -> Option<PathBuf> {
+    let path = std::env::var_os(STDERR_FILE)?;
+    // SAFETY: the caller promised that nothing else is touching the environment.
+    unsafe { std::env::remove_var(STDERR_FILE) };
+    Some(PathBuf::from(path)).filter(|path| !path.as_os_str().is_empty())
+}
+
+/// Whether `path` is a file the welcome page made for this process: in `temp`, named
+/// `verve-start-<pid>-<time>.log` with the `<pid>` of this process's parent, which is the page. The
+/// page puts its own pid in the name, so a variable set by anything else (the registry's
+/// `Environment` key, a shortcut, a parent that is not the page) is not honoured: it would make an
+/// elevated app write into a file of the attacker's choosing. [`crate::log::redirect_stderr`] then
+/// takes only an existing, empty, plain file.
+pub fn is_page_stderr_file(path: &Path, temp: &Path, parent: Option<u32>) -> bool {
+    let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+    let in_temp = match (path.parent().and_then(canonical), canonical(temp)) {
+        (Some(folder), Some(temp)) => folder == temp,
+        _ => false,
+    };
+    let numbers = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("verve-start-")?.strip_suffix(".log"))
+        .and_then(|rest| rest.split_once('-'));
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    match numbers {
+        Some((pid, time)) if digits(pid) && digits(time) => {
+            in_temp && parent.is_some() && pid.parse::<u32>().ok() == parent
+        }
+        _ => false,
+    }
+}
+
+/// The process id of this process's parent, if the system says.
+pub fn parent_pid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        // SAFETY: `getppid` takes nothing and cannot fail.
+        u32::try_from(unsafe { libc::getppid() }).ok()
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+        let me = std::process::id();
+        // SAFETY: the snapshot is this call's own and is closed; the entry is sized as the API asks.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut parent = None;
+            let mut more = Process32FirstW(snapshot, &mut entry);
+            while more != 0 {
+                if entry.th32ProcessID == me {
+                    parent = Some(entry.th32ParentProcessID);
+                    break;
+                }
+                more = Process32NextW(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+            parent
+        }
+    }
+}
+
+/// Whether this start takes the console of the process that started it. Electron 39.2.0's
+/// `electron_main_win.cc` does at the start of every run, `run_as_node || !IsEnvSet("ELECTRON_NO_ATTACH_CONSOLE")`,
+/// and 39.8.10 prints the main process's `console` output to the terminal it was started from
+/// unless the variable is set; standard streams that are redirected are left as they are.
+pub fn attaches_console(env: &Env) -> bool {
+    env.is_on("ELECTRON_RUN_AS_NODE") || !env.is_on("ELECTRON_NO_ATTACH_CONSOLE")
+}
+
+/// What Electron 39.8.10's default app shows when the app it was given cannot be loaded
+/// (`dialog.showErrorBox('Error launching app', message)`): a task dialog titled `Error`, with
+/// `Error launching app` as its main line over the message. A message box has no such line, so it
+/// is the first of the text.
+pub fn launch_error_box(message: &str) -> (&'static str, String) {
+    ("Error", format!("Error launching app\n\n{message}"))
+}
+
+/// Shows [`launch_error_box`] and returns when it is closed. Where there is no system box it does
+/// nothing.
+pub fn show_launch_error(message: &str) {
+    let (title, text) = launch_error_box(message);
+    crate::os::error_box(title, &text);
+}
+
 /// This executable run as Node (`ELECTRON_RUN_AS_NODE`): `args` are Node's, `argv0` the name
 /// the executable was started as.
 pub fn run_as_node(argv0: OsString, args: Vec<OsString>) -> ExitCode {
@@ -387,24 +670,45 @@ pub fn run_as_node(argv0: OsString, args: Vec<OsString>) -> ExitCode {
 ///
 /// # Errors
 ///
-/// A page of the default app that is not a URL or a file.
-pub fn boot(mut start: Start) -> Result<(Arc<Hub>, Program), String> {
-    let skip_integrity = start
-        .switches
-        .iter()
-        .any(|(n, _)| n == "verve-skip-asar-integrity");
-    let packed = matches!(start.target, Target::Packaged { .. });
+/// A page of the default app that is not a URL or a file, and what the fuses of this executable
+/// refuse: an app that is not `resources/app.asar` under `OnlyLoadAppFromAsar`, an archive under
+/// the executable's folder that does not match the integrity record under
+/// `EnableEmbeddedAsarIntegrityValidation`. Nothing on the command line or in the environment
+/// turns a fuse off.
+pub fn boot(start: Start) -> Result<(Arc<Hub>, Program), String> {
+    boot_with(start, &Fuses::embedded())
+}
+
+/// [`boot`] under the given fuses.
+///
+/// # Errors
+///
+/// As [`boot`].
+pub fn boot_with(start: Start, fuses: &Fuses) -> Result<(Arc<Hub>, Program), String> {
+    let integrity = fuses.is_enabled(Fuse::EnableEmbeddedAsarIntegrityValidation);
+    let check = integrity.then(|| integrity::header_check(&exe_path()));
+    boot_checked(start, fuses, check)
+}
+
+/// [`boot_with`], with the check of archive headers given: `None` when the fuse is off.
+fn boot_checked(
+    mut start: Start,
+    fuses: &Fuses,
+    header_check: Option<HeaderCheck>,
+) -> Result<(Arc<Hub>, Program), String> {
+    only_asar(&start.target, fuses)?;
     let overlay = Arc::new(AsarOverlay::new(AsarOptions {
-        validate_integrity: packed && !skip_integrity,
+        validate_integrity: false,
+        header_check,
         on_integrity_failure: Some(Arc::new(|failure| {
-            eprintln!(
-                "FATAL: Integrity check failed for asar archive: {}",
-                failure.message()
-            );
+            // A write that fails has nowhere left to say so.
+            let _ = writeln!(std::io::stderr(), "FATAL: {}", failure.message());
             std::process::exit(1);
         })),
         disabled: false,
     }));
+    open_app_archive(&overlay, &start.target, fuses)?;
+    let packed = matches!(start.target, Target::Packaged { .. });
     let app_path = match &start.target {
         Target::App { app_path, .. } | Target::Packaged { app_path } => app_path.clone(),
         _ => PathBuf::from("."),
@@ -414,7 +718,7 @@ pub fn boot(mut start: Start) -> Result<(Arc<Hub>, Program), String> {
         dark: false,
     });
     hub.set_overlay(overlay);
-    start_logging(&hub, &start.switches);
+    start_logging(&hub, &start.switches, fuses);
     if packed {
         crate::log::diag!(
             hub.log(),
@@ -456,13 +760,25 @@ const UNSUPPORTED_SWITCHES: [&str; 10] = [
     "vmodule",
 ];
 
+/// The switches `EnableNodeCliInspectArguments` governs: Electron 39.8.10 ignores them in silence
+/// when the fuse is off.
+const INSPECT_SWITCHES: [&str; 4] = [
+    "inspect",
+    "inspect-brk",
+    "inspect-port",
+    "inspect-publish-uid",
+];
+
 /// The lines to say at the start about switches Verve accepts and cannot honour: one for each
-/// name, in the order they were given.
-pub fn unsupported_switch_warnings(switches: &[Switch]) -> Vec<String> {
+/// name, in the order they were given. The inspector's are not told when the fuse that turns them
+/// off is off, because then they are not to be honoured by any build.
+pub fn unsupported_switch_warnings(switches: &[Switch], fuses: &Fuses) -> Vec<String> {
+    let inspect_off = !fuses.is_enabled(Fuse::EnableNodeCliInspectArguments);
     let mut told: Vec<&str> = Vec::new();
     for (name, _) in switches {
         let name = name.as_str();
-        if UNSUPPORTED_SWITCHES.contains(&name) && !told.contains(&name) {
+        let silent = inspect_off && INSPECT_SWITCHES.contains(&name);
+        if UNSUPPORTED_SWITCHES.contains(&name) && !silent && !told.contains(&name) {
             told.push(name);
         }
     }
@@ -478,17 +794,59 @@ pub fn unsupported_switch_warnings(switches: &[Switch]) -> Vec<String> {
 /// the terminal), gets a terminal to write to when anything will go there, and says the
 /// unsupported switches. Both write to standard error, where Electron's `=file` forms write to a
 /// file instead.
-fn start_logging(hub: &Hub, switches: &[Switch]) {
+fn start_logging(hub: &Hub, switches: &[Switch], fuses: &Fuses) {
     let log = hub.log();
     if switches.iter().any(|(name, _)| name == "enable-logging") {
         log.set_console(true);
     }
-    let warnings = unsupported_switch_warnings(switches);
+    let warnings = unsupported_switch_warnings(switches, fuses);
     if log.writes_anything() || !warnings.is_empty() {
         crate::log::attach_parent_console();
     }
     for line in warnings {
         log.terminal(&line);
+    }
+}
+
+/// `OnlyLoadAppFromAsar`: the app is `resources/app.asar`, and nothing else is run. Electron
+/// 39.8.10 exits with a failure and shows nothing when there is no such archive, a path on the
+/// command line included (the default app, which reads it, is not loaded).
+fn only_asar(target: &Target, fuses: &Fuses) -> Result<(), String> {
+    if !fuses.is_enabled(Fuse::OnlyLoadAppFromAsar) {
+        return Ok(());
+    }
+    match target {
+        Target::Packaged { app_path } if app_path.is_file() => Ok(()),
+        _ => Err("OnlyLoadAppFromAsar is on and there is no resources/app.asar to load".into()),
+    }
+}
+
+/// Opens the app's `app.asar` in the overlay the app will read it through, so that an archive the
+/// integrity fuse refuses is a failed start and not a later fatal error. It is the same open that
+/// the app's reads use: the header that was checked is the one that is read, and a file replaced
+/// after this point is not read as the new one. Under either fuse an `app.asar` that does not open
+/// as an archive is no app (Electron 39.2.0's `init.ts`: `if (!getOrCreateArchive(path)) continue;`,
+/// then `Unable to find a valid app`): a folder or a file nobody can open is not read from the disk
+/// instead. An app folder has no archive to open.
+fn open_app_archive(overlay: &AsarOverlay, target: &Target, fuses: &Fuses) -> Result<(), String> {
+    let Target::Packaged { app_path } = target else {
+        return Ok(());
+    };
+    if !app_path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("asar"))
+    {
+        return Ok(());
+    }
+    let strict = fuses.is_enabled(Fuse::OnlyLoadAppFromAsar)
+        || fuses.is_enabled(Fuse::EnableEmbeddedAsarIntegrityValidation);
+    match overlay.open(app_path) {
+        Ok(()) => Ok(()),
+        Err(error) => match verve_asar::AsarError::of(&error) {
+            Some(failure) if failure.is_integrity() => Err(format!("FATAL: {}", failure.message())),
+            _ if strict => Err("Unable to find a valid app".to_owned()),
+            _ => Ok(()),
+        },
     }
 }
 
@@ -519,330 +877,4 @@ fn page_url(given: &str) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(list: &[&str]) -> Vec<OsString> {
-        list.iter().map(OsString::from).collect()
-    }
-
-    fn start(list: &[&str], exe: &Path) -> Start {
-        match parse(args(list), exe, &Env::default()).expect("a launch") {
-            Launch::Start(start) => *start,
-            other => panic!("not an app: {other:?}"),
-        }
-    }
-
-    /// A scratch folder named for the test.
-    fn scratch(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("verve-launcher-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        dir
-    }
-
-    fn exe_in(dir: &Path) -> PathBuf {
-        dir.join("bin").join("electron.exe")
-    }
-
-    /// Electron 39.8.10: `IsEnvSet` reads any value but the empty one as set, so
-    /// `ELECTRON_RUN_AS_NODE=0` runs as Node.
-    #[test]
-    fn run_as_node_takes_every_argument_unless_it_is_empty() {
-        let on = Env::default().with("ELECTRON_RUN_AS_NODE", "1");
-        let launch = parse(args(&["-e", "1"]), Path::new("e.exe"), &on);
-        assert_eq!(
-            launch,
-            Ok(Launch::RunAsNode {
-                args: args(&["-e", "1"])
-            })
-        );
-        let zero = Env::default().with("ELECTRON_RUN_AS_NODE", "0");
-        let launch = parse(args(&["-e", "1"]), Path::new("e.exe"), &zero);
-        assert!(matches!(launch, Ok(Launch::RunAsNode { .. })));
-        let empty = Env::default().with("ELECTRON_RUN_AS_NODE", "");
-        let launch = parse(args(&["--version"]), Path::new("e.exe"), &empty);
-        assert_eq!(launch, Ok(Launch::Version));
-    }
-
-    #[test]
-    fn the_flags_of_the_default_app_are_answered() {
-        for (flag, want) in [
-            ("-v", Launch::Version),
-            ("--version", Launch::Version),
-            ("-a", Launch::Abi),
-            ("--abi", Launch::Abi),
-            ("-h", Launch::Help),
-            ("--help", Launch::Help),
-            ("-i", Launch::Interactive),
-            ("--interactive", Launch::Interactive),
-        ] {
-            let launch = parse(args(&[flag]), Path::new("e.exe"), &Env::default());
-            assert_eq!(launch, Ok(want), "{flag}");
-        }
-    }
-
-    #[test]
-    fn no_arguments_is_the_default_app() {
-        let start = start(&[], Path::new("nowhere/electron.exe"));
-        assert_eq!(start.target, Target::DefaultApp);
-        assert!(start.argv.is_empty() && start.switches.is_empty());
-    }
-
-    #[test]
-    fn a_folder_runs_the_main_of_its_package_json() {
-        let dir = scratch("folder");
-        std::fs::write(
-            dir.join("package.json"),
-            r#"{"name":"a","main":"lib/start"}"#,
-        )
-        .unwrap();
-        std::fs::create_dir(dir.join("lib")).unwrap();
-        std::fs::write(dir.join("lib/start.js"), "").unwrap();
-        let given = dir.to_string_lossy().into_owned();
-        let start = start(&[&given, "one"], Path::new("e.exe"));
-        assert_eq!(
-            start.target,
-            Target::App {
-                app_path: dir.clone(),
-                entry: dir.join("lib/start.js")
-            }
-        );
-        assert_eq!(start.argv, [given, "one".to_owned()]);
-    }
-
-    #[test]
-    fn a_folder_without_main_runs_its_index() {
-        let dir = scratch("index");
-        std::fs::write(dir.join("package.json"), "{}").unwrap();
-        let given = dir.to_string_lossy().into_owned();
-        let Target::App { entry, .. } = start(&[&given], Path::new("e.exe")).target else {
-            panic!("an app");
-        };
-        assert_eq!(entry, dir.join("index.js"));
-    }
-
-    /// Electron 39.8.10: a folder with an `index.js` and no `package.json` runs, named "Electron";
-    /// a folder with neither is no app.
-    #[test]
-    fn a_folder_with_only_an_index_runs_and_one_with_nothing_is_no_app() {
-        let dir = scratch("only-index");
-        std::fs::write(dir.join("index.js"), "").unwrap();
-        let given = dir.to_string_lossy().into_owned();
-        let started = start(&[&given], Path::new("e.exe"));
-        assert_eq!(
-            started.target,
-            Target::App {
-                app_path: dir.clone(),
-                entry: dir.join("index.js")
-            }
-        );
-        assert_eq!(started.manifest, Manifest::default());
-        let bare = scratch("bare");
-        let given = bare.to_string_lossy().into_owned();
-        let error = parse(args(&[&given]), Path::new("e.exe"), &Env::default()).unwrap_err();
-        assert!(
-            error.starts_with("Unable to find Electron app at "),
-            "{error}"
-        );
-    }
-
-    /// Electron 39.8.10: an app given as a script is "Electron" whatever package.json is beside it.
-    #[test]
-    fn a_script_does_not_take_its_name_from_the_package_json_beside_it() {
-        let dir = scratch("beside");
-        std::fs::write(dir.join("package.json"), r#"{"name":"beside"}"#).unwrap();
-        std::fs::write(dir.join("m.js"), "").unwrap();
-        let given = dir.join("m.js").to_string_lossy().into_owned();
-        assert_eq!(
-            start(&[&given], Path::new("e.exe")).manifest,
-            Manifest::default()
-        );
-        let folder = dir.to_string_lossy().into_owned();
-        let named = start(&[&folder], Path::new("e.exe")).manifest;
-        assert_eq!(named.name.as_deref(), Some("beside"));
-    }
-
-    #[test]
-    fn a_script_is_the_entry_and_its_folder_is_the_app() {
-        let dir = scratch("script");
-        let script = dir.join("main.mjs");
-        std::fs::write(&script, "").unwrap();
-        let given = script.to_string_lossy().into_owned();
-        let start = start(&[&given], Path::new("e.exe"));
-        assert_eq!(
-            start.target,
-            Target::App {
-                app_path: dir,
-                entry: script
-            }
-        );
-    }
-
-    #[test]
-    fn a_missing_path_is_no_app() {
-        let error = parse(
-            args(&["no-such-app-anywhere"]),
-            Path::new("e.exe"),
-            &Env::default(),
-        );
-        assert!(
-            error
-                .unwrap_err()
-                .starts_with("Unable to find Electron app at ")
-        );
-    }
-
-    #[test]
-    fn urls_and_html_files_open_in_the_default_app() {
-        for given in [
-            "https://example.com/",
-            "HTTP://a",
-            "file:///x/y.html",
-            "page.html",
-            "p.HTM",
-        ] {
-            let start = start(&[given], Path::new("e.exe"));
-            assert_eq!(start.target, Target::OpenUrl(given.to_owned()), "{given}");
-        }
-    }
-
-    #[test]
-    fn switches_are_kept_and_not_taken_for_the_app() {
-        let dir = scratch("switches");
-        let script = dir.join("m.js");
-        std::fs::write(&script, "").unwrap();
-        let given = script.to_string_lossy().into_owned();
-        let start = start(
-            &[
-                "--inspect=9229",
-                "--no-sandbox",
-                "-r",
-                "./pre.js",
-                &given,
-                "--lang=de",
-                "x",
-                "--",
-                "--y",
-            ],
-            Path::new("e.exe"),
-        );
-        assert!(matches!(start.target, Target::App { .. }));
-        assert_eq!(start.requires, ["./pre.js"]);
-        let switches: Vec<_> = start
-            .switches
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_str()))
-            .collect();
-        assert_eq!(
-            switches,
-            [("inspect", "9229"), ("no-sandbox", ""), ("lang", "de")]
-        );
-        assert_eq!(start.argv.last().map(String::as_str), Some("--y"));
-        assert_eq!(start.argv.len(), 9);
-    }
-
-    #[test]
-    fn each_unsupported_debugging_switch_is_told_once() {
-        let switch = |name: &str, value: &str| (name.to_owned(), value.to_owned());
-        let given = [
-            switch("inspect", "9229"),
-            switch("no-sandbox", ""),
-            switch("js-flags", "--max-old-space-size=100"),
-            switch("inspect", "9230"),
-            switch("enable-logging", ""),
-        ];
-        assert_eq!(
-            unsupported_switch_warnings(&given),
-            [
-                "Verve: --inspect is not supported; see VERVE_ELECTRON_LOG and webContents.openDevTools()",
-                "Verve: --js-flags is not supported; see VERVE_ELECTRON_LOG and webContents.openDevTools()",
-            ]
-        );
-        assert!(unsupported_switch_warnings(&[switch("enable-logging", "")]).is_empty());
-    }
-
-    /// Electron 39.8.10: `electron -- --version` prints the version and `electron -- app.js` runs
-    /// the app: `--` and a lone `-` are skipped, not obeyed.
-    #[test]
-    fn a_double_dash_and_a_lone_dash_are_skipped() {
-        let version = parse(
-            args(&["--", "--version"]),
-            Path::new("e.exe"),
-            &Env::default(),
-        );
-        assert_eq!(version, Ok(Launch::Version));
-        let dir = scratch("dashes");
-        std::fs::write(dir.join("m.js"), "").unwrap();
-        let given = dir.join("m.js").to_string_lossy().into_owned();
-        let started = start(&["-", "--", &given], Path::new("e.exe"));
-        assert!(matches!(started.target, Target::App { .. }));
-    }
-
-    /// Electron 39.8.10: `-r` with no module starts the default app.
-    #[test]
-    fn a_require_flag_without_a_module_is_ignored() {
-        let started = start(&["-r"], Path::new("e.exe"));
-        assert_eq!(started.target, Target::DefaultApp);
-        assert!(started.requires.is_empty());
-    }
-
-    #[test]
-    fn an_app_beside_the_executable_takes_every_argument() {
-        let dir = scratch("packaged");
-        let exe = exe_in(&dir);
-        std::fs::create_dir_all(dir.join("bin/resources/app")).unwrap();
-        let start = start(&["--version", "file.txt", "--lang=fr"], &exe);
-        assert_eq!(
-            start.target,
-            Target::Packaged {
-                app_path: dir.join("bin/resources/app")
-            }
-        );
-        assert_eq!(start.argv, ["--version", "file.txt", "--lang=fr"]);
-        assert_eq!(
-            start.switches,
-            [
-                ("version".to_owned(), String::new()),
-                ("lang".to_owned(), "fr".to_owned())
-            ]
-        );
-        assert_eq!(start.resources_path, dir.join("bin/resources"));
-    }
-
-    #[test]
-    fn app_asar_is_found_before_an_app_folder() {
-        let dir = scratch("asar");
-        let exe = exe_in(&dir);
-        std::fs::create_dir_all(dir.join("bin/resources/app")).unwrap();
-        std::fs::write(dir.join("bin/resources/app.asar"), "").unwrap();
-        let Target::Packaged { app_path } = start(&[], &exe).target else {
-            panic!("packaged");
-        };
-        assert_eq!(app_path, dir.join("bin/resources/app.asar"));
-    }
-
-    #[test]
-    fn a_manifest_reads_the_fields_the_app_answers_from() {
-        let manifest = Manifest::parse(
-            r#"{"name":"n","productName":"P N","version":"1.2.3","main":"m.js","x":1}"#,
-        );
-        assert_eq!(
-            manifest,
-            Ok(Manifest {
-                name: Some("n".into()),
-                product_name: Some("P N".into()),
-                version: Some("1.2.3".into()),
-                main: Some("m.js".into()),
-            })
-        );
-        assert!(Manifest::parse("{").is_err());
-    }
-
-    #[test]
-    fn the_abi_the_launcher_prints_is_the_one_process_reports() {
-        assert_eq!(verve::MODULES_VERSION, "140");
-        assert!(USAGE.starts_with(&format!("Electron v{}", verve::ELECTRON_VERSION)));
-    }
-}
+mod tests;

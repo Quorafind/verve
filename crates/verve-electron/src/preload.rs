@@ -243,7 +243,9 @@ pub(crate) fn prepare(
     {
         match document.create_world(runtime) {
             Ok(world) => setup.preload_world.set(world),
-            Err(error) => eprintln!("electron: the preload's world could not be made: {error}"),
+            Err(error) => {
+                crate::log::stderr!("electron: the preload's world could not be made: {error}")
+            }
         }
     }
 }
