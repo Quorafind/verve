@@ -541,7 +541,15 @@ pub(crate) fn schedule_frame(context: &mut Context) {
     let delay = 16. - now.rem_euclid(16.);
     let tick = function(context, "frame", 0, |_, _, cx| {
         let now = verve::now(cx);
-        shared(cx).borrow_mut().frame_timer = None;
+        {
+            let state = shared(cx);
+            let mut state = state.borrow_mut();
+            state.frame_timer = None;
+            // A window that was hidden after the beat was set gets no frame; showing it asks again.
+            if state.hidden {
+                return Ok(JsValue::undefined());
+            }
+        }
         // Nothing draws the document on this clock, so a transition or animation is what
         // keeps the beat going; it moves before the callbacks run, as it does in a frame.
         crate::animation::tick(cx, now);

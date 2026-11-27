@@ -1004,3 +1004,45 @@ fn the_rate_of_a_running_animation_counts_from_the_moment_it_is_set() {
         assert_eq!(page.eval("animation.currentTime"), "300");
     });
 }
+
+/// A transition that only the pointer starts (`:hover`) runs on a page that beats its own frames
+/// when the host asks for the frame after its restyle, with no `requestAnimationFrame` loop and
+/// no change of the DOM to bring one.
+#[test]
+fn a_hover_transition_runs_on_the_pages_own_clock_with_no_frame_loop() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            frames: verve_dom::FrameClock::Timer,
+            ..Options::default()
+        });
+        page.document.set_stylesheet(
+            "test",
+            "#b { width: 50px; height: 20px; background-color: rgb(0, 0, 255); transition: background-color 100ms linear }
+             #b:hover { background-color: rgb(255, 0, 0) }",
+        );
+        page.eval(
+            "document.body.innerHTML = '<div id=b></div>'; window.ended = [];
+             document.getElementById('b').addEventListener('transitionend', () => ended.push('end'));",
+        );
+        let target = page.find("#b");
+        page.document.set_layout(
+            &mut page.runtime,
+            [(target, verve_dom::Rect::new(0., 0., 50., 20.))],
+        );
+        page.document.update();
+        page.settle_for(50.);
+        page.document.pointer_move(
+            &mut page.runtime,
+            &verve_dom::Pointer {
+                x: 10.,
+                y: 10.,
+                ..verve_dom::Pointer::default()
+            },
+        );
+        // What the renderer's publish does: bring the styles up to date, then ask for the frame.
+        page.document.update();
+        page.document.wake_frames(&mut page.runtime);
+        page.settle_for(500.);
+        assert_eq!(page.eval("ended.join()"), "end");
+    });
+}

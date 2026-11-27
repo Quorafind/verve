@@ -26,7 +26,7 @@ use super::{
 };
 use crate::hub::RendererHandle;
 use crate::ids::WindowId;
-use crate::msg::{ToShell, WindowOp};
+use crate::msg::{ToRendererInput, ToShell, WindowOp};
 use crate::window_state::WindowState;
 
 /// The kind of object a `BrowserWindow` is, in [`define`]'s table.
@@ -97,6 +97,12 @@ fn init(this: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<()
     hub.add_window(window, contents);
     let accessible_title = prefs.accessible_title.clone();
     let page = hub.create_renderer(contents, prefs);
+    // A window that paints nothing until it is shown has a page that is hidden until then
+    // (Electron 39.8.10: `document.hidden` is true and no frame runs). A plain `show: false`
+    // window is not: its page is visible and runs frames.
+    if !read.paint_when_initially_hidden && !read.options.show {
+        hub.input(contents, ToRendererInput::Visibility(false));
+    }
     let record = record_for(window, this, page, &read, parent, &hub.primary_display());
     *record.accessible_title.borrow_mut() = accessible_title;
     state.windows.insert(record);
