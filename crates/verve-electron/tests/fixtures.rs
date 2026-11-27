@@ -62,6 +62,29 @@ fn hello_shows_the_versions_in_one_window_and_ends_with_zero() {
     assert_eq!(app.wait_exit(ENDS_WITHIN), 0);
 }
 
+/// `electron hello.asar`: the hello fixture packed by `crates/verve-electron-npm/scripts/asar-pack.mjs`
+/// (`tests/electron/packed/hello.asar`) runs as the folder does: its `main`, its page, exit 0.
+#[test]
+fn hello_packed_in_an_asar_runs_as_the_folder_does() {
+    let asar = fixture("hello")
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("tests/electron")
+        .join("packed")
+        .join("hello.asar");
+    let app = App::launch(&asar);
+    let window = app
+        .window("Hello Verve")
+        .expect("the page in the archive titled the window");
+    assert_eq!((window.bounds.width, window.bounds.height), (800., 600.));
+    let recorded = written_by(&recorded_console("hello"), "main");
+    assert!(app.run_until(
+        |app| written_by(&console_of(app), "main") == recorded,
+        TIMEOUT
+    ));
+    assert_eq!(app.wait_exit(ENDS_WITHIN), 0);
+}
+
 #[test]
 fn quick_start_opens_its_window_and_quits_when_it_closes() {
     let app = App::launch(&fixture("quick-start"));
