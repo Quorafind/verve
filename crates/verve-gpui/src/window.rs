@@ -4,6 +4,7 @@
 //! are not; [`Reporter`] tells the main process what became of it. A window is made hidden and
 //! shown by [`open`] once it has its frame, place and limits, so it never appears in any other.
 
+use crate::GpuiMeasurer;
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
@@ -51,7 +52,12 @@ pub(crate) struct Window {
     reporter: Rc<Reporter>,
     asked: Rc<Cell<Option<Instant>>>,
     /// The regions the last display list had, to see when they change.
-    regions: RefCell<Vec<AppRegion>>,
+    listed: RefCell<Vec<AppRegion>>,
+    /// The regions the window is dragged by now, from the display list or an embedder's call:
+    /// what the drag area is made of again when a pop-up opens or closes.
+    regions: Rc<RefCell<Vec<AppRegion>>>,
+    /// The place of the open pop-up, which the system's drag area leaves out.
+    hole: Rc<Cell<Option<verve_electron::msg::Rect>>>,
 }
 
 /// What a window needs to be made.
@@ -182,7 +188,9 @@ pub(crate) fn open(opening: Opening, display: &Display, cx: &mut AsyncApp) -> Op
         native,
         reporter,
         asked,
-        regions: RefCell::new(Vec::new()),
+        listed: RefCell::default(),
+        regions: Rc::default(),
+        hole: Rc::default(),
     };
     window.guard(cx, options.closable, (hub, inbox), id);
     window.start(options, cx);
@@ -208,10 +216,15 @@ impl Window {
         let (native, painted) = (Rc::clone(&self.native), Rc::clone(&self.reporter));
         let told = Rc::clone(&self.reporter);
         let route = KeyRoute::new(Arc::clone(hub), self.contents);
+        let jobs = route.jobs();
+        let told_jobs = Rc::clone(&jobs);
+        let (shared_regions, shared_hole) = (Rc::clone(&self.regions), Rc::clone(&self.hole));
         let (seen, contents) = (Arc::clone(hub), self.contents);
         // An error is a window that is gone before it was set up, and it needs nothing then.
         let _ = self.handle.update(cx, move |view, window, cx| {
-            view.on_input(Rc::new(move |input| told.input(input)));
+            let measurer = GpuiMeasurer::new(Arc::clone(cx.text_system()));
+            view.set_echo(Arc::new(measurer), jobs);
+            view.on_input(Rc::new(move |input| told_jobs.set(told.input(input))));
             view.on_keys(Rc::new(move |down, key| route.send(down, key)));
             view.on_report(Rc::new(move |event| {
                 seen.from_shell(FromShell::Page { contents, event });
@@ -220,7 +233,12 @@ impl Window {
             if let Some(focus) = view.focus_handle() {
                 window.focus(&focus, cx);
             }
-            view.on_draw(Rc::new(move |window| {
+            view.on_draw(Rc::new(move |window, popup| {
+                // A pop-up over a drag area is not part of it, while it is open.
+                if shared_hole.replace(popup) != popup {
+                    let regions = shared_regions.borrow();
+                    native.set_drag_area(crate::app_region::drag_area_without(&regions, popup));
+                }
                 if let Some(look) = native.looked(window) {
                     painted.sync(look);
                 }
@@ -407,8 +425,8 @@ impl Window {
             return;
         }
         let regions = crate::app_region::regions_of(&list);
-        if *self.regions.borrow() != regions {
-            self.regions.replace(regions.clone());
+        if *self.listed.borrow() != regions {
+            self.listed.replace(regions.clone());
             self.set_app_regions(regions, cx);
         }
     }
@@ -418,11 +436,11 @@ impl Window {
     pub fn show_page(
         &self,
         snapshot: verve_dom::Snapshot,
-        caret: Option<verve_dom::Rect>,
+        (caret, applied): (Option<verve_dom::Rect>, u64),
         cx: &mut AsyncApp,
     ) {
         let _ = self.handle.update(cx, |view, window, cx| {
-            if view.set_page(snapshot, caret) {
+            if view.set_page(snapshot, (caret, applied)) {
                 window.invalidate_character_coordinates();
                 cx.notify();
             }
@@ -475,8 +493,9 @@ impl Window {
 
     /// Sets the regions the window is dragged by.
     pub fn set_app_regions(&self, regions: Vec<AppRegion>, cx: &mut AsyncApp) {
-        self.native
-            .set_drag_area(crate::app_region::drag_area(&regions));
+        self.regions.replace(regions.clone());
+        let area = crate::app_region::drag_area_without(&regions, self.hole.get());
+        self.native.set_drag_area(area);
         self.show(move |view| view.set_app_regions(regions), cx);
     }
 

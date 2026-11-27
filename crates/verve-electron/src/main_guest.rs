@@ -394,6 +394,9 @@ fn page_family(context: &mut boa_engine::Context, contents: ContentsId, event: F
         FromRenderer::Dom(verve_dom::Request::Download { url, filename }) => {
             api::download_item::from_page(context, contents, url, filename);
         }
+        FromRenderer::Dom(verve_dom::Request::ChooseFiles(request)) => {
+            api::dialog::page_files(context, contents, &request);
+        }
         FromRenderer::Dom(
             request @ (verve_dom::Request::WriteClipboard { .. }
             | verve_dom::Request::ReadClipboard { .. }),

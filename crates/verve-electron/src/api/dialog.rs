@@ -18,10 +18,12 @@ use verve::native::{self, arg};
 use super::browser_window::window_id_of;
 use super::define::{self, Args};
 use super::shared;
-use crate::ids::WindowId;
+use crate::ids::{ContentsId, WindowId};
 use crate::msg::{
-    DialogReply, DialogResult, DialogSpec, FileFilter, MessageKind, OpenProps, SaveProps, ToShell,
+    DialogReply, DialogResult, DialogSpec, FileFilter, MessageKind, OpenProps, SaveProps,
+    ToRendererInput, ToShell,
 };
+use verve_dom::{FileRequest, NodeId};
 
 /// Which dialog an answer is for, to be made into the object the script expects.
 #[derive(Clone, Copy)]
@@ -37,6 +39,9 @@ enum Asked {
 pub(crate) struct Pending {
     next: RefCell<u64>,
     waiting: RefCell<BTreeMap<u64, (Asked, ResolvingFunctions)>>,
+    /// The dialogs a page's file inputs asked for, and the input each is for, in the document
+    /// (by `Hub::page_generation`) that asked.
+    files: RefCell<BTreeMap<u64, (ContentsId, u64, NodeId)>>,
 }
 
 impl Pending {
@@ -371,6 +376,65 @@ fn normalize_access_key(button: &str) -> String {
     }
 }
 
+/// A page's file input asks for files: the open dialog of the window it is in, as a person
+/// pressing it gets it. The answer goes back to the page ([`answered`]); a window that is gone
+/// answers as a dismissed dialog.
+pub(crate) fn page_files(context: &mut Context, contents: ContentsId, request: &FileRequest) {
+    let state = shared(context);
+    let call = state.dialogs.call();
+    let properties = OpenProps {
+        open_file: true,
+        multi_selections: request.multiple,
+        ..OpenProps::default()
+    };
+    let spec = DialogSpec::Open {
+        title: String::new(),
+        default_path: String::new(),
+        button_label: String::new(),
+        message: String::new(),
+        filters: accept_filters(&request.accept),
+        properties,
+    };
+    let parent = state.hub.window_of(contents);
+    let document = state.hub.page_generation(contents);
+    (state.dialogs.files.borrow_mut()).insert(call, (contents, document, request.node));
+    let reply = DialogReply::Async;
+    state.hub.to_shell(ToShell::Dialog {
+        call,
+        parent,
+        spec,
+        reply,
+    });
+}
+
+/// The extensions an `accept` attribute names, as a file dialog's filter: `.png` is itself, and
+/// `image/*`, `audio/*` and `video/*` are the usual extensions of the kind. Types that are not
+/// one of these name nothing here, and no filter is made when nothing is named.
+fn accept_filters(accept: &str) -> Vec<FileFilter> {
+    let mut extensions: Vec<String> = Vec::new();
+    for token in accept.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        let named: &[&str] = match token.as_str() {
+            "image/*" => &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico"],
+            "audio/*" => &["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus"],
+            "video/*" => &["mp4", "webm", "mkv", "mov", "avi", "ogv"],
+            _ => &[],
+        };
+        let own = token.strip_prefix('.').filter(|ext| !ext.is_empty());
+        for ext in own.into_iter().chain(named.iter().copied()) {
+            if !extensions.iter().any(|known| known == ext) {
+                extensions.push(ext.to_owned());
+            }
+        }
+    }
+    if extensions.is_empty() {
+        return Vec::new();
+    }
+    vec![FileFilter {
+        name: "Custom Files".to_owned(),
+        extensions,
+    }]
+}
+
 /// Sends the dialog to the shell and answers as the script's call wants it.
 fn ask(
     context: &mut Context,
@@ -513,6 +577,24 @@ fn paths(context: &mut Context, paths: &[std::path::PathBuf]) -> JsValue {
 /// answered twice, or by a shell that is not this app's — is ignored.
 pub(crate) fn answered(context: &mut Context, call: u64, result: &DialogResult) {
     let state = shared(context);
+    if let Some((contents, document, node)) = state.dialogs.files.borrow_mut().remove(&call) {
+        // The person chose for the document that asked: a new one, with its own nodes, hears
+        // nothing of it (Chromium drops a chooser's result when its document goes).
+        if state.hub.page_generation(contents) != document {
+            return;
+        }
+        let paths = match result {
+            DialogResult::Open {
+                canceled: false,
+                file_paths,
+            } => file_paths.clone(),
+            _ => Vec::new(),
+        };
+        state
+            .hub
+            .input(contents, ToRendererInput::Files { node, paths });
+        return;
+    }
     let waiting = state.dialogs.waiting.borrow_mut().remove(&call);
     let Some((asked, resolvers)) = waiting else {
         return;

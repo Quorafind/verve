@@ -13,7 +13,7 @@ use std::rc::Rc;
 use gpui::{
     Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window, point, px, size,
 };
-use verve_dom::{Draft, NodeId, Snapshot};
+use verve_dom::{Draft, NodeId, Rect, Snapshot};
 use verve_electron::msg::{CompositionEvent, ToRendererInput};
 
 use crate::cursor;
@@ -22,9 +22,7 @@ use crate::dom_view::DomState;
 /// The element of the page that takes text from an input method: the focused field or editing
 /// host, if there is one.
 pub(crate) fn editable_focus(snapshot: &Snapshot) -> Option<NodeId> {
-    let dom = &snapshot.dom;
-    let focused = dom.focused.filter(|id| dom.is_connected(*id))?;
-    cursor::takes_text(snapshot, focused).then_some(focused)
+    cursor::focused_field(snapshot).map(|field| field.node)
 }
 
 /// The draft of the field with the keyboard, as the page last published it.
@@ -55,9 +53,10 @@ impl ImeBridge {
         }
     }
 
-    fn tell(&self, input: ToRendererInput) {
-        if let Some(tell) = &self.state.borrow().tell {
-            tell(input);
+    /// Tells the page, and draws the window again if that changed what is typed over it.
+    fn tell(&self, input: ToRendererInput, window: &mut Window) {
+        if self.state.borrow().tell(input) {
+            window.refresh();
         }
     }
 
@@ -109,21 +108,20 @@ impl EntityInputHandler for ImeBridge {
         draft.marked().map(|range| draft.range_to_utf16(range))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, _: &mut Context<Self>) {
         let Some(composing) = self.take_composing() else {
             return;
         };
         // What is composed stays as it was last spelled.
-        self.tell(ToRendererInput::Composition(CompositionEvent::Commit(
-            composing.spelled,
-        )));
+        let commit = CompositionEvent::Commit(composing.spelled);
+        self.tell(ToRendererInput::Composition(commit), window);
     }
 
     fn replace_text_in_range(
         &mut self,
         _: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) {
         let composing = self.take_composing();
@@ -139,7 +137,7 @@ impl EntityInputHandler for ImeBridge {
         } else {
             ToRendererInput::Text(text.to_owned())
         };
-        self.tell(input);
+        self.tell(input, window);
     }
 
     fn replace_and_mark_text_in_range(
@@ -147,14 +145,17 @@ impl EntityInputHandler for ImeBridge {
         _: Option<Range<usize>>,
         new_text: &str,
         new_selected_range: Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) {
         if new_text.is_empty() {
             // The composition was cleared: abandoned if one was going, nothing otherwise (the
             // platform also clears after a commit).
             if self.take_composing().is_some() {
-                self.tell(ToRendererInput::Composition(CompositionEvent::Cancel));
+                self.tell(
+                    ToRendererInput::Composition(CompositionEvent::Cancel),
+                    window,
+                );
             }
             return;
         }
@@ -164,10 +165,11 @@ impl EntityInputHandler for ImeBridge {
             field,
             spelled: new_text.to_owned(),
         });
-        self.tell(ToRendererInput::Composition(CompositionEvent::Update {
+        let update = CompositionEvent::Update {
             text: new_text.to_owned(),
             selection: new_selected_range,
-        }));
+        };
+        self.tell(ToRendererInput::Composition(update), window);
     }
 
     fn bounds_for_range(
@@ -199,23 +201,96 @@ impl EntityInputHandler for ImeBridge {
 
     fn character_index_for_point(
         &mut self,
-        _: Point<Pixels>,
+        point: Point<Pixels>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        // Where a point falls in the text is the renderer's to say (`Document::text_position_at`);
-        // a question the platform asks synchronously cannot wait for it. P32's 「状态」.
-        None
+        // The platform asks on the shell's thread and waits, and the renderer may be busy for as
+        // long as a script runs, so the answer is worked out here from what the renderer last
+        // published: the glyphs of the field with the keyboard, placed in the window.
+        index_at(&self.state.borrow(), point)
     }
+}
+
+/// The UTF-16 offset in the focused `<input>` of the character boundary nearest `point` (the
+/// window's), from the glyphs the field was drawn with: `0` for a field with no text, whatever
+/// its placeholder shows. `None` when no field has the keyboard, or it is a password's or a
+/// `<textarea>` (its lines would need the point's y as well).
+fn index_at(state: &DomState, point: Point<Pixels>) -> Option<usize> {
+    let snapshot = state.snapshot.as_ref()?;
+    let field =
+        cursor::focused_field(snapshot).filter(|field| field.is_input() && !field.password())?;
+    let node = field.node;
+    let draft = snapshot.dom.get(node)?.draft.as_ref()?;
+    if draft.text().is_empty() {
+        return Some(0);
+    }
+    let (x, _) = crate::input::local(point, state.input.origin);
+    let list = state.list.as_ref()?;
+    let placed = list.placed(&|moved| state.predicted.get(&moved).copied());
+    let (at, glyphs) = placed.iter().find_map(|placed| match placed.item {
+        verve_layout::PaintItem::Glyphs {
+            node: n,
+            origin,
+            glyphs,
+            ..
+        } if *n == node => Some((
+            placed.in_window(Rect::new(origin[0], origin[1], 0., 0.)).x,
+            glyphs,
+        )),
+        _ => None,
+    })?;
+    let byte = boundary_near(glyphs, draft.text().len(), x - at);
+    Some(draft.offset_to_utf16(byte))
+}
+
+/// The byte of the text whose boundary is nearest `across` from the start of the glyphs: each
+/// glyph starts a character, and the end of the text is as far past the last glyph as the one
+/// before it was from that.
+fn boundary_near(glyphs: &[verve_layout::PlacedGlyph], end: usize, across: f32) -> usize {
+    let Some(last) = glyphs.last() else {
+        return 0;
+    };
+    let before = glyphs.len().checked_sub(2).map_or(0., |at| glyphs[at].x);
+    let stops = glyphs.iter().map(|glyph| (glyph.x, glyph.byte as usize));
+    let ends = std::iter::once((last.x + (last.x - before).max(0.), end));
+    let nearest = stops
+        .chain(ends)
+        .min_by(|a, b| (a.0 - across).abs().total_cmp(&(b.0 - across).abs()));
+    nearest.map_or(0, |(_, byte)| byte)
 }
 
 /// Whether the field with the keyboard takes an input method: Chromium turns it off for a
 /// password field (from its source; hidden windows cannot show it).
 pub(crate) fn accepts_ime(snapshot: &Snapshot) -> bool {
-    let Some(id) = editable_focus(snapshot) else {
-        return false;
-    };
-    let kind = snapshot.dom.get_attr(id, "type").unwrap_or_default();
-    !(snapshot.dom.get(id).and_then(|n| n.tag()) == Some("input")
-        && kind.eq_ignore_ascii_case("password"))
+    cursor::focused_field(snapshot).is_some_and(|field| field.accepts_ime())
+}
+
+#[cfg(test)]
+mod tests {
+    use verve_layout::{FontKey, PlacedGlyph};
+
+    use super::boundary_near;
+
+    fn glyph(x: f32, byte: u32) -> PlacedGlyph {
+        PlacedGlyph {
+            id: 0,
+            x,
+            byte,
+            is_emoji: false,
+            font: FontKey(0),
+        }
+    }
+
+    #[test]
+    fn a_point_goes_to_the_nearest_boundary_and_past_the_last_glyph_to_the_end() {
+        let glyphs = [glyph(0., 0), glyph(6., 1), glyph(12., 2)];
+        assert_eq!(boundary_near(&glyphs, 3, -4.), 0);
+        assert_eq!(boundary_near(&glyphs, 3, 2.), 0);
+        assert_eq!(boundary_near(&glyphs, 3, 4.), 1);
+        assert_eq!(boundary_near(&glyphs, 3, 13.), 2);
+        assert_eq!(boundary_near(&glyphs, 3, 16.), 3);
+        assert_eq!(boundary_near(&glyphs, 3, 99.), 3);
+        assert_eq!(boundary_near(&[], 0, 5.), 0);
+    }
 }

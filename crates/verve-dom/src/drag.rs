@@ -251,7 +251,11 @@ impl Document {
         self.view.borrow_mut().drag.field = None;
         self.view.borrow_mut().drag.words = None;
         self.view.borrow_mut().drag.range = None;
-        if !armed && pointer.button == 0 && placed && self.range_pressed(runtime, target, pointer) {
+        let pressed = pointer.button == 0 && placed && !armed;
+        if pressed
+            && (self.range_pressed(runtime, target, pointer)
+                || self.list_pressed(runtime, target, pointer))
+        {
             return;
         }
         if !armed && pointer.button == 0 {
@@ -345,7 +349,10 @@ impl Document {
 
     /// The pointer moved with a selecting press down: the selection reaches to it.
     fn extend_selecting(&self, runtime: &mut verve::Runtime, pointer: &Pointer) {
-        if self.range_moved(runtime, pointer) || self.drag_in_field(runtime, pointer) {
+        if self.range_moved(runtime, pointer)
+            || self.list_moved(runtime, pointer)
+            || self.drag_in_field(runtime, pointer)
+        {
             return;
         }
         let Some(anchor) = self.view.borrow().drag.anchor else {
@@ -503,6 +510,7 @@ impl Document {
             self.view.borrow_mut().drag.anchor = None;
             self.view.borrow_mut().drag.field = None;
             self.range_released();
+            self.list_released();
             let mut phase = self.phase();
             if matches!(*phase, Phase::Pressed(_)) {
                 *phase = Phase::Idle;

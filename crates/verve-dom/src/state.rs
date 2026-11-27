@@ -168,6 +168,8 @@ pub struct State {
     /// Answers the value bytes of a text field under a point, if the page's layout can
     /// ([`crate::Document::set_field_position_provider`]).
     pub field_hook: Option<crate::layout_provider::FieldHook>,
+    /// The provider of [`crate::Document::list_rows`].
+    pub list_hook: Option<crate::layout_provider::ListHook>,
     /// Takes the bytes of a font a page declared, if the page's text can use them
     /// ([`crate::Document::set_font_provider`]).
     pub font_hook: Option<crate::window_state::FontHook>,
@@ -177,6 +179,8 @@ pub struct State {
     pub laid: Option<(u64, (f32, f32))>,
     pub scroll_offsets: HashMap<NodeId, [f32; 2]>,
     pub requests: Vec<Request>,
+    /// The `FileList` each file input last answered `files` with, until its files change.
+    pub file_lists: HashMap<NodeId, JsObject>,
     /// What editing keeps between calls: the undo histories and the composition.
     pub editing: crate::editing::EditState,
     /// The selection's revision the page was last told of, and whether telling it is queued.
@@ -285,11 +289,13 @@ impl State {
             range_hook: None,
             position_hook: None,
             field_hook: None,
+            list_hook: None,
             font_hook: None,
             scroll_extents: HashMap::new(),
             laid: None,
             scroll_offsets: HashMap::new(),
             requests: Vec::new(),
+            file_lists: HashMap::new(),
             editing: Default::default(),
             selection_seen: 0,
             selection_queued: false,
@@ -646,6 +652,8 @@ impl State {
             self.scroll_offsets.remove(id);
             self.custom.forget(*id);
             self.field_history.remove(id);
+            self.file_lists.remove(id);
+            self.dom.files.remove(id);
         }
         crate::canvas::forget(self, gone);
         self.load.forget(gone);
