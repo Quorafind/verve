@@ -26,15 +26,6 @@ use crate::msg::{FromRenderer, WebPreferences};
 /// The number Electron gives the world a preload runs in.
 pub(crate) const PRELOAD_WORLD: i64 = 999;
 
-/// Node's globals, which a page without `nodeIntegration` does not have.
-const NODE_GLOBALS: [&str; 5] = [
-    "process",
-    "Buffer",
-    "global",
-    "setImmediate",
-    "clearImmediate",
-];
-
 /// The modules a sandboxed preload may `require` besides `electron`.
 const SANDBOX_MODULES: [&str; 6] = [
     "events",
@@ -79,16 +70,26 @@ pub(crate) fn setup(context: &Context) -> Rc<Setup> {
         .expect("a page is set up before its scripts run")
 }
 
-/// Whether the page's scripts see Node: `nodeIntegration`, and no isolation to keep it in the
-/// preload's world.
+/// Whether the page's scripts see Node: `nodeIntegration`, no isolation to keep it in the
+/// preload's world, and no sandbox (which switches `nodeIntegration` off, as Electron's does).
 pub(crate) fn page_has_node(prefs: &WebPreferences) -> bool {
-    prefs.node_integration && !prefs.context_isolation
+    prefs.node_integration && !prefs.context_isolation && !prefs.sandbox
+}
+
+/// Whether the workers of the page have Node: `nodeIntegrationInWorker` of a page that has
+/// `nodeIntegration` and no sandbox, whether or not its own scripts are isolated (Electron
+/// 39.8.10: a worker has Node under `contextIsolation: true` too). A preload gives its page's
+/// worlds Node but not its workers.
+pub(crate) fn workers_have_node(prefs: &WebPreferences) -> bool {
+    prefs.node_integration && prefs.node_integration_in_worker && !prefs.sandbox
 }
 
 /// What a page's realm may do beyond the page itself: every network, as Chromium's renderer
 /// reaches any, and more only where Node runs in it: with `nodeIntegration` or a preload, and no
-/// sandbox (which `page_has_node` does not look at: it only decides what the page's own scripts
-/// see). A page without Node gets no listening sockets and no raw DNS.
+/// sandbox (`page_has_node` only decides what the page's own scripts see: a preload's world has
+/// Node in the same realm as a page that has none). A page without Node gets no listening sockets, no raw DNS, and no file it may read or
+/// write: the realm's default is `verve run`'s, the disk. (Its own `file:` scripts are the
+/// document's to load, by `set_local_modules`.)
 pub(crate) fn permissions_for(prefs: &WebPreferences) -> verve::Permissions {
     if !prefs.sandbox && (prefs.node_integration || prefs.preload.is_some()) {
         return verve::Permissions::all();
@@ -98,6 +99,8 @@ pub(crate) fn permissions_for(prefs: &WebPreferences) -> verve::Permissions {
             host: None,
             port: None,
         }],
+        fs_read: verve::FsAccess::Only(Vec::new()),
+        fs_write: verve::FsAccess::Only(Vec::new()),
         ..verve::Permissions::default()
     }
 }
@@ -121,6 +124,12 @@ pub(crate) fn world_numbered(number: i64, context: &mut Context) -> JsResult<Wor
     let world = verve_dom::create_world(context).map_err(|error| {
         native::type_error(format!("world {number} could not be made: {error}"))
     })?;
+    // Node is in the main world (without isolation) and in the preload's, and in no other
+    // (Electron 39.8.10): a world made for `executeJavaScriptInIsolatedWorld` and the like
+    // starts with the runtime's globals, which are Node's.
+    verve::in_world(context, world, |context| {
+        take_node_globals(context);
+    });
     setup.numbered.borrow_mut().insert(number, world);
     Ok(world)
 }
@@ -318,7 +327,7 @@ fn set_arguments(context: &mut Context, process: &JsObject, extra: &[String]) ->
 fn take_node_globals(context: &mut Context) -> Vec<(&'static str, JsValue)> {
     let global = context.global_object();
     let mut kept = Vec::new();
-    for name in NODE_GLOBALS {
+    for name in verve::NODE_GLOBALS {
         let key = JsString::from(name);
         if let Ok(value) = global.get(key.clone(), context) {
             kept.push((name, value));
@@ -747,4 +756,61 @@ pub(crate) fn define_page_node(
     native::define_global(context, "module", module)?;
     native::define_global(context, "__filename", text(&file))?;
     native::define_global(context, "__dirname", text(&dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefs(node: bool, sandbox: bool, isolation: bool, preload: bool) -> WebPreferences {
+        WebPreferences {
+            node_integration: node,
+            sandbox,
+            context_isolation: isolation,
+            preload: preload.then(|| std::path::PathBuf::from("/preload.js")),
+            ..WebPreferences::default()
+        }
+    }
+
+    /// A realm that has no Node for its page has no file either, and the realm that keeps Node
+    /// for a preload says its workers have none: Node is where `webPreferences` put it.
+    #[test]
+    fn a_page_without_node_has_no_disk_and_a_sandbox_switches_node_integration_off() {
+        let none = verve::FsAccess::Only(Vec::new());
+        for (page, disk) in [
+            (prefs(false, true, true, false), false),
+            (prefs(true, true, false, false), false),
+            (prefs(false, false, true, false), false),
+            (prefs(false, true, true, true), false),
+            (prefs(true, false, false, false), true),
+            (prefs(false, false, true, true), true),
+        ] {
+            let granted = permissions_for(&page);
+            assert_eq!(granted.fs_read != none, disk, "{page:?}");
+            assert_eq!(granted.fs_write != none, disk, "{page:?}");
+        }
+        assert!(!page_has_node(&prefs(true, true, false, false)));
+        assert!(page_has_node(&prefs(true, false, false, false)));
+    }
+
+    #[test]
+    fn workers_have_node_only_for_node_integration_in_worker_without_a_sandbox() {
+        let mut page = prefs(true, false, false, false);
+        assert!(!workers_have_node(&page), "off by default");
+        page.node_integration_in_worker = true;
+        assert!(workers_have_node(&page));
+        page.context_isolation = true;
+        assert!(
+            workers_have_node(&page),
+            "isolation does not change a worker"
+        );
+        page.sandbox = true;
+        assert!(!workers_have_node(&page));
+        let mut page = prefs(false, false, false, true);
+        page.node_integration_in_worker = true;
+        assert!(
+            !workers_have_node(&page),
+            "a preload is not nodeIntegration"
+        );
+    }
 }
