@@ -198,6 +198,13 @@ impl StreamParser {
   `file://` 页面里 `fetch('./data.json')` 在 Electron 中可用，这里也必须可用。
 - `XMLHttpRequest` 同理（`bind/xhr.rs` 建在 fetch 上，改 fetch 即可，补测试）。
 
+### Worker 脚本经 `Loader` 取得（P41 登记）
+
+- verve-dom 在装文档时调用 `Runtime::set_worker_host`（见 P03 §4c-3）：`document` 是文档的地址，`origin` 用 `Schemes::origin_of`（标准协议的主机名按小写算），`source` 用 `load::net::start(.., Destination::Script, ..)` 发请求，
+  状态码须为 200–299 且重定向后的最终地址须与文档同源，否则 `Worker` 收到 `error` 事件。结果经 `pump_loads` 在 realm 线程上交给 `WorkerScript`；`Loader` 不认领的 scheme 照旧交给 Verve 的 fetch。
+  所以 `app://` 页面里的 `new Worker('w.js')` 与脚本标签一样经过 `protocol.handle`。
+  文档被替换（导航、关闭）时页面的 isolate 随导航退役，尚未到达的 Worker 脚本随之丢弃，线程不启动。
+
 ### verve-electron：`ElectronLoader`（需新增，`crates/verve-electron/src/loader.rs`）
 
 - `file://`：读文件（经过 P11 的 asar 虚拟文件系统，`app.asar/index.html` 要能读到）；MIME 按扩展名

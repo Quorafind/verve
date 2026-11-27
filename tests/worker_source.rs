@@ -1,0 +1,255 @@
+//! A worker script at the host's own address, fetched through `set_worker_host`: the address
+//! resolved against the document the host names (never the page's own `location`, which a script
+//! can replace), a script of another origin refused at once, the thread started when the script
+//! arrives (messages posted before wait for it, in order), an `error` event when it never comes,
+//! and no thread for a worker terminated first.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use verve::{Runtime, WorkerHost, WorkerScript};
+
+type Pending = Rc<RefCell<Vec<(String, WorkerScript)>>>;
+
+/// The origin of an address as a host with the standard schemes `app`, `http` and `https` says
+/// it: a scheme and a host in lower case, and `null` for any other address.
+fn origin(url: &url::Url) -> String {
+    match (url.scheme(), url.host_str()) {
+        (scheme @ ("app" | "http" | "https"), Some(host)) => {
+            let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+            format!("{scheme}://{}{port}", host.to_ascii_lowercase())
+        }
+        _ => "null".to_owned(),
+    }
+}
+
+fn realm_at(document: &str) -> (Runtime, Pending) {
+    let pending: Pending = Rc::default();
+    let mut rt = Runtime::new();
+    let held = Rc::clone(&pending);
+    let document = url::Url::parse(document).unwrap();
+    rt.set_worker_host(Some(WorkerHost {
+        document: Rc::new(move || Some(document.clone())),
+        origin: Rc::new(origin),
+        source: Rc::new(move |url, done| {
+            held.borrow_mut().push((url.to_string(), done));
+        }),
+    }));
+    rt.eval("globalThis.heard = [];").unwrap();
+    (rt, pending)
+}
+
+fn realm() -> (Runtime, Pending) {
+    realm_at("app://host/dir/index.html")
+}
+
+fn js(rt: &mut Runtime, source: &str) -> String {
+    let value = rt.eval(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+    verve::print(&value)
+}
+
+fn beat(rt: &mut Runtime, until: &str) {
+    for _ in 0..50 {
+        rt.wait_for_workers(Duration::from_millis(100));
+        rt.run_workers();
+        if js(rt, until) == "true" {
+            return;
+        }
+    }
+    panic!("not true: {until}");
+}
+
+#[test]
+fn a_relative_script_is_fetched_and_the_early_messages_arrive_in_order() {
+    let (mut rt, pending) = realm();
+    js(
+        &mut rt,
+        "globalThis.w = new Worker('w.js'); w.onmessage = (e) => heard.push(e.data);
+         w.postMessage(1); w.postMessage(2); w.postMessage(3);",
+    );
+    let (url, done) = pending.borrow_mut().pop().unwrap();
+    assert_eq!(url, "app://host/dir/w.js");
+    done(Ok("onmessage = (e) => postMessage(e.data);".to_owned()));
+    beat(&mut rt, "heard.length == 3");
+    assert_eq!(js(&mut rt, "heard.join()"), "1,2,3");
+}
+
+#[test]
+fn the_page_cannot_move_the_documents_address_by_replacing_its_location() {
+    let (mut rt, pending) = realm();
+    js(
+        &mut rt,
+        "globalThis.location = { href: 'http://other.test/x/index.html' }; new Worker('w.js');",
+    );
+    let (url, _) = pending.borrow_mut().pop().unwrap();
+    assert_eq!(url, "app://host/dir/w.js");
+    let out = js(
+        &mut rt,
+        "try { new Worker('http://other.test/w.js'); 'no' } catch (e) { e.name }",
+    );
+    assert_eq!(out, "SecurityError");
+}
+
+#[test]
+fn a_script_of_another_origin_throws_a_security_error_at_once() {
+    let (mut rt, pending) = realm();
+    let out = js(
+        &mut rt,
+        "try { new Worker('http://other.test/w.js'); 'no' } catch (e) { e.name + ': ' + e.message }",
+    );
+    assert_eq!(
+        out,
+        "SecurityError: Failed to construct 'Worker': Script at 'http://other.test/w.js' cannot be accessed from origin 'app://host'."
+    );
+    assert!(pending.borrow().is_empty());
+}
+
+#[test]
+fn the_host_decides_which_addresses_have_the_same_origin() {
+    let (mut rt, pending) = realm_at("app://Host/index.html");
+    // The host says `app://host` for both spellings of the host, as Chromium's standard schemes do.
+    js(&mut rt, "new Worker('app://HOST/w.js');");
+    assert_eq!(pending.borrow().len(), 1);
+    // An origin the host calls `null` is no origin the page's worker may come from.
+    let (mut rt, pending) = realm_at("zzz://h/index.html");
+    let out = js(
+        &mut rt,
+        "try { new Worker('zzz://h/w.js'); 'no' } catch (e) { e.name + ': ' + e.message }",
+    );
+    assert_eq!(
+        out,
+        "SecurityError: Failed to construct 'Worker': Script at 'zzz://h/w.js' cannot be accessed from origin 'null'."
+    );
+    assert!(pending.borrow().is_empty());
+}
+
+#[test]
+fn a_data_script_is_read_here_whatever_the_origin() {
+    let (mut rt, pending) = realm_at("zzz://h/index.html");
+    js(
+        &mut rt,
+        "globalThis.w = new Worker('data:text/javascript,postMessage(7)'); w.onmessage = (e) => heard.push(e.data);",
+    );
+    beat(&mut rt, "heard.length == 1");
+    assert_eq!(js(&mut rt, "heard[0]"), "7");
+    assert!(pending.borrow().is_empty());
+}
+
+#[test]
+fn a_script_that_does_not_come_fires_an_error_event_at_the_worker_and_nothing_runs() {
+    let (mut rt, pending) = realm();
+    js(
+        &mut rt,
+        "globalThis.w = new Worker('/gone.js');
+         w.onerror = (e) => heard.push([e.type, e.constructor.name, e.target === w, e.currentTarget === w, e.isTrusted].join());",
+    );
+    let (_, done) = pending.borrow_mut().pop().unwrap();
+    done(Err("404".to_owned()));
+    beat(&mut rt, "heard.length == 1");
+    assert_eq!(js(&mut rt, "heard[0]"), "error,Event,true,true,true");
+}
+
+#[test]
+fn removing_an_error_listener_removes_it_and_leaves_a_message_listener_of_the_same_function() {
+    let (mut rt, pending) = realm();
+    js(
+        &mut rt,
+        "globalThis.w = new Worker('/gone.js');
+         const f = (e) => heard.push(e.type);
+         w.addEventListener('error', f); w.addEventListener('message', f);
+         w.removeEventListener('error', f);
+         w.addEventListener('error', () => heard.push('other'));",
+    );
+    let (_, done) = pending.borrow_mut().pop().unwrap();
+    done(Err("404".to_owned()));
+    beat(&mut rt, "heard.length == 1");
+    assert_eq!(js(&mut rt, "heard.join()"), "other");
+    // The message listener is still there: a message reaches it.
+    let (mut rt, pending) = realm();
+    js(
+        &mut rt,
+        "globalThis.w = new Worker('w.js');
+         const f = (e) => heard.push(e.type);
+         w.addEventListener('message', f); w.addEventListener('error', f);
+         w.removeEventListener('error', f); w.postMessage(1);",
+    );
+    let (_, done) = pending.borrow_mut().pop().unwrap();
+    done(Ok("onmessage = () => postMessage(2);".to_owned()));
+    beat(&mut rt, "heard.length == 1");
+    assert_eq!(js(&mut rt, "heard.join()"), "message");
+}
+
+#[test]
+fn a_worker_terminated_before_its_script_arrives_never_starts() {
+    let (mut rt, pending) = realm();
+    js(
+        &mut rt,
+        "globalThis.w = new Worker('w.js'); w.onmessage = (e) => heard.push(e.data); w.terminate();",
+    );
+    let (_, done) = pending.borrow_mut().pop().unwrap();
+    done(Ok("postMessage('started');".to_owned()));
+    std::thread::sleep(Duration::from_millis(300));
+    rt.run_workers();
+    assert_eq!(js(&mut rt, "heard.length"), "0");
+}
+
+#[test]
+fn a_module_worker_at_a_host_address_is_not_supported_yet() {
+    let (mut rt, pending) = realm();
+    let out = js(
+        &mut rt,
+        "try { new Worker('w.js', { type: 'module' }); 'no' } catch (e) { e.code }",
+    );
+    assert_eq!(out, "ERR_NOT_SUPPORTED");
+    assert!(pending.borrow().is_empty());
+}
+
+#[test]
+fn a_file_script_is_for_a_file_document_and_a_web_script_is_not() {
+    let dir = std::env::temp_dir().join("verve-worker-source-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("w.js"), "postMessage('from file')").unwrap();
+    let page = url::Url::from_file_path(dir.join("index.html")).unwrap();
+    let (mut rt, pending) = realm_at(page.as_str());
+    // A relative address on a `file:` page is a file next to it, read at once.
+    js(
+        &mut rt,
+        "globalThis.w = new Worker('w.js'); w.onmessage = (e) => heard.push(e.data);",
+    );
+    beat(&mut rt, "heard.length == 1");
+    assert_eq!(js(&mut rt, "heard[0]"), "from file");
+    // A web address is a script that never comes, which the worker hears as an `error` event.
+    js(
+        &mut rt,
+        "globalThis.v = new Worker('http://a.test/w.js'); v.onerror = () => heard.push('error');",
+    );
+    beat(&mut rt, "heard.length == 2");
+    assert_eq!(js(&mut rt, "heard[1]"), "error");
+    assert!(pending.borrow().is_empty());
+    // A document that is not a file's gets none of the disk.
+    let (mut rt, _) = realm();
+    let file = url::Url::from_file_path(dir.join("w.js")).unwrap();
+    let out = js(
+        &mut rt,
+        &format!("try {{ new Worker('{file}'); 'no' }} catch (e) {{ e.name }}"),
+    );
+    assert_eq!(out, "SecurityError");
+}
+
+#[test]
+fn a_script_that_cannot_be_read_is_an_error_event_not_a_throw() {
+    let dir = std::env::temp_dir().join("verve-worker-source-missing");
+    std::fs::create_dir_all(&dir).unwrap();
+    let page = url::Url::from_file_path(dir.join("index.html")).unwrap();
+    let (mut rt, _) = realm_at(page.as_str());
+    // Electron 39.8.10: a script of a `file:` page that is not there, and a `data:` address that
+    // does not decode, fire `error` at the `Worker`.
+    js(
+        &mut rt,
+        "globalThis.w = new Worker('missing.js'); w.onerror = () => heard.push('file');
+         globalThis.v = new Worker('blob:null/not-made'); v.onerror = () => heard.push('blob');",
+    );
+    beat(&mut rt, "heard.length == 2");
+    assert_eq!(js(&mut rt, "heard.slice().sort().join()"), "blob,file");
+}

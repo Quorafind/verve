@@ -222,6 +222,7 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
         s.local = storage.load();
         s.storage = Some(storage);
     }
+    load::install_worker_source(runtime, &state);
     runtime.run_microtasks();
     Document::of(runtime).ok_or_else(|| "the document did not install".to_owned())
 }
@@ -394,8 +395,7 @@ impl Document {
                 }
             }
         } else {
-            for root in &changes.nodes {
-                let root = dom.parent(*root).unwrap_or(*root);
+            for root in dom.diff_roots(&changes.nodes) {
                 for id in dom.subtree(root) {
                     let old = before.cascaded(id);
                     let new = view.computed.cascaded(id);

@@ -230,21 +230,33 @@ impl Computed {
 
     fn subtree(&mut self, dom: &Dom, styler: &Styler, root: NodeId, inherited: &Style) -> usize {
         let mut count = 0;
-        let mut stack = vec![(root, inherited.clone())];
+        // A node's style is shared with the children that inherit from it, not copied for each.
+        let mut stack = vec![(root, Arc::new(inherited.clone()))];
         let root_font_size = self
             .style(dom.html)
             .and_then(|style| style.get("font-size"))
             .and_then(|size| length(size, ROOT_FONT_SIZE))
             .unwrap_or(ROOT_FONT_SIZE);
         let mut walk = Walk::new(dom, styler, root_font_size);
+        // What the text nodes under a node all come to, the same inheritable part of it, held
+        // with the parent so its address stays its own.
+        let mut texts: HashMap<*const Style, (Arc<Style>, Arc<Style>)> = HashMap::new();
         while let Some((id, inherited)) = stack.pop() {
-            let Styled {
-                style,
-                pointer,
-                mut parts,
-            } = walk.styled(id, &inherited, Parts::Matching);
+            let (style, pointer, mut parts) = if dom.get(id).is_some_and(|node| node.is_element()) {
+                let Styled {
+                    style,
+                    pointer,
+                    parts,
+                } = walk.styled(id, &inherited, Parts::Matching);
+                (Arc::new(style), pointer, parts)
+            } else {
+                let (_, shared) = texts
+                    .entry(Arc::as_ptr(&inherited))
+                    .or_insert_with(|| (Arc::clone(&inherited), Arc::new(inheritable(&inherited))));
+                (Arc::clone(shared), false, Vec::new())
+            };
             for child in dom.flat_children(id) {
-                stack.push((child, style.clone()));
+                stack.push((child, Arc::clone(&style)));
             }
             // What is not rendered has no boxes.
             let rendered = style.get("display").is_none_or(|display| display != "none");
@@ -253,7 +265,7 @@ impl Computed {
                 let made = found.filter(|_| rendered).map(|at| parts.swap_remove(at).1);
                 self.boxes.set(dom, id, *part, made);
             }
-            self.styles.insert(id, Arc::new(style));
+            self.styles.insert(id, style);
             if pointer {
                 self.pointer.insert(id);
             } else {
@@ -488,8 +500,16 @@ impl<'a> Walk<'a> {
         if cascading.hidden {
             style.insert("display".into(), "none".into());
         }
+        // What a node inherits is resolved already, so only a node that declares a custom
+        // property or a `var()` has anything to work out; the rest would copy every inherited
+        // custom property (a theme has hundreds) to find them unchanged.
+        let varied = matched
+            .iter()
+            .any(|(_, d)| d.name.starts_with("--") || d.value.contains("var("));
         let font = apply(&mut style, matched, inherited, cascading.revert);
-        resolve_variables(&mut style, inherited);
+        if varied || style.keys().any(|key| key.starts_with('\u{0}')) {
+            resolve_variables(&mut style, inherited);
+        }
         normalize_colors(&mut style, &mut self.memo.colors);
         font.open(&mut style);
         let root = if cascading.root {

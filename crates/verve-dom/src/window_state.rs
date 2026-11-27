@@ -161,8 +161,9 @@ impl Document {
         if let Err(error) = bind::events::fire(context, &target, "Event", "visibilitychange", &[]) {
             verve::report(context, &error);
         }
-        // Frames asked for while it was hidden start now.
-        if !hidden && !self.state.borrow().frames.is_empty() {
+        // What asked for frames while it was hidden — a callback, or an animation that went on
+        // moving on the page's clock — gets them again now.
+        if !hidden && self.wants_frame() {
             bind::window::schedule_frame(context);
         }
         runtime.run_microtasks();

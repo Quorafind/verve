@@ -41,15 +41,33 @@ fn computed_target(value: &JsValue) -> Option<(NodeId, Target)> {
     (handle.kind == Kind::Computed).then_some((handle.id as NodeId, handle.target))
 }
 
+/// Whether `id` is in the document. Chromium (39.8.10) answers `""` for every property of an
+/// element that is not, and `0` for its `length`: it has no style to read, however it was made
+/// or what was set on it, and neither have the children of one that has none.
+fn in_document(context: &Context, id: NodeId) -> bool {
+    shared(context).borrow().dom.is_connected(id)
+}
+
 /// The style of `id`, or of the part of it `target` names, after the cascade.
 fn style_of_target(context: &Context, id: NodeId, target: Target) -> Style {
+    if !in_document(context, id) {
+        return Style::new();
+    }
+    // A node the document's cascade holds is read from it, brought up to date, as a layout read
+    // is; working one out down from the root costs every ancestor's cascade on each read.
+    let cached = (target == Target::Element)
+        .then(|| crate::animation::cached_cascade(context, id))
+        .flatten();
     let state = shared(context);
     let mut state = state.borrow_mut();
     let styler = state.styler();
     match target {
         Target::Element => {
             // What an animation drives is the value of the moment, over the cascade's.
-            let mut style = style_of(&state.dom, &styler, id);
+            let mut style = match cached {
+                Some(cascaded) => (*cascaded).clone(),
+                None => style_of(&state.dom, &styler, id),
+            };
             if let Some(animated) = state.animations.animated(id, state.now) {
                 style.extend(animated);
             }
@@ -65,7 +83,7 @@ fn style_of_target(context: &Context, id: NodeId, target: Target) -> Style {
 /// A node's — or one of its parts' — computed value of `property`: the cascade over every
 /// sheet, `var()` resolved, and the property's initial value when nothing set it.
 pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &str) -> String {
-    if target == Target::Nothing {
+    if target == Target::Nothing || !in_document(context, id) {
         return String::new();
     }
     let style = style_of_target(context, id, target);

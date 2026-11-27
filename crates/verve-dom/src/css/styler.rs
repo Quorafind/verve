@@ -10,6 +10,7 @@ use super::layer::LayerOrder;
 use super::media::Environment;
 use super::pseudo::PseudoElement;
 use super::scope::{Reach, ScopeIndex};
+use super::selector::Pseudo;
 use super::sheet::{Rule, Sheet};
 use crate::dom::{Dom, NodeId};
 
@@ -53,8 +54,9 @@ pub struct Styler {
     /// which are worked out beside each element. A page that says nothing about them pays
     /// nothing for them.
     pub(super) parts: Vec<PseudoElement>,
-    /// Whether any rule sets a `transition…` or an `animation…`, or any sheet has `@keyframes`.
-    animates: bool,
+    /// Whether any rule has a `:focus-within` selector: moving the focus then changes the
+    /// style of the ancestors of the elements it leaves and reaches.
+    focus_within: bool,
     /// Every `@keyframes` the sheets declare, by name; a later one of the same name wins.
     keyframes: HashMap<String, Arc<Keyframes>>,
 }
@@ -75,7 +77,6 @@ impl Styler {
         );
         out.layers = order.count();
         for (_, sheet, _) in sheets {
-            out.animates |= !sheet.keyframes.is_empty();
             out.keyframes
                 .extend(sheet.keyframes.iter().map(|(n, k)| (n.clone(), k.clone())));
         }
@@ -86,10 +87,7 @@ impl Styler {
                 .filter(|r| r.media.iter().all(|m| m.matches(env)))
             {
                 out.revert_layer |= rule.declarations.iter().any(says_revert_layer);
-                out.animates |= rule
-                    .declarations
-                    .iter()
-                    .any(|d| d.name.starts_with("transition") || d.name.starts_with("animation"));
+                out.focus_within |= rule.selectors.says(&|p| matches!(p, Pseudo::FocusWithin));
                 out.add_rule(*origin, *tree, rule, order.place(ordinal, rule.layer));
             }
         }
@@ -124,9 +122,9 @@ impl Styler {
         });
     }
 
-    /// Whether the sheets ask for transitions or animations at all.
-    pub(crate) fn animates(&self) -> bool {
-        self.animates
+    /// Whether any rule has a `:focus-within` selector.
+    pub(crate) fn focus_within(&self) -> bool {
+        self.focus_within
     }
 
     /// The `@keyframes` a name stands for.

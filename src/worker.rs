@@ -10,7 +10,9 @@
 //! out on its page's.
 //!
 //! The script comes from a `blob:` address — `URL.createObjectURL(new Blob([code]))`, how
-//! bundles ship their workers — or a `data:` one.
+//! bundles ship their workers — a `data:` one, a `file:` one on a `file:` page, or, when the
+//! host set [`crate::Runtime::set_worker_host`], an address of the page's own origin that the
+//! host fetches (`app://`, `https://`).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -122,10 +124,15 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
 fn add_listener(target: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let kind = arg(args, 0).to_string(context)?.to_std_string_escaped();
     let listener = arg(args, 1);
-    if kind != "message" || !listener.is_callable() {
+    let key = match kind.as_str() {
+        "message" => js_string!("__listeners"),
+        "error" => js_string!("__error_listeners"),
+        _ => return Ok(JsValue::undefined()),
+    };
+    if !listener.is_callable() {
         return Ok(JsValue::undefined());
     }
-    if let Some(list) = target.get(js_string!("__listeners"), context)?.as_object() {
+    if let Some(list) = target.get(key, context)?.as_object() {
         JsArray::from_object(list)?.push(listener, context)?;
     }
     Ok(JsValue::undefined())
@@ -136,8 +143,14 @@ fn remove_listener(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let kind = arg(args, 0).to_string(context)?.to_std_string_escaped();
     let listener = arg(args, 1);
-    let Some(list) = target.get(js_string!("__listeners"), context)?.as_object() else {
+    let key = match kind.as_str() {
+        "message" => js_string!("__listeners"),
+        "error" => js_string!("__error_listeners"),
+        _ => return Ok(JsValue::undefined()),
+    };
+    let Some(list) = target.get(key.clone(), context)?.as_object() else {
         return Ok(JsValue::undefined());
     };
     let kept: Vec<JsValue> = entries(&list.into(), context)?
@@ -145,7 +158,7 @@ fn remove_listener(
         .filter(|l| *l != listener)
         .collect();
     let fresh = JsArray::from_iter(kept, context);
-    target.set(js_string!("__listeners"), fresh, false, context)?;
+    target.set(key, fresh, false, context)?;
     Ok(JsValue::undefined())
 }
 
@@ -178,6 +191,38 @@ fn dispatch_message(target: &JsObject, data: JsValue, context: &mut Context) {
     }
 }
 
+/// A plain `Event` of type `error` on the `Worker` `target`, heard by its `onerror` and its
+/// `error` listeners (what Chromium fires when the script did not load; Electron 39.8.10).
+fn dispatch_error(target: &JsObject, context: &mut Context) {
+    let Ok(event) = crate::dom_events::new_event(context, "error") else {
+        return;
+    };
+    // The `Worker` is the event's target and current target, and the host made it (trusted).
+    crate::dom_events::address_event(&event, &target.clone().into());
+    let mut handlers = Vec::new();
+    if let Ok(handler) = target.get(js_string!("onerror"), context)
+        && handler.is_callable()
+    {
+        handlers.push(handler);
+    }
+    if let Ok(list) = target.get(js_string!("__error_listeners"), context)
+        && let Ok(list) = entries(&list, context)
+    {
+        handlers.extend(list);
+    }
+    for handler in handlers {
+        if let Err(error) = crate::call(
+            context,
+            &handler,
+            &target.clone().into(),
+            &[event.clone().into()],
+        ) {
+            crate::report(context, &error);
+        }
+    }
+    crate::dom_events::finish_event(&event);
+}
+
 // ─── The worker's thread ────────────────────────────────────────────────────────────────────
 
 /// What a page says to its worker.
@@ -190,6 +235,8 @@ enum ToWorker {
 pub(crate) enum FromWorker {
     Message(Cloned),
     Console(Level, String),
+    /// The script never came (a failed fetch): the page's `Worker` hears an `error` event.
+    Failed(String),
     Closed,
 }
 
@@ -200,6 +247,8 @@ pub(crate) struct Progress {
     pending: AtomicUsize,
     /// When the worker's next timer is due, in milliseconds since the Unix epoch; 0 for none.
     next_timer: AtomicU64,
+    /// The page terminated the worker: a script still on its way is dropped when it arrives.
+    cancelled: std::sync::atomic::AtomicBool,
 }
 
 impl Progress {
@@ -208,6 +257,7 @@ impl Progress {
         Self {
             pending: AtomicUsize::new(1),
             next_timer: AtomicU64::new(0),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -419,41 +469,262 @@ fn flush(runtime: &mut Runtime, out: &Outbox, progress: &Progress) -> bool {
 // ─── The page's side ────────────────────────────────────────────────────────────────────────
 
 /// The script a worker was made from: what a `blob:` address stands for, or a `data:` one.
+/// A `file:` script goes through [`local_script`].
 fn script_of(url: &str, context: &Context) -> Option<String> {
     if let Some(bytes) = shared(context).blobs.borrow().get(url) {
         return Some(String::from_utf8_lossy(bytes).into_owned());
-    }
-    if let Ok(url) = url::Url::parse(url)
-        && url.scheme() == "file"
-        && let Ok(path) = crate::esm_resolve::file_path(&url)
-    {
-        return crate::fs::sys::read_to_string(&crate::vfs::View::of(context), &path).ok();
     }
     let parsed = url::Url::parse(url).ok()?;
     let (_, bytes) = crate::encoding::data_url(&parsed).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// The script of an address that is in hand: a `file:` one is read after the read permission is
+/// checked (a denied read throws `ERR_ACCESS_DENIED`, as the permission model does everywhere),
+/// `blob:` and `data:` ones are decoded. A script that cannot be had is not a throw: the
+/// `Worker` hears an `error` event, as Chromium's does (Electron 39.8.10).
+fn local_script(parsed: &url::Url, key: &str, context: &mut Context) -> JsResult<Script> {
+    let text = if parsed.scheme() == "file" {
+        let Ok(path) = crate::esm_resolve::file_path(parsed) else {
+            return Ok(Script::Refused(format!(
+                "'{parsed}' is no path of this machine"
+            )));
+        };
+        crate::permission::read(context, &path)?;
+        crate::fs::sys::read_to_string(&crate::vfs::View::of(context), &path).ok()
+    } else {
+        script_of(key, context)
+    };
+    Ok(text.map_or_else(
+        || Script::Refused(format!("the script at '{parsed}' cannot be read")),
+        Script::Text,
+    ))
+}
+
+/// The page's `Worker` hears that its script never came, and that the worker is over; one the
+/// page terminated meanwhile hears nothing.
+fn tell_failure(out: &Outbox, progress: &Progress, reason: &str) {
+    progress.pending.fetch_sub(1, Ordering::SeqCst);
+    if progress.cancelled.load(Ordering::SeqCst) {
+        return;
+    }
+    let _ = out.send(FromWorker::Failed(reason.to_owned()));
+    let _ = out.send(FromWorker::Closed);
+}
+
+/// A worker whose thread is not running yet: the thread starts when its script is in hand, and
+/// not at all if the page terminated the worker first.
+struct Start {
+    launch: Launch,
+    inbox: Receiver<ToWorker>,
+    out: Sender<FromWorker>,
+    progress: Arc<Progress>,
+}
+
+impl Start {
+    /// Starts the thread with `script`; a worker the page already terminated never runs. A
+    /// thread that cannot be had is a script that did not come: the `Worker` hears an `error`.
+    fn run(self, script: String) {
+        let Self {
+            mut launch,
+            inbox,
+            out,
+            progress,
+        } = self;
+        if progress.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+        launch.script = script;
+        let thread_name = if launch.name.is_empty() {
+            "worker".to_owned()
+        } else {
+            format!("worker {}", launch.name)
+        };
+        let failed = Outbox {
+            out: out.clone(),
+            wake: launch.wake.clone(),
+        };
+        let counted = Arc::clone(&progress);
+        let spawned = std::thread::Builder::new()
+            .name(thread_name)
+            .stack_size(WORKER_STACK)
+            .spawn(move || {
+                crate::set_thread_stack(WORKER_STACK);
+                worker_thread(launch, inbox, out, progress)
+            });
+        if let Err(error) = spawned {
+            tell_failure(
+                &failed,
+                &counted,
+                &format!("no thread to run it on ({error})"),
+            );
+        }
+    }
+
+    /// The script did not come: the page's `Worker` gets an `error` event and nothing runs.
+    fn fail(self, reason: &str) {
+        let out = Outbox {
+            out: self.out,
+            wake: self.launch.wake,
+        };
+        tell_failure(&out, &self.progress, reason);
+    }
+}
+
+/// Where a worker's script comes from.
+enum Script {
+    /// In hand: a `blob:` or `data:` address, or a file read now.
+    Text(String),
+    /// At the host's own address (`app://`, `https://`): fetched through its hook, later.
+    Hosted(url::Url, crate::WorkerSource),
+    /// Never fetched: the worker's `error` event says why, the way Chromium's does for a script
+    /// that cannot be had (a `file:` page asking for a web address).
+    Refused(String),
+}
+
+/// A `SecurityError` as Chromium words it for a script of another origin than the page's.
+fn cross_origin(script: &str, origin: &str, context: &mut Context) -> JsError {
+    crate::dom_events::dom_exception_error(
+        context,
+        &format!(
+            "Failed to construct 'Worker': Script at '{script}' cannot be accessed from origin '{origin}'."
+        ),
+        "SecurityError",
+    )
+}
+
+/// What `url` asks for, as the page at `document` has it. Chromium throws at once for what the
+/// page may never load (`SecurityError`), and the host decides what an origin is and which are
+/// the same: its own schemes are standard or opaque. A page with no address, or no host hook
+/// (`verve run`), takes only what is in hand: `blob:`, `data:` and `file:` addresses.
+fn resolve_script(
+    url: &str,
+    module: bool,
+    context: &mut Context,
+) -> JsResult<(Script, Option<url::Url>)> {
+    let host = shared(context).worker_host.borrow().clone();
+    let document = host.as_ref().and_then(|host| (host.document)());
+    let parsed = match &document {
+        Some(base) => base.join(url).map_err(|_| {
+            crate::dom_events::dom_exception_error(
+                context,
+                &format!("Failed to construct 'Worker': '{url}' is not a valid URL."),
+                "SyntaxError",
+            )
+        })?,
+        None => match url::Url::parse(url) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return match script_of(url, context) {
+                    Some(text) => Ok((Script::Text(text), None)),
+                    None => Err(not_a_script(url)),
+                };
+            }
+        },
+    };
+    let scheme = parsed.scheme().to_owned();
+    // A `blob:` address is found by the text it was made with.
+    let key = if url::Url::parse(url).is_ok() {
+        url
+    } else {
+        parsed.as_str()
+    };
+    if matches!(scheme.as_str(), "data" | "blob") {
+        return Ok((local_script(&parsed, key, context)?, Some(parsed)));
+    }
+    let (Some(host), Some(document)) = (host, document) else {
+        // No host to fetch from: only what is in hand, and a file only past the permission.
+        if scheme == "file" {
+            return Ok((local_script(&parsed, key, context)?, Some(parsed)));
+        }
+        return Err(not_a_script(url));
+    };
+    let page_origin = (host.origin)(&document);
+    if scheme == "file" {
+        if document.scheme() != "file" {
+            return Err(cross_origin(parsed.as_str(), &page_origin, context));
+        }
+        return Ok((local_script(&parsed, key, context)?, Some(parsed)));
+    }
+    if module {
+        return Err(crate::native::coded_error(
+            context,
+            &format!(
+                "Failed to construct 'Worker': a module worker at '{parsed}' is not supported yet"
+            ),
+            "ERR_NOT_SUPPORTED",
+        ));
+    }
+    if document.scheme() == "file" {
+        let reason = format!("a page of a file cannot load the script at '{parsed}'");
+        return Ok((Script::Refused(reason), Some(parsed)));
+    }
+    if page_origin == "null" || (host.origin)(&parsed) != page_origin {
+        return Err(cross_origin(parsed.as_str(), &page_origin, context));
+    }
+    Ok((Script::Hosted(parsed.clone(), host.source), Some(parsed)))
+}
+
+fn not_a_script(url: &str) -> JsError {
+    type_error(format!(
+        "Worker: '{url}' is not a script here — a blob: or data: address is"
+    ))
+}
+
+/// What the page grants the workers it starts, as its embedder set it.
+fn grant_of(context: &Context) -> Grant {
+    let state = shared(context);
+    let network = state.network.borrow();
+    // The network is what the embedder granted workers; the disk and workers are the page's
+    // own, so a worker is no way around them.
+    Grant {
+        permissions: crate::Permissions {
+            fs_read: network.permissions.fs_read.clone(),
+            fs_write: network.permissions.fs_write.clone(),
+            worker: network.permissions.worker,
+            ..network.worker_permissions.clone()
+        },
+        code_cache_protection: state.code_cache_protection.borrow().clone(),
+        trusted: network.trusted.clone(),
+        proxy: network.proxy.as_ref().map(|(env, _)| env.clone()),
+    }
+}
+
+/// The `Worker` object the page holds: listener lists, `onmessage`, `onerror` and its id.
+fn worker_object(this: &JsValue, id: u32, context: &mut Context) -> JsResult<JsObject> {
+    let object = JsObject::with_object_proto(context.intrinsics());
+    if let Some(constructor) = this.as_object() {
+        let prototype = constructor.get(js_string!("prototype"), context)?;
+        object.set_prototype(prototype.as_object());
+    }
+    let hidden = |value: JsValue, writable: bool| {
+        PropertyDescriptor::builder()
+            .value(value)
+            .writable(writable)
+            .enumerable(false)
+            .configurable(writable)
+    };
+    for key in [js_string!("__listeners"), js_string!("__error_listeners")] {
+        let list = JsArray::new(context)?;
+        object.define_property_or_throw(key, hidden(list.into(), true), context)?;
+    }
+    object.set(js_string!("onmessage"), JsValue::null(), false, context)?;
+    object.set(js_string!("onerror"), JsValue::null(), false, context)?;
+    object.define_property_or_throw(js_string!("__worker"), hidden(id.into(), false), context)?;
+    Ok(object)
+}
+
+/// `new Worker(url, { type, name })`.
 fn construct_worker(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     crate::permission::worker(context)?;
     let url = arg(args, 0).to_string(context)?.to_std_string_escaped();
-    if let Ok(parsed) = url::Url::parse(&url)
-        && parsed.scheme() == "file"
-        && let Ok(path) = crate::esm_resolve::file_path(&parsed)
-    {
-        crate::permission::read(context, &path)?;
-    }
-    let script = script_of(&url, context).ok_or_else(|| {
-        type_error(format!(
-            "Worker: '{url}' is not a script here — a blob: or data: address is"
-        ))
-    })?;
     let options = arg(args, 1);
     let kind = crate::native::get(&options, "type", context)?;
     let module = !kind.is_undefined() && crate::native::text_of(&kind, context)? == "module";
     if !kind.is_undefined() && !module && crate::native::text_of(&kind, context)? != "classic" {
         return Err(type_error("Worker type must be classic or module"));
     }
+    let (script, absolute) = resolve_script(&url, module, context)?;
     let name = match options.as_object() {
         Some(o) => o.get(js_string!("name"), context)?,
         None => JsValue::undefined(),
@@ -466,75 +737,43 @@ fn construct_worker(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
     let (to, inbox) = mpsc::channel();
     let (out, from) = mpsc::channel();
     let progress = Arc::new(Progress::starting());
-    let thread_progress = Arc::clone(&progress);
-    let grant = {
-        let state = shared(context);
-        let network = state.network.borrow();
-        // The network is what the embedder granted workers; the disk and workers are the
-        // page's own, so a worker is no way around them.
-        Grant {
-            permissions: crate::Permissions {
-                fs_read: network.permissions.fs_read.clone(),
-                fs_write: network.permissions.fs_write.clone(),
-                worker: network.permissions.worker,
-                ..network.worker_permissions.clone()
-            },
-            code_cache_protection: state.code_cache_protection.borrow().clone(),
-            trusted: network.trusted.clone(),
-            proxy: network.proxy.as_ref().map(|(env, _)| env.clone()),
-        }
+    // What names the script in a stack trace, and what a module worker's imports start from: the
+    // address the page resolved, and a `file:` module's path.
+    let named = match &absolute {
+        Some(found) if module && found.scheme() == "file" => crate::esm_resolve::file_path(found)
+            .map_or_else(|_| url.clone(), |p| p.to_string_lossy().into_owned()),
+        Some(found) => found.to_string(),
+        None => url.clone(),
     };
-    let wake = shared(context).wake.clone();
-    let thread_name = if name.is_empty() {
-        "worker".to_owned()
-    } else {
-        format!("worker {name}")
+    let launch = Launch {
+        name,
+        script: String::new(),
+        url: named,
+        module,
+        grant: grant_of(context),
+        wake: shared(context).wake.clone(),
     };
-    std::thread::Builder::new()
-        .name(thread_name)
-        .stack_size(WORKER_STACK)
-        .spawn(move || {
-            crate::set_thread_stack(WORKER_STACK);
-            let launch = Launch {
-                name,
-                script,
-                url,
-                module,
-                grant,
-                wake,
-            };
-            worker_thread(launch, inbox, out, thread_progress)
-        })
-        .map_err(|error| type_error(format!("Worker: no thread to run it on ({error})")))?;
-    let object = JsObject::with_object_proto(context.intrinsics());
-    if let Some(constructor) = this.as_object() {
-        let prototype = constructor.get(js_string!("prototype"), context)?;
-        object.set_prototype(prototype.as_object());
+    let start = Start {
+        launch,
+        inbox,
+        out,
+        progress: Arc::clone(&progress),
+    };
+    match script {
+        Script::Text(text) => start.run(text),
+        Script::Hosted(address, source) => source(
+            &address,
+            Box::new(move |fetched| match fetched {
+                Ok(text) => start.run(text),
+                Err(reason) => start.fail(&reason),
+            }),
+        ),
+        Script::Refused(reason) => start.fail(&reason),
     }
-    let listeners = JsArray::new(context)?;
-    object.define_property_or_throw(
-        js_string!("__listeners"),
-        PropertyDescriptor::builder()
-            .value(listeners)
-            .writable(true)
-            .enumerable(false)
-            .configurable(true),
-        context,
-    )?;
-    object.set(js_string!("onmessage"), JsValue::null(), false, context)?;
-    object.set(js_string!("onerror"), JsValue::null(), false, context)?;
     let state = shared(context);
     let id = state.next_timer.get();
     state.next_timer.set(id + 1);
-    object.define_property_or_throw(
-        js_string!("__worker"),
-        PropertyDescriptor::builder()
-            .value(id)
-            .writable(false)
-            .enumerable(false)
-            .configurable(false),
-        context,
-    )?;
+    let object = worker_object(this, id, context)?;
     state.workers.borrow_mut().push(WorkerSlot {
         id,
         object: object.clone(),
@@ -577,6 +816,7 @@ const WORKER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             let state = shared(cx);
             let mut workers = state.workers.borrow_mut();
             if let Some(slot) = workers.iter().find(|w| w.id == id) {
+                slot.progress.cancelled.store(true, Ordering::SeqCst);
                 let _ = slot.to.send(ToWorker::Terminate);
             }
             workers.retain(|w| w.id != id);
@@ -648,6 +888,14 @@ pub(crate) fn run_workers(page: &mut Context, deadline: Option<std::time::Instan
                     Err(error) => crate::report(page, &error),
                 },
                 FromWorker::Console(level, text) => crate::console_line(page, level, text),
+                FromWorker::Failed(reason) => {
+                    crate::console_line(
+                        page,
+                        Level::Error,
+                        format!("Failed to load worker script: {reason}"),
+                    );
+                    dispatch_error(&object, page);
+                }
                 FromWorker::Closed => {
                     shared(page).workers.borrow_mut().retain(|w| w.id != id);
                 }

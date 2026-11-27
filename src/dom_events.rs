@@ -32,7 +32,10 @@ use boa_gc::{Gc, GcRefCell};
 
 mod abort;
 mod hooks;
+mod host_event;
 mod worlds;
+
+pub(crate) use host_event::{address_event, finish_event};
 
 use abort::{SIGNAL_ACCESSORS, SIGNAL_METHODS, SIGNAL_STATICS};
 pub(crate) use abort::{abort, iterate, new_signal};

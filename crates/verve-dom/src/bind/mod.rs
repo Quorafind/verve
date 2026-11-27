@@ -10,6 +10,7 @@
 //! `style`, a `<style>`'s sheet — carries a [`Handle`]: what kind of thing, and its number.
 
 pub mod animation;
+pub mod attr;
 pub mod caret;
 pub mod clipboard;
 pub mod computed;
@@ -104,6 +105,8 @@ pub enum Kind {
     BitmapRenderer,
     /// An instance whose state is all in its own properties.
     Plain,
+    /// An `Attr`: `id` is its element (`NONE` once it was taken off), `serial` its attribute.
+    Attr,
 }
 
 #[derive(Debug, Trace, Finalize, JsData)]
@@ -115,6 +118,9 @@ pub struct Handle {
     /// For a computed style: the part of the element, if any, that it is about.
     #[unsafe_ignore_trace]
     pub target: computed::Target,
+    /// For an `Attr`: the number of the attribute it was taken of.
+    #[unsafe_ignore_trace]
+    pub serial: u32,
 }
 
 pub fn handle(value: &JsValue) -> Option<(Kind, u32)> {
@@ -310,6 +316,7 @@ pub fn handle_instance(
             kind,
             id,
             target: computed::Target::default(),
+            serial: 0,
         },
     ))
 }
@@ -336,6 +343,7 @@ pub fn native_instance(context: &Context, class: &str, kind: Kind, id: u32) -> J
             kind,
             id,
             target: computed::Target::default(),
+            serial: 0,
         },
     )
 }

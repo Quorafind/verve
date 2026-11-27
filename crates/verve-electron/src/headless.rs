@@ -117,6 +117,13 @@ impl Outcome {
                         scale,
                     })
                 }
+                // A page is drawn while its window is shown and not minimized.
+                WindowEvent::Shown
+                | WindowEvent::Hidden
+                | WindowEvent::Minimized
+                | WindowEvent::Restored => Some(ToRendererInput::Visibility(
+                    shown.visible && !shown.minimized,
+                )),
                 WindowEvent::Focus => Some(ToRendererInput::Focus(true)),
                 WindowEvent::Blur => Some(ToRendererInput::Focus(false)),
                 _ => None,
