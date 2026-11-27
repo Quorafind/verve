@@ -349,3 +349,23 @@ fn a_cell_keeps_its_width_in_a_table_of_auto_width() {
         assert_eq!(page.offset("b").1[2..], [40., 20.]);
     });
 }
+
+#[test]
+fn the_end_padding_is_in_the_extent_only_past_the_padding_box_and_not_after_an_offset() {
+    on_page(|| {
+        let page = page(
+            r#"<div id="a" style="height:100px;padding-bottom:8px"><div style="position:relative;height:103px"></div></div>
+               <div id="b" style="width:100px;padding:0 4px"><div style="position:relative;left:10px;width:100px;height:10px"></div></div>
+               <div id="d" style="width:100px;padding:0 4px"><div style="position:relative;left:2px;width:100px;height:10px"></div></div>
+               <div id="e" style="width:100px;padding:0 4px"><div style="width:120px;height:10px"></div></div>"#,
+            "",
+        );
+        // Electron: 103 down is in the padding box of 108, so there is nothing to scroll; 4 + 100
+        // + 10 is past the box, and the end padding does not follow an offset (114, not 118), nor a
+        // box that does not scroll (4 + 120 = 124).
+        page.expect_extent("a", [800., 108.]);
+        page.expect_extent("b", [114., 10.]);
+        page.expect_extent("d", [108., 10.]);
+        page.expect_extent("e", [124., 10.]);
+    });
+}
