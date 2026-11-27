@@ -13,7 +13,7 @@ use std::rc::Rc;
 use gpui::{
     Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window, point, px, size,
 };
-use verve_dom::{Draft, NodeId, Snapshot};
+use verve_dom::{Draft, NodeId, Rect, Snapshot};
 use verve_electron::msg::{CompositionEvent, ToRendererInput};
 
 use crate::cursor;
@@ -203,14 +203,66 @@ impl EntityInputHandler for ImeBridge {
 
     fn character_index_for_point(
         &mut self,
-        _: Point<Pixels>,
+        point: Point<Pixels>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        // Where a point falls in the text is the renderer's to say (`Document::text_position_at`);
-        // a question the platform asks synchronously cannot wait for it. P32's 「状态」.
-        None
+        // The platform asks on the shell's thread and waits, and the renderer may be busy for as
+        // long as a script runs, so the answer is worked out here from what the renderer last
+        // published: the glyphs of the field with the keyboard, placed in the window.
+        index_at(&self.state.borrow(), point)
     }
+}
+
+/// The UTF-16 offset in the focused `<input>` of the character boundary nearest `point` (the
+/// window's), from the glyphs the field was drawn with: `0` for a field with no text, whatever
+/// its placeholder shows. `None` when no field has the keyboard, or it is a password's or a
+/// `<textarea>` (its lines would need the point's y as well).
+fn index_at(state: &DomState, point: Point<Pixels>) -> Option<usize> {
+    let snapshot = state.snapshot.as_ref()?;
+    let node = editable_focus(snapshot)?;
+    let found = snapshot.dom.get(node)?;
+    let draft = found.draft.as_ref()?;
+    let kind = found.attr("type").unwrap_or_default();
+    if found.tag() != Some("input") || kind.eq_ignore_ascii_case("password") {
+        return None;
+    }
+    if draft.text().is_empty() {
+        return Some(0);
+    }
+    let (x, _) = crate::input::local(point, state.input.origin);
+    let list = state.list.as_ref()?;
+    let placed = list.placed(&|moved| state.predicted.get(&moved).copied());
+    let (at, glyphs) = placed.iter().find_map(|placed| match placed.item {
+        verve_layout::PaintItem::Glyphs {
+            node: n,
+            origin,
+            glyphs,
+            ..
+        } if *n == node => Some((
+            placed.in_window(Rect::new(origin[0], origin[1], 0., 0.)).x,
+            glyphs,
+        )),
+        _ => None,
+    })?;
+    let byte = boundary_near(glyphs, draft.text().len(), x - at);
+    Some(draft.offset_to_utf16(byte))
+}
+
+/// The byte of the text whose boundary is nearest `across` from the start of the glyphs: each
+/// glyph starts a character, and the end of the text is as far past the last glyph as the one
+/// before it was from that.
+fn boundary_near(glyphs: &[verve_layout::PlacedGlyph], end: usize, across: f32) -> usize {
+    let Some(last) = glyphs.last() else {
+        return 0;
+    };
+    let before = glyphs.len().checked_sub(2).map_or(0., |at| glyphs[at].x);
+    let stops = glyphs.iter().map(|glyph| (glyph.x, glyph.byte as usize));
+    let ends = std::iter::once((last.x + (last.x - before).max(0.), end));
+    let nearest = stops
+        .chain(ends)
+        .min_by(|a, b| (a.0 - across).abs().total_cmp(&(b.0 - across).abs()));
+    nearest.map_or(0, |(_, byte)| byte)
 }
 
 /// Whether the field with the keyboard takes an input method: Chromium turns it off for a
@@ -222,4 +274,33 @@ pub(crate) fn accepts_ime(snapshot: &Snapshot) -> bool {
     let kind = snapshot.dom.get_attr(id, "type").unwrap_or_default();
     !(snapshot.dom.get(id).and_then(|n| n.tag()) == Some("input")
         && kind.eq_ignore_ascii_case("password"))
+}
+
+#[cfg(test)]
+mod tests {
+    use verve_layout::{FontKey, PlacedGlyph};
+
+    use super::boundary_near;
+
+    fn glyph(x: f32, byte: u32) -> PlacedGlyph {
+        PlacedGlyph {
+            id: 0,
+            x,
+            byte,
+            is_emoji: false,
+            font: FontKey(0),
+        }
+    }
+
+    #[test]
+    fn a_point_goes_to_the_nearest_boundary_and_past_the_last_glyph_to_the_end() {
+        let glyphs = [glyph(0., 0), glyph(6., 1), glyph(12., 2)];
+        assert_eq!(boundary_near(&glyphs, 3, -4.), 0);
+        assert_eq!(boundary_near(&glyphs, 3, 2.), 0);
+        assert_eq!(boundary_near(&glyphs, 3, 4.), 1);
+        assert_eq!(boundary_near(&glyphs, 3, 13.), 2);
+        assert_eq!(boundary_near(&glyphs, 3, 16.), 3);
+        assert_eq!(boundary_near(&glyphs, 3, 99.), 3);
+        assert_eq!(boundary_near(&[], 0, 5.), 0);
+    }
 }
