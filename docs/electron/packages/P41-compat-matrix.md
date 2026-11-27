@@ -1,6 +1,6 @@
 # P41 兼容矩阵与真实应用
 
-**依赖**：M1–M3 各包（持续进行，每个里程碑后更新）  **规模**：持续  **修改**：新建 `docs/electron/compat.md`、`tests/electron/compat/`（需新增）、`crates/verve-electron/examples/api_coverage.rs`（需新增）、`crates/verve-electron/src/api/registry.rs`（需新增，见契约 3）
+**依赖**：M1–M3 各包（持续进行，每个里程碑后更新）  **规模**：持续  **修改**：新建 `docs/electron/compat.md`、`tests/electron/compat/`（需新增）、`crates/verve-electron/examples/api_coverage.rs`（需新增）、`crates/verve-electron/src/api/registry.rs`（需新增，见契约 3）；Obsidian 带出的兼容缺口的修复，落在各自所属的 crate（`crates/verve-dom`、`crates/verve-electron`、内核 `src/`、`crates/verve-gpui`），一个缺口一个提交，先改契约的先落 `docs(electron)` 提交
 
 ## 目标
 
@@ -130,7 +130,7 @@
 
 ## 不做
 
-修复兼容问题本身（交给对应包）；为验收应用打补丁绕过问题（禁止——应用必须原样运行）；闭源应用进 CI。
+修复兼容问题本身（原则上交给对应包；Obsidian 的首批缺口例外：本包直接在所属 crate 里修，范围见「修改」）；为验收应用打补丁绕过问题（禁止——应用必须原样运行）；闭源应用进 CI。
 
 ## 状态
 
