@@ -21,7 +21,8 @@ four</textarea><span id="w" style="font:13.3333px Arial;white-space:pre">abc</sp
 <select id="ls" size="3" style="display:block"><option>A<option>B<option>C<option>D</select>
 <select id="lp" multiple size="4" style="display:block;height:200px;padding:6px;border:2px solid #000;line-height:20px"><option>A<option>B<option>C<option>D<option>E<option>F<option>G<option>H</select>
 <textarea id="tn" wrap="off" rows="2" cols="8" style="display:block"></textarea>
-<input id="pc" type="color" style="display:block"><input id="pd" type="date" style="display:block">"#;
+<input id="pc" type="color" style="display:block"><input id="pd" type="date" style="display:block">
+<label id="lab"><input id="lc" type="checkbox"> Remember</label> <a id="ln" href="other.html">more</a>"#;
 
 const LISTEN: &str = r#"globalThis.heard = [];
 for (const kind of ['click', 'input', 'change', 'cancel']) {
@@ -194,6 +195,34 @@ impl Page {
             self.eval(js)
         );
     }
+}
+
+#[test]
+fn the_shell_names_the_element_of_the_words_it_is_over_and_the_page_acts_on_it() {
+    let page = launch();
+    // The words of a label or a link make no box, so the shell sends their element
+    // (`input::hit`): a click on the label's words toggles its checkbox, a click on the link is
+    // the link's, and the link is hovered.
+    let (label, link) = (page.node_of("lab"), page.node_of("ln"));
+    let [x, y, ..] = page.rect("lab");
+    page.press_on((x + 60., y + 6.), 1, false, Some(label));
+    page.until("document.getElementById('lc').checked", "true");
+    let [x, y, ..] = page.rect("ln");
+    let pointer = Pointer {
+        x: x + 4.,
+        y: y + 4.,
+        ..Pointer::default()
+    };
+    page.send(ToRendererInput::Pointer {
+        kind: PointerKind::Move,
+        pointer,
+        target: Some(link),
+    });
+    page.until("document.getElementById('ln').matches(':hover')", "true");
+    // The click is the link's to follow: it is heard, and kept from leaving the page.
+    page.eval("document.getElementById('ln').addEventListener('click', (e) => e.preventDefault()); heard.length = 0");
+    page.press_on((x + 4., y + 4.), 1, false, Some(link));
+    page.says("heard.join()", "click#ln");
 }
 
 #[test]
