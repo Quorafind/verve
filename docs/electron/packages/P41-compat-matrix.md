@@ -136,8 +136,9 @@
 
 首个真实应用 Obsidian 1.9.14（路径 C）已开始，详见 `docs/electron/compat.md`（缺口表）。
 
-- 已到里程碑 A：主进程无错启动，主窗口（标题 `Obsidian`）打开。「Loading cache...」不是卡死：是级联对 914 个继承的自定义属性逐节点复制、每次布局读取要数秒；已用两个 `perf(dom)` 提交降下。随后卡在 `offsetParent`（对 `body` 也答 `body`，页面里的循环不会结束），已用 `fix(dom)` 权宜修复，P36 合并后换成布局提供者的答案。
+- 已到里程碑 A：主进程无错启动，主窗口（标题 `Obsidian`）打开。「Loading cache...」不是卡死：是级联对 914 个继承的自定义属性逐节点复制、每次布局读取要数秒；已用两个 `perf(dom)` 提交降下。随后卡在 `offsetParent`（对 `body` 也答 `body`，页面里的循环不会结束），本分支一度用 `fix(dom)` 权宜修复；P36 已合并，分支改基到 P36 之后，权宜修复已丢弃，用的是 P36 的 `offsetParent`。
 - 已修：`process._linkedBinding('electron_common_v8_util' / 'electron_common_features')`（P10 契约加一行）；`webRequest` 过滤模式接受注册为 `standard` 的自定义协议。
-- 未做：覆盖率表、`prepare.mjs`、场景测试等本包主体；更新器的 RSA 验签（内核 `crypto`，不阻塞）；渲染器启动。
+- 未做：覆盖率表、`prepare.mjs`、场景测试等本包主体；更新器的 RSA 验签（内核 `crypto`，不阻塞）。
 
-- 里程碑 B、C 已到（工作区出现；输入的文字写到磁盘上的 `Welcome.md`）。里程碑 D（阅读视图）未到：阅读视图由 `animationstart`（`node-inserted` 动画）启动首次渲染，而宿主里任何 CSS 动画都不派发 `animationstart`/`animationend`，见 compat.md 缺口 13。
+- 里程碑 B、C、D 已到（工作区出现；输入的文字写到磁盘上的 `Welcome.md`；阅读视图渲染标题、列表项与强调）。D 的卡点是页面里的 `requestAnimationFrame` 与 CSS 动画事件从不运行（渲染器用 `FrameClock::Host`，而外壳从不发 `Frame`），已改成页面自己的定时器节拍；宿主驱动的时钟留给 P33。仍缺：普通列表项的圆点（compat.md 缺口 14）。
+- 测试：本包新增的测试由协调者集中运行，作者只跑了 `cargo check`；Obsidian 在调试构建上手工跑里程碑 B 到 D。空闲 CPU（编辑器聚焦、无输入时）没有测，留给 P42。渲染器现在用页面自己的 60 Hz 定时器出帧（P02/P33 的契约已按此更新）。
