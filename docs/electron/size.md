@@ -568,3 +568,13 @@ shell plan of the first list 1.18 ms (10,003 commands) → 0.16 ms (128); scroll
 The merged tree after P33 phase 1 (d35fa4c80) is 38,673,920 bytes measured by the merged-tree check (+65,024 over 38,608,896, as the note
 says). The cap leaves 3,269,120 bytes. Obsidian 1.9.14 on the merged release build opens its vault and shows `Welcome.md` within 12 s, drawn
 as before.
+
+## P33: incremental rendering (phase 2)
+
+`electron/p33-phase2` merged on `docs/electron-plan` (aab32f2db) after P33 phase 1: on its base d35fa4c80 (38,673,920 bytes) the release
+`electron.exe` is 38,739,456 bytes, +65,536 bytes, so P33 has used 130,560 of its 150 KB, with no new crate (the re-read of one block, the
+shaping cache, the scroll table, the host frame clock and its high-resolution timer for undrawn windows; `windows-sys` gains two features).
+Benchmarks (release, p50; isolated runs): scroll in the layout engine 0.39 ms (both sides p95 1.4 ms), a wheel through the renderer with
+`publish` 2.7 ms (a `scrollTop` reader the same, a `getBoundingClientRect` reader 5.1 ms), a text edit 19 ms (from 271 ms; under one frame
+is the next round), idle 0 ms of CPU in 10 s. Frames match Electron 39.8.10 on a real window: 60 Hz shown (focused or not); hidden, no
+frames and script timers at 1 s; `show: false`, 60 Hz until the first paint and then 1 Hz; `backgroundThrottling: false`, 60 Hz.
