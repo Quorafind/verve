@@ -227,10 +227,22 @@ impl LayoutEngine {
                         reread(snapshot, &state.tree, &self.measurer, &self.fonts, &holders);
                     if let Some(rereads) = rereads {
                         let _layout = trace::span("layout", "layout");
-                        let State { mut tree, list, .. } =
-                            self.state.take().expect("the state was just read");
+                        let State {
+                            mut tree,
+                            list,
+                            sticky,
+                            scrollers,
+                            ..
+                        } = self.state.take().expect("the state was just read");
                         self.stats.relayout_nodes = install(&mut tree, &self.measurer, rereads);
-                        return self.lay_out(snapshot, key, tree, Some(list));
+                        // The styles are the same, so are which boxes scroll and are sticky.
+                        return self.lay_out(
+                            snapshot,
+                            key,
+                            tree,
+                            Some(list),
+                            Some((sticky, scrollers)),
+                        );
                     }
                 }
                 Step::Full => {}
@@ -240,7 +252,7 @@ impl LayoutEngine {
         let tree = build(snapshot, &self.measurer, &self.fonts);
         self.stats.relayout_nodes = tree.boxes.len();
         let before = self.state.as_ref().map(|state| state.list.clone());
-        self.lay_out(snapshot, key, tree, before)
+        self.lay_out(snapshot, key, tree, before, None)
     }
 
     /// Lays out `tree`, which stands for `snapshot`, and replaces what the engine keeps with the
@@ -251,12 +263,25 @@ impl LayoutEngine {
         key: (u64, [u32; 2], u64),
         mut tree: BoxTree,
         before: Option<Arc<DisplayList>>,
+        same_styles: Option<(bool, Scrollers)>,
     ) -> bool {
+        let settled = trace::span("layout", "settle");
         let laid = settle(&mut tree);
-        let scrollers = Scrollers::of(&tree, &laid);
+        drop(settled);
+        let (sticky, scrollers) = match same_styles {
+            Some((sticky, scrollers)) => (sticky, scrollers.laid_again(&tree, &laid)),
+            None => (
+                tree.boxes
+                    .iter()
+                    .any(|node| node.props.position == Position::Sticky),
+                Scrollers::of(&tree, &laid),
+            ),
+        };
         let scroll = snapshot.scroll_offsets.clone();
+        let placing = trace::span("layout", "place");
         let placed = place(&tree, &laid, &scrollers, &scroll);
         let blocks = placements(&tree, &laid, |index| placed.rect[index]);
+        drop(placing);
         let ranks = OnceLock::new();
         let selection = self.selection_boxes(snapshot, &blocks, &ranks);
         let text = Text {
@@ -277,21 +302,20 @@ impl LayoutEngine {
         self.stats.rebuilt_chunks = rebuilt;
         self.stats.reused_chunks = reused;
         let list = self.adopt(built);
+        let locating = trace::span("layout", "locate");
         let spans = query::span_rects(&blocks);
         let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
-        let sticky = tree
-            .boxes
-            .iter()
-            .any(|node| node.props.position == Position::Sticky);
+        let located = OnceLock::from(Located {
+            rects: rects_of(&tree, &laid, &placed, &spans, &drawings),
+            placed,
+            blocks,
+            spans,
+        });
+        drop(locating);
         self.state = Some(State {
             key,
             snapshot: snapshot.clone(),
-            located: OnceLock::from(Located {
-                rects: rects_of(&tree, &laid, &placed, &spans, &drawings),
-                placed,
-                blocks,
-                spans,
-            }),
+            located,
             offsets,
             frames,
             sticky,
