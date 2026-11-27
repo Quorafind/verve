@@ -108,7 +108,8 @@ pub fn code_cache_user_secret() -> std::io::Result<[u8; 32]> {
     code_cache::user_secret().map(|(secret, _)| secret)
 }
 pub use embed::{
-    ConsoleSink, ModuleSource, SourcePos, WorkerHost, WorkerScript, WorkerSource, inspect_value,
+    ConsoleSink, ModuleSource, NODE_GLOBALS, SourcePos, WorkerHost, WorkerScript, WorkerSource,
+    inspect_value,
 };
 pub use esm::is_parse_failure;
 pub use import_map::{ImportMap, is_relative, url_like};
@@ -262,6 +263,8 @@ struct Shared {
     workers: RefCell<Vec<worker::WorkerSlot>>,
     /// What the host says of the document and its origin, and how it fetches a worker's script.
     worker_host: RefCell<Option<WorkerHost>>,
+    /// Whether the workers this realm starts have Node: see [`Runtime::set_workers_node`].
+    workers_node: std::cell::Cell<bool>,
     /// In a worker's own realm: its messages, coming and going.
     port: RefCell<Option<worker::Port>>,
     /// IndexedDB's databases, transactions and cursors.
@@ -383,12 +386,14 @@ impl Runtime {
     /// workers (default unrestricted, as embedders have always had them). A changed network
     /// policy closes existing sockets; filesystem grants apply to the next operation — files
     /// already open stay open, as Node's descriptors opened before do. Workers this realm starts
-    /// from now on share its filesystem and worker grants; their network is
+    /// from now on share its filesystem and worker grants (unless [`Runtime::set_workers_node`]
+    /// says they have no Node, which leaves them no files); their network is
     /// [`Runtime::set_worker_permissions`]'s. Child process execution stays disabled.
     ///
     /// Filesystem grants are resolved when set — made absolute against the process's working
     /// directory, links followed — and every `fs` entry point and every module read from disk
-    /// checks against them, failing with Node's `ERR_ACCESS_DENIED`. See [`FsAccess`].
+    /// checks against them (but for the `file:` modules of a realm that resolves the web's way and
+    /// may load local files: see [`Runtime::set_web_modules`]), failing with Node's `ERR_ACCESS_DENIED`. See [`FsAccess`].
     pub fn set_permissions(&mut self, permissions: Permissions) {
         let state = shared(&self.context);
         let mut net = state.network.borrow_mut();
@@ -560,6 +565,7 @@ impl Runtime {
             browser: RefCell::default(),
             workers: RefCell::new(Vec::new()),
             worker_host: RefCell::new(None),
+            workers_node: std::cell::Cell::new(true),
             port: RefCell::new(None),
             idb: RefCell::new(indexeddb::IdbState::default()),
             #[cfg(feature = "wasm")]

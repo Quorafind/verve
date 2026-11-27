@@ -111,6 +111,10 @@ pub(crate) struct Loader {
     /// Whether every `file:` module is refused, whoever imports it (a page that is not a local
     /// one). Off by default.
     local_refused: Cell<bool>,
+    /// Whether the embedder has said, either way, if this realm may load local files. A realm
+    /// that never did gives the workers without Node it starts no local file: what is not
+    /// stated is not granted.
+    local_stated: Cell<bool>,
 }
 
 /// A resolution failure as the error Node throws: `ERR_ACCESS_DENIED` names the file refused.
@@ -166,8 +170,26 @@ impl Loader {
         self.web_only.set(on);
     }
 
+    /// Whether the embedder stated the local-files rule (see `refuse_local`).
+    pub(crate) fn local_stated(&self) -> bool {
+        self.local_stated.get()
+    }
+
+    /// Whether every `file:` module is refused in this realm.
+    pub(crate) fn refuses_local(&self) -> bool {
+        self.local_refused.get()
+    }
+
+    /// Whether this realm's `file:` reads are the document's own loads, which no fs grant
+    /// guards: a realm without Node whose page may load local files (`set_local_modules(true)`,
+    /// a `file:` page). Anywhere else, a local read is checked against the grants.
+    pub(crate) fn loads_local_unchecked(&self) -> bool {
+        self.web_only.get() && !self.local_refused.get()
+    }
+
     pub(crate) fn refuse_local(&self, refuse: bool) {
         self.local_refused.set(refuse);
+        self.local_stated.set(true);
     }
 
     pub(crate) fn set_import_map(&self, map: Option<crate::ImportMap>) {
@@ -493,7 +515,12 @@ impl Loader {
                         "ERR_UNKNOWN_FILE_EXTENSION",
                     ));
                 }
-                crate::permission::read(context, &path)?;
+                // On a `file:` page without Node a `file:` module is the document's own, a page's
+                // script and what it imports: `set_local_modules` is the gate, and the page has
+                // no `fs` for the grants to guard. Any other realm is held to its grants.
+                if !self.loads_local_unchecked() {
+                    crate::permission::read(context, &path)?;
+                }
                 let text = sys::read_to_string(&View::of(context), &path).map_err(|e| {
                     module_error(
                         context,
@@ -579,6 +606,7 @@ impl Loader {
             "builtin" => self.builtin_module(url, context)?,
             "json" => {
                 let value = if !hooked
+                    && !self.web_only.get()
                     && url.scheme() == "file"
                     && url.query().is_none()
                     && url.fragment().is_none()
