@@ -8,6 +8,7 @@
 
 mod atoms;
 mod background;
+mod chunks;
 mod controls;
 mod display_list;
 mod engine;
@@ -36,9 +37,9 @@ mod value;
 
 pub use controls::{BULLET, ControlKind, ControlLook, DateKind, PLACEHOLDER, SelectOption};
 pub use display_list::{
-    AppRegionKind, Border, BorderLine, Cursor, DecorationKind, DisplayList, Fill, ImageKey,
-    ObjectFit, PaintItem, Placed, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba, Shadow,
-    VectorSpec,
+    AppRegionKind, Border, BorderLine, Chunk, ChunkId, Cursor, DecorationKind, DisplayList, Fill,
+    ImageKey, ObjectFit, PaintItem, Placed, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba,
+    Shadow, VectorSpec,
 };
 pub use engine::LayoutEngine;
 pub use fonts::{FontRegistry, Platform};

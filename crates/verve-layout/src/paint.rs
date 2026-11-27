@@ -69,6 +69,17 @@ struct Painter<'a> {
     outlines: Vec<usize>,
     /// The box whose background was given to the canvas.
     canvas_from: Option<usize>,
+    /// Where the chunks of the list begin.
+    marks: Vec<Mark>,
+}
+
+/// Where a chunk of the list begins: before the item at `at`, for the box `node`, in part `phase`
+/// of the paint (0: the backgrounds of a block, 1: what follows the blocks, 2: the text of a
+/// block, 3: what follows the text).
+pub(crate) struct Mark {
+    pub at: usize,
+    pub node: verve_dom::NodeId,
+    pub phase: u8,
 }
 
 /// What a page paints: the items back to front, the gradients they ask the renderer to
@@ -77,6 +88,7 @@ pub(crate) struct Painted {
     pub items: Vec<PaintItem>,
     pub rasters: Vec<RasterSpec>,
     pub vectors: Vec<VectorSpec>,
+    pub marks: Vec<Mark>,
 }
 
 /// The items for the page, back to front, and what they ask of the shell.
@@ -92,6 +104,7 @@ pub(crate) fn build(
             items: Vec::new(),
             rasters: Vec::new(),
             vectors: Vec::new(),
+            marks: Vec::new(),
         };
     };
     let mut painter = Painter {
@@ -107,6 +120,7 @@ pub(crate) fn build(
         groups: Vec::new(),
         outlines: Vec::new(),
         canvas_from: None,
+        marks: Vec::new(),
     };
     painter.canvas(html);
     painter.context(html);
@@ -115,6 +129,7 @@ pub(crate) fn build(
         items: painter.items,
         rasters: painter.rasters,
         vectors: painter.vectors,
+        marks: painter.marks,
     }
 }
 
@@ -215,9 +230,16 @@ impl Painter<'_> {
             self.unit(float);
         }
         // The text and inline boxes of the blocks go over the floats, as CSS 2.1 Appendix E has it.
+        let mut block = None;
         for &holder in &holders {
+            let top = self.chunk_top(holder);
+            if top != block {
+                block = top;
+                self.mark(top.unwrap_or(index), 2);
+            }
             self.inline_content(holder);
         }
+        self.mark(index, 3);
         // A scroller's bars go over everything inside it, its text too: innermost first.
         for &holder in holders.iter().skip(1).rev() {
             self.scroller(holder);
@@ -228,6 +250,7 @@ impl Painter<'_> {
     /// set aside for after.
     fn flow(&mut self, parent: usize, floats: &mut Vec<usize>, holders: &mut Vec<usize>) {
         let tree = self.tree;
+        let chunked = self.is_chunk_parent(parent);
         for &child in &tree.boxes[parent].children {
             if self.kind(child) != Kind::Flow {
                 continue;
@@ -236,10 +259,43 @@ impl Painter<'_> {
                 floats.push(child);
                 continue;
             }
+            if chunked {
+                self.mark(child, 0);
+            }
             self.paint_box(child);
             holders.push(child);
             self.flow(child, floats, holders);
         }
+        if chunked {
+            self.mark(parent, 1);
+        }
+    }
+
+    /// Whether the blocks inside `index` are chunks of their own: the content of a scroll
+    /// container or the page is a long list of them, and one of them changes at a time.
+    fn is_chunk_parent(&self, index: usize) -> bool {
+        self.placed.frame[index] || Some(index) == self.tree.body
+    }
+
+    /// The block inside a chunk parent that holds `index`, if it is inside one.
+    fn chunk_top(&self, index: usize) -> Option<usize> {
+        let mut at = index;
+        while let Some(parent) = self.tree.boxes[at].flat_parent {
+            if self.is_chunk_parent(parent) {
+                return Some(at);
+            }
+            at = parent;
+        }
+        None
+    }
+
+    /// The next item begins a chunk.
+    fn mark(&mut self, index: usize, phase: u8) {
+        self.marks.push(Mark {
+            at: self.items.len(),
+            node: self.tree.boxes[index].node,
+            phase,
+        });
     }
 
     /// Sorts the stacked descendants of `parent` into the layers of the context above them.

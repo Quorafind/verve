@@ -526,6 +526,7 @@ mod tests {
             rasters: Vec::new(),
             vectors: Vec::new(),
             root: None,
+            ..DisplayList::default()
         }
     }
 

@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use verve_dom::{Align, Changes, NodeId, OffsetBox, Rect, ScrollRequest, Snapshot};
 
+use crate::chunks;
 use crate::display_list::DisplayList;
 use crate::fonts::FontRegistry;
 use crate::geometry::Geometry;
@@ -77,6 +78,17 @@ struct State {
 }
 
 impl State {
+    /// Takes the scroll offsets of `snapshot` as the ones to place the boxes with. Answers whether
+    /// they are not the ones the boxes were placed with.
+    fn moved_by(&mut self, snapshot: &Snapshot) -> bool {
+        let moved = self.snapshot_offsets != snapshot.scroll_offsets;
+        if moved {
+            self.snapshot_offsets = snapshot.scroll_offsets.clone();
+            self.scroll = snapshot.scroll_offsets.clone();
+        }
+        moved
+    }
+
     /// Takes `snapshot` as the document the boxes stand for: what is on show is what it was.
     fn adopt(&mut self, snapshot: &Snapshot, key: (u64, [u32; 2], u64)) {
         self.key = key;
@@ -159,13 +171,14 @@ impl LayoutEngine {
             ) {
                 Step::Skip => {
                     state.adopt(snapshot, key);
-                    return false;
+                    return state.moved_by(snapshot) && self.replace();
                 }
                 Step::Paint(patches) => {
                     for (index, props) in patches {
                         state.tree.boxes[index].props = props;
                     }
                     state.adopt(snapshot, key);
+                    state.moved_by(snapshot);
                     return self.replace();
                 }
                 Step::Full => {}
@@ -186,7 +199,11 @@ impl LayoutEngine {
             selection: &selection,
         };
         let drawings = svg::drawings(snapshot, &tree, &laid, &placed, &mut self.svg_cache);
-        let list = self.adopt(list_for(&tree, &laid, &placed, &text, &drawings));
+        let before = self.state.as_ref().map(|state| &*state.list);
+        let (built, rebuilt, reused) = list_for(&tree, &laid, &placed, &text, &drawings, before);
+        self.stats.rebuilt_chunks = rebuilt;
+        self.stats.reused_chunks = reused;
+        let list = self.adopt(built);
         let spans = query::span_rects(&blocks);
         self.state = Some(State {
             key,
@@ -221,8 +238,27 @@ impl LayoutEngine {
             snapshot: &state.snapshot,
             selection: &selection,
         };
-        let built = list_for(&state.tree, &state.laid, &placed, &text, &state.drawings);
-        let changed = built.items != state.list.items;
+        let (built, rebuilt, reused) = list_for(
+            &state.tree,
+            &state.laid,
+            &placed,
+            &text,
+            &state.drawings,
+            Some(&state.list),
+        );
+        self.stats.rebuilt_chunks = rebuilt;
+        self.stats.reused_chunks = reused;
+        // Chunks are told apart by comparing their items, so the list is the one it was when
+        // every chunk is the chunk of that name it was (the same revision) in the same place:
+        // comparing the items again is the cost of the list over.
+        let old = state.list.chunks();
+        let changed = built.chunks.len() != old.len()
+            || built.items.len() != state.list.items.len()
+            || built
+                .chunks
+                .iter()
+                .zip(old)
+                .any(|(now, was)| now.id != was.id || now.revision != was.revision);
         let list = if changed {
             self.adopt(built)
         } else {
@@ -638,23 +674,30 @@ fn list_for(
     placed: &Placed,
     text: &Text,
     drawings: &HashMap<usize, Drawing>,
-) -> DisplayList {
+    before: Option<&DisplayList>,
+) -> (DisplayList, usize, usize) {
+    let _span = trace::span("layout", "display_list");
     let paint::Painted {
         items,
         rasters,
         vectors,
+        marks,
     } = paint::build(tree, laid, placed, text, drawings);
     let root = tree
         .html
         .filter(|html| placed.frame[*html])
         .map(|html| tree.boxes[html].node);
-    DisplayList {
+    let first = tree.html.map_or(0, |html| tree.boxes[html].node);
+    let (chunks, rebuilt, reused) = chunks::assemble(&items, &marks, first, before);
+    let list = DisplayList {
         revision: 0,
         items,
         rasters,
         vectors,
         root,
-    }
+        chunks,
+    };
+    (list, rebuilt, reused)
 }
 
 fn rects_of(

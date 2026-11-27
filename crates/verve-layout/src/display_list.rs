@@ -36,6 +36,38 @@ pub struct DisplayList {
     /// The SVG text that the pictures of vector images ([`PaintItem::Image`], [`Fill::Picture`])
     /// are drawn from, for the shell to rasterise at its scale (P35, appended).
     pub vectors: Vec<VectorSpec>,
+    /// A partition of `items` into the pieces that change one at a time (P33): empty for a list
+    /// that was not made by the engine, or whose items were changed since. Use
+    /// [`DisplayList::chunks`] to read it.
+    pub chunks: Vec<Chunk>,
+}
+
+/// Names a chunk across the lists one engine makes, so that a chunk is known again when the list
+/// is made again: the box whose content starts it, which part of the paint that is, and which of
+/// that kind the list has (a box can start more than one).
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ChunkId {
+    pub node: NodeId,
+    pub phase: u8,
+    pub ordinal: u32,
+}
+
+/// A run of the items of a list that is made, and kept, as one: the backgrounds of one block
+/// under a scroll container or the body, the text of one block of them, or what is left between.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chunk {
+    pub id: ChunkId,
+    /// Different for every state of the chunk's items a process has seen: a chunk made again
+    /// from the same items keeps the number it had.
+    pub revision: u64,
+    /// The items of the chunk, by index in [`DisplayList::items`].
+    pub range: std::ops::Range<usize>,
+    /// Where the chunk draws, in the space of the frame it is in; `None` when none of its items
+    /// has a known extent.
+    pub bounds: Option<Rect>,
+    /// Whether the chunk can be skipped whole: its pushes and pops pair off inside it and none of
+    /// them is a scroll frame, so what it draws all lies in the space it starts in.
+    pub cullable: bool,
 }
 
 /// Sets the frame a picture item shows to what `frame_of` says of its key.
@@ -58,6 +90,19 @@ fn reframe(item: &mut PaintItem, frame_of: &dyn Fn(ImageKey) -> Option<u32>) {
 }
 
 impl DisplayList {
+    /// The chunks of the list, or none when they do not cover its items.
+    pub fn chunks(&self) -> &[Chunk] {
+        let covers = self
+            .chunks
+            .first()
+            .is_some_and(|first| first.range.start == 0)
+            && self
+                .chunks
+                .last()
+                .is_some_and(|last| last.range.end == self.items.len());
+        if covers { &self.chunks } else { &[] }
+    }
+
     /// The list with the pictures in `frames` showing the frame they are given, under a revision
     /// of its own: what the renderer makes of a list when an animation moves on.
     pub fn with_frames(&self, frames: &std::collections::HashMap<ImageKey, u32>) -> DisplayList {
@@ -65,6 +110,10 @@ impl DisplayList {
         list.revision = crate::engine::next_revision();
         for item in &mut list.items {
             reframe(item, &|key| frames.get(&key).copied());
+        }
+        // The pictures changed, so no chunk is the one a cache of chunks has.
+        for chunk in &mut list.chunks {
+            chunk.revision = crate::engine::next_revision();
         }
         list
     }
@@ -123,7 +172,18 @@ impl DisplayList {
     /// `offset_of` answers the offset the shell has scrolled a container to, if it is not the one
     /// in the list.
     pub fn placed(&self, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>) -> Vec<Placed<'_>> {
-        self.walk(offset_of).placed
+        self.walk(offset_of, None).placed
+    }
+
+    /// [`DisplayList::placed`] without the chunks that lie wholly outside `window` (in window
+    /// coordinates), or outside the clip they are under: what is left is all that can be seen,
+    /// at a cost of the chunks and the items that are seen.
+    pub fn placed_within(
+        &self,
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+        window: Rect,
+    ) -> Vec<Placed<'_>> {
+        self.walk(offset_of, Some(window)).placed
     }
 
     /// The caret of the text field `node` in the window, as wide as the caret is: where the
@@ -148,7 +208,11 @@ impl DisplayList {
     }
 
     /// [`DisplayList::placed`], and the table of the frames the items are in.
-    fn walk(&self, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>) -> Walk<'_> {
+    fn walk(
+        &self,
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+        window: Option<Rect>,
+    ) -> Walk<'_> {
         let offsets: HashMap<NodeId, [f32; 2]> = self
             .items
             .iter()
@@ -164,7 +228,21 @@ impl DisplayList {
         // What each open effect had before it.
         let mut open: Vec<Under> = Vec::new();
         let mut now = Under::OUTSIDE;
-        for item in &self.items {
+        let mut chunks = self.chunks().iter().peekable();
+        let mut at = 0;
+        while at < self.items.len() {
+            if let Some(window) = window {
+                while chunks.next_if(|chunk| chunk.range.start < at).is_some() {}
+                if let Some(chunk) = chunks.next_if(|chunk| chunk.range.start == at)
+                    && chunk.cullable
+                    && !chunk.is_seen(&now, &window)
+                {
+                    at = chunk.range.end;
+                    continue;
+                }
+            }
+            let item = &self.items[at];
+            at += 1;
             match item {
                 PaintItem::PushClip { bounds, .. } => {
                     open.push(now);
@@ -227,7 +305,7 @@ impl DisplayList {
         delta: [f32; 2],
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
     ) -> Option<(NodeId, [f32; 2])> {
-        let walk = self.walk(offset_of);
+        let walk = self.walk(offset_of, None);
         let scrollers = scrollers_of(&walk.placed, offset_of);
         let top = walk.placed.iter().rev().find_map(|placed| {
             let hitbox = placed.hitbox()?;
@@ -253,6 +331,82 @@ impl DisplayList {
             ];
             (to != scroller.offset).then_some((node, to))
         })
+    }
+}
+
+impl Chunk {
+    /// Whether any of what the chunk draws can be on show in `window` while the items are
+    /// under `now`: false only when it is known to be out of the window or out of the clip.
+    fn is_seen(&self, now: &Under, window: &Rect) -> bool {
+        let Some(bounds) = self.bounds else {
+            return true;
+        };
+        let shown = Rect::new(
+            bounds.x - now.shift[0],
+            bounds.y - now.shift[1],
+            bounds.width,
+            bounds.height,
+        );
+        shown.intersection(window).is_some()
+            && now
+                .clip
+                .is_none_or(|clip| shown.intersection(&clip).is_some())
+    }
+}
+
+impl PaintItem {
+    /// Where the item can draw or take the pointer, in the space of the frame it is in, with room
+    /// for what a box shadow, a blur or a wavy line adds; `None` for an item that does neither
+    /// (the pushes and pops). A hitbox counts: a box with nothing to paint still takes the
+    /// pointer where it is, and a chunk left out of the plan takes none.
+    pub fn extent(&self) -> Option<Rect> {
+        let grow = |rect: &Rect, by: f32| {
+            Rect::new(
+                rect.x - by,
+                rect.y - by,
+                rect.width + 2. * by,
+                rect.height + 2. * by,
+            )
+        };
+        match self {
+            PaintItem::Box {
+                bounds, shadows, ..
+            } => {
+                let by = shadows
+                    .iter()
+                    .map(|shadow| {
+                        // GPUI takes the blur as the deviation of the blur and draws to three of
+                        // them past the edge.
+                        3. * shadow.blur
+                            + shadow.spread.abs()
+                            + shadow.offset[0].abs().max(shadow.offset[1].abs())
+                    })
+                    .fold(0., f32::max);
+                Some(grow(bounds, by))
+            }
+            PaintItem::Glyphs {
+                origin,
+                size,
+                glyphs,
+                ..
+            } => {
+                let reach = glyphs.iter().map(|glyph| glyph.x).fold(0., f32::max) + size * 1.5;
+                Some(Rect::new(
+                    origin[0] - size * 0.5,
+                    origin[1] - size * 1.2,
+                    reach,
+                    size * 1.8,
+                ))
+            }
+            PaintItem::Decoration { bounds, .. } => Some(grow(bounds, 2.)),
+            // A control may draw a focus ring beyond its box.
+            PaintItem::Image { bounds, .. } | PaintItem::Control { bounds, .. } => {
+                Some(grow(bounds, 4.))
+            }
+            PaintItem::Scroller { viewport, .. } => Some(*viewport),
+            PaintItem::Hitbox { bounds, .. } => Some(*bounds),
+            _ => None,
+        }
     }
 }
 
@@ -733,6 +887,7 @@ mod tests {
             rasters: Vec::new(),
             vectors: Vec::new(),
             root: None,
+            chunks: Vec::new(),
         };
         let none = |_: NodeId| None;
         assert_eq!(list.hit_test(2., 2., &none), Some(1));
@@ -766,6 +921,7 @@ mod tests {
             rasters: Vec::new(),
             vectors: Vec::new(),
             root: None,
+            chunks: Vec::new(),
         };
         let own = |_: NodeId| None;
         // At the list's own offset the box (150..160 in the frame) is at 30..40 in the window.
@@ -813,6 +969,7 @@ mod tests {
             rasters: Vec::new(),
             vectors: Vec::new(),
             root: None,
+            chunks: Vec::new(),
         };
         let own = |_: NodeId| None;
         // Down: the inner one is at its end, so the outer takes it.
@@ -848,6 +1005,7 @@ mod tests {
             rasters: Vec::new(),
             vectors: Vec::new(),
             root: None,
+            chunks: Vec::new(),
         };
         let seen: Vec<f32> = list
             .placed(&|_| None)

@@ -182,6 +182,22 @@ fn same(kept: &LayoutEngine, fresh: &LayoutEngine) -> Result<(), String> {
     if (a.rasters != b.rasters) || (a.vectors != b.vectors) || (a.root != b.root) {
         return Err("rasters, vectors or root differ".to_owned());
     }
+    let chunks = a.chunks();
+    let mut next = 0;
+    for chunk in chunks {
+        if chunk.range.start != next || chunk.range.is_empty() {
+            return Err(format!(
+                "the chunks are not a partition at {next}: {chunk:?}"
+            ));
+        }
+        next = chunk.range.end;
+    }
+    if next != a.items.len() {
+        return Err(format!(
+            "the chunks end at {next} of {} items",
+            a.items.len()
+        ));
+    }
     if sorted_rects(kept) != sorted_rects(fresh) {
         return Err("the boxes differ".to_owned());
     }
@@ -247,6 +263,41 @@ fn a_background_change_repaints_without_laying_out() {
         let stats = page.edit("document.querySelector('.card').style.backgroundColor = 'red';");
         assert!(stats.changed);
         assert_eq!(stats.relayout_nodes, 0);
+    });
+}
+
+#[test]
+fn a_background_change_rebuilds_the_one_chunk_it_is_in() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats = page
+            .edit("document.querySelectorAll('#scroller .row')[3].style.backgroundColor = 'red';");
+        assert_eq!(stats.relayout_nodes, 0);
+        assert_eq!(stats.rebuilt_chunks, 1);
+        assert!(stats.reused_chunks > stats.rebuilt_chunks);
+    });
+}
+
+#[test]
+fn a_scroll_lays_nothing_out_and_rebuilds_only_the_chunk_of_the_scroller() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats = page.edit("document.getElementById('scroller').scrollTop = 40;");
+        assert!(stats.changed);
+        assert_eq!(stats.relayout_nodes, 0);
+        assert!(stats.rebuilt_chunks <= 1, "{stats:?}");
+        assert!(stats.reused_chunks > 10, "{stats:?}");
+    });
+}
+
+#[test]
+fn a_change_of_text_keeps_the_chunks_of_the_other_rows() {
+    on_page(|| {
+        let mut page = Kept::new();
+        let stats =
+            page.edit("document.querySelectorAll('#scroller .leaf')[5].textContent = 'changed';");
+        assert!(stats.relayout_nodes > 0);
+        assert!(stats.reused_chunks > stats.rebuilt_chunks, "{stats:?}");
     });
 }
 
