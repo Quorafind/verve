@@ -15,7 +15,10 @@
 //! The variants differ in what the page's `scroll` handler does:
 //! - `none`: nothing, a page that only scrolls;
 //! - `scrollTop`: reads `scrollTop`, as CodeMirror's does; no layout is needed for it;
-//! - `rect`: reads `getBoundingClientRect()`, which asks where a box is and places the page.
+//! - `rect`: reads `getBoundingClientRect()`, which asks where a box is and places the page;
+//! - `caret`: nothing in the handler, but a focused `contenteditable` with a caret is on the
+//!   page, as in CodeMirror or Obsidian: the view asks where the caret is after every scroll
+//!   (for the candidate window of an input method), which must not place the page.
 #![allow(clippy::unwrap_used)]
 
 use std::time::{Duration, Instant};
@@ -69,7 +72,13 @@ fn report(what: &str, mut times: Vec<f32>) {
 /// A wheel over the list, `FRAMES` times, and how long the guest took for each: the input and
 /// the beat, and the view.
 fn scroll(handler: &str, name: &str) {
+    scroll_with(handler, "", name);
+}
+
+/// [`scroll`] on a page that `setup` also runs a script on.
+fn scroll_with(handler: &str, setup: &str, name: &str) {
     let handler = handler.to_owned();
+    let setup = setup.to_owned();
     let name = name.to_owned();
     on_thread(move || {
         let dir = std::env::temp_dir().join("verve-scroll-bench");
@@ -90,7 +99,9 @@ fn scroll(handler: &str, name: &str) {
              document.body.style.cssText = 'margin: 0; height: 100%';\n\
              const list = document.createElement('div'); list.id = 'list'; document.body.append(list);\n\
              buildRows(list, 2000);\n\
-             let sink = 0; list.addEventListener('scroll', () => {{ {handler} }}); 0",
+             let sink = 0; list.addEventListener('scroll', () => {{ {handler} }});
+{setup}
+0",
             style_text()
         );
         guest.eval(&script).expect("the page's script runs");
@@ -162,4 +173,14 @@ fn wheel_on_list_2000_with_a_scroll_handler_that_reads_scroll_top() {
 #[ignore = "benchmark: see the module comment"]
 fn wheel_on_list_2000_with_a_scroll_handler_that_reads_a_rect() {
     scroll("sink += list.getBoundingClientRect().top;", "rect");
+}
+
+#[test]
+#[ignore = "benchmark: see the module comment"]
+fn wheel_on_list_2000_with_a_focused_editor_with_a_caret() {
+    scroll_with(
+        "sink += 1;",
+        "const ed = document.createElement('div'); ed.id = 'ed'; ed.contentEditable = 'true';          ed.textContent = 'caret here';          ed.style.cssText = 'position: fixed; left: 0; bottom: 0; width: 200px; height: 20px; background: #fff';          document.body.append(ed); ed.focus(); getSelection().collapse(ed.firstChild, 3);",
+        "caret",
+    );
 }

@@ -322,4 +322,38 @@ mod tests {
                 .expect("the container is at 60");
         });
     }
+
+    /// An editor with a caret in the scroll container: after a wheel the caret is asked for (as
+    /// `publish` does for the candidate window) and the page is not placed for it; it is where
+    /// the row is.
+    #[test]
+    fn the_caret_of_an_editor_after_a_wheel_is_asked_without_placing_the_page() {
+        on_page(|| {
+            let (mut runtime, document, mut layout) = page();
+            runtime
+                .eval(
+                    "const row = document.getElementById('s').children[20]; row.contentEditable = 'true';                      row.focus(); getSelection().collapse(row.firstChild, 2);",
+                )
+                .expect("the caret is in a row");
+            document.ensure_layout();
+            layout.list();
+            layout.wheel(&mut runtime, &document, [10., 10.], [0., 60.]);
+            document.ensure_layout();
+            assert!(!layout.engine.borrow().is_placed());
+            let caret = document.caret_rect().expect("a caret");
+            assert!(
+                !layout.engine.borrow().is_placed(),
+                "the caret placed the page"
+            );
+            // Row 20 is at 600 in the container, which is scrolled by 60.
+            assert!(
+                (539.5..570.).contains(&caret.y) && caret.x > 0.,
+                "the caret is at {caret:?}"
+            );
+            // Where the boxes are says the same row.
+            runtime
+                .eval("{ const t = document.getElementById('s').children[20].getBoundingClientRect().top; if (t !== 540) throw new Error('top ' + t); }")
+                .expect("the row is at 540");
+        });
+    }
 }

@@ -11,6 +11,7 @@ use crate::display_list::DisplayList;
 use crate::fonts::FontRegistry;
 use crate::geometry::Geometry;
 use crate::incremental::{Step, UpdateStats, classify, install, reread};
+use crate::inline::Fragment;
 use crate::inline::query::{self, Placement, View};
 use crate::layout::{Laid, settle};
 use crate::measure::TextMeasurer;
@@ -559,7 +560,68 @@ impl LayoutEngine {
         ) else {
             return Vec::new();
         };
+        // A caret is in one block, and the block is placed from what is laid out and how far the
+        // boxes above it are scrolled: an editor's caret, asked for after every scroll, does not
+        // place the page.
+        if from == to
+            && let Some(block) = self.block_of(state, from.0)
+        {
+            let view = View {
+                snapshot,
+                measurer: &*self.measurer,
+                blocks: std::slice::from_ref(&block),
+                ranks: &state.ranks,
+            };
+            let rects = query::range_rects(&view, from, to);
+            if !rects.is_empty() {
+                return rects;
+            }
+        }
         query::range_rects(&self.view(state), from, to)
+    }
+
+    /// The lines of the block that holds the text node `text`, placed on the screen as
+    /// [`State::located`] would place them but without placing the other boxes. `None` when it
+    /// cannot be told so (the text is in no block, a sticky box is on the way); the caller asks
+    /// the whole layout.
+    fn block_of(&self, state: &State, text: NodeId) -> Option<Placement> {
+        let dom = &state.snapshot.dom;
+        // The first box above the text in the flat tree (a slot's content is laid out under the
+        // slot) is the one that holds it, if it holds any text at all and has a line of it.
+        let mut at = dom.flat_parent(text);
+        let index = loop {
+            let node = at?;
+            if let Some(&index) = state.tree.by_node.get(&node) {
+                break index;
+            }
+            at = dom.flat_parent(node);
+        };
+        let layout = state.tree.inline[index].as_ref()?;
+        let holds = layout.lines.iter().any(|line| {
+            line.fragments
+                .iter()
+                .any(|fragment| matches!(fragment, Fragment::Text(piece) if piece.node == text))
+        });
+        if !holds || state.tree.holders.binary_search(&index).is_err() {
+            return None;
+        }
+        let at = match state.located.get() {
+            Some(located) => {
+                let rect = located.placed.rect[index];
+                [rect.x, rect.y]
+            }
+            None => place::screen_of(&state.tree, &state.laid, &state.offsets, index)?,
+        };
+        let size = state.laid.size[index];
+        let rect = Rect::new(at[0], at[1], size[0], size[1]);
+        let [top, _, _, left] = state.laid.border[index];
+        let [pad_top, _, _, pad_left] = state.laid.padding[index];
+        Some(Placement {
+            holder: index,
+            origin: [rect.x + left + pad_left, rect.y + top + pad_top],
+            layout: state.tree.inline[index].clone()?,
+            bounds: rect,
+        })
     }
 
     fn view<'a>(&'a self, state: &'a State) -> View<'a> {
