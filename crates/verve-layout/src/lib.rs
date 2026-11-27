@@ -31,6 +31,7 @@ mod props;
 mod replaced;
 mod shadow;
 mod shaping;
+mod smooth;
 mod svg;
 pub mod trace;
 mod transform;
@@ -58,4 +59,5 @@ pub use inline::{
     TextFragment, TextPaint, TextShadow,
 };
 pub use measure::{FontKey, FontMetrics, HeadlessMeasurer, PlacedGlyph, ShapedRun, TextMeasurer};
+pub use smooth::{Glides, Smooth};
 pub use svg::rasterize as rasterize_svg;
