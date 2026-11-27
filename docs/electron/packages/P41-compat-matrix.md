@@ -134,4 +134,8 @@
 
 ## 状态
 
-（实现者完成后填写）
+首个真实应用 Obsidian 1.9.14（路径 C）已开始，详见 `docs/electron/compat.md`（缺口表）。
+
+- 已到里程碑 A：主进程无错启动，主窗口（标题 `Obsidian`）打开，渲染器仍是空白深灰（里程碑 B 未达）。
+- 已修：`process._linkedBinding('electron_common_v8_util' / 'electron_common_features')`（P10 契约加一行）；`webRequest` 过滤模式接受注册为 `standard` 的自定义协议。
+- 未做：覆盖率表、`prepare.mjs`、场景测试等本包主体；更新器的 RSA 验签（内核 `crypto`，不阻塞）；渲染器启动。
