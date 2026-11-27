@@ -183,7 +183,6 @@ fn holds_svg(snapshot: &Snapshot, id: NodeId) -> bool {
 fn same_inputs(old: &Snapshot, new: &Snapshot, changes: &Changes) -> bool {
     !changes.restyled_all
         && changes.removed.is_empty()
-        && old.scroll_offsets == new.scroll_offsets
         && old.dom.focused == new.dom.focused
         && Arc::ptr_eq(&old.pseudo, &new.pseudo)
         && old.base_url == new.base_url
