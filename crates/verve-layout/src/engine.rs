@@ -10,7 +10,7 @@ use crate::chunks;
 use crate::display_list::DisplayList;
 use crate::fonts::FontRegistry;
 use crate::geometry::Geometry;
-use crate::incremental::{Step, UpdateStats, classify};
+use crate::incremental::{Step, UpdateStats, classify, install, reread};
 use crate::inline::query::{self, Placement, View};
 use crate::layout::{Laid, settle};
 use crate::measure::TextMeasurer;
@@ -181,12 +181,36 @@ impl LayoutEngine {
                     state.moved_by(snapshot);
                     return self.replace();
                 }
+                Step::Holders(holders) => {
+                    let rereads =
+                        reread(snapshot, &state.tree, &self.measurer, &self.fonts, &holders);
+                    if let Some(rereads) = rereads {
+                        let _layout = trace::span("layout", "layout");
+                        let State { mut tree, list, .. } =
+                            self.state.take().expect("the state was just read");
+                        self.stats.relayout_nodes = install(&mut tree, &self.measurer, rereads);
+                        return self.lay_out(snapshot, key, tree, Some(list));
+                    }
+                }
                 Step::Full => {}
             }
         }
         let _layout = trace::span("layout", "layout");
-        let mut tree = build(snapshot, &self.measurer, &self.fonts);
+        let tree = build(snapshot, &self.measurer, &self.fonts);
         self.stats.relayout_nodes = tree.boxes.len();
+        let before = self.state.as_ref().map(|state| state.list.clone());
+        self.lay_out(snapshot, key, tree, before)
+    }
+
+    /// Lays out `tree`, which stands for `snapshot`, and replaces what the engine keeps with the
+    /// result. `before` is the list the engine had, for the chunks that did not change.
+    fn lay_out(
+        &mut self,
+        snapshot: &Snapshot,
+        key: (u64, [u32; 2], u64),
+        mut tree: BoxTree,
+        before: Option<Arc<DisplayList>>,
+    ) -> bool {
         let laid = settle(&mut tree);
         let scroll = snapshot.scroll_offsets.clone();
         let placed = place(&tree, &laid, &scroll);
@@ -199,8 +223,8 @@ impl LayoutEngine {
             selection: &selection,
         };
         let drawings = svg::drawings(snapshot, &tree, &laid, &placed, &mut self.svg_cache);
-        let before = self.state.as_ref().map(|state| &*state.list);
-        let (built, rebuilt, reused) = list_for(&tree, &laid, &placed, &text, &drawings, before);
+        let (built, rebuilt, reused) =
+            list_for(&tree, &laid, &placed, &text, &drawings, before.as_deref());
         self.stats.rebuilt_chunks = rebuilt;
         self.stats.reused_chunks = reused;
         let list = self.adopt(built);
