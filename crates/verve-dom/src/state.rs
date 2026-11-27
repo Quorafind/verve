@@ -180,6 +180,10 @@ pub struct State {
     pub scroll_extents: HashMap<NodeId, [f32; 2]>,
     /// The revision and viewport the provider last laid the document out for.
     pub laid: Option<(u64, (f32, f32))>,
+    /// A scroll moved the boxes since the provider last put their rects here: what reads a rect
+    /// (`getBoundingClientRect`, a hit test, an intersection) has the provider place them again,
+    /// and what does not (`scrollTop`, `client*`, `offset*`, an engine query) is right as it is.
+    pub rects_stale: bool,
     pub scroll_offsets: HashMap<NodeId, [f32; 2]>,
     pub requests: Vec<Request>,
     /// The `FileList` each file input last answered `files` with, until its files change.
@@ -298,6 +302,7 @@ impl State {
             font_hook: None,
             scroll_extents: HashMap::new(),
             laid: None,
+            rects_stale: false,
             scroll_offsets: HashMap::new(),
             requests: Vec::new(),
             file_lists: HashMap::new(),

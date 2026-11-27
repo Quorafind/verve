@@ -612,7 +612,7 @@ fn resize_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>> {
         if !read_dom(context, |dom| dom.exists(node)) {
             continue;
         }
-        let now = super::element::painted(context, node);
+        let now = super::element::painted_size(context, node);
         if last.is_some_and(|l| l[2] == now.width && l[3] == now.height) {
             continue;
         }

@@ -4,8 +4,9 @@
 //! scroll container a person can scroll is a *frame*: [`PaintItem::PushScroll`] opens it, and the
 //! items until [`PaintItem::PopScroll`] are placed as if that container, and every frame outside
 //! it, were not scrolled. The replay moves them by minus the container's offset — the shell's own
-//! when it has scrolled since the list was made, otherwise the one the [`PaintItem::Scroller`] of
-//! the container holds — so a scroll changes that offset and nothing else in the list. Sticky
+//! when it has scrolled since the list was made, otherwise the one in [`DisplayList::scrolls`] —
+//! so a scroll changes that table and nothing else in the list: the engine makes the new list
+//! from the old one's items. Sticky
 //! boxes and `transform` translations, and the scrolling of containers that cannot be scrolled by
 //! hand, are already in the positions. Colours are straight (not premultiplied) sRGB
 //! `[r, g, b, a]` in `0..=1`.
@@ -40,6 +41,10 @@ pub struct DisplayList {
     /// that was not made by the engine, or whose items were changed since. Use
     /// [`DisplayList::chunks`] to read it.
     pub chunks: Vec<Chunk>,
+    /// How far each scroll container that is a frame ([`PaintItem::PushScroll`]) is scrolled, by
+    /// node; one that is not in it is at `[0, 0]`. This is where the offsets are: the items hold
+    /// none, so scrolling a frame makes no item different.
+    pub scrolls: HashMap<NodeId, [f32; 2]>,
 }
 
 /// Names a chunk across the lists one engine makes, so that a chunk is known again when the list
@@ -131,6 +136,7 @@ impl DisplayList {
             && self.rasters == other.rasters
             && self.vectors == other.vectors
             && self.root == other.root
+            && self.scrolls == other.scrolls
             && self
                 .items
                 .iter()
@@ -213,14 +219,6 @@ impl DisplayList {
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
         window: Option<Rect>,
     ) -> Walk<'_> {
-        let offsets: HashMap<NodeId, [f32; 2]> = self
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                PaintItem::Scroller { node, offset, .. } => Some((*node, *offset)),
-                _ => None,
-            })
-            .collect();
         let mut walk = Walk {
             placed: Vec::new(),
             frames: Vec::new(),
@@ -257,7 +255,7 @@ impl DisplayList {
                 PaintItem::PushScroll { node } => {
                     open.push(now);
                     let offset = offset_of(*node)
-                        .or_else(|| offsets.get(node).copied())
+                        .or_else(|| self.scrolls.get(node).copied())
                         .unwrap_or([0.; 2]);
                     now.shift = [now.shift[0] + offset[0], now.shift[1] + offset[1]];
                     walk.frames.push(Frame {
@@ -279,6 +277,12 @@ impl DisplayList {
                     clip: now.clip,
                     opacity: now.opacity,
                     frame: now.frame,
+                    listed: match item {
+                        PaintItem::Scroller { node, .. } => {
+                            self.scrolls.get(node).copied().unwrap_or([0.; 2])
+                        }
+                        _ => [0.; 2],
+                    },
                 }),
             }
         }
@@ -463,6 +467,8 @@ pub struct Placed<'a> {
     pub opacity: f32,
     /// The innermost scroll frame it is in, as an index into the walk's frame table.
     frame: Option<usize>,
+    /// For a [`PaintItem::Scroller`], the offset the list has for it.
+    listed: [f32; 2],
 }
 
 impl Placed<'_> {
@@ -499,7 +505,6 @@ impl Placed<'_> {
             node,
             viewport,
             content,
-            offset,
             scrollbar,
         } = self.item
         else {
@@ -509,7 +514,7 @@ impl Placed<'_> {
             (content[0] - viewport.width).max(0.),
             (content[1] - viewport.height).max(0.),
         ];
-        let wanted = offset_of(*node).unwrap_or(*offset);
+        let wanted = offset_of(*node).unwrap_or(self.listed);
         Some(ResolvedScroller {
             node: *node,
             viewport: self.in_window(*viewport),
@@ -640,14 +645,14 @@ pub enum PaintItem {
         cursor: Cursor,
         app_region: Option<AppRegionKind>,
     },
-    /// A box that scrolls, outside its own frame: where its viewport is, how big its content is, and
-    /// how far it is scrolled. The wheel scrolls the nearest one above the element under the
-    /// pointer that can move that way, and the next one out when it cannot.
+    /// A box that scrolls, outside its own frame: where its viewport is and how big its content
+    /// is (how far it is scrolled is [`DisplayList::scrolls`]). The wheel scrolls the nearest one
+    /// above the element under the pointer that can move that way, and the next one out when it
+    /// cannot.
     Scroller {
         node: NodeId,
         viewport: Rect,
         content: [f32; 2],
-        offset: [f32; 2],
         /// Whether the thin scrollbars are drawn (`scrollbar-width: none` leaves them out).
         scrollbar: bool,
     },
@@ -888,6 +893,7 @@ mod tests {
             vectors: Vec::new(),
             root: None,
             chunks: Vec::new(),
+            scrolls: HashMap::new(),
         };
         let none = |_: NodeId| None;
         assert_eq!(list.hit_test(2., 2., &none), Some(1));
@@ -914,7 +920,6 @@ mod tests {
                     node: 9,
                     viewport: port,
                     content: [300., 100.],
-                    offset: [120., 0.],
                     scrollbar: true,
                 },
             ],
@@ -922,6 +927,7 @@ mod tests {
             vectors: Vec::new(),
             root: None,
             chunks: Vec::new(),
+            scrolls: HashMap::from([(9, [120., 0.])]),
         };
         let own = |_: NodeId| None;
         // At the list's own offset the box (150..160 in the frame) is at 30..40 in the window.
@@ -939,14 +945,12 @@ mod tests {
 
     #[test]
     fn the_wheel_scrolls_the_nearest_container_that_can_move_and_chains_outwards() {
-        let scroller =
-            |node: NodeId, size: f32, content: [f32; 2], offset: [f32; 2]| PaintItem::Scroller {
-                node,
-                viewport: Rect::new(0., 0., size, size),
-                content,
-                offset,
-                scrollbar: true,
-            };
+        let scroller = |node: NodeId, size: f32, content: [f32; 2]| PaintItem::Scroller {
+            node,
+            viewport: Rect::new(0., 0., size, size),
+            content,
+            scrollbar: true,
+        };
         let area = |node: NodeId, size: f32| PaintItem::Hitbox {
             node,
             bounds: Rect::new(0., 0., size, size),
@@ -962,14 +966,15 @@ mod tests {
                 area(1, 100.),
                 PaintItem::PushScroll { node: 1 },
                 area(2, 50.),
-                scroller(2, 50., [50., 100.], [0., 50.]),
+                scroller(2, 50., [50., 100.]),
                 PaintItem::PopScroll,
-                scroller(1, 100., [100., 400.], [0., 0.]),
+                scroller(1, 100., [100., 400.]),
             ],
             rasters: Vec::new(),
             vectors: Vec::new(),
             root: None,
             chunks: Vec::new(),
+            scrolls: HashMap::from([(2, [0., 50.])]),
         };
         let own = |_: NodeId| None;
         // Down: the inner one is at its end, so the outer takes it.
@@ -1006,6 +1011,7 @@ mod tests {
             vectors: Vec::new(),
             root: None,
             chunks: Vec::new(),
+            scrolls: HashMap::new(),
         };
         let seen: Vec<f32> = list
             .placed(&|_| None)

@@ -279,6 +279,12 @@ impl RendererGuest {
         }
     }
 
+    /// The first element `selector` matches: what a shell's hit test would name as the target of
+    /// an input over it.
+    pub fn find(&mut self, selector: &str) -> Option<verve_dom::NodeId> {
+        verve_dom::host::with_dom(self.runtime.context(), |dom| dom.query(dom.body, selector))
+    }
+
     /// A person's click on the first element `selector` matches; `false` if there is none.
     /// P24/P32 bring the pointer itself, and this stays for shells that have no pointer.
     pub fn click(&mut self, selector: &str) -> bool {

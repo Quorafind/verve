@@ -15,7 +15,8 @@ use crate::inline::query::{self, Placement, View};
 use crate::layout::{Laid, settle};
 use crate::measure::TextMeasurer;
 use crate::paint::{self, Text};
-use crate::place::{Placed, padding_box, place};
+use crate::place::{self, Placed, padding_box, place};
+use crate::props::Position;
 use crate::shaping::CachedMeasurer;
 use crate::svg::{self, Drawing};
 use crate::trace;
@@ -58,10 +59,15 @@ struct State {
     key: (u64, [u32; 2], u64),
     /// The document the boxes were made from, for the text of its nodes.
     snapshot: Snapshot,
-    /// The lines of every block of inline content, placed on the screen.
-    blocks: Vec<Placement>,
-    /// The border box of an inline element on each line it has content on.
-    spans: HashMap<NodeId, Vec<Rect>>,
+    /// Where the boxes are on the screen and what the questions about geometry read: worked out
+    /// when first asked, so that a scroll that moves frames only does not place the boxes.
+    located: OnceLock<Located>,
+    /// How far each box was scrolled (clamped) when the list was made, by box; and which boxes
+    /// are frames. A scroll that moves frames only is a new table of offsets over the same items.
+    offsets: Vec<[f32; 2]>,
+    frames: Vec<bool>,
+    /// Whether any box is sticky: where it sticks depends on the offsets, so it is in the items.
+    sticky: bool,
     /// The same in layout coordinates (neither scrolled nor moved by a `transform`), worked out
     /// when `offset*` first asks for an inline element or what holds one.
     lines: OnceLock<HashMap<NodeId, Vec<Rect>>>,
@@ -73,14 +79,37 @@ struct State {
     laid: Laid,
     /// The offsets scroll containers were asked to be at.
     scroll: HashMap<NodeId, [f32; 2]>,
-    placed: Placed,
-    rects: HashMap<NodeId, Rect>,
     /// The inline SVGs, by box.
     drawings: HashMap<usize, Drawing>,
     list: Arc<DisplayList>,
 }
 
+/// The boxes of a layout where the offsets put them.
+struct Located {
+    placed: Placed,
+    /// The lines of every block of inline content, placed on the screen.
+    blocks: Vec<Placement>,
+    /// The border box of an inline element on each line it has content on.
+    spans: HashMap<NodeId, Vec<Rect>>,
+    rects: HashMap<NodeId, Rect>,
+}
+
 impl State {
+    fn located(&self) -> &Located {
+        self.located.get_or_init(|| {
+            let placed = place(&self.tree, &self.laid, &self.scroll);
+            let blocks = placements(&self.tree, &self.laid, |index| placed.rect[index]);
+            let spans = query::span_rects(&blocks);
+            let rects = rects_of(&self.tree, &self.laid, &placed, &spans, &self.drawings);
+            Located {
+                placed,
+                blocks,
+                spans,
+                rects,
+            }
+        })
+    }
+
     /// Takes the scroll offsets of `snapshot` as the ones to place the boxes with. Answers whether
     /// they are not the ones the boxes were placed with.
     fn moved_by(&mut self, snapshot: &Snapshot) -> bool {
@@ -167,7 +196,7 @@ impl LayoutEngine {
             }
             state.snapshot_offsets = snapshot.scroll_offsets.clone();
             state.scroll = snapshot.scroll_offsets.clone();
-            return self.replace();
+            return self.scroll();
         }
         if let Some(state) = &mut self.state
             && (state.key.1, state.key.2) == (key.1, key.2)
@@ -180,7 +209,7 @@ impl LayoutEngine {
             ) {
                 Step::Skip => {
                     state.adopt(snapshot, key);
-                    return state.moved_by(snapshot) && self.replace();
+                    return state.moved_by(snapshot) && self.scroll();
                 }
                 Step::Paint(patches) => {
                     for (index, props) in patches {
@@ -238,20 +267,30 @@ impl LayoutEngine {
         self.stats.reused_chunks = reused;
         let list = self.adopt(built);
         let spans = query::span_rects(&blocks);
+        let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
+        let sticky = tree
+            .boxes
+            .iter()
+            .any(|node| node.props.position == Position::Sticky);
         self.state = Some(State {
             key,
             snapshot: snapshot.clone(),
-            rects: rects_of(&tree, &laid, &placed, &spans, &drawings),
+            located: OnceLock::from(Located {
+                rects: rects_of(&tree, &laid, &placed, &spans, &drawings),
+                placed,
+                blocks,
+                spans,
+            }),
+            offsets,
+            frames,
+            sticky,
             lines: OnceLock::new(),
             drawings,
-            blocks,
-            spans,
             ranks,
             snapshot_offsets: snapshot.scroll_offsets.clone(),
             tree,
             laid,
             scroll,
-            placed,
             list,
         });
         self.measurer.finish_layout();
@@ -287,6 +326,7 @@ impl LayoutEngine {
         let old = state.list.chunks();
         let changed = built.chunks.len() != old.len()
             || built.items.len() != state.list.items.len()
+            || built.scrolls != state.list.scrolls
             || built
                 .chunks
                 .iter()
@@ -298,16 +338,61 @@ impl LayoutEngine {
             state.list
         };
         let spans = query::span_rects(&blocks);
+        let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
         self.state = Some(State {
-            rects: rects_of(&state.tree, &state.laid, &placed, &spans, &state.drawings),
-            blocks,
-            spans,
-            placed,
+            located: OnceLock::from(Located {
+                rects: rects_of(&state.tree, &state.laid, &placed, &spans, &state.drawings),
+                placed,
+                blocks,
+                spans,
+            }),
+            offsets,
+            frames,
             list,
             ..state
         });
         self.measurer.finish_layout();
         changed
+    }
+
+    /// Takes the scroll offsets in `state.scroll` for the ones the boxes are at. When only boxes
+    /// that are frames moved, and no sticky box can be painted differently for it (a selection
+    /// cannot: its rects are relative to their block, which the painter shifts by the box's place),
+    /// the new list is the old one with a new table of offsets: no chunk is made again and the
+    /// boxes are not placed (what asks where they are does that when it is asked). Anything
+    /// else is [`LayoutEngine::replace`]. Answers whether the list changed.
+    fn scroll(&mut self) -> bool {
+        let Some(state) = &self.state else {
+            return false;
+        };
+        if state.sticky {
+            return self.replace();
+        }
+        let (offsets, frames) = place::scrolling(&state.tree, &state.laid, &state.scroll);
+        let moved = offsets
+            .iter()
+            .zip(&state.offsets)
+            .enumerate()
+            .filter(|(_, (now, was))| now != was)
+            .map(|(index, _)| index);
+        if frames != state.frames || moved.clone().any(|index| !frames[index]) {
+            return self.replace();
+        }
+        if moved.count() == 0 {
+            return false;
+        }
+        let scrolls = scroll_table(&state.tree, &frames, &offsets);
+        let mut list = (*state.list).clone();
+        list.scrolls = scrolls;
+        let list = self.adopt(list);
+        self.stats.rebuilt_chunks = 0;
+        self.stats.reused_chunks = list.chunks().len();
+        if let Some(state) = &mut self.state {
+            state.list = list;
+            state.offsets = offsets;
+            state.located = OnceLock::new();
+        }
+        true
     }
 
     /// Sets the document's selection: the display list shows it from now on. Answers whether the
@@ -351,12 +436,25 @@ impl LayoutEngine {
         Arc::new(list)
     }
 
+    /// Whether the boxes have been placed since the last update or scroll: what asks where they
+    /// are (`rects`, `offset*`, `scrollIntoView`) does that when it is first asked, so a scroll
+    /// nobody asks about leaves this false.
+    pub fn is_placed(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|state| state.located.get().is_some())
+    }
+
     /// The border box of every element that has a box, in viewport coordinates (scrolling and
     /// `transform` applied).
     pub fn rects(&self) -> impl Iterator<Item = (NodeId, Rect)> + '_ {
-        self.state
-            .iter()
-            .flat_map(|state| state.rects.iter().map(|(node, rect)| (*node, *rect)))
+        self.state.iter().flat_map(|state| {
+            state
+                .located()
+                .rects
+                .iter()
+                .map(|(node, rect)| (*node, *rect))
+        })
     }
 
     /// The `client*` box of an element: its padding box (the scrollbars overlay, so they take
@@ -379,7 +477,7 @@ impl LayoutEngine {
             snapshot: &state.snapshot,
             tree: &state.tree,
             laid: &state.laid,
-            sticky: &state.placed.sticky,
+            sticky: &state.located().placed.sticky,
             lines: &state.lines,
             fill: &fill,
         })
@@ -387,13 +485,17 @@ impl LayoutEngine {
 
     /// One element's border box.
     pub fn rect(&self, node: NodeId) -> Option<Rect> {
-        self.state.as_ref()?.rects.get(&node).copied()
+        self.state.as_ref()?.located().rects.get(&node).copied()
     }
 
     /// The boxes of an element that `getClientRects` lists: one for a block-level element, and
     /// for an inline element one on each line it has content on.
     pub fn client_rects(&self, node: NodeId) -> Vec<Rect> {
-        match self.state.as_ref().and_then(|state| state.spans.get(&node)) {
+        match self
+            .state
+            .as_ref()
+            .and_then(|state| state.located().spans.get(&node))
+        {
             Some(lines) => lines.clone(),
             None => self.rect(node).into_iter().collect(),
         }
@@ -412,6 +514,7 @@ impl LayoutEngine {
     pub fn fragments(&self) -> impl Iterator<Item = (NodeId, Vec<Rect>)> + '_ {
         self.state.iter().flat_map(|state| {
             state
+                .located()
                 .spans
                 .iter()
                 .map(|(node, rects)| (*node, rects.clone()))
@@ -446,7 +549,7 @@ impl LayoutEngine {
         View {
             snapshot: &state.snapshot,
             measurer: &*self.measurer,
-            blocks: &state.blocks,
+            blocks: &state.located().blocks,
             ranks: &state.ranks,
         }
     }
@@ -455,8 +558,9 @@ impl LayoutEngine {
     pub fn scroll_extent(&self, node: NodeId) -> Option<[f32; 2]> {
         let state = self.state.as_ref()?;
         let index = *state.tree.by_node.get(&node)?;
-        Some(if state.placed.scrolls(&state.tree, index) {
-            state.placed.content[index]
+        let located = state.located();
+        Some(if place::scrolls(&state.tree, index) {
+            located.placed.content[index]
         } else {
             state.laid.scroll_size(index)
         })
@@ -466,7 +570,7 @@ impl LayoutEngine {
     pub fn scroll_offset(&self, node: NodeId) -> [f32; 2] {
         self.state
             .as_ref()
-            .and_then(|state| Some(state.placed.offset[*state.tree.by_node.get(&node)?]))
+            .and_then(|state| Some(state.offsets[*state.tree.by_node.get(&node)?]))
             .unwrap_or([0.; 2])
     }
 
@@ -474,7 +578,7 @@ impl LayoutEngine {
     pub fn scroll_offsets(&self) -> HashMap<NodeId, [f32; 2]> {
         self.state
             .as_ref()
-            .map(|state| state.placed.offsets(&state.tree))
+            .map(|state| place::offsets(&state.tree, &state.offsets))
             .unwrap_or_default()
     }
 
@@ -485,10 +589,10 @@ impl LayoutEngine {
         let state = self.state.as_ref()?;
         let index = *state.tree.by_node.get(&node)?;
         let lines = state.tree.inline[index].as_deref()?;
-        let rect = state.placed.rect[index];
+        let rect = state.located().placed.rect[index];
         let [top, _, _, left] = state.laid.border[index];
         let [pad_top, _, _, pad_left] = state.laid.padding[index];
-        let offset = state.placed.offset[index];
+        let offset = state.offsets[index];
         let at = (
             x - (rect.x + left + pad_left) + offset[0],
             y - (rect.y + top + pad_top) + offset[1],
@@ -503,7 +607,7 @@ impl LayoutEngine {
         let state = self.state.as_ref()?;
         let index = *state.tree.by_node.get(&node)?;
         let pitch = crate::controls::list_pitch(&state.snapshot, node)?;
-        let rect = state.placed.rect[index];
+        let rect = state.located().placed.rect[index];
         let [border_top, _, border_bottom, _] = state.laid.border[index];
         let [pad_top, _, pad_bottom, _] = state.laid.padding[index];
         let height = rect.height - border_top - border_bottom - pad_top - pad_bottom;
@@ -529,7 +633,7 @@ impl LayoutEngine {
         };
         let [pad_top, pad_right, _, pad_left] = state.laid.padding[index];
         let client = state.laid.client(index);
-        let current = state.placed.offset[index];
+        let current = state.offsets[index];
         let multiline = state.snapshot.dom.get(node).and_then(|n| n.tag()) == Some("textarea");
         let mut wanted = current;
         if multiline {
@@ -569,7 +673,7 @@ impl LayoutEngine {
         let Some(before) = self
             .state
             .as_ref()
-            .map(|state| state.placed.offsets(&state.tree))
+            .map(|state| place::offsets(&state.tree, &state.offsets))
         else {
             return Vec::new();
         };
@@ -606,14 +710,14 @@ impl LayoutEngine {
         let Some(&index) = state.tree.by_node.get(&node) else {
             return;
         };
-        if !state.placed.scrolls(&state.tree, index) {
+        if !place::scrolls(&state.tree, index) {
             return;
         }
         state.scroll.insert(node, offset);
-        self.replace();
+        self.scroll();
         // What is kept is where the box came to rest, not where it was asked to go.
         if let Some(state) = &mut self.state {
-            state.scroll.insert(node, state.placed.offset[index]);
+            state.scroll.insert(node, state.offsets[index]);
         }
     }
 
@@ -641,10 +745,16 @@ impl LayoutEngine {
             let port = if Some(index) == state.tree.html {
                 Rect::new(0., 0., state.tree.viewport.0, state.tree.viewport.1)
             } else {
-                padding_box(&state.tree, &state.laid, state.placed.rect[index], index).0
+                padding_box(
+                    &state.tree,
+                    &state.laid,
+                    state.located().placed.rect[index],
+                    index,
+                )
+                .0
             };
-            let shown = state.placed.rect[target];
-            let current = state.placed.offset[index];
+            let shown = state.located().placed.rect[target];
+            let current = state.offsets[index];
             let wanted = [
                 aligned(
                     inline,
@@ -729,8 +839,23 @@ fn list_for(
         vectors,
         root,
         chunks,
+        scrolls: scroll_table(tree, &placed.frame, &placed.offset),
     };
     (list, rebuilt, reused)
+}
+
+/// How far each frame is scrolled, by node.
+fn scroll_table(
+    tree: &BoxTree,
+    frames: &[bool],
+    offsets: &[[f32; 2]],
+) -> HashMap<NodeId, [f32; 2]> {
+    tree.boxes
+        .iter()
+        .zip(frames.iter().zip(offsets))
+        .filter(|(_, (frame, _))| **frame)
+        .map(|(node, (_, offset))| (node.node, *offset))
+        .collect()
 }
 
 fn rects_of(

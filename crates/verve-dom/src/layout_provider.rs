@@ -200,15 +200,27 @@ impl Document {
         hook(x, y)
     }
 
-    /// Lays the document out now if it changed since the provider last did. Nothing happens
-    /// without a provider.
+    /// What the provider laid out is not what the page shows any more, though the document did
+    /// not change (a scroll moved the boxes): the rects are stale, and the next read of a rect
+    /// (`getBoundingClientRect`, a hit test) asks the provider again; nothing is worked out until
+    /// then. What a scroll leaves as it was (`scrollTop`, `client*`, `offset*`, the extents) is
+    /// answered without the provider, and [`Document::ensure_layout`] does nothing for it. The
+    /// caret a script could have read is dropped, as [`Document::set_layout`] does.
+    pub fn invalidate_layout(&self) {
+        let mut state = self.state.borrow_mut();
+        state.rects_stale = true;
+        state.editing.caret = None;
+    }
+
+    /// Lays the document out now if it changed since the provider last did: what a scroll alone
+    /// does not ([`Document::invalidate_layout`]). Nothing happens without a provider.
     pub fn ensure_layout(&self) {
         refresh(&self.state);
     }
 
-    /// The state with its geometry up to date: what a read of geometry goes through.
+    /// The state with its rects up to date: what a read of a rect goes through.
     pub(crate) fn laid(&self) -> Ref<'_, State> {
-        refresh(&self.state);
+        refresh_rects(&self.state);
         self.state.borrow()
     }
 
@@ -232,13 +244,27 @@ impl Document {
             state.fragments = layout.fragments.into_iter().collect();
             state.svg_boxes = layout.svg_boxes.into_iter().collect();
             state.laid = Some(key);
+            state.rects_stale = false;
         }
         // The drawer has yet to hear what changed.
         self.view.borrow_mut().carried.merge(update.changes);
     }
 }
 
-/// Asks the layout provider, if there is one, to lay the document out when it is out of date.
+/// [`refresh`] for what reads a rect: the provider also places the boxes again when a scroll
+/// moved them since.
+pub(crate) fn refresh_rects(state: &Shared) {
+    {
+        let mut state = state.borrow_mut();
+        if state.rects_stale && state.layout_hook.is_some() {
+            state.laid = None;
+        }
+    }
+    refresh(state);
+}
+
+/// Asks the layout provider, if there is one, to lay the document out when it is out of date by
+/// what the document changed (a scroll alone is not that: see [`refresh_rects`]).
 pub(crate) fn refresh(state: &Shared) {
     let hook = state.borrow().layout_hook.clone();
     if let Some(hook) = hook {
@@ -251,8 +277,18 @@ pub(crate) fn fragments_of(context: &Context, node: NodeId) -> Option<Vec<Rect>>
     fresh(context).borrow().fragments.get(&node).cloned()
 }
 
-/// The state of `context`'s document with its geometry up to date.
+/// The state of `context`'s document with its rects up to date: what a read of a rect goes
+/// through.
 pub(crate) fn fresh(context: &Context) -> Shared {
+    let state = shared(context);
+    refresh_rects(&state);
+    state
+}
+
+/// The state with what the document's changes move up to date, and what a scroll moves not: for
+/// a read of what a scroll leaves as it was (`scrollTop`, `client*`, `offset*`, the extents, a
+/// question the engine answers itself).
+pub(crate) fn fresh_unscrolled(context: &Context) -> Shared {
     let state = shared(context);
     refresh(&state);
     state

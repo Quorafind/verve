@@ -321,16 +321,19 @@ impl Document {
     }
 
     fn caret_rect_of(&self, target: NodeId) -> Option<Rect> {
-        let state = self.state.borrow();
-        let range = state.dom.selection().map(|(r, _)| r);
-        if let (Some(range), Some(hook)) = (range, state.range_hook.clone())
-            && !state.dom.is_character_data(target)
-            && state.dom.contains(target, range.start.0)
-            && let Some(rect) = hook(range.start, range.end).into_iter().next()
         {
-            return Some(rect);
+            let state = self.state.borrow();
+            let range = state.dom.selection().map(|(r, _)| r);
+            if let (Some(range), Some(hook)) = (range, state.range_hook.clone())
+                && !state.dom.is_character_data(target)
+                && state.dom.contains(target, range.start.0)
+                && let Some(rect) = hook(range.start, range.end).into_iter().next()
+            {
+                return Some(rect);
+            }
         }
-        state.rects.get(&target).copied()
+        // The element's own box: a rect, so the boxes are placed again if a scroll moved them.
+        self.laid().rects.get(&target).copied()
     }
 
     fn composition_target_in(&self, state: &crate::state::State) -> Option<NodeId> {

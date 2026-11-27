@@ -293,15 +293,16 @@ fn a_scroll_container_with_overflow_gets_a_scroller_that_follows_scrolling() {
                <div id="fits" style="overflow:auto;width:100px;height:100px"><div style="height:50px"></div></div>
                <div id="quiet" style="overflow:auto;scrollbar-width:none;width:100px;height:100px"><div style="height:300px"></div></div>"#,
         );
+        // Where a box is scrolled is in the list's table of offsets, not in its items.
         let scroller = |page: &Laid, id: &str| {
+            let offset = page.list().scrolls.get(&page.node(id)).copied();
             page.items_of(id).into_iter().find_map(|item| match item {
                 PaintItem::Scroller {
                     viewport,
                     content,
-                    offset,
                     scrollbar,
                     ..
-                } => Some((viewport, content, offset, scrollbar)),
+                } => Some((viewport, content, offset.unwrap_or([0.; 2]), scrollbar)),
                 _ => None,
             })
         };
@@ -322,15 +323,9 @@ fn a_scroll_container_with_overflow_gets_a_scroller_that_follows_scrolling() {
         let moved = page.scroll_to("s", 0., 500.);
         assert_eq!(moved, vec![(page.node("s"), [0., 200.])]);
         assert_eq!(scroller(&page, "s").map(|s| s.2), Some([0., 200.]));
-        // A scroll changes the offset the scroller holds and nothing else in the list.
-        let without_scrollers = |list: &verve_layout::DisplayList| {
-            list.items
-                .iter()
-                .filter(|item| !matches!(item, PaintItem::Scroller { .. }))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(without_scrollers(&before), without_scrollers(&page.list()));
+        // A scroll changes the table of offsets and nothing else in the list.
+        assert_eq!(before.items, page.list().items);
+        assert_ne!(before.scrolls, page.list().scrolls);
         assert!(!Arc::ptr_eq(&before, &page.list()));
         assert!(page.list().revision > before.revision);
         // Nothing moves a second time, and a scroll up is clamped at the top.
