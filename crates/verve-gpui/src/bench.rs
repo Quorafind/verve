@@ -123,10 +123,12 @@ impl Page {
 }
 
 fn report(what: &str, mut times: Vec<f32>) {
+    // The first iteration alone: a one-off cost of the first run shows apart from a real path.
+    let first = times.first().copied().unwrap_or(0.);
     let (p50, p95) = (percentile(&mut times, 0.5), percentile(&mut times, 0.95));
     let max = times.last().copied().unwrap_or(0.);
     println!(
-        "{what}: n {} p50 {p50:.3} ms p95 {p95:.3} ms max {max:.3} ms",
+        "{what}: n {} p50 {p50:.3} ms p95 {p95:.3} ms max {max:.3} ms (first {first:.3} ms)",
         times.len()
     );
 }
@@ -259,6 +261,9 @@ fn hover_latency() {
                 .engine
                 .update_with_stats(&update.snapshot, &update.changes);
             renderer.push(millis(began.elapsed()));
+            // The chunk repaint ran: something changed, a chunk was made again, nothing moved
+            // and no box was laid out (a `Skip` would change nothing).
+            assert!(stats.changed && stats.rebuilt_chunks >= 1, "step {n}");
             assert_eq!(stats.relayout_nodes, 0, "step {n}");
             assert!(!stats.moved, "step {n}");
             let began = Instant::now();
@@ -268,6 +273,49 @@ fn hover_latency() {
         }
         report("hover_latency renderer (hover, restyle, repaint)", renderer);
         report("hover_latency shell plan", shell);
+    });
+}
+
+/// A scroll and the first hover after it, which is where the boxes are not placed: the hover
+/// paints its chunks from the places of the last layout and places nothing.
+#[test]
+#[ignore = "timing: run in release"]
+fn hover_after_a_scroll_latency() {
+    on_thread(|| {
+        let (mut page, _) = Page::build();
+        let mut times = Vec::new();
+        for n in 0..FRAMES {
+            page.runtime
+                .eval(&format!(
+                    "document.getElementById('list').scrollTop = {};",
+                    (n + 1) * 29
+                ))
+                .expect("the page scrolls");
+            let update = page.document.update();
+            page.engine.update(&update.snapshot, &update.changes);
+            // The row under (400, 300) once scrolled.
+            let row = (300 + (n + 1) * 29) / 29 + 1;
+            let target = {
+                let dom = page.document.dom();
+                dom.query(dom.document, &format!("#list .row:nth-child({row})"))
+                    .expect("a row")
+            };
+            let began = Instant::now();
+            page.document
+                .hover(&mut page.runtime, Some(target), &Pointer::default());
+            let update = page.document.update();
+            let stats = page
+                .engine
+                .update_with_stats(&update.snapshot, &update.changes);
+            times.push(millis(began.elapsed()));
+            assert!(stats.changed && stats.rebuilt_chunks >= 1, "step {n}");
+            assert!(!stats.moved, "step {n}");
+            assert!(
+                !page.engine.is_placed(),
+                "the hover at step {n} placed the page"
+            );
+        }
+        report("hover_after_a_scroll_latency renderer", times);
     });
 }
 
