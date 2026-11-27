@@ -351,7 +351,7 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 ### 检查点 3（`.asar` 参数与拖放）
 
 - `electron <file.asar>` 与 `electron <file.asar>\sub` 把归档当文件夹运行（`launcher::target_of` 经 `verve-asar` 的 overlay 看路径；观测与错误见第 12.1 节）。`package.json` 解析不了的文件夹或归档现在报 `Unable to parse …`（文件夹原先悄悄忽略）。名为 `.asar` 却不是归档的文件仍按脚本处理（Electron 的 `fs` 如此）。单元测试在 `launcher.rs`，无头测试 `hello_packed_in_an_asar_runs_as_the_folder_does` 用 `tests/electron/packed/hello.asar`（`asar-pack.mjs` 打的）。以这种方式起的归档不校验文件摘要。
-- 默认应用的拖放：Electron 39.8.10 的默认应用没有（第 12.2 节），所以是 Verve 的增补：欢迎页（仅它，带 `nodeIntegration`）的脚本在收到 `.asar`/文件夹/`package.json` 时 `spawn(process.execPath, [路径])`，1.5 秒内失败就把 stderr 显示在页面上，否则关闭窗口。**先前写的「无头壳不能合成带路径的系统拖放」不对**：`HeadlessShell::drag_enter`/`drop_at` 能拖真实路径，检查点 4 补了自动化测试（`crates/verve-gpui/tests/welcome_drop.rs`）；只剩「活过 1.5 秒的真应用把窗口关掉」这一路要人工看。
+- 默认应用的拖放：Electron 39.8.10 的默认应用没有（第 12.2 节），所以是 Verve 的增补：欢迎页（仅它，带 `nodeIntegration`）的脚本在收到 `.asar`/文件夹/`package.json` 时（检查点 7 起）经 IPC 请主进程 `spawn(process.execPath, [路径])`，1.5 秒内失败就把 stderr 显示在页面上，否则关闭窗口。**先前写的「无头壳不能合成带路径的系统拖放」不对**：`HeadlessShell::drag_enter`/`drop_at` 能拖真实路径，检查点 4 补了自动化测试（`crates/verve-gpui/tests/welcome_drop.rs`）；只剩「活过 1.5 秒的真应用把窗口关掉」这一路要人工看。
 
 
 ### 最终（新 release exe 上的实测与手工项）
@@ -419,3 +419,10 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 - **S2**：目录、打不开的名字现在是 `Invalid package`（应用能捕获），不是会结束进程的完整性 FATAL；启动时仍是 `Unable to find a valid app`。
 - **S3**：`VERVE_STDERR_FILE` 的文件还必须只有一个链接（`nNumberOfLinks`/`st_nlink`，在打开的句柄上查，所以查的就是写的那个文件）；测试在 `log::tests::only_an_existing_empty_plain_file_takes_standard_error`。页面对 `EEXIST` 说出错误，不停在「Starting …」。**接受的残余**：以管理员身份（UAC）启动的进程的环境来自 `HKCU\Environment`，父进程号也是已知的，所以 pid 与临时目录的检查拦不住它；剩下的影响是把应用的 stderr 追加到一个已存在、为空、只有一个链接的普通文件上，打开时不新建、不截断、不跟随最后一级链接。目录里被 junction 换掉的竞态（检查与打开之间）也接受。
 - 没有运行任何测试（只编译）；Linux/macOS 的分支没有编译过。
+
+### 检查点 7（中心运行之后）
+
+- **挂起**：`AsarOverlay::slot` 在 `if let` 的头里取了 `slots()` 的锁，体里又取一次，自己等自己（`another_spelling_of_an_opened_archive_…` 因此挂了 45 分钟）。锁只取一次。凡是占着文件（共享模式 0）或建 junction 的测试都放在看门狗（`bounded`，20 秒）下，超时就失败，不再卡住整个运行。
+- **占着文件的测试**：`an_app_asar_nobody_can_open_…` 先取记录、再占文件。
+- **夹具**：`pack_asar` 像 `@electron/asar` 一样给每个文件写完整的 `integrity`（SHA256、hash、blockSize、blocks）；受校验的归档里没有它的打包文件在 Electron 里同样失败。
+- **拖放根本没通**：页面的领域没有 `child_process`，每次拖放都是 `ENOSYS`。现在页面只经 IPC（`verve:start-app`）把路径交给主进程脚本（`launcher::welcome_main_script`），由它校验、建 stderr 文件、起进程并把结果回给页面；主进程被授予 `child_process`（先前 `Permissions::all()` 不含它，Electron 应用的主进程因此也起不了程序）。在调试构建上用一个无头应用载入同一份主进程脚本、从页面 `invoke` 过：回的是启动器自己的 `Unable to find Electron app at <文件夹>`。`welcome_drop.rs` 现在在主进程里设 `process.execPath`。**这个测试本身仍没有运行**（不允许 `cargo test`）。
