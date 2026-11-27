@@ -243,4 +243,27 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 
 ## 状态
 
-（实现者完成后填写）
+### 检查点 1（步骤 1、2 完成；步骤 3–5 待做）
+
+**已做**
+
+- 步骤 1：`crates/verve-electron-npm/` 里有 `@verve/electron`（`electron/`）、平台包模板（`platform/package.json`）、`scripts/assemble-npm.mjs`（组装主包与平台包、算 `checksums.json`、取官方 `electron.d.ts`）、`scripts/assemble-dist.mjs` 与 `scripts/asar-pack.mjs`（`dist/` 布局与 `default_app.asar`；asar 写入器是 Node 脚本，构建机只需 Node，`verve-asar` 目前只有读取端）。逐文件对照与「复制 dist/」的选择见 1.1。
+  在 electron-quick-start 副本里用本地 tgz 安装：`require('electron')` 给出 `node_modules/electron/dist/electron.exe`；`npx --no-install electron .` 启动应用（退出码 0；应用 `app.exit(7)` 时 npx 也以 7 退出）；向 `cli.js` 发 `SIGINT`/`SIGTERM` 后子进程结束，`cli.js` 打印 `<exe> exited with signal SIGINT` 并以 1 退出（与官方规则相同，`cli.js` 与官方字节相同）。
+- 步骤 2：`crates/verve-gpui/build.rs` 用 `embed-resource` 3.0.12 把 `resources/windows/electron.rc`（图标、VERSIONINFO）链接进 `electron` 二进制。选它不选 `winresource`：GPUI 的依赖图里已经有它，`Cargo.lock` 只多一条依赖边，不增加任何 crate；两者都只是构建依赖，运行时零依赖。
+  fuse 段在 `crates/verve-electron/src/fuses.rs`：`#[used]` + `link_section`（PE `.fuses`、Mach-O `__DATA,__fuses`、ELF `.fuses`），`Fuses::embedded()` 用 `read_volatile` 读。`launcher::boot`（经 `boot_with`）遵守 `OnlyLoadAppFromAsar` 与 `EnableEmbeddedAsarIntegrityValidation`（`integrity.rs`：读 `INTEGRITY/ELECTRONASAR` 资源或 `Info.plist`，比对 `Archive::header_hash()`）；`Env::from_process_under` 与 `forget_ignored_env` 处理 `RunAsNode`、`EnableNodeOptionsEnvironmentVariable`；`unsupported_switch_warnings` 处理 `EnableNodeCliInspectArguments`。
+  `crates/verve-gpui/tests/release_exe.rs`（读 `VERVE_RELEASE_EXE`，默认忽略）在 release 的 `electron.exe` 里找哨兵（恰好一份，版本 1，长度 8，`10110001`）、VERSIONINFO 的各字符串、清单、`.fuses`/`.rsrc` 节与 GUI 子系统。
+
+**观测（Electron 39.8.10，Windows；`@electron/fuses` 2.1.3；Node 22.21.1，npm 10.9.4）**：fuse 线格式、各 fuse 关掉后的行为、完整性记录的资源名与三种 FATAL 信息，都已写进第 7 节。
+
+**偏离与备注**
+
+- 图标 `crates/verve-gpui/resources/windows/electron.ico` 是**占位**：蓝紫渐变圆角方块上的白色 V（16/32/48/256，PNG 图像，6,296 字节），原创，请用户换成正式图标。
+- `electron` 现在是 Windows **GUI 子系统**程序（契约第 6 节要求，避免从资源管理器启动时弹控制台）。`--version`、`--help`、错误信息、`--headless` 与 `ELECTRON_RUN_AS_NODE` 先调 `attach_parent_console`，输出仍到终端；重定向到管道时不受影响。Node 模式下从终端读 stdin 未接（管道 stdin 可用）。
+- P10 原来对打包形态总是校验 `app.asar` 的文件摘要；现在只在 `EnableEmbeddedAsarIntegrityValidation` 开时校验（Electron 如此），默认构建不开。
+- `EnableCookieEncryption`、`GrantFileProtocolExtraPrivileges`：值可由 `Fuses::embedded().is_enabled(..)` 读到，但没有接线——P16 的 cookie 罐现在明文落盘（`hub/cookies.rs`），`file:` 权限没有对应的开关。已记录，留给 P16 的后续。
+- Verve 不读 `NODE_OPTIONS`，所以该 fuse 开时没有可遵守的行为；关时只是像 Electron 一样把两个变量从环境里删掉。
+- 完整性失败的退出码：Electron 是 `0xFFFF7003`，Verve 保持 P10 的 1。
+
+**手工检查清单**：在资源管理器里看 `electron.exe` 的属性页（图标、详细信息页的版本字段）；从资源管理器双击 `electron.exe` 不应弹控制台；真实 Ctrl+C（本机自动化环境里的控制台事件被屏蔽，只测了向 `cli.js` 发信号这一路）。
+
+**还没做**：步骤 3（三平台 `dist/` 组装与 release 二进制上的验证）、步骤 4（第 5 节各行实测）、步骤 5（`replace-installed-app.md`、workflow、路径 B）。
