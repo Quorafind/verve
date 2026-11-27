@@ -11,7 +11,7 @@ use super::node::wrap;
 use super::set;
 use crate::Boundary;
 use crate::dom::RangeData;
-use crate::layout_provider::fresh;
+use crate::layout_provider::fresh_unscrolled as fresh;
 
 /// The text position nearest `(x, y)` of the viewport, from the layout brought up to date.
 fn position_at(context: &mut Context, args: &[JsValue]) -> JsResult<Option<Boundary>> {

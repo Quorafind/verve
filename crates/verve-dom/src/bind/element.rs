@@ -207,7 +207,16 @@ pub fn svg_class(tag: &str) -> Option<&'static str> {
 /// Where `id` was last painted: its own box when the drawer measured it, else the box round
 /// what of it was measured, else (for the root and the body) the viewport; nothing otherwise.
 pub fn painted(context: &Context, id: NodeId) -> Rect {
-    let state = crate::layout_provider::fresh(context);
+    painted_in(&crate::layout_provider::fresh(context), id)
+}
+
+/// [`painted`] for what only the size of the box matters to: a scroll moves the box and leaves
+/// its size, so the layout is not asked again for it.
+pub(crate) fn painted_size(context: &Context, id: NodeId) -> Rect {
+    painted_in(&crate::layout_provider::fresh_unscrolled(context), id)
+}
+
+fn painted_in(state: &crate::state::Shared, id: NodeId) -> Rect {
     let state = state.borrow();
     if let Some(rect) = state.rects.get(&id) {
         return *rect;
@@ -253,7 +262,7 @@ pub fn rect_object(context: &mut Context, rect: Rect) -> JsResult<JsValue> {
 
 fn scrolled(this: &JsValue, context: &mut Context, axis: usize) -> JsResult<JsValue> {
     let id = node_of(this)?;
-    let offset = crate::layout_provider::fresh(context)
+    let offset = crate::layout_provider::fresh_unscrolled(context)
         .borrow()
         .scroll_offsets
         .get(&id)
