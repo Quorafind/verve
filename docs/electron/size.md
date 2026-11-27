@@ -522,3 +522,6 @@ On its own base de1c04e67, `cargo build --release -p verve-gpui --bin electron -
 +25,088 bytes of its 30 KB budget, with no new crate: the per-node geometry provider (`LayoutEngine::client_box`/`offset_box`,
 `Document::set_geometry_provider`) in verve-layout and verve-dom, table cells grown to their column and row, and scroll extents counted
 as Chromium counts them. The merged tree's size is measured by the merged-tree check.
+
+The merged tree after P32 part 2b's first half and P36 (f36d812b4) is 38,404,608 + 1,024 = 38,405,632 bytes measured, against the
+38,379,520 + 25,088 = 38,404,608 the two notes add up to (1 KB of rounding in the link). The cap (41,943,040) leaves 3,537,408 bytes.
