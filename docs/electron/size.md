@@ -555,3 +555,5 @@ after P36: +201,216 for the three, as their notes add up to within link rounding
 
 `electron/p26-worker-confinement` merged on `docs/electron-plan` after P40: on its base 83035ce3f, the release `electron.exe` is
 38,491,136 bytes against 38,490,112, +1,024 bytes. The merged tree's size is measured by the next merged-tree check.
+The merged tree after P26 (55454031c) is 38,608,896 bytes measured by the merged-tree check (+2,048 over 38,606,848). The cap leaves
+3,334,144 bytes.
