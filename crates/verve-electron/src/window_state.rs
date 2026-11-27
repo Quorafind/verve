@@ -379,6 +379,20 @@ impl WindowState {
         (size.0.max(SMALLEST.0), size.1.max(SMALLEST.1))
     }
 
+    /// The content size of a window whose outside size is `width` x `height`: what the page's
+    /// viewport is (a framed 600 x 400 window shows a 584 x 361 page in Electron 39.8.10; its `getContentSize()` says 584 x 335, which
+    /// also takes the 26px menu bar off).
+    pub(crate) fn inside_of(width: f32, height: f32, frame: bool) -> (f32, f32) {
+        if frame {
+            (
+                (width - FRAME.left - FRAME.right).max(0.),
+                (height - FRAME.top - FRAME.bottom).max(0.),
+            )
+        } else {
+            (width, height)
+        }
+    }
+
     /// The outside size of a window whose content is `width` x `height`.
     pub(crate) fn outside_of(width: f32, height: f32, frame: bool) -> (f32, f32) {
         if frame {

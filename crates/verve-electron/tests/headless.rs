@@ -8,7 +8,7 @@ use support::{App, TIMEOUT};
 const PAGE: &str = r#"
 const { BrowserWindow } = require('electron');
 console.log('main says hi');
-const win = new BrowserWindow({ title: 'page', width: 500, height: 300 });
+const win = new BrowserWindow({ title: 'page', width: 500, height: 300, frame: false });
 win.loadURL('data:text/html,<style>html,body{margin:0}div,p,button{display:block;box-sizing:border-box;height:16px;margin:0;padding:0;border:0}</style><div id="a">hello world</div><p id="p"><span id="s">ab</span> cd</p><button id="b">go</button>');
 "#;
 
@@ -55,6 +55,33 @@ fn resizing_a_window_tells_the_page_and_lays_it_out_again() {
     // A block is as wide as the window it is in.
     assert!(app.run_until(|app| rect(app, contents, "a") == "[0,0,40,16]", TIMEOUT));
     assert_eq!(app.shell.windows()[0].bounds.width, 40.);
+}
+
+#[test]
+fn a_framed_window_shows_a_page_as_big_as_its_content() {
+    // Electron 39.8.10 on Windows, a 600 x 400 window shows a 584 x 361 page, and with
+    // `useContentSize` a 600 x 400 one (and is 616 x 465 outside there; Verve's frame is
+    // 31 high at the top and 8 at the bottom, so 439).
+    let main = "const { BrowserWindow } = require('electron');
+        for (const [title, extra] of [['plain', {}], ['content', { useContentSize: true }], ['bare', { frame: false }]]) {
+          new BrowserWindow({ title, width: 600, height: 400, show: false, ...extra }).loadURL('data:text/html,<body>');
+        }";
+    let app = App::launch_script(main, &[]);
+    let size = |title: &str| {
+        let contents = app.window(title).expect("the window was made").contents;
+        app.eval_renderer(contents, "[innerWidth, innerHeight].join('x')")
+    };
+    for (title, want) in [
+        ("plain", "584x361"),
+        ("content", "600x400"),
+        ("bare", "600x400"),
+    ] {
+        assert!(
+            app.run_until(|_| size(title) == format!("\"{want}\""), TIMEOUT),
+            "{title}: {}",
+            size(title)
+        );
+    }
 }
 
 #[test]
