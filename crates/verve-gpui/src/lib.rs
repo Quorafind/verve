@@ -238,6 +238,9 @@ impl ShellPort for Port {
 }
 
 #[cfg(test)]
+mod hit_tests;
+
+#[cfg(test)]
 mod tests {
     use super::file_of;
 

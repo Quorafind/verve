@@ -74,6 +74,9 @@ pub(crate) struct DomState {
     pub input: Input,
     /// The cursor an `auto` box shows, by node, for the snapshot it was worked out from.
     auto_cursors: HashMap<NodeId, Cursor>,
+    /// What a pointer over the text node of a run is over, by text node, for the snapshot it was
+    /// worked out from: the element and its cursor, `None` if the element takes no pointer.
+    text_cursors: HashMap<NodeId, Option<(NodeId, Cursor)>>,
     /// Whether the input method is composing (the bridge sets it).
     pub composing: bool,
     /// The next frame registers no input handler, so that GPUI ends an input method composition
@@ -121,6 +124,40 @@ impl DomState {
         let shown = crate::cursor::resolve(self.snapshot.as_ref(), node, asked);
         self.auto_cursors.insert(node, shown);
         shown
+    }
+
+    /// What a pointer over a run of the text node `text` is over: the element the text is in
+    /// (what an event targets, as in Chromium, where a hit on text is a hit on its parent) and
+    /// the cursor, or `None` when the element takes no pointer (`pointer-events: none`). Worked
+    /// out once per element and snapshot. The cursor is the `cursor` of the text's element, as the page's style
+    /// has it (the element's box asks for the same), and where that is `auto` the I-beam if the
+    /// text can be selected ([`crate::cursor::selectable`]).
+    pub(crate) fn text_cursor(&mut self, text: NodeId) -> Option<(NodeId, Cursor)> {
+        if let Some(known) = self.text_cursors.get(&text) {
+            return *known;
+        }
+        let made = self.work_out_text_cursor(text);
+        self.text_cursors.insert(text, made);
+        made
+    }
+
+    fn work_out_text_cursor(&mut self, text: NodeId) -> Option<(NodeId, Cursor)> {
+        let (element, asked) = {
+            let snapshot = self.snapshot.as_ref()?;
+            let element = crate::cursor::element_of(snapshot, text);
+            if snapshot.style(element, "pointer-events").map(str::trim) == Some("none") {
+                return None;
+            }
+            let asked = snapshot
+                .style(element, "cursor")
+                .map_or(Cursor::Auto, Cursor::parse);
+            (element, asked)
+        };
+        let shown = self.cursor_of(element, asked);
+        let over_text = asked == Cursor::Auto
+            && shown == Cursor::Default
+            && crate::cursor::selectable(self.snapshot.as_ref(), element);
+        Some((element, if over_text { Cursor::Text } else { shown }))
     }
 
     /// What the list comes to now: kept from the frame before while the list and the predicted
@@ -274,6 +311,7 @@ impl DomView {
             .is_none_or(|seen| seen.revision != snapshot.revision)
         {
             state.auto_cursors.clear();
+            state.text_cursors.clear();
         }
         // A composition left open by a focus change is over (the page ended it): the next frame
         // gives the platform no handler, which finishes the composition on its side. The typed
