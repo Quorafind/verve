@@ -82,6 +82,9 @@ function platformPackage (options, name, version) {
   const manifest = JSON.parse(text);
   if (platform === 'linux') manifest.libc = ['glibc'];
   writeJson(path.join(target, 'package.json'), manifest);
+  for (const file of ['LICENSE-APACHE', 'LICENSE-MIT']) {
+    fs.copyFileSync(path.join(TEMPLATES, 'electron', file), path.join(target, file));
+  }
   return { name: manifest.name, hash: sha256(exe), exe: executableOf(platform) };
 }
 
@@ -110,7 +113,7 @@ function mainPackage (options, version, platformPackages) {
   fs.rmSync(target, { recursive: true, force: true });
   fs.mkdirSync(target, { recursive: true });
   const source = path.join(TEMPLATES, 'electron');
-  for (const file of ['LICENSE', 'README.md', 'abi_version', 'cli.js', 'index.js', 'install.js']) {
+  for (const file of ['LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT', 'README.md', 'abi_version', 'cli.js', 'index.js', 'install.js']) {
     fs.copyFileSync(path.join(source, file), path.join(target, file));
   }
   const manifest = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8'));

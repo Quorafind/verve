@@ -26,6 +26,8 @@
   },
   "files": [
     "LICENSE",
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
     "README.md",
     "abi_version",
     "checksums.json",
@@ -35,7 +37,7 @@
     "install.js"
   ],
   "repository": "https://github.com/Quorafind/verve",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MIT OR Apache-2.0",
   "keywords": [
     "electron",
     "verve"

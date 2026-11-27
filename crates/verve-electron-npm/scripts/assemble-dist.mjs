@@ -141,6 +141,7 @@ function assemble (options) {
   const license = fs.readFileSync(path.join(ROOT, 'electron', 'LICENSE'));
   put(path.join(out, 'version'), API_VERSION);
   put(path.join(out, 'LICENSE'), license);
+  for (const file of ['LICENSE-APACHE', 'LICENSE-MIT']) put(path.join(out, file), fs.readFileSync(path.join(ROOT, 'electron', file)));
   if (platform === 'darwin') {
     const contents = path.join(out, 'Electron.app', 'Contents');
     copyExecutable(options.binary, path.join(contents, 'MacOS', 'Electron'));

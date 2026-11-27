@@ -8,7 +8,7 @@
     "dist"
   ],
   "repository": "https://github.com/Quorafind/verve",
-  "license": "SEE LICENSE IN dist/LICENSE",
+  "license": "MIT OR Apache-2.0",
   "publishConfig": {
     "access": "public"
   }
