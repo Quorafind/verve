@@ -36,11 +36,14 @@ mod editing;
 pub mod field;
 mod field_click;
 mod field_undo;
+mod file_input;
+pub use file_input::FileRequest;
 pub mod html;
 mod ime;
 mod inner_text;
 mod input;
 mod layout_provider;
+mod list_box;
 mod load;
 mod media;
 mod options;
@@ -59,7 +62,8 @@ mod window_state;
 mod world;
 
 pub use layout_provider::{
-    Boundary, FieldPositionProvider, Layout, LayoutProvider, PositionProvider, RangeProvider,
+    Boundary, FieldPositionProvider, Layout, LayoutProvider, ListRowProvider, ListRows,
+    PositionProvider, RangeProvider,
 };
 pub use update::{Changes, Update};
 pub use window_state::{Align, FontData, FontFaceId, FontOutcome, FontProvider, ScrollRequest};
@@ -155,6 +159,8 @@ pub enum Request {
     /// An `<img src>` needs its bytes: the embedder fetches them and calls
     /// [`Document::set_image_bytes`] — or [`Document::fail_image`] when there are none.
     Image(String),
+    /// A person pressed a file input: answer with [`Document::choose_files`] or [`Document::cancel_files`].
+    ChooseFiles(FileRequest),
 }
 
 /// Gives the runtime a document: `window` (the global object, made a `Window`), `document`,
@@ -677,6 +683,7 @@ impl Document {
         self.state.borrow_mut().forget_nodes(&freed_all, &gone);
         let mut view = self.view.borrow_mut();
         view.computed.forget(&freed_all);
+        view.select.lists.forget(&gone);
         view.changed.retain(|id| !gone.contains(id));
         view.restyled.retain(|id| !gone.contains(id));
         view.partitions.retain(|id| !gone.contains(id));
@@ -1044,19 +1051,6 @@ impl Document {
         allowed
     }
 
-    fn is_button_like(&self, id: NodeId) -> bool {
-        let state = self.state.borrow();
-        let dom = &state.dom;
-        match dom.get(id).and_then(|n| n.tag()) {
-            Some("button" | "summary") => true,
-            Some("input") => matches!(
-                bind::element::input_type(dom, id).as_str(),
-                "checkbox" | "radio" | "button" | "submit" | "reset" | "image"
-            ),
-            _ => false,
-        }
-    }
-
     fn is_text_field(&self, id: NodeId) -> bool {
         let state = self.state.borrow();
         let dom = &state.dom;
@@ -1115,7 +1109,7 @@ impl Document {
             );
             if allowed && field {
                 self.insert_into(runtime, target, &key.key, "insertText");
-            } else if allowed && self.is_dropdown(target) {
+            } else if allowed && self.takes_select_keys(target) {
                 self.select_typed(runtime, target, &key.key);
             }
             return;
@@ -1136,8 +1130,10 @@ impl Document {
                         .get(target)
                         .is_some_and(|n| n.tag() == Some("a") && n.attr("href").is_some()) =>
             {
-                let checkbox =
-                    self.state.borrow().dom.get(target).and_then(|n| n.tag()) == Some("input");
+                // A checkbox's Enter is not a click, and a file input's is (Electron 39.8.10).
+                let checkbox = self.state.borrow().dom.get(target).and_then(|n| n.tag())
+                    == Some("input")
+                    && !file_input::is_file_input(runtime.context(), target);
                 if !checkbox {
                     let context = runtime.context();
                     let _ = bind::events::click(context, target, &[], true);
@@ -1160,10 +1156,10 @@ impl Document {
                 self.acted(moved);
             }
             "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End" | "PageUp"
-            | "PageDown"
-                if self.is_dropdown(target) =>
+            | "PageDown" | " "
+                if self.takes_select_keys(target) =>
             {
-                let moved = self.select_key(runtime, target, &key.key);
+                let moved = self.select_key(runtime, target, key);
                 self.acted(moved);
             }
             "ArrowUp" | "ArrowDown" if field => self.acted(true),

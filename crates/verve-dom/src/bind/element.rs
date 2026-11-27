@@ -1703,13 +1703,11 @@ fn set_selection(context: &mut Context, id: NodeId, start: Option<f64>, end: Opt
 const FIELD_ACCESSORS: &[Accessor] = &[
     (
         "value",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            Ok(js_text(&read_dom(cx, |dom| dom.value(id))))
-        }),
+        Some(|this, _, cx| crate::file_input::field_value(this, cx)),
         Some(|this, args, cx| {
             let id = node_of(this)?;
             let value = opt_string(args, 0, cx)?.unwrap_or_default();
+            crate::file_input::set_value(cx, id, &value)?;
             // A field's text never holds a line break unless it is a textarea's.
             let value = if tag_of(cx, id).as_deref() == Some("input") {
                 value.replace(['\r', '\n'], "")
@@ -1994,8 +1992,8 @@ const INPUT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "files",
-        Some(|_, _, cx| Ok(native::array(cx, Vec::new()))),
-        Some(|_, _, _| Ok(JsValue::undefined())),
+        Some(|this, _, cx| Ok(crate::file_input::files_of(cx, node_of(this)?))),
+        Some(|this, args, cx| crate::file_input::set_files(cx, node_of(this)?, &arg(args, 0))),
     ),
     (
         "list",
@@ -2409,7 +2407,7 @@ const BUTTON_REFLECTED: &[(&str, &str, Reflect)] = &[
 ];
 
 /// The controls a form holds, in document order.
-fn form_controls(dom: &Dom, form: NodeId) -> Vec<NodeId> {
+pub(crate) fn form_controls(dom: &Dom, form: NodeId) -> Vec<NodeId> {
     dom.descendants(form)
         .into_iter()
         .filter(|n| {
@@ -2476,6 +2474,7 @@ const FORM_METHODS: &[Method] = &[
                     }
                 }
             });
+            crate::file_input::reset(cx, id);
         }
         Ok(JsValue::undefined())
     }),

@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 use verve_dom::Rect;
-use verve_layout::{ControlKind, ControlLook, PaintItem, Placed, Rgba, SelectOption};
+use verve_layout::{ControlKind, ControlLook, DateKind, PaintItem, Placed, Rgba, SelectOption};
 
 use crate::plan::{Command, Paint, Shape};
 
@@ -95,7 +95,8 @@ pub(crate) fn lower(placed: &Placed, out: &mut Vec<Command>) {
             );
             shapes.push(fill(swatch, 0., *value));
         }
-        ControlKind::Date { .. } | ControlKind::File { .. } => {}
+        ControlKind::Date { kind } => date_icon(at, *kind, look, &mut shapes),
+        ControlKind::File { button, inset, .. } => file(at, (*button, *inset), look, &mut shapes),
     }
     out.extend(shapes.into_iter().map(|shape| Command {
         clip: placed.clip,
@@ -226,7 +227,8 @@ fn radio(at: Rect, checked: bool, look: &ControlLook, out: &mut Vec<Shape>) {
     }
 }
 
-/// The rows of a list box that are chosen, shaded over their text (1px of border above).
+/// The rows of a list box that are chosen, shaded over their text. `at` is the content box, in
+/// the box's scroll frame, so the shade moves with the text and is cut with it.
 fn list_rows(
     at: Rect,
     (options, row): (&[SelectOption], f32),
@@ -235,14 +237,8 @@ fn list_rows(
 ) {
     let shade: Rgba = [0., 0.46, 1., if look.disabled { 0.12 } else { 0.28 }];
     for (index, _) in options.iter().enumerate().filter(|(_, o)| o.selected) {
-        let top = at.y + 1. + index as f32 * row;
-        if top + row <= at.y + at.height {
-            out.push(fill(
-                Rect::new(at.x + 1., top, (at.width - 2.).max(0.), row),
-                0.,
-                shade,
-            ));
-        }
+        let top = at.y + index as f32 * row;
+        out.push(fill(Rect::new(at.x, top, at.width, row), 0., shade));
     }
 }
 
@@ -269,6 +265,60 @@ fn squares(points: &[[f32; 2]], size: f32, at: Rect, color: Rgba) -> Vec<Shape> 
         }
     }
     out
+}
+
+/// The push button of a file input, under its text: a flat grey with a thin border.
+fn file(at: Rect, (button, inset): (f32, [f32; 4]), look: &ControlLook, out: &mut Vec<Shape>) {
+    let room = Rect::new(
+        at.x + inset[3],
+        at.y + inset[0],
+        at.width - inset[1] - inset[3],
+        at.height - inset[0] - inset[2],
+    );
+    let button = Rect::new(room.x, room.y, button.min(room.width), room.height);
+    out.push(fill(button, 2., dimmed([0.937, 0.937, 0.937, 1.], look)));
+    out.push(ring(button, 2., 1., dimmed(EDGE, look)));
+}
+
+/// The calendar (a clock for a time) at the right of a date field: 17.33px square, 2px from the
+/// top and the right edge (Electron 39.8.10, `p32e/inner-out.json`; a time's is 20px).
+fn date_icon(at: Rect, kind: DateKind, look: &ControlLook, out: &mut Vec<Shape>) {
+    let side = if kind == DateKind::Time { 20. } else { 17.33 };
+    let icon = Rect::new(at.x + at.width - 2. - side, at.y + 2., side, side);
+    let ink = dimmed([0.27, 0.27, 0.27, 1.], look);
+    let part = icon.width / 20.;
+    if kind == DateKind::Time {
+        out.push(ring(inset(icon, 3. * part), icon.width / 2., 1.2, ink));
+        let centre = [icon.width / 2., icon.height / 2.];
+        let hands = [
+            [centre[0], centre[1] - 5. * part],
+            centre,
+            [centre[0] + 3.5 * part, centre[1]],
+        ];
+        out.extend(squares(&hands, 1.2, icon, ink));
+        return;
+    }
+    let page = Rect::new(
+        icon.x + 3. * part,
+        icon.y + 4. * part,
+        14. * part,
+        13. * part,
+    );
+    out.push(ring(page, 1., 1., ink));
+    out.push(fill(
+        Rect::new(page.x, page.y, page.width, 3. * part),
+        0.,
+        ink,
+    ));
+    for column in 0..3 {
+        for row in 0..2 {
+            let (x, y) = (
+                page.x + (2. + 4. * column as f32) * part,
+                page.y + (6. + 3.5 * row as f32) * part,
+            );
+            out.push(fill(Rect::new(x, y, 2. * part, 2. * part), 0., ink));
+        }
+    }
 }
 
 fn range(at: Rect, (min, max, value): (f64, f64, f64), look: &ControlLook, out: &mut Vec<Shape>) {

@@ -210,6 +210,20 @@ impl Document {
             self.state.borrow_mut().key_acted = true;
         }
     }
+
+    /// Whether `id` is a button, a summary or an input that is pressed like one.
+    pub(crate) fn is_button_like(&self, id: NodeId) -> bool {
+        let state = self.state.borrow();
+        let dom = &state.dom;
+        match dom.get(id).and_then(|n| n.tag()) {
+            Some("button" | "summary") => true,
+            Some("input") => matches!(
+                bind::element::input_type(dom, id).as_str(),
+                "checkbox" | "radio" | "button" | "submit" | "reset" | "image" | "file"
+            ),
+            _ => false,
+        }
+    }
 }
 
 /// `node` and the elements it is inside, innermost first: what the pointer is over.

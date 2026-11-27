@@ -336,6 +336,20 @@ impl LayoutEngine {
         crate::controls::field_hit(&state.snapshot, node, lines, at)
     }
 
+    /// Where the rows of the list box `node` are: the top of its first row while it is not
+    /// scrolled, the distance between rows, and the height of the room they show in, which is
+    /// the content box. `None` for a node that is not a list box with a box.
+    pub fn list_rows(&self, node: NodeId) -> Option<(f32, f32, f32)> {
+        let state = self.state.as_ref()?;
+        let index = *state.tree.by_node.get(&node)?;
+        let pitch = crate::controls::list_pitch(&state.snapshot, node)?;
+        let rect = state.placed.rect[index];
+        let [border_top, _, border_bottom, _] = state.laid.border[index];
+        let [pad_top, _, pad_bottom, _] = state.laid.padding[index];
+        let height = rect.height - border_top - border_bottom - pad_top - pad_bottom;
+        Some((rect.y + border_top + pad_top, pitch, height))
+    }
+
     /// Scrolls the focused text field `node` just far enough that its caret shows, as typing
     /// does. A single line follows the caret sideways (the caret at the right edge once it is
     /// past it, with the paddings after it), a `<textarea>` follows it down the lines (the line
@@ -361,7 +375,19 @@ impl LayoutEngine {
         if multiline {
             let top = pad_top + caret.y;
             wanted[1] = nearest_scroll(current[1], top, top + caret.height - client[1]);
-        } else {
+        }
+        // A field that does not wrap (an input, or a textarea with `wrap=off`) follows the caret
+        // along its line as well.
+        let wraps = state
+            .snapshot
+            .style(node, "white-space")
+            .is_none_or(|mode| {
+                matches!(
+                    mode.trim(),
+                    "normal" | "pre-wrap" | "pre-line" | "break-spaces"
+                )
+            });
+        if !multiline || !wraps {
             let right = caret.x + pad_left + pad_right - client[0];
             wanted[0] = nearest_scroll(current[0], caret.x, right);
         }

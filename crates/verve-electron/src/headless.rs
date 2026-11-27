@@ -622,7 +622,7 @@ impl HeadlessShell {
                     desk.waiting.insert(call, reply.clone());
                     None
                 }
-                None => Some(default_answer(spec)),
+                None => Some(spec.default_answer()),
             }
         };
         if let Some(result) = result {
@@ -778,28 +778,6 @@ fn describe(msg: &ToShell) -> String {
             text,
             is_error,
         } => format!("[inspector {contents}] reply #{call} error {is_error}: {text}"),
-    }
-}
-
-/// What a person who changes nothing and presses Enter answers.
-fn default_answer(spec: &DialogSpec) -> DialogResult {
-    match spec {
-        DialogSpec::Open { .. } => DialogResult::Open {
-            canceled: true,
-            file_paths: Vec::new(),
-        },
-        DialogSpec::Save { .. } => DialogResult::Save {
-            canceled: true,
-            file_path: None,
-        },
-        DialogSpec::MessageBox {
-            default_id,
-            checkbox_checked,
-            ..
-        } => DialogResult::MessageBox {
-            response: usize::try_from(*default_id).unwrap_or(0),
-            checkbox_checked: *checkbox_checked,
-        },
     }
 }
 

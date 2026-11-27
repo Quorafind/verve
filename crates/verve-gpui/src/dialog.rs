@@ -66,6 +66,12 @@ pub(crate) fn show(
         call,
         reply,
     };
+    // Under `VERVE_NO_SYSTEM_DIALOGS` nothing is shown, and the answer is the one a headless shell
+    // gives when no test chose another.
+    if !crate::native::touches_desktop() {
+        answer.say(spec.default_answer());
+        return;
+    }
     match spec {
         DialogSpec::Open {
             properties,

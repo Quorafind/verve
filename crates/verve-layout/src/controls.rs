@@ -99,6 +99,11 @@ pub enum ControlKind {
     },
     File {
         multiple: bool,
+        /// The width of the button: its text and 8px on each side.
+        button: f32,
+        /// What the button starts inside the box: the border and the padding on each side
+        /// (top, right, bottom, left). The button is as high as the room that is left.
+        inset: [f32; 4],
     },
 }
 
@@ -224,7 +229,7 @@ fn white_space(snapshot: &Snapshot, node: NodeId) -> String {
             "nowrap" => "pre",
             other => other,
         },
-        Some(Sort::Text { .. } | Sort::Date(_) | Sort::Select) => "pre",
+        Some(Sort::Text { .. } | Sort::Date(_) | Sort::Select | Sort::File) => "pre",
         _ => own,
     }
     .to_owned()
@@ -279,6 +284,18 @@ pub(crate) fn shown_text(snapshot: &Snapshot, node: NodeId) -> Option<(String, A
             (found.attr("value").unwrap_or(fallback).to_owned(), None)
         }
         Sort::Date(kind) => (date_text(&dom.value(node), kind), None),
+        Sort::File => {
+            let (button, label) = file_texts(snapshot, node);
+            // The text starts 8px in, and a line of the box's height puts it 3px down, as
+            // Chromium's button does inside the content box; an author's padding adds to both.
+            base.insert("text-indent".into(), "8px".into());
+            let size = font_size(snapshot, node);
+            let line = FILE_HEIGHT.0 + FILE_HEIGHT.1 * size;
+            base.insert("line-height".into(), format!("{line}px"));
+            // The button's text, a gap a little narrower than Chromium's 12px, and the label.
+            let text = format!("{button}\u{a0}\u{a0}\u{a0}{label}");
+            return Some((text, Arc::new(base)));
+        }
         _ => return None,
     };
     if text.is_empty()
@@ -289,6 +306,30 @@ pub(crate) fn shown_text(snapshot: &Snapshot, node: NodeId) -> Option<(String, A
         return Some((hint.to_owned(), Arc::new(style)));
     }
     Some((text, plain))
+}
+
+/// A file input's content height: 5px and 1.2 times its font size (21px at 13.3333px).
+const FILE_HEIGHT: (f32, f32) = (5., 1.2);
+
+/// What a file input shows: the button's text and the label beside it (en-US).
+fn file_texts(snapshot: &Snapshot, node: NodeId) -> (&'static str, String) {
+    let dom = &snapshot.dom;
+    let multiple = dom
+        .get(node)
+        .is_some_and(|found| found.attr("multiple").is_some());
+    let button = if multiple {
+        "Choose Files"
+    } else {
+        "Choose File"
+    };
+    let label = match dom.chosen_files(node) {
+        [] => "No file chosen".to_owned(),
+        [one] => one
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+        many => format!("{} files", many.len()),
+    };
+    (button, label)
 }
 
 /// What a date or time field shows: its value the way a US locale writes it, or the pattern.
@@ -389,7 +430,10 @@ pub(crate) fn adjust(
         Sort::Date(kind) => {
             (width, height) = (Some(date_width(kind, size)), Some(date_height(kind, size)));
         }
-        Sort::File => (width, height) = (Some(1. + 18.9 * size), Some(5. + 1.2 * size)),
+        Sort::File => {
+            let high = FILE_HEIGHT.0 + FILE_HEIGHT.1 * size;
+            (width, height) = (Some(1. + 18.9 * size), Some(high));
+        }
         _ => {}
     }
     props.intrinsic = [width, height];
@@ -475,6 +519,12 @@ fn date_height(kind: DateKind, size: f32) -> f32 {
         DateKind::Time => 1.5 * size,
         _ => 2. + 1.15 * size,
     }
+}
+
+/// The distance between the rows of the list box `node`; `None` if it is not one.
+pub(crate) fn list_pitch(snapshot: &Snapshot, node: NodeId) -> Option<f32> {
+    (sort_of(snapshot, node) == Some(Sort::Select) && is_list(snapshot, node))
+        .then(|| list_row(snapshot, node))
 }
 
 /// The distance between the rows of a list box: a line of its font and 2px.
@@ -655,20 +705,31 @@ pub(crate) fn kind_of(
         Sort::Date(kind) => ControlKind::Date { kind },
         Sort::File => ControlKind::File {
             multiple: found.attr("multiple").is_some(),
+            button: file_button(snapshot, node, lines),
+            inset: ["top", "right", "bottom", "left"].map(|side| {
+                edge(snapshot, node, &format!("padding-{side}"))
+                    + edge(snapshot, node, &format!("border-{side}-width"))
+            }),
         },
         Sort::Push => return None,
     })
 }
 
+/// The width of a file input's button: the shaped text of its label and 8px on each side.
+fn file_button(snapshot: &Snapshot, node: NodeId, lines: Option<&InlineLayout>) -> f32 {
+    let text = file_texts(snapshot, node).0;
+    let shaped = (lines.into_iter())
+        .flat_map(|layout| layout.lines.iter())
+        .flat_map(|line| line.fragments.iter())
+        .find_map(|fragment| match fragment {
+            Fragment::Text(piece) if piece.generated && piece.node == node => Some(piece),
+            _ => None,
+        });
+    shaped.map_or(0., |piece| x_at(piece, text.len())) + 16.
+}
+
 fn options_of(snapshot: &Snapshot, select: NodeId) -> Arc<[SelectOption]> {
     let dom = &snapshot.dom;
-    // A list box has no choice until a person or a `selected` attribute makes one, where a
-    // drop-down shows its first option (Chromium's list box shades no row by default).
-    let unchosen = is_list(snapshot, select)
-        && dom.get(select).is_some_and(|n| n.selected.is_none())
-        && dom
-            .get(select)
-            .is_some_and(|n| n.attr("multiple").is_none());
     dom.listed_options(select)
         .into_iter()
         .map(|option| {
@@ -679,11 +740,7 @@ fn options_of(snapshot: &Snapshot, select: NodeId) -> Arc<[SelectOption]> {
             SelectOption {
                 value: dom.option_value(option),
                 label: option_label(snapshot, option),
-                selected: dom.option_chosen(option)
-                    && (!unchosen
-                        || dom
-                            .get(option)
-                            .is_some_and(|n| n.attr("selected").is_some())),
+                selected: dom.option_chosen(option),
                 disabled: dom.option_disabled(option),
                 group,
             }

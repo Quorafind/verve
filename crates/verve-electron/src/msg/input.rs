@@ -58,6 +58,12 @@ pub enum ToRendererInput {
         select: verve_dom::NodeId,
         index: usize,
     },
+    /// The answer to a file input's dialog (`Request::ChooseFiles`): the files chosen, or none
+    /// when it was dismissed (P32).
+    Files {
+        node: verve_dom::NodeId,
+        paths: Vec<std::path::PathBuf>,
+    },
 }
 
 /// A drag from outside the window, as the shell sees it.
