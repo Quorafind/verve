@@ -601,9 +601,9 @@ pub fn is_focusable(dom: &Dom, id: NodeId) -> bool {
         Some("input") => {
             node.attr("type")
                 .is_none_or(|t| !t.eq_ignore_ascii_case("hidden"))
-                && node.attr("disabled").is_none()
+                && !dom.is_disabled(id)
         }
-        Some("select" | "textarea" | "button") => node.attr("disabled").is_none(),
+        Some("select" | "textarea" | "button") => !dom.is_disabled(id),
         Some("a" | "area") => node.attr("href").is_some(),
         Some("iframe" | "summary") => true,
         Some("audio" | "video") => node.attr("controls").is_some(),
@@ -776,7 +776,7 @@ pub fn click(
     let disabled = read_dom(context, |dom| {
         dom.get(id).is_some_and(|n| {
             matches!(n.tag(), Some("input" | "button" | "select" | "textarea"))
-                && n.attr("disabled").is_some()
+                && dom.is_disabled(id)
         })
     });
     if disabled {

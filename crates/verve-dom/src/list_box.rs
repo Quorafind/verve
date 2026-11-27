@@ -136,7 +136,7 @@ impl Document {
         };
         found.tag() == Some("select")
             && state.dom.is_list_select(node)
-            && found.attr("disabled").is_none()
+            && !state.dom.is_disabled(node)
     }
 
     /// The list box a press at `target` is on, if there is one.

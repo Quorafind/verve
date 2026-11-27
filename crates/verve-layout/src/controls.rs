@@ -741,10 +741,7 @@ pub(crate) fn look(snapshot: &Snapshot, node: NodeId) -> ControlLook {
             .iter()
             .find_map(|property| color_with(snapshot.style(node, property)?, [0., 0., 0., 1.]))
             .unwrap_or([0., 0., 0., 1.]),
-        disabled: snapshot
-            .dom
-            .get(node)
-            .is_some_and(|found| found.attr("disabled").is_some()),
+        disabled: snapshot.dom.is_disabled(node),
     }
 }
 

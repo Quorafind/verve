@@ -19,7 +19,7 @@ pub(crate) fn has_picker(dom: &Dom, id: NodeId) -> bool {
         return false;
     };
     node.tag() == Some("input")
-        && node.attr("disabled").is_none()
+        && !dom.is_disabled(id)
         && node.attr("readonly").is_none()
         && matches!(
             input_type(dom, id).as_str(),
