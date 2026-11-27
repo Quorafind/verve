@@ -35,6 +35,29 @@ pub type ConsoleSink = Box<dyn Fn(Level, &str, Option<&SourcePos>)>;
 /// [`Runtime::set_module_source`].
 pub type ModuleSource = Rc<dyn Fn(&url::Url) -> Option<Rc<str>>>;
 
+/// Fetches the script of a worker at one of the host's own addresses (`app://`, `https://`).
+/// The answer comes later, on the realm's thread, through the [`WorkerScript`]. See
+/// [`Runtime::set_worker_host`].
+pub type WorkerSource = Rc<dyn Fn(&url::Url, WorkerScript)>;
+
+/// What a [`WorkerSource`] calls with the script's text, or with why there is none.
+pub type WorkerScript = Box<dyn FnOnce(Result<String, String>)>;
+
+/// What `new Worker(url)` asks of the host that owns the page: where the document is, what an
+/// origin is, and how to fetch a script from the host's own addresses.
+#[derive(Clone)]
+pub struct WorkerHost {
+    /// The document's address now, or `None` while it has none. A worker's address is resolved
+    /// against it. The page's own `location` is not asked: a script can replace it.
+    pub document: Rc<dyn Fn() -> Option<url::Url>>,
+    /// The origin of an address as `location.origin` writes it: `scheme://host[:port]` for an
+    /// address with an origin, `"null"` for an opaque one. The host knows which of its custom
+    /// schemes have one.
+    pub origin: Rc<dyn Fn(&url::Url) -> String>,
+    /// Fetches the script at an address of the document's own origin.
+    pub source: WorkerSource,
+}
+
 /// Where the script that called the console is: the newest frame running JavaScript.
 pub(crate) fn call_site(context: &Context) -> Option<SourcePos> {
     let at = context.stack_trace().next()?.position();
@@ -143,6 +166,19 @@ impl Runtime {
     /// has nothing for is `ERR_MODULE_NOT_FOUND`. `None` takes the hook away.
     pub fn set_module_source(&mut self, source: Option<ModuleSource>) {
         shared(&self.context).esm.set_source_hook(source);
+    }
+
+    /// Lets `new Worker(url)` take its script from the host's own addresses. The address is
+    /// resolved against the document's, as the host says it is. `blob:` and `data:` addresses
+    /// are read here; a `file:` one only for a `file:` document, with the read permission. Any
+    /// other address must have the document's origin, by the host's own `origin`, else
+    /// `SecurityError` is thrown at once (a `file:` document gets an `error` event instead);
+    /// one that does is handed to `source`, which answers later: the worker's thread starts then,
+    /// with the messages posted meanwhile waiting for it, or the `Worker` gets an `error` event
+    /// when the script did not come, or never starts when the page terminated it first. A module
+    /// worker at such an address throws `ERR_NOT_SUPPORTED`. `None` takes the hook away.
+    pub fn set_worker_host(&mut self, host: Option<WorkerHost>) {
+        *shared(&self.context).worker_host.borrow_mut() = host;
     }
 
     /// Says whether the page this realm runs may load local files as modules. With `false`,

@@ -702,3 +702,24 @@ fn a_package_in_a_readable_folder_is_found_before_a_folder_that_is_not() {
     );
     assert_eq!(result, ["near", "near"]);
 }
+
+#[test]
+fn a_file_worker_script_outside_the_read_grant_is_denied_with_no_host_hook() {
+    let tree = Tree::new("worker-file-script");
+    let mut rt = Runtime::new();
+    rt.set_permissions(Permissions {
+        worker: true,
+        ..tree.permissions()
+    });
+    let secret = url::Url::from_file_path(tree.path("secret/s.js")).unwrap();
+    let open = url::Url::from_file_path(tree.path("open/m.js")).unwrap();
+    let out = rt
+        .eval(&format!(
+            "const kind = (u) => {{ try {{ new Worker(u).terminate(); return 'made'; }} catch (e) {{ return e.code; }} }};
+             [kind('{secret}'), kind('{open}')].join()"
+        ))
+        .unwrap();
+    // The same code as every other read the permission model refuses; a file inside the grant
+    // is read.
+    assert_eq!(verve::print(&out), "ERR_ACCESS_DENIED,made");
+}

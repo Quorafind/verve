@@ -107,7 +107,9 @@ pub use code_cache::CodeCacheStats;
 pub fn code_cache_user_secret() -> std::io::Result<[u8; 32]> {
     code_cache::user_secret().map(|(secret, _)| secret)
 }
-pub use embed::{ConsoleSink, ModuleSource, SourcePos, inspect_value};
+pub use embed::{
+    ConsoleSink, ModuleSource, SourcePos, WorkerHost, WorkerScript, WorkerSource, inspect_value,
+};
 pub use esm::is_parse_failure;
 pub use import_map::{ImportMap, is_relative, url_like};
 pub use navigator::electron_user_agent;
@@ -258,6 +260,8 @@ struct Shared {
     /// The host's say over `fetch`: see [`browser_net`].
     browser: RefCell<browser_net::State>,
     workers: RefCell<Vec<worker::WorkerSlot>>,
+    /// What the host says of the document and its origin, and how it fetches a worker's script.
+    worker_host: RefCell<Option<WorkerHost>>,
     /// In a worker's own realm: its messages, coming and going.
     port: RefCell<Option<worker::Port>>,
     /// IndexedDB's databases, transactions and cursors.
@@ -555,6 +559,7 @@ impl Runtime {
             network: RefCell::new(network::State::default()),
             browser: RefCell::default(),
             workers: RefCell::new(Vec::new()),
+            worker_host: RefCell::new(None),
             port: RefCell::new(None),
             idb: RefCell::new(indexeddb::IdbState::default()),
             #[cfg(feature = "wasm")]
