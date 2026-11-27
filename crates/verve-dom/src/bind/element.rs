@@ -1689,6 +1689,11 @@ const FIELD_ACCESSORS: &[Accessor] = &[
             } else {
                 value
             };
+            // A script's value ends the field's undo history, also when it is the text it had.
+            crate::state::shared(cx)
+                .borrow_mut()
+                .field_history
+                .remove(&id);
             with_dom(cx, |dom| {
                 if let Some(node) = dom.get_mut(id) {
                     node.dirty_value = true;

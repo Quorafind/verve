@@ -350,6 +350,33 @@ fn control_z_in_a_field_takes_back_the_typing() {
     page.until("document.getElementById('t').value", "\"hi\"");
 }
 
+#[test]
+fn undo_by_script_menu_or_web_contents_reaches_the_focused_field() {
+    let page = launch();
+    let value = "document.getElementById('t').value";
+    page.eval("document.getElementById('t').focus(); 0");
+    for letter in ["h", "i"] {
+        page.key(letter, Modifiers::default());
+    }
+    page.until(value, "\"hi\"");
+    // `document.execCommand('undo')` goes to the field, as it does in Electron 39.8.10 for a
+    // focused input, and so do redo and `webContents.undo()`.
+    assert_eq!(page.eval("document.execCommand('undo')"), "true");
+    page.until(value, "\"\"");
+    assert_eq!(page.eval("document.execCommand('redo')"), "true");
+    page.until(value, "\"hi\"");
+    page.app.eval_main("win.webContents.undo()");
+    page.until(value, "\"\"");
+    // A script that sets the value ends the history, even when it sets the text it had.
+    for letter in ["y", "o"] {
+        page.key(letter, Modifiers::default());
+    }
+    page.until(value, "\"yo\"");
+    page.eval("document.getElementById('t').value = 'yo'; 0");
+    assert_eq!(page.eval("document.execCommand('undo')"), "false");
+    assert_eq!(page.eval(value), "\"yo\"");
+}
+
 /// Control, its twin, and how the twin's width is taken: as it is, rounded or rounded up.
 const TWINS: [(&str, &str, &str); 5] = [
     ("button", "t-button", "exact"),
