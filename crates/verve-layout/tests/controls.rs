@@ -330,3 +330,34 @@ fn the_caret_of_a_scrolled_textarea_moves_with_the_scroll() {
         );
     });
 }
+
+#[test]
+fn an_authors_text_indent_pushes_a_file_inputs_button_and_text_along() {
+    on_page(|| {
+        // Electron 39.8.10 (`p32g/pick`): `text-indent: 30px` puts the button 30px in (it is at the
+        // box's left without it) and the box stays 253 x 21.
+        let page = page(
+            "<input id=a type=file><input id=b type=file style='text-indent:30px'>",
+            "",
+        );
+        let inset = |id: &str| {
+            let node = page.node(id);
+            (page.list().items.iter())
+                .find_map(|item| match item {
+                    PaintItem::Control {
+                        node: n,
+                        kind: ControlKind::File { inset, .. },
+                        ..
+                    } if *n == node => Some(*inset),
+                    _ => None,
+                })
+                .expect("a file control")
+        };
+        assert_eq!(inset("b")[3] - inset("a")[3], 30.);
+        let [_, _, width, height] = page.rect("b");
+        assert!(close(width, 253.) && close(height, 21.), "{width}x{height}");
+        let (a, b) = (glyph_items(&page, "a"), glyph_items(&page, "b"));
+        let moved = (b[0].0[0] - page.rect("b")[0]) - (a[0].0[0] - page.rect("a")[0]);
+        assert!(close(moved, 30.), "{moved}");
+    });
+}
