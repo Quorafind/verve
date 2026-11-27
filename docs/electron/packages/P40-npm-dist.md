@@ -130,18 +130,18 @@ version, LICENSE
 | forge `packagerConfig.electronZipDir` | 目录内放上述命名的 zip，跳过下载 | 文档给出示例 |
 | `@electron/rebuild` 读取 Electron 版本下载 headers | 用 `39.2.0` 下载官方 headers | 无影响（v1 不支持原生模块，见 P50）；文档说明 |
 
-**实测结果（2026-11-27，Windows 10；electron-builder 26.18.0、@electron/packager 20.3.0、electron-forge 8.0.1（`@electron-forge/cli`、`maker-zip`）、`@electron/fuses` 2.1.3、`@electron/get` 5.1.0、rcedit 5.0.2、Node 22.21.1）。** 没有 Windows 资源的基础 exe（`base-exe`，P40 之前的 release 构建）与「用 rcedit 补了版本信息和图标的同一个 exe」两种都跑过；带真实资源与 fuse 段的 exe 上的行（标「待新 exe」）在检查点之后补。
+**实测结果（2026-11-27，Windows 10；electron-builder 26.18.0、@electron/packager 20.3.0、electron-forge 8.0.1（`@electron-forge/cli`、`maker-zip`）、`@electron/fuses` 2.1.3、`@electron/get` 5.1.0、rcedit 5.0.2、Node 22.21.1）。** 没有 Windows 资源的基础 exe（`base-exe`，P40 之前的 release 构建）与「用 rcedit 补了版本信息和图标的同一个 exe」两种都跑过；带真实资源与 fuse 段的 exe 上的行已在检查点之后补全。
 
 | 行 | 实测 | 结论 / 采取的措施 |
 |---|---|---|
 | builder `electronDist` | `electronDist` 指向 `dist/` 后：复制整个目录，`electron.exe` 改名 `<productName>.exe`，`LICENSE` 改名 `LICENSE.electron.txt`，放入 `resources/app.asar`；**`resources/default_app.asar` 没有被删**（与本表的假设不同，无害：`app.asar` 优先，`OnlyLoadAppFromAsar` 下也不读它）。`win-unpacked/` 里的应用启动并退出 0（`electronVersion: "39.2.0"`）。NSIS 安装包按任务要求没有构建，也没有运行任何安装程序 | 无需处理 |
-| builder 的 rcedit / 资源编辑 | 基础 exe（无 VERSIONINFO）：builder 在 `addWinAsarIntegrity` 里报 `Failed to parse version info in ...\<App>.exe`（它要求恰好一个 VERSIONINFO 且只有一种语言）；rcedit 本身对无资源的 exe **不失败**（它会新建资源，exe 增大约 7 KB）。补了版本信息的 exe：builder 通过，改写 `ProductName`/`FileDescription`/`CompanyName`/`FileVersion` 为应用的值，应用启动 | 契约 6 的资源（单语言 0409/1200 的 VERSIONINFO）是必需的，不是可选的；`electron.exe` 带真实资源后的复核：待新 exe |
+| builder 的 rcedit / 资源编辑 | 基础 exe（无 VERSIONINFO）：builder 在 `addWinAsarIntegrity` 里报 `Failed to parse version info in ...\<App>.exe`（它要求恰好一个 VERSIONINFO 且只有一种语言）；rcedit 本身对无资源的 exe **不失败**（它会新建资源，exe 增大约 7 KB）。补了版本信息的 exe：builder 通过，改写 `ProductName`/`FileDescription`/`CompanyName`/`FileVersion` 为应用的值，应用启动。**带真实资源的新 exe**（`build.rs` 嵌入，38,319,616 字节）：builder 通过并改写这些字符串；直接对它跑 rcedit（`--set-icon`、`--set-version-string`、`--set-file-version`）成功，字符串与版本改变，`CompanyName`/`OriginalFilename` 等未动的保留，fuse 段与哨兵（恰好一份）不受影响，exe 大小不变，`--version` 仍打印 `v39.2.0` | 契约 6 的资源（单语言 0409/1200 的 VERSIONINFO）是必需的，已满足；图标与版本信息可由 rcedit 改写，属性页显示改写后的值（见手工检查的结果） |
 | `electronLanguages` / 语言裁剪 | `electronLanguages: ["en-US","de"]`：保留 `en-US.pak`，对 `de` 报「some electronLanguages don't match any locale」警告，不失败。**没有 `locales/` 目录时 builder 以 `ENOENT: scandir ...\locales` 失败** | `locales/en-US.pak`（0 字节）占位是必需的，已在 `dist/` 里 |
 | `@electron/get` 与 `SHASUMS256.txt` | 本地 `127.0.0.1` 镜像（端口 0）上，`downloadArtifact({version: '39.2.0-verve.1', ...})` 加 `mirrorOptions: { mirror, customDir: 'electron-v{{ version }}' }` 请求 `/electron-v39.2.0-verve.1/electron-v39.2.0-verve.1-win32-x64.zip` 然后 `/electron-v39.2.0-verve.1/SHASUMS256.txt`；`SHASUMS256.txt` 的行是 `<sha256> *<文件名>`，校验通过；把哈希改错：`Generated checksum for "...zip" did not match expected checksum.`；默认的 `customDir`（`v{{ version }}`）会请求 `/v39.2.0-verve.1/...` 而得到 404 | 第 8 节的用户配置（`ELECTRON_MIRROR=https://github.com/Quorafind/verve/releases/download/`、`ELECTRON_CUSTOM_DIR=electron-v{{ version }}`）与此一致：GitHub 的 tag 就是 `electron-v39.2.0-verve.N`，不必改命名；预发布版本号没有被 `@electron/get` 拒绝 |
 | forge `electronZipDir` / packager `electronZipDir` | 目录里放 `electron-v39.2.0-verve.1-<platform>-<arch>.zip`：`@electron/packager` 20.3.0（`electronVersion: '39.2.0-verve.1'`，win32、linux、darwin-arm64 三个平台）产出应用目录，已删 `default_app.asar`，改名 `<App>.exe` 并写入应用的元数据；forge 8.0.1 `make --platform win32 --arch x64`（`maker-zip`）产出 `FgApp-win32-x64-1.0.0.zip`，应用目录里的 `FgApp.exe` 启动并退出 0。forge 靠 `node_modules/electron/package.json` 取版本，用 `file:` 装的 `@verve/electron` 版本是 `39.2.0-verve.1`，被接受 | 文档给出示例（`replace-installed-app.md` 之外写在 `electron/README.md`）；`electronVersion` 写 `39.2.0` 对 builder 仍是必需的 |
 | builder/packager 的 macOS 重命名、Helper 与 Framework | 没有 `Frameworks/Electron Helper*.app` 时 packager 20.3.0 在 `Electron Helper.app/Contents/Info.plist` 处 ENOENT。补上四个占位 Helper（`Electron Helper`、`(GPU)`、`(Plugin)`、`(Renderer)`，各一个 plist 加一个 `exit 0` 的 shell 脚本，合计不到 4 KB）后，packager 在 Windows 上为 `darwin-arm64` 产出 `PkApp.app`（主程序、四个 Helper 都按应用名改名，`CFBundleExecutable`/标识符已改）；不需要 `Electron Framework.framework`（没有它只会让 ≥ 41 的完整性摘要写入给出警告，39 不涉及） | 占位 Helper 已写进 `assemble-dist.mjs`；真实的 macOS 签名、`codesign`、公证、`electron-builder --mac` 在 Windows 上无法运行：留给 CI；占位 Helper 是 shell 脚本而不是 Mach-O，签名时的处理待 macOS runner 验证 |
-| builder / forge 的 fuse 翻转（`electronFuses` / `FusesPlugin`） | 待新 exe（需要哨兵段） | |
-| ASAR 完整性（builder 写 `INTEGRITY/ELECTRONASAR`） | 补过版本信息的基础 exe 上 builder 的「updating asar integrity executable resource」成功；运行时校验（fuse 开、资源对/错）待新 exe | |
+| builder / forge 的 fuse 翻转（`electronFuses` / `FusesPlugin`） | 新 exe 上：builder 26.18.0 的 `electronFuses: { runAsNode: false, enableNodeOptionsEnvironmentVariable: false, enableEmbeddedAsarIntegrityValidation: true, onlyLoadAppFromAsar: true }` 打包成功（日志 `executing @electron/fuses`），哨兵处的线变为 `00011101`；forge 8.0.1 的 `FusesPlugin`（`RunAsNode` 关、`OnlyLoadAppFromAsar` 开、完整性开、`EnableNodeCliInspectArguments` 关；配置用 `forge.config.mjs`）`make` 成功，线为 `00101101`。**翻转后行为（运行时）**：`ELECTRON_RUN_AS_NODE=1` 在 `RunAsNode` 关的应用上被忽略，应用照常启动，而同一个 exe 在该 fuse 开时 `ELECTRON_RUN_AS_NODE=1 e.exe nm.js` 打印 `NODE-MODE 39.2.0`；`NODE_OPTIONS` 与 `NODE_EXTRA_CA_CERTS` 在 `EnableNodeOptionsEnvironmentVariable` 关时 `process.env` 里没有（应用打印 `undefined`），开时原样可见；`OnlyLoadAppFromAsar` 开且只有 `resources/app/`、或命令行给路径：`OnlyLoadAppFromAsar is on and there is no resources/app.asar to load`，退出 1，fuse 关时 `resources/app/` 照常运行；`EnableNodeCliInspectArguments` 关时 `--inspect=0` 不打警告，应用照常启动。翻转后的应用都由 builder/forge 写入完整性资源，启动通过 | 无需处理；翻转的 fuse 都被遵守 |
+| ASAR 完整性（builder 写 `INTEGRITY/ELECTRONASAR`） | 新 exe 上：builder 与 forge/packager 写入的资源（`resources\app.asar` 的头哈希）被读取并通过，完整性 fuse 开的应用启动退出 0。手工写入资源（`resedit`，与 builder 同格式）的四种情形，exe 为 fuse 开的新 exe：没有资源 → `FATAL: FindResource failed.`，退出 1；资源对 → 启动；资源里哈希错 → `FATAL: Integrity check failed for asar archive (<记录> vs <实际>)`，退出 1；资源对但归档里的 `main.js` 被改动 → `FATAL: Integrity check failed for asar archive: Integrity check failed for asar archive <路径>\app.asar: main.js`，退出 1（文件摘要，`verve-asar`）。信息与 Electron 39.8.10 的三种 FATAL 对应（Electron 的退出码是 `0xFFFF7003`，Verve 是 1） | 无需处理 |
 | `@electron/rebuild` | 未运行（v1 不支持原生模块，P50）；它只是用 `39.2.0` 取官方 headers | 无影响 |
 
 ### 6. Windows 资源（build.rs，需新增）
@@ -316,8 +316,8 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 
 ### 检查点 2（等新 release exe 期间做的部分）
 
-- 步骤 3：`assemble-dist.mjs` 对 win32、darwin（带四个占位 Helper 与由 `.ico` 生成的 `electron.icns`）、linux 三种布局都用基础 exe 做过；macOS、Linux 用的是 Windows 上的替身二进制，没有在对应系统上运行。真实 Windows `dist/` 与新 exe 的组装待新 exe。
-- 步骤 4：第 5 节「实测结果」表已写（基础 exe 与补了版本信息的 exe）。**待新 exe**：builder/forge 的 fuse 翻转（`electronFuses`、`FusesPlugin`）及翻转后行为、ASAR 完整性的运行时校验（fuse 开，资源对/错）、真实资源上的 rcedit 与 builder 的改写。
+- 步骤 3：`assemble-dist.mjs` 对 win32、darwin（带四个占位 Helper 与由 `.ico` 生成的 `electron.icns`）、linux 三种布局都用基础 exe 做过；macOS、Linux 用的是 Windows 上的替身二进制，没有在对应系统上运行。真实 Windows `dist/` 在新 exe 上组装过（见「最终」）。
+- 步骤 4：第 5 节「实测结果」表已写；新 exe 上的行见「最终」。
 - 步骤 5：`docs/electron/replace-installed-app.md`（路径 C 在 packager 产出的 win32 应用上验证过）、`.github/workflows/electron-release.yml`（YAML 能解析，没有运行；`npm publish --dry-run` 只在 CI 里）、路径 B 对本地 `127.0.0.1` 镜像的实测（URL 与 `SHASUMS256.txt` 格式见第 5 节表中 `@electron/get` 一行）。
 - 手工清单补充：用 electron-builder 装好安装包后启动应用（没有运行安装程序）；macOS 上 `electron-builder --mac`、签名与公证；P41 L1 示例应用上的路径 C。
 
@@ -327,3 +327,15 @@ Snap/Flatpak/MSIX 专门适配（只保证 builder 的通用流程能走通，�
 
 - `electron <file.asar>` 与 `electron <file.asar>\sub` 把归档当文件夹运行（`launcher::target_of` 经 `verve-asar` 的 overlay 看路径；观测与错误见第 12.1 节）。`package.json` 解析不了的文件夹或归档现在报 `Unable to parse …`（文件夹原先悄悄忽略）。名为 `.asar` 却不是归档的文件仍按脚本处理（Electron 的 `fs` 如此）。单元测试在 `launcher.rs`，无头测试 `hello_packed_in_an_asar_runs_as_the_folder_does` 用 `tests/electron/packed/hello.asar`（`asar-pack.mjs` 打的）。以这种方式起的归档不校验文件摘要。
 - 默认应用的拖放：Electron 39.8.10 的默认应用没有（第 12.2 节），所以是 Verve 的增补：欢迎页（仅它，带 `nodeIntegration`）的脚本在收到 `.asar`/文件夹/`package.json` 时 `spawn(process.execPath, [路径])`，1.5 秒内失败就把 stderr 显示在页面上，否则关闭窗口。未做自动化测试（无头壳不能合成带路径的系统拖放）：放进手工清单——把 `.asar`、文件夹、`package.json` 各拖一次，再拖一个坏的看页面上的错误。
+
+
+### 最终（新 release exe 上的实测与手工项）
+
+- **新 exe**（`build.rs` 嵌入资源、fuse 段，38,319,616 字节，比基础 exe 多 19,968 字节，在 120 KB 之内）：第 5 节的 rcedit、fuse 翻转、完整性三行已补全（见表）。真实的 Windows `dist/` 用 `assemble-dist.mjs` 对它组装过：`electron.exe`、`resources/default_app.asar`、`version`、`LICENSE*`、`LICENSES.chromium.html`、`locales/en-US.pak`；builder（`electronDist`）、`@electron/packager`、forge 都吃它并产出能启动的应用。
+- **手工项里已无人值守检查的**：
+  - 属性页：`FileDescription`/`ProductName` = `Electron`，`CompanyName` = `Verve`，`OriginalFilename` = `electron.exe`，版本 `39.2.0`，`LegalCopyright` = `Copyright (C) Verve contributors`；用 `ExtractAssociatedIcon` 取出的 32×32 图标是蓝紫底的白色 V，欢迎页窗口的标题栏也显示它。
+  - 启动不弹控制台：用 `Start-Process`（带临时 profile 的环境）起 `electron.exe`，进程没有子进程、没有 conhost，可见窗口只有一个（欢迎页，标题 `Electron`，截图里有「拖入 `.asar`」的提示）。没有用 `explorer.exe` 启动，因为那样用的是用户真实的 `%APPDATA%`。
+  - Ctrl+C：在隐藏的新控制台里起 `node cli.js .`，用 `AttachConsole` + `GenerateConsoleCtrlEvent(CTRL_C_EVENT)` 真发 Ctrl+C：`cli.js` 转发 `SIGINT`，Verve 子进程结束，`cli.js` 打印 `<exe> exited with signal SIGINT`，三个进程都不在了（辅助脚本 `ctrlc2.ps1`，没有用 `CTRL_BREAK_EVENT`，因为 `cli.js` 只处理 `SIGINT`/`SIGTERM`）。
+- **仍留给人工**：NSIS 安装包的构建与安装后启动（没有运行任何安装程序）；macOS 上 `electron-builder --mac`、签名、公证、占位 Helper 在签名下的表现；P41 L1 示例应用上的路径 C；用 `.asar`、文件夹、`package.json` 各拖一次到欢迎页（无头壳不能合成带路径的系统拖放）；Explorer 里属性页的目测与双击。
+- **未做**：逐提交检查（`git rebase --exec`）因耗时留给总控；其余检查：`cargo clippy --workspace --all-targets -- -D warnings` 干净，两组 `cargo check` 干净。
+- 备注：`EnableCookieEncryption`、`GrantFileProtocolExtraPrivileges` 没有接线（见检查点 1）；`longPathAware` 不需要（见第 6 节）；许可 MIT OR Apache-2.0。
