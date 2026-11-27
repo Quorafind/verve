@@ -60,6 +60,8 @@ pub(crate) struct DomState {
     pub viewport: (f32, f32),
     pub tell: Option<Tell>,
     pub stats: Option<FrameStats>,
+    /// When the last frame began to be built, for the `frame` events of `--trace`.
+    pub last_frame: Option<std::time::Instant>,
     /// The page as its renderer last published it: what a link, a field and a cursor are read from.
     pub snapshot: Option<Snapshot>,
     /// Where a candidate window goes: the caret's box in the page.
