@@ -136,6 +136,6 @@
 
 首个真实应用 Obsidian 1.9.14（路径 C）已开始，详见 `docs/electron/compat.md`（缺口表）。
 
-- 已到里程碑 A：主进程无错启动，主窗口（标题 `Obsidian`）打开，渲染器仍是空白深灰（里程碑 B 未达）。
+- 已到里程碑 A：主进程无错启动，主窗口（标题 `Obsidian`）打开。「Loading cache...」不是卡死：是级联对 914 个继承的自定义属性逐节点复制、每次布局读取要数秒；已用三个 `perf(dom)` 提交降下（`loadLayout` 18.5 s → 7.0 s）。之后卡在 `offsetParent`（对 `body` 也答 `body`，页面里的循环不会结束），归 P36；页面侧垫一层 `null` 后文件树与「New tab」出现（里程碑 B 的画面，等 P36 合并后在真实代码上复验）。
 - 已修：`process._linkedBinding('electron_common_v8_util' / 'electron_common_features')`（P10 契约加一行）；`webRequest` 过滤模式接受注册为 `standard` 的自定义协议。
 - 未做：覆盖率表、`prepare.mjs`、场景测试等本包主体；更新器的 RSA 验签（内核 `crypto`，不阻塞）；渲染器启动。
