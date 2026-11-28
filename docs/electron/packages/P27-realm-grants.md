@@ -59,4 +59,19 @@ iframe 的 realm（没有 iframe 的独立 realm 之前不适用）；`window.op
 
 ## 状态
 
-（实现者完成后填写）
+### 第 1 步：依赖默认值的地方
+
+**缺口 1（verve-dom 不说 worker 授权）。** `verve_dom::install(runtime, Options)` 不碰 `workers_node`，内核默认 `true`（`src/lib.rs` 的 `workers_node: Cell::new(true)`）。
+`Options::default()` 的调用点：verve-dom 自己的 `bin/verve-dom.rs`、`world.rs`（`create_world`，只给编号世界装类，不起 worker）、`animation.rs` 与全部 `crates/verve-dom/tests/*`（约 50 个文件）、
+verve-layout 的测试与 `svg.rs`、verve-gpui 的 `bench.rs`/`hit_tests.rs`/`inspector/*`/测试、verve-electron 的 `hub/renderers.rs`、`page_layout.rs`、`headless/*`、`launcher/*` 的测试与 `tests/jit.rs`。
+这些里**没有一处**在 `verve-dom` 的页面上 `new Worker`（`grep "new Worker"` 只命中 `crates/verve-dom/src/load.rs` 的实现、`verve-electron/tests/page_worker.rs`、`worker_confinement.rs`，后两者经渲染器起页面）。
+- 唯一显式声明的嵌入者：`verve-electron/src/renderer_guest.rs`（`set_workers_node(preload::workers_have_node(prefs))`）。它起的页面全经 `Runtime`+`install`，所以渲染器不受改动影响。
+- 需要 Node 的：只有渲染器按 `workers_have_node(prefs)` 写出的，以及 `tests/worker_confinement.rs`（内核，直接 `Runtime`，不经 verve-dom，不受影响）。verve-dom 单独构造的页面里没有需要 worker 有 Node 的调用者。
+- 结论：`Options` 加字段并让 `install` 总是写 `set_workers_node`，`Default` 为"没有 Node"；渲染器显式写 `workers_have_node(prefs)`；其余调用点吃 `Default`，行为不变（它们不起 worker）。
+
+**缺口 2（编号世界的模块规则）。** `esm.web_only` 是 `Runtime` 级（`src/esm.rs`，`Runtime::set_web_modules`），`make_world`（`src/world.rs`）不带它；渲染器 `runtime_for` 只在
+`!page_has_node(prefs)` 时置位；`preload::world_numbered` 建编号世界后只摘 `NODE_GLOBALS`。依赖这个行为的：`worker_confinement.rs::a_numbered_world_has_no_node`
+（其注释注明 Electron 的 `import('node:fs')` 在那里失败，Verve 靠页面的 web-only 开关）与 `preload.rs` 的世界测试。有 Node 页面的编号世界今天仍能 `import('node:fs')`。
+
+**缺口 3（`executeJavaScript` 的解析基准）。** `page_script.rs` 跑的脚本没有地址，`import()` 的相对说明符落到内核按进程工作目录解析的路径；依赖者：`executeJavaScript`、
+`executeJavaScriptInIsolatedWorld`、`webFrame.executeJavaScript*` 的所有调用；`crates/verve-electron/tests` 里没有现成的测试用相对 `import()`（`grep` 无命中），所以没有测试靠今天的工作目录基准。
