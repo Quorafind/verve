@@ -57,4 +57,16 @@ Obsidian 的用法（`app.css`）两种都要：
 
 ## 状态
 
-（实现者完成后填写）
+已实现，没有跑任何测试（只有 `cargo check` 与整个工作区的一次 clippy），由总控跑；缺口 14 在总控看过 Obsidian 的阅读视图之前保持「待验证」。
+
+- **观察（步骤 1）**：夹具 `tests/electron/apps/lists/`（560 x 800，Arial），Electron 39.8.10 的图 `expected-chromium.png` 与 `E:\verve-test\p37\out\lists.json`。从图上量出的几何（14px Arial，ascent A = 13）：
+  - `disc`/`circle`/`square` 不是字，是边长 `(A*2/3+1)/2`（整数除法，13 时为 4）的小方块/圆/方环，圆环是 1px 线、向外半像素；顶边在基线上方 `A - (A/2+1)`（6）；
+  - outside：点的左边在内容起点左 `A+2`（15）；RTL 是镜像（内容右边之右 `A+2`，减去点宽）；
+  - inside：点从行首起，整个标记在行里占 `A+6`（19），RTL 同样镜像；
+  - 数字和字符串标记：文字为「序号 + `. `」，outside 时右端齐内容起点（RTL：从内容右端起，读成 ` .1`，句号在数字左边），`::marker { font-size }` 会撑高第一行（24px 时 li 高 23，不是 20）。
+- **dom**：每个 `display: list-item` 的元素都有 `::marker` 盒（`css/cascade.rs` 在没有规则写 `::marker` 时也生成，同样式的项共用一个样式），盒里的文字由 `list-style-type` 算出（`css/pseudo.rs::marker_pieces`：字符串原样，序号型为 `counter(list-item, 类型)` 加 `. `，圆点与 `none` 没有文字，布局按类型画）。`list-item` 计数器（`css/counters.rs`）：`ol` 重置为 `start-1`（`reversed` 时为 `start+1`，缺省为项数），`li` 加一（`reversed` 减一）或取 `value`，页面写了 `list-item` 就按页面的。新增 `lower-greek`，`decimal-leading-zero` 的负数；UA 表补了 `ul ul`/`ul ul ul` 的 `circle`/`square`；`list-style` 简写展开成三个长属性。
+- **layout**：新文件 `marker.rs`。`inside`：标记是项内容的第一个行内项（文字走 `Plan::Generated`，圆点是 `Plan::Bullet`：宽 `A+6`、没有字形、在 `TextFragment::bullet` 里由绘制器画点）。`outside`：不在布局里，`BoxTree::markers`（建树时按项的盒下标记下已塑形的文字或圆点），由项的盒在 `paint_box` 里画，放在项内容起点之外、第一行基线上（项里第一个在流的行，进到第一个块子盒里找）；它不占地方，所以 `getBoundingClientRect`/`getClientRects` 里没有它。标记的字体比正文大时第一行要变高：项的第一个行内运行里放一个零宽的 `Plan::Strut`（用 `::marker` 的样式），行高由它取最大。空的 `li` 有一行（零宽空格），与 Chromium 同。
+- **P33 的增量**：块级结构（插入、删除、移动项）本来就是 `Full`（见 P33 「状态」），改后面各项的序号也落在这一条里：标记文字变了，`snapshot.pseudo` 就是另一个 `Arc`，`same_inputs` 的 `Arc::ptr_eq` 判 `Full`。项里的文字改动仍走 `Holders`：`reread_inline` 与 `build_content` 用同一段标记步骤，`BoxTree::markers` 的键（盒下标）不变。`list-style-*` 在 `impact.rs` 里没有登记，按未知属性算 `Layout`。守卫：`tests/incremental_lists.rs`（种子化的列表编辑，对照从头布局的显示列表、盒与片段；它另起一个文件，因为 `incremental.rs` 再加就超过 1500 行）。
+- **测试**：`verve-dom/tests/css_marker.rs`（文字、计数、`start`/`reversed`/`value`、嵌套、各类型、`content`、插入后重编号、`list-style` 简写、嵌套默认符号）、`verve-layout/tests/markers.rs`（headless 度量下的几何：数字与圆点的位置、inside/outside、RTL、块在前的项、空项、较大的 `::marker` 字号、`start`/`reversed`/`value`）、`verve-layout/tests/incremental_lists.rs`、`verve-gpui/tests/lists.rs`（`#[ignore]`，开真窗口；整图 5% 以内，另逐个标记比较墨迹的包围盒，圆点 1px、数字 2px）。
+- **没做 / 与 Chromium 不同**：`list-style-image`（回退到类型）、`@counter-style`、`::marker` 的动画；`list-style-type` 里 Chromium 认得而这里不认得的（阿拉伯-印度数字、CJK 等）按十进制；块在前的项（`<li><p>…`）里标记不会撑高第一行；`ul`/`ol` 的缩进 UA 表写的是 `padding-left`，Chromium 是 `padding-inline-start`，RTL 的列表盒因此在另一侧（像素对照把 RTL 区域挖掉了，标记自己的镜像几何已按 Chromium 的图写）；outside 标记画在项的盒的阶段（背景之后、文字之前），Chromium 画在文字阶段，两者只在标记与别的盒重叠时才看得出；`::marker` 的 `white-space`、`unicode-bidi` 不读。
+
