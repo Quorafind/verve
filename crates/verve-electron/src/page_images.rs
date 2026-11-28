@@ -161,7 +161,8 @@ impl PageImages {
     }
 
     /// Hands the decoder the pictures of `held` that a list names and it has not seen, and the
-    /// shell the drawings; the keys of everything the document holds.
+    /// shell the drawings; forgets what the document no longer holds and answers the keys of what
+    /// it does.
     fn offer(&mut self, held: &HashMap<String, ImageBytes>) -> HashSet<ImageKey> {
         let mut live = HashSet::with_capacity(held.len());
         let mut keys = HashSet::with_capacity(held.len());

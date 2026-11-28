@@ -640,12 +640,12 @@ fn redirected(
         let error = define::error("Redirect was cancelled").into_opaque(context)?;
         return die(context, this, Some(error));
     }
-    follow(context, this, next, new_method, to_get)
+    next_hop(context, this, next, new_method, to_get)
 }
 
 /// Goes on to `next` by `method`, a `GET` without body if `to_get`, or ends the request that has
 /// been redirected too often.
-fn follow(
+fn next_hop(
     context: &mut Context,
     this: &JsValue,
     next: String,
