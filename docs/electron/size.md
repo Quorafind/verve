@@ -655,3 +655,10 @@ P42's second phase merges.
 `electron/p42-phase2a` merged on `docs/electron-plan` (after P27) as the merge above this note; its base was 78436b76d (38,829,056 bytes)
 and its tested tip 38,841,856 bytes, +12,800 bytes for the finer startup trace, the GPU warm-up thread, the held main script and the code
 cache's wiring (`hub/code_cache.rs`). No new crate. The merged tree (P27 and this) is measured by the plan check that follows.
+
+## P42: performance and startup (phase 2b)
+
+`electron/p42-phase2b` merged on `docs/electron-plan` at its base e6788b3af (38,864,384 bytes): the release `electron.exe` is 38,949,376
+bytes, +84,992 bytes. Most of it is the memory trace (`VERVE_TRACE_MEMORY`: the working-set walk, the thread census, the counters) and
+the phase tags, which are compiled into every build; the counting allocator (`alloc-trace`) is a feature and is not. Putting the trace
+behind a feature is a candidate for R4. No new crate. The cap (41,943,040) leaves 2,993,664 bytes.
