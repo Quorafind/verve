@@ -307,23 +307,32 @@ fn finishing_order(
     let mut visited = HashSet::new();
     let mut order = Vec::new();
     for name in custom.keys() {
-        if !visited.insert(name.clone()) {
-            continue;
-        }
-        let mut stack = vec![(name.clone(), 0)];
-        while let Some((name, index)) = stack.last().cloned() {
-            if let Some(next) = dependencies[&name].get(index) {
-                stack.last_mut().expect("the stack was just read from").1 += 1;
-                if visited.insert(next.clone()) {
-                    stack.push((next.clone(), 0));
-                }
-            } else {
-                stack.pop();
-                order.push(name);
-            }
+        if visited.insert(name.clone()) {
+            finish_from(name, dependencies, &mut visited, &mut order);
         }
     }
     order
+}
+
+/// The depth-first walk from `start`: each name is pushed on `order` once all it reads is.
+fn finish_from(
+    start: &str,
+    dependencies: &HashMap<String, Vec<String>>,
+    visited: &mut HashSet<String>,
+    order: &mut Vec<String>,
+) {
+    let mut stack = vec![(start.to_owned(), 0)];
+    while let Some((name, index)) = stack.last().cloned() {
+        let Some(next) = dependencies[&name].get(index) else {
+            stack.pop();
+            order.push(name);
+            continue;
+        };
+        stack.last_mut().expect("the stack was just read from").1 += 1;
+        if visited.insert(next.clone()) {
+            stack.push((next.clone(), 0));
+        }
+    }
 }
 
 /// The names that read themselves, directly or through others: each strongly connected component
@@ -345,23 +354,32 @@ fn cyclic_names(order: &[String], dependencies: &HashMap<String, Vec<String>>) -
         if !visited.insert(name.clone()) {
             continue;
         }
-        let mut component = Vec::new();
-        let mut stack = vec![name.clone()];
-        while let Some(at) = stack.pop() {
-            component.push(at.clone());
-            if let Some(next) = reversed.get(&at) {
-                for next in next {
-                    if visited.insert(next.clone()) {
-                        stack.push(next.clone());
-                    }
-                }
-            }
-        }
+        let component = component_of(name, &reversed, &mut visited);
         if component.len() > 1 || dependencies[name].contains(name) {
             invalid.extend(component);
         }
     }
     invalid
+}
+
+/// Everything that can reach `start` by reading, not yet `visited`: its strongly connected
+/// component, when the walk goes in finishing order.
+fn component_of(
+    start: &str,
+    reversed: &HashMap<String, Vec<String>>,
+    visited: &mut HashSet<String>,
+) -> Vec<String> {
+    let mut component = Vec::new();
+    let mut stack = vec![start.to_owned()];
+    while let Some(at) = stack.pop() {
+        component.push(at.clone());
+        for next in reversed.get(&at).into_iter().flatten() {
+            if visited.insert(next.clone()) {
+                stack.push(next.clone());
+            }
+        }
+    }
+    component
 }
 
 pub(super) fn substitute(
