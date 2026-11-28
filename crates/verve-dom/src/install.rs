@@ -80,8 +80,11 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
 fn import_base(state: &Shared) -> verve::ImportBase {
     let state = Rc::clone(state);
     Rc::new(move |importer: Option<&url::Url>| {
-        // A script being run now may be one the state is held for: leave it to its own address.
-        let state = state.try_borrow().ok()?;
+        // The state held for a change cannot say: nothing resolves, rather than against the
+        // process's working directory, which no page has to do with.
+        let Ok(state) = state.try_borrow() else {
+            return url::Url::parse("about:blank").ok();
+        };
         if importer.is_some_and(|importer| *importer != state.url) {
             return None;
         }
