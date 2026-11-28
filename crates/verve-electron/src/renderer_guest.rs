@@ -354,7 +354,7 @@ impl RendererGuest {
                 self.document
                     .settle_clipboard(&mut self.runtime, call, &data);
             }
-            other => self.person(other),
+            other => self.hear_person(other),
         }
     }
 
@@ -406,7 +406,7 @@ impl RendererGuest {
     }
 
     /// A person's pointer, key or text, as [`page_script::person`] hears it.
-    fn person(&mut self, input: ToRendererInput) {
+    fn hear_person(&mut self, input: ToRendererInput) {
         let moves_caret = matches!(
             input,
             ToRendererInput::Key { down: true, .. }
