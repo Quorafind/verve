@@ -132,8 +132,25 @@ preload 的 `Node` 规则 `import()`（boa 沿栈找引用者）。Electron 39.8
    `tests/world_modules.rs::a_function_of_a_web_world_imports_as_the_web_beneath_a_node_worlds_frames`、`realm_modules.rs::a_handler_called_beneath_the_preload_and_what_it_inserts_are_the_pages`。
    同批：`start`/`require`/`import.meta.resolve` 按世界规则；Node 钩子不看 Web 的 import；Web 规则下未知扩展名与缺失的 `blob:` 是 Chromium 的 `TypeError`，没有本机路径。
 4. **文档的脚本与处理函数在主世界**（`fix(verve-dom)`）：别的世界的代码插入的 `<script>`、`on*` 属性、`type=module` 脚本都在主世界编译运行；基准钩子在 verve-dom 的状态被借用时不再退回进程工作目录（解析不出任何东西）。
-   测试：`crates/verve-dom/tests/realm_grants.rs::what_an_isolated_world_inserts_runs_in_the_main_world`。处理函数没有另给脚本记录：它的 `import()` 现在按主世界的规则、以没有路径的脚本按文档的基准解析，结果相同。
+   测试：`crates/verve-dom/tests/realm_grants.rs::what_an_isolated_world_inserts_runs_in_the_main_world`。（第二轮这里写过“处理函数没有另给脚本记录，结果相同”，不对：见第三轮。）
 
 另：`nodeIntegration` 页面在宿主地址（`app://`）上，没有路径的脚本的 `import('fs')` 现在按文档的基准落到"Failed to resolve module specifier"（评审 SHOULD 4，Electron 一致）；Obsidian 是这种页面，P41 的里程碑要核对。
 `{ nodeIntegration: true, sandbox: true, contextIsolation: false }` 与 `nodeIntegrationInWorker` 的组合不在 `electron.json`，是由其他组合推出的。
+
+### 第三轮（第二次安全评审）
+
+1. **页面的 import map 只属于主世界**（`fix(kernel)`）。攻击：页面把 `./lib.mjs` 映射到 `data:` 模块，preload 懒加载同一地址，该模块在 preload 的 realm 里跑，用它的 `process.getBuiltinModule('child_process')`。
+   Electron：preload 的 `import()` 走 Node 的加载器，不读页面的 import map。现在 `web_resolve` 只在主世界应用 map（verve-dom 并入的重定向同在 map 里）。
+   测试：`tests/world_modules.rs::the_documents_import_map_applies_to_the_main_world_only`、`realm_modules.rs::the_pages_import_map_does_not_redirect_the_preloads_import`。
+2. **`process.getBuiltinModule`**：它只是 `process` 对象上的方法（`src/process.rs`），没有别的入口。没有 Node 的 realm（没有 Node 的页面的主世界、每个编号世界、没有 Node 的 worker）的全局上没有 `process`
+   （渲染器摘掉 `NODE_GLOBALS`，内核对 worker 同），所以拿不到它；有 `process` 的 realm（preload 的世界、有 Node 的页面）里它是 Node 的 API，保留。preload 若把 `process` 经 `contextBridge` 交出去，那是应用自己的决定。
+3. **世界 999 从外面**（`fix(verve-dom, verve-electron)`）：`ModuleRules::Sealed`（Web 规则，加上对没有自己文件、别的 realm 或文档自己地址的脚本的拒绝）给有 Node 全局的 preload 世界；
+   `executeJavaScriptInIsolatedWorld(999, …)` 里的 `import()` 回到 `TypeError: A dynamic import callback was not specified.`（第一轮有，第二轮丢了）。preload 自己的 `import()` 仍是 Web 规则（已知差异）。
+   测试：`tests/world_modules.rs::a_sealed_world_refuses_a_script_with_no_file`、`realm_modules.rs::a_preloads_own_import_is_the_webs_and_a_script_run_in_its_world_is_refused`。
+4. **处理函数有自己的脚本记录**：处理函数用文档地址的脚本 `new Function('event', body)` 编译，它的 `[[ScriptOrModule]]` 是这个脚本，不是调用或插入它的脚本；
+   这避开了 boa 在 `load_dyn_import` 里对同一引用者两个不同模块的 `debug_assert`（调试构建里页面可触发），并让同世界里被 `lib/app.js` 调用的处理函数也按文档的基准解析。
+   测试：`crates/verve-dom/tests/realm_grants.rs::a_handler_imports_against_the_document_base`；`realm_modules.rs` 的处理函数页里 `y` 在 preload 同一模块 `store.mjs` 之后由 `api.call` 调用（调试构建下会触发旧的断言）。
+5. **没有工作目录的回退**：不能当基准的文档（`about:blank`、`data:`、`blob:`）里相对的 `import()` 以 `about:blank` 为基准，所以 Chromium 的 `TypeError: Failed to resolve module specifier './x.mjs'`，错误里没有进程的路径。
+   测试：`crates/verve-dom/tests/realm_grants.rs::a_document_that_is_no_base_resolves_no_relative_import`、`realm_modules.rs::a_data_page_resolves_no_relative_import_against_the_working_directory`。
+6. **`electron-attack.json` 的每个字段**由 `realm_modules.rs::a_handler_called_beneath_the_preload_and_what_it_inserts_are_the_pages` 断言：`title`、`inserted`、`store`=`undefined,true,undefined`、`preload`=`object`、`world1000`=`undefined,true`。
 
