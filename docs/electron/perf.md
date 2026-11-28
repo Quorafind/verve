@@ -1,9 +1,8 @@
 # Verve performance and startup: P42 report
 
-First version, written in phase 1 of [P42](packages/P42-perf-startup.md). **It has no numbers yet.**
-Phase 1 added the trace points and the harness (`scripts/electron-bench/`) and measured nothing; the
-central run on a quiet machine fills the tables below, and those numbers decide what phase 2
-optimises. Nothing in this phase changes how Verve runs.
+First version, written in phase 1 of [P42](packages/P42-perf-startup.md); phase 2a fills the
+startup, memory, idle CPU, IPC, scroll and trace figures from the first central run (Verve at
+phase 1, 78436b76d). Only what that run reported is filled; cells it did not report stay empty.
 
 Targets under test (README, section 1): cold start to first frame with a warm code cache at most
 250 ms; one window idle at most 60 MB; `ipcRenderer.invoke` round trip p50 at most 0.2 ms; a
@@ -17,13 +16,13 @@ prints a `# env:` line with the same facts).
 
 | | |
 |---|---|
-| Date | |
+| Date | 2026-11-28 (first central run) |
 | OS | Windows 10 Enterprise LTSC 2021 10.0.19044 (as in `perf-baseline.md`; confirm) |
 | CPU, memory | Ryzen 9 7950X, 16 cores / 32 threads, 128 GB (as in `perf-baseline.md`; confirm) |
-| Display | refresh rate (the scroll script reads it) |
-| Other load | CPU load read before the run; any other build or test on the machine |
+| Display | 60 Hz (scroll read it as 60 fps) |
+| Other load | CPU load 11-32 % at the start of each script: the machine was not fully quiet |
 | Rust | 1.95.0 |
-| Verve | commit; `cargo build --release -p verve-gpui --bin electron --features jit` (the Electron build, JIT on); `electron.exe` size |
+| Verve | commit 78436b76d; `cargo build --release -p verve-gpui --bin electron --features jit` (the Electron build, JIT on); `electron.exe` size |
 | Electron | 39.8.10 (`electron.exe` from the npm package `electron@39.8.10`) |
 | Scripts | Windows PowerShell 5.1; each runs one process tree at a time; profiles under `E:\verve-test\p42\profiles` |
 
@@ -143,31 +142,31 @@ Paste each script's rows. The tables carry the script's own header.
 
 | Measure | Runtime | Config | Runs | Best (ms) | Median (ms) | Median ms after launch: main script, ready, window created, did-finish-load, ready-to-show |
 |---|---|---|---|---|---|---|
-| startup | verve | cold | | | | |
-| startup | verve | warm | | | | |
-| startup | verve | warm-nojit | | | | |
-| startup | electron 39.8.10 | cold | | | | |
-| startup | electron 39.8.10 | warm | | | | |
+| startup | verve | cold | | 364 | 395 | |
+| startup | verve | warm | | 351 | 395 | 247, 249, 249, 259, 375 (trace medians) |
+| startup | verve | warm-nojit | | 348 | 369 | |
+| startup | electron 39.8.10 | cold | | 499 | 531 | |
+| startup | electron 39.8.10 | warm | | 489 | 534 | |
 
 ### Memory (MB)
 
 | Measure | Runtime | Config | Runs | Best peak (MB) | Median peak (MB) | Median working set at first frame, after 10 s idle (MB); median peak private (MB); most processes |
 |---|---|---|---|---|---|---|
-| memory | verve | warm | | | | |
+| memory | verve | warm | | | 71.5 | private 100; 1 process |
 | memory | verve | warm-nojit | | | | |
-| memory | electron 39.8.10 | warm | | | | |
+| memory | electron 39.8.10 | warm | | | 303.7 | private 197; 4 processes |
 
 ### IPC (ms)
 
 | Measure | Runtime | Config | Payload | Runs | p50 (ms) | p95 (ms) | p99 (ms) | Mean (ms) |
 |---|---|---|---|---|---|---|---|---|
-| ipc invoke | verve | warm | empty | | | | | |
+| ipc invoke | verve | warm | empty | | 0.070 | 0.133 | 0.330 | |
 | ipc invoke | verve | warm | object-1KB | | | | | |
 | ipc invoke | verve | warm | bytes-64KB | | | | | |
 | ipc invoke | verve | warm-nojit | empty | | | | | |
 | ipc invoke | verve | warm-nojit | object-1KB | | | | | |
 | ipc invoke | verve | warm-nojit | bytes-64KB | | | | | |
-| ipc invoke | electron 39.8.10 | warm | empty | | | | | |
+| ipc invoke | electron 39.8.10 | warm | empty | | 0.1 | 0.3 | 0.6 | |
 | ipc invoke | electron 39.8.10 | warm | object-1KB | | | | | |
 | ipc invoke | electron 39.8.10 | warm | bytes-64KB | | | | | |
 
@@ -175,17 +174,17 @@ Paste each script's rows. The tables carry the script's own header.
 
 | Measure | Runtime | Config | Runs | Presented frames in 5 s | Dropped frames | Frame time p95 (ms) | Frames per second | Scrolled (px); Verve shell build p95 (ms) |
 |---|---|---|---|---|---|---|---|---|
-| scroll | verve | warm | | | | | | |
+| scroll | verve | warm | | 300 (60 fps) | 0 | 20.4 | 60 | |
 | scroll | verve | warm-nojit | | | | | | |
-| scroll | electron 39.8.10 | warm | | | | | | |
+| scroll | electron 39.8.10 | warm | | 300 (60 fps) | 0 | 16.8 | 60 | |
 
 ### Idle CPU
 
 | Measure | Runtime | Config | Runs | Best (CPU ms per 10 s) | Median (CPU ms per 10 s) | Median share of one core (%); processes at the end |
 |---|---|---|---|---|---|---|
-| idle cpu | verve | warm | | | | |
+| idle cpu | verve | warm | | | 47 | 0.47 |
 | idle cpu | verve | warm-nojit | | | | |
-| idle cpu | electron 39.8.10 | warm | | | | |
+| idle cpu | electron 39.8.10 | warm | | | 0 | |
 
 ### Code cache (second start, same profile)
 
@@ -193,17 +192,17 @@ Paste each script's rows. The tables carry the script's own header.
 |---|---|---|---|---|
 | code cache | verve | 1 | main | |
 | code cache | verve | 1 | renderer 1 | |
-| code cache | verve | 2 | main | |
-| code cache | verve | 2 | renderer 1 | |
+| code cache | verve | 2 | main | off |
+| code cache | verve | 2 | renderer 1 | off |
 
 ### The four targets
 
 | Target | Verve | Electron 39.8.10 | Met? |
 |---|---|---|---|
-| Cold start to first frame, warm code cache, at most 250 ms | | | |
-| One window idle, at most 60 MB | | | |
-| `invoke` round trip p50, at most 0.2 ms | | | |
-| 2000-row scroll at 60 fps | | | |
+| Cold start to first frame, warm code cache, at most 250 ms | 395 ms (no code cache yet) | 531 ms | no |
+| One window idle, at most 60 MB | 71.5 MB peak | 303.7 MB | no |
+| `invoke` round trip p50, at most 0.2 ms | 0.070 ms | 0.1 ms (rounded) | yes |
+| 2000-row scroll at 60 fps | 60 fps, 0 dropped | 60 fps, 0 dropped | yes |
 
 ## Critical path of startup
 
@@ -235,6 +234,31 @@ the first window goes through them:
 | `ready_to_show` | the window says `ready-to-show` | main isolate |
 | `first_present` | the shell's first frame of the window while it is shown (`Reporter::painted`); it is a frame of the window's page view, which may draw a display list the page has not published yet | OS |
 
+Phase 2a adds finer points inside the two long gaps (they sit on three threads, so "since the stage before" in `trace.ps1` is only meaningful within one thread):
+
+| Stage | Taken | Thread |
+|---|---|---|
+| `args_parsed` | `main`, after the command line is parsed | OS (main thread) |
+| `booted` | `launcher::boot` returned: archive open, Hub made | OS |
+| `shell_platform` | `gpui_platform::application()` returned: GPUI platform, fonts, devices | OS |
+| `shell_running` | GPUI calls the shell's start closure | OS |
+| `shell_ready` | the shell is listening, just before `Hub::start` | OS |
+| `main_spawn` | `Hub::start`, before the main isolate's thread is made | OS |
+| `main_thread` | `MainGuest::new`, first line | main isolate |
+| `main_runtime` | `Runtime::new` done | main isolate |
+| `main_guest_ready` | Node globals and electron state installed | main isolate |
+| `main_run` | `MainGuest::run`, first job | main isolate |
+| `shell_create_window` | shell takes `CreateWindow` | OS |
+| `window_opened` | `open_window` returned (HWND, swap chain, GPU device) | OS |
+| `window_shown` | window shown and first frame asked for | OS |
+| `renderer_thread` | `RendererGuest::new`, first line | renderer |
+| `renderer_runtime` | page `Runtime::new` done | renderer |
+| `first_resolve` | layout's first font family resolve | renderer |
+| `first_shaped` | layout's first shaped text run | renderer |
+| `layout_finished` | layout's first `finish_layout` | renderer |
+| `first_list` | window handed the first display list | OS |
+| `first_draw` | first draw of the window's view, shown or not | OS |
+
 The path as the code has it:
 
 1. The OS thread starts the shell (GPUI) and, when the shell is listening, `Hub::start` spawns the
@@ -256,20 +280,79 @@ The measured medians go in this table (from `trace.ps1`):
 
 | Stage | Median ms since process creation | Median ms since the stage before |
 |---|---|---|
-| init | | |
-| main_script_start | | |
-| app_ready | | |
-| create_window | | |
-| renderer_realm | | |
-| document_fetched | | |
-| preload_done | | |
-| dom_content_loaded | | |
-| did_finish_load | | |
-| ready_to_show | | |
-| first_present | | |
+| init | 30.4 | 30.4 |
+| main_script_start | 246.9 | 216.5 |
+| app_ready | 249.2 | 2.4 |
+| create_window | 249.4 | 0.1 |
+| renderer_realm | 258.1 | 8.7 |
+| document_fetched | 259.2 | 1.1 |
+| preload_done | 259.2 | 0 |
+| dom_content_loaded | 259.2 | 0 |
+| did_finish_load | 259.2 | 0 |
+| ready_to_show | 375.3 | 116.0 |
+| first_present | 375.3 | 0 |
 
 "Since the stage before" subtracts medians in the table's order; stages on different threads can
 overlap, so a negative or small figure means overlap, not a faster stage.
+
+## Phase 2a: what changed and what it gained
+
+Warm-start median of the page's first `requestAnimationFrame` (`startup.ps1`, 15 runs, same
+machine, load 14 to 29 %): phase 1 **395 ms**; the phase 2a result (fix of `ed7f296db`, GPU warm-up on, `main_script_start` 189 to 191 ms, `first_present` 285 to 289 ms) is **289 ms** median (best 271), 306 (296) with `VERVE_GPU_PREWARM=0`, against Electron's 486 to 531 ms; at checkpoint 2, with the changes below (script then still run early), **283 ms** (best 255); the full bench of `beafa6b7a` on a busier machine (load 40 to 53 %) 305 (275), so read these as upper bounds and re-measure after the fix;
+Electron 39.8.10 531 ms. Numbers are the central runs of the coordinator, not measured by the
+agent.
+
+| Change | Commit | Effect, measured |
+|---|---|---|
+| Make the main isolate at boot; hold the app's script until the shell listens | `1aad99551`, corrected in the commit after `beafa6b7a` | First version also ran the script at about 30 ms, which broke apps that reach `screen`, a window or the menu at the top level of their script (the page's text measurer is set by the shell: panic, exit 101). The script now waits for the shell, as before; only the isolate's own setup (`Runtime::new`, Node globals, the `electron` API, about 4 to 12 ms) overlaps GPUI's start. The 84 ms the first version was credited with was not this change (a 6 ms chain cannot save it); what the early script start gained is not measured and is expected to be a few ms |
+| Warm the GPU driver on a thread (`VERVE_GPU_PREWARM=0` turns it off) | `14f322b64` | `shell_running` 221 to 203-209 ms; startup median 311 to 283 ms (about 28 ms) |
+| Warm GPUI's text system on a thread | `0f3905549`, dropped in `a98a62ee9` | none: the renderer's first shaping stayed 46 to 53 ms after the warm-up had ended. Removed |
+| JIT at startup | none | not on the critical path (the JS side finishes before the window is shown); no change, the default stays on |
+
+The critical path now (medians, ms since process creation, warm-up on): `init` 27, `shell_platform`
+74 (`WindowsPlatform::new`: DirectWrite, platform window), `shell_running` 203-209 (`attach_gpu`:
+DXGI factory, `D3D11CreateDevice`, DirectWrite's GPU state, vsync thread, about 130 ms), then on
+the OS thread `window_opened` +30, `native_shown` +30 (`ShowWindow` and `SetForegroundWindow`
+with GPUI's blank first draw inside), then the first display list and `first_present` at about
+280-300. The renderer's chain (realm 8 ms, first resolve to first shaping about 46 ms, layout done
+at about the time the window is shown) meets it there. Where the 46 ms of the first shaping go is
+not known: the trace has `resolve_done`, `metrics_done` and `shape_start` for the next run.
+
+### Code cache, as wired in phase 2a
+
+- Directory: `<userData>/Code Cache/verve/<generation>/main/` for the main process and `.../renderer/` for the pages (`hub/code_cache.rs`); one pack each. A shared pack lost the main process's entry on about one run in four on the second start: a flush reads the pack, merges, writes a temporary file and renames it, with no lock, and the main process and a page flush at the same moment as the run ends (a rename can also fail while the other has the pack open), so the last to rename drops the other's new entry and there is no later flush. Pages still share the renderer pack among themselves; a lost update there costs one recompile. A note for a later package (not done, no kernel change here): `write()` in `src/code_cache.rs` could retry the rename a few times and re-merge after a failed or raced rename when it runs at shutdown, or hold a lock file around read, merge and rename. Where `<userData>` is
+  `--user-data-dir` or the default of the app's name, so on `C:` only when the user's profile is.
+  The user's secret stays in `%LOCALAPPDATA%\Verve`, as `verve run` has it.
+- Generation: 16 hex digits of the `app.asar` header's SHA-256, else `dev`. The two role directories are in one generation directory
+  (`main` and `renderer`). Once the first window says `ready-to-show`, a thread deletes the
+  other generations' directories after 3 s; `dev` is emptied at start when it holds over 64 MiB.
+  (P67's eviction deletes files inside one directory; whole old generations are removed with
+  `remove_dir_all`.)
+- Both isolates call `flush_code_cache()` as they end. `VERVE_CODE_CACHE=0` keeps none; a hub that
+  was not launched (a test's) has none.
+- Test: `crates/verve-electron/tests/code_cache_isolates.rs` flushes two runtimes at once for four
+  rounds and checks nothing is refused and both modules are read back. **Written, compiled
+  (`cargo check --tests`) and not run**: the agent does not run tests.
+- Acceptance: not yet shown. `code-cache.ps1` runs `apps/startup-esm` (quick-start plus
+  `<script type="module" src="./page.mjs">` importing `./describe.mjs`) twice on one profile; the
+  second run should say `cjs_hits` for `main` and `hits` for `renderer 1`. Not run.
+- Not done: the renderer pool (package step 3). The renderer's realm takes 8 ms and is not on the
+  critical path, so it would gain nothing today.
+
+## Proposals for the GPUI fork (Quorafind/zed-c, rev e679b519)
+
+`shell_platform` to `shell_running` (160 ms) is `WindowsPlatform::run` in
+`crates/gpui_windows/src/platform.rs`: `connect_initially()` calls `attach_gpu()`, which runs
+`DirectXDevices::new()` (`directx_devices.rs`: `CreateDXGIFactory2`, `EnumAdapters`,
+`D3D11CreateDevice`, which loads the GPU driver), then `DirectWriteTextSystem::handle_gpu_lost`
+(`GPUState::new`), then starts the vsync thread, all on the OS thread before `on_finish_launching`.
+Verve cannot move that without a change in GPUI. Proposal, for the fork's owner: call
+`on_finish_launching()` first and run `attach_gpu()` on the message loop's first turn (or on a
+thread, handing the devices over through `directx_devices`), so that the app's start closure does
+not wait for the driver; a window opened before the devices exist would have to wait for them
+(`generate_creation_info` unwraps `directx_devices`). Verve's own side of it (a warm-up thread that
+makes a device early, `crates/verve-gpui/src/gpu_warm.rs`) is the smaller change and is measured
+separately.
 
 ## What cannot be made the same on both runtimes
 

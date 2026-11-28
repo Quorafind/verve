@@ -70,15 +70,32 @@ pub(crate) struct Settings {
     user_model_id: Option<String>,
 }
 
+/// The app's name as `app.getName()` starts out: `productName`, else `name`, else `Electron`.
+fn start_name(launch: &Start) -> String {
+    let manifest = &launch.manifest;
+    manifest
+        .product_name
+        .clone()
+        .or_else(|| manifest.name.clone())
+        .unwrap_or_else(|| "Electron".into())
+}
+
+/// The profile directory `app.getPath('userData')` starts out as, before the app moves it.
+pub(crate) fn default_user_data(launch: &Start) -> PathBuf {
+    let paths = Paths::new(
+        platform::folders(),
+        crate::launcher::exe_path(),
+        &start_name(launch),
+        launch.user_data_dir(),
+    );
+    paths.user_data().to_path_buf()
+}
+
 impl AppState {
     /// The app that `launch` started, named and versioned by its manifest.
     pub(crate) fn new(launch: &Start) -> Self {
         let manifest = &launch.manifest;
-        let name = manifest
-            .product_name
-            .clone()
-            .or_else(|| manifest.name.clone())
-            .unwrap_or_else(|| "Electron".into());
+        let name = start_name(launch);
         let user_data = launch.user_data_dir();
         let paths = Paths::new(
             platform::folders(),

@@ -82,8 +82,10 @@ impl RendererGuest {
         generation: u64,
         prefs: WebPreferences,
     ) -> Self {
+        crate::trace::mark(crate::trace::Point::RendererThread);
         let dark = hub.dark();
         let mut runtime = Self::runtime_for(hub, (contents, generation), &prefs);
+        crate::trace::mark(crate::trace::Point::RendererRuntime);
         let outbox = api::ipc_renderer::outbox(runtime.context());
         set_up_process(&mut runtime, &outbox);
         let network = renderer_net::install(&mut runtime, hub, &prefs, &outbox);
@@ -141,6 +143,7 @@ impl RendererGuest {
     /// `electron` module.
     fn runtime_for(hub: &Arc<Hub>, page: (ContentsId, u64), prefs: &WebPreferences) -> Runtime {
         let mut runtime = Runtime::new();
+        hub.set_up_code_cache(&mut runtime, "renderer");
         runtime.set_permissions(preload::permissions_for(prefs));
         runtime.set_vfs(hub.overlay());
         // A page without Node resolves its modules as a browser does.
@@ -659,6 +662,7 @@ impl Guest for RendererGuest {
         self.document.wake_frames(&mut self.runtime);
         let changed = !update.changes.is_empty();
         let (list, new_list) = self.layout.list();
+        crate::trace::mark(crate::trace::Point::FirstPublish);
         self.images.sync(
             &update.snapshot.images,
             &update.snapshot.canvases,
@@ -704,6 +708,7 @@ impl Guest for RendererGuest {
     }
 
     fn shutdown(&mut self) {
+        self.runtime.flush_code_cache();
         let role = format_args!("renderer {}", self.contents);
         crate::trace::code_cache(role, self.runtime.code_cache_stats());
     }

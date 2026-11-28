@@ -42,10 +42,80 @@ pub enum Point {
     ReadyToShow,
     /// The shell drew the first frame of the window while it was shown.
     FirstPresent,
+    /// The command line is parsed and the app is known to start (OS thread, `main`).
+    ArgsParsed,
+    /// The app's archive is open and the Hub made (OS thread, `launcher::boot` returned).
+    Booted,
+    /// GPUI's platform and `Application` exist: its fonts, DirectX devices and window class (OS thread).
+    ShellPlatform,
+    /// The platform's loop is running and GPUI calls the shell's start closure (OS thread).
+    ShellRunning,
+    /// The shell is set up and listening, just before the Hub starts the app (OS thread).
+    ShellReady,
+    /// `Hub::start` is about to make the main isolate's thread (OS thread).
+    MainSpawn,
+    /// The main isolate's thread runs its first line, `MainGuest::new` (main isolate thread).
+    MainThread,
+    /// The main isolate's `Runtime` is made, before the Node globals and `electron` API (main isolate).
+    MainRuntime,
+    /// `MainGuest::new` ends: realm, Node globals and the `electron` state installed (main isolate).
+    MainGuestReady,
+    /// The first job, `MainGuest::run`, begins (main isolate).
+    MainRun,
+    /// A page's isolate thread runs its first line, `RendererGuest::new` (renderer thread).
+    RendererThread,
+    /// The page's `Runtime` is made, before network, document and preload (renderer thread).
+    RendererRuntime,
+    /// Layout first asks the text system to resolve a font family (renderer thread).
+    FirstResolve,
+    /// Layout has shaped its first run of text (renderer thread).
+    FirstShaped,
+    /// Layout's first pass is over (`finish_layout`, renderer thread).
+    LayoutFinished,
+    /// The shell takes `CreateWindow` from its queue (OS thread).
+    ShellCreateWindow,
+    /// GPUI has opened the window: HWND, swap chain and GPU device (OS thread).
+    WindowOpened,
+    /// The shell has shown the window and asked for a frame (OS thread).
+    WindowShown,
+    /// The window is handed the first display list its page published (OS thread).
+    FirstList,
+    /// GPUI's first draw of the window's view, shown or not (OS thread).
+    FirstDraw,
+    /// The renderer's first published view with a display list (renderer thread).
+    FirstPublish,
+    /// The shell takes the first view of a page out of the Hub to hand its window (OS thread).
+    ShellView,
+    /// The window is about to be handed its first display list (OS thread).
+    ListStart,
+    /// Layout's first font resolve returns (renderer thread).
+    ResolveDone,
+    /// Layout's first font metrics are read (renderer thread).
+    MetricsDone,
+    /// Layout's first shaping begins, past the cache lookup (renderer thread).
+    ShapeStart,
+    /// The window is attached and placed, before its page is hooked up (OS thread).
+    WindowAttached,
+    /// `ShowWindow` and `SetForegroundWindow` returned (OS thread).
+    NativeShown,
+    /// The renderer's isolate calls the Hub to say a view is ready (renderer thread).
+    PublishWake,
+    /// `Shell::draw` runs with a window open, before asking for its view (OS thread).
+    ShellDraw,
 }
 
 impl Point {
-    const ALL: [Point; 10] = [
+    const ALL: [Point; 40] = [
+        Point::ArgsParsed,
+        Point::Booted,
+        Point::ShellPlatform,
+        Point::ShellRunning,
+        Point::ShellReady,
+        Point::MainSpawn,
+        Point::MainThread,
+        Point::MainRuntime,
+        Point::MainGuestReady,
+        Point::MainRun,
         Point::MainScriptStart,
         Point::AppReady,
         Point::CreateWindow,
@@ -56,6 +126,26 @@ impl Point {
         Point::DidFinishLoad,
         Point::ReadyToShow,
         Point::FirstPresent,
+        Point::RendererThread,
+        Point::RendererRuntime,
+        Point::FirstResolve,
+        Point::FirstShaped,
+        Point::LayoutFinished,
+        Point::ShellCreateWindow,
+        Point::WindowOpened,
+        Point::WindowShown,
+        Point::FirstList,
+        Point::FirstDraw,
+        Point::FirstPublish,
+        Point::ShellView,
+        Point::ListStart,
+        Point::ResolveDone,
+        Point::MetricsDone,
+        Point::ShapeStart,
+        Point::WindowAttached,
+        Point::NativeShown,
+        Point::PublishWake,
+        Point::ShellDraw,
     ];
 
     /// The name the report gives the stage.
@@ -71,6 +161,36 @@ impl Point {
             Point::DidFinishLoad => "did_finish_load",
             Point::ReadyToShow => "ready_to_show",
             Point::FirstPresent => "first_present",
+            Point::ArgsParsed => "args_parsed",
+            Point::Booted => "booted",
+            Point::ShellPlatform => "shell_platform",
+            Point::ShellRunning => "shell_running",
+            Point::ShellReady => "shell_ready",
+            Point::MainSpawn => "main_spawn",
+            Point::MainThread => "main_thread",
+            Point::MainRuntime => "main_runtime",
+            Point::MainGuestReady => "main_guest_ready",
+            Point::MainRun => "main_run",
+            Point::RendererThread => "renderer_thread",
+            Point::RendererRuntime => "renderer_runtime",
+            Point::FirstResolve => "first_resolve",
+            Point::FirstShaped => "first_shaped",
+            Point::LayoutFinished => "layout_finished",
+            Point::ShellCreateWindow => "shell_create_window",
+            Point::WindowOpened => "window_opened",
+            Point::WindowShown => "window_shown",
+            Point::FirstList => "first_list",
+            Point::FirstDraw => "first_draw",
+            Point::FirstPublish => "first_publish",
+            Point::ShellView => "shell_view",
+            Point::ListStart => "list_start",
+            Point::ResolveDone => "resolve_done",
+            Point::MetricsDone => "metrics_done",
+            Point::ShapeStart => "shape_start",
+            Point::WindowAttached => "window_attached",
+            Point::NativeShown => "native_shown",
+            Point::PublishWake => "publish_wake",
+            Point::ShellDraw => "shell_draw",
         }
     }
 }

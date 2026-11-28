@@ -23,6 +23,7 @@ mod echo;
 mod font_name;
 mod frame_stats;
 mod frame_timer;
+mod gpu_warm;
 mod ime;
 mod input;
 pub(crate) mod inspector;
@@ -62,6 +63,12 @@ pub use text_measurer::GpuiMeasurer;
 use crate::capture::Capture;
 use crate::shell::{Inbox, Item, Shell};
 
+/// Starts warming the GPU driver on another thread; call it as early as the process knows a
+/// window will open (see the `gpu_warm` module). `VERVE_GPU_PREWARM=0` turns it off.
+pub fn prewarm_gpu() {
+    gpu_warm::start();
+}
+
 /// What an embedder can do to the shell besides what the Hub sends it.
 #[derive(Clone)]
 pub struct Control(Inbox);
@@ -74,29 +81,42 @@ impl Control {
 }
 
 /// Runs an app: the OS thread's GPUI application, the windows the main process asks it for, and
-/// the app's script, which starts once the shell is listening. Answers the code the process
+/// the app's script, which runs once the shell is listening (its isolate is made while GPUI starts). Answers the code the process
 /// leaves with.
 pub fn run(hub: Arc<Hub>, program: Program) -> i32 {
-    run_with(hub, move |hub, _| hub.start(program))
+    run_early(hub, program, None)
 }
 
 /// [`run`] that takes a picture of the first window's page once it stops changing, writes it to
 /// `path` as a PNG and ends: `electron --screenshot <path>`. It leaves with 1 when no picture could
 /// be made, whatever the app's exit code is.
 pub fn run_screenshot(hub: Arc<Hub>, program: Program, path: PathBuf) -> i32 {
-    run_inner(hub, move |hub, _| hub.start(program), Some(path))
+    run_early(hub, program, Some(path))
+}
+
+/// [`run`] and [`run_screenshot`]: the main isolate is made as soon as the shell can be written to,
+/// so its runtime is built while GPUI starts, and the app's script runs, and `ready` follows, when
+/// the shell is listening: no code of the app runs before.
+fn run_early(hub: Arc<Hub>, program: Program, screenshot: Option<PathBuf>) -> i32 {
+    run_inner(
+        hub,
+        |hub, _| hub.announce_ready(),
+        screenshot,
+        Some(program),
+    )
 }
 
 /// [`run`] with `start` in place of the app's script: it is called once, on the OS thread, when
 /// the shell is listening, and may start threads that talk to the Hub.
 pub fn run_with(hub: Arc<Hub>, start: impl FnOnce(&Arc<Hub>, Control) + 'static) -> i32 {
-    run_inner(hub, start, None)
+    run_inner(hub, start, None, None)
 }
 
 fn run_inner(
     hub: Arc<Hub>,
     start: impl FnOnce(&Arc<Hub>, Control) + 'static,
     screenshot: Option<PathBuf>,
+    early: Option<Program>,
 ) -> i32 {
     let failed = Arc::new(AtomicBool::new(false));
     let capture_failed = Arc::clone(&failed);
@@ -113,11 +133,15 @@ fn run_inner(
     hub.set_shell(Arc::new(Port {
         inbox: inbox.clone(),
     }));
+    if let Some(program) = early {
+        hub.start_isolate(program);
+    }
     let app = Arc::clone(&hub);
     // The app ends when the main process says so (`ToShell::Quit`, or the Hub's exit code), never
     // because the last window closed: GPUI's default quits then on Windows and Linux, and that
     // would end an app whose `'closed'` listener is about to open another window, with code 0.
     let application = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    verve_electron::trace::mark(verve_electron::trace::Point::ShellPlatform);
     let reopened = Arc::clone(&hub);
     application.on_reopen(move |cx| {
         let has_visible_windows = !cx.windows().is_empty();
@@ -137,6 +161,8 @@ fn run_inner(
         }
     });
     application.run(move |cx: &mut App| {
+        verve_electron::trace::mark(verve_electron::trace::Point::ShellRunning);
+        gpu_warm::finish();
         // Pages are laid out with GPUI's own text system, whose font ids the windows draw with.
         app.set_text_measurer(Arc::new(GpuiMeasurer::new(Arc::clone(cx.text_system()))));
         let mut shell = Shell::new(Arc::clone(&app), inbox.clone());
@@ -158,6 +184,7 @@ fn run_inner(
             .detach();
         quit_through_the_main_process(&app, cx);
         pump.push_item(Item::Displays);
+        verve_electron::trace::mark(verve_electron::trace::Point::ShellReady);
         start(&app, Control(inbox));
     });
     // A picture that could not be made is a failure, whatever the app's own code says.
