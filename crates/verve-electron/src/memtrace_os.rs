@@ -7,6 +7,12 @@
 pub(crate) fn process() -> Vec<(String, u64)> {
     let mut out = Vec::new();
     counters(&mut out);
+    for (at, name) in verve::alloc_tag::NAMES.iter().enumerate() {
+        out.push((
+            format!("tagseen_{name}"),
+            u64::from(verve::alloc_tag::seen(at)),
+        ));
+    }
     let count = threads(&mut out);
     out.push(("threads".into(), count));
     heaps(&mut out);
