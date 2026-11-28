@@ -156,5 +156,3 @@ pub(super) const ANCHOR_REFLECTED: &[(&str, &str, Reflect)] = &[
     ("referrerPolicy", "referrerpolicy", Reflect::Text),
     ("ping", "ping", Reflect::Text),
 ];
-
-// ─── Media, images, dialogs, details ────────────────────────────────────────────────────────
