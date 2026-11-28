@@ -141,7 +141,7 @@ impl Painter<'_> {
             // The bullet of an `inside` list marker is a dot, not glyphs.
             let x = bullet.inside_at(origin[0] + text.x, text.width);
             self.items
-                .push(bullet.item(text.node, x, origin[1] + text.baseline));
+                .push(bullet.item(text.node, text.paint.color, x, origin[1] + text.baseline));
             return;
         }
         if text.run.glyphs.is_empty() {

@@ -113,7 +113,6 @@ pub struct Bullet {
     pub symbol: Symbol,
     /// The ascent of the marker's font.
     pub ascent: f32,
-    pub color: Rgba,
     /// The item is right to left.
     pub rtl: bool,
 }
@@ -153,7 +152,7 @@ impl Bullet {
     }
 
     /// The paint item for the dot with its left edge at `x`, on the line whose baseline is `baseline`.
-    pub(crate) fn item(&self, node: NodeId, x: f32, baseline: f32) -> PaintItem {
+    pub(crate) fn item(&self, node: NodeId, color: Rgba, x: f32, baseline: f32) -> PaintItem {
         let ascent = self.ascent_px();
         let side = self.side();
         let top = baseline - (ascent - (ascent / 2 + 1)) as f32;
@@ -166,7 +165,7 @@ impl Bullet {
                 background: Vec::new(),
                 border: Border {
                     widths: [1.; 4],
-                    colors: [self.color; 4],
+                    colors: [color; 4],
                     styles: [BorderLine::Solid; 4],
                 },
                 shadows: Vec::new(),
@@ -179,7 +178,7 @@ impl Bullet {
                 } else {
                     0.
                 }; 4],
-                background: vec![Fill::Color(self.color)],
+                background: vec![Fill::Color(color)],
                 border: Border::NONE,
                 shadows: Vec::new(),
             },
@@ -246,7 +245,6 @@ impl Builder<'_> {
                 Some(Bullet {
                     symbol,
                     ascent: metrics.ascent,
-                    color: text.color,
                     rtl: read.rtl,
                 }),
             ),

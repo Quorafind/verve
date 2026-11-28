@@ -423,7 +423,8 @@ impl Painter<'_> {
             .unwrap_or(rect.y + top + pad_top + marker.baseline);
         if let Some(bullet) = marker.bullet {
             let x = bullet.outside_at(from, to);
-            self.items.push(bullet.item(marker.node, x, baseline));
+            self.items
+                .push(bullet.item(marker.node, marker.color, x, baseline));
         } else if !marker.run.glyphs.is_empty() {
             let x = if marker.rtl {
                 to
