@@ -3,7 +3,9 @@
 //! An attribute is read when it is set, and when its element first joins the document; moving
 //! the element later leaves what a script made of the property alone.
 
-use boa_engine::{Context, JsString, JsValue};
+use std::path::Path;
+
+use boa_engine::{Context, JsString, JsValue, Source};
 
 use crate::bind::node::wrap;
 use crate::dom::NodeId;
@@ -128,11 +130,16 @@ fn install_here(context: &mut Context, (node, name, body, to_window): Handler) {
         }
         return;
     }
-    let source = [
-        verve::native::js_text("event"),
-        verve::native::js_text(&body),
-    ];
-    match verve::native::construct_global(context, "Function", &source) {
+    // Compiled by a script of the document's address, not from Rust with no script at all: the
+    // handler is then its own referrer for an `import()`, as a script of the document is,
+    // and never the script that happens to be calling it (or inserting it).
+    let address = shared(context)
+        .try_borrow()
+        .map_or_else(|_| "about:blank".to_owned(), |state| state.url.to_string());
+    let literal = serde_json::to_string(&body).unwrap_or_else(|_| "\"\"".to_owned());
+    let compile = format!("new Function('event', {literal})");
+    let compiled = context.eval(Source::from_bytes(&compile).with_path(Path::new(&address)));
+    match compiled {
         Ok(function) => {
             let Some(target) = target.as_object() else {
                 return;

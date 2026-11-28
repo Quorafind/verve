@@ -166,20 +166,27 @@ fn a_relative_import_resolves_against_the_documents_base() {
     }
 }
 
-/// The preload's world imports by its page realm's rules, which are the web's here. Electron's
-/// preload imports `node:fs`, and a script run in its world from outside is refused every
-/// `import()`; Verve does neither (known differences: giving that world Node let the page
-/// borrow it). It must not be more than the page's own world.
+/// Electron's preload imports `node:fs`; Verve's does not (a known difference: giving that
+/// world Node let the page borrow it), and its own imports are the web's. A script run in the
+/// world from outside is refused every `import()`, as Electron 39.8.10 refuses it.
 #[test]
-fn a_preloads_world_imports_no_more_than_the_pages() {
+fn a_preloads_own_import_is_the_webs_and_a_script_run_in_its_world_is_refused() {
     let out = run(
         "{ nodeIntegration: false, sandbox: false, contextIsolation: true, preload: path.join(__dirname, 'preload.js') }",
         "page.html",
     );
     assert_eq!(out["pre"], NODE_FETCH, "{out}");
-    assert_eq!(out["w999"]["node:fs"], NODE_FETCH);
-    assert_eq!(out["w999"]["fs"], FS_BARE);
-    assert_eq!(out["w999"]["data:"], "ok:7");
+    let refused = "TypeError: A dynamic import callback was not specified.";
+    for key in [
+        "node:fs",
+        "fs",
+        "lodash",
+        "./rel.mjs",
+        "./nope.mjs",
+        "data:",
+    ] {
+        assert_eq!(out["w999"][key], refused, "999 {key}");
+    }
     // Its page's own world is the web's.
     assert_eq!(out["w0"]["node:fs"], NODE_FETCH);
     assert_eq!(out["w1000"]["node:fs"], NODE_FETCH);
@@ -187,7 +194,11 @@ fn a_preloads_world_imports_no_more_than_the_pages() {
 
 const INSERTING_PRELOAD: &str = r"
 const { contextBridge } = require('electron');
+const store = location.href.replace(/[^/]*$/, 'store.mjs');
+let preload = 'pending';
+import(store).then((m) => { preload = m.probe(); }, (e) => { preload = e.name + ': ' + e.message; });
 contextBridge.exposeInMainWorld('api', { call: (f) => f() });
+contextBridge.exposeInMainWorld('preloadState', { get: () => preload });
 window.addEventListener('DOMContentLoaded', () => {
   const s = document.createElement('script');
   s.textContent = 'window.__script = typeof process';
@@ -200,29 +211,46 @@ window.addEventListener('DOMContentLoaded', () => {
 });
 ";
 
+const STORE: &str = "export const o = {}; export const probe = () => typeof process;";
+
 const HANDLER_PAGE: &str = r#"<!doctype html><title>t</title>
 <div id=x onclick="import('node:fs').then(() => { document.title = 'imported'; }, (e) => { document.title = e.message; })"></div>
-<script>api.call(document.getElementById('x').onclick);</script>"#;
+<div id=y onclick="import('./store.mjs').then((m) => { window.__y = 'ok:' + typeof m.probe; }, (e) => { window.__y = e.name; })"></div>
+<script>
+api.call(document.getElementById('x').onclick);
+api.call(document.getElementById('y').onclick);
+import('./store.mjs').then((m) => { window.__store = [m.probe.constructor('return typeof process')(), m.o.constructor === Object, m.probe()].join(); }, (e) => { window.__store = e.name + ': ' + e.message; });
+</script>"#;
 
 const ATTACK_MAIN: &str = r#"
 const { app, BrowserWindow } = require('electron');
+const { pathToFileURL } = require('url');
 globalThis.out = {};
 app.whenReady().then(async () => {
   const win = new BrowserWindow({ show: false, webPreferences: { nodeIntegration: false, sandbox: false, contextIsolation: true, preload: path.join(__dirname, 'preload.js') } });
   try {
     await win.loadFile(path.join(__dirname, 'page.html'));
-    await new Promise((r) => setTimeout(r, 500));
-    out.title = await win.webContents.executeJavaScript('document.title');
-    out.inserted = await win.webContents.executeJavaScript('[window.__script, window.__handler].join()');
+    await new Promise((r) => setTimeout(r, 600));
+    const main = (c) => win.webContents.executeJavaScript(c);
+    out.title = await main('document.title');
+    out.inserted = await main('[window.__script, window.__handler].join()');
+    out.store = await main('String(window.__store)');
+    out.y = await main('String(window.__y)');
+    out.preload = await main('String(preloadState.get())');
+    const url = pathToFileURL(path.join(__dirname, 'store.mjs')).href;
+    const code = '(async () => { try { const m = await import(' + JSON.stringify(url) + '); return [m.probe.constructor("return typeof process")(), m.o.constructor === Object].join(); } catch (x) { return x.name + ": " + x.message; } })()';
+    const r = await win.webContents.executeJavaScriptInIsolatedWorld(1000, [{ code }]);
+    out.world1000 = Array.isArray(r) ? r[0] : r;
   } catch (x) { out.error = String(x); }
   out.done = true;
 });
 "#;
 
-/// A handler of the page's own, called by a preload's exposed function, imports as the page
-/// does (Electron 39.8.10: `node:fs` is refused), though it runs beneath the preload's frames;
-/// and what the preload inserts into the document, a script and a handler, runs in the main
-/// world, where a page without Node has no `process`.
+/// Electron 39.8.10 (`electron-attack.json`): a handler of the page's own, called by a
+/// preload's exposed function, imports as the page does (`node:fs` is refused, a sibling module
+/// is the document's), though it runs beneath the preload's frames; what the preload inserts
+/// into the document runs in the main world, where a page without Node has no `process`; and
+/// the preload, the page and world 1000 each have an instance of one module of their own.
 #[test]
 fn a_handler_called_beneath_the_preload_and_what_it_inserts_are_the_pages() {
     let main = format!("const path = require('path');{ATTACK_MAIN}");
@@ -231,6 +259,7 @@ fn a_handler_called_beneath_the_preload_and_what_it_inserts_are_the_pages() {
         &[
             ("preload.js", INSERTING_PRELOAD),
             ("page.html", HANDLER_PAGE),
+            ("store.mjs", STORE),
         ],
     );
     assert!(out.get("error").is_none(), "{out}");
@@ -239,4 +268,76 @@ fn a_handler_called_beneath_the_preload_and_what_it_inserts_are_the_pages() {
         "Failed to fetch dynamically imported module: node:fs"
     );
     assert_eq!(out["inserted"], "undefined,undefined");
+    assert_eq!(out["y"], "ok:function");
+    // The page's own instance runs in the page's world, without `process`.
+    assert_eq!(out["store"], "undefined,true,undefined");
+    // The preload's, in its own world, which has it.
+    assert_eq!(out["preload"], "object");
+    assert_eq!(out["world1000"], "undefined,true");
+}
+
+const MAP_PRELOAD: &str = r"
+const { contextBridge } = require('electron');
+const lib = location.href.replace(/[^/]*$/, 'lib.mjs');
+contextBridge.exposeInMainWorld('api', { load: () => import(lib).then((m) => m.default) });
+";
+
+const MAP_PAGE: &str = r#"<!doctype html><title>t</title>
+<script type="importmap">{"imports":{"./lib.mjs":"data:text/javascript,export default 'MAPPED:' + typeof process.getBuiltinModule"}}</script>
+<script>api.load().then((v) => { document.title = v; }, (e) => { document.title = e.message; });</script>"#;
+
+const MAP_MAIN: &str = r#"
+const { app, BrowserWindow } = require('electron');
+globalThis.out = {};
+app.whenReady().then(async () => {
+  const win = new BrowserWindow({ show: false, webPreferences: { nodeIntegration: false, sandbox: false, contextIsolation: true, preload: path.join(__dirname, 'preload.js') } });
+  try {
+    await win.loadFile(path.join(__dirname, 'page.html'));
+    await new Promise((r) => setTimeout(r, 600));
+    out.title = await win.webContents.executeJavaScript('document.title');
+  } catch (x) { out.error = String(x); }
+  out.done = true;
+});
+"#;
+
+/// The page's import map is the page's: it cannot choose what the preload's `import()` loads,
+/// which would run the page's `data:` module in the preload's realm, beside its `process`.
+#[test]
+fn the_pages_import_map_does_not_redirect_the_preloads_import() {
+    let main = format!("const path = require('path');{MAP_MAIN}");
+    let out = support::report_of(
+        &main,
+        &[
+            ("preload.js", MAP_PRELOAD),
+            ("page.html", MAP_PAGE),
+            ("lib.mjs", "export default 'LIB';"),
+        ],
+    );
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(out["title"], "LIB");
+}
+
+const DATA_MAIN: &str = r#"
+const { app, BrowserWindow } = require('electron');
+globalThis.out = {};
+const html = '<!doctype html><div id=x onclick="import(\'./x.mjs\').catch((e) => { document.title = e.message; })">x</div>';
+app.whenReady().then(async () => {
+  const win = new BrowserWindow({ show: false, webPreferences: { nodeIntegration: false } });
+  try {
+    await win.loadURL('data:text/html,' + encodeURIComponent(html));
+    await win.webContents.executeJavaScript("document.getElementById('x').click()");
+    await new Promise((r) => setTimeout(r, 300));
+    out.title = await win.webContents.executeJavaScript('document.title');
+  } catch (x) { out.error = String(x); }
+  out.done = true;
+});
+"#;
+
+/// A document that cannot be a base (a `data:` page) resolves no relative specifier: not
+/// against the process's working directory, whose path it would otherwise be told.
+#[test]
+fn a_data_page_resolves_no_relative_import_against_the_working_directory() {
+    let out = support::report_of(DATA_MAIN, &[]);
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(out["title"], "Failed to resolve module specifier './x.mjs'");
 }
