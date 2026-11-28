@@ -349,227 +349,228 @@ fn install_document_classes(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
+const OTHER_REFLECTED: &[(&str, &[(&str, &str, Reflect)])] = &[
+    (
+        "HTMLScriptElement",
+        &[
+            ("src", "src", Reflect::Url),
+            ("type", "type", Reflect::Text),
+            ("async", "async", Reflect::Flag),
+            ("defer", "defer", Reflect::Flag),
+            ("noModule", "nomodule", Reflect::Flag),
+            ("crossOrigin", "crossorigin", Reflect::Text),
+            ("integrity", "integrity", Reflect::Text),
+        ],
+    ),
+    (
+        "HTMLLinkElement",
+        &[
+            ("href", "href", Reflect::Url),
+            ("rel", "rel", Reflect::Text),
+            ("media", "media", Reflect::Text),
+            ("type", "type", Reflect::Text),
+            ("as", "as", Reflect::Text),
+            ("crossOrigin", "crossorigin", Reflect::Text),
+            ("hreflang", "hreflang", Reflect::Text),
+        ],
+    ),
+    (
+        "HTMLMetaElement",
+        &[
+            ("name", "name", Reflect::Text),
+            ("content", "content", Reflect::Text),
+            ("httpEquiv", "http-equiv", Reflect::Text),
+            ("charset", "charset", Reflect::Text),
+        ],
+    ),
+    (
+        "HTMLIFrameElement",
+        &[
+            ("src", "src", Reflect::Url),
+            ("srcdoc", "srcdoc", Reflect::Text),
+            ("name", "name", Reflect::Text),
+            ("width", "width", Reflect::Text),
+            ("height", "height", Reflect::Text),
+            ("allow", "allow", Reflect::Text),
+            ("loading", "loading", Reflect::Keyword("eager")),
+        ],
+    ),
+    (
+        "HTMLSourceElement",
+        &[
+            ("src", "src", Reflect::Url),
+            ("type", "type", Reflect::Text),
+            ("srcset", "srcset", Reflect::Text),
+            ("media", "media", Reflect::Text),
+        ],
+    ),
+    (
+        "HTMLOptGroupElement",
+        &[
+            ("label", "label", Reflect::Text),
+            ("disabled", "disabled", Reflect::Flag),
+        ],
+    ),
+    (
+        "HTMLFieldSetElement",
+        &[
+            ("disabled", "disabled", Reflect::Flag),
+            ("name", "name", Reflect::Text),
+        ],
+    ),
+    (
+        "HTMLOListElement",
+        &[
+            ("start", "start", Reflect::Number(1)),
+            ("reversed", "reversed", Reflect::Flag),
+            ("type", "type", Reflect::Text),
+        ],
+    ),
+    ("HTMLLIElement", &[("value", "value", Reflect::Number(0))]),
+    (
+        "HTMLTableColElement",
+        &[("span", "span", Reflect::Number(1))],
+    ),
+    (
+        "HTMLTimeElement",
+        &[("dateTime", "datetime", Reflect::Text)],
+    ),
+    ("HTMLDataElement", &[("value", "value", Reflect::Text)]),
+    ("HTMLQuoteElement", &[("cite", "cite", Reflect::Url)]),
+    (
+        "HTMLModElement",
+        &[
+            ("cite", "cite", Reflect::Url),
+            ("dateTime", "datetime", Reflect::Text),
+        ],
+    ),
+    (
+        "HTMLBaseElement",
+        &[
+            ("href", "href", Reflect::Url),
+            ("target", "target", Reflect::Text),
+        ],
+    ),
+    ("HTMLSlotElement", &[("name", "name", Reflect::Text)]),
+    ("HTMLOutputElement", &[("name", "name", Reflect::Text)]),
+    (
+        "HTMLMeterElement",
+        &[
+            ("min", "min", Reflect::Text),
+            ("max", "max", Reflect::Text),
+            ("low", "low", Reflect::Text),
+            ("high", "high", Reflect::Text),
+            ("optimum", "optimum", Reflect::Text),
+        ],
+    ),
+    (
+        "HTMLEmbedElement",
+        &[
+            ("src", "src", Reflect::Url),
+            ("type", "type", Reflect::Text),
+            ("width", "width", Reflect::Text),
+            ("height", "height", Reflect::Text),
+        ],
+    ),
+    (
+        "HTMLObjectElement",
+        &[
+            ("data", "data", Reflect::Url),
+            ("type", "type", Reflect::Text),
+            ("name", "name", Reflect::Text),
+            ("width", "width", Reflect::Text),
+            ("height", "height", Reflect::Text),
+        ],
+    ),
+];
+
 fn install_reflected_attributes(context: &mut Context) -> JsResult<()> {
     // The rest's own reflected attributes.
-    for (name, reflected) in [
-        (
-            "HTMLScriptElement",
-            &[
-                ("src", "src", Reflect::Url),
-                ("type", "type", Reflect::Text),
-                ("async", "async", Reflect::Flag),
-                ("defer", "defer", Reflect::Flag),
-                ("noModule", "nomodule", Reflect::Flag),
-                ("crossOrigin", "crossorigin", Reflect::Text),
-                ("integrity", "integrity", Reflect::Text),
-            ][..],
-        ),
-        (
-            "HTMLLinkElement",
-            &[
-                ("href", "href", Reflect::Url),
-                ("rel", "rel", Reflect::Text),
-                ("media", "media", Reflect::Text),
-                ("type", "type", Reflect::Text),
-                ("as", "as", Reflect::Text),
-                ("crossOrigin", "crossorigin", Reflect::Text),
-                ("hreflang", "hreflang", Reflect::Text),
-            ][..],
-        ),
-        (
-            "HTMLMetaElement",
-            &[
-                ("name", "name", Reflect::Text),
-                ("content", "content", Reflect::Text),
-                ("httpEquiv", "http-equiv", Reflect::Text),
-                ("charset", "charset", Reflect::Text),
-            ][..],
-        ),
-        (
-            "HTMLIFrameElement",
-            &[
-                ("src", "src", Reflect::Url),
-                ("srcdoc", "srcdoc", Reflect::Text),
-                ("name", "name", Reflect::Text),
-                ("width", "width", Reflect::Text),
-                ("height", "height", Reflect::Text),
-                ("allow", "allow", Reflect::Text),
-                ("loading", "loading", Reflect::Keyword("eager")),
-            ][..],
-        ),
-        (
-            "HTMLSourceElement",
-            &[
-                ("src", "src", Reflect::Url),
-                ("type", "type", Reflect::Text),
-                ("srcset", "srcset", Reflect::Text),
-                ("media", "media", Reflect::Text),
-            ][..],
-        ),
-        (
-            "HTMLOptGroupElement",
-            &[
-                ("label", "label", Reflect::Text),
-                ("disabled", "disabled", Reflect::Flag),
-            ][..],
-        ),
-        (
-            "HTMLFieldSetElement",
-            &[
-                ("disabled", "disabled", Reflect::Flag),
-                ("name", "name", Reflect::Text),
-            ][..],
-        ),
-        (
-            "HTMLOListElement",
-            &[
-                ("start", "start", Reflect::Number(1)),
-                ("reversed", "reversed", Reflect::Flag),
-                ("type", "type", Reflect::Text),
-            ][..],
-        ),
-        (
-            "HTMLLIElement",
-            &[("value", "value", Reflect::Number(0))][..],
-        ),
-        (
-            "HTMLTableColElement",
-            &[("span", "span", Reflect::Number(1))][..],
-        ),
-        (
-            "HTMLTimeElement",
-            &[("dateTime", "datetime", Reflect::Text)][..],
-        ),
-        ("HTMLDataElement", &[("value", "value", Reflect::Text)][..]),
-        ("HTMLQuoteElement", &[("cite", "cite", Reflect::Url)][..]),
-        (
-            "HTMLModElement",
-            &[
-                ("cite", "cite", Reflect::Url),
-                ("dateTime", "datetime", Reflect::Text),
-            ][..],
-        ),
-        (
-            "HTMLBaseElement",
-            &[
-                ("href", "href", Reflect::Url),
-                ("target", "target", Reflect::Text),
-            ][..],
-        ),
-        ("HTMLSlotElement", &[("name", "name", Reflect::Text)][..]),
-        ("HTMLOutputElement", &[("name", "name", Reflect::Text)][..]),
-        (
-            "HTMLMeterElement",
-            &[
-                ("min", "min", Reflect::Text),
-                ("max", "max", Reflect::Text),
-                ("low", "low", Reflect::Text),
-                ("high", "high", Reflect::Text),
-                ("optimum", "optimum", Reflect::Text),
-            ][..],
-        ),
-        (
-            "HTMLEmbedElement",
-            &[
-                ("src", "src", Reflect::Url),
-                ("type", "type", Reflect::Text),
-                ("width", "width", Reflect::Text),
-                ("height", "height", Reflect::Text),
-            ][..],
-        ),
-        (
-            "HTMLObjectElement",
-            &[
-                ("data", "data", Reflect::Url),
-                ("type", "type", Reflect::Text),
-                ("name", "name", Reflect::Text),
-                ("width", "width", Reflect::Text),
-                ("height", "height", Reflect::Text),
-            ][..],
-        ),
-    ] {
+    for (name, reflected) in OTHER_REFLECTED {
         let prototype = crate::state::class_prototype(context, name);
         reflect(context, &prototype, reflected)?;
     }
     Ok(())
 }
 
-fn install_extra_accessors(context: &mut Context) -> JsResult<()> {
-    for (name, accessors) in [
-        (
-            "HTMLTitleElement",
-            &[(
-                "text",
-                Some(
-                    (|this, _, cx| {
-                        let id = node_of(this)?;
-                        Ok(js_text(&read_dom(cx, |dom| dom.text_content(id))))
-                    }) as boa_engine::native_function::NativeFunctionPointer,
-                ),
-                Some(
-                    (|this, args, cx| {
-                        let id = node_of(this)?;
-                        let value = arg_text(args, 0, cx)?;
-                        with_dom(cx, |dom| dom.set_text(id, &value));
-                        Ok(JsValue::undefined())
-                    }) as boa_engine::native_function::NativeFunctionPointer,
-                ),
-            )][..],
-        ),
-        (
-            "HTMLScriptElement",
-            &[(
-                "text",
-                Some(
-                    (|this, _, cx| {
-                        let id = node_of(this)?;
-                        Ok(js_text(&read_dom(cx, |dom| dom.text_content(id))))
-                    }) as boa_engine::native_function::NativeFunctionPointer,
-                ),
-                Some(
-                    (|this, args, cx| {
-                        let id = node_of(this)?;
-                        let value = arg_text(args, 0, cx)?;
-                        with_dom(cx, |dom| dom.set_text(id, &value));
-                        Ok(JsValue::undefined())
-                    }) as boa_engine::native_function::NativeFunctionPointer,
-                ),
-            )][..],
-        ),
-        (
-            "HTMLIFrameElement",
-            &[
-                (
-                    "contentWindow",
-                    Some(
-                        (|_, _, _| Ok(JsValue::null()))
-                            as boa_engine::native_function::NativeFunctionPointer,
-                    ),
-                    None,
-                ),
-                (
-                    "contentDocument",
-                    Some(
-                        (|_, _, _| Ok(JsValue::null()))
-                            as boa_engine::native_function::NativeFunctionPointer,
-                    ),
-                    None,
-                ),
-            ][..],
-        ),
-        (
-            "HTMLLinkElement",
-            &[(
-                "sheet",
+const EXTRA_ACCESSORS: &[(&str, &[Accessor])] = &[
+    (
+        "HTMLTitleElement",
+        &[(
+            "text",
+            Some(
+                (|this, _, cx| {
+                    let id = node_of(this)?;
+                    Ok(js_text(&read_dom(cx, |dom| dom.text_content(id))))
+                }) as boa_engine::native_function::NativeFunctionPointer,
+            ),
+            Some(
+                (|this, args, cx| {
+                    let id = node_of(this)?;
+                    let value = arg_text(args, 0, cx)?;
+                    with_dom(cx, |dom| dom.set_text(id, &value));
+                    Ok(JsValue::undefined())
+                }) as boa_engine::native_function::NativeFunctionPointer,
+            ),
+        )],
+    ),
+    (
+        "HTMLScriptElement",
+        &[(
+            "text",
+            Some(
+                (|this, _, cx| {
+                    let id = node_of(this)?;
+                    Ok(js_text(&read_dom(cx, |dom| dom.text_content(id))))
+                }) as boa_engine::native_function::NativeFunctionPointer,
+            ),
+            Some(
+                (|this, args, cx| {
+                    let id = node_of(this)?;
+                    let value = arg_text(args, 0, cx)?;
+                    with_dom(cx, |dom| dom.set_text(id, &value));
+                    Ok(JsValue::undefined())
+                }) as boa_engine::native_function::NativeFunctionPointer,
+            ),
+        )],
+    ),
+    (
+        "HTMLIFrameElement",
+        &[
+            (
+                "contentWindow",
                 Some(
                     (|_, _, _| Ok(JsValue::null()))
                         as boa_engine::native_function::NativeFunctionPointer,
                 ),
                 None,
-            )][..],
-        ),
-        ("HTMLSlotElement", &[][..]),
-    ] {
+            ),
+            (
+                "contentDocument",
+                Some(
+                    (|_, _, _| Ok(JsValue::null()))
+                        as boa_engine::native_function::NativeFunctionPointer,
+                ),
+                None,
+            ),
+        ],
+    ),
+    (
+        "HTMLLinkElement",
+        &[(
+            "sheet",
+            Some(
+                (|_, _, _| Ok(JsValue::null()))
+                    as boa_engine::native_function::NativeFunctionPointer,
+            ),
+            None,
+        )],
+    ),
+    ("HTMLSlotElement", &[]),
+];
+
+fn install_extra_accessors(context: &mut Context) -> JsResult<()> {
+    for (name, accessors) in EXTRA_ACCESSORS {
         let prototype = crate::state::class_prototype(context, name);
         extend_prototype(context, &prototype, &[], accessors)?;
     }
