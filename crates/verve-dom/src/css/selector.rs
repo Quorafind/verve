@@ -575,11 +575,20 @@ impl Compound {
     }
 }
 
+/// The parts of an `:nth-*` pseudo-class, taken out of [`Pseudo::Nth`] to be matched.
+struct Nth<'a> {
+    a: i32,
+    b: i32,
+    last: bool,
+    of_type: bool,
+    of: Option<&'a SelectorList>,
+}
+
 /// The element a pseudo-class is asked about: its id, its node and its tag.
 struct Subject<'a> {
     id: NodeId,
     node: &'a Node,
-    tag: &'a String,
+    tag: &'a str,
 }
 
 impl Pseudo {
@@ -594,10 +603,9 @@ impl Pseudo {
         cache: &mut MatchCache,
     ) -> bool {
         let Subject { id, node, tag } = *subject;
-        let pseudo = self;
-        match pseudo {
+        match self {
             Pseudo::Slotted(_) | Pseudo::Part(_) | Pseudo::Host(_) | Pseudo::HostContext(_) => {
-                pseudo.matches_scoped(dom, id, aside, matching, cache)
+                self.matches_scoped(dom, id, aside, matching, cache)
             }
             Pseudo::Hover => {
                 dom.is_hovered(id) || matching.hover_probe.is_some_and(|p| dom.contains(id, p))
@@ -630,10 +638,25 @@ impl Pseudo {
                     matches!(dom.get(p).map(|n| &n.kind), Some(NodeKind::Document))
                 }),
             },
-            Pseudo::Link => matches!(tag.as_str(), "a" | "area") && node.attr("href").is_some(),
+            Pseudo::Link => matches!(tag, "a" | "area") && node.attr("href").is_some(),
             Pseudo::Defined => true,
             Pseudo::Never => false,
-            Pseudo::Nth { .. } => pseudo.matches_nth(dom, id, tag, matching, cache),
+            Pseudo::Nth {
+                a,
+                b,
+                last,
+                of_type,
+                of,
+            } => {
+                let spec = Nth {
+                    a: *a,
+                    b: *b,
+                    last: *last,
+                    of_type: *of_type,
+                    of: of.as_ref(),
+                };
+                self.matches_nth(dom, id, tag, matching, cache, spec)
+            }
             Pseudo::Not(list) => !list.matches_cached(dom, id, matching, cache),
             Pseudo::Is(list) | Pseudo::Where(list) => list.matches_cached(dom, id, matching, cache),
             Pseudo::Has(list) => list
@@ -644,11 +667,9 @@ impl Pseudo {
             Pseudo::Dir(want) => dir_matches(dom, id, want),
         }
     }
-}
 
-impl Pseudo {
     /// Whether the `:nth-child` family holds: the element's place among its siblings, counted
-    /// once per parent and kept in `cache`.
+    /// once per parent and kept in `cache` under the address of this pseudo-class.
     fn matches_nth(
         &self,
         dom: &Dom,
@@ -656,25 +677,22 @@ impl Pseudo {
         tag: &str,
         matching: &MatchContext,
         cache: &mut MatchCache,
+        spec: Nth,
     ) -> bool {
-        let pseudo = self;
-        let Pseudo::Nth {
+        let Nth {
             a,
             b,
             last,
             of_type,
             of,
-        } = pseudo
-        else {
-            return false;
-        };
+        } = spec;
         let Some(parent) = dom.parent(id) else {
             return false;
         };
         let key = (
-            pseudo as *const Pseudo as usize,
+            self as *const Pseudo as usize,
             parent,
-            if *of_type {
+            if of_type {
                 tag.to_owned()
             } else {
                 String::new()
@@ -687,17 +705,15 @@ impl Pseudo {
                 .copied()
                 .filter(|c| {
                     dom.get(*c)
-                        .is_some_and(|n| n.is_element() && (!*of_type || n.tag() == Some(tag)))
-                        && of
-                            .as_ref()
-                            .is_none_or(|of| of.matches_cached(dom, *c, matching, cache))
+                        .is_some_and(|n| n.is_element() && (!of_type || n.tag() == Some(tag)))
+                        && of.is_none_or(|of| of.matches_cached(dom, *c, matching, cache))
                 })
                 .collect();
             let indices = siblings
                 .iter()
                 .enumerate()
                 .map(|(i, node)| {
-                    let index = if *last {
+                    let index = if last {
                         (siblings.len() - i) as i32
                     } else {
                         i as i32 + 1
@@ -709,7 +725,7 @@ impl Pseudo {
         }
         cache.nth[&key]
             .get(&id)
-            .is_some_and(|index| nth(*a, *b, *index))
+            .is_some_and(|index| nth(a, b, *index))
     }
 }
 
