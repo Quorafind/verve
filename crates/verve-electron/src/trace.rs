@@ -88,8 +88,12 @@ pub enum Point {
     ShellView,
     /// The window is about to be handed its first display list (OS thread).
     ListStart,
-    /// The shell's text-system warm-up thread is done (its own thread).
-    TextWarmed,
+    /// Layout's first font resolve returns (renderer thread).
+    ResolveDone,
+    /// Layout's first font metrics are read (renderer thread).
+    MetricsDone,
+    /// Layout's first shaping begins, past the cache lookup (renderer thread).
+    ShapeStart,
     /// The window is attached and placed, before its page is hooked up (OS thread).
     WindowAttached,
     /// `ShowWindow` and `SetForegroundWindow` returned (OS thread).
@@ -101,7 +105,7 @@ pub enum Point {
 }
 
 impl Point {
-    const ALL: [Point; 38] = [
+    const ALL: [Point; 40] = [
         Point::ArgsParsed,
         Point::Booted,
         Point::ShellPlatform,
@@ -135,7 +139,9 @@ impl Point {
         Point::FirstPublish,
         Point::ShellView,
         Point::ListStart,
-        Point::TextWarmed,
+        Point::ResolveDone,
+        Point::MetricsDone,
+        Point::ShapeStart,
         Point::WindowAttached,
         Point::NativeShown,
         Point::PublishWake,
@@ -178,7 +184,9 @@ impl Point {
             Point::FirstPublish => "first_publish",
             Point::ShellView => "shell_view",
             Point::ListStart => "list_start",
-            Point::TextWarmed => "text_warmed",
+            Point::ResolveDone => "resolve_done",
+            Point::MetricsDone => "metrics_done",
+            Point::ShapeStart => "shape_start",
             Point::WindowAttached => "window_attached",
             Point::NativeShown => "native_shown",
             Point::PublishWake => "publish_wake",
