@@ -10,9 +10,9 @@ use std::hash::{Hash, Hasher};
 
 use crate::display_list::Rgba;
 use crate::value::{
-    Dim, Units, call_arguments, function_name, length_percent, number, split_outside, words,
+    Dim, Units, call_arguments, function_name, length_percent, split_outside, words,
 };
-use verve_dom::css::{self, color_with};
+use verve_dom::css::{angle, color_with};
 
 /// A gradient as the text gave it.
 #[derive(Clone, Debug, PartialEq)]
@@ -199,19 +199,6 @@ fn stop_position(word: &str, units: &Units, angular: bool) -> Option<GradientPos
         Dim::Px(px) => Some(GradientPosition::Px(px)),
         Dim::Auto => None,
     }
-}
-
-/// An angle in degrees: `45deg`, `0.25turn`, `1.5708rad`, `100grad`. A space between the number
-/// and its unit is read through (`45 deg`), as this reader always has.
-fn angle(text: &str) -> Option<f32> {
-    let text = text.trim();
-    let (digits, unit) = text.split_at(
-        text.trim_end_matches(|c: char| c.is_ascii_alphabetic())
-            .len(),
-    );
-    // The number has to be one by itself before it is glued to its unit: `45de g` is no angle.
-    number(digits)?;
-    css::angle(&format!("{}{}", digits.trim(), unit))
 }
 
 fn linear_direction(head: &str) -> Option<LinearDirection> {
@@ -644,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gradient_angle_reads_an_exponent_and_a_spaced_unit() {
+    fn a_gradient_angle_reads_an_exponent_and_wants_its_unit_touching() {
         let direction = |text: &str| match parse(text) {
             Some(Gradient::Linear { direction, .. }) => Some(direction),
             _ => None,
@@ -653,22 +640,18 @@ mod tests {
             direction("linear-gradient(1e2deg, red, blue)"),
             Some(LinearDirection::Angle(100.))
         );
-        assert_eq!(
-            direction("linear-gradient(45 deg, red, blue)"),
-            Some(LinearDirection::Angle(45.))
-        );
-        assert_eq!(direction("linear-gradient(1e39deg, red, blue)"), None);
-        // As at the base: a no-break space still reads through, and a unit cut apart or a
-        // multi-byte character is no angle (and no panic).
-        assert_eq!(
-            direction("linear-gradient(45\u{a0}deg, red, blue)"),
-            Some(LinearDirection::Angle(45.))
-        );
-        for head in ["45\u{b0}", "45de g", "45d eg", "1gr ad"] {
+        // CSS Syntax 3 section 4.3.3: a dimension is one token, the unit touches the number.
+        assert_eq!(direction("linear-gradient(45 deg, red, blue)"), None);
+        assert_eq!(parse("conic-gradient(from 45 deg, red, blue)"), None);
+        assert!(parse("conic-gradient(from 45deg, red, blue)").is_some());
+        // U+00A0 is not CSS whitespace (it was read as one before), and a space or a character
+        // that is no ASCII letter inside the unit is no angle (nor does it panic).
+        for head in ["45\u{a0}deg", "45\u{b0}", "45de g", "45d eg", "1gr ad"] {
             assert_eq!(
                 direction(&format!("linear-gradient({head}, red, blue)")),
                 None
             );
         }
+        assert_eq!(direction("linear-gradient(1e39deg, red, blue)"), None);
     }
 }
