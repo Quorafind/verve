@@ -76,6 +76,11 @@ pub fn shifted(c: char) -> char {
         .map_or(c, |&(_, shifted, _)| shifted)
 }
 
+/// The symbols a US keyboard types with Shift, each with the code of the key that types it.
+pub fn shifted_symbols() -> impl Iterator<Item = (char, &'static str)> {
+    PAIRS.iter().map(|&(_, shifted, code)| (shifted, code))
+}
+
 /// The code of function key `number` (`F1` to `F24`).
 pub fn function_code(number: usize) -> Option<&'static str> {
     FUNCTION.get(number.wrapping_sub(1)).copied()
