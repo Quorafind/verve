@@ -418,15 +418,16 @@ memory and the quick-start page for the floor and the idle.
 
 ### list2000's memory
 
-| Build | ws_peak (MB) | What gave it |
-|---|---|---|
-| phase 2a | 256 | |
-| equal computed styles share one map (02cd975d2); a full layout lets go of the old tree before it builds the new one (773d7d001) | 207 | styles 17.6 to 0.9 MB, and the old and new trees no longer held together |
-| the box vector is shrunk (c84912cae); the taffy tree is made at its final size (f1a342e93); text vectors are shrunk (d51b40240) | 157 | no doubling slack, no old table beside the new one |
-| a box keeps a copy of its taffy style only when layout changes taffy's (d5a03cec5) | 147 | about 5 MB: the 500-byte style of each of the 10k boxes, held twice |
+| Build measured | ws_peak (MB) | Renderer live, steady / peak (MB, alloc-trace) | What gave it |
+|---|---|---|---|
+| phase 2a (e6788b3af) | 256 | 89 / 177 | |
+| 86afbb142: equal computed styles share one map (02cd975d2) | 207 | 89 / 177 (by thread) | styles 17.6 to 0.9 MB |
+| c84912cae: a full layout lets go of the old tree before it builds the new one (773d7d001); the box vector is shrunk (c84912cae) | 156 | 80 / 133 | the old and new trees no longer held together: each layout phase had peaked at twice its steady size |
+| c9bcc6f60: the taffy tree is made at its final size (f1a342e93); text vectors are shrunk (d51b40240) | 157 | 72 / 107 | no doubling slack; ws_peak did not move, the renderer's own bytes did |
+| d5a03cec5: a box keeps a copy of its taffy style only when layout changes taffy's | 147 | 65 / 98 | about 5 MB: the 500-byte style of each of the 10k boxes, held twice |
 
-The step sizes of the first two rows are as measured at the checkpoints, grouped by the commits
-between two runs; the commits were not each run alone.
+Each row is one central run of the build named, the normal build for ws_peak and the `alloc-trace` build for
+the renderer's bytes. The commits within one row were not run apart.
 
 The renderer's live bytes (`alloc-trace`): **89 MB steady and 177 MB peak at the start of the phase;
 65.2 MB steady and 97.9 MB peak now.** Steady by tag after the last change (MB): tree 20.7 (it was
