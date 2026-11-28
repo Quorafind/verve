@@ -19,22 +19,31 @@ use crate::state::shared;
 use crate::{Align, Rect};
 
 mod install;
-pub use install::*;
+pub use install::install;
 
 mod class_list;
 use class_list::*;
 
 mod style;
-pub use style::*;
+pub use style::style_proxy;
+use style::{STYLE_METHODS, dataset_proxy};
 
 mod form;
-pub use form::*;
+pub(crate) use form::form_controls;
+use form::{
+    BUTTON_ACCESSORS, BUTTON_REFLECTED, FIELD_ACCESSORS, FIELD_METHODS, FORM_ACCESSORS,
+    FORM_METHODS, FORM_REFLECTED, INPUT_ACCESSORS, INPUT_REFLECTED, LABEL_ACCESSORS,
+    OPTION_ACCESSORS, OPTION_REFLECTED, SELECT_ACCESSORS, SELECT_METHODS, SELECT_REFLECTED,
+    TEXTAREA_ACCESSORS, TEXTAREA_REFLECTED,
+};
+pub use form::{ensure_draft, input_type, label_control, option_selected, set_option_selected};
 
 mod widgets;
 use widgets::*;
 
 mod anchor;
-pub use anchor::*;
+pub use anchor::url_parts;
+use anchor::{ANCHOR_ACCESSORS, ANCHOR_METHODS, ANCHOR_REFLECTED};
 
 mod table;
 use table::*;
