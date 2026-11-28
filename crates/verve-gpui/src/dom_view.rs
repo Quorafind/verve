@@ -197,6 +197,7 @@ impl DomState {
     /// offsets are the same, since the frame is built from it twice (hitboxes, shapes).
     pub(crate) fn plan(&mut self) -> Option<Rc<Plan>> {
         let list = self.list.clone()?;
+        let _timed = crate::frame_stats::Timer::start(crate::frame_stats::Busy::Plan);
         let (width, height) = self.viewport;
         let stamp = (
             self.generation,
