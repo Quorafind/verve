@@ -657,8 +657,11 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "text-align" => "start",
         "direction" => "ltr",
         "transform" | "translate" | "rotate" | "scale" | "filter" | "backdrop-filter"
-        | "box-shadow" | "text-shadow" | "max-width" | "max-height" | "border-style" => "none",
-        "min-width" | "min-height" => "0px",
+        | "box-shadow" | "text-shadow" | "max-width" | "max-height" | "border-style"
+        | "max-inline-size" | "max-block-size" => "none",
+        "min-width" | "min-height" | "min-inline-size" | "min-block-size" => "0px",
+        _ if property.starts_with("border-") && property.ends_with("-style") => "none",
+        _ if property.starts_with("border-") && property.ends_with("-radius") => "0px",
         "margin-top"
         | "margin-right"
         | "margin-bottom"
@@ -750,23 +753,25 @@ input, select, textarea, button, img, video, canvas, iframe, svg, audio, progres
 video { object-fit: contain }
 audio:not([controls]) { display: none }
 body { margin: 8px }
-p, blockquote, figure, dl, menu { margin-top: 1em; margin-bottom: 1em }
-ul, ol, menu, dir { margin-top: 1em; margin-bottom: 1em; padding-left: 40px }
+[dir=ltr i] { direction: ltr }
+[dir=rtl i] { direction: rtl }
+p, blockquote, figure, dl, menu { margin-block: 1em }
+ul, ol, menu, dir { margin-block: 1em; padding-inline-start: 40px }
 ul, menu, dir { list-style-type: disc }
 ol { list-style-type: decimal }
-:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-top: 0; margin-bottom: 0 }
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-block: 0 }
 :is(dir, menu, ol, ul) ul { list-style-type: circle }
 :is(dir, menu, ol, ul) :is(dir, menu, ol, ul) ul { list-style-type: square }
 details > summary:first-of-type { display: list-item; counter-increment: list-item 0; list-style-type: disclosure-closed; list-style-position: inside }
 details[open] > summary:first-of-type { list-style-type: disclosure-open }
-blockquote, figure { margin-left: 40px; margin-right: 40px }
-dd { margin-left: 40px }
-h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; font-weight: bold }
-h2 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em; font-weight: bold }
-h3 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em; font-weight: bold }
-h4 { margin-top: 1.33em; margin-bottom: 1.33em; font-weight: bold }
-h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em; font-weight: bold }
-h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; font-weight: bold }
+blockquote, figure { margin-inline: 40px }
+dd { margin-inline-start: 40px }
+h1 { font-size: 2em; margin-block: 0.67em; font-weight: bold }
+h2 { font-size: 1.5em; margin-block: 0.83em; font-weight: bold }
+h3 { font-size: 1.17em; margin-block: 1em; font-weight: bold }
+h4 { margin-block: 1.33em; font-weight: bold }
+h5 { font-size: 0.83em; margin-block: 1.67em; font-weight: bold }
+h6 { font-size: 0.67em; margin-block: 2.33em; font-weight: bold }
 b, strong { font-weight: bold }
 i, em, cite, var, dfn, address { font-style: italic }
 u, ins { text-decoration: underline }
@@ -776,11 +781,11 @@ big { font-size: larger }
 sub { vertical-align: sub; font-size: smaller }
 sup { vertical-align: super; font-size: smaller }
 code, kbd, samp, tt, pre { font-family: monospace }
-pre { white-space: pre; margin-top: 1em; margin-bottom: 1em }
+pre { white-space: pre; margin-block: 1em }
 textarea { white-space: pre-wrap }
 a:any-link { color: #0000ee; text-decoration: underline; cursor: pointer }
 mark { background-color: yellow; color: black }
-hr { border: 1px inset; margin-top: 0.5em; margin-bottom: 0.5em }
+hr { border: 1px inset; margin-block: 0.5em }
 button { cursor: default }
 center { text-align: center }
 input[type=hidden] { display: none }
