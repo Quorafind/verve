@@ -1,0 +1,170 @@
+//! What a world imports is by the world's own rules, not its realm's: a numbered world of a page
+//! that has Node still imports as the web does, and a script without an address resolves its
+//! relative `import()` against the base the host gives (`document.baseURI`), not the process's
+//! working directory. Electron 39.8.10's answers (P27's probe).
+
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use url::Url;
+use verve::{MAIN_WORLD, ModuleRules, Runtime, WorldId};
+
+/// What `import(specifier)` came to in `world`, as `ok:<default>` or `<name>: <message>`.
+fn imported(rt: &mut Runtime, world: WorldId, specifier: &str) -> String {
+    let previous = rt.enter_world(world);
+    let source = format!(
+        "globalThis.out = 'pending';
+         import({}).then(
+           (m) => {{ globalThis.out = 'ok:' + (m.default ?? 'ns'); }},
+           (e) => {{ globalThis.out = e.name + ': ' + e.message; }});",
+        serde_json::to_string(specifier).unwrap()
+    );
+    rt.eval(&source).expect("the import starts");
+    rt.run_microtasks();
+    let value = rt.eval("String(globalThis.out)").unwrap();
+    rt.enter_world(previous);
+    verve::print(&value)
+}
+
+fn folder(name: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "verve-world-modules-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn with_world(rules: ModuleRules) -> (Runtime, WorldId) {
+    let mut rt = Runtime::new();
+    let world = rt.create_world().expect("a world");
+    rt.set_world_modules(world, rules);
+    (rt, world)
+}
+
+#[test]
+fn a_web_world_of_a_realm_with_node_has_no_node_modules() {
+    let (mut rt, world) = with_world(ModuleRules::Web);
+    assert!(imported(&mut rt, MAIN_WORLD, "node:fs").starts_with("ok:"));
+    assert_eq!(
+        imported(&mut rt, world, "node:fs"),
+        "TypeError: Failed to fetch dynamically imported module: node:fs"
+    );
+    assert_eq!(
+        imported(&mut rt, world, "node:path"),
+        "TypeError: Failed to fetch dynamically imported module: node:path"
+    );
+    assert_eq!(
+        imported(&mut rt, world, "fs"),
+        "TypeError: Failed to resolve module specifier 'fs'"
+    );
+    assert_eq!(
+        imported(&mut rt, world, "lodash"),
+        "TypeError: Failed to resolve module specifier 'lodash'"
+    );
+    // The web still loads what it is given whole.
+    assert_eq!(
+        imported(&mut rt, world, "data:text/javascript,export default 7"),
+        "ok:7"
+    );
+}
+
+#[test]
+fn a_world_not_told_has_its_realms_rules() {
+    let mut rt = Runtime::new();
+    let world = rt.create_world().expect("a world");
+    assert!(imported(&mut rt, world, "node:fs").starts_with("ok:"));
+    rt.set_web_modules(true);
+    assert_eq!(
+        imported(&mut rt, world, "node:fs"),
+        "TypeError: Failed to fetch dynamically imported module: node:fs"
+    );
+}
+
+#[test]
+fn a_node_world_of_a_web_realm_refuses_a_script_without_a_file() {
+    let mut rt = Runtime::new();
+    rt.set_web_modules(true);
+    let world = rt.create_world().expect("a world");
+    rt.set_world_modules(world, ModuleRules::Node);
+    // `eval` gives its script no path: Chromium's answer in a world that has Node.
+    for specifier in [
+        "node:fs",
+        "fs",
+        "./rel.mjs",
+        "data:text/javascript,export default 1",
+    ] {
+        assert_eq!(
+            imported(&mut rt, world, specifier),
+            "TypeError: A dynamic import callback was not specified.",
+            "{specifier}"
+        );
+    }
+    // The realm's other worlds keep its rules.
+    assert_eq!(
+        imported(&mut rt, MAIN_WORLD, "node:fs"),
+        "TypeError: Failed to fetch dynamically imported module: node:fs"
+    );
+}
+
+#[test]
+fn a_node_world_imports_node_modules_from_a_module_of_its_own() {
+    let dir = folder("node-world");
+    let file = dir.join("main.mjs");
+    std::fs::write(
+        &file,
+        "const fs = await import('node:fs'); globalThis.out = typeof fs.readFileSync;",
+    )
+    .unwrap();
+    let mut rt = Runtime::new();
+    rt.set_web_modules(true);
+    let world = rt.create_world().expect("a world");
+    rt.set_world_modules(world, ModuleRules::Node);
+    let previous = rt.enter_world(world);
+    rt.import_module(url::Url::from_file_path(&file).unwrap().as_str(), None)
+        .expect("the import starts");
+    rt.run_microtasks();
+    let value = rt.eval("String(globalThis.out)").unwrap();
+    rt.enter_world(previous);
+    assert_eq!(verve::print(&value), "function");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_relative_import_resolves_against_the_base_the_host_gives() {
+    let dir = folder("base");
+    std::fs::create_dir_all(dir.join("doc")).unwrap();
+    std::fs::write(dir.join("doc/rel.mjs"), "export default 'DOC-DIR';").unwrap();
+    let (mut rt, world) = with_world(ModuleRules::Web);
+    // No base: the process's working directory, where there is no such file.
+    assert!(
+        imported(&mut rt, world, "./rel.mjs")
+            .starts_with("TypeError: Failed to fetch dynamically imported module: file:///"),
+    );
+    let base = Url::from_file_path(dir.join("doc/page.html")).unwrap();
+    let answer = base.clone();
+    rt.set_import_base(Some(Rc::new(move |importer: Option<&Url>| {
+        importer.is_none().then(|| answer.clone())
+    })));
+    assert_eq!(imported(&mut rt, world, "./rel.mjs"), "ok:DOC-DIR");
+    assert_eq!(imported(&mut rt, MAIN_WORLD, "./rel.mjs"), "ok:DOC-DIR");
+    rt.set_import_base(None);
+    assert!(imported(&mut rt, world, "./rel.mjs").starts_with("TypeError"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_web_import_that_fails_says_the_address_and_nothing_of_the_disk() {
+    let (mut rt, world) = with_world(ModuleRules::Web);
+    let missing = Url::from_file_path(std::env::temp_dir().join("verve-no-such-module.mjs"))
+        .unwrap()
+        .to_string();
+    let said = imported(&mut rt, world, &missing);
+    assert_eq!(
+        said,
+        format!("TypeError: Failed to fetch dynamically imported module: {missing}")
+    );
+    assert!(!said.contains("os error"), "{said}");
+}

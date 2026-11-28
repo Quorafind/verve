@@ -80,8 +80,43 @@ enum Web {
     Left(String),
 }
 
+/// How a world resolves what it imports: see [`crate::Runtime::set_world_modules`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModuleRules {
+    /// The realm's own rules (`set_web_modules`): what a world not told otherwise has.
+    #[default]
+    Page,
+    /// The web's, whatever the realm's are: no `node:*`, no bare name, no `node_modules`.
+    Web,
+    /// Node's, whatever the realm's are, for a script that has a file of its own; an `import()`
+    /// in one that has none is refused, as Chromium refuses it in a world with Node.
+    Node,
+}
+
+/// What a host says an importer's relative specifiers resolve against: see
+/// [`crate::Runtime::set_import_base`].
+pub type ImportBase = Rc<dyn Fn(Option<&Url>) -> Option<Url>>;
+
+/// Puts the rules the importer's world has back to what they were, when the import is done.
+pub(crate) struct Rules<'a> {
+    cell: &'a Cell<ModuleRules>,
+    before: ModuleRules,
+}
+
+impl Drop for Rules<'_> {
+    fn drop(&mut self) {
+        self.cell.set(self.before);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Loader {
+    /// The rules of each world that was given any.
+    world_rules: RefCell<HashMap<crate::WorldId, ModuleRules>>,
+    /// The rules of the world whose import is being resolved; [`ModuleRules::Page`] between.
+    rules: Cell<ModuleRules>,
+    /// Where a script without an address of its own, or the document's, resolves against.
+    import_base: RefCell<Option<ImportBase>>,
     /// Full serialized URLs, including query and fragment, are the ESM cache keys.
     modules: RefCell<HashMap<String, Module>>,
     sources: RefCell<HashMap<String, String>>,
@@ -170,6 +205,55 @@ impl Loader {
         self.web_only.set(on);
     }
 
+    pub(crate) fn set_world_rules(&self, world: crate::WorldId, rules: ModuleRules) {
+        let mut all = self.world_rules.borrow_mut();
+        if rules == ModuleRules::Page {
+            all.remove(&world);
+        } else {
+            all.insert(world, rules);
+        }
+    }
+
+    pub(crate) fn set_import_base(&self, base: Option<ImportBase>) {
+        *self.import_base.borrow_mut() = base;
+    }
+
+    /// Whether the import being resolved is the web's: its world's rules, else the realm's.
+    fn web(&self) -> bool {
+        match self.rules.get() {
+            ModuleRules::Web => true,
+            ModuleRules::Node => false,
+            ModuleRules::Page => self.web_only.get(),
+        }
+    }
+
+    /// Takes the rules of the world `referrer` is in for what is resolved and loaded until the
+    /// guard is dropped. A script that has no file in a world with [`ModuleRules::Node`] may not
+    /// import at all.
+    fn enter_rules(&self, referrer: &Referrer, context: &mut Context) -> JsResult<Rules<'_>> {
+        let before = self.rules.get();
+        let realm = match referrer {
+            Referrer::Module(module) => module.realm().clone(),
+            Referrer::Realm(realm) => realm.clone(),
+            Referrer::Script(script) => script.realm().clone(),
+        };
+        let rules = crate::world::world_of_realm(context, &realm)
+            .and_then(|world| self.world_rules.borrow().get(&world).copied())
+            .unwrap_or_default();
+        if rules == ModuleRules::Node && referrer.path().is_none() {
+            return Err(crate::events::coded_type_error(
+                context,
+                "A dynamic import callback was not specified.",
+                "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING",
+            ));
+        }
+        self.rules.set(rules);
+        Ok(Rules {
+            cell: &self.rules,
+            before,
+        })
+    }
+
     /// Whether the embedder stated the local-files rule (see `refuse_local`).
     pub(crate) fn local_stated(&self) -> bool {
         self.local_stated.get()
@@ -214,12 +298,13 @@ impl Loader {
     ) -> JsResult<Web> {
         let map = self.import_map.borrow().clone();
         let hooked = self.source_hook.borrow().clone();
-        let web = self.web_only.get();
-        let refused = self.local_refused.get();
+        let web = self.web();
+        // A world with Node loads local modules as its page's preload does, trusted.
+        let refused = self.local_refused.get() && self.rules.get() != ModuleRules::Node;
         if map.is_none() && hooked.is_none() && !web && !refused {
             return Ok(Web::Left(specifier.to_owned()));
         }
-        let referrer = self.parent(parent, context)?;
+        let referrer = self.parent(parent, true, context)?;
         let mut specifier = specifier.to_owned();
         if let Some(map) = map {
             match map.resolve(&specifier, &referrer) {
@@ -249,6 +334,10 @@ impl Loader {
         }
         match (target, hooked) {
             (Some(url), Some(hook)) if hook(&url).is_some() => Ok(Web::Url(url)),
+            (Some(url), _) if web => Err(coded_type_error(
+                context,
+                &format!("Failed to fetch dynamically imported module: {url}"),
+            )),
             (Some(url), _) => Err(module_error(
                 context,
                 &format!("Cannot find module '{url}'"),
@@ -296,7 +385,21 @@ impl Loader {
         names
     }
 
-    fn parent(&self, parent: Option<&Path>, context: &mut Context) -> JsResult<Url> {
+    /// The address `parent` (the importing script's, when it has one) resolves against. For an
+    /// `import`, the host's base (`document.baseURI`) comes first when it gives one.
+    fn parent(&self, parent: Option<&Path>, import: bool, context: &mut Context) -> JsResult<Url> {
+        let base = self.import_base.borrow().clone();
+        if let (true, Some(base)) = (import, base) {
+            let importer = parent.map(|path| Url::parse(&path.to_string_lossy()));
+            let known = match importer {
+                None => Some(None),
+                Some(Ok(url)) if url.scheme().len() > 1 => Some(Some(url)),
+                Some(_) => None,
+            };
+            if let Some(url) = known.and_then(|importer| base(importer.as_ref())) {
+                return Ok(url);
+            }
+        }
         if let Some(parent) = parent {
             let text = parent.to_string_lossy();
             if let Ok(url) = Url::parse(&text)
@@ -323,7 +426,7 @@ impl Loader {
         context: &mut Context,
     ) -> JsResult<Url> {
         if mode == Mode::Import && crate::module_hooks::resolving(context) {
-            let parent = self.parent(parent, context)?;
+            let parent = self.parent(parent, true, context)?;
             return crate::module_hooks::resolve(specifier, &parent, check_file, context);
         }
         self.own_resolve(specifier, parent, mode, check_file, context)
@@ -362,7 +465,7 @@ impl Loader {
                 )
             });
         }
-        let parent = self.parent(parent, context)?;
+        let parent = self.parent(parent, mode == Mode::Import, context)?;
         let result = {
             let _resolving = crate::permission::Resolving::enter(context);
             let view = View::of(context);
@@ -407,6 +510,7 @@ impl Loader {
         request: &ModuleRequest,
         context: &mut Context,
     ) -> JsResult<()> {
+        let _rules = self.enter_rules(referrer, context)?;
         let url = self.resolve_import(referrer, request, context)?;
         if url.scheme() == "blob"
             && !self.modules.borrow().contains_key(url.as_str())
@@ -465,6 +569,7 @@ impl Loader {
         request: &ModuleRequest,
         context: &mut Context,
     ) -> JsResult<Module> {
+        let _rules = self.enter_rules(referrer, context)?;
         let url = self.resolve_import(referrer, request, context)?;
         self.get(&url, Some(request), context)
     }
@@ -518,10 +623,25 @@ impl Loader {
                 // On a `file:` page without Node a `file:` module is the document's own, a page's
                 // script and what it imports: `set_local_modules` is the gate, and the page has
                 // no `fs` for the grants to guard. Any other realm is held to its grants.
+                // A web import fails as the browser's does, with the address and nothing of the
+                // disk (an operating system's own words may be in the person's language).
+                let web = self.web();
+                let unfetched = |context: &mut Context| {
+                    coded_type_error(
+                        context,
+                        &format!("Failed to fetch dynamically imported module: {url}"),
+                    )
+                };
                 if !self.loads_local_unchecked() {
-                    crate::permission::read(context, &path)?;
+                    match crate::permission::read(context, &path) {
+                        Err(_) if web => return Err(unfetched(context)),
+                        read => read?,
+                    }
                 }
                 let text = sys::read_to_string(&View::of(context), &path).map_err(|e| {
+                    if web {
+                        return unfetched(context);
+                    }
                     module_error(
                         context,
                         &format!("{}: {e}", path.display()),
@@ -564,6 +684,10 @@ impl Loader {
                 let hook = self.source_hook.borrow().clone();
                 match hook.and_then(|hook| hook(url)) {
                     Some(text) => Ok((text.to_string(), false)),
+                    None if self.web() => Err(coded_type_error(
+                        context,
+                        &format!("Failed to fetch dynamically imported module: {url}"),
+                    )),
                     None => Err(module_error(
                         context,
                         "Unsupported ESM URL",
@@ -606,7 +730,7 @@ impl Loader {
             "builtin" => self.builtin_module(url, context)?,
             "json" => {
                 let value = if !hooked
-                    && !self.web_only.get()
+                    && !self.web()
                     && url.scheme() == "file"
                     && url.query().is_none()
                     && url.fragment().is_none()
@@ -683,7 +807,7 @@ impl Loader {
             Some(format) => format,
             None if json => "json".to_owned(),
             None if url.scheme() == "file"
-                && !self.web_only.get()
+                && !self.web()
                 && !self.sources.borrow().contains_key(url.as_str()) =>
             {
                 let path = resolve::file_path(url).map_err(|e| resolve_error(context, e))?;
@@ -879,7 +1003,7 @@ impl ModuleLoader for Loader {
 
     fn init_import_meta(self: Rc<Self>, meta: &JsObject, module: &Module, context: &mut Context) {
         let Some(path) = module.path() else { return };
-        let Ok(url) = self.parent(Some(path), context) else {
+        let Ok(url) = self.parent(Some(path), false, context) else {
             return;
         };
         let _ = meta.set(js_string!("url"), js_text(url.as_str()), false, context);
