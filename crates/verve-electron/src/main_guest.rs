@@ -406,11 +406,7 @@ fn session_family(context: &mut boa_engine::Context, contents: ContentsId, event
 #[inline(never)]
 fn page_family(context: &mut boa_engine::Context, contents: ContentsId, event: FromRenderer) {
     match event {
-        // The window is titled by its page, as in Electron, unless a listener of the window's
-        // 'page-title-updated' says otherwise.
-        FromRenderer::Dom(verve_dom::Request::Title(title)) => {
-            page_events::page_event(context, contents, PageEvent::TitleUpdated(title));
-        }
+        FromRenderer::Dom(request) => page_request(context, contents, request),
         FromRenderer::Lifecycle(event) => page_events::page_event(context, contents, event),
         FromRenderer::KeyUnhandled(key) => input_events::key_unhandled(context, contents, key),
         FromRenderer::BeforeUnloadReply { call, proceed } => {
@@ -418,28 +414,6 @@ fn page_family(context: &mut boa_engine::Context, contents: ContentsId, event: F
         }
         FromRenderer::UnloadReply { call } => {
             window_lifecycle::unload_reply(context, contents, call);
-        }
-        // A page that goes to another address (`location.href`, a link, a form) asks the
-        // main process, whose `will-navigate` listeners may refuse.
-        FromRenderer::Dom(verve_dom::Request::Navigate { url, replace }) => {
-            navigation::page_navigates(context, contents, url, replace);
-        }
-        FromRenderer::Dom(verve_dom::Request::Open {
-            url,
-            name,
-            features,
-        }) => window_open::requested(context, contents, (url, name, features)),
-        FromRenderer::Dom(verve_dom::Request::Download { url, filename }) => {
-            api::download_item::from_page(context, contents, url, filename);
-        }
-        FromRenderer::Dom(verve_dom::Request::ChooseFiles(request)) => {
-            api::dialog::page_files(context, contents, &request);
-        }
-        FromRenderer::Dom(
-            request @ (verve_dom::Request::WriteClipboard { .. }
-            | verve_dom::Request::ReadClipboard { .. }),
-        ) => {
-            page_clipboard(context, contents, request);
         }
         FromRenderer::Reload { url } => navigation::page_reloads(context, contents, url),
         FromRenderer::PreloadError {
@@ -475,21 +449,43 @@ fn page_family(context: &mut boa_engine::Context, contents: ContentsId, event: F
     }
 }
 
-/// A page copied, or reads the clipboard: the shell owns it (P24).
-fn page_clipboard(
+/// What the page's document asked of the app: a title, an address, a window, a download, files,
+/// or the clipboard, which the shell owns (P24).
+fn page_request(
     context: &mut boa_engine::Context,
     contents: ContentsId,
     request: verve_dom::Request,
 ) {
-    let hub = &api::shared(context).hub;
+    use verve_dom::Request;
     match request {
-        verve_dom::Request::WriteClipboard { text, html, custom } => {
+        // The window is titled by its page, as in Electron, unless a listener of the window's
+        // 'page-title-updated' says otherwise.
+        Request::Title(title) => {
+            page_events::page_event(context, contents, PageEvent::TitleUpdated(title));
+        }
+        // A page that goes to another address (`location.href`, a link, a form) asks the
+        // main process, whose `will-navigate` listeners may refuse.
+        Request::Navigate { url, replace } => {
+            navigation::page_navigates(context, contents, url, replace);
+        }
+        Request::Open {
+            url,
+            name,
+            features,
+        } => window_open::requested(context, contents, (url, name, features)),
+        Request::Download { url, filename } => {
+            api::download_item::from_page(context, contents, url, filename);
+        }
+        Request::ChooseFiles(request) => api::dialog::page_files(context, contents, &request),
+        Request::WriteClipboard { text, html, custom } => {
+            let hub = &api::shared(context).hub;
             hub.to_shell(ToShell::WriteClipboard { text, html, custom });
         }
-        verve_dom::Request::ReadClipboard { call } => {
+        Request::ReadClipboard { call } => {
+            let hub = &api::shared(context).hub;
             hub.to_shell(ToShell::ReadClipboard { contents, call });
         }
-        other => unreachable!("not a clipboard request: {other:?}"),
+        _ => {}
     }
 }
 
