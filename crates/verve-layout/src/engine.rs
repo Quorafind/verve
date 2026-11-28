@@ -571,7 +571,14 @@ impl LayoutEngine {
         if calm && let Some(changed) = self.repaint_chunks(looks, moved) {
             return changed;
         }
-        self.replace()
+        // The boxes are placed again, but a change of looks and offsets that are the ones they
+        // were placed with put every box where it was: that is no move for whoever keeps rects.
+        let was = self.stats.moved;
+        let changed = self.replace();
+        if !moved {
+            self.stats.moved = was;
+        }
+        changed
     }
 
     fn repaint_chunks(&mut self, looks: &[usize], moved: bool) -> Option<bool> {
