@@ -288,6 +288,7 @@ pub(crate) fn run(runtime: &mut Runtime) {
     let failure = run_preload(runtime, &setup, path, setup.overlay.as_deref());
     runtime.enter_world(previous);
     runtime.run_microtasks();
+    crate::trace::mark(crate::trace::Point::PreloadDone);
     if let Err((name, message)) = failure {
         setup.outbox.borrow_mut().push(FromRenderer::PreloadError {
             path: path.to_string_lossy().into_owned(),

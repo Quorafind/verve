@@ -109,6 +109,7 @@ impl MainGuest {
                 return self.cannot_start(&message);
             }
         };
+        crate::trace::mark(crate::trace::Point::MainScriptStart);
         if let Err(error) = self.runtime.run_module(entry, &source) {
             crate::log::stderr!("App threw an error during load");
             let context = self.runtime.context();
@@ -572,5 +573,9 @@ impl Guest for MainGuest {
 
     fn interrupt_handle(&mut self) -> Option<InterruptHandle> {
         Some(self.runtime.interrupt_handle())
+    }
+
+    fn shutdown(&mut self) {
+        crate::trace::code_cache(format_args!("main"), self.runtime.code_cache_stats());
     }
 }

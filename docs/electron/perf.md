@@ -1,0 +1,326 @@
+# Verve performance and startup: P42 report
+
+First version, written in phase 1 of [P42](packages/P42-perf-startup.md). **It has no numbers yet.**
+Phase 1 added the trace points and the harness (`scripts/electron-bench/`) and measured nothing; the
+central run on a quiet machine fills the tables below, and those numbers decide what phase 2
+optimises. Nothing in this phase changes how Verve runs.
+
+Targets under test (README, section 1): cold start to first frame with a warm code cache at most
+250 ms; one window idle at most 60 MB; `ipcRenderer.invoke` round trip p50 at most 0.2 ms; a
+2000-row list scrolling at 60 fps. Each is judged against real Electron 39.8.10 running the same
+app on the same machine.
+
+## Machine, versions and configuration
+
+Fill in at the central run (each script also writes `E:\verve-test\p42\raw\env-<label>.json` and
+prints a `# env:` line with the same facts).
+
+| | |
+|---|---|
+| Date | |
+| OS | Windows 10 Enterprise LTSC 2021 10.0.19044 (as in `perf-baseline.md`; confirm) |
+| CPU, memory | Ryzen 9 7950X, 16 cores / 32 threads, 128 GB (as in `perf-baseline.md`; confirm) |
+| Display | refresh rate (the scroll script reads it) |
+| Other load | CPU load read before the run; any other build or test on the machine |
+| Rust | 1.95.0 |
+| Verve | commit; `cargo build --release -p verve-gpui --bin electron --features jit` (the Electron build, JIT on); `electron.exe` size |
+| Electron | 39.8.10 (`electron.exe` from the npm package `electron@39.8.10`) |
+| Scripts | Windows PowerShell 5.1; each runs one process tree at a time; profiles under `E:\verve-test\p42\profiles` |
+
+How numbers are taken: every script starts one process, watches its whole tree, and reports the
+best and the median of N runs (N in the table). Where a run fails (no first frame in 30 s), the run
+count reads `n/N` and the script prints a `#` line saying which. Differences under about 5% between
+two runs of the same script on the same machine are noise until the central run measures the
+spread; it should say how large it was.
+
+## Measures
+
+All scripts take `-Runtime verve|electron` and `-Exe <path to electron.exe>`, print markdown table
+rows that go into the tables below as they are, and write their raw samples under
+`E:\verve-test\p42\raw\`. `-Label` names the files (default: the runtime); `-OutDir` moves them.
+
+### Startup: launch to first frame
+
+- **What.** Wall time from just before `CreateProcess` to the first `requestAnimationFrame`
+  callback of electron-quick-start's page. The page is `apps/startup` (quick-start's `index.html`,
+  `renderer.js` and `styles.css` unchanged; its preload also sends `Date.now()` over IPC from the
+  first frame callback after `DOMContentLoaded`; its `main.js` writes the stages to a file and
+  quits). Both runtimes run the same files; the definition of first frame is the same for both.
+- **How.** The page's `Date.now()` minus the script's `Date.now()` taken before starting the
+  process (both are the system clock in milliseconds). The main process also records, as epoch
+  milliseconds, the start of its script, `ready`, the window being created, `did-finish-load` and
+  `ready-to-show`, so the table shows where the time went in both runtimes. `cold` is a new
+  `--user-data-dir` for every run; `warm` is one profile filled by an unmeasured run; Verve also
+  has `warm-nojit` (warm, `VERVE_JIT=0`). 15 runs each.
+- **Command.** `scripts\electron-bench\startup.ps1 -Runtime verve -Exe <electron.exe>`
+- **Raw.** `raw\startup-<label>-<config>.json`: every run's stages in ms after launch.
+
+### Memory
+
+- **What.** The working set of the whole process tree, summed (Electron's browser, GPU, renderer
+  and utility processes; Verve's one process), and private bytes alongside, since the working set
+  counts shared pages once per process.
+- **How.** `apps/startup` stays up for 10.5 s after its first frame. A thread samples the tree
+  every 5 ms (Toolhelp snapshot, `GetProcessMemoryInfo`, with `timeBeginPeriod(1)`) from launch
+  to exit. Reported: the peak over the run, the sum at the first frame (the sample nearest the
+  main process receiving it) and the sum 10 s later. One unmeasured run fills the profile; 5 runs.
+- **Command.** `scripts\electron-bench\memory.ps1 -Runtime verve -Exe <electron.exe>`
+- **Raw.** `raw\memory-<label>-<config>-<run>.csv` (epoch ms, working set, private bytes, processes).
+
+### IPC
+
+- **What.** 10,000 awaited `ipcRenderer.invoke` round trips for each of three payloads: nothing, a
+  1 KB object, a 64 KB `Uint8Array`, echoed by `ipcMain.handle`. The page has Node integration (as
+  `tests/electron/apps/ipc`), the window is hidden, nothing opens a socket. 500 warm-up calls per
+  payload are not counted.
+- **How.** The page times each call with `performance.now()` and reports p50, p95, p99, and the mean
+  (total over count). Chromium rounds `performance.now()` to 100 microseconds in a page that is
+  not cross-origin isolated, so Electron's p50 for a fast call reads 0.0 or 0.1 ms; the mean is
+  exact. The table gives the median over 3 runs of each figure.
+- **Command.** `scripts\electron-bench\ipc.ps1 -Runtime verve -Exe <electron.exe>`
+- **Raw.** `raw\ipc-<label>-<config>-<run>.json`: every call's time.
+
+### Scroll
+
+- **What.** Presented frames, dropped frames and the 95th percentile of frame time over 5 s of
+  steady wheel input on 2000 rows (`apps/scroll`, `list2000`'s page), 1280 x 720.
+- **How.** The script posts one `WM_MOUSEWHEEL` notch every 32 ms to the window (P33's method; the
+  mouse is not touched) after a 3 s settle. The page records the time of every
+  `requestAnimationFrame` callback from its first scroll event for 5 s. Presented = callbacks;
+  dropped = for each gap longer than 1.5 display intervals, `round(gap / interval) - 1`, summed;
+  p95 = the 95th percentile of the gaps. This is the same measurement for both runtimes, but it is
+  "time between frames a page was asked for", not "time to build a frame". For Verve,
+  `VERVE_FRAME_STATS=1` also logs the shell's own build time every 240 frames; the script keeps
+  the lines and reports the median of their p95. If the page's title does not move in the first
+  second the script says the wheel did not arrive; rerun with `-WheelInput sendinput`, which
+  moves the real cursor and turns the real wheel (nothing else may be touched meanwhile).
+  3 runs.
+- **Command.** `scripts\electron-bench\scroll.ps1 -Runtime verve -Exe <electron.exe>`
+- **Raw.** `raw\scroll-<label>-<config>-<run>.json` (callback times) and, for Verve,
+  `...stderr.txt`.
+
+### Idle CPU
+
+- **What.** CPU time (kernel + user) of the whole tree over 10 s with the window of `apps/startup`
+  shown and no input.
+- **How.** From 2 s after the first frame (the load is over), `GetProcessTimes` of every process
+  of the tree at the start and the end of the 10 s window; the difference is summed. 5 runs.
+- **Command.** `scripts\electron-bench\idle-cpu.ps1 -Runtime verve -Exe <electron.exe>`
+- **Raw.** `raw\idle-cpu-<label>-<config>.json`.
+
+### Code cache
+
+- **What.** Whether the code cache hits on the second start of the same app: the main process's
+  CommonJS (`cjs_hits`) and the renderer's ES modules (`hits`).
+- **How.** `apps/startup` runs twice on one `--user-data-dir` with `VERVE_TRACE_STARTUP=<file>`;
+  each isolate writes its `code_cache_stats()` as it ends.
+- **Command.** `scripts\electron-bench\code-cache.ps1 -Exe <electron.exe>` (Verve only).
+- **Finding, from reading the code (not yet run).** Neither can hit in this phase, whatever the
+  second run does, for reasons that belong to P42's step 2:
+  1. Nothing in `verve-electron` or `verve-gpui` sets a cache directory: no call to
+     `set_code_cache_dir_with_user_secret` exists, the `code-cache-env` feature that reads
+     `VERVE_CODE_CACHE` is not on in the Electron build (`verve` is taken with `wasm` only), and
+     the default folder of P67 is `verve run`'s (`src/cli.rs`). Every isolate's stats are `None`,
+     and the script prints `off`.
+  2. After step 2 wires a directory, the main process's `main.js` is loaded with `run_module`
+     and `require` and can hit as CommonJS (P62). The renderer cannot hit as ES modules for
+     quick-start: its page script is a classic `<script>`, which the design leaves out of the
+     cache, and its preload is not an ES module. The package's acceptance asks for renderer ESM
+     hits; quick-start has no ES module to hit. The acceptance needs an app with
+     `<script type="module">`, or to say CJS for the preload, once it is known how the preload is
+     loaded.
+
+### Trace (critical path)
+
+- **Command.** `scripts\electron-bench\trace.ps1 -Exe <electron.exe>` (Verve only): 9 warm runs
+  of `apps/startup` with `VERVE_TRACE_STARTUP`, and the median of each stage. See below.
+
+## Results
+
+Paste each script's rows. The tables carry the script's own header.
+
+### Startup (ms)
+
+| Measure | Runtime | Config | Runs | Best (ms) | Median (ms) | Median ms after launch: main script, ready, window created, did-finish-load, ready-to-show |
+|---|---|---|---|---|---|---|
+| startup | verve | cold | | | | |
+| startup | verve | warm | | | | |
+| startup | verve | warm-nojit | | | | |
+| startup | electron 39.8.10 | cold | | | | |
+| startup | electron 39.8.10 | warm | | | | |
+
+### Memory (MB)
+
+| Measure | Runtime | Config | Runs | Best peak (MB) | Median peak (MB) | Median working set at first frame, after 10 s idle (MB); median peak private (MB); most processes |
+|---|---|---|---|---|---|---|
+| memory | verve | warm | | | | |
+| memory | verve | warm-nojit | | | | |
+| memory | electron 39.8.10 | warm | | | | |
+
+### IPC (ms)
+
+| Measure | Runtime | Config | Payload | Runs | p50 (ms) | p95 (ms) | p99 (ms) | Mean (ms) |
+|---|---|---|---|---|---|---|---|---|
+| ipc invoke | verve | warm | empty | | | | | |
+| ipc invoke | verve | warm | object-1KB | | | | | |
+| ipc invoke | verve | warm | bytes-64KB | | | | | |
+| ipc invoke | verve | warm-nojit | empty | | | | | |
+| ipc invoke | verve | warm-nojit | object-1KB | | | | | |
+| ipc invoke | verve | warm-nojit | bytes-64KB | | | | | |
+| ipc invoke | electron 39.8.10 | warm | empty | | | | | |
+| ipc invoke | electron 39.8.10 | warm | object-1KB | | | | | |
+| ipc invoke | electron 39.8.10 | warm | bytes-64KB | | | | | |
+
+### Scroll
+
+| Measure | Runtime | Config | Runs | Presented frames in 5 s | Dropped frames | Frame time p95 (ms) | Frames per second | Scrolled (px); Verve shell build p95 (ms) |
+|---|---|---|---|---|---|---|---|---|
+| scroll | verve | warm | | | | | | |
+| scroll | verve | warm-nojit | | | | | | |
+| scroll | electron 39.8.10 | warm | | | | | | |
+
+### Idle CPU
+
+| Measure | Runtime | Config | Runs | Best (CPU ms per 10 s) | Median (CPU ms per 10 s) | Median share of one core (%); processes at the end |
+|---|---|---|---|---|---|---|
+| idle cpu | verve | warm | | | | |
+| idle cpu | verve | warm-nojit | | | | |
+| idle cpu | electron 39.8.10 | warm | | | | |
+
+### Code cache (second start, same profile)
+
+| Measure | Runtime | Run | Isolate | Code cache |
+|---|---|---|---|---|
+| code cache | verve | 1 | main | |
+| code cache | verve | 1 | renderer 1 | |
+| code cache | verve | 2 | main | |
+| code cache | verve | 2 | renderer 1 | |
+
+### The four targets
+
+| Target | Verve | Electron 39.8.10 | Met? |
+|---|---|---|---|
+| Cold start to first frame, warm code cache, at most 250 ms | | | |
+| One window idle, at most 60 MB | | | |
+| `invoke` round trip p50, at most 0.2 ms | | | |
+| 2000-row scroll at 60 fps | | | |
+
+## Critical path of startup
+
+Set `VERVE_TRACE_STARTUP=1` (standard error) or `=<file>` (appended to) and the `electron` binary
+writes, as it ends, one line:
+
+```
+verve-trace points init=<us> main_script_start=<us> app_ready=<us> create_window=<us> ...
+```
+
+in microseconds since the operating system created the process (`GetProcessTimes`; on Linux and
+macOS since the first thing `main` does), and, as each isolate ends, one line of its code cache's
+counters: `verve-trace code-cache main ...` and `verve-trace code-cache renderer <id> ...`. The
+first time each stage is reached is kept. Off, a stage costs one relaxed load and a branch: no
+allocation, no formatting, no lock (`crates/verve-electron/src/trace.rs`). The stages, in the order
+the first window goes through them:
+
+| Stage | Taken | Thread |
+|---|---|---|
+| `init` | `main`, first line (how old the process already is: loader, runtime start) | OS |
+| `main_script_start` | `MainGuest::run_script`, just before the app's entry runs | main isolate |
+| `app_ready` | `app::ready`, before `ready` is emitted | main isolate |
+| `create_window` | `new BrowserWindow`, before the page's isolate is made | main isolate |
+| `renderer_realm` | end of `RendererGuest::new`: realm, document, `electron` module, preload prepared | renderer |
+| `document_fetched` | the document is committed (`LoadEvent::Committed`) | renderer |
+| `preload_done` | the preload has run | renderer |
+| `dom_content_loaded` | `LoadEvent::DomContentLoaded` | renderer |
+| `did_finish_load` | `webContents` says `did-finish-load` | main isolate |
+| `ready_to_show` | the window says `ready-to-show` | main isolate |
+| `first_present` | the shell's first frame of the window while it is shown (`Reporter::painted`); it is a frame of the window's page view, which may draw a display list the page has not published yet | OS |
+
+The path as the code has it:
+
+1. The OS thread starts the shell (GPUI) and, when the shell is listening, `Hub::start` spawns the
+   main isolate; `AppEvent::Ready` queues right behind the entry script, so `app_ready` follows
+   `main_script_start` directly and does not wait for GPUI to be up (P42 section 4 asks to measure
+   whether it should).
+2. The entry (`main.js`) calls `app.whenReady().then(createWindow)`. `new BrowserWindow` makes the
+   window's ids, then `Hub::create_renderer` spawns a thread that builds the page's realm:
+   `Runtime::new`, the `electron` module, `verve_dom::install`, the layout. Nothing is prepared in
+   advance: the pool of section 3 does not exist yet, so `renderer_realm - create_window` is the
+   cost of a cold realm.
+3. `loadFile` fetches the document, then commits it; the preload runs before the page's scripts;
+   `DOMContentLoaded` and `load` follow. The page's scripts are classic and are parsed and
+   compiled on every start (no code cache is set).
+4. Layout and the display list go to the shell as a published view; the shell draws, which is
+   `first_present`, and tells the main process `FirstPaint`, which lets `ready-to-show` be said.
+
+The measured medians go in this table (from `trace.ps1`):
+
+| Stage | Median ms since process creation | Median ms since the stage before |
+|---|---|---|
+| init | | |
+| main_script_start | | |
+| app_ready | | |
+| create_window | | |
+| renderer_realm | | |
+| document_fetched | | |
+| preload_done | | |
+| dom_content_loaded | | |
+| did_finish_load | | |
+| ready_to_show | | |
+| first_present | | |
+
+"Since the stage before" subtracts medians in the table's order; stages on different threads can
+overlap, so a negative or small figure means overlap, not a faster stage.
+
+## What cannot be made the same on both runtimes
+
+- **Process start.** The first-frame time starts at the script's `Date.now()` before
+  `CreateProcess`, which is the same for both, but Electron's `electron.exe` then starts its GPU
+  and utility processes while Verve is one process. That is a real difference and is what the
+  table measures; it is not removed.
+- **First frame.** The first `requestAnimationFrame` callback is what a page can see in both. In
+  Chromium it runs before the frame is painted and presented; in Verve it runs when the shell asks
+  for the next frame. The two differ by a frame at most, in opposite directions. `first_present`
+  (Verve only) is the shell's own mark of the same moment, taken when the frame is drawn.
+- **Clocks.** `Date.now()` has a resolution of 1 ms in both, so a single run is good to about
+  2 ms.
+- **Scroll frames.** The count is of animation-frame callbacks, which a page that is scrolling
+  gets on every refresh in both runtimes. Electron's compositor-side frame count and the shell's
+  "built" time (Verve, `VERVE_FRAME_STATS`) have no counterpart in the other runtime. The wheel
+  reaches Chromium and GPUI by different routes; `-WheelInput sendinput` is the one input path
+  that is the operating system's own for both.
+- **IPC timing.** `performance.now()` is coarse in Chromium (100 microseconds); the table's
+  mean is exact for both.
+- **Memory.** Electron's tree has four or more processes with shared pages counted in each
+  working set; Verve has one. The table gives private bytes next to the working set for that
+  reason; neither is "the" figure.
+- **Idle CPU.** A process of Electron's tree that ends during the 10 s is not counted, and one
+  that starts is counted from its start; none should either way in an idle window.
+- **Cold.** For Electron a new profile is a cold V8 code cache and GPU cache; for Verve it is a
+  cold `Code Cache`, which no step has wired yet, so today `cold` and `warm` should differ only by
+  what the operating system has cached.
+
+## Other platforms
+
+The apps in `scripts/electron-bench/apps` are plain Electron JavaScript and run anywhere. The
+scripts are Windows PowerShell 5.1 and use Win32 for what Node cannot do. A Linux or macOS port
+needs:
+
+- **Launching and the tree.** `spawn` with the same environment and `--user-data-dir`;
+  the tree from `pgrep -P` recursively (or `ps -o pid=,ppid=`).
+- **Memory.** Linux: `/proc/<pid>/smaps_rollup` (`Rss`, `Private_*`) per process, summed. macOS:
+  `ps -o rss=` (resident) and `footprint` or `vmmap -summary` for private.
+- **CPU.** Linux `/proc/<pid>/stat` fields 14 and 15; macOS `ps -o time=` (coarse; `proc_pidinfo`
+  with `PROC_PIDTASKINFO` is exact).
+- **Wheel input.** Linux: `xdotool click 5` on X11 (nothing equivalent is delivered to a Wayland
+  window from outside; use a compositor test hook). macOS: `CGEventCreateScrollWheelEvent` posted
+  to the window's process with `CGEventPostToPid`, which needs the Accessibility permission.
+- **Process start time for the trace.** `trace.rs` reads it on Windows only; Linux would use
+  `/proc/self/stat` field 22 with `CLK_TCK` and boot time, macOS `proc_pidinfo`
+  (`PROC_PIDTBSDINFO`, `pbi_start_tvsec`). Until then the trace begins at `init`.
+
+## Reproducing
+
+From the worktree, with a release `electron.exe` (Verve) and the unpacked Electron 39.8.10, one
+script at a time on a quiet machine. The exact order is in the report that came with this phase:
+`trace.ps1`, `code-cache.ps1`, `startup.ps1`, `memory.ps1`, `idle-cpu.ps1`, `ipc.ps1`,
+`scroll.ps1`, each for Verve and then (but `trace.ps1` and `code-cache.ps1`) for Electron.

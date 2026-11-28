@@ -112,6 +112,7 @@ impl RendererGuest {
         .expect("a page's document installs");
         preload::prepare(&mut runtime, &prefs, &outbox, hub.overlay());
         let layout = PageLayout::install(&document, hub.text_measurer().for_page());
+        crate::trace::mark(crate::trace::Point::RendererRealm);
         Self {
             runtime,
             document,
@@ -543,11 +544,15 @@ impl RendererGuest {
             let event = match event {
                 LoadEvent::Started => PageEvent::DidStartLoading,
                 LoadEvent::Committed(url) => {
+                    crate::trace::mark(crate::trace::Point::DocumentFetched);
                     self.url.clone_from(&url);
                     self.net.set_page(&url);
                     PageEvent::DidNavigate { url }
                 }
-                LoadEvent::DomContentLoaded => PageEvent::DomReady,
+                LoadEvent::DomContentLoaded => {
+                    crate::trace::mark(crate::trace::Point::DomContentLoaded);
+                    PageEvent::DomReady
+                }
                 LoadEvent::Loaded => PageEvent::DidFinishLoad,
                 LoadEvent::Failed {
                     code,
@@ -696,5 +701,10 @@ impl Guest for RendererGuest {
 
     fn interrupt_handle(&mut self) -> Option<InterruptHandle> {
         Some(self.runtime.interrupt_handle())
+    }
+
+    fn shutdown(&mut self) {
+        let role = format_args!("renderer {}", self.contents);
+        crate::trace::code_cache(role, self.runtime.code_cache_stats());
     }
 }
