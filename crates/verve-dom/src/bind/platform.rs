@@ -794,6 +794,20 @@ fn construct_option(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
 // ─── Installing ─────────────────────────────────────────────────────────────────────────────
 
 pub fn install(context: &mut Context) -> JsResult<()> {
+    install_nodes_and_registry(context)?;
+    install_cssom(context)?;
+    super::range::install(context)?;
+    crate::canvas::install(context)?;
+    super::data_transfer::install(context)?;
+    super::clipboard::install(context)?;
+    install_geometry(context)?;
+    element_constructor(context, "Image", "HTMLImageElement", construct_image)?;
+    element_constructor(context, "Audio", "HTMLAudioElement", construct_audio)?;
+    element_constructor(context, "Option", "HTMLOptionElement", construct_option)?;
+    Ok(())
+}
+
+fn install_nodes_and_registry(context: &mut Context) -> JsResult<()> {
     let element = crate::state::class_prototype(context, "Element");
     super::extend_prototype(context, &element, ATTRIBUTE_METHODS, &[])?;
     simple_class(
@@ -837,6 +851,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     super::fonts::install(context)?;
     let registry = native_instance(context, "CustomElementRegistry", Kind::Plain, 0);
     context.register_global_property(js_string!("customElements"), registry, Attribute::all())?;
+    Ok(())
+}
+
+fn install_cssom(context: &mut Context) -> JsResult<()> {
     simple_class(
         context,
         "StyleSheet",
@@ -871,13 +889,5 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         set(&css, name, made, context)?;
     }
     context.register_global_property(js_string!("CSS"), css, Attribute::all())?;
-    super::range::install(context)?;
-    crate::canvas::install(context)?;
-    super::data_transfer::install(context)?;
-    super::clipboard::install(context)?;
-    install_geometry(context)?;
-    element_constructor(context, "Image", "HTMLImageElement", construct_image)?;
-    element_constructor(context, "Audio", "HTMLAudioElement", construct_audio)?;
-    element_constructor(context, "Option", "HTMLOptionElement", construct_option)?;
     Ok(())
 }
