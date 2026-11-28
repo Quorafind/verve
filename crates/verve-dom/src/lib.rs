@@ -54,6 +54,7 @@ mod permissions;
 mod person;
 mod range_drag;
 mod rect;
+mod request;
 mod schemes;
 mod select_keys;
 pub mod selection;
@@ -92,6 +93,7 @@ pub use media::{
 pub use options::Options;
 pub use permissions::PermissionBackend;
 pub use rect::Rect;
+pub use request::Request;
 pub use select_keys::TypeAhead;
 pub use snapshot::{Snapshot, SnapshotData};
 pub use state::FrameClock;
@@ -101,69 +103,6 @@ pub use world::{create_world, insert_stylesheet, remove_stylesheet};
 use person::Act;
 use state::{Shared, SheetOwner, SheetRecord, State, shared};
 use verve::native::js_text;
-
-/// What a script asked of the window that only the embedder can do.
-///
-/// 地址和剪贴板内容来自不可信脚本；即使地址限于 HTTP(S)，宿主仍须检查网络权限和用户授权。
-/// Submit 保留稳定的节点 API，宿主执行时须重新校验当时的 action，不能把它当作网络授权。
-#[derive(Clone, Debug, PartialEq)]
-pub enum Request {
-    /// Go to another page (`location.href = …`, a link pressed); in-page fragments are the
-    /// document's own and never asked for.
-    Navigate {
-        url: String,
-        replace: bool,
-    },
-    /// `location.reload()`.
-    Reload,
-    /// Save what is at `url` instead of showing it: a link with a `download` attribute was
-    /// pressed (`filename` is the attribute's value, if it has one), or a document came with
-    /// `Content-Disposition: attachment`, in which case the load failed with `ERR_FAILED`.
-    Download {
-        url: String,
-        filename: Option<String>,
-    },
-    /// `window.open(url, name, features)`, the address resolved.
-    Open {
-        url: String,
-        name: String,
-        features: String,
-    },
-    /// The clipboard is to hold this: `navigator.clipboard.writeText`/`write`, a copy or a cut.
-    /// `custom` is every other format, by MIME type (`image/png`, a page's own).
-    WriteClipboard {
-        text: Option<String>,
-        html: Option<String>,
-        custom: Vec<(String, Vec<u8>)>,
-    },
-    /// `navigator.clipboard.readText`/`read` (the permission was granted): answer with
-    /// [`Document::settle_clipboard`] for this `call`.
-    ReadClipboard {
-        call: u64,
-    },
-    /// `alert`, `confirm` and `prompt`'s message (they answer as a browser that blocked them).
-    Alert(String),
-    /// `document.title` set.
-    Title(String),
-    Scroll(ScrollRequest),
-    /// `requestFullscreen` (`Some`) or `exitFullscreen` (`None`).
-    Fullscreen(Option<NodeId>),
-    /// A form submitted (its `submit` event not prevented, or `form.submit()`).
-    Submit(NodeId),
-    /// An animation frame is wanted, on [`FrameClock::Host`]: call [`Document::frame`].
-    Frame,
-    /// A `FontFace` was asked to load (`face.load()`, `document.fonts.load`): fetch `url`, then
-    /// call [`Document::settle_font`].
-    LoadFont {
-        face: FontFaceId,
-        url: String,
-    },
-    /// An `<img src>` needs its bytes: the embedder fetches them and calls
-    /// [`Document::set_image_bytes`] — or [`Document::fail_image`] when there are none.
-    Image(String),
-    /// A person pressed a file input: answer with [`Document::choose_files`] or [`Document::cancel_files`].
-    ChooseFiles(FileRequest),
-}
 
 /// Gives the runtime a document: `window` (the global object, made a `Window`), `document`,
 /// and the classes and functions of the web platform (see the README for the list). Answers
