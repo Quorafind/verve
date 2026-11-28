@@ -86,7 +86,15 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
     if target == Target::Nothing || !in_document(context, id) {
         return String::new();
     }
-    let style = style_of_target(context, id, target);
+    let mut style = style_of_target(context, id, target);
+    // Lengths are read as pixels, as the browser's computed values are: `1em` is `16px`.
+    crate::css::computed_lengths(&mut style, || {
+        let html = shared(context).borrow().dom.html;
+        style_of_target(context, html, Target::Element)
+            .get("font-size")
+            .and_then(|size| crate::css::length(size, crate::css::ROOT_FONT_SIZE))
+            .unwrap_or(crate::css::ROOT_FONT_SIZE)
+    });
     // A part has no tag of its own to take initial values from: `::before` is inline.
     let tag = match target {
         Target::Element => shared(context)
@@ -96,6 +104,10 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
             .and_then(|node| node.tag().map(str::to_owned)),
         Target::Part(_) | Target::Nothing => None,
     };
+    // A logical name reads the physical values its element's direction maps it to.
+    if let Some(value) = crate::css::logical_computed(&style, property, tag.as_deref()) {
+        return value;
+    }
     crate::css::value_or_initial(&style, property, tag.as_deref()).to_owned()
 }
 
