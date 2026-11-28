@@ -15,6 +15,37 @@ use verve::Runtime;
 use verve_dom::{Document, FontData, Geometry, Layout, ListRows, NodeId, Request, ScrollRequest};
 use verve_layout::{DisplayList, Glides, LayoutEngine, TextMeasurer};
 
+/// What the document is told of the boxes after `update`.
+fn lay_out(engine: &mut LayoutEngine, update: &verve_dom::Update) -> Layout {
+    let stats = engine.update_with_stats(&update.snapshot, &update.changes);
+    // An update that moved no box (a hover, a repaint) leaves the document's tables as
+    // they are, and a text edit that laid blocks out in place patches them. One with no
+    // changes is a read of rects a scroll made stale: those are read again.
+    if !stats.moved && !update.changes.is_empty() {
+        let edits = engine.take_edits();
+        return Layout {
+            kept: true,
+            rects: edits.rects,
+            scroll_extents: edits.scroll_extents,
+            fragments: edits.fragments,
+            gone: edits.gone,
+            ..Layout::default()
+        };
+    }
+    Layout {
+        rects: engine.rects().collect(),
+        scroll_offsets: engine.scroll_offsets().into_iter().collect(),
+        scroll_extents: engine
+            .rects()
+            .filter_map(|(node, _)| Some((node, engine.scroll_extent(node)?)))
+            .collect(),
+        fragments: engine.fragments().collect(),
+        svg_boxes: engine.svg_boxes().collect(),
+        kept: false,
+        gone: Vec::new(),
+    }
+}
+
 /// The layout of one page.
 pub(crate) struct PageLayout {
     engine: Rc<RefCell<LayoutEngine>>,
@@ -35,34 +66,7 @@ impl PageLayout {
         let engine = Rc::new(RefCell::new(LayoutEngine::new(Arc::clone(&measurer))));
         let provider = Rc::clone(&engine);
         document.set_layout_provider(Some(Box::new(move |update| {
-            let mut engine = provider.borrow_mut();
-            let stats = engine.update_with_stats(&update.snapshot, &update.changes);
-            // An update that moved no box (a hover, a repaint) leaves the document's tables as
-            // they are, and a text edit that laid blocks out in place patches them. One with no
-            // changes is a read of rects a scroll made stale: those are read again.
-            if !stats.moved && !update.changes.is_empty() {
-                let edits = engine.take_edits();
-                return Layout {
-                    kept: true,
-                    rects: edits.rects,
-                    scroll_extents: edits.scroll_extents,
-                    fragments: edits.fragments,
-                    gone: edits.gone,
-                    ..Layout::default()
-                };
-            }
-            Layout {
-                rects: engine.rects().collect(),
-                scroll_offsets: engine.scroll_offsets().into_iter().collect(),
-                scroll_extents: engine
-                    .rects()
-                    .filter_map(|(node, _)| Some((node, engine.scroll_extent(node)?)))
-                    .collect(),
-                fragments: engine.fragments().collect(),
-                svg_boxes: engine.svg_boxes().collect(),
-                kept: false,
-                gone: Vec::new(),
-            }
+            lay_out(&mut provider.borrow_mut(), update)
         })));
         // What `client*` and `offset*` read of an element is asked of the engine at the read.
         let boxes = Rc::clone(&engine);

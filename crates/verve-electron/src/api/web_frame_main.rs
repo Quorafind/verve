@@ -69,7 +69,7 @@ const ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPointer>)]
         "origin",
         |this, _, cx| {
             let (_, record) = live_frame(this, cx)?;
-            Ok(js_text(&origin_of(&record.page_state.url.borrow())))
+            Ok(js_text(&frame_origin(&record.page_state.url.borrow())))
         },
         None,
     ),
@@ -220,7 +220,7 @@ fn frame_token(id: ContentsId) -> String {
 
 /// The origin of an address as `frame.origin` shows it: `file://` for a file, `null` for the opaque
 /// (`data:`).
-fn origin_of(url: &str) -> String {
+fn frame_origin(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(url) if url.scheme() == "file" => "file://".to_owned(),
         Ok(url) => url.origin().ascii_serialization(),

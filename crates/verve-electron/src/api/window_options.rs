@@ -66,7 +66,19 @@ pub(crate) fn read(fields: &Fields, title: &str, context: &mut Context) -> JsRes
         color.map(|[r, g, b, a]| [r, g, b, if transparent { a } else { 255 }]);
     let parent = fields.object("parent", context)?;
     options.modal = fields.bool("modal", false, context)? && parent.is_some();
-    let flags = vec![
+    let flags = read_flags(fields, context)?;
+    Ok(Read {
+        flags,
+        opacity: fields.f64("opacity", 1., context)?.clamp(0., 1.),
+        paint_when_initially_hidden: fields.bool("paintWhenInitiallyHidden", true, context)?,
+        parent,
+        options,
+    })
+}
+
+/// The on-or-off options a window is given after it is made.
+fn read_flags(fields: &Fields, context: &mut Context) -> JsResult<Vec<(Flag, bool)>> {
+    Ok(vec![
         (
             Flag::FullScreenable,
             fields.bool("fullscreenable", true, context)?,
@@ -87,14 +99,7 @@ pub(crate) fn read(fields: &Fields, title: &str, context: &mut Context) -> JsRes
             Flag::HiddenInMissionControl,
             fields.bool("hiddenInMissionControl", false, context)?,
         ),
-    ];
-    Ok(Read {
-        flags,
-        opacity: fields.f64("opacity", 1., context)?.clamp(0., 1.),
-        paint_when_initially_hidden: fields.bool("paintWhenInitiallyHidden", true, context)?,
-        parent,
-        options,
-    })
+    ])
 }
 
 /// The size and place: whole numbers only, the size of the content when `useContentSize` says so

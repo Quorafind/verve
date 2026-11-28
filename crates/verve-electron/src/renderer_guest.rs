@@ -83,21 +83,7 @@ impl RendererGuest {
         prefs: WebPreferences,
     ) -> Self {
         let dark = hub.dark();
-        let mut runtime = Runtime::new();
-        runtime.set_permissions(preload::permissions_for(&prefs));
-        // A page's workers are new realms: they have Node only where `webPreferences` say so,
-        // and not because the page's own realm keeps it for a preload.
-        runtime.set_workers_node(preload::workers_have_node(&prefs));
-        runtime.set_vfs(hub.overlay());
-        // A page without Node resolves its modules as a browser does.
-        runtime.set_web_modules(!preload::page_has_node(&prefs));
-        api::install_page(
-            &mut runtime,
-            Arc::clone(hub),
-            (contents, generation),
-            &prefs,
-        )
-        .expect("a page's electron module installs");
+        let mut runtime = Self::runtime_for(hub, (contents, generation), &prefs);
         let outbox = api::ipc_renderer::outbox(runtime.context());
         set_up_process(&mut runtime, &outbox);
         let network = renderer_net::install(&mut runtime, hub, &prefs, &outbox);
@@ -124,7 +110,7 @@ impl RendererGuest {
             },
         )
         .expect("a page's document installs");
-        preload::prepare(&mut runtime, &document, &prefs, &outbox, hub.overlay());
+        preload::prepare(&mut runtime, &prefs, &outbox, hub.overlay());
         let layout = PageLayout::install(&document, hub.text_measurer().for_page());
         Self {
             runtime,
@@ -145,6 +131,22 @@ impl RendererGuest {
             said_wants_frame: false,
             timers_ran: Instant::now(),
         }
+    }
+
+    /// The realm of a page made with `prefs`: what it may do, how its modules resolve, and its
+    /// `electron` module.
+    fn runtime_for(hub: &Arc<Hub>, page: (ContentsId, u64), prefs: &WebPreferences) -> Runtime {
+        let mut runtime = Runtime::new();
+        runtime.set_permissions(preload::permissions_for(prefs));
+        // A page's workers are new realms: they have Node only where `webPreferences` say so,
+        // and not because the page's own realm keeps it for a preload.
+        runtime.set_workers_node(preload::workers_have_node(prefs));
+        runtime.set_vfs(hub.overlay());
+        // A page without Node resolves its modules as a browser does.
+        runtime.set_web_modules(!preload::page_has_node(prefs));
+        api::install_page(&mut runtime, Arc::clone(hub), page, prefs)
+            .expect("a page's electron module installs");
+        runtime
     }
 
     /// The page's `webContents.id`.
@@ -198,24 +200,7 @@ impl RendererGuest {
                 code,
                 world,
                 user_gesture,
-            } => {
-                let runtime = &mut self.runtime;
-                let ran = if user_gesture {
-                    (self.document).with_activation(|| page_script::run(runtime, &code, world))
-                } else {
-                    page_script::run(runtime, &code, world)
-                };
-                // A `window.open` is heard before the script's result, as it is in Electron, where it
-                // has been done by then; a navigation after it, as a page that has gone away says nothing.
-                let (opens, rest): (Vec<_>, Vec<_>) = self
-                    .document
-                    .take_requests()
-                    .into_iter()
-                    .partition(|request| matches!(request, verve_dom::Request::Open { .. }));
-                self.queue(opens);
-                page_script::settle(&mut self.runtime, call, ran);
-                self.queue(rest);
-            }
+            } => self.execute_javascript(call, &code, world, user_gesture),
             ToRenderer::InsertCss { key, css, user } => {
                 page_script::insert_css(&mut self.runtime, &key, &css, user);
             }
@@ -245,21 +230,43 @@ impl RendererGuest {
         }
     }
 
+    /// Runs `code` in `world` (as a person's gesture if asked) and settles `call` with the result.
+    fn execute_javascript(&mut self, call: u64, code: &str, world: i32, user_gesture: bool) {
+        let runtime = &mut self.runtime;
+        let ran = if user_gesture {
+            (self.document).with_activation(|| page_script::run(runtime, code, world))
+        } else {
+            page_script::run(runtime, code, world)
+        };
+        // A `window.open` is heard before the script's result, as it is in Electron, where it
+        // has been done by then; a navigation after it, as a page that has gone away says nothing.
+        let (opens, rest): (Vec<_>, Vec<_>) = self
+            .document
+            .take_requests()
+            .into_iter()
+            .partition(|request| matches!(request, verve_dom::Request::Open { .. }));
+        self.queue(opens);
+        page_script::settle(&mut self.runtime, call, ran);
+        self.queue(rest);
+    }
+
+    /// Tells the main process `message`, after what the page said before it.
+    fn tell(&self, message: FromRenderer) {
+        self.outbox.borrow_mut().push(message);
+    }
+
     /// The window is closing: `beforeunload` is dispatched, and the answer is told to the main
     /// process.
     fn before_unload(&mut self, call: u64) {
         let proceed = self.document.before_unload(&mut self.runtime);
-        let reply = FromRenderer::BeforeUnloadReply { call, proceed };
-        self.outbox.borrow_mut().push(reply);
+        self.tell(FromRenderer::BeforeUnloadReply { call, proceed });
     }
 
     /// The close goes ahead: `pagehide` and `unload` are dispatched, and the main process is told
     /// they were.
     fn unload(&mut self, call: u64) {
         self.document.unload(&mut self.runtime);
-        self.outbox
-            .borrow_mut()
-            .push(FromRenderer::UnloadReply { call });
+        self.tell(FromRenderer::UnloadReply { call });
     }
 
     /// Evaluates `code` in the page's realm, answering the result as JSON.
@@ -329,34 +336,7 @@ impl RendererGuest {
                 dy,
                 target,
                 smooth,
-            } => {
-                let node = page_script::live(&self.document, target);
-                let allowed = match node {
-                    Some(node) => {
-                        self.document
-                            .wheel_on(&mut self.runtime, node, &pointer, (dx, dy))
-                    }
-                    None => self.document.wheel(&mut self.runtime, &pointer, dx, dy),
-                };
-                if !allowed {
-                    return;
-                }
-                if pointer.modifiers.ctrl && dy != 0. {
-                    let zoom = PageEvent::ZoomChanged { zoom_in: dy < 0. };
-                    (self.outbox.borrow_mut()).push(FromRenderer::Lifecycle(zoom));
-                    return;
-                }
-                let at = [pointer.x, pointer.y];
-                let by = if pointer.modifiers.shift && dx == 0. {
-                    [dy, 0.]
-                } else {
-                    [dx, dy]
-                };
-                match smooth {
-                    Some(stamp) => self.layout.wheel_smoothly(&self.document, at, by, stamp),
-                    None => self.layout.wheel(&mut self.runtime, &self.document, at, by),
-                }
-            }
+            } => self.wheel(&pointer, (dx, dy), target, smooth),
             ToRendererInput::Focus(on) => self.document.set_window_focus(&mut self.runtime, on),
             ToRendererInput::Visibility(drawn) => {
                 // `backgroundThrottling: false` keeps a page that is not drawn running, as
@@ -368,40 +348,82 @@ impl RendererGuest {
             // The shell's display is ready for a frame: the callbacks run and animations move
             // on, on the renderer's own clock (the shell's `now` is on another one).
             // A page that is out of sight runs no frames, whatever a late `Frame` says.
-            ToRendererInput::Frame { .. } => {
-                if !self.document.is_hidden() {
-                    // Before the page's frame callbacks: they read the offsets of this frame.
-                    self.layout
-                        .glide(&mut self.runtime, &self.document, Instant::now());
-                    let now = verve::now(self.runtime.context());
-                    self.document.frame(&mut self.runtime, now);
-                }
-            }
+            ToRendererInput::Frame { .. } => self.frame(),
             ToRendererInput::Drag(drag) => self.drag(drag),
             ToRendererInput::ClipboardContents { call, data } => {
                 self.document
                     .settle_clipboard(&mut self.runtime, call, &data);
             }
-            other => {
-                let moves_caret = matches!(
-                    other,
-                    ToRendererInput::Key { down: true, .. }
-                        | ToRendererInput::Text(_)
-                        | ToRendererInput::Composition(_)
-                        | ToRendererInput::Pointer { .. }
-                );
-                let before = moves_caret.then(|| self.document.field_mark());
-                let heard = page_script::person(&mut self.runtime, &self.document, other);
-                // Only a message that changed the focused field's text or caret brings the
-                // caret into view: one that left it alone (a mouse move, a lone Shift) does not
-                // undo a scroll by the wheel or by the page.
-                if before.is_some_and(|before| before != self.document.field_mark()) {
-                    self.layout.follow_caret(&mut self.runtime, &self.document);
-                }
-                if let Some(message) = heard {
-                    self.outbox.borrow_mut().push(message);
-                }
-            }
+            other => self.hear_person(other),
+        }
+    }
+
+    /// A turn of the wheel: the page hears it, and unless a listener prevents it, it scrolls (or
+    /// asks to zoom).
+    fn wheel(
+        &mut self,
+        pointer: &verve_dom::Pointer,
+        (dx, dy): (f32, f32),
+        target: Option<verve_dom::NodeId>,
+        smooth: Option<Instant>,
+    ) {
+        let node = page_script::live(&self.document, target);
+        let allowed = match node {
+            Some(node) => self
+                .document
+                .wheel_on(&mut self.runtime, node, pointer, (dx, dy)),
+            None => self.document.wheel(&mut self.runtime, pointer, dx, dy),
+        };
+        if !allowed {
+            return;
+        }
+        if pointer.modifiers.ctrl && dy != 0. {
+            let zoom = PageEvent::ZoomChanged { zoom_in: dy < 0. };
+            self.tell(FromRenderer::Lifecycle(zoom));
+            return;
+        }
+        let at = [pointer.x, pointer.y];
+        let by = if pointer.modifiers.shift && dx == 0. {
+            [dy, 0.]
+        } else {
+            [dx, dy]
+        };
+        match smooth {
+            Some(stamp) => self.layout.wheel_smoothly(&self.document, at, by, stamp),
+            None => self.layout.wheel(&mut self.runtime, &self.document, at, by),
+        }
+    }
+
+    /// The shell's display is ready for a frame.
+    fn frame(&mut self) {
+        if !self.document.is_hidden() {
+            // Before the page's frame callbacks: they read the offsets of this frame.
+            self.layout
+                .glide(&mut self.runtime, &self.document, Instant::now());
+            let now = verve::now(self.runtime.context());
+            self.document.frame(&mut self.runtime, now);
+        }
+    }
+
+    /// A person's pointer, key or text, as [`page_script::person`] hears it.
+    fn hear_person(&mut self, input: ToRendererInput) {
+        let moves_caret = matches!(
+            input,
+            ToRendererInput::Key { down: true, .. }
+                | ToRendererInput::Text(_)
+                | ToRendererInput::Composition(_)
+                | ToRendererInput::Pointer { .. }
+        );
+        let before = moves_caret.then(|| self.document.field_mark());
+        let heard = page_script::person(&mut self.runtime, &self.document, input);
+        // Only a message that changed the focused field's text or caret brings the
+        // caret into view: one that left it alone (a mouse move, a lone Shift) does not
+        // undo a scroll by the wheel or by the page.
+        if before.is_some_and(|before| before != self.document.field_mark()) {
+            self.layout.follow_caret(&mut self.runtime, &self.document);
+        }
+        if let Some(message) = heard {
+            self.tell(message);
         }
     }
 
@@ -511,9 +533,7 @@ impl RendererGuest {
         self.url.clone_from(&now);
         self.net.set_page(&now);
         let moved = PageEvent::DidNavigateInPage { url: now };
-        self.outbox
-            .borrow_mut()
-            .push(FromRenderer::Lifecycle(moved));
+        self.tell(FromRenderer::Lifecycle(moved));
     }
 
     /// The stages the document went through, as events of the page's lifecycle, in the page's
@@ -543,9 +563,7 @@ impl RendererGuest {
                 LoadEvent::FirstPaintable => PageEvent::FirstPaintable,
             };
             // With the console lines and requests, in the order they happened.
-            self.outbox
-                .borrow_mut()
-                .push(FromRenderer::Lifecycle(event));
+            self.tell(FromRenderer::Lifecycle(event));
         }
         self.report_move_within_page();
     }

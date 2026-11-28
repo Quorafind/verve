@@ -158,41 +158,10 @@ pub(crate) fn person(
 ) -> Option<FromRenderer> {
     match input {
         ToRendererInput::Pointer {
-            kind: PointerKind::Down,
+            kind,
             pointer,
             target,
-        } => {
-            match live(document, target) {
-                Some(node) => document.pointer_down_on(runtime, node, &pointer),
-                None => document.pointer_down(runtime, &pointer),
-            };
-        }
-        ToRendererInput::Pointer {
-            kind: PointerKind::Up,
-            pointer,
-            target,
-        } => {
-            let allowed = match live(document, target) {
-                Some(node) => document.pointer_up_on(runtime, node, &pointer),
-                None => document.pointer_up(runtime, &pointer),
-            };
-            if pointer.button == 2 && allowed {
-                let params = menu_params(runtime, document, &pointer, target);
-                return Some(FromRenderer::ContextMenu(params));
-            }
-        }
-        ToRendererInput::Pointer {
-            kind: PointerKind::Move,
-            pointer,
-            target,
-        } => match live(document, target) {
-            Some(node) => document.pointer_move_on(runtime, node, &pointer),
-            None => document.pointer_move(runtime, &pointer),
-        },
-        ToRendererInput::Pointer {
-            kind: PointerKind::Leave,
-            ..
-        } => document.pointer_leave(runtime),
+        } => return pointer_input(runtime, document, kind, &pointer, target),
         ToRendererInput::Key { down: true, key } => {
             // The keydown is delivered here, once; the answer says whether the menu may have it.
             let unhandled = document.key_down_unhandled(runtime, &key);
@@ -225,6 +194,41 @@ pub(crate) fn person(
             }
         }
         _ => {}
+    }
+    None
+}
+
+/// A person's pointer: down, up, move or leave, over `target` if the shell named one. A secondary
+/// button let go where the page did not prevent `contextmenu` asks for a context menu.
+fn pointer_input(
+    runtime: &mut Runtime,
+    document: &Document,
+    kind: PointerKind,
+    pointer: &Pointer,
+    target: Option<NodeId>,
+) -> Option<FromRenderer> {
+    match kind {
+        PointerKind::Down => {
+            match live(document, target) {
+                Some(node) => document.pointer_down_on(runtime, node, pointer),
+                None => document.pointer_down(runtime, pointer),
+            };
+        }
+        PointerKind::Up => {
+            let allowed = match live(document, target) {
+                Some(node) => document.pointer_up_on(runtime, node, pointer),
+                None => document.pointer_up(runtime, pointer),
+            };
+            if pointer.button == 2 && allowed {
+                let params = menu_params(runtime, document, pointer, target);
+                return Some(FromRenderer::ContextMenu(params));
+            }
+        }
+        PointerKind::Move => match live(document, target) {
+            Some(node) => document.pointer_move_on(runtime, node, pointer),
+            None => document.pointer_move(runtime, pointer),
+        },
+        PointerKind::Leave => document.pointer_leave(runtime),
     }
     None
 }

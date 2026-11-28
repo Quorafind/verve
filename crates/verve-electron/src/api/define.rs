@@ -40,6 +40,26 @@ pub use verve::events::emitter_class as emitter;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Kind(pub &'static str);
 
+/// The object of session `id` in `cache`, made by constructing the class `class` answers the
+/// first time (and answered with `true` then). Each session's `cookies`, `webRequest` and
+/// `protocol` is one of these.
+pub(crate) fn session_instance(
+    context: &mut Context,
+    id: crate::msg::SessionId,
+    cache: fn(
+        &super::MainState,
+    ) -> &RefCell<std::collections::HashMap<crate::msg::SessionId, JsObject>>,
+    class: fn(&mut Context) -> JsResult<JsObject>,
+) -> JsResult<(JsObject, bool)> {
+    let state = super::shared(context);
+    if let Some(found) = cache(&state).borrow().get(&id) {
+        return Ok((found.clone(), false));
+    }
+    let made = class(context)?.construct(&[id.into()], None, context)?;
+    cache(&state).borrow_mut().insert(id, made.clone());
+    Ok((made, true))
+}
+
 /// What the realm knows of the objects that stand for something in Rust.
 type Table = Rc<RefCell<Vec<(WeakJsObject, Kind, u32)>>>;
 
