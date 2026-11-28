@@ -13,6 +13,7 @@ use verve_dom::{NodeId, Rect};
 use verve_layout::{ControlKind, DateKind, DisplayList, PaintItem};
 
 use crate::dom_view::DomState;
+use crate::popup::{GREY, HIGHLIGHT, INK, WHITE, frame};
 
 /// The border of the pop-up on each side.
 const EDGE: f32 = 1.;
@@ -25,10 +26,6 @@ const DAY: (f32, f32) = (30., 26.);
 /// A row of the list of times, and how many are shown.
 const ROW: f32 = 22.;
 const MOST_ROWS: usize = 8;
-const INK: u32 = 0x0000_0000;
-const GREY: u32 = 0x0080_8080;
-const ACCENT: u32 = 0x0000_78d7;
-const WHITE: u32 = 0x00ff_ffff;
 const MONTHS: [&str; 12] = [
     "January",
     "February",
@@ -420,7 +417,7 @@ impl Picker {
                         Act::Row(i),
                     );
                     if i == *active {
-                        (cell.back, cell.ink) = (Some(ACCENT), WHITE);
+                        (cell.back, cell.ink) = (Some(HIGHLIGHT), WHITE);
                     }
                     cell
                 })
@@ -454,7 +451,7 @@ impl Picker {
             let (x, y) = (8. + (i % 7) as f32 * DAY.0, 56. + (i / 7) as f32 * DAY.1);
             let mut cell = Cell::new([x, y, DAY.0, DAY.1], &day.day.to_string(), Act::Day(day));
             match (Some(day) == chosen, day.month == shown.month) {
-                (true, _) => (cell.back, cell.ink) = (Some(ACCENT), WHITE),
+                (true, _) => (cell.back, cell.ink) = (Some(HIGHLIGHT), WHITE),
                 (_, false) => cell.ink = GREY,
                 _ => {}
             }
@@ -778,23 +775,12 @@ pub(crate) fn layer(open: &Picker) -> impl gpui::IntoElement + use<> {
                 one = one.bg(rgb(back));
             }
             if c.ring {
-                one = one.border_1().border_color(rgb(ACCENT));
+                one = one.border_1().border_color(rgb(HIGHLIGHT));
             }
             one
         })
         .collect();
-    let boxed = div()
-        .absolute()
-        .left(px(open.rect.x))
-        .top(px(open.rect.y))
-        .w(px(open.rect.width))
-        .h(px(open.rect.height))
-        .bg(rgb(WHITE))
-        .border_1()
-        .border_color(rgb(0x0076_7676))
-        .text_size(px(13.3333))
-        .overflow_hidden()
-        .child(div().relative().size_full().children(cells));
+    let boxed = frame(open.rect).child(div().relative().size_full().children(cells));
     deferred(boxed).with_priority(100)
 }
 
