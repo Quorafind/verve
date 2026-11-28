@@ -1174,6 +1174,45 @@ impl LayoutEngine {
             .map_or_else(Arc::default, |state| state.list.clone())
     }
 
+    /// What the engine holds, as `(name, count or bytes)` pairs for a host's memory trace: the
+    /// document it was laid out from, the boxes, the display list (its items counted by their
+    /// own size, not what they point to) and the cache of shaped runs. Changes nothing.
+    pub fn memory(&self) -> Vec<(&'static str, u64)> {
+        use crate::display_list::PaintItem;
+        let (runs, run_bytes) = self.shapes.memory();
+        let mut out = vec![
+            ("shaped_runs", runs as u64),
+            ("shaped_run_bytes", run_bytes as u64),
+        ];
+        let Some(state) = &self.state else {
+            return out;
+        };
+        let list = &state.list;
+        let canvas: usize = state
+            .snapshot
+            .canvases
+            .values()
+            .map(|c| c.pixels.len())
+            .sum();
+        let held: usize = state.snapshot.images.values().map(|i| i.bytes.len()).sum();
+        out.extend([
+            ("dom_nodes", state.snapshot.dom.len() as u64),
+            ("boxes", state.tree.boxes.len() as u64),
+            ("holders", state.tree.holders.len() as u64),
+            ("items", list.items.len() as u64),
+            (
+                "item_bytes",
+                (list.items.len() * std::mem::size_of::<PaintItem>()) as u64,
+            ),
+            ("chunks", list.chunks.len() as u64),
+            ("rasters", list.rasters.len() as u64),
+            ("vectors", list.vectors.len() as u64),
+            ("canvas_bytes", canvas as u64),
+            ("image_source_bytes", held as u64),
+        ]);
+        out
+    }
+
     /// How many style values the page used that layout could not read (see `BoxProps`).
     pub fn unsupported(&self) -> u32 {
         self.state
