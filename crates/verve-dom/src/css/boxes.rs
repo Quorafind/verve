@@ -79,11 +79,24 @@ impl Boxes {
             }
             return;
         };
-        let content = items(dom, id, &pieces, None);
-        if pieces
+        let counting = pieces
             .iter()
-            .any(|piece| matches!(piece, Piece::Counter { .. }))
+            .any(|piece| matches!(piece, Piece::Counter { .. }));
+        // A box that only reads counters, worked out from the same style and pieces, is what it
+        // was until the walk that counts them again says otherwise: an item restyled and no
+        // different has no new number to show, nor a drawer a change to hear of.
+        if counting
+            && pieces.iter().all(|piece| !matches!(piece, Piece::Attr(_)))
+            && self.counted.get(&key) == Some(&pieces)
+            && self
+                .boxes
+                .get(&key)
+                .is_some_and(|found| found.style == style)
         {
+            return;
+        }
+        let content = items(dom, id, &pieces, None);
+        if counting {
             self.counted.insert(key, pieces);
         } else {
             self.counted.remove(&key);
