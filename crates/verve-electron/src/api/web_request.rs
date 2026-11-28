@@ -256,14 +256,7 @@ fn details_object(
         }
     }
     if let Some(id) = contents {
-        let page = super::contents_ipc::page(context, id)?;
-        let frame = page
-            .as_ref()
-            .map_or(JsValue::null(), |p| p.frame.clone().into());
-        let object = super::contents_ipc::contents_object(context, id)?;
-        fields.push(("frame", frame));
-        fields.push(("webContents", object.into()));
-        fields.push(("webContentsId", id.into()));
+        contents_fields(context, id, &mut fields)?;
     }
     fields.push(("referrer", js_text(&d.referrer)));
     if let Some(body) = &d.upload {
@@ -288,6 +281,23 @@ fn details_object(
         S::HeadersReceived | S::ResponseStarted => {}
     }
     define::record(context, &fields)
+}
+
+/// The fields that say which page a request is of: its frame and `webContents`.
+fn contents_fields(
+    context: &mut Context,
+    id: ContentsId,
+    fields: &mut Vec<(&str, JsValue)>,
+) -> JsResult<()> {
+    let page = super::contents_ipc::page(context, id)?;
+    let frame = page
+        .as_ref()
+        .map_or(JsValue::null(), |p| p.frame.clone().into());
+    let object = super::contents_ipc::contents_object(context, id)?;
+    fields.push(("frame", frame));
+    fields.push(("webContents", object.into()));
+    fields.push(("webContentsId", id.into()));
+    Ok(())
 }
 
 /// A header object a callback gave, as a list: an array makes one entry for each of its values.
