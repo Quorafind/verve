@@ -47,13 +47,31 @@ pub(super) fn longhands(name: &str) -> Vec<String> {
 
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 
+/// The key that says some longhand is marked [`pending`]: a declaration clears a mark only when
+/// there is one, which is rare, so the common one pays a lookup and not a key to build.
+pub(super) const VARIED: &str = "\u{0}varied";
+
+/// Marks `longhand` as made by a shorthand whose value has a `var()` in it (`varied`), which is a
+/// guess until the `var()` is read; or takes the mark off, a shorthand without one having set
+/// it for good.
+pub(super) fn note_var(style: &mut Style, longhand: &str, varied: bool) {
+    if varied {
+        style.insert(pending(longhand), String::new());
+        style.insert(VARIED.to_owned(), String::new());
+    } else if style.contains_key(VARIED) {
+        style.remove(&pending(longhand));
+    }
+}
+
 fn sides(style: &mut Style, key: &str, value: &str) {
+    let varied = value.contains("var(");
     for (side, v) in SIDES.iter().zip(box_sides(value)) {
         let name = if key == "inset" {
             (*side).to_owned()
         } else {
             format!("{key}-{side}")
         };
+        note_var(style, &name, varied);
         style.insert(name, v);
     }
     style.insert(key.to_owned(), value.to_owned());
@@ -61,37 +79,48 @@ fn sides(style: &mut Style, key: &str, value: &str) {
 
 fn border_sides(style: &mut Style, key: &str, value: &str) {
     let part = key.trim_start_matches("border-");
+    let varied = value.contains("var(");
     for (side, v) in SIDES.iter().zip(box_sides(value)) {
-        style.insert(format!("border-{side}-{part}"), v);
+        let name = format!("border-{side}-{part}");
+        note_var(style, &name, varied);
+        style.insert(name, v);
     }
     style.insert(key.to_owned(), value.to_owned());
 }
 
 fn border(style: &mut Style, key: &str, value: &str) {
     let (width, line, color) = border_parts(value);
+    let varied = value.contains("var(");
     let targets: Vec<String> = match key {
         "border" => SIDES.iter().map(|s| format!("border-{s}")).collect(),
         other => vec![other.to_owned()],
     };
     for target in &targets {
-        style.insert(format!("{target}-width"), width.clone());
-        style.insert(format!("{target}-style"), line.clone());
-        style.insert(format!("{target}-color"), color.clone());
+        for (part, text) in [("width", &width), ("style", &line), ("color", &color)] {
+            let name = format!("{target}-{part}");
+            note_var(style, &name, varied);
+            style.insert(name, text.clone());
+        }
         style.insert(target.clone(), value.to_owned());
     }
     if key == "border" {
-        style.insert("border-width".into(), width);
-        style.insert("border-style".into(), line);
-        style.insert("border-color".into(), color);
+        for (part, text) in [("width", width), ("style", line), ("color", color)] {
+            let name = format!("border-{part}");
+            note_var(style, &name, varied);
+            style.insert(name, text);
+        }
         style.insert("border".into(), value.to_owned());
     }
 }
 
 fn radius(style: &mut Style, key: &str, value: &str) {
     let first = value.split('/').next().unwrap_or(value);
+    let varied = value.contains("var(");
     let corners = ["top-left", "top-right", "bottom-right", "bottom-left"];
     for (corner, v) in corners.iter().zip(box_sides(first)) {
-        style.insert(format!("border-{corner}-radius"), v);
+        let name = format!("border-{corner}-radius");
+        note_var(style, &name, varied);
+        style.insert(name, v);
     }
     style.insert(key.to_owned(), value.to_owned());
 }
