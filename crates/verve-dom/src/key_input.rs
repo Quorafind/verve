@@ -134,21 +134,40 @@ impl Document {
         }
         let printable = key.key.chars().count() == 1 && !chord && !key.modifiers.alt;
         if printable {
-            let char_code = key.key.chars().next().map_or(0, |c| c as u32);
-            let allowed = self.fire(
-                runtime,
-                target,
-                "KeyboardEvent",
-                "keypress",
-                &Self::key_init(key, char_code),
-            );
-            if allowed && field {
-                self.insert_into(runtime, target, &key.key, "insertText");
-            } else if allowed && self.takes_select_keys(target) {
-                self.select_typed(runtime, target, &key.key);
-            }
+            self.type_printable(runtime, target, key, field);
             return;
         }
+        self.named_key_default(runtime, target, key, field);
+    }
+
+    /// A character key nothing stopped: its `keypress`, then the character typed into a field or
+    /// picked in a list.
+    fn type_printable(&self, runtime: &mut verve::Runtime, target: NodeId, key: &Key, field: bool) {
+        let char_code = key.key.chars().next().map_or(0, |c| c as u32);
+        let allowed = self.fire(
+            runtime,
+            target,
+            "KeyboardEvent",
+            "keypress",
+            &Self::key_init(key, char_code),
+        );
+        if allowed && field {
+            self.insert_into(runtime, target, &key.key, "insertText");
+        } else if allowed && self.takes_select_keys(target) {
+            self.select_typed(runtime, target, &key.key);
+        }
+    }
+
+    /// A key that is not a character — Enter, Backspace, the arrows, Tab, a chord — and what it
+    /// does in the element with the focus.
+    fn named_key_default(
+        &self,
+        runtime: &mut verve::Runtime,
+        target: NodeId,
+        key: &Key,
+        field: bool,
+    ) {
+        let chord = key.modifiers.ctrl || key.modifiers.meta;
         let textarea =
             self.state.borrow().dom.get(target).and_then(|n| n.tag()) == Some("textarea");
         match key.key.as_str() {
@@ -165,17 +184,7 @@ impl Document {
                         .get(target)
                         .is_some_and(|n| n.tag() == Some("a") && n.attr("href").is_some()) =>
             {
-                // A checkbox's Enter is not a click, and a file input's is (Electron 39.8.10).
-                let checkbox = self.state.borrow().dom.get(target).and_then(|n| n.tag())
-                    == Some("input")
-                    && !crate::file_input::is_file_input(runtime.context(), target);
-                if !checkbox {
-                    let context = runtime.context();
-                    let _ = bind::events::click(context, target, &[], true);
-                }
-                // A link is clicked on the keydown; a button, on the `keypress` (Electron 39.8.10,
-                // menu-order `keys3` probe): only the link's is a command of the keydown.
-                self.acted(!self.is_button_like(target));
+                self.press_enter(runtime, target);
             }
             "Backspace" | "Delete" if field => {
                 let word = chord || key.modifiers.alt;
@@ -200,27 +209,7 @@ impl Document {
             "ArrowUp" | "ArrowDown" if field => self.acted(true),
             "ArrowLeft" | "ArrowRight" | "Home" | "End" if field => {
                 self.acted(true);
-                let shift = key.modifiers.shift;
-                let word = chord || key.modifiers.alt;
-                bind::node::with_dom(runtime.context(), |dom| {
-                    bind::element::ensure_draft(dom, target);
-                    if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft.as_mut()) {
-                        match (key.key.as_str(), shift, word) {
-                            ("ArrowLeft", false, false) => draft.left(),
-                            ("ArrowLeft", false, true) => draft.word_left(),
-                            ("ArrowLeft", true, false) => draft.extend_left(),
-                            ("ArrowLeft", true, true) => draft.extend_word_left(),
-                            ("ArrowRight", false, false) => draft.right(),
-                            ("ArrowRight", false, true) => draft.word_right(),
-                            ("ArrowRight", true, false) => draft.extend_right(),
-                            ("ArrowRight", true, true) => draft.extend_word_right(),
-                            ("Home", false, _) => draft.home(),
-                            ("Home", true, _) => draft.extend_home(),
-                            ("End", false, _) => draft.end(),
-                            _ => draft.extend_end(),
-                        };
-                    }
-                });
+                move_caret(runtime, target, key, chord || key.modifiers.alt);
             }
             "z" | "Z" | "y" | "Y" if field && chord && !key.modifiers.alt => {
                 let redo = key.key.eq_ignore_ascii_case("y") || key.modifiers.shift;
@@ -243,6 +232,20 @@ impl Document {
             }
             _ => {}
         }
+    }
+
+    /// Enter on a button or a link: a click.
+    fn press_enter(&self, runtime: &mut verve::Runtime, target: NodeId) {
+        // A checkbox's Enter is not a click, and a file input's is (Electron 39.8.10).
+        let checkbox = self.state.borrow().dom.get(target).and_then(|n| n.tag()) == Some("input")
+            && !crate::file_input::is_file_input(runtime.context(), target);
+        if !checkbox {
+            let context = runtime.context();
+            let _ = bind::events::click(context, target, &[], true);
+        }
+        // A link is clicked on the keydown; a button, on the `keypress` (Electron 39.8.10,
+        // menu-order `keys3` probe): only the link's is a command of the keydown.
+        self.acted(!self.is_button_like(target));
     }
 
     /// Enter in a form's line of text: the form's first submit button pressed, or the form
@@ -447,6 +450,31 @@ impl Document {
             self.fire(runtime, field, "InputEvent", "input", &init);
         }
     }
+}
+
+/// The caret of the text field `target` moved by an arrow, Home or End, a word at a time when
+/// `word`, the selection extended with Shift.
+fn move_caret(runtime: &mut verve::Runtime, target: NodeId, key: &Key, word: bool) {
+    let shift = key.modifiers.shift;
+    bind::node::with_dom(runtime.context(), |dom| {
+        bind::element::ensure_draft(dom, target);
+        if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft.as_mut()) {
+            match (key.key.as_str(), shift, word) {
+                ("ArrowLeft", false, false) => draft.left(),
+                ("ArrowLeft", false, true) => draft.word_left(),
+                ("ArrowLeft", true, false) => draft.extend_left(),
+                ("ArrowLeft", true, true) => draft.extend_word_left(),
+                ("ArrowRight", false, false) => draft.right(),
+                ("ArrowRight", false, true) => draft.word_right(),
+                ("ArrowRight", true, false) => draft.extend_right(),
+                ("ArrowRight", true, true) => draft.extend_word_right(),
+                ("Home", false, _) => draft.home(),
+                ("Home", true, _) => draft.extend_home(),
+                ("End", false, _) => draft.end(),
+                _ => draft.extend_end(),
+            };
+        }
+    });
 }
 
 /// The legacy `keyCode` of a key, as browsers answer it.
