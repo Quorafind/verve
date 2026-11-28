@@ -403,11 +403,12 @@ pub enum Reflect {
     Keyword(&'static str),
 }
 
+/// What a reflected property captures: its attribute's name, and how it reflects it.
 #[derive(Clone)]
-struct Reflected(JsString, u8, i32, JsString);
+struct Reflected(JsString, Reflect);
 
 impl boa_gc::Finalize for Reflected {}
-// SAFETY: strings and numbers hold no garbage-collected value that needs tracing.
+// SAFETY: a string and a plain enum hold no garbage-collected value that needs tracing.
 unsafe impl boa_gc::Trace for Reflected {
     boa_gc::empty_trace!();
 }
@@ -419,72 +420,19 @@ pub fn reflect(
     list: &[(&str, &str, Reflect)],
 ) -> JsResult<()> {
     for (property, attribute, how) in list {
-        let (code, number, keyword) = match how {
-            Reflect::Text => (0, 0, ""),
-            Reflect::Flag => (1, 0, ""),
-            Reflect::Number(default) => (2, *default, ""),
-            Reflect::Url => (3, 0, ""),
-            Reflect::Keyword(default) => (4, 0, *default),
-        };
-        let captures = Reflected(
-            JsString::from(*attribute),
-            code,
-            number,
-            JsString::from(keyword),
-        );
+        let captures = Reflected(JsString::from(*attribute), *how);
         let getter = closure(
             context,
             &format!("get {property}"),
             0,
-            |this, _, r: &Reflected, cx| {
-                let id = node_of(this)?;
-                let name = r.0.to_std_string_escaped();
-                let value = read_dom(cx, |dom| dom.get_attr(id, &name));
-                Ok(match r.1 {
-                    0 => js_text(&value.unwrap_or_default()),
-                    1 => value.is_some().into(),
-                    2 => value
-                        .and_then(|v| v.trim().parse::<i32>().ok())
-                        .unwrap_or(r.2)
-                        .into(),
-                    3 => js_text(&value.map_or(String::new(), |v| absolute_url(cx, v))),
-                    _ => js_text(
-                        &value
-                            .map(|v| v.to_ascii_lowercase())
-                            .filter(|v| !v.is_empty())
-                            .unwrap_or_else(|| r.3.to_std_string_escaped()),
-                    ),
-                })
-            },
+            reflected_get,
             captures.clone(),
         );
         let setter = closure(
             context,
             &format!("set {property}"),
             0,
-            |this, args, r: &Reflected, cx| {
-                let id = node_of(this)?;
-                let name = r.0.to_std_string_escaped();
-                let value = arg(args, 0);
-                if r.1 == 1 {
-                    let on = value.to_boolean();
-                    with_dom(cx, |dom| {
-                        if on {
-                            dom.set_attr(id, &name, "")
-                        } else {
-                            dom.remove_attr(id, &name)
-                        }
-                    });
-                } else {
-                    let value = if r.1 == 2 {
-                        (value.to_number(cx)? as i64).to_string()
-                    } else {
-                        text_of(&value, cx)?
-                    };
-                    with_dom(cx, |dom| dom.set_attr(id, &name, &value));
-                }
-                Ok(JsValue::undefined())
-            },
+            reflected_set,
             captures,
         );
         prototype.define_property_or_throw(
@@ -498,6 +446,61 @@ pub fn reflect(
         )?;
     }
     Ok(())
+}
+
+fn reflected_get(
+    this: &JsValue,
+    _: &[JsValue],
+    r: &Reflected,
+    cx: &mut Context,
+) -> JsResult<JsValue> {
+    let id = node_of(this)?;
+    let name = r.0.to_std_string_escaped();
+    let value = read_dom(cx, |dom| dom.get_attr(id, &name));
+    Ok(match r.1 {
+        Reflect::Text => js_text(&value.unwrap_or_default()),
+        Reflect::Flag => value.is_some().into(),
+        Reflect::Number(default) => value
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(default)
+            .into(),
+        Reflect::Url => js_text(&value.map_or(String::new(), |v| absolute_url(cx, v))),
+        Reflect::Keyword(default) => js_text(
+            &value
+                .map(|v| v.to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| default.to_owned()),
+        ),
+    })
+}
+
+fn reflected_set(
+    this: &JsValue,
+    args: &[JsValue],
+    r: &Reflected,
+    cx: &mut Context,
+) -> JsResult<JsValue> {
+    let id = node_of(this)?;
+    let name = r.0.to_std_string_escaped();
+    let value = arg(args, 0);
+    if let Reflect::Flag = r.1 {
+        let on = value.to_boolean();
+        with_dom(cx, |dom| {
+            if on {
+                dom.set_attr(id, &name, "")
+            } else {
+                dom.remove_attr(id, &name)
+            }
+        });
+    } else {
+        let value = if let Reflect::Number(_) = r.1 {
+            (value.to_number(cx)? as i64).to_string()
+        } else {
+            text_of(&value, cx)?
+        };
+        with_dom(cx, |dom| dom.set_attr(id, &name, &value));
+    }
+    Ok(JsValue::undefined())
 }
 
 // ─── Element ────────────────────────────────────────────────────────────────────────────────
