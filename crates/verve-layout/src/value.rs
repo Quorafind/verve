@@ -7,7 +7,7 @@
 
 pub(crate) use verve_dom::css::split_trimmed as split_outside;
 use verve_dom::css::{Environment, length_calc};
-pub(crate) use verve_dom::css::{call_arguments, function_name, words};
+pub(crate) use verve_dom::css::{call_arguments, function_name, number, words};
 
 /// What a length is measured against: the element's font size, the root's, and the viewport.
 #[derive(Clone, Debug)]
@@ -74,11 +74,6 @@ pub(crate) fn pixels(text: &str, units: &Units) -> Option<f32> {
         Dim::Px(px) => Some(px),
         _ => None,
     }
-}
-
-/// A plain number: `2`, `0.5`, `-1`.
-pub(crate) fn number(text: &str) -> Option<f32> {
-    text.trim().parse::<f32>().ok().filter(|n| n.is_finite())
 }
 
 #[cfg(test)]
