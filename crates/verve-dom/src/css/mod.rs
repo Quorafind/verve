@@ -24,6 +24,28 @@
 //! What comes out is each property's value as text; turning `12px` into a length and `#fff`
 //! into a colour is the drawer's, with [`length`] and [`color`].
 //!
+//! Who reads which kind of value, and what still reads its own:
+//! - numbers, units, lengths, `calc()`, angles and times: `calc` ([`number`], [`length`],
+//!   [`length_calc`], [`angle`]);
+//! - colours: `color` ([`color`], [`color_with`]), which takes hue angles from `calc`;
+//! - transform lists: `transform` ([`transform_list`]), read by verve-layout;
+//! - lists, words, functions, quotes and font-family names (`words`, `split_trimmed`,
+//!   `call_arguments`, `function_name`, `font_families`, [`unquote`]): `syntax`, which
+//!   verve-layout's `value.rs` and `fonts.rs` re-export;
+//! - shorthands opened into longhands, and `font`: `shorthand` and `values`;
+//! - what moves between two ends: `interpolate`, `easing`, `animate`.
+//!
+//! Still read elsewhere, on purpose or not reached: `DOMMatrix(string)` composes a transform
+//! list in `f64` with its own parser (`bind/platform/dom_geometry.rs`); `interpolate` moves a
+//! list as text; the HTML `width`/`height` attribute (`verve-layout/src/props.rs`), an `<input>`'s
+//! `line-height` number (`controls.rs`) and an SVG's size attribute (`canvas/image.rs`) are
+//! read where they are used; and FontFaceSet strips the quotes of a face's family by hand
+//! (`bind/fonts.rs`). Plain numbers are still parsed by their readers, not by [`number`]: the
+//! colour channels (`color.rs`), `easing.rs`, `interpolate.rs` (`number`, `measured`), the
+//! `font` weight (`values.rs`), `animate.rs`, `shorthand.rs` (`flex`, `animation-iteration-count`),
+//! the `resolution` media feature (`media.rs`) and, in verve-layout, `z-index` and `order`
+//! (`props.rs`).
+//!
 //! Lifted from su-editor's Obsidian host (its cascade, `var()` and incremental restyle) with a
 //! selector engine of its own.
 
