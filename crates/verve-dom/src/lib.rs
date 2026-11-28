@@ -43,6 +43,7 @@ mod file_input;
 mod picker;
 mod pointer_input;
 pub use file_input::FileRequest;
+pub(crate) use pointer_input::hit_test;
 pub mod html;
 mod ime;
 mod inner_text;
@@ -106,45 +107,7 @@ pub use state::FrameClock;
 pub use storage::{FileStorage, StorageBackend};
 pub use world::{create_world, insert_stylesheet, remove_stylesheet};
 
-use state::{Shared, SheetOwner, State, shared};
-
-/// The nodes under the point `(x, y)`, innermost first: the deepest painted box that holds the
-/// point, then each element it is in — what `elementFromPoint` answers and what the pointer
-/// events of [`Document::pointer_move`] target.
-pub(crate) fn hit_test(state: &State, x: f32, y: f32) -> Vec<NodeId> {
-    let dom = &state.dom;
-    // The deepest painted box holding the point; of two as deep, the later in document order.
-    let mut best: Option<(usize, NodeId)> = None;
-    for (node, rect) in &state.rects {
-        if !rect.contains(x, y)
-            || !dom.is_connected(*node)
-            || !dom.get(*node).is_some_and(|n| n.is_element())
-        {
-            continue;
-        }
-        if !dom.is_shown(*node) {
-            continue;
-        }
-        let depth = bind::node::ancestry(dom, *node).len();
-        let better = match best {
-            None => true,
-            Some((d, other)) => depth > d || (depth == d && dom.order(*node, other).is_gt()),
-        };
-        if better {
-            best = Some((depth, *node));
-        }
-    }
-    let Some((_, target)) = best else {
-        return Vec::new();
-    };
-    let mut path = vec![target];
-    let mut at = dom.parent_element(target);
-    while let Some(parent) = at {
-        path.push(parent);
-        at = dom.parent_element(parent);
-    }
-    path
-}
+use state::{Shared, SheetOwner, shared};
 
 /// The handle whoever draws the document keeps. Every method that dispatches events takes the
 /// runtime, runs the microtasks the listeners queued, and leaves the document settled.
