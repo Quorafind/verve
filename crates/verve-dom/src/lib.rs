@@ -29,6 +29,7 @@ mod animation;
 mod bind;
 pub mod canvas;
 mod clipboard;
+mod controls;
 mod cookies;
 pub mod css;
 mod disabled;
@@ -36,13 +37,8 @@ pub mod dom;
 mod drag;
 mod editing;
 pub mod field;
-mod field_click;
-mod field_input;
-mod field_undo;
-mod file_input;
-mod picker;
 mod pointer_input;
-pub use file_input::FileRequest;
+pub use controls::file_input::FileRequest;
 pub(crate) use pointer_input::hit_test;
 pub mod html;
 mod ime;
@@ -51,17 +47,14 @@ mod input;
 mod install;
 mod key_input;
 mod layout_provider;
-mod list_box;
 mod load;
 mod media;
 mod options;
 mod permissions;
 mod person;
-mod range_drag;
 mod rect;
 mod request;
 mod schemes;
-mod select_keys;
 pub mod selection;
 mod snapshot;
 mod state;
@@ -84,6 +77,7 @@ use std::rc::Rc;
 use boa_engine::{Context, JsValue};
 
 pub use clipboard::ClipboardData;
+pub use controls::select_keys::TypeAhead;
 pub use cookies::CookieBackend;
 pub use css::{Computed, Environment, Style};
 pub use dom::{Direction, RangeData, RangeError};
@@ -101,7 +95,6 @@ pub use options::Options;
 pub use permissions::PermissionBackend;
 pub use rect::Rect;
 pub use request::Request;
-pub use select_keys::TypeAhead;
 pub use snapshot::{Snapshot, SnapshotData};
 pub use state::FrameClock;
 pub use storage::{FileStorage, StorageBackend};
@@ -133,7 +126,7 @@ pub(crate) struct View {
     /// The element the pointer was last over.
     over: Option<NodeId>,
     /// The letters typed at a drop-down, and the pop-up the shell is to open.
-    select: select_keys::SelectState,
+    select: controls::select_keys::SelectState,
     /// The drag and drop the document is in the middle of.
     drag: drag::DragState,
 }

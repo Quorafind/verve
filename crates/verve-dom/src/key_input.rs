@@ -4,9 +4,10 @@
 use boa_engine::JsValue;
 use verve::native::js_text;
 
+use crate::controls::field_undo;
 use crate::dom::NodeId;
 use crate::person::Act;
-use crate::{Document, Key, bind, field_undo};
+use crate::{Document, Key, bind};
 
 impl Document {
     pub(crate) fn key_init(key: &Key, char_code: u32) -> Vec<(&'static str, JsValue)> {
@@ -238,7 +239,7 @@ impl Document {
     fn press_enter(&self, runtime: &mut verve::Runtime, target: NodeId) {
         // A checkbox's Enter is not a click, and a file input's is (Electron 39.8.10).
         let checkbox = self.state.borrow().dom.get(target).and_then(|n| n.tag()) == Some("input")
-            && !crate::file_input::is_file_input(runtime.context(), target);
+            && !crate::controls::file_input::is_file_input(runtime.context(), target);
         if !checkbox {
             let context = runtime.context();
             let _ = bind::events::click(context, target, &[], true);

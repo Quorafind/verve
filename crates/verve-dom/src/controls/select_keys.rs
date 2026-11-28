@@ -81,7 +81,7 @@ pub(crate) struct SelectState {
     pub(crate) typing: Option<(NodeId, TypeAhead)>,
     open: Option<NodeId>,
     /// The list boxes: where their rows were last pointed at, and a press held on one.
-    pub(crate) lists: crate::list_box::Lists,
+    pub(crate) lists: crate::controls::list_box::Lists,
 }
 
 impl Document {

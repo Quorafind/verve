@@ -495,7 +495,7 @@ impl Document {
         let now = std::time::Instant::now();
         let mut typing = match self.view.borrow_mut().select.typing.take() {
             Some((owner, typing)) if owner == select => typing,
-            _ => crate::select_keys::TypeAhead::default(),
+            _ => crate::controls::select_keys::TypeAhead::default(),
         };
         let (before, to) = {
             let state = self.state.borrow();
