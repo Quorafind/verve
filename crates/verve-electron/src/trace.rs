@@ -88,10 +88,20 @@ pub enum Point {
     ShellView,
     /// The window is about to be handed its first display list (OS thread).
     ListStart,
+    /// The shell's text-system warm-up thread is done (its own thread).
+    TextWarmed,
+    /// The window is attached and placed, before its page is hooked up (OS thread).
+    WindowAttached,
+    /// `ShowWindow` and `SetForegroundWindow` returned (OS thread).
+    NativeShown,
+    /// The renderer's isolate calls the Hub to say a view is ready (renderer thread).
+    PublishWake,
+    /// `Shell::draw` runs with a window open, before asking for its view (OS thread).
+    ShellDraw,
 }
 
 impl Point {
-    const ALL: [Point; 33] = [
+    const ALL: [Point; 38] = [
         Point::ArgsParsed,
         Point::Booted,
         Point::ShellPlatform,
@@ -125,6 +135,11 @@ impl Point {
         Point::FirstPublish,
         Point::ShellView,
         Point::ListStart,
+        Point::TextWarmed,
+        Point::WindowAttached,
+        Point::NativeShown,
+        Point::PublishWake,
+        Point::ShellDraw,
     ];
 
     /// The name the report gives the stage.
@@ -163,6 +178,11 @@ impl Point {
             Point::FirstPublish => "first_publish",
             Point::ShellView => "shell_view",
             Point::ListStart => "list_start",
+            Point::TextWarmed => "text_warmed",
+            Point::WindowAttached => "window_attached",
+            Point::NativeShown => "native_shown",
+            Point::PublishWake => "publish_wake",
+            Point::ShellDraw => "shell_draw",
         }
     }
 }

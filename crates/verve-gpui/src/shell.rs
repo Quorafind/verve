@@ -399,6 +399,7 @@ impl Shell {
     /// Hands each window what its page published since the last turn.
     fn draw(&mut self, cx: &mut AsyncApp) {
         for window in self.windows.values() {
+            verve_electron::trace::mark(verve_electron::trace::Point::ShellDraw);
             // The document the view is of: read before the view is taken, so a view of the old
             // document is never tagged with the new one's number.
             let generation = self.hub.page_generation(window.contents);

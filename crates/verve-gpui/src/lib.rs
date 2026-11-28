@@ -141,6 +141,9 @@ fn run_inner(
     // would end an app whose `'closed'` listener is about to open another window, with code 0.
     let application = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
     verve_electron::trace::mark(verve_electron::trace::Point::ShellPlatform);
+    if native::touches_desktop() {
+        text_measurer::warm(application.text_system());
+    }
     let reopened = Arc::clone(&hub);
     application.on_reopen(move |cx| {
         let has_visible_windows = !cx.windows().is_empty();

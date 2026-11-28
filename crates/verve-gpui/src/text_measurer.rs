@@ -127,6 +127,39 @@ impl Inner {
     }
 }
 
+/// Does on another thread what the first layout of a page pays for in the text system: the
+/// DirectWrite collection, the default families' faces and metrics, the first shaped line (P42).
+/// The system is the app's own and is shared between threads by design (see the module's
+/// notes), so what this resolves is resolved for every page: font ids and faces stay in it.
+/// `VERVE_TEXT_PREWARM=0` turns it off.
+pub(crate) fn warm(system: Arc<TextSystem>) {
+    if std::env::var_os("VERVE_TEXT_PREWARM").is_some_and(|value| value == "0") {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("text-prewarm".into())
+        .spawn(move || {
+            let shaper = WindowTextSystem::new(Arc::clone(&system));
+            for family in ["Segoe UI", "Arial", "Times New Roman", "Consolas"] {
+                let font = gpui::font(family);
+                let id = system.resolve_font(&font);
+                let _ = system.ascent(id, px(16.));
+                let _ = system.x_height(id, px(16.));
+                let run = TextRun {
+                    len: 11,
+                    font,
+                    color: Hsla::default(),
+                    background_color: None,
+                    background_radius: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let _ = shaper.layout_line("Hello World", px(16.), &[run], None);
+            }
+            verve_electron::trace::mark(verve_electron::trace::Point::TextWarmed);
+        });
+}
+
 impl GpuiMeasurer {
     /// A measurer over `system`, which has to be the app's own (`cx.text_system().clone()`): font
     /// ids are those of one instance.

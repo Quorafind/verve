@@ -19,7 +19,7 @@ Initialize-BenchOut $OutDir
 Write-BenchEnvironment $Exe $Label $OutDir | Out-Null
 $profile = Get-BenchProfile $OutDir $Label 'trace' 0
 Remove-BenchProfile $profile $OutDir
-$order = 'init', 'args_parsed', 'booted', 'shell_platform', 'shell_running', 'shell_ready', 'main_spawn', 'main_thread', 'main_runtime', 'main_guest_ready', 'main_run', 'main_script_start', 'app_ready', 'create_window', 'shell_create_window', 'window_opened', 'window_shown', 'renderer_thread', 'renderer_runtime', 'renderer_realm', 'document_fetched', 'preload_done', 'dom_content_loaded', 'first_resolve', 'first_shaped', 'layout_finished', 'did_finish_load', 'first_publish', 'shell_view', 'list_start', 'first_list', 'first_draw', 'ready_to_show', 'first_present'
+$order = 'init', 'args_parsed', 'booted', 'shell_platform', 'shell_running', 'shell_ready', 'main_spawn', 'main_thread', 'main_runtime', 'main_guest_ready', 'main_run', 'main_script_start', 'app_ready', 'create_window', 'shell_create_window', 'window_opened', 'window_attached', 'native_shown', 'window_shown', 'text_warmed', 'renderer_thread', 'renderer_runtime', 'renderer_realm', 'document_fetched', 'preload_done', 'dom_content_loaded', 'first_resolve', 'first_shaped', 'layout_finished', 'did_finish_load', 'first_publish', 'publish_wake', 'shell_draw', 'shell_view', 'list_start', 'first_list', 'first_draw', 'ready_to_show', 'first_present'
 $kept = "$OutDir\raw\trace-$Label.txt"
 Remove-Item -LiteralPath $kept -ErrorAction SilentlyContinue
 $samples = @{}
