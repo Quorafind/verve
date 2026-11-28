@@ -18,6 +18,10 @@ use verve_electron::fuses::Fuses;
 use verve_electron::launcher::{self, Env, Launch, USAGE};
 use verve_electron::log::{attach_parent_console, redirect_stderr};
 
+#[cfg(feature = "alloc-trace")]
+#[global_allocator]
+static ALLOCATOR: verve_electron::alloc_trace::Counting = verve_electron::alloc_trace::Counting;
+
 fn main() -> ExitCode {
     verve_electron::trace::init();
     verve_electron::memtrace::init();

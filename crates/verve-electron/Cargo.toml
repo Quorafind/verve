@@ -77,6 +77,9 @@ serde_json = "1"
 [features]
 # Boa's JIT in every isolate (see `docs/jit.md`); `VERVE_JIT=0` switches it off at run time.
 jit = ["verve/jit"]
+# A counting global allocator for the memory trace (`alloc_<thread>`); see `alloc_trace.rs`. Only the
+# `electron` binary installs it, and only when this is on.
+alloc-trace = []
 
 [lints]
 workspace = true

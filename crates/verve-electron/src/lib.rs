@@ -11,6 +11,8 @@
 //! JavaScript standing in for Electron.
 
 pub mod accelerator;
+#[cfg(feature = "alloc-trace")]
+pub mod alloc_trace;
 pub mod api;
 mod beat;
 mod files;
