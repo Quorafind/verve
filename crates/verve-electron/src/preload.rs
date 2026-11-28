@@ -70,10 +70,16 @@ pub(crate) fn setup(context: &Context) -> Rc<Setup> {
         .expect("a page is set up before its scripts run")
 }
 
-/// Whether the page's scripts see Node: `nodeIntegration`, no isolation to keep it in the
-/// preload's world, and no sandbox (which switches `nodeIntegration` off, as Electron's does).
+/// Whether `nodeIntegration` is in force: it is asked for and the sandbox, which switches it off
+/// as Electron's does, is not.
+pub(crate) fn node_allowed(prefs: &WebPreferences) -> bool {
+    prefs.node_integration && !prefs.sandbox
+}
+
+/// Whether the page's scripts see Node: `nodeIntegration` and no isolation to keep it in the
+/// preload's world.
 pub(crate) fn page_has_node(prefs: &WebPreferences) -> bool {
-    prefs.node_integration && !prefs.context_isolation && !prefs.sandbox
+    node_allowed(prefs) && !prefs.context_isolation
 }
 
 /// Whether the workers of the page have Node: `nodeIntegrationInWorker` of a page that has
@@ -81,7 +87,7 @@ pub(crate) fn page_has_node(prefs: &WebPreferences) -> bool {
 /// 39.8.10: a worker has Node under `contextIsolation: true` too). A preload gives its page's
 /// worlds Node but not its workers.
 pub(crate) fn workers_have_node(prefs: &WebPreferences) -> bool {
-    prefs.node_integration && prefs.node_integration_in_worker && !prefs.sandbox
+    node_allowed(prefs) && prefs.node_integration_in_worker
 }
 
 /// What a page's realm may do beyond the page itself: every network, as Chromium's renderer
