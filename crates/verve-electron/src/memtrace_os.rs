@@ -23,6 +23,22 @@ pub(crate) fn process() -> Vec<(String, u64)> {
     out
 }
 
+/// Elsewhere the trace knows only which phase tags were opened: the working set, the threads, the
+/// heaps and the messages are read through Windows' interfaces.
+#[cfg(not(windows))]
+pub(crate) fn process() -> Vec<(String, u64)> {
+    verve::alloc_tag::NAMES
+        .iter()
+        .enumerate()
+        .map(|(at, name)| {
+            (
+                format!("tagseen_{name}"),
+                u64::from(verve::alloc_tag::seen(at)),
+            )
+        })
+        .collect()
+}
+
 /// What each kind of thread has allocated and not freed, as `alloc_<kind>` (and the most it had
 /// at once as `allocpeak_<kind>`), by the kinds [`threads`] names, and under each tag
 /// (`alloc_<kind>_<tag>`, `allocpeak_<kind>_<tag>`, where it is over 64 KB); `alloc_total` is the
