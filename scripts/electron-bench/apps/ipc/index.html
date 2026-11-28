@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ipc bench</title>
+<script>
+  const { ipcRenderer } = require('electron')
+  const COUNT = 10000
+  const WARMUP = 500
+
+  // An object whose JSON is 1 KB: a few fields and a padded string.
+  function kilobyteObject() {
+    const object = { id: 1, ok: true, tags: ['a', 'b', 'c'], nested: { x: 1.5, y: [1, 2, 3] }, text: '' }
+    object.text = 'x'.repeat(1024 - JSON.stringify(object).length)
+    return object
+  }
+
+  const kilobyte = kilobyteObject()
+  const bytes = new Uint8Array(64 * 1024).fill(7)
+  const payloads = [
+    ['empty', () => []],
+    ['object-1KB', () => [kilobyte]],
+    ['bytes-64KB', () => [bytes]]
+  ]
+
+  function percentile(sorted, share) {
+    return sorted[Math.min(sorted.length - 1, Math.round((sorted.length - 1) * share))]
+  }
+
+  async function measure(name, args) {
+    for (let i = 0; i < WARMUP; i++) await ipcRenderer.invoke('bench:echo', ...args())
+    const times = new Array(COUNT)
+    const began = performance.now()
+    for (let i = 0; i < COUNT; i++) {
+      const start = performance.now()
+      await ipcRenderer.invoke('bench:echo', ...args())
+      times[i] = performance.now() - start
+    }
+    const total = performance.now() - began
+    const sorted = times.slice().sort((a, b) => a - b)
+    return {
+      payload: name,
+      count: COUNT,
+      p50: percentile(sorted, 0.5),
+      p95: percentile(sorted, 0.95),
+      p99: percentile(sorted, 0.99),
+      min: sorted[0],
+      max: sorted[sorted.length - 1],
+      // Total time over count: exact where performance.now() is coarse (Chromium rounds it to 100 us).
+      mean: total / COUNT,
+      times: times.map((t) => Math.round(t * 1e4) / 1e4)
+    }
+  }
+
+  window.addEventListener('DOMContentLoaded', async () => {
+    const results = []
+    for (const [name, args] of payloads) results.push(await measure(name, args))
+    ipcRenderer.send('bench:result', { results })
+  })
+</script>

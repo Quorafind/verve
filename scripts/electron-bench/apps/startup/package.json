@@ -1,0 +1,7 @@
+{
+  "name": "bench-startup",
+  "version": "1.0.0",
+  "description": "electron-quick-start with the first frame reported to the main process",
+  "main": "main.js",
+  "license": "CC0-1.0"
+}
