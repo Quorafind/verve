@@ -10,7 +10,7 @@
 //! `webContents.sendInputEvent` on a hidden window).
 
 use gpui::Keystroke;
-use verve_dom::{Key, Modifiers};
+use verve_dom::{Key, Modifiers, keys};
 
 /// The modifiers a page sees for the ones GPUI says are held. The Windows key (`platform` on
 /// Windows) is `meta`, as it is for Chromium.
@@ -55,31 +55,17 @@ pub fn dead(key: Key) -> Key {
 /// The `key` and `code` of a key GPUI names rather than types.
 fn named(name: &str) -> Option<(String, String)> {
     let both = |key: &str, code: &str| Some((key.to_owned(), code.to_owned()));
+    if let Some(code) = keys::gpui_code(name) {
+        return both(if code == "Space" { " " } else { code }, code);
+    }
     match name {
-        "enter" => both("Enter", "Enter"),
-        "tab" => both("Tab", "Tab"),
-        "backspace" => both("Backspace", "Backspace"),
-        "delete" => both("Delete", "Delete"),
-        "escape" => both("Escape", "Escape"),
-        "space" => both(" ", "Space"),
-        "left" => both("ArrowLeft", "ArrowLeft"),
-        "right" => both("ArrowRight", "ArrowRight"),
-        "up" => both("ArrowUp", "ArrowUp"),
-        "down" => both("ArrowDown", "ArrowDown"),
-        "home" => both("Home", "Home"),
-        "end" => both("End", "End"),
-        "pageup" => both("PageUp", "PageUp"),
-        "pagedown" => both("PageDown", "PageDown"),
-        "insert" => both("Insert", "Insert"),
         "menu" => both("ContextMenu", "ContextMenu"),
         "back" => both("BrowserBack", "BrowserBack"),
         "forward" => both("BrowserForward", "BrowserForward"),
         _ => {
             let number = name.strip_prefix('f')?.parse::<u8>().ok()?;
-            (1..=24).contains(&number).then(|| {
-                let function = format!("F{number}");
-                (function.clone(), function)
-            })
+            let function = keys::function_code(usize::from(number))?;
+            both(function, function)
         }
     }
 }
@@ -91,80 +77,10 @@ fn typed(keystroke: &Keystroke, shift: bool) -> Option<(String, String)> {
     let base = chars.next().filter(|_| chars.next().is_none())?;
     let key = match keystroke.key_char.as_deref() {
         Some(text) if !text.is_empty() => text.to_owned(),
-        _ if shift => shifted(base).to_string(),
+        _ if shift => keys::shifted(base).to_string(),
         _ => base.to_string(),
     };
-    Some((key, code_of(base).to_owned()))
-}
-
-/// The character `c` makes with Shift held on a US keyboard.
-fn shifted(c: char) -> char {
-    match c {
-        'a'..='z' => c.to_ascii_uppercase(),
-        '1' => '!',
-        '2' => '@',
-        '3' => '#',
-        '4' => '$',
-        '5' => '%',
-        '6' => '^',
-        '7' => '&',
-        '8' => '*',
-        '9' => '(',
-        '0' => ')',
-        '-' => '_',
-        '=' => '+',
-        '[' => '{',
-        ']' => '}',
-        '\\' => '|',
-        ';' => ':',
-        '\'' => '"',
-        ',' => '<',
-        '.' => '>',
-        '/' => '?',
-        '`' => '~',
-        _ => c,
-    }
-}
-
-/// The `code` of the US-layout key that makes `c`, shifted or not; empty for a character no key
-/// of that layout makes.
-fn code_of(c: char) -> &'static str {
-    const LETTERS: [&str; 26] = [
-        "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK",
-        "KeyL", "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV",
-        "KeyW", "KeyX", "KeyY", "KeyZ",
-    ];
-    const DIGITS: [&str; 10] = [
-        "Digit0", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8",
-        "Digit9",
-    ];
-    match c {
-        'a'..='z' => LETTERS[c as usize - 'a' as usize],
-        'A'..='Z' => LETTERS[c as usize - 'A' as usize],
-        '0'..='9' => DIGITS[c as usize - '0' as usize],
-        ')' => "Digit0",
-        '!' => "Digit1",
-        '@' => "Digit2",
-        '#' => "Digit3",
-        '$' => "Digit4",
-        '%' => "Digit5",
-        '^' => "Digit6",
-        '&' => "Digit7",
-        '*' => "Digit8",
-        '(' => "Digit9",
-        '-' | '_' => "Minus",
-        '=' | '+' => "Equal",
-        '[' | '{' => "BracketLeft",
-        ']' | '}' => "BracketRight",
-        '\\' | '|' => "Backslash",
-        ';' | ':' => "Semicolon",
-        '\'' | '"' => "Quote",
-        ',' | '<' => "Comma",
-        '.' | '>' => "Period",
-        '/' | '?' => "Slash",
-        '`' | '~' => "Backquote",
-        _ => "",
-    }
+    Some((key, keys::code_of(base).to_owned()))
 }
 
 /// The modifier keys that went down or came up between two states, as `(down, key)` in the
