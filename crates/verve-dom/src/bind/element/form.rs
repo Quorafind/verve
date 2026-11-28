@@ -886,5 +886,3 @@ pub(super) const LABEL_ACCESSORS: &[Accessor] = &[
     ),
     ("form", Some(|this, _, cx| form_of(this, cx)), None),
 ];
-
-// ─── Links ──────────────────────────────────────────────────────────────────────────────────

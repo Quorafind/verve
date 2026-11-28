@@ -352,5 +352,3 @@ pub(super) const CELL_REFLECTED: &[(&str, &str, Reflect)] = &[
     ("scope", "scope", Reflect::Text),
     ("abbr", "abbr", Reflect::Text),
 ];
-
-// ─── Installing ─────────────────────────────────────────────────────────────────────────────
