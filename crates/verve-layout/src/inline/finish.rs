@@ -448,6 +448,7 @@ impl Geometry<'_> {
             ],
             generated: true,
             select_none: true,
+            bullet: None,
         }
     }
 
@@ -583,5 +584,6 @@ fn text_fragment(
         stops,
         generated: text.generated,
         select_none: text.style.select_none,
+        bullet: text.bullet,
     }
 }

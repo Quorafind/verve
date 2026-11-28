@@ -6,6 +6,8 @@
 //! between them goes into an *anonymous* box of its own, as CSS says; in a flex or grid container
 //! each such run is an item. A run that is nothing but collapsible white space makes no box.
 
+use std::sync::Arc;
+
 use verve_dom::NodeId;
 use verve_dom::css::{ContentItem, PseudoElement};
 
@@ -13,6 +15,7 @@ use crate::fonts::Platform;
 use crate::grid::Areas;
 use crate::inline::style::{self, Env, TextDecoration};
 use crate::inline::{Collector, Parts, Plan, has_content};
+use crate::marker::{self, Look};
 use crate::props::{BoxProps, Display};
 use crate::tree::{BoxNode, Builder};
 
@@ -40,10 +43,17 @@ impl Builder<'_> {
         let flex = self.boxes[owner].props.display.is_flex_or_grid();
         let mut steps = Vec::new();
         // A drawing and a canvas have no boxes inside: what they show is a picture.
+        let item = self.boxes[owner].props.display == Display::ListItem;
         if !crate::replaced::has_no_inner_boxes(self.snapshot, node) {
+            if item {
+                self.inside_marker(node, &mut steps);
+            }
             self.generated(node, PseudoElement::Before, &mut steps);
             self.flatten(node, flex, areas, &mut steps);
             self.generated(node, PseudoElement::After, &mut steps);
+            if item {
+                self.empty_item(node, &mut steps);
+            }
         } else if let Some((text, style)) = crate::controls::shown_text(self.snapshot, node)
             && !text.is_empty()
         {
@@ -78,9 +88,16 @@ impl Builder<'_> {
         }
         let areas = (!props.grid_areas.is_empty()).then(|| props.grid_areas.clone());
         let mut steps = Vec::new();
+        let item = props.display == Display::ListItem;
+        if item {
+            self.inside_marker(node, &mut steps);
+        }
         self.generated(node, PseudoElement::Before, &mut steps);
         self.flatten(node, false, areas.as_ref(), &mut steps);
         self.generated(node, PseudoElement::After, &mut steps);
+        if item {
+            self.empty_item(node, &mut steps);
+        }
         if !steps
             .iter()
             .all(|step| matches!(step, Step::Inline(_) | Step::Atomic(..)))
@@ -214,6 +231,55 @@ impl Builder<'_> {
                 self.generated(node, PseudoElement::After, steps);
                 steps.push(Step::Inline(Plan::Close));
             }
+        }
+    }
+
+    /// The marker of the list item `node` when it is `inside`: the first thing in the item's first
+    /// line, text or a bullet. An `outside` marker is no part of the lines, but a line is as high
+    /// as its markers' fonts make it (see `marker.rs`): it puts a zero-width strut in its style.
+    fn inside_marker(&self, node: NodeId, steps: &mut Vec<Step>) {
+        let Some(read) = marker::read(self.snapshot, node) else {
+            return;
+        };
+        if !read.inside {
+            steps.push(Step::Inline(Plan::Strut {
+                owner: node,
+                style: read.style,
+            }));
+            return;
+        }
+        steps.push(Step::Inline(match read.look {
+            Look::Text { text, .. } => Plan::Generated {
+                owner: node,
+                text,
+                style: read.style,
+            },
+            Look::Symbol(symbol) => Plan::Bullet {
+                owner: node,
+                symbol,
+                style: read.style,
+            },
+        }));
+    }
+
+    /// A list item with nothing in it but an `outside` marker still has a line of its own, as it
+    /// does in Chromium: a zero-width space gives it one.
+    fn empty_item(&self, node: NodeId, steps: &mut Vec<Step>) {
+        let inline_only = steps
+            .iter()
+            .all(|step| matches!(step, Step::Inline(_) | Step::Atomic(..)));
+        if !inline_only || self.has_content(steps) {
+            return;
+        }
+        let Some(style) = self.snapshot.styles.style(node) else {
+            return;
+        };
+        if marker::read(self.snapshot, node).is_some_and(|read| !read.inside) {
+            steps.push(Step::Inline(Plan::Generated {
+                owner: node,
+                text: "\u{200B}".to_owned(),
+                style: Arc::new(style.clone()),
+            }));
         }
     }
 

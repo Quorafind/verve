@@ -1,0 +1,103 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>lists</title>
+<style>
+  html, body { margin: 0; background: #fff; color: #222; font: 14px/20px Arial, sans-serif; }
+  .at { position: absolute; width: 170px; }
+  h6 { margin: 0; font: bold 11px/16px Arial, sans-serif; color: #888; }
+  ul, ol { margin: 0 0 4px 0; padding-left: 28px; }
+  li { margin: 0; }
+
+  /* Every supported list-style-type, two items each. */
+  .t-disc { list-style-type: disc; }
+  .t-circle { list-style-type: circle; }
+  .t-square { list-style-type: square; }
+  .t-decimal { list-style-type: decimal; }
+  .t-dlz { list-style-type: decimal-leading-zero; }
+  .t-lalpha { list-style-type: lower-alpha; }
+  .t-ualpha { list-style-type: upper-alpha; }
+  .t-llatin { list-style-type: lower-latin; }
+  .t-ulatin { list-style-type: upper-latin; }
+  .t-lroman { list-style-type: lower-roman; }
+  .t-uroman { list-style-type: upper-roman; }
+  .t-lgreek { list-style-type: lower-greek; }
+  .t-none { list-style-type: none; }
+  .t-string { list-style-type: '- '; }
+
+  /* inside and outside; a long item that wraps. */
+  .inside { list-style-position: inside; }
+  .outside { list-style-position: outside; }
+  .wrap { width: 110px; }
+
+  /* ::marker: color, font-size, content. */
+  .m-color li::marker { color: #d22; }
+  .m-size li::marker { font-size: 24px; }
+  .m-content li::marker { content: '>> '; }
+  .m-content-n li::marker { content: counter(list-item) ') '; color: #06c; font-weight: bold; }
+  .m-none li::marker { content: none; }
+
+  /* Obsidian: a zero-width string marker and a floated bullet drawn by ::after. */
+  .has-list-bullet { list-style-type: '\200B'; }
+  .has-list-bullet > li > .list-bullet { float: left; margin-inline-start: -0.8em; }
+  .has-list-bullet > li > .list-bullet::after { content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #555; vertical-align: middle; }
+
+  .rtl { direction: rtl; }
+</style></head><body>
+
+<!-- column 1: types -->
+<div class="at" style="left:10px;top:6px">
+  <h6>disc</h6><ul class="t-disc" id="disc"><li>One</li><li>Two</li></ul>
+  <h6>circle</h6><ul class="t-circle" id="circle"><li>One</li><li>Two</li></ul>
+  <h6>square</h6><ul class="t-square" id="square"><li>One</li><li>Two</li></ul>
+  <h6>decimal</h6><ol class="t-decimal" id="decimal"><li>One</li><li>Two</li></ol>
+  <h6>decimal-leading-zero</h6><ol class="t-dlz" id="dlz"><li>One</li><li>Two</li></ol>
+  <h6>lower-alpha</h6><ol class="t-lalpha" id="lalpha"><li>One</li><li>Two</li></ol>
+  <h6>upper-alpha</h6><ol class="t-ualpha" id="ualpha"><li>One</li><li>Two</li></ol>
+</div>
+
+<!-- column 2: types -->
+<div class="at" style="left:190px;top:6px">
+  <h6>lower-latin</h6><ol class="t-llatin" id="llatin"><li>One</li><li>Two</li></ol>
+  <h6>upper-latin</h6><ol class="t-ulatin" id="ulatin"><li>One</li><li>Two</li></ol>
+  <h6>lower-roman</h6><ol class="t-lroman" id="lroman"><li>One</li><li>Two</li></ol>
+  <h6>upper-roman</h6><ol class="t-uroman" id="uroman"><li>One</li><li>Two</li></ol>
+  <h6>lower-greek</h6><ol class="t-lgreek" id="lgreek"><li>One</li><li>Two</li></ol>
+  <h6>none</h6><ul class="t-none" id="none"><li>One</li><li>Two</li></ul>
+  <h6>'- ' (string)</h6><ul class="t-string" id="string"><li>One</li><li>Two</li></ul>
+</div>
+
+<!-- column 3: inside, outside, nesting -->
+<div class="at" style="left:370px;top:6px">
+  <h6>outside, wrapped</h6><ul class="outside wrap" id="outside-wrap"><li>One item long enough to wrap onto lines</li></ul>
+  <h6>inside, wrapped</h6><ul class="inside wrap" id="inside-wrap"><li>One item long enough to wrap onto lines</li></ul>
+  <h6>inside, decimal</h6><ol class="inside" id="inside-decimal"><li>One</li><li>Two</li></ol>
+  <h6>nested ul, default styles</h6>
+  <ul id="nest-ul"><li>A<ul><li>B<ul><li>C<ul><li>D</li></ul></li></ul></li></ul></li></ul>
+  <h6>nested ol</h6>
+  <ol id="nest-ol"><li>A<ol><li>B<ol><li>C</li></ol></li><li>D</li></ol></li><li>E</li></ol>
+</div>
+
+<!-- row 2 -->
+<div class="at" style="left:10px;top:450px">
+  <h6>start="5"</h6><ol start="5" id="start"><li>One</li><li>Two</li></ol>
+  <h6>reversed</h6><ol reversed id="reversed"><li>One</li><li>Two</li><li>Three</li></ol>
+  <h6>reversed start="10"</h6><ol reversed start="10" id="reversed-start"><li>One</li><li>Two</li></ol>
+  <h6>li value</h6><ol id="value"><li>One</li><li value="7">Seven</li><li>Eight</li><li value="-1">Minus</li><li>Zero</li></ol>
+</div>
+
+<div class="at" style="left:190px;top:450px">
+  <h6>::marker color</h6><ul class="m-color" id="m-color"><li>One</li><li>Two</li></ul>
+  <h6>::marker font-size 24px</h6><ol class="m-size" id="m-size"><li>One</li><li>Two</li></ol>
+  <h6>::marker content</h6><ul class="m-content" id="m-content"><li>One</li><li>Two</li></ul>
+  <h6>content: counter() + color + bold</h6><ol class="m-content-n" id="m-content-n"><li>One</li><li>Two</li></ol>
+  <h6>content: none</h6><ul class="m-none" id="m-none"><li>One</li><li>Two</li></ul>
+</div>
+
+<div class="at" style="left:370px;top:450px">
+  <h6>'\200B' + .list-bullet</h6>
+  <ul class="has-list-bullet" id="bullet"><li><div class="list-bullet"></div>One</li><li><div class="list-bullet"></div>Two with text that wraps onto a second line</li></ul>
+  <h6>RTL ul</h6><ul class="rtl" id="rtl-ul"><li>One</li><li>Two</li></ul>
+  <h6>RTL ol</h6><ol class="rtl" id="rtl-ol"><li>One</li><li>Two</li></ol>
+  <h6>RTL inside</h6><ul class="rtl inside" id="rtl-inside"><li>One</li></ul>
+</div>
+
+</body></html>

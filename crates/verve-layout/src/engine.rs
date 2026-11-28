@@ -22,7 +22,7 @@ use crate::props::Position;
 use crate::shaping::CachedMeasurer;
 use crate::svg::{self, Drawing};
 use crate::trace;
-use crate::tree::{BoxTree, build};
+use crate::tree::{BoxTree, Builder, build};
 
 /// The number of the next list: lists are numbered across the process, so that a page that
 /// replaces another one (a navigation makes a new engine) never repeats the number of a list a
@@ -272,6 +272,14 @@ impl LayoutEngine {
                         state.tree.boxes[index].props = props;
                         state.tree.boxes[index].shed_style();
                     }
+                    // An outside marker is read again with its item: its colour is its own style's.
+                    reread_markers(
+                        &mut state.tree,
+                        snapshot,
+                        &self.measurer,
+                        &self.fonts,
+                        &looks,
+                    );
                     state.adopt(snapshot, key);
                     let moved = state.moved_by(snapshot);
                     return self.repaint(&looks, calm, moved);
@@ -1385,6 +1393,33 @@ fn nearest_scroll(current: f32, most: f32, least: f32) -> f32 {
         least
     } else {
         current
+    }
+}
+
+/// Reads the outside markers of the items `looks` again: a repaint of an item may change the
+/// colour of its marker.
+fn reread_markers(
+    tree: &mut BoxTree,
+    snapshot: &Snapshot,
+    measurer: &Arc<dyn TextMeasurer>,
+    fonts: &FontRegistry,
+    looks: &[usize],
+) {
+    if tree.markers.is_empty() {
+        return;
+    }
+    let builder = Builder::scratch(snapshot, measurer, fonts);
+    for &index in looks {
+        if tree.markers.contains_key(&index) {
+            match builder.outside_marker(tree.boxes[index].node) {
+                Some(marker) => {
+                    tree.markers.insert(index, marker);
+                }
+                None => {
+                    tree.markers.remove(&index);
+                }
+            }
+        }
     }
 }
 
