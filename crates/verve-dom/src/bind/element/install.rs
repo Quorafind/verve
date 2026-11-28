@@ -69,6 +69,21 @@ fn full_class(
 }
 
 pub fn install(context: &mut Context) -> JsResult<()> {
+    install_element_classes(context)?;
+    install_form_classes(context)?;
+    install_link_classes(context)?;
+    install_media_classes(context)?;
+    install_table_classes(context)?;
+    install_document_classes(context)?;
+    install_reflected_attributes(context)?;
+    install_extra_accessors(context)?;
+    crate::bind::slot::install(context)?;
+    install_svg_classes(context)?;
+    install_handouts(context)?;
+    Ok(())
+}
+
+fn install_element_classes(context: &mut Context) -> JsResult<()> {
     let element = full_class(
         context,
         "Element",
@@ -103,6 +118,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     for name in PLAIN_HTML_CLASSES {
         bare_interface(context, name, "HTMLElement")?;
     }
+    Ok(())
+}
+
+fn install_form_classes(context: &mut Context) -> JsResult<()> {
     full_class(
         context,
         "HTMLInputElement",
@@ -177,6 +196,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         LABEL_ACCESSORS,
         &[("htmlFor", "for", Reflect::Text)],
     )?;
+    Ok(())
+}
+
+fn install_link_classes(context: &mut Context) -> JsResult<()> {
     full_class(
         context,
         "HTMLAnchorElement",
@@ -206,6 +229,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         crate::canvas::IMAGE_ACCESSORS,
         crate::canvas::IMAGE_REFLECTED,
     )?;
+    Ok(())
+}
+
+fn install_media_classes(context: &mut Context) -> JsResult<()> {
     full_class(
         context,
         "HTMLMediaElement",
@@ -252,6 +279,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         PROGRESS_ACCESSORS,
         &[],
     )?;
+    Ok(())
+}
+
+fn install_table_classes(context: &mut Context) -> JsResult<()> {
     full_class(
         context,
         "HTMLTableElement",
@@ -284,6 +315,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         CELL_ACCESSORS,
         CELL_REFLECTED,
     )?;
+    Ok(())
+}
+
+fn install_document_classes(context: &mut Context) -> JsResult<()> {
     full_class(
         context,
         "HTMLTemplateElement",
@@ -311,6 +346,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         crate::canvas::CANVAS_ACCESSORS,
         &[],
     )?;
+    Ok(())
+}
+
+fn install_reflected_attributes(context: &mut Context) -> JsResult<()> {
     // The rest's own reflected attributes.
     for (name, reflected) in [
         (
@@ -452,6 +491,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         let prototype = crate::state::class_prototype(context, name);
         reflect(context, &prototype, reflected)?;
     }
+    Ok(())
+}
+
+fn install_extra_accessors(context: &mut Context) -> JsResult<()> {
     for (name, accessors) in [
         (
             "HTMLTitleElement",
@@ -530,7 +573,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         let prototype = crate::state::class_prototype(context, name);
         extend_prototype(context, &prototype, &[], accessors)?;
     }
-    crate::bind::slot::install(context)?;
+    Ok(())
+}
+
+fn install_svg_classes(context: &mut Context) -> JsResult<()> {
     // SVG's classes, under one that shapes share.
     let svg = full_class(
         context,
@@ -555,6 +601,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     let svg_svg = crate::state::class_prototype(context, "SVGSVGElement");
     extend_prototype(context, &svg_svg, crate::bind::svg::SVG_SVG_METHODS, &[])?;
     bare_interface(context, "MathMLElement", "Element")?;
+    Ok(())
+}
+
+fn install_handouts(context: &mut Context) -> JsResult<()> {
     // What an element hands out.
     webidl_class(
         context,
