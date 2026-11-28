@@ -127,4 +127,27 @@
 
 ## 状态
 
-（实现者完成后填写）
+分三段合并，报告与全部数字在 [`perf.md`](../perf.md)（机器：Ryzen 9 7950X、Windows 10 19044、NVIDIA；对照 Electron 39.8.10，同机同应用；
+README 第 1 节写的 39.2.0 改用协调者手上的 39.8.10）：
+
+- 第一段（51fba3275）：`VERVE_TRACE_STARTUP` 追踪点、`scripts/electron-bench/`（启动、整棵进程树的内存、空闲 CPU、`invoke`、list2000 滚动、
+  代码缓存、追踪中位数）与 `perf.md` 第一版。追踪点关闭时每处一次 relaxed 原子读和一个分支。
+- 第二段 a（2f3759bcc）：冷启动到首帧 395 → 289 ms 中位（最好 271），Electron 486–531 ms。GPU 驱动在线程上预热（`VERVE_GPU_PREWARM=0` 关），
+  主 isolate 与 GPUI 同时建、应用脚本仍等外壳就绪才跑。代码缓存接好（`<userData>/Code Cache/verve/<代>/main|renderer/`，代 = app.asar
+  头 SHA-256 的前 16 位）：第二次启动主进程 CJS 与页面 ESM 均命中（11 次中 11 次）。
+- 第二段 b（f1d44a1bb）：`VERVE_TRACE_MEMORY` 与 `alloc-trace` 特性；list2000 的 ws_peak 256 → 147 MB、渲染器 89 → 65 MB 常驻；滚动帧间隔
+  p95 21.5 → 19.7 ms、不丢帧。
+
+验收逐项：
+- `invoke` p50 ≤ 0.2 ms：**达标**（空参数 0.070 ms）。
+- 2000 行列表滚动 60 fps：**达标**（60 fps，帧间隔 p95 19.7 ms，Electron 16.8 ms）。
+- 冷启动到首帧 ≤ 250 ms：**差 39 ms**（289 ms）。关键路径上约 130 ms 是 GPUI 分叉的 `attach_gpu`（在 OS 线程上建 Direct3D 设备），
+  只能改分叉；提案见 `perf.md`。
+- 单窗口空闲内存 ≤ 60 MB：**差 13 MB**（73 MB）。其中约 36 MB 是系统与驱动的 DLL 映像、约 11 MB 是驱动/DirectWrite/COM 的堆、
+  约 10 MB 是 exe 被触到的页，Verve 自己的 Rust 分配约 8 MB：在这台机器上从 Verve 一侧够不着，`perf.md` 写明了这个下限。
+- 空闲 CPU（README 未设目标，Electron 为 0）：47–63 ms / 10 s，来自 GPUI 分叉的 vsync 线程每个 vsync 无条件 `RedrawWindow`，也只能改分叉。
+- 代码缓存两次启动均命中：**达标**；两 isolate 同时 flush 的测试在 `crates/verve-electron/tests/code_cache_isolates.rs`。
+
+留给用户（GPUI 分叉，`perf.md`「Proposals for the GPUI fork」）：`attach_gpu` 移出启动关键路径；`D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`
+（空闲应用 119 个线程里 103 个是驱动的）；vsync 只在需要一帧时失效窗口。留给 R4：内存追踪的计数编进了每个构建（第二段 b +83 KB），
+考虑放到特性后面。没做：渲染器预热池（实测 realm 约 8 ms，不在关键路径上）。
