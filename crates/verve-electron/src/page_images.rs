@@ -156,6 +156,13 @@ impl PageImages {
         }
         self.sync_surfaces(canvases);
         self.receive();
+        let keys = self.offer(held);
+        self.forget_unheld(&keys);
+    }
+
+    /// Hands the decoder the pictures of `held` that a list names and it has not seen, and the
+    /// shell the drawings; the keys of everything the document holds.
+    fn offer(&mut self, held: &HashMap<String, ImageBytes>) -> HashSet<ImageKey> {
         let mut live = HashSet::with_capacity(held.len());
         let mut keys = HashSet::with_capacity(held.len());
         for (url, image) in held {
@@ -189,6 +196,11 @@ impl PageImages {
             }
         }
         self.known.retain(|version, _| live.contains(version));
+        keys
+    }
+
+    /// Drops what the document no longer holds, as far as `keys` say.
+    fn forget_unheld(&mut self, keys: &HashSet<ImageKey>) {
         // What the document no longer holds goes; what it holds but nothing names stays, within
         // a budget, for the next time a list names it.
         self.sent.retain(|key, _| keys.contains(key));
