@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use taffy::CompactLength;
+use verve_dom::css::PseudoElement;
 use verve_dom::{Changes, Namespace, Node, NodeId, NodeKind, Snapshot};
 
 use crate::atoms::has_percentages;
@@ -69,6 +70,10 @@ pub(crate) fn classify(
     if !same_inputs(old, new, changes, tree) {
         return Step::Full;
     }
+    // Generated boxes that changed: only the looks of outside markers may.
+    let Some(marker_looks) = marker_looks(old, new, tree) else {
+        return Step::Full;
+    };
     let shown = |node: NodeId| old.is_rendered(node) || new.is_rendered(node);
     // The blocks that hold inline content that changed: text that came, went or was written
     // again, an inline element whose children or look changed.
@@ -129,6 +134,7 @@ pub(crate) fn classify(
             },
         }
     }
+    looks.extend(marker_looks);
     if !holders.is_empty() {
         // Taffy's cache does not know the float context a node is laid out in, so a node that
         // is not dirty keeps the floats it had (or has none): with a float anywhere, a reread
@@ -526,7 +532,6 @@ fn same_inputs(old: &Snapshot, new: &Snapshot, changes: &Changes, tree: &BoxTree
     !changes.restyled_all
         && changes.removed.is_empty()
         && same_focus(old, new, tree)
-        && Arc::ptr_eq(&old.pseudo, &new.pseudo)
         && old.base_url == new.base_url
         && old.images.len() == new.images.len()
         && old.images.iter().all(|(url, before)| {
@@ -537,6 +542,50 @@ fn same_inputs(old: &Snapshot, new: &Snapshot, changes: &Changes, tree: &BoxTree
             })
         })
         && old.image_sources == new.image_sources
+}
+
+/// The boxes of the items whose outside `::marker` looks different and is the same otherwise:
+/// the colour and the like, which a repaint of the item brings. `None` when a generated box
+/// changed in any other way (or came or went), which is a layout.
+fn marker_looks(old: &Snapshot, new: &Snapshot, tree: &BoxTree) -> Option<Vec<usize>> {
+    if Arc::ptr_eq(&old.pseudo, &new.pseudo) {
+        return Some(Vec::new());
+    }
+    if old.pseudo.len() != new.pseudo.len() {
+        return None;
+    }
+    let mut looks = Vec::new();
+    for (key, before) in old.pseudo.iter() {
+        let after = new.pseudo.get(key)?;
+        if before == after {
+            continue;
+        }
+        let (node, part) = *key;
+        if part != PseudoElement::Marker
+            || before.content != after.content
+            || !paints_only(&before.style, &after.style)
+        {
+            return None;
+        }
+        let index = *tree.by_node.get(&node)?;
+        if !tree.markers.contains_key(&index) {
+            return None;
+        }
+        looks.push(index);
+    }
+    Some(looks)
+}
+
+/// Whether two styles of an outside `::marker` differ in what is painted only: the colour (the
+/// marker is no part of the lines, so its colour is read when it is painted) and what a box's
+/// repaint covers.
+fn paints_only(before: &verve_dom::css::Style, after: &verve_dom::css::Style) -> bool {
+    before
+        .iter()
+        .filter(|(name, value)| after.get(*name) != Some(*value))
+        .map(|(name, _)| name)
+        .chain(after.keys().filter(|name| !before.contains_key(*name)))
+        .all(|name| name.as_str() == "color" || Impact::of(name) <= Impact::Paint)
 }
 
 /// Whether what is drawn on the canvases that are on show is what it was: a canvas draws a

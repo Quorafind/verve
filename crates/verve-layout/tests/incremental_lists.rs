@@ -101,6 +101,10 @@ struct Kept {
 
 impl Kept {
     fn new() -> Self {
+        Self::of(LISTS)
+    }
+
+    fn of(page: &str) -> Self {
         let mut runtime = Runtime::new();
         let document = verve_dom::install(
             &mut runtime,
@@ -110,7 +114,7 @@ impl Kept {
             },
         )
         .expect("the document installs");
-        let html = serde_json::to_string(LISTS).unwrap();
+        let html = serde_json::to_string(page).unwrap();
         runtime
             .eval(&format!("document.body.innerHTML = {html};"))
             .expect("the page is set");
@@ -215,6 +219,46 @@ fn an_item_put_in_taken_out_or_moved_renumbers_as_a_layout_from_nothing_does() {
             "document.getElementById('rev').removeAttribute('reversed');",
         ] {
             let _ = page.edit(script);
+        }
+    });
+}
+
+#[test]
+fn an_item_with_no_marker_that_changes_what_it_inherits_is_no_full_layout() {
+    on_page(|| {
+        // `list-style: none` (Tailwind's preflight) has nothing to show: a colour on the item is
+        // the item's own reread, not a layout of the page.
+        let mut page = Kept::of(
+            "<style>ul { list-style: none } li.hot { color: red }</style>
+             <ul><li>a</li><li>b</li><li>c</li></ul><p>after</p>",
+        );
+        let stats = page.edit("document.querySelector('li').className = 'hot';");
+        assert!(
+            stats.relayout_nodes < page.from_scratch,
+            "{stats:?} of {}",
+            page.from_scratch
+        );
+    });
+}
+
+#[test]
+fn a_marker_that_only_changes_its_colour_is_a_repaint() {
+    on_page(|| {
+        let mut page = Kept::of(
+            "<style>.hot::marker { color: red }</style>
+             <ul><li>a</li><li>b</li></ul><ol><li>c</li><li>d</li></ol>",
+        );
+        for script in [
+            "document.querySelector('ul > li').className = 'hot';",
+            "document.querySelector('ol > li').className = 'hot';",
+            "document.querySelector('ul > li').className = '';",
+        ] {
+            let stats = page.edit(script);
+            assert_eq!(stats.relayout_nodes, 0, "{stats:?} {script}");
+            assert!(
+                stats.changed,
+                "the marker is drawn again: {stats:?} {script}"
+            );
         }
     });
 }

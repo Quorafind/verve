@@ -78,8 +78,9 @@ fn the_bullets_are_dots_drawn_from_the_font_and_not_glyphs() {
              <ul id=c style=\"list-style-type: circle\"><li id=b>y</li></ul>
              <ul style=\"list-style-type: square\"><li id=s>z</li></ul>",
         );
-        // 10 to the left of the content (the ascent and 2), 3 across, 3 above the baseline.
-        assert_eq!(dots_of(&page, "a"), vec![(30., 5., 3., 1.5)]);
+        // The ascent is 8, two thirds of it 5: the dot is 3 across, 12 (5 and 7) to the left of the
+        // content, and 4 below the top of the text (3 * (8 - 5) / 2).
+        assert_eq!(dots_of(&page, "a"), vec![(28., 4., 3., 1.5)]);
         // A circle is a one pixel line round the same square, half a pixel out.
         let circle = page.items_of("b");
         let PaintItem::Box {
@@ -91,7 +92,7 @@ fn the_bullets_are_dots_drawn_from_the_font_and_not_glyphs() {
         else {
             panic!("a box: {circle:?}");
         };
-        assert_eq!((bounds.x, bounds.y, bounds.width), (29.5, 14.5, 4.));
+        assert_eq!((bounds.x, bounds.y, bounds.width), (27.5, 13.5, 4.));
         assert!(background.is_empty());
         assert_eq!(border.widths, [1.; 4]);
         assert_eq!(dots_of(&page, "s")[0].3, 0., "a square has no rounding");
@@ -165,12 +166,32 @@ fn an_inside_marker_is_the_first_thing_in_the_line() {
         };
         assert!(first.generated);
         assert_eq!((first.x, first.width), (0., 15.));
-        // A bullet takes the ascent and 6: 14, and draws its dot at the start of the line.
+        // A bullet takes its dot, 1 and the font size: 14, and draws its dot at the start of the line.
         let node = page.snapshot.dom.children(page.node("b"))[0];
         assert_eq!(page.engine.range_rects((node, 0), (node, 1))[0].x, 14.);
-        assert_eq!(dots_of(&page, "b"), vec![(0., 15., 3., 1.5)]);
+        assert_eq!(dots_of(&page, "b"), vec![(0., 14., 3., 1.5)]);
         // The item is as high as its line, with or without the marker.
         assert_eq!(page.rect("a")[3], 10.);
+    });
+}
+
+/// Chromium's numbers for a 20px list, where the ascent is 16 here and 18 in Arial: the old
+/// formulas (the ascent and 2 outside, the ascent and 6 inside, half the ascent and 1 down) give
+/// 18, 22 and 8 for it. Electron 39.8.10 measured the same rule at Arial's 10 to 32px and Segoe UI.
+#[test]
+fn a_bullet_at_other_sizes_is_where_chromium_puts_it() {
+    on_page(|| {
+        let page = lists(
+            "<ul style=\"font-size: 20px\"><li id=a>x</li></ul>
+             <ul style=\"font-size: 20px; list-style-position: inside; padding: 0\"><li id=b>y</li></ul>",
+        );
+        // The ascent is 16, two thirds of it 10: the dot is 5 across, 17 to the left of the content
+        // (10 and 7), and 9 below the top of the text (3 * (16 - 10) / 2).
+        assert_eq!(dots_of(&page, "a"), vec![(23., 9., 5., 2.5)]);
+        // Inside it advances by its 5, 1 and the 20px of the font: 26, not the old 22.
+        let node = page.snapshot.dom.children(page.node("b"))[0];
+        assert_eq!(page.engine.range_rects((node, 0), (node, 1))[0].x, 26.);
+        assert_eq!(dots_of(&page, "b"), vec![(0., 29., 5., 2.5)]);
     });
 }
 
@@ -184,8 +205,8 @@ fn the_marker_of_a_right_to_left_item_is_at_the_right() {
         );
         // The content ends at 760. The number is read right to left, so it is ` .1`, set after it.
         assert_eq!(glyphs_of(&page, "a")[0], (" .1".to_owned(), 760., 8.));
-        // The dot is 10 to the right of the content, mirrored.
-        assert_eq!(dots_of(&page, "b"), vec![(767., 15., 3., 1.5)]);
+        // The dot is 12 to the right of the content, mirrored.
+        assert_eq!(dots_of(&page, "b"), vec![(769., 14., 3., 1.5)]);
     });
 }
 
@@ -196,7 +217,7 @@ fn a_marker_stands_on_the_first_line_of_the_first_block_in_the_item() {
             "<ul><li id=a style=\"padding-top: 6px\"><div id=p>block</div><div>two</div></li></ul>",
         );
         // The line is at 6 and its baseline 8 below it.
-        assert_eq!(dots_of(&page, "a"), vec![(30., 11., 3., 1.5)]);
+        assert_eq!(dots_of(&page, "a"), vec![(28., 10., 3., 1.5)]);
         // Text before the block is the first line.
         let page = lists("<ol><li id=a>text<div>block</div></li></ol>");
         assert_eq!(glyphs_of(&page, "a")[0].2, 8.);
@@ -208,7 +229,7 @@ fn an_empty_item_has_a_line_for_its_marker() {
     on_page(|| {
         let page = lists("<ul><li id=a></li><li id=b></li></ul>");
         page.expect_rects(&[("a", [40., 0., 760., 10.]), ("b", [40., 10., 760., 10.])]);
-        assert_eq!(dots_of(&page, "b"), vec![(30., 15., 3., 1.5)]);
+        assert_eq!(dots_of(&page, "b"), vec![(28., 14., 3., 1.5)]);
     });
 }
 
@@ -309,5 +330,24 @@ fn half_of_the_leading_is_rounded_down_so_a_big_marker_does_not_add_half_a_pixel
         page.expect_rects(&[("a", [40., 0., 760., 15.]), ("b", [40., 15., 760., 14.])]);
         // `1. ` is 3 characters of 7.5, ending at 40, on the baseline of the line.
         assert_eq!(glyphs_of(&page, "a")[0], ("1. ".to_owned(), 17.5, 11.));
+    });
+}
+
+#[test]
+fn a_closed_details_shows_only_its_summary_so_the_open_one_below_it_has_a_triangle_too() {
+    on_page(|| {
+        let page = lists(
+            "<details><summary id=c>Closed</summary>hidden</details>
+             <details open><summary id=o>Open</summary>shown</details>",
+        );
+        // The page's 10px is for lists only, so each summary is a line of the default 16px, and the
+        // closed one has nothing else: the open one's line is the second. Each has a triangle (a
+        // row of boxes) in front of its text.
+        let rows = |id: &str| {
+            page.items_of(id).iter().filter(|item| matches!(item, PaintItem::Box { background, .. } if !background.is_empty())).count()
+        };
+        assert_eq!(rows("c"), 8, "the closed triangle's rows");
+        assert_eq!(rows("o"), 7, "the open triangle's rows");
+        page.expect_rects(&[("c", [0., 0., 800., 16.]), ("o", [0., 16., 800., 16.])]);
     });
 }

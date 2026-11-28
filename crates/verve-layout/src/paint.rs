@@ -411,6 +411,25 @@ impl Painter<'_> {
     /// the first line there is in it. It is no part of the layout, so no box moves for it, and a
     /// box that changes its looks paints it again with the rest.
     fn marker(&mut self, index: usize, rect: Rect) {
+        if !self.tree.markers.contains_key(&index) {
+            return;
+        }
+        // The marker is a child of its item: an item that clips (`overflow: hidden`) clips it to
+        // its padding box, which is where it is not, unless the padding is wide enough
+        // (Electron 39.8.10 draws no marker for `li { overflow: hidden }`).
+        let clipped = self.tree.boxes[index].props.clips() && Some(index) != self.tree.html;
+        if clipped {
+            let inside = self.content_around(index);
+            self.open_around(&inside);
+        }
+        self.place_marker(index, rect);
+        if clipped {
+            let outside = around(self.tree, self.laid, self.placed, index);
+            self.open_around(&outside);
+        }
+    }
+
+    fn place_marker(&mut self, index: usize, rect: Rect) {
         let Some(marker) = self.tree.markers.get(&index) else {
             return;
         };
@@ -424,7 +443,7 @@ impl Painter<'_> {
         if let Some(bullet) = marker.bullet {
             let x = bullet.outside_at(from, to);
             self.items
-                .push(bullet.item(marker.node, marker.color, x, baseline));
+                .extend(bullet.items(marker.node, marker.color, x, baseline));
         } else if !marker.run.glyphs.is_empty() {
             let x = if marker.rtl {
                 to

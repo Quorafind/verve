@@ -27,6 +27,10 @@ pub enum Symbol {
     Disc,
     Circle,
     Square,
+    /// A summary that is closed: a triangle pointing at its text.
+    DisclosureClosed,
+    /// A summary that is open: a triangle pointing down.
+    DisclosureOpen,
 }
 
 /// What a marker shows.
@@ -59,11 +63,8 @@ pub(crate) fn read(snapshot: &Snapshot, node: NodeId) -> Option<Read> {
     let content = style
         .get("content")
         .map(|content| content.trim().to_ascii_lowercase());
-    if content.as_deref() == Some("none")
-        || style
-            .get("display")
-            .is_some_and(|display| display.trim() == "none")
-    {
+    // `display` does not apply to a `::marker`: `display: none` on it does not hide it.
+    if content.as_deref() == Some("none") {
         return None;
     }
     let explicit = !matches!(content.as_deref(), None | Some("" | "normal"));
@@ -93,6 +94,8 @@ pub(crate) fn read(snapshot: &Snapshot, node: NodeId) -> Option<Read> {
             "disc" | "" => Symbol::Disc,
             "circle" => Symbol::Circle,
             "square" => Symbol::Square,
+            "disclosure-closed" => Symbol::DisclosureClosed,
+            "disclosure-open" => Symbol::DisclosureOpen,
             _ => return None,
         };
         Look::Symbol(symbol)
@@ -123,14 +126,26 @@ impl Bullet {
         self.ascent.round() as i32
     }
 
-    /// The width and height of the dot.
-    pub(crate) fn side(&self) -> f32 {
-        ((self.ascent_px() * 2 / 3 + 1) / 2) as f32
+    /// Two thirds of the ascent, in whole pixels: what every length of a bullet is made from.
+    fn third(&self) -> i32 {
+        Self::third_of(self.ascent)
     }
 
-    /// How far an `inside` bullet advances the line.
-    pub(crate) fn advance(ascent: f32) -> f32 {
-        ascent.round() + 6.
+    fn third_of(ascent: f32) -> i32 {
+        ascent.round() as i32 * 2 / 3
+    }
+
+    /// The width and height of the dot.
+    pub(crate) fn side(&self) -> f32 {
+        ((self.third() + 1) / 2) as f32
+    }
+
+    /// How far an `inside` bullet advances the line: Chromium's box for the dot (the dot and two
+    /// pixels) less its 1px of negative margin, and the 1em margin after it. It depends on the
+    /// font's size, not its ascent (Electron 39.8.10: 14, 17, 18, 19, 22, 24, 27, 32, 43 at
+    /// Arial's 10, 12, 13, 14, 16, 18, 20, 24, 32px).
+    pub(crate) fn advance(ascent: f32, size: f32) -> f32 {
+        ((Self::third_of(ascent) + 1) / 2) as f32 + 1. + size
     }
 
     /// The left edge of the dot of an `inside` bullet that takes `left..left + width` of a line.
@@ -144,7 +159,8 @@ impl Bullet {
 
     /// The left edge of the dot of an `outside` bullet whose item's content is `from..to` across.
     pub(crate) fn outside_at(&self, from: f32, to: f32) -> f32 {
-        let gap = (self.ascent_px() + 2) as f32;
+        // Chromium: a margin of -(A * 2 / 3) - 7 - 1, and the dot 1px into its box.
+        let gap = (self.third() + 7) as f32;
         if self.rtl {
             to + gap - self.side()
         } else {
@@ -152,11 +168,75 @@ impl Bullet {
         }
     }
 
-    /// The paint item for the dot with its left edge at `x`, on the line whose baseline is `baseline`.
-    pub(crate) fn item(&self, node: NodeId, color: Rgba, x: f32, baseline: f32) -> PaintItem {
+    /// The paint items for the dot with its left edge at `x`, on the line whose baseline is `baseline`.
+    pub(crate) fn items(&self, node: NodeId, color: Rgba, x: f32, baseline: f32) -> Vec<PaintItem> {
         let ascent = self.ascent_px();
+        let top = baseline - ascent as f32 + (3 * (ascent - self.third()) / 2) as f32;
+        if matches!(
+            self.symbol,
+            Symbol::DisclosureClosed | Symbol::DisclosureOpen
+        ) {
+            return self.triangle(node, color, x, top);
+        }
+        vec![self.item(node, color, x, top)]
+    }
+
+    /// A disclosure triangle, a row of pixels at a time, as Electron 39.8.10 paints one at 13px
+    /// Arial (a dot of 4): the closed one is 8 rows of 2, 4, 6, 7, 6, 5, 3 and 1 pixels from the
+    /// left edge of the dot, the open one 7 rows of 8, 7, 6, 5, 4, 3 and 1 pixels, each moving one
+    /// pixel right every second row, the first row 2 above the dot's top. At other sizes the same
+    /// shape is scaled with the dot (not observed there).
+    fn triangle(&self, node: NodeId, color: Rgba, x: f32, dot_top: f32) -> Vec<PaintItem> {
+        const CLOSED: [(f32, f32); 8] = [
+            (0., 2.),
+            (0., 4.),
+            (0., 6.),
+            (0., 7.),
+            (0., 6.),
+            (0., 5.),
+            (0., 3.),
+            (0., 1.),
+        ];
+        const OPEN: [(f32, f32); 7] = [
+            (0., 8.),
+            (1., 7.),
+            (1., 6.),
+            (2., 5.),
+            (2., 4.),
+            (3., 3.),
+            (4., 1.),
+        ];
+        let rows: &[(f32, f32)] = if self.symbol == Symbol::DisclosureClosed {
+            &CLOSED
+        } else {
+            &OPEN
+        };
+        let scale = self.side() / 4.;
+        let count = (rows.len() as f32 * scale).round().max(1.) as usize;
+        let top = dot_top - (self.side() / 2.).floor();
+        (0..count)
+            .map(|row| {
+                let (shift, width) = rows[row * rows.len() / count];
+                let width = (width * scale).round().max(1.);
+                let left = if self.rtl {
+                    x + self.side() - (shift * scale).round() - width
+                } else {
+                    x + (shift * scale).round()
+                };
+                PaintItem::Box {
+                    node,
+                    bounds: Rect::new(left, top + row as f32, width, 1.),
+                    radii: [0.; 4],
+                    background: vec![Fill::Color(color)],
+                    border: Border::NONE,
+                    shadows: Vec::new(),
+                }
+            })
+            .collect()
+    }
+
+    fn item(&self, node: NodeId, color: Rgba, x: f32, top: f32) -> PaintItem {
         let side = self.side();
-        let top = baseline - (ascent - (ascent / 2 + 1)) as f32;
         let rect = Rect::new(x, top, side, side);
         match self.symbol {
             Symbol::Circle => PaintItem::Box {
