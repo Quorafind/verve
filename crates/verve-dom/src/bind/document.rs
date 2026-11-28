@@ -8,8 +8,8 @@ use verve::native::{
 
 use super::node::{PARENT_NODE_ACCESSORS, PARENT_NODE_METHODS, read_dom, with_dom, wrap, wrap_opt};
 use super::{
-    Accessor, Kind, Method, WebIdlClass, constructor_of, dom_error, extend_prototype,
-    handle_instance, native_instance, node_id, node_of, opt_string, webidl_class,
+    Accessor, Kind, Method, WebIdlClass, dom_error, extend_prototype, handle_instance,
+    native_instance, node_id, node_of, opt_string, webidl_class,
 };
 use crate::dom::{Dom, Namespace, NodeId, NodeKind};
 use crate::state::shared;
@@ -872,6 +872,5 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             global: true,
         },
     )?;
-    let _ = constructor_of;
     Ok(())
 }
