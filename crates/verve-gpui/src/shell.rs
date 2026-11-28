@@ -405,6 +405,7 @@ impl Shell {
             let Some(view) = self.hub.renderer_view(window.contents) else {
                 continue;
             };
+            verve_electron::trace::mark(verve_electron::trace::Point::ShellView);
             window.note_document(generation, cx);
             if view.wants_frame {
                 let throttled = self

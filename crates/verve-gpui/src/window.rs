@@ -519,6 +519,7 @@ impl Window {
     /// Hands the window the display list its page published, and the regions it is dragged by if
     /// the list is a new one. The same list again only ends the wheel's prediction.
     pub fn show_list(&self, list: Arc<DisplayList>, cx: &mut AsyncApp) {
+        verve_electron::trace::mark(verve_electron::trace::Point::ListStart);
         let shown = self.handle.update(cx, |view, _, cx| {
             let shown = view.show(Arc::clone(&list));
             if shown != Shown::Unchanged {
