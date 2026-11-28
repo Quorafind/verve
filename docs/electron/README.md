@@ -162,6 +162,7 @@ M4 交付      P40 npm 包与发行布局   P41 兼容矩阵与真实应用   P4
 | [P24](packages/P24-editing-ime.md) | contenteditable、输入法、拖放 | P23 | ✓ | L |
 | [P25](packages/P25-canvas-images.md) | canvas 2D 与图片解码 | — | ✓ | M |
 | [P26](packages/P26-worker-confinement.md) | 渲染器隔离：worker 不得越过页面的权限 | P20 P21 P41 | ✓ | S–M |
+| [P27](packages/P27-realm-grants.md) | 新 realm 的能力明说：verve-dom 的 worker 授权、编号世界的模块规则、`executeJavaScript` 的解析基准 | P26 | | S–M |
 | [P30](packages/P30-gpui-boxes.md) | verve-layout 盒模型布局 + DomView 绘制 | P02（布局部分）P34（绘制部分）P23 | | L |
 | [P31](packages/P31-gpui-inline-text.md) | 行内排版与文本 | P30 | | L |
 | [P32](packages/P32-gpui-input-controls.md) | 输入桥接与表单控件 | P30 | | M |

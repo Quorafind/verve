@@ -1,0 +1,62 @@
+# P27 新 realm 的能力必须明说：verve-dom 的 worker 授权、编号世界的模块规则、`executeJavaScript` 的解析基准
+
+**依赖**：P26（worker 隔离）、P21（世界与 preload）、P20（页面加载与模块）
+**规模**：S–M  **修改**：`crates/verve-dom/src/options.rs` 与构造 `Options` 的地方、`src/embed.rs`/`src/lib.rs`/`src/esm.rs`（内核：世界级的模块规则，
+接口改动先进 P03 文档）、`crates/verve-electron/src/preload.rs`、`renderer_guest.rs`、`page_script.rs`（`executeJavaScript`）、测试
+
+## 起因
+
+P26 的「状态」留下三处缺口（`P26-worker-confinement.md` 状态第 39、42–44 行）。它们是同一类问题——**能力随 realm 走，而 realm 是新的**——的剩余部分：
+
+1. **verve-dom 靠内核的默认值。** `Runtime::set_workers_node` 默认 `true`（`src/lib.rs` 的 `workers_node`），渲染器每次都显式声明
+   （`renderer_guest.rs` 的 `set_workers_node(preload::workers_have_node(prefs))`），但 `verve-dom` 单独构造的页面（测试、
+   `verve-dom` 当浏览器用、以后任何新的嵌入者）不声明，于是它们的 worker 有 Node。内核默认值服务 `verve run`（Node 语义），不翻；
+   要改的是：**嵌入者不能不说**。
+2. **编号世界的 `import('node:fs')`。** `executeJavaScriptInIsolatedWorld` 等的编号世界没有 Node 全局（与 Electron 同），但 Web 模块
+   解析规则是 realm 级的：在有 Node 的页面里，编号世界的 `import('node:fs')` 仍然成功；Electron 39.8.10 失败。
+3. **`executeJavaScript` 的解析基准。** 它跑的脚本没有自己的地址，里面相对的 `import()` 在 Verve 里按进程工作目录解析，
+   Electron 39.8.10 按文档的 URL 解析（P26 第三轮观察）。没有 Node 的远程页面仍拿不到本地文件（本地模块的闸门照常），所以这不是逃逸，
+   但同一个应用在两者上加载的是不同的文件。
+
+## 目标与契约
+
+- **verve-dom 的 worker 授权是必填的。** `verve_dom::Options` 得到一个说明页面的 worker 有没有 Node 的字段，**没有默认的"开"**：
+  - `Options::default()` 给"没有 Node"；需要 Node 的调用者（只有渲染器与明确要它的测试）显式写出来。
+  - `Document`/页面构造时总是调用 `Runtime::set_workers_node`，不再依赖内核的默认值。
+  - 字段的名字与形状由实现者定，写进 P03/P20 的契约；若 `Grant` 已经有合适的类型，用它。
+- **世界的模块规则随世界。** 编号世界与 preload 以外的世界里，`import()`/静态 `import` 只按 Web 规则解析：`node:*` 内置模块与
+  `file:` 模块按世界自己的授权，不按页面主世界的。主世界与 preload 世界不变。需要内核在 `create_world`（`src/world.rs`）上带一份
+  模块规则；接口先进 P03 文档（`docs(electron)` 单独提交）。
+- **`executeJavaScript` 的脚本以文档的 URL 为基准**解析相对的 `import()`（经典脚本的"active script"没有自己的地址时用文档的地址，
+  HTML 的规则）；`executeJavaScriptInIsolatedWorld` 同。
+- 每一条的具体行为（错误的类型与信息、`import()` 被拒时是 `TypeError` 还是别的）**先在 Electron 39.8.10 上观察**，冻结在测试里。
+  参考：P26 的探针在 `E:\verve-test\p26\`（仓库之外）。
+
+## 步骤
+
+1. **列出依赖默认值的地方**：`grep` 所有构造 `verve_dom::Options`、`Document::new`、`Page::new` 的地方（verve-dom 的测试、
+   verve-layout、verve-gpui、verve-electron），以及内核里依赖 `workers_node = true` 的 worker 测试。记进「状态」：哪些需要 Node。
+2. **观察 Electron 39.8.10**：
+   - 编号世界（`executeJavaScriptInIsolatedWorld(999, …)`，`contextIsolation` 开与关，`nodeIntegration` 开与关）里的
+     `import('node:fs')`、`import('./rel.mjs')`、`import('file:///…')`；
+   - 主世界的 `executeJavaScript('import("./rel.mjs")')` 在 `file:` 页面与 `http://127.0.0.1` 页面上解析到哪里。
+   探针写在 `E:\verve-test\p27\`，**由协调者运行**（实现者不运行 Electron）；实现者写探针与期望的表格。
+3. **实现**：先 `docs(electron)` 改 P03/P20/P21 的契约，再内核，再 verve-dom，再渲染器；每步单独提交，每个提交都能编译。
+4. **测试**：每条缺口一个无头测试，按第 2 步的答案；加对照：主世界与 preload 世界不受影响，有 Node 且 `nodeIntegrationInWorker`
+   的页面的 worker 仍有 Node。
+
+## 验收
+
+- `verve-dom` 单独构造的页面的 worker 没有 Node，除非构造者写明。
+- 编号世界里 `import('node:fs')` 与 Electron 39.8.10 一样失败；主世界、preload 世界不变。
+- `executeJavaScript` 里相对的 `import()` 按文档的 URL 解析，与 Electron 一致。
+- 现有的 worker、world、preload 测试与 Obsidian（P41）的里程碑不退步。
+
+## 不做
+
+iframe 的 realm（没有 iframe 的独立 realm 之前不适用）；`window.open` 子窗口的能力（P13 已按 `webPreferences` 处理）；把内核的
+`set_workers_node` 默认值翻成"关"（`verve run` 的 Node 语义需要它）。
+
+## 状态
+
+（实现者完成后填写）
