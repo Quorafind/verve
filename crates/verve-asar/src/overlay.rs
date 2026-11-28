@@ -119,6 +119,15 @@ impl AsarOverlay {
         }
     }
 
+    /// The header hash (see `Archive::header_hash`) of the archive at `path`, opening it if it is
+    /// not open; `None` for anything that is not an archive.
+    pub fn header_hash(&self, path: &Path) -> Option<String> {
+        match self.slot(path).ok()? {
+            Slot::Archive(archive) => Some(archive.header_hash().to_owned()),
+            Slot::Invalid | Slot::Plain => None,
+        }
+    }
+
     /// What `prefix`, a path that ends in `.asar`, is. A name that does not exist yet is not
     /// remembered, since the archive may be put there later; nor is an archive that was refused
     /// (it is asked again, and refused again, on every use), nor a folder or a file that cannot be

@@ -109,6 +109,7 @@ pub(crate) fn ready_to_show_if_due(context: &mut Context, record: &WindowRecord)
     }
     update_ready(record, |ready| ready.said = true);
     crate::trace::mark(crate::trace::Point::ReadyToShow);
+    shared(context).hub.sweep_old_generations();
     let heard = define::emit(context, &record.object, "ready-to-show", &[]);
     define::report(context, heard);
 }
