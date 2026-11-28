@@ -65,9 +65,30 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
         s.local = storage.load();
         s.storage = Some(storage);
     }
+    // A page's workers are new realms: they have Node where the host says so, not because the
+    // kernel's own default (`verve run`'s) is to give it.
+    runtime.set_workers_node(options.workers_node);
+    runtime.set_import_base(Some(import_base(&state)));
     load::install_worker_source(runtime, &state);
     runtime.run_microtasks();
     Document::of(runtime).ok_or_else(|| "the document did not install".to_owned())
+}
+
+/// Where a relative `import()` resolves against when its script has no address of its own (a
+/// script run from outside, `executeJavaScript`'s) or is the document's (an inline one): the
+/// document's base URL, `<base href>` included, as HTML's fallback base URL has it.
+fn import_base(state: &Shared) -> verve::ImportBase {
+    let state = Rc::clone(state);
+    Rc::new(move |importer: Option<&url::Url>| {
+        // A script being run now may be one the state is held for: leave it to its own address.
+        let state = state.try_borrow().ok()?;
+        if importer.is_some_and(|importer| *importer != state.url) {
+            return None;
+        }
+        let base = state.base_url();
+        let resolves = !base.cannot_be_a_base() && !matches!(base.scheme(), "blob" | "javascript");
+        resolves.then_some(base)
+    })
 }
 
 pub(crate) fn install_classes(context: &mut Context, options: &Options) -> JsResult<()> {
