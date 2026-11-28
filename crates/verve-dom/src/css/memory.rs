@@ -33,7 +33,7 @@ fn bytes_of(style: &Style) -> u64 {
 }
 
 /// A hash of a map's contents that does not depend on its iteration order.
-fn content_hash(style: &Style) -> u64 {
+pub(super) fn content_hash(style: &Style) -> u64 {
     style
         .iter()
         .map(|entry| {
