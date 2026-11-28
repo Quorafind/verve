@@ -170,3 +170,107 @@ fn a_web_import_that_fails_says_the_address_and_nothing_of_the_disk() {
     );
     assert!(!said.contains("os error"), "{said}");
 }
+
+/// Runs `source` in `world`, then answers `globalThis.out` there.
+fn out_of(rt: &mut Runtime, world: WorldId, source: &str) -> String {
+    let previous = rt.enter_world(world);
+    rt.eval("globalThis.out = 'pending'").unwrap();
+    rt.eval(source).expect("the script runs");
+    rt.run_microtasks();
+    let value = rt.eval("String(globalThis.out)").unwrap();
+    rt.enter_world(previous);
+    verve::print(&value)
+}
+
+/// Starts the module `entry` (a file of its own, so it has a path) as `world`'s own, and
+/// answers `globalThis.out` there.
+fn entered(rt: &mut Runtime, world: WorldId, entry: &std::path::Path) -> String {
+    let previous = rt.enter_world(world);
+    rt.eval("globalThis.out = 'pending'").unwrap();
+    rt.import_module(Url::from_file_path(entry).unwrap().as_str(), None)
+        .expect("the import starts");
+    rt.run_microtasks();
+    let value = rt.eval("String(globalThis.out)").unwrap();
+    rt.enter_world(previous);
+    verve::print(&value)
+}
+
+/// A module `x.mjs` that needs Node, and an entry per world that imports it by its address.
+fn node_module(dir: &std::path::Path, entries: &[&str]) -> Vec<PathBuf> {
+    std::fs::write(
+        dir.join("x.mjs"),
+        "import fs from 'node:fs'; export default typeof fs.readFileSync;",
+    )
+    .unwrap();
+    let address = Url::from_file_path(dir.join("x.mjs")).unwrap();
+    entries
+        .iter()
+        .map(|name| {
+            let path = dir.join(format!("{name}.mjs"));
+            std::fs::write(
+                &path,
+                format!(
+                    "import({}).then((m) => {{ globalThis.out = 'ok:' + m.default; }}, \
+                     (e) => {{ globalThis.out = e.name + ': ' + e.message; }});",
+                    serde_json::to_string(address.as_str()).unwrap()
+                ),
+            )
+            .unwrap();
+            path
+        })
+        .collect()
+}
+
+/// A world gets no module instance another world made: the module a Node world loaded, with
+/// its `node:fs`, is not the web world's, whichever of them imported it first.
+#[test]
+fn a_web_world_does_not_get_the_node_worlds_instance_of_a_module() {
+    for node_first in [true, false] {
+        let dir = folder("instances");
+        let entries = node_module(&dir, &["node", "web"]);
+        let mut rt = Runtime::new();
+        rt.set_web_modules(true);
+        let node = rt.create_world().expect("a world");
+        let web = rt.create_world().expect("a world");
+        rt.set_world_modules(node, ModuleRules::Node);
+        rt.set_world_modules(web, ModuleRules::Web);
+        let (node_says, web_says);
+        if node_first {
+            node_says = entered(&mut rt, node, &entries[0]);
+            web_says = entered(&mut rt, web, &entries[1]);
+        } else {
+            web_says = entered(&mut rt, web, &entries[1]);
+            node_says = entered(&mut rt, node, &entries[0]);
+        }
+        assert_eq!(node_says, "ok:function", "node first: {node_first}");
+        assert_eq!(
+            web_says, "TypeError: Failed to fetch dynamically imported module: node:fs",
+            "node first: {node_first}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+/// The same module imported by two worlds is two instances, each made of its own world's
+/// built-ins, and one world's two imports are the one instance.
+#[test]
+fn every_world_has_its_own_instance_of_a_module() {
+    let dir = folder("own");
+    let file = dir.join("o.mjs");
+    std::fs::write(
+        &file,
+        "export const o = {}; export const n = (globalThis.n = (globalThis.n ?? 0) + 1);",
+    )
+    .unwrap();
+    let address = serde_json::to_string(Url::from_file_path(&file).unwrap().as_str()).unwrap();
+    let mut rt = Runtime::new();
+    let other = rt.create_world().expect("a world");
+    let probe = format!(
+        "Promise.all([import({address}), import({address})]).then(([a, b]) => {{ \
+           globalThis.out = [a === b, a.o.constructor === Object, a.n].join(); }});"
+    );
+    // Each world's `Object` is its own: a shared instance would fail one of them.
+    assert_eq!(out_of(&mut rt, MAIN_WORLD, &probe), "true,true,1");
+    assert_eq!(out_of(&mut rt, other, &probe), "true,true,1");
+    std::fs::remove_dir_all(dir).ok();
+}

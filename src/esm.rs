@@ -174,6 +174,15 @@ fn source_digest(source: &str) -> u64 {
     hasher.finish()
 }
 
+/// `url` as the module map of the world running now keys it: a world never gets another world's
+/// module instance, whose realm, namespace and bindings are that world's own.
+fn in_world(context: &Context, url: &str) -> String {
+    format!("{}{WORLD_KEY}{url}", crate::world::current_world(context))
+}
+
+/// What a world-qualified key puts between the world and the address.
+const WORLD_KEY: char = '\u{1f}';
+
 impl Loader {
     pub(crate) fn is_requiring(&self) -> bool {
         !self.requiring.borrow().is_empty()
@@ -513,7 +522,10 @@ impl Loader {
         let _rules = self.enter_rules(referrer, context)?;
         let url = self.resolve_import(referrer, request, context)?;
         if url.scheme() == "blob"
-            && !self.modules.borrow().contains_key(url.as_str())
+            && !self
+                .modules
+                .borrow()
+                .contains_key(&in_world(context, url.as_str()))
             && !self.captured_blobs.borrow().contains_key(url.as_str())
         {
             // This hook runs while import() executes, before script code can revoke the URL.
@@ -548,11 +560,15 @@ impl Loader {
         if !crate::module_hooks::resolving(context) {
             return self.resolve(&name, referrer.path(), Mode::Import, true, context);
         }
+        // Per world: a pathless script of one world is not another's.
         let key = (
-            referrer
-                .path()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            in_world(
+                context,
+                &referrer
+                    .path()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
             name,
         );
         if let Some(url) = self.hooked.borrow().get(&key) {
@@ -704,13 +720,9 @@ impl Loader {
         request: Option<&ModuleRequest>,
         context: &mut Context,
     ) -> JsResult<Module> {
-        if let Some(module) = self.modules.borrow().get(url.as_str()).cloned() {
-            let json = self
-                .formats
-                .borrow()
-                .get(url.as_str())
-                .copied()
-                .unwrap_or(false);
+        let key = in_world(context, url.as_str());
+        if let Some(module) = self.modules.borrow().get(&key).cloned() {
+            let json = self.formats.borrow().get(&key).copied().unwrap_or(false);
             attributes(request, json, context)?;
             return Ok(module);
         }
@@ -725,7 +737,7 @@ impl Loader {
         let json = loaded.format == "json";
         let source = loaded.source.unwrap_or_default();
         attributes(request, json, context)?;
-        self.formats.borrow_mut().insert(url.to_string(), json);
+        self.formats.borrow_mut().insert(key.clone(), json);
         let module = match loaded.format.as_str() {
             "builtin" => self.builtin_module(url, context)?,
             "json" => {
@@ -781,9 +793,7 @@ impl Loader {
                 ));
             }
         };
-        self.modules
-            .borrow_mut()
-            .insert(url.to_string(), module.clone());
+        self.modules.borrow_mut().insert(key, module.clone());
         self.captured_blobs.borrow_mut().remove(url.as_str());
         Ok(module)
     }
@@ -919,7 +929,8 @@ impl Loader {
             if namespace.has_property(js_string!("default"), context)?
                 && !namespace.has_property(js_string!("__esModule"), context)?
             {
-                if let Some(namespace) = self.require_namespaces.borrow().get(&key) {
+                let kept = in_world(context, &key);
+                if let Some(namespace) = self.require_namespaces.borrow().get(&kept) {
                     return Ok(namespace.clone().into());
                 }
                 let namespace = module.namespace_with_marker(
@@ -929,7 +940,7 @@ impl Loader {
                 );
                 self.require_namespaces
                     .borrow_mut()
-                    .insert(key.clone(), namespace.clone());
+                    .insert(kept, namespace.clone());
                 return Ok(namespace.into());
             }
             // The namespace stays live; a default export never unwraps automatically.
@@ -941,19 +952,33 @@ impl Loader {
 
     pub(crate) fn sync_builtins(&self, context: &mut Context) -> JsResult<()> {
         let names = self.builtin_names.borrow().clone();
-        for (url, names) in names {
-            let module = self.modules.borrow().get(&url).cloned();
-            let Some(module) = module else { continue };
-            let Some(exports) = crate::modules::builtin(context, &url)? else {
+        let modules: Vec<(String, Module)> = self
+            .modules
+            .borrow()
+            .iter()
+            .map(|(key, module)| (key.clone(), module.clone()))
+            .collect();
+        for (key, module) in modules {
+            let Some((world, url)) = key.split_once(WORLD_KEY) else {
                 continue;
             };
-            for name in names {
-                let value = match exports.as_object() {
-                    Some(object) => object.get(name.clone(), context)?,
-                    None => JsValue::undefined(),
+            let (Ok(world), Some(names)) = (world.parse::<crate::WorldId>(), names.get(url)) else {
+                continue;
+            };
+            // The module is the world's own: its exports are the builtin as that world has it.
+            crate::world::in_world(context, world, |context| -> JsResult<()> {
+                let Some(exports) = crate::modules::builtin(context, url)? else {
+                    return Ok(());
                 };
-                module.set_synthetic_export(&name, value)?;
-            }
+                for name in names {
+                    let value = match exports.as_object() {
+                        Some(object) => object.get(name.clone(), context)?,
+                        None => JsValue::undefined(),
+                    };
+                    module.set_synthetic_export(name, value)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -967,11 +992,17 @@ impl Loader {
         if let Some(url) = url {
             let canonical =
                 resolve::finalize(&View::of(context), url.clone()).unwrap_or(url.clone());
+            let of = |kept: &String| {
+                kept.split_once(WORLD_KEY)
+                    .is_some_and(|(_, at)| at == url.as_str() || at == canonical.as_str())
+            };
+            self.modules.borrow_mut().retain(|kept, _| !of(kept));
+            self.formats.borrow_mut().retain(|kept, _| !of(kept));
+            self.require_namespaces
+                .borrow_mut()
+                .retain(|kept, _| !of(kept));
             for key in [url.as_str(), canonical.as_str()] {
-                self.modules.borrow_mut().remove(key);
                 self.sources.borrow_mut().remove(key);
-                self.formats.borrow_mut().remove(key);
-                self.require_namespaces.borrow_mut().remove(key);
                 self.captured_blobs.borrow_mut().remove(key);
             }
             self.hooked

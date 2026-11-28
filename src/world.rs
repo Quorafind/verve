@@ -78,7 +78,10 @@ pub fn world_realm(context: &Context, world: WorldId) -> Option<Realm> {
 
 /// The world whose realm is `realm`, if it is one of the worlds made.
 pub(crate) fn world_of_realm(context: &Context, realm: &Realm) -> Option<WorldId> {
-    let at = list(context).iter().position(|(own, _)| own == realm)?;
+    let Some(worlds) = context.get_data::<Worlds>() else {
+        return (context.realm() == realm).then_some(MAIN_WORLD);
+    };
+    let at = worlds.0.borrow().iter().position(|(own, _)| own == realm)?;
     Some(at as WorldId)
 }
 
