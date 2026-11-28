@@ -3,6 +3,8 @@
 //! relative `import()` from a script without an address of its own resolves against
 //! `document.baseURI`, `<base href>` included, as Electron 39.8.10's does.
 
+#![allow(clippy::unwrap_used)]
+
 mod common;
 
 use std::path::PathBuf;
