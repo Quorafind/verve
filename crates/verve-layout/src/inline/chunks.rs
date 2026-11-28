@@ -284,6 +284,7 @@ mod tests {
                     Item::Text(TextItem {
                         node: 1,
                         generated: false,
+                        bullet: None,
                         span: None,
                         style: style.clone(),
                         paint: Arc::new(TextPaint {

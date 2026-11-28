@@ -9,8 +9,10 @@ use verve_dom::css::Style;
 use verve_dom::{NodeId, Snapshot};
 
 use super::ifc::{Atom, Item, Parts, Span, TextItem, glyph_order, stops_of};
-use super::space::{Flow, Processed, Segment, WhiteSpace, process};
+use super::space::{CharMap, Flow, Processed, Segment, WhiteSpace, process};
 use super::style::{self, Env, TextDecoration, TextStyle};
+use crate::marker::{Bullet, Symbol};
+use crate::measure::ShapedRun;
 
 /// One thing the tree builder found in the content of a block, in document order.
 #[derive(Clone, Debug)]
@@ -23,6 +25,16 @@ pub(crate) enum Plan {
         text: String,
         style: Arc<Style>,
     },
+    /// The bullet of an `inside` list marker, in the marker's style: a space of the width Chromium
+    /// gives it, with the dot drawn in it.
+    Bullet {
+        owner: NodeId,
+        symbol: Symbol,
+        style: Arc<Style>,
+    },
+    /// A box with no width and no glyphs in the style of an `outside` list marker, which makes the
+    /// line it is in as high as the marker's font and line height ask.
+    Strut { owner: NodeId, style: Arc<Style> },
     /// The start of an inline element.
     Open(NodeId),
     /// The end of the inline element opened last.
@@ -56,7 +68,7 @@ fn text_is_content(text: &str, white_space: WhiteSpace) -> bool {
 /// a `<br>`, an atomic inline, an inline element with margin, border or padding). A block holding a run that does not has no inline content.
 pub(crate) fn has_content(snapshot: &Snapshot, plans: &[Plan]) -> bool {
     plans.iter().any(|plan| match plan {
-        Plan::Atomic { .. } | Plan::Break => true,
+        Plan::Atomic { .. } | Plan::Break | Plan::Bullet { .. } => true,
         Plan::Generated { text, .. } => !text.is_empty(),
         Plan::Text { node, parent } => {
             let text = snapshot
@@ -72,7 +84,7 @@ pub(crate) fn has_content(snapshot: &Snapshot, plans: &[Plan]) -> bool {
         // An inline element with a margin, a border or padding takes room even when it is empty
         // (CSS 2.1 §9.4.2).
         Plan::Open(node) | Plan::Resume(node) => style::has_edges(snapshot, *node),
-        Plan::Close | Plan::Pause | Plan::WordBreak => false,
+        Plan::Close | Plan::Pause | Plan::WordBreak | Plan::Strut { .. } => false,
     })
 }
 
@@ -115,6 +127,12 @@ impl<'a> Collector<'a> {
         match plan {
             Plan::Text { node, parent } => self.text(*node, *parent),
             Plan::Generated { owner, text, style } => self.generated(*owner, text, style),
+            Plan::Bullet {
+                owner,
+                symbol,
+                style,
+            } => self.bullet(*owner, Some(*symbol), style),
+            Plan::Strut { owner, style } => self.bullet(*owner, None, style),
             Plan::Open(node) => self.open(*node, false),
             Plan::Resume(node) => self.open(*node, true),
             Plan::Close => self.close(false),
@@ -271,6 +289,47 @@ impl<'a> Collector<'a> {
         }
     }
 
+    /// The bullet of an `inside` marker: one unbreakable character with no glyphs and the width of
+    /// the bullet, which the painter draws the dot in.
+    /// Without a symbol it is the strut of an `outside` marker: no width, nothing drawn.
+    fn bullet(&mut self, owner: NodeId, symbol: Option<Symbol>, style: &Arc<Style>) {
+        let style = Arc::new(style::read_generated(self.env, owner, style));
+        let width = symbol.map_or(0., |_| Bullet::advance(style.metrics.ascent));
+        let run = Arc::new(ShapedRun {
+            font: style.font,
+            size: style.size,
+            glyphs: Arc::from(Vec::new()),
+            width,
+        });
+        let paint = Arc::new(style.paint(&self.passed_down()));
+        if symbol.is_some() {
+            self.flow.atomic();
+        }
+        self.items.push(Item::Text(TextItem {
+            node: owner,
+            generated: true,
+            span: self.stack.last().copied(),
+            bullet: symbol.map(|symbol| Bullet {
+                symbol,
+                ascent: style.metrics.ascent,
+                color: style.color,
+                rtl: style.rtl,
+            }),
+            style,
+            paint,
+            processed: Processed {
+                text: "\u{2060}".to_owned(),
+                map: vec![CharMap { byte: 0, source: 0 }],
+            },
+            chars: vec!['\u{2060}'],
+            run,
+            order: Vec::new(),
+            stops: vec![0., width],
+            shifts: vec![0., 0.],
+            source_len: 0,
+        }));
+    }
+
     fn push_text(
         &mut self,
         node: NodeId,
@@ -299,6 +358,7 @@ impl<'a> Collector<'a> {
         self.items.push(Item::Text(TextItem {
             node,
             generated,
+            bullet: None,
             span: self.stack.last().copied(),
             style: style.clone(),
             paint,

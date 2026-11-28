@@ -1,0 +1,263 @@
+//! List markers (CSS Lists 3): the `::marker` of a `display: list-item` box.
+//!
+//! The document gives each list item a `::marker` box whose text is already counted (`1. `, a
+//! string type, or what `content` says); a bullet (`disc`, `circle`, `square`) has no text, and is
+//! drawn from the type, as Chromium draws it, not set in a font.
+//!
+//! An `inside` marker is the first inline item of the item's content (see `flow.rs`). An
+//! `outside` one is not in the layout at all, as in Chromium it takes no room and moves nothing:
+//! the painter puts it at the start edge of the item, on the baseline of the item's first line
+//! (see [`Marker`] and `paint.rs`).
+
+use std::sync::Arc;
+
+use verve_dom::css::{ContentItem, PseudoElement, Style};
+use verve_dom::{NodeId, Rect, Snapshot};
+
+use crate::display_list::{Border, BorderLine, Fill, PaintItem, Rgba};
+use crate::fonts::Platform;
+use crate::inline::style::{self, Env, LineHeight};
+use crate::measure::ShapedRun;
+use crate::tree::Builder;
+
+/// A bullet's shape.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Symbol {
+    Disc,
+    Circle,
+    Square,
+}
+
+/// What a marker shows.
+pub(crate) enum Look {
+    /// Text, as it is set in the marker's font. `derived` is a numbering or string the list's type
+    /// made, and not what an author wrote in `content`.
+    Text {
+        text: String,
+        derived: bool,
+    },
+    Symbol(Symbol),
+}
+
+/// A list item's marker as the document describes it.
+pub(crate) struct Read {
+    pub look: Look,
+    /// The style of the `::marker` box.
+    pub style: Arc<Style>,
+    /// `list-style-position: inside`.
+    pub inside: bool,
+    /// The item's `direction` is `rtl`.
+    pub rtl: bool,
+}
+
+/// The marker of the list item `node`, `None` when it has none to show: `list-style-type: none`
+/// with no `content`, `content: none`, or text that is empty.
+pub(crate) fn read(snapshot: &Snapshot, node: NodeId) -> Option<Read> {
+    let pseudo = snapshot.pseudo.get(&(node, PseudoElement::Marker))?;
+    let style = &pseudo.style;
+    let content = style
+        .get("content")
+        .map(|content| content.trim().to_ascii_lowercase());
+    if content.as_deref() == Some("none")
+        || style
+            .get("display")
+            .is_some_and(|display| display.trim() == "none")
+    {
+        return None;
+    }
+    let explicit = !matches!(content.as_deref(), None | Some("" | "normal"));
+    let mut text = String::new();
+    for item in &pseudo.content {
+        match item {
+            ContentItem::Text(piece) => text.push_str(piece),
+            ContentItem::OpenQuote => text.push('\u{201C}'),
+            ContentItem::CloseQuote => text.push('\u{201D}'),
+            ContentItem::Image(_) => {}
+        }
+    }
+    let look = if !text.is_empty() {
+        Look::Text {
+            text,
+            derived: !explicit,
+        }
+    } else if explicit {
+        return None;
+    } else {
+        let symbol = match style
+            .get("list-style-type")
+            .map_or("disc", |kind| kind.trim())
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "disc" | "" => Symbol::Disc,
+            "circle" => Symbol::Circle,
+            "square" => Symbol::Square,
+            _ => return None,
+        };
+        Look::Symbol(symbol)
+    };
+    let own = |property: &str| snapshot.style(node, property).map(str::trim);
+    Some(Read {
+        look,
+        style: Arc::clone(style),
+        inside: own("list-style-position") == Some("inside"),
+        rtl: own("direction") == Some("rtl"),
+    })
+}
+
+/// A bullet to draw, with the geometry Chromium gives it (`ListMarker` and `ListMarkerPainter`,
+/// with Electron 39.8.10's pictures of a 14px Arial list to check them against): the dot is a
+/// square a third of the ascent across, a little under the middle of the x-height.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Bullet {
+    pub symbol: Symbol,
+    /// The ascent of the marker's font.
+    pub ascent: f32,
+    pub color: Rgba,
+    /// The item is right to left.
+    pub rtl: bool,
+}
+
+impl Bullet {
+    fn ascent_px(&self) -> i32 {
+        self.ascent.round() as i32
+    }
+
+    /// The width and height of the dot.
+    pub(crate) fn side(&self) -> f32 {
+        ((self.ascent_px() * 2 / 3 + 1) / 2) as f32
+    }
+
+    /// How far an `inside` bullet advances the line.
+    pub(crate) fn advance(ascent: f32) -> f32 {
+        ascent.round() + 6.
+    }
+
+    /// The left edge of the dot of an `inside` bullet that takes `left..left + width` of a line.
+    pub(crate) fn inside_at(&self, left: f32, width: f32) -> f32 {
+        if self.rtl {
+            left + width - self.side()
+        } else {
+            left
+        }
+    }
+
+    /// The left edge of the dot of an `outside` bullet whose item's content is `from..to` across.
+    pub(crate) fn outside_at(&self, from: f32, to: f32) -> f32 {
+        let gap = (self.ascent_px() + 2) as f32;
+        if self.rtl {
+            to + gap - self.side()
+        } else {
+            from - gap
+        }
+    }
+
+    /// The paint item for the dot with its left edge at `x`, on the line whose baseline is `baseline`.
+    pub(crate) fn item(&self, node: NodeId, x: f32, baseline: f32) -> PaintItem {
+        let ascent = self.ascent_px();
+        let side = self.side();
+        let top = baseline - (ascent - (ascent / 2 + 1)) as f32;
+        let rect = Rect::new(x, top, side, side);
+        match self.symbol {
+            Symbol::Circle => PaintItem::Box {
+                node,
+                bounds: Rect::new(x - 0.5, top - 0.5, side + 1., side + 1.),
+                radii: [side / 2. + 0.5; 4],
+                background: Vec::new(),
+                border: Border {
+                    widths: [1.; 4],
+                    colors: [self.color; 4],
+                    styles: [BorderLine::Solid; 4],
+                },
+                shadows: Vec::new(),
+            },
+            symbol => PaintItem::Box {
+                node,
+                bounds: rect,
+                radii: [if symbol == Symbol::Disc {
+                    side / 2.
+                } else {
+                    0.
+                }; 4],
+                background: vec![Fill::Color(self.color)],
+                border: Border::NONE,
+                shadows: Vec::new(),
+            },
+        }
+    }
+}
+
+/// An `outside` marker, ready to be painted by the box of its item.
+pub(crate) struct Marker {
+    /// The item.
+    pub node: NodeId,
+    /// The marker's text shaped; no glyphs for a bullet.
+    pub run: Arc<ShapedRun>,
+    pub color: Rgba,
+    pub bullet: Option<Bullet>,
+    /// The item is right to left: the marker is after the content.
+    pub rtl: bool,
+    /// Where the baseline is below the top of a line of the marker's own, for an item with no
+    /// line to stand on.
+    pub baseline: f32,
+}
+
+impl Builder<'_> {
+    /// The `outside` marker of the list item `node`, if it has one to show.
+    pub(crate) fn outside_marker(&self, node: NodeId) -> Option<Marker> {
+        let read = read(self.snapshot, node).filter(|read| !read.inside)?;
+        let measurer = self.measurer.clone();
+        let env = Env {
+            measurer: &*measurer,
+            snapshot: self.snapshot,
+            root_font_size: self.root_font_size,
+            platform: Platform::current(),
+            registry: self.fonts,
+        };
+        let text = style::read_generated(&env, node, &read.style);
+        let metrics = text.metrics;
+        let leading = match text.line_height {
+            LineHeight::Normal => metrics.line_gap / 2.,
+            LineHeight::Number(factor) => {
+                (factor * text.size - metrics.ascent - metrics.descent) / 2.
+            }
+            LineHeight::Length(height) => (height - metrics.ascent - metrics.descent) / 2.,
+        };
+        let (run, bullet) = match read.look {
+            Look::Text {
+                text: shown,
+                derived,
+            } => {
+                // A number is written `1. ` and read in the item's direction, where the full stop
+                // comes after the number on its left.
+                let shown = match shown.strip_suffix(". ") {
+                    Some(number) if derived && read.rtl => format!(" .{number}"),
+                    _ => shown,
+                };
+                (measurer.shape(&shown, text.font, text.size), None)
+            }
+            Look::Symbol(symbol) => (
+                Arc::new(ShapedRun {
+                    font: text.font,
+                    size: text.size,
+                    glyphs: Arc::from(Vec::new()),
+                    width: 0.,
+                }),
+                Some(Bullet {
+                    symbol,
+                    ascent: metrics.ascent,
+                    color: text.color,
+                    rtl: read.rtl,
+                }),
+            ),
+        };
+        Some(Marker {
+            node,
+            run,
+            color: text.color,
+            bullet,
+            rtl: read.rtl,
+            baseline: leading + metrics.ascent,
+        })
+    }
+}
