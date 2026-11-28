@@ -70,8 +70,9 @@ pub(crate) fn classify(
     if !same_inputs(old, new, changes, tree) {
         return Step::Full;
     }
-    // Generated boxes that changed: only the looks of outside markers may.
-    let Some(marker_looks) = marker_looks(old, new, tree) else {
+    // Generated boxes that changed: the looks of outside markers and of boxes `::before` and
+    // `::after` made, and the content of the blocks that hold the inline ones.
+    let Some(generated) = generated_changes(old, new, tree) else {
         return Step::Full;
     };
     let shown = |node: NodeId| old.is_rendered(node) || new.is_rendered(node);
@@ -105,6 +106,12 @@ pub(crate) fn classify(
     if !same_surfaces(old, new, &shown) {
         return Step::Full;
     }
+    for &anchor in &generated.anchors {
+        match holder_of((old, new), tree, anchor) {
+            Some(holder) => holders.insert(holder),
+            None => return Step::Full,
+        };
+    }
     let mut looks = Vec::new();
     for &node in &changes.restyled {
         let impact = Impact::between(old.styles.style(node), new.styles.style(node));
@@ -134,7 +141,7 @@ pub(crate) fn classify(
             },
         }
     }
-    looks.extend(marker_looks);
+    looks.extend(generated.looks);
     if !holders.is_empty() {
         // Taffy's cache does not know the float context a node is laid out in, so a node that
         // is not dirty keeps the floats it had (or has none): with a float anywhere, a reread
@@ -544,36 +551,72 @@ fn same_inputs(old: &Snapshot, new: &Snapshot, changes: &Changes, tree: &BoxTree
         && old.image_sources == new.image_sources
 }
 
-/// The boxes of the items whose outside `::marker` looks different and is the same otherwise:
-/// the colour and the like, which a repaint of the item brings. `None` when a generated box
-/// changed in any other way (or came or went), which is a layout.
-fn marker_looks(old: &Snapshot, new: &Snapshot, tree: &BoxTree) -> Option<Vec<usize>> {
+/// What the generated boxes that changed ask for.
+#[derive(Default)]
+struct Generated {
+    /// The boxes (of items with an outside `::marker`, and of `::before` and `::after`) that look
+    /// different and are the same otherwise.
+    looks: Vec<usize>,
+    /// The elements whose inline content has an inline `::before` or `::after` that changed
+    /// (one that has no box of its own, or a box that changed what it takes): the block that
+    /// holds them reads its content again.
+    anchors: Vec<NodeId>,
+}
+
+/// What the generated boxes that changed between `old` and `new` need: a repaint of the box where
+/// the box's style moved in its looks only (the colour of an outside marker, the background of
+/// a `::after` a `:hover` changes), a reread of the lines where it is the content of a block that
+/// changed. `None` when one came or went, or its `content` changed, or it moved a box: a layout.
+fn generated_changes(old: &Snapshot, new: &Snapshot, tree: &BoxTree) -> Option<Generated> {
+    let mut found = Generated::default();
     if Arc::ptr_eq(&old.pseudo, &new.pseudo) {
-        return Some(Vec::new());
+        return Some(found);
     }
     if old.pseudo.len() != new.pseudo.len() {
         return None;
     }
-    let mut looks = Vec::new();
     for (key, before) in old.pseudo.iter() {
         let after = new.pseudo.get(key)?;
         if before == after {
             continue;
         }
         let (node, part) = *key;
-        if part != PseudoElement::Marker
-            || before.content != after.content
-            || !paints_only(&before.style, &after.style)
-        {
+        if before.content != after.content {
             return None;
         }
-        let index = *tree.by_node.get(&node)?;
-        if !tree.markers.contains_key(&index) {
-            return None;
+        match part {
+            PseudoElement::Marker => {
+                if !paints_only(&before.style, &after.style) {
+                    return None;
+                }
+                let index = *tree.by_node.get(&node)?;
+                if !tree.markers.contains_key(&index) {
+                    return None;
+                }
+                found.looks.push(index);
+            }
+            PseudoElement::Before | PseudoElement::After => {
+                let own = verve_dom::dom::pseudo_node(node, part)
+                    .and_then(|made| tree.by_node.get(&made));
+                match (
+                    Impact::between(Some(&before.style), Some(&after.style)),
+                    own,
+                ) {
+                    (Impact::None, _) => {}
+                    (Impact::Composite | Impact::Paint, Some(&index)) => found.looks.push(index),
+                    // A box that moved or changed what it takes is a layout.
+                    (_, Some(_)) => return None,
+                    // An inline box has no box of its own: the lines of the block hold what it
+                    // looks like.
+                    (_, None) => found.anchors.push(node),
+                }
+            }
+            _ => return None,
         }
-        looks.push(index);
     }
-    Some(looks)
+    found.anchors.sort_unstable();
+    found.anchors.dedup();
+    Some(found)
 }
 
 /// Whether two styles of an outside `::marker` differ in what is painted only: the colour (the
