@@ -69,7 +69,7 @@ fn main() -> ExitCode {
             attach_parent_console();
             launcher::run_as_node(argv0, args)
         }
-        Ok(Launch::Start(start)) => match boot_traced(*start) {
+        Ok(Launch::Start(start)) => match boot_traced(*start, !headless) {
             Ok((hub, program)) if headless => finish(verve_electron::headless::run(&hub, program)),
             Ok((hub, program)) => match screenshot {
                 Some(path) => finish(verve_gpui::run_screenshot(hub, program, path)),
@@ -92,9 +92,11 @@ fn main() -> ExitCode {
     }
 }
 
-/// [`launcher::boot`], with the trace points before and after it.
+/// [`launcher::boot`], with the trace points before and after it, and the GPU warmed meanwhile
+/// (`warm_gpu`: a window will open).
 fn boot_traced(
     start: launcher::Start,
+    warm_gpu: bool,
 ) -> Result<
     (
         std::sync::Arc<verve_electron::hub::Hub>,
@@ -103,6 +105,9 @@ fn boot_traced(
     String,
 > {
     verve_electron::trace::mark(verve_electron::trace::Point::ArgsParsed);
+    if warm_gpu {
+        verve_gpui::prewarm_gpu();
+    }
     let booted = launcher::boot(start);
     verve_electron::trace::mark(verve_electron::trace::Point::Booted);
     booted
