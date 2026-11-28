@@ -1,0 +1,199 @@
+<!doctype html><html><head><meta charset="utf-8"><title>pseudo-boxes</title><style>
+body { margin: 0; font: 13px Arial; color: #f00; background: #fff; }
+.c { position: absolute; width: 132px; height: 68px; }
+/* shapes are black (#000 / #444), anything textual is red: a script measures the shapes' ink alone */
+
+.k01::before { content: ''; display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #000; margin-right: 4px; }
+.k02::before { content: ''; display: inline-block; width: 14px; height: 8px; background: #000; vertical-align: middle; margin: 0 4px 0 2px; }
+.k03::before { content: 'ab'; color: #000; background: #000; padding: 2px 6px; border: 2px solid #444; margin-right: 4px; }
+.k03::after { content: attr(data-x); color: #000; background: #000; margin-left: 4px; }
+.k04::after { content: ''; background: #000; padding: 0 8px; margin-left: 4px; }
+.k05 { width: 90px; }
+.k05::before { content: ''; display: block; width: 60px; height: 8px; margin: 4px 0 4px 10px; background: #000; }
+.k05::after { content: ''; display: block; width: 40px; height: 6px; background: #000; }
+.k06 { width: 110px; }
+.k06::before { content: ''; float: left; width: 20px; height: 20px; margin-right: 6px; background: #000; }
+.k07 { width: 110px; }
+.k07::after { content: ''; float: right; width: 16px; height: 30px; margin-left: 4px; background: #000; }
+.k08 { display: flex; align-items: center; gap: 4px; }
+.k08::before { content: ''; order: 2; width: 12px; height: 12px; background: #000; }
+.k08::after { content: ''; order: -1; width: 20px; height: 6px; background: #000; }
+.k09 { display: flex; height: 30px; width: 120px; }
+.k09::before { content: 'ab'; color: #000; background: #000; padding: 0 4px; }
+.k09::after { content: ''; margin-left: auto; width: 8px; background: #000; }
+.k10 { display: grid; grid-template-columns: 30px 1fr; gap: 2px; width: 100px; }
+.k10::before { content: ''; height: 10px; background: #000; }
+.k10::after { content: ''; height: 10px; background: #000; }
+.k11 { position: relative; width: 110px; height: 40px; }
+.k11::after { content: ''; position: absolute; right: 4px; top: 4px; width: 16px; height: 16px; background: #000; }
+.k11::before { content: ''; position: absolute; left: 4px; bottom: 4px; width: 10px; height: 10px; background: #000; }
+.k12 { position: relative; width: 120px; }
+.k12::after { content: ''; position: absolute; width: 10px; height: 10px; background: #000; }
+.k13 { padding: 6px 10px; width: 100px; }
+.k13::before { content: ''; position: absolute; width: 10px; height: 10px; background: #000; }
+
+/* Obsidian: the three .list-bullet rules (app.css 11621-11644) verbatim, variables filled in with
+   --list-bullet-radius 50%, --list-bullet-size 0.3em, --list-bullet-border none, --list-bullet-transform none,
+   --list-marker-color #333 (the shapes' ink is measured, so darker than Obsidian's #999). */
+.list-bullet {
+  /* hide bullet when editing the marker */
+  color: transparent;
+  position: relative;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+}
+.list-bullet:before {
+  content: '\200B';
+}
+.list-bullet:after {
+  position: absolute;
+  content: '\200B';
+  pointer-events: none;
+  color: #333;
+  border-radius: 50%;
+  width: 0.3em;
+  height: 0.3em;
+  border: none;
+  transform: none;
+  background-color: #333;
+  transition: transform 0.15s, box-shadow 0.15s;
+}
+/* and the neighbours the reading view adds (app.css 11606-11620, 11648-11651) */
+.markdown-rendered .list-bullet {
+  float: left;
+  float: inline-start;
+  margin-inline-start: -0.8em;
+}
+.markdown-rendered ul.has-list-bullet {
+  list-style-type: '\200B';
+}
+.markdown-rendered ul.has-list-bullet > li::marker {
+  color: transparent;
+}
+li.is-collapsed .list-bullet:after {
+  background-color: #000;
+  box-shadow: 0 0 0 4px #ccc;
+}
+
+.src { position: absolute; left: 0; top: 0; width: 30px; height: 30px; z-index: 1; background: #bbb; }
+.under { position: absolute; left: 0; top: 0; width: 90px; height: 30px; background: #ddd; }
+.k18::after { content: ''; position: absolute; left: 30px; top: 0; width: 30px; height: 30px; background: #000; }
+.k19::after { content: ''; position: absolute; left: 30px; top: 0; width: 30px; height: 30px; background: #000; pointer-events: none; }
+.k20 { width: 120px; }
+.k20::before { content: ''; display: block; width: 30px; height: 6px; background: #000; }
+.k20 span { display: block; height: 16px; line-height: 16px; }
+.k20::after { content: ''; display: block; width: 20px; height: 20px; background: #000; }
+.k21::before { content: ''; display: inline-block; width: 10px; height: 10px; background: #000; margin-right: 4px; }
+.k22::before { content: none; display: inline-block; width: 10px; height: 10px; background: #000; margin-right: 4px; }
+.k23::before { content: normal; display: inline-block; width: 10px; height: 10px; background: #000; margin-right: 4px; }
+.k24 { counter-reset: n; width: 110px; }
+.k24 i { display: block; counter-increment: n; font-style: normal; }
+.k24 i::before { content: counter(n) '. '; }
+.k24 i::after { content: ''; display: inline-block; width: 6px; height: 6px; background: #000; margin-left: 4px; }
+.k25::before { content: ''; display: inline-block; width: 60px; height: 12px; background: linear-gradient(90deg, #000 50%, transparent 50%); }
+.k25::after { content: ''; display: inline-block; width: 12px; height: 12px; margin-left: 8px; background: radial-gradient(circle closest-side, #000 99%, transparent 100%); }
+.k26::before { content: ''; display: inline-block; width: 20px; height: 10px; margin: 6px; background: #000; box-shadow: 0 0 0 3px #444; }
+.k26::after { content: ''; display: inline-block; width: 14px; height: 10px; margin-left: 10px; background: #000; box-shadow: 4px 4px 0 #666, 0 0 8px #aaa; }
+.k27::before { content: ''; display: inline-block; width: 20px; height: 10px; margin: 14px 20px 0 0; background: #000; transform: translate(10px, 6px) scale(1.5); }
+.k27::after { content: ''; display: inline-block; width: 20px; height: 10px; background: #000; opacity: 0.5; }
+.k28::before { content: 'abcdefgh'; display: inline-block; width: 30px; height: 14px; overflow: hidden; white-space: nowrap; background: #000; vertical-align: top; }
+.k28::after { content: ''; display: inline-block; width: 30px; height: 14px; margin-left: 6px; border-radius: 7px; overflow: hidden; background: #000; vertical-align: top; }
+.k29 { position: relative; z-index: 0; width: 100px; height: 40px; background: #eee; }
+.k29 .bx { position: absolute; left: 30px; top: 10px; width: 40px; height: 20px; background: #ddd; }
+.k29::before { content: ''; position: absolute; z-index: 1; left: 20px; top: 0; width: 30px; height: 20px; background: #000; }
+.k29::after { content: ''; position: absolute; z-index: -1; left: 10px; top: 5px; width: 40px; height: 30px; background: #000; }
+.k30 { width: 100px; }
+.k30::before { content: 'ab'; display: list-item; list-style: square inside; }
+.k30::before::marker { color: #000; }
+.k31 { margin-left: 24px; width: 100px; }
+.k31::before { content: 'ab'; display: list-item; list-style: disc outside; }
+.k31::before::marker { color: #000; }
+.k32 { appearance: none; -webkit-appearance: none; width: 14px; height: 14px; border: 1px solid #000; margin: 0 10px 0 0; vertical-align: top; }
+.k32::before { content: ''; display: block; width: 6px; height: 6px; margin: 3px; background: #000; }
+.k32b::before { content: ''; display: block; width: 8px; height: 8px; background: #000; }
+.hv { position: relative; width: 50px; height: 24px; background: #eee; }
+.hv::before { content: ''; display: block; width: 30px; height: 10px; background: #ddd; }
+.hv:hover::before { background: #000; }
+.hv::after { content: ''; position: absolute; left: 60px; top: 0; width: 20px; height: 20px; background: #ddd; }
+.hv:hover::after { background: #000; }
+.k34::after { pointer-events: none; }
+.k35::before { content: ''; display: inline-block; width: 10px; height: 10px; background: #000; margin-right: 4px; }
+.k36 { display: inline-block; vertical-align: top; width: 60px; height: 20px; overflow: hidden; white-space: nowrap; margin-right: 8px; }
+.k36::after { content: ''; display: inline-block; width: 150px; height: 5px; background: #000; }
+.k36b { display: inline-block; vertical-align: top; width: 60px; height: 20px; overflow: hidden; }
+.k36b::after { content: ''; display: block; width: 10px; height: 50px; background: #000; }
+/* Obsidian's indentation guide (app.css 7178-7191); the colour is solid so that its ink can be measured */
+.markdown-rendered.show-indentation-guide li > ul,
+.markdown-rendered.show-indentation-guide li > ol {
+  position: relative;
+}
+.markdown-rendered.show-indentation-guide li > ul::before,
+.markdown-rendered.show-indentation-guide li > ol::before {
+  content: "\200B";
+  position: absolute;
+  display: block;
+  inset-inline-start: -0.85em;
+  top: 0;
+  bottom: 0;
+  border-inline-end: 1px solid #444;
+}
+.k38::after { content: ''; position: fixed; right: 2px; bottom: 2px; width: 6px; height: 6px; background: #000; }
+.k39::before { content: ''; position: relative; left: 6px; top: 4px; display: inline-block; width: 10px; height: 10px; background: #000; }
+.k40 { position: relative; width: 100px; height: 40px; overflow: hidden; }
+.k40::before { content: ''; position: sticky; top: 0; display: block; width: 20px; height: 6px; background: #000; }
+</style></head><body>
+<div class="c" id="c01" data-case="inline-block dot, ::before, content '', radius" style="left:4px;top:4px"><div id="s01" class="k01">ab</div></div>
+<div class="c" id="c02" data-case="inline-block bar, ::before, vertical-align middle" style="left:144px;top:4px"><div id="s02" class="k02">ab</div></div>
+<div class="c" id="c03" data-case="inline ::before/::after with padding, border, background, attr()" style="left:284px;top:4px"><div id="s03" class="k03" data-x="qq">x</div></div>
+<div class="c" id="c04" data-case="inline ::after, content '', padding only" style="left:424px;top:4px"><div id="s04" class="k04">ab</div></div>
+<div class="c" id="c05" data-case="block ::before and ::after, source rect" style="left:4px;top:76px"><div id="s05" class="k05">ab</div></div>
+<div class="c" id="c06" data-case="float:left ::before, text wraps" style="left:144px;top:76px"><div id="s06" class="k06">aa bb cc dd ee ff gg</div></div>
+<div class="c" id="c07" data-case="float:right ::after" style="left:284px;top:76px"><div id="s07" class="k07">aa bb cc dd ee ff gg hh</div></div>
+<div class="c" id="c08" data-case="flex container, ::before order 2, ::after order -1, align-items center" style="left:424px;top:76px"><div id="s08" class="k08"><span>ab</span></div></div>
+<div class="c" id="c09" data-case="flex container, stretch, text pseudo, margin-left auto" style="left:4px;top:148px"><div id="s09" class="k09"><span>cd</span></div></div>
+<div class="c" id="c10" data-case="grid container, pseudo items" style="left:144px;top:148px"><div id="s10" class="k10"><span>ab</span></div></div>
+<div class="c" id="c11" data-case="position:absolute with inset, in a relative parent" style="left:284px;top:148px"><div id="s11" class="k11">ab</div></div>
+<div class="c" id="c12" data-case="position:absolute, no inset, ::after after text" style="left:424px;top:148px"><div id="s12" class="k12">ab</div></div>
+<div class="c" id="c13" data-case="position:absolute, no inset, ::before at the start, padded block" style="left:4px;top:220px"><div id="s13" class="k13">ab</div></div>
+<div class="c" id="c14" data-case="Obsidian .list-bullet (3 rules), 13px, between text" style="left:144px;top:220px"><div>ab<div id="s14" class="list-bullet"></div>cd</div></div>
+<div class="c" id="c15" data-case="Obsidian .list-bullet, 40px" style="left:284px;top:220px"><div style="font-size:40px;line-height:1">a<div id="s15" class="list-bullet"></div></div></div>
+<div class="c" id="c16" data-case="Obsidian reading view: ul.has-list-bullet > li > floated .list-bullet" style="left:424px;top:220px"><div class="markdown-rendered"><ul class="has-list-bullet" style="margin:0;padding-left:30px"><li id="s16">One<div class="list-bullet" id="b16"></div></li><li id="s16b"><div class="list-bullet" id="b16b"></div>Two</li></ul></div></div>
+<div class="c" id="c17" data-case="Obsidian collapsed bullet: background and box-shadow, 20px" style="left:4px;top:292px"><div class="markdown-rendered" style="font-size:20px"><ul class="has-list-bullet" style="margin:0;padding-left:30px"><li class="is-collapsed" id="s17"><div class="list-bullet" id="b17"></div>One</li></ul></div></div>
+<div class="c" id="c18" data-case="hit test: ::after outside its source, pointer-events auto" style="left:144px;top:292px"><div class="under" id="u18"></div><div class="src k18" id="s18"></div></div>
+<div class="c" id="c19" data-case="hit test: ::after outside its source, pointer-events none" style="left:284px;top:292px"><div class="under" id="u19"></div><div class="src k19" id="s19"></div></div>
+<div class="c" id="c20" data-case="hit test: block ::before, text span, block ::after" style="left:424px;top:292px"><div id="s20" class="k20"><span id="t20">ab</span></div></div>
+<div class="c" id="c21" data-case="content: ''" style="left:4px;top:364px"><div id="s21" class="k21">ab</div></div>
+<div class="c" id="c22" data-case="content: none" style="left:144px;top:364px"><div id="s22" class="k22">ab</div></div>
+<div class="c" id="c23" data-case="content: normal" style="left:284px;top:364px"><div id="s23" class="k23">ab</div></div>
+<div class="c" id="c24" data-case="counter() in ::before, dot in ::after" style="left:424px;top:364px"><div id="s24" class="k24"><i>x</i><i>y</i><i>z</i></div></div>
+<div class="c" id="c25" data-case="linear and radial gradient backgrounds" style="left:4px;top:436px"><div id="s25" class="k25">ab</div></div>
+<div class="c" id="c26" data-case="box-shadow (solid, offset, blur)" style="left:144px;top:436px"><div id="s26" class="k26">ab</div></div>
+<div class="c" id="c27" data-case="transform and opacity" style="left:284px;top:436px"><div id="s27" class="k27">ab</div></div>
+<div class="c" id="c28" data-case="overflow hidden, border-radius clip" style="left:424px;top:436px"><div id="s28" class="k28">ab</div></div>
+<div class="c" id="c29" data-case="z-index: stacking context, z-index 1 and -1" style="left:4px;top:508px"><div id="s29" class="k29"><i class="bx"></i></div></div>
+<div class="c" id="c30" data-case="display:list-item ::before, inside marker" style="left:144px;top:508px"><div id="s30" class="k30">cd</div></div>
+<div class="c" id="c31" data-case="display:list-item ::before, outside marker" style="left:284px;top:508px"><div id="s31" class="k31">cd</div></div>
+<div class="c" id="c32" data-case="replaced sources: checkbox appearance none, img" style="left:424px;top:508px"><input id="s32" class="k32" type="checkbox"><img id="s32b" class="k32b" width="20" height="20" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></div>
+<div class="c" id="c33" data-case="hover on a pointer-events auto pseudo (hover capture)" style="left:4px;top:580px"><div id="s33" class="hv k33"></div></div>
+<div class="c" id="c34" data-case="hover on a pointer-events none pseudo (hover capture)" style="left:144px;top:580px"><div id="s34" class="hv k34"></div></div>
+<div class="c" id="c35" data-case="source display:contents" style="left:284px;top:580px"><div id="s35" class="k35" style="display:contents">ab</div></div>
+<div class="c" id="c36" data-case="scrollWidth/scrollHeight with an inline-block and a block ::after" style="left:424px;top:580px"><div id="s36" class="k36">ab</div><div id="s36b" class="k36b">ab</div></div>
+<div class="c" id="c37" data-case="indentation guide: li > ul::before" style="left:4px;top:652px"><div class="markdown-rendered show-indentation-guide"><ul style="margin:0;padding-left:20px;list-style:none"><li>a<ul id="s37" style="margin:0;padding-left:20px;list-style:none"><li>b</li><li>c</li></ul></li></ul></div></div>
+<div class="c" id="c38" data-case="position:fixed ::after at the window's bottom right" style="left:144px;top:652px"><div id="s38" class="k38">ab</div></div>
+<div class="c" id="c39" data-case="position:relative ::before with left/top" style="left:284px;top:652px"><div id="s39" class="k39">ab</div></div>
+<div class="c" id="c40" data-case="position:sticky ::before in a scrolled container" style="left:424px;top:652px"><div id="s40" class="k40"><div style="height:100px">ab</div></div></div>
+<script>
+// Data and one scroll, read by capture.js; Verve needs none of it for its picture.
+document.getElementById('s40').scrollTop = 12;
+// [name, cell, dx, dy]: points relative to a cell's top-left corner.
+window.POINTS = [
+  ['s18 source', 'c18', 15, 15], ['s18 pseudo', 'c18', 45, 15], ['s18 under', 'c18', 75, 15],
+  ['s19 source', 'c19', 15, 15], ['s19 pseudo (pointer-events none)', 'c19', 45, 15], ['s19 under', 'c19', 75, 15],
+  ['s20 before', 'c20', 10, 3], ['s20 span', 'c20', 5, 14], ['s20 after', 'c20', 10, 32], ['s20 own box, no pseudo', 'c20', 80, 32],
+  ['s33 pseudo', 'c33', 70, 10], ['s34 pseudo (pointer-events none)', 'c34', 70, 10],
+  ['s11 after', 'c11', 90, 12], ['s05 before', 'c05', 40, 8], ['s06 before (float)', 'c06', 10, 10],
+  ['s16 bullet', 'c16', 20, 8], ['s17 bullet', 'c17', 14, 10], ['s40 sticky before', 'c40', 10, 3],
+];
+</script>
+</body></html>
