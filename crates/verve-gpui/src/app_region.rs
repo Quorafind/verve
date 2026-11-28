@@ -27,6 +27,20 @@ pub struct AppRegion {
 /// The regions a page's display list holds: its hitboxes that have a `-webkit-app-region`, placed
 /// in the window.
 pub(crate) fn regions_of(list: &verve_layout::DisplayList) -> Vec<AppRegion> {
+    // Nearly every page has none: looking for one costs a pass over the items, where placing every
+    // hitbox of a list of thousands of boxes costs a vector of them, once for each list a scroll makes.
+    let has_region = list.items.iter().any(|item| {
+        matches!(
+            item,
+            verve_layout::PaintItem::Hitbox {
+                app_region: Some(_),
+                ..
+            }
+        )
+    });
+    if !has_region {
+        return Vec::new();
+    }
     list.resolved_hitboxes(&|_| None)
         .into_iter()
         .filter_map(|hitbox| {
