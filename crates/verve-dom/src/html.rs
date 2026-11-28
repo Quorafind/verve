@@ -496,7 +496,7 @@ fn open_element<'a>(
     let (name, attrs, rest) = (start.name, start.attrs, start.rest);
     let namespace = namespace_of(stack, name);
     if namespace == Namespace::Html {
-        imply_end_tags(dom, stack, name);
+        imply_end_tags(stack, name);
     }
     // Rows written straight into a table are in a body of it.
     if namespace == Namespace::Html
@@ -629,8 +629,7 @@ fn find_end_tag(text: &str, name: &str) -> usize {
 }
 
 /// Closes what starting `tag` implies is over.
-fn imply_end_tags(dom: &Dom, stack: &mut Vec<Open>, tag: &str) {
-    let _ = dom;
+fn imply_end_tags(stack: &mut Vec<Open>, tag: &str) {
     let open = |stack: &Vec<Open>, names: &[&str], fence: &[&str]| -> Option<usize> {
         for (i, o) in stack.iter().enumerate().rev() {
             if i == 0 {
