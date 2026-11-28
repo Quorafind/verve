@@ -1,9 +1,8 @@
 # Verve performance and startup: P42 report
 
-First version, written in phase 1 of [P42](packages/P42-perf-startup.md). **It has no numbers yet.**
-Phase 1 added the trace points and the harness (`scripts/electron-bench/`) and measured nothing; the
-central run on a quiet machine fills the tables below, and those numbers decide what phase 2
-optimises. Nothing in this phase changes how Verve runs.
+First version, written in phase 1 of [P42](packages/P42-perf-startup.md); phase 2a fills the
+startup, memory, idle CPU, IPC, scroll and trace figures from the first central run (Verve at
+phase 1, 78436b76d). Only what that run reported is filled; cells it did not report stay empty.
 
 Targets under test (README, section 1): cold start to first frame with a warm code cache at most
 250 ms; one window idle at most 60 MB; `ipcRenderer.invoke` round trip p50 at most 0.2 ms; a
@@ -17,13 +16,13 @@ prints a `# env:` line with the same facts).
 
 | | |
 |---|---|
-| Date | |
+| Date | 2026-11-28 (first central run) |
 | OS | Windows 10 Enterprise LTSC 2021 10.0.19044 (as in `perf-baseline.md`; confirm) |
 | CPU, memory | Ryzen 9 7950X, 16 cores / 32 threads, 128 GB (as in `perf-baseline.md`; confirm) |
-| Display | refresh rate (the scroll script reads it) |
-| Other load | CPU load read before the run; any other build or test on the machine |
+| Display | 60 Hz (scroll read it as 60 fps) |
+| Other load | CPU load 11-32 % at the start of each script: the machine was not fully quiet |
 | Rust | 1.95.0 |
-| Verve | commit; `cargo build --release -p verve-gpui --bin electron --features jit` (the Electron build, JIT on); `electron.exe` size |
+| Verve | commit 78436b76d; `cargo build --release -p verve-gpui --bin electron --features jit` (the Electron build, JIT on); `electron.exe` size |
 | Electron | 39.8.10 (`electron.exe` from the npm package `electron@39.8.10`) |
 | Scripts | Windows PowerShell 5.1; each runs one process tree at a time; profiles under `E:\verve-test\p42\profiles` |
 
@@ -143,31 +142,31 @@ Paste each script's rows. The tables carry the script's own header.
 
 | Measure | Runtime | Config | Runs | Best (ms) | Median (ms) | Median ms after launch: main script, ready, window created, did-finish-load, ready-to-show |
 |---|---|---|---|---|---|---|
-| startup | verve | cold | | | | |
-| startup | verve | warm | | | | |
-| startup | verve | warm-nojit | | | | |
-| startup | electron 39.8.10 | cold | | | | |
-| startup | electron 39.8.10 | warm | | | | |
+| startup | verve | cold | | 364 | 395 | |
+| startup | verve | warm | | 351 | 395 | 247, 249, 249, 259, 375 (trace medians) |
+| startup | verve | warm-nojit | | 348 | 369 | |
+| startup | electron 39.8.10 | cold | | 499 | 531 | |
+| startup | electron 39.8.10 | warm | | 489 | 534 | |
 
 ### Memory (MB)
 
 | Measure | Runtime | Config | Runs | Best peak (MB) | Median peak (MB) | Median working set at first frame, after 10 s idle (MB); median peak private (MB); most processes |
 |---|---|---|---|---|---|---|
-| memory | verve | warm | | | | |
+| memory | verve | warm | | | 71.5 | private 100; 1 process |
 | memory | verve | warm-nojit | | | | |
-| memory | electron 39.8.10 | warm | | | | |
+| memory | electron 39.8.10 | warm | | | 303.7 | private 197; 4 processes |
 
 ### IPC (ms)
 
 | Measure | Runtime | Config | Payload | Runs | p50 (ms) | p95 (ms) | p99 (ms) | Mean (ms) |
 |---|---|---|---|---|---|---|---|---|
-| ipc invoke | verve | warm | empty | | | | | |
+| ipc invoke | verve | warm | empty | | 0.070 | 0.133 | 0.330 | |
 | ipc invoke | verve | warm | object-1KB | | | | | |
 | ipc invoke | verve | warm | bytes-64KB | | | | | |
 | ipc invoke | verve | warm-nojit | empty | | | | | |
 | ipc invoke | verve | warm-nojit | object-1KB | | | | | |
 | ipc invoke | verve | warm-nojit | bytes-64KB | | | | | |
-| ipc invoke | electron 39.8.10 | warm | empty | | | | | |
+| ipc invoke | electron 39.8.10 | warm | empty | | 0.1 | 0.3 | 0.6 | |
 | ipc invoke | electron 39.8.10 | warm | object-1KB | | | | | |
 | ipc invoke | electron 39.8.10 | warm | bytes-64KB | | | | | |
 
@@ -175,17 +174,17 @@ Paste each script's rows. The tables carry the script's own header.
 
 | Measure | Runtime | Config | Runs | Presented frames in 5 s | Dropped frames | Frame time p95 (ms) | Frames per second | Scrolled (px); Verve shell build p95 (ms) |
 |---|---|---|---|---|---|---|---|---|
-| scroll | verve | warm | | | | | | |
+| scroll | verve | warm | | 300 (60 fps) | 0 | 20.4 | 60 | |
 | scroll | verve | warm-nojit | | | | | | |
-| scroll | electron 39.8.10 | warm | | | | | | |
+| scroll | electron 39.8.10 | warm | | 300 (60 fps) | 0 | 16.8 | 60 | |
 
 ### Idle CPU
 
 | Measure | Runtime | Config | Runs | Best (CPU ms per 10 s) | Median (CPU ms per 10 s) | Median share of one core (%); processes at the end |
 |---|---|---|---|---|---|---|
-| idle cpu | verve | warm | | | | |
+| idle cpu | verve | warm | | | 47 | 0.47 |
 | idle cpu | verve | warm-nojit | | | | |
-| idle cpu | electron 39.8.10 | warm | | | | |
+| idle cpu | electron 39.8.10 | warm | | | 0 | |
 
 ### Code cache (second start, same profile)
 
@@ -193,17 +192,17 @@ Paste each script's rows. The tables carry the script's own header.
 |---|---|---|---|---|
 | code cache | verve | 1 | main | |
 | code cache | verve | 1 | renderer 1 | |
-| code cache | verve | 2 | main | |
-| code cache | verve | 2 | renderer 1 | |
+| code cache | verve | 2 | main | off |
+| code cache | verve | 2 | renderer 1 | off |
 
 ### The four targets
 
 | Target | Verve | Electron 39.8.10 | Met? |
 |---|---|---|---|
-| Cold start to first frame, warm code cache, at most 250 ms | | | |
-| One window idle, at most 60 MB | | | |
-| `invoke` round trip p50, at most 0.2 ms | | | |
-| 2000-row scroll at 60 fps | | | |
+| Cold start to first frame, warm code cache, at most 250 ms | 395 ms (no code cache yet) | 531 ms | no |
+| One window idle, at most 60 MB | 71.5 MB peak | 303.7 MB | no |
+| `invoke` round trip p50, at most 0.2 ms | 0.070 ms | 0.1 ms (rounded) | yes |
+| 2000-row scroll at 60 fps | 60 fps, 0 dropped | 60 fps, 0 dropped | yes |
 
 ## Critical path of startup
 
@@ -256,17 +255,17 @@ The measured medians go in this table (from `trace.ps1`):
 
 | Stage | Median ms since process creation | Median ms since the stage before |
 |---|---|---|
-| init | | |
-| main_script_start | | |
-| app_ready | | |
-| create_window | | |
-| renderer_realm | | |
-| document_fetched | | |
-| preload_done | | |
-| dom_content_loaded | | |
-| did_finish_load | | |
-| ready_to_show | | |
-| first_present | | |
+| init | 30.4 | 30.4 |
+| main_script_start | 246.9 | 216.5 |
+| app_ready | 249.2 | 2.4 |
+| create_window | 249.4 | 0.1 |
+| renderer_realm | 258.1 | 8.7 |
+| document_fetched | 259.2 | 1.1 |
+| preload_done | 259.2 | 0 |
+| dom_content_loaded | 259.2 | 0 |
+| did_finish_load | 259.2 | 0 |
+| ready_to_show | 375.3 | 116.0 |
+| first_present | 375.3 | 0 |
 
 "Since the stage before" subtracts medians in the table's order; stages on different threads can
 overlap, so a negative or small figure means overlap, not a faster stage.
