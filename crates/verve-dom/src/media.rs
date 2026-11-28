@@ -12,7 +12,7 @@ use boa_engine::{
 use verve::native::{self, arg, js_text, type_error};
 
 use crate::bind::{self, Accessor, Method, dom_error, node_of};
-use crate::state::shared;
+use crate::state::{State, shared};
 use crate::{Document, NodeId};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -718,180 +718,255 @@ fn position(value: f64) -> JsResult<f64> {
 fn apply(context: &mut Context, node: NodeId, update: MediaUpdate) -> JsResult<Option<Effects>> {
     let state = shared(context);
     let mut state = state.borrow_mut();
-    let r = state.media.records.get_mut(&node).expect("active record");
-    let mut effects = Effects::default();
-    match update {
+    let effects = match update {
         MediaUpdate::Metadata {
             duration,
             width,
             height,
             seekable,
-        } => {
-            if duration.is_nan() || duration < 0. {
-                return Err(type_error("宿主 duration 必须非负或为正无穷"));
-            }
-            if r.data.ready_state == 0 {
-                effects.events.push("loadedmetadata");
-            } else if r.data.duration != Some(duration) {
-                effects.events.push("durationchange");
-            }
-            r.data.duration = Some(duration);
-            r.data.width = width;
-            r.data.height = height;
-            r.data.seekable = seekable;
-            r.data.ready_state = r.data.ready_state.max(1);
-        }
-        MediaUpdate::FrameReady => {
-            if r.data.ready_state == 0 {
-                return Err(type_error("首帧之前必须先交付 Metadata"));
-            }
-            if r.data.ready_state >= 3 {
-                return Ok(None);
-            }
-            r.data.ready_state = 3;
-            r.data.network_state = 1;
-            effects.events.extend(["loadeddata", "canplay"]);
-        }
-        MediaUpdate::Playing { request_id } => {
-            if r.transport != Some((request_id, false)) {
-                return Ok(None);
-            }
-            if r.data.ready_state < 3 {
-                return Err(type_error("真正的首帧之前不能确认 Playing"));
-            }
-            if r.data.paused {
-                effects.events.push("play");
-            }
-            effects.events.push("playing");
-            r.data.paused = false;
-            r.data.ended = false;
-            r.data.error = None;
-            effects.transport = r.transport;
-            effects.settlement = Some((Some(request_id), None));
-        }
-        MediaUpdate::Paused { request_id } => {
-            if r.transport != Some((request_id, true)) {
-                return Ok(None);
-            }
-            r.data.paused = true;
-            effects.events.push("pause");
-            effects.transport = r.transport;
-        }
-        MediaUpdate::Time { current_time } => {
-            let time = position(current_time)?;
-            if r.data.ready_state < 3 || r.data.seeking || r.data.ended {
-                return Ok(None);
-            }
-            r.data.current_time = time.min(r.data.duration.unwrap_or(f64::INFINITY));
-            effects.events.push("timeupdate");
-        }
+        } => apply_metadata(&mut state, node, duration, width, height, seekable)?,
+        MediaUpdate::FrameReady => apply_frame_ready(&mut state, node)?,
+        MediaUpdate::Playing { request_id } => apply_playing(&mut state, node, request_id)?,
+        MediaUpdate::Paused { request_id } => apply_paused(&mut state, node, request_id)?,
+        MediaUpdate::Time { current_time } => apply_time(&mut state, node, current_time)?,
         MediaUpdate::Seeked {
             request_id,
             current_time,
-        } => {
-            if r.seek != Some(request_id) {
-                return Ok(None);
-            }
-            r.data.current_time =
-                position(current_time)?.min(r.data.duration.unwrap_or(f64::INFINITY));
-            r.data.seeking = false;
-            r.data.ended = false;
-            r.seek = None;
-            effects.events.extend(["timeupdate", "seeked"]);
-            if r.restart_after_seek {
-                r.restart_after_seek = false;
-                let request = state.media.command(node, MediaCommandKind::Play);
-                state
-                    .media
-                    .records
-                    .get_mut(&node)
-                    .expect("record")
-                    .transport = Some((request, false));
-            }
-        }
-        MediaUpdate::Ended => {
-            if r.data.ready_state < 3 || r.data.ended || r.data.seeking || r.data.paused {
-                return Ok(None);
-            }
-            if r.data.settings.looping && r.data.seekable {
-                r.data.seeking = true;
-                r.restart_after_seek = true;
-                let request = state
-                    .media
-                    .command(node, MediaCommandKind::Seek { current_time: 0. });
-                state.media.records.get_mut(&node).expect("record").seek = Some(request);
-                effects.events.push("seeking");
-            } else {
-                r.data.paused = true;
-                r.data.ended = true;
-                effects.settlement = r.transport.map(|(request, _)| {
-                    (
-                        Some(request),
-                        Some(("AbortError".into(), "媒体播放已经结束".into())),
-                    )
-                });
-                r.transport = None;
-                if let Some(duration) = r.data.duration.filter(|d| d.is_finite()) {
-                    r.data.current_time = duration;
-                }
-                effects.events.extend(["timeupdate", "ended"]);
-            }
-        }
-        MediaUpdate::Error { code, message } => {
-            if !(1..=4).contains(&code) {
-                return Err(type_error("MediaError code 必须为 1..=4"));
-            }
-            r.data.error = Some(MediaError {
-                code,
-                message: message.clone(),
-            });
-            r.data.paused = true;
-            r.data.seeking = false;
-            r.data.ready_state = 0;
-            r.data.network_state = 3;
-            r.transport = None;
-            r.seek = None;
-            r.restart_after_seek = false;
-            r.terminal = true;
-            effects.events.push("error");
-            effects.settlement = Some((None, Some(("NotSupportedError".into(), message))));
-            state.media.commands.retain(|c| c.node != node);
-        }
+        } => apply_seeked(&mut state, node, request_id, current_time)?,
+        MediaUpdate::Ended => apply_ended(&mut state, node)?,
+        MediaUpdate::Error { code, message } => apply_error(&mut state, node, code, message)?,
         MediaUpdate::CommandFailed {
             request_id,
             message,
-        } => {
-            let play = r.transport == Some((request_id, false));
-            let pause = r.transport == Some((request_id, true));
-            let seek = r.seek == Some(request_id);
-            let setting = r.settings_requests.iter().any(|(id, _)| *id == request_id);
-            if !play && !pause && !seek && !setting {
-                return Ok(None);
-            }
-            r.settings_requests.retain(|(id, _)| *id != request_id);
-            if play || pause {
-                r.transport = None;
-            }
-            if play {
-                r.data.paused = true;
-            }
-            if seek {
-                r.seek = None;
-                r.data.seeking = false;
-                r.restart_after_seek = false;
-            }
-            r.data.error = Some(MediaError {
-                code: 4,
-                message: message.clone(),
-            });
-            effects.events.push("error");
-            effects.settlement = Some((
-                Some(request_id),
-                Some(("NotSupportedError".into(), message)),
-            ));
-        }
+        } => apply_command_failed(&mut state, node, request_id, message)?,
+    };
+    if effects.is_some() {
+        state.dom.mark(node);
     }
-    state.dom.mark(node);
+    Ok(effects)
+}
+
+/// `MediaUpdate::Metadata`: what it does to the element's record.
+fn apply_metadata(
+    state: &mut State,
+    node: NodeId,
+    duration: f64,
+    width: u32,
+    height: u32,
+    seekable: bool,
+) -> JsResult<Option<Effects>> {
+    let r = state.media.records.get_mut(&node).expect("active record");
+    let mut effects = Effects::default();
+    if duration.is_nan() || duration < 0. {
+        return Err(type_error("宿主 duration 必须非负或为正无穷"));
+    }
+    if r.data.ready_state == 0 {
+        effects.events.push("loadedmetadata");
+    } else if r.data.duration != Some(duration) {
+        effects.events.push("durationchange");
+    }
+    r.data.duration = Some(duration);
+    r.data.width = width;
+    r.data.height = height;
+    r.data.seekable = seekable;
+    r.data.ready_state = r.data.ready_state.max(1);
+    Ok(Some(effects))
+}
+
+/// `MediaUpdate::FrameReady`: what it does to the element's record.
+fn apply_frame_ready(state: &mut State, node: NodeId) -> JsResult<Option<Effects>> {
+    let r = state.media.records.get_mut(&node).expect("active record");
+    let mut effects = Effects::default();
+    if r.data.ready_state == 0 {
+        return Err(type_error("首帧之前必须先交付 Metadata"));
+    }
+    if r.data.ready_state >= 3 {
+        return Ok(None);
+    }
+    r.data.ready_state = 3;
+    r.data.network_state = 1;
+    effects.events.extend(["loadeddata", "canplay"]);
+    Ok(Some(effects))
+}
+
+/// `MediaUpdate::Playing`: what it does to the element's record.
+fn apply_playing(state: &mut State, node: NodeId, request_id: u64) -> JsResult<Option<Effects>> {
+    let r = state.media.records.get_mut(&node).expect("active record");
+    let mut effects = Effects::default();
+    if r.transport != Some((request_id, false)) {
+        return Ok(None);
+    }
+    if r.data.ready_state < 3 {
+        return Err(type_error("真正的首帧之前不能确认 Playing"));
+    }
+    if r.data.paused {
+        effects.events.push("play");
+    }
+    effects.events.push("playing");
+    r.data.paused = false;
+    r.data.ended = false;
+    r.data.error = None;
+    effects.transport = r.transport;
+    effects.settlement = Some((Some(request_id), None));
+    Ok(Some(effects))
+}
+
+/// `MediaUpdate::Paused`: what it does to the element's record.
+fn apply_paused(state: &mut State, node: NodeId, request_id: u64) -> JsResult<Option<Effects>> {
+    let r = state.media.records.get_mut(&node).expect("active record");
+    let mut effects = Effects::default();
+    if r.transport != Some((request_id, true)) {
+        return Ok(None);
+    }
+    r.data.paused = true;
+    effects.events.push("pause");
+    effects.transport = r.transport;
+    Ok(Some(effects))
+}
+
+/// `MediaUpdate::Time`: what it does to the element's record.
+fn apply_time(state: &mut State, node: NodeId, current_time: f64) -> JsResult<Option<Effects>> {
+    let r = state.media.records.get_mut(&node).expect("active record");
+    let mut effects = Effects::default();
+    let time = position(current_time)?;
+    if r.data.ready_state < 3 || r.data.seeking || r.data.ended {
+        return Ok(None);
+    }
+    r.data.current_time = time.min(r.data.duration.unwrap_or(f64::INFINITY));
+    effects.events.push("timeupdate");
+    Ok(Some(effects))
+}
+
+/// `MediaUpdate::Seeked`: what it does to the element's record.
+fn apply_seeked(
+    state: &mut State,
+    node: NodeId,
+    request_id: u64,
+    current_time: f64,
+) -> JsResult<Option<Effects>> {
+    let r = state.media.records.get_mut(&node).expect("active record");
+    let mut effects = Effects::default();
+    if r.seek != Some(request_id) {
+        return Ok(None);
+    }
+    r.data.current_time = position(current_time)?.min(r.data.duration.unwrap_or(f64::INFINITY));
+    r.data.seeking = false;
+    r.data.ended = false;
+    r.seek = None;
+    effects.events.extend(["timeupdate", "seeked"]);
+    if r.restart_after_seek {
+        r.restart_after_seek = false;
+        let request = state.media.command(node, MediaCommandKind::Play);
+        state
+            .media
+            .records
+            .get_mut(&node)
+            .expect("record")
+            .transport = Some((request, false));
+    }
+    Ok(Some(effects))
+}
+
+/// `MediaUpdate::Ended`: what it does to the element's record.
+fn apply_ended(state: &mut State, node: NodeId) -> JsResult<Option<Effects>> {
+    let r = state.media.records.get_mut(&node).expect("active record");
+    let mut effects = Effects::default();
+    if r.data.ready_state < 3 || r.data.ended || r.data.seeking || r.data.paused {
+        return Ok(None);
+    }
+    if r.data.settings.looping && r.data.seekable {
+        r.data.seeking = true;
+        r.restart_after_seek = true;
+        let request = state
+            .media
+            .command(node, MediaCommandKind::Seek { current_time: 0. });
+        state.media.records.get_mut(&node).expect("record").seek = Some(request);
+        effects.events.push("seeking");
+    } else {
+        r.data.paused = true;
+        r.data.ended = true;
+        effects.settlement = r.transport.map(|(request, _)| {
+            (
+                Some(request),
+                Some(("AbortError".into(), "媒体播放已经结束".into())),
+            )
+        });
+        r.transport = None;
+        if let Some(duration) = r.data.duration.filter(|d| d.is_finite()) {
+            r.data.current_time = duration;
+        }
+        effects.events.extend(["timeupdate", "ended"]);
+    }
+    Ok(Some(effects))
+}
+
+/// `MediaUpdate::Error`: what it does to the element's record.
+fn apply_error(
+    state: &mut State,
+    node: NodeId,
+    code: u16,
+    message: String,
+) -> JsResult<Option<Effects>> {
+    let r = state.media.records.get_mut(&node).expect("active record");
+    let mut effects = Effects::default();
+    if !(1..=4).contains(&code) {
+        return Err(type_error("MediaError code 必须为 1..=4"));
+    }
+    r.data.error = Some(MediaError {
+        code,
+        message: message.clone(),
+    });
+    r.data.paused = true;
+    r.data.seeking = false;
+    r.data.ready_state = 0;
+    r.data.network_state = 3;
+    r.transport = None;
+    r.seek = None;
+    r.restart_after_seek = false;
+    r.terminal = true;
+    effects.events.push("error");
+    effects.settlement = Some((None, Some(("NotSupportedError".into(), message))));
+    state.media.commands.retain(|c| c.node != node);
+    Ok(Some(effects))
+}
+
+/// `MediaUpdate::CommandFailed`: what it does to the element's record.
+fn apply_command_failed(
+    state: &mut State,
+    node: NodeId,
+    request_id: u64,
+    message: String,
+) -> JsResult<Option<Effects>> {
+    let r = state.media.records.get_mut(&node).expect("active record");
+    let mut effects = Effects::default();
+    let play = r.transport == Some((request_id, false));
+    let pause = r.transport == Some((request_id, true));
+    let seek = r.seek == Some(request_id);
+    let setting = r.settings_requests.iter().any(|(id, _)| *id == request_id);
+    if !play && !pause && !seek && !setting {
+        return Ok(None);
+    }
+    r.settings_requests.retain(|(id, _)| *id != request_id);
+    if play || pause {
+        r.transport = None;
+    }
+    if play {
+        r.data.paused = true;
+    }
+    if seek {
+        r.seek = None;
+        r.data.seeking = false;
+        r.restart_after_seek = false;
+    }
+    r.data.error = Some(MediaError {
+        code: 4,
+        message: message.clone(),
+    });
+    effects.events.push("error");
+    effects.settlement = Some((
+        Some(request_id),
+        Some(("NotSupportedError".into(), message)),
+    ));
     Ok(Some(effects))
 }
 
