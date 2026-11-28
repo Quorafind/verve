@@ -294,7 +294,7 @@ impl<'a> Collector<'a> {
     /// Without a symbol it is the strut of an `outside` marker: no width, nothing drawn.
     fn bullet(&mut self, owner: NodeId, symbol: Option<Symbol>, style: &Arc<Style>) {
         let style = Arc::new(style::read_generated(self.env, owner, style));
-        let width = symbol.map_or(0., |_| Bullet::advance(style.metrics.ascent));
+        let width = symbol.map_or(0., |_| Bullet::advance(style.metrics.ascent, style.size));
         let run = Arc::new(ShapedRun {
             font: style.font,
             size: style.size,
