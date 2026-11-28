@@ -38,18 +38,14 @@ pub struct Key {
 impl Key {
     /// The key that types `c`, with its `code`.
     pub fn char(c: char) -> Self {
-        let code = if c.is_ascii_alphabetic() {
-            format!("Key{}", c.to_ascii_uppercase())
-        } else if c.is_ascii_digit() {
-            format!("Digit{c}")
-        } else if c == ' ' {
-            "Space".to_owned()
-        } else {
-            String::new()
+        let code = match c {
+            ' ' => "Space",
+            c if c.is_ascii_alphanumeric() => crate::keys::code_of(c),
+            _ => "",
         };
         Key {
             key: c.to_string(),
-            code,
+            code: code.to_owned(),
             modifiers: Modifiers {
                 shift: c.is_ascii_uppercase(),
                 ..Modifiers::default()

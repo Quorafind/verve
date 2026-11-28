@@ -43,6 +43,7 @@ mod inner_text;
 mod input;
 mod install;
 mod key_input;
+pub mod keys;
 mod layout_provider;
 mod load;
 mod media;
