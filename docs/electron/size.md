@@ -623,3 +623,16 @@ electron --features jit`:
 
 Neither branch adds a crate or a dependency. The merged tree is measured by the plan check after both merges. The cap (41,943,040) leaves
 about 3.1 MB.
+
+## R3: the refactor gate
+
+Two branches, each measured at its tested tip against `57943d57c` (38,818,816 bytes), with `cargo build --release -p verve-gpui --bin
+electron --features jit`:
+
+- `electron/refactor-r3-paint-input` (the display list's boundary with the plan written down, one key table in `verve_dom::keys` for
+  the GPUI keymap, accelerators and `sendInputEvent`, verve-gpui's first pass): 38,815,744 bytes, −3,072. Merged as `4fe384059`.
+- `electron/refactor-r3-style-2` (one reader per kind of CSS value in `verve_dom::css`, R2's carried items, and five fixes that
+  merging the copies brought out): 38,827,008 bytes, +8,192. The most is `css/transform.rs` and the font-family reader, which keeps
+  the old readings of invalid lists. Merged as `f61697529`.
+
+Neither branch adds a crate or a dependency. The merged tree is measured by the plan check after both merges.
