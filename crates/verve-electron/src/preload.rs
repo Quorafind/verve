@@ -266,15 +266,11 @@ pub(crate) fn prepare(
         && prefs.context_isolation
     {
         match verve_dom::create_world(runtime.context()) {
-            Ok(world) => {
-                setup.preload_world.set(world);
-                // A preload's own `import()` is Node's wherever the realm has Node, though
-                // the page's own scripts import as the web does; a script run in the world from
-                // outside (`executeJavaScriptInIsolatedWorld(999)`) may not import at all.
-                if node_in_realm(prefs) {
-                    verve::set_world_modules(runtime.context(), world, verve::ModuleRules::Node);
-                }
-            }
+            // The world imports by the page realm's rules, as every world did before P27: a
+            // `Node` grant to it let the page borrow it (a module instance the preload loaded,
+            // a handler called beneath the preload's frames). Electron's preload imports Node
+            // modules; ours does not yet (a known difference, P27 状态).
+            Ok(world) => setup.preload_world.set(world),
             Err(error) => {
                 crate::log::stderr!("electron: the preload's world could not be made: {error}")
             }

@@ -164,20 +164,20 @@ fn a_relative_import_resolves_against_the_documents_base() {
     }
 }
 
-/// Electron 39.8.10, a preload in the isolated world (999): its own `import('node:fs')` works,
-/// though the page's world is the web's; a script run in the world from outside may not
-/// `import()` at all.
+/// The preload's world imports by its page realm's rules, which are the web's here. Electron's
+/// preload imports `node:fs`, and a script run in its world from outside is refused every
+/// `import()`; Verve does neither (known differences: giving that world Node let the page
+/// borrow it). It must not be more than the page's own world.
 #[test]
-fn a_preloads_own_import_reaches_node_and_a_script_run_in_its_world_does_not() {
+fn a_preloads_world_imports_no_more_than_the_pages() {
     let out = run(
         "{ nodeIntegration: false, sandbox: false, contextIsolation: true, preload: path.join(__dirname, 'preload.js') }",
         "page.html",
     );
-    assert_eq!(out["pre"], "ok:function", "{out}");
-    let refused = "TypeError: A dynamic import callback was not specified.";
-    for key in ["node:fs", "fs", "./rel.mjs", "data:"] {
-        assert_eq!(out["w999"][key], refused, "999 {key}");
-    }
+    assert_eq!(out["pre"], NODE_FETCH, "{out}");
+    assert_eq!(out["w999"]["node:fs"], NODE_FETCH);
+    assert_eq!(out["w999"]["fs"], FS_BARE);
+    assert_eq!(out["w999"]["data:"], "ok:7");
     // Its page's own world is the web's.
     assert_eq!(out["w0"]["node:fs"], NODE_FETCH);
     assert_eq!(out["w1000"]["node:fs"], NODE_FETCH);
