@@ -157,6 +157,51 @@ fn sends_cookies(fields: &Fields, url: &str, context: &mut Context) -> JsResult<
     })
 }
 
+/// The `redirect` option: how a redirect is dealt with.
+fn redirect_policy(fields: &Fields, context: &mut Context) -> JsResult<Policy> {
+    match fields.string("redirect", context)?.as_deref() {
+        None | Some("follow") => Ok(Policy::Follow),
+        Some("error") => Ok(Policy::Error),
+        Some("manual") => Ok(Policy::Manual),
+        Some(_) => Err(define::error(
+            "redirect mode should be one of follow, error or manual",
+        )),
+    }
+}
+
+/// The `headers` option as `(lower-cased name, name, value)`.
+fn request_headers(
+    fields: &Fields,
+    context: &mut Context,
+) -> JsResult<Vec<(String, String, String)>> {
+    let mut headers = Vec::new();
+    if let Some(given) = fields.object("headers", context)? {
+        for (name, value) in define::entries_of(&given, context)? {
+            validate_header(&js_text(&name), &value, context)?;
+            let text = native::text_of(&value, context)?;
+            headers.push((name.to_ascii_lowercase(), name, text));
+        }
+    }
+    Ok(headers)
+}
+
+/// The session the `session` or `partition` option names; the default session if neither does.
+fn request_session(fields: &Fields, context: &mut Context) -> JsResult<Arc<Session>> {
+    let hub = Arc::clone(&super::shared(context).hub);
+    Ok(match fields.object("session", context)? {
+        Some(object) => {
+            let id = define::id_of(&object.into(), super::session::SESSION, context).ok_or_else(
+                || native::type_error("`session` should be an instance of the Session class"),
+            )?;
+            hub.session_by_id(id).ok_or_else(define::destroyed)?
+        }
+        None => match fields.string("partition", context)? {
+            Some(partition) => hub.session_for(Some(&partition)),
+            None => hub.session_for(None),
+        },
+    })
+}
+
 /// What `parseOptions` of `net-client-request.ts` makes of the constructor's argument.
 fn parse_options(given: &JsValue, context: &mut Context) -> JsResult<Req> {
     let object_given = given.as_object();
@@ -169,24 +214,8 @@ fn parse_options(given: &JsValue, context: &mut Context) -> JsResult<Req> {
         url = Some(compose_url(&fields, context)?);
     }
     let url = url.unwrap_or_default();
-    let policy = match fields.string("redirect", context)?.as_deref() {
-        None | Some("follow") => Policy::Follow,
-        Some("error") => Policy::Error,
-        Some("manual") => Policy::Manual,
-        Some(_) => {
-            return Err(define::error(
-                "redirect mode should be one of follow, error or manual",
-            ));
-        }
-    };
-    let mut headers = Vec::new();
-    if let Some(given) = fields.object("headers", context)? {
-        for (name, value) in define::entries_of(&given, context)? {
-            validate_header(&js_text(&name), &value, context)?;
-            let text = native::text_of(&value, context)?;
-            headers.push((name.to_ascii_lowercase(), name, text));
-        }
-    }
+    let policy = redirect_policy(&fields, context)?;
+    let headers = request_headers(&fields, context)?;
     let parsed = native::construct_global(context, "URL", &[js_text(&url)])
         .map_err(|_| native::coded_type_error(context, "Invalid URL", "ERR_INVALID_URL"))?;
     let protocol = native::text_of(&get(&parsed.into(), "protocol", context)?, context)?;
@@ -195,19 +224,7 @@ fn parse_options(given: &JsValue, context: &mut Context) -> JsResult<Req> {
             "ClientRequest only supports http: and https: protocols",
         ));
     }
-    let hub = Arc::clone(&super::shared(context).hub);
-    let session = match fields.object("session", context)? {
-        Some(object) => {
-            let id = define::id_of(&object.into(), super::session::SESSION, context).ok_or_else(
-                || native::type_error("`session` should be an instance of the Session class"),
-            )?;
-            hub.session_by_id(id).ok_or_else(define::destroyed)?
-        }
-        None => match fields.string("partition", context)? {
-            Some(partition) => hub.session_for(Some(&partition)),
-            None => hub.session_for(None),
-        },
-    };
+    let session = request_session(&fields, context)?;
     let method = fields
         .string("method", context)?
         .unwrap_or_else(|| "GET".into());
