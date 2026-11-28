@@ -662,3 +662,12 @@ cache's wiring (`hub/code_cache.rs`). No new crate. The merged tree (P27 and thi
 bytes, +84,992 bytes. Most of it is the memory trace (`VERVE_TRACE_MEMORY`: the working-set walk, the thread census, the counters) and
 the phase tags, which are compiled into every build; the counting allocator (`alloc-trace`) is a feature and is not. Putting the trace
 behind a feature is a candidate for R4. No new crate. The cap (41,943,040) leaves 2,993,664 bytes.
+
+## P37: list markers
+
+`electron/p37-list-markers` merged on `docs/electron-plan` (after P38 and P39 were planned; its base f5a0d3e9d, 38,949,376 bytes) as
+the merge above this note. Its tested tip makes the release `electron.exe` 38,993,408 bytes, +44,032 bytes against a budget of
+40 KiB (40,960). The first three rounds landed at 40,960 exactly; the fourth added the closed `details` and paid for most of it with
+two trims (the Latin alphabets made by a generator, the list of known numbering types dropped). The 3,072 bytes over are the
+review's scope: the disclosure triangles, the `summary` rules, the closed `details`, counting gated on what it reads. No new crate.
+The cap (41,943,040) leaves 2,949,632 bytes.

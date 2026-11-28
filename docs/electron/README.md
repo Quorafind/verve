@@ -170,7 +170,7 @@ M4 交付      P40 npm 包与发行布局   P41 兼容矩阵与真实应用   P4
 | [P34](packages/P34-gpui-shell.md) | Shell：窗口管理 | P02 | | M |
 | [P35](packages/P35-gpui-media.md) | 图片 / SVG / canvas 表面 | P30 P25 | ✓ | M |
 | [P36](packages/P36-element-geometry.md) | 元素几何：`client*`、`offset*`、`offsetParent` | P30 P31 | ✓ | S |
-| [P37](packages/P37-list-markers.md) | 列表标记：`::marker` 盒、`list-style`、`list-item` 计数器 | P30 P31 P33 | | M |
+| [P37](packages/P37-list-markers.md) | 列表标记：`::marker` 盒、`list-style`、`list-item` 计数器 | P30 P31 P33 | ✓ | M |
 | [P38](packages/P38-generated-boxes.md) | 生成内容盒：`::before`/`::after` 按 `display`、`position` 与盒属性成盒 | P30 P31 P33 P37 | | M |
 | [P39](packages/P39-logical-properties.md) | 逻辑属性：`*-inline-*`、`*-block-*`、`inset-inline`、逻辑圆角、`float`/`clear` 的逻辑值 | P22 P30 P37 | | M |
 | [P40](packages/P40-npm-dist.md) | npm 包与发行布局 | P10 | ✓ | M |
