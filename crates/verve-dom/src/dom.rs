@@ -12,170 +12,27 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::field::Draft;
 use crate::input::LastInput;
 
 mod attr_ids;
+mod attrs;
 mod edit;
+mod fields;
 pub(crate) mod marks;
 mod names;
+mod node;
 mod ranges;
 mod reclaim;
 mod shadow;
 
 pub(crate) use edit::Edit;
 pub use names::{camel_name, css_name, parse_style};
+pub use node::{Namespace, Node, NodeId, NodeKind};
 pub(crate) use ranges::{Contents, Ranges, utf16_len};
 pub use ranges::{Direction, RangeData, RangeError};
 use shadow::Shadows;
 pub(crate) use shadow::is_custom_element_name;
 pub use shadow::{Shadow, ShadowMode, SlotAssignment};
-
-/// 节点编号保持 32 位：低 24 位是槽位，高 8 位是代数；代数耗尽的槽位不再复用。
-pub type NodeId = u32;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NodeKind {
-    Document,
-    /// An element, by its tag in lower case (SVG's mixed-case names are given back their case
-    /// when written out; see `html`).
-    Element(String),
-    Text(String),
-    /// `<!-- … -->`: in the tree, never drawn — what frameworks anchor their blocks to.
-    Comment(String),
-    Fragment,
-    /// `<!DOCTYPE html>`, by its name.
-    Doctype(String),
-}
-
-/// The namespace an element is in, as `namespaceURI` answers it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Namespace {
-    #[default]
-    Html,
-    Svg,
-    MathMl,
-    /// Some other namespace `createElementNS` was given; written out as an HTML element.
-    Other,
-}
-
-impl Namespace {
-    pub const HTML: &'static str = "http://www.w3.org/1999/xhtml";
-    pub const SVG: &'static str = "http://www.w3.org/2000/svg";
-    pub const MATHML: &'static str = "http://www.w3.org/1998/Math/MathML";
-
-    pub fn from_uri(uri: Option<&str>) -> Self {
-        match uri {
-            None | Some("") | Some(Self::HTML) => Self::Html,
-            Some(Self::SVG) => Self::Svg,
-            Some(Self::MATHML) => Self::MathMl,
-            Some(_) => Self::Other,
-        }
-    }
-
-    pub fn uri(self) -> Option<&'static str> {
-        match self {
-            Self::Html => Some(Self::HTML),
-            Self::Svg => Some(Self::SVG),
-            Self::MathMl => Some(Self::MATHML),
-            Self::Other => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Node {
-    pub kind: NodeKind,
-    pub namespace: Namespace,
-    pub parent: Option<NodeId>,
-    pub children: Vec<NodeId>,
-    /// Every attribute but `class` and `style`, in the order they were first set.
-    pub attrs: Vec<(String, String)>,
-    pub classes: Vec<String>,
-    /// The inline style, as `style="…"` would hold it: property names in their CSS spelling,
-    /// with whether each was declared `!important`.
-    pub style: Vec<(String, String)>,
-    /// The inline declarations marked `!important`.
-    pub important: Vec<String>,
-    /// What is typed into an `<input>` or a `<textarea>`, with its caret and selection.
-    pub draft: Option<Draft>,
-    /// The field's value was set or typed: its `value` attribute is only its default now.
-    pub dirty_value: bool,
-    pub checked: bool,
-    /// `checked` was set or clicked: the `checked` attribute is only its default now.
-    pub dirty_checked: bool,
-    /// A checkbox's `indeterminate`: shown as a dash, until a click or a script clears it.
-    pub indeterminate: bool,
-    /// A `<select>`'s chosen option, by its place among the options; `None` until one is
-    /// chosen, when the first (or the one marked `selected`) is.
-    pub selected: Option<usize>,
-}
-
-impl Node {
-    fn new(kind: NodeKind) -> Self {
-        let draft = match &kind {
-            NodeKind::Element(tag) if tag == "input" || tag == "textarea" => Some(Draft::default()),
-            _ => None,
-        };
-        Self {
-            kind,
-            namespace: Namespace::Html,
-            parent: None,
-            children: Vec::new(),
-            attrs: Vec::new(),
-            classes: Vec::new(),
-            style: Vec::new(),
-            important: Vec::new(),
-            draft,
-            dirty_value: false,
-            checked: false,
-            dirty_checked: false,
-            indeterminate: false,
-            selected: None,
-        }
-    }
-
-    pub fn tag(&self) -> Option<&str> {
-        match &self.kind {
-            NodeKind::Element(tag) => Some(tag),
-            _ => None,
-        }
-    }
-
-    pub fn is_element(&self) -> bool {
-        matches!(self.kind, NodeKind::Element(_))
-    }
-
-    pub fn is_text(&self) -> bool {
-        matches!(self.kind, NodeKind::Text(_))
-    }
-
-    pub fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.as_str())
-    }
-
-    pub fn has_class(&self, class: &str) -> bool {
-        self.classes.iter().any(|c| c == class)
-    }
-
-    pub fn style_value(&self, property: &str) -> Option<&str> {
-        self.style
-            .iter()
-            .find(|(key, _)| key == property)
-            .map(|(_, value)| value.as_str())
-    }
-
-    /// The text of a text node or a comment.
-    pub fn data(&self) -> Option<&str> {
-        match &self.kind {
-            NodeKind::Text(text) | NodeKind::Comment(text) => Some(text),
-            _ => None,
-        }
-    }
-}
 
 /// One place in the arena: the node living there, and how many nodes have lived there before
 /// it — so an id kept past its node's life names nothing rather than its successor.
@@ -1195,339 +1052,6 @@ impl Dom {
         }
     }
 
-    pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
-        let name = if self.get(id).is_some_and(|n| n.namespace == Namespace::Html) {
-            name.to_ascii_lowercase()
-        } else {
-            name.to_owned()
-        };
-        let old = if self.record_mutations || self.watch_attrs {
-            self.get_attr(id, &name)
-        } else {
-            None
-        };
-        let Some(node) = self.node_mut(id) else {
-            return;
-        };
-        match name.as_str() {
-            "class" => {
-                node.classes = value.split_whitespace().map(str::to_owned).collect();
-                // An empty `class=""` is an attribute still.
-                upsert(&mut node.attrs, "class", "");
-            }
-            "style" => {
-                let (style, important) = parse_style(value);
-                node.style = style;
-                node.important = important;
-                upsert(&mut node.attrs, "style", "");
-            }
-            "value" if node.draft.is_some() => {
-                // The default value: what the field shows until something is typed or set.
-                upsert(&mut node.attrs, &name, value);
-                if !node.dirty_value {
-                    node.draft = Some(Draft::new(value));
-                }
-            }
-            "checked" if node.tag() == Some("input") => {
-                upsert(&mut node.attrs, &name, value);
-                if !node.dirty_checked {
-                    node.checked = true;
-                }
-            }
-            _ => upsert(&mut node.attrs, &name, value),
-        }
-        self.note_slot_input(Some(&name));
-        self.mark(id);
-        self.log_attr(id, &name, old.clone(), Some(value.to_owned()));
-        self.record(Mutation::Attributes {
-            target: id,
-            name,
-            old,
-        });
-    }
-
-    fn log_attr(&mut self, id: NodeId, name: &str, old: Option<String>, new: Option<String>) {
-        if self.watch_attrs {
-            let name = name.to_owned();
-            self.attr_log.push(AttrChange {
-                node: id,
-                name,
-                old,
-                new,
-            });
-        }
-    }
-
-    pub fn remove_attr(&mut self, id: NodeId, name: &str) {
-        let name = if self.get(id).is_some_and(|n| n.namespace == Namespace::Html) {
-            name.to_ascii_lowercase()
-        } else {
-            name.to_owned()
-        };
-        let old = self.get_attr(id, &name);
-        if old.is_none() {
-            return;
-        }
-        self.attr_ids.forget(id, &name);
-        if let Some(node) = self.node_mut(id) {
-            match name.as_str() {
-                "class" => node.classes.clear(),
-                "style" => {
-                    node.style.clear();
-                    node.important.clear();
-                }
-                "checked" if node.tag() == Some("input") && !node.dirty_checked => {
-                    node.checked = false
-                }
-                _ => {}
-            }
-            node.attrs.retain(|(key, _)| *key != name);
-            self.mark(id);
-        }
-        self.note_slot_input(Some(&name));
-        self.log_attr(id, &name, old.clone(), None);
-        self.record(Mutation::Attributes {
-            target: id,
-            name,
-            old,
-        });
-    }
-
-    /// The attribute as `getAttribute` answers it, `class` and `style` included.
-    pub fn get_attr(&self, id: NodeId, name: &str) -> Option<String> {
-        let node = self.get(id)?;
-        let lower;
-        let name = if node.namespace == Namespace::Html {
-            lower = name.to_ascii_lowercase();
-            lower.as_str()
-        } else {
-            name
-        };
-        match name {
-            "class" => node.attr("class").map(|_| node.classes.join(" ")),
-            "style" => node.attr("style").map(|_| style_text(node)),
-            other => node.attr(other).map(str::to_owned),
-        }
-    }
-
-    /// Every attribute, `class` and `style` as their text, in the order they were set.
-    pub fn attributes(&self, id: NodeId) -> Vec<(String, String)> {
-        let Some(node) = self.get(id) else {
-            return Vec::new();
-        };
-        node.attrs
-            .iter()
-            .map(|(key, value)| match key.as_str() {
-                "class" => (key.clone(), node.classes.join(" ")),
-                "style" => (key.clone(), style_text(node)),
-                _ => (key.clone(), value.clone()),
-            })
-            .collect()
-    }
-
-    /// Changes the classes with `f`, as one change to the `class` attribute.
-    pub fn change_classes(&mut self, id: NodeId, f: impl FnOnce(&mut Vec<String>)) {
-        let old = self.get_attr(id, "class");
-        let Some(node) = self.node_mut(id) else {
-            return;
-        };
-        let before = node.classes.clone();
-        f(&mut node.classes);
-        if node.classes == before && node.attr("class").is_some() {
-            return;
-        }
-        upsert(&mut node.attrs, "class", "");
-        self.mark(id);
-        self.record(Mutation::Attributes {
-            target: id,
-            name: "class".into(),
-            old,
-        });
-    }
-
-    pub fn add_class(&mut self, id: NodeId, class: &str) {
-        if class.is_empty() {
-            return;
-        }
-        self.change_classes(id, |classes| {
-            if !classes.iter().any(|c| c == class) {
-                classes.push(class.to_owned());
-            }
-        });
-    }
-
-    pub fn remove_class(&mut self, id: NodeId, class: &str) {
-        if !self.get(id).is_some_and(|n| n.has_class(class)) {
-            return;
-        }
-        self.change_classes(id, |classes| classes.retain(|c| c != class));
-    }
-
-    /// Sets one inline property — an empty value takes it away — as `style.setProperty` does.
-    pub fn set_style(&mut self, id: NodeId, property: &str, value: &str) {
-        self.set_style_important(id, property, value, false);
-    }
-
-    pub fn set_style_important(
-        &mut self,
-        id: NodeId,
-        property: &str,
-        value: &str,
-        important: bool,
-    ) {
-        let old = self.get_attr(id, "style");
-        let Some(node) = self.node_mut(id) else {
-            return;
-        };
-        if value.is_empty() {
-            if node.style_value(property).is_none() {
-                return;
-            }
-            node.style.retain(|(k, _)| k != property);
-            node.important.retain(|k| k != property);
-        } else {
-            if node.style_value(property) == Some(value)
-                && node.important.iter().any(|k| k == property) == important
-            {
-                return;
-            }
-            upsert(&mut node.style, property, value);
-            node.important.retain(|k| k != property);
-            if important {
-                node.important.push(property.to_owned());
-            }
-        }
-        upsert(&mut node.attrs, "style", "");
-        self.mark(id);
-        self.record(Mutation::Attributes {
-            target: id,
-            name: "style".into(),
-            old,
-        });
-    }
-
-    /// What is in a field: the typed text of an `<input>` or `<textarea>`, the chosen option's
-    /// value of a `<select>`.
-    pub fn value(&self, id: NodeId) -> String {
-        let Some(node) = self.get(id) else {
-            return String::new();
-        };
-        if node.tag() == Some("textarea") && !node.dirty_value {
-            return self.text_content(id);
-        }
-        // A range keeps what was set in its draft apart from the default in its attribute.
-        if node.tag() == Some("input") && crate::bind::element::input_type(self, id) == "range" {
-            return self.range_value(id);
-        }
-        if let Some(draft) = &node.draft {
-            return draft.text().to_owned();
-        }
-        if node.tag() == Some("select") {
-            return self
-                .selected_option(id)
-                .map(|option| self.option_value(option))
-                .unwrap_or_default();
-        }
-        node.attr("value").unwrap_or_default().to_owned()
-    }
-
-    /// Sets what is in a field, as setting `value` does: the caret goes to the end. Answers
-    /// whether it changed.
-    pub fn set_value(&mut self, id: NodeId, value: &str) -> bool {
-        if self.get(id).and_then(|n| n.tag()) == Some("select") {
-            let options = self.options(id);
-            let index = options.iter().position(|o| self.option_value(*o) == value);
-            let changed = self.get(id).and_then(|n| n.selected) != index || index.is_none();
-            if let Some(node) = self.node_mut(id) {
-                node.selected = index.or(Some(usize::MAX));
-            }
-            self.mark(id);
-            return changed;
-        }
-        let Some(node) = self.node_mut(id) else {
-            return false;
-        };
-        let changed = match &mut node.draft {
-            Some(draft) => {
-                let changed = draft.text() != value;
-                if changed {
-                    let mut fresh = Draft::new(value);
-                    fresh.place(value.len());
-                    *draft = fresh;
-                }
-                node.dirty_value = true;
-                changed
-            }
-            None => {
-                let changed = node.attr("value") != Some(value);
-                upsert(&mut node.attrs, "value", value);
-                changed
-            }
-        };
-        if changed {
-            self.mark(id);
-        }
-        changed
-    }
-
-    /// A `<select>`'s options, in order: its own and those in its `<optgroup>`s.
-    pub fn options(&self, id: NodeId) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        for child in self.children(id) {
-            match self.get(*child).and_then(Node::tag) {
-                Some("option") => out.push(*child),
-                Some("optgroup") => out.extend(
-                    self.children(*child)
-                        .iter()
-                        .copied()
-                        .filter(|c| self.get(*c).and_then(Node::tag) == Some("option")),
-                ),
-                _ => {}
-            }
-        }
-        out
-    }
-
-    /// The options a list shows: all of them but the ones with the `hidden` attribute.
-    pub fn listed_options(&self, select: NodeId) -> Vec<NodeId> {
-        let mut options = self.options(select);
-        options.retain(|option| {
-            self.get(*option)
-                .is_some_and(|n| n.attr("hidden").is_none())
-        });
-        options
-    }
-
-    /// Whether an option cannot be chosen: it is disabled, or its `<optgroup>` is.
-    pub fn option_disabled(&self, option: NodeId) -> bool {
-        let has = |id: NodeId| self.get(id).is_some_and(|n| n.attr("disabled").is_some());
-        has(option)
-            || self.parent(option).is_some_and(|parent| {
-                self.get(parent).and_then(Node::tag) == Some("optgroup") && has(parent)
-            })
-    }
-
-    /// An option's value: its `value` attribute, or its text.
-    pub fn option_value(&self, option: NodeId) -> String {
-        self.get(option).and_then(|n| n.attr("value")).map_or_else(
-            || self.text_content(option).trim().to_owned(),
-            str::to_owned,
-        )
-    }
-
-    /// Whether `option` is chosen, as a `multiple` select or a drop-down holds it.
-    pub fn option_chosen(&self, option: NodeId) -> bool {
-        crate::bind::element::option_selected(self, option)
-    }
-
-    /// Chooses the `index`th option of a `<select>`.
-    pub fn select_index(&mut self, select: NodeId, index: Option<usize>) {
-        if let Some(node) = self.node_mut(select) {
-            node.selected = Some(index.unwrap_or(usize::MAX));
-        }
-        self.mark(select);
-    }
-
     /// Every element under `root`, in document order, `root` itself left out.
     pub fn descendants(&self, root: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
@@ -1592,27 +1116,45 @@ impl Dom {
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> Option<NodeId> {
         let copy = self.clone_one(id)?;
         if deep {
-            // A loop, not a recursion: a tree of any depth is copied.
-            let mut stack = vec![(id, copy)];
-            while let Some((from, to)) = stack.pop() {
-                let children = self.children(from).to_vec();
-                let mut copies = Vec::with_capacity(children.len());
-                for child in children {
-                    if let Some(made) = self.clone_one(child) {
-                        if let Some(node) = self.node_mut(made) {
-                            node.parent = Some(to);
-                        }
-                        self.roots.remove(&made);
-                        copies.push(made);
-                        stack.push((child, made));
-                    }
-                }
-                if let Some(node) = self.node_mut(to) {
-                    node.children = copies;
-                }
-            }
+            self.clone_descendants(id, copy);
         }
         Some(copy)
+    }
+
+    /// Copies what is under `from` to under `to`. A loop, not a recursion: a tree of any depth is
+    /// copied.
+    fn clone_descendants(&mut self, from: NodeId, to: NodeId) {
+        let mut stack = vec![(from, to)];
+        while let Some((from, to)) = stack.pop() {
+            let copies = self.clone_children(from, to, &mut stack);
+            if let Some(node) = self.node_mut(to) {
+                node.children = copies;
+            }
+        }
+    }
+
+    /// Copies the children of `from` as the children of `to` (the copies get `to` as their
+    /// parent), and queues each pair of original and copy on `stack` to be copied in turn.
+    fn clone_children(
+        &mut self,
+        from: NodeId,
+        to: NodeId,
+        stack: &mut Vec<(NodeId, NodeId)>,
+    ) -> Vec<NodeId> {
+        let children = self.children(from).to_vec();
+        let mut copies = Vec::with_capacity(children.len());
+        for child in children {
+            let Some(made) = self.clone_one(child) else {
+                continue;
+            };
+            if let Some(node) = self.node_mut(made) {
+                node.parent = Some(to);
+            }
+            self.roots.remove(&made);
+            copies.push(made);
+            stack.push((child, made));
+        }
+        copies
     }
 
     /// A copy of the node alone, in no tree.
@@ -1660,28 +1202,6 @@ impl Dom {
     pub fn is_empty(&self) -> bool {
         self.live == 0
     }
-}
-
-fn upsert(list: &mut Vec<(String, String)>, key: &str, value: &str) {
-    match list.iter_mut().find(|(k, _)| k == key) {
-        Some(entry) => entry.1 = value.to_owned(),
-        None => list.push((key.to_owned(), value.to_owned())),
-    }
-}
-
-/// The inline style as `style="…"` writes it.
-fn style_text(node: &Node) -> String {
-    node.style
-        .iter()
-        .map(|(k, v)| {
-            if node.important.contains(k) {
-                format!("{k}: {v} !important;")
-            } else {
-                format!("{k}: {v};")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 #[cfg(test)]

@@ -206,8 +206,7 @@ impl Document {
         let changed =
             crate::bind::node::with_dom(runtime.context(), |dom| dom.set_range(range, wanted));
         if changed {
-            self.fire(runtime, range, "Event", "input", &[]);
-            self.fire(runtime, range, "Event", "change", &[]);
+            self.fire_input_and_change(runtime, range);
         }
         runtime.run_microtasks();
         true

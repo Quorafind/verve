@@ -189,8 +189,7 @@ impl Document {
             return;
         }
         hold(context, node, paths);
-        self.fire(runtime, node, "Event", "input", &[]);
-        self.fire(runtime, node, "Event", "change", &[]);
+        self.fire_input_and_change(runtime, node);
         runtime.run_microtasks();
     }
 

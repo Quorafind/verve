@@ -265,7 +265,23 @@ fn next_var(value: &str, from: usize) -> Option<usize> {
 }
 
 pub(super) fn resolve_custom(custom: &HashMap<String, String>) -> HashMap<String, String> {
-    let dependencies: HashMap<String, Vec<String>> = custom
+    let dependencies = var_dependencies(custom);
+    let order = finishing_order(custom, &dependencies);
+    let invalid = cyclic_names(&order, &dependencies);
+    let mut resolved = HashMap::new();
+    for name in order {
+        if !invalid.contains(&name)
+            && let Some(value) = substitute(&custom[&name], &resolved, 0)
+        {
+            resolved.insert(name, value);
+        }
+    }
+    resolved
+}
+
+/// For each custom property, the custom properties its value reads through `var()`.
+fn var_dependencies(custom: &HashMap<String, String>) -> HashMap<String, Vec<String>> {
+    custom
         .iter()
         .map(|(name, value)| {
             let mut dependencies = Vec::new();
@@ -279,30 +295,52 @@ pub(super) fn resolve_custom(custom: &HashMap<String, String>) -> HashMap<String
             }
             (name.clone(), dependencies)
         })
-        .collect();
+        .collect()
+}
+
+/// The names in the order a depth-first walk over `dependencies` finishes them: what a name
+/// reads before it, unless they read each other.
+fn finishing_order(
+    custom: &HashMap<String, String>,
+    dependencies: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
     let mut visited = HashSet::new();
     let mut order = Vec::new();
     for name in custom.keys() {
-        if !visited.insert(name.clone()) {
-            continue;
-        }
-        let mut stack = vec![(name.clone(), 0)];
-        while let Some((name, index)) = stack.last().cloned() {
-            if let Some(next) = dependencies[&name].get(index) {
-                stack.last_mut().expect("the stack was just read from").1 += 1;
-                if visited.insert(next.clone()) {
-                    stack.push((next.clone(), 0));
-                }
-            } else {
-                stack.pop();
-                order.push(name);
-            }
+        if visited.insert(name.clone()) {
+            finish_from(name, dependencies, &mut visited, &mut order);
         }
     }
-    // Walk back over the whole strongly connected component, not only the path one back edge
-    // came along.
+    order
+}
+
+/// The depth-first walk from `start`: each name is pushed on `order` once all it reads is.
+fn finish_from(
+    start: &str,
+    dependencies: &HashMap<String, Vec<String>>,
+    visited: &mut HashSet<String>,
+    order: &mut Vec<String>,
+) {
+    let mut stack = vec![(start.to_owned(), 0)];
+    while let Some((name, index)) = stack.last().cloned() {
+        let Some(next) = dependencies[&name].get(index) else {
+            stack.pop();
+            order.push(name);
+            continue;
+        };
+        stack.last_mut().expect("the stack was just read from").1 += 1;
+        if visited.insert(next.clone()) {
+            stack.push((next.clone(), 0));
+        }
+    }
+}
+
+/// The names that read themselves, directly or through others: each strongly connected component
+/// of more than one name, or of one that reads itself. Walks back over the whole component, not
+/// only the path one back edge came along.
+fn cyclic_names(order: &[String], dependencies: &HashMap<String, Vec<String>>) -> HashSet<String> {
     let mut reversed = HashMap::<String, Vec<String>>::new();
-    for (name, dependencies) in &dependencies {
+    for (name, dependencies) in dependencies {
         for dependency in dependencies {
             reversed
                 .entry(dependency.clone())
@@ -310,37 +348,38 @@ pub(super) fn resolve_custom(custom: &HashMap<String, String>) -> HashMap<String
                 .push(name.clone());
         }
     }
-    visited.clear();
+    let mut visited = HashSet::new();
     let mut invalid = HashSet::new();
     for name in order.iter().rev() {
         if !visited.insert(name.clone()) {
             continue;
         }
-        let mut component = Vec::new();
-        let mut stack = vec![name.clone()];
-        while let Some(at) = stack.pop() {
-            component.push(at.clone());
-            if let Some(next) = reversed.get(&at) {
-                for next in next {
-                    if visited.insert(next.clone()) {
-                        stack.push(next.clone());
-                    }
-                }
-            }
-        }
+        let component = component_of(name, &reversed, &mut visited);
         if component.len() > 1 || dependencies[name].contains(name) {
             invalid.extend(component);
         }
     }
-    let mut resolved = HashMap::new();
-    for name in order {
-        if !invalid.contains(&name)
-            && let Some(value) = substitute(&custom[&name], &resolved, 0)
-        {
-            resolved.insert(name, value);
+    invalid
+}
+
+/// Everything that can reach `start` by reading, not yet `visited`: its strongly connected
+/// component, when the walk goes in finishing order.
+fn component_of(
+    start: &str,
+    reversed: &HashMap<String, Vec<String>>,
+    visited: &mut HashSet<String>,
+) -> Vec<String> {
+    let mut component = Vec::new();
+    let mut stack = vec![start.to_owned()];
+    while let Some(at) = stack.pop() {
+        component.push(at.clone());
+        for next in reversed.get(&at).into_iter().flatten() {
+            if visited.insert(next.clone()) {
+                stack.push(next.clone());
+            }
         }
     }
-    resolved
+    component
 }
 
 pub(super) fn substitute(

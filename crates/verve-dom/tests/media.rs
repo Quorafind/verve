@@ -1,5 +1,10 @@
 //! 媒体矩阵只注入真实宿主回执，不靠计时器模拟解码或播放。
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers outside a `#[test]` build fixtures; a failure there is the test failing"
+)]
+
 mod common;
 
 use common::{Page, on_page};

@@ -12,8 +12,11 @@
 //!
 //! Lifted from su-editor's Obsidian host.
 
+mod entities;
 mod markup;
 mod write;
+
+use entities::named;
 use markup::{Tag, cdata, comment, declaration};
 pub use write::{inner, inner_xml, outer, outer_xml};
 
@@ -330,7 +333,11 @@ impl Parser {
                 {
                     // What belongs in `<head>` before the body goes there, whether or not
                     // `<head>` was written; once there, it stays (this arm, not the next).
-                    #[allow(clippy::collapsible_if, clippy::collapsible_match)]
+                    #[allow(
+                        clippy::collapsible_if,
+                        clippy::collapsible_match,
+                        reason = "a guard on the arm would send a tag met with `<head>` already open on to the next arm, which opens the body"
+                    )]
                     if stack[0].id != head {
                         stack.truncate(1);
                         stack[0] = Open {
@@ -492,7 +499,7 @@ fn open_element<'a>(
     let (name, attrs, rest) = (start.name, start.attrs, start.rest);
     let namespace = namespace_of(stack, name);
     if namespace == Namespace::Html {
-        imply_end_tags(dom, stack, name);
+        imply_end_tags(stack, name);
     }
     // Rows written straight into a table are in a body of it.
     if namespace == Namespace::Html
@@ -625,8 +632,7 @@ fn find_end_tag(text: &str, name: &str) -> usize {
 }
 
 /// Closes what starting `tag` implies is over.
-fn imply_end_tags(dom: &Dom, stack: &mut Vec<Open>, tag: &str) {
-    let _ = dom;
+fn imply_end_tags(stack: &mut Vec<Open>, tag: &str) {
     let open = |stack: &Vec<Open>, names: &[&str], fence: &[&str]| -> Option<usize> {
         for (i, o) in stack.iter().enumerate().rev() {
             if i == 0 {
@@ -959,172 +965,6 @@ pub fn decode(text: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-fn named(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "amp" => "&",
-        "lt" => "<",
-        "gt" => ">",
-        "quot" => "\"",
-        "apos" => "'",
-        "nbsp" => "\u{a0}",
-        "copy" => "©",
-        "reg" => "®",
-        "trade" => "™",
-        "hellip" => "…",
-        "mdash" => "—",
-        "ndash" => "–",
-        "lsquo" => "‘",
-        "rsquo" => "’",
-        "sbquo" => "‚",
-        "ldquo" => "“",
-        "rdquo" => "”",
-        "bdquo" => "„",
-        "laquo" => "«",
-        "raquo" => "»",
-        "lsaquo" => "‹",
-        "rsaquo" => "›",
-        "bull" => "•",
-        "middot" => "·",
-        "deg" => "°",
-        "plusmn" => "±",
-        "times" => "×",
-        "divide" => "÷",
-        "minus" => "−",
-        "frac12" => "½",
-        "frac14" => "¼",
-        "frac34" => "¾",
-        "sup1" => "¹",
-        "sup2" => "²",
-        "sup3" => "³",
-        "micro" => "µ",
-        "para" => "¶",
-        "sect" => "§",
-        "cent" => "¢",
-        "pound" => "£",
-        "yen" => "¥",
-        "euro" => "€",
-        "curren" => "¤",
-        "iexcl" => "¡",
-        "iquest" => "¿",
-        "shy" => "\u{ad}",
-        "zwj" => "\u{200d}",
-        "zwnj" => "\u{200c}",
-        "lrm" => "\u{200e}",
-        "rlm" => "\u{200f}",
-        "ensp" => "\u{2002}",
-        "emsp" => "\u{2003}",
-        "thinsp" => "\u{2009}",
-        "larr" => "←",
-        "rarr" => "→",
-        "uarr" => "↑",
-        "darr" => "↓",
-        "harr" => "↔",
-        "lArr" => "⇐",
-        "rArr" => "⇒",
-        "hArr" => "⇔",
-        "le" => "≤",
-        "ge" => "≥",
-        "ne" => "≠",
-        "asymp" => "≈",
-        "equiv" => "≡",
-        "infin" => "∞",
-        "sum" => "∑",
-        "prod" => "∏",
-        "radic" => "√",
-        "part" => "∂",
-        "nabla" => "∇",
-        "isin" => "∈",
-        "notin" => "∉",
-        "cap" => "∩",
-        "cup" => "∪",
-        "and" => "∧",
-        "or" => "∨",
-        "forall" => "∀",
-        "exist" => "∃",
-        "empty" => "∅",
-        "prime" => "′",
-        "Prime" => "″",
-        "dagger" => "†",
-        "Dagger" => "‡",
-        "permil" => "‰",
-        "loz" => "◊",
-        "spades" => "♠",
-        "clubs" => "♣",
-        "hearts" => "♥",
-        "diams" => "♦",
-        "check" => "✓",
-        "alpha" => "α",
-        "beta" => "β",
-        "gamma" => "γ",
-        "delta" => "δ",
-        "epsilon" => "ε",
-        "lambda" => "λ",
-        "mu" => "μ",
-        "pi" => "π",
-        "sigma" => "σ",
-        "tau" => "τ",
-        "phi" => "φ",
-        "omega" => "ω",
-        "Delta" => "Δ",
-        "Sigma" => "Σ",
-        "Omega" => "Ω",
-        "Pi" => "Π",
-        "aacute" => "á",
-        "eacute" => "é",
-        "iacute" => "í",
-        "oacute" => "ó",
-        "uacute" => "ú",
-        "agrave" => "à",
-        "egrave" => "è",
-        "ograve" => "ò",
-        "auml" => "ä",
-        "euml" => "ë",
-        "ouml" => "ö",
-        "uuml" => "ü",
-        "Auml" => "Ä",
-        "Ouml" => "Ö",
-        "Uuml" => "Ü",
-        "szlig" => "ß",
-        "ntilde" => "ñ",
-        "ccedil" => "ç",
-        "acirc" => "â",
-        "ecirc" => "ê",
-        "ocirc" => "ô",
-        "aring" => "å",
-        "aelig" => "æ",
-        "oslash" => "ø",
-        "Eacute" => "É",
-        "tab" | "Tab" => "\t",
-        "NewLine" => "\n",
-        "colon" => ":",
-        "comma" => ",",
-        "period" => ".",
-        "excl" => "!",
-        "quest" => "?",
-        "num" => "#",
-        "dollar" => "$",
-        "percnt" => "%",
-        "lpar" => "(",
-        "rpar" => ")",
-        "ast" => "*",
-        "plus" => "+",
-        "sol" => "/",
-        "bsol" => "\\",
-        "semi" => ";",
-        "equals" => "=",
-        "lsqb" | "lbrack" => "[",
-        "rsqb" | "rbrack" => "]",
-        "lcub" | "lbrace" => "{",
-        "rcub" | "rbrace" => "}",
-        "verbar" | "vert" => "|",
-        "Hat" => "^",
-        "grave" => "`",
-        "lowbar" => "_",
-        "commat" => "@",
-        _ => return None,
-    })
 }
 
 fn escape(text: &str, attribute: bool) -> String {

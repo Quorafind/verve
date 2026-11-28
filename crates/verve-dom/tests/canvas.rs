@@ -3,7 +3,10 @@
 //! these compare against values worked out from the HTML specification.
 
 #![cfg(feature = "canvas")]
-#![allow(clippy::unwrap_used)]
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers outside a `#[test]` build fixtures; a failure there is the test failing"
+)]
 
 mod common;
 

@@ -8,8 +8,8 @@ use verve::native::{
 
 use super::node::{PARENT_NODE_ACCESSORS, PARENT_NODE_METHODS, read_dom, with_dom, wrap, wrap_opt};
 use super::{
-    Accessor, Kind, Method, WebIdlClass, constructor_of, dom_error, extend_prototype,
-    handle_instance, native_instance, node_id, node_of, opt_string, webidl_class,
+    Accessor, Kind, Method, WebIdlClass, dom_error, extend_prototype, handle_instance,
+    native_instance, node_id, node_of, opt_string, webidl_class,
 };
 use crate::dom::{Dom, Namespace, NodeId, NodeKind};
 use crate::state::shared;
@@ -788,6 +788,12 @@ const IMPLEMENTATION_METHODS: &[Method] = &[
 ];
 
 pub fn install(context: &mut Context) -> JsResult<()> {
+    install_documents(context)?;
+    install_parser_classes(context)?;
+    Ok(())
+}
+
+fn install_documents(context: &mut Context) -> JsResult<()> {
     let (_, document) = webidl_class(
         context,
         WebIdlClass {
@@ -829,6 +835,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             },
         )?;
     }
+    Ok(())
+}
+
+fn install_parser_classes(context: &mut Context) -> JsResult<()> {
     webidl_class(
         context,
         WebIdlClass {
@@ -872,6 +882,5 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             global: true,
         },
     )?;
-    let _ = constructor_of;
     Ok(())
 }

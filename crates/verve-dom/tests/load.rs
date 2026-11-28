@@ -3,6 +3,11 @@
 //! (Electron 39.8.10, Chromium 142.0.7444.265, `loadFile` in a hidden window), which the
 //! expected logs below are copied from.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers outside a `#[test]` build fixtures; a failure there is the test failing"
+)]
+
 mod common;
 
 use std::cell::RefCell;
