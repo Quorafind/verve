@@ -368,6 +368,14 @@ a sum of per-thread peaks, which may not coincide) and `alloc_total`, by the nam
 (`renderer`, `main`, `electron-main`, `@nvwgf2umx.dll`, `ended` for threads gone). It is for trace
 runs only: the header and the atomics change timings.
 
+The allocator also counts by phase (`verve::alloc_tag`, one write to a thread-local to set): under
+`alloc_<kind>_<tag>` and `allocpeak_<kind>_<tag>` (over 64 KB), where the tag is the phase that
+made the allocation: `script` (scripts and everything not tagged, including the DOM they build and
+Boa's own memory), `parse` (the HTML parser), `cascade` (computed styles), `tree` (layout's box
+tree), `settle` (taffy and inline formatting), `place_list` (places, chunks, the display list).
+The phase of an allocation is not that of its free, so a tag's live bytes are what its phase made
+and something still holds.
+
 An isolate says its figures when it next runs after a second (an idle isolate runs about twice a
 second), so they may be up to 1.5 s old; the shell's pictures are as of the last frame drawn.
 

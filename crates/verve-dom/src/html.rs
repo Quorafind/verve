@@ -91,12 +91,14 @@ pub enum Context {
 
 /// Reads `markup` into `parent`, after what is already there, as `innerHTML` does.
 pub fn parse_into(dom: &mut Dom, parent: NodeId, markup: &str) {
+    let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
     parse(dom, parent, markup, Context::Fragment);
 }
 
 /// Same, for a fragment whose scripts run when it is put in a page (a range's contextual
 /// fragment; `innerHTML`'s never do).
 pub fn parse_runnable(dom: &mut Dom, parent: NodeId, markup: &str) {
+    let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
     parse_into(dom, parent, markup);
     dom.let_scripts_run(parent);
 }
@@ -115,6 +117,7 @@ fn document_context(dom: &Dom, document: NodeId) -> Option<(Context, NodeId)> {
 
 /// Reads a whole page into a document made with [`Dom::create_html_document`].
 pub fn parse_document(dom: &mut Dom, document: NodeId, markup: &str) {
+    let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
     let Some((context, body)) = document_context(dom, document) else {
         return parse_into(dom, document, markup);
     };
