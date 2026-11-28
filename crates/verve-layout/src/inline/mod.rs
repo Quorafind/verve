@@ -12,7 +12,7 @@ mod collect;
 mod finish;
 mod ifc;
 mod lines;
-mod vertical;
+pub(crate) mod vertical;
 
 pub(crate) mod breaks;
 pub(crate) mod query;

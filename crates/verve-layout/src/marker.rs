@@ -16,7 +16,8 @@ use verve_dom::{NodeId, Rect, Snapshot};
 
 use crate::display_list::{Border, BorderLine, Fill, PaintItem, Rgba};
 use crate::fonts::Platform;
-use crate::inline::style::{self, Env, LineHeight};
+use crate::inline::style::{self, Env};
+use crate::inline::vertical;
 use crate::measure::ShapedRun;
 use crate::tree::Builder;
 
@@ -215,13 +216,6 @@ impl Builder<'_> {
         };
         let text = style::read_generated(&env, node, &read.style);
         let metrics = text.metrics;
-        let leading = match text.line_height {
-            LineHeight::Normal => metrics.line_gap / 2.,
-            LineHeight::Number(factor) => {
-                (factor * text.size - metrics.ascent - metrics.descent) / 2.
-            }
-            LineHeight::Length(height) => (height - metrics.ascent - metrics.descent) / 2.,
-        };
         let (run, bullet) = match read.look {
             Look::Text {
                 text: shown,
@@ -255,7 +249,7 @@ impl Builder<'_> {
             color: text.color,
             bullet,
             rtl: read.rtl,
-            baseline: leading + metrics.ascent,
+            baseline: vertical::extents(&text).0,
         })
     }
 }

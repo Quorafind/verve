@@ -290,3 +290,24 @@ fn a_marker_in_a_bigger_font_makes_the_first_line_taller() {
         assert_eq!(glyphs_of(&page, "a")[0], ("1. ".to_owned(), 10., 16.));
     });
 }
+
+#[test]
+fn half_of_the_leading_is_rounded_down_so_a_big_marker_does_not_add_half_a_pixel_to_its_line() {
+    on_page(|| {
+        // Chromium's `::marker { font-size: 24px }` in a 14px/20px list: the marker's font is 27
+        // tall in a line of 20, so 3.5 less above and below; the line is 23 high, not 23.5, and
+        // the next list sits a pixel higher than it did. Here the same with the headless
+        // measurer's fonts: the marker's 15px font (12 above its baseline, 3 below) in a line of
+        // 14, the text's 10px font (8 and 2) in the same.
+        let page = lists(
+            "<style>li { line-height: 14px } #a::marker { font-size: 15px }</style>
+             <ol><li id=a>x</li><li id=b>y</li></ol>",
+        );
+        // The text's box has 2 of leading above and below: 10 above its baseline and 4 below.
+        // The marker's has -0.5, rounded down to -1 above: 11 above and 3 below. The line is 11
+        // above and 4 below.
+        page.expect_rects(&[("a", [40., 0., 760., 15.]), ("b", [40., 15., 760., 14.])]);
+        // `1. ` is 3 characters of 7.5, ending at 40, on the baseline of the line.
+        assert_eq!(glyphs_of(&page, "a")[0], ("1. ".to_owned(), 17.5, 11.));
+    });
+}
