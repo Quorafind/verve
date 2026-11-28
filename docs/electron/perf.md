@@ -298,13 +298,13 @@ overlap, so a negative or small figure means overlap, not a faster stage.
 ## Phase 2a: what changed and what it gained
 
 Warm-start median of the page's first `requestAnimationFrame` (`startup.ps1`, 15 runs, same
-machine, load 14 to 29 %): phase 1 **395 ms**; with the two changes below **283 ms** (best 255);
+machine, load 14 to 29 %): phase 1 **395 ms**; at checkpoint 2, with the changes below (script then still run early), **283 ms** (best 255); the full bench of `beafa6b7a` on a busier machine (load 40 to 53 %) 305 (275), so read these as upper bounds and re-measure after the fix;
 Electron 39.8.10 531 ms. Numbers are the central runs of the coordinator, not measured by the
 agent.
 
 | Change | Commit | Effect, measured |
 |---|---|---|
-| Start the main isolate at boot, say `ready` when the shell listens | `1aad99551` | `main_script_start` 246.9 to 30 ms; `ready` still waits for the shell. With the warm-up off the median was 311, so this change is about 84 ms of the 112 |
+| Make the main isolate at boot; hold the app's script until the shell listens | `1aad99551`, corrected in the commit after `beafa6b7a` | First version also ran the script at about 30 ms, which broke apps that reach `screen`, a window or the menu at the top level of their script (the page's text measurer is set by the shell: panic, exit 101). The script now waits for the shell, as before; only the isolate's own setup (`Runtime::new`, Node globals, the `electron` API, about 4 to 12 ms) overlaps GPUI's start. The 84 ms the first version was credited with was not this change (a 6 ms chain cannot save it); what the early script start gained is not measured and is expected to be a few ms |
 | Warm the GPU driver on a thread (`VERVE_GPU_PREWARM=0` turns it off) | `14f322b64` | `shell_running` 221 to 203-209 ms; startup median 311 to 283 ms (about 28 ms) |
 | Warm GPUI's text system on a thread | `0f3905549`, dropped in `a98a62ee9` | none: the renderer's first shaping stayed 46 to 53 ms after the warm-up had ended. Removed |
 | JIT at startup | none | not on the critical path (the JS side finishes before the window is shown); no change, the default stays on |
