@@ -1,6 +1,7 @@
 //! What a person has put in a field: the typed text, the chosen options, a checkbox ticked.
 
-use super::{Dom, Node, NodeId, upsert};
+use super::attrs::upsert;
+use super::{Dom, Node, NodeId};
 use crate::field::Draft;
 
 impl Dom {
