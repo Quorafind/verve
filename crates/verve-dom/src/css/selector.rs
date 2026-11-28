@@ -770,6 +770,34 @@ fn dir_matches(dom: &Dom, id: NodeId, want: &str) -> bool {
     want == "ltr"
 }
 
+/// `:nth-child(an+b)` and its kin, without an `of` list.
+fn structural(a: i32, b: i32, last: bool, of_type: bool) -> Pseudo {
+    Pseudo::Nth {
+        a,
+        b,
+        last,
+        of_type,
+        of: None,
+    }
+}
+
+/// `:only-child` (or, with `of_type`, `:only-of-type`): the first and the last.
+fn only(of_type: bool) -> Pseudo {
+    Pseudo::Is(SelectorList(vec![Selector {
+        parts: vec![(
+            Compound {
+                pseudo: vec![
+                    structural(0, 1, false, of_type),
+                    structural(0, 1, true, of_type),
+                ],
+                ..Compound::default()
+            },
+            Combinator::None,
+        )],
+        relative: None,
+    }]))
+}
+
 /// The specificity of the most specific selector of `list`.
 fn best_specificity(list: &SelectorList) -> (u32, u32, u32) {
     list.0
@@ -1189,64 +1217,71 @@ impl<'a> Parser<'a> {
         if self.peek() == Some('(') {
             self.at += 1;
             self.skip_space();
-            let pseudo = match name.as_str() {
-                "not" => Pseudo::Not(self.list(false)?),
-                "is" | "matches" | "-webkit-any" | "any" => Pseudo::Is(self.list(false)?),
-                "where" => Pseudo::Where(self.list(false)?),
-                "has" => {
-                    let list = self.list(true)?;
-                    if list.says(&|p| matches!(p, Pseudo::Has(_))) {
-                        return Err(self.error());
-                    }
-                    Pseudo::Has(list)
-                }
-                "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
-                    let (a, b) = self.an_plus_b()?;
-                    self.skip_space();
-                    let of = if !name.ends_with("of-type")
-                        && self.peek().is_some_and(|c| c == 'o' || c == 'O')
-                    {
-                        let word = self.ident().ok_or_else(|| self.error())?;
-                        if !word.eq_ignore_ascii_case("of") {
-                            return Err(self.error());
-                        }
-                        Some(self.list(false)?)
-                    } else {
-                        None
-                    };
-                    Pseudo::Nth {
-                        a,
-                        b,
-                        last: name.contains("last"),
-                        of_type: name.ends_with("of-type"),
-                        of,
-                    }
-                }
-                "lang" => Pseudo::Lang(self.string_or_ident()?),
-                "dir" => Pseudo::Dir(
-                    self.ident()
-                        .ok_or_else(|| self.error())?
-                        .to_ascii_lowercase(),
-                ),
-                "host" | "host-context" => self.host_pseudo(&name)?,
-                "state" => {
-                    self.at -= 1;
-                    self.skip_arguments()?;
-                    return Ok(Pseudo::Never);
-                }
-                _ => return Err(self.error()),
-            };
-            self.close()?;
-            return Ok(pseudo);
+            return self.functional_pseudo(&name);
         }
-        let structural = |a, b, last, of_type| Pseudo::Nth {
+        self.plain_pseudo(&name)
+    }
+
+    /// A pseudo-class with arguments, after its `(`: `:not(…)`, `:nth-child(2n+1)`, `:lang(en)`.
+    fn functional_pseudo(&mut self, name: &str) -> Result<Pseudo, SelectorError> {
+        let pseudo = match name {
+            "not" => Pseudo::Not(self.list(false)?),
+            "is" | "matches" | "-webkit-any" | "any" => Pseudo::Is(self.list(false)?),
+            "where" => Pseudo::Where(self.list(false)?),
+            "has" => {
+                let list = self.list(true)?;
+                if list.says(&|p| matches!(p, Pseudo::Has(_))) {
+                    return Err(self.error());
+                }
+                Pseudo::Has(list)
+            }
+            "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+                self.nth_pseudo(name)?
+            }
+            "lang" => Pseudo::Lang(self.string_or_ident()?),
+            "dir" => Pseudo::Dir(
+                self.ident()
+                    .ok_or_else(|| self.error())?
+                    .to_ascii_lowercase(),
+            ),
+            "host" | "host-context" => self.host_pseudo(name)?,
+            "state" => {
+                self.at -= 1;
+                self.skip_arguments()?;
+                return Ok(Pseudo::Never);
+            }
+            _ => return Err(self.error()),
+        };
+        self.close()?;
+        Ok(pseudo)
+    }
+
+    /// `:nth-child(an+b of S)` and its kin, after the `(`.
+    fn nth_pseudo(&mut self, name: &str) -> Result<Pseudo, SelectorError> {
+        let (a, b) = self.an_plus_b()?;
+        self.skip_space();
+        let of = if !name.ends_with("of-type") && self.peek().is_some_and(|c| c == 'o' || c == 'O')
+        {
+            let word = self.ident().ok_or_else(|| self.error())?;
+            if !word.eq_ignore_ascii_case("of") {
+                return Err(self.error());
+            }
+            Some(self.list(false)?)
+        } else {
+            None
+        };
+        Ok(Pseudo::Nth {
             a,
             b,
-            last,
-            of_type,
-            of: None,
-        };
-        Ok(match name.as_str() {
+            last: name.contains("last"),
+            of_type: name.ends_with("of-type"),
+            of,
+        })
+    }
+
+    /// A pseudo-class with no arguments.
+    fn plain_pseudo(&mut self, name: &str) -> Result<Pseudo, SelectorError> {
+        Ok(match name {
             "hover" => Pseudo::Hover,
             "active" => Pseudo::Active,
             "focus" => Pseudo::Focus,
@@ -1270,29 +1305,8 @@ impl<'a> Parser<'a> {
             "last-child" => structural(0, 1, true, false),
             "first-of-type" => structural(0, 1, false, true),
             "last-of-type" => structural(0, 1, true, true),
-            "only-child" => Pseudo::Is(SelectorList(vec![Selector {
-                parts: vec![(
-                    Compound {
-                        pseudo: vec![
-                            structural(0, 1, false, false),
-                            structural(0, 1, true, false),
-                        ],
-                        ..Compound::default()
-                    },
-                    Combinator::None,
-                )],
-                relative: None,
-            }])),
-            "only-of-type" => Pseudo::Is(SelectorList(vec![Selector {
-                parts: vec![(
-                    Compound {
-                        pseudo: vec![structural(0, 1, false, true), structural(0, 1, true, true)],
-                        ..Compound::default()
-                    },
-                    Combinator::None,
-                )],
-                relative: None,
-            }])),
+            "only-child" => only(false),
+            "only-of-type" => only(true),
             "visited" | "target" | "target-within" | "fullscreen" | "modal" | "popover-open"
             | "autofill" | "-webkit-autofill" | "indeterminate" | "invalid" | "user-invalid"
             | "playing" | "paused" | "picture-in-picture" | "open" => Pseudo::Never,
