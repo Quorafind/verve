@@ -38,6 +38,8 @@ pub struct MainGuest {
     sweep_at: Option<Instant>,
     /// When the pages are next asked whether they are still answering.
     beat_at: Instant,
+    /// What the main process tells the memory trace, when `VERVE_TRACE_MEMORY` is on.
+    mem: Option<crate::memtrace::Source>,
 }
 
 impl MainGuest {
@@ -74,7 +76,18 @@ impl MainGuest {
             failed: None,
             sweep_at: None,
             beat_at: Instant::now() + HEARTBEAT,
+            mem: crate::memtrace::source("main"),
         }
+    }
+
+    /// Says what the main process holds to the memory trace, if it is on and a second has gone.
+    fn say_memory(&self) {
+        let Some(source) = self.mem.as_ref().filter(|source| source.due()) else {
+            return;
+        };
+        let mut fields = crate::memtrace::gc();
+        fields.extend(crate::memtrace::code_cache(&self.runtime));
+        source.set(fields);
     }
 
     /// Lets work finished on another thread — a socket, a worker — wake the isolate.
@@ -570,7 +583,9 @@ impl Guest for MainGuest {
             .min()
     }
 
-    fn drain(&mut self, _out: &mut Outbox<()>) {}
+    fn drain(&mut self, _out: &mut Outbox<()>) {
+        self.say_memory();
+    }
 
     fn publish(&mut self, _applied: u64, _ran: bool) -> Option<()> {
         None

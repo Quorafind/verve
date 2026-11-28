@@ -164,7 +164,10 @@ fn run_inner(
         verve_electron::trace::mark(verve_electron::trace::Point::ShellRunning);
         gpu_warm::finish();
         // Pages are laid out with GPUI's own text system, whose font ids the windows draw with.
-        app.set_text_measurer(Arc::new(GpuiMeasurer::new(Arc::clone(cx.text_system()))));
+        let measurer = Arc::new(GpuiMeasurer::new(Arc::clone(cx.text_system())));
+        let counted = Arc::clone(&measurer);
+        verve_electron::memtrace::probe("shell_text", move || counted.memory());
+        app.set_text_measurer(measurer);
         let mut shell = Shell::new(Arc::clone(&app), inbox.clone());
         if let Some(path) = screenshot {
             shell.capture(Capture::new(path, capture_failed));
