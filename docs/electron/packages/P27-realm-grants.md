@@ -75,3 +75,27 @@ verve-layout 的测试与 `svg.rs`、verve-gpui 的 `bench.rs`/`hit_tests.rs`/`i
 
 **缺口 3（`executeJavaScript` 的解析基准）。** `page_script.rs` 跑的脚本没有地址，`import()` 的相对说明符落到内核按进程工作目录解析的路径；依赖者：`executeJavaScript`、
 `executeJavaScriptInIsolatedWorld`、`webFrame.executeJavaScript*` 的所有调用；`crates/verve-electron/tests` 里没有现成的测试用相对 `import()`（`grep` 无命中），所以没有测试靠今天的工作目录基准。
+
+### 第 2 步：Electron 39.8.10 的答案（探针 `E:\verve-test\p27\app`，结果 `electron.json`，与 Verve 基线的对照 `diff-summary.txt`）
+
+范围比三条缺口宽。Electron 的答案（`file:` 与 `http` 页面一致）：
+
+- **世界 999 是 Electron 的隔离世界。** `contextIsolation` 开时它就是 preload 跑的世界：有 Node 的话（`nodeIntegration` 或 preload）有 `process`/`Buffer`（`nodeIntegration` 时还有 `require`），
+  里面**每个** `import()` 都是 `TypeError: A dynamic import callback was not specified.`。`contextIsolation` 关时 999 与 1000 一样是普通编号世界。
+- **普通编号世界（1000，以及 `contextIsolation` 关或无 Node 时的 999）**：没有 Node 全局；`node:fs` 是 `TypeError: Failed to fetch dynamically imported module: node:fs`，裸 `fs`/`lodash` 是
+  `TypeError: Failed to resolve module specifier 'fs'`；`file:`、`http:`、`data:` 模块能加载。
+- **主世界**（含 `nodeIntegration: true, contextIsolation: false`）：`import('node:fs')` 同样失败（`require` 能用）。Verve 保留成功：页面本来就有 `require('fs')`，让它失败没有收益（已知差异）。
+- **相对的 `import()`**（`executeJavaScript`、世界 0/999/1000、页面的内联 `<script>`）一律按 `document.baseURI`（含 `<base href>`）解析。
+- **preload 自己的 `import('node:fs')`/`import('fs')` 成功**（三种 preload 组合都是）。
+
+Verve 基线的错：编号世界 999 在 `ni=true,ci=false` 时就是主世界（有 Node 全局，`import('node:fs')` 成功——**安全问题**）；1000 在有 Node 的页面里 `import('node:fs')` 成功；相对 `import()` 按进程工作目录；
+内联脚本不认 `<base>`，`http` 页面里内联 `import('./rel.mjs')` 失败；preload 不能 `import` Node 内置模块；错误是 `Error: Cannot find module`/本地化的 OS 错误而非 Chromium 的 `TypeError`。
+
+决定与顺序：A 安全（编号世界永远 Web 规则；999 只在隔离世界存在时才是它）→ B 解析基准（`document.baseURI`）→ C `Options` 的 worker 授权 → E Web 规则下的失败一律 Chromium 的 `TypeError`，不带系统文本 → D 隔离世界/preload 的 `import()`（能做多少见下）。
+
+### 已知差异（不做）
+
+- 主世界有 Node 时 `import('node:fs')` 成功（Electron 失败），见上。
+- 宿主地址（`http:` 等）上的 `import()` 只认已预取的模块（P03 §4c-3 的契约：`set_module_source` 是同步的）。非字面量的 `import(variable)` 不能预取，在 `http:` 页面里加载不到绝对的 `http:` 模块
+  （Electron 能）。要异步的模块加载需要内核的任务执行器能挂起，另立一包。
+
