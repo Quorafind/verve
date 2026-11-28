@@ -410,7 +410,83 @@ the trace's `ws_dll_<name>` shows it per run. The working set is not trimmed wit
 a page that faults back is no saving. The steady state of a long page is another matter: list2000's
 renderer holds 89 MB of its own (see the allocator figures), and that is Verve's to cut.
 
+## Phase 2b: the record
+
+What the phase set out to do, and what is left. Measured on the central machine (Ryzen 9 7950X,
+Windows 10, an NVIDIA driver), release build, list2000 (16k nodes, about 10k boxes) for the page's
+memory and the quick-start page for the floor and the idle.
+
+### list2000's memory
+
+| Build | ws_peak (MB) | What gave it |
+|---|---|---|
+| phase 2a | 256 | |
+| equal computed styles share one map (02cd975d2); a full layout lets go of the old tree before it builds the new one (773d7d001) | 207 | styles 17.6 to 0.9 MB, and the old and new trees no longer held together |
+| the box vector is shrunk (c84912cae); the taffy tree is made at its final size (f1a342e93); text vectors are shrunk (d51b40240) | 157 | no doubling slack, no old table beside the new one |
+| a box keeps a copy of its taffy style only when layout changes taffy's (d5a03cec5) | 147 | about 5 MB: the 500-byte style of each of the 10k boxes, held twice |
+
+The step sizes of the first two rows are as measured at the checkpoints, grouped by the commits
+between two runs; the commits were not each run alone.
+
+The renderer's live bytes (`alloc-trace`): **89 MB steady and 177 MB peak at the start of the phase;
+65.2 MB steady and 97.9 MB peak now.** Steady by tag after the last change (MB): tree 20.7 (it was
+25.9; taffy's nodes are counted with it), settle 13.3, ifc 8.3, parse 7.9, place_list 6.6, script
+5.9, cascade 2.2, props 1.2. What is left is the page's own: the DOM and the parse (script, parse,
+cascade) are 16 MB, the layout (tree, settle, ifc, props) 43 MB for 10k boxes and their text, the
+display list 6.6 MB. The peak is the layout's: a full relayout holds the old tree's inline contexts
+while the new ones are made.
+
+### The floor under 60 MB
+
+Of the quick-start page's 73 MB, 36 MB are the images of system and driver DLLs (the NVIDIA driver
+14 MB), about 11 MB of heap are the driver's, DirectWrite's and COM's, the exe's touched pages are
+about 10 MB, and Verve's own allocations about 8 MB. 103 of the 119 threads are the driver's. So the
+60 MB target is out of reach from Verve's side on this machine: what Verve holds is about 18 MB, the
+rest is the graphics stack's, and a machine with another GPU driver has another floor. The three
+proposals below are what could lower it.
+
+### Idle CPU
+
+Counted, not guessed: the isolates' turns are 8 ms in 10 s, so the 500 ms idle beat is left as it is.
+The cost is a `WM_PAINT` sixty times a second that GPUI's vsync thread asks for with nothing to
+draw (the main thread's 47 ms and the `VSyncProvider` thread's 30 ms in 10 s). It is the fork's, and
+the proposal is below. Verve's pump, paints and draws are all 0 in the idle window.
+
+### Scroll (list2000, posted wheel, 5 s)
+
+Good except for outliers. The shell's own figures over three warm runs: frames apart p50 16.6 ms,
+p95 17.7 to 18.3 ms, a frame built in 0.3 to 0.85 ms; the page-measured p95 22.0 ms and 2 dropped
+frames come from one or two frames in 300:
+- A gap of about 80 ms with the shell thread idle (`pump` 1 ms, `built` 0): GPUI did not paint, and
+  nothing Verve runs was in the way. It is the platform's (the start of the scroll after a pause,
+  the compositor, or the vsync thread's own wait); a change to the vsync loop would touch it, and
+  the first thing to try is the same proposal, since a window that is not invalidated every vsync
+  has no frame cadence to lose, and one that is asked for a frame gets it at once. Not shown to be
+  the cause; to see it, `VERVE_TRACE` with the frame timestamps beside the `VSyncProvider`'s waits.
+- A gap of 54 ms with a 35 ms `Shell::process` turn. A turn of that length is a view handover. Each
+  list the renderer publishes was walked whole on the shell thread to find the `-webkit-app-region`
+  hitboxes (`app_region::regions_of` places every hitbox of 10k boxes and allocates the result); it
+  now looks for one first, which nearly every page has none of. That is the one cost in the handover
+  that grows with the page; it was not measured alone, so the 35 ms is not shown to be it.
+- Gaps of 25 to 32 ms with a 3 to 5 ms pump: minor.
+
+`VERVE_FRAME_STATS=1` names each frame gap over 25 ms and what the shell thread did in it.
+
+### What is left, and whose it is
+
+All three are in the GPUI fork and are gathered in the next section; Verve cannot make them from
+outside: `attach_gpu` and the driver's threads (memory floor and startup), and the vsync
+invalidation (idle CPU, and perhaps the scroll outlier).
+
 ## Proposals for the GPUI fork (Quorafind/zed-c, rev e679b519)
+
+The three together (details after the table):
+
+| Proposal | Expected effect | Risk |
+|---|---|---|
+| `attach_gpu()` off the start of `WindowsPlatform::run` | about 130 ms of startup (`shell_platform` to `shell_running`, 160 ms) | a window opened before the devices exist must wait for them; `generate_creation_info` unwraps `directx_devices`; every caller that assumes devices at launch |
+| `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS` in the fork's `D3D11CreateDevice` | fewer of the driver's 103 threads: their stacks and idle wakes, perhaps a part of the 11 MB of driver heap | draw-heavy frames may take longer on the OS thread, since the driver stops building commands and compiling shaders on its own threads; driver dependent, so to be measured per vendor |
+| invalidate a window on vsync only when a frame is wanted | idle CPU from about 80 ms in 10 s (main thread and `VSyncProvider`) to near 0, as Electron; also frees the vsync thread from `DwmFlush` while nothing moves | a frame that is wanted and not flagged is lost, so every source of a frame must set the flag (dirty window, `on_next_frame`, animation frames, input, resize, device loss, an expose); the first frame after a long pause starts one vsync later |
 
 **Idle: a `WM_PAINT` on every vsync (this is the idle CPU).** Measured on the quick-start page, window
 shown, 9.5 s from 3 s after the first frame (`VERVE_TRACE_MEMORY` with the message hook): `msg_post_000f`
