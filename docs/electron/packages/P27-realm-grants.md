@@ -99,3 +99,23 @@ Verve 基线的错：编号世界 999 在 `ni=true,ci=false` 时就是主世界�
 - 宿主地址（`http:` 等）上的 `import()` 只认已预取的模块（P03 §4c-3 的契约：`set_module_source` 是同步的）。非字面量的 `import(variable)` 不能预取，在 `http:` 页面里加载不到绝对的 `http:` 模块
   （Electron 能）。要异步的模块加载需要内核的任务执行器能挂起，另立一包。
 
+### 实现（第 3、4 步）
+
+- 内核（P03 §4c-3 已登记）：`verve::ModuleRules { Page, Web, Node }` 与 `Runtime::set_world_modules`/`verve::set_world_modules(context, ..)`，规则按引用者所在的世界取；`Runtime::set_import_base` 给没有地址的脚本
+  与文档地址上的内联脚本一个解析基准；Web 规则下加载失败一律 `TypeError: Failed to fetch dynamically imported module: <url>`，不带系统错误文本。
+  测试：`tests/world_modules.rs`。
+- verve-dom：`Options::workers_node`（默认 `false`），`install` 总是调用 `set_workers_node`；`install` 给内核一个基准钩子，答 `document.baseURI`（含 `<base href>`）。
+  测试：`crates/verve-dom/tests/realm_grants.rs`。
+- 渲染器：`Options::workers_node = workers_have_node(prefs)`；编号世界一律 `ModuleRules::Web`；999 只在页面有 preload 世界（隔离且有 preload）时是它，否则是普通编号世界（原先是页面自己的世界，带 Node 全局——
+  **安全问题**）；有 Node 的 preload 世界是 `ModuleRules::Node`（preload 自己的 `import('node:fs')` 成功，从外面在这个世界里跑的脚本的 `import()` 是 `TypeError: A dynamic import callback was not specified.`）。
+  测试：`crates/verve-electron/tests/realm_modules.rs`；`worker_confinement.rs::a_numbered_world_has_no_node` 现在也断言 `import('node:fs')` 失败（原来只断言全局，注明是已知缺口）。
+
+### 仍与 Electron 不同
+
+- 主世界有 Node 时 `import('node:fs')` 成功（见上，不改）；主世界有 Node 时找不到的相对模块仍是 Node 的 `Error: Cannot find module`。
+- `http:` 页面里的相对 `import()` 与绝对的 `http:` 模块：只认页面已预取的图（契约），内联 `<script>`/`executeJavaScript` 的 `import()` 现在按 `document.baseURI` 解析到正确的地址，然后因没有预取而是
+  `TypeError: Failed to fetch dynamically imported module: <url>`（Electron 成功）。要补需要内核的异步模块加载（执行器现在不挂起任务），另立一包。
+- `contextIsolation` 开且有 `nodeIntegration`、没有 preload 时，Electron 的 999 是有 Node 的隔离世界；Verve 的 999 是没有 Node 的普通编号世界（少于 Electron，不是逃逸）。
+- 有 preload、`contextIsolation` 关时，preload 跑在页面的世界里，它的 `import('node:fs')` 仍按页面的规则（页面没有 Node 时失败，Electron 成功）：世界级的规则分不开同一个世界里的 preload 与页面。
+  另：这时 preload 里 `process`/`Buffer`/`global` 的有无与 Electron 也不同（Verve 没有，Electron 有）。
+

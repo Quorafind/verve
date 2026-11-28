@@ -3,6 +3,8 @@
 //! relative `import()` against the base the host gives (`document.baseURI`), not the process's
 //! working directory. Electron 39.8.10's answers (P27's probe).
 
+#![allow(clippy::unwrap_used)]
+
 use std::path::PathBuf;
 use std::rc::Rc;
 
