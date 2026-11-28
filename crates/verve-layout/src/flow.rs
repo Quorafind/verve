@@ -128,6 +128,7 @@ impl Builder<'_> {
             platform: Platform::current(),
             registry: self.fonts,
         };
+        let _tag = verve::alloc_tag::scope(verve::alloc_tag::IFC);
         let mut collector = Collector::new(&env, owner_node, propagated(&env, owner_node));
         for step in steps {
             match step {

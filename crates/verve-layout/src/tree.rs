@@ -177,6 +177,7 @@ pub(crate) fn read_props(
     node: NodeId,
     (areas, flex): (Option<&Areas>, bool),
 ) -> BoxProps {
+    let _tag = verve::alloc_tag::scope(verve::alloc_tag::PROPS);
     let context = ReadContext {
         snapshot,
         root_font_size,
@@ -504,6 +505,8 @@ impl Builder<'_> {
             .boxes
             .iter()
             .position(|b| b.node == self.snapshot.dom.body && !b.anonymous);
+        // The boxes were pushed one at a time: what the vector's growth left over is let go.
+        self.boxes.shrink_to_fit();
         let count = self.boxes.len();
         let floats = self.boxes.iter().any(|node| node.props.float);
         let atoms_count = atoms.len();
@@ -529,6 +532,7 @@ impl Builder<'_> {
     /// Creates the taffy node of every box: a leaf from its style, holding the inline content if
     /// the box has any. Answers the atomic inlines and the boxes that hold content.
     fn make_nodes(&mut self, taffy: &mut TaffyTree<Ifc>) -> (Vec<AtomRef>, Vec<usize>) {
+        let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
         let mut contents: HashMap<usize, Parts> =
             std::mem::take(&mut self.ifcs).into_iter().collect();
         let mut atoms = Vec::new();
@@ -547,7 +551,10 @@ impl Builder<'_> {
                         });
                     }
                     holders.push(index);
-                    let mut ifc = Ifc::new(self.measurer.clone(), parts);
+                    let mut ifc = {
+                        let _tag = verve::alloc_tag::scope(verve::alloc_tag::IFC);
+                        Ifc::new(self.measurer.clone(), parts)
+                    };
                     ifc.intrinsic = self.boxes[index].props.intrinsic;
                     taffy.new_leaf_with_context(style, ifc)
                 }
