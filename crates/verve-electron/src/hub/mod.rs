@@ -252,6 +252,15 @@ impl Hub {
     /// [`Hub::start_main`] for any [`Program`]. When a shell is registered the app is ready as
     /// soon as the program has run: its [`AppEvent::Ready`] queues behind it.
     pub fn start(self: &Arc<Self>, program: Program) {
+        self.start_isolate(program);
+        self.announce_ready();
+    }
+
+    /// [`Hub::start`] without saying the app is ready: the main isolate is made and runs the
+    /// program now, which a shell that is still starting can do while it starts. Call
+    /// [`Hub::announce_ready`] when the shell is listening, and `ready` follows the program as it
+    /// does after [`Hub::start`].
+    pub fn start_isolate(self: &Arc<Self>, program: Program) {
         let program = match program {
             Program::Script(entry) if !entry.is_absolute() => {
                 Program::Script(self.options.app_path.join(entry))
@@ -279,15 +288,20 @@ impl Hub {
                 *lock(&self.main) = Some(isolate);
                 self.to_main(move |guest| guest.set_waker(poke));
                 self.to_main(move |guest| guest.run(program));
-                if lock(&self.shell).is_some() {
-                    self.from_shell(FromShell::App(AppEvent::Ready));
-                }
             }
             Err(error) => {
                 // No thread to run the app's script on: the app cannot start at all.
                 crate::log::stderr!("electron: no thread for the browser process: {error}");
                 self.shutdown(1);
             }
+        }
+    }
+
+    /// Tells the app it is ready, when a shell is registered: `AppEvent::Ready` queues behind the
+    /// program the main isolate was given.
+    pub fn announce_ready(&self) {
+        if lock(&self.shell).is_some() {
+            self.from_shell(FromShell::App(AppEvent::Ready));
         }
     }
 
