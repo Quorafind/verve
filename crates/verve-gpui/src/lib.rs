@@ -118,6 +118,7 @@ fn run_inner(
     // because the last window closed: GPUI's default quits then on Windows and Linux, and that
     // would end an app whose `'closed'` listener is about to open another window, with code 0.
     let application = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    verve_electron::trace::mark(verve_electron::trace::Point::ShellPlatform);
     let reopened = Arc::clone(&hub);
     application.on_reopen(move |cx| {
         let has_visible_windows = !cx.windows().is_empty();
@@ -137,6 +138,7 @@ fn run_inner(
         }
     });
     application.run(move |cx: &mut App| {
+        verve_electron::trace::mark(verve_electron::trace::Point::ShellRunning);
         // Pages are laid out with GPUI's own text system, whose font ids the windows draw with.
         app.set_text_measurer(Arc::new(GpuiMeasurer::new(Arc::clone(cx.text_system()))));
         let mut shell = Shell::new(Arc::clone(&app), inbox.clone());
@@ -158,6 +160,7 @@ fn run_inner(
             .detach();
         quit_through_the_main_process(&app, cx);
         pump.push_item(Item::Displays);
+        verve_electron::trace::mark(verve_electron::trace::Point::ShellReady);
         start(&app, Control(inbox));
     });
     // A picture that could not be made is a failure, whatever the app's own code says.

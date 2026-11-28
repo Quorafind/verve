@@ -326,6 +326,7 @@ impl Shell {
         options: &verve_electron::msg::WindowOptions,
         cx: &mut AsyncApp,
     ) {
+        verve_electron::trace::mark(verve_electron::trace::Point::ShellCreateWindow);
         let owner = options.parent.and_then(|parent| self.windows.get(&parent));
         let opening = Opening {
             hub: &self.hub,

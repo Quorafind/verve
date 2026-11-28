@@ -47,7 +47,9 @@ impl MainGuest {
     ///
     /// [`run`]: MainGuest::run
     pub fn new(hub: Arc<Hub>) -> Self {
+        crate::trace::mark(crate::trace::Point::MainThread);
         let mut runtime = Runtime::new();
+        crate::trace::mark(crate::trace::Point::MainRuntime);
         // The browser process may reach any network and start programs, as Electron's does (it has
         // all of Node). `Permissions::all()` leaves `child_process` out: a page's realm, a preload
         // and a utility process are given their own permissions elsewhere, and keep them.
@@ -63,6 +65,7 @@ impl MainGuest {
         {
             crate::log::stderr!("electron: process could not be set up: {error}");
         }
+        crate::trace::mark(crate::trace::Point::MainGuestReady);
         Self {
             runtime,
             hub,
@@ -84,6 +87,7 @@ impl MainGuest {
     /// reported the way an uncaught error is (to an `uncaughtException` listener, else the error
     /// box) and the app goes on, as Electron's does.
     pub fn run(&mut self, program: Program) {
+        crate::trace::mark(crate::trace::Point::MainRun);
         self.emit_process("loaded");
         match program {
             Program::Script(entry) => self.run_script(&entry),
