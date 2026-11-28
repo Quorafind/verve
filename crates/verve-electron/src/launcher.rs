@@ -477,10 +477,6 @@ fn not_an_app(path: &Path, reason: &str) -> String {
 /// The file a package's `main` names, by Node's rules: the file itself, then with `.js`, then
 /// the folder's `index.js`. A `main` that names nothing is answered as joined, so loading it
 /// reports the missing module.
-pub fn resolve_main(dir: &Path, main: &str) -> PathBuf {
-    resolve_with(dir, main, |path| path.is_file())
-}
-
 fn resolve_with(dir: &Path, main: &str, is_file: impl Fn(&Path) -> bool) -> PathBuf {
     let joined = dir.join(main);
     let found = [
