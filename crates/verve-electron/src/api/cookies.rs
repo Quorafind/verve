@@ -37,18 +37,13 @@ const DOMAIN: &str = "Failed to set cookie - The cookie was set with an invalid 
 pub(crate) fn object_of(context: &mut Context, session: &Arc<Session>) -> JsResult<JsObject> {
     let state = super::shared(context);
     state.hub.cookies_of(session).watch();
-    if let Some(found) = state.net.cookies.by_session.borrow().get(&session.id()) {
-        return Ok(found.clone());
-    }
-    let class = cookies_class(context)?;
-    let made = class.construct(&[session.id().into()], None, context)?;
-    state
-        .net
-        .cookies
-        .by_session
-        .borrow_mut()
-        .insert(session.id(), made.clone());
-    Ok(made)
+    Ok(define::session_instance(
+        context,
+        session.id(),
+        |state| &state.net.cookies.by_session,
+        cookies_class,
+    )?
+    .0)
 }
 
 fn cookies_class(context: &mut Context) -> JsResult<JsObject> {
