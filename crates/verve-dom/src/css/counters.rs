@@ -65,6 +65,56 @@ impl Counters {
         }
     }
 
+    /// The `list-item` counter, which no style sheet writes: a list resets it (to `start`, or to the
+    /// number of its items when it is `reversed`), and each list item counts it, by one up or down
+    /// or to its `value`. A page that says `list-item` in `counter-reset`, `counter-increment` or
+    /// `counter-set` is taken at its word.
+    fn list_item(
+        &mut self,
+        dom: &Dom,
+        styles: &HashMap<NodeId, Arc<Style>>,
+        id: NodeId,
+        style: &Style,
+        level: usize,
+    ) {
+        let names = |property: &str, change: Change| {
+            style.get(property).is_some_and(|value| {
+                declarations(value, change)
+                    .iter()
+                    .any(|(name, _)| name == LIST_ITEM)
+            })
+        };
+        let tag = dom.get(id).and_then(|node| node.tag());
+        if matches!(tag, Some("ol" | "ul" | "menu")) && !names("counter-reset", Change::Reset) {
+            let from = match tag {
+                Some("ol") => ordered_start(dom, styles, id),
+                _ => 0,
+            };
+            Change::Reset.to(
+                self.stacks.entry(LIST_ITEM.into()).or_default(),
+                level,
+                from,
+            );
+        }
+        let item = style
+            .get("display")
+            .is_some_and(|display| display == "list-item");
+        if !item
+            || names("counter-increment", Change::Increment)
+            || names("counter-set", Change::Set)
+        {
+            return;
+        }
+        let stack = self.stacks.entry(LIST_ITEM.into()).or_default();
+        match dom
+            .get_attr(id, "value")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+        {
+            Some(value) if tag == Some("li") => Change::Set.to(stack, level, value),
+            _ => Change::Increment.to(stack, level, step_of(dom, id)),
+        }
+    }
+
     /// Takes away the counters made by the siblings at `level`: their parent is done.
     fn close(&mut self, level: usize) {
         self.stacks.retain(|_, stack| {
@@ -88,6 +138,54 @@ impl Counters {
             None => counter_text(values.last().map_or(0, |(_, value)| *value), style),
         }
     }
+}
+
+/// The counter every list item counts.
+const LIST_ITEM: &str = "list-item";
+
+/// How much a list item adds to the `list-item` counter: one, or minus one in a `reversed` `<ol>`.
+fn step_of(dom: &Dom, id: NodeId) -> i32 {
+    let reversed = dom.flat_parent(id).is_some_and(|parent| {
+        dom.get(parent).and_then(|node| node.tag()) == Some("ol")
+            && dom.get_attr(parent, "reversed").is_some()
+    });
+    if reversed { -1 } else { 1 }
+}
+
+/// What an `<ol>` resets `list-item` to, so that its first item comes out as the first number:
+/// `start` less one, or for a `reversed` one, `start` (by default its number of items) plus one.
+fn ordered_start(dom: &Dom, styles: &HashMap<NodeId, Arc<Style>>, ol: NodeId) -> i32 {
+    let start = dom
+        .get_attr(ol, "start")
+        .and_then(|value| value.trim().parse::<i32>().ok());
+    if dom.get_attr(ol, "reversed").is_none() {
+        return start.unwrap_or(1).saturating_sub(1);
+    }
+    start
+        .unwrap_or_else(|| items_of(dom, styles, ol))
+        .saturating_add(1)
+}
+
+/// How many list items an `<ol>` has: those in it, not those of the lists inside it.
+fn items_of(dom: &Dom, styles: &HashMap<NodeId, Arc<Style>>, ol: NodeId) -> i32 {
+    let mut count = 0;
+    let mut stack = dom.flat_children(ol);
+    while let Some(id) = stack.pop() {
+        let Some(node) = dom.get(id).filter(|node| node.is_element()) else {
+            continue;
+        };
+        if matches!(node.tag(), Some("ol" | "ul" | "menu")) {
+            continue;
+        }
+        if styles
+            .get(&id)
+            .is_some_and(|style| style.get("display").is_some_and(|d| d == "list-item"))
+        {
+            count += 1;
+        }
+        stack.extend(dom.flat_children(id));
+    }
+    count
 }
 
 /// A reset at `level`: the counter a preceding sibling made is taken over, any other is
@@ -150,6 +248,7 @@ pub(super) fn walk(
                     .filter(|style| style.get("display").is_none_or(|display| display != "none"));
                 if let Some(style) = style {
                     counters.apply(style, level);
+                    counters.list_item(dom, styles, id, style, level);
                     at(id, PseudoElement::Marker, level + 1, &mut counters);
                     at(id, PseudoElement::Before, level + 1, &mut counters);
                 } else if dom.get(id).is_some_and(|node| node.is_element()) {
@@ -173,32 +272,48 @@ pub(super) fn walk(
 /// A counter's value as `style` writes it.
 fn counter_text(value: i32, style: &str) -> String {
     match style.trim().to_ascii_lowercase().as_str() {
-        "lower-alpha" | "lower-latin" => alpha(value, false),
-        "upper-alpha" | "upper-latin" => alpha(value, true),
+        "lower-alpha" | "lower-latin" => alpha(value, &LOWER_LATIN),
+        "upper-alpha" | "upper-latin" => alpha(value, &UPPER_LATIN),
+        "lower-greek" => alpha(value, &LOWER_GREEK),
         "lower-roman" => roman(value).to_lowercase(),
         "upper-roman" => roman(value),
+        // Chromium writes a negative number as `-01`.
+        "decimal-leading-zero" if value < 0 => format!("-{:02}", value.unsigned_abs()),
         "decimal-leading-zero" => format!("{value:02}"),
         "none" => String::new(),
         _ => value.to_string(),
     }
 }
 
-/// `a`, `b`… `z`, `aa`… as the alphabetic list styles count; a number that is not positive
-/// is written as it is.
-fn alpha(value: i32, upper: bool) -> String {
+const LOWER_LATIN: [char; 26] = [
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's',
+    't', 'u', 'v', 'w', 'x', 'y', 'z',
+];
+const UPPER_LATIN: [char; 26] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S',
+    'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+];
+/// The twenty-four letters Chromium counts `lower-greek` in (no final sigma).
+const LOWER_GREEK: [char; 24] = [
+    'α', 'β', 'γ', 'δ', 'ε', 'ζ', 'η', 'θ', 'ι', 'κ', 'λ', 'μ', 'ν', 'ξ', 'ο', 'π', 'ρ', 'σ', 'τ',
+    'υ', 'φ', 'χ', 'ψ', 'ω',
+];
+
+/// `a`, `b`… `z`, `aa`… as the alphabetic list styles count, in the letters of `symbols`; a number
+/// that is not positive is written as it is.
+fn alpha(value: i32, symbols: &[char]) -> String {
     if value < 1 {
         return value.to_string();
     }
-    let base = if upper { b'A' } else { b'a' };
+    let base = symbols.len() as i32;
     let mut rest = value;
     let mut out = Vec::new();
     while rest > 0 {
         rest -= 1;
-        out.push(base + (rest % 26) as u8);
-        rest /= 26;
+        out.push(symbols[(rest % base) as usize]);
+        rest /= base;
     }
-    out.reverse();
-    String::from_utf8(out).expect("ASCII letters")
+    out.iter().rev().collect()
 }
 
 fn roman(value: i32) -> String {
