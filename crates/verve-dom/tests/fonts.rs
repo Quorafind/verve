@@ -114,3 +114,27 @@ fn the_host_takes_the_bytes_of_a_face_and_says_whether_it_loaded() {
         );
     });
 }
+
+#[test]
+fn a_family_with_a_comma_or_an_escape_is_named_by_its_quotes() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        // A face that is still loading makes `check` false for the fonts that name it.
+        assert_eq!(
+            page.eval(
+                r#"
+                document.fonts.add(new FontFace('Noto, Sans', 'url(a.woff2)'));
+                document.fonts.add(new FontFace('ABC', 'url(b.woff2)'));
+                document.fonts.add(new FontFace('Back\\41', 'url(c.woff2)'));
+                [document.fonts.check('12px "Noto, Sans"'), document.fonts.check('12px "\\41 BC"'),
+                 document.fonts.check('12px "Noto"'),
+                 // The face name is literal (`Back\41`); the name given to check is a CSS
+                 // string: CSS `\41` is `A` (no such face), CSS `\\41` is a backslash and 41.
+                 document.fonts.check('12px "Back\\41"'),
+                 document.fonts.check('12px "Back\\\\41"')].join()
+                "#
+            ),
+            "false,false,true,true,false"
+        );
+    });
+}
