@@ -384,6 +384,25 @@ GPU driver's memory (they are inside GPUI and the driver; `ws_mapped` and the `w
 driver show what they take of the working set), the stacks of threads, and the windows'
 echo measurers. What the process's working set holds beyond the counted parts is the difference.
 
+### The floor under the 60 MB target (quick-start page, steady, after the memory trace of phase 2b)
+
+Central run on the Ryzen 9 7950X with an NVIDIA GPU, release build, working set 72 to 73 MB:
+
+| Part | MB | Verve's to cut? |
+|---|---|---|
+| System and driver images resident (`ws_dll`; the NVIDIA D3D11 driver 9.5, its compiler 4.6, ntdll, combase, dwrite, kernelbase) | 36 | no: every Direct3D process pays them; Electron's GPU process too |
+| The program's own image, pages touched (`ws_exe`, of 37 committed) | 10 | partly: fewer touched pages (less startup code run, smaller binary) |
+| Private memory (`ws_private`) | 24 | of which Verve's Rust allocations are 7.9 (renderer 4.4, main 2.2, shell 1.3, `alloc-trace`); about 11 of the 18.8 MB process heap is allocated by the driver, DirectWrite and COM |
+| Mapped files and sections (`ws_mapped`) | 2.6 | no |
+
+So on this machine, with this driver, about 36 + 11 MB of the 73 are the graphics stack's and cannot be
+reached from Verve; what Verve holds (about 8 MB of its own allocations and about 10 MB of image
+pages) leaves 60 MB reachable only if the driver's resident part is as small elsewhere. A machine
+with another GPU driver (Intel, AMD) has other images of other sizes; the driver is the unknown, and
+the trace's `ws_dll_<name>` shows it per run. The working set is not trimmed with `EmptyWorkingSet`:
+a page that faults back is no saving. The steady state of a long page is another matter: list2000's
+renderer holds 89 MB of its own (see the allocator figures), and that is Verve's to cut.
+
 ## Proposals for the GPUI fork (Quorafind/zed-c, rev e679b519)
 
 **Threads.** The census (`thr_*` of `VERVE_TRACE_MEMORY`) of the quick-start page at 10 s counts 119
