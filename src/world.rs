@@ -76,15 +76,6 @@ pub fn world_realm(context: &Context, world: WorldId) -> Option<Realm> {
         .map(|(realm, _)| realm.clone())
 }
 
-/// The world whose realm is `realm`, if it is one of the worlds made.
-pub(crate) fn world_of_realm(context: &Context, realm: &Realm) -> Option<WorldId> {
-    let Some(worlds) = context.get_data::<Worlds>() else {
-        return (context.realm() == realm).then_some(MAIN_WORLD);
-    };
-    let at = worlds.0.borrow().iter().position(|(own, _)| own == realm)?;
-    Some(at as WorldId)
-}
-
 /// The global object of `world`, if there is one.
 pub fn world_global(context: &Context, world: WorldId) -> Option<JsObject> {
     list(context)

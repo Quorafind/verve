@@ -274,3 +274,70 @@ fn every_world_has_its_own_instance_of_a_module() {
     assert_eq!(out_of(&mut rt, other, &probe), "true,true,1");
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// An import is judged by the world that runs it, not by the script the engine finds by
+/// walking the stack: a function with no script of its own (a handler the parser compiled)
+/// called beneath a Node world's script imports as its own world does.
+#[test]
+fn a_function_of_a_web_world_imports_as_the_web_beneath_a_node_worlds_frames() {
+    let dir = folder("beneath");
+    let entries = {
+        let path = dir.join("caller.mjs");
+        std::fs::write(
+            &path,
+            "globalThis.f().then((r) => { globalThis.out = r; });",
+        )
+        .unwrap();
+        path
+    };
+    let mut rt = Runtime::new();
+    rt.set_web_modules(true);
+    let node = rt.create_world().expect("a world");
+    let web = rt.create_world().expect("a world");
+    rt.set_world_modules(node, ModuleRules::Node);
+    rt.set_world_modules(web, ModuleRules::Web);
+    // Made from Rust with no frame on the stack, as the parser makes a handler.
+    let previous = rt.enter_world(web);
+    let made = verve::native::construct_global(
+        rt.context(),
+        "Function",
+        &[verve::native::js_text(
+            "return import('node:fs').then(() => 'imported', (e) => e.message);",
+        )],
+    )
+    .expect("a function");
+    rt.enter_world(previous);
+    let global = rt.world_global(node).expect("a global");
+    global
+        .set(
+            verve::boa_engine::js_string!("f"),
+            made,
+            false,
+            rt.context(),
+        )
+        .unwrap();
+    assert_eq!(
+        entered(&mut rt, node, &entries),
+        "Failed to fetch dynamically imported module: node:fs"
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_web_import_of_what_is_no_script_says_nothing_of_the_disk() {
+    let dir = folder("kinds");
+    let text = dir.join("x.txt");
+    std::fs::write(&text, "not a script").unwrap();
+    let (mut rt, world) = with_world(ModuleRules::Web);
+    for address in [
+        Url::from_file_path(&text).unwrap().to_string(),
+        "blob:https://nobody.test/none".to_owned(),
+    ] {
+        let said = imported(&mut rt, world, &address);
+        assert_eq!(
+            said,
+            format!("TypeError: Failed to fetch dynamically imported module: {address}")
+        );
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
