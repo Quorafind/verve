@@ -54,6 +54,7 @@
 | 5 续（R3 通过后，2026-11-28；P40 已合并） | P42 分阶段派：第一阶段只做追踪点、`scripts/electron-bench/` 与 `perf.md` 第一版，协调者在 Verve 与 Electron 39.8.10 上集中测量，数字定第二阶段的目标；P27（P26 留下的三处缺口）与它并行（P27 碰内核 `src/world.rs`/`src/esm.rs`、verve-dom 的 `Options` 与渲染器的世界，P42 碰启动流程、`verve-gpui` 的帧时间戳与新目录，按文件分开，冲突时后合并者 rebase） |
 | 5 续二（P27、P42 合并后，2026-11-29） | P37（列表标记，P41 缺口 14：verve-layout 不生成 `::marker` 盒，任何应用的列表都没有圆点与序号）；协调者在 Electron 39.8.10 上跑夹具截图、在 Obsidian 上验。之后：RP 性能复盘、R4 |
 | 5 续三（用户 2026-11-29 允许改 GPUI 分叉） | P44（分叉的三项：空闲不重画、驱动线程、设备移出启动关键路径；本地克隆 `E:\verve-src\zed-c` 分支 `verve/p44`，Verve 分支用 `[patch]` 指向它测量；推送要用户同意）与 P37 并行（P37 只碰 verve-layout/verve-dom 与新夹具，P44 只碰分叉与 `verve-gpui` 的 `gpu_warm.rs`/`perf.md`） |
+| 5 续四（P37 第二轮发现，2026-11-29；P37 合并后） | P38（生成内容盒：`::before`/`::after` 不成盒，Obsidian 的无序列表圆点与约 50 条伪元素规则画不出）与 P39（逻辑属性全被丢掉，Obsidian 约 340 条声明；UA 样式表改用逻辑属性）并行：P38 主要碰 verve-layout 的 `flow.rs`/`tree.rs`/绘制与命中，P39 主要碰 verve-dom 的层叠与 UA 样式表，两者都可能碰 `props.rs`（`float`）：按函数分开，冲突时后合并者 rebase |
 | **RP** | 性能复盘：P41 跑起 L2 应用且 P64–P66 合并后（见 README「性能线」） |
 | **R4** | 发布前全仓库重构 |
 | 之后 | P50 |
