@@ -275,10 +275,6 @@ pub(crate) fn hit(state: &mut DomState, x: f32, y: f32) -> Option<(NodeId, verve
     Some(over_text.unwrap_or((found.node, found.cursor)))
 }
 
-fn tell(state: &DomState, input: ToRendererInput) -> bool {
-    state.tell(input)
-}
-
 /// The pointer is over `over` now: what it shows and the link under it are reported when the node
 /// or the cursor changed, so a move from the words of a paragraph to the rest of its box
 /// reports the arrow, though the node is the same.
@@ -360,7 +356,7 @@ pub(crate) fn mouse_down(
     let target = hit(&mut state, x, y).map(|(node, _)| node);
     state.input.buttons |= button_mask(event.button);
     let buttons = state.input.buttons;
-    if tell(&state, press(event, origin, target, buttons)) {
+    if state.tell(press(event, origin, target, buttons)) {
         window.refresh();
     }
 }
@@ -390,7 +386,7 @@ pub(crate) fn mouse_up(
     let target = hit(&mut state, x, y).map(|(node, _)| node);
     state.input.buttons &= !button_mask(event.button);
     let buttons = state.input.buttons;
-    tell(&state, release(event, origin, target, buttons));
+    state.tell(release(event, origin, target, buttons));
 }
 
 /// The pointer moved over the page.
@@ -415,20 +411,24 @@ pub(crate) fn mouse_move(
         // One `Leave`, not a stream of moves: the page's hover ends where the window is dragged.
         if !std::mem::replace(&mut state.input.in_area, true) {
             state.input.over = None;
-            let leave = ToRendererInput::Pointer {
-                kind: PointerKind::Leave,
-                pointer: Pointer::default(),
-                target: None,
-            };
-            tell(&state, leave);
+            state.tell(leave());
             report_hover(&mut state, None);
         }
         return;
     }
     state.input.in_area = false;
     let over = hit(&mut state, x, y);
-    tell(&state, moved(event, origin, over.map(|(node, _)| node)));
+    state.tell(moved(event, origin, over.map(|(node, _)| node)));
     follow(&mut state, over);
+}
+
+/// The pointer has left the page.
+fn leave() -> ToRendererInput {
+    ToRendererInput::Pointer {
+        kind: PointerKind::Leave,
+        pointer: Pointer::default(),
+        target: None,
+    }
 }
 
 /// The pointer left the window.
@@ -437,12 +437,7 @@ pub(crate) fn mouse_exit(state: &Rc<RefCell<DomState>>, _: &MouseExitEvent) {
     if state.picking {
         return;
     }
-    let leave = ToRendererInput::Pointer {
-        kind: PointerKind::Leave,
-        pointer: Pointer::default(),
-        target: None,
-    };
-    tell(&state, leave);
+    state.tell(leave());
     state.input.over = None;
     report_hover(&mut state, None);
 }

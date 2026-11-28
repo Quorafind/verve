@@ -7,6 +7,22 @@
 //! opacity groups of the list are followed by [`DisplayList::placed`], once per plan, not here;
 //! this decides what each item is made of (shadows, backgrounds, a border, the scrollbars).
 //!
+//! # Where verve-layout stops and the plan starts
+//!
+//! verve-layout resolves *where*: the items are in paint order, in the space of the frame they are
+//! in, and [`DisplayList::placed`] (and [`DisplayList::resolved_hitboxes`],
+//! [`DisplayList::resolved_scrollers`]) turns that into window coordinates by following the stack
+//! of clips, scroll frames and opacity groups, with the scroll table of the list or the offsets
+//! the shell has since. Anything that needs an item's place in the window (the cursor, drag
+//! regions, a pop-up's anchor, the inspector's box, the IME's caret) reads [`Placed`]; none follows
+//! that stack itself. An item is read directly only for what it says, not where it is (the echo of
+//! a typed character rewrites items; the box model reads a border's widths).
+//!
+//! The plan resolves *what is drawn*: it multiplies opacity into colours, cuts a box into its
+//! shadows, fills, tiles and border, adds the scrollbars the scroll table implies, and keeps the
+//! boxes of text for the cursor. Its [`Command`]s are what both painters replay; a painter adds
+//! only what its backend needs (GPUI's quads and glyphs, tiny-skia's paths and masks).
+//!
 //! Deviations, all of them v1:
 //! - a clip is a rectangle (the rounded corners of an `overflow: hidden` box do not round its
 //!   contents);
@@ -198,7 +214,7 @@ fn lower(items: Vec<Placed<'_>>, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>)
     out
 }
 
-fn fade(color: Rgba, opacity: f32) -> Rgba {
+pub(crate) fn fade(color: Rgba, opacity: f32) -> Rgba {
     [color[0], color[1], color[2], color[3] * opacity]
 }
 
