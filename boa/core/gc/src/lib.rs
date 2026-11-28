@@ -636,6 +636,37 @@ impl Collector {
     }
 }
 
+/// What this thread's collector holds, for a host that reports its memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcStats {
+    /// The bytes of the nodes allocated and not yet freed (a dead node a collection has not freed
+    /// yet counts).
+    pub bytes_allocated: usize,
+    /// The bytes allocated at which the next collection runs.
+    pub threshold: usize,
+    /// The collections this thread has run.
+    pub collections: usize,
+    /// The nodes of strong references the collector tracks.
+    pub nodes: usize,
+    /// The nodes a collection found dead and has not freed yet.
+    pub unfreed: usize,
+}
+
+/// What this thread's collector holds. Changes nothing.
+#[must_use]
+pub fn stats() -> GcStats {
+    BOA_GC.with(|current| {
+        let gc = current.borrow();
+        GcStats {
+            bytes_allocated: gc.runtime.bytes_allocated,
+            threshold: gc.config.threshold,
+            collections: gc.runtime.collections,
+            nodes: gc.strongs.len(),
+            unfreed: gc.unfreed.len(),
+        }
+    })
+}
+
 /// Forcefully runs a garbage collection of all inaccessible nodes.
 pub fn force_collect() {
     BOA_GC.with(|current| {

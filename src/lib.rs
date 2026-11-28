@@ -36,6 +36,7 @@ pub mod clone;
 mod code_cache;
 mod code_cache_load;
 mod code_cache_mark;
+mod code_cache_memory;
 mod code_cache_pack;
 mod code_cache_sweep;
 mod crypto;
@@ -96,6 +97,7 @@ mod world;
 mod zlib;
 
 pub use code_cache::CodeCacheStats;
+pub use code_cache_memory::CodeCacheMemory;
 
 /// The user's own code cache secret: 32 random bytes in a file only they can read, outside any
 /// cache directory (`%LOCALAPPDATA%\Verve\code-cache-secret` on Windows,
@@ -660,6 +662,12 @@ impl Runtime {
     /// back, compiled, refused and kept. `None` without one.
     pub fn code_cache_stats(&self) -> Option<CodeCacheStats> {
         code_cache::stats(&self.context)
+    }
+
+    /// What the code cache keeps in memory (the pack's index and the entries not written yet),
+    /// for a host that reports its memory. `None` without a cache.
+    pub fn code_cache_memory(&self) -> Option<CodeCacheMemory> {
+        code_cache_memory::memory(&self.context)
     }
 
     /// Writes what the code cache has compiled to its directory now. It is written anyway

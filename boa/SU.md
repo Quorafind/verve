@@ -782,3 +782,6 @@ Rebase onto the next release tag when Su moves to it, and drop what upstream has
   that does not exit early without the `catch_unwind` and `finish` of `jit_step` (nothing it runs
   can run JavaScript or panic) and leaves the compiled code; a frame that exits early takes
   `jit_step`. Exceptions, interrupts, the nesting cap and the fallbacks are unchanged.
+- `boa_gc` (P42): `boa_gc::stats()` returns what this thread's collector holds (bytes allocated, the
+  threshold, collections run, tracked and unfreed nodes), read only. For the host's memory trace;
+  nothing changes in how or when the collector runs.

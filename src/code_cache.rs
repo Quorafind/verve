@@ -58,7 +58,7 @@ use crate::code_cache_pack::{
 
 /// The pack as this run knows it: what it opened, what it read, what it has to write.
 #[derive(Default)]
-struct Pack {
+pub(crate) struct Pack {
     /// Whether the pack has been opened (whether or not there was one).
     opened: bool,
     /// The pack as it was when it was opened: a pack written since replaces the file, not what
@@ -67,11 +67,11 @@ struct Pack {
     /// Where the code of the pack's entries starts in it.
     code_start: u64,
     /// Each entry of the pack, checked when it is read.
-    index: HashMap<Key, Located>,
+    pub(crate) index: HashMap<Key, Located>,
     /// The entries this run read, which stay ahead of those it did not.
-    used: HashSet<Key>,
+    pub(crate) used: HashSet<Key>,
     /// What this run compiled and has not written yet, with its tag.
-    pending: Vec<(Key, Vec<u8>, Tag)>,
+    pub(crate) pending: Vec<(Key, Vec<u8>, Tag)>,
     /// When the first pending entry came.
     pending_since: Option<Instant>,
 }
@@ -86,7 +86,7 @@ pub(crate) struct CodeCache {
     protection: Protection,
     secret: [u8; 32],
     fingerprint: [u8; 32],
-    state: RefCell<Pack>,
+    pub(crate) state: RefCell<Pack>,
     stats: std::cell::Cell<CodeCacheStats>,
     /// Whether this run has already swept the old packs.
     swept: std::cell::Cell<bool>,
