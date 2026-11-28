@@ -44,6 +44,7 @@ mod sheet;
 mod shorthand;
 mod styler;
 mod syntax;
+mod transform;
 mod values;
 
 pub(crate) use animate::{
@@ -63,6 +64,7 @@ pub use styler::Styler;
 pub use syntax::{
     call_arguments, function_name, function_parts, split_slices, split_trimmed, unquote, words,
 };
+pub use transform::{TransformArgument, TransformFunction, transform_list};
 pub(crate) use values::{ROOT_FONT_SIZE, font_longhands, font_size_px, value_or_initial};
 pub use values::{USER_AGENT_SHEET, initial_value, is_inherited};
 
