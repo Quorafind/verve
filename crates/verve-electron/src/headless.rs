@@ -494,16 +494,6 @@ impl HeadlessShell {
         });
     }
 
-    /// A person chose menu item `item` of `window`'s menu, holding `modifiers`.
-    pub fn menu_click_in(&self, window: WindowId, item: u32, modifiers: verve_dom::Modifiers) {
-        self.say(FromShell::MenuClicked {
-            menu_item: item,
-            window: Some(window),
-            triggered_by_accelerator: false,
-            modifiers,
-        });
-    }
-
     /// The application menu, as the main process last sent it.
     pub fn application_menu(&self) -> Option<MenuSpec> {
         self.state().menus.application_menu()
