@@ -211,33 +211,19 @@ pub(super) fn marker_pieces(style: &Style) -> Vec<Piece> {
         return vec![Piece::Text(text)];
     }
     match kind.to_ascii_lowercase().as_str() {
-        "none" | "disc" | "circle" | "square" | "" => Vec::new(),
-        // A numbering the engine does not know counts in decimal, as Chromium's fallback does.
-        other => {
-            let known = [
-                "decimal-leading-zero",
-                "lower-alpha",
-                "upper-alpha",
-                "lower-latin",
-                "upper-latin",
-                "lower-roman",
-                "upper-roman",
-                "lower-greek",
-            ];
-            let style = if known.contains(&other) {
-                other
-            } else {
-                "decimal"
-            };
-            vec![
-                Piece::Counter {
-                    name: "list-item".to_owned(),
-                    separator: None,
-                    style: style.to_owned(),
-                },
-                Piece::Text(". ".to_owned()),
-            ]
+        "none" | "disc" | "circle" | "square" | "disclosure-closed" | "disclosure-open" | "" => {
+            Vec::new()
         }
+        // A numbering the engine does not know counts in decimal, as Chromium's fallback does
+        // (`counter_text` falls back the same way).
+        other => vec![
+            Piece::Counter {
+                name: "list-item".to_owned(),
+                separator: None,
+                style: other.to_owned(),
+            },
+            Piece::Text(". ".to_owned()),
+        ],
     }
 }
 

@@ -67,8 +67,9 @@ impl Counters {
 
     /// The `list-item` counter, which no style sheet writes: a list resets it (to `start`, or to the
     /// number of its items when it is `reversed`), and each list item counts it, by one up or down
-    /// or to its `value`. A page that says `list-item` in `counter-reset`, `counter-increment` or
-    /// `counter-set` is taken at its word.
+    /// or to its `value`. A page that says `list-item` in `counter-increment` or `counter-set` of
+    /// an item is taken at its word; its `counter-reset` on a list is not (Electron 39.8.10 numbers
+    /// `ol { counter-reset: list-item 10 } li { counter-increment: list-item 5 }` as 5, 10).
     fn list_item(
         &mut self,
         dom: &Dom,
@@ -85,7 +86,7 @@ impl Counters {
             })
         };
         let tag = dom.get(id).and_then(|node| node.tag());
-        if matches!(tag, Some("ol" | "ul" | "menu")) && !names("counter-reset", Change::Reset) {
+        if matches!(tag, Some("ol" | "ul" | "menu")) {
             let from = match tag {
                 Some("ol") => ordered_start(dom, styles, id),
                 _ => 0,
@@ -143,13 +144,26 @@ impl Counters {
 /// The counter every list item counts.
 const LIST_ITEM: &str = "list-item";
 
-/// How much a list item adds to the `list-item` counter: one, or minus one in a `reversed` `<ol>`.
+/// How much a list item adds to the `list-item` counter: one, or minus one when the list it is in
+/// is a `reversed` `<ol>`. That list is the nearest `ol`, `ul` or `menu` above it, however many
+/// wrappers lie between (Electron 39.8.10: `<ol reversed><div><li>a</li></div><li>b</li></ol>`
+/// counts down through both).
 fn step_of(dom: &Dom, id: NodeId) -> i32 {
-    let reversed = dom.flat_parent(id).is_some_and(|parent| {
-        dom.get(parent).and_then(|node| node.tag()) == Some("ol")
-            && dom.get_attr(parent, "reversed").is_some()
-    });
-    if reversed { -1 } else { 1 }
+    let mut up = dom.flat_parent(id);
+    while let Some(parent) = up {
+        match dom.get(parent).and_then(|node| node.tag()) {
+            Some("ol") => {
+                return if dom.get_attr(parent, "reversed").is_some() {
+                    -1
+                } else {
+                    1
+                };
+            }
+            Some("ul" | "menu") => return 1,
+            _ => up = dom.flat_parent(parent),
+        }
+    }
+    1
 }
 
 /// What an `<ol>` resets `list-item` to, so that its first item comes out as the first number:
@@ -166,7 +180,8 @@ fn ordered_start(dom: &Dom, styles: &HashMap<NodeId, Arc<Style>>, ol: NodeId) ->
         .saturating_add(1)
 }
 
-/// How many list items an `<ol>` has: those in it, not those of the lists inside it.
+/// How many list items an `<ol>` has: those in it, not those of the lists inside it, and not
+/// those that are not rendered (an item with `display: none`, or inside such an element).
 fn items_of(dom: &Dom, styles: &HashMap<NodeId, Arc<Style>>, ol: NodeId) -> i32 {
     let mut count = 0;
     let mut stack = dom.flat_children(ol);
@@ -175,6 +190,12 @@ fn items_of(dom: &Dom, styles: &HashMap<NodeId, Arc<Style>>, ol: NodeId) -> i32 
             continue;
         };
         if matches!(node.tag(), Some("ol" | "ul" | "menu")) {
+            continue;
+        }
+        if styles
+            .get(&id)
+            .is_some_and(|style| style.get("display").is_some_and(|d| d == "none"))
+        {
             continue;
         }
         if styles
@@ -272,27 +293,23 @@ pub(super) fn walk(
 /// A counter's value as `style` writes it.
 fn counter_text(value: i32, style: &str) -> String {
     match style.trim().to_ascii_lowercase().as_str() {
-        "lower-alpha" | "lower-latin" => alpha(value, &LOWER_LATIN),
-        "upper-alpha" | "upper-latin" => alpha(value, &UPPER_LATIN),
+        "lower-alpha" | "lower-latin" => alpha(value, &latin('a')),
+        "upper-alpha" | "upper-latin" => alpha(value, &latin('A')),
         "lower-greek" => alpha(value, &LOWER_GREEK),
         "lower-roman" => roman(value).to_lowercase(),
         "upper-roman" => roman(value),
-        // Chromium writes a negative number as `-01`.
-        "decimal-leading-zero" if value < 0 => format!("-{:02}", value.unsigned_abs()),
+        // The sign counts toward the two digits (Electron 39.8.10: `-1`, `00`, `01`, and `-12`).
         "decimal-leading-zero" => format!("{value:02}"),
         "none" => String::new(),
         _ => value.to_string(),
     }
 }
 
-const LOWER_LATIN: [char; 26] = [
-    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's',
-    't', 'u', 'v', 'w', 'x', 'y', 'z',
-];
-const UPPER_LATIN: [char; 26] = [
-    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S',
-    'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
-];
+/// The twenty-six letters from `first`.
+fn latin(first: char) -> Vec<char> {
+    (0..26u8).map(|n| char::from(first as u8 + n)).collect()
+}
+
 /// The twenty-four letters Chromium counts `lower-greek` in (no final sigma).
 const LOWER_GREEK: [char; 24] = [
     'α', 'β', 'γ', 'δ', 'ε', 'ζ', 'η', 'θ', 'ι', 'κ', 'λ', 'μ', 'ν', 'ξ', 'ο', 'π', 'ρ', 'σ', 'τ',

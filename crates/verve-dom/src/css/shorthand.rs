@@ -290,6 +290,27 @@ fn place(style: &mut Style, key: &str, value: &str) {
 /// `outside` is the position, a `url()` or gradient the image, and the rest (a keyword or a string)
 /// the type. A `none` stands for whichever of the type and the image is not given.
 fn list_style(style: &mut Style, key: &str, value: &str) {
+    const LONGHANDS: [(&str, &str); 3] = [
+        ("list-style-type", "disc"),
+        ("list-style-position", "outside"),
+        ("list-style-image", "none"),
+    ];
+    // A `var()` cannot be split before it is read (`--x: square inside`): the longhands hold
+    // their initial values, marked as a guess, until the cascade reads it and opens the
+    // shorthand again.
+    let varied = value.contains("var(");
+    for (longhand, initial) in LONGHANDS {
+        if varied {
+            style.insert(pending(longhand), String::new());
+            style.insert(longhand.into(), initial.into());
+        } else {
+            style.remove(&pending(longhand));
+        }
+    }
+    if varied {
+        style.insert(key.to_owned(), value.to_owned());
+        return;
+    }
     let mut position = "outside".to_owned();
     let mut image = None;
     let mut kind = None;

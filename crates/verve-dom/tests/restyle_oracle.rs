@@ -19,6 +19,7 @@ use verve_dom::{NodeId, Pointer};
 /// goes on from it, `:empty`, `:active`, structural pseudo-classes, attribute selectors, a
 /// complex `:not()`, generated content that reads an attribute, `rem` and `em`, a media query.
 const WITH_COMBINATORS: &str = "
+.hide { display: none }
 .a .y { color: rgb(255, 0, 0) }
 .a > .y + .y { margin-left: 3px }
 .x ~ li { color: rgb(0, 0, 255) }
@@ -47,6 +48,7 @@ html.big { font-size: 20px }
 /// Rules about the element itself and nothing else: no combinator, so what a change reaches is
 /// the element and what inherits from it.
 const WITHOUT_COMBINATORS: &str = "
+.hide { display: none }
 .x { color: rgb(255, 0, 0) } .y { margin-left: 2px } .z { color: rgb(0, 0, 255) }
 p { font-size: 1rem } em { font-size: 2em } .big { font-size: 20px }
 input:disabled { color: rgb(1, 2, 3) } [contenteditable] { background-color: rgb(238, 238, 238) }
@@ -65,6 +67,9 @@ const BODY: &str = "<div id=app>
   <button id=btn><span id=lbl>Save</span></button>
   <div id=ed><p id=edp>text</p></div>
   <div id=host><i id=lx slot=a class=x></i><i id=ly slot=b class=y></i></div>
+  <ol id=num><li id=n1>a</li><li id=n2>b<ol id=inner><li>x</li></ol></li><li id=n3>c</li></ol>
+  <div id=wrap><ol id=num2><li id=m1>a</li><li id=m2>b</li><li id=m3>c</li></ol></div>
+  <details id=det><summary>s</summary><ol><li>d</li></ol></details>
   <div id=row2 class=row><div class=cell><input type=checkbox id=chk></div></div>
 </div>";
 
@@ -232,6 +237,58 @@ const EDITS: &[(&str, &[&str])] = &[
         &[
             "const s = document.createElement('style'); s.id = 'extra'; s.textContent = '.y { color: rgb(9, 8, 7) } .x + .y { margin-top: 1px }'; document.head.appendChild(s)",
             "document.getElementById('extra').remove()",
+        ],
+    ),
+    (
+        "numbered lists",
+        &[
+            "document.getElementById('num').setAttribute('reversed', '')",
+            "document.getElementById('num').setAttribute('start', '7')",
+            "document.getElementById('n2').setAttribute('value', '20')",
+            "document.getElementById('n2').style.display = 'none'",
+            "document.getElementById('n2').style.display = ''",
+            "document.getElementById('n1').style.color = 'rgb(1, 2, 3)'",
+            "const li = document.createElement('li'); document.getElementById('num').insertBefore(li, document.getElementById('n1'))",
+            "document.getElementById('num').removeAttribute('reversed')",
+            "document.getElementById('n3').style.listStyleType = 'lower-roman'",
+            "document.getElementById('n3').style.listStyleType = 'none'",
+            "document.getElementById('n3').style.listStyleType = ''",
+            "document.getElementById('num').style.display = 'none'",
+            "document.getElementById('num').style.display = ''",
+            "document.getElementById('n2').removeAttribute('value')",
+            "document.getElementById('n1').remove()",
+        ],
+    ),
+    (
+        "a numbered list whose items come and go by class, wrapper and script",
+        &[
+            "document.getElementById('m2').classList.add('hide')",
+            "document.getElementById('m2').classList.remove('hide')",
+            "document.getElementById('m2').style.display = 'none'",
+            "document.getElementById('m2').style.display = ''",
+            "document.getElementById('wrap').classList.add('hide')",
+            "document.getElementById('wrap').classList.remove('hide')",
+            "document.getElementById('wrap').style.display = 'none'",
+            "document.getElementById('wrap').style.display = ''",
+            "document.getElementById('wrap').hidden = true",
+            "document.getElementById('wrap').hidden = false",
+            "document.getElementById('num2').setAttribute('start', '5')",
+            "document.getElementById('m3').value = 9",
+            "document.getElementById('m3').setAttribute('value', '4')",
+            "document.getElementById('m3').removeAttribute('value')",
+            "document.getElementById('num2').setAttribute('reversed', '')",
+            "document.getElementById('num2').start = 2",
+            "document.getElementById('m1').setAttribute('value', '8')",
+        ],
+    ),
+    (
+        "a details that opens and closes",
+        &[
+            "document.getElementById('det').setAttribute('open', '')",
+            "document.getElementById('det').removeAttribute('open')",
+            "document.getElementById('det').open = true",
+            "document.getElementById('det').lastChild.remove()",
+            "document.getElementById('det').open = false",
         ],
     ),
     (

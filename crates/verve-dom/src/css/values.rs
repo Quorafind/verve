@@ -575,7 +575,7 @@ const BLOCK_TAGS: &[&str] = &[
 pub const USER_AGENT_SHEET: &str = r#"
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, pre, blockquote, section, article,
 aside, header, footer, nav, main, form, fieldset, figure, figcaption, address, details, summary,
-hr, legend, menu, dialog, search, hgroup, center, optgroup { display: block }
+hr, legend, menu, dir, dialog, search, hgroup, center, optgroup { display: block }
 head, script, style, template, title, meta, link, base, noscript, datalist, param, area { display: none }
 [hidden] { display: none }
 li { display: list-item }
@@ -594,11 +594,14 @@ video { object-fit: contain }
 audio:not([controls]) { display: none }
 body { margin: 8px }
 p, blockquote, figure, dl, menu { margin-top: 1em; margin-bottom: 1em }
-ul, ol { margin-top: 1em; margin-bottom: 1em; padding-left: 40px }
-ul { list-style-type: disc }
+ul, ol, menu, dir { margin-top: 1em; margin-bottom: 1em; padding-left: 40px }
+ul, menu, dir { list-style-type: disc }
 ol { list-style-type: decimal }
-ul ul, ol ul { list-style-type: circle }
-ul ul ul, ol ul ul, ul ol ul, ol ol ul { list-style-type: square }
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-top: 0; margin-bottom: 0 }
+:is(dir, menu, ol, ul) ul { list-style-type: circle }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) ul { list-style-type: square }
+details > summary:first-of-type { display: list-item; counter-increment: list-item 0; list-style-type: disclosure-closed; list-style-position: inside }
+details[open] > summary:first-of-type { list-style-type: disclosure-open }
 blockquote, figure { margin-left: 40px; margin-right: 40px }
 dd { margin-left: 40px }
 h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; font-weight: bold }
