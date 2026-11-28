@@ -223,13 +223,42 @@ impl MainGuest {
                 api::dialog::answered(self.runtime.context(), call, &result);
                 self.runtime.run_microtasks();
             }
-            other => self.menu_or_page_event(other),
+            other => self.page_event(other),
         }
     }
 
-    /// What the shell saw of the menus, trays, shortcuts and pages, each ending with the
+    /// What the shell saw of shortcuts, keys, pages and the inspector, each ending with the
     /// microtask checkpoint of a task of Electron's main process.
-    fn menu_or_page_event(&mut self, msg: FromShell) {
+    fn page_event(&mut self, msg: FromShell) {
+        match msg {
+            FromShell::Shortcut { id } => {
+                global_shortcut::pressed(self.runtime.context(), id);
+                self.runtime.run_microtasks();
+            }
+            FromShell::KeyForContents {
+                contents,
+                down,
+                key,
+            } => {
+                input_events::key_for(self.runtime.context(), contents, down, key);
+                self.runtime.run_microtasks();
+            }
+            FromShell::Page { contents, event } => {
+                page_events::page_event(self.runtime.context(), contents, event);
+                self.runtime.run_microtasks();
+            }
+            FromShell::Inspector { contents, event } => {
+                let heard = api::devtools::window_event(self.runtime.context(), contents, event);
+                api::define::report(self.runtime.context(), heard);
+                self.runtime.run_microtasks();
+            }
+            other => self.menu_event(other),
+        }
+    }
+
+    /// What the shell saw of the menus and trays, each ending with the microtask checkpoint of a
+    /// task of Electron's main process.
+    fn menu_event(&mut self, msg: FromShell) {
         match msg {
             FromShell::MenuClicked {
                 menu_item,
@@ -269,32 +298,8 @@ impl MainGuest {
             FromShell::TrayBounds { tray, bounds } => {
                 tray::bounds_changed(self.runtime.context(), tray, bounds);
             }
-            FromShell::Shortcut { id } => {
-                global_shortcut::pressed(self.runtime.context(), id);
-                self.runtime.run_microtasks();
-            }
-            FromShell::KeyForContents {
-                contents,
-                down,
-                key,
-            } => {
-                input_events::key_for(self.runtime.context(), contents, down, key);
-                self.runtime.run_microtasks();
-            }
-            FromShell::Page { contents, event } => {
-                page_events::page_event(self.runtime.context(), contents, event);
-                self.runtime.run_microtasks();
-            }
-            FromShell::Inspector { contents, event } => {
-                let heard = api::devtools::window_event(self.runtime.context(), contents, event);
-                api::define::report(self.runtime.context(), heard);
-                self.runtime.run_microtasks();
-            }
-            // Told by `from_shell`.
-            FromShell::Window { .. }
-            | FromShell::App(_)
-            | FromShell::Displays(_)
-            | FromShell::DialogResult { .. } => {}
+            // The rest are `from_shell`'s and `page_event`'s.
+            _ => {}
         }
     }
 
