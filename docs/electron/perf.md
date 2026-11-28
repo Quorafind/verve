@@ -350,12 +350,14 @@ says otherwise.
 |---|---|---|
 | `ws`, `ws_peak`, `private`, `threads` | the operating system | the process's working set, its peak, private bytes, thread count |
 | `heaps`, `heap_allocated`, `heap_committed` | `HeapSummary` of every process heap | what the allocator has handed out and holds (the default allocator is the process heap) |
-| `ws_exe`, `ws_dll`, `ws_private`, `ws_mapped` | a walk of the address space with `QueryWorkingSetEx` | the working set by kind: the program's own image (the 38 MB `electron.exe`), other images, private memory, mapped files and sections (what the graphics stack shares); `commit_*` is the committed size of each; `ws_dll_<name>` the six biggest other images |
+| `ws_exe`, `ws_dll`, `ws_private`, `ws_mapped` | a walk of the address space with `QueryWorkingSetEx` | the working set by kind: the program's own image (the 38 MB `electron.exe`), other images, private memory, mapped files and sections (what the graphics stack shares); `commit_*` is the committed size of each; `ws_dll_<name>` the fifteen biggest other images |
 | `main.*`, `renderer_<id>.*`: `gc_bytes`, `gc_threshold`, `gc_collections`, `gc_nodes`, `gc_unfreed` | `boa_gc::stats()` on the isolate's thread | the isolate's collector heap and where it collects next |
 | `cc_index_entries`, `cc_used_entries`, `cc_pending_entries`, `cc_pending_bytes` | `Runtime::code_cache_memory()` | the code cache pack's index and the entries compiled and not yet written (the pack's code is read an entry at a time and not kept) |
 | `renderer_<id>.`: `dom_nodes`, `boxes`, `holders`, `items`, `item_bytes`, `chunks`, `rasters`, `vectors`, `shaped_runs`, `shaped_run_bytes`, `canvas_bytes`, `image_source_bytes` | `LayoutEngine::memory()` | the document the page was laid out from, the box tree, the display list (items by their own size, not what they point to), layout's cache of shaped runs, the canvases' pixels and the pictures' encoded bytes the snapshot holds |
 | `renderer_<id>.`: `img_decoded(_bytes)`, `img_vectors(_bytes)`, `img_surfaces(_bytes)`, `img_inflight` | `PageImages` | the decoded pictures, SVG texts and canvas surfaces the page keeps for the shell |
 | `pictures_<n>.*` | the window's `Pictures` | what the window hands GPUI: gradients, page pictures (each a copy of what the page decoded), SVGs, those given up and not yet released |
+| `renderer_<id>.`: `style_nodes`, `style_maps`, `style_distinct`, `style_entries`, `style_bytes`, `style_distinct_bytes`, `box_bytes` | `Computed::memory()`, `LayoutEngine::memory()` | the computed styles (each a `HashMap<String, String>`): nodes with one, maps by identity, maps by content (what sharing equal ones would keep) and their estimated bytes; the box tree's own size |
+| `thr_<name>`, `thr_@<module>` | the thread's own name (`GetThreadDescription`), else the module of its start address | how many threads of each kind (names without their trailing number) |
 | `shell_text.*` | `GpuiMeasurer::memory()` | fonts, metrics and shaped runs the shell's text system holds for the pages |
 
 An isolate says its figures when it next runs after a second (an idle isolate runs about twice a

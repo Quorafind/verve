@@ -92,7 +92,7 @@ pub type Style = HashMap<String, String>;
 /// shares them, and a node worked out again gets a map of its own.
 #[derive(Clone, Default)]
 pub struct Computed {
-    styles: HashMap<NodeId, Arc<Style>>,
+    pub(super) styles: HashMap<NodeId, Arc<Style>>,
     key: Option<u64>,
     /// The nodes a `:hover` or `:active` rule would change: the ones a drawer follows the
     /// pointer on.

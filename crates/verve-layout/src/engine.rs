@@ -1188,6 +1188,7 @@ impl LayoutEngine {
             return out;
         };
         let list = &state.list;
+        let styles = state.snapshot.styles.memory();
         let canvas: usize = state
             .snapshot
             .canvases
@@ -1197,7 +1198,17 @@ impl LayoutEngine {
         let held: usize = state.snapshot.images.values().map(|i| i.bytes.len()).sum();
         out.extend([
             ("dom_nodes", state.snapshot.dom.len() as u64),
+            ("style_nodes", styles.nodes),
+            ("style_maps", styles.maps),
+            ("style_distinct", styles.distinct),
+            ("style_entries", styles.entries),
+            ("style_bytes", styles.bytes),
+            ("style_distinct_bytes", styles.distinct_bytes),
             ("boxes", state.tree.boxes.len() as u64),
+            (
+                "box_bytes",
+                std::mem::size_of_val(state.tree.boxes.as_slice()) as u64,
+            ),
             ("holders", state.tree.holders.len() as u64),
             ("items", list.items.len() as u64),
             (
