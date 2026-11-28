@@ -412,6 +412,25 @@ renderer holds 89 MB of its own (see the allocator figures), and that is Verve's
 
 ## Proposals for the GPUI fork (Quorafind/zed-c, rev e679b519)
 
+**Idle: a `WM_PAINT` on every vsync (this is the idle CPU).** Measured on the quick-start page, window
+shown, 9.5 s from 3 s after the first frame (`VERVE_TRACE_MEMORY` with the message hook): `msg_post_000f`
+(`WM_PAINT`) 570, steady 60 a second, while `paints`, `shell_draws`, `shell_processes` and `shell_items`
+are 0. Nothing in Verve asks for these frames: no Verve view paints (`paints` 0). The fork's
+`WindowsPlatform::begin_vsync_thread` (`crates/gpui_windows/src/platform.rs`) runs a `VSyncProvider`
+thread that waits on `DwmFlush` and then calls `RedrawWindow(.., RDW_INVALIDATE)` on every window, every
+vsync, for as long as a window exists (its own comment in `events.rs::draw_window` says so). The main
+thread then takes a `WM_PAINT`, runs GPUI's `request_frame` callback, which finds nothing dirty and
+draws nothing, and validates; both threads cost processor time (the main thread about 47 ms and the
+`VSyncProvider` about 30 ms in 10 s, in 15.6 ms ticks). Proposal, for the fork's owner: invalidate a
+window only when it wants a frame. The platform window knows when GPUI wants one (a dirty window, an
+`on_next_frame` callback, a requested animation frame, an input that was handled, a resize, a
+device loss): have `Window` tell the platform window ("a frame is wanted", an `AtomicBool` the vsync
+thread swaps to false before it calls `RedrawWindow`), and let the vsync thread sleep on an event
+while no window has the flag, as the macOS display link and the Wayland frame callbacks already stop
+when nobody asks. A window that is exposed by the system still gets its own `WM_PAINT`. Verve cannot do
+this from outside without hiding frames GPUI needs (a subclass that swallows `WM_PAINT` would not
+know what GPUI holds dirty).
+
 **Threads.** The census (`thr_*` of `VERVE_TRACE_MEMORY`) of the quick-start page at 10 s counts 119
 threads, 103 of them `@nvwgf2umx.dll`, the NVIDIA Direct3D 11 driver's own. Verve's are about 8.
 `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS` (0x8) asks the driver not to start
