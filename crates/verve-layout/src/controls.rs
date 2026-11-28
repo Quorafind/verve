@@ -492,9 +492,7 @@ fn select_size(
     // 26 high, and 15px at 13.3333px (Electron 39.8.10, `p32g/pick`); its own `line-height` and
     // the rows of a list box keep the rounding of `line_height`. `LINE` is a shade over the exact
     // ratio, so the half is taken with a small margin.
-    let normal = snapshot
-        .style(node, "line-height")
-        .is_none_or(|text| text.trim() == "normal");
+    let normal = has_normal_line_height(snapshot, node);
     let line = if normal && !list {
         (size * LINE - 0.501).ceil()
     } else {
@@ -613,9 +611,7 @@ pub(crate) fn empty_glyphs(
     let metrics = measurer.metrics(font, size);
     // The line of the text the field will hold: the inline layout's own, which is the font's
     // normal line unrounded (the rounded one is what a field's height is made of).
-    let normal = snapshot
-        .style(node, "line-height")
-        .is_none_or(|text| text.trim() == "normal");
+    let normal = has_normal_line_height(snapshot, node);
     let line = if normal {
         metrics.ascent + metrics.descent + metrics.line_gap
     } else {
@@ -650,6 +646,13 @@ pub(crate) fn centred_line(snapshot: &Snapshot, node: NodeId) -> Option<f32> {
         _ => false,
     };
     centres.then(|| line_height(snapshot, node, font_size(snapshot, node)))
+}
+
+/// Whether `node`'s `line-height` is `normal`, the font's own line.
+fn has_normal_line_height(snapshot: &Snapshot, node: NodeId) -> bool {
+    snapshot
+        .style(node, "line-height")
+        .is_none_or(|text| text.trim() == "normal")
 }
 
 /// The line the text of `node` stands on: its `line-height`, or the font's normal one.

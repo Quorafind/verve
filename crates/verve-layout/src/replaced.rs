@@ -8,7 +8,7 @@ use verve_dom::{NodeId, Rect, Snapshot};
 
 use crate::display_list::{ImageKey, ObjectFit};
 use crate::images::{canvas_key, key_for_url};
-use crate::value::{Dim, Units, length_percent, words};
+use crate::value::{Dim, Units, length_percent, pixels, words};
 
 /// The picture a replaced element shows: an `<img>`'s, or a `<video>`'s poster.
 #[derive(Clone, Debug, PartialEq)]
@@ -138,7 +138,7 @@ fn edged(list: &[&str], units: &Units) -> Option<[Option<Pos>; 2]> {
             .get(at + 1)
             .filter(|word| edge(word).is_none() && **word != "center");
         let px = match offset {
-            Some(word) => pixels_of(word, units)?,
+            Some(word) => pixels(word, units)?,
             None => 0.,
         };
         out[axis] = Some(Pos {
@@ -148,13 +148,6 @@ fn edged(list: &[&str], units: &Units) -> Option<[Option<Pos>; 2]> {
         at += 1 + usize::from(offset.is_some());
     }
     Some(out)
-}
-
-fn pixels_of(word: &str, units: &Units) -> Option<f32> {
-    match length_percent(word, units)? {
-        Dim::Px(px) => Some(px),
-        _ => None,
-    }
 }
 
 /// A `<position>`: one to four words, as `object-position` and `background-position` have them.
@@ -196,20 +189,14 @@ pub(crate) fn object_fit(text: &str) -> ObjectFit {
 /// says and sitting at `at`. The part outside `content` is cut by the caller.
 pub(crate) fn fit_rect(fit: ObjectFit, natural: [f32; 2], content: Rect, at: [Pos; 2]) -> Rect {
     let [nw, nh] = natural;
-    let contain = || {
-        let scale = (content.width / nw).min(content.height / nh);
-        [nw * scale, nh * scale]
-    };
+    let area = [content.width, content.height];
     let [w, h] = match fit {
-        ObjectFit::Fill => [content.width, content.height],
+        ObjectFit::Fill => area,
         ObjectFit::None => [nw, nh],
-        ObjectFit::Contain => contain(),
-        ObjectFit::Cover => {
-            let scale = (content.width / nw).max(content.height / nh);
-            [nw * scale, nh * scale]
-        }
+        ObjectFit::Contain => scaled_to(natural, area, f32::min),
+        ObjectFit::Cover => scaled_to(natural, area, f32::max),
         ObjectFit::ScaleDown => {
-            let fitted = contain();
+            let fitted = scaled_to(natural, area, f32::min);
             if fitted[0] < nw { fitted } else { [nw, nh] }
         }
     };
@@ -219,6 +206,13 @@ pub(crate) fn fit_rect(fit: ObjectFit, natural: [f32; 2], content: Rect, at: [Po
         w,
         h,
     )
+}
+
+/// `natural` scaled evenly until it meets `area` on the side `pick` chooses: `f32::min` to fit
+/// inside (`contain`), `f32::max` to cover it.
+fn scaled_to(natural: [f32; 2], area: [f32; 2], pick: fn(f32, f32) -> f32) -> [f32; 2] {
+    let scale = pick(area[0] / natural[0], area[1] / natural[1]);
+    [natural[0] * scale, natural[1] * scale]
 }
 
 /// How a layer repeats along one axis.
@@ -273,14 +267,8 @@ pub(crate) fn size(text: &str, units: &Units) -> Size {
 pub(crate) fn tile_size(size: Size, natural: [f32; 2], area: [f32; 2]) -> [f32; 2] {
     let [nw, nh] = natural;
     match size {
-        Size::Cover => {
-            let scale = (area[0] / nw).max(area[1] / nh);
-            [nw * scale, nh * scale]
-        }
-        Size::Contain => {
-            let scale = (area[0] / nw).min(area[1] / nh);
-            [nw * scale, nh * scale]
-        }
+        Size::Cover => scaled_to(natural, area, f32::max),
+        Size::Contain => scaled_to(natural, area, f32::min),
         Size::Lengths(w, h) => {
             let w = (w != Dim::Auto).then(|| w.resolve(area[0]));
             let h = (h != Dim::Auto).then(|| h.resolve(area[1]));

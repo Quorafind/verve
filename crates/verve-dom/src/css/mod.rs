@@ -24,6 +24,28 @@
 //! What comes out is each property's value as text; turning `12px` into a length and `#fff`
 //! into a colour is the drawer's, with [`length`] and [`color`].
 //!
+//! Who reads which kind of value, and what still reads its own:
+//! - numbers, units, lengths, `calc()`, angles and times: `calc` ([`number`], [`length`],
+//!   [`length_calc`], [`angle`]);
+//! - colours: `color` ([`color`], [`color_with`]), which takes hue angles from `calc`;
+//! - transform lists: `transform` ([`transform_list`]), read by verve-layout;
+//! - lists, words, functions, quotes and font-family names (`words`, `split_trimmed`,
+//!   `call_arguments`, `function_name`, `font_families`, [`unquote`]): `syntax`, which
+//!   verve-layout's `value.rs` and `fonts.rs` re-export;
+//! - shorthands opened into longhands, and `font`: `shorthand` and `values`;
+//! - what moves between two ends: `interpolate`, `easing`, `animate`.
+//!
+//! Still read elsewhere, on purpose or not reached: `DOMMatrix(string)` composes a transform
+//! list in `f64` with its own parser (`bind/platform/dom_geometry.rs`); `interpolate` moves a
+//! list as text; the HTML `width`/`height` attribute (`verve-layout/src/props.rs`), an `<input>`'s
+//! `line-height` number (`controls.rs`) and an SVG's size attribute (`canvas/image.rs`) are
+//! read where they are used; and FontFaceSet strips the quotes of a face's family by hand
+//! (`bind/fonts.rs`). Plain numbers are still parsed by their readers, not by [`number`]: the
+//! colour channels (`color.rs`), `easing.rs`, `interpolate.rs` (`number`, `measured`), the
+//! `font` weight (`values.rs`), `animate.rs`, `shorthand.rs` (`flex`, `animation-iteration-count`),
+//! the `resolution` media feature (`media.rs`) and, in verve-layout, `z-index` and `order`
+//! (`props.rs`).
+//!
 //! Lifted from su-editor's Obsidian host (its cascade, `var()` and incremental restyle) with a
 //! selector engine of its own.
 
@@ -44,13 +66,14 @@ mod sheet;
 mod shorthand;
 mod styler;
 mod syntax;
+mod transform;
 mod values;
 
 pub(crate) use animate::{
     AnimationStore, Direction, Event as AnimationEvent, Fill, Keyframes,
     Outcome as AnimationOutcome, PlayState, Timing,
 };
-pub use calc::{LengthCalc, length, length_calc};
+pub use calc::{LengthCalc, angle, length, length_calc, number};
 pub(crate) use cascade::style_of_part;
 pub use cascade::{Computed, Origin, Refreshed, Style, style_of};
 pub use color::{color, color_with};
@@ -60,7 +83,12 @@ pub use pseudo::{ContentItem, PseudoBox, PseudoElement, ScrollbarPart};
 pub use selector::{MatchContext, Selector, SelectorError, SelectorList};
 pub use sheet::{Declaration, Sheet, declarations, split_rules};
 pub use styler::Styler;
-pub use syntax::{function_parts, split_slices, unquote};
+pub(crate) use syntax::family_names;
+pub use syntax::{
+    call_arguments, font_families, function_name, function_parts, split_slices, split_trimmed,
+    unquote, words,
+};
+pub use transform::{TransformArgument, TransformFunction, transform_list};
 pub(crate) use values::{ROOT_FONT_SIZE, font_longhands, font_size_px, value_or_initial};
 pub use values::{USER_AGENT_SHEET, initial_value, is_inherited};
 
