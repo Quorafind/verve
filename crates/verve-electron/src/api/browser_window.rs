@@ -96,6 +96,7 @@ fn init(this: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<()
     let (window, contents) = hub.new_window_ids();
     hub.add_window(window, contents);
     let accessible_title = prefs.accessible_title.clone();
+    crate::trace::mark(crate::trace::Point::CreateWindow);
     let page = hub.create_renderer(contents, prefs);
     // A window that paints nothing until it is shown has a page that is hidden until then
     // (Electron 39.8.10: `document.hidden` is true and no frame runs). A plain `show: false`
