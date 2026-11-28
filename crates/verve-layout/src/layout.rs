@@ -163,10 +163,7 @@ fn shifted_children(
     layout: &taffy::Layout,
 ) -> Option<([f32; 2], [f32; 2])> {
     let children = &tree.boxes[index].children;
-    let offsets: Vec<[f32; 2]> = children
-        .iter()
-        .map(|c| offset_of(&tree.boxes[*c]))
-        .collect();
+    let offsets: Vec<[f32; 2]> = children.iter().map(|c| offset_of(tree, *c)).collect();
     if offsets.iter().all(|offset| *offset == [0.; 2]) {
         return None;
     }
@@ -189,15 +186,19 @@ fn shifted_children(
 
 /// How far a relative box is moved from where it lies in the flow, by its `left`/`right` and
 /// `top`/`bottom` given in pixels (a percentage or `auto` moves it by nothing here).
-fn offset_of(node: &crate::tree::BoxNode) -> [f32; 2] {
+fn offset_of(tree: &BoxTree, index: usize) -> [f32; 2] {
+    let node = &tree.boxes[index];
     if node.props.position != Position::Relative {
         return [0.; 2];
     }
+    let Some(style) = tree.style_of(index) else {
+        return [0.; 2];
+    };
     let pixels = |value: taffy::LengthPercentageAuto| {
         let raw = value.into_raw();
         (raw.tag() == taffy::CompactLength::LENGTH_TAG).then(|| raw.value())
     };
-    let inset = node.props.style.inset;
+    let inset = style.inset;
     [
         pixels(inset.left)
             .or_else(|| pixels(inset.right).map(|r| -r))

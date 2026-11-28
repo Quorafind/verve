@@ -270,6 +270,7 @@ impl LayoutEngine {
                         .all(|(index, props)| calm(&state.tree.boxes[*index].props, props));
                     for (index, props) in patches {
                         state.tree.boxes[index].props = props;
+                        state.tree.boxes[index].shed_style();
                     }
                     state.adopt(snapshot, key);
                     let moved = state.moved_by(snapshot);
