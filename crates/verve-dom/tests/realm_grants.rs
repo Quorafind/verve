@@ -180,6 +180,40 @@ fn a_handler_imports_against_the_document_base() {
         let html = "<!doctype html><base href=\"../based/\"><title>p</title>\
             <div id=x onclick=\"import('./rel.mjs').then((m) => { window.out = 'ok:' + m.default; }, (e) => { window.out = e.name; })\"></div>";
         let mut page = local_page(&dir, html);
+        // Called from a module of another folder, which is the script running when it is
+        // called: the handler resolves against the document's base, not against `lib/`.
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        let caller = url::Url::from_file_path(dir.join("lib/app.mjs")).unwrap();
+        page.runtime
+            .load_esm(
+                std::path::Path::new(caller.as_str()),
+                "document.getElementById('x').click();",
+            )
+            .expect("the module runs");
+        page.settle();
+        assert_eq!(page.eval("window.out"), "ok:BASE");
+        std::fs::remove_dir_all(dir).ok();
+    });
+}
+
+/// Chromium resolves a handler's import against the document's current address and its
+/// `<base>`: after `history.replaceState` too, whichever address the handler was compiled
+/// under. The same handler is called before and after, two answers for one specifier.
+#[test]
+fn a_handler_imports_against_the_document_base_after_the_address_changes() {
+    on_page(|| {
+        let dir = folder("moved");
+        let html = "<!doctype html><base href=\"../based/\"><title>p</title>\
+            <div id=x onclick=\"import('./rel.mjs').then((m) => { window.out = 'ok:' + m.default; }, (e) => { window.out = e.name; })\"></div>\
+            <script>history.replaceState(null, '', location.pathname + '?v=2');</script>";
+        let mut page = local_page(&dir, html);
+        for _ in 0..2 {
+            page.eval("window.out = 'pending'; document.getElementById('x').click()");
+            page.settle();
+            assert_eq!(page.eval("window.out"), "ok:BASE");
+        }
+        // An inline script of the document, named after the address it had, too.
+        page.eval("history.pushState(null, '', location.pathname + '?v=3')");
         page.eval("document.getElementById('x').click()");
         page.settle();
         assert_eq!(page.eval("window.out"), "ok:BASE");

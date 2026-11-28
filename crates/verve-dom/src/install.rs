@@ -85,7 +85,17 @@ fn import_base(state: &Shared) -> verve::ImportBase {
         let Ok(state) = state.try_borrow() else {
             return url::Url::parse("about:blank").ok();
         };
-        if importer.is_some_and(|importer| *importer != state.url) {
+        // The document's own: its address now, or one it has had (`pushState`, a fragment): a
+        // script or handler is named after the address at the time it was compiled, and still
+        // belongs to the document. The history is reset by each load.
+        let own = |importer: &url::Url| {
+            *importer == state.url
+                || state
+                    .history
+                    .iter()
+                    .any(|(_, address)| address == importer.as_str())
+        };
+        if importer.is_some_and(|importer| !own(importer)) {
             return None;
         }
         let base = state.base_url();
