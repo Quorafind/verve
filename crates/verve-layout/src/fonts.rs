@@ -110,18 +110,7 @@ fn key(family: &str) -> String {
     family.trim().to_ascii_lowercase()
 }
 
-/// A `font-family` list read into names: split at commas outside quotes, quotes taken off.
-pub fn split_families(text: &str) -> Vec<String> {
-    crate::value::split_outside(text, ',')
-        .into_iter()
-        .map(unquote)
-        .filter(|name| !name.is_empty())
-        .collect()
-}
-
-fn unquote(name: &str) -> String {
-    verve_dom::css::unquote(name).unwrap_or_else(|| name.trim().to_owned())
-}
+pub use verve_dom::css::font_families as split_families;
 
 /// The concrete names for one generic family on `platform`; `None` for a name that is not one.
 /// A browser's default `serif` on every platform is Times New Roman (or the platform's twin).

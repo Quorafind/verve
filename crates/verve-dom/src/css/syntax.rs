@@ -66,6 +66,16 @@ pub fn call_arguments<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     called.eq_ignore_ascii_case(name).then_some(arguments)
 }
 
+/// A `font-family` list read into names: split at commas outside quotes, quotes taken off, the
+/// empty names dropped.
+pub fn font_families(text: &str) -> Vec<String> {
+    split_trimmed(text, ',')
+        .into_iter()
+        .map(|name| unquote(name).unwrap_or_else(|| name.to_owned()))
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
 /// The name of the function `text` starts with, lower-cased: `linear-gradient` for
 /// `linear-gradient(…)`.
 pub fn function_name(text: &str) -> Option<String> {
