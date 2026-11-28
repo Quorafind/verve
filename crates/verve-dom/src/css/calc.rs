@@ -467,11 +467,16 @@ fn numbers(args: &[Amount]) -> Option<(Amount, Vec<f32>)> {
 
 /// An angle in degrees: a number and one of the angle units, or a bare number.
 pub(super) fn degrees(token: &str) -> Option<f32> {
+    let finite = |text: &str| text.parse::<f32>().ok().filter(|n| n.is_finite());
     let token = token.trim();
+    if let Some(number) = finite(token) {
+        return Some(number);
+    }
+    // The unit is the letters at the end, so that the `e` of `1e2deg` stays in the number.
     let split = token
-        .find(|c: char| c.is_ascii_alphabetic())
-        .unwrap_or(token.len());
-    let number: f32 = token[..split].parse().ok()?;
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+        .len();
+    let number = finite(&token[..split])?;
     match unit(&token[split..])? {
         Unit::Angle(degrees) => Some(number * degrees),
         Unit::Number => Some(number),
@@ -488,5 +493,37 @@ pub(super) fn milliseconds(token: &str) -> Option<f64> {
     match unit(&token[split..])? {
         Unit::Time(seconds) => Some((number * f64::from(seconds) * 1e6).round() / 1e3),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_angle_may_be_written_with_an_exponent() {
+        // CSS Syntax 3 section 4.3.12: a number token takes `e` and an exponent.
+        assert_eq!(degrees("1e2deg"), Some(100.));
+        assert_eq!(degrees("1e1"), Some(10.));
+        assert_eq!(degrees("0.25turn"), Some(90.));
+        assert_eq!(degrees("deg"), None);
+        let hue = |text: &str| crate::css::color(text).unwrap();
+        assert_eq!(hue("hsl(1e2deg 50% 50%)"), hue("hsl(100deg 50% 50%)"));
+    }
+
+    #[test]
+    fn a_token_with_a_multibyte_character_is_no_angle_and_no_panic() {
+        for text in ["45\u{b0}", "\u{ff11}\u{ff12}deg", "45\u{e9}", "45\u{a0}deg"] {
+            assert_eq!(degrees(text), None, "{text}");
+        }
+        let hue = |text: &str| crate::css::color(text).unwrap();
+        assert_eq!(hue("hsl(45\u{b0} 50% 50%)"), hue("hsl(0 50% 50%)"));
+    }
+
+    #[test]
+    fn an_angle_that_overflows_is_none() {
+        // `1e39` is past f32; it was no angle before the exponent was read and is none now.
+        assert_eq!(degrees("1e39deg"), None);
+        assert_eq!(degrees("1e39"), None);
     }
 }
