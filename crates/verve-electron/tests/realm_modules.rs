@@ -182,3 +182,59 @@ fn a_preloads_world_imports_no_more_than_the_pages() {
     assert_eq!(out["w0"]["node:fs"], NODE_FETCH);
     assert_eq!(out["w1000"]["node:fs"], NODE_FETCH);
 }
+
+const INSERTING_PRELOAD: &str = r"
+const { contextBridge } = require('electron');
+contextBridge.exposeInMainWorld('api', { call: (f) => f() });
+window.addEventListener('DOMContentLoaded', () => {
+  const s = document.createElement('script');
+  s.textContent = 'window.__script = typeof process';
+  document.head.appendChild(s);
+  const d = document.createElement('div');
+  d.id = 'h';
+  d.setAttribute('onclick', 'window.__handler = typeof process');
+  document.body.appendChild(d);
+  d.click();
+});
+";
+
+const HANDLER_PAGE: &str = r#"<!doctype html><title>t</title>
+<div id=x onclick="import('node:fs').then(() => { document.title = 'imported'; }, (e) => { document.title = e.message; })"></div>
+<script>api.call(document.getElementById('x').onclick);</script>"#;
+
+const ATTACK_MAIN: &str = r#"
+const { app, BrowserWindow } = require('electron');
+globalThis.out = {};
+app.whenReady().then(async () => {
+  const win = new BrowserWindow({ show: false, webPreferences: { nodeIntegration: false, sandbox: false, contextIsolation: true, preload: path.join(__dirname, 'preload.js') } });
+  try {
+    await win.loadFile(path.join(__dirname, 'page.html'));
+    await new Promise((r) => setTimeout(r, 500));
+    out.title = await win.webContents.executeJavaScript('document.title');
+    out.inserted = await win.webContents.executeJavaScript('[window.__script, window.__handler].join()');
+  } catch (x) { out.error = String(x); }
+  out.done = true;
+});
+"#;
+
+/// A handler of the page's own, called by a preload's exposed function, imports as the page
+/// does (Electron 39.8.10: `node:fs` is refused), though it runs beneath the preload's frames;
+/// and what the preload inserts into the document, a script and a handler, runs in the main
+/// world, where a page without Node has no `process`.
+#[test]
+fn a_handler_called_beneath_the_preload_and_what_it_inserts_are_the_pages() {
+    let main = format!("const path = require('path');{ATTACK_MAIN}");
+    let out = support::report_of(
+        &main,
+        &[
+            ("preload.js", INSERTING_PRELOAD),
+            ("page.html", HANDLER_PAGE),
+        ],
+    );
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(
+        out["title"],
+        "Failed to fetch dynamically imported module: node:fs"
+    );
+    assert_eq!(out["inserted"], "undefined,undefined");
+}

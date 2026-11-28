@@ -127,3 +127,46 @@ fn an_import_in_a_world_resolves_against_the_document_too() {
         std::fs::remove_dir_all(dir).ok();
     });
 }
+
+/// Chromium compiles the document's scripts and content-attribute handlers in the main world,
+/// whoever put them in the document: what a script of an isolated world inserts is the page's,
+/// with the page's globals and not the isolated world's.
+#[test]
+fn what_an_isolated_world_inserts_runs_in_the_main_world() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.document.load_html(
+            &mut page.runtime,
+            "https://example.test/",
+            "<!doctype html><title>t</title>",
+        );
+        page.settle();
+        let world = page
+            .document
+            .create_world(&mut page.runtime)
+            .expect("a world");
+        let previous = page.runtime.enter_world(world);
+        page.eval(
+            "globalThis.mark = 'isolated';
+             const s = document.createElement('script');
+             s.textContent = 'globalThis.scriptSaw = typeof mark';
+             document.head.appendChild(s);
+             const d = document.createElement('div');
+             d.id = 'h';
+             d.setAttribute('onclick', 'globalThis.handlerSaw = typeof mark');
+             document.body.appendChild(d);",
+        );
+        page.runtime.enter_world(previous);
+        // Both ran in the main world, where `mark` is the isolated world's own.
+        assert_eq!(page.eval("typeof scriptSaw"), "string");
+        assert_eq!(page.eval("scriptSaw"), "undefined");
+        page.eval("document.getElementById('h').click()");
+        assert_eq!(page.eval("handlerSaw"), "undefined");
+        let previous = page.runtime.enter_world(world);
+        assert_eq!(
+            page.eval("typeof scriptSaw + typeof handlerSaw"),
+            "undefinedundefined"
+        );
+        page.runtime.enter_world(previous);
+    });
+}

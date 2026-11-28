@@ -324,7 +324,11 @@ fn run_classic(context: &mut Context, node: NodeId, source: &str, name: &str, pa
         };
         (before, writing, point)
     };
-    let result = context.eval(Source::from_bytes(source).with_path(Path::new(name)));
+    // The document's scripts are the main world's, whoever put them there: a preload that
+    // inserts one does not run it in its own world, with its own `process` and its imports.
+    let result = verve::in_world(context, verve::MAIN_WORLD, |context| {
+        context.eval(Source::from_bytes(source).with_path(Path::new(name)))
+    });
     {
         let state = shared(context);
         let mut state = state.borrow_mut();

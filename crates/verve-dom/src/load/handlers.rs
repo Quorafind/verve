@@ -105,7 +105,15 @@ fn is_handler(name: &str) -> bool {
     name.len() > 2 && name.starts_with("on")
 }
 
-fn install(context: &mut Context, (node, name, body, to_window): Handler) {
+/// Puts a handler on its target in the main world, as Chromium compiles a content attribute: a
+/// handler an isolated world's script inserted is the page's, not the isolated world's.
+fn install(context: &mut Context, handler: Handler) {
+    verve::in_world(context, verve::MAIN_WORLD, |context| {
+        install_here(context, handler)
+    });
+}
+
+fn install_here(context: &mut Context, (node, name, body, to_window): Handler) {
     let target: JsValue = if to_window {
         context.global_object().into()
     } else {
