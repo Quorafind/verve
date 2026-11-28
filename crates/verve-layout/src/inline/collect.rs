@@ -129,7 +129,10 @@ impl<'a> Collector<'a> {
     }
 
     /// The content, with the facts about the block that decide `text-overflow` and the clamp.
-    pub(crate) fn finish(self, clips: bool, webkit_box: bool) -> Parts {
+    pub(crate) fn finish(mut self, clips: bool, webkit_box: bool) -> Parts {
+        self.items.shrink_to_fit();
+        self.spans.shrink_to_fit();
+        self.atoms.shrink_to_fit();
         Parts {
             node: self.owner,
             root: self.root,
@@ -272,13 +275,17 @@ impl<'a> Collector<'a> {
         &mut self,
         node: NodeId,
         style: &Arc<TextStyle>,
-        processed: Processed,
+        mut processed: Processed,
         source_len: u32,
         generated: bool,
     ) {
         let measurer = self.env.measurer;
         let run = measurer.shape(&processed.text, style.font, style.size);
-        let chars: Vec<char> = processed.text.chars().collect();
+        // Built a character at a time: what the growth left over is let go, as the item is kept.
+        processed.text.shrink_to_fit();
+        processed.map.shrink_to_fit();
+        let mut chars: Vec<char> = processed.text.chars().collect();
+        chars.shrink_to_fit();
         let (stops, shifts) = stops_of(
             &run,
             &processed,
@@ -287,7 +294,8 @@ impl<'a> Collector<'a> {
             style.word_spacing,
         );
         let paint = Arc::new(style.paint(&self.passed_down()));
-        let order = glyph_order(&run);
+        let mut order = glyph_order(&run);
+        order.shrink_to_fit();
         self.items.push(Item::Text(TextItem {
             node,
             generated,
