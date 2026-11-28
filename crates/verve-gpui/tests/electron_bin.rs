@@ -77,3 +77,21 @@ fn an_app_with_no_window_waits_until_it_quits_and_one_that_is_missing_ends_with_
     assert_eq!(quits, Some(0));
     assert_eq!(run_app("missing", "require('./not-there');"), Some(1));
 }
+
+/// The main script runs only once the shell exists, though the main isolate is made while GPUI
+/// starts (P42): an app may reach `screen`, a window and the application menu at the top level of
+/// its script, before `ready`, and none of them may find the shell missing.
+#[test]
+fn the_shell_exists_for_what_the_main_script_does_at_its_top_level() {
+    let code = run_app(
+        "top-level",
+        r#"
+        const { BrowserWindow, Menu, screen } = require('electron');
+        const display = screen.getPrimaryDisplay();
+        const window = new BrowserWindow({ width: 300, height: 200, show: false });
+        Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: 'File', submenu: [{ role: 'quit' }] }]));
+        setTimeout(() => process.exit(display.size.width > 0 && window ? 7 : 8), 300);
+        "#,
+    );
+    assert_eq!(code, Some(7));
+}

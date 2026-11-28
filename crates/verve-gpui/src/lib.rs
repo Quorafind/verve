@@ -81,7 +81,7 @@ impl Control {
 }
 
 /// Runs an app: the OS thread's GPUI application, the windows the main process asks it for, and
-/// the app's script, which starts while GPUI does and is told `ready` once the shell is listening. Answers the code the process
+/// the app's script, which runs once the shell is listening (its isolate is made while GPUI starts). Answers the code the process
 /// leaves with.
 pub fn run(hub: Arc<Hub>, program: Program) -> i32 {
     run_early(hub, program, None)
@@ -94,8 +94,9 @@ pub fn run_screenshot(hub: Arc<Hub>, program: Program, path: PathBuf) -> i32 {
     run_early(hub, program, Some(path))
 }
 
-/// [`run`] and [`run_screenshot`]: the main isolate starts as soon as the shell can be written to,
-/// so the app's script runs while GPUI starts, and `ready` follows when the shell is listening.
+/// [`run`] and [`run_screenshot`]: the main isolate is made as soon as the shell can be written to,
+/// so its runtime is built while GPUI starts, and the app's script runs, and `ready` follows, when
+/// the shell is listening: no code of the app runs before.
 fn run_early(hub: Arc<Hub>, program: Program, screenshot: Option<PathBuf>) -> i32 {
     run_inner(
         hub,

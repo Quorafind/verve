@@ -105,6 +105,8 @@ pub struct Hub {
     cache_generation: Mutex<Option<String>>,
     /// Whether the old generations were swept.
     cache_swept: AtomicBool,
+    /// The program [`Hub::start_isolate`] made the isolate for and has not run yet.
+    held: Mutex<Option<Program>>,
     /// Whether an error box with no window may be the system's own; only a real shell says so.
     system_boxes: AtomicBool,
     /// How many times the main process's thread has run a beat.
@@ -160,6 +162,7 @@ impl Hub {
             code_cache: OnceLock::new(),
             cache_generation: Mutex::new(None),
             cache_swept: AtomicBool::new(false),
+            held: Mutex::new(None),
             system_boxes: AtomicBool::new(false),
             beats: AtomicU64::new(0),
             overlay: Mutex::new(None),
@@ -267,10 +270,12 @@ impl Hub {
         self.announce_ready();
     }
 
-    /// [`Hub::start`] without saying the app is ready: the main isolate is made and runs the
-    /// program now, which a shell that is still starting can do while it starts. Call
-    /// [`Hub::announce_ready`] when the shell is listening, and `ready` follows the program as it
-    /// does after [`Hub::start`].
+    /// [`Hub::start`] in two halves: the main isolate is made now (its runtime, the Node globals
+    /// and the `electron` API), which can overlap a shell that is still starting, but the program
+    /// is held. **No code of the app runs before the shell exists**: it may reach `screen`,
+    /// `nativeTheme`, a menu, a window or the clipboard at its top level, and all of them need the
+    /// shell. [`Hub::announce_ready`] runs the program and says `ready` behind it, as
+    /// [`Hub::start`] does.
     pub fn start_isolate(self: &Arc<Self>, program: Program) {
         let program = match program {
             Program::Script(entry) if !entry.is_absolute() => {
@@ -298,7 +303,7 @@ impl Hub {
                 let poke = isolate.poker();
                 *lock(&self.main) = Some(isolate);
                 self.to_main(move |guest| guest.set_waker(poke));
-                self.to_main(move |guest| guest.run(program));
+                *lock(&self.held) = Some(program);
             }
             Err(error) => {
                 // No thread to run the app's script on: the app cannot start at all.
@@ -308,9 +313,12 @@ impl Hub {
         }
     }
 
-    /// Tells the app it is ready, when a shell is registered: `AppEvent::Ready` queues behind the
-    /// program the main isolate was given.
+    /// Runs the program [`Hub::start_isolate`] held, then tells the app it is ready when a shell
+    /// is registered: `AppEvent::Ready` queues behind the program.
     pub fn announce_ready(&self) {
+        if let Some(program) = lock(&self.held).take() {
+            self.to_main(move |guest| guest.run(program));
+        }
         if lock(&self.shell).is_some() {
             self.from_shell(FromShell::App(AppEvent::Ready));
         }
