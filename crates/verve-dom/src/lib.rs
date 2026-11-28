@@ -63,8 +63,8 @@ mod window_state;
 mod world;
 
 pub use layout_provider::{
-    Boundary, FieldPositionProvider, Geometry, GeometryProvider, Layout, LayoutProvider,
-    ListRowProvider, ListRows, OffsetBox, PositionProvider, RangeProvider,
+    Boundary, FieldPositionProvider, Geometry, GeometryProvider, HitProvider, Layout,
+    LayoutProvider, ListRowProvider, ListRows, OffsetBox, PositionProvider, RangeProvider,
 };
 pub use update::{Changes, Update};
 pub use window_state::{Align, FontData, FontFaceId, FontOutcome, FontProvider, ScrollRequest};

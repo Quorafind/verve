@@ -98,6 +98,13 @@ pub type PositionProvider = Box<dyn Fn(f32, f32) -> Option<Boundary>>;
 
 pub(crate) type PositionHook = Rc<dyn Fn(f32, f32) -> Option<Boundary>>;
 
+/// The element painted topmost at a point of the viewport, as the drawer's hit test has it (it
+/// knows the boxes of `::before` and `::after`, which are their source's, `pointer-events`, paint
+/// order and clips).
+pub type HitProvider = Box<dyn Fn(f32, f32) -> Option<NodeId>>;
+
+pub(crate) type HitHook = Rc<dyn Fn(f32, f32) -> Option<NodeId>>;
+
 /// The bytes of a text field's value nearest a point of the viewport, and over it: where a click
 /// puts the caret, and the character a double click takes the word of.
 pub type FieldPositionProvider = Box<dyn Fn(NodeId, f32, f32) -> Option<(usize, usize)>>;
@@ -171,6 +178,14 @@ impl Document {
     pub fn set_position_provider(&self, provider: Option<PositionProvider>) {
         self.state.borrow_mut().position_hook =
             provider.map(|provider| Rc::from(provider) as PositionHook);
+    }
+
+    /// Makes `provider` the one `elementFromPoint`, `elementsFromPoint` and the pointer events
+    /// that name no target ask for the element under a point, in place of a scan of the boxes'
+    /// rects (which has none of the generated boxes). A point it answers `None` for is scanned.
+    /// `None` takes it away.
+    pub fn set_hit_provider(&self, provider: Option<HitProvider>) {
+        self.state.borrow_mut().hit_hook = provider.map(|provider| Rc::from(provider) as HitHook);
     }
 
     /// Makes `provider` the one [`Document::field_offset_at`] asks. `None` takes it away.

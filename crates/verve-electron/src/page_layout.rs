@@ -92,6 +92,8 @@ impl PageLayout {
         document.set_position_provider(Some(Box::new(move |x, y| {
             positions.borrow().text_position_at(x, y)
         })));
+        let hits = Rc::clone(&engine);
+        document.set_hit_provider(Some(Box::new(move |x, y| hits.borrow().hit_test(x, y))));
         let fields = Rc::clone(&engine);
         document.set_field_position_provider(Some(Box::new(move |field, x, y| {
             fields.borrow().field_offset_at(field, x, y)

@@ -50,7 +50,30 @@ impl std::ops::Deref for Snapshot {
 impl Snapshot {
     /// A node's computed value of `property`.
     pub fn style(&self, node: NodeId, property: &str) -> Option<&str> {
+        if crate::dom::is_pseudo_node(node) {
+            return self
+                .pseudo_source(node)
+                .and_then(|key| self.pseudo.get(&key))
+                .and_then(|made| made.style.get(property))
+                .map(String::as_str);
+        }
         self.styles.get(node, property)
+    }
+
+    /// The parent of a node, and of a generated box (see [`crate::dom::pseudo_node`]) the element
+    /// it is made for: what style is inherited from.
+    pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
+        match self.dom.get(id) {
+            Some(found) => found.parent,
+            None => self.pseudo_source(id).map(|(source, _)| source),
+        }
+    }
+
+    /// The element and the part (`::before` or `::after`) a generated box's id stands for (see
+    /// [`crate::dom::pseudo_node`]): what `style` reads for it. `None` for a node's id.
+    pub fn pseudo_source(&self, id: NodeId) -> Option<(NodeId, PseudoElement)> {
+        let (index, part) = crate::dom::pseudo_place(id)?;
+        Some((self.dom.id_at(index)?, part))
     }
 
     /// Whether the node is drawn at all: connected, and neither it nor anything it is in
