@@ -3,7 +3,7 @@
 //! none of them knows switches at the half.
 
 use super::color::{color, srgb_text};
-use super::syntax::{decimal, function_parts, split_outside};
+use super::syntax::{decimal, function_parts, split_outside, split_trimmed};
 
 /// One way to take a value part of the way to another: `None` when the two are not of the
 /// kind it knows.
@@ -94,15 +94,8 @@ fn structure(from: &str, to: &str, t: f32) -> Option<String> {
         }
         pair => pair,
     };
-    let each = |text: &str, separator: char| -> Vec<String> {
-        split_outside(text, separator)
-            .into_iter()
-            .map(|part| part.trim().to_owned())
-            .filter(|part| !part.is_empty())
-            .collect()
-    };
     for separator in [',', ' '] {
-        let (a, b) = (each(from, separator), each(to, separator));
+        let (a, b) = (split_trimmed(from, separator), split_trimmed(to, separator));
         if a.len() > 1 || b.len() > 1 {
             if a.len() != b.len() {
                 return None;
@@ -144,13 +137,8 @@ const ONE: &[&str] = &[
 /// What `none` stands for beside `value`, a list of functions: each function with its
 /// arguments made neutral — `rotate(90deg)` is `rotate(0deg)`, `scale(2)` is `scale(1)`.
 fn identity(value: &str) -> Option<String> {
-    let words: Vec<String> = split_outside(value, ' ')
+    let neutral: Option<Vec<String>> = split_trimmed(value, ' ')
         .into_iter()
-        .map(|w| w.trim().to_owned())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let neutral: Option<Vec<String>> = words
-        .iter()
         .map(|word| {
             let (name, args) = function_parts(word)?;
             let one = ONE.contains(&name.to_ascii_lowercase().as_str());

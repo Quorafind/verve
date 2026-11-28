@@ -35,6 +35,39 @@ pub fn split_slices(text: &str, is_separator: impl Fn(char) -> bool) -> Vec<&str
     out
 }
 
+/// `text` cut at every `separator` outside parentheses, brackets and quotes, each piece trimmed,
+/// without the empty ones.
+pub fn split_trimmed(text: &str, separator: char) -> Vec<&str> {
+    pieces(text, |c| c == separator)
+}
+
+/// The whitespace-separated words of `text`, with a word's parentheses kept whole.
+pub fn words(text: &str) -> Vec<&str> {
+    pieces(text, char::is_whitespace)
+}
+
+fn pieces(text: &str, is_separator: impl Fn(char) -> bool) -> Vec<&str> {
+    split_slices(text, is_separator)
+        .into_iter()
+        .map(str::trim)
+        .filter(|piece| !piece.is_empty())
+        .collect()
+}
+
+/// The arguments of `name(…)` when `text` is one call of it.
+pub fn call_arguments<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let (called, arguments) = function_parts(text.trim())?;
+    called.eq_ignore_ascii_case(name).then_some(arguments)
+}
+
+/// The name of the function `text` starts with, lower-cased: `linear-gradient` for
+/// `linear-gradient(…)`.
+pub fn function_name(text: &str) -> Option<String> {
+    let (name, _) = function_parts(text.trim())?;
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .then(|| name.to_ascii_lowercase())
+}
+
 /// [`split_slices`] at one character, as owned strings.
 pub(super) fn split_outside(text: &str, separator: char) -> Vec<String> {
     split_slices(text, |c| c == separator)
