@@ -4,6 +4,11 @@
 //! boxes the drawer painted, read back by `getBoundingClientRect` and `elementFromPoint`.
 //! Ported in part from su-editor's Obsidian host's `tests/input.rs`.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers outside a `#[test]` build fixtures; a failure there is the test failing"
+)]
+
 mod common;
 
 use common::{Page, on_page};

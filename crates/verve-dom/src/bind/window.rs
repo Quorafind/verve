@@ -16,10 +16,10 @@ use verve::native::{
     type_error,
 };
 
-use super::node::{read_dom, wrap};
+use super::node::read_dom;
 use super::{
     Accessor, Kind, Method, WebIdlClass, dom_error, extend_prototype, handle_of, native_instance,
-    node_of, opt_string, set, webidl_class,
+    opt_string, set, webidl_class,
 };
 use crate::css::MediaQuery;
 use crate::state::{FrameClock, shared};
@@ -1117,6 +1117,17 @@ pub fn form_entries(
 }
 
 pub fn install(context: &mut Context, options: &crate::Options) -> JsResult<()> {
+    install_window_global(context)?;
+    install_location_and_history(context)?;
+    install_storage(context)?;
+    install_media_query_list(context)?;
+    install_screen(context)?;
+    install_navigator(context, options)?;
+    install_form_data(context)?;
+    Ok(())
+}
+
+fn install_window_global(context: &mut Context) -> JsResult<()> {
     // `Window`, the window's class: `window instanceof Window`, and `EventTarget`'s methods
     // reached through it as a browser's window reaches them.
     let (_, window) = webidl_class(
@@ -1168,6 +1179,10 @@ pub fn install(context: &mut Context, options: &crate::Options) -> JsResult<()> 
         )?;
     }
     define_secure_context(context, &global)?;
+    Ok(())
+}
+
+fn install_location_and_history(context: &mut Context) -> JsResult<()> {
     webidl_class(
         context,
         WebIdlClass {
@@ -1202,6 +1217,10 @@ pub fn install(context: &mut Context, options: &crate::Options) -> JsResult<()> 
     )?;
     let history = native_instance(context, "History", Kind::Plain, 0);
     context.register_global_property(js_string!("history"), history, Attribute::all())?;
+    Ok(())
+}
+
+fn install_storage(context: &mut Context) -> JsResult<()> {
     webidl_class(
         context,
         WebIdlClass {
@@ -1219,6 +1238,10 @@ pub fn install(context: &mut Context, options: &crate::Options) -> JsResult<()> 
     context.register_global_property(js_string!("localStorage"), local, Attribute::all())?;
     let session = storage(context, 1)?;
     context.register_global_property(js_string!("sessionStorage"), session, Attribute::all())?;
+    Ok(())
+}
+
+fn install_media_query_list(context: &mut Context) -> JsResult<()> {
     webidl_class(
         context,
         WebIdlClass {
@@ -1234,11 +1257,6 @@ pub fn install(context: &mut Context, options: &crate::Options) -> JsResult<()> 
     )?;
     let media_proto = crate::state::class_prototype(context, "MediaQueryList");
     verve::dom_events::handler_accessors(context, &media_proto, &["change"])?;
-    install_screen(context)?;
-    install_navigator(context, options)?;
-    install_form_data(context)?;
-    let _ = node_of;
-    let _ = wrap;
     Ok(())
 }
 

@@ -282,7 +282,7 @@ impl Document {
         if committed && field {
             // The commit is one step of the field's history, as typing is.
             let before = finished.and_then(|c| c.field_before);
-            self.edited(target, before, crate::field_undo::Edit::Commit);
+            self.edited(target, before, crate::controls::field_undo::Edit::Commit);
         } else if let Some(c) = finished.filter(|_| committed && !field) {
             remember(cx, c);
         }
@@ -333,7 +333,7 @@ impl Document {
             }
         }
         // The element's own box: a rect, so the boxes are placed again if a scroll moved them.
-        self.laid().rects.get(&target).copied()
+        self.rect(target)
     }
 
     fn composition_target_in(&self, state: &crate::state::State) -> Option<NodeId> {

@@ -364,47 +364,7 @@ fn convert_nodes(
     let single_node = args.len() == 1 && node_id(&args[0]).is_some();
     let allowed = !ancestor
         && read_dom(context, |dom| {
-            if !single_node
-                && ids
-                    .iter()
-                    .any(|id| matches!(dom.get(*id).map(|n| &n.kind), Some(NodeKind::Doctype(_))))
-            {
-                return false;
-            }
-            if matches!(dom.get(parent).map(|n| &n.kind), Some(NodeKind::Document)) {
-                let mut final_nodes: Vec<NodeId> = dom
-                    .children(parent)
-                    .iter()
-                    .copied()
-                    .filter(|id| !seen.contains(id) && !removing.contains(id))
-                    .collect();
-                final_nodes.extend(ids.iter().copied());
-                let elements = final_nodes
-                    .iter()
-                    .filter(|id| dom.get(**id).is_some_and(|n| n.is_element()))
-                    .count();
-                let doctypes = final_nodes
-                    .iter()
-                    .filter(|id| {
-                        matches!(dom.get(**id).map(|n| &n.kind), Some(NodeKind::Doctype(_)))
-                    })
-                    .count();
-                elements <= 1
-                    && doctypes <= 1
-                    && ids.iter().all(|id| {
-                        !dom.contains(*id, parent)
-                            && matches!(
-                                dom.get(*id).map(|n| &n.kind),
-                                Some(
-                                    NodeKind::Element(_)
-                                        | NodeKind::Doctype(_)
-                                        | NodeKind::Comment(_)
-                                )
-                            )
-                    })
-            } else {
-                ids.iter().all(|id| dom.may_insert(parent, *id))
-            }
+            can_hold(dom, parent, &ids, &seen, removing, single_node)
         });
     if !allowed {
         return Err(dom_error(
@@ -424,6 +384,53 @@ fn convert_nodes(
         }
         fragment
     }))
+}
+
+/// Whether `parent` can hold the converted `ids` in place of what `removing` takes out: a document
+/// holds one element and one doctype, and nothing that would hold itself.
+fn can_hold(
+    dom: &Dom,
+    parent: NodeId,
+    ids: &[NodeId],
+    ids_set: &std::collections::HashSet<NodeId>,
+    removing: &[NodeId],
+    single_node: bool,
+) -> bool {
+    if !single_node
+        && ids
+            .iter()
+            .any(|id| matches!(dom.get(*id).map(|n| &n.kind), Some(NodeKind::Doctype(_))))
+    {
+        return false;
+    }
+    if matches!(dom.get(parent).map(|n| &n.kind), Some(NodeKind::Document)) {
+        let mut final_nodes: Vec<NodeId> = dom
+            .children(parent)
+            .iter()
+            .copied()
+            .filter(|id| !ids_set.contains(id) && !removing.contains(id))
+            .collect();
+        final_nodes.extend(ids.iter().copied());
+        let elements = final_nodes
+            .iter()
+            .filter(|id| dom.get(**id).is_some_and(|n| n.is_element()))
+            .count();
+        let doctypes = final_nodes
+            .iter()
+            .filter(|id| matches!(dom.get(**id).map(|n| &n.kind), Some(NodeKind::Doctype(_))))
+            .count();
+        elements <= 1
+            && doctypes <= 1
+            && ids.iter().all(|id| {
+                !dom.contains(*id, parent)
+                    && matches!(
+                        dom.get(*id).map(|n| &n.kind),
+                        Some(NodeKind::Element(_) | NodeKind::Doctype(_) | NodeKind::Comment(_))
+                    )
+            })
+    } else {
+        ids.iter().all(|id| dom.may_insert(parent, *id))
+    }
 }
 
 fn viable_sibling(context: &Context, id: NodeId, args: &[JsValue], step: isize) -> Option<NodeId> {
@@ -1241,6 +1248,14 @@ const DOCTYPE_ACCESSORS: &[Accessor] = &[
 ];
 
 pub fn install(context: &mut Context) -> JsResult<()> {
+    install_node_class(context)?;
+    install_character_data(context)?;
+    install_fragment(context)?;
+    install_doctype_and_lists(context)?;
+    Ok(())
+}
+
+fn install_node_class(context: &mut Context) -> JsResult<()> {
     webidl_class(
         context,
         WebIdlClass {
@@ -1287,6 +1302,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+fn install_character_data(context: &mut Context) -> JsResult<()> {
     webidl_class(
         context,
         WebIdlClass {
@@ -1352,6 +1371,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             global: true,
         },
     )?;
+    Ok(())
+}
+
+fn install_fragment(context: &mut Context) -> JsResult<()> {
     webidl_class(
         context,
         WebIdlClass {
@@ -1381,6 +1404,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         })],
         &[],
     )?;
+    Ok(())
+}
+
+fn install_doctype_and_lists(context: &mut Context) -> JsResult<()> {
     webidl_class(
         context,
         WebIdlClass {

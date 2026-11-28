@@ -88,6 +88,10 @@ fn window_open_and_links_with_a_target_ask_the_embedder_for_any_address_but_java
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one table of scripts, a library's feature test each; splitting it would only move rows"
+)]
 fn the_webs_pieces_libraries_test_for_are_there() {
     on_page(|| {
         let mut page = Page::new(Options {

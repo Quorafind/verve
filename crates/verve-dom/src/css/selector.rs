@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use super::pseudo::PseudoElement;
 use super::scope::{Aside, Reach};
 use super::styler::RuleKey;
-use crate::dom::{Dom, Namespace, NodeId, NodeKind};
+use crate::dom::{Dom, Namespace, Node, NodeId, NodeKind};
 
 /// A comma-separated list of selectors: what `querySelector` and a rule's prelude are.
 #[derive(Clone, Debug, PartialEq)]
@@ -541,139 +541,10 @@ impl Compound {
                 return false;
             }
         }
-        self.pseudo.iter().all(|pseudo| match pseudo {
-            Pseudo::Slotted(_) | Pseudo::Part(_) | Pseudo::Host(_) | Pseudo::HostContext(_) => {
-                pseudo.matches_scoped(dom, id, aside, matching, cache)
-            }
-            Pseudo::Hover => {
-                dom.is_hovered(id) || matching.hover_probe.is_some_and(|p| dom.contains(id, p))
-            }
-            Pseudo::Active => {
-                dom.active.is_some_and(|a| dom.contains(id, a))
-                    || matching.hover_probe.is_some_and(|p| dom.contains(id, p))
-            }
-            Pseudo::Focus => dom.has_focus(id),
-            Pseudo::FocusVisible => dom.focus_visible && dom.has_focus(id),
-            Pseudo::FocusWithin => dom.focus_within(id),
-            Pseudo::Checked => match tag.as_str() {
-                "input" => node.checked,
-                "option" => dom
-                    .parent(id)
-                    .and_then(|p| {
-                        let select = if dom.get(p).and_then(|n| n.tag()) == Some("optgroup") {
-                            dom.parent(p)?
-                        } else {
-                            p
-                        };
-                        dom.selected_option(select)
-                    })
-                    .is_some_and(|o| o == id),
-                _ => false,
-            },
-            Pseudo::Disabled => is_field(tag) && disabled(dom, id),
-            Pseudo::Enabled => is_field(tag) && !disabled(dom, id),
-            Pseudo::Required => node.attr("required").is_some(),
-            Pseudo::Optional => is_field(tag) && node.attr("required").is_none(),
-            Pseudo::ReadOnly => !editable(dom, id),
-            Pseudo::ReadWrite => editable(dom, id),
-            Pseudo::PlaceholderShown => {
-                node.attr("placeholder").is_some()
-                    && node.draft.as_ref().is_some_and(|d| d.is_empty())
-            }
-            Pseudo::Empty => dom.children(id).iter().all(|c| {
-                dom.get(*c).is_some_and(|n| match &n.kind {
-                    NodeKind::Comment(_) => true,
-                    NodeKind::Text(text) => text.is_empty(),
-                    _ => false,
-                })
-            }),
-            Pseudo::Root => dom
-                .parent(id)
-                .is_some_and(|p| matches!(dom.get(p).map(|n| &n.kind), Some(NodeKind::Document))),
-            Pseudo::Scope => match matching.scope {
-                Some(scope) => scope == id,
-                None => dom.parent(id).is_some_and(|p| {
-                    matches!(dom.get(p).map(|n| &n.kind), Some(NodeKind::Document))
-                }),
-            },
-            Pseudo::Link => matches!(tag.as_str(), "a" | "area") && node.attr("href").is_some(),
-            Pseudo::Defined => true,
-            Pseudo::Never => false,
-            Pseudo::Nth {
-                a,
-                b,
-                last,
-                of_type,
-                of,
-            } => {
-                let Some(parent) = dom.parent(id) else {
-                    return false;
-                };
-                let key = (
-                    pseudo as *const Pseudo as usize,
-                    parent,
-                    if *of_type { tag.clone() } else { String::new() },
-                );
-                if !cache.nth.contains_key(&key) {
-                    let siblings: Vec<NodeId> = dom
-                        .children(parent)
-                        .iter()
-                        .copied()
-                        .filter(|c| {
-                            dom.get(*c).is_some_and(|n| {
-                                n.is_element() && (!*of_type || n.tag() == Some(tag.as_str()))
-                            }) && of
-                                .as_ref()
-                                .is_none_or(|of| of.matches_cached(dom, *c, matching, cache))
-                        })
-                        .collect();
-                    let indices = siblings
-                        .iter()
-                        .enumerate()
-                        .map(|(i, node)| {
-                            let index = if *last {
-                                (siblings.len() - i) as i32
-                            } else {
-                                i as i32 + 1
-                            };
-                            (*node, index)
-                        })
-                        .collect();
-                    cache.nth.insert(key.clone(), indices);
-                }
-                cache.nth[&key]
-                    .get(&id)
-                    .is_some_and(|index| nth(*a, *b, *index))
-            }
-            Pseudo::Not(list) => !list.matches_cached(dom, id, matching, cache),
-            Pseudo::Is(list) | Pseudo::Where(list) => list.matches_cached(dom, id, matching, cache),
-            Pseudo::Has(list) => list
-                .0
-                .iter()
-                .any(|s| s.matches_relative(dom, id, matching, cache)),
-            Pseudo::Lang(want) => {
-                let mut at = Some(id);
-                while let Some(node) = at {
-                    if let Some(lang) = dom.get(node).and_then(|n| n.attr("lang")) {
-                        let lang = lang.to_ascii_lowercase();
-                        let want = want.to_ascii_lowercase();
-                        return lang == want || lang.starts_with(&format!("{want}-"));
-                    }
-                    at = dom.parent(node);
-                }
-                false
-            }
-            Pseudo::Dir(want) => {
-                let mut at = Some(id);
-                while let Some(node) = at {
-                    if let Some(dir) = dom.get(node).and_then(|n| n.attr("dir")) {
-                        return dir.eq_ignore_ascii_case(want);
-                    }
-                    at = dom.parent(node);
-                }
-                want == "ltr"
-            }
-        })
+        let subject = Subject { id, node, tag };
+        self.pseudo
+            .iter()
+            .all(|pseudo| pseudo.matches_element(dom, &subject, aside, matching, cache))
     }
 
     pub(super) fn specificity(&self) -> (u32, u32, u32) {
@@ -702,6 +573,229 @@ impl Compound {
         }
         out
     }
+}
+
+/// The element a pseudo-class is asked about: its id, its node and its tag.
+struct Subject<'a> {
+    id: NodeId,
+    node: &'a Node,
+    tag: &'a String,
+}
+
+impl Pseudo {
+    /// Whether the pseudo-class holds for the element `subject`, `aside` being the pseudo that
+    /// sent the match here.
+    fn matches_element(
+        &self,
+        dom: &Dom,
+        subject: &Subject,
+        aside: Aside,
+        matching: &MatchContext,
+        cache: &mut MatchCache,
+    ) -> bool {
+        let Subject { id, node, tag } = *subject;
+        let pseudo = self;
+        match pseudo {
+            Pseudo::Slotted(_) | Pseudo::Part(_) | Pseudo::Host(_) | Pseudo::HostContext(_) => {
+                pseudo.matches_scoped(dom, id, aside, matching, cache)
+            }
+            Pseudo::Hover => {
+                dom.is_hovered(id) || matching.hover_probe.is_some_and(|p| dom.contains(id, p))
+            }
+            Pseudo::Active => {
+                dom.active.is_some_and(|a| dom.contains(id, a))
+                    || matching.hover_probe.is_some_and(|p| dom.contains(id, p))
+            }
+            Pseudo::Focus => dom.has_focus(id),
+            Pseudo::FocusVisible => dom.focus_visible && dom.has_focus(id),
+            Pseudo::FocusWithin => dom.focus_within(id),
+            Pseudo::Checked => checked(dom, id, node, tag),
+            Pseudo::Disabled => is_field(tag) && disabled(dom, id),
+            Pseudo::Enabled => is_field(tag) && !disabled(dom, id),
+            Pseudo::Required => node.attr("required").is_some(),
+            Pseudo::Optional => is_field(tag) && node.attr("required").is_none(),
+            Pseudo::ReadOnly => !editable(dom, id),
+            Pseudo::ReadWrite => editable(dom, id),
+            Pseudo::PlaceholderShown => {
+                node.attr("placeholder").is_some()
+                    && node.draft.as_ref().is_some_and(|d| d.is_empty())
+            }
+            Pseudo::Empty => is_empty(dom, id),
+            Pseudo::Root => dom
+                .parent(id)
+                .is_some_and(|p| matches!(dom.get(p).map(|n| &n.kind), Some(NodeKind::Document))),
+            Pseudo::Scope => match matching.scope {
+                Some(scope) => scope == id,
+                None => dom.parent(id).is_some_and(|p| {
+                    matches!(dom.get(p).map(|n| &n.kind), Some(NodeKind::Document))
+                }),
+            },
+            Pseudo::Link => matches!(tag.as_str(), "a" | "area") && node.attr("href").is_some(),
+            Pseudo::Defined => true,
+            Pseudo::Never => false,
+            Pseudo::Nth { .. } => pseudo.matches_nth(dom, id, tag, matching, cache),
+            Pseudo::Not(list) => !list.matches_cached(dom, id, matching, cache),
+            Pseudo::Is(list) | Pseudo::Where(list) => list.matches_cached(dom, id, matching, cache),
+            Pseudo::Has(list) => list
+                .0
+                .iter()
+                .any(|s| s.matches_relative(dom, id, matching, cache)),
+            Pseudo::Lang(want) => lang_matches(dom, id, want),
+            Pseudo::Dir(want) => dir_matches(dom, id, want),
+        }
+    }
+}
+
+impl Pseudo {
+    /// Whether the `:nth-child` family holds: the element's place among its siblings, counted
+    /// once per parent and kept in `cache`.
+    fn matches_nth(
+        &self,
+        dom: &Dom,
+        id: NodeId,
+        tag: &str,
+        matching: &MatchContext,
+        cache: &mut MatchCache,
+    ) -> bool {
+        let pseudo = self;
+        let Pseudo::Nth {
+            a,
+            b,
+            last,
+            of_type,
+            of,
+        } = pseudo
+        else {
+            return false;
+        };
+        let Some(parent) = dom.parent(id) else {
+            return false;
+        };
+        let key = (
+            pseudo as *const Pseudo as usize,
+            parent,
+            if *of_type {
+                tag.to_owned()
+            } else {
+                String::new()
+            },
+        );
+        if !cache.nth.contains_key(&key) {
+            let siblings: Vec<NodeId> = dom
+                .children(parent)
+                .iter()
+                .copied()
+                .filter(|c| {
+                    dom.get(*c)
+                        .is_some_and(|n| n.is_element() && (!*of_type || n.tag() == Some(tag)))
+                        && of
+                            .as_ref()
+                            .is_none_or(|of| of.matches_cached(dom, *c, matching, cache))
+                })
+                .collect();
+            let indices = siblings
+                .iter()
+                .enumerate()
+                .map(|(i, node)| {
+                    let index = if *last {
+                        (siblings.len() - i) as i32
+                    } else {
+                        i as i32 + 1
+                    };
+                    (*node, index)
+                })
+                .collect();
+            cache.nth.insert(key.clone(), indices);
+        }
+        cache.nth[&key]
+            .get(&id)
+            .is_some_and(|index| nth(*a, *b, *index))
+    }
+}
+
+/// Whether `:checked` holds: a ticked box or radio, a chosen option.
+fn checked(dom: &Dom, id: NodeId, node: &Node, tag: &str) -> bool {
+    match tag {
+        "input" => node.checked,
+        "option" => dom
+            .parent(id)
+            .and_then(|p| {
+                let select = if dom.get(p).and_then(|n| n.tag()) == Some("optgroup") {
+                    dom.parent(p)?
+                } else {
+                    p
+                };
+                dom.selected_option(select)
+            })
+            .is_some_and(|o| o == id),
+        _ => false,
+    }
+}
+
+/// Whether `:empty` holds: no children but comments and empty text.
+fn is_empty(dom: &Dom, id: NodeId) -> bool {
+    dom.children(id).iter().all(|c| {
+        dom.get(*c).is_some_and(|n| match &n.kind {
+            NodeKind::Comment(_) => true,
+            NodeKind::Text(text) => text.is_empty(),
+            _ => false,
+        })
+    })
+}
+
+/// Whether `:lang(want)` holds: the nearest `lang` attribute up the tree is `want` or a
+/// refinement of it.
+fn lang_matches(dom: &Dom, id: NodeId, want: &str) -> bool {
+    let mut at = Some(id);
+    while let Some(node) = at {
+        if let Some(lang) = dom.get(node).and_then(|n| n.attr("lang")) {
+            let lang = lang.to_ascii_lowercase();
+            let want = want.to_ascii_lowercase();
+            return lang == want || lang.starts_with(&format!("{want}-"));
+        }
+        at = dom.parent(node);
+    }
+    false
+}
+
+/// Whether `:dir(want)` holds: the nearest `dir` attribute up the tree, `ltr` when there is none.
+fn dir_matches(dom: &Dom, id: NodeId, want: &str) -> bool {
+    let mut at = Some(id);
+    while let Some(node) = at {
+        if let Some(dir) = dom.get(node).and_then(|n| n.attr("dir")) {
+            return dir.eq_ignore_ascii_case(want);
+        }
+        at = dom.parent(node);
+    }
+    want == "ltr"
+}
+
+/// `:nth-child(an+b)` and its kin, without an `of` list.
+fn structural(a: i32, b: i32, last: bool, of_type: bool) -> Pseudo {
+    Pseudo::Nth {
+        a,
+        b,
+        last,
+        of_type,
+        of: None,
+    }
+}
+
+/// `:only-child` (or, with `of_type`, `:only-of-type`): the first and the last.
+fn only(of_type: bool) -> Pseudo {
+    Pseudo::Is(SelectorList(vec![Selector {
+        parts: vec![(
+            Compound {
+                pseudo: vec![
+                    structural(0, 1, false, of_type),
+                    structural(0, 1, true, of_type),
+                ],
+                ..Compound::default()
+            },
+            Combinator::None,
+        )],
+        relative: None,
+    }]))
 }
 
 /// The specificity of the most specific selector of `list`.
@@ -910,27 +1004,7 @@ impl<'a> Parser<'a> {
         while let Some(c) = self.peek() {
             if c == '\\' {
                 self.at += 1;
-                let mut hex = String::new();
-                while hex.len() < 6 && self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
-                    hex.push(self.peek().expect("peeked"));
-                    self.at += 1;
-                }
-                if hex.is_empty() {
-                    if let Some(c) = self.peek() {
-                        out.push(c);
-                        self.at += 1;
-                    }
-                } else {
-                    if self.peek().is_some_and(char::is_whitespace) {
-                        self.at += 1;
-                    }
-                    out.push(
-                        u32::from_str_radix(&hex, 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .unwrap_or('\u{fffd}'),
-                    );
-                }
+                out.extend(self.escaped());
             } else if c.is_alphanumeric() || c == '-' || c == '_' || !c.is_ascii() {
                 out.push(c);
                 self.at += 1;
@@ -939,6 +1013,30 @@ impl<'a> Parser<'a> {
             }
         }
         (!out.is_empty()).then_some(out)
+    }
+
+    /// What follows a backslash in an identifier, the `\` read already: up to six hex digits (and
+    /// the space after them) make a code point, anything else stands for itself.
+    fn escaped(&mut self) -> Option<char> {
+        let mut hex = String::new();
+        while hex.len() < 6 && self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+            hex.push(self.peek().expect("peeked"));
+            self.at += 1;
+        }
+        if hex.is_empty() {
+            let c = self.peek()?;
+            self.at += 1;
+            return Some(c);
+        }
+        if self.peek().is_some_and(char::is_whitespace) {
+            self.at += 1;
+        }
+        Some(
+            u32::from_str_radix(&hex, 16)
+                .ok()
+                .and_then(char::from_u32)
+                .unwrap_or('\u{fffd}'),
+        )
     }
 
     fn string_or_ident(&mut self) -> Result<String, SelectorError> {
@@ -1123,64 +1221,71 @@ impl<'a> Parser<'a> {
         if self.peek() == Some('(') {
             self.at += 1;
             self.skip_space();
-            let pseudo = match name.as_str() {
-                "not" => Pseudo::Not(self.list(false)?),
-                "is" | "matches" | "-webkit-any" | "any" => Pseudo::Is(self.list(false)?),
-                "where" => Pseudo::Where(self.list(false)?),
-                "has" => {
-                    let list = self.list(true)?;
-                    if list.says(&|p| matches!(p, Pseudo::Has(_))) {
-                        return Err(self.error());
-                    }
-                    Pseudo::Has(list)
-                }
-                "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
-                    let (a, b) = self.an_plus_b()?;
-                    self.skip_space();
-                    let of = if !name.ends_with("of-type")
-                        && self.peek().is_some_and(|c| c == 'o' || c == 'O')
-                    {
-                        let word = self.ident().ok_or_else(|| self.error())?;
-                        if !word.eq_ignore_ascii_case("of") {
-                            return Err(self.error());
-                        }
-                        Some(self.list(false)?)
-                    } else {
-                        None
-                    };
-                    Pseudo::Nth {
-                        a,
-                        b,
-                        last: name.contains("last"),
-                        of_type: name.ends_with("of-type"),
-                        of,
-                    }
-                }
-                "lang" => Pseudo::Lang(self.string_or_ident()?),
-                "dir" => Pseudo::Dir(
-                    self.ident()
-                        .ok_or_else(|| self.error())?
-                        .to_ascii_lowercase(),
-                ),
-                "host" | "host-context" => self.host_pseudo(&name)?,
-                "state" => {
-                    self.at -= 1;
-                    self.skip_arguments()?;
-                    return Ok(Pseudo::Never);
-                }
-                _ => return Err(self.error()),
-            };
-            self.close()?;
-            return Ok(pseudo);
+            return self.functional_pseudo(&name);
         }
-        let structural = |a, b, last, of_type| Pseudo::Nth {
+        self.plain_pseudo(&name)
+    }
+
+    /// A pseudo-class with arguments, after its `(`: `:not(…)`, `:nth-child(2n+1)`, `:lang(en)`.
+    fn functional_pseudo(&mut self, name: &str) -> Result<Pseudo, SelectorError> {
+        let pseudo = match name {
+            "not" => Pseudo::Not(self.list(false)?),
+            "is" | "matches" | "-webkit-any" | "any" => Pseudo::Is(self.list(false)?),
+            "where" => Pseudo::Where(self.list(false)?),
+            "has" => {
+                let list = self.list(true)?;
+                if list.says(&|p| matches!(p, Pseudo::Has(_))) {
+                    return Err(self.error());
+                }
+                Pseudo::Has(list)
+            }
+            "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+                self.nth_pseudo(name)?
+            }
+            "lang" => Pseudo::Lang(self.string_or_ident()?),
+            "dir" => Pseudo::Dir(
+                self.ident()
+                    .ok_or_else(|| self.error())?
+                    .to_ascii_lowercase(),
+            ),
+            "host" | "host-context" => self.host_pseudo(name)?,
+            "state" => {
+                self.at -= 1;
+                self.skip_arguments()?;
+                return Ok(Pseudo::Never);
+            }
+            _ => return Err(self.error()),
+        };
+        self.close()?;
+        Ok(pseudo)
+    }
+
+    /// `:nth-child(an+b of S)` and its kin, after the `(`.
+    fn nth_pseudo(&mut self, name: &str) -> Result<Pseudo, SelectorError> {
+        let (a, b) = self.an_plus_b()?;
+        self.skip_space();
+        let of = if !name.ends_with("of-type") && self.peek().is_some_and(|c| c == 'o' || c == 'O')
+        {
+            let word = self.ident().ok_or_else(|| self.error())?;
+            if !word.eq_ignore_ascii_case("of") {
+                return Err(self.error());
+            }
+            Some(self.list(false)?)
+        } else {
+            None
+        };
+        Ok(Pseudo::Nth {
             a,
             b,
-            last,
-            of_type,
-            of: None,
-        };
-        Ok(match name.as_str() {
+            last: name.contains("last"),
+            of_type: name.ends_with("of-type"),
+            of,
+        })
+    }
+
+    /// A pseudo-class with no arguments.
+    fn plain_pseudo(&mut self, name: &str) -> Result<Pseudo, SelectorError> {
+        Ok(match name {
             "hover" => Pseudo::Hover,
             "active" => Pseudo::Active,
             "focus" => Pseudo::Focus,
@@ -1204,29 +1309,8 @@ impl<'a> Parser<'a> {
             "last-child" => structural(0, 1, true, false),
             "first-of-type" => structural(0, 1, false, true),
             "last-of-type" => structural(0, 1, true, true),
-            "only-child" => Pseudo::Is(SelectorList(vec![Selector {
-                parts: vec![(
-                    Compound {
-                        pseudo: vec![
-                            structural(0, 1, false, false),
-                            structural(0, 1, true, false),
-                        ],
-                        ..Compound::default()
-                    },
-                    Combinator::None,
-                )],
-                relative: None,
-            }])),
-            "only-of-type" => Pseudo::Is(SelectorList(vec![Selector {
-                parts: vec![(
-                    Compound {
-                        pseudo: vec![structural(0, 1, false, true), structural(0, 1, true, true)],
-                        ..Compound::default()
-                    },
-                    Combinator::None,
-                )],
-                relative: None,
-            }])),
+            "only-child" => only(false),
+            "only-of-type" => only(true),
             "visited" | "target" | "target-within" | "fullscreen" | "modal" | "popover-open"
             | "autofill" | "-webkit-autofill" | "indeterminate" | "invalid" | "user-invalid"
             | "playing" | "paused" | "picture-in-picture" | "open" => Pseudo::Never,
