@@ -250,21 +250,23 @@ impl RendererGuest {
         self.queue(rest);
     }
 
+    /// Tells the main process `message`, after what the page said before it.
+    fn tell(&self, message: FromRenderer) {
+        self.outbox.borrow_mut().push(message);
+    }
+
     /// The window is closing: `beforeunload` is dispatched, and the answer is told to the main
     /// process.
     fn before_unload(&mut self, call: u64) {
         let proceed = self.document.before_unload(&mut self.runtime);
-        let reply = FromRenderer::BeforeUnloadReply { call, proceed };
-        self.outbox.borrow_mut().push(reply);
+        self.tell(FromRenderer::BeforeUnloadReply { call, proceed });
     }
 
     /// The close goes ahead: `pagehide` and `unload` are dispatched, and the main process is told
     /// they were.
     fn unload(&mut self, call: u64) {
         self.document.unload(&mut self.runtime);
-        self.outbox
-            .borrow_mut()
-            .push(FromRenderer::UnloadReply { call });
+        self.tell(FromRenderer::UnloadReply { call });
     }
 
     /// Evaluates `code` in the page's realm, answering the result as JSON.
@@ -377,7 +379,7 @@ impl RendererGuest {
         }
         if pointer.modifiers.ctrl && dy != 0. {
             let zoom = PageEvent::ZoomChanged { zoom_in: dy < 0. };
-            (self.outbox.borrow_mut()).push(FromRenderer::Lifecycle(zoom));
+            self.tell(FromRenderer::Lifecycle(zoom));
             return;
         }
         let at = [pointer.x, pointer.y];
@@ -421,7 +423,7 @@ impl RendererGuest {
             self.layout.follow_caret(&mut self.runtime, &self.document);
         }
         if let Some(message) = heard {
-            self.outbox.borrow_mut().push(message);
+            self.tell(message);
         }
     }
 
@@ -531,9 +533,7 @@ impl RendererGuest {
         self.url.clone_from(&now);
         self.net.set_page(&now);
         let moved = PageEvent::DidNavigateInPage { url: now };
-        self.outbox
-            .borrow_mut()
-            .push(FromRenderer::Lifecycle(moved));
+        self.tell(FromRenderer::Lifecycle(moved));
     }
 
     /// The stages the document went through, as events of the page's lifecycle, in the page's
@@ -563,9 +563,7 @@ impl RendererGuest {
                 LoadEvent::FirstPaintable => PageEvent::FirstPaintable,
             };
             // With the console lines and requests, in the order they happened.
-            self.outbox
-                .borrow_mut()
-                .push(FromRenderer::Lifecycle(event));
+            self.tell(FromRenderer::Lifecycle(event));
         }
         self.report_move_within_page();
     }
