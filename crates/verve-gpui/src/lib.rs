@@ -23,6 +23,7 @@ mod echo;
 mod font_name;
 mod frame_stats;
 mod frame_timer;
+mod gpu_warm;
 mod ime;
 mod input;
 pub(crate) mod inspector;
@@ -61,6 +62,12 @@ pub use text_measurer::GpuiMeasurer;
 
 use crate::capture::Capture;
 use crate::shell::{Inbox, Item, Shell};
+
+/// Starts warming the GPU driver on another thread; call it as early as the process knows a
+/// window will open (see the `gpu_warm` module). `VERVE_GPU_PREWARM=0` turns it off.
+pub fn prewarm_gpu() {
+    gpu_warm::start();
+}
 
 /// What an embedder can do to the shell besides what the Hub sends it.
 #[derive(Clone)]
@@ -154,6 +161,7 @@ fn run_inner(
     });
     application.run(move |cx: &mut App| {
         verve_electron::trace::mark(verve_electron::trace::Point::ShellRunning);
+        gpu_warm::finish();
         // Pages are laid out with GPUI's own text system, whose font ids the windows draw with.
         app.set_text_measurer(Arc::new(GpuiMeasurer::new(Arc::clone(cx.text_system()))));
         let mut shell = Shell::new(Arc::clone(&app), inbox.clone());
