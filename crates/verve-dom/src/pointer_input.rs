@@ -5,19 +5,20 @@ use boa_engine::JsValue;
 
 use crate::dom::NodeId;
 use crate::person::Act;
+use crate::state::State;
 use crate::{Document, Pointer, bind, person};
 
 impl Document {
     /// The element under `(x, y)`, from what was last painted: what the pointer's events
     /// target. `None` outside every painted box.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
-        crate::hit_test(&self.laid(), x, y).first().copied()
+        hit_test(&self.laid(), x, y).first().copied()
     }
 
     pub(crate) fn pointer_target(&self, pointer: &Pointer) -> NodeId {
         let hit = {
             let state = self.laid();
-            crate::hit_test(&state, pointer.x, pointer.y)
+            hit_test(&state, pointer.x, pointer.y)
                 .first()
                 .copied()
                 .unwrap_or(state.dom.body)
@@ -287,4 +288,42 @@ impl Document {
         }
         runtime.run_microtasks();
     }
+}
+
+/// The nodes under the point `(x, y)`, innermost first: the deepest painted box that holds the
+/// point, then each element it is in — what `elementFromPoint` answers and what the pointer
+/// events of [`Document::pointer_move`] target.
+pub(crate) fn hit_test(state: &State, x: f32, y: f32) -> Vec<NodeId> {
+    let dom = &state.dom;
+    // The deepest painted box holding the point; of two as deep, the later in document order.
+    let mut best: Option<(usize, NodeId)> = None;
+    for (node, rect) in &state.rects {
+        if !rect.contains(x, y)
+            || !dom.is_connected(*node)
+            || !dom.get(*node).is_some_and(|n| n.is_element())
+        {
+            continue;
+        }
+        if !dom.is_shown(*node) {
+            continue;
+        }
+        let depth = bind::node::ancestry(dom, *node).len();
+        let better = match best {
+            None => true,
+            Some((d, other)) => depth > d || (depth == d && dom.order(*node, other).is_gt()),
+        };
+        if better {
+            best = Some((depth, *node));
+        }
+    }
+    let Some((_, target)) = best else {
+        return Vec::new();
+    };
+    let mut path = vec![target];
+    let mut at = dom.parent_element(target);
+    while let Some(parent) = at {
+        path.push(parent);
+        at = dom.parent_element(parent);
+    }
+    path
 }
