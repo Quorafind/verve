@@ -223,6 +223,14 @@ impl MainGuest {
                 api::dialog::answered(self.runtime.context(), call, &result);
                 self.runtime.run_microtasks();
             }
+            other => self.menu_or_page_event(other),
+        }
+    }
+
+    /// What the shell saw of the menus, trays, shortcuts and pages, each ending with the
+    /// microtask checkpoint of a task of Electron's main process.
+    fn menu_or_page_event(&mut self, msg: FromShell) {
+        match msg {
             FromShell::MenuClicked {
                 menu_item,
                 window,
@@ -282,6 +290,11 @@ impl MainGuest {
                 api::define::report(self.runtime.context(), heard);
                 self.runtime.run_microtasks();
             }
+            // Told by `from_shell`.
+            FromShell::Window { .. }
+            | FromShell::App(_)
+            | FromShell::Displays(_)
+            | FromShell::DialogResult { .. } => {}
         }
     }
 
