@@ -654,3 +654,21 @@ fn an_empty_poster_asks_for_nothing() {
         assert_eq!(p.image_requests(), ["https://cdn.test/p.png"]);
     });
 }
+
+#[test]
+fn the_font_property_reads_back_a_family_as_css_writes_it() {
+    on_page(|| {
+        let mut p = page();
+        // Electron 39.8.10: a family that is not one identifier reads back as a string.
+        p.eval("g.font = '12px \"Noto, Sans\"'");
+        assert_eq!(p.eval("g.font"), "12px \"Noto, Sans\"");
+        p.eval("g.font = g.font");
+        assert_eq!(p.eval("g.font"), "12px \"Noto, Sans\"");
+        p.eval("g.font = '12px \" Foo \"'");
+        assert_eq!(p.eval("g.font"), "12px \" Foo \"");
+        p.eval("g.font = '12px \"\\\\41 BC\"'");
+        assert_eq!(p.eval("g.font"), "12px ABC");
+        p.eval("g.font = '12px Fira Code, -apple-system, serif'");
+        assert_eq!(p.eval("g.font"), "12px \"Fira Code\", -apple-system, serif");
+    });
+}
