@@ -62,7 +62,8 @@ pub use selector::{MatchContext, Selector, SelectorError, SelectorList};
 pub use sheet::{Declaration, Sheet, declarations, split_rules};
 pub use styler::Styler;
 pub use syntax::{
-    call_arguments, function_name, function_parts, split_slices, split_trimmed, unquote, words,
+    call_arguments, font_families, function_name, function_parts, split_slices, split_trimmed,
+    unquote, words,
 };
 pub use transform::{TransformArgument, TransformFunction, transform_list};
 pub(crate) use values::{ROOT_FONT_SIZE, font_longhands, font_size_px, value_or_initial};
