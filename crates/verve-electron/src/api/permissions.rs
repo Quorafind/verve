@@ -122,7 +122,7 @@ pub(crate) fn from_page(
 }
 
 /// The origin of `url` as a check handler is told it: with the slash a URL has after its host.
-fn origin_of(url: &str) -> String {
+fn origin_with_slash(url: &str) -> String {
     Url::parse(url).map_or_else(
         |_| url.to_owned(),
         |url| format!("{}/", url.origin().ascii_serialization()),
@@ -137,7 +137,7 @@ fn check(
     permission: &str,
     url: &str,
 ) -> JsResult<bool> {
-    let origin = origin_of(url);
+    let origin = origin_with_slash(url);
     let details = define::record(
         context,
         &[
