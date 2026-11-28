@@ -25,10 +25,18 @@ pub(super) fn line_height(style: &TextStyle) -> f32 {
 }
 
 /// How far a line-height box reaches above its baseline and below it.
-pub(super) fn extents(style: &TextStyle) -> (f32, f32) {
+///
+/// As Chromium has it: the half of the leading above the box is rounded down to a whole pixel, and
+/// what is below is what is left of the line height. A 24px font with a `line-height` of 20px has
+/// 18 above its baseline and 2 below, not 18.5 and 1.5: the two boxes of a line then add up to
+/// whole pixels when their fonts' metrics are whole.
+pub(crate) fn extents(style: &TextStyle) -> (f32, f32) {
     let metrics = &style.metrics;
-    let half = (line_height(style) - (metrics.ascent + metrics.descent)) / 2.;
-    (metrics.ascent + half, metrics.descent + half)
+    let line = line_height(style);
+    // The small allowance keeps a sum of metrics that is a hair under a whole number from rounding
+    // down a whole pixel.
+    let half = ((line - (metrics.ascent + metrics.descent)) / 2. + 1e-3).floor();
+    (metrics.ascent + half, line - (metrics.ascent + half))
 }
 
 /// Where each box on a line is.
