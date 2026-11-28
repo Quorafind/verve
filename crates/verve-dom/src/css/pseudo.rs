@@ -193,6 +193,54 @@ pub(super) fn content_pieces(value: &str) -> Vec<Piece> {
         .collect()
 }
 
+/// What a list item's `::marker` generates: what its `content` says, or when that is `normal`,
+/// what `list-style-type` makes of it — a string as it is, a numbering as the counter and `. `.
+/// The symbols (`disc`, `circle`, `square`) and `none` generate no text: a drawer draws the symbol
+/// from the type, which the marker's style carries.
+pub(super) fn marker_pieces(style: &Style) -> Vec<Piece> {
+    let content = style
+        .get("content")
+        .map_or("normal", |content| content.trim());
+    if !content.is_empty() && !content.eq_ignore_ascii_case("normal") {
+        return content_pieces(content);
+    }
+    let kind = style
+        .get("list-style-type")
+        .map_or("disc", |kind| kind.trim());
+    if let Some(text) = unquote(kind) {
+        return vec![Piece::Text(text)];
+    }
+    match kind.to_ascii_lowercase().as_str() {
+        "none" | "disc" | "circle" | "square" | "" => Vec::new(),
+        // A numbering the engine does not know counts in decimal, as Chromium's fallback does.
+        other => {
+            let known = [
+                "decimal-leading-zero",
+                "lower-alpha",
+                "upper-alpha",
+                "lower-latin",
+                "upper-latin",
+                "lower-roman",
+                "upper-roman",
+                "lower-greek",
+            ];
+            let style = if known.contains(&other) {
+                other
+            } else {
+                "decimal"
+            };
+            vec![
+                Piece::Counter {
+                    name: "list-item".to_owned(),
+                    separator: None,
+                    style: style.to_owned(),
+                },
+                Piece::Text(". ".to_owned()),
+            ]
+        }
+    }
+}
+
 /// One item of a `content` value, `None` for one that generates nothing.
 fn piece(part: &str) -> Option<Piece> {
     if part.starts_with(['"', '\'']) {

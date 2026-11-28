@@ -292,6 +292,10 @@ impl Computed {
         // The styles this pass made, by what is in them: elements that come out the same (the
         // rows of a list) share one map. Nothing changes a map once it is shared.
         let mut pool: HashMap<u64, Vec<Arc<Style>>> = HashMap::new();
+        // The `::marker` style of the list items that no rule is written for: it is a function of
+        // the item's style, so the items that share a style share it.
+        // The item's style is held with it, so that its address stands for it all the pass.
+        let mut markers: HashMap<*const Style, (Arc<Style>, Arc<Style>)> = HashMap::new();
         while let Some((id, inherited)) = stack.pop() {
             let (style, pointer, mut parts) = if dom.get(id).is_some_and(|node| node.is_element()) {
                 let Styled {
@@ -318,10 +322,36 @@ impl Computed {
             before.entry(id).or_insert(old);
             // What is not rendered has no boxes.
             let rendered = style.get("display").is_none_or(|display| display != "none");
+            // Every list item has a marker, as the user agent's sheet says; a rule for `::marker`
+            // only styles it.
+            let item = rendered
+                && style
+                    .get("display")
+                    .is_some_and(|display| display == "list-item")
+                && !parts.iter().any(|(part, _)| *part == PseudoElement::Marker);
             for part in &styler.parts {
                 let found = parts.iter().position(|(found, _)| found == part);
-                let made = found.filter(|_| rendered).map(|at| parts.swap_remove(at).1);
+                let made = found
+                    .filter(|_| rendered)
+                    .map(|at| intern(&mut pool, parts.swap_remove(at).1));
+                if *part == PseudoElement::Marker && made.is_none() && item {
+                    continue;
+                }
                 self.boxes.set(dom, id, *part, made);
+            }
+            if item {
+                let made = markers
+                    .entry(Arc::as_ptr(&style))
+                    .or_insert_with(|| {
+                        let marker = intern(&mut pool, walk.part_style(Vec::new(), &style));
+                        (Arc::clone(&style), marker)
+                    })
+                    .1
+                    .clone();
+                self.boxes.set(dom, id, PseudoElement::Marker, Some(made));
+            } else if !styler.parts.contains(&PseudoElement::Marker) {
+                // It may have been a list item.
+                self.boxes.set(dom, id, PseudoElement::Marker, None);
             }
             self.styles.insert(id, style);
             if pointer {
