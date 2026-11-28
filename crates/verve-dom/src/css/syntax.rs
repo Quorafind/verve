@@ -76,6 +76,63 @@ pub fn font_families(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The names of a well-formed `font-family` list, as CSS reads it: cut at commas outside quotes
+/// and after no backslash, a quoted name read as a string (escapes decoded, spaces inside kept),
+/// any other piece trimmed. The empty pieces are kept. `None` for a list with an open quote or a
+/// piece that is not one string or bare text, which a caller reads its own way. (It is not
+/// `split_slices`: that also keeps parentheses whole, which a family list does not.)
+pub(crate) fn family_names(text: &str) -> Option<Vec<String>> {
+    let mut pieces = Vec::new();
+    let (mut quote, mut escaped, mut start) = (None, false, 0);
+    for (at, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (_, '\\') => escaped = true,
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, ',') => {
+                pieces.push(&text[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if quote.is_some() || escaped {
+        return None;
+    }
+    pieces.push(&text[start..]);
+    pieces.into_iter().map(family_name).collect()
+}
+
+/// One piece of a family list: exactly one string, or exactly bare text. Anything else (`Foo "x"`,
+/// `""Foo""`, an escape in bare text, a backslash-newline in a string) is no name.
+fn family_name(piece: &str) -> Option<String> {
+    let piece = piece.trim();
+    let Some(quote) = piece.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return (!piece.contains(['"', '\'', '\\'])).then(|| piece.to_owned());
+    };
+    let (mut escaped, mut closed) = (false, None);
+    for (at, c) in piece.char_indices().skip(1) {
+        match (escaped, c) {
+            (true, '\n') => return None,
+            (true, _) => escaped = false,
+            (false, '\\') => escaped = true,
+            (false, c) if c == quote => {
+                closed = Some(at);
+                break;
+            }
+            _ => {}
+        }
+    }
+    (closed == Some(piece.len() - 1))
+        .then(|| unquote(piece))
+        .flatten()
+}
+
 /// The name of the function `text` starts with, lower-cased: `linear-gradient` for
 /// `linear-gradient(…)`.
 pub fn function_name(text: &str) -> Option<String> {

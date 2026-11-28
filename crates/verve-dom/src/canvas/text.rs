@@ -82,8 +82,12 @@ fn weight_of(value: &str) -> u16 {
     }
 }
 
-/// The families of a `font-family`, without their quotes.
+/// The families of a `font-family`, without their quotes. A list with an open quote is cut at
+/// every comma.
 fn family_list(value: &str) -> Vec<String> {
+    if let Some(names) = css::family_names(value) {
+        return names.into_iter().filter(|name| !name.is_empty()).collect();
+    }
     value
         .split(',')
         .map(|family| {
@@ -502,5 +506,37 @@ impl OutlinePen for CanvasPen<'_> {
 
     fn close(&mut self) {
         self.builder.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn families(font: &str) -> Vec<String> {
+        TextStyle::parse(font).unwrap().families
+    }
+
+    #[test]
+    fn a_quoted_family_is_read_as_a_css_string() {
+        // CSS Fonts 4 section 3.1 and CSS Syntax 3 section 4.3.5: a comma inside quotes is part
+        // of the name, an escape is decoded, and the spaces inside quotes are kept.
+        assert_eq!(
+            families(r#"12px "Noto, Sans", serif"#),
+            ["Noto, Sans", "serif"]
+        );
+        assert_eq!(families(r#"12px "\41 BC""#), ["ABC"]);
+        assert_eq!(families(r#"12px " Foo ""#), [" Foo "]);
+    }
+
+    #[test]
+    fn a_list_that_is_not_well_formed_is_read_as_it_was() {
+        assert_eq!(families(r#"12px "Foo, Bar"#), ["Foo", "Bar"]);
+        assert_eq!(families("12px a,,b"), ["a", "b"]);
+        assert_eq!(families(r#"12px Foo "x""#), ["Foo \"x"]);
+        assert_eq!(families(r"12px a\,b"), ["a\\", "b"]);
+        assert_eq!(families(r#"12px ""Foo"""#), ["Foo"]);
+        assert_eq!(families(r#"12px "" a"#), ["a"]);
+        assert_eq!(families("12px \"Foo\\\n\""), ["Foo\\"]);
     }
 }

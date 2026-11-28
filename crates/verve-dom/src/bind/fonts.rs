@@ -330,8 +330,11 @@ fn families(font: &str) -> Vec<String> {
     let family = longhands
         .into_iter()
         .find(|(name, _)| *name == "font-family");
-    let unquote = |family: &str| family.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
     let family = family.map(|(_, family)| family).unwrap_or_default();
+    if let Some(names) = crate::css::family_names(&family) {
+        return names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    }
+    let unquote = |family: &str| family.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
     family.split(',').map(unquote).collect()
 }
 
@@ -560,4 +563,31 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     let iterate = function(context, "values", 0, |_, _, cx| faces_iterator(cx));
     hidden(&set, JsSymbol::iterator(), iterate, context)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::families;
+
+    #[test]
+    fn a_quoted_family_is_read_as_a_css_string() {
+        assert_eq!(
+            families(r#"12px "Noto, Sans", serif"#),
+            ["noto, sans", "serif"]
+        );
+        assert_eq!(families(r#"12px "\41 BC""#), ["abc"]);
+        assert_eq!(families(r#"12px " Foo ""#), [" foo "]);
+    }
+
+    #[test]
+    fn a_list_that_is_not_well_formed_is_read_as_it_was() {
+        assert_eq!(families(r#"12px "Foo, Bar"#), ["foo", "bar"]);
+        assert_eq!(families("12px a,,b"), ["a", "", "b"]);
+        assert_eq!(families(r#"12px Foo "x""#), ["foo \"x"]);
+        assert_eq!(families(r"12px a\,b"), ["a\\", "b"]);
+        assert_eq!(families(r#"12px ""Foo"""#), ["foo"]);
+        assert_eq!(families(r#"12px "" a"#), [" a"]);
+        assert_eq!(families("12px \"Foo\\\n\""), ["foo\\\n"]);
+        assert_eq!(families("12px"), [""]);
+    }
 }
