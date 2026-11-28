@@ -61,6 +61,7 @@ impl RendererSlot {
     /// the view waits for the shell, the events go to the main process's thread, and a page
     /// that died is reported to it — once — as `render-process-gone`.
     fn published(&self, generation: u64) {
+        crate::trace::mark(crate::trace::Point::PublishWake);
         let Some(hub) = self.hub.upgrade() else {
             return;
         };

@@ -200,6 +200,7 @@ pub(crate) fn open(opening: Opening, display: &Display, cx: &mut AsyncApp) -> Op
     let target = handle.update(cx, |_, window, _| Target::of(window)).ok()?;
     let native = Native::attach(target, options, owner.map(|owner| &*owner.native), cx);
     native.place(bounds);
+    verve_electron::trace::mark(verve_electron::trace::Point::WindowAttached);
     let reporter = Reporter::new(Arc::clone(hub), id, contents, native.observe());
     let asked = Rc::new(Cell::new(None));
     let window = Window {
@@ -402,6 +403,7 @@ impl Window {
     /// Shows the window and asks for a frame, so that `FirstPaint` comes though no page changed.
     fn show_now(&self, activate: bool, cx: &mut AsyncApp) {
         self.native.show(activate);
+        verve_electron::trace::mark(verve_electron::trace::Point::NativeShown);
         self.show(|_| {}, cx);
         verve_electron::trace::mark(verve_electron::trace::Point::WindowShown);
     }
