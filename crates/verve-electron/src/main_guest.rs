@@ -201,88 +201,51 @@ impl MainGuest {
         probe::evaluate(&mut self.runtime, code)
     }
 
-    /// What the shell saw, told to the window it is about. The app's own events, menus and the
-    /// displays are P10/P14/P15's.
+    /// What the shell saw. The app's and the displays' events and the tray's bounds are told
+    /// without a microtask checkpoint; a window's events end with the one `window_event` runs, and
+    /// every other event is a task of Electron's main process and ends with one here.
     pub fn from_shell(&mut self, msg: FromShell) {
+        let context = self.runtime.context();
         match msg {
-            FromShell::Window { window, event } => self.window_event(window, event),
-            FromShell::App(AppEvent::Ready) => app::ready(self.runtime.context()),
+            FromShell::Window { window, event } => return self.window_event(window, event),
+            FromShell::App(event) => return app_event(context, event),
             FromShell::Displays(displays) => {
-                api::screen::displays_changed(self.runtime.context(), &displays);
+                return api::screen::displays_changed(context, &displays);
             }
-            FromShell::App(AppEvent::ThemeChanged { dark }) => {
-                let context = self.runtime.context();
-                api::native_theme::updated(context);
-                app::platform_event(context, AppEvent::ThemeChanged { dark });
+            FromShell::TrayBounds { tray, bounds } => {
+                return tray::bounds_changed(context, tray, bounds);
             }
-            FromShell::App(AppEvent::SecondInstance { argv, cwd, data }) => {
-                app::second_instance(self.runtime.context(), &argv, &cwd, &data);
-            }
-            FromShell::App(event) => app::platform_event(self.runtime.context(), event),
             FromShell::DialogResult { call, result } => {
-                api::dialog::answered(self.runtime.context(), call, &result);
-                self.runtime.run_microtasks();
+                api::dialog::answered(context, call, &result);
             }
-            other => self.page_event(other),
-        }
-    }
-
-    /// What the shell saw of shortcuts, keys, pages and the inspector, each ending with the
-    /// microtask checkpoint of a task of Electron's main process.
-    fn page_event(&mut self, msg: FromShell) {
-        match msg {
-            FromShell::Shortcut { id } => {
-                global_shortcut::pressed(self.runtime.context(), id);
-                self.runtime.run_microtasks();
-            }
+            FromShell::Shortcut { id } => global_shortcut::pressed(context, id),
             FromShell::KeyForContents {
                 contents,
                 down,
                 key,
-            } => {
-                input_events::key_for(self.runtime.context(), contents, down, key);
-                self.runtime.run_microtasks();
-            }
+            } => input_events::key_for(context, contents, down, key),
             FromShell::Page { contents, event } => {
-                page_events::page_event(self.runtime.context(), contents, event);
-                self.runtime.run_microtasks();
+                page_events::page_event(context, contents, event);
             }
             FromShell::Inspector { contents, event } => {
-                let heard = api::devtools::window_event(self.runtime.context(), contents, event);
-                api::define::report(self.runtime.context(), heard);
-                self.runtime.run_microtasks();
+                let heard = api::devtools::window_event(context, contents, event);
+                api::define::report(context, heard);
             }
-            other => self.menu_event(other),
-        }
-    }
-
-    /// What the shell saw of the menus and trays, each ending with the microtask checkpoint of a
-    /// task of Electron's main process.
-    fn menu_event(&mut self, msg: FromShell) {
-        match msg {
             FromShell::MenuClicked {
                 menu_item,
                 window,
                 triggered_by_accelerator,
                 modifiers,
-            } => {
-                let context = self.runtime.context();
-                menu_state::clicked(
-                    context,
-                    menu_item,
-                    window,
-                    triggered_by_accelerator,
-                    modifiers,
-                );
-                self.runtime.run_microtasks();
-            }
-            FromShell::MenuWillShow { menu } => {
-                menu_state::will_show(self.runtime.context(), menu);
-                self.runtime.run_microtasks();
-            }
+            } => menu_state::clicked(
+                context,
+                menu_item,
+                window,
+                triggered_by_accelerator,
+                modifiers,
+            ),
+            FromShell::MenuWillShow { menu } => menu_state::will_show(context, menu),
             FromShell::MenuWillClose { menu, call } => {
-                menu_state::will_close(self.runtime.context(), menu, call);
-                self.runtime.run_microtasks();
+                menu_state::will_close(context, menu, call);
             }
             FromShell::Tray {
                 tray,
@@ -290,17 +253,9 @@ impl MainGuest {
                 bounds,
                 position,
                 modifiers,
-            } => {
-                let context = self.runtime.context();
-                tray::happened(context, tray, event, (bounds, position), modifiers);
-                self.runtime.run_microtasks();
-            }
-            FromShell::TrayBounds { tray, bounds } => {
-                tray::bounds_changed(self.runtime.context(), tray, bounds);
-            }
-            // The rest are `from_shell`'s and `page_event`'s.
-            _ => {}
+            } => tray::happened(context, tray, event, (bounds, position), modifiers),
         }
+        self.runtime.run_microtasks();
     }
 
     /// What a page said, told to the window that shows it and heard as the events of its
@@ -352,6 +307,21 @@ impl MainGuest {
     fn window_event(&mut self, window: WindowId, event: WindowEvent) {
         window_events::shell_event(self.runtime.context(), window, event);
         self.runtime.run_microtasks();
+    }
+}
+
+/// What the shell saw of the app: `ready`, the theme, a second instance, and the platform's events.
+fn app_event(context: &mut boa_engine::Context, event: AppEvent) {
+    match event {
+        AppEvent::Ready => app::ready(context),
+        AppEvent::ThemeChanged { dark } => {
+            api::native_theme::updated(context);
+            app::platform_event(context, AppEvent::ThemeChanged { dark });
+        }
+        AppEvent::SecondInstance { argv, cwd, data } => {
+            app::second_instance(context, &argv, &cwd, &data);
+        }
+        event => app::platform_event(context, event),
     }
 }
 
