@@ -1,7 +1,11 @@
 //! Where the code cache of an app lives, and the isolates that use it (P42).
 //!
-//! `<userData>/Code Cache/verve/<generation>/`, one directory for the main process and every page
-//! (they share one pack; P67's flush merges what each wrote). `<userData>` is the profile the app
+//! `<userData>/Code Cache/verve/<generation>/main/` for the main process and `.../renderer/` for
+//! the pages. They never share a pack: a flush reads the pack, merges, writes a temporary file and
+//! renames it into place with no lock, so two isolates flushing at the end of the run (the main
+//! process and a page do, within a moment) lose one of the two's new entries, and at shutdown
+//! there is no next flush to write it. The pages share the renderer's pack among themselves, where
+//! a lost update only costs one recompile. `<userData>` is the profile the app
 //! starts with: `--user-data-dir`, or the default of its `productName` or `name`, as `app.getPath`
 //! says before the app moves it. An app that calls `app.setPath('userData', ...)` afterwards keeps
 //! this directory for the run, and the next start uses the default again.
@@ -37,7 +41,8 @@ impl Hub {
         *lock(&self.cache_generation) = Some(short);
     }
 
-    /// The code cache's directory, decided once; `None` when there is none to use.
+    /// The code cache's generation directory, decided once; `None` when there is none to use.
+    /// Each role has a directory of its own in it (`set_up_code_cache`).
     pub(crate) fn code_cache_dir(&self) -> Option<PathBuf> {
         self.code_cache
             .get_or_init(|| {
@@ -61,9 +66,10 @@ impl Hub {
     /// Gives `runtime` the app's code cache, before it loads any of the app's code. `role` is
     /// for the log.
     pub(crate) fn set_up_code_cache(&self, runtime: &mut Runtime, role: &str) {
-        let Some(dir) = self.code_cache_dir() else {
+        let Some(generation) = self.code_cache_dir() else {
             return;
         };
+        let dir = generation.join(if role == "main" { "main" } else { "renderer" });
         if let Err(error) = runtime.set_code_cache_dir_with_user_secret(&dir) {
             diag!(
                 self.log(),
@@ -120,15 +126,21 @@ pub(crate) fn sweep_generations(current: &Path) {
     }
 }
 
-/// The bytes in the files of `dir`, not looking further down; 0 for a directory that is not there.
+/// The bytes in the files of `dir` and of the directories in it; 0 for one that is not there.
 fn size_of_dir(dir: &Path) -> u64 {
     let Ok(listing) = std::fs::read_dir(dir) else {
         return 0;
     };
     listing
         .filter_map(Result::ok)
-        .filter_map(|entry| entry.metadata().ok())
-        .map(|meta| meta.len())
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            Some(if meta.is_dir() {
+                size_of_dir(&entry.path())
+            } else {
+                meta.len()
+            })
+        })
         .sum()
 }
 
@@ -145,8 +157,11 @@ mod tests {
             std::fs::write(root.join(generation).join("x.pack"), b"x").expect("a pack");
         }
         std::fs::write(root.join("note"), b"x").expect("a file");
+        std::fs::create_dir_all(root.join("bbbb/main")).expect("a role");
+        std::fs::write(root.join("bbbb/main/y.pack"), b"y").expect("a pack");
         sweep_generations(&root.join("bbbb"));
         assert!(root.join("bbbb/x.pack").exists());
+        assert!(root.join("bbbb/main/y.pack").exists());
         assert!(!root.join("aaaa").exists());
         assert!(!root.join("dev").exists());
         assert!(root.join("note").exists());
