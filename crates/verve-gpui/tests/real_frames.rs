@@ -228,7 +228,12 @@ const make = (label, extra) => {
   win.loadURL('data:text/html,' + encodeURIComponent(page(label)));
   return win;
 };
-app.whenReady().then(() => {
+// The windows are made 600 ms after `whenReady`, when GPUI's DirectX device surely exists. GPUI
+// makes it on a thread of its own while the app starts (P44), and a window made before it is
+// there waits for it, so its page loads a little before the window can draw and its first frames
+// come late (`a_hidden_window_made_at_ready_starts_its_frames_soon_after_the_load` pins that
+// bound). This test is about the rates after that, so it does not measure the startup.
+app.whenReady().then(() => setTimeout(() => {
   const a = make('A', {});
   const b = make('B', { backgroundThrottling: false });
   a.webContents.once('did-finish-load', () => {
@@ -240,7 +245,7 @@ app.whenReady().then(() => {
     b.showInactive();
     setTimeout(() => { b.hide(); mark('hideB'); }, 300);
   });
-});
+}, 600));
 ";
 
 /// What a page counted: `(ms, frames, animationend, hidden)` for the lines of `label`.
@@ -315,4 +320,59 @@ fn windows_that_are_not_drawn_still_run_their_visible_pages_frames() {
         b.iter().all(|row| row.3 == 0),
         "B's page is not hidden: {b:?}"
     );
+}
+
+/// A `show: false` window made at once at `whenReady`: the first window waits for GPUI's DirectX
+/// device (made on a thread of its own, P44), so its page loads before the window can ask for
+/// frames. Electron runs the page's frames from the load; Verve's start 170 to 186 ms after it
+/// on the machine of P44 (warm), and 314 to 372 ms in this test right after a fresh test build,
+/// when the driver's shader cache is cold (`docs/electron/compat.md`, gap 18). The bound below is
+/// 500 ms: it pins that frames start soon after the device exists, not the exact figure, and it
+/// leaves room for a slower machine or driver.
+const STARTUP: &str = r"
+const { app, BrowserWindow, ipcMain } = require('electron');
+const fs = require('fs');
+const path = require('path');
+const out = path.join(__dirname, 'samples.txt');
+fs.writeFileSync(out, '');
+const t0 = Date.now();
+const mark = (what) => fs.appendFileSync(out, (Date.now() - t0) + ' ' + what + '\n');
+ipcMain.on('sample', (event, s) => fs.appendFileSync(out, (Date.now() - t0) + ' ' + s + '\n'));
+const page = `<div id=e style='width:50px;height:50px;background:#36c'>x</div>
+<script>
+const { ipcRenderer } = require('electron');
+let n = 0;
+(function f() { n++; requestAnimationFrame(f); })();
+setInterval(() => ipcRenderer.send('sample', 'A ' + n + ' 0 ' + (document.hidden ? 1 : 0)), 50);
+</script>`;
+app.whenReady().then(() => {
+  const a = new BrowserWindow({ width: 320, height: 240, show: false, webPreferences: { nodeIntegration: true, contextIsolation: false } });
+  a.loadURL('data:text/html,' + encodeURIComponent(page));
+  a.webContents.once('did-finish-load', () => {
+    mark('loadedA');
+    setTimeout(() => app.exit(0), 1500);
+  });
+});
+";
+
+#[test]
+#[ignore = "opens a real window for about 3 seconds"]
+fn a_hidden_window_made_at_ready_starts_its_frames_soon_after_the_load() {
+    let text = run_app("frames-startup-app", STARTUP);
+    let loaded = marked(&text, "loadedA");
+    let a = labelled(&text, "A");
+    println!("A {} samples, loaded at {loaded}", a.len());
+    // The page counts one frame when it first runs; frames are running once it has counted 3.
+    let running = a
+        .iter()
+        .find(|row| row.1 >= 3)
+        .expect("the page's frames run");
+    assert!(
+        running.0 <= loaded + 500,
+        "A's frames were running {} ms after its load, not within 500: {a:?}",
+        running.0.saturating_sub(loaded)
+    );
+    // From there it runs at 60 Hz until its first paint (300 ms after its first frame request).
+    let (hz, _) = rate(&a, running.0, running.0 + 250);
+    assert!(hz >= 40., "A ran {hz} frames a second at the start: {a:?}");
 }
