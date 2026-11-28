@@ -54,6 +54,12 @@ fn pieces(text: &str, is_separator: impl Fn(char) -> bool) -> Vec<&str> {
         .collect()
 }
 
+/// The words of `text` as CSS whitespace separates them: space, tab, newline, carriage return and
+/// form feed (CSS Syntax 3 section 4.2), not the wider `char::is_whitespace`.
+pub(super) fn css_words(text: &str) -> Vec<&str> {
+    pieces(text, |c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+}
+
 /// The arguments of `name(…)` when `text` is one call of it.
 pub fn call_arguments<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let (called, arguments) = function_parts(text.trim())?;

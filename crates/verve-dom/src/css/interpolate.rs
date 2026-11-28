@@ -3,7 +3,7 @@
 //! none of them knows switches at the half.
 
 use super::color::{color, srgb_text};
-use super::syntax::{decimal, function_parts, split_outside, split_trimmed};
+use super::syntax::{css_words, decimal, function_parts, split_outside, split_trimmed};
 
 /// One way to take a value part of the way to another: `None` when the two are not of the
 /// kind it knows.
@@ -95,7 +95,11 @@ fn structure(from: &str, to: &str, t: f32) -> Option<String> {
         pair => pair,
     };
     for separator in [',', ' '] {
-        let (a, b) = (split_trimmed(from, separator), split_trimmed(to, separator));
+        let split = |text| match separator {
+            ',' => split_trimmed(text, ','),
+            _ => css_words(text),
+        };
+        let (a, b) = (split(from), split(to));
         if a.len() > 1 || b.len() > 1 {
             if a.len() != b.len() {
                 return None;
@@ -137,7 +141,7 @@ const ONE: &[&str] = &[
 /// What `none` stands for beside `value`, a list of functions: each function with its
 /// arguments made neutral — `rotate(90deg)` is `rotate(0deg)`, `scale(2)` is `scale(1)`.
 fn identity(value: &str) -> Option<String> {
-    let neutral: Option<Vec<String>> = split_trimmed(value, ' ')
+    let neutral: Option<Vec<String>> = css_words(value)
         .into_iter()
         .map(|word| {
             let (name, args) = function_parts(word)?;
@@ -187,6 +191,23 @@ mod tests {
         assert_eq!(interpolate("scale(1)", "rotate(90deg)", 0.4), "scale(1)");
         assert!(can_interpolate("translateX(0px)", "translateX(5px)"));
         assert!(!can_interpolate("block", "none"));
+    }
+
+    #[test]
+    fn a_list_may_be_separated_by_any_css_whitespace() {
+        // CSS Syntax 3 section 4.2: whitespace is a space, a tab or a newline.
+        assert_eq!(
+            interpolate(
+                "translateX(0px)\n\tscale(1)",
+                "translateX(10px)\n\tscale(2)",
+                0.5
+            ),
+            "translateX(5px) scale(1.5)"
+        );
+        assert_eq!(
+            interpolate("none", "rotate(90deg)\tscale(2)", 0.5),
+            "rotate(45deg) scale(1.5)"
+        );
     }
 
     #[test]
