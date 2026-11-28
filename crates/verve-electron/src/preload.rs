@@ -126,7 +126,9 @@ pub(crate) fn world_numbered(number: i64, context: &mut Context) -> JsResult<Wor
     if number == 0 {
         return Ok(MAIN_WORLD);
     }
-    if number == PRELOAD_WORLD {
+    // 999 is the preload's world where the page has one (isolation, and a preload or Node to
+    // keep in it); without, it is a numbered world like the rest (Electron 39.8.10).
+    if number == PRELOAD_WORLD && setup.preload_world.get() != MAIN_WORLD {
         return Ok(setup.preload_world.get());
     }
     if let Some(world) = setup.numbered.borrow().get(&number) {
@@ -141,6 +143,9 @@ pub(crate) fn world_numbered(number: i64, context: &mut Context) -> JsResult<Wor
     verve::in_world(context, world, |context| {
         take_node_globals(context);
     });
+    // And its modules are the web's, whatever the page's are: an `import('node:fs')` there
+    // fails as it does in Chromium, on a page that has Node too.
+    verve::set_world_modules(context, world, verve::ModuleRules::Web);
     setup.numbered.borrow_mut().insert(number, world);
     Ok(world)
 }
@@ -261,7 +266,15 @@ pub(crate) fn prepare(
         && prefs.context_isolation
     {
         match verve_dom::create_world(runtime.context()) {
-            Ok(world) => setup.preload_world.set(world),
+            Ok(world) => {
+                setup.preload_world.set(world);
+                // A preload's own `import()` is Node's wherever the realm has Node, though
+                // the page's own scripts import as the web does; a script run in the world from
+                // outside (`executeJavaScriptInIsolatedWorld(999)`) may not import at all.
+                if node_in_realm(prefs) {
+                    verve::set_world_modules(runtime.context(), world, verve::ModuleRules::Node);
+                }
+            }
             Err(error) => {
                 crate::log::stderr!("electron: the preload's world could not be made: {error}")
             }
