@@ -90,7 +90,13 @@ fn import_base(state: &Shared) -> verve::ImportBase {
         }
         let base = state.base_url();
         let resolves = !base.cannot_be_a_base() && !matches!(base.scheme(), "blob" | "javascript");
-        resolves.then_some(base)
+        // A document that cannot be a base (`about:blank`, `data:`, `blob:`) resolves no
+        // relative specifier: not against the process's working directory either.
+        Some(if resolves {
+            base
+        } else {
+            url::Url::parse("about:blank").ok()?
+        })
     })
 }
 

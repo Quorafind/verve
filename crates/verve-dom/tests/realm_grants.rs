@@ -170,3 +170,35 @@ fn what_an_isolated_world_inserts_runs_in_the_main_world() {
         page.runtime.enter_world(previous);
     });
 }
+
+/// A content-attribute handler is a script of the document: its `import()` resolves against
+/// the document's base, whoever calls it and whatever script is running when it is compiled.
+#[test]
+fn a_handler_imports_against_the_document_base() {
+    on_page(|| {
+        let dir = folder("handler");
+        let html = "<!doctype html><base href=\"../based/\"><title>p</title>\
+            <div id=x onclick=\"import('./rel.mjs').then((m) => { window.out = 'ok:' + m.default; }, (e) => { window.out = e.name; })\"></div>";
+        let mut page = local_page(&dir, html);
+        page.eval("document.getElementById('x').click()");
+        page.settle();
+        assert_eq!(page.eval("window.out"), "ok:BASE");
+        std::fs::remove_dir_all(dir).ok();
+    });
+}
+
+/// A document that cannot be a base resolves no relative import, and says so as a browser
+/// does, with no path of the process's.
+#[test]
+fn a_document_that_is_no_base_resolves_no_relative_import() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.runtime.set_web_modules(true);
+        page.eval("import('./x.mjs').catch((e) => { window.out = e.name + ': ' + e.message; })");
+        page.settle();
+        assert_eq!(
+            page.eval("window.out"),
+            "TypeError: Failed to resolve module specifier './x.mjs'"
+        );
+    });
+}
