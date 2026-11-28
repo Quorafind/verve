@@ -27,6 +27,12 @@ use std::time::{Duration, Instant};
 
 pub use boa_engine::context::InterruptHandle;
 
+/// What the isolates did, for a host's trace: for the kinds of isolate (0 the first one made,
+/// every other, 1 a name that starts with `renderer`), three counters each: wakes that found no
+/// job (the idle sleep ran out, or a timer was due), wakes with jobs, and the microseconds spent
+/// in turns. Counted always (a relaxed add a wake); nothing reads them but a trace.
+pub static WAKES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// What runs in an isolate: made on the isolate's thread, and kept there.
 pub trait Guest: 'static {
     /// What the embedder reads of the guest, taken after a turn that changed something.
@@ -169,12 +175,13 @@ impl<G: Guest> Isolate<G> {
         let thread_shared = Arc::clone(&shared);
         let idle = options.idle;
         let stack = options.stack_size;
+        let kind = usize::from(options.name.starts_with("renderer"));
         std::thread::Builder::new()
             .name(options.name)
             .stack_size(stack)
             .spawn(move || {
                 crate::set_thread_stack(stack);
-                run(make, jobs, &thread_shared, idle)
+                run(make, jobs, &thread_shared, (idle, kind))
             })?;
         Ok(Self {
             inbox: Arc::new(inbox),
@@ -311,7 +318,7 @@ fn run<G: Guest>(
     make: impl FnOnce() -> G,
     jobs: Receiver<(u64, Job<G>)>,
     shared: &Shared<G>,
-    idle: Duration,
+    (idle, kind): (Duration, usize),
 ) {
     let die = |message: String| {
         if let Ok(mut health) = shared.health.lock() {
@@ -356,6 +363,8 @@ fn run<G: Guest>(
             batch.push(job);
         }
         let ran = !batch.is_empty();
+        WAKES[kind * 3 + usize::from(ran)].fetch_add(1, Ordering::Relaxed);
+        let turn_began = Instant::now();
         // The turn: the jobs, then the beat — each inside the isolate's walls.
         shared.busy_since.store(shared.now(), Ordering::SeqCst);
         let turn = catch_unwind(AssertUnwindSafe(|| {
@@ -383,6 +392,10 @@ fn run<G: Guest>(
             guest.publish(applied, ran)
         }));
         shared.busy_since.store(0, Ordering::SeqCst);
+        WAKES[kind * 3 + 2].fetch_add(
+            u64::try_from(turn_began.elapsed().as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         let view = match turn {
             Ok(view) => view,
             Err(panic) => {

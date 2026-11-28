@@ -376,6 +376,13 @@ tree), `settle` (taffy and inline formatting), `place_list` (places, chunks, the
 The phase of an allocation is not that of its free, so a tag's live bytes are what its phase made
 and something still holds.
 
+Idle counters, as running totals on every line (a rate is the difference of two lines):
+`wake_main_idle`, `wake_main_jobs`, `turn_us_main` (turns of the main isolate with no job, with
+jobs, and the microseconds spent in turns), the same for `renderer`, `paints` (the shell painted a
+page), `shell_draws` (the shell took what pages published), and `cpu_ms_<kind>` (the processor
+time of the threads of each kind of the census, of those alive). `VERVE_ISOLATE_IDLE_MS=<ms>` sets
+the isolates' longest idle sleep (default 500) to measure what fewer wakes save.
+
 An isolate says its figures when it next runs after a second (an idle isolate runs about twice a
 second), so they may be up to 1.5 s old; the shell's pictures are as of the last frame drawn.
 
