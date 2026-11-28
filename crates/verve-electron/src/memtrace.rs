@@ -201,6 +201,20 @@ pub static PAINTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// How many times the shell took the views its pages published (`Shell::draw`).
 pub static SHELL_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// How many times the shell's pump ran (`Shell::process`), and how many queued items it took.
+pub static SHELL_PROCESSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// See [`SHELL_PROCESSES`].
+pub static SHELL_ITEMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts, by number, the messages the calling thread's windows get (the trace's `msg_post_*` and
+/// `msg_sent_*`), when the trace is on. Call it on the shell's OS thread.
+pub fn count_thread_messages() {
+    #[cfg(windows)]
+    if enabled() {
+        crate::memtrace_os::messages::count_this_thread();
+    }
+}
+
 /// What woke the isolates and the shell, as running totals (a rate is the difference of two
 /// lines): `wake_main_idle` and `wake_main_jobs` (turns of the main isolate with no job and with
 /// jobs), `turn_us_main` (microseconds in its turns), the same for `renderer`, `paints` and
@@ -215,6 +229,11 @@ pub(crate) fn wakes() -> Vec<(String, u64)> {
     }
     out.push(("paints".into(), PAINTS.load(Ordering::Relaxed)));
     out.push(("shell_draws".into(), SHELL_DRAWS.load(Ordering::Relaxed)));
+    out.push((
+        "shell_processes".into(),
+        SHELL_PROCESSES.load(Ordering::Relaxed),
+    ));
+    out.push(("shell_items".into(), SHELL_ITEMS.load(Ordering::Relaxed)));
     out
 }
 
