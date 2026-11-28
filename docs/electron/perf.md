@@ -360,6 +360,14 @@ says otherwise.
 | `thr_<name>`, `thr_@<module>` | the thread's own name (`GetThreadDescription`), else the module of its start address | how many threads of each kind (names without their trailing number) |
 | `shell_text.*` | `GpuiMeasurer::memory()` | fonts, metrics and shaped runs the shell's text system holds for the pages |
 
+`cargo build --features alloc-trace` (of `verve-gpui`, the `electron` binary; off by default) installs
+a counting global allocator: each allocation carries a 16-byte header with the thread that made it,
+so a free on another thread takes the bytes from the allocator's own thread. The trace then has
+`alloc_<thread kind>` (live bytes), `allocpeak_<thread kind>` (the most that kind had at once;
+a sum of per-thread peaks, which may not coincide) and `alloc_total`, by the names of the census
+(`renderer`, `main`, `electron-main`, `@nvwgf2umx.dll`, `ended` for threads gone). It is for trace
+runs only: the header and the atomics change timings.
+
 An isolate says its figures when it next runs after a second (an idle isolate runs about twice a
 second), so they may be up to 1.5 s old; the shell's pictures are as of the last frame drawn.
 
@@ -369,6 +377,16 @@ driver show what they take of the working set), the stacks of threads, and the w
 echo measurers. What the process's working set holds beyond the counted parts is the difference.
 
 ## Proposals for the GPUI fork (Quorafind/zed-c, rev e679b519)
+
+**Threads.** The census (`thr_*` of `VERVE_TRACE_MEMORY`) of the quick-start page at 10 s counts 119
+threads, 103 of them `@nvwgf2umx.dll`, the NVIDIA Direct3D 11 driver's own. Verve's are about 8.
+`D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS` (0x8) asks the driver not to start
+them. GPUI's `D3D11CreateDevice` is in the fork (`directx_devices.rs`), so the flag is the fork
+owner's to try. What it may cost: the driver's own multithreading of the immediate context (command
+building and shader compilation off the caller's thread), so draw-heavy frames may take longer on
+the OS thread; what it may save: the stack commit and the idle wakes of about 100 threads. Not
+done in `gpu_warm.rs`: the warm-up's device is released at start, and the driver's threads of the
+device GPUI makes would stay, so the flag there would be expected to change nothing that stays.
 
 `shell_platform` to `shell_running` (160 ms) is `WindowsPlatform::run` in
 `crates/gpui_windows/src/platform.rs`: `connect_initially()` calls `attach_gpu()`, which runs
