@@ -16,6 +16,7 @@ pub(crate) fn process() -> Vec<(String, u64)> {
     let count = threads(&mut out);
     out.push(("threads".into(), count));
     heaps(&mut out);
+    messages::fields(&mut out);
     working_set(&mut out);
     #[cfg(feature = "alloc-trace")]
     allocations(&mut out);
@@ -422,5 +423,81 @@ fn working_set(out: &mut Vec<(String, u64)>) {
     modules.sort_by_key(|(name, bytes)| (std::cmp::Reverse(*bytes), name.clone()));
     for (name, bytes) in modules.into_iter().take(15) {
         out.push((format!("ws_dll_{name}"), bytes));
+    }
+}
+
+/// The messages the calling thread's windows were sent or took off its queue, counted by number
+/// (`msg_post_<hex>`: taken by `GetMessage`, `msg_sent_<hex>`: sent to a window procedure by
+/// another thread or by the thread itself), for the trace to say what wakes the shell's OS thread
+/// while nothing is drawn. Well known numbers: 0x0113 `WM_TIMER`, 0x000F `WM_PAINT`, 0x0200
+/// `WM_MOUSEMOVE`, 0x003D `WM_GETOBJECT` (accessibility), 0x0001 .. `WM_CREATE`; the ones from
+/// 0x0400 are an application's own (GPUI's "a task is waiting" is one).
+#[cfg(windows)]
+pub mod messages {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CWPSTRUCT, CallNextHookEx, MSG, SetWindowsHookExW, WH_CALLWNDPROC, WH_GETMESSAGE,
+    };
+
+    const SPACE: usize = 0x1_0000;
+    static POSTED: [AtomicU32; SPACE] = [const { AtomicU32::new(0) }; SPACE];
+    static SENT: [AtomicU32; SPACE] = [const { AtomicU32::new(0) }; SPACE];
+
+    unsafe extern "system" fn taken(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // PM_REMOVE: a message taken off the queue, not one only looked at.
+        if code >= 0 && wparam == 1 && lparam != 0 {
+            // SAFETY: for `WH_GETMESSAGE` the system passes a `MSG` as `lparam`.
+            let message = unsafe { (*(lparam as *const MSG)).message };
+            POSTED[(message as usize) & (SPACE - 1)].fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: the next hook's chain, as the system gave it.
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    unsafe extern "system" fn sent(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && lparam != 0 {
+            // SAFETY: for `WH_CALLWNDPROC` the system passes a `CWPSTRUCT` as `lparam`.
+            let message = unsafe { (*(lparam as *const CWPSTRUCT)).message };
+            SENT[(message as usize) & (SPACE - 1)].fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: as above.
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    /// Counts the calling thread's messages from now on. Call it on the thread whose windows are
+    /// to be counted, only when the trace is on.
+    pub fn count_this_thread() {
+        // SAFETY: both hooks are of this thread, in this module's code, which stays loaded.
+        unsafe {
+            let thread = GetCurrentThreadId();
+            SetWindowsHookExW(WH_GETMESSAGE, Some(taken), std::ptr::null_mut(), thread);
+            SetWindowsHookExW(WH_CALLWNDPROC, Some(sent), std::ptr::null_mut(), thread);
+        }
+    }
+
+    /// The totals and the busiest numbers of each kind, as the trace's fields.
+    pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
+        for (label, table) in [("post", &POSTED), ("sent", &SENT)] {
+            let mut seen: Vec<(u32, usize)> = Vec::new();
+            let mut total = 0u64;
+            for (message, count) in table.iter().enumerate() {
+                let count = count.load(Ordering::Relaxed);
+                if count != 0 {
+                    total += u64::from(count);
+                    seen.push((count, message));
+                }
+            }
+            if total == 0 {
+                continue;
+            }
+            out.push((format!("msg_{label}_total"), total));
+            seen.sort_unstable_by(|a, b| b.cmp(a));
+            for (count, message) in seen.into_iter().take(10) {
+                out.push((format!("msg_{label}_{message:04x}"), u64::from(count)));
+            }
+        }
     }
 }

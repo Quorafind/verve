@@ -162,6 +162,7 @@ fn run_inner(
     });
     application.run(move |cx: &mut App| {
         verve_electron::trace::mark(verve_electron::trace::Point::ShellRunning);
+        verve_electron::memtrace::count_thread_messages();
         gpu_warm::finish();
         // Pages are laid out with GPUI's own text system, whose font ids the windows draw with.
         let measurer = Arc::new(GpuiMeasurer::new(Arc::clone(cx.text_system())));
