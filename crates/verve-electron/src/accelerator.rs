@@ -13,6 +13,8 @@
 
 use std::fmt;
 
+use verve_dom::keys::{self, Modifier};
+
 use crate::menu::roles::Os;
 
 /// The modifier keys of an accelerator. Command, `Super` and `Meta` are one key: the Windows key
@@ -25,6 +27,17 @@ pub struct Mods {
     pub meta: bool,
     /// `AltGr`, which is Control and Alt held together on Windows.
     pub alt_gr: bool,
+}
+
+impl Mods {
+    fn hold(&mut self, modifier: Modifier) {
+        match modifier {
+            Modifier::Shift => self.shift = true,
+            Modifier::Control => self.ctrl = true,
+            Modifier::Alt => self.alt = true,
+            Modifier::Meta => self.meta = true,
+        }
+    }
 }
 
 /// The key of an accelerator, as its W3C `KeyboardEvent.code`.
@@ -60,127 +73,31 @@ impl fmt::Display for AcceleratorError {
 
 impl std::error::Error for AcceleratorError {}
 
-const LETTERS: [&str; 26] = [
-    "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL",
-    "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX",
-    "KeyY", "KeyZ",
-];
-
-const DIGITS: [&str; 10] = [
-    "Digit0", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8",
-    "Digit9",
-];
-
 const NUMPAD: [&str; 10] = [
     "Numpad0", "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5", "Numpad6", "Numpad7",
     "Numpad8", "Numpad9",
 ];
 
-const FUNCTION: [&str; 24] = [
-    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15",
-    "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
-];
-
-/// The keys that are named in words, lower-cased, and their codes.
-const NAMED: &[(&str, &str)] = &[
-    ("space", "Space"),
-    ("tab", "Tab"),
-    ("capslock", "CapsLock"),
-    ("numlock", "NumLock"),
-    ("scrolllock", "ScrollLock"),
-    ("backspace", "Backspace"),
-    ("delete", "Delete"),
-    ("insert", "Insert"),
-    ("return", "Enter"),
-    ("enter", "Enter"),
-    ("up", "ArrowUp"),
-    ("down", "ArrowDown"),
-    ("left", "ArrowLeft"),
-    ("right", "ArrowRight"),
-    ("home", "Home"),
-    ("end", "End"),
-    ("pageup", "PageUp"),
-    ("pagedown", "PageDown"),
-    ("escape", "Escape"),
-    ("esc", "Escape"),
-    ("volumeup", "AudioVolumeUp"),
-    ("volumedown", "AudioVolumeDown"),
-    ("volumemute", "AudioVolumeMute"),
-    ("medianexttrack", "MediaTrackNext"),
-    ("mediaprevioustrack", "MediaTrackPrevious"),
-    ("mediastop", "MediaStop"),
-    ("mediaplaypause", "MediaPlayPause"),
-    ("printscreen", "PrintScreen"),
-    ("numdec", "NumpadDecimal"),
-    ("numadd", "NumpadAdd"),
-    ("numsub", "NumpadSubtract"),
-    ("nummult", "NumpadMultiply"),
-    ("numdiv", "NumpadDivide"),
-];
-
-/// The punctuation that is typed unshifted, and its code.
-const PUNCTUATION: &[(char, &str)] = &[
-    (';', "Semicolon"),
-    ('=', "Equal"),
-    (',', "Comma"),
-    ('-', "Minus"),
-    ('.', "Period"),
-    ('/', "Slash"),
-    ('`', "Backquote"),
-    ('[', "BracketLeft"),
-    ('\\', "Backslash"),
-    (']', "BracketRight"),
-    ('\'', "Quote"),
-];
-
-/// The symbols typed with Shift on a US keyboard, and the unshifted key that types each.
-const SHIFTED: &[(char, &str)] = &[
-    (')', "Digit0"),
-    ('!', "Digit1"),
-    ('@', "Digit2"),
-    ('#', "Digit3"),
-    ('$', "Digit4"),
-    ('%', "Digit5"),
-    ('^', "Digit6"),
-    ('&', "Digit7"),
-    ('*', "Digit8"),
-    ('(', "Digit9"),
-    (':', "Semicolon"),
-    ('<', "Comma"),
-    ('_', "Minus"),
-    ('>', "Period"),
-    ('?', "Slash"),
-    ('~', "Backquote"),
-    ('{', "BracketLeft"),
-    ('|', "Backslash"),
-    ('}', "BracketRight"),
-    ('"', "Quote"),
-];
-
 /// What one `+`-separated part of an accelerator is.
 enum Part {
-    Modifier(fn(&mut Mods, Os)),
+    Modifier(Modifier),
+    /// Command on macOS, Control elsewhere.
+    CommandOrControl,
+    AltGr,
     Key(&'static str, bool),
 }
 
 fn part_of(token: &str) -> Option<Part> {
     let lower = token.to_ascii_lowercase();
-    let modifier: Option<fn(&mut Mods, Os)> = match lower.as_str() {
-        "command" | "cmd" | "super" | "meta" => Some(|mods, _| mods.meta = true),
-        "control" | "ctrl" => Some(|mods, _| mods.ctrl = true),
-        "commandorcontrol" | "cmdorctrl" => Some(|mods, system| match system {
-            Os::Mac => mods.meta = true,
-            Os::Windows | Os::Linux => mods.ctrl = true,
-        }),
-        "alt" | "option" => Some(|mods, _| mods.alt = true),
-        "altgr" => Some(|mods, _| mods.alt_gr = true),
-        "shift" => Some(|mods, _| mods.shift = true),
-        _ => None,
-    };
-    if let Some(modifier) = modifier {
+    if let Some(modifier) = Modifier::named(&lower) {
         return Some(Part::Modifier(modifier));
     }
-    key_of(token, &lower).map(|(code, shifted)| Part::Key(code, shifted))
+    match lower.as_str() {
+        "option" => Some(Part::Modifier(Modifier::Alt)),
+        "commandorcontrol" | "cmdorctrl" => Some(Part::CommandOrControl),
+        "altgr" => Some(Part::AltGr),
+        _ => key_of(token, &lower).map(|(code, shifted)| Part::Key(code, shifted)),
+    }
 }
 
 /// The code a key token names, and whether typing it takes Shift.
@@ -189,15 +106,13 @@ fn key_of(token: &str, lower: &str) -> Option<(&'static str, bool)> {
     if lower == "plus" {
         return Some(("Equal", true));
     }
-    if let Some((_, code)) = NAMED.iter().find(|(name, _)| *name == lower) {
+    if let Some(code) = keys::accelerator_code(lower) {
         return Some((code, false));
     }
     if let Some(number) = lower.strip_prefix('f').filter(|n| !n.starts_with('0'))
         && let Ok(number) = number.parse::<usize>()
     {
-        return FUNCTION
-            .get(number.wrapping_sub(1))
-            .map(|code| (*code, false));
+        return keys::function_code(number).map(|code| (code, false));
     }
     if let Some(number) = lower.strip_prefix("num").filter(|n| n.len() == 1)
         && let Ok(number) = number.parse::<usize>()
@@ -208,22 +123,7 @@ fn key_of(token: &str, lower: &str) -> Option<(&'static str, bool)> {
     let (Some(c), None) = (chars.next(), chars.next()) else {
         return None;
     };
-    if c.is_ascii_alphabetic() {
-        return Some((
-            LETTERS[usize::from(c.to_ascii_uppercase() as u8 - b'A')],
-            false,
-        ));
-    }
-    if c.is_ascii_digit() {
-        return Some((DIGITS[usize::from(c as u8 - b'0')], false));
-    }
-    if let Some((_, code)) = PUNCTUATION.iter().find(|(p, _)| *p == c) {
-        return Some((code, false));
-    }
-    SHIFTED
-        .iter()
-        .find(|(p, _)| *p == c)
-        .map(|(_, code)| (*code, true))
+    keys::typed_by(c)
 }
 
 impl Accelerator {
@@ -249,7 +149,12 @@ impl Accelerator {
         let mut key: Option<&'static str> = None;
         for token in text.split('+').map(str::trim) {
             match part_of(token).ok_or_else(|| bad(token))? {
-                Part::Modifier(apply) => apply(&mut mods, system),
+                Part::Modifier(modifier) => mods.hold(modifier),
+                Part::CommandOrControl => match system {
+                    Os::Mac => mods.meta = true,
+                    Os::Windows | Os::Linux => mods.ctrl = true,
+                },
+                Part::AltGr => mods.alt_gr = true,
                 // Several keys are accepted and the last one is the accelerator's. This is read from
                 // Chromium's source (Electron 39's accelerator parser), not observed.
                 Part::Key(code, shifted) => {
@@ -424,9 +329,10 @@ mod tests {
 
     #[test]
     fn a_shifted_symbol_is_shift_and_the_key_that_types_it() {
-        for (symbol, code) in SHIFTED {
+        // `+` joins an accelerator's parts (Shift and `=` is `Plus`), so it is never a key here.
+        for (symbol, code) in keys::shifted_symbols().filter(|&(symbol, _)| symbol != '+') {
             let found = parse(&format!("Ctrl+{symbol}"));
-            assert_eq!(found.key.code(), *code, "{symbol}");
+            assert_eq!(found.key.code(), code, "{symbol}");
             assert!(found.mods.shift, "{symbol}");
         }
     }
