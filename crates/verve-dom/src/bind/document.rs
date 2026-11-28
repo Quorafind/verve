@@ -788,6 +788,12 @@ const IMPLEMENTATION_METHODS: &[Method] = &[
 ];
 
 pub fn install(context: &mut Context) -> JsResult<()> {
+    install_documents(context)?;
+    install_parser_classes(context)?;
+    Ok(())
+}
+
+fn install_documents(context: &mut Context) -> JsResult<()> {
     let (_, document) = webidl_class(
         context,
         WebIdlClass {
@@ -829,6 +835,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             },
         )?;
     }
+    Ok(())
+}
+
+fn install_parser_classes(context: &mut Context) -> JsResult<()> {
     webidl_class(
         context,
         WebIdlClass {
