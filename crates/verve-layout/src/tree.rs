@@ -464,7 +464,15 @@ impl Builder<'_> {
 
     /// Creates the taffy nodes and joins them as the boxes are joined.
     fn finish(mut self, viewport: (f32, f32)) -> BoxTree {
-        let mut taffy: TaffyTree<Ifc> = TaffyTree::new();
+        // Room for every node at once (a box, a ghost for the ones that follow one, the root):
+        // the tree's tables grow by doubling otherwise, which leaves up to half of each unused and
+        // holds the old and the new table together while one grows.
+        let ghosts = self
+            .boxes
+            .iter()
+            .filter(|node| node.follows_ghost != [false; 2])
+            .count();
+        let mut taffy: TaffyTree<Ifc> = TaffyTree::with_capacity(self.boxes.len() + ghosts + 1);
         taffy.disable_rounding();
         let html_node = self.snapshot.dom.html;
         let html = self.boxes.iter().position(|b| b.node == html_node);
