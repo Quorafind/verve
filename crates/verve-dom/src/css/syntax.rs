@@ -35,6 +35,112 @@ pub fn split_slices(text: &str, is_separator: impl Fn(char) -> bool) -> Vec<&str
     out
 }
 
+/// `text` cut at every `separator` outside parentheses, brackets and quotes, each piece trimmed,
+/// without the empty ones.
+pub fn split_trimmed(text: &str, separator: char) -> Vec<&str> {
+    pieces(text, |c| c == separator)
+}
+
+/// The whitespace-separated words of `text`, with a word's parentheses kept whole.
+pub fn words(text: &str) -> Vec<&str> {
+    pieces(text, char::is_whitespace)
+}
+
+fn pieces(text: &str, is_separator: impl Fn(char) -> bool) -> Vec<&str> {
+    split_slices(text, is_separator)
+        .into_iter()
+        .map(str::trim)
+        .filter(|piece| !piece.is_empty())
+        .collect()
+}
+
+/// The words of `text` as CSS whitespace separates them: space, tab, newline, carriage return and
+/// form feed (CSS Syntax 3 section 4.2), not the wider `char::is_whitespace`.
+pub(super) fn css_words(text: &str) -> Vec<&str> {
+    pieces(text, |c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+}
+
+/// The arguments of `name(…)` when `text` is one call of it.
+pub fn call_arguments<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let (called, arguments) = function_parts(text.trim())?;
+    called.eq_ignore_ascii_case(name).then_some(arguments)
+}
+
+/// A `font-family` list read into names: split at commas outside quotes, quotes taken off, the
+/// empty names dropped.
+pub fn font_families(text: &str) -> Vec<String> {
+    split_trimmed(text, ',')
+        .into_iter()
+        .map(|name| unquote(name).unwrap_or_else(|| name.to_owned()))
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The names of a well-formed `font-family` list, as CSS reads it: cut at commas outside quotes
+/// and after no backslash, a quoted name read as a string (escapes decoded, spaces inside kept),
+/// any other piece trimmed. The empty pieces are kept. `None` for a list with an open quote or a
+/// piece that is not one string or bare text, which a caller reads its own way. (It is not
+/// `split_slices`: that also keeps parentheses whole, which a family list does not.)
+pub(crate) fn family_names(text: &str) -> Option<Vec<String>> {
+    let mut pieces = Vec::new();
+    let (mut quote, mut escaped, mut start) = (None, false, 0);
+    for (at, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (_, '\\') => escaped = true,
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, ',') => {
+                pieces.push(&text[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if quote.is_some() || escaped {
+        return None;
+    }
+    pieces.push(&text[start..]);
+    pieces.into_iter().map(family_name).collect()
+}
+
+/// One piece of a family list: exactly one string, or exactly bare text. Anything else (`Foo "x"`,
+/// `""Foo""`, an escape in bare text, a backslash-newline in a string) is no name.
+fn family_name(piece: &str) -> Option<String> {
+    let piece = piece.trim();
+    let Some(quote) = piece.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return (!piece.contains(['"', '\'', '\\'])).then(|| piece.to_owned());
+    };
+    let (mut escaped, mut closed) = (false, None);
+    for (at, c) in piece.char_indices().skip(1) {
+        match (escaped, c) {
+            (true, '\n') => return None,
+            (true, _) => escaped = false,
+            (false, '\\') => escaped = true,
+            (false, c) if c == quote => {
+                closed = Some(at);
+                break;
+            }
+            _ => {}
+        }
+    }
+    (closed == Some(piece.len() - 1))
+        .then(|| unquote(piece))
+        .flatten()
+}
+
+/// The name of the function `text` starts with, lower-cased: `linear-gradient` for
+/// `linear-gradient(…)`.
+pub fn function_name(text: &str) -> Option<String> {
+    let (name, _) = function_parts(text.trim())?;
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .then(|| name.to_ascii_lowercase())
+}
+
 /// [`split_slices`] at one character, as owned strings.
 pub(super) fn split_outside(text: &str, separator: char) -> Vec<String> {
     split_slices(text, |c| c == separator)

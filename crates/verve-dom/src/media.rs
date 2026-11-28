@@ -715,6 +715,13 @@ fn position(value: f64) -> JsResult<f64> {
     }
 }
 
+/// The record of an element that has one, and no effects yet. Each `apply_*` below is what one
+/// `MediaUpdate` does to that record.
+fn open_record(state: &mut State, node: NodeId) -> (&mut Record, Effects) {
+    let record = state.media.records.get_mut(&node).expect("active record");
+    (record, Effects::default())
+}
+
 fn apply(context: &mut Context, node: NodeId, update: MediaUpdate) -> JsResult<Option<Effects>> {
     let state = shared(context);
     let mut state = state.borrow_mut();
@@ -746,7 +753,6 @@ fn apply(context: &mut Context, node: NodeId, update: MediaUpdate) -> JsResult<O
     Ok(effects)
 }
 
-/// `MediaUpdate::Metadata`: what it does to the element's record.
 fn apply_metadata(
     state: &mut State,
     node: NodeId,
@@ -755,8 +761,7 @@ fn apply_metadata(
     height: u32,
     seekable: bool,
 ) -> JsResult<Option<Effects>> {
-    let r = state.media.records.get_mut(&node).expect("active record");
-    let mut effects = Effects::default();
+    let (r, mut effects) = open_record(state, node);
     if duration.is_nan() || duration < 0. {
         return Err(type_error("宿主 duration 必须非负或为正无穷"));
     }
@@ -773,10 +778,8 @@ fn apply_metadata(
     Ok(Some(effects))
 }
 
-/// `MediaUpdate::FrameReady`: what it does to the element's record.
 fn apply_frame_ready(state: &mut State, node: NodeId) -> JsResult<Option<Effects>> {
-    let r = state.media.records.get_mut(&node).expect("active record");
-    let mut effects = Effects::default();
+    let (r, mut effects) = open_record(state, node);
     if r.data.ready_state == 0 {
         return Err(type_error("首帧之前必须先交付 Metadata"));
     }
@@ -789,10 +792,8 @@ fn apply_frame_ready(state: &mut State, node: NodeId) -> JsResult<Option<Effects
     Ok(Some(effects))
 }
 
-/// `MediaUpdate::Playing`: what it does to the element's record.
 fn apply_playing(state: &mut State, node: NodeId, request_id: u64) -> JsResult<Option<Effects>> {
-    let r = state.media.records.get_mut(&node).expect("active record");
-    let mut effects = Effects::default();
+    let (r, mut effects) = open_record(state, node);
     if r.transport != Some((request_id, false)) {
         return Ok(None);
     }
@@ -811,10 +812,8 @@ fn apply_playing(state: &mut State, node: NodeId, request_id: u64) -> JsResult<O
     Ok(Some(effects))
 }
 
-/// `MediaUpdate::Paused`: what it does to the element's record.
 fn apply_paused(state: &mut State, node: NodeId, request_id: u64) -> JsResult<Option<Effects>> {
-    let r = state.media.records.get_mut(&node).expect("active record");
-    let mut effects = Effects::default();
+    let (r, mut effects) = open_record(state, node);
     if r.transport != Some((request_id, true)) {
         return Ok(None);
     }
@@ -824,10 +823,8 @@ fn apply_paused(state: &mut State, node: NodeId, request_id: u64) -> JsResult<Op
     Ok(Some(effects))
 }
 
-/// `MediaUpdate::Time`: what it does to the element's record.
 fn apply_time(state: &mut State, node: NodeId, current_time: f64) -> JsResult<Option<Effects>> {
-    let r = state.media.records.get_mut(&node).expect("active record");
-    let mut effects = Effects::default();
+    let (r, mut effects) = open_record(state, node);
     let time = position(current_time)?;
     if r.data.ready_state < 3 || r.data.seeking || r.data.ended {
         return Ok(None);
@@ -837,15 +834,13 @@ fn apply_time(state: &mut State, node: NodeId, current_time: f64) -> JsResult<Op
     Ok(Some(effects))
 }
 
-/// `MediaUpdate::Seeked`: what it does to the element's record.
 fn apply_seeked(
     state: &mut State,
     node: NodeId,
     request_id: u64,
     current_time: f64,
 ) -> JsResult<Option<Effects>> {
-    let r = state.media.records.get_mut(&node).expect("active record");
-    let mut effects = Effects::default();
+    let (r, mut effects) = open_record(state, node);
     if r.seek != Some(request_id) {
         return Ok(None);
     }
@@ -867,10 +862,8 @@ fn apply_seeked(
     Ok(Some(effects))
 }
 
-/// `MediaUpdate::Ended`: what it does to the element's record.
 fn apply_ended(state: &mut State, node: NodeId) -> JsResult<Option<Effects>> {
-    let r = state.media.records.get_mut(&node).expect("active record");
-    let mut effects = Effects::default();
+    let (r, mut effects) = open_record(state, node);
     if r.data.ready_state < 3 || r.data.ended || r.data.seeking || r.data.paused {
         return Ok(None);
     }
@@ -900,15 +893,13 @@ fn apply_ended(state: &mut State, node: NodeId) -> JsResult<Option<Effects>> {
     Ok(Some(effects))
 }
 
-/// `MediaUpdate::Error`: what it does to the element's record.
 fn apply_error(
     state: &mut State,
     node: NodeId,
     code: u16,
     message: String,
 ) -> JsResult<Option<Effects>> {
-    let r = state.media.records.get_mut(&node).expect("active record");
-    let mut effects = Effects::default();
+    let (r, mut effects) = open_record(state, node);
     if !(1..=4).contains(&code) {
         return Err(type_error("MediaError code 必须为 1..=4"));
     }
@@ -930,15 +921,13 @@ fn apply_error(
     Ok(Some(effects))
 }
 
-/// `MediaUpdate::CommandFailed`: what it does to the element's record.
 fn apply_command_failed(
     state: &mut State,
     node: NodeId,
     request_id: u64,
     message: String,
 ) -> JsResult<Option<Effects>> {
-    let r = state.media.records.get_mut(&node).expect("active record");
-    let mut effects = Effects::default();
+    let (r, mut effects) = open_record(state, node);
     let play = r.transport == Some((request_id, false));
     let pause = r.transport == Some((request_id, true));
     let seek = r.seek == Some(request_id);

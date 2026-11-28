@@ -30,7 +30,10 @@ use crate::dom::{NodeId, ShadowMode, SlotAssignment};
 use crate::state::shared;
 
 mod dom_geometry;
-pub use dom_geometry::*;
+use dom_geometry::install_geometry;
+pub(in crate::bind) use dom_geometry::simple_class;
+pub(crate) use dom_geometry::{Matrix, from_2d, make_matrix, matrix_of};
+pub use dom_geometry::{identity_matrix, make_rect, new_point};
 
 // ─── Attributes ─────────────────────────────────────────────────────────────────────────────
 

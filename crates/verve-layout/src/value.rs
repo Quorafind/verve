@@ -5,7 +5,9 @@
 //! The cascade leaves a value as text (`12px`, `0.67em`, `calc(100% - 4px)`, `50%`); what a length
 //! comes to is read here, with `verve_dom::css::length_calc` doing the arithmetic and the units.
 
-use verve_dom::css::{Environment, function_parts, length_calc, split_slices};
+pub(crate) use verve_dom::css::split_trimmed as split_outside;
+use verve_dom::css::{Environment, length_calc};
+pub(crate) use verve_dom::css::{call_arguments, function_name, number, words};
 
 /// What a length is measured against: the element's font size, the root's, and the viewport.
 #[derive(Clone, Debug)]
@@ -72,44 +74,6 @@ pub(crate) fn pixels(text: &str, units: &Units) -> Option<f32> {
         Dim::Px(px) => Some(px),
         _ => None,
     }
-}
-
-/// A plain number: `2`, `0.5`, `-1`.
-pub(crate) fn number(text: &str) -> Option<f32> {
-    text.trim().parse::<f32>().ok().filter(|n| n.is_finite())
-}
-
-/// `text` cut at every `separator` outside parentheses, brackets and quotes, trimmed, without the
-/// empty pieces.
-pub(crate) fn split_outside(text: &str, separator: char) -> Vec<&str> {
-    pieces(text, |c| c == separator)
-}
-
-/// The whitespace-separated words of `text`, with a word's parentheses kept whole.
-pub(crate) fn words(text: &str) -> Vec<&str> {
-    pieces(text, char::is_whitespace)
-}
-
-fn pieces(text: &str, is_separator: impl Fn(char) -> bool) -> Vec<&str> {
-    split_slices(text, is_separator)
-        .into_iter()
-        .map(str::trim)
-        .filter(|piece| !piece.is_empty())
-        .collect()
-}
-
-/// The arguments of `name(…)` when `text` is one call of it.
-pub(crate) fn call_arguments<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    let (called, arguments) = function_parts(text.trim())?;
-    called.eq_ignore_ascii_case(name).then_some(arguments)
-}
-
-/// The name of the function `text` starts with, lower-cased: `linear-gradient` for
-/// `linear-gradient(…)`.
-pub(crate) fn function_name(text: &str) -> Option<String> {
-    let (name, _) = function_parts(text.trim())?;
-    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-        .then(|| name.to_ascii_lowercase())
 }
 
 #[cfg(test)]

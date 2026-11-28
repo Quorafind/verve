@@ -93,6 +93,26 @@ fn assign<T>(slot: &mut T, value: Option<T>) {
     }
 }
 
+/// A font family as Chromium writes it back: bare when it is one identifier, else a string
+/// (Electron 39.8.10 reads `12px Fira Code` back as `12px "Fira Code"`).
+fn family_text(name: &str) -> String {
+    let ident = |word: &str| {
+        let rest = word
+            .strip_prefix('-')
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or(word);
+        rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii())
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii())
+    };
+    if ident(name) {
+        return name.to_owned();
+    }
+    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
 /// The name a table gives `value`; the first entry's when it has none (the default).
 pub fn name_of<T: Copy + PartialEq>(table: &[(&'static str, T)], value: T) -> &'static str {
     let found = table.iter().find(|(_, known)| *known == value);
@@ -231,7 +251,10 @@ const PROPERTIES: &[Property] = &[
     Property {
         name: "font",
         input: Input::Text,
-        read: |d| Reading::Text(format!("{}px {}", d.text.size, d.text.families.join(", "))),
+        read: |d| {
+            let families: Vec<String> = d.text.families.iter().map(|f| family_text(f)).collect();
+            Reading::Text(format!("{}px {}", d.text.size, families.join(", ")))
+        },
         write: write_font,
     },
     Property {
