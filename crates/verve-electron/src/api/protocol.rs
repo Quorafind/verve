@@ -172,19 +172,13 @@ fn is_built_in(scheme: &str) -> bool {
 
 /// The `Protocol` object of session `id`, made the first time.
 pub(crate) fn object_of(context: &mut Context, id: SessionId) -> JsResult<JsObject> {
-    let state = super::shared(context);
-    if let Some(found) = state.net.objects.protocols.borrow().get(&id) {
-        return Ok(found.clone());
-    }
-    let class = protocol_class(context)?;
-    let made = class.construct(&[id.into()], None, context)?;
-    state
-        .net
-        .objects
-        .protocols
-        .borrow_mut()
-        .insert(id, made.clone());
-    Ok(made)
+    Ok(define::session_instance(
+        context,
+        id,
+        |state| &state.net.objects.protocols,
+        protocol_class,
+    )?
+    .0)
 }
 
 /// The `Protocol` class, made the first time: `session.protocol` is an instance of it, as

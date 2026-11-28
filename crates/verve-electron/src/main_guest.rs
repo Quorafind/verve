@@ -201,51 +201,51 @@ impl MainGuest {
         probe::evaluate(&mut self.runtime, code)
     }
 
-    /// What the shell saw, told to the window it is about. The app's own events, menus and the
-    /// displays are P10/P14/P15's.
+    /// What the shell saw. The app's and the displays' events and the tray's bounds are told
+    /// without a microtask checkpoint; a window's events end with the one `window_event` runs, and
+    /// every other event is a task of Electron's main process and ends with one here.
     pub fn from_shell(&mut self, msg: FromShell) {
+        let context = self.runtime.context();
         match msg {
-            FromShell::Window { window, event } => self.window_event(window, event),
-            FromShell::App(AppEvent::Ready) => app::ready(self.runtime.context()),
+            FromShell::Window { window, event } => return self.window_event(window, event),
+            FromShell::App(event) => return app_event(context, event),
             FromShell::Displays(displays) => {
-                api::screen::displays_changed(self.runtime.context(), &displays);
+                return api::screen::displays_changed(context, &displays);
             }
-            FromShell::App(AppEvent::ThemeChanged { dark }) => {
-                let context = self.runtime.context();
-                api::native_theme::updated(context);
-                app::platform_event(context, AppEvent::ThemeChanged { dark });
+            FromShell::TrayBounds { tray, bounds } => {
+                return tray::bounds_changed(context, tray, bounds);
             }
-            FromShell::App(AppEvent::SecondInstance { argv, cwd, data }) => {
-                app::second_instance(self.runtime.context(), &argv, &cwd, &data);
-            }
-            FromShell::App(event) => app::platform_event(self.runtime.context(), event),
             FromShell::DialogResult { call, result } => {
-                api::dialog::answered(self.runtime.context(), call, &result);
-                self.runtime.run_microtasks();
+                api::dialog::answered(context, call, &result);
+            }
+            FromShell::Shortcut { id } => global_shortcut::pressed(context, id),
+            FromShell::KeyForContents {
+                contents,
+                down,
+                key,
+            } => input_events::key_for(context, contents, down, key),
+            FromShell::Page { contents, event } => {
+                page_events::page_event(context, contents, event);
+            }
+            FromShell::Inspector { contents, event } => {
+                let heard = api::devtools::window_event(context, contents, event);
+                api::define::report(context, heard);
             }
             FromShell::MenuClicked {
                 menu_item,
                 window,
                 triggered_by_accelerator,
                 modifiers,
-            } => {
-                let context = self.runtime.context();
-                menu_state::clicked(
-                    context,
-                    menu_item,
-                    window,
-                    triggered_by_accelerator,
-                    modifiers,
-                );
-                self.runtime.run_microtasks();
-            }
-            FromShell::MenuWillShow { menu } => {
-                menu_state::will_show(self.runtime.context(), menu);
-                self.runtime.run_microtasks();
-            }
+            } => menu_state::clicked(
+                context,
+                menu_item,
+                window,
+                triggered_by_accelerator,
+                modifiers,
+            ),
+            FromShell::MenuWillShow { menu } => menu_state::will_show(context, menu),
             FromShell::MenuWillClose { menu, call } => {
-                menu_state::will_close(self.runtime.context(), menu, call);
-                self.runtime.run_microtasks();
+                menu_state::will_close(context, menu, call);
             }
             FromShell::Tray {
                 tray,
@@ -253,36 +253,9 @@ impl MainGuest {
                 bounds,
                 position,
                 modifiers,
-            } => {
-                let context = self.runtime.context();
-                tray::happened(context, tray, event, (bounds, position), modifiers);
-                self.runtime.run_microtasks();
-            }
-            FromShell::TrayBounds { tray, bounds } => {
-                tray::bounds_changed(self.runtime.context(), tray, bounds);
-            }
-            FromShell::Shortcut { id } => {
-                global_shortcut::pressed(self.runtime.context(), id);
-                self.runtime.run_microtasks();
-            }
-            FromShell::KeyForContents {
-                contents,
-                down,
-                key,
-            } => {
-                input_events::key_for(self.runtime.context(), contents, down, key);
-                self.runtime.run_microtasks();
-            }
-            FromShell::Page { contents, event } => {
-                page_events::page_event(self.runtime.context(), contents, event);
-                self.runtime.run_microtasks();
-            }
-            FromShell::Inspector { contents, event } => {
-                let heard = api::devtools::window_event(self.runtime.context(), contents, event);
-                api::define::report(self.runtime.context(), heard);
-                self.runtime.run_microtasks();
-            }
+            } => tray::happened(context, tray, event, (bounds, position), modifiers),
         }
+        self.runtime.run_microtasks();
     }
 
     /// What a page said, told to the window that shows it and heard as the events of its
@@ -334,6 +307,21 @@ impl MainGuest {
     fn window_event(&mut self, window: WindowId, event: WindowEvent) {
         window_events::shell_event(self.runtime.context(), window, event);
         self.runtime.run_microtasks();
+    }
+}
+
+/// What the shell saw of the app: `ready`, the theme, a second instance, and the platform's events.
+fn app_event(context: &mut boa_engine::Context, event: AppEvent) {
+    match event {
+        AppEvent::Ready => app::ready(context),
+        AppEvent::ThemeChanged { dark } => {
+            api::native_theme::updated(context);
+            app::platform_event(context, AppEvent::ThemeChanged { dark });
+        }
+        AppEvent::SecondInstance { argv, cwd, data } => {
+            app::second_instance(context, &argv, &cwd, &data);
+        }
+        event => app::platform_event(context, event),
     }
 }
 
@@ -393,11 +381,7 @@ fn session_family(context: &mut boa_engine::Context, contents: ContentsId, event
 #[inline(never)]
 fn page_family(context: &mut boa_engine::Context, contents: ContentsId, event: FromRenderer) {
     match event {
-        // The window is titled by its page, as in Electron, unless a listener of the window's
-        // 'page-title-updated' says otherwise.
-        FromRenderer::Dom(verve_dom::Request::Title(title)) => {
-            page_events::page_event(context, contents, PageEvent::TitleUpdated(title));
-        }
+        FromRenderer::Dom(request) => page_request(context, contents, request),
         FromRenderer::Lifecycle(event) => page_events::page_event(context, contents, event),
         FromRenderer::KeyUnhandled(key) => input_events::key_unhandled(context, contents, key),
         FromRenderer::BeforeUnloadReply { call, proceed } => {
@@ -405,28 +389,6 @@ fn page_family(context: &mut boa_engine::Context, contents: ContentsId, event: F
         }
         FromRenderer::UnloadReply { call } => {
             window_lifecycle::unload_reply(context, contents, call);
-        }
-        // A page that goes to another address (`location.href`, a link, a form) asks the
-        // main process, whose `will-navigate` listeners may refuse.
-        FromRenderer::Dom(verve_dom::Request::Navigate { url, replace }) => {
-            navigation::page_navigates(context, contents, url, replace);
-        }
-        FromRenderer::Dom(verve_dom::Request::Open {
-            url,
-            name,
-            features,
-        }) => window_open::requested(context, contents, (url, name, features)),
-        FromRenderer::Dom(verve_dom::Request::Download { url, filename }) => {
-            api::download_item::from_page(context, contents, url, filename);
-        }
-        FromRenderer::Dom(verve_dom::Request::ChooseFiles(request)) => {
-            api::dialog::page_files(context, contents, &request);
-        }
-        FromRenderer::Dom(
-            request @ (verve_dom::Request::WriteClipboard { .. }
-            | verve_dom::Request::ReadClipboard { .. }),
-        ) => {
-            page_clipboard(context, contents, request);
         }
         FromRenderer::Reload { url } => navigation::page_reloads(context, contents, url),
         FromRenderer::PreloadError {
@@ -462,21 +424,43 @@ fn page_family(context: &mut boa_engine::Context, contents: ContentsId, event: F
     }
 }
 
-/// A page copied, or reads the clipboard: the shell owns it (P24).
-fn page_clipboard(
+/// What the page's document asked of the app: a title, an address, a window, a download, files,
+/// or the clipboard, which the shell owns (P24).
+fn page_request(
     context: &mut boa_engine::Context,
     contents: ContentsId,
     request: verve_dom::Request,
 ) {
-    let hub = &api::shared(context).hub;
+    use verve_dom::Request;
     match request {
-        verve_dom::Request::WriteClipboard { text, html, custom } => {
+        // The window is titled by its page, as in Electron, unless a listener of the window's
+        // 'page-title-updated' says otherwise.
+        Request::Title(title) => {
+            page_events::page_event(context, contents, PageEvent::TitleUpdated(title));
+        }
+        // A page that goes to another address (`location.href`, a link, a form) asks the
+        // main process, whose `will-navigate` listeners may refuse.
+        Request::Navigate { url, replace } => {
+            navigation::page_navigates(context, contents, url, replace);
+        }
+        Request::Open {
+            url,
+            name,
+            features,
+        } => window_open::requested(context, contents, (url, name, features)),
+        Request::Download { url, filename } => {
+            api::download_item::from_page(context, contents, url, filename);
+        }
+        Request::ChooseFiles(request) => api::dialog::page_files(context, contents, &request),
+        Request::WriteClipboard { text, html, custom } => {
+            let hub = &api::shared(context).hub;
             hub.to_shell(ToShell::WriteClipboard { text, html, custom });
         }
-        verve_dom::Request::ReadClipboard { call } => {
+        Request::ReadClipboard { call } => {
+            let hub = &api::shared(context).hub;
             hub.to_shell(ToShell::ReadClipboard { contents, call });
         }
-        other => unreachable!("not a clipboard request: {other:?}"),
+        _ => {}
     }
 }
 

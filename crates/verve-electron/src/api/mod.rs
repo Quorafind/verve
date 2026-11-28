@@ -177,7 +177,7 @@ pub(crate) fn install_page(
     ipc_renderer::install(runtime.context(), hub, page)?;
     // Electron 39 takes `clipboard` from a sandboxed renderer; a page with Node still has it, and
     // `nativeImage`, which P21 gives a sandboxed preload by `native_image::make`.
-    let module = if prefs.node_integration && !prefs.sandbox {
+    let module = if crate::preload::node_allowed(prefs) {
         renderer_module_with_system
     } else {
         renderer_module

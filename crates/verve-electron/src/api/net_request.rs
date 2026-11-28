@@ -157,6 +157,51 @@ fn sends_cookies(fields: &Fields, url: &str, context: &mut Context) -> JsResult<
     })
 }
 
+/// The `redirect` option: how a redirect is dealt with.
+fn redirect_policy(fields: &Fields, context: &mut Context) -> JsResult<Policy> {
+    match fields.string("redirect", context)?.as_deref() {
+        None | Some("follow") => Ok(Policy::Follow),
+        Some("error") => Ok(Policy::Error),
+        Some("manual") => Ok(Policy::Manual),
+        Some(_) => Err(define::error(
+            "redirect mode should be one of follow, error or manual",
+        )),
+    }
+}
+
+/// The `headers` option as `(lower-cased name, name, value)`.
+fn request_headers(
+    fields: &Fields,
+    context: &mut Context,
+) -> JsResult<Vec<(String, String, String)>> {
+    let mut headers = Vec::new();
+    if let Some(given) = fields.object("headers", context)? {
+        for (name, value) in define::entries_of(&given, context)? {
+            validate_header(&js_text(&name), &value, context)?;
+            let text = native::text_of(&value, context)?;
+            headers.push((name.to_ascii_lowercase(), name, text));
+        }
+    }
+    Ok(headers)
+}
+
+/// The session the `session` or `partition` option names; the default session if neither does.
+fn request_session(fields: &Fields, context: &mut Context) -> JsResult<Arc<Session>> {
+    let hub = Arc::clone(&super::shared(context).hub);
+    Ok(match fields.object("session", context)? {
+        Some(object) => {
+            let id = define::id_of(&object.into(), super::session::SESSION, context).ok_or_else(
+                || native::type_error("`session` should be an instance of the Session class"),
+            )?;
+            hub.session_by_id(id).ok_or_else(define::destroyed)?
+        }
+        None => match fields.string("partition", context)? {
+            Some(partition) => hub.session_for(Some(&partition)),
+            None => hub.session_for(None),
+        },
+    })
+}
+
 /// What `parseOptions` of `net-client-request.ts` makes of the constructor's argument.
 fn parse_options(given: &JsValue, context: &mut Context) -> JsResult<Req> {
     let object_given = given.as_object();
@@ -169,24 +214,8 @@ fn parse_options(given: &JsValue, context: &mut Context) -> JsResult<Req> {
         url = Some(compose_url(&fields, context)?);
     }
     let url = url.unwrap_or_default();
-    let policy = match fields.string("redirect", context)?.as_deref() {
-        None | Some("follow") => Policy::Follow,
-        Some("error") => Policy::Error,
-        Some("manual") => Policy::Manual,
-        Some(_) => {
-            return Err(define::error(
-                "redirect mode should be one of follow, error or manual",
-            ));
-        }
-    };
-    let mut headers = Vec::new();
-    if let Some(given) = fields.object("headers", context)? {
-        for (name, value) in define::entries_of(&given, context)? {
-            validate_header(&js_text(&name), &value, context)?;
-            let text = native::text_of(&value, context)?;
-            headers.push((name.to_ascii_lowercase(), name, text));
-        }
-    }
+    let policy = redirect_policy(&fields, context)?;
+    let headers = request_headers(&fields, context)?;
     let parsed = native::construct_global(context, "URL", &[js_text(&url)])
         .map_err(|_| native::coded_type_error(context, "Invalid URL", "ERR_INVALID_URL"))?;
     let protocol = native::text_of(&get(&parsed.into(), "protocol", context)?, context)?;
@@ -195,19 +224,7 @@ fn parse_options(given: &JsValue, context: &mut Context) -> JsResult<Req> {
             "ClientRequest only supports http: and https: protocols",
         ));
     }
-    let hub = Arc::clone(&super::shared(context).hub);
-    let session = match fields.object("session", context)? {
-        Some(object) => {
-            let id = define::id_of(&object.into(), super::session::SESSION, context).ok_or_else(
-                || native::type_error("`session` should be an instance of the Session class"),
-            )?;
-            hub.session_by_id(id).ok_or_else(define::destroyed)?
-        }
-        None => match fields.string("partition", context)? {
-            Some(partition) => hub.session_for(Some(&partition)),
-            None => hub.session_for(None),
-        },
-    };
+    let session = request_session(&fields, context)?;
     let method = fields
         .string("method", context)?
         .unwrap_or_else(|| "GET".into());
@@ -463,26 +480,18 @@ fn die(context: &mut Context, this: &JsValue, error: Option<JsValue>) -> JsResul
 
 // ─── Sending ────────────────────────────────────────────────────────────────────────────────
 
-/// Sends the request, or its next hop.
-fn start(context: &mut Context, this: &JsValue) -> JsResult<()> {
-    let (session, url, method, headers, body, flags) = with_req(this, context, |req| {
-        req.started = true;
-        let body = (!req.body.is_empty() && !matches!(req.method.as_str(), "GET" | "HEAD"))
-            .then(|| req.body.clone());
-        (
-            Arc::clone(&req.session),
-            req.url.clone(),
-            req.method.clone(),
-            req.headers.clone(),
-            body,
-            (req.bypass, req.cookies),
-        )
-    })?;
+/// The `fetch` init of one hop: the method, the headers and the body, with redirects left to us.
+fn fetch_init(
+    context: &mut Context,
+    method: &str,
+    headers: &[(String, String, String)],
+    body: Option<Vec<u8>>,
+) -> JsResult<JsObject> {
     let init = object(context);
-    init.set(js_string!("method"), js_text(&method), false, context)?;
+    init.set(js_string!("method"), js_text(method), false, context)?;
     init.set(js_string!("redirect"), js_text("manual"), false, context)?;
     let list = object(context);
-    for (_, name, value) in &headers {
+    for (_, name, value) in headers {
         list.set(
             JsString::from(name.as_str()),
             js_text(value),
@@ -499,6 +508,25 @@ fn start(context: &mut Context, this: &JsValue) -> JsResult<()> {
             context,
         )?;
     }
+    Ok(init)
+}
+
+/// Sends the request, or its next hop.
+fn start(context: &mut Context, this: &JsValue) -> JsResult<()> {
+    let (session, url, method, headers, body, flags) = with_req(this, context, |req| {
+        req.started = true;
+        let body = (!req.body.is_empty() && !matches!(req.method.as_str(), "GET" | "HEAD"))
+            .then(|| req.body.clone());
+        (
+            Arc::clone(&req.session),
+            req.url.clone(),
+            req.method.clone(),
+            req.headers.clone(),
+            body,
+            (req.bypass, req.cookies),
+        )
+    })?;
+    let init = fetch_init(context, &method, &headers, body)?;
     let controller = native::construct_global(context, "AbortController", &[])?;
     init.set(
         js_string!("signal"),
@@ -612,6 +640,18 @@ fn redirected(
         let error = define::error("Redirect was cancelled").into_opaque(context)?;
         return die(context, this, Some(error));
     }
+    next_hop(context, this, next, new_method, to_get)
+}
+
+/// Goes on to `next` by `method`, a `GET` without body if `to_get`, or ends the request that has
+/// been redirected too often.
+fn next_hop(
+    context: &mut Context,
+    this: &JsValue,
+    next: String,
+    method: String,
+    to_get: bool,
+) -> JsResult<()> {
     let too_many = with_req(this, context, |req| {
         req.redirects += 1;
         req.url = next;
@@ -620,7 +660,7 @@ fn redirected(
             req.headers
                 .retain(|(lower, _, _)| !lower.starts_with("content-"));
         }
-        req.method = new_method;
+        req.method = method;
         req.redirects > MAX_REDIRECTS
     })?;
     if too_many {

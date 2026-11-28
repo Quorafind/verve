@@ -202,22 +202,16 @@ fn ask(context: &mut Context, handler: &JsObject, details: JsObject) -> Option<A
     }
 }
 
-/// Makes the window: the features and the handler's options over the opener's preferences, then
-/// `did-create-window`, then the load.
-fn create(
+/// The options of the new window: the features, and the handler's options over them, with the
+/// preferences the opener hands down.
+fn window_options(
     context: &mut Context,
     opener: &Rc<WindowRecord>,
-    allowed: Allowed,
-    (url, name, features, disposition): (String, String, String, &str),
-) -> JsResult<()> {
-    let state = shared(context);
-    let class = state
-        .window_class
-        .borrow()
-        .clone()
-        .ok_or_else(define::destroyed)?;
+    allowed: &Allowed,
+    features: &str,
+) -> JsResult<JsObject> {
     let options = native::object(context);
-    for (key, feature) in feature_options(&features) {
+    for (key, feature) in feature_options(features) {
         let value: JsValue = match feature {
             Feature::Number(number) => number.into(),
             Feature::Flag(flag) => flag.into(),
@@ -234,6 +228,24 @@ fn create(
         }
     }
     options.set(js_string!("webPreferences"), preferences, false, context)?;
+    Ok(options)
+}
+
+/// Makes the window: the features and the handler's options over the opener's preferences, then
+/// `did-create-window`, then the load.
+fn create(
+    context: &mut Context,
+    opener: &Rc<WindowRecord>,
+    allowed: Allowed,
+    (url, name, features, disposition): (String, String, String, &str),
+) -> JsResult<()> {
+    let state = shared(context);
+    let class = state
+        .window_class
+        .borrow()
+        .clone()
+        .ok_or_else(define::destroyed)?;
+    let options = window_options(context, opener, &allowed, &features)?;
     let window = class.construct(&[options.clone().into()], None, context)?;
     let Some(record) =
         window_id_of(&window.clone().into(), context).and_then(|id| state.windows.live(id))

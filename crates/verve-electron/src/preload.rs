@@ -17,7 +17,6 @@ use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, Source, js_stri
 use verve::native::{self, arg};
 use verve::vfs::Overlay;
 use verve::{MAIN_WORLD, Runtime, WorldId, current_world};
-use verve_dom::Document;
 
 use crate::api::ipc_renderer::Outbox;
 use crate::api::{context_bridge, ipc_renderer, web_frame, web_utils};
@@ -70,10 +69,16 @@ pub(crate) fn setup(context: &Context) -> Rc<Setup> {
         .expect("a page is set up before its scripts run")
 }
 
-/// Whether the page's scripts see Node: `nodeIntegration`, no isolation to keep it in the
-/// preload's world, and no sandbox (which switches `nodeIntegration` off, as Electron's does).
+/// Whether `nodeIntegration` is in force: it is asked for and the sandbox, which switches it off
+/// as Electron's does, is not.
+pub(crate) fn node_allowed(prefs: &WebPreferences) -> bool {
+    prefs.node_integration && !prefs.sandbox
+}
+
+/// Whether the page's scripts see Node: `nodeIntegration` and no isolation to keep it in the
+/// preload's world.
 pub(crate) fn page_has_node(prefs: &WebPreferences) -> bool {
-    prefs.node_integration && !prefs.context_isolation && !prefs.sandbox
+    node_allowed(prefs) && !prefs.context_isolation
 }
 
 /// Whether the workers of the page have Node: `nodeIntegrationInWorker` of a page that has
@@ -81,17 +86,23 @@ pub(crate) fn page_has_node(prefs: &WebPreferences) -> bool {
 /// 39.8.10: a worker has Node under `contextIsolation: true` too). A preload gives its page's
 /// worlds Node but not its workers.
 pub(crate) fn workers_have_node(prefs: &WebPreferences) -> bool {
-    prefs.node_integration && prefs.node_integration_in_worker && !prefs.sandbox
+    node_allowed(prefs) && prefs.node_integration_in_worker
+}
+
+/// Whether Node runs in the page's realm at all: with `nodeIntegration` or a preload, and no
+/// sandbox (`page_has_node` only decides what the page's own scripts see: a preload's world has
+/// Node in the same realm as a page that has none). A sandboxed preload gets the limited
+/// `require` and `process`.
+pub(crate) fn node_in_realm(prefs: &WebPreferences) -> bool {
+    !prefs.sandbox && (prefs.node_integration || prefs.preload.is_some())
 }
 
 /// What a page's realm may do beyond the page itself: every network, as Chromium's renderer
-/// reaches any, and more only where Node runs in it: with `nodeIntegration` or a preload, and no
-/// sandbox (`page_has_node` only decides what the page's own scripts see: a preload's world has
-/// Node in the same realm as a page that has none). A page without Node gets no listening sockets, no raw DNS, and no file it may read or
-/// write: the realm's default is `verve run`'s, the disk. (Its own `file:` scripts are the
-/// document's to load, by `set_local_modules`.)
+/// reaches any, and more only where [`node_in_realm`]. A page without Node gets no listening
+/// sockets, no raw DNS, and no file it may read or write: the realm's default is `verve run`'s,
+/// the disk. (Its own `file:` scripts are the document's to load, by `set_local_modules`.)
 pub(crate) fn permissions_for(prefs: &WebPreferences) -> verve::Permissions {
-    if !prefs.sandbox && (prefs.node_integration || prefs.preload.is_some()) {
+    if node_in_realm(prefs) {
         return verve::Permissions::all();
     }
     verve::Permissions {
@@ -220,7 +231,6 @@ pub(crate) fn renderer_info() -> verve::ProcessInfo {
 /// [`run`] then runs the preload when the document starts to load.
 pub(crate) fn prepare(
     runtime: &mut Runtime,
-    document: &Document,
     prefs: &WebPreferences,
     outbox: &Outbox,
     overlay: Option<Arc<dyn Overlay>>,
@@ -250,7 +260,7 @@ pub(crate) fn prepare(
         .is_some_and(|path| path.is_absolute())
         && prefs.context_isolation
     {
-        match document.create_world(runtime) {
+        match verve_dom::create_world(runtime.context()) {
             Ok(world) => setup.preload_world.set(world),
             Err(error) => {
                 crate::log::stderr!("electron: the preload's world could not be made: {error}")
@@ -380,15 +390,8 @@ fn read_source(path: &Path, overlay: Option<&dyn Overlay>) -> Result<String, Str
     String::from_utf8(bytes).map_err(|_| "the preload is not UTF-8 text".to_owned())
 }
 
-fn execute(
-    runtime: &mut Runtime,
-    setup: &Setup,
-    path: &Path,
-    source: &str,
-) -> Result<(), (String, String)> {
-    let sandboxed = setup.prefs.sandbox;
-    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    // The page's own `process` was described with the page; an isolated world's is new.
+/// The page's own `process` was described with the page; an isolated world's is new.
+fn describe_isolated_world(runtime: &mut Runtime, setup: &Setup) -> Result<(), (String, String)> {
     if setup.preload_world.get() != MAIN_WORLD {
         runtime
             .set_process_info(renderer_info())
@@ -396,6 +399,18 @@ fn execute(
         let context = runtime.context();
         describe_process(context, &setup.prefs).map_err(|e| error_parts(&e, context))?;
     }
+    Ok(())
+}
+
+fn execute(
+    runtime: &mut Runtime,
+    setup: &Setup,
+    path: &Path,
+    source: &str,
+) -> Result<(), (String, String)> {
+    let sandboxed = !node_in_realm(&setup.prefs);
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    describe_isolated_world(runtime, setup)?;
     let context = runtime.context();
     let fail = |error: boa_engine::JsError, cx: &mut Context| error_parts(&error, cx);
     let exports = native::object(context);
@@ -498,6 +513,12 @@ fn sandbox_process(context: &mut Context, full: &JsObject) -> JsResult<JsObject>
         limited.set(JsString::from(name), value, false, context)?;
     }
     limited.set(js_string!("sandboxed"), true, false, context)?;
+    sandbox_process_methods(context, &limited)?;
+    Ok(limited)
+}
+
+/// The own state and the methods of a sandboxed `process`, which answer nothing of a process.
+fn sandbox_process_methods(context: &mut Context, limited: &JsObject) -> JsResult<()> {
     let none = |_: &JsValue, _: &[JsValue], _: &mut Context| Ok(JsValue::undefined());
     let numbers = |_: &JsValue, _: &[JsValue], cx: &mut Context| {
         let record = native::object(cx);
@@ -529,7 +550,7 @@ fn sandbox_process(context: &mut Context, full: &JsObject) -> JsResult<JsObject>
     )?;
     native::exports(
         context,
-        &limited,
+        limited,
         &[
             ("crash", 0, none),
             ("hang", 0, none),
@@ -551,7 +572,7 @@ fn sandbox_process(context: &mut Context, full: &JsObject) -> JsResult<JsObject>
             ("uptime", 0, |_, _, _| Ok(JsValue::from(0))),
         ],
     )?;
-    Ok(limited)
+    Ok(())
 }
 
 /// The sandboxed preload's `require`: `electron` and a few Node modules, and an error for the rest.

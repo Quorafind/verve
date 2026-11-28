@@ -42,19 +42,15 @@ pub(crate) fn default_id(context: &Context) -> SessionId {
 
 /// The object of `session`, made the first time, with `'session-created'` told to the app.
 pub(crate) fn object_of(context: &mut Context, session: &Arc<Session>) -> JsResult<JsObject> {
-    let state = super::shared(context);
-    if let Some(found) = state.net.objects.sessions.borrow().get(&session.id()) {
-        return Ok(found.clone());
+    let (made, new) = define::session_instance(
+        context,
+        session.id(),
+        |state| &state.net.objects.sessions,
+        session_class,
+    )?;
+    if new {
+        app::emit_quietly(context, "session-created", &[made.clone().into()]);
     }
-    let class = session_class(context)?;
-    let made = class.construct(&[session.id().into()], None, context)?;
-    state
-        .net
-        .objects
-        .sessions
-        .borrow_mut()
-        .insert(session.id(), made.clone());
-    app::emit_quietly(context, "session-created", &[made.clone().into()]);
     Ok(made)
 }
 

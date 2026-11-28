@@ -318,6 +318,22 @@ impl Jar {
     }
 }
 
+/// The domain a cookie is for, and whether it is for `host` alone; `None` when `host` may not set
+/// the `Domain` it asks for.
+fn scope_of(parsed: &cookie::Cookie, host: &str) -> Option<(String, bool)> {
+    match parsed.domain().filter(|d| !d.is_empty()) {
+        None => Some((host.to_owned(), true)),
+        Some(domain) => {
+            let domain = domain.to_ascii_lowercase();
+            let single = !domain.contains('.') && domain != host;
+            if !domain_match(host, &domain) || single {
+                return None;
+            }
+            Some((domain, false))
+        }
+    }
+}
+
 /// The cookie a `Set-Cookie` line makes of itself for `url`, or `None` when it is refused.
 fn parse(url: &Url, line: &str, source: Source, cross_site: bool, now: f64) -> Option<Cookie> {
     let parsed = cookie::Cookie::parse(line.trim()).ok()?;
@@ -330,17 +346,7 @@ fn parse(url: &Url, line: &str, source: Source, cross_site: bool, now: f64) -> O
     if (source == Source::Script && http_only) || (secure && !secure_transport(url, &host)) {
         return None;
     }
-    let (domain, host_only) = match parsed.domain().filter(|d| !d.is_empty()) {
-        None => (host.clone(), true),
-        Some(domain) => {
-            let domain = domain.to_ascii_lowercase();
-            let single = !domain.contains('.') && domain != host;
-            if !domain_match(&host, &domain) || single {
-                return None;
-            }
-            (domain, false)
-        }
-    };
+    let (domain, host_only) = scope_of(&parsed, &host)?;
     let path = match parsed.path() {
         Some(path) if path.starts_with('/') => path.to_owned(),
         _ => default_path(url),
