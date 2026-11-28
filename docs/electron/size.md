@@ -598,3 +598,15 @@ each notch at once where Chromium eases it in over ~100 ms, and a `:hover` rule 
 engine and 3.2 ms through the renderer (the first hover after a scroll still places the page: ~105 ms); on a real window, ten wheel notches
 with the pointer over hovered rows end at 1.20 s against 2.96 s before (1.15 s with no hover rule; Electron 39.8.10 eases them in and ends at
 1.38 s). A text edit beside 1500 atomic inlines went from 353 ms to 24 ms; a plain text edit is 17.7 ms (p95 20.7); idle 0 ms in 10 s.
+
+## P33: incremental rendering (phase 4, second half)
+
+`electron/p33-phase4b` merged on `docs/electron-plan` on its base be9573782 (38,780,416 bytes): the release `electron.exe` is 38,823,424
+bytes, +43,008 bytes, so phase 4 is +61,440 bytes against its 40 KiB (40,960): **20,480 bytes over, accepted by the coordinator**. The two
+large pieces are each a measured win that no smaller change gave: the in-place text edit (`edit.rs`, the text chunk repaint and the patched
+tables: a text edit on list2000 went from 17.7 to 7.7–9.8 ms p50, from 271 ms before P33) and Chromium's smooth wheel (`Smooth`/`Glides`,
+shared by the shell and the renderer: on a real window ten notches give 26, 82, 134, 173, 224 … and end at 1.34 s against Electron
+39.8.10's 1, 31, 74, 117, 172 … and 1.38 s). Three review rounds took the duplicated glide tables out; the rest is features. The cap
+(41,943,040) leaves 3,119,616 bytes. Other benchmarks (release, p50): a hover 3.1 ms and the first hover after a scroll 2.6 ms (each
+maximum is the cold first iteration, ~105 ms), a frame of a glide 0.55 ms (3.0 ms when the page's `scroll` handler reads a rect), a text
+edit beside 1500 atomic inlines 16.2 ms, idle 16 ms of CPU in 10 s. Not done: floats on the warm path and wheel latching (「状态」).
