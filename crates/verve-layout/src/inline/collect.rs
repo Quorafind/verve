@@ -312,7 +312,6 @@ impl<'a> Collector<'a> {
             bullet: symbol.map(|symbol| Bullet {
                 symbol,
                 ascent: style.metrics.ascent,
-                color: style.color,
                 rtl: style.rtl,
             }),
             style,
