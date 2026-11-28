@@ -465,19 +465,27 @@ fn numbers(args: &[Amount]) -> Option<(Amount, Vec<f32>)> {
     Some((first, out))
 }
 
+/// A plain number: `2`, `0.5`, `-1`; not `inf`, not `NaN`, not one with a unit.
+pub fn number(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok().filter(|n| n.is_finite())
+}
+
 /// A number and its unit split apart: `45deg` as `(45, Unit::Angle(1.))`.
 fn dimension(token: &str) -> Option<(f32, Unit)> {
-    let finite = |text: &str| text.parse::<f32>().ok().filter(|n| n.is_finite());
     let token = token.trim();
-    if let Some(number) = finite(token) {
+    if let Some(number) = number(token) {
         return Some((number, Unit::Number));
     }
     // The unit is the letters at the end, so that the `e` of `1e2deg` stays in the number.
     let split = token
         .trim_end_matches(|c: char| c.is_ascii_alphabetic())
         .len();
-    let number = finite(&token[..split])?;
-    Some((number, unit(&token[split..])?))
+    let digits = &token[..split];
+    // The unit touches its number (CSS Syntax 3 section 4.3.3), which `number` would not insist on.
+    if digits.ends_with(char::is_whitespace) {
+        return None;
+    }
+    Some((number(digits)?, unit(&token[split..])?))
 }
 
 /// An angle in degrees: a number and one of the angle units (`45deg`, `100grad`, `1.5708rad`,
@@ -539,6 +547,9 @@ mod tests {
         assert_eq!(angle("1e2deg"), Some(100.));
         assert_eq!(angle("0.25turn"), Some(90.));
         assert_eq!(angle("5"), None);
+        assert_eq!(angle("45 deg"), None);
+        assert_eq!(angle("45\tdeg"), None);
+        assert_eq!(angle("45deg "), Some(45.));
         assert_eq!(angle("1e39deg"), None);
     }
 
