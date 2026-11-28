@@ -407,11 +407,27 @@ pub(crate) fn on_wheel(state: &mut DomState, (x, y): (f32, f32), lines: i32) -> 
     true
 }
 
-const WHITE: u32 = 0x00ff_ffff;
-const INK: u32 = 0x0000_0000;
-const GREY: u32 = 0x0080_8080;
+pub(crate) const WHITE: u32 = 0x00ff_ffff;
+pub(crate) const INK: u32 = 0x0000_0000;
+pub(crate) const GREY: u32 = 0x0080_8080;
 const BORDER: u32 = 0x0076_7676;
-const HIGHLIGHT: u32 = 0x0000_78d7;
+pub(crate) const HIGHLIGHT: u32 = 0x0000_78d7;
+
+/// The box of a pop-up over the page, at `rect`: white, bordered, in the controls' text size.
+/// Both the select's pop-up and the value pickers draw in one.
+pub(crate) fn frame(rect: Rect) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(rect.x))
+        .top(px(rect.y))
+        .w(px(rect.width))
+        .h(px(rect.height))
+        .bg(rgb(WHITE))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .text_size(px(13.3333))
+        .overflow_hidden()
+}
 
 /// The layer that draws the pop-up over the page: a bordered box of rows, the active one in the
 /// accent colour with white text.
@@ -444,19 +460,7 @@ pub(crate) fn layer(popup: &Popup) -> impl IntoElement + use<> {
             }
         })
         .collect();
-    let boxed = div()
-        .absolute()
-        .left(px(popup.rect.x))
-        .top(px(popup.rect.y))
-        .w(px(popup.rect.width))
-        .h(px(popup.rect.height))
-        .bg(rgb(WHITE))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .text_size(px(13.3333))
-        .line_height(px(ROW))
-        .overflow_hidden()
-        .children(rows);
+    let boxed = frame(popup.rect).line_height(px(ROW)).children(rows);
     deferred(boxed).with_priority(100)
 }
 
