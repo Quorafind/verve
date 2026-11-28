@@ -83,21 +83,7 @@ impl RendererGuest {
         prefs: WebPreferences,
     ) -> Self {
         let dark = hub.dark();
-        let mut runtime = Runtime::new();
-        runtime.set_permissions(preload::permissions_for(&prefs));
-        // A page's workers are new realms: they have Node only where `webPreferences` say so,
-        // and not because the page's own realm keeps it for a preload.
-        runtime.set_workers_node(preload::workers_have_node(&prefs));
-        runtime.set_vfs(hub.overlay());
-        // A page without Node resolves its modules as a browser does.
-        runtime.set_web_modules(!preload::page_has_node(&prefs));
-        api::install_page(
-            &mut runtime,
-            Arc::clone(hub),
-            (contents, generation),
-            &prefs,
-        )
-        .expect("a page's electron module installs");
+        let mut runtime = Self::runtime_for(hub, (contents, generation), &prefs);
         let outbox = api::ipc_renderer::outbox(runtime.context());
         set_up_process(&mut runtime, &outbox);
         let network = renderer_net::install(&mut runtime, hub, &prefs, &outbox);
@@ -145,6 +131,22 @@ impl RendererGuest {
             said_wants_frame: false,
             timers_ran: Instant::now(),
         }
+    }
+
+    /// The realm of a page made with `prefs`: what it may do, how its modules resolve, and its
+    /// `electron` module.
+    fn runtime_for(hub: &Arc<Hub>, page: (ContentsId, u64), prefs: &WebPreferences) -> Runtime {
+        let mut runtime = Runtime::new();
+        runtime.set_permissions(preload::permissions_for(prefs));
+        // A page's workers are new realms: they have Node only where `webPreferences` say so,
+        // and not because the page's own realm keeps it for a preload.
+        runtime.set_workers_node(preload::workers_have_node(prefs));
+        runtime.set_vfs(hub.overlay());
+        // A page without Node resolves its modules as a browser does.
+        runtime.set_web_modules(!preload::page_has_node(prefs));
+        api::install_page(&mut runtime, Arc::clone(hub), page, prefs)
+            .expect("a page's electron module installs");
+        runtime
     }
 
     /// The page's `webContents.id`.
