@@ -45,3 +45,6 @@ path = "src/bin/verve-dom.rs"
 
 [dev-dependencies]
 verve = { path = "../..", default-features = false, features = ["npm"] }
+
+[lints]
+workspace = true

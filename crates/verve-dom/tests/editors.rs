@@ -10,6 +10,11 @@
 //! character 8 pixels wide, in a column 800 pixels wide. It is laid out again after each key,
 //! since CodeMirror reads the boxes it needs after each update.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers outside a `#[test]` build fixtures; a failure there is the test failing"
+)]
+
 mod common;
 
 use std::path::{Path, PathBuf};

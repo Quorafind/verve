@@ -2,6 +2,10 @@
 //! is handed. Chrome's reference images are not committed yet (see the package's status), so
 //! these compare against values worked out from the HTML specification.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers outside a `#[test]` build fixtures; a failure there is the test failing"
+)]
 #![cfg(feature = "canvas")]
 #![allow(clippy::unwrap_used)]
 
