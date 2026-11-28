@@ -46,7 +46,7 @@ static PROBES: Mutex<Vec<(String, Probe)>> = Mutex::new(Vec::new());
 static WRITING: Mutex<()> = Mutex::new(());
 
 /// How long a [`Source`] waits before it is due again.
-const REFRESH: Duration = Duration::from_millis(900);
+const REFRESH: Duration = Duration::from_millis(200);
 
 /// Starts the trace if `VERVE_TRACE_MEMORY` asks for it. Call it first in `main`.
 pub fn init() {
@@ -71,6 +71,12 @@ pub fn init() {
             // The first line is as early as the thread runs, to see what the process holds before
             // the app does anything.
             sample("start");
+            // Every quarter second for the first six, to catch what a page's first layout takes
+            // and gives back; then every second.
+            for _ in 0..24 {
+                std::thread::sleep(Duration::from_millis(250));
+                sample("tick");
+            }
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 sample("tick");

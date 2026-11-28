@@ -7,7 +7,8 @@
 pub(crate) fn process() -> Vec<(String, u64)> {
     let mut out = Vec::new();
     counters(&mut out);
-    out.push(("threads".into(), threads()));
+    let count = threads(&mut out);
+    out.push(("threads".into(), count));
     heaps(&mut out);
     working_set(&mut out);
     out
@@ -37,15 +38,20 @@ fn counters(out: &mut Vec<(String, u64)>) {
     out.push(("private".into(), c.PrivateUsage as u64));
 }
 
-/// How many threads the process has.
+/// How many threads the process has, and (as `thr_<name>`) how many of each name: the name the
+/// thread gave itself, without its trailing number, or `@<module>` of its start address when it
+/// has none (a thread a driver or the system made).
 #[cfg(windows)]
-fn threads() -> u64 {
+fn threads(out: &mut Vec<(String, u64)>) -> u64 {
+    use std::collections::BTreeMap;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
+    let mut names: BTreeMap<String, u64> = BTreeMap::new();
+    let mut count = 0;
     // SAFETY: a snapshot handle, closed below; the entry is sized as the calls need.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -55,16 +61,84 @@ fn threads() -> u64 {
         let me = GetCurrentProcessId();
         let mut entry: THREADENTRY32 = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-        let mut count = 0;
         let mut more = Thread32First(snapshot, &mut entry) != 0;
         while more {
             if entry.th32OwnerProcessID == me {
                 count += 1;
+                *names.entry(thread_kind(entry.th32ThreadID)).or_default() += 1;
             }
             more = Thread32Next(snapshot, &mut entry) != 0;
         }
         CloseHandle(snapshot);
-        count
+    }
+    out.extend(
+        names
+            .into_iter()
+            .map(|(name, n)| (format!("thr_{name}"), n)),
+    );
+    count
+}
+
+/// What a thread calls itself, without a trailing number, or the module its code started in.
+///
+/// # Safety
+///
+/// Only calls the system with handles it makes and closes.
+#[cfg(windows)]
+unsafe fn thread_kind(id: u32) -> String {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetThreadDescription, OpenThread,
+    };
+
+    type Query = unsafe extern "system" fn(isize, u32, *mut usize, u32, *mut u32) -> i32;
+
+    // SAFETY: handles are closed; the description is freed with `LocalFree`; the query's
+    // signature is `NtQueryInformationThread`'s.
+    unsafe {
+        let thread = OpenThread(0x0040 | 0x0800, 0, id);
+        if thread.is_null() {
+            return "unreadable".into();
+        }
+        let mut text = std::ptr::null_mut();
+        let mut name = String::new();
+        if GetThreadDescription(thread, &mut text) >= 0 && !text.is_null() {
+            let mut len = 0;
+            while *text.add(len) != 0 {
+                len += 1;
+            }
+            name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast());
+        }
+        let kind = if name.is_empty() {
+            let mut start = 0usize;
+            let query = GetProcAddress(
+                GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
+                c"NtQueryInformationThread".as_ptr().cast(),
+            );
+            let found = query.is_some_and(|query| {
+                let query: Query = std::mem::transmute(query);
+                let mut got = 0;
+                query(
+                    thread as isize,
+                    9,
+                    &mut start,
+                    size_of::<usize>() as u32,
+                    &mut got,
+                ) >= 0
+            });
+            if found {
+                format!("@{}", module_of(GetCurrentProcess(), start as *mut _))
+            } else {
+                "@unknown".into()
+            }
+        } else {
+            name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-' || c == ' ')
+                .replace(' ', "_")
+        };
+        CloseHandle(thread);
+        kind
     }
 }
 
@@ -264,7 +338,7 @@ fn working_set(out: &mut Vec<(String, u64)>) {
     }
     let mut modules: Vec<(String, u64)> = by_module.into_iter().collect();
     modules.sort_by_key(|(name, bytes)| (std::cmp::Reverse(*bytes), name.clone()));
-    for (name, bytes) in modules.into_iter().take(6) {
+    for (name, bytes) in modules.into_iter().take(15) {
         out.push((format!("ws_dll_{name}"), bytes));
     }
 }
