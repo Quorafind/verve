@@ -75,98 +75,106 @@ pub(super) const STYLE_METHODS: &[Method] = &[
 pub fn style_proxy(context: &mut Context, id: NodeId) -> JsResult<JsValue> {
     let target = native_instance(context, "CSSStyleDeclaration", Kind::Style, id);
     let proxy = JsProxyBuilder::new(target)
-        .get(|_, args, cx| {
-            let target = arg(args, 0);
-            let key = arg(args, 1);
-            let Some(name) = key.as_string() else {
-                return match target.as_object() {
-                    Some(object) => object.get(key.to_property_key(cx)?, cx),
-                    None => Ok(JsValue::undefined()),
-                };
-            };
-            let name = name.to_std_string_escaped();
-            let id = handle_of(&target, Kind::Style).unwrap_or_default();
-            if STYLE_METHODS.iter().any(|(m, _, _)| *m == name)
-                || name == "constructor"
-                || name == "toString"
-            {
-                let method = get(&target, &name, cx)?;
-                if name == "constructor" {
-                    return Ok(method);
-                }
-                return call_method(&method, "bind", &[target], cx);
-            }
-            match name.as_str() {
-                "cssText" => {
-                    return Ok(js_text(&read_dom(cx, |dom| {
-                        dom.get_attr(id, "style").unwrap_or_default()
-                    })));
-                }
-                "length" => {
-                    return Ok(read_dom(cx, |dom| dom.get(id).map_or(0, |n| n.style.len())).into());
-                }
-                "parentRule" => return Ok(JsValue::null()),
-                _ => {}
-            }
-            if let Ok(index) = name.parse::<usize>() {
-                return Ok(read_dom(cx, |dom| {
-                    dom.get(id)
-                        .and_then(|n| n.style.get(index).map(|(k, _)| k.clone()))
-                })
-                .map_or(JsValue::undefined(), |k| js_text(&k)));
-            }
-            let property = if name.contains('-') {
-                name
-            } else {
-                css_name(&name)
-            };
-            Ok(js_text(&read_dom(cx, |dom| {
-                dom.get(id)
-                    .and_then(|n| n.style_value(&property))
-                    .unwrap_or("")
-                    .to_owned()
-            })))
-        })
-        .set(|_, args, cx| {
-            let target = arg(args, 0);
-            let Some(name) = arg(args, 1).as_string() else {
-                return Ok(true.into());
-            };
-            let name = name.to_std_string_escaped();
-            let id = handle_of(&target, Kind::Style).unwrap_or_default();
-            let value = arg(args, 2);
-            let value = if value.is_null_or_undefined() {
-                String::new()
-            } else {
-                text_of(&value, cx)?
-            };
-            if name == "cssText" {
-                with_dom(cx, |dom| dom.set_attr(id, "style", &value));
-            } else {
-                let property = if name.contains('-') {
-                    name
-                } else {
-                    css_name(&name)
-                };
-                // A value with its own `!important` is not one `style.x` takes.
-                if !value.to_ascii_lowercase().contains("!important") {
-                    with_dom(cx, |dom| dom.set_style(id, &property, value.trim()));
-                }
-            }
-            Ok(true.into())
-        })
-        .has(|_, args, _| {
-            let Some(name) = arg(args, 1).as_string() else {
-                return Ok(false.into());
-            };
-            let name = name.to_std_string_escaped();
-            Ok(
-                (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-                    .into(),
-            )
-        })
+        .get(style_get)
+        .set(style_set)
+        .has(style_has)
         .build(context)?;
     Ok(JsObject::from(proxy).into())
+}
+
+/// A property's name as the arena keeps it: `backgroundColor` is `background-color`, and a name
+/// with a dash is a CSS one already.
+fn css_property(name: String) -> String {
+    if name.contains('-') {
+        name
+    } else {
+        css_name(&name)
+    }
+}
+
+/// The proxy's `get` trap: a method, `cssText`, `length`, an index or a property by its name.
+fn style_get(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let target = arg(args, 0);
+    let key = arg(args, 1);
+    let Some(name) = key.as_string() else {
+        return match target.as_object() {
+            Some(object) => object.get(key.to_property_key(cx)?, cx),
+            None => Ok(JsValue::undefined()),
+        };
+    };
+    let name = name.to_std_string_escaped();
+    let id = handle_of(&target, Kind::Style).unwrap_or_default();
+    if STYLE_METHODS.iter().any(|(m, _, _)| *m == name)
+        || name == "constructor"
+        || name == "toString"
+    {
+        let method = get(&target, &name, cx)?;
+        if name == "constructor" {
+            return Ok(method);
+        }
+        return call_method(&method, "bind", &[target], cx);
+    }
+    match name.as_str() {
+        "cssText" => {
+            return Ok(js_text(&read_dom(cx, |dom| {
+                dom.get_attr(id, "style").unwrap_or_default()
+            })));
+        }
+        "length" => {
+            return Ok(read_dom(cx, |dom| dom.get(id).map_or(0, |n| n.style.len())).into());
+        }
+        "parentRule" => return Ok(JsValue::null()),
+        _ => {}
+    }
+    if let Ok(index) = name.parse::<usize>() {
+        return Ok(read_dom(cx, |dom| {
+            dom.get(id)
+                .and_then(|n| n.style.get(index).map(|(k, _)| k.clone()))
+        })
+        .map_or(JsValue::undefined(), |k| js_text(&k)));
+    }
+    let property = css_property(name);
+    Ok(js_text(&read_dom(cx, |dom| {
+        dom.get(id)
+            .and_then(|n| n.style_value(&property))
+            .unwrap_or("")
+            .to_owned()
+    })))
+}
+
+/// The proxy's `set` trap: `cssText`, or one property.
+fn style_set(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let target = arg(args, 0);
+    let Some(name) = arg(args, 1).as_string() else {
+        return Ok(true.into());
+    };
+    let name = name.to_std_string_escaped();
+    let id = handle_of(&target, Kind::Style).unwrap_or_default();
+    let value = arg(args, 2);
+    let value = if value.is_null_or_undefined() {
+        String::new()
+    } else {
+        text_of(&value, cx)?
+    };
+    if name == "cssText" {
+        with_dom(cx, |dom| dom.set_attr(id, "style", &value));
+    } else {
+        let property = css_property(name);
+        // A value with its own `!important` is not one `style.x` takes.
+        if !value.to_ascii_lowercase().contains("!important") {
+            with_dom(cx, |dom| dom.set_style(id, &property, value.trim()));
+        }
+    }
+    Ok(true.into())
+}
+
+/// The proxy's `has` trap: a name that could be a property.
+fn style_has(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    let Some(name) = arg(args, 1).as_string() else {
+        return Ok(false.into());
+    };
+    let name = name.to_std_string_escaped();
+    Ok((!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).into())
 }
 
 /// An element's `dataset`: `data-*` attributes by their camel-cased names.
