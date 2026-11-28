@@ -61,19 +61,13 @@ pub(crate) struct Objects {
 
 /// The `webRequest` of `session`, made the first time.
 pub(crate) fn object_of(context: &mut Context, session: &Arc<Session>) -> JsResult<JsObject> {
-    let state = super::shared(context);
-    if let Some(found) = state.net.web.by_session.borrow().get(&session.id()) {
-        return Ok(found.clone());
-    }
-    let class = web_request_class(context)?;
-    let made = class.construct(&[session.id().into()], None, context)?;
-    state
-        .net
-        .web
-        .by_session
-        .borrow_mut()
-        .insert(session.id(), made.clone());
-    Ok(made)
+    Ok(define::session_instance(
+        context,
+        session.id(),
+        |state| &state.net.web.by_session,
+        web_request_class,
+    )?
+    .0)
 }
 
 fn web_request_class(context: &mut Context) -> JsResult<JsObject> {
