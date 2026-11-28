@@ -124,6 +124,7 @@ struct InPlace {
 /// Lays the tree out, as the span `settle` says.
 fn settled(tree: &mut BoxTree) -> Laid {
     let _span = trace::span("layout", "settle");
+    let _tag = verve::alloc_tag::scope(verve::alloc_tag::SETTLE);
     settle(tree)
 }
 
@@ -269,6 +270,7 @@ impl LayoutEngine {
                         .all(|(index, props)| calm(&state.tree.boxes[*index].props, props));
                     for (index, props) in patches {
                         state.tree.boxes[index].props = props;
+                        state.tree.boxes[index].shed_style();
                     }
                     state.adopt(snapshot, key);
                     let moved = state.moved_by(snapshot);
@@ -287,10 +289,17 @@ impl LayoutEngine {
             }
         }
         let _layout = trace::span("layout", "layout");
-        let mut tree = build(snapshot, &self.measurer, &self.fonts);
+        // A whole new tree is made from the snapshot alone: the old state is of use only for the
+        // list it drew (chunks that did not change are kept from it). Letting the rest go first
+        // keeps the peak at one tree and its tables, not two.
+        let before = self.state.take().map(|state| state.list);
+        let mut tree = {
+            let _tag = verve::alloc_tag::scope(verve::alloc_tag::TREE);
+            build(snapshot, &self.measurer, &self.fonts)
+        };
         self.stats.relayout_nodes = tree.boxes.len();
-        let before = self.state.as_ref().map(|state| state.list.clone());
         let laid = settled(&mut tree);
+        let _tag = verve::alloc_tag::scope(verve::alloc_tag::PLACE_LIST);
         self.lay_out(snapshot, key, (tree, laid), before, None)
     }
 
@@ -1172,6 +1181,56 @@ impl LayoutEngine {
         self.state
             .as_ref()
             .map_or_else(Arc::default, |state| state.list.clone())
+    }
+
+    /// What the engine holds, as `(name, count or bytes)` pairs for a host's memory trace: the
+    /// document it was laid out from, the boxes, the display list (its items counted by their
+    /// own size, not what they point to) and the cache of shaped runs. Changes nothing.
+    pub fn memory(&self) -> Vec<(&'static str, u64)> {
+        use crate::display_list::PaintItem;
+        let (runs, run_bytes) = self.shapes.memory();
+        let mut out = vec![
+            ("shaped_runs", runs as u64),
+            ("shaped_run_bytes", run_bytes as u64),
+        ];
+        let Some(state) = &self.state else {
+            return out;
+        };
+        let list = &state.list;
+        let styles = state.snapshot.styles.memory();
+        let canvas: usize = state
+            .snapshot
+            .canvases
+            .values()
+            .map(|c| c.pixels.len())
+            .sum();
+        let held: usize = state.snapshot.images.values().map(|i| i.bytes.len()).sum();
+        out.extend([
+            ("dom_nodes", state.snapshot.dom.len() as u64),
+            ("style_nodes", styles.nodes),
+            ("style_maps", styles.maps),
+            ("style_distinct", styles.distinct),
+            ("style_entries", styles.entries),
+            ("style_bytes", styles.bytes),
+            ("style_distinct_bytes", styles.distinct_bytes),
+            ("boxes", state.tree.boxes.len() as u64),
+            (
+                "box_bytes",
+                std::mem::size_of_val(state.tree.boxes.as_slice()) as u64,
+            ),
+            ("holders", state.tree.holders.len() as u64),
+            ("items", list.items.len() as u64),
+            (
+                "item_bytes",
+                (list.items.len() * std::mem::size_of::<PaintItem>()) as u64,
+            ),
+            ("chunks", list.chunks.len() as u64),
+            ("rasters", list.rasters.len() as u64),
+            ("vectors", list.vectors.len() as u64),
+            ("canvas_bytes", canvas as u64),
+            ("image_source_bytes", held as u64),
+        ]);
+        out
     }
 
     /// How many style values the page used that layout could not read (see `BoxProps`).

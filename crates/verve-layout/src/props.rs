@@ -188,7 +188,11 @@ pub(crate) struct BoxProps {
     pub translation: Option<Translation>,
     /// `top`, `right`, `bottom`, `left` of a sticky box, in pixels.
     pub sticky: [Option<f32>; 4],
-    pub style: taffy::Style,
+    /// The taffy style, as it was read: what the taffy node was made from. Held while the box is
+    /// built, and by a box whose taffy style layout changes (see [`crate::tree::BoxNode::settled`]);
+    /// for every other box taffy's own copy is the same, and this is `None`
+    /// ([`crate::tree::BoxTree::style_of`]).
+    pub style: Option<Box<taffy::Style>>,
     pub paint: Paint,
     pub input: Input,
     /// A `filter`, `mix-blend-mode`, `isolation: isolate`, `contain: paint` or a `will-change` for
@@ -264,7 +268,7 @@ impl BoxProps {
             overflow: [Clip::Visible; 2],
             translation: None,
             sticky: [None; 4],
-            style: taffy::Style::default(),
+            style: Some(Box::default()),
             paint: Paint::none(),
             input: Input {
                 visible: true,
@@ -302,10 +306,31 @@ impl BoxProps {
         self.overflow[0].clips() || self.overflow[1].clips()
     }
 
+    /// The style, for what builds the box: it is there until the box is built.
+    pub(crate) fn style(&self) -> &taffy::Style {
+        self.style
+            .as_deref()
+            .expect("a box being built has its style")
+    }
+
+    /// The style, to change while the box is built.
+    pub(crate) fn style_mut(&mut self) -> &mut taffy::Style {
+        self.style
+            .as_deref_mut()
+            .expect("a box being built has its style")
+    }
+
     /// Whether `other` is the same box but for its looks: everything but `paint`, `opacity` and
     /// `input` is equal, so laying the box out again would give what it has. Every field is named
     /// here, so one that is added and not named is a compile error rather than a stale layout.
-    pub(crate) fn same_but_looks(&self, other: &BoxProps) -> bool {
+    ///
+    /// `taffy_style` is the taffy node's style, which stands for the style of a box that has let go
+    /// of its own copy.
+    pub(crate) fn same_but_looks(
+        &self,
+        other: &BoxProps,
+        taffy_style: Option<&taffy::Style>,
+    ) -> bool {
         let BoxProps {
             display,
             position,
@@ -316,7 +341,7 @@ impl BoxProps {
             overflow,
             translation,
             sticky,
-            style,
+            style: _,
             paint: _,
             input: _,
             isolated,
@@ -339,7 +364,11 @@ impl BoxProps {
             && *overflow == other.overflow
             && *translation == other.translation
             && *sticky == other.sticky
-            && *style == other.style
+            && self
+                .style
+                .as_deref()
+                .or(taffy_style)
+                .is_some_and(|style| Some(style) == other.style.as_deref())
             && *isolated == other.isolated
             && *contains_fixed == other.contains_fixed
             && *draws_itself == other.draws_itself
@@ -503,7 +532,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         padding_percent: reader.padding_percent,
         centre: crate::controls::centred_line(snapshot, node),
         unsupported: reader.unsupported,
-        style,
+        style: Some(Box::new(style)),
         grid_areas: grid::areas(reader.text_or("grid-template-areas", "none")),
         picture,
         follow,

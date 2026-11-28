@@ -339,7 +339,184 @@ not known: the trace has `resolve_done`, `metrics_done` and `shape_start` for th
 - Not done: the renderer pool (package step 3). The renderer's realm takes 8 ms and is not on the
   critical path, so it would gain nothing today.
 
+## Phase 2b: the memory trace
+
+`VERVE_TRACE_MEMORY=1` (standard error) or `=<file>` (appended to) writes one `verve-mem` line of
+`name=value` pairs at the start of the process, every second, and at exit (`kind=start|tick|exit`,
+`t_ms` since the trace began). Off, each part costs one relaxed atomic read. Bytes unless the name
+says otherwise.
+
+| Pairs | Counted by | What |
+|---|---|---|
+| `ws`, `ws_peak`, `private`, `threads` | the operating system | the process's working set, its peak, private bytes, thread count |
+| `heaps`, `heap_allocated`, `heap_committed` | `HeapSummary` of every process heap | what the allocator has handed out and holds (the default allocator is the process heap) |
+| `ws_exe`, `ws_dll`, `ws_private`, `ws_mapped` | a walk of the address space with `QueryWorkingSetEx` | the working set by kind: the program's own image (the 38 MB `electron.exe`), other images, private memory, mapped files and sections (what the graphics stack shares); `commit_*` is the committed size of each; `ws_dll_<name>` the fifteen biggest other images |
+| `main.*`, `renderer_<id>.*`: `gc_bytes`, `gc_threshold`, `gc_collections`, `gc_nodes`, `gc_unfreed` | `boa_gc::stats()` on the isolate's thread | the isolate's collector heap and where it collects next |
+| `cc_index_entries`, `cc_used_entries`, `cc_pending_entries`, `cc_pending_bytes` | `Runtime::code_cache_memory()` | the code cache pack's index and the entries compiled and not yet written (the pack's code is read an entry at a time and not kept) |
+| `renderer_<id>.`: `dom_nodes`, `boxes`, `holders`, `items`, `item_bytes`, `chunks`, `rasters`, `vectors`, `shaped_runs`, `shaped_run_bytes`, `canvas_bytes`, `image_source_bytes` | `LayoutEngine::memory()` | the document the page was laid out from, the box tree, the display list (items by their own size, not what they point to), layout's cache of shaped runs, the canvases' pixels and the pictures' encoded bytes the snapshot holds |
+| `renderer_<id>.`: `img_decoded(_bytes)`, `img_vectors(_bytes)`, `img_surfaces(_bytes)`, `img_inflight` | `PageImages` | the decoded pictures, SVG texts and canvas surfaces the page keeps for the shell |
+| `pictures_<n>.*` | the window's `Pictures` | what the window hands GPUI: gradients, page pictures (each a copy of what the page decoded), SVGs, those given up and not yet released |
+| `renderer_<id>.`: `style_nodes`, `style_maps`, `style_distinct`, `style_entries`, `style_bytes`, `style_distinct_bytes`, `box_bytes` | `Computed::memory()`, `LayoutEngine::memory()` | the computed styles (each a `HashMap<String, String>`): nodes with one, maps by identity, maps by content (what sharing equal ones would keep) and their estimated bytes; the box tree's own size |
+| `thr_<name>`, `thr_@<module>` | the thread's own name (`GetThreadDescription`), else the module of its start address | how many threads of each kind (names without their trailing number) |
+| `shell_text.*` | `GpuiMeasurer::memory()` | fonts, metrics and shaped runs the shell's text system holds for the pages |
+
+`cargo build --features alloc-trace` (of `verve-gpui`, the `electron` binary; off by default) installs
+a counting global allocator: each allocation carries a 16-byte header with the thread that made it,
+so a free on another thread takes the bytes from the allocator's own thread. The trace then has
+`alloc_<thread kind>` (live bytes), `allocpeak_<thread kind>` (the most that kind had at once;
+a sum of per-thread peaks, which may not coincide) and `alloc_total`, by the names of the census
+(`renderer`, `main`, `electron-main`, `@nvwgf2umx.dll`, `ended` for threads gone). It is for trace
+runs only: the header and the atomics change timings.
+
+The allocator also counts by phase (`verve::alloc_tag`, one write to a thread-local to set): under
+`alloc_<kind>_<tag>` and `allocpeak_<kind>_<tag>` (over 64 KB), where the tag is the phase that
+made the allocation: `script` (scripts and everything not tagged, including the DOM they build and
+Boa's own memory), `parse` (the HTML parser), `cascade` (computed styles), `tree` (layout's box
+tree), `settle` (taffy and inline formatting), `place_list` (places, chunks, the display list).
+The phase of an allocation is not that of its free, so a tag's live bytes are what its phase made
+and something still holds.
+
+Idle counters, as running totals on every line (a rate is the difference of two lines):
+`wake_main_idle`, `wake_main_jobs`, `turn_us_main` (turns of the main isolate with no job, with
+jobs, and the microseconds spent in turns), the same for `renderer`, `paints` (the shell painted a
+page), `shell_draws` (the shell took what pages published), and `cpu_ms_<kind>` (the processor
+time of the threads of each kind of the census, of those alive). `VERVE_ISOLATE_IDLE_MS=<ms>` sets
+the isolates' longest idle sleep (default 500) to measure what fewer wakes save.
+
+An isolate says its figures when it next runs after a second (an idle isolate runs about twice a
+second), so they may be up to 1.5 s old; the shell's pictures are as of the last frame drawn.
+
+What is not counted: GPUI's glyph and sprite atlases, its line-layout and glyph caches and the
+GPU driver's memory (they are inside GPUI and the driver; `ws_mapped` and the `ws_dll_*` of the
+driver show what they take of the working set), the stacks of threads, and the windows'
+echo measurers. What the process's working set holds beyond the counted parts is the difference.
+
+### The floor under the 60 MB target (quick-start page, steady, after the memory trace of phase 2b)
+
+Central run on the Ryzen 9 7950X with an NVIDIA GPU, release build, working set 72 to 73 MB:
+
+| Part | MB | Verve's to cut? |
+|---|---|---|
+| System and driver images resident (`ws_dll`; the NVIDIA D3D11 driver 9.5, its compiler 4.6, ntdll, combase, dwrite, kernelbase) | 36 | no: every Direct3D process pays them; Electron's GPU process too |
+| The program's own image, pages touched (`ws_exe`, of 37 committed) | 10 | partly: fewer touched pages (less startup code run, smaller binary) |
+| Private memory (`ws_private`) | 24 | of which Verve's Rust allocations are 7.9 (renderer 4.4, main 2.2, shell 1.3, `alloc-trace`); about 11 of the 18.8 MB process heap is allocated by the driver, DirectWrite and COM |
+| Mapped files and sections (`ws_mapped`) | 2.6 | no |
+
+So on this machine, with this driver, about 36 + 11 MB of the 73 are the graphics stack's and cannot be
+reached from Verve; what Verve holds (about 8 MB of its own allocations and about 10 MB of image
+pages) leaves 60 MB reachable only if the driver's resident part is as small elsewhere. A machine
+with another GPU driver (Intel, AMD) has other images of other sizes; the driver is the unknown, and
+the trace's `ws_dll_<name>` shows it per run. The working set is not trimmed with `EmptyWorkingSet`:
+a page that faults back is no saving. The steady state of a long page is another matter: list2000's
+renderer holds 89 MB of its own (see the allocator figures), and that is Verve's to cut.
+
+## Phase 2b: the record
+
+What the phase set out to do, and what is left. Measured on the central machine (Ryzen 9 7950X,
+Windows 10, an NVIDIA driver), release build, list2000 (16k nodes, about 10k boxes) for the page's
+memory and the quick-start page for the floor and the idle.
+
+### list2000's memory
+
+| Build measured | ws_peak (MB) | Renderer live, steady / peak (MB, alloc-trace) | What gave it |
+|---|---|---|---|
+| phase 2a (e6788b3af) | 256 | 89 / 177 | |
+| 86afbb142: equal computed styles share one map (02cd975d2) | 207 | 89 / 177 (by thread) | styles 17.6 to 0.9 MB |
+| c84912cae: a full layout lets go of the old tree before it builds the new one (773d7d001); the box vector is shrunk (c84912cae) | 156 | 80 / 133 | the old and new trees no longer held together: each layout phase had peaked at twice its steady size |
+| c9bcc6f60: the taffy tree is made at its final size (f1a342e93); text vectors are shrunk (d51b40240) | 157 | 72 / 107 | no doubling slack; ws_peak did not move, the renderer's own bytes did |
+| d5a03cec5: a box keeps a copy of its taffy style only when layout changes taffy's | 147 | 65 / 98 | about 5 MB: the 500-byte style of each of the 10k boxes, held twice |
+
+Each row is one central run of the build named, the normal build for ws_peak and the `alloc-trace` build for
+the renderer's bytes. The commits within one row were not run apart.
+
+The renderer's live bytes (`alloc-trace`): **89 MB steady and 177 MB peak at the start of the phase;
+65.2 MB steady and 97.9 MB peak now.** Steady by tag after the last change (MB): tree 20.7 (it was
+25.9; taffy's nodes are counted with it), settle 13.3, ifc 8.3, parse 7.9, place_list 6.6, script
+5.9, cascade 2.2, props 1.2. What is left is the page's own: the DOM and the parse (script, parse,
+cascade) are 16 MB, the layout (tree, settle, ifc, props) 43 MB for 10k boxes and their text, the
+display list 6.6 MB. The peak is the layout's: a full relayout holds the old tree's inline contexts
+while the new ones are made.
+
+### The floor under 60 MB
+
+Of the quick-start page's 73 MB, 36 MB are the images of system and driver DLLs (the NVIDIA driver
+14 MB), about 11 MB of heap are the driver's, DirectWrite's and COM's, the exe's touched pages are
+about 10 MB, and Verve's own allocations about 8 MB. 103 of the 119 threads are the driver's. So the
+60 MB target is out of reach from Verve's side on this machine: what Verve holds is about 18 MB, the
+rest is the graphics stack's, and a machine with another GPU driver has another floor. The three
+proposals below are what could lower it.
+
+### Idle CPU
+
+Counted, not guessed: the isolates' turns are 8 ms in 10 s, so the 500 ms idle beat is left as it is.
+The cost is a `WM_PAINT` sixty times a second that GPUI's vsync thread asks for with nothing to
+draw (the main thread's 47 ms and the `VSyncProvider` thread's 30 ms in 10 s). It is the fork's, and
+the proposal is below. Verve's pump, paints and draws are all 0 in the idle window.
+
+### Scroll (list2000, posted wheel, 5 s)
+
+Good except for outliers. The shell's own figures over three warm runs: frames apart p50 16.6 ms,
+p95 17.7 to 18.3 ms, a frame built in 0.3 to 0.85 ms; the page-measured p95 22.0 ms and 2 dropped
+frames come from one or two frames in 300:
+- A gap of about 80 ms with the shell thread idle (`pump` 1 ms, `built` 0): GPUI did not paint, and
+  nothing Verve runs was in the way. It is the platform's (the start of the scroll after a pause,
+  the compositor, or the vsync thread's own wait); a change to the vsync loop would touch it, and
+  the first thing to try is the same proposal, since a window that is not invalidated every vsync
+  has no frame cadence to lose, and one that is asked for a frame gets it at once. Not shown to be
+  the cause; to see it, `VERVE_TRACE` with the frame timestamps beside the `VSyncProvider`'s waits.
+- A gap of 54 ms with a 35 ms `Shell::process` turn. A turn of that length is a view handover. Each
+  list the renderer publishes was walked whole on the shell thread to find the `-webkit-app-region`
+  hitboxes (`app_region::regions_of` places every hitbox of 10k boxes and allocates the result); it
+  now looks for one first, which nearly every page has none of. That is the one cost in the handover
+  that grows with the page; it was not measured alone, so the 35 ms is not shown to be it.
+- Gaps of 25 to 32 ms with a 3 to 5 ms pump: minor.
+
+`VERVE_FRAME_STATS=1` names each frame gap over 25 ms and what the shell thread did in it.
+
+### What is left, and whose it is
+
+All three are in the GPUI fork and are gathered in the next section; Verve cannot make them from
+outside: `attach_gpu` and the driver's threads (memory floor and startup), and the vsync
+invalidation (idle CPU, and perhaps the scroll outlier).
+
 ## Proposals for the GPUI fork (Quorafind/zed-c, rev e679b519)
+
+The three together (details after the table):
+
+| Proposal | Expected effect | Risk |
+|---|---|---|
+| `attach_gpu()` off the start of `WindowsPlatform::run` | about 130 ms of startup (`shell_platform` to `shell_running`, 160 ms) | a window opened before the devices exist must wait for them; `generate_creation_info` unwraps `directx_devices`; every caller that assumes devices at launch |
+| `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS` in the fork's `D3D11CreateDevice` | fewer of the driver's 103 threads: their stacks and idle wakes, perhaps a part of the 11 MB of driver heap | draw-heavy frames may take longer on the OS thread, since the driver stops building commands and compiling shaders on its own threads; driver dependent, so to be measured per vendor |
+| invalidate a window on vsync only when a frame is wanted | idle CPU from about 80 ms in 10 s (main thread and `VSyncProvider`) to near 0, as Electron; also frees the vsync thread from `DwmFlush` while nothing moves | a frame that is wanted and not flagged is lost, so every source of a frame must set the flag (dirty window, `on_next_frame`, animation frames, input, resize, device loss, an expose); the first frame after a long pause starts one vsync later |
+
+**Idle: a `WM_PAINT` on every vsync (this is the idle CPU).** Measured on the quick-start page, window
+shown, 9.5 s from 3 s after the first frame (`VERVE_TRACE_MEMORY` with the message hook): `msg_post_000f`
+(`WM_PAINT`) 570, steady 60 a second, while `paints`, `shell_draws`, `shell_processes` and `shell_items`
+are 0. Nothing in Verve asks for these frames: no Verve view paints (`paints` 0). The fork's
+`WindowsPlatform::begin_vsync_thread` (`crates/gpui_windows/src/platform.rs`) runs a `VSyncProvider`
+thread that waits on `DwmFlush` and then calls `RedrawWindow(.., RDW_INVALIDATE)` on every window, every
+vsync, for as long as a window exists (its own comment in `events.rs::draw_window` says so). The main
+thread then takes a `WM_PAINT`, runs GPUI's `request_frame` callback, which finds nothing dirty and
+draws nothing, and validates; both threads cost processor time (the main thread about 47 ms and the
+`VSyncProvider` about 30 ms in 10 s, in 15.6 ms ticks). Proposal, for the fork's owner: invalidate a
+window only when it wants a frame. The platform window knows when GPUI wants one (a dirty window, an
+`on_next_frame` callback, a requested animation frame, an input that was handled, a resize, a
+device loss): have `Window` tell the platform window ("a frame is wanted", an `AtomicBool` the vsync
+thread swaps to false before it calls `RedrawWindow`), and let the vsync thread sleep on an event
+while no window has the flag, as the macOS display link and the Wayland frame callbacks already stop
+when nobody asks. A window that is exposed by the system still gets its own `WM_PAINT`. Verve cannot do
+this from outside without hiding frames GPUI needs (a subclass that swallows `WM_PAINT` would not
+know what GPUI holds dirty).
+
+**Threads.** The census (`thr_*` of `VERVE_TRACE_MEMORY`) of the quick-start page at 10 s counts 119
+threads, 103 of them `@nvwgf2umx.dll`, the NVIDIA Direct3D 11 driver's own. Verve's are about 8.
+`D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS` (0x8) asks the driver not to start
+them. GPUI's `D3D11CreateDevice` is in the fork (`directx_devices.rs`), so the flag is the fork
+owner's to try. What it may cost: the driver's own multithreading of the immediate context (command
+building and shader compilation off the caller's thread), so draw-heavy frames may take longer on
+the OS thread; what it may save: the stack commit and the idle wakes of about 100 threads. Not
+done in `gpu_warm.rs`: the warm-up's device is released at start, and the driver's threads of the
+device GPUI makes would stay, so the flag there would be expected to change nothing that stays.
 
 `shell_platform` to `shell_running` (160 ms) is `WindowsPlatform::run` in
 `crates/gpui_windows/src/platform.rs`: `connect_initially()` calls `attach_gpu()`, which runs

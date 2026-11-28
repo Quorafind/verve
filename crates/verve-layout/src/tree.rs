@@ -24,7 +24,7 @@ use crate::fonts::FontRegistry;
 use crate::grid::Areas;
 use crate::inline::{Ifc, InlineLayout, Parts};
 use crate::measure::TextMeasurer;
-use crate::props::{BoxProps, Display, Position, ReadContext, read};
+use crate::props::{BoxProps, Display, Follow, Position, ReadContext, read};
 use crate::value::{Units, pixels, words};
 
 /// One box of the page.
@@ -47,6 +47,37 @@ pub(crate) struct BoxNode {
     pub anonymous: bool,
     /// An atomic inline: a box in a line, laid out on its own and placed by the line.
     pub atomic: bool,
+}
+
+impl BoxNode {
+    /// Whether layout changes this box's taffy style from the one its props say (a percentage
+    /// padding or a size that follows what it holds, or a position that follows its ghost):
+    /// such a box keeps its own copy of the style, to put back. Every other box's taffy style is
+    /// the one read, and the box keeps none.
+    pub(crate) fn settled(&self) -> bool {
+        self.props.padding_percent != [None; 2]
+            || self.props.follow != Follow::Nothing
+            || self.follows_ghost != [false; 2]
+    }
+
+    /// Lets go of the box's copy of its style when taffy's is the same.
+    pub(crate) fn shed_style(&mut self) {
+        if !self.settled() {
+            self.props.style = None;
+        }
+    }
+}
+
+impl BoxTree {
+    /// The style of box `index` as it was read: its own copy, or else taffy's, which is the same
+    /// for a box that keeps none.
+    pub(crate) fn style_of(&self, index: usize) -> Option<&taffy::Style> {
+        let node = &self.boxes[index];
+        node.props
+            .style
+            .as_deref()
+            .or_else(|| self.taffy.style(node.taffy).ok())
+    }
 }
 
 /// An atomic inline, for the sizing that takes place before the lines are laid out.
@@ -177,6 +208,7 @@ pub(crate) fn read_props(
     node: NodeId,
     (areas, flex): (Option<&Areas>, bool),
 ) -> BoxProps {
+    let _tag = verve::alloc_tag::scope(verve::alloc_tag::PROPS);
     let context = ReadContext {
         snapshot,
         root_font_size,
@@ -440,7 +472,7 @@ impl Builder<'_> {
         let [top, right, bottom, left] = ["top", "right", "bottom", "left"].map(node_padding);
         let column_gap = spacing.first().copied().unwrap_or(0.);
         let row_gap = spacing.get(1).copied().unwrap_or(column_gap);
-        let style = &mut self.boxes[index].props.style;
+        let style = self.boxes[index].props.style_mut();
         // A table's `width` counts its border and the spacing round the cells, as border-box does.
         style.box_sizing = taffy::BoxSizing::BorderBox;
         // The spacing runs round the outside of the cells too, which a grid has as padding.
@@ -463,18 +495,30 @@ impl Builder<'_> {
 
     /// Creates the taffy nodes and joins them as the boxes are joined.
     fn finish(mut self, viewport: (f32, f32)) -> BoxTree {
-        let mut taffy: TaffyTree<Ifc> = TaffyTree::new();
+        // Room for every node at once (a box, a ghost for the ones that follow one, the root):
+        // the tree's tables grow by doubling otherwise, which leaves up to half of each unused and
+        // holds the old and the new table together while one grows.
+        let ghosts = self
+            .boxes
+            .iter()
+            .filter(|node| node.follows_ghost != [false; 2])
+            .count();
+        let mut taffy: TaffyTree<Ifc> = TaffyTree::with_capacity(self.boxes.len() + ghosts + 1);
         taffy.disable_rounding();
         let html_node = self.snapshot.dom.html;
         let html = self.boxes.iter().position(|b| b.node == html_node);
         // The root element starts a block formatting context: nothing collapses through it.
         if let Some(root) = html.map(|i| &mut self.boxes[i])
-            && root.props.style.display == taffy::Display::Block
+            && root.props.style().display == taffy::Display::Block
         {
-            root.props.style.display = taffy::Display::FlowRoot;
+            root.props.style_mut().display = taffy::Display::FlowRoot;
         }
         let (atoms, holders) = self.make_nodes(&mut taffy);
         join_children(&mut self.boxes, &mut taffy);
+        // Taffy has the styles now; a box that layout does not change keeps no second copy.
+        for node in &mut self.boxes {
+            node.shed_style();
+        }
         let (width, height) = viewport;
         let root_style = taffy::Style {
             display: taffy::Display::Block,
@@ -504,6 +548,8 @@ impl Builder<'_> {
             .boxes
             .iter()
             .position(|b| b.node == self.snapshot.dom.body && !b.anonymous);
+        // The boxes were pushed one at a time: what the vector's growth left over is let go.
+        self.boxes.shrink_to_fit();
         let count = self.boxes.len();
         let floats = self.boxes.iter().any(|node| node.props.float);
         let atoms_count = atoms.len();
@@ -529,13 +575,14 @@ impl Builder<'_> {
     /// Creates the taffy node of every box: a leaf from its style, holding the inline content if
     /// the box has any. Answers the atomic inlines and the boxes that hold content.
     fn make_nodes(&mut self, taffy: &mut TaffyTree<Ifc>) -> (Vec<AtomRef>, Vec<usize>) {
+        let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
         let mut contents: HashMap<usize, Parts> =
             std::mem::take(&mut self.ifcs).into_iter().collect();
         let mut atoms = Vec::new();
         let mut holders = Vec::new();
         for index in 0..self.boxes.len() {
             // A taffy node is made from the style and holds no copy the boxes could drift from.
-            let style = self.boxes[index].props.style.clone();
+            let style = self.boxes[index].props.style().clone();
             let node = match contents.remove(&index) {
                 Some(parts) => {
                     for (slot, atom) in parts.atoms.iter().enumerate() {
@@ -547,7 +594,10 @@ impl Builder<'_> {
                         });
                     }
                     holders.push(index);
-                    let mut ifc = Ifc::new(self.measurer.clone(), parts);
+                    let mut ifc = {
+                        let _tag = verve::alloc_tag::scope(verve::alloc_tag::IFC);
+                        Ifc::new(self.measurer.clone(), parts)
+                    };
                     ifc.intrinsic = self.boxes[index].props.intrinsic;
                     taffy.new_leaf_with_context(style, ifc)
                 }
@@ -574,7 +624,7 @@ impl Builder<'_> {
 fn join_children(boxes: &mut [BoxNode], taffy: &mut TaffyTree<Ifc>) {
     for node in boxes.iter_mut() {
         if node.follows_ghost != [false; 2] {
-            node.ghost = taffy.new_leaf(node.props.style.clone()).ok();
+            node.ghost = taffy.new_leaf(node.props.style().clone()).ok();
         }
     }
     let mut lists: Vec<Vec<taffy::NodeId>> = vec![Vec::new(); boxes.len()];
@@ -610,7 +660,7 @@ fn ghost_axes(props: &BoxProps, reparented: bool) -> [bool; 2] {
     if !reparented {
         return [false; 2];
     }
-    let inset = &props.style.inset;
+    let inset = &props.style().inset;
     [
         inset.left == auto() && inset.right == auto(),
         inset.top == auto() && inset.bottom == auto(),
@@ -629,7 +679,7 @@ fn occupy(taken: &mut HashSet<(u16, u16)>, from: (u16, u16), spans: (u16, u16)) 
 fn place_cell(props: &mut BoxProps, cell: Cell) {
     // A cell's `width` and `height` are the least it takes: it grows to its column and its row
     // (Electron 39.8.10: a 50px cell under a 56px one is 56 wide).
-    let style = &mut props.style;
+    let style = props.style_mut();
     let auto = taffy::Dimension::auto();
     if cell.fill_width && style.size.width != auto {
         style.min_size.width = std::mem::replace(&mut style.size.width, auto);
@@ -637,11 +687,11 @@ fn place_cell(props: &mut BoxProps, cell: Cell) {
     if style.size.height != auto {
         style.min_size.height = std::mem::replace(&mut style.size.height, auto);
     }
-    props.style.grid_row = taffy::Line {
+    props.style_mut().grid_row = taffy::Line {
         start: taffy::style_helpers::line(i16::try_from(cell.row).unwrap_or(1)),
         end: taffy::style_helpers::span(cell.row_span),
     };
-    props.style.grid_column = taffy::Line {
+    props.style_mut().grid_column = taffy::Line {
         start: taffy::style_helpers::line(i16::try_from(cell.column).unwrap_or(1)),
         end: taffy::style_helpers::span(cell.column_span),
     };

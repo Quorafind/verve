@@ -164,6 +164,22 @@ impl GpuiMeasurer {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// What the shell's text system has been asked to keep, for the memory trace: the fonts and
+    /// metrics resolved, and the shaped runs (counted as layout counts them). GPUI's own caches
+    /// (line layouts, glyph rasters) cannot be read from here.
+    pub fn memory(&self) -> Vec<(&'static str, u64)> {
+        let inner = self.lock();
+        vec![
+            ("fonts", inner.fonts.len() as u64),
+            ("metrics", inner.metrics.len() as u64),
+            ("resolved", inner.resolved.len() as u64),
+            ("runs", inner.runs.values().map(|r| r.len() as u64).sum()),
+            ("run_bytes", inner.run_bytes as u64),
+            ("shaped_bytes", inner.shaped_bytes as u64),
+            ("added_fonts", inner.added.len() as u64),
+        ]
+    }
+
     /// The page's own state. Always taken before [`Self::lock`].
     fn page(&self) -> MutexGuard<'_, Page> {
         self.page

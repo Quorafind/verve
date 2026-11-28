@@ -71,6 +71,8 @@ pub struct RendererGuest {
     said_wants_frame: bool,
     /// When the page's timers last ran: a page that is out of sight runs them once a second.
     timers_ran: Instant,
+    /// What the page tells the memory trace, when `VERVE_TRACE_MEMORY` is on.
+    mem: Option<crate::memtrace::Source>,
 }
 
 impl RendererGuest {
@@ -136,7 +138,20 @@ impl RendererGuest {
             app_path: hub.options().app_path.clone(),
             said_wants_frame: false,
             timers_ran: Instant::now(),
+            mem: crate::memtrace::source(format!("renderer {contents}")),
         }
+    }
+
+    /// Says what this page holds to the memory trace, if it is on and a second has gone.
+    fn say_memory(&self) {
+        let Some(source) = self.mem.as_ref().filter(|source| source.due()) else {
+            return;
+        };
+        let mut fields = crate::memtrace::gc();
+        fields.extend(crate::memtrace::code_cache(&self.runtime));
+        fields.extend(self.layout.memory());
+        fields.extend(self.images.memory());
+        source.set(fields);
     }
 
     /// The realm of a page made with `prefs`: what it may do, how its modules resolve, and its
@@ -644,6 +659,7 @@ impl Guest for RendererGuest {
     }
 
     fn drain(&mut self, _out: &mut IsolateOutbox<FromRenderer>) {
+        self.say_memory();
         self.serve_media();
         self.collect();
         self.outbox.borrow_mut().extend(self.loader.take_outbox());

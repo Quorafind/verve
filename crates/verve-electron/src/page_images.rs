@@ -404,6 +404,29 @@ impl PageImages {
         }
     }
 
+    /// What the table holds, for the memory trace: the decoded pictures, the SVG texts and the
+    /// canvas surfaces, as counts and bytes of pixels.
+    pub(crate) fn memory(&self) -> crate::memtrace::Fields {
+        let pixels = |all: &HashMap<ImageKey, Arc<ImageFrames>>| -> u64 {
+            all.values()
+                .flat_map(|frames| frames.frames.iter())
+                .map(|(pixels, _)| pixels.len() as u64)
+                .sum()
+        };
+        vec![
+            ("img_decoded", self.decoded.len() as u64),
+            ("img_decoded_bytes", pixels(&self.decoded)),
+            ("img_vectors", self.vectors.len() as u64),
+            (
+                "img_vector_bytes",
+                self.vectors.values().map(|text| text.len() as u64).sum(),
+            ),
+            ("img_surfaces", self.surfaces.len() as u64),
+            ("img_surface_bytes", pixels(&self.surfaces)),
+            ("img_inflight", self.inflight.len() as u64),
+        ]
+    }
+
     /// How many pictures the decoder has yet to answer.
     pub(crate) fn pending(&self) -> usize {
         self.inflight.len()

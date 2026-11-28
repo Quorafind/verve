@@ -78,6 +78,8 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = ["
 # The `electron` binary with Boa's JIT in its isolates (`crates/verve-electron`'s `jit`); see
 # `docs/jit.md`. Off by default.
 jit = ["verve-electron/jit"]
+# Counts the live bytes of each thread for `VERVE_TRACE_MEMORY` (`crates/verve-electron/src/alloc_trace.rs`).
+alloc-trace = ["verve-electron/alloc-trace"]
 
 [lints]
 workspace = true

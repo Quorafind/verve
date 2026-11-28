@@ -453,7 +453,7 @@ pub(crate) fn adjust(
         _ => {}
     }
     props.intrinsic = [width, height];
-    let style = &mut props.style;
+    let style = props.style_mut();
     let border_box = style.box_sizing == taffy::BoxSizing::BorderBox;
     if grows {
         // A flex or grid item does not shrink below its content (`min-width: auto`), which a
