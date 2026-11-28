@@ -1,0 +1,59 @@
+//! Names the phase a thread is in, for the memory trace's counting allocator (`alloc-trace` of
+//! `crates/verve-electron`): what the thread allocates while a [`scope`] is open is counted under
+//! its tag. Nothing else reads it; setting it is one write to a thread-local.
+
+use std::cell::Cell;
+
+/// The tags, by number: what the allocator's report calls each.
+pub const NAMES: [&str; 8] = [
+    "script",
+    "cascade",
+    "tree",
+    "settle",
+    "place_list",
+    "images",
+    "shape",
+    "parse",
+];
+
+/// Scripts, the DOM they build, and everything not under another tag.
+pub const SCRIPT: u8 = 0;
+/// The cascade: computed styles.
+pub const CASCADE: u8 = 1;
+/// Layout's box tree.
+pub const TREE: u8 = 2;
+/// Layout's solving (the box tree's taffy tree and inline formatting).
+pub const SETTLE: u8 = 3;
+/// Layout's places, chunks and the display list.
+pub const PLACE_LIST: u8 = 4;
+/// The HTML parser building nodes (`innerHTML`, a document).
+pub const PARSE: u8 = 7;
+/// Pictures.
+pub const IMAGES: u8 = 5;
+/// Shaping text.
+pub const SHAPE: u8 = 6;
+
+thread_local! {
+    static TAG: Cell<u8> = const { Cell::new(0) };
+}
+
+/// The tag this thread allocates under now.
+#[must_use]
+pub fn current() -> u8 {
+    TAG.try_with(Cell::get).unwrap_or(0)
+}
+
+/// Puts the tag back to what it was when dropped.
+pub struct Scope(u8);
+
+/// Allocations of this thread are counted under `tag` until the result is dropped.
+#[must_use]
+pub fn scope(tag: u8) -> Scope {
+    Scope(TAG.try_with(|cell| cell.replace(tag)).unwrap_or(0))
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let _ = TAG.try_with(|cell| cell.set(self.0));
+    }
+}

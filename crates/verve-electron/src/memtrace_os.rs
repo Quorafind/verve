@@ -17,13 +17,15 @@ pub(crate) fn process() -> Vec<(String, u64)> {
 }
 
 /// What each kind of thread has allocated and not freed, as `alloc_<kind>` (and the most it had
-/// at once as `allocpeak_<kind>`), by the kinds [`threads`] names; `alloc_total` is the sum.
+/// at once as `allocpeak_<kind>`), by the kinds [`threads`] names, and under each tag
+/// (`alloc_<kind>_<tag>`, `allocpeak_<kind>_<tag>`, where it is over 64 KB); `alloc_total` is the
+/// sum. A peak is the sum of its threads' own, which may not have come together.
 #[cfg(all(windows, feature = "alloc-trace"))]
 fn allocations(out: &mut Vec<(String, u64)>) {
     use std::collections::BTreeMap;
-    let mut live: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    let mut live: BTreeMap<(String, Option<usize>), (i64, i64)> = BTreeMap::new();
     let mut total = 0;
-    for (id, bytes, peak) in crate::alloc_trace::by_thread() {
+    for (id, tag, bytes, peak) in crate::alloc_trace::by_thread() {
         // SAFETY: only calls the system with handles it makes and closes.
         let kind = unsafe { thread_kind(id) };
         let kind = if kind == "unreadable" {
@@ -31,21 +33,25 @@ fn allocations(out: &mut Vec<(String, u64)>) {
         } else {
             kind
         };
-        let entry = live.entry(kind).or_default();
-        entry.0 += bytes;
-        entry.1 += peak;
+        for key in [(kind.clone(), None), (kind, Some(tag))] {
+            let entry = live.entry(key).or_default();
+            entry.0 += bytes;
+            entry.1 += peak;
+        }
         total += bytes;
     }
-    for (kind, (bytes, peak)) in live {
-        out.push((format!("alloc_{kind}"), bytes.max(0) as u64));
-        out.push((format!("allocpeak_{kind}"), peak.max(0) as u64));
+    for ((kind, tag), (bytes, peak)) in live {
+        let name = match tag {
+            None => kind,
+            Some(tag) if bytes.max(peak) > 64 << 10 => {
+                format!("{kind}_{}", verve::alloc_tag::NAMES[tag])
+            }
+            Some(_) => continue,
+        };
+        out.push((format!("alloc_{name}"), bytes.max(0) as u64));
+        out.push((format!("allocpeak_{name}"), peak.max(0) as u64));
     }
     out.push(("alloc_total".into(), total.max(0) as u64));
-}
-
-#[cfg(not(windows))]
-pub(crate) fn process() -> Vec<(String, u64)> {
-    Vec::new()
 }
 
 #[cfg(windows)]

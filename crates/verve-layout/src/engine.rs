@@ -124,6 +124,7 @@ struct InPlace {
 /// Lays the tree out, as the span `settle` says.
 fn settled(tree: &mut BoxTree) -> Laid {
     let _span = trace::span("layout", "settle");
+    let _tag = verve::alloc_tag::scope(verve::alloc_tag::SETTLE);
     settle(tree)
 }
 
@@ -287,10 +288,14 @@ impl LayoutEngine {
             }
         }
         let _layout = trace::span("layout", "layout");
-        let mut tree = build(snapshot, &self.measurer, &self.fonts);
+        let mut tree = {
+            let _tag = verve::alloc_tag::scope(verve::alloc_tag::TREE);
+            build(snapshot, &self.measurer, &self.fonts)
+        };
         self.stats.relayout_nodes = tree.boxes.len();
         let before = self.state.as_ref().map(|state| state.list.clone());
         let laid = settled(&mut tree);
+        let _tag = verve::alloc_tag::scope(verve::alloc_tag::PLACE_LIST);
         self.lay_out(snapshot, key, (tree, laid), before, None)
     }
 

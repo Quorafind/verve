@@ -25,6 +25,7 @@
 pub use boa_engine;
 pub use boa_gc;
 
+pub mod alloc_tag;
 mod assert;
 pub mod blob;
 pub mod browser_net;

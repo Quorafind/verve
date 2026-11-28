@@ -15,8 +15,10 @@ use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
 const THREADS: usize = 512;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
-static LIVE: [AtomicI64; THREADS] = [const { AtomicI64::new(0) }; THREADS];
-static PEAK: [AtomicI64; THREADS] = [const { AtomicI64::new(0) }; THREADS];
+/// Per tag ([`verve::alloc_tag`]) and thread, by `tag * THREADS + thread`.
+const TAGS: usize = verve::alloc_tag::NAMES.len();
+static LIVE: [AtomicI64; THREADS * TAGS] = [const { AtomicI64::new(0) }; THREADS * TAGS];
+static PEAK: [AtomicI64; THREADS * TAGS] = [const { AtomicI64::new(0) }; THREADS * TAGS];
 static IDS: [AtomicU32; THREADS] = [const { AtomicU32::new(0) }; THREADS];
 
 thread_local! {
@@ -87,23 +89,28 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: `ptr` came from `alloc` above with this layout, so the header is before it.
         unsafe {
             let at = ptr.sub(8).cast::<usize>().read_unaligned();
-            LIVE[at.min(THREADS - 1)].fetch_sub(layout.size() as i64, Ordering::Relaxed);
+            LIVE[at.min(THREADS * TAGS - 1)].fetch_sub(layout.size() as i64, Ordering::Relaxed);
             let whole = Layout::from_size_align_unchecked(layout.size() + head, layout.align());
             System.dealloc(ptr.sub(head), whole);
         }
     }
 }
 
-/// `(operating system thread id, live bytes, peak bytes)` of every thread that allocated.
-pub(crate) fn by_thread() -> Vec<(u32, i64, i64)> {
+/// `(operating system thread id, tag, live bytes, peak bytes)` of every thread and tag that
+/// allocated.
+pub(crate) fn by_thread() -> Vec<(u32, usize, i64, i64)> {
     let used = NEXT.load(Ordering::Relaxed).min(THREADS);
-    (0..used)
-        .map(|at| {
-            (
-                IDS[at].load(Ordering::Relaxed),
-                LIVE[at].load(Ordering::Relaxed),
-                PEAK[at].load(Ordering::Relaxed),
-            )
-        })
-        .collect()
+    let mut out = Vec::new();
+    for tag in 0..TAGS {
+        for at in 0..used {
+            let (live, peak) = (
+                LIVE[tag * THREADS + at].load(Ordering::Relaxed),
+                PEAK[tag * THREADS + at].load(Ordering::Relaxed),
+            );
+            if live != 0 || peak != 0 {
+                out.push((IDS[at].load(Ordering::Relaxed), tag, live, peak));
+            }
+        }
+    }
+    out
 }

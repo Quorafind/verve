@@ -12,6 +12,8 @@ publish = false
 
 [dependencies]
 verve-dom = { path = "../verve-dom", default-features = false }
+# Names the phase a thread is in, for the memory trace's allocator (`verve::alloc_tag`).
+verve = { path = "../..", default-features = false }
 # The layout algorithms: the same copy and the same features as GPUI's own (`=0.13.0`), plus
 # nothing — block flow with floats, flexbox and grid.
 taffy = { version = "=0.13.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "float_layout", "content_size"] }
