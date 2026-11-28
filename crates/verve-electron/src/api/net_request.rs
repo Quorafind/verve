@@ -463,26 +463,18 @@ fn die(context: &mut Context, this: &JsValue, error: Option<JsValue>) -> JsResul
 
 // ─── Sending ────────────────────────────────────────────────────────────────────────────────
 
-/// Sends the request, or its next hop.
-fn start(context: &mut Context, this: &JsValue) -> JsResult<()> {
-    let (session, url, method, headers, body, flags) = with_req(this, context, |req| {
-        req.started = true;
-        let body = (!req.body.is_empty() && !matches!(req.method.as_str(), "GET" | "HEAD"))
-            .then(|| req.body.clone());
-        (
-            Arc::clone(&req.session),
-            req.url.clone(),
-            req.method.clone(),
-            req.headers.clone(),
-            body,
-            (req.bypass, req.cookies),
-        )
-    })?;
+/// The `fetch` init of one hop: the method, the headers and the body, with redirects left to us.
+fn fetch_init(
+    context: &mut Context,
+    method: &str,
+    headers: &[(String, String, String)],
+    body: Option<Vec<u8>>,
+) -> JsResult<JsObject> {
     let init = object(context);
-    init.set(js_string!("method"), js_text(&method), false, context)?;
+    init.set(js_string!("method"), js_text(method), false, context)?;
     init.set(js_string!("redirect"), js_text("manual"), false, context)?;
     let list = object(context);
-    for (_, name, value) in &headers {
+    for (_, name, value) in headers {
         list.set(
             JsString::from(name.as_str()),
             js_text(value),
@@ -499,6 +491,25 @@ fn start(context: &mut Context, this: &JsValue) -> JsResult<()> {
             context,
         )?;
     }
+    Ok(init)
+}
+
+/// Sends the request, or its next hop.
+fn start(context: &mut Context, this: &JsValue) -> JsResult<()> {
+    let (session, url, method, headers, body, flags) = with_req(this, context, |req| {
+        req.started = true;
+        let body = (!req.body.is_empty() && !matches!(req.method.as_str(), "GET" | "HEAD"))
+            .then(|| req.body.clone());
+        (
+            Arc::clone(&req.session),
+            req.url.clone(),
+            req.method.clone(),
+            req.headers.clone(),
+            body,
+            (req.bypass, req.cookies),
+        )
+    })?;
+    let init = fetch_init(context, &method, &headers, body)?;
     let controller = native::construct_global(context, "AbortController", &[])?;
     init.set(
         js_string!("signal"),
@@ -612,6 +623,18 @@ fn redirected(
         let error = define::error("Redirect was cancelled").into_opaque(context)?;
         return die(context, this, Some(error));
     }
+    follow(context, this, next, new_method, to_get)
+}
+
+/// Goes on to `next` by `method`, a `GET` without body if `to_get`, or ends the request that has
+/// been redirected too often.
+fn follow(
+    context: &mut Context,
+    this: &JsValue,
+    next: String,
+    method: String,
+    to_get: bool,
+) -> JsResult<()> {
     let too_many = with_req(this, context, |req| {
         req.redirects += 1;
         req.url = next;
@@ -620,7 +643,7 @@ fn redirected(
             req.headers
                 .retain(|(lower, _, _)| !lower.starts_with("content-"));
         }
-        req.method = new_method;
+        req.method = method;
         req.redirects > MAX_REDIRECTS
     })?;
     if too_many {
