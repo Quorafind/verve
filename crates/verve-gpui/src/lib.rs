@@ -74,29 +74,41 @@ impl Control {
 }
 
 /// Runs an app: the OS thread's GPUI application, the windows the main process asks it for, and
-/// the app's script, which starts once the shell is listening. Answers the code the process
+/// the app's script, which starts while GPUI does and is told `ready` once the shell is listening. Answers the code the process
 /// leaves with.
 pub fn run(hub: Arc<Hub>, program: Program) -> i32 {
-    run_with(hub, move |hub, _| hub.start(program))
+    run_early(hub, program, None)
 }
 
 /// [`run`] that takes a picture of the first window's page once it stops changing, writes it to
 /// `path` as a PNG and ends: `electron --screenshot <path>`. It leaves with 1 when no picture could
 /// be made, whatever the app's exit code is.
 pub fn run_screenshot(hub: Arc<Hub>, program: Program, path: PathBuf) -> i32 {
-    run_inner(hub, move |hub, _| hub.start(program), Some(path))
+    run_early(hub, program, Some(path))
+}
+
+/// [`run`] and [`run_screenshot`]: the main isolate starts as soon as the shell can be written to,
+/// so the app's script runs while GPUI starts, and `ready` follows when the shell is listening.
+fn run_early(hub: Arc<Hub>, program: Program, screenshot: Option<PathBuf>) -> i32 {
+    run_inner(
+        hub,
+        |hub, _| hub.announce_ready(),
+        screenshot,
+        Some(program),
+    )
 }
 
 /// [`run`] with `start` in place of the app's script: it is called once, on the OS thread, when
 /// the shell is listening, and may start threads that talk to the Hub.
 pub fn run_with(hub: Arc<Hub>, start: impl FnOnce(&Arc<Hub>, Control) + 'static) -> i32 {
-    run_inner(hub, start, None)
+    run_inner(hub, start, None, None)
 }
 
 fn run_inner(
     hub: Arc<Hub>,
     start: impl FnOnce(&Arc<Hub>, Control) + 'static,
     screenshot: Option<PathBuf>,
+    early: Option<Program>,
 ) -> i32 {
     let failed = Arc::new(AtomicBool::new(false));
     let capture_failed = Arc::clone(&failed);
@@ -113,6 +125,9 @@ fn run_inner(
     hub.set_shell(Arc::new(Port {
         inbox: inbox.clone(),
     }));
+    if let Some(program) = early {
+        hub.start_isolate(program);
+    }
     let app = Arc::clone(&hub);
     // The app ends when the main process says so (`ToShell::Quit`, or the Hub's exit code), never
     // because the last window closed: GPUI's default quits then on Windows and Linux, and that
