@@ -11,6 +11,7 @@ mod background;
 mod chunks;
 mod controls;
 mod display_list;
+mod edit;
 mod engine;
 mod flow;
 pub mod fonts;
@@ -30,6 +31,7 @@ mod props;
 mod replaced;
 mod shadow;
 mod shaping;
+mod smooth;
 mod svg;
 pub mod trace;
 mod transform;
@@ -42,6 +44,7 @@ pub use display_list::{
     ImageKey, ObjectFit, PaintItem, Placed, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba,
     Shadow, VectorSpec,
 };
+pub use edit::Edits;
 pub use engine::LayoutEngine;
 pub use fonts::{FontRegistry, Platform};
 pub use gradient::{
@@ -56,4 +59,5 @@ pub use inline::{
     TextFragment, TextPaint, TextShadow,
 };
 pub use measure::{FontKey, FontMetrics, HeadlessMeasurer, PlacedGlyph, ShapedRun, TextMeasurer};
+pub use smooth::{Glides, Smooth};
 pub use svg::rasterize as rasterize_svg;

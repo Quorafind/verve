@@ -36,11 +36,15 @@ pub struct Layout {
     /// The box of each element inside an inline `<svg>` in the drawing's own pixels (its content
     /// box's top left is the origin): what `getBBox` answers.
     pub svg_boxes: Vec<(NodeId, Rect)>,
-    /// The update moved no box, so the document keeps the tables it has (and does not read the
-    /// ones above, which are empty): a hover or a repaint changes what is drawn and nothing the
-    /// geometry reads. A rect that is stale because of a scroll stays stale and is asked for at
+    /// The update did not lay the page out again, so the document keeps the tables it has: a
+    /// hover or a repaint changes what is drawn and nothing the geometry reads, and a text edit
+    /// that moved few boxes is told as a patch. The entries of `rects`, `scroll_extents` and
+    /// `fragments` above (the others are empty) replace the table's, and the nodes in `gone` have
+    /// none any more. A rect that is stale because of a scroll stays stale and is asked for at
     /// its next read.
     pub kept: bool,
+    /// With `kept`: the nodes that have no rect, extent or fragments any more.
+    pub gone: Vec<NodeId>,
 }
 
 /// What `client*` and the `offset*` properties read for one element, in layout coordinates.
@@ -243,7 +247,16 @@ impl Document {
         let layout = provider(&update);
         {
             let mut state = self.state.borrow_mut();
-            if !layout.kept {
+            if layout.kept {
+                for node in &layout.gone {
+                    state.rects.remove(node);
+                    state.scroll_extents.remove(node);
+                    state.fragments.remove(node);
+                }
+                state.rects.extend(layout.rects);
+                state.scroll_extents.extend(layout.scroll_extents);
+                state.fragments.extend(layout.fragments);
+            } else {
                 state.rects = layout.rects.into_iter().collect();
                 state.scroll_offsets = layout.scroll_offsets.into_iter().collect();
                 state.scroll_extents = layout.scroll_extents.into_iter().collect();

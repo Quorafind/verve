@@ -413,7 +413,8 @@ impl Shell {
                 window.ask_frame(throttled, cx);
             }
             if let Some(update) = &view.update {
-                window.show_page(update.snapshot.clone(), (view.ime_rect, view.applied), cx);
+                let page = (view.ime_rect, view.applied, &view.gliding[..]);
+                window.show_page(update.snapshot.clone(), page, cx);
             }
             // The pictures first: the list that names them is drawn with them.
             window.show_images(view.images, cx);

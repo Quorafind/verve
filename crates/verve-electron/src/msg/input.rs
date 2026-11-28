@@ -24,11 +24,16 @@ pub enum ToRendererInput {
         pointer: verve_dom::Pointer,
         target: Option<verve_dom::NodeId>,
     },
+    /// The wheel turned `dx`, `dy` (as the page's `wheel` event has them). With `smooth` (a mouse
+    /// wheel's notch, not a touchpad's pixels) the scroll it causes eases in along
+    /// [`verve_layout::Smooth`], a frame at a time, from the instant the shell saw the notch (the
+    /// shell and the renderer share a process, so one clock); otherwise it is made at once.
     Wheel {
         pointer: verve_dom::Pointer,
         dx: f32,
         dy: f32,
         target: Option<verve_dom::NodeId>,
+        smooth: Option<std::time::Instant>,
     },
     Key {
         down: bool,
@@ -122,6 +127,10 @@ pub struct RendererView {
     pub update: Option<verve_dom::Update>,
     /// Whether the page asked for an animation frame: send [`ToRendererInput::Frame`].
     pub wants_frame: bool,
+    /// The containers a mouse wheel is still easing in the page: a container the shell predicts a
+    /// wheel for that is not here once the page ran that wheel did not move (the page prevented
+    /// it, or something else scrolled it), and the shell stops predicting.
+    pub gliding: Vec<verve_dom::NodeId>,
     /// Not used: the renderer does not know where the pointer is. The shell reads the cursor from
     /// the display list's hitboxes and reports it itself (P32).
     pub cursor: Option<String>,

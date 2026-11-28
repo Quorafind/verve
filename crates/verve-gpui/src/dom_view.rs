@@ -18,7 +18,7 @@ use gpui::{
 };
 use verve_dom::{NodeId, Rect, Snapshot};
 use verve_electron::msg::{PointerKind, ToRendererInput};
-use verve_layout::{Cursor, DisplayList, ImageTable, TextMeasurer};
+use verve_layout::{Cursor, DisplayList, Glides, ImageTable, TextMeasurer};
 
 use crate::app_region::{self, AppRegion};
 use crate::dom_element::DomElement;
@@ -48,6 +48,9 @@ pub(crate) struct DomState {
     pub list: Option<Arc<DisplayList>>,
     /// The offsets the wheel scrolled containers to since the list came.
     pub predicted: HashMap<NodeId, [f32; 2]>,
+    /// The containers a mouse wheel is easing: the prediction follows their curve, a frame at a
+    /// time, until they arrive or the renderer says it is not easing them.
+    pub(crate) glides: Glides,
     /// The number of the job of the last wheel that predicted an offset: a list the page made
     /// before it ran that job (a frame's view, with the old offsets) does not end the prediction.
     pub predicted_job: u64,
@@ -115,6 +118,31 @@ impl DomState {
     pub(crate) fn predict(&mut self, node: NodeId, to: [f32; 2]) {
         self.predicted.insert(node, to);
         self.generation += 1;
+    }
+
+    /// The mouse wheel, at `stamp`, takes `node` to `to` along a curve, on from where one it is on
+    /// has it: the renderer's curve, which starts at the same instant.
+    pub(crate) fn glide(&mut self, node: NodeId, to: [f32; 2], stamp: std::time::Instant) {
+        let shown = self.predicted.get(&node).copied();
+        let here = shown.or_else(|| self.list.as_ref()?.scrolls.get(&node).copied());
+        self.glides.aim(node, here.unwrap_or_default(), to, stamp);
+    }
+
+    /// The renderer says which containers it is easing. Once the page has run every wheel sent, one
+    /// it is not easing was not moved by a wheel (the page prevented it, or something else
+    /// scrolled the container) or has arrived: the prediction of it ends.
+    pub(crate) fn hear_glides(&mut self, gliding: &[NodeId]) {
+        if self.applied >= self.predicted_job {
+            self.glides.retain(|node| gliding.contains(&node));
+        }
+    }
+
+    /// Moves the prediction of each glide to where its curve has it. Answers whether any goes on.
+    pub(crate) fn step_glides(&mut self, now: std::time::Instant) -> bool {
+        for (node, at) in self.glides.step(now) {
+            self.predict(node, at);
+        }
+        !self.glides.is_empty()
     }
 
     /// The cursor a pointer over `node` shows, given what its box asks for: `auto` is worked out
@@ -305,7 +333,7 @@ impl DomView {
     pub(crate) fn set_page(
         &mut self,
         snapshot: Snapshot,
-        (caret, applied): (Option<Rect>, u64),
+        (caret, applied, gliding): (Option<Rect>, u64, &[NodeId]),
     ) -> bool {
         let mut state = self.state.borrow_mut();
         // Job numbers count from 1 in each isolate: a lower `applied` is a new one, whose page
@@ -313,8 +341,10 @@ impl DomView {
         let restarted = applied < state.applied;
         if restarted {
             state.predicted_job = 0;
+            state.glides = Glides::default();
         }
         state.applied = applied;
+        state.hear_glides(gliding);
         let settled = if restarted {
             state.echo.replace(Echo::default()).active()
         } else {
@@ -614,6 +644,33 @@ mod tests {
         view.state.borrow_mut().predict(7, [0., 40.]);
         assert_eq!(view.show(list(2)), Shown::New);
         assert!(view.state.borrow().predicted.is_empty());
+    }
+
+    /// A mouse wheel's notch is predicted along the renderer's curve; once the page has run the
+    /// wheel, a container the renderer does not ease (a prevented wheel) ends it, and one it does
+    /// not.
+    #[test]
+    fn a_glide_follows_its_curve_and_ends_when_the_renderer_does_not_ease_the_container() {
+        use std::time::{Duration, Instant};
+        let mut view = DomView::new(None);
+        view.show(list(1));
+        let t0 = Instant::now();
+        let mut state = view.state.borrow_mut();
+        state.glide(7, [0., 100.], t0);
+        assert!(state.step_glides(t0 + Duration::from_millis(80)));
+        let y = state.predicted[&7][1];
+        assert!(y > 10. && y < 90., "{y}");
+        assert!(!state.step_glides(t0 + Duration::from_secs(1)));
+        assert_eq!(state.predicted[&7], [0., 100.]);
+        // Two wheels: the page has not run them yet, then it has and eases the first container.
+        state.glide(7, [0., 50.], t0);
+        state.glide(8, [0., 50.], t0);
+        (state.predicted_job, state.applied) = (3, 2);
+        state.hear_glides(&[]);
+        assert_eq!(state.glides.nodes().count(), 2);
+        state.applied = 3;
+        state.hear_glides(&[7]);
+        assert_eq!(state.glides.nodes().collect::<Vec<_>>(), [7]);
     }
 
     #[test]

@@ -53,6 +53,23 @@ impl Painter<'_> {
         }
         true
     }
+
+    /// Whether every box inside `top` is painted in the normal flow of the one above it, as part
+    /// of `top`'s own chunks: no float, no positioned box, no stacking context. The text of such
+    /// a block is the chunk `(top, 2, 0)`; a positioned box inside has text in another chunk of
+    /// the same name (ordinal 1, or 0 when the flow has no text), which this must not mistake.
+    fn is_flow_only(&self, top: usize) -> bool {
+        let mut stack = vec![top];
+        while let Some(at) = stack.pop() {
+            for &child in &self.tree.boxes[at].children {
+                if self.kind(child) != Kind::Flow || self.tree.boxes[child].props.float {
+                    return false;
+                }
+                stack.push(child);
+            }
+        }
+        true
+    }
 }
 
 /// Whether items hold a picture or a rasterised gradient, which the list's tables are keyed to.
@@ -68,11 +85,13 @@ fn pictured(items: &[PaintItem]) -> bool {
 
 /// The items that the chunks holding the boxes `looks` (whose looks changed, and nothing else
 /// did) are made of now, by the chunk's place in `before`. `None` when any of them is not a chunk
-/// that can be made alone.
+/// that can be made alone. With `text`, the text of each block is made again too (its chunk
+/// `(top, 2, 0)`): for boxes whose lines or places changed, not only their looks.
 pub(crate) fn repaint(
     mut painter: Painter<'_>,
     looks: &[usize],
     before: &DisplayList,
+    text: bool,
 ) -> Option<Vec<(usize, Vec<PaintItem>)>> {
     let chunks = before.chunks();
     let mut tops = Vec::new();
@@ -83,11 +102,12 @@ pub(crate) fn repaint(
     tops.dedup();
     let mut out: Vec<(usize, Vec<PaintItem>)> = Vec::new();
     for top in tops {
-        if !painter.is_plain(top) {
+        if !painter.is_plain(top) || (text && !painter.is_flow_only(top)) {
             return None;
         }
+        let node = painter.tree.boxes[top].node;
         let id = ChunkId {
-            node: painter.tree.boxes[top].node,
+            node,
             phase: 0,
             ordinal: 0,
         };
@@ -99,7 +119,8 @@ pub(crate) fn repaint(
         painter.open = chunks[at].entry.to_vec();
         painter.paint_box(top);
         let mut floats = Vec::new();
-        painter.flow(top, &mut floats, &mut Vec::new());
+        let mut holders = vec![top];
+        painter.flow(top, &mut floats, &mut holders);
         // What the whole painter would leave for later, or for the tables, is not made here.
         let alone = floats.is_empty()
             && painter.outlines.is_empty()
@@ -107,15 +128,61 @@ pub(crate) fn repaint(
             && painter.vectors.is_empty()
             && painter.marks.is_empty()
             && painter.open == *next.entry
+            && !painter.items.is_empty()
             && !pictured(&painter.items);
         if !alone {
             return None;
         }
         out.push((at, std::mem::take(&mut painter.items)));
+        if text {
+            out.extend(painter.text_chunk(node, &holders, before)?);
+        }
     }
     // The boxes are in the order of their index, the chunks in the order of the list (`order`,
     // z-index and positioned children paint out of tree order): `splice` walks the list.
     out.sort_by_key(|(at, _)| *at);
     out.dedup_by_key(|(at, _)| *at);
     Some(out)
+}
+
+impl Painter<'_> {
+    /// The text chunk `(node, 2, 0)` of the block `node`, painted again from the `holders` in it
+    /// (its own box and the boxes in its flow, in tree order). `None` when it cannot be made
+    /// alone; `Some` of nothing when it is not there and has nothing to paint; a chunk that would
+    /// come out empty, or appear where there was none, is `None` as well.
+    fn text_chunk(
+        &mut self,
+        node: verve_dom::NodeId,
+        holders: &[usize],
+        before: &DisplayList,
+    ) -> Option<Option<(usize, Vec<PaintItem>)>> {
+        let chunks = before.chunks();
+        let id = ChunkId {
+            node,
+            phase: 2,
+            ordinal: 0,
+        };
+        let found = chunks.iter().position(|chunk| chunk.id == id);
+        if let Some(at) = found {
+            self.open = chunks[at].entry.to_vec();
+        }
+        for &holder in holders {
+            self.inline_content(holder);
+        }
+        let items = std::mem::take(&mut self.items);
+        let alone = self.rasters.is_empty()
+            && self.vectors.is_empty()
+            && self.marks.is_empty()
+            && self.outlines.is_empty()
+            && !pictured(&items);
+        match found {
+            None if items.is_empty() => Some(None),
+            Some(at) if alone && !items.is_empty() => {
+                let next = chunks.get(at + 1)?;
+                (self.open == *next.entry && !pictured(&before.items[chunks[at].range.clone()]))
+                    .then_some(Some((at, items)))
+            }
+            _ => None,
+        }
+    }
 }

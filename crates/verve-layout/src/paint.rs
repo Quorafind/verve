@@ -130,17 +130,19 @@ pub(crate) fn build(
 
 /// The chunks of `before` that hold the boxes `looks`, painted again from the tree as it is now:
 /// for each, its place in the list and its new items. `None` when one is not a chunk that can be
-/// made alone (see [`repaint`]).
+/// made alone (see [`repaint`]). With `with_text`, the text of each of them is painted again as
+/// well: for boxes whose lines or places changed and not only their looks.
 pub(crate) fn repaint_chunks(
     (tree, laid, placed): (&BoxTree, &Laid, &Placed),
     (text, drawings): (&Text, &std::collections::HashMap<usize, Drawing>),
-    looks: &[usize],
+    (looks, with_text): (&[usize], bool),
     before: &DisplayList,
 ) -> Option<Vec<(usize, Vec<PaintItem>)>> {
     repaint::repaint(
         Painter::new(tree, laid, placed, text, drawings),
         looks,
         before,
+        with_text,
     )
 }
 

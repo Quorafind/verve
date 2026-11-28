@@ -267,6 +267,7 @@ fn shift_turns_the_wheel_sideways_and_control_asks_to_zoom_instead_of_scrolling(
         dx: 0.,
         dy: 60.,
         target: None,
+        smooth: None,
     });
     assert_eq!(page.heard(1), "wheel#s");
     let left =
@@ -287,6 +288,7 @@ fn shift_turns_the_wheel_sideways_and_control_asks_to_zoom_instead_of_scrolling(
             dx: 0.,
             dy,
             target: None,
+            smooth: None,
         });
     }
     let seen = |app: &App| app.eval_main("seen.join(' ')");
@@ -317,10 +319,86 @@ fn a_wheel_the_page_prevents_neither_scrolls_nor_zooms() {
         dx: 0.,
         dy: -100.,
         target: None,
+        smooth: None,
     });
     assert_eq!(page.heard(1), "wheel#s");
     // The page has answered the wheel, so what it would have caused is not waiting behind it.
     assert_eq!(page.main("seen.length"), "0");
+}
+
+/// A mouse wheel's notch (`smooth`), turned sideways by Shift over the box that scrolls that way.
+fn notch(page: &Page, dy: f32) {
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    page.send(ToRendererInput::Wheel {
+        pointer: Pointer {
+            x: 10.,
+            y: 70.,
+            modifiers: shift,
+            ..Pointer::default()
+        },
+        dx: 0.,
+        dy,
+        target: None,
+        smooth: Some(std::time::Instant::now()),
+    });
+}
+
+/// The renderer eases a mouse wheel's notch one `scroll` event a frame, and the page's frame
+/// callbacks come after that frame's scroll (each `scroll` handler asks for one, which runs in the
+/// same frame): the log reads `scroll raf scroll raf ...`, the offsets never go back, and the
+/// frames stop when it has arrived.
+#[test]
+fn a_smooth_wheel_scrolls_once_a_frame_before_the_frame_callbacks_and_then_stops_asking() {
+    let page = launch("");
+    page.eval(
+        "globalThis.log = []; const s = document.getElementById('s');
+         s.addEventListener('scroll', () => { log.push('scroll:' + s.scrollLeft); requestAnimationFrame(() => log.push('raf:' + s.scrollLeft)); }); 0",
+    );
+    notch(&page, 300.);
+    let left =
+        |app: &App| app.eval_renderer(page.contents, "document.getElementById('s').scrollLeft");
+    assert!(page.app.run_until(|app| left(app) == "300", TIMEOUT));
+    // The frame that arrived runs its callbacks too.
+    let count = |app: &App| app.eval_renderer(page.contents, "log.length");
+    assert!(
+        page.app
+            .run_until(|app| count(app).parse().unwrap_or(0) % 2 == 0, TIMEOUT)
+    );
+    let log = page.eval("log.join(' ')");
+    let words: Vec<&str> = log.trim_matches('"').split(' ').collect();
+    assert!(words.len() >= 10, "{log}");
+    let mut last = 0.;
+    for pair in words.chunks(2) {
+        let (scroll, raf) = (
+            pair[0].strip_prefix("scroll:"),
+            pair[1].strip_prefix("raf:"),
+        );
+        assert_eq!(scroll, raf, "a frame's callbacks read its scroll: {log}");
+        let at: f32 = scroll.expect("a scroll first").parse().expect("a number");
+        assert!(at >= last, "{at} after {last}: {log}");
+        last = at;
+    }
+    // No frame is asked for any more: the log does not grow.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(page.eval("log.length"), count(&page.app));
+}
+
+/// A wheel the page prevents eases nothing, whether or not it is a mouse's.
+#[test]
+fn a_smooth_wheel_the_page_prevents_is_not_eased() {
+    let page = launch("");
+    page.eval(
+        "globalThis.log = []; document.addEventListener('wheel', (e) => e.preventDefault(), { passive: false });
+         document.getElementById('s').addEventListener('scroll', () => log.push('scroll')); 0",
+    );
+    notch(&page, 300.);
+    assert_eq!(page.heard(1), "wheel#s");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(page.eval("log.length"), "0");
+    assert_eq!(page.eval("document.getElementById('s').scrollLeft"), "0");
 }
 
 #[test]

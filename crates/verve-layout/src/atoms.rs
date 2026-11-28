@@ -32,7 +32,7 @@ fn fills_room(style: &taffy::Style) -> bool {
 }
 
 /// Whether any of the sizes that `resolve_percentages` reads is a percentage.
-fn has_percentages(style: &taffy::Style) -> bool {
+pub(crate) fn has_percentages(style: &taffy::Style) -> bool {
     let percent = |value: CompactLength| value.tag() == CompactLength::PERCENT_TAG;
     percent(style.size.width.into_raw())
         || percent(style.min_size.width.into_raw())

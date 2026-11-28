@@ -148,6 +148,10 @@ impl Element for DomElement {
         {
             window.refresh();
         }
+        // A wheel that is easing moves the prediction a frame at a time.
+        if state.step_glides(std::time::Instant::now()) {
+            window.request_animation_frame();
+        }
         let Some(plan) = state.plan() else {
             return Vec::new();
         };

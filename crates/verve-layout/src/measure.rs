@@ -40,6 +40,11 @@ pub struct PlacedGlyph {
     pub font: FontKey,
 }
 
+/// The positions are never NaN, so equality is total. It matters for speed: `Arc<[PlacedGlyph]>`
+/// compares by pointer first when the glyphs are `Eq`, and the shaping cache hands the same
+/// array to every use of a run.
+impl Eq for PlacedGlyph {}
+
 /// A run of text in one font, shaped.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShapedRun {
