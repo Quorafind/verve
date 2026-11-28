@@ -295,6 +295,50 @@ The measured medians go in this table (from `trace.ps1`):
 "Since the stage before" subtracts medians in the table's order; stages on different threads can
 overlap, so a negative or small figure means overlap, not a faster stage.
 
+## Phase 2a: what changed and what it gained
+
+Warm-start median of the page's first `requestAnimationFrame` (`startup.ps1`, 15 runs, same
+machine, load 14 to 29 %): phase 1 **395 ms**; with the two changes below **283 ms** (best 255);
+Electron 39.8.10 531 ms. Numbers are the central runs of the coordinator, not measured by the
+agent.
+
+| Change | Commit | Effect, measured |
+|---|---|---|
+| Start the main isolate at boot, say `ready` when the shell listens | `1aad99551` | `main_script_start` 246.9 to 30 ms; `ready` still waits for the shell. With the warm-up off the median was 311, so this change is about 84 ms of the 112 |
+| Warm the GPU driver on a thread (`VERVE_GPU_PREWARM=0` turns it off) | `14f322b64` | `shell_running` 221 to 203-209 ms; startup median 311 to 283 ms (about 28 ms) |
+| Warm GPUI's text system on a thread | `0f3905549`, dropped in `a98a62ee9` | none: the renderer's first shaping stayed 46 to 53 ms after the warm-up had ended. Removed |
+| JIT at startup | none | not on the critical path (the JS side finishes before the window is shown); no change, the default stays on |
+
+The critical path now (medians, ms since process creation, warm-up on): `init` 27, `shell_platform`
+74 (`WindowsPlatform::new`: DirectWrite, platform window), `shell_running` 203-209 (`attach_gpu`:
+DXGI factory, `D3D11CreateDevice`, DirectWrite's GPU state, vsync thread, about 130 ms), then on
+the OS thread `window_opened` +30, `native_shown` +30 (`ShowWindow` and `SetForegroundWindow`
+with GPUI's blank first draw inside), then the first display list and `first_present` at about
+280-300. The renderer's chain (realm 8 ms, first resolve to first shaping about 46 ms, layout done
+at about the time the window is shown) meets it there. Where the 46 ms of the first shaping go is
+not known: the trace has `resolve_done`, `metrics_done` and `shape_start` for the next run.
+
+### Code cache, as wired in phase 2a
+
+- Directory: `<userData>/Code Cache/verve/<generation>/` (`hub/code_cache.rs`), where `<userData>` is
+  `--user-data-dir` or the default of the app's name, so on `C:` only when the user's profile is.
+  The user's secret stays in `%LOCALAPPDATA%\Verve`, as `verve run` has it.
+- Generation: 16 hex digits of the `app.asar` header's SHA-256, else `dev`. One directory and one pack
+  for the main process and all pages. Once the first window says `ready-to-show`, a thread deletes the
+  other generations' directories after 3 s; `dev` is emptied at start when it holds over 64 MiB.
+  (P67's eviction deletes files inside one directory; whole old generations are removed with
+  `remove_dir_all`.)
+- Both isolates call `flush_code_cache()` as they end. `VERVE_CODE_CACHE=0` keeps none; a hub that
+  was not launched (a test's) has none.
+- Test: `crates/verve-electron/tests/code_cache_isolates.rs` flushes two runtimes at once for four
+  rounds and checks nothing is refused and both modules are read back. **Written, compiled
+  (`cargo check --tests`) and not run**: the agent does not run tests.
+- Acceptance: not yet shown. `code-cache.ps1` runs `apps/startup-esm` (quick-start plus
+  `<script type="module" src="./page.mjs">` importing `./describe.mjs`) twice on one profile; the
+  second run should say `cjs_hits` for `main` and `hits` for `renderer 1`. Not run.
+- Not done: the renderer pool (package step 3). The renderer's realm takes 8 ms and is not on the
+  critical path, so it would gain nothing today.
+
 ## Proposals for the GPUI fork (Quorafind/zed-c, rev e679b519)
 
 `shell_platform` to `shell_running` (160 ms) is `WindowsPlatform::run` in
