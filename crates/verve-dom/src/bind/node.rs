@@ -1241,6 +1241,14 @@ const DOCTYPE_ACCESSORS: &[Accessor] = &[
 ];
 
 pub fn install(context: &mut Context) -> JsResult<()> {
+    install_node_class(context)?;
+    install_character_data(context)?;
+    install_fragment(context)?;
+    install_doctype_and_lists(context)?;
+    Ok(())
+}
+
+fn install_node_class(context: &mut Context) -> JsResult<()> {
     webidl_class(
         context,
         WebIdlClass {
@@ -1287,6 +1295,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+fn install_character_data(context: &mut Context) -> JsResult<()> {
     webidl_class(
         context,
         WebIdlClass {
@@ -1352,6 +1364,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             global: true,
         },
     )?;
+    Ok(())
+}
+
+fn install_fragment(context: &mut Context) -> JsResult<()> {
     webidl_class(
         context,
         WebIdlClass {
@@ -1381,6 +1397,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         })],
         &[],
     )?;
+    Ok(())
+}
+
+fn install_doctype_and_lists(context: &mut Context) -> JsResult<()> {
     webidl_class(
         context,
         WebIdlClass {
