@@ -17,7 +17,7 @@ use crate::fonts::FontRegistry;
 use crate::impact::Impact;
 use crate::inline::{Ifc, Parts};
 use crate::measure::TextMeasurer;
-use crate::props::{BoxProps, Display, Follow, Position};
+use crate::props::{BoxProps, Display, Position};
 use crate::tree::{BoxTree, Builder, read_props, root_font_size};
 
 /// What one `LayoutEngine::update` did, for the trace and the tests.
@@ -314,7 +314,7 @@ pub(crate) fn reread(
             .filter(|areas| !areas.is_empty());
         let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
         let props = read_props(snapshot, &**measurer, root, node.node, (areas, flex));
-        if !node.props.same_but_looks(&props) {
+        if !node.props.same_but_looks(&props, tree.style_of(index)) {
             return None;
         }
         // An atom with a percentage width, in a block that is only as wide as its content, settles
@@ -353,7 +353,12 @@ fn shrinks(tree: &BoxTree, index: usize, props: &BoxProps, flex: bool) -> bool {
         if flex || !block || out || props.float {
             return true;
         }
-        if props.style.size.width.into_raw().tag() == CompactLength::LENGTH_TAG {
+        let own = if at == index {
+            props.style.as_deref()
+        } else {
+            tree.style_of(at)
+        };
+        if own.is_some_and(|style| style.size.width.into_raw().tag() == CompactLength::LENGTH_TAG) {
             return false;
         }
         let Some(parent) = tree.boxes[at].flat_parent else {
@@ -376,16 +381,15 @@ pub(crate) fn install(
     rereads: Vec<Reread>,
 ) -> usize {
     for node in &tree.boxes {
-        let settled = node.props.padding_percent != [None; 2]
-            || node.props.follow != Follow::Nothing
-            || node.follows_ghost != [false; 2];
-        if settled
-            && tree
-                .taffy
-                .style(node.taffy)
-                .is_ok_and(|style| *style != node.props.style)
+        let Some(original) = node.props.style.as_deref().filter(|_| node.settled()) else {
+            continue;
+        };
+        if tree
+            .taffy
+            .style(node.taffy)
+            .is_ok_and(|style| style != original)
         {
-            let _ = tree.taffy.set_style(node.taffy, node.props.style.clone());
+            let _ = tree.taffy.set_style(node.taffy, original.clone());
         }
     }
     let mut dirty: HashSet<usize> = HashSet::new();
@@ -409,6 +413,7 @@ pub(crate) fn install(
             }
         }
         tree.boxes[index].props = props;
+        tree.boxes[index].shed_style();
         let _ = tree.taffy.set_node_context(taffy, Some(ifc));
         let mut at = Some(index);
         while let Some(up) = at {
@@ -564,7 +569,7 @@ fn patches(
             .filter(|areas| !areas.is_empty());
         let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
         let props = read_props(snapshot, measurer, root, node.node, (areas, flex));
-        if !node.props.same_but_looks(&props) {
+        if !node.props.same_but_looks(&props, tree.style_of(index)) {
             return None;
         }
         patched.push((index, props));

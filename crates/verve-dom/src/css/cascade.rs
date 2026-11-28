@@ -92,7 +92,7 @@ pub type Style = HashMap<String, String>;
 /// shares them, and a node worked out again gets a map of its own.
 #[derive(Clone, Default)]
 pub struct Computed {
-    styles: HashMap<NodeId, Arc<Style>>,
+    pub(super) styles: HashMap<NodeId, Arc<Style>>,
     key: Option<u64>,
     /// The nodes a `:hover` or `:active` rule would change: the ones a drawer follows the
     /// pointer on.
@@ -289,6 +289,9 @@ impl Computed {
         // What the text nodes under a node all come to, the same inheritable part of it, held
         // with the parent so its address stays its own.
         let mut texts: HashMap<*const Style, (Arc<Style>, Arc<Style>)> = HashMap::new();
+        // The styles this pass made, by what is in them: elements that come out the same (the
+        // rows of a list) share one map. Nothing changes a map once it is shared.
+        let mut pool: HashMap<u64, Vec<Arc<Style>>> = HashMap::new();
         while let Some((id, inherited)) = stack.pop() {
             let (style, pointer, mut parts) = if dom.get(id).is_some_and(|node| node.is_element()) {
                 let Styled {
@@ -296,7 +299,7 @@ impl Computed {
                     pointer,
                     parts,
                 } = walk.styled(id, &inherited, Parts::Matching);
-                (Arc::new(style), pointer, parts)
+                (intern(&mut pool, style), pointer, parts)
             } else {
                 let (_, shared) = texts
                     .entry(Arc::as_ptr(&inherited))
@@ -328,6 +331,17 @@ impl Computed {
             }
         }
     }
+}
+
+/// The map in `pool` equal to `style`, or `style` made shared and added to it.
+fn intern(pool: &mut HashMap<u64, Vec<Arc<Style>>>, style: Style) -> Arc<Style> {
+    let same = pool.entry(super::memory::content_hash(&style)).or_default();
+    if let Some(found) = same.iter().find(|found| ***found == style) {
+        return Arc::clone(found);
+    }
+    let made = Arc::new(style);
+    same.push(Arc::clone(&made));
+    made
 }
 
 /// What a [`Computed::refresh`] did.

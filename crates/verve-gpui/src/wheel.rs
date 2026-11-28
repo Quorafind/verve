@@ -82,6 +82,7 @@ pub(crate) fn turned(
     origin: Point<Pixels>,
     window: &mut Window,
 ) {
+    let _timed = crate::frame_stats::Timer::start(crate::frame_stats::Busy::Wheel);
     let mut state = state.borrow_mut();
     if state.picking {
         return;

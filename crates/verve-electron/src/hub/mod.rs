@@ -60,11 +60,24 @@ fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
     slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The idle sleep: [`IDLE`], or what `VERVE_ISOLATE_IDLE_MS` says, to measure what a longer one
+/// would save (every wake runs the guest's beat and publish).
+fn idle_sleep() -> Duration {
+    static SLEEP: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *SLEEP.get_or_init(|| {
+        std::env::var("VERVE_ISOLATE_IDLE_MS")
+            .ok()
+            .and_then(|ms| ms.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map_or(IDLE, Duration::from_millis)
+    })
+}
+
 fn isolate_options(name: String) -> IsolateOptions {
     IsolateOptions {
         name,
         stack_size: STACK,
-        idle: IDLE,
+        idle: idle_sleep(),
     }
 }
 

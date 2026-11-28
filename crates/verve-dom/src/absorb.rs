@@ -34,6 +34,7 @@ impl Document {
         // A new sheet restyles everything and the old styles are kept whole to compare with; a
         // change to some nodes keeps only the styles of the nodes it worked out again.
         let whole = full.then(|| view.computed.clone());
+        let _tag = verve::alloc_tag::scope(verve::alloc_tag::CASCADE);
         let refreshed =
             view.computed
                 .refresh(&state.dom, &styler, key, &changes.nodes, &changes.touched);

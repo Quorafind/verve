@@ -60,6 +60,11 @@ pub(crate) struct PageLayout {
 }
 
 impl PageLayout {
+    /// What the page's layout engine holds, for the memory trace.
+    pub(crate) fn memory(&self) -> crate::memtrace::Fields {
+        self.engine.borrow().memory()
+    }
+
     /// Lays `document` out from now on, measuring text with `measurer`: the shell's over GPUI's
     /// text system, or the headless one.
     pub(crate) fn install(document: &Document, measurer: Arc<dyn TextMeasurer>) -> Self {

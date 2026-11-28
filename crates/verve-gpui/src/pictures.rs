@@ -33,6 +33,8 @@ pub(crate) struct Pictures {
     by_vector: HashMap<(ImageKey, u32, u32), Picture>,
     table: Arc<ImageTable>,
     retired: Vec<Arc<RenderImage>>,
+    /// What the window's pictures tell the memory trace, when `VERVE_TRACE_MEMORY` is on.
+    mem: Option<verve_electron::memtrace::Source>,
 }
 
 struct Picture {
@@ -213,6 +215,46 @@ impl Pictures {
                 picture.give_up(&mut self.retired);
             }
         }
+        self.say_memory();
+    }
+
+    /// Says what the pictures hold to the memory trace, if it is on and a second has gone: the
+    /// pixels this window keeps for GPUI (each a copy of what the page decoded) by kind.
+    fn say_memory(&mut self) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static WINDOWS: AtomicU32 = AtomicU32::new(0);
+        if !verve_electron::memtrace::enabled() {
+            return;
+        }
+        if self.mem.is_none() {
+            let n = WINDOWS.fetch_add(1, Ordering::Relaxed);
+            self.mem = verve_electron::memtrace::source(format!("pictures {n}"));
+        }
+        let Some(source) = self.mem.as_ref().filter(|source| source.due()) else {
+            return;
+        };
+        let sum = |all: &mut dyn Iterator<Item = &Picture>| -> (u64, u64) {
+            all.fold((0, 0), |(n, bytes), picture| {
+                (n + 1, bytes + weight(picture) as u64)
+            })
+        };
+        let (gradients, gradient_bytes) = sum(&mut self.by_gradient.values());
+        let (pages, page_bytes) = sum(&mut self.by_page.values().map(|(_, picture)| picture));
+        let (vectors, vector_bytes) = sum(&mut self.by_vector.values());
+        let retired: u64 = self
+            .retired
+            .iter()
+            .map(|image| bytes_of(image) as u64)
+            .sum();
+        source.set(vec![
+            ("gradients", gradients),
+            ("gradient_bytes", gradient_bytes),
+            ("pages", pages),
+            ("page_bytes", page_bytes),
+            ("vectors", vectors),
+            ("vector_bytes", vector_bytes),
+            ("retired_bytes", retired),
+        ]);
     }
 
     /// The pictures given up before this frame, for it to give back to GPUI.

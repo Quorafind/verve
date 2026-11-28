@@ -262,6 +262,7 @@ fn record(point: Point) {
 /// Writes the stages reached, as one line of `name=microseconds` pairs after `init=` (how old
 /// the process was when the trace began).
 pub fn report() {
+    crate::memtrace::exit();
     if !enabled() {
         return;
     }

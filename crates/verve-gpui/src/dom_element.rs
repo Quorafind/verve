@@ -200,6 +200,7 @@ impl Element for DomElement {
             let mut state = self.state.borrow_mut();
             (state.list.clone(), state.plan())
         };
+        verve_electron::memtrace::PAINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut span = trace::span("shell", "shell.paint");
         if let (Some(list), Some(plan)) = (list, plan) {
             span.arg("commands", plan.commands.len() as u64);
