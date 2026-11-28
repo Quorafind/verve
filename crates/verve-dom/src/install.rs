@@ -65,9 +65,46 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
         s.local = storage.load();
         s.storage = Some(storage);
     }
+    // A page's workers are new realms: they have Node where the host says so, not because the
+    // kernel's own default (`verve run`'s) is to give it.
+    runtime.set_workers_node(options.workers_node);
+    runtime.set_import_base(Some(import_base(&state)));
     load::install_worker_source(runtime, &state);
     runtime.run_microtasks();
     Document::of(runtime).ok_or_else(|| "the document did not install".to_owned())
+}
+
+/// Where a relative `import()` resolves against when its script has no address of its own (a
+/// script run from outside, `executeJavaScript`'s) or is the document's (an inline one): the
+/// document's base URL, `<base href>` included, as HTML's fallback base URL has it.
+fn import_base(state: &Shared) -> verve::ImportBase {
+    let state = Rc::clone(state);
+    Rc::new(move |importer: Option<&url::Url>| {
+        // The state held for a change cannot say: nothing resolves, rather than against the
+        // process's working directory, which no page has to do with.
+        let Ok(state) = state.try_borrow() else {
+            return url::Url::parse("about:blank").ok();
+        };
+        // The document's own: its address now, or one it has had since it loaded (`pushState`,
+        // `replaceState`, a fragment). A script or handler is named after the address at the time
+        // it was compiled, and still belongs to the document. The history would not do:
+        // `replaceState` takes the old address out of it.
+        let own = |importer: &url::Url| {
+            *importer == state.url || state.addresses.iter().any(|a| a == importer.as_str())
+        };
+        if importer.is_some_and(|importer| !own(importer)) {
+            return None;
+        }
+        let base = state.base_url();
+        let resolves = !base.cannot_be_a_base() && !matches!(base.scheme(), "blob" | "javascript");
+        // A document that cannot be a base (`about:blank`, `data:`, `blob:`) resolves no
+        // relative specifier: not against the process's working directory either.
+        Some(if resolves {
+            base
+        } else {
+            url::Url::parse("about:blank").ok()?
+        })
+    })
 }
 
 pub(crate) fn install_classes(context: &mut Context, options: &Options) -> JsResult<()> {

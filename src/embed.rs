@@ -8,8 +8,9 @@ use std::rc::Rc;
 
 use boa_engine::{Context, JsResult, JsValue};
 
-use crate::ImportMap;
+use crate::esm::{ImportBase, ModuleRules};
 use crate::vfs;
+use crate::{ImportMap, WorldId};
 use crate::{Level, ModuleMaker, ProcessInfo, Runtime, native, navigator, process, shared};
 
 /// Where a console line came from, when the runtime knows: the file it was written in, and the
@@ -22,6 +23,11 @@ pub struct SourcePos {
     pub line: u32,
     /// The column in that line, counting from 1.
     pub column: u32,
+}
+
+/// [`Runtime::set_world_modules`], from code that has only the context.
+pub fn set_world_modules(context: &Context, world: WorldId, rules: ModuleRules) {
+    shared(context).esm.set_world_rules(world, rules);
 }
 
 /// Node's globals: what a realm without Node does not have, and what a page's embedder takes
@@ -227,5 +233,28 @@ impl Runtime {
     /// `set_local_modules(false)` is set too, or the grants will not hold a module import.
     pub fn set_web_modules(&mut self, on: bool) {
         shared(&self.context).esm.set_web_only(on);
+    }
+
+    /// Says how `world` resolves what it imports, whatever the realm's own rules are: a world
+    /// an embedder makes starts with the realm's ([`ModuleRules::Page`]), and a page that has
+    /// Node would hand it to every numbered world. [`ModuleRules::Web`] makes the world's
+    /// `import` and `import()` the web's (no `node:*`, no bare names); [`ModuleRules::Node`]
+    /// makes them Node's even where the realm's are the web's (a preload's world), except that
+    /// a script with no file of its own (`Runtime::eval` gives none; a `Referrer::Realm`; one of
+    /// another realm than the running one; the document's own, as the base answers) may not `import()`
+    /// at all: `TypeError: A dynamic import callback was not specified.` The rules are those of
+    /// the world that runs the import. [`ModuleRules::Sealed`] is the web's with that
+    /// refusal. The document's import map applies to the main world's imports only.
+    pub fn set_world_modules(&mut self, world: WorldId, rules: ModuleRules) {
+        set_world_modules(&self.context, world, rules);
+    }
+
+    /// Says what a relative `import()` resolves against when the importing script has no
+    /// address of its own, or is the document's (an inline script): the answer for the importer
+    /// (`None` when it has none), or `None` to leave it to the importer's own address and,
+    /// without one, the process's working directory. For `import` and `import()` only. A page's
+    /// host answers with `document.baseURI`. See [`ImportBase`].
+    pub fn set_import_base(&mut self, base: Option<ImportBase>) {
+        shared(&self.context).esm.set_import_base(base);
     }
 }

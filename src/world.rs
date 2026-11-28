@@ -155,7 +155,7 @@ impl Runtime {
     /// Makes a world: a realm with its own built-ins (`Array.prototype` is its own) and the
     /// runtime's web globals, `console`, the timers, `fetch`, `URL` and the rest, made anew in
     /// it. The event loop, the timer queue and the job queue are the runtime's, shared by every
-    /// world; so are the modules, which a world loads from the same cache.
+    /// world; so are the host's module sources (the text); a module itself is one of each world.
     ///
     /// # Errors
     ///

@@ -40,6 +40,11 @@ pub struct Options {
     /// Who says whether the page may use a permission (`Notification`, `navigator.permissions`,
     /// `clipboard.readText`); `None` refuses them all.
     pub permissions: Option<Box<dyn PermissionBackend>>,
+    /// Whether the workers the page starts have Node (`nodeIntegrationInWorker`): their globals,
+    /// `require`, Node's modules and the page's files. A page's workers are new realms, and
+    /// what is not stated is not granted: the default is `false`, and only a host that gives its
+    /// page Node says otherwise. See `verve::Runtime::set_workers_node`.
+    pub workers_node: bool,
 }
 
 impl Default for Options {
@@ -61,6 +66,7 @@ impl Default for Options {
             secure_schemes: Vec::new(),
             cookies: None,
             permissions: None,
+            workers_node: false,
         }
     }
 }

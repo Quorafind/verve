@@ -261,6 +261,8 @@ fn redirected(doc: &Document, runtime: &mut verve::Runtime, asked: &str, found: 
 
 /// Runs a module script whose graph is in.
 pub(super) fn run(doc: &Document, runtime: &mut verve::Runtime, script: &Script) {
+    // The main world's, whichever world is running when the document gets to it.
+    let running = runtime.enter_world(verve::MAIN_WORLD);
     let imported = match &script.url {
         Some(url) => {
             let found = doc.state.borrow().load.redirects.get(url.as_str()).cloned();
@@ -274,6 +276,7 @@ pub(super) fn run(doc: &Document, runtime: &mut verve::Runtime, script: &Script)
         }
     };
     runtime.run_microtasks();
+    runtime.enter_world(running);
     let context = runtime.context();
     let rejected = match &imported {
         Ok(promise) => rejection(promise),
