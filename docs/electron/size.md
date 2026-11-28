@@ -642,3 +642,10 @@ Neither branch adds a crate or a dependency. The merged tree is measured by the 
 `electron/p42-perf` merged on `docs/electron-plan` at its base 24308f427 (38,823,936 bytes, the R3 plan check's build): the release
 `electron.exe` is 38,829,056 bytes, +5,120 bytes for the startup trace (`VERVE_TRACE_STARTUP`); the harness is scripts and documents
 only. No new crate. The cap (41,943,040) leaves 3,113,984 bytes.
+
+## P27: realm grants
+
+`electron/p27-realm-grants` merged on `docs/electron-plan` (78436b76d, after P42's first phase) as `60be7bfc4`; the branch's base was
+24308f427 (38,823,936 bytes) and its tested tip 38,842,880 bytes, +18,944 bytes for the per-world module rules and maps, the import base,
+the main world's import map and the document's own handler scripts. No new crate. The merged tree is measured by the plan check after
+P42's second phase merges.
