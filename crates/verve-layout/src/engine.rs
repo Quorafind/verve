@@ -8,11 +8,12 @@ use verve_dom::{Align, Changes, NodeId, OffsetBox, Rect, ScrollRequest, Snapshot
 
 use crate::chunks;
 use crate::display_list::DisplayList;
+use crate::edit::{self, Edits};
 use crate::fonts::FontRegistry;
 use crate::geometry::Geometry;
-use crate::incremental::{Step, UpdateStats, classify, install, reread};
-use crate::inline::Fragment;
+use crate::incremental::{Reread, Step, UpdateStats, classify, install, reread};
 use crate::inline::query::{self, Placement, View};
+use crate::inline::{Fragment, InlineLayout};
 use crate::layout::{Laid, settle};
 use crate::measure::TextMeasurer;
 use crate::paint::{self, Text};
@@ -50,6 +51,9 @@ pub struct LayoutEngine {
     state: Option<State>,
     /// What the last update did.
     stats: UpdateStats,
+    /// What the last update changed in the tables of geometry, when it says so
+    /// ([`UpdateStats::edited`]).
+    edits: Edits,
 }
 
 /// The two ends of a selection: a node and an offset each.
@@ -63,6 +67,11 @@ struct State {
     /// Where the boxes are on the screen and what the questions about geometry read: worked out
     /// when first asked, so that a scroll that moves frames only does not place the boxes.
     located: OnceLock<Located>,
+    /// The places the painter reads (`paint_rect`, `frame`, `content`) of the last layout. A scroll
+    /// that moves frames only changes none of them, so it is kept when `located` is dropped and a
+    /// chunk repaint after a scroll places nothing. Its `rect` and `offset` may be stale: only the
+    /// painter reads it.
+    painted: Arc<Placed>,
     /// How far each box was scrolled (clamped) when the list was made, by box; and which boxes
     /// are frames. A scroll that moves frames only is a new table of offsets over the same items.
     offsets: Vec<[f32; 2]>,
@@ -87,9 +96,40 @@ struct State {
     list: Arc<DisplayList>,
 }
 
+/// What an edit in place is made from: the layout before it.
+struct Before<'a> {
+    was: &'a Laid,
+    scrollers: &'a Scrollers,
+    painted: &'a Arc<Placed>,
+    offsets: &'a [[f32; 2]],
+    frames: &'a [bool],
+    drawings: &'a HashMap<usize, Drawing>,
+    list: &'a Arc<DisplayList>,
+    sticky: bool,
+    scroll: &'a HashMap<NodeId, [f32; 2]>,
+    /// The lines of each box before the blocks were read again, and which blocks were.
+    lines: &'a [Option<Arc<InlineLayout>>],
+    read: &'a [usize],
+}
+
+/// What an edit in place comes to.
+struct InPlace {
+    list: Arc<DisplayList>,
+    painted: Arc<Placed>,
+    edits: Edits,
+    /// Whether the list is not the one there was.
+    changed: bool,
+}
+
+/// Lays the tree out, as the span `settle` says.
+fn settled(tree: &mut BoxTree) -> Laid {
+    let _span = trace::span("layout", "settle");
+    settle(tree)
+}
+
 /// The boxes of a layout where the offsets put them.
 struct Located {
-    placed: Placed,
+    placed: Arc<Placed>,
     /// The lines of every block of inline content, placed on the screen.
     blocks: Vec<Placement>,
     /// The border box of an inline element on each line it has content on.
@@ -100,7 +140,7 @@ struct Located {
 impl State {
     fn located(&self) -> &Located {
         self.located.get_or_init(|| {
-            let placed = place(&self.tree, &self.laid, &self.scrollers, &self.scroll);
+            let placed = Arc::new(place(&self.tree, &self.laid, &self.scrollers, &self.scroll));
             let blocks = placements(&self.tree, &self.laid, |index| placed.rect[index]);
             let spans = query::span_rects(&blocks);
             let rects = rects_of(&self.tree, &self.laid, &placed, &spans, &self.drawings);
@@ -143,6 +183,7 @@ impl LayoutEngine {
             svg_cache: svg::Cache::new(),
             state: None,
             stats: UpdateStats::default(),
+            edits: Edits::default(),
         }
     }
 
@@ -183,8 +224,15 @@ impl LayoutEngine {
         self.stats
     }
 
+    /// What the last update changed in the tables of geometry (rects, fragments, extents), taken:
+    /// empty unless it says it [edited](UpdateStats::edited).
+    pub fn take_edits(&mut self) -> Edits {
+        std::mem::take(&mut self.edits)
+    }
+
     fn bring_up_to_date(&mut self, snapshot: &Snapshot, changes: &Changes) -> bool {
         self.stats = UpdateStats::default();
+        self.edits = Edits::default();
         let key = (
             snapshot.revision,
             [snapshot.viewport.0.to_bits(), snapshot.viewport.1.to_bits()],
@@ -231,32 +279,193 @@ impl LayoutEngine {
                         reread(snapshot, &state.tree, &self.measurer, &self.fonts, &holders);
                     if let Some(rereads) = rereads {
                         let _layout = trace::span("layout", "layout");
-                        let State {
-                            mut tree,
-                            list,
-                            sticky,
-                            scrollers,
-                            ..
-                        } = self.state.take().expect("the state was just read");
-                        self.stats.relayout_nodes = install(&mut tree, &self.measurer, rereads);
-                        // The styles are the same, so are which boxes scroll and are sticky.
-                        return self.lay_out(
-                            snapshot,
-                            key,
-                            tree,
-                            Some(list),
-                            Some((sticky, scrollers)),
-                        );
+                        let state = self.state.take().expect("the state was just read");
+                        return self.reread_blocks(snapshot, key, state, rereads);
                     }
                 }
                 Step::Full => {}
             }
         }
         let _layout = trace::span("layout", "layout");
-        let tree = build(snapshot, &self.measurer, &self.fonts);
+        let mut tree = build(snapshot, &self.measurer, &self.fonts);
         self.stats.relayout_nodes = tree.boxes.len();
         let before = self.state.as_ref().map(|state| state.list.clone());
-        self.lay_out(snapshot, key, tree, before, None)
+        let laid = settled(&mut tree);
+        self.lay_out(snapshot, key, (tree, laid), before, None)
+    }
+
+    /// The blocks `rereads` were read again from `snapshot` and nothing else changed: their lines
+    /// are put in the tree and it is laid out. When little moved ([`edit::changed_boxes`]) the
+    /// places the painter reads are kept, only the chunks of the blocks are painted again and the
+    /// tables of geometry are told what changed ([`LayoutEngine::edit_in_place`]); otherwise it is
+    /// [`LayoutEngine::lay_out`].
+    fn reread_blocks(
+        &mut self,
+        snapshot: &Snapshot,
+        key: (u64, [u32; 2], u64),
+        state: State,
+        rereads: Vec<Reread>,
+    ) -> bool {
+        let State {
+            mut tree,
+            laid: was,
+            list,
+            sticky,
+            scrollers,
+            painted,
+            offsets,
+            frames,
+            drawings,
+            mut snapshot_offsets,
+            mut scroll,
+            ..
+        } = state;
+        let lines = tree.inline.clone();
+        let read: Vec<usize> = rereads.iter().map(|read| read.index).collect();
+        // What the old looks put outside the blocks' chunks (an outline, a group of opacity) is
+        // not painted again by them, so the new looks have to keep it: `install` overwrites them.
+        // A selection that highlights something is what the painter's tables here do not know.
+        let quiet = self.selection.is_none_or(|(from, to)| from == to)
+            && (rereads.iter()).all(|read| calm(&tree.boxes[read.index].props, &read.props));
+        self.stats.relayout_nodes = install(&mut tree, &self.measurer, rereads);
+        let laid = settled(&mut tree);
+        // The document's offsets are the ones the boxes were placed with, once clamped: a wheel
+        // moves the map but not the boxes of a block that cannot scroll further.
+        let steady = quiet
+            && (snapshot.scroll_offsets == snapshot_offsets
+                || place::scrolling(&tree, &laid, &scrollers, &snapshot.scroll_offsets)
+                    .iter()
+                    .all(|at| at.offset == offsets[at.index] && at.frame == frames[at.index]));
+        if steady {
+            snapshot_offsets.clone_from(&snapshot.scroll_offsets);
+            scroll.clone_from(&snapshot.scroll_offsets);
+        }
+        let fast = if steady {
+            let before = Before {
+                was: &was,
+                scrollers: &scrollers,
+                painted: &painted,
+                offsets: &offsets,
+                frames: &frames,
+                drawings: &drawings,
+                list: &list,
+                sticky,
+                scroll: &scroll,
+                lines: &lines,
+                read: &read,
+            };
+            self.edit_in_place(snapshot, (&tree, &laid), &before)
+        } else {
+            None
+        };
+        let Some(InPlace {
+            list,
+            painted,
+            edits,
+            changed,
+        }) = fast
+        else {
+            // The styles are the same, so are which boxes scroll and are sticky.
+            let same_styles = Some((sticky, scrollers));
+            return self.lay_out(snapshot, key, (tree, laid), Some(list), same_styles);
+        };
+        self.edits = edits;
+        self.stats.edited = true;
+        self.state = Some(State {
+            key,
+            snapshot: snapshot.clone(),
+            located: OnceLock::new(),
+            painted,
+            offsets,
+            frames,
+            sticky,
+            lines: OnceLock::new(),
+            ranks: OnceLock::new(),
+            snapshot_offsets,
+            tree,
+            laid,
+            scrollers,
+            scroll,
+            drawings,
+            list,
+        });
+        self.measurer.finish_layout();
+        changed
+    }
+
+    /// The list and places after an edit in place, or `None` when the whole layout is due: too
+    /// much moved, something that scrolls or draws a picture did, or a chunk cannot be painted
+    /// alone. The tables of geometry are told what moved ([`edit::edits_of`]) and nothing is
+    /// placed for it.
+    fn edit_in_place(
+        &mut self,
+        snapshot: &Snapshot,
+        (tree, laid): (&BoxTree, &Laid),
+        before: &Before,
+    ) -> Option<InPlace> {
+        let _span = trace::span("layout", "in_place");
+        let changed = edit::changed_boxes(before.was, laid, tree)?;
+        if !before.scrollers.same_page(tree, laid) {
+            return None;
+        }
+        if (changed.moved.iter())
+            .any(|index| place::scrolls(tree, *index) || before.drawings.contains_key(index))
+        {
+            return None;
+        }
+        let placed = if changed.moved.is_empty() {
+            before.painted.clone()
+        } else if before.sticky {
+            return None;
+        } else {
+            let placed = Arc::new(place(tree, laid, before.scrollers, before.scroll));
+            (placed.frame == before.frames).then_some(placed)?
+        };
+        // The blocks that have other lines than they had, which are the ones read again (their
+        // looks may be new too) and any that was laid out to other lines without being read.
+        let relaid: Vec<usize> = (tree.holders.iter().copied())
+            .filter(|&index| !edit::same_lines(&before.lines[index], &tree.inline[index]))
+            .collect();
+        let dirty: Vec<usize> = (before.read.iter().chain(&relaid))
+            .chain(&changed.moved)
+            .copied()
+            .collect();
+        let selection = HashMap::new();
+        let text = Text {
+            measurer: &*self.measurer,
+            snapshot,
+            selection: &selection,
+        };
+        // What the tables are told comes first: a sticky box on the way ends it before any paint.
+        let edits = edit::edits_of(
+            tree,
+            laid,
+            before.offsets,
+            &changed,
+            (&relaid, before.lines),
+        )?;
+        let parts = (tree, laid, &*placed);
+        let chunks =
+            paint::repaint_chunks(parts, (&text, before.drawings), (&dirty, true), before.list)?;
+        let (items, chunks, rebuilt, reused) = chunks::splice(before.list, chunks);
+        self.stats.rebuilt_chunks = rebuilt;
+        self.stats.reused_chunks = reused;
+        let list = if rebuilt == 0 {
+            before.list.clone()
+        } else {
+            self.adopt(DisplayList {
+                revision: 0,
+                items: items.into(),
+                chunks: chunks.into(),
+                ..(**before.list).clone()
+            })
+        };
+        Some(InPlace {
+            list,
+            painted: placed,
+            edits,
+            changed: rebuilt > 0,
+        })
     }
 
     /// Lays out `tree`, which stands for `snapshot`, and replaces what the engine keeps with the
@@ -265,14 +474,11 @@ impl LayoutEngine {
         &mut self,
         snapshot: &Snapshot,
         key: (u64, [u32; 2], u64),
-        mut tree: BoxTree,
+        (tree, laid): (BoxTree, Laid),
         before: Option<Arc<DisplayList>>,
         same_styles: Option<(bool, Scrollers)>,
     ) -> bool {
         self.stats.moved = true;
-        let settled = trace::span("layout", "settle");
-        let laid = settle(&mut tree);
-        drop(settled);
         let (sticky, scrollers) = match same_styles {
             Some((sticky, scrollers)) => (sticky, scrollers.laid_again(&tree, &laid)),
             None => (
@@ -284,7 +490,7 @@ impl LayoutEngine {
         };
         let scroll = snapshot.scroll_offsets.clone();
         let placing = trace::span("layout", "place");
-        let placed = place(&tree, &laid, &scrollers, &scroll);
+        let placed = Arc::new(place(&tree, &laid, &scrollers, &scroll));
         let blocks = placements(&tree, &laid, |index| placed.rect[index]);
         drop(placing);
         let ranks = OnceLock::new();
@@ -312,7 +518,7 @@ impl LayoutEngine {
         let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
         let located = OnceLock::from(Located {
             rects: rects_of(&tree, &laid, &placed, &spans, &drawings),
-            placed,
+            placed: placed.clone(),
             blocks,
             spans,
         });
@@ -321,6 +527,7 @@ impl LayoutEngine {
             key,
             snapshot: snapshot.clone(),
             located,
+            painted: placed,
             offsets,
             frames,
             sticky,
@@ -361,7 +568,8 @@ impl LayoutEngine {
                 return None;
             }
         }
-        let placed = &state.located().placed;
+        // The places the painter reads are the ones of the last layout, whatever scrolled since.
+        let placed = &*state.painted;
         let selection = HashMap::new();
         let text = Text {
             measurer: &*self.measurer,
@@ -369,7 +577,8 @@ impl LayoutEngine {
             selection: &selection,
         };
         let parts = (&state.tree, &state.laid, placed);
-        let chunks = paint::repaint_chunks(parts, (&text, &state.drawings), looks, &state.list)?;
+        let chunks =
+            paint::repaint_chunks(parts, (&text, &state.drawings), (looks, false), &state.list)?;
         let (items, chunks, rebuilt, reused) = chunks::splice(&state.list, chunks);
         self.stats.rebuilt_chunks = rebuilt;
         self.stats.reused_chunks = reused;
@@ -395,7 +604,12 @@ impl LayoutEngine {
         let Some(state) = self.state.take() else {
             return false;
         };
-        let placed = place(&state.tree, &state.laid, &state.scrollers, &state.scroll);
+        let placed = Arc::new(place(
+            &state.tree,
+            &state.laid,
+            &state.scrollers,
+            &state.scroll,
+        ));
         let blocks = placements(&state.tree, &state.laid, |index| placed.rect[index]);
         let selection = self.selection_boxes(&state.snapshot, &blocks, &state.ranks);
         let text = Text {
@@ -436,10 +650,11 @@ impl LayoutEngine {
         self.state = Some(State {
             located: OnceLock::from(Located {
                 rects: rects_of(&state.tree, &state.laid, &placed, &spans, &state.drawings),
-                placed,
+                placed: placed.clone(),
                 blocks,
                 spans,
             }),
+            painted: placed,
             offsets,
             frames,
             list,
@@ -501,8 +716,12 @@ impl LayoutEngine {
         if self.selection == selection {
             return false;
         }
+        // A caret (or no selection) highlights nothing: moving it changes no item, and typing
+        // moves it at every key.
+        let nothing = |it: Option<Selection>| it.is_none_or(|(from, to)| from == to);
+        let quiet = nothing(self.selection) && nothing(selection);
         self.selection = selection;
-        self.replace()
+        if quiet { false } else { self.replace() }
     }
 
     /// The selected parts of the lines of each block, by the block's box.
@@ -694,16 +913,7 @@ impl LayoutEngine {
             }
             None => place::screen_of(&state.tree, &state.laid, &state.offsets, index)?,
         };
-        let size = state.laid.size[index];
-        let rect = Rect::new(at[0], at[1], size[0], size[1]);
-        let [top, _, _, left] = state.laid.border[index];
-        let [pad_top, _, _, pad_left] = state.laid.padding[index];
-        Some(Placement {
-            holder: index,
-            origin: [rect.x + left + pad_left, rect.y + top + pad_top],
-            layout: state.tree.inline[index].clone()?,
-            bounds: rect,
-        })
+        edit::placement(&state.tree, &state.laid, index, at)
     }
 
     fn view<'a>(&'a self, state: &'a State) -> View<'a> {

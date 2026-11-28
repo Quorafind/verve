@@ -61,10 +61,12 @@ fn percentile(times: &mut [f32], at: f32) -> f32 {
 }
 
 fn report(what: &str, mut times: Vec<f32>) {
+    // The first iteration alone: a one-off cost of the first run shows apart from a real path.
+    let first = times.first().copied().unwrap_or(0.);
     let (p50, p95) = (percentile(&mut times, 0.5), percentile(&mut times, 0.95));
     let max = times.last().copied().unwrap_or(0.);
     println!(
-        "{what}: n {} p50 {p50:.3} ms p95 {p95:.3} ms max {max:.3} ms",
+        "{what}: n {} p50 {p50:.3} ms p95 {p95:.3} ms max {max:.3} ms (first {first:.3} ms)",
         times.len()
     );
 }
@@ -122,6 +124,7 @@ fn scroll_with(handler: &str, setup: &str, name: &str) {
                 dx: 0.,
                 dy: 11.,
                 target: list,
+                smooth: None,
             });
             guest.tick();
             let heard = began.elapsed();
@@ -185,8 +188,73 @@ fn wheel_on_list_2000_with_a_focused_editor_with_a_caret() {
     );
 }
 
+/// A mouse wheel's notches, one every eight frames, eased: what a frame of the glide costs when
+/// the page's `scroll` handler does `handler`. Each frame steps the container (a `scroll` event
+/// each), so a handler that reads a rect now makes the engine place the page once a frame and not
+/// once a notch.
+fn glide(handler: &str, name: &str) {
+    let handler = handler.to_owned();
+    let name = name.to_owned();
+    on_thread(move || {
+        let mut guest = list_guest();
+        let script =
+            format!("let sink = 0; list.addEventListener('scroll', () => {{ {handler} }}); 0");
+        guest.eval(&script).expect("the handler is added");
+        let list = guest.find("#list");
+        let (mut frames, mut notches) = (Vec::new(), Vec::new());
+        let mut applied = 2;
+        for _ in 0..40 {
+            let began = Instant::now();
+            guest.input(ToRendererInput::Wheel {
+                pointer: Pointer {
+                    x: 400.,
+                    y: 300.,
+                    ..Pointer::default()
+                },
+                dx: 0.,
+                dy: 100.,
+                target: list,
+                smooth: Some(Instant::now()),
+            });
+            guest.tick();
+            guest.publish(applied, true);
+            notches.push(millis(began.elapsed()));
+            applied += 1;
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(16));
+                let began = Instant::now();
+                guest.input(ToRendererInput::Frame { now: 0. });
+                guest.tick();
+                guest.publish(applied, true);
+                frames.push(millis(began.elapsed()));
+                applied += 1;
+            }
+        }
+        let top: f32 = guest.eval("list.scrollTop").unwrap().parse().unwrap();
+        assert!(top > 3000., "the glide scrolled the list: {top}");
+        report(&format!("renderer glide [{name}] notch"), notches);
+        report(&format!("renderer glide [{name}] frame"), frames);
+    });
+}
+
+#[test]
+#[ignore = "benchmark: see the module comment"]
+fn glide_on_list_2000_with_no_scroll_handler_work() {
+    glide("sink += 1;", "none");
+}
+
+#[test]
+#[ignore = "benchmark: see the module comment"]
+fn glide_on_list_2000_with_a_scroll_handler_that_reads_a_rect() {
+    glide("sink += list.getBoundingClientRect().top;", "rect");
+}
+
 /// A guest on the list2000 page, with its first view taken.
 fn list_guest() -> RendererGuest {
+    guest_with_rows(2000)
+}
+
+fn guest_with_rows(rows: usize) -> RendererGuest {
     let dir = std::env::temp_dir().join("verve-scroll-bench");
     std::fs::create_dir_all(&dir).expect("a folder");
     let hub = Hub::new(ElectronOptions {
@@ -204,13 +272,68 @@ fn list_guest() -> RendererGuest {
          document.head.append(style);\n\
          document.body.style.cssText = 'margin: 0; height: 100%';\n\
          const list = document.createElement('div'); list.id = 'list'; document.body.append(list);\n\
-         buildRows(list, 2000);\n0",
+         buildRows(list, {rows});\n0",
         style_text()
     );
     guest.eval(&script).expect("the page's script runs");
     guest.tick();
     assert!(guest.publish(1, true).is_some(), "a first view");
     guest
+}
+
+/// A smooth wheel is eased a frame at a time, which the view says (it wants frames, and names
+/// the container) until it has arrived, and not at all when the page prevents the wheel.
+#[test]
+fn a_smooth_wheel_wants_frames_until_it_arrives_and_a_prevented_one_wants_none() {
+    on_thread(|| {
+        let mut guest = guest_with_rows(60);
+        let list = guest.find("#list");
+        let notch = |guest: &mut RendererGuest| {
+            guest.input(ToRendererInput::Wheel {
+                pointer: Pointer {
+                    x: 400.,
+                    y: 300.,
+                    ..Pointer::default()
+                },
+                dx: 0.,
+                dy: 100.,
+                target: list,
+                smooth: Some(Instant::now()),
+            });
+            guest.tick();
+        };
+        notch(&mut guest);
+        let view = guest.publish(2, true).expect("a view");
+        assert!(view.wants_frame && view.gliding == [list.unwrap()]);
+        assert_eq!(
+            guest.eval("list.scrollTop").unwrap(),
+            "0",
+            "a frame steps it"
+        );
+        let mut applied = 3;
+        let mut last = view;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(16));
+            guest.input(ToRendererInput::Frame { now: 0. });
+            guest.tick();
+            last = guest.publish(applied, true).expect("a view");
+            applied += 1;
+            if !last.wants_frame {
+                break;
+            }
+        }
+        assert!(!last.wants_frame && last.gliding.is_empty(), "it arrived");
+        assert_eq!(guest.eval("list.scrollTop").unwrap(), "100");
+        guest
+            .eval(
+                "list.addEventListener('wheel', (e) => e.preventDefault(), { passive: false }); 0",
+            )
+            .unwrap();
+        notch(&mut guest);
+        let view = guest.publish(applied, true).expect("a view");
+        assert!(!view.wants_frame && view.gliding.is_empty());
+        assert_eq!(guest.eval("list.scrollTop").unwrap(), "100");
+    });
 }
 
 /// The pointer moves to the row `n` of the list (a row is 29 pixels with its border), the way the
@@ -287,6 +410,7 @@ fn wheel_under_a_still_pointer() {
                 dx: 0.,
                 dy: 29.,
                 target: list,
+                smooth: None,
             });
             guest.tick();
             assert!(

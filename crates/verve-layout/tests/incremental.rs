@@ -4,6 +4,7 @@
 //! failure names the seed and the step that reproduce it.
 #![allow(clippy::unwrap_used)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use verve::Runtime;
@@ -31,6 +32,8 @@ const PAGE: &str = r##"
   .card:hover { outline: 2px solid blue }
   td:hover { color: #c00 }
   .wide:hover { border-color: red }
+  .dim { opacity: .5; color: gray }
+  .err { outline: 2px solid red; color: #c00 }
 </style>
 <div id="app">
   <a id="big" href="#x" style="display: block; height: 300px; padding-top: 250px; box-sizing: border-box; cursor: pointer"><div style="height: 20px; background: #ddd"></div></a>
@@ -48,6 +51,7 @@ const PAGE: &str = r##"
   MORE
   <div class="card" style="position: absolute; left: 20px; top: 300px">g</div>
 </div>
+BODYMORE
 "##;
 
 /// What the page has besides: shapes that the reread, the atoms and `settle` each have their own
@@ -64,6 +68,8 @@ const MORE: &str = r##"
   <table><tr><td>one</td><td>two <span class="leaf">three</span></td></tr><tr><td class="leaf">four</td><td>five</td></tr></table>
   <div style="display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; width: 120px"><span class="leaf">some words that wrap on and on and on over three or four lines</span></div>
   <div style="width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap"><span class="leaf">clipped with an ellipsis at the end</span></div>
+  <div style="width: 120px; height: 300px"><p class="leaf">edit me</p><div><span class="leaf">before<div>block</div>after</span></div></div>
+  <div style="width: 160px"><p class="err">Required</p><div class="dim">Saving</div><p>tail</p></div>
 "##;
 
 /// Floats, a float cleared and one beside a block that avoids it: with one, no block of the page
@@ -82,7 +88,9 @@ fn page(floats: bool) -> String {
         })
         .collect();
     let more = format!("{MORE}{}", if floats { FLOATS } else { "" });
-    PAGE.replace("ROWS", &rows).replace("MORE", &more)
+    PAGE.replace("ROWS", &rows)
+        .replace("BODYMORE", MORE)
+        .replace("MORE", &more)
 }
 
 /// A small seeded generator: xorshift64*.
@@ -108,10 +116,22 @@ fn selection_script(v: u64) -> String {
     )
 }
 
-/// The script that picks the `n`th element of `#app` as `e`.
+/// The script that picks the `n`th element of `#app`, or of the shapes that are children of the
+/// body (blocks that are chunks of their own, the ones an edit in place can paint alone), as `e`.
 fn pick_script(n: u64) -> String {
     format!(
-        "const E = [...document.querySelectorAll('#app div, #app span, #app p, #app td')]; const e = E[{n} % E.length];"
+        "const E = [...document.querySelectorAll('#app div, #app span, #app p, #app td')]; \
+         for (const top of document.body.children) if (top.tagName === 'DIV' && top.id !== 'app') E.push(top, ...top.querySelectorAll('div, span, p, td')); \
+         const e = E[{n} % E.length];"
+    )
+}
+
+/// A change of looks that takes an outline or a group of opacity away (or puts it on), in the same
+/// update as a change of the text of the block.
+fn toggled_with_text(v: u64, class: &str) -> String {
+    format!(
+        "e.classList.toggle('{class}'); const t = [...e.childNodes].find((n) => n.nodeType === 3); if (t) t.nodeValue = 'text {v}'.repeat({} + 1);",
+        v % 3
     )
 }
 
@@ -140,7 +160,7 @@ fn edit(rng: &mut Seeded) -> String {
     let n = rng.below(1000);
     let v = rng.below(200);
     let pick = pick_script(n);
-    let body = match rng.below(29) {
+    let body = match rng.below(31) {
         0 => format!("e.style.backgroundColor = 'rgb({v}, {}, 90)';", 255 - v),
         1 => format!(
             "e.style.boxShadow = '{}';",
@@ -162,14 +182,7 @@ fn edit(rng: &mut Seeded) -> String {
                 "2px solid red"
             }
         ),
-        4 => format!(
-            "e.style.cursor = '{}';",
-            if v.is_multiple_of(2) {
-                "pointer"
-            } else {
-                "default"
-            }
-        ),
+        4 => format!("e.style.cursor = '{}';", ["pointer", "default"][(v % 2) as usize]),
         5 => format!("e.style.width = '{}px';", 40 + v),
         6 => format!(
             "e.style.display = '{}';",
@@ -219,6 +232,8 @@ fn edit(rng: &mut Seeded) -> String {
         25 => format!("e.appendChild(document.createTextNode(' tail {v}'));"),
         26 => selection_script(v),
         27 | 28 => shorthand_edit(v),
+        29 => toggled_with_text(v, "err"),
+        30 => toggled_with_text(v, "dim"),
         _ => format!("e.style.borderRadius = '{}px';", v % 12),
     };
     format!("{{ {pick} {body} }}")
@@ -359,11 +374,94 @@ fn carets_agree(
     Ok(())
 }
 
+/// The tables of geometry the document keeps, as the renderer's layout provider keeps them: made
+/// whole from the engine after an update that moved boxes, patched with what the update says it
+/// edited, and left alone by one that moved nothing.
+#[derive(Debug, PartialEq)]
+struct Tables {
+    rects: HashMap<NodeId, Rect>,
+    extents: HashMap<NodeId, [f32; 2]>,
+    fragments: HashMap<NodeId, Vec<Rect>>,
+}
+
+impl Tables {
+    fn of(engine: &LayoutEngine) -> Self {
+        let rects: HashMap<NodeId, Rect> = engine.rects().collect();
+        let extents = rects
+            .keys()
+            .filter_map(|&node| Some((node, engine.scroll_extent(node)?)))
+            .collect();
+        Self {
+            rects,
+            extents,
+            fragments: engine.fragments().collect(),
+        }
+    }
+
+    /// What the provider does with the update `stats` describes (a copy of its rule: the
+    /// `verve-electron` test checks the provider itself). Answers whether any rect was patched.
+    fn follow(&mut self, engine: &mut LayoutEngine, stats: UpdateStats, changes: &Changes) -> bool {
+        if stats.moved || changes.is_empty() {
+            *self = Self::of(engine);
+            return false;
+        }
+        let edits = engine.take_edits();
+        for node in &edits.gone {
+            self.rects.remove(node);
+            self.extents.remove(node);
+            self.fragments.remove(node);
+        }
+        let moved = !edits.rects.is_empty();
+        self.rects.extend(edits.rects);
+        self.extents.extend(edits.scroll_extents);
+        self.fragments.extend(edits.fragments);
+        moved
+    }
+
+    /// Whether they are the tables a layout from nothing gives.
+    fn agree(&self, fresh: &LayoutEngine) -> Result<(), String> {
+        let whole = Self::of(fresh);
+        for (what, a, b) in [
+            (
+                "rects",
+                format!("{:?}", sorted(&self.rects)),
+                format!("{:?}", sorted(&whole.rects)),
+            ),
+            (
+                "extents",
+                format!("{:?}", sorted(&self.extents)),
+                format!("{:?}", sorted(&whole.extents)),
+            ),
+            (
+                "fragments",
+                format!("{:?}", sorted(&self.fragments)),
+                format!("{:?}", sorted(&whole.fragments)),
+            ),
+        ] {
+            if a != b {
+                return Err(format!("the patched {what} differ: {a} against {b}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn sorted<T: Clone>(table: &HashMap<NodeId, T>) -> Vec<(NodeId, T)> {
+    let mut all: Vec<_> = table
+        .iter()
+        .map(|(node, value)| (*node, value.clone()))
+        .collect();
+    all.sort_by_key(|(node, _)| *node);
+    all
+}
+
 /// A page and the engine that is kept up to date with it.
 struct Kept {
     runtime: Runtime,
     document: Document,
     engine: LayoutEngine,
+    /// The tables of geometry as the document would keep them.
+    tables: Tables,
     /// What the last `edit` cost a layout from scratch of the same page, by `relayout_nodes`.
     from_scratch: usize,
 }
@@ -383,6 +481,7 @@ impl Kept {
         Self {
             runtime,
             document,
+            tables: Tables::of(&engine),
             engine,
             from_scratch: 0,
         }
@@ -425,6 +524,7 @@ impl Kept {
         let stats = self
             .engine
             .update_with_stats(&update.snapshot, &update.changes);
+        self.tables.follow(&mut self.engine, stats, &update.changes);
         let selection = self.document.selection_boundaries(&mut self.runtime);
         self.engine.set_selection(selection);
         let mut fresh = engine();
@@ -432,7 +532,10 @@ impl Kept {
             .update_with_stats(&update.snapshot, &Changes::default())
             .relayout_nodes;
         fresh.set_selection(selection);
-        if let Err(why) = same(&self.engine, &fresh).and_then(|()| wheel_agrees(&self.engine)) {
+        if let Err(why) = same(&self.engine, &fresh)
+            .and_then(|()| wheel_agrees(&self.engine))
+            .and_then(|()| self.tables.agree(&fresh))
+        {
             panic!(
                 "{why}
 script: {script}"
@@ -517,6 +620,200 @@ fn a_hover_after_a_scroll_is_what_a_layout_from_nothing_gives() {
         assert_eq!(stats.relayout_nodes, 0);
         page.edit("document.getElementById('scroller').scrollTop = 20;");
         page.hover("#scroller .leaf");
+    });
+}
+
+/// The first hover after a scroll paints the chunks of the rows from the places the last layout
+/// gave them (a scroll of frames moves none of them), so it places nothing, and the list is the
+/// one a layout from nothing gives.
+#[test]
+fn the_first_hover_after_a_scroll_places_nothing() {
+    on_page(|| {
+        // A sticky box places the boxes again for every scroll.
+        let mut page = Kept::of(&page(false).replace("position: sticky; top: 0;", ""));
+        page.edit("document.querySelectorAll('#scroller .row')[10].id = 'r10';");
+        for (n, top) in [150., 20., 70.].into_iter().enumerate() {
+            scrolled(
+                &mut page,
+                &format!("document.getElementById('scroller').scrollTop = {top};"),
+            );
+            assert!(!page.engine.is_placed(), "the scroll placed the page");
+            let selector = ["#r10", "#scroller .leaf", "#r10"][n];
+            let node = {
+                let dom = page.document.dom();
+                dom.query(dom.document, selector).unwrap()
+            };
+            page.document
+                .hover(&mut page.runtime, Some(node), &Pointer::default());
+            let update = page.document.update();
+            let stats = page
+                .engine
+                .update_with_stats(&update.snapshot, &update.changes);
+            assert!(stats.changed && !stats.moved, "step {n}: {stats:?}");
+            assert_eq!(stats.relayout_nodes, 0, "step {n}");
+            assert!(stats.rebuilt_chunks >= 1, "step {n}: {stats:?}");
+            assert!(
+                !page.engine.is_placed(),
+                "the first hover after the scroll {n} placed the page"
+            );
+            // A layout from nothing: an engine that has laid out the snapshot before the hover
+            // would take the empty `Changes` for "nothing changed" and miss it.
+            let mut fresh = engine();
+            fresh.update_with_stats(&update.snapshot, &Changes::default());
+            same(&page.engine, &fresh).unwrap_or_else(|why| panic!("step {n}: {why}"));
+        }
+    });
+}
+
+/// Runs `script` and brings the engine up to date as the renderer does, without asking where
+/// any box is: what the update did, a layout from nothing of the same document, and the tables
+/// patched as the document's are.
+fn stepped(page: &mut Kept, script: &str) -> (UpdateStats, LayoutEngine) {
+    run(&mut page.runtime, script);
+    let update = page.document.update();
+    let stats = page
+        .engine
+        .update_with_stats(&update.snapshot, &update.changes);
+    page.tables.follow(&mut page.engine, stats, &update.changes);
+    let mut fresh = engine();
+    fresh.update(&update.snapshot, &Changes::default());
+    (stats, fresh)
+}
+
+/// A text edit that moves no box lays the block out in place: nothing is placed, only the chunk
+/// of the text of that block is made again, and the tables are told of the inline elements whose
+/// lines changed and of nothing else.
+#[test]
+fn a_text_edit_that_moves_nothing_places_nothing_and_paints_its_block_alone() {
+    on_page(|| {
+        let mut page = small(
+            r##"<div id="a" style="height: 20px">one two</div>
+<div id="b" style="height: 20px">three <span id="s" class="leaf">four</span></div>
+<div id="c" style="height: 20px">five</div><div id="d">tail</div>"##,
+        );
+        let (stats, fresh) = stepped(
+            &mut page,
+            "document.getElementById('a').firstChild.data = 'one two three';",
+        );
+        assert!(stats.edited && !stats.moved && stats.changed, "{stats:?}");
+        assert!(stats.relayout_nodes > 0 && stats.relayout_nodes < fresh.stats().relayout_nodes);
+        assert_eq!(stats.rebuilt_chunks, 1, "the text of the block");
+        assert!(!page.engine.is_placed(), "the edit placed the page");
+        same(&page.engine, &fresh).unwrap();
+        page.tables.agree(&fresh).unwrap();
+        // An inline element in the block: its rect and its fragments are patched.
+        let (stats, fresh) = stepped(
+            &mut page,
+            "document.getElementById('s').textContent = 'four and more';",
+        );
+        assert!(stats.edited && !stats.moved, "{stats:?}");
+        assert!(!page.engine.is_placed(), "the edit placed the page");
+        let span = {
+            let dom = page.document.dom();
+            dom.query(dom.document, "#s").unwrap()
+        };
+        assert!(
+            page.tables.fragments.contains_key(&span),
+            "the span has fragments"
+        );
+        same(&page.engine, &fresh).unwrap();
+        page.tables.agree(&fresh).unwrap();
+        // The element goes: nothing is left of it in the tables.
+        let (stats, fresh) = stepped(
+            &mut page,
+            "document.getElementById('s').style.display = 'none';",
+        );
+        assert!(stats.edited, "{stats:?}");
+        same(&page.engine, &fresh).unwrap();
+        page.tables.agree(&fresh).unwrap();
+    });
+}
+
+/// A line that gets longer moves the atoms after it; a few boxes moved is still an edit in place,
+/// and what is not is the whole layout.
+#[test]
+fn a_text_edit_that_moves_atoms_is_laid_out_in_place_and_one_that_moves_a_lot_is_not() {
+    on_page(|| {
+        let mut page = small(
+            r##"<div id="p" style="width: 300px"><span id="t">text</span> <span style="display: inline-block; width: 20px; height: 10px; background: red">badge <span>in</span></span> <span style="display: inline-flex">flex</span> after</div>
+<div id="q">next</div><div id="r">last</div>"##,
+        );
+        let (stats, fresh) = stepped(
+            &mut page,
+            "document.getElementById('t').textContent = 'much longer text';",
+        );
+        assert!(stats.edited && !stats.moved, "{stats:?}");
+        same(&page.engine, &fresh).unwrap();
+        page.tables.agree(&fresh).unwrap();
+        // A line that wraps makes the block taller and moves what is below it: laid out whole.
+        let (stats, fresh) = stepped(
+            &mut page,
+            "document.getElementById('t').textContent = 'text '.repeat(40);",
+        );
+        assert!(stats.moved && !stats.edited, "{stats:?}");
+        same(&page.engine, &fresh).unwrap();
+        page.tables.agree(&fresh).unwrap();
+    });
+}
+
+/// What the old looks of a block put outside the chunks of its text (an outline at the end of the
+/// stacking context, a group of opacity) goes with them: a block that loses one in the update that
+/// changes its text is a layout from nothing.
+#[test]
+fn a_block_that_loses_an_outline_or_a_group_of_opacity_with_its_text_is_laid_out_whole() {
+    on_page(|| {
+        let mut page = small(
+            r##"<style>.err { color: #c00; outline: 2px solid #c00 } .pending { opacity: .5; color: gray }</style>
+<p id="h" class="err" style="margin: 0">Required</p><div style="height: 20px">tail</div>
+<div id="t"><p>Status:</p><p id="g" class="pending" style="margin: 0">Saving</p></div><div id="e">end</div><div>last</div>"##,
+        );
+        for script in [
+            "document.getElementById('h').className = '';",
+            "document.getElementById('h').className = 'err'; document.getElementById('h').firstChild.data = 'Required field';",
+            "{ const g = document.getElementById('g'); g.className = ''; g.firstChild.data = 'Saved'; }",
+            "{ const g = document.getElementById('g'); g.className = 'pending'; g.firstChild.data = 'Saving again'; }",
+            // The same looks, a new text, in a block that paints in its chunks alone: in place.
+            "document.getElementById('e').firstChild.data = 'the end';",
+        ] {
+            let (stats, fresh) = stepped(&mut page, script);
+            same(&page.engine, &fresh).unwrap_or_else(|why| panic!("{why}\nscript: {script}"));
+            page.tables.agree(&fresh).unwrap();
+            if script.contains("the end") {
+                assert!(stats.edited, "{stats:?}");
+            } else {
+                assert!(!stats.edited, "{script}: {stats:?}");
+            }
+        }
+    });
+}
+
+/// An inline element around a block has lines in the anonymous blocks on both sides of it: an edit
+/// of one of them tells the tables of all the lines or of none.
+#[test]
+fn an_edit_beside_an_inline_element_around_a_block_leaves_all_its_lines() {
+    on_page(|| {
+        let mut page = small(
+            r##"<div id="c" style="height: 300px; width: 100px">
+<p id="a">edit me</p>
+<div><span id="s">before<div id="b">block</div>after</span></div></div><div>below</div>"##,
+        );
+        for script in [
+            "document.getElementById('a').firstChild.data = 'edit me '.repeat(30);",
+            "document.getElementById('b').firstChild.data = 'block '.repeat(12);",
+            "document.getElementById('a').firstChild.data = 'edit';",
+        ] {
+            let (_, fresh) = stepped(&mut page, script);
+            same(&page.engine, &fresh).unwrap_or_else(|why| panic!("{why}\nscript: {script}"));
+            page.tables.agree(&fresh).unwrap();
+        }
+        let span = {
+            let dom = page.document.dom();
+            dom.query(dom.document, "#s").unwrap()
+        };
+        assert!(
+            page.tables.fragments[&span].len() >= 2,
+            "the lines of both sides"
+        );
     });
 }
 
@@ -905,6 +1202,36 @@ fn an_edit_beside_atoms_leaves_them_as_a_layout_from_nothing_has_them() {
     });
 }
 
+/// A block as wide as its content, with an atom of a percentage width: the atom settles in rounds
+/// from the width it had, so a longer text is a layout from nothing.
+#[test]
+fn a_percent_atom_in_a_block_as_wide_as_its_content_is_what_a_layout_from_nothing_has() {
+    on_page(|| {
+        let badge = r#"<span style="display: inline-block; width: 50%">badge</span>"#;
+        // The block itself, and one that takes its width from a box that is as wide as its content.
+        for holder in [
+            format!(r#"<div style="display: flex"><div id="h">label {badge}</div></div>"#),
+            format!(r#"<div style="display: flex"><div><p id="h">label {badge}</p></div></div>"#),
+            format!(r#"<table><tr><td><p id="h">label {badge}</p></td></tr></table>"#),
+            format!(
+                r#"<div style="position: absolute"><div><p id="h">label {badge}</p></div></div>"#
+            ),
+        ] {
+            let mut page = small(&format!("{holder}<div>next</div>"));
+            for script in [
+                "document.getElementById('h').firstChild.data = 'label with some more words than before, about fifty pixels more ';",
+                "document.getElementById('h').firstChild.data = 'label';",
+            ] {
+                let stats = page.edit(script);
+                assert!(
+                    !stats.edited && stats.relayout_nodes == page.from_scratch,
+                    "{holder}: {stats:?}"
+                );
+            }
+        }
+    });
+}
+
 /// An atomic inline that came or went, or moved, in a block that holds some: the block is not
 /// the one that was read, and what is laid out is what a layout from nothing gives.
 #[test]
@@ -1025,12 +1352,16 @@ fn after_random_edits_the_kept_engine_is_the_fresh_one() {
     on_page(|| {
         let mut repainted = 0;
         let mut skipped = 0;
+        // The steps laid out in place, with boxes that moved and without (the pages with floats
+        // are all whole layouts, so they are not counted).
+        let (mut in_place_moving, mut in_place_still) = (0, 0);
         for (seed, floats) in (1..=8_u64).flat_map(|seed| [(seed, false), (seed, true)]) {
             let mut runtime = Runtime::new();
             let document = document(&mut runtime, &page(floats));
             let mut kept = engine();
             let update = document.update();
             kept.update(&update.snapshot, &update.changes);
+            let mut tables = Tables::of(&kept);
             let mut rng = Seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             for step in 0..60 {
                 let script: String = (0..=rng.below(3)).map(|_| edit(&mut rng)).collect();
@@ -1049,6 +1380,11 @@ fn after_random_edits_the_kept_engine_is_the_fresh_one() {
                 }
                 let update = document.update();
                 let stats: UpdateStats = kept.update_with_stats(&update.snapshot, &update.changes);
+                let patched = tables.follow(&mut kept, stats, &update.changes);
+                if stats.edited && !floats {
+                    in_place_moving += usize::from(patched);
+                    in_place_still += usize::from(!patched);
+                }
                 // As the page does after each update: the engine is told what is selected.
                 let selection = document.selection_boundaries(&mut runtime);
                 kept.set_selection(selection);
@@ -1067,7 +1403,10 @@ fn after_random_edits_the_kept_engine_is_the_fresh_one() {
 script: {script}"
                     );
                 }
-                if let Err(why) = same(&kept, &fresh).and_then(|()| wheel_agrees(&kept)) {
+                if let Err(why) = same(&kept, &fresh)
+                    .and_then(|()| wheel_agrees(&kept))
+                    .and_then(|()| tables.agree(&fresh))
+                {
                     panic!("seed {seed}, floats {floats}, step {step}: {why}\nscript: {script}");
                 }
             }
@@ -1075,6 +1414,11 @@ script: {script}"
         // The test is no use if every edit took the whole layout.
         assert!(repainted > 0, "no edit was a repaint");
         assert!(skipped > 0, "no edit was skipped");
+        assert!(in_place_still > 0, "no edit was laid out in place");
+        assert!(
+            in_place_moving > 0,
+            "no edit that moved boxes was laid out in place"
+        );
     });
 }
 
@@ -1124,5 +1468,24 @@ fn what_is_placed_within_a_window_is_all_that_can_be_seen_in_it() {
                 placed.item
             );
         }
+    });
+}
+
+/// A caret highlights nothing: moving it, or setting it, leaves the list as it is; a selection
+/// that highlights text changes it, and so does taking that away.
+#[test]
+fn a_caret_moves_without_changing_the_list() {
+    on_page(|| {
+        let mut page = small(r##"<div id="a">one two three</div>"##);
+        let text = text_in(&page, "#a");
+        let before = page.engine.display_list();
+        assert!(!page.engine.set_selection(Some(((text, 1), (text, 1)))));
+        assert!(!page.engine.set_selection(Some(((text, 4), (text, 4)))));
+        assert!(!page.engine.set_selection(None));
+        assert!(Arc::ptr_eq(&before, &page.engine.display_list()));
+        assert!(page.engine.set_selection(Some(((text, 0), (text, 3)))));
+        assert!(page.engine.display_list().items.len() > before.items.len());
+        assert!(page.engine.set_selection(Some(((text, 4), (text, 4)))));
+        assert_eq!(page.engine.display_list().items, before.items);
     });
 }

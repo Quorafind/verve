@@ -214,6 +214,7 @@ fn input_of(event: &JsObject, context: &mut Context) -> JsResult<Vec<ToRendererI
             dx: -fields.f32("deltaX", 0., context)?,
             dy: -fields.f32("deltaY", 0., context)?,
             target: None,
+            smooth: None,
         }],
         "keyDown" | "rawKeyDown" => vec![ToRendererInput::Key { down: true, key }],
         "keyUp" => vec![ToRendererInput::Key { down: false, key }],

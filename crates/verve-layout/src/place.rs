@@ -71,6 +71,11 @@ impl Scrollers {
         }
     }
 
+    /// Whether the page's content reaches as far in `laid` as it did.
+    pub(crate) fn same_page(&self, tree: &BoxTree, laid: &Laid) -> bool {
+        extent_of(tree, laid, &self.counted) == self.page
+    }
+
     /// The same for a layout of the same boxes and styles, which only moved and resized them:
     /// only how far the page reaches is worked out again.
     pub(crate) fn laid_again(self, tree: &BoxTree, laid: &Laid) -> Self {
