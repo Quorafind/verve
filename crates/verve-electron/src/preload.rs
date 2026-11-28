@@ -17,7 +17,6 @@ use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, Source, js_stri
 use verve::native::{self, arg};
 use verve::vfs::Overlay;
 use verve::{MAIN_WORLD, Runtime, WorldId, current_world};
-use verve_dom::Document;
 
 use crate::api::ipc_renderer::Outbox;
 use crate::api::{context_bridge, ipc_renderer, web_frame, web_utils};
@@ -90,14 +89,20 @@ pub(crate) fn workers_have_node(prefs: &WebPreferences) -> bool {
     node_allowed(prefs) && prefs.node_integration_in_worker
 }
 
-/// What a page's realm may do beyond the page itself: every network, as Chromium's renderer
-/// reaches any, and more only where Node runs in it: with `nodeIntegration` or a preload, and no
+/// Whether Node runs in the page's realm at all: with `nodeIntegration` or a preload, and no
 /// sandbox (`page_has_node` only decides what the page's own scripts see: a preload's world has
-/// Node in the same realm as a page that has none). A page without Node gets no listening sockets, no raw DNS, and no file it may read or
-/// write: the realm's default is `verve run`'s, the disk. (Its own `file:` scripts are the
-/// document's to load, by `set_local_modules`.)
+/// Node in the same realm as a page that has none). A sandboxed preload gets the limited
+/// `require` and `process`.
+pub(crate) fn node_in_realm(prefs: &WebPreferences) -> bool {
+    !prefs.sandbox && (prefs.node_integration || prefs.preload.is_some())
+}
+
+/// What a page's realm may do beyond the page itself: every network, as Chromium's renderer
+/// reaches any, and more only where [`node_in_realm`]. A page without Node gets no listening
+/// sockets, no raw DNS, and no file it may read or write: the realm's default is `verve run`'s,
+/// the disk. (Its own `file:` scripts are the document's to load, by `set_local_modules`.)
 pub(crate) fn permissions_for(prefs: &WebPreferences) -> verve::Permissions {
-    if !prefs.sandbox && (prefs.node_integration || prefs.preload.is_some()) {
+    if node_in_realm(prefs) {
         return verve::Permissions::all();
     }
     verve::Permissions {
@@ -226,7 +231,6 @@ pub(crate) fn renderer_info() -> verve::ProcessInfo {
 /// [`run`] then runs the preload when the document starts to load.
 pub(crate) fn prepare(
     runtime: &mut Runtime,
-    document: &Document,
     prefs: &WebPreferences,
     outbox: &Outbox,
     overlay: Option<Arc<dyn Overlay>>,
@@ -256,7 +260,7 @@ pub(crate) fn prepare(
         .is_some_and(|path| path.is_absolute())
         && prefs.context_isolation
     {
-        match document.create_world(runtime) {
+        match verve_dom::create_world(runtime.context()) {
             Ok(world) => setup.preload_world.set(world),
             Err(error) => {
                 crate::log::stderr!("electron: the preload's world could not be made: {error}")
@@ -404,7 +408,7 @@ fn execute(
     path: &Path,
     source: &str,
 ) -> Result<(), (String, String)> {
-    let sandboxed = setup.prefs.sandbox;
+    let sandboxed = !node_in_realm(&setup.prefs);
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     describe_isolated_world(runtime, setup)?;
     let context = runtime.context();
