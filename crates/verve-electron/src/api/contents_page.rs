@@ -6,7 +6,7 @@
 
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue};
 use verve::native::{self, arg};
-use verve_dom::{Key, Modifiers, Pointer};
+use verve_dom::{Key, Modifiers, Pointer, keys};
 
 use super::define::{self, Args, Fields};
 use super::shared;
@@ -232,16 +232,11 @@ fn modifiers_of(event: &JsObject, context: &mut Context) -> JsResult<Modifiers> 
     for item in
         native::list_of(&list.map_or(JsValue::undefined(), Into::into), context).unwrap_or_default()
     {
-        match item
+        let word = item
             .as_string()
-            .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("shift") => held.shift = true,
-            Some("control" | "ctrl") => held.ctrl = true,
-            Some("alt") => held.alt = true,
-            Some("meta" | "cmd" | "command" | "super") => held.meta = true,
-            _ => {}
+            .map(|s| s.to_std_string_escaped().to_ascii_lowercase());
+        if let Some(modifier) = word.as_deref().and_then(keys::Modifier::named) {
+            held.hold(modifier);
         }
     }
     Ok(held)
@@ -254,15 +249,10 @@ fn key_named(name: &str) -> Key {
     if let (Some(only), None) = (chars.next(), chars.next()) {
         return Key::char(only);
     }
-    match name {
-        "Space" => Key::char(' '),
-        "Left" => Key::named("ArrowLeft"),
-        "Right" => Key::named("ArrowRight"),
-        "Up" => Key::named("ArrowUp"),
-        "Down" => Key::named("ArrowDown"),
-        "Esc" => Key::named("Escape"),
-        "Return" => Key::named("Enter"),
-        other => Key::named(other),
+    match keys::input_code(name) {
+        Some("Space") => Key::char(' '),
+        Some(code) => Key::named(code),
+        None => Key::named(name),
     }
 }
 

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use verve_dom::Rect;
 use verve_layout::{ControlKind, ControlLook, DateKind, PaintItem, Placed, Rgba, SelectOption};
 
-use crate::plan::{Command, Paint, Shape};
+use crate::plan::{Command, Paint, Shape, fade as fade_color};
 
 const WHITE: Rgba = [1., 1., 1., 1.];
 /// The border of a box that takes input: Chromium's `#767676`.
@@ -134,7 +134,7 @@ fn text_field(
 }
 
 fn fade(shape: Shape, opacity: f32) -> Shape {
-    let scale = |[r, g, b, a]: Rgba| [r, g, b, a * opacity];
+    let scale = |color| fade_color(color, opacity);
     match shape {
         Shape::Fill {
             bounds,

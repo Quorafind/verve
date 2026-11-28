@@ -931,7 +931,7 @@ fn text_field(
     }
 }
 
-fn shifted(rect: Rect, origin: [f32; 2]) -> Rect {
+pub(crate) fn shifted(rect: Rect, origin: [f32; 2]) -> Rect {
     Rect::new(
         rect.x + origin[0],
         rect.y + origin[1],

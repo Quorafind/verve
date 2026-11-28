@@ -10,7 +10,7 @@ use std::sync::Arc;
 use verve_dom::Rect;
 
 use super::{Effect, Painter};
-use crate::controls;
+use crate::controls::{self, shifted};
 use crate::display_list::{Border, DecorationKind, Fill, PaintItem, Rgba};
 use crate::inline::{DecorationStyle, Fragment, LineBox, SpanBox, SpanPaint, TextFragment};
 use crate::measure::TextMeasurer;
@@ -232,15 +232,6 @@ fn ink(text: &TextFragment, origin: [f32; 2]) -> Rect {
         baseline - 1.2 * size + dy.min(0.),
         text.width + dx.abs(),
         1.8 * size + dy.abs(),
-    )
-}
-
-fn shifted(rect: Rect, origin: [f32; 2]) -> Rect {
-    Rect::new(
-        rect.x + origin[0],
-        rect.y + origin[1],
-        rect.width,
-        rect.height,
     )
 }
 
