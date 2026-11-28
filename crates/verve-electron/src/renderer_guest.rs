@@ -661,6 +661,7 @@ impl Guest for RendererGuest {
         self.document.wake_frames(&mut self.runtime);
         let changed = !update.changes.is_empty();
         let (list, new_list) = self.layout.list();
+        crate::trace::mark(crate::trace::Point::FirstPublish);
         self.images.sync(
             &update.snapshot.images,
             &update.snapshot.canvases,

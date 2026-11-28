@@ -82,10 +82,16 @@ pub enum Point {
     FirstList,
     /// GPUI's first draw of the window's view, shown or not (OS thread).
     FirstDraw,
+    /// The renderer's first published view with a display list (renderer thread).
+    FirstPublish,
+    /// The shell takes the first view of a page out of the Hub to hand its window (OS thread).
+    ShellView,
+    /// The window is about to be handed its first display list (OS thread).
+    ListStart,
 }
 
 impl Point {
-    const ALL: [Point; 30] = [
+    const ALL: [Point; 33] = [
         Point::ArgsParsed,
         Point::Booted,
         Point::ShellPlatform,
@@ -116,6 +122,9 @@ impl Point {
         Point::WindowShown,
         Point::FirstList,
         Point::FirstDraw,
+        Point::FirstPublish,
+        Point::ShellView,
+        Point::ListStart,
     ];
 
     /// The name the report gives the stage.
@@ -151,6 +160,9 @@ impl Point {
             Point::WindowShown => "window_shown",
             Point::FirstList => "first_list",
             Point::FirstDraw => "first_draw",
+            Point::FirstPublish => "first_publish",
+            Point::ShellView => "shell_view",
+            Point::ListStart => "list_start",
         }
     }
 }
