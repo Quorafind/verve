@@ -175,6 +175,7 @@ M4 交付      P40 npm 包与发行布局   P41 兼容矩阵与真实应用   P4
 | [P41](packages/P41-compat-matrix.md) | 兼容矩阵与真实应用 | M1–M3 | 持续 | 持续 |
 | [P42](packages/P42-perf-startup.md) | 性能与启动 | M1–M3 | ✓ | M |
 | [P43](packages/P43-devtools.md) | 调试替代 | P13 | ✓ | S |
+| [P44](packages/P44-gpui-fork.md) | GPUI 分叉：空闲不重画、驱动线程、设备移出启动关键路径 | P42 P33 | | M |
 | [P50](packages/P50-napi.md) | N-API 原生模块（v2） | M4 | | XL |
 | [P60](packages/P60-js-bench.md) | JS 基准与剖析方法 | — | ✓ | S |
 | [P61](packages/P61-superlinear-builtins.md) | 超线性内建修复（`split`、`Map`/`Set` 删除、正则扫描） | — | ✓ | S |
