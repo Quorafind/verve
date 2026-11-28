@@ -312,77 +312,7 @@ pub(crate) fn distribute(context: &mut Context) {
                 .iter_mut()
                 .filter(|o| o.watch == Watch::Mutation)
             {
-                let options: Vec<MutationOptions> = observer
-                    .targets
-                    .iter()
-                    .map(|t| (t.node, &t.options))
-                    .chain(
-                        observer
-                            .transient
-                            .iter()
-                            .map(|(node, options)| (*node, options)),
-                    )
-                    .filter(|(target, options)| hears(path, *target, options, mutation))
-                    .map(|(_, options)| options.clone())
-                    .collect();
-                // 移除后的子树在本次交付前仍受原 subtree 注册观察，不要求观察 childList。
-                if let Mutation::ChildList { removed, .. } = mutation {
-                    let inherited: Vec<MutationOptions> = observer
-                        .targets
-                        .iter()
-                        .map(|t| (t.node, &t.options))
-                        .chain(
-                            observer
-                                .transient
-                                .iter()
-                                .map(|(node, options)| (*node, options)),
-                        )
-                        .filter(|(target, options)| options.subtree && path.contains(target))
-                        .map(|(_, options)| options.clone())
-                        .collect();
-                    for removed in removed {
-                        for options in &inherited {
-                            if !observer
-                                .transient
-                                .iter()
-                                .any(|(node, known)| node == removed && known == options)
-                            {
-                                observer.transient.push((*removed, options.clone()));
-                            }
-                        }
-                    }
-                }
-                if options.is_empty() {
-                    continue;
-                }
-                let mut kept = mutation.clone();
-                match &mut kept {
-                    Mutation::Attributes { old, .. }
-                        if !options.iter().any(|o| o.attribute_old_value) =>
-                    {
-                        *old = None
-                    }
-                    Mutation::CharacterData { old, .. }
-                        if !options.iter().any(|o| o.character_data_old_value) =>
-                    {
-                        old.clear()
-                    }
-                    _ => {}
-                }
-                let mut nodes = vec![kept.target()];
-                if let Mutation::ChildList {
-                    added,
-                    removed,
-                    previous,
-                    next,
-                    ..
-                } = &kept
-                {
-                    nodes.extend(added.iter().chain(removed.iter()).copied());
-                    nodes.extend(previous.iter().chain(next.iter()).copied());
-                }
-                observer.records.push(kept);
-                keep.push((observer.id, observer.object.upgrade(), nodes));
+                keep.extend(hear(observer, mutation, path));
             }
         }
     }
@@ -396,6 +326,94 @@ pub(crate) fn distribute(context: &mut Context) {
         );
         with_record(id, context, |record| record.kept.extend(objects));
     }
+}
+
+/// The options `observer` holds for each node it watches, and for each node it still watches after
+/// the node was removed from under a `subtree` registration (its transient registrations).
+fn registrations(observer: &ObserverRecord) -> impl Iterator<Item = (NodeId, &MutationOptions)> {
+    observer.targets.iter().map(|t| (t.node, &t.options)).chain(
+        observer
+            .transient
+            .iter()
+            .map(|(node, options)| (*node, options)),
+    )
+}
+
+/// What `observer` makes of one mutation, `path` being the ancestry of its target: the record it
+/// keeps, if it hears the mutation, and what the record holds alive until it is delivered.
+fn hear(
+    observer: &mut ObserverRecord,
+    mutation: &Mutation,
+    path: &[NodeId],
+) -> Option<(u32, Option<JsObject>, Vec<NodeId>)> {
+    let options: Vec<MutationOptions> = registrations(observer)
+        .filter(|(target, options)| hears(path, *target, options, mutation))
+        .map(|(_, options)| options.clone())
+        .collect();
+    // 移除后的子树在本次交付前仍受原 subtree 注册观察，不要求观察 childList。
+    if let Mutation::ChildList { removed, .. } = mutation {
+        observe_removed(observer, removed, path);
+    }
+    if options.is_empty() {
+        return None;
+    }
+    let kept = record_for(mutation, &options);
+    let nodes = record_nodes(&kept);
+    observer.records.push(kept);
+    Some((observer.id, observer.object.upgrade(), nodes))
+}
+
+/// Registers the `removed` nodes transiently with the `subtree` options that reached `path`.
+fn observe_removed(observer: &mut ObserverRecord, removed: &[NodeId], path: &[NodeId]) {
+    let inherited: Vec<MutationOptions> = registrations(observer)
+        .filter(|(target, options)| options.subtree && path.contains(target))
+        .map(|(_, options)| options.clone())
+        .collect();
+    for removed in removed {
+        for options in &inherited {
+            if !observer
+                .transient
+                .iter()
+                .any(|(node, known)| node == removed && known == options)
+            {
+                observer.transient.push((*removed, options.clone()));
+            }
+        }
+    }
+}
+
+/// `mutation` as the observer's `options` ask for it: an old value only when one of them wants it.
+fn record_for(mutation: &Mutation, options: &[MutationOptions]) -> Mutation {
+    let mut kept = mutation.clone();
+    match &mut kept {
+        Mutation::Attributes { old, .. } if !options.iter().any(|o| o.attribute_old_value) => {
+            *old = None
+        }
+        Mutation::CharacterData { old, .. }
+            if !options.iter().any(|o| o.character_data_old_value) =>
+        {
+            old.clear()
+        }
+        _ => {}
+    }
+    kept
+}
+
+/// The nodes a record refers to.
+fn record_nodes(record: &Mutation) -> Vec<NodeId> {
+    let mut nodes = vec![record.target()];
+    if let Mutation::ChildList {
+        added,
+        removed,
+        previous,
+        next,
+        ..
+    } = record
+    {
+        nodes.extend(added.iter().chain(removed.iter()).copied());
+        nodes.extend(previous.iter().chain(next.iter()).copied());
+    }
+    nodes
 }
 
 fn mutation_record(context: &mut Context, mutation: &Mutation) -> JsResult<JsValue> {
