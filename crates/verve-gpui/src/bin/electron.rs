@@ -20,6 +20,7 @@ use verve_electron::log::{attach_parent_console, redirect_stderr};
 
 fn main() -> ExitCode {
     verve_electron::trace::init();
+    verve_electron::memtrace::init();
     let fuses = Fuses::embedded();
     // SAFETY: `main` has only just begun, so no other thread exists to use the environment.
     let stderr_file = unsafe {

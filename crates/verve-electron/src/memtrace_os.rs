@@ -1,0 +1,270 @@
+//! What the operating system says of this process, for [`crate::memtrace`]: the working set and
+//! private bytes, the threads, the heaps, and where the working set lies (the program's own image,
+//! other images, private memory, mapped files and sections).
+
+/// The process's figures as `(name, value)`: bytes, unless the name says otherwise.
+#[cfg(windows)]
+pub(crate) fn process() -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    counters(&mut out);
+    out.push(("threads".into(), threads()));
+    heaps(&mut out);
+    working_set(&mut out);
+    out
+}
+
+#[cfg(not(windows))]
+pub(crate) fn process() -> Vec<(String, u64)> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn counters(out: &mut Vec<(String, u64)>) {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: `c` is zeroed and given the size the call needs.
+    let c = unsafe {
+        let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb);
+        c
+    };
+    out.push(("ws".into(), c.WorkingSetSize as u64));
+    out.push(("ws_peak".into(), c.PeakWorkingSetSize as u64));
+    out.push(("private".into(), c.PrivateUsage as u64));
+}
+
+/// How many threads the process has.
+#[cfg(windows)]
+fn threads() -> u64 {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+    // SAFETY: a snapshot handle, closed below; the entry is sized as the calls need.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let me = GetCurrentProcessId();
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut count = 0;
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == me {
+                count += 1;
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        count
+    }
+}
+
+/// What the process's heaps (the one the allocator uses, and any a library made) have handed out
+/// and hold.
+#[cfg(windows)]
+fn heaps(out: &mut Vec<(String, u64)>) {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Memory::{GetProcessHeaps, HEAP_SUMMARY, HeapSummary};
+
+    // SAFETY: the buffer holds as many handles as the call said, and each summary is sized.
+    let (allocated, committed, count) = unsafe {
+        let wanted = GetProcessHeaps(0, std::ptr::null_mut());
+        let mut heaps: Vec<HANDLE> = vec![std::ptr::null_mut(); wanted as usize + 8];
+        let got =
+            (GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) as usize).min(heaps.len());
+        let (mut allocated, mut committed) = (0u64, 0u64);
+        for heap in heaps.iter().take(got) {
+            let mut summary: HEAP_SUMMARY = std::mem::zeroed();
+            summary.cb = std::mem::size_of::<HEAP_SUMMARY>() as u32;
+            if HeapSummary(*heap, 0, &mut summary) != 0 {
+                allocated += summary.cbAllocated as u64;
+                committed += summary.cbCommitted as u64;
+            }
+        }
+        (allocated, committed, got as u64)
+    };
+    out.push(("heaps".into(), count));
+    out.push(("heap_allocated".into(), allocated));
+    out.push(("heap_committed".into(), committed));
+}
+
+/// One page of `QueryWorkingSetEx`'s answer.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PageState {
+    address: usize,
+    attributes: usize,
+}
+
+/// The sizes, by kind of memory, of the committed address space and of what of it is in the
+/// working set.
+#[cfg(windows)]
+#[derive(Default)]
+struct Kinds {
+    ws_exe: u64,
+    ws_dll: u64,
+    ws_private: u64,
+    ws_mapped: u64,
+    commit_exe: u64,
+    commit_dll: u64,
+    commit_private: u64,
+    commit_mapped: u64,
+}
+
+#[cfg(windows)]
+const PAGE: usize = 4096;
+#[cfg(windows)]
+const BATCH: usize = 8192;
+
+/// How many bytes of `size` from `base` are in the working set.
+///
+/// # Safety
+///
+/// `process` is a handle of this process with query rights; the pages are only asked about.
+#[cfg(windows)]
+unsafe fn resident_bytes(
+    process: windows_sys::Win32::Foundation::HANDLE,
+    base: usize,
+    size: usize,
+    batch: &mut Vec<PageState>,
+) -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+
+    let mut resident = 0u64;
+    let mut at = base;
+    while at < base + size {
+        batch.clear();
+        let end = (at + BATCH * PAGE).min(base + size);
+        batch.extend((at..end).step_by(PAGE).map(|address| PageState {
+            address,
+            attributes: 0,
+        }));
+        let bytes = std::mem::size_of_val(batch.as_slice()) as u32;
+        // SAFETY: `batch` is `bytes` long and is filled in by the call.
+        if unsafe { K32QueryWorkingSetEx(process, batch.as_mut_ptr().cast(), bytes) } != 0 {
+            let valid = batch.iter().filter(|p| p.attributes & 1 != 0).count();
+            resident += (valid * PAGE) as u64;
+        }
+        at = end;
+    }
+    resident
+}
+
+/// The file name, in lower case, of the image mapped at `base`.
+///
+/// # Safety
+///
+/// `process` is a handle of this process with query rights.
+#[cfg(windows)]
+unsafe fn module_of(
+    process: windows_sys::Win32::Foundation::HANDLE,
+    base: *mut std::ffi::c_void,
+) -> String {
+    use windows_sys::Win32::System::ProcessStatus::GetMappedFileNameW;
+
+    let mut name = [0u16; 520];
+    // SAFETY: `name` is as long as the call is told.
+    let n = unsafe { GetMappedFileNameW(process, base, name.as_mut_ptr(), name.len() as u32) };
+    let path = String::from_utf16_lossy(&name[..(n as usize).min(name.len())]);
+    path.rsplit('\\').next().unwrap_or("").to_lowercase()
+}
+
+/// Walks the address space and says how much of the working set is in each kind of memory:
+/// `ws_exe` (the program's own image), `ws_dll` (other images), `ws_dll_<name>` (the biggest of
+/// them), `ws_private` and `ws_mapped` (files and sections, which hold what drivers and the
+/// graphics stack share), with `commit_*` the committed size of each.
+#[cfg(windows)]
+fn working_set(out: &mut Vec<(String, u64)>) {
+    use std::collections::HashMap;
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    const COMMIT: u32 = 0x1000;
+    const PRIVATE: u32 = 0x2_0000;
+    const MAPPED: u32 = 0x4_0000;
+    const IMAGE: u32 = 0x100_0000;
+
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    let mut kinds = Kinds::default();
+    let mut by_module: HashMap<String, u64> = HashMap::new();
+    let mut batch: Vec<PageState> = Vec::with_capacity(BATCH);
+    let mut address = 0usize;
+    // SAFETY: the process pseudo-handle needs no closing; every pointer is to a buffer of the size
+    // passed with it; the queried addresses are only asked about, never read.
+    unsafe {
+        let me = GetCurrentProcess();
+        loop {
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if VirtualQuery(
+                address as *const _,
+                &mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            ) == 0
+            {
+                break;
+            }
+            let (base, size) = (info.BaseAddress as usize, info.RegionSize);
+            if info.State == COMMIT && size > 0 {
+                let resident = resident_bytes(me, base, size, &mut batch);
+                let committed = size as u64;
+                match info.Type {
+                    IMAGE => {
+                        let file = module_of(me, info.AllocationBase);
+                        if file == exe {
+                            kinds.ws_exe += resident;
+                            kinds.commit_exe += committed;
+                        } else {
+                            kinds.ws_dll += resident;
+                            kinds.commit_dll += committed;
+                            *by_module.entry(file).or_default() += resident;
+                        }
+                    }
+                    MAPPED => {
+                        kinds.ws_mapped += resident;
+                        kinds.commit_mapped += committed;
+                    }
+                    PRIVATE => {
+                        kinds.ws_private += resident;
+                        kinds.commit_private += committed;
+                    }
+                    _ => {}
+                }
+            }
+            let next = base.wrapping_add(size);
+            if size == 0 || next <= address || next > 0x7FFF_FFFF_FFFF {
+                break;
+            }
+            address = next;
+        }
+    }
+    for (name, value) in [
+        ("ws_exe", kinds.ws_exe),
+        ("ws_dll", kinds.ws_dll),
+        ("ws_private", kinds.ws_private),
+        ("ws_mapped", kinds.ws_mapped),
+        ("commit_exe", kinds.commit_exe),
+        ("commit_dll", kinds.commit_dll),
+        ("commit_private", kinds.commit_private),
+        ("commit_mapped", kinds.commit_mapped),
+    ] {
+        out.push((name.into(), value));
+    }
+    let mut modules: Vec<(String, u64)> = by_module.into_iter().collect();
+    modules.sort_by_key(|(name, bytes)| (std::cmp::Reverse(*bytes), name.clone()));
+    for (name, bytes) in modules.into_iter().take(6) {
+        out.push((format!("ws_dll_{name}"), bytes));
+    }
+}

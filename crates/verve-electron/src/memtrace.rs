@@ -1,0 +1,215 @@
+//! `VERVE_TRACE_MEMORY`: what the process holds, once a second and once at exit, for
+//! `docs/electron/perf.md` and `scripts/electron-bench`.
+//!
+//! The variable is `1` to write to standard error, or the path of a file to append to. Each line
+//! has the process's own figures (working set, private bytes, threads, heaps and where the
+//! working set lies, from the operating system, see [`crate::memtrace_os`]) and, beside them, what
+//! the parts of Verve can count of themselves: each isolate's collector, code cache, layout and
+//! pictures, the shell's text system and pictures. What is in the process's figures and in none
+//! of the parts is what nothing here counts.
+//!
+//! A part is a [`Source`] (a thread that owns its numbers, such as an isolate, pushes them now and
+//! then) or a probe (a closure any thread may call). Off, a part costs one relaxed atomic read.
+//! On, the trace has a thread that sleeps a second between samples; the isolates refresh theirs
+//! when they next run after a second (an idle one runs about twice a second).
+
+use std::cell::Cell;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// What a part counts: a name and a number (bytes, unless the name says otherwise).
+pub type Fields = Vec<(&'static str, u64)>;
+
+type Probe = Box<dyn Fn() -> Fields + Send + Sync>;
+
+enum Sink {
+    Stderr,
+    File(PathBuf),
+}
+
+struct Entry {
+    name: String,
+    fields: Fields,
+    ended: bool,
+}
+
+static ON: AtomicBool = AtomicBool::new(false);
+static SINK: OnceLock<Sink> = OnceLock::new();
+static STARTED: OnceLock<Instant> = OnceLock::new();
+static SOURCES: Mutex<Vec<Arc<Mutex<Entry>>>> = Mutex::new(Vec::new());
+static PROBES: Mutex<Vec<(String, Probe)>> = Mutex::new(Vec::new());
+/// Lines are written by the sampler and by [`exit`], never together.
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// How long a [`Source`] waits before it is due again.
+const REFRESH: Duration = Duration::from_millis(900);
+
+/// Starts the trace if `VERVE_TRACE_MEMORY` asks for it. Call it first in `main`.
+pub fn init() {
+    let Some(value) = std::env::var_os("VERVE_TRACE_MEMORY").filter(|v| !v.is_empty() && v != "0")
+    else {
+        return;
+    };
+    let sink = if value == "1" {
+        Sink::Stderr
+    } else {
+        Sink::File(value.into())
+    };
+    if SINK.set(sink).is_err() {
+        return;
+    }
+    let _ = STARTED.set(Instant::now());
+    ON.store(true, Ordering::Release);
+    // A thread that cannot be made leaves the exit line, which is something.
+    let _ = std::thread::Builder::new()
+        .name("verve-memtrace".into())
+        .spawn(|| {
+            // The first line is as early as the thread runs, to see what the process holds before
+            // the app does anything.
+            sample("start");
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                sample("tick");
+            }
+        });
+}
+
+/// Whether the trace is on.
+pub fn enabled() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// A part that owns its numbers on its own thread, and says them now and then.
+pub struct Source {
+    entry: Arc<Mutex<Entry>>,
+    last: Cell<Option<Instant>>,
+}
+
+/// A source called `name`, or `None` with the trace off.
+pub fn source(name: impl Into<String>) -> Option<Source> {
+    if !enabled() {
+        return None;
+    }
+    let entry = Arc::new(Mutex::new(Entry {
+        name: name.into().replace(' ', "_"),
+        fields: Vec::new(),
+        ended: false,
+    }));
+    lock(&SOURCES).push(Arc::clone(&entry));
+    Some(Source {
+        entry,
+        last: Cell::new(None),
+    })
+}
+
+impl Source {
+    /// Whether a second has gone since the last [`Source::set`]: count only then.
+    pub fn due(&self) -> bool {
+        self.last.get().is_none_or(|at| at.elapsed() >= REFRESH)
+    }
+
+    /// Replaces what the source says.
+    pub fn set(&self, fields: Fields) {
+        self.last.set(Some(Instant::now()));
+        lock(&self.entry).fields = fields;
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        // The next line says it a last time.
+        lock(&self.entry).ended = true;
+    }
+}
+
+/// Adds a part any thread can ask. Does nothing with the trace off.
+pub fn probe(name: &str, count: impl Fn() -> Fields + Send + Sync + 'static) {
+    if enabled() {
+        lock(&PROBES).push((name.replace(' ', "_"), Box::new(count)));
+    }
+}
+
+/// The last line, as the process ends.
+pub fn exit() {
+    if enabled() {
+        sample("exit");
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn sample(kind: &str) {
+    let _one_at_a_time = lock(&WRITING);
+    let mut line = String::from("verve-mem");
+    let since = STARTED.get().map_or(0, |at| at.elapsed().as_millis());
+    let _ = write!(line, " kind={kind} t_ms={since}");
+    for (name, value) in crate::memtrace_os::process() {
+        let _ = write!(line, " {name}={value}");
+    }
+    {
+        let mut sources = lock(&SOURCES);
+        for source in sources.iter() {
+            let entry = lock(source);
+            for (name, value) in &entry.fields {
+                let _ = write!(line, " {}.{name}={value}", entry.name);
+            }
+            if entry.ended {
+                let _ = write!(line, " {}.ended=1", entry.name);
+            }
+        }
+        sources.retain(|source| !lock(source).ended);
+    }
+    for (part, count) in lock(&PROBES).iter() {
+        for (name, value) in count() {
+            let _ = write!(line, " {part}.{name}={value}");
+        }
+    }
+    line.push('\n');
+    match SINK.get() {
+        Some(Sink::Stderr) => {
+            let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        }
+        Some(Sink::File(path)) => {
+            let opened = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path);
+            if let Ok(mut file) = opened {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+        None => {}
+    }
+}
+
+/// The figures of the collector on the calling thread, for a source to say.
+pub fn gc() -> Fields {
+    let s = boa_gc::stats();
+    vec![
+        ("gc_bytes", s.bytes_allocated as u64),
+        ("gc_threshold", s.threshold as u64),
+        ("gc_collections", s.collections as u64),
+        ("gc_nodes", s.nodes as u64),
+        ("gc_unfreed", s.unfreed as u64),
+    ]
+}
+
+/// The figures of a runtime's code cache, for a source to say.
+pub fn code_cache(runtime: &verve::Runtime) -> Fields {
+    runtime.code_cache_memory().map_or_else(Vec::new, |m| {
+        vec![
+            ("cc_index_entries", m.index_entries),
+            ("cc_used_entries", m.used_entries),
+            ("cc_pending_entries", m.pending_entries),
+            ("cc_pending_bytes", m.pending_bytes),
+        ]
+    })
+}

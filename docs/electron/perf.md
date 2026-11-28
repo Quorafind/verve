@@ -339,6 +339,33 @@ not known: the trace has `resolve_done`, `metrics_done` and `shape_start` for th
 - Not done: the renderer pool (package step 3). The renderer's realm takes 8 ms and is not on the
   critical path, so it would gain nothing today.
 
+## Phase 2b: the memory trace
+
+`VERVE_TRACE_MEMORY=1` (standard error) or `=<file>` (appended to) writes one `verve-mem` line of
+`name=value` pairs at the start of the process, every second, and at exit (`kind=start|tick|exit`,
+`t_ms` since the trace began). Off, each part costs one relaxed atomic read. Bytes unless the name
+says otherwise.
+
+| Pairs | Counted by | What |
+|---|---|---|
+| `ws`, `ws_peak`, `private`, `threads` | the operating system | the process's working set, its peak, private bytes, thread count |
+| `heaps`, `heap_allocated`, `heap_committed` | `HeapSummary` of every process heap | what the allocator has handed out and holds (the default allocator is the process heap) |
+| `ws_exe`, `ws_dll`, `ws_private`, `ws_mapped` | a walk of the address space with `QueryWorkingSetEx` | the working set by kind: the program's own image (the 38 MB `electron.exe`), other images, private memory, mapped files and sections (what the graphics stack shares); `commit_*` is the committed size of each; `ws_dll_<name>` the six biggest other images |
+| `main.*`, `renderer_<id>.*`: `gc_bytes`, `gc_threshold`, `gc_collections`, `gc_nodes`, `gc_unfreed` | `boa_gc::stats()` on the isolate's thread | the isolate's collector heap and where it collects next |
+| `cc_index_entries`, `cc_used_entries`, `cc_pending_entries`, `cc_pending_bytes` | `Runtime::code_cache_memory()` | the code cache pack's index and the entries compiled and not yet written (the pack's code is read an entry at a time and not kept) |
+| `renderer_<id>.`: `dom_nodes`, `boxes`, `holders`, `items`, `item_bytes`, `chunks`, `rasters`, `vectors`, `shaped_runs`, `shaped_run_bytes`, `canvas_bytes`, `image_source_bytes` | `LayoutEngine::memory()` | the document the page was laid out from, the box tree, the display list (items by their own size, not what they point to), layout's cache of shaped runs, the canvases' pixels and the pictures' encoded bytes the snapshot holds |
+| `renderer_<id>.`: `img_decoded(_bytes)`, `img_vectors(_bytes)`, `img_surfaces(_bytes)`, `img_inflight` | `PageImages` | the decoded pictures, SVG texts and canvas surfaces the page keeps for the shell |
+| `pictures_<n>.*` | the window's `Pictures` | what the window hands GPUI: gradients, page pictures (each a copy of what the page decoded), SVGs, those given up and not yet released |
+| `shell_text.*` | `GpuiMeasurer::memory()` | fonts, metrics and shaped runs the shell's text system holds for the pages |
+
+An isolate says its figures when it next runs after a second (an idle isolate runs about twice a
+second), so they may be up to 1.5 s old; the shell's pictures are as of the last frame drawn.
+
+What is not counted: GPUI's glyph and sprite atlases, its line-layout and glyph caches and the
+GPU driver's memory (they are inside GPUI and the driver; `ws_mapped` and the `ws_dll_*` of the
+driver show what they take of the working set), the stacks of threads, and the windows'
+echo measurers. What the process's working set holds beyond the counted parts is the difference.
+
 ## Proposals for the GPUI fork (Quorafind/zed-c, rev e679b519)
 
 `shell_platform` to `shell_running` (160 ms) is `WindowsPlatform::run` in
