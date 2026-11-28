@@ -1116,27 +1116,45 @@ impl Dom {
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> Option<NodeId> {
         let copy = self.clone_one(id)?;
         if deep {
-            // A loop, not a recursion: a tree of any depth is copied.
-            let mut stack = vec![(id, copy)];
-            while let Some((from, to)) = stack.pop() {
-                let children = self.children(from).to_vec();
-                let mut copies = Vec::with_capacity(children.len());
-                for child in children {
-                    if let Some(made) = self.clone_one(child) {
-                        if let Some(node) = self.node_mut(made) {
-                            node.parent = Some(to);
-                        }
-                        self.roots.remove(&made);
-                        copies.push(made);
-                        stack.push((child, made));
-                    }
-                }
-                if let Some(node) = self.node_mut(to) {
-                    node.children = copies;
-                }
-            }
+            self.clone_descendants(id, copy);
         }
         Some(copy)
+    }
+
+    /// Copies what is under `from` to under `to`. A loop, not a recursion: a tree of any depth is
+    /// copied.
+    fn clone_descendants(&mut self, from: NodeId, to: NodeId) {
+        let mut stack = vec![(from, to)];
+        while let Some((from, to)) = stack.pop() {
+            let copies = self.clone_children(from, to, &mut stack);
+            if let Some(node) = self.node_mut(to) {
+                node.children = copies;
+            }
+        }
+    }
+
+    /// Copies the children of `from` as the children of `to` (the copies get `to` as their
+    /// parent), and queues each pair of original and copy on `stack` to be copied in turn.
+    fn clone_children(
+        &mut self,
+        from: NodeId,
+        to: NodeId,
+        stack: &mut Vec<(NodeId, NodeId)>,
+    ) -> Vec<NodeId> {
+        let children = self.children(from).to_vec();
+        let mut copies = Vec::with_capacity(children.len());
+        for child in children {
+            let Some(made) = self.clone_one(child) else {
+                continue;
+            };
+            if let Some(node) = self.node_mut(made) {
+                node.parent = Some(to);
+            }
+            self.roots.remove(&made);
+            copies.push(made);
+            stack.push((child, made));
+        }
+        copies
     }
 
     /// A copy of the node alone, in no tree.
