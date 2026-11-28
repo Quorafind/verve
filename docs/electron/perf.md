@@ -295,6 +295,21 @@ The measured medians go in this table (from `trace.ps1`):
 "Since the stage before" subtracts medians in the table's order; stages on different threads can
 overlap, so a negative or small figure means overlap, not a faster stage.
 
+## Proposals for the GPUI fork (Quorafind/zed-c, rev e679b519)
+
+`shell_platform` to `shell_running` (160 ms) is `WindowsPlatform::run` in
+`crates/gpui_windows/src/platform.rs`: `connect_initially()` calls `attach_gpu()`, which runs
+`DirectXDevices::new()` (`directx_devices.rs`: `CreateDXGIFactory2`, `EnumAdapters`,
+`D3D11CreateDevice`, which loads the GPU driver), then `DirectWriteTextSystem::handle_gpu_lost`
+(`GPUState::new`), then starts the vsync thread, all on the OS thread before `on_finish_launching`.
+Verve cannot move that without a change in GPUI. Proposal, for the fork's owner: call
+`on_finish_launching()` first and run `attach_gpu()` on the message loop's first turn (or on a
+thread, handing the devices over through `directx_devices`), so that the app's start closure does
+not wait for the driver; a window opened before the devices exist would have to wait for them
+(`generate_creation_info` unwraps `directx_devices`). Verve's own side of it (a warm-up thread that
+makes a device early, `crates/verve-gpui/src/gpu_warm.rs`) is the smaller change and is measured
+separately.
+
 ## What cannot be made the same on both runtimes
 
 - **Process start.** The first-frame time starts at the script's `Date.now()` before
