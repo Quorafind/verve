@@ -240,7 +240,8 @@ impl Runtime {
     /// Node would hand it to every numbered world. [`ModuleRules::Web`] makes the world's
     /// `import` and `import()` the web's (no `node:*`, no bare names); [`ModuleRules::Node`]
     /// makes them Node's even where the realm's are the web's (a preload's world), except that
-    /// a script with no file of its own, which `Runtime::eval` gives no path, may not `import()`
+    /// a script with no file of its own (`Runtime::eval` gives none; a `Referrer::Realm`; one of
+    /// another realm than the running one; the document's own, as the base answers) may not `import()`
     /// at all: `TypeError: A dynamic import callback was not specified.` The rules are those of
     /// the world the importing script was made in.
     pub fn set_world_modules(&mut self, world: WorldId, rules: ModuleRules) {

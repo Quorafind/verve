@@ -119,3 +119,21 @@ Verve 基线的错：编号世界 999 在 `ni=true,ci=false` 时就是主世界�
 - 有 preload、`contextIsolation` 关时，preload 跑在页面的世界里，它的 `import('node:fs')` 仍按页面的规则（页面没有 Node 时失败，Electron 成功）：世界级的规则分不开同一个世界里的 preload 与页面。
   另：这时 preload 里 `process`/`Buffer`/`global` 的有无与 Electron 也不同（Verve 没有，Electron 有）。
 
+### 第二轮（安全评审）
+
+评审在 c4fa8c816 找到两条从页面到 Node 的升级（`contextIsolation` 开、`sandbox: false`、有 preload）：页面可以取到 preload 世界已加载的模块实例（模块图按地址共享），页面的 `on*` 处理函数在 preload 的帧下被调用时按
+preload 的 `Node` 规则 `import()`（boa 沿栈找引用者）。Electron 39.8.10 两者都拒绝。修订，按顺序：
+
+1. **撤回 preload 世界的 `Node` 授权**（`fix(verve-electron)`）。preload 世界回到页面 realm 给它的规则（没有 Node 的页面里是 Web 规则）。**D 第 4 项（preload 自己的 `import('node:fs')` 成功）退回已知差异**；
+   preload 世界里从外面跑的脚本的 `import()` 也不再是 `A dynamic import callback was not specified.`，而是 Web 规则的答案。内核的 `ModuleRules::Node` 保留（内核测试用），渲染器不再用。
+2. **模块图按世界**（`fix(kernel)`）。攻击：preload `import('./lib/store.mjs')`，页面 `import` 同一地址拿到 preload realm 的实例，`exported.constructor('return process')()` 得到 preload 的 `process`。测试：
+   `tests/world_modules.rs::a_web_world_does_not_get_the_node_worlds_instance_of_a_module`（两种先后）、`every_world_has_its_own_instance_of_a_module`。
+3. **按运行 `import()` 的 realm 判**（`fix(kernel)`）。攻击：页面的 `onclick="import('node:child_process')…"` 经 `contextBridge` 回调或 `click()` 在 preload 的帧下被调用。测试：
+   `tests/world_modules.rs::a_function_of_a_web_world_imports_as_the_web_beneath_a_node_worlds_frames`、`realm_modules.rs::a_handler_called_beneath_the_preload_and_what_it_inserts_are_the_pages`。
+   同批：`start`/`require`/`import.meta.resolve` 按世界规则；Node 钩子不看 Web 的 import；Web 规则下未知扩展名与缺失的 `blob:` 是 Chromium 的 `TypeError`，没有本机路径。
+4. **文档的脚本与处理函数在主世界**（`fix(verve-dom)`）：别的世界的代码插入的 `<script>`、`on*` 属性、`type=module` 脚本都在主世界编译运行；基准钩子在 verve-dom 的状态被借用时不再退回进程工作目录（解析不出任何东西）。
+   测试：`crates/verve-dom/tests/realm_grants.rs::what_an_isolated_world_inserts_runs_in_the_main_world`。处理函数没有另给脚本记录：它的 `import()` 现在按主世界的规则、以没有路径的脚本按文档的基准解析，结果相同。
+
+另：`nodeIntegration` 页面在宿主地址（`app://`）上，没有路径的脚本的 `import('fs')` 现在按文档的基准落到"Failed to resolve module specifier"（评审 SHOULD 4，Electron 一致）；Obsidian 是这种页面，P41 的里程碑要核对。
+`{ nodeIntegration: true, sandbox: true, contextIsolation: false }` 与 `nodeIntegrationInWorker` 的组合不在 `electron.json`，是由其他组合推出的。
+
