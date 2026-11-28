@@ -1,0 +1,127 @@
+//! What a page's new realms are granted is what the host says, not what the runtime's defaults
+//! are (P27). A page's workers have Node only where `Options::workers_node` says so, and a
+//! relative `import()` from a script without an address of its own resolves against
+//! `document.baseURI`, `<base href>` included, as Electron 39.8.10's does.
+
+mod common;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use common::{Page, on_page};
+use verve_dom::Options;
+
+/// What a blob worker of `page` says of its own globals.
+fn worker_globals(page: &mut Page) -> String {
+    page.eval(
+        "globalThis.heard = [];
+         const body = \"postMessage(['require','process','Buffer','global'].map((k) => k + '=' + typeof self[k]).join(' '))\";
+         const w = new Worker(URL.createObjectURL(new Blob([body])));
+         w.onmessage = (e) => heard.push(e.data); 1",
+    );
+    for _ in 0..100 {
+        page.runtime.wait_for_workers(Duration::from_millis(100));
+        page.runtime.run_workers();
+        if page.eval("heard.length") != "0" {
+            break;
+        }
+    }
+    page.eval("heard[0]")
+}
+
+#[test]
+fn the_workers_of_a_page_have_no_node_unless_the_host_says() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            worker_globals(&mut page),
+            "require=undefined process=undefined Buffer=undefined global=undefined"
+        );
+    });
+}
+
+#[test]
+fn the_workers_of_a_page_the_host_gave_node_have_it() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            workers_node: true,
+            ..Options::default()
+        });
+        assert_eq!(
+            worker_globals(&mut page),
+            "require=function process=object Buffer=function global=object"
+        );
+    });
+}
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "verve-dom-realm-grants-{name}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(dir.join("doc")).unwrap();
+    std::fs::create_dir_all(dir.join("based")).unwrap();
+    std::fs::write(dir.join("doc/rel.mjs"), "export default 'DOC-DIR';").unwrap();
+    std::fs::write(dir.join("based/rel.mjs"), "export default 'BASE';").unwrap();
+    dir
+}
+
+const IMPORT: &str = "import('./rel.mjs').then((m) => { window.out = 'ok:' + m.default; }, (e) => { window.out = e.name; });";
+
+/// The page at `doc/page.html` of a folder holding `html`, loaded as a `file:` page.
+fn local_page(dir: &std::path::Path, html: &str) -> Page {
+    let url = url::Url::from_file_path(dir.join("doc/page.html")).unwrap();
+    let mut page = Page::new(Options::default());
+    page.document
+        .load_html(&mut page.runtime, url.as_str(), html);
+    page.settle();
+    page
+}
+
+#[test]
+fn a_script_run_from_outside_resolves_against_the_document() {
+    on_page(|| {
+        let dir = folder("outside");
+        let mut page = local_page(&dir, "<!doctype html><title>p</title>");
+        page.eval(IMPORT);
+        page.settle();
+        assert_eq!(page.eval("window.out"), "ok:DOC-DIR");
+        std::fs::remove_dir_all(dir).ok();
+    });
+}
+
+#[test]
+fn a_base_element_is_where_an_import_resolves_from() {
+    on_page(|| {
+        let dir = folder("base");
+        let html = format!(
+            "<!doctype html><base href=\"../based/\"><title>p</title><script>{IMPORT}</script>"
+        );
+        let mut page = local_page(&dir, &html);
+        // The page's own inline script, and a script run from outside, agree.
+        assert_eq!(page.eval("window.out"), "ok:BASE");
+        page.eval(&format!("window.out = ''; {IMPORT}"));
+        page.settle();
+        assert_eq!(page.eval("window.out"), "ok:BASE");
+        std::fs::remove_dir_all(dir).ok();
+    });
+}
+
+#[test]
+fn an_import_in_a_world_resolves_against_the_document_too() {
+    on_page(|| {
+        let dir = folder("world");
+        let mut page = local_page(&dir, "<!doctype html><title>p</title>");
+        let world = page
+            .document
+            .create_world(&mut page.runtime)
+            .expect("a world");
+        let previous = page.runtime.enter_world(world);
+        page.eval(IMPORT);
+        page.settle();
+        let out = page.eval("window.out");
+        page.runtime.enter_world(previous);
+        assert_eq!(out, "ok:DOC-DIR");
+        std::fs::remove_dir_all(dir).ok();
+    });
+}
