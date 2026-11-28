@@ -636,3 +636,9 @@ electron --features jit`:
   the old readings of invalid lists. Merged as `f61697529`.
 
 Neither branch adds a crate or a dependency. The merged tree is measured by the plan check after both merges.
+
+## P42: performance and startup (phase 1)
+
+`electron/p42-perf` merged on `docs/electron-plan` at its base 24308f427 (38,823,936 bytes, the R3 plan check's build): the release
+`electron.exe` is 38,829,056 bytes, +5,120 bytes for the startup trace (`VERVE_TRACE_STARTUP`); the harness is scripts and documents
+only. No new crate. The cap (41,943,040) leaves 3,113,984 bytes.
