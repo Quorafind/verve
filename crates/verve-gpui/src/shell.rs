@@ -160,6 +160,7 @@ impl Shell {
     /// Does what the main process asked since the last wake, hands each window what its page
     /// published, and ends the app when the main process says it is ending.
     pub fn process(&mut self, cx: &mut AsyncApp) {
+        let _timed = crate::frame_stats::Timer::start(crate::frame_stats::Busy::Pump);
         let items = self.messages.take();
         let order = std::sync::atomic::Ordering::Relaxed;
         verve_electron::memtrace::SHELL_ITEMS.fetch_add(items.len() as u64, order);
