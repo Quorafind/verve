@@ -28,6 +28,7 @@ use crate::ids::{ContentsId, WindowId};
 use crate::msg::{
     AppEvent, DialogReply, DialogResult, DialogSpec, Display, DragInput, FromShell, InspectorEvent,
     MenuId, MenuSpec, Rect, ToRendererInput, ToShell, TrayEvent, TrayId, WindowEvent, WindowOp,
+    WindowOptions,
 };
 use window::Window;
 
@@ -148,7 +149,64 @@ impl Outcome {
     }
 }
 
+/// The pages whose frame is due now, and those whose frame is due after the wait given.
+type DueFrames = (Vec<ContentsId>, Vec<(ContentsId, Duration)>);
+
 impl State {
+    /// Takes the view of each page in `open`; the windows whose page painted for the first time.
+    fn take_views(&mut self, hub: &Hub, open: &[ContentsId]) -> Vec<WindowId> {
+        let mut painted = Vec::new();
+        for &contents in open {
+            let Some(view) = hub.renderer_view(contents) else {
+                continue;
+            };
+            let page = self.pages.entry(contents).or_default();
+            page.list = view.display_list.or(page.list.take());
+            page.images = Some(view.images);
+            page.wants_frame = view.wants_frame;
+            let Some(update) = view.update else {
+                continue;
+            };
+            self.settle(contents, update.snapshot);
+            // The first snapshot of a window that is shown is its first paint.
+            let shown = self.windows.values_mut().find(|window| {
+                window.shown.contents == contents && window.shown.visible && !window.painted
+            });
+            if let Some(window) = shown {
+                window.painted = true;
+                painted.push(window.shown.id);
+            }
+        }
+        painted
+    }
+
+    /// The display's frames: one every 16 ms to each page of `open` that wants them. The page says
+    /// when it is out of sight (`wants_frame` is false then), as a window of `show: false` has a
+    /// visible page and runs frames, so the window's own visibility is no test here.
+    fn due_frames(&mut self, open: &[ContentsId]) -> DueFrames {
+        let now = std::time::Instant::now();
+        let interval = Duration::from_millis(FRAME_MS);
+        let mut frames = Vec::new();
+        let mut later = Vec::new();
+        for &contents in open {
+            let page = self.pages.entry(contents).or_default();
+            if !page.wants_frame {
+                continue;
+            }
+            let since = page.last_frame.map(|last| now.duration_since(last));
+            if since.is_none_or(|since| since >= interval) {
+                page.last_frame = Some(now);
+                frames.push(contents);
+            } else if let (Some(since), false) = (since, page.frame_waiting) {
+                // Nothing wakes the shell when a page's turn publishes the same view again, so a
+                // thread does, when the frame is due.
+                page.frame_waiting = true;
+                later.push((contents, interval - since));
+            }
+        }
+        (frames, later)
+    }
+
     /// What the shell does with a message, and what it says back.
     fn apply(&mut self, msg: ToShell, primary: &Display) -> Outcome {
         let mut out = Outcome::default();
@@ -157,25 +215,7 @@ impl State {
                 window,
                 contents,
                 options,
-            } => {
-                let created = Window::new(*window, *contents, options, primary);
-                let bounds = created.shown.bounds;
-                let (width, height) = created.viewport_of(bounds.width, bounds.height);
-                out.inputs.push((
-                    *contents,
-                    ToRendererInput::Viewport {
-                        width,
-                        height,
-                        scale: primary.scale_factor,
-                    },
-                ));
-                out.inputs
-                    .push((*contents, ToRendererInput::ColorScheme { dark: self.dark }));
-                if created.shown.focused {
-                    out.inputs.push((*contents, ToRendererInput::Focus(true)));
-                }
-                self.windows.insert(*window, created);
-            }
+            } => self.create_window((*window, *contents), options, primary, &mut out),
             ToShell::Window { window, op } => self.apply_op(*window, op, primary, &mut out),
             ToShell::Menu(op) => self.menus.apply(op, &mut out),
             ToShell::ErrorBox { .. }
@@ -211,6 +251,33 @@ impl State {
         }
         self.received.push(msg);
         out
+    }
+
+    /// A window of `options`, and the viewport, scheme and focus its page is told.
+    fn create_window(
+        &mut self,
+        (window, contents): (WindowId, ContentsId),
+        options: &WindowOptions,
+        primary: &Display,
+        out: &mut Outcome,
+    ) {
+        let created = Window::new(window, contents, options, primary);
+        let bounds = created.shown.bounds;
+        let (width, height) = created.viewport_of(bounds.width, bounds.height);
+        out.inputs.push((
+            contents,
+            ToRendererInput::Viewport {
+                width,
+                height,
+                scale: primary.scale_factor,
+            },
+        ));
+        out.inputs
+            .push((contents, ToRendererInput::ColorScheme { dark: self.dark }));
+        if created.shown.focused {
+            out.inputs.push((contents, ToRendererInput::Focus(true)));
+        }
+        self.windows.insert(window, created);
     }
 
     fn apply_op(&mut self, id: WindowId, op: &WindowOp, primary: &Display, out: &mut Outcome) {
@@ -711,58 +778,14 @@ impl HeadlessShell {
             return;
         };
         let mut state = self.state();
-        let mut painted = Vec::new();
         let open: Vec<_> = state
             .windows
             .values()
             .filter(|window| !window.shown.closed)
             .map(|window| window.shown.contents)
             .collect();
-        let open_pages = open.clone();
-        for contents in open {
-            let Some(view) = hub.renderer_view(contents) else {
-                continue;
-            };
-            let page = state.pages.entry(contents).or_default();
-            page.list = view.display_list.or(page.list.take());
-            page.images = Some(view.images);
-            page.wants_frame = view.wants_frame;
-            let Some(update) = view.update else {
-                continue;
-            };
-            state.settle(contents, update.snapshot);
-            // The first snapshot of a window that is shown is its first paint.
-            let shown = state.windows.values_mut().find(|window| {
-                window.shown.contents == contents && window.shown.visible && !window.painted
-            });
-            if let Some(window) = shown {
-                window.painted = true;
-                painted.push(window.shown.id);
-            }
-        }
-        // The display's frames: one every 16 ms to each page that wants them. The page says when
-        // it is out of sight (`wants_frame` is false then), as a window of `show: false` has a
-        // visible page and runs frames, so the window's own visibility is no test here.
-        let now = std::time::Instant::now();
-        let interval = Duration::from_millis(FRAME_MS);
-        let mut frames = Vec::new();
-        let mut later = Vec::new();
-        for contents in open_pages {
-            let page = state.pages.entry(contents).or_default();
-            if !page.wants_frame {
-                continue;
-            }
-            let since = page.last_frame.map(|last| now.duration_since(last));
-            if since.is_none_or(|since| since >= interval) {
-                page.last_frame = Some(now);
-                frames.push(contents);
-            } else if let (Some(since), false) = (since, page.frame_waiting) {
-                // Nothing wakes the shell when a page's turn publishes the same view again, so a
-                // thread does, when the frame is due.
-                page.frame_waiting = true;
-                later.push((contents, interval - since));
-            }
-        }
+        let painted = state.take_views(&hub, &open);
+        let (frames, later) = state.due_frames(&open);
         drop(state);
         for contents in frames {
             hub.input(contents, ToRendererInput::Frame { now: 0. });
