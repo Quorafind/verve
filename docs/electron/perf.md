@@ -234,6 +234,31 @@ the first window goes through them:
 | `ready_to_show` | the window says `ready-to-show` | main isolate |
 | `first_present` | the shell's first frame of the window while it is shown (`Reporter::painted`); it is a frame of the window's page view, which may draw a display list the page has not published yet | OS |
 
+Phase 2a adds finer points inside the two long gaps (they sit on three threads, so "since the stage before" in `trace.ps1` is only meaningful within one thread):
+
+| Stage | Taken | Thread |
+|---|---|---|
+| `args_parsed` | `main`, after the command line is parsed | OS (main thread) |
+| `booted` | `launcher::boot` returned: archive open, Hub made | OS |
+| `shell_platform` | `gpui_platform::application()` returned: GPUI platform, fonts, devices | OS |
+| `shell_running` | GPUI calls the shell's start closure | OS |
+| `shell_ready` | the shell is listening, just before `Hub::start` | OS |
+| `main_spawn` | `Hub::start`, before the main isolate's thread is made | OS |
+| `main_thread` | `MainGuest::new`, first line | main isolate |
+| `main_runtime` | `Runtime::new` done | main isolate |
+| `main_guest_ready` | Node globals and electron state installed | main isolate |
+| `main_run` | `MainGuest::run`, first job | main isolate |
+| `shell_create_window` | shell takes `CreateWindow` | OS |
+| `window_opened` | `open_window` returned (HWND, swap chain, GPU device) | OS |
+| `window_shown` | window shown and first frame asked for | OS |
+| `renderer_thread` | `RendererGuest::new`, first line | renderer |
+| `renderer_runtime` | page `Runtime::new` done | renderer |
+| `first_resolve` | layout's first font family resolve | renderer |
+| `first_shaped` | layout's first shaped text run | renderer |
+| `layout_finished` | layout's first `finish_layout` | renderer |
+| `first_list` | window handed the first display list | OS |
+| `first_draw` | first draw of the window's view, shown or not | OS |
+
 The path as the code has it:
 
 1. The OS thread starts the shell (GPUI) and, when the shell is listening, `Hub::start` spawns the
