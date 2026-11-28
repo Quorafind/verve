@@ -1004,27 +1004,7 @@ impl<'a> Parser<'a> {
         while let Some(c) = self.peek() {
             if c == '\\' {
                 self.at += 1;
-                let mut hex = String::new();
-                while hex.len() < 6 && self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
-                    hex.push(self.peek().expect("peeked"));
-                    self.at += 1;
-                }
-                if hex.is_empty() {
-                    if let Some(c) = self.peek() {
-                        out.push(c);
-                        self.at += 1;
-                    }
-                } else {
-                    if self.peek().is_some_and(char::is_whitespace) {
-                        self.at += 1;
-                    }
-                    out.push(
-                        u32::from_str_radix(&hex, 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .unwrap_or('\u{fffd}'),
-                    );
-                }
+                out.extend(self.escaped());
             } else if c.is_alphanumeric() || c == '-' || c == '_' || !c.is_ascii() {
                 out.push(c);
                 self.at += 1;
@@ -1033,6 +1013,30 @@ impl<'a> Parser<'a> {
             }
         }
         (!out.is_empty()).then_some(out)
+    }
+
+    /// What follows a backslash in an identifier, the `\` read already: up to six hex digits (and
+    /// the space after them) make a code point, anything else stands for itself.
+    fn escaped(&mut self) -> Option<char> {
+        let mut hex = String::new();
+        while hex.len() < 6 && self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+            hex.push(self.peek().expect("peeked"));
+            self.at += 1;
+        }
+        if hex.is_empty() {
+            let c = self.peek()?;
+            self.at += 1;
+            return Some(c);
+        }
+        if self.peek().is_some_and(char::is_whitespace) {
+            self.at += 1;
+        }
+        Some(
+            u32::from_str_radix(&hex, 16)
+                .ok()
+                .and_then(char::from_u32)
+                .unwrap_or('\u{fffd}'),
+        )
     }
 
     fn string_or_ident(&mut self) -> Result<String, SelectorError> {
