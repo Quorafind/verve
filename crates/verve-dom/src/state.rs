@@ -256,6 +256,10 @@ pub struct State {
     /// The history's entries: `pushState`'s states and their addresses, and where it stands.
     pub history: Vec<(JsValue, String)>,
     pub history_at: usize,
+    /// Every address the document has had since it loaded. A script or handler compiled under
+    /// one of them is still the document's own: `pushState`, `replaceState` and a fragment change
+    /// move the address, and `replaceState` takes the old one out of the history.
+    pub addresses: Vec<String>,
     /// `base_url()` for the document as it was at a revision: (revision, address, base).
     base_cache: std::cell::RefCell<Option<(u64, url::Url, url::Url)>>,
     pub next_id: u32,
@@ -272,10 +276,21 @@ impl State {
             .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5))
     }
 
+    /// Moves the document to the address `url`, as `pushState`, `replaceState` and a fragment
+    /// change do, and keeps it among [`State::addresses`].
+    pub fn move_to(&mut self, url: url::Url) {
+        let address = url.to_string();
+        if !self.addresses.contains(&address) {
+            self.addresses.push(address);
+        }
+        self.url = url;
+    }
+
     pub fn new(url: url::Url) -> Self {
         Self {
             dom: Dom::new(),
             history: vec![(JsValue::null(), url.to_string())],
+            addresses: vec![url.to_string()],
             url,
             title_fallback: String::new(),
             schemes: crate::schemes::Schemes::default(),

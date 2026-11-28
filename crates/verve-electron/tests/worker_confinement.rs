@@ -369,13 +369,11 @@ fn a_numbered_world_has_no_node() {
         "{ nodeIntegration: false, sandbox: false, preload: path.join(__dirname, 'preload.js') }",
     ] {
         let out = more(prefs, "http");
-        // Electron's `import('node:fs')` fails there too; Verve's web-only switch is the
-        // realm's, not the world's (known gap), so only the globals are held.
-        assert!(
-            out["world"]
-                .as_str()
-                .unwrap()
-                .starts_with("undefined undefined undefined undefined"),
+        // Electron's `import('node:fs')` fails there too, and so does Verve's: a numbered
+        // world imports by its own rules, not its page's (P27).
+        assert_eq!(
+            out["world"],
+            "undefined undefined undefined undefined Failed to fetch dynamically imported module: node:fs",
             "{prefs}: {out}"
         );
     }

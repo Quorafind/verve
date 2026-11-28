@@ -434,6 +434,7 @@ impl Document {
             state.url = url.clone();
             state.history = vec![(boa_engine::JsValue::null(), url.to_string())];
             state.history_at = 0;
+            state.addresses = vec![url.to_string()];
             state.load.active = true;
             // Attribute changes are how a handler or a script's `src` set later is heard.
             state.dom.watch_attrs = true;
@@ -604,6 +605,8 @@ impl Document {
                         .load
                         .events
                         .push(LoadEvent::Committed(url.to_string()));
+                    // The document is the one at the address it was committed at.
+                    state.addresses = vec![url.to_string()];
                     state.url = url;
                 }
                 self.begin(&net::decoded_text(&bytes));

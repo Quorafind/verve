@@ -15,6 +15,15 @@ always agree with one another.
   immutable marker without snapshotting live bindings or changing the ordinary namespace.
   Node-specific errors and resolution remain the embedder's responsibility.
 
+- `boa_engine`, `vm/opcode/call`: `FinishLoadingImportedModule` keeps the first module a
+  referrer loaded for a specifier and no longer asserts (`debug_assert_eq!`) that a later load of
+  the same pair finds the same module. The spec makes `HostLoadImportedModule` idempotent for a
+  `(referrer, specifier)`, but a page's handler must follow the document's current `<base>` and
+  address (HTML resolves it against the document, not against where it was compiled), so the host
+  may answer the same pair differently; a page could trip the assertion in a debug build. Release
+  builds already behaved this way: the first entry stays and the import still resolves to the
+  module the host gave.
+
 - `boa_parser`, `expression`: `async(...)` uses the ordinary argument grammar until a following
   `=>` identifies an async arrow head. A call to a function named `async`, including the nested
   `iterator(item, async(callback))` used by asynckit, remains a call and keeps its following

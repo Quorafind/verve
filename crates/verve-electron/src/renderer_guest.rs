@@ -106,6 +106,9 @@ impl RendererGuest {
                 secure_schemes: crate::hub::scheme_names(&network.privileged, |p| p.secure),
                 cookies: Some(network.cookies),
                 permissions: Some(Box::new(permissions)),
+                // A page's workers are new realms: they have Node only where `webPreferences`
+                // say so, and not because the page's own realm keeps it for a preload.
+                workers_node: preload::workers_have_node(&prefs),
                 ..Options::default()
             },
         )
@@ -139,9 +142,6 @@ impl RendererGuest {
     fn runtime_for(hub: &Arc<Hub>, page: (ContentsId, u64), prefs: &WebPreferences) -> Runtime {
         let mut runtime = Runtime::new();
         runtime.set_permissions(preload::permissions_for(prefs));
-        // A page's workers are new realms: they have Node only where `webPreferences` say so,
-        // and not because the page's own realm keeps it for a preload.
-        runtime.set_workers_node(preload::workers_have_node(prefs));
         runtime.set_vfs(hub.overlay());
         // A page without Node resolves its modules as a browser does.
         runtime.set_web_modules(!preload::page_has_node(prefs));
