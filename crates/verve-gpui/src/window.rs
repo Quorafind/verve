@@ -189,6 +189,7 @@ pub(crate) fn open(opening: Opening, display: &Display, cx: &mut AsyncApp) -> Op
             view
         })
     });
+    verve_electron::trace::mark(verve_electron::trace::Point::WindowOpened);
     let handle = match opened {
         Ok(handle) => handle,
         Err(error) => {
@@ -199,6 +200,7 @@ pub(crate) fn open(opening: Opening, display: &Display, cx: &mut AsyncApp) -> Op
     let target = handle.update(cx, |_, window, _| Target::of(window)).ok()?;
     let native = Native::attach(target, options, owner.map(|owner| &*owner.native), cx);
     native.place(bounds);
+    verve_electron::trace::mark(verve_electron::trace::Point::WindowAttached);
     let reporter = Reporter::new(Arc::clone(hub), id, contents, native.observe());
     let asked = Rc::new(Cell::new(None));
     let window = Window {
@@ -260,6 +262,7 @@ impl Window {
                 window.focus(&focus, cx);
             }
             view.on_draw(Rc::new(move |window, popup| {
+                verve_electron::trace::mark(verve_electron::trace::Point::FirstDraw);
                 // A pop-up over a drag area is not part of it, while it is open.
                 if shared_hole.replace(popup) != popup {
                     let regions = shared_regions.borrow();
@@ -400,7 +403,9 @@ impl Window {
     /// Shows the window and asks for a frame, so that `FirstPaint` comes though no page changed.
     fn show_now(&self, activate: bool, cx: &mut AsyncApp) {
         self.native.show(activate);
+        verve_electron::trace::mark(verve_electron::trace::Point::NativeShown);
         self.show(|_| {}, cx);
+        verve_electron::trace::mark(verve_electron::trace::Point::WindowShown);
     }
 
     fn set_background(&self, [r, g, b, a]: [u8; 4], cx: &mut AsyncApp) {
@@ -516,6 +521,7 @@ impl Window {
     /// Hands the window the display list its page published, and the regions it is dragged by if
     /// the list is a new one. The same list again only ends the wheel's prediction.
     pub fn show_list(&self, list: Arc<DisplayList>, cx: &mut AsyncApp) {
+        verve_electron::trace::mark(verve_electron::trace::Point::ListStart);
         let shown = self.handle.update(cx, |view, _, cx| {
             let shown = view.show(Arc::clone(&list));
             if shown != Shown::Unchanged {
@@ -526,6 +532,7 @@ impl Window {
         if !matches!(shown, Ok(Shown::New)) {
             return;
         }
+        verve_electron::trace::mark(verve_electron::trace::Point::FirstList);
         let regions = crate::app_region::regions_of(&list);
         if *self.listed.borrow() != regions {
             self.listed.replace(regions.clone());

@@ -713,6 +713,11 @@ fn boot_checked(
         app_path,
         dark: false,
     });
+    if let Target::Packaged { app_path } = &start.target
+        && let Some(hash) = overlay.header_hash(app_path)
+    {
+        hub.set_code_cache_generation(hash);
+    }
     hub.set_overlay(overlay);
     start_logging(&hub, &start.switches, fuses);
     if packed {

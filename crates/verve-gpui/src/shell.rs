@@ -326,6 +326,7 @@ impl Shell {
         options: &verve_electron::msg::WindowOptions,
         cx: &mut AsyncApp,
     ) {
+        verve_electron::trace::mark(verve_electron::trace::Point::ShellCreateWindow);
         let owner = options.parent.and_then(|parent| self.windows.get(&parent));
         let opening = Opening {
             hub: &self.hub,
@@ -398,12 +399,14 @@ impl Shell {
     /// Hands each window what its page published since the last turn.
     fn draw(&mut self, cx: &mut AsyncApp) {
         for window in self.windows.values() {
+            verve_electron::trace::mark(verve_electron::trace::Point::ShellDraw);
             // The document the view is of: read before the view is taken, so a view of the old
             // document is never tagged with the new one's number.
             let generation = self.hub.page_generation(window.contents);
             let Some(view) = self.hub.renderer_view(window.contents) else {
                 continue;
             };
+            verve_electron::trace::mark(verve_electron::trace::Point::ShellView);
             window.note_document(generation, cx);
             if view.wants_frame {
                 let throttled = self
