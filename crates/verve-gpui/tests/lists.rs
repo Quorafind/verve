@@ -10,12 +10,12 @@
 //!
 //! - Each drawn bullet on its own (disc, circle, square, the nested `ul`, the inside bullet, the
 //!   red `::marker` color): the box of its ink must be Chromium's within a pixel.
-//! - The whole picture, within a share of pixels, with the right-to-left lists left out
-//!   (Chromium's `ul` has its indent as `padding-inline-start`, which the engine's user agent
-//!   sheet writes as `padding-left`: those lists' boxes are on the other side; logical properties
-//!   are P39). Measured: 5.20%, nearly all of it the text Chromium drew and the painter does not
-//!   (the plan build, without markers, measured 5.25%). So this share cannot tell P37 from what
-//!   went before it: it only guards against a page that draws nothing or draws garbage.
+//! - The whole picture, within a share of pixels, the right-to-left lists included (the user
+//!   agent sheet's indent is `padding-inline-start`, as Chromium's, since P39). Measured before
+//!   P39, with those lists left out: 5.20%, nearly all of it the text Chromium drew and the
+//!   painter does not (the plan build, without markers, measured 5.25%). So this share cannot
+//!   tell P37 from what went before it: it only guards against a page that draws nothing or
+//!   draws garbage.
 //!
 //! Not here, and why:
 //!
@@ -42,9 +42,6 @@ const EXPECTED: &[u8] = include_bytes!("../../../tests/electron/apps/lists/expec
 /// The size of the window the picture was taken of, in CSS pixels.
 const SIZE: (u32, u32) = (560, 800);
 
-/// The right-to-left lists: left, top, width, height. Not compared as a whole.
-const RTL: (u32, u32, u32, u32) = (370, 550, 170, 170);
-
 /// The share of the picture that may differ by more than `EDGE` in a channel: the text of every
 /// label and item is in Chromium's and not in ours. Measured 5.20%.
 const SHARE: f64 = 0.06;
@@ -58,8 +55,7 @@ fn pixel(picture: &Pixmap, x: u32, y: u32) -> [i16; 4] {
     [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()].map(i16::from)
 }
 
-/// How many pixels of `got` differ from those of `want` by more than `tolerance` in a channel,
-/// outside the right-to-left lists.
+/// How many pixels of `got` differ from those of `want` by more than `tolerance` in a channel.
 fn differences(got: &Pixmap, want: &Pixmap, tolerance: i16) -> usize {
     assert_eq!(
         (got.width(), got.height()),
@@ -69,10 +65,6 @@ fn differences(got: &Pixmap, want: &Pixmap, tolerance: i16) -> usize {
     let mut count = 0;
     for y in 0..got.height() {
         for x in 0..got.width() {
-            let (left, top, width, height) = RTL;
-            if (left..left + width).contains(&x) && (top..top + height).contains(&y) {
-                continue;
-            }
             let (a, b) = (pixel(got, x, y), pixel(want, x, y));
             count += usize::from((0..3).any(|i| (a[i] - b[i]).abs() > tolerance));
         }

@@ -804,7 +804,7 @@ fn a_sheet_for_print_is_not_one_for_the_screen() {
     let html = "<link rel=stylesheet media=print href=pr.css><p id=p>x";
     let (mut page, held) = held_page(&files, html);
     settle_reversed(&mut page, &held);
-    assert_eq!(margin(&mut page), "1em");
+    assert_eq!(margin(&mut page), "16px");
 }
 
 #[test]
