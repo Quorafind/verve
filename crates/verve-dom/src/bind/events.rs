@@ -342,6 +342,16 @@ const MODIFIER_METHODS: &[Method] = &[("getModifierState", 1, |this, args, cx| {
 })];
 
 pub fn install(context: &mut Context) -> JsResult<()> {
+    register_base_events(context)?;
+    define_event_classes(context)?;
+    install_mouse_events(context)?;
+    install_keyboard_and_ui_events(context)?;
+    install_unload_event(context)?;
+    install_hooks(context);
+    Ok(())
+}
+
+fn register_base_events(context: &mut Context) -> JsResult<()> {
     let classes = verve::dom_events::classes(context)?;
     {
         let world = verve::current_world(context);
@@ -379,6 +389,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn define_event_classes(context: &mut Context) -> JsResult<()> {
     for (name, parent, fields) in CLASSES {
         let parent = crate::state::class_of(context, parent).expect("made first");
         let methods: &[Method] = if fields.iter().any(|(f, _)| *f == "ctrlKey") {
@@ -405,6 +419,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
                 | boa_engine::property::Attribute::CONFIGURABLE,
         )?;
     }
+    Ok(())
+}
+
+fn install_mouse_events(context: &mut Context) -> JsResult<()> {
     // `event.x` and `event.y` are `clientX` and `clientY`.
     let mouse = crate::state::class_prototype(context, "MouseEvent");
     super::extend_prototype(
@@ -441,6 +459,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             ),
         ],
     )?;
+    Ok(())
+}
+
+fn install_keyboard_and_ui_events(context: &mut Context) -> JsResult<()> {
     let keyboard = crate::state::class_prototype(context, "KeyboardEvent");
     for (key, value) in [
         ("DOM_KEY_LOCATION_STANDARD", 0),
@@ -462,6 +484,10 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         })],
         &[],
     )?;
+    Ok(())
+}
+
+fn install_unload_event(context: &mut Context) -> JsResult<()> {
     // `returnValue` of a `BeforeUnloadEvent` is a `DOMString` a handler may set: any text but the
     // empty one keeps the page (`false` is `"false"`), as the idiom in Electron's documentation
     // has it.
@@ -480,7 +506,6 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             }),
         )],
     )?;
-    install_hooks(context);
     Ok(())
 }
 
