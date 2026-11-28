@@ -75,6 +75,12 @@ impl Document {
         Some(draft)
     }
 
+    /// A value the person changed, as the controls announce it: `input`, then `change`.
+    pub(crate) fn fire_input_and_change(&self, runtime: &mut verve::Runtime, node: NodeId) {
+        self.fire(runtime, node, "Event", "input", &[]);
+        self.fire(runtime, node, "Event", "change", &[]);
+    }
+
     /// The person is done with a field: its `change`.
     pub fn commit_field(&self, runtime: &mut verve::Runtime, node: NodeId) {
         self.fire(runtime, node, "Event", "change", &[]);
@@ -85,8 +91,7 @@ impl Document {
     pub fn choose(&self, runtime: &mut verve::Runtime, select: NodeId, value: &str) {
         let changed = bind::node::with_dom(runtime.context(), |dom| dom.set_value(select, value));
         if changed {
-            self.fire(runtime, select, "Event", "input", &[]);
-            self.fire(runtime, select, "Event", "change", &[]);
+            self.fire_input_and_change(runtime, select);
         }
         runtime.run_microtasks();
     }
@@ -111,8 +116,7 @@ impl Document {
             Some(())
         });
         if changed.is_some() {
-            self.fire(runtime, select, "Event", "input", &[]);
-            self.fire(runtime, select, "Event", "change", &[]);
+            self.fire_input_and_change(runtime, select);
         }
         runtime.run_microtasks();
     }

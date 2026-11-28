@@ -309,8 +309,7 @@ impl Document {
     pub(crate) fn list_changed(&self, runtime: &mut verve::Runtime) {
         let owed = self.view.borrow_mut().select.lists.owed.take();
         if let Some(select) = owed {
-            self.fire(runtime, select, "Event", "input", &[]);
-            self.fire(runtime, select, "Event", "change", &[]);
+            self.fire_input_and_change(runtime, select);
         }
     }
 
@@ -436,8 +435,7 @@ impl Document {
     ) {
         if on != before {
             crate::bind::node::with_dom(runtime.context(), |dom| choose(dom, select, on));
-            self.fire(runtime, select, "Event", "input", &[]);
-            self.fire(runtime, select, "Event", "change", &[]);
+            self.fire_input_and_change(runtime, select);
         }
         self.reveal_row(runtime, select, active);
         runtime.run_microtasks();
