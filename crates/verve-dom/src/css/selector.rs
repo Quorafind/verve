@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use super::pseudo::PseudoElement;
 use super::scope::{Aside, Reach};
 use super::styler::RuleKey;
-use crate::dom::{Dom, Namespace, NodeId, NodeKind};
+use crate::dom::{Dom, Namespace, Node, NodeId, NodeKind};
 
 /// A comma-separated list of selectors: what `querySelector` and a rule's prelude are.
 #[derive(Clone, Debug, PartialEq)]
@@ -541,7 +541,61 @@ impl Compound {
                 return false;
             }
         }
-        self.pseudo.iter().all(|pseudo| match pseudo {
+        let subject = Subject { id, node, tag };
+        self.pseudo
+            .iter()
+            .all(|pseudo| pseudo.matches_element(dom, &subject, aside, matching, cache))
+    }
+
+    pub(super) fn specificity(&self) -> (u32, u32, u32) {
+        let mut out = (
+            self.id.is_some() as u32,
+            (self.classes.len() + self.attrs.len()) as u32,
+            (self.tag.is_some() || self.element.is_some() || self.foreign) as u32,
+        );
+        for pseudo in &self.pseudo {
+            // What the pseudo adds itself, and the selector list it takes, if it counts.
+            let (own, list) = match pseudo {
+                Pseudo::Where(_) => continue,
+                Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::Has(list) => ((0, 0, 0), Some(list)),
+                Pseudo::Nth { of, .. } => ((0, 1, 0), of.as_ref()),
+                Pseudo::Host(list) => ((0, 1, 0), list.as_ref()),
+                Pseudo::Slotted(list) => ((0, 0, 1), Some(list)),
+                Pseudo::Part(_) => ((0, 0, 1), None),
+                _ => ((0, 1, 0), None),
+            };
+            let best = list.map(best_specificity).unwrap_or_default();
+            out = (
+                out.0 + own.0 + best.0,
+                out.1 + own.1 + best.1,
+                out.2 + own.2 + best.2,
+            );
+        }
+        out
+    }
+}
+
+/// The element a pseudo-class is asked about: its id, its node and its tag.
+struct Subject<'a> {
+    id: NodeId,
+    node: &'a Node,
+    tag: &'a String,
+}
+
+impl Pseudo {
+    /// Whether the pseudo-class holds for the element `subject`, `aside` being the pseudo that
+    /// sent the match here.
+    fn matches_element(
+        &self,
+        dom: &Dom,
+        subject: &Subject,
+        aside: Aside,
+        matching: &MatchContext,
+        cache: &mut MatchCache,
+    ) -> bool {
+        let Subject { id, node, tag } = *subject;
+        let pseudo = self;
+        match pseudo {
             Pseudo::Slotted(_) | Pseudo::Part(_) | Pseudo::Host(_) | Pseudo::HostContext(_) => {
                 pseudo.matches_scoped(dom, id, aside, matching, cache)
             }
@@ -673,34 +727,7 @@ impl Compound {
                 }
                 want == "ltr"
             }
-        })
-    }
-
-    pub(super) fn specificity(&self) -> (u32, u32, u32) {
-        let mut out = (
-            self.id.is_some() as u32,
-            (self.classes.len() + self.attrs.len()) as u32,
-            (self.tag.is_some() || self.element.is_some() || self.foreign) as u32,
-        );
-        for pseudo in &self.pseudo {
-            // What the pseudo adds itself, and the selector list it takes, if it counts.
-            let (own, list) = match pseudo {
-                Pseudo::Where(_) => continue,
-                Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::Has(list) => ((0, 0, 0), Some(list)),
-                Pseudo::Nth { of, .. } => ((0, 1, 0), of.as_ref()),
-                Pseudo::Host(list) => ((0, 1, 0), list.as_ref()),
-                Pseudo::Slotted(list) => ((0, 0, 1), Some(list)),
-                Pseudo::Part(_) => ((0, 0, 1), None),
-                _ => ((0, 1, 0), None),
-            };
-            let best = list.map(best_specificity).unwrap_or_default();
-            out = (
-                out.0 + own.0 + best.0,
-                out.1 + own.1 + best.1,
-                out.2 + own.2 + best.2,
-            );
         }
-        out
     }
 }
 
