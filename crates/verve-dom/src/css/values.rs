@@ -597,6 +597,8 @@ p, blockquote, figure, dl, menu { margin-top: 1em; margin-bottom: 1em }
 ul, ol { margin-top: 1em; margin-bottom: 1em; padding-left: 40px }
 ul { list-style-type: disc }
 ol { list-style-type: decimal }
+ul ul, ol ul { list-style-type: circle }
+ul ul ul, ol ul ul, ul ol ul, ol ol ul { list-style-type: square }
 blockquote, figure { margin-left: 40px; margin-right: 40px }
 dd { margin-left: 40px }
 h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; font-weight: bold }
