@@ -97,6 +97,28 @@ fn a_reversed_list_does_not_count_the_items_of_the_lists_in_it() {
 }
 
 #[test]
+fn a_bullet_list_inside_another_changes_its_bullet_as_the_user_agent_sheet_has_it() {
+    on_page(|| {
+        let page = styled(
+            "",
+            "<ul id=a><li>a<ul id=b><li>b<ul id=c><li>c<ul id=d><li>d</li></ul></li></ul></li></ul></li></ul>
+             <ol id=o><li>x<ul id=p><li>y</li></ul></li></ol>",
+        );
+        let snapshot = page.document.snapshot();
+        let kind = |id: &str| {
+            snapshot
+                .style(page.find(id), "list-style-type")
+                .map(str::to_owned)
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            ["#a", "#b", "#c", "#d", "#o", "#p"].map(kind),
+            ["disc", "circle", "square", "square", "decimal", "circle"]
+        );
+    });
+}
+
+#[test]
 fn a_nested_list_counts_on_its_own_and_the_outer_one_goes_on() {
     on_page(|| {
         let page = styled(
