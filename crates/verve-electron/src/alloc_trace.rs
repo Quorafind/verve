@@ -72,7 +72,7 @@ unsafe impl GlobalAlloc for Counting {
         if base.is_null() {
             return base;
         }
-        let at = slot();
+        let at = slot() + (verve::alloc_tag::current() as usize).min(TAGS - 1) * THREADS;
         let now =
             LIVE[at].fetch_add(layout.size() as i64, Ordering::Relaxed) + layout.size() as i64;
         PEAK[at].fetch_max(now, Ordering::Relaxed);
@@ -113,4 +113,34 @@ pub(crate) fn by_thread() -> Vec<(u32, usize, i64, i64)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[global_allocator]
+    static COUNTED: Counting = Counting;
+
+    /// Live bytes of the calling thread under `tag`.
+    fn live_under(tag: u8) -> i64 {
+        let me = os_thread_id();
+        by_thread()
+            .into_iter()
+            .filter(|(id, at, ..)| *id == me && *at == usize::from(tag))
+            .map(|(_, _, live, _)| live)
+            .sum()
+    }
+
+    #[test]
+    fn what_a_scope_allocates_is_counted_under_its_tag() {
+        let before = live_under(verve::alloc_tag::CASCADE);
+        let held = {
+            let _scope = verve::alloc_tag::scope(verve::alloc_tag::CASCADE);
+            vec![0u8; 1 << 20]
+        };
+        assert!(live_under(verve::alloc_tag::CASCADE) >= before + (1 << 20));
+        drop(held);
+        assert!(live_under(verve::alloc_tag::CASCADE) < before + (1 << 20));
+    }
 }

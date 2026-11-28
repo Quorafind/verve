@@ -3,6 +3,7 @@
 //! its tag. Nothing else reads it; setting it is one write to a thread-local.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The tags, by number: what the allocator's report calls each.
 pub const NAMES: [&str; 8] = [
@@ -33,6 +34,16 @@ pub const IMAGES: u8 = 5;
 /// Shaping text.
 pub const SHAPE: u8 = 6;
 
+static SEEN: [AtomicBool; NAMES.len()] = [const { AtomicBool::new(false) }; NAMES.len()];
+
+/// Whether a [`scope`] of `tag` has ever been opened: the memory trace says it, to show that the
+/// phase is on the path the program takes.
+#[must_use]
+pub fn seen(tag: usize) -> bool {
+    SEEN.get(tag)
+        .is_some_and(|seen| seen.load(Ordering::Relaxed))
+}
+
 thread_local! {
     static TAG: Cell<u8> = const { Cell::new(0) };
 }
@@ -49,6 +60,11 @@ pub struct Scope(u8);
 /// Allocations of this thread are counted under `tag` until the result is dropped.
 #[must_use]
 pub fn scope(tag: u8) -> Scope {
+    if let Some(seen) = SEEN.get(usize::from(tag))
+        && !seen.load(Ordering::Relaxed)
+    {
+        seen.store(true, Ordering::Relaxed);
+    }
     Scope(TAG.try_with(|cell| cell.replace(tag)).unwrap_or(0))
 }
 
