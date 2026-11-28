@@ -140,6 +140,7 @@ impl RendererGuest {
     /// `electron` module.
     fn runtime_for(hub: &Arc<Hub>, page: (ContentsId, u64), prefs: &WebPreferences) -> Runtime {
         let mut runtime = Runtime::new();
+        hub.set_up_code_cache(&mut runtime, "renderer");
         runtime.set_permissions(preload::permissions_for(prefs));
         // A page's workers are new realms: they have Node only where `webPreferences` say so,
         // and not because the page's own realm keeps it for a preload.
@@ -707,6 +708,7 @@ impl Guest for RendererGuest {
     }
 
     fn shutdown(&mut self) {
+        self.runtime.flush_code_cache();
         let role = format_args!("renderer {}", self.contents);
         crate::trace::code_cache(role, self.runtime.code_cache_stats());
     }

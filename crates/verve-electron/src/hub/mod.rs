@@ -22,6 +22,7 @@ use crate::log::Log;
 use crate::msg::{AppEvent, Display, FromShell, PageEvent, ToShell};
 use crate::{ElectronOptions, MainGuest};
 
+mod code_cache;
 pub mod cookies;
 mod diagnostics;
 mod inspector;
@@ -97,6 +98,13 @@ pub struct Hub {
     /// Whether [`Hub::set_launch`] was called: an app that was not launched has a profile of
     /// its own to clean up.
     told: AtomicBool,
+    /// Where the code cache of this app lives, decided once (`code_cache.rs`).
+    code_cache: OnceLock<Option<PathBuf>>,
+    /// What names the app's version in the code cache's path: the header hash of its
+    /// `app.asar`, else `dev`.
+    cache_generation: Mutex<Option<String>>,
+    /// Whether the old generations were swept.
+    cache_swept: AtomicBool,
     /// Whether an error box with no window may be the system's own; only a real shell says so.
     system_boxes: AtomicBool,
     /// How many times the main process's thread has run a beat.
@@ -149,6 +157,9 @@ impl Hub {
             protocol_calls: Arc::default(),
             launch: Mutex::new(None),
             told: AtomicBool::new(false),
+            code_cache: OnceLock::new(),
+            cache_generation: Mutex::new(None),
+            cache_swept: AtomicBool::new(false),
             system_boxes: AtomicBool::new(false),
             beats: AtomicU64::new(0),
             overlay: Mutex::new(None),

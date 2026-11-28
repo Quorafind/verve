@@ -49,6 +49,7 @@ impl MainGuest {
     pub fn new(hub: Arc<Hub>) -> Self {
         crate::trace::mark(crate::trace::Point::MainThread);
         let mut runtime = Runtime::new();
+        hub.set_up_code_cache(&mut runtime, "main");
         crate::trace::mark(crate::trace::Point::MainRuntime);
         // The browser process may reach any network and start programs, as Electron's does (it has
         // all of Node). `Permissions::all()` leaves `child_process` out: a page's realm, a preload
@@ -580,6 +581,7 @@ impl Guest for MainGuest {
     }
 
     fn shutdown(&mut self) {
+        self.runtime.flush_code_cache();
         crate::trace::code_cache(format_args!("main"), self.runtime.code_cache_stats());
     }
 }
