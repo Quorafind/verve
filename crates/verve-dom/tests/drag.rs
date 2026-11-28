@@ -36,6 +36,11 @@
 //!   `false` Electron 39.8.10 fires no `will-navigate` and opens no window
 //!   (`p24-review3/out-navdrop.txt`; the review's probe).
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers outside a `#[test]` build fixtures; a failure there is the test failing"
+)]
+
 mod common;
 
 use common::{Page, on_page};

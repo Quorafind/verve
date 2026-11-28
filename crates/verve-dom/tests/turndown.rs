@@ -1,6 +1,11 @@
 //! turndown 7 (`tests/fixtures/node_modules/turndown`, unmodified) turning HTML into Markdown
 //! through the document's parsers — as `dsh-tool-web` bundles it.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers outside a `#[test]` build fixtures; a failure there is the test failing"
+)]
+
 mod common;
 
 use std::path::PathBuf;
