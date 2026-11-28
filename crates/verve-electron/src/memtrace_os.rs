@@ -92,6 +92,7 @@ fn threads(out: &mut Vec<(String, u64)>) -> u64 {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
     let mut names: BTreeMap<String, u64> = BTreeMap::new();
+    let mut cpu: BTreeMap<String, u64> = BTreeMap::new();
     let mut count = 0;
     // SAFETY: a snapshot handle, closed below; the entry is sized as the calls need.
     unsafe {
@@ -106,7 +107,9 @@ fn threads(out: &mut Vec<(String, u64)>) -> u64 {
         while more {
             if entry.th32OwnerProcessID == me {
                 count += 1;
-                *names.entry(thread_kind(entry.th32ThreadID)).or_default() += 1;
+                let kind = thread_kind(entry.th32ThreadID);
+                *cpu.entry(kind.clone()).or_default() += thread_cpu_ms(entry.th32ThreadID);
+                *names.entry(kind).or_default() += 1;
             }
             more = Thread32Next(snapshot, &mut entry) != 0;
         }
@@ -117,7 +120,45 @@ fn threads(out: &mut Vec<(String, u64)>) -> u64 {
             .into_iter()
             .map(|(name, n)| (format!("thr_{name}"), n)),
     );
+    // Milliseconds of processor time (kernel and user) the threads of a kind have used in all, of
+    // those still alive: the difference of two lines is what the kind used between them.
+    out.extend(
+        cpu.into_iter()
+            .map(|(name, ms)| (format!("cpu_ms_{name}"), ms)),
+    );
     count
+}
+
+/// The processor time (kernel and user) the thread has used, in milliseconds.
+///
+/// # Safety
+///
+/// Only calls the system with handles it makes and closes.
+#[cfg(windows)]
+unsafe fn thread_cpu_ms(id: u32) -> u64 {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetThreadTimes, OpenThread};
+
+    // SAFETY: the handle is closed; the four FILETIMEs are out-pointers.
+    unsafe {
+        let thread = OpenThread(0x0800, 0, id);
+        if thread.is_null() {
+            return 0;
+        }
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        let ok = GetThreadTimes(thread, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+        CloseHandle(thread);
+        let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        if ok {
+            (ticks(kernel) + ticks(user)) / 10_000
+        } else {
+            0
+        }
+    }
 }
 
 /// What a thread calls itself, without a trailing number, or the module its code started in.

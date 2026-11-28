@@ -157,7 +157,7 @@ fn sample(kind: &str) {
     let mut line = String::from("verve-mem");
     let since = STARTED.get().map_or(0, |at| at.elapsed().as_millis());
     let _ = write!(line, " kind={kind} t_ms={since}");
-    for (name, value) in crate::memtrace_os::process() {
+    for (name, value) in crate::memtrace_os::process().into_iter().chain(wakes()) {
         let _ = write!(line, " {name}={value}");
     }
     {
@@ -194,6 +194,28 @@ fn sample(kind: &str) {
         }
         None => {}
     }
+}
+
+/// How many times the shell drew a window's page, for the trace to say (a relaxed add a draw).
+pub static PAINTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How many times the shell took the views its pages published (`Shell::draw`).
+pub static SHELL_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What woke the isolates and the shell, as running totals (a rate is the difference of two
+/// lines): `wake_main_idle` and `wake_main_jobs` (turns of the main isolate with no job and with
+/// jobs), `turn_us_main` (microseconds in its turns), the same for `renderer`, `paints` and
+/// `shell_draws`.
+pub(crate) fn wakes() -> Vec<(String, u64)> {
+    let w = |at: usize| verve::isolate::WAKES[at].load(Ordering::Relaxed);
+    let mut out = Vec::new();
+    for (kind, name) in ["main", "renderer"].iter().enumerate() {
+        out.push((format!("wake_{name}_idle"), w(kind * 3)));
+        out.push((format!("wake_{name}_jobs"), w(kind * 3 + 1)));
+        out.push((format!("turn_us_{name}"), w(kind * 3 + 2)));
+    }
+    out.push(("paints".into(), PAINTS.load(Ordering::Relaxed)));
+    out.push(("shell_draws".into(), SHELL_DRAWS.load(Ordering::Relaxed)));
+    out
 }
 
 /// The figures of the collector on the calling thread, for a source to say.
