@@ -194,9 +194,10 @@ fn a_preloads_own_import_is_the_webs_and_a_script_run_in_its_world_is_refused() 
 
 const INSERTING_PRELOAD: &str = r"
 const { contextBridge } = require('electron');
-const store = location.href.replace(/[^/]*$/, 'store.mjs');
 let preload = 'pending';
-import(store).then((m) => { preload = m.probe(); }, (e) => { preload = e.name + ': ' + e.message; });
+// The same specifier, as written, that the page's handler `y` imports: boa keys what a
+// referrer loaded by it, and a handler that took this script for its referrer collided here.
+import('./store.mjs').then((m) => { preload = m.probe(); }, (e) => { preload = e.name + ': ' + e.message; });
 contextBridge.exposeInMainWorld('api', { call: (f) => f() });
 contextBridge.exposeInMainWorld('preloadState', { get: () => preload });
 window.addEventListener('DOMContentLoaded', () => {

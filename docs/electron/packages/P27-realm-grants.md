@@ -148,9 +148,24 @@ preload 的 `Node` 规则 `import()`（boa 沿栈找引用者）。Electron 39.8
    `executeJavaScriptInIsolatedWorld(999, …)` 里的 `import()` 回到 `TypeError: A dynamic import callback was not specified.`（第一轮有，第二轮丢了）。preload 自己的 `import()` 仍是 Web 规则（已知差异）。
    测试：`tests/world_modules.rs::a_sealed_world_refuses_a_script_with_no_file`、`realm_modules.rs::a_preloads_own_import_is_the_webs_and_a_script_run_in_its_world_is_refused`。
 4. **处理函数有自己的脚本记录**：处理函数用文档地址的脚本 `new Function('event', body)` 编译，它的 `[[ScriptOrModule]]` 是这个脚本，不是调用或插入它的脚本；
-   这避开了 boa 在 `load_dyn_import` 里对同一引用者两个不同模块的 `debug_assert`（调试构建里页面可触发），并让同世界里被 `lib/app.js` 调用的处理函数也按文档的基准解析。
+   这避开了跨世界的情形（处理函数拿别的世界的脚本当引用者）；并让同世界里被 `lib/app.js` 调用的处理函数也按文档的基准解析。boa 在 `load_dyn_import` 里对同一引用者、同一说明符两个不同模块的 `debug_assert` 仍可被页面改 `<base>` 或地址触发，所以第四轮在 boa 里去掉了它（`boa/SU.md`）。
    测试：`crates/verve-dom/tests/realm_grants.rs::a_handler_imports_against_the_document_base`；`realm_modules.rs` 的处理函数页里 `y` 在 preload 同一模块 `store.mjs` 之后由 `api.call` 调用（调试构建下会触发旧的断言）。
 5. **没有工作目录的回退**：不能当基准的文档（`about:blank`、`data:`、`blob:`）里相对的 `import()` 以 `about:blank` 为基准，所以 Chromium 的 `TypeError: Failed to resolve module specifier './x.mjs'`，错误里没有进程的路径。
    测试：`crates/verve-dom/tests/realm_grants.rs::a_document_that_is_no_base_resolves_no_relative_import`、`realm_modules.rs::a_data_page_resolves_no_relative_import_against_the_working_directory`。
 6. **`electron-attack.json` 的每个字段**由 `realm_modules.rs::a_handler_called_beneath_the_preload_and_what_it_inserts_are_the_pages` 断言：`title`、`inserted`、`store`=`undefined,true,undefined`、`preload`=`object`、`world1000`=`undefined,true`。
+
+### 第四轮
+
+- **文档自己的脚本在地址变化后仍按基准**：`import_base` 对文档**有过的**每个地址（`state.history`，每次加载重置）都回答，不只当前的。`pushState`/`replaceState`/片段导航之后，
+  处理函数（以及内联脚本，这个行为早于 P27）的相对 `import()` 仍按 `<base>` 与文档当前的地址解析（Chromium：处理函数的 `[[ScriptOrModule]]` 为空）。
+  测试：`crates/verve-dom/tests/realm_grants.rs::a_handler_imports_against_the_document_base_after_the_address_changes`（地址变化前后各点一次，再 `pushState` 后一次）；
+  `a_handler_imports_against_the_document_base` 现在从另一个文件夹里的模块调用处理函数（第二轮的沿栈找法会解析到那个文件夹）；`realm_modules.rs` 里 preload 现在字面地 `import('./store.mjs')`，
+  与页面处理函数 `y` 的说明符相同（第二轮的引用者会撞上 boa 的断言）。
+- **boa 的 `debug_assert`**：`FinishLoadingImportedModule` 对引用者的 `[[LoadedModules]]` 保留第一次的模块，不再断言之后同一对（引用者、说明符）的结果相同（`boa/core/engine/src/vm/opcode/call/mod.rs` 三处，理由写在 `boa/SU.md`）：
+  页面改 `<base>` 或地址，处理函数就该得到另一个模块。发布构建原本就是这样。
+- **已知，不修**：
+  - `vm` 上下文的 realm 不是世界，`current_world` 把它当主世界：preload 用 `vm.runInContext(…, { importModuleDynamically: USE_MAIN_CONTEXT_DEFAULT_LOADER })` 时，页面的 import map 会作用于它，
+    模块以世界 0 的键缓存（早于 P27；需要应用的 preload 这样用 `vm`）。要修：`vm` realm 记下创建它的世界，或 map 只在 `context.realm()` 是主世界的 realm 时应用。
+  - 还没有与 Electron 比对的答案：`y`（处理函数导入同目录模块）的 `ok:function`；`data:` 页面里的 `Failed to resolve module specifier './x.mjs'`（Chromium 对非层级基址可能带原因）；
+    页面的 import map 是否作用于编号世界（Verve：不作用）；**沙箱** preload 的世界 999（Verve：`Page`，Web 规则，不是 `Sealed`）。
 
