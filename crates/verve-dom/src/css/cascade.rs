@@ -212,6 +212,9 @@ impl Computed {
             self.boxes.count(dom, &self.styles);
             return refreshed;
         }
+        if touched.values().any(|touch| *touch == Touch::Children) {
+            self.boxes.mark_dirty();
+        }
         let reached = reached(dom, styler.features(), changed, touched);
         for (root, prune) in order(dom, reached) {
             let inherited = dom
@@ -312,6 +315,9 @@ impl Computed {
             };
             let old = self.styles.get(&id).cloned();
             let same = old.as_ref().is_some_and(|old| **old == *style);
+            // What the counters are counted from, so that a refresh that touched none of it does
+            // not count them again.
+            self.boxes.note_node(dom, id, old.as_deref(), &style);
             if !prune || !same {
                 for child in dom.flat_children(id) {
                     stack.push((child, Arc::clone(&style)));
@@ -322,12 +328,17 @@ impl Computed {
             before.entry(id).or_insert(old);
             // What is not rendered has no boxes.
             let rendered = style.get("display").is_none_or(|display| display != "none");
-            // Every list item has a marker, as the user agent's sheet says; a rule for `::marker`
-            // only styles it.
+            // Every list item has a marker, as the user agent's sheet says, unless its type is
+            // `none`; a rule for `::marker` only styles it.
             let item = rendered
                 && style
                     .get("display")
                     .is_some_and(|display| display == "list-item")
+                // `list-style-type: none` has nothing to show, and a box would make every
+                // change to what its item inherits (a hover colour) a new box to lay out.
+                && style
+                    .get("list-style-type")
+                    .is_none_or(|kind| !kind.trim().eq_ignore_ascii_case("none"))
                 && !parts.iter().any(|(part, _)| *part == PseudoElement::Marker);
             for part in &styler.parts {
                 let found = parts.iter().position(|(found, _)| found == part);
@@ -970,7 +981,12 @@ fn resolve_variables(style: &mut Style, inherited: &Style) {
             Some(value) => {
                 // What a `var()` stood for may be several words of a shorthand's, which can be
                 // told apart only now.
-                if varied && matches!(key.as_str(), "transition" | "animation" | "background") {
+                if varied
+                    && matches!(
+                        key.as_str(),
+                        "transition" | "animation" | "background" | "list-style"
+                    )
+                {
                     reopen.push((key.clone(), value.clone()));
                 }
                 style.insert(key, value);

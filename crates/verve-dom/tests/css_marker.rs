@@ -171,7 +171,8 @@ fn a_string_type_is_the_marker_and_none_and_the_symbols_have_no_text() {
         );
         assert_eq!(markers(&page, "#a"), vec!["- "]);
         assert_eq!(markers(&page, "#b"), vec!["\u{200B}"]);
-        assert_eq!(markers(&page, "#c"), vec![""]);
+        // `none` has nothing to show, so it has no box (a hover on its item is a repaint).
+        assert_eq!(marker_of(&page, page.find("#c li")), None);
         assert_eq!(markers(&page, "#d"), vec![""]);
     });
 }
@@ -203,11 +204,106 @@ fn marker_content_replaces_the_text_and_can_read_the_counter() {
 #[test]
 fn a_page_that_counts_list_item_itself_is_taken_at_its_word() {
     on_page(|| {
+        // Electron 39.8.10: the increment is kept, and the reset on the list is not (its own
+        // start is what the list counts from).
         let page = styled(
             "#l { counter-reset: list-item 10 } #l li { counter-increment: list-item 5 }",
             "<ol id=l><li>a</li><li>b</li></ol>",
         );
-        assert_eq!(markers(&page, "#l"), vec!["15. ", "20. "]);
+        assert_eq!(markers(&page, "#l"), vec!["5. ", "10. "]);
+        let page = styled(
+            "#l { counter-reset: list-item 10 }",
+            "<ol id=l start=5><li>a</li><li>b</li></ol>",
+        );
+        assert_eq!(markers(&page, "#l"), vec!["5. ", "6. "]);
+    });
+}
+
+#[test]
+fn decimal_leading_zero_counts_the_sign_in_its_two_digits() {
+    on_page(|| {
+        // Electron 39.8.10.
+        let page = styled(
+            "ol { list-style-type: decimal-leading-zero }",
+            "<ol id=a start=-1><li>a</li><li>b</li><li>c</li></ol>
+             <ol id=b start=-12><li>a</li><li>b</li></ol>",
+        );
+        assert_eq!(markers(&page, "#a"), vec!["-1. ", "00. ", "01. "]);
+        assert_eq!(markers(&page, "#b"), vec!["-12. ", "-11. "]);
+    });
+}
+
+#[test]
+fn a_reversed_list_steps_by_the_list_the_item_is_in_and_counts_the_items_that_are_shown() {
+    on_page(|| {
+        // Electron 39.8.10: items under a wrapper count, and step down.
+        let page = styled(
+            "",
+            "<ol id=l reversed><div><li>a</li><li>b</li></div><li>c</li></ol>",
+        );
+        assert_eq!(markers(&page, "#l"), vec!["3. ", "2. ", "1. "]);
+        // A hidden item, or one in a hidden wrapper, is not counted.
+        let page = styled(
+            "",
+            "<ol id=l reversed><li id=a>a</li><li style='display:none'>h</li>
+             <div style='display:none'><li>w</li></div><li id=b>b</li></ol>",
+        );
+        assert_eq!(marker_of(&page, page.find("#a")).as_deref(), Some("2. "));
+        assert_eq!(marker_of(&page, page.find("#b")).as_deref(), Some("1. "));
+    });
+}
+
+#[test]
+fn a_summary_is_a_list_item_that_does_not_count_and_shows_a_triangle() {
+    on_page(|| {
+        // Electron 39.8.10: `1. ` for the item, a triangle for its summary (which does not
+        // count, also when the page says `summary { display: list-item }`), `2. ` for the next.
+        let page = styled(
+            ".pre summary { display: list-item }",
+            "<ol id=l class=pre><li id=a><details id=d><summary id=s>Q</summary>A</details></li>
+             <li id=b>next</li></ol>
+             <details open><summary id=o>Open</summary>x</details>",
+        );
+        assert_eq!(marker_of(&page, page.find("#a")).as_deref(), Some("1. "));
+        assert_eq!(marker_of(&page, page.find("#b")).as_deref(), Some("2. "));
+        assert_eq!(marker_of(&page, page.find("#s")).as_deref(), Some(""));
+        let snapshot = page.document.snapshot();
+        let get = |id: &str, property: &str| {
+            snapshot
+                .style(page.find(id), property)
+                .map(str::to_owned)
+                .unwrap_or_default()
+        };
+        assert_eq!(get("#s", "display"), "list-item");
+        assert_eq!(get("#s", "list-style-type"), "disclosure-closed");
+        assert_eq!(get("#s", "list-style-position"), "inside");
+        assert_eq!(get("#o", "list-style-type"), "disclosure-open");
+    });
+}
+
+#[test]
+fn a_list_style_that_a_variable_says_is_opened_when_it_is_read() {
+    on_page(|| {
+        let page = styled(
+            "#a { --x: square inside; list-style: var(--x) }",
+            "<ul id=a><li>x</li></ul>",
+        );
+        let snapshot = page.document.snapshot();
+        let get = |property: &str| snapshot.style(page.find("#a"), property).map(str::to_owned);
+        assert_eq!(get("list-style-type").as_deref(), Some("square"));
+        assert_eq!(get("list-style-position").as_deref(), Some("inside"));
+    });
+}
+
+#[test]
+fn an_item_with_no_marker_to_show_has_no_box_unless_a_rule_gives_it_content() {
+    on_page(|| {
+        let page = styled(
+            "ul { list-style: none } #c li::marker { content: '+ ' }",
+            "<ul id=a><li>a</li></ul><ul id=c><li>c</li></ul>",
+        );
+        assert_eq!(marker_of(&page, page.find("#a li")), None);
+        assert_eq!(marker_of(&page, page.find("#c li")).as_deref(), Some("+ "));
     });
 }
 
@@ -256,6 +352,6 @@ fn the_list_style_shorthand_opens_into_its_longhands() {
         // The items inherit the longhands.
         assert_eq!(get("#a li", "list-style-position"), "inside");
         assert_eq!(markers(&page, "#d"), vec!["1. "]);
-        assert_eq!(markers(&page, "#b"), vec![""]);
+        assert_eq!(marker_of(&page, page.find("#b li")), None);
     });
 }
