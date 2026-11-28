@@ -172,7 +172,7 @@ M4 交付      P40 npm 包与发行布局   P41 兼容矩阵与真实应用   P4
 | [P36](packages/P36-element-geometry.md) | 元素几何：`client*`、`offset*`、`offsetParent` | P30 P31 | ✓ | S |
 | [P40](packages/P40-npm-dist.md) | npm 包与发行布局 | P10 | ✓ | M |
 | [P41](packages/P41-compat-matrix.md) | 兼容矩阵与真实应用 | M1–M3 | 持续 | 持续 |
-| [P42](packages/P42-perf-startup.md) | 性能与启动 | M1–M3 | | M |
+| [P42](packages/P42-perf-startup.md) | 性能与启动 | M1–M3 | ✓ | M |
 | [P43](packages/P43-devtools.md) | 调试替代 | P13 | ✓ | S |
 | [P50](packages/P50-napi.md) | N-API 原生模块（v2） | M4 | | XL |
 | [P60](packages/P60-js-bench.md) | JS 基准与剖析方法 | — | ✓ | S |
