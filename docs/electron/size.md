@@ -610,3 +610,16 @@ shared by the shell and the renderer: on a real window ten notches give 26, 82, 
 (41,943,040) leaves 3,119,616 bytes. Other benchmarks (release, p50): a hover 3.1 ms and the first hover after a scroll 2.6 ms (each
 maximum is the cold first iteration, ~105 ms), a frame of a glide 0.55 ms (3.0 ms when the page's `scroll` handler reads a rect), a text
 edit beside 1500 atomic inlines 16.2 ms, idle 16 ms of CPU in 10 s. Not done: floats on the warm path and wheel latching (「状态」).
+
+## R2: the refactor gate
+
+Two branches, each measured at its tested tip against `bcc547474` (38,823,424 bytes), with `cargo build --release -p verve-gpui --bin
+electron --features jit`:
+
+- `electron/refactor-r2-electron` (`verve-electron`: the shell dispatch in one exhaustive match, the sandbox rule and world creation in one
+  place each, long functions split one step each): 38,814,720 bytes, −8,704. Merged as `357fd02c6`.
+- `electron/refactor-r2-dom` (`verve-dom`: the four oversized files split by responsibility, the workspace lints, the installs and the
+  pseudo-class tests one function per family): 38,825,472 bytes, +2,048. Merged as `c461ea8d6`.
+
+Neither branch adds a crate or a dependency. The merged tree is measured by the plan check after both merges. The cap (41,943,040) leaves
+about 3.1 MB.
