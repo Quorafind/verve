@@ -265,6 +265,7 @@ impl Hub {
                 hub.main_woke();
             }
         };
+        crate::trace::mark(crate::trace::Point::MainSpawn);
         let isolate = Isolate::spawn(
             isolate_options("electron-main".into()),
             move || MainGuest::new(hub),

@@ -301,6 +301,7 @@ impl TextMeasurer for GpuiMeasurer {
     }
 
     fn resolve(&self, families: &[String], weight: f32, italic: bool) -> FontKey {
+        verve_electron::trace::mark(verve_electron::trace::Point::FirstResolve);
         let mut page = self.page();
         let mut inner = self.lock();
         if page.generation != inner.generation {
@@ -411,10 +412,12 @@ impl TextMeasurer for GpuiMeasurer {
             .entry(at)
             .or_default()
             .insert(text.to_owned(), Arc::clone(&shaped));
+        verve_electron::trace::mark(verve_electron::trace::Point::FirstShaped);
         shaped
     }
 
     fn finish_layout(&self) {
+        verve_electron::trace::mark(verve_electron::trace::Point::LayoutFinished);
         let mut inner = self.lock();
         if inner.shaped_bytes >= SHAPED_BUDGET {
             inner.shaper = WindowTextSystem::new(Arc::clone(&self.core.system));

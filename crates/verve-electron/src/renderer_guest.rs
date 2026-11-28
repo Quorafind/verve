@@ -82,8 +82,10 @@ impl RendererGuest {
         generation: u64,
         prefs: WebPreferences,
     ) -> Self {
+        crate::trace::mark(crate::trace::Point::RendererThread);
         let dark = hub.dark();
         let mut runtime = Self::runtime_for(hub, (contents, generation), &prefs);
+        crate::trace::mark(crate::trace::Point::RendererRuntime);
         let outbox = api::ipc_renderer::outbox(runtime.context());
         set_up_process(&mut runtime, &outbox);
         let network = renderer_net::install(&mut runtime, hub, &prefs, &outbox);

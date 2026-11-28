@@ -189,6 +189,7 @@ pub(crate) fn open(opening: Opening, display: &Display, cx: &mut AsyncApp) -> Op
             view
         })
     });
+    verve_electron::trace::mark(verve_electron::trace::Point::WindowOpened);
     let handle = match opened {
         Ok(handle) => handle,
         Err(error) => {
@@ -260,6 +261,7 @@ impl Window {
                 window.focus(&focus, cx);
             }
             view.on_draw(Rc::new(move |window, popup| {
+                verve_electron::trace::mark(verve_electron::trace::Point::FirstDraw);
                 // A pop-up over a drag area is not part of it, while it is open.
                 if shared_hole.replace(popup) != popup {
                     let regions = shared_regions.borrow();
@@ -401,6 +403,7 @@ impl Window {
     fn show_now(&self, activate: bool, cx: &mut AsyncApp) {
         self.native.show(activate);
         self.show(|_| {}, cx);
+        verve_electron::trace::mark(verve_electron::trace::Point::WindowShown);
     }
 
     fn set_background(&self, [r, g, b, a]: [u8; 4], cx: &mut AsyncApp) {
@@ -526,6 +529,7 @@ impl Window {
         if !matches!(shown, Ok(Shown::New)) {
             return;
         }
+        verve_electron::trace::mark(verve_electron::trace::Point::FirstList);
         let regions = crate::app_region::regions_of(&list);
         if *self.listed.borrow() != regions {
             self.listed.replace(regions.clone());
