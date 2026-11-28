@@ -465,21 +465,35 @@ fn numbers(args: &[Amount]) -> Option<(Amount, Vec<f32>)> {
     Some((first, out))
 }
 
-/// An angle in degrees: a number and one of the angle units, or a bare number.
-pub(super) fn degrees(token: &str) -> Option<f32> {
+/// A number and its unit split apart: `45deg` as `(45, Unit::Angle(1.))`.
+fn dimension(token: &str) -> Option<(f32, Unit)> {
     let finite = |text: &str| text.parse::<f32>().ok().filter(|n| n.is_finite());
     let token = token.trim();
     if let Some(number) = finite(token) {
-        return Some(number);
+        return Some((number, Unit::Number));
     }
     // The unit is the letters at the end, so that the `e` of `1e2deg` stays in the number.
     let split = token
         .trim_end_matches(|c: char| c.is_ascii_alphabetic())
         .len();
     let number = finite(&token[..split])?;
-    match unit(&token[split..])? {
-        Unit::Angle(degrees) => Some(number * degrees),
-        Unit::Number => Some(number),
+    Some((number, unit(&token[split..])?))
+}
+
+/// An angle in degrees: a number and one of the angle units (`45deg`, `100grad`, `1.5708rad`,
+/// `0.25turn`), never a bare number.
+pub fn angle(token: &str) -> Option<f32> {
+    match dimension(token)? {
+        (number, Unit::Angle(degrees)) => Some(number * degrees),
+        _ => None,
+    }
+}
+
+/// An angle in degrees: [`angle`], or a bare number.
+pub(super) fn degrees(token: &str) -> Option<f32> {
+    match dimension(token)? {
+        (number, Unit::Angle(degrees)) => Some(number * degrees),
+        (number, Unit::Number) => Some(number),
         _ => None,
     }
 }
@@ -518,6 +532,14 @@ mod tests {
         }
         let hue = |text: &str| crate::css::color(text).unwrap();
         assert_eq!(hue("hsl(45\u{b0} 50% 50%)"), hue("hsl(0 50% 50%)"));
+    }
+
+    #[test]
+    fn angle_wants_a_unit() {
+        assert_eq!(angle("1e2deg"), Some(100.));
+        assert_eq!(angle("0.25turn"), Some(90.));
+        assert_eq!(angle("5"), None);
+        assert_eq!(angle("1e39deg"), None);
     }
 
     #[test]
