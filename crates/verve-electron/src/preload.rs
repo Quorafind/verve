@@ -386,6 +386,18 @@ fn read_source(path: &Path, overlay: Option<&dyn Overlay>) -> Result<String, Str
     String::from_utf8(bytes).map_err(|_| "the preload is not UTF-8 text".to_owned())
 }
 
+/// The page's own `process` was described with the page; an isolated world's is new.
+fn describe_isolated_world(runtime: &mut Runtime, setup: &Setup) -> Result<(), (String, String)> {
+    if setup.preload_world.get() != MAIN_WORLD {
+        runtime
+            .set_process_info(renderer_info())
+            .map_err(|e| error_parts(&e, runtime.context()))?;
+        let context = runtime.context();
+        describe_process(context, &setup.prefs).map_err(|e| error_parts(&e, context))?;
+    }
+    Ok(())
+}
+
 fn execute(
     runtime: &mut Runtime,
     setup: &Setup,
@@ -394,14 +406,7 @@ fn execute(
 ) -> Result<(), (String, String)> {
     let sandboxed = setup.prefs.sandbox;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    // The page's own `process` was described with the page; an isolated world's is new.
-    if setup.preload_world.get() != MAIN_WORLD {
-        runtime
-            .set_process_info(renderer_info())
-            .map_err(|e| error_parts(&e, runtime.context()))?;
-        let context = runtime.context();
-        describe_process(context, &setup.prefs).map_err(|e| error_parts(&e, context))?;
-    }
+    describe_isolated_world(runtime, setup)?;
     let context = runtime.context();
     let fail = |error: boa_engine::JsError, cx: &mut Context| error_parts(&error, cx);
     let exports = native::object(context);
@@ -504,6 +509,12 @@ fn sandbox_process(context: &mut Context, full: &JsObject) -> JsResult<JsObject>
         limited.set(JsString::from(name), value, false, context)?;
     }
     limited.set(js_string!("sandboxed"), true, false, context)?;
+    sandbox_process_methods(context, &limited)?;
+    Ok(limited)
+}
+
+/// The own state and the methods of a sandboxed `process`, which answer nothing of a process.
+fn sandbox_process_methods(context: &mut Context, limited: &JsObject) -> JsResult<()> {
     let none = |_: &JsValue, _: &[JsValue], _: &mut Context| Ok(JsValue::undefined());
     let numbers = |_: &JsValue, _: &[JsValue], cx: &mut Context| {
         let record = native::object(cx);
@@ -535,7 +546,7 @@ fn sandbox_process(context: &mut Context, full: &JsObject) -> JsResult<JsObject>
     )?;
     native::exports(
         context,
-        &limited,
+        limited,
         &[
             ("crash", 0, none),
             ("hang", 0, none),
@@ -557,7 +568,7 @@ fn sandbox_process(context: &mut Context, full: &JsObject) -> JsResult<JsObject>
             ("uptime", 0, |_, _, _| Ok(JsValue::from(0))),
         ],
     )?;
-    Ok(limited)
+    Ok(())
 }
 
 /// The sandboxed preload's `require`: `electron` and a few Node modules, and an error for the rest.
