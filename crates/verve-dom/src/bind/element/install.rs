@@ -349,7 +349,10 @@ fn install_document_classes(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
-const OTHER_REFLECTED: &[(&str, &[(&str, &str, Reflect)])] = &[
+/// The reflected attributes of one class: each property, its attribute and how they reflect.
+type ReflectedList = &'static [(&'static str, &'static str, Reflect)];
+
+const OTHER_REFLECTED: &[(&str, ReflectedList)] = &[
     (
         "HTMLScriptElement",
         &[

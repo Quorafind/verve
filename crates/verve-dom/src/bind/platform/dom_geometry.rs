@@ -408,7 +408,7 @@ fn install_matrix_steps(
         )
         .name(JsString::from(name))
         .build();
-        set(&prototype, name, answer, context)?;
+        set(prototype, name, answer, context)?;
         let self_name = format!("{}Self", if name == "inverse" { "invert" } else { name });
         let in_place = FunctionObjectBuilder::new(
             context.realm(),
@@ -422,7 +422,7 @@ fn install_matrix_steps(
         )
         .name(JsString::from(self_name.as_str()))
         .build();
-        set(&own, &self_name, in_place, context)?;
+        set(own, &self_name, in_place, context)?;
     }
     Ok(())
 }
@@ -489,7 +489,7 @@ fn install_matrix_methods(context: &mut Context, prototype: &JsObject) -> JsResu
     ];
     for (name, length, f) in methods {
         let made = function(context, name, *length, *f);
-        set(&prototype, name, made, context)?;
+        set(prototype, name, made, context)?;
     }
     Ok(())
 }
