@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::cascade::Style;
 use super::counters::{Counters, walk};
-use super::pseudo::{ContentItem, Piece, PseudoBox, PseudoElement, content_pieces};
+use super::pseudo::{ContentItem, Piece, PseudoBox, PseudoElement, content_pieces, marker_pieces};
 use crate::dom::{Dom, NodeId};
 
 type Key = (NodeId, PseudoElement);
@@ -52,13 +52,23 @@ impl Boxes {
 
     /// Notes what the rules written for `part` of `id` come to, `style`: the box it makes, if
     /// it makes one. A generated box only exists with a `content` that draws something.
-    pub(super) fn set(&mut self, dom: &Dom, id: NodeId, part: PseudoElement, style: Option<Style>) {
+    pub(super) fn set(
+        &mut self,
+        dom: &Dom,
+        id: NodeId,
+        part: PseudoElement,
+        style: Option<Arc<Style>>,
+    ) {
         let key = (id, part);
         let made = style.and_then(|style| {
             let generated = matches!(part, PseudoElement::Before | PseudoElement::After);
-            let pieces = style
-                .get("content")
-                .map_or_else(Vec::new, |content| content_pieces(content));
+            let pieces = if part == PseudoElement::Marker {
+                marker_pieces(&style)
+            } else {
+                style
+                    .get("content")
+                    .map_or_else(Vec::new, |content| content_pieces(content))
+            };
             (!generated || !pieces.is_empty()).then_some((style, pieces))
         });
         let Some((style, pieces)) = made else {
@@ -78,13 +88,7 @@ impl Boxes {
         } else {
             self.counted.remove(&key);
         }
-        self.put(
-            key,
-            PseudoBox {
-                style: Arc::new(style),
-                content,
-            },
-        );
+        self.put(key, PseudoBox { style, content });
     }
 
     /// Reads the counters again into every box that reads one. The counters stand where the
