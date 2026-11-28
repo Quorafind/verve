@@ -185,16 +185,6 @@ impl Modifier {
             _ => return None,
         })
     }
-
-    /// The word a `before-input-event`'s `modifiers` lists it by.
-    pub const fn word(self) -> &'static str {
-        match self {
-            Self::Shift => "shift",
-            Self::Control => "control",
-            Self::Alt => "alt",
-            Self::Meta => "meta",
-        }
-    }
 }
 
 impl crate::Modifiers {
@@ -206,18 +196,6 @@ impl crate::Modifiers {
             Modifier::Alt => self.alt = true,
             Modifier::Meta => self.meta = true,
         }
-    }
-
-    /// The modifiers held, in the order `before-input-event` lists them: Shift, Control, Alt, Meta.
-    pub fn words(&self) -> impl Iterator<Item = &'static str> {
-        [
-            (self.shift, Modifier::Shift),
-            (self.ctrl, Modifier::Control),
-            (self.alt, Modifier::Alt),
-            (self.meta, Modifier::Meta),
-        ]
-        .into_iter()
-        .filter_map(|(held, modifier)| held.then_some(modifier.word()))
     }
 }
 
@@ -255,5 +233,24 @@ mod tests {
         assert_eq!(function_code(24), Some("F24"));
         assert_eq!(function_code(25), None);
         assert_eq!(function_code(0), None);
+    }
+
+    #[test]
+    fn a_modifier_has_the_spellings_electron_gives_it() {
+        let held = |words: &[&str]| {
+            let mut held = crate::Modifiers::default();
+            words
+                .iter()
+                .filter_map(|word| Modifier::named(word))
+                .for_each(|modifier| held.hold(modifier));
+            held
+        };
+        let all = held(&["shift", "ctrl", "alt", "super"]);
+        assert!(all.shift && all.ctrl && all.alt && all.meta);
+        assert_eq!(
+            held(&["control", "cmd"]),
+            held(&["ctrl", "command", "meta"])
+        );
+        assert_eq!(held(&["option", "altgr", "commandorcontrol"]), held(&[]));
     }
 }
