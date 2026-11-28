@@ -333,7 +333,7 @@ impl Document {
             }
         }
         // The element's own box: a rect, so the boxes are placed again if a scroll moved them.
-        self.laid().rects.get(&target).copied()
+        self.rect(target)
     }
 
     fn composition_target_in(&self, state: &crate::state::State) -> Option<NodeId> {

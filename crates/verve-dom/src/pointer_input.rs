@@ -251,7 +251,7 @@ impl Document {
     /// A press on `node` from start to end — down, up, click — as a pointer at its painted
     /// box's middle: for a drawer that hit tests itself, and for tests.
     pub fn press(&self, runtime: &mut verve::Runtime, node: NodeId) -> bool {
-        let rect = self.laid().rects.get(&node).copied().unwrap_or_default();
+        let rect = self.rect(node).unwrap_or_default();
         let pointer = Pointer {
             x: rect.x + rect.width / 2.,
             y: rect.y + rect.height / 2.,
