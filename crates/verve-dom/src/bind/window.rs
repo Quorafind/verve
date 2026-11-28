@@ -109,7 +109,7 @@ pub fn navigate(context: &mut Context, href: &str, replace: bool) -> JsResult<()
     {
         let state = shared(context);
         let mut state = state.borrow_mut();
-        state.url = new.clone();
+        state.move_to(new.clone());
         if replace {
             let at = state.history_at;
             state.history[at] = (JsValue::null(), new.to_string());
@@ -233,6 +233,19 @@ const LOCATION_METHODS: &[Method] = &[
     }),
 ];
 
+/// Whether `a` is `b` but for its query and fragment: what a document whose origin is opaque or
+/// local (`file:`, `data:`) may rewrite its address to, as Chromium's
+/// `CanChangeToUrlForHistoryApi` allows. Any other document must stay in its origin.
+fn same_but_query_and_fragment(a: &url::Url, b: &url::Url) -> bool {
+    let bare = |url: &url::Url| {
+        let mut url = url.clone();
+        url.set_query(None);
+        url.set_fragment(None);
+        url
+    };
+    bare(a) == bare(b)
+}
+
 fn change_history(context: &mut Context, args: &[JsValue], replace: bool) -> JsResult<JsValue> {
     let state_value = arg(args, 0);
     let url = opt_string(args, 2, context)?;
@@ -240,7 +253,12 @@ fn change_history(context: &mut Context, args: &[JsValue], replace: bool) -> JsR
     let mut state = state.borrow_mut();
     let new = match url {
         Some(url) => match state.base_url().join(&url) {
-            Ok(new) if state.schemes.same_origin(&new, &state.url) => new,
+            Ok(new)
+                if state.schemes.same_origin(&new, &state.url)
+                    || same_but_query_and_fragment(&new, &state.url) =>
+            {
+                new
+            }
             _ => {
                 drop(state);
                 return Err(dom_error(
@@ -252,7 +270,7 @@ fn change_history(context: &mut Context, args: &[JsValue], replace: bool) -> JsR
         },
         None => state.url.clone(),
     };
-    state.url = new.clone();
+    state.move_to(new.clone());
     if replace {
         let at = state.history_at;
         state.history[at] = (state_value, new.to_string());

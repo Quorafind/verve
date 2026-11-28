@@ -252,3 +252,27 @@ fn html_serialization_does_not_self_close_but_xml_serialization_does() {
         );
     });
 }
+
+#[test]
+fn a_file_page_may_change_its_query_and_fragment_but_not_its_path() {
+    // Chromium's CanChangeToUrlForHistoryApi: a local or opaque origin may rewrite its address
+    // to the same one but for its query and fragment.
+    on_page(|| {
+        let mut page = Page::new(Options {
+            url: "file:///C:/app/doc/page.html".into(),
+            ..Options::default()
+        });
+        assert_eq!(
+            page.eval(
+                "history.replaceState(null, '', location.pathname + '?v=2#x'); location.href"
+            ),
+            "file:///C:/app/doc/page.html?v=2#x"
+        );
+        assert_eq!(
+            page.eval(
+                "try { history.pushState(null, '', 'other.html'); 'moved' } catch (e) { e.name }"
+            ),
+            "SecurityError"
+        );
+    });
+}
