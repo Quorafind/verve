@@ -288,12 +288,15 @@ impl LayoutEngine {
             }
         }
         let _layout = trace::span("layout", "layout");
+        // A whole new tree is made from the snapshot alone: the old state is of use only for the
+        // list it drew (chunks that did not change are kept from it). Letting the rest go first
+        // keeps the peak at one tree and its tables, not two.
+        let before = self.state.take().map(|state| state.list);
         let mut tree = {
             let _tag = verve::alloc_tag::scope(verve::alloc_tag::TREE);
             build(snapshot, &self.measurer, &self.fonts)
         };
         self.stats.relayout_nodes = tree.boxes.len();
-        let before = self.state.as_ref().map(|state| state.list.clone());
         let laid = settled(&mut tree);
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::PLACE_LIST);
         self.lay_out(snapshot, key, (tree, laid), before, None)
