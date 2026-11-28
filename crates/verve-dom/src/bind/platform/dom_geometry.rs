@@ -361,6 +361,13 @@ pub(in crate::bind) fn simple_class(
 }
 
 pub(super) fn install_geometry(context: &mut Context) -> JsResult<()> {
+    install_matrix(context)?;
+    install_point(context)?;
+    install_rect(context)?;
+    Ok(())
+}
+
+fn install_matrix(context: &mut Context) -> JsResult<()> {
     let prototype = simple_class(
         context,
         "DOMMatrixReadOnly",
@@ -379,6 +386,17 @@ pub(super) fn install_geometry(context: &mut Context) -> JsResult<()> {
         &[],
         true,
     )?;
+    install_matrix_steps(context, &prototype, &own)?;
+    install_matrix_methods(context, &prototype)?;
+    install_matrix_statics(context)?;
+    Ok(())
+}
+
+fn install_matrix_steps(
+    context: &mut Context,
+    prototype: &JsObject,
+    own: &JsObject,
+) -> JsResult<()> {
     for name in MATRIX_STEPS {
         let name: &'static str = name;
         let answer = FunctionObjectBuilder::new(
@@ -406,6 +424,10 @@ pub(super) fn install_geometry(context: &mut Context) -> JsResult<()> {
         .build();
         set(&own, &self_name, in_place, context)?;
     }
+    Ok(())
+}
+
+fn install_matrix_methods(context: &mut Context, prototype: &JsObject) -> JsResult<()> {
     let methods: &[Method] = &[
         ("transformPoint", 1, |this, args, cx| {
             let m = matrix_of(this, cx)?;
@@ -469,6 +491,10 @@ pub(super) fn install_geometry(context: &mut Context) -> JsResult<()> {
         let made = function(context, name, *length, *f);
         set(&prototype, name, made, context)?;
     }
+    Ok(())
+}
+
+fn install_matrix_statics(context: &mut Context) -> JsResult<()> {
     for owner in ["DOMMatrixReadOnly", "DOMMatrix"] {
         if let Some(constructor) = constructor_of(context, owner) {
             let from = function(context, "fromMatrix", 1, |_, args, cx| {
@@ -486,6 +512,10 @@ pub(super) fn install_geometry(context: &mut Context) -> JsResult<()> {
         matrix,
         Attribute::WRITABLE | Attribute::CONFIGURABLE,
     )?;
+    Ok(())
+}
+
+fn install_point(context: &mut Context) -> JsResult<()> {
     simple_class(
         context,
         "DOMPointReadOnly",
@@ -521,6 +551,10 @@ pub(super) fn install_geometry(context: &mut Context) -> JsResult<()> {
         &[],
         true,
     )?;
+    Ok(())
+}
+
+fn install_rect(context: &mut Context) -> JsResult<()> {
     simple_class(
         context,
         "DOMRectReadOnly",
