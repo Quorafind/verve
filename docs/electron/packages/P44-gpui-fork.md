@@ -45,4 +45,31 @@
 
 ## 状态
 
-（实现者完成后填写）
+**完成，等用户决定推送。** 分叉 `Quorafind/zed-c` 的本地克隆 `E:\verve-src\zed-c`、分支 `verve/p44`（起点 `e679b51996`），四个提交，未推送：
+
+| 提交 | 内容 | 测得 |
+|---|---|---|
+| `db016f3fd7` | `gpui_windows: Invalidate windows on vsync only when a frame is wanted` | 空闲 CPU 63/141、47/63 ms → 0；`WM_PAINT` 570 → 0；`real_frames`、`verve-gpui`、`verve-electron` 测试通过；列表滚动 60 fps、0 掉帧；**留** |
+| `44f581afcd` | `gpui_windows: Create the D3D11 device without the driver's internal threads` | 驱动线程 103 → 36；工作集 76.6 → 72.1 MB；私有 95.9 → 89.7 MB；帧时间 p95 20.07/19.81 → 20.33/20.36 ms，0 掉帧；冷着色器缓存的首次运行页面帧停顿约 200 ms（20 → 14 帧），由第 4 个提交补回；**留** |
+| `b5436ba72f` | `gpui_windows: Create the DirectX devices off the launch's critical path` | 标杆应用无收益（`ready-to-show` 307/301 对 309/309）；Obsidian `first_present` 1,819 对 1,953 ms（−134）；**留** |
+| `3672759c89` | `gpui_windows: Compile the shaders on the devices thread` | 冷缓存首次运行 14,14,14 → 18,19,19 帧（c1 为 20）；标杆应用 `first_present` 293.1/296.9 → 288.8/288.2、`ready-to-show` 300/295 → 291/293；Obsidian `first_present` 1,805 → 1,798；**留** |
+
+被丢弃的第五个实验（`ef0bcbadf0`，设备线程在 `WindowsPlatform::new` 开头起）在侧分支 `verve/p44-c4-dropped`：无收益，且对随后变成无窗口模式的进程多做设备工作。详见 `perf.md`「P44」。
+
+Verve 一侧在 `electron/p44-gpui-fork`：根 `Cargo.toml` 的 `[patch."https://github.com/Quorafind/zed-c"]`（**临时，指向本地克隆，不合并**）；`real_frames.rs` 的 `HIDDEN` 应用在 `whenReady` 后等 600 ms 再开窗口，并新增启动界限测试（500 ms）；文档。**推送要用户同意。** 推送之后，Verve 的 `rev` 改为分叉分支的新尖端（`3672759c89` 或其后）、删去 `[patch]` 与它在 `Cargo.lock` 里的路径源，再合并。
+
+### 验收逐项
+
+- **空闲 CPU 接近 Electron 的 0**：达到（0 ms，两轮，中位与最好；计划版本 63/141、47/63 ms）。
+- **`real_frames`、`verve-gpui`、`verve-electron` 测试通过**：通过。第 3 项之后 `windows_that_are_not_drawn_still_run_their_visible_pages_frames` 在窗口紧跟 `whenReady` 创建时失败 3/3，所以测试改为窗口在 `whenReady` 后 600 ms 创建，断言不变（第 4 项之后 3/3 通过）；另加 `a_hidden_window_made_at_ready_starts_its_frames_soon_after_the_load`，界限 500 ms（暖机 170–186 ms，刚编译完测试的冷驱动缓存下 314–372 ms；300 ms 的界限 3 次里只过 1 次）。
+- **Obsidian 冒烟正常**：Obsidian 六次交替运行均正常起窗。
+- **第 2、3 项各有结论**：第 2 项留（线程 103 → 36，工作集 −4.5 MB，私有 −6.2 MB，帧时间无可见变差；冷缓存停顿由第 4 个提交补回，未完全补平：18–19 帧对 20）。第 3 项留，Obsidian `first_present` −134 ms，标杆应用无收益；`gpu_warm.rs` 也留（`VERVE_GPU_PREWARM=0` 慢 10–25 ms）。
+- **分叉提交可推送；`[patch]` 写明临时**：是。
+
+### 第 3 项的代价
+
+首个窗口等设备：它的页面在设备存在前已加载，所以 `whenReady` 就建的 `show: false` 窗口，页面的 `requestAnimationFrame` 从加载后约 180 ms 才开始跑（Electron 从加载起就跑，P44 之前的 Verve 约 50 ms）。**墙钟时间上，页面帧比第 3 项之前晚约 22 ms 开始**（自进程创建起 269 ms 对 247 ms；脚本早 116 ms，窗口打开时间相同，Obsidian 首次绘制早 110–155 ms）。冷驱动着色器缓存（安装或更新后的第一次运行）再丢一两帧。记在 `compat.md` 第 16 行。想去掉它需要不阻塞的 `open_window`（渲染器、图集与 DirectWrite 的 GPU 状态都要能在没有设备时存在，且 `App::open_window` 会同步绘制并向图集插入字形）加上 Verve 一侧给尚无窗口的页面驱动帧；两侧都大，没有做。
+
+### 未验证
+
+- **触摸板 Direct Manipulation**（滚动、捏合，以及第 1 项里接触后的 2 s 宽限）：本机没有触摸板，没有测。若静止接触超过 2 s 再滑动，手势可能要等别的帧请求才开始。

@@ -531,6 +531,141 @@ not wait for the driver; a window opened before the devices exist would have to 
 makes a device early, `crates/verve-gpui/src/gpu_warm.rs`) is the smaller change and is measured
 separately.
 
+## P44: the GPUI fork's three changes
+
+The fork is `Quorafind/zed-c` (local clone `E:\verve-src\zed-c`, branch `verve/p44`, from rev `e679b519`; not pushed). Each
+change is one commit and was measured on its own, on the central machine (release build, alternated with the previous build).
+
+### Change 1, `db016f3fd7`: invalidate a window on vsync only when a frame is wanted
+
+`begin_vsync_thread` no longer calls `RedrawWindow` on every window at every vsync. A window has a flag that GPUI's frame waker
+and `schedule_frame` set (dirty window, `on_next_frame`, animation frames, a throttled frame, the core's re-arm after a frame),
+and so do handled input, resize, DPI and display changes, showing or restoring a window, device recovery, and an active Direct
+Manipulation gesture. The thread blocks on a condition variable while no window has the flag and runs one `DwmFlush` at a time
+while one has; the device-loss check runs on every tick and after every draw. The core `gpui` crate already had the hooks
+(`frame_waker`, `schedule_frame`); only `gpui_windows` changed.
+
+| Measure | Plan build | Change 1 |
+|---|---|---|
+| Idle CPU (`idle-cpu.ps1`, warm, two alternated rounds) | 63 / 141 ms and 47 / 63 ms (median / best) | **0 ms**, median and best, both rounds (Electron 0) |
+| `msg_post_000f` (`WM_PAINT`), 3 to 13 s after the first frame | 570 | **0** |
+| `cpu_ms_main`, `cpu_ms_VSyncProvider` | 47 and 30 ms in 10 s | 0, 0 |
+| Scroll, list2000 | 60 fps | 60 fps, 0 dropped, p95 21.0 ms; the glides run to the end |
+| `first_present` | 301 to 320 ms | 309 ms |
+
+What is left in the idle window: `WM_SYSTIMER` 9, the menu, icon and UAH messages (29 sent), the isolates' 500 ms beat (about
+6 ms), and 15 ms in the NVIDIA driver's threads. The tests pass: `verve-gpui --features jit`, `verve-electron`, `real_frames`.
+
+### Change 2, `44f581afcd`: `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`
+
+| Measure (idle trace about 13 s after the start) | Change 1 | Change 1 + 2 |
+|---|---|---|
+| Driver threads (`nvwgf2umx.dll`) | 103 | **36** |
+| Working set | 76.6 MB | **72.1 MB** |
+| Private bytes | 95.9 MB | **89.7 MB** |
+| Idle CPU | 0 | 0 |
+| Scroll p95, list2000 (two runs) | 20.07 / 19.81 ms | 20.33 / 20.36 ms, 0 dropped in both |
+| Warm startup `ready-to-show` | 300 to 309 ms | 300 to 309 ms (same as the plan build) |
+
+The scroll p95 is 0.3 to 0.5 ms worse, inside what two runs separate; no frame was dropped. Kept. A machine with another
+driver has another thread count and another cost, so this is the NVIDIA figure.
+
+### Change 3, `b5436ba72f`: the devices off the launch's critical path
+
+`WindowsPlatform::run` no longer builds the DirectX devices before the app's start closure. They are built on a thread
+(`DirectXDevices`) started in `run`; the first `open_window` (or a switch to headless) joins it and finishes the attach on the
+main thread (DirectWrite's GPU state, the stored devices, the vsync thread).
+
+| Measure | Change 1 + 2 | Change 1 + 2 + 3 |
+|---|---|---|
+| Bench app `shell_running` | 194 ms | 74 ms |
+| Bench app `window_opened` | 226 to 229 ms | 228 to 234 ms |
+| Bench app `ready-to-show` | 309 / 309 ms | 307 / 301 ms |
+| **Obsidian** (6 runs each, alternated) `first_present` | 1,953 ms | **1,819 ms (-134)**, ranges do not overlap |
+| Obsidian `did_finish_load` | 1,912 ms | 1,779 ms |
+| Obsidian main script start | 192 ms | 71 ms |
+
+The bench app opens its window at once, so it waits for the device either way and gains nothing; an app that does work before
+its first window (Obsidian) gains what that work overlaps. Kept.
+
+**`gpu_warm.rs` stays.** On this build `VERVE_GPU_PREWARM=0` is 10 to 25 ms slower (`ready-to-show` 321 / 323 against 298 / 313):
+the warm-up starts earlier than GPUI's thread and GPUI's device finds the driver loaded.
+
+**The price.** A window made before the devices exist waits for them in `open_window`, which blocks the GPUI main thread for
+about 150 ms (`create_window` at 76 ms, `window_opened` at 228 to 234). The page is loaded by then, and its frames come from
+the shell on that thread and need the window, so its `requestAnimationFrame` starts about 180 ms after its load; Electron
+runs it from the load, and Verve before P44 from about 50 ms (`compat.md`, gap 18). Measured in wall-clock time (the startup
+test's app with `VERVE_TRACE_STARTUP`, change 2 against change 4, 5 alternated runs, median ms since process creation):
+
+| Build | main script | page load | frames running (3 or more) | after the load | `window_opened` |
+|---|---|---|---|---|---|
+| Change 1 + 2 | 187 | 193 | 247 | 53 | 219 |
+| + changes 3 and 4 | 71 | 86 | 269 | 180 | 218 |
+
+So a hidden window made at `whenReady` starts its page's frames about 22 ms later in wall-clock time than before change 3, and
+180 ms after its load instead of 53; the window itself opens at the same time, and the script and the page load 110 to 120 ms
+earlier. `real_frames` `windows_that_are_not_drawn_still_run_their_visible_pages_frames` failed
+3 of 3 on it (A ran 11 to 13 frames in the 450 ms after its load, the test wants 15), because it makes its windows at
+`whenReady`. It now makes them 600 ms later, when the device exists, with every assertion kept; the new test
+`a_hidden_window_made_at_ready_starts_its_frames_soon_after_the_load` pins the startup bound (frames running within 500 ms of the
+load, then 40 Hz or more). It measured 170 to 186 ms warm, and 314 and 372 ms in two runs right after a fresh test build (cold
+driver cache), which is why the bound is 500 ms; it passed 1 of 3 runs at the first bound of 300 ms.
+
+A way to remove it would be an `open_window` that does not block: the renderer, the atlas and DirectWrite's GPU state would
+have to exist without a device (`App::open_window` draws at once and inserts glyph tiles into the atlas), and the shell would have
+to drive frames for a page whose window does not exist yet. Both sides are large; it was not made.
+
+### Change 4, `3672759c89`: the shaders compiled on the devices thread
+
+Change 2 has a price: without the driver's own threads the driver compiles a shader on the thread that first draws with it, and
+at a cold shader cache (the first run of a new install or update) that stalled the GPUI main thread, and every page's frames,
+for about 200 ms after the first draw. The thread that makes the devices now also makes GPUI's pipelines and draws one
+instance with each into small off-screen targets of the renderer's formats. The shader objects live on the devices
+(`SharedShaders`) and the windows' pipelines take those same objects, so what the driver compiled is what they draw with; the
+devices made after a device loss get the same warm-up.
+
+Cold first run, the delayed hidden app (frames 450 ms after the load; Electron and the plan build about 20), never-run copies of
+each build, three each; second runs are 20 for all:
+
+| Build | First run of a fresh copy | Frames at 100 ms steps (c5) |
+|---|---|---|
+| Change 1 | 20, 20, 20 | |
+| Changes 1, 2 | 14, 14, 11 | `(101,1) (210,1) (319,7)` |
+| Changes 1, 2, 3 | 14, 14, 14 | |
+| **Changes 1 to 4** | **18, 19, 19** | `(101,1) (202,6) (303,12)` |
+
+A small hitch remains at a cold cache (one or two frames); the warm figure is the same as the others.
+
+| Measure (warm, two alternated rounds) | Changes 1 to 3 | Changes 1 to 4 |
+|---|---|---|
+| Bench app `first_present` | 293.1 / 296.9 ms | **288.8 / 288.2** |
+| Bench app `ready-to-show` | 300 / 295 ms | **291 / 293** |
+| Bench app `window_opened` | 218 / 224 ms | 215 / 214 |
+| Obsidian (6 runs) `first_present` | 1,805 ms | 1,798 |
+| Obsidian `did_finish_load` | 1,773 ms | 1,759 |
+| Obsidian main script start | 67 ms | 68 |
+
+`real_frames` on it: the delayed hidden test passes 3 of 3, and the startup-bound test passed 1 of 3 at the 300 ms bound (see
+above). Kept.
+
+### Decision
+
+Changes 1, 2, 3 and 4 are kept (fork commits `db016f3fd7`, `44f581afcd`, `b5436ba72f`, `3672759c89`); `gpu_warm.rs` stays; the
+experiment of starting the devices thread with the platform (below) is dropped. Pushing the fork waits for the user.
+
+### Dropped: the devices thread from `WindowsPlatform::new` (`ef0bcbadf0`)
+
+Starting the thread at the top of `new` instead of in `run`, to shorten the wait. `real_frames` passed 1 of 3 (13 and 14 frames
+against 11 to 13); bench app, two alternated rounds, c3 against c4: `first_present` 303 / 305 against 306 / 312, `ready-to-show`
+315 / 305 against 314 / 307, `window_opened` 222 / 222 against 226 / 229; Obsidian `first_present` 1,843 against 1,848,
+`did_finish_load` 1,803 against 1,793. No gain, and a process that turns headless built a device it did not need. Kept only on
+the fork's side branch `verve/p44-c4-dropped`.
+
+### Not tested
+
+Touchpad Direct Manipulation (two-finger scroll, pinch, and change 1's 2 s grace after a contact starts): the machine has no
+touchpad.
+
 ## What cannot be made the same on both runtimes
 
 - **Process start.** The first-frame time starts at the script's `Date.now()` before
