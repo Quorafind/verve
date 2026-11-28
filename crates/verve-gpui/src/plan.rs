@@ -214,7 +214,7 @@ fn lower(items: Vec<Placed<'_>>, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>)
     out
 }
 
-fn fade(color: Rgba, opacity: f32) -> Rgba {
+pub(crate) fn fade(color: Rgba, opacity: f32) -> Rgba {
     [color[0], color[1], color[2], color[3] * opacity]
 }
 
