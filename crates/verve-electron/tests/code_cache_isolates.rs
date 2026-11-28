@@ -68,3 +68,59 @@ fn two_isolates_flushing_at_once_keep_both_entries_and_a_whole_pack() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The main process and a page, each with the pack of its own role (`Code Cache/.../main` and
+/// `.../renderer`), flush at the same moment as the end of a run does: both keep their entry, every
+/// time, which one shared pack could not promise.
+#[test]
+fn a_main_process_and_a_page_flushing_at_once_each_keep_their_entry() {
+    let root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("roles-{}", std::process::id()));
+    for round in 0..8 {
+        let base = root.join(format!("round{round}"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("a folder");
+        let roles: Vec<(PathBuf, PathBuf, String)> = ["main", "renderer"]
+            .iter()
+            .map(|role| {
+                let path = base.join(format!("{role}.cjs"));
+                let source = format!(
+                    "module.exports = {{ v: '{role}' }};
+"
+                );
+                std::fs::write(&path, &source).expect("a module");
+                (base.join("cache").join(role), path, source)
+            })
+            .collect();
+        let barrier = Arc::new(Barrier::new(roles.len()));
+        let threads: Vec<_> = roles
+            .iter()
+            .cloned()
+            .map(|(dir, path, source)| {
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let mut runtime = runtime(&dir);
+                    runtime
+                        .load_module(&path, &source)
+                        .expect("the module runs");
+                    barrier.wait();
+                    runtime.flush_code_cache();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("the isolate's thread ends");
+        }
+        for (dir, path, source) in &roles {
+            let mut fresh = runtime(dir);
+            fresh.load_module(path, source).expect("the module runs");
+            let stats = fresh.code_cache_stats().expect("a cache is set");
+            assert!(
+                stats.cjs_hits >= 1,
+                "round {round}: {} is read back: {stats:?}",
+                path.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

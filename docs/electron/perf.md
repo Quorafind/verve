@@ -298,7 +298,7 @@ overlap, so a negative or small figure means overlap, not a faster stage.
 ## Phase 2a: what changed and what it gained
 
 Warm-start median of the page's first `requestAnimationFrame` (`startup.ps1`, 15 runs, same
-machine, load 14 to 29 %): phase 1 **395 ms**; at checkpoint 2, with the changes below (script then still run early), **283 ms** (best 255); the full bench of `beafa6b7a` on a busier machine (load 40 to 53 %) 305 (275), so read these as upper bounds and re-measure after the fix;
+machine, load 14 to 29 %): phase 1 **395 ms**; the phase 2a result (fix of `ed7f296db`, GPU warm-up on, `main_script_start` 189 to 191 ms, `first_present` 285 to 289 ms) is **289 ms** median (best 271), 306 (296) with `VERVE_GPU_PREWARM=0`, against Electron's 486 to 531 ms; at checkpoint 2, with the changes below (script then still run early), **283 ms** (best 255); the full bench of `beafa6b7a` on a busier machine (load 40 to 53 %) 305 (275), so read these as upper bounds and re-measure after the fix;
 Electron 39.8.10 531 ms. Numbers are the central runs of the coordinator, not measured by the
 agent.
 
@@ -320,11 +320,11 @@ not known: the trace has `resolve_done`, `metrics_done` and `shape_start` for th
 
 ### Code cache, as wired in phase 2a
 
-- Directory: `<userData>/Code Cache/verve/<generation>/` (`hub/code_cache.rs`), where `<userData>` is
+- Directory: `<userData>/Code Cache/verve/<generation>/main/` for the main process and `.../renderer/` for the pages (`hub/code_cache.rs`); one pack each. A shared pack lost the main process's entry on about one run in four on the second start: a flush reads the pack, merges, writes a temporary file and renames it, with no lock, and the main process and a page flush at the same moment as the run ends (a rename can also fail while the other has the pack open), so the last to rename drops the other's new entry and there is no later flush. Pages still share the renderer pack among themselves; a lost update there costs one recompile. A note for a later package (not done, no kernel change here): `write()` in `src/code_cache.rs` could retry the rename a few times and re-merge after a failed or raced rename when it runs at shutdown, or hold a lock file around read, merge and rename. Where `<userData>` is
   `--user-data-dir` or the default of the app's name, so on `C:` only when the user's profile is.
   The user's secret stays in `%LOCALAPPDATA%\Verve`, as `verve run` has it.
-- Generation: 16 hex digits of the `app.asar` header's SHA-256, else `dev`. One directory and one pack
-  for the main process and all pages. Once the first window says `ready-to-show`, a thread deletes the
+- Generation: 16 hex digits of the `app.asar` header's SHA-256, else `dev`. The two role directories are in one generation directory
+  (`main` and `renderer`). Once the first window says `ready-to-show`, a thread deletes the
   other generations' directories after 3 s; `dev` is emptied at start when it holds over 64 MiB.
   (P67's eviction deletes files inside one directory; whole old generations are removed with
   `remove_dir_all`.)
