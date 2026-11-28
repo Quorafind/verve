@@ -111,7 +111,7 @@ pub fn code_cache_user_secret() -> std::io::Result<[u8; 32]> {
 }
 pub use embed::{
     ConsoleSink, ModuleSource, NODE_GLOBALS, SourcePos, WorkerHost, WorkerScript, WorkerSource,
-    inspect_value,
+    inspect_value, set_world_modules,
 };
 pub use esm::{ImportBase, ModuleRules, is_parse_failure};
 pub use import_map::{ImportMap, is_relative, url_like};

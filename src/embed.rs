@@ -25,6 +25,11 @@ pub struct SourcePos {
     pub column: u32,
 }
 
+/// [`Runtime::set_world_modules`], from code that has only the context.
+pub fn set_world_modules(context: &Context, world: WorldId, rules: ModuleRules) {
+    shared(context).esm.set_world_rules(world, rules);
+}
+
 /// Node's globals: what a realm without Node does not have, and what a page's embedder takes
 /// off the page when it has none. See [`Runtime::set_workers_node`].
 pub const NODE_GLOBALS: [&str; 5] = [
@@ -239,7 +244,7 @@ impl Runtime {
     /// at all: `TypeError: A dynamic import callback was not specified.` The rules are those of
     /// the world the importing script was made in.
     pub fn set_world_modules(&mut self, world: WorldId, rules: ModuleRules) {
-        shared(&self.context).esm.set_world_rules(world, rules);
+        set_world_modules(&self.context, world, rules);
     }
 
     /// Says what a relative `import()` resolves against when the importing script has no
