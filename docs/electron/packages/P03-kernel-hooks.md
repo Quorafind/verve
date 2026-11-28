@@ -234,12 +234,14 @@ pub fn fetch_internal(context: &mut Context, head: RequestHead, body: Option<Bod
   `URL`、`TextEncoder` 等 Verve 全局（共享同一个事件循环与定时器队列）。P21 的 contextIsolation 依赖它。
 - **世界的模块规则（P27 登记）**：`import()`/静态 `import` 的规则原是 realm 级（`set_web_modules`），新世界起步就继承页面的——页面有 Node，编号世界里的
   `import('node:fs')` 也成功；Electron 39.8.10 里编号世界永远是 Web 规则。新增 `verve::ModuleRules { Page, Web, Node }` 与
-  `Runtime::set_world_modules(world, ModuleRules)`，规则按**引用者所在的世界**取（`Referrer` 的 realm），没设的世界是 `Page`（照 realm 的 `set_web_modules`，旧行为）：
+  `Runtime::set_world_modules(world, ModuleRules)`，规则按**运行这个 `import()` 的 realm** 所在的世界取（`context.realm()`），不按 `Referrer`（boa 在函数没有自己的脚本时沿栈找来的，解析器编译的 `on*` 处理函数在别的世界的帧下被调用时会错）；引用者的 realm 与运行的 realm 不同时，它没有路径，没设的世界是 `Page`（照 realm 的 `set_web_modules`，旧行为）：
   - `Web`：不论 realm 怎么设，这个世界按 Web 规则解析——`node:*` 是 `TypeError: Failed to fetch dynamically imported module: node:fs`，裸说明符是
     `TypeError: Failed to resolve module specifier 'fs'`（Electron 39.8.10 实测）；`file:`、`data:`、`blob:` 与宿主地址照 realm 的规则（`set_local_modules` 仍拒绝本地模块）。
-  - `Node`：不论 realm 怎么设，按 Node 的规则解析（preload 的世界，页面本身没有 Node 时也是）；但**没有自己文件的脚本**（`executeJavaScript` 一类的 `Source` 没有路径）里的
+  - `Node`：不论 realm 怎么设，按 Node 的规则解析（渲染器**不再**给 preload 的世界，见 P27 状态）；但**没有自己文件的脚本**（`executeJavaScript` 一类的 `Source` 没有路径，`Referrer::Realm`，别的 realm 的引用者，以及宿主的基准回答的地址——文档自己的）里的
     `import()` 一律 `TypeError: A dynamic import callback was not specified.`（`code` 为 `ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING`，Electron 39.8.10：世界 999 有 Node 时的实测）；有路径的脚本（preload 本身）与它加载的模块照常。`Node` 世界的 `file:` 模块不受 `set_local_modules(false)` 拒绝（preload 是受信的）。
   - Web 规则下加载失败（文件不存在、读不了、宿主地址没有预取）统一是 `TypeError: Failed to fetch dynamically imported module: <url>`，不再带系统错误文本（可能是本地化的，且多说了磁盘上的事）。
+- **模块图按世界（P27 第二轮）**：`modules`、`formats`、`require(esm)` 的命名空间与解析缓存都按（世界, 地址）存；一个世界不会拿到另一个世界造的模块实例（它的 realm、命名空间、`node:fs` 的绑定都是那个世界的）。宿主给的源文本仍共享。
+  `start`、`require`、`import.meta.resolve` 按当前世界的规则；Node 的 `registerHooks` 钩子不看见、也不决定 Web 规则的 import。
 - **脚本的解析基准（P27 登记）**：没有自己地址的脚本（`executeJavaScript` 的 `Source` 没有路径）里相对的 `import()`，内核原按进程工作目录解析。新增
   `Runtime::set_import_base(Option<ImportBase>)`，`ImportBase = Rc<dyn Fn(Option<&Url>) -> Option<Url>>`：引用者的地址（没有则 `None`）进，宿主答"相对说明符该按哪个地址解析"；
   `None` 照旧（引用者自己的地址，没有则进程工作目录）。只用于 `import`/`import()`，`require` 不变。宿主地址（`http(s)`、自定义 scheme）上的结果由 `set_module_source` 的预取缓存回答，

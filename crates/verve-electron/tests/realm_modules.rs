@@ -101,7 +101,9 @@ fn assert_web_world(found: &Value, base: &str, label: &str) {
     assert!(!nope.contains("os error"), "{label}: {nope}");
 }
 
-/// A numbered world's `import()` is the web's, on every page: with Node (where 999, with no
+/// A numbered world's `import()` is the web's, on every page (the sandboxed and the
+/// `nodeIntegrationInWorker` variants are not in `electron.json`: they are inferred from the
+/// others): with Node (where 999, with no
 /// isolation, used to be the page's own world, Node globals and all), with a sandbox, without.
 #[test]
 fn a_numbered_world_imports_as_the_web_does_on_a_page_that_has_node() {
