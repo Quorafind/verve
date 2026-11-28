@@ -99,13 +99,14 @@ pub type ImportBase = Rc<dyn Fn(Option<&Url>) -> Option<Url>>;
 
 /// Puts the rules the importer's world has back to what they were, when the import is done.
 pub(crate) struct Rules<'a> {
-    cell: &'a Cell<ModuleRules>,
-    before: ModuleRules,
+    loader: &'a Loader,
+    before: (ModuleRules, bool),
 }
 
 impl Drop for Rules<'_> {
     fn drop(&mut self) {
-        self.cell.set(self.before);
+        self.loader.rules.set(self.before.0);
+        self.loader.foreign.set(self.before.1);
     }
 }
 
@@ -115,6 +116,10 @@ pub(crate) struct Loader {
     world_rules: RefCell<HashMap<crate::WorldId, ModuleRules>>,
     /// The rules of the world whose import is being resolved; [`ModuleRules::Page`] between.
     rules: Cell<ModuleRules>,
+    /// Whether the importing script belongs to another realm than the one running the import
+    /// (a function with no script of its own takes its caller's): then it has no path to
+    /// judge by, as a script run from outside.
+    foreign: Cell<bool>,
     /// Where a script without an address of its own, or the document's, resolves against.
     import_base: RefCell<Option<ImportBase>>,
     /// Full serialized URLs, including query and fragment, are the ESM cache keys.
@@ -227,6 +232,26 @@ impl Loader {
         *self.import_base.borrow_mut() = base;
     }
 
+    /// Whether `path` is the address the host's base answers for: the document's own.
+    fn is_document(&self, path: &Path) -> bool {
+        let Some(base) = self.import_base.borrow().clone() else {
+            return false;
+        };
+        Url::parse(&path.to_string_lossy())
+            .ok()
+            .filter(|url| url.scheme().len() > 1)
+            .is_some_and(|url| base(Some(&url)).is_some())
+    }
+
+    /// The importing script's path, none for a script of another realm than the one running.
+    fn path_of<'a>(&self, referrer: &'a Referrer) -> Option<&'a Path> {
+        if self.foreign.get() {
+            None
+        } else {
+            referrer.path()
+        }
+    }
+
     /// Whether the import being resolved is the web's: its world's rules, else the realm's.
     fn web(&self) -> bool {
         match self.rules.get() {
@@ -236,29 +261,56 @@ impl Loader {
         }
     }
 
-    /// Takes the rules of the world `referrer` is in for what is resolved and loaded until the
-    /// guard is dropped. A script that has no file in a world with [`ModuleRules::Node`] may not
-    /// import at all.
+    /// The rules of the world running now, for what is resolved and loaded until the guard is
+    /// dropped: for a `start`, a `require` and `import.meta.resolve`, which have no referrer.
+    fn enter_world(&self, context: &Context) -> Rules<'_> {
+        let before = (self.rules.get(), self.foreign.get());
+        let world = crate::world::current_world(context);
+        let rules = self.world_rules.borrow().get(&world).copied();
+        self.rules.set(rules.unwrap_or_default());
+        self.foreign.set(false);
+        Rules {
+            loader: self,
+            before,
+        }
+    }
+
+    /// Takes the rules of the world that runs the `import()` for what is resolved and loaded
+    /// until the guard is dropped: the realm that runs it, not the one of the referrer, which
+    /// boa finds by walking the stack for a function with no script of its own (a handler the
+    /// parser compiled, called beneath another world's frames). A referrer of another realm
+    /// than the running one has no path to judge by. A script with no path in a world with
+    /// [`ModuleRules::Node`] may not import at all, nor one the host's base answers for (the
+    /// document's own).
     fn enter_rules(&self, referrer: &Referrer, context: &mut Context) -> JsResult<Rules<'_>> {
-        let before = self.rules.get();
-        let realm = match referrer {
+        let before = (self.rules.get(), self.foreign.get());
+        let own = match referrer {
             Referrer::Module(module) => module.realm().clone(),
             Referrer::Realm(realm) => realm.clone(),
             Referrer::Script(script) => script.realm().clone(),
         };
-        let rules = crate::world::world_of_realm(context, &realm)
-            .and_then(|world| self.world_rules.borrow().get(&world).copied())
+        let foreign = own != *context.realm();
+        let world = crate::world::current_world(context);
+        let rules = self
+            .world_rules
+            .borrow()
+            .get(&world)
+            .copied()
             .unwrap_or_default();
-        if rules == ModuleRules::Node && referrer.path().is_none() {
-            return Err(crate::events::coded_type_error(
-                context,
-                "A dynamic import callback was not specified.",
-                "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING",
-            ));
+        if rules == ModuleRules::Node {
+            let path = if foreign { None } else { referrer.path() };
+            if path.is_none_or(|path| self.is_document(path)) {
+                return Err(crate::events::coded_type_error(
+                    context,
+                    "A dynamic import callback was not specified.",
+                    "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING",
+                ));
+            }
         }
         self.rules.set(rules);
+        self.foreign.set(foreign);
         Ok(Rules {
-            cell: &self.rules,
+            loader: self,
             before,
         })
     }
@@ -434,7 +486,7 @@ impl Loader {
         check_file: bool,
         context: &mut Context,
     ) -> JsResult<Url> {
-        if mode == Mode::Import && crate::module_hooks::resolving(context) {
+        if mode == Mode::Import && !self.web() && crate::module_hooks::resolving(context) {
             let parent = self.parent(parent, true, context)?;
             return crate::module_hooks::resolve(specifier, &parent, check_file, context);
         }
@@ -535,6 +587,12 @@ impl Loader {
                 .get(url.as_str())
                 .cloned();
             let Some(bytes) = bytes else {
+                if self.web() {
+                    return Err(coded_type_error(
+                        context,
+                        &format!("Failed to fetch dynamically imported module: {url}"),
+                    ));
+                }
                 return Err(module_error(
                     context,
                     &format!("Cannot find module '{url}'"),
@@ -557,15 +615,16 @@ impl Loader {
         context: &mut Context,
     ) -> JsResult<Url> {
         let name = request.specifier().to_std_string_escaped();
-        if !crate::module_hooks::resolving(context) {
-            return self.resolve(&name, referrer.path(), Mode::Import, true, context);
+        // The hooks are Node's: no web import is shown to them, nor decided by them.
+        if self.web() || !crate::module_hooks::resolving(context) {
+            return self.resolve(&name, self.path_of(referrer), Mode::Import, true, context);
         }
         // Per world: a pathless script of one world is not another's.
         let key = (
             in_world(
                 context,
-                &referrer
-                    .path()
+                &self
+                    .path_of(referrer)
                     .map(|path| path.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             ),
@@ -574,7 +633,7 @@ impl Loader {
         if let Some(url) = self.hooked.borrow().get(&key) {
             return Ok(url.clone());
         }
-        let url = self.resolve(&key.1, referrer.path(), Mode::Import, true, context)?;
+        let url = self.resolve(&key.1, self.path_of(referrer), Mode::Import, true, context)?;
         self.hooked.borrow_mut().insert(key, url.clone());
         Ok(url)
     }
@@ -630,6 +689,13 @@ impl Loader {
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| !matches!(ext, "js" | "mjs" | "cjs" | "json"))
                 {
+                    // The web has no such error, and the native path is not for it to read.
+                    if self.web() {
+                        return Err(coded_type_error(
+                            context,
+                            &format!("Failed to fetch dynamically imported module: {url}"),
+                        ));
+                    }
                     return Err(module_error(
                         context,
                         &format!("Unknown file extension for {}", path.display()),
@@ -681,6 +747,12 @@ impl Loader {
                             .cloned()
                     });
                 let bytes = bytes.ok_or_else(|| {
+                    if self.web() {
+                        return coded_type_error(
+                            context,
+                            &format!("Failed to fetch dynamically imported module: {url}"),
+                        );
+                    }
                     module_error(
                         context,
                         &format!("Cannot find module '{url}'"),
@@ -728,7 +800,7 @@ impl Loader {
         }
         // What the module is made from: by the `registerHooks` load hooks when there are any,
         // by the runtime's own loading otherwise.
-        let hooked = crate::module_hooks::loading(context);
+        let hooked = !self.web() && crate::module_hooks::loading(context);
         let loaded = if hooked {
             crate::module_hooks::load(url, context)?
         } else {
@@ -882,6 +954,7 @@ impl Loader {
     }
 
     pub(crate) fn start(&self, url: &Url, context: &mut Context) -> JsResult<JsPromise> {
+        let _rules = self.enter_world(context);
         let module = self.get(url, None, context)?;
         let evaluated = module.load_link_evaluate(context);
         let fulfill = closure(
@@ -895,6 +968,7 @@ impl Loader {
     }
 
     pub(crate) fn require(&self, path: &Path, context: &mut Context) -> JsResult<JsValue> {
+        let _rules = self.enter_world(context);
         let url =
             resolve::file_url(&absolute(path, context)).map_err(|e| resolve_error(context, e))?;
         let url = if self.sources.borrow().contains_key(url.as_str()) {
@@ -1061,6 +1135,7 @@ impl ModuleLoader for Loader {
             |_, args, parent: &JsString, context| {
                 let name = arg_text(args, 0, context)?;
                 let loader = crate::shared(context).esm.clone();
+                let _rules = loader.enter_world(context);
                 let url = loader.resolve(
                     &name,
                     Some(Path::new(&parent.to_std_string_escaped())),
