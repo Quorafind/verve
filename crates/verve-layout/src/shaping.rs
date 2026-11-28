@@ -87,6 +87,12 @@ impl CachedMeasurer {
         }
     }
 
+    /// How many runs the cache holds and about how many bytes they take.
+    pub(crate) fn memory(&self) -> (usize, usize) {
+        let cache = self.lock();
+        (cache.runs.values().map(HashMap::len).sum(), cache.weight)
+    }
+
     /// How many runs were shaped and how many were found since the last call.
     pub(crate) fn take_counts(&self) -> (usize, usize) {
         (
