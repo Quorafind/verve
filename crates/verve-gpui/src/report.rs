@@ -183,6 +183,7 @@ impl Reporter {
     /// A frame was drawn while the window was shown; the first of them is `FirstPaint`.
     pub fn painted(&self) {
         if !self.painted.replace(true) {
+            verve_electron::trace::mark(verve_electron::trace::Point::FirstPresent);
             self.say(WindowEvent::FirstPaint);
         }
     }
