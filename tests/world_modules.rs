@@ -341,3 +341,51 @@ fn a_web_import_of_what_is_no_script_says_nothing_of_the_disk() {
     }
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// The document's import map is the main world's: a page that maps a specifier does not choose
+/// what another world (a preload's) imports, as Blink applies it to its own module map only.
+#[test]
+fn the_documents_import_map_applies_to_the_main_world_only() {
+    let mut rt = Runtime::new();
+    let web = rt.create_world().expect("a world");
+    let page = rt.create_world().expect("a world");
+    rt.set_world_modules(web, ModuleRules::Web);
+    let base = Url::parse("https://example.test/").unwrap();
+    let map = verve::ImportMap::parse(
+        r#"{"imports":{"x":"data:text/javascript,export default 1"}}"#,
+        &base,
+    )
+    .unwrap();
+    rt.set_import_map(Some(map));
+    assert_eq!(imported(&mut rt, MAIN_WORLD, "x"), "ok:1");
+    assert_eq!(
+        imported(&mut rt, web, "x"),
+        "TypeError: Failed to resolve module specifier 'x'"
+    );
+    assert!(!imported(&mut rt, page, "x").starts_with("ok:"));
+}
+
+/// A sealed world is the web's, and a script run in it from outside may not import.
+#[test]
+fn a_sealed_world_refuses_a_script_with_no_file() {
+    let (mut rt, world) = with_world(ModuleRules::Sealed);
+    for specifier in [
+        "node:fs",
+        "./rel.mjs",
+        "data:text/javascript,export default 1",
+    ] {
+        assert_eq!(
+            imported(&mut rt, world, specifier),
+            "TypeError: A dynamic import callback was not specified.",
+            "{specifier}"
+        );
+    }
+    // A module of its own in the world imports as the web does.
+    let dir = folder("sealed");
+    let entries = node_module(&dir, &["entry"]);
+    assert_eq!(
+        entered(&mut rt, world, &entries[0]),
+        "TypeError: Failed to fetch dynamically imported module: node:fs"
+    );
+    std::fs::remove_dir_all(dir).ok();
+}

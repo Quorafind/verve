@@ -91,6 +91,10 @@ pub enum ModuleRules {
     /// Node's, whatever the realm's are, for a script that has a file of its own; an `import()`
     /// in one that has none is refused, as Chromium refuses it in a world with Node.
     Node,
+    /// The web's, and an `import()` from a script that has no file of its own, is of another
+    /// realm, or is the document's, is refused as in [`ModuleRules::Node`]: the world of a
+    /// preload, which has Node's globals, run into from outside.
+    Sealed,
 }
 
 /// What a host says an importer's relative specifiers resolve against: see
@@ -255,7 +259,7 @@ impl Loader {
     /// Whether the import being resolved is the web's: its world's rules, else the realm's.
     fn web(&self) -> bool {
         match self.rules.get() {
-            ModuleRules::Web => true,
+            ModuleRules::Web | ModuleRules::Sealed => true,
             ModuleRules::Node => false,
             ModuleRules::Page => self.web_only.get(),
         }
@@ -297,7 +301,7 @@ impl Loader {
             .get(&world)
             .copied()
             .unwrap_or_default();
-        if rules == ModuleRules::Node {
+        if matches!(rules, ModuleRules::Node | ModuleRules::Sealed) {
             let path = if foreign { None } else { referrer.path() };
             if path.is_none_or(|path| self.is_document(path)) {
                 return Err(crate::events::coded_type_error(
@@ -357,7 +361,13 @@ impl Loader {
         parent: Option<&Path>,
         context: &mut Context,
     ) -> JsResult<Web> {
-        let map = self.import_map.borrow().clone();
+        // The document's map is the main world's: another world's imports (a preload's) are not
+        // the page's to redirect, and Node's loader never reads it.
+        let map = if crate::world::current_world(context) == crate::MAIN_WORLD {
+            self.import_map.borrow().clone()
+        } else {
+            None
+        };
         let hooked = self.source_hook.borrow().clone();
         let web = self.web();
         // A world with Node loads local modules as its page's preload does, trusted.

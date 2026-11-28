@@ -243,7 +243,8 @@ impl Runtime {
     /// a script with no file of its own (`Runtime::eval` gives none; a `Referrer::Realm`; one of
     /// another realm than the running one; the document's own, as the base answers) may not `import()`
     /// at all: `TypeError: A dynamic import callback was not specified.` The rules are those of
-    /// the world the importing script was made in.
+    /// the world that runs the import. [`ModuleRules::Sealed`] is the web's with that
+    /// refusal. The document's import map applies to the main world's imports only.
     pub fn set_world_modules(&mut self, world: WorldId, rules: ModuleRules) {
         set_world_modules(&self.context, world, rules);
     }
