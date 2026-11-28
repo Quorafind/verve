@@ -12,7 +12,7 @@ mod collect;
 mod finish;
 mod ifc;
 mod lines;
-mod vertical;
+pub(crate) mod vertical;
 
 pub(crate) mod breaks;
 pub(crate) mod query;
@@ -28,6 +28,7 @@ pub(crate) use collect::{Collector, Plan, has_content};
 pub(crate) use ifc::{Atom, Ifc, Parts};
 pub use style::{DecorationStyle, SpanPaint, TextDecoration, TextPaint, TextShadow};
 
+use crate::marker::Bullet;
 use crate::measure::ShapedRun;
 
 /// The lines of one inline formatting context. Every position is in CSS pixels from the top left
@@ -89,6 +90,8 @@ pub struct TextFragment {
     pub generated: bool,
     /// The text cannot be selected.
     pub select_none: bool,
+    /// The bullet of an `inside` list marker, to be drawn where the fragment is: it has no glyphs.
+    pub bullet: Option<Bullet>,
 }
 
 /// A caret position in a text fragment.

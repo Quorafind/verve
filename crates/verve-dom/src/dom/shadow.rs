@@ -276,7 +276,9 @@ impl Dom {
     }
 
     /// The children a box is drawn with: a host's shadow root's children (slots in place), a
-    /// slot's assigned nodes (or its own children as fallback), anything else's own children.
+    /// slot's assigned nodes (or its own children as fallback), anything else's own children. A
+    /// `<details>` that is not open draws only its first `<summary>`: the rest is its hidden
+    /// content, which Chromium keeps out of the flat tree's boxes the same way.
     pub fn flat_children(&self, id: NodeId) -> Vec<NodeId> {
         if let Some(root) = self.shadow_root(id) {
             return self.children(root).to_vec();
@@ -286,6 +288,17 @@ impl Dom {
             if !assigned.is_empty() {
                 return assigned;
             }
+        }
+        if self.get(id).and_then(|n| n.tag()) == Some("details")
+            && self.get_attr(id, "open").is_none()
+        {
+            return self
+                .children(id)
+                .iter()
+                .copied()
+                .find(|child| self.get(*child).and_then(|n| n.tag()) == Some("summary"))
+                .into_iter()
+                .collect();
         }
         self.children(id).to_vec()
     }

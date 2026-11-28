@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::cascade::Style;
 use super::counters::{Counters, walk};
-use super::pseudo::{ContentItem, Piece, PseudoBox, PseudoElement, content_pieces};
+use super::pseudo::{ContentItem, Piece, PseudoBox, PseudoElement, content_pieces, marker_pieces};
 use crate::dom::{Dom, NodeId};
 
 type Key = (NodeId, PseudoElement);
@@ -22,6 +22,26 @@ pub(super) struct Boxes {
     counted: HashMap<Key, Vec<Piece>>,
     /// The nodes with a box that is not what it was since this was last asked.
     changed: Vec<NodeId>,
+    /// Something the counters are counted from changed since they were last counted: the tree,
+    /// the `start`, `reversed` or `value` of a list or an item, a style's `display` or counter
+    /// properties, a box. A refresh that changed none of them (a hover, a keystroke) does not
+    /// walk the document again.
+    dirty: bool,
+    /// What the list elements and items said in `start`, `reversed` and `value` when the counters
+    /// were last counted, by node.
+    attributes: HashMap<NodeId, [Option<String>; 3]>,
+}
+
+/// Whether `a` and `b` count differently: the properties the counters are counted from.
+fn counts_differently(a: &Style, b: &Style) -> bool {
+    [
+        "display",
+        "counter-reset",
+        "counter-increment",
+        "counter-set",
+    ]
+    .into_iter()
+    .any(|property| a.get(property) != b.get(property))
 }
 
 impl Boxes {
@@ -33,6 +53,41 @@ impl Boxes {
     pub(super) fn clear(&mut self) {
         self.boxes = Arc::default();
         self.counted.clear();
+        self.attributes.clear();
+        self.dirty = true;
+    }
+
+    /// Notes that the counters must be counted again.
+    pub(super) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Notes the element `id`, whose style was `old` and is `style`: the counters are to be
+    /// counted again if it is new or counts differently now, or its list attributes changed.
+    pub(super) fn note_node(&mut self, dom: &Dom, id: NodeId, old: Option<&Style>, style: &Style) {
+        if !dom.get(id).is_some_and(|node| node.is_element()) {
+            return;
+        }
+        if old.is_none_or(|old| counts_differently(old, style)) {
+            self.dirty = true;
+        }
+        self.note_attributes(dom, id);
+    }
+
+    /// Looks at what the list element or item `id` says in `start`, `reversed` and `value`, and
+    /// notes the counters are to be counted again if it is not what it said before.
+    pub(super) fn note_attributes(&mut self, dom: &Dom, id: NodeId) {
+        if !matches!(
+            dom.get(id).and_then(|node| node.tag()),
+            Some("ol" | "ul" | "menu" | "li")
+        ) {
+            return;
+        }
+        let now = ["start", "reversed", "value"].map(|name| dom.get_attr(id, name));
+        if self.attributes.get(&id) != Some(&now) {
+            self.attributes.insert(id, now);
+            self.dirty = true;
+        }
     }
 
     /// Forgets the boxes of nodes that are gone.
@@ -42,6 +97,8 @@ impl Boxes {
             Arc::make_mut(&mut self.boxes).retain(|(id, _), _| !gone.contains(id));
         }
         self.counted.retain(|(id, _), _| !gone.contains(id));
+        self.attributes.retain(|id, _| !gone.contains(id));
+        self.dirty |= !ids.is_empty();
     }
 
     /// The nodes whose boxes changed since this was last asked, for the drawer to be told they
@@ -52,13 +109,23 @@ impl Boxes {
 
     /// Notes what the rules written for `part` of `id` come to, `style`: the box it makes, if
     /// it makes one. A generated box only exists with a `content` that draws something.
-    pub(super) fn set(&mut self, dom: &Dom, id: NodeId, part: PseudoElement, style: Option<Style>) {
+    pub(super) fn set(
+        &mut self,
+        dom: &Dom,
+        id: NodeId,
+        part: PseudoElement,
+        style: Option<Arc<Style>>,
+    ) {
         let key = (id, part);
         let made = style.and_then(|style| {
             let generated = matches!(part, PseudoElement::Before | PseudoElement::After);
-            let pieces = style
-                .get("content")
-                .map_or_else(Vec::new, |content| content_pieces(content));
+            let pieces = if part == PseudoElement::Marker {
+                marker_pieces(&style)
+            } else {
+                style
+                    .get("content")
+                    .map_or_else(Vec::new, |content| content_pieces(content))
+            };
             (!generated || !pieces.is_empty()).then_some((style, pieces))
         });
         let Some((style, pieces)) = made else {
@@ -66,40 +133,60 @@ impl Boxes {
             if self.boxes.contains_key(&key) {
                 Arc::make_mut(&mut self.boxes).remove(&key);
                 self.changed.push(id);
+                self.dirty = true;
             }
             return;
         };
-        let content = items(dom, id, &pieces, None);
-        if pieces
+        let counting = pieces
             .iter()
-            .any(|piece| matches!(piece, Piece::Counter { .. }))
+            .any(|piece| matches!(piece, Piece::Counter { .. }));
+        // A box that only reads counters, worked out from the same pieces, shows what it showed
+        // until the walk that counts them again says otherwise: an item restyled has no new
+        // number to show, only its style, which a drawer hears of if it is not the same.
+        if counting
+            && pieces.iter().all(|piece| !matches!(piece, Piece::Attr(_)))
+            && self.counted.get(&key) == Some(&pieces)
+            && let Some((same, content)) = self
+                .boxes
+                .get(&key)
+                .map(|found| (found.style == style, found.content.clone()))
         {
+            if !same {
+                self.put(key, PseudoBox { style, content });
+            }
+            return;
+        }
+        let content = items(dom, id, &pieces, None);
+        if counting {
             self.counted.insert(key, pieces);
+            // Its numbers are not known until the counters are counted.
+            self.dirty = true;
         } else {
             self.counted.remove(&key);
         }
-        self.put(
-            key,
-            PseudoBox {
-                style: Arc::new(style),
-                content,
-            },
-        );
+        self.put(key, PseudoBox { style, content });
     }
 
     /// Reads the counters again into every box that reads one. The counters stand where the
     /// walk of the document stands, so this is a walk of the whole document.
     pub(super) fn count(&mut self, dom: &Dom, styles: &HashMap<NodeId, Arc<Style>>) {
-        if self.counted.is_empty() {
+        if self.counted.is_empty() || !self.dirty {
+            self.dirty = false;
             return;
         }
-        let mut counted = Vec::new();
+        // A box the walk does not reach (its element is inside one that is not rendered) has no
+        // counters to read, which is what it shows when it is made.
+        let mut counted: HashMap<Key, Vec<ContentItem>> = self
+            .counted
+            .iter()
+            .map(|(key, pieces)| (*key, items(dom, key.0, pieces, None)))
+            .collect();
         walk(dom, styles, |id, part, level, counters| {
             let key = (id, part);
             if let Some(found) = self.boxes.get(&key) {
                 counters.apply(&found.style, level);
                 if let Some(pieces) = self.counted.get(&key) {
-                    counted.push((key, items(dom, id, pieces, Some(&*counters))));
+                    counted.insert(key, items(dom, id, pieces, Some(&*counters)));
                 }
             }
         });
@@ -111,10 +198,15 @@ impl Boxes {
                 self.put(key, PseudoBox { style, content });
             }
         }
+        self.dirty = false;
     }
 
     fn put(&mut self, key: Key, made: PseudoBox) {
-        if self.boxes.get(&key) != Some(&made) {
+        let old = self.boxes.get(&key);
+        if old != Some(&made) {
+            if old.is_none_or(|old| counts_differently(&old.style, &made.style)) {
+                self.dirty = true;
+            }
             Arc::make_mut(&mut self.boxes).insert(key, made);
             self.changed.push(key.0);
         }

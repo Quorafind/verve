@@ -23,6 +23,7 @@ mod impact;
 mod incremental;
 mod inline;
 mod layout;
+mod marker;
 mod measure;
 mod paint;
 mod paint_style;
@@ -58,6 +59,7 @@ pub use inline::{
     DecorationStyle, Fragment, InlineLayout, LineBox, SpanBox, SpanPaint, Stop, TextDecoration,
     TextFragment, TextPaint, TextShadow,
 };
+pub use marker::{Bullet, Symbol};
 pub use measure::{FontKey, FontMetrics, HeadlessMeasurer, PlacedGlyph, ShapedRun, TextMeasurer};
 pub use smooth::{Glides, Smooth};
 pub use svg::rasterize as rasterize_svg;

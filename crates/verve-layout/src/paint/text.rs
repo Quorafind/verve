@@ -86,7 +86,7 @@ impl Painter<'_> {
 
     /// What the content of box `index` is painted inside: what the box itself is, and its own
     /// clip and scroll frame when it has them.
-    fn content_around(&self, index: usize) -> Vec<Around> {
+    pub(super) fn content_around(&self, index: usize) -> Vec<Around> {
         let tree = self.tree;
         let node = &tree.boxes[index];
         let mut around = crate::place::around(tree, self.laid, self.placed, index);
@@ -137,6 +137,17 @@ impl Painter<'_> {
 
     /// One piece of text: its shadow, its glyphs, then the lines drawn through it.
     fn glyphs(&mut self, text: &TextFragment, origin: [f32; 2]) {
+        if let Some(bullet) = text.bullet {
+            // The bullet of an `inside` list marker is a dot, not glyphs.
+            let x = bullet.inside_at(origin[0] + text.x, text.width);
+            self.items.extend(bullet.items(
+                text.node,
+                text.paint.color,
+                x,
+                origin[1] + text.baseline,
+            ));
+            return;
+        }
         if text.run.glyphs.is_empty() {
             return;
         }

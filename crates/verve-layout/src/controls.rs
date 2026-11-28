@@ -617,14 +617,15 @@ pub(crate) fn empty_glyphs(
     } else {
         line_height(snapshot, node, size)
     };
-    let leading = line - (metrics.ascent + metrics.descent);
+    // Half of it above the text is rounded down, as the inline layout does (`vertical::extents`).
+    let half_leading = ((line - (metrics.ascent + metrics.descent)) / 2. + 1e-3).floor();
     let color = snapshot
         .style(node, "color")
         .and_then(|text| color_with(text, [0., 0., 0., 1.]))
         .unwrap_or([0., 0., 0., 1.]);
     Some(crate::display_list::PaintItem::Glyphs {
         node,
-        origin: [origin[0], origin[1] + leading / 2. + metrics.ascent],
+        origin: [origin[0], origin[1] + half_leading + metrics.ascent],
         font,
         size,
         color,

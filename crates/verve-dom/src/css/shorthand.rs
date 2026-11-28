@@ -27,6 +27,7 @@ pub(super) fn expansion(key: &str) -> Option<Expand> {
         "flex-flow" => flex_flow,
         "overflow" => overflow,
         "place-items" | "place-content" | "place-self" => place,
+        "list-style" => list_style,
         "transition" => transition,
         "animation" => animation,
         _ => return None,
@@ -282,6 +283,69 @@ fn place(style: &mut Style, key: &str, value: &str) {
     let justify = parts.next().map_or_else(|| align.clone(), str::to_owned);
     style.insert(format!("align-{part}"), align);
     style.insert(format!("justify-{part}"), justify);
+    style.insert(key.to_owned(), value.to_owned());
+}
+
+/// `list-style: square inside url(a.png)` as its three longhands: a word that is `inside` or
+/// `outside` is the position, a `url()` or gradient the image, and the rest (a keyword or a string)
+/// the type. A `none` stands for whichever of the type and the image is not given.
+fn list_style(style: &mut Style, key: &str, value: &str) {
+    const LONGHANDS: [(&str, &str); 3] = [
+        ("list-style-type", "disc"),
+        ("list-style-position", "outside"),
+        ("list-style-image", "none"),
+    ];
+    // A `var()` cannot be split before it is read (`--x: square inside`): the longhands hold
+    // their initial values, marked as a guess, until the cascade reads it and opens the
+    // shorthand again.
+    let varied = value.contains("var(");
+    for (longhand, initial) in LONGHANDS {
+        if varied {
+            style.insert(pending(longhand), String::new());
+            style.insert(longhand.into(), initial.into());
+        } else {
+            style.remove(&pending(longhand));
+        }
+    }
+    if varied {
+        style.insert(key.to_owned(), value.to_owned());
+        return;
+    }
+    let mut position = "outside".to_owned();
+    let mut image = None;
+    let mut kind = None;
+    let mut nones = 0;
+    for word in split_outside(value, ' ') {
+        let word = word.trim();
+        let lower = word.to_ascii_lowercase();
+        if word.is_empty() {
+            continue;
+        } else if matches!(lower.as_str(), "inside" | "outside") {
+            position = lower;
+        } else if lower == "none" {
+            nones += 1;
+        } else if lower.starts_with("url(")
+            || lower.contains("gradient(")
+            || lower.starts_with("image-set(")
+        {
+            image = Some(word.to_owned());
+        } else {
+            kind = Some(word.to_owned());
+        }
+    }
+    // The type is `disc` when nothing says otherwise; the first `none` is the type's unless it is
+    // given, the second (or the first, with a type) the image's.
+    let kind = match kind {
+        Some(kind) => kind,
+        None if nones > 0 => "none".to_owned(),
+        None => "disc".to_owned(),
+    };
+    style.insert("list-style-type".into(), kind);
+    style.insert("list-style-position".into(), position);
+    style.insert(
+        "list-style-image".into(),
+        image.unwrap_or_else(|| "none".to_owned()),
+    );
     style.insert(key.to_owned(), value.to_owned());
 }
 
