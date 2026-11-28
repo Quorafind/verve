@@ -1,0 +1,239 @@
+//! `VERVE_TRACE_STARTUP`: when each stage of starting an app was reached, in microseconds since the
+//! process was created, for `docs/electron/perf.md` and `scripts/electron-bench`.
+//!
+//! The variable is `1` to write to standard error, or the path of a file to append to. Every
+//! thread marks the stage it reaches with [`mark`]; the first mark of a stage is the one kept, so
+//! the figures are those of the app's first window. A mark that is off costs one relaxed atomic
+//! read and a branch: no allocation, no formatting, no lock. What is on is kept in atomics and
+//! written once, by [`report`], at exit; [`code_cache`] adds a line per isolate as it ends.
+//!
+//! "Since the process was created" is the operating system's own creation time on Windows. Where
+//! this crate cannot read that, it is since [`init`], which is the first thing `main` does.
+
+use std::fmt;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
+
+use verve::CodeCacheStats;
+
+/// A stage of starting an app, in the order the first window goes through them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Point {
+    /// The main process is about to run the app's entry script.
+    MainScriptStart,
+    /// The shell is up and `app` says `ready`.
+    AppReady,
+    /// `new BrowserWindow` has begun making the window and its page.
+    CreateWindow,
+    /// The page's realm has its document, `electron` module and preload set up.
+    RendererRealm,
+    /// The page's document has arrived and is committed.
+    DocumentFetched,
+    /// The preload script has run.
+    PreloadDone,
+    /// The page's `DOMContentLoaded` has fired.
+    DomContentLoaded,
+    /// The window's `webContents` says `did-finish-load`.
+    DidFinishLoad,
+    /// The window says `ready-to-show`.
+    ReadyToShow,
+    /// The shell drew the first frame of the window while it was shown.
+    FirstPresent,
+}
+
+impl Point {
+    const ALL: [Point; 10] = [
+        Point::MainScriptStart,
+        Point::AppReady,
+        Point::CreateWindow,
+        Point::RendererRealm,
+        Point::DocumentFetched,
+        Point::PreloadDone,
+        Point::DomContentLoaded,
+        Point::DidFinishLoad,
+        Point::ReadyToShow,
+        Point::FirstPresent,
+    ];
+
+    /// The name the report gives the stage.
+    fn name(self) -> &'static str {
+        match self {
+            Point::MainScriptStart => "main_script_start",
+            Point::AppReady => "app_ready",
+            Point::CreateWindow => "create_window",
+            Point::RendererRealm => "renderer_realm",
+            Point::DocumentFetched => "document_fetched",
+            Point::PreloadDone => "preload_done",
+            Point::DomContentLoaded => "dom_content_loaded",
+            Point::DidFinishLoad => "did_finish_load",
+            Point::ReadyToShow => "ready_to_show",
+            Point::FirstPresent => "first_present",
+        }
+    }
+}
+
+/// Where the report goes.
+enum Sink {
+    Stderr,
+    File(PathBuf),
+}
+
+/// When the trace began, and how long the process had been alive by then.
+struct Epoch {
+    began: Instant,
+    already: u64,
+}
+
+static ON: AtomicBool = AtomicBool::new(false);
+static EPOCH: OnceLock<Epoch> = OnceLock::new();
+static SINK: OnceLock<Sink> = OnceLock::new();
+/// Microseconds since the process was created, plus one, of each [`Point`]'s first mark; `0`
+/// for one not reached.
+static AT: [AtomicU64; Point::ALL.len()] = [const { AtomicU64::new(0) }; Point::ALL.len()];
+
+/// Starts tracing if `VERVE_TRACE_STARTUP` asks for it: `1` for standard error, anything else
+/// that is not empty or `0` is the file to append to. Call it first in `main`.
+pub fn init() {
+    let Some(value) = std::env::var_os("VERVE_TRACE_STARTUP").filter(|v| !v.is_empty() && v != "0")
+    else {
+        return;
+    };
+    let sink = if value == "1" {
+        Sink::Stderr
+    } else {
+        Sink::File(value.into())
+    };
+    if SINK.set(sink).is_ok() {
+        let already = process_age_us();
+        let _ = EPOCH.set(Epoch {
+            began: Instant::now(),
+            already,
+        });
+        ON.store(true, Ordering::Release);
+    }
+}
+
+/// Whether the trace is on.
+pub fn enabled() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// Notes that `point` was reached, unless it was before.
+#[inline]
+pub fn mark(point: Point) {
+    if ON.load(Ordering::Relaxed) {
+        record(point);
+    }
+}
+
+#[cold]
+fn record(point: Point) {
+    let Some(epoch) = EPOCH.get() else {
+        return;
+    };
+    let us = epoch.already + epoch.began.elapsed().as_micros() as u64;
+    // A stage already marked keeps its first time; the failure is the answer.
+    let _ = AT[point as usize].compare_exchange(0, us + 1, Ordering::AcqRel, Ordering::Relaxed);
+}
+
+/// Writes the stages reached, as one line of `name=microseconds` pairs after `init=` (how old
+/// the process was when the trace began).
+pub fn report() {
+    if !enabled() {
+        return;
+    }
+    let mut line = String::from("verve-trace points");
+    if let Some(epoch) = EPOCH.get() {
+        line.push_str(&format!(" init={}", epoch.already));
+    }
+    for point in Point::ALL {
+        match AT[point as usize].load(Ordering::Acquire) {
+            0 => {}
+            at => line.push_str(&format!(" {}={}", point.name(), at - 1)),
+        }
+    }
+    write_line(format_args!("{line}"));
+}
+
+/// Writes what the code cache of the isolate `role` ("main", "renderer 3") did, as the isolate
+/// ends. `None` is an isolate with no cache set.
+pub fn code_cache(role: fmt::Arguments, stats: Option<CodeCacheStats>) {
+    if !enabled() {
+        return;
+    }
+    let Some(s) = stats else {
+        return write_line(format_args!("verve-trace code-cache {role} off"));
+    };
+    write_line(format_args!(
+        "verve-trace code-cache {role} hits={} misses={} refused={} stored={} cjs_hits={} \
+         cjs_misses={} cjs_refused={} cjs_stored={} cjs_skipped={}",
+        s.hits,
+        s.misses,
+        s.refused,
+        s.stored,
+        s.cjs_hits,
+        s.cjs_misses,
+        s.cjs_refused,
+        s.cjs_stored,
+        s.cjs_skipped,
+    ));
+}
+
+/// One line to the sink. A write that fails has nowhere left to say so.
+fn write_line(line: fmt::Arguments) {
+    // One write of the whole line: isolates end at the same time, and a line written piece by
+    // piece (as `writeln!` on an unbuffered file does) comes out interleaved with another's.
+    let line = format!("{line}\n");
+    match SINK.get() {
+        Some(Sink::Stderr) => {
+            let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        }
+        Some(Sink::File(path)) => {
+            let opened = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path);
+            if let Ok(mut file) = opened {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+        None => {}
+    }
+}
+
+/// Microseconds since the operating system created this process.
+#[cfg(windows)]
+fn process_age_us() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user, mut now) = (zero, zero, zero, zero, zero);
+    // SAFETY: five out-pointers to FILETIMEs, which the calls fill.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        );
+        GetSystemTimePreciseAsFileTime(&mut now);
+    }
+    let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    // FILETIME counts 100 ns.
+    ticks(now).saturating_sub(ticks(created)) / 10
+}
+
+/// Without the operating system's creation time, the trace begins at `init`.
+#[cfg(not(windows))]
+fn process_age_us() -> u64 {
+    0
+}

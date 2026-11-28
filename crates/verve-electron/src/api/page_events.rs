@@ -159,6 +159,7 @@ impl Page<'_> {
             self.say(context, "dom-ready", &[]);
         }
         self.say(context, "did-frame-finish-load", &[main, process, routing]);
+        crate::trace::mark(crate::trace::Point::DidFinishLoad);
         self.say(context, "did-finish-load", &[]);
         self.record.page_state.loading.set(false);
         self.say(context, "did-stop-loading", &[]);
