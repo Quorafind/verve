@@ -23,6 +23,7 @@ use verve_dom::{NodeId, Snapshot};
 use crate::fonts::FontRegistry;
 use crate::grid::Areas;
 use crate::inline::{Ifc, InlineLayout, Parts};
+use crate::marker::Marker;
 use crate::measure::TextMeasurer;
 use crate::props::{BoxProps, Display, Follow, Position, ReadContext, read};
 use crate::value::{Units, pixels, words};
@@ -123,6 +124,8 @@ pub(crate) struct BoxTree {
     /// For each atomic inline, the room (`avail`) it was last sized for, once it was: an atom
     /// whose taffy root has not been made dirty since, offered the same room, is as it was.
     pub atom_sized: Vec<Option<Option<f32>>>,
+    /// The `outside` list markers, by the box of their item: painted by it, in no line.
+    pub markers: HashMap<usize, Marker>,
 }
 
 /// Where a table cell goes in the grid a table becomes.
@@ -149,6 +152,8 @@ pub(crate) struct Builder<'a> {
     pub fonts: &'a FontRegistry,
     /// The inline content of the boxes that hold it, by box.
     pub ifcs: Vec<(usize, Parts)>,
+    /// The `outside` list markers, by box.
+    pub markers: Vec<(usize, Marker)>,
 }
 
 /// The boxes of the document and a taffy tree holding their styles, ready to be laid out. Text is
@@ -169,6 +174,7 @@ pub(crate) fn build(
         measurer: measurer.clone(),
         fonts,
         ifcs: Vec::new(),
+        markers: Vec::new(),
     };
     let mut top = Vec::new();
     builder.visit(snapshot.dom.html, None, None, &mut top);
@@ -193,6 +199,7 @@ impl<'a> Builder<'a> {
             measurer: measurer.clone(),
             fonts,
             ifcs: Vec::new(),
+            markers: Vec::new(),
         }
     }
 }
@@ -319,6 +326,11 @@ impl Builder<'_> {
             children.sort_by_key(|child| boxes[*child].props.order);
         }
         self.boxes[index].children = children;
+        if display == Display::ListItem
+            && let Some(marker) = self.outside_marker(node)
+        {
+            self.markers.push((index, marker));
+        }
         out.push(index);
     }
 
@@ -569,6 +581,7 @@ impl Builder<'_> {
             floats,
             laid_once: false,
             atom_sized: vec![None; atoms_count],
+            markers: self.markers.into_iter().collect(),
         }
     }
 

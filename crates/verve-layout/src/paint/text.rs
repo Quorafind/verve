@@ -137,6 +137,13 @@ impl Painter<'_> {
 
     /// One piece of text: its shadow, its glyphs, then the lines drawn through it.
     fn glyphs(&mut self, text: &TextFragment, origin: [f32; 2]) {
+        if let Some(bullet) = text.bullet {
+            // The bullet of an `inside` list marker is a dot, not glyphs.
+            let x = bullet.inside_at(origin[0] + text.x, text.width);
+            self.items
+                .push(bullet.item(text.node, x, origin[1] + text.baseline));
+            return;
+        }
         if text.run.glyphs.is_empty() {
             return;
         }

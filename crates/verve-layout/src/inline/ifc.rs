@@ -11,6 +11,7 @@ use super::InlineLayout;
 use super::chunks::{self, Chunk};
 use super::space::{CharMap, Processed};
 use super::style::{Edges, SpanPaint, TextPaint, TextStyle};
+use crate::marker::Bullet;
 use crate::measure::{PlacedGlyph, ShapedRun, TextMeasurer};
 use crate::value::Dim;
 
@@ -35,6 +36,8 @@ pub(crate) struct TextItem {
     /// The text node; for generated text, the element it belongs to.
     pub node: NodeId,
     pub generated: bool,
+    /// The text is the bullet of an `inside` list marker, which is no glyphs: the painter draws it.
+    pub bullet: Option<Bullet>,
     /// The innermost inline element the text is in.
     pub span: Option<usize>,
     pub style: Arc<TextStyle>,

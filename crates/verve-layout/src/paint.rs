@@ -393,6 +393,7 @@ impl Painter<'_> {
         }
         self.picture(index, rect);
         self.control(index, rect);
+        self.marker(index, rect);
         if paint.outline.is_some() {
             self.outlines.push(index);
         }
@@ -404,6 +405,65 @@ impl Painter<'_> {
                 app_region: node.props.input.app_region,
             });
         }
+    }
+
+    /// The `outside` marker of a list item: at the start edge of its content, on the baseline of
+    /// the first line there is in it. It is no part of the layout, so no box moves for it, and a
+    /// box that changes its looks paints it again with the rest.
+    fn marker(&mut self, index: usize, rect: Rect) {
+        let Some(marker) = self.tree.markers.get(&index) else {
+            return;
+        };
+        let [top, right, _, left] = self.laid.border[index];
+        let [pad_top, pad_right, _, pad_left] = self.laid.padding[index];
+        let from = rect.x + left + pad_left;
+        let to = rect.x + rect.width - right - pad_right;
+        let baseline = self
+            .first_baseline(index)
+            .unwrap_or(rect.y + top + pad_top + marker.baseline);
+        if let Some(bullet) = marker.bullet {
+            let x = bullet.outside_at(from, to);
+            self.items.push(bullet.item(marker.node, x, baseline));
+        } else if !marker.run.glyphs.is_empty() {
+            let x = if marker.rtl {
+                to
+            } else {
+                from - marker.run.width
+            };
+            self.items.push(PaintItem::Glyphs {
+                node: marker.node,
+                origin: [x, baseline],
+                font: marker.run.font,
+                size: marker.run.size,
+                color: marker.color,
+                glyphs: Arc::clone(&marker.run.glyphs),
+            });
+        }
+    }
+
+    /// Where the baseline of the first line in box `index` is, in the space of the page: its own
+    /// first line, or the first one in a box inside it that is in the flow.
+    fn first_baseline(&self, index: usize) -> Option<f32> {
+        let tree = self.tree;
+        if let Some(line) = tree.inline[index]
+            .as_ref()
+            .and_then(|layout| layout.lines.first())
+        {
+            let paint = self.placed.paint_rect[index];
+            let [top, ..] = self.laid.border[index];
+            let [pad_top, ..] = self.laid.padding[index];
+            return Some(paint.y + top + pad_top + line.baseline);
+        }
+        tree.boxes[index].children.iter().find_map(|&child| {
+            let props = &tree.boxes[child].props;
+            let in_flow =
+                !props.float && !props.position.is_out_of_flow() && !tree.boxes[child].atomic;
+            if in_flow {
+                self.first_baseline(child)
+            } else {
+                None
+            }
+        })
     }
 
     /// The picture of a replaced element, fitted into its content box.
