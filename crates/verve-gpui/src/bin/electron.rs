@@ -19,6 +19,7 @@ use verve_electron::launcher::{self, Env, Launch, USAGE};
 use verve_electron::log::{attach_parent_console, redirect_stderr};
 
 fn main() -> ExitCode {
+    verve_electron::trace::init();
     let fuses = Fuses::embedded();
     // SAFETY: `main` has only just begun, so no other thread exists to use the environment.
     let stderr_file = unsafe {
@@ -126,6 +127,7 @@ fn fail(message: &str) -> ExitCode {
 /// Ends the process with the app's code, whole: Windows takes 32 bits, and GPUI's own quit would
 /// have ended a macOS process with 0.
 fn finish(code: i32) -> ! {
+    verve_electron::trace::report();
     verve_layout::trace::finish();
     // A flush that fails has nowhere left to say so.
     let _ = (std::io::stdout().flush(), std::io::stderr().flush());

@@ -241,6 +241,7 @@ pub(crate) fn ready(context: &mut Context) {
             platform::make_dir(&dir);
         }
     }
+    crate::trace::mark(crate::trace::Point::AppReady);
     // Electron gives `launchInfo` on macOS only; elsewhere the listener gets an empty object.
     let launch_info = native::object(context);
     emit_quietly(context, "ready", &[launch_info.into()]);
