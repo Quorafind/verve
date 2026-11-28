@@ -282,7 +282,7 @@ impl Document {
         if committed && field {
             // The commit is one step of the field's history, as typing is.
             let before = finished.and_then(|c| c.field_before);
-            self.edited(target, before, crate::field_undo::Edit::Commit);
+            self.edited(target, before, crate::controls::field_undo::Edit::Commit);
         } else if let Some(c) = finished.filter(|_| committed && !field) {
             remember(cx, c);
         }

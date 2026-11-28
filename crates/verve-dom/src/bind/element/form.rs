@@ -52,11 +52,11 @@ fn set_selection(context: &mut Context, id: NodeId, start: Option<f64>, end: Opt
 pub(super) const FIELD_ACCESSORS: &[Accessor] = &[
     (
         "value",
-        Some(|this, _, cx| crate::file_input::field_value(this, cx)),
+        Some(|this, _, cx| crate::controls::file_input::field_value(this, cx)),
         Some(|this, args, cx| {
             let id = node_of(this)?;
             let value = opt_string(args, 0, cx)?.unwrap_or_default();
-            crate::file_input::set_value(cx, id, &value)?;
+            crate::controls::file_input::set_value(cx, id, &value)?;
             // A field's text never holds a line break unless it is a textarea's.
             let value = if tag_of(cx, id).as_deref() == Some("input") {
                 value.replace(['\r', '\n'], "")
@@ -349,8 +349,10 @@ pub(super) const INPUT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "files",
-        Some(|this, _, cx| Ok(crate::file_input::files_of(cx, node_of(this)?))),
-        Some(|this, args, cx| crate::file_input::set_files(cx, node_of(this)?, &arg(args, 0))),
+        Some(|this, _, cx| Ok(crate::controls::file_input::files_of(cx, node_of(this)?))),
+        Some(|this, args, cx| {
+            crate::controls::file_input::set_files(cx, node_of(this)?, &arg(args, 0))
+        }),
     ),
     (
         "list",
@@ -834,7 +836,7 @@ pub(super) const FORM_METHODS: &[Method] = &[
                     }
                 }
             });
-            crate::file_input::reset(cx, id);
+            crate::controls::file_input::reset(cx, id);
         }
         Ok(JsValue::undefined())
     }),

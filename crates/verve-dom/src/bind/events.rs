@@ -992,13 +992,13 @@ pub fn click(
         // The chooser opens for a person's click and for a script's inside a person's activation,
         // not for one from a timer without it (Electron 39.8.10, `p32f/act`).
         Activation::File if trusted || crate::state::shared(context).borrow().has_activation() => {
-            crate::file_input::ask(context, activator);
+            crate::controls::file_input::ask(context, activator);
         }
         // Opens for the same clicks as the file chooser: a person's, or a script's in an activation.
         Activation::Picker
             if trusted || crate::state::shared(context).borrow().has_activation() =>
         {
-            crate::picker::ask(context, activator);
+            crate::controls::picker::ask(context, activator);
         }
         Activation::Reset => {
             if let Some(form) = form_of(context, activator) {
