@@ -265,7 +265,23 @@ fn next_var(value: &str, from: usize) -> Option<usize> {
 }
 
 pub(super) fn resolve_custom(custom: &HashMap<String, String>) -> HashMap<String, String> {
-    let dependencies: HashMap<String, Vec<String>> = custom
+    let dependencies = var_dependencies(custom);
+    let order = finishing_order(custom, &dependencies);
+    let invalid = cyclic_names(&order, &dependencies);
+    let mut resolved = HashMap::new();
+    for name in order {
+        if !invalid.contains(&name)
+            && let Some(value) = substitute(&custom[&name], &resolved, 0)
+        {
+            resolved.insert(name, value);
+        }
+    }
+    resolved
+}
+
+/// For each custom property, the custom properties its value reads through `var()`.
+fn var_dependencies(custom: &HashMap<String, String>) -> HashMap<String, Vec<String>> {
+    custom
         .iter()
         .map(|(name, value)| {
             let mut dependencies = Vec::new();
@@ -279,7 +295,15 @@ pub(super) fn resolve_custom(custom: &HashMap<String, String>) -> HashMap<String
             }
             (name.clone(), dependencies)
         })
-        .collect();
+        .collect()
+}
+
+/// The names in the order a depth-first walk over `dependencies` finishes them: what a name
+/// reads before it, unless they read each other.
+fn finishing_order(
+    custom: &HashMap<String, String>,
+    dependencies: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
     let mut visited = HashSet::new();
     let mut order = Vec::new();
     for name in custom.keys() {
@@ -299,10 +323,15 @@ pub(super) fn resolve_custom(custom: &HashMap<String, String>) -> HashMap<String
             }
         }
     }
-    // Walk back over the whole strongly connected component, not only the path one back edge
-    // came along.
+    order
+}
+
+/// The names that read themselves, directly or through others: each strongly connected component
+/// of more than one name, or of one that reads itself. Walks back over the whole component, not
+/// only the path one back edge came along.
+fn cyclic_names(order: &[String], dependencies: &HashMap<String, Vec<String>>) -> HashSet<String> {
     let mut reversed = HashMap::<String, Vec<String>>::new();
-    for (name, dependencies) in &dependencies {
+    for (name, dependencies) in dependencies {
         for dependency in dependencies {
             reversed
                 .entry(dependency.clone())
@@ -310,7 +339,7 @@ pub(super) fn resolve_custom(custom: &HashMap<String, String>) -> HashMap<String
                 .push(name.clone());
         }
     }
-    visited.clear();
+    let mut visited = HashSet::new();
     let mut invalid = HashSet::new();
     for name in order.iter().rev() {
         if !visited.insert(name.clone()) {
@@ -332,15 +361,7 @@ pub(super) fn resolve_custom(custom: &HashMap<String, String>) -> HashMap<String
             invalid.extend(component);
         }
     }
-    let mut resolved = HashMap::new();
-    for name in order {
-        if !invalid.contains(&name)
-            && let Some(value) = substitute(&custom[&name], &resolved, 0)
-        {
-            resolved.insert(name, value);
-        }
-    }
-    resolved
+    invalid
 }
 
 pub(super) fn substitute(
