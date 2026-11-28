@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The tags, by number: what the allocator's report calls each.
-pub const NAMES: [&str; 8] = [
+pub const NAMES: [&str; 11] = [
     "script",
     "cascade",
     "tree",
@@ -15,6 +15,9 @@ pub const NAMES: [&str; 8] = [
     "images",
     "shape",
     "parse",
+    "props",
+    "taffy",
+    "ifc",
 ];
 
 /// Scripts, the DOM they build, and everything not under another tag.
@@ -29,6 +32,12 @@ pub const SETTLE: u8 = 3;
 pub const PLACE_LIST: u8 = 4;
 /// The HTML parser building nodes (`innerHTML`, a document).
 pub const PARSE: u8 = 7;
+/// Layout reading a box's properties (the box's own style, paint and taffy style).
+pub const PROPS: u8 = 8;
+/// Layout making the taffy nodes.
+pub const TAFFY: u8 = 9;
+/// Layout reading a block's inline content and shaping it (`Ifc`).
+pub const IFC: u8 = 10;
 /// Pictures.
 pub const IMAGES: u8 = 5;
 /// Shaping text.
