@@ -649,3 +649,9 @@ only. No new crate. The cap (41,943,040) leaves 3,113,984 bytes.
 24308f427 (38,823,936 bytes) and its tested tip 38,842,880 bytes, +18,944 bytes for the per-world module rules and maps, the import base,
 the main world's import map and the document's own handler scripts. No new crate. The merged tree is measured by the plan check after
 P42's second phase merges.
+
+## P42: performance and startup (phase 2a)
+
+`electron/p42-phase2a` merged on `docs/electron-plan` (after P27) as the merge above this note; its base was 78436b76d (38,829,056 bytes)
+and its tested tip 38,841,856 bytes, +12,800 bytes for the finer startup trace, the GPU warm-up thread, the held main script and the code
+cache's wiring (`hub/code_cache.rs`). No new crate. The merged tree (P27 and this) is measured by the plan check that follows.
