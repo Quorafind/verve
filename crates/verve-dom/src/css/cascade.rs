@@ -433,28 +433,38 @@ impl Reached {
         }
     }
 
-    /// The elements `id` is among, worked out with everything below.
-    ///
-    /// Those after `id` only, unless a selector reads what comes after its subject
-    /// (`features.sibling_back`): what `+`, `~`, `:first-child` and `:nth-child` read is before.
+    /// The elements `id` is among, worked out with everything below: those after it, and those
+    /// before it that a selector counting from the end could be about.
     fn siblings(&mut self, dom: &Dom, features: &Features, id: NodeId) {
-        if features.sibling_back {
-            if let Some(parent) = dom.parent(id)
-                && self.expanded.insert(parent)
-            {
-                siblings(dom, id).for_each(|sibling| self.whole(sibling));
+        let all: Vec<NodeId> = siblings(dom, id).collect();
+        if let Some(at) = all.iter().position(|sibling| *sibling == id) {
+            all[at..].iter().for_each(|sibling| self.whole(*sibling));
+            self.earlier(dom, features, &all[..at]);
+        }
+    }
+
+    /// Of the elements `before` (the siblings in front of a change, in order), those that a
+    /// selector reading what comes after its subject could be about: any it counts from the end
+    /// for, and the last one for `:last-child` and `:only-child`.
+    fn earlier(&mut self, dom: &Dom, features: &Features, before: &[NodeId]) {
+        if !features.sibling_back.is_empty() {
+            for sibling in before {
+                if features
+                    .sibling_back
+                    .iter()
+                    .any(|shape| shape.is_on(dom, *sibling))
+                {
+                    self.whole(*sibling);
+                }
             }
-        } else {
-            if features.sibling_edge
-                && let Some(before) = siblings(dom, id)
-                    .take_while(|sibling| *sibling != id)
-                    .last()
-            {
-                self.whole(before);
-            }
-            siblings(dom, id)
-                .skip_while(|sibling| *sibling != id)
-                .for_each(|sibling| self.whole(sibling));
+        }
+        if let Some(last) = before.last()
+            && features
+                .sibling_edge
+                .iter()
+                .any(|shape| shape.is_on(dom, *last))
+        {
+            self.whole(*last);
         }
     }
 
@@ -557,26 +567,21 @@ fn reached(
                 // The new child, if there is one, is a changed node of its own; the ones that
                 // were there are counted differently, and the element may be empty or not.
                 if features.sibling && out.expanded.insert(id) {
-                    // Nothing before the lowest place that changed moved, and so only a selector
-                    // that reads what comes after its subject reaches those.
-                    let from = if features.sibling_back {
-                        0
-                    } else {
-                        child_from.get(&id).copied().unwrap_or(0)
-                    };
-                    if features.sibling_edge
-                        && let Some(before) = dom.children(id)[..from.min(dom.children(id).len())]
-                            .iter()
-                            .rev()
-                            .find(|child| dom.get(**child).is_some_and(|node| node.is_element()))
-                    {
-                        out.whole(*before);
-                    }
-                    dom.children(id)
+                    // Nothing before the lowest place that changed moved: of those, only what a
+                    // selector that reads what comes after its subject could be about is reached.
+                    let from = child_from.get(&id).copied().unwrap_or(0);
+                    let elements: Vec<NodeId> = dom
+                        .children(id)
                         .iter()
-                        .skip(from)
+                        .copied()
+                        .filter(|child| dom.get(*child).is_some_and(|node| node.is_element()))
+                        .collect();
+                    let split = dom.children(id)[..from.min(dom.children(id).len())]
+                        .iter()
                         .filter(|child| dom.get(**child).is_some_and(|node| node.is_element()))
-                        .for_each(|child| out.whole(*child));
+                        .count();
+                    out.earlier(dom, features, &elements[..split]);
+                    elements[split..].iter().for_each(|child| out.whole(*child));
                 }
                 if features.has || features.empty {
                     out.subject(dom, features, id);

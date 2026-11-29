@@ -286,9 +286,18 @@ pub(super) fn matched_rules<'a>(
     let mut matched = Matched::default();
     let matching = MatchContext::default();
     let tree = dom.root_of(id);
+    let mut above = None;
     for (index, k) in styler.candidates(dom, id, tree) {
         let entry = &styler.rules[index];
         let selector = &entry.rule.selectors.0[k];
+        // A rule that needs an ancestor the element has none of is turned down without looking.
+        let required = &entry.required[k];
+        if !required.is_empty() {
+            let bloom = *above.get_or_insert_with(|| cache.ancestors.of(dom, id));
+            if !required.iter().all(|token| bloom.may_have(*token)) {
+                continue;
+            }
+        }
         if selector.matches_cached(dom, id, &matching, cache) {
             profile::count(profile::Counter::Matched, 1);
             let specificity = selector.specificity();

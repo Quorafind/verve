@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use super::pseudo::PseudoElement;
 use super::scope::{Aside, Reach};
 use super::styler::RuleKey;
+
+mod reads;
 use crate::dom::{Dom, Namespace, Node, NodeId, NodeKind};
 
 /// A comma-separated list of selectors: what `querySelector` and a rule's prelude are.
@@ -128,6 +130,8 @@ pub(super) struct MatchCache {
     states: HashMap<(usize, NodeId, usize, u8), bool>,
     relative: HashMap<(usize, NodeId), bool>,
     nth: HashMap<(usize, NodeId, String), HashMap<NodeId, i32>>,
+    /// What the ancestors of the nodes of the pass have, for rules that need some ancestor.
+    pub(super) ancestors: super::bloom::Ancestors,
 }
 
 impl SelectorList {

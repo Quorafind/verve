@@ -50,6 +50,7 @@
 //! selector engine of its own.
 
 mod animate;
+mod bloom;
 mod boxes;
 mod calc;
 mod cascade;
