@@ -46,6 +46,8 @@ pub(super) struct RuleEntry {
     /// Whether a selector of the rule picks the node itself: only those are candidates by tree.
     own: bool,
     pub(super) rule: Rule,
+    /// For each selector of the rule, what the elements above its subject must have.
+    pub(super) required: Vec<Vec<u64>>,
 }
 
 /// The rules of every sheet, filed by what their subjects must be, so a node is matched only
@@ -87,10 +89,11 @@ pub struct Features {
     pub(super) sibling: bool,
     /// One of them counts what comes after the subject (`:nth-last-child(2n)`,
     /// `:last-of-type`): a change can reach any of the siblings before it, not only those after.
-    pub(super) sibling_back: bool,
+    pub(super) sibling_back: Vec<Compound>,
     /// One of them asks only whether anything comes after the subject (`:last-child`,
-    /// `:only-child`): a change can reach the sibling just before it, and those after.
-    pub(super) sibling_edge: bool,
+    /// `:only-child`): a change can reach the sibling just before it, and those after. What each
+    /// says of its element.
+    pub(super) sibling_edge: Vec<Compound>,
     /// A selector has `:has()`: a change can reach any ancestor, as the subject of the rule.
     pub(super) has: bool,
     /// A `:has()` starts with `+` or `~`: the subject can also be a sibling before the change,
@@ -116,22 +119,7 @@ impl Features {
             }
             Visit::Relative(Combinator::Next | Combinator::Subsequent) => self.has_before = true,
             Visit::Pseudo(Pseudo::Has(_)) => self.has = true,
-            Visit::Pseudo(Pseudo::Nth {
-                a,
-                b,
-                last,
-                of_type,
-                of,
-            }) if !in_has => {
-                self.sibling = true;
-                if *last {
-                    if *a == 0 && *b == 1 && !*of_type && of.is_none() {
-                        self.sibling_edge = true;
-                    } else {
-                        self.sibling_back = true;
-                    }
-                }
-            }
+            Visit::Pseudo(Pseudo::Nth { .. }) if !in_has => self.sibling = true,
             Visit::Pseudo(Pseudo::Empty) => self.empty = true,
             Visit::Pseudo(Pseudo::Active) => self.active = true,
             Visit::Anchor(compound) => self.anchors.push(compound.anchor()),
@@ -200,6 +188,13 @@ impl Styler {
             {
                 self.parts.push(part);
             }
+            for (shape, edge) in selector.after_readers() {
+                if edge {
+                    self.features.sibling_edge.push(shape);
+                } else {
+                    self.features.sibling_back.push(shape);
+                }
+            }
             let reach = selector.subject().reach;
             own |= reach == Reach::Own;
             self.scope.add(tree, (index, k), reach);
@@ -212,7 +207,50 @@ impl Styler {
             layer,
             own,
             rule: rule.clone(),
+            required: rule
+                .selectors
+                .0
+                .iter()
+                .map(|selector| selector.ancestor_tokens())
+                .collect(),
         });
+    }
+
+    /// How the rules are filed and what they read, as lines of text: for the benchmark.
+    #[doc(hidden)]
+    pub fn report(&self) -> String {
+        let count = |lists: &HashMap<String, Vec<(usize, usize)>>| {
+            lists.values().map(Vec::len).sum::<usize>()
+        };
+        let any = &self.buckets.any;
+        let selector = |(index, k): &(usize, usize)| &self.rules[*index].rule.selectors.0[*k];
+        let with_ancestors = any
+            .iter()
+            .filter(|at| !self.rules[at.0].required[at.1].is_empty())
+            .count();
+        let parts = any
+            .iter()
+            .filter(|at| selector(at).pseudo_element().is_some())
+            .count();
+        let single = any
+            .iter()
+            .filter(|at| selector(at).part_count() == 1)
+            .count();
+        format!(
+            "rules {}; buckets: any {} ({} need an ancestor, {} about a pseudo-element, {} one compound), id {}, class {}, tag {}
+  after-readers: count {:?}
+  edge {:?}",
+            self.rules.len(),
+            any.len(),
+            with_ancestors,
+            parts,
+            single,
+            count(&self.buckets.ids),
+            count(&self.buckets.classes),
+            count(&self.buckets.tags),
+            self.features.sibling_back,
+            self.features.sibling_edge,
+        )
     }
 
     /// What the selectors reach beside the element they are about.

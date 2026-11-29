@@ -134,6 +134,7 @@ fn run(css_text: &str) {
         "build the styler from the sheet",
         ms(started.elapsed())
     );
+    println!("{}", styler.report());
     for round in 1..=3 {
         timed(
             &format!("full cascade (Computed::cascade) #{round}"),
