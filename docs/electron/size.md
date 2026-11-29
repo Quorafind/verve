@@ -671,3 +671,10 @@ the merge above this note. Its tested tip makes the release `electron.exe` 38,99
 two trims (the Latin alphabets made by a generator, the list of known numbering types dropped). The 3,072 bytes over are the
 review's scope: the disclosure triangles, the `summary` rules, the closed `details`, counting gated on what it reads. No new crate.
 The cap (41,943,040) leaves 2,949,632 bytes.
+
+## P38: generated-content boxes
+
+`electron/p38-generated-boxes` merged on `docs/electron-plan` at its base 33942c7a2 (38,993,408 bytes) as the merge above this note:
+the release `electron.exe` of its tested tip is 39,008,256 bytes, +14,848 bytes (budget 40 KiB). Small for what it does, because a
+generated box goes through the element paths (style, boxes, paint, hit test) under an id of its own instead of new ones. No new
+crate. The cap (41,943,040) leaves 2,934,784 bytes.
