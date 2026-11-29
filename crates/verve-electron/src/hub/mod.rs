@@ -153,6 +153,9 @@ pub struct Hub {
     /// The last number given to a call of the inspector's REPL: never repeated for a page, so an
     /// answer that comes after its window is gone is not taken for the next window's.
     inspector_calls: AtomicU64,
+    /// Where the isolates made from now on write their JavaScript profiles: `VERVE_JS_PROFILE`'s,
+    /// unless a test set its own.
+    js_profile: Mutex<Option<verve::js_profile::Settings>>,
 }
 
 impl Hub {
@@ -192,7 +195,22 @@ impl Hub {
             devtools_focused: Mutex::new(BTreeSet::new()),
             inspector_window: AtomicBool::new(false),
             inspector_calls: AtomicU64::new(0),
+            js_profile: Mutex::new(verve::js_profile::Settings::from_env()),
         })
+    }
+
+    /// Samples the JavaScript of the isolates made from now on (the main process's, the pages')
+    /// into `settings`' folder, or none with `None`; see `verve::js_profile`. Before
+    /// [`Hub::start_main`] for the main process to be sampled too.
+    pub fn set_js_profile(&self, settings: Option<verve::js_profile::Settings>) {
+        *lock(&self.js_profile) = settings;
+    }
+
+    /// Starts `runtime`'s profile as `role`, when the isolates are sampled.
+    pub(crate) fn start_js_profile(&self, runtime: &mut verve::Runtime, role: &str) {
+        if let Some(settings) = lock(&self.js_profile).clone() {
+            runtime.start_js_profile(&settings, role);
+        }
     }
 
     /// Lets [`Hub::error_box`] show the system's own box when no window exists. The real shell
