@@ -178,7 +178,7 @@ M4 交付      P40 npm 包与发行布局   P41 兼容矩阵与真实应用   P4
 | [P42](packages/P42-perf-startup.md) | 性能与启动 | M1–M3 | ✓ | M |
 | [P43](packages/P43-devtools.md) | 调试替代 | P13 | ✓ | S |
 | [P44](packages/P44-gpui-fork.md) | GPUI 分叉：空闲不重画、驱动线程、设备移出启动关键路径 | P42 P33 | ✓ | M |
-| [P45](packages/P45-css-masks.md) | CSS 遮罩：`mask-image` 及其长写（Obsidian 已完成任务的勾、搜索框图标） | P30 P35 P38 | | M |
+| [P45](packages/P45-css-masks.md) | CSS 遮罩：`mask-image` 及其长写（Obsidian 已完成任务的勾、搜索框图标） | P30 P35 P38 | ✓ | M |
 | [P46](packages/P46-obsidian-1s.md) | Obsidian 一秒内打开（先测量归因，再按归因优化） | P42 P44 | | L |
 | [P50](packages/P50-napi.md) | N-API 原生模块（v2） | M4 | | XL |
 | [P60](packages/P60-js-bench.md) | JS 基准与剖析方法 | — | ✓ | S |
