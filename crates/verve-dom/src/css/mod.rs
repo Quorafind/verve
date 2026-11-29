@@ -68,6 +68,7 @@ mod scope;
 mod selector;
 mod sheet;
 mod shorthand;
+mod style;
 mod styler;
 mod syntax;
 mod transform;
