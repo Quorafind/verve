@@ -427,19 +427,23 @@ fn next_var(value: &str, from: usize) -> Option<usize> {
     None
 }
 
-pub(super) fn resolve_custom(custom: &HashMap<String, String>) -> HashMap<String, String> {
+/// `custom`, worked out among themselves and against what `resolved` holds already, which they
+/// are added to as they come out: the ones that read each other in a cycle, or a `var()` that
+/// cannot be filled, are left out.
+pub(super) fn resolve_custom_into(
+    custom: &HashMap<String, String>,
+    resolved: &mut HashMap<String, String>,
+) {
     let dependencies = var_dependencies(custom);
     let order = finishing_order(custom, &dependencies);
     let invalid = cyclic_names(&order, &dependencies);
-    let mut resolved = HashMap::new();
     for name in order {
         if !invalid.contains(&name)
-            && let Some(value) = substitute(&custom[&name], &resolved, 0)
+            && let Some(value) = substitute(&custom[&name], resolved, 0)
         {
             resolved.insert(name, value);
         }
     }
-    resolved
 }
 
 /// For each custom property, the custom properties its value reads through `var()`.
