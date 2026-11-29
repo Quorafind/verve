@@ -713,3 +713,14 @@ for R4. No new crate. The cap (41,943,040) leaves 2,823,680 bytes.
 the release `electron.exe` of its tested tree is 39,180,288 bytes, +60,928 bytes against a budget of 8 KiB. The trace (script lines,
 accounts, counters, `verve::timing`) is compiled into every build and off at run time, as P42's memory trace (+83 KB) is; both should
 go behind a cargo feature that measurement builds turn on (R4). No new crate. The cap (41,943,040) leaves 2,762,752 bytes.
+
+## P46 phase 2b and 2a: the classic-script cache, the cascade
+
+- **2b, the classic-script code cache** (`electron/p46-script-cache`, merged first, 92c829e5e): tested on the plan at 5bbbdb09c
+  (39,180,288 bytes), 39,183,360 bytes, +3,072.
+- **2a, the cascade's cost per element** (`electron/p46-cascade`, 3a26a468d): tested alone on 5bbbdb09c, 39,202,816 bytes, +22,528:
+  the ancestor Bloom filter, the shared-style cache, the per-compound sibling shapes and the per-phase timers (off at run time).
+- **Merged tree** (3a26a468d): 39,205,376 bytes. The clippy fix that follows it (a4a011faa) splits functions and adds 512 bytes:
+  39,205,888.
+
+No new crate. The cap (41,943,040) leaves 2,737,152 bytes.
