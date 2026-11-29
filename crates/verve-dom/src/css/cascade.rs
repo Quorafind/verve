@@ -890,11 +890,16 @@ impl<'a> Walk<'a> {
 
 /// The properties of a parent a child takes unless something says otherwise.
 fn inheritable(parent: &Style) -> Style {
-    parent
-        .iter()
-        .filter(|(key, _)| is_inherited(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
+    // Sized for all of it, as a theme's custom properties are most of what is passed down and a
+    // map that grows by doubling would move them several times.
+    let mut out = Style::with_capacity(parent.len());
+    out.extend(
+        parent
+            .iter()
+            .filter(|(key, _)| is_inherited(key))
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    out
 }
 
 /// Whether a declaration's value is the keyword `revert-layer`.
