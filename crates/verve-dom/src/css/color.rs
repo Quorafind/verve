@@ -443,19 +443,32 @@ fn polar(a: f32, b: f32) -> (f32, f32) {
 fn split_alpha(text: &str) -> (Vec<String>, Option<String>) {
     let parts = split_outside(text, '/');
     match parts.as_slice() {
-        [channels, alpha] => (components(channels), Some(alpha.trim().to_owned())),
+        [channels, alpha] => {
+            let alpha = alpha.trim();
+            let alpha = folded(alpha).unwrap_or_else(|| alpha.to_owned());
+            (components(channels), Some(alpha))
+        }
         _ => (components(text), None),
     }
 }
 
-/// `10 20 30`, `10, 20, 30` as its parts, a part with parentheses (`calc(1 + 2)`) kept whole.
+/// `10 20 30`, `10, 20, 30` as its parts, a part with parentheses (`calc(1 + 2)`) kept whole and
+/// worked out when it is a mathematical function.
 fn components(text: &str) -> Vec<String> {
     split_outside(&text.replace(['\t', '\n'], " "), ',')
         .iter()
         .flat_map(|list| split_outside(list, ' '))
         .map(|part| part.trim().to_owned())
         .filter(|part| !part.is_empty())
+        .map(|part| folded(&part).unwrap_or(part))
         .collect()
+}
+
+/// A channel written as a mathematical function as what it comes to: `calc(258 - 1)` is `257`,
+/// `calc(88% * 1.01)` is `88.88%` (Obsidian's accent colours are written so). `None` for a part
+/// that is not one, or one this engine cannot work out.
+fn folded(part: &str) -> Option<String> {
+    super::calc::math_text(part, 16., 16., &super::media::Environment::default())
 }
 
 /// The colour a relative notation is relative to: what is written first, through the end of
