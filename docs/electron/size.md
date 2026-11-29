@@ -692,3 +692,9 @@ cap (41,943,040) leaves 2,901,504 bytes.
 The merge d79bd183b (image masks are not drawn until masks exist; `calc()` in a colour channel) on ee25e24e0 (39,041,536 bytes):
 the release `electron.exe` of its tested tip is 39,036,416 bytes, -5,120 bytes, which is the code's layout moving rather than less
 code. No new crate. The cap (41,943,040) leaves 2,906,624 bytes.
+
+## P44: the GPUI fork's four changes
+
+`electron/p44-gpui-fork` merged on `docs/electron-plan` (its base 64dc09413, 39,036,416 bytes): the release `electron.exe` of its
+tested tip, with the fork pinned at 3672759c89, is 39,056,384 bytes, +19,968 bytes. Most of it is the frame-wanted machinery and the
+devices thread with its shader warm-up in `gpui_windows`. No new crate. The cap (41,943,040) leaves 2,886,656 bytes.
