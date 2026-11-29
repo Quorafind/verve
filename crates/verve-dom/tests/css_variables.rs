@@ -191,8 +191,10 @@ fn custom_properties_shared_between_styles_stay_apart_when_one_changes() {
         page.eval("document.getElementById('r').style.setProperty('--a', '9px')");
         for (id, a, b, width) in [
             ("r", "9px", "9px", "9px"),
-            ("m", "2px", "1px", "2px"),
-            ("g", "2px", "1px", "2px"),
+            // `--b: var(--a)` is resolved on #r; m and g inherit its computed value, which follows
+            // r's new --a (Chromium: 9px), not their own --a.
+            ("m", "2px", "9px", "2px"),
+            ("g", "2px", "9px", "2px"),
             ("s", "9px", "9px", "9px"),
             ("n", "9px", "9px", "9px"),
             ("u", "9px", "9px", "-"),
