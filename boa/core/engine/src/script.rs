@@ -170,7 +170,8 @@ impl Script {
     /// anything in the global scope, which parsing makes and code read back cannot. Asked of the
     /// syntax tree, as [`crate::code_cache::write_script`] asks it of the compiled code, so that
     /// asking costs no compilation.
-    fn can_be_written_down(&self) -> bool {
+    #[must_use]
+    pub fn can_be_written_down(&self) -> bool {
         use boa_ast::operations::{lexically_declared_names, var_scoped_declarations};
         let phase = self.inner.phase.borrow();
         let ScriptPhase::Ast(source) = &*phase else {
