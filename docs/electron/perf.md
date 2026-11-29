@@ -713,6 +713,71 @@ needs:
   `/proc/self/stat` field 22 with `CLK_TCK` and boot time, macOS `proc_pidinfo`
   (`PROC_PIDTBSDINFO`, `pbi_start_tvsec`). Until then the trace begins at `init`.
 
+## P46: where Obsidian's start-up goes
+
+[P46](packages/P46-obsidian-1s.md) adds two kinds of line to `VERVE_TRACE_STARTUP` (same switch, nothing when it
+is off), and `scripts\electron-bench\obsidian-start.ps1` to measure Obsidian's window and note-open times from
+outside, Electron and Verve alternated (`-VerveExe`, `-ElectronDir`; each Verve run's trace lines go to
+`$OutDir\obsidian-trace\verve-run<n>.txt`). The numbers are the coordinator's, from a quiet machine; this section
+says what the lines mean.
+
+**`verve-trace script`**: one line as each script ends, in the main process and in the renderers.
+
+```
+verve-trace script role=renderer-1 kind=classic url=app.js@obsidian.asar bytes=5120000 cache=off compile_us=310000 run_us=900000 self_us=410000 at_us=455000
+```
+
+- `role`: `main` or `renderer-<contents id>`. `url`: the file name, and the `.asar` it is in.
+- `kind`: `classic` (`<script src>` and inline, run by the document), `cjs` (a `require`d CommonJS file, and the
+  main process's entry script), `module` (an ES module's compile only: Boa evaluates a graph in one call, so
+  a module has no run of its own) and `module-run` (the evaluation of a `<script type=module>`'s graph, its
+  compiles inside).
+- `cache`: the code cache for the compile, `hit`, `miss`, `refused` or `off` (no cache set; a classic script
+  never has one).
+- `compile_us`: parse and compile, or reading the cache entry. For a `cjs` file a `require` that follows the
+  loader's early format decision reports the compile it did then.
+- `run_us`: the top-level run, with the scripts it `require`s inside it. `self_us`: the same without the
+  compiles, file reads, timers, microtasks and listeners that ended inside it (so a script that only
+  `require`s many files has a small `self_us`).
+- `at_us`: when its own work began (its compile, or its run when the compile was made earlier), since process
+  creation, as the `points` line.
+
+**`verve-trace accounts`**: two lines, `stage=dom_content_loaded` (renderer thread, as the event fires) and
+`stage=first_present` (the owner's accounts as of its last published view before the shell drew the first
+frame). Only the first page to get its document is counted, from `document_fetched`.
+
+```
+verve-trace accounts stage=dom_content_loaded at_us=2147000 wall_us=1900000 script=900000/310 compile=310000/420 timers=... micro=... events=... turn=... style_forced=.../n style_frame=... layout_forced=... layout_frame=... ipc=.../n file=.../n idle=... other_us=... file_bytes=... host_calls=... gc_runs=... main_file=n/bytes/us ipc_top=channel:n:total_us:max_us,... file_slow=name:us,...
+```
+
+Every `name=<us>/<spans>` is **exclusive**: a span's time leaves out the spans that ended inside it, so
+the accounts and `other_us` add up to `wall_us` (since `document_fetched`).
+
+| Account | Includes | Excludes |
+|---|---|---|
+| `script` | the bodies of classic scripts, `cjs` modules and `<script type=module>` graphs, with the host calls they make | compile, file reads, style, layout, `sendSync`, nested timers and listeners |
+| `compile` | parse and compile, or the cache read, of every kind | the classic-script `eval` and `new Function` of a page (Boa's own, not timed) |
+| `timers`, `micro`, `events` | the callbacks of timers (and the network poll before them), of microtasks and of event listeners | what ended inside them |
+| `turn` | the rest of a thread's turns: parsing HTML, loads, DOM bindings called by the host, publishing a view | the above, and the time before the first turn |
+| `style_*` | `Document::absorb`, the cascade and its restyle | the snapshot clone and the layout |
+| `layout_*` | the layout provider: the box tree, text shaping, placing, the display list | styles |
+| `ipc` | the page's thread held in `ipcRenderer.sendSync`, by channel (`ipc_top`: calls, total and slowest 碌s) | `invoke` and `send`, which do not wait |
+| `file` | `fs` reads and `require` reads (in the kernel) and the page's `file:` loads, with their bytes (`file_bytes`) and the three slowest paths | directory and `stat` calls |
+| `idle` | the isolate waiting for a job or a timer | |
+| `other_us` | the rest of the thread's wall time: between turns, the Hub's hand-off | |
+
+`_forced` is a style or layout that happened while a script, a timer, a microtask or a listener was running (a
+script read geometry or style); `_frame` is one the host asked for (`publish`, the observers, input).
+
+Other counts: `host_calls` is the number of `with_dom` calls, the way the page's bindings reach the DOM (a
+count, not a time); `gc_runs` is the collections of the page thread's collector since `document_fetched`;
+`main_file` is the main process's file reads (`count/bytes/碌s`, inclusive, since the process began, not since
+`document_fetched`).
+
+**Not measured**: the time of a collection (Boa's collector has no hook, and the kernel is all this package may
+touch), `eval` and `new Function` per call, per-binding time inside the DOM, and a per-module evaluation time
+for ES modules (Boa evaluates the graph in one call: `module-run`).
+
 ## Reproducing
 
 From the worktree, with a release `electron.exe` (Verve) and the unpacked Electron 39.8.10, one
