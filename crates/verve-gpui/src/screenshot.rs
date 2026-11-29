@@ -644,6 +644,39 @@ mod tests {
     }
 
     #[test]
+    fn a_mask_made_of_a_picture_shows_the_box_where_the_picture_is() {
+        // A 1x1 opaque picture as a 20x10 tile, once: the left half of a 40x10 box shows.
+        let key = ImageKey(8);
+        let table = table_of(key, 1, &[0, 0, 0, 255]);
+        let layer = verve_layout::MaskLayer {
+            fills: vec![ListFill::Picture {
+                image: key,
+                area: Rect::new(0., 0., 40., 10.),
+                tile: Rect::new(0., 0., 20., 10.),
+                step: [20., 10.],
+                count: [1, 1],
+                frame: 0,
+            }],
+            composite: verve_layout::Composite::Add,
+            luminance: false,
+        };
+        let page = mask_page(vec![layer]);
+        let picture = render_with(&page, &table, (40, 10), Some([1.; 4]), &|_| None).unwrap();
+        assert_eq!(pixel(&picture, 5, 5), [0, 0, 0, 255]);
+        assert_eq!(pixel(&picture, 35, 5), [255, 255, 255, 255]);
+        // Without the picture in the table the layer shows nothing, and so does the box.
+        let missing = render_with(
+            &page,
+            &ImageTable::default(),
+            (40, 10),
+            Some([1.; 4]),
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(pixel(&missing, 5, 5), [255, 255, 255, 255]);
+    }
+
+    #[test]
     fn a_picture_is_stretched_over_its_rectangle_and_cut_to_its_clip() {
         // Two pixels side by side, straight-alpha BGRA: red, then blue.
         let bytes: std::sync::Arc<[u8]> =
