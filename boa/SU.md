@@ -332,6 +332,9 @@ always agree with one another.
   shared), and `BOA_CODE_CACHE_ROUNDTRIP=1` sends scripts parsed from a file through it too: one
   evaluated from a string, which no cache keeps, is used as parsed — writing it would compile it,
   and every function it declares, at the parse rather than at the first call.
+  `Script::can_be_written_down` is public: a host asks it of a freshly parsed script, from its
+  syntax tree and before any compiling, to decide whether to ask for the bytes — asking for them
+  compiles every function the script declares, which a script that cannot be kept should not pay.
 
 - `boa_engine`, `builtins/typed_array/object.rs`: `CanonicalNumericIndexString` rejects a key by its
   first code unit before parsing it. Reading or writing any named property of a typed array —

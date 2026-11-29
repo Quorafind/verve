@@ -39,6 +39,7 @@ mod code_cache_load;
 mod code_cache_mark;
 mod code_cache_memory;
 mod code_cache_pack;
+mod code_cache_stats;
 mod code_cache_sweep;
 mod crypto;
 /// AES-GCM and AES-CBC on bytes, for formats an embedder keeps compatible with Chromium's (`safeStorage`).
@@ -99,6 +100,7 @@ mod world;
 mod zlib;
 
 pub use code_cache::CodeCacheStats;
+pub use code_cache_load::classic_script;
 pub use code_cache_memory::CodeCacheMemory;
 
 /// The user's own code cache secret: 32 random bytes in a file only they can read, outside any

@@ -43,6 +43,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::code_cache_load::Kind;
+pub use crate::code_cache_stats::CodeCacheStats;
 use crate::code_cache_sweep;
 use crate::encoding::hex;
 
@@ -114,37 +115,6 @@ impl Protection {
     }
 }
 
-/// What a runtime's code cache has done since it was set: see
-/// [`crate::Runtime::code_cache_stats`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CodeCacheStats {
-    /// Modules read back from the cache instead of parsed.
-    pub hits: u64,
-    /// Modules with no entry, parsed and compiled.
-    pub misses: u64,
-    /// Modules whose entry was there but not read: not authentic, or refused by Boa as not
-    /// well formed for this source, build and realm. They were parsed and compiled.
-    pub refused: u64,
-    /// Modules compiled and kept for later runs.
-    pub stored: u64,
-    /// CommonJS modules read back from the cache instead of parsed.
-    pub cjs_hits: u64,
-    /// CommonJS modules with no entry, parsed and compiled.
-    pub cjs_misses: u64,
-    /// CommonJS modules whose entry was there but not read, as [`CodeCacheStats::refused`].
-    pub cjs_refused: u64,
-    /// CommonJS modules compiled and kept for later runs.
-    pub cjs_stored: u64,
-    /// CommonJS modules never kept: their wrapper compiles to code that cannot be written down
-    /// — it declares something in the global scope, which parsing makes and code read back
-    /// cannot, or it holds a function not compiled yet, code shared between two places, or a
-    /// scope outside the realm's.
-    pub cjs_skipped: u64,
-    /// Runs on the default folder that found a loaded file in the mark, and so enabled the cache,
-    /// compiled and wrote the pack.
-    pub mark_hits: u64,
-}
-
 impl std::fmt::Debug for CodeCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CodeCache")
@@ -202,13 +172,19 @@ impl CodeCache {
     }
 
     /// The key of the entry for `source`, compiled against a global scope of digest `global`,
-    /// when the code is `kind`.
-    fn key(&self, kind: Kind, source: &str, global: u64) -> Key {
+    /// when the code is `kind`. `name` is where the source came from, for the kinds kept per
+    /// address (a page's classic script); it is empty for the others, whose keys are what they
+    /// were before it.
+    fn key(&self, kind: Kind, name: &str, source: &str, global: u64) -> Key {
         let mut hash = Sha256::new();
         hash.update(b"verve code cache key v2\0");
         hash.update(kind.domain());
         hash.update(self.fingerprint);
         hash.update(global.to_le_bytes());
+        if !name.is_empty() {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+        }
         hash.update((source.len() as u64).to_le_bytes());
         hash.update(source.as_bytes());
         hash.finalize().into()
@@ -241,10 +217,11 @@ impl CodeCache {
     pub(crate) fn load(
         &self,
         kind: Kind,
+        name: &str,
         source: &str,
         global: u64,
     ) -> Result<Option<Vec<u8>>, ()> {
-        let key = self.key(kind, source, global);
+        let key = self.key(kind, name, source, global);
         let mut state = self.state.borrow_mut();
         if !state.opened {
             state.opened = true;
@@ -274,8 +251,15 @@ impl CodeCache {
     }
 
     /// Keeps `payload`, compiled from `source`, for the next run.
-    pub(crate) fn store(&self, kind: Kind, source: &str, global: u64, payload: Vec<u8>) {
-        let key = self.key(kind, source, global);
+    pub(crate) fn store(
+        &self,
+        kind: Kind,
+        name: &str,
+        source: &str,
+        global: u64,
+        payload: Vec<u8>,
+    ) {
+        let key = self.key(kind, name, source, global);
         let tag = self.mac(&key, &payload).finalize().into_bytes().into();
         let mut state = self.state.borrow_mut();
         state.pending.push((key, payload, tag));
