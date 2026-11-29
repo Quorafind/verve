@@ -399,3 +399,35 @@ fn elements_of_another_vocabulary_are_left_out_and_the_drawing_still_draws() {
         assert_eq!(first_pixel(&text), [0, 255, 0, 255]);
     });
 }
+
+#[test]
+fn a_mask_image_layer_has_the_picture_that_arrived() {
+    on_page(|| {
+        let page = page(&format!(
+            r#"<div id="a" style="width:100px;height:50px;background:#000;mask-image:url({P40X20});mask-repeat:no-repeat;mask-size:20px 10px"></div>
+               <div id="b" style="width:100px;height:50px;background:#000;-webkit-mask:url({P40X20}) center / 40px 20px no-repeat"></div>"#
+        ));
+        let key = key_for_url(P40X20);
+        for id in ["a", "b"] {
+            let list = page.list();
+            let mask = list
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    PaintItem::PushMask(mask) if mask.bounds.y == page.rect(id)[1] => Some(mask),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("a mask group for {id}"));
+            assert_eq!(mask.layers.len(), 1, "{id}");
+            let [Fill::Picture { image, tile, .. }] = &mask.layers[0].fills[..] else {
+                panic!("{id}: {:?}", mask.layers[0].fills);
+            };
+            assert_eq!(*image, key, "{id}");
+            assert_eq!(
+                rounded(*tile)[2..],
+                if id == "a" { [20, 10] } else { [40, 20] },
+                "{id}"
+            );
+        }
+    });
+}

@@ -78,3 +78,25 @@ cargo test --locked -p verve-gpui --features jit --lib screenshot::tests::a_mask
 cargo test --locked -p verve-gpui --features jit --test masks
 cargo test --locked -p verve-gpui --features jit --test masks -- --ignored
 ```
+
+**第二轮**（中央第一次跑 `7ef53cfc6`：所有图片遮罩都不画；`electron.exe` 比预算大 72,704 字节）：
+- 原因：`verve-electron/src/page_images.rs` 的 `names_in` 只从 `PaintItem::Image` 与 `Box` 的背景里数出「画面用到的图」，遮罩层的 `Fill::Picture`
+  在 `PushMask` 里，没被数到，所以那张图从不解码、不进图片表，遮罩层画不出，第一轮的规则「图没到的遮罩什么都不显示」把盒藏了。
+  请求（`sync_images`）、`data:`/相对 URL 的读取、SVG 路径、布局里的键都是对的，与背景一致。
+- 修：`names_in` 也数遮罩层里的图（按遮罩盒与视口的距离，同背景）；`draws_pictures` 与布局 `repaint::pictured` 把带图的 `PushMask` 算作有图。
+- 测试：verve-dom `a_mask_image_is_asked_for_on_an_element_and_on_generated_boxes`（元素、`::before`、`::after`、`-webkit-mask`）；
+  verve-layout `a_mask_image_layer_has_the_picture_that_arrived`；verve-electron `the_picture_of_a_mask_is_named_and_decoded_with_the_box_it_masks`；
+  verve-gpui `a_mask_made_of_a_picture_shows_the_box_where_the_picture_is`。
+- 体积：`Pictures::masked` 原来用 `format!("{mask:?}{shapes:?}")` 做缓存键，让整套 `Debug`（`Command`、`Shape`、`Paint`、`Fill`、`MaskPlan`…）和浮点格式化
+  留在发行版里；改成对（列表修订号、缩放、图片表、遮罩框、组内各形状的位置）直接哈希（`Shape::place`）。预计省下的是这些 `Debug` 实现；没量过，由协调者量。
+  其余第一轮的新增（简写展开、遮罩读样式、合成函数）按行数估计只占几 KiB，没动。
+
+**第二轮要跑的测试**（一次一条）：
+
+```
+cargo test --locked -p verve-dom --test canvas a_mask_image_is_asked_for
+cargo test --locked -p verve-layout --test images a_mask_image_layer
+cargo test --locked -p verve-electron --lib page_images::tests::the_picture_of_a_mask
+cargo test --locked -p verve-gpui --features jit --lib screenshot::tests::a_mask
+cargo test --locked -p verve-gpui --features jit --test masks -- --ignored
+```

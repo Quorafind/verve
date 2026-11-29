@@ -160,6 +160,21 @@ pub enum Shape {
     },
 }
 
+impl Shape {
+    /// Where the shape is, for telling a group that moved from one that did not.
+    pub(crate) fn place(&self) -> Option<Rect> {
+        match self {
+            Shape::Shadow { bounds, .. }
+            | Shape::Fill { bounds, .. }
+            | Shape::Decoration { bounds, .. }
+            | Shape::Picture { bounds, .. }
+            | Shape::Caret { bounds, .. }
+            | Shape::Border { bounds, .. } => Some(*bounds),
+            Shape::Glyphs { .. } | Shape::MaskBegin(_) | Shape::MaskEnd => None,
+        }
+    }
+}
+
 /// A mask in window coordinates: the shapes that draw each of its layers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskPlan {

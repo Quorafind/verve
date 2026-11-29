@@ -20,11 +20,12 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use gpui::RenderImage;
+use verve_dom::Rect;
 use verve_layout::{
     DisplayList, ImageFrames, ImageKey, ImageTable, RasterSpec, VectorSpec, canvas_slot,
 };
 
-use crate::plan::{Command, MaskPlan, Shape};
+use crate::plan::{Command, MaskPlan};
 use crate::raster;
 
 /// The pictures of one window.
@@ -100,14 +101,21 @@ impl Pictures {
     ) -> Option<Baked> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        // The text of the group is not part of the picture.
-        let shapes: Vec<&Command> = group
-            .iter()
-            .filter(|command| !matches!(command.shape, Shape::Glyphs { .. }))
-            .collect();
-        format!("{mask:?}{shapes:?}").hash(&mut hasher);
-        scale.to_bits().hash(&mut hasher);
-        Arc::as_ptr(&self.table).hash(&mut hasher);
+        // What a list makes is the same while its revision is; where the group is in the window
+        // moves with the scrolling, which the revision does not say. The text of the group is not
+        // part of the picture.
+        (list.revision, scale.to_bits(), Arc::as_ptr(&self.table)).hash(&mut hasher);
+        let mut place = |rect: Rect| {
+            [rect.x, rect.y, rect.width, rect.height]
+                .map(f32::to_bits)
+                .hash(&mut hasher)
+        };
+        place(mask.bounds);
+        for command in group {
+            command.clip.map(&mut place);
+            command.shape.place().map(&mut place);
+        }
+        group.len().hash(&mut hasher);
         let key = hasher.finish();
         let made = self.by_mask.entry(key).or_insert_with(|| {
             let baked =

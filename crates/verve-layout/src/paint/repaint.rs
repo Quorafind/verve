@@ -79,6 +79,9 @@ fn pictured(items: &[PaintItem]) -> bool {
         PaintItem::Box { background, .. } => background
             .iter()
             .any(|fill| matches!(fill, Fill::Raster(_) | Fill::Picture { .. })),
+        PaintItem::PushMask(mask) => mask.layers.iter().any(|layer| {
+            (layer.fills.iter()).any(|fill| matches!(fill, Fill::Raster(_) | Fill::Picture { .. }))
+        }),
         _ => false,
     })
 }

@@ -234,6 +234,10 @@ impl PageImages {
             PaintItem::Box { background, .. } => {
                 background.iter().any(|fill| picture_of(fill).is_some())
             }
+            PaintItem::PushMask(mask) => mask
+                .layers
+                .iter()
+                .any(|layer| layer.fills.iter().any(|fill| picture_of(fill).is_some())),
             _ => false,
         });
         self.pictured = Some((Arc::clone(&list.items), any));
@@ -567,6 +571,20 @@ fn names_in(list: &DisplayList, viewport: (f32, f32)) -> HashSet<ImageKey> {
             named.extend(keys);
         }
     }
+    // The pictures a mask is made of are drawn with the box it masks.
+    for mask in list.placed_masked(&|_| None, None).1 {
+        let (item, shift) = (mask.item, mask.shift);
+        let at = Rect::new(
+            item.bounds.x - shift[0],
+            item.bounds.y - shift[1],
+            item.bounds.width,
+            item.bounds.height,
+        );
+        if near.is_none_or(|near| near.intersection(&at).is_some()) {
+            let fills = item.layers.iter().flat_map(|layer| &layer.fills);
+            named.extend(fills.filter_map(picture_of));
+        }
+    }
     named
 }
 
@@ -779,6 +797,43 @@ mod tests {
         assert!(named.contains(&key_for_url("http://h/near.png")));
         assert!(!named.contains(&key_for_url("http://h/far.png")));
         assert_eq!(names_in(&list, (0., 0.)).len(), 2);
+    }
+
+    #[test]
+    fn the_picture_of_a_mask_is_named_and_decoded_with_the_box_it_masks() {
+        let key = key_for_url("http://h/mask.png");
+        let layer = verve_layout::MaskLayer {
+            fills: vec![Fill::Picture {
+                image: key,
+                area: verve_dom::Rect::new(0., 0., 1., 1.),
+                tile: verve_dom::Rect::new(0., 0., 1., 1.),
+                step: [1., 1.],
+                count: [1, 1],
+                frame: 0,
+            }],
+            composite: verve_layout::Composite::Add,
+            luminance: false,
+        };
+        let list = DisplayList {
+            revision: 1,
+            items: vec![
+                PaintItem::PushMask(Arc::new(verve_layout::MaskItem {
+                    bounds: verve_dom::Rect::new(0., 0., 1., 1.),
+                    scrolls: Vec::new(),
+                    layers: vec![layer],
+                })),
+                PaintItem::PopMask,
+            ]
+            .into(),
+            ..DisplayList::default()
+        };
+        assert!(names_in(&list, (0., 0.)).contains(&key));
+        assert!(names_in(&list, (100., 100.)).contains(&key));
+        let mut images = PageImages::new();
+        assert!(images.draws_pictures(&list));
+        let page = held("http://h/mask.png", RED);
+        settle(&mut images, &page, &list);
+        assert!(images.table().0.get(key).is_some());
     }
 
     #[test]
