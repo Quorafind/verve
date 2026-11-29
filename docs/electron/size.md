@@ -698,3 +698,11 @@ code. No new crate. The cap (41,943,040) leaves 2,906,624 bytes.
 `electron/p44-gpui-fork` merged on `docs/electron-plan` (its base 64dc09413, 39,036,416 bytes): the release `electron.exe` of its
 tested tip, with the fork pinned at 3672759c89, is 39,056,384 bytes, +19,968 bytes. Most of it is the frame-wanted machinery and the
 devices thread with its shader warm-up in `gpui_windows`. No new crate. The cap (41,943,040) leaves 2,886,656 bytes.
+
+## P45: CSS masks
+
+`electron/p45-css-masks`, rebased on the plan with P44 merged (e99f6af28, 39,056,384 bytes), merged as the merge above this note:
+the release `electron.exe` of its tested tree is 39,119,360 bytes, +62,976 bytes against a budget of 40 KiB (40,960). About 700
+lines of new code; the cause of the size is not found yet: the release build keeps no symbols to read, and the one suspect looked at
+(a `format!("{:?}")` cache key keeping `Debug` code) saved only about 7 KiB. A link map (`/MAP`) of a release build is the next step,
+for R4. No new crate. The cap (41,943,040) leaves 2,823,680 bytes.
