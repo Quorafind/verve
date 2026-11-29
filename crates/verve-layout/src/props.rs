@@ -528,10 +528,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
             .text("order")
             .and_then(|t| t.trim().parse().ok())
             .unwrap_or(0),
-        opacity: reader
-            .text("opacity")
-            .and_then(number)
-            .map_or(1., |o| o.clamp(0., 1.)),
+        opacity: opacity_of(&reader),
         overflow: overflow_pair(&reader),
         translation,
         sticky: sticky_insets(&reader, position),
@@ -586,6 +583,33 @@ fn overflow_pair(reader: &Reader) -> [Clip; 2] {
     }
 }
 
+/// The box's opacity. A box masked by an image is drawn through the mask, which the painter can't
+/// do yet: drawn unmasked it would cover what the mask lets show (Obsidian's checked-task tick, a
+/// white square over the box), so it is not drawn at all. It keeps its place and its hits.
+fn opacity_of(reader: &Reader) -> f32 {
+    if masked(reader) {
+        return 0.;
+    }
+    reader
+        .text("opacity")
+        .and_then(number)
+        .map_or(1., |o| o.clamp(0., 1.))
+}
+
+/// Whether the box has a CSS mask made of an image (`mask-image`, `mask`, or their `-webkit-`
+/// names, with a `url(…)`): an icon or a tick, which drawn unmasked is a solid square. A gradient
+/// mask (a fade at an edge) is drawn unmasked, which is close to it; `none`, `unset`, `initial`
+/// are no mask.
+fn masked(reader: &Reader) -> bool {
+    ["mask-image", "-webkit-mask-image", "mask", "-webkit-mask"]
+        .into_iter()
+        .any(|property| {
+            reader
+                .text(property)
+                .is_some_and(|value| value.to_ascii_lowercase().contains("url("))
+        })
+}
+
 /// Whether the box is isolated into a stacking context by something besides position, opacity
 /// and transform, and whether it holds absolute and fixed descendants.
 fn containment(reader: &Reader, transformed: bool) -> (bool, bool) {
@@ -605,6 +629,7 @@ fn containment(reader: &Reader, transformed: bool) -> (bool, bool) {
     let isolated = filtered
         || turned
         || contained
+        || masked(reader)
         || set("mix-blend-mode", "normal")
         || reader.text_or("isolation", "auto") == "isolate"
         || will(&[
