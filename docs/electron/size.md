@@ -678,3 +678,11 @@ The cap (41,943,040) leaves 2,949,632 bytes.
 the release `electron.exe` of its tested tip is 39,008,256 bytes, +14,848 bytes (budget 40 KiB). Small for what it does, because a
 generated box goes through the element paths (style, boxes, paint, hit test) under an id of its own instead of new ones. No new
 crate. The cap (41,943,040) leaves 2,934,784 bytes.
+
+## P39: logical properties
+
+`electron/p39-logical-properties`, rebased on the plan with P38 merged (66438472b, 39,008,256 bytes), merged as the merge above this
+note: the release `electron.exe` of its tested tree is 39,041,536 bytes, +33,280 bytes against a budget of 32 KiB (32,768). The
+mapping and the user agent sheet took about 15 KiB; the rest is what the review and Electron's answers added to what scripts read
+(lengths in px, `var()` opened in shorthands, the inline-style order). The 512 bytes over are those general fixes. No new crate. The
+cap (41,943,040) leaves 2,901,504 bytes.
