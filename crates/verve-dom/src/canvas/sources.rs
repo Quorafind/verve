@@ -196,7 +196,7 @@ pub(crate) fn current(state: &State, node: NodeId) -> Option<(String, f32)> {
 
 /// The raw address in one layer of a CSS image list: `url("a.png")` gives `a.png`; a gradient,
 /// `none` and the like give `None`.
-pub fn url_of_layer(layer: &str) -> Option<&str> {
+pub fn url_of_layer(layer: &str) -> Option<std::borrow::Cow<'_, str>> {
     let layer = layer.trim();
     let head = layer.get(..4)?;
     if !head.eq_ignore_ascii_case("url(") || !layer.ends_with(')') {
@@ -212,7 +212,15 @@ pub fn url_of_layer(layer: &str) -> Option<&str> {
                 .and_then(|rest| rest.strip_suffix('\''))
         })
         .unwrap_or(inner);
-    (!unquoted.is_empty()).then_some(unquoted)
+    if unquoted.is_empty() {
+        return None;
+    }
+    // A CSS string's escapes: `\"` in `url("data:image/svg+xml,<svg width=\"12\">")` is a quote.
+    Some(if unquoted.contains('\\') {
+        std::borrow::Cow::Owned(unquoted.replace("\\\"", "\"").replace("\\'", "'"))
+    } else {
+        std::borrow::Cow::Borrowed(unquoted)
+    })
 }
 
 /// Every address `value` (a `background-image` or `list-style-image`) names, resolved against
@@ -224,7 +232,7 @@ pub fn css_urls(base: &str, value: &str) -> Vec<String> {
     split_slices(value, |c| c == ',')
         .into_iter()
         .filter_map(url_of_layer)
-        .filter_map(|raw| resolve_against(base, raw))
+        .filter_map(|raw| resolve_against(base, &raw))
         .collect()
 }
 

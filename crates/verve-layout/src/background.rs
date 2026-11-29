@@ -93,7 +93,7 @@ pub(crate) fn read_layers(
             continue;
         }
         let Some(url) =
-            url_of_layer(layer).and_then(|raw| resolve_against(&snapshot.base_url, raw))
+            url_of_layer(layer).and_then(|raw| resolve_against(&snapshot.base_url, &raw))
         else {
             continue;
         };
