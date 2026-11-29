@@ -17,8 +17,8 @@ use super::sheet::Declaration;
 use super::shorthand::{expansion, longhands, note_var, pending};
 use super::styler::{Features, Styler};
 use super::values::{
-    FONT_LONGHANDS, absolutize_inherited_lengths, font_longhands, format_px, is_inherited,
-    resolve_custom, set_declared, substitute,
+    FONT_LONGHANDS, MAX_VARIABLE_BYTES, absolutize_inherited_lengths, font_longhands, format_px,
+    is_inherited, resolve_custom, set_declared, substitute,
 };
 use super::{ROOT_FONT_SIZE, font_size_px};
 use crate::dom::marks::Touch;
@@ -1071,23 +1071,51 @@ fn apply_one(
 /// `var()` resolved against what `style` holds, custom properties included; a value that
 /// cannot be falls back to what it inherits, if it is inherited.
 fn resolve_variables(style: &mut Style, inherited: &Style) {
-    let custom: HashMap<String, String> = style
+    // What a node inherits is resolved already (no `var()` left in a custom property), so a node
+    // that declares no custom property with a `var()` in it has its custom properties as they
+    // are: only the other properties that read them have anything to work out, and they read
+    // `style` itself. Only a node that does declare one works the whole set out again.
+    let resolutions: Vec<(String, Option<String>, bool)> = if style
         .iter()
-        .filter(|(k, _)| k.starts_with("--"))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let custom = resolve_custom(&custom);
-    let keys: Vec<String> = style.keys().cloned().collect();
+        .any(|(k, v)| k.starts_with("--") && v.contains("var("))
+    {
+        let custom: HashMap<String, String> = style
+            .iter()
+            .filter(|(k, _)| k.starts_with("--"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let custom = resolve_custom(&custom);
+        style
+            .keys()
+            .map(|key| {
+                let varied = !key.starts_with("--") && style[key].contains("var(");
+                let resolved = if key.starts_with("--") {
+                    custom.get(key).cloned()
+                } else if varied {
+                    substitute(&style[key], &custom, 0)
+                } else {
+                    Some(style[key].clone())
+                };
+                (key.clone(), resolved, varied)
+            })
+            .collect()
+    } else {
+        style
+            .iter()
+            .filter_map(|(key, value)| {
+                if key.starts_with("--") {
+                    // One that is too long to be substituted is dropped, as it is when resolved.
+                    (value.len() > MAX_VARIABLE_BYTES).then(|| (key.clone(), None, false))
+                } else if value.contains("var(") {
+                    Some((key.clone(), substitute(value, style, 0), true))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
     let mut reopen = Vec::new();
-    for key in keys {
-        let varied = !key.starts_with("--") && style[&key].contains("var(");
-        let resolved = if key.starts_with("--") {
-            custom.get(&key).cloned()
-        } else if varied {
-            substitute(&style[&key], &custom, 0)
-        } else {
-            Some(style[&key].clone())
-        };
+    for (key, resolved, varied) in resolutions {
         match resolved {
             Some(value) => {
                 // What a `var()` stood for may be several words of a shorthand's, which can be
