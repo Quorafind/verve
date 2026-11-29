@@ -706,3 +706,10 @@ the release `electron.exe` of its tested tree is 39,119,360 bytes, +62,976 bytes
 lines of new code; the cause of the size is not found yet: the release build keeps no symbols to read, and the one suspect looked at
 (a `format!("{:?}")` cache key keeping `Debug` code) saved only about 7 KiB. A link map (`/MAP`) of a release build is the next step,
 for R4. No new crate. The cap (41,943,040) leaves 2,823,680 bytes.
+
+## P46 phase 1: the start-up trace for Obsidian
+
+`electron/p46-obsidian-1s`, rebased on the plan with P44 and P45 (17e56bbaf, 39,119,360 bytes), merged as the merge above this note:
+the release `electron.exe` of its tested tree is 39,180,288 bytes, +60,928 bytes against a budget of 8 KiB. The trace (script lines,
+accounts, counters, `verve::timing`) is compiled into every build and off at run time, as P42's memory trace (+83 KB) is; both should
+go behind a cargo feature that measurement builds turn on (R4). No new crate. The cap (41,943,040) leaves 2,762,752 bytes.
