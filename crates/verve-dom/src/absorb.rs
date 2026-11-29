@@ -19,6 +19,12 @@ impl Document {
         self.view.borrow().computed.disagreements(&fresh)
     }
 
+    /// Brings the styles up to date and does nothing else, for the cascade benchmark.
+    #[doc(hidden)]
+    pub fn restyle_for_bench(&self) {
+        self.absorb();
+    }
+
     /// Styles and partitions brought up to date with what the document says changed.
     pub(crate) fn absorb(&self) {
         let mut state = self.state.borrow_mut();
