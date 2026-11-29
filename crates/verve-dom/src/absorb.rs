@@ -31,6 +31,7 @@ impl Document {
         if changes.nodes.is_empty() && !full {
             return;
         }
+        let _timed = verve::timing::style();
         // A new sheet restyles everything and the old styles are kept whole to compare with; a
         // change to some nodes keeps only the styles of the nodes it worked out again.
         let whole = full.then(|| view.computed.clone());

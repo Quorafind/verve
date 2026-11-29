@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use boa_engine::script::Script as BoaScript;
 use boa_engine::{Context, JsError, JsValue, Source};
 use url::Url;
 use verve::native::js_text;
@@ -327,7 +328,24 @@ fn run_classic(context: &mut Context, node: NodeId, source: &str, name: &str, pa
     // The document's scripts are the main world's, whoever put them there: a preload that
     // inserts one does not run it in its own world, with its own `process` and its imports.
     let result = verve::in_world(context, verve::MAIN_WORLD, |context| {
-        context.eval(Source::from_bytes(source).with_path(Path::new(name)))
+        // `Context::eval`, in two steps to time them; a classic script has no code cache.
+        let mut timed = verve::timing::scope("classic", || name.to_owned(), source.len());
+        if let Some(timed) = timed.as_mut() {
+            timed.compiling();
+        }
+        let parsed = BoaScript::parse(
+            Source::from_bytes(source).with_path(Path::new(name)),
+            None,
+            context,
+        );
+        if let Some(timed) = timed.as_mut() {
+            timed.compiled("off");
+        }
+        let result = parsed.and_then(|script| script.evaluate(context));
+        if let Some(timed) = timed {
+            timed.finish();
+        }
+        result
     });
     {
         let state = shared(context);

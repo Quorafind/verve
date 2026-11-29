@@ -263,6 +263,14 @@ fn redirected(doc: &Document, runtime: &mut verve::Runtime, asked: &str, found: 
 pub(super) fn run(doc: &Document, runtime: &mut verve::Runtime, script: &Script) {
     // The main world's, whichever world is running when the document gets to it.
     let running = runtime.enter_world(verve::MAIN_WORLD);
+    let mut timed = verve::timing::scope(
+        "module-run",
+        || script.url.as_ref().map_or_else(String::new, Url::to_string),
+        script.text.len(),
+    );
+    if let Some(timed) = timed.as_mut() {
+        timed.running();
+    }
     let imported = match &script.url {
         Some(url) => {
             let found = doc.state.borrow().load.redirects.get(url.as_str()).cloned();
@@ -276,6 +284,9 @@ pub(super) fn run(doc: &Document, runtime: &mut verve::Runtime, script: &Script)
         }
     };
     runtime.run_microtasks();
+    if let Some(timed) = timed {
+        timed.finish();
+    }
     runtime.enter_world(running);
     let context = runtime.context();
     let rejected = match &imported {
