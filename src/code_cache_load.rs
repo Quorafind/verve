@@ -15,6 +15,8 @@ use crate::timing;
 pub(crate) enum Kind {
     Module,
     Script,
+    /// A page's classic script, kept per address: see [`classic_script`].
+    Classic,
 }
 
 impl Kind {
@@ -23,6 +25,7 @@ impl Kind {
         match self {
             Self::Module => b"module\0",
             Self::Script => b"script\0",
+            Self::Classic => b"classic\0",
         }
     }
 }
@@ -62,7 +65,7 @@ fn module_cached(source: &str, path: &Path, context: &mut Context) -> JsResult<M
         return Module::parse(Source::from_bytes(source).with_path(path), None, context);
     };
     let global = boa_engine::code_cache::global_scope_fingerprint(context);
-    match cache.load(Kind::Module, source, global) {
+    match cache.load(Kind::Module, "", source, global) {
         Ok(Some(bytes)) => {
             if let Ok(module) = Module::from_code_cache(&bytes, source, Some(path), None, context) {
                 cache.count(|stats| stats.hits += 1);
@@ -84,7 +87,7 @@ fn module_cached(source: &str, path: &Path, context: &mut Context) -> JsResult<M
     let module = Module::parse(Source::from_bytes(source).with_path(path), None, context)?;
     // A module that fails to compile fails when it is linked, as without the cache.
     if let Ok(Some(bytes)) = module.code_cache(context) {
-        cache.store(Kind::Module, source, global, bytes);
+        cache.store(Kind::Module, "", source, global, bytes);
         cache.count(|stats| stats.stored += 1);
     }
     Ok(module)
@@ -128,7 +131,7 @@ fn script_cached(source: &str, path: &Path, context: &mut Context) -> JsResult<S
     }
     match script.code_cache(context) {
         Ok(Some(bytes)) => {
-            cache.store(Kind::Script, source, global, bytes);
+            cache.store(Kind::Script, "", source, global, bytes);
             cache.count(|stats| stats.cjs_stored += 1);
         }
         // Its wrapper compiles to code that cannot be written down; see `cjs_skipped`.
@@ -148,7 +151,7 @@ fn read_script(
     global: u64,
     context: &mut Context,
 ) -> Result<Option<Script>, ()> {
-    let bytes = match cache.load(Kind::Script, source, global) {
+    let bytes = match cache.load(Kind::Script, "", source, global) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Ok(None),
         Err(()) => return Err(()),
@@ -156,4 +159,74 @@ fn read_script(
     Script::from_code_cache(&bytes, source, Some(path), None, context)
         .map(Some)
         .map_err(|_| ())
+}
+
+/// The classic script `source` of a page is, at `name` (its address): read back from the
+/// runtime's code cache if it keeps one with an entry for it, parsed otherwise, and then kept in
+/// the cache. `keep` is whether this script is worth the cache's reading and keeping; a runtime
+/// with no cache of its own (set with a directory, not the default folder's mark) parses it
+/// whatever `keep` says.
+///
+/// The entry is found by the source, the address and the digest of the global scope of the realm
+/// the script is compiled in, so a script is only ever read back for the world it was compiled
+/// for, and no other page's entry (another address) is read for it. A script that declares
+/// anything in the global scope cannot be written down, since parsing makes those declarations
+/// (`Script::can_be_written_down`): it is parsed every time, and counted as skipped.
+pub fn classic_script(
+    source: &str,
+    name: &str,
+    keep: bool,
+    context: &mut Context,
+) -> JsResult<Script> {
+    let timer = timing::compile_begin();
+    let script = classic_cached(source, name, keep, context);
+    timing::compile_end(timer, None);
+    script
+}
+
+fn classic_cached(source: &str, name: &str, keep: bool, context: &mut Context) -> JsResult<Script> {
+    let path = Path::new(name);
+    let cache = if keep {
+        crate::shared(context).code_cache.borrow().clone()
+    } else {
+        None
+    };
+    let Some(cache) = cache else {
+        return Script::parse(Source::from_bytes(source).with_path(path), None, context);
+    };
+    let global = boa_engine::code_cache::global_scope_fingerprint(context);
+    let missed = match cache.load(Kind::Classic, name, source, global) {
+        Ok(Some(bytes)) => match Script::from_code_cache(&bytes, source, Some(path), None, context)
+        {
+            Ok(script) => {
+                cache.count(|stats| stats.script_hits += 1);
+                timing::note_cache("hit");
+                return Ok(script);
+            }
+            Err(_) => false,
+        },
+        Ok(None) => true,
+        Err(()) => false,
+    };
+    if !missed {
+        cache.count(|stats| stats.script_refused += 1);
+        timing::note_cache("refused");
+    }
+    let script = Script::parse(Source::from_bytes(source).with_path(path), None, context)?;
+    // Asked before compiling: writing a script down compiles every function it declares.
+    if !script.can_be_written_down() {
+        cache.count(|stats| stats.script_skipped += 1);
+        timing::note_cache("skip");
+        return Ok(script);
+    }
+    if missed {
+        cache.count(|stats| stats.script_misses += 1);
+        timing::note_cache("miss");
+    }
+    // A script that fails to compile fails when it runs, as without the cache.
+    if let Ok(Some(bytes)) = script.code_cache(context) {
+        cache.store(Kind::Classic, name, source, global, bytes);
+        cache.count(|stats| stats.script_stored += 1);
+    }
+    Ok(script)
 }
