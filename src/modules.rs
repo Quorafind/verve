@@ -417,7 +417,10 @@ pub(crate) fn format(path: &Path, source: &str, context: &mut Context) -> JsResu
         None => {}
     }
     match crate::code_cache_load::script(&wrapper(source), &source_path_of(&clean(path)), context) {
-        Ok(script) => Ok(Format::CommonJs(Some(script))),
+        Ok(script) => {
+            crate::timing::keep_compiled(&clean(path));
+            Ok(Format::CommonJs(Some(script)))
+        }
         Err(_) if Module::parse(Source::from_bytes(source), None, context).is_ok() => {
             Ok(Format::Module)
         }
@@ -531,11 +534,24 @@ pub(crate) fn run_module_with(
         return get(&cached, "exports", context);
     }
     let folder = filename.parent().unwrap_or(Path::new("")).to_path_buf();
+    let mut timed = crate::timing::scope("cjs", || filename.display().to_string(), source.len());
     let wrapper = match script {
-        Some(script) => script.evaluate(context)?,
+        Some(script) => {
+            if let Some(timed) = timed.as_mut() {
+                timed.compiled_before(filename);
+            }
+            script.evaluate(context)?
+        }
         None => {
-            crate::code_cache_load::script(&wrapper(source), &source_path_of(filename), context)?
-                .evaluate(context)?
+            let script = crate::code_cache_load::script(
+                &wrapper(source),
+                &source_path_of(filename),
+                context,
+            )?;
+            if let Some(timed) = timed.as_mut() {
+                timed.compiled_last();
+            }
+            script.evaluate(context)?
         }
     };
     let module = module_object(context, filename, parent)?;
@@ -555,6 +571,9 @@ pub(crate) fn run_module_with(
             path_text(&folder),
         ],
     );
+    if let Some(timed) = timed {
+        timed.finish();
+    }
     if let Err(error) = ran {
         cache(context).delete_property_or_throw(key, context)?;
         return Err(error);
