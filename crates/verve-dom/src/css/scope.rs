@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use super::cascade::{Precedence, Rank};
 use super::layer;
+use super::profile;
 use super::pseudo::PseudoElement;
 use super::selector::{
     Compound, MatchCache, MatchContext, Parser, Pseudo, Selector, SelectorError, SelectorList,
@@ -289,6 +290,7 @@ pub(super) fn matched_rules<'a>(
         let entry = &styler.rules[index];
         let selector = &entry.rule.selectors.0[k];
         if selector.matches_cached(dom, id, &matching, cache) {
+            profile::count(profile::Counter::Matched, 1);
             let specificity = selector.specificity();
             // The tree a declaration comes from decides between it and one from another tree.
             let inner = matches!(selector.subject().reach, Reach::Host | Reach::Slotted)

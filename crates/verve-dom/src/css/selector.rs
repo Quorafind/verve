@@ -217,6 +217,13 @@ impl Selector {
         matching: &MatchContext,
         cache: &mut MatchCache,
     ) -> bool {
+        // Nearly every candidate is turned down by its own compound: that needs no memo.
+        if !self.parts[0].0.matches(dom, id, matching, cache) {
+            return false;
+        }
+        if self.parts.len() == 1 {
+            return true;
+        }
         let key = self as *const Self as usize;
         // Axis 1 and 2 look for candidates among the ancestors and the previous siblings; each state
         // is evaluated at most once.

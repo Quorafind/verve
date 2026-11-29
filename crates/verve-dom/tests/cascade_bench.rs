@@ -54,11 +54,13 @@ fn ms(duration: Duration) -> f64 {
 fn timed(label: &str, work: impl FnOnce()) {
     profile::enable(true);
     profile::take();
+    profile::take_counts();
     let start = Instant::now();
     work();
     let total = start.elapsed();
     profile::enable(false);
     let (phases, elements) = profile::take();
+    let counts = profile::take_counts();
     let counted: Duration = phases.iter().sum();
     let per = if elements > 0 {
         ms(total) * 1000. / elements as f64
@@ -76,6 +78,9 @@ fn timed(label: &str, work: impl FnOnce()) {
         }
         let rest = total.saturating_sub(counted);
         line.push_str(&format!(" | the rest {:.2}", ms(rest)));
+        for (counter, count) in profile::COUNTERS.iter().zip(counts) {
+            line.push_str(&format!(" | {counter:?} {count}"));
+        }
         println!("{line}");
     }
 }
