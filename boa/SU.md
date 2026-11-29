@@ -788,3 +788,14 @@ Rebase onto the next release tag when Su moves to it, and drop what upstream has
 - `boa_gc` (P42): `boa_gc::stats()` returns what this thread's collector holds (bytes allocated, the
   threshold, collections run, tracked and unfreed nodes), read only. For the host's memory trace;
   nothing changes in how or when the collector runs.
+- `boa_engine`, `vm/sampling.rs`, `vm/mod.rs`, `context/mod.rs`, `native_function/mod.rs`,
+  `vm/jit/` (P46): `Context::sample_handle()` hands out a `SampleHandle` any thread can use to ask
+  for a sample of the JavaScript stack, and `Context::start_js_profile()` counts the samples by
+  stack in a `JsProfile` (labels `name (file:line:column)` per function, `name (native)` for a
+  native function) that any thread can read. The request shares the interrupt's flag word (now a
+  byte of two bits, `Requests`), so the safe points stay one relaxed load when nothing is asked:
+  a call and a loop's back-edge, in the interpreter and in compiled code (which leaves for
+  `jit_step` when the word is not zero, as it did for an interrupt). A native function that
+  returns with a sample asked for is sampled on top of the stack (one more relaxed load of the
+  same word per native call). Requests made while no script runs are counted as idle when the
+  next outermost run starts. `InterruptHandle` behaves as before.

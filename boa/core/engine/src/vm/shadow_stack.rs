@@ -200,6 +200,11 @@ impl ShadowStack {
         self.stack.pop();
     }
 
+    /// The entries, outermost first, for a sample of the stack to read where it is.
+    pub(crate) fn entries(&self) -> &[ShadowEntry] {
+        &self.stack
+    }
+
     pub(crate) fn take(&self, n: usize, last_pc: u32) -> Backtrace {
         let mut stack = self
             .stack
