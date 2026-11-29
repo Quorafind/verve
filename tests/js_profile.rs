@@ -1,7 +1,8 @@
 //! The JavaScript profiler (P46, `VERVE_JS_PROFILE`): a runtime sampled while a hot function runs
-//! counts most of its self samples in that function and writes them as folded stacks, `verve run`
-//! writes its own where the variable says, and nothing is sampled or written unless asked — not
-//! even when a sample is requested of a runtime with no profile.
+//! counts most of its self samples in that function and writes them as folded stacks, the time in
+//! a native function is the native's own, `verve run` writes its own profile where the variable
+//! says, and nothing is sampled or written unless asked — not even when a sample is requested of a
+//! runtime with no profile.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,13 @@ const start = Date.now();
 let calls = 0;
 while (Date.now() - start < 200) { hot(); calls++; }
 ";
+
+/// A loop calling `reparse()`, whose time is in the native `JSON.parse`, for 200 ms.
+const PARSE: &str = r#"const big = '[' + '{"i":1,"s":"xx"},'.repeat(20000) + '{"i":0}]';
+function reparse() { return JSON.parse(big).length; }
+const start = Date.now();
+while (Date.now() - start < 200) reparse();
+"#;
 
 /// An empty folder of the test's own, in the tests' temporary folder.
 fn fresh_dir(name: &str) -> PathBuf {
@@ -64,13 +72,19 @@ fn hottest(folded: &str, least: u64) -> String {
     leaf
 }
 
-/// Runs `HOT` in a runtime profiled as `role` into `dir`; answers the runtime, still alive.
-fn profiled_hot_run(dir: &Path, role: &str, set_up: impl FnOnce(&mut Runtime)) -> Runtime {
+/// Runs the module `source`, as the file `name` in `dir`, in a runtime profiled as `role` into
+/// `dir`; answers the runtime, still alive.
+fn profiled_run(
+    dir: &Path,
+    role: &str,
+    (name, source): (&str, &str),
+    set_up: impl FnOnce(&mut Runtime),
+) -> Runtime {
     let mut runtime = Runtime::new();
     set_up(&mut runtime);
     runtime.start_js_profile(&Settings::new(dir, 1000), role);
     runtime
-        .load_module(&dir.join("hot.js"), HOT)
+        .load_module(&dir.join(name), source)
         .expect("the script runs");
     runtime
 }
@@ -78,7 +92,7 @@ fn profiled_hot_run(dir: &Path, role: &str, set_up: impl FnOnce(&mut Runtime)) -
 #[test]
 fn a_hot_function_has_most_of_the_self_samples() {
     let dir = fresh_dir("hot");
-    let runtime = profiled_hot_run(&dir, "kernel-hot", |_| {});
+    let runtime = profiled_run(&dir, "kernel-hot", ("hot.js", HOT), |_| {});
     let snapshot = runtime.js_profile().expect("the profile was started");
     assert!(snapshot.samples > 0, "{snapshot:?}");
     // Dropping the runtime writes the files.
@@ -103,7 +117,7 @@ fn a_hot_function_has_most_of_the_self_samples() {
 #[test]
 fn compiled_hot_code_is_sampled_as_well() {
     let dir = fresh_dir("hot-jit");
-    let runtime = profiled_hot_run(&dir, "kernel-jit", |runtime| {
+    let runtime = profiled_run(&dir, "kernel-jit", ("hot.js", HOT), |runtime| {
         runtime.set_jit_enabled(true);
         runtime.jit_options_mut().threshold = 0;
     });
@@ -112,6 +126,27 @@ fn compiled_hot_code_is_sampled_as_well() {
     let folded = read(&dir.join(format!("kernel-jit-{}.folded", std::process::id())));
     let leaf = hottest(&folded, 20);
     assert!(leaf.starts_with("hot (hot.js:"), "{leaf}:\n{folded}");
+}
+
+/// A sample asked for while a native function runs is taken as it returns, with the native on top.
+#[test]
+fn the_time_in_a_native_function_is_its_own() {
+    let dir = fresh_dir("native");
+    drop(profiled_run(
+        &dir,
+        "kernel-native",
+        ("parse.js", PARSE),
+        |_| {},
+    ));
+    let folded = read(&dir.join(format!("kernel-native-{}.folded", std::process::id())));
+    let leaf = hottest(&folded, 20);
+    assert_eq!(leaf, "parse (native)", "{folded}");
+    assert!(
+        folded
+            .lines()
+            .any(|line| line.contains(";reparse (parse.js:") && line.contains(";parse (native) ")),
+        "the native is under the function that called it:\n{folded}"
+    );
 }
 
 #[test]
