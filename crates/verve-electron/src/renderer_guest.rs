@@ -582,7 +582,10 @@ impl RendererGuest {
                     description,
                     url,
                 },
-                LoadEvent::Title(title) => PageEvent::TitleUpdated(title),
+                LoadEvent::Title(title) => {
+                    crate::trace::page_title(&title);
+                    PageEvent::TitleUpdated(title)
+                }
                 LoadEvent::Icons(icons) => PageEvent::FaviconUpdated(icons),
                 LoadEvent::FirstPaintable => PageEvent::FirstPaintable,
             };

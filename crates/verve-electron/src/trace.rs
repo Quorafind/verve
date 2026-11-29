@@ -16,7 +16,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use verve::CodeCacheStats;
 use verve::timing::{self, Accounts, ScriptRun};
@@ -283,6 +283,8 @@ pub fn report() {
 }
 
 thread_local! {
+    /// When this thread's document arrived, if it is the owner.
+    static FETCHED: Cell<Option<Instant>> = const { Cell::new(None) };
     /// What the scripts this thread runs call it in the trace: `main`, `renderer-3`.
     static ROLE: RefCell<String> = const { RefCell::new(String::new()) };
     /// Whether this thread is the renderer whose accounts the trace keeps.
@@ -344,6 +346,51 @@ pub fn page_fetched() {
     if enabled() && !OWNER.swap(true, Ordering::AcqRel) {
         OWNS.set(true);
         timing::reset();
+        // The periodic lines are written by the page's thread, in whatever turn it is in, as
+        // the first span of its accounts to end after each second: see `tick`.
+        FETCHED.set(Some(Instant::now()));
+        timing::set_tick(tick);
+        timing::tick_at(Instant::now() + Duration::from_secs(1));
+    }
+}
+
+/// How long after the document the owner's accounts are written for.
+const WATCH: Duration = Duration::from_secs(20);
+
+/// A span of the owner's thread ended after the second the last line was due: its accounts so far,
+/// cumulative since `document_fetched`, as `stage=t<seconds>`. A job that runs for several seconds
+/// is written at its first span's end after each second, not in the middle of a span (the spans
+/// open then, such as the script running, are not in the line yet).
+fn tick() {
+    let Some(base) = FETCHED.get() else { return };
+    let wall = base.elapsed();
+    if wall > WATCH + Duration::from_secs(1) {
+        return;
+    }
+    let secs = wall.as_secs();
+    accounts(
+        &format!("t{secs}"),
+        since_us(Instant::now()),
+        &timing::snapshot(),
+        "",
+    );
+    timing::tick_at(base + Duration::from_secs(secs + 1));
+}
+
+/// The page's title changed to `title`: the accounts at that moment, as `stage=title`.
+pub fn page_title(title: &str) {
+    if enabled() && OWNS.get() && FETCHED.get().is_some_and(|base| base.elapsed() <= WATCH) {
+        let title = title
+            .replace('%', "%25")
+            .replace(' ', "%20")
+            .replace(['\n', '\r'], "");
+        let extra = format!(" title={title}");
+        accounts(
+            "title",
+            since_us(Instant::now()),
+            &timing::snapshot(),
+            &extra,
+        );
     }
 }
 
@@ -355,6 +402,7 @@ pub fn page_dom_ready() {
             "dom_content_loaded",
             since_us(Instant::now()),
             &timing::snapshot(),
+            "",
         );
     }
 }
@@ -377,13 +425,13 @@ pub fn first_present() {
         && let Ok(mut latest) = LATEST.lock()
         && let Some((at, acc)) = latest.take()
     {
-        accounts("first_present", at, &acc);
+        accounts("first_present", at, &acc, "");
     }
 }
 
 /// One line of a page's accounts: each is `microseconds/spans`, exclusive of the others, so that
 /// with `other_us` they add up to `wall_us` since the document arrived.
-fn accounts(stage: &str, at: u64, acc: &Accounts) {
+fn accounts(stage: &str, at: u64, acc: &Accounts, extra: &str) {
     let mut line = format!(
         "verve-trace accounts stage={stage} at_us={at} wall_us={}",
         acc.wall_us
@@ -402,6 +450,16 @@ fn accounts(stage: &str, at: u64, acc: &Accounts) {
         acc.main_files[1],
         acc.main_files[2],
     );
+    for (name, count) in timing::COUNTERS.iter().zip(acc.counts) {
+        let _ = write!(line, " {name}={count}");
+    }
+    let mut forced: Vec<_> = acc.forced.iter().collect();
+    forced.sort_by_key(|(_, row)| std::cmp::Reverse(row[1]));
+    line.push_str(" forced_top=");
+    for (i, (name, [n, us])) in forced.into_iter().take(8).enumerate() {
+        let _ = write!(line, "{}{name}:{n}:{us}", if i > 0 { "," } else { "" });
+    }
+    line.push_str(extra);
     let mut ipc: Vec<_> = acc.ipc.iter().collect();
     ipc.sort_by_key(|(_, row)| std::cmp::Reverse(row[1]));
     line.push_str(" ipc_top=");

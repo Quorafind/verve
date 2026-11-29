@@ -18,6 +18,12 @@ use verve_layout::{DisplayList, Glides, LayoutEngine, TextMeasurer};
 /// What the document is told of the boxes after `update`.
 fn lay_out(engine: &mut LayoutEngine, update: &verve_dom::Update) -> Layout {
     let stats = engine.update_with_stats(&update.snapshot, &update.changes);
+    if verve::timing::enabled() {
+        use verve::timing::{Counter, count};
+        count(Counter::LayoutNodes, stats.relayout_nodes);
+        count(Counter::LayoutFull, usize::from(stats.relayout_nodes > 0));
+        count(Counter::ShapedRuns, stats.shaped_runs);
+    }
     // An update that moved no box (a hover, a repaint) leaves the document's tables as
     // they are, and a text edit that laid blocks out in place patches them. One with no
     // changes is a read of rects a scroll made stale: those are read again.
