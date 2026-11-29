@@ -171,6 +171,7 @@ fn send_sync(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
     let packed = rest_of(args, context)?;
     let ipc = state(context);
     let (reply, wait) = SyncReply::channel();
+    let _timed = verve::timing::named(verve::timing::Account::Ipc, || channel.clone());
     let mut batch = std::mem::take(&mut *ipc.outbox.borrow_mut());
     batch.push(FromRenderer::SendSync {
         channel,

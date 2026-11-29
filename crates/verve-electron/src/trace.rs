@@ -10,14 +10,16 @@
 //! "Since the process was created" is the operating system's own creation time on Windows. Where
 //! this crate cannot read that, it is since [`init`], which is the first thing `main` does.
 
-use std::fmt;
+use std::cell::{Cell, RefCell};
+use std::fmt::{self, Write as _};
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use verve::CodeCacheStats;
+use verve::timing::{self, Accounts, ScriptRun};
 
 /// A stage of starting an app, in the order the first window goes through them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +235,7 @@ pub fn init() {
             already,
         });
         ON.store(true, Ordering::Release);
+        timing::enable(script_line);
     }
 }
 
@@ -275,6 +278,202 @@ pub fn report() {
             0 => {}
             at => line.push_str(&format!(" {}={}", point.name(), at - 1)),
         }
+    }
+    write_line(format_args!("{line}"));
+}
+
+thread_local! {
+    /// When this thread's document arrived, if it is the owner.
+    static FETCHED: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// What the scripts this thread runs call it in the trace: `main`, `renderer-3`.
+    static ROLE: RefCell<String> = const { RefCell::new(String::new()) };
+    /// Whether this thread is the renderer whose accounts the trace keeps.
+    static OWNS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The renderer that got its document first, whose accounts are kept.
+static OWNER: AtomicBool = AtomicBool::new(false);
+static PRESENT: AtomicBool = AtomicBool::new(false);
+/// What the owner's accounts were when it last published a view, and when.
+static LATEST: Mutex<Option<(u64, Accounts)>> = Mutex::new(None);
+
+/// Names this thread's scripts in the trace.
+pub fn set_role(role: fmt::Arguments) {
+    if enabled() {
+        ROLE.with(|r| *r.borrow_mut() = role.to_string());
+    }
+}
+
+fn since_us(at: Instant) -> u64 {
+    EPOCH.get().map_or(0, |e| {
+        e.already + at.saturating_duration_since(e.began).as_micros() as u64
+    })
+}
+
+/// A path or address as the file name, and the `.asar` it is in: `app.js@obsidian.asar`.
+fn short(url: &str) -> String {
+    let url = url.split(['?', '#']).next().unwrap_or(url);
+    let mut parts = url.rsplit(['/', '\\']);
+    let file = parts.next().filter(|f| !f.is_empty()).unwrap_or("-");
+    let asar = parts.find(|p| p.to_ascii_lowercase().ends_with(".asar"));
+    let name = asar.map_or_else(|| file.to_owned(), |asar| format!("{file}@{asar}"));
+    name.replace(char::is_whitespace, "_")
+}
+
+/// One line for a script: what `verve::timing` reports as each ends.
+fn script_line(run: &ScriptRun) {
+    ROLE.with(|role| {
+        write_line(format_args!(
+            "verve-trace script role={} kind={} url={} bytes={} cache={} compile_us={} run_us={} \
+             self_us={} at_us={}",
+            role.borrow(),
+            run.kind,
+            short(run.url),
+            run.bytes,
+            run.cache,
+            run.compile_us,
+            run.run_us,
+            run.self_us,
+            since_us(run.started),
+        ));
+    });
+}
+
+/// A page's document has arrived. The first page to get one is the one whose accounts are kept,
+/// from here.
+pub fn page_fetched() {
+    mark(Point::DocumentFetched);
+    if enabled() && !OWNER.swap(true, Ordering::AcqRel) {
+        OWNS.set(true);
+        timing::reset();
+        // The periodic lines are written by the page's thread, in whatever turn it is in, as
+        // the first span of its accounts to end after each second: see `tick`.
+        FETCHED.set(Some(Instant::now()));
+        timing::set_tick(tick);
+        timing::tick_at(Instant::now() + Duration::from_secs(1));
+    }
+}
+
+/// How long after the document the owner's accounts are written for.
+const WATCH: Duration = Duration::from_secs(20);
+
+/// A span of the owner's thread ended after the second the last line was due: its accounts so far,
+/// cumulative since `document_fetched`, as `stage=t<seconds>`. A job that runs for several seconds
+/// is written at its first span's end after each second, not in the middle of a span (the spans
+/// open then, such as the script running, are not in the line yet).
+fn tick() {
+    let Some(base) = FETCHED.get() else { return };
+    let wall = base.elapsed();
+    if wall > WATCH + Duration::from_secs(1) {
+        return;
+    }
+    let secs = wall.as_secs();
+    accounts(
+        &format!("t{secs}"),
+        since_us(Instant::now()),
+        &timing::snapshot(),
+        "",
+    );
+    timing::tick_at(base + Duration::from_secs(secs + 1));
+}
+
+/// The page's title changed to `title`: the accounts at that moment, as `stage=title`.
+pub fn page_title(title: &str) {
+    if enabled() && OWNS.get() && FETCHED.get().is_some_and(|base| base.elapsed() <= WATCH) {
+        let title = title
+            .replace('%', "%25")
+            .replace(' ', "%20")
+            .replace(['\n', '\r'], "");
+        let extra = format!(" title={title}");
+        accounts(
+            "title",
+            since_us(Instant::now()),
+            &timing::snapshot(),
+            &extra,
+        );
+    }
+}
+
+/// A page's `DOMContentLoaded` has fired.
+pub fn page_dom_ready() {
+    mark(Point::DomContentLoaded);
+    if enabled() && OWNS.get() {
+        accounts(
+            "dom_content_loaded",
+            since_us(Instant::now()),
+            &timing::snapshot(),
+            "",
+        );
+    }
+}
+
+/// The page has published a view: its accounts so far are what the first frame will have cost.
+pub fn page_published() {
+    if enabled() && OWNS.get() && !PRESENT.load(Ordering::Relaxed) {
+        let at = since_us(Instant::now());
+        if let Ok(mut latest) = LATEST.lock() {
+            *latest = Some((at, timing::snapshot()));
+        }
+    }
+}
+
+/// The shell drew the first frame of a window while it was shown.
+pub fn first_present() {
+    mark(Point::FirstPresent);
+    if enabled()
+        && !PRESENT.swap(true, Ordering::AcqRel)
+        && let Ok(mut latest) = LATEST.lock()
+        && let Some((at, acc)) = latest.take()
+    {
+        accounts("first_present", at, &acc, "");
+    }
+}
+
+/// One line of a page's accounts: each is `microseconds/spans`, exclusive of the others, so that
+/// with `other_us` they add up to `wall_us` since the document arrived.
+fn accounts(stage: &str, at: u64, acc: &Accounts, extra: &str) {
+    let mut line = format!(
+        "verve-trace accounts stage={stage} at_us={at} wall_us={}",
+        acc.wall_us
+    );
+    for (i, name) in timing::NAMES.iter().enumerate() {
+        let _ = write!(line, " {name}={}/{}", acc.us[i], acc.n[i]);
+    }
+    let other = acc.wall_us.saturating_sub(acc.us.iter().sum());
+    let _ = write!(
+        line,
+        " other_us={other} file_bytes={} host_calls={} gc_runs={} main_file={}/{}/{}",
+        acc.file_bytes,
+        acc.host_calls,
+        acc.gc,
+        acc.main_files[0],
+        acc.main_files[1],
+        acc.main_files[2],
+    );
+    for (name, count) in timing::COUNTERS.iter().zip(acc.counts) {
+        let _ = write!(line, " {name}={count}");
+    }
+    let mut forced: Vec<_> = acc.forced.iter().collect();
+    forced.sort_by_key(|(_, row)| std::cmp::Reverse(row[1]));
+    line.push_str(" forced_top=");
+    for (i, (name, [n, us])) in forced.into_iter().take(8).enumerate() {
+        let _ = write!(line, "{}{name}:{n}:{us}", if i > 0 { "," } else { "" });
+    }
+    line.push_str(extra);
+    let mut ipc: Vec<_> = acc.ipc.iter().collect();
+    ipc.sort_by_key(|(_, row)| std::cmp::Reverse(row[1]));
+    line.push_str(" ipc_top=");
+    for (i, (name, [n, total, max])) in ipc.into_iter().take(5).enumerate() {
+        let name = name.replace(char::is_whitespace, "_");
+        let _ = write!(
+            line,
+            "{}{name}:{n}:{total}:{max}",
+            if i > 0 { "," } else { "" }
+        );
+    }
+    line.push_str(" file_slow=");
+    for (i, (name, us)) in acc.slow_files.iter().enumerate() {
+        let _ = write!(line, "{}{}:{us}", if i > 0 { "," } else { "" }, short(name));
     }
     write_line(format_args!("{line}"));
 }

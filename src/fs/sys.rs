@@ -163,10 +163,17 @@ pub(crate) fn stat(view: &View, path: &Path, follow: bool) -> io::Result<Meta> {
 }
 
 pub(crate) fn read(view: &View, path: &Path) -> io::Result<Vec<u8>> {
-    match view.read(path) {
+    let mut timed = crate::timing::named(crate::timing::Account::File, || {
+        path.to_string_lossy().into_owned()
+    });
+    let read = match view.read(path) {
         Some(bytes) => bytes.map(|bytes| bytes.into_owned()),
         None => std::fs::read(path),
+    };
+    if let (Some(timed), Ok(bytes)) = (timed.as_mut(), &read) {
+        timed.bytes(bytes.len());
     }
+    read
 }
 
 pub(crate) fn read_to_string(view: &View, path: &Path) -> io::Result<String> {

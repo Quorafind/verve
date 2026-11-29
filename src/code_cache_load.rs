@@ -8,6 +8,7 @@ use std::rc::Rc;
 use boa_engine::{Context, JsResult, Module, Source, script::Script};
 
 use crate::code_cache::CodeCache;
+use crate::timing;
 
 /// What an entry's code is: a module's, or a script's — a CommonJS module's wrapper.
 #[derive(Clone, Copy)]
@@ -49,6 +50,14 @@ fn file_of(path: &Path) -> PathBuf {
 /// The module `source` (at `path`) is: read back from the runtime's code cache if it keeps one
 /// with an entry for it, parsed otherwise, and then kept in the cache.
 pub(crate) fn module(source: &str, path: &Path, context: &mut Context) -> JsResult<Module> {
+    let timer = timing::compile_begin();
+    let module = module_cached(source, path, context);
+    let url = timer.is_some().then(|| path.to_string_lossy().into_owned());
+    timing::compile_end(timer, url.as_deref().map(|url| (url, source.len())));
+    module
+}
+
+fn module_cached(source: &str, path: &Path, context: &mut Context) -> JsResult<Module> {
     let Some(cache) = cache_of(context, path, source.len() as u64) else {
         return Module::parse(Source::from_bytes(source).with_path(path), None, context);
     };
@@ -57,12 +66,20 @@ pub(crate) fn module(source: &str, path: &Path, context: &mut Context) -> JsResu
         Ok(Some(bytes)) => {
             if let Ok(module) = Module::from_code_cache(&bytes, source, Some(path), None, context) {
                 cache.count(|stats| stats.hits += 1);
+                timing::note_cache("hit");
                 return Ok(module);
             }
             cache.count(|stats| stats.refused += 1);
+            timing::note_cache("refused");
         }
-        Ok(None) => cache.count(|stats| stats.misses += 1),
-        Err(()) => cache.count(|stats| stats.refused += 1),
+        Ok(None) => {
+            cache.count(|stats| stats.misses += 1);
+            timing::note_cache("miss");
+        }
+        Err(()) => {
+            cache.count(|stats| stats.refused += 1);
+            timing::note_cache("refused");
+        }
     }
     let module = Module::parse(Source::from_bytes(source).with_path(path), None, context)?;
     // A module that fails to compile fails when it is linked, as without the cache.
@@ -78,6 +95,13 @@ pub(crate) fn module(source: &str, path: &Path, context: &mut Context) -> JsResu
 /// the cache. A source that is not a script is refused as parsing it refuses it, and nothing
 /// about it is counted: the caller decides what else it is.
 pub(crate) fn script(source: &str, path: &Path, context: &mut Context) -> JsResult<Script> {
+    let timer = timing::compile_begin();
+    let script = script_cached(source, path, context);
+    timing::compile_end(timer, None);
+    script
+}
+
+fn script_cached(source: &str, path: &Path, context: &mut Context) -> JsResult<Script> {
     let Some(cache) = cache_of(context, path, source.len() as u64) else {
         return Script::parse(Source::from_bytes(source).with_path(path), None, context);
     };
@@ -85,11 +109,16 @@ pub(crate) fn script(source: &str, path: &Path, context: &mut Context) -> JsResu
     let missed = match read_script(&cache, source, path, global, context) {
         Ok(Some(script)) => {
             cache.count(|stats| stats.cjs_hits += 1);
+            timing::note_cache("hit");
             return Ok(script);
         }
-        Ok(None) => true,
+        Ok(None) => {
+            timing::note_cache("miss");
+            true
+        }
         Err(()) => {
             cache.count(|stats| stats.cjs_refused += 1);
+            timing::note_cache("refused");
             false
         }
     };

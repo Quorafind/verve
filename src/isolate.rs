@@ -353,7 +353,10 @@ fn run<G: Guest>(
             break;
         }
         let wait = guest.next_due().map_or(idle, |due| due.min(idle));
-        let first = match jobs.recv_timeout(wait) {
+        let idling = crate::timing::span(crate::timing::Account::Idle);
+        let received = jobs.recv_timeout(wait);
+        drop(idling);
+        let first = match received {
             Ok(job) => Some(job),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
@@ -367,6 +370,7 @@ fn run<G: Guest>(
         let turn_began = Instant::now();
         // The turn: the jobs, then the beat — each inside the isolate's walls.
         shared.busy_since.store(shared.now(), Ordering::SeqCst);
+        let timed = crate::timing::span(crate::timing::Account::Turn);
         let turn = catch_unwind(AssertUnwindSafe(|| {
             for (n, job) in batch {
                 if shared.retired.load(Ordering::SeqCst) {
@@ -392,6 +396,7 @@ fn run<G: Guest>(
             guest.publish(applied, ran)
         }));
         shared.busy_since.store(0, Ordering::SeqCst);
+        drop(timed);
         WAKES[kind * 3 + 2].fetch_add(
             u64::try_from(turn_began.elapsed().as_micros()).unwrap_or(u64::MAX),
             Ordering::Relaxed,

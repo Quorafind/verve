@@ -31,6 +31,7 @@ impl Document {
         if changes.nodes.is_empty() && !full {
             return;
         }
+        let _timed = verve::timing::style();
         // A new sheet restyles everything and the old styles are kept whole to compare with; a
         // change to some nodes keeps only the styles of the nodes it worked out again.
         let whole = full.then(|| view.computed.clone());
@@ -86,6 +87,12 @@ impl Document {
         let began = animation::restyle(state, &mut view.computed, &styler, &before, &restyled);
         restyled.extend(began);
         let dom = &state.dom;
+        if verve::timing::enabled() {
+            use verve::timing::{Counter, count};
+            count(Counter::StyleDirty, changes.nodes.len());
+            count(Counter::StyleRestyled, restyled.len());
+            count(Counter::StyleFull, usize::from(full));
+        }
         for id in restyled {
             if dom.exists(id) {
                 view.restyled.insert(id);
