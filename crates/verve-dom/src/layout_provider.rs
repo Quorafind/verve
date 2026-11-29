@@ -259,7 +259,9 @@ impl Document {
         }
         let update = self.take_update();
         let key = (update.snapshot.revision, update.snapshot.viewport);
+        let timed = verve::timing::layout();
         let layout = provider(&update);
+        drop(timed);
         {
             let mut state = self.state.borrow_mut();
             if layout.kept {
