@@ -118,104 +118,129 @@ fn moved_all(commands: &[Command], origin: (i32, i32), scale: f32) -> Vec<Comman
 }
 
 fn moved(command: &Command, (x, y): (i32, i32), k: f32) -> Option<Command> {
-    let rect = |r: &Rect| {
-        Rect::new(
-            r.x * k - x as f32,
-            r.y * k - y as f32,
-            r.width * k,
-            r.height * k,
-        )
+    let to = Move {
+        x: x as f32,
+        y: y as f32,
+        k,
     };
-    let radii = |r: &[f32; 4]| r.map(|radius| radius * k);
-    let shape = match &command.shape {
-        Shape::Glyphs { .. } => return None,
-        Shape::Shadow {
-            bounds,
-            radii: round,
-            offset,
-            blur,
-            spread,
-            color,
-            inset,
-        } => Shape::Shadow {
-            bounds: rect(bounds),
-            radii: radii(round),
-            offset: offset.map(|v| v * k),
-            blur: blur * k,
-            spread: spread * k,
-            color: *color,
-            inset: *inset,
-        },
-        Shape::Fill {
-            bounds,
-            radii: round,
-            paint,
-        } => Shape::Fill {
-            bounds: rect(bounds),
-            radii: radii(round),
-            paint: paint.clone(),
-        },
-        Shape::Decoration {
-            bounds,
-            color,
-            wavy,
-            through,
-        } => Shape::Decoration {
-            bounds: rect(bounds),
-            color: *color,
-            wavy: *wavy,
-            through: *through,
-        },
-        Shape::Picture {
-            bounds,
-            visible,
-            radii: round,
-            image,
-            frame,
-            alpha,
-        } => Shape::Picture {
-            bounds: rect(bounds),
-            visible: rect(visible),
-            radii: radii(round),
-            image: *image,
-            frame: *frame,
-            alpha: *alpha,
-        },
-        Shape::Caret { bounds, color } => Shape::Caret {
-            bounds: rect(bounds),
-            color: *color,
-        },
-        Shape::Border {
-            bounds,
-            radii: round,
-            widths,
-            color,
-            dashed,
-        } => Shape::Border {
-            bounds: rect(bounds),
-            radii: radii(round),
-            widths: widths.map(|w| w * k),
-            color: *color,
-            dashed: *dashed,
-        },
-        Shape::MaskBegin(plan) => Shape::MaskBegin(Arc::new(MaskPlan {
-            bounds: rect(&plan.bounds),
-            layers: plan
-                .layers
-                .iter()
+    Some(Command {
+        clip: command.clip.as_ref().map(|clip| to.rect(clip)),
+        shape: to.shape(&command.shape)?,
+    })
+}
+
+/// A move to a picture's top left, then a scale.
+struct Move {
+    x: f32,
+    y: f32,
+    k: f32,
+}
+
+impl Move {
+    fn rect(&self, r: &Rect) -> Rect {
+        Rect::new(
+            r.x * self.k - self.x,
+            r.y * self.k - self.y,
+            r.width * self.k,
+            r.height * self.k,
+        )
+    }
+
+    fn radii(&self, r: &[f32; 4]) -> [f32; 4] {
+        r.map(|radius| radius * self.k)
+    }
+
+    fn mask(&self, plan: &MaskPlan) -> MaskPlan {
+        let origin = (self.x as i32, self.y as i32);
+        MaskPlan {
+            bounds: self.rect(&plan.bounds),
+            layers: (plan.layers.iter())
                 .map(|layer| MaskPlanLayer {
-                    commands: moved_all(&layer.commands, (x, y), k),
+                    commands: moved_all(&layer.commands, origin, self.k),
                     composite: layer.composite,
                     luminance: layer.luminance,
                 })
                 .collect(),
-        })),
-        Shape::MaskEnd => Shape::MaskEnd,
-    };
-    Some(Command {
-        clip: command.clip.as_ref().map(rect),
-        shape,
-    })
+        }
+    }
+
+    fn shape(&self, shape: &Shape) -> Option<Shape> {
+        let k = self.k;
+        Some(match shape {
+            Shape::Glyphs { .. } => return None,
+            Shape::Shadow {
+                bounds,
+                radii,
+                offset,
+                blur,
+                spread,
+                color,
+                inset,
+            } => Shape::Shadow {
+                bounds: self.rect(bounds),
+                radii: self.radii(radii),
+                offset: offset.map(|v| v * k),
+                blur: blur * k,
+                spread: spread * k,
+                color: *color,
+                inset: *inset,
+            },
+            Shape::Fill {
+                bounds,
+                radii,
+                paint,
+            } => Shape::Fill {
+                bounds: self.rect(bounds),
+                radii: self.radii(radii),
+                paint: paint.clone(),
+            },
+            Shape::Decoration {
+                bounds,
+                color,
+                wavy,
+                through,
+            } => Shape::Decoration {
+                bounds: self.rect(bounds),
+                color: *color,
+                wavy: *wavy,
+                through: *through,
+            },
+            Shape::Picture {
+                bounds,
+                visible,
+                radii,
+                image,
+                frame,
+                alpha,
+            } => Shape::Picture {
+                bounds: self.rect(bounds),
+                visible: self.rect(visible),
+                radii: self.radii(radii),
+                image: *image,
+                frame: *frame,
+                alpha: *alpha,
+            },
+            Shape::Caret { bounds, color } => Shape::Caret {
+                bounds: self.rect(bounds),
+                color: *color,
+            },
+            Shape::Border {
+                bounds,
+                radii,
+                widths,
+                color,
+                dashed,
+            } => Shape::Border {
+                bounds: self.rect(bounds),
+                radii: self.radii(radii),
+                widths: widths.map(|w| w * k),
+                color: *color,
+                dashed: *dashed,
+            },
+            Shape::MaskBegin(plan) => Shape::MaskBegin(Arc::new(self.mask(plan))),
+            Shape::MaskEnd => Shape::MaskEnd,
+        })
+    }
 }
 
 /// The commands of the group that begins at `commands[0]` (a [`Shape::MaskBegin`]): how many there
