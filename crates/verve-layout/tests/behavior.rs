@@ -208,6 +208,58 @@ fn an_absolute_box_is_clipped_by_its_containing_block_not_by_its_parent() {
     });
 }
 
+/// The painter can't draw through a mask yet. A masked box drawn unmasked would cover what the
+/// mask lets show (Obsidian's checked-task tick is a white `::after` masked to a tick, over the
+/// box's accent colour), so it is drawn in a group of opacity 0: nothing of it shows, and the
+/// box under it still does.
+#[test]
+fn a_masked_box_is_not_drawn_until_masks_are() {
+    on_page(|| {
+        let laid = page(
+            r##"<div id="b" style="position:relative;width:20px;height:20px;background:#7852ee">
+                <div id="m" style="position:absolute;inset:0;background:#fff;-webkit-mask-image:url(a.svg)">
+                <div id="mc" style="width:5px;height:5px;background:#000"></div></div></div>"##,
+        );
+        let items = laid.list().items.clone();
+        let own = position_of(
+            &items,
+            |i| matches!(i, PaintItem::Box { node, .. } if *node == laid.node("b")),
+        );
+        let push = position_of(&items, |i| *i == PaintItem::PushOpacity(0.));
+        let masked = position_of(
+            &items,
+            |i| matches!(i, PaintItem::Box { node, .. } if *node == laid.node("m")),
+        );
+        let inner = position_of(
+            &items,
+            |i| matches!(i, PaintItem::Box { node, .. } if *node == laid.node("mc")),
+        );
+        let pop = position_of(&items, |i| *i == PaintItem::PopOpacity);
+        assert!(
+            own < push && push < masked && masked < inner && inner < pop,
+            "{items:?}"
+        );
+        // No mask (`none`, `unset`), or a gradient one (a fade, close to no mask): drawn as it is.
+        for mask in [
+            "mask:none",
+            "-webkit-mask-image:unset",
+            "-webkit-mask-image:linear-gradient(to left, transparent, #000 20px)",
+        ] {
+            let plain = page(&format!(
+                r##"<div id="n" style="width:9px;height:9px;background:#000;{mask}"></div>"##
+            ));
+            assert!(
+                !plain
+                    .list()
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, PaintItem::PushOpacity(_))),
+                "{mask}"
+            );
+        }
+    });
+}
+
 #[test]
 fn opacity_groups_a_context_and_siblings_are_separate_groups() {
     on_page(|| {

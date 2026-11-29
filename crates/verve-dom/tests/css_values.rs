@@ -502,3 +502,36 @@ fn a_textarea_that_does_not_wrap_is_found_whatever_the_case_of_its_wrap_value() 
         assert_ne!(style(&mut page, "c", "white-space"), "pre");
     });
 }
+
+/// A colour's channels may be mathematical functions, `var()` inside them included: Obsidian's
+/// accent colours are `hsl(calc(var(--accent-h) - 1), calc(var(--accent-s) * 1.01), …)`. The
+/// expected values are what Electron 39.8.10 answers.
+#[test]
+fn a_colour_channel_may_be_a_calc() {
+    on_page(|| {
+        let mut page = styled(
+            ":root { --accent-h: 258; --accent-s: 88%; --accent-l: 66%; }
+             #a { background-color: hsl(calc(var(--accent-h) - 1), calc(var(--accent-s) * 1.01), calc(var(--accent-l) * 1.075)); }
+             #b { background-color: hsl(calc(258 - 3), calc(88% * 1.02), calc(66% * 1.15)); }
+             #c { background-color: rgb(calc(100 + 20), 10, 10); }
+             #d { background-color: hsl(258 88% 66% / calc(0.25 * 2)); }",
+            "<div id=a></div><div id=b></div><div id=c></div><div id=d></div>",
+        );
+        assert_eq!(
+            style(&mut page, "a", "background-color"),
+            "rgb(152, 115, 247)"
+        );
+        assert_eq!(
+            style(&mut page, "b", "background-color"),
+            "rgb(166, 138, 249)"
+        );
+        assert_eq!(
+            style(&mut page, "c", "background-color"),
+            "rgb(120, 10, 10)"
+        );
+        assert_eq!(
+            style(&mut page, "d", "background-color"),
+            "rgba(138, 92, 245, 0.5)"
+        );
+    });
+}
