@@ -29,8 +29,8 @@ exclude = ["boa"]
 # `[patch."https://github.com/zed-industries/zed"]`): one copy of the patches both projects
 # carry. P30 moves this revision when it patches `TextSystem::layout_line` and
 # `Window::with_element_opacity` for the renderer's text shaping.
-gpui = { git = "https://github.com/Quorafind/zed-c", rev = "e679b519961d280cb878183709e31c28684fb5e0", version = "=0.2.2" }
-gpui_platform = { git = "https://github.com/Quorafind/zed-c", rev = "e679b519961d280cb878183709e31c28684fb5e0", features = ["font-kit"] }
+gpui = { git = "https://github.com/Quorafind/zed-c", rev = "3672759c89d2ce53c9e691cbdc8a825894bb642c", version = "=0.2.2" }
+gpui_platform = { git = "https://github.com/Quorafind/zed-c", rev = "3672759c89d2ce53c9e691cbdc8a825894bb642c", features = ["font-kit"] }
 # Image decoding and encoding, once for `verve-dom` (`<img>`, canvas) and `verve-electron` (`nativeImage`): the
 # codecs the browser needs and no more.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
