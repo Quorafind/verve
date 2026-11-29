@@ -21,7 +21,8 @@ use crate::cursor;
 use crate::dom_view::DomState;
 use crate::ime;
 use crate::input;
-use crate::plan::{Command, Paint, Shape};
+use crate::masked;
+use crate::plan::{Command, MaskPlan, Paint, Shape};
 use crate::text_measurer::GpuiMeasurer;
 use crate::wheel;
 
@@ -205,8 +206,17 @@ impl Element for DomElement {
         if let (Some(list), Some(plan)) = (list, plan) {
             span.arg("commands", plan.commands.len() as u64);
             self.give_back_pictures(window);
-            for command in &plan.commands {
-                self.paint_command(command, &list, bounds.origin, window);
+            let mut at = 0;
+            while at < plan.commands.len() {
+                if let Shape::MaskBegin(mask) = &plan.commands[at].shape {
+                    let len = masked::group_len(&plan.commands[at..]);
+                    let group = &plan.commands[at + 1..at + len];
+                    self.paint_masked(mask, group, &list, bounds.origin, window);
+                    at += len + 1;
+                    continue;
+                }
+                self.paint_command(&plan.commands[at], &list, bounds.origin, window);
+                at += 1;
             }
             self.state.borrow_mut().pictures.end_frame();
             self.blink(&plan, window, cx);
@@ -346,6 +356,7 @@ impl DomElement {
                 window,
             ),
             Shape::Caret { bounds, color } => self.caret(*bounds, *color, list, origin, window),
+            Shape::MaskBegin(_) | Shape::MaskEnd => {}
             Shape::Border {
                 bounds,
                 radii,
@@ -372,6 +383,47 @@ impl DomElement {
                 paint_shadow(in_window(origin, *bounds), *radii, shadow, window);
             }
         });
+    }
+
+    /// A mask group: the picture the software painter made of it, and its text over that.
+    fn paint_masked(
+        &self,
+        mask: &MaskPlan,
+        group: &[Command],
+        list: &DisplayList,
+        origin: gpui::Point<Pixels>,
+        window: &mut Window,
+    ) {
+        let scale = window.scale_factor();
+        let seen = masked::device_rect(mask.bounds, scale)
+            .map(|(x, y, w, h)| Rect::new(x as f32, y as f32, w as f32, h as f32))
+            .map(|r| Rect::new(r.x / scale, r.y / scale, r.width / scale, r.height / scale));
+        if seen.is_some_and(|seen| self.shows(seen, None, origin, window)) {
+            let baked = self
+                .state
+                .borrow_mut()
+                .pictures
+                .masked(list, (mask, group), scale);
+            if let Some(baked) = baked {
+                let at = in_window(
+                    origin,
+                    Rect::new(
+                        baked.x as f32 / scale,
+                        baked.y as f32 / scale,
+                        baked.image.size(0).width.0 as f32 / scale,
+                        baked.image.size(0).height.0 as f32 / scale,
+                    ),
+                );
+                // An error is a picture GPUI could not take; the group shows without it.
+                let _ = window.paint_image(at, at, Corners::default(), baked.image, 0, false);
+            }
+        }
+        // The window's text is drawn whole, not through the mask.
+        for command in group {
+            if matches!(command.shape, Shape::Glyphs { .. }) {
+                self.paint_command(command, list, origin, window);
+            }
+        }
     }
 
     /// Whether a rectangle of the page is in the window and in its clip.
