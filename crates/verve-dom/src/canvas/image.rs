@@ -140,6 +140,17 @@ pub fn unpremultiply(pixels: &mut [u8]) {
 /// is 300 by 100, `width="4em" height="2em"` is 64 by 32, and `stroke-width="2"` before `width`
 /// does not set the width. (Laid out by `width` alone, an `<img>` follows that ratio.)
 fn svg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    svg_header(bytes).map(|(size, _)| size)
+}
+
+/// Whether `bytes` are an SVG that gives no size of its own (no `width` and `height`): a
+/// background or a mask of it is fitted to the area, not 150 by 150.
+pub fn is_ratio_only_svg(bytes: &[u8]) -> bool {
+    svg_header(bytes).is_some_and(|(_, sized)| !sized)
+}
+
+/// [`svg_size`], and whether the size is the drawing's own.
+fn svg_header(bytes: &[u8]) -> Option<((u32, u32), bool)> {
     let head = &bytes[..bytes.len().min(4096)];
     // A character cut by the end of the head ends the text there.
     let text = match std::str::from_utf8(head) {
@@ -174,7 +185,7 @@ fn svg_size(bytes: &[u8]) -> Option<(u32, u32)> {
             .map(|n| n * scale)
     };
     if let (Some(width), Some(height)) = (length(attribute("width")), length(attribute("height"))) {
-        return Some((width.round() as u32, height.round() as u32));
+        return Some(((width.round() as u32, height.round() as u32), true));
     }
     // Only a `viewBox`: the 300 by 150 default is fitted to its ratio (150 by 150 for a square,
     // 300 by 100 for 3:1), as Chromium sizes it.
@@ -195,12 +206,15 @@ fn svg_size(bytes: &[u8]) -> Option<(u32, u32)> {
                 (default_height * width / height, default_height)
             };
             return Some((
-                fitted.0.round().max(1.) as u32,
-                fitted.1.round().max(1.) as u32,
+                (
+                    fitted.0.round().max(1.) as u32,
+                    fitted.1.round().max(1.) as u32,
+                ),
+                false,
             ));
         }
     }
-    Some(DEFAULT_OBJECT_SIZE)
+    Some((DEFAULT_OBJECT_SIZE, false))
 }
 
 /// An image as the drawer receives it: the bytes as fetched, for it to decode.

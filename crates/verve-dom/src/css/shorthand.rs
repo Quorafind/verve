@@ -22,6 +22,7 @@ pub(super) fn expansion(key: &str) -> Option<Expand> {
         }
         "border-radius" => radius,
         "background" => background,
+        "mask" => mask,
         "gap" | "grid-gap" => gap,
         "flex" => flex,
         "flex-flow" => flex_flow,
@@ -132,6 +133,9 @@ struct Layer {
     size: Vec<String>,
     repeat: Vec<String>,
     boxes: Vec<String>,
+    /// A `mask`'s `mask-composite` and `mask-mode` words.
+    composite: Vec<String>,
+    mode: Vec<String>,
 }
 
 /// Whether a word after the `/` of a `background` is part of its size.
@@ -149,6 +153,8 @@ fn background_layer(text: &str) -> Layer {
         size: Vec::new(),
         repeat: Vec::new(),
         boxes: Vec::new(),
+        composite: Vec::new(),
+        mode: Vec::new(),
     };
     let mut sizing = false;
     // `center/cover` is three words: a `/` outside a function stands alone.
@@ -175,6 +181,9 @@ fn background_layer(text: &str) -> Layer {
             }
             "border-box" | "padding-box" | "content-box" => layer.boxes.push(token),
             "scroll" | "fixed" | "local" => {}
+            "add" | "subtract" | "intersect" | "exclude" | "source-over" | "source-in"
+            | "source-out" | "xor" | "destination-out" => layer.composite.push(token),
+            "alpha" | "luminance" | "match-source" => layer.mode.push(token),
             _ if token.starts_with("url(") || token.contains("gradient(") => layer.image = token,
             "none" => {}
             _ if sizing && is_size_word(&token) => {
@@ -265,6 +274,72 @@ fn background(style: &mut Style, _: &str, value: &str) {
         [_, clip, ..] => clip.clone(),
     };
     style.insert("background-clip".into(), join(&clip));
+}
+
+/// `mask`: the layers of a `background` with `mask-composite` and `mask-mode` words as well. Its
+/// boxes start from the border box, and the `-webkit-mask` names reach here as `mask`.
+fn mask(style: &mut Style, key: &str, value: &str) {
+    const LONGHANDS: [(&str, &str); 8] = [
+        ("mask-image", "none"),
+        ("mask-position", "0% 0%"),
+        ("mask-size", "auto"),
+        ("mask-repeat", "repeat"),
+        ("mask-origin", "border-box"),
+        ("mask-clip", "border-box"),
+        ("mask-composite", "add"),
+        ("mask-mode", "match-source"),
+    ];
+    style.insert(key.to_owned(), value.to_owned());
+    let varied = value.contains("var(");
+    for (longhand, initial) in LONGHANDS {
+        if varied {
+            style.insert(pending(longhand), String::new());
+            style.insert(longhand.into(), initial.into());
+        } else {
+            style.remove(&pending(longhand));
+        }
+    }
+    if varied {
+        return;
+    }
+    let layers: Vec<Layer> = split_outside(value, ',')
+        .iter()
+        .map(|layer| background_layer(layer))
+        .collect();
+    let join = |part: &dyn Fn(&Layer) -> Option<String>, initial: &str| {
+        let words: Vec<String> = layers
+            .iter()
+            .map(|l| part(l).unwrap_or_else(|| initial.to_owned()))
+            .collect();
+        words.join(", ")
+    };
+    let words = |list: &[String]| (!list.is_empty()).then(|| list.join(" "));
+    style.insert(
+        "mask-image".into(),
+        join(&|l| Some(l.image.clone()), "none"),
+    );
+    style.insert(
+        "mask-position".into(),
+        join(&|l| words(&l.position), "0% 0%"),
+    );
+    style.insert("mask-size".into(), join(&|l| words(&l.size), "auto"));
+    style.insert("mask-repeat".into(), join(&|l| words(&l.repeat), "repeat"));
+    style.insert(
+        "mask-origin".into(),
+        join(&|l| l.boxes.first().cloned(), "border-box"),
+    );
+    style.insert(
+        "mask-clip".into(),
+        join(&|l| l.boxes.last().cloned(), "border-box"),
+    );
+    style.insert(
+        "mask-composite".into(),
+        join(&|l| words(&l.composite), "add"),
+    );
+    style.insert(
+        "mask-mode".into(),
+        join(&|l| words(&l.mode), "match-source"),
+    );
 }
 
 fn gap(style: &mut Style, _: &str, value: &str) {
@@ -605,6 +680,28 @@ mod tests {
             "content-box, padding-box, padding-box"
         );
         assert_eq!(style["background-color"], "#fff");
+    }
+
+    #[test]
+    fn a_mask_shorthand_opens_into_its_layers() {
+        let style = opened(
+            "mask",
+            "url(a.svg) 50% 50% / 65% no-repeat content-box, linear-gradient(red, blue) subtract, none luminance",
+        );
+        assert_eq!(
+            style["mask-image"],
+            "url(a.svg), linear-gradient(red, blue), none"
+        );
+        assert_eq!(style["mask-position"], "50% 50%, 0% 0%, 0% 0%");
+        assert_eq!(style["mask-size"], "65%, auto, auto");
+        assert_eq!(style["mask-repeat"], "no-repeat, repeat, repeat");
+        assert_eq!(style["mask-origin"], "content-box, border-box, border-box");
+        assert_eq!(style["mask-clip"], "content-box, border-box, border-box");
+        assert_eq!(style["mask-composite"], "add, subtract, add");
+        assert_eq!(style["mask-mode"], "match-source, match-source, luminance");
+        let boxes = opened("mask", "url(a.svg) padding-box border-box");
+        assert_eq!(boxes["mask-origin"], "padding-box");
+        assert_eq!(boxes["mask-clip"], "border-box");
     }
 
     #[test]

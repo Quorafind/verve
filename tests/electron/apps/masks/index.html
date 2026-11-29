@@ -1,0 +1,308 @@
+<!doctype html><html><head><meta charset="utf-8"><title>masks</title><style>
+body { margin: 0; background: #fff; }
+.c { position: absolute; width: 108px; height: 68px; overflow: hidden; }
+.t { position: absolute; left: 4px; top: 4px; }
+/* shapes are black: a script measures the ink alone. Cell i is at left 4 + 111 * ((i-1) % 5), top 4 + 72 * floor((i-1) / 5), 108 x 68. */
+#c01 { left: 4px; top: 4px; }
+#c02 { left: 115px; top: 4px; }
+#c03 { left: 226px; top: 4px; }
+#c04 { left: 337px; top: 4px; }
+#c05 { left: 448px; top: 4px; }
+#c06 { left: 4px; top: 76px; }
+#c07 { left: 115px; top: 76px; }
+#c08 { left: 226px; top: 76px; }
+#c09 { left: 337px; top: 76px; }
+#c10 { left: 448px; top: 76px; }
+#c11 { left: 4px; top: 148px; }
+#c12 { left: 115px; top: 148px; }
+#c13 { left: 226px; top: 148px; }
+#c14 { left: 337px; top: 148px; }
+#c15 { left: 448px; top: 148px; }
+#c16 { left: 4px; top: 220px; }
+#c17 { left: 115px; top: 220px; }
+#c18 { left: 226px; top: 220px; }
+#c19 { left: 337px; top: 220px; }
+#c20 { left: 448px; top: 220px; }
+#c21 { left: 4px; top: 292px; }
+#c22 { left: 115px; top: 292px; }
+#c23 { left: 226px; top: 292px; }
+#c24 { left: 337px; top: 292px; }
+#c25 { left: 448px; top: 292px; }
+#c26 { left: 4px; top: 364px; }
+#c27 { left: 115px; top: 364px; }
+#c28 { left: 226px; top: 364px; }
+#c29 { left: 337px; top: 364px; }
+#c30 { left: 448px; top: 364px; }
+#c31 { left: 4px; top: 436px; }
+#c32 { left: 115px; top: 436px; }
+#c33 { left: 226px; top: 436px; }
+#c34 { left: 337px; top: 436px; }
+#c35 { left: 448px; top: 436px; }
+#c36 { left: 4px; top: 508px; }
+#c37 { left: 115px; top: 508px; }
+#c38 { left: 226px; top: 508px; }
+#c39 { left: 337px; top: 508px; }
+#c40 { left: 448px; top: 508px; }
+#c41 { left: 4px; top: 580px; }
+#c42 { left: 115px; top: 580px; }
+#c43 { left: 226px; top: 580px; }
+#c44 { left: 337px; top: 580px; }
+#c45 { left: 448px; top: 580px; }
+#c46 { left: 4px; top: 652px; }
+#c47 { left: 115px; top: 652px; }
+#c48 { left: 226px; top: 652px; }
+#c49 { left: 337px; top: 652px; }
+#c50 { left: 448px; top: 652px; }
+#c51 { left: 4px; top: 724px; }
+#c52 { left: 115px; top: 724px; }
+#c53 { left: 226px; top: 724px; }
+#c54 { left: 337px; top: 724px; }
+
+/* 01 image-auto-repeat */
+#t01{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>");}
+/* 02 image-no-repeat */
+#t02{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-repeat: no-repeat;}
+/* 03 image-repeat-x */
+#t03{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-repeat: repeat-x;}
+/* 04 image-repeat-y */
+#t04{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-repeat: repeat-y;}
+/* 05 image-space */
+#t05{width: 70px; height: 50px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-repeat: space;}
+/* 06 image-round */
+#t06{width: 70px; height: 50px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-repeat: round;}
+/* 07 size-px-pair */
+#t07{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-size: 30px 10px; mask-repeat: no-repeat;}
+/* 08 size-cover */
+#t08{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-size: cover; mask-repeat: no-repeat;}
+/* 09 size-contain */
+#t09{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-size: contain; mask-repeat: no-repeat;}
+/* 10 size-percent-one */
+#t10{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-size: 50%; mask-repeat: no-repeat;}
+/* 11 size-auto-px */
+#t11{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-size: auto 20px; mask-repeat: repeat-x;}
+/* 12 position-center */
+#t12{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-position: center; mask-repeat: no-repeat;}
+/* 13 position-right-bottom */
+#t13{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-position: right bottom; mask-repeat: no-repeat;}
+/* 14 position-px */
+#t14{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-position: 10px 5px; mask-repeat: no-repeat;}
+/* 15 position-percent */
+#t15{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-position: 25% 75%; mask-repeat: no-repeat;}
+/* 16 position-edge-offset */
+#t16{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-position: right 4px bottom 4px; mask-repeat: no-repeat;}
+/* 17 position-repeat-offset */
+#t17{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-position: 7px 3px;}
+/* 18 origin-clip-content */
+#t18{width: 44px; height: 24px; padding: 8px; border: 4px solid #000; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-repeat: no-repeat; mask-origin: content-box; mask-clip: content-box;}
+/* 19 origin-content-clip-border */
+#t19{width: 44px; height: 24px; padding: 8px; border: 4px solid #000; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-repeat: no-repeat; mask-origin: content-box; mask-clip: border-box;}
+/* 20 origin-padding-clip-padding */
+#t20{width: 44px; height: 24px; padding: 8px; border: 4px solid #000; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-repeat: no-repeat; mask-origin: padding-box; mask-clip: padding-box;}
+/* 21 image-viewbox-only */
+#t21{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><path d='M0 0H10V4H4V10H0Z'/></svg>"); mask-repeat: no-repeat;}
+/* 22 image-relative-url */
+#t22{width: 60px; height: 40px; background: #000; mask-image: url(mask.svg); mask-repeat: no-repeat; mask-size: 50%;}
+/* 23 gradient-linear-fade */
+#t23{width: 60px; height: 40px; background: #000; mask-image: linear-gradient(to right, #000, transparent);}
+/* 24 gradient-radial */
+#t24{width: 60px; height: 40px; background: #000; mask-image: radial-gradient(circle at 50% 50%, #000 40%, transparent 41%);}
+/* 25 gradient-repeating-stripes */
+#t25{width: 60px; height: 40px; background: #000; mask-image: repeating-linear-gradient(90deg, #000 0, #000 6px, transparent 6px, transparent 12px);}
+/* 26 gradient-tiled */
+#t26{width: 60px; height: 40px; background: #000; mask-image: radial-gradient(circle at 50% 50%, #000 3px, transparent 4px); mask-size: 12px 12px;}
+/* 27 layers-add */
+#t27{width: 60px; height: 40px; background: #000; mask-image: linear-gradient(to right, #000 60%, transparent 60%), linear-gradient(to bottom, #000 60%, transparent 60%);}
+/* 28 composite-subtract */
+#t28{width: 60px; height: 40px; background: #000; mask-image: linear-gradient(to right, #000 60%, transparent 60%), linear-gradient(to bottom, #000 60%, transparent 60%); mask-composite: subtract;}
+/* 29 composite-intersect */
+#t29{width: 60px; height: 40px; background: #000; mask-image: linear-gradient(to right, #000 60%, transparent 60%), linear-gradient(to bottom, #000 60%, transparent 60%); mask-composite: intersect;}
+/* 30 composite-exclude */
+#t30{width: 60px; height: 40px; background: #000; mask-image: linear-gradient(to right, #000 60%, transparent 60%), linear-gradient(to bottom, #000 60%, transparent 60%); mask-composite: exclude;}
+/* 31 webkit-composite-xor */
+#t31{width: 60px; height: 40px; background: #000; -webkit-mask-image: linear-gradient(to right, #000 60%, transparent 60%), linear-gradient(to bottom, #000 60%, transparent 60%); -webkit-mask-composite: xor;}
+/* 32 webkit-composite-destination-out */
+#t32{width: 60px; height: 40px; background: #000; -webkit-mask-image: linear-gradient(to right, #000 60%, transparent 60%), linear-gradient(to bottom, #000 60%, transparent 60%); -webkit-mask-composite: destination-out;}
+/* 33 layers-none-then-image */
+#t33{width: 60px; height: 40px; background: #000; mask-image: none, url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-repeat: no-repeat;}
+/* 34 mode-luminance-gradient */
+#t34{width: 60px; height: 40px; background: #000; mask-image: linear-gradient(to right, #fff, #000); mask-mode: luminance;}
+/* 35 mode-luminance-image */
+#t35{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><rect width='20' height='20' fill='white'/><circle cx='10' cy='10' r='5' fill='black'/></svg>"); mask-mode: luminance; mask-repeat: no-repeat;}
+/* 36 mode-alpha-explicit-image-gray */
+#t36{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><rect width='20' height='20' fill='%23808080'/></svg>"); mask-mode: alpha; mask-repeat: no-repeat;}
+/* 37 mode-match-source */
+#t37{width: 60px; height: 40px; background: #000; mask-image: linear-gradient(to right, #fff, #000), url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><rect width='20' height='20' fill='white'/><circle cx='10' cy='10' r='5' fill='black'/></svg>"); mask-mode: match-source; mask-repeat: no-repeat;}
+/* 38 shorthand-mask */
+#t38{width: 60px; height: 40px; background: #000; mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>") 50% 50% / 50% no-repeat;}
+/* 39 shorthand-webkit-mask */
+#t39{width: 60px; height: 40px; background: #000; -webkit-mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>") 50% 50% / 50% no-repeat;}
+/* 40 shorthand-two-layers */
+#t40{width: 60px; height: 40px; background: #000; mask: linear-gradient(to right, #000 60%, transparent 60%), linear-gradient(to bottom, #000 60%, transparent 60%) subtract;}
+/* 41 alias-webkit-longhands */
+#t41{width: 60px; height: 40px; background: #000; -webkit-mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); -webkit-mask-size: 30px; -webkit-mask-position: 5px 5px; -webkit-mask-repeat: no-repeat;}
+/* 42 alias-standard-longhands */
+#t42{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-size: 30px; mask-position: 5px 5px; mask-repeat: no-repeat;}
+/* 43 alias-mixed-later-wins */
+#t43{width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); -webkit-mask-image: none; mask-repeat: no-repeat;}
+/* 44 alias-mixed-order-reverse */
+#t44{width: 60px; height: 40px; background: #000; -webkit-mask-image: none; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-repeat: no-repeat;}
+/* 45 pseudo-before */
+#t45::before{content: ""; display: block; width: 60px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-repeat: no-repeat; mask-size: 50%;}
+/* 46 pseudo-after-webkit */
+#t46::after{content: ""; display: block; width: 60px; height: 40px; background: #000; -webkit-mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); -webkit-mask-repeat: no-repeat; -webkit-mask-position: 52% 52%; -webkit-mask-size: 65%;}
+/* 47 pseudo-inline-block */
+#t47::before{content: ""; display: inline-block; width: 40px; height: 40px; background: #000; mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M0 0H20V8H8V20H0Z'/></svg>"); mask-size: 20px;}
+/* 48 descendants-masked */
+#t48{width: 80px; height: 50px; position: relative; mask-image: linear-gradient(to right, #000 50%, transparent 50%);} #t48 .k{position: absolute; left: 10px; top: 10px; width: 60px; height: 20px; background: #000;} #t48 .k2{position: absolute; left: 10px; top: 34px; width: 60px; height: 8px; background: #000; opacity: 0.5;}
+/* 49 shadow-border-radius-masked */
+#t49{margin: 8px; width: 60px; height: 40px; background: #000; border-radius: 12px; box-shadow: 0 0 0 4px #000; mask-image: linear-gradient(#000, #000);}
+/* 50 hit-test-masked-out */
+#t50{width: 60px; height: 40px; background: #000; mask-image: linear-gradient(to right, transparent 50%, #000 50%);}
+
+/* Obsidian: the rules after :root are copied byte for byte from app.css (the checkbox and search-input rules the tick, the
+   magnifier and the clear button need), with the variables filled in: Obsidian's sizes, black and white for the colours
+   because the shapes' ink is measured. */
+:root {
+  --checkbox-size: 18px; --checkbox-radius: 4px; --checkbox-border-color: #444; --checkbox-color: #000;
+  --checkbox-marker-color: #fff; --input-height: 30px; --search-icon-size: 18px; --search-icon-color: #000;
+  --size-4-2: 8px; --search-clear-button-size: 16px; --search-clear-button-color: #000; --anim-duration-fast: 0.08s;
+}
+.obs .w { position: absolute; left: 6px; top: 6px; width: 96px; height: 40px; }
+.obs input[type=search] { border: 1px solid #ccc; background: none; height: var(--input-height); box-sizing: border-box; }
+input[type=checkbox] {
+  -webkit-appearance: none;
+  appearance: none;
+  border-radius: var(--checkbox-radius);
+  border: 1px solid var(--checkbox-border-color);
+  flex-shrink: 0;
+  padding: 0;
+  margin: 0;
+  margin-inline-end: 6px;
+  width: var(--checkbox-size);
+  height: var(--checkbox-size);
+  position: relative;
+  transition: box-shadow 0.15s ease-in-out;
+}
+input[type=checkbox]:checked:after {
+  content: "";
+  top: -1px;
+  inset-inline-start: -1px;
+  position: absolute;
+  width: var(--checkbox-size);
+  height: var(--checkbox-size);
+  display: block;
+  background-color: var(--checkbox-marker-color);
+  -webkit-mask-position: 52% 52%;
+  -webkit-mask-size: 65%;
+  -webkit-mask-repeat: no-repeat;
+  -webkit-mask-image: url("data:image/svg+xml; utf8, <svg width=\"12px\" height=\"10px\" viewBox=\"0 0 12 8\" version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"><g stroke=\"none\" stroke-width=\"1\" fill=\"none\" fill-rule=\"evenodd\"><g transform=\"translate%28-4.000000, -6.000000%29\" fill=\"%23000000\"><path d=\"M8.1043257,14.0367999 L4.52468714,10.5420499 C4.32525014,10.3497722 4.32525014,10.0368095 4.52468714,9.8424863 L5.24777413,9.1439454 C5.44721114,8.95166768 5.77142411,8.95166768 5.97086112,9.1439454 L8.46638057,11.5903727 L14.0291389,6.1442083 C14.2285759,5.95193057 14.5527889,5.95193057 14.7522259,6.1442083 L15.4753129,6.84377194 C15.6747499,7.03604967 15.6747499,7.35003511 15.4753129,7.54129009 L8.82741268,14.0367999 C8.62797568,14.2290777 8.3037627,14.2290777 8.1043257,14.0367999\"></path></g></g></svg>");
+}
+input[type=checkbox]:checked {
+  background-color: var(--checkbox-color);
+  border-color: var(--checkbox-color);
+}
+.search-input-container {
+  position: relative;
+}
+.search-input-container:before {
+  top: calc((var(--input-height) - var(--search-icon-size)) / 2);
+  inset-inline-start: var(--size-4-2);
+  position: absolute;
+  content: '';
+  height: var(--search-icon-size);
+  width: var(--search-icon-size);
+  display: block;
+  background-color: var(--search-icon-color);
+  -webkit-mask-image: url("data:image/svg+xml,<svg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27 fill=%27none%27 stroke=%27currentColor%27 stroke-width=%272%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27><circle cx=%2711%27 cy=%2711%27 r=%278%27></circle><line x1=%2721%27 y1=%2721%27 x2=%2716.65%27 y2=%2716.65%27></line></svg>");
+  -webkit-mask-repeat: no-repeat;
+}
+.search-input-container input {
+  display: block;
+  width: 100%;
+  padding-inline-start: 36px;
+}
+.search-input-clear-button {
+  position: absolute;
+  background: transparent;
+  border-radius: 50%;
+  color: var(--search-clear-button-color);
+  cursor: var(--cursor);
+  top: 0px;
+  inset-inline-end: 2px;
+  bottom: 0px;
+  line-height: 0;
+  height: var(--input-height);
+  width: 28px;
+  margin: auto;
+  padding: 0 0;
+  text-align: center;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  transition: color var(--anim-duration-fast) ease-in-out;
+}
+.search-input-clear-button:after {
+  content: '';
+  height: var(--search-clear-button-size);
+  width: var(--search-clear-button-size);
+  display: block;
+  background-color: currentColor;
+  -webkit-mask-image: url("data:image/svg+xml,<svg viewBox=%270 0 12 12%27 fill=%27none%27 xmlns=%27http://www.w3.org/2000/svg%27%3E%3Cpath fill-rule=%27evenodd%27 clip-rule=%27evenodd%27 d=%27M6 12C9.31371 12 12 9.31371 12 6C12 2.68629 9.31371 0 6 0C2.68629 0 0 2.68629 0 6C0 9.31371 2.68629 12 6 12ZM3.8705 3.09766L6.00003 5.22718L8.12955 3.09766L8.9024 3.8705L6.77287 6.00003L8.9024 8.12955L8.12955 8.9024L6.00003 6.77287L3.8705 8.9024L3.09766 8.12955L5.22718 6.00003L3.09766 3.8705L3.8705 3.09766Z%27 fill=%27currentColor%27/></svg>");
+  -webkit-mask-repeat: no-repeat;
+}
+</style></head><body>
+<div class="c" id="c01" data-case="image-auto-repeat"><div class="t" id="t01"></div></div>
+<div class="c" id="c02" data-case="image-no-repeat"><div class="t" id="t02"></div></div>
+<div class="c" id="c03" data-case="image-repeat-x"><div class="t" id="t03"></div></div>
+<div class="c" id="c04" data-case="image-repeat-y"><div class="t" id="t04"></div></div>
+<div class="c" id="c05" data-case="image-space"><div class="t" id="t05"></div></div>
+<div class="c" id="c06" data-case="image-round"><div class="t" id="t06"></div></div>
+<div class="c" id="c07" data-case="size-px-pair"><div class="t" id="t07"></div></div>
+<div class="c" id="c08" data-case="size-cover"><div class="t" id="t08"></div></div>
+<div class="c" id="c09" data-case="size-contain"><div class="t" id="t09"></div></div>
+<div class="c" id="c10" data-case="size-percent-one"><div class="t" id="t10"></div></div>
+<div class="c" id="c11" data-case="size-auto-px"><div class="t" id="t11"></div></div>
+<div class="c" id="c12" data-case="position-center"><div class="t" id="t12"></div></div>
+<div class="c" id="c13" data-case="position-right-bottom"><div class="t" id="t13"></div></div>
+<div class="c" id="c14" data-case="position-px"><div class="t" id="t14"></div></div>
+<div class="c" id="c15" data-case="position-percent"><div class="t" id="t15"></div></div>
+<div class="c" id="c16" data-case="position-edge-offset"><div class="t" id="t16"></div></div>
+<div class="c" id="c17" data-case="position-repeat-offset"><div class="t" id="t17"></div></div>
+<div class="c" id="c18" data-case="origin-clip-content"><div class="t" id="t18"></div></div>
+<div class="c" id="c19" data-case="origin-content-clip-border"><div class="t" id="t19"></div></div>
+<div class="c" id="c20" data-case="origin-padding-clip-padding"><div class="t" id="t20"></div></div>
+<div class="c" id="c21" data-case="image-viewbox-only"><div class="t" id="t21"></div></div>
+<div class="c" id="c22" data-case="image-relative-url"><div class="t" id="t22"></div></div>
+<div class="c" id="c23" data-case="gradient-linear-fade"><div class="t" id="t23"></div></div>
+<div class="c" id="c24" data-case="gradient-radial"><div class="t" id="t24"></div></div>
+<div class="c" id="c25" data-case="gradient-repeating-stripes"><div class="t" id="t25"></div></div>
+<div class="c" id="c26" data-case="gradient-tiled"><div class="t" id="t26"></div></div>
+<div class="c" id="c27" data-case="layers-add"><div class="t" id="t27"></div></div>
+<div class="c" id="c28" data-case="composite-subtract"><div class="t" id="t28"></div></div>
+<div class="c" id="c29" data-case="composite-intersect"><div class="t" id="t29"></div></div>
+<div class="c" id="c30" data-case="composite-exclude"><div class="t" id="t30"></div></div>
+<div class="c" id="c31" data-case="webkit-composite-xor"><div class="t" id="t31"></div></div>
+<div class="c" id="c32" data-case="webkit-composite-destination-out"><div class="t" id="t32"></div></div>
+<div class="c" id="c33" data-case="layers-none-then-image"><div class="t" id="t33"></div></div>
+<div class="c" id="c34" data-case="mode-luminance-gradient"><div class="t" id="t34"></div></div>
+<div class="c" id="c35" data-case="mode-luminance-image"><div class="t" id="t35"></div></div>
+<div class="c" id="c36" data-case="mode-alpha-explicit-image-gray"><div class="t" id="t36"></div></div>
+<div class="c" id="c37" data-case="mode-match-source"><div class="t" id="t37"></div></div>
+<div class="c" id="c38" data-case="shorthand-mask"><div class="t" id="t38"></div></div>
+<div class="c" id="c39" data-case="shorthand-webkit-mask"><div class="t" id="t39"></div></div>
+<div class="c" id="c40" data-case="shorthand-two-layers"><div class="t" id="t40"></div></div>
+<div class="c" id="c41" data-case="alias-webkit-longhands"><div class="t" id="t41"></div></div>
+<div class="c" id="c42" data-case="alias-standard-longhands"><div class="t" id="t42"></div></div>
+<div class="c" id="c43" data-case="alias-mixed-later-wins"><div class="t" id="t43"></div></div>
+<div class="c" id="c44" data-case="alias-mixed-order-reverse"><div class="t" id="t44"></div></div>
+<div class="c" id="c45" data-case="pseudo-before"><div class="t" id="t45"></div></div>
+<div class="c" id="c46" data-case="pseudo-after-webkit"><div class="t" id="t46"></div></div>
+<div class="c" id="c47" data-case="pseudo-inline-block"><div class="t" id="t47"></div></div>
+<div class="c" id="c48" data-case="descendants-masked"><div class="t" id="t48"><div class="k"></div><div class="k2"></div></div></div>
+<div class="c" id="c49" data-case="shadow-border-radius-masked"><div class="t" id="t49"></div></div>
+<div class="c" id="c50" data-case="hit-test-masked-out"><div class="t" id="t50"></div></div>
+<div class="c obs" id="c51" data-case="obsidian-checkbox-checked"><div class="w"><input type="checkbox" id="t51" checked></div></div>
+<div class="c obs" id="c52" data-case="obsidian-checkbox-unchecked"><div class="w"><input type="checkbox" id="t52"></div></div>
+<div class="c obs" id="c53" data-case="obsidian-search-icon"><div class="w"><div class="search-input-container" id="t53"><input type="search"></div></div></div>
+<div class="c obs" id="c54" data-case="obsidian-search-clear-button"><div class="w"><div class="search-input-container" id="t54"><input type="search"><div class="search-input-clear-button" id="u54"></div></div></div></div>
+</body></html>

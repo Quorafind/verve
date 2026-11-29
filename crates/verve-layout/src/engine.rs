@@ -1264,6 +1264,8 @@ fn calm(old: &crate::props::BoxProps, new: &crate::props::BoxProps) -> bool {
     let clip_kept = !old.clips() || old.paint.same_corners(&new.paint);
     clip_kept
         && old.opacity == new.opacity
+        && old.paint.mask.is_none()
+        && new.paint.mask.is_none()
         && old.input.visible == new.input.visible
         && old.paint.outline.is_none()
         && new.paint.outline.is_none()

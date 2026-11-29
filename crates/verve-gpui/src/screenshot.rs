@@ -20,7 +20,7 @@ use verve_dom::{NodeId, Rect};
 use verve_layout::{DisplayList, ImageKey, ImageTable, Rgba, gradient_line};
 
 use crate::plan::{self, Command, Paint as Fill, Shape};
-use crate::raster;
+use crate::{masked, raster};
 
 /// Draws `list` into a `width` x `height` picture over `background` (`None` is transparent), with
 /// the containers scrolled to the offsets the list holds except where `offset_of` says otherwise.
@@ -45,18 +45,8 @@ pub fn render_with(
     if let Some([r, g, b, a]) = background {
         picture.fill(Color::from_rgba(r, g, b, a)?);
     }
-    let mut painter = Painter {
-        picture,
-        list,
-        images,
-        pages: Vec::new(),
-        vectors: Default::default(),
-        rasters: Default::default(),
-        mask: None,
-    };
-    for command in &plan::plan(list, offset_of).commands {
-        painter.draw(command);
-    }
+    let mut painter = Painter::over(picture, list, images);
+    painter.run(&plan::plan(list, offset_of).commands);
     Some(painter.picture)
 }
 
@@ -92,8 +82,8 @@ pub fn write(
     std::fs::write(path, bytes).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-struct Painter<'a> {
-    picture: Pixmap,
+pub(crate) struct Painter<'a> {
+    pub(crate) picture: Pixmap,
     list: &'a DisplayList,
     images: &'a ImageTable,
     /// The page's pictures made into pixmaps so far, by key and frame.
@@ -106,7 +96,50 @@ struct Painter<'a> {
     mask: Option<(Rect, Mask)>,
 }
 
-impl Painter<'_> {
+impl<'a> Painter<'a> {
+    /// A painter drawing onto `picture`.
+    pub(crate) fn over(picture: Pixmap, list: &'a DisplayList, images: &'a ImageTable) -> Self {
+        Painter {
+            picture,
+            list,
+            images,
+            pages: Vec::new(),
+            vectors: Default::default(),
+            rasters: Default::default(),
+            mask: None,
+        }
+    }
+
+    /// Draws `commands` in order; a mask group is made into a picture and laid on.
+    pub(crate) fn run(&mut self, commands: &[Command]) {
+        let mut at = 0;
+        while at < commands.len() {
+            if let Shape::MaskBegin(mask) = &commands[at].shape {
+                let len = masked::group_len(&commands[at..]);
+                if let Some(baked) = masked::bake(
+                    self.list,
+                    self.images,
+                    &commands[at + 1..at + len],
+                    mask,
+                    1.,
+                ) {
+                    self.picture.draw_pixmap(
+                        baked.x,
+                        baked.y,
+                        baked.pixmap.as_ref(),
+                        &PixmapPaint::default(),
+                        Transform::identity(),
+                        None,
+                    );
+                }
+                at += len + 1;
+                continue;
+            }
+            self.draw(&commands[at]);
+            at += 1;
+        }
+    }
+
     fn draw(&mut self, command: &Command) {
         let mask = command.clip.and_then(|clip| self.mask_of(clip));
         match &command.shape {
@@ -153,7 +186,7 @@ impl Painter<'_> {
                 *color,
                 mask.as_ref(),
             ),
-            Shape::Shadow { .. } => {}
+            Shape::Shadow { .. } | Shape::MaskBegin(_) | Shape::MaskEnd => {}
             // The software painter has no fonts: a line through text is a plain bar, and the
             // text itself is left out.
             Shape::Decoration { bounds, color, .. } => {
@@ -545,6 +578,102 @@ mod tests {
     fn pixel(picture: &Pixmap, x: u32, y: u32) -> [u8; 4] {
         let pixel = picture.pixel(x, y).expect("a pixel");
         [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()]
+    }
+
+    fn mask_page(layers: Vec<verve_layout::MaskLayer>) -> DisplayList {
+        list(vec![
+            PaintItem::PushMask(std::sync::Arc::new(verve_layout::MaskItem {
+                bounds: Rect::new(0., 0., 40., 10.),
+                scrolls: Vec::new(),
+                layers,
+            })),
+            PaintItem::Box {
+                node: 1,
+                bounds: Rect::new(0., 0., 40., 10.),
+                radii: [0.; 4],
+                background: vec![ListFill::Color([0., 0., 0., 1.])],
+                border: Border::NONE,
+                shadows: Vec::new(),
+            },
+            PaintItem::PopMask,
+        ])
+    }
+
+    fn fade_out(composite: verve_layout::Composite, luminance: bool) -> verve_layout::MaskLayer {
+        let opaque = if luminance { [1.; 4] } else { [0., 0., 0., 1.] };
+        verve_layout::MaskLayer {
+            fills: vec![ListFill::Linear {
+                angle: 90.,
+                stops: vec![(opaque, 0.), ([0.; 4], 1.)],
+            }],
+            composite,
+            luminance,
+        }
+    }
+
+    fn shown(page: &DisplayList, x: u32) -> u8 {
+        let picture = render(page, (40, 10), Some([1.; 4]), &|_| None).unwrap();
+        255 - pixel(&picture, x, 5)[0]
+    }
+
+    #[test]
+    fn a_mask_lets_the_box_show_where_it_covers_and_a_layer_less_mask_shows_nothing() {
+        use verve_layout::Composite::{Add, DestinationOut, Exclude, Intersect, Subtract};
+        // A black box on white, masked by a fade from opaque on the left to clear on the right.
+        let fade = mask_page(vec![fade_out(Add, false)]);
+        assert!(shown(&fade, 2) > 225, "{}", shown(&fade, 2));
+        assert!(shown(&fade, 37) < 20, "{}", shown(&fade, 37));
+        // The same fade as luminance (white to transparent white): the box shows as much.
+        let lum = mask_page(vec![fade_out(Add, true)]);
+        assert!(shown(&lum, 2) > 200 && shown(&lum, 37) < 20);
+        assert_eq!(shown(&mask_page(Vec::new()), 20), 0);
+        // The fade over a solid layer: add shows everything, subtract nothing, intersect the fade,
+        // and exclude and destination-out the opposite fade.
+        let solid = verve_layout::MaskLayer {
+            fills: vec![ListFill::Color([0., 0., 0., 1.])],
+            composite: Add,
+            luminance: false,
+        };
+        let with = |composite| mask_page(vec![fade_out(composite, false), solid.clone()]);
+        let at = |composite, x| shown(&with(composite), x);
+        assert!(at(Add, 2) > 225 && at(Add, 37) > 225);
+        assert!(at(Subtract, 2) < 20 && at(Subtract, 37) < 20);
+        assert!(at(Intersect, 2) > 225 && at(Intersect, 37) < 20);
+        assert!(at(Exclude, 2) < 20 && at(Exclude, 37) > 225);
+        assert!(at(DestinationOut, 2) < 20 && at(DestinationOut, 37) > 225);
+    }
+
+    #[test]
+    fn a_mask_made_of_a_picture_shows_the_box_where_the_picture_is() {
+        // A 1x1 opaque picture as a 20x10 tile, once: the left half of a 40x10 box shows.
+        let key = ImageKey(8);
+        let table = table_of(key, 1, &[0, 0, 0, 255]);
+        let layer = verve_layout::MaskLayer {
+            fills: vec![ListFill::Picture {
+                image: key,
+                area: Rect::new(0., 0., 40., 10.),
+                tile: Rect::new(0., 0., 20., 10.),
+                step: [20., 10.],
+                count: [1, 1],
+                frame: 0,
+            }],
+            composite: verve_layout::Composite::Add,
+            luminance: false,
+        };
+        let page = mask_page(vec![layer]);
+        let picture = render_with(&page, &table, (40, 10), Some([1.; 4]), &|_| None).unwrap();
+        assert_eq!(pixel(&picture, 5, 5), [0, 0, 0, 255]);
+        assert_eq!(pixel(&picture, 35, 5), [255, 255, 255, 255]);
+        // Without the picture in the table the layer shows nothing, and so does the box.
+        let missing = render_with(
+            &page,
+            &ImageTable::default(),
+            (40, 10),
+            Some([1.; 4]),
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(pixel(&missing, 5, 5), [255, 255, 255, 255]);
     }
 
     #[test]

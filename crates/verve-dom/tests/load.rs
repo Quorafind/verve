@@ -1212,3 +1212,28 @@ fn xhr_does_not_go_through_the_fetch_the_page_replaced() {
     page.finish_loading();
     assert_eq!(page.log(), ["xhr:7"]);
 }
+
+#[test]
+fn a_picture_a_style_names_is_fetched_even_when_the_embedder_asked_for_requests_first() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'></svg>";
+    let mut page = page(&[("m.svg", svg)]);
+    let html = "<div style='width:9px;height:9px;mask-image:url(m.svg)'></div>";
+    page.document
+        .load_html(&mut page.runtime, "app://page/p.html", html);
+    page.finish_loading();
+    page.document.update();
+    // What the embedder takes is for it; the picture stays for the loader.
+    assert!(
+        (page.document.take_requests().into_iter())
+            .all(|r| !matches!(r, verve_dom::Request::Image(_)))
+    );
+    assert!(page.document.is_loading());
+    page.finish_loading();
+    assert!(
+        page.document
+            .update()
+            .snapshot
+            .images
+            .contains_key("app://page/m.svg")
+    );
+}

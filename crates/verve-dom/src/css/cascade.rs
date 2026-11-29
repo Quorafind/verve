@@ -1074,6 +1074,7 @@ fn resolve_variables(style: &mut Style, inherited: &Style) {
                         "transition"
                             | "animation"
                             | "background"
+                            | "mask"
                             | "list-style"
                             | "margin"
                             | "padding"

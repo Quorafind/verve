@@ -672,3 +672,26 @@ fn the_font_property_reads_back_a_family_as_css_writes_it() {
         assert_eq!(p.eval("g.font"), "12px \"Fira Code\", -apple-system, serif");
     });
 }
+
+#[test]
+fn a_mask_image_is_asked_for_on_an_element_and_on_generated_boxes() {
+    on_page(|| {
+        let mut p = page();
+        p.eval(
+            "document.head.insertAdjacentHTML('beforeend', '<style>\
+             #b::before{content:\"\";mask-image:url(https://cdn.test/before.svg)}\
+             #b::after{content:\"\";-webkit-mask:url(\"https://cdn.test/after.svg\") center/contain no-repeat}</style>');
+             document.body.insertAdjacentHTML('beforeend', '<div id=a style=\"-webkit-mask-image:url(https://cdn.test/a.svg)\"></div><div id=b></div>')",
+        );
+        let mut asked = p.image_requests();
+        asked.sort();
+        assert_eq!(
+            asked,
+            [
+                "https://cdn.test/a.svg",
+                "https://cdn.test/after.svg",
+                "https://cdn.test/before.svg"
+            ]
+        );
+    });
+}

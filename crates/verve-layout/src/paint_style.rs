@@ -13,6 +13,7 @@ use verve_dom::{NodeId, Snapshot};
 use crate::background::{Layer, read_layers};
 use crate::display_list::{Border, BorderLine, Fill, ImageKey, RasterSpec, Rgba, Shadow};
 use crate::gradient::{Gradient, gradient_line};
+use crate::mask::MaskStyle;
 use crate::shadow;
 use crate::value::{Dim, Units, length_percent, pixels, words};
 
@@ -41,6 +42,8 @@ pub(crate) struct Paint {
     radii: [(Dim, Dim); 4],
     pub shadows: Vec<Shadow>,
     pub outline: Option<Outline>,
+    /// The box's `mask-image`, if it has one.
+    pub mask: Option<MaskStyle>,
 }
 
 impl Paint {
@@ -53,6 +56,7 @@ impl Paint {
             radii: [(Dim::Px(0.), Dim::Px(0.)); 4],
             shadows: Vec::new(),
             outline: None,
+            mask: None,
         }
     }
 
@@ -89,6 +93,7 @@ impl Paint {
             radii,
             shadows,
             outline: outline(&text, units, color),
+            mask: MaskStyle::read(snapshot, node, color, units),
         }
     }
 
@@ -169,7 +174,7 @@ fn resolve(dim: Dim, basis: f32) -> f32 {
     }
 }
 
-fn fill_of(layer: &Gradient, size: [f32; 2], rasters: &mut Vec<RasterSpec>) -> Fill {
+pub(crate) fn fill_of(layer: &Gradient, size: [f32; 2], rasters: &mut Vec<RasterSpec>) -> Fill {
     if let Some(fill) = linear_fill(layer, size) {
         return fill;
     }
@@ -319,6 +324,7 @@ mod tests {
             radii,
             shadows: Vec::new(),
             outline: None,
+            mask: None,
         }
     }
 

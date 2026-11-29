@@ -29,6 +29,7 @@ mod input;
 pub(crate) mod inspector;
 pub mod keymap;
 mod link;
+mod masked;
 mod menu;
 mod native;
 mod picker;
