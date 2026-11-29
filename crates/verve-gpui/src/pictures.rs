@@ -20,8 +20,11 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use gpui::RenderImage;
-use verve_layout::{ImageFrames, ImageKey, ImageTable, RasterSpec, VectorSpec, canvas_slot};
+use verve_layout::{
+    DisplayList, ImageFrames, ImageKey, ImageTable, RasterSpec, VectorSpec, canvas_slot,
+};
 
+use crate::plan::{Command, MaskPlan, Shape};
 use crate::raster;
 
 /// The pictures of one window.
@@ -31,10 +34,20 @@ pub(crate) struct Pictures {
     by_page: HashMap<ImageKey, (Arc<ImageFrames>, Picture)>,
     /// SVG pictures by key and the size in pixels they were drawn at.
     by_vector: HashMap<(ImageKey, u32, u32), Picture>,
+    /// Mask groups made into pictures, by what they were made from, and whether a frame drew them.
+    by_mask: HashMap<u64, (Option<Baked>, bool)>,
     table: Arc<ImageTable>,
     retired: Vec<Arc<RenderImage>>,
     /// What the window's pictures tell the memory trace, when `VERVE_TRACE_MEMORY` is on.
     mem: Option<verve_electron::memtrace::Source>,
+}
+
+/// A mask group as GPUI's picture, and where its top left is in device pixels.
+#[derive(Clone)]
+pub(crate) struct Baked {
+    pub image: Arc<RenderImage>,
+    pub x: i32,
+    pub y: i32,
 }
 
 struct Picture {
@@ -75,6 +88,48 @@ impl Pictures {
             }),
         };
         shown(picture, opacity, &mut self.retired)
+    }
+
+    /// The picture of a mask group (see [`crate::masked`]) for a window at `scale`: made when
+    /// none was made from the same shapes, mask, pictures and scale, kept while frames draw it.
+    pub(crate) fn masked(
+        &mut self,
+        list: &DisplayList,
+        (mask, group): (&MaskPlan, &[Command]),
+        scale: f32,
+    ) -> Option<Baked> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        // The text of the group is not part of the picture.
+        let shapes: Vec<&Command> = group
+            .iter()
+            .filter(|command| !matches!(command.shape, Shape::Glyphs { .. }))
+            .collect();
+        format!("{mask:?}{shapes:?}").hash(&mut hasher);
+        scale.to_bits().hash(&mut hasher);
+        Arc::as_ptr(&self.table).hash(&mut hasher);
+        let key = hasher.finish();
+        let made = self.by_mask.entry(key).or_insert_with(|| {
+            let baked =
+                crate::masked::bake(list, &self.table, group, mask, scale).and_then(|baked| {
+                    let (width, height) = (baked.pixmap.width(), baked.pixmap.height());
+                    let mut bytes = baked.pixmap.take();
+                    // Premultiplied RGBA to the straight-alpha BGRA of GPUI's sprites.
+                    verve_dom::canvas::unpremultiply(&mut bytes);
+                    for pixel in bytes.chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                    }
+                    let image = image::RgbaImage::from_raw(width, height, bytes)?;
+                    Some(Baked {
+                        image: Arc::new(RenderImage::new(vec![image::Frame::new(image)])),
+                        x: baked.x,
+                        y: baked.y,
+                    })
+                });
+            (baked, false)
+        });
+        made.1 = true;
+        made.0.clone()
     }
 
     /// The pictures the page has decoded, as of now.
@@ -193,6 +248,13 @@ impl Pictures {
     /// The frame was drawn: the pictures it did not draw are given up.
     pub(crate) fn end_frame(&mut self) {
         let retired = &mut self.retired;
+        self.by_mask.retain(|_, (baked, drawn)| {
+            let keep = std::mem::take(drawn);
+            if !keep && let Some(baked) = baked.take() {
+                retired.push(baked.image);
+            }
+            keep
+        });
         self.by_gradient
             .retain(|_, picture| picture.keep(retired, 0));
         // A drawing of a size or a text that a frame did not draw is no use to the next.
