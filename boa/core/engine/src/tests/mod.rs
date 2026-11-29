@@ -18,6 +18,7 @@ mod operators;
 mod promise;
 mod reentrant;
 mod rope;
+mod sampling;
 mod spread;
 mod to_string;
 

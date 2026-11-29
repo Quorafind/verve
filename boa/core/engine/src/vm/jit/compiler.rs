@@ -960,8 +960,9 @@ impl Translator<'_> {
         self.b.block_params(join)[0]
     }
 
-    /// `IncrementLoopIteration`: unless an interrupt is asked for or the loop limit is reached
-    /// (which [`jit_step`] turns into the interpreter's errors), counts the iteration.
+    /// `IncrementLoopIteration`: unless an interrupt or a sample of the stack is asked for or the
+    /// loop limit is reached (which [`jit_step`] serves as the interpreter does: the errors, the
+    /// sample), counts the iteration.
     fn loop_iteration(&mut self, pc: u32, next: u32) {
         let slow = self.slow_block(pc, &[next]);
         let flag = self

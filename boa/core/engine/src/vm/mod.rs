@@ -8,7 +8,6 @@ use crate::{
     Context, JsError, JsExpect, JsNativeError, JsObject, JsResult, JsString, JsValue, Module,
     builtins::promise::{PromiseCapability, ResolvingFunctions},
     environments::EnvironmentStack,
-    error::RuntimeLimitError,
     object::JsFunction,
     object::shape::{WeakShape, slot::Slot},
     realm::Realm,
@@ -37,6 +36,7 @@ pub(crate) use {
 };
 
 pub use runtime_limits::RuntimeLimits;
+pub use sampling::{JsProfile, ProfileSnapshot, SampleHandle};
 pub use {
     call_frame::{CallFrame, GeneratorResumeKind},
     code_block::CodeBlock,
@@ -53,6 +53,7 @@ mod inline_cache;
 mod runtime_limits;
 
 pub(crate) mod opcode;
+pub(crate) mod sampling;
 pub(crate) mod shadow_stack;
 
 #[cfg(feature = "jit")]
@@ -91,9 +92,15 @@ pub struct Vm {
     pub(crate) pending_exception: Option<JsError>,
     pub(crate) runtime_limits: RuntimeLimits,
 
-    /// Set by another thread to stop what is running; see
-    /// [`Context::interrupt_handle`](crate::Context::interrupt_handle).
-    pub(crate) interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// What other threads ask of what is running: to stop
+    /// ([`Context::interrupt_handle`](crate::Context::interrupt_handle)), or for a sample of the
+    /// stack ([`Context::sample_handle`](crate::Context::sample_handle)). Made when a handle is
+    /// first asked for.
+    pub(crate) requests: Option<std::sync::Arc<sampling::Requests>>,
+
+    /// Counts the samples asked for, once a profile is started
+    /// ([`Context::start_js_profile`](crate::Context::start_js_profile)).
+    pub(crate) sampler: Option<Box<sampling::Sampler>>,
 
     /// This is used to assign a native (rust) function as the active function,
     /// because we don't push a frame for them.
@@ -497,7 +504,8 @@ impl Vm {
             return_value: JsValue::undefined(),
             pending_exception: None,
             runtime_limits: RuntimeLimits::default(),
-            interrupt: None,
+            requests: None,
+            sampler: None,
             native_active_function: None,
             host_call_depth: 0,
             construct_prototype_slot: None,
@@ -668,6 +676,11 @@ impl Vm {
     pub(crate) fn frame_mut(&mut self) -> &mut CallFrame {
         // SAFETY: `frames` always contains at least the dummy frame.
         unsafe { self.frames.last_mut().unwrap_unchecked() }
+    }
+
+    /// The word other threads set their requests in, made on first use.
+    pub(crate) fn requests(&mut self) -> &std::sync::Arc<sampling::Requests> {
+        self.requests.get_or_insert_with(std::sync::Arc::default)
     }
 
     pub(crate) fn push_frame(&mut self, mut frame: CallFrame) {
@@ -1090,9 +1103,11 @@ impl Context {
     }
 
     pub(crate) fn run(&mut self) -> CompletionRecord {
-        // The outermost run is where the native stack a script takes is counted from.
+        // The outermost run is where the native stack a script takes is counted from, and
+        // samples asked for before it are not its own.
         if self.vm.run_depth == 0 {
             self.vm.native_stack_base = native_stack_position();
+            self.drop_idle_samples();
         }
         self.vm.run_depth += 1;
         let record = self.run_loop();
@@ -1157,15 +1172,15 @@ impl Context {
         None
     }
 
-    /// Throws, uncatchably, when the host has asked for what is running to stop — and clears the
-    /// request, so what runs next runs.
+    /// A safe point: throws, uncatchably, when the host has asked for what is running to stop —
+    /// and clears the request, so what runs next runs — and takes the sample of the stack a
+    /// profiler asked for. Nothing asked costs one relaxed load.
     #[inline]
-    pub(crate) fn check_interrupt(&self) -> JsResult<()> {
-        if let Some(flag) = &self.vm.interrupt
-            && flag.load(std::sync::atomic::Ordering::Relaxed)
-            && flag.swap(false, std::sync::atomic::Ordering::Relaxed)
+    pub(crate) fn check_interrupt(&mut self) -> JsResult<()> {
+        if let Some(requests) = &self.vm.requests
+            && requests.flags.load(std::sync::atomic::Ordering::Relaxed) != 0
         {
-            return Err(RuntimeLimitError::Interrupted.into());
+            return self.serve_requests();
         }
         Ok(())
     }
@@ -1181,7 +1196,7 @@ impl Context {
 
     /// Checks if we haven't exceeded the defined runtime limits.
     #[inline]
-    pub(crate) fn check_runtime_limits(&self) -> JsResult<()> {
+    pub(crate) fn check_runtime_limits(&mut self) -> JsResult<()> {
         self.check_interrupt()?;
         if self.runtime_limits_exceeded() {
             return Err(Self::stack_overflow());
