@@ -243,7 +243,9 @@ impl Document {
     }
 
     /// The state with its rects up to date: what a read of a rect goes through.
+    #[track_caller]
     pub(crate) fn laid(&self) -> Ref<'_, State> {
+        let _cause = verve::timing::cause_at(std::panic::Location::caller());
         refresh_rects(&self.state);
         self.state.borrow()
     }
@@ -329,7 +331,9 @@ pub(crate) fn fragments_of(context: &Context, node: NodeId) -> Option<Vec<Rect>>
 
 /// The state of `context`'s document with its rects up to date: what a read of a rect goes
 /// through.
+#[track_caller]
 pub(crate) fn fresh(context: &Context) -> Shared {
+    let _cause = verve::timing::cause_at(std::panic::Location::caller());
     let state = shared(context);
     refresh_rects(&state);
     state
@@ -338,7 +342,9 @@ pub(crate) fn fresh(context: &Context) -> Shared {
 /// The state with what the document's changes move up to date, and what a scroll moves not: for
 /// a read of what a scroll leaves as it was (`scrollTop`, `client*`, `offset*`, the extents, a
 /// question the engine answers itself).
+#[track_caller]
 pub(crate) fn fresh_unscrolled(context: &Context) -> Shared {
+    let _cause = verve::timing::cause_at(std::panic::Location::caller());
     let state = shared(context);
     refresh(&state);
     state

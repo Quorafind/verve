@@ -14,6 +14,7 @@ use std::time::Instant;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static SINK: OnceLock<fn(&ScriptRun)> = OnceLock::new();
+static TICK: OnceLock<fn()> = OnceLock::new();
 /// What the main process's thread has read: count, bytes, microseconds.
 static MAIN_FILES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -21,6 +22,42 @@ static MAIN_FILES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub fn enable(sink: fn(&ScriptRun)) {
     if SINK.set(sink).is_ok() {
         ON.store(true, Ordering::Release);
+    }
+}
+
+/// `tick` is called on a thread that asked with [`tick_at`], when a span ends after the time.
+pub fn set_tick(tick: fn()) {
+    let _ = TICK.set(tick);
+}
+
+/// Asks for the tick once a span ends after `at`, on this thread.
+pub fn tick_at(at: Instant) {
+    TICK_AT.set(Some(at));
+}
+
+/// Marks what forces the style and layout that follow, until it drops. The outermost one counts.
+pub struct Cause;
+
+/// The forcing read is at `at` (the caller of a `#[track_caller]` function).
+pub fn cause_at(at: &'static std::panic::Location<'static>) -> Option<Cause> {
+    set_cause(Some((at.file(), at.line())))
+}
+
+/// The forcing read is called `name`.
+pub fn cause_named(name: &'static str) -> Option<Cause> {
+    set_cause(Some((name, 0)))
+}
+
+fn set_cause(cause: Option<(&'static str, u32)>) -> Option<Cause> {
+    (enabled() && CAUSE.get().is_none()).then(|| {
+        CAUSE.set(cause);
+        Cause
+    })
+}
+
+impl Drop for Cause {
+    fn drop(&mut self) {
+        CAUSE.set(None);
     }
 }
 
@@ -43,6 +80,8 @@ pub enum Account {
     Micro,
     /// Event listeners.
     Events,
+    /// `requestAnimationFrame` callbacks.
+    Frames,
     /// The rest of a turn: the host's own work (parsing HTML, loads, bindings).
     Turn,
     StyleForced,
@@ -57,7 +96,7 @@ pub enum Account {
     Idle,
 }
 
-const COUNT: usize = 13;
+const COUNT: usize = 14;
 /// The names of the accounts in the trace, in [`Account`]'s order.
 pub const NAMES: [&str; COUNT] = [
     "script",
@@ -65,6 +104,7 @@ pub const NAMES: [&str; COUNT] = [
     "timers",
     "micro",
     "events",
+    "frames",
     "turn",
     "style_forced",
     "style_frame",
@@ -75,6 +115,42 @@ pub const NAMES: [&str; COUNT] = [
     "idle",
 ];
 
+/// Things counted besides time.
+#[derive(Clone, Copy)]
+pub enum Counter {
+    /// Nodes a restyle took as changed, and as restyled.
+    StyleDirty,
+    StyleRestyled,
+    /// Restyles of the whole document.
+    StyleFull,
+    /// Boxes laid out, and layouts that rebuilt the box tree.
+    LayoutNodes,
+    LayoutFull,
+    ShapedRuns,
+    TimersFired,
+    FramesFired,
+}
+
+/// The names of the counters in the trace, in [`Counter`]'s order.
+pub const COUNTERS: [&str; 8] = [
+    "style_dirty",
+    "style_restyled",
+    "style_full",
+    "layout_nodes",
+    "layout_full",
+    "shaped_runs",
+    "timers_fired",
+    "frames_fired",
+];
+
+/// Adds `n` to a counter.
+#[inline]
+pub fn count(counter: Counter, n: usize) {
+    if enabled() {
+        LOCAL.with(|l| l.borrow_mut().acc.counts[counter as usize] += n as u64);
+    }
+}
+
 /// A thread's accounts since [`reset`].
 #[derive(Clone, Default)]
 pub struct Accounts {
@@ -82,6 +158,9 @@ pub struct Accounts {
     pub us: [u64; COUNT],
     pub n: [u64; COUNT],
     pub file_bytes: u64,
+    pub counts: [u64; 8],
+    /// Forced style and layout by what forced it: spans and own microseconds.
+    pub forced: Vec<(String, [u64; 2])>,
     /// Calls of `with_dom`, the way the page's bindings reach the document.
     pub host_calls: u64,
     /// Collections the thread's collector ran.
@@ -113,6 +192,10 @@ thread_local! {
     /// How many spans of script, timers, microtasks or events are running.
     static JS: Cell<u32> = const { Cell::new(0) };
     static HOST: Cell<u64> = const { Cell::new(0) };
+    /// What a script is asking for that forces style or layout: a name, or a source line.
+    static CAUSE: Cell<Option<(&'static str, u32)>> = const { Cell::new(None) };
+    /// When the host's tick is next due on this thread.
+    static TICK_AT: Cell<Option<Instant>> = const { Cell::new(None) };
     static MAIN: Cell<bool> = const { Cell::new(false) };
     static CACHE: Cell<&'static str> = const { Cell::new("off") };
     /// The last compile: microseconds and what the code cache did.
@@ -171,12 +254,13 @@ pub struct Span {
     name: Option<String>,
     bytes: u64,
     done: bool,
+    cause: Option<(&'static str, u32)>,
 }
 
 fn begin(account: Account, name: Option<String>) -> Span {
     if matches!(
         account,
-        Account::Script | Account::Timers | Account::Micro | Account::Events
+        Account::Script | Account::Timers | Account::Micro | Account::Events | Account::Frames
     ) {
         JS.set(JS.get() + 1);
     }
@@ -187,6 +271,9 @@ fn begin(account: Account, name: Option<String>) -> Span {
         name,
         bytes: 0,
         done: false,
+        cause: matches!(account, Account::StyleForced | Account::LayoutForced)
+            .then(|| CAUSE.get())
+            .flatten(),
     }
 }
 
@@ -239,7 +326,7 @@ impl Span {
         let own = total.saturating_sub(CHILD.replace(self.saved + total));
         if matches!(
             self.account,
-            Account::Script | Account::Timers | Account::Micro | Account::Events
+            Account::Script | Account::Timers | Account::Micro | Account::Events | Account::Frames
         ) {
             JS.set(JS.get() - 1);
         }
@@ -258,6 +345,29 @@ impl Span {
                     let row = &mut acc.ipc[at].1;
                     (row[0], row[1], row[2]) = (row[0] + 1, row[1] + total, row[2].max(total));
                 }
+                (Account::StyleForced | Account::LayoutForced, _) => {
+                    let what = match self.cause {
+                        Some((name, 0)) => name.to_owned(),
+                        Some((file, line)) => {
+                            let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+                            format!("{file}:{line}")
+                        }
+                        None => "other".to_owned(),
+                    };
+                    let kind = if matches!(self.account, Account::StyleForced) {
+                        "style"
+                    } else {
+                        "layout"
+                    };
+                    let key = format!("{kind}:{what}");
+                    let at = acc.forced.iter().position(|(k, _)| *k == key);
+                    let at = at.unwrap_or_else(|| {
+                        acc.forced.push((key, [0; 2]));
+                        acc.forced.len() - 1
+                    });
+                    acc.forced[at].1[0] += 1;
+                    acc.forced[at].1[1] += own;
+                }
                 (Account::File, name) => {
                     acc.file_bytes += self.bytes;
                     if let Some(name) = name {
@@ -272,6 +382,12 @@ impl Span {
         if matches!(self.account, Account::File) && MAIN.get() {
             for (slot, add) in MAIN_FILES.iter().zip([1, self.bytes, total]) {
                 slot.fetch_add(add, Ordering::Relaxed);
+            }
+        }
+        if TICK_AT.get().is_some_and(|at| Instant::now() >= at) {
+            TICK_AT.set(None);
+            if let Some(tick) = TICK.get() {
+                tick();
             }
         }
         (total, own)

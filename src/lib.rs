@@ -1034,6 +1034,7 @@ impl Runtime {
                 continue;
             };
             fired += 1;
+            timing::count(timing::Counter::TimersFired, 1);
             if let Err(error) = call(&mut self.context, &callback, &JsValue::undefined(), &args) {
                 report(&mut self.context, &error);
             }

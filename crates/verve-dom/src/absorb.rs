@@ -87,6 +87,12 @@ impl Document {
         let began = animation::restyle(state, &mut view.computed, &styler, &before, &restyled);
         restyled.extend(began);
         let dom = &state.dom;
+        if verve::timing::enabled() {
+            use verve::timing::{Counter, count};
+            count(Counter::StyleDirty, changes.nodes.len());
+            count(Counter::StyleRestyled, restyled.len());
+            count(Counter::StyleFull, usize::from(full));
+        }
         for id in restyled {
             if dom.exists(id) {
                 view.restyled.insert(id);

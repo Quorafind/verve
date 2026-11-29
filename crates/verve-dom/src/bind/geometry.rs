@@ -49,7 +49,9 @@ fn whole(value: f32) -> JsValue {
 }
 
 /// What the layout says of `id`, after it is brought up to date; `None` without a provider.
+#[track_caller]
 fn asked(context: &Context, id: NodeId) -> Option<Geometry> {
+    let _cause = verve::timing::cause_at(std::panic::Location::caller());
     let state = fresh(context);
     let hook = state.borrow().geometry_hook.clone()?;
     Some(hook(id))
