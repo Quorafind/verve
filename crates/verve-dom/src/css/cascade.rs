@@ -39,7 +39,7 @@ pub enum Origin {
 /// Where a declaration ranks in the cascade, lowest first: normal declarations from the user
 /// agent up to the inline style, then the `!important` ones the other way round. Between
 /// trees, the outer one wins a normal declaration and the inner one an important one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Precedence {
     /// The user agent's normal declarations.
     UserAgent,
@@ -294,9 +294,9 @@ impl Computed {
         // What the text nodes under a node all come to, the same inheritable part of it, held
         // with the parent so its address stays its own.
         let mut texts: HashMap<*const Style, (Arc<Style>, Arc<Style>)> = HashMap::new();
-        // The styles this pass made, by what is in them: elements that come out the same (the
-        // rows of a list) share one map. Nothing changes a map once it is shared.
-        let mut pool: HashMap<u64, Vec<Arc<Style>>> = HashMap::new();
+        // Whether an old style is the new one, by the two: the rows of a list are all compared
+        // with the same pair. Both are held, so that their addresses stay their own.
+        let mut compared: HashMap<(usize, usize), (Arc<Style>, Arc<Style>, bool)> = HashMap::new();
         // The `::marker` style of the list items that no rule is written for: it is a function of
         // the item's style, so the items that share a style share it.
         // The item's style is held with it, so that its address stands for it all the pass.
@@ -308,7 +308,7 @@ impl Computed {
                     pointer,
                     parts,
                 } = walk.styled(id, &inherited, Parts::Matching);
-                (intern(&mut pool, style), pointer, parts)
+                (style, pointer, parts)
             } else {
                 let (_, shared) = texts
                     .entry(Arc::as_ptr(&inherited))
@@ -316,7 +316,13 @@ impl Computed {
                 (Arc::clone(shared), false, Vec::new())
             };
             let old = self.styles.get(&id).cloned();
-            let same = old.as_ref().is_some_and(|old| **old == *style);
+            let same = old.as_ref().is_some_and(|old| {
+                Arc::ptr_eq(old, &style)
+                    || compared
+                        .entry((Arc::as_ptr(old) as usize, Arc::as_ptr(&style) as usize))
+                        .or_insert_with(|| (Arc::clone(old), Arc::clone(&style), **old == *style))
+                        .2
+            });
             // What the counters are counted from, so that a refresh that touched none of it does
             // not count them again.
             self.boxes.note_node(dom, id, old.as_deref(), &style);
@@ -346,7 +352,7 @@ impl Computed {
                 let found = parts.iter().position(|(found, _)| found == part);
                 let made = found
                     .filter(|_| rendered)
-                    .map(|at| intern(&mut pool, parts.swap_remove(at).1));
+                    .map(|at| intern(&mut walk.pool, parts.swap_remove(at).1));
                 if *part == PseudoElement::Marker && made.is_none() && item {
                     continue;
                 }
@@ -356,7 +362,10 @@ impl Computed {
                 let made = markers
                     .entry(Arc::as_ptr(&style))
                     .or_insert_with(|| {
-                        let marker = intern(&mut pool, walk.part_style(Vec::new(), &style));
+                        let marker = {
+                            let made = walk.part_style(Vec::new(), &style);
+                            intern(&mut walk.pool, made)
+                        };
                         (Arc::clone(&style), marker)
                     })
                     .1
@@ -639,7 +648,7 @@ fn style_along(dom: &Dom, styler: &Styler, id: NodeId, wanted: Parts) -> (Style,
         at = dom.flat_parent(node);
     }
     let mut walk = Walk::new(dom, styler, ROOT_FONT_SIZE);
-    let mut style = Style::new();
+    let mut style = Arc::new(Style::new());
     let mut part = Style::new();
     for node in chain.into_iter().rev() {
         // Only the element itself has a part the caller asked about.
@@ -653,12 +662,15 @@ fn style_along(dom: &Dom, styler: &Styler, id: NodeId, wanted: Parts) -> (Style,
             .map(|(_, part)| part)
             .unwrap_or_default();
     }
-    (style, part)
+    (
+        Arc::try_unwrap(style).unwrap_or_else(|shared| (*shared).clone()),
+        part,
+    )
 }
 
 /// Where a declaration ranks in the cascade, lowest first: its precedence, then the layer it
 /// is in, then the specificity of its selector, then the order of its rule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Rank {
     pub(super) precedence: Precedence,
     /// The layer's place as [`layer::key`] gives it.
@@ -700,6 +712,27 @@ struct Walk<'a> {
     /// What values came to, kept for the pass: a page says the same few hundred values over and
     /// over, and working one out is a parse.
     memo: Memo,
+    /// The styles of this pass, by what is in them: elements that come out the same (the rows of
+    /// a list) share one map. Nothing changes a map once it is shared.
+    pool: HashMap<u64, Vec<Arc<Style>>>,
+    /// What elements with the same parent style, the same declarations and nothing of their own
+    /// (no inline style) came to: they are the same style, worked out once. The parent's style is
+    /// held with it, so that its address stays its own.
+    shared: HashMap<Shared, (Arc<Style>, Arc<Style>, f32)>,
+}
+
+/// What a style made by [`Walk::compute`] depends on, for elements with no inline style.
+#[derive(PartialEq, Eq, Hash)]
+struct Shared {
+    /// The address of the style they inherit.
+    parent: usize,
+    /// The declarations that apply, by rank and address.
+    rules: Vec<(Rank, usize)>,
+    root: bool,
+    hidden: bool,
+    revert: bool,
+    /// The root font size's bits.
+    root_font_size: u32,
 }
 
 /// The computed text of colors and math functions already worked out in a pass.
@@ -713,7 +746,7 @@ struct Memo {
 /// What the cascade makes of a node: its style, whether the pointer being on it would make
 /// another rule apply, and the styles of those of its parts that are pseudo-elements.
 struct Styled {
-    style: Style,
+    style: Arc<Style>,
     pointer: bool,
     parts: Vec<(PseudoElement, Style)>,
 }
@@ -748,14 +781,16 @@ impl<'a> Walk<'a> {
             cache: MatchCache::default(),
             root_font_size,
             memo: Memo::default(),
+            pool: HashMap::new(),
+            shared: HashMap::new(),
         }
     }
 
     /// The style of one node from what it `inherited`, with those of its `wanted` parts.
-    fn styled(&mut self, id: NodeId, inherited: &Style, wanted: Parts) -> Styled {
+    fn styled(&mut self, id: NodeId, inherited: &Arc<Style>, wanted: Parts) -> Styled {
         let Some(node) = self.dom.get(id).filter(|node| node.is_element()) else {
             return Styled {
-                style: inheritable(inherited),
+                style: Arc::new(inheritable(inherited)),
                 pointer: false,
                 parts: Vec::new(),
             };
@@ -787,10 +822,37 @@ impl<'a> Walk<'a> {
             hidden: node.attr("hidden").is_some() && node.namespace == Namespace::Html,
             revert: styler.revert_layer || inline.iter().any(says_revert_layer),
         };
-        let (style, font_size) = self.compute(matched.element, inherited, cascading);
-        if root {
-            self.root_font_size = font_size;
-        }
+        let shared = inline.is_empty().then(|| Shared {
+            parent: Arc::as_ptr(inherited) as usize,
+            rules: matched
+                .element
+                .iter()
+                .map(|(rank, declaration)| (*rank, std::ptr::from_ref(*declaration) as usize))
+                .collect(),
+            root,
+            hidden: cascading.hidden,
+            revert: cascading.revert,
+            root_font_size: self.root_font_size.to_bits(),
+        });
+        let style = if let Some((_, style, font_size)) =
+            shared.as_ref().and_then(|key| self.shared.get(key))
+        {
+            if root {
+                self.root_font_size = *font_size;
+            }
+            Arc::clone(style)
+        } else {
+            let (style, font_size) = self.compute(matched.element, inherited, cascading);
+            if root {
+                self.root_font_size = font_size;
+            }
+            let style = intern(&mut self.pool, style);
+            if let Some(key) = shared {
+                self.shared
+                    .insert(key, (Arc::clone(inherited), Arc::clone(&style), font_size));
+            }
+            style
+        };
         let mut parts = Vec::new();
         for (part, mut declarations) in matched.parts {
             let wanted = match wanted {
