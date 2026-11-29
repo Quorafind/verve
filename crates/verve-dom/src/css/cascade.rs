@@ -9,6 +9,7 @@ use super::color::color_text;
 use super::layer::{History, Place};
 use super::logical::{LOGICAL, is_pair, maybe_logical, physical};
 use super::media::Environment;
+use super::profile::{self, Phase};
 use super::pseudo::{PseudoBox, PseudoElement};
 use super::scope::matched_rules;
 use super::selector::MatchCache;
@@ -769,7 +770,11 @@ impl<'a> Walk<'a> {
             })
             .collect();
         let styler = self.styler;
-        let mut matched = matched_rules(self.dom, styler, id, &mut self.cache);
+        profile::element();
+        let mut matched = {
+            let _time = profile::time(Phase::Matching);
+            matched_rules(self.dom, styler, id, &mut self.cache)
+        };
         matched.element.extend(
             inline
                 .iter()
@@ -834,7 +839,10 @@ impl<'a> Walk<'a> {
         inherited: &Style,
         cascading: Cascading,
     ) -> (Style, f32) {
-        let mut style = inheritable(inherited);
+        let mut style = {
+            let _time = profile::time(Phase::Inheritance);
+            inheritable(inherited)
+        };
         // `hidden` is the user agent's `display: none`, under any author rule.
         if cascading.hidden {
             style.insert("display".into(), "none".into());
@@ -845,11 +853,20 @@ impl<'a> Walk<'a> {
         let varied = matched
             .iter()
             .any(|(_, d)| d.name.starts_with("--") || d.value.contains("var("));
-        let font = apply(&mut style, matched, inherited, cascading.revert);
-        if varied || style.keys().any(|key| key.starts_with('\u{0}')) {
-            resolve_variables(&mut style, inherited);
+        let font = {
+            let _time = profile::time(Phase::Declarations);
+            apply(&mut style, matched, inherited, cascading.revert)
+        };
+        {
+            let _time = profile::time(Phase::Variables);
+            if varied || style.keys().any(|key| key.starts_with('\u{0}')) {
+                resolve_variables(&mut style, inherited);
+            }
         }
-        normalize_colors(&mut style, &mut self.memo.colors);
+        {
+            let _time = profile::time(Phase::Colors);
+            normalize_colors(&mut style, &mut self.memo.colors);
+        }
         font.open(&mut style);
         let root = if cascading.root {
             ROOT_FONT_SIZE
@@ -857,9 +874,16 @@ impl<'a> Walk<'a> {
             self.root_font_size
         };
         let env = self.styler.environment();
-        let font_size = compute_font_size(&mut style, inherited, root, env);
-        compute_math(&mut style, (font_size, root), env, &mut self.memo.math);
-        absolutize_inherited_lengths(&mut style, font_size, root);
+        let font_size = {
+            let _time = profile::time(Phase::FontAndMath);
+            let font_size = compute_font_size(&mut style, inherited, root, env);
+            compute_math(&mut style, (font_size, root), env, &mut self.memo.math);
+            font_size
+        };
+        {
+            let _time = profile::time(Phase::Absolutize);
+            absolutize_inherited_lengths(&mut style, font_size, root);
+        }
         (style, font_size)
     }
 }
