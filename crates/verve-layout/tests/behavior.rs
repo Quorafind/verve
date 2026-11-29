@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use common::{Laid, lay_out, on_page};
 use verve_dom::{Align, Rect, ScrollRequest};
-use verve_layout::{AppRegionKind, BorderLine, Cursor, Fill, PaintItem};
+use verve_layout::{AppRegionKind, BorderLine, Composite, Cursor, Fill, PaintItem};
 
 const RESET: &str = "<style>html,body{margin:0}</style>";
 
@@ -208,16 +208,14 @@ fn an_absolute_box_is_clipped_by_its_containing_block_not_by_its_parent() {
     });
 }
 
-/// The painter can't draw through a mask yet. A masked box drawn unmasked would cover what the
-/// mask lets show (Obsidian's checked-task tick is a white `::after` masked to a tick, over the
-/// box's accent colour), so it is drawn in a group of opacity 0: nothing of it shows, and the
-/// box under it still does.
+/// A box with a mask is a group: its own items and its descendants' lie between a `PushMask` and
+/// its pop, and the box under it is outside. The mask's layers are fills over the border box.
 #[test]
-fn a_masked_box_is_not_drawn_until_masks_are() {
+fn a_masked_box_and_its_descendants_are_in_a_mask_group() {
     on_page(|| {
         let laid = page(
             r##"<div id="b" style="position:relative;width:20px;height:20px;background:#7852ee">
-                <div id="m" style="position:absolute;inset:0;background:#fff;-webkit-mask-image:url(a.svg)">
+                <div id="m" style="position:absolute;inset:0;background:#fff;-webkit-mask-image:linear-gradient(#000, transparent), linear-gradient(to right, #fff, #000);mask-composite:subtract, add;mask-mode:luminance">
                 <div id="mc" style="width:5px;height:5px;background:#000"></div></div></div>"##,
         );
         let items = laid.list().items.clone();
@@ -225,7 +223,7 @@ fn a_masked_box_is_not_drawn_until_masks_are() {
             &items,
             |i| matches!(i, PaintItem::Box { node, .. } if *node == laid.node("b")),
         );
-        let push = position_of(&items, |i| *i == PaintItem::PushOpacity(0.));
+        let push = position_of(&items, |i| matches!(i, PaintItem::PushMask(_)));
         let masked = position_of(
             &items,
             |i| matches!(i, PaintItem::Box { node, .. } if *node == laid.node("m")),
@@ -234,17 +232,28 @@ fn a_masked_box_is_not_drawn_until_masks_are() {
             &items,
             |i| matches!(i, PaintItem::Box { node, .. } if *node == laid.node("mc")),
         );
-        let pop = position_of(&items, |i| *i == PaintItem::PopOpacity);
+        let pop = position_of(&items, |i| *i == PaintItem::PopMask);
         assert!(
             own < push && push < masked && masked < inner && inner < pop,
             "{items:?}"
         );
-        // No mask (`none`, `unset`), or a gradient one (a fade, close to no mask): drawn as it is.
-        for mask in [
-            "mask:none",
-            "-webkit-mask-image:unset",
-            "-webkit-mask-image:linear-gradient(to left, transparent, #000 20px)",
-        ] {
+        let PaintItem::PushMask(mask) = &items[push] else {
+            panic!("a mask");
+        };
+        assert_eq!(mask.bounds, Rect::new(0., 0., 20., 20.));
+        assert_eq!(mask.layers.len(), 2);
+        assert_eq!(mask.layers[0].composite, Composite::Subtract);
+        assert_eq!(mask.layers[1].composite, Composite::Add);
+        assert!(mask.layers.iter().all(|layer| layer.luminance));
+        assert!(mask.layers.iter().all(|layer| layer.fills.len() == 1));
+        // The box's hitbox is not cut by the mask.
+        assert!(
+            items
+                .iter()
+                .any(|i| matches!(i, PaintItem::Hitbox { node, .. } if *node == laid.node("m")))
+        );
+        // No mask (`none`, `unset`): no group.
+        for mask in ["mask:none", "-webkit-mask-image:unset"] {
             let plain = page(&format!(
                 r##"<div id="n" style="width:9px;height:9px;background:#000;{mask}"></div>"##
             ));
@@ -253,10 +262,21 @@ fn a_masked_box_is_not_drawn_until_masks_are() {
                     .list()
                     .items
                     .iter()
-                    .any(|i| matches!(i, PaintItem::PushOpacity(_))),
+                    .any(|i| matches!(i, PaintItem::PushMask(_))),
                 "{mask}"
             );
         }
+        // A picture that has not arrived is a mask that shows nothing.
+        let waiting = page(
+            r##"<div id="w" style="width:9px;height:9px;background:#000;-webkit-mask-image:url(a.svg)"></div>"##,
+        );
+        let items = waiting.list().items.clone();
+        let Some(PaintItem::PushMask(mask)) =
+            items.iter().find(|i| matches!(i, PaintItem::PushMask(_)))
+        else {
+            panic!("a mask group");
+        };
+        assert!(mask.layers.is_empty());
     });
 }
 

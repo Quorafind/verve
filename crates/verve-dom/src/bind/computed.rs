@@ -86,6 +86,11 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
     if target == Target::Nothing || !in_document(context, id) {
         return String::new();
     }
+    // The `-webkit-mask-*` names are the `mask-*` ones.
+    let property = property
+        .strip_prefix("-webkit-")
+        .filter(|rest| rest.starts_with("mask"))
+        .unwrap_or(property);
     let mut style = style_of_target(context, id, target);
     // Lengths are read as pixels, as the browser's computed values are: `1em` is `16px`.
     crate::css::computed_lengths(&mut style, || {

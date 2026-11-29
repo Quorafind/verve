@@ -27,6 +27,8 @@
 //! - a clip is a rectangle (the rounded corners of an `overflow: hidden` box do not round its
 //!   contents);
 //! - opacity is applied to each shape, so overlapping shapes of one group blend separately;
+//! - a mask group ([`Shape::MaskBegin`] to [`Shape::MaskEnd`]) is made into a picture by the
+//!   software painter and drawn once, so the text inside it is not masked (it is drawn over);
 //! - a border of several colors is drawn as four plain strips, also on a rounded box (the paint
 //!   rule says one quad in the top color);
 //! - a gradient of more than two stops is drawn as one quad per pair of stops, and the strips
@@ -45,8 +47,8 @@ use std::sync::Arc;
 
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
-    BorderLine, DecorationKind, DisplayList, Fill, ImageKey, PaintItem, Placed, PlacedGlyph,
-    ResolvedHitbox, ResolvedScroller, Rgba, trace,
+    BorderLine, Composite, DecorationKind, DisplayList, Fill, ImageKey, PaintItem, Placed,
+    PlacedGlyph, PlacedMask, ResolvedHitbox, ResolvedScroller, Rgba, trace,
 };
 
 /// The width of the thin scrollbar a scroll container shows, and the gap to its edge.
@@ -140,7 +142,13 @@ pub enum Shape {
     },
     /// A text field's caret, `bounds` wide as the caret is: the window blinks it, a screenshot
     /// shows it.
-    Caret { bounds: Rect, color: Rgba },
+    Caret {
+        bounds: Rect,
+        color: Rgba,
+    },
+    /// The shapes up to the matching [`Shape::MaskEnd`] show only where the mask does.
+    MaskBegin(Arc<MaskPlan>),
+    MaskEnd,
     /// The border of a box that has one color all round, drawn in the box's own edge.
     Border {
         bounds: Rect,
@@ -150,6 +158,37 @@ pub enum Shape {
         color: Rgba,
         dashed: bool,
     },
+}
+
+impl Shape {
+    /// Where the shape is, for telling a group that moved from one that did not.
+    pub(crate) fn place(&self) -> Option<Rect> {
+        match self {
+            Shape::Shadow { bounds, .. }
+            | Shape::Fill { bounds, .. }
+            | Shape::Decoration { bounds, .. }
+            | Shape::Picture { bounds, .. }
+            | Shape::Caret { bounds, .. }
+            | Shape::Border { bounds, .. } => Some(*bounds),
+            Shape::Glyphs { .. } | Shape::MaskBegin(_) | Shape::MaskEnd => None,
+        }
+    }
+}
+
+/// A mask in window coordinates: the shapes that draw each of its layers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskPlan {
+    /// The masked box's border box: nothing shows outside it.
+    pub bounds: Rect,
+    /// The first layer is on top.
+    pub layers: Vec<MaskPlanLayer>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskPlanLayer {
+    pub commands: Vec<Command>,
+    pub composite: Composite,
+    pub luminance: bool,
 }
 
 /// What a [`Shape::Fill`] is filled with.
@@ -173,7 +212,8 @@ pub enum Paint {
 /// The shapes and hitboxes of `list`. `offset_of` answers the offset the shell has scrolled a
 /// container to, if it is not the one in the list.
 pub fn plan(list: &DisplayList, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>) -> Plan {
-    lower(list.placed(offset_of), offset_of)
+    let (items, masks) = list.placed_masked(offset_of, None);
+    lower(items, &masks, offset_of)
 }
 
 /// [`plan`] for a window of the given size (its top left is the origin of the page): the chunks of
@@ -183,13 +223,22 @@ pub fn plan_within(
     offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
     window: Rect,
 ) -> Plan {
-    lower(list.placed_within(offset_of, window), offset_of)
+    let (items, masks) = list.placed_masked(offset_of, Some(window));
+    lower(items, &masks, offset_of)
 }
 
-fn lower(items: Vec<Placed<'_>>, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>) -> Plan {
+fn lower(
+    items: Vec<Placed<'_>>,
+    masks: &[PlacedMask<'_>],
+    offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+) -> Plan {
     let _span = trace::span("shell", "plan");
     let mut out = Plan::default();
+    // The masks open around the shapes being made, and the plans made for them.
+    let mut open: Vec<usize> = Vec::new();
+    let mut made: Vec<Option<Arc<MaskPlan>>> = vec![None; masks.len()];
     for (at, placed) in items.iter().enumerate() {
+        let start = out.commands.len();
         match placed.item {
             PaintItem::Box { .. } => lower_box(placed, &mut out.commands),
             PaintItem::Scroller { .. } => {
@@ -210,8 +259,70 @@ fn lower(items: Vec<Placed<'_>>, offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>)
             PaintItem::Control { .. } => crate::controls::lower(placed, &mut out.commands),
             _ => {}
         }
+        if out.commands.len() > start {
+            let shapes = out.commands.split_off(start);
+            let mut chain = Vec::new();
+            let mut at = placed.mask;
+            while let Some(id) = at {
+                chain.push(id);
+                at = masks[id].parent;
+            }
+            chain.reverse();
+            let shared = open.iter().zip(&chain).take_while(|(a, b)| a == b).count();
+            for _ in shared..open.len() {
+                out.commands.push(end_mask());
+            }
+            open.truncate(shared);
+            for &id in &chain[shared..] {
+                let plan = made[id].get_or_insert_with(|| Arc::new(mask_plan(&masks[id])));
+                out.commands.push(Command {
+                    clip: None,
+                    shape: Shape::MaskBegin(Arc::clone(plan)),
+                });
+                open.push(id);
+            }
+            out.commands.extend(shapes);
+        }
+    }
+    for _ in &open {
+        out.commands.push(end_mask());
     }
     out
+}
+
+fn end_mask() -> Command {
+    Command {
+        clip: None,
+        shape: Shape::MaskEnd,
+    }
+}
+
+/// The shapes that draw each layer of `placed`, over the masked box where it is in the window.
+fn mask_plan(placed: &PlacedMask<'_>) -> MaskPlan {
+    let item = placed.item;
+    let bounds = Rect::new(
+        item.bounds.x - placed.shift[0],
+        item.bounds.y - placed.shift[1],
+        item.bounds.width,
+        item.bounds.height,
+    );
+    let layers = item
+        .layers
+        .iter()
+        .map(|layer| {
+            let mut commands = Vec::new();
+            let mut push = |shape| commands.push(Command { clip: None, shape });
+            for fill in &layer.fills {
+                lower_fill(fill, bounds, [0.; 4], 1., &mut push);
+            }
+            MaskPlanLayer {
+                commands,
+                composite: layer.composite,
+                luminance: layer.luminance,
+            }
+        })
+        .collect();
+    MaskPlan { bounds, layers }
 }
 
 pub(crate) fn fade(color: Rgba, opacity: f32) -> Rgba {
@@ -655,7 +766,7 @@ fn lower_scrollbars(scroller: &ResolvedScroller, out: &mut Vec<Command>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use verve_layout::{Border, Cursor, DecorationKind, FontKey, Shadow};
+    use verve_layout::{Border, Composite, Cursor, DecorationKind, FontKey, Shadow};
 
     const RED: Rgba = [1., 0., 0., 1.];
     const BLUE: Rgba = [0., 0., 1., 1.];
@@ -802,9 +913,72 @@ mod tests {
                 Shape::Glyphs { .. } | Shape::Decoration { .. } => "text",
                 Shape::Picture { .. } => "picture",
                 Shape::Caret { .. } => "caret",
+                Shape::MaskBegin(_) | Shape::MaskEnd => "mask",
             })
             .collect();
         assert_eq!(kinds, ["drop", "fill", "inset", "border"]);
+    }
+
+    fn masked_box(mask: verve_layout::MaskItem, node: NodeId) -> Vec<PaintItem> {
+        vec![
+            PaintItem::PushMask(Arc::new(mask)),
+            boxed(vec![Fill::Color(BLUE)], Border::NONE, Vec::new()),
+            PaintItem::PopMask,
+            PaintItem::Hitbox {
+                node,
+                bounds: Rect::new(0., 0., 10., 10.),
+                cursor: Cursor::Auto,
+                app_region: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn a_mask_group_is_a_pair_of_marks_around_the_shapes_with_its_layers_in_the_window() {
+        let mask = verve_layout::MaskItem {
+            bounds: Rect::new(5., 6., 30., 20.),
+            scrolls: Vec::new(),
+            layers: vec![
+                verve_layout::MaskLayer {
+                    fills: vec![Fill::Color(RED)],
+                    composite: Composite::Subtract,
+                    luminance: true,
+                },
+                verve_layout::MaskLayer {
+                    fills: Vec::new(),
+                    composite: Composite::Add,
+                    luminance: false,
+                },
+            ],
+        };
+        let drawn = shapes(masked_box(mask, 1));
+        let [Shape::MaskBegin(plan), Shape::Fill { .. }, Shape::MaskEnd] = &drawn[..] else {
+            panic!("{drawn:?}");
+        };
+        assert_eq!(plan.bounds, Rect::new(5., 6., 30., 20.));
+        assert_eq!(plan.layers.len(), 2);
+        assert_eq!(plan.layers[0].composite, Composite::Subtract);
+        assert!(plan.layers[0].luminance);
+        assert!(
+            matches!(&plan.layers[0].commands[..], [Command { clip: None, shape: Shape::Fill { bounds, .. } }]
+                if *bounds == Rect::new(5., 6., 30., 20.))
+        );
+        assert!(plan.layers[1].commands.is_empty());
+        // The pointer still reaches the box: a mask does not change what is hit.
+        let made = plan_of(masked_box(
+            verve_layout::MaskItem {
+                bounds: Rect::new(0., 0., 10., 10.),
+                scrolls: Vec::new(),
+                layers: Vec::new(),
+            },
+            7,
+        ));
+        assert_eq!(made.hitboxes.len(), 1);
+        assert_eq!(made.hitboxes[0].node, 7);
+    }
+
+    fn plan_of(items: Vec<PaintItem>) -> Plan {
+        plan(&list(items), &|_| None)
     }
 
     #[test]

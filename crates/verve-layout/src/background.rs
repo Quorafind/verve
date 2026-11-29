@@ -4,6 +4,7 @@
 //! A picture layer becomes a [`Fill::Picture`] once the box has its final size: the tiles are
 //! worked out here (see [`crate::replaced`]) and the shell draws them as they are.
 
+use verve_dom::canvas::is_ratio_only_svg;
 use verve_dom::canvas::sources::{resolve_against, url_of_layer};
 use verve_dom::{NodeId, Rect, Snapshot};
 
@@ -43,6 +44,8 @@ impl Edge {
 pub(crate) struct BgPicture {
     key: ImageKey,
     natural: [f32; 2],
+    /// A drawing with a ratio and no size of its own: `auto` is as big as fits the area.
+    ratio_only: bool,
     size: Size,
     position: [Pos; 2],
     repeat: [Repeat; 2],
@@ -51,7 +54,7 @@ pub(crate) struct BgPicture {
 }
 
 /// The `index`th entry of a comma list, which repeats to cover as many layers as there are.
-fn nth<'a>(from: &[&'a str], index: usize, default: &'a str) -> &'a str {
+pub(crate) fn nth<'a>(from: &[&'a str], index: usize, default: &'a str) -> &'a str {
     if from.is_empty() {
         default
     } else {
@@ -67,7 +70,24 @@ pub(crate) fn read_layers(
     color: Rgba,
     units: &Units,
 ) -> Vec<Layer> {
-    let Some(value) = snapshot.style(node, "background-image") else {
+    read_prefixed(snapshot, node, color, units, "background", "padding-box")
+        .into_iter()
+        .map(|(_, layer)| layer)
+        .collect()
+}
+
+/// The layers of `<prefix>-image` (`background` or `mask`), the first on top, each with its place
+/// in the list: a layer that is left out leaves the others where they were. `origin` is the
+/// initial `<prefix>-origin`.
+pub(crate) fn read_prefixed(
+    snapshot: &Snapshot,
+    node: NodeId,
+    color: Rgba,
+    units: &Units,
+    prefix: &str,
+    origin: &str,
+) -> Vec<(usize, Layer)> {
+    let Some(value) = snapshot.style(node, &format!("{prefix}-image")) else {
         return Vec::new();
     };
     if !value.contains("gradient(") && !value.contains("url(") {
@@ -75,25 +95,21 @@ pub(crate) fn read_layers(
     }
     let list = |property: &str| -> Vec<&str> {
         snapshot
-            .style(node, property)
+            .style(node, &format!("{prefix}-{property}"))
             .map(|value| split_outside(value, ','))
             .unwrap_or_default()
     };
-    let (sizes, positions, repeats) = (
-        list("background-size"),
-        list("background-position"),
-        list("background-repeat"),
-    );
-    let (origins, clips) = (list("background-origin"), list("background-clip"));
+    let (sizes, positions, repeats) = (list("size"), list("position"), list("repeat"));
+    let (origins, clips) = (list("origin"), list("clip"));
     let at = nth;
     let mut layers = Vec::new();
     for (index, layer) in split_outside(value, ',').into_iter().enumerate() {
         if let Some(gradient) = gradient::parse(layer, color, units) {
-            layers.push(Layer::Gradient(gradient));
+            layers.push((index, Layer::Gradient(gradient)));
             continue;
         }
         let Some(url) =
-            url_of_layer(layer).and_then(|raw| resolve_against(&snapshot.base_url, raw))
+            url_of_layer(layer).and_then(|raw| resolve_against(&snapshot.base_url, &raw))
         else {
             continue;
         };
@@ -101,16 +117,20 @@ pub(crate) fn read_layers(
             continue;
         };
         let natural = [image.natural.0 as f32, image.natural.1 as f32];
-        layers.push(Layer::Picture(Box::new(BgPicture {
-            key: key_for_url(&url),
-            natural,
-            size: replaced::size(at(&sizes, index, "auto"), units),
-            position: replaced::position(at(&positions, index, "0% 0%"), units)
-                .unwrap_or([Pos::START; 2]),
-            repeat: replaced::repeat(at(&repeats, index, "repeat")),
-            origin: Edge::of(at(&origins, index, "padding-box")),
-            clip: Edge::of(at(&clips, index, "border-box")),
-        })));
+        layers.push((
+            index,
+            Layer::Picture(Box::new(BgPicture {
+                key: key_for_url(&url),
+                natural,
+                ratio_only: is_ratio_only_svg(&image.bytes),
+                size: replaced::size(at(&sizes, index, "auto"), units),
+                position: replaced::position(at(&positions, index, "0% 0%"), units)
+                    .unwrap_or([Pos::START; 2]),
+                repeat: replaced::repeat(at(&repeats, index, "repeat")),
+                origin: Edge::of(at(&origins, index, origin)),
+                clip: Edge::of(at(&clips, index, "border-box")),
+            })),
+        ));
     }
     layers
 }
@@ -134,7 +154,13 @@ impl BgPicture {
         if clip.width <= 0. || clip.height <= 0. || origin.width <= 0. || origin.height <= 0. {
             return None;
         }
-        let tile = replaced::tile_size(self.size, self.natural, [origin.width, origin.height]);
+        let area = [origin.width, origin.height];
+        let natural = if self.ratio_only {
+            replaced::scaled_to(self.natural, area, f32::min)
+        } else {
+            self.natural
+        };
+        let tile = replaced::tile_size(self.size, natural, area);
         let x = replaced::run(
             self.repeat[0],
             tile[0],
@@ -174,6 +200,7 @@ mod tests {
         BgPicture {
             key: ImageKey(7),
             natural: [20., 10.],
+            ratio_only: false,
             size,
             position,
             repeat,
