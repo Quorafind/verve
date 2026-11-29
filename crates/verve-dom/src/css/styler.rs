@@ -85,6 +85,12 @@ pub struct Features {
     /// `:first-child`): a change can reach the siblings of an element, and a child coming or
     /// going those of the other children.
     pub(super) sibling: bool,
+    /// One of them counts what comes after the subject (`:nth-last-child(2n)`,
+    /// `:last-of-type`): a change can reach any of the siblings before it, not only those after.
+    pub(super) sibling_back: bool,
+    /// One of them asks only whether anything comes after the subject (`:last-child`,
+    /// `:only-child`): a change can reach the sibling just before it, and those after.
+    pub(super) sibling_edge: bool,
     /// A selector has `:has()`: a change can reach any ancestor, as the subject of the rule.
     pub(super) has: bool,
     /// A `:has()` starts with `+` or `~`: the subject can also be a sibling before the change,
@@ -110,7 +116,22 @@ impl Features {
             }
             Visit::Relative(Combinator::Next | Combinator::Subsequent) => self.has_before = true,
             Visit::Pseudo(Pseudo::Has(_)) => self.has = true,
-            Visit::Pseudo(Pseudo::Nth { .. }) if !in_has => self.sibling = true,
+            Visit::Pseudo(Pseudo::Nth {
+                a,
+                b,
+                last,
+                of_type,
+                of,
+            }) if !in_has => {
+                self.sibling = true;
+                if *last {
+                    if *a == 0 && *b == 1 && !*of_type && of.is_none() {
+                        self.sibling_edge = true;
+                    } else {
+                        self.sibling_back = true;
+                    }
+                }
+            }
             Visit::Pseudo(Pseudo::Empty) => self.empty = true,
             Visit::Pseudo(Pseudo::Active) => self.active = true,
             Visit::Anchor(compound) => self.anchors.push(compound.anchor()),
