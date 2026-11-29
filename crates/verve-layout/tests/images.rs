@@ -431,3 +431,32 @@ fn a_mask_image_layer_has_the_picture_that_arrived() {
         }
     });
 }
+
+#[test]
+fn a_drawing_with_only_a_viewbox_is_as_big_as_fits_the_area() {
+    on_page(|| {
+        // Obsidian's search icon: `%27` quotes, a `viewBox` and no width or height.
+        let svg = "data:image/svg+xml,<svg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27 fill=%27none%27 stroke=%27currentColor%27 stroke-width=%272%27><circle cx=%2711%27 cy=%2711%27 r=%278%27></circle></svg>";
+        let page = page(&format!(
+            r#"<div id="a" style="width:16px;height:16px;background:#000;-webkit-mask-image:url('{svg}');-webkit-mask-repeat:no-repeat"></div>
+               <div id="b" style="width:60px;height:40px;background:#000;background-image:url('{svg}');background-repeat:no-repeat"></div>"#
+        ));
+        let list = page.list();
+        let mask = list
+            .items
+            .iter()
+            .find_map(|item| match item {
+                PaintItem::PushMask(mask) => Some(mask),
+                _ => None,
+            })
+            .expect("a mask group");
+        let [Fill::Picture { tile, .. }] = &mask.layers[0].fills[..] else {
+            panic!("{:?}", mask.layers[0].fills);
+        };
+        assert_eq!(rounded(*tile)[2..], [16, 16]);
+        let Fill::Picture { tile, .. } = picture_fill(&page, "b") else {
+            unreachable!()
+        };
+        assert_eq!(rounded(tile)[2..], [40, 40]);
+    });
+}

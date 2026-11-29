@@ -192,6 +192,14 @@ impl Document {
     pub fn take_requests(&self) -> Vec<Request> {
         let mut state = self.state.borrow_mut();
         let mut requests = std::mem::take(&mut state.requests);
+        if state.load.active {
+            // The pictures and fonts of a page that loads are the loader's: the next pump asks
+            // for them. Handed to the embedder here they would never be fetched.
+            let (loads, rest): (Vec<_>, Vec<_>) =
+                requests.into_iter().partition(load::is_load_request);
+            state.requests = loads;
+            requests = rest;
+        }
         requests.retain(|request| {
             if let Request::Submit(form) = request {
                 if !state.dom.exists(*form) {

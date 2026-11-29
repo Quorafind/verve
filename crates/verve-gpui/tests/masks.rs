@@ -34,16 +34,10 @@ const INK: i16 = 160;
 const CELLS: u32 = 54;
 
 /// The cells whose ink is not compared, with why.
-const LATER: &[(u32, &str)] = &[
-    (
-        21,
-        "an SVG with a `viewBox` and no size: Chromium sizes it to fit the area (a 40 by 40 tile in a 60 by 40 box), the page's picture table gives it the 150 by 150 an `<img>` of it has",
-    ),
-    (
-        26,
-        "a gradient mask layer with a `mask-size` (tiles of a gradient): gradient layers cover the whole box, as a gradient background does (P35: `background-size` is not read for them)",
-    ),
-];
+const LATER: &[(u32, &str)] = &[(
+    26,
+    "a gradient mask layer with a `mask-size` (tiles of a gradient): gradient layers cover the whole box, as a gradient background does (P35: `background-size` is not read for them)",
+)];
 
 fn pixel(picture: &Pixmap, x: u32, y: u32) -> [i16; 4] {
     let pixel = picture.pixel(x, y).expect("a pixel in the picture");

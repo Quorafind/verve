@@ -210,7 +210,7 @@ pub(crate) fn fit_rect(fit: ObjectFit, natural: [f32; 2], content: Rect, at: [Po
 
 /// `natural` scaled evenly until it meets `area` on the side `pick` chooses: `f32::min` to fit
 /// inside (`contain`), `f32::max` to cover it.
-fn scaled_to(natural: [f32; 2], area: [f32; 2], pick: fn(f32, f32) -> f32) -> [f32; 2] {
+pub(crate) fn scaled_to(natural: [f32; 2], area: [f32; 2], pick: fn(f32, f32) -> f32) -> [f32; 2] {
     let scale = pick(area[0] / natural[0], area[1] / natural[1]);
     [natural[0] * scale, natural[1] * scale]
 }
