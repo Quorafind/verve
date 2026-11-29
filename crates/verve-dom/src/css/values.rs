@@ -400,7 +400,7 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
 
 // One substitution yields at most 64 KiB; a cycle or an overrun makes the value invalid, so
 // the blow-up is never passed on to descendants.
-const MAX_VARIABLE_BYTES: usize = 64 * 1024;
+pub(super) const MAX_VARIABLE_BYTES: usize = 64 * 1024;
 
 fn next_var(value: &str, from: usize) -> Option<usize> {
     let mut quote = None;
