@@ -51,8 +51,13 @@ struct Slot {
 
 const INDEX_BITS: u32 = 24;
 const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
-/// 代数耗尽时退休槽位，避免旧句柄指向后来创建的节点。
-const MAX_GENERATION: u32 = u8::MAX as u32;
+/// A slot retires when its generation runs out, so that an old handle never names a node made
+/// later. The last two generations (254, 255) go to no node: they are the ids of generated boxes
+/// (see [`pseudo_node`]).
+const MAX_GENERATION: u32 = u8::MAX as u32 - 2;
+/// The generations the ids of generated boxes carry: no arena node ever has one.
+const GENERATION_BEFORE: u32 = u8::MAX as u32;
+const GENERATION_AFTER: u32 = u8::MAX as u32 - 1;
 
 fn split(id: NodeId) -> (usize, u32) {
     ((id & INDEX_MASK) as usize, id >> INDEX_BITS)
@@ -60,6 +65,35 @@ fn split(id: NodeId) -> (usize, u32) {
 
 fn join(index: usize, generation: u32) -> NodeId {
     (generation << INDEX_BITS) | index as u32
+}
+
+/// The id a layout gives the box `::before` or `::after` of the element `source` makes, so that
+/// the box can be read like an element's: it carries the arena place of `source` and a generation
+/// no node has. `None` for any other part.
+pub fn pseudo_node(source: NodeId, part: crate::css::PseudoElement) -> Option<NodeId> {
+    use crate::css::PseudoElement;
+    let generation = match part {
+        PseudoElement::Before => GENERATION_BEFORE,
+        PseudoElement::After => GENERATION_AFTER,
+        _ => return None,
+    };
+    Some(join((source & INDEX_MASK) as usize, generation))
+}
+
+/// The arena place and the part a generated box's id (see [`pseudo_node`]) stands for.
+pub(crate) fn pseudo_place(id: NodeId) -> Option<(usize, crate::css::PseudoElement)> {
+    use crate::css::PseudoElement;
+    let part = match id >> INDEX_BITS {
+        GENERATION_BEFORE => PseudoElement::Before,
+        GENERATION_AFTER => PseudoElement::After,
+        _ => return None,
+    };
+    Some(((id & INDEX_MASK) as usize, part))
+}
+
+/// Whether `id` is the id of a generated box and no node's.
+pub fn is_pseudo_node(id: NodeId) -> bool {
+    pseudo_place(id).is_some()
 }
 
 /// How many nodes an arena holds at most, unless told otherwise ([`Dom::max_nodes`]).
@@ -511,6 +545,12 @@ impl Dom {
         std::iter::once(root)
             .chain(self.descendants(root))
             .find(|id| self.get(*id).and_then(|n| n.tag()) == Some(tag))
+    }
+
+    /// The id of the node that holds the arena place `index` now.
+    pub(crate) fn id_at(&self, index: usize) -> Option<NodeId> {
+        let slot = self.slots.get(index)?;
+        slot.node.as_ref().map(|_| join(index, slot.generation))
     }
 
     pub fn get(&self, id: NodeId) -> Option<&Node> {

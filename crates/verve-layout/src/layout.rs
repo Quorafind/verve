@@ -56,7 +56,102 @@ pub(crate) fn settle(tree: &mut BoxTree) -> Laid {
         tree.compute();
         laid = read(tree);
     }
+    if hoist_floats(tree, &laid) {
+        tree.compute();
+        laid = read(tree);
+    }
     laid
+}
+
+/// Puts the floats that follow a run of text before it or after it, as its lines say.
+///
+/// The tree has each such float after the run's anonymous box (it is met after the text, and
+/// taffy puts a float where the flow has got to). Chromium floats it at the top of the line it is
+/// met on when it fits beside that line, else just under the line. For a run of one line this is
+/// known once the lines are: when the line and the floats together fit in the width, the floats
+/// go before the box, so the text sits beside them; else they stay after it, under the line. A run
+/// of more lines keeps them after it, a line lower than Chromium has them when they are met on
+/// the last line (a known gap: the anchor's line is not worked out). Only taffy's order of the
+/// children is changed; the boxes' order, which paint and hit order follow, is not. Answers
+/// whether any order changed.
+fn hoist_floats(tree: &mut BoxTree, laid: &Laid) -> bool {
+    if !tree.floats {
+        return false;
+    }
+    let mut moves: Vec<(taffy::NodeId, taffy::NodeId, Vec<taffy::NodeId>, bool)> = Vec::new();
+    for (parent, node) in tree.boxes.iter().enumerate() {
+        if node.props.display.is_flex_or_grid() || node.children.len() < 2 {
+            continue;
+        }
+        let [_, right, _, left] = laid.border[parent];
+        let [_, pad_right, _, pad_left] = laid.padding[parent];
+        let room = laid.size[parent][0] - left - right - pad_left - pad_right;
+        let floated = |child: usize| {
+            let props = &tree.boxes[child].props;
+            props.float && !props.position.is_out_of_flow()
+        };
+        let mut at = 0;
+        while at < node.children.len() {
+            let holder = node.children[at];
+            at += 1;
+            let lines = match &tree.inline[holder] {
+                Some(lines) if tree.boxes[holder].anonymous => lines,
+                _ => continue,
+            };
+            let group: Vec<usize> = node.children[at..]
+                .iter()
+                .copied()
+                .take_while(|child| floated(*child))
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            at += group.len();
+            let wide: f32 = group.iter().map(|f| margin_box_width(tree, laid, *f)).sum();
+            let before = lines.lines.len() == 1 && lines.width + wide <= room + 0.01;
+            let list = group.iter().map(|f| tree.boxes[*f].taffy).collect();
+            moves.push((node.taffy, tree.boxes[holder].taffy, list, before));
+        }
+    }
+    let mut changed = false;
+    for (parent, holder, group, before) in moves {
+        let Ok(mut order) = tree.taffy.children(parent) else {
+            continue;
+        };
+        let (Some(at_holder), Some(at_float)) = (
+            order.iter().position(|id| *id == holder),
+            order.iter().position(|id| *id == group[0]),
+        ) else {
+            continue;
+        };
+        if (at_float < at_holder) == before {
+            continue;
+        }
+        order.retain(|id| !group.contains(id));
+        let Some(at_holder) = order.iter().position(|id| *id == holder) else {
+            continue;
+        };
+        let put = if before { at_holder } else { at_holder + 1 };
+        order.splice(put..put, group);
+        changed |= tree.taffy.set_children(parent, &order).is_ok();
+    }
+    changed
+}
+
+/// The width of a box's margin box, a margin in pixels counting and any other not.
+fn margin_box_width(tree: &BoxTree, laid: &Laid, index: usize) -> f32 {
+    let margin = |value: taffy::LengthPercentageAuto| {
+        let raw = value.into_raw();
+        if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+            raw.value()
+        } else {
+            0.
+        }
+    };
+    let sides = tree.style_of(index).map_or(0., |style| {
+        margin(style.margin.left) + margin(style.margin.right)
+    });
+    laid.size[index][0] + sides
 }
 
 fn read(tree: &BoxTree) -> Laid {
@@ -78,14 +173,16 @@ fn read(tree: &BoxTree) -> Laid {
             continue;
         };
         let at = match (tree.atom_at[index], node.parent) {
-            // An atomic inline is where its line put it, in the content box of its block.
+            // An atomic inline is where its line put it, in the content box of its block, moved
+            // by its `left`/`top` when it is relative (taffy laid it out alone, so it did not).
             (Some(inside), Some(parent)) => {
                 let [top, _, _, left] = laid.border[parent];
                 let [pad_top, _, _, pad_left] = laid.padding[parent];
                 let from = laid.origin[parent];
+                let moved = offset_of(tree, index);
                 [
-                    from[0] + left + pad_left + inside[0],
-                    from[1] + top + pad_top + inside[1],
+                    from[0] + left + pad_left + inside[0] + moved[0],
+                    from[1] + top + pad_top + inside[1] + moved[1],
                 ]
             }
             _ => {

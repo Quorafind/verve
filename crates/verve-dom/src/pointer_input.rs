@@ -295,9 +295,19 @@ impl Document {
 /// events of [`Document::pointer_move`] target.
 pub(crate) fn hit_test(state: &State, x: f32, y: f32) -> Vec<NodeId> {
     let dom = &state.dom;
-    // The deepest painted box holding the point; of two as deep, the later in document order.
-    let mut best: Option<(usize, NodeId)> = None;
-    for (node, rect) in &state.rects {
+    // The drawer's own hit test knows the generated boxes, `pointer-events` and the paint order.
+    let drawn = state
+        .hit_hook
+        .as_ref()
+        .and_then(|hook| hook(x, y))
+        .filter(|node| {
+            dom.is_connected(*node)
+                && dom.is_shown(*node)
+                && dom.get(*node).is_some_and(|n| n.is_element())
+        });
+    // Else the deepest painted box holding the point; of two as deep, the later in document order.
+    let mut best: Option<(usize, NodeId)> = drawn.map(|node| (0, node));
+    for (node, rect) in state.rects.iter().filter(|_| drawn.is_none()) {
         if !rect.contains(x, y)
             || !dom.is_connected(*node)
             || !dom.get(*node).is_some_and(|n| n.is_element())

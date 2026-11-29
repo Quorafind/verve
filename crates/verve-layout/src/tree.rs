@@ -48,6 +48,9 @@ pub(crate) struct BoxNode {
     pub anonymous: bool,
     /// An atomic inline: a box in a line, laid out on its own and placed by the line.
     pub atomic: bool,
+    /// The element a generated box (`::before`, `::after`) is made for: `node` is the id of the
+    /// box (see `verve_dom::dom::pseudo_node`), and what the pointer hits there is this element.
+    pub pseudo_of: Option<NodeId>,
 }
 
 impl BoxNode {
@@ -306,6 +309,7 @@ impl Builder<'_> {
             follows_ghost: ghost_axes,
             anonymous: false,
             atomic: false,
+            pseudo_of: self.snapshot.pseudo_source(node).map(|(source, _)| source),
             props,
         });
         let props = &self.boxes[index].props;
