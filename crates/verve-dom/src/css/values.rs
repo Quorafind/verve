@@ -400,7 +400,7 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
 
 // One substitution yields at most 64 KiB; a cycle or an overrun makes the value invalid, so
 // the blow-up is never passed on to descendants.
-const MAX_VARIABLE_BYTES: usize = 64 * 1024;
+pub(super) const MAX_VARIABLE_BYTES: usize = 64 * 1024;
 
 fn next_var(value: &str, from: usize) -> Option<usize> {
     let mut quote = None;
@@ -427,19 +427,23 @@ fn next_var(value: &str, from: usize) -> Option<usize> {
     None
 }
 
-pub(super) fn resolve_custom(custom: &HashMap<String, String>) -> HashMap<String, String> {
+/// `custom`, worked out among themselves and against what `resolved` holds already, which they
+/// are added to as they come out: the ones that read each other in a cycle, or a `var()` that
+/// cannot be filled, are left out.
+pub(super) fn resolve_custom_into(
+    custom: &HashMap<String, String>,
+    resolved: &mut HashMap<String, String>,
+) {
     let dependencies = var_dependencies(custom);
     let order = finishing_order(custom, &dependencies);
     let invalid = cyclic_names(&order, &dependencies);
-    let mut resolved = HashMap::new();
     for name in order {
         if !invalid.contains(&name)
-            && let Some(value) = substitute(&custom[&name], &resolved, 0)
+            && let Some(value) = substitute(&custom[&name], resolved, 0)
         {
             resolved.insert(name, value);
         }
     }
-    resolved
 }
 
 /// For each custom property, the custom properties its value reads through `var()`.

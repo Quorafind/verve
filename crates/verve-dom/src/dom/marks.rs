@@ -90,7 +90,14 @@ pub enum Touch {
 impl Dom {
     /// Marks `id` changed in its list of children only: a child came or went.
     pub fn mark_children(&mut self, id: NodeId) {
+        self.mark_children_from(id, 0);
+    }
+
+    /// [`Dom::mark_children`], when nothing before the child at `from` came, went or moved.
+    pub(crate) fn mark_children_from(&mut self, id: NodeId, from: usize) {
         self.mark_touched(id, Touch::Children);
+        let lowest = self.child_from.entry(id).or_insert(from);
+        *lowest = (*lowest).min(from);
     }
 
     /// Marks `id` changed for the selectors that name it as their subject only: see

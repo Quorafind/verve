@@ -1,7 +1,6 @@
 //! What the computed styles take, for a host's memory trace.
 
 use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use super::cascade::{Computed, Style};
@@ -36,12 +35,35 @@ fn bytes_of(style: &Style) -> u64 {
 pub(super) fn content_hash(style: &Style) -> u64 {
     style
         .iter()
-        .map(|entry| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            entry.hash(&mut hasher);
-            hasher.finish()
+        .map(|(key, value)| {
+            mix(
+                mix(bytes_hash(key.as_bytes()), 0x9e37_79b9),
+                bytes_hash(value.as_bytes()),
+            )
         })
         .fold(style.len() as u64, u64::wrapping_add)
+}
+
+/// A fast hash of some bytes, eight at a time (a style of a theme has thousands of entries, and
+/// this runs for each of them on every element).
+fn bytes_hash(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut hash = bytes.len() as u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    let mut last = 0u64;
+    for (at, byte) in chunks.remainder().iter().enumerate() {
+        last |= u64::from(*byte) << (8 * at);
+    }
+    (hash.rotate_left(5) ^ last).wrapping_mul(K)
+}
+
+/// Two hashes made one, so that `(a, b)` and `(b, a)` differ.
+fn mix(a: u64, b: u64) -> u64 {
+    (a.rotate_left(23) ^ b).wrapping_mul(0x517c_c1b7_2722_0a95)
 }
 
 impl Computed {

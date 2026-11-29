@@ -50,6 +50,7 @@
 //! selector engine of its own.
 
 mod animate;
+mod bloom;
 mod boxes;
 mod calc;
 mod cascade;
@@ -61,6 +62,7 @@ mod layer;
 mod logical;
 mod media;
 mod memory;
+pub mod profile;
 mod pseudo;
 mod scope;
 mod selector;

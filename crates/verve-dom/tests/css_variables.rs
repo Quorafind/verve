@@ -130,3 +130,29 @@ fn a_theme_of_many_custom_properties_costs_little_per_node() {
         );
     });
 }
+
+/// A custom property is substituted where it is declared: a child that redeclares what a parent's
+/// property read keeps the parent's computed value of it, and a cycle among a node's own
+/// declarations makes only those invalid.
+#[test]
+fn an_inherited_custom_property_keeps_the_value_computed_on_its_parent() {
+    on_page(|| {
+        let mut page = common::styled(
+            ".p { --b: 1px; --a: 2px; --c: var(--a) } \
+             .k { --a: var(--b); --d: var(--a) } \
+             .cyc { --x: var(--y); --y: var(--x); --ok: var(--b) } \
+             .w { width: var(--c); height: var(--d, 9px) }",
+            "<div class=p><div class='k w' id=k></div><div class=cyc id=cy></div></div>",
+        );
+        let css = |page: &mut Page, id: &str, p: &str| common::style(page, id, p);
+        assert_eq!(css(&mut page, "k", "--a"), "1px");
+        assert_eq!(css(&mut page, "k", "--c"), "2px");
+        assert_eq!(css(&mut page, "k", "--d"), "1px");
+        assert_eq!(css(&mut page, "k", "width"), "2px");
+        assert_eq!(css(&mut page, "k", "height"), "1px");
+        assert_eq!(css(&mut page, "cy", "--x"), "");
+        assert_eq!(css(&mut page, "cy", "--y"), "");
+        assert_eq!(css(&mut page, "cy", "--ok"), "1px");
+        assert_eq!(css(&mut page, "cy", "--c"), "2px");
+    });
+}

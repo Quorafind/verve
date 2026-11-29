@@ -8,6 +8,7 @@ use super::animate::Keyframes;
 use super::cascade::{Origin, says_revert_layer};
 use super::layer::LayerOrder;
 use super::media::Environment;
+use super::profile;
 use super::pseudo::PseudoElement;
 use super::scope::{Reach, ScopeIndex};
 use super::selector::{Combinator, Compound, Pseudo, Visit};
@@ -20,6 +21,16 @@ pub(super) enum RuleKey {
     Class(String),
     Tag(String),
     Any,
+}
+
+/// The rules by what their subject must be, each list in the order the rules came; found by a
+/// borrowed name, so that asking for an element's candidates allocates nothing.
+#[derive(Clone, Default)]
+struct Buckets {
+    any: Vec<(usize, usize)>,
+    ids: HashMap<String, Vec<(usize, usize)>>,
+    classes: HashMap<String, Vec<(usize, usize)>>,
+    tags: HashMap<String, Vec<(usize, usize)>>,
 }
 
 /// A rule of a sheet: where it comes from, its place in the order of all rules, and the tree
@@ -35,6 +46,8 @@ pub(super) struct RuleEntry {
     /// Whether a selector of the rule picks the node itself: only those are candidates by tree.
     own: bool,
     pub(super) rule: Rule,
+    /// For each selector of the rule, what the elements above its subject must have.
+    pub(super) required: Vec<Vec<u64>>,
 }
 
 /// The rules of every sheet, filed by what their subjects must be, so a node is matched only
@@ -43,7 +56,7 @@ pub(super) struct RuleEntry {
 #[derive(Clone, Default)]
 pub struct Styler {
     pub(super) rules: Vec<RuleEntry>,
-    buckets: HashMap<RuleKey, Vec<(usize, usize)>>,
+    buckets: Buckets,
     scope: ScopeIndex,
     env: Environment,
     /// How many layers the sheets declare: the order between two layers is their numbering.
@@ -74,6 +87,13 @@ pub struct Features {
     /// `:first-child`): a change can reach the siblings of an element, and a child coming or
     /// going those of the other children.
     pub(super) sibling: bool,
+    /// One of them counts what comes after the subject (`:nth-last-child(2n)`,
+    /// `:last-of-type`): a change can reach any of the siblings before it, not only those after.
+    pub(super) sibling_back: Vec<Compound>,
+    /// One of them asks only whether anything comes after the subject (`:last-child`,
+    /// `:only-child`): a change can reach the sibling just before it, and those after. What each
+    /// says of its element.
+    pub(super) sibling_edge: Vec<Compound>,
     /// A selector has `:has()`: a change can reach any ancestor, as the subject of the rule.
     pub(super) has: bool,
     /// A `:has()` starts with `+` or `~`: the subject can also be a sibling before the change,
@@ -156,14 +176,24 @@ impl Styler {
         let index = self.rules.len();
         let mut own = false;
         for (k, selector) in rule.selectors.0.iter().enumerate() {
-            self.buckets
-                .entry(selector.key())
-                .or_default()
-                .push((index, k));
+            let list = match selector.key() {
+                RuleKey::Any => &mut self.buckets.any,
+                RuleKey::Id(name) => self.buckets.ids.entry(name).or_default(),
+                RuleKey::Class(name) => self.buckets.classes.entry(name).or_default(),
+                RuleKey::Tag(name) => self.buckets.tags.entry(name).or_default(),
+            };
+            list.push((index, k));
             if let Some(part) = selector.pseudo_element()
                 && !self.parts.contains(&part)
             {
                 self.parts.push(part);
+            }
+            for (shape, edge) in selector.after_readers() {
+                if edge {
+                    self.features.sibling_edge.push(shape);
+                } else {
+                    self.features.sibling_back.push(shape);
+                }
             }
             let reach = selector.subject().reach;
             own |= reach == Reach::Own;
@@ -177,7 +207,50 @@ impl Styler {
             layer,
             own,
             rule: rule.clone(),
+            required: rule
+                .selectors
+                .0
+                .iter()
+                .map(|selector| selector.ancestor_tokens())
+                .collect(),
         });
+    }
+
+    /// How the rules are filed and what they read, as lines of text: for the benchmark.
+    #[doc(hidden)]
+    pub fn report(&self) -> String {
+        let count = |lists: &HashMap<String, Vec<(usize, usize)>>| {
+            lists.values().map(Vec::len).sum::<usize>()
+        };
+        let any = &self.buckets.any;
+        let selector = |(index, k): &(usize, usize)| &self.rules[*index].rule.selectors.0[*k];
+        let with_ancestors = any
+            .iter()
+            .filter(|at| !self.rules[at.0].required[at.1].is_empty())
+            .count();
+        let parts = any
+            .iter()
+            .filter(|at| selector(at).pseudo_element().is_some())
+            .count();
+        let single = any
+            .iter()
+            .filter(|at| selector(at).part_count() == 1)
+            .count();
+        format!(
+            "rules {}; buckets: any {} ({} need an ancestor, {} about a pseudo-element, {} one compound), id {}, class {}, tag {}
+  after-readers: count {:?}
+  edge {:?}",
+            self.rules.len(),
+            any.len(),
+            with_ancestors,
+            parts,
+            single,
+            count(&self.buckets.ids),
+            count(&self.buckets.classes),
+            count(&self.buckets.tags),
+            self.features.sibling_back,
+            self.features.sibling_edge,
+        )
     }
 
     /// What the selectors reach beside the element they are about.
@@ -206,25 +279,26 @@ impl Styler {
             return Vec::new();
         };
         let mut out: Vec<(usize, usize)> = Vec::new();
-        let mut add = |key: RuleKey| {
-            if let Some(list) = self.buckets.get(&key) {
-                out.extend(
-                    list.iter()
-                        .copied()
-                        .filter(|(index, _)| self.applies(*index, tree)),
-                );
-            }
+        let mut add = |list: &Vec<(usize, usize)>| {
+            out.extend(
+                list.iter()
+                    .copied()
+                    .filter(|(index, _)| self.applies(*index, tree)),
+            );
         };
-        add(RuleKey::Any);
-        if let Some(tag) = node.tag() {
-            add(RuleKey::Tag(tag.to_owned()));
+        add(&self.buckets.any);
+        if let Some(list) = node.tag().and_then(|tag| self.buckets.tags.get(tag)) {
+            add(list);
         }
-        if let Some(id) = node.attr("id") {
-            add(RuleKey::Id(id.to_owned()));
+        if let Some(list) = node.attr("id").and_then(|id| self.buckets.ids.get(id)) {
+            add(list);
         }
         for class in &node.classes {
-            add(RuleKey::Class(class.clone()));
+            if let Some(list) = self.buckets.classes.get(class.as_str()) {
+                add(list);
+            }
         }
+        profile::count(profile::Counter::Candidates, out.len());
         out.extend(self.scope.extra_candidates(dom, id));
         out.sort_unstable();
         out.dedup();
