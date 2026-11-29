@@ -4,6 +4,7 @@
 //! A picture layer becomes a [`Fill::Picture`] once the box has its final size: the tiles are
 //! worked out here (see [`crate::replaced`]) and the shell draws them as they are.
 
+use verve_dom::canvas::is_ratio_only_svg;
 use verve_dom::canvas::sources::{resolve_against, url_of_layer};
 use verve_dom::{NodeId, Rect, Snapshot};
 
@@ -43,6 +44,8 @@ impl Edge {
 pub(crate) struct BgPicture {
     key: ImageKey,
     natural: [f32; 2],
+    /// A drawing with a ratio and no size of its own: `auto` is as big as fits the area.
+    ratio_only: bool,
     size: Size,
     position: [Pos; 2],
     repeat: [Repeat; 2],
@@ -119,6 +122,7 @@ pub(crate) fn read_prefixed(
             Layer::Picture(Box::new(BgPicture {
                 key: key_for_url(&url),
                 natural,
+                ratio_only: is_ratio_only_svg(&image.bytes),
                 size: replaced::size(at(&sizes, index, "auto"), units),
                 position: replaced::position(at(&positions, index, "0% 0%"), units)
                     .unwrap_or([Pos::START; 2]),
@@ -150,7 +154,13 @@ impl BgPicture {
         if clip.width <= 0. || clip.height <= 0. || origin.width <= 0. || origin.height <= 0. {
             return None;
         }
-        let tile = replaced::tile_size(self.size, self.natural, [origin.width, origin.height]);
+        let area = [origin.width, origin.height];
+        let natural = if self.ratio_only {
+            replaced::scaled_to(self.natural, area, f32::min)
+        } else {
+            self.natural
+        };
+        let tile = replaced::tile_size(self.size, natural, area);
         let x = replaced::run(
             self.repeat[0],
             tile[0],
@@ -190,6 +200,7 @@ mod tests {
         BgPicture {
             key: ImageKey(7),
             natural: [20., 10.],
+            ratio_only: false,
             size,
             position,
             repeat,

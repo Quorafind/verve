@@ -123,9 +123,45 @@ fn moved(command: &Command, (x, y): (i32, i32), k: f32) -> Option<Command> {
         y: y as f32,
         k,
     };
+    let mut shape = command.shape.clone();
+    match &mut shape {
+        Shape::Glyphs { .. } => return None,
+        Shape::Shadow {
+            bounds,
+            radii,
+            offset,
+            blur,
+            spread,
+            ..
+        } => {
+            *offset = offset.map(|v| v * k);
+            (*blur, *spread) = (*blur * k, *spread * k);
+            to.place(bounds, Some(radii));
+        }
+        Shape::Fill { bounds, radii, .. } | Shape::Border { bounds, radii, .. } => {
+            to.place(bounds, Some(radii))
+        }
+        Shape::Picture {
+            bounds,
+            visible,
+            radii,
+            ..
+        } => {
+            to.place(visible, Some(radii));
+            to.place(bounds, None);
+        }
+        Shape::Decoration { bounds, .. } | Shape::Caret { bounds, .. } => {
+            to.place(bounds, None);
+        }
+        Shape::MaskBegin(plan) => *plan = Arc::new(to.mask(plan)),
+        Shape::MaskEnd => {}
+    }
+    if let Shape::Border { widths, .. } = &mut shape {
+        *widths = widths.map(|w| w * k);
+    }
     Some(Command {
         clip: command.clip.as_ref().map(|clip| to.rect(clip)),
-        shape: to.shape(&command.shape)?,
+        shape,
     })
 }
 
@@ -146,8 +182,12 @@ impl Move {
         )
     }
 
-    fn radii(&self, r: &[f32; 4]) -> [f32; 4] {
-        r.map(|radius| radius * self.k)
+    /// Moves `bounds`, and scales the `radii` of its corners.
+    fn place(&self, bounds: &mut Rect, radii: Option<&mut [f32; 4]>) {
+        *bounds = self.rect(bounds);
+        if let Some(radii) = radii {
+            *radii = radii.map(|radius| radius * self.k);
+        }
     }
 
     fn mask(&self, plan: &MaskPlan) -> MaskPlan {
@@ -162,84 +202,6 @@ impl Move {
                 })
                 .collect(),
         }
-    }
-
-    fn shape(&self, shape: &Shape) -> Option<Shape> {
-        let k = self.k;
-        Some(match shape {
-            Shape::Glyphs { .. } => return None,
-            Shape::Shadow {
-                bounds,
-                radii,
-                offset,
-                blur,
-                spread,
-                color,
-                inset,
-            } => Shape::Shadow {
-                bounds: self.rect(bounds),
-                radii: self.radii(radii),
-                offset: offset.map(|v| v * k),
-                blur: blur * k,
-                spread: spread * k,
-                color: *color,
-                inset: *inset,
-            },
-            Shape::Fill {
-                bounds,
-                radii,
-                paint,
-            } => Shape::Fill {
-                bounds: self.rect(bounds),
-                radii: self.radii(radii),
-                paint: paint.clone(),
-            },
-            Shape::Decoration {
-                bounds,
-                color,
-                wavy,
-                through,
-            } => Shape::Decoration {
-                bounds: self.rect(bounds),
-                color: *color,
-                wavy: *wavy,
-                through: *through,
-            },
-            Shape::Picture {
-                bounds,
-                visible,
-                radii,
-                image,
-                frame,
-                alpha,
-            } => Shape::Picture {
-                bounds: self.rect(bounds),
-                visible: self.rect(visible),
-                radii: self.radii(radii),
-                image: *image,
-                frame: *frame,
-                alpha: *alpha,
-            },
-            Shape::Caret { bounds, color } => Shape::Caret {
-                bounds: self.rect(bounds),
-                color: *color,
-            },
-            Shape::Border {
-                bounds,
-                radii,
-                widths,
-                color,
-                dashed,
-            } => Shape::Border {
-                bounds: self.rect(bounds),
-                radii: self.radii(radii),
-                widths: widths.map(|w| w * k),
-                color: *color,
-                dashed: *dashed,
-            },
-            Shape::MaskBegin(plan) => Shape::MaskBegin(Arc::new(self.mask(plan))),
-            Shape::MaskEnd => Shape::MaskEnd,
-        })
     }
 }
 

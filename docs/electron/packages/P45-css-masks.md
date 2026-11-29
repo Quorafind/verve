@@ -100,3 +100,23 @@ cargo test --locked -p verve-electron --lib page_images::tests::the_picture_of_a
 cargo test --locked -p verve-gpui --features jit --lib screenshot::tests::a_mask
 cargo test --locked -p verve-gpui --features jit --test masks -- --ignored
 ```
+
+**第三轮**（`591b27643` 之后：格 22、53、54 无墨；体积 +65,536）：
+- 格 53/54（Obsidian 的放大镜与清除钮）：遮罩是只有 `viewBox`、没有 `width`/`height` 的 SVG（`%27` 引号）。图片表给它 `<img>` 的 150×150 自然尺寸，
+  `mask-size: auto` 就铺 150×150 的一块，16×16 的盒只露出图的左上角，那里没有笔画，所以没有墨。Chromium 把这种图（有比例、无尺寸）的 `auto` 当作适配定位区。
+  修：`verve_dom::canvas::is_ratio_only_svg`；`BgPicture` 记下 `ratio_only`，`fill` 里先把自然尺寸按 `contain` 缩进定位区再算图块（背景图同理）。
+  格 21（同一问题）也因此不再列入 `LATER`。`data:` 的百分号解码、单引号属性的 `svg_size`、`::before`/`::after` 取得遮罩层都没有问题。
+- 格 22（相对的 `mask.svg`）：`Document::sync_images` 在 `update()` 里发出 `Request::Image`，而渲染进程每轮的 `drain` 先于下一次 `pump_loads` 调
+  `take_requests()`，把请求当作「给宿主的请求」取走（宿主不答图片），装载器从没收到。`data:` 地址在 `sync_images` 里当场读，所以没碰到。
+  修：页面在装载（`load.active`）时，`take_requests` 把 `Image`/`LoadFont` 留给下一次 `pump_loads`；`pending_loads` 与 `is_loading` 把它们算进去，
+  这样 `next_due` 会在 5 ms 后叫醒页面。
+- 体积：`masked.rs` 的 `Move::shape`（把每种形状逐字段复制一遍）改成克隆后就地搬动，各形状共用 `Move::place`。没有符号（发行版无调试信息），
+  这一项只估计省 1–3 KiB；其余要靠 `cargo bloat` 的实测来找。
+
+**第三轮要跑的测试**（一次一条）：
+
+```
+cargo test --locked -p verve-dom --test load a_picture_a_style_names
+cargo test --locked -p verve-layout --test images a_drawing_with_only_a_viewbox
+cargo test --locked -p verve-gpui --features jit --test masks -- --ignored
+```

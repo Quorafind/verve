@@ -414,9 +414,10 @@ impl Document {
         self.state.borrow().url.to_string()
     }
 
-    /// How many requests are out, waiting for an answer.
+    /// How many requests are out or about to be, waiting for an answer.
     pub fn pending_loads(&self) -> usize {
-        self.state.borrow().load.waiting.len()
+        let state = self.state.borrow();
+        state.load.waiting.len() + state.requests.iter().filter(|r| is_load_request(r)).count()
     }
 
     /// Whether the page still has something coming that [`Document::pump_loads`] has to take.
@@ -425,7 +426,8 @@ impl Document {
         state.load.active
             && (state.load.ready != Ready::Complete
                 || !state.load.waiting.is_empty()
-                || !state.load.workers.is_empty())
+                || !state.load.workers.is_empty()
+                || state.requests.iter().any(is_load_request))
     }
 
     fn start_load(&self, runtime: &mut verve::Runtime, url: &Url) {
@@ -802,4 +804,10 @@ mod tests {
         assert!(!is_attachment(&header("inline")));
         assert!(!is_attachment(&[]));
     }
+}
+
+/// Whether `request` is one the loader answers (a picture or a font), which the next pump asks
+/// for.
+pub(crate) fn is_load_request(request: &Request) -> bool {
+    matches!(request, Request::Image(_) | Request::LoadFont { .. })
 }
