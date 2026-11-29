@@ -489,7 +489,7 @@ pub fn code_cache(role: fmt::Arguments, stats: Option<CodeCacheStats>) {
     };
     write_line(format_args!(
         "verve-trace code-cache {role} hits={} misses={} refused={} stored={} cjs_hits={} \
-         cjs_misses={} cjs_refused={} cjs_stored={} cjs_skipped={}",
+         cjs_misses={} cjs_refused={} cjs_stored={} cjs_skipped={} script_hits={}          script_misses={} script_refused={} script_stored={} script_skipped={}",
         s.hits,
         s.misses,
         s.refused,
@@ -499,6 +499,11 @@ pub fn code_cache(role: fmt::Arguments, stats: Option<CodeCacheStats>) {
         s.cjs_refused,
         s.cjs_stored,
         s.cjs_skipped,
+        s.script_hits,
+        s.script_misses,
+        s.script_refused,
+        s.script_stored,
+        s.script_skipped,
     ));
 }
 
