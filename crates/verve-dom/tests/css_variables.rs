@@ -156,3 +156,62 @@ fn an_inherited_custom_property_keeps_the_value_computed_on_its_parent() {
         assert_eq!(css(&mut page, "cy", "--c"), "2px");
     });
 }
+
+/// Styles share the custom properties they inherit, and copy them only to change one: a child
+/// that sets one, a grandchild under it, a sibling that does not, a change made to an ancestor
+/// after the first style, and a value an element declares alone and then loses.
+#[test]
+fn custom_properties_shared_between_styles_stay_apart_when_one_changes() {
+    on_page(|| {
+        let mut page = common::styled(
+            "#r { --a: 1px; --b: var(--a); --c: 3px } #m { --a: 2px } #g { --d: var(--a) } \
+             #n { --c: initial } #u { --a: unset } #h { --a: inherit } \
+             .w { width: var(--a); height: var(--b) }",
+            "<div id=r class=w><div id=m class=w><div id=g class=w></div></div>\
+             <div id=s class=w></div><div id=n class=w></div><div id=u></div><div id=h></div></div>",
+        );
+        let css = |page: &mut Page, id: &str, p: &str| common::style(page, id, p);
+        for (id, a, b, c, d) in [
+            ("r", "1px", "1px", "3px", ""),
+            ("m", "2px", "1px", "3px", ""),
+            ("g", "2px", "1px", "3px", "2px"),
+            ("s", "1px", "1px", "3px", ""),
+            ("n", "1px", "1px", "", ""),
+            ("u", "1px", "1px", "3px", ""),
+            ("h", "1px", "1px", "3px", ""),
+        ] {
+            assert_eq!(css(&mut page, id, "--a"), a, "--a of {id}");
+            assert_eq!(css(&mut page, id, "--b"), b, "--b of {id}");
+            assert_eq!(css(&mut page, id, "--c"), c, "--c of {id}");
+            assert_eq!(css(&mut page, id, "--d"), d, "--d of {id}");
+        }
+        assert_eq!(css(&mut page, "g", "width"), "2px");
+        assert_eq!(css(&mut page, "s", "height"), "1px");
+        // A custom property changed on the ancestor after the first style.
+        page.eval("document.getElementById('r').style.setProperty('--a', '9px')");
+        for (id, a, b, width) in [
+            ("r", "9px", "9px", "9px"),
+            ("m", "2px", "1px", "2px"),
+            ("g", "2px", "1px", "2px"),
+            ("s", "9px", "9px", "9px"),
+            ("n", "9px", "9px", "9px"),
+            ("u", "9px", "9px", "-"),
+            ("h", "9px", "9px", "-"),
+        ] {
+            assert_eq!(css(&mut page, id, "--a"), a, "--a of {id} after");
+            assert_eq!(css(&mut page, id, "--b"), b, "--b of {id} after");
+            if width != "-" {
+                assert_eq!(css(&mut page, id, "width"), width, "width of {id} after");
+            }
+        }
+        // One an element declares alone, and then loses.
+        page.eval("document.getElementById('s').style.setProperty('--own', '5px')");
+        assert_eq!(css(&mut page, "s", "--own"), "5px");
+        assert_eq!(css(&mut page, "r", "--own"), "");
+        page.eval("document.getElementById('s').style.removeProperty('--own')");
+        assert_eq!(css(&mut page, "s", "--own"), "");
+        page.eval("document.getElementById('r').style.removeProperty('--a')");
+        assert_eq!(css(&mut page, "s", "--a"), "1px");
+        assert_eq!(css(&mut page, "g", "--d"), "2px");
+    });
+}
