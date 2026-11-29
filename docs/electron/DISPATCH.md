@@ -56,6 +56,7 @@
 | 5 续三（用户 2026-11-29 允许改 GPUI 分叉） | P44（分叉的三项：空闲不重画、驱动线程、设备移出启动关键路径；本地克隆 `E:\verve-src\zed-c` 分支 `verve/p44`，Verve 分支用 `[patch]` 指向它测量；推送要用户同意）与 P37 并行（P37 只碰 verve-layout/verve-dom 与新夹具，P44 只碰分叉与 `verve-gpui` 的 `gpu_warm.rs`/`perf.md`） |
 | 5 续四（P37 第二轮发现，2026-11-29；P37 合并后） | P38（生成内容盒：`::before`/`::after` 不成盒，Obsidian 的无序列表圆点与约 50 条伪元素规则画不出）与 P39（逻辑属性全被丢掉，Obsidian 约 340 条声明；UA 样式表改用逻辑属性）并行：P38 主要碰 verve-layout 的 `flow.rs`/`tree.rs`/绘制与命中，P39 主要碰 verve-dom 的层叠与 UA 样式表，两者都可能碰 `props.rs`（`float`）：按函数分开，冲突时后合并者 rebase |
 | 5 续五（P37–P39 合并后看 Obsidian，2026-11-29） | P45（CSS 遮罩：画家不认 `mask-image`，Obsidian 已完成任务的勾与搜索框图标画不出；临时做法是被图片遮罩的盒不画，合并 d79bd183b） |
+| 5 续六（用户 2026-11-30：Obsidian 要 1 秒内打开） | P46 第一阶段（只加追踪点与测量脚本；渲染器从取到文档到 `DOMContentLoaded` 约 1.5–1.9 s 是大头）；与 P45 并行（P45 碰绘制，P46 碰追踪与脚本加载的计时） |
 | **RP** | 性能复盘：P41 跑起 L2 应用且 P64–P66 合并后（见 README「性能线」） |
 | **R4** | 发布前全仓库重构 |
 | 之后 | P50 |
