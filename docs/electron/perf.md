@@ -774,6 +774,26 @@ count, not a time); `gc_runs` is the collections of the page thread's collector 
 `main_file` is the main process's file reads (`count/bytes/碌s`, inclusive, since the process began, not since
 `document_fetched`).
 
+**After `first_present`**: the owner's accounts go on, for 20 s after `document_fetched`, as more `verve-trace accounts`
+lines, cumulative since `document_fetched`: `stage=t<seconds>` (once a second) and `stage=title` (each time the
+title changes, with ` title=<title>`, spaces as `%20`). They are written by the page's own thread, as the first
+span of its accounts to end after each second (`timing::tick_at`), so a job that runs for seconds is written when
+its first span ends, and the spans open at that moment (the script that is running) are not in the line yet; a
+page that is idle writes at its next job. The `at_us` of a line is when it was written.
+
+More fields on every accounts line:
+- `frames=us/n`: `requestAnimationFrame` callbacks (`frames_fired` counts the callbacks, `timers_fired` the timers).
+- `style_dirty`, `style_restyled`, `style_full`: the nodes a restyle took as changed and as restyled, and the
+  restyles of the whole document. `layout_nodes`, `layout_full`, `shaped_runs`: the boxes laid out, the layouts
+  that rebuilt the box tree, and the runs of text shaped. A full relayout for each read shows as `layout_full` near
+  `layout_forced`'s count.
+- `forced_top=<kind>:<cause>:<n>:<us>,...` (top 8 by own microseconds): the style and layout a script forced, by
+  what forced it. A cause is `getComputedStyle`, or the source line of the read in verve-dom (`geometry.rs:70`:
+  `client*`, `offset*` and `scroll*`; `rect.rs:58`: `getBoundingClientRect`; `document.rs` for `elementFromPoint`;
+  `range_rects.rs`; and so on); `other` has none. Style by `getComputedStyle` is also counted in the `style` accounts,
+  as it was not before.
+- `gc_runs` stays the collection count: a pause time is not measurable without a hook in Boa.
+
 **Not measured**: the time of a collection (Boa's collector has no hook, and the kernel is all this package may
 touch), `eval` and `new Function` per call, per-binding time inside the DOM, and a per-module evaluation time
 for ES modules (Boa evaluates the graph in one call: `module-run`).
