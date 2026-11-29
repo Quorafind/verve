@@ -36,7 +36,21 @@ pub const PHASES: [Phase; 7] = [
     Phase::Absolutize,
 ];
 
+/// Things counted, not timed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Counter {
+    /// Rules (selectors) tried against an element.
+    Candidates,
+    /// Of them, the ones that matched.
+    Matched,
+}
+
+/// Every counter, in the order they are printed.
+pub const COUNTERS: [Counter; 2] = [Counter::Candidates, Counter::Matched];
+
 thread_local! {
+    static COUNTS: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
     static ON: Cell<bool> = const { Cell::new(false) };
     static TOTALS: RefCell<[Duration; 7]> = const { RefCell::new([Duration::ZERO; 7]) };
     static ELEMENTS: Cell<usize> = const { Cell::new(0) };
@@ -51,6 +65,21 @@ pub fn enable(on: bool) {
 pub fn take() -> ([Duration; 7], usize) {
     let totals = TOTALS.with(|totals| std::mem::take(&mut *totals.borrow_mut()));
     (totals, ELEMENTS.with(|count| count.replace(0)))
+}
+
+/// What was counted since the last call.
+pub fn take_counts() -> [usize; 2] {
+    COUNTS.with(Cell::take)
+}
+
+pub(super) fn count(counter: Counter, by: usize) {
+    if ON.with(Cell::get) {
+        COUNTS.with(|counts| {
+            let mut now = counts.get();
+            now[counter as usize] += by;
+            counts.set(now);
+        });
+    }
 }
 
 pub(super) fn element() {

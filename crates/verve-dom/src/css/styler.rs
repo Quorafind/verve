@@ -8,6 +8,7 @@ use super::animate::Keyframes;
 use super::cascade::{Origin, says_revert_layer};
 use super::layer::LayerOrder;
 use super::media::Environment;
+use super::profile;
 use super::pseudo::PseudoElement;
 use super::scope::{Reach, ScopeIndex};
 use super::selector::{Combinator, Compound, Pseudo, Visit};
@@ -20,6 +21,16 @@ pub(super) enum RuleKey {
     Class(String),
     Tag(String),
     Any,
+}
+
+/// The rules by what their subject must be, each list in the order the rules came; found by a
+/// borrowed name, so that asking for an element's candidates allocates nothing.
+#[derive(Clone, Default)]
+struct Buckets {
+    any: Vec<(usize, usize)>,
+    ids: HashMap<String, Vec<(usize, usize)>>,
+    classes: HashMap<String, Vec<(usize, usize)>>,
+    tags: HashMap<String, Vec<(usize, usize)>>,
 }
 
 /// A rule of a sheet: where it comes from, its place in the order of all rules, and the tree
@@ -43,7 +54,7 @@ pub(super) struct RuleEntry {
 #[derive(Clone, Default)]
 pub struct Styler {
     pub(super) rules: Vec<RuleEntry>,
-    buckets: HashMap<RuleKey, Vec<(usize, usize)>>,
+    buckets: Buckets,
     scope: ScopeIndex,
     env: Environment,
     /// How many layers the sheets declare: the order between two layers is their numbering.
@@ -156,10 +167,13 @@ impl Styler {
         let index = self.rules.len();
         let mut own = false;
         for (k, selector) in rule.selectors.0.iter().enumerate() {
-            self.buckets
-                .entry(selector.key())
-                .or_default()
-                .push((index, k));
+            let list = match selector.key() {
+                RuleKey::Any => &mut self.buckets.any,
+                RuleKey::Id(name) => self.buckets.ids.entry(name).or_default(),
+                RuleKey::Class(name) => self.buckets.classes.entry(name).or_default(),
+                RuleKey::Tag(name) => self.buckets.tags.entry(name).or_default(),
+            };
+            list.push((index, k));
             if let Some(part) = selector.pseudo_element()
                 && !self.parts.contains(&part)
             {
@@ -206,25 +220,26 @@ impl Styler {
             return Vec::new();
         };
         let mut out: Vec<(usize, usize)> = Vec::new();
-        let mut add = |key: RuleKey| {
-            if let Some(list) = self.buckets.get(&key) {
-                out.extend(
-                    list.iter()
-                        .copied()
-                        .filter(|(index, _)| self.applies(*index, tree)),
-                );
-            }
+        let mut add = |list: &Vec<(usize, usize)>| {
+            out.extend(
+                list.iter()
+                    .copied()
+                    .filter(|(index, _)| self.applies(*index, tree)),
+            );
         };
-        add(RuleKey::Any);
-        if let Some(tag) = node.tag() {
-            add(RuleKey::Tag(tag.to_owned()));
+        add(&self.buckets.any);
+        if let Some(list) = node.tag().and_then(|tag| self.buckets.tags.get(tag)) {
+            add(list);
         }
-        if let Some(id) = node.attr("id") {
-            add(RuleKey::Id(id.to_owned()));
+        if let Some(list) = node.attr("id").and_then(|id| self.buckets.ids.get(id)) {
+            add(list);
         }
         for class in &node.classes {
-            add(RuleKey::Class(class.clone()));
+            if let Some(list) = self.buckets.classes.get(class.as_str()) {
+                add(list);
+            }
         }
+        profile::count(profile::Counter::Candidates, out.len());
         out.extend(self.scope.extra_candidates(dom, id));
         out.sort_unstable();
         out.dedup();
