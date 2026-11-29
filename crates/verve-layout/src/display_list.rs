@@ -291,19 +291,7 @@ impl DisplayList {
                 }
                 PaintItem::PushMask(mask) => {
                     open.push(now);
-                    let mut shift = [0.; 2];
-                    for node in &mask.scrolls {
-                        let offset = offset_of(*node)
-                            .or_else(|| self.scrolls.get(node).copied())
-                            .unwrap_or([0.; 2]);
-                        shift = [shift[0] + offset[0], shift[1] + offset[1]];
-                    }
-                    walk.masks.push(PlacedMask {
-                        item: mask,
-                        shift,
-                        parent: now.mask,
-                    });
-                    now.mask = Some(walk.masks.len() - 1);
+                    self.open_mask(mask, &mut now, &mut walk, offset_of);
                 }
                 PaintItem::PopClip
                 | PaintItem::PopScroll
@@ -329,6 +317,29 @@ impl DisplayList {
             }
         }
         walk
+    }
+
+    /// Opens `mask` in the walk: its box is moved by how far the scroll containers it is in have
+    /// scrolled, together.
+    fn open_mask<'a>(
+        &self,
+        mask: &'a MaskItem,
+        now: &mut Under,
+        walk: &mut Walk<'a>,
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+    ) {
+        let shift = mask.scrolls.iter().fold([0.; 2], |shift, node| {
+            let offset = offset_of(*node)
+                .or_else(|| self.scrolls.get(node).copied())
+                .unwrap_or([0.; 2]);
+            [shift[0] + offset[0], shift[1] + offset[1]]
+        });
+        walk.masks.push(PlacedMask {
+            item: mask,
+            shift,
+            parent: now.mask,
+        });
+        now.mask = Some(walk.masks.len() - 1);
     }
 
     /// Every scroll container with its viewport in window coordinates, in paint order.
