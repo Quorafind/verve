@@ -46,4 +46,35 @@ Obsidian 的 `app.css` 有 11 条遮罩规则：已完成任务的勾；搜索�
 
 ## 状态
 
-（实现者完成后填写）
+**步骤 1（夹具）**：`tests/electron/apps/masks/`——560×800，54 格（5 列 × 11 行，格 108×68，第 i 格左 `4 + 111·((i−1)%5)`、上 `4 + 72·⌊(i−1)/5⌋`），
+1–17 图片遮罩的 size/position/repeat，18–20 origin/clip，21–22 只有 viewBox 的 SVG 与相对 URL，23–26 渐变，27–33 多层与 composite（含 `-webkit-` 关键字），
+34–37 `mask-mode`，38–40 简写，41–44 别名，45–47 伪元素，48–50 后代、阴影、命中，51–54 Obsidian 的勾（选中/未选中）、放大镜、清除按钮（三条规则从 `app.css` 逐字复制）。
+`expected-chromium.png` 与 `masks.json`（Electron 39.8.10）已入库/在草稿目录。Electron 的观察：`-webkit-mask-*` 与 `mask-*` 共用计算值（一个写，另一个读到）；`mask-composite` 的旧关键字
+（`xor`、`destination-out`）在两个名字下原样显示；`mask-mode` 初值 `match-source`，对渐变与图片都按 alpha；`mask-origin`/`mask-clip` 初值 `border-box`；`mask-size` 初值 `auto`；
+遮罩不改变命中（c50 两点都命中盒子）；`mask-clip` 之外（含 `box-shadow`）全部被遮掉。
+
+**步骤 2–3（实现）**：
+- verve-dom：`mask` 简写展开成八个长属性（含逐层的 composite/mode）；`-webkit-mask*` 在 `set_declared` 与 `getComputedStyle` 里归一成 `mask*`；初值；`mask-image` 与伪元素的
+  `background-image`/`mask-image` 的 `url()` 会被请求（`sync_images`）；`url("…\"…")` 的转义按 CSS 字符串读。
+- verve-layout：`mask.rs`——`MaskStyle` 读样式，`MaskItem`（边框盒、所在滚动容器、每层的 `Fill`、composite、luminance）；每层按背景层同一套规则铺放（`background::read_prefixed`，
+  `mask-origin` 初值 `border-box`）；带遮罩的盒是层叠上下文，它与后代放在 `PushMask`/`PopMask` 之间；`DisplayList::placed_masked` 给每个条目所在的遮罩（含滚动位移）。
+  去掉了「被图片遮罩的盒不画」（`masked()`、`opacity_of`）。改遮罩走 `replace`（只重画不重排；`calm` 对带遮罩的盒为假）。
+- verve-gpui：计划里 `Shape::MaskBegin/MaskEnd`（各层的形状已在窗口坐标）；软件画家把组画成一张图，每层画成覆盖率（alpha 或亮度）按 composite 合并后乘进去（`masked.rs`）；
+  窗口里同一张图经 GPUI 画出（`Pictures::masked` 按内容缓存、没画的下一帧放掉），组内的文字在其上不经遮罩画出（软件画家没有字体）；设备像素比按缩放画。
+
+**没做 / 偏差**：渐变层的 `mask-size`/`mask-position`（整块盒填满，同渐变背景）；只有 viewBox 的 SVG 取 `<img>` 的 150×150 而不是「适配区域」；窗口里遮罩组内的文字不被遮；
+`mask-clip: padding-box/content-box` 对渐变层不生效；`mask-border-*`、`<mask>` 元素、`mask-type` 不做；`mask-composite` 的其余旧关键字（`source-atop` 等）当 `add`；`mask-position-x/-y` 长属性未读。
+
+**测试**（未跑，由协调者运行）：见下面「要跑的测试」。
+
+**要跑的测试**（一次一条）：
+
+```
+cargo test --locked -p verve-dom css::shorthand
+cargo test --locked -p verve-dom --test css the_webkit_mask_names
+cargo test --locked -p verve-layout --test behavior a_masked_box
+cargo test --locked -p verve-gpui --features jit --lib plan::tests
+cargo test --locked -p verve-gpui --features jit --lib screenshot::tests::a_mask
+cargo test --locked -p verve-gpui --features jit --test masks
+cargo test --locked -p verve-gpui --features jit --test masks -- --ignored
+```
