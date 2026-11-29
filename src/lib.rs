@@ -82,6 +82,7 @@ mod string_decoder;
 mod timers;
 pub(crate) use timers::{has_ref_timers, ref_timer, set_timer};
 pub use timers::{set_timeout, set_timeout_as};
+pub mod timing;
 #[cfg(feature = "typescript")]
 mod typescript;
 mod uncaught;
@@ -885,6 +886,7 @@ impl Runtime {
 
     /// Runs every queued microtask, and the ones they queue, until there are none.
     pub fn run_microtasks(&mut self) {
+        let _timed = timing::span(timing::Account::Micro);
         let _ = self.context.run_jobs();
         code_cache::flush(&self.context, false);
     }
@@ -998,6 +1000,7 @@ impl Runtime {
     }
 
     fn run_timers(&mut self, deadline: Option<std::time::Instant>, only_free: bool) -> usize {
+        let _timed = timing::span(timing::Account::Timers);
         network::poll(&mut self.context, deadline);
         let now = self.now();
         let state = shared(&self.context);
@@ -1031,6 +1034,7 @@ impl Runtime {
                 continue;
             };
             fired += 1;
+            timing::count(timing::Counter::TimersFired, 1);
             if let Err(error) = call(&mut self.context, &callback, &JsValue::undefined(), &args) {
                 report(&mut self.context, &error);
             }

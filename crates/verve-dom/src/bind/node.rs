@@ -39,6 +39,7 @@ pub fn node_of_host(id: u64) -> Option<NodeId> {
 /// Runs `f` on the tree and settles what it changed. Only the borrow and `f` are generic: the
 /// settling is [`settle`], one function for the hundreds of callers.
 pub fn with_dom<R>(context: &mut Context, f: impl FnOnce(&mut Dom) -> R) -> R {
+    verve::timing::host_call();
     let result = {
         let state = shared(context);
         let mut state = state.borrow_mut();

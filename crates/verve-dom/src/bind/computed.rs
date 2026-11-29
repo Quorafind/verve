@@ -53,6 +53,8 @@ fn style_of_target(context: &Context, id: NodeId, target: Target) -> Style {
     if !in_document(context, id) {
         return Style::new();
     }
+    let _cause = verve::timing::cause_named("getComputedStyle");
+    let _timed = verve::timing::style();
     // A node the document's cascade holds is read from it, brought up to date, as a layout read
     // is; working one out down from the root costs every ancestor's cascade on each read.
     let cached = (target == Target::Element)

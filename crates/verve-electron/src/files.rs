@@ -14,12 +14,18 @@ use crate::msg::{ERR_ACCESS_DENIED, ERR_FAILED, ERR_FILE_NOT_FOUND};
 /// The bytes of the file at `path`, or the net error Chromium reports: `ERR_FILE_NOT_FOUND`,
 /// `ERR_ACCESS_DENIED`, `ERR_FAILED` (a folder, or anything else).
 pub(crate) fn read(overlay: Option<&Arc<dyn Overlay>>, path: &Path) -> Result<Vec<u8>, NetError> {
+    let mut timed = verve::timing::named(verve::timing::Account::File, || {
+        path.to_string_lossy().into_owned()
+    });
     let packed = overlay.and_then(|overlay| overlay.read(path));
     let read = match packed {
         Some(read) => read.map(|bytes| bytes.into_owned()),
         None if path.is_dir() => return Err(NetError::from_code(ERR_FAILED)),
         None => std::fs::read(path),
     };
+    if let (Some(timed), Ok(bytes)) = (timed.as_mut(), &read) {
+        timed.bytes(bytes.len());
+    }
     read.map_err(|error| {
         NetError::from_code(match error.kind() {
             ErrorKind::NotFound => ERR_FILE_NOT_FOUND,

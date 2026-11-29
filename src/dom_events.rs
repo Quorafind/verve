@@ -998,6 +998,7 @@ pub(crate) fn dispatch(
 
 /// [`dispatch`], at a target that may be the window (the global object).
 pub fn dispatch_value(target: &JsValue, event: &JsObject, context: &mut Context) -> JsResult<bool> {
+    let _timed = crate::timing::span(crate::timing::Account::Events);
     let ours = event.downcast_ref::<EventData>().is_some();
     if !ours {
         // An event made by the host's classes: heard by its type, at its target alone, its own

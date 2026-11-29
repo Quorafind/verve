@@ -85,6 +85,7 @@ impl RendererGuest {
         prefs: WebPreferences,
     ) -> Self {
         crate::trace::mark(crate::trace::Point::RendererThread);
+        crate::trace::set_role(format_args!("renderer-{contents}"));
         let dark = hub.dark();
         let mut runtime = Self::runtime_for(hub, (contents, generation), &prefs);
         crate::trace::mark(crate::trace::Point::RendererRuntime);
@@ -562,13 +563,13 @@ impl RendererGuest {
             let event = match event {
                 LoadEvent::Started => PageEvent::DidStartLoading,
                 LoadEvent::Committed(url) => {
-                    crate::trace::mark(crate::trace::Point::DocumentFetched);
+                    crate::trace::page_fetched();
                     self.url.clone_from(&url);
                     self.net.set_page(&url);
                     PageEvent::DidNavigate { url }
                 }
                 LoadEvent::DomContentLoaded => {
-                    crate::trace::mark(crate::trace::Point::DomContentLoaded);
+                    crate::trace::page_dom_ready();
                     PageEvent::DomReady
                 }
                 LoadEvent::Loaded => PageEvent::DidFinishLoad,
@@ -581,7 +582,10 @@ impl RendererGuest {
                     description,
                     url,
                 },
-                LoadEvent::Title(title) => PageEvent::TitleUpdated(title),
+                LoadEvent::Title(title) => {
+                    crate::trace::page_title(&title);
+                    PageEvent::TitleUpdated(title)
+                }
                 LoadEvent::Icons(icons) => PageEvent::FaviconUpdated(icons),
                 LoadEvent::FirstPaintable => PageEvent::FirstPaintable,
             };
@@ -679,6 +683,7 @@ impl Guest for RendererGuest {
         let changed = !update.changes.is_empty();
         let (list, new_list) = self.layout.list();
         crate::trace::mark(crate::trace::Point::FirstPublish);
+        crate::trace::page_published();
         self.images.sync(
             &update.snapshot.images,
             &update.snapshot.canvases,

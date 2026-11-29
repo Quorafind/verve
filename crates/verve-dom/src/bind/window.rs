@@ -528,6 +528,8 @@ pub fn run_frame(context: &mut Context, now: f64) -> usize {
         std::mem::take(&mut state.frames)
     };
     let count = callbacks.len();
+    let _timed = verve::timing::span(verve::timing::Account::Frames);
+    verve::timing::count(verve::timing::Counter::FramesFired, count);
     for (_, callback) in callbacks {
         if let Err(error) = verve::call(context, &callback, &JsValue::undefined(), &[now.into()]) {
             verve::report(context, &error);

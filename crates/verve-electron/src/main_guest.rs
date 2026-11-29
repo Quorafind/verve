@@ -50,6 +50,8 @@ impl MainGuest {
     /// [`run`]: MainGuest::run
     pub fn new(hub: Arc<Hub>) -> Self {
         crate::trace::mark(crate::trace::Point::MainThread);
+        crate::trace::set_role(format_args!("main"));
+        verve::timing::set_main();
         let mut runtime = Runtime::new();
         hub.set_up_code_cache(&mut runtime, "main");
         crate::trace::mark(crate::trace::Point::MainRuntime);
