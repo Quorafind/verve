@@ -522,6 +522,7 @@ fn script(options: Options, argv0: String, embedder: Setup) -> i32 {
         Arc::new(move || signal.raise())
     };
     let mut runtime = Runtime::new();
+    runtime.start_js_profile_from_env("run");
     if options.jitless {
         runtime.set_jit_enabled(false);
     }

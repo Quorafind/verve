@@ -1154,6 +1154,8 @@ fn end_process(context: &mut Context, code: Option<i32>) -> ! {
 
 fn finish(code: i32) -> ! {
     use std::io::Write;
+    // The runtimes are not dropped: their profiles are written now.
+    crate::js_profile::flush();
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     std::process::exit(code)
