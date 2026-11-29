@@ -53,14 +53,13 @@ impl Compound {
                         }
                     }
                 }
-                Pseudo::Nth { of: Some(list), .. } => {
+                Pseudo::Nth { of: Some(list), .. }
                     if list
                         .0
                         .iter()
-                        .any(|s| s.parts.iter().any(|(c, _)| c.reads_after() != Reads::No))
-                    {
-                        note(Reads::Elsewhere);
-                    }
+                        .any(|s| s.parts.iter().any(|(c, _)| c.reads_after() != Reads::No)) =>
+                {
+                    note(Reads::Elsewhere);
                 }
                 _ => {}
             }
