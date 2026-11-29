@@ -458,3 +458,30 @@ fn background_keywords_and_variables_reach_every_longhand() {
         );
     });
 }
+
+#[test]
+fn the_webkit_mask_names_are_the_standard_ones_and_mask_opens_into_longhands() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+            (() => {
+                const p = document.createElement('div');
+                document.body.appendChild(p);
+                const get = (name) => getComputedStyle(p).getPropertyValue(name);
+                p.style.cssText = '-webkit-mask-image: none; mask-image: url(x.svg); -webkit-mask-size: 30px; mask-repeat: no-repeat';
+                const out = [get('mask-image') === get('-webkit-mask-image'), get('-webkit-mask-image').includes('x.svg'),
+                    get('mask-size'), get('-webkit-mask-repeat'), get('mask-origin'), get('mask-composite'), get('mask-mode')];
+                p.style.cssText = 'mask-image: url(x.svg); -webkit-mask-image: none';
+                out.push(get('mask-image'));
+                p.style.cssText = '-webkit-mask: url(y.svg) 5px 5px / 30px no-repeat, linear-gradient(red, blue) subtract';
+                out.push(get('mask-position'), get('mask-size'), get('mask-repeat'), get('mask-composite'), get('-webkit-mask-composite'));
+                return out.join('|');
+            })()
+        "#
+            ),
+            "true|true|30px|no-repeat|border-box|add|match-source|none|5px 5px, 0% 0%|30px, auto|no-repeat, repeat|add, subtract|add, subtract"
+        );
+    });
+}

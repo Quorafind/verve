@@ -336,6 +336,11 @@ fn takes_lengths(name: &str) -> bool {
 /// Writes a declaration, opening up the shorthands this engine reads as their longhands, and
 /// the keywords every property takes.
 pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited: &Style) {
+    // `-webkit-mask-*` names the same properties as `mask-*` (Chromium shares their computed values).
+    let key = key
+        .strip_prefix("-webkit-")
+        .filter(|rest| rest.starts_with("mask"))
+        .unwrap_or(key);
     // A longhand declared after a shorthand with a `var()` in it is not for that shorthand to
     // set again when the `var()` is read.
     if style.contains_key(super::shorthand::VARIED) {
@@ -384,6 +389,7 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
             if key.starts_with("animation")
                 || key.starts_with("transition")
                 || key.starts_with("background")
+                || key.starts_with("mask")
             {
                 style.remove(&pending(key));
             }
@@ -644,6 +650,14 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "background-repeat" => "repeat",
         "background-origin" => "padding-box",
         "background-clip" => "border-box",
+        "mask-image" => "none",
+        "mask-size" => "auto",
+        "mask-position" => "0% 0%",
+        "mask-repeat" => "repeat",
+        "mask-origin" | "mask-clip" => "border-box",
+        "mask-composite" => "add",
+        "mask-mode" => "match-source",
+        "mask-type" => "luminance",
         "font-size" => "16px",
         "font-weight" => "400",
         "font-style" => "normal",
