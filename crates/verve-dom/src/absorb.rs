@@ -19,6 +19,12 @@ impl Document {
         self.view.borrow().computed.disagreements(&fresh)
     }
 
+    /// Brings the styles up to date and does nothing else, for the cascade benchmark.
+    #[doc(hidden)]
+    pub fn restyle_for_bench(&self) {
+        self.absorb();
+    }
+
     /// Styles and partitions brought up to date with what the document says changed.
     pub(crate) fn absorb(&self) {
         let mut state = self.state.borrow_mut();
@@ -36,9 +42,14 @@ impl Document {
         // change to some nodes keeps only the styles of the nodes it worked out again.
         let whole = full.then(|| view.computed.clone());
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::CASCADE);
-        let refreshed =
-            view.computed
-                .refresh(&state.dom, &styler, key, &changes.nodes, &changes.touched);
+        let refreshed = view.computed.refresh(
+            &state.dom,
+            &styler,
+            key,
+            &changes.nodes,
+            &changes.touched,
+            &changes.child_from,
+        );
         let dom = &state.dom;
         let mut restyled = Vec::new();
         let mut before: HashMap<NodeId, Option<Arc<css::Style>>> = refreshed.before;
