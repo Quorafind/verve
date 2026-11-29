@@ -792,6 +792,12 @@ pub(crate) fn is_attachment(headers: &[(String, String)]) -> bool {
     })
 }
 
+/// Whether `request` is one the loader answers (a picture or a font), which the next pump asks
+/// for.
+pub(crate) fn is_load_request(request: &Request) -> bool {
+    matches!(request, Request::Image(_) | Request::LoadFont { .. })
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_attachment;
@@ -804,10 +810,4 @@ mod tests {
         assert!(!is_attachment(&header("inline")));
         assert!(!is_attachment(&[]));
     }
-}
-
-/// Whether `request` is one the loader answers (a picture or a font), which the next pump asks
-/// for.
-pub(crate) fn is_load_request(request: &Request) -> bool {
-    matches!(request, Request::Image(_) | Request::LoadFont { .. })
 }
