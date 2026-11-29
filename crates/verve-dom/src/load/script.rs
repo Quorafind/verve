@@ -1,10 +1,7 @@
 //! `<script>` elements: which run, when, and what they see — HTML's "prepare the script
 //! element", for those the parser stops at and those a page inserts.
 
-use std::path::Path;
-
-use boa_engine::script::Script as BoaScript;
-use boa_engine::{Context, JsError, JsValue, Source};
+use boa_engine::{Context, JsError, JsValue};
 use url::Url;
 use verve::native::js_text;
 
@@ -199,12 +196,14 @@ fn schedule(context: &mut Context, node: NodeId, prepared: Prepared, parser: boo
         if !module && !parser {
             // A script put in the page runs as it is put in.
             let name = shared(context).borrow().url.to_string();
-            return run_classic(context, node, &prepared.text, &name, false);
+            let keep = kept(false, &prepared.text);
+            return run_classic(context, node, &prepared.text, &name, false, keep);
         }
         if !module && parser && shared(context).borrow().load.blocking_sheets == 0 {
             // The parser runs an inline script where it stands.
             let name = shared(context).borrow().url.to_string();
-            return run_classic(context, node, &prepared.text, &name, true);
+            let keep = kept(false, &prepared.text);
+            return run_classic(context, node, &prepared.text, &name, true, keep);
         }
         let flow = match (module, prepared.is_async) {
             (false, _) => Flow::Blocking,
@@ -296,7 +295,8 @@ pub(super) fn execute(doc: &Document, runtime: &mut verve::Runtime, script: Scri
             .map_or_else(|| doc.state.borrow().url.to_string(), |url| url.to_string());
         let parser = script.flow == Flow::Blocking;
         let apart = std::mem::replace(&mut shared(context).borrow_mut().load.apart, !parser);
-        run_classic(context, script.node, &script.text, &name, parser);
+        let keep = kept(script.url.is_some(), &script.text);
+        run_classic(context, script.node, &script.text, &name, parser, keep);
         shared(context).borrow_mut().load.apart = apart;
         // Its microtasks are done before `load` is heard.
         runtime.run_microtasks();
@@ -308,10 +308,27 @@ pub(super) fn execute(doc: &Document, runtime: &mut verve::Runtime, script: Scri
     runtime.run_microtasks();
 }
 
+/// How long an inline script must be for the code cache to keep it: a shorter one compiles in
+/// less time than the cache takes to look it up.
+const INLINE_KEPT: usize = 4096;
+
+/// Whether the code cache keeps a classic script: one with a `src` always, an inline one when it
+/// is large.
+fn kept(external: bool, text: &str) -> bool {
+    external || text.len() >= INLINE_KEPT
+}
+
 /// Runs `source` as a classic script of `node`, which `document.currentScript` is meanwhile.
 /// A script the parser stopped at (`parser`) is where `document.write` goes in meanwhile, and
 /// so is any script it runs in turn.
-fn run_classic(context: &mut Context, node: NodeId, source: &str, name: &str, parser: bool) {
+fn run_classic(
+    context: &mut Context,
+    node: NodeId,
+    source: &str,
+    name: &str,
+    parser: bool,
+    keep: bool,
+) {
     let (before, writing, point) = {
         let state = shared(context);
         let mut state = state.borrow_mut();
@@ -328,18 +345,13 @@ fn run_classic(context: &mut Context, node: NodeId, source: &str, name: &str, pa
     // The document's scripts are the main world's, whoever put them there: a preload that
     // inserts one does not run it in its own world, with its own `process` and its imports.
     let result = verve::in_world(context, verve::MAIN_WORLD, |context| {
-        // `Context::eval`, in two steps to time them; a classic script has no code cache.
+        // `Context::eval`, in two steps to time them. The code cache, if the runtime has one,
+        // reads the compiled script back (`verve::classic_script`); its key has the global scope
+        // of the realm the script compiles in, which here is the main world's.
         let mut timed = verve::timing::scope("classic", || name.to_owned(), source.len());
+        let parsed = verve::classic_script(source, name, keep, context);
         if let Some(timed) = timed.as_mut() {
-            timed.compiling();
-        }
-        let parsed = BoaScript::parse(
-            Source::from_bytes(source).with_path(Path::new(name)),
-            None,
-            context,
-        );
-        if let Some(timed) = timed.as_mut() {
-            timed.compiled("off");
+            timed.compiled_last();
         }
         let result = parsed.and_then(|script| script.evaluate(context));
         if let Some(timed) = timed {
