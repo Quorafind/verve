@@ -197,6 +197,7 @@ fn verve_run_writes_its_profile_where_the_variable_says() {
     assert!(profiles.join(format!("run-{pid}.top.txt")).is_file());
 }
 
+/// Empty is unset: nothing is written, not even into the working folder an empty path names.
 #[test]
 fn verve_run_writes_nothing_without_the_variable() {
     let dir = fresh_dir("off");
@@ -206,7 +207,7 @@ fn verve_run_writes_nothing_without_the_variable() {
         .arg("run")
         .arg(&script)
         .current_dir(&dir)
-        .env_remove("VERVE_JS_PROFILE")
+        .env("VERVE_JS_PROFILE", "")
         .output()
         .expect("verve runs");
     assert!(output.status.success(), "{output:?}");
@@ -219,6 +220,7 @@ fn verve_run_writes_nothing_without_the_variable() {
                 .to_string_lossy()
                 .into_owned()
         })
+        .filter(|name| name.ends_with(".folded") || name.ends_with(".top.txt"))
         .collect();
-    assert_eq!(names, ["hot.js"]);
+    assert!(names.is_empty(), "{names:?}");
 }
