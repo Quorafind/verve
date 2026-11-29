@@ -24,6 +24,7 @@ mod incremental;
 mod inline;
 mod layout;
 mod marker;
+mod mask;
 mod measure;
 mod paint;
 mod paint_style;
@@ -42,8 +43,8 @@ mod value;
 pub use controls::{BULLET, ControlKind, ControlLook, DateKind, PLACEHOLDER, SelectOption};
 pub use display_list::{
     AppRegionKind, Border, BorderLine, Chunk, ChunkId, Cursor, DecorationKind, DisplayList, Fill,
-    ImageKey, ObjectFit, PaintItem, Placed, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba,
-    Shadow, VectorSpec,
+    ImageKey, ObjectFit, PaintItem, Placed, PlacedMask, RasterSpec, ResolvedHitbox,
+    ResolvedScroller, Rgba, Shadow, VectorSpec,
 };
 pub use edit::Edits;
 pub use engine::LayoutEngine;
@@ -60,6 +61,7 @@ pub use inline::{
     TextFragment, TextPaint, TextShadow,
 };
 pub use marker::{Bullet, Symbol};
+pub use mask::{Composite, MaskItem, MaskLayer};
 pub use measure::{FontKey, FontMetrics, HeadlessMeasurer, PlacedGlyph, ShapedRun, TextMeasurer};
 pub use smooth::{Glides, Smooth};
 pub use svg::rasterize as rasterize_svg;

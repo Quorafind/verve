@@ -18,6 +18,7 @@ use verve_dom::{NodeId, Rect};
 
 use crate::controls::{ControlKind, ControlLook};
 use crate::gradient::Gradient;
+use crate::mask::MaskItem;
 use crate::measure::{FontKey, PlacedGlyph};
 
 /// A colour as red, green, blue and alpha, each in `0..=1`.
@@ -185,6 +186,17 @@ impl DisplayList {
         self.walk(offset_of, None, &|_| true).placed
     }
 
+    /// [`DisplayList::placed`] or [`DisplayList::placed_within`] (with a `window`), and the masks
+    /// the items are in: [`Placed::mask`] is an index into them.
+    pub fn placed_masked(
+        &self,
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+        window: Option<Rect>,
+    ) -> (Vec<Placed<'_>>, Vec<PlacedMask<'_>>) {
+        let walk = self.walk(offset_of, window, &|_| true);
+        (walk.placed, walk.masks)
+    }
+
     /// [`DisplayList::placed`] without the chunks that lie wholly outside `window` (in window
     /// coordinates), or outside the clip they are under: what is left is all that can be seen,
     /// at a cost of the chunks and the items that are seen.
@@ -230,6 +242,7 @@ impl DisplayList {
         let mut walk = Walk {
             placed: Vec::new(),
             frames: Vec::new(),
+            masks: Vec::new(),
         };
         // What each open effect had before it.
         let mut open: Vec<Under> = Vec::new();
@@ -276,7 +289,26 @@ impl DisplayList {
                     open.push(now);
                     now.opacity *= alpha;
                 }
-                PaintItem::PopClip | PaintItem::PopScroll | PaintItem::PopOpacity => {
+                PaintItem::PushMask(mask) => {
+                    open.push(now);
+                    let mut shift = [0.; 2];
+                    for node in &mask.scrolls {
+                        let offset = offset_of(*node)
+                            .or_else(|| self.scrolls.get(node).copied())
+                            .unwrap_or([0.; 2]);
+                        shift = [shift[0] + offset[0], shift[1] + offset[1]];
+                    }
+                    walk.masks.push(PlacedMask {
+                        item: mask,
+                        shift,
+                        parent: now.mask,
+                    });
+                    now.mask = Some(walk.masks.len() - 1);
+                }
+                PaintItem::PopClip
+                | PaintItem::PopScroll
+                | PaintItem::PopOpacity
+                | PaintItem::PopMask => {
                     now = open.pop().unwrap_or(Under::OUTSIDE);
                 }
                 item if !keep(item) => {}
@@ -286,6 +318,7 @@ impl DisplayList {
                     clip: now.clip,
                     opacity: now.opacity,
                     frame: now.frame,
+                    mask: now.mask,
                     listed: match item {
                         PaintItem::Scroller { node, .. } => {
                             self.scrolls.get(node).copied().unwrap_or([0.; 2])
@@ -472,6 +505,7 @@ struct Under {
     shift: [f32; 2],
     opacity: f32,
     frame: Option<usize>,
+    mask: Option<usize>,
 }
 
 impl Under {
@@ -481,6 +515,7 @@ impl Under {
         shift: [0.; 2],
         opacity: 1.,
         frame: None,
+        mask: None,
     };
 }
 
@@ -494,6 +529,16 @@ struct Frame {
 struct Walk<'a> {
     placed: Vec<Placed<'a>>,
     frames: Vec<Frame>,
+    masks: Vec<PlacedMask<'a>>,
+}
+
+/// A mask of a walk, placed: where it is in the window is `item.bounds` minus `shift`.
+#[derive(Clone, Copy, Debug)]
+pub struct PlacedMask<'a> {
+    pub item: &'a MaskItem,
+    pub shift: [f32; 2],
+    /// The mask it is inside, as an index into the walk's masks.
+    pub parent: Option<usize>,
 }
 
 fn scrollers_of(
@@ -518,6 +563,8 @@ pub struct Placed<'a> {
     pub opacity: f32,
     /// The innermost scroll frame it is in, as an index into the walk's frame table.
     frame: Option<usize>,
+    /// The innermost mask it is in, as an index into the masks [`DisplayList::placed_masked`] gives.
+    pub mask: Option<usize>,
     /// For a [`PaintItem::Scroller`], the offset the list has for it.
     listed: [f32; 2],
 }
@@ -688,6 +735,9 @@ pub enum PaintItem {
     /// Everything up to the matching [`PaintItem::PopOpacity`] is drawn as one group at this opacity.
     PushOpacity(f32),
     PopOpacity,
+    /// Everything up to the matching [`PaintItem::PopMask`] shows only where the mask does (P45).
+    PushMask(Arc<MaskItem>),
+    PopMask,
     /// Where the pointer reaches `node`. `bounds` is the border box in the space of the frames it
     /// is in, cut to the clips in the same frame; [`DisplayList::resolved_hitboxes`] places it.
     Hitbox {

@@ -109,11 +109,7 @@ impl Painter<'_> {
 
     /// The effects to have open around `around`: the opacity groups being painted, then it.
     fn wanted(&self, around: &[Around]) -> Vec<Effect> {
-        let mut wanted: Vec<Effect> = self
-            .groups
-            .iter()
-            .map(|(opacity, owner)| Effect::Opacity(*opacity, *owner))
-            .collect();
+        let mut wanted = self.groups.clone();
         wanted.extend(around.iter().map(|entry| match entry {
             Around::Clip(rect, radii) => Effect::Clip(*rect, *radii),
             Around::Scroll(node) => Effect::Scroll(*node),

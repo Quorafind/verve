@@ -26,6 +26,7 @@ use crate::display_list::{
     Border, DisplayList, Fill, ObjectFit, PaintItem, RasterSpec, VectorSpec,
 };
 use crate::layout::Laid;
+use crate::mask::MaskItem;
 use crate::place::{Around, Placed, around, clips_in_frame, padding_box};
 use crate::props::Position;
 use crate::replaced::fit_rect;
@@ -40,6 +41,8 @@ pub(crate) enum Effect {
     Scroll(verve_dom::NodeId),
     /// An opacity group, told apart by the stacking context that makes it.
     Opacity(f32, usize),
+    /// A mask, told apart by the stacking context that makes it.
+    Mask(Arc<MaskItem>, usize),
 }
 
 /// How a box takes part in its stacking context.
@@ -70,7 +73,8 @@ struct Painter<'a> {
     drawings: &'a std::collections::HashMap<usize, Drawing>,
     vectors: Vec<VectorSpec>,
     open: Vec<Effect>,
-    groups: Vec<(f32, usize)>,
+    /// The opacity groups and masks of the stacking contexts being painted, outermost first.
+    groups: Vec<Effect>,
     outlines: Vec<usize>,
     /// The box whose background was given to the canvas.
     canvas_from: Option<usize>,
@@ -219,8 +223,12 @@ impl Painter<'_> {
     /// Paints a stacking context: `index` and everything stacked inside it.
     fn context(&mut self, index: usize) {
         let opacity = self.tree.boxes[index].props.opacity;
+        let groups = self.groups.len();
         if opacity < 1. {
-            self.groups.push((opacity, index));
+            self.groups.push(Effect::Opacity(opacity, index));
+        }
+        if let Some(mask) = self.mask_of(index) {
+            self.groups.push(Effect::Mask(mask, index));
         }
         // Outlines wait for the end of the context they are painted in, not of an inner one.
         let outer_outlines = std::mem::take(&mut self.outlines);
@@ -242,9 +250,27 @@ impl Painter<'_> {
         self.flush_outlines();
         self.outlines = outer_outlines;
         self.scroller(index);
-        if opacity < 1. {
-            self.groups.pop();
-        }
+        self.groups.truncate(groups);
+    }
+
+    /// The mask of the box `index`, in the frame it is in.
+    fn mask_of(&mut self, index: usize) -> Option<Arc<MaskItem>> {
+        let node = &self.tree.boxes[index];
+        let style = node.props.paint.mask.as_ref()?;
+        let rect = self.placed.paint_rect[index];
+        let scrolls = around(self.tree, self.laid, self.placed, index)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                Around::Scroll(node) => Some(node),
+                Around::Clip(..) => None,
+            })
+            .collect();
+        Some(Arc::new(style.item(
+            ([rect.x, rect.y], [rect.width, rect.height]),
+            (node.props.paint.border.widths, self.laid.padding[index]),
+            scrolls,
+            &mut self.rasters,
+        )))
     }
 
     fn layer(&mut self, index: usize) {
@@ -590,11 +616,7 @@ impl Painter<'_> {
     /// Opens what the items of a box need around them: the opacity groups being painted, then
     /// the clips and scroll frames of its containing blocks.
     fn open_around(&mut self, around: &[Around]) {
-        let mut wanted: Vec<Effect> = self
-            .groups
-            .iter()
-            .map(|(opacity, owner)| Effect::Opacity(*opacity, *owner))
-            .collect();
+        let mut wanted = self.groups.clone();
         wanted.extend(around.iter().map(|entry| match entry {
             Around::Clip(rect, radii) => Effect::Clip(*rect, *radii),
             Around::Scroll(node) => Effect::Scroll(*node),
@@ -615,6 +637,7 @@ impl Painter<'_> {
                 Some(Effect::Clip(..)) => self.items.push(PaintItem::PopClip),
                 Some(Effect::Scroll(_)) => self.items.push(PaintItem::PopScroll),
                 Some(Effect::Opacity(..)) => self.items.push(PaintItem::PopOpacity),
+                Some(Effect::Mask(..)) => self.items.push(PaintItem::PopMask),
                 None => break,
             }
         }
@@ -626,6 +649,7 @@ impl Painter<'_> {
                 },
                 Effect::Scroll(node) => PaintItem::PushScroll { node: *node },
                 Effect::Opacity(opacity, _) => PaintItem::PushOpacity(*opacity),
+                Effect::Mask(mask, _) => PaintItem::PushMask(Arc::clone(mask)),
             });
             self.open.push(effect.clone());
         }
