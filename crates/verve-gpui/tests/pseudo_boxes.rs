@@ -38,12 +38,6 @@ const INK: i16 = 160;
 /// The cells whose ink is not compared, with why. A cell is dropped from here when it is right.
 const LATER: &[(u32, &str)] = &[
     (
-        16,
-        "the reading view's float and margin are `float: inline-start` and `margin-inline-start` (P39)",
-    ),
-    (17, "the same (P39)"),
-    (37, "the guide is placed by `inset-inline-start` (P39)"),
-    (
         12,
         "an absolute `::after` with no inset after inline text is at the inline static position (the same line, after the text); the block one (under the text) is taken",
     ),

@@ -451,12 +451,12 @@ fn tab_size(reader: &Reader) -> usize {
         .unwrap_or(8)
 }
 
-/// Whether text runs right to left: `direction: rtl`, or the nearest `dir` attribute that says so.
+/// Whether text runs right to left: the `direction` the cascade gives it (the user agent's sheet
+/// turns a `dir` attribute into one), or, where it has none, the nearest `dir` attribute that
+/// says so.
 fn is_rtl(reader: &Reader) -> bool {
-    match reader.text("direction").map(str::trim) {
-        Some("rtl") => return true,
-        Some("ltr") if !matches!(reader.values, Values::Node(_)) => return false,
-        _ => {}
+    if let Some(direction) = reader.text("direction").map(str::trim) {
+        return direction.eq_ignore_ascii_case("rtl");
     }
     let snapshot = reader.env.snapshot;
     let mut at = Some(reader.node);

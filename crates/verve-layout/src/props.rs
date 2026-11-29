@@ -411,6 +411,17 @@ impl<'a> Reader<'a> {
         self.text(property).unwrap_or(default)
     }
 
+    /// Whether the `direction` of the box the element is in is `rtl`: what the `inline-start` and
+    /// `inline-end` of `float` and `clear` are measured by (CSS Logical 1, 2.3; Chromium takes
+    /// the containing block's style), where for a margin it is the element's own.
+    fn container_is_rtl(&self) -> bool {
+        self.snapshot
+            .dom
+            .flat_parent(self.node)
+            .and_then(|parent| self.snapshot.style(parent, "direction"))
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"))
+    }
+
     fn dim(&mut self, property: &str) -> Dim {
         let Some(text) = self.text(property) else {
             return Dim::Auto;
@@ -639,6 +650,22 @@ fn translation_of(reader: &Reader) -> Option<Translation> {
     }
 }
 
+/// `inline-start` and `inline-end` as the side an element reading `rtl` means by them; any
+/// other value as it is.
+fn logical_side(value: &str, rtl: bool) -> &str {
+    match (value, rtl) {
+        ("inline-start", false) | ("inline-end", true) => "left",
+        ("inline-start", true) | ("inline-end", false) => "right",
+        _ => value,
+    }
+}
+
+/// Whether `float: value` puts the box on the right. Every value that is not `right` or
+/// `inline-end`/`inline-start` meaning it floats left, as it always has.
+fn floats_right(value: &str, rtl: bool) -> bool {
+    logical_side(value, rtl) == "right"
+}
+
 /// Display, position, sizes, spacing and borders: the box itself.
 fn box_model(
     reader: &mut Reader,
@@ -665,13 +692,13 @@ fn box_model(
         taffy::Position::Relative
     };
     if float {
-        style.float = if reader.text_or("float", "none") == "right" {
+        style.float = if floats_right(reader.text_or("float", "none"), reader.container_is_rtl()) {
             Float::Right
         } else {
             Float::Left
         };
     }
-    style.clear = match reader.text_or("clear", "none") {
+    style.clear = match logical_side(reader.text_or("clear", "none"), reader.container_is_rtl()) {
         "left" => Clear::Left,
         "right" => Clear::Right,
         "both" => Clear::Both,

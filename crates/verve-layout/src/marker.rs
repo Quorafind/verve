@@ -105,7 +105,7 @@ pub(crate) fn read(snapshot: &Snapshot, node: NodeId) -> Option<Read> {
         look,
         style: Arc::clone(style),
         inside: own("list-style-position") == Some("inside"),
-        rtl: own("direction") == Some("rtl"),
+        rtl: own("direction").is_some_and(|d| d.eq_ignore_ascii_case("rtl")),
     })
 }
 

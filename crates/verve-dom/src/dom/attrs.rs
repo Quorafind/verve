@@ -200,7 +200,11 @@ impl Dom {
             {
                 return;
             }
-            upsert(&mut node.style, property, value);
+            // Setting a property that is there takes it from its place to the end, as
+            // CSSOM's "set a CSS declaration" does, so the later of two names in one logical
+            // group (`margin-left`, `margin-inline-start`) wins.
+            node.style.retain(|(k, _)| k != property);
+            node.style.push((property.to_owned(), value.to_owned()));
             node.important.retain(|k| k != property);
             if important {
                 node.important.push(property.to_owned());
