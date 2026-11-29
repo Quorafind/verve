@@ -297,7 +297,8 @@ fn calc_folds_absolute_lengths_into_pixels() {
         assert_eq!(style(&mut page, "target", "z-index"), "5");
         // A font size is computed first: `1em` is the parent's 16.
         assert_eq!(style(&mut page, "target", "font-size"), "18px");
-        assert_eq!(style(&mut page, "target", "line-height"), "3");
+        // A unitless line height reads as the pixels it makes (Electron 39.8.10): 3 × 18px.
+        assert_eq!(style(&mut page, "target", "line-height"), "54px");
         // A function in a shorthand is folded in the longhand it lands in.
         assert_eq!(style(&mut page, "target", "margin-right"), "3px");
         assert_eq!(page.console(), "");
@@ -366,7 +367,8 @@ fn a_slash_is_not_division_outside_a_math_function() {
         assert_eq!(style(&mut page, "target", "grid-column"), "1 / -1");
         assert_eq!(style(&mut page, "target", "grid-row"), "2 / span 2");
         assert_eq!(style(&mut page, "target", "aspect-ratio"), "16 / 9");
-        assert_eq!(style(&mut page, "target", "line-height"), "1.5");
+        // The `/1.5` of the `font` shorthand is the line height; read, it is 1.5 × 12px.
+        assert_eq!(style(&mut page, "target", "line-height"), "18px");
         assert_eq!(page.console(), "");
     });
 }

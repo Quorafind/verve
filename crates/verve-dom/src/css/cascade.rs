@@ -7,16 +7,17 @@ use super::boxes::Boxes;
 use super::calc::{length, length_calc, math_text};
 use super::color::color_text;
 use super::layer::{History, Place};
+use super::logical::{LOGICAL, is_pair, maybe_logical, physical};
 use super::media::Environment;
 use super::pseudo::{PseudoBox, PseudoElement};
 use super::scope::matched_rules;
 use super::selector::MatchCache;
 use super::sheet::Declaration;
-use super::shorthand::{expansion, longhands, pending};
+use super::shorthand::{expansion, longhands, note_var, pending};
 use super::styler::{Features, Styler};
 use super::values::{
-    FONT_LONGHANDS, font_longhands, format_px, is_inherited, resolve_custom, set_declared,
-    substitute,
+    FONT_LONGHANDS, absolutize_inherited_lengths, font_longhands, format_px, is_inherited,
+    resolve_custom, set_declared, substitute,
 };
 use super::{ROOT_FONT_SIZE, font_size_px};
 use crate::dom::marks::Touch;
@@ -858,6 +859,7 @@ impl<'a> Walk<'a> {
         let env = self.styler.environment();
         let font_size = compute_font_size(&mut style, inherited, root, env);
         compute_math(&mut style, (font_size, root), env, &mut self.memo.math);
+        absolutize_inherited_lengths(&mut style, font_size, root);
         (style, font_size)
     }
 }
@@ -922,39 +924,124 @@ fn apply<'a>(
 ) -> Font<'a> {
     let mut font = Font::default();
     let mut history = History::default();
+    // Logical properties are swapped for the physical ones the element's own `direction` makes
+    // of them, so `direction` is settled first, over every declaration of the element.
+    let rtl = matched
+        .iter()
+        .any(|(_, d)| maybe_logical(&d.name))
+        .then(|| is_rtl(style, &matched));
+    // `direction: revert` is what the user agent's sheet said (`dir=rtl` is one of its rules),
+    // and the inherited direction when it said nothing.
+    let mut ua_direction: Option<&str> = None;
     for (rank, declaration) in matched {
-        let (name, value) = (declaration.name.as_str(), declaration.value.as_str());
-        font.note(name);
-        if !revert {
-            set_declared(style, name, value, inherited);
-        } else if says_revert_layer(declaration) {
-            for longhand in longhands(name) {
-                // What the layers under it said, opened up as a declaration is; `unset` when
-                // none did, as a property nothing set.
-                match history.revert(&longhand, rank.place()).map(str::to_owned) {
-                    Some(before) => style.insert(longhand, before),
-                    // The shorthand's own key: `unset` on it would reach every longhand, and undo
-                    // the ones this loop has rolled back already (`longhands` comes in no order).
-                    None if longhand == name && expansion(name).is_some() => {
-                        style.remove(&longhand)
-                    }
-                    None => {
-                        set_declared(style, &longhand, "unset", inherited);
-                        None
-                    }
-                };
+        font.note(&declaration.name);
+        let mut text = declaration.value.as_str();
+        if declaration.name == "direction" {
+            if rank.precedence == Precedence::UserAgent {
+                ua_direction = Some(text);
+            } else if text.trim().eq_ignore_ascii_case("revert") {
+                text = ua_direction.unwrap_or("inherit");
             }
-        } else {
-            let before = style.clone();
-            set_declared(style, name, value, inherited);
-            for (key, now) in style.iter() {
-                if before.get(key) != Some(now) {
-                    history.record(key, rank.place(), now);
+        }
+        let mapped = rtl.and_then(|rtl| physical(&declaration.name, text, rtl));
+        match mapped {
+            Some(declared) => {
+                for (name, value) in &declared {
+                    apply_one(style, &mut history, rank, name, value, inherited, revert);
                 }
+                // The two values of `margin-inline: var(--m)` are told apart once `--m` is
+                // known: until then each edge holds the whole text, marked, and the
+                // declaration is kept to be mapped again (see `resolve_variables`).
+                if text.contains("var(") && is_pair(&declaration.name) {
+                    for (name, _) in &declared {
+                        note_var(style, name, true);
+                    }
+                    style.insert(
+                        format!("{LOGICAL}{}", declaration.name),
+                        format!("{}{}", u8::from(rtl.unwrap_or(false)), text),
+                    );
+                }
+            }
+            None => {
+                let name = &declaration.name;
+                let value = text;
+                apply_one(style, &mut history, rank, name, value, inherited, revert);
             }
         }
     }
+    // Keywords are not case sensitive, and what reads `direction` compares it as `rtl`.
+    if let Some(direction) = style.get_mut("direction")
+        && !direction.contains("var(")
+        && direction.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        direction.make_ascii_lowercase();
+    }
     font
+}
+
+/// Whether the element ends up with `direction: rtl`: the last declaration of it that says a
+/// direction, or what it inherited. (A `var()` there is not known yet, and leaves it as it was.)
+fn is_rtl(style: &Style, matched: &[(Rank, &Declaration)]) -> bool {
+    let mut rtl = style
+        .get("direction")
+        .is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"));
+    let inherited = rtl;
+    // What the user agent's sheet said, which `revert` goes back to.
+    let mut user_agent = None;
+    for (rank, declaration) in matched {
+        if declaration.name == "direction" {
+            let now = match declaration.value.trim().to_ascii_lowercase().as_str() {
+                "rtl" => Some(true),
+                "ltr" | "initial" | "revert-layer" => Some(false),
+                "inherit" | "unset" => Some(inherited),
+                "revert" => Some(user_agent.unwrap_or(inherited)),
+                _ => None,
+            };
+            if rank.precedence == Precedence::UserAgent {
+                user_agent = now;
+            }
+            rtl = now.unwrap_or(rtl);
+        }
+    }
+    rtl
+}
+
+/// Applies one declaration, noting what it changed for `revert-layer` when one is about.
+fn apply_one(
+    style: &mut Style,
+    history: &mut History,
+    rank: Rank,
+    name: &str,
+    value: &str,
+    inherited: &Style,
+    revert: bool,
+) {
+    if !revert {
+        set_declared(style, name, value, inherited);
+    } else if value.trim().eq_ignore_ascii_case("revert-layer") {
+        for longhand in longhands(name) {
+            // What the layers under it said, opened up as a declaration is; `unset` when
+            // none did, as a property nothing set.
+            match history.revert(&longhand, rank.place()).map(str::to_owned) {
+                Some(before) => style.insert(longhand, before),
+                // The shorthand's own key: `unset` on it would reach every longhand, and undo
+                // the ones this loop has rolled back already (`longhands` comes in no order).
+                None if longhand == name && expansion(name).is_some() => style.remove(&longhand),
+                None => {
+                    set_declared(style, &longhand, "unset", inherited);
+                    None
+                }
+            };
+        }
+    } else {
+        let before = style.clone();
+        set_declared(style, name, value, inherited);
+        for (key, now) in style.iter() {
+            if before.get(key) != Some(now) {
+                history.record(key, rank.place(), now);
+            }
+        }
+    }
 }
 
 /// `var()` resolved against what `style` holds, custom properties included; a value that
@@ -984,7 +1071,23 @@ fn resolve_variables(style: &mut Style, inherited: &Style) {
                 if varied
                     && matches!(
                         key.as_str(),
-                        "transition" | "animation" | "background" | "list-style"
+                        "transition"
+                            | "animation"
+                            | "background"
+                            | "list-style"
+                            | "margin"
+                            | "padding"
+                            | "inset"
+                            | "border"
+                            | "border-top"
+                            | "border-right"
+                            | "border-bottom"
+                            | "border-left"
+                            | "border-width"
+                            | "border-style"
+                            | "border-color"
+                            | "border-radius"
+                            | "outline"
                     )
                 {
                     reopen.push((key.clone(), value.clone()));
@@ -1014,7 +1117,33 @@ fn resolve_variables(style: &mut Style, inherited: &Style) {
             }
         }
     }
+    map_waiting_logical(style);
     style.retain(|k, _| !k.starts_with('\u{0}'));
+}
+
+/// The logical shorthands with a `var()` in them, mapped now that the `var()` is read: their two
+/// values, or none (invalid at computed-value time, so what they set is unset).
+fn map_waiting_logical(style: &mut Style) {
+    let waiting: Vec<(String, String)> = style
+        .iter()
+        .filter(|(key, _)| key.starts_with(LOGICAL))
+        .map(|(key, text)| (key[LOGICAL.len()..].to_owned(), text.clone()))
+        .collect();
+    for (name, text) in waiting {
+        let (rtl, value) = text.split_at(1.min(text.len()));
+        let rtl = rtl == "1";
+        let names = physical(&name, "", rtl).unwrap_or_default();
+        let values = physical(&name, value, rtl).unwrap_or_default();
+        for (at, (edge, _)) in names.iter().enumerate() {
+            if !style.contains_key(&pending(edge)) {
+                continue;
+            }
+            match values.get(at) {
+                Some((_, text)) => style.insert(edge.clone(), text.clone()),
+                None => style.remove(edge),
+            };
+        }
+    }
 }
 
 /// Whether `property` is a color's: what `getComputedStyle` answers as `rgb()`.

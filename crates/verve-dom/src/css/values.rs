@@ -2,8 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::calc::length;
+use super::calc::{length, length_calc};
 use super::cascade::Style;
+use super::media::Environment;
 use super::shorthand::{expansion, pending};
 use super::syntax::{decimal, split_outside};
 
@@ -177,13 +178,169 @@ pub(crate) fn font_size_px(value: &str, parent: f32) -> Option<f32> {
     length(value, parent)
 }
 
+/// The units a computed length leaves as pixels: everything but `px` itself.
+const RELATIVE_UNITS: [&str; 9] = ["em", "ex", "ch", "rem", "pt", "pc", "in", "cm", "mm"];
+
+/// Whether `word` is a number with one of the [`RELATIVE_UNITS`].
+fn is_relative_length(word: &str) -> bool {
+    let unit = word.trim_start_matches(|c: char| c.is_ascii_digit() || "+-.".contains(c));
+    word.len() > unit.len() && RELATIVE_UNITS.contains(&unit.to_ascii_lowercase().as_str())
+}
+
+/// `word` (a length in one of the [`RELATIVE_UNITS`]) as pixels, against `font_size` and `root`.
+fn absolute_length(word: &str, font_size: f32, root: f32) -> Option<String> {
+    let length = length_calc(word, font_size, root, &Environment::default())?;
+    (length.percent == 0.).then(|| format_px(length.px))
+}
+
+/// The properties a child inherits as the length they come to, not as the text that was written:
+/// a `line-height: 2em` is 20px for a box of 10px and for the 20px box inside it alike.
+const INHERITED_LENGTHS: [&str; 4] = [
+    "line-height",
+    "letter-spacing",
+    "word-spacing",
+    "text-indent",
+];
+
+/// Computes the inherited lengths of `style` that are written in `em`, `rem`, `pt`… (and a
+/// `line-height` that is a percentage) to pixels, against the element's own font size, so that
+/// what inherits them inherits the pixels. A unitless `line-height` stays a number, which is
+/// inherited as one.
+pub(super) fn absolutize_inherited_lengths(style: &mut Style, font_size: f32, root: f32) {
+    for property in INHERITED_LENGTHS {
+        let Some(value) = style.get_mut(property) else {
+            continue;
+        };
+        let text = value.trim();
+        if text.contains('(') {
+            continue;
+        }
+        let computed = if is_relative_length(text) {
+            absolute_length(text, font_size, root)
+        } else if property == "line-height" {
+            text.strip_suffix('%')
+                .and_then(|percent| percent.trim().parse::<f32>().ok())
+                .map(|percent| format_px(percent / 100. * font_size))
+        } else {
+            None
+        };
+        if let Some(computed) = computed {
+            *value = computed;
+        }
+    }
+}
+
+/// What a script reads from `getComputedStyle`: a length written in `em`, `rem`, `pt`… is the
+/// pixels it comes to, in every value of `style` that is words and lengths (`1em`, `0 2em`,
+/// `1.5em solid`, `1em 2em, 3em 4em`; a function, a string or a custom property is left as it
+/// is), a unitless `line-height` is the pixels it makes, and the size in a `font` shorthand is
+/// the font size. `root` is the root element's font size, asked for only when a `rem` is there.
+pub(crate) fn computed_lengths(style: &mut Style, root: impl FnOnce() -> f32) {
+    let font_size = style
+        .get("font-size")
+        .and_then(|size| length(size, ROOT_FONT_SIZE))
+        .unwrap_or(ROOT_FONT_SIZE);
+    let mut root = Some(root);
+    let mut root_size = None;
+    for (name, value) in style.iter_mut() {
+        if name.starts_with("--") || name == "font-size" || value.contains(['(', '"', '\'']) {
+            continue;
+        }
+        if name == "line-height" {
+            if let Ok(number) = value.trim().parse::<f32>() {
+                *value = format_px(number * font_size);
+            }
+        } else if name == "font" {
+            // The size is written against the parent's font size, and is the element's by now.
+            let size = font_longhands(value)
+                .and_then(|longhands| longhands.into_iter().find(|(name, _)| *name == "font-size"));
+            if let Some((_, written)) = size {
+                *value = value.replacen(&written, &format_px(font_size), 1);
+            }
+            continue;
+        }
+        // A length written as a bare `0` reads as `0px` (`border-top-width: 0`, `margin: 0 1em`);
+        // a `0` that is a number (`z-index`, `opacity`, `flex-grow`) stays as it is.
+        let zero = |word: &str| word.trim_end_matches(',') == "0";
+        if takes_lengths(name) && value.split_whitespace().any(zero) {
+            let words: Vec<String> = value
+                .split_whitespace()
+                .map(|word| {
+                    if zero(word) {
+                        format!("0px{}", &word[1..])
+                    } else {
+                        word.to_owned()
+                    }
+                })
+                .collect();
+            *value = words.join(" ");
+        }
+        // A word may end in the comma of a list: the unit is what is before it.
+        let relative = |word: &str| is_relative_length(word.trim_end_matches(','));
+        if !value.split_whitespace().any(relative) {
+            continue;
+        }
+        let words: Vec<String> = value
+            .split_whitespace()
+            .map(|word| {
+                if !relative(word) {
+                    return word.to_owned();
+                }
+                let bare = word.trim_end_matches(',');
+                let root = *root_size.get_or_insert_with(|| root.take().map_or(font_size, |f| f()));
+                absolute_length(bare, font_size, root).map_or_else(
+                    || word.to_owned(),
+                    |px| format!("{px}{}", &word[bare.len()..]),
+                )
+            })
+            .collect();
+        *value = words.join(" ");
+    }
+}
+
 pub(super) fn format_px(px: f32) -> String {
     format!("{}px", decimal(px))
+}
+
+/// Whether the longhand `name` holds lengths, so that a bare `0` in it is `0px` when read.
+fn takes_lengths(name: &str) -> bool {
+    matches!(
+        name,
+        "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "width"
+            | "height"
+            | "min-width"
+            | "min-height"
+            | "max-width"
+            | "max-height"
+            | "gap"
+            | "row-gap"
+            | "column-gap"
+            | "outline-width"
+            | "outline-offset"
+            | "letter-spacing"
+            | "word-spacing"
+            | "text-indent"
+            | "flex-basis"
+            | "background-position"
+            | "border-spacing"
+    ) || name.starts_with("margin-")
+        || name.starts_with("padding-")
+        || name.starts_with("inset-")
+        || (name.starts_with("border-") && (name.ends_with("-width") || name.ends_with("-radius")))
 }
 
 /// Writes a declaration, opening up the shorthands this engine reads as their longhands, and
 /// the keywords every property takes.
 pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited: &Style) {
+    // A longhand declared after a shorthand with a `var()` in it is not for that shorthand to
+    // set again when the `var()` is read.
+    if style.contains_key(super::shorthand::VARIED) {
+        style.remove(&pending(key));
+    }
     let keyword = matches!(
         value.trim().to_ascii_lowercase().as_str(),
         "inherit" | "initial" | "unset" | "revert" | "revert-layer"
@@ -500,8 +657,11 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "text-align" => "start",
         "direction" => "ltr",
         "transform" | "translate" | "rotate" | "scale" | "filter" | "backdrop-filter"
-        | "box-shadow" | "text-shadow" | "max-width" | "max-height" | "border-style" => "none",
-        "min-width" | "min-height" => "0px",
+        | "box-shadow" | "text-shadow" | "max-width" | "max-height" | "border-style"
+        | "max-inline-size" | "max-block-size" => "none",
+        "min-width" | "min-height" | "min-inline-size" | "min-block-size" => "0px",
+        _ if property.starts_with("border-") && property.ends_with("-style") => "none",
+        _ if property.starts_with("border-") && property.ends_with("-radius") => "0px",
         "margin-top"
         | "margin-right"
         | "margin-bottom"
@@ -593,23 +753,25 @@ input, select, textarea, button, img, video, canvas, iframe, svg, audio, progres
 video { object-fit: contain }
 audio:not([controls]) { display: none }
 body { margin: 8px }
-p, blockquote, figure, dl, menu { margin-top: 1em; margin-bottom: 1em }
-ul, ol, menu, dir { margin-top: 1em; margin-bottom: 1em; padding-left: 40px }
+[dir=ltr i] { direction: ltr }
+[dir=rtl i] { direction: rtl }
+p, blockquote, figure, dl, menu { margin-block: 1em }
+ul, ol, menu, dir { margin-block: 1em; padding-inline-start: 40px }
 ul, menu, dir { list-style-type: disc }
 ol { list-style-type: decimal }
-:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-top: 0; margin-bottom: 0 }
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-block: 0 }
 :is(dir, menu, ol, ul) ul { list-style-type: circle }
 :is(dir, menu, ol, ul) :is(dir, menu, ol, ul) ul { list-style-type: square }
 details > summary:first-of-type { display: list-item; counter-increment: list-item 0; list-style-type: disclosure-closed; list-style-position: inside }
 details[open] > summary:first-of-type { list-style-type: disclosure-open }
-blockquote, figure { margin-left: 40px; margin-right: 40px }
-dd { margin-left: 40px }
-h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; font-weight: bold }
-h2 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em; font-weight: bold }
-h3 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em; font-weight: bold }
-h4 { margin-top: 1.33em; margin-bottom: 1.33em; font-weight: bold }
-h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em; font-weight: bold }
-h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; font-weight: bold }
+blockquote, figure { margin-inline: 40px }
+dd { margin-inline-start: 40px }
+h1 { font-size: 2em; margin-block: 0.67em; font-weight: bold }
+h2 { font-size: 1.5em; margin-block: 0.83em; font-weight: bold }
+h3 { font-size: 1.17em; margin-block: 1em; font-weight: bold }
+h4 { margin-block: 1.33em; font-weight: bold }
+h5 { font-size: 0.83em; margin-block: 1.67em; font-weight: bold }
+h6 { font-size: 0.67em; margin-block: 2.33em; font-weight: bold }
 b, strong { font-weight: bold }
 i, em, cite, var, dfn, address { font-style: italic }
 u, ins { text-decoration: underline }
@@ -619,11 +781,11 @@ big { font-size: larger }
 sub { vertical-align: sub; font-size: smaller }
 sup { vertical-align: super; font-size: smaller }
 code, kbd, samp, tt, pre { font-family: monospace }
-pre { white-space: pre; margin-top: 1em; margin-bottom: 1em }
+pre { white-space: pre; margin-block: 1em }
 textarea { white-space: pre-wrap }
 a:any-link { color: #0000ee; text-decoration: underline; cursor: pointer }
 mark { background-color: yellow; color: black }
-hr { border: 1px inset; margin-top: 0.5em; margin-bottom: 0.5em }
+hr { border: 1px inset; margin-block: 0.5em }
 button { cursor: default }
 center { text-align: center }
 input[type=hidden] { display: none }

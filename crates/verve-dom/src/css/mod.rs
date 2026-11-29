@@ -58,6 +58,7 @@ mod counters;
 mod easing;
 mod interpolate;
 mod layer;
+mod logical;
 mod media;
 mod memory;
 mod pseudo;
@@ -79,6 +80,7 @@ pub(crate) use cascade::style_of_part;
 pub use cascade::{Computed, Origin, Refreshed, Style, style_of};
 pub use color::{color, color_with};
 pub(crate) use easing::Easing;
+pub(crate) use logical::computed as logical_computed;
 pub use media::{Environment, MediaQuery};
 pub use memory::StyleMemory;
 pub use pseudo::{ContentItem, PseudoBox, PseudoElement, ScrollbarPart};
@@ -91,7 +93,9 @@ pub use syntax::{
     unquote, words,
 };
 pub use transform::{TransformArgument, TransformFunction, transform_list};
-pub(crate) use values::{ROOT_FONT_SIZE, font_longhands, font_size_px, value_or_initial};
+pub(crate) use values::{
+    ROOT_FONT_SIZE, computed_lengths, font_longhands, font_size_px, value_or_initial,
+};
 pub use values::{USER_AGENT_SHEET, initial_value, is_inherited};
 
 #[cfg(test)]

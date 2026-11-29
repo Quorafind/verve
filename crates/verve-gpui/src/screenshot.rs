@@ -451,10 +451,22 @@ fn linear(
     )
 }
 
-/// A rectangle with rounded corners (top left, top right, bottom right, bottom left).
+/// A rectangle with rounded corners (top left, top right, bottom right, bottom left). Radii that
+/// would overlap along an edge are scaled down together (CSS Backgrounds 3, "Corner Overlap");
+/// one corner may be as big as the box is high or wide, as in `border-start-start-radius: 24px`
+/// on a 50 by 30 box.
 fn rounded(rect: Rect, radii: [f32; 4]) -> Option<SkiaPath> {
-    let limit = rect.width.min(rect.height) / 2.;
-    let [tl, tr, br, bl] = radii.map(|radius| radius.clamp(0., limit));
+    let [tl, tr, br, bl] = radii.map(|radius| radius.max(0.));
+    let scale = [
+        rect.width / (tl + tr),
+        rect.height / (tr + br),
+        rect.width / (br + bl),
+        rect.height / (bl + tl),
+    ]
+    .into_iter()
+    .filter(|ratio| ratio.is_finite())
+    .fold(1_f32, f32::min);
+    let [tl, tr, br, bl] = [tl, tr, br, bl].map(|radius| radius * scale);
     // The control distance of a cubic that draws a quarter of a circle.
     let k = 0.552_284_8;
     let (x, y, right, bottom) = (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
