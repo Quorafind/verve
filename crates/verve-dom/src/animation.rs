@@ -111,8 +111,8 @@ pub(crate) fn inherited(context: &Context, node: NodeId, fresh: &Style) -> Vec<(
         .iter()
         .filter(|(property, value)| {
             is_inherited(property)
-                && cascaded.get(*property) != Some(*value)
-                && fresh.get(*property) == cascaded.get(*property)
+                && cascaded.get(property) != Some(*value)
+                && fresh.get(property) == cascaded.get(property)
         })
         .map(|(property, value)| (property.clone(), value.clone()))
         .collect()
