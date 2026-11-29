@@ -300,17 +300,44 @@ pub(crate) fn x_at(fragment: &TextFragment, byte: usize) -> f32 {
 /// UTF-16 offset of the caret position closest to the point on the line the point is on (the
 /// nearest line when it is between or beyond them).
 pub(crate) fn position_at(view: &View, x: f32, y: f32) -> Option<(NodeId, usize)> {
-    let block = view
+    // The topmost block under the point that has text to select: a block that holds nothing but
+    // generated text (an `inline-block` `::before` with an icon) lets the one below answer.
+    let found = view
         .blocks
         .iter()
         .rev()
-        .find(|block| block.bounds.contains(x, y))?;
-    let line = nearest_line(&block.layout, y - block.origin[1])?;
-    let local = x - block.origin[0];
-    let fragment = nearest_fragment(line, local)?;
-    let source = node_text(view.snapshot, fragment.node)?;
-    let byte = nearest_stop(fragment, local)?;
-    Some((fragment.node, utf8_offset_to_utf16(source, byte as usize)))
+        .filter(|block| block.bounds.contains(x, y))
+        .find_map(|block| {
+            let line = nearest_line(&block.layout, y - block.origin[1])?;
+            let local = x - block.origin[0];
+            let fragment = nearest_fragment(line, local)?;
+            let source = node_text(view.snapshot, fragment.node)?;
+            let byte = nearest_stop(fragment, local)?;
+            Some((fragment.node, utf8_offset_to_utf16(source, byte as usize)))
+        });
+    if found.is_some() || !view.blocks.iter().any(|block| block.bounds.contains(x, y)) {
+        return found;
+    }
+    // The point is over a block that holds generated text only (a block `::after`): the position
+    // is the end of the text before it (Electron 39.8.10: `block`, 5).
+    view.blocks
+        .iter()
+        .rev()
+        .filter(|block| block.bounds.y + block.bounds.height <= y)
+        .find_map(|block| {
+            let line = block.layout.lines.last()?;
+            let fragment = line
+                .fragments
+                .iter()
+                .rev()
+                .find_map(|fragment| match fragment {
+                    Fragment::Text(text) if !text.generated && !text.select_none => Some(text),
+                    _ => None,
+                })?;
+            let source = node_text(view.snapshot, fragment.node)?;
+            let byte = fragment.stops.iter().map(|stop| stop.byte).max()?;
+            Some((fragment.node, utf8_offset_to_utf16(source, byte as usize)))
+        })
 }
 
 fn nearest_line(layout: &InlineLayout, y: f32) -> Option<&LineBox> {

@@ -199,9 +199,9 @@ impl<'a> Reader<'a> {
     fn inherited_with_size(&self, property: &str) -> Option<(Dim, f32)> {
         let raw = self.text(property)?;
         let mut at = self.node;
-        let dom = &self.env.snapshot.dom;
-        while let Some(parent) = dom.get(at).and_then(|n| n.parent) {
-            if self.env.snapshot.style(parent, property) == Some(raw) {
+        let snapshot = self.env.snapshot;
+        while let Some(parent) = snapshot.parent_of(at) {
+            if snapshot.style(parent, property) == Some(raw) {
                 at = parent;
             } else {
                 break;
@@ -240,18 +240,17 @@ fn weight_of(env: &Env, node: NodeId, depth: u32) -> f32 {
         "bolder" | "lighter" if depth < 64 => {
             // The value is inherited as it was written, so the step is taken once, from the
             // parent of the element that wrote it.
-            let dom = &env.snapshot.dom;
+            let snapshot = env.snapshot;
             let mut writer = node;
-            while let Some(parent) = dom.get(writer).and_then(|n| n.parent) {
-                if env.snapshot.style(parent, "font-weight") == Some(text) {
+            while let Some(parent) = snapshot.parent_of(writer) {
+                if snapshot.style(parent, "font-weight") == Some(text) {
                     writer = parent;
                 } else {
                     break;
                 }
             }
-            let parent = dom
-                .get(writer)
-                .and_then(|n| n.parent)
+            let parent = snapshot
+                .parent_of(writer)
                 .map_or(400., |parent| weight_of(env, parent, depth + 1));
             step_weight(parent, text.trim() == "bolder")
         }
@@ -459,15 +458,15 @@ fn is_rtl(reader: &Reader) -> bool {
         Some("ltr") if !matches!(reader.values, Values::Node(_)) => return false,
         _ => {}
     }
-    let dom = &reader.env.snapshot.dom;
+    let snapshot = reader.env.snapshot;
     let mut at = Some(reader.node);
     while let Some(node) = at {
-        match dom.get(node).and_then(|n| n.attr("dir")) {
+        match snapshot.dom.get(node).and_then(|n| n.attr("dir")) {
             Some("rtl") => return true,
             Some("ltr") => return false,
             _ => {}
         }
-        at = dom.get(node).and_then(|n| n.parent);
+        at = snapshot.parent_of(node);
     }
     false
 }
@@ -476,11 +475,13 @@ fn is_rtl(reader: &Reader) -> bool {
 pub(crate) fn lang_of(snapshot: &Snapshot, node: NodeId) -> Option<String> {
     let mut at = Some(node);
     while let Some(id) = at {
-        let found = snapshot.dom.get(id)?;
-        if let Some(lang) = found.attr("lang").filter(|lang| !lang.is_empty()) {
+        if let Some(lang) = (snapshot.dom.get(id))
+            .and_then(|found| found.attr("lang"))
+            .filter(|lang| !lang.is_empty())
+        {
             return Some(lang.to_owned());
         }
-        at = found.parent;
+        at = snapshot.parent_of(id);
     }
     None
 }

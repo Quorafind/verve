@@ -48,21 +48,37 @@ impl Builder<'_> {
             if item {
                 self.inside_marker(node, &mut steps);
             }
-            self.generated(node, PseudoElement::Before, &mut steps);
+            self.generated(node, PseudoElement::Before, (flex, areas), &mut steps);
             self.flatten(node, flex, areas, &mut steps);
-            self.generated(node, PseudoElement::After, &mut steps);
+            self.generated(node, PseudoElement::After, (flex, areas), &mut steps);
             if item {
                 self.empty_item(node, &mut steps);
             }
-        } else if let Some((text, style)) = crate::controls::shown_text(self.snapshot, node)
-            && !text.is_empty()
-        {
-            // A control shows its value as text of its own box.
-            steps.push(Step::Inline(Plan::Generated {
-                owner: node,
-                text,
-                style,
-            }));
+        } else {
+            // These controls have boxes made by `::before` and `::after` (Electron 39.8.10: a
+            // progress bar, a meter, a check box, a radio button, a range; not a select, a
+            // text field or a text area), round what they draw themselves.
+            use crate::controls::Sort;
+            let boxy = matches!(
+                crate::controls::sort_of(self.snapshot, node),
+                Some(Sort::Checkbox | Sort::Radio | Sort::Range | Sort::Progress | Sort::Meter)
+            );
+            if boxy {
+                self.generated(node, PseudoElement::Before, (flex, areas), &mut steps);
+            }
+            if let Some((text, style)) = crate::controls::shown_text(self.snapshot, node)
+                && !text.is_empty()
+            {
+                // A control shows its value as text of its own box.
+                steps.push(Step::Inline(Plan::Generated {
+                    owner: node,
+                    text,
+                    style,
+                }));
+            }
+            if boxy {
+                self.generated(node, PseudoElement::After, (flex, areas), &mut steps);
+            }
         }
         self.assemble(owner, node, steps, flex, out);
     }
@@ -92,9 +108,19 @@ impl Builder<'_> {
         if item {
             self.inside_marker(node, &mut steps);
         }
-        self.generated(node, PseudoElement::Before, &mut steps);
+        self.generated(
+            node,
+            PseudoElement::Before,
+            (false, areas.as_ref()),
+            &mut steps,
+        );
         self.flatten(node, false, areas.as_ref(), &mut steps);
-        self.generated(node, PseudoElement::After, &mut steps);
+        self.generated(
+            node,
+            PseudoElement::After,
+            (false, areas.as_ref()),
+            &mut steps,
+        );
         if item {
             self.empty_item(node, &mut steps);
         }
@@ -168,6 +194,10 @@ impl Builder<'_> {
     /// become a start and an end around their content.
     fn flatten(&mut self, node: NodeId, flex: bool, areas: Option<&Areas>, steps: &mut Vec<Step>) {
         let snapshot = self.snapshot;
+        if verve_dom::dom::is_pseudo_node(node) {
+            self.generated_text(node, steps);
+            return;
+        }
         for child in snapshot.dom.flat_children(node) {
             let Some(found) = snapshot.dom.get(child) else {
                 continue;
@@ -196,6 +226,11 @@ impl Builder<'_> {
         let display = props.display;
         if display == Display::Inline {
             self.inline_element(child, flex, areas, steps);
+        } else if display == Display::Contents {
+            // It makes no box, but its `::before` and `::after` are made, in its parent's content.
+            self.generated(child, PseudoElement::Before, (flex, areas), steps);
+            self.flatten(child, flex, areas, steps);
+            self.generated(child, PseudoElement::After, (flex, areas), steps);
         } else if display.is_transparent() {
             self.flatten(child, flex, areas, steps);
         } else if display.has_box() {
@@ -226,9 +261,9 @@ impl Builder<'_> {
             Some("wbr") => steps.push(Step::Inline(Plan::WordBreak)),
             _ => {
                 steps.push(Step::Inline(Plan::Open(node)));
-                self.generated(node, PseudoElement::Before, steps);
+                self.generated(node, PseudoElement::Before, (flex, areas), steps);
                 self.flatten(node, flex, areas, steps);
-                self.generated(node, PseudoElement::After, steps);
+                self.generated(node, PseudoElement::After, (flex, areas), steps);
                 steps.push(Step::Inline(Plan::Close));
             }
         }
@@ -283,18 +318,33 @@ impl Builder<'_> {
         }
     }
 
-    /// The text `::before` or `::after` of `node` generates, if it generates any.
-    fn generated(&self, node: NodeId, part: PseudoElement, steps: &mut Vec<Step>) {
-        let Some(pseudo) = self.snapshot.pseudo.get(&(node, part)) else {
-            return;
-        };
-        if pseudo
-            .style
-            .get("display")
-            .is_some_and(|display| display.trim() == "none")
-        {
+    /// The box `::before` or `::after` of `node` makes, if it makes one: a box like an element's,
+    /// of the id `verve_dom::dom::pseudo_node` gives it, whose style is the pseudo-element's and
+    /// whose content is what `content` generates. It is the first or the last child of `node`'s
+    /// content, inline, atomic, in the flow or out of it as its own `display` and `position` say.
+    fn generated(
+        &mut self,
+        node: NodeId,
+        part: PseudoElement,
+        (flex, areas): (bool, Option<&Areas>),
+        steps: &mut Vec<Step>,
+    ) {
+        if !self.snapshot.pseudo.contains_key(&(node, part)) {
             return;
         }
+        if let Some(made) = verve_dom::dom::pseudo_node(node, part) {
+            self.element(made, flex, areas, steps);
+        }
+    }
+
+    /// The text the generated box `node` shows: what `content` makes of it, in its own style.
+    fn generated_text(&self, node: NodeId, steps: &mut Vec<Step>) {
+        let Some(key) = self.snapshot.pseudo_source(node) else {
+            return;
+        };
+        let Some(pseudo) = self.snapshot.pseudo.get(&key) else {
+            return;
+        };
         let mut text = String::new();
         for item in &pseudo.content {
             match item {
@@ -357,8 +407,7 @@ impl Builder<'_> {
                     self.flush(
                         owner,
                         owner_node,
-                        before,
-                        std::mem::take(&mut deferred),
+                        (before, std::mem::take(&mut deferred)),
                         out,
                     );
                     self.make_box(node, *props, Some(owner), out);
@@ -366,7 +415,7 @@ impl Builder<'_> {
                 }
             }
         }
-        self.flush(owner, owner_node, run, deferred, out);
+        self.flush(owner, owner_node, (run, deferred), out);
     }
 
     /// Whether a run of steps makes lines.
@@ -378,13 +427,14 @@ impl Builder<'_> {
         })
     }
 
-    /// Puts a run in an anonymous box of its own, followed by the boxes that waited for it.
+    /// Puts a run in an anonymous box of its own, followed by the boxes that waited for it. A
+    /// float that waited is moved before the box when the lines say it fits beside them (see
+    /// `layout::hoist_floats`).
     fn flush(
         &mut self,
         owner: usize,
         owner_node: NodeId,
-        run: Vec<Step>,
-        deferred: Vec<Step>,
+        (run, deferred): (Vec<Step>, Vec<Step>),
         out: &mut Vec<usize>,
     ) {
         if self.has_content(&run) {
@@ -415,6 +465,7 @@ impl Builder<'_> {
             follows_ghost: [false; 2],
             anonymous: true,
             atomic: false,
+            pseudo_of: None,
         });
         index
     }
@@ -459,7 +510,7 @@ fn propagated(env: &Env, node: NodeId) -> Vec<TextDecoration> {
     let snapshot = env.snapshot;
     let mut inner_first: Vec<Vec<TextDecoration>> = Vec::new();
     let mut at = node;
-    while let Some(parent) = snapshot.dom.get(at).and_then(|found| found.parent) {
+    while let Some(parent) = snapshot.parent_of(at) {
         let is_element = snapshot
             .dom
             .get(parent)

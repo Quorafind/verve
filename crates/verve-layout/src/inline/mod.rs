@@ -71,7 +71,10 @@ pub enum Fragment {
 /// Text on one line, in one font and style.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextFragment {
-    /// The text node; for generated text (`::before`, the ellipsis) the element it belongs to.
+    /// The text node; for generated text the element it belongs to (the ellipsis, a control's
+    /// value) or, for what a `::before` or `::after` makes, the id of that box (see
+    /// `verve_dom::dom::pseudo_node`), whose style is the text's own and whose source is the
+    /// element the pointer is over.
     pub node: NodeId,
     /// The bytes of the text node's text this covers (empty for generated text).
     pub range: Range<usize>,

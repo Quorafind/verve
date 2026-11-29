@@ -165,6 +165,9 @@ pub struct State {
     /// Answers the text position under a point, if the page's layout can
     /// ([`crate::Document::set_position_provider`]).
     pub position_hook: Option<crate::layout_provider::PositionHook>,
+    /// Answers the element painted topmost under a point, if the page's layout can
+    /// ([`crate::Document::set_hit_provider`]).
+    pub hit_hook: Option<crate::layout_provider::HitHook>,
     /// Answers `client*` and `offset*` of an element, if the page's layout can
     /// ([`crate::Document::set_geometry_provider`]).
     pub geometry_hook: Option<crate::layout_provider::GeometryHook>,
@@ -312,6 +315,7 @@ impl State {
             range_hook: None,
             geometry_hook: None,
             position_hook: None,
+            hit_hook: None,
             field_hook: None,
             list_hook: None,
             font_hook: None,
@@ -678,6 +682,18 @@ impl State {
             for world in 0..self.worlds {
                 self.wrappers.remove(&(world, *id));
                 self.links.remove(&(world, *id));
+            }
+            // The boxes `::before` and `::after` made have ids of the slot, not of the node.
+            for part in [
+                crate::css::PseudoElement::Before,
+                crate::css::PseudoElement::After,
+            ] {
+                if let Some(pseudo) = crate::dom::pseudo_node(*id, part) {
+                    self.rects.remove(&pseudo);
+                    self.fragments.remove(&pseudo);
+                    self.scroll_offsets.remove(&pseudo);
+                    self.scroll_extents.remove(&pseudo);
+                }
             }
             self.rects.remove(id);
             self.fragments.remove(id);

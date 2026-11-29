@@ -112,26 +112,33 @@ impl PseudoElement {
                     || scrolls("overflow-y")
             }
             // Replaced and void elements have no content to put a box before or after.
-            Self::Before | Self::After => !matches!(
-                tag,
-                Some(
-                    "img"
-                        | "input"
-                        | "br"
-                        | "video"
-                        | "audio"
-                        | "canvas"
-                        | "iframe"
-                        | "embed"
-                        | "object"
-                        | "select"
-                        | "wbr"
-                        | "area"
-                        | "col"
-                        | "source"
-                        | "track"
+            Self::Before | Self::After => {
+                // A check box, a radio button and a range have them (Electron 39.8.10); a text
+                // field and the other kinds of `input` do not.
+                let kind = node.attr("type").unwrap_or("").to_ascii_lowercase();
+                if tag == Some("input") {
+                    return matches!(kind.as_str(), "checkbox" | "radio" | "range");
+                }
+                !matches!(
+                    tag,
+                    Some(
+                        "img"
+                            | "br"
+                            | "video"
+                            | "audio"
+                            | "canvas"
+                            | "iframe"
+                            | "embed"
+                            | "object"
+                            | "select"
+                            | "wbr"
+                            | "area"
+                            | "col"
+                            | "source"
+                            | "track"
+                    )
                 )
-            ),
+            }
             Self::Selection | Self::FirstLine | Self::FirstLetter => true,
         }
     }

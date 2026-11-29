@@ -178,13 +178,20 @@ impl DomState {
         let (element, asked) = {
             let snapshot = self.snapshot.as_ref()?;
             let element = crate::cursor::element_of(snapshot, text);
+            // The text a `::before` or `::after` generates is the pseudo-element's own: its
+            // `pointer-events` and `cursor` count, and the pointer is over its source.
             if snapshot.style(element, "pointer-events").map(str::trim) == Some("none") {
                 return None;
             }
             let asked = snapshot
                 .style(element, "cursor")
                 .map_or(Cursor::Auto, Cursor::parse);
-            (element, asked)
+            (
+                snapshot
+                    .pseudo_source(element)
+                    .map_or(element, |(source, _)| source),
+                asked,
+            )
         };
         let shown = self.cursor_of(element, asked);
         let over_text = asked == Cursor::Auto

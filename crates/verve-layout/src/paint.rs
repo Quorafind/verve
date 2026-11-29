@@ -399,7 +399,7 @@ impl Painter<'_> {
         }
         if node.props.input.pointer_events {
             self.items.push(PaintItem::Hitbox {
-                node: node.node,
+                node: node.pseudo_of.unwrap_or(node.node),
                 bounds,
                 cursor: node.props.input.cursor,
                 app_region: node.props.input.app_region,
