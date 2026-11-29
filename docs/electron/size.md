@@ -686,3 +686,9 @@ note: the release `electron.exe` of its tested tree is 39,041,536 bytes, +33,280
 mapping and the user agent sheet took about 15 KiB; the rest is what the review and Electron's answers added to what scripts read
 (lengths in px, `var()` opened in shorthands, the inline-style order). The 512 bytes over are those general fixes. No new crate. The
 cap (41,943,040) leaves 2,901,504 bytes.
+
+## Two fixes from looking at Obsidian's lists
+
+The merge d79bd183b (image masks are not drawn until masks exist; `calc()` in a colour channel) on ee25e24e0 (39,041,536 bytes):
+the release `electron.exe` of its tested tip is 39,036,416 bytes, -5,120 bytes, which is the code's layout moving rather than less
+code. No new crate. The cap (41,943,040) leaves 2,906,624 bytes.
