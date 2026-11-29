@@ -179,6 +179,9 @@ pub struct Dom {
     changed_set: HashSet<NodeId>,
     /// The nodes in `changed` that changed in less than their own state: see [`marks::Touch`].
     touched: HashMap<NodeId, marks::Touch>,
+    /// For a node whose list of children changed, the lowest place in it that did: nothing before
+    /// it moved.
+    child_from: HashMap<NodeId, usize>,
     /// 媒体绑定独立消费的变更，不能依赖观察者是否启用，也不能抢走绘制变化。
     media_changed: HashSet<NodeId>,
     /// Subtrees whose place in the document changed: `true` connected, `false` disconnected.
@@ -230,6 +233,8 @@ pub struct Changes {
     pub nodes: Vec<NodeId>,
     /// The nodes of `nodes` that did not change themselves, and how they were reached.
     pub touched: HashMap<NodeId, marks::Touch>,
+    /// For a node whose list of children changed, the lowest place in it that did.
+    pub child_from: HashMap<NodeId, usize>,
 }
 
 impl Default for Dom {
@@ -259,6 +264,7 @@ impl Dom {
             changed: Vec::new(),
             changed_set: HashSet::new(),
             touched: HashMap::new(),
+            child_from: HashMap::new(),
             media_changed: HashSet::new(),
             moved: Vec::new(),
             attr_log: Vec::new(),
@@ -388,6 +394,7 @@ impl Dom {
         Changes {
             nodes: std::mem::take(&mut self.changed),
             touched: std::mem::take(&mut self.touched),
+            child_from: std::mem::take(&mut self.child_from),
         }
     }
 
@@ -762,7 +769,7 @@ impl Dom {
         }
         self.note_slot_input(None);
         self.unlink(id);
-        self.mark_children(parent);
+        self.mark_children_from(parent, at);
         self.record(Mutation::ChildList {
             target: parent,
             added: Vec::new(),
@@ -984,7 +991,7 @@ impl Dom {
                 self.moved.push((child, true));
             }
         }
-        self.mark_children(parent);
+        self.mark_children_from(parent, at);
         self.record(Mutation::ChildList {
             target: parent,
             added: nodes,

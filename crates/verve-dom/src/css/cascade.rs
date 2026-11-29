@@ -196,6 +196,7 @@ impl Computed {
         key: u64,
         changed: &[NodeId],
         touched: &HashMap<NodeId, Touch>,
+        child_from: &HashMap<NodeId, usize>,
     ) -> Refreshed {
         let mut refreshed = Refreshed::default();
         if self.key != Some(key) {
@@ -217,7 +218,7 @@ impl Computed {
         if touched.values().any(|touch| *touch == Touch::Children) {
             self.boxes.mark_dirty();
         }
-        let reached = reached(dom, styler.features(), changed, touched);
+        let reached = reached(dom, styler.features(), changed, touched, child_from);
         for (root, prune) in order(dom, reached) {
             let inherited = dom
                 .flat_parent(root)
@@ -433,11 +434,27 @@ impl Reached {
     }
 
     /// The elements `id` is among, worked out with everything below.
-    fn siblings(&mut self, dom: &Dom, id: NodeId) {
-        if let Some(parent) = dom.parent(id)
-            && self.expanded.insert(parent)
-        {
-            siblings(dom, id).for_each(|sibling| self.whole(sibling));
+    ///
+    /// Those after `id` only, unless a selector reads what comes after its subject
+    /// (`features.sibling_back`): what `+`, `~`, `:first-child` and `:nth-child` read is before.
+    fn siblings(&mut self, dom: &Dom, features: &Features, id: NodeId) {
+        if features.sibling_back {
+            if let Some(parent) = dom.parent(id)
+                && self.expanded.insert(parent)
+            {
+                siblings(dom, id).for_each(|sibling| self.whole(sibling));
+            }
+        } else {
+            if features.sibling_edge
+                && let Some(before) = siblings(dom, id)
+                    .take_while(|sibling| *sibling != id)
+                    .last()
+            {
+                self.whole(before);
+            }
+            siblings(dom, id)
+                .skip_while(|sibling| *sibling != id)
+                .for_each(|sibling| self.whole(sibling));
         }
     }
 
@@ -450,7 +467,7 @@ impl Reached {
         if features.is_anchor(dom, id) {
             self.whole(id);
             if features.sibling {
-                self.siblings(dom, id);
+                self.siblings(dom, features, id);
             }
         } else {
             self.own(id);
@@ -504,6 +521,7 @@ fn reached(
     features: &Features,
     changed: &[NodeId],
     touched: &HashMap<NodeId, Touch>,
+    child_from: &HashMap<NodeId, usize>,
 ) -> Reached {
     let mut out = Reached::default();
     for &id in changed {
@@ -531,7 +549,7 @@ fn reached(
             None => {
                 out.whole(id);
                 if element && features.sibling {
-                    out.siblings(dom, id);
+                    out.siblings(dom, features, id);
                 }
             }
             Some(Touch::Subject) => out.subject(dom, features, id),
@@ -539,8 +557,24 @@ fn reached(
                 // The new child, if there is one, is a changed node of its own; the ones that
                 // were there are counted differently, and the element may be empty or not.
                 if features.sibling && out.expanded.insert(id) {
+                    // Nothing before the lowest place that changed moved, and so only a selector
+                    // that reads what comes after its subject reaches those.
+                    let from = if features.sibling_back {
+                        0
+                    } else {
+                        child_from.get(&id).copied().unwrap_or(0)
+                    };
+                    if features.sibling_edge
+                        && let Some(before) = dom.children(id)[..from.min(dom.children(id).len())]
+                            .iter()
+                            .rev()
+                            .find(|child| dom.get(**child).is_some_and(|node| node.is_element()))
+                    {
+                        out.whole(*before);
+                    }
                     dom.children(id)
                         .iter()
+                        .skip(from)
                         .filter(|child| dom.get(**child).is_some_and(|node| node.is_element()))
                         .for_each(|child| out.whole(*child));
                 }
