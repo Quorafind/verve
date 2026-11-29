@@ -7,6 +7,7 @@ use crate::Document;
 use crate::canvas::image::{Keep, Status, image_size};
 use crate::canvas::img::{self, UNDECODABLE, UNFETCHABLE};
 use crate::canvas::sources;
+use crate::css::PseudoElement;
 
 impl Document {
     /// Reads what the images this frame's changes name: an `<img>` whose `src` moved is a load,
@@ -25,9 +26,18 @@ impl Document {
                 if node.tag() == Some("img") {
                     imgs.push(id);
                 }
-                for property in ["background-image", "list-style-image"] {
+                for property in ["background-image", "list-style-image", "mask-image"] {
                     let value = view.computed.get(id, property).unwrap_or_default();
                     wanted.extend(sources::css_urls(&base, value));
+                }
+                // The pictures of a generated box (Obsidian's icons are masks on `::before`).
+                for part in [PseudoElement::Before, PseudoElement::After] {
+                    if let Some(made) = view.computed.pseudo().get(&(id, part)) {
+                        for property in ["background-image", "mask-image"] {
+                            let value = made.style.get(property).map_or("", String::as_str);
+                            wanted.extend(sources::css_urls(&base, value));
+                        }
+                    }
                 }
                 if node.tag() == Some("video")
                     && let Some(poster) = node.attr("poster")
