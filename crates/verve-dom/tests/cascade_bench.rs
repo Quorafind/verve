@@ -96,21 +96,8 @@ fn cascade_on_an_obsidian_shaped_page() {
     on_page(move || run(&css_text));
 }
 
-fn run(css_text: &str) {
-    println!("\ncascade_bench: stylesheet {} bytes", css_text.len());
-    let mut page = Page::new(Options::default());
-    let html = serde_json::to_string(&workspace(20, 15, 500)).expect("a string");
-    page.eval(&format!(
-        "document.body.className = 'theme-light mod-windows is-frameless'; document.body.innerHTML = {html};"
-    ));
-    let count = page
-        .document
-        .dom()
-        .query_all(page.document.document_node(), "*")
-        .len();
-    println!("elements in the document: {count}");
-
-    // The pieces of a cascade, on their own.
+/// The pieces of a cascade, on their own: parsing, the styler, and a whole cascade.
+fn pieces(page: &Page, css_text: &str) {
     let started = Instant::now();
     let sheet = Sheet::parse(css_text);
     println!(
@@ -145,6 +132,23 @@ fn run(css_text: &str) {
             },
         );
     }
+}
+
+fn run(css_text: &str) {
+    println!("\ncascade_bench: stylesheet {} bytes", css_text.len());
+    let mut page = Page::new(Options::default());
+    let html = serde_json::to_string(&workspace(20, 15, 500)).expect("a string");
+    page.eval(&format!(
+        "document.body.className = 'theme-light mod-windows is-frameless'; document.body.innerHTML = {html};"
+    ));
+    let count = page
+        .document
+        .dom()
+        .query_all(page.document.document_node(), "*")
+        .len();
+    println!("elements in the document: {count}");
+
+    pieces(&page, css_text);
 
     // The document's own path: a sheet put in, the first restyle, then one change at a time.
     page.document.set_stylesheet("obsidian", css_text);

@@ -66,12 +66,7 @@ impl Document {
         } else {
             for (id, old) in &before {
                 let new = view.computed.cascaded(*id);
-                let same = match (old, &new) {
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
-                    (None, None) => true,
-                    _ => false,
-                };
-                if !same {
+                if !same_style(old, &new) {
                     restyled.push(*id);
                 }
             }
@@ -111,5 +106,14 @@ impl Document {
                 view.partitions.insert(partition);
             }
         }
+    }
+}
+
+/// Whether a node's style is the same before and after (or it had none, and still has none).
+fn same_style(old: &Option<Arc<css::Style>>, new: &Option<Arc<css::Style>>) -> bool {
+    match (old, new) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        (None, None) => true,
+        _ => false,
     }
 }

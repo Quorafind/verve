@@ -22,7 +22,7 @@ use super::values::{
 };
 use super::{ROOT_FONT_SIZE, font_size_px};
 use crate::dom::marks::Touch;
-use crate::dom::{Dom, Namespace, NodeId};
+use crate::dom::{Dom, Namespace, Node, NodeId};
 
 /// Where a sheet comes from, which decides first between two declarations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -297,7 +297,7 @@ impl Computed {
         let mut texts: HashMap<*const Style, (Arc<Style>, Arc<Style>)> = HashMap::new();
         // Whether an old style is the new one, by the two: the rows of a list are all compared
         // with the same pair. Both are held, so that their addresses stay their own.
-        let mut compared: HashMap<(usize, usize), (Arc<Style>, Arc<Style>, bool)> = HashMap::new();
+        let mut compared = Compared::new();
         // The `::marker` style of the list items that no rule is written for: it is a function of
         // the item's style, so the items that share a style share it.
         // The item's style is held with it, so that its address stands for it all the pass.
@@ -317,13 +317,9 @@ impl Computed {
                 (Arc::clone(shared), false, Vec::new())
             };
             let old = self.styles.get(&id).cloned();
-            let same = old.as_ref().is_some_and(|old| {
-                Arc::ptr_eq(old, &style)
-                    || compared
-                        .entry((Arc::as_ptr(old) as usize, Arc::as_ptr(&style) as usize))
-                        .or_insert_with(|| (Arc::clone(old), Arc::clone(&style), **old == *style))
-                        .2
-            });
+            let same = old
+                .as_ref()
+                .is_some_and(|old| is_same_style(&mut compared, old, &style));
             // What the counters are counted from, so that a refresh that touched none of it does
             // not count them again.
             self.boxes.note_node(dom, id, old.as_deref(), &style);
@@ -384,6 +380,20 @@ impl Computed {
             }
         }
     }
+}
+
+/// What a pass has compared already: two styles by their addresses, held so that the addresses
+/// stay their own, and whether they are equal.
+type Compared = HashMap<(usize, usize), (Arc<Style>, Arc<Style>, bool)>;
+
+/// Whether the style `old` is the one `new`, by address or else by content, remembering the answer
+/// for the pair: the rows of a list are all compared with the same two.
+fn is_same_style(compared: &mut Compared, old: &Arc<Style>, new: &Arc<Style>) -> bool {
+    Arc::ptr_eq(old, new)
+        || compared
+            .entry((Arc::as_ptr(old) as usize, Arc::as_ptr(new) as usize))
+            .or_insert_with(|| (Arc::clone(old), Arc::clone(new), **old == **new))
+            .2
 }
 
 /// The map in `pool` equal to `style`, or `style` made shared and added to it.
@@ -834,15 +844,7 @@ impl<'a> Walk<'a> {
                 parts: Vec::new(),
             };
         };
-        let inline: Vec<Declaration> = node
-            .style
-            .iter()
-            .map(|(name, value)| Declaration {
-                name: name.clone(),
-                value: value.clone(),
-                important: node.important.contains(name),
-            })
-            .collect();
+        let inline = inline_declarations(node);
         let styler = self.styler;
         profile::element();
         let mut matched = {
@@ -892,34 +894,47 @@ impl<'a> Walk<'a> {
             }
             style
         };
+        let parts = self.wanted_parts(node, matched.parts, wanted, &style);
+        Styled {
+            style,
+            pointer: matched.pointer,
+            parts,
+        }
+    }
+
+    /// The styles of the parts of `node` (as `wanted` says) that `matched` has rules for, with
+    /// `style` the node's own.
+    fn wanted_parts(
+        &mut self,
+        node: &Node,
+        matched: Vec<(PseudoElement, Vec<(Rank, &Declaration)>)>,
+        wanted: Parts,
+        style: &Arc<Style>,
+    ) -> Vec<(PseudoElement, Style)> {
         let mut parts = Vec::new();
-        for (part, mut declarations) in matched.parts {
+        for (part, mut declarations) in matched {
             let wanted = match wanted {
                 Parts::No => false,
                 // A reset like `*, ::before, ::after { box-sizing: border-box }` is about every
                 // element, but a generated box with no `content` is no box.
                 Parts::Matching => {
                     let generated = matches!(part, PseudoElement::Before | PseudoElement::After);
-                    part.is_part_of(node, &style)
+                    part.is_part_of(node, style)
                         && (!generated || declarations.iter().any(|(_, d)| d.name == "content"))
                 }
                 Parts::Only(only) => part == only,
             };
             if wanted {
                 declarations.sort_by_key(|a| a.0);
-                parts.push((part, self.part_style(declarations, &style)));
+                parts.push((part, self.part_style(declarations, style)));
             }
         }
         if let Parts::Only(only) = wanted
             && parts.is_empty()
         {
-            parts.push((only, self.part_style(Vec::new(), &style)));
+            parts.push((only, self.part_style(Vec::new(), style)));
         }
-        Styled {
-            style,
-            pointer: matched.pointer,
-            parts,
-        }
+        parts
     }
 
     /// The style of a part of an element, which inherits from the element and is set by the
@@ -1174,6 +1189,58 @@ fn apply_one(
     }
 }
 
+/// The declarations of an element's `style` attribute.
+fn inline_declarations(node: &Node) -> Vec<Declaration> {
+    node.style
+        .iter()
+        .map(|(name, value)| Declaration {
+            name: name.clone(),
+            value: value.clone(),
+            important: node.important.contains(name),
+        })
+        .collect()
+}
+
+/// The custom properties of `style` with a `var()` in them, taken out of it: the ones the node
+/// declares, since what it inherits is resolved already.
+fn take_own_customs(style: &mut Style) -> HashMap<String, String> {
+    let names: Vec<String> = style
+        .iter()
+        .filter(|(k, v)| k.starts_with("--") && v.contains("var("))
+        .map(|(k, _)| k.clone())
+        .collect();
+    names
+        .into_iter()
+        .filter_map(|name| style.remove(&name).map(|value| (name, value)))
+        .collect()
+}
+
+/// Whether `property`, once a `var()` in it is read, may be several words of a shorthand's,
+/// which can be told apart only then.
+fn is_reopened_shorthand(property: &str) -> bool {
+    matches!(
+        property,
+        "transition"
+            | "animation"
+            | "background"
+            | "mask"
+            | "list-style"
+            | "margin"
+            | "padding"
+            | "inset"
+            | "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-width"
+            | "border-style"
+            | "border-color"
+            | "border-radius"
+            | "outline"
+    )
+}
+
 /// `var()` resolved against what `style` holds, custom properties included; a value that
 /// cannot be falls back to what it inherits, if it is inherited.
 fn resolve_variables(style: &mut Style, inherited: &Style) {
@@ -1182,17 +1249,7 @@ fn resolve_variables(style: &mut Style, inherited: &Style) {
     // So only the custom properties with a `var()` in them are the node's own to work out, among
     // themselves (a cycle makes them invalid) and against the rest, which are as they are. The
     // other properties then read `style` itself.
-    let own: HashMap<String, String> = {
-        let names: Vec<String> = style
-            .iter()
-            .filter(|(k, v)| k.starts_with("--") && v.contains("var("))
-            .map(|(k, _)| k.clone())
-            .collect();
-        names
-            .into_iter()
-            .filter_map(|name| style.remove(&name).map(|value| (name, value)))
-            .collect()
-    };
+    let own = take_own_customs(style);
     if !own.is_empty() {
         resolve_custom_into(&own, style);
     }
@@ -1215,29 +1272,7 @@ fn resolve_variables(style: &mut Style, inherited: &Style) {
             Some(value) => {
                 // What a `var()` stood for may be several words of a shorthand's, which can be
                 // told apart only now.
-                if varied
-                    && matches!(
-                        key.as_str(),
-                        "transition"
-                            | "animation"
-                            | "background"
-                            | "mask"
-                            | "list-style"
-                            | "margin"
-                            | "padding"
-                            | "inset"
-                            | "border"
-                            | "border-top"
-                            | "border-right"
-                            | "border-bottom"
-                            | "border-left"
-                            | "border-width"
-                            | "border-style"
-                            | "border-color"
-                            | "border-radius"
-                            | "outline"
-                    )
-                {
+                if varied && is_reopened_shorthand(&key) {
                     reopen.push((key.clone(), value.clone()));
                 }
                 style.insert(key, value);
