@@ -59,7 +59,8 @@
 | 2a（级联五轮）+ 2b（经典脚本代码缓存），计划 3a26a468d | 3,008 ms（窗口 1,175） | 790 ms（窗口 701） |
 | 2a 第六轮（共享继承自定义属性）+ 3a（JS 分析器），计划 7f0bbc085 | 1,870 ms（窗口 930，最小 1,842） | 611 ms（窗口 226） |
 | 3b（后台 JIT 编译），计划 4c608eafc | 1,449 ms（窗口 785，范围 1,442–1,479） | 669 ms（窗口 246） |
-| 3c（`offsetParent` 去布局 + `scrollTop`/`scrollLeft` 零值快路径），计划 a282bb85b | **1,397 ms**（窗口 767，范围 1,337–1,424） | 640 ms（窗口 241） |
+| 3c（`offsetParent` 去布局 + `scrollTop`/`scrollLeft` 零值快路径），计划 a282bb85b | 1,397 ms（窗口 767，范围 1,337–1,424） | 640 ms（窗口 241） |
+| 3d（带全局声明的经典脚本代码缓存），计划 0a946b3c5 | **1,305 ms**（窗口 693，最小 1,214，范围 1,214–1,879） | 650 ms（窗口 239） |
 
 - 第一阶段（追踪点、逐项归因、基准脚本）：已合并（228868376）。
 - 2b 经典脚本代码缓存：已合并（92c829e5e）。`app.js` 读回 73–106 ms，原编译 764 ms；声明全局的脚本（pixi、vim、cm-addons、turndown）Boa
@@ -68,10 +69,11 @@
 - 2a 第六轮（`electron/p46-cascade2`，共享继承自定义属性）：已合并（1e0366973）。整树级联 320–370 → 52 ms。
 - 3a JS 采样分析器（`electron/p46-js-profile`，`VERVE_JS_PROFILE`）：已合并（7f0bbc085）。
 - 3b 后台 JIT 编译（`electron/p46-jit-bg`，`VERVE_JIT_BACKGROUND`）：已合并（4c608eafc）。Cranelift 编译移到独立 `boa-jit` 后台线程，`t2` 阶段微任务从 756 ms 降至 272 ms、顶层脚本从 334 ms 降至 271 ms；笔记打开中位数 1,870 → 1,449 ms（−421 ms，窗口 930 → 785 ms）。
-- 3c 几何快路径（`electron/p46-geom-fast`）：已合并（a282bb85b）。`offsetParent` 改为按需沿祖先链计算样式不触发布局，`scrollTop`/`scrollLeft`/`window.scrollX`/`window.scrollY` 增加零值快路径；强制布局由 52 次（152 ms）降至 27 次（109 ms），笔记打开中位数 1,449 → **1,397 ms**（最小 1,337 ms，窗口 785 → 767 ms）。
-- 1.40 s 时渲染器的账（计划 a282bb85b，`E:\verve-test\p46\geom1\obsidian-trace\verve-run4.txt` `t2`）：强制样式 356 ms（`client*` 169 ms、`offset*` 107 ms、`offsetParent` 按需 40 ms、`scrollWidth`/`scrollHeight` 25 ms），微任务 281 ms，顶层脚本 267 ms，编译 189 ms（4 个未缓存全局脚本占 102 ms），帧内样式 148 ms，帧内布局 136 ms，强制布局 109 ms。
-- 下一步：
-  - 包 3：经典脚本带全局声明进代码缓存（目标省 ~95–100 ms 编译）；
-  - 查为何启动期仍有 `style_full=5`、`style_forced=356 ms` + `style_frame=148 ms`（合计 ~504 ms 级联）以及 `styles_along` 单次耗时 ~2 ms；
-  - 查 `layout_frame=136 ms` + `layout_forced=109 ms` 及窗口出现仍比 Electron 晚约 526 ms（767 vs 241 ms）。
+- 3c 几何快路径（`electron/p46-geom-fast`）：已合并（a282bb85b）。`offsetParent` 改为按需沿祖先链计算样式不触发布局，`scrollTop`/`scrollLeft`/`window.scrollX`/`window.scrollY` 增加零值快路径；强制布局由 52 次（152 ms）降至 27 次（109 ms），笔记打开中位数 1,449 → 1,397 ms（最小 1,337 ms，窗口 785 → 767 ms）。
+- 3d 经典脚本带全局声明代码缓存（`electron/p46-script-globals-cache`）：已合并（0a946b3c5）。Boa 代码缓存格式升级至 v4，支持顶层 `var`/`function`/`let`/`const`/`class` 进缓存（仅跳过非严格 Annex B.3.2.2 块级函数声明）并按语义标志校验全局作用域指纹、全量校验后原子写入词法绑定。Obsidian 全部 22 个渲染器脚本与 8 个主进程脚本 100% `cache=hit`（原 4 个 `cache=skip` 全局脚本合计编译由 101.7 ms 降至 13.2 ms，渲染器总编译由 188.6 ms 降至 99.9–112.3 ms）；笔记打开中位数 1,397 → **1,305 ms**（run 2–5 为 1,266 / 1,328 / 1,305 / 1,214 ms，窗口 767 → **693 ms**，最小 649 ms）。
+- 1.31 s 时渲染器的账（计划 0a946b3c5，`E:\verve-test\p46\cache2\obsidian-trace\verve-run5.txt` `t2`，对应笔记打开 1,214 ms）：强制样式 **331 ms**（`client*` 161 ms、`offset*` 94 ms、`offsetParent` 按需 39 ms、`scrollWidth`/`scrollHeight` 25 ms、`getComputedStyle` 6 ms），微任务 **268 ms**，顶层脚本 **258 ms**，帧内样式 **145 ms**，帧内布局 **110 ms**，强制布局 **105 ms**，编译/反序列化 **100 ms**（其中 `app.js` 读回 74 ms）。
+- 下一步（向 `< 1,000 ms` 最后 305 ms 冲刺）：
+  - **头号瓶颈——样式重算（合计 ~476 ms，`style_forced` 331 ms + `style_frame` 145 ms）**：查为何只脏了 1,529 个节点却重算了 4,981 次（含 `style_full=5` 整树重算），以及 `styles_along`（20 次 39 ms）未能复用干净祖先样式缓存的问题；
+  - **第二瓶颈——布局重算（合计 ~215 ms，`layout_frame` 110 ms + `layout_forced` 105 ms，`layout_full=34`）**：排查启动期 27 次 `client*`/`offset*`/`scrollWidth` 强制布局与 13 次帧内布局的冗余重排；
+  - **第三瓶颈——`app.js` 代码缓存读回（74 ms）与顶层脚本/微任务热点（258 + 268 ms）**。
 
