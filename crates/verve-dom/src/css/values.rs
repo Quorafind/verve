@@ -242,7 +242,7 @@ pub(crate) fn computed_lengths(style: &mut Style, root: impl FnOnce() -> f32) {
         .unwrap_or(ROOT_FONT_SIZE);
     let mut root = Some(root);
     let mut root_size = None;
-    for (name, value) in style.iter_mut() {
+    for (name, value) in style.plain_iter_mut() {
         if name.starts_with("--") || name == "font-size" || value.contains(['(', '"', '\'']) {
             continue;
         }
@@ -430,16 +430,13 @@ fn next_var(value: &str, from: usize) -> Option<usize> {
 /// `custom`, worked out among themselves and against what `resolved` holds already, which they
 /// are added to as they come out: the ones that read each other in a cycle, or a `var()` that
 /// cannot be filled, are left out.
-pub(super) fn resolve_custom_into(
-    custom: &HashMap<String, String>,
-    resolved: &mut HashMap<String, String>,
-) {
+pub(super) fn resolve_custom_into(custom: &HashMap<String, String>, resolved: &mut Style) {
     let dependencies = var_dependencies(custom);
     let order = finishing_order(custom, &dependencies);
     let invalid = cyclic_names(&order, &dependencies);
     for name in order {
         if !invalid.contains(&name)
-            && let Some(value) = substitute(&custom[&name], resolved, 0)
+            && let Some(value) = substitute(&custom[&name], &*resolved, 0)
         {
             resolved.insert(name, value);
         }
@@ -549,9 +546,26 @@ fn component_of(
     component
 }
 
-pub(super) fn substitute(
+/// Where a custom property is looked up when a `var()` is read: a style, or a map of them.
+pub(super) trait Lookup {
+    fn custom(&self, name: &str) -> Option<&String>;
+}
+
+impl Lookup for HashMap<String, String> {
+    fn custom(&self, name: &str) -> Option<&String> {
+        self.get(name)
+    }
+}
+
+impl Lookup for Style {
+    fn custom(&self, name: &str) -> Option<&String> {
+        self.get(name)
+    }
+}
+
+pub(super) fn substitute<L: Lookup + ?Sized>(
     value: &str,
-    custom: &HashMap<String, String>,
+    custom: &L,
     depth: usize,
 ) -> Option<String> {
     if value.len() > MAX_VARIABLE_BYTES || depth >= 64 {
@@ -603,7 +617,7 @@ pub(super) fn substitute(
         if !name.starts_with("--") {
             return None;
         }
-        let replacement = match custom.get(name) {
+        let replacement = match custom.custom(name) {
             Some(value) => value.clone(),
             None => substitute(fallback?, custom, depth + 1)?,
         };

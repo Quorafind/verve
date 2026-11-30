@@ -1022,7 +1022,7 @@ impl AnimationStore {
             .filter(|p| *p != "all")
             .collect();
         if wanted.iter().any(|(p, _)| p == "all") {
-            let changed = |p: &&String| !p.starts_with("--") && previous.get(*p) != base.get(*p);
+            let changed = |p: &&String| !p.starts_with("--") && previous.get(p) != base.get(p);
             properties.extend(
                 base.keys()
                     .chain(previous.keys())

@@ -1,6 +1,6 @@
 //! What the computed styles take, for a host's memory trace.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::cascade::{Computed, Style};
@@ -22,26 +22,17 @@ pub struct StyleMemory {
 }
 
 /// About what a map costs: its table, and a pair of `String`s with their text for each entry.
-fn bytes_of(style: &Style) -> u64 {
+fn bytes_of(map: &HashMap<String, String>) -> u64 {
     let pair = 2 * std::mem::size_of::<String>() as u64 + 1;
-    style
-        .iter()
+    map.iter()
         .map(|(k, v)| pair + (k.len() + v.len()) as u64 + 16)
         .sum::<u64>()
         + 48
 }
 
-/// A hash of a map's contents that does not depend on its iteration order.
-pub(super) fn content_hash(style: &Style) -> u64 {
-    style
-        .iter()
-        .map(|(key, value)| {
-            mix(
-                mix(bytes_hash(key.as_bytes()), 0x9e37_79b9),
-                bytes_hash(value.as_bytes()),
-            )
-        })
-        .fold(style.len() as u64, u64::wrapping_add)
+/// A hash of one property: its name and its value.
+pub(super) fn pair_hash(key: &[u8], value: &[u8]) -> u64 {
+    mix(mix(bytes_hash(key), 0x9e37_79b9), bytes_hash(value))
 }
 
 /// A fast hash of some bytes, eight at a time (a style of a theme has thousands of entries, and
@@ -71,6 +62,7 @@ impl Computed {
     pub fn memory(&self) -> StyleMemory {
         let mut seen: HashSet<*const Style> = HashSet::new();
         let mut contents: HashSet<(u64, usize)> = HashSet::new();
+        let mut shared: HashSet<usize> = HashSet::new();
         let mut out = StyleMemory::default();
         for style in self.styles.values() {
             out.nodes += 1;
@@ -78,10 +70,18 @@ impl Computed {
                 continue;
             }
             out.maps += 1;
-            out.entries += style.len() as u64;
-            let bytes = bytes_of(style);
+            // The custom properties a style shares with others are held once.
+            let bytes = bytes_of(style.plain());
+            out.entries += style.plain().len() as u64;
+            if let Some((at, customs)) = style.shared_customs()
+                && shared.insert(at)
+            {
+                out.entries += customs.len() as u64;
+                out.bytes += bytes_of(customs);
+                out.distinct_bytes += bytes_of(customs);
+            }
             out.bytes += bytes;
-            if contents.insert((content_hash(style), style.len())) {
+            if contents.insert((style.content_hash(), style.len())) {
                 out.distinct += 1;
                 out.distinct_bytes += bytes;
             }
