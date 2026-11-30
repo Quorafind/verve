@@ -166,7 +166,7 @@ impl Style {
     }
 
     /// The ordinary properties, those that are not custom ones.
-    pub(super) fn plain(&self) -> &HashMap<String, String> {
+    pub fn plain(&self) -> &HashMap<String, String> {
         &self.plain
     }
 

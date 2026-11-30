@@ -17,7 +17,7 @@ use verve_layout::{DisplayList, Glides, LayoutEngine, TextMeasurer};
 
 /// What the document is told of the boxes after `update`.
 fn lay_out(engine: &mut LayoutEngine, update: &verve_dom::Update) -> Layout {
-    let stats = engine.update_with_stats(&update.snapshot, &update.changes);
+    let stats = engine.update_geometry(&update.snapshot, &update.changes);
     if verve::timing::enabled() {
         use verve::timing::{Counter, count};
         count(Counter::LayoutNodes, stats.relayout_nodes);
@@ -38,15 +38,17 @@ fn lay_out(engine: &mut LayoutEngine, update: &verve_dom::Update) -> Layout {
             ..Layout::default()
         };
     }
+    let rects: Vec<_> = engine.rects().collect();
+    let scroll_extents = rects
+        .iter()
+        .filter_map(|&(node, _)| Some((node, engine.scroll_extent(node)?)))
+        .collect();
     Layout {
-        rects: engine.rects().collect(),
+        rects,
         scroll_offsets: engine.scroll_offsets().into_iter().collect(),
-        scroll_extents: engine
-            .rects()
-            .filter_map(|(node, _)| Some((node, engine.scroll_extent(node)?)))
-            .collect(),
+        scroll_extents,
         fragments: engine.fragments().collect(),
-        svg_boxes: engine.svg_boxes().collect(),
+        svg_boxes: Vec::new(),
         kept: false,
         gone: Vec::new(),
     }
@@ -89,6 +91,8 @@ impl PageLayout {
             }
         })));
         document.set_style_offset_parent(true);
+        let svgs = Rc::clone(&engine);
+        document.set_svg_provider(Some(Box::new(move |node| svgs.borrow_mut().svg_box(node))));
         // A range's boxes come from the same lines. The provider is asked after the layout is up
         // to date, and is not called while the engine is being updated.
         let ranges = Rc::clone(&engine);
@@ -100,7 +104,9 @@ impl PageLayout {
             positions.borrow().text_position_at(x, y)
         })));
         let hits = Rc::clone(&engine);
-        document.set_hit_provider(Some(Box::new(move |x, y| hits.borrow().hit_test(x, y))));
+        document.set_hit_provider(Some(Box::new(move |x, y| {
+            hits.borrow_mut().hit_test_mut(x, y)
+        })));
         let fields = Rc::clone(&engine);
         document.set_field_position_provider(Some(Box::new(move |field, x, y| {
             fields.borrow().field_offset_at(field, x, y)
@@ -144,7 +150,7 @@ impl PageLayout {
     /// The display list of the document as it is laid out now, and whether it is not the one the
     /// shell was last given.
     pub(crate) fn list(&mut self) -> (Arc<DisplayList>, bool) {
-        let list = self.engine.borrow().display_list();
+        let list = self.engine.borrow_mut().ensure_display_list();
         let new = list.revision != self.published;
         self.published = list.revision;
         (list, new)
@@ -177,11 +183,11 @@ impl PageLayout {
         by: [f32; 2],
     ) {
         document.ensure_layout();
-        let target = self
-            .engine
-            .borrow()
-            .display_list()
-            .wheel(at[0], at[1], by, &|_| None);
+        let target =
+            self.engine
+                .borrow_mut()
+                .ensure_display_list()
+                .wheel(at[0], at[1], by, &|_| None);
         if let Some((node, _)) = target {
             let request = ScrollRequest::By {
                 node,
@@ -205,7 +211,7 @@ impl PageLayout {
         document.ensure_layout();
         self.settle_glides();
         let held = &self.glides;
-        let list = self.engine.borrow().display_list();
+        let list = self.engine.borrow_mut().ensure_display_list();
         let Some((node, to)) = list.wheel(at[0], at[1], by, &|node| held.target(node)) else {
             return;
         };
@@ -617,6 +623,44 @@ mod tests {
             runtime
                 .eval("{ const t = document.getElementById('s').children[20].getBoundingClientRect().top; if (t !== 540) throw new Error('top ' + t); }")
                 .expect("the row is at 540");
+        });
+    }
+
+    #[test]
+    fn svg_get_bbox_and_inner_client_rect_resolve_on_demand_without_building_display_list() {
+        on_page(|| {
+            let (mut runtime, _document, mut layout) = page_of(
+                "<div id='box' style='width:100px;height:40px'></div><svg id='s' width='80' height='50' viewBox='0 0 80 50'><rect id='r' x='4' y='6' width='20' height='12' fill='red'/></svg>",
+            );
+            // Initial layout and HTML geometry reads keep DisplayList and SVG drawings deferred.
+            let h = runtime
+                .eval("String(document.getElementById('box').clientHeight)")
+                .expect("clientHeight");
+            assert_eq!(
+                verve::native::text_of(&h, runtime.context()).expect("str"),
+                "40"
+            );
+            assert!(!layout.engine.borrow().has_display_list());
+            assert!(!layout.engine.borrow().has_drawings());
+
+            // Reading getBBox and getBoundingClientRect on an inner <rect> resolves on demand.
+            let out = runtime
+                .eval(
+                    "(() => { const r = document.getElementById('r'); const b = r.getBBox(); const c = r.getBoundingClientRect(); return [b.x, b.y, b.width, b.height, c.x, c.y, c.width, c.height].join(' '); })()",
+                )
+                .expect("svg geometry");
+            assert_eq!(
+                verve::native::text_of(&out, runtime.context()).expect("str"),
+                "4 6 20 12 4 46 20 12"
+            );
+            assert!(layout.engine.borrow().has_drawings());
+            assert!(!layout.engine.borrow().has_display_list());
+
+            // Publishing the frame builds the display list.
+            let (list, changed) = layout.list();
+            assert!(changed);
+            assert!(!list.items.is_empty());
+            assert!(layout.engine.borrow().has_display_list());
         });
     }
 }
