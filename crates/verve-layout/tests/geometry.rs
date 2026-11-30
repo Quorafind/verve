@@ -369,3 +369,67 @@ fn the_end_padding_is_in_the_extent_only_past_the_padding_box_and_not_after_an_o
         page.expect_extent("e", [124., 10.]);
     });
 }
+
+#[test]
+fn style_offset_parent_agrees_with_layout_engine_across_cases() {
+    on_page(|| {
+        let mut page = page(
+            r#"
+            <div id="rel" style="position:relative;width:120px;height:60px">
+              <div id="child" style="width:10px;height:10px"></div>
+              <span id="inline">hi</span>
+              <div id="gone" style="display:none"><div id="under-gone"></div></div>
+              <div id="contents" style="display:contents;position:relative"><div id="under-contents"></div></div>
+              <div id="fix-vp" style="position:fixed;width:10px;height:10px"></div>
+            </div>
+            <div id="tx" style="transform:translate(5px,6px);width:100px;height:60px">
+              <div id="rel-in-tx" style="position:relative"><div id="fix-tx" style="position:fixed"></div></div>
+            </div>
+            <div id="flt" style="filter:blur(0px)"><div id="in-flt"></div></div>
+            <div id="wc" style="will-change:transform"><div id="in-wc"></div></div>
+            <div id="ct" style="contain:layout"><div id="in-ct"></div></div>
+            <div id="trns" style="translate:4px 2px"><div id="in-trns"></div></div>
+            <div id="flex" style="display:flex"><span id="flex-rel" style="position:relative"><i id="in-flex-rel"></i></span></div>
+            <table id="tbl"><tbody id="tb"><tr id="tr"><td id="td"><div id="in-td"></div><div id="rel-td" style="position:relative"></div></td></tr></tbody></table>
+            <div id="host" style="width:60px;height:30px"><div id="slotted" style="width:10px;height:10px"></div><div id="unslotted" slot="missing"></div></div>
+            <div id="host2" style="position:relative;width:60px;height:30px"></div>
+            "#,
+            r#"
+            document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML =
+              '<div id="spos" style="position:relative;width:50px;height:20px"><slot></slot></div>';
+            document.getElementById('host2').attachShadow({ mode: 'open' }).innerHTML =
+              '<div id="sinner" style="width:10px;height:10px"></div>';
+            "#,
+        );
+        page.document.set_style_offset_parent(true);
+        let ids = "html body rel child inline gone under-gone contents under-contents fix-vp \
+                   tx fix-tx in-flt in-wc in-ct in-trns in-flex-rel tbl tb tr td in-td rel-td \
+                   slotted unslotted"
+            .split_whitespace();
+        for id in ids {
+            let expected = page
+                .engine
+                .offset_box(page.node(id))
+                .and_then(|place| place.parent)
+                .map(|parent| page.name(parent))
+                .unwrap_or_else(|| "null".to_owned());
+            let actual = verve::print(
+                &page
+                    .runtime
+                    .eval(&format!(
+                        "(() => {{ const p = document.getElementById('{id}').offsetParent; return p ? p.id : 'null'; }})()"
+                    ))
+                    .expect("offsetParent evals"),
+            );
+            assert_eq!(actual, expected, "offsetParent mismatch for #{id}");
+        }
+        // Shadow tree inner element sees its positioned host, matching layout.
+        let inner_actual = verve::print(
+            &page
+                .runtime
+                .eval("document.getElementById('host2').shadowRoot.getElementById('sinner').offsetParent.id")
+                .expect("shadow inner offsetParent"),
+        );
+        assert_eq!(inner_actual, "host2");
+    });
+}

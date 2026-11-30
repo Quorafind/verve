@@ -79,11 +79,39 @@ pub(super) fn offset(this: &JsValue, context: &mut Context, part: Part) -> JsRes
 /// `offsetParent` of `this`.
 pub(super) fn offset_parent(this: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     let id = node_of(this)?;
+    if shared(context).borrow().style_offset_parent {
+        let _cause = verve::timing::cause_at(std::panic::Location::caller());
+        return Ok(wrap_opt(
+            context,
+            crate::css::offset_parent::resolve(context, id),
+        ));
+    }
     let parent = match asked(context, id) {
         Some(found) => found.offset.and_then(|place| place.parent),
         None => read_dom(context, |dom| dom.is_connected(id).then_some(dom.body)),
     };
     Ok(wrap_opt(context, parent))
+}
+
+/// `scrollLeft` (`axis == 0`) or `scrollTop` (`axis == 1`) of `id`, or `window.scrollX` /
+/// `window.scrollY` for the root element. When the stored offset on `axis` is 0, clamping 0 to
+/// any non-negative scroll range is still 0, so layout is skipped.
+#[track_caller]
+pub(super) fn scroll_offset(context: &Context, id: NodeId, axis: usize) -> f64 {
+    if shared(context)
+        .borrow()
+        .scroll_offsets
+        .get(&id)
+        .is_none_or(|o| o[axis] == 0.)
+    {
+        return 0.;
+    }
+    let offset = fresh(context)
+        .borrow()
+        .scroll_offsets
+        .get(&id)
+        .map_or(0., |o| o[axis]);
+    f64::from(offset)
 }
 
 /// How big what is inside `this` is on `axis`: `scrollWidth` or `scrollHeight`. An element the

@@ -717,6 +717,20 @@ fn style_along(dom: &Dom, styler: &Styler, id: NodeId, wanted: Parts) -> (Style,
     )
 }
 
+/// The cascaded style of every node in `chain` (ordered root-to-target), worked out along the
+/// chain without cascading the rest of the document.
+pub(crate) fn styles_along(dom: &Dom, styler: &Styler, chain: &[NodeId]) -> Vec<Arc<Style>> {
+    let mut walk = Walk::new(dom, styler, ROOT_FONT_SIZE);
+    let mut parent = Arc::new(Style::new());
+    let mut out = Vec::with_capacity(chain.len());
+    for &node in chain {
+        let styled = walk.styled(node, &parent, Parts::No);
+        parent = styled.style;
+        out.push(Arc::clone(&parent));
+    }
+    out
+}
+
 /// Where a declaration ranks in the cascade, lowest first: its precedence, then the layer it
 /// is in, then the specificity of its selector, then the order of its rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

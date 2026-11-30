@@ -282,12 +282,7 @@ pub fn rect_object(context: &mut Context, rect: Rect) -> JsResult<JsValue> {
 
 fn scrolled(this: &JsValue, context: &mut Context, axis: usize) -> JsResult<JsValue> {
     let id = node_of(this)?;
-    let offset = crate::layout_provider::fresh_unscrolled(context)
-        .borrow()
-        .scroll_offsets
-        .get(&id)
-        .map_or(0., |o| o[axis]);
-    Ok(f64::from(offset).into())
+    Ok(geometry::scroll_offset(context, id, axis).into())
 }
 
 /// A scroll asked for from code: kept for the drawer, which does it and says where things are
