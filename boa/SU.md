@@ -799,3 +799,11 @@ Rebase onto the next release tag when Su moves to it, and drop what upstream has
   returns with a sample asked for is sampled on top of the stack (one more relaxed load of the
   same word per native call). Requests made while no script runs are counted as idle when the
   next outermost run starts. `InterruptHandle` behaves as before.
+- `boa_engine`, `vm/jit/` (P46): `JitOptions::background` (default `true`; `BOA_JIT_BACKGROUND=0`
+  compiles inline; `threshold == 0` stays inline) compiles hot functions on a lazily spawned
+  process-wide `boa-jit` worker thread rather than stalling the JavaScript thread. `CompileInput`
+  snapshots the bytecode, handlers, register count, typed-array feedback and the originating JS
+  thread's `ObjectLayout`/`StackLayout`; the worker picks the shortest queued bytecode first and
+  hands back `CompiledBytes` through a lock-free `AtomicBool` ready flag so the interpreter polls
+  without locking and maps executable pages on the JS thread once ready. Dropping a `JitVm` sets a
+  cancellation flag so pending compiles for torn-down contexts are skipped without blocking drop.
