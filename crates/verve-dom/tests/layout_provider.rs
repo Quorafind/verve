@@ -426,3 +426,100 @@ fn client_and_offset_are_asked_of_the_geometry_provider_and_rounded_half_up() {
         );
     });
 }
+
+#[test]
+fn scroll_top_and_left_zero_fast_path_skips_layout() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval("window.el = document.body.appendChild(document.createElement('div'))");
+        let div = page.find("div");
+        let asked = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&asked);
+        page.document
+            .set_layout_provider(Some(Box::new(move |update| {
+                counted.set(counted.get() + 1);
+                let wanted = update.snapshot.scroll_offsets.get(&div).copied();
+                Layout {
+                    scroll_offsets: vec![(div, [0., wanted.unwrap_or_default()[1].min(100.)])],
+                    ..Layout::default()
+                }
+            })));
+        // Unscrolled reads stay 0 without forcing style or layout.
+        assert_eq!(
+            page.eval("[el.scrollTop, el.scrollLeft, window.scrollY, window.scrollX].join(' ')"),
+            "0 0 0 0"
+        );
+        assert_eq!(asked.get(), 0, "zero offsets skip layout");
+        // Writing a non-zero offset still forces layout so clamping applies immediately.
+        page.eval("el.scrollTop = 9999");
+        assert_eq!(page.eval("el.scrollTop"), "100");
+        assert_eq!(asked.get(), 1, "non-zero offset clamps through layout");
+        // Returning to 0 restores the zero fast path across subsequent DOM mutations.
+        page.eval("el.scrollTop = 0; document.body.appendChild(document.createElement('span'))");
+        assert_eq!(page.eval("el.scrollTop"), "0");
+        assert_eq!(asked.get(), 1, "zero offset after reset skips layout");
+    });
+}
+
+#[test]
+fn style_offset_parent_skips_layout_and_handles_css_rules() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let asked = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&asked);
+        page.document.set_layout_provider(Some(Box::new(move |_| {
+            counted.set(counted.get() + 1);
+            Layout::default()
+        })));
+        page.document.set_style_offset_parent(true);
+        page.eval(
+            r#"
+            document.documentElement.id = 'html';
+            document.body.id = 'body';
+            document.body.innerHTML = `
+              <div id="rel" style="position:relative">
+                <div id="plain"><span id="in-rel">x</span></div>
+                <div id="gone" style="display:none"><div id="under-gone"></div></div>
+                <div id="contents" style="display:contents;position:relative"><div id="under-contents"></div></div>
+                <div id="fix-vp" style="position:fixed"></div>
+              </div>
+              <div id="tx" style="transform:translate(1px,2px)">
+                <div id="rel-in-tx" style="position:relative">
+                  <div id="fix-tx" style="position:fixed"></div>
+                </div>
+              </div>
+              <div id="flex" style="display:flex">
+                <span id="flex-item" style="position:relative"><b id="in-flex-item"></b></span>
+              </div>
+              <table id="tbl"><tbody id="tb"><tr id="tr"><td id="td"><div id="in-td"></div><div id="abs-in-td" style="position:absolute"></div></td></tr></tbody></table>
+            `;
+            window.detached = document.createElement('div');
+            window.op = (id) => {
+              const p = document.getElementById(id).offsetParent;
+              return p ? p.id : 'null';
+            };
+            "#,
+        );
+        assert_eq!(page.eval("op('html')"), "null");
+        assert_eq!(page.eval("op('body')"), "null");
+        assert_eq!(page.eval("String(detached.offsetParent)"), "null");
+        assert_eq!(page.eval("op('in-rel')"), "rel");
+        assert_eq!(page.eval("op('gone')"), "null");
+        assert_eq!(page.eval("op('under-gone')"), "null");
+        assert_eq!(page.eval("op('contents')"), "null");
+        assert_eq!(page.eval("op('under-contents')"), "rel");
+        assert_eq!(page.eval("op('fix-vp')"), "null");
+        assert_eq!(page.eval("op('fix-tx')"), "tx");
+        assert_eq!(page.eval("op('in-flex-item')"), "flex-item");
+        assert_eq!(page.eval("op('in-td')"), "td");
+        assert_eq!(page.eval("op('td')"), "tbl");
+        assert_eq!(page.eval("op('tr')"), "tbl");
+        assert_eq!(page.eval("op('abs-in-td')"), "body");
+        // Dynamic style changes take effect immediately without forcing layout.
+        page.eval("document.getElementById('gone').style.display = 'block'");
+        assert_eq!(page.eval("op('under-gone')"), "rel");
+        page.eval("document.getElementById('rel').style.position = 'static'");
+        assert_eq!(page.eval("op('under-gone')"), "body");
+        assert_eq!(asked.get(), 0, "offsetParent never forces layout");
+    });
+}

@@ -173,6 +173,12 @@ impl Document {
             provider.map(|provider| Rc::from(provider) as GeometryHook);
     }
 
+    /// Resolves `HTMLElement.offsetParent` from DOM structure and computed styles along the
+    /// element's ancestor chain instead of forcing a full style recalc and layout.
+    pub fn set_style_offset_parent(&self, enabled: bool) {
+        self.state.borrow_mut().style_offset_parent = enabled;
+    }
+
     /// Makes `provider` the one [`Document::text_position_at`] asks, after the layout is brought
     /// up to date. `None` takes it away.
     pub fn set_position_provider(&self, provider: Option<PositionProvider>) {
