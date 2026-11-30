@@ -59,6 +59,7 @@ pub(super) fn context(mode: Mode) -> Context {
         Mode::Hot => JitOptions {
             enabled: true,
             threshold: 7,
+            background: false,
             ..JitOptions::default()
         },
     };
@@ -123,6 +124,7 @@ fn hot_functions_are_compiled_and_entered() {
     *context.jit_options_mut() = JitOptions {
         enabled: true,
         threshold: 100,
+        background: false,
         ..JitOptions::default()
     };
     let value = context
@@ -137,6 +139,29 @@ fn hot_functions_are_compiled_and_entered() {
     let stats = context.jit_stats();
     assert!(stats.compiled >= 1, "{stats:?}");
     assert!(stats.entries >= 50, "{stats:?}");
+    assert!(stats.code_bytes > 0, "{stats:?}");
+}
+
+#[test]
+fn background_compilation_compiles_and_enters() {
+    let mut context = Context::default();
+    *context.jit_options_mut() = JitOptions {
+        enabled: true,
+        threshold: 50,
+        background: true,
+        ..JitOptions::default()
+    };
+    let setup = "function sum(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }";
+    context.eval(Source::from_bytes(setup)).expect("setup");
+    // Poll across repeated calls until the background worker finishes and the JS thread maps it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while context.jit_stats().entries == 0 && std::time::Instant::now() < deadline {
+        let value = context.eval(Source::from_bytes("sum(200)")).expect("runs");
+        assert_eq!(value.as_number(), Some(19_900.0));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let stats = context.jit_stats();
+    assert!(stats.compiled >= 1 && stats.entries >= 1, "{stats:?}");
     assert!(stats.code_bytes > 0, "{stats:?}");
 }
 
