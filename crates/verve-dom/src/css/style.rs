@@ -217,7 +217,15 @@ impl PartialEq for Style {
         }
         match (&self.custom, &other.custom) {
             (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.map == b.map,
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (a
+                        .hash
+                        .get()
+                        .zip(b.hash.get())
+                        .is_none_or(|(ha, hb)| ha == hb)
+                        && a.map == b.map)
+            }
             (Some(only), None) | (None, Some(only)) => only.map.is_empty(),
         }
     }

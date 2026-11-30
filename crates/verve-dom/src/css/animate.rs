@@ -1002,16 +1002,27 @@ impl AnimationStore {
     }
 
     fn restart_transitions(&mut self, node: NodeId, base: &Style, previous: Option<&Style>) {
-        let wanted = transitions(base);
-        let covered = |property: &str| wanted.iter().any(|(p, _)| p == property || p == "all");
-        let stale: Vec<u32> = self
+        let has_running = self
             .running
             .iter()
-            .filter(|r| r.node == node && r.is_transition() && !covered(r.name()))
-            .map(|r| r.id)
-            .collect();
-        for id in stale {
-            self.cancel(id);
+            .any(|r| r.node == node && r.is_transition());
+        if !has_running && base.get("transition-duration").is_none() {
+            return;
+        }
+        let wanted = transitions(base);
+        if has_running {
+            let covered = |property: &str| wanted.iter().any(|(p, _)| p == property || p == "all");
+            let stale: Vec<u32> = self
+                .running
+                .iter()
+                .filter(|r| r.node == node && r.is_transition() && !covered(r.name()))
+                .map(|r| r.id)
+                .collect();
+            for id in stale {
+                self.cancel(id);
+            }
+        } else if !wanted.iter().any(|(_, timing)| timing.duration > 0.) {
+            return;
         }
         // A node new to the document does not transition into it.
         let Some(previous) = previous else { return };
@@ -1022,10 +1033,13 @@ impl AnimationStore {
             .filter(|p| *p != "all")
             .collect();
         if wanted.iter().any(|(p, _)| p == "all") {
-            let changed = |p: &&String| !p.starts_with("--") && previous.get(p) != base.get(p);
+            let prev_plain = previous.plain();
+            let base_plain = base.plain();
+            let changed = |p: &&String| prev_plain.get(*p) != base_plain.get(*p);
             properties.extend(
-                base.keys()
-                    .chain(previous.keys())
+                base_plain
+                    .keys()
+                    .chain(prev_plain.keys())
                     .filter(changed)
                     .map(String::as_str),
             );
@@ -1090,18 +1104,31 @@ impl AnimationStore {
     }
 
     fn restart_animations(&mut self, styler: &Styler, node: NodeId, base: &Arc<Style>) {
-        let wanted = animations(base);
-        let gone: Vec<u32> = self
+        let has_running = self
             .running
             .iter()
-            .filter(|r| {
-                r.node == node
-                    && matches!(&r.drives, Drives::Animation { name, .. } if !wanted.iter().any(|w| w.name == *name))
-            })
-            .map(|r| r.id)
-            .collect();
-        for id in gone {
-            self.cancel(id);
+            .any(|r| r.node == node && matches!(r.drives, Drives::Animation { .. }));
+        if !has_running
+            && base
+                .get("animation-name")
+                .is_none_or(|n| n.trim() == "none")
+        {
+            return;
+        }
+        let wanted = animations(base);
+        if has_running {
+            let gone: Vec<u32> = self
+                .running
+                .iter()
+                .filter(|r| {
+                    r.node == node
+                        && matches!(&r.drives, Drives::Animation { name, .. } if !wanted.iter().any(|w| w.name == *name))
+                })
+                .map(|r| r.id)
+                .collect();
+            for id in gone {
+                self.cancel(id);
+            }
         }
         for CssAnimation {
             name,
@@ -1159,19 +1186,18 @@ fn at(list: &[String], index: usize) -> Option<&str> {
     (!list.is_empty()).then(|| list[index % list.len()].as_str())
 }
 
-/// The timing the `index`th entry of the lists `prefix`-duration, -delay and -timing-function
-/// give; a timing function nothing says is `ease`.
-fn timing_at(style: &Style, prefix: &str, index: usize) -> Timing {
-    let entries = |suffix: &str| listed(style, &format!("{prefix}-{suffix}"));
-    let (durations, delays, functions) = (
-        entries("duration"),
-        entries("delay"),
-        entries("timing-function"),
-    );
+/// The timing the `index`th entry of the lists `durations`, `delays` and `functions` give; a
+/// timing function nothing says is `ease`.
+fn timing_from(
+    durations: &[String],
+    delays: &[String],
+    functions: &[String],
+    index: usize,
+) -> Timing {
     Timing {
-        duration: at(&durations, index).and_then(milliseconds).unwrap_or(0.),
-        delay: at(&delays, index).and_then(milliseconds).unwrap_or(0.),
-        easing: Easing::parse(at(&functions, index).unwrap_or("ease")),
+        duration: at(durations, index).and_then(milliseconds).unwrap_or(0.),
+        delay: at(delays, index).and_then(milliseconds).unwrap_or(0.),
+        easing: Easing::parse(at(functions, index).unwrap_or("ease")),
         ..Timing::default()
     }
 }
@@ -1184,6 +1210,11 @@ pub(crate) fn transitions(style: &Style) -> Vec<(String, Timing)> {
     if properties.is_empty() {
         properties.push("all".to_owned());
     }
+    let (durations, delays, functions) = (
+        listed(style, "transition-duration"),
+        listed(style, "transition-delay"),
+        listed(style, "transition-timing-function"),
+    );
     let mut out = Vec::new();
     for (index, property) in properties.iter().enumerate() {
         if property == "none" {
@@ -1191,7 +1222,7 @@ pub(crate) fn transitions(style: &Style) -> Vec<(String, Timing)> {
         }
         let timing = Timing {
             fill: Fill::Backwards,
-            ..timing_at(style, "transition", index)
+            ..timing_from(&durations, &delays, &functions, index)
         };
         out.extend(
             longhands(property)
@@ -1215,13 +1246,20 @@ pub(crate) struct CssAnimation {
 
 /// The animations a node's style asks for.
 pub(crate) fn animations(style: &Style) -> Vec<CssAnimation> {
-    let (counts, directions, fills, states) = (
+    let names = listed(style, "animation-name");
+    if names.is_empty() || names.iter().all(|name| name == "none") {
+        return Vec::new();
+    }
+    let (durations, delays, functions, counts, directions, fills, states) = (
+        listed(style, "animation-duration"),
+        listed(style, "animation-delay"),
+        listed(style, "animation-timing-function"),
         listed(style, "animation-iteration-count"),
         listed(style, "animation-direction"),
         listed(style, "animation-fill-mode"),
         listed(style, "animation-play-state"),
     );
-    listed(style, "animation-name")
+    names
         .into_iter()
         .enumerate()
         .filter(|(_, name)| name != "none")
@@ -1234,7 +1272,7 @@ pub(crate) fn animations(style: &Style) -> Vec<CssAnimation> {
                 iterations,
                 direction: at(&directions, index).map_or(Direction::Normal, Direction::from_name),
                 fill: at(&fills, index).map_or(Fill::None, Fill::from_name),
-                ..timing_at(style, "animation", index)
+                ..timing_from(&durations, &delays, &functions, index)
             };
             let interval = std::mem::replace(&mut timing.easing, Easing::Linear);
             CssAnimation {

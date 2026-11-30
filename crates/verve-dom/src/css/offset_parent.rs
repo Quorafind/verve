@@ -136,10 +136,14 @@ pub(crate) fn resolve(context: &Context, id: NodeId) -> Option<NodeId> {
             view.computed.get(chain[index], prop)
         });
     }
-    drop(view);
     let _timed = verve::timing::style();
     let styler = state.styler();
-    let styles = cascade::styles_along(&state.dom, &styler, &chain);
+    let cached = view
+        .computed
+        .is_fresh(state.sheets_key)
+        .then_some(&view.computed);
+    let styles = cascade::styles_along(&state.dom, &styler, cached, &chain);
+    drop(view);
     let animated: Vec<Option<Style>> = chain
         .iter()
         .map(|&node| state.animations.animated(node, state.now))

@@ -403,6 +403,16 @@ impl Dom {
         !self.changed.is_empty()
     }
 
+    /// Whether `id` is currently marked changed since the last [`Dom::take_changes`].
+    pub(crate) fn is_node_changed(&self, id: NodeId) -> bool {
+        self.changed_set.contains(&id)
+    }
+
+    /// How `id` was touched since the last [`Dom::take_changes`], if only indirectly.
+    pub(crate) fn touch_of(&self, id: NodeId) -> Option<marks::Touch> {
+        self.touched.get(&id).copied()
+    }
+
     /// Subtrees that joined (`true`) or left (`false`) the document since this was last asked.
     pub fn take_moved(&mut self) -> Vec<(NodeId, bool)> {
         std::mem::take(&mut self.moved)

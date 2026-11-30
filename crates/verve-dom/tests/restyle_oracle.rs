@@ -490,3 +490,69 @@ fn after_random_edits_the_styles_are_the_whole_cascade_with_combinators() {
 fn after_random_edits_the_styles_are_the_whole_cascade_without_combinators() {
     walk(WITHOUT_COMBINATORS, "without combinators");
 }
+
+#[test]
+fn filtered_has_empty_and_selection_match_whole_cascade() {
+    const SHEET: &str = "
+      body { --accent: rgb(10, 20, 30); --sel: rgb(1, 2, 3); }
+      body.dark { --accent: rgb(200, 100, 50); --sel: rgb(4, 5, 6); }
+      ::selection { background-color: var(--sel); color: var(--accent); }
+      .cm-line { color: var(--accent); }
+      .cm-line:not(.hdr):not(:has(> br:only-child)) { margin-left: 4px; }
+      :is(.card, .panel):has(.x) { border-left-width: 2px; }
+      :is(.flag, :has(> .pin)) { padding-left: 3px; }
+      .deep:not(.outer:has(.hit) .deep) { margin-top: 6px; }
+      :is(.slot-a, .slot-b):empty { display: none; }
+      .cm-line::before { content: attr(data-mark); color: var(--accent); }
+    ";
+    const HTML: &str = "
+      <div class='outer' id='outer'>
+        <div class='card' id='card'><span id='in-card'></span></div>
+        <div class='panel' id='panel'><span id='in-panel'></span></div>
+        <div id='pin-host'><span></span></div>
+        <div class='deep' id='deep'></div>
+        <div class='cm-line' id='l1' data-mark='a'><br id='br1'></div>
+        <div class='cm-line' id='l2'>hello</div>
+        <div class='slot-a' id='sa'></div>
+        <div class='slot-b' id='sb'>text</div>
+      </div>
+    ";
+    let steps = [
+        // Toggle theme custom properties on body so universal ::selection and ::before refresh.
+        "document.body.classList.add('dark')",
+        "document.body.classList.remove('dark')",
+        // Single-compound :not(:has(> br:only-child)) transitions both ways.
+        "document.getElementById('l1').appendChild(document.createElement('span'))",
+        "document.getElementById('l1').lastChild.remove()",
+        "document.getElementById('l1').classList.add('hdr')",
+        "document.getElementById('l1').classList.remove('hdr')",
+        // :is(.card, .panel):has(.x) and :is(.flag, :has(> .pin)).
+        "document.getElementById('in-card').classList.add('x')",
+        "document.getElementById('in-panel').classList.add('x')",
+        "document.getElementById('in-card').classList.remove('x')",
+        "document.getElementById('pin-host').firstChild.classList.add('pin')",
+        "document.getElementById('pin-host').firstChild.classList.remove('pin')",
+        // Multi-compound :not(.outer:has(.hit) .deep) falls back conservatively.
+        "const h = document.createElement('i'); h.className = 'hit'; document.getElementById('outer').appendChild(h)",
+        "document.querySelector('#outer .hit').remove()",
+        // :is(.slot-a, .slot-b):empty via text data and child mutations.
+        "const t = document.createTextNode(''); document.getElementById('sa').appendChild(t); globalThis._t = t",
+        "globalThis._t.data = 'ok'",
+        "globalThis._t.data = ''",
+        "document.getElementById('sb').firstChild.data = ''",
+        "document.getElementById('sb').firstChild.data = 'back'",
+    ];
+    on_page(move || {
+        let mut page = Page::new(verve_dom::Options::default());
+        let sheet = serde_json::to_string(SHEET).expect("a string");
+        let html = serde_json::to_string(HTML).expect("a string");
+        page.eval(&format!(
+            "document.head.innerHTML = '<style>' + {sheet} + '</style>'; document.body.innerHTML = {html};"
+        ));
+        check(&mut page, "filtered features initial cascade");
+        for (n, step) in steps.iter().enumerate() {
+            page.eval(&format!("(() => {{ {step} }})()"));
+            check(&mut page, &format!("filtered features step {n}: {step}"));
+        }
+    });
+}
