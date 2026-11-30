@@ -26,6 +26,7 @@
 #[cfg(any(not(target_pointer_width = "64"), feature = "jsvalue-enum"))]
 compile_error!("the `jit` feature needs NaN-boxed values on a 64-bit target");
 
+mod background;
 mod call;
 mod compiler;
 mod helpers;
@@ -63,11 +64,15 @@ use std::{
     ops::ControlFlow,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 #[cfg(not(test))]
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::AtomicU8;
 
 use crate::{
     Context,
@@ -103,6 +108,10 @@ pub struct JitOptions {
     /// basic blocks for each access, and most code never meets one); the others go through the
     /// helper, which gives the same results. Tests turn it on.
     pub typed_elements_everywhere: bool,
+    /// Whether hot functions are compiled on a background thread so compilation does not stall
+    /// JavaScript execution. Ignored when `threshold == 0`, which compiles inline before the
+    /// function first runs.
+    pub background: bool,
 }
 
 impl Default for JitOptions {
@@ -115,6 +124,7 @@ impl Default for JitOptions {
             max_total_code_bytes: 256 * 1024 * 1024,
             max_compiled_functions: 10_000,
             typed_elements_everywhere: false,
+            background: true,
         }
     }
 }
@@ -122,7 +132,8 @@ impl Default for JitOptions {
 impl JitOptions {
     /// The defaults, with what the environment overrides: `BOA_JIT=0` (or `off`, `false`)
     /// disables the JIT, `BOA_JIT_THRESHOLD=<n>` sets [`JitOptions::threshold`],
-    /// `BOA_JIT_TYPED_ALL=1` sets [`JitOptions::typed_elements_everywhere`].
+    /// `BOA_JIT_TYPED_ALL=1` sets [`JitOptions::typed_elements_everywhere`], and
+    /// `BOA_JIT_BACKGROUND=0` compiles inline.
     #[must_use]
     pub fn from_env() -> Self {
         let mut options = Self::default();
@@ -138,6 +149,9 @@ impl JitOptions {
         if let Ok(value) = std::env::var("BOA_JIT_TYPED_ALL") {
             options.typed_elements_everywhere =
                 !matches!(value.trim(), "" | "0" | "off" | "false" | "no");
+        }
+        if let Ok(value) = std::env::var("BOA_JIT_BACKGROUND") {
+            options.background = !matches!(value.trim(), "0" | "off" | "false" | "no");
         }
         options
     }
@@ -258,6 +272,17 @@ pub(crate) struct JitVm {
     /// The machine code the context's functions have mapped now; each function's code gives
     /// its pages back here when it is dropped.
     live: Rc<LiveCode>,
+    /// Set on drop so queued background compiles for this context are skipped without blocking
+    /// teardown.
+    cancelled: Arc<AtomicBool>,
+    /// Number of background compilations currently queued or running for this context.
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Drop for JitVm {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 impl JitVm {
@@ -268,6 +293,8 @@ impl JitVm {
             pending: false,
             nested: 0,
             live: Rc::default(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -318,6 +345,7 @@ impl JitCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tier {
     Interpreted,
+    Compiling,
     Compiled,
     Rejected,
 }
@@ -327,6 +355,7 @@ pub(crate) struct JitSlot {
     hotness: Cell<u32>,
     tier: Cell<Tier>,
     code: OnceCell<Rc<JitCode>>,
+    pending: OnceCell<Arc<background::Pending>>,
     /// Whether the interpreter has read or written an element of a typed array in this function:
     /// the compiler gives its element accesses the inline typed-array path only then. (Per
     /// function, not per site: a function that is entered in the middle of a loop has not run
@@ -340,6 +369,7 @@ impl Default for JitSlot {
             hotness: Cell::new(0),
             tier: Cell::new(Tier::Interpreted),
             code: OnceCell::new(),
+            pending: OnceCell::new(),
             saw_typed: Cell::new(false),
         }
     }
@@ -373,10 +403,19 @@ impl JitSlot {
         self.saw_typed.get()
     }
 
+    /// Whether a queued background compilation for this block has finished.
+    fn is_pending_ready(&self) -> bool {
+        self.pending.get().is_some_and(|pending| pending.is_ready())
+    }
+
     /// Whether the loop counter should ask [`try_enter`] about this block: it may yet be
-    /// compiled, or it is and could be entered.
+    /// compiled, its background compile just finished, or it is already compiled.
     pub(crate) fn wants_entry(&self) -> bool {
-        self.tier.get() != Tier::Rejected
+        match self.tier.get() {
+            Tier::Interpreted | Tier::Compiled => true,
+            Tier::Compiling => self.is_pending_ready(),
+            Tier::Rejected => false,
+        }
     }
 
     /// Whether the block's code is compiled and can be run.
@@ -419,10 +458,16 @@ pub(crate) fn prepare(context: &mut Context) -> Option<(Rc<JitCode>, u32)> {
     let code = match slot.tier.get() {
         Tier::Rejected => return None,
         Tier::Compiled => slot.code.get()?.clone(),
+        Tier::Compiling => finish_background(context, slot)?,
         Tier::Interpreted => {
             let hotness = slot.hotness.get().saturating_add(1);
             slot.hotness.set(hotness);
             if hotness <= context.vm.jit.options.threshold {
+                return None;
+            }
+            let options = context.vm.jit.options;
+            if options.background && options.threshold > 0 {
+                queue_slot(context, code_block);
                 return None;
             }
             compile_slot(context, code_block)?
@@ -433,7 +478,98 @@ pub(crate) fn prepare(context: &mut Context) -> Option<(Rc<JitCode>, u32)> {
     Some((code, block))
 }
 
-/// Compiles a code block that got hot, or marks it rejected.
+/// Retries queuing after this many calls/iterations when the worker queue is busy.
+const BACKOFF_CALLS: u32 = 64;
+
+/// Snapshots `code_block` and queues it for background compilation without blocking the JS thread.
+#[cold]
+fn queue_slot(context: &mut Context, code_block: &CodeBlock) {
+    let options = context.vm.jit.options;
+    let slot = &code_block.jit;
+    let jit = &mut context.vm.jit;
+    if latch::get() != latch::AVAILABLE
+        || !jit.has_room()
+        || code_block.bytecode.bytes.len() > options.max_bytecode_len
+    {
+        slot.tier.set(Tier::Rejected);
+        jit.stats.rejected += 1;
+        return;
+    }
+    if jit.in_flight.load(Ordering::Relaxed) >= background::MAX_IN_FLIGHT {
+        slot.hotness
+            .set(options.threshold.saturating_sub(BACKOFF_CALLS));
+        return;
+    }
+    let input = compiler::snapshot(code_block, options);
+    if let Some(pending) = background::enqueue(
+        input,
+        Arc::clone(&jit.cancelled),
+        Arc::clone(&jit.in_flight),
+    ) {
+        slot.pending.get_or_init(|| pending);
+        slot.tier.set(Tier::Compiling);
+    } else {
+        slot.hotness
+            .set(options.threshold.saturating_sub(BACKOFF_CALLS));
+    }
+}
+
+/// Polls a background compilation and maps its executable code on the JS thread once ready.
+fn finish_background(context: &mut Context, slot: &JitSlot) -> Option<Rc<JitCode>> {
+    if !slot.is_pending_ready() {
+        return None;
+    }
+    let outcome = slot.pending.get().and_then(|pending| pending.take());
+    let jit = &mut context.vm.jit;
+    match outcome {
+        Some(background::Outcome::Ready(bytes)) => {
+            jit.stats.compile_time += bytes.elapsed;
+            if latch::get() != latch::AVAILABLE || !jit.has_room() {
+                slot.tier.set(Tier::Rejected);
+                jit.stats.rejected += 1;
+                return None;
+            }
+            match compiler::finish(bytes, &jit.live) {
+                Ok(code) => {
+                    jit.stats.compiled += 1;
+                    jit.stats.code_bytes += code.code.mapped_len();
+                    let code = Rc::new(code);
+                    slot.tier.set(Tier::Compiled);
+                    slot.code.get_or_init(|| code.clone());
+                    Some(code)
+                }
+                Err(error) => {
+                    if let CompileError::Unavailable(_) = error {
+                        latch::set(latch::NO_EXECUTABLE_MEMORY);
+                    }
+                    slot.tier.set(Tier::Rejected);
+                    jit.stats.rejected += 1;
+                    None
+                }
+            }
+        }
+        Some(background::Outcome::Rejected(error)) => {
+            if let CompileError::Unavailable(_) = error {
+                latch::set(latch::NO_EXECUTABLE_MEMORY);
+            }
+            slot.tier.set(Tier::Rejected);
+            jit.stats.rejected += 1;
+            None
+        }
+        Some(background::Outcome::Panicked) => {
+            latch::set(latch::COMPILER_PANICKED);
+            slot.tier.set(Tier::Rejected);
+            jit.stats.rejected += 1;
+            None
+        }
+        None => {
+            slot.tier.set(Tier::Rejected);
+            None
+        }
+    }
+}
+
+/// Compiles a code block that got hot inline, or marks it rejected.
 #[cold]
 fn compile_slot(context: &mut Context, code_block: &CodeBlock) -> Option<Rc<JitCode>> {
     let options = context.vm.jit.options;

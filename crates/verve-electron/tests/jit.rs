@@ -12,7 +12,7 @@
 #![cfg(feature = "jit")]
 
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use verve::isolate::{Guest, Isolate, Options, Outbox};
 use verve::{Runtime, print};
@@ -115,6 +115,16 @@ fn measure(page: bool, name: &str) -> Measured {
             .expect("a page's document installs");
         }
         let result = guest.runtime.eval(HOT).expect("the loop runs");
+        // Background JIT compiles off-thread; keep calling the hot function until the worker
+        // finishes and the isolate enters compiled code (bounded so a broken JIT fails promptly).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while guest.runtime.jit_enabled()
+            && guest.runtime.jit_stats().entries == 0
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+            guest.runtime.eval("run(o, 2000)").expect("the loop runs");
+        }
         let stats = guest.runtime.jit_stats();
         guest.measured = Some(Measured {
             enabled: guest.runtime.jit_enabled(),

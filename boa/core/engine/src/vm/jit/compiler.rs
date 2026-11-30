@@ -21,6 +21,7 @@ use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use cranelift_codegen::{
@@ -41,7 +42,7 @@ use crate::{
     JsValue,
     vm::{
         CodeBlock,
-        opcode::{Instruction, Opcode},
+        opcode::{Bytecode, Instruction, Opcode},
     },
 };
 
@@ -155,18 +156,61 @@ thread_local! {
     pub(super) static PANIC_IN_CODEGEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Compiles `code_block`, or says why it cannot be. The code is counted in `live`.
-pub(super) fn compile(
-    code_block: &CodeBlock,
-    options: &JitOptions,
-    live: &Rc<LiveCode>,
-) -> Result<JitCode, CompileError> {
-    if code_block.bytecode.bytes.len() > options.max_bytecode_len {
+/// Self-contained snapshot of everything the compiler reads from a [`CodeBlock`] and the
+/// JavaScript thread that owns it, so compilation can run either inline or on a background thread.
+pub(super) struct CompileInput {
+    pub(super) bytecode: Bytecode,
+    pub(super) handlers: Box<[u32]>,
+    pub(super) register_count: u32,
+    pub(super) saw_typed_element: bool,
+    pub(super) options: JitOptions,
+    pub(super) layout: Option<ObjectLayout>,
+    pub(super) stack_layout: Option<StackLayout>,
+}
+
+// SAFETY: `ObjectLayout::collections` is a raw pointer to the originating JavaScript thread's
+// thread-local GC counter. The compiler never dereferences it — it only embeds the numeric
+// address as an immediate constant into machine code that will execute exclusively on that
+// originating JavaScript thread. All other fields are plain value types or owned allocations.
+unsafe impl Send for CompileInput {}
+
+/// Machine code and side tables produced by [`compile_bytes`], before mapping executable pages
+/// on the originating JavaScript thread.
+pub(super) struct CompiledBytes {
+    pub(super) code: Box<[u8]>,
+    pub(super) block_pcs: Box<[u32]>,
+    pub(super) sites: Box<[Box<SiteCache>]>,
+    pub(super) elapsed: Duration,
+}
+
+/// Captures a `Send` snapshot of `code_block` and the current JavaScript thread's layouts.
+pub(super) fn snapshot(code_block: &CodeBlock, options: JitOptions) -> CompileInput {
+    let handlers = code_block
+        .handlers
+        .iter()
+        .map(|handler| handler.handler().as_u32())
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    CompileInput {
+        bytecode: code_block.bytecode.clone(),
+        handlers,
+        register_count: code_block.register_count,
+        saw_typed_element: code_block.jit.saw_typed_element(),
+        options,
+        layout: object_layout(),
+        stack_layout: stack_layout(),
+    }
+}
+
+/// Runs bytecode validation, IR translation, and Cranelift code generation for `input`.
+pub(super) fn compile_bytes(input: &CompileInput) -> Result<CompiledBytes, CompileError> {
+    if input.bytecode.bytes.len() > input.options.max_bytecode_len {
         return Err("too much bytecode".into());
     }
-    let (block_pcs, profile) = leaders(code_block)?;
+    let start = Instant::now();
+    let (block_pcs, profile) = leaders(&input.bytecode, &input.handlers, input.register_count)?;
     // With a threshold of 0 everything is compiled, which is what tests want.
-    if options.threshold > 0 && !profile.profitable() {
+    if input.options.threshold > 0 && !profile.profitable() {
         return Err("too little to do inline".into());
     }
     ISA.with(|isa| {
@@ -179,7 +223,7 @@ pub(super) fn compile(
             !PANIC_IN_CODEGEN.with(std::cell::Cell::get),
             "code generator panic (test)"
         );
-        let (function, sites) = translate(code_block, options, &block_pcs, isa);
+        let (function, sites) = translate(input, &block_pcs, isa);
         let mut context = ClifContext::for_function(function);
         let compiled = context
             .compile(&**isa, &mut ControlPlane::default())
@@ -189,14 +233,38 @@ pub(super) fn compile(
         if !compiled.buffer.relocs().is_empty() {
             return Err("compiled code needs relocations".into());
         }
-        let code = ExecutableCode::new(compiled.code_buffer(), live)
-            .map_err(|error| CompileError::Unavailable(error.0))?;
-        Ok(JitCode {
-            code,
+        Ok(CompiledBytes {
+            code: compiled.code_buffer().to_vec().into_boxed_slice(),
             block_pcs: block_pcs.into_boxed_slice(),
             sites: sites.into_boxed_slice(),
+            elapsed: start.elapsed(),
         })
     })
+}
+
+/// Maps compiled machine code bytes into executable memory owned by `live`.
+pub(super) fn finish(bytes: CompiledBytes, live: &Rc<LiveCode>) -> Result<JitCode, CompileError> {
+    let code = ExecutableCode::new(&bytes.code, live)
+        .map_err(|error| CompileError::Unavailable(error.0))?;
+    Ok(JitCode {
+        code,
+        block_pcs: bytes.block_pcs,
+        sites: bytes.sites,
+    })
+}
+
+/// Compiles `code_block` inline, or says why it cannot be. The code is counted in `live`.
+pub(super) fn compile(
+    code_block: &CodeBlock,
+    options: &JitOptions,
+    live: &Rc<LiveCode>,
+) -> Result<JitCode, CompileError> {
+    if code_block.bytecode.bytes.len() > options.max_bytecode_len {
+        return Err("too much bytecode".into());
+    }
+    let input = snapshot(code_block, *options);
+    let bytes = compile_bytes(&input)?;
+    finish(bytes, live)
 }
 
 /// Opcodes compiled code never runs: they are not real instructions.
@@ -454,14 +522,16 @@ impl Profile {
 /// trusting the bytecode compiler: every branch, jump-table and handler target is the start of
 /// an instruction; the last instruction cannot fall off the end of the code; and every register
 /// compiled code touches itself is below the code block's register count.
-fn leaders(code_block: &CodeBlock) -> Result<(Vec<u32>, Profile), String> {
+fn leaders(
+    bytecode: &Bytecode,
+    handlers: &[u32],
+    register_count: u32,
+) -> Result<(Vec<u32>, Profile), String> {
     let mut profile = Profile::default();
-    let bytecode = &code_block.bytecode;
     let len = bytecode.bytes.len();
     if len == 0 || len >= EXIT as usize {
         return Err("no bytecode, or too much".into());
     }
-    let register_count = code_block.register_count;
     if register_count
         .checked_mul(8)
         .and_then(|bytes| i32::try_from(bytes).ok())
@@ -471,13 +541,8 @@ fn leaders(code_block: &CodeBlock) -> Result<(Vec<u32>, Profile), String> {
     }
     let mut starts = BTreeSet::new();
     let mut leaders = BTreeSet::from([0u32]);
-    let handlers: Vec<u32> = code_block
-        .handlers
-        .iter()
-        .map(|handler| handler.handler().as_u32())
-        .collect();
     leaders.extend(handlers.iter().copied());
-    let mut all_targets = handlers;
+    let mut all_targets = handlers.to_vec();
     let mut falls_off_the_end = false;
     let mut pc = 0;
     while pc < len {
@@ -552,8 +617,8 @@ struct Translator<'a> {
     b: FunctionBuilder<'a>,
     /// The code block's bytecode.
     bytes: &'a [u8],
-    /// The code block, for what the interpreter saw.
-    code_block: &'a CodeBlock,
+    /// Whether the interpreter saw a typed array element access in this function.
+    saw_typed_element: bool,
     /// Whether every element access gets the typed-array path.
     typed_everywhere: bool,
     state: Value,
@@ -565,9 +630,9 @@ struct Translator<'a> {
     store_sig: SigRef,
     helper_sig: SigRef,
     site_helper_sig: SigRef,
-    /// Where objects keep their shape and properties, if it checked out on this thread.
+    /// Where objects keep their shape and properties, if it checked out on the JS thread.
     layout: Option<ObjectLayout>,
-    /// Where the VM stack's fields are, if it checked out on this thread.
+    /// Where the VM stack's fields are, if it checked out on the JS thread.
     stack_layout: Option<StackLayout>,
     /// The code block's register count, below which a pop would take a register.
     register_count: u32,
@@ -588,8 +653,7 @@ struct Translator<'a> {
     reason = "each cache keeps its address, which the code holds"
 )]
 fn translate(
-    code_block: &CodeBlock,
-    options: &JitOptions,
+    input: &CompileInput,
     block_pcs: &[u32],
     isa: &OwnedTargetIsa,
 ) -> (Function, Vec<Box<SiteCache>>) {
@@ -643,9 +707,9 @@ fn translate(
 
     let mut t = Translator {
         b,
-        bytes: &code_block.bytecode.bytes,
-        code_block,
-        typed_everywhere: options.typed_elements_everywhere,
+        bytes: &input.bytecode.bytes,
+        saw_typed_element: input.saw_typed_element,
+        typed_everywhere: input.options.typed_elements_everywhere,
         state,
         regs,
         blocks,
@@ -655,9 +719,9 @@ fn translate(
         store_sig,
         helper_sig,
         site_helper_sig,
-        layout: object_layout(),
-        stack_layout: stack_layout(),
-        register_count: code_block.register_count,
+        layout: input.layout,
+        stack_layout: input.stack_layout,
+        register_count: input.register_count,
         sites: Vec::new(),
         lookup_sig,
         slow: Vec::new(),
@@ -680,7 +744,7 @@ fn translate(
     t.jump_table(index);
 
     // The instructions.
-    let bytecode = &code_block.bytecode;
+    let bytecode = &input.bytecode;
     let len = bytecode.bytes.len();
     let mut pc = 0;
     let mut filled = true;
@@ -1768,7 +1832,7 @@ impl Translator<'_> {
     /// compile no more than the array path.
     fn typed_path(&self, layout: ObjectLayout) -> Option<TypedLayout> {
         let typed = layout.typed?;
-        if !(self.typed_everywhere || self.code_block.jit.saw_typed_element()) {
+        if !(self.typed_everywhere || self.saw_typed_element) {
             return None;
         }
         #[cfg(test)]

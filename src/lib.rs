@@ -1358,9 +1358,8 @@ fn clear_timer_native(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
     Ok(JsValue::undefined())
 }
 
-/// `VERVE_JIT=0` (also `off`, `false`, `no`) switches the JIT off, and `VERVE_JIT_THRESHOLD=<n>`
-/// sets how hot a function gets before it is compiled (0: before it first runs). Boa's own
-/// `BOA_JIT` and `BOA_JIT_THRESHOLD` apply first.
+/// `VERVE_JIT=0` switches the JIT off, `VERVE_JIT_THRESHOLD=<n>` sets its compile threshold, and
+/// `VERVE_JIT_BACKGROUND=0` compiles inline. Boa's `BOA_JIT*` variables apply first.
 #[cfg(feature = "jit")]
 fn jit_from_env(context: &mut Context) {
     let options = context.jit_options_mut();
@@ -1372,6 +1371,9 @@ fn jit_from_env(context: &mut Context) {
         .and_then(|value| value.trim().parse().ok())
     {
         options.threshold = threshold;
+    }
+    if let Ok(value) = std::env::var("VERVE_JIT_BACKGROUND") {
+        options.background = !matches!(value.trim(), "0" | "off" | "false" | "no");
     }
 }
 
