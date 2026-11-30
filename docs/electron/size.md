@@ -744,3 +744,7 @@ No new crate. The cap (41,943,040) leaves 2,665,984 bytes.
 ## P46 phase 3c: style-only `offsetParent` and zero scroll offset fast path
 
 `electron/p46-geom-fast` (merged as `a282bb85b` on `7cd7020a6`): the release `electron.exe` of its tested tree (`6b334a489`) is 39,310,336 bytes, +13,312 bytes over `4c608eafc` (39,297,024): `verve_dom::css::offset_parent`, `styles_along`, and the zero-offset fast path in `geometry::scroll_offset` (`scrollTop`/`scrollLeft`/`window.scrollX`/`window.scrollY`). No new crate. The cap (41,943,040) leaves 2,632,704 bytes.
+
+## P46 phase 3d: classic-script code cache with global declarations
+
+`electron/p46-script-globals-cache` (merged as `0a946b3c5` on `0dc292b95`): the release `electron.exe` of its tested tree (`e9d7ad260`) is 39,316,480 bytes, +6,144 bytes over `a282bb85b` (39,310,336): `Scope::append_withdrawn` and `BindingParts::semantic_flags` in `boa_ast`, code-cache format v4 serializing global lexical bindings with atomic validation/install in `boa_engine`. No new crate. The cap (41,943,040) leaves 2,626,560 bytes.
