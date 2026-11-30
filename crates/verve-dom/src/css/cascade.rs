@@ -80,8 +80,7 @@ impl Precedence {
     }
 }
 
-/// A node's properties, after the cascade.
-pub type Style = HashMap<String, String>;
+pub use super::style::Style;
 
 /// Every node's properties, kept from one change to the next.
 ///
@@ -316,6 +315,7 @@ impl Computed {
                     .or_insert_with(|| (Arc::clone(&inherited), Arc::new(inheritable(&inherited))));
                 (Arc::clone(shared), false, Vec::new())
             };
+            let _time = profile::time(Phase::Bookkeeping);
             let old = self.styles.get(&id).cloned();
             let same = old
                 .as_ref()
@@ -398,7 +398,7 @@ fn is_same_style(compared: &mut Compared, old: &Arc<Style>, new: &Arc<Style>) ->
 
 /// The map in `pool` equal to `style`, or `style` made shared and added to it.
 fn intern(pool: &mut HashMap<u64, Vec<Arc<Style>>>, style: Style) -> Arc<Style> {
-    let same = pool.entry(super::memory::content_hash(&style)).or_default();
+    let same = pool.entry(style.content_hash()).or_default();
     if let Some(found) = same.iter().find(|found| ***found == style) {
         return Arc::clone(found);
     }
@@ -863,6 +863,7 @@ impl<'a> Walk<'a> {
             hidden: node.attr("hidden").is_some() && node.namespace == Namespace::Html,
             revert: styler.revert_layer || inline.iter().any(says_revert_layer),
         };
+        let lookup = profile::time(Phase::SharedLookup);
         let shared = inline.is_empty().then(|| Shared {
             parent: Arc::as_ptr(inherited) as usize,
             rules: matched
@@ -875,9 +876,9 @@ impl<'a> Walk<'a> {
             revert: cascading.revert,
             root_font_size: self.root_font_size.to_bits(),
         });
-        let style = if let Some((_, style, font_size)) =
-            shared.as_ref().and_then(|key| self.shared.get(key))
-        {
+        let found = shared.as_ref().and_then(|key| self.shared.get(key));
+        drop(lookup);
+        let style = if let Some((_, style, font_size)) = found {
             if root {
                 self.root_font_size = *font_size;
             }
@@ -887,14 +888,20 @@ impl<'a> Walk<'a> {
             if root {
                 self.root_font_size = font_size;
             }
-            let style = intern(&mut self.pool, style);
+            let style = {
+                let _time = profile::time(Phase::Interning);
+                intern(&mut self.pool, style)
+            };
             if let Some(key) = shared {
                 self.shared
                     .insert(key, (Arc::clone(inherited), Arc::clone(&style), font_size));
             }
             style
         };
-        let parts = self.wanted_parts(node, matched.parts, wanted, &style);
+        let parts = {
+            let _time = profile::time(Phase::Parts);
+            self.wanted_parts(node, matched.parts, wanted, &style)
+        };
         Styled {
             style,
             pointer: matched.pointer,
@@ -975,7 +982,7 @@ impl<'a> Walk<'a> {
         };
         {
             let _time = profile::time(Phase::Variables);
-            if varied || style.keys().any(|key| key.starts_with('\u{0}')) {
+            if varied || style.plain().keys().any(|key| key.starts_with('\u{0}')) {
                 resolve_variables(&mut style, inherited);
             }
         }
@@ -1000,17 +1007,18 @@ impl<'a> Walk<'a> {
             let _time = profile::time(Phase::Absolutize);
             absolutize_inherited_lengths(&mut style, font_size, root);
         }
+        style.clear_touched();
         (style, font_size)
     }
 }
 
 /// The properties of a parent a child takes unless something says otherwise.
 fn inheritable(parent: &Style) -> Style {
-    // Sized for all of it, as a theme's custom properties are most of what is passed down and a
-    // map that grows by doubling would move them several times.
-    let mut out = Style::with_capacity(parent.len());
+    // Sized for what is passed down; the custom properties, which are most of it, are shared.
+    let mut out = parent.with_shared_customs(parent.plain().len());
     out.extend(
         parent
+            .plain()
             .iter()
             .filter(|(key, _)| is_inherited(key))
             .map(|(key, value)| (key.clone(), value.clone())),
@@ -1204,12 +1212,14 @@ fn inline_declarations(node: &Node) -> Vec<Declaration> {
 /// The custom properties of `style` with a `var()` in them, taken out of it: the ones the node
 /// declares, since what it inherits is resolved already.
 fn take_own_customs(style: &mut Style) -> HashMap<String, String> {
-    let names: Vec<String> = style
-        .iter()
-        .filter(|(k, v)| k.starts_with("--") && v.contains("var("))
-        .map(|(k, _)| k.clone())
+    let mut names: Vec<String> = style.touched().to_vec();
+    names.sort_unstable();
+    names.dedup();
+    let varied: Vec<String> = names
+        .into_iter()
+        .filter(|name| style.get(name).is_some_and(|value| value.contains("var(")))
         .collect();
-    names
+    varied
         .into_iter()
         .filter_map(|name| style.remove(&name).map(|value| (name, value)))
         .collect()
@@ -1253,19 +1263,22 @@ fn resolve_variables(style: &mut Style, inherited: &Style) {
     if !own.is_empty() {
         resolve_custom_into(&own, style);
     }
-    let resolutions: Vec<(String, Option<String>, bool)> = style
-        .iter()
-        .filter_map(|(key, value)| {
-            if key.starts_with("--") {
-                // One that is too long to be substituted is dropped, as it is when resolved.
-                (value.len() > MAX_VARIABLE_BYTES).then(|| (key.clone(), None, false))
-            } else if value.contains("var(") {
-                Some((key.clone(), substitute(value, style, 0), true))
-            } else {
-                None
-            }
-        })
-        .collect();
+    // Only the node's own custom properties can be too long to be substituted: they are dropped,
+    // as they are when resolved.
+    let too_long = style.touched().iter().filter(|name| {
+        style
+            .get(name)
+            .is_some_and(|value| value.len() > MAX_VARIABLE_BYTES)
+    });
+    let mut resolutions: Vec<(String, Option<String>, bool)> =
+        too_long.map(|name| (name.clone(), None, false)).collect();
+    resolutions.extend(
+        style
+            .plain()
+            .iter()
+            .filter(|(_, value)| value.contains("var("))
+            .map(|(key, value)| (key.clone(), substitute(value, &*style, 0), true)),
+    );
     let mut reopen = Vec::new();
     for (key, resolved, varied) in resolutions {
         match resolved {
@@ -1301,13 +1314,14 @@ fn resolve_variables(style: &mut Style, inherited: &Style) {
         }
     }
     map_waiting_logical(style);
-    style.retain(|k, _| !k.starts_with('\u{0}'));
+    style.retain_plain(|k| !k.starts_with('\u{0}'));
 }
 
 /// The logical shorthands with a `var()` in them, mapped now that the `var()` is read: their two
 /// values, or none (invalid at computed-value time, so what they set is unset).
 fn map_waiting_logical(style: &mut Style) {
     let waiting: Vec<(String, String)> = style
+        .plain()
         .iter()
         .filter(|(key, _)| key.starts_with(LOGICAL))
         .map(|(key, text)| (key[LOGICAL.len()..].to_owned(), text.clone()))
@@ -1340,13 +1354,23 @@ fn is_color_property(property: &str) -> bool {
 /// A color is computed to the sRGB it comes to, as `getComputedStyle` answers it, except for
 /// those of the newer spaces, which keep the text and the space they were written in.
 fn normalize_colors(style: &mut Style, memo: &mut HashMap<String, Option<String>>) {
-    for (property, value) in style.iter_mut() {
+    // What a node inherits is normalized already: only its own custom properties are looked at.
+    let own: Vec<String> = style.touched().to_vec();
+    let mut normalize = |property: &String, value: &mut String| {
         if is_color_property(property)
             && let Some(text) = memo
                 .entry(value.clone())
                 .or_insert_with_key(|value| color_text(value))
         {
             value.clone_from(text);
+        }
+    };
+    for (property, value) in style.plain_iter_mut() {
+        normalize(property, value);
+    }
+    for name in &own {
+        if let Some(value) = style.get_mut(name) {
+            normalize(name, value);
         }
     }
     // `currentcolor` in any other color property computes to the element's own color, as
@@ -1355,8 +1379,16 @@ fn normalize_colors(style: &mut Style, memo: &mut HashMap<String, Option<String>
         .get("color")
         .cloned()
         .unwrap_or_else(|| "rgb(0, 0, 0)".to_owned());
-    for (property, value) in style.iter_mut() {
+    for (property, value) in style.plain_iter_mut() {
         if property.ends_with("-color") && value.eq_ignore_ascii_case("currentcolor") {
+            value.clone_from(&current);
+        }
+    }
+    for name in &own {
+        if name.ends_with("-color")
+            && let Some(value) = style.get_mut(name)
+            && value.eq_ignore_ascii_case("currentcolor")
+        {
             value.clone_from(&current);
         }
     }
@@ -1403,7 +1435,7 @@ fn compute_math(
     env: &Environment,
     memo: &mut HashMap<(String, u32, u32), Option<String>>,
 ) {
-    for (property, value) in style.iter_mut() {
+    for (property, value) in style.plain_iter_mut() {
         if property.starts_with("--") || !value.contains('(') {
             continue;
         }

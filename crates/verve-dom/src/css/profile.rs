@@ -23,10 +23,18 @@ pub enum Phase {
     FontAndMath,
     /// `em`/`rem` lengths of what is inherited.
     Absolutize,
+    /// The key of what an element shares with others like it, and finding it.
+    SharedLookup,
+    /// Making a style one of those already made (hash and compare).
+    Interning,
+    /// What the pass keeps for each node: the old style, the counters, the boxes, the children.
+    Bookkeeping,
+    /// The styles of the parts (`::before`) of the element.
+    Parts,
 }
 
 /// Every phase, in the order they are printed.
-pub const PHASES: [Phase; 7] = [
+pub const PHASES: [Phase; 11] = [
     Phase::Matching,
     Phase::Inheritance,
     Phase::Declarations,
@@ -34,6 +42,10 @@ pub const PHASES: [Phase; 7] = [
     Phase::Colors,
     Phase::FontAndMath,
     Phase::Absolutize,
+    Phase::SharedLookup,
+    Phase::Interning,
+    Phase::Bookkeeping,
+    Phase::Parts,
 ];
 
 /// Things counted, not timed.
@@ -52,7 +64,7 @@ pub const COUNTERS: [Counter; 2] = [Counter::Candidates, Counter::Matched];
 thread_local! {
     static COUNTS: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
     static ON: Cell<bool> = const { Cell::new(false) };
-    static TOTALS: RefCell<[Duration; 7]> = const { RefCell::new([Duration::ZERO; 7]) };
+    static TOTALS: RefCell<[Duration; 11]> = const { RefCell::new([Duration::ZERO; 11]) };
     static ELEMENTS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -62,7 +74,7 @@ pub fn enable(on: bool) {
 }
 
 /// The totals since the last call, and the number of elements styled, and starts again from 0.
-pub fn take() -> ([Duration; 7], usize) {
+pub fn take() -> ([Duration; 11], usize) {
     let totals = TOTALS.with(|totals| std::mem::take(&mut *totals.borrow_mut()));
     (totals, ELEMENTS.with(|count| count.replace(0)))
 }
