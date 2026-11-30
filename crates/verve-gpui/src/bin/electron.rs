@@ -154,6 +154,8 @@ fn fail(message: &str) -> ExitCode {
 /// have ended a macOS process with 0.
 fn finish(code: i32) -> ! {
     verve_electron::trace::report();
+    // The isolates are not dropped: their JavaScript profiles are written now.
+    verve::js_profile::flush();
     verve_layout::trace::finish();
     // A flush that fails has nowhere left to say so.
     let _ = (std::io::stdout().flush(), std::io::stderr().flush());

@@ -8,7 +8,8 @@
 //! compiled code at once ([`run_callee`]), nested on the native stack, instead of returning to
 //! `finish` and `run_callees` to look the code up again. Anything else (a native or a
 //! bound function, a proxy, a class constructor, code not compiled yet, a limit about to be
-//! passed, an interrupt) is left to `jit_step`, which does what the interpreter does.
+//! passed, an interrupt or a sample asked for) is left to `jit_step`, which does what the
+//! interpreter does.
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -109,12 +110,12 @@ fn compiled_callee(
         return None;
     }
     // The interpreter's call checks the limits first, and an interrupt is cleared by the check
-    // that throws it, which is left to it.
+    // that throws it, which is left to it, as is a sample of the stack asked for.
     if context.runtime_limits_exceeded()
         || vm
-            .interrupt
+            .requests
             .as_deref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            .is_some_and(|requests| requests.flags.load(std::sync::atomic::Ordering::Relaxed) != 0)
     {
         return None;
     }

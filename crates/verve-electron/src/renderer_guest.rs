@@ -159,6 +159,12 @@ impl RendererGuest {
     /// `electron` module.
     fn runtime_for(hub: &Arc<Hub>, page: (ContentsId, u64), prefs: &WebPreferences) -> Runtime {
         let mut runtime = Runtime::new();
+        // The isolate a navigation gave the page has a profile of its own.
+        let role = match page {
+            (contents, 0) => format!("renderer-{contents}"),
+            (contents, generation) => format!("renderer-{contents}-nav{generation}"),
+        };
+        hub.start_js_profile(&mut runtime, &role);
         hub.set_up_code_cache(&mut runtime, "renderer");
         runtime.set_permissions(preload::permissions_for(prefs));
         runtime.set_vfs(hub.overlay());

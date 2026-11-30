@@ -53,6 +53,7 @@ impl MainGuest {
         crate::trace::set_role(format_args!("main"));
         verve::timing::set_main();
         let mut runtime = Runtime::new();
+        hub.start_js_profile(&mut runtime, "main");
         hub.set_up_code_cache(&mut runtime, "main");
         crate::trace::mark(crate::trace::Point::MainRuntime);
         // The browser process may reach any network and start programs, as Electron's does (it has

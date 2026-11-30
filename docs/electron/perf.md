@@ -798,6 +798,64 @@ More fields on every accounts line:
 touch), `eval` and `new Function` per call, per-binding time inside the DOM, and a per-module evaluation time
 for ES modules (Boa evaluates the graph in one call: `module-run`).
 
+### Which functions the JavaScript time goes to: `VERVE_JS_PROFILE`
+
+The accounts say how long scripts, microtasks and timers ran; a profile says in which functions.
+`VERVE_JS_PROFILE=<dir>` (read once, as the process starts; off when unset, and `VERVE_TRACE_STARTUP` is
+independent of it) samples the JavaScript stack of every isolate the process makes — Electron's main process,
+each page, `verve run` — 1,000 times a second (`VERVE_JS_PROFILE_HZ` for another rate), and writes two files
+per isolate into `<dir>`, named `<role>-<pid>`: `main`, `renderer-<contents id>` (`renderer-1` is the first
+window's page; `renderer-1-nav1` the isolate a navigation gave it), `run`. They are written 5, 10 and 20 s after
+the isolate started, when it ends and when the process exits, each time replacing the last, so a run that is
+killed keeps what the write before had.
+
+To profile Obsidian's start-up, with the same copies as `obsidian-start.ps1` (`$Work\run\Obsidian.exe` is a
+release Verve `electron.exe`, `$Work\profile` a profile that script has given `obsidian.json`):
+
+```powershell
+cargo build --release -p verve-gpui --bin electron --features jit
+Copy-Item target\release\electron.exe E:\verve-test\obsidian\run\Obsidian.exe -Force
+$env:VERVE_JS_PROFILE = 'E:\verve-test\p46\js-profile'
+Start-Process E:\verve-test\obsidian\run\Obsidian.exe -WorkingDirectory E:\verve-test\obsidian\run `
+  -ArgumentList '--user-data-dir="E:\verve-test\obsidian\profile"', '--lang=en-US'
+Remove-Item Env:VERVE_JS_PROFILE
+# Wait for "Welcome - vault - Obsidian", then close the window (or wait 5 s for the first write).
+Get-Content E:\verve-test\p46\js-profile\renderer-1-*.top.txt
+```
+
+**`<role>-<pid>.folded`**: one line per stack sampled, the frames outermost first, then the samples it got,
+the most sampled first: `(anonymous) (app.js:1:1);t (app.js:1:802113);e (app.js:1:4211) 37`. That is the
+folded format flame-graph tools read (`inferno-flamegraph`, `flamegraph.pl`; speedscope opens the file as it
+is). A frame is a function: its name (`(anonymous)` for one without, and for a script's top level), the file
+name of its script's address or path, and the line and column where its code starts — the column matters,
+`app.js` is one line. A native function (a DOM binding, a builtin) is `name (native)`, on top of the frame
+that called it. At 1,000 Hz a sample is about a millisecond of that isolate's JavaScript.
+
+**`<role>-<pid>.top.txt`**: a header, `renderer-1-1234: 2961 samples, one every 1000 us, in 5003 ms; 1840 more
+asked while no script ran`, then the 40 frames with the most **self** samples (the frame was the one running)
+and the 40 with the most **total** samples (it was anywhere on the stack, once per sample however deep it
+recursed), each with its count and its share of all the samples.
+
+How a sample is taken, and what that does to the numbers:
+
+- A thread asks each isolate for a sample once a period; Boa takes it at the isolate's next **safe point**: a
+  call, a loop's back-edge, or a native function's return, in the interpreter and in JIT-compiled code alike
+  (compiled code checks the same flag at its back-edges and before its calls). Each request counts once, so a
+  sample taken late counts for every request it answers.
+- **A native call** that a request comes in counts for the native, as its own leaf: the time a forced restyle
+  or layout takes inside `getBoundingClientRect` or `offsetWidth` shows as that binding, under the JavaScript
+  that read it. Time between two safe points that is not in a native counts for the frame that reaches the
+  second one (the caller of the next call, the loop going around again); that is the bias, at most the length
+  of straight-line code.
+- **Not JavaScript**: a request made while no script runs (parsing HTML, a frame's style and layout, IPC,
+  idle) is charged to nothing; the header counts them as "asked while no script ran". So is the end of a job
+  after its last safe point, a small undercount.
+- Not profiled: workers; and a frame is a function, not a line.
+
+Off, the profile costs what the interrupt check cost before it, one relaxed load at each call and back-edge
+(the two share one flag word), and one more relaxed load of the same word as each native function returns; no
+thread is started and nothing is written.
+
 ## Reproducing
 
 From the worktree, with a release `electron.exe` (Verve) and the unpacked Electron 39.8.10, one
