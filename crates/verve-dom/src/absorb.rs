@@ -42,7 +42,7 @@ impl Document {
         // change to some nodes keeps only the styles of the nodes it worked out again.
         let whole = full.then(|| view.computed.clone());
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::CASCADE);
-        let refreshed = view.computed.refresh(
+        let mut refreshed = view.computed.refresh(
             &state.dom,
             &styler,
             key,
@@ -52,13 +52,15 @@ impl Document {
         );
         let dom = &state.dom;
         let mut restyled = Vec::new();
-        let mut before: HashMap<NodeId, Option<Arc<css::Style>>> = refreshed.before;
+        let mut before: HashMap<NodeId, Option<Arc<css::Style>>> =
+            std::mem::take(&mut refreshed.before);
         if let Some(whole) = &whole {
             view.restyled_all = true;
             before.clear();
             for id in dom.subtree(dom.document) {
                 let old = whole.cascaded(id);
-                if old != view.computed.cascaded(id) {
+                let new = view.computed.cascaded(id);
+                if !refreshed.is_same(&old, &new) {
                     before.insert(id, old);
                     restyled.push(id);
                 }
@@ -66,7 +68,7 @@ impl Document {
         } else {
             for (id, old) in &before {
                 let new = view.computed.cascaded(*id);
-                if !same_style(old, &new) {
+                if !refreshed.is_same(old, &new) {
                     restyled.push(*id);
                 }
             }
@@ -106,14 +108,5 @@ impl Document {
                 view.partitions.insert(partition);
             }
         }
-    }
-}
-
-/// Whether a node's style is the same before and after (or it had none, and still has none).
-fn same_style(old: &Option<Arc<css::Style>>, new: &Option<Arc<css::Style>>) -> bool {
-    match (old, new) {
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
-        (None, None) => true,
-        _ => false,
     }
 }
