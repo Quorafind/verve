@@ -291,20 +291,39 @@ fn only_scripts_that_declare_no_global_are_written_down() {
     let read_back = Script::from_code_cache(&bytes, wrapper, None, None, &mut context).unwrap();
     assert_eq!(answer(&read_back, &mut context), "42");
 
-    for source in [
-        "var declared = 1;",
-        "let declared = 1;",
-        "function declared() {}",
+    for (source, check, expected) in [
+        ("var declared = 41;", "declared + 1", 42.0),
+        (
+            "function declared(n) { return n + 1; }",
+            "declared(41)",
+            42.0,
+        ),
+        (
+            "let declared = 41; const bonus = 1;",
+            "declared + bonus",
+            42.0,
+        ),
+        (
+            "class Box { constructor(v) { this.v = v; } }",
+            "new Box(42).v",
+            42.0,
+        ),
     ] {
-        let script = Script::parse(Source::from_bytes(source), None, &mut context).unwrap();
-        assert!(
-            script.code_cache(&mut context).unwrap().is_none(),
-            "not written down: {source}"
-        );
+        let (mut writer_ctx, _) = self::context(false);
+        let script = Script::parse(Source::from_bytes(source), None, &mut writer_ctx).unwrap();
+        let bytes = script
+            .code_cache(&mut writer_ctx)
+            .unwrap()
+            .unwrap_or_else(|| panic!("should be written down: {source}"));
+        let (mut reader_ctx, _) = self::context(false);
+        let read_back =
+            Script::from_code_cache(&bytes, source, None, None, &mut reader_ctx).unwrap();
+        read_back.evaluate(&mut reader_ctx).unwrap();
+        let value = reader_ctx.eval(Source::from_bytes(check)).unwrap();
+        assert_eq!(value.as_number(), Some(expected), "{source}");
     }
     // Annex B.3.2.2 makes a global var binding for a block-level function declaration while a
-    // non-strict script compiles, as parsing makes its other global declarations: code read back
-    // makes neither, so such a script is not written down either.
+    // non-strict script compiles, so such a script is still not written down.
     #[cfg(feature = "annex-b")]
     {
         let source = "{ function declared() {} }";
@@ -322,6 +341,28 @@ fn only_scripts_that_declare_no_global_are_written_down() {
     )
     .unwrap();
     assert!(script.code_cache(&mut context).unwrap().is_some());
+
+    // Sequential scripts sharing global var, function, let and class bindings across two realms.
+    let seq = [
+        "var base = 20; function double(x) { return x * 2; }",
+        "let extra = 2; class Holder { constructor(v) { this.v = v; } }",
+        "new Holder(double(base) + extra).v",
+    ];
+    let (mut writer_ctx, _) = self::context(false);
+    let mut cached = Vec::new();
+    for source in seq {
+        let script = Script::parse(Source::from_bytes(source), None, &mut writer_ctx).unwrap();
+        let bytes = script.code_cache(&mut writer_ctx).unwrap().unwrap();
+        script.evaluate(&mut writer_ctx).unwrap();
+        cached.push((source, bytes));
+    }
+    let (mut reader_ctx, _) = self::context(false);
+    let mut last = JsValue::undefined();
+    for (source, bytes) in cached {
+        let script = Script::from_code_cache(&bytes, source, None, None, &mut reader_ctx).unwrap();
+        last = script.evaluate(&mut reader_ctx).unwrap();
+    }
+    assert_eq!(last.as_number(), Some(42.0));
 }
 
 #[test]
