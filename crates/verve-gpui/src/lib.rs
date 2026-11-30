@@ -19,6 +19,8 @@ mod dialog;
 mod dom_element;
 mod dom_view;
 mod drop;
+#[cfg(windows)]
+mod dwrite_fonts;
 mod echo;
 mod font_name;
 mod frame_stats;

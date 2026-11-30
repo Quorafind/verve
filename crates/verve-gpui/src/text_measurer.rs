@@ -12,7 +12,7 @@
 //! public, call it from `TextMeasurer::finish_layout` instead of replacing the system.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -91,6 +91,14 @@ struct Inner {
     /// Whether the system has a family of the name (lower case), in whatever language the name
     /// is; forgotten when a font is added.
     installed: HashMap<String, bool>,
+    /// Lower-case family names of fonts added via `add_fonts` that GPUI resolved.
+    added_names: HashSet<String>,
+    /// Cached sentinel font id for an unknown family name, cleared when `add_fonts` runs.
+    missing_font: Option<FontId>,
+    /// Read-only handle to DirectWrite's system font set, opened lazily on Windows so missing CSS
+    /// families never trigger `GetSystemFontCollection(checkForUpdates = true)`.
+    #[cfg(windows)]
+    system_fonts: Option<Option<crate::dwrite_fonts::SystemFontSet>>,
     /// The fonts added to the system, by a hash of their bytes: the names they may go by.
     added: HashMap<u64, Vec<String>>,
     /// What lists of names the system was asked for resolved to.
@@ -116,7 +124,34 @@ impl Inner {
         if let Some(known) = self.installed.get(&lower) {
             return *known;
         }
-        let missing = system.resolve_font(&gpui::font("\u{1}verve-missing-family"));
+        if self.added_names.contains(&lower) {
+            self.installed.insert(lower, true);
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let set = self
+                .system_fonts
+                .get_or_insert_with(crate::dwrite_fonts::SystemFontSet::open);
+            if let Some(set) = set.as_ref() {
+                let known = set.has_family(name);
+                self.installed.insert(lower, known);
+                return known;
+            }
+        }
+        self.is_installed_in_gpui(system, name)
+    }
+
+    /// Probes `system` directly (including custom `add_fonts` collections) for `name`, caching the
+    /// missing-family sentinel id across probes.
+    fn is_installed_in_gpui(&mut self, system: &TextSystem, name: &str) -> bool {
+        let lower = name.to_lowercase();
+        if let Some(known) = self.installed.get(&lower) {
+            return *known;
+        }
+        let missing = *self
+            .missing_font
+            .get_or_insert_with(|| system.resolve_font(&gpui::font("\u{1}verve-missing-family")));
         let id = system.resolve_font(&gpui::font(name.to_owned()));
         let known = id != missing
             || system
@@ -139,6 +174,10 @@ impl GpuiMeasurer {
                 shaped_bytes: 0,
                 generation: 0,
                 installed: HashMap::new(),
+                added_names: HashSet::new(),
+                missing_font: None,
+                #[cfg(windows)]
+                system_fonts: None,
                 added: HashMap::new(),
                 resolved: HashMap::new(),
                 fonts: HashMap::new(),
@@ -245,17 +284,26 @@ impl GpuiMeasurer {
             // Names that did not resolve may now, and what resolved to a fallback may not.
             inner.generation += 1;
             inner.installed.clear();
+            inner.missing_font = None;
             inner.resolved.clear();
             inner.metrics.clear();
         }
         let candidates = inner.added.get(&hash).cloned().unwrap_or_default();
         let Some(own) = candidates
-            .into_iter()
-            .find(|name| inner.is_installed(system, name))
+            .iter()
+            .find(|name| inner.added_names.contains(&name.to_lowercase()))
+            .cloned()
+            .or_else(|| {
+                candidates
+                    .into_iter()
+                    .find(|name| inner.is_installed_in_gpui(system, name))
+            })
         else {
             // The face stays as it was: a working face is not replaced by a name nothing has.
             return false;
         };
+        inner.added_names.insert(own.to_lowercase());
+        inner.installed.insert(own.to_lowercase(), true);
         let entry = page.faces.entry(family.to_lowercase()).or_default();
         entry.retain(|face| face.weight != weight || face.italic != italic);
         entry.push(Face {

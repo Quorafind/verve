@@ -307,3 +307,29 @@ fn a_family_is_installed_by_any_name_it_has_and_a_face_is_the_page_s_own() {
         );
     });
 }
+
+#[test]
+fn missing_font_stack_resolves_same_as_first_installed_family() {
+    on_thread(|| {
+        let (measurer, _platform) = measurer();
+        let mut missing_stack: Vec<String> = (0..10)
+            .map(|i| format!("__verve_missing_family_{i}__"))
+            .collect();
+        missing_stack.push("-apple-system".to_owned());
+        missing_stack.push("BlinkMacSystemFont".to_owned());
+        missing_stack.push("Segoe UI".to_owned());
+        let resolved = measurer.resolve(&missing_stack, 400., false);
+        let segoe = measurer.resolve(&["Segoe UI".to_owned()], 400., false);
+        assert_eq!(resolved, segoe);
+
+        // Uninstalled families alone still fall back cleanly to the default font.
+        let only_missing: Vec<String> = (0..5)
+            .map(|i| format!("__verve_only_missing_{i}__"))
+            .collect();
+        let fallback = measurer.resolve(&only_missing, 400., false);
+        assert_eq!(
+            fallback,
+            measurer.resolve(&["__verve_another_missing__".to_owned()], 400., false)
+        );
+    });
+}
