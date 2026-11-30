@@ -457,8 +457,12 @@ pub(crate) fn content_box(rect: Rect, laid: &Laid, index: usize) -> Rect {
     )
 }
 
+/// Upper bound on entries retained in [`Cache`] across layouts so temporarily hidden `<svg>` icons
+/// are not reparsed by usvg when toggled while keeping cache growth bounded.
+const MAX_CACHE: usize = 1024;
+
 /// The inline SVGs of the page, by box, written at the size they are laid out. `cache` holds
-/// what the last layout worked out and keeps what this one uses.
+/// previously measured drawings across layouts (bounded by [`MAX_CACHE`]).
 pub(crate) fn drawings(
     snapshot: &Snapshot,
     tree: &BoxTree,
@@ -479,9 +483,9 @@ pub(crate) fn drawings(
         let written = write(snapshot, found.node, [content.width, content.height]);
         let key = key_of(&written.text);
         let known = cache
-            .get(&key)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(id_boxes(&written.text)));
+            .entry(key)
+            .or_insert_with(|| Arc::new(id_boxes(&written.text)))
+            .clone();
         kept.insert(key, Arc::clone(&known));
         let boxes = written
             .ids
@@ -505,8 +509,40 @@ pub(crate) fn drawings(
             },
         );
     }
-    *cache = kept;
+    if cache.len() > MAX_CACHE {
+        *cache = kept;
+    }
     out
+}
+
+/// Viewport border box of a single element inside an inline `<svg>`.
+pub(crate) fn client_rect(
+    laid: &Laid,
+    placed: &Placed,
+    drawings: &HashMap<usize, Drawing>,
+    node: NodeId,
+) -> Option<Rect> {
+    drawings.iter().find_map(|(index, drawing)| {
+        let (_, rect) = drawing.boxes.iter().find(|(id, _)| *id == node)?;
+        let origin = content_box(placed.rect[*index], laid, *index);
+        Some(Rect::new(
+            rect.x + origin.x,
+            rect.y + origin.y,
+            rect.width,
+            rect.height,
+        ))
+    })
+}
+
+/// Local bounding box (`getBBox`) of a single element inside an inline `<svg>`.
+pub(crate) fn bbox(drawings: &HashMap<usize, Drawing>, node: NodeId) -> Option<Rect> {
+    drawings.values().find_map(|drawing| {
+        drawing
+            .bboxes
+            .iter()
+            .find(|(id, _)| *id == node)
+            .map(|(_, rect)| *rect)
+    })
 }
 
 /// The boxes of the elements inside the drawings, in the window: each drawing's boxes moved to
