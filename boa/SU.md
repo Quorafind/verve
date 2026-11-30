@@ -807,3 +807,11 @@ Rebase onto the next release tag when Su moves to it, and drop what upstream has
   hands back `CompiledBytes` through a lock-free `AtomicBool` ready flag so the interpreter polls
   without locking and maps executable pages on the JS thread once ready. Dropping a `JitVm` sets a
   cancellation flag so pending compiles for torn-down contexts are skipped without blocking drop.
+- `boa_ast`, `boa_engine`, `code_cache.rs`, `script.rs` (P46): classic scripts with top-level
+  `var`, `function`, and global lexical (`let`/`const`/`class`) declarations can now be written to
+  and read back from the code cache (format bumped to `FORMAT = 4`). `write_script` records the
+  script's global lexical `BindingParts` and hashes the pre-run global scope (excluding its own
+  lexicals); `read_script` validates every byte and binding index before appending those bindings
+  to the realm's global scope in the withdrawn state via `Scope::append_withdrawn`, so
+  `Script::evaluate` instantiates globals and enforces redeclaration errors identically to a fresh
+  parse. Non-strict scripts with Annex B.3.2.2 block-level function declarations remain skipped.
