@@ -237,13 +237,27 @@ pub(crate) fn painted_size(context: &Context, id: NodeId) -> Rect {
 }
 
 fn painted_in(state: &crate::state::Shared, id: NodeId) -> Rect {
+    let svg_hook = {
+        let state = state.borrow();
+        if let Some(rect) = state.rects.get(&id) {
+            return *rect;
+        }
+        if !state.dom.is_connected(id) {
+            return Rect::default();
+        }
+        state
+            .dom
+            .get(id)
+            .is_some_and(|n| n.namespace == crate::dom::Namespace::Svg && n.tag() != Some("svg"))
+            .then(|| state.svg_hook.clone())
+            .flatten()
+    };
+    if let Some(hook) = svg_hook
+        && let Some(rect) = hook(id).client
+    {
+        return rect;
+    }
     let state = state.borrow();
-    if let Some(rect) = state.rects.get(&id) {
-        return *rect;
-    }
-    if !state.dom.is_connected(id) {
-        return Rect::default();
-    }
     let mut out: Option<Rect> = None;
     for (node, rect) in &state.rects {
         if state.dom.contains(id, *node) {

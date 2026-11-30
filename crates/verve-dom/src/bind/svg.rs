@@ -39,12 +39,12 @@ pub const SVG_GRAPHICS_METHODS: &[Method] = &[
     ("getBBox", 0, |this, _, cx| {
         let id = node_of(this)?;
         // The layout measured the drawing: the element's box in the drawing's own pixels.
-        let measured = crate::layout_provider::fresh(cx)
-            .borrow()
-            .svg_boxes
-            .get(&id)
-            .copied();
-        if let Some(rect) = measured {
+        let state = crate::layout_provider::fresh(cx);
+        let (measured, hook) = {
+            let state = state.borrow();
+            (state.svg_boxes.get(&id).copied(), state.svg_hook.clone())
+        };
+        if let Some(rect) = measured.or_else(|| hook.and_then(|hook| hook(id).bbox)) {
             return rect_object(cx, rect);
         }
         let rect = painted(cx, id);
