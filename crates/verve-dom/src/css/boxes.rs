@@ -117,19 +117,10 @@ impl Boxes {
         style: Option<Arc<Style>>,
     ) {
         let key = (id, part);
-        let made = style.and_then(|style| {
-            let generated = matches!(part, PseudoElement::Before | PseudoElement::After);
-            let pieces = if part == PseudoElement::Marker {
-                marker_pieces(&style)
-            } else {
-                style
-                    .get("content")
-                    .map_or_else(Vec::new, |content| content_pieces(content))
-            };
-            (!generated || !pieces.is_empty()).then_some((style, pieces))
-        });
-        let Some((style, pieces)) = made else {
-            self.counted.remove(&key);
+        let Some(style) = style else {
+            if !self.counted.is_empty() {
+                self.counted.remove(&key);
+            }
             if self.boxes.contains_key(&key) {
                 Arc::make_mut(&mut self.boxes).remove(&key);
                 self.changed.push(id);
@@ -137,6 +128,45 @@ impl Boxes {
             }
             return;
         };
+        let generated = matches!(part, PseudoElement::Before | PseudoElement::After);
+        if !generated && part != PseudoElement::Marker && style.get("content").is_none() {
+            if self
+                .boxes
+                .get(&key)
+                .is_some_and(|old| old.content.is_empty() && Arc::ptr_eq(&old.style, &style))
+            {
+                return;
+            }
+            if !self.counted.is_empty() {
+                self.counted.remove(&key);
+            }
+            self.put(
+                key,
+                PseudoBox {
+                    style,
+                    content: Vec::new(),
+                },
+            );
+            return;
+        }
+        let pieces = if part == PseudoElement::Marker {
+            marker_pieces(&style)
+        } else {
+            style
+                .get("content")
+                .map_or_else(Vec::new, |content| content_pieces(content))
+        };
+        if generated && pieces.is_empty() {
+            if !self.counted.is_empty() {
+                self.counted.remove(&key);
+            }
+            if self.boxes.contains_key(&key) {
+                Arc::make_mut(&mut self.boxes).remove(&key);
+                self.changed.push(id);
+                self.dirty = true;
+            }
+            return;
+        }
         let counting = pieces
             .iter()
             .any(|piece| matches!(piece, Piece::Counter { .. }));
@@ -203,7 +233,11 @@ impl Boxes {
 
     fn put(&mut self, key: Key, made: PseudoBox) {
         let old = self.boxes.get(&key);
-        if old != Some(&made) {
+        let same = old.is_some_and(|old| {
+            old.content == made.content
+                && (Arc::ptr_eq(&old.style, &made.style) || old.style == made.style)
+        });
+        if !same {
             if old.is_none_or(|old| counts_differently(&old.style, &made.style)) {
                 self.dirty = true;
             }

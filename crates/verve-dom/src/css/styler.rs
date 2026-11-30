@@ -109,6 +109,11 @@ pub struct Features {
     /// out again with everything below it and beside it. One the anchors do not describe is
     /// worked out alone.
     anchors: Vec<Compound>,
+    /// The shapes of elements that any `:has()` selector can evaluate on: only ancestors (or
+    /// earlier siblings for `:has(+ ...)`) matching one of these need re-evaluation.
+    has_subjects: Vec<Compound>,
+    /// The shapes of elements that any `:empty` selector can evaluate on.
+    empty_subjects: Vec<Compound>,
 }
 
 impl Features {
@@ -122,7 +127,11 @@ impl Features {
             Visit::Pseudo(Pseudo::Nth { .. }) if !in_has => self.sibling = true,
             Visit::Pseudo(Pseudo::Empty) => self.empty = true,
             Visit::Pseudo(Pseudo::Active) => self.active = true,
-            Visit::Anchor(compound) => self.anchors.push(compound.anchor()),
+            Visit::Anchor(compound) => push_unique(&mut self.anchors, compound.anchor()),
+            Visit::HasSubject(compound) => push_unique(&mut self.has_subjects, compound.anchor()),
+            Visit::EmptySubject(compound) => {
+                push_unique(&mut self.empty_subjects, compound.anchor());
+            }
             _ => {}
         }
     }
@@ -131,6 +140,22 @@ impl Features {
     /// `id` gives to `:has()`, `:empty` or `:active`.
     pub(super) fn is_anchor(&self, dom: &Dom, id: NodeId) -> bool {
         self.anchors.iter().any(|anchor| anchor.is_on(dom, id))
+    }
+
+    /// Whether `id` could be evaluated against any `:has()` rule in the active stylesheets.
+    pub(super) fn is_has_subject(&self, dom: &Dom, id: NodeId) -> bool {
+        self.has_subjects.iter().any(|shape| shape.is_on(dom, id))
+    }
+
+    /// Whether `id` could be evaluated against any `:empty` rule in the active stylesheets.
+    pub(super) fn is_empty_subject(&self, dom: &Dom, id: NodeId) -> bool {
+        self.empty_subjects.iter().any(|shape| shape.is_on(dom, id))
+    }
+}
+
+fn push_unique(list: &mut Vec<Compound>, shape: Compound) {
+    if !list.contains(&shape) {
+        list.push(shape);
     }
 }
 
