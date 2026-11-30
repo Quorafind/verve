@@ -921,10 +921,8 @@ const WINDOW_ACCESSORS: &[Accessor] = &[
 ];
 
 fn window_scroll(context: &Context, axis: usize) -> f64 {
-    let state = crate::layout_provider::fresh_unscrolled(context);
-    let state = state.borrow();
-    let html = state.dom.html;
-    f64::from(state.scroll_offsets.get(&html).map_or(0., |o| o[axis]))
+    let html = shared(context).borrow().dom.html;
+    super::geometry::scroll_offset(context, html, axis)
 }
 
 fn install_screen(context: &mut Context) -> JsResult<()> {
