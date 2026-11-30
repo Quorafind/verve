@@ -748,3 +748,7 @@ No new crate. The cap (41,943,040) leaves 2,665,984 bytes.
 ## P46 phase 3d: classic-script code cache with global declarations
 
 `electron/p46-script-globals-cache` (merged as `0a946b3c5` on `0dc292b95`): the release `electron.exe` of its tested tree (`e9d7ad260`) is 39,316,480 bytes, +6,144 bytes over `a282bb85b` (39,310,336): `Scope::append_withdrawn` and `BindingParts::semantic_flags` in `boa_ast`, code-cache format v4 serializing global lexical bindings with atomic validation/install in `boa_engine`. No new crate. The cap (41,943,040) leaves 2,626,560 bytes.
+
+## P46 phase 3e: DirectWrite read-only system font lookup
+
+`electron/p46-font-lookup` (merged as `49379e7c7` on `680ef6f9d`): the release `electron.exe` of its tested tree (`dbea7fbd9`) is 39,318,528 bytes, +2,048 bytes over `0a946b3c5` (39,316,480): `verve_gpui::dwrite_fonts` querying an isolated `IDWriteFontSet` with `checkForUpdates = FALSE` and caching the missing-family sentinel id in `GpuiMeasurer`. No new crate. The cap (41,943,040) leaves 2,624,512 bytes.
