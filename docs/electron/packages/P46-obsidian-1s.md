@@ -63,6 +63,7 @@
 | 3d（带全局声明的经典脚本代码缓存），计划 0a946b3c5 | 1,305 ms（窗口 693，最小 1,214，范围 1,214–1,879） | 650 ms（窗口 239） |
 | 3e（DirectWrite 只读字体集合查询去刷新），计划 49379e7c7 | 1,121 ms（窗口 617，范围 1,088–1,139） | 597 ms（窗口 227） |
 | 3f（增量级联加速 + transition 快路径 + `offsetParent` 干净前缀复用），计划 cad5281e5 | **1,012 ms**（窗口 630，最小 **1,000**，范围 1,000–1,056） | 595 ms（窗口 227） |
+| 3g（非生成盒伪元素过滤 + 强制几何延迟 `DisplayList`/`svg::drawings` + `svg::Cache` 保留），计划 7f9f1e58d | 1,027 ms（窗口 638，最小 1,005，范围 1,005–1,040；背景负载较重时对照 Electron 625–699 ms） | 625–699 ms（窗口 224–240） |
 
 - 第一阶段（追踪点、逐项归因、基准脚本）：已合并（228868376）。
 - 2b 经典脚本代码缓存：已合并（92c829e5e）。`app.js` 读回 73–106 ms，原编译 764 ms；声明全局的脚本（pixi、vim、cm-addons、turndown）Boa
@@ -75,7 +76,15 @@
 - 3d 经典脚本带全局声明代码缓存（`electron/p46-script-globals-cache`）：已合并（0a946b3c5）。Boa 代码缓存格式升级至 v4，支持顶层 `var`/`function`/`let`/`const`/`class` 进缓存（仅跳过非严格 Annex B.3.2.2 块级函数声明）并按语义标志校验全局作用域指纹、全量校验后原子写入词法绑定。Obsidian 全部 22 个渲染器脚本与 8 个主进程脚本 100% `cache=hit`（原 4 个 `cache=skip` 全局脚本合计编译由 101.7 ms 降至 13.2 ms，渲染器总编译由 188.6 ms 降至 99.9–112.3 ms）；笔记打开中位数 1,397 → 1,305 ms（run 2–5 为 1,266 / 1,328 / 1,305 / 1,214 ms，窗口 767 → 693 ms，最小 649 ms）。
 - 3e DirectWrite 只读字体集合查询（`electron/p46-font-lookup`）：已合并（49379e7c7）。在 Windows 上通过独立只读 `DWRITE_FACTORY_TYPE_ISOLATED` 工厂获取 `IDWriteFontSet`（`checkForUpdates = FALSE`）并缓存缺失哨兵 `FontId`，消除 Obsidian 跨平台字体栈首次解析连续触发约 20 次全系统字体刷新的问题；`t2` 阶段 `layout_frame` 由 110.0 ms 骤降至 **36.3 ms**（−73.7 ms），笔记打开中位数 1,305 → **1,121 ms**（范围 1,088–1,139 ms，窗口 693 → **617 ms**）。
 - 3f 增量级联与动画检测加速（`electron/p46-cascade-fast`）：已合并（cad5281e5）。`Computed::refresh` 跨所有 root 复用单个 `Pass`/`Walk` 与 `Arc<Style>` 继承；伪元素样式缓存 + 非生成盒伪元素（如全局 `::selection`）`Arc::ptr_eq` 短路；按 subject 形状精准过滤 `:has()`（含单段 `:not(:has(...))`）与 `:empty` 失效传播（拆出 `css/reach.rs`）；`cascade::styles_along` 复用干净祖先缓存前缀；`Style::eq` 复用 `OnceLock` 哈希快速否定并给 `absorb()` 复用 `Compared`；`AnimationStore::restart_transitions`/`restart_animations` 对无活动/无配置节点零分配短路且 `all` 仅扫 `Style::plain()`。`cascade_bench` 全量级联 48 → 25 ms、切 `body` 类 75 → 26.5 ms、加 50 行 17.5 → 2.3 ms、改单节点类 2.6 → 0.2 ms；Obsidian `t2` 合计样式耗时由 477 ms 降至 **315.7 ms**（−161.3 ms：`style_forced` 326 → 215.2 ms、`style_frame` 150 → 100.5 ms、`offsetParent` 38 → 10.4 ms），笔记打开中位数 1,121 → **1,012 ms**（−109 ms，5 轮 1,056 / 1,000 / 1,015 / 1,012 / 1,011 ms）。
-- 1.01 s 时渲染器的账（计划 cad5281e5，`E:\verve-test\p46\casc1\obsidian-trace\verve-run5.txt` `t2`）：微任务 **248 ms**，顶层脚本 **241 ms**，强制样式 **215 ms**（`client*` 120 ms、`offset*` 64 ms、`scrollWidth`/`scrollHeight` 16 ms、`offsetParent` 10 ms），强制布局 **102 ms**（27 次），编译/反序列化 **101 ms**，帧内样式 **100 ms**，帧内布局 **35 ms**（合计 `layout_full = 34`）。
-- 下一步（跨过 `< 1,000 ms` 终点线）：
-  - 包 6（`electron/p46-layout-lazy`）：`generated_changes` 忽略非生成盒伪元素（修复 `::selection` 退化为 `Step::Full`）+ 强制几何查询延迟构建 `svg::drawings` 与 `DisplayList` + `svg::Cache` 有界保留。
+- 3g 延迟绘制与非生成盒伪元素过滤（`electron/p46-layout-lazy`）：已合并（7f9f1e58d）。`Impact::between` 与 `paints_only` 仅扫描 `Style::plain()`，`generated_changes` 忽略 `::selection` 等非生成盒伪元素；`svg::Cache` 跨短暂隐藏有界保留（上限 1,024）；`LayoutEngine::update_geometry` + `verve_dom::Document::set_svg_provider` 在强制几何读取时延迟 `DisplayList` 与 `svg::drawings` 构建。`t2` 阶段 `layout_forced` 由 101.5 ms 降至 **87.2 ms**（`t1` 由 90.0 ms 降至 65.9–77.2 ms，−14–24 ms）、`layout_frame` 由 35.3 ms 降至 **31.5 ms**（另有 ~8 ms 真帧构建迁至 `turn`），净省约 10 ms；测量期间本机背景波动较大（对照 Electron 同期由 595 ms 升至 625–699 ms），Verve 两轮 5 次实测中位数分别为 1,031 / 1,027 ms（最小 1,005 ms）。
+- 1.0 s 临界点时渲染器的账（计划 7f9f1e58d，`E:\verve-test\p46\lay2\obsidian-trace\verve-run3.txt` `t2`）：
+  - **样式重算合计 309 ms**（`style_forced` 207.6 ms + `style_frame` 101.5 ms，`style_full = 5`，`style_restyled = 4,987` —— 最大剩余单项，主要在 `Matching` 17 ms/全树与 5 次整树重算）；
+  - **JS 顶层脚本 244 ms + 微任务 247 ms = 491 ms**（`app.js` 顶层 149.5 ms、`moment` 46.8 ms、`pixi` 34.4 ms）；
+  - **布局重算合计 119 ms**（`layout_forced` 87.3 ms / 27 次 + `layout_frame` 31.8 ms / 12 次，`layout_full = 33`）；
+  - **代码缓存反序列化 99 ms**（`app.js` 72.8 ms）；
+  - **单轮事件循环 / 出帧 `turn` 46 ms + `frames` 24 ms**。
+- 下一步（稳稳压入 **`< 900–950 ms`**，待调研后确认）：
+  - **方向 A（样式匹配 `Matching` 提速，预计省 60–100 ms）**：当前 `cascade_bench` 中 `Matching` 独占 17.3 / 25.0 ms（69%），313,263 次候选规则检测；通过 `Selector` 规则桶精筛、类/标签快速拒绝与 `any` 桶拆分大幅压缩 309 ms 样式耗时；
+  - **方向 B（`style_full = 5` 归因 + `app.js` 73 ms 代码缓存反序列化优化）**：查清启动期 5 次整树重算起因并优化反序列化热点；
+  - **方向 C（33 次 `layout_full` 归因与 `BoxProps` 复用）**：避免强制布局对未变节点重复解析 CSS 属性。
 
