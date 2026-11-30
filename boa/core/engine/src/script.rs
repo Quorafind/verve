@@ -149,8 +149,10 @@ impl Script {
     /// parse that can be do it, so a whole suite runs code read back from a cache.
     fn through_code_cache(self, context: &mut Context) -> JsResult<Self> {
         // A script that cannot be written down is used as parsed: writing it compiles it, and
-        // every function it declares, here rather than when they are first called.
-        if !self.can_be_written_down() {
+        // every function it declares, here rather than when they are first called. A script that
+        // already pushed global lexical bindings into this realm's scope cannot be read back into
+        // the same scope without colliding with those withdrawn bindings.
+        if !self.can_be_written_down() || !self.inner.global_lexicals.is_empty() {
             return Ok(self);
         }
         // Compiling here, while the script is parsed rather than when it runs, moves what
@@ -166,36 +168,29 @@ impl Script {
         Self::from_code_cache(&bytes, &source, path.as_deref(), Some(realm), context).or(Ok(self))
     }
 
-    /// Whether [`Script::code_cache`] can write this script down: not one that declares
-    /// anything in the global scope, which parsing makes and code read back cannot. Asked of the
-    /// syntax tree, as [`crate::code_cache::write_script`] asks it of the compiled code, so that
-    /// asking costs no compilation.
+    /// Whether [`Script::code_cache`] can write this script down: true for any classic script
+    /// except non-strict scripts with Annex B.3.2.2 block-level function declarations, which
+    /// create global `var` bindings during compilation rather than instantiation.
     #[must_use]
     pub fn can_be_written_down(&self) -> bool {
-        use boa_ast::operations::{lexically_declared_names, var_scoped_declarations};
         let phase = self.inner.phase.borrow();
         let ScriptPhase::Ast(source) = &*phase else {
-            return true;
+            return !self.inner.annex_b_binding.get();
         };
-        if !lexically_declared_names(source).is_empty()
-            || !var_scoped_declarations(source).is_empty()
-        {
-            return false;
-        }
         #[cfg(feature = "annex-b")]
         if !source.strict()
             && !boa_ast::operations::annex_b_function_declarations_names(source).is_empty()
         {
             return false;
         }
+        let _ = source;
         true
     }
 
     /// Compiles this script, with every function it declares, and answers its code written
     /// down, for [`Script::from_code_cache`] to read back in a later run instead of parsing and
-    /// compiling the same source text again. `None` for a script that cannot be written down:
-    /// one that declares anything in the global scope, because parsing a script is what makes
-    /// its global declarations and code read back would have to make them again.
+    /// compiling the same source text again. `None` if the script cannot be written down (for
+    /// example, a non-strict script with Annex B.3.2.2 block-level function declarations).
     ///
     /// The bytes say what the script's code does, so they must be kept where nothing that
     /// should not run code can change them; see [`code_cache`](crate::code_cache).
@@ -206,8 +201,7 @@ impl Script {
     pub fn code_cache(&self, context: &mut Context) -> JsResult<Option<Vec<u8>>> {
         let codeblock = self.codeblock_eager(context)?;
         // A block-level function declaration in a non-strict script makes a global var binding
-        // while the script compiles (Annex B.3.2.2), as its other global declarations are made
-        // while it parses: code read back makes neither.
+        // while the script compiles (Annex B.3.2.2), which code read back would not make.
         if self.inner.annex_b_binding.get() {
             return Ok(None);
         }
@@ -217,6 +211,7 @@ impl Script {
             source.code_points().unwrap_or(&[]),
             &self.inner.realm,
             context.interner(),
+            &self.inner.global_lexicals,
         ))
     }
 
@@ -239,20 +234,21 @@ impl Script {
         let realm = realm.unwrap_or_else(|| context.realm().clone());
         let text = boa_ast::SourceText::from_code_units(source.encode_utf16().collect());
         let source_text = SourceText::new(text);
-        let codeblock = crate::code_cache::read_script(bytes, &source_text, path, &realm).map_err(
-            |reason| {
-                crate::JsNativeError::error().with_message(format!("code cache refused: {reason}"))
-            },
-        )?;
+        let (codeblock, global_lexicals) =
+            crate::code_cache::read_script(bytes, &source_text, path, &realm).map_err(
+                |reason| {
+                    crate::JsNativeError::error()
+                        .with_message(format!("code cache refused: {reason}"))
+                },
+            )?;
+        let declared = global_lexicals.is_empty();
         Ok(Self {
             inner: Gc::new(Inner {
                 global_scope: realm.scope().clone(),
                 realm,
                 phase: GcRefCell::new(ScriptPhase::Codeblock(codeblock)),
-                // A script that declares anything in the global scope is not written down, so
-                // the one read back has nothing to hide and nothing to instantiate.
-                global_lexicals: 0..0,
-                declared: std::cell::Cell::new(true),
+                global_lexicals,
+                declared: std::cell::Cell::new(declared),
                 annex_b_binding: std::cell::Cell::new(false),
                 source_text,
                 loaded_modules: GcRefCell::default(),

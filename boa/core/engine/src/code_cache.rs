@@ -10,8 +10,9 @@
 //! compiled then.
 //!
 //! [`Script::code_cache`](crate::Script::code_cache) and
-//! [`Script::from_code_cache`](crate::Script::from_code_cache) do the same for a script that
-//! declares nothing in the global scope — Node's `CommonJS` wrapper — with nothing to link.
+//! [`Script::from_code_cache`](crate::Script::from_code_cache) do the same for classic scripts,
+//! including scripts with top-level `var`, `function`, and global lexical (`let`/`const`/`class`)
+//! declarations (except non-strict scripts with Annex B.3.2.2 block-level function declarations).
 //!
 //! # What is checked, and what is trusted
 //!
@@ -66,7 +67,7 @@ use crate::{
 
 const MAGIC: [u8; 4] = *b"BOAC";
 /// The layout of what is written down; changed whenever it changes.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 /// More registers than a frame of real code has, so a count beyond it is refused.
 const MAX_REGISTERS: u32 = 1 << 20;
 
@@ -132,19 +133,32 @@ impl Fnv {
 /// there is found by its index, any other on the global object), so it must be read into a
 /// realm whose global scope binds the same names.
 fn global_digest(global: &Scope) -> u64 {
+    global_digest_excluding(global, &(0..0))
+}
+
+/// Like [`global_digest`], ignoring any binding whose position falls in `exclude` (a script's own
+/// global lexical declarations, so writing a cache after evaluation produces the same pre-run
+/// digest as writing before evaluation).
+fn global_digest_excluding(global: &Scope, exclude: &std::ops::Range<u32>) -> u64 {
     let parts = global.parts();
     let mut hash = Fnv::new();
     hash.write(&parts.index.to_le_bytes());
-    // The bindings code can find: not those of a script parsed but not run.
-    let visible = parts.bindings.iter().filter(|binding| {
-        global
-            .get_binding(&binding.name)
-            .is_some_and(|found| found.binding_index() == binding.index)
-    });
+    // The bindings code can find: not those of a script parsed but not run, nor those excluded.
+    let visible = parts
+        .bindings
+        .iter()
+        .enumerate()
+        .filter(|(pos, binding)| {
+            !exclude.contains(&(*pos as u32))
+                && global
+                    .get_binding(&binding.name)
+                    .is_some_and(|found| found.binding_index() == binding.index)
+        })
+        .map(|(_, binding)| binding);
     for binding in visible {
         write_digest_string(&mut hash, &binding.name);
         hash.write(&binding.index.to_le_bytes());
-        hash.write(&[binding.flags]);
+        hash.write(&[binding.semantic_flags()]);
     }
     hash.finish()
 }
@@ -211,7 +225,7 @@ pub(crate) fn write_module(
     realm: &Realm,
     interner: &Interner,
 ) -> Option<Vec<u8>> {
-    let mut writer = Writer::new(realm, interner, source_text, Kind::Module);
+    let mut writer = Writer::new(realm, interner, source_text, Kind::Module, &(0..0));
     writer.collect_code(&compiled.codeblock)?;
     let root = writer.scope_ref(&compiled.scope)?;
     writer.collect_scopes()?;
@@ -223,23 +237,39 @@ pub(crate) fn write_module(
     Some(writer.out)
 }
 
-/// Writes down a compiled script, or answers `None` if something in it cannot be: a function
-/// not compiled yet, a scope outside the realm's, or a declaration in the global scope.
-///
-/// Parsing a script is what makes its global declarations, so code read back in another run
-/// would have to make them again; a script that declares anything is therefore not written
-/// down. Node's `CommonJS` wrapper declares nothing, and is written down.
+/// Writes down a compiled classic script, including its top-level `var`, `function`, and global
+/// lexical (`let`/`const`/`class`) declarations, or answers `None` if something in it cannot be
+/// written down (a function not compiled yet, a scope outside the realm's, or inconsistent global
+/// lexical binding indices).
 pub(crate) fn write_script(
     codeblock: &Gc<CodeBlock>,
     source_text: &[u16],
     realm: &Realm,
     interner: &Interner,
+    global_lexicals: &std::ops::Range<u32>,
 ) -> Option<Vec<u8>> {
-    let code = CodeBlock::read_back(codeblock)?;
-    if !code.global_lexs.is_empty() || !code.global_fns.is_empty() || !code.global_vars.is_empty() {
+    let parts = realm.scope().parts();
+    let start = global_lexicals.start as usize;
+    let end = global_lexicals.end as usize;
+    if start > end || end > parts.bindings.len() {
         return None;
     }
-    let mut writer = Writer::new(realm, interner, source_text, Kind::Script);
+    let lexicals = &parts.bindings[start..end];
+    for (offset, binding) in lexicals.iter().enumerate() {
+        if binding.index != global_lexicals.start + offset as u32 {
+            return None;
+        }
+    }
+    let mut writer = Writer::new(realm, interner, source_text, Kind::Script, global_lexicals);
+    writer.u32(lexicals.len() as u32);
+    if !lexicals.is_empty() {
+        writer.u32(global_lexicals.start);
+        for binding in lexicals {
+            writer.string(&binding.name);
+            writer.u32(binding.index);
+            writer.u8(binding.flags);
+        }
+    }
     writer.collect_code(codeblock)?;
     writer.collect_scopes()?;
     writer.write_scopes()?;
@@ -260,7 +290,13 @@ struct Writer<'a> {
 impl<'a> Writer<'a> {
     /// A writer whose output starts with the header of code compiled from `source_text` against
     /// `realm`'s global scope, of kind `kind`.
-    fn new(realm: &Realm, interner: &'a Interner, source_text: &[u16], kind: Kind) -> Self {
+    fn new(
+        realm: &Realm,
+        interner: &'a Interner,
+        source_text: &[u16],
+        kind: Kind,
+        exclude_global: &std::ops::Range<u32>,
+    ) -> Self {
         let global = realm.scope().clone();
         let mut writer = Self {
             out: Vec::with_capacity(source_text.len() * 2),
@@ -276,7 +312,7 @@ impl<'a> Writer<'a> {
         writer.u64(fingerprint());
         writer.u64(source_text.len() as u64);
         writer.u64(source_digest(source_text));
-        writer.u64(global_digest(&global));
+        writer.u64(global_digest_excluding(&global, exclude_global));
         writer.u8(u8::from(kind == Kind::Script));
         writer
     }
@@ -1041,7 +1077,7 @@ fn read_codes<'b>(
     scopes: usize,
     global: &Scope,
     source_len: usize,
-    declare_nothing: bool,
+    pending_lexicals: &[BindingParts],
 ) -> Read<(Vec<CodeMeta>, &'b [u8])> {
     let count = reader.count(16)?;
     if count == 0 {
@@ -1058,7 +1094,7 @@ fn read_codes<'b>(
             scopes,
             global,
             source_len,
-            declare_nothing && index == 0,
+            pending_lexicals,
         )?;
         // Every code block but the first is nested in exactly one other, which comes before it.
         for function in &functions {
@@ -1119,21 +1155,15 @@ pub(crate) fn read_module(
         0 => return Err("a module scope must be the module's own"),
         n => scopes.get(n - 1).cloned().ok_or("no such scope")?,
     };
-    let (codes, code_bytes) = read_codes(
-        &mut reader,
-        bytes,
-        scopes.len(),
-        &global,
-        units.len(),
-        false,
-    )?;
+    let (codes, code_bytes) =
+        read_codes(&mut reader, bytes, scopes.len(), &global, units.len(), &[])?;
 
     let count_functions = reader.count(4)?;
     let mut functions = Vec::with_capacity(count_functions);
     for _ in 0..count_functions {
         let index = reader.u32()?;
         let locator = reader.locator()?;
-        check_global_binding(&locator, &global)?;
+        check_global_binding(&locator, &global, &[])?;
         functions.push((index, locator));
     }
     if reader.remaining() != 0 {
@@ -1163,26 +1193,66 @@ pub(crate) fn read_module(
 /// Reads back a script [`write_script`] wrote down from `source_text`, into `realm`, as the code
 /// block evaluating the parsed script would run: its own made now, and the code of the
 /// functions it declares made when they are first called.
+///
+/// Any global lexical bindings written with the script are appended to `realm`'s global scope in
+/// the withdrawn state only after every byte of the cache entry has been verified, returning their
+/// range in the global scope.
 pub(crate) fn read_script(
     bytes: &[u8],
     source_text: &SourceText,
     path: Option<&Path>,
     realm: &Realm,
-) -> Read<Gc<CodeBlock>> {
+) -> Read<(Gc<CodeBlock>, std::ops::Range<u32>)> {
     let mut reader = Reader { bytes, pos: 0 };
     let (global, kind) = read_header(&mut reader, source_text, realm)?;
     if kind != Kind::Script {
         return Err("not a script's code");
     }
+    let lex_count = reader.count(4)?;
+    let mut pending_lexicals = Vec::with_capacity(lex_count);
+    if lex_count > 0 {
+        let expected_start = reader.u32()?;
+        if global.num_bindings() != expected_start {
+            return Err("global scope binding count mismatch");
+        }
+        let mut seen = rustc_hash::FxHashSet::default();
+        for offset in 0..lex_count {
+            let name = reader.string()?;
+            let index = reader.u32()?;
+            let flags = reader.u8()?;
+            let expected = expected_start
+                .checked_add(offset as u32)
+                .ok_or("too many global bindings")?;
+            if index != expected {
+                return Err("global lexical binding index mismatch");
+            }
+            if !seen.insert(name.clone()) {
+                return Err("duplicate global lexical binding");
+            }
+            pending_lexicals.push(BindingParts { name, index, flags });
+        }
+    }
     let units = source_text.code_points().unwrap_or(&[]);
     let scopes = read_scopes(&mut reader, &global)?;
-    let (codes, code_bytes) =
-        read_codes(&mut reader, bytes, scopes.len(), &global, units.len(), true)?;
+    let (codes, code_bytes) = read_codes(
+        &mut reader,
+        bytes,
+        scopes.len(),
+        &global,
+        units.len(),
+        &pending_lexicals,
+    )?;
     if reader.remaining() != 0 {
         return Err("bytes after the end");
     }
-    let script = cached(code_bytes, codes, scopes, global, source_text, path);
-    Ok(Gc::new(script.code(0)?))
+    let script = cached(code_bytes, codes, scopes, global.clone(), source_text, path);
+    let codeblock = Gc::new(script.code(0)?);
+    let range = if pending_lexicals.is_empty() {
+        0..0
+    } else {
+        global.append_withdrawn(&pending_lexicals)?
+    };
+    Ok((codeblock, range))
 }
 
 /// A string as written down, not made into a `JsString` unless it is needed.
@@ -1232,7 +1302,7 @@ fn skim_code(
     scopes: usize,
     global: &Scope,
     source_len: usize,
-    declare_nothing: bool,
+    pending_lexicals: &[BindingParts],
 ) -> Read<(CodeMeta, Vec<usize>)> {
     let start = reader.pos;
     let flags = u16::try_from(reader.u32()?).map_err(|_| "unknown code flags")?;
@@ -1304,7 +1374,7 @@ fn skim_code(
         if scope <= 1 {
             let locator =
                 BindingLocator::from_parts(name.to_js_string(), scope, binding_index, unique);
-            check_global_binding(&locator, global)?;
+            check_global_binding(&locator, global, pending_lexicals)?;
         }
     }
     let len = starts.len();
@@ -1367,11 +1437,6 @@ fn skim_code(
         if kind(reader.u32()?) != Some(0) {
             return Err("a global name that is not a string constant");
         }
-    }
-    // A script is only written down when it declares nothing in the global scope: parsing it is
-    // what makes those bindings, and a script read back has nothing to make them again.
-    if declare_nothing && (lexs != 0 || fns != 0 || vars != 0) {
-        return Err("a script that declares in the global scope");
     }
     Ok((
         CodeMeta {
@@ -1644,22 +1709,32 @@ fn read_code(
     })
 }
 
-fn check_global_binding(locator: &BindingLocator, global: &Scope) -> Read<()> {
+fn check_global_binding(
+    locator: &BindingLocator,
+    global: &Scope,
+    pending_lexicals: &[BindingParts],
+) -> Read<()> {
     let (name, scope, index, _) = locator.parts();
     match scope {
-        // On the global object: the global scope must not bind the name, or the code compiled
-        // now would find it there.
-        0 if global.has_binding(&name) => {
+        // On the global object: neither the existing global scope nor the script's own global
+        // lexical declarations may bind the name, or compiled code would find it there.
+        0 if global.has_binding(&name) || pending_lexicals.iter().any(|b| b.name == name) => {
             return Err("a global the global scope now binds");
         }
-        // In the global scope: it must be bound there still, at the same index.
-        1 => match global.get_binding(&name) {
-            Some(binding)
-                if binding.binding_index() == index
-                    && binding.scope()
-                        == boa_ast::scope::BindingLocatorScope::GlobalDeclarative => {}
-            _ => return Err("a global binding that is not where it was"),
-        },
+        // In the global scope: it must be bound there still, at the same index, either in the
+        // realm's existing global scope or in the script's own pending global lexicals.
+        1 => {
+            let existing = global.get_binding(&name).is_some_and(|binding| {
+                binding.binding_index() == index
+                    && binding.scope() == boa_ast::scope::BindingLocatorScope::GlobalDeclarative
+            });
+            let pending = pending_lexicals
+                .iter()
+                .any(|binding| binding.name == name && binding.index == index);
+            if !existing && !pending {
+                return Err("a global binding that is not where it was");
+            }
+        }
         _ => {}
     }
     Ok(())
