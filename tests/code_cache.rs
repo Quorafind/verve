@@ -607,31 +607,46 @@ fn a_damaged_pack_still_runs_commonjs_from_its_source() {
     }
 }
 
-/// A wrapper that declares something in the global scope is not cached: parsing a script is
-/// what makes its global declarations, and code read back in another run would have to make
-/// them again. A `});` in the source closes Node's wrapper early, which puts what follows in
-/// the script's own scope.
+/// A wrapper breakout that declares a top-level `var` is cached and hits on warm runs; a
+/// non-strict Annex B.3.2.2 block-level function declaration is still skipped because compiling it
+/// creates a global var binding outside instantiation.
 #[test]
-fn a_wrapper_that_declares_a_global_is_not_cached() {
-    const LEAK: &str = r#"
+fn a_wrapper_that_declares_a_global_is_cached_except_annex_b() {
+    const LEAK_VAR: &str = r#"
 });
 globalThis.leaked = (globalThis.leaked || 0) + 1;
-globalThis.result = 'ran ' + globalThis.leaked;
-var declared = 1;
+var declared = 41;
+globalThis.result = 'ran ' + globalThis.leaked + ' ' + (declared + 1);
 (function () {
 "#;
-    let fixture = cjs("cjs-global", &[("leak.cjs", LEAK)]);
+    let fixture = cjs("cjs-global", &[("leak.cjs", LEAK_VAR)]);
     let (cold, stats) = cjs_cached(&fixture, "leak.cjs");
-    assert_eq!(cold, "ran 1");
-    assert_eq!((stats.cjs_stored, stats.cjs_skipped), (0, 1), "{stats:?}");
-    // Nothing was kept, so the second run compiles it again rather than reading it back.
+    assert_eq!(cold, "ran 1 42");
+    assert_eq!((stats.cjs_stored, stats.cjs_skipped), (1, 0), "{stats:?}");
     let (warm, stats) = cjs_cached(&fixture, "leak.cjs");
-    assert_eq!(warm, "ran 1");
+    assert_eq!(warm, "ran 1 42");
     assert_eq!(
         (stats.cjs_hits, stats.cjs_stored, stats.cjs_skipped),
-        (0, 0, 1),
+        (1, 0, 0),
         "{stats:?}"
     );
+
+    const LEAK_ANNEX_B: &str = r#"
+});
+if (true) { function hoisted() { return 42; } }
+globalThis.result = 'annex ' + hoisted();
+(function () {
+"#;
+    let annex = cjs("cjs-annex-b", &[("annex.cjs", LEAK_ANNEX_B)]);
+    for run in 0..2 {
+        let (out, stats) = cjs_cached(&annex, "annex.cjs");
+        assert_eq!(out, "annex 42", "run {run}");
+        assert_eq!(
+            (stats.cjs_hits, stats.cjs_stored, stats.cjs_skipped),
+            (0, 0, 1),
+            "run {run}: {stats:?}"
+        );
+    }
 }
 
 /// Reading a CommonJS module back changes nothing about what it exports: a cycle still sees

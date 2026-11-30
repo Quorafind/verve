@@ -169,9 +169,9 @@ fn read_script(
 ///
 /// The entry is found by the source, the address and the digest of the global scope of the realm
 /// the script is compiled in, so a script is only ever read back for the world it was compiled
-/// for, and no other page's entry (another address) is read for it. A script that declares
-/// anything in the global scope cannot be written down, since parsing makes those declarations
-/// (`Script::can_be_written_down`): it is parsed every time, and counted as skipped.
+/// for, and no other page's entry (another address) is read for it. Scripts that Boa cannot write
+/// down (non-strict Annex B.3.2.2 block-level function declarations, [`Script::can_be_written_down`])
+/// are parsed every time and counted as skipped.
 pub fn classic_script(
     source: &str,
     name: &str,
