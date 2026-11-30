@@ -103,6 +103,8 @@ pub struct Computed {
     boxes: Boxes,
     /// What an animation makes of the nodes it drives, over what the cascade made of them.
     overlay: HashMap<NodeId, Arc<Style>>,
+    /// Whether any cascaded `font-size` or CSS math expression resolved against viewport units.
+    uses_viewport: bool,
 }
 
 impl Computed {
@@ -177,6 +179,7 @@ impl Computed {
             &mut HashMap::new(),
         );
         out.boxes.count(dom, &out.styles);
+        out.uses_viewport = pass.walk.used_viewport;
         out
     }
 
@@ -206,6 +209,7 @@ impl Computed {
             self.styles.clear();
             self.pointer.clear();
             self.boxes.clear();
+            self.uses_viewport = false;
             self.key = Some(key);
             let mut pass = Pass::new(dom, styler, self.root_font_size(dom));
             self.subtree(
@@ -217,6 +221,7 @@ impl Computed {
                 false,
                 &mut refreshed.before,
             );
+            self.uses_viewport = pass.walk.used_viewport;
             self.boxes.count(dom, &self.styles);
             refreshed.compared = pass.compared;
             return refreshed;
@@ -242,6 +247,7 @@ impl Computed {
                     &mut refreshed.before,
                 );
             }
+            self.uses_viewport |= pass.walk.used_viewport;
             refreshed.compared = pass.compared;
         }
         self.boxes.count(dom, &self.styles);
@@ -285,6 +291,11 @@ impl Computed {
     /// Whether these styles were worked out from the sheets `key` stands for.
     pub fn is_fresh(&self, key: u64) -> bool {
         self.key == Some(key)
+    }
+
+    /// Whether any cascaded `font-size` or math function depended on viewport units.
+    pub(crate) fn uses_viewport(&self) -> bool {
+        self.uses_viewport
     }
 
     /// Forgets the styles of nodes that are gone.
@@ -612,6 +623,8 @@ struct Walk<'a> {
     /// What pseudo-element parts with the same host element style and declarations came to
     /// (for instance a universal `::selection` rule matched on every element).
     part_shared: HashMap<PartShared, (Arc<Style>, Arc<Style>)>,
+    /// Whether any `font-size` or math function in this pass read viewport units.
+    used_viewport: bool,
 }
 
 /// What a style made by [`Walk::compute`] depends on, for elements with no inline style.
@@ -686,6 +699,7 @@ impl<'a> Walk<'a> {
             pool: HashMap::new(),
             shared: HashMap::new(),
             part_shared: HashMap::new(),
+            used_viewport: false,
         }
     }
 
@@ -701,9 +715,10 @@ impl<'a> Walk<'a> {
         let inline = inline_declarations(node);
         let styler = self.styler;
         profile::element();
+        let want_parts = !matches!(wanted, Parts::No);
         let mut matched = {
             let _time = profile::time(Phase::Matching);
-            matched_rules(self.dom, styler, id, &mut self.cache)
+            matched_rules(self.dom, styler, id, want_parts, &mut self.cache)
         };
         matched.element.extend(
             inline
@@ -873,8 +888,15 @@ impl<'a> Walk<'a> {
         let env = self.styler.environment();
         let font_size = {
             let _time = profile::time(Phase::FontAndMath);
-            let font_size = compute_font_size(&mut style, inherited, root, env);
-            compute_math(&mut style, (font_size, root), env, &mut self.memo.math);
+            let font_size =
+                compute_font_size(&mut style, inherited, root, env, &mut self.used_viewport);
+            compute_math(
+                &mut style,
+                (font_size, root),
+                env,
+                &mut self.memo.math,
+                &mut self.used_viewport,
+            );
             font_size
         };
         {
@@ -1268,11 +1290,41 @@ fn normalize_colors(style: &mut Style, memo: &mut HashMap<String, Option<String>
     }
 }
 
+/// Whether `text` mentions a viewport-relative length unit (`vw`, `vh`, `vmin`, `vmax`).
+fn has_viewport_unit(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if !b.eq_ignore_ascii_case(&b'v') {
+            continue;
+        }
+        let next = bytes.get(i + 1).map(u8::to_ascii_lowercase);
+        if matches!(next, Some(b'w' | b'h')) {
+            return true;
+        }
+        if next == Some(b'm')
+            && let Some(tail) = bytes.get(i + 2..i + 4)
+            && (tail.eq_ignore_ascii_case(b"in") || tail.eq_ignore_ascii_case(b"ax"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// [`font_size_px`], with what `rem` and the viewport units are measured against, and
 /// `calc()` too.
-fn computed_font_size(value: &str, parent: f32, root: f32, env: &Environment) -> Option<f32> {
+fn computed_font_size(
+    value: &str,
+    parent: f32,
+    root: f32,
+    env: &Environment,
+    used_viewport: &mut bool,
+) -> Option<f32> {
     let value = value.trim();
     if value.contains('(') || value.ends_with("rem") {
+        if has_viewport_unit(value) {
+            *used_viewport = true;
+        }
         let amount = length_calc(value, parent, root, env)?;
         return Some(amount.px + amount.percent / 100. * parent);
     }
@@ -1281,14 +1333,20 @@ fn computed_font_size(value: &str, parent: f32, root: f32, env: &Environment) ->
 
 /// A font size is computed to pixels, so what inherits it inherits the size and not `1.5em`
 /// to apply again. Answers the size in pixels, the node's own or its parent's.
-fn compute_font_size(style: &mut Style, inherited: &Style, root: f32, env: &Environment) -> f32 {
+fn compute_font_size(
+    style: &mut Style,
+    inherited: &Style,
+    root: f32,
+    env: &Environment,
+    used_viewport: &mut bool,
+) -> f32 {
     let parent_size = inherited
         .get("font-size")
         .and_then(|v| length(v, ROOT_FONT_SIZE))
         .unwrap_or(ROOT_FONT_SIZE);
     let own = style
         .get("font-size")
-        .and_then(|size| computed_font_size(size, parent_size, root, env));
+        .and_then(|size| computed_font_size(size, parent_size, root, env, used_viewport));
     if let Some(px) = own {
         style.insert("font-size".into(), format_px(px));
         return px;
@@ -1308,10 +1366,14 @@ fn compute_math(
     (font_size, root): (f32, f32),
     env: &Environment,
     memo: &mut HashMap<(String, u32, u32), Option<String>>,
+    used_viewport: &mut bool,
 ) {
     for (property, value) in style.plain_iter_mut() {
         if property.starts_with("--") || !value.contains('(') {
             continue;
+        }
+        if has_viewport_unit(value) {
+            *used_viewport = true;
         }
         let key = (value.clone(), font_size.to_bits(), root.to_bits());
         if let Some(text) = memo

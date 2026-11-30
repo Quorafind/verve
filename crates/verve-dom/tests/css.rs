@@ -485,3 +485,130 @@ fn the_webkit_mask_names_are_the_standard_ones_and_mask_opens_into_longhands() {
         );
     });
 }
+
+#[test]
+fn empty_style_elements_do_not_force_full_restyle_and_later_rules_apply() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            "document.head.innerHTML = '<style>.box { color: rgb(1, 2, 3); }</style>';\
+             document.body.innerHTML = '<div id=\"b\" class=\"box\"></div>';",
+        );
+        assert!(page.document.update().changes.restyled_all);
+
+        // Inserting an empty or comment-only `<style>` must not force a full restyle.
+        page.eval(
+            "const s = document.createElement('style'); s.id = 'dyn'; document.head.appendChild(s);\
+             const c = document.createElement('style'); c.textContent = '/* only comment */'; document.head.appendChild(c);",
+        );
+        assert!(!page.document.update().changes.restyled_all);
+        assert!(page.document.restyle_disagreements().is_empty());
+
+        // Populating the previously empty `<style>` must apply its rules, and clearing restores them.
+        page.eval("document.getElementById('dyn').textContent = '.box { color: rgb(9, 8, 7); }';");
+        assert!(page.document.update().changes.restyled_all);
+        assert_eq!(
+            page.eval("getComputedStyle(document.getElementById('b')).color"),
+            "rgb(9, 8, 7)"
+        );
+        page.eval("document.getElementById('dyn').textContent = '';");
+        assert!(page.document.update().changes.restyled_all);
+        assert_eq!(
+            page.eval("getComputedStyle(document.getElementById('b')).color"),
+            "rgb(1, 2, 3)"
+        );
+        assert!(page.document.restyle_disagreements().is_empty());
+    });
+}
+
+#[test]
+fn viewport_and_color_scheme_skip_full_restyle_when_unused_and_recompute_when_used() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            "document.head.innerHTML = '<style>\
+               .box { width: 100px; color: rgb(1, 2, 3); }\
+               @media (max-width: 400px) { .box { color: rgb(4, 5, 6); } }\
+             </style>';\
+             document.body.innerHTML = '<div id=\"b\" class=\"box\"></div>';",
+        );
+        page.document.update();
+
+        // Resizing without crossing the 400px `@media` threshold or resolving viewport units
+        // must not force a full restyle.
+        page.document.set_viewport(&mut page.runtime, 1000., 700.);
+        assert!(!page.document.update().changes.restyled_all);
+
+        // Switching color scheme when no `prefers-color-scheme` rule flips must skip full restyle.
+        page.document.set_color_scheme(&mut page.runtime, true);
+        assert!(!page.document.update().changes.restyled_all);
+
+        // Crossing the `@media (max-width: 400px)` threshold must trigger recomputation.
+        page.document.set_viewport(&mut page.runtime, 350., 700.);
+        assert!(page.document.update().changes.restyled_all);
+        assert_eq!(
+            page.eval("getComputedStyle(document.getElementById('b')).color"),
+            "rgb(4, 5, 6)"
+        );
+
+        // A `calc()` using viewport units must trigger recomputation on subsequent viewport changes.
+        page.eval("document.getElementById('b').style.width = 'calc(50vw + 10px)';");
+        page.document.update();
+        assert_eq!(
+            page.eval("getComputedStyle(document.getElementById('b')).width"),
+            "185px"
+        );
+        page.document.set_viewport(&mut page.runtime, 600., 700.);
+        assert!(page.document.update().changes.restyled_all);
+        assert_eq!(
+            page.eval("getComputedStyle(document.getElementById('b')).width"),
+            "310px"
+        );
+        assert!(page.document.restyle_disagreements().is_empty());
+    });
+}
+
+#[test]
+fn bucket_keys_hover_granularity_and_chains_match_oracle() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            "document.head.innerHTML = '<style>\
+               :root { --accent: rgb(10, 20, 30); }\
+               [data-flag] { padding-left: 4px; }\
+               [lang|=\"en\"] { padding-right: 6px; }\
+               [data-mode=\"Dark\" i] { margin-top: 8px; }\
+               .common { color: rgb(1, 1, 1); }\
+               .common.rare { color: var(--accent); }\
+               .plain, .btn:hover { background-color: rgb(2, 3, 4); }\
+               .a .b .c > .d { margin-bottom: 12px; }\
+               .lead + .mid ~ .tail { margin-left: 14px; }\
+             </style>';\
+             document.body.innerHTML = '<div id=\"p\" class=\"plain\"></div>\
+               <button id=\"btn\" class=\"btn\"></button>\
+               <div id=\"m\" class=\"common common rare\" data-flag lang=\"en-US\" data-mode=\"dark\"></div>\
+               <div class=\"a\"><section><div class=\"b\"><article><div class=\"c\"><span id=\"d\" class=\"d\"></span></div></article></div></section></div>\
+               <div class=\"lead\"></div><div class=\"mid\"></div><div id=\"t\" class=\"tail\"></div>';",
+        );
+        page.document.update();
+        assert_eq!(
+            page.eval(
+                "(() => {\
+                   const m = getComputedStyle(document.getElementById('m'));\
+                   const d = getComputedStyle(document.getElementById('d'));\
+                   const t = getComputedStyle(document.getElementById('t'));\
+                   return [m.color, m.paddingLeft, m.paddingRight, m.marginTop, d.marginBottom, t.marginLeft].join('|');\
+                 })()"
+            ),
+            "rgb(10, 20, 30)|4px|6px|8px|12px|14px"
+        );
+        // Selector-level pointer tracking: `.plain` in `.plain, .btn:hover` is not hover-sensitive.
+        let dom = page.document.dom();
+        let plain = dom.query(dom.body, "#p").expect("#p");
+        let btn = dom.query(dom.body, "#btn").expect("#btn");
+        drop(dom);
+        assert!(!page.document.hover_sensitive(plain));
+        assert!(page.document.hover_sensitive(btn));
+        assert!(page.document.restyle_disagreements().is_empty());
+    });
+}
