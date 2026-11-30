@@ -431,9 +431,9 @@ impl State {
     }
 
     /// Reads the `<style>` elements and the adopted sheets again, when what they hold changed:
-    /// answers whether the cascade's sheets changed.
+    /// answers whether the cascade's effective sheets changed.
     pub fn read_style_elements(&mut self) -> bool {
-        let pruned = self.prune_links();
+        let pruned_effective = self.prune_links();
         let revision = self.dom.styles_revision();
         let found = if self.style_revision == Some(revision) {
             None
@@ -442,66 +442,137 @@ impl State {
         };
         self.style_revision = Some(revision);
         // A `<style>` in a document a script made (`DOMParser`) is no sheet of the window's.
-        let adopted: Vec<(u32, String, NodeId)> = self
-            .adopted
+        let adopted = self.adopted_texts();
+        let adopted_same = self.adopted_matches(&adopted);
+        if found
+            .as_ref()
+            .is_none_or(|found| *found == self.style_texts)
+            && adopted_same
+        {
+            if pruned_effective {
+                self.sheets_changed();
+            }
+            return pruned_effective;
+        }
+        let effective_before = self.effective_sheets();
+        let found = found.unwrap_or_else(|| self.style_texts.clone());
+        self.replace_dynamic_sheets(&found, adopted);
+        self.style_texts = found;
+        self.order_sheets();
+        let effective_changed = pruned_effective || effective_before != self.effective_sheets();
+        if effective_changed {
+            self.sheets_changed();
+        }
+        effective_changed
+    }
+
+    fn adopted_texts(&self) -> Vec<(u32, String, NodeId)> {
+        if self.adopted.is_empty() {
+            return Vec::new();
+        }
+        self.adopted
             .iter()
             .flat_map(|(tree, sheets)| sheets.iter().map(move |(id, _)| (*id, *tree)))
             .filter_map(|(id, tree)| {
                 let rules = self.constructed_sheets.get(&id)?;
                 Some((id, rules.join("\n"), tree))
             })
-            .collect();
-        let known_adopted: Vec<(u32, String, NodeId)> = self
+            .collect()
+    }
+
+    fn adopted_matches(&self, adopted: &[(u32, String, NodeId)]) -> bool {
+        if adopted.is_empty() {
+            return !self
+                .sheets
+                .iter()
+                .any(|r| matches!(r.owner, SheetOwner::Adopted(_)));
+        }
+        let known: Vec<(u32, &str, NodeId)> = self
             .sheets
             .iter()
             .filter_map(|r| match r.owner {
-                SheetOwner::Adopted(id) => Some((id, r.sheet.source().to_owned(), r.tree)),
+                SheetOwner::Adopted(id) => Some((id, r.sheet.source(), r.tree)),
                 _ => None,
             })
             .collect();
-        if found
-            .as_ref()
-            .is_none_or(|found| *found == self.style_texts)
-            && adopted == known_adopted
-        {
-            if pruned {
-                self.sheets_changed();
+        known.len() == adopted.len()
+            && known
+                .iter()
+                .zip(adopted)
+                .all(|((ka, ks, kt), (a, s, t))| ka == a && *ks == s.as_str() && kt == t)
+    }
+
+    fn replace_dynamic_sheets(
+        &mut self,
+        found: &[(NodeId, String)],
+        adopted: Vec<(u32, String, NodeId)>,
+    ) {
+        let mut old_elements: HashMap<NodeId, SheetRecord> = HashMap::new();
+        let mut old_adopted: HashMap<(u32, NodeId), SheetRecord> = HashMap::new();
+        let mut kept = Vec::with_capacity(self.sheets.len());
+        for record in self.sheets.drain(..) {
+            match record.owner {
+                SheetOwner::Element(id) => {
+                    old_elements.insert(id, record);
+                }
+                SheetOwner::Adopted(id) => {
+                    old_adopted.insert((id, record.tree), record);
+                }
+                _ => kept.push(record),
             }
-            return pruned;
         }
-        let found = found.unwrap_or_else(|| self.style_texts.clone());
-        self.sheets
-            .retain(|r| !matches!(r.owner, SheetOwner::Element(_) | SheetOwner::Adopted(_)));
-        for (id, text) in &found {
+        self.sheets = kept;
+        for (id, text) in found {
+            let tree = self.dom.root_of(*id);
+            let sheet = match old_elements.remove(id) {
+                Some(prev) if prev.sheet.source() == text.as_str() => prev.sheet,
+                _ => Sheet::parse(text),
+            };
             self.sheets.push(SheetRecord {
                 owner: SheetOwner::Element(*id),
-                sheet: Sheet::parse(text),
+                sheet,
                 // A `<style>` counts in the tree it is in, a shadow tree's among its own.
-                tree: self.dom.root_of(*id),
-            });
-        }
-        for (id, text, tree) in adopted {
-            self.sheets.push(SheetRecord {
-                owner: SheetOwner::Adopted(id),
-                sheet: Sheet::parse(&text),
                 tree,
             });
         }
-        self.style_texts = found;
-        self.order_sheets();
-        self.sheets_changed();
-        true
+        for (id, text, tree) in adopted {
+            let sheet = match old_adopted.remove(&(id, tree)) {
+                Some(prev) if prev.sheet.source() == text.as_str() => prev.sheet,
+                _ => Sheet::parse(&text),
+            };
+            self.sheets.push(SheetRecord {
+                owner: SheetOwner::Adopted(id),
+                sheet,
+                tree,
+            });
+        }
     }
 
-    /// Forgets the sheets of `<link>`s that left the document.
+    /// Ordered identity of every sheet that contributes rules, layers or keyframes.
+    fn effective_sheets(&self) -> Vec<(u64, NodeId)> {
+        self.sheets
+            .iter()
+            .filter(|r| r.sheet.has_effect())
+            .map(|r| (r.sheet.id(), r.tree))
+            .collect()
+    }
+
+    /// Forgets the sheets of `<link>`s that left the document. Answers whether any removed sheet
+    /// had an effect on the cascade.
     fn prune_links(&mut self) -> bool {
-        let before = self.sheets.len();
+        let mut removed_effective = false;
         let dom = &self.dom;
-        self.sheets.retain(|r| match r.owner {
-            SheetOwner::Link(node) | SheetOwner::Import(node, _) => dom.is_connected(node),
-            _ => true,
+        self.sheets.retain(|r| {
+            let keep = match r.owner {
+                SheetOwner::Link(node) | SheetOwner::Import(node, _) => dom.is_connected(node),
+                _ => true,
+            };
+            if !keep && r.sheet.has_effect() {
+                removed_effective = true;
+            }
+            keep
         });
-        self.sheets.len() != before
+        removed_effective
     }
 
     /// The page's sheets in the order of their elements, those it adopted last.
@@ -564,6 +635,29 @@ impl State {
     pub fn sheets_changed(&mut self) {
         self.sheets_key = self.sheets_key.wrapping_add(1);
         self.touch();
+    }
+
+    /// Updates `self.env` to `env`. Triggers a full restyle only when an `@media` query flipped
+    /// or `recompute_styles` is true (for example, viewport units were resolved in the cascade).
+    pub(crate) fn sync_environment(&mut self, env: Environment, recompute_styles: bool) {
+        self.read_style_elements();
+        let old = std::mem::replace(&mut self.env, env);
+        let media_flipped = self
+            .sheets
+            .iter()
+            .any(|r| r.sheet.media_changed(&old, &self.env));
+        if media_flipped || recompute_styles {
+            self.sheets_changed();
+        } else {
+            if let Some((_, styler)) = &mut self.styler {
+                if let Some(unique) = Rc::get_mut(styler) {
+                    unique.set_environment(self.env.clone());
+                } else {
+                    self.styler = None;
+                }
+            }
+            self.touch();
+        }
     }
 
     /// The button is held down on `now` (or let go, `None`): `:active` follows. The elements it

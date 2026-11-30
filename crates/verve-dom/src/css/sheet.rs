@@ -2,9 +2,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
 
 use super::animate::Keyframes;
-use super::media::MediaQuery;
+use super::media::{Environment, MediaQuery};
 use super::selector::{Pseudo, SelectorList};
 use super::syntax::{matching_brace, split_outside, strip_comments};
 
@@ -60,15 +63,17 @@ pub(super) struct Rule {
     /// The `@layer` it is in, as a place in its sheet's [`Sheet::layers`]; [`LAYERLESS`] when it
     /// is in none.
     pub(super) layer: u32,
-    /// Whether a selector of it says `:hover` (or `:active`): the nodes it would change are
-    /// the ones a drawer follows the pointer on.
-    pub(super) pointer: bool,
+    /// For each selector of the rule, whether that selector says `:hover` or `:active`.
+    pub(super) selector_pointer: Vec<bool>,
+    /// For each selector of the rule, what the elements above its subject must have.
+    pub(super) required: Vec<Vec<u64>>,
 }
 
 /// One stylesheet: a `<style>`'s text, an adopted sheet, the embedder's own.
 #[derive(Clone, Debug, Default)]
 pub struct Sheet {
-    pub(super) rules: Vec<Rule>,
+    id: u64,
+    pub(super) rules: Vec<Arc<Rule>>,
     /// Every layer it declares, by its full name (`a`, then `a.b`), in the order it declares
     /// them. A layer written without a name is `<n>`, `n` being its number in the sheet.
     pub(super) layers: Vec<String>,
@@ -84,11 +89,16 @@ impl Sheet {
         let mut parser = SheetParser::default();
         parser.block(&strip_comments(text), &[], "");
         Self {
+            id: NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed),
             rules: parser.rules,
             layers: parser.layers,
             keyframes: parser.keyframes,
             source,
         }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn source(&self) -> &str {
@@ -101,6 +111,20 @@ impl Sheet {
 
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    /// Whether this sheet contributes any rules, layers or `@keyframes` to the cascade.
+    pub(crate) fn has_effect(&self) -> bool {
+        !self.rules.is_empty() || !self.keyframes.is_empty() || !self.layers.is_empty()
+    }
+
+    /// Whether any rule's `@media` applicability flips between `before` and `after`.
+    pub(crate) fn media_changed(&self, before: &Environment, after: &Environment) -> bool {
+        self.rules.iter().any(|rule| {
+            !rule.media.is_empty()
+                && rule.media.iter().all(|m| m.matches(before))
+                    != rule.media.iter().all(|m| m.matches(after))
+        })
     }
 }
 
@@ -137,7 +161,7 @@ pub fn split_rules(css: &str) -> Vec<String> {
 /// A sheet read rule by rule, keeping the layers it declares in the order it meets them.
 #[derive(Default)]
 struct SheetParser {
-    rules: Vec<Rule>,
+    rules: Vec<Arc<Rule>>,
     layers: Vec<String>,
     keyframes: HashMap<String, Arc<Keyframes>>,
     anonymous: usize,
@@ -231,18 +255,28 @@ impl SheetParser {
         let Ok(selectors) = SelectorList::parse(prelude) else {
             return;
         };
-        let pointer = selectors.says(&|p| matches!(p, Pseudo::Hover | Pseudo::Active));
+        let selector_pointer = selectors
+            .0
+            .iter()
+            .map(|selector| selector.says(&|p| matches!(p, Pseudo::Hover | Pseudo::Active)))
+            .collect();
+        let required = selectors
+            .0
+            .iter()
+            .map(super::selector::Selector::ancestor_tokens)
+            .collect();
         let layer = match path.strip_suffix('.') {
             Some(name) => self.declare(name),
             None => LAYERLESS,
         };
-        self.rules.push(Rule {
-            pointer,
+        self.rules.push(Arc::new(Rule {
             selectors,
             declarations: declarations(body),
             media: media.to_vec(),
             layer,
-        });
+            selector_pointer,
+            required,
+        }));
     }
 
     /// The place of the layer `name` (`"a.b"`) among the sheet's, declared now when nothing
