@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::animate::Keyframes;
+use super::bloom::bit_positions;
 use super::cascade::{Origin, says_revert_layer};
 use super::layer::LayerOrder;
 use super::media::Environment;
@@ -13,24 +14,113 @@ use super::pseudo::PseudoElement;
 use super::scope::{Reach, ScopeIndex};
 use super::selector::{Combinator, Compound, Pseudo, Visit};
 use super::sheet::{Rule, Sheet};
-use crate::dom::{Dom, NodeId};
+use crate::dom::{Dom, Node, NodeId, NodeKind};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum RuleKey {
     Id(String),
+    Root,
     Class(String),
     Tag(String),
+    Attr(String),
     Any,
+}
+
+const META_HAS_REQ: u32 = 1 << 20;
+const META_MULTI_REQ: u32 = 1 << 21;
+const META_PSEUDO: u32 = 1 << 22;
+const META_POINTER: u32 = 1 << 23;
+const META_AUTHOR: u32 = 1 << 24;
+
+/// A compact inline bucket entry (12 bytes): rule and selector indices plus the first required
+/// ancestor Bloom bit positions and flags, so unmatched candidates can be rejected in L1 cache
+/// without chasing into `Styler::rules`.
+#[derive(Clone, Copy)]
+pub(super) struct BucketEntry {
+    pub(super) rule: u32,
+    pub(super) selector: u32,
+    meta: u32,
+}
+
+impl BucketEntry {
+    fn new(
+        rule: usize,
+        selector: usize,
+        required: &[u64],
+        pseudo: bool,
+        pointer: bool,
+        author: bool,
+    ) -> Self {
+        let mut meta = 0u32;
+        if let Some(&first) = required.first() {
+            let [b0, b1] = bit_positions(first);
+            meta |= u32::from(b0) | (u32::from(b1) << 10) | META_HAS_REQ;
+            if required.len() > 1 {
+                meta |= META_MULTI_REQ;
+            }
+        }
+        if pseudo {
+            meta |= META_PSEUDO;
+        }
+        if pointer {
+            meta |= META_POINTER;
+        }
+        if author {
+            meta |= META_AUTHOR;
+        }
+        Self {
+            rule: rule as u32,
+            selector: selector as u32,
+            meta,
+        }
+    }
+
+    #[inline]
+    pub(super) fn bit0(self) -> u16 {
+        (self.meta & 0x3ff) as u16
+    }
+
+    #[inline]
+    pub(super) fn bit1(self) -> u16 {
+        ((self.meta >> 10) & 0x3ff) as u16
+    }
+
+    #[inline]
+    pub(super) fn has_req(self) -> bool {
+        self.meta & META_HAS_REQ != 0
+    }
+
+    #[inline]
+    pub(super) fn has_multi_req(self) -> bool {
+        self.meta & META_MULTI_REQ != 0
+    }
+
+    #[inline]
+    pub(super) fn is_pseudo(self) -> bool {
+        self.meta & META_PSEUDO != 0
+    }
+
+    #[inline]
+    pub(super) fn is_pointer(self) -> bool {
+        self.meta & META_POINTER != 0
+    }
+
+    #[inline]
+    pub(super) fn is_author(self) -> bool {
+        self.meta & META_AUTHOR != 0
+    }
 }
 
 /// The rules by what their subject must be, each list in the order the rules came; found by a
 /// borrowed name, so that asking for an element's candidates allocates nothing.
 #[derive(Clone, Default)]
 struct Buckets {
-    any: Vec<(usize, usize)>,
-    ids: HashMap<String, Vec<(usize, usize)>>,
-    classes: HashMap<String, Vec<(usize, usize)>>,
-    tags: HashMap<String, Vec<(usize, usize)>>,
+    any: Vec<BucketEntry>,
+    root: Vec<BucketEntry>,
+    ids: HashMap<String, Vec<BucketEntry>>,
+    classes: HashMap<String, Vec<BucketEntry>>,
+    tags: HashMap<String, Vec<BucketEntry>>,
+    attrs: HashMap<String, Vec<BucketEntry>>,
 }
 
 /// A rule of a sheet: where it comes from, its place in the order of all rules, and the tree
@@ -43,11 +133,7 @@ pub(super) struct RuleEntry {
     /// The place of the `@layer` the rule is in among those of all sheets; `LAYERLESS` when it
     /// is in none.
     pub(super) layer: u32,
-    /// Whether a selector of the rule picks the node itself: only those are candidates by tree.
-    own: bool,
-    pub(super) rule: Rule,
-    /// For each selector of the rule, what the elements above its subject must have.
-    pub(super) required: Vec<Vec<u64>>,
+    pub(super) rule: Arc<Rule>,
 }
 
 /// The rules of every sheet, filed by what their subjects must be, so a node is matched only
@@ -59,6 +145,11 @@ pub struct Styler {
     buckets: Buckets,
     scope: ScopeIndex,
     env: Environment,
+    /// If every author rule belongs to a single tree, that tree's root: allows skipping per-rule
+    /// tree checks in the common non-shadow-DOM case.
+    single_tree: Option<NodeId>,
+    /// Whether any rule has required ancestor Bloom tokens.
+    uses_ancestors: bool,
     /// How many layers the sheets declare: the order between two layers is their numbering.
     pub(super) layers: u32,
     /// Whether any declaration says `revert-layer`: the history it needs is kept only then.
@@ -178,12 +269,33 @@ impl Styler {
             out.keyframes
                 .extend(sheet.keyframes.iter().map(|(n, k)| (n.clone(), k.clone())));
         }
+        let mut class_freq: HashMap<&str, usize> = HashMap::new();
+        for (_, sheet, _) in sheets {
+            for rule in &sheet.rules {
+                if !rule.media.iter().all(|m| m.matches(env)) {
+                    continue;
+                }
+                for selector in &rule.selectors.0 {
+                    for class in selector.subject().classes() {
+                        *class_freq.entry(class.as_str()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let mut author_tree: Option<Option<NodeId>> = None;
         for (ordinal, (origin, sheet, tree)) in sheets.iter().enumerate() {
             for rule in sheet
                 .rules
                 .iter()
                 .filter(|r| r.media.iter().all(|m| m.matches(env)))
             {
+                if *origin == Origin::Author {
+                    author_tree = Some(match author_tree {
+                        None => Some(*tree),
+                        Some(Some(prev)) if prev == *tree => Some(prev),
+                        _ => None,
+                    });
+                }
                 out.revert_layer |= rule.declarations.iter().any(says_revert_layer);
                 out.focus_within |= rule.selectors.says(&|p| matches!(p, Pseudo::FocusWithin));
                 for selector in &rule.selectors.0 {
@@ -191,23 +303,34 @@ impl Styler {
                         out.features.note(visit, in_has);
                     });
                 }
-                out.add_rule(*origin, *tree, rule, order.place(ordinal, rule.layer));
+                out.add_rule(
+                    *origin,
+                    *tree,
+                    rule,
+                    order.place(ordinal, rule.layer),
+                    &class_freq,
+                );
             }
         }
+        out.single_tree = author_tree.flatten();
         out
     }
 
-    fn add_rule(&mut self, origin: Origin, tree: NodeId, rule: &Rule, layer: u32) {
+    fn add_rule(
+        &mut self,
+        origin: Origin,
+        tree: NodeId,
+        rule: &Arc<Rule>,
+        layer: u32,
+        class_freq: &HashMap<&str, usize>,
+    ) {
         let index = self.rules.len();
-        let mut own = false;
+        let author = origin == Origin::Author;
         for (k, selector) in rule.selectors.0.iter().enumerate() {
-            let list = match selector.key() {
-                RuleKey::Any => &mut self.buckets.any,
-                RuleKey::Id(name) => self.buckets.ids.entry(name).or_default(),
-                RuleKey::Class(name) => self.buckets.classes.entry(name).or_default(),
-                RuleKey::Tag(name) => self.buckets.tags.entry(name).or_default(),
-            };
-            list.push((index, k));
+            let required = &rule.required[k];
+            if !required.is_empty() {
+                self.uses_ancestors = true;
+            }
             if let Some(part) = selector.pseudo_element()
                 && !self.parts.contains(&part)
             {
@@ -220,9 +343,32 @@ impl Styler {
                     self.features.sibling_back.push(shape);
                 }
             }
-            let reach = selector.subject().reach;
-            own |= reach == Reach::Own;
-            self.scope.add(tree, (index, k), reach);
+            let subject = selector.subject();
+            let reach = subject.reach;
+            let entry = BucketEntry::new(
+                index,
+                k,
+                required,
+                selector.pseudo_element().is_some(),
+                rule.selector_pointer[k],
+                author,
+            );
+            if reach == Reach::Own {
+                if subject.foreign {
+                    continue;
+                }
+                let list = match selector.key_with(class_freq) {
+                    RuleKey::Any => &mut self.buckets.any,
+                    RuleKey::Root => &mut self.buckets.root,
+                    RuleKey::Id(name) => self.buckets.ids.entry(name).or_default(),
+                    RuleKey::Class(name) => self.buckets.classes.entry(name).or_default(),
+                    RuleKey::Tag(name) => self.buckets.tags.entry(name).or_default(),
+                    RuleKey::Attr(name) => self.buckets.attrs.entry(name).or_default(),
+                };
+                list.push(entry);
+            } else {
+                self.scope.add(tree, entry, reach);
+            }
         }
         let order = index + 1;
         self.rules.push(RuleEntry {
@@ -230,39 +376,27 @@ impl Styler {
             order,
             tree,
             layer,
-            own,
-            rule: rule.clone(),
-            required: rule
-                .selectors
-                .0
-                .iter()
-                .map(|selector| selector.ancestor_tokens())
-                .collect(),
+            rule: Arc::clone(rule),
         });
     }
 
     /// How the rules are filed and what they read, as lines of text: for the benchmark.
     #[doc(hidden)]
     pub fn report(&self) -> String {
-        let count = |lists: &HashMap<String, Vec<(usize, usize)>>| {
-            lists.values().map(Vec::len).sum::<usize>()
-        };
+        let count =
+            |lists: &HashMap<String, Vec<BucketEntry>>| lists.values().map(Vec::len).sum::<usize>();
         let any = &self.buckets.any;
-        let selector = |(index, k): &(usize, usize)| &self.rules[*index].rule.selectors.0[*k];
-        let with_ancestors = any
-            .iter()
-            .filter(|at| !self.rules[at.0].required[at.1].is_empty())
-            .count();
-        let parts = any
-            .iter()
-            .filter(|at| selector(at).pseudo_element().is_some())
-            .count();
+        let selector = |entry: &BucketEntry| {
+            &self.rules[entry.rule as usize].rule.selectors.0[entry.selector as usize]
+        };
+        let with_ancestors = any.iter().filter(|at| at.has_req()).count();
+        let parts = any.iter().filter(|at| at.is_pseudo()).count();
         let single = any
             .iter()
             .filter(|at| selector(at).part_count() == 1)
             .count();
         format!(
-            "rules {}; buckets: any {} ({} need an ancestor, {} about a pseudo-element, {} one compound), id {}, class {}, tag {}
+            "rules {}; buckets: any {} ({} need an ancestor, {} about a pseudo-element, {} one compound), root {}, id {}, class {}, tag {}, attr {}
   after-readers: count {:?}
   edge {:?}",
             self.rules.len(),
@@ -270,9 +404,11 @@ impl Styler {
             with_ancestors,
             parts,
             single,
+            self.buckets.root.len(),
             count(&self.buckets.ids),
             count(&self.buckets.classes),
             count(&self.buckets.tags),
+            count(&self.buckets.attrs),
             self.features.sibling_back,
             self.features.sibling_edge,
         )
@@ -297,44 +433,77 @@ impl Styler {
         &self.env
     }
 
-    /// The rules that could apply to `id` from the tree it is in, each with the selector of it
-    /// to try.
-    pub(super) fn candidates(&self, dom: &Dom, id: NodeId, tree: NodeId) -> Vec<(usize, usize)> {
-        let Some(node) = dom.get(id) else {
-            return Vec::new();
-        };
-        let mut out: Vec<(usize, usize)> = Vec::new();
-        let mut add = |list: &Vec<(usize, usize)>| {
-            out.extend(
-                list.iter()
-                    .copied()
-                    .filter(|(index, _)| self.applies(*index, tree)),
-            );
-        };
-        add(&self.buckets.any);
-        if let Some(list) = node.tag().and_then(|tag| self.buckets.tags.get(tag)) {
-            add(list);
-        }
-        if let Some(list) = node.attr("id").and_then(|id| self.buckets.ids.get(id)) {
-            add(list);
-        }
-        for class in &node.classes {
-            if let Some(list) = self.buckets.classes.get(class.as_str()) {
-                add(list);
-            }
-        }
-        profile::count(profile::Counter::Candidates, out.len());
-        out.extend(self.scope.extra_candidates(dom, id));
-        out.sort_unstable();
-        out.dedup();
-        out
+    /// Updates the stored environment in place when no `@media` query flipped.
+    pub(crate) fn set_environment(&mut self, env: Environment) {
+        self.env = env;
     }
 
-    /// Whether the rule `index` is the tree `tree`'s business: its own rules, or the user
-    /// agent's. A `:host`, `::slotted` or `::part` rule is asked of the element it reaches,
-    /// not found among a node's own candidates.
-    fn applies(&self, index: usize, tree: NodeId) -> bool {
-        let entry = &self.rules[index];
-        entry.own && (entry.origin != Origin::Author || entry.tree == tree)
+    #[inline]
+    pub(super) fn uses_ancestors(&self) -> bool {
+        self.uses_ancestors
     }
+
+    #[inline]
+    pub(super) fn is_single_tree(&self, tree: NodeId) -> bool {
+        self.single_tree == Some(tree)
+    }
+
+    /// Visits every candidate selector that could apply to `id` without allocating.
+    /// `from_scope` is true for cross-tree candidates (`:host`, `::slotted`, `::part`).
+    pub(super) fn for_each_candidate(
+        &self,
+        dom: &Dom,
+        id: NodeId,
+        mut visit: impl FnMut(BucketEntry, bool),
+    ) {
+        let Some(node) = dom.get(id) else {
+            return;
+        };
+        let mut count = 0usize;
+        let counting = profile::is_enabled();
+        let mut emit = |list: &[BucketEntry], from_scope: bool| {
+            if counting {
+                count += list.len();
+            }
+            for &entry in list {
+                visit(entry, from_scope);
+            }
+        };
+        emit(&self.buckets.any, false);
+        if !self.buckets.root.is_empty() && is_document_root(dom, node) {
+            emit(&self.buckets.root, false);
+        }
+        if let Some(list) = node.tag().and_then(|tag| self.buckets.tags.get(tag)) {
+            emit(list, false);
+        }
+        if let Some(list) = node.attr("id").and_then(|id| self.buckets.ids.get(id)) {
+            emit(list, false);
+        }
+        for (i, class) in node.classes.iter().enumerate() {
+            if node.classes[..i].iter().any(|prev| prev == class) {
+                continue;
+            }
+            if let Some(list) = self.buckets.classes.get(class.as_str()) {
+                emit(list, false);
+            }
+        }
+        if !self.buckets.attrs.is_empty() {
+            for (name, _) in &node.attrs {
+                if let Some(list) = self.buckets.attrs.get(name.as_str()) {
+                    emit(list, false);
+                }
+            }
+        }
+        if self.scope.has_any() {
+            self.scope.for_each_extra(dom, id, |list| emit(list, true));
+        }
+        if counting {
+            profile::count(profile::Counter::Candidates, count);
+        }
+    }
+}
+
+fn is_document_root(dom: &Dom, node: &Node) -> bool {
+    node.parent
+        .is_some_and(|p| matches!(dom.get(p).map(|n| &n.kind), Some(NodeKind::Document)))
 }

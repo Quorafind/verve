@@ -1,10 +1,10 @@
 //! Selectors: what a rule's prelude says, and which elements match it.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::pseudo::PseudoElement;
 use super::scope::{Aside, Reach};
-use super::styler::RuleKey;
 
 mod reads;
 use crate::dom::{Dom, Namespace, Node, NodeId, NodeKind};
@@ -125,11 +125,16 @@ pub struct MatchContext {
 }
 
 #[derive(Default)]
-pub(super) struct MatchCache {
+pub(super) struct MatchMemo {
     // Lives for one query: it is not reused after the nodes, the styles or the scope change.
     states: HashMap<(usize, NodeId, usize, u8), bool>,
     relative: HashMap<(usize, NodeId), bool>,
     nth: HashMap<(usize, NodeId, String), HashMap<NodeId, i32>>,
+}
+
+#[derive(Default)]
+pub(super) struct MatchCache {
+    pub(super) memo: MatchMemo,
     /// What the ancestors of the nodes of the pass have, for rules that need some ancestor.
     pub(super) ancestors: super::bloom::Ancestors,
 }
@@ -163,7 +168,7 @@ impl SelectorList {
     }
 
     pub fn matches_with(&self, dom: &Dom, id: NodeId, matching: &MatchContext) -> bool {
-        self.matches_cached(dom, id, matching, &mut MatchCache::default())
+        self.matches_cached(dom, id, matching, &mut MatchMemo::default())
     }
 
     pub(super) fn matches_cached(
@@ -171,7 +176,7 @@ impl SelectorList {
         dom: &Dom,
         id: NodeId,
         matching: &MatchContext,
-        cache: &mut MatchCache,
+        cache: &mut MatchMemo,
     ) -> bool {
         // A query asks about elements: `querySelector('p::before')` finds nothing, as in a
         // browser, even though the selector is one to write in a stylesheet.
@@ -191,7 +196,7 @@ impl SelectorList {
             scope,
             hover_probe: None,
         };
-        let mut cache = MatchCache::default();
+        let mut cache = MatchMemo::default();
         let mut found = Vec::new();
         for id in nodes {
             if self.matches_cached(dom, id, &matching, &mut cache) {
@@ -211,7 +216,7 @@ impl SelectorList {
 
 impl Selector {
     pub fn matches_with(&self, dom: &Dom, id: NodeId, matching: &MatchContext) -> bool {
-        self.matches_cached(dom, id, matching, &mut MatchCache::default())
+        self.matches_cached(dom, id, matching, &mut MatchMemo::default())
     }
 
     pub(super) fn matches_cached(
@@ -219,7 +224,7 @@ impl Selector {
         dom: &Dom,
         id: NodeId,
         matching: &MatchContext,
-        cache: &mut MatchCache,
+        cache: &mut MatchMemo,
     ) -> bool {
         // Nearly every candidate is turned down by its own compound: that needs no memo.
         if !self.parts[0].0.matches(dom, id, matching, cache) {
@@ -228,10 +233,22 @@ impl Selector {
         if self.parts.len() == 1 {
             return true;
         }
+        if self.is_simple_chain() {
+            return self.match_simple_from(dom, id, 0, matching, cache);
+        }
+        let (first_next, first_axis) = match self.parts[0].1 {
+            Combinator::Child => (self.step_out(dom, id, 0), 0),
+            Combinator::Descendant | Combinator::None => (self.step_out(dom, id, 0), 1),
+            Combinator::Next => (dom.sibling(id, -1, true), 0),
+            Combinator::Subsequent => (dom.sibling(id, -1, true), 2),
+        };
+        let Some(first_next) = first_next else {
+            return false;
+        };
         let key = self as *const Self as usize;
         // Axis 1 and 2 look for candidates among the ancestors and the previous siblings; each state
         // is evaluated at most once.
-        let mut stack = vec![(id, 0, 0, false)];
+        let mut stack = vec![(first_next, 1, first_axis, false)];
         while let Some((at, part, axis, finish)) = stack.pop() {
             let state = (key, at, part, axis);
             if cache.states.contains_key(&state) {
@@ -279,7 +296,7 @@ impl Selector {
                 }
             }
         }
-        cache.states.get(&(key, id, 0, 0)) == Some(&true)
+        cache.states.get(&(key, first_next, 1, first_axis)) == Some(&true)
     }
 
     /// Matches a relative selector rightwards from its anchor: its left end may not borrow an
@@ -289,7 +306,7 @@ impl Selector {
         dom: &Dom,
         anchor: NodeId,
         matching: &MatchContext,
-        cache: &mut MatchCache,
+        cache: &mut MatchMemo,
     ) -> bool {
         let key = (self as *const Self as usize, anchor);
         if let Some(found) = cache.relative.get(&key) {
@@ -417,7 +434,7 @@ impl Selector {
         }
     }
 
-    fn says(&self, f: &dyn Fn(&Pseudo) -> bool) -> bool {
+    pub(super) fn says(&self, f: &dyn Fn(&Pseudo) -> bool) -> bool {
         self.parts.iter().any(|(compound, _)| {
             compound.pseudo.iter().any(|p| {
                 f(p) || match p {
@@ -430,23 +447,6 @@ impl Selector {
                 }
             })
         })
-    }
-
-    /// What the subject must be — an id, a class, a tag — for an index of rules to file it under.
-    pub(super) fn key(&self) -> RuleKey {
-        let Some((subject, _)) = self.parts.first() else {
-            return RuleKey::Any;
-        };
-        if let Some(id) = &subject.id {
-            return RuleKey::Id(id.clone());
-        }
-        if let Some(class) = subject.classes.first() {
-            return RuleKey::Class(class.clone());
-        }
-        if let Some(tag) = &subject.tag {
-            return RuleKey::Tag(tag.clone());
-        }
-        RuleKey::Any
     }
 }
 
@@ -527,15 +527,15 @@ impl Compound {
     /// Whether the element has what the compound says of it, and no more is asked.
     pub(super) fn is_on(&self, dom: &Dom, id: NodeId) -> bool {
         let matching = MatchContext::default();
-        self.matches_own(dom, id, &matching, &mut MatchCache::default(), Aside::None)
+        self.matches_own(dom, id, &matching, &mut MatchMemo::default(), Aside::None)
     }
 
-    fn matches(
+    pub(super) fn matches(
         &self,
         dom: &Dom,
         id: NodeId,
         matching: &MatchContext,
-        cache: &mut MatchCache,
+        cache: &mut MatchMemo,
     ) -> bool {
         match self.matches_scoped(dom, id, matching, cache) {
             Some(answer) => answer,
@@ -549,7 +549,7 @@ impl Compound {
         dom: &Dom,
         id: NodeId,
         matching: &MatchContext,
-        cache: &mut MatchCache,
+        cache: &mut MatchMemo,
         aside: Aside,
     ) -> bool {
         if self.foreign {
@@ -580,24 +580,19 @@ impl Compound {
             return false;
         }
         for attr in &self.attrs {
-            let Some(have) = dom.get_attr(id, &attr.name) else {
-                return false;
-            };
             let Some((op, want, insensitive)) = &attr.test else {
+                if node.attr(&attr.name).is_none() {
+                    return false;
+                }
                 continue;
             };
-            let (have, want) = if *insensitive {
-                (have.to_lowercase(), want.to_lowercase())
-            } else {
-                (have, want.clone())
+            let Some(have) = attr_value(dom, id, node, &attr.name) else {
+                return false;
             };
-            let hit = match op {
-                AttrOp::Equals => have == want,
-                AttrOp::Includes => !want.is_empty() && have.split_whitespace().any(|w| w == want),
-                AttrOp::DashMatch => have == want || have.starts_with(&format!("{want}-")),
-                AttrOp::Prefix => !want.is_empty() && have.starts_with(&want),
-                AttrOp::Suffix => !want.is_empty() && have.ends_with(&want),
-                AttrOp::Substring => !want.is_empty() && have.contains(&want),
+            let hit = if *insensitive {
+                match_attr_op(*op, &have.to_lowercase(), &want.to_lowercase())
+            } else {
+                match_attr_op(*op, &have, want)
             };
             if !hit {
                 return false;
@@ -637,6 +632,30 @@ impl Compound {
     }
 }
 
+fn attr_value<'a>(dom: &Dom, id: NodeId, node: &'a Node, name: &str) -> Option<Cow<'a, str>> {
+    match name {
+        "class" => node
+            .attr("class")
+            .map(|_| Cow::Owned(node.classes.join(" "))),
+        "style" => dom.get_attr(id, "style").map(Cow::Owned),
+        other => node.attr(other).map(Cow::Borrowed),
+    }
+}
+
+fn match_attr_op(op: AttrOp, have: &str, want: &str) -> bool {
+    match op {
+        AttrOp::Equals => have == want,
+        AttrOp::Includes => !want.is_empty() && have.split_whitespace().any(|w| w == want),
+        AttrOp::DashMatch => {
+            have == want
+                || (have.starts_with(want) && have.as_bytes().get(want.len()) == Some(&b'-'))
+        }
+        AttrOp::Prefix => !want.is_empty() && have.starts_with(want),
+        AttrOp::Suffix => !want.is_empty() && have.ends_with(want),
+        AttrOp::Substring => !want.is_empty() && have.contains(want),
+    }
+}
+
 /// The parts of an `:nth-*` pseudo-class, taken out of [`Pseudo::Nth`] to be matched.
 struct Nth<'a> {
     a: i32,
@@ -662,7 +681,7 @@ impl Pseudo {
         subject: &Subject,
         aside: Aside,
         matching: &MatchContext,
-        cache: &mut MatchCache,
+        cache: &mut MatchMemo,
     ) -> bool {
         let Subject { id, node, tag } = *subject;
         match self {
@@ -738,7 +757,7 @@ impl Pseudo {
         id: NodeId,
         tag: &str,
         matching: &MatchContext,
-        cache: &mut MatchCache,
+        cache: &mut MatchMemo,
         spec: Nth,
     ) -> bool {
         let Nth {

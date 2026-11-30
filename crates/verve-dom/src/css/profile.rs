@@ -73,6 +73,10 @@ pub fn enable(on: bool) {
     ON.with(|cell| cell.set(on));
 }
 
+pub(super) fn is_enabled() -> bool {
+    ON.with(Cell::get)
+}
+
 /// The totals since the last call, and the number of elements styled, and starts again from 0.
 pub fn take() -> ([Duration; 11], usize) {
     let totals = TOTALS.with(|totals| std::mem::take(&mut *totals.borrow_mut()));

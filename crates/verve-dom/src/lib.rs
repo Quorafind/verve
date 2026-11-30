@@ -250,14 +250,16 @@ impl Document {
     /// The viewport's size: `innerWidth`, `innerHeight`, what `@media` asks of. The window
     /// hears `resize`, and `matchMedia` lists whose answer moved hear `change`.
     pub fn set_viewport(&self, runtime: &mut verve::Runtime, width: f32, height: f32) {
+        let uses_viewport = self.view.borrow().computed.uses_viewport();
         {
             let mut state = self.state.borrow_mut();
             if state.env.width == width && state.env.height == height {
                 return;
             }
-            state.env.width = width;
-            state.env.height = height;
-            state.sheets_changed();
+            let mut next = state.env.clone();
+            next.width = width;
+            next.height = height;
+            state.sync_environment(next, uses_viewport);
         }
         let context = runtime.context();
         let global: JsValue = context.global_object().into();
@@ -281,8 +283,9 @@ impl Document {
             if state.env.dark == dark {
                 return;
             }
-            state.env.dark = dark;
-            state.sheets_changed();
+            let mut next = state.env.clone();
+            next.dark = dark;
+            state.sync_environment(next, false);
         }
         let context = runtime.context();
         if let Err(error) = bind::window::media_changed(context) {
