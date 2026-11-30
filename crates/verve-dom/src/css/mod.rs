@@ -65,6 +65,7 @@ mod memory;
 pub(crate) mod offset_parent;
 pub mod profile;
 mod pseudo;
+mod reach;
 mod scope;
 mod selector;
 mod sheet;

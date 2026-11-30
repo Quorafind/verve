@@ -523,3 +523,92 @@ fn style_offset_parent_skips_layout_and_handles_css_rules() {
         assert_eq!(asked.get(), 0, "offsetParent never forces layout");
     });
 }
+
+#[test]
+fn style_offset_parent_reuses_clean_cache_and_tracks_invalidation() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let asked = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&asked);
+        page.document.set_layout_provider(Some(Box::new(move |_| {
+            counted.set(counted.get() + 1);
+            Layout::default()
+        })));
+        page.document.set_style_offset_parent(true);
+        page.document.set_stylesheet(
+            "test",
+            "
+            body { --pos: relative; }
+            body.static-var { --pos: static; }
+            #var-host { position: var(--pos); }
+            .wrap:has(.mark) { position: relative; }
+            .box:empty { display: none; }
+            .prev.on + .next { position: relative; }
+            html.big { font-size: 20px; }
+            html.big #rem-holder { transform: translateX(1rem); }
+            ",
+        );
+        page.eval(
+            r#"
+            document.body.id = 'body';
+            document.body.innerHTML = `
+              <div id="var-host"><div id="var-child"></div></div>
+              <div id="wrap" class="wrap"><div id="wrap-child"></div></div>
+              <div id="ebox" class="box">hi</div>
+              <div id="prev" class="prev"></div><div id="next" class="next"><div id="next-child"></div></div>
+              <div id="rem-holder"><div id="rem-fix" style="position:fixed"></div></div>
+            `;
+            window.op = (id) => {
+              const p = document.getElementById(id).offsetParent;
+              return p ? p.id : 'null';
+            };
+            "#,
+        );
+        // Populate the cached Computed styles before mutating.
+        page.document.update();
+        assert_eq!(page.eval("op('var-child')"), "var-host");
+
+        // Appending a sibling under body marks body Touch::Children; clean prefix still resolves var(--pos).
+        page.eval("const extra = document.createElement('div'); extra.id = 'extra'; document.getElementById('var-host').appendChild(extra);");
+        assert_eq!(page.eval("op('extra')"), "var-host");
+
+        // Changing body's class invalidates body and recomputes var(--pos) without layout.
+        page.eval("document.body.classList.add('static-var')");
+        assert_eq!(page.eval("op('var-child')"), "body");
+        page.document.update();
+        page.eval("document.body.classList.remove('static-var')");
+        assert_eq!(page.eval("op('var-child')"), "var-host");
+        page.document.update();
+
+        // :has() subject invalidation on an ancestor.
+        assert_eq!(page.eval("op('wrap-child')"), "body");
+        page.eval("const m = document.createElement('span'); m.className = 'mark'; document.getElementById('wrap').appendChild(m);");
+        assert_eq!(page.eval("op('wrap-child')"), "wrap");
+        page.document.update();
+        page.eval("document.querySelector('#wrap .mark').remove()");
+        assert_eq!(page.eval("op('wrap-child')"), "body");
+        page.document.update();
+
+        // :empty invalidation when a child text node mutates (without touching .box directly).
+        assert_eq!(page.eval("op('ebox')"), "body");
+        page.eval("document.getElementById('ebox').firstChild.data = ''");
+        assert_eq!(page.eval("op('ebox')"), "null");
+        page.document.update();
+        page.eval("document.getElementById('ebox').firstChild.data = 'x'");
+        assert_eq!(page.eval("op('ebox')"), "body");
+        page.document.update();
+
+        // Sibling combinator invalidation (.prev.on + .next).
+        assert_eq!(page.eval("op('next-child')"), "body");
+        page.eval("document.getElementById('prev').classList.add('on')");
+        assert_eq!(page.eval("op('next-child')"), "next");
+        page.document.update();
+
+        // Root element class/font-size change invalidates html and downstream rules.
+        assert_eq!(page.eval("op('rem-fix')"), "null");
+        page.eval("document.documentElement.classList.add('big')");
+        assert_eq!(page.eval("op('rem-fix')"), "rem-holder");
+
+        assert_eq!(asked.get(), 0, "offsetParent never forces layout");
+    });
+}

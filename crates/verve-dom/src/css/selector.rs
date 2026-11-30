@@ -359,6 +359,16 @@ impl Selector {
     /// `:nth-child(of …)` too; its second argument is whether it is inside a `:has()`. `subject`
     /// is whether the selector is about the element the rule styles, not one it is reached from.
     pub(super) fn visit(&self, subject: bool, in_has: bool, f: &mut dyn FnMut(Visit<'_>, bool)) {
+        self.visit_covered(subject, in_has, (false, false), f);
+    }
+
+    fn visit_covered(
+        &self,
+        subject: bool,
+        in_has: bool,
+        (covered_has, covered_empty): (bool, bool),
+        f: &mut dyn FnMut(Visit<'_>, bool),
+    ) {
         if let Some(relative) = self.relative {
             f(Visit::Relative(relative), in_has);
         }
@@ -368,20 +378,38 @@ impl Selector {
             if !subject && !in_has && compound.reads_state() {
                 f(Visit::Anchor(compound), in_has);
             }
+            if !in_has && !covered_has && compound.reads_self(|p| matches!(p, Pseudo::Has(_))) {
+                f(Visit::HasSubject(compound), in_has);
+            }
+            if !in_has && !covered_empty && compound.reads_self(|p| matches!(p, Pseudo::Empty)) {
+                f(Visit::EmptySubject(compound), in_has);
+            }
             for pseudo in &compound.pseudo {
                 f(Visit::Pseudo(pseudo), in_has);
                 match pseudo {
-                    Pseudo::Has(list) => list.0.iter().for_each(|inner| inner.visit(true, true, f)),
+                    Pseudo::Has(list) => list
+                        .0
+                        .iter()
+                        .for_each(|inner| inner.visit_covered(true, true, (true, true), f)),
                     Pseudo::Not(list)
                     | Pseudo::Is(list)
                     | Pseudo::Where(list)
-                    | Pseudo::Nth { of: Some(list), .. }
                     | Pseudo::Host(Some(list))
-                    | Pseudo::HostContext(list)
                     | Pseudo::Slotted(list) => {
-                        list.0
-                            .iter()
-                            .for_each(|inner| inner.visit(subject, in_has, f));
+                        for inner in &list.0 {
+                            let same_element = !in_has && inner.parts.len() == 1;
+                            inner.visit_covered(
+                                subject,
+                                in_has,
+                                (covered_has || same_element, covered_empty || same_element),
+                                f,
+                            );
+                        }
+                    }
+                    Pseudo::Nth { of: Some(list), .. } | Pseudo::HostContext(list) => {
+                        for inner in &list.0 {
+                            inner.visit_covered(subject, in_has, (false, false), f);
+                        }
                     }
                     _ => {}
                 }
@@ -440,9 +468,32 @@ pub(super) enum Visit<'a> {
     /// element (`:has()`, `:empty`, `:active`): when the answer moves, so can the style of the
     /// elements the selector goes on to.
     Anchor(&'a Compound),
+    /// A compound whose own element is evaluated against `:has(...)` (directly or through a
+    /// single-compound `:not()`/`:is()`/`:where()`/`:host()`/`::slotted()`).
+    HasSubject(&'a Compound),
+    /// A compound whose own element is evaluated against `:empty`.
+    EmptySubject(&'a Compound),
 }
 
 impl Compound {
+    /// Whether this compound directly evaluates a pseudo matching `pred` on the same element
+    /// (including through single-compound `:not()`/`:is()`/`:where()`/`:host()`/`::slotted()`).
+    fn reads_self(&self, pred: fn(&Pseudo) -> bool) -> bool {
+        self.pseudo.iter().any(|pseudo| {
+            pred(pseudo)
+                || match pseudo {
+                    Pseudo::Not(list)
+                    | Pseudo::Is(list)
+                    | Pseudo::Where(list)
+                    | Pseudo::Host(Some(list))
+                    | Pseudo::Slotted(list) => list
+                        .0
+                        .iter()
+                        .any(|inner| inner.parts.len() == 1 && inner.parts[0].0.reads_self(pred)),
+                    _ => false,
+                }
+        })
+    }
     /// Whether the compound, or a list in it, has a `:has()`, `:empty` or `:active`.
     fn reads_state(&self) -> bool {
         self.pseudo.iter().any(|pseudo| match pseudo {

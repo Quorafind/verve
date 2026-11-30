@@ -11,11 +11,12 @@ use super::logical::{LOGICAL, is_pair, maybe_logical, physical};
 use super::media::Environment;
 use super::profile::{self, Phase};
 use super::pseudo::{PseudoBox, PseudoElement};
+use super::reach;
 use super::scope::matched_rules;
 use super::selector::MatchCache;
 use super::sheet::Declaration;
 use super::shorthand::{expansion, longhands, note_var, pending};
-use super::styler::{Features, Styler};
+use super::styler::Styler;
 use super::values::{
     FONT_LONGHANDS, MAX_VARIABLE_BYTES, absolutize_inherited_lengths, font_longhands, format_px,
     is_inherited, resolve_custom_into, set_declared, substitute,
@@ -165,11 +166,13 @@ impl Computed {
     /// Cascades `styler` onto every node in the document.
     pub fn cascade(dom: &Dom, styler: &Styler) -> Self {
         let mut out = Computed::default();
+        let mut pass = Pass::new(dom, styler, out.root_font_size(dom));
         out.subtree(
+            &mut pass,
             dom,
             styler,
             dom.document,
-            &Style::new(),
+            Arc::new(Style::new()),
             false,
             &mut HashMap::new(),
         );
@@ -198,35 +201,58 @@ impl Computed {
         child_from: &HashMap<NodeId, usize>,
     ) -> Refreshed {
         let mut refreshed = Refreshed::default();
+        let empty = Arc::new(Style::new());
         if self.key != Some(key) {
             self.styles.clear();
             self.pointer.clear();
             self.boxes.clear();
             self.key = Some(key);
+            let mut pass = Pass::new(dom, styler, self.root_font_size(dom));
             self.subtree(
+                &mut pass,
                 dom,
                 styler,
                 dom.document,
-                &Style::new(),
+                empty,
                 false,
                 &mut refreshed.before,
             );
             self.boxes.count(dom, &self.styles);
+            refreshed.compared = pass.compared;
             return refreshed;
         }
         if touched.values().any(|touch| *touch == Touch::Children) {
             self.boxes.mark_dirty();
         }
-        let reached = reached(dom, styler.features(), changed, touched, child_from);
-        for (root, prune) in order(dom, reached) {
-            let inherited = dom
-                .flat_parent(root)
-                .and_then(|parent| self.styles.get(&parent).map(|style| (**style).clone()))
-                .unwrap_or_default();
-            self.subtree(dom, styler, root, &inherited, prune, &mut refreshed.before);
+        let roots = reach::roots(dom, styler.features(), changed, touched, child_from);
+        if !roots.is_empty() {
+            let mut pass = Pass::new(dom, styler, self.root_font_size(dom));
+            for (root, prune) in roots {
+                let inherited = dom
+                    .flat_parent(root)
+                    .and_then(|parent| self.styles.get(&parent).cloned())
+                    .unwrap_or_else(|| Arc::clone(&empty));
+                self.subtree(
+                    &mut pass,
+                    dom,
+                    styler,
+                    root,
+                    inherited,
+                    prune,
+                    &mut refreshed.before,
+                );
+            }
+            refreshed.compared = pass.compared;
         }
         self.boxes.count(dom, &self.styles);
         refreshed
+    }
+
+    fn root_font_size(&self, dom: &Dom) -> f32 {
+        self.style(dom.html)
+            .and_then(|style| style.get("font-size"))
+            .and_then(|size| length(size, ROOT_FONT_SIZE))
+            .unwrap_or(ROOT_FONT_SIZE)
     }
 
     /// The nodes whose style is not the one `fresh`, a cascade from nothing, gives them: what an
@@ -271,46 +297,34 @@ impl Computed {
         self.boxes.forget(ids);
     }
 
-    /// Works out `root` and what is below it from `inherited`. With `prune`, the children of a
-    /// node whose style came out as it was are left alone. `before` gets the style each node had,
-    /// the first time the pass reaches it.
+    /// Works out `root` and what is below it from `inherited`, sharing `pass` caches across roots.
+    /// With `prune`, the children of a node whose style came out as it was are left alone.
+    /// `before` gets the style each node had, the first time the pass reaches it.
+    #[allow(clippy::too_many_arguments)]
     fn subtree(
         &mut self,
+        pass: &mut Pass<'_>,
         dom: &Dom,
         styler: &Styler,
         root: NodeId,
-        inherited: &Style,
+        inherited: Arc<Style>,
         prune: bool,
         before: &mut HashMap<NodeId, Option<Arc<Style>>>,
     ) {
         // A node's style is shared with the children that inherit from it, not copied for each.
-        let mut stack = vec![(root, Arc::new(inherited.clone()))];
-        let root_font_size = self
-            .style(dom.html)
-            .and_then(|style| style.get("font-size"))
-            .and_then(|size| length(size, ROOT_FONT_SIZE))
-            .unwrap_or(ROOT_FONT_SIZE);
-        let mut walk = Walk::new(dom, styler, root_font_size);
-        // What the text nodes under a node all come to, the same inheritable part of it, held
-        // with the parent so its address stays its own.
-        let mut texts: HashMap<*const Style, (Arc<Style>, Arc<Style>)> = HashMap::new();
-        // Whether an old style is the new one, by the two: the rows of a list are all compared
-        // with the same pair. Both are held, so that their addresses stay their own.
-        let mut compared = Compared::new();
-        // The `::marker` style of the list items that no rule is written for: it is a function of
-        // the item's style, so the items that share a style share it.
-        // The item's style is held with it, so that its address stands for it all the pass.
-        let mut markers: HashMap<*const Style, (Arc<Style>, Arc<Style>)> = HashMap::new();
+        let mut stack = vec![(root, inherited)];
         while let Some((id, inherited)) = stack.pop() {
-            let (style, pointer, mut parts) = if dom.get(id).is_some_and(|node| node.is_element()) {
+            let is_element = dom.get(id).is_some_and(|node| node.is_element());
+            let (style, pointer, parts) = if is_element {
                 let Styled {
                     style,
                     pointer,
                     parts,
-                } = walk.styled(id, &inherited, Parts::Matching);
+                } = pass.walk.styled(id, &inherited, Parts::Matching);
                 (style, pointer, parts)
             } else {
-                let (_, shared) = texts
+                let (_, shared) = pass
+                    .texts
                     .entry(Arc::as_ptr(&inherited))
                     .or_insert_with(|| (Arc::clone(&inherited), Arc::new(inheritable(&inherited))));
                 (Arc::clone(shared), false, Vec::new())
@@ -319,10 +333,12 @@ impl Computed {
             let old = self.styles.get(&id).cloned();
             let same = old
                 .as_ref()
-                .is_some_and(|old| is_same_style(&mut compared, old, &style));
+                .is_some_and(|old| is_same_style(&mut pass.compared, old, &style));
             // What the counters are counted from, so that a refresh that touched none of it does
             // not count them again.
-            self.boxes.note_node(dom, id, old.as_deref(), &style);
+            if is_element {
+                self.boxes.note_node(dom, id, old.as_deref(), &style);
+            }
             if !prune || !same {
                 for child in dom.flat_children(id) {
                     stack.push((child, Arc::clone(&style)));
@@ -331,46 +347,8 @@ impl Computed {
             // A style that came out as it was stays the one the snapshots already share.
             let style = old.clone().filter(|_| same).unwrap_or(style);
             before.entry(id).or_insert(old);
-            // What is not rendered has no boxes.
-            let rendered = style.get("display").is_none_or(|display| display != "none");
-            // Every list item has a marker, as the user agent's sheet says, unless its type is
-            // `none`; a rule for `::marker` only styles it.
-            let item = rendered
-                && style
-                    .get("display")
-                    .is_some_and(|display| display == "list-item")
-                // `list-style-type: none` has nothing to show, and a box would make every
-                // change to what its item inherits (a hover colour) a new box to lay out.
-                && style
-                    .get("list-style-type")
-                    .is_none_or(|kind| !kind.trim().eq_ignore_ascii_case("none"))
-                && !parts.iter().any(|(part, _)| *part == PseudoElement::Marker);
-            for part in &styler.parts {
-                let found = parts.iter().position(|(found, _)| found == part);
-                let made = found
-                    .filter(|_| rendered)
-                    .map(|at| intern(&mut walk.pool, parts.swap_remove(at).1));
-                if *part == PseudoElement::Marker && made.is_none() && item {
-                    continue;
-                }
-                self.boxes.set(dom, id, *part, made);
-            }
-            if item {
-                let made = markers
-                    .entry(Arc::as_ptr(&style))
-                    .or_insert_with(|| {
-                        let marker = {
-                            let made = walk.part_style(Vec::new(), &style);
-                            intern(&mut walk.pool, made)
-                        };
-                        (Arc::clone(&style), marker)
-                    })
-                    .1
-                    .clone();
-                self.boxes.set(dom, id, PseudoElement::Marker, Some(made));
-            } else if !styler.parts.contains(&PseudoElement::Marker) {
-                // It may have been a list item.
-                self.boxes.set(dom, id, PseudoElement::Marker, None);
+            if is_element {
+                self.update_parts(pass, dom, styler, id, &style, parts);
             }
             self.styles.insert(id, style);
             if pointer {
@@ -378,6 +356,80 @@ impl Computed {
             } else {
                 self.pointer.remove(&id);
             }
+        }
+    }
+
+    fn update_parts(
+        &mut self,
+        pass: &mut Pass<'_>,
+        dom: &Dom,
+        styler: &Styler,
+        id: NodeId,
+        style: &Arc<Style>,
+        mut parts: Vec<(PseudoElement, Arc<Style>)>,
+    ) {
+        // What is not rendered has no boxes.
+        let rendered = style.get("display").is_none_or(|display| display != "none");
+        // Every list item has a marker, as the user agent's sheet says, unless its type is
+        // `none`; a rule for `::marker` only styles it.
+        let item = rendered
+            && style
+                .get("display")
+                .is_some_and(|display| display == "list-item")
+            // `list-style-type: none` has nothing to show, and a box would make every
+            // change to what its item inherits (a hover colour) a new box to lay out.
+            && style
+                .get("list-style-type")
+                .is_none_or(|kind| !kind.trim().eq_ignore_ascii_case("none"))
+            && !parts.iter().any(|(part, _)| *part == PseudoElement::Marker);
+        for part in &styler.parts {
+            let found = parts.iter().position(|(found, _)| found == part);
+            let made = found.filter(|_| rendered).map(|at| parts.swap_remove(at).1);
+            if *part == PseudoElement::Marker && made.is_none() && item {
+                continue;
+            }
+            self.boxes.set(dom, id, *part, made);
+        }
+        if item {
+            let made = pass
+                .markers
+                .entry(Arc::as_ptr(style))
+                .or_insert_with(|| {
+                    let marker = pass.walk.part_style_shared(Vec::new(), style);
+                    (Arc::clone(style), marker)
+                })
+                .1
+                .clone();
+            self.boxes.set(dom, id, PseudoElement::Marker, Some(made));
+        } else if !styler.parts.contains(&PseudoElement::Marker) {
+            // It may have been a list item.
+            self.boxes.set(dom, id, PseudoElement::Marker, None);
+        }
+    }
+}
+
+/// Shared caches for one cascade/refresh pass across all roots.
+struct Pass<'a> {
+    walk: Walk<'a>,
+    /// What the text nodes under a node all come to, the same inheritable part of it, held
+    /// with the parent so its address stays its own.
+    texts: HashMap<*const Style, (Arc<Style>, Arc<Style>)>,
+    /// Whether an old style is the new one, by the two: the rows of a list are all compared
+    /// with the same pair. Both are held, so that their addresses stay their own.
+    compared: Compared,
+    /// The `::marker` style of the list items that no rule is written for: it is a function of
+    /// the item's style, so the items that share a style share it.
+    /// The item's style is held with it, so that its address stands for it all the pass.
+    markers: HashMap<*const Style, (Arc<Style>, Arc<Style>)>,
+}
+
+impl<'a> Pass<'a> {
+    fn new(dom: &'a Dom, styler: &'a Styler, root_font_size: f32) -> Self {
+        Self {
+            walk: Walk::new(dom, styler, root_font_size),
+            texts: HashMap::new(),
+            compared: Compared::new(),
+            markers: HashMap::new(),
         }
     }
 }
@@ -412,267 +464,18 @@ fn intern(pool: &mut HashMap<u64, Vec<Arc<Style>>>, style: Style) -> Arc<Style> 
 pub struct Refreshed {
     /// The style each node it worked out had before, `None` for one that had none, by node.
     pub before: HashMap<NodeId, Option<Arc<Style>>>,
+    compared: Compared,
 }
 
-/// What a change reaches: the roots to work out again.
-#[derive(Default)]
-struct Reached {
-    /// Worked out with everything below.
-    whole: Vec<NodeId>,
-    /// Worked out alone, and below only if the style came out different.
-    own: Vec<NodeId>,
-    seen_whole: HashSet<NodeId>,
-    seen_own: HashSet<NodeId>,
-    /// The parents whose children were all taken as siblings: a list of rows put in is each
-    /// other's siblings once, not once for each.
-    expanded: HashSet<NodeId>,
-    /// The elements whose siblings before them were taken, with `:has(+ x)`.
-    before: HashSet<NodeId>,
-}
-
-impl Reached {
-    fn whole(&mut self, id: NodeId) {
-        if self.seen_whole.insert(id) {
-            self.whole.push(id);
+impl Refreshed {
+    /// Whether `old` and `new` are equal, reusing style comparisons already performed in the pass.
+    pub(crate) fn is_same(&mut self, old: &Option<Arc<Style>>, new: &Option<Arc<Style>>) -> bool {
+        match (old, new) {
+            (Some(a), Some(b)) => is_same_style(&mut self.compared, a, b),
+            (None, None) => true,
+            _ => false,
         }
     }
-
-    fn own(&mut self, id: NodeId) {
-        if self.seen_own.insert(id) {
-            self.own.push(id);
-        }
-    }
-
-    /// The elements `id` is among, worked out with everything below: those after it, and those
-    /// before it that a selector counting from the end could be about.
-    fn siblings(&mut self, dom: &Dom, features: &Features, id: NodeId) {
-        let all: Vec<NodeId> = siblings(dom, id).collect();
-        if let Some(at) = all.iter().position(|sibling| *sibling == id) {
-            all[at..].iter().for_each(|sibling| self.whole(*sibling));
-            self.earlier(dom, features, &all[..at]);
-        }
-    }
-
-    /// Of the elements `before` (the siblings in front of a change, in order), those that a
-    /// selector reading what comes after its subject could be about: any it counts from the end
-    /// for, and the last one for `:last-child` and `:only-child`.
-    fn earlier(&mut self, dom: &Dom, features: &Features, before: &[NodeId]) {
-        if !features.sibling_back.is_empty() {
-            for sibling in before {
-                if features
-                    .sibling_back
-                    .iter()
-                    .any(|shape| shape.is_on(dom, *sibling))
-                {
-                    self.whole(*sibling);
-                }
-            }
-        }
-        if let Some(last) = before.last()
-            && features
-                .sibling_edge
-                .iter()
-                .any(|shape| shape.is_on(dom, *last))
-        {
-            self.whole(*last);
-        }
-    }
-
-    /// `id` is an element whose answer to `:has()`, `:empty` or `:active` may have moved: its own
-    /// style is worked out again, and what a rule goes on to from there when one does.
-    fn subject(&mut self, dom: &Dom, features: &Features, id: NodeId) {
-        if self.seen_own.contains(&id) || self.seen_whole.contains(&id) {
-            return;
-        }
-        if features.is_anchor(dom, id) {
-            self.whole(id);
-            if features.sibling {
-                self.siblings(dom, features, id);
-            }
-        } else {
-            self.own(id);
-        }
-    }
-
-    /// What `:has()` can make `id` change for: every element it is in, and with `:has(+ x)` the
-    /// siblings before it and before each of them.
-    fn above(&mut self, dom: &Dom, features: &Features, id: NodeId) {
-        if !features.has {
-            return;
-        }
-        let mut chain = vec![id];
-        // Matching reads the tree a node is in, and styles pass down the flat tree: both ways
-        // up reach the host of a shadow tree, and each may reach a node the other does not.
-        for up in [Dom::parent, Dom::flat_parent] {
-            let mut at = up(dom, id);
-            while let Some(ancestor) = at {
-                if !chain.contains(&ancestor) {
-                    chain.push(ancestor);
-                }
-                at = up(dom, ancestor);
-            }
-        }
-        for (n, &node) in chain.iter().enumerate() {
-            if n > 0 {
-                self.subject(dom, features, node);
-            }
-            if features.has_before && self.before.insert(node) {
-                for before in siblings(dom, node).take_while(|sibling| *sibling != node) {
-                    self.subject(dom, features, before);
-                }
-            }
-        }
-    }
-}
-
-/// The elements `id` is among, itself included: what `+`, `~` and `:nth-child` read.
-fn siblings(dom: &Dom, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-    dom.parent(id)
-        .into_iter()
-        .flat_map(move |parent| dom.children(parent).iter().copied())
-        .filter(move |sibling| dom.get(*sibling).is_some_and(|node| node.is_element()))
-}
-
-/// What a change to `changed` can reach: the nodes themselves, their siblings when selectors
-/// read them, and what `:has()`, `:empty` and `:active` make of the elements around them. A
-/// node of `touched` did not change itself.
-fn reached(
-    dom: &Dom,
-    features: &Features,
-    changed: &[NodeId],
-    touched: &HashMap<NodeId, Touch>,
-    child_from: &HashMap<NodeId, usize>,
-) -> Reached {
-    let mut out = Reached::default();
-    for &id in changed {
-        if !dom.exists(id) || !dom.is_connected(id) {
-            continue;
-        }
-        let element = dom.get(id).is_some_and(|node| node.is_element());
-        // What a host's light children are slotted into, and what its slots show when they have
-        // none, follows them coming, going and changing their `slot`: the host is worked out
-        // whole, the shadow tree with it.
-        let host = if touched.get(&id) == Some(&Touch::Children) {
-            Some(id)
-        } else {
-            dom.parent(id)
-        };
-        if let Some(host) = host.filter(|host| dom.shadow_root(*host).is_some()) {
-            out.whole(host);
-        }
-        // Options come, go and move in their select: which of them is chosen follows, and
-        // `option:checked` is on another one. The select is worked out whole.
-        if let Some(select) = select_of(dom, id) {
-            out.whole(select);
-        }
-        match touched.get(&id) {
-            None => {
-                out.whole(id);
-                if element && features.sibling {
-                    out.siblings(dom, features, id);
-                }
-            }
-            Some(Touch::Subject) => out.subject(dom, features, id),
-            Some(Touch::Children) => {
-                // The new child, if there is one, is a changed node of its own; the ones that
-                // were there are counted differently, and the element may be empty or not.
-                if features.sibling && out.expanded.insert(id) {
-                    // Nothing before the lowest place that changed moved: of those, only what a
-                    // selector that reads what comes after its subject could be about is reached.
-                    let from = child_from.get(&id).copied().unwrap_or(0);
-                    let elements: Vec<NodeId> = dom
-                        .children(id)
-                        .iter()
-                        .copied()
-                        .filter(|child| dom.get(*child).is_some_and(|node| node.is_element()))
-                        .collect();
-                    let split = dom.children(id)[..from.min(dom.children(id).len())]
-                        .iter()
-                        .filter(|child| dom.get(**child).is_some_and(|node| node.is_element()))
-                        .count();
-                    out.earlier(dom, features, &elements[..split]);
-                    elements[split..].iter().for_each(|child| out.whole(*child));
-                }
-                if features.has || features.empty {
-                    out.subject(dom, features, id);
-                }
-            }
-        }
-        // A text that gains or loses its data makes its parent empty or not.
-        if !element
-            && features.empty
-            && let Some(parent) = dom.parent(id)
-        {
-            out.subject(dom, features, parent);
-        }
-        if element || features.empty {
-            out.above(dom, features, id);
-        }
-    }
-    out
-}
-
-/// The `<select>` whose chosen option a change to `id` can move: `id` is it, an `<optgroup>` or
-/// an `<option>` of it, or the parent of one that came or went.
-fn select_of(dom: &Dom, id: NodeId) -> Option<NodeId> {
-    let tag = |id: NodeId| dom.get(id).and_then(|node| node.tag());
-    let mut at = Some(id);
-    for _ in 0..3 {
-        let node = at?;
-        match tag(node) {
-            Some("select") => return Some(node),
-            Some("option" | "optgroup") => at = dom.parent(node),
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// The roots of what `reached` names, as (node, whether to leave what is below alone when its
-/// style came out as it was), ancestors first: a root that is inside another that is worked out
-/// whole is left out, and a root is worked out from the style of its parent as it is by then.
-fn order(dom: &Dom, reached: Reached) -> Vec<(NodeId, bool)> {
-    let Reached {
-        whole,
-        own,
-        seen_whole,
-        ..
-    } = reached;
-    let inside = |id: NodeId| {
-        let mut at = dom.flat_parent(id);
-        while let Some(up) = at {
-            if seen_whole.contains(&up) {
-                return true;
-            }
-            at = dom.flat_parent(up);
-        }
-        false
-    };
-    let depth = |id: NodeId| {
-        let mut depth = 0;
-        let mut at = dom.flat_parent(id);
-        while let Some(up) = at {
-            depth += 1;
-            at = dom.flat_parent(up);
-        }
-        depth
-    };
-    let mut roots: Vec<(usize, NodeId, bool)> = Vec::new();
-    for id in whole {
-        if !inside(id) {
-            roots.push((depth(id), id, false));
-        }
-    }
-    for id in own {
-        if !seen_whole.contains(&id) && !inside(id) {
-            roots.push((depth(id), id, true));
-        }
-    }
-    roots.sort_by_key(|(depth, ..)| *depth);
-    roots
-        .into_iter()
-        .map(|(_, id, prune)| (id, prune))
-        .collect()
 }
 
 /// The style of one node, worked out along its ancestors from the root: what
@@ -708,7 +511,7 @@ fn style_along(dom: &Dom, styler: &Styler, id: NodeId, wanted: Parts) -> (Style,
             .parts
             .into_iter()
             .next()
-            .map(|(_, part)| part)
+            .map(|(_, part)| Arc::try_unwrap(part).unwrap_or_else(|shared| (*shared).clone()))
             .unwrap_or_default();
     }
     (
@@ -718,15 +521,39 @@ fn style_along(dom: &Dom, styler: &Styler, id: NodeId, wanted: Parts) -> (Style,
 }
 
 /// The cascaded style of every node in `chain` (ordered root-to-target), worked out along the
-/// chain without cascading the rest of the document.
-pub(crate) fn styles_along(dom: &Dom, styler: &Styler, chain: &[NodeId]) -> Vec<Arc<Style>> {
-    let mut walk = Walk::new(dom, styler, ROOT_FONT_SIZE);
-    let mut parent = Arc::new(Style::new());
+/// chain without cascading the rest of the document. When `cached` is provided (and already fresh
+/// for `styler`), any clean prefix of `chain` (notably `html` and `body`, which hold theme custom
+/// properties) is reused directly from `cached`.
+pub(crate) fn styles_along(
+    dom: &Dom,
+    styler: &Styler,
+    cached: Option<&Computed>,
+    chain: &[NodeId],
+) -> Vec<Arc<Style>> {
     let mut out = Vec::with_capacity(chain.len());
-    for &node in chain {
-        let styled = walk.styled(node, &parent, Parts::No);
-        parent = styled.style;
-        out.push(Arc::clone(&parent));
+    let mut parent = Arc::new(Style::new());
+    let mut start = 0;
+    if let Some(computed) = cached {
+        let features = styler.features();
+        for &node in chain {
+            let Some(style) = reach::clean_cached_ancestor(dom, features, computed, node) else {
+                break;
+            };
+            parent = Arc::clone(&style);
+            out.push(style);
+            start += 1;
+        }
+    }
+    if start < chain.len() {
+        let root_font_size = cached
+            .filter(|_| start > 0)
+            .map_or(ROOT_FONT_SIZE, |computed| computed.root_font_size(dom));
+        let mut walk = Walk::new(dom, styler, root_font_size);
+        for &node in &chain[start..] {
+            let styled = walk.styled(node, &parent, Parts::No);
+            parent = styled.style;
+            out.push(Arc::clone(&parent));
+        }
     }
     out
 }
@@ -782,6 +609,9 @@ struct Walk<'a> {
     /// (no inline style) came to: they are the same style, worked out once. The parent's style is
     /// held with it, so that its address stays its own.
     shared: HashMap<Shared, (Arc<Style>, Arc<Style>, f32)>,
+    /// What pseudo-element parts with the same host element style and declarations came to
+    /// (for instance a universal `::selection` rule matched on every element).
+    part_shared: HashMap<PartShared, (Arc<Style>, Arc<Style>)>,
 }
 
 /// What a style made by [`Walk::compute`] depends on, for elements with no inline style.
@@ -798,6 +628,15 @@ struct Shared {
     root_font_size: u32,
 }
 
+/// What a pseudo-element style made by [`Walk::part_style_shared`] depends on.
+#[derive(PartialEq, Eq, Hash)]
+struct PartShared {
+    element: usize,
+    rules: Vec<(Rank, usize)>,
+    revert: bool,
+    root_font_size: u32,
+}
+
 /// The computed text of colors and math functions already worked out in a pass.
 #[derive(Default)]
 struct Memo {
@@ -811,7 +650,7 @@ struct Memo {
 struct Styled {
     style: Arc<Style>,
     pointer: bool,
-    parts: Vec<(PseudoElement, Style)>,
+    parts: Vec<(PseudoElement, Arc<Style>)>,
 }
 
 /// Which parts of an element are worked out beside it.
@@ -846,6 +685,7 @@ impl<'a> Walk<'a> {
             memo: Memo::default(),
             pool: HashMap::new(),
             shared: HashMap::new(),
+            part_shared: HashMap::new(),
         }
     }
 
@@ -931,7 +771,7 @@ impl<'a> Walk<'a> {
         matched: Vec<(PseudoElement, Vec<(Rank, &Declaration)>)>,
         wanted: Parts,
         style: &Arc<Style>,
-    ) -> Vec<(PseudoElement, Style)> {
+    ) -> Vec<(PseudoElement, Arc<Style>)> {
         let mut parts = Vec::new();
         for (part, mut declarations) in matched {
             let wanted = match wanted {
@@ -947,25 +787,45 @@ impl<'a> Walk<'a> {
             };
             if wanted {
                 declarations.sort_by_key(|a| a.0);
-                parts.push((part, self.part_style(declarations, style)));
+                parts.push((part, self.part_style_shared(declarations, style)));
             }
         }
         if let Parts::Only(only) = wanted
             && parts.is_empty()
         {
-            parts.push((only, self.part_style(Vec::new(), style)));
+            parts.push((only, self.part_style_shared(Vec::new(), style)));
         }
         parts
     }
 
     /// The style of a part of an element, which inherits from the element and is set by the
-    /// rules written for the part.
-    fn part_style(&mut self, declarations: Vec<(Rank, &Declaration)>, element: &Style) -> Style {
+    /// rules written for the part, shared across elements with the same host style and rules.
+    fn part_style_shared(
+        &mut self,
+        declarations: Vec<(Rank, &Declaration)>,
+        element: &Arc<Style>,
+    ) -> Arc<Style> {
+        let key = PartShared {
+            element: Arc::as_ptr(element) as usize,
+            rules: declarations
+                .iter()
+                .map(|(rank, declaration)| (*rank, std::ptr::from_ref(*declaration) as usize))
+                .collect(),
+            revert: self.styler.revert_layer,
+            root_font_size: self.root_font_size.to_bits(),
+        };
+        if let Some((_, style)) = self.part_shared.get(&key) {
+            return Arc::clone(style);
+        }
         let cascading = Cascading {
             revert: self.styler.revert_layer,
             ..Cascading::default()
         };
-        self.compute(declarations, element, cascading).0
+        let made = self.compute(declarations, element, cascading).0;
+        let style = intern(&mut self.pool, made);
+        self.part_shared
+            .insert(key, (Arc::clone(element), Arc::clone(&style)));
+        style
     }
 
     /// The style `matched`, lowest rank first, makes over what is `inherited`, with the size of
