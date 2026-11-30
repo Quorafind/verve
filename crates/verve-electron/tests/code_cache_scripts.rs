@@ -263,11 +263,91 @@ fn a_damaged_pack_is_refused_and_the_scripts_run_from_their_source() {
 }
 
 #[test]
-fn a_script_that_declares_a_global_is_not_kept() {
+fn scripts_with_global_declarations_hit_the_cache_and_preserve_semantics() {
     let dir = cache_dir("global");
-    // A top-level `var` is made by parsing the script, which code read back would not do.
-    const DECLARES: &str = "var declared = 41; window.out = { sum: declared + 1 };";
-    let site = site(&["declares.js"], &[("declares.js", DECLARES)]);
+    const VARS: &str = "var base = 20; function double(x) { return x * 2; }";
+    const LEXS: &str = "let extra = 2; class Holder { constructor(v) { this.v = v; } }";
+    const USE: &str = "window.out = { sum: new Holder(double(base) + extra).v };";
+    let site = site(
+        &["vars.js", "lexs.js", "use.js"],
+        &[("vars.js", VARS), ("lexs.js", LEXS), ("use.js", USE)],
+    );
+    let (plain, _) = load(None, &site, PAGE);
+    assert_eq!(plain, r#"{"sum":42}"#);
+
+    let (first, stats) = load(Some(&dir), &site, PAGE);
+    let stats = stats.expect("a cache is set");
+    assert_eq!(first, plain);
+    assert_eq!(
+        (
+            stats.script_hits,
+            stats.script_misses,
+            stats.script_stored,
+            stats.script_skipped
+        ),
+        (0, 3, 3, 0),
+        "first run: {stats:?}"
+    );
+
+    let (second, stats) = load(Some(&dir), &site, PAGE);
+    let stats = stats.expect("a cache is set");
+    assert_eq!(second, plain);
+    assert_eq!(
+        (
+            stats.script_hits,
+            stats.script_misses,
+            stats.script_stored,
+            stats.script_skipped
+        ),
+        (3, 0, 0, 0),
+        "second run: {stats:?}"
+    );
+    assert_eq!(stats.script_refused, 0, "{stats:?}");
+
+    // A damaged cached script with global lexicals must not leak withdrawn bindings into the
+    // realm before falling back to source parsing.
+    let pack = pack_in(&dir);
+    let mut damaged = std::fs::read(&pack).expect("the pack");
+    let last = damaged.len() - 1;
+    damaged[last] ^= 0x5a;
+    std::fs::write(&pack, &damaged).expect("damaged pack");
+    let (repaired, stats) = load(Some(&dir), &site, PAGE);
+    let stats = stats.expect("a cache is set");
+    assert_eq!(repaired, plain);
+    assert_eq!(stats.script_refused, 1, "{stats:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cached_global_lexical_redeclaration_still_throws_syntax_error() {
+    let dir = cache_dir("lex-dup");
+    const FIRST: &str = "let shared = 1; window.out = { ok: shared, errs: [] }; \
+        window.addEventListener('error', (e) => window.out.errs.push(e.message));";
+    const SECOND: &str = "let shared = 2; window.out.ranSecond = true;";
+    // Cache FIRST on its own first so its cached entry exists before SECOND runs.
+    let one = site(&["first.js"], &[("first.js", FIRST)]);
+    load(Some(&dir), &one, PAGE);
+
+    let both = site(
+        &["first.js", "second.js"],
+        &[("first.js", FIRST), ("second.js", SECOND)],
+    );
+    let (out, stats) = load(Some(&dir), &both, PAGE);
+    let stats = stats.expect("a cache is set");
+    assert!(
+        out.contains("SyntaxError") && !out.contains("ranSecond"),
+        "expected redeclaration SyntaxError: {out}"
+    );
+    assert_eq!(stats.script_hits, 1, "first.js hit cache: {stats:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_non_strict_script_with_annex_b_block_function_is_skipped() {
+    let dir = cache_dir("annex-b");
+    const ANNEX_B: &str =
+        "if (true) { function hoisted() { return 42; } } window.out = { sum: hoisted() };";
+    let site = site(&["annex.js"], &[("annex.js", ANNEX_B)]);
     for run in 0..2 {
         let (out, stats) = load(Some(&dir), &site, PAGE);
         let stats = stats.expect("a cache is set");
