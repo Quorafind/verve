@@ -736,3 +736,7 @@ No new crate. The cap (41,943,040) leaves 2,737,152 bytes.
 - **Merged tree** (7f0bbc085): 39,277,056 bytes (+71,168 over 93df767e3).
 
 No new crate. The cap (41,943,040) leaves 2,665,984 bytes.
+
+## P46 phase 3b: background JIT compilation
+
+`electron/p46-jit-bg` (merged as `4c608eafc` on `9d544d7c2`): the release `electron.exe` of its tested tree (`7d6a8e37e`) is 39,297,024 bytes, +19,968 bytes over `7f0bbc085` (39,277,056): the lazily spawned `boa-jit` worker thread, `CompileInput`/`CompiledBytes` snapshotting and `AtomicUsize` in-flight tracking in `boa_engine`, and `VERVE_JIT_BACKGROUND` in `verve`. No new crate. The cap (41,943,040) leaves 2,646,016 bytes.
