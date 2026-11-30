@@ -563,6 +563,16 @@ struct Generated {
     anchors: Vec<NodeId>,
 }
 
+/// Whether `verve-layout` builds or paints boxes from `part`. Non-generated pseudo-elements
+/// such as `::selection`, `::placeholder`, `::first-line`, `::first-letter`, `::backdrop`, and
+/// `::-webkit-scrollbar*` do not produce layout boxes here and must not force a full relayout.
+fn is_generated_part(part: PseudoElement) -> bool {
+    matches!(
+        part,
+        PseudoElement::Before | PseudoElement::After | PseudoElement::Marker
+    )
+}
+
 /// What the generated boxes that changed between `old` and `new` need: a repaint of the box where
 /// the box's style moved in its looks only (the colour of an outside marker, the background of
 /// a `::after` a `:hover` changes), a reread of the lines where it is the content of a block that
@@ -572,15 +582,17 @@ fn generated_changes(old: &Snapshot, new: &Snapshot, tree: &BoxTree) -> Option<G
     if Arc::ptr_eq(&old.pseudo, &new.pseudo) {
         return Some(found);
     }
-    if old.pseudo.len() != new.pseudo.len() {
-        return None;
-    }
+    let mut old_generated = 0usize;
     for (key, before) in old.pseudo.iter() {
+        let (node, part) = *key;
+        if !is_generated_part(part) {
+            continue;
+        }
+        old_generated += 1;
         let after = new.pseudo.get(key)?;
         if before == after {
             continue;
         }
-        let (node, part) = *key;
         if before.content != after.content {
             return None;
         }
@@ -611,8 +623,16 @@ fn generated_changes(old: &Snapshot, new: &Snapshot, tree: &BoxTree) -> Option<G
                     (_, None) => found.anchors.push(node),
                 }
             }
-            _ => return None,
+            _ => {}
         }
+    }
+    let new_generated = new
+        .pseudo
+        .keys()
+        .filter(|(_, part)| is_generated_part(*part))
+        .count();
+    if new_generated != old_generated {
+        return None;
     }
     found.anchors.sort_unstable();
     found.anchors.dedup();
@@ -623,6 +643,10 @@ fn generated_changes(old: &Snapshot, new: &Snapshot, tree: &BoxTree) -> Option<G
 /// marker is no part of the lines, so its colour is read when it is painted) and what a box's
 /// repaint covers.
 fn paints_only(before: &verve_dom::css::Style, after: &verve_dom::css::Style) -> bool {
+    if std::ptr::eq(before, after) {
+        return true;
+    }
+    let (before, after) = (before.plain(), after.plain());
     before
         .iter()
         .filter(|(name, value)| after.get(*name) != Some(*value))

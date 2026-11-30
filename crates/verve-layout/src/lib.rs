@@ -13,6 +13,8 @@ mod controls;
 mod display_list;
 mod edit;
 mod engine;
+mod engine_helpers;
+mod engine_query;
 mod flow;
 pub mod fonts;
 mod geometry;
