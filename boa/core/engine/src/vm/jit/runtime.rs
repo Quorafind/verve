@@ -22,7 +22,7 @@ use std::{
     ops::ControlFlow,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     ptr,
-    sync::atomic::AtomicBool,
+    sync::atomic::AtomicU8,
 };
 
 use crate::{
@@ -47,8 +47,10 @@ pub(crate) struct JitState {
     pub(crate) regs: *mut JsValue,
     /// The frame, in the VM's frames. Helpers update it when the frames move.
     frame: *mut CallFrame,
-    /// The flag another thread sets to interrupt the run, or null if there is none.
-    interrupt: *const AtomicBool,
+    /// The word other threads set to interrupt the run or ask for a sample of the stack, or
+    /// null if there is none: compiled code leaves for the safe point that serves them when it
+    /// is not zero.
+    interrupt: *const AtomicU8,
     /// `RuntimeLimits::loop_iteration_limit`.
     loop_limit: u64,
     pub(super) context: *mut Context,
@@ -309,10 +311,13 @@ impl Drop for Nesting {
     }
 }
 
-/// The frame on top, the interrupt flag, and the loop limit, for compiled code.
-fn frame_state(vm: &mut Vm) -> (*mut CallFrame, *const AtomicBool, u64) {
+/// The frame on top, the interrupt and sample flags, and the loop limit, for compiled code.
+fn frame_state(vm: &mut Vm) -> (*mut CallFrame, *const AtomicU8, u64) {
     let frame = ptr::from_mut(vm.frame_mut());
-    let interrupt = vm.interrupt.as_deref().map_or(ptr::null(), ptr::from_ref);
+    let interrupt = vm
+        .requests
+        .as_deref()
+        .map_or(ptr::null(), |requests| ptr::from_ref(&requests.flags));
     (frame, interrupt, vm.runtime_limits.loop_iteration_limit())
 }
 

@@ -58,6 +58,7 @@ mod import_map;
 mod indexeddb;
 mod intl;
 pub mod isolate;
+pub mod js_profile;
 pub mod messaging;
 mod module_hooks;
 mod modules;

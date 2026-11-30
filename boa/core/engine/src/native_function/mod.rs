@@ -377,6 +377,7 @@ pub(crate) fn native_function_call(
         function.call(&this, &args, context)
     }
     .map_err(|err| err.inject_realm(context.realm().clone()));
+    context.sample_native_return();
 
     context.vm.native_active_function = None;
     context.swap_realm(&mut realm);
@@ -459,6 +460,7 @@ fn native_function_construct(
                 }
             }
         });
+    context.sample_native_return();
 
     context.vm.native_active_function = None;
     context.swap_realm(&mut realm);
