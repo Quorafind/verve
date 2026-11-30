@@ -724,3 +724,15 @@ go behind a cargo feature that measurement builds turn on (R4). No new crate. Th
   39,205,888.
 
 No new crate. The cap (41,943,040) leaves 2,737,152 bytes.
+
+## P46 phase 2a round 6 and phase 3a: shared custom properties, the JS profiler
+
+- **2a round 6, shared inherited custom properties** (`electron/p46-cascade2`, merged 1e0366973): tested alone on 93df767e3
+  (39,205,888 bytes), 39,217,664 bytes, +11,776: `Style` becomes a struct with copy-on-write `Arc` inherited custom properties and a
+  touched-keys list.
+- **3a, the JS sampling profiler** (`electron/p46-js-profile`, merged 7f0bbc085): tested alone on 93df767e3, 39,265,280 bytes, +59,392:
+  safe-point sampling in Boa (interpreter + JIT) and `VERVE_JS_PROFILE` folded/top writers in `verve`, `verve-electron` and `verve-gpui`
+  (compiled in, off at run time; candidate for the R4 profiling feature alongside P42/P46 tracing).
+- **Merged tree** (7f0bbc085): 39,277,056 bytes (+71,168 over 93df767e3).
+
+No new crate. The cap (41,943,040) leaves 2,665,984 bytes.
