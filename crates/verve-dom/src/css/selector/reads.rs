@@ -1,8 +1,12 @@
 //! What a selector reads beside its own element: what comes after it among its siblings, and
 //! what its ancestors must have.
 
-use super::{Combinator, Compound, Pseudo, Selector};
+use std::collections::HashMap;
+
+use super::{Combinator, Compound, MatchContext, MatchMemo, Pseudo, Selector};
 use crate::css::scope::Reach;
+use crate::css::styler::RuleKey;
+use crate::dom::{Dom, NodeId};
 
 /// What a compound asks of the siblings after its element.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18,6 +22,11 @@ enum Reads {
 }
 
 impl Compound {
+    #[inline]
+    pub(in crate::css) fn classes(&self) -> &[String] {
+        &self.classes
+    }
+
     fn reads_after(&self) -> Reads {
         let mut out = Reads::No;
         let mut note = |reads: Reads| {
@@ -112,5 +121,116 @@ impl Selector {
     /// How many compounds the selector has.
     pub(in crate::css) fn part_count(&self) -> usize {
         self.parts.len()
+    }
+
+    /// What the subject must be — an id, `:root`, the rarest class, a tag, an attribute — for
+    /// an index of rules to file it under.
+    pub(in crate::css) fn key_with(&self, class_freq: &HashMap<&str, usize>) -> RuleKey {
+        let Some((subject, _)) = self.parts.first() else {
+            return RuleKey::Any;
+        };
+        if let Some(id) = &subject.id {
+            return RuleKey::Id(id.clone());
+        }
+        if subject.pseudo.iter().any(|p| matches!(p, Pseudo::Root)) {
+            return RuleKey::Root;
+        }
+        if let Some(class) = subject
+            .classes
+            .iter()
+            .min_by_key(|c| class_freq.get(c.as_str()).copied().unwrap_or(usize::MAX))
+        {
+            return RuleKey::Class(class.clone());
+        }
+        if let Some(tag) = &subject.tag {
+            return RuleKey::Tag(tag.clone());
+        }
+        if let Some(attr) = subject.attrs.first() {
+            return RuleKey::Attr(attr.name.clone());
+        }
+        RuleKey::Any
+    }
+
+    /// Whether the combinators before the subject contain at most one backtracking axis
+    /// (`Descendant` or `Subsequent`), so matching needs neither heap allocation nor state memo.
+    pub(super) fn is_simple_chain(&self) -> bool {
+        let mut axes = 0u8;
+        for (_, combinator) in &self.parts[..self.parts.len().saturating_sub(1)] {
+            if matches!(
+                combinator,
+                Combinator::Descendant | Combinator::Subsequent | Combinator::None
+            ) {
+                axes += 1;
+                if axes > 1 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Matches parts `part + 1..` starting from `at` (which already matched `parts[part]`),
+    /// without allocating a stack or touching `memo.states`.
+    pub(super) fn match_simple_from(
+        &self,
+        dom: &Dom,
+        mut at: NodeId,
+        mut part: usize,
+        matching: &MatchContext,
+        memo: &mut MatchMemo,
+    ) -> bool {
+        let last = self.parts.len() - 1;
+        while part < last {
+            let next_part = part + 1;
+            match self.parts[part].1 {
+                Combinator::Child => {
+                    let Some(next) = self.step_out(dom, at, part) else {
+                        return false;
+                    };
+                    if !self.parts[next_part].0.matches(dom, next, matching, memo) {
+                        return false;
+                    }
+                    at = next;
+                    part = next_part;
+                }
+                Combinator::Next => {
+                    let Some(next) = dom.sibling(at, -1, true) else {
+                        return false;
+                    };
+                    if !self.parts[next_part].0.matches(dom, next, matching, memo) {
+                        return false;
+                    }
+                    at = next;
+                    part = next_part;
+                }
+                Combinator::Descendant | Combinator::None => {
+                    let mut cur = self.step_out(dom, at, part);
+                    while let Some(node) = cur {
+                        if self.parts[next_part].0.matches(dom, node, matching, memo)
+                            && (next_part == last
+                                || self.match_simple_from(dom, node, next_part, matching, memo))
+                        {
+                            return true;
+                        }
+                        cur = self.step_out(dom, node, next_part);
+                    }
+                    return false;
+                }
+                Combinator::Subsequent => {
+                    let mut cur = dom.sibling(at, -1, true);
+                    while let Some(node) = cur {
+                        if self.parts[next_part].0.matches(dom, node, matching, memo)
+                            && (next_part == last
+                                || self.match_simple_from(dom, node, next_part, matching, memo))
+                        {
+                            return true;
+                        }
+                        cur = dom.sibling(node, -1, true);
+                    }
+                    return false;
+                }
+            }
+        }
+        true
     }
 }

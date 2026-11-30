@@ -11,10 +11,11 @@ use super::layer;
 use super::profile;
 use super::pseudo::PseudoElement;
 use super::selector::{
-    Compound, MatchCache, MatchContext, Parser, Pseudo, Selector, SelectorError, SelectorList,
+    Compound, MatchCache, MatchContext, MatchMemo, Parser, Pseudo, Selector, SelectorError,
+    SelectorList,
 };
 use super::sheet::Declaration;
-use super::styler::Styler;
+use super::styler::{BucketEntry, Styler};
 use crate::dom::{Dom, NodeId};
 
 /// How far a compound's subject reaches beyond the tree its sheet is in.
@@ -68,7 +69,7 @@ fn host_context_matches(
     host: NodeId,
     list: &SelectorList,
     matching: &MatchContext,
-    cache: &mut MatchCache,
+    cache: &mut MatchMemo,
 ) -> bool {
     std::iter::successors(Some(host), |node| dom.parent(*node)).any(|node| {
         dom.get(node).is_some_and(|n| n.is_element())
@@ -86,7 +87,7 @@ impl Pseudo {
         id: NodeId,
         aside: Aside,
         matching: &MatchContext,
-        cache: &mut MatchCache,
+        cache: &mut MatchMemo,
     ) -> bool {
         match self {
             Self::Slotted(_) => aside == Aside::Slotted,
@@ -122,7 +123,7 @@ impl Compound {
         dom: &Dom,
         id: NodeId,
         matching: &MatchContext,
-        cache: &mut MatchCache,
+        cache: &mut MatchMemo,
     ) -> Option<bool> {
         let pseudo = |wanted: fn(&Pseudo) -> bool| self.pseudo.iter().find(|p| wanted(p));
         match self.reach {
@@ -161,40 +162,51 @@ impl Compound {
 #[derive(Clone, Default)]
 pub(super) struct ScopeIndex {
     /// The `:host` rules of each shadow root's sheets, by the root.
-    host_rules: HashMap<NodeId, Vec<(usize, usize)>>,
+    host_rules: HashMap<NodeId, Vec<BucketEntry>>,
     /// The `::slotted` rules of each shadow root's sheets, by the root.
-    slotted_rules: HashMap<NodeId, Vec<(usize, usize)>>,
+    slotted_rules: HashMap<NodeId, Vec<BucketEntry>>,
     /// The `::part` rules, which reach into a shadow tree from outside.
-    part_rules: Vec<(usize, usize)>,
+    part_rules: Vec<BucketEntry>,
 }
 
 impl ScopeIndex {
-    /// Files selector `rule.1` of the rule `rule.0`, from a sheet in `tree`, by how far it reaches.
-    pub(super) fn add(&mut self, tree: NodeId, rule: (usize, usize), reach: Reach) {
+    /// Files `entry`, from a sheet in `tree`, by how far it reaches.
+    pub(super) fn add(&mut self, tree: NodeId, entry: BucketEntry, reach: Reach) {
         match reach {
-            Reach::Host => self.host_rules.entry(tree).or_default().push(rule),
-            Reach::Slotted => self.slotted_rules.entry(tree).or_default().push(rule),
-            Reach::Part => self.part_rules.push(rule),
+            Reach::Host => self.host_rules.entry(tree).or_default().push(entry),
+            Reach::Slotted => self.slotted_rules.entry(tree).or_default().push(entry),
+            Reach::Part => self.part_rules.push(entry),
             Reach::Own => {}
         }
     }
 
-    /// The rules written in other trees that could apply to `id`: `::part` ones if it is in a
-    /// shadow tree, the `:host` ones of the tree it hosts, the `::slotted` ones of the slot
-    /// it is assigned to.
-    pub(super) fn extra_candidates(&self, dom: &Dom, id: NodeId) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        if dom.shadow_host(dom.root_of(id)).is_some() {
-            out.extend(self.part_rules.iter().copied());
+    #[inline]
+    pub(super) fn has_any(&self) -> bool {
+        !self.part_rules.is_empty() || !self.host_rules.is_empty() || !self.slotted_rules.is_empty()
+    }
+
+    /// Visits the slices of cross-tree rules that could apply to `id` without allocating.
+    pub(super) fn for_each_extra(
+        &self,
+        dom: &Dom,
+        id: NodeId,
+        mut emit: impl FnMut(&[BucketEntry]),
+    ) {
+        if !self.part_rules.is_empty() && dom.shadow_host(dom.root_of(id)).is_some() {
+            emit(&self.part_rules);
         }
-        let hosted = dom.shadow_root(id);
-        let slotted = dom.assigned_slot(id).map(|slot| dom.root_of(slot));
-        let by_root = |rules: &HashMap<NodeId, Vec<(usize, usize)>>, root: Option<NodeId>| {
-            root.and_then(|root| rules.get(&root)).cloned()
-        };
-        out.extend(by_root(&self.host_rules, hosted).unwrap_or_default());
-        out.extend(by_root(&self.slotted_rules, slotted).unwrap_or_default());
-        out
+        if !self.host_rules.is_empty()
+            && let Some(hosted) = dom.shadow_root(id)
+            && let Some(list) = self.host_rules.get(&hosted)
+        {
+            emit(list);
+        }
+        if !self.slotted_rules.is_empty()
+            && let Some(slot) = dom.assigned_slot(id)
+            && let Some(list) = self.slotted_rules.get(&dom.root_of(slot))
+        {
+            emit(list);
+        }
     }
 }
 
@@ -276,29 +288,47 @@ impl<'a> Matched<'a> {
 }
 
 /// The declarations of the rules that match `id`, with those written for a part of it kept
-/// apart.
+/// apart. When `want_parts` is false, pseudo-element rules are skipped completely.
 pub(super) fn matched_rules<'a>(
     dom: &Dom,
     styler: &'a Styler,
     id: NodeId,
+    want_parts: bool,
     cache: &mut MatchCache,
 ) -> Matched<'a> {
     let mut matched = Matched::default();
     let matching = MatchContext::default();
     let tree = dom.root_of(id);
-    let mut above = None;
-    for (index, k) in styler.candidates(dom, id, tree) {
-        let entry = &styler.rules[index];
-        let selector = &entry.rule.selectors.0[k];
-        // A rule that needs an ancestor the element has none of is turned down without looking.
-        let required = &entry.required[k];
-        if !required.is_empty() {
-            let bloom = *above.get_or_insert_with(|| cache.ancestors.of(dom, id));
-            if !required.iter().all(|token| bloom.may_have(*token)) {
-                continue;
-            }
+    let same_tree = styler.is_single_tree(tree);
+    let MatchCache { memo, ancestors } = cache;
+    let bloom = styler.uses_ancestors().then(|| ancestors.of(dom, id));
+    styler.for_each_candidate(dom, id, |cand, from_scope| {
+        if !want_parts && cand.is_pseudo() {
+            return;
         }
-        if selector.matches_cached(dom, id, &matching, cache) {
+        // Reject rules requiring an ancestor absent from `bloom` directly from the inline bucket
+        // entry, before chasing into `styler.rules`.
+        if let Some(bloom) = bloom
+            && cand.has_req()
+            && !bloom.may_have_bits(cand.bit0(), cand.bit1())
+        {
+            return;
+        }
+        let entry = &styler.rules[cand.rule as usize];
+        if !from_scope && !same_tree && cand.is_author() && entry.tree != tree {
+            return;
+        }
+        let k = cand.selector as usize;
+        if let Some(bloom) = bloom
+            && cand.has_multi_req()
+            && !entry.rule.required[k][1..]
+                .iter()
+                .all(|token| bloom.may_have(*token))
+        {
+            return;
+        }
+        let selector = &entry.rule.selectors.0[k];
+        if selector.matches_cached(dom, id, &matching, memo) {
             profile::count(profile::Counter::Matched, 1);
             let specificity = selector.specificity();
             // The tree a declaration comes from decides between it and one from another tree.
@@ -317,14 +347,14 @@ pub(super) fn matched_rules<'a>(
                 };
                 declarations.push((rank, declaration));
             }
-        } else if entry.rule.pointer && !matched.pointer {
-            // Would the pointer on it make this rule apply?
+        } else if cand.is_pointer() && !matched.pointer {
+            // Would the pointer on it make this selector apply?
             let probe = MatchContext {
                 scope: None,
                 hover_probe: Some(id),
             };
             matched.pointer = selector.matches_with(dom, id, &probe);
         }
-    }
+    });
     matched
 }
