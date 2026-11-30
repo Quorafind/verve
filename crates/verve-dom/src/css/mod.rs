@@ -62,6 +62,7 @@ mod layer;
 mod logical;
 mod media;
 mod memory;
+pub(crate) mod offset_parent;
 pub mod profile;
 mod pseudo;
 mod scope;

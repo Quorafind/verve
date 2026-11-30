@@ -171,6 +171,9 @@ pub struct State {
     /// Answers `client*` and `offset*` of an element, if the page's layout can
     /// ([`crate::Document::set_geometry_provider`]).
     pub geometry_hook: Option<crate::layout_provider::GeometryHook>,
+    /// Whether `offsetParent` is resolved from DOM and computed styles along the ancestor chain
+    /// without forcing layout ([`crate::Document::set_style_offset_parent`]).
+    pub style_offset_parent: bool,
     /// Answers the value bytes of a text field under a point, if the page's layout can
     /// ([`crate::Document::set_field_position_provider`]).
     pub field_hook: Option<crate::layout_provider::FieldHook>,
@@ -314,6 +317,7 @@ impl State {
             layout_hook: None,
             range_hook: None,
             geometry_hook: None,
+            style_offset_parent: false,
             position_hook: None,
             hit_hook: None,
             field_hook: None,

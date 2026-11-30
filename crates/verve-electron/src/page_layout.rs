@@ -88,6 +88,7 @@ impl PageLayout {
                 offset: engine.offset_box(node),
             }
         })));
+        document.set_style_offset_parent(true);
         // A range's boxes come from the same lines. The provider is asked after the layout is up
         // to date, and is not called while the engine is being updated.
         let ranges = Rc::clone(&engine);
