@@ -100,15 +100,28 @@ impl Impact {
                 Impact::Layout
             };
         };
-        let moved = before
-            .iter()
-            .filter(|(name, value)| after.get(*name) != Some(*value))
-            .map(|(name, _)| name)
-            .chain(after.keys().filter(|name| !before.contains_key(*name)));
-        moved
-            .map(|name| Impact::of(name))
-            .max()
-            .unwrap_or(Impact::None)
+        if std::ptr::eq(before, after) {
+            return Impact::None;
+        }
+        let (before, after) = (before.plain(), after.plain());
+        let mut worst = Impact::None;
+        for (name, value) in before {
+            if after.get(name) != Some(value) {
+                worst = worst.max(Impact::of(name));
+                if worst == Impact::Layout {
+                    return Impact::Layout;
+                }
+            }
+        }
+        for name in after.keys() {
+            if !before.contains_key(name) {
+                worst = worst.max(Impact::of(name));
+                if worst == Impact::Layout {
+                    return Impact::Layout;
+                }
+            }
+        }
+        worst
     }
 }
 

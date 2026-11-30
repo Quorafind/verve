@@ -59,6 +59,16 @@ pub struct Geometry {
     pub offset: Option<OffsetBox>,
 }
 
+/// The boxes of an element inside an inline `<svg>`, resolved on demand so geometry queries on
+/// ordinary HTML elements do not pay to serialize and measure SVG drawings.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SvgBox {
+    /// Border box in viewport coordinates (`getBoundingClientRect` / `getClientRects`).
+    pub client: Option<Rect>,
+    /// Local bounding box in the drawing's own units (`getBBox`).
+    pub bbox: Option<Rect>,
+}
+
 /// An element's place for `offset*`: its `offsetParent` and its border box relative to that
 /// parent's padding edge, in layout coordinates, which have neither `transform`s nor the
 /// scrolling of any box between the two (a sticky box's push is in them). Unrounded.
@@ -80,6 +90,11 @@ pub struct OffsetBox {
 pub type GeometryProvider = Box<dyn Fn(NodeId) -> Geometry>;
 
 pub(crate) type GeometryHook = Rc<dyn Fn(NodeId) -> Geometry>;
+
+/// Answers the viewport and local boxes of an element inside an inline `<svg>` on demand.
+pub type SvgProvider = Box<dyn Fn(NodeId) -> SvgBox>;
+
+pub(crate) type SvgHook = Rc<dyn Fn(NodeId) -> SvgBox>;
 
 /// Lays the document out for an [`Update`].
 pub type LayoutProvider = Box<dyn FnMut(&Update) -> Layout>;
@@ -171,6 +186,13 @@ impl Document {
     pub fn set_geometry_provider(&self, provider: Option<GeometryProvider>) {
         self.state.borrow_mut().geometry_hook =
             provider.map(|provider| Rc::from(provider) as GeometryHook);
+    }
+
+    /// Makes `provider` the one that resolves `getBBox` and inner-element `getBoundingClientRect`
+    /// for inline `<svg>` elements on demand after the layout is brought up to date. `None` takes
+    /// it away.
+    pub fn set_svg_provider(&self, provider: Option<SvgProvider>) {
+        self.state.borrow_mut().svg_hook = provider.map(|provider| Rc::from(provider) as SvgHook);
     }
 
     /// Resolves `HTMLElement.offsetParent` from DOM structure and computed styles along the
