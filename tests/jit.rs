@@ -51,11 +51,19 @@ fn compiled_and_interpreted_runs_agree() {
         (before.compiled, before.entries)
     );
 
+    let expected_mix = verve::print(&interpreted.eval("mix(10000)").expect("mix runs"));
+
     for threshold in [0, 50, 1000] {
         let mut compiled = Runtime::new();
         compiled.set_jit_enabled(true);
         compiled.jit_options_mut().threshold = threshold;
         assert_eq!(eval(&mut compiled), expected, "threshold {threshold}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while compiled.jit_stats().entries == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let value = compiled.eval("mix(10000)").expect("mix runs");
+            assert_eq!(verve::print(&value), expected_mix, "threshold {threshold}");
+        }
         let stats = compiled.jit_stats();
         assert!(
             stats.compiled >= 1 && stats.entries >= 1,
@@ -112,5 +120,60 @@ fn verve_run_obeys_the_environment() {
     let off = run(&[("VERVE_JIT", "0")]);
     assert_eq!(run(&[]), off);
     assert_eq!(run(&[("VERVE_JIT_THRESHOLD", "0")]), off);
+    assert_eq!(run(&[("VERVE_JIT_BACKGROUND", "0")]), off);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_jit_compiles_without_blocking_and_agrees() {
+    let mut rt = Runtime::new();
+    rt.set_jit_enabled(true);
+    rt.jit_options_mut().threshold = 50;
+    rt.jit_options_mut().background = true;
+    rt.eval(
+        "function work(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i * 3) | 0; return s; }",
+    )
+    .expect("defines work");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rt.jit_stats().entries == 0 && std::time::Instant::now() < deadline {
+        let v = rt.eval("work(400)").expect("runs");
+        assert_eq!(verve::print(&v), "239400");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let stats = rt.jit_stats();
+    assert!(
+        stats.compiled >= 1 && stats.entries >= 1,
+        "background JIT should compile and enter hot function: {stats:?}"
+    );
+}
+
+#[test]
+fn background_jit_does_not_leak_in_flight_slots_for_one_shot_functions() {
+    let mut rt = Runtime::new();
+    rt.set_jit_enabled(true);
+    rt.jit_options_mut().threshold = 50;
+    rt.jit_options_mut().background = true;
+    // Trigger more than MAX_IN_FLIGHT (16) one-shot hot functions that are never called again.
+    for i in 0..24 {
+        let code = format!(
+            "function once_{i}(n) {{ let s = 0; for (let k = 0; k < n; k++) s = (s + k + {i}) | 0; return s; }} once_{i}(60);"
+        );
+        rt.eval(&code).expect("one-shot hot function runs");
+    }
+    rt.eval(
+        "function tail(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i * 5) | 0; return s; }",
+    )
+    .expect("defines tail");
+    let before = rt.jit_stats().entries;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rt.jit_stats().entries == before && std::time::Instant::now() < deadline {
+        let v = rt.eval("tail(400)").expect("runs tail");
+        assert_eq!(verve::print(&v), "399000");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        rt.jit_stats().entries > before,
+        "tail should still compile after unpolled one-shot functions: {:?}",
+        rt.jit_stats()
+    );
 }
