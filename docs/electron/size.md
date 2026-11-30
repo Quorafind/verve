@@ -752,3 +752,7 @@ No new crate. The cap (41,943,040) leaves 2,665,984 bytes.
 ## P46 phase 3e: DirectWrite read-only system font lookup
 
 `electron/p46-font-lookup` (merged as `49379e7c7` on `680ef6f9d`): the release `electron.exe` of its tested tree (`dbea7fbd9`) is 39,318,528 bytes, +2,048 bytes over `0a946b3c5` (39,316,480): `verve_gpui::dwrite_fonts` querying an isolated `IDWriteFontSet` with `checkForUpdates = FALSE` and caching the missing-family sentinel id in `GpuiMeasurer`. No new crate. The cap (41,943,040) leaves 2,624,512 bytes.
+
+## P46 phase 3f: incremental cascade, transition fast path, and `offsetParent` cache prefix
+
+`electron/p46-cascade-fast` (merged as `cad5281e5` on `f81c14a76`): the release `electron.exe` of its tested tree (`20ac7d13c`) is 39,330,304 bytes, +11,776 bytes over `49379e7c7` (39,318,528): shared `Pass` caches across refresh roots, pseudo-element style caching and `Arc::ptr_eq` short-circuit for non-generated pseudos, subject-filtered `:has()`/`:empty` reachability (`css/reach.rs`), clean cached ancestor prefix reuse in `cascade::styles_along`, cached custom-map hash rejection in `Style::eq`, and `AnimationStore` zero-allocation fast paths for nodes without active/configured transitions or animations. No new crate. The cap (41,943,040) leaves 2,612,736 bytes.
