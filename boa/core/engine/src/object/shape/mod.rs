@@ -245,6 +245,36 @@ impl Shape {
             Inner::Unique(shape) => shape.to_addr_usize(),
         }
     }
+
+    /// Returns `true` if both shapes refer to the exact same underlying shape node.
+    #[inline]
+    #[must_use]
+    pub(crate) fn same_identity(&self, other: &Self) -> bool {
+        match (&self.inner, &other.inner) {
+            (Inner::Shared(a), Inner::Shared(b)) => a.to_addr_usize() == b.to_addr_usize(),
+            (Inner::Unique(a), Inner::Unique(b)) => a.to_addr_usize() == b.to_addr_usize(),
+            _ => false,
+        }
+    }
+
+    /// Appends enumerable string keys of this shape in insertion order.
+    #[inline]
+    pub(crate) fn collect_enumerable_string_keys(&self, out: &mut Vec<crate::JsString>) {
+        match &self.inner {
+            Inner::Shared(shape) => shape.collect_enumerable_string_keys(out),
+            Inner::Unique(shape) => shape.collect_enumerable_string_keys(out),
+        }
+    }
+
+    /// Returns whether this shape contains any enumerable string key.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_enumerable_string_key(&self) -> bool {
+        match &self.inner {
+            Inner::Shared(shape) => shape.has_enumerable_string_key(),
+            Inner::Unique(shape) => shape.has_enumerable_string_key(),
+        }
+    }
 }
 
 impl From<UniqueShape> for Shape {

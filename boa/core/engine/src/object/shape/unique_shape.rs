@@ -242,6 +242,18 @@ impl UniqueShape {
         self.property_table().borrow().keys()
     }
 
+    /// Appends enumerable string keys in insertion order.
+    pub(crate) fn collect_enumerable_string_keys(&self, out: &mut Vec<crate::JsString>) {
+        let table = self.property_table().borrow();
+        table.collect_enumerable_string_keys_n(table.keys.len() as u32, out);
+    }
+
+    /// Returns whether this shape contains any enumerable string property.
+    pub(crate) fn has_enumerable_string_key(&self) -> bool {
+        let table = self.property_table().borrow();
+        table.has_enumerable_string_key_n(table.keys.len() as u32)
+    }
+
     /// Return location in memory of the [`UniqueShape`].
     pub(crate) fn to_addr_usize(&self) -> usize {
         let ptr: *const _ = self.inner.as_ref();
