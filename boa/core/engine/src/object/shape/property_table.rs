@@ -1,4 +1,5 @@
 use crate::{
+    JsString,
     object::shape::slot::{Slot, SlotAttributes},
     property::PropertyKey,
 };
@@ -44,6 +45,25 @@ impl PropertyTableInner {
             )
             .cloned()
             .collect()
+    }
+
+    /// Appends the enumerable string keys among the first `n` properties, in insertion order.
+    pub(crate) fn collect_enumerable_string_keys_n(&self, n: u32, out: &mut Vec<JsString>) {
+        for (key, slot) in self.keys.iter().take(n as usize) {
+            if slot.attributes.contains(SlotAttributes::ENUMERABLE)
+                && let PropertyKey::String(s) = key
+            {
+                out.push(s.clone());
+            }
+        }
+    }
+
+    /// Returns whether any of the first `n` properties is an enumerable string key.
+    pub(crate) fn has_enumerable_string_key_n(&self, n: u32) -> bool {
+        self.keys.iter().take(n as usize).any(|(key, slot)| {
+            slot.attributes.contains(SlotAttributes::ENUMERABLE)
+                && matches!(key, PropertyKey::String(_))
+        })
     }
 
     /// Returns a new table with `n` cloned properties.

@@ -375,18 +375,25 @@ fn a_scan_keeps_the_widened_subject_only_while_it_runs() {
     }
 
     run_test_actions([
-        TestAction::run("const re = /a/g; const subject = 'aXaY';"),
+        // Short Latin-1 subjects (<= STACK_WIDEN_MAX) widen on the stack without populating WIDENED.
+        TestAction::run("const shortRe = /a/g; const shortSubject = 'aXaY';"),
+        TestAction::assert("shortRe.exec(shortSubject) !== null && shortRe.lastIndex === 1"),
+        TestAction::inspect_context(|context| {
+            assert!(!widened(context), "short Latin-1 widens on the stack");
+        }),
+        // Longer Latin-1 subjects keep the widening while a global scan is in progress and drop it at the end.
+        TestAction::run("const re = /a/g; const subject = 'a' + 'X'.repeat(200) + 'aY';"),
         // A global search that matched comes back for the next match, so it keeps the widening.
         TestAction::assert("re.exec(subject) !== null && re.lastIndex === 1"),
         TestAction::inspect_context(|context| assert!(widened(context), "a running scan keeps it")),
         // The failure that ends the scan drops it.
-        TestAction::assert("re.exec(subject) !== null && re.lastIndex === 3"),
+        TestAction::assert("re.exec(subject) !== null && re.lastIndex === 202"),
         TestAction::assert("re.exec(subject) === null"),
         TestAction::inspect_context(|context| {
             assert!(!widened(context), "a finished scan drops it");
         }),
         // A search that is neither global nor sticky has one match, and drops it there.
-        TestAction::assert("/a/.test('aXaY')"),
+        TestAction::assert("/a/.test(subject)"),
         TestAction::inspect_context(|context| {
             assert!(!widened(context), "a single search drops it");
         }),
@@ -608,4 +615,100 @@ fn regexp_string_iterator_is_completed_when_last_index_write_throws() {
         "#},
         js_str!("threw | {\"done\":true} | {\"done\":true} | {\"done\":true}"),
     )]);
+}
+
+#[test]
+fn regexp_fast_paths_match_spec_and_deopt_on_tampering() {
+    run_test_actions([
+        // Sorted flags even when constructed unsorted; deopt on instance override or prototype getter patch.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const out = [];
+                    out.push(new RegExp('a', 'ig').flags);
+                    const r = /a/gi;
+                    out.push(r.flags);
+                    Object.defineProperty(r, 'global', { value: false });
+                    out.push(r.flags);
+                    const r2 = /a/g;
+                    const orig = Object.getOwnPropertyDescriptor(RegExp.prototype, 'global');
+                    Object.defineProperty(RegExp.prototype, 'global', { get() { return false; }, configurable: true });
+                    out.push(r2.flags);
+                    Object.defineProperty(RegExp.prototype, 'global', orig);
+                    out.push(r2.flags);
+                    return out.join('|');
+                })()
+            "#},
+            js_str!("gi|gi|i||g"),
+        ),
+        // test() with g / y / gy / short & long Latin-1 / UTF-16 / lastIndex valueOf side-effect / exec override.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const log = [];
+                    const ry = /ab/y;
+                    ry.lastIndex = 2;
+                    log.push(ry.test('xxab'), ry.lastIndex, ry.test('xxab'), ry.lastIndex);
+                    const longStr = 'x'.repeat(200) + 'needle';
+                    log.push(/needle/.test(longStr), /absent/.test(longStr));
+                    log.push(/😀/u.test('a😀b'));
+                    let touched = 0;
+                    const rSide = /a/;
+                    rSide.lastIndex = { valueOf() { touched++; return 0; } };
+                    log.push(rSide.test('a'), touched);
+                    const origExec = RegExp.prototype.exec;
+                    RegExp.prototype.exec = function() { return ['custom']; };
+                    log.push(/never/.test('zzz'));
+                    RegExp.prototype.exec = origExec;
+                    return log.join(',');
+                })()
+            "#},
+            js_str!("true,4,false,0,true,false,true,true,1,true"),
+        ),
+        // match() with g / empty match / unicode surrogate advance / exec override.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const a = 'a😀b'.match(/(?:)/gu).length;
+                    const b = 'ab'.match(/a*/g).join('|');
+                    const c = 'xyz'.match(/a/g);
+                    const origExec = RegExp.prototype.exec;
+                    let calls = 0;
+                    RegExp.prototype.exec = function(s) { calls++; return calls === 1 ? ['hit'] : null; };
+                    const d = 'xyz'.match(/a/g).join(',');
+                    RegExp.prototype.exec = origExec;
+                    return `${a};${b};${c};${d}`;
+                })()
+            "#},
+            js_str!("4;a||;null;hit"),
+        ),
+        // replace() literal, no-match, sticky, `$` substitutions, named groups, functional replace, and ToString side-effect.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const out = [];
+                    out.push('hello world'.replace(/z+/g, 'X'));
+                    out.push('ab'.replace(/a*/gy, 'X'));
+                    const sy = /b/y;
+                    sy.lastIndex = 1;
+                    out.push('abc'.replace(sy, 'B') + ':' + sy.lastIndex);
+                    out.push('abc'.replace(sy, 'B') + ':' + sy.lastIndex);
+                    out.push('a1b2'.replace(/(?<k>[a-z])(\d)/g, '$<k>[$2]=$&'));
+                    const rf = /a/g;
+                    rf.lastIndex = 99;
+                    let seenLastIndex = -1;
+                    out.push('bab'.replace(rf, (m, off) => { seenLastIndex = rf.lastIndex; return m.toUpperCase() + off; }));
+                    out.push(String(seenLastIndex));
+                    // Side effect in ToString(replaceValue) overrides exec before matching begins.
+                    const origExec = RegExp.prototype.exec;
+                    let customRan = false;
+                    const badRepl = { toString() { RegExp.prototype.exec = function() { customRan = true; return null; }; return 'Z'; } };
+                    out.push('aaa'.replace(/a/g, badRepl) + ':' + customRan);
+                    RegExp.prototype.exec = origExec;
+                    return out.join('|');
+                })()
+            "#},
+            js_str!("hello world|XXbX|aBc:2|abc:0|a[1]=a1b[2]=b2|bA1b|0|aaa:true"),
+        ),
+    ]);
 }

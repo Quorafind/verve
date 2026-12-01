@@ -460,6 +460,26 @@ impl SharedShape {
         property_table.keys_cloned_n(self.property_count())
     }
 
+    /// Appends enumerable string keys in insertion order.
+    pub(crate) fn collect_enumerable_string_keys(&self, out: &mut Vec<crate::JsString>) {
+        let count = self.property_count();
+        if count == 0 {
+            return;
+        }
+        let property_table = self.property_table().inner().borrow();
+        property_table.collect_enumerable_string_keys_n(count, out);
+    }
+
+    /// Returns whether this shape contains any enumerable string property.
+    pub(crate) fn has_enumerable_string_key(&self) -> bool {
+        let count = self.property_count();
+        if count == 0 {
+            return false;
+        }
+        let property_table = self.property_table().inner().borrow();
+        property_table.has_enumerable_string_key_n(count)
+    }
+
     /// Returns a new [`UniqueShape`] with the properties of the [`SharedShape`].
     pub(crate) fn to_unique(&self) -> UniqueShape {
         UniqueShape::new(
