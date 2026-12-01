@@ -17,39 +17,46 @@ use std::{
 
 use crate::GcErasedPointer;
 
-/// A queue used to trace [`crate::Gc<T>`] non-recursively.
+/// A stack used to trace [`crate::Gc<T>`] non-recursively.
 #[doc(hidden)]
 #[allow(missing_debug_implementations)]
 pub struct Tracer {
-    queue: VecDeque<GcErasedPointer>,
+    queue: Vec<GcErasedPointer>,
 }
 
 impl Tracer {
     pub(crate) fn new() -> Self {
         Self {
-            queue: VecDeque::default(),
+            queue: Vec::default(),
         }
     }
 
-    pub(crate) fn enqueue(&mut self, node: GcErasedPointer) {
-        self.queue.push_back(node);
-    }
-
-    /// Traces through all the queued nodes until the queue is empty.
+    /// Marks `node` and pushes it to be traced if it has not been marked yet.
     ///
     /// # Safety
     ///
-    /// All the pointers inside of the queue must point to valid memory.
-    pub(crate) unsafe fn trace_until_empty(&mut self) {
-        while let Some(node) = self.queue.pop_front() {
-            let node_ref = unsafe { node.as_ref() };
-            if node_ref.is_marked() {
-                continue;
-            }
+    /// `node` must point to a live `GcBox` for the duration of the mark phase.
+    #[inline]
+    pub(crate) unsafe fn enqueue(&mut self, node: GcErasedPointer) {
+        // SAFETY: caller guarantees `node` points to a live `GcBox`.
+        let node_ref = unsafe { node.as_ref() };
+        if !node_ref.is_marked() {
             node_ref.header.mark();
-            let trace_fn = node_ref.trace_fn();
+            self.queue.push(node);
+        }
+    }
 
-            // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
+    /// Traces through all the queued nodes until the stack is empty.
+    ///
+    /// # Safety
+    ///
+    /// All the pointers inside of the stack must point to valid memory.
+    pub(crate) unsafe fn trace_until_empty(&mut self) {
+        while let Some(node) = self.queue.pop() {
+            // SAFETY: all queued pointers remain valid during the mark phase.
+            let trace_fn = unsafe { node.as_ref() }.trace_fn();
+
+            // SAFETY: The function pointer is appropriate for this node type because we extract it from its VTable.
             // Additionally, the node pointer is valid per the caller's guarantee.
             unsafe { trace_fn(node, self) }
         }

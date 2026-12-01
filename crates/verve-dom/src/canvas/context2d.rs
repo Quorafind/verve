@@ -419,6 +419,7 @@ impl Scene<'_> {
         if !self.canvas.usable() {
             return;
         }
+        self.fonts.warm();
         let draw = &self.canvas.draw;
         let source = draw.paint_for(op);
         let layout = Layout::of(self.fonts, content, &draw.text);
@@ -432,6 +433,7 @@ impl Scene<'_> {
 
     /// `measureText`: the advances and boxes of `content` in the state's font.
     pub fn measure(&mut self, content: &str) -> Metrics {
+        self.fonts.warm();
         let style = self.canvas.draw.text.clone();
         Measurer::measure(self.fonts, content, &style)
     }
