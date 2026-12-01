@@ -85,6 +85,8 @@ pub enum Touch {
     /// something inside it, for `:active`): its own style is worked out again, and what is below
     /// it only if that came out different.
     Subject,
+    /// Only its inline `style` declarations changed (no other attribute, class or tree change).
+    Style,
 }
 
 impl Dom {
@@ -104,6 +106,11 @@ impl Dom {
     /// [`Touch::Subject`].
     pub fn mark_subject(&mut self, id: NodeId) {
         self.mark_touched(id, Touch::Subject);
+    }
+
+    /// Marks `id` changed in its inline `style` attribute only: see [`Touch::Style`].
+    pub(crate) fn mark_style(&mut self, id: NodeId) {
+        self.mark_touched(id, Touch::Style);
     }
 
     /// Marks `id` changed as `how`; a node that is marked in two ways is changed all over.
