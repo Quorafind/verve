@@ -4,8 +4,8 @@ use crate::{
     Context, JsResult, JsValue,
     builtins::{
         Array, BuiltInBuilder, IntrinsicObject, array::array_iterator::ArrayIterator,
-        map::map_iterator::MapIterator, set::set_iterator::SetIterator,
-        string::string_iterator::StringIterator,
+        map::map_iterator::MapIterator, object::for_in_iterator::ForInIterator,
+        set::set_iterator::SetIterator, string::string_iterator::StringIterator,
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
@@ -274,6 +274,7 @@ pub(crate) enum Stepper {
     Map,
     Set,
     String,
+    ForIn,
 }
 
 impl Stepper {
@@ -320,6 +321,7 @@ impl Stepper {
             Self::Map => MapIterator::advance(iterator, second),
             Self::Set => SetIterator::advance(iterator, context),
             Self::String => StringIterator::advance(iterator, context),
+            Self::ForIn => ForInIterator::advance(iterator, context),
         }
     }
 
@@ -334,6 +336,7 @@ impl Stepper {
     ) -> Result<Option<JsValue>, Declined> {
         let right_type = match self {
             Self::Array => return ArrayIterator::advance_dense(iterator, second),
+            Self::ForIn => return ForInIterator::advance_quietly(iterator).map_err(|()| Declined),
             Self::Map => iterator.is::<MapIterator>(),
             Self::Set => iterator.is::<SetIterator>(),
             Self::String => iterator.is::<StringIterator>(),
@@ -562,6 +565,19 @@ impl IteratorRecord {
             done: false,
             last_result: LastResult::Value(JsValue::undefined()),
             stepper: None,
+        }
+    }
+
+    /// Creates a new `IteratorRecord` pre-bound to a built-in [`Stepper`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_stepper(iterator: JsObject, next_method: JsValue, stepper: Stepper) -> Self {
+        Self {
+            iterator,
+            next_method,
+            done: false,
+            last_result: LastResult::Value(JsValue::undefined()),
+            stepper: Some(stepper),
         }
     }
 

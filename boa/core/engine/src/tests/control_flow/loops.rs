@@ -847,3 +847,103 @@ fn for_in_continue_label() {
         js_str!("00"),
     )]);
 }
+
+#[test]
+fn for_in_fast_path_and_deopt_edge_cases() {
+    run_test_actions([
+        // Plain object & null-prototype object.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const a = { x: 1, y: 2, z: 3 };
+                    const b = Object.create(null);
+                    b.p = 10; b.q = 20;
+                    const keys = [];
+                    for (const k in a) keys.push(k);
+                    for (const k in b) keys.push(k);
+                    return keys.join(',');
+                })()
+            "#},
+            js_str!("x,y,z,p,q"),
+        ),
+        // Deleting an unvisited key and turning an unvisited key non-enumerable during iteration.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const obj = { a: 1, b: 2, c: 3, d: 4 };
+                    const keys = [];
+                    for (const k in obj) {
+                        keys.push(k);
+                        if (k === 'a') {
+                            delete obj.b;
+                            Object.defineProperty(obj, 'c', { enumerable: false });
+                        }
+                    }
+                    return keys.join(',');
+                })()
+            "#},
+            js_str!("a,d"),
+        ),
+        // Non-enumerable own property shadows a key later added to Object.prototype during iteration.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const obj = { a: 1 };
+                    Object.defineProperty(obj, 'hidden', { value: 2, enumerable: false, configurable: true });
+                    obj.b = 3;
+                    const keys = [];
+                    try {
+                        for (const k in obj) {
+                            keys.push(k);
+                            if (k === 'a') {
+                                Object.prototype.hidden = 99;
+                                Object.prototype.extra = 100;
+                            }
+                        }
+                    } finally {
+                        delete Object.prototype.hidden;
+                        delete Object.prototype.extra;
+                    }
+                    return keys.join(',');
+                })()
+            "#},
+            js_str!("a,b,extra"),
+        ),
+        // Proxy traps and inherited enumerable properties.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const parent = { p1: 1, p2: 2 };
+                    const child = Object.create(parent);
+                    child.c1 = 3;
+                    Object.defineProperty(child, 'p1', { value: 9, enumerable: false });
+                    const out = [];
+                    for (const k in child) out.push(k);
+                    const proxy = new Proxy({ m: 1, n: 2 }, {
+                        ownKeys() { return ['n', 'm']; },
+                    });
+                    for (const k in proxy) out.push(k);
+                    return out.join(',');
+                })()
+            "#},
+            js_str!("c1,p2,n,m"),
+        ),
+        // Hot loop triggering JIT with for..in fast path + mid-loop deletion deopt.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    function sumKeys(o) {
+                        let s = 0;
+                        for (const k in o) s += o[k];
+                        return s;
+                    }
+                    let total = 0;
+                    const o = { a: 1, b: 2, c: 3 };
+                    for (let i = 0; i < 600; i++) total += sumKeys(o);
+                    return total;
+                })()
+            "#},
+            3600,
+        ),
+    ]);
+}

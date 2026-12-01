@@ -63,6 +63,19 @@ impl Default for IndexedProperties {
 }
 
 impl IndexedProperties {
+    /// Returns `true` if there are no indexed properties stored.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::DenseI32(v) => v.is_empty(),
+            Self::DenseF64(v) => v.is_empty(),
+            Self::DenseElement(v) => v.is_empty(),
+            Self::SparseElement(m) => m.is_empty(),
+            Self::SparseProperty(m) => m.is_empty(),
+        }
+    }
+
     pub(crate) fn from_dense_js_value(elements: ThinVec<JsValue>) -> Self {
         if elements.is_empty() {
             return Self::default();
