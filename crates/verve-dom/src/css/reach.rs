@@ -9,6 +9,18 @@ use super::styler::Features;
 use crate::dom::marks::Touch;
 use crate::dom::{Dom, NodeId};
 
+/// How a restyle root should traverse its descendants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RootMode {
+    /// Recompute the root and everything below it without pruning.
+    Whole,
+    /// Recompute the root, descending into children only when its own style changed.
+    Prune,
+    /// Inline style changed only: recompute the root, descending into children only when an
+    /// inherited, custom, or explicitly-`inherit`ed property changed.
+    StyleOnly,
+}
+
 /// What a change reaches: the roots to work out again.
 #[derive(Default)]
 struct Reached {
@@ -16,11 +28,17 @@ struct Reached {
     whole: Vec<NodeId>,
     /// Worked out alone, and below only if the style came out different.
     own: Vec<NodeId>,
+    /// Worked out alone, and below only if inheritable/custom properties came out different.
+    style_only: Vec<NodeId>,
     seen_whole: HashSet<NodeId>,
     seen_own: HashSet<NodeId>,
-    /// The parents whose children were all taken as siblings: a list of rows put in is each
-    /// other's siblings once, not once for each.
-    expanded: HashSet<NodeId>,
+    seen_style: HashSet<NodeId>,
+    /// Parents whose child list changed structurally (`Touch::Children`), mapped to the lowest
+    /// raw child index that moved: resolved once per parent instead of once per inserted child.
+    children_from: HashMap<NodeId, usize>,
+    /// Parents whose element children had attribute/class/state mutations that can reach siblings
+    /// through `+`, `~`, or `:nth-*(of S)`.
+    attr_siblings: HashMap<NodeId, Vec<NodeId>>,
     /// The elements whose siblings before them were taken, with `:has(+ x)`.
     before: HashSet<NodeId>,
 }
@@ -38,13 +56,104 @@ impl Reached {
         }
     }
 
-    /// The elements `id` is among, worked out with everything below: those after it, and those
-    /// before it that a selector counting from the end could be about.
-    fn siblings(&mut self, dom: &Dom, features: &Features, id: NodeId) {
-        let all: Vec<NodeId> = siblings(dom, id).collect();
-        if let Some(at) = all.iter().position(|sibling| *sibling == id) {
-            all[at..].iter().for_each(|sibling| self.whole(*sibling));
-            self.earlier(dom, features, &all[..at]);
+    fn style_only(&mut self, id: NodeId) {
+        if self.seen_style.insert(id) {
+            self.style_only.push(id);
+        }
+    }
+
+    /// Defers sibling reachability for an attribute/class/state change on `id` so that all
+    /// changed children of a parent are resolved in a single O(N) pass.
+    fn note_attr_sibling(&mut self, dom: &Dom, features: &Features, id: NodeId) {
+        if !features.has_attr_sibling_reach() {
+            return;
+        }
+        if let Some(parent) = dom.parent(id) {
+            self.attr_siblings.entry(parent).or_default().push(id);
+        }
+    }
+
+    /// Resolves all deferred per-parent structural and attribute sibling expansions once per
+    /// parent, eliminating O(N*M) rescans when many children change in the same parent.
+    fn resolve_siblings(&mut self, dom: &Dom, features: &Features) {
+        let mut parents: Vec<NodeId> = self.children_from.keys().copied().collect();
+        for &parent in self.attr_siblings.keys() {
+            if !self.children_from.contains_key(&parent) {
+                parents.push(parent);
+            }
+        }
+        for parent in parents {
+            if self.seen_whole.contains(&parent) {
+                continue;
+            }
+            let raw_children = dom.children(parent);
+            let mut elements: Vec<NodeId> = Vec::with_capacity(raw_children.len());
+            let raw_from = self.children_from.get(&parent).copied();
+            let mut struct_split: Option<usize> = None;
+            for (raw_idx, &child) in raw_children.iter().enumerate() {
+                if raw_from == Some(raw_idx) {
+                    struct_split = Some(elements.len());
+                }
+                if dom.get(child).is_some_and(|node| node.is_element()) {
+                    elements.push(child);
+                }
+            }
+            if raw_from.is_some() && struct_split.is_none() {
+                struct_split = Some(elements.len());
+            }
+            let split_limit = if let Some(split) = struct_split {
+                self.earlier(dom, features, &elements[..split]);
+                elements[split..]
+                    .iter()
+                    .for_each(|child| self.whole(*child));
+                split
+            } else {
+                elements.len()
+            };
+            let Some(changed_kids) = self.attr_siblings.remove(&parent) else {
+                continue;
+            };
+            if split_limit == 0 {
+                continue;
+            }
+            let changed_set: HashSet<NodeId> = changed_kids.into_iter().collect();
+            let mut indices: Vec<usize> = Vec::new();
+            for (idx, &el) in elements[..split_limit].iter().enumerate() {
+                if changed_set.contains(&el) {
+                    indices.push(idx);
+                }
+            }
+            let Some(&min_idx) = indices.first() else {
+                continue;
+            };
+            if features.sibling_nth_of {
+                self.earlier(dom, features, &elements[..min_idx]);
+                elements[min_idx..split_limit]
+                    .iter()
+                    .for_each(|child| self.whole(*child));
+                continue;
+            }
+            if features.has_subsequent_targets() {
+                for &sib in &elements[min_idx + 1..split_limit] {
+                    if !self.seen_whole.contains(&sib)
+                        && features.is_subsequent_target(dom, parent, sib)
+                    {
+                        self.whole(sib);
+                    }
+                }
+            }
+            if features.has_next_targets() {
+                for at in indices {
+                    if at + 1 < split_limit {
+                        let sib = elements[at + 1];
+                        if !self.seen_whole.contains(&sib)
+                            && features.is_next_target(dom, parent, sib)
+                        {
+                            self.whole(sib);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -54,16 +163,18 @@ impl Reached {
     fn earlier(&mut self, dom: &Dom, features: &Features, before: &[NodeId]) {
         if !features.sibling_back.is_empty() {
             for sibling in before {
-                if features
-                    .sibling_back
-                    .iter()
-                    .any(|shape| shape.is_on(dom, *sibling))
+                if !self.seen_whole.contains(sibling)
+                    && features
+                        .sibling_back
+                        .iter()
+                        .any(|shape| shape.is_on(dom, *sibling))
                 {
                     self.whole(*sibling);
                 }
             }
         }
         if let Some(last) = before.last()
+            && !self.seen_whole.contains(last)
             && features
                 .sibling_edge
                 .iter()
@@ -81,9 +192,7 @@ impl Reached {
         }
         if features.is_anchor(dom, id) {
             self.whole(id);
-            if features.sibling {
-                self.siblings(dom, features, id);
-            }
+            self.note_attr_sibling(dom, features, id);
         } else {
             self.own(id);
         }
@@ -146,7 +255,7 @@ fn select_of(dom: &Dom, id: NodeId) -> Option<NodeId> {
     None
 }
 
-/// What a change to `changed` can reach, ordered ancestors-first as `(root, prune)`:
+/// What a change to `changed` can reach, ordered ancestors-first as `(root, mode)`:
 /// a root that is inside another worked out whole is omitted, and each root can rely on its
 /// parent already having been updated.
 pub(super) fn roots(
@@ -155,17 +264,27 @@ pub(super) fn roots(
     changed: &[NodeId],
     touched: &HashMap<NodeId, Touch>,
     child_from: &HashMap<NodeId, usize>,
-) -> Vec<(NodeId, bool)> {
+) -> Vec<(NodeId, RootMode)> {
     let mut out = Reached::default();
     for &id in changed {
         if !dom.exists(id) || !dom.is_connected(id) {
             continue;
         }
         let element = dom.get(id).is_some_and(|node| node.is_element());
+        let touch = touched.get(&id).copied();
+        if touch == Some(Touch::Style)
+            && !features.reads_style_attr
+            && id != dom.html
+            && dom.shadow_root(id).is_none()
+            && select_of(dom, id).is_none()
+        {
+            out.style_only(id);
+            continue;
+        }
         // What a host's light children are slotted into, and what its slots show when they have
         // none, follows them coming, going and changing their `slot`: the host is worked out
         // whole, the shadow tree with it.
-        let host = if touched.get(&id) == Some(&Touch::Children) {
+        let host = if touch == Some(Touch::Children) {
             Some(id)
         } else {
             dom.parent(id)
@@ -178,33 +297,23 @@ pub(super) fn roots(
         if let Some(select) = select_of(dom, id) {
             out.whole(select);
         }
-        match touched.get(&id) {
-            None => {
+        match touch {
+            None | Some(Touch::Style) => {
                 out.whole(id);
-                if element && features.sibling {
-                    out.siblings(dom, features, id);
+                if element {
+                    out.note_attr_sibling(dom, features, id);
                 }
             }
             Some(Touch::Subject) => out.subject(dom, features, id),
             Some(Touch::Children) => {
                 // The new child, if there is one, is a changed node of its own; the ones that
                 // were there are counted differently, and the element may be empty or not.
-                if features.sibling && out.expanded.insert(id) {
-                    // Nothing before the lowest place that changed moved: of those, only what a
-                    // selector that reads what comes after its subject could be about is reached.
+                if features.sibling {
                     let from = child_from.get(&id).copied().unwrap_or(0);
-                    let elements: Vec<NodeId> = dom
-                        .children(id)
-                        .iter()
-                        .copied()
-                        .filter(|child| dom.get(*child).is_some_and(|node| node.is_element()))
-                        .collect();
-                    let split = dom.children(id)[..from.min(dom.children(id).len())]
-                        .iter()
-                        .filter(|child| dom.get(**child).is_some_and(|node| node.is_element()))
-                        .count();
-                    out.earlier(dom, features, &elements[..split]);
-                    elements[split..].iter().for_each(|child| out.whole(*child));
+                    out.children_from
+                        .entry(id)
+                        .and_modify(|prev| *prev = (*prev).min(from))
+                        .or_insert(from);
                 }
                 if (features.has && features.is_has_subject(dom, id))
                     || (features.empty && features.is_empty_subject(dom, id))
@@ -225,14 +334,17 @@ pub(super) fn roots(
             out.above(dom, features, id);
         }
     }
+    out.resolve_siblings(dom, features);
     order(dom, out)
 }
 
-fn order(dom: &Dom, reached: Reached) -> Vec<(NodeId, bool)> {
+fn order(dom: &Dom, reached: Reached) -> Vec<(NodeId, RootMode)> {
     let Reached {
         whole,
         own,
+        style_only,
         seen_whole,
+        seen_own,
         ..
     } = reached;
     let inside = |id: NodeId| {
@@ -254,22 +366,24 @@ fn order(dom: &Dom, reached: Reached) -> Vec<(NodeId, bool)> {
         }
         depth
     };
-    let mut roots: Vec<(usize, NodeId, bool)> = Vec::new();
+    let mut roots: Vec<(usize, NodeId, RootMode)> = Vec::new();
     for id in whole {
         if !inside(id) {
-            roots.push((depth(id), id, false));
+            roots.push((depth(id), id, RootMode::Whole));
         }
     }
     for id in own {
         if !seen_whole.contains(&id) && !inside(id) {
-            roots.push((depth(id), id, true));
+            roots.push((depth(id), id, RootMode::Prune));
+        }
+    }
+    for id in style_only {
+        if !seen_whole.contains(&id) && !seen_own.contains(&id) && !inside(id) {
+            roots.push((depth(id), id, RootMode::StyleOnly));
         }
     }
     roots.sort_by_key(|(depth, ..)| *depth);
-    roots
-        .into_iter()
-        .map(|(_, id, prune)| (id, prune))
-        .collect()
+    roots.into_iter().map(|(_, id, mode)| (id, mode)).collect()
 }
 
 /// Returns `node`'s cached cascaded style if pending DOM changes cannot have invalidated `node`
