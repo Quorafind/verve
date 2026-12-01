@@ -100,9 +100,9 @@ impl CanvasStore {
             ..
         } = self;
         let canvas = canvases.get_mut(&id)?;
+        // System fonts stay cold for pure geometry/image draws (`fillRect`, `drawImage`);
+        // `Scene::draw_text` and `Scene::measure` call `fonts.warm()` on first text use.
         let fonts = fonts.get_or_insert_with(FontStack::system);
-        // The scan is deferred to the first text drawn or measured, not startup.
-        fonts.warm();
         Some(Scene {
             canvas,
             gradients,
@@ -224,5 +224,37 @@ pub fn warn_video_once(state: &mut State, context: &mut Context) {
     if !std::mem::replace(&mut state.canvas.warned_video, true) {
         let message = "a <video> is not a canvas image source in Verve".to_owned();
         verve::console_line(context, verve::Level::Warn, message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::context2d::Op;
+    use crate::canvas::path::rectangle;
+    use tiny_skia::FillRule;
+
+    #[test]
+    fn geometry_paint_keeps_fonts_cold_until_text_is_used() {
+        let mut store = CanvasStore::default();
+        let id = store.add_canvas(Canvas2d::new(CanvasOwner::Offscreen, 6, 1, true));
+        {
+            let mut scene = store.scene(id).expect("canvas scene");
+            let source = scene.canvas.draw.paint_for(Op::Fill(FillRule::Winding));
+            scene.paint(
+                &rectangle([0., 0., 6., 1.]),
+                Op::Fill(FillRule::Winding),
+                &source,
+            );
+            assert!(
+                !scene.fonts.is_warm(),
+                "fillRect must not scan system fonts"
+            );
+        }
+        {
+            let mut scene = store.scene(id).expect("canvas scene");
+            let _ = scene.measure("hello");
+            assert!(scene.fonts.is_warm(), "measureText must warm system fonts");
+        }
     }
 }
