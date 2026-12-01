@@ -6,9 +6,10 @@
 //! shows. `mask-origin` and `mask-clip` start from the border box, not the padding box; layers
 //! combine with `mask-composite` and `mask-mode: luminance` reads the colour instead of the alpha.
 
+use verve_dom::css::Style;
 use verve_dom::{NodeId, Rect, Snapshot};
 
-use crate::background::{Layer, nth, read_prefixed};
+use crate::background::{Layer, MASK_PROPS, nth, read_prefixed};
 use crate::display_list::{Fill, RasterSpec, Rgba};
 use crate::paint_style::fill_of;
 use crate::value::{Units, split_outside};
@@ -72,35 +73,43 @@ pub(crate) struct MaskStyle {
 }
 
 impl MaskStyle {
-    /// The mask of `node`, if its `mask-image` names a picture or a gradient. A picture that has
+    /// The mask of `style`, if its `mask-image` names a picture or a gradient. A picture that has
     /// not arrived is a layer that shows nothing.
     pub(crate) fn read(
         snapshot: &Snapshot,
-        node: NodeId,
+        style: Option<&Style>,
         color: Rgba,
         units: &Units,
     ) -> Option<MaskStyle> {
-        let value = snapshot.style(node, "mask-image")?;
+        let style = style?;
+        let value = style.get("mask-image")?;
         if !value.contains("url(") && !value.contains("gradient(") {
             return None;
         }
         let list = |property: &str| -> Vec<&str> {
-            snapshot
-                .style(node, property)
+            style
+                .get(property)
                 .map(|value| split_outside(value, ','))
                 .unwrap_or_default()
         };
         let (composites, modes) = (list("mask-composite"), list("mask-mode"));
-        let layers = read_prefixed(snapshot, node, color, units, "mask", "border-box")
-            .into_iter()
-            .map(|(index, layer)| {
-                (
-                    layer,
-                    Composite::parse(nth(&composites, index, "add")),
-                    nth(&modes, index, "match-source").trim() == "luminance",
-                )
-            })
-            .collect();
+        let layers = read_prefixed(
+            snapshot,
+            Some(style),
+            color,
+            units,
+            &MASK_PROPS,
+            "border-box",
+        )
+        .into_iter()
+        .map(|(index, layer)| {
+            (
+                layer,
+                Composite::parse(nth(&composites, index, "add")),
+                nth(&modes, index, "match-source").trim() == "luminance",
+            )
+        })
+        .collect();
         Some(MaskStyle { layers })
     }
 

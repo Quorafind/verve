@@ -18,14 +18,16 @@ use std::sync::Arc;
 
 use taffy::style_helpers::{auto, length};
 use taffy::{LengthPercentage, Size, TaffyTree};
+use verve_dom::css::initial_value;
 use verve_dom::{NodeId, Snapshot};
 
+use crate::cache::{LayoutCache, is_cacheable_box};
 use crate::fonts::FontRegistry;
 use crate::grid::Areas;
 use crate::inline::{Ifc, InlineLayout, Parts};
 use crate::marker::Marker;
 use crate::measure::TextMeasurer;
-use crate::props::{BoxProps, Display, Follow, Position, ReadContext, read};
+use crate::props::{BoxProps, Display, Follow, Position, ReadContext, effective_display, read};
 use crate::value::{Units, pixels, words};
 
 /// One box of the page.
@@ -153,6 +155,7 @@ pub(crate) struct Builder<'a> {
     pub unsupported: u32,
     pub measurer: Arc<dyn TextMeasurer>,
     pub fonts: &'a FontRegistry,
+    pub cache: &'a mut LayoutCache,
     /// The inline content of the boxes that hold it, by box.
     pub ifcs: Vec<(usize, Parts)>,
     /// The `outside` list markers, by box.
@@ -165,8 +168,10 @@ pub(crate) fn build(
     snapshot: &Snapshot,
     measurer: &Arc<dyn TextMeasurer>,
     fonts: &FontRegistry,
+    cache: &mut LayoutCache,
 ) -> BoxTree {
     let root_font_size = root_font_size(snapshot);
+    cache.prepare(snapshot.viewport, root_font_size, fonts.generation());
     let mut builder = Builder {
         snapshot,
         root_font_size,
@@ -176,6 +181,7 @@ pub(crate) fn build(
         unsupported: 0,
         measurer: measurer.clone(),
         fonts,
+        cache,
         ifcs: Vec::new(),
         markers: Vec::new(),
     };
@@ -191,19 +197,60 @@ impl<'a> Builder<'a> {
         snapshot: &'a Snapshot,
         measurer: &Arc<dyn TextMeasurer>,
         fonts: &'a FontRegistry,
+        cache: &'a mut LayoutCache,
     ) -> Self {
+        let root_font_size = root_font_size(snapshot);
+        cache.prepare(snapshot.viewport, root_font_size, fonts.generation());
         Self {
             snapshot,
-            root_font_size: root_font_size(snapshot),
+            root_font_size,
             boxes: Vec::new(),
             containers: Vec::new(),
             cell: None,
             unsupported: 0,
             measurer: measurer.clone(),
             fonts,
+            cache,
             ifcs: Vec::new(),
             markers: Vec::new(),
         }
+    }
+
+    /// Reads `BoxProps` for `node` using `self.cache` when the node's props depend purely on its
+    /// interned `Arc<Style>` and layout context.
+    pub(crate) fn read_box_props(
+        &mut self,
+        node: NodeId,
+        areas: Option<&Areas>,
+        blockify: bool,
+        in_grid: bool,
+    ) -> BoxProps {
+        let tag = self.snapshot.dom.get(node).and_then(|n| n.tag());
+        if let Some(arc) = self.snapshot.node_style_arc(node)
+            && is_cacheable_box(tag, arc, areas)
+        {
+            let initial = Display::parse(initial_value("display", tag).unwrap_or("inline"));
+            if let Some(cached) = self.cache.get_props(arc, initial, blockify, in_grid) {
+                return cached;
+            }
+            let props = read_props(
+                self.snapshot,
+                &*self.measurer,
+                self.root_font_size,
+                node,
+                (areas, blockify, in_grid),
+            );
+            self.cache
+                .insert_props(arc, initial, blockify, in_grid, &props);
+            return props;
+        }
+        read_props(
+            self.snapshot,
+            &*self.measurer,
+            self.root_font_size,
+            node,
+            (areas, blockify, in_grid),
+        )
     }
 }
 
@@ -216,7 +263,7 @@ pub(crate) fn read_props(
     measurer: &dyn TextMeasurer,
     root_font_size: f32,
     node: NodeId,
-    (areas, flex): (Option<&Areas>, bool),
+    (areas, flex, in_grid): (Option<&Areas>, bool, bool),
 ) -> BoxProps {
     let _tag = verve::alloc_tag::scope(verve::alloc_tag::PROPS);
     let context = ReadContext {
@@ -224,6 +271,7 @@ pub(crate) fn read_props(
         root_font_size,
         parent_areas: areas,
         blockify: flex,
+        in_grid,
     };
     let mut props = read(&context, node);
     crate::controls::adjust(snapshot, measurer, node, &mut props, flex);
@@ -258,20 +306,20 @@ impl Builder<'_> {
         if !found.is_element() {
             return;
         }
-        let flex = parent.is_some_and(|p| self.boxes[p].props.display.is_flex_or_grid());
-        let props = read_props(
-            self.snapshot,
-            &*self.measurer,
-            self.root_font_size,
-            node,
-            (areas, flex),
-        );
-        self.unsupported += props.unsupported;
-        if props.display.is_transparent() {
+        let container = parent.map(|p| self.boxes[p].props.display);
+        let flex = container.is_some_and(Display::is_flex_or_grid);
+        let display = effective_display(self.snapshot, node, flex);
+        if display.is_transparent() {
             self.visit_children(node, parent, areas, out);
-        } else if props.display.has_box() {
-            self.make_box(node, props, parent, out);
+            return;
         }
+        if !display.has_box() {
+            return;
+        }
+        let in_grid = matches!(container, Some(Display::Grid | Display::InlineGrid));
+        let props = self.read_box_props(node, areas, flex, in_grid);
+        self.unsupported += props.unsupported;
+        self.make_box(node, props, parent, out);
     }
 
     pub(crate) fn visit_children(
@@ -480,12 +528,18 @@ impl Builder<'_> {
                 .filter_map(|part| pixels(part, &units))
                 .collect()
         };
-        let node_padding = |side: &str| match self.snapshot.style(node, &format!("padding-{side}"))
-        {
+        let table_style = self.snapshot.node_style(node);
+        let node_padding = |prop: &str| match table_style.and_then(|s| s.get(prop)) {
             None => Some(0.),
             Some(text) => pixels(text, &units),
         };
-        let [top, right, bottom, left] = ["top", "right", "bottom", "left"].map(node_padding);
+        let [top, right, bottom, left] = [
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ]
+        .map(node_padding);
         let column_gap = spacing.first().copied().unwrap_or(0.);
         let row_gap = spacing.get(1).copied().unwrap_or(column_gap);
         let style = self.boxes[index].props.style_mut();

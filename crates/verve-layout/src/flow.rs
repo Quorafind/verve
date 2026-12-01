@@ -16,8 +16,29 @@ use crate::grid::Areas;
 use crate::inline::style::{self, Env, TextDecoration};
 use crate::inline::{Collector, Parts, Plan, has_content};
 use crate::marker::{self, Look};
-use crate::props::{BoxProps, Display};
+use crate::props::{BoxProps, Display, effective_display};
 use crate::tree::{BoxNode, Builder};
+
+/// Whether the owning container blockifies direct children and whether it is a grid container.
+#[derive(Clone, Copy)]
+struct ContainerMode {
+    flex: bool,
+    in_grid: bool,
+}
+
+impl ContainerMode {
+    const PLAIN: Self = Self {
+        flex: false,
+        in_grid: false,
+    };
+
+    fn of(display: Display) -> Self {
+        Self {
+            flex: display.is_flex_or_grid(),
+            in_grid: matches!(display, Display::Grid | Display::InlineGrid),
+        }
+    }
+}
 
 /// One thing in the content of a block, before its boxes are made.
 pub(crate) enum Step {
@@ -40,17 +61,18 @@ impl Builder<'_> {
         areas: Option<&Areas>,
         out: &mut Vec<usize>,
     ) {
-        let flex = self.boxes[owner].props.display.is_flex_or_grid();
+        let display = self.boxes[owner].props.display;
+        let mode = ContainerMode::of(display);
         let mut steps = Vec::new();
         // A drawing and a canvas have no boxes inside: what they show is a picture.
-        let item = self.boxes[owner].props.display == Display::ListItem;
+        let item = display == Display::ListItem;
         if !crate::replaced::has_no_inner_boxes(self.snapshot, node) {
             if item {
                 self.inside_marker(node, &mut steps);
             }
-            self.generated(node, PseudoElement::Before, (flex, areas), &mut steps);
-            self.flatten(node, flex, areas, &mut steps);
-            self.generated(node, PseudoElement::After, (flex, areas), &mut steps);
+            self.generated(node, PseudoElement::Before, (mode, areas), &mut steps);
+            self.flatten(node, mode, areas, &mut steps);
+            self.generated(node, PseudoElement::After, (mode, areas), &mut steps);
             if item {
                 self.empty_item(node, &mut steps);
             }
@@ -64,7 +86,7 @@ impl Builder<'_> {
                 Some(Sort::Checkbox | Sort::Radio | Sort::Range | Sort::Progress | Sort::Meter)
             );
             if boxy {
-                self.generated(node, PseudoElement::Before, (flex, areas), &mut steps);
+                self.generated(node, PseudoElement::Before, (mode, areas), &mut steps);
             }
             if let Some((text, style)) = crate::controls::shown_text(self.snapshot, node)
                 && !text.is_empty()
@@ -77,10 +99,10 @@ impl Builder<'_> {
                 }));
             }
             if boxy {
-                self.generated(node, PseudoElement::After, (flex, areas), &mut steps);
+                self.generated(node, PseudoElement::After, (mode, areas), &mut steps);
             }
         }
-        self.assemble(owner, node, steps, flex, out);
+        self.assemble(owner, node, steps, mode.flex, out);
     }
 
     /// The inline content the block `node` holds now, read again, when its box (with `props`) is
@@ -111,14 +133,14 @@ impl Builder<'_> {
         self.generated(
             node,
             PseudoElement::Before,
-            (false, areas.as_ref()),
+            (ContainerMode::PLAIN, areas.as_ref()),
             &mut steps,
         );
-        self.flatten(node, false, areas.as_ref(), &mut steps);
+        self.flatten(node, ContainerMode::PLAIN, areas.as_ref(), &mut steps);
         self.generated(
             node,
             PseudoElement::After,
-            (false, areas.as_ref()),
+            (ContainerMode::PLAIN, areas.as_ref()),
             &mut steps,
         );
         if item {
@@ -172,13 +194,14 @@ impl Builder<'_> {
             registry: self.fonts,
         };
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::IFC);
-        let mut collector = Collector::new(&env, owner_node, propagated(&env, owner_node));
+        let mut collector =
+            Collector::new(&env, owner_node, propagated(&env, owner_node), self.cache);
         for step in steps {
             match step {
-                Step::Inline(plan) => collector.plan(&plan),
+                Step::Inline(plan) => collector.plan(&plan, self.cache),
                 Step::Atomic(node, props) => {
                     if let Some(box_index) = atomic(self, node, props) {
-                        collector.plan(&Plan::Atomic { node, box_index });
+                        collector.plan(&Plan::Atomic { node, box_index }, self.cache);
                     }
                 }
                 Step::Block(..) | Step::Aside(..) => {}
@@ -192,7 +215,13 @@ impl Builder<'_> {
 
     /// The steps for the children of `node`: transparent elements are opened up, inline elements
     /// become a start and an end around their content.
-    fn flatten(&mut self, node: NodeId, flex: bool, areas: Option<&Areas>, steps: &mut Vec<Step>) {
+    fn flatten(
+        &mut self,
+        node: NodeId,
+        mode: ContainerMode,
+        areas: Option<&Areas>,
+        steps: &mut Vec<Step>,
+    ) {
         let snapshot = self.snapshot;
         if verve_dom::dom::is_pseudo_node(node) {
             self.generated_text(node, steps);
@@ -208,35 +237,34 @@ impl Builder<'_> {
                     parent: node,
                 }));
             } else if found.is_element() {
-                self.element(child, flex, areas, steps);
+                self.element(child, mode, areas, steps);
             }
         }
     }
 
-    fn element(&mut self, child: NodeId, flex: bool, areas: Option<&Areas>, steps: &mut Vec<Step>) {
-        let snapshot = self.snapshot;
-        let props = crate::tree::read_props(
-            snapshot,
-            &*self.measurer,
-            self.root_font_size,
-            child,
-            (areas, flex),
-        );
-        self.unsupported += props.unsupported;
-        let display = props.display;
+    fn element(
+        &mut self,
+        child: NodeId,
+        mode: ContainerMode,
+        areas: Option<&Areas>,
+        steps: &mut Vec<Step>,
+    ) {
+        let display = effective_display(self.snapshot, child, mode.flex);
         if display == Display::Inline {
-            self.inline_element(child, flex, areas, steps);
+            self.inline_element(child, mode, areas, steps);
         } else if display == Display::Contents {
             // It makes no box, but its `::before` and `::after` are made, in its parent's content.
-            self.generated(child, PseudoElement::Before, (flex, areas), steps);
-            self.flatten(child, flex, areas, steps);
-            self.generated(child, PseudoElement::After, (flex, areas), steps);
+            self.generated(child, PseudoElement::Before, (mode, areas), steps);
+            self.flatten(child, mode, areas, steps);
+            self.generated(child, PseudoElement::After, (mode, areas), steps);
         } else if display.is_transparent() {
-            self.flatten(child, flex, areas, steps);
+            self.flatten(child, mode, areas, steps);
         } else if display.has_box() {
+            let props = self.read_box_props(child, areas, mode.flex, mode.in_grid);
+            self.unsupported += props.unsupported;
             let out_of_flow = props.position.is_out_of_flow() || props.float;
             let atomic = matches!(
-                display,
+                props.display,
                 Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
             );
             let boxed = Box::new(props);
@@ -251,7 +279,7 @@ impl Builder<'_> {
     fn inline_element(
         &mut self,
         node: NodeId,
-        flex: bool,
+        mode: ContainerMode,
         areas: Option<&Areas>,
         steps: &mut Vec<Step>,
     ) {
@@ -261,9 +289,9 @@ impl Builder<'_> {
             Some("wbr") => steps.push(Step::Inline(Plan::WordBreak)),
             _ => {
                 steps.push(Step::Inline(Plan::Open(node)));
-                self.generated(node, PseudoElement::Before, (flex, areas), steps);
-                self.flatten(node, flex, areas, steps);
-                self.generated(node, PseudoElement::After, (flex, areas), steps);
+                self.generated(node, PseudoElement::Before, (mode, areas), steps);
+                self.flatten(node, mode, areas, steps);
+                self.generated(node, PseudoElement::After, (mode, areas), steps);
                 steps.push(Step::Inline(Plan::Close));
             }
         }
@@ -326,14 +354,14 @@ impl Builder<'_> {
         &mut self,
         node: NodeId,
         part: PseudoElement,
-        (flex, areas): (bool, Option<&Areas>),
+        (mode, areas): (ContainerMode, Option<&Areas>),
         steps: &mut Vec<Step>,
     ) {
         if !self.snapshot.pseudo.contains_key(&(node, part)) {
             return;
         }
         if let Some(made) = verve_dom::dom::pseudo_node(node, part) {
-            self.element(made, flex, areas, steps);
+            self.element(made, mode, areas, steps);
         }
     }
 
