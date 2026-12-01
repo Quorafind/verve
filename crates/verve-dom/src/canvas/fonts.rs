@@ -62,6 +62,16 @@ pub struct FontFaceRule {
 pub struct FontStack {
     db: Arc<Database>,
     web: HashMap<String, Vec<WebFace>>,
+    /// `@font-face` entries queued before the system font database is first needed.
+    pending_web: Vec<PendingWebFont>,
+    /// Whether the process-wide system font database (and any queued web fonts) has been loaded.
+    system_loaded: bool,
+}
+
+struct PendingWebFont {
+    family: String,
+    descriptors: FontFaceRule,
+    bytes: Arc<[u8]>,
 }
 
 struct WebFace {
@@ -89,25 +99,48 @@ impl FontStack {
         Self {
             db: Arc::new(Database::new()),
             web: HashMap::new(),
+            pending_web: Vec::new(),
+            system_loaded: false,
         }
     }
 
-    /// Finds the system's fonts if they have not been found.
+    /// Whether the system font database has been scanned for this stack.
+    #[cfg(test)]
+    pub(crate) fn is_warm(&self) -> bool {
+        self.system_loaded
+    }
+
+    /// Finds the system's fonts if they have not been found, then registers any queued `@font-face`s.
     pub(crate) fn warm(&mut self) {
-        if self.db.is_empty() {
+        if !self.system_loaded {
             let system = SYSTEM.get_or_init(|| {
                 let mut db = Database::new();
                 db.load_system_fonts();
                 Arc::new(db)
             });
             self.db = Arc::clone(system);
+            self.system_loaded = true;
+            for face in std::mem::take(&mut self.pending_web) {
+                self.load_web_font(&face.family, &face.descriptors, face.bytes);
+            }
         }
     }
 
     /// Adds an `@font-face`'s bytes under the family the rule names — the font's own name may
-    /// differ from the one the page declared.
+    /// differ from the one the page declared. Deferred until canvas text is first measured or drawn.
     pub fn add_web_font(&mut self, family: &str, descriptors: &FontFaceRule, bytes: Arc<[u8]>) {
-        self.warm();
+        if !self.system_loaded {
+            self.pending_web.push(PendingWebFont {
+                family: family.to_owned(),
+                descriptors: descriptors.clone(),
+                bytes,
+            });
+            return;
+        }
+        self.load_web_font(family, descriptors, bytes);
+    }
+
+    fn load_web_font(&mut self, family: &str, descriptors: &FontFaceRule, bytes: Arc<[u8]>) {
         // The system database is shared by every stack: it is copied the first time a stack adds
         // a face of its own, and not again.
         let source = fontdb::Source::Binary(Arc::new(SharedBytes(bytes)));
@@ -194,5 +227,27 @@ mod tests {
     fn a_generic_family_names_a_concrete_one() {
         assert!(!generic_families("sans-serif").is_empty());
         assert!(generic_families("no-such-family").is_empty());
+    }
+
+    #[test]
+    fn add_web_font_stays_cold_until_warmed() {
+        let mut stack = FontStack::system();
+        assert!(!stack.is_warm());
+        stack.add_web_font(
+            "DeferredFace",
+            &FontFaceRule {
+                weight: 400,
+                italic: false,
+            },
+            Arc::from(&b""[..]),
+        );
+        assert!(
+            !stack.is_warm(),
+            "adding @font-face must not scan system fonts eagerly"
+        );
+        assert_eq!(stack.pending_web.len(), 1);
+        stack.warm();
+        assert!(stack.is_warm());
+        assert!(stack.pending_web.is_empty());
     }
 }
