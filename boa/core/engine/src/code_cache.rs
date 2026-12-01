@@ -14,6 +14,13 @@
 //! including scripts with top-level `var`, `function`, and global lexical (`let`/`const`/`class`)
 //! declarations (except non-strict scripts with Annex B.3.2.2 block-level function declarations).
 //!
+//! [`Module::from_code_cache_authenticated`](crate::Module::from_code_cache_authenticated) and
+//! [`Script::from_code_cache_authenticated`](crate::Script::from_code_cache_authenticated) take
+//! ownership of bytes that the embedder has already authenticated (for example, by HMAC-SHA256)
+//! without copying them. They check the header, section bounds, metadata, and top-level code
+//! block at load time, and defer decoding and full bytecode/table verification of each nested
+//! function (and its scopes/strings) until that function is first called.
+//!
 //! # What is checked, and what is trusted
 //!
 //! Reading checks that the bytes are well formed, so that bytes that were damaged or written by
@@ -21,8 +28,10 @@
 //!
 //! - the header: this format, this build's [`fingerprint`], the length and digest of the source
 //!   text the code was compiled from, and the global scope it was compiled against;
-//! - every length, count, index and tag, against what is left to read and what it indexes;
-//! - every scope: binding flags, names bound once, binding indices within the scope;
+//! - every length, count, index, section offset and tag, against what is left to read and what
+//!   it indexes;
+//! - every scope: binding flags, names bound once, binding indices within the scope, and acyclic
+//!   outer references;
 //! - every code block: its flags; its bytecode, instruction by instruction, with each register
 //!   within the frame and each jump to the start of an instruction; its exception handlers; its
 //!   constants and source map; every span within the source text;
@@ -34,7 +43,7 @@
 //! must come from a writer the embedder trusts, as it trusts the source text itself; an embedder
 //! that keeps them on disk must authenticate them (Verve signs them with a key of its own).
 
-use std::{path::Path, rc::Rc};
+use std::{cell::OnceCell, path::Path, rc::Rc};
 
 use boa_ast::{
     LinearPosition, LinearSpan, Position, Span,
@@ -47,7 +56,7 @@ use boa_ast::{
 };
 use boa_gc::Gc;
 use boa_interner::{Interner, Sym};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use thin_vec::ThinVec;
 
 use crate::{
@@ -67,7 +76,7 @@ use crate::{
 
 const MAGIC: [u8; 4] = *b"BOAC";
 /// The layout of what is written down; changed whenever it changes.
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 /// More registers than a frame of real code has, so a count beyond it is refused.
 const MAX_REGISTERS: u32 = 1 << 20;
 
@@ -187,23 +196,63 @@ fn write_digest_string(hash: &mut Fnv, string: &JsString) {
     }
 }
 
-/// A digest of a source text, four code units at a time: it tells texts apart, it does not
-/// authenticate them, and it has to keep up with texts of megabytes.
-fn source_digest(units: &[u16]) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut hash = units.len() as u64;
-    let mut chunks = units.chunks_exact(4);
-    for chunk in &mut chunks {
-        let word = u64::from(chunk[0])
-            | (u64::from(chunk[1]) << 16)
-            | (u64::from(chunk[2]) << 32)
-            | (u64::from(chunk[3]) << 48);
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+#[inline]
+const fn zigzag_encode(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+#[inline]
+const fn zigzag_decode(value: u64) -> i64 {
+    ((value >> 1) as i64) ^ (-((value & 1) as i64))
+}
+
+#[inline]
+fn write_u8(out: &mut Vec<u8>, value: u8) {
+    out.push(value);
+}
+
+#[inline]
+fn write_u32(out: &mut Vec<u8>, value: u32) {
+    write_u64(out, u64::from(value));
+}
+
+#[inline]
+fn write_u64(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
     }
-    for unit in chunks.remainder() {
-        hash = (hash.rotate_left(5) ^ u64::from(*unit)).wrapping_mul(K);
+}
+
+#[inline]
+fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    write_u64(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+#[inline]
+fn write_position(out: &mut Vec<u8>, position: Position) {
+    write_u32(out, position.line_number());
+    write_u32(out, position.column_number());
+}
+
+fn write_section(out: &mut Vec<u8>, offsets: &[u32], payload: &[u8]) -> Option<()> {
+    let count = u32::try_from(offsets.len().checked_sub(1)?).ok()?;
+    let total = u32::try_from(payload.len()).ok()?;
+    debug_assert_eq!(offsets.first().copied(), Some(0));
+    debug_assert_eq!(offsets.last().copied(), Some(total));
+    write_u32(out, count);
+    out.reserve(offsets.len() * 4 + payload.len());
+    for &offset in offsets {
+        out.extend_from_slice(&offset.to_le_bytes());
     }
-    hash
+    out.extend_from_slice(payload);
+    Some(())
 }
 
 // ---- Writing ----
@@ -221,20 +270,31 @@ enum Kind {
 pub(crate) fn write_module(
     code: &ModuleCode,
     compiled: &CompiledModule,
-    source_text: &[u16],
+    source_text: &SourceText,
     realm: &Realm,
     interner: &Interner,
 ) -> Option<Vec<u8>> {
-    let mut writer = Writer::new(realm, interner, source_text, Kind::Module, &(0..0));
+    let mut writer = Writer::new(realm, interner);
     writer.collect_code(&compiled.codeblock)?;
     let root = writer.scope_ref(&compiled.scope)?;
     writer.collect_scopes()?;
-    writer.module_code(code);
-    writer.write_scopes()?;
-    writer.u32(root);
-    writer.write_codes()?;
-    writer.write_functions(&compiled.functions);
-    Some(writer.out)
+
+    let mut meta = Vec::new();
+    writer.write_module_code(&mut meta, code);
+    write_u32(&mut meta, root);
+    writer.write_functions(&mut meta, &compiled.functions);
+
+    let (scope_offsets, scope_payload) = writer.build_scopes()?;
+    let (code_offsets, code_payload) = writer.build_codes()?;
+
+    writer.finish(
+        source_text,
+        Kind::Module,
+        &(0..0),
+        &meta,
+        (&scope_offsets, &scope_payload),
+        (&code_offsets, &code_payload),
+    )
 }
 
 /// Writes down a compiled classic script, including its top-level `var`, `function`, and global
@@ -243,7 +303,7 @@ pub(crate) fn write_module(
 /// lexical binding indices).
 pub(crate) fn write_script(
     codeblock: &Gc<CodeBlock>,
-    source_text: &[u16],
+    source_text: &SourceText,
     realm: &Realm,
     interner: &Interner,
     global_lexicals: &std::ops::Range<u32>,
@@ -260,27 +320,40 @@ pub(crate) fn write_script(
             return None;
         }
     }
-    let mut writer = Writer::new(realm, interner, source_text, Kind::Script, global_lexicals);
-    writer.u32(lexicals.len() as u32);
+
+    let mut writer = Writer::new(realm, interner);
+    let mut meta = Vec::new();
+    write_u32(&mut meta, lexicals.len() as u32);
     if !lexicals.is_empty() {
-        writer.u32(global_lexicals.start);
+        write_u32(&mut meta, global_lexicals.start);
         for binding in lexicals {
-            writer.string(&binding.name);
-            writer.u32(binding.index);
-            writer.u8(binding.flags);
+            let name_id = writer.intern_string(&binding.name);
+            write_u32(&mut meta, name_id);
+            write_u32(&mut meta, binding.index);
+            write_u8(&mut meta, binding.flags);
         }
     }
     writer.collect_code(codeblock)?;
     writer.collect_scopes()?;
-    writer.write_scopes()?;
-    writer.write_codes()?;
-    Some(writer.out)
+
+    let (scope_offsets, scope_payload) = writer.build_scopes()?;
+    let (code_offsets, code_payload) = writer.build_codes()?;
+
+    writer.finish(
+        source_text,
+        Kind::Script,
+        global_lexicals,
+        &meta,
+        (&scope_offsets, &scope_payload),
+        (&code_offsets, &code_payload),
+    )
 }
 
 struct Writer<'a> {
-    out: Vec<u8>,
     interner: &'a Interner,
     global: Scope,
+    string_ids: FxHashMap<JsString, u32>,
+    strings: Vec<JsString>,
     scope_ids: FxHashMap<usize, u32>,
     scopes: Vec<Scope>,
     code_ids: FxHashMap<usize, u32>,
@@ -288,154 +361,115 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    /// A writer whose output starts with the header of code compiled from `source_text` against
-    /// `realm`'s global scope, of kind `kind`.
-    fn new(
-        realm: &Realm,
-        interner: &'a Interner,
-        source_text: &[u16],
-        kind: Kind,
-        exclude_global: &std::ops::Range<u32>,
-    ) -> Self {
-        let global = realm.scope().clone();
-        let mut writer = Self {
-            out: Vec::with_capacity(source_text.len() * 2),
+    fn new(realm: &Realm, interner: &'a Interner) -> Self {
+        Self {
             interner,
-            global: global.clone(),
+            global: realm.scope().clone(),
+            string_ids: FxHashMap::default(),
+            strings: Vec::new(),
             scope_ids: FxHashMap::default(),
             scopes: Vec::new(),
             code_ids: FxHashMap::default(),
             codes: Vec::new(),
-        };
-        writer.out.extend_from_slice(&MAGIC);
-        writer.u32(FORMAT);
-        writer.u64(fingerprint());
-        writer.u64(source_text.len() as u64);
-        writer.u64(source_digest(source_text));
-        writer.u64(global_digest_excluding(&global, exclude_global));
-        writer.u8(u8::from(kind == Kind::Script));
-        writer
-    }
-
-    fn u8(&mut self, value: u8) {
-        self.out.push(value);
-    }
-
-    fn u32(&mut self, value: u32) {
-        self.u64(u64::from(value));
-    }
-
-    fn u64(&mut self, mut value: u64) {
-        loop {
-            let byte = (value & 0x7f) as u8;
-            value >>= 7;
-            if value == 0 {
-                self.out.push(byte);
-                return;
-            }
-            self.out.push(byte | 0x80);
         }
     }
 
-    fn bytes(&mut self, bytes: &[u8]) {
-        self.u64(bytes.len() as u64);
-        self.out.extend_from_slice(bytes);
-    }
-
-    fn string(&mut self, string: &JsString) {
-        match string.as_str().variant() {
-            JsStrVariant::Latin1(bytes) => {
-                self.u8(0);
-                self.bytes(bytes);
-            }
-            JsStrVariant::Utf16(units) => {
-                self.u8(1);
-                self.u64(units.len() as u64);
-                for unit in units {
-                    self.out.extend_from_slice(&unit.to_le_bytes());
-                }
-            }
+    fn intern_string(&mut self, string: &JsString) -> u32 {
+        if let Some(&id) = self.string_ids.get(string) {
+            return id;
         }
+        let id = self.strings.len() as u32;
+        self.strings.push(string.clone());
+        self.string_ids.insert(string.clone(), id);
+        id
     }
 
-    fn sym(&mut self, sym: Sym) {
+    fn write_string_ref(&mut self, out: &mut Vec<u8>, string: &JsString) {
+        let id = self.intern_string(string);
+        write_u32(out, id);
+    }
+
+    fn write_sym_ref(&mut self, out: &mut Vec<u8>, sym: Sym) {
         let string = sym.to_js_string(self.interner);
-        self.string(&string);
+        self.write_string_ref(out, &string);
     }
 
-    fn position(&mut self, position: Position) {
-        self.u32(position.line_number());
-        self.u32(position.column_number());
-    }
-
-    fn attributes(&mut self, attributes: &[AstImportAttribute]) {
-        self.u32(attributes.len() as u32);
+    fn write_attributes(&mut self, out: &mut Vec<u8>, attributes: &[AstImportAttribute]) {
+        write_u32(out, attributes.len() as u32);
         for attribute in attributes {
-            self.sym(attribute.key());
-            self.sym(attribute.value());
+            self.write_sym_ref(out, attribute.key());
+            self.write_sym_ref(out, attribute.value());
         }
     }
 
-    fn request(&mut self, request: &ModuleRequest) {
-        self.string(request.specifier());
-        self.u32(request.attributes().len() as u32);
+    fn write_request(&mut self, out: &mut Vec<u8>, request: &ModuleRequest) {
+        self.write_string_ref(out, request.specifier());
+        write_u32(out, request.attributes().len() as u32);
         for attribute in request.attributes() {
-            self.string(attribute.key());
-            self.string(attribute.value());
+            self.write_string_ref(out, attribute.key());
+            self.write_string_ref(out, attribute.value());
         }
     }
 
-    fn locator(&mut self, locator: &BindingLocator) {
+    fn write_locator(&mut self, out: &mut Vec<u8>, locator: &BindingLocator) {
         let (name, scope, index, unique) = locator.parts();
-        self.string(&name);
-        self.u32(scope);
-        self.u32(index);
-        self.u32(unique);
+        self.write_string_ref(out, &name);
+        write_u32(out, scope);
+        write_u32(out, index);
+        write_u32(out, unique);
     }
 
-    fn module_code(&mut self, code: &ModuleCode) {
-        self.u8(u8::from(code.has_tla));
-        self.u32(code.requested_modules.len() as u32);
+    fn write_module_code(&mut self, out: &mut Vec<u8>, code: &ModuleCode) {
+        write_u8(out, u8::from(code.has_tla));
+        write_u32(out, code.requested_modules.len() as u32);
         for request in &code.requested_modules {
-            self.request(request);
+            self.write_request(out, request);
         }
-        self.u32(code.import_entries.len() as u32);
+        write_u32(out, code.import_entries.len() as u32);
         for entry in &code.import_entries {
-            self.sym(entry.module_request());
+            self.write_sym_ref(out, entry.module_request());
             match entry.import_name() {
-                ImportName::Namespace => self.u8(0),
+                ImportName::Namespace => write_u8(out, 0),
                 ImportName::Name(name) => {
-                    self.u8(1);
-                    self.sym(name);
+                    write_u8(out, 1);
+                    self.write_sym_ref(out, name);
                 }
             }
             let local = entry.local_name();
-            self.sym(local.sym());
-            self.position(boa_ast::Spanned::span(&local).start());
-            self.position(boa_ast::Spanned::span(&local).end());
-            self.attributes(entry.attributes());
+            self.write_sym_ref(out, local.sym());
+            write_position(out, boa_ast::Spanned::span(&local).start());
+            write_position(out, boa_ast::Spanned::span(&local).end());
+            self.write_attributes(out, entry.attributes());
         }
-        self.u32(code.local_export_entries.len() as u32);
+        write_u32(out, code.local_export_entries.len() as u32);
         for entry in &code.local_export_entries {
-            self.sym(entry.local_name());
-            self.sym(entry.export_name());
+            self.write_sym_ref(out, entry.local_name());
+            self.write_sym_ref(out, entry.export_name());
         }
-        self.u32(code.indirect_export_entries.len() as u32);
+        write_u32(out, code.indirect_export_entries.len() as u32);
         for entry in &code.indirect_export_entries {
-            self.sym(entry.module_request());
+            self.write_sym_ref(out, entry.module_request());
             match entry.import_name() {
-                ReExportImportName::Star => self.u8(0),
+                ReExportImportName::Star => write_u8(out, 0),
                 ReExportImportName::Name(name) => {
-                    self.u8(1);
-                    self.sym(name);
+                    write_u8(out, 1);
+                    self.write_sym_ref(out, name);
                 }
             }
-            self.sym(entry.export_name());
-            self.attributes(entry.attributes());
+            self.write_sym_ref(out, entry.export_name());
+            self.write_attributes(out, entry.attributes());
         }
-        self.u32(code.star_export_entries.len() as u32);
+        write_u32(out, code.star_export_entries.len() as u32);
         for request in &code.star_export_entries {
-            self.request(request);
+            self.write_request(out, request);
+        }
+    }
+
+    fn write_functions(&mut self, out: &mut Vec<u8>, functions: &[(u32, BindingLocator)]) {
+        write_u32(out, functions.len() as u32);
+        for (index, locator) in functions {
+            write_u32(out, *index);
+            self.write_locator(out, locator);
         }
     }
 
@@ -486,143 +520,224 @@ impl<'a> Writer<'a> {
         Some(())
     }
 
-    /// Writes down the scopes [`Writer::scope_ref`] numbered, each with its outer scope's: 0 for
-    /// the realm's global scope.
-    fn write_scopes(&mut self) -> Option<()> {
-        self.u32(self.scopes.len() as u32);
+    fn build_strings(&self) -> Option<(Vec<u32>, Vec<u8>)> {
+        let mut offsets = Vec::with_capacity(self.strings.len() + 1);
+        let mut payload = Vec::with_capacity(self.strings.len() * 12);
+        offsets.push(0);
+        for string in &self.strings {
+            match string.as_str().variant() {
+                JsStrVariant::Latin1(bytes) => {
+                    payload.push(0);
+                    payload.extend_from_slice(bytes);
+                }
+                JsStrVariant::Utf16(units) => {
+                    payload.push(1);
+                    payload.reserve(units.len() * 2);
+                    for unit in units {
+                        payload.extend_from_slice(&unit.to_le_bytes());
+                    }
+                }
+            }
+            offsets.push(u32::try_from(payload.len()).ok()?);
+        }
+        Some((offsets, payload))
+    }
+
+    fn build_scopes(&mut self) -> Option<(Vec<u32>, Vec<u8>)> {
+        let mut offsets = Vec::with_capacity(self.scopes.len() + 1);
+        let mut payload = Vec::with_capacity(self.scopes.len() * 24);
+        offsets.push(0);
         for index in 0..self.scopes.len() {
             let scope = self.scopes[index].clone();
             let outer = match scope.outer() {
                 None => 0,
                 Some(outer) if outer.ptr_eq(&self.global) => 0,
-                // Every outer scope was numbered before the scopes inside it.
                 Some(outer) => *self.scope_ids.get(&outer.addr())?,
             };
-            self.u32(outer);
+            write_u32(&mut payload, outer);
             let parts = scope.parts();
-            self.u32(parts.index);
-            self.u8(u8::from(parts.function)
-                | (u8::from(parts.arrow) << 1)
-                | (u8::from(parts.this_escaped) << 2));
-            self.u32(parts.bindings.len() as u32);
+            write_u32(&mut payload, parts.index);
+            write_u8(
+                &mut payload,
+                u8::from(parts.function)
+                    | (u8::from(parts.arrow) << 1)
+                    | (u8::from(parts.this_escaped) << 2),
+            );
+            write_u32(&mut payload, parts.bindings.len() as u32);
             for binding in &parts.bindings {
-                self.string(&binding.name);
-                self.u32(binding.index);
-                self.u8(binding.flags);
+                self.write_string_ref(&mut payload, &binding.name);
+                write_u32(&mut payload, binding.index);
+                write_u8(&mut payload, binding.flags);
             }
+            offsets.push(u32::try_from(payload.len()).ok()?);
         }
-        Some(())
+        Some((offsets, payload))
     }
 
-    /// Writes down the code blocks [`Writer::collect_code`] numbered, parents first.
-    fn write_codes(&mut self) -> Option<()> {
-        self.u32(self.codes.len() as u32);
+    fn build_codes(&mut self) -> Option<(Vec<u32>, Vec<u8>)> {
+        let mut offsets = Vec::with_capacity(self.codes.len() + 1);
+        let mut payload = Vec::with_capacity(self.codes.len() * 64);
+        offsets.push(0);
         for index in 0..self.codes.len() {
             let code = self.codes[index].clone();
-            self.code(&code)?;
+            self.write_code(&mut payload, &code)?;
+            offsets.push(u32::try_from(payload.len()).ok()?);
         }
-        Some(())
+        Some((offsets, payload))
     }
 
-    /// Writes down the functions a module declares: where each is among its code's constants,
-    /// and the binding linking puts it in.
-    fn write_functions(&mut self, functions: &[(u32, BindingLocator)]) {
-        self.u32(functions.len() as u32);
-        for (index, locator) in functions {
-            self.u32(*index);
-            self.locator(locator);
+    fn write_code(&mut self, out: &mut Vec<u8>, code: &CodeBlock) -> Option<()> {
+        // Stub header first so `CachedModule::stub` only reads the leading bytes.
+        write_u32(out, u32::from(code.flags.get().bits()));
+        write_u32(out, code.length);
+        write_u32(out, code.parameter_length);
+        write_u8(
+            out,
+            match code.this_mode {
+                ThisMode::Lexical => 0,
+                ThisMode::Strict => 1,
+                ThisMode::Global => 2,
+            },
+        );
+        self.write_string_ref(out, code.name());
+        match code.source_info.text_spanned().span() {
+            None => write_u8(out, 0),
+            Some(span) => {
+                write_u8(out, 1);
+                write_u64(out, span.start().pos() as u64);
+                write_u64(out, span.end().pos() as u64);
+            }
         }
-    }
 
-    fn code(&mut self, code: &CodeBlock) -> Option<()> {
-        self.u32(u32::from(code.flags.get().bits()));
-        self.u32(code.length);
-        self.u32(code.parameter_length);
-        self.u32(code.register_count);
-        self.u8(match code.this_mode {
-            ThisMode::Lexical => 0,
-            ThisMode::Strict => 1,
-            ThisMode::Global => 2,
-        });
-        self.u32(code.mapped_arguments_binding_indices.len() as u32);
+        // Code body.
+        write_u32(out, code.register_count);
+        write_u32(out, code.mapped_arguments_binding_indices.len() as u32);
         for index in &code.mapped_arguments_binding_indices {
-            self.u32(index.map_or(0, |index| index + 1));
+            write_u32(out, index.map_or(0, |index| index + 1));
         }
-        self.bytes(&code.bytecode.bytes);
-        self.u32(code.constants.len() as u32);
+        write_bytes(out, &code.bytecode.bytes);
+        write_u32(out, code.constants.len() as u32);
         for constant in &code.constants {
             match constant {
                 Constant::String(string) => {
-                    self.u8(0);
-                    self.string(string);
+                    write_u8(out, 0);
+                    self.write_string_ref(out, string);
                 }
                 Constant::Function(function) => {
-                    self.u8(1);
+                    write_u8(out, 1);
                     let function = CodeBlock::read_back(function)?;
                     let address = std::ptr::from_ref::<CodeBlock>(&*function) as usize;
                     let id = *self.code_ids.get(&address)?;
-                    self.u32(id);
+                    write_u32(out, id);
                 }
                 Constant::BigInt(bigint) => {
-                    self.u8(2);
-                    self.bytes(bigint.to_string_radix(16).as_bytes());
+                    write_u8(out, 2);
+                    write_bytes(out, bigint.to_string_radix(16).as_bytes());
                 }
                 Constant::Scope(scope) => {
-                    self.u8(3);
+                    write_u8(out, 3);
                     let id = self.scope_ref(scope)?;
-                    self.u32(id);
+                    write_u32(out, id);
                 }
             }
         }
-        self.u32(code.bindings.len() as u32);
+        write_u32(out, code.bindings.len() as u32);
         for locator in &code.bindings {
-            self.locator(locator);
+            self.write_locator(out, locator);
         }
-        self.u32(code.handlers.len() as u32);
+        write_u32(out, code.handlers.len() as u32);
         for handler in &code.handlers {
-            self.u32(handler.start.as_u32());
-            self.u32(handler.end.as_u32());
-            self.u32(handler.environment_count);
+            write_u32(out, handler.start.as_u32());
+            write_u32(out, handler.end.as_u32());
+            write_u32(out, handler.environment_count);
         }
-        self.u32(code.ic.len() as u32);
+        write_u32(out, code.ic.len() as u32);
         for ic in &code.ic {
-            self.string(&ic.name);
+            self.write_string_ref(out, &ic.name);
         }
-        let map = code.source_info.map();
-        self.u32(map.entries().len() as u32);
-        for entry in map.entries() {
-            self.u32(entry.pc);
+
+        // Delta + zigzag encoded source map.
+        let entries = code.source_info.map().entries();
+        write_u32(out, entries.len() as u32);
+        let mut prev_pc: u32 = 0;
+        let mut prev_line: i64 = 1;
+        let mut prev_col: i64 = 1;
+        for entry in entries {
+            let delta_pc = entry.pc.checked_sub(prev_pc)?;
+            prev_pc = entry.pc;
             match entry.position {
-                None => self.u8(0),
+                None => write_u64(out, u64::from(delta_pc) << 2),
                 Some(position) => {
-                    self.u8(1);
-                    self.position(position);
+                    let line = i64::from(position.line_number());
+                    let col = i64::from(position.column_number());
+                    let dl = line - prev_line;
+                    let dc = col - prev_col;
+                    if dl == 0 {
+                        write_u64(out, (u64::from(delta_pc) << 2) | 1);
+                        write_u64(out, zigzag_encode(dc));
+                    } else {
+                        write_u64(out, (u64::from(delta_pc) << 2) | 2);
+                        write_u64(out, zigzag_encode(dl));
+                        write_u64(out, zigzag_encode(dc));
+                    }
+                    prev_line = line;
+                    prev_col = col;
                 }
             }
         }
-        self.string(code.name());
-        match code.source_info.text_spanned().span() {
-            None => self.u8(0),
-            Some(span) => {
-                self.u8(1);
-                self.u64(span.start().pos() as u64);
-                self.u64(span.end().pos() as u64);
-            }
-        }
-        self.u32(code.global_lexs.len() as u32);
+
+        write_u32(out, code.global_lexs.len() as u32);
         for index in &code.global_lexs {
-            self.u32(*index);
+            write_u32(out, *index);
         }
-        self.u32(code.global_fns.len() as u32);
+        write_u32(out, code.global_fns.len() as u32);
         for binding in &code.global_fns {
-            self.u32(binding.name_index);
-            self.u32(binding.function_index);
+            write_u32(out, binding.name_index);
+            write_u32(out, binding.function_index);
         }
-        self.u32(code.global_vars.len() as u32);
+        write_u32(out, code.global_vars.len() as u32);
         for index in &code.global_vars {
-            self.u32(*index);
+            write_u32(out, *index);
         }
         Some(())
+    }
+
+    fn finish(
+        &self,
+        source_text: &SourceText,
+        kind: Kind,
+        exclude_global: &std::ops::Range<u32>,
+        meta: &[u8],
+        scopes: (&[u32], &[u8]),
+        codes: (&[u32], &[u8]),
+    ) -> Option<Vec<u8>> {
+        let (string_offsets, string_payload) = self.build_strings()?;
+        let (source_len, source_digest) = source_text.len_and_digest();
+        let total = 64
+            + string_offsets.len() * 4
+            + string_payload.len()
+            + meta.len()
+            + scopes.0.len() * 4
+            + scopes.1.len()
+            + codes.0.len() * 4
+            + codes.1.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&MAGIC);
+        write_u32(&mut out, FORMAT);
+        write_u64(&mut out, fingerprint());
+        write_u64(&mut out, source_len as u64);
+        write_u64(&mut out, source_digest);
+        write_u64(
+            &mut out,
+            global_digest_excluding(&self.global, exclude_global),
+        );
+        write_u8(&mut out, u8::from(kind == Kind::Script));
+
+        write_section(&mut out, &string_offsets, &string_payload)?;
+        out.extend_from_slice(meta);
+        write_section(&mut out, scopes.0, scopes.1)?;
+        write_section(&mut out, codes.0, codes.1)?;
+        Some(out)
     }
 }
 
@@ -632,6 +747,27 @@ impl<'a> Writer<'a> {
 pub(crate) type Refused = &'static str;
 
 type Read<T> = Result<T, Refused>;
+
+enum CacheBytes<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl CacheBytes<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes.as_slice(),
+        }
+    }
+
+    fn into_boxed_slice(self) -> Box<[u8]> {
+        match self {
+            Self::Borrowed(bytes) => bytes.to_vec().into_boxed_slice(),
+            Self::Owned(bytes) => bytes.into_boxed_slice(),
+        }
+    }
+}
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -701,31 +837,6 @@ impl<'a> Reader<'a> {
         self.take(len)
     }
 
-    fn string(&mut self) -> Read<JsString> {
-        match self.u8()? {
-            0 => {
-                let bytes = self.bytes()?;
-                Ok(JsString::from(crate::string::JsStr::latin1(bytes)))
-            }
-            1 => {
-                let len = self.count(2)?;
-                let bytes = self.take(len * 2)?;
-                let units: Vec<u16> = bytes
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                    .collect();
-                Ok(JsString::from(&units[..]))
-            }
-            _ => Err("unknown string encoding"),
-        }
-    }
-
-    fn sym(&mut self, interner: &mut Interner) -> Read<Sym> {
-        let string = self.string()?;
-        let units = string.to_vec();
-        Ok(interner.get_or_intern(&units[..]))
-    }
-
     fn position(&mut self) -> Read<Position> {
         let line = self.u32()?;
         let column = self.u32()?;
@@ -734,140 +845,362 @@ impl<'a> Reader<'a> {
         }
         Ok(Position::new(line, column))
     }
+}
 
-    fn attributes(&mut self, interner: &mut Interner) -> Read<Box<[AstImportAttribute]>> {
-        let count = self.count(4)?;
-        let mut attributes = Vec::with_capacity(count);
-        for _ in 0..count {
-            let key = self.sym(interner)?;
-            let value = self.sym(interner)?;
-            attributes.push(AstImportAttribute::new(key, value));
-        }
-        Ok(attributes.into_boxed_slice())
-    }
+/// An indexed section `[count, offsets: [u32 LE; count + 1], payload]` inside a cache buffer.
+#[derive(Clone, Copy)]
+struct Section {
+    count: usize,
+    offsets_start: usize,
+    payload_start: usize,
+    payload_end: usize,
+}
 
-    fn request(&mut self) -> Read<ModuleRequest> {
-        let specifier = self.string()?;
-        let count = self.count(4)?;
-        let mut attributes = Vec::with_capacity(count);
-        for _ in 0..count {
-            let key = self.string()?;
-            let value = self.string()?;
-            attributes.push(ImportAttribute::new(key, value));
+impl Section {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
+        let count = usize::try_from(reader.u32()?).map_err(|_| "count out of range")?;
+        let entries = count.checked_add(1).ok_or("count out of range")?;
+        let offsets_len = entries.checked_mul(4).ok_or("offsets out of range")?;
+        let offsets_start = reader.pos;
+        let offsets_bytes = reader.take(offsets_len)?;
+        let first = u32::from_le_bytes([
+            offsets_bytes[0],
+            offsets_bytes[1],
+            offsets_bytes[2],
+            offsets_bytes[3],
+        ]);
+        if first != 0 {
+            return Err("section offsets do not start at 0");
         }
-        Ok(ModuleRequest::new(specifier, attributes.into_boxed_slice()))
-    }
-
-    fn locator(&mut self) -> Read<BindingLocator> {
-        let name = self.string()?;
-        let scope = self.u32()?;
-        let index = self.u32()?;
-        let unique = self.u32()?;
-        Ok(BindingLocator::from_parts(name, scope, index, unique))
-    }
-
-    fn module_code(&mut self, path: Option<&Path>, interner: &mut Interner) -> Read<ModuleCode> {
-        let has_tla = self.bool()?;
-        let count = self.count(2)?;
-        let mut requested_modules = indexmap::IndexSet::default();
-        for _ in 0..count {
-            if !requested_modules.insert(self.request()?) {
-                return Err("a module requested twice");
-            }
-        }
-        let count = self.count(4)?;
-        let mut import_entries = Vec::with_capacity(count);
-        for _ in 0..count {
-            let module_request = self.sym(interner)?;
-            let import_name = match self.u8()? {
-                0 => ImportName::Namespace,
-                1 => ImportName::Name(self.sym(interner)?),
-                _ => return Err("unknown import name"),
-            };
-            let local = self.sym(interner)?;
-            let start = self.position()?;
-            let end = self.position()?;
-            if start > end {
-                return Err("span ends before it starts");
-            }
-            let attributes = self.attributes(interner)?;
-            import_entries.push(ImportEntry::new(
-                module_request,
-                import_name,
-                Identifier::new(local, Span::new(start, end)),
-                attributes,
-            ));
-        }
-        let count = self.count(2)?;
-        let mut local_export_entries = Vec::with_capacity(count);
-        for _ in 0..count {
-            let local = self.sym(interner)?;
-            let export = self.sym(interner)?;
-            local_export_entries.push(LocalExportEntry::new(local, export));
-        }
-        let count = self.count(4)?;
-        let mut indirect_export_entries = Vec::with_capacity(count);
-        for _ in 0..count {
-            let module_request = self.sym(interner)?;
-            let import_name = match self.u8()? {
-                0 => ReExportImportName::Star,
-                1 => ReExportImportName::Name(self.sym(interner)?),
-                _ => return Err("unknown re-export name"),
-            };
-            let export_name = self.sym(interner)?;
-            let attributes = self.attributes(interner)?;
-            indirect_export_entries.push(IndirectExportEntry::new(
-                module_request,
-                import_name,
-                export_name,
-                attributes,
-            ));
-        }
-        let count = self.count(2)?;
-        let mut star_export_entries = Vec::with_capacity(count);
-        for _ in 0..count {
-            star_export_entries.push(self.request()?);
-        }
-        // Linking looks every import and re-export up among the modules it requests.
-        let requested = |module_request: Sym, attributes: &[AstImportAttribute]| {
-            let request = ModuleRequest::from_ast(
-                module_request.to_js_string(interner),
-                attributes,
-                interner,
-            );
-            requested_modules.contains(&request)
-        };
-        if !import_entries
-            .iter()
-            .all(|entry| requested(entry.module_request(), entry.attributes()))
-            || !indirect_export_entries
-                .iter()
-                .all(|entry| requested(entry.module_request(), entry.attributes()))
-            || !star_export_entries
-                .iter()
-                .all(|request| requested_modules.contains(request))
-        {
-            return Err("an import or export of a module the module does not request");
-        }
-        Ok(ModuleCode {
-            has_tla,
-            requested_modules,
-            path: path.map(Path::to_path_buf),
-            import_entries,
-            local_export_entries,
-            indirect_export_entries,
-            star_export_entries,
+        let last_off = offsets_len - 4;
+        let total_len = u32::from_le_bytes([
+            offsets_bytes[last_off],
+            offsets_bytes[last_off + 1],
+            offsets_bytes[last_off + 2],
+            offsets_bytes[last_off + 3],
+        ]) as usize;
+        let payload_start = reader.pos;
+        let _ = reader.take(total_len)?;
+        let payload_end = reader.pos;
+        Ok(Self {
+            count,
+            offsets_start,
+            payload_start,
+            payload_end,
         })
     }
+
+    #[inline]
+    fn item<'b>(&self, bytes: &'b [u8], index: usize) -> Read<&'b [u8]> {
+        if index >= self.count {
+            return Err("section index out of range");
+        }
+        let off = self.offsets_start + index * 4;
+        let start = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            as usize;
+        let end = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]) as usize;
+        let payload_len = self.payload_end - self.payload_start;
+        if start > end || end > payload_len {
+            return Err("corrupt section offset");
+        }
+        Ok(&bytes[self.payload_start + start..self.payload_start + end])
+    }
+
+    fn verify_all_offsets(&self, bytes: &[u8]) -> Read<()> {
+        let payload_len = self.payload_end - self.payload_start;
+        let mut prev = 0usize;
+        for index in 1..=self.count {
+            let off = self.offsets_start + index * 4;
+            let cur =
+                u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                    as usize;
+            if cur < prev || cur > payload_len {
+                return Err("non-monotonic section offsets");
+            }
+            prev = cur;
+        }
+        Ok(())
+    }
+}
+
+fn decode_string_record(slice: &[u8]) -> Read<JsString> {
+    let (&tag, data) = slice.split_first().ok_or("truncated string")?;
+    match tag {
+        0 => Ok(JsString::from(crate::string::JsStr::latin1(data))),
+        1 => {
+            if !data.len().is_multiple_of(2) {
+                return Err("truncated utf16 string");
+            }
+            let units: Vec<u16> = data
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            Ok(JsString::from(&units[..]))
+        }
+        _ => Err("unknown string encoding"),
+    }
+}
+
+fn verify_string_record(slice: &[u8]) -> Read<()> {
+    let (&tag, data) = slice.split_first().ok_or("truncated string")?;
+    match tag {
+        0 => Ok(()),
+        1 if data.len().is_multiple_of(2) => Ok(()),
+        1 => Err("truncated utf16 string"),
+        _ => Err("unknown string encoding"),
+    }
+}
+
+/// On-demand string lookup backed by a [`Section`] before [`CachedModule`] is built.
+struct StringTable<'a> {
+    bytes: &'a [u8],
+    section: Section,
+}
+
+impl StringTable<'_> {
+    fn get(&self, id: u32) -> Read<JsString> {
+        let slice = self.section.item(self.bytes, id as usize)?;
+        decode_string_record(slice)
+    }
+
+    fn sym(&self, id: u32, interner: &mut Interner) -> Read<Sym> {
+        let string = self.get(id)?;
+        let units = string.to_vec();
+        Ok(interner.get_or_intern(&units[..]))
+    }
+
+    fn verify_all(&self) -> Read<()> {
+        self.section.verify_all_offsets(self.bytes)?;
+        for index in 0..self.section.count {
+            let slice = self.section.item(self.bytes, index)?;
+            verify_string_record(slice)?;
+        }
+        Ok(())
+    }
+}
+
+fn read_attributes(
+    reader: &mut Reader<'_>,
+    strings: &StringTable<'_>,
+    interner: &mut Interner,
+) -> Read<Box<[AstImportAttribute]>> {
+    let count = reader.count(2)?;
+    let mut attributes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let key = strings.sym(reader.u32()?, interner)?;
+        let value = strings.sym(reader.u32()?, interner)?;
+        attributes.push(AstImportAttribute::new(key, value));
+    }
+    Ok(attributes.into_boxed_slice())
+}
+
+fn read_request(reader: &mut Reader<'_>, strings: &StringTable<'_>) -> Read<ModuleRequest> {
+    let specifier = strings.get(reader.u32()?)?;
+    let count = reader.count(2)?;
+    let mut attributes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let key = strings.get(reader.u32()?)?;
+        let value = strings.get(reader.u32()?)?;
+        attributes.push(ImportAttribute::new(key, value));
+    }
+    Ok(ModuleRequest::new(specifier, attributes.into_boxed_slice()))
+}
+
+fn read_locator(
+    reader: &mut Reader<'_>,
+    get_string: &dyn Fn(u32) -> Read<JsString>,
+) -> Read<BindingLocator> {
+    let name = get_string(reader.u32()?)?;
+    let scope = reader.u32()?;
+    let index = reader.u32()?;
+    let unique = reader.u32()?;
+    Ok(BindingLocator::from_parts(name, scope, index, unique))
+}
+
+fn read_module_code(
+    reader: &mut Reader<'_>,
+    strings: &StringTable<'_>,
+    path: Option<&Path>,
+    interner: &mut Interner,
+) -> Read<ModuleCode> {
+    let has_tla = reader.bool()?;
+    let count = reader.count(2)?;
+    let mut requested_modules = indexmap::IndexSet::default();
+    for _ in 0..count {
+        if !requested_modules.insert(read_request(reader, strings)?) {
+            return Err("a module requested twice");
+        }
+    }
+    let count = reader.count(4)?;
+    let mut import_entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let module_request = strings.sym(reader.u32()?, interner)?;
+        let import_name = match reader.u8()? {
+            0 => ImportName::Namespace,
+            1 => ImportName::Name(strings.sym(reader.u32()?, interner)?),
+            _ => return Err("unknown import name"),
+        };
+        let local = strings.sym(reader.u32()?, interner)?;
+        let start = reader.position()?;
+        let end = reader.position()?;
+        if start > end {
+            return Err("span ends before it starts");
+        }
+        let attributes = read_attributes(reader, strings, interner)?;
+        import_entries.push(ImportEntry::new(
+            module_request,
+            import_name,
+            Identifier::new(local, Span::new(start, end)),
+            attributes,
+        ));
+    }
+    let count = reader.count(2)?;
+    let mut local_export_entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let local = strings.sym(reader.u32()?, interner)?;
+        let export = strings.sym(reader.u32()?, interner)?;
+        local_export_entries.push(LocalExportEntry::new(local, export));
+    }
+    let count = reader.count(4)?;
+    let mut indirect_export_entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let module_request = strings.sym(reader.u32()?, interner)?;
+        let import_name = match reader.u8()? {
+            0 => ReExportImportName::Star,
+            1 => ReExportImportName::Name(strings.sym(reader.u32()?, interner)?),
+            _ => return Err("unknown re-export name"),
+        };
+        let export_name = strings.sym(reader.u32()?, interner)?;
+        let attributes = read_attributes(reader, strings, interner)?;
+        indirect_export_entries.push(IndirectExportEntry::new(
+            module_request,
+            import_name,
+            export_name,
+            attributes,
+        ));
+    }
+    let count = reader.count(2)?;
+    let mut star_export_entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        star_export_entries.push(read_request(reader, strings)?);
+    }
+    let requested = |module_request: Sym, attributes: &[AstImportAttribute]| {
+        let request =
+            ModuleRequest::from_ast(module_request.to_js_string(interner), attributes, interner);
+        requested_modules.contains(&request)
+    };
+    if !import_entries
+        .iter()
+        .all(|entry| requested(entry.module_request(), entry.attributes()))
+        || !indirect_export_entries
+            .iter()
+            .all(|entry| requested(entry.module_request(), entry.attributes()))
+        || !star_export_entries
+            .iter()
+            .all(|request| requested_modules.contains(request))
+    {
+        return Err("an import or export of a module the module does not request");
+    }
+    Ok(ModuleCode {
+        has_tla,
+        requested_modules,
+        path: path.map(Path::to_path_buf),
+        import_entries,
+        local_export_entries,
+        indirect_export_entries,
+        star_export_entries,
+    })
+}
+
+fn read_scope_body(
+    reader: &mut Reader<'_>,
+    outer: Scope,
+    get_string: &dyn Fn(u32) -> Read<JsString>,
+) -> Read<Scope> {
+    let index = reader.u32()?;
+    let flags = reader.u8()?;
+    if flags & !0b111 != 0 {
+        return Err("unknown scope flags");
+    }
+    let count = reader.count(3)?;
+    let mut bindings = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = get_string(reader.u32()?)?;
+        let binding_index = reader.u32()?;
+        let binding_flags = reader.u8()?;
+        bindings.push(BindingParts {
+            name,
+            index: binding_index,
+            flags: binding_flags,
+        });
+    }
+    let parts = ScopeParts {
+        index,
+        function: flags & 1 != 0,
+        arrow: flags & 2 != 0,
+        this_escaped: flags & 4 != 0,
+        bindings,
+    };
+    Scope::from_parts(outer, parts)
+}
+
+fn read_stub_header(
+    reader: &mut Reader<'_>,
+    source_len: usize,
+    get_string: &dyn Fn(u32) -> Read<JsString>,
+) -> Read<StubHeader> {
+    let flags = u16::try_from(reader.u32()?).map_err(|_| "unknown code flags")?;
+    let flags = CodeBlockFlags::from_bits(flags).ok_or("unknown code flags")?;
+    let length = reader.u32()?;
+    let parameter_length = reader.u32()?;
+    let this_mode = match reader.u8()? {
+        0 => ThisMode::Lexical,
+        1 => ThisMode::Strict,
+        2 => ThisMode::Global,
+        _ => return Err("unknown this mode"),
+    };
+    let name = get_string(reader.u32()?)?;
+    let span = if reader.bool()? {
+        let start = usize::try_from(reader.u64()?).map_err(|_| "span out of range")?;
+        let end = usize::try_from(reader.u64()?).map_err(|_| "span out of range")?;
+        if start > end || end > source_len {
+            return Err("a span outside the source text");
+        }
+        Some(LinearSpan::new(
+            LinearPosition::new(start),
+            LinearPosition::new(end),
+        ))
+    } else {
+        None
+    };
+    Ok(StubHeader {
+        flags,
+        length,
+        parameter_length,
+        this_mode,
+        name,
+        span,
+    })
+}
+
+struct StubHeader {
+    flags: CodeBlockFlags,
+    length: u32,
+    parameter_length: u32,
+    this_mode: ThisMode,
+    name: JsString,
+    span: Option<LinearSpan>,
 }
 
 /// A code block as read, before the code blocks it nests are made.
 struct RawCode {
-    flags: CodeBlockFlags,
-    length: u32,
-    parameter_length: u32,
+    stub: StubHeader,
     register_count: u32,
-    this_mode: ThisMode,
     mapped_arguments_binding_indices: ThinVec<Option<u32>>,
     bytecode: Box<[u8]>,
     constants: Vec<RawConstant>,
@@ -875,8 +1208,6 @@ struct RawCode {
     handlers: ThinVec<Handler>,
     ic: Box<[InlineCache]>,
     entries: Box<[Entry]>,
-    name: JsString,
-    span: Option<LinearSpan>,
     global_lexs: Box<[u32]>,
     global_fns: Box<[GlobalFunctionBinding]>,
     global_vars: Box<[u32]>,
@@ -889,59 +1220,120 @@ enum RawConstant {
     Scope(Scope),
 }
 
-/// Code read back — a module's, or a script's: the bytes of its code blocks, checked whole when
-/// they were read and each made into a code block when its function is first called (see
-/// `LazyCode`).
+/// Code read back — a module's, or a script's: the bytes of its indexed sections, with strings,
+/// scopes and code blocks decoded on demand when functions are first called (see `LazyCode`).
 pub(crate) struct CachedModule {
     bytes: Box<[u8]>,
-    /// Each code block: where its record is in `bytes`, and what its stub is made with.
-    codes: Box<[CodeMeta]>,
-    scopes: Box<[Scope]>,
+    strings_sec: Section,
+    scopes_sec: Section,
+    codes_sec: Section,
+    strings: Box<[OnceCell<JsString>]>,
+    scopes: Box<[OnceCell<Scope>]>,
     global: Scope,
+    /// Number of bindings in `global` right after this module/script was loaded
+    /// (including `pending_lexicals`).
+    global_bindings_at_load: u32,
+    pending_lexicals: Box<[BindingParts]>,
     source_text: SourceText,
+    source_len: usize,
     path: SourcePath,
+    /// `true` when `from_code_cache` already verified every code block up front.
+    verified_eagerly: bool,
 }
 
 impl std::fmt::Debug for CachedModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CachedModule")
             .field("bytes", &self.bytes.len())
-            .field("codes", &self.codes.len())
+            .field("codes", &self.codes_sec.count)
             .finish_non_exhaustive()
     }
 }
 
-/// What a code block's stub is made with, and where its record is.
-struct CodeMeta {
-    start: usize,
-    end: usize,
-    flags: CodeBlockFlags,
-    length: u32,
-    parameter_length: u32,
-    this_mode: ThisMode,
-    name: JsString,
-    span: Option<LinearSpan>,
-}
-
 impl CachedModule {
-    fn scope(&self, id: u32) -> Read<Scope> {
-        match id as usize {
-            0 => Ok(self.global.clone()),
-            n => self.scopes.get(n - 1).cloned().ok_or("no such scope"),
+    fn string(&self, id: u32) -> Read<JsString> {
+        let index = id as usize;
+        let cell = self.strings.get(index).ok_or("no such string")?;
+        if let Some(string) = cell.get() {
+            return Ok(string.clone());
         }
+        let slice = self.strings_sec.item(&self.bytes, index)?;
+        let string = decode_string_record(slice)?;
+        drop(cell.set(string.clone()));
+        Ok(string)
+    }
+
+    fn scope(&self, id: u32) -> Read<Scope> {
+        if id == 0 {
+            return Ok(self.global.clone());
+        }
+        let target_idx = (id - 1) as usize;
+        let cell = self.scopes.get(target_idx).ok_or("no such scope")?;
+        if let Some(scope) = cell.get() {
+            return Ok(scope.clone());
+        }
+        // Iteratively collect unmaterialized ancestors. Strict `outer_id < cur_id` guarantees acyclicity.
+        let mut chain = Vec::new();
+        let mut cur_id = id;
+        while cur_id != 0 {
+            let cur_idx = (cur_id - 1) as usize;
+            let cur_cell = self.scopes.get(cur_idx).ok_or("no such scope")?;
+            if cur_cell.get().is_some() {
+                break;
+            }
+            let slice = self.scopes_sec.item(&self.bytes, cur_idx)?;
+            let mut reader = Reader {
+                bytes: slice,
+                pos: 0,
+            };
+            let outer_id = reader.u32()?;
+            if outer_id >= cur_id {
+                return Err("scope inside one not read yet");
+            }
+            chain.push((cur_idx, outer_id, slice, reader.pos));
+            cur_id = outer_id;
+        }
+        for (cur_idx, outer_id, slice, body_pos) in chain.into_iter().rev() {
+            let outer = if outer_id == 0 {
+                self.global.clone()
+            } else {
+                self.scopes[(outer_id - 1) as usize]
+                    .get()
+                    .cloned()
+                    .ok_or("no such scope")?
+            };
+            let mut reader = Reader {
+                bytes: slice,
+                pos: body_pos,
+            };
+            let scope = read_scope_body(&mut reader, outer, &|sid| self.string(sid))?;
+            if reader.remaining() != 0 {
+                return Err("bytes after scope");
+            }
+            drop(self.scopes[cur_idx].set(scope));
+        }
+        self.scopes[target_idx]
+            .get()
+            .cloned()
+            .ok_or("no such scope")
     }
 
     /// The stub of the code block `index`: what is read of a function before it runs, with its
     /// record to read when it is first called.
     fn stub(self: &Rc<Self>, index: usize) -> Read<CodeBlock> {
-        let meta = self.codes.get(index).ok_or("no such code")?;
+        let slice = self.codes_sec.item(&self.bytes, index)?;
+        let mut reader = Reader {
+            bytes: slice,
+            pos: 0,
+        };
+        let meta = read_stub_header(&mut reader, self.source_len, &|sid| self.string(sid))?;
         let mut code = CodeBlock::new(meta.name.clone(), meta.length, false);
         code.flags.set(meta.flags);
-        code.this_mode = meta.this_mode.clone();
+        code.this_mode = meta.this_mode;
         code.parameter_length = meta.parameter_length;
         code.source_info = SourceInfo::new(
             SourceMap::new(Box::default(), self.path.clone()),
-            meta.name.clone(),
+            meta.name,
             SpannedSourceText::new(self.source_text.clone(), meta.span),
         );
         code.lazy = Some(Box::new(LazyCode::cached(self.clone(), index)));
@@ -949,28 +1341,45 @@ impl CachedModule {
     }
 
     /// Makes the code block `index` from its record, with stubs for the code blocks it nests.
-    /// Its record was checked when the module was read, so this only fails if that check let
-    /// something through.
+    /// In authenticated on-demand mode (`!self.verified_eagerly`), runs full bytecode, table,
+    /// handler, source-map, and global-binding verification on this record before returning it.
     pub(crate) fn code(self: &Rc<Self>, index: usize) -> Read<CodeBlock> {
-        let meta = self.codes.get(index).ok_or("no such code")?;
-        let bytes = self.bytes.get(meta.start..meta.end).ok_or("no such code")?;
-        let mut reader = Reader { bytes, pos: 0 };
-        let raw = read_code(&mut reader, index, self.codes.len(), &|id| self.scope(id))?;
+        let slice = self.codes_sec.item(&self.bytes, index)?;
+        let mut reader = Reader {
+            bytes: slice,
+            pos: 0,
+        };
+        let ctx = ReadCodeCtx {
+            index,
+            code_count: self.codes_sec.count,
+            scope_count: self.scopes_sec.count,
+            source_len: self.source_len,
+            verify: !self.verified_eagerly,
+            global: &self.global,
+            global_bindings_at_load: self.global_bindings_at_load,
+            pending_lexicals: &self.pending_lexicals,
+        };
+        let raw = read_code(&mut reader, &ctx, &|sid| self.string(sid), &|id| {
+            self.scope(id)
+        })?;
+        if reader.remaining() != 0 {
+            return Err("bytes after code");
+        }
         let mut constants = ThinVec::with_capacity(raw.constants.len());
         for constant in raw.constants {
             constants.push(match constant {
                 RawConstant::String(string) => Constant::String(string),
-                RawConstant::Function(index) => Constant::Function(Gc::new(self.stub(index)?)),
+                RawConstant::Function(child) => Constant::Function(Gc::new(self.stub(child)?)),
                 RawConstant::BigInt(bigint) => Constant::BigInt(bigint),
                 RawConstant::Scope(scope) => Constant::Scope(scope),
             });
         }
         Ok(CodeBlock {
-            flags: std::cell::Cell::new(raw.flags),
-            length: raw.length,
-            parameter_length: raw.parameter_length,
+            flags: std::cell::Cell::new(raw.stub.flags),
+            length: raw.stub.length,
+            parameter_length: raw.stub.parameter_length,
             register_count: raw.register_count,
-            this_mode: raw.this_mode,
+            this_mode: raw.stub.this_mode,
             mapped_arguments_binding_indices: raw.mapped_arguments_binding_indices,
             bytecode: Bytecode {
                 bytes: raw.bytecode,
@@ -981,8 +1390,8 @@ impl CachedModule {
             ic: raw.ic,
             source_info: SourceInfo::new(
                 SourceMap::new(raw.entries, self.path.clone()),
-                raw.name,
-                SpannedSourceText::new(self.source_text.clone(), raw.span),
+                raw.stub.name,
+                SpannedSourceText::new(self.source_text.clone(), raw.stub.span),
             ),
             global_lexs: raw.global_lexs,
             global_fns: raw.global_fns,
@@ -997,14 +1406,13 @@ impl CachedModule {
     }
 }
 
-/// Reads the header [`Writer::new`] wrote: what code is, this format's and this build's,
-/// compiled from `source_text` against `realm`'s global scope. Answers that scope, and whether
-/// the code is a module's or a script's.
+/// Reads the header [`Writer::finish`] wrote: what code is, this format's and this build's,
+/// compiled from `source_text` against `realm`'s global scope.
 fn read_header(
     reader: &mut Reader<'_>,
     source_text: &SourceText,
     realm: &Realm,
-) -> Read<(Scope, Kind)> {
+) -> Read<(Scope, Kind, usize)> {
     if reader.take(4)? != MAGIC {
         return Err("not written-down code");
     }
@@ -1014,8 +1422,8 @@ fn read_header(
     if reader.u64()? != fingerprint() {
         return Err("written by another build");
     }
-    let units = source_text.code_points().unwrap_or(&[]);
-    if reader.u64()? != units.len() as u64 || reader.u64()? != source_digest(units) {
+    let (source_len, digest) = source_text.len_and_digest();
+    if reader.u64()? != source_len as u64 || reader.u64()? != digest {
         return Err("compiled from another source text");
     }
     let global = realm.scope().clone();
@@ -1027,15 +1435,23 @@ fn read_header(
         1 => Kind::Script,
         _ => return Err("unknown kind of code"),
     };
-    Ok((global, kind))
+    Ok((global, kind, source_len))
 }
 
-/// Reads the scopes [`Writer::write_scopes`] wrote, each with the outer scope it was compiled
-/// in: 0 is `global`.
-fn read_scopes(reader: &mut Reader<'_>, global: &Scope) -> Read<Vec<Scope>> {
-    let count = reader.count(4)?;
-    let mut scopes = Vec::with_capacity(count);
-    for _ in 0..count {
+fn verify_all_scopes(
+    bytes: &[u8],
+    scopes_sec: &Section,
+    strings: &StringTable<'_>,
+    global: &Scope,
+) -> Read<Vec<Scope>> {
+    scopes_sec.verify_all_offsets(bytes)?;
+    let mut scopes = Vec::with_capacity(scopes_sec.count);
+    for index in 0..scopes_sec.count {
+        let slice = scopes_sec.item(bytes, index)?;
+        let mut reader = Reader {
+            bytes: slice,
+            pos: 0,
+        };
         let outer = reader.u32()? as usize;
         let outer = match outer {
             0 => global.clone(),
@@ -1044,92 +1460,104 @@ fn read_scopes(reader: &mut Reader<'_>, global: &Scope) -> Read<Vec<Scope>> {
                 .cloned()
                 .ok_or("scope inside one not read yet")?,
         };
-        let index = reader.u32()?;
-        let flags = reader.u8()?;
-        if flags & !0b111 != 0 {
-            return Err("unknown scope flags");
+        let scope = read_scope_body(&mut reader, outer, &|sid| strings.get(sid))?;
+        if reader.remaining() != 0 {
+            return Err("bytes after scope");
         }
-        let count = reader.count(4)?;
-        let mut bindings = Vec::with_capacity(count);
-        for _ in 0..count {
-            let name = reader.string()?;
-            let index = reader.u32()?;
-            let flags = reader.u8()?;
-            bindings.push(BindingParts { name, index, flags });
-        }
-        let parts = ScopeParts {
-            index,
-            function: flags & 1 != 0,
-            arrow: flags & 2 != 0,
-            this_escaped: flags & 4 != 0,
-            bindings,
-        };
-        scopes.push(Scope::from_parts(outer, parts)?);
+        scopes.push(scope);
     }
     Ok(scopes)
 }
 
-/// Checks every code block [`Writer::write_codes`] wrote, and answers where each record is and
-/// the bytes they are in. A code block is nested in the one before it, once.
-fn read_codes<'b>(
-    reader: &mut Reader<'_>,
-    bytes: &'b [u8],
-    scopes: usize,
+fn verify_all_codes(
+    codes_sec: &Section,
+    strings: &StringTable<'_>,
+    scope_count: usize,
     global: &Scope,
+    global_bindings_at_load: u32,
     source_len: usize,
     pending_lexicals: &[BindingParts],
-) -> Read<(Vec<CodeMeta>, &'b [u8])> {
-    let count = reader.count(16)?;
-    if count == 0 {
+) -> Read<()> {
+    let bytes = strings.bytes;
+    codes_sec.verify_all_offsets(bytes)?;
+    if codes_sec.count == 0 {
         return Err("no code");
     }
-    let base = reader.pos;
-    let mut codes = Vec::with_capacity(count);
-    let mut nested_in = vec![false; count];
-    for index in 0..count {
-        let (meta, functions) = skim_code(
-            reader,
-            index,
-            count,
-            scopes,
-            global,
-            source_len,
-            pending_lexicals,
+    let mut nested_in = vec![false; codes_sec.count];
+    for index in 0..codes_sec.count {
+        let slice = codes_sec.item(bytes, index)?;
+        let mut reader = Reader {
+            bytes: slice,
+            pos: 0,
+        };
+        let functions = skim_code(
+            &mut reader,
+            &SkimCtx {
+                index,
+                code_count: codes_sec.count,
+                string_count: strings.section.count,
+                scope_count,
+                source_len,
+                global,
+                global_bindings_at_load,
+                pending_lexicals,
+                strings,
+            },
         )?;
-        // Every code block but the first is nested in exactly one other, which comes before it.
-        for function in &functions {
-            if std::mem::replace(&mut nested_in[*function], true) {
+        if reader.remaining() != 0 {
+            return Err("bytes after code");
+        }
+        for function in functions {
+            if std::mem::replace(&mut nested_in[function], true) {
                 return Err("code nested in two places");
             }
         }
-        codes.push(CodeMeta {
-            start: meta.start - base,
-            end: meta.end - base,
-            ..meta
-        });
     }
     if nested_in.iter().skip(1).any(|nested| !nested) {
         return Err("code nested nowhere");
     }
-    let code_bytes = bytes.get(base..reader.pos).ok_or("truncated")?;
-    Ok((codes, code_bytes))
+    Ok(())
 }
 
-fn cached(
-    code_bytes: &[u8],
-    codes: Vec<CodeMeta>,
-    scopes: Vec<Scope>,
+struct CachedBuild<'a> {
+    bytes: CacheBytes<'a>,
+    strings_sec: Section,
+    scopes_sec: Section,
+    codes_sec: Section,
+    preloaded_scopes: Option<Vec<Scope>>,
     global: Scope,
-    source_text: &SourceText,
-    path: Option<&Path>,
-) -> Rc<CachedModule> {
+    global_bindings_at_load: u32,
+    pending_lexicals: Vec<BindingParts>,
+    source_text: &'a SourceText,
+    source_len: usize,
+    path: Option<&'a Path>,
+    verified_eagerly: bool,
+}
+
+fn make_cached(build: CachedBuild<'_>) -> Rc<CachedModule> {
+    let strings = vec![OnceCell::new(); build.strings_sec.count].into_boxed_slice();
+    let scopes = match build.preloaded_scopes {
+        Some(loaded) => loaded
+            .into_iter()
+            .map(OnceCell::from)
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+        None => vec![OnceCell::new(); build.scopes_sec.count].into_boxed_slice(),
+    };
     Rc::new(CachedModule {
-        bytes: code_bytes.into(),
-        codes: codes.into_boxed_slice(),
-        scopes: scopes.into_boxed_slice(),
-        global,
-        source_text: source_text.clone(),
-        path: path.map(Path::to_path_buf).into(),
+        bytes: build.bytes.into_boxed_slice(),
+        strings_sec: build.strings_sec,
+        scopes_sec: build.scopes_sec,
+        codes_sec: build.codes_sec,
+        strings,
+        scopes,
+        global: build.global,
+        global_bindings_at_load: build.global_bindings_at_load,
+        pending_lexicals: build.pending_lexicals.into_boxed_slice(),
+        source_text: build.source_text.clone(),
+        source_len: build.source_len,
+        path: build.path.map(Path::to_path_buf).into(),
+        verified_eagerly: build.verified_eagerly,
     })
 }
 
@@ -1143,34 +1571,116 @@ pub(crate) fn read_module(
     realm: &Realm,
     interner: &mut Interner,
 ) -> Read<(ModuleCode, CompiledModule)> {
-    let mut reader = Reader { bytes, pos: 0 };
-    let (global, kind) = read_header(&mut reader, source_text, realm)?;
+    read_module_inner(
+        CacheBytes::Borrowed(bytes),
+        source_text,
+        path,
+        realm,
+        interner,
+        true,
+    )
+}
+
+/// Authenticated zero-copy version of [`read_module`]: verifies the header, section bounds,
+/// module metadata, and top-level code block up front, deferring nested function verification
+/// and decoding until first call.
+pub(crate) fn read_module_authenticated(
+    bytes: Vec<u8>,
+    source_text: &SourceText,
+    path: Option<&Path>,
+    realm: &Realm,
+    interner: &mut Interner,
+) -> Read<(ModuleCode, CompiledModule)> {
+    read_module_inner(
+        CacheBytes::Owned(bytes),
+        source_text,
+        path,
+        realm,
+        interner,
+        false,
+    )
+}
+
+fn read_module_inner(
+    bytes: CacheBytes<'_>,
+    source_text: &SourceText,
+    path: Option<&Path>,
+    realm: &Realm,
+    interner: &mut Interner,
+    eager_verify: bool,
+) -> Read<(ModuleCode, CompiledModule)> {
+    let slice = bytes.as_slice();
+    let mut reader = Reader {
+        bytes: slice,
+        pos: 0,
+    };
+    let (global, kind, source_len) = read_header(&mut reader, source_text, realm)?;
     if kind != Kind::Module {
         return Err("not a module's code");
     }
-    let units = source_text.code_points().unwrap_or(&[]);
-    let code = reader.module_code(path, interner)?;
-    let scopes = read_scopes(&mut reader, &global)?;
-    let module_scope = match reader.u32()? as usize {
-        0 => return Err("a module scope must be the module's own"),
-        n => scopes.get(n - 1).cloned().ok_or("no such scope")?,
+    let strings_sec = Section::read(&mut reader)?;
+    let strings = StringTable {
+        bytes: slice,
+        section: strings_sec,
     };
-    let (codes, code_bytes) =
-        read_codes(&mut reader, bytes, scopes.len(), &global, units.len(), &[])?;
-
+    let code = read_module_code(&mut reader, &strings, path, interner)?;
+    let module_scope_id = reader.u32()?;
+    if module_scope_id == 0 {
+        return Err("a module scope must be the module's own");
+    }
     let count_functions = reader.count(4)?;
     let mut functions = Vec::with_capacity(count_functions);
+    let global_bindings_at_load = global.num_bindings();
     for _ in 0..count_functions {
         let index = reader.u32()?;
-        let locator = reader.locator()?;
-        check_global_binding(&locator, &global, &[])?;
+        let locator = read_locator(&mut reader, &|sid| strings.get(sid))?;
+        check_global_binding(&locator, &global, global_bindings_at_load, &[])?;
         functions.push((index, locator));
+    }
+    let scopes_sec = Section::read(&mut reader)?;
+    if (module_scope_id as usize) > scopes_sec.count {
+        return Err("no such scope");
+    }
+    let codes_sec = Section::read(&mut reader)?;
+    if codes_sec.count == 0 {
+        return Err("no code");
     }
     if reader.remaining() != 0 {
         return Err("bytes after the end");
     }
 
-    let module = cached(code_bytes, codes, scopes, global, source_text, path);
+    let preloaded_scopes = if eager_verify {
+        strings.verify_all()?;
+        let scopes = verify_all_scopes(slice, &scopes_sec, &strings, &global)?;
+        verify_all_codes(
+            &codes_sec,
+            &strings,
+            scopes.len(),
+            &global,
+            global_bindings_at_load,
+            source_len,
+            &[],
+        )?;
+        Some(scopes)
+    } else {
+        None
+    };
+
+    let module = make_cached(CachedBuild {
+        bytes,
+        strings_sec,
+        scopes_sec,
+        codes_sec,
+        preloaded_scopes,
+        global,
+        global_bindings_at_load,
+        pending_lexicals: Vec::new(),
+        source_text,
+        source_len,
+        path,
+        verified_eagerly: eager_verify,
+    });
+    let module_scope = module.scope(module_scope_id)?;
     let codeblock = Gc::new(module.code(0)?);
     for (index, _) in &functions {
         match codeblock.constants.get(*index as usize) {
@@ -1203,21 +1713,54 @@ pub(crate) fn read_script(
     path: Option<&Path>,
     realm: &Realm,
 ) -> Read<(Gc<CodeBlock>, std::ops::Range<u32>)> {
-    let mut reader = Reader { bytes, pos: 0 };
-    let (global, kind) = read_header(&mut reader, source_text, realm)?;
+    read_script_inner(CacheBytes::Borrowed(bytes), source_text, path, realm, true)
+}
+
+/// Authenticated zero-copy version of [`read_script`]: verifies the header, global lexical
+/// declarations, section bounds, and top-level code block up front, deferring nested function
+/// verification and decoding until first call.
+pub(crate) fn read_script_authenticated(
+    bytes: Vec<u8>,
+    source_text: &SourceText,
+    path: Option<&Path>,
+    realm: &Realm,
+) -> Read<(Gc<CodeBlock>, std::ops::Range<u32>)> {
+    read_script_inner(CacheBytes::Owned(bytes), source_text, path, realm, false)
+}
+
+fn read_script_inner(
+    bytes: CacheBytes<'_>,
+    source_text: &SourceText,
+    path: Option<&Path>,
+    realm: &Realm,
+    eager_verify: bool,
+) -> Read<(Gc<CodeBlock>, std::ops::Range<u32>)> {
+    let slice = bytes.as_slice();
+    let mut reader = Reader {
+        bytes: slice,
+        pos: 0,
+    };
+    let (global, kind, source_len) = read_header(&mut reader, source_text, realm)?;
     if kind != Kind::Script {
         return Err("not a script's code");
     }
-    let lex_count = reader.count(4)?;
+    let strings_sec = Section::read(&mut reader)?;
+    let strings = StringTable {
+        bytes: slice,
+        section: strings_sec,
+    };
+
+    let lex_count = reader.count(3)?;
     let mut pending_lexicals = Vec::with_capacity(lex_count);
+    let global_bindings_before = global.num_bindings();
     if lex_count > 0 {
         let expected_start = reader.u32()?;
-        if global.num_bindings() != expected_start {
+        if global_bindings_before != expected_start {
             return Err("global scope binding count mismatch");
         }
-        let mut seen = rustc_hash::FxHashSet::default();
+        let mut seen = FxHashSet::default();
         for offset in 0..lex_count {
-            let name = reader.string()?;
+            let name = strings.get(reader.u32()?)?;
             let index = reader.u32()?;
             let flags = reader.u8()?;
             let expected = expected_start
@@ -1232,94 +1775,63 @@ pub(crate) fn read_script(
             pending_lexicals.push(BindingParts { name, index, flags });
         }
     }
-    let units = source_text.code_points().unwrap_or(&[]);
-    let scopes = read_scopes(&mut reader, &global)?;
-    let (codes, code_bytes) = read_codes(
-        &mut reader,
-        bytes,
-        scopes.len(),
-        &global,
-        units.len(),
-        &pending_lexicals,
-    )?;
+    let global_bindings_at_load = global_bindings_before
+        .checked_add(lex_count as u32)
+        .ok_or("too many global bindings")?;
+
+    let scopes_sec = Section::read(&mut reader)?;
+    let codes_sec = Section::read(&mut reader)?;
+    if codes_sec.count == 0 {
+        return Err("no code");
+    }
     if reader.remaining() != 0 {
         return Err("bytes after the end");
     }
-    let script = cached(code_bytes, codes, scopes, global.clone(), source_text, path);
+
+    let preloaded_scopes = if eager_verify {
+        strings.verify_all()?;
+        let scopes = verify_all_scopes(slice, &scopes_sec, &strings, &global)?;
+        verify_all_codes(
+            &codes_sec,
+            &strings,
+            scopes.len(),
+            &global,
+            global_bindings_at_load,
+            source_len,
+            &pending_lexicals,
+        )?;
+        Some(scopes)
+    } else {
+        None
+    };
+
+    let script = make_cached(CachedBuild {
+        bytes,
+        strings_sec,
+        scopes_sec,
+        codes_sec,
+        preloaded_scopes,
+        global: global.clone(),
+        global_bindings_at_load,
+        pending_lexicals,
+        source_text,
+        source_len,
+        path,
+        verified_eagerly: eager_verify,
+    });
     let codeblock = Gc::new(script.code(0)?);
-    let range = if pending_lexicals.is_empty() {
+    let range = if script.pending_lexicals.is_empty() {
         0..0
     } else {
-        global.append_withdrawn(&pending_lexicals)?
+        global.append_withdrawn(&script.pending_lexicals)?
     };
     Ok((codeblock, range))
 }
 
-/// A string as written down, not made into a `JsString` unless it is needed.
-enum RawString<'a> {
-    Latin1(&'a [u8]),
-    Utf16(&'a [u8]),
-}
-
-impl RawString<'_> {
-    fn to_js_string(&self) -> JsString {
-        match self {
-            Self::Latin1(bytes) => JsString::from(crate::string::JsStr::latin1(bytes)),
-            Self::Utf16(bytes) => {
-                let units: Vec<u16> = bytes
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                    .collect();
-                JsString::from(&units[..])
-            }
-        }
-    }
-}
-
-impl<'a> Reader<'a> {
-    fn raw_string(&mut self) -> Read<RawString<'a>> {
-        match self.u8()? {
-            0 => Ok(RawString::Latin1(self.bytes()?)),
-            1 => {
-                let len = self.count(2)?;
-                Ok(RawString::Utf16(self.take(len * 2)?))
-            }
-            _ => Err("unknown string encoding"),
-        }
-    }
-}
-
-/// Checks the record of a code block, as reading it and running it need, without making
-/// anything but its stub's name: what [`read_code`] would read, every instruction of its
-/// bytecode (whole, its registers within the frame, its jumps at instructions, ending with a
-/// return), its exception handlers, its constants and the tables that point at them, its source
-/// map and span, and the bindings it finds in the global scope. Answers what its stub is made
-/// with, and the code blocks it nests.
-fn skim_code(
-    reader: &mut Reader<'_>,
-    index: usize,
-    count: usize,
-    scopes: usize,
-    global: &Scope,
-    source_len: usize,
-    pending_lexicals: &[BindingParts],
-) -> Read<(CodeMeta, Vec<usize>)> {
-    let start = reader.pos;
-    let flags = u16::try_from(reader.u32()?).map_err(|_| "unknown code flags")?;
-    let flags = CodeBlockFlags::from_bits(flags).ok_or("unknown code flags")?;
-    let length = reader.u32()?;
-    let parameter_length = reader.u32()?;
-    let register_count = reader.u32()?;
-    let this_mode = match reader.u8()? {
-        0 => ThisMode::Lexical,
-        1 => ThisMode::Strict,
-        2 => ThisMode::Global,
-        _ => return Err("unknown this mode"),
-    };
+fn check_register_count(flags: CodeBlockFlags, register_count: u32) -> Read<()> {
     if register_count > MAX_REGISTERS {
         return Err("too many registers");
     }
-    // The registers a frame of async code uses without naming them.
     let is_async = flags.contains(CodeBlockFlags::IS_ASYNC);
     let implicit = match (is_async, flags.contains(CodeBlockFlags::IS_GENERATOR)) {
         (true, true) => 5,
@@ -1329,12 +1841,110 @@ fn skim_code(
     if register_count < implicit {
         return Err("fewer registers than the frame uses");
     }
+    Ok(())
+}
+
+fn read_source_map(reader: &mut Reader<'_>, collect: bool) -> Read<Vec<Entry>> {
+    let count = reader.count(1)?;
+    let mut entries = if collect {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut prev_pc: u32 = 0;
+    let mut prev_line: i64 = 1;
+    let mut prev_col: i64 = 1;
+    for _ in 0..count {
+        let head = reader.u64()?;
+        let tag = head & 0b11;
+        let delta_pc = u32::try_from(head >> 2).map_err(|_| "source map pc out of range")?;
+        let pc = prev_pc
+            .checked_add(delta_pc)
+            .ok_or("source map pc overflows")?;
+        prev_pc = pc;
+        let position = match tag {
+            0 => None,
+            1 => {
+                let dc = zigzag_decode(reader.u64()?);
+                let col = prev_col
+                    .checked_add(dc)
+                    .ok_or("source map column overflows")?;
+                let line_u32 = u32::try_from(prev_line).map_err(|_| "position out of range")?;
+                let col_u32 = u32::try_from(col).map_err(|_| "position out of range")?;
+                if line_u32 == 0 || col_u32 == 0 {
+                    return Err("position at line or column 0");
+                }
+                prev_col = col;
+                Some(Position::new(line_u32, col_u32))
+            }
+            2 => {
+                let dl = zigzag_decode(reader.u64()?);
+                let dc = zigzag_decode(reader.u64()?);
+                let line = prev_line
+                    .checked_add(dl)
+                    .ok_or("source map line overflows")?;
+                let col = prev_col
+                    .checked_add(dc)
+                    .ok_or("source map column overflows")?;
+                let line_u32 = u32::try_from(line).map_err(|_| "position out of range")?;
+                let col_u32 = u32::try_from(col).map_err(|_| "position out of range")?;
+                if line_u32 == 0 || col_u32 == 0 {
+                    return Err("position at line or column 0");
+                }
+                prev_line = line;
+                prev_col = col;
+                Some(Position::new(line_u32, col_u32))
+            }
+            _ => return Err("unknown source map tag"),
+        };
+        if collect {
+            entries.push(Entry { pc, position });
+        }
+    }
+    Ok(entries)
+}
+
+struct SkimCtx<'a> {
+    index: usize,
+    code_count: usize,
+    string_count: usize,
+    scope_count: usize,
+    source_len: usize,
+    global: &'a Scope,
+    global_bindings_at_load: u32,
+    pending_lexicals: &'a [BindingParts],
+    strings: &'a StringTable<'a>,
+}
+
+/// Checks the record of a code block without materializing it, returning the child code indices
+/// nested in it.
+fn skim_code(reader: &mut Reader<'_>, ctx: &SkimCtx<'_>) -> Read<Vec<usize>> {
+    let flags = u16::try_from(reader.u32()?).map_err(|_| "unknown code flags")?;
+    let flags = CodeBlockFlags::from_bits(flags).ok_or("unknown code flags")?;
+    let _length = reader.u32()?;
+    let _parameter_length = reader.u32()?;
+    match reader.u8()? {
+        0..=2 => {}
+        _ => return Err("unknown this mode"),
+    }
+    if (reader.u32()? as usize) >= ctx.string_count {
+        return Err("no such string");
+    }
+    if reader.bool()? {
+        let start = usize::try_from(reader.u64()?).map_err(|_| "span out of range")?;
+        let end = usize::try_from(reader.u64()?).map_err(|_| "span out of range")?;
+        if start > end || end > ctx.source_len {
+            return Err("a span outside the source text");
+        }
+    }
+
+    let register_count = reader.u32()?;
+    check_register_count(flags, register_count)?;
     for _ in 0..reader.count(1)? {
         reader.u32()?;
     }
     let (starts, indices) = verify_bytecode(reader.bytes()?, register_count)?;
 
-    // What kind each constant is: 0 a string, 1 a function, 2 a bigint, 3 a scope.
     let n = reader.count(2)?;
     let mut kinds = Vec::with_capacity(n);
     let mut functions = Vec::new();
@@ -1342,11 +1952,13 @@ fn skim_code(
         let kind = reader.u8()?;
         match kind {
             0 => {
-                reader.raw_string()?;
+                if (reader.u32()? as usize) >= ctx.string_count {
+                    return Err("no such string");
+                }
             }
             1 => {
                 let function = reader.u32()? as usize;
-                if function <= index || function >= count {
+                if function <= ctx.index || function >= ctx.code_count {
                     return Err("a function constant that is not nested after its code");
                 }
                 functions.push(function);
@@ -1356,7 +1968,7 @@ fn skim_code(
                 JsBigInt::from_string_radix(digits, 16).ok_or("bad bigint")?;
             }
             3 => {
-                if reader.u32()? as usize > scopes {
+                if (reader.u32()? as usize) > ctx.scope_count {
                     return Err("no such scope");
                 }
             }
@@ -1364,19 +1976,28 @@ fn skim_code(
         }
         kinds.push(kind);
     }
+
     let bindings = reader.count(4)?;
     for _ in 0..bindings {
-        let name = reader.raw_string()?;
+        let name_id = reader.u32()?;
+        if (name_id as usize) >= ctx.string_count {
+            return Err("no such string");
+        }
         let scope = reader.u32()?;
         let binding_index = reader.u32()?;
         let unique = reader.u32()?;
-        // What the code finds in the global scope must be there, where it was.
         if scope <= 1 {
             let locator =
-                BindingLocator::from_parts(name.to_js_string(), scope, binding_index, unique);
-            check_global_binding(&locator, global, pending_lexicals)?;
+                BindingLocator::from_parts(ctx.strings.get(name_id)?, scope, binding_index, unique);
+            check_global_binding(
+                &locator,
+                ctx.global,
+                ctx.global_bindings_at_load,
+                ctx.pending_lexicals,
+            )?;
         }
     }
+
     let len = starts.len();
     let is_start = |address: u32| starts.get(address as usize).copied().unwrap_or(false);
     for _ in 0..reader.count(3)? {
@@ -1387,70 +2008,35 @@ fn skim_code(
             return Err("an exception handler outside the code");
         }
     }
-    let ics = reader.count(2)?;
+
+    let ics = reader.count(1)?;
     for _ in 0..ics {
-        reader.raw_string()?;
+        if (reader.u32()? as usize) >= ctx.string_count {
+            return Err("no such string");
+        }
     }
     check_indices(&indices, &kinds, bindings, ics)?;
-    let mut last_pc = 0;
-    for _ in 0..reader.count(2)? {
-        let pc = reader.u32()?;
-        if pc < last_pc {
-            return Err("a source map out of order");
-        }
-        last_pc = pc;
-        if reader.bool()? {
-            reader.position()?;
-        }
-    }
-    let name = reader.string()?;
-    let span = if reader.bool()? {
-        let start = usize::try_from(reader.u64()?).map_err(|_| "span out of range")?;
-        let end = usize::try_from(reader.u64()?).map_err(|_| "span out of range")?;
-        if start > end || end > source_len {
-            return Err("a span outside the source text");
-        }
-        Some(LinearSpan::new(
-            LinearPosition::new(start),
-            LinearPosition::new(end),
-        ))
-    } else {
-        None
-    };
-    let kind = |index: u32| kinds.get(index as usize).copied();
-    let lexs = reader.count(1)?;
-    for _ in 0..lexs {
-        if kind(reader.u32()?) != Some(0) {
+    drop(read_source_map(reader, false)?);
+
+    let kind_of = |index: u32| kinds.get(index as usize).copied();
+    for _ in 0..reader.count(1)? {
+        if kind_of(reader.u32()?) != Some(0) {
             return Err("a global name that is not a string constant");
         }
     }
-    let fns = reader.count(2)?;
-    for _ in 0..fns {
+    for _ in 0..reader.count(2)? {
         let name = reader.u32()?;
         let function = reader.u32()?;
-        if kind(name) != Some(0) || kind(function) != Some(1) {
+        if kind_of(name) != Some(0) || kind_of(function) != Some(1) {
             return Err("a global function that is not a function constant");
         }
     }
-    let vars = reader.count(1)?;
-    for _ in 0..vars {
-        if kind(reader.u32()?) != Some(0) {
+    for _ in 0..reader.count(1)? {
+        if kind_of(reader.u32()?) != Some(0) {
             return Err("a global name that is not a string constant");
         }
     }
-    Ok((
-        CodeMeta {
-            start,
-            end: reader.pos,
-            flags,
-            length,
-            parameter_length,
-            this_mode,
-            name,
-            span,
-        },
-        functions,
-    ))
+    Ok(functions)
 }
 
 /// Checks each index the instructions hold against the table their instruction reads it from:
@@ -1517,11 +2103,6 @@ fn operand_use(opcode: Opcode, field: &str) -> Option<Use> {
     })
 }
 
-/// Checks that bytecode can run without reading outside what it has: every instruction whole
-/// and not a reserved one, each register below `register_count`, each jump to the start of an
-/// instruction, and the last instruction a return, so it does not run past the end. Answers
-/// where instructions start, and the indices into the code block's tables its instructions
-/// hold, to check once the tables are read.
 /// Where instructions start, and the table indices they hold.
 type Verified = (Vec<bool>, Vec<(Table, u32)>);
 
@@ -1533,37 +2114,41 @@ fn verify_bytecode(bytes: &[u8], register_count: u32) -> Read<Verified> {
     let mut starts = vec![false; len];
     let mut targets = Vec::new();
     let mut indices = Vec::new();
-    let mut operands = Vec::new();
     let mut pc = 0;
     let mut last = None;
     while pc < len {
         starts[pc] = true;
-        operands.clear();
-        let (opcode, next) =
-            Bytecode::check_instruction_in(bytes, pc, &mut |operand| operands.push(operand))
-                .ok_or("an instruction cut short")?;
+        let opcode = Opcode::decode(bytes[pc]);
         if opcode.as_str() == "Reserved" {
             return Err("a reserved opcode");
         }
-        for operand in &operands {
-            match *operand {
+        let mut operand_err: Option<Refused> = None;
+        let (decoded, next) = Bytecode::check_instruction_in(bytes, pc, &mut |operand| {
+            if operand_err.is_some() {
+                return;
+            }
+            match operand {
                 Operand::Register(register) => {
                     if register >= register_count {
-                        return Err("a register outside the frame");
+                        operand_err = Some("a register outside the frame");
                     }
                 }
                 Operand::Address(address) => targets.push(address),
                 Operand::Index { field, value } => match operand_use(opcode, field) {
                     Some(Use::Index(table)) => indices.push((table, value)),
                     Some(Use::Register) if value >= register_count => {
-                        return Err("a register outside the frame");
+                        operand_err = Some("a register outside the frame");
                     }
                     Some(Use::Plain | Use::Register) => {}
-                    None => return Err("an operand the verifier does not know"),
+                    None => operand_err = Some("an operand the verifier does not know"),
                 },
             }
+        })
+        .ok_or("an instruction cut short")?;
+        if let Some(err) = operand_err {
+            return Err(err);
         }
-        last = Some(opcode);
+        last = Some(decoded);
         pc = next;
     }
     if !matches!(last, Some(Opcode::Return)) {
@@ -1578,37 +2163,55 @@ fn verify_bytecode(bytes: &[u8], register_count: u32) -> Read<Verified> {
     Ok((starts, indices))
 }
 
+struct ReadCodeCtx<'a> {
+    index: usize,
+    code_count: usize,
+    scope_count: usize,
+    source_len: usize,
+    verify: bool,
+    global: &'a Scope,
+    global_bindings_at_load: u32,
+    pending_lexicals: &'a [BindingParts],
+}
+
 fn read_code(
     reader: &mut Reader<'_>,
-    index: usize,
-    count: usize,
+    ctx: &ReadCodeCtx<'_>,
+    get_string: &dyn Fn(u32) -> Read<JsString>,
     scope_ref: &dyn Fn(u32) -> Read<Scope>,
 ) -> Read<RawCode> {
-    let flags = u16::try_from(reader.u32()?).map_err(|_| "unknown code flags")?;
-    let flags = CodeBlockFlags::from_bits(flags).ok_or("unknown code flags")?;
-    let length = reader.u32()?;
-    let parameter_length = reader.u32()?;
+    let stub = read_stub_header(reader, ctx.source_len, get_string)?;
     let register_count = reader.u32()?;
-    let this_mode = match reader.u8()? {
-        0 => ThisMode::Lexical,
-        1 => ThisMode::Strict,
-        2 => ThisMode::Global,
-        _ => return Err("unknown this mode"),
-    };
+    if ctx.verify {
+        check_register_count(stub.flags, register_count)?;
+    }
     let n = reader.count(1)?;
     let mut mapped = ThinVec::with_capacity(n);
     for _ in 0..n {
         mapped.push(reader.u32()?.checked_sub(1));
     }
-    let bytecode = reader.bytes()?.to_vec().into_boxed_slice();
+    let bytecode_slice = reader.bytes()?;
+    let verified = if ctx.verify {
+        Some(verify_bytecode(bytecode_slice, register_count)?)
+    } else {
+        None
+    };
+    let bytecode = bytecode_slice.to_vec().into_boxed_slice();
+
     let n = reader.count(2)?;
     let mut constants = Vec::with_capacity(n);
+    let mut kinds = if ctx.verify {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
     for _ in 0..n {
-        constants.push(match reader.u8()? {
-            0 => RawConstant::String(reader.string()?),
+        let kind = reader.u8()?;
+        let constant = match kind {
+            0 => RawConstant::String(get_string(reader.u32()?)?),
             1 => {
                 let function = reader.u32()? as usize;
-                if function <= index || function >= count {
+                if function <= ctx.index || function >= ctx.code_count {
                     return Err("a function constant that is not nested after its code");
                 }
                 RawConstant::Function(function)
@@ -1617,67 +2220,89 @@ fn read_code(
                 let digits = std::str::from_utf8(reader.bytes()?).map_err(|_| "bad bigint")?;
                 RawConstant::BigInt(JsBigInt::from_string_radix(digits, 16).ok_or("bad bigint")?)
             }
-            3 => RawConstant::Scope(scope_ref(reader.u32()?)?),
+            3 => {
+                let scope_id = reader.u32()?;
+                if (scope_id as usize) > ctx.scope_count {
+                    return Err("no such scope");
+                }
+                RawConstant::Scope(scope_ref(scope_id)?)
+            }
             _ => return Err("unknown constant"),
-        });
+        };
+        if ctx.verify {
+            kinds.push(kind);
+        }
+        constants.push(constant);
     }
+
     let n = reader.count(4)?;
     let mut bindings = Vec::with_capacity(n);
     for _ in 0..n {
-        bindings.push(reader.locator()?);
+        let locator = read_locator(reader, get_string)?;
+        if ctx.verify {
+            let (_, scope, _, _) = locator.parts();
+            if scope <= 1 {
+                check_global_binding(
+                    &locator,
+                    ctx.global,
+                    ctx.global_bindings_at_load,
+                    ctx.pending_lexicals,
+                )?;
+            }
+        }
+        bindings.push(locator);
     }
+
     let n = reader.count(3)?;
     let mut handlers = ThinVec::with_capacity(n);
     for _ in 0..n {
         let start = reader.u32()?;
         let end = reader.u32()?;
         let environment_count = reader.u32()?;
+        if let Some((ref starts, _)) = verified {
+            let is_start = starts.get(end as usize).copied().unwrap_or(false);
+            if start > end || !is_start || (start as usize) > starts.len() {
+                return Err("an exception handler outside the code");
+            }
+        }
         handlers.push(Handler {
             start: Address::new(start),
             end: Address::new(end),
             environment_count,
         });
     }
-    let n = reader.count(2)?;
+
+    let n = reader.count(1)?;
     let mut ic = Vec::with_capacity(n);
     for _ in 0..n {
-        ic.push(InlineCache::new(reader.string()?));
+        ic.push(InlineCache::new(get_string(reader.u32()?)?));
     }
-    let n = reader.count(2)?;
-    let mut entries = Vec::with_capacity(n);
-    for _ in 0..n {
-        let pc = reader.u32()?;
-        let position = if reader.bool()? {
-            Some(reader.position()?)
-        } else {
-            None
-        };
-        entries.push(Entry { pc, position });
+    if let Some((_, ref indices)) = verified {
+        check_indices(indices, &kinds, bindings.len(), ic.len())?;
     }
-    let name = reader.string()?;
-    let span = if reader.bool()? {
-        let start = usize::try_from(reader.u64()?).map_err(|_| "span out of range")?;
-        let end = usize::try_from(reader.u64()?).map_err(|_| "span out of range")?;
-        if start > end {
-            return Err("span ends before it starts");
-        }
-        Some(LinearSpan::new(
-            LinearPosition::new(start),
-            LinearPosition::new(end),
-        ))
-    } else {
-        None
-    };
+
+    let entries = read_source_map(reader, true)?;
+
     let n = reader.count(1)?;
     let mut global_lexs = Vec::with_capacity(n);
     for _ in 0..n {
-        global_lexs.push(reader.u32()?);
+        let index = reader.u32()?;
+        if ctx.verify && kinds.get(index as usize).copied() != Some(0) {
+            return Err("a global name that is not a string constant");
+        }
+        global_lexs.push(index);
     }
     let n = reader.count(2)?;
     let mut global_fns = Vec::with_capacity(n);
     for _ in 0..n {
         let name_index = reader.u32()?;
         let function_index = reader.u32()?;
+        if ctx.verify
+            && (kinds.get(name_index as usize).copied() != Some(0)
+                || kinds.get(function_index as usize).copied() != Some(1))
+        {
+            return Err("a global function that is not a function constant");
+        }
         global_fns.push(GlobalFunctionBinding {
             name_index,
             function_index,
@@ -1686,14 +2311,16 @@ fn read_code(
     let n = reader.count(1)?;
     let mut global_vars = Vec::with_capacity(n);
     for _ in 0..n {
-        global_vars.push(reader.u32()?);
+        let index = reader.u32()?;
+        if ctx.verify && kinds.get(index as usize).copied() != Some(0) {
+            return Err("a global name that is not a string constant");
+        }
+        global_vars.push(index);
     }
+
     Ok(RawCode {
-        flags,
-        length,
-        parameter_length,
+        stub,
         register_count,
-        this_mode,
         mapped_arguments_binding_indices: mapped,
         bytecode,
         constants,
@@ -1701,8 +2328,6 @@ fn read_code(
         handlers,
         ic: ic.into_boxed_slice(),
         entries: entries.into_boxed_slice(),
-        name,
-        span,
         global_lexs: global_lexs.into_boxed_slice(),
         global_fns: global_fns.into_boxed_slice(),
         global_vars: global_vars.into_boxed_slice(),
@@ -1712,22 +2337,30 @@ fn read_code(
 fn check_global_binding(
     locator: &BindingLocator,
     global: &Scope,
+    global_bindings_at_load: u32,
     pending_lexicals: &[BindingParts],
 ) -> Read<()> {
     let (name, scope, index, _) = locator.parts();
     match scope {
-        // On the global object: neither the existing global scope nor the script's own global
-        // lexical declarations may bind the name, or compiled code would find it there.
-        0 if global.has_binding(&name) || pending_lexicals.iter().any(|b| b.name == name) => {
-            return Err("a global the global scope now binds");
+        // On the global object: neither bindings already present when this script/module loaded
+        // nor its own global lexical declarations may bind the name (later scripts may add new
+        // global lexicals at indices >= `global_bindings_at_load`).
+        0 => {
+            let shadowed_at_load = global
+                .get_binding(&name)
+                .is_some_and(|binding| binding.binding_index() < global_bindings_at_load);
+            if shadowed_at_load || pending_lexicals.iter().any(|b| b.name == name) {
+                return Err("a global the global scope now binds");
+            }
         }
-        // In the global scope: it must be bound there still, at the same index, either in the
-        // realm's existing global scope or in the script's own pending global lexicals.
+        // In the global scope: it must be bound there still, at the same index within the scope
+        // prefix present when this script/module loaded (or in its own pending global lexicals).
         1 => {
-            let existing = global.get_binding(&name).is_some_and(|binding| {
-                binding.binding_index() == index
-                    && binding.scope() == boa_ast::scope::BindingLocatorScope::GlobalDeclarative
-            });
+            let existing = index < global_bindings_at_load
+                && global.get_binding(&name).is_some_and(|binding| {
+                    binding.binding_index() == index
+                        && binding.scope() == boa_ast::scope::BindingLocatorScope::GlobalDeclarative
+                });
             let pending = pending_lexicals
                 .iter()
                 .any(|binding| binding.name == name && binding.index == index);
@@ -1743,6 +2376,7 @@ fn check_global_binding(
 #[cfg(test)]
 mod tests {
     use super::{Table, check_indices, verify_bytecode};
+    use crate::spanned_source_text::{source_digest_u16, source_digest_utf8};
     use crate::vm::opcode::{BytecodeEmitter, IndexOperand, RegisterOperand};
     use thin_vec::thin_vec;
 
@@ -1769,7 +2403,6 @@ mod tests {
                 (Table::Function, 1)
             ]
         ));
-        // A string, then a function; two bindings.
         assert!(check_indices(&indices, &[0, 1], 2, 0).is_ok());
         assert!(
             check_indices(&indices, &[0, 1], 1, 0).is_err(),
@@ -1803,5 +2436,30 @@ mod tests {
             .expect("the opcode table has reserved slots");
         let code = [reserved, crate::vm::opcode::Opcode::Return as u8];
         assert_eq!(verify_bytecode(&code, 1).unwrap_err(), "a reserved opcode");
+    }
+
+    #[test]
+    fn source_digest_utf8_matches_utf16() {
+        let samples = [
+            "",
+            "a",
+            "ab",
+            "abc",
+            "abcd",
+            "abcde",
+            "const x = 1; // ascii only 1234567890",
+            "const msg = '你好世界';",
+            "a😀b",
+            "😀😀😀😀x",
+            "const prefix = 'abcdef'; const emoji = '🚀✨中文'; const tail = 42;",
+        ];
+        for s in samples {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            assert_eq!(
+                source_digest_utf8(s),
+                source_digest_u16(&units),
+                "mismatch for {s:?}"
+            );
+        }
     }
 }
