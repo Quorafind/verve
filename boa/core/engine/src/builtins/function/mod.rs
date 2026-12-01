@@ -747,6 +747,29 @@ impl BuiltInFunctionObject {
         }
 
         // 4. Let argList be ? CreateListFromArrayLike(argArray).
+        if let Some(obj) = arg_array.as_object()
+            && let Some((borrowed, len)) =
+                crate::builtins::Array::plain_dense_array_like(&obj, context)
+        {
+            if len == 0 {
+                drop(borrowed);
+                return func.call(this_arg, &[], context);
+            }
+            if len <= 8 {
+                let mut stack = [const { JsValue::undefined() }; 8];
+                crate::builtins::array::fast::copy_dense_into_slice(
+                    &borrowed.properties().indexed_properties,
+                    &mut stack[..len],
+                );
+                drop(borrowed);
+                return func.call(this_arg, &stack[..len], context);
+            }
+            let arg_list = crate::builtins::array::fast::copy_dense_to_vec(
+                &borrowed.properties().indexed_properties,
+            );
+            drop(borrowed);
+            return func.call(this_arg, &arg_list, context);
+        }
         let arg_list = arg_array.create_list_from_array_like(&[], context)?;
 
         // 5. Perform PrepareForTailCall().
