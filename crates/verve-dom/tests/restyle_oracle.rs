@@ -556,3 +556,100 @@ fn filtered_has_empty_and_selection_match_whole_cascade() {
         }
     });
 }
+
+#[test]
+fn inline_style_and_sibling_target_reach_match_whole_cascade() {
+    const SHEET: &str = "
+      body { --theme: rgb(10, 20, 30); color: var(--theme); }
+      body.is-frameless > .app-container ~ * { margin-top: 8px; }
+      .row > .a + .b { padding-left: 4px; }
+      .row > .a + .b + .c { padding-right: 6px; }
+      .box { border-width: 1px; }
+      .box > .inherits-border { border-left-width: inherit; }
+      .box > .uses-var { background-color: var(--local, rgb(1, 1, 1)); }
+      .box > .uses-current { border-top-color: currentcolor; }
+      .box > .uses-em { font-size: 2em; }
+    ";
+    const HTML: &str = "
+      <div class='app-container' id='ac'>
+        <div class='row' id='row'>
+          <span class='a' id='s1'>1</span>
+          <span class='b' id='s2'>2</span>
+          <span class='c' id='s3'>3</span>
+          <span class='d' id='s4'>4</span>
+        </div>
+        <div class='box' id='box'>
+          <div class='inherits-border' id='ib'></div>
+          <div class='uses-var' id='uv'></div>
+          <div class='uses-current' id='uc'></div>
+          <div class='uses-em' id='ue'></div>
+        </div>
+      </div>
+      <div id='after-ac'></div>
+    ";
+    let steps = [
+        // Non-inherited inline style (must prune children safely).
+        "document.getElementById('box').style.width = '240px'",
+        "document.getElementById('box').style.display = 'flex'",
+        // Non-inherited property explicitly inherited by a child (`border-left-width: inherit`).
+        "document.getElementById('box').style.borderLeftWidth = '5px'",
+        "document.getElementById('box').style.borderLeftWidth = ''",
+        // Inherited property (`color`) affecting `currentcolor` child.
+        "document.getElementById('box').style.color = 'rgb(200, 10, 20)'",
+        // Custom property (`--local`) affecting `var(--local)` child.
+        "document.getElementById('box').style.setProperty('--local', 'rgb(5, 6, 7)')",
+        "document.getElementById('box').style.removeProperty('--local')",
+        // `font-size` affecting `em` child and `html` `font-size` affecting `rem`.
+        "document.getElementById('box').style.fontSize = '20px'",
+        "document.documentElement.style.fontSize = '24px'",
+        // Inline `inherit` keyword set dynamically.
+        "document.getElementById('ib').style.paddingTop = 'inherit'",
+        "document.getElementById('box').style.paddingTop = '9px'",
+        // Chained `+` siblings and `body.is-frameless > .app-container ~ *`.
+        "document.getElementById('s1').classList.remove('a')",
+        "document.getElementById('s1').classList.add('a')",
+        "document.body.classList.add('is-frameless')",
+        "document.getElementById('ac').classList.remove('app-container')",
+        "document.getElementById('ac').classList.add('app-container')",
+        // Batch append of many siblings under one parent (O(N) sibling resolution).
+        "const row = document.getElementById('row'); for (let i = 0; i < 40; i++) { const d = document.createElement('span'); d.className = 'd'; row.appendChild(d); }",
+    ];
+    on_page(move || {
+        let mut page = Page::new(verve_dom::Options::default());
+        let sheet = serde_json::to_string(SHEET).expect("a string");
+        let html = serde_json::to_string(HTML).expect("a string");
+        page.eval(&format!(
+            "document.head.innerHTML = '<style>' + {sheet} + '</style>'; document.body.innerHTML = {html};"
+        ));
+        check(&mut page, "inline & sibling target initial cascade");
+        for (n, step) in steps.iter().enumerate() {
+            page.eval(&format!("(() => {{ {step} }})()"));
+            check(
+                &mut page,
+                &format!("inline & sibling target step {n}: {step}"),
+            );
+        }
+    });
+}
+
+#[test]
+fn style_attribute_selector_disables_inline_pruning_shortcut() {
+    const SHEET: &str = "
+      .item[style] + .peer { color: rgb(9, 8, 7); }
+      .wrap:has(> .item[style]) { margin-left: 12px; }
+    ";
+    const HTML: &str = "<div class='wrap' id='w'><div class='item' id='i'></div><div class='peer' id='p'></div></div>";
+    on_page(move || {
+        let mut page = Page::new(verve_dom::Options::default());
+        let sheet = serde_json::to_string(SHEET).expect("a string");
+        let html = serde_json::to_string(HTML).expect("a string");
+        page.eval(&format!(
+            "document.head.innerHTML = '<style>' + {sheet} + '</style>'; document.body.innerHTML = {html};"
+        ));
+        check(&mut page, "style attr selector initial");
+        page.eval("document.getElementById('i').style.width = '10px'");
+        check(&mut page, "style attr selector set inline style");
+        page.eval("document.getElementById('i').removeAttribute('style')");
+        check(&mut page, "style attr selector remove style attr");
+    });
+}

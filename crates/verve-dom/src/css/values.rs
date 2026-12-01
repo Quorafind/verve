@@ -333,6 +333,35 @@ fn takes_lengths(name: &str) -> bool {
         || (name.starts_with("border-") && (name.ends_with("-width") || name.ends_with("-radius")))
 }
 
+#[derive(Clone, Copy)]
+enum CssKeyword {
+    Inherit,
+    Initial,
+    Unset,
+    Revert,
+    RevertLayer,
+}
+
+fn css_keyword(value: &str) -> Option<CssKeyword> {
+    let trimmed = value.trim();
+    if trimmed.len() < 5 || trimmed.len() > 12 {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("inherit") {
+        Some(CssKeyword::Inherit)
+    } else if trimmed.eq_ignore_ascii_case("initial") {
+        Some(CssKeyword::Initial)
+    } else if trimmed.eq_ignore_ascii_case("unset") {
+        Some(CssKeyword::Unset)
+    } else if trimmed.eq_ignore_ascii_case("revert") {
+        Some(CssKeyword::Revert)
+    } else if trimmed.eq_ignore_ascii_case("revert-layer") {
+        Some(CssKeyword::RevertLayer)
+    } else {
+        None
+    }
+}
+
 /// Writes a declaration, opening up the shorthands this engine reads as their longhands, and
 /// the keywords every property takes.
 pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited: &Style) {
@@ -346,42 +375,37 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
     if style.contains_key(super::shorthand::VARIED) {
         style.remove(&pending(key));
     }
-    let keyword = matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "inherit" | "initial" | "unset" | "revert" | "revert-layer"
-    );
-    if keyword && expansion(key).is_some() {
-        // A keyword on a shorthand is the keyword on each of its longhands.
-        for longhand in super::shorthand::longhands(key) {
-            if longhand != key {
-                set_declared(style, &longhand, value, inherited);
+    if let Some(keyword) = css_keyword(value) {
+        if expansion(key).is_some() {
+            // A keyword on a shorthand is the keyword on each of its longhands.
+            for longhand in super::shorthand::longhands(key) {
+                if longhand != key {
+                    set_declared(style, &longhand, value, inherited);
+                }
             }
         }
-    }
-    match value.trim().to_ascii_lowercase().as_str() {
-        "inherit" => {
-            match inherited.get(key) {
-                Some(parent) => style.insert(key.to_owned(), parent.clone()),
-                None => style.remove(key),
-            };
-            return;
-        }
-        "initial" | "revert" | "revert-layer" => {
-            style.remove(key);
-            return;
-        }
-        "unset" => {
-            if is_inherited(key) {
+        match keyword {
+            CssKeyword::Inherit => {
                 match inherited.get(key) {
                     Some(parent) => style.insert(key.to_owned(), parent.clone()),
                     None => style.remove(key),
                 };
-            } else {
+            }
+            CssKeyword::Initial | CssKeyword::Revert | CssKeyword::RevertLayer => {
                 style.remove(key);
             }
-            return;
+            CssKeyword::Unset => {
+                if is_inherited(key) {
+                    match inherited.get(key) {
+                        Some(parent) => style.insert(key.to_owned(), parent.clone()),
+                        None => style.remove(key),
+                    };
+                } else {
+                    style.remove(key);
+                }
+            }
         }
-        _ => {}
+        return;
     }
     match expansion(key) {
         Some(expand) => expand(style, key, value),

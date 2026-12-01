@@ -224,6 +224,8 @@ pub struct Dom {
     pub max_nodes: usize,
     /// The files each `type=file` input holds (P32).
     pub(crate) files: HashMap<NodeId, Vec<std::path::PathBuf>>,
+    /// Whether any node has ever had an inline style declaration using the `inherit` keyword.
+    inline_inherit: bool,
 }
 
 /// What changed since the arena was last asked.
@@ -285,6 +287,7 @@ impl Dom {
             sibling_hint: Default::default(),
             max_nodes: DEFAULT_MAX_NODES,
             files: HashMap::new(),
+            inline_inherit: false,
         };
         let document = dom.create_document();
         dom.slots[split(document).0].connected = true;
@@ -411,6 +414,11 @@ impl Dom {
     /// How `id` was touched since the last [`Dom::take_changes`], if only indirectly.
     pub(crate) fn touch_of(&self, id: NodeId) -> Option<marks::Touch> {
         self.touched.get(&id).copied()
+    }
+
+    /// Whether any node in this DOM has set an inline declaration to `inherit`.
+    pub(crate) fn has_inline_inherit(&self) -> bool {
+        self.inline_inherit
     }
 
     /// Subtrees that joined (`true`) or left (`false`) the document since this was last asked.
