@@ -779,3 +779,56 @@ fn a_block_that_clears_a_float_starts_below_it_when_a_later_pass_runs() {
         );
     });
 }
+
+/// Cached `BoxProps` and `TextStyle` must stay valid across repeated full rebuilds, invalidate
+/// when viewport or root font size changes, and never alias logical `float: inline-start` across
+/// LTR and RTL containers sharing the same `Arc<Style>`.
+#[test]
+fn cached_props_invalidate_on_viewport_root_font_and_respect_container_direction() {
+    on_page(|| {
+        let mut page = page(
+            r#"<style>
+                .vw { width: 50vw; height: 2rem; }
+                .chip { float: inline-start; width: 40px; height: 20px; }
+                .row { width: 200px; overflow: hidden; }
+                .rtl { direction: rtl; }
+                .pill { background: #112233; border: 2px solid #445566; border-radius: 4px; }
+            </style>
+            <div id="a" class="vw"></div>
+            <div class="row"><div id="ltr" class="chip"></div></div>
+            <div class="row rtl"><div id="rtl" class="chip"></div></div>
+            <div style="display:none"><div class="vw">hidden</div></div>
+            <p><span id="s" class="pill">hi</span><span id="plain">ok</span></p>"#,
+        );
+        assert_eq!(page.rect("a")[2..], [400., 32.]);
+        assert_eq!(page.rect("ltr")[0], 0.);
+        assert_eq!(page.rect("rtl")[0], 160.);
+
+        // Changing viewport invalidates cached `vw` box props.
+        page.document.set_viewport(&mut page.runtime, 600., 600.);
+        let update = page.document.update();
+        page.engine.update(&update.snapshot, &update.changes);
+        page.snapshot = update.snapshot;
+        assert_eq!(page.rect("a")[2..], [300., 32.]);
+
+        // Changing root `font-size` invalidates cached `rem` box props.
+        page.runtime
+            .eval("document.documentElement.style.fontSize = '20px';")
+            .expect("set root font-size");
+        let update = page.document.update();
+        page.engine.update(&update.snapshot, &update.changes);
+        page.snapshot = update.snapshot;
+        assert_eq!(page.rect("a")[2..], [300., 40.]);
+
+        // Inline span paint reads background, border and radii without full BoxProps.
+        let list = page.list();
+        let pill_boxes = list
+            .items
+            .iter()
+            .filter(
+                |item| matches!(item, PaintItem::Box { border, .. } if border.widths == [2.; 4]),
+            )
+            .count();
+        assert_eq!(pill_boxes, 1);
+    });
+}

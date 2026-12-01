@@ -11,6 +11,7 @@ use verve_dom::{NodeId, Snapshot};
 use super::ifc::{Atom, Item, Parts, Span, TextItem, glyph_order, stops_of};
 use super::space::{CharMap, Flow, Processed, Segment, WhiteSpace, process};
 use super::style::{self, Env, TextDecoration, TextStyle};
+use crate::cache::LayoutCache;
 use crate::marker::{Bullet, Symbol};
 use crate::measure::ShapedRun;
 
@@ -105,8 +106,13 @@ pub(crate) struct Collector<'a> {
 
 impl<'a> Collector<'a> {
     /// A collector for the block `owner`. `inherited` is the decorations its ancestors pass down.
-    pub(crate) fn new(env: &'a Env<'a>, owner: NodeId, inherited: Vec<TextDecoration>) -> Self {
-        let root = Arc::new(style::read(env, owner));
+    pub(crate) fn new(
+        env: &'a Env<'a>,
+        owner: NodeId,
+        inherited: Vec<TextDecoration>,
+        cache: &mut LayoutCache,
+    ) -> Self {
+        let root = style::read_cached(env, owner, cache);
         let mut styles = HashMap::new();
         styles.insert(owner, root.clone());
         Self {
@@ -123,9 +129,9 @@ impl<'a> Collector<'a> {
         }
     }
 
-    pub(crate) fn plan(&mut self, plan: &Plan) {
+    pub(crate) fn plan(&mut self, plan: &Plan, cache: &mut LayoutCache) {
         match plan {
-            Plan::Text { node, parent } => self.text(*node, *parent),
+            Plan::Text { node, parent } => self.text(*node, *parent, cache),
             Plan::Generated { owner, text, style } => self.generated(*owner, text, style),
             Plan::Bullet {
                 owner,
@@ -133,8 +139,8 @@ impl<'a> Collector<'a> {
                 style,
             } => self.bullet(*owner, Some(*symbol), style),
             Plan::Strut { owner, style } => self.bullet(*owner, None, style),
-            Plan::Open(node) => self.open(*node, false),
-            Plan::Resume(node) => self.open(*node, true),
+            Plan::Open(node) => self.open(*node, false, cache),
+            Plan::Resume(node) => self.open(*node, true, cache),
             Plan::Close => self.close(false),
             Plan::Pause => self.close(true),
             Plan::Break => {
@@ -142,7 +148,7 @@ impl<'a> Collector<'a> {
                 self.items.push(Item::Break);
             }
             Plan::WordBreak => self.items.push(Item::WordBreak),
-            Plan::Atomic { node, box_index } => self.atomic(*node, *box_index),
+            Plan::Atomic { node, box_index } => self.atomic(*node, *box_index, cache),
         }
     }
 
@@ -162,11 +168,11 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn style_of(&mut self, node: NodeId) -> Arc<TextStyle> {
+    fn style_of(&mut self, node: NodeId, cache: &mut LayoutCache) -> Arc<TextStyle> {
         let env = self.env;
         self.styles
             .entry(node)
-            .or_insert_with(|| Arc::new(style::read(env, node)))
+            .or_insert_with(|| style::read_cached(env, node, cache))
             .clone()
     }
 
@@ -185,8 +191,8 @@ impl<'a> Collector<'a> {
     }
 
     /// Starts an inline element; when it `resumes` after a block, it has no start edge.
-    fn open(&mut self, node: NodeId, resumes: bool) {
-        let style = self.style_of(node);
+    fn open(&mut self, node: NodeId, resumes: bool, cache: &mut LayoutCache) {
+        let style = self.style_of(node, cache);
         let mut edges = style::edges_of(self.env, node);
         if resumes {
             edges.cut(3);
@@ -213,8 +219,8 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn atomic(&mut self, node: NodeId, box_index: usize) {
-        let style = self.style_of(node);
+    fn atomic(&mut self, node: NodeId, box_index: usize, cache: &mut LayoutCache) {
+        let style = self.style_of(node, cache);
         self.atoms.push(Atom {
             node,
             box_index,
@@ -230,7 +236,7 @@ impl<'a> Collector<'a> {
         self.items.push(Item::Atomic(self.atoms.len() - 1));
     }
 
-    fn text(&mut self, node: NodeId, parent: NodeId) {
+    fn text(&mut self, node: NodeId, parent: NodeId, cache: &mut LayoutCache) {
         let Some(source) = self
             .env
             .snapshot
@@ -240,7 +246,7 @@ impl<'a> Collector<'a> {
         else {
             return;
         };
-        let style = self.style_of(parent);
+        let style = self.style_of(parent, cache);
         let segments = process(
             source,
             style.white_space,

@@ -6,7 +6,7 @@
 //! towards everything: a change it does not recognise, or cannot place on a box, is a full
 //! layout. `tests/incremental.rs` holds it to that by running both after random edits.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use taffy::CompactLength;
@@ -14,6 +14,7 @@ use verve_dom::css::PseudoElement;
 use verve_dom::{Changes, Namespace, Node, NodeId, NodeKind, Snapshot};
 
 use crate::atoms::has_percentages;
+use crate::cache::LayoutCache;
 use crate::fonts::FontRegistry;
 use crate::impact::Impact;
 use crate::inline::{Ifc, Parts};
@@ -59,6 +60,57 @@ pub(crate) enum Step {
     Full,
 }
 
+/// Memoized `is_rendered` lookup over `old` and `new` snapshots so `classify` does not re-walk
+/// ancestor chains for every changed or restyled node.
+struct Shown<'a> {
+    old: &'a Snapshot,
+    new: &'a Snapshot,
+    old_seen: HashMap<NodeId, bool>,
+    new_seen: HashMap<NodeId, bool>,
+}
+
+impl<'a> Shown<'a> {
+    fn new(old: &'a Snapshot, new: &'a Snapshot) -> Self {
+        Self {
+            old,
+            new,
+            old_seen: HashMap::new(),
+            new_seen: HashMap::new(),
+        }
+    }
+
+    fn is_rendered(snapshot: &Snapshot, seen: &mut HashMap<NodeId, bool>, node: NodeId) -> bool {
+        if let Some(&known) = seen.get(&node) {
+            return known;
+        }
+        let mut chain = Vec::new();
+        let mut at = Some(node);
+        let answer = loop {
+            let Some(id) = at else {
+                break snapshot.dom.is_connected(node);
+            };
+            if let Some(&known) = seen.get(&id) {
+                break known;
+            }
+            if snapshot.styles.get(id, "display") == Some("none") {
+                chain.push(id);
+                break false;
+            }
+            chain.push(id);
+            at = snapshot.dom.parent(id);
+        };
+        for id in chain {
+            seen.insert(id, answer);
+        }
+        answer
+    }
+
+    fn is_shown(&mut self, node: NodeId) -> bool {
+        Self::is_rendered(self.old, &mut self.old_seen, node)
+            || Self::is_rendered(self.new, &mut self.new_seen, node)
+    }
+}
+
 /// The cheapest [`Step`] from the layout of `old`, made into `tree`, to the document `new`, given
 /// `changes`: what moved between the two snapshots.
 pub(crate) fn classify(
@@ -75,7 +127,7 @@ pub(crate) fn classify(
     let Some(generated) = generated_changes(old, new, tree) else {
         return Step::Full;
     };
-    let shown = |node: NodeId| old.is_rendered(node) || new.is_rendered(node);
+    let mut shown = Shown::new(old, new);
     // The blocks that hold inline content that changed: text that came, went or was written
     // again, an inline element whose children or look changed.
     let mut holders: BTreeSet<usize> = BTreeSet::new();
@@ -84,7 +136,7 @@ pub(crate) fn classify(
     // `changes.restyled`. One that is not on show changes nothing that is, unless a drawing
     // copies from it.
     for &node in &changes.nodes {
-        if !shown(node) {
+        if !shown.is_shown(node) {
             if reaches_a_drawing(old, new, node) {
                 return Step::Full;
             }
@@ -103,7 +155,7 @@ pub(crate) fn classify(
             };
         }
     }
-    if !same_surfaces(old, new, &shown) {
+    if !same_surfaces(old, new, &mut |node| shown.is_shown(node)) {
         return Step::Full;
     }
     for &anchor in &generated.anchors {
@@ -114,15 +166,16 @@ pub(crate) fn classify(
     }
     let mut looks = Vec::new();
     for &node in &changes.restyled {
+        let visible = shown.is_shown(node);
+        if !visible && !in_a_drawing(old, new, node) {
+            continue;
+        }
         let impact = Impact::between(old.styles.style(node), new.styles.style(node));
         if impact == Impact::None {
             continue;
         }
-        if !shown(node) {
-            if in_a_drawing(old, new, node) {
-                return Step::Full;
-            }
-            continue;
+        if !visible {
+            return Step::Full;
         }
         // A text node has no look of its own: the element it is in has it, and that is changed
         // too if it is.
@@ -314,10 +367,11 @@ pub(crate) fn reread(
     tree: &BoxTree,
     measurer: &Arc<dyn TextMeasurer>,
     fonts: &FontRegistry,
+    cache: &mut LayoutCache,
     holders: &[usize],
 ) -> Option<Vec<Reread>> {
     let root = root_font_size(snapshot);
-    let mut builder = Builder::scratch(snapshot, measurer, fonts);
+    let mut builder = Builder::scratch(snapshot, measurer, fonts, cache);
     let mut out = Vec::with_capacity(holders.len());
     for &index in holders {
         let node = &tree.boxes[index];
@@ -326,7 +380,15 @@ pub(crate) fn reread(
             .map(|props| &props.grid_areas)
             .filter(|areas| !areas.is_empty());
         let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
-        let props = read_props(snapshot, &**measurer, root, node.node, (areas, flex));
+        let in_grid = container
+            .is_some_and(|props| matches!(props.display, Display::Grid | Display::InlineGrid));
+        let props = read_props(
+            snapshot,
+            &**measurer,
+            root,
+            node.node,
+            (areas, flex, in_grid),
+        );
         if !node.props.same_but_looks(&props, tree.style_of(index)) {
             return None;
         }
@@ -509,12 +571,17 @@ fn reaches_a_drawing(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
 
 /// Whether `id` or anything below it is of an SVG namespace.
 fn holds_svg(snapshot: &Snapshot, id: NodeId) -> bool {
-    snapshot.dom.subtree(id).into_iter().any(|node| {
-        snapshot
-            .dom
-            .get(node)
-            .is_some_and(|found| found.namespace == Namespace::Svg)
-    })
+    let mut stack = vec![id];
+    while let Some(node) = stack.pop() {
+        let Some(found) = snapshot.dom.get(node) else {
+            continue;
+        };
+        if found.namespace == Namespace::Svg {
+            return true;
+        }
+        stack.extend(found.children.iter().copied());
+    }
+    false
 }
 
 /// Whether moving the keyboard focus between the two snapshots changes nothing but styles: only a
@@ -658,7 +725,7 @@ fn paints_only(before: &verve_dom::css::Style, after: &verve_dom::css::Style) ->
 /// Whether what is drawn on the canvases that are on show is what it was: a canvas draws a
 /// frame the document committed, which is a new generation of its pixels and nothing on its node.
 /// (Nothing of `media` is read: a video's frames are the shell's.)
-fn same_surfaces(old: &Snapshot, new: &Snapshot, shown: &dyn Fn(NodeId) -> bool) -> bool {
+fn same_surfaces(old: &Snapshot, new: &Snapshot, shown: &mut dyn FnMut(NodeId) -> bool) -> bool {
     old.canvases.len() == new.canvases.len()
         && new.canvases.iter().all(|(node, after)| {
             old.canvases.get(node).is_some_and(|before| {
@@ -684,7 +751,9 @@ fn patches(
             .map(|props| &props.grid_areas)
             .filter(|areas| !areas.is_empty());
         let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
-        let props = read_props(snapshot, measurer, root, node.node, (areas, flex));
+        let in_grid = container
+            .is_some_and(|props| matches!(props.display, Display::Grid | Display::InlineGrid));
+        let props = read_props(snapshot, measurer, root, node.node, (areas, flex, in_grid));
         if !node.props.same_but_looks(&props, tree.style_of(index)) {
             return None;
         }

@@ -6,7 +6,8 @@
 
 use verve_dom::canvas::is_ratio_only_svg;
 use verve_dom::canvas::sources::{resolve_against, url_of_layer};
-use verve_dom::{NodeId, Rect, Snapshot};
+use verve_dom::css::Style;
+use verve_dom::{Rect, Snapshot};
 
 use crate::display_list::{Fill, ImageKey, Rgba};
 use crate::gradient::{self, Gradient};
@@ -62,18 +63,53 @@ pub(crate) fn nth<'a>(from: &[&'a str], index: usize, default: &'a str) -> &'a s
     }
 }
 
-/// The layers of `node`'s `background-image`, the first on top. A picture that has not arrived
-/// is left out; a layer that is neither is `none`.
+/// Static property names for `background-*` or `mask-*` layers, avoiding per-box `format!`.
+pub(crate) struct PrefixProps {
+    pub image: &'static str,
+    pub size: &'static str,
+    pub position: &'static str,
+    pub repeat: &'static str,
+    pub origin: &'static str,
+    pub clip: &'static str,
+}
+
+pub(crate) const BACKGROUND_PROPS: PrefixProps = PrefixProps {
+    image: "background-image",
+    size: "background-size",
+    position: "background-position",
+    repeat: "background-repeat",
+    origin: "background-origin",
+    clip: "background-clip",
+};
+
+pub(crate) const MASK_PROPS: PrefixProps = PrefixProps {
+    image: "mask-image",
+    size: "mask-size",
+    position: "mask-position",
+    repeat: "mask-repeat",
+    origin: "mask-origin",
+    clip: "mask-clip",
+};
+
+/// The layers of `background-image` from a resolved `style`, the first on top. A picture that has
+/// not arrived is left out; a layer that is neither is `none`.
 pub(crate) fn read_layers(
     snapshot: &Snapshot,
-    node: NodeId,
+    style: Option<&Style>,
     color: Rgba,
     units: &Units,
 ) -> Vec<Layer> {
-    read_prefixed(snapshot, node, color, units, "background", "padding-box")
-        .into_iter()
-        .map(|(_, layer)| layer)
-        .collect()
+    read_prefixed(
+        snapshot,
+        style,
+        color,
+        units,
+        &BACKGROUND_PROPS,
+        "padding-box",
+    )
+    .into_iter()
+    .map(|(_, layer)| layer)
+    .collect()
 }
 
 /// The layers of `<prefix>-image` (`background` or `mask`), the first on top, each with its place
@@ -81,26 +117,29 @@ pub(crate) fn read_layers(
 /// initial `<prefix>-origin`.
 pub(crate) fn read_prefixed(
     snapshot: &Snapshot,
-    node: NodeId,
+    style: Option<&Style>,
     color: Rgba,
     units: &Units,
-    prefix: &str,
+    props: &PrefixProps,
     origin: &str,
 ) -> Vec<(usize, Layer)> {
-    let Some(value) = snapshot.style(node, &format!("{prefix}-image")) else {
+    let Some(style) = style else {
+        return Vec::new();
+    };
+    let Some(value) = style.get(props.image).map(String::as_str) else {
         return Vec::new();
     };
     if !value.contains("gradient(") && !value.contains("url(") {
         return Vec::new();
     }
     let list = |property: &str| -> Vec<&str> {
-        snapshot
-            .style(node, &format!("{prefix}-{property}"))
+        style
+            .get(property)
             .map(|value| split_outside(value, ','))
             .unwrap_or_default()
     };
-    let (sizes, positions, repeats) = (list("size"), list("position"), list("repeat"));
-    let (origins, clips) = (list("origin"), list("clip"));
+    let (sizes, positions, repeats) = (list(props.size), list(props.position), list(props.repeat));
+    let (origins, clips) = (list(props.origin), list(props.clip));
     let at = nth;
     let mut layers = Vec::new();
     for (index, layer) in split_outside(value, ',').into_iter().enumerate() {
