@@ -67,6 +67,7 @@
 | 3h（紧凑内联规则桶 + 零分配匹配与组合子快路径 + 跳过空 `<style>`/无翻转视口全量重算），计划 5ca48de0a | **977 ms**（窗口 654，最小 **966**，范围 966–980，**5/5 全部 < 1 s**） | 633 ms（窗口 239，范围 623–641） |
 | 3i（布局建树早退 + 消灭热路径 `format!` + `Arc<Style>` 跨重建缓存 + 增量分类记忆化），计划 eb0b2c85e | 1,008 / 1,014 ms（两轮 5 次，窗口 675 / 688，最小 **962**，warm-up 968；布局账单实降 **−35–38 ms**，但同期未改动阶段与 Electron 同步上浮 +26–37 ms） | 659 / 670 ms（窗口 245 / 252，范围 638–750） |
 | 3j（Canvas 系统字体真惰性扫描 + `boa_gc` 8 MiB/2x 阈值与去重 DFS 追踪栈），计划 740c74e47 | **842 ms**（窗口 **578**，最小 **837**，范围 837–882，warm-up 883；**5/5 全部 < 885 ms**） | 648 ms（窗口 252，范围 637–690） |
+| 3k（代码缓存 v5 字符串池/delta `source_map`/惰性 UTF-8/认证按需校验 + `sha2`/`hmac` `opt-level=3`），计划 f16caa8f0 | **768 ms**（窗口 **501**，最小 **752**，范围 752–802，warm-up 810；首轮背景波动 `cc1` 835 ms / 最小 779 ms 对照 Electron 709 ms） | 683 ms（窗口 270，范围 678–696） |
 
 - 第一阶段（追踪点、逐项归因、基准脚本）：已合并（228868376）。
 - 2b 经典脚本代码缓存：已合并（92c829e5e）。`app.js` 读回 73–106 ms，原编译 764 ms；声明全局的脚本（pixi、vim、cm-addons、turndown）Boa
@@ -83,14 +84,14 @@
 - 3h 样式匹配与多余全量重算专治（`electron/p46-style-match`）：已合并（5ca48de0a）。12 B 紧凑内联 `BucketEntry`（预存首祖先 Bloom 位坐标与标记）、`:root`/`[attr]`/最稀有类分桶、零分配候选遍历与 `&Bloom` 借用（`MatchCache` 拆分为 `MatchMemo` + `Ancestors`）、单回溯轴零分配选择器链快路径、单 selector 级 `:hover`/`:active` 探测、`Cow` 借用属性零克隆比较、`Sheet` 共享 `Arc<Rule>`、以及空 `<style>` 与无 `@media` 翻转视口/配色切换跳过整树 `style_full`。`cascade_bench` 构建 `Styler` 4.95 → **1.80 ms**、整树级联 25.0 → **14.81 ms**（`Matching` 17.3 → **6.71 ms**，−61%）、切 `body` 类 26.5 → **17.39 ms**；Obsidian `t2` 阶段 `style_full` 由 **5 → 3**、`style_forced` 207.6 → **178.7 ms**（−28.9 ms）、`style_frame` 101.5 → **77.2 ms**（−24.3 ms）、`turn` 46.4 → **32.8 ms**（−13.6 ms），合计减负 **66.8 ms**；5 轮交替实测笔记打开中位数压入 **`977 ms`**（977 / 966 / 974 / 980 / 980 ms，5/5 全部 < 980 ms，同期 Electron 633 ms）。
 - 3i 布局建树与属性解析专治（`electron/p46-layout-build`）：已合并（eb0b2c85e）。`verve-dom` 暴露 `Computed::style_arc` 与 `Snapshot::node_style` / `node_style_arc`；`verve-layout` 新增有界 `LayoutCache`（上限 2,048，以 `Arc<Style>` 指针 + 防 ABA `Weak<Style>` 跨重建缓存可缓存的 `BoxProps` 与 `TextStyle`，随 `(viewport, root_font_size, fonts_gen)` 失效），在 `tree::visit` / `flow::element` 先用零分配 `effective_display` 对 `display: none` / `inline` / `contents` 与透明元素早退不建 `BoxProps`，新增行内专用 `Paint::read_span`，用静态属性表消灭 `props` / `paint_style` / `background` / `mask` / `inline` / `tree` 中每节点 40+ 次 `format!` 分配，非 Grid 容器跳过 grid 解析、无边框边跳过宽度和颜色解析，`incremental::classify` 记忆化可见性并改栈式早退 `holds_svg`。Obsidian `t2` 布局账单实降 **35–38 ms（−30%–33%）**：`layout_forced` 中位数 `85.7` → **`56.6–59.7 ms`**（−26–29 ms，27 次）、`layout_frame` 中位数 `31.3` → **`21.8–22.1 ms`**（−9.2–9.5 ms，12 次），布局总耗时 `117.0` → **`78.3–81.8 ms`**。两轮 5 次实测（`build1` / `build2`）期间本机单核负载偏高叠加 fat-LTO 全程序代码排布微移，未改动的 `script`（`258.6` → `273.1–273.6 ms`）、`micro`、`style_forced` 与对照 Electron（`633` → `659–670 ms`）同步上浮，墙钟中位数录得 1,014 / 1,008 ms，但最安静轮已创 **`962 ms`** 新低（`build2` warm-up `968 ms`）。
 - 3j Canvas 惰性字体扫描与 `boa_gc` 调优（`electron/p46-gc-canvas-fast`）：已合并（740c74e47）。`verve-dom` 的 `CanvasStore` 将 `fontdb::Database::load_system_fonts()` 推迟到首次文本绘制/测量（`fillText`/`strokeText`/`measureText`），避免 `pixi.min.js` 等仅创建离屏 canvas 做特性探测时触发全系统字体扫描；`boa_gc` 将初始回收阈值由 1 MiB 提升至 8 MiB、回收后按 2x 增长、在迭代 DFS `Tracer` 中对已标记对象提前去重，并对严重稀疏的 `pointers` 向量回收多余容量。Obsidian `t2` 阶段 `pixi.min.js` 的 `run_us` 由 `55.5` 骤降至 **`10.7–11.1 ms`**（−44.5 ms），`gc_runs` 由 **`16` → `4`**，`script` 总耗时 `263.4` → **`188.1–190.7 ms`**（−73–75 ms：`moment.min.js` `48.3 → 38.0 ms`、`i18next.min.js` `4.26 → 0.39 ms`、`app.js` `145.3 → 130.3–133.0 ms`），`micro` 总耗时 `244.0` → **`180.4–185.5 ms`**（−58–64 ms），`script + micro` 合计骤降 ~134 ms；5 轮交替实测（`E:\verve-test\p46\gc1`）笔记打开中位数压至 **`842 ms`**（837 / 842 / 840 / 880 / 882 ms，最小 **`837 ms`**，窗口 **`578 ms`**，同期 Electron `648 ms`），`startup` 内存抽测 `peak_ws` 91.1 MiB / `ws_idle` 84.1 MiB 表现正常。
-- 3j 完成后的渲染器账单（计划 740c74e47，`E:\verve-test\p46\gc1\obsidian-trace\verve-run1.txt` `t2`，该轮总耗时 `837 ms`）：
-  - **JS 顶层脚本 188.1 ms + 微任务 180.4 ms = 368.6 ms**（`gc_runs = 4`）；
-  - **样式重算合计 254.7 ms**（`style_forced` 174.5 ms + `style_frame` 80.2 ms，`style_full = 3`，`style_restyled = 4,914`）；
-  - **代码缓存反序列化 99.7 ms**（`app.js` 独占 73.0 ms）；
-  - **布局重算合计 78.5 ms**（`layout_forced` 55.7 ms / 27 次 + `layout_frame` 22.8 ms / 13 次，`layout_full = 33`）；
-  - **单轮事件循环 / 出帧 `turn` 35.3 ms + `frames` 24.4 ms**。
+- 3k 代码缓存 v5 与哈希提速（`electron/p46-code-cache-fast`）：已合并（f16caa8f0）。`boa_engine` 将代码缓存升级至格式 v5，引入全局字符串去重池、delta+zigzag `source_map`、固定宽度小端 `u32` 字符串/作用域/函数偏移表、惰性 UTF-8 `SourceText`（`spanned_source_text.rs` 单遍流式 `source_digest_utf8`，仅在 `Function.prototype.toString()` 时转 UTF-16），并新增零拷贝 `Script::from_code_cache_authenticated` / `Module::from_code_cache_authenticated`（启动时 `O(1)` 校验 Header、段边界、元数据与顶层 `code[0]`，嵌套函数在首次调用时再完整运行 `verify_bytecode` / 表索引 / 全局绑定校验，同时保留 `from_code_cache` 全量校验契约不变）；`verve` 在 `Cargo.toml` 中为 `sha2`/`hmac`/`digest` 启用 `opt-level = 3`（使 LLVM 将 `sha2` x86 SHA-NI 的 `schedule` 内联入 `digest_blocks`），并在 `src/code_cache_load.rs` 通过 HMAC-SHA256 认证后零拷贝移交 `Vec<u8>`。渲染器 `.pack` 体积由 `21.34 MB` 缩减至 **`16.41 MB`**（−23.1%）；22 个脚本 `compile` 总耗时由 `99.7 ms` 暴降至 **`15.11 ms`**（−84.8% / 提速 6.6 倍：`app.js` `73.0 → 10.27 ms`、`pixi.min.js` `9.70 → 1.36 ms`、`moment.min.js` `3.98 → 0.73 ms`）；5 轮安静交替实测（`E:\verve-test\p46\cc2`）笔记打开中位数压至 **`768 ms`**（802 / 763 / 752 / 768 / 777 ms，最小 **`752 ms`**，窗口 **`501 ms`** / 最小 **`492 ms`**，同期 Electron `683 ms`，差距缩窄至仅 `85 ms`）。
+- 3k 完成后的渲染器账单（计划 f16caa8f0，`E:\verve-test\p46\cc2\obsidian-trace\verve-run3.txt` `t2`，该轮总耗时 `752 ms`）：
+  - **JS 顶层脚本 198.2 ms + 微任务 191.3 ms = 389.5 ms**（`gc_runs = 4`）；
+  - **样式重算合计 250.7 ms**（`style_forced` 172.9 ms + `style_frame` 77.8 ms，`style_full = 3`，`style_restyled = 4,905`）；
+  - **布局重算合计 75.6 ms**（`layout_forced` 53.6 ms / 27 次 + `layout_frame` 22.0 ms / 13 次，`layout_full = 33`）；
+  - **单轮事件循环 / 出帧 `turn` 34.9 ms + `frames` 23.0 ms**；
+  - **代码缓存反序列化 15.1 ms**（已不再是大头）。
 - 后续推进方向：
-  - **代码缓存 v5 与哈希提速（3k）**：当前 `compile` 占 **99.7 ms**（`sha2`/`hmac` `opt-level = "s"` 耗时 ~48 ms + `from_code_cache` 急切 UTF-16 转换/全量函数校验耗时 ~50 ms），通过哈希加速、零拷贝移交与按需函数反序列化压至个位数毫秒；
-  - **JS 引擎热路径（3l）**：`RegExp` 共享 `Rc<Regex>` / 原生 fast path 与 `ForInIterator` 接入无结果对象 `Stepper`，继续压缩 `script + micro`（368.6 ms）；
-  - **布局 `layout_full = 33` 降次与样式级联后半程**（按需进一步压低）。
+  - **JS 引擎热路径（3l）**：`RegExp` 共享 `Rc<Regex>` / 原生 fast path 与 `ForInIterator` 接入无结果对象 `Stepper`，继续压缩当前最大头 `script + micro`（389.5 ms）；
+  - **样式级联后半程与布局 `layout_full = 33` 降次**（按需进一步压低）。
 
