@@ -65,6 +65,7 @@
 | 3f（增量级联加速 + transition 快路径 + `offsetParent` 干净前缀复用），计划 cad5281e5 | **1,012 ms**（窗口 630，最小 **1,000**，范围 1,000–1,056） | 595 ms（窗口 227） |
 | 3g（非生成盒伪元素过滤 + 强制几何延迟 `DisplayList`/`svg::drawings` + `svg::Cache` 保留），计划 7f9f1e58d | 1,027 ms（窗口 638，最小 1,005，范围 1,005–1,040；背景负载较重时对照 Electron 625–699 ms） | 625–699 ms（窗口 224–240） |
 | 3h（紧凑内联规则桶 + 零分配匹配与组合子快路径 + 跳过空 `<style>`/无翻转视口全量重算），计划 5ca48de0a | **977 ms**（窗口 654，最小 **966**，范围 966–980，**5/5 全部 < 1 s**） | 633 ms（窗口 239，范围 623–641） |
+| 3i（布局建树早退 + 消灭热路径 `format!` + `Arc<Style>` 跨重建缓存 + 增量分类记忆化），计划 eb0b2c85e | 1,008 / 1,014 ms（两轮 5 次，窗口 675 / 688，最小 **962**，warm-up 968；布局账单实降 **−35–38 ms**，但同期未改动阶段与 Electron 同步上浮 +26–37 ms） | 659 / 670 ms（窗口 245 / 252，范围 638–750） |
 
 - 第一阶段（追踪点、逐项归因、基准脚本）：已合并（228868376）。
 - 2b 经典脚本代码缓存：已合并（92c829e5e）。`app.js` 读回 73–106 ms，原编译 764 ms；声明全局的脚本（pixi、vim、cm-addons、turndown）Boa
@@ -79,12 +80,15 @@
 - 3f 增量级联与动画检测加速（`electron/p46-cascade-fast`）：已合并（cad5281e5）。`Computed::refresh` 跨所有 root 复用单个 `Pass`/`Walk` 与 `Arc<Style>` 继承；伪元素样式缓存 + 非生成盒伪元素（如全局 `::selection`）`Arc::ptr_eq` 短路；按 subject 形状精准过滤 `:has()`（含单段 `:not(:has(...))`）与 `:empty` 失效传播（拆出 `css/reach.rs`）；`cascade::styles_along` 复用干净祖先缓存前缀；`Style::eq` 复用 `OnceLock` 哈希快速否定并给 `absorb()` 复用 `Compared`；`AnimationStore::restart_transitions`/`restart_animations` 对无活动/无配置节点零分配短路且 `all` 仅扫 `Style::plain()`。`cascade_bench` 全量级联 48 → 25 ms、切 `body` 类 75 → 26.5 ms、加 50 行 17.5 → 2.3 ms、改单节点类 2.6 → 0.2 ms；Obsidian `t2` 合计样式耗时由 477 ms 降至 **315.7 ms**（−161.3 ms：`style_forced` 326 → 215.2 ms、`style_frame` 150 → 100.5 ms、`offsetParent` 38 → 10.4 ms），笔记打开中位数 1,121 → **1,012 ms**（−109 ms，5 轮 1,056 / 1,000 / 1,015 / 1,012 / 1,011 ms）。
 - 3g 延迟绘制与非生成盒伪元素过滤（`electron/p46-layout-lazy`）：已合并（7f9f1e58d）。`Impact::between` 与 `paints_only` 仅扫描 `Style::plain()`，`generated_changes` 忽略 `::selection` 等非生成盒伪元素；`svg::Cache` 跨短暂隐藏有界保留（上限 1,024）；`LayoutEngine::update_geometry` + `verve_dom::Document::set_svg_provider` 在强制几何读取时延迟 `DisplayList` 与 `svg::drawings` 构建。`t2` 阶段 `layout_forced` 由 101.5 ms 降至 **87.2 ms**（`t1` 由 90.0 ms 降至 65.9–77.2 ms，−14–24 ms）、`layout_frame` 由 35.3 ms 降至 **31.5 ms**（另有 ~8 ms 真帧构建迁至 `turn`），净省约 10 ms；测量期间本机背景波动较大（对照 Electron 同期由 595 ms 升至 625–699 ms），Verve 两轮 5 次实测中位数分别为 1,031 / 1,027 ms（最小 1,005 ms）。
 - 3h 样式匹配与多余全量重算专治（`electron/p46-style-match`）：已合并（5ca48de0a）。12 B 紧凑内联 `BucketEntry`（预存首祖先 Bloom 位坐标与标记）、`:root`/`[attr]`/最稀有类分桶、零分配候选遍历与 `&Bloom` 借用（`MatchCache` 拆分为 `MatchMemo` + `Ancestors`）、单回溯轴零分配选择器链快路径、单 selector 级 `:hover`/`:active` 探测、`Cow` 借用属性零克隆比较、`Sheet` 共享 `Arc<Rule>`、以及空 `<style>` 与无 `@media` 翻转视口/配色切换跳过整树 `style_full`。`cascade_bench` 构建 `Styler` 4.95 → **1.80 ms**、整树级联 25.0 → **14.81 ms**（`Matching` 17.3 → **6.71 ms**，−61%）、切 `body` 类 26.5 → **17.39 ms**；Obsidian `t2` 阶段 `style_full` 由 **5 → 3**、`style_forced` 207.6 → **178.7 ms**（−28.9 ms）、`style_frame` 101.5 → **77.2 ms**（−24.3 ms）、`turn` 46.4 → **32.8 ms**（−13.6 ms），合计减负 **66.8 ms**；5 轮交替实测笔记打开中位数压入 **`977 ms`**（977 / 966 / 974 / 980 / 980 ms，5/5 全部 < 980 ms，同期 Electron 633 ms）。
-- 破 1 秒后的渲染器账单（计划 5ca48de0a，`E:\verve-test\p46\style1\obsidian-trace\verve-run3.txt` `t2`）：
-  - **样式重算合计 255.9 ms**（`style_forced` 178.7 ms + `style_frame` 77.2 ms，`style_full = 3`，`style_restyled = 4,919`）；
-  - **JS 顶层脚本 257.5 ms + 微任务 248.7 ms = 506.2 ms**；
-  - **布局重算合计 116.3 ms**（`layout_forced` 85.0 ms / 27 次 + `layout_frame` 31.3 ms / 12 次，`layout_full = 33`，其中 `--trace` 实测 `tree::build` 占 82.1%）；
-  - **代码缓存反序列化 99.5 ms**；
-  - **单轮事件循环 / 出帧 `turn` 32.8 ms + `frames` 23.9 ms**。
-- 下一步（进一步拉开安全余量至 **`~900–930 ms`**）：
-  - **包 8（`electron/p46-layout-build`，布局建树与属性解析专治）**：对 `display: none` / `inline` / `contents` 早退不建 `BoxProps`、消灭热路径 43+ 次/节点 `format!` 与重复 `HashMap` 查找、按 `Arc<Style>` 缓存复用普通盒子 `BoxProps` 与 `TextStyle`、优化 `incremental::classify` 扫描。
+- 3i 布局建树与属性解析专治（`electron/p46-layout-build`）：已合并（eb0b2c85e）。`verve-dom` 暴露 `Computed::style_arc` 与 `Snapshot::node_style` / `node_style_arc`；`verve-layout` 新增有界 `LayoutCache`（上限 2,048，以 `Arc<Style>` 指针 + 防 ABA `Weak<Style>` 跨重建缓存可缓存的 `BoxProps` 与 `TextStyle`，随 `(viewport, root_font_size, fonts_gen)` 失效），在 `tree::visit` / `flow::element` 先用零分配 `effective_display` 对 `display: none` / `inline` / `contents` 与透明元素早退不建 `BoxProps`，新增行内专用 `Paint::read_span`，用静态属性表消灭 `props` / `paint_style` / `background` / `mask` / `inline` / `tree` 中每节点 40+ 次 `format!` 分配，非 Grid 容器跳过 grid 解析、无边框边跳过宽度和颜色解析，`incremental::classify` 记忆化可见性并改栈式早退 `holds_svg`。Obsidian `t2` 布局账单实降 **35–38 ms（−30%–33%）**：`layout_forced` 中位数 `85.7` → **`56.6–59.7 ms`**（−26–29 ms，27 次）、`layout_frame` 中位数 `31.3` → **`21.8–22.1 ms`**（−9.2–9.5 ms，12 次），布局总耗时 `117.0` → **`78.3–81.8 ms`**。两轮 5 次实测（`build1` / `build2`）期间本机单核负载偏高叠加 fat-LTO 全程序代码排布微移，未改动的 `script`（`258.6` → `273.1–273.6 ms`）、`micro`、`style_forced` 与对照 Electron（`633` → `659–670 ms`）同步上浮，墙钟中位数录得 1,014 / 1,008 ms，但最安静轮已创 **`962 ms`** 新低（`build2` warm-up `968 ms`）。
+- 3h + 3i 完成后的渲染器账单（计划 eb0b2c85e，`E:\verve-test\p46\build1\obsidian-trace\verve-run2.txt` `t2`，该轮总耗时 `962 ms`）：
+  - **JS 顶层脚本 265.7 ms + 微任务 243.5 ms = 509.2 ms**；
+  - **样式重算合计 264.3 ms**（`style_forced` 183.7 ms + `style_frame` 80.6 ms，`style_full = 3`，`style_restyled = 4,916`）；
+  - **代码缓存反序列化 101.2 ms**；
+  - **布局重算合计 78.3 ms**（`layout_forced` 56.6 ms / 27 次 + `layout_frame` 21.8 ms / 13 次，`layout_full = 33`，已较 3h 降 38.0 ms）；
+  - **单轮事件循环 / 出帧 `turn` 33.5 ms + `frames` 23.8 ms**。
+- 后续可选深挖方向（若需进一步压向 `~850 ms`）：
+  - **布局 `layout_full = 33` 降次与局部子树重排**（当前 33 次中多数仍是整树重建，且 `incremental::classify` 仍有进一步减少全量回退的空间）；
+  - **Boa 顶层脚本执行与代码缓存反序列化**（当前 `script + micro + compile` 合计约 **610 ms**，占整条关键路径 > 60%）；
+  - **样式级联后半程（声明展开 / `var()` / 继承拷贝）**（包 7 将 `Matching` 压至 6.7 ms 后，级联里 `Cascade`/`Apply` 已成为大头）。
 
