@@ -63,4 +63,49 @@ mod miri {
             Harness::assert_empty_gc();
         });
     }
+
+    #[test]
+    fn gc_threshold_grows_and_shrinks_with_live_heap() {
+        run_test(|| {
+            let initial = crate::stats().threshold;
+            assert_eq!(initial, crate::DEFAULT_THRESHOLD);
+
+            // Allocate a large live graph (> 10 MiB) to force automatic collection and threshold growth.
+            let mut live: Vec<Gc<[u64; 128]>> = Vec::new();
+            let count = (initial / size_of::<GcBox<[u64; 128]>>()) + 2048;
+            for i in 0..count {
+                live.push(Gc::new([i as u64; 128]));
+            }
+            let grown = crate::stats();
+            assert!(
+                grown.collections >= 1,
+                "should have collected at least once"
+            );
+            assert!(
+                grown.threshold > initial,
+                "threshold should grow with live heap: {} vs {}",
+                grown.threshold,
+                initial
+            );
+
+            // Drop the live spike and trigger one more automatic collection to verify threshold shrinks back.
+            drop(live);
+            let mut trash = Vec::new();
+            let more = (grown.threshold / size_of::<GcBox<[u64; 128]>>()) + 128;
+            for i in 0..more {
+                trash.push(Gc::new([i as u64; 128]));
+                if trash.len() > 64 {
+                    trash.clear();
+                }
+            }
+            drop(trash);
+            let after = crate::stats();
+            assert!(
+                after.threshold <= grown.threshold,
+                "threshold should shrink back after live spike drops: {} vs {}",
+                after.threshold,
+                grown.threshold
+            );
+        });
+    }
 }

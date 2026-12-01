@@ -104,15 +104,18 @@ struct GcConfig {
     used_space_percentage: usize,
 }
 
-// Setting the defaults to an arbitrary value currently.
-//
-// TODO: Add a configure later
+/// Initial allocation threshold before the first automatic collection (8 MiB).
+const DEFAULT_THRESHOLD: usize = 8 * 1024 * 1024;
+/// Target live-ratio percentage after collection: 50% gives a 2x heap growth factor.
+const DEFAULT_USED_SPACE_PERCENTAGE: usize = 50;
+
+// Setting the defaults to a 2x growth factor starting at 8 MiB to avoid repeated full-heap
+// mark-sweep cycles during application startup while keeping RSS bounded.
 impl Default for GcConfig {
     fn default() -> Self {
         Self {
-            // Start at 1MB, the nursary size for V8 is ~1-8MB and SM can be up to 16MB
-            threshold: 1_048_576,
-            used_space_percentage: 70,
+            threshold: DEFAULT_THRESHOLD,
+            used_space_percentage: DEFAULT_USED_SPACE_PERCENTAGE,
         }
     }
 }
@@ -254,13 +257,14 @@ impl Allocator {
         if gc.runtime.bytes_allocated > gc.config.threshold {
             Collector::collect(gc);
 
-            // Post collection check
-            // If the allocated bytes are still above the threshold, increase the threshold.
-            if gc.runtime.bytes_allocated
-                > gc.config.threshold / 100 * gc.config.used_space_percentage
-            {
-                gc.config.threshold =
-                    gc.runtime.bytes_allocated / gc.config.used_space_percentage * 100;
+            let live = gc.runtime.bytes_allocated;
+            let pct = gc.config.used_space_percentage.clamp(1, 99);
+            // Grow threshold when live heap stays above the target live ratio; shrink gently
+            // back down after a temporary spike drops below a quarter of the threshold.
+            if live > gc.config.threshold / 100 * pct {
+                gc.config.threshold = (live.saturating_mul(100) / pct).max(DEFAULT_THRESHOLD);
+            } else if gc.config.threshold > DEFAULT_THRESHOLD && live < gc.config.threshold / 4 {
+                gc.config.threshold = (live.saturating_mul(100) / pct).max(DEFAULT_THRESHOLD);
             }
         }
     }
@@ -357,9 +361,9 @@ impl Collector {
             }
         });
 
-        gc.strongs.shrink_to(gc.strongs.len() >> 2);
-        gc.weaks.shrink_to(gc.weaks.len() >> 2);
-        gc.weak_maps.shrink_to(gc.weak_maps.len() >> 2);
+        shrink_if_sparse(&mut gc.strongs);
+        shrink_if_sparse(&mut gc.weaks);
+        shrink_if_sparse(&mut gc.weak_maps);
     }
 
     fn trace_non_roots(gc: &BoaGc) {
@@ -400,10 +404,9 @@ impl Collector {
             // SAFETY: node must be valid as this phase cannot drop any node.
             let node_ref = unsafe { node.as_ref() };
             if node_ref.is_rooted() {
-                tracer.enqueue(*node);
-
                 // SAFETY: all nodes must be valid as this phase cannot drop any node.
                 unsafe {
+                    tracer.enqueue(*node);
                     tracer.trace_until_empty();
                 }
             } else if !node_ref.is_marked() {
@@ -633,6 +636,14 @@ impl Collector {
             // was allocated by `Box::from_raw(Box::new(..))`.
             let _unmarked_node = unsafe { Box::from_raw(node.as_ptr()) };
         }
+    }
+}
+
+/// Shrinks a GC tracking vector only when its spare capacity far exceeds its live length,
+/// avoiding shrink-to-fit thrashing on the very next allocation after collection.
+fn shrink_if_sparse<T>(vec: &mut Vec<T>) {
+    if vec.capacity() > vec.len().saturating_mul(4) && vec.capacity() > 4096 {
+        vec.shrink_to(vec.len().saturating_mul(2).max(256));
     }
 }
 
