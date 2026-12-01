@@ -171,6 +171,9 @@ pub struct State {
     /// Answers `client*` and `offset*` of an element, if the page's layout can
     /// ([`crate::Document::set_geometry_provider`]).
     pub geometry_hook: Option<crate::layout_provider::GeometryHook>,
+    /// Answers single-node box, geometry, fragment and scroll-extent queries on demand
+    /// ([`crate::Document::set_box_query_provider`]).
+    pub box_query_hook: Option<crate::layout_provider::BoxQueryHook>,
     /// Whether `offsetParent` is resolved from DOM and computed styles along the ancestor chain
     /// without forcing layout ([`crate::Document::set_style_offset_parent`]).
     pub style_offset_parent: bool,
@@ -320,6 +323,7 @@ impl State {
             layout_hook: None,
             range_hook: None,
             geometry_hook: None,
+            box_query_hook: None,
             style_offset_parent: false,
             position_hook: None,
             hit_hook: None,

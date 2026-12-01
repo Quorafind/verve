@@ -16,7 +16,7 @@ use super::node::{read_dom, wrap_opt};
 use super::node_of;
 use crate::layout_provider::fresh_unscrolled as fresh;
 use crate::state::shared;
-use crate::{Geometry, NodeId, Rect};
+use crate::{BoxAnswer, BoxQuery, Geometry, NodeId, Rect};
 
 /// One of the four numbers of a box: where its left and top are, and how wide and high it is.
 #[derive(Clone, Copy)]
@@ -57,9 +57,21 @@ fn asked(context: &Context, id: NodeId) -> Option<Geometry> {
     Some(hook(id))
 }
 
+/// Asks the on-demand box query provider for `query` after layout is up to date.
+#[track_caller]
+fn ask_box(context: &Context, query: BoxQuery) -> Option<BoxAnswer> {
+    let _cause = verve::timing::cause_at(std::panic::Location::caller());
+    let state = fresh(context);
+    let hook = state.borrow().box_query_hook.clone()?;
+    Some(hook(query))
+}
+
 /// `clientTop`, `clientLeft`, `clientWidth` or `clientHeight` of `this`.
 pub(super) fn client(this: &JsValue, context: &mut Context, part: Part) -> JsResult<JsValue> {
     let id = node_of(this)?;
+    if let Some(BoxAnswer::Rect(rect)) = ask_box(context, BoxQuery::Client(id)) {
+        return Ok(whole(rect.map_or(0., |rect| part.of(rect))));
+    }
     Ok(match asked(context, id) {
         Some(found) => whole(found.client.map_or(0., |rect| part.of(rect))),
         None if part.is_size() => whole(part.of(painted(context, id))),
@@ -70,6 +82,9 @@ pub(super) fn client(this: &JsValue, context: &mut Context, part: Part) -> JsRes
 /// `offsetTop`, `offsetLeft`, `offsetWidth` or `offsetHeight` of `this`.
 pub(super) fn offset(this: &JsValue, context: &mut Context, part: Part) -> JsResult<JsValue> {
     let id = node_of(this)?;
+    if let Some(BoxAnswer::Offset(place)) = ask_box(context, BoxQuery::Offset(id)) {
+        return Ok(whole(place.map_or(0., |place| part.of(place.rect))));
+    }
     Ok(match asked(context, id) {
         Some(found) => whole(found.offset.map_or(0., |place| part.of(place.rect))),
         None => whole(part.of(painted(context, id))),
@@ -86,9 +101,13 @@ pub(super) fn offset_parent(this: &JsValue, context: &mut Context) -> JsResult<J
             crate::css::offset_parent::resolve(context, id),
         ));
     }
-    let parent = match asked(context, id) {
-        Some(found) => found.offset.and_then(|place| place.parent),
-        None => read_dom(context, |dom| dom.is_connected(id).then_some(dom.body)),
+    let parent = if let Some(BoxAnswer::Offset(place)) = ask_box(context, BoxQuery::Offset(id)) {
+        place.and_then(|place| place.parent)
+    } else {
+        match asked(context, id) {
+            Some(found) => found.offset.and_then(|place| place.parent),
+            None => read_dom(context, |dom| dom.is_connected(id).then_some(dom.body)),
+        }
     };
     Ok(wrap_opt(context, parent))
 }
@@ -119,7 +138,18 @@ pub(super) fn scroll_offset(context: &Context, id: NodeId, axis: usize) -> f64 {
 /// the layout says of the extent, else what the drawer painted of its content, at least its own box.
 pub(super) fn scroll(this: &JsValue, context: &mut Context, axis: usize) -> JsResult<JsValue> {
     let id = node_of(this)?;
-    if asked(context, id).is_some_and(|found| found.client.is_none()) {
+    let box_hook = {
+        let state = fresh(context);
+        state.borrow().box_query_hook.clone()
+    };
+    if let Some(hook) = box_hook {
+        if matches!(hook(BoxQuery::Client(id)), BoxAnswer::Rect(None)) {
+            return Ok(0.into());
+        }
+        if let BoxAnswer::Extent(Some(extent)) = hook(BoxQuery::ScrollExtent(id)) {
+            return Ok(f64::from(extent[axis].round()).into());
+        }
+    } else if asked(context, id).is_some_and(|found| found.client.is_none()) {
         return Ok(0.into());
     }
     // The extent is the layout's; the painted box (which a scroll moved) is for what has none.

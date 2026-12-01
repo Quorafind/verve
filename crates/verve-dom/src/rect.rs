@@ -55,20 +55,26 @@ impl crate::Document {
     /// The box the layout provider (or the drawer, through [`Document::set_layout`](crate::Document::set_layout))
     /// keeps for `node`, laid out afresh first if the document changed: `None` for a node with no box.
     pub fn rect(&self, node: crate::NodeId) -> Option<Rect> {
-        let hook = {
+        let (box_hook, svg_hook) = {
             let state = self.laid();
             if let Some(rect) = state.rects.get(&node).copied() {
                 return Some(rect);
             }
-            state
+            let svg = state
                 .dom
                 .get(node)
                 .is_some_and(|n| {
                     n.namespace == crate::dom::Namespace::Svg && n.tag() != Some("svg")
                 })
                 .then(|| state.svg_hook.clone())
-                .flatten()
+                .flatten();
+            (state.box_query_hook.clone(), svg)
         };
-        hook.and_then(|hook| hook(node).client)
+        if let Some(hook) = box_hook
+            && let crate::BoxAnswer::Rect(Some(rect)) = hook(crate::BoxQuery::Rect(node))
+        {
+            return Some(rect);
+        }
+        svg_hook.and_then(|hook| hook(node).client)
     }
 }
