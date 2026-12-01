@@ -11,7 +11,7 @@ use taffy::{
     AlignContent, AlignItems, BoxSizing, Clear, Dimension, FlexDirection, FlexWrap, Float,
     LengthPercentage, LengthPercentageAuto, Overflow, Point, Rect, Size,
 };
-use verve_dom::css::{color_with, initial_value};
+use verve_dom::css::{Style, color_with, initial_value};
 use verve_dom::{NodeId, Snapshot};
 
 use crate::display_list::{AppRegionKind, Cursor, Rgba};
@@ -22,7 +22,7 @@ use crate::transform::{Translation, parse_transform, parse_translate};
 use crate::value::{Dim, Units, length_percent, number, pixels};
 
 /// CSS's `display`, reduced to what layout tells apart.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Display {
     None,
     /// The element has no box and its children take its place.
@@ -49,27 +49,46 @@ pub(crate) enum Display {
 
 impl Display {
     pub(crate) fn parse(text: &str) -> Self {
-        let words: Vec<&str> = text.split_whitespace().collect();
-        match words.as_slice() {
-            ["none"] => Display::None,
-            ["contents"] => Display::Contents,
-            ["inline"] | ["inline", "flow"] => Display::Inline,
-            ["block"] | ["block", "flow"] | ["-webkit-box"] => Display::Block,
-            ["flow-root"] | ["block", "flow-root"] => Display::FlowRoot,
-            ["list-item"] | ["block", "flow", "list-item"] => Display::ListItem,
-            ["flex"] | ["block", "flex"] => Display::Flex,
-            ["grid"] | ["block", "grid"] => Display::Grid,
-            ["inline-block"] | ["inline", "flow-root"] => Display::InlineBlock,
-            ["inline-flex"] | ["inline", "flex"] | ["-webkit-inline-box"] => Display::InlineFlex,
-            ["inline-grid"] | ["inline", "grid"] => Display::InlineGrid,
-            ["table"] | ["inline-table"] => Display::Table,
-            ["table-row-group" | "table-header-group" | "table-footer-group"] => {
-                Display::TableRowGroup
+        let mut words = text.split_whitespace();
+        let w0 = words.next();
+        let w1 = words.next();
+        let w2 = words.next();
+        let w3 = words.next();
+        match (w0, w1, w2, w3) {
+            (Some("none"), None, None, None) => Display::None,
+            (Some("contents"), None, None, None) => Display::Contents,
+            (Some("inline"), None, None, None) | (Some("inline"), Some("flow"), None, None) => {
+                Display::Inline
             }
-            ["table-row"] => Display::TableRow,
-            ["table-cell"] => Display::TableCell,
-            ["table-caption"] => Display::TableCaption,
-            ["table-column" | "table-column-group"] => Display::TableColumn,
+            (Some("block" | "-webkit-box"), None, None, None)
+            | (Some("block"), Some("flow"), None, None) => Display::Block,
+            (Some("flow-root"), None, None, None)
+            | (Some("block"), Some("flow-root"), None, None) => Display::FlowRoot,
+            (Some("list-item"), None, None, None)
+            | (Some("block"), Some("flow"), Some("list-item"), None) => Display::ListItem,
+            (Some("flex"), None, None, None) | (Some("block"), Some("flex"), None, None) => {
+                Display::Flex
+            }
+            (Some("grid"), None, None, None) | (Some("block"), Some("grid"), None, None) => {
+                Display::Grid
+            }
+            (Some("inline-block"), None, None, None)
+            | (Some("inline"), Some("flow-root"), None, None) => Display::InlineBlock,
+            (Some("inline-flex" | "-webkit-inline-box"), None, None, None)
+            | (Some("inline"), Some("flex"), None, None) => Display::InlineFlex,
+            (Some("inline-grid"), None, None, None)
+            | (Some("inline"), Some("grid"), None, None) => Display::InlineGrid,
+            (Some("table" | "inline-table"), None, None, None) => Display::Table,
+            (
+                Some("table-row-group" | "table-header-group" | "table-footer-group"),
+                None,
+                None,
+                None,
+            ) => Display::TableRowGroup,
+            (Some("table-row"), None, None, None) => Display::TableRow,
+            (Some("table-cell"), None, None, None) => Display::TableCell,
+            (Some("table-caption"), None, None, None) => Display::TableCaption,
+            (Some("table-column" | "table-column-group"), None, None, None) => Display::TableColumn,
             _ => Display::Inline,
         }
     }
@@ -166,6 +185,7 @@ impl Clip {
 }
 
 /// What a box does with the pointer and the scrollbars.
+#[derive(Clone)]
 pub(crate) struct Input {
     /// `visibility` is `visible`.
     pub visible: bool,
@@ -177,6 +197,7 @@ pub(crate) struct Input {
 }
 
 /// Everything layout and painting read of one node.
+#[derive(Clone)]
 pub(crate) struct BoxProps {
     pub display: Display,
     pub position: Position,
@@ -391,11 +412,66 @@ pub(crate) struct ReadContext<'a> {
     pub parent_areas: Option<&'a grid::Areas>,
     /// The node is an item of a flex or grid container: its display is blockified.
     pub blockify: bool,
+    /// The node is a direct item of a grid container (reads `grid-row` / `grid-column`).
+    pub in_grid: bool,
+}
+
+const MARGIN_SIDES: [&str; 4] = ["margin-top", "margin-right", "margin-bottom", "margin-left"];
+const PADDING_SIDES: [&str; 4] = [
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+];
+const BORDER_WIDTH_SIDES: [&str; 4] = [
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+];
+const BORDER_STYLE_SIDES: [&str; 4] = [
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+];
+
+/// Fast display classification for `node` without constructing `BoxProps` or `Paint`.
+/// Matches `read_props` (including blockification and unstyled `<slot>` -> `contents`).
+pub(crate) fn effective_display(snapshot: &Snapshot, node: NodeId, blockify: bool) -> Display {
+    let style = snapshot.node_style(node);
+    let tag = snapshot.dom.get(node).and_then(|n| n.tag());
+    let declared_display = style.and_then(|s| s.get("display")).map(String::as_str);
+    if tag == Some("slot") && declared_display.is_none() {
+        return Display::Contents;
+    }
+    let position = Position::parse(
+        style
+            .and_then(|s| s.get("position"))
+            .map_or("static", String::as_str),
+    );
+    let float = !position.is_out_of_flow()
+        && !matches!(
+            style
+                .and_then(|s| s.get("float"))
+                .map_or("none", String::as_str),
+            "none" | ""
+        );
+    let mut display = Display::parse(
+        declared_display
+            .or_else(|| initial_value("display", tag))
+            .unwrap_or("inline"),
+    );
+    if float || position.is_out_of_flow() || blockify {
+        display = display.blockified();
+    }
+    display
 }
 
 struct Reader<'a> {
     snapshot: &'a Snapshot,
     node: NodeId,
+    style: Option<&'a Style>,
     units: Units,
     color: Rgba,
     unsupported: u32,
@@ -403,10 +479,36 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn text(&self, property: &str) -> Option<&'a str> {
-        self.snapshot.style(self.node, property)
+    fn new(context: &ReadContext<'a>, node: NodeId) -> Self {
+        let snapshot = context.snapshot;
+        let mut reader = Self {
+            snapshot,
+            node,
+            style: snapshot.node_style(node),
+            units: Units::new(16., context.root_font_size, snapshot.viewport),
+            color: [0., 0., 0., 1.],
+            unsupported: 0,
+            padding_percent: [None; 2],
+        };
+        if let Some(size) = reader
+            .text("font-size")
+            .and_then(|t| pixels(t, &reader.units))
+        {
+            reader.units.font_size = size;
+        }
+        reader.color = reader
+            .text("color")
+            .and_then(|text| color_with(text, [0., 0., 0., 1.]))
+            .unwrap_or([0., 0., 0., 1.]);
+        reader
     }
 
+    #[inline]
+    fn text(&self, property: &str) -> Option<&'a str> {
+        self.style.and_then(|s| s.get(property)).map(String::as_str)
+    }
+
+    #[inline]
     fn text_or(&self, property: &str, default: &'a str) -> &'a str {
         self.text(property).unwrap_or(default)
     }
@@ -426,6 +528,10 @@ impl<'a> Reader<'a> {
         let Some(text) = self.text(property) else {
             return Dim::Auto;
         };
+        self.parse_dim(text)
+    }
+
+    fn parse_dim(&mut self, text: &str) -> Dim {
         if matches!(text, "auto" | "none" | "normal") {
             return Dim::Auto;
         }
@@ -444,10 +550,10 @@ impl<'a> Reader<'a> {
     }
 
     /// A border side's width: nothing when its style is `none`, as CSS says.
-    fn border_side(&self, side: &str) -> f32 {
+    fn border_side(&self, side: usize) -> f32 {
         border_side_width(
-            self.text(&format!("border-{side}-width")),
-            self.text(&format!("border-{side}-style")),
+            self.text(BORDER_WIDTH_SIDES[side]),
+            self.text(BORDER_STYLE_SIDES[side]),
             &self.units,
         )
     }
@@ -473,24 +579,7 @@ fn dimension_of(dim: Dim) -> Dimension {
 pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     let snapshot = context.snapshot;
     let tag = snapshot.dom.get(node).and_then(|n| n.tag());
-    let mut reader = Reader {
-        snapshot,
-        node,
-        units: Units::new(16., context.root_font_size, snapshot.viewport),
-        color: [0., 0., 0., 1.],
-        unsupported: 0,
-        padding_percent: [None; 2],
-    };
-    if let Some(size) = reader
-        .text("font-size")
-        .and_then(|t| pixels(t, &reader.units))
-    {
-        reader.units.font_size = size;
-    }
-    reader.color = reader
-        .text("color")
-        .and_then(|text| color_with(text, [0., 0., 0., 1.]))
-        .unwrap_or([0., 0., 0., 1.]);
+    let mut reader = Reader::new(context, node);
     let position = Position::parse(reader.text_or("position", "static"));
     // A box out of flow does not float, whatever `float` says.
     let float =
@@ -508,19 +597,29 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     box_model(&mut reader, &mut style, display, position, float);
     item_alignment(&reader, &mut style);
     flex(&mut reader, &mut style);
-    grid_container(&reader, &mut style);
+    let is_grid = matches!(display, Display::Grid | Display::InlineGrid);
+    if is_grid {
+        grid_container(&reader, &mut style);
+    }
     let picture = replaced::read_picture(snapshot, node, tag, &reader.units);
     let natural = picture
         .as_ref()
         .filter(|_| matches!(tag, Some("img" | "video")))
         .map(|p| p.natural);
     let follow = intrinsic(&reader, tag, natural, &mut style);
-    grid_item(&reader, context.parent_areas, &mut style);
+    if context.in_grid {
+        grid_item(&reader, context.parent_areas, &mut style);
+    }
     let translation = translation_of(&reader);
     reader.unsupported += u32::from(translation.as_ref().is_some_and(|t| t.lossy));
-    let paint = Paint::read(snapshot, node, &reader.units, reader.color);
+    let paint = Paint::read(snapshot, reader.style, &reader.units, reader.color);
     let (isolated, contains_fixed) =
         containment(&reader, translation.is_some(), paint.mask.is_some());
+    let grid_areas = if is_grid {
+        grid::areas(reader.text_or("grid-template-areas", "none"))
+    } else {
+        grid::Areas::default()
+    };
     BoxProps {
         display,
         position,
@@ -546,7 +645,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         centre: crate::controls::centred_line(snapshot, node),
         unsupported: reader.unsupported,
         style: Some(Box::new(style)),
-        grid_areas: grid::areas(reader.text_or("grid-template-areas", "none")),
+        grid_areas,
         picture,
         follow,
         intrinsic: [None; 2],
@@ -761,26 +860,28 @@ fn aspect_ratio(text: &str) -> Option<f32> {
 }
 
 fn spacing(reader: &mut Reader, style: &mut taffy::Style) {
-    let sides = ["top", "right", "bottom", "left"];
     let mut margin = [auto::<LengthPercentageAuto>(); 4];
     let mut padding = [zero::<LengthPercentage>(); 4];
     let mut border = [zero::<LengthPercentage>(); 4];
-    for (i, side) in sides.iter().enumerate() {
-        margin[i] = match reader.text(&format!("margin-{side}")) {
+    for i in 0..4 {
+        margin[i] = match reader.text(MARGIN_SIDES[i]) {
             None => zero(),
-            Some(_) => margin_dim(reader.dim(&format!("margin-{side}"))),
+            Some(text) => margin_dim(reader.parse_dim(text)),
         };
-        padding[i] = reader.length_or_zero(&format!("padding-{side}"));
-        if i % 2 == 0 {
-            reader.padding_percent[i / 2] = reader
-                .text(&format!("padding-{side}"))
-                .and_then(|text| length_percent(text, &reader.units))
-                .and_then(|dim| match dim {
-                    Dim::Percent(share) => Some(share),
-                    _ => None,
-                });
+        if let Some(text) = reader.text(PADDING_SIDES[i]) {
+            let dim = reader.parse_dim(text);
+            padding[i] = match dim {
+                Dim::Px(px) if px >= 0. => length(px),
+                Dim::Percent(f) if f >= 0. => percent(f),
+                _ => zero(),
+            };
+            if i % 2 == 0
+                && let Dim::Percent(share) = dim
+            {
+                reader.padding_percent[i / 2] = Some(share);
+            }
         }
-        border[i] = length(reader.border_side(side));
+        border[i] = length(reader.border_side(i));
     }
     style.margin = Rect {
         top: margin[0],

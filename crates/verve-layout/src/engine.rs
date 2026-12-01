@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use verve_dom::{Changes, NodeId, Rect, Snapshot, SvgBox};
 
+use crate::cache::LayoutCache;
 use crate::chunks;
 use crate::display_list::DisplayList;
 use crate::edit::{self, Edits};
@@ -50,6 +51,8 @@ pub struct LayoutEngine {
     selection: Option<Selection>,
     /// The boxes inside the inline SVGs of the last layout, by the text of the drawing.
     svg_cache: svg::Cache,
+    /// Bounded cache of parsed `BoxProps` and `TextStyle` shared across full rebuilds.
+    cache: LayoutCache,
     /// The last built display list retained across deferred geometry updates so the next paint
     /// still reuses unchanged chunks.
     prior_list: Option<Arc<DisplayList>>,
@@ -206,6 +209,7 @@ impl LayoutEngine {
             fonts: FontRegistry::default(),
             selection: None,
             svg_cache: svg::Cache::new(),
+            cache: LayoutCache::default(),
             prior_list: None,
             state: None,
             stats: UpdateStats::default(),
@@ -302,7 +306,7 @@ impl LayoutEngine {
             .or_else(|| self.prior_list.take());
         let mut tree = {
             let _tag = verve::alloc_tag::scope(verve::alloc_tag::TREE);
-            build(snapshot, &self.measurer, &self.fonts)
+            build(snapshot, &self.measurer, &self.fonts, &mut self.cache)
         };
         self.stats.relayout_nodes = tree.boxes.len();
         let laid = settled(&mut tree);
@@ -373,7 +377,14 @@ impl LayoutEngine {
                 Some(self.apply_paint_step(snapshot, key, patches, defer_paint))
             }
             Step::Holders(holders) => {
-                let rereads = reread(snapshot, &state.tree, &self.measurer, &self.fonts, &holders)?;
+                let rereads = reread(
+                    snapshot,
+                    &state.tree,
+                    &self.measurer,
+                    &self.fonts,
+                    &mut self.cache,
+                    &holders,
+                )?;
                 let _layout = trace::span("layout", "layout");
                 if !defer_paint
                     && self

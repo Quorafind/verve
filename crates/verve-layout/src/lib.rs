@@ -8,6 +8,7 @@
 
 mod atoms;
 mod background;
+mod cache;
 mod chunks;
 mod controls;
 mod display_list;

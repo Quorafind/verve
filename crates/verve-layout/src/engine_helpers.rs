@@ -199,7 +199,8 @@ pub(crate) fn reread_markers(
     if tree.markers.is_empty() {
         return;
     }
-    let builder = Builder::scratch(snapshot, measurer, fonts);
+    let mut cache = crate::cache::LayoutCache::default();
+    let builder = Builder::scratch(snapshot, measurer, fonts, &mut cache);
     for &index in looks {
         if tree.markers.contains_key(&index) {
             match builder.outside_marker(tree.boxes[index].node) {
