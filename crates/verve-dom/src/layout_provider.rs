@@ -45,7 +45,36 @@ pub struct Layout {
     pub kept: bool,
     /// With `kept`: the nodes that have no rect, extent or fragments any more.
     pub gone: Vec<NodeId>,
+    /// When true, the layout provider answers per-node rect, fragment and scroll-extent queries on
+    /// demand through [`Document::set_box_query_provider`] instead of copying whole-tree tables on
+    /// every layout.
+    pub deferred_tables: bool,
 }
+
+/// On-demand single-node box query handled directly by the layout engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoxQuery {
+    Client(NodeId),
+    Offset(NodeId),
+    Rect(NodeId),
+    BoundingRect(NodeId),
+    Fragments(NodeId),
+    ScrollExtent(NodeId),
+}
+
+/// Answer to a [`BoxQuery`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum BoxAnswer {
+    Rect(Option<Rect>),
+    Offset(Option<OffsetBox>),
+    Fragments(Option<Vec<Rect>>),
+    Extent(Option<[f32; 2]>),
+}
+
+/// Answers single-node box/geometry queries directly from the layout engine on demand.
+pub type BoxQueryProvider = Box<dyn Fn(BoxQuery) -> BoxAnswer>;
+
+pub(crate) type BoxQueryHook = Rc<dyn Fn(BoxQuery) -> BoxAnswer>;
 
 /// What `client*` and the `offset*` properties read for one element, in layout coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -188,6 +217,14 @@ impl Document {
             provider.map(|provider| Rc::from(provider) as GeometryHook);
     }
 
+    /// Makes `provider` answer per-node box, geometry, inline-fragment and scroll-extent queries
+    /// directly from the layout engine on demand after layout is brought up to date. `None` takes
+    /// it away.
+    pub fn set_box_query_provider(&self, provider: Option<BoxQueryProvider>) {
+        self.state.borrow_mut().box_query_hook =
+            provider.map(|provider| Rc::from(provider) as BoxQueryHook);
+    }
+
     /// Makes `provider` the one that resolves `getBBox` and inner-element `getBoundingClientRect`
     /// for inline `<svg>` elements on demand after the layout is brought up to date. `None` takes
     /// it away.
@@ -303,6 +340,13 @@ impl Document {
                 state.rects.extend(layout.rects);
                 state.scroll_extents.extend(layout.scroll_extents);
                 state.fragments.extend(layout.fragments);
+            } else if layout.deferred_tables {
+                state.rects.clear();
+                state.scroll_offsets = layout.scroll_offsets.into_iter().collect();
+                state.scroll_extents.clear();
+                state.fragments.clear();
+                state.svg_boxes.clear();
+                state.rects_stale = false;
             } else {
                 state.rects = layout.rects.into_iter().collect();
                 state.scroll_offsets = layout.scroll_offsets.into_iter().collect();
@@ -354,7 +398,14 @@ pub(crate) fn refresh(state: &Shared) {
 
 /// The boxes an inline element has on each of its lines, from a layout brought up to date.
 pub(crate) fn fragments_of(context: &Context, node: NodeId) -> Option<Vec<Rect>> {
-    fresh(context).borrow().fragments.get(&node).cloned()
+    let state = fresh(context);
+    let hook = state.borrow().box_query_hook.clone();
+    if let Some(hook) = hook
+        && let BoxAnswer::Fragments(found) = hook(BoxQuery::Fragments(node))
+    {
+        return found;
+    }
+    state.borrow().fragments.get(&node).cloned()
 }
 
 /// The state of `context`'s document with its rects up to date: what a read of a rect goes

@@ -2,10 +2,12 @@
 //! `DisplayList` / `svg::drawings` construction during forced geometry updates.
 #![allow(clippy::unwrap_used)]
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use verve::Runtime;
-use verve_dom::{Changes, Document, Options};
+use verve_dom::{BoxAnswer, BoxQuery, Changes, Document, Layout, Options, ScrollRequest};
 use verve_layout::{HeadlessMeasurer, LayoutEngine};
 
 mod common;
@@ -200,5 +202,259 @@ fn svg_cache_preserves_geometry_across_temporary_hide() {
         engine.update_geometry(&u2.snapshot, &u2.changes);
         assert!(!engine.has_drawings());
         assert_eq!(engine.svg_box(rect_id), first);
+    });
+}
+
+#[test]
+fn container_resize_and_mixed_updates_patch_in_place() {
+    on_page(|| {
+        let html = r#"
+          <style>
+            body { margin: 0; }
+            #flex { display: flex; width: 400px; }
+            #pane { width: 120px; padding: 8px; box-sizing: border-box; background: rgb(10, 20, 30); }
+            #main { flex: 1; padding: 4px; }
+            #label { color: rgb(20, 30, 40); }
+          </style>
+          <div id="flex">
+            <div id="pane"><div id="inner" style="height: 20px"></div></div>
+            <div id="main"><p id="label">hello</p></div>
+          </div>
+        "#;
+        let (mut runtime, document, mut engine) = setup(html);
+        let u0 = document.update();
+        engine.update(&u0.snapshot, &u0.changes);
+
+        // Resizing a plain container restyles its Taffy node in place without a full BoxTree rebuild.
+        runtime
+            .eval("const p = document.getElementById('pane'); p.style.width = '180px'; p.style.padding = '12px';")
+            .expect("resize pane");
+        let u1 = document.update();
+        let stats1 = engine.update_with_stats(&u1.snapshot, &u1.changes);
+        assert!(!stats1.full, "container resize should patch: {stats1:?}");
+        assert!(stats1.relayout_nodes > 0, "{stats1:?}");
+        assert!(stats1.moved, "{stats1:?}");
+
+        let mut fresh1 = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+        fresh1.update(&u1.snapshot, &Changes::default());
+        assert_eq!(engine.display_list().items, fresh1.display_list().items);
+
+        // Mixing paint, text holder and container restyle in one frame also patches in place.
+        runtime
+            .eval(
+                "document.getElementById('pane').style.backgroundColor = 'rgb(200, 10, 10)';\
+                 document.getElementById('inner').style.height = '44px';\
+                 document.getElementById('label').textContent = 'updated text';",
+            )
+            .expect("mixed edit");
+        let u2 = document.update();
+        let stats2 = engine.update_with_stats(&u2.snapshot, &u2.changes);
+        assert!(!stats2.full, "mixed update should patch: {stats2:?}");
+        assert!(stats2.relayout_nodes > 0, "{stats2:?}");
+
+        let mut fresh2 = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+        fresh2.update(&u2.snapshot, &Changes::default());
+        assert_eq!(engine.display_list().items, fresh2.display_list().items);
+    });
+}
+
+#[test]
+fn removing_hidden_node_skips_full_layout() {
+    on_page(|| {
+        let html = r#"
+          <div id="vis" style="width: 100px; height: 40px">visible</div>
+          <div id="hid" style="display: none"><span id="child">secret</span></div>
+        "#;
+        let (mut runtime, document, mut engine) = setup(html);
+        let u0 = document.update();
+        engine.update(&u0.snapshot, &u0.changes);
+
+        runtime
+            .eval("document.getElementById('child').remove();")
+            .expect("remove hidden child");
+        let u1 = document.update();
+        let stats1 = engine.update_with_stats(&u1.snapshot, &u1.changes);
+        assert!(
+            !stats1.full,
+            "removing hidden child must not full-layout: {stats1:?}"
+        );
+        assert!(!stats1.changed, "{stats1:?}");
+        assert_eq!(stats1.relayout_nodes, 0, "{stats1:?}");
+    });
+}
+
+#[test]
+fn deferred_geometry_queries_keep_located_lazy_and_update_after_scroll() {
+    on_page(|| {
+        let html = r#"
+          <style>
+            body { margin: 0; }
+            #scroller { width: 200px; height: 80px; overflow: auto; }
+            #content { width: 260px; height: 300px; padding-top: 20px; }
+            #wrap { display: contents; }
+            #item { width: 100px; height: 30px; }
+          </style>
+          <div id="scroller">
+            <div id="content">
+              <div id="wrap"><div id="item">item</div></div>
+              <p><span id="inline">hello inline world</span></p>
+            </div>
+          </div>
+        "#;
+        let (_runtime, document, mut engine) = setup(html);
+        let (scroller, item, wrap, inline) = {
+            let dom = document.dom();
+            (
+                dom.query(dom.document, "#scroller").unwrap(),
+                dom.query(dom.document, "#item").unwrap(),
+                dom.query(dom.document, "#wrap").unwrap(),
+                dom.query(dom.document, "#inline").unwrap(),
+            )
+        };
+        let u0 = document.update();
+        engine.update_geometry(&u0.snapshot, &u0.changes);
+        assert!(
+            !engine.is_placed(),
+            "update_geometry must not eagerly build located tables"
+        );
+
+        assert_eq!(engine.client_box(scroller).unwrap().height, 80.);
+        assert_eq!(engine.offset_box(item).unwrap().rect.width, 100.);
+        assert!(engine.scroll_extent(scroller).unwrap()[1] >= 300.);
+        let item_before = engine.rect(item).unwrap();
+        assert_eq!(item_before.y, 20.);
+        assert!(
+            !engine.is_placed(),
+            "single-node reads on fresh layout must stay lazy"
+        );
+
+        // `display: contents` container unions its descendants' rects, and inline exposes fragments.
+        assert_eq!(engine.bounding_rect(wrap), Some(item_before));
+        assert!(!engine.inline_fragments(inline).unwrap().is_empty());
+
+        // Scrolling invalidates `placed_fresh`; the next rect query reflects the scroll offset.
+        engine.apply_scroll(&ScrollRequest::To {
+            node: scroller,
+            left: Some(0.),
+            top: Some(50.),
+        });
+        let item_after = engine.rect(item).unwrap();
+        assert_eq!(item_after.y, item_before.y - 50.);
+        assert!(engine.is_placed());
+    });
+}
+
+fn install_deferred_providers(document: &Document, engine: &Rc<RefCell<LayoutEngine>>) {
+    let lp = Rc::clone(engine);
+    document.set_layout_provider(Some(Box::new(move |update| {
+        let mut eng = lp.borrow_mut();
+        let stats = eng.update_geometry(&update.snapshot, &update.changes);
+        if !stats.moved && !update.changes.is_empty() {
+            let _ = eng.take_edits();
+            return Layout {
+                kept: true,
+                ..Layout::default()
+            };
+        }
+        Layout {
+            scroll_offsets: eng.scroll_offsets().into_iter().collect(),
+            deferred_tables: true,
+            ..Layout::default()
+        }
+    })));
+    let bq = Rc::clone(engine);
+    document.set_box_query_provider(Some(Box::new(move |query| {
+        let eng = bq.borrow();
+        match query {
+            BoxQuery::Client(n) => BoxAnswer::Rect(eng.client_box(n)),
+            BoxQuery::Offset(n) => BoxAnswer::Offset(eng.offset_box(n)),
+            BoxQuery::Rect(n) => BoxAnswer::Rect(eng.rect(n)),
+            BoxQuery::BoundingRect(n) => BoxAnswer::Rect(eng.bounding_rect(n)),
+            BoxQuery::Fragments(n) => BoxAnswer::Fragments(eng.inline_fragments(n)),
+            BoxQuery::ScrollExtent(n) => BoxAnswer::Extent(eng.scroll_extent(n)),
+        }
+    })));
+    let hit = Rc::clone(engine);
+    document.set_hit_provider(Some(Box::new(move |x, y| {
+        hit.borrow_mut().hit_test_mut(x, y)
+    })));
+}
+
+#[test]
+fn box_query_provider_answers_dom_queries_with_deferred_tables() {
+    on_page(|| {
+        let mut runtime = Runtime::new();
+        let document = verve_dom::install(
+            &mut runtime,
+            Options {
+                viewport: (400., 300.),
+                ..Options::default()
+            },
+        )
+        .expect("install");
+        let engine = Rc::new(RefCell::new(LayoutEngine::new(Arc::new(HeadlessMeasurer))));
+        install_deferred_providers(&document, &engine);
+
+        runtime
+            .eval(
+                r#"
+                document.body.style.margin = '0';
+                document.body.innerHTML = `
+                  <div id="sc" style="width: 150px; height: 60px; overflow: auto">
+                    <div id="box" style="margin: 10px 0 0 12px; width: 120px; height: 200px">
+                      <span id="sp">hello world</span>
+                    </div>
+                  </div>`;
+                "#,
+            )
+            .expect("setup");
+
+        let out = runtime
+            .eval(
+                r#"
+                const sc = document.getElementById('sc');
+                const box = document.getElementById('box');
+                const r = box.getBoundingClientRect();
+                JSON.stringify({
+                    cw: sc.clientWidth,
+                    ch: sc.clientHeight,
+                    sh: sc.scrollHeight,
+                    ol: box.offsetLeft,
+                    ow: box.offsetWidth,
+                    rx: r.x,
+                    ry: r.y,
+                    rw: r.width,
+                });
+                "#,
+            )
+            .expect("read geometry");
+        assert_eq!(
+            out.as_string().unwrap().to_std_string_escaped(),
+            r#"{"cw":150,"ch":60,"sh":210,"ol":12,"ow":120,"rx":12,"ry":10,"rw":120}"#
+        );
+        assert!(
+            !engine.borrow().is_placed(),
+            "JS geometry & single-box rect queries must not force located table construction"
+        );
+
+        let extra = runtime
+            .eval(
+                r#"
+                const sp = document.getElementById('sp');
+                const frags = sp.getClientRects().length;
+                const stack = document.elementsFromPoint(20, 20).map(e => e.id || e.tagName.toLowerCase());
+                JSON.stringify({ frags, hasBox: stack.includes('box'), hasSc: stack.includes('sc') });
+                "#,
+            )
+            .expect("read fragments and elementsFromPoint");
+        assert_eq!(
+            extra.as_string().unwrap().to_std_string_escaped(),
+            r#"{"frags":1,"hasBox":true,"hasSc":true}"#
+        );
+        let box_id = {
+            let dom = document.dom();
+            dom.query(dom.document, "#box").unwrap()
+        };
+        assert_eq!(document.rect(box_id).unwrap().width, 120.);
     });
 }
