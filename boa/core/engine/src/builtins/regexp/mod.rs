@@ -15,10 +15,11 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
+    native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{CONSTRUCTOR, JsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
-    string::{CodePoint, CommonJsStringBuilder, JsStrVariant, StaticJsStrings},
+    string::{CodePoint, CommonJsStringBuilder, JsStr, JsStrVariant, StaticJsStrings},
     symbol::JsSymbol,
     value::JsValue,
 };
@@ -34,6 +35,18 @@ use thin_vec::ThinVec;
 
 /// How many compiled patterns a thread keeps; past it the cache starts over.
 const COMPILED_LIMIT: usize = 1024;
+/// Maximum Latin-1 subject length widened on the stack instead of heap `Rc<[u16]>` + TLS.
+const STACK_WIDEN_MAX: usize = 128;
+
+#[derive(Clone, Copy)]
+struct ProtoFastSlots {
+    proto_addr: usize,
+    shape_addr: usize,
+    unique_count: u32,
+    exec_slot: u32,
+    flags_slot: u32,
+    flag_slots: [u32; 8],
+}
 
 thread_local! {
     /// Patterns already compiled on this thread, by their source and flags.
@@ -42,11 +55,14 @@ thread_local! {
     /// one compiled its pattern again — so a literal inside a function called per line of a
     /// document compiled the same pattern once a line. A compiled pattern is immutable; the
     /// object's `lastIndex` and the rest of its state are not in it.
-    static COMPILED: RefCell<HashMap<(JsString, u8), Regex>> = RefCell::new(HashMap::new());
+    static COMPILED: RefCell<HashMap<(JsString, u8), Rc<Regex>>> = RefCell::new(HashMap::new());
 
     /// The last Latin-1 string given to `regress` as UTF-16 code units, with the string it was
     /// widened from. Kept for the matches of one scan; [`ReleaseWidened`] drops it at the end.
     static WIDENED: RefCell<Option<(JsString, Rc<[u16]>)>> = const { RefCell::new(None) };
+
+    /// Cached slot indices of untouched `RegExp.prototype` properties per realm on this thread.
+    static PROTO_SLOTS: RefCell<Vec<ProtoFastSlots>> = const { RefCell::new(Vec::new()) };
 }
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
@@ -61,8 +77,9 @@ mod tests;
 // Safety: `RegExp` does not contain any objects which needs to be traced, so this is safe.
 #[boa_gc(unsafe_empty_trace)]
 pub struct RegExp {
-    /// Regex matcher.
-    matcher: Regex,
+    /// Regex matcher, shared across instances compiled from the same `(pattern, flags)` and
+    /// cloned by reference count during execution.
+    matcher: Rc<Regex>,
     flags: RegExpFlags,
     original_source: JsString,
     original_flags: JsString,
@@ -396,25 +413,14 @@ impl RegExp {
                         .with_message(format!("failed to create matcher: {}", error.text))
                 })?
         } else {
-            // Non-Unicode mode with no named groups:
-            // compile as raw UTF-16 code units so that surrogate pairs
+            // Non-Unicode mode: compile as raw UTF-16 code units so that surrogate pairs
             // (e.g. 𠮷 = [0xD842, 0xDFB7]) are matched correctly by find_from_ucs2.
-            let utf16_units = p.code_points().flat_map(|cp| {
-                let mut buf = [0u16; 2];
-                match cp {
-                    CodePoint::Unicode(c) => c
-                        .encode_utf16(&mut buf)
-                        .iter()
-                        .map(|&u| u32::from(u))
-                        .collect::<Vec<_>>(),
-                    CodePoint::UnpairedSurrogate(s) => vec![u32::from(s)],
-                }
-            });
-            Regex::from_unicode(utf16_units, Flags::from(flags)).map_err(|error| {
+            Regex::from_unicode(p.iter().map(u32::from), Flags::from(flags)).map_err(|error| {
                 JsNativeError::syntax()
                     .with_message(format!("failed to create matcher: {}", error.text))
             })?
         };
+        let matcher = Rc::new(matcher);
 
         // 15. Assert: parseResult is a Pattern Parse Node.
         // 16. Set obj.[[OriginalSource]] to P.
@@ -430,7 +436,7 @@ impl RegExp {
             if compiled.len() >= COMPILED_LIMIT {
                 compiled.clear();
             }
-            compiled.insert(key, matcher.clone());
+            compiled.insert(key, Rc::clone(&matcher));
         });
         Ok(RegExp {
             matcher,
@@ -714,6 +720,11 @@ impl RegExp {
                 .with_message("RegExp.prototype.flags getter called on non-object")
                 .into());
         };
+
+        // Fast path: untouched RegExp instance with untouched RegExp.prototype flag getters.
+        if let Some(flags) = fast_regexp_flags(&object, context) {
+            return Ok(sorted_flags_string(flags).into());
+        }
 
         // 3. Let codeUnits be a new empty List.
         let mut code_units = String::new();
@@ -1040,6 +1051,37 @@ impl RegExp {
             .cloned()
             .unwrap_or_default()
             .to_string(context)?;
+
+        // Fast path: untouched RegExp instance with untouched RegExp.prototype.exec and integer
+        // lastIndex — match directly without allocating a Match Array or capture substrings.
+        if let Some((matcher, flags, last_index)) =
+            fast_regexp_for_exec(&this, ProtoCheck::ExecOnly, context)
+        {
+            let global = flags.contains(RegExpFlags::GLOBAL);
+            let sticky = flags.contains(RegExpFlags::STICKY);
+            let full_unicode =
+                flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
+            let start = if global || sticky { last_index } else { 0 };
+            let found = if start > arg_str.len() {
+                None
+            } else {
+                with_input_units(&arg_str, full_unicode, |units, use_utf16| {
+                    find_next_match(&matcher, units, use_utf16, start, sticky)
+                })
+            };
+            let matched = if let Some(m) = found {
+                if global || sticky {
+                    write_fast_last_index(&this, m.end());
+                }
+                true
+            } else {
+                if global || sticky {
+                    write_fast_last_index(&this, 0);
+                }
+                false
+            };
+            return Ok(JsValue::new(matched));
+        }
 
         // 4. Let match be ? RegExpExec(R, string).
         let m = Self::abstract_exec(&this, arg_str, context)?;
@@ -1442,6 +1484,32 @@ impl RegExp {
         // 3. Let S be ? ToString(string).
         let arg_str = args.get_or_undefined(0).to_string(context)?;
 
+        // Fast path: untouched RegExp instance with untouched RegExp.prototype exec/flags getters.
+        if let Some((matcher, flags, _)) = fast_regexp_for_exec(&rx, ProtoCheck::Full, context) {
+            let global = flags.contains(RegExpFlags::GLOBAL);
+            if !global {
+                let rx_typed = rx
+                    .downcast::<RegExp>()
+                    .expect("fast_regexp_for_exec verified RegExp");
+                return (Self::abstract_builtin_exec(rx_typed, &arg_str, context)?)
+                    .map_or_else(|| Ok(JsValue::null()), |v| Ok(v.into()));
+            }
+            let sticky = flags.contains(RegExpFlags::STICKY);
+            let full_unicode =
+                flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
+            write_fast_last_index(&rx, 0);
+
+            let matches = collect_fast_matches(&matcher, &arg_str, true, sticky, full_unicode, 0);
+            if matches.is_empty() {
+                return Ok(JsValue::null());
+            }
+            let mut elements = ThinVec::with_capacity(matches.len());
+            for m in matches {
+                elements.push(arg_str.get_expect(m.range()).into());
+            }
+            return Ok(Array::create_array_from_list(elements, context).into());
+        }
+
         // 4. Let flags be ? ToString(? Get(rx, "flags")).
         let flags = rx.get(js_string!("flags"), context)?.to_string(context)?;
 
@@ -1662,6 +1730,108 @@ impl RegExp {
             CallableOrString::ReplaceValue(replace_value.to_string(context)?)
         };
 
+        // Fast path (checked after `ToString(replaceValue)` side effects): untouched RegExp
+        // instance with untouched RegExp.prototype exec/flags getters and integer lastIndex.
+        if let Some((matcher, flags, last_index)) =
+            fast_regexp_for_exec(&rx, ProtoCheck::Full, context)
+        {
+            let global = flags.contains(RegExpFlags::GLOBAL);
+            let sticky = flags.contains(RegExpFlags::STICKY);
+            let full_unicode =
+                flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
+            let start = if global {
+                0
+            } else if sticky {
+                last_index
+            } else {
+                0
+            };
+
+            // Literal string replacement without `$` substitutions: scan & build in one pass.
+            if let CallableOrString::ReplaceValue(ref repl_str) = replace_value
+                && !repl_str.contains(b'$')
+            {
+                let (result, next_last_index) = fast_replace_literal(
+                    &matcher,
+                    &s,
+                    repl_str,
+                    global,
+                    sticky,
+                    full_unicode,
+                    start,
+                );
+                if global || sticky {
+                    write_fast_last_index(&rx, next_last_index);
+                }
+                return Ok(result.into());
+            }
+
+            let found_matches =
+                collect_fast_matches(&matcher, &s, global, sticky, full_unicode, start);
+            if global {
+                write_fast_last_index(&rx, 0);
+            } else if sticky {
+                write_fast_last_index(&rx, found_matches.first().map_or(0, regress::Match::end));
+            }
+            if found_matches.is_empty() {
+                return Ok(s.into());
+            }
+
+            let mut replacements = Vec::with_capacity(found_matches.len());
+            for m in found_matches {
+                let position = m.start();
+                let match_end = m.end();
+                let matched = s.get_expect(position..match_end);
+                let n_captures = m.captures.len();
+                let mut captures = Vec::with_capacity(n_captures);
+                for i in 1..=n_captures {
+                    captures.push(Self::capture_value(&s, m.group(i)));
+                }
+                let (named_captures, _) = Self::make_groups(&s, &m, false, context)?;
+                let replacement = match replace_value {
+                    CallableOrString::FunctionalReplace(ref callable) => {
+                        let mut replacer_args = Vec::with_capacity(
+                            n_captures + 3 + usize::from(!named_captures.is_undefined()),
+                        );
+                        replacer_args.push(JsValue::new(matched));
+                        replacer_args.extend(captures);
+                        replacer_args.push(position.into());
+                        replacer_args.push(s.clone().into());
+                        if !named_captures.is_undefined() {
+                            replacer_args.push(named_captures);
+                        }
+                        callable
+                            .call(&JsValue::undefined(), &replacer_args, context)?
+                            .to_string(context)?
+                    }
+                    CallableOrString::ReplaceValue(ref repl_str) => string::get_substitution(
+                        &matched,
+                        &s,
+                        position,
+                        &captures,
+                        &named_captures,
+                        repl_str,
+                        context,
+                    )?,
+                };
+                replacements.push((position, match_end, replacement));
+            }
+            let s_str = s.as_str();
+            let mut out = CommonJsStringBuilder::new();
+            let mut next_source_position = 0;
+            for (position, match_end, replacement) in &replacements {
+                if *position >= next_source_position {
+                    out.push(s_str.get_expect(next_source_position..*position));
+                    out.push(replacement.as_str());
+                    next_source_position = *match_end;
+                }
+            }
+            if next_source_position < length_s {
+                out.push(s_str.get_expect(next_source_position..));
+            }
+            return Ok(out.build().into());
+        }
+
         // 7. Let flags be ? ToString(? Get(rx, "flags")).
         let flags = rx.get(js_string!("flags"), context)?.to_string(context)?;
 
@@ -1737,6 +1907,9 @@ impl RegExp {
         // 17. Return the string-concatenation of accumulatedResult and the substring of S from nextSourcePosition.
 
         // 13. Let accumulatedResult be the empty String.
+        if results.is_empty() {
+            return Ok(s.into());
+        }
         let mut accumulated_result = vec![];
 
         // 14. Let nextSourcePosition be 0.
@@ -2197,6 +2370,15 @@ fn advance_string_index(s: &JsString, index: u64, unicode: bool) -> u64 {
 /// one allocation stay right for every later match on it; one entry is kept because a global scan
 /// works through one subject at a time.
 fn utf16_units<R>(input: &JsString, f: impl FnOnce(&[u16]) -> R) -> R {
+    if let JsStrVariant::Latin1(bytes) = input.as_str().variant()
+        && bytes.len() <= STACK_WIDEN_MAX
+    {
+        let mut buf = [0u16; STACK_WIDEN_MAX];
+        for (dst, &src) in buf.iter_mut().zip(bytes) {
+            *dst = u16::from(src);
+        }
+        return f(&buf[..bytes.len()]);
+    }
     WIDENED.with_borrow_mut(|cached| {
         let units = match cached {
             Some((widened_from, units)) if widened_from.ptr_eq(input) => Rc::clone(units),
@@ -2230,4 +2412,348 @@ impl Drop for ReleaseWidened {
     fn drop(&mut self) {
         WIDENED.with_borrow_mut(Option::take);
     }
+}
+
+#[derive(Clone, Copy)]
+enum ProtoCheck {
+    ExecOnly,
+    FlagsOnly,
+    Full,
+}
+
+const FLAG_GETTERS: [NativeFunctionPointer; 8] = [
+    RegExp::get_has_indices,
+    RegExp::get_global,
+    RegExp::get_ignore_case,
+    RegExp::get_multiline,
+    RegExp::get_dot_all,
+    RegExp::get_unicode,
+    RegExp::get_unicode_sets,
+    RegExp::get_sticky,
+];
+
+#[inline]
+fn is_native_fn(val: &JsValue, expected: NativeFunctionPointer, realm: &Realm) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let Some(native) = obj.downcast_ref::<NativeFunctionObject>() else {
+        return false;
+    };
+    native.realm.as_ref() == Some(realm)
+        && native
+            .f
+            .as_fn_ptr()
+            .is_some_and(|ptr| ptr as usize == expected as usize)
+}
+
+fn resolve_proto_slots(proto: &JsObject) -> Option<ProtoFastSlots> {
+    let proto_ref = proto.try_borrow().ok()?;
+    let shape = proto_ref.shape();
+    let exec_slot = shape.lookup(&js_string!("exec").into())?;
+    if exec_slot.attributes.is_accessor_descriptor() {
+        return None;
+    }
+    let flags_slot = shape.lookup(&js_string!("flags").into())?;
+    if !flags_slot.attributes.is_accessor_descriptor() || !flags_slot.attributes.has_get() {
+        return None;
+    }
+    let names = [
+        js_string!("hasIndices"),
+        js_string!("global"),
+        js_string!("ignoreCase"),
+        js_string!("multiline"),
+        js_string!("dotAll"),
+        js_string!("unicode"),
+        js_string!("unicodeSets"),
+        js_string!("sticky"),
+    ];
+    let mut flag_slots = [0u32; 8];
+    for (slot_out, name) in flag_slots.iter_mut().zip(names) {
+        let slot = shape.lookup(&name.into())?;
+        if !slot.attributes.is_accessor_descriptor() || !slot.attributes.has_get() {
+            return None;
+        }
+        *slot_out = slot.index;
+    }
+    Some(ProtoFastSlots {
+        proto_addr: std::ptr::from_ref(proto.as_ref()) as usize,
+        shape_addr: shape.to_addr_usize(),
+        unique_count: shape.unique_property_count(),
+        exec_slot: exec_slot.index,
+        flags_slot: flags_slot.index,
+        flag_slots,
+    })
+}
+
+fn proto_is_untouched(mode: ProtoCheck, context: &Context) -> bool {
+    let proto = context.intrinsics().constructors().regexp().prototype();
+    let realm = context.realm();
+    let Ok(proto_ref) = proto.try_borrow() else {
+        return false;
+    };
+    let props = proto_ref.properties();
+    let proto_addr = std::ptr::from_ref(proto.as_ref()) as usize;
+    let shape_addr = props.shape.to_addr_usize();
+    let unique_count = props.shape.unique_property_count();
+
+    let cached = PROTO_SLOTS.with_borrow(|slots| {
+        slots
+            .iter()
+            .find(|s| {
+                s.proto_addr == proto_addr
+                    && s.shape_addr == shape_addr
+                    && s.unique_count == unique_count
+            })
+            .copied()
+    });
+    let Some(slots) = cached else {
+        drop(proto_ref);
+        let Some(resolved) = resolve_proto_slots(&proto) else {
+            return false;
+        };
+        PROTO_SLOTS.with_borrow_mut(|list| {
+            if list.len() >= 8 {
+                list.clear();
+            }
+            list.push(resolved);
+        });
+        let Ok(proto_ref2) = proto.try_borrow() else {
+            return false;
+        };
+        let storage = &proto_ref2.properties().storage;
+        return check_proto_storage(storage, resolved, mode, realm);
+    };
+    check_proto_storage(&props.storage, slots, mode, realm)
+}
+
+#[inline]
+fn check_proto_storage(
+    storage: &[JsValue],
+    slots: ProtoFastSlots,
+    mode: ProtoCheck,
+    realm: &Realm,
+) -> bool {
+    let check_exec = matches!(mode, ProtoCheck::ExecOnly | ProtoCheck::Full);
+    let check_flags = matches!(mode, ProtoCheck::FlagsOnly | ProtoCheck::Full);
+    if check_exec
+        && !storage
+            .get(slots.exec_slot as usize)
+            .is_some_and(|v| is_native_fn(v, RegExp::exec, realm))
+    {
+        return false;
+    }
+    if check_flags {
+        if matches!(mode, ProtoCheck::Full)
+            && !storage
+                .get(slots.flags_slot as usize)
+                .is_some_and(|v| is_native_fn(v, RegExp::get_flags, realm))
+        {
+            return false;
+        }
+        for (slot_idx, expected) in slots.flag_slots.into_iter().zip(FLAG_GETTERS) {
+            if !storage
+                .get(slot_idx as usize)
+                .is_some_and(|v| is_native_fn(v, expected, realm))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Checks if `rx` is an unmodified `RegExp` instance of the current realm with untouched flag
+/// getters on `RegExp.prototype`, returning its `RegExpFlags`.
+fn fast_regexp_flags(rx: &JsObject, context: &Context) -> Option<RegExpFlags> {
+    if !rx.is::<RegExp>() {
+        return None;
+    }
+    let template_shape = context.intrinsics().templates().regexp().shape();
+    {
+        let rx_ref = rx.try_borrow().ok()?;
+        let shape = rx_ref.shape();
+        if !shape.is_shared() || shape.to_addr_usize() != template_shape.to_addr_usize() {
+            return None;
+        }
+    }
+    if !proto_is_untouched(ProtoCheck::FlagsOnly, context) {
+        return None;
+    }
+    let data = rx.downcast_ref::<RegExp>()?;
+    Some(data.flags)
+}
+
+/// Checks if `rx` is an unmodified `RegExp` instance of the current realm with an integer
+/// `lastIndex` and untouched `RegExp.prototype` properties according to `mode`.
+fn fast_regexp_for_exec(
+    rx: &JsObject,
+    mode: ProtoCheck,
+    context: &Context,
+) -> Option<(Rc<Regex>, RegExpFlags, usize)> {
+    if !rx.is::<RegExp>() {
+        return None;
+    }
+    let template_shape = context.intrinsics().templates().regexp().shape();
+    let last_index = {
+        let rx_ref = rx.try_borrow().ok()?;
+        let shape = rx_ref.shape();
+        if !shape.is_shared() || shape.to_addr_usize() != template_shape.to_addr_usize() {
+            return None;
+        }
+        rx_ref.properties().storage.first()?.as_i32()?.max(0) as usize
+    };
+    if !proto_is_untouched(mode, context) {
+        return None;
+    }
+    let data = rx.downcast_ref::<RegExp>()?;
+    Some((Rc::clone(&data.matcher), data.flags, last_index))
+}
+
+#[inline]
+fn write_fast_last_index(rx: &JsObject, value: usize) {
+    let mut rx_mut = rx.borrow_mut();
+    rx_mut.properties_mut().storage[0] = JsValue::new(value);
+}
+
+#[inline]
+fn sorted_flags_string(flags: RegExpFlags) -> JsString {
+    let mut buf = [0u8; 8];
+    let mut len = 0;
+    for (flag, ch) in [
+        (RegExpFlags::HAS_INDICES, b'd'),
+        (RegExpFlags::GLOBAL, b'g'),
+        (RegExpFlags::IGNORE_CASE, b'i'),
+        (RegExpFlags::MULTILINE, b'm'),
+        (RegExpFlags::DOT_ALL, b's'),
+        (RegExpFlags::UNICODE, b'u'),
+        (RegExpFlags::UNICODE_SETS, b'v'),
+        (RegExpFlags::STICKY, b'y'),
+    ] {
+        if flags.contains(flag) {
+            buf[len] = ch;
+            len += 1;
+        }
+    }
+    JsString::from(JsStr::latin1(&buf[..len]))
+}
+
+#[inline]
+fn with_input_units<R>(
+    input: &JsString,
+    full_unicode: bool,
+    f: impl FnOnce(&[u16], bool) -> R,
+) -> R {
+    match input.as_str().variant() {
+        JsStrVariant::Latin1(bytes) => {
+            if bytes.len() <= STACK_WIDEN_MAX {
+                let mut buf = [0u16; STACK_WIDEN_MAX];
+                for (dst, &src) in buf.iter_mut().zip(bytes) {
+                    *dst = u16::from(src);
+                }
+                f(&buf[..bytes.len()], false)
+            } else {
+                let _release = ReleaseWidened;
+                utf16_units(input, |units| f(units, false))
+            }
+        }
+        JsStrVariant::Utf16(units) => f(units, full_unicode),
+    }
+}
+
+#[inline]
+fn find_next_match(
+    matcher: &Regex,
+    units: &[u16],
+    use_utf16: bool,
+    pos: usize,
+    sticky: bool,
+) -> Option<regress::Match> {
+    if pos > units.len() {
+        return None;
+    }
+    let m = if use_utf16 {
+        matcher.find_from_utf16(units, pos).next()?
+    } else {
+        matcher.find_from_ucs2(units, pos).next()?
+    };
+    if sticky && m.start() != pos {
+        return None;
+    }
+    Some(m)
+}
+
+fn collect_fast_matches(
+    matcher: &Regex,
+    input: &JsString,
+    global: bool,
+    sticky: bool,
+    full_unicode: bool,
+    start: usize,
+) -> Vec<regress::Match> {
+    with_input_units(input, full_unicode, |units, use_utf16| {
+        let mut out = Vec::new();
+        let mut pos = start;
+        while let Some(m) = find_next_match(matcher, units, use_utf16, pos, sticky) {
+            let empty = m.start() == m.end();
+            let end = m.end();
+            out.push(m);
+            if !global {
+                break;
+            }
+            pos = if empty {
+                advance_string_index(input, end as u64, full_unicode) as usize
+            } else {
+                end
+            };
+        }
+        out
+    })
+}
+
+fn fast_replace_literal(
+    matcher: &Regex,
+    input: &JsString,
+    replacement: &JsString,
+    global: bool,
+    sticky: bool,
+    full_unicode: bool,
+    start: usize,
+) -> (JsString, usize) {
+    with_input_units(input, full_unicode, |units, use_utf16| {
+        let Some(first) = find_next_match(matcher, units, use_utf16, start, sticky) else {
+            return (input.clone(), 0);
+        };
+        let s_str = input.as_str();
+        let repl_str = replacement.as_str();
+        let mut out = CommonJsStringBuilder::new();
+        out.push(s_str.get_expect(0..first.start()));
+        out.push(repl_str);
+        let mut next_source = first.end();
+        if !global {
+            if next_source < input.len() {
+                out.push(s_str.get_expect(next_source..));
+            }
+            return (out.build(), next_source);
+        }
+        let mut pos = if first.start() == first.end() {
+            advance_string_index(input, next_source as u64, full_unicode) as usize
+        } else {
+            next_source
+        };
+        while let Some(m) = find_next_match(matcher, units, use_utf16, pos, sticky) {
+            out.push(s_str.get_expect(next_source..m.start()));
+            out.push(repl_str);
+            next_source = m.end();
+            pos = if m.start() == m.end() {
+                advance_string_index(input, next_source as u64, full_unicode) as usize
+            } else {
+                next_source
+            };
+        }
+        if next_source < input.len() {
+            out.push(s_str.get_expect(next_source..));
+        }
+        (out.build(), 0)
+    })
 }
