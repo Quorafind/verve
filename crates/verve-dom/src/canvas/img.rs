@@ -286,11 +286,21 @@ fn rendered(context: &mut Context, node: NodeId, axis: Axis) -> u32 {
         return value.max(0.) as u32;
     }
     let natural = report(context, node).natural;
-    let painted = crate::layout_provider::fresh(context)
-        .borrow()
-        .rects
-        .get(&node)
-        .copied();
+    let state = crate::layout_provider::fresh(context);
+    let (cached, hook) = {
+        let state = state.borrow();
+        (
+            state.rects.get(&node).copied(),
+            state.box_query_hook.clone(),
+        )
+    };
+    let painted = cached.or_else(|| {
+        let hook = hook?;
+        let crate::BoxAnswer::Rect(rect) = hook(crate::BoxQuery::Rect(node)) else {
+            return None;
+        };
+        rect
+    });
     match (painted, axis) {
         (Some(rect), Axis::Width) => rect.width.round() as u32,
         (Some(rect), Axis::Height) => rect.height.round() as u32,

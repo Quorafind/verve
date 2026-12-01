@@ -51,11 +51,16 @@ impl LayoutEngine {
     fn geometry<T>(&self, ask: impl FnOnce(&Geometry) -> Option<T>) -> Option<T> {
         let state = self.state.as_ref()?;
         let fill = || layout_lines(&state.tree, &state.laid);
+        let sticky = if state.placed_fresh {
+            &state.painted.sticky
+        } else {
+            &state.located().placed.sticky
+        };
         ask(&Geometry {
             snapshot: &state.snapshot,
             tree: &state.tree,
             laid: &state.laid,
-            sticky: &state.located().placed.sticky,
+            sticky,
             lines: &state.lines,
             fill: &fill,
         })
@@ -63,7 +68,49 @@ impl LayoutEngine {
 
     /// One element's border box.
     pub fn rect(&self, node: NodeId) -> Option<Rect> {
-        self.state.as_ref()?.located().rects.get(&node).copied()
+        let state = self.state.as_ref()?;
+        if state.placed_fresh
+            && let Some(&index) = state.tree.by_node.get(&node)
+        {
+            return Some(state.painted.rect[index]);
+        }
+        state.located().rects.get(&node).copied()
+    }
+
+    /// Bounding viewport rect for `node`: its own box if it has one, otherwise the union of all
+    /// rendered descendants' rects (for `display: contents` or inline wrappers without their own
+    /// box).
+    pub fn bounding_rect(&self, node: NodeId) -> Option<Rect> {
+        if let Some(rect) = self.rect(node) {
+            return Some(rect);
+        }
+        let state = self.state.as_ref()?;
+        let rects = &state.located().rects;
+        if let Some(rect) = rects.get(&node).copied() {
+            return Some(rect);
+        }
+        let mut out: Option<Rect> = None;
+        let mut stack = vec![node];
+        while let Some(id) = stack.pop() {
+            if id != node
+                && let Some(rect) = rects.get(&id)
+            {
+                out = Some(match out {
+                    None => *rect,
+                    Some(prev) => prev.union(rect),
+                });
+            }
+            for &child in state.snapshot.dom.children(id) {
+                stack.push(child);
+            }
+        }
+        out
+    }
+
+    /// Line fragments for an inline element, or `None` when `node` is not an inline span with line
+    /// fragments.
+    pub fn inline_fragments(&self, node: NodeId) -> Option<Vec<Rect>> {
+        self.state.as_ref()?.located().spans.get(&node).cloned()
     }
 
     /// The boxes of an element that `getClientRects` lists: one for a block-level element, and
@@ -188,9 +235,12 @@ impl LayoutEngine {
     pub fn scroll_extent(&self, node: NodeId) -> Option<[f32; 2]> {
         let state = self.state.as_ref()?;
         let index = *state.tree.by_node.get(&node)?;
-        let located = state.located();
         Some(if place::scrolls(&state.tree, index) {
-            located.placed.content[index]
+            if state.placed_fresh {
+                state.painted.content[index]
+            } else {
+                state.located().placed.content[index]
+            }
         } else {
             state.laid.scroll_size(index)
         })

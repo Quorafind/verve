@@ -237,7 +237,7 @@ pub(crate) fn painted_size(context: &Context, id: NodeId) -> Rect {
 }
 
 fn painted_in(state: &crate::state::Shared, id: NodeId) -> Rect {
-    let svg_hook = {
+    let (box_hook, svg_hook) = {
         let state = state.borrow();
         if let Some(rect) = state.rects.get(&id) {
             return *rect;
@@ -245,30 +245,43 @@ fn painted_in(state: &crate::state::Shared, id: NodeId) -> Rect {
         if !state.dom.is_connected(id) {
             return Rect::default();
         }
-        state
+        let svg = state
             .dom
             .get(id)
             .is_some_and(|n| n.namespace == crate::dom::Namespace::Svg && n.tag() != Some("svg"))
             .then(|| state.svg_hook.clone())
-            .flatten()
+            .flatten();
+        (state.box_query_hook.clone(), svg)
     };
+    if let Some(hook) = &box_hook
+        && let crate::BoxAnswer::Rect(Some(rect)) = hook(crate::BoxQuery::Rect(id))
+    {
+        return rect;
+    }
     if let Some(hook) = svg_hook
         && let Some(rect) = hook(id).client
     {
         return rect;
     }
-    let state = state.borrow();
-    let mut out: Option<Rect> = None;
-    for (node, rect) in &state.rects {
-        if state.dom.contains(id, *node) {
-            out = Some(match out {
-                None => *rect,
-                Some(o) => o.union(rect),
-            });
-        }
+    if let Some(hook) = &box_hook
+        && let crate::BoxAnswer::Rect(Some(rect)) = hook(crate::BoxQuery::BoundingRect(id))
+    {
+        return rect;
     }
-    if let Some(out) = out {
-        return out;
+    let state = state.borrow();
+    if box_hook.is_none() {
+        let mut out: Option<Rect> = None;
+        for (node, rect) in &state.rects {
+            if state.dom.contains(id, *node) {
+                out = Some(match out {
+                    None => *rect,
+                    Some(o) => o.union(rect),
+                });
+            }
+        }
+        if let Some(out) = out {
+            return out;
+        }
     }
     if id == state.dom.body || id == state.dom.html {
         return Rect {

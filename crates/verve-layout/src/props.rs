@@ -402,6 +402,53 @@ impl BoxProps {
             && *intrinsic == other.intrinsic
             && *baseline == other.baseline
     }
+
+    /// Whether `other` keeps the same box-tree topology and layout-tree invariants as `self` so
+    /// the box can be restyled in place (`taffy.set_style`) without rebuilding `BoxTree`.
+    /// Every field is named so adding one without deciding is a compile error.
+    pub(crate) fn same_structure(&self, other: &BoxProps) -> bool {
+        let BoxProps {
+            display,
+            position,
+            float,
+            z_index: _,
+            order,
+            opacity: _,
+            overflow,
+            translation: _,
+            sticky,
+            style: _,
+            paint: _,
+            input: _,
+            isolated,
+            contains_fixed,
+            draws_itself,
+            padding_percent,
+            centre,
+            unsupported: _,
+            grid_areas,
+            picture,
+            follow,
+            intrinsic,
+            baseline,
+        } = self;
+        *display == other.display
+            && *position == other.position
+            && *float == other.float
+            && *order == other.order
+            && *overflow == other.overflow
+            && *sticky == other.sticky
+            && *isolated == other.isolated
+            && *contains_fixed == other.contains_fixed
+            && *draws_itself == other.draws_itself
+            && *padding_percent == other.padding_percent
+            && *centre == other.centre
+            && *grid_areas == other.grid_areas
+            && *picture == other.picture
+            && *follow == other.follow
+            && *intrinsic == other.intrinsic
+            && *baseline == other.baseline
+    }
 }
 
 /// What reading a node needs besides the node.

@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use verve::Runtime;
-use verve_dom::{Document, FontData, Geometry, Layout, ListRows, NodeId, Request, ScrollRequest};
+use verve_dom::{
+    BoxAnswer, BoxQuery, Document, FontData, Layout, ListRows, NodeId, Request, ScrollRequest,
+};
 use verve_layout::{DisplayList, Glides, LayoutEngine, TextMeasurer};
 
 /// What the document is told of the boxes after `update`.
@@ -21,36 +23,22 @@ fn lay_out(engine: &mut LayoutEngine, update: &verve_dom::Update) -> Layout {
     if verve::timing::enabled() {
         use verve::timing::{Counter, count};
         count(Counter::LayoutNodes, stats.relayout_nodes);
-        count(Counter::LayoutFull, usize::from(stats.relayout_nodes > 0));
+        count(Counter::LayoutFull, usize::from(stats.full));
         count(Counter::ShapedRuns, stats.shaped_runs);
     }
-    // An update that moved no box (a hover, a repaint) leaves the document's tables as
-    // they are, and a text edit that laid blocks out in place patches them. One with no
-    // changes is a read of rects a scroll made stale: those are read again.
+    // An update that moved no box (a hover, a repaint) leaves the document's state as is; box,
+    // fragment and scroll-extent queries read directly from the engine through `BoxQueryProvider`.
     if !stats.moved && !update.changes.is_empty() {
-        let edits = engine.take_edits();
+        let _ = engine.take_edits();
         return Layout {
             kept: true,
-            rects: edits.rects,
-            scroll_extents: edits.scroll_extents,
-            fragments: edits.fragments,
-            gone: edits.gone,
             ..Layout::default()
         };
     }
-    let rects: Vec<_> = engine.rects().collect();
-    let scroll_extents = rects
-        .iter()
-        .filter_map(|&(node, _)| Some((node, engine.scroll_extent(node)?)))
-        .collect();
     Layout {
-        rects,
         scroll_offsets: engine.scroll_offsets().into_iter().collect(),
-        scroll_extents,
-        fragments: engine.fragments().collect(),
-        svg_boxes: Vec::new(),
-        kept: false,
-        gone: Vec::new(),
+        deferred_tables: true,
+        ..Layout::default()
     }
 }
 
@@ -81,13 +69,18 @@ impl PageLayout {
         document.set_layout_provider(Some(Box::new(move |update| {
             lay_out(&mut provider.borrow_mut(), update)
         })));
-        // What `client*` and `offset*` read of an element is asked of the engine at the read.
-        let boxes = Rc::clone(&engine);
-        document.set_geometry_provider(Some(Box::new(move |node| {
-            let engine = boxes.borrow();
-            Geometry {
-                client: engine.client_box(node),
-                offset: engine.offset_box(node),
+        // Per-node geometry, rect, fragment and scroll-extent queries read directly from the
+        // engine on demand without copying whole-tree tables into `verve-dom`.
+        let queries = Rc::clone(&engine);
+        document.set_box_query_provider(Some(Box::new(move |query| {
+            let engine = queries.borrow();
+            match query {
+                BoxQuery::Client(node) => BoxAnswer::Rect(engine.client_box(node)),
+                BoxQuery::Offset(node) => BoxAnswer::Offset(engine.offset_box(node)),
+                BoxQuery::Rect(node) => BoxAnswer::Rect(engine.rect(node)),
+                BoxQuery::BoundingRect(node) => BoxAnswer::Rect(engine.bounding_rect(node)),
+                BoxQuery::Fragments(node) => BoxAnswer::Fragments(engine.inline_fragments(node)),
+                BoxQuery::ScrollExtent(node) => BoxAnswer::Extent(engine.scroll_extent(node)),
             }
         })));
         document.set_style_offset_parent(true);

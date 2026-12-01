@@ -218,27 +218,41 @@ const DOCUMENT_METHODS: &[Method] = &[
         let y = arg(args, 1).to_number(cx)? as f32;
         let doc = document_of(this, cx);
         let shared = crate::layout_provider::fresh(cx);
-        let state = shared.borrow();
-        let root = root_element(&state.dom, doc);
+        let (root, hit, hook) = {
+            let state = shared.borrow();
+            (
+                root_element(&state.dom, doc),
+                crate::hit_test(&state, x, y),
+                state.box_query_hook.clone(),
+            )
+        };
         // The element hit, then the elements around it whose box holds the point (an empty `body`
         // under absolute content does not), and the root element last, as Chromium lists them.
-        let mut found: Vec<NodeId> = crate::hit_test(&state, x, y)
+        let mut found: Vec<NodeId> = hit
             .into_iter()
             .enumerate()
             .filter(|(at, node)| {
-                *at == 0
-                    || (Some(*node) != root
-                        && state
-                            .rects
-                            .get(node)
-                            .is_some_and(|rect| rect.contains(x, y)))
+                if *at == 0 {
+                    return true;
+                }
+                if Some(*node) == root {
+                    return false;
+                }
+                let rect = if let Some(hook) = &hook {
+                    match hook(crate::BoxQuery::Rect(*node)) {
+                        crate::BoxAnswer::Rect(rect) => rect,
+                        _ => None,
+                    }
+                } else {
+                    shared.borrow().rects.get(node).copied()
+                };
+                rect.is_some_and(|rect| rect.contains(x, y))
             })
             .map(|(_, node)| node)
             .collect();
         if let Some(root) = root.filter(|root| !found.is_empty() && found.last() != Some(root)) {
             found.push(root);
         }
-        drop(state);
         Ok(super::node::node_list(found, cx))
     }),
     ("caretRangeFromPoint", 2, |_, args, cx| {
