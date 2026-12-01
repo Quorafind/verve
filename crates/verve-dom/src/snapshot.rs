@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::canvas;
-use crate::css::{Computed, PseudoBox, PseudoElement};
+use crate::css::{Computed, PseudoBox, PseudoElement, Style};
 use crate::dom::{Dom, NodeId};
 use crate::media::MediaState;
 
@@ -50,14 +50,25 @@ impl std::ops::Deref for Snapshot {
 impl Snapshot {
     /// A node's computed value of `property`.
     pub fn style(&self, node: NodeId, property: &str) -> Option<&str> {
+        self.node_style(node)
+            .and_then(|style| style.get(property))
+            .map(String::as_str)
+    }
+
+    /// The computed style map of `node` (regular or generated pseudo-element), looked up once.
+    pub fn node_style(&self, node: NodeId) -> Option<&Style> {
+        self.node_style_arc(node).map(|style| &**style)
+    }
+
+    /// The shared `Arc<Style>` of `node` (regular or generated pseudo-element).
+    pub fn node_style_arc(&self, node: NodeId) -> Option<&Arc<Style>> {
         if crate::dom::is_pseudo_node(node) {
             return self
                 .pseudo_source(node)
                 .and_then(|key| self.pseudo.get(&key))
-                .and_then(|made| made.style.get(property))
-                .map(String::as_str);
+                .map(|made| &made.style);
         }
-        self.styles.get(node, property)
+        self.styles.style_arc(node)
     }
 
     /// The parent of a node, and of a generated box (see [`crate::dom::pseudo_node`]) the element

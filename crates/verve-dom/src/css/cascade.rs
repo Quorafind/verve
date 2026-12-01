@@ -119,10 +119,12 @@ impl Computed {
     /// The node's style as it shows now, if it has been worked out: an animation's values over
     /// the cascade's.
     pub fn style(&self, node: NodeId) -> Option<&Style> {
-        self.overlay
-            .get(&node)
-            .or_else(|| self.styles.get(&node))
-            .map(|style| &**style)
+        self.style_arc(node).map(|style| &**style)
+    }
+
+    /// The shared `Arc<Style>` currently shown for `node`, animations included.
+    pub fn style_arc(&self, node: NodeId) -> Option<&Arc<Style>> {
+        self.overlay.get(&node).or_else(|| self.styles.get(&node))
     }
 
     /// The node's style as the cascade made it, animations aside, shared: what a restyle is
