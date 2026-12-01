@@ -208,7 +208,7 @@ impl Script {
         let source = self.get_source();
         Ok(crate::code_cache::write_script(
             &codeblock,
-            source.code_points().unwrap_or(&[]),
+            &source,
             &self.inner.realm,
             context.interner(),
             &self.inner.global_lexicals,
@@ -232,8 +232,7 @@ impl Script {
         context: &mut Context,
     ) -> JsResult<Self> {
         let realm = realm.unwrap_or_else(|| context.realm().clone());
-        let text = boa_ast::SourceText::from_code_units(source.encode_utf16().collect());
-        let source_text = SourceText::new(text);
+        let source_text = SourceText::from_utf8(source);
         let (codeblock, global_lexicals) =
             crate::code_cache::read_script(bytes, &source_text, path, &realm).map_err(
                 |reason| {
@@ -241,8 +240,57 @@ impl Script {
                         .with_message(format!("code cache refused: {reason}"))
                 },
             )?;
+        Ok(Self::from_cached_parts(
+            realm,
+            codeblock,
+            global_lexicals,
+            source_text,
+            path,
+        ))
+    }
+
+    /// Authenticated zero-copy variant of [`Script::from_code_cache`]: takes ownership of `bytes`
+    /// already authenticated by the embedder (for example via HMAC-SHA256). Checks the header,
+    /// global lexical declarations, section bounds, and top-level code block immediately, while
+    /// verifying and decoding nested functions on first call.
+    ///
+    /// # Errors
+    ///
+    /// If the header, global lexical declarations, section bounds, or top-level code block are
+    /// refused (see [`code_cache`](crate::code_cache)).
+    pub fn from_code_cache_authenticated(
+        bytes: Vec<u8>,
+        source: &str,
+        path: Option<&Path>,
+        realm: Option<Realm>,
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        let realm = realm.unwrap_or_else(|| context.realm().clone());
+        let source_text = SourceText::from_utf8(source);
+        let (codeblock, global_lexicals) =
+            crate::code_cache::read_script_authenticated(bytes, &source_text, path, &realm)
+                .map_err(|reason| {
+                    crate::JsNativeError::error()
+                        .with_message(format!("code cache refused: {reason}"))
+                })?;
+        Ok(Self::from_cached_parts(
+            realm,
+            codeblock,
+            global_lexicals,
+            source_text,
+            path,
+        ))
+    }
+
+    fn from_cached_parts(
+        realm: Realm,
+        codeblock: Gc<CodeBlock>,
+        global_lexicals: std::ops::Range<u32>,
+        source_text: SourceText,
+        path: Option<&Path>,
+    ) -> Self {
         let declared = global_lexicals.is_empty();
-        Ok(Self {
+        Self {
             inner: Gc::new(Inner {
                 global_scope: realm.scope().clone(),
                 realm,
@@ -255,7 +303,7 @@ impl Script {
                 host_defined: HostDefined::default(),
                 path: path.map(Path::to_path_buf),
             }),
-        })
+        }
     }
 
     /// Compiles the codeblock of this script.

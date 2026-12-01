@@ -222,6 +222,14 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.regalloc2]
 opt-level = 3
+# SHA-256 / HMAC-SHA256 are on the code-cache load hot path; compiling `sha2` at opt-level 3
+# lets LLVM inline its x86 SHA-NI schedule helper into `digest_blocks`.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
 
 # A shipped binary is one codegen unit with fat LTO: the linker drops everything no native table
 # reaches, which is most of a feature-gated API. `panic` stays `unwind` on purpose: an isolate
@@ -256,6 +264,12 @@ opt-level = 3
 [profile.release.package.cranelift-frontend]
 opt-level = 3
 [profile.release.package.regalloc2]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.hmac]
+opt-level = 3
+[profile.release.package.digest]
 opt-level = 3
 
 # What the npm platform package ships (P40): a release under a name of its own, so a size check
