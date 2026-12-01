@@ -14,7 +14,10 @@ use crate::engine_helpers::{
     calm, list_changed, list_for, placements, rects_of, reread_markers, scroll_table,
 };
 use crate::fonts::FontRegistry;
-use crate::incremental::{Reread, Step, UpdateStats, classify, install, reread};
+use crate::incremental::{
+    PreparedPatch, Reread, Step, UpdateStats, classify, install, install_patch, prepare_patch,
+    reread,
+};
 use crate::inline::InlineLayout;
 use crate::inline::query::{self, Placement, View};
 use crate::layout::{Laid, settle};
@@ -86,10 +89,14 @@ pub(crate) struct State {
     /// that moves frames only changes none of them, so it is kept when `located` is dropped and a
     /// chunk repaint after a scroll places nothing. Its `rect` and `offset` may be stale: only the
     /// painter reads it.
-    painted: Arc<Placed>,
+    pub(crate) painted: Arc<Placed>,
     /// Whether `painted` lags behind `scroll` because a frame-only scroll ran while `list` was
     /// deferred (`None`).
     painted_stale: bool,
+    /// Whether `painted` was computed from the current `scroll` offsets (false after any
+    /// frame-only scroll until re-placed), allowing `located()` and geometry/scroll queries to
+    /// reuse `painted` directly without re-running `place()`.
+    pub(crate) placed_fresh: bool,
     /// How far each box was scrolled (clamped) when the list was made, by box; and which boxes
     /// are frames. A scroll that moves frames only is a new table of offsets over the same items.
     pub(crate) offsets: Vec<[f32; 2]>,
@@ -162,7 +169,11 @@ pub(crate) struct Located {
 impl State {
     pub(crate) fn located(&self) -> &Located {
         self.located.get_or_init(|| {
-            let placed = Arc::new(place(&self.tree, &self.laid, &self.scrollers, &self.scroll));
+            let placed = if self.placed_fresh {
+                Arc::clone(&self.painted)
+            } else {
+                Arc::new(place(&self.tree, &self.laid, &self.scrollers, &self.scroll))
+            };
             let blocks = placements(&self.tree, &self.laid, |index| placed.rect[index]);
             let spans = query::span_rects(&blocks);
             let rects = rects_of(
@@ -309,6 +320,7 @@ impl LayoutEngine {
             build(snapshot, &self.measurer, &self.fonts, &mut self.cache)
         };
         self.stats.relayout_nodes = tree.boxes.len();
+        self.stats.full = true;
         let laid = settled(&mut tree);
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::PLACE_LIST);
         self.lay_out(snapshot, key, (tree, laid), before, None, defer_paint)
@@ -397,6 +409,23 @@ impl LayoutEngine {
                 let state = self.state.take().expect("the state was just read");
                 Some(self.reread_blocks(snapshot, key, state, rereads, defer_paint))
             }
+            Step::Patch {
+                looks,
+                holders,
+                restyles,
+            } => {
+                let patch = prepare_patch(
+                    snapshot,
+                    &state.tree,
+                    &self.measurer,
+                    &self.fonts,
+                    &mut self.cache,
+                    (&looks, &holders, &restyles),
+                )?;
+                let _layout = trace::span("layout", "layout");
+                let state = self.state.take().expect("the state was just read");
+                Some(self.apply_patch_step(snapshot, key, state, patch, defer_paint))
+            }
             Step::Full => None,
         }
     }
@@ -483,22 +512,7 @@ impl LayoutEngine {
                 .all(|read| calm(&state.tree.boxes[read.index].props, &read.props));
         self.stats.relayout_nodes = install(&mut state.tree, &self.measurer, rereads);
         let laid = settled(&mut state.tree);
-        // The document's offsets are the ones the boxes were placed with, once clamped: a wheel
-        // moves the map but not the boxes of a block that cannot scroll further.
-        let steady = quiet
-            && !state.painted_stale
-            && state.pending_paint.is_none()
-            && (snapshot.scroll_offsets == state.snapshot_offsets
-                || place::scrolling(
-                    &state.tree,
-                    &laid,
-                    &state.scrollers,
-                    &snapshot.scroll_offsets,
-                )
-                .iter()
-                .all(|at| {
-                    at.offset == state.offsets[at.index] && at.frame == state.frames[at.index]
-                }));
+        let steady = quiet && scroll_steady(&state, &laid, snapshot);
         if steady {
             state.snapshot_offsets.clone_from(&snapshot.scroll_offsets);
             state.scroll.clone_from(&snapshot.scroll_offsets);
@@ -542,12 +556,14 @@ impl LayoutEngine {
         };
         self.edits = edits;
         self.stats.edited = true;
+        let placed_fresh = state.placed_fresh || !Arc::ptr_eq(&painted, &state.painted);
         self.state = Some(State {
             key,
             snapshot: snapshot.clone(),
             located: OnceLock::new(),
             painted,
             painted_stale: false,
+            placed_fresh,
             lines: OnceLock::new(),
             ranks: OnceLock::new(),
             laid,
@@ -557,6 +573,40 @@ impl LayoutEngine {
         });
         self.measurer.finish_layout();
         changed
+    }
+
+    /// Applies an in-place [`PreparedPatch`] (combining paint-only props, inline rereads, and
+    /// topology-preserving container Taffy style updates) without rebuilding `BoxTree`.
+    fn apply_patch_step(
+        &mut self,
+        snapshot: &Snapshot,
+        key: (u64, [u32; 2], u64),
+        mut state: State,
+        patch: PreparedPatch,
+        defer_paint: bool,
+    ) -> bool {
+        let (look_indices, dirty) = install_patch(&mut state.tree, &self.measurer, patch);
+        if !look_indices.is_empty() {
+            reread_markers(
+                &mut state.tree,
+                snapshot,
+                &self.measurer,
+                &self.fonts,
+                &look_indices,
+            );
+        }
+        self.stats.relayout_nodes = dirty;
+        let laid = settled(&mut state.tree);
+        let same_styles = Some((state.sticky, state.scrollers));
+        let before = state.list.or_else(|| self.prior_list.take());
+        self.lay_out(
+            snapshot,
+            key,
+            (state.tree, laid),
+            before,
+            same_styles,
+            defer_paint,
+        )
     }
 
     /// The list and places after an edit in place, or `None` when the whole layout is due: too
@@ -673,7 +723,9 @@ impl LayoutEngine {
         let scroll = snapshot.scroll_offsets.clone();
         let placing = trace::span("layout", "place");
         let placed = Arc::new(place(&tree, &laid, &scrollers, &scroll));
-        let blocks = placements(&tree, &laid, |index| placed.rect[index]);
+        let has_selection = self.selection.is_some();
+        let blocks = (!defer_paint && has_selection)
+            .then(|| placements(&tree, &laid, |index| placed.rect[index]));
         drop(placing);
         let ranks = OnceLock::new();
         let (drawings, list) = if defer_paint {
@@ -682,7 +734,10 @@ impl LayoutEngine {
             }
             (None, None)
         } else {
-            let selection = self.selection_boxes(snapshot, &blocks, &ranks);
+            let selection = match blocks.as_deref() {
+                Some(blocks) => self.selection_boxes(snapshot, blocks, &ranks),
+                None => HashMap::new(),
+            };
             let text = Text {
                 measurer: &*self.measurer,
                 snapshot,
@@ -703,22 +758,15 @@ impl LayoutEngine {
             let list = self.adopt(built);
             (Some(drawings), Some(list))
         };
-        let locating = trace::span("layout", "locate");
-        let spans = query::span_rects(&blocks);
         let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
-        let located = OnceLock::from(Located {
-            rects: rects_of(&tree, &laid, &placed, &spans, drawings.as_ref()),
-            placed: placed.clone(),
-            blocks,
-            spans,
-        });
-        drop(locating);
+        let located = build_located(&tree, &laid, &placed, blocks, drawings.as_ref());
         self.state = Some(State {
             key,
             snapshot: snapshot.clone(),
             located,
             painted: placed,
             painted_stale: false,
+            placed_fresh: true,
             offsets,
             frames,
             sticky,
@@ -815,23 +863,11 @@ impl LayoutEngine {
             &state.scrollers,
             &state.scroll,
         ));
-        let blocks = placements(&state.tree, &state.laid, |index| placed.rect[index]);
-        let spans = query::span_rects(&blocks);
         let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
-        state.located = OnceLock::from(Located {
-            rects: rects_of(
-                &state.tree,
-                &state.laid,
-                &placed,
-                &spans,
-                state.drawings.as_ref(),
-            ),
-            placed: placed.clone(),
-            blocks,
-            spans,
-        });
+        state.located = OnceLock::new();
         state.painted = placed;
         state.painted_stale = false;
+        state.placed_fresh = true;
         state.offsets = offsets;
         state.frames = frames;
         true
@@ -899,6 +935,7 @@ impl LayoutEngine {
             }),
             painted: placed,
             painted_stale: false,
+            placed_fresh: true,
             offsets,
             frames,
             list: Some(list),
@@ -962,6 +999,7 @@ impl LayoutEngine {
                 }
                 state.located = OnceLock::new();
                 state.painted_stale = true;
+                state.placed_fresh = false;
             }
             return true;
         }
@@ -981,6 +1019,7 @@ impl LayoutEngine {
                 state.offsets[at.index] = at.offset;
             }
             state.located = OnceLock::new();
+            state.placed_fresh = false;
         }
         true
     }
@@ -1089,7 +1128,12 @@ impl LayoutEngine {
             return SvgBox::default();
         };
         let bbox = svg::bbox(drawings, node);
-        let client = svg::client_rect(&state.laid, &state.located().placed, drawings, node);
+        let placed = if state.placed_fresh {
+            &state.painted
+        } else {
+            &state.located().placed
+        };
+        let client = svg::client_rect(&state.laid, placed, drawings, node);
         SvgBox { client, bbox }
     }
 
@@ -1145,7 +1189,10 @@ impl LayoutEngine {
         let before = self.prior_list.take();
         let (placed, offsets, frames, blocks, located) =
             self.resolved_placement(state.painted_stale, &state);
-        let selection = self.selection_boxes(&state.snapshot, &blocks, &state.ranks);
+        let selection = match blocks.as_deref() {
+            Some(blocks) => self.selection_boxes(&state.snapshot, blocks, &state.ranks),
+            None => HashMap::new(),
+        };
         let text = Text {
             measurer: &*self.measurer,
             snapshot: &state.snapshot,
@@ -1171,10 +1218,12 @@ impl LayoutEngine {
         } else {
             before.expect("unchanged list came from before")
         };
+        let placed_fresh = state.painted_stale || state.placed_fresh;
         self.state = Some(State {
             located: located.unwrap_or(state.located),
             painted: placed,
             painted_stale: false,
+            placed_fresh,
             offsets,
             frames,
             list: Some(list.clone()),
@@ -1194,9 +1243,10 @@ impl LayoutEngine {
         Arc<Placed>,
         Vec<[f32; 2]>,
         Vec<bool>,
-        Vec<Placement>,
+        Option<Vec<Placement>>,
         Option<OnceLock<Located>>,
     ) {
+        let need_blocks = self.selection.is_some();
         if stale {
             let placed = Arc::new(place(
                 &state.tree,
@@ -1204,31 +1254,38 @@ impl LayoutEngine {
                 &state.scrollers,
                 &state.scroll,
             ));
-            let blocks = placements(&state.tree, &state.laid, |index| placed.rect[index]);
-            let spans = query::span_rects(&blocks);
             let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
-            let located = OnceLock::from(Located {
-                rects: rects_of(
-                    &state.tree,
-                    &state.laid,
-                    &placed,
-                    &spans,
-                    state.drawings.as_ref(),
-                ),
-                placed: placed.clone(),
-                blocks: blocks.clone(),
-                spans,
-            });
-            (placed, offsets, frames, blocks, Some(located))
+            let (blocks, located) = if need_blocks {
+                let blocks = placements(&state.tree, &state.laid, |index| placed.rect[index]);
+                let spans = query::span_rects(&blocks);
+                let located = OnceLock::from(Located {
+                    rects: rects_of(
+                        &state.tree,
+                        &state.laid,
+                        &placed,
+                        &spans,
+                        state.drawings.as_ref(),
+                    ),
+                    placed: placed.clone(),
+                    blocks: blocks.clone(),
+                    spans,
+                });
+                (Some(blocks), Some(located))
+            } else {
+                (None, Some(OnceLock::new()))
+            };
+            (placed, offsets, frames, blocks, located)
         } else {
             let placed = state.painted.clone();
-            let blocks = state
-                .located
-                .get()
-                .map(|loc| loc.blocks.clone())
-                .unwrap_or_else(|| {
-                    placements(&state.tree, &state.laid, |index| placed.rect[index])
-                });
+            let blocks = need_blocks.then(|| {
+                state
+                    .located
+                    .get()
+                    .map(|loc| loc.blocks.clone())
+                    .unwrap_or_else(|| {
+                        placements(&state.tree, &state.laid, |index| placed.rect[index])
+                    })
+            });
             (
                 placed,
                 state.offsets.clone(),
@@ -1312,4 +1369,41 @@ impl LayoutEngine {
             .as_ref()
             .map_or(0, |state| state.tree.unsupported)
     }
+}
+
+/// Whether a block edit keeps the scroll positions and frames that `state` was placed with.
+fn scroll_steady(state: &State, laid: &Laid, snapshot: &Snapshot) -> bool {
+    !state.painted_stale
+        && state.pending_paint.is_none()
+        && (snapshot.scroll_offsets == state.snapshot_offsets
+            || place::scrolling(
+                &state.tree,
+                laid,
+                &state.scrollers,
+                &snapshot.scroll_offsets,
+            )
+            .iter()
+            .all(|at| at.offset == state.offsets[at.index] && at.frame == state.frames[at.index]))
+}
+
+/// Builds a pre-populated [`Located`] cell when `blocks` were already placed for a selection, or
+/// leaves the cell empty so full-tree rect/span tables are built lazily on demand.
+fn build_located(
+    tree: &BoxTree,
+    laid: &Laid,
+    placed: &Arc<Placed>,
+    blocks: Option<Vec<Placement>>,
+    drawings: Option<&HashMap<usize, Drawing>>,
+) -> OnceLock<Located> {
+    let Some(blocks) = blocks else {
+        return OnceLock::new();
+    };
+    let _locating = trace::span("layout", "locate");
+    let spans = query::span_rects(&blocks);
+    OnceLock::from(Located {
+        rects: rects_of(tree, laid, placed, &spans, drawings),
+        placed: Arc::clone(placed),
+        blocks,
+        spans,
+    })
 }

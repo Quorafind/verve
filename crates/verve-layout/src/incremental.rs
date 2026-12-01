@@ -27,9 +27,11 @@ use crate::tree::{BoxTree, Builder, read_props, root_font_size};
 pub struct UpdateStats {
     /// Whether the list the engine hands out is not the one it had.
     pub changed: bool,
-    /// How many boxes were laid out: all of them for a full layout, none for a repaint or a
-    /// scroll.
+    /// How many boxes were laid out: all of them for a full layout, only the dirtied boxes for an
+    /// incremental reread/patch, and none for a repaint or a scroll.
     pub relayout_nodes: usize,
+    /// Whether this update rebuilt `BoxTree` from scratch (`Step::Full`).
+    pub full: bool,
     /// How many chunks of the display list got a new revision.
     pub rebuilt_chunks: usize,
     /// How many chunks kept the revision they had.
@@ -56,6 +58,14 @@ pub(crate) enum Step {
     /// These blocks (by box index) hold inline content that changed, and nothing else did: they
     /// read it again and the tree around them is the one it was.
     Holders(Vec<usize>),
+    /// Box-tree topology is unchanged: paint-only updates (`looks`), inline rereads (`holders`),
+    /// and/or in-place Taffy style updates (`restyles`) can be applied without rebuilding
+    /// `BoxTree`.
+    Patch {
+        looks: Vec<usize>,
+        holders: Vec<usize>,
+        restyles: Vec<usize>,
+    },
     /// Everything is made again.
     Full,
 }
@@ -128,6 +138,11 @@ pub(crate) fn classify(
         return Step::Full;
     };
     let mut shown = Shown::new(old, new);
+    for &node in &changes.removed {
+        if shown.is_shown(node) || reaches_a_drawing(old, new, node) {
+            return Step::Full;
+        }
+    }
     // The blocks that hold inline content that changed: text that came, went or was written
     // again, an inline element whose children or look changed.
     let mut holders: BTreeSet<usize> = BTreeSet::new();
@@ -164,8 +179,56 @@ pub(crate) fn classify(
             None => return Step::Full,
         };
     }
+    let same_root_font = root_font_size(old).to_bits() == root_font_size(new).to_bits();
+    let Some((mut looks, restyles)) = classify_restyled(
+        (old, new),
+        tree,
+        &changes.restyled,
+        &mut shown,
+        same_root_font,
+        &mut holders,
+    ) else {
+        return Step::Full;
+    };
+    looks.extend(generated.looks);
+    looks.sort_unstable();
+    looks.dedup();
+    if !holders.is_empty() || !restyles.is_empty() {
+        // Taffy's cache does not know the float context a node is laid out in, so a node that
+        // is not dirty keeps the floats it had (or has none): with a float anywhere, a reread
+        // or in-place restyle cannot give what a layout from scratch does.
+        if tree.floats {
+            return Step::Full;
+        }
+        if restyles.is_empty() && looks.is_empty() {
+            return Step::Holders(holders.into_iter().collect());
+        }
+        looks.retain(|idx| !holders.contains(idx) && !restyles.contains(idx));
+        return Step::Patch {
+            looks,
+            holders: holders.into_iter().collect(),
+            restyles: restyles.into_iter().collect(),
+        };
+    }
+    if looks.is_empty() {
+        return Step::Skip;
+    }
+    patches(new, tree, &looks, measurer).map_or(Step::Full, Step::Paint)
+}
+
+/// Classifies `restyled` nodes into paint-only `looks`, inline `holders`, and topology-preserving
+/// container `restyles`; returns `None` when a full layout is required.
+fn classify_restyled(
+    (old, new): (&Snapshot, &Snapshot),
+    tree: &BoxTree,
+    restyled: &[NodeId],
+    shown: &mut Shown<'_>,
+    same_root_font: bool,
+    holders: &mut BTreeSet<usize>,
+) -> Option<(Vec<usize>, BTreeSet<usize>)> {
     let mut looks = Vec::new();
-    for &node in &changes.restyled {
+    let mut restyles: BTreeSet<usize> = BTreeSet::new();
+    for &node in restyled {
         let visible = shown.is_shown(node);
         if !visible && !in_a_drawing(old, new, node) {
             continue;
@@ -175,7 +238,7 @@ pub(crate) fn classify(
             continue;
         }
         if !visible {
-            return Step::Full;
+            return None;
         }
         // A text node has no look of its own: the element it is in has it, and that is changed
         // too if it is.
@@ -183,38 +246,25 @@ pub(crate) fn classify(
             continue;
         }
         match (impact, tree.by_node.get(&node)) {
+            (Impact::None, _) => {}
             (Impact::Composite | Impact::Paint, Some(&index)) => looks.push(index),
-            // Layout, or a node with no box of its own (an inline element), whose looks live in
-            // the lines of the block that holds it: that block reads its content again.
-            _ => match holder_of((old, new), tree, node) {
-                Some(holder) => {
+            (Impact::Layout, Some(&index)) => {
+                if let Some(holder) = holder_of((old, new), tree, node) {
                     holders.insert(holder);
+                } else if same_root_font && restyle_candidate(tree, index) {
+                    restyles.insert(index);
+                } else {
+                    return None;
                 }
-                None => return Step::Full,
-            },
+            }
+            // A node with no box of its own (an inline element), whose looks live in
+            // the lines of the block that holds it: that block reads its content again.
+            (_, None) => {
+                holders.insert(holder_of((old, new), tree, node)?);
+            }
         }
     }
-    looks.extend(generated.looks);
-    if !holders.is_empty() {
-        // Taffy's cache does not know the float context a node is laid out in, so a node that
-        // is not dirty keeps the floats it had (or has none): with a float anywhere, a reread
-        // cannot give what a layout from scratch does.
-        if tree.floats {
-            return Step::Full;
-        }
-        // A repaint and a reread in one update is two different things to get right at once.
-        return if looks.is_empty() {
-            Step::Holders(holders.into_iter().collect())
-        } else {
-            Step::Full
-        };
-    }
-    if looks.is_empty() {
-        return Step::Skip;
-    }
-    looks.sort_unstable();
-    looks.dedup();
-    patches(new, tree, &looks, measurer).map_or(Step::Full, Step::Paint)
+    Some((looks, restyles))
 }
 
 /// A comment is in the tree and never drawn: a change to one, or to where it is, changes the
@@ -359,6 +409,235 @@ pub(crate) struct Reread {
     pub props: BoxProps,
 }
 
+/// Whether `index` is a non-table, non-root, non-atomic container box whose Taffy style can be
+/// updated in place without rebuilding `BoxTree`.
+fn restyle_candidate(tree: &BoxTree, index: usize) -> bool {
+    let node = &tree.boxes[index];
+    if node.anonymous
+        || node.atomic
+        || node.pseudo_of.is_some()
+        || node.ghost.is_some()
+        || node.follows_ghost != [false; 2]
+        || Some(index) == tree.html
+        || Some(index) == tree.body
+        || node.props.draws_itself
+        || node.props.display == Display::ListItem
+        || tree.taffy.get_node_context(node.taffy).is_some()
+        || tree.markers.contains_key(&index)
+        || node
+            .children
+            .iter()
+            .any(|&child| tree.boxes[child].anonymous)
+        || inside_an_atom(tree, index)
+    {
+        return false;
+    }
+    let is_table = |d: Display| {
+        matches!(
+            d,
+            Display::Table
+                | Display::TableRowGroup
+                | Display::TableRow
+                | Display::TableCell
+                | Display::TableCaption
+                | Display::TableColumn
+        )
+    };
+    if is_table(node.props.display) {
+        return false;
+    }
+    if node
+        .flat_parent
+        .is_some_and(|p| is_table(tree.boxes[p].props.display))
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether `old` and `new` keep the same auto-inset axes (which controls ghost placement for
+/// `position: absolute` / `fixed` boxes).
+fn same_auto_inset_axes(old: &taffy::Style, new: &taffy::Style) -> bool {
+    let axes = |s: &taffy::Style| {
+        [
+            s.inset.left.is_auto() && s.inset.right.is_auto(),
+            s.inset.top.is_auto() && s.inset.bottom.is_auto(),
+        ]
+    };
+    axes(old) == axes(new)
+}
+
+/// Reads updated [`BoxProps`] for each box in `restyles`, verifying topology and inset invariants.
+pub(crate) fn prepare_restyles(
+    snapshot: &Snapshot,
+    tree: &BoxTree,
+    measurer: &dyn TextMeasurer,
+    restyles: &[usize],
+) -> Option<Vec<(usize, BoxProps)>> {
+    let root = root_font_size(snapshot);
+    let mut out = Vec::with_capacity(restyles.len());
+    for &index in restyles {
+        let node = &tree.boxes[index];
+        let container = node.flat_parent.map(|parent| &tree.boxes[parent].props);
+        let areas = container
+            .map(|props| &props.grid_areas)
+            .filter(|areas| !areas.is_empty());
+        let flex = container.is_some_and(|props| props.display.is_flex_or_grid());
+        let in_grid = container
+            .is_some_and(|props| matches!(props.display, Display::Grid | Display::InlineGrid));
+        let props = read_props(snapshot, measurer, root, node.node, (areas, flex, in_grid));
+        if !node.props.same_structure(&props) {
+            return None;
+        }
+        if matches!(node.props.position, Position::Absolute | Position::Fixed) {
+            let old_style = tree.style_of(index)?;
+            let new_style = props.style.as_deref()?;
+            if !same_auto_inset_axes(old_style, new_style) {
+                return None;
+            }
+        }
+        out.push((index, props));
+    }
+    Some(out)
+}
+
+/// Prepared in-place patch batch for [`Step::Patch`].
+pub(crate) struct PreparedPatch {
+    pub looks: Vec<(usize, BoxProps)>,
+    pub restyles: Vec<(usize, BoxProps)>,
+    pub rereads: Vec<Reread>,
+}
+
+/// Validates and reads all box/inline updates for a [`Step::Patch`]; returns `None` to fall back
+/// to a full layout when any structural invariant does not hold.
+pub(crate) fn prepare_patch(
+    snapshot: &Snapshot,
+    tree: &BoxTree,
+    measurer: &Arc<dyn TextMeasurer>,
+    fonts: &FontRegistry,
+    cache: &mut LayoutCache,
+    (looks, holders, restyles): (&[usize], &[usize], &[usize]),
+) -> Option<PreparedPatch> {
+    let looks = if looks.is_empty() {
+        Vec::new()
+    } else {
+        patches(snapshot, tree, looks, &**measurer)?
+    };
+    let restyles = if restyles.is_empty() {
+        Vec::new()
+    } else {
+        prepare_restyles(snapshot, tree, &**measurer, restyles)?
+    };
+    let rereads = if holders.is_empty() {
+        Vec::new()
+    } else {
+        reread_inner(snapshot, tree, measurer, fonts, cache, holders, true)?
+    };
+    Some(PreparedPatch {
+        looks,
+        restyles,
+        rereads,
+    })
+}
+
+/// Applies a validated [`PreparedPatch`] in place on `tree`, returning the count of boxes dirtied
+/// in Taffy.
+pub(crate) fn install_patch(
+    tree: &mut BoxTree,
+    measurer: &Arc<dyn TextMeasurer>,
+    patch: PreparedPatch,
+) -> (Vec<usize>, usize) {
+    let look_indices: Vec<usize> = patch.looks.iter().map(|(index, _)| *index).collect();
+    for (index, props) in patch.looks {
+        tree.boxes[index].props = props;
+        tree.boxes[index].shed_style();
+    }
+    restore_settled_styles(tree);
+    let mut dirty: HashSet<usize> = HashSet::new();
+    for (index, props) in patch.restyles {
+        let taffy = tree.boxes[index].taffy;
+        if let Some(new_style) = props.style.as_deref()
+            && tree
+                .taffy
+                .style(taffy)
+                .is_ok_and(|current| current != new_style)
+        {
+            let _ = tree.taffy.set_style(taffy, new_style.clone());
+        }
+        tree.boxes[index].props = props;
+        tree.boxes[index].shed_style();
+        mark_dirty_ancestors(tree, index, &mut dirty);
+    }
+    for Reread {
+        index,
+        parts,
+        props,
+    } in patch.rereads
+    {
+        let taffy = tree.boxes[index].taffy;
+        if let Some(new_style) = props.style.as_deref()
+            && tree
+                .taffy
+                .style(taffy)
+                .is_ok_and(|current| current != new_style)
+        {
+            let _ = tree.taffy.set_style(taffy, new_style.clone());
+        }
+        install_one_reread(tree, measurer, index, parts, props, &mut dirty);
+    }
+    (look_indices, dirty.len())
+}
+
+fn restore_settled_styles(tree: &mut BoxTree) {
+    for node in &tree.boxes {
+        let Some(original) = node.props.style.as_deref().filter(|_| node.settled()) else {
+            continue;
+        };
+        if tree
+            .taffy
+            .style(node.taffy)
+            .is_ok_and(|style| style != original)
+        {
+            let _ = tree.taffy.set_style(node.taffy, original.clone());
+        }
+    }
+}
+
+fn mark_dirty_ancestors(tree: &BoxTree, index: usize, dirty: &mut HashSet<usize>) {
+    let mut at = Some(index);
+    while let Some(up) = at {
+        if !dirty.insert(up) {
+            break;
+        }
+        at = tree.boxes[up].parent;
+    }
+}
+
+fn install_one_reread(
+    tree: &mut BoxTree,
+    measurer: &Arc<dyn TextMeasurer>,
+    index: usize,
+    parts: Parts,
+    props: BoxProps,
+    dirty: &mut HashSet<usize>,
+) {
+    let mut ifc = Ifc::new(measurer.clone(), parts);
+    ifc.intrinsic = props.intrinsic;
+    let taffy = tree.boxes[index].taffy;
+    if let Some(old) = tree.taffy.get_node_context(taffy)
+        && old.atoms.len() == ifc.atoms.len()
+    {
+        for (atom, was) in ifc.atoms.iter_mut().zip(&old.atoms) {
+            (atom.size, atom.baseline, atom.avail) = (was.size, was.baseline, was.avail);
+            (atom.max_width, atom.min_width) = (was.max_width, was.min_width);
+        }
+    }
+    tree.boxes[index].props = props;
+    tree.boxes[index].shed_style();
+    let _ = tree.taffy.set_node_context(taffy, Some(ifc));
+    mark_dirty_ancestors(tree, index, dirty);
+}
+
 /// Reads the inline content of each block of `holders` again from `snapshot`. `None` when any of
 /// them is not what a reread can stand for: its box changed in more than its looks, or it no
 /// longer holds only inline content.
@@ -369,6 +648,18 @@ pub(crate) fn reread(
     fonts: &FontRegistry,
     cache: &mut LayoutCache,
     holders: &[usize],
+) -> Option<Vec<Reread>> {
+    reread_inner(snapshot, tree, measurer, fonts, cache, holders, false)
+}
+
+fn reread_inner(
+    snapshot: &Snapshot,
+    tree: &BoxTree,
+    measurer: &Arc<dyn TextMeasurer>,
+    fonts: &FontRegistry,
+    cache: &mut LayoutCache,
+    holders: &[usize],
+    allow_restyle: bool,
 ) -> Option<Vec<Reread>> {
     let root = root_font_size(snapshot);
     let mut builder = Builder::scratch(snapshot, measurer, fonts, cache);
@@ -389,7 +680,32 @@ pub(crate) fn reread(
             node.node,
             (areas, flex, in_grid),
         );
-        if !node.props.same_but_looks(&props, tree.style_of(index)) {
+        if allow_restyle {
+            if !node.props.same_structure(&props)
+                || node.ghost.is_some()
+                || node.follows_ghost != [false; 2]
+                || Some(index) == tree.html
+                || Some(index) == tree.body
+                || matches!(
+                    node.props.display,
+                    Display::Table
+                        | Display::TableRowGroup
+                        | Display::TableRow
+                        | Display::TableCell
+                        | Display::TableCaption
+                        | Display::TableColumn
+                )
+            {
+                return None;
+            }
+            if matches!(node.props.position, Position::Absolute | Position::Fixed) {
+                let old_style = tree.style_of(index)?;
+                let new_style = props.style.as_deref()?;
+                if !same_auto_inset_axes(old_style, new_style) {
+                    return None;
+                }
+            }
+        } else if !node.props.same_but_looks(&props, tree.style_of(index)) {
             return None;
         }
         // An atom with a percentage width, in a block that is only as wide as its content, settles
@@ -455,18 +771,7 @@ pub(crate) fn install(
     measurer: &Arc<dyn TextMeasurer>,
     rereads: Vec<Reread>,
 ) -> usize {
-    for node in &tree.boxes {
-        let Some(original) = node.props.style.as_deref().filter(|_| node.settled()) else {
-            continue;
-        };
-        if tree
-            .taffy
-            .style(node.taffy)
-            .is_ok_and(|style| style != original)
-        {
-            let _ = tree.taffy.set_style(node.taffy, original.clone());
-        }
-    }
+    restore_settled_styles(tree);
     let mut dirty: HashSet<usize> = HashSet::new();
     for Reread {
         index,
@@ -474,29 +779,7 @@ pub(crate) fn install(
         props,
     } in rereads
     {
-        let mut ifc = Ifc::new(measurer.clone(), parts);
-        ifc.intrinsic = props.intrinsic;
-        let taffy = tree.boxes[index].taffy;
-        // The atoms are the ones the block had, and no edit of its content touched them: they
-        // keep the sizes they were given, so none is laid out again for the room it is in.
-        if let Some(old) = tree.taffy.get_node_context(taffy)
-            && old.atoms.len() == ifc.atoms.len()
-        {
-            for (atom, was) in ifc.atoms.iter_mut().zip(&old.atoms) {
-                (atom.size, atom.baseline, atom.avail) = (was.size, was.baseline, was.avail);
-                (atom.max_width, atom.min_width) = (was.max_width, was.min_width);
-            }
-        }
-        tree.boxes[index].props = props;
-        tree.boxes[index].shed_style();
-        let _ = tree.taffy.set_node_context(taffy, Some(ifc));
-        let mut at = Some(index);
-        while let Some(up) = at {
-            if !dirty.insert(up) {
-                break;
-            }
-            at = tree.boxes[up].parent;
-        }
+        install_one_reread(tree, measurer, index, parts, props, &mut dirty);
     }
     dirty.len()
 }
@@ -604,7 +887,6 @@ fn same_focus(old: &Snapshot, new: &Snapshot, tree: &BoxTree) -> bool {
 /// maps are small and hold `Arc`s, so they are compared by what they hold, not by how many.
 fn same_inputs(old: &Snapshot, new: &Snapshot, changes: &Changes, tree: &BoxTree) -> bool {
     !changes.restyled_all
-        && changes.removed.is_empty()
         && same_focus(old, new, tree)
         && old.base_url == new.base_url
         && old.images.len() == new.images.len()
