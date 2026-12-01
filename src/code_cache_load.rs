@@ -67,7 +67,9 @@ fn module_cached(source: &str, path: &Path, context: &mut Context) -> JsResult<M
     let global = boa_engine::code_cache::global_scope_fingerprint(context);
     match cache.load(Kind::Module, "", source, global) {
         Ok(Some(bytes)) => {
-            if let Ok(module) = Module::from_code_cache(&bytes, source, Some(path), None, context) {
+            if let Ok(module) =
+                Module::from_code_cache_authenticated(bytes, source, Some(path), None, context)
+            {
                 cache.count(|stats| stats.hits += 1);
                 timing::note_cache("hit");
                 return Ok(module);
@@ -156,7 +158,7 @@ fn read_script(
         Ok(None) => return Ok(None),
         Err(()) => return Err(()),
     };
-    Script::from_code_cache(&bytes, source, Some(path), None, context)
+    Script::from_code_cache_authenticated(bytes, source, Some(path), None, context)
         .map(Some)
         .map_err(|_| ())
 }
@@ -196,15 +198,16 @@ fn classic_cached(source: &str, name: &str, keep: bool, context: &mut Context) -
     };
     let global = boa_engine::code_cache::global_scope_fingerprint(context);
     let missed = match cache.load(Kind::Classic, name, source, global) {
-        Ok(Some(bytes)) => match Script::from_code_cache(&bytes, source, Some(path), None, context)
-        {
-            Ok(script) => {
-                cache.count(|stats| stats.script_hits += 1);
-                timing::note_cache("hit");
-                return Ok(script);
+        Ok(Some(bytes)) => {
+            match Script::from_code_cache_authenticated(bytes, source, Some(path), None, context) {
+                Ok(script) => {
+                    cache.count(|stats| stats.script_hits += 1);
+                    timing::note_cache("hit");
+                    return Ok(script);
+                }
+                Err(_) => false,
             }
-            Err(_) => false,
-        },
+        }
         Ok(None) => true,
         Err(()) => false,
     };
