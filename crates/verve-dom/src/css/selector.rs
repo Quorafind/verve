@@ -7,7 +7,9 @@ use super::pseudo::PseudoElement;
 use super::scope::{Aside, Reach};
 
 mod reads;
+mod visit;
 use crate::dom::{Dom, Namespace, Node, NodeId, NodeKind};
+pub(super) use visit::Visit;
 
 /// A comma-separated list of selectors: what `querySelector` and a rule's prelude are.
 #[derive(Clone, Debug, PartialEq)]
@@ -370,84 +372,6 @@ impl Selector {
             (sum.0 + s.0, sum.1 + s.1, sum.2 + s.2)
         })
     }
-
-    /// Calls `f` with everything the selector reads beside the element it is about, those
-    /// inside `:is()`, `:not()`, `:where()`, `:has()`, `:host()`, `::slotted()` and
-    /// `:nth-child(of …)` too; its second argument is whether it is inside a `:has()`. `subject`
-    /// is whether the selector is about the element the rule styles, not one it is reached from.
-    pub(super) fn visit(&self, subject: bool, in_has: bool, f: &mut dyn FnMut(Visit<'_>, bool)) {
-        self.visit_covered(subject, in_has, (false, false), f);
-    }
-
-    fn visit_covered(
-        &self,
-        subject: bool,
-        in_has: bool,
-        (covered_has, covered_empty): (bool, bool),
-        f: &mut dyn FnMut(Visit<'_>, bool),
-    ) {
-        if let Some(relative) = self.relative {
-            f(Visit::Relative(relative), in_has);
-        }
-        for (at, (compound, combinator)) in self.parts.iter().enumerate() {
-            let subject = subject && at == 0;
-            f(Visit::Combinator(*combinator), in_has);
-            if !subject && !in_has && compound.reads_state() {
-                f(Visit::Anchor(compound), in_has);
-            }
-            if !in_has && !covered_has && compound.reads_self(|p| matches!(p, Pseudo::Has(_))) {
-                f(Visit::HasSubject(compound), in_has);
-            }
-            if !in_has && !covered_empty && compound.reads_self(|p| matches!(p, Pseudo::Empty)) {
-                f(Visit::EmptySubject(compound), in_has);
-            }
-            for pseudo in &compound.pseudo {
-                f(Visit::Pseudo(pseudo), in_has);
-                match pseudo {
-                    Pseudo::Has(list) => list
-                        .0
-                        .iter()
-                        .for_each(|inner| inner.visit_covered(true, true, (true, true), f)),
-                    Pseudo::Not(list)
-                    | Pseudo::Is(list)
-                    | Pseudo::Where(list)
-                    | Pseudo::Host(Some(list))
-                    | Pseudo::Slotted(list) => {
-                        for inner in &list.0 {
-                            let same_element = !in_has && inner.parts.len() == 1;
-                            inner.visit_covered(
-                                subject,
-                                in_has,
-                                (covered_has || same_element, covered_empty || same_element),
-                                f,
-                            );
-                        }
-                    }
-                    Pseudo::Nth { of: Some(list), .. } | Pseudo::HostContext(list) => {
-                        for inner in &list.0 {
-                            inner.visit_covered(subject, in_has, (false, false), f);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    pub(super) fn says(&self, f: &dyn Fn(&Pseudo) -> bool) -> bool {
-        self.parts.iter().any(|(compound, _)| {
-            compound.pseudo.iter().any(|p| {
-                f(p) || match p {
-                    Pseudo::Not(list)
-                    | Pseudo::Is(list)
-                    | Pseudo::Where(list)
-                    | Pseudo::Has(list) => list.says(f),
-                    Pseudo::Nth { of: Some(list), .. } => list.says(f),
-                    _ => false,
-                }
-            })
-        })
-    }
 }
 
 fn is_field(tag: &str) -> bool {
@@ -457,61 +381,7 @@ fn is_field(tag: &str) -> bool {
     )
 }
 
-/// What [`Selector::visit`] meets.
-pub(super) enum Visit<'a> {
-    /// The combinator a compound is joined to the one on its left by.
-    Combinator(Combinator),
-    /// How a relative selector (inside `:has()`) is joined to the element `:has()` is on.
-    Relative(Combinator),
-    Pseudo(&'a Pseudo),
-    /// A compound that is not the subject and has a pseudo-class whose answer is not on the
-    /// element (`:has()`, `:empty`, `:active`): when the answer moves, so can the style of the
-    /// elements the selector goes on to.
-    Anchor(&'a Compound),
-    /// A compound whose own element is evaluated against `:has(...)` (directly or through a
-    /// single-compound `:not()`/`:is()`/`:where()`/`:host()`/`::slotted()`).
-    HasSubject(&'a Compound),
-    /// A compound whose own element is evaluated against `:empty`.
-    EmptySubject(&'a Compound),
-}
-
 impl Compound {
-    /// Whether this compound directly evaluates a pseudo matching `pred` on the same element
-    /// (including through single-compound `:not()`/`:is()`/`:where()`/`:host()`/`::slotted()`).
-    fn reads_self(&self, pred: fn(&Pseudo) -> bool) -> bool {
-        self.pseudo.iter().any(|pseudo| {
-            pred(pseudo)
-                || match pseudo {
-                    Pseudo::Not(list)
-                    | Pseudo::Is(list)
-                    | Pseudo::Where(list)
-                    | Pseudo::Host(Some(list))
-                    | Pseudo::Slotted(list) => list
-                        .0
-                        .iter()
-                        .any(|inner| inner.parts.len() == 1 && inner.parts[0].0.reads_self(pred)),
-                    _ => false,
-                }
-        })
-    }
-    /// Whether the compound, or a list in it, has a `:has()`, `:empty` or `:active`.
-    fn reads_state(&self) -> bool {
-        self.pseudo.iter().any(|pseudo| match pseudo {
-            Pseudo::Has(_) | Pseudo::Empty | Pseudo::Active => true,
-            Pseudo::Not(list)
-            | Pseudo::Is(list)
-            | Pseudo::Where(list)
-            | Pseudo::Nth { of: Some(list), .. }
-            | Pseudo::Host(Some(list))
-            | Pseudo::HostContext(list)
-            | Pseudo::Slotted(list) => list
-                .0
-                .iter()
-                .any(|inner| inner.parts.iter().any(|(part, _)| part.reads_state())),
-            _ => false,
-        })
-    }
-
     /// What the compound says of the element itself and nothing of its state: every element it
     /// can match, and more.
     pub(super) fn anchor(&self) -> Compound {

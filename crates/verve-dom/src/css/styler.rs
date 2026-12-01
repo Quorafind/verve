@@ -1,19 +1,22 @@
 //! The rules of every sheet, indexed so that an element is matched only against the rules that
 //! could apply to it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::animate::Keyframes;
 use super::bloom::bit_positions;
 use super::cascade::{Origin, says_revert_layer};
 use super::layer::LayerOrder;
+use super::logical::{maybe_logical, physical};
 use super::media::Environment;
 use super::profile;
 use super::pseudo::PseudoElement;
 use super::scope::{Reach, ScopeIndex};
 use super::selector::{Combinator, Compound, Pseudo, Visit};
-use super::sheet::{Rule, Sheet};
+use super::sheet::{Declaration, Rule, Sheet};
+use super::shorthand::longhands;
+use super::values::is_inherited;
 use crate::dom::{Dom, Node, NodeId, NodeKind};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -167,6 +170,23 @@ pub struct Styler {
     keyframes: HashMap<String, Arc<Keyframes>>,
 }
 
+/// A sibling compound on the right side of `+` or `~`, optionally bounded by a `>` parent shape.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SiblingTarget {
+    shape: Compound,
+    parent: Option<Compound>,
+}
+
+impl SiblingTarget {
+    fn matches(&self, dom: &Dom, parent: NodeId, sibling: NodeId) -> bool {
+        self.shape.is_on(dom, sibling)
+            && self
+                .parent
+                .as_ref()
+                .is_none_or(|want| want.is_on(dom, parent))
+    }
+}
+
 /// What the selectors of the rules in use read beside the element itself, which decides what
 /// else has to be worked out again when an element changes.
 ///
@@ -178,6 +198,14 @@ pub struct Features {
     /// `:first-child`): a change can reach the siblings of an element, and a child coming or
     /// going those of the other children.
     pub(super) sibling: bool,
+    /// A selector uses `:nth-*(... of S)` outside `:has()`: attribute/class changes on a sibling
+    /// can change counts for both earlier and later siblings.
+    pub(super) sibling_nth_of: bool,
+    /// Targets reachable only as the immediate next sibling of a changed element (`+` without a
+    /// preceding `+`/`~`).
+    sibling_next: Vec<SiblingTarget>,
+    /// Targets reachable as any later sibling of a changed element (`~`, chained `+`, or nested).
+    sibling_subsequent: Vec<SiblingTarget>,
     /// One of them counts what comes after the subject (`:nth-last-child(2n)`,
     /// `:last-of-type`): a change can reach any of the siblings before it, not only those after.
     pub(super) sibling_back: Vec<Compound>,
@@ -185,6 +213,12 @@ pub struct Features {
     /// `:only-child`): a change can reach the sibling just before it, and those after. What each
     /// says of its element.
     pub(super) sibling_edge: Vec<Compound>,
+    /// A selector reads the `style` attribute (`[style]`) or `content: attr(style)`.
+    pub(super) reads_style_attr: bool,
+    /// Non-inherited properties explicitly declared with `inherit` in any active rule.
+    pub(super) explicit_inherits: HashSet<String>,
+    /// An active rule declares `all: inherit`.
+    pub(super) inherit_all: bool,
     /// A selector has `:has()`: a change can reach any ancestor, as the subject of the rule.
     pub(super) has: bool,
     /// A `:has()` starts with `+` or `~`: the subject can also be a sibling before the change,
@@ -215,9 +249,33 @@ impl Features {
             }
             Visit::Relative(Combinator::Next | Combinator::Subsequent) => self.has_before = true,
             Visit::Pseudo(Pseudo::Has(_)) => self.has = true,
-            Visit::Pseudo(Pseudo::Nth { .. }) if !in_has => self.sibling = true,
+            Visit::Pseudo(Pseudo::Nth { of, .. }) if !in_has => {
+                self.sibling = true;
+                if of.is_some() {
+                    self.sibling_nth_of = true;
+                }
+            }
             Visit::Pseudo(Pseudo::Empty) => self.empty = true,
             Visit::Pseudo(Pseudo::Active) => self.active = true,
+            Visit::StyleAttr => self.reads_style_attr = true,
+            Visit::SiblingTarget {
+                shape,
+                parent,
+                next_only,
+            } if !in_has => {
+                let target = SiblingTarget {
+                    shape: shape.map_or_else(Compound::default, Compound::anchor),
+                    parent: parent.map(Compound::anchor),
+                };
+                let list = if next_only {
+                    &mut self.sibling_next
+                } else {
+                    &mut self.sibling_subsequent
+                };
+                if !list.contains(&target) {
+                    list.push(target);
+                }
+            }
             Visit::Anchor(compound) => push_unique(&mut self.anchors, compound.anchor()),
             Visit::HasSubject(compound) => push_unique(&mut self.has_subjects, compound.anchor()),
             Visit::EmptySubject(compound) => {
@@ -225,6 +283,71 @@ impl Features {
             }
             _ => {}
         }
+    }
+
+    fn note_declarations(&mut self, declarations: &[Declaration]) {
+        for decl in declarations {
+            if decl.name == "content"
+                && decl.value.contains("attr(")
+                && decl.value.to_ascii_lowercase().contains("style")
+            {
+                self.reads_style_attr = true;
+            }
+            if decl.value.trim().eq_ignore_ascii_case("inherit") {
+                if decl.name == "all" {
+                    self.inherit_all = true;
+                } else {
+                    let mut note_inherit = |prop: &str| {
+                        for name in longhands(prop) {
+                            if !is_inherited(&name) {
+                                self.explicit_inherits.insert(name);
+                            }
+                        }
+                    };
+                    note_inherit(&decl.name);
+                    if maybe_logical(&decl.name) {
+                        for rtl in [false, true] {
+                            if let Some(mapped) = physical(&decl.name, "inherit", rtl) {
+                                for (phys, _) in mapped {
+                                    note_inherit(&phys);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether attribute/class mutations on an element can reach any sibling without a child-list
+    /// mutation.
+    pub(super) fn has_attr_sibling_reach(&self) -> bool {
+        self.sibling_nth_of || !self.sibling_next.is_empty() || !self.sibling_subsequent.is_empty()
+    }
+
+    pub(super) fn has_subsequent_targets(&self) -> bool {
+        !self.sibling_subsequent.is_empty()
+    }
+
+    pub(super) fn has_next_targets(&self) -> bool {
+        !self.sibling_next.is_empty()
+    }
+
+    pub(super) fn is_subsequent_target(&self, dom: &Dom, parent: NodeId, sibling: NodeId) -> bool {
+        self.sibling_subsequent
+            .iter()
+            .any(|target| target.matches(dom, parent, sibling))
+    }
+
+    pub(super) fn is_next_target(&self, dom: &Dom, parent: NodeId, sibling: NodeId) -> bool {
+        self.sibling_next
+            .iter()
+            .any(|target| target.matches(dom, parent, sibling))
+    }
+
+    /// Whether changing `property` on an element can propagate to descendants via CSS inheritance.
+    pub(super) fn propagates_to_children(&self, property: &str) -> bool {
+        self.inherit_all || is_inherited(property) || self.explicit_inherits.contains(property)
     }
 
     /// Whether the style of what is beside and below `id` may follow a change of the answer
@@ -297,6 +420,7 @@ impl Styler {
                     });
                 }
                 out.revert_layer |= rule.declarations.iter().any(says_revert_layer);
+                out.features.note_declarations(&rule.declarations);
                 out.focus_within |= rule.selectors.says(&|p| matches!(p, Pseudo::FocusWithin));
                 for selector in &rule.selectors.0 {
                     selector.visit(true, false, &mut |visit, in_has| {

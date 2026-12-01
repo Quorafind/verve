@@ -18,6 +18,7 @@ impl Dom {
         let Some(node) = self.node_mut(id) else {
             return;
         };
+        let mut saw_inherit = false;
         match name.as_str() {
             "class" => {
                 node.classes = value.split_whitespace().map(str::to_owned).collect();
@@ -26,6 +27,9 @@ impl Dom {
             }
             "style" => {
                 let (style, important) = parse_style(value);
+                saw_inherit = style
+                    .iter()
+                    .any(|(_, v)| v.trim().eq_ignore_ascii_case("inherit"));
                 node.style = style;
                 node.important = important;
                 upsert(&mut node.attrs, "style", "");
@@ -45,8 +49,15 @@ impl Dom {
             }
             _ => upsert(&mut node.attrs, &name, value),
         }
+        if saw_inherit {
+            self.inline_inherit = true;
+        }
         self.note_slot_input(Some(&name));
-        self.mark(id);
+        if name == "style" {
+            self.mark_style(id);
+        } else {
+            self.mark(id);
+        }
         self.log_attr(id, &name, old.clone(), Some(value.to_owned()));
         self.record(Mutation::Attributes {
             target: id,
@@ -91,7 +102,11 @@ impl Dom {
                 _ => {}
             }
             node.attrs.retain(|(key, _)| *key != name);
-            self.mark(id);
+            if name == "style" {
+                self.mark_style(id);
+            } else {
+                self.mark(id);
+            }
         }
         self.note_slot_input(Some(&name));
         self.log_attr(id, &name, old.clone(), None);
@@ -211,7 +226,10 @@ impl Dom {
             }
         }
         upsert(&mut node.attrs, "style", "");
-        self.mark(id);
+        if value.trim().eq_ignore_ascii_case("inherit") {
+            self.inline_inherit = true;
+        }
+        self.mark_style(id);
         self.record(Mutation::Attributes {
             target: id,
             name: "style".into(),

@@ -73,13 +73,13 @@ impl Computed {
             // The custom properties a style shares with others are held once.
             let bytes = bytes_of(style.plain());
             out.entries += style.plain().len() as u64;
-            if let Some((at, customs)) = style.shared_customs()
-                && shared.insert(at)
-            {
-                out.entries += customs.len() as u64;
-                out.bytes += bytes_of(customs);
-                out.distinct_bytes += bytes_of(customs);
-            }
+            style.visit_custom_layers(|at, entries, custom_bytes| {
+                if shared.insert(at) {
+                    out.entries += entries;
+                    out.bytes += custom_bytes;
+                    out.distinct_bytes += custom_bytes;
+                }
+            });
             out.bytes += bytes;
             if contents.insert((style.content_hash(), style.len())) {
                 out.distinct += 1;
