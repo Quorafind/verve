@@ -1427,6 +1427,14 @@ impl JsValue {
             JsNativeError::typ().with_message("cannot create list from a primitive")
         })?;
 
+        if element_types.is_empty()
+            && let Some((borrowed, _)) = Array::plain_dense_array_like(&obj, context)
+        {
+            return Ok(crate::builtins::array::fast::copy_dense_to_vec(
+                &borrowed.properties().indexed_properties,
+            ));
+        }
+
         // 3. Let len be ? LengthOfArrayLike(obj).
         let len = obj.length_of_array_like(context)?;
 
