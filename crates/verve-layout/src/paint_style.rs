@@ -7,8 +7,8 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use verve_dom::css::color_with;
-use verve_dom::{NodeId, Snapshot};
+use verve_dom::Snapshot;
+use verve_dom::css::{Style, color_with};
 
 use crate::background::{Layer, read_layers};
 use crate::display_list::{Border, BorderLine, Fill, ImageKey, RasterSpec, Rgba, Shadow};
@@ -20,8 +20,30 @@ use crate::value::{Dim, Units, length_percent, pixels, words};
 /// Set in the `ImageKey` of a rasterised gradient.
 pub(crate) const RASTER_KEY_BIT: u64 = 1 << 63;
 
-const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-right", "bottom-left"];
-const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+const RADIUS_CORNERS: [&str; 4] = [
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+];
+const BORDER_SIDES: [(&str, &str, &str); 4] = [
+    ("border-top-style", "border-top-width", "border-top-color"),
+    (
+        "border-right-style",
+        "border-right-width",
+        "border-right-color",
+    ),
+    (
+        "border-bottom-style",
+        "border-bottom-width",
+        "border-bottom-color",
+    ),
+    (
+        "border-left-style",
+        "border-left-width",
+        "border-left-color",
+    ),
+];
 
 /// A line around the outside of a box that takes no room.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +55,7 @@ pub(crate) struct Outline {
 }
 
 /// The look of one box.
+#[derive(Clone)]
 pub(crate) struct Paint {
     pub background_color: Rgba,
     /// The gradients of `background-image`, the first layer on top.
@@ -60,29 +83,22 @@ impl Paint {
         }
     }
 
-    pub(crate) fn read(snapshot: &Snapshot, node: NodeId, units: &Units, color: Rgba) -> Paint {
-        let text = |property: &str| snapshot.style(node, property);
-        let colored = |property: &str| {
-            text(property)
-                .and_then(|value| color_with(value, color))
-                .unwrap_or(color)
+    pub(crate) fn read(
+        snapshot: &Snapshot,
+        style: Option<&Style>,
+        units: &Units,
+        color: Rgba,
+    ) -> Paint {
+        let Some(style) = style else {
+            return Paint::none();
         };
-        let mut border = Border::NONE;
-        for (side, name) in SIDES.iter().enumerate() {
-            let line = line_of(text(&format!("border-{name}-style")));
-            border.styles[side] = line;
-            border.widths[side] = border_side_width(
-                text(&format!("border-{name}-width")),
-                text(&format!("border-{name}-style")),
-                units,
-            );
-            border.colors[side] = colored(&format!("border-{name}-color"));
-        }
+        let text = |property: &str| style.get(property).map(String::as_str);
+        let border = read_border(&text, units, color);
         let background_color = text("background-color")
             .and_then(|value| color_with(value, color))
             .unwrap_or([0.; 4]);
-        let layers = read_layers(snapshot, node, color, units);
-        let radii = CORNERS.map(|corner| radius(text(&format!("border-{corner}-radius")), units));
+        let layers = read_layers(snapshot, Some(style), color, units);
+        let radii = RADIUS_CORNERS.map(|prop| radius(text(prop), units));
         let shadows = text("box-shadow")
             .map(|value| shadow::parse(value, color, units))
             .unwrap_or_default();
@@ -93,8 +109,32 @@ impl Paint {
             radii,
             shadows,
             outline: outline(&text, units, color),
-            mask: MaskStyle::read(snapshot, node, color, units),
+            mask: MaskStyle::read(snapshot, Some(style), color, units),
         }
+    }
+
+    /// Lightweight paint reader for inline spans: skips background layers, masks, shadows and
+    /// outlines, and returns `None` immediately when neither background nor border is visible.
+    pub(crate) fn read_span(
+        style: Option<&Style>,
+        units: &Units,
+        color: Rgba,
+    ) -> Option<(Rgba, Border, [f32; 4])> {
+        let style = style?;
+        let text = |property: &str| style.get(property).map(String::as_str);
+        let background = text("background-color")
+            .and_then(|value| color_with(value, color))
+            .unwrap_or([0.; 4]);
+        let border = read_border(&text, units, color);
+        if background[3] <= 0. && !border.is_visible() {
+            return None;
+        }
+        let radii = RADIUS_CORNERS.map(|prop| {
+            let (x, y) = radius(text(prop), units);
+            let px = |dim: Dim| if let Dim::Px(px) = dim { px } else { 0. };
+            px(x).min(px(y)).max(0.)
+        });
+        Some((background, border, radii))
     }
 
     /// Whether the corners are the same as `other`'s.
@@ -126,15 +166,6 @@ impl Paint {
             resolved = resolved.map(|radius| radius * scale);
         }
         resolved
-    }
-
-    /// The corner radii that are lengths, in pixels; a percentage is none. An inline element has no
-    /// one box to take a percentage of.
-    pub(crate) fn px_radii(&self) -> [f32; 4] {
-        self.radii.map(|(x, y)| {
-            let px = |dim: Dim| if let Dim::Px(px) = dim { px } else { 0. };
-            px(x).min(px(y)).max(0.)
-        })
     }
 
     /// The backgrounds back to front for a box of `size`. Gradients the shell cannot paint as
@@ -210,6 +241,24 @@ fn linear_fill(layer: &Gradient, size: [f32; 2]) -> Option<Fill> {
     })
 }
 
+fn read_border<'a>(text: &impl Fn(&str) -> Option<&'a str>, units: &Units, color: Rgba) -> Border {
+    let mut border = Border::NONE;
+    for (side, &(style_prop, width_prop, color_prop)) in BORDER_SIDES.iter().enumerate() {
+        let style_text = text(style_prop);
+        let line = line_of(style_text);
+        border.styles[side] = line;
+        if matches!(line, BorderLine::None | BorderLine::Hidden) {
+            border.colors[side] = color;
+            continue;
+        }
+        border.widths[side] = border_width_for_line(text(width_prop), units);
+        border.colors[side] = text(color_prop)
+            .and_then(|value| color_with(value, color))
+            .unwrap_or(color);
+    }
+    border
+}
+
 fn line_of(text: Option<&str>) -> BorderLine {
     match text.map(str::trim) {
         Some("solid") => BorderLine::Solid,
@@ -225,18 +274,22 @@ fn line_of(text: Option<&str>) -> BorderLine {
     }
 }
 
-/// A border side's width. It is nothing when its style is `none` or `hidden` (or missing, which
-/// is `none`), and `thin`, `medium`, `thick` are 1, 3 and 5 pixels.
-pub(crate) fn border_side_width(width: Option<&str>, line: Option<&str>, units: &Units) -> f32 {
-    if matches!(line_of(line), BorderLine::None | BorderLine::Hidden) {
-        return 0.;
-    }
+fn border_width_for_line(width: Option<&str>, units: &Units) -> f32 {
     match width.map(str::trim) {
         None | Some("medium") => 3.,
         Some("thin") => 1.,
         Some("thick") => 5.,
         Some(text) => pixels(text, units).filter(|px| *px >= 0.).unwrap_or(0.),
     }
+}
+
+/// A border side's width. It is nothing when its style is `none` or `hidden` (or missing, which
+/// is `none`), and `thin`, `medium`, `thick` are 1, 3 and 5 pixels.
+pub(crate) fn border_side_width(width: Option<&str>, line: Option<&str>, units: &Units) -> f32 {
+    if matches!(line_of(line), BorderLine::None | BorderLine::Hidden) {
+        return 0.;
+    }
+    border_width_for_line(width, units)
 }
 
 fn radius(text: Option<&str>, units: &Units) -> (Dim, Dim) {

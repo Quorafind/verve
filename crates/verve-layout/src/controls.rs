@@ -248,19 +248,21 @@ fn white_space(snapshot: &Snapshot, node: NodeId) -> String {
 
 /// The text the element shows, and the style it takes besides its owner's.
 pub(crate) fn shown_text(snapshot: &Snapshot, node: NodeId) -> Option<(String, Arc<Style>)> {
+    let sort = sort_of(snapshot, node)?;
     let dom = &snapshot.dom;
     let found = dom.get(node)?;
+    let node_style = snapshot.node_style(node);
     // Generated text reads only the style it is given, so what it takes from the field (its
     // font, colour, spacing and white space) is handed on.
     let mut base = Style::new();
     for property in INHERITED {
-        if let Some(value) = snapshot.style(node, property) {
-            base.insert((*property).into(), value.into());
+        if let Some(value) = node_style.and_then(|s| s.get(property)) {
+            base.insert((*property).into(), value.clone());
         }
     }
     base.insert("white-space".into(), white_space(snapshot, node));
     let plain = Arc::new(base.clone());
-    let (text, placeholder) = match sort_of(snapshot, node)? {
+    let (text, placeholder) = match sort {
         Sort::Text { password } => {
             let value = dom.value(node);
             let shown = if password {

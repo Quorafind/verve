@@ -13,6 +13,7 @@ use verve_dom::{NodeId, Snapshot};
 
 use super::breaks::{OverflowWrap, WordBreak};
 use super::space::{Transform, WhiteSpace};
+use crate::cache::{LayoutCache, is_cacheable_text};
 use crate::display_list::{Border, DecorationKind, Rgba};
 use crate::fonts::{self, FontRegistry, Platform};
 use crate::measure::{FontKey, FontMetrics, TextMeasurer};
@@ -161,30 +162,22 @@ pub(crate) struct Env<'a> {
     pub registry: &'a FontRegistry,
 }
 
-/// The values of one style, by property name: an element's in the snapshot, or the style of a
-/// generated box.
-enum Values<'a> {
-    Node(NodeId),
-    Map(&'a Style),
-}
-
 struct Reader<'a> {
     env: &'a Env<'a>,
     /// The element the values are of (a generated box reads its owner's chain).
     node: NodeId,
-    values: Values<'a>,
+    style: Option<&'a Style>,
     units: Units,
 }
 
 impl<'a> Reader<'a> {
-    fn text(&self, property: &str) -> Option<&str> {
-        match &self.values {
-            Values::Node(node) => self.env.snapshot.style(*node, property),
-            Values::Map(map) => map.get(property).map(String::as_str),
-        }
+    #[inline]
+    fn text(&self, property: &str) -> Option<&'a str> {
+        self.style.and_then(|s| s.get(property)).map(String::as_str)
     }
 
-    fn text_or<'s>(&'s self, property: &str, default: &'s str) -> &'s str {
+    #[inline]
+    fn text_or(&self, property: &str, default: &'a str) -> &'a str {
         self.text(property).unwrap_or(default)
     }
 
@@ -217,10 +210,10 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// An element's computed font size in pixels.
-fn font_size_of(env: &Env, node: NodeId) -> f32 {
-    env.snapshot
-        .style(node, "font-size")
+/// An element's computed font size in pixels, from its resolved style map.
+fn font_size_from(env: &Env, style: Option<&Style>) -> f32 {
+    style
+        .and_then(|s| s.get("font-size"))
         .and_then(|text| {
             pixels(
                 text,
@@ -230,10 +223,17 @@ fn font_size_of(env: &Env, node: NodeId) -> f32 {
         .unwrap_or(16.)
 }
 
+/// An element's computed font size in pixels.
+fn font_size_of(env: &Env, node: NodeId) -> f32 {
+    font_size_from(env, env.snapshot.node_style(node))
+}
+
 /// The numeric weight a `font-weight` value comes to on `node`: `bolder` and `lighter` step from
 /// the parent's.
-fn weight_of(env: &Env, node: NodeId, depth: u32) -> f32 {
-    let text = env.snapshot.style(node, "font-weight").unwrap_or("normal");
+fn weight_from(env: &Env, node: NodeId, style: Option<&Style>, depth: u32) -> f32 {
+    let text = style
+        .and_then(|s| s.get("font-weight"))
+        .map_or("normal", String::as_str);
     match text.trim() {
         "normal" => 400.,
         "bold" => 700.,
@@ -258,6 +258,10 @@ fn weight_of(env: &Env, node: NodeId, depth: u32) -> f32 {
     }
 }
 
+fn weight_of(env: &Env, node: NodeId, depth: u32) -> f32 {
+    weight_from(env, node, env.snapshot.node_style(node), depth)
+}
+
 /// CSS Fonts 4's relative weight table.
 fn step_weight(parent: f32, bolder: bool) -> f32 {
     match (bolder, parent) {
@@ -271,16 +275,44 @@ fn step_weight(parent: f32, bolder: bool) -> f32 {
     }
 }
 
+/// The text style of an element, read from the snapshot and shared via `cache` when pure.
+pub(crate) fn read_cached(env: &Env, node: NodeId, cache: &mut LayoutCache) -> Arc<TextStyle> {
+    if let Some(arc) = env.snapshot.node_style_arc(node)
+        && is_cacheable_text(arc)
+    {
+        let rtl = is_rtl_of(env.snapshot, node, Some(&**arc));
+        let lang = lang_of(env.snapshot, node);
+        if let Some(cached) = cache.get_text(arc, rtl, lang) {
+            return cached;
+        }
+        let size = font_size_from(env, Some(&**arc));
+        let reader = Reader {
+            env,
+            node,
+            style: Some(&**arc),
+            units: Units::new(size, env.root_font_size, env.snapshot.viewport),
+        };
+        let weight = weight_from(env, node, Some(&**arc), 0);
+        let made = Arc::new(from_reader(&reader, size, weight, rtl, lang));
+        cache.insert_text(arc, rtl, lang, &made);
+        return made;
+    }
+    Arc::new(read(env, node))
+}
+
 /// The text style of an element, read from the snapshot.
 pub(crate) fn read(env: &Env, node: NodeId) -> TextStyle {
-    let size = font_size_of(env, node);
+    let style = env.snapshot.node_style(node);
+    let size = font_size_from(env, style);
     let reader = Reader {
         env,
         node,
-        values: Values::Node(node),
+        style,
         units: Units::new(size, env.root_font_size, env.snapshot.viewport),
     };
-    from_reader(&reader, size, weight_of(env, node, 0))
+    let rtl = is_rtl_of(env.snapshot, node, style);
+    let lang = lang_of(env.snapshot, node);
+    from_reader(&reader, size, weight_from(env, node, style, 0), rtl, lang)
 }
 
 /// The text style of a generated box (`::before`, `::after`) of `owner`: the box's own computed
@@ -298,7 +330,7 @@ pub(crate) fn read_generated(env: &Env, owner: NodeId, style: &Style) -> TextSty
     let reader = Reader {
         env,
         node: owner,
-        values: Values::Map(style),
+        style: Some(style),
         units: Units::new(size, env.root_font_size, env.snapshot.viewport),
     };
     let weight = match style.get("font-weight").map(|t| t.trim()) {
@@ -306,22 +338,24 @@ pub(crate) fn read_generated(env: &Env, owner: NodeId, style: &Style) -> TextSty
         Some("normal") | None => weight_of(env, owner, 0),
         Some(other) => number(other).unwrap_or(400.),
     };
-    from_reader(&reader, size, weight)
+    let rtl = is_rtl_of(env.snapshot, owner, Some(style));
+    let lang = lang_of(env.snapshot, owner);
+    from_reader(&reader, size, weight, rtl, lang)
 }
 
-fn from_reader(reader: &Reader, size: f32, weight: f32) -> TextStyle {
+fn from_reader(
+    reader: &Reader,
+    size: f32,
+    weight: f32,
+    rtl: bool,
+    lang: Option<&str>,
+) -> TextStyle {
     let color = reader
         .text("color")
         .and_then(|text| color_with(text, [0., 0., 0., 1.]))
         .unwrap_or([0., 0., 0., 1.]);
     let declared = fonts::split_families(reader.text_or("font-family", ""));
-    let lang = lang_of(reader.env.snapshot, reader.node);
-    let families = fonts::stack(
-        reader.env.platform,
-        &declared,
-        lang.as_deref(),
-        reader.env.registry,
-    );
+    let families = fonts::stack(reader.env.platform, &declared, lang, reader.env.registry);
     let italic = matches!(
         reader
             .text_or("font-style", "normal")
@@ -359,7 +393,7 @@ fn from_reader(reader: &Reader, size: f32, weight: f32) -> TextStyle {
         word_spacing: spacing(reader, "word-spacing"),
         vertical_align: vertical_align(reader),
         color,
-        rtl: is_rtl(reader),
+        rtl,
         tab_size: tab_size(reader),
         ellipsis: reader.text_or("text-overflow", "clip").trim() == "ellipsis",
         line_clamp: reader
@@ -454,12 +488,11 @@ fn tab_size(reader: &Reader) -> usize {
 /// Whether text runs right to left: the `direction` the cascade gives it (the user agent's sheet
 /// turns a `dir` attribute into one), or, where it has none, the nearest `dir` attribute that
 /// says so.
-fn is_rtl(reader: &Reader) -> bool {
-    if let Some(direction) = reader.text("direction").map(str::trim) {
+fn is_rtl_of(snapshot: &Snapshot, node: NodeId, style: Option<&Style>) -> bool {
+    if let Some(direction) = style.and_then(|s| s.get("direction")).map(|s| s.trim()) {
         return direction.eq_ignore_ascii_case("rtl");
     }
-    let snapshot = reader.env.snapshot;
-    let mut at = Some(reader.node);
+    let mut at = Some(node);
     while let Some(node) = at {
         match snapshot.dom.get(node).and_then(|n| n.attr("dir")) {
             Some("rtl") => return true,
@@ -472,14 +505,14 @@ fn is_rtl(reader: &Reader) -> bool {
 }
 
 /// The language of the nearest ancestor (or the element itself) with a `lang` attribute.
-pub(crate) fn lang_of(snapshot: &Snapshot, node: NodeId) -> Option<String> {
+pub(crate) fn lang_of(snapshot: &Snapshot, node: NodeId) -> Option<&str> {
     let mut at = Some(node);
     while let Some(id) = at {
         if let Some(lang) = (snapshot.dom.get(id))
             .and_then(|found| found.attr("lang"))
             .filter(|lang| !lang.is_empty())
         {
-            return Some(lang.to_owned());
+            return Some(lang);
         }
         at = snapshot.parent_of(id);
     }
@@ -555,23 +588,46 @@ fn is_line_word(word: &str) -> bool {
     )
 }
 
+const MARGIN_SIDES: [&str; 4] = ["margin-top", "margin-right", "margin-bottom", "margin-left"];
+const PADDING_SIDES: [&str; 4] = [
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+];
+const BORDER_WIDTH_SIDES: [&str; 4] = [
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+];
+const BORDER_STYLE_SIDES: [&str; 4] = [
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+];
+
 /// Whether an inline element has a margin, a border or padding on any side, so that it takes
 /// room on a line even with nothing in it.
 pub(crate) fn has_edges(snapshot: &Snapshot, node: NodeId) -> bool {
+    let Some(style) = snapshot.node_style(node) else {
+        return false;
+    };
     let units = Units::new(16., 16., snapshot.viewport);
-    SIDES.iter().any(|side| {
-        let sized = |property: String| {
-            snapshot
-                .style(node, &property)
+    (0..4).any(|side| {
+        let sized = |property: &str| {
+            style
+                .get(property)
                 .and_then(|text| length_percent(text, &units))
                 .is_some_and(|dim| dim != Dim::Px(0.) && dim != Dim::Percent(0.))
         };
         let border = border_side_width(
-            snapshot.style(node, &format!("border-{side}-width")),
-            snapshot.style(node, &format!("border-{side}-style")),
+            style.get(BORDER_WIDTH_SIDES[side]).map(String::as_str),
+            style.get(BORDER_STYLE_SIDES[side]).map(String::as_str),
             &units,
         );
-        border > 0. || sized(format!("margin-{side}")) || sized(format!("padding-{side}"))
+        border > 0. || sized(MARGIN_SIDES[side]) || sized(PADDING_SIDES[side])
     })
 }
 
@@ -592,14 +648,12 @@ impl Edges {
     }
 }
 
-const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
-
 /// The margins of an element (an `auto` margin is none on an inline box).
 pub(crate) fn margins_of(env: &Env, node: NodeId) -> [Dim; 4] {
     let reader = unit_reader(env, node);
-    SIDES.map(|side| {
+    std::array::from_fn(|side| {
         reader
-            .text(&format!("margin-{side}"))
+            .text(MARGIN_SIDES[side])
             .and_then(|text| length_percent(text, &reader.units))
             .unwrap_or(Dim::Px(0.))
     })
@@ -608,21 +662,27 @@ pub(crate) fn margins_of(env: &Env, node: NodeId) -> [Dim; 4] {
 /// The margins, paddings and border widths of an inline element.
 pub(crate) fn edges_of(env: &Env, node: NodeId) -> Edges {
     let reader = unit_reader(env, node);
-    let padding = SIDES.map(|side| {
+    let margin = std::array::from_fn(|side| {
         reader
-            .text(&format!("padding-{side}"))
+            .text(MARGIN_SIDES[side])
             .and_then(|text| length_percent(text, &reader.units))
             .unwrap_or(Dim::Px(0.))
     });
-    let border = SIDES.map(|side| {
+    let padding = std::array::from_fn(|side| {
+        reader
+            .text(PADDING_SIDES[side])
+            .and_then(|text| length_percent(text, &reader.units))
+            .unwrap_or(Dim::Px(0.))
+    });
+    let border = std::array::from_fn(|side| {
         border_side_width(
-            reader.text(&format!("border-{side}-width")),
-            reader.text(&format!("border-{side}-style")),
+            reader.text(BORDER_WIDTH_SIDES[side]),
+            reader.text(BORDER_STYLE_SIDES[side]),
             &reader.units,
         )
     });
     Edges {
-        margin: margins_of(env, node),
+        margin,
         padding,
         border,
     }
@@ -636,14 +696,12 @@ pub(crate) fn span_paint(env: &Env, node: NodeId) -> Option<Arc<SpanPaint>> {
         .text("color")
         .and_then(|text| color_with(text, [0., 0., 0., 1.]))
         .unwrap_or([0., 0., 0., 1.]);
-    let paint = Paint::read(env.snapshot, node, &reader.units, color);
-    (paint.background_color[3] > 0. || paint.border.is_visible()).then(|| {
-        Arc::new(SpanPaint {
-            background: paint.background_color,
-            border: paint.border.clone(),
-            radii: paint.px_radii(),
-        })
-    })
+    let (background, border, radii) = Paint::read_span(reader.style, &reader.units, color)?;
+    Some(Arc::new(SpanPaint {
+        background,
+        border,
+        radii,
+    }))
 }
 
 /// The decorations an element's own `text-decoration` draws.
@@ -658,11 +716,12 @@ pub(crate) fn decorations_of(env: &Env, node: NodeId) -> Vec<TextDecoration> {
 
 /// A reader of `node`'s style for the properties that take only units.
 fn unit_reader<'a>(env: &'a Env<'a>, node: NodeId) -> Reader<'a> {
-    let size = font_size_of(env, node);
+    let style = env.snapshot.node_style(node);
+    let size = font_size_from(env, style);
     Reader {
         env,
         node,
-        values: Values::Node(node),
+        style,
         units: Units::new(size, env.root_font_size, env.snapshot.viewport),
     }
 }
