@@ -236,3 +236,65 @@ fn function_prototype_to_string_source_text() {
         ),
     ]);
 }
+
+#[test]
+fn apply_dense_array_and_unmapped_arguments_edge_cases() {
+    run_test_actions([
+        // 0 args, <= 8 args (stack path), and > 8 args (heap path) with i32/f64/mixed.
+        TestAction::assert_eq("((...a) => a.length).apply(null, [])", 0),
+        TestAction::assert_eq("((a, b, c) => a + b + c).apply(null, [1, 2, 3])", 6),
+        TestAction::assert_eq("((a, b) => a + b).apply(null, [1.5, 2.25])", 3.75),
+        TestAction::assert_eq(
+            "((...a) => a.join(',')).apply(null, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])",
+            js_str!("1,2,3,4,5,6,7,8,9,10"),
+        ),
+        // Callee mutating the passed array must not trigger RefCell re-entrancy borrow panic.
+        TestAction::assert_eq(
+            indoc! {r#"
+                const arr = [10, 20];
+                function f(a, b) { arr.push(30); return a + b + arr.length; }
+                f.apply(null, arr);
+            "#},
+            33,
+        ),
+        // Strict-mode `arguments` (UnmappedArguments), including mutated length & deleted index.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    'use strict';
+                    function sum() {
+                        let s = 0;
+                        for (let i = 0; i < arguments.length; i++) s += arguments[i];
+                        return s;
+                    }
+                    function fwd() { return sum.apply(null, arguments); }
+                    function trimmed() { arguments.length = 2; return sum.apply(null, arguments); }
+                    function deleted() { delete arguments[1]; return ((a, b, c) => [a, b, c].map(String).join(',')).apply(null, arguments); }
+                    return [fwd(1, 2, 3, 4), trimmed(1, 2, 3, 4), deleted(1, 2, 3)].join('|');
+                })()
+            "#},
+            js_str!("10|3|1,undefined,3"),
+        ),
+        // Sparse array with prototype element and accessor array-like fall back properly.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    Array.prototype[1] = 99;
+                    try {
+                        const sp = [1, , 3];
+                        const r1 = ((a, b, c) => a + b + c).apply(null, sp);
+                        let hits = 0;
+                        const like = { length: 2, 0: 'a', get 1() { hits++; return 'b'; } };
+                        const r2 = ((x, y) => x + y).apply(null, like);
+                        return `${r1}:${r2}:${hits}`;
+                    } finally {
+                        delete Array.prototype[1];
+                    }
+                })()
+            "#},
+            js_str!("103:ab:1"),
+        ),
+        // Reflect.apply shares CreateListFromArrayLike fast path.
+        TestAction::assert_eq("Reflect.apply((a, b, c) => a * b + c, null, [3, 4, 5])", 17),
+    ]);
+}
