@@ -796,6 +796,42 @@ fn call(
     }
 }
 
+/// Whether `path` has a TypeScript file extension (`verve run` / `import` / `require`).
+pub(crate) fn is_ts_extension(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("ts" | "mts" | "cts")
+    )
+}
+
+/// Erases TypeScript syntax from a `.ts`/`.mts`/`.cts` module so Boa can parse and run it.
+/// Tries in-place type stripping first (preserving exact line/column numbers), and falls back to
+/// `transform` mode for syntax that cannot be erased in place (enums, namespaces, parameter
+/// properties).
+pub(crate) fn strip_file(path: &Path, source: &str, context: &mut Context) -> JsResult<String> {
+    let url = path.to_string_lossy();
+    let stripped = match strip_types(source, Mode::Strip, false, "") {
+        Ok(js) => Ok(js),
+        Err(Refusal::Unsupported(_)) => strip_types(source, Mode::Transform, false, ""),
+        Err(other) => Err(other),
+    };
+    match stripped {
+        Ok(js) => Ok(js),
+        Err(Refusal::Invalid(message)) => Err(coded(
+            context,
+            JsNativeError::syntax(),
+            &format!("{url}: {message}"),
+            "ERR_INVALID_TYPESCRIPT_SYNTAX",
+        )),
+        Err(Refusal::Unsupported(message)) => Err(coded(
+            context,
+            JsNativeError::syntax(),
+            &format!("{url}: {message}"),
+            "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX",
+        )),
+    }
+}
+
 fn coded(context: &mut Context, kind: JsNativeError, message: &str, code: &str) -> JsError {
     let error = kind.with_message(message.to_owned()).into_opaque(context);
     let _ = error.set(js_string!("code"), JsString::from(code), false, context);

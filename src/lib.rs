@@ -33,6 +33,7 @@ mod buffer;
 mod child_process;
 mod cjs_exports;
 pub mod cli;
+mod cli_install;
 pub mod clone;
 mod code_cache;
 mod code_cache_load;
