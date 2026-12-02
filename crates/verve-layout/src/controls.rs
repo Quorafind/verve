@@ -1053,7 +1053,11 @@ impl<'a> Field<'a> {
     /// The text of the field on each line: the line and the piece of its text.
     fn pieces(&self) -> impl Iterator<Item = (usize, &'a LineBox, &'a TextFragment)> + use<'a, '_> {
         let owner = self.owner;
-        self.lines
+        // An empty field lays out its placeholder as generated text; those stops belong to the
+        // placeholder, not to the value.
+        (!self.shown.is_empty())
+            .then_some(self.lines)
+            .flatten()
             .into_iter()
             .flat_map(|layout| layout.lines.iter().enumerate())
             .flat_map(move |(at, line)| {
@@ -1142,6 +1146,9 @@ impl<'a> Field<'a> {
     /// as that line, and goes by `x` (Electron 39.8.10, `p32c-review/fld-out.json`), but a point
     /// under the empty line a trailing break leaves is at the end of the text.
     fn hit(&self, x: f32, y: f32) -> (usize, usize) {
+        if self.value.is_empty() {
+            return (0, 0);
+        }
         let lines = self.lines.map_or(&[][..], |layout| &layout.lines[..]);
         let end = self.value.len();
         let row = if self.single {
@@ -1176,7 +1183,13 @@ impl<'a> Field<'a> {
             .map_or(0, |stop| stop.byte as usize);
         let last = piece.stops.last().map_or(0, |stop| stop.byte as usize);
         // A line that ends in a break: its end is before the break, not after it.
-        let nearest = if nearest == last && last > 0 && self.shown[..last].ends_with('\n') {
+        let nearest = if nearest == last
+            && last > 0
+            && self
+                .shown
+                .get(..last)
+                .is_some_and(|head| head.ends_with('\n'))
+        {
             last - 1
         } else {
             nearest
@@ -1184,7 +1197,11 @@ impl<'a> Field<'a> {
         let before = piece.stops.iter().rev().find(|stop| stop.x <= local);
         let mut under = before.map_or(0, |stop| stop.byte as usize);
         if under >= last {
-            under = if self.shown[last..].starts_with('\n') {
+            under = if self
+                .shown
+                .get(last..)
+                .is_some_and(|tail| tail.starts_with('\n'))
+            {
                 last
             } else {
                 piece
@@ -1233,7 +1250,11 @@ impl<'a> Field<'a> {
                 .nth(byte / BULLET.len_utf8())
                 .map_or(self.value.len(), |(at, _)| at)
         } else {
-            byte
+            let mut clamped = byte.min(self.value.len());
+            while clamped > 0 && !self.value.is_char_boundary(clamped) {
+                clamped -= 1;
+            }
+            clamped
         }
     }
 

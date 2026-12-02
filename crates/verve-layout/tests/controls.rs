@@ -430,3 +430,35 @@ fn a_drop_down_is_19_high_and_26_high_at_20px_but_its_list_rows_stay_25() {
         assert!(close(page.rect("c")[3], 102.), "{:?}", page.rect("c"));
     });
 }
+
+#[test]
+fn clicking_an_empty_field_with_a_placeholder_lands_at_byte_zero() {
+    on_page(|| {
+        let fields = page(
+            "<input id=a placeholder='Enter a title'>\
+             <input id=p type=password placeholder='Passphrase'>\
+             <textarea id=t placeholder='First line\nSecond line'></textarea>",
+            "document.getElementById('a').focus();",
+        );
+        for id in ["a", "p", "t"] {
+            let [x, y, w, h] = fields.rect(id);
+            let node = fields.node(id);
+            for dx in [2., w * 0.25, w * 0.5, w - 2.] {
+                for dy in [2., h * 0.5, h - 2.] {
+                    assert_eq!(
+                        fields.engine.field_offset_at(node, x + dx, y + dy),
+                        Some((0, 0)),
+                        "{id} at ({dx}, {dy})"
+                    );
+                }
+            }
+        }
+        // Caret of the focused empty placeholder input sits at the start of its content box.
+        let [x, _, _, _] = fields.rect("a");
+        assert!(
+            close(caret(&fields, "a").x, x + 4.),
+            "{:?}",
+            caret(&fields, "a")
+        );
+    });
+}
