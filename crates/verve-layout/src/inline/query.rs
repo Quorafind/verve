@@ -174,6 +174,71 @@ fn caret_rect(view: &View, rank: &dyn Fn(NodeId) -> usize, at: (usize, usize)) -
     found
 }
 
+/// The content-local caret rectangle for `(text_node, utf16_offset)` inside `tree`, returning the
+/// holding box index and the zero-width caret box relative to that holder's content origin.
+pub(crate) fn caret_in_tree(
+    snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
+    tree: &crate::tree::BoxTree,
+    text_node: NodeId,
+    utf16_offset: usize,
+) -> Option<(usize, Rect)> {
+    let source = node_text(snapshot, text_node)?;
+    let scan = |holder: usize| -> Option<Rect> {
+        let layout = tree.inline[holder].as_ref()?;
+        let mut found = None;
+        for line in &layout.lines {
+            for fragment in &line.fragments {
+                let Fragment::Text(text) = fragment else {
+                    continue;
+                };
+                if text.generated || text.node != text_node {
+                    continue;
+                }
+                let begin = utf8_offset_to_utf16(source, text.range.start);
+                let finish = utf8_offset_to_utf16(source, text.range.end);
+                if (begin..finish).contains(&utf16_offset) {
+                    return Some(local_caret_in(measurer, text, source, utf16_offset));
+                }
+                if finish == utf16_offset {
+                    found = Some(local_caret_in(measurer, text, source, utf16_offset));
+                }
+            }
+        }
+        found
+    };
+    let mut at = snapshot.dom.flat_parent(text_node);
+    while let Some(node) = at {
+        if let Some(&index) = tree.by_node.get(&node) {
+            if let Some(rect) = scan(index) {
+                return Some((index, rect));
+            }
+            break;
+        }
+        at = snapshot.dom.flat_parent(node);
+    }
+    tree.holders
+        .iter()
+        .copied()
+        .find_map(|holder| scan(holder).map(|rect| (holder, rect)))
+}
+
+fn local_caret_in(
+    measurer: &dyn TextMeasurer,
+    fragment: &TextFragment,
+    source: &str,
+    offset: usize,
+) -> Rect {
+    let x = x_at(fragment, utf16_offset_to_utf8(source, offset));
+    let metrics = measurer.metrics(fragment.run.font, fragment.run.size);
+    Rect::new(
+        fragment.x + x,
+        fragment.baseline - metrics.ascent,
+        0.,
+        metrics.ascent + metrics.descent,
+    )
+}
+
 fn caret_in(
     view: &View,
     block: &Placement,

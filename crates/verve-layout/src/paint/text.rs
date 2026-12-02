@@ -7,14 +7,27 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use verve_dom::Rect;
+use verve_dom::{NodeId, Rect};
 
 use super::{Effect, Painter};
-use crate::controls::{self, shifted};
+use crate::controls::{self, ControlKind, ControlLook, shifted};
 use crate::display_list::{Border, DecorationKind, Fill, PaintItem, Rgba};
 use crate::inline::{DecorationStyle, Fragment, LineBox, SpanBox, SpanPaint, TextFragment};
 use crate::measure::TextMeasurer;
 use crate::place::{Around, clips_in_frame, padding_box};
+
+/// A collapsed caret painted inside a focused `contenteditable` editing host.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct EditableCaret {
+    /// Box holding the line (or empty block) where the caret sits.
+    pub box_index: usize,
+    /// Focused node that owns the caret (matches `DisplayList::caret_of`).
+    pub node: NodeId,
+    /// Zero-width caret rectangle relative to `box_index`'s content origin.
+    pub rect: Rect,
+    /// Resolved `caret-color` (or text `color`).
+    pub color: Rgba,
+}
 
 /// What painting text needs besides the boxes.
 pub(crate) struct Text<'a> {
@@ -23,6 +36,8 @@ pub(crate) struct Text<'a> {
     pub snapshot: &'a verve_dom::Snapshot,
     /// The selected parts of each block's lines, by box, from the block's content origin.
     pub selection: &'a HashMap<usize, Vec<Rect>>,
+    /// The collapsed caret of a focused `contenteditable` host, if one is visible.
+    pub caret: Option<EditableCaret>,
 }
 
 /// What a selection is drawn in: Chromium's highlight blue, half see-through so the text shows.
@@ -33,6 +48,7 @@ impl Painter<'_> {
     pub(super) fn inline_content(&mut self, index: usize) {
         let tree = self.tree;
         let Some(layout) = tree.inline[index].clone() else {
+            self.editable_caret(index, None);
             return;
         };
         let node = &tree.boxes[index];
@@ -82,6 +98,56 @@ impl Painter<'_> {
             }
         }
         self.text_field(index, &wanted);
+        self.editable_caret(index, Some(&wanted));
+    }
+
+    /// Emits a native blinking caret item for a focused `contenteditable` host when its collapsed
+    /// selection falls inside box `index`.
+    fn editable_caret(&mut self, index: usize, wanted: Option<&[Effect]>) {
+        let Some(caret) = self.text.caret else {
+            return;
+        };
+        if caret.box_index != index {
+            return;
+        }
+        let tree = self.tree;
+        let node = &tree.boxes[index];
+        let owner = if node.anonymous {
+            node.parent.unwrap_or(index)
+        } else {
+            index
+        };
+        if !tree.boxes[owner].props.input.visible {
+            return;
+        }
+        let paint = self.placed.paint_rect[index];
+        let [top, _, _, left] = self.laid.border[index];
+        let [pad_top, _, _, pad_left] = self.laid.padding[index];
+        let origin = [paint.x + left + pad_left, paint.y + top + pad_top];
+        let rect = shifted(caret.rect, origin);
+        if let Some(wanted) = wanted {
+            self.enter(wanted);
+        } else {
+            let around = self.content_around(index);
+            let owned = self.wanted(&around);
+            self.enter(&owned);
+        }
+        self.items.push(PaintItem::Control {
+            node: caret.node,
+            bounds: rect,
+            kind: ControlKind::TextField {
+                caret: Some(rect),
+                marked: Vec::new(),
+                multiline: true,
+                focused: true,
+            },
+            look: ControlLook {
+                accent: [0.; 4],
+                color: caret.color,
+                caret: caret.color,
+                disabled: false,
+            },
+        });
     }
 
     /// What the content of box `index` is painted inside: what the box itself is, and its own

@@ -462,3 +462,103 @@ fn clicking_an_empty_field_with_a_placeholder_lands_at_byte_zero() {
         );
     });
 }
+
+#[test]
+fn contenteditable_paints_and_moves_caret_for_text_and_empty_lines() {
+    on_page(|| {
+        let mut laid = page(
+            r#"<div id="ed" contenteditable="true" style="font-size:16px;line-height:24px;caret-color:#ff0000">
+                 <div id="line1">hello</div>
+                 <div id="line2"><br></div>
+               </div>"#,
+            r#"
+            document.getElementById('ed').focus();
+            getSelection().collapse(document.getElementById('line1').firstChild, 2);
+            "#,
+        );
+        let sel = laid.document.selection_boundaries(&mut laid.runtime);
+        assert!(laid.engine.set_selection(sel));
+        let line1 = laid.rect("line1");
+        let first = caret(&laid, "ed");
+        assert!(
+            close(first.x, line1[0] + 16.) && first.height > 0.,
+            "caret at offset 2: {first:?}, line1={line1:?}"
+        );
+        let ed_node = laid.node("ed");
+        let color = laid
+            .list()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                PaintItem::Control { node, look, .. } if *node == ed_node => Some(look.caret),
+                _ => None,
+            })
+            .expect("caret control item");
+        assert_eq!(color, [1., 0., 0., 1.]);
+
+        laid.runtime
+            .eval("getSelection().collapse(document.getElementById('line1').firstChild, 5);")
+            .unwrap();
+        let sel = laid.document.selection_boundaries(&mut laid.runtime);
+        assert!(laid.engine.set_selection(sel));
+        let moved = caret(&laid, "ed");
+        assert!(
+            close(moved.x, line1[0] + 40.),
+            "caret at offset 5: {moved:?}, line1={line1:?}"
+        );
+
+        laid.runtime
+            .eval("getSelection().collapse(document.getElementById('line2'), 0);")
+            .unwrap();
+        let sel = laid.document.selection_boundaries(&mut laid.runtime);
+        assert!(laid.engine.set_selection(sel));
+        let line2 = laid.rect("line2");
+        let empty = caret(&laid, "ed");
+        assert!(
+            close(empty.x, line2[0]) && empty.y >= line2[1] - 1. && empty.height >= 16.,
+            "empty line caret={empty:?}, line2={line2:?}"
+        );
+    });
+}
+
+#[test]
+fn contenteditable_hides_caret_on_range_selection_transparent_color_and_blur() {
+    on_page(|| {
+        let mut laid = page(
+            r#"<div id="ed" contenteditable="true" style="font-size:16px">hello</div>
+               <button id="btn">other</button>"#,
+            r#"
+            const ed = document.getElementById('ed');
+            ed.focus();
+            getSelection().setBaseAndExtent(ed.firstChild, 0, ed.firstChild, 3);
+            "#,
+        );
+        let ed_node = laid.node("ed");
+        let sel = laid.document.selection_boundaries(&mut laid.runtime);
+        assert!(laid.engine.set_selection(sel));
+        assert_eq!(laid.list().caret_of(ed_node), None);
+
+        laid.runtime
+            .eval("getSelection().collapse(ed.firstChild, 1); ed.style.caretColor = 'transparent';")
+            .unwrap();
+        let update = laid.document.update();
+        let sel = laid.document.selection_boundaries(&mut laid.runtime);
+        laid.engine.update(&update.snapshot, &update.changes);
+        laid.engine.set_selection(sel);
+        assert_eq!(laid.list().caret_of(ed_node), None);
+
+        laid.runtime
+            .eval("document.getElementById('ed').style.caretColor = '';")
+            .unwrap();
+        let update = laid.document.update();
+        laid.engine.update(&update.snapshot, &update.changes);
+        assert!(laid.list().caret_of(ed_node).is_some());
+
+        laid.runtime
+            .eval("document.getElementById('btn').focus();")
+            .unwrap();
+        let update = laid.document.update();
+        laid.engine.update(&update.snapshot, &update.changes);
+        assert_eq!(laid.list().caret_of(ed_node), None);
+    });
+}

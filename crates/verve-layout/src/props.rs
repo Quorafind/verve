@@ -686,23 +686,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
             .text("opacity")
             .and_then(number)
             .map_or(1., |o| o.clamp(0., 1.)),
-        overflow: if tag == Some("iframe") && snapshot.dom.iframe_document(node).is_some() {
-            let pair = overflow_pair(&reader);
-            [
-                if pair[0].clips() {
-                    pair[0]
-                } else {
-                    Clip::Hidden
-                },
-                if pair[1].clips() {
-                    pair[1]
-                } else {
-                    Clip::Hidden
-                },
-            ]
-        } else {
-            overflow_pair(&reader)
-        },
+        overflow: overflow_for(&reader, tag),
         translation,
         sticky: sticky_insets(&reader, position),
         paint,
@@ -742,6 +726,15 @@ fn sticky_insets(reader: &Reader, position: Position) -> [Option<f32>; 4] {
     }
     ["top", "right", "bottom", "left"]
         .map(|side| reader.text(side).and_then(|t| pixels(t, &reader.units)))
+}
+
+fn overflow_for(reader: &Reader, tag: Option<&str>) -> [Clip; 2] {
+    let pair = overflow_pair(reader);
+    if tag == Some("iframe") && reader.snapshot.dom.iframe_document(reader.node).is_some() {
+        pair.map(|clip| if clip.clips() { clip } else { Clip::Hidden })
+    } else {
+        pair
+    }
 }
 
 /// `overflow` on each axis. When one axis clips, the other cannot be `visible`: it computes to

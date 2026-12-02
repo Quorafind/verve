@@ -20,7 +20,7 @@ mod control;
 mod repaint;
 mod text;
 
-pub(crate) use text::Text;
+pub(crate) use text::{EditableCaret, Text};
 
 use crate::display_list::{
     Border, DisplayList, Fill, ObjectFit, PaintItem, RasterSpec, VectorSpec,
