@@ -680,7 +680,17 @@ pub(crate) fn ordinary_has_property(
     // 1. Assert: IsPropertyKey(P) is true.
     // 2. Let hasOwn be ? O.[[GetOwnProperty]](P).
     // 3. If hasOwn is not undefined, return true.
-    if obj.__get_own_property__(key, context)?.is_some() {
+    let has_own = if std::ptr::fn_addr_eq(
+        obj.vtable().__get_own_property__,
+        ORDINARY_INTERNAL_METHODS.__get_own_property__,
+    ) {
+        obj.borrow()
+            .properties
+            .contains_key_with_slot(key, context.slot())
+    } else {
+        obj.__get_own_property__(key, context)?.is_some()
+    };
+    if has_own {
         Ok(true)
     } else {
         // 4. Let parent be ? O.[[GetPrototypeOf]]().

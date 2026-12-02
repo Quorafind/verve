@@ -9,34 +9,61 @@
 
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
 use verve::dom_events::FieldDefault as F;
+use verve::native::{self, arg, arg_text, js_text, type_error};
 
 use super::node::{read_dom, with_dom, wrap};
-use super::{Method, arg, node_id, plain_object, text};
-use crate::dom::{NodeId, NodeKind};
+use super::{Method, node_id};
+use crate::dom::{Dom, NodeId, NodeKind};
 use crate::state::shared;
 
 /// The next target on an event's path from `target`: a node's parent, the window from its
-/// document, a shadow root's host.
+/// document, a shadow root's host — for an event that crosses shadow boundaries (`composed`).
 pub fn parent(
     target: &JsValue,
-    _event: &JsObject,
+    event: &JsObject,
     context: &mut Context,
 ) -> JsResult<Option<JsValue>> {
     let Some(id) = node_id(target) else {
         return Ok(None);
     };
+    let composed = verve::dom_events::is_composed(event);
     let next = {
         let state = shared(context);
         let state = state.borrow();
         if id == state.dom.document {
             return Ok(Some(context.global_object().into()));
         }
-        state
-            .dom
-            .parent(id)
-            .or_else(|| state.shadow_hosts.get(&id).copied())
+        // A slotted node is heard by its slot before the host it is drawn in.
+        match state.dom.assigned_slot(id).or_else(|| state.dom.parent(id)) {
+            Some(parent) => Some(parent),
+            None if composed => state.dom.shadow_host(id),
+            None => None,
+        }
     };
     Ok(next.map(|n| wrap(context, n)))
+}
+
+/// What a listener on `node` sees an event's `target` (or `relatedTarget`) as: the host, for
+/// one inside a shadow tree `node` is outside of.
+fn retarget(node: &JsValue, target: &JsValue, context: &mut Context) -> JsValue {
+    let Some(id) = node_id(target) else {
+        return target.clone();
+    };
+    let seen = read_dom(context, |dom| dom.retarget(id, node_id(node)));
+    if seen == id {
+        target.clone()
+    } else {
+        wrap(context, seen)
+    }
+}
+
+/// Whether `composedPath()` called from a listener on `node` lists `item`: not what is inside
+/// a closed shadow tree `node` is outside of.
+fn visible(node: &JsValue, item: &JsValue, context: &mut Context) -> bool {
+    let Some(item) = node_id(item) else {
+        return true;
+    };
+    read_dom(context, |dom| dom.is_visible_from(item, node_id(node)))
 }
 
 const UI: &[(&str, F)] = &[
@@ -210,8 +237,11 @@ const TOUCH: &[(&str, F)] = &[
     ("changedTouches", F::Undefined),
 ];
 
-/// The event classes: name, parent, fields (the parent's included), whether a global.
-const CLASSES: &[(&str, &str, &[(&str, F)])] = &[
+/// An event class: its name, its parent's, and its fields (the parent's included).
+type EventClass = (&'static str, &'static str, &'static [(&'static str, F)]);
+
+/// The event classes.
+const CLASSES: &[EventClass] = &[
     ("UIEvent", "Event", UI),
     ("MouseEvent", "UIEvent", MOUSE),
     ("PointerEvent", "MouseEvent", POINTER),
@@ -261,7 +291,11 @@ const CLASSES: &[(&str, &str, &[(&str, F)])] = &[
         "Event",
         &[("persisted", F::Bool(false))],
     ),
-    ("BeforeUnloadEvent", "Event", &[]),
+    (
+        "BeforeUnloadEvent",
+        "Event",
+        &[("returnValue", F::Text(""))],
+    ),
     (
         "StorageEvent",
         "Event",
@@ -291,10 +325,31 @@ const CLASSES: &[(&str, &str, &[(&str, F)])] = &[
             ("blockedURI", F::Text("")),
         ],
     ),
+    (
+        "NavigateEvent",
+        "Event",
+        &[
+            ("navigationType", F::Text("push")),
+            ("destination", F::Null),
+            ("canIntercept", F::Bool(false)),
+            ("userInitiated", F::Bool(false)),
+            ("hashChange", F::Bool(false)),
+            ("signal", F::Null),
+            ("formData", F::Null),
+            ("downloadRequest", F::Null),
+            ("info", F::Undefined),
+            ("hasUAVisualTransition", F::Bool(false)),
+        ],
+    ),
+    (
+        "NavigationCurrentEntryChangeEvent",
+        "Event",
+        &[("navigationType", F::Null), ("from", F::Null)],
+    ),
 ];
 
 const MODIFIER_METHODS: &[Method] = &[("getModifierState", 1, |this, args, cx| {
-    let key = super::arg_string(args, 0, cx)?;
+    let key = arg_text(args, 0, cx)?;
     let field = match key.as_str() {
         "Control" => "ctrlKey",
         "Shift" => "shiftKey",
@@ -308,17 +363,30 @@ const MODIFIER_METHODS: &[Method] = &[("getModifierState", 1, |this, args, cx| {
 })];
 
 pub fn install(context: &mut Context) -> JsResult<()> {
+    register_base_events(context)?;
+    define_event_classes(context)?;
+    install_mouse_events(context)?;
+    install_keyboard_and_ui_events(context)?;
+    install_unload_event(context)?;
+    install_hooks(context);
+    Ok(())
+}
+
+fn register_base_events(context: &mut Context) -> JsResult<()> {
     let classes = verve::dom_events::classes(context)?;
     {
+        let world = verve::current_world(context);
         let state = shared(context);
         let mut state = state.borrow_mut();
         state
             .classes
-            .insert("EventTarget", classes.event_target.clone());
-        state.classes.insert("Event", classes.event.clone());
+            .insert((world, "EventTarget"), classes.event_target.clone());
         state
             .classes
-            .insert("CustomEvent", classes.custom_event.clone());
+            .insert((world, "Event"), classes.event.clone());
+        state
+            .classes
+            .insert((world, "CustomEvent"), classes.custom_event.clone());
     }
     // The runtime's own events beside those, for the document to fire too.
     for name in [
@@ -334,15 +402,20 @@ pub fn install(context: &mut Context) -> JsResult<()> {
                 .get(js_string!("prototype"), context)?
                 .as_object();
             if let Some(prototype) = prototype {
+                let world = verve::current_world(context);
                 shared(context)
                     .borrow_mut()
                     .classes
-                    .insert(name, (constructor, prototype));
+                    .insert((world, name), (constructor, prototype));
             }
         }
     }
+    Ok(())
+}
+
+fn define_event_classes(context: &mut Context) -> JsResult<()> {
     for (name, parent, fields) in CLASSES {
-        let parent = shared(context).borrow().class(parent).expect("made first");
+        let parent = crate::state::class_of(context, parent).expect("made first");
         let methods: &[Method] = if fields.iter().any(|(f, _)| *f == "ctrlKey") {
             MODIFIER_METHODS
         } else {
@@ -355,10 +428,11 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             fields,
             methods,
         )?;
+        let world = verve::current_world(context);
         shared(context)
             .borrow_mut()
             .classes
-            .insert(name, made.clone());
+            .insert((world, name), made.clone());
         context.register_global_property(
             JsString::from(*name),
             made.0,
@@ -366,8 +440,12 @@ pub fn install(context: &mut Context) -> JsResult<()> {
                 | boa_engine::property::Attribute::CONFIGURABLE,
         )?;
     }
+    Ok(())
+}
+
+fn install_mouse_events(context: &mut Context) -> JsResult<()> {
     // `event.x` and `event.y` are `clientX` and `clientY`.
-    let mouse = shared(context).borrow().prototype("MouseEvent");
+    let mouse = crate::state::class_prototype(context, "MouseEvent");
     super::extend_prototype(
         context,
         &mouse,
@@ -402,7 +480,11 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             ),
         ],
     )?;
-    let keyboard = shared(context).borrow().prototype("KeyboardEvent");
+    Ok(())
+}
+
+fn install_keyboard_and_ui_events(context: &mut Context) -> JsResult<()> {
+    let keyboard = crate::state::class_prototype(context, "KeyboardEvent");
     for (key, value) in [
         ("DOM_KEY_LOCATION_STANDARD", 0),
         ("DOM_KEY_LOCATION_LEFT", 1),
@@ -411,7 +493,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     ] {
         keyboard.set(JsString::from(key), value, false, context)?;
     }
-    let ui = shared(context).borrow().prototype("UIEvent");
+    let ui = crate::state::class_prototype(context, "UIEvent");
     super::extend_prototype(
         context,
         &ui,
@@ -423,8 +505,36 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         })],
         &[],
     )?;
-    verve::dom_events::set_event_parent(context, parent);
     Ok(())
+}
+
+fn install_unload_event(context: &mut Context) -> JsResult<()> {
+    // `returnValue` of a `BeforeUnloadEvent` is a `DOMString` a handler may set: any text but the
+    // empty one keeps the page (`false` is `"false"`), as the idiom in Electron's documentation
+    // has it.
+    let unload = crate::state::class_prototype(context, "BeforeUnloadEvent");
+    super::extend_prototype(
+        context,
+        &unload,
+        &[],
+        &[(
+            "returnValue",
+            Some(|this, _, _| verve::dom_events::field_value(this, "returnValue")),
+            Some(|this, args, cx| {
+                let value = arg(args, 0).to_string(cx)?;
+                verve::dom_events::set_field_value(this, "returnValue", value.into())?;
+                Ok(JsValue::undefined())
+            }),
+        )],
+    )?;
+    Ok(())
+}
+
+/// Tells a dispatch what a node's parent is and what a shadow tree hides.
+fn install_hooks(context: &mut Context) {
+    verve::dom_events::set_event_parent(context, parent);
+    let scope = verve::dom_events::EventScope { retarget, visible };
+    verve::dom_events::set_event_scope(context, scope);
 }
 
 /// Whether `kind` bubbles and can be cancelled when the host dispatches it.
@@ -434,9 +544,8 @@ fn defaults(kind: &str) -> (bool, bool) {
         | "load" | "unload" | "scroll" | "scrollend" | "resize" | "toggle" | "close" | "play"
         | "pause" | "invalid" => (false, false),
         "input" | "change" | "focusin" | "focusout" | "select" | "selectionchange"
-        | "compositionend" | "pointercancel" | "gotpointercapture" | "lostpointercapture" => {
-            (true, false)
-        }
+        | "compositionend" | "pointercancel" | "gotpointercapture" | "lostpointercapture"
+        | "dragend" | "dragleave" => (true, false),
         _ => (true, true),
     }
 }
@@ -463,11 +572,31 @@ pub fn fire_event(
     init: &[(&str, JsValue)],
     trusted: bool,
 ) -> JsResult<(bool, JsObject)> {
+    fire_with(context, target, class, kind, init, trusted, |_, _| Ok(()))
+}
+
+/// [`fire_event`], with `prepare` given the event before it is dispatched: for what the event
+/// carries that is no field of its class.
+pub fn fire_with(
+    context: &mut Context,
+    target: &JsValue,
+    class: &str,
+    kind: &str,
+    init: &[(&str, JsValue)],
+    trusted: bool,
+    prepare: impl FnOnce(&mut Context, &JsObject) -> JsResult<()>,
+) -> JsResult<(bool, JsObject)> {
     let (bubbles, cancelable) = defaults(kind);
-    let dict = plain_object(context);
+    let dict = native::object(context);
     dict.set(js_string!("bubbles"), bubbles, false, context)?;
     dict.set(js_string!("cancelable"), cancelable, false, context)?;
-    dict.set(js_string!("composed"), true, false, context)?;
+    // What the page itself does (a load, a change) stays where it happened; what a person did
+    // crosses shadow boundaries.
+    let composed = !matches!(
+        kind,
+        "load" | "change" | "scroll" | "scrollend" | "select" | "toggle" | "invalid" | "cancel"
+    );
+    dict.set(js_string!("composed"), composed, false, context)?;
     if class != "Event" && class != "CustomEvent" {
         let view = context.global_object();
         dict.set(js_string!("view"), view, false, context)?;
@@ -475,13 +604,12 @@ pub fn fire_event(
     for (key, value) in init {
         dict.set(JsString::from(*key), value.clone(), false, context)?;
     }
-    let constructor = shared(context)
-        .borrow()
-        .class(class)
+    let constructor = crate::state::class_of(context, class)
         .map(|(c, _)| c)
-        .ok_or_else(|| super::type_error(format!("no event class {class}")))?;
-    let event = constructor.construct(&[text(kind), dict.into()], None, context)?;
+        .ok_or_else(|| type_error(format!("no event class {class}")))?;
+    let event = constructor.construct(&[js_text(kind), dict.into()], None, context)?;
     verve::dom_events::set_trusted(&event.clone().into(), trusted)?;
+    prepare(context, &event)?;
     let global = context.global_object();
     let previous = global.get(js_string!("event"), context)?;
     global.set(js_string!("event"), event.clone(), false, context)?;
@@ -505,32 +633,82 @@ pub fn fire_at(
 
 /// Whether `id` can take the focus: a field, a link, something with a `tabindex`, an editable
 /// region — enabled, and in the document.
-pub fn focusable(context: &Context, id: NodeId) -> bool {
-    read_dom(context, |dom| {
-        let Some(node) = dom.get(id) else {
-            return false;
-        };
-        if !dom.is_connected(id) || !node.is_element() {
-            return false;
+pub fn is_focusable(dom: &Dom, id: NodeId) -> bool {
+    let Some(node) = dom.get(id) else {
+        return false;
+    };
+    if !dom.is_connected(id) || !node.is_element() {
+        return false;
+    }
+    if node.attr("tabindex").is_some() || dom.editing_host(id) == Some(id) {
+        return true;
+    }
+    match node.tag() {
+        Some("input") => {
+            node.attr("type")
+                .is_none_or(|t| !t.eq_ignore_ascii_case("hidden"))
+                && !dom.is_disabled(id)
         }
-        if node.attr("tabindex").is_some()
-            || node.attr("contenteditable").is_some_and(|v| v != "false")
-        {
-            return true;
+        Some("select" | "textarea" | "button") => !dom.is_disabled(id),
+        Some("a" | "area") => node.attr("href").is_some(),
+        Some("iframe" | "summary") => true,
+        Some("audio" | "video") => node.attr("controls").is_some(),
+        _ => false,
+    }
+}
+
+/// Whether focus moving to `id` shows its ring (`:focus-visible`), as Chromium decides it: after
+/// the keyboard, or before any input, always; after the pointer, only for what takes text.
+fn shows_focus_ring(dom: &Dom, id: NodeId) -> bool {
+    match dom.last_input {
+        crate::input::LastInput::Pointer => takes_text(dom, id),
+        crate::input::LastInput::Keyboard | crate::input::LastInput::Nothing => true,
+    }
+}
+
+/// Whether `id` is a field a person types in, or an editing host.
+fn takes_text(dom: &Dom, id: NodeId) -> bool {
+    let tag = dom.get(id).and_then(|node| node.tag());
+    match tag {
+        Some("textarea") => true,
+        Some("input") => matches!(
+            super::element::input_type(dom, id).as_str(),
+            "text"
+                | "search"
+                | "tel"
+                | "url"
+                | "email"
+                | "password"
+                | "number"
+                | "date"
+                | "month"
+                | "week"
+                | "time"
+                | "datetime-local"
+        ),
+        _ => dom.editing_host(id) == Some(id),
+    }
+}
+
+/// The elements whose `:focus-within` differs between the focus being on `before` and on
+/// `after`: the two and the ancestors only one of them has. The ancestors both are below keep
+/// their state, and the document node matches no selector.
+fn focus_within_changed(dom: &Dom, before: Option<NodeId>, after: Option<NodeId>) -> Vec<NodeId> {
+    let chain = |node: Option<NodeId>| {
+        let mut chain = Vec::new();
+        let mut at = node.filter(|node| dom.exists(*node));
+        while let Some(node) = at {
+            chain.push(node);
+            at = dom.flat_parent(node);
         }
-        match node.tag() {
-            Some("input") => {
-                node.attr("type")
-                    .is_none_or(|t| !t.eq_ignore_ascii_case("hidden"))
-                    && node.attr("disabled").is_none()
-            }
-            Some("select" | "textarea" | "button") => node.attr("disabled").is_none(),
-            Some("a" | "area") => node.attr("href").is_some(),
-            Some("iframe" | "summary") => true,
-            Some("audio" | "video") => node.attr("controls").is_some(),
-            _ => false,
-        }
-    })
+        chain
+    };
+    let (old, new) = (chain(before), chain(after));
+    let changed = |node: &&NodeId| old.contains(node) != new.contains(node);
+    let held = old.iter().chain(&new).filter(changed);
+    held.filter(|node| **node != dom.document)
+        .copied()
+        .collect()
 }
 
 /// Focus moves to `id` (or away, with `None`), with the events that says.
@@ -543,10 +721,23 @@ pub fn set_focus_from(context: &mut Context, id: Option<NodeId>, trusted: bool) 
     if before == id {
         return Ok(());
     }
+    if let Some(before) = before.filter(|b| read_dom(context, |dom| dom.exists(*b))) {
+        crate::ime::end_for_blur(context, before)?;
+    }
+    // `:focus-within` styles an element by where the focus is below it: when a sheet has such a
+    // rule, the ancestors that only one of the two elements has (not the ones both are below,
+    // which keep the state they had) are restyled too.
+    let widen = shared(context).borrow().focus_within;
     with_dom(context, |dom| {
         dom.focused = id;
+        dom.focus_visible = id.is_some_and(|id| shows_focus_ring(dom, id));
         for node in [before, id].into_iter().flatten() {
             if dom.exists(node) {
+                dom.mark(node);
+            }
+        }
+        if widen {
+            for node in focus_within_changed(dom, before, id) {
                 dom.mark(node);
             }
         }
@@ -647,6 +838,127 @@ fn radio_group(dom: &crate::dom::Dom, id: NodeId) -> Vec<NodeId> {
         })
         .collect()
 }
+/// What a click did to a checkbox or radio before it was heard: the tick of each box of the
+/// group (a radio's group is all its buttons) and whether the checkbox was in the middle state.
+type Ticked = (Vec<(NodeId, bool)>, bool);
+
+/// The tick a click gives `node` before the click event, as HTML's legacy-pre-activation behaviour
+/// has it: a checkbox is toggled and leaves the middle state (a radio has none), a radio is
+/// checked. The click event hears the new state; a prevented click gives the old one back.
+fn tick(context: &mut Context, node: NodeId, kind: Activation) -> Ticked {
+    let radio = kind == Activation::Radio;
+    let (was, dash) = read_dom(context, |dom| {
+        let group: Vec<(NodeId, bool)> = if radio {
+            radio_group(dom, node)
+                .into_iter()
+                .map(|n| (n, dom.get(n).is_some_and(|x| x.checked)))
+                .collect()
+        } else {
+            vec![(node, dom.get(node).is_some_and(|x| x.checked))]
+        };
+        (group, dom.get(node).is_some_and(|x| x.indeterminate))
+    });
+    let on = radio || !was.iter().any(|(n, checked)| *n == node && *checked);
+    set_checked(context, node, on);
+    if !radio && dash {
+        with_dom(context, |dom| {
+            if let Some(found) = dom.get_mut(node) {
+                found.indeterminate = false;
+            }
+            dom.mark(node);
+        });
+    }
+    (was, dash)
+}
+
+/// What happens to a checkbox or radio once its click was heard: a prevented click puts the ticks
+/// and the middle state back, and one that changed the tick fires `input` and then `change`.
+fn untick_or_fire(
+    context: &mut Context,
+    activator: NodeId,
+    (was, dash): Ticked,
+    allowed: bool,
+    trusted: bool,
+) -> JsResult<()> {
+    if !allowed {
+        with_dom(context, |dom| {
+            for (node, checked) in &was {
+                if let Some(n) = dom.get_mut(*node) {
+                    n.checked = *checked;
+                }
+            }
+            if let Some(n) = dom.get_mut(activator) {
+                n.indeterminate = dash;
+            }
+            dom.mark(activator);
+        });
+        return Ok(());
+    }
+    let changed = read_dom(context, |dom| {
+        dom.get(activator).is_some_and(|n| {
+            was.iter()
+                .find(|(x, _)| *x == activator)
+                .is_none_or(|(_, c)| *c != n.checked)
+        })
+    });
+    if changed {
+        fire_at(context, activator, "Event", "input", &[], trusted)?;
+        fire_at(context, activator, "Event", "change", &[], trusted)?;
+    }
+    Ok(())
+}
+
+/// What a click does beyond its event: the behaviour of the element it lands on, or in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activation {
+    Checkbox,
+    Radio,
+    Submit,
+    Reset,
+    File,
+    Picker,
+    Label,
+    Summary,
+    Link,
+}
+
+/// The element whose activation behaviour runs for a click on `id`: the target, or what it is
+/// inside.
+fn activator_of(dom: &Dom, id: NodeId) -> Option<(NodeId, Activation)> {
+    let mut at = Some(id);
+    while let Some(node) = at {
+        let n = dom.get(node);
+        let kind = match n.and_then(|n| n.tag()) {
+            Some("input") => match crate::bind::element::input_type(dom, node).as_str() {
+                "checkbox" => Some(Activation::Checkbox),
+                "radio" => Some(Activation::Radio),
+                "submit" | "image" => Some(Activation::Submit),
+                "reset" => Some(Activation::Reset),
+                "file" => Some(Activation::File),
+                "color" | "date" | "time" | "datetime-local" => Some(Activation::Picker),
+                _ => None,
+            },
+            Some("button") => match dom
+                .get_attr(node, "type")
+                .map(|t| t.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("button") => None,
+                Some("reset") => Some(Activation::Reset),
+                _ => Some(Activation::Submit),
+            },
+            Some("label") => Some(Activation::Label),
+            Some("summary") => Some(Activation::Summary),
+            Some("a") if n.is_some_and(|n| n.attr("href").is_some()) => Some(Activation::Link),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            return Some((node, kind));
+        }
+        at = dom.parent(node);
+    }
+    None
+}
 
 /// A click on `id`: the `click` the DOM dispatches, with its activation behaviour — a box
 /// ticked first (and untouched again if the click was prevented), then its `input` and
@@ -661,161 +973,133 @@ pub fn click(
     let disabled = read_dom(context, |dom| {
         dom.get(id).is_some_and(|n| {
             matches!(n.tag(), Some("input" | "button" | "select" | "textarea"))
-                && n.attr("disabled").is_some()
+                && dom.is_disabled(id)
         })
     });
     if disabled {
         return Ok(false);
     }
-    // The element whose activation behaviour runs: the target, or what it is inside.
-    let (activator, kind) = read_dom(context, |dom| {
-        let mut at = Some(id);
-        while let Some(node) = at {
-            let n = dom.get(node);
-            let kind = match n.and_then(|n| n.tag()) {
-                Some("input") => match crate::bind::element::input_type(dom, node).as_str() {
-                    "checkbox" => Some("checkbox"),
-                    "radio" => Some("radio"),
-                    "submit" | "image" => Some("submit"),
-                    "reset" => Some("reset"),
-                    _ => None,
-                },
-                Some("button") => match dom
-                    .get_attr(node, "type")
-                    .map(|t| t.to_ascii_lowercase())
-                    .as_deref()
-                {
-                    Some("button") => None,
-                    Some("reset") => Some("reset"),
-                    _ => Some("submit"),
-                },
-                Some("label") => Some("label"),
-                Some("summary") => Some("summary"),
-                Some("a") if n.is_some_and(|n| n.attr("href").is_some()) => Some("link"),
-                _ => None,
-            };
-            if kind.is_some() {
-                return (Some(node), kind);
-            }
-            at = dom.parent(node);
-        }
-        (None, None)
-    });
+    let found = read_dom(context, |dom| activator_of(dom, id));
     // A checkbox's or radio's tick, before the click is heard.
-    let before = match kind {
-        Some("checkbox" | "radio") => {
-            let node = activator.expect("found");
-            let was = read_dom(context, |dom| {
-                let group: Vec<(NodeId, bool)> = if kind == Some("radio") {
-                    radio_group(dom, node)
-                        .into_iter()
-                        .map(|n| (n, dom.get(n).is_some_and(|x| x.checked)))
-                        .collect()
-                } else {
-                    vec![(node, dom.get(node).is_some_and(|x| x.checked))]
-                };
-                group
-            });
-            let on = if kind == Some("radio") {
-                true
-            } else {
-                !was.iter()
-                    .find(|(n, _)| *n == node)
-                    .is_some_and(|(_, c)| *c)
-            };
-            set_checked(context, node, on);
-            Some(was)
+    let before = match found {
+        Some((node, kind @ (Activation::Checkbox | Activation::Radio))) => {
+            Some(tick(context, node, kind))
         }
         _ => None,
     };
     let mut init: Vec<(&str, JsValue)> = vec![("detail", 1.into())];
     init.extend(props.iter().cloned());
     let allowed = fire_at(context, id, "PointerEvent", "click", &init, trusted)?;
-    let Some(activator) = activator else {
+    let Some((activator, kind)) = found else {
         return Ok(allowed);
     };
     match kind {
-        Some("checkbox" | "radio") => {
-            let was = before.unwrap_or_default();
-            if !allowed {
-                // Prevented: as it was.
-                with_dom(context, |dom| {
-                    for (node, checked) in &was {
-                        if let Some(n) = dom.get_mut(*node) {
-                            n.checked = *checked;
-                        }
-                    }
-                });
-            } else {
-                let changed = read_dom(context, |dom| {
-                    dom.get(activator).is_some_and(|n| {
-                        was.iter()
-                            .find(|(x, _)| *x == activator)
-                            .is_none_or(|(_, c)| *c != n.checked)
-                    })
-                });
-                if changed {
-                    fire_at(context, activator, "Event", "input", &[], trusted)?;
-                    fire_at(context, activator, "Event", "change", &[], trusted)?;
-                }
-            }
+        Activation::Checkbox | Activation::Radio => {
+            untick_or_fire(
+                context,
+                activator,
+                before.unwrap_or_default(),
+                allowed,
+                trusted,
+            )?;
         }
         _ if !allowed => {}
-        Some("submit") if read_dom(context, |dom| dom.is_connected(activator)) => {
+        Activation::Submit if read_dom(context, |dom| dom.is_connected(activator)) => {
             let form = form_of(context, activator);
             if let Some(form) = form {
                 submit(context, form, Some(activator))?;
             }
         }
-        Some("reset") => {
+        // The chooser opens for a person's click and for a script's inside a person's activation,
+        // not for one from a timer without it (Electron 39.8.10, `p32f/act`).
+        Activation::File if trusted || crate::state::shared(context).borrow().has_activation() => {
+            crate::controls::file_input::ask(context, activator);
+        }
+        // Opens for the same clicks as the file chooser: a person's, or a script's in an activation.
+        Activation::Picker
+            if trusted || crate::state::shared(context).borrow().has_activation() =>
+        {
+            crate::controls::picker::ask(context, activator);
+        }
+        Activation::Reset => {
             if let Some(form) = form_of(context, activator) {
                 let form = wrap(context, form);
                 super::call_method(&form, "reset", &[], context)?;
             }
         }
-        Some("label") => {
-            let control = read_dom(context, |dom| {
-                crate::bind::element::label_control(dom, activator)
-            });
-            // A click already on the control (or inside it) is the control's own.
-            if let Some(control) =
-                control.filter(|c| !read_dom(context, |dom| dom.contains(*c, id)))
-            {
-                if focusable(context, control) {
-                    set_focus_from(context, Some(control), trusted)?;
-                }
-                click(context, control, props, trusted)?;
-            }
-        }
-        Some("summary") => {
-            let details = read_dom(context, |dom| {
-                dom.parent(activator)
-                    .filter(|p| dom.get(*p).and_then(|n| n.tag()) == Some("details"))
-            });
-            if let Some(details) = details {
-                with_dom(context, |dom| {
-                    if dom.get_attr(details, "open").is_some() {
-                        dom.remove_attr(details, "open")
-                    } else {
-                        dom.set_attr(details, "open", "")
-                    }
-                });
-                fire_at(context, details, "Event", "toggle", &[], trusted)?;
-            }
-        }
-        Some("link") => {
-            let href = read_dom(context, |dom| dom.get_attr(activator, "href")).unwrap_or_default();
-            let resolved = shared(context)
-                .borrow()
-                .url
-                .join(&href)
-                .map(|u| u.to_string())
-                .unwrap_or(href);
-            super::window::navigate(context, &resolved, false)?;
-        }
+        Activation::Label => press_label_control(context, activator, id, props, trusted)?,
+        Activation::Summary => toggle_details(context, activator, trusted)?,
+        Activation::Link => follow_link(context, activator)?,
         _ => {}
     }
     Ok(allowed)
+}
+
+/// A click on a label (or inside it, at `id`) that did not land on its control: focuses the control
+/// and clicks it.
+fn press_label_control(
+    context: &mut Context,
+    label: NodeId,
+    id: NodeId,
+    props: &[(&str, JsValue)],
+    trusted: bool,
+) -> JsResult<()> {
+    let control = read_dom(context, |dom| {
+        crate::bind::element::label_control(dom, label)
+    });
+    // A click already on the control (or inside it) is the control's own.
+    if let Some(control) = control.filter(|c| !read_dom(context, |dom| dom.contains(*c, id))) {
+        if read_dom(context, |dom| is_focusable(dom, control)) {
+            set_focus_from(context, Some(control), trusted)?;
+        }
+        click(context, control, props, trusted)?;
+    }
+    Ok(())
+}
+
+/// A click on a `<summary>`: its `<details>` opens or closes, and `toggle` is heard.
+fn toggle_details(context: &mut Context, summary: NodeId, trusted: bool) -> JsResult<()> {
+    let details = read_dom(context, |dom| {
+        dom.parent(summary)
+            .filter(|p| dom.get(*p).and_then(|n| n.tag()) == Some("details"))
+    });
+    if let Some(details) = details {
+        with_dom(context, |dom| {
+            if dom.get_attr(details, "open").is_some() {
+                dom.remove_attr(details, "open")
+            } else {
+                dom.set_attr(details, "open", "")
+            }
+        });
+        fire_at(context, details, "Event", "toggle", &[], trusted)?;
+    }
+    Ok(())
+}
+
+/// A click on a link: a download, a new window or a navigation, by its `download` and `target`.
+fn follow_link(context: &mut Context, link: NodeId) -> JsResult<()> {
+    let href = read_dom(context, |dom| dom.get_attr(link, "href")).unwrap_or_default();
+    let resolved = shared(context)
+        .borrow()
+        .url
+        .join(&href)
+        .map(|u| u.to_string())
+        .unwrap_or(href);
+    let target = read_dom(context, |dom| dom.get_attr(link, "target")).unwrap_or_default();
+    let download = read_dom(context, |dom| dom.get_attr(link, "download"));
+    if let Some(name) = download {
+        let filename = (!name.is_empty()).then_some(name);
+        let request = crate::Request::Download {
+            url: resolved,
+            filename,
+        };
+        shared(context).borrow_mut().requests.push(request);
+    } else if super::window::opens_elsewhere(&target) {
+        super::window::open_window(context, &resolved, &target)?;
+    } else {
+        super::window::navigate(context, &resolved, false)?;
+    }
+    Ok(())
 }
 
 fn form_of(context: &Context, id: NodeId) -> Option<NodeId> {
@@ -990,10 +1274,10 @@ pub const WINDOW_EVENTS: &[&str] = &[
 /// Puts the handler properties on the element and document prototypes and the window.
 pub fn install_handlers(context: &mut Context) -> JsResult<()> {
     for owner in ["HTMLElement", "SVGElement", "MathMLElement", "Document"] {
-        let prototype = shared(context).borrow().prototype(owner);
+        let prototype = crate::state::class_prototype(context, owner);
         verve::dom_events::handler_accessors(context, &prototype, HANDLER_EVENTS)?;
     }
-    let window = shared(context).borrow().prototype("Window");
+    let window = crate::state::class_prototype(context, "Window");
     verve::dom_events::handler_accessors(context, &window, HANDLER_EVENTS)?;
     verve::dom_events::handler_accessors(context, &window, WINDOW_EVENTS)?;
     let _ = MODIFIERS;

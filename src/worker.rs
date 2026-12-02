@@ -10,25 +10,25 @@
 //! out on its page's.
 //!
 //! The script comes from a `blob:` address — `URL.createObjectURL(new Blob([code]))`, how
-//! bundles ship their workers — or a `data:` one.
+//! bundles ship their workers — a `data:` one, a `file:` one on a `file:` page, or, when the
+//! host set [`crate::Runtime::set_worker_host`], an address of the page's own origin that the
+//! host fetches (`app://`, `https://`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use boa_engine::{
-    Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
-    js_string,
+    Context, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string,
     native_function::NativeFunctionPointer,
-    object::{
-        FunctionObjectBuilder,
-        builtins::{JsArray, JsArrayBuffer, JsDate, JsMap, JsSet, JsUint8Array},
-    },
+    object::{FunctionObjectBuilder, builtins::JsArray},
     property::{Attribute, PropertyDescriptor},
 };
 
+use crate::clone::{Cloned, entries};
+use crate::native::{arg, function, type_error};
 use crate::{Level, Runtime, shared};
 
 /// A worker, as its page holds it: the way to its thread, and what came back from it.
@@ -46,282 +46,8 @@ pub(crate) struct WorkerSlot {
 /// A worker's side of its messages, kept in its own runtime: what it sent, and whether it closed.
 #[derive(Default)]
 pub(crate) struct Port {
-    pub outbox: Vec<JsValue>,
+    pub outbox: Vec<Cloned>,
     pub closed: bool,
-}
-
-fn arg(args: &[JsValue], at: usize) -> JsValue {
-    args.get(at).cloned().unwrap_or_default()
-}
-
-fn type_error(message: impl Into<String>) -> JsError {
-    JsNativeError::typ().with_message(message.into()).into()
-}
-
-fn function(
-    context: &mut Context,
-    name: &str,
-    length: usize,
-    f: NativeFunctionPointer,
-) -> JsObject {
-    FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(f))
-        .name(JsString::from(name))
-        .length(length)
-        .build()
-        .into()
-}
-
-// ─── A value between threads ────────────────────────────────────────────────────────────────
-
-/// A value copied out of a realm into memory no realm owns, so it can cross to another thread:
-/// what a page and its worker send each other. Objects are numbered in the order they were
-/// first met, and met again they are [`Cloned::Seen`] — cycles and shared parts come out as
-/// they went in.
-#[derive(Debug)]
-pub(crate) enum Cloned {
-    Undefined,
-    Null,
-    Bool(bool),
-    Number(f64),
-    /// UTF-16, as JavaScript keeps it: a lone surrogate crosses as it is.
-    String(Vec<u16>),
-    BigInt(String),
-    Date(f64),
-    Buffer(Vec<u8>),
-    /// A typed array or a view, made a `Uint8Array` on the other side.
-    Bytes(Vec<u8>),
-    Array(Vec<Cloned>),
-    Object(Vec<(Vec<u16>, Cloned)>),
-    /// An error: its own properties, with its name and message among them.
-    Error(Vec<(Vec<u16>, Cloned)>),
-    Map(Vec<(Cloned, Cloned)>),
-    Set(Vec<Cloned>),
-    Seen(usize),
-}
-
-/// `value`, out of `context`'s realm, as `structuredClone` copies it.
-pub(crate) fn clone_out(value: &JsValue, context: &mut Context) -> JsResult<Cloned> {
-    let mut seen = HashMap::new();
-    clone_value(value, context, &mut seen)
-}
-
-fn clone_value(
-    value: &JsValue,
-    from: &mut Context,
-    seen: &mut HashMap<JsObject, usize>,
-) -> JsResult<Cloned> {
-    if let Some(text) = value.as_string() {
-        return Ok(Cloned::String(text.iter().collect()));
-    }
-    let Some(source) = value.as_object() else {
-        if value.is_symbol() {
-            return Err(type_error("DataCloneError: a Symbol could not be cloned"));
-        }
-        if value.is_bigint() {
-            return Ok(Cloned::BigInt(
-                value.to_string(from)?.to_std_string_escaped(),
-            ));
-        }
-        if let Some(n) = value.as_number() {
-            return Ok(Cloned::Number(n));
-        }
-        if let Some(b) = value.as_boolean() {
-            return Ok(Cloned::Bool(b));
-        }
-        return Ok(if value.is_null() {
-            Cloned::Null
-        } else {
-            Cloned::Undefined
-        });
-    };
-    if let Some(at) = seen.get(&source) {
-        return Ok(Cloned::Seen(*at));
-    }
-    if source.is_callable() {
-        return Err(type_error("DataCloneError: a function could not be cloned"));
-    }
-    // Numbered before what is inside it, so what refers back to it finds it.
-    let number = seen.len();
-    seen.insert(source.clone(), number);
-    if let Ok(date) = JsDate::from_object(source.clone()) {
-        return Ok(Cloned::Date(
-            date.get_time(from)?.as_number().unwrap_or(f64::NAN),
-        ));
-    }
-    if let Ok(buffer) = JsArrayBuffer::from_object(source.clone()) {
-        return Ok(Cloned::Buffer(buffer.to_vec().unwrap_or_default()));
-    }
-    if let Some(bytes) = crate::encoding::bytes_of(value, from)? {
-        return Ok(Cloned::Bytes(bytes));
-    }
-    if let Ok(map) = JsMap::from_object(source.clone()) {
-        let mut pairs = Vec::new();
-        for pair in entries(&map.entries(from)?.into(), from)? {
-            let pair = entries(&pair, from)?;
-            let key = clone_value(pair.first().unwrap_or(&JsValue::undefined()), from, seen)?;
-            let item = clone_value(pair.get(1).unwrap_or(&JsValue::undefined()), from, seen)?;
-            pairs.push((key, item));
-        }
-        return Ok(Cloned::Map(pairs));
-    }
-    if let Ok(set) = JsSet::from_object(source.clone()) {
-        let mut items = Vec::new();
-        for item in entries(&set.values(from)?.into(), from)? {
-            items.push(clone_value(&item, from, seen)?);
-        }
-        return Ok(Cloned::Set(items));
-    }
-    if source.is_array() {
-        let array = JsArray::from_object(source.clone())?;
-        let length = array.length(from)?;
-        let mut items = Vec::with_capacity(length as usize);
-        for at in 0..length {
-            items.push(clone_value(&array.get(at, from)?, from, seen)?);
-        }
-        return Ok(Cloned::Array(items));
-    }
-    let keys_fn = from
-        .intrinsics()
-        .constructors()
-        .object()
-        .constructor()
-        .get(js_string!("keys"), from)?;
-    let keys = crate::call(
-        from,
-        &keys_fn,
-        &JsValue::undefined(),
-        std::slice::from_ref(value),
-    )?;
-    let error = source.is::<boa_engine::builtins::error::Error>();
-    let mut names: Vec<JsString> = Vec::new();
-    if let Some(keys) = keys.as_object() {
-        let keys = JsArray::from_object(keys.clone())?;
-        for at in 0..keys.length(from)? {
-            names.push(keys.get(at, from)?.to_string(from)?);
-        }
-    }
-    // An error keeps its name and message, which are not its own enumerable properties.
-    if error {
-        for key in [js_string!("name"), js_string!("message")] {
-            if !names.contains(&key) {
-                names.push(key);
-            }
-        }
-    }
-    let mut fields = Vec::with_capacity(names.len());
-    for name in names {
-        let item = source.get(name.clone(), from)?;
-        fields.push((name.iter().collect(), clone_value(&item, from, seen)?));
-    }
-    Ok(if error {
-        Cloned::Error(fields)
-    } else {
-        Cloned::Object(fields)
-    })
-}
-
-/// `cloned`, made again in `context`'s realm.
-pub(crate) fn clone_in(cloned: &Cloned, context: &mut Context) -> JsResult<JsValue> {
-    let mut made = Vec::new();
-    make(cloned, context, &mut made)
-}
-
-fn make(cloned: &Cloned, to: &mut Context, made: &mut Vec<JsObject>) -> JsResult<JsValue> {
-    Ok(match cloned {
-        Cloned::Undefined => JsValue::undefined(),
-        Cloned::Null => JsValue::null(),
-        Cloned::Bool(b) => (*b).into(),
-        Cloned::Number(n) => (*n).into(),
-        Cloned::String(units) => JsString::from(units.as_slice()).into(),
-        Cloned::BigInt(text) => {
-            boa_engine::JsBigInt::from_string(text).map_or(JsValue::undefined(), JsValue::from)
-        }
-        Cloned::Seen(at) => made
-            .get(*at)
-            .cloned()
-            .map_or(JsValue::undefined(), JsValue::from),
-        Cloned::Date(time) => {
-            let date = JsDate::new(to);
-            date.set_time(*time, to)?;
-            made.push(date.clone().into());
-            date.into()
-        }
-        Cloned::Buffer(bytes) => {
-            let buffer = JsUint8Array::from_iter(bytes.iter().copied(), to)?.buffer(to)?;
-            if let Some(object) = buffer.as_object() {
-                made.push(object.clone());
-            }
-            buffer
-        }
-        Cloned::Bytes(bytes) => {
-            let array = JsUint8Array::from_iter(bytes.iter().copied(), to)?;
-            made.push(array.clone().into());
-            array.into()
-        }
-        Cloned::Map(pairs) => {
-            let map = JsMap::new(to);
-            made.push(map.clone().into());
-            for (key, item) in pairs {
-                let key = make(key, to, made)?;
-                let item = make(item, to, made)?;
-                map.set(key, item, to)?;
-            }
-            map.into()
-        }
-        Cloned::Set(items) => {
-            let set = JsSet::new(to);
-            made.push(set.clone().into());
-            for item in items {
-                let item = make(item, to, made)?;
-                set.add(item, to)?;
-            }
-            set.into()
-        }
-        Cloned::Array(items) => {
-            let array = JsArray::new(to)?;
-            made.push(array.clone().into());
-            for item in items {
-                let item = make(item, to, made)?;
-                array.push(item, to)?;
-            }
-            array.into()
-        }
-        Cloned::Object(fields) | Cloned::Error(fields) => {
-            let object = match cloned {
-                Cloned::Error(_) => JsNativeError::error().into_opaque(to),
-                _ => JsObject::with_object_proto(to.intrinsics()),
-            };
-            made.push(object.clone());
-            for (name, item) in fields {
-                let item = make(item, to, made)?;
-                object.set(JsString::from(name.as_slice()), item, false, to)?;
-            }
-            object.into()
-        }
-    })
-}
-
-/// The items of an array or an iterator, as a list.
-fn entries(value: &JsValue, context: &mut Context) -> JsResult<Vec<JsValue>> {
-    let from = context
-        .intrinsics()
-        .constructors()
-        .array()
-        .constructor()
-        .get(js_string!("from"), context)?;
-    let list = crate::call(
-        context,
-        &from,
-        &JsValue::undefined(),
-        std::slice::from_ref(value),
-    )?;
-    let Some(list) = list.as_object() else {
-        return Ok(Vec::new());
-    };
-    let list = JsArray::from_object(list)?;
-    (0..list.length(context)?)
-        .map(|at| list.get(at, context))
-        .collect()
 }
 
 // ─── The worker's own realm ─────────────────────────────────────────────────────────────────
@@ -331,6 +57,13 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
     let mut runtime = Runtime::new();
     runtime.set_permissions(grant.permissions.clone());
     runtime.set_worker_permissions(grant.permissions);
+    // What a worker's own workers are, and the page's limits on modules: stated, never left to
+    // the realm's defaults, which are those of `verve run`.
+    runtime.set_workers_node(grant.node);
+    runtime.set_local_modules(!grant.local_refused);
+    if !grant.node {
+        runtime.set_web_modules(true);
+    }
     for pem in &grant.trusted {
         let _ = runtime.add_trusted_certificates(pem);
     }
@@ -364,9 +97,10 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
         context,
     )?;
     let functions: [(&str, usize, NativeFunctionPointer); 5] = [
-        ("postMessage", 1, |_, args, cx| {
+        ("postMessage", 2, |_, args, cx| {
+            let cloned = Cloned::from_value(&arg(args, 0), cx)?;
             if let Some(port) = shared(cx).port.borrow_mut().as_mut() {
-                port.outbox.push(arg(args, 0));
+                port.outbox.push(cloned);
             }
             Ok(JsValue::undefined())
         }),
@@ -392,16 +126,41 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
         let function = function(context, name, length, f);
         context.register_global_property(JsString::from(name), function, Attribute::all())?;
     }
+    if grant.node {
+        let require = runtime.global_require();
+        runtime.context().register_global_property(
+            js_string!("require"),
+            require,
+            Attribute::all(),
+        )?;
+    } else {
+        take_node_globals(runtime.context())?;
+    }
     Ok(runtime)
+}
+
+/// Takes [`crate::NODE_GLOBALS`] off a worker without Node: a realm made by [`Runtime::new`]
+/// has them, and a worker that has them has `process` to reach the rest with.
+fn take_node_globals(context: &mut Context) -> JsResult<()> {
+    let global = context.global_object();
+    for name in crate::NODE_GLOBALS {
+        global.delete_property_or_throw(JsString::from(name), context)?;
+    }
+    Ok(())
 }
 
 fn add_listener(target: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let kind = arg(args, 0).to_string(context)?.to_std_string_escaped();
     let listener = arg(args, 1);
-    if kind != "message" || !listener.is_callable() {
+    let key = match kind.as_str() {
+        "message" => js_string!("__listeners"),
+        "error" => js_string!("__error_listeners"),
+        _ => return Ok(JsValue::undefined()),
+    };
+    if !listener.is_callable() {
         return Ok(JsValue::undefined());
     }
-    if let Some(list) = target.get(js_string!("__listeners"), context)?.as_object() {
+    if let Some(list) = target.get(key, context)?.as_object() {
         JsArray::from_object(list)?.push(listener, context)?;
     }
     Ok(JsValue::undefined())
@@ -412,8 +171,14 @@ fn remove_listener(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let kind = arg(args, 0).to_string(context)?.to_std_string_escaped();
     let listener = arg(args, 1);
-    let Some(list) = target.get(js_string!("__listeners"), context)?.as_object() else {
+    let key = match kind.as_str() {
+        "message" => js_string!("__listeners"),
+        "error" => js_string!("__error_listeners"),
+        _ => return Ok(JsValue::undefined()),
+    };
+    let Some(list) = target.get(key.clone(), context)?.as_object() else {
         return Ok(JsValue::undefined());
     };
     let kept: Vec<JsValue> = entries(&list.into(), context)?
@@ -421,7 +186,7 @@ fn remove_listener(
         .filter(|l| *l != listener)
         .collect();
     let fresh = JsArray::from_iter(kept, context);
-    target.set(js_string!("__listeners"), fresh, false, context)?;
+    target.set(key, fresh, false, context)?;
     Ok(JsValue::undefined())
 }
 
@@ -454,6 +219,38 @@ fn dispatch_message(target: &JsObject, data: JsValue, context: &mut Context) {
     }
 }
 
+/// A plain `Event` of type `error` on the `Worker` `target`, heard by its `onerror` and its
+/// `error` listeners (what Chromium fires when the script did not load; Electron 39.8.10).
+fn dispatch_error(target: &JsObject, context: &mut Context) {
+    let Ok(event) = crate::dom_events::new_event(context, "error") else {
+        return;
+    };
+    // The `Worker` is the event's target and current target, and the host made it (trusted).
+    crate::dom_events::address_event(&event, &target.clone().into());
+    let mut handlers = Vec::new();
+    if let Ok(handler) = target.get(js_string!("onerror"), context)
+        && handler.is_callable()
+    {
+        handlers.push(handler);
+    }
+    if let Ok(list) = target.get(js_string!("__error_listeners"), context)
+        && let Ok(list) = entries(&list, context)
+    {
+        handlers.extend(list);
+    }
+    for handler in handlers {
+        if let Err(error) = crate::call(
+            context,
+            &handler,
+            &target.clone().into(),
+            &[event.clone().into()],
+        ) {
+            crate::report(context, &error);
+        }
+    }
+    crate::dom_events::finish_event(&event);
+}
+
 // ─── The worker's thread ────────────────────────────────────────────────────────────────────
 
 /// What a page says to its worker.
@@ -466,6 +263,8 @@ enum ToWorker {
 pub(crate) enum FromWorker {
     Message(Cloned),
     Console(Level, String),
+    /// The script never came (a failed fetch): the page's `Worker` hears an `error` event.
+    Failed(String),
     Closed,
 }
 
@@ -476,6 +275,8 @@ pub(crate) struct Progress {
     pending: AtomicUsize,
     /// When the worker's next timer is due, in milliseconds since the Unix epoch; 0 for none.
     next_timer: AtomicU64,
+    /// The page terminated the worker: a script still on its way is dropped when it arrives.
+    cancelled: std::sync::atomic::AtomicBool,
 }
 
 impl Progress {
@@ -484,6 +285,7 @@ impl Progress {
         Self {
             pending: AtomicUsize::new(1),
             next_timer: AtomicU64::new(0),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -514,6 +316,11 @@ struct Grant {
     code_cache_protection: crate::code_cache::Protection,
     trusted: Vec<Vec<u8>>,
     proxy: Option<crate::ProxyEnv>,
+    /// Whether the worker has Node: see [`crate::Runtime::set_workers_node`]. A worker without
+    /// it is granted no file and no `file:` module, and resolves modules as the web does.
+    node: bool,
+    /// Whether `file:` modules are refused in the worker.
+    local_refused: bool,
 }
 
 /// What a worker starts with: its name, its script and where it came from, and its grant.
@@ -560,6 +367,12 @@ fn worker_thread(
         runtime
             .load_esm(std::path::Path::new(&url), &script)
             .map(|promise| {
+                // A module whose graph does not load (a static import of what a worker may not
+                // have, say) is a worker that never ran: its page's `Worker` hears `error`.
+                let unloaded = matches!(
+                    promise.state(),
+                    boa_engine::builtins::promise::PromiseState::Rejected(_)
+                );
                 let rejected =
                     crate::native::function(runtime.context(), "", 1, |_, args, context| {
                         crate::report(context, &JsError::from_opaque(arg(args, 0)));
@@ -570,23 +383,30 @@ fn worker_thread(
                     boa_engine::object::builtins::JsFunction::from_object(rejected),
                     runtime.context(),
                 );
-                JsValue::undefined()
+                unloaded
             })
     } else {
         runtime
             .context()
             .eval(boa_engine::Source::from_bytes(&script).with_path(std::path::Path::new(&url)))
+            .map(|_| false)
             .map_err(|error| crate::describe(runtime.context(), &error))
     };
     runtime.run_microtasks();
-    if let Err(error) = evaluated {
+    if let Err(error) = &evaluated {
         let _ = out.send(FromWorker::Console(
             Level::Error,
-            format!("Uncaught (in worker) {error}"),
+            format!("[worker] Uncaught {error}"),
         ));
     }
     if !flush(&mut runtime, &out, &progress) {
         return;
+    }
+    // A module that did not load (a graph that failed to resolve or to link, a static import of
+    // what the worker may not have) or threw as it ran is heard by its page as an `error`
+    // event, as Chromium's `Worker` does. The worker stays, as one whose script threw does.
+    if module && !matches!(evaluated, Ok(false)) {
+        let _ = out.send(FromWorker::Failed("the module did not run".to_owned()));
     }
     drop(startup);
     loop {
@@ -612,7 +432,7 @@ fn worker_thread(
             match message {
                 ToWorker::Terminate => return,
                 ToWorker::Message(cloned) => {
-                    match clone_in(&cloned, runtime.context()) {
+                    match cloned.to_value(runtime.context()) {
                         Ok(data) => {
                             let global = runtime.context().global_object();
                             dispatch_message(&global, data, runtime.context());
@@ -668,19 +488,8 @@ fn flush(runtime: &mut Runtime, out: &Outbox, progress: &Progress) -> bool {
         .as_mut()
         .map(|p| (std::mem::take(&mut p.outbox), p.closed))
         .unwrap_or_default();
-    for message in outbox {
-        match clone_out(&message, runtime.context()) {
-            Ok(cloned) => {
-                let _ = out.send(FromWorker::Message(cloned));
-            }
-            Err(error) => {
-                let text = error.to_string();
-                let _ = out.send(FromWorker::Console(
-                    Level::Error,
-                    format!("[worker] {text}"),
-                ));
-            }
-        }
+    for cloned in outbox {
+        let _ = out.send(FromWorker::Message(cloned));
     }
     let next = runtime
         .next_due()
@@ -695,46 +504,285 @@ fn flush(runtime: &mut Runtime, out: &Outbox, progress: &Progress) -> bool {
 // ─── The page's side ────────────────────────────────────────────────────────────────────────
 
 /// The script a worker was made from: what a `blob:` address stands for, or a `data:` one.
+/// A `file:` script goes through [`local_script`].
 fn script_of(url: &str, context: &Context) -> Option<String> {
     if let Some(bytes) = shared(context).blobs.borrow().get(url) {
         return Some(String::from_utf8_lossy(bytes).into_owned());
     }
-    if let Ok(url) = url::Url::parse(url)
-        && url.scheme() == "file"
-        && let Ok(path) = crate::esm_resolve::file_path(&url)
-    {
-        return std::fs::read_to_string(path).ok();
-    }
-    let rest = url.strip_prefix("data:")?;
-    let (header, body) = rest.split_once(',')?;
-    if header.ends_with(";base64") {
-        let bytes = crate::encoding::unbase64(body)?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+    let parsed = url::Url::parse(url).ok()?;
+    let (_, bytes) = crate::encoding::data_url(&parsed).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The script of an address that is in hand: a `file:` one is read after the read permission is
+/// checked (a denied read throws `ERR_ACCESS_DENIED`, as the permission model does everywhere),
+/// `blob:` and `data:` ones are decoded. A script that cannot be had is not a throw: the
+/// `Worker` hears an `error` event, as Chromium's does (Electron 39.8.10).
+fn local_script(parsed: &url::Url, key: &str, context: &mut Context) -> JsResult<Script> {
+    let text = if parsed.scheme() == "file" {
+        let Ok(path) = crate::esm_resolve::file_path(parsed) else {
+            return Ok(Script::Refused(format!(
+                "'{parsed}' is no path of this machine"
+            )));
+        };
+        // A `file:` page without Node starts its workers as it loads its own scripts, and the
+        // origin rule has decided; any other realm (a worker's own workers included) is held
+        // to its grants.
+        if !shared(context).esm.loads_local_unchecked() {
+            crate::permission::read(context, &path)?;
+        }
+        crate::fs::sys::read_to_string(&crate::vfs::View::of(context), &path).ok()
     } else {
-        crate::esm_resolve::percent_decode(body).ok()
+        script_of(key, context)
+    };
+    Ok(text.map_or_else(
+        || Script::Refused(format!("the script at '{parsed}' cannot be read")),
+        Script::Text,
+    ))
+}
+
+/// The page's `Worker` hears that its script never came, and that the worker is over; one the
+/// page terminated meanwhile hears nothing.
+fn tell_failure(out: &Outbox, progress: &Progress, reason: &str) {
+    progress.pending.fetch_sub(1, Ordering::SeqCst);
+    if progress.cancelled.load(Ordering::SeqCst) {
+        return;
+    }
+    let _ = out.send(FromWorker::Failed(reason.to_owned()));
+    let _ = out.send(FromWorker::Closed);
+}
+
+/// A worker whose thread is not running yet: the thread starts when its script is in hand, and
+/// not at all if the page terminated the worker first.
+struct Start {
+    launch: Launch,
+    inbox: Receiver<ToWorker>,
+    out: Sender<FromWorker>,
+    progress: Arc<Progress>,
+}
+
+impl Start {
+    /// Starts the thread with `script`; a worker the page already terminated never runs. A
+    /// thread that cannot be had is a script that did not come: the `Worker` hears an `error`.
+    fn run(self, script: String) {
+        let Self {
+            mut launch,
+            inbox,
+            out,
+            progress,
+        } = self;
+        if progress.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+        launch.script = script;
+        let thread_name = if launch.name.is_empty() {
+            "worker".to_owned()
+        } else {
+            format!("worker {}", launch.name)
+        };
+        let failed = Outbox {
+            out: out.clone(),
+            wake: launch.wake.clone(),
+        };
+        let counted = Arc::clone(&progress);
+        let spawned = std::thread::Builder::new()
+            .name(thread_name)
+            .stack_size(WORKER_STACK)
+            .spawn(move || {
+                crate::set_thread_stack(WORKER_STACK);
+                worker_thread(launch, inbox, out, progress)
+            });
+        if let Err(error) = spawned {
+            tell_failure(
+                &failed,
+                &counted,
+                &format!("no thread to run it on ({error})"),
+            );
+        }
+    }
+
+    /// The script did not come: the page's `Worker` gets an `error` event and nothing runs.
+    fn fail(self, reason: &str) {
+        let out = Outbox {
+            out: self.out,
+            wake: self.launch.wake,
+        };
+        tell_failure(&out, &self.progress, reason);
     }
 }
 
+/// Where a worker's script comes from.
+enum Script {
+    /// In hand: a `blob:` or `data:` address, or a file read now.
+    Text(String),
+    /// At the host's own address (`app://`, `https://`): fetched through its hook, later.
+    Hosted(url::Url, crate::WorkerSource),
+    /// Never fetched: the worker's `error` event says why, the way Chromium's does for a script
+    /// that cannot be had (a `file:` page asking for a web address).
+    Refused(String),
+}
+
+/// A `SecurityError` as Chromium words it for a script of another origin than the page's.
+fn cross_origin(script: &str, origin: &str, context: &mut Context) -> JsError {
+    crate::dom_events::dom_exception_error(
+        context,
+        &format!(
+            "Failed to construct 'Worker': Script at '{script}' cannot be accessed from origin '{origin}'."
+        ),
+        "SecurityError",
+    )
+}
+
+/// What `url` asks for, as the page at `document` has it. Chromium throws at once for what the
+/// page may never load (`SecurityError`), and the host decides what an origin is and which are
+/// the same: its own schemes are standard or opaque. A page with no address, or no host hook
+/// (`verve run`), takes only what is in hand: `blob:`, `data:` and `file:` addresses.
+fn resolve_script(
+    url: &str,
+    module: bool,
+    context: &mut Context,
+) -> JsResult<(Script, Option<url::Url>)> {
+    let host = shared(context).worker_host.borrow().clone();
+    let document = host.as_ref().and_then(|host| (host.document)());
+    let parsed = match &document {
+        Some(base) => base.join(url).map_err(|_| {
+            crate::dom_events::dom_exception_error(
+                context,
+                &format!("Failed to construct 'Worker': '{url}' is not a valid URL."),
+                "SyntaxError",
+            )
+        })?,
+        None => match url::Url::parse(url) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return match script_of(url, context) {
+                    Some(text) => Ok((Script::Text(text), None)),
+                    None => Err(not_a_script(url)),
+                };
+            }
+        },
+    };
+    let scheme = parsed.scheme().to_owned();
+    // A `blob:` address is found by the text it was made with.
+    let key = if url::Url::parse(url).is_ok() {
+        url
+    } else {
+        parsed.as_str()
+    };
+    if matches!(scheme.as_str(), "data" | "blob") {
+        return Ok((local_script(&parsed, key, context)?, Some(parsed)));
+    }
+    let (Some(host), Some(document)) = (host, document) else {
+        // No host to fetch from: only what is in hand, and a file only past the permission, and
+        // never where the realm refuses local files (a worker of a page that is not a local one).
+        if scheme == "file" {
+            if shared(context).esm.refuses_local() {
+                // Chromium's `SecurityError` for a script of another origin, which a worker of a
+                // page that is not a local one cannot be said to have (Electron 39.8.10).
+                return Err(cross_origin(parsed.as_str(), "null", context));
+            }
+            return Ok((local_script(&parsed, key, context)?, Some(parsed)));
+        }
+        return Err(not_a_script(url));
+    };
+    let page_origin = (host.origin)(&document);
+    if scheme == "file" {
+        if document.scheme() != "file" {
+            return Err(cross_origin(parsed.as_str(), &page_origin, context));
+        }
+        return Ok((local_script(&parsed, key, context)?, Some(parsed)));
+    }
+    if module {
+        return Err(crate::native::coded_error(
+            context,
+            &format!(
+                "Failed to construct 'Worker': a module worker at '{parsed}' is not supported yet"
+            ),
+            "ERR_NOT_SUPPORTED",
+        ));
+    }
+    if document.scheme() == "file" {
+        let reason = format!("a page of a file cannot load the script at '{parsed}'");
+        return Ok((Script::Refused(reason), Some(parsed)));
+    }
+    if page_origin == "null" || (host.origin)(&parsed) != page_origin {
+        return Err(cross_origin(parsed.as_str(), &page_origin, context));
+    }
+    Ok((Script::Hosted(parsed.clone(), host.source), Some(parsed)))
+}
+
+fn not_a_script(url: &str) -> JsError {
+    type_error(format!(
+        "Worker: '{url}' is not a script here — a blob: or data: address is"
+    ))
+}
+
+/// What the page grants the workers it starts, as its embedder set it.
+fn grant_of(context: &Context) -> Grant {
+    let state = shared(context);
+    let network = state.network.borrow();
+    // The network is what the embedder granted workers; the disk and workers are the page's
+    // own, so a worker is no way around them — and a worker without Node has no disk at all,
+    // whatever the page's realm keeps for its preload.
+    let node = state.workers_node.get();
+    let disk = |access: &crate::FsAccess| {
+        if node {
+            access.clone()
+        } else {
+            crate::FsAccess::Only(Vec::new())
+        }
+    };
+    Grant {
+        permissions: crate::Permissions {
+            fs_read: disk(&network.permissions.fs_read),
+            fs_write: disk(&network.permissions.fs_write),
+            worker: network.permissions.worker,
+            ..network.worker_permissions.clone()
+        },
+        node,
+        // A worker is as local as its page, and a page that never said is not.
+        local_refused: state.esm.refuses_local() || (!node && !state.esm.local_stated()),
+        code_cache_protection: state.code_cache_protection.borrow().clone(),
+        trusted: network.trusted.clone(),
+        proxy: network.proxy.as_ref().map(|(env, _)| env.clone()),
+    }
+}
+
+/// The `Worker` object the page holds: listener lists, `onmessage`, `onerror` and its id.
+fn worker_object(this: &JsValue, id: u32, context: &mut Context) -> JsResult<JsObject> {
+    let object = JsObject::with_object_proto(context.intrinsics());
+    if let Some(constructor) = this.as_object() {
+        let prototype = constructor.get(js_string!("prototype"), context)?;
+        object.set_prototype(prototype.as_object());
+    }
+    let hidden = |value: JsValue, writable: bool| {
+        PropertyDescriptor::builder()
+            .value(value)
+            .writable(writable)
+            .enumerable(false)
+            .configurable(writable)
+    };
+    for key in [js_string!("__listeners"), js_string!("__error_listeners")] {
+        let list = JsArray::new(context)?;
+        object.define_property_or_throw(key, hidden(list.into(), true), context)?;
+    }
+    object.set(js_string!("onmessage"), JsValue::null(), false, context)?;
+    object.set(js_string!("onerror"), JsValue::null(), false, context)?;
+    object.define_property_or_throw(js_string!("__worker"), hidden(id.into(), false), context)?;
+    Ok(object)
+}
+
+/// `new Worker(url, { type, name })`.
 fn construct_worker(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     crate::permission::worker(context)?;
     let url = arg(args, 0).to_string(context)?.to_std_string_escaped();
-    if let Ok(parsed) = url::Url::parse(&url)
-        && parsed.scheme() == "file"
-        && let Ok(path) = crate::esm_resolve::file_path(&parsed)
-    {
-        crate::permission::read(context, &path)?;
-    }
-    let script = script_of(&url, context).ok_or_else(|| {
-        type_error(format!(
-            "Worker: '{url}' is not a script here — a blob: or data: address is"
-        ))
-    })?;
     let options = arg(args, 1);
     let kind = crate::native::get(&options, "type", context)?;
     let module = !kind.is_undefined() && crate::native::text_of(&kind, context)? == "module";
     if !kind.is_undefined() && !module && crate::native::text_of(&kind, context)? != "classic" {
         return Err(type_error("Worker type must be classic or module"));
     }
+    let (script, absolute) = resolve_script(&url, module, context)?;
     let name = match options.as_object() {
         Some(o) => o.get(js_string!("name"), context)?,
         None => JsValue::undefined(),
@@ -747,75 +795,43 @@ fn construct_worker(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
     let (to, inbox) = mpsc::channel();
     let (out, from) = mpsc::channel();
     let progress = Arc::new(Progress::starting());
-    let thread_progress = Arc::clone(&progress);
-    let grant = {
-        let state = shared(context);
-        let network = state.network.borrow();
-        // The network is what the embedder granted workers; the disk and workers are the
-        // page's own, so a worker is no way around them.
-        Grant {
-            permissions: crate::Permissions {
-                fs_read: network.permissions.fs_read.clone(),
-                fs_write: network.permissions.fs_write.clone(),
-                worker: network.permissions.worker,
-                ..network.worker_permissions.clone()
-            },
-            code_cache_protection: state.code_cache_protection.borrow().clone(),
-            trusted: network.trusted.clone(),
-            proxy: network.proxy.as_ref().map(|(env, _)| env.clone()),
-        }
+    // What names the script in a stack trace, and what a module worker's imports start from: the
+    // address the page resolved, and a `file:` module's path.
+    let named = match &absolute {
+        Some(found) if module && found.scheme() == "file" => crate::esm_resolve::file_path(found)
+            .map_or_else(|_| url.clone(), |p| p.to_string_lossy().into_owned()),
+        Some(found) => found.to_string(),
+        None => url.clone(),
     };
-    let wake = shared(context).wake.clone();
-    let thread_name = if name.is_empty() {
-        "worker".to_owned()
-    } else {
-        format!("worker {name}")
+    let launch = Launch {
+        name,
+        script: String::new(),
+        url: named,
+        module,
+        grant: grant_of(context),
+        wake: shared(context).wake.clone(),
     };
-    std::thread::Builder::new()
-        .name(thread_name)
-        .stack_size(WORKER_STACK)
-        .spawn(move || {
-            crate::set_thread_stack(WORKER_STACK);
-            let launch = Launch {
-                name,
-                script,
-                url,
-                module,
-                grant,
-                wake,
-            };
-            worker_thread(launch, inbox, out, thread_progress)
-        })
-        .map_err(|error| type_error(format!("Worker: no thread to run it on ({error})")))?;
-    let object = JsObject::with_object_proto(context.intrinsics());
-    if let Some(constructor) = this.as_object() {
-        let prototype = constructor.get(js_string!("prototype"), context)?;
-        object.set_prototype(prototype.as_object());
+    let start = Start {
+        launch,
+        inbox,
+        out,
+        progress: Arc::clone(&progress),
+    };
+    match script {
+        Script::Text(text) => start.run(text),
+        Script::Hosted(address, source) => source(
+            &address,
+            Box::new(move |fetched| match fetched {
+                Ok(text) => start.run(text),
+                Err(reason) => start.fail(&reason),
+            }),
+        ),
+        Script::Refused(reason) => start.fail(&reason),
     }
-    let listeners = JsArray::new(context)?;
-    object.define_property_or_throw(
-        js_string!("__listeners"),
-        PropertyDescriptor::builder()
-            .value(listeners)
-            .writable(true)
-            .enumerable(false)
-            .configurable(true),
-        context,
-    )?;
-    object.set(js_string!("onmessage"), JsValue::null(), false, context)?;
-    object.set(js_string!("onerror"), JsValue::null(), false, context)?;
     let state = shared(context);
     let id = state.next_timer.get();
     state.next_timer.set(id + 1);
-    object.define_property_or_throw(
-        js_string!("__worker"),
-        PropertyDescriptor::builder()
-            .value(id)
-            .writable(false)
-            .enumerable(false)
-            .configurable(false),
-        context,
-    )?;
+    let object = worker_object(this, id, context)?;
     state.workers.borrow_mut().push(WorkerSlot {
         id,
         object: object.clone(),
@@ -842,7 +858,7 @@ const WORKER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         let Some(id) = worker_id(this, cx)? else {
             return Ok(JsValue::undefined());
         };
-        let cloned = clone_out(&arg(args, 0), cx)?;
+        let cloned = Cloned::from_value(&arg(args, 0), cx)?;
         let state = shared(cx);
         let workers = state.workers.borrow();
         if let Some(slot) = workers.iter().find(|w| w.id == id && !w.closed) {
@@ -858,6 +874,7 @@ const WORKER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             let state = shared(cx);
             let mut workers = state.workers.borrow_mut();
             if let Some(slot) = workers.iter().find(|w| w.id == id) {
+                slot.progress.cancelled.store(true, Ordering::SeqCst);
                 let _ = slot.to.send(ToWorker::Terminate);
             }
             workers.retain(|w| w.id != id);
@@ -924,11 +941,19 @@ pub(crate) fn run_workers(page: &mut Context, deadline: Option<std::time::Instan
         busy = true;
         {
             match event {
-                FromWorker::Message(cloned) => match clone_in(&cloned, page) {
+                FromWorker::Message(cloned) => match cloned.to_value(page) {
                     Ok(data) => dispatch_message(&object, data, page),
                     Err(error) => crate::report(page, &error),
                 },
                 FromWorker::Console(level, text) => crate::console_line(page, level, text),
+                FromWorker::Failed(reason) => {
+                    crate::console_line(
+                        page,
+                        Level::Error,
+                        format!("Failed to load worker script: {reason}"),
+                    );
+                    dispatch_error(&object, page);
+                }
                 FromWorker::Closed => {
                     shared(page).workers.borrow_mut().retain(|w| w.id != id);
                 }
@@ -982,21 +1007,22 @@ pub(crate) fn alive(page: &Context) -> bool {
 /// Waits, up to `timeout`, until a worker that is working on a message has something for its
 /// page. Answers whether one has. For a host on a clock of its own — a test's — that has to
 /// let the workers' threads catch up.
+///
+/// A worker is at work while it has a message or its script to finish, or a timer that falls due
+/// before `timeout` is up: a message it answered by arming a timer is not done with yet.
 pub(crate) fn wait(page: &Context, timeout: Duration) -> bool {
     let started = std::time::Instant::now();
     loop {
+        // Whether any worker is at work is read before what it sent is gathered: a worker sends
+        // before it stops counting as at work, so one seen idle has already sent all it will.
+        let working = is_working(page, timeout.saturating_sub(started.elapsed()));
         gather(page);
-        let (heard, working) = {
-            let state = shared(page);
-            let workers = state.workers.borrow();
-            (
-                workers.iter().any(|w| !w.heard.is_empty()),
-                workers
-                    .iter()
-                    .any(|w| w.progress.pending.load(Ordering::SeqCst) > 0),
-            )
-        };
-        if heard {
+        if shared(page)
+            .workers
+            .borrow()
+            .iter()
+            .any(|w| !w.heard.is_empty())
+        {
             return true;
         }
         if !working || started.elapsed() >= timeout {
@@ -1004,6 +1030,18 @@ pub(crate) fn wait(page: &Context, timeout: Duration) -> bool {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Whether some worker has a message or its script to finish, or a timer due within `horizon`.
+fn is_working(page: &Context, horizon: Duration) -> bool {
+    let until = epoch_ms() + horizon.as_secs_f64() * 1000.;
+    shared(page).workers.borrow().iter().any(|w| {
+        w.progress.pending.load(Ordering::SeqCst) > 0
+            || match w.progress.next_timer.load(Ordering::SeqCst) {
+                0 => false,
+                at => at as f64 <= until,
+            }
+    })
 }
 
 pub fn install(context: &mut Context) -> JsResult<()> {

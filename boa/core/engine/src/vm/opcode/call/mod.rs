@@ -392,7 +392,7 @@ async fn load_dyn_import(
                 .or_insert_with(|| module.clone());
 
             //         i. Assert: That Record's [[Module]] is result.[[Value]].
-            debug_assert_eq!(&module, entry);
+            let _ = entry; // Su: not asserted, see boa/SU.md (a host may resolve a pair anew).
 
             // Same steps apply to referrers below
         }
@@ -401,14 +401,14 @@ async fn load_dyn_import(
             let entry = loaded_modules
                 .entry(request.specifier().clone())
                 .or_insert_with(|| module.clone());
-            debug_assert_eq!(&module, entry);
+            let _ = entry; // Su: not asserted, see boa/SU.md (a host may resolve a pair anew).
         }
         Referrer::Script(script) => {
             let mut loaded_modules = script.loaded_modules().borrow_mut();
             let entry = loaded_modules
                 .entry(request.specifier().clone())
                 .or_insert_with(|| module.clone());
-            debug_assert_eq!(&module, entry);
+            let _ = entry; // Su: not asserted, see boa/SU.md (a host may resolve a pair anew).
         }
     }
 

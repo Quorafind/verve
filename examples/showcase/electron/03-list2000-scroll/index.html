@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'" />
+  <title>Verve Showcase 03 — 2,000-Row List &amp; Scroll</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="hud">
+    <div class="hud-title">2,000-Row List Layout &amp; Scroll</div>
+    <div class="hud-stats">
+      <span>Build + layout: <strong id="build-ms">—</strong></span>
+      <span>Scroll height: <strong id="scroll-h">—</strong></span>
+      <span>scrollTop: <strong id="scroll-y">0 px</strong></span>
+      <span>FPS: <strong id="fps">—</strong></span>
+      <button id="auto-scroll" type="button">Auto Scroll Test</button>
+    </div>
+  </header>
+  <main id="viewport" class="viewport">
+    <div id="rows" class="rows"></div>
+  </main>
+  <script src="renderer.js"></script>
+</body>
+</html>

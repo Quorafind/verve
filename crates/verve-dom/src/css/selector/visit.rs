@@ -1,0 +1,209 @@
+//! Static selector traversal: collecting combinators, pseudo-classes, anchors, `[style]` reads,
+//! and sibling targets for incremental restyle reachability.
+
+use super::{Combinator, Compound, Pseudo, Selector};
+
+/// What [`Selector::visit`] meets.
+pub(in crate::css) enum Visit<'a> {
+    /// The combinator a compound is joined to the one on its left by.
+    Combinator(Combinator),
+    /// How a relative selector (inside `:has()`) is joined to the element `:has()` is on.
+    Relative(Combinator),
+    Pseudo(&'a Pseudo),
+    /// A compound that is not the subject and has a pseudo-class whose answer is not on the
+    /// element (`:has()`, `:empty`, `:active`): when the answer moves, so can the style of the
+    /// elements the selector goes on to.
+    Anchor(&'a Compound),
+    /// A compound whose own element is evaluated against `:has(...)` (directly or through a
+    /// single-compound `:not()`/`:is()`/`:where()`/`:host()`/`::slotted()`).
+    HasSubject(&'a Compound),
+    /// A compound whose own element is evaluated against `:empty`.
+    EmptySubject(&'a Compound),
+    /// A selector reads the `style` attribute (`[style]`, `[style*=...]`, etc.).
+    StyleAttr,
+    /// A sibling element on the right side of a `+` or `~` combinator (`None` shape matches any
+    /// element), with its optional direct parent shape (when bounded by `>`) and whether only the
+    /// immediate next sibling is reached.
+    SiblingTarget {
+        shape: Option<&'a Compound>,
+        parent: Option<&'a Compound>,
+        next_only: bool,
+    },
+}
+
+impl Selector {
+    /// Calls `f` with everything the selector reads beside the element it is about, those
+    /// inside `:is()`, `:not()`, `:where()`, `:has()`, `:host()`, `::slotted()` and
+    /// `:nth-child(of …)` too; its second argument is whether it is inside a `:has()`. `subject`
+    /// is whether the selector is about the element the rule styles, not one it is reached from.
+    pub(in crate::css) fn visit(
+        &self,
+        subject: bool,
+        in_has: bool,
+        f: &mut dyn FnMut(Visit<'_>, bool),
+    ) {
+        self.visit_covered(subject, in_has, false, (false, false), f);
+    }
+
+    fn emit_sibling_target(
+        &self,
+        at: usize,
+        compound: &Compound,
+        combinator: Combinator,
+        nested: bool,
+        f: &mut dyn FnMut(Visit<'_>, bool),
+    ) {
+        if nested {
+            f(
+                Visit::SiblingTarget {
+                    shape: None,
+                    parent: None,
+                    next_only: false,
+                },
+                false,
+            );
+            return;
+        }
+        let mut left = at;
+        while left + 1 < self.parts.len()
+            && matches!(
+                self.parts[left].1,
+                Combinator::Next | Combinator::Subsequent
+            )
+        {
+            left += 1;
+        }
+        let next_only = matches!(combinator, Combinator::Next) && left == at + 1;
+        let parent = (self.parts[left].1 == Combinator::Child && left + 1 < self.parts.len())
+            .then(|| &self.parts[left + 1].0);
+        f(
+            Visit::SiblingTarget {
+                shape: Some(compound),
+                parent,
+                next_only,
+            },
+            false,
+        );
+    }
+
+    fn visit_covered(
+        &self,
+        subject: bool,
+        in_has: bool,
+        nested: bool,
+        (covered_has, covered_empty): (bool, bool),
+        f: &mut dyn FnMut(Visit<'_>, bool),
+    ) {
+        if let Some(relative) = self.relative {
+            f(Visit::Relative(relative), in_has);
+        }
+        for (at, (compound, combinator)) in self.parts.iter().enumerate() {
+            let subject = subject && at == 0;
+            f(Visit::Combinator(*combinator), in_has);
+            if compound
+                .attrs
+                .iter()
+                .any(|attr| attr.name.eq_ignore_ascii_case("style"))
+            {
+                f(Visit::StyleAttr, in_has);
+            }
+            if !in_has && matches!(combinator, Combinator::Next | Combinator::Subsequent) {
+                self.emit_sibling_target(at, compound, *combinator, nested, f);
+            }
+            if !subject && !in_has && compound.reads_state() {
+                f(Visit::Anchor(compound), in_has);
+            }
+            if !in_has && !covered_has && compound.reads_self(|p| matches!(p, Pseudo::Has(_))) {
+                f(Visit::HasSubject(compound), in_has);
+            }
+            if !in_has && !covered_empty && compound.reads_self(|p| matches!(p, Pseudo::Empty)) {
+                f(Visit::EmptySubject(compound), in_has);
+            }
+            for pseudo in &compound.pseudo {
+                f(Visit::Pseudo(pseudo), in_has);
+                match pseudo {
+                    Pseudo::Has(list) => list
+                        .0
+                        .iter()
+                        .for_each(|inner| inner.visit_covered(true, true, true, (true, true), f)),
+                    Pseudo::Not(list)
+                    | Pseudo::Is(list)
+                    | Pseudo::Where(list)
+                    | Pseudo::Host(Some(list))
+                    | Pseudo::Slotted(list) => {
+                        for inner in &list.0 {
+                            let same_element = !in_has && inner.parts.len() == 1;
+                            inner.visit_covered(
+                                subject,
+                                in_has,
+                                true,
+                                (covered_has || same_element, covered_empty || same_element),
+                                f,
+                            );
+                        }
+                    }
+                    Pseudo::Nth { of: Some(list), .. } | Pseudo::HostContext(list) => {
+                        for inner in &list.0 {
+                            inner.visit_covered(subject, in_has, true, (false, false), f);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(in crate::css) fn says(&self, f: &dyn Fn(&Pseudo) -> bool) -> bool {
+        self.parts.iter().any(|(compound, _)| {
+            compound.pseudo.iter().any(|p| {
+                f(p) || match p {
+                    Pseudo::Not(list)
+                    | Pseudo::Is(list)
+                    | Pseudo::Where(list)
+                    | Pseudo::Has(list) => list.says(f),
+                    Pseudo::Nth { of: Some(list), .. } => list.says(f),
+                    _ => false,
+                }
+            })
+        })
+    }
+}
+
+impl Compound {
+    /// Whether this compound directly evaluates a pseudo matching `pred` on the same element
+    /// (including through single-compound `:not()`/`:is()`/`:where()`/`:host()`/`::slotted()`).
+    fn reads_self(&self, pred: fn(&Pseudo) -> bool) -> bool {
+        self.pseudo.iter().any(|pseudo| {
+            pred(pseudo)
+                || match pseudo {
+                    Pseudo::Not(list)
+                    | Pseudo::Is(list)
+                    | Pseudo::Where(list)
+                    | Pseudo::Host(Some(list))
+                    | Pseudo::Slotted(list) => list
+                        .0
+                        .iter()
+                        .any(|inner| inner.parts.len() == 1 && inner.parts[0].0.reads_self(pred)),
+                    _ => false,
+                }
+        })
+    }
+
+    /// Whether the compound, or a list in it, has a `:has()`, `:empty` or `:active`.
+    fn reads_state(&self) -> bool {
+        self.pseudo.iter().any(|pseudo| match pseudo {
+            Pseudo::Has(_) | Pseudo::Empty | Pseudo::Active => true,
+            Pseudo::Not(list)
+            | Pseudo::Is(list)
+            | Pseudo::Where(list)
+            | Pseudo::Nth { of: Some(list), .. }
+            | Pseudo::Host(Some(list))
+            | Pseudo::HostContext(list)
+            | Pseudo::Slotted(list) => list
+                .0
+                .iter()
+                .any(|inner| inner.parts.iter().any(|(part, _)| part.reads_state())),
+            _ => false,
+        })
+    }
+}

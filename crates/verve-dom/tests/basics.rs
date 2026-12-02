@@ -229,3 +229,77 @@ fn markup_is_read_into_the_document_and_dom_parser_makes_documents() {
         );
     });
 }
+
+#[test]
+fn remove_attribute_node_removes_the_attribute_and_answers_it() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let out = page.eval(
+            r#"
+            const el = document.createElement('div');
+            el.setAttribute('a', '1'); el.setAttribute('b', '2');
+            const first = el.attributes[0];
+            const gone = el.removeAttributeNode(first);
+            let n = 0;
+            while (el.attributes.length) { el.removeAttributeNode(el.attributes[0]); n++; }
+            let err = 'none';
+            try { el.removeAttributeNode(gone); } catch (e) { err = e.name; }
+            [gone.name, gone.value, n, el.hasAttributes(), err].join('|')
+            "#,
+        );
+        assert_eq!(out, "a|1|1|false|NotFoundError");
+    });
+}
+
+#[test]
+fn remove_attribute_node_takes_only_an_attr_of_this_element() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let out = page.eval(
+            r#"
+            const kind = (f) => { try { f(); return 'none'; } catch (e) { return e.name; } };
+            const a = document.createElement('div'), b = document.createElement('div');
+            a.setAttribute('x', '1'); b.setAttribute('x', '2');
+            const other = kind(() => a.removeAttributeNode(b.getAttributeNode('x')));
+            const fake = kind(() => a.removeAttributeNode({ name: 'x' }));
+            const nothing = kind(() => a.removeAttributeNode(null));
+            const fresh = kind(() => a.removeAttributeNode(document.createAttribute('x')));
+            const forged = kind(() => a.removeAttributeNode(Object.assign(Object.create(Object.getPrototypeOf(a.getAttributeNode('x'))), { name: 'x', __owner: a })));
+            const mine = a.getAttributeNode('x');
+            const back = a.removeAttributeNode(mine);
+            [other, fake, nothing, fresh, forged, back === mine, back.ownerElement === null,
+             a.hasAttribute('x'), b.getAttribute('x'), kind(() => a.removeAttributeNode(mine))].join('|')
+            "#,
+        );
+        assert_eq!(
+            out,
+            "NotFoundError|TypeError|TypeError|NotFoundError|TypeError|true|true|false|2|NotFoundError"
+        );
+    });
+}
+
+#[test]
+fn remove_attribute_node_refuses_an_attr_of_an_attribute_that_was_removed_and_set_again() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let out = page.eval(
+            r#"
+            const el = document.createElement('div');
+            el.setAttribute('x', '1');
+            const stale = el.getAttributeNode('x');
+            const same = el.getAttributeNode('X');
+            el.setAttribute('x', '1b');
+            const stillThere = (() => { try { return el.removeAttributeNode(same).value; } catch (e) { return e.name; } })();
+            el.setAttribute('x', '2');
+            const again = el.getAttributeNode('x');
+            el.removeAttribute('x');
+            el.setAttribute('x', '3');
+            const outcome = (() => { try { el.removeAttributeNode(stale); return 'removed'; } catch (e) { return e.name; } })();
+            [stillThere, outcome, el.getAttribute('x'), again.value].join('|')
+            "#,
+        );
+        // Electron 39.8.10: an `Attr` of an attribute that was removed is a NotFoundError, and a
+        // new attribute of the same name is another one.
+        assert_eq!(out, "1|NotFoundError|3|2");
+    });
+}

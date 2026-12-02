@@ -10,11 +10,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use boa_engine::object::WeakJsObject;
+use boa_engine::object::builtins::JsFunction;
 use boa_engine::{Context, JsObject, JsValue};
 
-use crate::css::{Environment, MediaQuery, Origin, Sheet, Styler};
+use crate::bind::custom::Registry;
+use crate::bind::fonts::Fonts;
+use crate::bind::slot::Slots;
+use crate::css::{AnimationStore, Environment, MediaQuery, Origin, Sheet, Styler};
 use crate::dom::{Dom, NodeId};
 use crate::{Rect, Request, StorageBackend};
+use verve::WorldId;
 
 pub type Shared = Rc<RefCell<State>>;
 
@@ -22,6 +27,8 @@ pub type Shared = Rc<RefCell<State>>;
 pub struct SheetRecord {
     pub owner: SheetOwner,
     pub sheet: Sheet,
+    /// The tree it applies in: the document, or a shadow root's.
+    pub tree: NodeId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,10 +37,18 @@ pub enum SheetOwner {
     UserAgent,
     /// One the embedder added, by the name it gave.
     Embedder(String),
+    /// One the embedder added as the user's own (`webFrame.insertCSS` with `cssOrigin: 'user'`):
+    /// in the cascade between the user agent's and the page's.
+    User(String),
     /// A `<style>` element in the document.
     Element(NodeId),
     /// A `new CSSStyleSheet()` adopted by the document, by its number.
     Adopted(u32),
+    /// A `<link rel=stylesheet>` in the document.
+    Link(NodeId),
+    /// A sheet the `<link>`'s `@import`s, by its path of positions (an import of an import
+    /// extends its importer's): an import comes before the sheet that imports it.
+    Import(NodeId, Vec<usize>),
 }
 
 /// An observer, and what it watches.
@@ -41,6 +56,8 @@ pub struct ObserverRecord {
     pub id: u32,
     pub watch: Watch,
     pub object: WeakJsObject,
+    /// The world the observer was made in: its records are made, and it is told, there.
+    pub world: verve::WorldId,
     /// 只有待交付记录临时保活观察者和记录引用的节点。
     pub kept: Vec<JsObject>,
     pub transient: Vec<(NodeId, MutationOptions)>,
@@ -87,16 +104,44 @@ pub enum FrameClock {
     Host,
 }
 
+/// A `finished` promise that has not been settled, and how to settle it.
+pub struct Pending {
+    pub promise: JsObject,
+    pub resolve: JsFunction,
+    pub reject: JsFunction,
+}
+
+/// What the realm keeps of an animation's object. While the animation is in the store with its
+/// `finished` unsettled the object is held, since a script may have let go of it and the promise
+/// it made must still settle; once settled only a weak reference is kept, and the record goes
+/// when the object does.
+pub struct AnimationRecord {
+    pub object: WeakJsObject,
+    /// The object, while `finished` waits.
+    pub held: Option<JsObject>,
+    pub finished: Option<Pending>,
+    /// How `finished` was settled.
+    pub outcome: Option<crate::css::AnimationOutcome>,
+    /// Milliseconds into its effect where it last ended or was cancelled.
+    pub ended_at: f64,
+}
+
 pub struct State {
     pub dom: Dom,
     pub url: url::Url,
     pub title_fallback: String,
-    /// Each node's object, held without keeping it alive.
-    pub wrappers: HashMap<NodeId, WeakJsObject>,
+    /// The embedder's custom schemes: which have an origin and which are secure.
+    pub schemes: crate::schemes::Schemes,
+    /// What the window's `navigator` was given (user agent, language), for a world made later.
+    pub navigator: (Option<String>, Option<String>),
+    /// Each node's object in each world, held without keeping it alive.
+    pub wrappers: HashMap<(WorldId, NodeId), WeakJsObject>,
     /// The parent each object was linked to (see `bind::node::relink`).
-    pub links: HashMap<NodeId, NodeId>,
-    /// The classes made, by name: constructor and prototype.
-    pub classes: HashMap<&'static str, (JsObject, JsObject)>,
+    pub links: HashMap<(WorldId, NodeId), NodeId>,
+    /// The classes each world made, by name: constructor and prototype.
+    pub classes: HashMap<(WorldId, &'static str), (JsObject, JsObject)>,
+    /// How many worlds there are: the page's, and the isolated ones made for it.
+    pub worlds: WorldId,
     pub sheets: Vec<SheetRecord>,
     /// Moves when a sheet comes, goes or changes.
     pub sheets_key: u64,
@@ -107,15 +152,75 @@ pub struct State {
     pub env: Environment,
     /// Each `new CSSStyleSheet()`'s rules, by its number; and which the document adopted.
     pub constructed_sheets: HashMap<u32, Vec<String>>,
-    pub adopted_sheets: Vec<(u32, JsObject)>,
+    /// What each tree (a document, or a shadow root) adopted, by the tree's root.
+    pub adopted: BTreeMap<NodeId, Vec<(u32, JsObject)>>,
     /// Where the drawer last painted each node it measured.
     pub rects: HashMap<NodeId, Rect>,
+    /// Works `rects` out again when a script reads them after the document changed, if a layout
+    /// provider is installed ([`crate::Document::set_layout_provider`]).
+    pub layout_hook: Option<Rc<dyn Fn()>>,
+    /// Answers the boxes of a range of text, if the page's layout can
+    /// ([`crate::Document::set_range_provider`]).
+    pub range_hook: Option<crate::layout_provider::RangeHook>,
+    /// Answers the text position under a point, if the page's layout can
+    /// ([`crate::Document::set_position_provider`]).
+    pub position_hook: Option<crate::layout_provider::PositionHook>,
+    /// Answers the element painted topmost under a point, if the page's layout can
+    /// ([`crate::Document::set_hit_provider`]).
+    pub hit_hook: Option<crate::layout_provider::HitHook>,
+    /// Answers `client*` and `offset*` of an element, if the page's layout can
+    /// ([`crate::Document::set_geometry_provider`]).
+    pub geometry_hook: Option<crate::layout_provider::GeometryHook>,
+    /// Answers single-node box, geometry, fragment and scroll-extent queries on demand
+    /// ([`crate::Document::set_box_query_provider`]).
+    pub box_query_hook: Option<crate::layout_provider::BoxQueryHook>,
+    /// Whether `offsetParent` is resolved from DOM and computed styles along the ancestor chain
+    /// without forcing layout ([`crate::Document::set_style_offset_parent`]).
+    pub style_offset_parent: bool,
+    /// Answers the value bytes of a text field under a point, if the page's layout can
+    /// ([`crate::Document::set_field_position_provider`]).
+    pub field_hook: Option<crate::layout_provider::FieldHook>,
+    /// The provider of [`crate::Document::list_rows`].
+    pub list_hook: Option<crate::layout_provider::ListHook>,
+    /// The on-demand SVG box provider ([`crate::Document::set_svg_provider`]).
+    pub svg_hook: Option<crate::layout_provider::SvgHook>,
+    /// Takes the bytes of a font a page declared, if the page's text can use them
+    /// ([`crate::Document::set_font_provider`]).
+    pub font_hook: Option<crate::window_state::FontHook>,
+    /// `[scrollWidth, scrollHeight]` of each box, as the provider last worked them out.
+    pub scroll_extents: HashMap<NodeId, [f32; 2]>,
+    /// The revision and viewport the provider last laid the document out for.
+    pub laid: Option<(u64, (f32, f32))>,
+    /// A scroll moved the boxes since the provider last put their rects here: what reads a rect
+    /// (`getBoundingClientRect`, a hit test, an intersection) has the provider place them again,
+    /// and what does not (`scrollTop`, `client*`, `offset*`, an engine query) is right as it is.
+    pub rects_stale: bool,
     pub scroll_offsets: HashMap<NodeId, [f32; 2]>,
     pub requests: Vec<Request>,
+    /// The `FileList` each file input last answered `files` with, until its files change.
+    pub file_lists: HashMap<NodeId, JsObject>,
+    /// What editing keeps between calls: the undo histories and the composition.
+    pub editing: crate::editing::EditState,
+    /// The selection's revision the page was last told of, and whether telling it is queued.
+    pub selection_seen: u64,
+    pub selection_queued: bool,
     pub media: crate::media::MediaStore,
+    /// The pixels and objects of the page's canvases.
+    #[cfg(feature = "canvas")]
+    pub canvas: crate::canvas::CanvasStore,
+    /// The images the page has bytes for, and what each `<img>` names.
+    pub images: crate::canvas::ImageStore,
     pub local: BTreeMap<String, String>,
     pub session: BTreeMap<String, String>,
     pub storage: Option<Box<dyn StorageBackend>>,
+    /// The embedder's cookie jar, which `document.cookie` goes to when there is one.
+    pub cookies: Option<Rc<dyn crate::CookieBackend>>,
+    /// The embedder's answers to the permissions a page uses, and the questions it has yet to
+    /// answer.
+    pub permissions: Option<Rc<dyn crate::PermissionBackend>>,
+    pub permissions_pending: crate::bind::permissions::Pending,
+    /// The clipboard reads the shell has yet to answer.
+    pub clipboard: crate::bind::clipboard::Pending,
     pub observers: Vec<ObserverRecord>,
     /// A microtask is queued to deliver mutation records.
     pub mutation_queued: bool,
@@ -123,33 +228,94 @@ pub struct State {
     pub frames: Vec<(u32, JsValue)>,
     /// The timer that runs the next frame, on [`FrameClock::Timer`].
     pub frame_timer: Option<u32>,
+    /// Every transition and animation the document runs.
+    pub animations: AnimationStore,
+    /// The objects of the animations a script has been handed, by animation.
+    pub animation_records: HashMap<u32, AnimationRecord>,
+    /// The time of the last frame, in milliseconds.
+    pub now: f64,
+    /// Whether any sheet has a `:focus-within` rule, as the last cascade saw the sheets.
+    pub focus_within: bool,
+    /// The revision of the arena a frame was last asked for at.
+    pub woken: u64,
     /// Every `matchMedia` list a script still holds, and whether it matched when last asked.
     pub media_lists: Vec<(WeakJsObject, MediaQuery, bool)>,
-    pub shadow_roots: HashMap<NodeId, (NodeId, bool)>,
-    pub shadow_hosts: HashMap<NodeId, NodeId>,
-    pub custom_elements: Vec<(String, JsObject)>,
-    pub custom_nodes: HashSet<NodeId>,
-    pub custom_waiting: Vec<(String, JsValue)>,
+    pub slots: Slots,
+    pub custom: Registry,
     pub template_contents: HashMap<NodeId, NodeId>,
+    /// Cached same-origin `contentWindow` objects for hosted `about:blank` iframe subdocuments.
+    pub iframe_windows: HashMap<NodeId, JsObject>,
+    /// Blank `<iframe>` elements awaiting their initial `about:blank` `load` event.
+    pub pending_iframe_loads: Vec<NodeId>,
+    pub iframe_load_queued: bool,
     pub fullscreen: Option<NodeId>,
+    pub fonts: Fonts,
+    /// Whether the window is out of sight (minimized, hidden): `document.hidden`.
+    pub hidden: bool,
+    /// Whether the window has the keyboard: `document.hasFocus()`.
+    pub window_focused: bool,
+    /// When a person last pressed, released or typed: transient activation, which lets a script
+    /// write the clipboard for a few seconds ([`State::has_activation`], set by
+    /// `Document::activate`). Menu and keybinding commands do not need it.
+    pub activation: Option<std::time::Instant>,
+    /// The input whose pop-up (colour, date, time) a click asked for, until the shell takes it.
+    pub picker_open: Option<NodeId>,
+    /// Whether the keydown being handled did something besides type (see `Document::key_down_unhandled`).
+    pub key_acted: bool,
+    /// What each text field can be taken back to (Ctrl+Z).
+    pub field_history: HashMap<crate::NodeId, crate::controls::field_undo::FieldHistory>,
+    /// The rectangles of the lines an inline box is broken over, as the drawer reported them;
+    /// `getClientRects` answers these over the one border box.
+    pub fragments: HashMap<NodeId, Vec<crate::Rect>>,
+    /// The boxes inside inline SVGs in the drawings' own pixels, as the layout reported them.
+    pub svg_boxes: HashMap<NodeId, crate::Rect>,
     /// The history's entries: `pushState`'s states and their addresses, and where it stands.
     pub history: Vec<(JsValue, String)>,
     pub history_at: usize,
+    /// Every address the document has had since it loaded. A script or handler compiled under
+    /// one of them is still the document's own: `pushState`, `replaceState` and a fragment change
+    /// move the address, and `replaceState` takes the old one out of the history.
+    pub addresses: Vec<String>,
+    /// `base_url()` for the document as it was at a revision: (revision, address, base).
+    base_cache: std::cell::RefCell<Option<(u64, url::Url, url::Url)>>,
     pub next_id: u32,
     /// Moves when something outside the arena changed: a sheet, the viewport, the title.
     pub revision: u64,
+    /// The page's loading.
+    pub load: crate::load::Load,
 }
 
 impl State {
+    /// Whether a person pressed, released or typed within the last five seconds.
+    pub(crate) fn has_activation(&self) -> bool {
+        self.activation
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5))
+    }
+
+    /// Moves the document to the address `url`, as `pushState`, `replaceState` and a fragment
+    /// change do, and keeps it among [`State::addresses`].
+    pub fn move_to(&mut self, url: url::Url) {
+        let address = url.to_string();
+        if !self.addresses.contains(&address) {
+            self.addresses.push(address);
+        }
+        self.url = url;
+    }
+
+    #[allow(clippy::too_many_lines)]
     pub fn new(url: url::Url) -> Self {
         Self {
             dom: Dom::new(),
             history: vec![(JsValue::null(), url.to_string())],
+            addresses: vec![url.to_string()],
             url,
             title_fallback: String::new(),
+            schemes: crate::schemes::Schemes::default(),
+            navigator: (None, None),
             wrappers: HashMap::new(),
             links: HashMap::new(),
             classes: HashMap::new(),
+            worlds: 1,
             sheets: Vec::new(),
             sheets_key: 1,
             style_texts: Vec::new(),
@@ -157,31 +323,89 @@ impl State {
             styler: None,
             env: Environment::default(),
             constructed_sheets: HashMap::new(),
-            adopted_sheets: Vec::new(),
+            adopted: BTreeMap::new(),
             rects: HashMap::new(),
+            layout_hook: None,
+            range_hook: None,
+            geometry_hook: None,
+            box_query_hook: None,
+            style_offset_parent: false,
+            position_hook: None,
+            hit_hook: None,
+            field_hook: None,
+            list_hook: None,
+            svg_hook: None,
+            font_hook: None,
+            scroll_extents: HashMap::new(),
+            laid: None,
+            rects_stale: false,
             scroll_offsets: HashMap::new(),
             requests: Vec::new(),
+            file_lists: HashMap::new(),
+            editing: Default::default(),
+            selection_seen: 0,
+            selection_queued: false,
             media: crate::media::MediaStore::default(),
+            #[cfg(feature = "canvas")]
+            canvas: crate::canvas::CanvasStore::default(),
+            images: crate::canvas::ImageStore::default(),
             local: BTreeMap::new(),
             session: BTreeMap::new(),
             storage: None,
+            cookies: None,
+            permissions: None,
+            permissions_pending: crate::bind::permissions::Pending::default(),
+            clipboard: crate::bind::clipboard::Pending::default(),
             observers: Vec::new(),
             mutation_queued: false,
             frame_clock: FrameClock::Timer,
             frames: Vec::new(),
             frame_timer: None,
+            animations: AnimationStore::default(),
+            animation_records: HashMap::new(),
+            now: 0.,
+            focus_within: false,
+            woken: 0,
             media_lists: Vec::new(),
-            shadow_roots: HashMap::new(),
-            shadow_hosts: HashMap::new(),
-            custom_elements: Vec::new(),
-            custom_nodes: HashSet::new(),
-            custom_waiting: Vec::new(),
+            slots: Default::default(),
+            custom: Default::default(),
             template_contents: HashMap::new(),
+            iframe_windows: HashMap::new(),
+            pending_iframe_loads: Vec::new(),
+            iframe_load_queued: false,
             fullscreen: None,
+            fonts: Default::default(),
+            hidden: false,
+            window_focused: true,
+            activation: None,
+            picker_open: None,
+            key_acted: false,
+            field_history: HashMap::new(),
+            fragments: HashMap::new(),
+            svg_boxes: HashMap::new(),
             history_at: 0,
+            base_cache: Default::default(),
             next_id: 1,
             revision: 0,
+            load: Default::default(),
         }
+    }
+
+    /// What relative addresses resolve against: the first `<base href>`, else the document's own.
+    pub fn base_url(&self) -> url::Url {
+        if let Some((revision, url, base)) = &*self.base_cache.borrow()
+            && *revision == self.dom.revision
+            && *url == self.url
+        {
+            return base.clone();
+        }
+        let base = self.dom.query(self.dom.document, "base[href]");
+        let href = base.and_then(|node| self.dom.get_attr(node, "href"));
+        let base = href
+            .and_then(|href| self.url.join(href.trim()).ok())
+            .unwrap_or_else(|| self.url.clone());
+        *self.base_cache.borrow_mut() = Some((self.dom.revision, self.url.clone(), base.clone()));
+        base
     }
 
     pub fn id(&mut self) -> u32 {
@@ -194,20 +418,34 @@ impl State {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    pub fn class(&self, name: &str) -> Option<(JsObject, JsObject)> {
-        self.classes.get(name).cloned()
+    /// The revision and viewport a layout of the document is for.
+    pub fn layout_key(&self) -> (u64, (f32, f32)) {
+        (
+            self.dom.revision.wrapping_add(self.revision),
+            (self.env.width, self.env.height),
+        )
     }
 
-    pub fn prototype(&self, name: &str) -> JsObject {
+    pub fn class(&self, world: WorldId, name: &str) -> Option<(JsObject, JsObject)> {
+        self.classes.get(&(world, name)).cloned()
+    }
+
+    pub fn prototype(&self, world: WorldId, name: &str) -> JsObject {
         self.classes
-            .get(name)
+            .get(&(world, name))
             .map(|(_, p)| p.clone())
             .unwrap_or_else(|| panic!("the class {name} is installed"))
     }
 
+    /// Whether some world has an object for the node alive.
+    pub fn has_object(&self, id: NodeId) -> bool {
+        (0..self.worlds).any(|w| self.wrappers.get(&(w, id)).is_some_and(|o| o.is_alive()))
+    }
+
     /// Reads the `<style>` elements and the adopted sheets again, when what they hold changed:
-    /// answers whether the cascade's sheets changed.
+    /// answers whether the cascade's effective sheets changed.
     pub fn read_style_elements(&mut self) -> bool {
+        let pruned_effective = self.prune_links();
         let revision = self.dom.styles_revision();
         let found = if self.style_revision == Some(revision) {
             None
@@ -216,49 +454,229 @@ impl State {
         };
         self.style_revision = Some(revision);
         // A `<style>` in a document a script made (`DOMParser`) is no sheet of the window's.
-        let adopted: Vec<(u32, String)> = self
-            .adopted_sheets
-            .iter()
-            .filter_map(|(id, _)| self.constructed_sheets.get(id).map(|r| (*id, r.join("\n"))))
-            .collect();
-        let known_adopted: Vec<(u32, String)> = self
-            .sheets
-            .iter()
-            .filter_map(|r| match r.owner {
-                SheetOwner::Adopted(id) => Some((id, r.sheet.source().to_owned())),
-                _ => None,
-            })
-            .collect();
+        let adopted = self.adopted_texts();
+        let adopted_same = self.adopted_matches(&adopted);
         if found
             .as_ref()
             .is_none_or(|found| *found == self.style_texts)
-            && adopted == known_adopted
+            && adopted_same
         {
-            return false;
+            if pruned_effective {
+                self.sheets_changed();
+            }
+            return pruned_effective;
         }
+        let effective_before = self.effective_sheets();
         let found = found.unwrap_or_else(|| self.style_texts.clone());
-        self.sheets
-            .retain(|r| !matches!(r.owner, SheetOwner::Element(_) | SheetOwner::Adopted(_)));
-        for (id, text) in &found {
+        self.replace_dynamic_sheets(&found, adopted);
+        self.style_texts = found;
+        self.order_sheets();
+        let effective_changed = pruned_effective || effective_before != self.effective_sheets();
+        if effective_changed {
+            self.sheets_changed();
+        }
+        effective_changed
+    }
+
+    fn adopted_texts(&self) -> Vec<(u32, String, NodeId)> {
+        if self.adopted.is_empty() {
+            return Vec::new();
+        }
+        self.adopted
+            .iter()
+            .flat_map(|(tree, sheets)| sheets.iter().map(move |(id, _)| (*id, *tree)))
+            .filter_map(|(id, tree)| {
+                let rules = self.constructed_sheets.get(&id)?;
+                Some((id, rules.join("\n"), tree))
+            })
+            .collect()
+    }
+
+    fn adopted_matches(&self, adopted: &[(u32, String, NodeId)]) -> bool {
+        if adopted.is_empty() {
+            return !self
+                .sheets
+                .iter()
+                .any(|r| matches!(r.owner, SheetOwner::Adopted(_)));
+        }
+        let known: Vec<(u32, &str, NodeId)> = self
+            .sheets
+            .iter()
+            .filter_map(|r| match r.owner {
+                SheetOwner::Adopted(id) => Some((id, r.sheet.source(), r.tree)),
+                _ => None,
+            })
+            .collect();
+        known.len() == adopted.len()
+            && known
+                .iter()
+                .zip(adopted)
+                .all(|((ka, ks, kt), (a, s, t))| ka == a && *ks == s.as_str() && kt == t)
+    }
+
+    fn replace_dynamic_sheets(
+        &mut self,
+        found: &[(NodeId, String)],
+        adopted: Vec<(u32, String, NodeId)>,
+    ) {
+        let mut old_elements: HashMap<NodeId, SheetRecord> = HashMap::new();
+        let mut old_adopted: HashMap<(u32, NodeId), SheetRecord> = HashMap::new();
+        let mut kept = Vec::with_capacity(self.sheets.len());
+        for record in self.sheets.drain(..) {
+            match record.owner {
+                SheetOwner::Element(id) => {
+                    old_elements.insert(id, record);
+                }
+                SheetOwner::Adopted(id) => {
+                    old_adopted.insert((id, record.tree), record);
+                }
+                _ => kept.push(record),
+            }
+        }
+        self.sheets = kept;
+        for (id, text) in found {
+            let tree = self.dom.root_of(*id);
+            let sheet = match old_elements.remove(id) {
+                Some(prev) if prev.sheet.source() == text.as_str() => prev.sheet,
+                _ => Sheet::parse(text),
+            };
             self.sheets.push(SheetRecord {
                 owner: SheetOwner::Element(*id),
-                sheet: Sheet::parse(text),
+                sheet,
+                // A `<style>` counts in the tree it is in, a shadow tree's among its own.
+                tree,
             });
         }
-        for (id, text) in adopted {
+        for (id, text, tree) in adopted {
+            let sheet = match old_adopted.remove(&(id, tree)) {
+                Some(prev) if prev.sheet.source() == text.as_str() => prev.sheet,
+                _ => Sheet::parse(&text),
+            };
             self.sheets.push(SheetRecord {
                 owner: SheetOwner::Adopted(id),
-                sheet: Sheet::parse(&text),
+                sheet,
+                tree,
             });
         }
-        self.style_texts = found;
+    }
+
+    /// Ordered identity of every sheet that contributes rules, layers or keyframes.
+    fn effective_sheets(&self) -> Vec<(u64, NodeId)> {
+        self.sheets
+            .iter()
+            .filter(|r| r.sheet.has_effect())
+            .map(|r| (r.sheet.id(), r.tree))
+            .collect()
+    }
+
+    /// Forgets the sheets of `<link>`s that left the document. Answers whether any removed sheet
+    /// had an effect on the cascade.
+    fn prune_links(&mut self) -> bool {
+        let mut removed_effective = false;
+        let dom = &self.dom;
+        self.sheets.retain(|r| {
+            let keep = match r.owner {
+                SheetOwner::Link(node) | SheetOwner::Import(node, _) => dom.is_connected(node),
+                _ => true,
+            };
+            if !keep && r.sheet.has_effect() {
+                removed_effective = true;
+            }
+            keep
+        });
+        removed_effective
+    }
+
+    /// The page's sheets in the order of their elements, those it adopted last.
+    pub(crate) fn order_sheets(&mut self) {
+        let dom = &self.dom;
+        let group = |owner: &SheetOwner| match owner {
+            SheetOwner::UserAgent | SheetOwner::Embedder(_) | SheetOwner::User(_) => 0,
+            SheetOwner::Element(_) | SheetOwner::Link(_) | SheetOwner::Import(..) => 1,
+            SheetOwner::Adopted(_) => 2,
+        };
+        // Where in the page an element's sheets are, and in what order: imports, then its own.
+        fn place(owner: &SheetOwner) -> Option<(NodeId, &[usize])> {
+            match owner {
+                SheetOwner::Element(x) | SheetOwner::Link(x) => Some((*x, &[])),
+                SheetOwner::Import(x, path) => Some((*x, path.as_slice())),
+                _ => None,
+            }
+        }
+        let before = |a: &SheetRecord, b: &SheetRecord| match (place(&a.owner), place(&b.owner)) {
+            (Some((x, px)), Some((y, py))) => dom.order(x, y).then(import_order(px, py)),
+            _ => group(&a.owner).cmp(&group(&b.owner)),
+        };
+        // An insertion sort, stable, in place: the list is nearly in order, and a sort of the
+        // standard library would be one more copy of it in the binary.
+        for i in 1..self.sheets.len() {
+            let mut at = i;
+            while at > 0 && before(&self.sheets[at - 1], &self.sheets[at]).is_gt() {
+                self.sheets.swap(at - 1, at);
+                at -= 1;
+            }
+        }
+    }
+
+    /// Adds the embedder's sheet `owner`, or replaces it: after the user agent's and before the
+    /// page's.
+    pub fn put_sheet(&mut self, owner: SheetOwner, css: &str) {
+        let sheet = Sheet::parse(css);
+        match self.sheets.iter_mut().find(|r| r.owner == owner) {
+            Some(record) => record.sheet = sheet,
+            None => {
+                let at = self
+                    .sheets
+                    .iter()
+                    .position(|r| {
+                        matches!(r.owner, SheetOwner::Element(_) | SheetOwner::Adopted(_))
+                    })
+                    .unwrap_or(self.sheets.len());
+                let tree = self.dom.document;
+                self.sheets.insert(at, SheetRecord { owner, sheet, tree });
+            }
+        }
         self.sheets_changed();
-        true
+    }
+
+    pub fn drop_sheet(&mut self, owner: &SheetOwner) {
+        self.sheets.retain(|r| r.owner != *owner);
+        self.sheets_changed();
     }
 
     pub fn sheets_changed(&mut self) {
         self.sheets_key = self.sheets_key.wrapping_add(1);
         self.touch();
+    }
+
+    /// Updates `self.env` to `env`. Triggers a full restyle only when an `@media` query flipped
+    /// or `recompute_styles` is true (for example, viewport units were resolved in the cascade).
+    pub(crate) fn sync_environment(&mut self, env: Environment, recompute_styles: bool) {
+        self.read_style_elements();
+        let old = std::mem::replace(&mut self.env, env);
+        let media_flipped = self
+            .sheets
+            .iter()
+            .any(|r| r.sheet.media_changed(&old, &self.env));
+        if media_flipped || recompute_styles {
+            self.sheets_changed();
+        } else {
+            if let Some((_, styler)) = &mut self.styler {
+                if let Some(unique) = Rc::get_mut(styler) {
+                    unique.set_environment(self.env.clone());
+                } else {
+                    self.styler = None;
+                }
+            }
+            self.touch();
+        }
+    }
+
+    /// The button is held down on `now` (or let go, `None`): `:active` follows. The elements it
+    /// is in are marked too when a rule says `:active`, as it is true for each of them.
+    pub fn set_active(&mut self, now: Option<NodeId>) {
+        let rules = self.styler().features().active;
+        self.dom.set_active(now, rules);
     }
 
     /// The cascade of every sheet now, for the environment now.
@@ -269,19 +687,20 @@ impl State {
         {
             return styler.clone();
         }
-        let sheets: Vec<(Origin, &Sheet)> = self
+        let sheets: Vec<(Origin, &Sheet, NodeId)> = self
             .sheets
             .iter()
             .map(|r| {
-                let origin = if r.owner == SheetOwner::UserAgent {
-                    Origin::UserAgent
-                } else {
-                    Origin::Author
+                let origin = match r.owner {
+                    SheetOwner::UserAgent => Origin::UserAgent,
+                    SheetOwner::User(_) => Origin::User,
+                    _ => Origin::Author,
                 };
-                (origin, &r.sheet)
+                (origin, &r.sheet, r.tree)
             })
             .collect();
         let styler = Rc::new(Styler::new(&sheets, &self.env));
+        self.focus_within = styler.focus_within();
         self.styler = Some((self.sheets_key, styler.clone()));
         styler
     }
@@ -295,6 +714,39 @@ impl State {
 }
 
 /// The state, from inside a native function.
+/// How two sheets of one `<link>` go, by their paths: the imports of a sheet come before it, in
+/// the order it names them.
+fn import_order(a: &[usize], b: &[usize]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a == b {
+        Ordering::Equal
+    } else if a.starts_with(b) {
+        Ordering::Less
+    } else if b.starts_with(a) {
+        Ordering::Greater
+    } else {
+        a.cmp(b)
+    }
+}
+
+/// The class `name` of the world that is running: constructor and prototype.
+pub fn class_of(context: &Context, name: &str) -> Option<(JsObject, JsObject)> {
+    shared(context)
+        .borrow()
+        .class(verve::current_world(context), name)
+}
+
+/// The prototype of the class `name` of the world that is running.
+///
+/// # Panics
+///
+/// The class is not installed.
+pub fn class_prototype(context: &Context, name: &str) -> JsObject {
+    shared(context)
+        .borrow()
+        .prototype(verve::current_world(context), name)
+}
+
 pub fn shared(context: &Context) -> Shared {
     context
         .get_data::<Shared>()
@@ -305,4 +757,85 @@ pub fn shared(context: &Context) -> Shared {
 /// The state, when a document is installed.
 pub fn try_shared(context: &Context) -> Option<Shared> {
     context.get_data::<Shared>().cloned()
+}
+
+impl State {
+    /// The detached trees among `roots` that are still wanted: some object of a node in them is
+    /// alive, or the arena pins one, or a template keeps them through its content.
+    pub fn reachable(&self, roots: &[NodeId]) -> HashSet<NodeId> {
+        let mut alive = HashSet::from([self.dom.document]);
+        let in_use = |id: &NodeId| self.dom.is_pinned(*id) || self.has_object(*id);
+        for root in roots {
+            if self.dom.shadow_including_tree(*root).iter().any(in_use) {
+                alive.insert(*root);
+            }
+        }
+        // A template keeps its content alive, and the other way round only through the objects
+        // of the nodes. Only real ownership edges keep a tree.
+        let mut edges = HashMap::<NodeId, Vec<NodeId>>::new();
+        for (template, content) in &self.template_contents {
+            edges
+                .entry(self.dom.root_of(*template))
+                .or_default()
+                .push(*content);
+        }
+        let mut pending: Vec<NodeId> = alive.iter().copied().collect();
+        while let Some(root) = pending.pop() {
+            for next in edges.get(&root).into_iter().flatten() {
+                if alive.insert(*next) {
+                    pending.push(*next);
+                }
+            }
+        }
+        alive
+    }
+
+    /// Forgets what is kept against the nodes `freed`, which a sweep has freed.
+    pub fn forget_nodes(&mut self, freed: &[NodeId], gone: &HashSet<NodeId>) {
+        for id in freed {
+            for world in 0..self.worlds {
+                self.wrappers.remove(&(world, *id));
+                self.links.remove(&(world, *id));
+            }
+            // The boxes `::before` and `::after` made have ids of the slot, not of the node.
+            for part in [
+                crate::css::PseudoElement::Before,
+                crate::css::PseudoElement::After,
+            ] {
+                if let Some(pseudo) = crate::dom::pseudo_node(*id, part) {
+                    self.rects.remove(&pseudo);
+                    self.fragments.remove(&pseudo);
+                    self.scroll_offsets.remove(&pseudo);
+                    self.scroll_extents.remove(&pseudo);
+                }
+            }
+            self.rects.remove(id);
+            self.fragments.remove(id);
+            self.svg_boxes.remove(id);
+            self.scroll_offsets.remove(id);
+            self.custom.forget(*id);
+            self.field_history.remove(id);
+            self.file_lists.remove(id);
+            self.dom.files.remove(id);
+        }
+        crate::canvas::forget(self, gone);
+        self.load.forget(gone);
+        self.template_contents
+            .retain(|t, f| !gone.contains(t) && !gone.contains(f));
+        self.iframe_windows.retain(|doc, _| !gone.contains(doc));
+        self.pending_iframe_loads.retain(|id| !gone.contains(id));
+        if self.fullscreen.is_some_and(|id| gone.contains(&id)) {
+            self.fullscreen = None;
+        }
+        for observer in &mut self.observers {
+            observer.targets.retain(|t| !gone.contains(&t.node));
+            observer.transient.retain(|(node, _)| !gone.contains(node));
+        }
+        self.observers
+            .retain(|o| o.object.is_alive() && (!o.targets.is_empty() || !o.records.is_empty()));
+        self.dom.record_mutations = self
+            .observers
+            .iter()
+            .any(|o| o.watch == Watch::Mutation && !o.targets.is_empty());
+    }
 }

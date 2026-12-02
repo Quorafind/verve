@@ -56,6 +56,12 @@ impl SourceInfo {
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.inner, &other.inner)
     }
+
+    /// Where the shared info is: the same for every copy, and another's only once every copy
+    /// is gone.
+    pub(crate) fn address(&self) -> usize {
+        Rc::as_ptr(&self.inner).addr()
+    }
 }
 
 #[derive(Debug, Default, Clone)]

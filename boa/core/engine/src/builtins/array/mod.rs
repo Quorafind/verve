@@ -36,7 +36,8 @@ use std::cmp::{Ordering, min};
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
-mod array_iterator;
+pub(crate) mod array_iterator;
+pub(crate) mod fast;
 use crate::value::JsVariant;
 pub(crate) use array_iterator::ArrayIterator;
 
@@ -778,6 +779,9 @@ impl Array {
         args: &[JsValue],
         context: &mut Context,
     ) -> JsResult<JsValue> {
+        if let Some(arr) = Self::concat_dense(this, args, context) {
+            return Ok(JsValue::new(arr));
+        }
         // 1. Let O be ? ToObject(this value).
         let obj = this.to_object(context)?;
         // 2. Let A be ? ArraySpeciesCreate(O, 0).
@@ -898,7 +902,7 @@ impl Array {
     /// `Object.prototype` as its prototype, which has none either and a null prototype. Then
     /// `Set` finds no element on the prototype chain, and defines one at the end. Returns `o`
     /// borrowed, its length and its count of elements.
-    fn plain_dense_array<'a>(
+    pub(crate) fn plain_dense_array<'a>(
         o: &'a JsObject,
         context: &Context,
     ) -> Option<(
@@ -1048,22 +1052,38 @@ impl Array {
         // 1. Let O be ? ToObject(this value).
         let o = this.to_object(context)?;
         // 2. Let len be ? LengthOfArrayLike(O).
-        let len = o.length_of_array_like(context)?;
+        let (len, dense_shape) =
+            if let Some((_, elements)) = Self::plain_dense_array_like(&o, context) {
+                let shape = o.is_array().then(|| {
+                    context
+                        .intrinsics()
+                        .templates()
+                        .array()
+                        .shape()
+                        .to_addr_usize()
+                });
+                (elements as u64, shape)
+            } else {
+                (o.length_of_array_like(context)?, None)
+            };
         // 3. If IsCallable(callbackfn) is false, throw a TypeError exception.
         let callback = args.get_or_undefined(0).as_callable().ok_or_else(|| {
             JsNativeError::typ().with_message("Array.prototype.forEach: invalid callback function")
         })?;
+        let this_arg = args.get_or_undefined(1);
         // 4. Let k be 0.
         // 5. Repeat, while k < len,
         for k in 0..len {
             // a. Let Pk be ! ToString(𝔽(k)).
-            let pk = k;
             // b. Let kPresent be ? HasProperty(O, Pk).
             // c. If kPresent is true, then
             // c.i. Let kValue be ? Get(O, Pk).
-            if let Some(k_value) = o.try_get(pk, context)? {
+            let k_value = match dense_shape.and_then(|shape| Self::dense_element_at(&o, k, shape)) {
+                Some(v) => Some(v),
+                None => o.try_get(k, context)?,
+            };
+            if let Some(k_value) = k_value {
                 // ii. Perform ? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »).
-                let this_arg = args.get_or_undefined(1);
                 callback.call(this_arg, &[k_value, k.into(), o.clone().into()], context)?;
             }
             // d. Set k to k + 1.
@@ -2204,7 +2224,10 @@ impl Array {
         let o = this.to_object(context)?;
 
         // 2. Let len be ? LengthOfArrayLike(O).
-        let len = o.length_of_array_like(context)?;
+        let len = match Self::plain_dense_array_like(&o, context) {
+            Some((_, elements)) => elements as u64,
+            None => o.length_of_array_like(context)?,
+        };
 
         // 3. Let relativeStart be ? ToIntegerOrInfinity(start).
         // 4. If relativeStart is -∞, let k be 0.
@@ -2220,6 +2243,10 @@ impl Array {
 
         // 11. Let count be max(final - k, 0).
         let count = final_.saturating_sub(k);
+
+        if let Some(arr) = Self::slice_dense(&o, k, final_, context) {
+            return Ok(arr.into());
+        }
 
         // 12. Let A be ? ArraySpeciesCreate(O, count).
         let a = Self::array_species_create(&o, count, context)?;

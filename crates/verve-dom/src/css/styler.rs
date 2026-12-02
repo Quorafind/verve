@@ -1,0 +1,633 @@
+//! The rules of every sheet, indexed so that an element is matched only against the rules that
+//! could apply to it.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use super::animate::Keyframes;
+use super::bloom::bit_positions;
+use super::cascade::{Origin, says_revert_layer};
+use super::layer::LayerOrder;
+use super::logical::{maybe_logical, physical};
+use super::media::Environment;
+use super::profile;
+use super::pseudo::PseudoElement;
+use super::scope::{Reach, ScopeIndex};
+use super::selector::{Combinator, Compound, Pseudo, Visit};
+use super::sheet::{Declaration, Rule, Sheet};
+use super::shorthand::longhands;
+use super::values::is_inherited;
+use crate::dom::{Dom, Node, NodeId, NodeKind};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum RuleKey {
+    Id(String),
+    Root,
+    Class(String),
+    Tag(String),
+    Attr(String),
+    Any,
+}
+
+const META_HAS_REQ: u32 = 1 << 20;
+const META_MULTI_REQ: u32 = 1 << 21;
+const META_PSEUDO: u32 = 1 << 22;
+const META_POINTER: u32 = 1 << 23;
+const META_AUTHOR: u32 = 1 << 24;
+
+/// A compact inline bucket entry (12 bytes): rule and selector indices plus the first required
+/// ancestor Bloom bit positions and flags, so unmatched candidates can be rejected in L1 cache
+/// without chasing into `Styler::rules`.
+#[derive(Clone, Copy)]
+pub(super) struct BucketEntry {
+    pub(super) rule: u32,
+    pub(super) selector: u32,
+    meta: u32,
+}
+
+impl BucketEntry {
+    fn new(
+        rule: usize,
+        selector: usize,
+        required: &[u64],
+        pseudo: bool,
+        pointer: bool,
+        author: bool,
+    ) -> Self {
+        let mut meta = 0u32;
+        if let Some(&first) = required.first() {
+            let [b0, b1] = bit_positions(first);
+            meta |= u32::from(b0) | (u32::from(b1) << 10) | META_HAS_REQ;
+            if required.len() > 1 {
+                meta |= META_MULTI_REQ;
+            }
+        }
+        if pseudo {
+            meta |= META_PSEUDO;
+        }
+        if pointer {
+            meta |= META_POINTER;
+        }
+        if author {
+            meta |= META_AUTHOR;
+        }
+        Self {
+            rule: rule as u32,
+            selector: selector as u32,
+            meta,
+        }
+    }
+
+    #[inline]
+    pub(super) fn bit0(self) -> u16 {
+        (self.meta & 0x3ff) as u16
+    }
+
+    #[inline]
+    pub(super) fn bit1(self) -> u16 {
+        ((self.meta >> 10) & 0x3ff) as u16
+    }
+
+    #[inline]
+    pub(super) fn has_req(self) -> bool {
+        self.meta & META_HAS_REQ != 0
+    }
+
+    #[inline]
+    pub(super) fn has_multi_req(self) -> bool {
+        self.meta & META_MULTI_REQ != 0
+    }
+
+    #[inline]
+    pub(super) fn is_pseudo(self) -> bool {
+        self.meta & META_PSEUDO != 0
+    }
+
+    #[inline]
+    pub(super) fn is_pointer(self) -> bool {
+        self.meta & META_POINTER != 0
+    }
+
+    #[inline]
+    pub(super) fn is_author(self) -> bool {
+        self.meta & META_AUTHOR != 0
+    }
+}
+
+/// The rules by what their subject must be, each list in the order the rules came; found by a
+/// borrowed name, so that asking for an element's candidates allocates nothing.
+#[derive(Clone, Default)]
+struct Buckets {
+    any: Vec<BucketEntry>,
+    root: Vec<BucketEntry>,
+    ids: HashMap<String, Vec<BucketEntry>>,
+    classes: HashMap<String, Vec<BucketEntry>>,
+    tags: HashMap<String, Vec<BucketEntry>>,
+    attrs: HashMap<String, Vec<BucketEntry>>,
+}
+
+/// A rule of a sheet: where it comes from, its place in the order of all rules, and the tree
+/// its sheet is in (the user agent's apply in every tree).
+#[derive(Clone)]
+pub(super) struct RuleEntry {
+    pub(super) origin: Origin,
+    pub(super) order: usize,
+    pub(super) tree: NodeId,
+    /// The place of the `@layer` the rule is in among those of all sheets; `LAYERLESS` when it
+    /// is in none.
+    pub(super) layer: u32,
+    pub(super) rule: Arc<Rule>,
+}
+
+/// The rules of every sheet, filed by what their subjects must be, so a node is matched only
+/// against the rules that could apply to it, and by the tree the sheet is in — a shadow tree's
+/// rules are its own, `:host` and `::slotted` the rules that reach out of one.
+#[derive(Clone, Default)]
+pub struct Styler {
+    pub(super) rules: Vec<RuleEntry>,
+    buckets: Buckets,
+    scope: ScopeIndex,
+    env: Environment,
+    /// If every author rule belongs to a single tree, that tree's root: allows skipping per-rule
+    /// tree checks in the common non-shadow-DOM case.
+    single_tree: Option<NodeId>,
+    /// Whether any rule has required ancestor Bloom tokens.
+    uses_ancestors: bool,
+    /// How many layers the sheets declare: the order between two layers is their numbering.
+    pub(super) layers: u32,
+    /// Whether any declaration says `revert-layer`: the history it needs is kept only then.
+    pub(super) revert_layer: bool,
+    /// The parts of elements the rules are about — `::before`, `::-webkit-scrollbar-thumb` —
+    /// which are worked out beside each element. A page that says nothing about them pays
+    /// nothing for them.
+    pub(super) parts: Vec<PseudoElement>,
+    /// Whether any rule has a `:focus-within` selector: moving the focus then changes the
+    /// style of the ancestors of the elements it leaves and reaches.
+    focus_within: bool,
+    /// What the selectors of the rules reach beyond the element they are about.
+    features: Features,
+    /// Every `@keyframes` the sheets declare, by name; a later one of the same name wins.
+    keyframes: HashMap<String, Arc<Keyframes>>,
+}
+
+/// A sibling compound on the right side of `+` or `~`, optionally bounded by a `>` parent shape.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SiblingTarget {
+    shape: Compound,
+    parent: Option<Compound>,
+}
+
+impl SiblingTarget {
+    fn matches(&self, dom: &Dom, parent: NodeId, sibling: NodeId) -> bool {
+        self.shape.is_on(dom, sibling)
+            && self
+                .parent
+                .as_ref()
+                .is_none_or(|want| want.is_on(dom, parent))
+    }
+}
+
+/// What the selectors of the rules in use read beside the element itself, which decides what
+/// else has to be worked out again when an element changes.
+///
+/// A changed element is worked out again with everything below it, so the combinators that read
+/// ancestors need no flag. What a change reaches beside that is listed here.
+#[derive(Clone, Debug, Default)]
+pub struct Features {
+    /// A selector reads the siblings of its subject, or how many there are (`+`, `~`, `:nth-*`,
+    /// `:first-child`): a change can reach the siblings of an element, and a child coming or
+    /// going those of the other children.
+    pub(super) sibling: bool,
+    /// A selector uses `:nth-*(... of S)` outside `:has()`: attribute/class changes on a sibling
+    /// can change counts for both earlier and later siblings.
+    pub(super) sibling_nth_of: bool,
+    /// Targets reachable only as the immediate next sibling of a changed element (`+` without a
+    /// preceding `+`/`~`).
+    sibling_next: Vec<SiblingTarget>,
+    /// Targets reachable as any later sibling of a changed element (`~`, chained `+`, or nested).
+    sibling_subsequent: Vec<SiblingTarget>,
+    /// One of them counts what comes after the subject (`:nth-last-child(2n)`,
+    /// `:last-of-type`): a change can reach any of the siblings before it, not only those after.
+    pub(super) sibling_back: Vec<Compound>,
+    /// One of them asks only whether anything comes after the subject (`:last-child`,
+    /// `:only-child`): a change can reach the sibling just before it, and those after. What each
+    /// says of its element.
+    pub(super) sibling_edge: Vec<Compound>,
+    /// A selector reads the `style` attribute (`[style]`) or `content: attr(style)`.
+    pub(super) reads_style_attr: bool,
+    /// Non-inherited properties explicitly declared with `inherit` in any active rule.
+    pub(super) explicit_inherits: HashSet<String>,
+    /// An active rule declares `all: inherit`.
+    pub(super) inherit_all: bool,
+    /// A selector has `:has()`: a change can reach any ancestor, as the subject of the rule.
+    pub(super) has: bool,
+    /// A `:has()` starts with `+` or `~`: the subject can also be a sibling before the change,
+    /// or before one of its ancestors.
+    pub(super) has_before: bool,
+    /// A selector has `:empty`: a text changing from empty to not, or back, reaches its parent.
+    pub(super) empty: bool,
+    /// A selector has `:active`: the elements a button is held down inside are all reached.
+    pub(crate) active: bool,
+    /// What `:has()`, `:empty` and `:active` stand next to somewhere other than the subject
+    /// (`.callout:has(.x) > .title`): when an element like one of these is reached because its
+    /// answer may have moved, what the selector goes on to may have changed too, so it is worked
+    /// out again with everything below it and beside it. One the anchors do not describe is
+    /// worked out alone.
+    anchors: Vec<Compound>,
+    /// The shapes of elements that any `:has()` selector can evaluate on: only ancestors (or
+    /// earlier siblings for `:has(+ ...)`) matching one of these need re-evaluation.
+    has_subjects: Vec<Compound>,
+    /// The shapes of elements that any `:empty` selector can evaluate on.
+    empty_subjects: Vec<Compound>,
+}
+
+impl Features {
+    fn note(&mut self, visit: Visit<'_>, in_has: bool) {
+        match visit {
+            Visit::Combinator(Combinator::Next | Combinator::Subsequent) if !in_has => {
+                self.sibling = true;
+            }
+            Visit::Relative(Combinator::Next | Combinator::Subsequent) => self.has_before = true,
+            Visit::Pseudo(Pseudo::Has(_)) => self.has = true,
+            Visit::Pseudo(Pseudo::Nth { of, .. }) if !in_has => {
+                self.sibling = true;
+                if of.is_some() {
+                    self.sibling_nth_of = true;
+                }
+            }
+            Visit::Pseudo(Pseudo::Empty) => self.empty = true,
+            Visit::Pseudo(Pseudo::Active) => self.active = true,
+            Visit::StyleAttr => self.reads_style_attr = true,
+            Visit::SiblingTarget {
+                shape,
+                parent,
+                next_only,
+            } if !in_has => {
+                let target = SiblingTarget {
+                    shape: shape.map_or_else(Compound::default, Compound::anchor),
+                    parent: parent.map(Compound::anchor),
+                };
+                let list = if next_only {
+                    &mut self.sibling_next
+                } else {
+                    &mut self.sibling_subsequent
+                };
+                if !list.contains(&target) {
+                    list.push(target);
+                }
+            }
+            Visit::Anchor(compound) => push_unique(&mut self.anchors, compound.anchor()),
+            Visit::HasSubject(compound) => push_unique(&mut self.has_subjects, compound.anchor()),
+            Visit::EmptySubject(compound) => {
+                push_unique(&mut self.empty_subjects, compound.anchor());
+            }
+            _ => {}
+        }
+    }
+
+    fn note_declarations(&mut self, declarations: &[Declaration]) {
+        for decl in declarations {
+            if decl.name == "content"
+                && decl.value.contains("attr(")
+                && decl.value.to_ascii_lowercase().contains("style")
+            {
+                self.reads_style_attr = true;
+            }
+            if decl.value.trim().eq_ignore_ascii_case("inherit") {
+                if decl.name == "all" {
+                    self.inherit_all = true;
+                } else {
+                    let mut note_inherit = |prop: &str| {
+                        for name in longhands(prop) {
+                            if !is_inherited(&name) {
+                                self.explicit_inherits.insert(name);
+                            }
+                        }
+                    };
+                    note_inherit(&decl.name);
+                    if maybe_logical(&decl.name) {
+                        for rtl in [false, true] {
+                            if let Some(mapped) = physical(&decl.name, "inherit", rtl) {
+                                for (phys, _) in mapped {
+                                    note_inherit(&phys);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether attribute/class mutations on an element can reach any sibling without a child-list
+    /// mutation.
+    pub(super) fn has_attr_sibling_reach(&self) -> bool {
+        self.sibling_nth_of || !self.sibling_next.is_empty() || !self.sibling_subsequent.is_empty()
+    }
+
+    pub(super) fn has_subsequent_targets(&self) -> bool {
+        !self.sibling_subsequent.is_empty()
+    }
+
+    pub(super) fn has_next_targets(&self) -> bool {
+        !self.sibling_next.is_empty()
+    }
+
+    pub(super) fn is_subsequent_target(&self, dom: &Dom, parent: NodeId, sibling: NodeId) -> bool {
+        self.sibling_subsequent
+            .iter()
+            .any(|target| target.matches(dom, parent, sibling))
+    }
+
+    pub(super) fn is_next_target(&self, dom: &Dom, parent: NodeId, sibling: NodeId) -> bool {
+        self.sibling_next
+            .iter()
+            .any(|target| target.matches(dom, parent, sibling))
+    }
+
+    /// Whether changing `property` on an element can propagate to descendants via CSS inheritance.
+    pub(super) fn propagates_to_children(&self, property: &str) -> bool {
+        self.inherit_all || is_inherited(property) || self.explicit_inherits.contains(property)
+    }
+
+    /// Whether the style of what is beside and below `id` may follow a change of the answer
+    /// `id` gives to `:has()`, `:empty` or `:active`.
+    pub(super) fn is_anchor(&self, dom: &Dom, id: NodeId) -> bool {
+        self.anchors.iter().any(|anchor| anchor.is_on(dom, id))
+    }
+
+    /// Whether `id` could be evaluated against any `:has()` rule in the active stylesheets.
+    pub(super) fn is_has_subject(&self, dom: &Dom, id: NodeId) -> bool {
+        self.has_subjects.iter().any(|shape| shape.is_on(dom, id))
+    }
+
+    /// Whether `id` could be evaluated against any `:empty` rule in the active stylesheets.
+    pub(super) fn is_empty_subject(&self, dom: &Dom, id: NodeId) -> bool {
+        self.empty_subjects.iter().any(|shape| shape.is_on(dom, id))
+    }
+}
+
+fn push_unique(list: &mut Vec<Compound>, shape: Compound) {
+    if !list.contains(&shape) {
+        list.push(shape);
+    }
+}
+
+impl Styler {
+    /// The cascade of `sheets`, in order, each with where it comes from and the tree it is in,
+    /// for `env`.
+    pub fn new(sheets: &[(Origin, &Sheet, NodeId)], env: &Environment) -> Self {
+        let mut out = Styler {
+            env: env.clone(),
+            ..Styler::default()
+        };
+        let order = LayerOrder::new(
+            &sheets
+                .iter()
+                .map(|(_, sheet, tree)| (*tree, *sheet))
+                .collect::<Vec<_>>(),
+        );
+        out.layers = order.count();
+        for (_, sheet, _) in sheets {
+            out.keyframes
+                .extend(sheet.keyframes.iter().map(|(n, k)| (n.clone(), k.clone())));
+        }
+        let mut class_freq: HashMap<&str, usize> = HashMap::new();
+        for (_, sheet, _) in sheets {
+            for rule in &sheet.rules {
+                if !rule.media.iter().all(|m| m.matches(env)) {
+                    continue;
+                }
+                for selector in &rule.selectors.0 {
+                    for class in selector.subject().classes() {
+                        *class_freq.entry(class.as_str()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let mut author_tree: Option<Option<NodeId>> = None;
+        for (ordinal, (origin, sheet, tree)) in sheets.iter().enumerate() {
+            for rule in sheet
+                .rules
+                .iter()
+                .filter(|r| r.media.iter().all(|m| m.matches(env)))
+            {
+                if *origin == Origin::Author {
+                    author_tree = Some(match author_tree {
+                        None => Some(*tree),
+                        Some(Some(prev)) if prev == *tree => Some(prev),
+                        _ => None,
+                    });
+                }
+                out.revert_layer |= rule.declarations.iter().any(says_revert_layer);
+                out.features.note_declarations(&rule.declarations);
+                out.focus_within |= rule.selectors.says(&|p| matches!(p, Pseudo::FocusWithin));
+                for selector in &rule.selectors.0 {
+                    selector.visit(true, false, &mut |visit, in_has| {
+                        out.features.note(visit, in_has);
+                    });
+                }
+                out.add_rule(
+                    *origin,
+                    *tree,
+                    rule,
+                    order.place(ordinal, rule.layer),
+                    &class_freq,
+                );
+            }
+        }
+        out.single_tree = author_tree.flatten();
+        out
+    }
+
+    fn add_rule(
+        &mut self,
+        origin: Origin,
+        tree: NodeId,
+        rule: &Arc<Rule>,
+        layer: u32,
+        class_freq: &HashMap<&str, usize>,
+    ) {
+        let index = self.rules.len();
+        let author = origin == Origin::Author;
+        for (k, selector) in rule.selectors.0.iter().enumerate() {
+            let required = &rule.required[k];
+            if !required.is_empty() {
+                self.uses_ancestors = true;
+            }
+            if let Some(part) = selector.pseudo_element()
+                && !self.parts.contains(&part)
+            {
+                self.parts.push(part);
+            }
+            for (shape, edge) in selector.after_readers() {
+                if edge {
+                    self.features.sibling_edge.push(shape);
+                } else {
+                    self.features.sibling_back.push(shape);
+                }
+            }
+            let subject = selector.subject();
+            let reach = subject.reach;
+            let entry = BucketEntry::new(
+                index,
+                k,
+                required,
+                selector.pseudo_element().is_some(),
+                rule.selector_pointer[k],
+                author,
+            );
+            if reach == Reach::Own {
+                if subject.foreign {
+                    continue;
+                }
+                let list = match selector.key_with(class_freq) {
+                    RuleKey::Any => &mut self.buckets.any,
+                    RuleKey::Root => &mut self.buckets.root,
+                    RuleKey::Id(name) => self.buckets.ids.entry(name).or_default(),
+                    RuleKey::Class(name) => self.buckets.classes.entry(name).or_default(),
+                    RuleKey::Tag(name) => self.buckets.tags.entry(name).or_default(),
+                    RuleKey::Attr(name) => self.buckets.attrs.entry(name).or_default(),
+                };
+                list.push(entry);
+            } else {
+                self.scope.add(tree, entry, reach);
+            }
+        }
+        let order = index + 1;
+        self.rules.push(RuleEntry {
+            origin,
+            order,
+            tree,
+            layer,
+            rule: Arc::clone(rule),
+        });
+    }
+
+    /// How the rules are filed and what they read, as lines of text: for the benchmark.
+    #[doc(hidden)]
+    pub fn report(&self) -> String {
+        let count =
+            |lists: &HashMap<String, Vec<BucketEntry>>| lists.values().map(Vec::len).sum::<usize>();
+        let any = &self.buckets.any;
+        let selector = |entry: &BucketEntry| {
+            &self.rules[entry.rule as usize].rule.selectors.0[entry.selector as usize]
+        };
+        let with_ancestors = any.iter().filter(|at| at.has_req()).count();
+        let parts = any.iter().filter(|at| at.is_pseudo()).count();
+        let single = any
+            .iter()
+            .filter(|at| selector(at).part_count() == 1)
+            .count();
+        format!(
+            "rules {}; buckets: any {} ({} need an ancestor, {} about a pseudo-element, {} one compound), root {}, id {}, class {}, tag {}, attr {}
+  after-readers: count {:?}
+  edge {:?}",
+            self.rules.len(),
+            any.len(),
+            with_ancestors,
+            parts,
+            single,
+            self.buckets.root.len(),
+            count(&self.buckets.ids),
+            count(&self.buckets.classes),
+            count(&self.buckets.tags),
+            count(&self.buckets.attrs),
+            self.features.sibling_back,
+            self.features.sibling_edge,
+        )
+    }
+
+    /// What the selectors reach beside the element they are about.
+    pub(crate) fn features(&self) -> &Features {
+        &self.features
+    }
+
+    /// Whether any rule has a `:focus-within` selector.
+    pub(crate) fn focus_within(&self) -> bool {
+        self.focus_within
+    }
+
+    /// The `@keyframes` a name stands for.
+    pub(super) fn keyframes(&self, name: &str) -> Option<Arc<Keyframes>> {
+        self.keyframes.get(name).cloned()
+    }
+
+    pub fn environment(&self) -> &Environment {
+        &self.env
+    }
+
+    /// Updates the stored environment in place when no `@media` query flipped.
+    pub(crate) fn set_environment(&mut self, env: Environment) {
+        self.env = env;
+    }
+
+    #[inline]
+    pub(super) fn uses_ancestors(&self) -> bool {
+        self.uses_ancestors
+    }
+
+    #[inline]
+    pub(super) fn is_single_tree(&self, tree: NodeId) -> bool {
+        self.single_tree == Some(tree)
+    }
+
+    /// Visits every candidate selector that could apply to `id` without allocating.
+    /// `from_scope` is true for cross-tree candidates (`:host`, `::slotted`, `::part`).
+    pub(super) fn for_each_candidate(
+        &self,
+        dom: &Dom,
+        id: NodeId,
+        mut visit: impl FnMut(BucketEntry, bool),
+    ) {
+        let Some(node) = dom.get(id) else {
+            return;
+        };
+        let mut count = 0usize;
+        let counting = profile::is_enabled();
+        let mut emit = |list: &[BucketEntry], from_scope: bool| {
+            if counting {
+                count += list.len();
+            }
+            for &entry in list {
+                visit(entry, from_scope);
+            }
+        };
+        emit(&self.buckets.any, false);
+        if !self.buckets.root.is_empty() && is_document_root(dom, node) {
+            emit(&self.buckets.root, false);
+        }
+        if let Some(list) = node.tag().and_then(|tag| self.buckets.tags.get(tag)) {
+            emit(list, false);
+        }
+        if let Some(list) = node.attr("id").and_then(|id| self.buckets.ids.get(id)) {
+            emit(list, false);
+        }
+        for (i, class) in node.classes.iter().enumerate() {
+            if node.classes[..i].iter().any(|prev| prev == class) {
+                continue;
+            }
+            if let Some(list) = self.buckets.classes.get(class.as_str()) {
+                emit(list, false);
+            }
+        }
+        if !self.buckets.attrs.is_empty() {
+            for (name, _) in &node.attrs {
+                if let Some(list) = self.buckets.attrs.get(name.as_str()) {
+                    emit(list, false);
+                }
+            }
+        }
+        if self.scope.has_any() {
+            self.scope.for_each_extra(dom, id, |list| emit(list, true));
+        }
+        if counting {
+            profile::count(profile::Counter::Candidates, count);
+        }
+    }
+}
+
+fn is_document_root(dom: &Dom, node: &Node) -> bool {
+    node.parent
+        .is_some_and(|p| matches!(dom.get(p).map(|n| &n.kind), Some(NodeKind::Document)))
+}

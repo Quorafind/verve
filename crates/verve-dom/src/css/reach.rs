@@ -1,0 +1,426 @@
+//! Incremental restyle reachability: which DOM nodes a set of pending mutations can affect, and
+//! whether an ancestor's cached cascaded style is still clean.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use super::cascade::{Computed, Style};
+use super::styler::Features;
+use crate::dom::marks::Touch;
+use crate::dom::{Dom, NodeId};
+
+/// How a restyle root should traverse its descendants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RootMode {
+    /// Recompute the root and everything below it without pruning.
+    Whole,
+    /// Recompute the root, descending into children only when its own style changed.
+    Prune,
+    /// Inline style changed only: recompute the root, descending into children only when an
+    /// inherited, custom, or explicitly-`inherit`ed property changed.
+    StyleOnly,
+}
+
+/// What a change reaches: the roots to work out again.
+#[derive(Default)]
+struct Reached {
+    /// Worked out with everything below.
+    whole: Vec<NodeId>,
+    /// Worked out alone, and below only if the style came out different.
+    own: Vec<NodeId>,
+    /// Worked out alone, and below only if inheritable/custom properties came out different.
+    style_only: Vec<NodeId>,
+    seen_whole: HashSet<NodeId>,
+    seen_own: HashSet<NodeId>,
+    seen_style: HashSet<NodeId>,
+    /// Parents whose child list changed structurally (`Touch::Children`), mapped to the lowest
+    /// raw child index that moved: resolved once per parent instead of once per inserted child.
+    children_from: HashMap<NodeId, usize>,
+    /// Parents whose element children had attribute/class/state mutations that can reach siblings
+    /// through `+`, `~`, or `:nth-*(of S)`.
+    attr_siblings: HashMap<NodeId, Vec<NodeId>>,
+    /// The elements whose siblings before them were taken, with `:has(+ x)`.
+    before: HashSet<NodeId>,
+}
+
+impl Reached {
+    fn whole(&mut self, id: NodeId) {
+        if self.seen_whole.insert(id) {
+            self.whole.push(id);
+        }
+    }
+
+    fn own(&mut self, id: NodeId) {
+        if self.seen_own.insert(id) {
+            self.own.push(id);
+        }
+    }
+
+    fn style_only(&mut self, id: NodeId) {
+        if self.seen_style.insert(id) {
+            self.style_only.push(id);
+        }
+    }
+
+    /// Defers sibling reachability for an attribute/class/state change on `id` so that all
+    /// changed children of a parent are resolved in a single O(N) pass.
+    fn note_attr_sibling(&mut self, dom: &Dom, features: &Features, id: NodeId) {
+        if !features.has_attr_sibling_reach() {
+            return;
+        }
+        if let Some(parent) = dom.parent(id) {
+            self.attr_siblings.entry(parent).or_default().push(id);
+        }
+    }
+
+    /// Resolves all deferred per-parent structural and attribute sibling expansions once per
+    /// parent, eliminating O(N*M) rescans when many children change in the same parent.
+    fn resolve_siblings(&mut self, dom: &Dom, features: &Features) {
+        let mut parents: Vec<NodeId> = self.children_from.keys().copied().collect();
+        for &parent in self.attr_siblings.keys() {
+            if !self.children_from.contains_key(&parent) {
+                parents.push(parent);
+            }
+        }
+        for parent in parents {
+            if self.seen_whole.contains(&parent) {
+                continue;
+            }
+            let raw_children = dom.children(parent);
+            let mut elements: Vec<NodeId> = Vec::with_capacity(raw_children.len());
+            let raw_from = self.children_from.get(&parent).copied();
+            let mut struct_split: Option<usize> = None;
+            for (raw_idx, &child) in raw_children.iter().enumerate() {
+                if raw_from == Some(raw_idx) {
+                    struct_split = Some(elements.len());
+                }
+                if dom.get(child).is_some_and(|node| node.is_element()) {
+                    elements.push(child);
+                }
+            }
+            if raw_from.is_some() && struct_split.is_none() {
+                struct_split = Some(elements.len());
+            }
+            let split_limit = if let Some(split) = struct_split {
+                self.earlier(dom, features, &elements[..split]);
+                elements[split..]
+                    .iter()
+                    .for_each(|child| self.whole(*child));
+                split
+            } else {
+                elements.len()
+            };
+            let Some(changed_kids) = self.attr_siblings.remove(&parent) else {
+                continue;
+            };
+            if split_limit == 0 {
+                continue;
+            }
+            let changed_set: HashSet<NodeId> = changed_kids.into_iter().collect();
+            let mut indices: Vec<usize> = Vec::new();
+            for (idx, &el) in elements[..split_limit].iter().enumerate() {
+                if changed_set.contains(&el) {
+                    indices.push(idx);
+                }
+            }
+            let Some(&min_idx) = indices.first() else {
+                continue;
+            };
+            if features.sibling_nth_of {
+                self.earlier(dom, features, &elements[..min_idx]);
+                elements[min_idx..split_limit]
+                    .iter()
+                    .for_each(|child| self.whole(*child));
+                continue;
+            }
+            if features.has_subsequent_targets() {
+                for &sib in &elements[min_idx + 1..split_limit] {
+                    if !self.seen_whole.contains(&sib)
+                        && features.is_subsequent_target(dom, parent, sib)
+                    {
+                        self.whole(sib);
+                    }
+                }
+            }
+            if features.has_next_targets() {
+                for at in indices {
+                    if at + 1 < split_limit {
+                        let sib = elements[at + 1];
+                        if !self.seen_whole.contains(&sib)
+                            && features.is_next_target(dom, parent, sib)
+                        {
+                            self.whole(sib);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Of the elements `before` (the siblings in front of a change, in order), those that a
+    /// selector reading what comes after its subject could be about: any it counts from the end
+    /// for, and the last one for `:last-child` and `:only-child`.
+    fn earlier(&mut self, dom: &Dom, features: &Features, before: &[NodeId]) {
+        if !features.sibling_back.is_empty() {
+            for sibling in before {
+                if !self.seen_whole.contains(sibling)
+                    && features
+                        .sibling_back
+                        .iter()
+                        .any(|shape| shape.is_on(dom, *sibling))
+                {
+                    self.whole(*sibling);
+                }
+            }
+        }
+        if let Some(last) = before.last()
+            && !self.seen_whole.contains(last)
+            && features
+                .sibling_edge
+                .iter()
+                .any(|shape| shape.is_on(dom, *last))
+        {
+            self.whole(*last);
+        }
+    }
+
+    /// `id` is an element whose answer to `:has()`, `:empty` or `:active` may have moved: its own
+    /// style is worked out again, and what a rule goes on to from there when one does.
+    fn subject(&mut self, dom: &Dom, features: &Features, id: NodeId) {
+        if self.seen_own.contains(&id) || self.seen_whole.contains(&id) {
+            return;
+        }
+        if features.is_anchor(dom, id) {
+            self.whole(id);
+            self.note_attr_sibling(dom, features, id);
+        } else {
+            self.own(id);
+        }
+    }
+
+    /// What `:has()` can make `id` change for: every element it is in, and with `:has(+ x)` the
+    /// siblings before it and before each of them.
+    fn above(&mut self, dom: &Dom, features: &Features, id: NodeId) {
+        if !features.has {
+            return;
+        }
+        let mut chain = vec![id];
+        // Matching reads the tree a node is in, and styles pass down the flat tree: both ways
+        // up reach the host of a shadow tree, and each may reach a node the other does not.
+        for up in [Dom::parent, Dom::flat_parent] {
+            let mut at = up(dom, id);
+            while let Some(ancestor) = at {
+                if !chain.contains(&ancestor) {
+                    chain.push(ancestor);
+                }
+                at = up(dom, ancestor);
+            }
+        }
+        for (n, &node) in chain.iter().enumerate() {
+            if n > 0 && features.is_has_subject(dom, node) {
+                self.subject(dom, features, node);
+            }
+            if features.has_before && self.before.insert(node) {
+                for before in siblings(dom, node).take_while(|sibling| *sibling != node) {
+                    if features.is_has_subject(dom, before) {
+                        self.subject(dom, features, before);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The elements `id` is among, itself included: what `+`, `~` and `:nth-child` read.
+fn siblings(dom: &Dom, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    dom.parent(id)
+        .into_iter()
+        .flat_map(move |parent| dom.children(parent).iter().copied())
+        .filter(move |sibling| dom.get(*sibling).is_some_and(|node| node.is_element()))
+}
+
+/// The `<select>` whose chosen option a change to `id` can move: `id` is it, an `<optgroup>` or
+/// an `<option>` of it, or the parent of one that came or went.
+fn select_of(dom: &Dom, id: NodeId) -> Option<NodeId> {
+    let tag = |id: NodeId| dom.get(id).and_then(|node| node.tag());
+    let mut at = Some(id);
+    for _ in 0..3 {
+        let node = at?;
+        match tag(node) {
+            Some("select") => return Some(node),
+            Some("option" | "optgroup") => at = dom.parent(node),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// What a change to `changed` can reach, ordered ancestors-first as `(root, mode)`:
+/// a root that is inside another worked out whole is omitted, and each root can rely on its
+/// parent already having been updated.
+pub(super) fn roots(
+    dom: &Dom,
+    features: &Features,
+    changed: &[NodeId],
+    touched: &HashMap<NodeId, Touch>,
+    child_from: &HashMap<NodeId, usize>,
+) -> Vec<(NodeId, RootMode)> {
+    let mut out = Reached::default();
+    for &id in changed {
+        if !dom.exists(id) || !dom.is_connected(id) {
+            continue;
+        }
+        let element = dom.get(id).is_some_and(|node| node.is_element());
+        let touch = touched.get(&id).copied();
+        if touch == Some(Touch::Style)
+            && !features.reads_style_attr
+            && id != dom.html
+            && !dom.is_iframe_document_root(id)
+            && dom.shadow_root(id).is_none()
+            && select_of(dom, id).is_none()
+        {
+            out.style_only(id);
+            continue;
+        }
+        // What a host's light children are slotted into, and what its slots show when they have
+        // none, follows them coming, going and changing their `slot`: the host is worked out
+        // whole, the shadow tree with it.
+        let host = if touch == Some(Touch::Children) {
+            Some(id)
+        } else {
+            dom.parent(id)
+        };
+        if let Some(host) = host.filter(|host| dom.shadow_root(*host).is_some()) {
+            out.whole(host);
+        }
+        // Options come, go and move in their select: which of them is chosen follows, and
+        // `option:checked` is on another one. The select is worked out whole.
+        if let Some(select) = select_of(dom, id) {
+            out.whole(select);
+        }
+        match touch {
+            None | Some(Touch::Style) => {
+                out.whole(id);
+                if element {
+                    out.note_attr_sibling(dom, features, id);
+                }
+            }
+            Some(Touch::Subject) => out.subject(dom, features, id),
+            Some(Touch::Children) => {
+                // The new child, if there is one, is a changed node of its own; the ones that
+                // were there are counted differently, and the element may be empty or not.
+                if features.sibling {
+                    let from = child_from.get(&id).copied().unwrap_or(0);
+                    out.children_from
+                        .entry(id)
+                        .and_modify(|prev| *prev = (*prev).min(from))
+                        .or_insert(from);
+                }
+                if (features.has && features.is_has_subject(dom, id))
+                    || (features.empty && features.is_empty_subject(dom, id))
+                {
+                    out.subject(dom, features, id);
+                }
+            }
+        }
+        // A text that gains or loses its data makes its parent empty or not.
+        if !element
+            && features.empty
+            && let Some(parent) = dom.parent(id)
+            && features.is_empty_subject(dom, parent)
+        {
+            out.subject(dom, features, parent);
+        }
+        if element || features.empty {
+            out.above(dom, features, id);
+        }
+    }
+    out.resolve_siblings(dom, features);
+    order(dom, out)
+}
+
+fn order(dom: &Dom, reached: Reached) -> Vec<(NodeId, RootMode)> {
+    let Reached {
+        whole,
+        own,
+        style_only,
+        seen_whole,
+        seen_own,
+        ..
+    } = reached;
+    let inside = |id: NodeId| {
+        let mut at = dom.flat_parent(id);
+        while let Some(up) = at {
+            if seen_whole.contains(&up) {
+                return true;
+            }
+            at = dom.flat_parent(up);
+        }
+        false
+    };
+    let depth = |id: NodeId| {
+        let mut depth = 0;
+        let mut at = dom.flat_parent(id);
+        while let Some(up) = at {
+            depth += 1;
+            at = dom.flat_parent(up);
+        }
+        depth
+    };
+    let mut roots: Vec<(usize, NodeId, RootMode)> = Vec::new();
+    for id in whole {
+        if !inside(id) {
+            roots.push((depth(id), id, RootMode::Whole));
+        }
+    }
+    for id in own {
+        if !seen_whole.contains(&id) && !inside(id) {
+            roots.push((depth(id), id, RootMode::Prune));
+        }
+    }
+    for id in style_only {
+        if !seen_whole.contains(&id) && !seen_own.contains(&id) && !inside(id) {
+            roots.push((depth(id), id, RootMode::StyleOnly));
+        }
+    }
+    roots.sort_by_key(|(depth, ..)| *depth);
+    roots.into_iter().map(|(_, id, mode)| (id, mode)).collect()
+}
+
+/// Returns `node`'s cached cascaded style if pending DOM changes cannot have invalidated `node`
+/// itself (given its parent is already clean).
+pub(super) fn clean_cached_ancestor(
+    dom: &Dom,
+    features: &Features,
+    computed: &Computed,
+    node: NodeId,
+) -> Option<Arc<Style>> {
+    let style = computed.cascaded(node)?;
+    if dom.shadow_root(node).is_some() || select_of(dom, node).is_some() {
+        return None;
+    }
+    if (features.has && features.is_has_subject(dom, node))
+        || (features.empty && features.is_empty_subject(dom, node))
+    {
+        return None;
+    }
+    if dom.is_node_changed(node) && dom.touch_of(node) != Some(Touch::Children) {
+        return None;
+    }
+    if features.sibling
+        && let Some(parent) = dom.parent(node)
+    {
+        if dom.is_node_changed(parent) {
+            return None;
+        }
+        let siblings = dom.children(parent);
+        if siblings.len() > 32
+            || siblings
+                .iter()
+                .any(|&sib| sib != node && dom.is_node_changed(sib))
+        {
+            return None;
+        }
+    }
+    Some(style)
+}

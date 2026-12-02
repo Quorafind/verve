@@ -6,6 +6,11 @@
 //! time, into `VERVE_DOM_REACT_DEV` or the test target's scratch directory. Run with
 //! `cargo test -p verve-dom --test react_dev -- --ignored`.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers outside a `#[test]` build fixtures; a failure there is the test failing"
+)]
+
 mod common;
 
 use std::path::PathBuf;

@@ -2,6 +2,11 @@
 //! su-editor's Obsidian host adds (`createEl`, `setText`, `empty`), written outside the crate
 //! against the same arena.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers outside a `#[test]` build fixtures; a failure there is the test failing"
+)]
+
 mod common;
 
 use common::{Page, on_page};
