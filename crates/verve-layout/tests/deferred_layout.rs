@@ -458,3 +458,139 @@ fn box_query_provider_answers_dom_queries_with_deferred_tables() {
         assert_eq!(document.rect(box_id).unwrap().width, 120.);
     });
 }
+
+#[test]
+fn hidden_unidentified_svg_and_pseudo_edits_skip_full_layout() {
+    on_page(|| {
+        let html = r##"
+          <style>
+            body { margin: 0; }
+            #hid { display: none; }
+            #hid .icon::before { content: "x"; display: block; height: 8px; }
+          </style>
+          <div id="vis" style="width: 120px; height: 30px">visible</div>
+          <svg id="use-host" width="16" height="16"><use href="#ic"/></svg>
+          <div id="sprite" style="display: none"><svg><symbol id="ic" viewBox="0 0 10 10"><path d="M0 0h10v10z" fill="red"/></symbol></svg></div>
+          <div id="hid"></div>
+        "##;
+        let (mut runtime, document, mut engine) = setup(html);
+        let u0 = document.update();
+        engine.update(&u0.snapshot, &u0.changes);
+
+        // Appending plain un-identified `<svg>` icons and hidden elements with `::before`
+        // inside a `display: none` container must skip relayout completely.
+        runtime
+            .eval(
+                r#"
+                const hid = document.getElementById('hid');
+                const btn = document.createElement('div');
+                btn.className = 'icon';
+                btn.innerHTML = '<svg width="16" height="16"><path d="M1 1h8v8z"/></svg>';
+                hid.appendChild(btn);
+                "#,
+            )
+            .expect("append hidden icon");
+        let u1 = document.update();
+        let stats1 = engine.update_with_stats(&u1.snapshot, &u1.changes);
+        assert!(!stats1.full, "hidden icon + pseudo must skip: {stats1:?}");
+        assert_eq!(stats1.relayout_nodes, 0, "{stats1:?}");
+        assert!(!stats1.changed, "{stats1:?}");
+
+        // Modifying a path inside a hidden `<symbol id="ic">` still invalidates visible `<use>`.
+        runtime
+            .eval("document.querySelector('#ic path').setAttribute('fill', 'blue');")
+            .expect("edit sprite path");
+        let u2 = document.update();
+        let stats2 = engine.update_with_stats(&u2.snapshot, &u2.changes);
+        assert!(
+            stats2.full,
+            "referenced hidden symbol must update: {stats2:?}"
+        );
+        let mut fresh = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+        fresh.update(&u2.snapshot, &Changes::default());
+        assert_eq!(engine.display_list().items, fresh.display_list().items);
+    });
+}
+
+#[test]
+fn svg_descendant_restyle_repaints_drawing_without_full_rebuild() {
+    on_page(|| {
+        let html = r#"
+          <style>
+            body { margin: 0; }
+            #r { fill: rgb(255, 0, 0); }
+            body.dark #r { fill: rgb(0, 128, 255); }
+          </style>
+          <div id="box" style="width: 100px; height: 20px">label</div>
+          <svg id="svg" width="40" height="40" viewBox="0 0 40 40">
+            <rect id="r" x="2" y="2" width="20" height="20"/>
+          </svg>
+        "#;
+        let (mut runtime, document, mut engine) = setup(html);
+        let u0 = document.update();
+        engine.update(&u0.snapshot, &u0.changes);
+
+        // Eager update: restyling an SVG child repaints the drawing without rebuilding BoxTree.
+        runtime
+            .eval("document.body.classList.add('dark');")
+            .expect("add dark");
+        let u1 = document.update();
+        let stats1 = engine.update_with_stats(&u1.snapshot, &u1.changes);
+        assert!(
+            !stats1.full,
+            "svg child restyle must not full rebuild: {stats1:?}"
+        );
+        assert_eq!(stats1.relayout_nodes, 0, "{stats1:?}");
+        let mut fresh1 = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+        fresh1.update(&u1.snapshot, &Changes::default());
+        assert_eq!(engine.display_list().items, fresh1.display_list().items);
+
+        // Deferred geometry update followed by ensure_display_list must also refresh drawings.
+        runtime
+            .eval("document.body.classList.remove('dark');")
+            .expect("remove dark");
+        let u2 = document.update();
+        let stats2 = engine.update_geometry(&u2.snapshot, &u2.changes);
+        assert!(!stats2.full, "deferred svg child restyle: {stats2:?}");
+        assert!(!engine.has_drawings(), "drawings must be invalidated");
+        let list2 = engine.ensure_display_list();
+        let mut fresh2 = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+        fresh2.update(&u2.snapshot, &Changes::default());
+        assert_eq!(list2.items, fresh2.display_list().items);
+    });
+}
+
+#[test]
+fn float_in_isolated_bfc_keeps_sibling_flex_edits_incremental() {
+    on_page(|| {
+        let html = r#"
+          <style>
+            body { margin: 0; }
+            #app { display: flex; width: 500px; }
+            #sidebar { width: 140px; }
+            #editor { flex: 1; }
+            .fl { float: left; width: 40px; height: 40px; background: rgb(10, 20, 30); }
+          </style>
+          <div id="app">
+            <div id="sidebar"><p id="status">ready</p></div>
+            <div id="editor"><div class="fl"></div><div id="body">note text</div></div>
+          </div>
+        "#;
+        let (mut runtime, document, mut engine) = setup(html);
+        let u0 = document.update();
+        engine.update(&u0.snapshot, &u0.changes);
+
+        runtime
+            .eval("document.getElementById('status').textContent = 'updated status';")
+            .expect("edit sidebar");
+        let u1 = document.update();
+        let stats1 = engine.update_with_stats(&u1.snapshot, &u1.changes);
+        assert!(
+            !stats1.full,
+            "sibling flex edit with float elsewhere must stay incremental: {stats1:?}"
+        );
+        let mut fresh1 = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+        fresh1.update(&u1.snapshot, &Changes::default());
+        assert_eq!(engine.display_list().items, fresh1.display_list().items);
+    });
+}

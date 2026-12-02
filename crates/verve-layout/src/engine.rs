@@ -439,12 +439,21 @@ impl LayoutEngine {
     ) -> bool {
         let state = self.state.as_mut().expect("paint step has state");
         let looks: Vec<usize> = patches.iter().map(|(index, _)| *index).collect();
-        let calm = patches
-            .iter()
-            .all(|(index, props)| calm(&state.tree.boxes[*index].props, props));
+        let touched_svg = looks.iter().any(|&index| {
+            !state.tree.boxes[index].anonymous
+                && svg::is_root(snapshot, state.tree.boxes[index].node)
+        });
+        let calm = !touched_svg
+            && patches
+                .iter()
+                .all(|(index, props)| calm(&state.tree.boxes[*index].props, props));
         for (index, props) in patches {
             state.tree.boxes[index].props = props;
             state.tree.boxes[index].shed_style();
+        }
+        if touched_svg {
+            state.drawings = None;
+            state.located = OnceLock::new();
         }
         // An outside marker is read again with its item: its colour is its own style's.
         reread_markers(
@@ -457,7 +466,12 @@ impl LayoutEngine {
         state.adopt(snapshot, key);
         let moved = state.moved_by(snapshot);
         if defer_paint {
-            if state.list.is_some() {
+            if touched_svg {
+                if let Some(list) = state.list.take() {
+                    self.prior_list = Some(list);
+                }
+                state.pending_paint = None;
+            } else if state.list.is_some() {
                 match &mut state.pending_paint {
                     Some(pending) => {
                         pending.looks.extend(looks);
