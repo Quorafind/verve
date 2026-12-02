@@ -1,0 +1,32 @@
+[package]
+name = "verve-browser"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Verve Browser: a lightweight standalone multi-tab web browser built directly on verve, verve-dom, verve-layout, verve-page, and verve-webview, with zero Electron dependencies."
+publish = false
+
+[[bin]]
+name = "verve-browser"
+path = "src/main.rs"
+
+[dependencies]
+verve = { path = "../..", default-features = false, features = ["wasm"] }
+verve-dom = { path = "../verve-dom" }
+verve-layout = { path = "../verve-layout" }
+verve-page = { path = "../verve-page" }
+verve-webview = { path = "../verve-webview" }
+gpui = { workspace = true }
+gpui_platform = { workspace = true }
+async-channel = "2"
+url = "2.5"
+cookie = { version = "0.18", default-features = false }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+mimalloc-safe = { version = "=0.1.71", features = ["skip_collect_on_exit"] }
+
+[features]
+jit = ["verve/jit"]
+
+[lints]
+workspace = true

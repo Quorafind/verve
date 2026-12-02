@@ -7346,6 +7346,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "verve-browser"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "cookie",
+ "gpui",
+ "gpui_platform",
+ "mimalloc-safe",
+ "url",
+ "verve",
+ "verve-dom",
+ "verve-layout",
+ "verve-page",
+ "verve-webview",
+]
+
+[[package]]
 name = "verve-dom"
 version = "0.1.0"
 dependencies = [
