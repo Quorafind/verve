@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use taffy::style_helpers::{auto, length};
-use taffy::{LengthPercentage, Size, TaffyTree};
+use taffy::{LengthPercentage, Size};
 use verve_dom::css::initial_value;
 use verve_dom::{NodeId, Snapshot};
 
@@ -25,6 +25,7 @@ use crate::cache::{LayoutCache, is_cacheable_box};
 use crate::fonts::FontRegistry;
 use crate::grid::Areas;
 use crate::inline::{Ifc, InlineLayout, Parts};
+use crate::layout_tree::LayoutTree;
 use crate::marker::Marker;
 use crate::measure::TextMeasurer;
 use crate::props::{BoxProps, Display, Follow, Position, ReadContext, effective_display, read};
@@ -65,6 +66,8 @@ impl BoxNode {
             || self.props.follow != Follow::Nothing
             || self.follows_ghost != [false; 2]
             || self.props.position.is_out_of_flow()
+            || self.props.intrinsic_width.is_some()
+            || self.props.calcs.is_some()
     }
 
     /// Lets go of the box's copy of its style when taffy's is the same.
@@ -102,7 +105,7 @@ pub(crate) struct AtomRef {
 pub(crate) struct BoxTree {
     pub boxes: Vec<BoxNode>,
     /// The tree taffy lays out; a block of inline content is a leaf holding its [`Ifc`].
-    pub taffy: TaffyTree<Ifc>,
+    pub taffy: LayoutTree<Ifc>,
     /// The initial containing block: the viewport at the origin.
     pub root: taffy::NodeId,
     pub viewport: (f32, f32),
@@ -789,7 +792,7 @@ impl Builder<'_> {
             .iter()
             .filter(|node| node.follows_ghost != [false; 2])
             .count();
-        let mut taffy: TaffyTree<Ifc> = TaffyTree::with_capacity(self.boxes.len() + ghosts + 1);
+        let mut taffy: LayoutTree<Ifc> = LayoutTree::with_capacity(self.boxes.len() + ghosts + 1);
         taffy.disable_rounding();
         let html_node = self.snapshot.dom.html;
         let html = self.boxes.iter().position(|b| b.node == html_node);
@@ -868,7 +871,7 @@ impl Builder<'_> {
 
     /// Creates the taffy node of every box: a leaf from its style, holding the inline content if
     /// the box has any. Answers the atomic inlines and the boxes that hold content.
-    fn make_nodes(&mut self, taffy: &mut TaffyTree<Ifc>) -> (Vec<AtomRef>, Vec<usize>) {
+    fn make_nodes(&mut self, taffy: &mut LayoutTree<Ifc>) -> (Vec<AtomRef>, Vec<usize>) {
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
         let mut contents: HashMap<usize, Parts> =
             std::mem::take(&mut self.ifcs).into_iter().collect();
@@ -876,7 +879,10 @@ impl Builder<'_> {
         let mut holders = Vec::new();
         for index in 0..self.boxes.len() {
             // A taffy node is made from the style and holds no copy the boxes could drift from.
-            let style = self.boxes[index].props.style().clone();
+            let style = taffy.materialize_style(
+                self.boxes[index].props.style(),
+                self.boxes[index].props.calcs(),
+            );
             let node = match contents.remove(&index) {
                 Some(parts) => {
                     for (slot, atom) in parts.atoms.iter().enumerate() {
@@ -916,10 +922,11 @@ impl Builder<'_> {
 
 /// Sets each taffy node's children: its flat children that it lays out, in paint order, and then
 /// the absolute boxes hung under it from elsewhere. A hung box's ghost stays in its flat parent.
-fn join_children(boxes: &mut [BoxNode], taffy: &mut TaffyTree<Ifc>) {
+fn join_children(boxes: &mut [BoxNode], taffy: &mut LayoutTree<Ifc>) {
     for node in boxes.iter_mut() {
         if node.follows_ghost != [false; 2] {
-            node.ghost = taffy.new_leaf(node.props.style().clone()).ok();
+            let style = taffy.materialize_style(node.props.style(), node.props.calcs());
+            node.ghost = taffy.new_leaf(style).ok();
         }
     }
     let mut lists: Vec<Vec<taffy::NodeId>> = vec![Vec::new(); boxes.len()];

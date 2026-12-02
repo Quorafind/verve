@@ -9,6 +9,7 @@
 mod atoms;
 mod background;
 mod cache;
+mod calc_expr;
 mod chunks;
 mod controls;
 mod display_list;
@@ -27,6 +28,7 @@ mod impact;
 mod incremental;
 mod inline;
 mod layout;
+mod layout_tree;
 mod marker;
 mod mask;
 mod measure;

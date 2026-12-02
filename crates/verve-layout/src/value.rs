@@ -9,6 +9,8 @@ pub(crate) use verve_dom::css::split_trimmed as split_outside;
 use verve_dom::css::{Environment, length_calc};
 pub(crate) use verve_dom::css::{call_arguments, function_name, number, words};
 
+use crate::calc_expr::{CalcExpr, parse_calc_expr};
+
 /// What a length is measured against: the element's font size, the root's, and the viewport.
 #[derive(Clone, Debug)]
 pub(crate) struct Units {
@@ -52,8 +54,40 @@ impl Dim {
     }
 }
 
+/// A size along one axis, including deferred `calc()` / `min()` / `max()` / `clamp()` expressions
+/// that mix lengths with percentages.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DimVal {
+    Auto,
+    Px(f32),
+    Percent(f32),
+    Calc(CalcExpr),
+}
+
+/// A length, percentage, or deferred mathematical expression (`calc()`, `min()`, `max()`,
+/// `clamp()`) mixing lengths with percentages.
+pub(crate) fn length_percent_calc(text: &str, units: &Units) -> Option<DimVal> {
+    let trimmed = text.trim();
+    if let Some(amount) = length_calc(trimmed, units.font_size, units.root_font_size, &units.env) {
+        return Some(match (amount.px, amount.percent) {
+            (px, 0.) => DimVal::Px(px),
+            (0., percent) => DimVal::Percent(percent / 100.),
+            (px, percent) => DimVal::Calc(CalcExpr::Linear {
+                px,
+                share: percent / 100.,
+            }),
+        });
+    }
+    let expr = parse_calc_expr(trimmed, units)?;
+    Some(match expr.as_linear() {
+        Some((px, 0.)) => DimVal::Px(px),
+        Some((0., share)) => DimVal::Percent(share),
+        _ => DimVal::Calc(expr),
+    })
+}
+
 /// A length or a percentage: `None` for a value that is neither, and for `calc()` that mixes a
-/// length with a percentage, which taffy 0.13 cannot hold without a calc resolver.
+/// length with a percentage.
 pub(crate) fn length_percent(text: &str, units: &Units) -> Option<Dim> {
     let amount = length_calc(
         text.trim(),

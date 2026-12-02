@@ -344,9 +344,12 @@ fn mask(style: &mut Style, key: &str, value: &str) {
 }
 
 fn gap(style: &mut Style, _: &str, value: &str) {
-    let mut parts = value.split_whitespace();
-    let row = parts.next().unwrap_or("0").to_owned();
-    let column = parts.next().map_or_else(|| row.clone(), str::to_owned);
+    let parts = words(value);
+    let row = parts.first().copied().unwrap_or("0").to_owned();
+    let column = parts
+        .get(1)
+        .copied()
+        .map_or_else(|| row.clone(), str::to_owned);
     style.insert("row-gap".into(), row);
     style.insert("column-gap".into(), column);
     // `grid-gap` is the old name of `gap`.
@@ -568,7 +571,7 @@ fn border_parts(value: &str) -> (String, String, String) {
 }
 
 fn flex_parts(value: &str) -> (String, String, String) {
-    let parts: Vec<&str> = value.split_whitespace().collect();
+    let parts = words(value);
     match parts.as_slice() {
         ["none"] => ("0".into(), "0".into(), "auto".into()),
         ["auto"] => ("1".into(), "1".into(), "auto".into()),

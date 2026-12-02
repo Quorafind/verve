@@ -16,7 +16,8 @@ use taffy::{
     AvailableSpace, CompactLength, Dimension, LengthPercentage, LengthPercentageAuto, Size,
 };
 
-use crate::inline::{Atom, Fragment, RoomFit};
+use crate::inline::{Atom, Fragment, Ifc, RoomFit};
+use crate::layout_tree::LayoutTree;
 use crate::props::{BaselineRule, Display};
 use crate::tree::BoxTree;
 
@@ -49,10 +50,10 @@ fn classify_box_fit(
                 .or_else(|| parent_style.and_then(|ps| ps.align_items)),
             None | Some(taffy::AlignItems::STRETCH)
         );
-    let width_tag = style.size.width.into_raw().tag();
-    let is_definite = if width_tag == CompactLength::LENGTH_TAG {
+    let width_raw = style.size.width.into_raw();
+    let is_definite = if width_raw.tag() == CompactLength::LENGTH_TAG {
         true
-    } else if width_tag == CompactLength::PERCENT_TAG {
+    } else if width_raw.tag() == CompactLength::PERCENT_TAG || width_raw.is_calc() {
         parent_definite && (!parent_flex_or_grid || col_flex_stretched)
     } else if style.position == taffy::Position::Absolute {
         parent_definite && !style.inset.left.is_auto() && !style.inset.right.is_auto()
@@ -85,12 +86,13 @@ fn classify_box_fit(
     (is_definite, fit)
 }
 
-/// Whether any of the sizes that `resolve_percentages` reads is a percentage.
+/// Whether any of the sizes that `resolve_percentages` reads is a percentage or deferred `calc()`.
 pub(crate) fn has_percentages(style: &taffy::Style) -> bool {
-    let percent = |value: CompactLength| value.tag() == CompactLength::PERCENT_TAG;
-    percent(style.size.width.into_raw())
-        || percent(style.min_size.width.into_raw())
-        || percent(style.max_size.width.into_raw())
+    let relative =
+        |value: CompactLength| value.tag() == CompactLength::PERCENT_TAG || value.is_calc();
+    relative(style.size.width.into_raw())
+        || relative(style.min_size.width.into_raw())
+        || relative(style.max_size.width.into_raw())
         || [
             style.padding.left,
             style.padding.right,
@@ -98,7 +100,7 @@ pub(crate) fn has_percentages(style: &taffy::Style) -> bool {
             style.padding.bottom,
         ]
         .iter()
-        .any(|value| percent(value.into_raw()))
+        .any(|value| relative(value.into_raw()))
         || [
             style.margin.left,
             style.margin.right,
@@ -106,20 +108,15 @@ pub(crate) fn has_percentages(style: &taffy::Style) -> bool {
             style.margin.bottom,
         ]
         .iter()
-        .any(|value| percent(value.into_raw()))
+        .any(|value| relative(value.into_raw()))
 }
 
-/// A percentage, as the length it is of `basis`; a length and `auto` are not touched.
-fn of_basis(value: CompactLength, basis: f32) -> Option<f32> {
-    (value.tag() == CompactLength::PERCENT_TAG).then(|| value.value() * basis)
-}
-
-/// Makes the percentages of a box's width, margins and padding lengths of `basis`, the width of
-/// the content of the block the box is in. Heights are left alone: a percentage height of a block
-/// whose height is not known is `auto`, as taffy takes it.
-fn resolve_percentages(style: &mut taffy::Style, basis: f32) {
+/// Makes the percentages and deferred `calc()` values of a box's width, margins and padding
+/// lengths of `basis`, the width of the content of the block the box is in. Heights are left
+/// alone: a percentage height of a block whose height is not known is `auto`, as taffy takes it.
+fn resolve_percentages(taffy: &LayoutTree<Ifc>, style: &mut taffy::Style, basis: f32) {
     let dimension = |value: &mut Dimension| {
-        if let Some(px) = of_basis(value.into_raw(), basis) {
+        if let Some(px) = taffy.resolve_relative_compact(value.into_raw(), basis) {
             *value = Dimension::length(px);
         }
     };
@@ -127,7 +124,7 @@ fn resolve_percentages(style: &mut taffy::Style, basis: f32) {
     dimension(&mut style.min_size.width);
     dimension(&mut style.max_size.width);
     let pad = |value: &mut LengthPercentage| {
-        if let Some(px) = of_basis(value.into_raw(), basis) {
+        if let Some(px) = taffy.resolve_relative_compact(value.into_raw(), basis) {
             *value = LengthPercentage::length(px);
         }
     };
@@ -145,7 +142,7 @@ fn resolve_percentages(style: &mut taffy::Style, basis: f32) {
         &mut style.margin.top,
         &mut style.margin.bottom,
     ] {
-        if let Some(px) = of_basis(value.into_raw(), basis) {
+        if let Some(px) = taffy.resolve_relative_compact(value.into_raw(), basis) {
             *value = LengthPercentageAuto::length(px);
         }
     }
@@ -421,7 +418,7 @@ impl BoxTree {
         let resolved = match (&original, atom.avail) {
             (Some(style), Some(avail)) => {
                 let mut resolved = style.clone();
-                resolve_percentages(&mut resolved, avail);
+                resolve_percentages(&self.taffy, &mut resolved, avail);
                 (resolved != *style).then_some(resolved)
             }
             _ => None,

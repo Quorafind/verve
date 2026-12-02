@@ -16,7 +16,7 @@ verve-dom = { path = "../verve-dom", default-features = false }
 verve = { path = "../..", default-features = false }
 # The layout algorithms: the same copy and the same features as GPUI's own (`=0.13.0`), plus
 # nothing — block flow with floats, flexbox and grid.
-taffy = { version = "=0.13.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "float_layout", "content_size"] }
+taffy = { version = "=0.13.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "float_layout", "content_size", "calc"] }
 
 # Inline SVG: parsed and drawn by the copy of resvg and usvg that GPUI links, with the same
 # features, so the graph holds one of each.

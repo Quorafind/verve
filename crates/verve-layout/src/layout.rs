@@ -6,7 +6,9 @@
 
 use taffy::style_helpers::length;
 
-use crate::props::{Follow, Position};
+use crate::inline::Ifc;
+use crate::layout_tree::LayoutTree;
+use crate::props::{Follow, IntrinsicSize, Position, VerticalPadding};
 use crate::tree::BoxTree;
 
 /// Where taffy put each box, by box index.
@@ -45,6 +47,10 @@ pub(crate) fn settle(tree: &mut BoxTree) -> Laid {
     tree.compute();
     let mut laid = read(tree);
     if resolve_percent_padding(tree, &laid) {
+        tree.compute();
+        laid = read(tree);
+    }
+    if size_intrinsic_widths(tree, &laid) {
         tree.compute();
         laid = read(tree);
     }
@@ -336,15 +342,24 @@ fn resolve_percent_padding(tree: &mut BoxTree, laid: &Laid) -> bool {
                 inner - pad_left - pad_right
             }
         });
+        let resolve_side = |side: VerticalPadding| match side {
+            VerticalPadding::Percent(share) => (share * basis).max(0.),
+            VerticalPadding::Calc(idx) => node
+                .props
+                .calcs()
+                .get(idx as usize)
+                .map_or(0., |expr| expr.eval(basis))
+                .max(0.),
+        };
         let Ok(current) = tree.taffy.style(node.taffy) else {
             continue;
         };
         let mut style = current.clone();
-        if let Some(share) = shares[0] {
-            style.padding.top = length(share * basis);
+        if let Some(side) = shares[0] {
+            style.padding.top = length(resolve_side(side));
         }
-        if let Some(share) = shares[1] {
-            style.padding.bottom = length(share * basis);
+        if let Some(side) = shares[1] {
+            style.padding.bottom = length(resolve_side(side));
         }
         if style != *current {
             changed |= tree.taffy.set_style(node.taffy, style).is_ok();
@@ -353,26 +368,96 @@ fn resolve_percent_padding(tree: &mut BoxTree, laid: &Laid) -> bool {
     changed
 }
 
-fn resolve_lpa(dim: taffy::LengthPercentageAuto, basis: f32) -> f32 {
-    let raw = dim.into_raw();
-    if raw.tag() == taffy::CompactLength::LENGTH_TAG {
-        raw.value()
-    } else if raw.tag() == taffy::CompactLength::PERCENT_TAG {
-        raw.value() * basis
-    } else {
-        0.
-    }
+fn resolve_lpa(taffy: &LayoutTree<Ifc>, dim: taffy::LengthPercentageAuto, basis: f32) -> f32 {
+    taffy.resolve_compact(dim.into_raw(), basis).unwrap_or(0.)
 }
 
-fn resolve_opt_dim(dim: taffy::Dimension, basis: f32) -> Option<f32> {
-    let raw = dim.into_raw();
-    if raw.tag() == taffy::CompactLength::LENGTH_TAG {
-        Some(raw.value())
-    } else if raw.tag() == taffy::CompactLength::PERCENT_TAG {
-        Some(raw.value() * basis)
-    } else {
-        None
+fn resolve_opt_dim(taffy: &LayoutTree<Ifc>, dim: taffy::Dimension, basis: f32) -> Option<f32> {
+    taffy.resolve_compact(dim.into_raw(), basis)
+}
+
+/// Resolves CSS Sizing Level 3 intrinsic width keywords (`min-content`, `max-content`,
+/// `fit-content`) bottom-up so nested intrinsic-width boxes measure accurately.
+fn size_intrinsic_widths(tree: &mut BoxTree, laid: &Laid) -> bool {
+    let targets: Vec<usize> = (0..tree.boxes.len())
+        .rev()
+        .filter(|&i| tree.boxes[i].props.intrinsic_width.is_some())
+        .collect();
+    if targets.is_empty() {
+        return false;
     }
+    let mut changed = false;
+    for index in targets {
+        let Some(target) = measure_intrinsic_width(tree, laid, index) else {
+            continue;
+        };
+        let taffy_node = tree.boxes[index].taffy;
+        let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
+            continue;
+        };
+        let mut style = current;
+        style.size.width = length(target);
+        changed |= tree.taffy.set_style(taffy_node, style).is_ok();
+    }
+    changed
+}
+
+fn measure_intrinsic_width(tree: &mut BoxTree, laid: &Laid, index: usize) -> Option<f32> {
+    let kind = tree.boxes[index].props.intrinsic_width?;
+    let taffy_node = tree.boxes[index].taffy;
+    let current = tree.taffy.style(taffy_node).ok()?.clone();
+    let out_of_flow = tree.boxes[index].props.position.is_out_of_flow();
+    let cb_w = tree.boxes[index].parent.map_or(tree.viewport.0, |parent| {
+        let [_, br, _, bl] = laid.border[parent];
+        let inner = laid.size[parent][0] - bl - br;
+        if out_of_flow {
+            inner.max(0.)
+        } else {
+            let [_, pr, _, pl] = laid.padding[parent];
+            (inner - pl - pr).max(0.)
+        }
+    });
+    let margin_h = resolve_lpa(&tree.taffy, current.margin.left, cb_w)
+        + resolve_lpa(&tree.taffy, current.margin.right, cb_w);
+    let insets_h = if out_of_flow {
+        resolve_lpa(&tree.taffy, current.inset.left, cb_w)
+            + resolve_lpa(&tree.taffy, current.inset.right, cb_w)
+    } else {
+        0.
+    };
+    let avail = (cb_w - insets_h - margin_h).max(0.);
+    let [_, br, _, bl] = laid.border[index];
+    let [_, pr, _, pl] = laid.padding[index];
+    let around_h = bl + br + pl + pr;
+    let measure_at = |tree: &mut BoxTree, space: taffy::AvailableSpace| -> f32 {
+        tree.layout_alone(index, space);
+        tree.taffy.layout(taffy_node).map_or(around_h, |l| {
+            let measured_around = l.border.left + l.border.right + l.padding.left + l.padding.right;
+            (l.size.width - measured_around).max(0.) + around_h
+        })
+    };
+    let mut fit = match kind {
+        IntrinsicSize::Min => measure_at(tree, taffy::AvailableSpace::MinContent),
+        IntrinsicSize::Max => measure_at(tree, taffy::AvailableSpace::MaxContent),
+        IntrinsicSize::Fit => {
+            let min_w = measure_at(tree, taffy::AvailableSpace::MinContent);
+            let max_w = measure_at(tree, taffy::AvailableSpace::MaxContent);
+            max_w.min(avail).max(min_w)
+        }
+    };
+    let border_box = current.box_sizing == taffy::BoxSizing::BorderBox;
+    let extra = if border_box { 0. } else { around_h };
+    if let Some(max_lim) = resolve_opt_dim(&tree.taffy, current.max_size.width, cb_w) {
+        fit = fit.min(max_lim + extra);
+    }
+    if let Some(min_lim) = resolve_opt_dim(&tree.taffy, current.min_size.width, cb_w) {
+        fit = fit.max(min_lim + extra);
+    }
+    Some(if border_box {
+        fit
+    } else {
+        (fit - around_h).max(0.)
+    })
 }
 
 /// Out-of-flow shrink-to-fit containers that hold a row flex box with a definite-basis growing
@@ -394,12 +479,13 @@ fn shrink_to_fit_flex_roots(tree: &BoxTree) -> Vec<usize> {
         }
         let has_growing_basis = node.children.iter().any(|&child| {
             tree.taffy.style(tree.boxes[child].taffy).is_ok_and(|cs| {
+                let raw = cs.flex_basis.into_raw();
                 !tree.boxes[child].props.position.is_out_of_flow()
                     && cs.flex_grow > 0.
-                    && matches!(
-                        cs.flex_basis.into_raw().tag(),
+                    && (matches!(
+                        raw.tag(),
                         taffy::CompactLength::LENGTH_TAG | taffy::CompactLength::PERCENT_TAG
-                    )
+                    ) || raw.is_calc())
             })
         });
         if !has_growing_basis {
@@ -448,10 +534,10 @@ fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid) -> bool {
             let [_, br, _, bl] = laid.border[parent];
             (laid.size[parent][0] - bl - br).max(0.)
         });
-        let left_in = resolve_lpa(current.inset.left, cb_w);
-        let right_in = resolve_lpa(current.inset.right, cb_w);
-        let margin_h =
-            resolve_lpa(current.margin.left, cb_w) + resolve_lpa(current.margin.right, cb_w);
+        let left_in = resolve_lpa(&tree.taffy, current.inset.left, cb_w);
+        let right_in = resolve_lpa(&tree.taffy, current.inset.right, cb_w);
+        let margin_h = resolve_lpa(&tree.taffy, current.margin.left, cb_w)
+            + resolve_lpa(&tree.taffy, current.margin.right, cb_w);
         let avail = (cb_w - left_in - right_in - margin_h).max(0.);
 
         tree.layout_alone(root, taffy::AvailableSpace::MinContent);
@@ -467,10 +553,10 @@ fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid) -> bool {
         } else {
             bl + br + pl + pr
         };
-        if let Some(max_lim) = resolve_opt_dim(current.max_size.width, cb_w) {
+        if let Some(max_lim) = resolve_opt_dim(&tree.taffy, current.max_size.width, cb_w) {
             fit = fit.min(max_lim + extra);
         }
-        if let Some(min_lim) = resolve_opt_dim(current.min_size.width, cb_w) {
+        if let Some(min_lim) = resolve_opt_dim(&tree.taffy, current.min_size.width, cb_w) {
             fit = fit.max(min_lim + extra);
         }
         let target = if current.box_sizing == taffy::BoxSizing::BorderBox {
@@ -515,18 +601,18 @@ fn resolve_abs_vertical_auto_margins(tree: &mut BoxTree, laid: &Laid) -> bool {
                 (laid.size[parent][1] - bt - bb).max(0.),
             )
         });
-        let top_in = resolve_lpa(current.inset.top, cb_h);
-        let bottom_in = resolve_lpa(current.inset.bottom, cb_h);
+        let top_in = resolve_lpa(&tree.taffy, current.inset.top, cb_h);
+        let bottom_in = resolve_lpa(&tree.taffy, current.inset.bottom, cb_h);
         let top_auto = current.margin.top.is_auto();
         let bottom_auto = current.margin.bottom.is_auto();
         let fixed_margin = if top_auto {
             0.
         } else {
-            resolve_lpa(current.margin.top, cb_w)
+            resolve_lpa(&tree.taffy, current.margin.top, cb_w)
         } + if bottom_auto {
             0.
         } else {
-            resolve_lpa(current.margin.bottom, cb_w)
+            resolve_lpa(&tree.taffy, current.margin.bottom, cb_w)
         };
         let free = cb_h - top_in - bottom_in - laid.size[index][1] - fixed_margin;
         let mut style = current.clone();
@@ -583,7 +669,9 @@ fn scale_ratio_heights(tree: &mut BoxTree, laid: &Laid) -> bool {
                 let border_box = style.box_sizing == taffy::BoxSizing::BorderBox;
                 let limit = |dim: taffy::Dimension, share: Option<f32>, side: usize| {
                     let raw = dim.into_raw();
-                    let px = if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+                    let px = if raw.is_calc() {
+                        tree.taffy.resolve_calc(raw.calc_value(), share?)
+                    } else if raw.tag() == taffy::CompactLength::LENGTH_TAG {
                         raw.value()
                     } else if raw.tag() == taffy::CompactLength::PERCENT_TAG {
                         raw.value() * share?
