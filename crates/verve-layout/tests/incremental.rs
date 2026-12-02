@@ -1294,9 +1294,13 @@ fn a_float_in_an_untouched_block_still_clears_after_an_edit_above_it() {
         );
         let stats =
             page.edit("document.getElementById('p').firstChild.data = 'word '.repeat(300);");
-        // A page with a float is laid out whole after an edit: as many boxes as a layout from
-        // scratch has, not the paragraph and its ancestors.
-        assert_eq!(stats.relayout_nodes, page.from_scratch, "{stats:?}");
+        // A page with a float still clears accurately via `float_bfc_nodes` re-dirtying without
+        // falling back to a full BoxTree rebuild (`page.edit` verifies exact equality with fresh).
+        assert!(!stats.full, "{stats:?}");
+        assert!(
+            stats.relayout_nodes > 0 && stats.relayout_nodes < page.from_scratch,
+            "{stats:?}"
+        );
     });
 }
 
