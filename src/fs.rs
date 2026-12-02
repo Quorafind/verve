@@ -1,12 +1,10 @@
 //! `fs`, `fs/promises`: the disk, as Node's `fs` reaches it — a desktop Obsidian plugin may,
 //! and some do (exporters, backup and sync plugins, ones that read a vault's own config).
 //!
-//! Every operation is written once, synchronously, as `fs.<name>Sync` has it; the callback form
-//! (`fs.readFile(path, callback)`, the callback called once this turn of the loop is over) and
-//! the promise form (`fs.promises.readFile`) are made from it. Errors are Node's: an `Error`
-//! with `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EACCES`, `EPERM`…),
-//! `errno`, `syscall` and `path` (and `dest`), and the message Node writes — `ENOENT: no such
-//! file or directory, open 'C:\vault\x.md'`.
+//! Every operation is written once, synchronously, as `fs.<name>Sync` has it; callback and
+//! promise forms wrap it (with disk writes offloaded to a background FIFO worker when a host
+//! waker is installed). Errors are Node's (`ENOENT`, `EEXIST`, `EACCES`…) with `errno`, `syscall`,
+//! `path` and Node's message format.
 //!
 //! File descriptors are this realm's own: `openSync` answers a number that stands for a file
 //! kept open here, and `readSync`, `writeSync`, `fstatSync`, `closeSync` take it; 1 and 2 write
@@ -29,6 +27,7 @@ use crate::native::{
 };
 use crate::vfs::View;
 
+pub(crate) mod async_io;
 mod classes;
 mod fd;
 mod original;
@@ -1779,6 +1778,7 @@ fn table_exports(
         let callback = closure(context, name, *length + 1, with_callback, op);
         fs.set(JsString::from(*name), callback, false, context)?;
     }
+    async_io::install_write_exports(context, original, fs, promises)?;
     // `realpath.native`, the same here.
     for name in ["realpath", "realpathSync"] {
         let f = fs.get(JsString::from(name), context)?;

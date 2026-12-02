@@ -104,13 +104,13 @@ struct GcConfig {
     used_space_percentage: usize,
 }
 
-/// Initial allocation threshold before the first automatic collection (8 MiB).
-const DEFAULT_THRESHOLD: usize = 8 * 1024 * 1024;
+/// Initial allocation threshold before the first automatic collection (24 `MiB`).
+const DEFAULT_THRESHOLD: usize = 24 * 1024 * 1024;
 /// Target live-ratio percentage after collection: 50% gives a 2x heap growth factor.
 const DEFAULT_USED_SPACE_PERCENTAGE: usize = 50;
 
-// Setting the defaults to a 2x growth factor starting at 8 MiB to avoid repeated full-heap
-// mark-sweep cycles during application startup while keeping RSS bounded.
+// Setting the defaults to a 2x growth factor starting at 24 MiB avoids repeated full-heap
+// mark-sweep pauses during application startup while still shrinking back after temporary spikes.
 impl Default for GcConfig {
     fn default() -> Self {
         Self {
@@ -261,9 +261,9 @@ impl Allocator {
             let pct = gc.config.used_space_percentage.clamp(1, 99);
             // Grow threshold when live heap stays above the target live ratio; shrink gently
             // back down after a temporary spike drops below a quarter of the threshold.
-            if live > gc.config.threshold / 100 * pct {
-                gc.config.threshold = (live.saturating_mul(100) / pct).max(DEFAULT_THRESHOLD);
-            } else if gc.config.threshold > DEFAULT_THRESHOLD && live < gc.config.threshold / 4 {
+            if live > gc.config.threshold / 100 * pct
+                || (gc.config.threshold > DEFAULT_THRESHOLD && live < gc.config.threshold / 4)
+            {
                 gc.config.threshold = (live.saturating_mul(100) / pct).max(DEFAULT_THRESHOLD);
             }
         }
