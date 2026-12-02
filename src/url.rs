@@ -270,6 +270,28 @@ const URL_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 ];
 
 const URL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
+    ("parse", 1, |_, args, cx| {
+        if args.is_empty() {
+            return Err(type_error("The \"url\" argument must be specified"));
+        }
+        let input = arg_text(args, 0, cx)?;
+        let base = match arg(args, 1) {
+            b if b.is_undefined() => None,
+            b => Some(text_of(&b, cx)?),
+        };
+        let Ok(url) = parse(&input, base.as_deref()) else {
+            return Ok(JsValue::null());
+        };
+        let prototype = prototype_of(&JsValue::undefined(), "URL", cx)?;
+        let object = JsObject::from_proto_and_data(
+            prototype,
+            UrlData {
+                url: RefCell::new(url),
+                params: boa_gc::GcRefCell::new(None),
+            },
+        );
+        Ok(object.into())
+    }),
     ("canParse", 2, |_, args, cx| {
         let input = arg_text(args, 0, cx)?;
         let base = match arg(args, 1) {

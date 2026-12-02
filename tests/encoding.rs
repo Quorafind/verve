@@ -192,6 +192,14 @@ fn urls_parse_and_their_params_follow_them() {
             "true",
         ),
         (
+            "URL.parse.length === 1 && URL.parse('https://e.com/a') instanceof URL && URL.parse('/b', 'https://e.com/a').href === 'https://e.com/b' && URL.parse('not a url') === null && URL.parse('/b', 'bad') === null",
+            "true",
+        ),
+        (
+            "(() => { try { URL.parse(); return 'no-throw' } catch (e) { return e.name } })()",
+            "TypeError",
+        ),
+        (
             "new URLSearchParams('?a=1&a=2&b=3').getAll('a').join()",
             "1,2",
         ),

@@ -23,6 +23,7 @@ pub mod fetch;
 pub mod fonts;
 mod geometry;
 pub mod live;
+pub mod navigation;
 pub mod node;
 pub mod observers;
 pub mod permissions;
