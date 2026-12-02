@@ -31,7 +31,7 @@ const RELEASE_AFTER: Duration = Duration::from_secs(1);
 /// How many bytes of decoded pixels are kept for pictures the display list does not name now
 /// (hidden, or swapped by a `:hover`), so that showing them again is not blank. The least
 /// recently named go first.
-const IDLE_BUDGET: usize = 128 << 20;
+const IDLE_BUDGET: usize = 24 << 20;
 
 struct Job {
     key: ImageKey,
@@ -350,6 +350,29 @@ impl PageImages {
         }
         self.jobs = None;
         self.done = None;
+    }
+
+    /// Drops all decoded image pixels, vector/canvas surfaces, and stops the idle decoder thread
+    /// when a background tab hibernates; returning to foreground re-syncs from raw document bytes.
+    pub fn purge_hidden(&mut self) {
+        self.lose_thread();
+        self.known.clear();
+        self.known.shrink_to_fit();
+        self.named.clear();
+        self.sent.clear();
+        self.decoded.clear();
+        self.decoded.shrink_to_fit();
+        self.vectors.clear();
+        self.vectors.shrink_to_fit();
+        self.surfaces.clear();
+        self.surfaces.shrink_to_fit();
+        self.clocks.clear();
+        self.patched = None;
+        self.listed.clear();
+        self.pictured = None;
+        self.idle.clear();
+        self.published = Arc::new(ImageTable::default());
+        self.changed = true;
     }
 
     /// Starts the decoding thread; answers whether there is one.

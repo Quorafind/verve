@@ -31,6 +31,16 @@ const HIDDEN_BEAT: Duration = Duration::from_secs(1);
 /// Quiet tabs run a one-shot GC + detached-DOM sweep + allocator purge after this delay.
 const IDLE_SWEEP_DELAY: Duration = Duration::from_secs(2);
 
+/// Hidden background tabs hibernate (release layout tree, decoded images, and transient caches)
+/// once idle in the background for this duration.
+const HIBERNATE_DELAY: Duration = Duration::from_secs(6);
+
+/// Per-tab Boa GC minimum allocation threshold (8 MiB instead of the 24 MiB desktop-app default).
+const TAB_GC_THRESHOLD: usize = 8 * 1024 * 1024;
+
+/// Per-tab isolate thread stack size (8 MiB; native recursion limit is 4 MiB, well above 1 MiB).
+const TAB_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 /// Configuration passed when spawning a fresh [`WebPageGuest`].
 #[derive(Clone)]
 pub struct PageConfig {
@@ -100,6 +110,9 @@ pub struct WebPageGuest {
     timers_ran: Instant,
     last_activity: Instant,
     idle_swept: bool,
+    hidden_since: Option<Instant>,
+    hibernated: bool,
+    needs_publish: bool,
     pending_events: Vec<TabEvent>,
     stopped: bool,
 }
@@ -146,6 +159,9 @@ impl WebPageGuest {
             timers_ran: Instant::now(),
             last_activity: Instant::now(),
             idle_swept: false,
+            hidden_since: (!config.visible).then(Instant::now),
+            hibernated: false,
+            needs_publish: config.visible,
             pending_events: Vec::new(),
             stopped: false,
         }
@@ -220,6 +236,13 @@ impl WebPageGuest {
                 let hidden = !drawn;
                 self.document.set_visibility(&mut self.runtime, hidden);
                 self.images.set_hidden(hidden, Instant::now());
+                if hidden {
+                    self.hidden_since.get_or_insert_with(Instant::now);
+                } else {
+                    self.hidden_since = None;
+                    self.hibernated = false;
+                    self.needs_publish = true;
+                }
             }
             PageInput::Frame { .. } => self.handle_frame(),
             PageInput::Drag(drag) => self.handle_drag(drag),
@@ -330,7 +353,24 @@ impl WebPageGuest {
             && self.layout.gliding().is_empty()
     }
 
+    fn can_hibernate(&self) -> bool {
+        self.document.is_hidden() && !self.hibernated && !self.document.is_loading()
+    }
+
     fn maybe_idle_sweep(&mut self) {
+        if self.can_hibernate()
+            && self
+                .hidden_since
+                .is_some_and(|since| since.elapsed() >= HIBERNATE_DELAY)
+        {
+            self.layout.hibernate(&self.document);
+            self.images.purge_hidden();
+            self.document.release_transient_caches(&mut self.runtime);
+            verve_page::allocator::purge();
+            self.hibernated = true;
+            self.idle_swept = true;
+            return;
+        }
         if !self.can_idle_sweep() {
             return;
         }
@@ -457,12 +497,18 @@ impl Guest for WebPageGuest {
                 IDLE_SWEEP_DELAY.saturating_sub(self.last_activity.elapsed())
             }
         });
+        let hibernate = self.can_hibernate().then(|| {
+            self.hidden_since.map_or(HIBERNATE_DELAY, |since| {
+                HIBERNATE_DELAY.saturating_sub(since.elapsed())
+            })
+        });
         due.into_iter()
             .chain(loading_poll)
             .chain(decoding)
             .chain(frame)
             .chain(release)
             .chain(idle_sweep)
+            .chain(hibernate)
             .min()
     }
 
@@ -475,6 +521,11 @@ impl Guest for WebPageGuest {
     }
 
     fn publish(&mut self, applied: u64, ran: bool) -> Option<PageView> {
+        if self.document.is_hidden() {
+            self.said_wants_frame = false;
+            return None;
+        }
+        let forced = std::mem::take(&mut self.needs_publish);
         self.document.commit_canvases();
         self.document.ensure_layout();
         self.layout.follow_focus(&mut self.runtime, &self.document);
@@ -493,10 +544,10 @@ impl Guest for WebPageGuest {
         let (list, moved) = self.images.animate(&list, Instant::now());
         let open_select = self.document.take_open_select();
         let gliding = self.layout.gliding();
-        let wants_frame =
-            (self.document.wants_frame() || !gliding.is_empty()) && !self.document.is_hidden();
+        let wants_frame = self.document.wants_frame() || !gliding.is_empty();
         let flipped = std::mem::replace(&mut self.said_wants_frame, wants_frame) != wants_frame;
-        let wanted = ran
+        let wanted = forced
+            || ran
             || changed
             || new_list
             || new_images
@@ -535,6 +586,7 @@ impl Guest for WebPageGuest {
 /// access, web-standard ESM resolution, and all Node globals removed from the global object.
 fn build_sandbox_runtime() -> Runtime {
     let mut runtime = Runtime::new();
+    verve::boa_gc::set_threshold(TAB_GC_THRESHOLD);
     runtime.set_permissions(Permissions {
         outbound: vec![NetworkRule {
             host: None,
@@ -825,7 +877,7 @@ impl TabSession {
         let wake = Arc::clone(&self.wake);
         let options = IsolateOptions {
             name: format!("browser-tab-{}-g{}", self.id, self.generation),
-            stack_size: 32 * 1024 * 1024,
+            stack_size: TAB_STACK_SIZE,
             idle: Duration::from_millis(250),
         };
         if let Ok(isolate) =
@@ -970,5 +1022,56 @@ mod tests {
         assert_eq!(opened.as_deref(), Some("https://example.com/"));
 
         stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn background_hibernation_releases_layout_and_preserves_js_state() {
+        let mut guest = WebPageGuest::new(PageConfig {
+            viewport: (800., 600.),
+            scale: 1.,
+            dark: false,
+            visible: true,
+            measurer: Arc::new(HeadlessMeasurer),
+            cookies: BrowserCookies::new(),
+        });
+        guest.load_url(START_URL);
+        guest.tick();
+        assert!(
+            guest.publish(1, true).is_some(),
+            "foreground tab publishes a painted view"
+        );
+        assert_eq!(
+            guest
+                .eval_string("window.__kept = 'alive'; window.__kept")
+                .expect("js runs"),
+            "alive"
+        );
+
+        // Background the tab: no frames are published while hidden.
+        guest.apply_input(PageInput::Visibility(false));
+        assert!(guest.publish(2, true).is_none());
+
+        // Fast-forward past the hibernation threshold and tick.
+        guest.hidden_since = Some(Instant::now() - HIBERNATE_DELAY - Duration::from_secs(1));
+        guest.tick();
+        assert!(guest.hibernated, "background tab should hibernate when due");
+
+        // JS heap state stays intact across hibernation.
+        assert_eq!(
+            guest.eval_string("window.__kept").expect("js state intact"),
+            "alive"
+        );
+
+        // Returning to foreground clears hibernation and republishes a fresh view.
+        guest.apply_input(PageInput::Visibility(true));
+        assert!(!guest.hibernated);
+        let restored = guest.publish(3, false);
+        assert!(
+            restored
+                .as_ref()
+                .and_then(|v| v.display_list.as_ref())
+                .is_some(),
+            "foreground tab rebuilds its display list after hibernation"
+        );
     }
 }

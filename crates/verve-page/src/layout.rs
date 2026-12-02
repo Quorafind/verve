@@ -63,6 +63,15 @@ impl PageLayout {
         self.engine.borrow().memory()
     }
 
+    /// Releases the layout tree, display list, and shaping/style caches for a hibernated
+    /// background tab, marking the document stale so returning to foreground rebuilds cleanly.
+    pub fn hibernate(&mut self, document: &Document) {
+        self.glides = Glides::default();
+        self.published = 0;
+        self.engine.borrow_mut().release_caches();
+        document.invalidate_layout();
+    }
+
     /// Lays `document` out from now on, measuring text with `measurer` and registering loaded
     /// `@font-face` binaries into `measurer`.
     pub fn install(document: &Document, measurer: Arc<dyn TextMeasurer>) -> Self {

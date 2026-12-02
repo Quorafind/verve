@@ -100,6 +100,8 @@ const FREE_PER_ALLOCATION: usize = 32;
 struct GcConfig {
     /// The threshold at which the garbage collector will trigger a collection.
     threshold: usize,
+    /// Minimum threshold floor after post-collection shrink.
+    min_threshold: usize,
     /// The percentage of used space at which the garbage collector will trigger a collection.
     used_space_percentage: usize,
 }
@@ -115,6 +117,7 @@ impl Default for GcConfig {
     fn default() -> Self {
         Self {
             threshold: DEFAULT_THRESHOLD,
+            min_threshold: DEFAULT_THRESHOLD,
             used_space_percentage: DEFAULT_USED_SPACE_PERCENTAGE,
         }
     }
@@ -259,12 +262,13 @@ impl Allocator {
 
             let live = gc.runtime.bytes_allocated;
             let pct = gc.config.used_space_percentage.clamp(1, 99);
+            let floor = gc.config.min_threshold;
             // Grow threshold when live heap stays above the target live ratio; shrink gently
             // back down after a temporary spike drops below a quarter of the threshold.
             if live > gc.config.threshold / 100 * pct
-                || (gc.config.threshold > DEFAULT_THRESHOLD && live < gc.config.threshold / 4)
+                || (gc.config.threshold > floor && live < gc.config.threshold / 4)
             {
-                gc.config.threshold = (live.saturating_mul(100) / pct).max(DEFAULT_THRESHOLD);
+                gc.config.threshold = (live.saturating_mul(100) / pct).max(floor);
             }
         }
     }
@@ -676,6 +680,18 @@ pub fn stats() -> GcStats {
             unfreed: gc.unfreed.len(),
         }
     })
+}
+
+/// Configures the current thread's GC minimum threshold and resets the active threshold to match
+/// (or to the target live-ratio multiple if more bytes are already live).
+pub fn set_threshold(bytes: usize) {
+    let floor = bytes.max(256 * 1024);
+    BOA_GC.with(|current| {
+        let mut gc = current.borrow_mut();
+        gc.config.min_threshold = floor;
+        let pct = gc.config.used_space_percentage.clamp(1, 99);
+        gc.config.threshold = (gc.runtime.bytes_allocated.saturating_mul(100) / pct).max(floor);
+    });
 }
 
 /// Forcefully runs a garbage collection of all inaccessible nodes.

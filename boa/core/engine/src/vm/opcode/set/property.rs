@@ -10,7 +10,7 @@ use crate::{
     object::{internal_methods::InternalMethodPropertyContext, shape::slot::SlotAttributes},
     property::{PropertyDescriptor, PropertyKey},
     vm::{
-        inline_cache::{AddCache, has_ordinary_property_methods},
+        inline_cache::{InlineCache, has_ordinary_property_methods},
         opcode::Operation,
     },
 };
@@ -29,7 +29,7 @@ fn set_new_own_property(
     object: &JsObject,
     key: &PropertyKey,
     value: JsValue,
-    adds: &AddCache,
+    ic: &InlineCache,
 ) -> bool {
     if !has_ordinary_property_methods(object.vtable()) {
         return false;
@@ -63,7 +63,7 @@ fn set_new_own_property(
             .configurable(true)
             .build(),
     );
-    adds.record(&from, key, object);
+    ic.record_add(&from, key, object);
     true
 }
 
@@ -140,11 +140,11 @@ fn set_by_name(
     let is_receiver = receiver
         .as_object()
         .is_some_and(|receiver| JsObject::equals(&object, &receiver));
-    if is_receiver && ic.adds.add(&object, &value) {
+    if is_receiver && ic.add_property(&object, &value) {
         return Ok(());
     }
     let name: PropertyKey = ic.name.clone().into();
-    if is_receiver && set_new_own_property(&object, &name, value.clone(), &ic.adds) {
+    if is_receiver && set_new_own_property(&object, &name, value.clone(), ic) {
         return Ok(());
     }
 

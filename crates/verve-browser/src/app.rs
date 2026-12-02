@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, Window, div, px, rgb};
@@ -19,11 +20,17 @@ use crate::cookies::BrowserCookies;
 use crate::page_guest::{TabAction, TabInit, TabSession};
 use crate::url_bar::{START_URL, normalize_input};
 
+/// Background tabs release their GPUI sprite-atlas textures and cached paint/snapshot trees after
+/// this duration; returning to foreground rebuilds them on the next frame.
+const SURFACE_RELEASE_DELAY: Duration = Duration::from_secs(6);
+
 struct BrowserTab {
     session: Rc<RefCell<TabSession>>,
     view: Entity<DomView>,
     wants_frame: bool,
     frame_scheduled: bool,
+    hidden_since: Option<Instant>,
+    surface_released: bool,
     /// Latest hovered link URL written synchronously by `DomView::on_hover` without borrowing GPUI.
     hover_url: Rc<RefCell<String>>,
     rendered_hover_url: String,
@@ -96,7 +103,10 @@ impl BrowserWindow {
                 changed = true;
             }
             let (view_opt, actions) = self.tabs[idx].session.borrow_mut().poll();
-            if let Some(page_view) = view_opt {
+            if let Some(page_view) = view_opt
+                && is_active
+            {
+                self.tabs[idx].surface_released = false;
                 self.apply_page_view(idx, page_view, window, cx);
                 changed = true;
             }
@@ -107,6 +117,7 @@ impl BrowserWindow {
                         self.tabs[idx].hover_url.borrow_mut().clear();
                         self.tabs[idx].rendered_hover_url.clear();
                         self.tabs[idx].view.update(cx, |v, cx| {
+                            v.release_surface(window);
                             if v.note_document(generation) {
                                 cx.notify();
                             }
@@ -121,6 +132,16 @@ impl BrowserWindow {
             }
             if is_active {
                 self.schedule_frame_if_needed(idx, window, cx);
+            } else if !self.tabs[idx].surface_released
+                && self.tabs[idx]
+                    .hidden_since
+                    .is_some_and(|since| since.elapsed() >= SURFACE_RELEASE_DELAY)
+            {
+                self.tabs[idx].surface_released = true;
+                self.tabs[idx]
+                    .view
+                    .update(cx, |v, _| v.release_surface(window));
+                verve_page::allocator::purge();
             }
         }
         for url in to_open {
@@ -234,14 +255,16 @@ impl BrowserWindow {
         let hover_url = Rc::new(RefCell::new(String::new()));
         let jobs = Rc::new(Cell::new(0u64));
         let view = self.make_dom_view(Rc::clone(&session), Rc::clone(&hover_url), jobs, cx);
-        if activate && let Some(prev) = self.tabs.get(self.active) {
-            prev.session.borrow_mut().set_visible(false);
+        if activate && self.active < self.tabs.len() {
+            self.mark_tab_hidden(self.active, cx);
         }
         self.tabs.push(BrowserTab {
             session,
             view,
             wants_frame: false,
             frame_scheduled: false,
+            hidden_since: (!activate).then(Instant::now),
+            surface_released: !activate,
             hover_url,
             rendered_hover_url: String::new(),
             last_viewport: vp,
@@ -316,14 +339,33 @@ impl BrowserWindow {
         (w, h)
     }
 
+    fn mark_tab_hidden(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        tab.session.borrow_mut().set_visible(false);
+        tab.hidden_since = Some(Instant::now());
+        tab.surface_released = false;
+        let wake = self.wake_tx.clone();
+        let timer = cx
+            .background_executor()
+            .timer(SURFACE_RELEASE_DELAY + Duration::from_millis(50));
+        cx.background_executor()
+            .spawn(async move {
+                timer.await;
+                let _ = wake.try_send(());
+            })
+            .detach();
+    }
+
     fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() || index == self.active {
             return;
         }
-        if let Some(prev) = self.tabs.get(self.active) {
-            prev.session.borrow_mut().set_visible(false);
-        }
+        self.mark_tab_hidden(self.active, cx);
         self.active = index;
+        self.tabs[self.active].hidden_since = None;
+        self.tabs[self.active].surface_released = false;
         let vp = self.current_viewport(window);
         let scale = window.scale_factor();
         let url = {
@@ -343,7 +385,10 @@ impl BrowserWindow {
         if index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
+        let closing = self.tabs.remove(index);
+        closing.view.update(cx, |v, _| v.release_surface(window));
+        drop(closing);
+        verve_page::allocator::purge();
         if self.tabs.is_empty() {
             window.remove_window();
             cx.quit();
@@ -354,6 +399,8 @@ impl BrowserWindow {
         } else if index < self.active {
             self.active -= 1;
         }
+        self.tabs[self.active].hidden_since = None;
+        self.tabs[self.active].surface_released = false;
         let vp = self.current_viewport(window);
         let scale = window.scale_factor();
         let url = {

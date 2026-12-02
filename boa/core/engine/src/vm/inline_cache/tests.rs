@@ -344,7 +344,7 @@ fn set_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
     let (function, code) = get_codeblock(&function).unwrap();
 
     assert_eq!(code.ic.len(), 1);
-    assert_eq!(code.ic[0].entries.borrow().len(), 0);
+    assert_eq!(code.ic[0].entry_count(), 0);
 
     let o = ObjectInitializer::new(context)
         .property(js_string!("test"), 0, Attribute::all())
@@ -353,9 +353,10 @@ fn set_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
 
     function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
 
-    assert_eq!(code.ic[0].entries.borrow().len(), 1);
+    assert_eq!(code.ic[0].entry_count(), 1);
     assert_eq!(
-        code.ic[0].entries.borrow()[0]
+        code.ic[0]
+            .entry_at(0)
             .shape
             .upgrade()
             .unwrap()
@@ -375,7 +376,7 @@ fn get_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
     let (function, code) = get_codeblock(&function).unwrap();
 
     assert_eq!(code.ic.len(), 1);
-    assert_eq!(code.ic[0].entries.borrow().len(), 0);
+    assert_eq!(code.ic[0].entry_count(), 0);
 
     let o = ObjectInitializer::new(context)
         .property(js_string!("test"), 0, Attribute::all())
@@ -384,9 +385,10 @@ fn get_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
 
     function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
 
-    assert_eq!(code.ic[0].entries.borrow().len(), 1);
+    assert_eq!(code.ic[0].entry_count(), 1);
     assert_eq!(
-        code.ic[0].entries.borrow()[0]
+        code.ic[0]
+            .entry_at(0)
             .shape
             .upgrade()
             .unwrap()
@@ -406,8 +408,8 @@ fn test_polymorphic_inline_cache() -> JsResult<()> {
     let (function, code) = get_codeblock(&function).unwrap();
 
     assert_eq!(code.ic.len(), 1);
-    assert_eq!(code.ic[0].entries.borrow().len(), 0);
-    assert!(!code.ic[0].megamorphic.get());
+    assert_eq!(code.ic[0].entry_count(), 0);
+    assert!(!code.ic[0].is_megamorphic());
 
     let shapes = vec![
         ObjectInitializer::new(context)
@@ -431,8 +433,8 @@ fn test_polymorphic_inline_cache() -> JsResult<()> {
         function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
     }
 
-    assert_eq!(code.ic[0].entries.borrow().len(), 4);
-    assert!(!code.ic[0].megamorphic.get());
+    assert_eq!(code.ic[0].entry_count(), 4);
+    assert!(!code.ic[0].is_megamorphic());
 
     Ok(())
 }
@@ -471,8 +473,8 @@ fn test_megamorphic_inline_cache() -> JsResult<()> {
         function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
     }
 
-    assert_eq!(code.ic[0].entries.borrow().len(), 0);
-    assert!(code.ic[0].megamorphic.get());
+    assert_eq!(code.ic[0].entry_count(), 0);
+    assert!(code.ic[0].is_megamorphic());
 
     // Regression check: repeated miss should remain empty
     let o6 = ObjectInitializer::new(context)
@@ -480,8 +482,8 @@ fn test_megamorphic_inline_cache() -> JsResult<()> {
         .property(js_string!("test"), 1, Attribute::all())
         .build();
     function.call(&JsValue::undefined(), &[o6.clone().into()], context)?;
-    assert_eq!(code.ic[0].entries.borrow().len(), 0);
-    assert!(code.ic[0].megamorphic.get());
+    assert_eq!(code.ic[0].entry_count(), 0);
+    assert!(code.ic[0].is_megamorphic());
 
     Ok(())
 }
@@ -574,8 +576,8 @@ fn a_changed_prototype_replaces_its_cache_entry() -> JsResult<()> {
     };
 
     assert_eq!(call(context)?.to_string(context)?, js_string!("d"));
-    assert_eq!(code.ic[0].entries.borrow().len(), 1);
-    assert!(code.ic[0].entries.borrow()[0].prototype_shape.is_some());
+    assert_eq!(code.ic[0].entry_count(), 1);
+    assert!(code.ic[0].entry_at(0).prototype_shape.is_some());
 
     // The prototype changes shape: the entry is dropped on the next access and recorded again,
     // not added next to the stale one, so the cache never fills up with entries of one receiver.
@@ -585,8 +587,8 @@ fn a_changed_prototype_replaces_its_cache_entry() -> JsResult<()> {
         prototype.delete_property_or_throw(js_string!("p"), context)?;
         prototype.set(name, i, true, context)?;
         assert_eq!(call(context)?.to_string(context)?, js_string!("d"));
-        assert_eq!(code.ic[0].entries.borrow().len(), 1);
-        assert!(!code.ic[0].megamorphic.get());
+        assert_eq!(code.ic[0].entry_count(), 1);
+        assert!(!code.ic[0].is_megamorphic());
         prototype.set(js_string!("p"), 1, true, context)?;
     }
     Ok(())
@@ -629,9 +631,9 @@ fn an_added_property_is_cached_per_site_and_a_changed_prototype_replaces_the_ent
 
     // The first add is made the slow way and recorded; the second takes the cache.
     call(context)?;
-    assert_eq!(code.ic[0].adds.len(), 1);
+    assert_eq!(code.ic[0].add_count(), 1);
     let object = call(context)?;
-    assert_eq!(code.ic[0].adds.len(), 1);
+    assert_eq!(code.ic[0].add_count(), 1);
     assert_eq!(
         object
             .as_object()
@@ -650,8 +652,8 @@ fn an_added_property_is_cached_per_site_and_a_changed_prototype_replaces_the_ent
         prototype.set(js_string!(format!("k{i}")), i, true, context)?;
         call(context)?;
         call(context)?;
-        assert_eq!(code.ic[0].adds.len(), 1);
-        assert!(!code.ic[0].adds.is_full());
+        assert_eq!(code.ic[0].add_count(), 1);
+        assert!(!code.ic[0].adds_full());
     }
     Ok(())
 }
@@ -690,7 +692,16 @@ fn a_site_with_many_shapes_stops_recording() -> JsResult<()> {
         )))?;
         function.call(&JsValue::undefined(), &[object], context)?;
     }
-    assert!(code.ic[0].adds.is_full());
-    assert_eq!(code.ic[0].adds.len(), 0);
+    assert!(code.ic[0].adds_full());
+    assert_eq!(code.ic[0].add_count(), 0);
     Ok(())
+}
+
+#[test]
+fn inline_cache_stays_compact_for_cold_sites() {
+    assert!(
+        size_of::<super::InlineCache>() <= 32,
+        "InlineCache grew to {} bytes",
+        size_of::<super::InlineCache>()
+    );
 }

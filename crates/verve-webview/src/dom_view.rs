@@ -464,6 +464,27 @@ impl DomView {
         state.pick.take().is_some() | state.popup.take().is_some()
     }
 
+    /// Releases all GPU atlas textures and cached paint/snapshot trees held by this view (e.g.
+    /// when a tab closes or hibernates in the background). The next published `PageView` rebuilds
+    /// them seamlessly when the tab becomes active again.
+    pub fn release_surface(&mut self, window: &mut Window) {
+        let mut state = self.state.borrow_mut();
+        state.pictures.clear_all(window);
+        state.list = None;
+        state.plan = None;
+        state.snapshot = None;
+        state.images = Arc::new(ImageTable::default());
+        state.auto_cursors.clear();
+        state.auto_cursors.shrink_to_fit();
+        state.text_cursors.clear();
+        state.text_cursors.shrink_to_fit();
+        state.predicted.clear();
+        state.glides = Glides::default();
+        state.drag_area.clear();
+        state.popup = None;
+        state.pick = None;
+    }
+
     /// Where the keys and what the pointer shows go.
     pub fn on_keys(&mut self, keys: Rc<dyn Fn(bool, verve_dom::Key)>) {
         self.state.borrow_mut().input.keys = Some(keys);

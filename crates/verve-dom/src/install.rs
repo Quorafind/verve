@@ -1,10 +1,19 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use boa_engine::{Context, JsResult, js_string};
 
 use crate::state::{Shared, SheetOwner, SheetRecord, State, shared};
 use crate::{Document, Environment, Options, bind, css, editing, load, schemes};
+
+/// Process-wide parsed user-agent stylesheet shared across documents via `Arc<Rule>`.
+fn user_agent_sheet() -> css::Sheet {
+    static SHEET: OnceLock<css::Sheet> = OnceLock::new();
+    SHEET
+        .get_or_init(|| css::Sheet::parse(css::USER_AGENT_SHEET))
+        .clone()
+}
 
 /// Gives the runtime a document: `window` (the global object, made a `Window`), `document`,
 /// and the classes and functions of the web platform (see the README for the list). Answers
@@ -42,7 +51,7 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
         if options.user_agent_sheet {
             s.sheets.push(SheetRecord {
                 owner: SheetOwner::UserAgent,
-                sheet: css::Sheet::parse(css::USER_AGENT_SHEET),
+                sheet: user_agent_sheet(),
                 tree: document,
             });
         }
