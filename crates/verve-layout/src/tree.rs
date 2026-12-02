@@ -121,9 +121,14 @@ pub(crate) struct BoxTree {
     /// Where each atomic inline is in its holder's content box.
     pub atom_at: Vec<Option<[f32; 2]>>,
     /// Whether any box floats. Taffy's cache is keyed by a node's inputs and not by the float
-    /// context it is laid out in, so a hit skips placing the floats inside it: a layout that is
-    /// not the tree's first starts from nothing cached when there are floats.
+    /// context it is laid out in, so a hit skips placing the floats inside it: boxes participating
+    /// in a BFC that contains a float (`float_bfc_nodes`) are dirtied before re-running layout.
     pub floats: bool,
+    /// Box indices belonging to any BFC that contains a float, dirtied before subsequent layouts
+    /// instead of invalidating unrelated flex/grid/BFC subtrees.
+    pub float_bfc_nodes: Vec<usize>,
+    /// Whether `hoist_floats` reordered any Taffy children in this tree.
+    pub hoisted: bool,
     /// Whether the tree was laid out once.
     pub laid_once: bool,
     /// For each atomic inline, the room (`avail`) it was last sized for, once it was: an atom
@@ -622,6 +627,11 @@ impl Builder<'_> {
         self.boxes.shrink_to_fit();
         let count = self.boxes.len();
         let floats = self.boxes.iter().any(|node| node.props.float);
+        let float_bfc_nodes = if floats {
+            collect_float_bfc_nodes(&self.boxes, html)
+        } else {
+            Vec::new()
+        };
         let atoms_count = atoms.len();
         BoxTree {
             boxes: self.boxes,
@@ -637,6 +647,8 @@ impl Builder<'_> {
             inline: vec![None; count],
             atom_at: vec![None; count],
             floats,
+            float_bfc_nodes,
+            hoisted: false,
             laid_once: false,
             atom_sized: vec![None; atoms_count],
             markers: self.markers.into_iter().collect(),
@@ -736,6 +748,82 @@ fn ghost_axes(props: &BoxProps, reparented: bool) -> [bool; 2] {
         inset.left == auto() && inset.right == auto(),
         inset.top == auto() && inset.bottom == auto(),
     ]
+}
+
+/// Whether box `index` establishes an independent formatting context in Taffy (so floats do not
+/// cross its boundary in either direction).
+fn establishes_bfc(boxes: &[BoxNode], html: Option<usize>, index: usize) -> bool {
+    let node = &boxes[index];
+    Some(index) == html
+        || node.props.float
+        || node.props.position.is_out_of_flow()
+        || node.props.clips()
+        || !matches!(node.props.display, Display::Block | Display::ListItem)
+        || node
+            .parent
+            .is_some_and(|p| boxes[p].props.display.is_flex_or_grid())
+}
+
+/// Collects every box index participating in any BFC that contains a float (including direct
+/// child-BFC boundaries that must avoid sibling floats, without descending inside unrelated BFCs).
+fn collect_float_bfc_nodes(boxes: &[BoxNode], html: Option<usize>) -> Vec<usize> {
+    let mut bfc_roots: Vec<Option<usize>> = Vec::new();
+    for node in boxes {
+        if !node.props.float || node.props.position.is_out_of_flow() {
+            continue;
+        }
+        let mut at = node.parent;
+        while let Some(cur) = at {
+            if establishes_bfc(boxes, html, cur) {
+                break;
+            }
+            at = boxes[cur].parent;
+        }
+        if !bfc_roots.contains(&at) {
+            bfc_roots.push(at);
+        }
+    }
+    let mut visited = vec![false; boxes.len()];
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    for root in bfc_roots {
+        match root {
+            Some(r) => {
+                if !visited[r] {
+                    visited[r] = true;
+                    out.push(r);
+                    stack.push(r);
+                }
+            }
+            None => {
+                for (i, node) in boxes.iter().enumerate() {
+                    if node.parent.is_none() && !visited[i] {
+                        visited[i] = true;
+                        out.push(i);
+                        if !establishes_bfc(boxes, html, i) {
+                            stack.push(i);
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            for &child in &boxes[cur].children {
+                let c = &boxes[child];
+                if c.parent != Some(cur) || c.atomic || c.props.position.is_out_of_flow() {
+                    continue;
+                }
+                if !visited[child] {
+                    visited[child] = true;
+                    out.push(child);
+                    if !establishes_bfc(boxes, html, child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Marks the cells a spanning cell covers, `(row, column)` first, as taken.

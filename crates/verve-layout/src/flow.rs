@@ -546,8 +546,14 @@ fn propagated(env: &Env, node: NodeId) -> Vec<TextDecoration> {
         if !is_element || blocks_decoration(env, at) {
             break;
         }
-        inner_first.push(style::decorations_of(env, parent));
+        let own = style::decorations_of(env, parent);
+        if !own.is_empty() {
+            inner_first.push(own);
+        }
         at = parent;
+    }
+    if inner_first.is_empty() {
+        return Vec::new();
     }
     inner_first.into_iter().rev().flatten().collect()
 }

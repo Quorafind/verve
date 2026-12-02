@@ -306,7 +306,9 @@ impl Ifc {
 /// The indices of a run's glyphs ordered by the byte they start.
 pub(crate) fn glyph_order(run: &ShapedRun) -> Vec<u32> {
     let mut order: Vec<u32> = (0..run.glyphs.len() as u32).collect();
-    order.sort_by_key(|i| run.glyphs[*i as usize].byte);
+    if !run.glyphs.windows(2).all(|w| w[0].byte <= w[1].byte) {
+        order.sort_by_key(|i| run.glyphs[*i as usize].byte);
+    }
     order
 }
 

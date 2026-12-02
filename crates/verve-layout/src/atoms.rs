@@ -109,8 +109,11 @@ impl BoxTree {
         // The min- and max-content widths of an atom that has no percentages and no atoms in
         // it do not depend on the room it is offered: they are worked out in the first round.
         let mut known: Vec<Option<(f32, f32)>> = vec![None; self.atoms.len()];
-        for _ in 0..ROUNDS {
-            self.size_atoms(&mut known);
+        for round in 0..ROUNDS {
+            let atoms_changed = self.size_atoms(&mut known);
+            if round > 0 && !atoms_changed {
+                break;
+            }
             self.compute_page();
             if !self.retarget_atoms() {
                 break;
@@ -122,9 +125,9 @@ impl BoxTree {
     /// Lays out the tree from its root.
     fn compute_page(&mut self) {
         // What a layout from scratch would place, float by float, is not what a cache hit gives
-        // (see `BoxTree::floats`): every node is laid out again after the first layout.
-        if self.floats && self.laid_once {
-            for index in 0..self.boxes.len() {
+        // (see `BoxTree::floats`): dirty only the boxes participating in BFCs that hold floats.
+        if self.laid_once && !self.float_bfc_nodes.is_empty() {
+            for &index in &self.float_bfc_nodes {
                 let _ = self.taffy.mark_dirty(self.boxes[index].taffy);
             }
         }
@@ -153,7 +156,7 @@ impl BoxTree {
             height: AvailableSpace::MaxContent,
         };
         let node = self.boxes[index].taffy;
-        if self.floats {
+        if self.floats && self.subtree_has_float(index) {
             self.dirty_below(index);
         }
         let _ = self.taffy.mark_dirty(node);
@@ -166,6 +169,17 @@ impl BoxTree {
                 })
             },
         );
+    }
+
+    fn subtree_has_float(&self, index: usize) -> bool {
+        let mut stack = self.boxes[index].children.clone();
+        while let Some(at) = stack.pop() {
+            if self.boxes[at].props.float {
+                return true;
+            }
+            stack.extend(self.boxes[at].children.iter().copied());
+        }
+        false
     }
 
     /// Drops what taffy cached for every box below `index` (see `BoxTree::floats`).
@@ -185,7 +199,9 @@ impl BoxTree {
     }
 
     /// Sizes every atomic inline for the width its block has now, the deepest first.
-    fn size_atoms(&mut self, known: &mut [Option<(f32, f32)>]) {
+    /// Answers whether any atom's resolved metrics changed.
+    fn size_atoms(&mut self, known: &mut [Option<(f32, f32)>]) -> bool {
+        let mut any_changed = false;
         let mut order: Vec<usize> = (0..self.atoms.len()).collect();
         order.sort_by_key(|at| std::cmp::Reverse(self.atoms[*at].depth));
         for at in order {
@@ -216,9 +232,11 @@ impl BoxTree {
                 .get_node_context_mut(holder_node)
                 .is_some_and(|ifc| ifc.set_atom(slot, sized));
             if changed {
+                any_changed = true;
                 let _ = self.taffy.mark_dirty(holder_node);
             }
         }
+        any_changed
     }
 
     /// The atom with the size its box comes to when its block's content is `atom.avail` wide: as

@@ -706,6 +706,12 @@ pub(crate) fn span_paint(env: &Env, node: NodeId) -> Option<Arc<SpanPaint>> {
 
 /// The decorations an element's own `text-decoration` draws.
 pub(crate) fn decorations_of(env: &Env, node: NodeId) -> Vec<TextDecoration> {
+    let Some(style) = env.snapshot.node_style(node) else {
+        return Vec::new();
+    };
+    if style.get("text-decoration").is_none() && style.get("text-decoration-line").is_none() {
+        return Vec::new();
+    }
     let reader = unit_reader(env, node);
     let color = reader
         .text("color")

@@ -57,6 +57,7 @@ pub(crate) fn settle(tree: &mut BoxTree) -> Laid {
         laid = read(tree);
     }
     if hoist_floats(tree, &laid) {
+        tree.hoisted = true;
         tree.compute();
         laid = read(tree);
     }
@@ -260,15 +261,15 @@ fn shifted_children(
     layout: &taffy::Layout,
 ) -> Option<([f32; 2], [f32; 2])> {
     let children = &tree.boxes[index].children;
-    let offsets: Vec<[f32; 2]> = children.iter().map(|c| offset_of(tree, *c)).collect();
-    if offsets.iter().all(|offset| *offset == [0.; 2]) {
+    if !children.iter().any(|&c| offset_of(tree, c) != [0.; 2]) {
         return None;
     }
     let (mut flow, mut shifted) = ([0.; 2], [0.; 2]);
-    for (child, offset) in children.iter().zip(offsets) {
-        let Ok(at) = tree.taffy.layout(tree.boxes[*child].taffy) else {
+    for &child in children {
+        let Ok(at) = tree.taffy.layout(tree.boxes[child].taffy) else {
             continue;
         };
+        let offset = offset_of(tree, child);
         let far = [
             at.location.x + at.size.width - layout.border.left,
             at.location.y + at.size.height - layout.border.top,
@@ -327,16 +328,19 @@ fn resolve_percent_padding(tree: &mut BoxTree, laid: &Laid) -> bool {
                 inner - pad_left - pad_right
             }
         });
-        let Ok(mut style) = tree.taffy.style(node.taffy).cloned() else {
+        let Ok(current) = tree.taffy.style(node.taffy) else {
             continue;
         };
+        let mut style = current.clone();
         if let Some(share) = shares[0] {
             style.padding.top = length(share * basis);
         }
         if let Some(share) = shares[1] {
             style.padding.bottom = length(share * basis);
         }
-        changed |= tree.taffy.set_style(node.taffy, style).is_ok();
+        if style != *current {
+            changed |= tree.taffy.set_style(node.taffy, style).is_ok();
+        }
     }
     changed
 }
@@ -480,9 +484,10 @@ fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
             continue;
         };
         let (location, margin) = (stand_in.location, stand_in.margin);
-        let Ok(mut style) = tree.taffy.style(node.taffy).cloned() else {
+        let Ok(current) = tree.taffy.style(node.taffy) else {
             continue;
         };
+        let mut style = current.clone();
         let at = [
             laid.origin[flat][0] + location.x,
             laid.origin[flat][1] + location.y,
@@ -499,8 +504,10 @@ fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
         if node.follows_ghost[1] {
             style.inset.top = length(at[1] - pad_origin[1] - margin.top);
         }
-        let target = node.taffy;
-        moved |= tree.taffy.set_style(target, style).is_ok();
+        if style != *current {
+            let target = node.taffy;
+            moved |= tree.taffy.set_style(target, style).is_ok();
+        }
     }
     moved
 }
