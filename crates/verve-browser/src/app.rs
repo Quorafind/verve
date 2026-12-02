@@ -451,7 +451,12 @@ impl BrowserWindow {
             let url = tab.session.url().to_owned();
             let title = tab.session.title();
             self.url_editor.sync_from_navigation(&url);
-            window.set_window_title(&format!("{title} — Verve Browser"));
+            let win_title = if title.is_empty() || title == "Verve Browser" {
+                "Verve Browser".to_owned()
+            } else {
+                format!("{title} — Verve Browser")
+            };
+            window.set_window_title(&win_title);
         }
     }
 
