@@ -1,0 +1,6 @@
+{
+  "name": "verve-showcase-cjk-markdown-files",
+  "version": "1.0.0",
+  "description": "Verve Electron showcase 04: CJK/Emoji typography, inline SVG icons, live Markdown preview, and async file save/load",
+  "main": "main.js"
+}

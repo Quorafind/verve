@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'" />
+  <title>Verve Showcase 02 — SPA Dashboard</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Verve Tasks</div>
+      <nav class="filters" id="filters">
+        <button class="nav-btn active" data-filter="all" type="button">All <span id="cnt-all">0</span></button>
+        <button class="nav-btn" data-filter="open" type="button">Active <span id="cnt-open">0</span></button>
+        <button class="nav-btn" data-filter="done" type="button">Done <span id="cnt-done">0</span></button>
+      </nav>
+      <div class="sidebar-footer">
+        <button id="theme-toggle" class="secondary" type="button">Switch Theme</button>
+        <button id="stress-add" class="secondary" type="button">Add 100 Items</button>
+      </div>
+    </aside>
+
+    <section class="content">
+      <header class="toolbar">
+        <input id="search" type="search" placeholder="Filter tasks by title or tag…" />
+        <form id="add-form" class="add-form">
+          <input id="new-title" type="text" placeholder="Add a new task…" />
+          <button type="submit">Add</button>
+        </form>
+      </header>
+
+      <div class="stats-bar">
+        <span>Last render: <strong id="render-ms">—</strong></span>
+        <span>Theme toggle: <strong id="theme-ms">—</strong></span>
+        <span>Visible rows: <strong id="visible-count">0</strong></span>
+      </div>
+
+      <ul class="task-list" id="task-list"></ul>
+    </section>
+  </div>
+  <script src="renderer.js"></script>
+</body>
+</html>
