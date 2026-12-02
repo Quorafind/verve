@@ -81,9 +81,10 @@ const DEFAULT_STACK: usize = 64 * 1024 * 1024;
 /// overflows the thread parsing an ordinary module before any script could hit its own limit.
 const MIN_STACK: usize = 4 * 1024 * 1024;
 
-const USAGE: &str = "usage: verve run [flags] <entry.js|.mjs|.cjs> [args...]
-       verve run [flags] -e <source> [args...]
-       verve run [flags] -p <source> [args...]
+const USAGE: &str = "usage: verve [run] [flags] <entry.js|.mjs|.cjs|.ts|.mts|.cts> [args...]
+       verve [run] [flags] -e <source> [args...]
+       verve [run] [flags] -p <source> [args...]
+       verve install [flags] [dir]
        verve --version
 
 flags: -A/--allow-all, --allow-read[=paths], --allow-fs-read=<path>, --allow-write[=paths],
@@ -131,6 +132,7 @@ enum Proto {
 /// What the command line comes to.
 enum Command {
     Run(Box<Options>),
+    Install(Vec<String>),
     Print(String),
 }
 
@@ -183,6 +185,7 @@ fn launch(args: impl IntoIterator<Item = OsString>, setup: Setup, node: bool) ->
             println!("{text}");
             ExitCode::SUCCESS
         }
+        Ok(Command::Install(install_args)) => crate::cli_install::run(install_args),
         Ok(Command::Run(mut options)) => {
             options.node = node;
             let code = run(*options, argv0, setup);
@@ -213,6 +216,10 @@ fn parse(args: Vec<String>, node: bool) -> Result<Command, String> {
         Some("--help" | "-h" | "help") => return Ok(Command::Print(USAGE.into())),
         Some("run") => {
             args.next();
+        }
+        Some("install" | "i") => {
+            args.next();
+            return Ok(Command::Install(args.collect()));
         }
         Some("eval") => {
             args.next();
@@ -632,6 +639,7 @@ fn start(context: &mut Context, entry: &Path) -> JsResult<Option<(JsPromise, Str
         }
         error
     })?;
+    let source = crate::modules::preprocess_source(entry, &source, context)?;
     match crate::modules::format(entry, &source, context)? {
         crate::modules::Format::Module => {
             let loader = crate::shared(context).esm.clone();
@@ -783,9 +791,22 @@ mod tests {
     fn options(args: &[&str]) -> Options {
         match parse(args.iter().map(|a| a.to_string()).collect(), false) {
             Ok(Command::Run(options)) => *options,
+            Ok(Command::Install(args)) => panic!("install {args:?}"),
             Ok(Command::Print(text)) => panic!("printed {text}"),
             Err(error) => panic!("{error}"),
         }
+    }
+
+    #[test]
+    fn parses_install_subcommand_only_outside_node_mode() {
+        assert!(matches!(
+            parse(vec!["install".into(), "--offline".into()], false),
+            Ok(Command::Install(args)) if args == vec!["--offline"]
+        ));
+        assert!(matches!(
+            parse(vec!["install".into()], true),
+            Ok(Command::Run(opts)) if opts.entry == Some(PathBuf::from("install"))
+        ));
     }
 
     #[test]

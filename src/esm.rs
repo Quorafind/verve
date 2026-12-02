@@ -694,10 +694,16 @@ impl Loader {
         match url.scheme() {
             "file" => {
                 let path = resolve::file_path(url).map_err(|e| resolve_error(context, e))?;
+                let known_ext = |ext: &str| match ext {
+                    "js" | "mjs" | "cjs" | "json" => true,
+                    #[cfg(feature = "typescript")]
+                    "ts" | "mts" | "cts" => true,
+                    _ => false,
+                };
                 if path
                     .extension()
                     .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| !matches!(ext, "js" | "mjs" | "cjs" | "json"))
+                    .is_some_and(|ext| !known_ext(ext))
                 {
                     // The web has no such error, and the native path is not for it to read.
                     if self.web() {
@@ -740,6 +746,7 @@ impl Loader {
                         "ERR_MODULE_NOT_FOUND",
                     )
                 })?;
+                let text = crate::modules::preprocess_source(&path, &text, context)?.into_owned();
                 Ok((text, path.extension().is_some_and(|ext| ext == "json")))
             }
             "data" => data_source(url, context),
@@ -1177,8 +1184,14 @@ pub(crate) fn absolute(path: &Path, context: &Context) -> PathBuf {
 pub(crate) fn named_format(path: &Path, context: &mut Context) -> JsResult<Option<bool>> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("mjs") => return Ok(Some(true)),
+        #[cfg(feature = "typescript")]
+        Some("mts") => return Ok(Some(true)),
         Some("cjs" | "json" | "node") => return Ok(Some(false)),
+        #[cfg(feature = "typescript")]
+        Some("cts") => return Ok(Some(false)),
         Some("js") | None => {}
+        #[cfg(feature = "typescript")]
+        Some("ts") => {}
         _ => {
             return Err(module_error(
                 context,

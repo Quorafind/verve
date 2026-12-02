@@ -184,12 +184,51 @@ fn path_text(path: &Path) -> JsValue {
     js_text(&path.to_string_lossy())
 }
 
+/// Extensions tried when `require('./foo')` omits one; TypeScript comes after JavaScript so
+/// existing JS resolution priority is unchanged.
+const RESOLVE_EXTS: &[&str] = &[
+    "js",
+    "json",
+    "cjs",
+    #[cfg(feature = "typescript")]
+    "ts",
+    #[cfg(feature = "typescript")]
+    "cts",
+];
+
+const INDEX_FILES: &[&str] = &[
+    "index.js",
+    "index.json",
+    "index.cjs",
+    #[cfg(feature = "typescript")]
+    "index.ts",
+    #[cfg(feature = "typescript")]
+    "index.cts",
+];
+
+/// Strips TypeScript syntax when `path` is `.ts`/`.mts`/`.cts`; borrows `source` untouched
+/// otherwise.
+pub(crate) fn preprocess_source<'a>(
+    path: &Path,
+    source: &'a str,
+    context: &mut Context,
+) -> JsResult<std::borrow::Cow<'a, str>> {
+    #[cfg(feature = "typescript")]
+    if crate::typescript::is_ts_extension(path) {
+        let stripped = crate::typescript::strip_file(path, source, context)?;
+        return Ok(std::borrow::Cow::Owned(stripped));
+    }
+    #[cfg(not(feature = "typescript"))]
+    let _ = (path, context);
+    Ok(std::borrow::Cow::Borrowed(source))
+}
+
 /// The file `base` names: itself, with an extension added, or as a folder.
 fn as_file_or_folder(view: &View, base: &Path) -> Option<PathBuf> {
     if sys::is_file(view, base) {
         return Some(base.to_path_buf());
     }
-    for ext in ["js", "json", "cjs"] {
+    for ext in RESOLVE_EXTS {
         let path = PathBuf::from(format!("{}.{ext}", base.display()));
         if sys::is_file(view, &path) {
             return Some(path);
@@ -210,7 +249,7 @@ fn as_file_or_folder(view: &View, base: &Path) -> Option<PathBuf> {
                 }
             }
         }
-        for index in ["index.js", "index.json", "index.cjs"] {
+        for index in INDEX_FILES {
             let path = base.join(index);
             if sys::is_file(view, &path) {
                 return Some(path);
@@ -226,7 +265,7 @@ fn as_file_or_folder_plain(view: &View, base: &Path) -> Option<PathBuf> {
     if sys::is_file(view, base) {
         return Some(base.to_path_buf());
     }
-    for ext in ["js", "json", "cjs"] {
+    for ext in RESOLVE_EXTS {
         let path = PathBuf::from(format!("{}.{ext}", base.display()));
         if sys::is_file(view, &path) {
             return Some(path);
@@ -374,21 +413,25 @@ pub(crate) fn load_file(
         cache(context).set(key, module, false, context)?;
         return Ok(value);
     }
-    if matches!(
-        path.extension().and_then(|ext| ext.to_str()),
-        Some("mjs" | "js") | None
-    ) {
-        match format(path, text, context)? {
+    let text = preprocess_source(path, text, context)?;
+    let may_be_esm = match path.extension().and_then(|ext| ext.to_str()) {
+        Some("mjs" | "js") | None => true,
+        #[cfg(feature = "typescript")]
+        Some("mts" | "ts") => true,
+        _ => false,
+    };
+    if may_be_esm {
+        match format(path, &text, context)? {
             Format::Module => {
                 let loader = crate::shared(context).esm.clone();
                 return loader.require(path, context);
             }
             Format::CommonJs(script) => {
-                return run_module_with(context, path, text, parent, script);
+                return run_module_with(context, path, &text, parent, script);
             }
         }
     }
-    run_module(context, path, text, parent)
+    run_module(context, path, &text, parent)
 }
 
 /// What a file is: a CommonJS module — its wrapper compiled, when the source is what decided
