@@ -52,6 +52,9 @@ impl Dom {
         if saw_inherit {
             self.inline_inherit = true;
         }
+        if matches!(name.as_str(), "src" | "srcdoc") && !self.is_blank_iframe(id) {
+            self.detach_iframe_document(id);
+        }
         self.note_slot_input(Some(&name));
         if name == "style" {
             self.mark_style(id);
@@ -107,6 +110,9 @@ impl Dom {
             } else {
                 self.mark(id);
             }
+        }
+        if matches!(name.as_str(), "src" | "srcdoc") && !self.is_blank_iframe(id) {
+            self.detach_iframe_document(id);
         }
         self.note_slot_input(Some(&name));
         self.log_attr(id, &name, old.clone(), None);

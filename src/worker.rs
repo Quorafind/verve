@@ -46,7 +46,7 @@ pub(crate) struct WorkerSlot {
 /// A worker's side of its messages, kept in its own runtime: what it sent, and whether it closed.
 #[derive(Default)]
 pub(crate) struct Port {
-    pub outbox: Vec<JsValue>,
+    pub outbox: Vec<Cloned>,
     pub closed: bool,
 }
 
@@ -97,9 +97,10 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
         context,
     )?;
     let functions: [(&str, usize, NativeFunctionPointer); 5] = [
-        ("postMessage", 1, |_, args, cx| {
+        ("postMessage", 2, |_, args, cx| {
+            let cloned = Cloned::from_value(&arg(args, 0), cx)?;
             if let Some(port) = shared(cx).port.borrow_mut().as_mut() {
-                port.outbox.push(arg(args, 0));
+                port.outbox.push(cloned);
             }
             Ok(JsValue::undefined())
         }),
@@ -395,7 +396,7 @@ fn worker_thread(
     if let Err(error) = &evaluated {
         let _ = out.send(FromWorker::Console(
             Level::Error,
-            format!("Uncaught (in worker) {error}"),
+            format!("[worker] Uncaught {error}"),
         ));
     }
     if !flush(&mut runtime, &out, &progress) {
@@ -487,19 +488,8 @@ fn flush(runtime: &mut Runtime, out: &Outbox, progress: &Progress) -> bool {
         .as_mut()
         .map(|p| (std::mem::take(&mut p.outbox), p.closed))
         .unwrap_or_default();
-    for message in outbox {
-        match Cloned::from_value(&message, runtime.context()) {
-            Ok(cloned) => {
-                let _ = out.send(FromWorker::Message(cloned));
-            }
-            Err(error) => {
-                let text = crate::describe(runtime.context(), &error);
-                let _ = out.send(FromWorker::Console(
-                    Level::Error,
-                    format!("[worker] {text}"),
-                ));
-            }
-        }
+    for cloned in outbox {
+        let _ = out.send(FromWorker::Message(cloned));
     }
     let next = runtime
         .next_due()

@@ -268,3 +268,42 @@ fn a_data_address_is_read_as_a_browser_reads_it() {
         assert_eq!(js(&mut rt, "heard[0]"), said, "{address}");
     }
 }
+
+#[test]
+fn worker_post_message_rejects_shared_array_buffer_synchronously() {
+    let mut rt = Runtime::new();
+    js(
+        &mut rt,
+        r#"
+        const code = `
+            let caught = 'none';
+            try {
+                postMessage({ shared: new SharedArrayBuffer(4) });
+            } catch (e) {
+                caught = e.name;
+            }
+            const buf = new ArrayBuffer(8);
+            const view = new Float32Array(buf);
+            view[0] = 12.5;
+            view[1] = -3.25;
+            postMessage({ caught, buffer: buf }, [buf]);
+        `;
+        const url = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+        globalThis.got = null;
+        globalThis.worker = new Worker(url);
+        worker.onmessage = (e) => {
+            const nums = Array.from(new Float32Array(e.data.buffer));
+            got = e.data.caught + ':' + nums.join(',');
+        };
+        'started'
+    "#,
+    );
+    for _ in 0..50 {
+        rt.wait_for_workers(std::time::Duration::from_millis(100));
+        rt.run_workers();
+        if js(&mut rt, "got !== null") == "true" {
+            break;
+        }
+    }
+    assert_eq!(js(&mut rt, "got"), "DataCloneError:12.5,-3.25");
+}

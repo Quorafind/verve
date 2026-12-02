@@ -243,6 +243,8 @@ pub struct State {
     pub slots: Slots,
     pub custom: Registry,
     pub template_contents: HashMap<NodeId, NodeId>,
+    /// Cached same-origin `contentWindow` objects for hosted `about:blank` iframe subdocuments.
+    pub iframe_windows: HashMap<NodeId, JsObject>,
     pub fullscreen: Option<NodeId>,
     pub fonts: Fonts,
     /// Whether the window is out of sight (minimized, hidden): `document.hidden`.
@@ -365,6 +367,7 @@ impl State {
             slots: Default::default(),
             custom: Default::default(),
             template_contents: HashMap::new(),
+            iframe_windows: HashMap::new(),
             fullscreen: None,
             fonts: Default::default(),
             hidden: false,
@@ -814,6 +817,7 @@ impl State {
         self.load.forget(gone);
         self.template_contents
             .retain(|t, f| !gone.contains(t) && !gone.contains(f));
+        self.iframe_windows.retain(|doc, _| !gone.contains(doc));
         if self.fullscreen.is_some_and(|id| gone.contains(&id)) {
             self.fullscreen = None;
         }

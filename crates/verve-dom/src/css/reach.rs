@@ -275,6 +275,7 @@ pub(super) fn roots(
         if touch == Some(Touch::Style)
             && !features.reads_style_attr
             && id != dom.html
+            && !dom.is_iframe_document_root(id)
             && dom.shadow_root(id).is_none()
             && select_of(dom, id).is_none()
         {

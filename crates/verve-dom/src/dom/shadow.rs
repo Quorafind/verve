@@ -283,6 +283,9 @@ impl Dom {
         if let Some(root) = self.shadow_root(id) {
             return self.children(root).to_vec();
         }
+        if let Some(doc) = self.iframe_document(id) {
+            return self.children(doc).to_vec();
+        }
         if self.is_slot(id) {
             let assigned = self.slottables(id);
             if !assigned.is_empty() {
@@ -308,9 +311,10 @@ impl Dom {
     pub fn flat_parent(&self, id: NodeId) -> Option<NodeId> {
         match self.parent(id) {
             Some(parent) if self.is_shadow_root(parent) => self.shadow_host(parent),
+            Some(parent) if self.iframe_host(parent).is_some() => self.iframe_host(parent),
             Some(parent) if self.shadow_root(parent).is_some() => self.assigned_slot(id),
             Some(parent) => Some(parent),
-            None => self.shadow_host(id),
+            None => self.shadow_host(id).or_else(|| self.iframe_host(id)),
         }
     }
 

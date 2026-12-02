@@ -542,18 +542,12 @@ const EXTRA_ACCESSORS: &[(&str, &[Accessor])] = &[
         &[
             (
                 "contentWindow",
-                Some(
-                    (|_, _, _| Ok(JsValue::null()))
-                        as boa_engine::native_function::NativeFunctionPointer,
-                ),
+                Some(crate::bind::iframe::content_window),
                 None,
             ),
             (
                 "contentDocument",
-                Some(
-                    (|_, _, _| Ok(JsValue::null()))
-                        as boa_engine::native_function::NativeFunctionPointer,
-                ),
+                Some(crate::bind::iframe::content_document),
                 None,
             ),
         ],
