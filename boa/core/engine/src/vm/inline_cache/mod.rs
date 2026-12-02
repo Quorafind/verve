@@ -1,12 +1,11 @@
-use arrayvec::ArrayVec;
 use itertools::Itertools;
-use std::{cell::Cell, fmt};
+use std::fmt;
 
 use boa_gc::GcRefCell;
 use boa_macros::{Finalize, Trace};
 
 use crate::{
-    JsString, JsValue,
+    JsObject, JsString, JsValue,
     object::{
         PropertyMap,
         shape::{
@@ -21,7 +20,8 @@ mod add;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use add::{AddCache, has_ordinary_property_methods};
+use add::AddCache;
+pub(crate) use add::has_ordinary_property_methods;
 
 pub(crate) const PIC_CAPACITY: usize = 4;
 
@@ -91,65 +91,114 @@ impl CacheEntry {
     }
 }
 
+/// Lazily allocated mutable cache state for an executed property access site.
+#[derive(Clone, Debug, Default, Trace, Finalize)]
+struct IcState {
+    /// Cached shape-to-slot entries (up to [`PIC_CAPACITY`]).
+    entries: Vec<CacheEntry>,
+    /// Whether this access site has seen too many shapes and should no longer be cached.
+    #[unsafe_ignore_trace]
+    megamorphic: bool,
+    /// The properties this site has created, for a set.
+    adds: AddCache,
+}
+
 /// An inline cache entry for a property access.
+///
+/// Cold sites keep `state = None` so compiled code pays only the property name and one pointer
+/// until an access site actually runs.
 #[derive(Clone, Debug, Trace, Finalize)]
 pub(crate) struct InlineCache {
     /// The property that is accessed.
     pub(crate) name: JsString,
 
-    /// Multiple cached shape-to-slot entries.
-    pub(crate) entries: GcRefCell<ArrayVec<CacheEntry, PIC_CAPACITY>>,
-
-    /// Whether this access site has seen too many shapes and should no longer be cached.
-    #[unsafe_ignore_trace]
-    pub(crate) megamorphic: Cell<bool>,
-
-    /// The properties this site has created, for a set.
-    pub(crate) adds: AddCache,
+    /// Lazily allocated cache state.
+    state: GcRefCell<Option<Box<IcState>>>,
 }
 
 impl fmt::Display for InlineCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "(name:{} entries:", self.name.display_escaped())?;
 
-        if self.megamorphic.get() {
+        let state = self.state.borrow();
+        let Some(state) = state.as_deref() else {
+            return write!(f, "())");
+        };
+        if state.megamorphic {
             return write!(f, "(megamorphic))");
         }
 
-        let entries = self.entries.borrow();
-        let entries = entries.iter().map(|e| e.shape.to_addr_usize()).format(", ");
+        let entries = state
+            .entries
+            .iter()
+            .map(|e| e.shape.to_addr_usize())
+            .format(", ");
 
         write!(f, "({entries:#x}))")
     }
 }
 
 impl InlineCache {
-    pub(crate) fn new(name: JsString) -> Self {
+    pub(crate) const fn new(name: JsString) -> Self {
         Self {
             name,
-            entries: GcRefCell::new(ArrayVec::new()),
-            megamorphic: Cell::new(false),
-            adds: AddCache::default(),
+            state: GcRefCell::new(None),
         }
     }
 
     /// Records `slot` for receivers of `shape`, unless it cannot be trusted to stay valid.
     pub(crate) fn set(&self, shape: &Shape, slot: Slot) {
-        if self.megamorphic.get() {
+        if self
+            .state
+            .borrow()
+            .as_deref()
+            .is_some_and(|s| s.megamorphic)
+        {
             return;
         }
         let Some(entry) = self.new_entry(shape, slot) else {
             return;
         };
 
-        let mut entries = self.entries.borrow_mut();
-
-        // Add a new entry if there's space.
-        if entries.try_push(entry).is_err() {
-            // Polymorphic cache is full, transition to megamorphic.
-            self.megamorphic.set(true);
-            entries.clear();
+        let mut slot_state = self.state.borrow_mut();
+        let state = slot_state.get_or_insert_with(|| Box::new(IcState::default()));
+        if state.megamorphic {
+            return;
         }
+
+        if state.entries.len() >= PIC_CAPACITY {
+            state.megamorphic = true;
+            state.entries = Vec::new();
+            return;
+        }
+        if state.entries.is_empty() {
+            state.entries.reserve_exact(1);
+        }
+        state.entries.push(entry);
+    }
+
+    /// Adds a new own property via this site's add cache, returning whether the fast path ran.
+    #[inline]
+    pub(crate) fn add_property(&self, object: &JsObject, value: &JsValue) -> bool {
+        let Ok(state) = self.state.try_borrow() else {
+            return false;
+        };
+        state.as_deref().is_some_and(|s| s.adds.add(object, value))
+    }
+
+    /// Records a newly added property shape transition in this site's add cache.
+    pub(crate) fn record_add(&self, from: &Shape, key: &PropertyKey, object: &JsObject) {
+        if self
+            .state
+            .borrow()
+            .as_deref()
+            .is_some_and(|s| s.adds.is_full_internal())
+        {
+            return;
+        }
+        let mut slot_state = self.state.borrow_mut();
+        let state = slot_state.get_or_insert_with(|| Box::new(IcState::default()));
+        state.adds.record(from, key, object);
     }
 
     /// The entry for a slot to record, if the slot is what the shape that holds it has now.
@@ -191,11 +240,15 @@ impl InlineCache {
         receiver: &PropertyMap,
         for_set: bool,
     ) -> Option<(Slot, JsValue)> {
-        if self.megamorphic.get() {
+        let state = self.state.try_borrow().ok()?;
+        let state = state.as_deref()?;
+        if state.megamorphic {
             return None;
         }
-        let entries = self.entries.try_borrow().ok()?;
-        let entry = entries.iter().find(|entry| entry.shape.points_to(shape))?;
+        let entry = state
+            .entries
+            .iter()
+            .find(|entry| entry.shape.points_to(shape))?;
         match entry.read(shape, receiver, for_set) {
             Read::Value(value) => Some((entry.slot, value)),
             Read::Stale | Read::Unreadable => None,
@@ -213,25 +266,63 @@ impl InlineCache {
         receiver: &PropertyMap,
         for_set: bool,
     ) -> Option<(Slot, JsValue)> {
-        if self.megamorphic.get() {
+        let mut slot_state = self.state.borrow_mut();
+        let state = slot_state.as_deref_mut()?;
+        if state.megamorphic {
             return None;
         }
 
-        let mut entries = self.entries.borrow_mut();
-        let Some(i) = entries
+        let Some(i) = state
+            .entries
             .iter()
             .position(|entry| entry.shape.points_to(shape))
         else {
-            entries.retain(|entry| entry.shape.upgrade().is_some());
+            state
+                .entries
+                .retain(|entry| entry.shape.upgrade().is_some());
             return None;
         };
-        match entries[i].read(shape, receiver, for_set) {
-            Read::Value(value) => Some((entries[i].slot, value)),
+        match state.entries[i].read(shape, receiver, for_set) {
+            Read::Value(value) => Some((state.entries[i].slot, value)),
             Read::Unreadable => None,
             Read::Stale => {
-                entries.swap_remove(i);
+                state.entries.swap_remove(i);
                 None
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.state
+            .borrow()
+            .as_deref()
+            .map_or(0, |s| s.entries.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_at(&self, index: usize) -> CacheEntry {
+        self.state.borrow().as_deref().expect("ic state").entries[index].clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_megamorphic(&self) -> bool {
+        self.state
+            .borrow()
+            .as_deref()
+            .is_some_and(|s| s.megamorphic)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_count(&self) -> usize {
+        self.state.borrow().as_deref().map_or(0, |s| s.adds.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adds_full(&self) -> bool {
+        self.state
+            .borrow()
+            .as_deref()
+            .is_some_and(|s| s.adds.is_full())
     }
 }

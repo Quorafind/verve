@@ -11,7 +11,7 @@ use crate::native::{
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
 use std::{
     io::{self, Cursor},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -122,25 +122,37 @@ fn key(pem: &[u8]) -> io::Result<rustls::pki_types::PrivateKeyDer<'static>> {
     rustls_pemfile::private_key(&mut Cursor::new(pem))?
         .ok_or_else(|| invalid("PEM private key is missing"))
 }
-fn roots(options: &Options) -> io::Result<rustls::RootCertStore> {
-    let mut roots = rustls::RootCertStore::empty();
-    if options.ca.is_empty() {
+fn native_roots() -> &'static Arc<rustls::RootCertStore> {
+    static NATIVE: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
+    NATIVE.get_or_init(|| {
+        let mut store = rustls::RootCertStore::empty();
         for cert in rustls_native_certs::load_native_certs().certs {
-            let _ = roots.add(cert);
+            let _ = store.add(cert);
         }
-        for pem in &options.trusted {
-            for cert in certificates(pem)? {
-                roots.add(cert).map_err(invalid)?;
-            }
-        }
+        Arc::new(store)
+    })
+}
+
+fn roots(options: &Options) -> io::Result<Arc<rustls::RootCertStore>> {
+    if options.ca.is_empty() && options.trusted.is_empty() {
+        return Ok(Arc::clone(native_roots()));
+    }
+    let mut roots = if options.ca.is_empty() {
+        (**native_roots()).clone()
     } else {
-        for pem in &options.ca {
-            for cert in certificates(pem)? {
-                roots.add(cert).map_err(invalid)?;
-            }
+        rustls::RootCertStore::empty()
+    };
+    let extras = if options.ca.is_empty() {
+        &options.trusted
+    } else {
+        &options.ca
+    };
+    for pem in extras {
+        for cert in certificates(pem)? {
+            roots.add(cert).map_err(invalid)?;
         }
     }
-    Ok(roots)
+    Ok(Arc::new(roots))
 }
 fn cipher_names(name: &str) -> (&str, &str) {
     match name {
@@ -323,12 +335,10 @@ pub(crate) fn client(options: &Options) -> io::Result<rustls::Connection> {
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&versions(options)?)
         .map_err(invalid)?;
-    let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
-        Arc::new(roots(options)?),
-        provider,
-    )
-    .build()
-    .map_err(invalid)?;
+    let inner =
+        rustls::client::WebPkiServerVerifier::builder_with_provider(roots(options)?, provider)
+            .build()
+            .map_err(invalid)?;
     let builder = builder
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verification {
@@ -437,7 +447,7 @@ pub(crate) fn server(options: &Options) -> io::Result<rustls::Connection> {
         .map_err(invalid)?;
     let builder = if options.request_cert {
         let inner = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots(options)?),
+            roots(options)?,
             provider.clone(),
         )
         .allow_unauthenticated()

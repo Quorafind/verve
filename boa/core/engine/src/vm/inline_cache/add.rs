@@ -119,33 +119,35 @@ impl AddEntry {
 /// The adds a site has seen.
 #[derive(Clone, Debug, Default, Trace, Finalize)]
 pub(crate) struct AddCache {
-    entries: boa_gc::GcRefCell<Vec<AddEntry>>,
+    entries: Vec<AddEntry>,
     /// Whether the site has seen too many shapes: it records no more.
     #[unsafe_ignore_trace]
-    full: std::cell::Cell<bool>,
+    full: bool,
 }
 
 impl AddCache {
     /// How many transitions the cache holds.
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.borrow().len()
+    pub(crate) const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the site has seen too many shapes to be cached.
+    pub(crate) const fn is_full_internal(&self) -> bool {
+        self.full
     }
 
     /// Whether the site has seen too many shapes to be cached.
     #[cfg(test)]
-    pub(crate) fn is_full(&self) -> bool {
-        self.full.get()
+    pub(crate) const fn is_full(&self) -> bool {
+        self.full
     }
 
     /// Adds the property `index` slots into the storage of `object` with `value`, if the cache has
     /// the transition for the object's shape and it still holds. Returns whether it did.
     #[inline]
     pub(crate) fn add(&self, object: &JsObject, value: &JsValue) -> bool {
-        let Ok(entries) = self.entries.try_borrow() else {
-            return false;
-        };
-        if entries.is_empty() || !has_ordinary_property_methods(object.vtable()) {
+        if self.entries.is_empty() || !has_ordinary_property_methods(object.vtable()) {
             return false;
         }
         let Ok(mut object) = object.try_borrow_mut() else {
@@ -154,7 +156,8 @@ impl AddCache {
         if !object.extensible {
             return false;
         }
-        let Some(entry) = entries
+        let Some(entry) = self
+            .entries
             .iter()
             .find(|entry| entry.from.points_to(object.shape()))
         else {
@@ -178,8 +181,8 @@ impl AddCache {
     ///
     /// The caller has just made the insert, which it only does when `key` is missing from the
     /// whole chain and nothing has run since.
-    pub(crate) fn record(&self, from: &Shape, key: &PropertyKey, object: &JsObject) {
-        if self.full.get() || !from.is_shared() {
+    pub(crate) fn record(&mut self, from: &Shape, key: &PropertyKey, object: &JsObject) {
+        if self.full || !from.is_shared() {
             return;
         }
         let Ok(borrowed) = object.try_borrow() else {
@@ -198,21 +201,23 @@ impl AddCache {
         let Some(chain) = chain_of(to) else {
             return;
         };
-        let mut entries = self.entries.borrow_mut();
-        if entries.iter().any(|entry| entry.from.points_to(from)) {
+        if self.entries.iter().any(|entry| entry.from.points_to(from)) {
             // The entry is out of date: a prototype changed, or the shape's was collected.
-            entries.retain(|entry| !entry.from.points_to(from));
+            self.entries.retain(|entry| !entry.from.points_to(from));
         }
-        if entries.len() == CAPACITY {
+        if self.entries.len() == CAPACITY {
             // Shapes that were collected leave room before the site counts as having too many.
-            entries.retain(|entry| entry.from.upgrade().is_some());
+            self.entries.retain(|entry| entry.from.upgrade().is_some());
         }
-        if entries.len() == CAPACITY {
-            self.full.set(true);
-            entries.clear();
+        if self.entries.len() == CAPACITY {
+            self.full = true;
+            self.entries = Vec::new();
             return;
         }
-        entries.push(AddEntry {
+        if self.entries.is_empty() {
+            self.entries.reserve_exact(1);
+        }
+        self.entries.push(AddEntry {
             from: from.into(),
             to: to.into(),
             index,

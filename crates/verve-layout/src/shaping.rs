@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::measure::{FontKey, FontMetrics, PlacedGlyph, ShapedRun, TextMeasurer};
 
 /// What the cache weighs at most, in bytes (as [`weight`] counts them).
-const BUDGET: usize = 8 << 20;
+const BUDGET: usize = 2 << 20;
 
 /// What is left of the budget when a sweep has been made: a sweep takes the oldest runs out until
 /// the cache is this full, so that the next one is some way off.
@@ -91,6 +91,14 @@ impl CachedMeasurer {
     pub(crate) fn memory(&self) -> (usize, usize) {
         let cache = self.lock();
         (cache.runs.values().map(HashMap::len).sum(), cache.weight)
+    }
+
+    /// Drops every cached shaped run (e.g. when a background tab hibernates).
+    pub(crate) fn clear(&self) {
+        let mut cache = self.lock();
+        cache.runs.clear();
+        cache.runs.shrink_to_fit();
+        cache.weight = 0;
     }
 
     /// How many runs were shaped and how many were found since the last call.

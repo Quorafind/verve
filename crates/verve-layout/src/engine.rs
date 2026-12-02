@@ -243,6 +243,17 @@ impl LayoutEngine {
         &self.measurer
     }
 
+    /// Drops the laid-out box tree, display list, and per-page caches so a background tab keeps
+    /// minimal memory; the next layout update rebuilds from the live DOM snapshot.
+    pub fn release_caches(&mut self) {
+        self.state = None;
+        self.prior_list = None;
+        self.svg_cache = svg::Cache::new();
+        self.cache = LayoutCache::default();
+        self.shapes.clear();
+        self.edits = Edits::default();
+    }
+
     /// Brings the layout up to date with `snapshot`, `changes` being what moved since the last
     /// call. Answers whether anything is not what it was.
     pub fn update(&mut self, snapshot: &Snapshot, changes: &Changes) -> bool {

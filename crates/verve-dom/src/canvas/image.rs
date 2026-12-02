@@ -20,7 +20,7 @@ use crate::dom::NodeId;
 /// How many bytes of decoded pixels are kept for `drawImage` before the least recently drawn
 /// images are dropped.
 #[cfg(feature = "canvas")]
-const DECODE_BUDGET: usize = 64 << 20;
+const DECODE_BUDGET: usize = 24 << 20;
 
 /// The size of a drawing with no intrinsic size, as CSS gives an `<img>` of an SVG with none.
 const DEFAULT_OBJECT_SIZE: (u32, u32) = (300, 150);
@@ -346,7 +346,23 @@ impl ImageStore {
     #[cfg(feature = "canvas")]
     fn forget_decoded(&mut self, url: &str) {
         self.decoded.retain(|(known, _)| known != url);
+        self.decoded_bytes = self
+            .decoded
+            .iter()
+            .map(|(_, pixmap)| pixmap.data().len())
+            .sum();
     }
+
+    /// Drops all cached decoded canvas pixmaps (raw bytes stay intact for on-demand re-decode).
+    #[cfg(feature = "canvas")]
+    pub fn clear_decoded(&mut self) {
+        self.decoded.clear();
+        self.decoded.shrink_to_fit();
+        self.decoded_bytes = 0;
+    }
+
+    #[cfg(not(feature = "canvas"))]
+    pub fn clear_decoded(&mut self) {}
 
     #[cfg(not(feature = "canvas"))]
     fn forget_decoded(&mut self, _url: &str) {}

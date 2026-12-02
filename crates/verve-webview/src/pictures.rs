@@ -64,7 +64,7 @@ struct Picture {
 /// recently drawn going first: scrolling a picture out of the window and back must not make the
 /// window copy and upload its pixels again, but a page of hundreds of pictures must not be held
 /// whole.
-const IDLE_BYTES: usize = 64 << 20;
+const IDLE_BYTES: usize = 16 << 20;
 
 /// An SVG is not drawn larger than this many pixels a side, or in more than this many in all.
 const MOST_SIDE: u32 = 8192;
@@ -331,6 +331,33 @@ impl Pictures {
     pub(crate) fn take_retired(&mut self) -> Vec<Arc<RenderImage>> {
         std::mem::take(&mut self.retired)
     }
+
+    /// Drops every cached GPU/CPU picture immediately and returns them to GPUI's sprite atlas.
+    pub(crate) fn clear_all(&mut self, window: &mut gpui::Window) {
+        for (_, mut picture) in self.by_gradient.drain() {
+            picture.give_up(&mut self.retired);
+        }
+        for (_, (_, mut picture)) in self.by_page.drain() {
+            picture.give_up(&mut self.retired);
+        }
+        for (_, mut picture) in self.by_vector.drain() {
+            picture.give_up(&mut self.retired);
+        }
+        for (_, (baked, _)) in self.by_mask.drain() {
+            if let Some(baked) = baked {
+                self.retired.push(baked.image);
+            }
+        }
+        self.by_gradient.shrink_to_fit();
+        self.by_page.shrink_to_fit();
+        self.by_vector.shrink_to_fit();
+        self.by_mask.shrink_to_fit();
+        self.table = Arc::new(ImageTable::default());
+        for image in self.retired.drain(..) {
+            let _ = window.drop_image(image);
+        }
+        self.retired.shrink_to_fit();
+    }
 }
 
 impl Picture {
@@ -530,12 +557,13 @@ mod tests {
         assert!(pictures.by_page.is_empty());
         assert_eq!(pictures.take_retired().len(), 1);
         // Pictures not drawn that do not fit the budget: the least recently drawn goes first.
+        // Each 2048x1280 BGRA image is 10 MiB: one fits within `IDLE_BYTES` (16 MiB), two do not.
         let big = |_| {
             Arc::new(ImageFrames {
-                width: 4096,
-                height: 2560,
+                width: 2048,
+                height: 1280,
                 frames: vec![(
-                    Arc::from(vec![0u8; 4096 * 2560 * 4]),
+                    Arc::from(vec![0u8; 2048 * 1280 * 4]),
                     std::time::Duration::ZERO,
                 )],
                 loops: 1,

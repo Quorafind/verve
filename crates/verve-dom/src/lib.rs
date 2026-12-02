@@ -457,6 +457,18 @@ impl Document {
         view.removed.extend(freed_all.iter().copied());
         freed_all.len()
     }
+
+    /// Releases transient caches held by a hibernated background document (decoded canvas pixmaps,
+    /// completed ES module source buffers, and unreachable JS/DOM garbage) without losing DOM or
+    /// live script state.
+    pub fn release_transient_caches(&self, runtime: &mut verve::Runtime) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.images.clear_decoded();
+            state.load.clear_idle_module_sources();
+        }
+        let _ = self.sweep(runtime);
+    }
 }
 
 /// What an embedder that extends the document builds with: its own methods on the DOM's
