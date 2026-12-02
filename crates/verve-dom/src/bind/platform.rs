@@ -682,16 +682,23 @@ const CSS_FUNCTIONS: &[Method] = &[
         Ok(js_text(&out))
     }),
     ("supports", 2, |_, args, cx| {
-        // A selector is supported when it parses; a declaration, always.
-        let first = arg_text(args, 0, cx)?;
-        if let Some(selector) = first
-            .trim()
-            .strip_prefix("selector(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            return Ok(crate::css::SelectorList::parse(selector).is_ok().into());
+        if args.len() >= 2 && !args[1].is_undefined() {
+            let prop = arg_text(args, 0, cx)?;
+            let val = arg_text(args, 1, cx)?;
+            return Ok(crate::css::supports::declaration_supported(&prop, &val).into());
         }
-        Ok(true.into())
+        let condition = arg_text(args, 0, cx)?;
+        let trimmed = condition.trim();
+        let supported = if trimmed.starts_with('(')
+            || trimmed.to_ascii_lowercase().starts_with("not")
+            || trimmed.to_ascii_lowercase().starts_with("selector(")
+        {
+            crate::css::supports::evaluate(trimmed)
+        } else {
+            // `CSS.supports("display: grid")` (single argument without outer parens).
+            crate::css::supports::evaluate(&format!("({trimmed})"))
+        };
+        Ok(supported.into())
     }),
     ("registerProperty", 1, |_, _, _| Ok(JsValue::undefined())),
 ];

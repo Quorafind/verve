@@ -6,7 +6,7 @@ use super::calc::{length, milliseconds};
 use super::cascade::Style;
 use super::color::color;
 use super::easing::Easing;
-use super::syntax::split_outside;
+use super::syntax::{split_outside, words};
 use super::values::ROOT_FONT_SIZE;
 
 /// Opens one shorthand: writes its longhands and itself into the style.
@@ -24,6 +24,7 @@ pub(super) fn expansion(key: &str) -> Option<Expand> {
         "background" => background,
         "mask" => mask,
         "gap" | "grid-gap" => gap,
+        "grid-template" => grid_template,
         "flex" => flex,
         "flex-flow" => flex_flow,
         "overflow" => overflow,
@@ -350,6 +351,84 @@ fn gap(style: &mut Style, _: &str, value: &str) {
     style.insert("column-gap".into(), column);
     // `grid-gap` is the old name of `gap`.
     style.insert("gap".into(), value.to_owned());
+}
+
+fn grid_template(style: &mut Style, key: &str, value: &str) {
+    const LONGHANDS: [&str; 3] = [
+        "grid-template-rows",
+        "grid-template-columns",
+        "grid-template-areas",
+    ];
+    style.insert(key.to_owned(), value.to_owned());
+    let varied = value.contains("var(");
+    for longhand in LONGHANDS {
+        note_var(style, longhand, varied);
+    }
+    if varied || value.trim().eq_ignore_ascii_case("none") {
+        for longhand in LONGHANDS {
+            style.insert(longhand.into(), "none".into());
+        }
+        return;
+    }
+    let parts = split_outside(value, '/');
+    if !value.contains(['"', '\'']) {
+        if parts.len() == 2 {
+            style.insert("grid-template-rows".into(), parts[0].trim().to_owned());
+            style.insert("grid-template-columns".into(), parts[1].trim().to_owned());
+            style.insert("grid-template-areas".into(), "none".into());
+        }
+        return;
+    }
+    let rows_part = parts.first().map_or("", String::as_str);
+    let cols_part = parts.get(1).map_or("none", |s| s.trim());
+    let mut areas = Vec::new();
+    let mut rows = Vec::new();
+    let mut expect_size = false;
+    for token in words(rows_part) {
+        if token.starts_with(['"', '\'']) {
+            if expect_size {
+                rows.push("auto".to_owned());
+            }
+            areas.push(token.to_owned());
+            expect_size = true;
+        } else if token.starts_with('[') {
+            if expect_size {
+                rows.push("auto".to_owned());
+                expect_size = false;
+            }
+            rows.push(token.to_owned());
+        } else if expect_size {
+            rows.push(token.to_owned());
+            expect_size = false;
+        }
+    }
+    if expect_size {
+        rows.push("auto".to_owned());
+    }
+    style.insert(
+        "grid-template-areas".into(),
+        if areas.is_empty() {
+            "none".into()
+        } else {
+            areas.join(" ")
+        },
+    );
+    style.insert(
+        "grid-template-rows".into(),
+        if rows.is_empty() {
+            "none".into()
+        } else {
+            rows.join(" ")
+        },
+    );
+    style.insert(
+        "grid-template-columns".into(),
+        if cols_part.is_empty() {
+            "none".into()
+        } else {
+            cols_part.to_owned()
+        },
+    );
 }
 
 fn flex(style: &mut Style, key: &str, value: &str) {

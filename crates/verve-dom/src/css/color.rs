@@ -7,7 +7,8 @@
 //! colour (`oklch(from var(--brand) calc(l * 0.8) c h)`), which is read by converting that
 //! colour into the function's own space first.
 
-use super::calc::degrees;
+use super::calc::{Metrics, degrees, math_text_with_vars};
+use super::media::Environment;
 use super::syntax::{decimal, function_parts, matching_parenthesis, split_outside};
 
 /// What `currentcolor` stands for: the colour of the element a value is on.
@@ -20,6 +21,11 @@ pub fn color(text: &str) -> Option<[f32; 4]> {
 
 /// [`color`], with what `currentcolor` stands for: the colour of the element the value is on.
 pub fn color_with(text: &str, current: Current) -> Option<[f32; 4]> {
+    color_with_scheme(text, current, false)
+}
+
+/// [`color_with`], evaluating `light-dark()` against `dark`.
+pub(super) fn color_with_scheme(text: &str, current: Current, dark: bool) -> Option<[f32; 4]> {
     let text = text.trim().to_ascii_lowercase();
     if text == "currentcolor" {
         return Some(current);
@@ -31,7 +37,7 @@ pub fn color_with(text: &str, current: Current) -> Option<[f32; 4]> {
         return hex_color(hex);
     }
     if let Some((name, args)) = function_parts(&text) {
-        return function_color(name, args, current).map(clipped);
+        return function_color(name, args, current, dark).map(clipped);
     }
     named_color(&text)
 }
@@ -39,8 +45,20 @@ pub fn color_with(text: &str, current: Current) -> Option<[f32; 4]> {
 /// The computed text of a colour `getComputedStyle` answers: `rgb(0, 128, 0)` for the notations
 /// that are sRGB already, `rgba(0, 0, 0, 0.5)` with alpha, and `None` for one of the newer
 /// spaces — which keeps the text it was written with, its own space and all.
-pub(super) fn color_text(text: &str) -> Option<String> {
+pub(super) fn color_text_with_scheme(text: &str, dark: bool) -> Option<String> {
     let lower = text.trim().to_ascii_lowercase();
+    if let Some((name, args)) = function_parts(&lower)
+        && name == "light-dark"
+    {
+        let (light_arg, dark_arg) = light_dark_parts(args)?;
+        // Validate both branches per CSS Color 5.
+        color_with_scheme(light_arg, [0., 0., 0., 1.], dark)?;
+        color_with_scheme(dark_arg, [0., 0., 0., 1.], dark)?;
+        let chosen = if dark { dark_arg } else { light_arg };
+        return Some(
+            color_text_with_scheme(chosen, dark).unwrap_or_else(|| chosen.trim().to_owned()),
+        );
+    }
     let legacy = match function_parts(&lower) {
         Some((name, args)) => {
             matches!(name, "rgb" | "rgba" | "hsl" | "hsla" | "hwb") || args.starts_with("from ")
@@ -50,8 +68,30 @@ pub(super) fn color_text(text: &str) -> Option<String> {
     if !legacy {
         return None;
     }
-    let [r, g, b, a] = color(&lower)?;
+    let [r, g, b, a] = color_with_scheme(&lower, [0., 0., 0., 1.], dark)?;
     Some(srgb_text(r, g, b, a))
+}
+
+fn light_dark_parts(args: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let mut split = None;
+    for (at, c) in args.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if split.is_some() {
+                    return None;
+                }
+                split = Some(at);
+            }
+            _ => {}
+        }
+    }
+    let at = split?;
+    let a = args[..at].trim();
+    let b = args[at + 1..].trim();
+    (!a.is_empty() && !b.is_empty()).then_some((a, b))
 }
 
 /// `rgb(r, g, b)`, or `rgba(r, g, b, a)` when it is not opaque.
@@ -114,90 +154,89 @@ fn named_color(text: &str) -> Option<[f32; 4]> {
 
 /// The channels of a colour function and its alpha, `from <colour>` resolved first: the colour
 /// the channels are relative to, turned into the function's own space.
-fn function_color(name: &str, args: &str, current: Current) -> Option<[f32; 4]> {
+fn function_color(name: &str, args: &str, current: Current, dark: bool) -> Option<[f32; 4]> {
+    if name == "light-dark" {
+        let (light_arg, dark_arg) = light_dark_parts(args)?;
+        let light = color_with_scheme(light_arg, current, dark)?;
+        let dark_c = color_with_scheme(dark_arg, current, dark)?;
+        return Some(if dark { dark_c } else { light });
+    }
     if name == "color-mix" {
-        return color_mix(args, current);
+        return color_mix(args, current, dark);
     }
     let (space, rest) = (name, args);
     if let Some(relative) = rest.strip_prefix("from ") {
         let (base, channels) = split_color(relative)?;
-        let base = color_with(base, current)?;
+        let base = color_with_scheme(base, current, dark)?;
         let channels = relative_channels(space, base, channels)?;
         return absolute(space, &channels);
     }
     absolute(space, rest)
 }
 
-/// The channels of `rest` with any that name one of `base`'s written out.
+/// The channels of `rest` with any relative channel identifiers or `calc()` expressions evaluated.
 fn relative_channels(space: &str, base: [f32; 4], rest: &str) -> Option<String> {
-    let (parts, alpha) = split_alpha(rest);
-    let coords = coordinates(space, base)?;
-    let mut out = Vec::new();
-    for part in &parts {
-        let name = part.to_ascii_lowercase();
-        let index = match (space, name.as_str()) {
-            ("rgb" | "rgba", "r") => Some(0),
-            ("rgb" | "rgba", "g") => Some(1),
-            ("rgb" | "rgba", "b") => Some(2),
-            ("hsl" | "hsla" | "hwb", "h") => Some(0),
-            ("hsl" | "hsla", "s") => Some(1),
-            ("hsl" | "hsla", "l") => Some(2),
-            ("hwb", "w") => Some(1),
-            ("hwb", "b") => Some(2),
-            ("oklab" | "lab", "l") | ("oklch" | "lch", "l") => Some(0),
-            ("oklab" | "lab", "a") | ("oklch" | "lch", "c") => Some(1),
-            ("oklab" | "lab" | "oklch" | "lch", "b") => Some(2),
-            ("oklch" | "lch", "h") => Some(2),
-            (_, "alpha") => {
-                out.push(decimal(base[3]));
-                continue;
-            }
-            _ => None,
-        };
-        // A channel names one of the colour's own; anything else is written out as it is.
-        out.push(match index {
-            Some(index) => coords[index].clone(),
-            None => part.clone(),
-        });
-    }
+    let (parts, alpha) = split_alpha_raw(rest);
+    let vars = channel_vars(space, base)?;
+    let resolve = |token: &str| -> String {
+        let trimmed = token.trim();
+        if let Some((_, val)) = vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(trimmed)) {
+            return decimal(*val);
+        }
+        if trimmed.contains('(')
+            && let Some(evaluated) = math_text_with_vars(
+                trimmed,
+                Metrics::from_fonts(16., 16.),
+                &Environment::default(),
+                &vars,
+            )
+        {
+            return evaluated;
+        }
+        trimmed.to_owned()
+    };
+    let out: Vec<String> = parts.iter().map(|part| resolve(part)).collect();
     Some(match alpha {
-        Some(alpha) => format!("{} / {alpha}", out.join(" ")),
+        Some(alpha) => format!("{} / {}", out.join(" "), resolve(&alpha)),
+        None if base[3] < 1. => format!("{} / {}", out.join(" "), decimal(base[3])),
         None => out.join(" "),
     })
 }
 
-/// `base` in the coordinates `space` writes its channels in.
-fn coordinates(space: &str, base: [f32; 4]) -> Option<Vec<String>> {
-    let [r, g, b, _] = base;
-    Some(match space {
-        "rgb" | "rgba" => vec![decimal(r * 255.), decimal(g * 255.), decimal(b * 255.)],
+/// Numeric channel bindings for relative color syntax (CSS Color 5 §4).
+fn channel_vars(space: &str, base: [f32; 4]) -> Option<[(&'static str, f32); 4]> {
+    let [r, g, b, a] = base;
+    let [c0, c1, c2] = match space {
+        "rgb" | "rgba" => [("r", r * 255.), ("g", g * 255.), ("b", b * 255.)],
         "hsl" | "hsla" => {
             let (h, s, l) = hsl_of(r, g, b);
-            vec![
-                decimal(h),
-                format!("{}%", decimal(s * 100.)),
-                format!("{}%", decimal(l * 100.)),
-            ]
+            [("h", h), ("s", s * 100.), ("l", l * 100.)]
         }
         "hwb" => {
             let (h, w, bl) = hwb_of(r, g, b);
-            vec![
-                decimal(h),
-                format!("{}%", decimal(w * 100.)),
-                format!("{}%", decimal(bl * 100.)),
-            ]
+            [("h", h), ("w", w * 100.), ("b", bl * 100.)]
         }
         "oklab" => {
-            let (l, a, bb) = oklab_of(r, g, b);
-            vec![decimal(l), decimal(a), decimal(bb)]
+            let (l, aa, bb) = oklab_of(r, g, b);
+            [("l", l), ("a", aa), ("b", bb)]
         }
         "oklch" => {
-            let (l, a, bb) = oklab_of(r, g, b);
-            let (c, h) = polar(a, bb);
-            vec![decimal(l), decimal(c), decimal(h)]
+            let (l, aa, bb) = oklab_of(r, g, b);
+            let (c, h) = polar(aa, bb);
+            [("l", l), ("c", c), ("h", h)]
+        }
+        "lab" => {
+            let (l, aa, bb) = lab_of(r, g, b);
+            [("l", l), ("a", aa), ("b", bb)]
+        }
+        "lch" => {
+            let (l, aa, bb) = lab_of(r, g, b);
+            let (c, h) = polar(aa, bb);
+            [("l", l), ("c", c), ("h", h)]
         }
         _ => return None,
-    })
+    };
+    Some([c0, c1, c2, ("alpha", a)])
 }
 
 /// The colour a function of `space` names, its channels written out.
@@ -356,7 +395,7 @@ impl MixSpace {
 /// `color-mix(in oklab, red 30%, blue)`: the two colours mixed in a space, by weight. The
 /// colours are mixed premultiplied by their alpha (CSS Color 4 §13), so that mixing a colour
 /// with `transparent` leaves the colour, only fainter.
-fn color_mix(args: &str, current: Current) -> Option<[f32; 4]> {
+fn color_mix(args: &str, current: Current, dark: bool) -> Option<[f32; 4]> {
     let parts = split_outside(args, ',');
     let [space, first, second] = parts.as_slice() else {
         return None;
@@ -368,7 +407,10 @@ fn color_mix(args: &str, current: Current) -> Option<[f32; 4]> {
             .split_whitespace()
             .next()?,
     );
-    let ((a, wa), (b, wb)) = (mix_operand(first, current)?, mix_operand(second, current)?);
+    let ((a, wa), (b, wb)) = (
+        mix_operand(first, current, dark)?,
+        mix_operand(second, current, dark)?,
+    );
     let (wa, wb) = match (wa, wb) {
         (None, None) => (50., 50.),
         (None, Some(w)) => (100. - w, w),
@@ -399,7 +441,7 @@ fn color_mix(args: &str, current: Current) -> Option<[f32; 4]> {
 
 /// One operand of `color-mix`: the colour, and the weight it gave itself, written before or
 /// after it.
-fn mix_operand(text: &str, current: Current) -> Option<([f32; 4], Option<f32>)> {
+fn mix_operand(text: &str, current: Current, dark: bool) -> Option<([f32; 4], Option<f32>)> {
     let text = text.trim();
     let pieces = split_outside(text, ' ');
     let percent = |piece: &str| piece.trim().strip_suffix('%')?.trim().parse::<f32>().ok();
@@ -412,7 +454,7 @@ fn mix_operand(text: &str, current: Current) -> Option<([f32; 4], Option<f32>)> 
         }
         _ => (text, None),
     };
-    Some((color_with(color, current)?, weight))
+    Some((color_with_scheme(color, current, dark)?, weight))
 }
 
 /// The hue between two, along the shorter way round, each with whether it means anything.
@@ -439,6 +481,23 @@ fn polar(a: f32, b: f32) -> (f32, f32) {
     (c, h)
 }
 
+fn split_alpha_raw(text: &str) -> (Vec<String>, Option<String>) {
+    let parts = split_outside(text, '/');
+    match parts.as_slice() {
+        [channels, alpha] => (raw_components(channels), Some(alpha.trim().to_owned())),
+        _ => (raw_components(text), None),
+    }
+}
+
+fn raw_components(text: &str) -> Vec<String> {
+    split_outside(&text.replace(['\t', '\n'], " "), ',')
+        .iter()
+        .flat_map(|list| split_outside(list, ' '))
+        .map(|part| part.trim().to_owned())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
 /// A colour function's channels written out, and its alpha (`/ 50%`).
 fn split_alpha(text: &str) -> (Vec<String>, Option<String>) {
     let parts = split_outside(text, '/');
@@ -455,11 +514,8 @@ fn split_alpha(text: &str) -> (Vec<String>, Option<String>) {
 /// `10 20 30`, `10, 20, 30` as its parts, a part with parentheses (`calc(1 + 2)`) kept whole and
 /// worked out when it is a mathematical function.
 fn components(text: &str) -> Vec<String> {
-    split_outside(&text.replace(['\t', '\n'], " "), ',')
-        .iter()
-        .flat_map(|list| split_outside(list, ' '))
-        .map(|part| part.trim().to_owned())
-        .filter(|part| !part.is_empty())
+    raw_components(text)
+        .into_iter()
         .map(|part| folded(&part).unwrap_or(part))
         .collect()
 }
@@ -468,16 +524,17 @@ fn components(text: &str) -> Vec<String> {
 /// `calc(88% * 1.01)` is `88.88%` (Obsidian's accent colours are written so). `None` for a part
 /// that is not one, or one this engine cannot work out.
 fn folded(part: &str) -> Option<String> {
-    super::calc::math_text(part, 16., 16., &super::media::Environment::default())
+    super::calc::math_text(part, 16., 16., &Environment::default())
 }
 
 /// The colour a relative notation is relative to: what is written first, through the end of
 /// its own parentheses when it has them.
 fn split_color(text: &str) -> Option<(&str, &str)> {
     let text = text.trim();
-    let end = match text.find('(') {
+    let first_ws = text.find(char::is_whitespace).unwrap_or(text.len());
+    let end = match text[..first_ws].find('(') {
         Some(open) => matching_parenthesis(text, open)? + 1,
-        None => text.find(char::is_whitespace).unwrap_or(text.len()),
+        None => first_ws,
     };
     let rest = text[end..].trim();
     (!rest.is_empty()).then(|| (text[..end].trim(), rest))
@@ -639,6 +696,25 @@ fn oklab_of(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
         1.9779985 * l - 2.4285922 * m + 0.4505937 * s,
         0.025904037 * l + 0.78277177 * m - 0.80867577 * s,
     )
+}
+
+fn lab_of(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    const KAPPA: f32 = 24389. / 27.;
+    const EPSILON: f32 = 216. / 24389.;
+    let (r, g, b) = (linear(r), linear(g), linear(b));
+    // sRGB (D65) -> XYZ (D50) via Bradford-adapted matrix (CSS Color 4).
+    let x = (0.4360747 * r + 0.3850649 * g + 0.1430804 * b) / 0.96422;
+    let y = 0.2225045 * r + 0.7168786 * g + 0.0606169 * b;
+    let z = (0.0139322 * r + 0.0971045 * g + 0.7141733 * b) / 0.82521;
+    let f = |v: f32| {
+        if v > EPSILON {
+            v.cbrt()
+        } else {
+            (KAPPA * v + 16.) / 116.
+        }
+    };
+    let (fx, fy, fz) = (f(x), f(y), f(z));
+    (116. * fy - 16., 500. * (fx - fy), 200. * (fy - fz))
 }
 
 fn lab_to_rgb(l: f32, a: f32, b: f32) -> [f32; 3] {

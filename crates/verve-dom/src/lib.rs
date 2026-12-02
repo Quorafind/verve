@@ -278,6 +278,7 @@ impl Document {
 
     /// The colour scheme the window prefers: `prefers-color-scheme`.
     pub fn set_color_scheme(&self, runtime: &mut verve::Runtime, dark: bool) {
+        let uses_color_scheme = self.view.borrow().computed.uses_color_scheme();
         {
             let mut state = self.state.borrow_mut();
             if state.env.dark == dark {
@@ -285,7 +286,7 @@ impl Document {
             }
             let mut next = state.env.clone();
             next.dark = dark;
-            state.sync_environment(next, false);
+            state.sync_environment(next, uses_color_scheme);
         }
         let context = runtime.context();
         if let Err(error) = bind::window::media_changed(context) {

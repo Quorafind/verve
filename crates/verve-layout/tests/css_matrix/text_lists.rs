@@ -65,8 +65,8 @@ pub const PROBES: &[Probe] = &[
         category: Category::TextLists,
         id: "text.counter_style.cjk_decimal",
         name: "CJK 列表计数样式 (cjk-decimal / simp-chinese-informal)",
-        expected: Status::Unsupported,
-        gap: "marker.rs 未实现 CJK 计数系统和 @counter-style，全部回退 decimal",
+        expected: Status::Supported,
+        gap: "",
         run: probe_cjk_counter_style,
     },
     Probe {

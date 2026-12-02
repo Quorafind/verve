@@ -333,8 +333,8 @@ fn takes_lengths(name: &str) -> bool {
         || (name.starts_with("border-") && (name.ends_with("-width") || name.ends_with("-radius")))
 }
 
-#[derive(Clone, Copy)]
-enum CssKeyword {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CssKeyword {
     Inherit,
     Initial,
     Unset,
@@ -342,7 +342,7 @@ enum CssKeyword {
     RevertLayer,
 }
 
-fn css_keyword(value: &str) -> Option<CssKeyword> {
+pub(super) fn css_keyword(value: &str) -> Option<CssKeyword> {
     let trimmed = value.trim();
     if trimmed.len() < 5 || trimmed.len() > 12 {
         return None;
@@ -392,7 +392,11 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
                 };
             }
             CssKeyword::Initial | CssKeyword::Revert | CssKeyword::RevertLayer => {
-                style.remove(key);
+                if key == "display" {
+                    style.insert("display".to_owned(), "inline".to_owned());
+                } else {
+                    style.remove(key);
+                }
             }
             CssKeyword::Unset => {
                 if is_inherited(key) {
@@ -400,6 +404,8 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
                         Some(parent) => style.insert(key.to_owned(), parent.clone()),
                         None => style.remove(key),
                     };
+                } else if key == "display" {
+                    style.insert("display".to_owned(), "inline".to_owned());
                 } else {
                     style.remove(key);
                 }

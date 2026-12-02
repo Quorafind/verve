@@ -9,7 +9,8 @@ static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
 use super::animate::Keyframes;
 use super::media::{Environment, MediaQuery};
 use super::selector::{Pseudo, SelectorList};
-use super::syntax::{matching_brace, split_outside, strip_comments};
+use super::supports;
+use super::syntax::{matching_brace, split_outside, split_slices, strip_comments};
 
 /// One declaration of a rule or an inline style.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,31 +25,34 @@ pub struct Declaration {
 pub fn declarations(text: &str) -> Vec<Declaration> {
     split_outside(text, ';')
         .into_iter()
-        .filter_map(|declaration| {
-            let (name, value) = declaration.split_once(':')?;
-            let name = name.trim();
-            let name = if name.starts_with("--") {
-                name.to_owned()
-            } else {
-                name.to_ascii_lowercase()
-            };
-            let mut value = value.trim();
-            let mut important = false;
-            if let Some(at) = value.to_ascii_lowercase().rfind("!important")
-                && value[at + "!important".len()..].trim().is_empty()
-            {
-                important = true;
-                value = value[..at].trim();
-            }
-            (!name.is_empty() && (!value.is_empty() || name.starts_with("--"))).then(|| {
-                Declaration {
-                    name,
-                    value: value.to_owned(),
-                    important,
-                }
-            })
-        })
+        .filter_map(|declaration| parse_declaration(&declaration))
         .collect()
+}
+
+fn parse_declaration(declaration: &str) -> Option<Declaration> {
+    let (name, value) = declaration.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty() || name.starts_with('@') {
+        return None;
+    }
+    let name = if name.starts_with("--") {
+        name.to_owned()
+    } else {
+        name.to_ascii_lowercase()
+    };
+    let mut value = value.trim();
+    let mut important = false;
+    if let Some(at) = value.to_ascii_lowercase().rfind("!important")
+        && value[at + "!important".len()..].trim().is_empty()
+    {
+        important = true;
+        value = value[..at].trim();
+    }
+    (!value.is_empty() || name.starts_with("--")).then(|| Declaration {
+        name,
+        value: value.to_owned(),
+        important,
+    })
 }
 
 /// The place of a rule that is in no layer: it beats every layer of its importance.
@@ -243,8 +247,8 @@ impl SheetParser {
                         .insert(name.to_owned(), Arc::new(Keyframes::parse(body)));
                 }
             }
-            // What it supports is what it was given; a document block is all documents.
-            "supports" | "document" | "-moz-document" | "scope" | "starting-style" => {
+            "supports" if supports::evaluate(condition) => self.block(body, media, path),
+            "document" | "-moz-document" | "scope" | "starting-style" => {
                 self.block(body, media, path)
             }
             _ => {}
@@ -255,6 +259,20 @@ impl SheetParser {
         let Ok(selectors) = SelectorList::parse(prelude) else {
             return;
         };
+        if !body.contains('{') {
+            self.push_rule(selectors, declarations(body), media, path);
+            return;
+        }
+        self.parse_style_body(prelude, &selectors, body, media, path, 0);
+    }
+
+    fn push_rule(
+        &mut self,
+        selectors: SelectorList,
+        declarations: Vec<Declaration>,
+        media: &[MediaQuery],
+        path: &str,
+    ) {
         let selector_pointer = selectors
             .0
             .iter()
@@ -271,12 +289,137 @@ impl SheetParser {
         };
         self.rules.push(Arc::new(Rule {
             selectors,
-            declarations: declarations(body),
+            declarations,
             media: media.to_vec(),
             layer,
             selector_pointer,
             required,
         }));
+    }
+
+    fn parse_style_body(
+        &mut self,
+        parent: &str,
+        selectors: &SelectorList,
+        body: &str,
+        media: &[MediaQuery],
+        path: &str,
+        depth: usize,
+    ) {
+        if depth >= 32 {
+            return;
+        }
+        let mut pending = Vec::new();
+        let mut had_nested = false;
+        let mut rest = body;
+        while !rest.trim().is_empty() {
+            match next_body_stop(rest) {
+                Some((at, b';')) => {
+                    let item = rest[..at].trim();
+                    if let Some(decl) = parse_declaration(item) {
+                        pending.push(decl);
+                    }
+                    rest = &rest[at + 1..];
+                }
+                Some((open, b'{')) => {
+                    if !pending.is_empty() {
+                        self.push_rule(
+                            selectors.clone(),
+                            std::mem::take(&mut pending),
+                            media,
+                            path,
+                        );
+                    }
+                    had_nested = true;
+                    let prelude = rest[..open].trim();
+                    let close = matching_brace(rest, open).unwrap_or(rest.len());
+                    let inner = &rest[open + 1..close.min(rest.len())];
+                    if let Some(at_rule) = prelude.strip_prefix('@') {
+                        self.nested_at_rule(at_rule, inner, parent, selectors, media, path, depth);
+                    } else if !prelude.is_empty() {
+                        let expanded = expand_nested_selector(parent, prelude);
+                        if let Ok(nested_sel) = SelectorList::parse(&expanded) {
+                            if !inner.contains('{') {
+                                self.push_rule(nested_sel, declarations(inner), media, path);
+                            } else {
+                                self.parse_style_body(
+                                    &expanded,
+                                    &nested_sel,
+                                    inner,
+                                    media,
+                                    path,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                    rest = rest.get(close + 1..).unwrap_or("");
+                }
+                _ => {
+                    if let Some(decl) = parse_declaration(rest.trim()) {
+                        pending.push(decl);
+                    }
+                    break;
+                }
+            }
+        }
+        if !pending.is_empty() || !had_nested {
+            self.push_rule(selectors.clone(), pending, media, path);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nested_at_rule(
+        &mut self,
+        at_rule: &str,
+        body: &str,
+        parent: &str,
+        selectors: &SelectorList,
+        media: &[MediaQuery],
+        path: &str,
+        depth: usize,
+    ) {
+        let (name, condition) = at_rule_parts(at_rule);
+        match name.to_ascii_lowercase().as_str() {
+            "media" => {
+                let mut inner = media.to_vec();
+                inner.push(MediaQuery::new(condition));
+                self.parse_style_body(parent, selectors, body, &inner, path, depth + 1);
+            }
+            "supports" if supports::evaluate(condition) => {
+                self.parse_style_body(parent, selectors, body, media, path, depth + 1);
+            }
+            "layer" => {
+                let named = condition.trim();
+                let name = if named.is_empty() {
+                    self.anonymous += 1;
+                    format!("<{}>", self.anonymous)
+                } else {
+                    named.to_owned()
+                };
+                let inside = format!("{path}{name}");
+                self.declare(&inside);
+                self.parse_style_body(
+                    parent,
+                    selectors,
+                    body,
+                    media,
+                    &format!("{inside}."),
+                    depth + 1,
+                );
+            }
+            "keyframes" | "-webkit-keyframes" => {
+                let name = condition.trim().trim_matches(['"', '\'']);
+                if !name.is_empty() {
+                    self.keyframes
+                        .insert(name.to_owned(), Arc::new(Keyframes::parse(body)));
+                }
+            }
+            "document" | "-moz-document" | "scope" | "starting-style" => {
+                self.parse_style_body(parent, selectors, body, media, path, depth + 1);
+            }
+            _ => {}
+        }
     }
 
     /// The place of the layer `name` (`"a.b"`) among the sheet's, declared now when nothing
@@ -304,4 +447,118 @@ fn at_rule_parts(at_rule: &str) -> (&str, &str) {
         .find(|c: char| c.is_whitespace() || c == '(')
         .unwrap_or(at_rule.len());
     (&at_rule[..end], &at_rule[end..])
+}
+
+/// Finds the first top-level `;` or `{` outside strings, parentheses, brackets and escapes.
+fn next_body_stop(text: &str) -> Option<(usize, u8)> {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (at, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (_, '\\') => escaped = true,
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(' | '[') => depth += 1,
+            (None, ')' | ']') => depth = (depth - 1).max(0),
+            (None, ';') if depth == 0 => return Some((at, b';')),
+            (None, '{') if depth == 0 => return Some((at, b'{')),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Desugars a nested selector (`& > #child`, `.inner`, `&:hover`) against its parent selector list.
+fn expand_nested_selector(parent: &str, child: &str) -> String {
+    let parent_trimmed = parent.trim();
+    let parents: Vec<&str> = split_slices(parent_trimmed, |c| c == ',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let children: Vec<&str> = split_slices(child.trim(), |c| c == ',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_pseudo_element = parent_trimmed.contains("::");
+    let simple_single = parents.len() == 1
+        && !has_pseudo_element
+        && !parents[0].contains(|c: char| c.is_whitespace() || matches!(c, '>' | '+' | '~'));
+
+    let mut out = Vec::new();
+    if has_pseudo_element {
+        for p in &parents {
+            for c in &children {
+                match replace_ampersand(c, p) {
+                    Some(s) => out.push(s),
+                    None => out.push(format!("{p} {c}")),
+                }
+            }
+        }
+    } else {
+        let parent_ref = if simple_single {
+            parents[0].to_owned()
+        } else {
+            format!(":is({parent_trimmed})")
+        };
+        for c in &children {
+            match replace_ampersand(c, &parent_ref) {
+                Some(s) => out.push(s),
+                None => out.push(format!("{parent_ref} {c}")),
+            }
+        }
+    }
+    out.join(", ")
+}
+
+/// Replaces bare `&` tokens (outside strings, brackets and escapes) with `replacement`.
+fn replace_ampersand(selector: &str, replacement: &str) -> Option<String> {
+    let mut out = String::with_capacity(selector.len() + replacement.len());
+    let mut replaced = false;
+    let mut bracket = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in selector.chars() {
+        if escaped {
+            out.push(c);
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (_, '\\') => {
+                out.push(c);
+                escaped = true;
+            }
+            (Some(q), c) if c == q => {
+                out.push(c);
+                quote = None;
+            }
+            (Some(_), _) => out.push(c),
+            (None, '"' | '\'') => {
+                out.push(c);
+                quote = Some(c);
+            }
+            (None, '[') => {
+                bracket += 1;
+                out.push(c);
+            }
+            (None, ']') => {
+                bracket = bracket.saturating_sub(1);
+                out.push(c);
+            }
+            (None, '&') if bracket == 0 => {
+                out.push_str(replacement);
+                replaced = true;
+            }
+            _ => out.push(c),
+        }
+    }
+    replaced.then_some(out)
 }

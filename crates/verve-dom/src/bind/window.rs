@@ -309,7 +309,7 @@ pub(crate) fn traverse(context: &mut Context, delta: i64) -> JsResult<JsValue> {
             state.history_at = to as usize;
             let (value, url) = state.history[to as usize].clone();
             if let Ok(url) = url::Url::parse(&url) {
-                state.url = url;
+                state.set_url(url);
             }
             state.touch();
             Some(value)
