@@ -7379,6 +7379,7 @@ dependencies = [
  "verve-asar",
  "verve-dom",
  "verve-layout",
+ "verve-page",
  "windows-sys 0.61.2",
 ]
 
@@ -7418,6 +7419,17 @@ dependencies = [
  "unicode-linebreak",
  "verve",
  "verve-dom",
+]
+
+[[package]]
+name = "verve-page"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "verve",
+ "verve-dom",
+ "verve-layout",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

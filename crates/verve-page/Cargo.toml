@@ -1,0 +1,19 @@
+[package]
+name = "verve-page"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Shared page engine glue for Verve embedders: layout/DOM bridge, async image decoding, input protocol, and allocator purge hooks, with zero GPUI or Electron dependencies."
+publish = false
+
+[dependencies]
+verve = { path = "../..", default-features = false }
+verve-dom = { path = "../verve-dom" }
+verve-layout = { path = "../verve-layout" }
+image = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[lints]
+workspace = true

@@ -18,7 +18,8 @@ use verve_layout::{
     DisplayList, Fill, ImageFrames, ImageKey, ImageTable, PaintItem, canvas_key, key_for_url,
 };
 
-use crate::page_frames::{animated, frame_at};
+use crate::MemoryFields;
+use crate::frames::{animated, frame_at};
 
 /// Pictures with more pixels than this are not decoded: their pixels alone would take 256 MiB
 /// of RAM as BGRA.
@@ -58,7 +59,7 @@ struct Known {
 }
 
 /// Decodes a page's pictures off the page's thread and keeps the table of what came back.
-pub(crate) struct PageImages {
+pub struct PageImages {
     jobs: Option<Sender<Job>>,
     done: Option<Receiver<Done>>,
     waker: Option<verve::Waker>,
@@ -95,8 +96,14 @@ pub(crate) struct PageImages {
     changed: bool,
 }
 
+impl Default for PageImages {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PageImages {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             jobs: None,
             done: None,
@@ -122,21 +129,21 @@ impl PageImages {
     }
 
     /// Has the decoder wake the page's isolate when it has finished a picture.
-    pub(crate) fn set_waker(&mut self, waker: verve::Waker) {
+    pub fn set_waker(&mut self, waker: verve::Waker) {
         self.waker = Some(waker);
         // A thread started before the waker was known cannot use it: the next job starts another.
         self.lose_thread();
     }
 
     /// Whether the decoder wakes the page itself, so that it need not be asked to come back.
-    pub(crate) fn wakes(&self) -> bool {
+    pub fn wakes(&self) -> bool {
         self.waker.is_some()
     }
 
     /// Takes in what the decoder finished, hands it the pictures of `held` that `list` names and
     /// it has not seen (or has seen other bytes of), and drops the ones nothing names or holds.
     /// `list` is given when it is not the one last given.
-    pub(crate) fn sync(
+    pub fn sync(
         &mut self,
         held: &HashMap<String, ImageBytes>,
         canvases: &HashMap<NodeId, CanvasFrame>,
@@ -265,9 +272,7 @@ impl PageImages {
     }
 
     /// Lets go of the pixels of the pictures the list draws but not near the window, once the list
-    /// has been still for [`RELEASE_AFTER`]: a page that was scrolled away from its pictures gives
-    /// their memory back. (A picture the list does not draw at all, hidden or swapped by a
-    /// `:hover`, is kept in the idle budget instead.)
+    /// has been still for [`RELEASE_AFTER`].
     fn release_far(&mut self) {
         if self.list_changed.elapsed() < RELEASE_AFTER {
             return;
@@ -287,7 +292,7 @@ impl PageImages {
     }
 
     /// How long until the far pictures are let go of, if there are any to be.
-    pub(crate) fn next_release(&self) -> Option<Duration> {
+    pub fn next_release(&self) -> Option<Duration> {
         let any = self
             .decoded
             .keys()
@@ -408,9 +413,8 @@ impl PageImages {
         }
     }
 
-    /// What the table holds, for the memory trace: the decoded pictures, the SVG texts and the
-    /// canvas surfaces, as counts and bytes of pixels.
-    pub(crate) fn memory(&self) -> crate::memtrace::Fields {
+    /// What the table holds, for memory telemetry.
+    pub fn memory(&self) -> MemoryFields {
         let pixels = |all: &HashMap<ImageKey, Arc<ImageFrames>>| -> u64 {
             all.values()
                 .flat_map(|frames| frames.frames.iter())
@@ -432,12 +436,12 @@ impl PageImages {
     }
 
     /// How many pictures the decoder has yet to answer.
-    pub(crate) fn pending(&self) -> usize {
+    pub fn pending(&self) -> usize {
         self.inflight.len()
     }
 
     /// The table of what is decoded, and whether it is not the one last given.
-    pub(crate) fn table(&mut self) -> (Arc<ImageTable>, bool) {
+    pub fn table(&mut self) -> (Arc<ImageTable>, bool) {
         let changed = std::mem::take(&mut self.changed);
         if changed {
             let mut pictures = self.decoded.clone();
@@ -458,19 +462,12 @@ struct Patched {
 
 impl PageImages {
     /// The list to show at `now`: `base` with the frame of every animated picture in it set to
-    /// the one that is on show, and whether it is another list than the last one handed out. A
-    /// picture that is not named is not timed, and starts again from its first frame when it is.
-    pub(crate) fn animate(
-        &mut self,
-        base: &Arc<DisplayList>,
-        now: Instant,
-    ) -> (Arc<DisplayList>, bool) {
+    /// the one that is on show, and whether it is another list than the last one handed out.
+    pub fn animate(&mut self, base: &Arc<DisplayList>, now: Instant) -> (Arc<DisplayList>, bool) {
         let now = self.hidden.unwrap_or(now);
         let mut frames = HashMap::new();
         let table = &self.decoded;
         let named = &self.named;
-        // A clock outlives the picture's being near the window: a finite animation scrolled away
-        // and back is where it was, not at its first frame again.
         let listed = &self.listed;
         self.clocks.retain(|key, _| listed.contains(key));
         for key in named {
@@ -501,7 +498,7 @@ impl PageImages {
 
     /// The window is not drawn (`hidden`) or is again: the animations do not move while it is
     /// not, and go on from the frame they stopped on.
-    pub(crate) fn set_hidden(&mut self, hidden: bool, now: Instant) {
+    pub fn set_hidden(&mut self, hidden: bool, now: Instant) {
         match (hidden, self.hidden) {
             (true, None) => self.hidden = Some(now),
             (false, Some(since)) => {
@@ -516,7 +513,7 @@ impl PageImages {
 
     /// How long until an animated picture on show changes its frame; nothing while the window is
     /// not drawn.
-    pub(crate) fn next_frame(&self, now: Instant) -> Option<Duration> {
+    pub fn next_frame(&self, now: Instant) -> Option<Duration> {
         if self.hidden.is_some() {
             return None;
         }
@@ -546,9 +543,7 @@ fn surface(frame: &CanvasFrame) -> ImageFrames {
     }
 }
 
-/// The keys of the pictures `list` draws within a viewport of `viewport` of the window (a viewport
-/// above it and one below, as many to either side): a page of hundreds of pictures decodes the
-/// few that are in or about to come into view. A viewport of nothing names them all.
+/// The keys of the pictures `list` draws within a viewport of `viewport` of the window.
 fn names_in(list: &DisplayList, viewport: (f32, f32)) -> HashSet<ImageKey> {
     let mut named = HashSet::new();
     let near = (viewport.0 > 0. && viewport.1 > 0.)
@@ -571,7 +566,6 @@ fn names_in(list: &DisplayList, viewport: (f32, f32)) -> HashSet<ImageKey> {
             named.extend(keys);
         }
     }
-    // The pictures a mask is made of are drawn with the box it masks.
     for mask in list.placed_masked(&|_| None, None).1 {
         let (item, shift) = (mask.item, mask.shift);
         let at = Rect::new(
@@ -621,7 +615,6 @@ fn still(job: &Job) -> Option<ImageFrames> {
 mod tests {
     use super::*;
 
-    // A 1x1 PNG of one opaque red pixel.
     const RED: &[u8] = &[
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
         0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240,
@@ -679,7 +672,6 @@ mod tests {
         assert!(changed);
         let frames = table.get(key_for_url("http://h/red.png")).expect("decoded");
         assert_eq!((frames.width, frames.height), (1, 1));
-        // Red and opaque, as BGRA.
         assert_eq!(&*frames.frames[0].0, &[0, 0, 255, 255]);
         assert!(!images.table().1);
         images.sync(&HashMap::new(), &HashMap::new(), (None, (0., 0.)));
@@ -696,8 +688,6 @@ mod tests {
         let (table, _) = images.table();
         assert_eq!(table.len(), 1);
         assert!(table.get(key_for_url("http://h/unused.png")).is_none());
-        // A list that names nothing keeps the pixels the document still holds bytes for (the
-        // picture may be shown again); naming it again needs no new decoding.
         images.sync(&page, &HashMap::new(), (Some(&list_naming(&[])), (0., 0.)));
         assert_eq!(images.table().0.len(), 1);
         images.sync(
@@ -707,7 +697,6 @@ mod tests {
         );
         assert_eq!(images.pending(), 0);
         assert_eq!(images.table().0.len(), 1);
-        // What the document lets go of leaves the table.
         images.sync(&HashMap::new(), &HashMap::new(), (None, (0., 0.)));
         assert!(images.table().0.is_empty());
     }
@@ -718,11 +707,9 @@ mod tests {
         let page = held("http://h/a.png", RED);
         settle(&mut images, &page, &list_naming(&["http://h/a.png"]));
         images.table();
-        // Not named for a while: the pixels stay, as long as the document holds the bytes.
         images.sync(&page, &HashMap::new(), (Some(&list_naming(&[])), (0., 0.)));
         let (table, changed) = images.table();
         assert!(!changed && table.len() == 1);
-        // Named again: it is there at once, with nothing decoded again.
         images.sync(
             &page,
             &HashMap::new(),
@@ -730,7 +717,6 @@ mod tests {
         );
         assert_eq!(images.pending(), 0);
         assert_eq!(images.table().0.len(), 1);
-        // The document letting go of the bytes is what frees them.
         images.sync(&HashMap::new(), &HashMap::new(), (None, (0., 0.)));
         assert!(images.table().0.is_empty());
     }
@@ -740,7 +726,6 @@ mod tests {
         let mut images = PageImages::new();
         let page = held("http://h/a.png", RED);
         let key = key_for_url("http://h/a.png");
-        // A thread that died with the picture in flight.
         let (dead, done) = channel::<Done>();
         drop(dead);
         images.done = Some(done);
@@ -751,7 +736,6 @@ mod tests {
             &HashMap::new(),
             (Some(&list_naming(&["http://h/a.png"])), (0., 0.)),
         );
-        // The picture is asked again of a new thread, and decoded.
         settle(&mut images, &page, &list_naming(&["http://h/a.png"]));
         assert_eq!(images.pending(), 0);
         assert_eq!(images.table().0.len(), 1);
@@ -773,7 +757,9 @@ mod tests {
     fn a_picture_over_the_pixel_budget_is_not_decoded() {
         let mut images = PageImages::new();
         let mut page = held("http://h/huge.png", RED);
-        page.get_mut("http://h/huge.png").unwrap().natural = (1 << 14, 1 << 14);
+        page.get_mut("http://h/huge.png")
+            .expect("huge entry")
+            .natural = (1 << 14, 1 << 14);
         settle(&mut images, &page, &list_naming(&["http://h/huge.png"]));
         assert!(images.table().0.is_empty());
         assert_eq!(images.pending(), 0);
@@ -856,7 +842,6 @@ mod tests {
         assert!(images.next_frame(start).is_some());
         images.set_hidden(true, start + Duration::from_millis(50));
         assert!(images.next_frame(start + Duration::from_secs(9)).is_none());
-        // Shown again nine seconds on: it is 50 ms into its first frame still.
         let later = start + Duration::from_secs(9);
         images.set_hidden(false, later);
         assert_eq!(images.next_frame(later), Some(Duration::from_millis(50)));
@@ -867,10 +852,8 @@ mod tests {
         let mut images = PageImages::new();
         let page = held("http://h/far.png", RED);
         let mut list = list_naming(&["http://h/far.png"]);
-        // Near the window while it is named, and decoded.
         settle(&mut images, &page, &list);
         assert_eq!(images.table().0.len(), 1);
-        // Scrolled away: in the list, not named. Kept while the list is changing, then let go.
         if let PaintItem::Image { bounds, .. } = &mut std::sync::Arc::make_mut(&mut list.items)[0] {
             *bounds = verve_dom::Rect::new(0., 10_000., 1., 1.);
         }

@@ -17,6 +17,8 @@ use verve_dom::{
 };
 use verve_layout::{DisplayList, Glides, LayoutEngine, TextMeasurer};
 
+use crate::MemoryFields;
+
 /// What the document is told of the boxes after `update`.
 fn lay_out(engine: &mut LayoutEngine, update: &verve_dom::Update) -> Layout {
     let stats = engine.update_geometry(&update.snapshot, &update.changes);
@@ -43,7 +45,7 @@ fn lay_out(engine: &mut LayoutEngine, update: &verve_dom::Update) -> Layout {
 }
 
 /// The layout of one page.
-pub(crate) struct PageLayout {
+pub struct PageLayout {
     engine: Rc<RefCell<LayoutEngine>>,
     /// The revision of the display list the shell was last given.
     published: u64,
@@ -56,14 +58,27 @@ pub(crate) struct PageLayout {
 }
 
 impl PageLayout {
-    /// What the page's layout engine holds, for the memory trace.
-    pub(crate) fn memory(&self) -> crate::memtrace::Fields {
+    /// What the page's layout engine holds, for memory telemetry.
+    pub fn memory(&self) -> MemoryFields {
         self.engine.borrow().memory()
     }
 
-    /// Lays `document` out from now on, measuring text with `measurer`: the shell's over GPUI's
-    /// text system, or the headless one.
-    pub(crate) fn install(document: &Document, measurer: Arc<dyn TextMeasurer>) -> Self {
+    /// Lays `document` out from now on, measuring text with `measurer` and registering loaded
+    /// `@font-face` binaries into `measurer`.
+    pub fn install(document: &Document, measurer: Arc<dyn TextMeasurer>) -> Self {
+        Self::install_with_fonts(document, measurer, true)
+    }
+
+    /// Lays `document` out from now on, measuring text with `measurer`.
+    ///
+    /// When `allow_remote_fonts` is `false`, loaded `@font-face` payloads are not added to the
+    /// process-wide font registry (useful for multi-tab browsers until per-page font unloading is
+    /// supported).
+    pub fn install_with_fonts(
+        document: &Document,
+        measurer: Arc<dyn TextMeasurer>,
+        allow_remote_fonts: bool,
+    ) -> Self {
         let engine = Rc::new(RefCell::new(LayoutEngine::new(Arc::clone(&measurer))));
         let provider = Rc::clone(&engine);
         document.set_layout_provider(Some(Box::new(move |update| {
@@ -109,22 +124,24 @@ impl PageLayout {
             let (top, pitch, height) = lists.borrow().list_rows(select)?;
             Some(ListRows { top, pitch, height })
         })));
-        // The bytes of a font the page declared go to the measurer; the layout then takes the face
-        // by its family, and the document is laid out again.
-        let fonts = Rc::clone(&engine);
-        document.set_font_provider(Some(Box::new(move |font: FontData| {
-            let FontData {
-                family,
-                weight,
-                italic,
-                bytes,
-            } = font;
-            if !measurer.add_face(&family, weight, italic, bytes) {
-                return false;
-            }
-            fonts.borrow_mut().register_font(&family, weight, italic);
-            true
-        })));
+        if allow_remote_fonts {
+            // The bytes of a font the page declared go to the measurer; the layout then takes the
+            // face by its family, and the document is laid out again.
+            let fonts = Rc::clone(&engine);
+            document.set_font_provider(Some(Box::new(move |font: FontData| {
+                let FontData {
+                    family,
+                    weight,
+                    italic,
+                    bytes,
+                } = font;
+                if !measurer.add_face(&family, weight, italic, bytes) {
+                    return false;
+                }
+                fonts.borrow_mut().register_font(&family, weight, italic);
+                true
+            })));
+        }
         Self {
             engine,
             published: 0,
@@ -135,14 +152,14 @@ impl PageLayout {
     }
 
     /// Shows the document's selection as it is now: the display list has it from here on.
-    pub(crate) fn show_selection(&self, runtime: &mut Runtime, document: &Document) {
+    pub fn show_selection(&self, runtime: &mut Runtime, document: &Document) {
         let selection = document.selection_boundaries(runtime);
         self.engine.borrow_mut().set_selection(selection);
     }
 
     /// The display list of the document as it is laid out now, and whether it is not the one the
     /// shell was last given.
-    pub(crate) fn list(&mut self) -> (Arc<DisplayList>, bool) {
+    pub fn list(&mut self) -> (Arc<DisplayList>, bool) {
         let list = self.engine.borrow_mut().ensure_display_list();
         let new = list.revision != self.published;
         self.published = list.revision;
@@ -150,15 +167,8 @@ impl PageLayout {
     }
 
     /// Does the `scrolls` that `Reveal` makes here, where the boxes are: the boxes that moved
-    /// are told to the document, which says `scroll` of them. The scrolls to a place or by an
-    /// amount were done by the document itself, when the script asked, and the layout clamped
-    /// them at its next read.
-    pub(crate) fn reveal(
-        &self,
-        runtime: &mut Runtime,
-        document: &Document,
-        scrolls: Vec<ScrollRequest>,
-    ) {
+    /// are told to the document, which says `scroll` of them.
+    pub fn reveal(&self, runtime: &mut Runtime, document: &Document, scrolls: Vec<ScrollRequest>) {
         for scroll in scrolls {
             if matches!(scroll, ScrollRequest::Reveal { .. }) {
                 self.scroll(runtime, document, &scroll);
@@ -168,13 +178,7 @@ impl PageLayout {
 
     /// The wheel turned by `(dx, dy)` at `(x, y)`: the nearest container under the point that can
     /// move that way scrolls, and the next one out when it cannot.
-    pub(crate) fn wheel(
-        &self,
-        runtime: &mut Runtime,
-        document: &Document,
-        at: [f32; 2],
-        by: [f32; 2],
-    ) {
+    pub fn wheel(&self, runtime: &mut Runtime, document: &Document, at: [f32; 2], by: [f32; 2]) {
         document.ensure_layout();
         let target =
             self.engine
@@ -194,7 +198,7 @@ impl PageLayout {
     /// [`PageLayout::wheel`] for a mouse wheel: the container eases to where the notch takes it
     /// along a curve ([`Glides`]) that began when the shell saw the notch (`stamp`), a step a
     /// frame ([`PageLayout::glide`]).
-    pub(crate) fn wheel_smoothly(
+    pub fn wheel_smoothly(
         &mut self,
         document: &Document,
         at: [f32; 2],
@@ -213,7 +217,7 @@ impl PageLayout {
     }
 
     /// Moves each container that glides to where its curve has it at `now`.
-    pub(crate) fn glide(&mut self, runtime: &mut Runtime, document: &Document, now: Instant) {
+    pub fn glide(&mut self, runtime: &mut Runtime, document: &Document, now: Instant) {
         document.ensure_layout();
         self.settle_glides();
         for (node, [left, top]) in self.glides.step(now) {
@@ -242,7 +246,7 @@ impl PageLayout {
     }
 
     /// The containers that glide, which want a frame at a time.
-    pub(crate) fn gliding(&self) -> Vec<NodeId> {
+    pub fn gliding(&self) -> Vec<NodeId> {
         self.glides.nodes().collect()
     }
 
@@ -252,9 +256,7 @@ impl PageLayout {
         self.settle_scroll(runtime, document, moved);
     }
 
-    /// Tells the document that a scroll moved boxes. The boxes' places are not collected here (that
-    /// places every box of the page): the document's layout is stale, and the next read of
-    /// geometry, or the observers that watch the boxes, ask the engine for them.
+    /// Tells the document that a scroll moved boxes.
     fn settle_scroll(
         &self,
         runtime: &mut Runtime,
@@ -269,10 +271,8 @@ impl PageLayout {
     }
 
     /// An `<input>` that loses the focus is scrolled back to its start and gets its scroll back
-    /// when it has the focus again; a `<textarea>` keeps its scroll. Observed in Electron
-    /// 39.8.10 (`p32c-review/fld-out.json`, `fld3-out.json`): `scrollLeft` went 140 to 0 on blur
-    /// and back to 140 on a script's `focus()`, and a text area's `scrollTop` stayed 52.
-    pub(crate) fn follow_focus(&mut self, runtime: &mut Runtime, document: &Document) {
+    /// when it has the focus again; a `<textarea>` keeps its scroll.
+    pub fn follow_focus(&mut self, runtime: &mut Runtime, document: &Document) {
         let now = document.focused();
         let before = std::mem::replace(&mut self.focus, now);
         if before == now {
@@ -308,7 +308,7 @@ impl PageLayout {
 
     /// Scrolls the focused text field, if there is one, until its caret shows: after a key, text,
     /// composition or press that may have moved it.
-    pub(crate) fn follow_caret(&self, runtime: &mut Runtime, document: &Document) {
+    pub fn follow_caret(&self, runtime: &mut Runtime, document: &Document) {
         let Some(field) = document.focused() else {
             return;
         };
@@ -321,7 +321,7 @@ impl PageLayout {
 }
 
 /// The scrolls among `requests`, and the requests that are not scrolls.
-pub(crate) fn split_scrolls(requests: Vec<Request>) -> (Vec<ScrollRequest>, Vec<Request>) {
+pub fn split_scrolls(requests: Vec<Request>) -> (Vec<ScrollRequest>, Vec<Request>) {
     let mut scrolls = Vec::new();
     let mut rest = Vec::new();
     for request in requests {
@@ -353,8 +353,6 @@ mod tests {
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     }
 
-    /// The page as Electron's renderer holds it: a scroll container of rows, its document, and
-    /// the layout that is the document's provider.
     fn page() -> (Runtime, Document, PageLayout) {
         let rows: String = (0..40)
             .map(|n| format!("<div style='height: 30px'>row {n}</div>"))
@@ -364,7 +362,6 @@ mod tests {
         ))
     }
 
-    /// A page whose body holds `html`, with the layout that is its document's provider.
     fn page_of(html: &str) -> (Runtime, Document, PageLayout) {
         let mut runtime = Runtime::new();
         let document = verve_dom::install(
@@ -383,7 +380,6 @@ mod tests {
         (runtime, document, layout)
     }
 
-    /// What a script reads of every element's geometry.
     const READ: &str = concat!(
         "JSON.stringify([...document.body.querySelectorAll('*')].map((e) => { ",
         "const r = e.getBoundingClientRect(); ",
@@ -391,11 +387,6 @@ mod tests {
         "e.scrollWidth, e.scrollHeight]; }))"
     );
 
-    /// Edits the engine lays out in place patch the document's tables, and a script reads after
-    /// each what a page made from the markup it left reads (a layout from nothing). Some edits
-    /// are in place (no box moves, a few atoms move, an inline element goes) and one is not (a
-    /// line wraps), and a hover and a scroll between them leave the tables right too. This is the
-    /// check of the provider itself; the seeded test of `verve-layout` mirrors its rule.
     #[test]
     fn what_a_script_reads_after_an_edit_in_place_is_what_a_page_made_of_the_markup_reads() {
         on_page(|| {
@@ -424,10 +415,8 @@ mod tests {
             ];
             for (step, edit) in edits.into_iter().enumerate() {
                 text(&mut runtime, &format!("{edit}; ''"));
-                // The renderer's beat: what `publish` does before it takes the list.
                 document.ensure_layout();
                 layout.list();
-                // The first five are laid out in place (the others may be, or not).
                 if step <= 4 {
                     let stats = layout.engine.borrow().stats();
                     assert!(
@@ -449,8 +438,6 @@ mod tests {
                 let want = text(&mut other, READ);
                 assert_eq!(got, want, "after step {step}: {edit}");
                 if step == 2 {
-                    // A hover and a wheel between two edits in place: the boxes are not placed
-                    // for either, and the next edit patches the tables all the same.
                     let row = {
                         let dom = document.dom();
                         dom.query(dom.document, "#h").expect("the row")
@@ -464,17 +451,12 @@ mod tests {
         });
     }
 
-    /// A wheel over a scroll container is a number changed: the boxes are not placed for it, not
-    /// by what the renderer does after it either (the `ensure_layout` that begins every
-    /// `publish`), and not for a script that reads `scrollTop`; they are placed (and right) when a
-    /// script asks where one is.
     #[test]
     fn a_wheel_places_nothing_until_a_script_asks_where_a_box_is() {
         on_page(|| {
             let (mut runtime, document, mut layout) = page();
             layout.list();
             layout.wheel(&mut runtime, &document, [10., 10.], [0., 60.]);
-            // What `RendererGuest::publish` does first, and then the display list.
             document.ensure_layout();
             layout.list();
             assert!(!layout.engine.borrow().is_placed());
@@ -485,13 +467,11 @@ mod tests {
                 !layout.engine.borrow().is_placed(),
                 "a scrollTop read places nothing"
             );
-            // A second wheel in the same turn runs no provider either.
             layout.wheel(&mut runtime, &document, [10., 10.], [0., -30.]);
             document.ensure_layout();
             assert!(!layout.engine.borrow().is_placed());
             layout.wheel(&mut runtime, &document, [10., 10.], [0., 30.]);
             document.ensure_layout();
-            // Any read of a rect goes to the provider, which places the boxes.
             runtime
                 .eval("{ const t = document.getElementById('s').children[3].getBoundingClientRect().top; if (t !== 30) throw new Error('top ' + t); }")
                 .expect("the fourth row is at 30 after 60 of scroll");
@@ -508,8 +488,6 @@ mod tests {
         text.expect("a string").parse::<f32>().expect("a number")
     }
 
-    /// A mouse wheel's notch eases in: the container moves a frame at a time, and a notch on the way
-    /// goes on from where it is to the sum of both. It never goes back, whatever the stamp.
     #[test]
     fn a_mouse_wheel_eases_in_and_a_notch_on_the_way_adds_to_the_target() {
         on_page(|| {
@@ -526,7 +504,6 @@ mod tests {
             layout.glide(&mut runtime, &document, at(80));
             let middle = top(&mut runtime);
             assert!(middle > first && middle < 100., "{middle}");
-            // A notch stamped before the frame the page ran last, then frames a few ms apart.
             layout.wheel_smoothly(&document, [10., 10.], [0., 100.], at(70));
             let mut last = middle;
             for ms in [82, 86, 94, 110, 140] {
@@ -541,8 +518,6 @@ mod tests {
         });
     }
 
-    /// Whatever else scrolls the container ends the glide, and what it did stays: a script, a
-    /// reveal, a touchpad's wheel.
     #[test]
     fn a_scroll_of_something_else_ends_the_glide_and_stays() {
         on_page(|| {
@@ -585,16 +560,13 @@ mod tests {
         });
     }
 
-    /// An editor with a caret in the scroll container: after a wheel the caret is asked for (as
-    /// `publish` does for the candidate window) and the page is not placed for it; it is where
-    /// the row is.
     #[test]
     fn the_caret_of_an_editor_after_a_wheel_is_asked_without_placing_the_page() {
         on_page(|| {
             let (mut runtime, document, mut layout) = page();
             runtime
                 .eval(
-                    "const row = document.getElementById('s').children[20]; row.contentEditable = 'true';                      row.focus(); getSelection().collapse(row.firstChild, 2);",
+                    "const row = document.getElementById('s').children[20]; row.contentEditable = 'true'; row.focus(); getSelection().collapse(row.firstChild, 2);",
                 )
                 .expect("the caret is in a row");
             document.ensure_layout();
@@ -607,12 +579,10 @@ mod tests {
                 !layout.engine.borrow().is_placed(),
                 "the caret placed the page"
             );
-            // Row 20 is at 600 in the container, which is scrolled by 60.
             assert!(
                 (539.5..570.).contains(&caret.y) && caret.x > 0.,
                 "the caret is at {caret:?}"
             );
-            // Where the boxes are says the same row.
             runtime
                 .eval("{ const t = document.getElementById('s').children[20].getBoundingClientRect().top; if (t !== 540) throw new Error('top ' + t); }")
                 .expect("the row is at 540");
@@ -625,7 +595,6 @@ mod tests {
             let (mut runtime, _document, mut layout) = page_of(
                 "<div id='box' style='width:100px;height:40px'></div><svg id='s' width='80' height='50' viewBox='0 0 80 50'><rect id='r' x='4' y='6' width='20' height='12' fill='red'/></svg>",
             );
-            // Initial layout and HTML geometry reads keep DisplayList and SVG drawings deferred.
             let h = runtime
                 .eval("String(document.getElementById('box').clientHeight)")
                 .expect("clientHeight");
@@ -636,7 +605,6 @@ mod tests {
             assert!(!layout.engine.borrow().has_display_list());
             assert!(!layout.engine.borrow().has_drawings());
 
-            // Reading getBBox and getBoundingClientRect on an inner <rect> resolves on demand.
             let out = runtime
                 .eval(
                     "(() => { const r = document.getElementById('r'); const b = r.getBBox(); const c = r.getBoundingClientRect(); return [b.x, b.y, b.width, b.height, c.x, c.y, c.width, c.height].join(' '); })()",
@@ -649,7 +617,6 @@ mod tests {
             assert!(layout.engine.borrow().has_drawings());
             assert!(!layout.engine.borrow().has_display_list());
 
-            // Publishing the frame builds the display list.
             let (list, changed) = layout.list();
             assert!(changed);
             assert!(!list.items.is_empty());

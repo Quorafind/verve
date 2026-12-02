@@ -26,11 +26,10 @@ use crate::msg::{
     DragInput, EditCommand, FromRenderer, PageEvent, RendererView, ToRenderer, ToRendererInput,
     WebPreferences,
 };
-use crate::page_images::PageImages;
-use crate::page_layout::PageLayout;
 use crate::renderer_net::{self, RendererNet};
 use crate::renderer_permissions::PagePermissions;
 use crate::{page_script, preload, probe};
+use verve_page::{PageImages, PageLayout};
 
 /// How long a quiet page waits before running a one-shot GC + detached-DOM sweep and returning
 /// freed heap pages to the operating system.
@@ -570,7 +569,7 @@ impl RendererGuest {
     }
 
     fn queue(&mut self, requests: Vec<verve_dom::Request>) {
-        let (scrolls, requests) = crate::page_layout::split_scrolls(requests);
+        let (scrolls, requests) = verve_page::split_scrolls(requests);
         {
             let mut outbox = self.outbox.borrow_mut();
             for request in requests {

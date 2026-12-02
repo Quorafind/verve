@@ -13,7 +13,7 @@
 pub mod accelerator;
 #[cfg(feature = "alloc-trace")]
 pub mod alloc_trace;
-pub mod allocator;
+pub use verve_page::allocator;
 pub mod api;
 mod beat;
 mod files;
@@ -37,9 +37,6 @@ pub mod msg;
 mod net_watch;
 mod os;
 mod oscrypt;
-mod page_frames;
-mod page_images;
-mod page_layout;
 mod page_script;
 mod pixels;
 mod preload;
@@ -66,7 +63,7 @@ pub use verve::{ELECTRON_VERSION, MODULES_VERSION};
 /// animations off (what `systemPreferences.getAnimationSettings()` says as
 /// `scrollAnimationsEnabledBySystem`).
 pub fn scrolls_smoothly() -> bool {
-    !cfg!(target_os = "macos") && os::animations_enabled()
+    verve_page::scrolls_smoothly()
 }
 
 /// What the app is before its first script runs.
