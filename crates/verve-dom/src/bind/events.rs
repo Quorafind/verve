@@ -325,6 +325,27 @@ const CLASSES: &[EventClass] = &[
             ("blockedURI", F::Text("")),
         ],
     ),
+    (
+        "NavigateEvent",
+        "Event",
+        &[
+            ("navigationType", F::Text("push")),
+            ("destination", F::Null),
+            ("canIntercept", F::Bool(false)),
+            ("userInitiated", F::Bool(false)),
+            ("hashChange", F::Bool(false)),
+            ("signal", F::Null),
+            ("formData", F::Null),
+            ("downloadRequest", F::Null),
+            ("info", F::Undefined),
+            ("hasUAVisualTransition", F::Bool(false)),
+        ],
+    ),
+    (
+        "NavigationCurrentEntryChangeEvent",
+        "Event",
+        &[("navigationType", F::Null), ("from", F::Null)],
+    ),
 ];
 
 const MODIFIER_METHODS: &[Method] = &[("getModifierState", 1, |this, args, cx| {

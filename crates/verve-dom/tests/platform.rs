@@ -180,11 +180,26 @@ fn the_webs_pieces_libraries_test_for_are_there() {
             ("document.createElement('div') instanceof HTMLDivElement && document instanceof HTMLDocument && document instanceof Document", "true"),
             ("document.documentElement.namespaceURI + ' ' + document.createElement('x-y').localName", "http://www.w3.org/1999/xhtml x-y"),
             ("history.pushState({ a: 1 }, '', '/next?q=1'); location.href + ' ' + history.state.a + ' ' + history.length", "https://example.test/next?q=1 1 2"),
+            (
+                "(() => { \
+                    const seen = []; \
+                    const cancel = (e) => { seen.push([e.cancelable, e.destination.sameDocument, e.downloadRequest, URL.parse(e.destination.url)?.pathname].join('|')); e.preventDefault(); }; \
+                    navigation.addEventListener('navigate', cancel); \
+                    location.assign('/blocked'); \
+                    navigation.removeEventListener('navigate', cancel); \
+                    return [navigation instanceof Navigation, navigation instanceof EventTarget, navigation.currentEntry.url, navigation.entries().length, navigation.canGoBack, navigation.canGoForward, seen.join(',')].join(' '); \
+                 })()",
+                "true true https://example.test/next?q=1 2 true false true|false||/blocked",
+            ),
         ];
         for (source, expected) in cases {
             let answer = page.eval(source);
             assert_eq!(answer.trim_matches('"'), expected, "{source}");
         }
+        assert!(
+            page.document.take_requests().is_empty(),
+            "prevented navigation must not request host load"
+        );
         page.settle();
         assert_eq!(page.console(), "");
     });

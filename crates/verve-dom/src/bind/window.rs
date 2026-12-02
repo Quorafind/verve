@@ -93,6 +93,18 @@ pub fn navigate(context: &mut Context, href: &str, replace: bool) -> JsResult<()
         b.set_fragment(None);
         a == b && new.fragment().is_some()
     };
+    let nav_type = if replace { "replace" } else { "push" };
+    let hash_change = same_page && old != new;
+    if !super::navigation::fire_navigate(
+        context,
+        new.as_str(),
+        nav_type,
+        same_page,
+        hash_change,
+        JsValue::undefined(),
+    )? {
+        return Ok(());
+    }
     if !same_page {
         if !crate::load::navigable(context, &new) && !refuse(context, &new) {
             return Ok(());
@@ -286,7 +298,7 @@ fn change_history(context: &mut Context, args: &[JsValue], replace: bool) -> JsR
 
 /// Moves `delta` through the history, as `history.go` does: the address and state of the entry
 /// gone to, and `popstate`, a task later.
-fn traverse(context: &mut Context, delta: i64) -> JsResult<JsValue> {
+pub(crate) fn traverse(context: &mut Context, delta: i64) -> JsResult<JsValue> {
     let moved = {
         let state = shared(context);
         let mut state = state.borrow_mut();
@@ -1137,6 +1149,7 @@ pub fn form_entries(
 pub fn install(context: &mut Context, options: &crate::Options) -> JsResult<()> {
     install_window_global(context)?;
     install_location_and_history(context)?;
+    super::navigation::install(context)?;
     install_storage(context)?;
     install_media_query_list(context)?;
     install_screen(context)?;
