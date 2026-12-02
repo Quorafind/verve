@@ -587,6 +587,52 @@ impl Scope {
         Ok(())
     }
 
+    /// Appends `entries` to a global scope in the withdrawn state (present in `bindings` at their
+    /// original indices, hidden from lookups until [`Scope::declare_withdrawn`] exposes them).
+    ///
+    /// Validates every entry before mutating the scope so a refused cache entry leaves it untouched.
+    ///
+    /// # Errors
+    ///
+    /// If the scope is not global, any entry carries unknown flags, its index does not match the
+    /// position it would occupy, or two entries share a name.
+    #[doc(hidden)]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn append_withdrawn(
+        &self,
+        entries: &[BindingParts],
+    ) -> Result<std::ops::Range<u32>, &'static str> {
+        if !self.is_global() {
+            return Err("global lexical bindings outside global scope");
+        }
+        let start = self.num_bindings();
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut parsed = Vec::with_capacity(entries.len());
+        for (offset, entry) in entries.iter().enumerate() {
+            let expected = start
+                .checked_add(offset as u32)
+                .ok_or("too many global bindings")?;
+            if entry.index != expected {
+                return Err("global lexical binding index mismatch");
+            }
+            let flags = BindingFlags::from_bits(entry.flags).ok_or("unknown binding flags")?;
+            if !flags.escapes() {
+                return Err("global lexical binding does not escape");
+            }
+            if !seen.insert(entry.name.clone()) {
+                return Err("duplicate global lexical binding");
+            }
+            parsed.push(Binding {
+                name: entry.name.clone(),
+                index: entry.index,
+                flags,
+            });
+        }
+        let mut bindings = self.inner.bindings.borrow_mut();
+        bindings.extend(parsed);
+        Ok(start..(bindings.len() as u32))
+    }
+
     /// What this scope is made of besides its outer scope, to write it down; see
     /// [`Scope::from_parts`].
     #[doc(hidden)]
@@ -680,6 +726,15 @@ pub struct BindingParts {
     pub name: JsString,
     pub index: u32,
     pub flags: u8,
+}
+
+impl BindingParts {
+    /// Binding flags that affect code compiled against a global scope (excluding `ACCESSED`, which
+    /// only tracks local `arguments` usage and is mutated as later scripts parse).
+    #[must_use]
+    pub const fn semantic_flags(&self) -> u8 {
+        self.flags & !BindingFlags::ACCESSED.bits()
+    }
 }
 
 /// Additional state that all Scopes of a single AST share for bookkeeping.

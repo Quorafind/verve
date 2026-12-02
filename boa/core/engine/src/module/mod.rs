@@ -341,11 +341,10 @@ impl Module {
         let Some((compiled, source_text)) = module.cacheable() else {
             return Ok(None);
         };
-        let units = source_text.code_points().unwrap_or(&[]);
         Ok(crate::code_cache::write_module(
             module.code(),
             &compiled,
-            units,
+            &source_text,
             self.realm(),
             context.interner(),
         ))
@@ -368,8 +367,44 @@ impl Module {
         context: &mut Context,
     ) -> JsResult<Self> {
         let realm = realm.unwrap_or_else(|| context.realm().clone());
-        let text = boa_ast::SourceText::from_code_units(source.encode_utf16().collect());
-        Self::read_code_cache(bytes, SourceText::new(text), path, realm, context)
+        Self::read_code_cache(bytes, SourceText::from_utf8(source), path, realm, context)
+    }
+
+    /// Authenticated zero-copy variant of [`Module::from_code_cache`]: takes ownership of `bytes`
+    /// already authenticated by the embedder (for example via HMAC-SHA256). Checks the header,
+    /// module metadata, section bounds, and top-level code block immediately, while verifying and
+    /// decoding nested functions on first call.
+    ///
+    /// # Errors
+    ///
+    /// If the header, module metadata, section bounds, or top-level code block are refused
+    /// (see [`code_cache`](crate::code_cache)).
+    pub fn from_code_cache_authenticated(
+        bytes: impl Into<crate::code_cache::CodeCacheBuffer>,
+        source: &str,
+        path: Option<&Path>,
+        realm: Option<Realm>,
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        let realm = realm.unwrap_or_else(|| context.realm().clone());
+        let source_text = SourceText::from_utf8(source);
+        let (code, compiled) = crate::code_cache::read_module_authenticated(
+            bytes.into(),
+            &source_text,
+            path,
+            &realm,
+            context.interner_mut(),
+        )
+        .map_err(|reason| {
+            JsNativeError::error().with_message(format!("code cache refused: {reason}"))
+        })?;
+        Ok(Self::from_cached_parts(
+            code,
+            compiled,
+            source_text,
+            path,
+            realm,
+        ))
     }
 
     fn read_code_cache(
@@ -389,8 +424,24 @@ impl Module {
         .map_err(|reason| {
             JsNativeError::error().with_message(format!("code cache refused: {reason}"))
         })?;
+        Ok(Self::from_cached_parts(
+            code,
+            compiled,
+            source_text,
+            path,
+            realm,
+        ))
+    }
+
+    fn from_cached_parts(
+        code: ModuleCode,
+        compiled: CompiledModule,
+        source_text: SourceText,
+        path: Option<&Path>,
+        realm: Realm,
+    ) -> Self {
         let module = SourceTextModule::from_compiled(code, compiled, source_text);
-        Ok(Self {
+        Self {
             inner: Gc::new(ModuleRepr {
                 realm,
                 namespace: GcRefCell::default(),
@@ -398,7 +449,7 @@ impl Module {
                 host_defined: HostDefined::default(),
                 path: path.map(Path::to_path_buf),
             }),
-        })
+        }
     }
 
     /// Abstract operation [`CreateSyntheticModule ( exportNames, evaluationSteps, realm )`][spec].

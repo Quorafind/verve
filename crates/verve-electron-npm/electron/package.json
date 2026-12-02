@@ -1,0 +1,48 @@
+{
+  "name": "@verve/electron",
+  "version": "39.2.0-verve.1",
+  "description": "Verve's drop-in replacement for the electron package: Electron 39's API on a Rust runtime, in a 40 MB binary",
+  "main": "index.js",
+  "types": "electron.d.ts",
+  "bin": {
+    "electron": "cli.js"
+  },
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "dependencies": {
+    "@types/node": "^22.7.7"
+  },
+  "optionalDependencies": {
+    "@verve/electron-darwin-arm64": "39.2.0-verve.1",
+    "@verve/electron-darwin-x64": "39.2.0-verve.1",
+    "@verve/electron-linux-arm64": "39.2.0-verve.1",
+    "@verve/electron-linux-x64": "39.2.0-verve.1",
+    "@verve/electron-win32-arm64": "39.2.0-verve.1",
+    "@verve/electron-win32-x64": "39.2.0-verve.1"
+  },
+  "engines": {
+    "node": ">= 16.7.0"
+  },
+  "files": [
+    "LICENSE",
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "README.md",
+    "abi_version",
+    "checksums.json",
+    "cli.js",
+    "electron.d.ts",
+    "index.js",
+    "install.js"
+  ],
+  "repository": "https://github.com/Quorafind/verve",
+  "license": "MIT OR Apache-2.0",
+  "keywords": [
+    "electron",
+    "verve"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

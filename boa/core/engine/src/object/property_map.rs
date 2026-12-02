@@ -63,6 +63,19 @@ impl Default for IndexedProperties {
 }
 
 impl IndexedProperties {
+    /// Returns `true` if there are no indexed properties stored.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::DenseI32(v) => v.is_empty(),
+            Self::DenseF64(v) => v.is_empty(),
+            Self::DenseElement(v) => v.is_empty(),
+            Self::SparseElement(m) => m.is_empty(),
+            Self::SparseProperty(m) => m.is_empty(),
+        }
+    }
+
     pub(crate) fn from_dense_js_value(elements: ThinVec<JsValue>) -> Self {
         if elements.is_empty() {
             return Self::default();
@@ -856,6 +869,24 @@ impl PropertyMap {
     #[must_use]
     pub fn index_property_values(&self) -> IndexPropertyValues<'_> {
         self.indexed_properties.values()
+    }
+
+    /// Returns `true` if the given key is contained in the [`PropertyMap`], updating `out_slot`
+    /// without materializing a [`PropertyDescriptor`] or cloning the stored property value.
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains_key_with_slot(&self, key: &PropertyKey, out_slot: &mut Slot) -> bool {
+        if let PropertyKey::Index(index) = key {
+            return self.indexed_properties.contains_key(index.get());
+        }
+        if let Some(slot) = self.shape.lookup(key) {
+            out_slot.index = slot.index;
+            out_slot.attributes = (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS)
+                | slot.attributes
+                | SlotAttributes::FOUND;
+            return true;
+        }
+        false
     }
 
     /// Returns `true` if the given key is contained in the [`PropertyMap`].

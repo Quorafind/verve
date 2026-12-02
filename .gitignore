@@ -1,1 +1,10 @@
 target/
+boa/target/
+dist-release/
+examples/showcase/dist/
+.claude/
+.rebon/
+*.pdb
+*.log
+.DS_Store
+Thumbs.db

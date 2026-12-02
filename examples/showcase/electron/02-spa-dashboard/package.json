@@ -1,0 +1,6 @@
+{
+  "name": "verve-showcase-spa-dashboard",
+  "version": "1.0.0",
+  "description": "Verve Electron showcase 02: Interactive SPA workspace with CSS custom-property theme switching, live filter, and DOM diff updates",
+  "main": "main.js"
+}

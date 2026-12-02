@@ -254,6 +254,117 @@ fn modules_with_direct_eval_and_lazy_functions_round_trip() {
     }
 }
 
+/// A script that declares nothing in the global scope — Node's `CommonJS` wrapper — is written
+/// down and read back; one that declares anything is not.
+#[test]
+fn only_scripts_that_declare_no_global_are_written_down() {
+    use crate::{object::ObjectInitializer, script::Script};
+    let (mut context, _) = context(false);
+    let wrapper = "(function (exports) { exports.answer = 42; })";
+    let script = Script::parse(Source::from_bytes(wrapper), None, &mut context).unwrap();
+    let bytes = script
+        .code_cache(&mut context)
+        .unwrap()
+        .expect("a wrapper can be written down");
+    let answer = |script: &Script, context: &mut Context| {
+        let function = script.evaluate(context).unwrap();
+        let exports = JsValue::from(ObjectInitializer::new(context).build());
+        function
+            .as_callable()
+            .unwrap()
+            .call(
+                &JsValue::undefined(),
+                std::slice::from_ref(&exports),
+                context,
+            )
+            .unwrap();
+        exports
+            .as_object()
+            .unwrap()
+            .get(js_string!("answer"), context)
+            .unwrap()
+            .to_string(context)
+            .unwrap()
+            .to_std_string_escaped()
+    };
+    assert_eq!(answer(&script, &mut context), "42");
+    let read_back = Script::from_code_cache(&bytes, wrapper, None, None, &mut context).unwrap();
+    assert_eq!(answer(&read_back, &mut context), "42");
+
+    for (source, check, expected) in [
+        ("var declared = 41;", "declared + 1", 42.0),
+        (
+            "function declared(n) { return n + 1; }",
+            "declared(41)",
+            42.0,
+        ),
+        (
+            "let declared = 41; const bonus = 1;",
+            "declared + bonus",
+            42.0,
+        ),
+        (
+            "class Box { constructor(v) { this.v = v; } }",
+            "new Box(42).v",
+            42.0,
+        ),
+    ] {
+        let (mut writer_ctx, _) = self::context(false);
+        let script = Script::parse(Source::from_bytes(source), None, &mut writer_ctx).unwrap();
+        let bytes = script
+            .code_cache(&mut writer_ctx)
+            .unwrap()
+            .unwrap_or_else(|| panic!("should be written down: {source}"));
+        let (mut reader_ctx, _) = self::context(false);
+        let read_back =
+            Script::from_code_cache(&bytes, source, None, None, &mut reader_ctx).unwrap();
+        read_back.evaluate(&mut reader_ctx).unwrap();
+        let value = reader_ctx.eval(Source::from_bytes(check)).unwrap();
+        assert_eq!(value.as_number(), Some(expected), "{source}");
+    }
+    // Annex B.3.2.2 makes a global var binding for a block-level function declaration while a
+    // non-strict script compiles, so such a script is still not written down.
+    #[cfg(feature = "annex-b")]
+    {
+        let source = "{ function declared() {} }";
+        let script = Script::parse(Source::from_bytes(source), None, &mut context).unwrap();
+        assert!(
+            script.code_cache(&mut context).unwrap().is_none(),
+            "not written down: {source}"
+        );
+    }
+    // Strict, and nothing declared in the global scope: what Annex B adds does not apply.
+    let script = Script::parse(
+        Source::from_bytes("'use strict'; { function local() {} }"),
+        None,
+        &mut context,
+    )
+    .unwrap();
+    assert!(script.code_cache(&mut context).unwrap().is_some());
+
+    // Sequential scripts sharing global var, function, let and class bindings across two realms.
+    let seq = [
+        "var base = 20; function double(x) { return x * 2; }",
+        "let extra = 2; class Holder { constructor(v) { this.v = v; } }",
+        "new Holder(double(base) + extra).v",
+    ];
+    let (mut writer_ctx, _) = self::context(false);
+    let mut cached = Vec::new();
+    for source in seq {
+        let script = Script::parse(Source::from_bytes(source), None, &mut writer_ctx).unwrap();
+        let bytes = script.code_cache(&mut writer_ctx).unwrap().unwrap();
+        script.evaluate(&mut writer_ctx).unwrap();
+        cached.push((source, bytes));
+    }
+    let (mut reader_ctx, _) = self::context(false);
+    let mut last = JsValue::undefined();
+    for (source, bytes) in cached {
+        let script = Script::from_code_cache(&bytes, source, None, None, &mut reader_ctx).unwrap();
+        last = script.evaluate(&mut reader_ctx).unwrap();
+    }
+    assert_eq!(last.as_number(), Some(42.0));
+}
+
 #[test]
 fn cached_functions_are_read_back_when_first_called() {
     use crate::{builtins::function::OrdinaryFunction, vm::CodeBlock};
@@ -292,4 +403,125 @@ fn cached_functions_are_read_back_when_first_called() {
     // Written down again, a module read back is the same module.
     let again = module.code_cache(&mut context).unwrap();
     assert!(again.is_none(), "a linked module is not written down");
+}
+
+#[test]
+fn authenticated_script_and_module_round_trip() {
+    use crate::script::Script;
+    // Authenticated module matches parsed output (including Function.prototype.toString and stacks).
+    let (mut ctx, loader) = context(true);
+    let dep = parse(DEP, "dep.mjs", &mut ctx);
+    let dep_bytes = dep.code_cache(&mut ctx).unwrap().unwrap();
+    loader.insert("dep", dep);
+    let main = parse(MAIN, "main.mjs", &mut ctx);
+    let main_bytes = main.code_cache(&mut ctx).unwrap().unwrap();
+    let parsed = evaluate(&main, &mut ctx);
+
+    let (mut ctx, loader) = context(true);
+    let dep = Module::from_code_cache_authenticated(
+        dep_bytes,
+        DEP,
+        Some(Path::new("dep.mjs")),
+        None,
+        &mut ctx,
+    )
+    .unwrap();
+    loader.insert("dep", dep);
+    let main = Module::from_code_cache_authenticated(
+        main_bytes,
+        MAIN,
+        Some(Path::new("main.mjs")),
+        None,
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(evaluate(&main, &mut ctx), parsed);
+
+    // Authenticated classic script with global lexicals + nested function called AFTER a later
+    // script declares an additional global `let` (ensures delayed check does not false-reject
+    // global-object lookups for names declared by later scripts).
+    let s1 = "let shared = 10; function compute(n) { return shared + n + (typeof laterGlobal === 'undefined' ? 0 : laterGlobal); }";
+    let s2 = "let laterGlobal = 5;";
+    let (mut wctx, _) = context(false);
+    let sc1 = Script::parse(Source::from_bytes(s1), None, &mut wctx).unwrap();
+    let b1 = sc1.code_cache(&mut wctx).unwrap().unwrap();
+    sc1.evaluate(&mut wctx).unwrap();
+    let sc2 = Script::parse(Source::from_bytes(s2), None, &mut wctx).unwrap();
+    let b2 = sc2.code_cache(&mut wctx).unwrap().unwrap();
+    sc2.evaluate(&mut wctx).unwrap();
+
+    let (mut rctx, _) = context(false);
+    let r1 = Script::from_code_cache_authenticated(b1, s1, None, None, &mut rctx).unwrap();
+    r1.evaluate(&mut rctx).unwrap();
+    let r2 = Script::from_code_cache_authenticated(b2, s2, None, None, &mut rctx).unwrap();
+    r2.evaluate(&mut rctx).unwrap();
+    // `compute` is materialized lazily now, after `laterGlobal` was added to the global scope.
+    let val = rctx.eval(Source::from_bytes("compute(27)")).unwrap();
+    assert_eq!(val.as_number(), Some(37.0));
+}
+
+#[test]
+fn lazy_utf8_source_text_preserves_function_to_string() {
+    use crate::script::Script;
+    let source = "function greet(名) { return '你好 😀 ' + 名; } greet.toString()";
+    let (mut ctx, _) = context(false);
+    let script = Script::parse(Source::from_bytes(source), None, &mut ctx).unwrap();
+    let bytes = script.code_cache(&mut ctx).unwrap().unwrap();
+    let expected = script
+        .evaluate(&mut ctx)
+        .unwrap()
+        .to_string(&mut ctx)
+        .unwrap()
+        .to_std_string_escaped();
+
+    for auth in [false, true] {
+        let (mut rctx, _) = context(false);
+        let read_back = if auth {
+            Script::from_code_cache_authenticated(bytes.clone(), source, None, None, &mut rctx)
+                .unwrap()
+        } else {
+            Script::from_code_cache(&bytes, source, None, None, &mut rctx).unwrap()
+        };
+        let actual = read_back
+            .evaluate(&mut rctx)
+            .unwrap()
+            .to_string(&mut rctx)
+            .unwrap()
+            .to_std_string_escaped();
+        assert_eq!(actual, expected, "auth={auth}");
+    }
+}
+
+#[test]
+fn authenticated_rejects_damaged_nested_function_without_panic() {
+    use crate::script::Script;
+    let source = "function untouched() { return 1 + 2; } var ok = 42;";
+    let (mut ctx, _) = context(false);
+    let script = Script::parse(Source::from_bytes(source), None, &mut ctx).unwrap();
+    let bytes = script.code_cache(&mut ctx).unwrap().unwrap();
+
+    // Flip bytes near the tail (inside nested function `untouched`'s body); top-level load +
+    // evaluation may still succeed, and calling `untouched()` must either run safely or return
+    // an error without ever panicking.
+    let tail_start = bytes.len().saturating_sub(32);
+    let mut saw_lazy_err = false;
+    for pos in tail_start..bytes.len() {
+        let mut damaged = bytes.clone();
+        damaged[pos] ^= 0xff;
+        let (mut rctx, _) = context(false);
+        let Ok(sc) = Script::from_code_cache_authenticated(damaged, source, None, None, &mut rctx)
+        else {
+            continue;
+        };
+        if sc.evaluate(&mut rctx).is_err() {
+            continue;
+        }
+        if rctx.eval(Source::from_bytes("untouched()")).is_err() {
+            saw_lazy_err = true;
+        }
+    }
+    assert!(
+        saw_lazy_err,
+        "at least one tail corruption must be caught lazily on first call"
+    );
 }

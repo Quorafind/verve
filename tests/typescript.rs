@@ -2,6 +2,8 @@
 //! stays, what erasing cannot express refused with Node's codes, the `transform` mode that
 //! compiles it instead, and a load hook importing TypeScript through it.
 
+#![cfg(feature = "typescript")]
+
 use boa_engine::{JsString, JsValue, builtins::promise::PromiseState};
 use serde_json::{Value, json};
 use verve::Runtime;
@@ -529,4 +531,40 @@ fn a_load_hook_imports_typescript_through_it() {
         verve::print(&result),
         r#"{"total":9,"modes":["main.ts strip","shape.ts transform"]}"#
     );
+}
+
+#[test]
+fn runs_ts_mts_and_cts_directly_without_module_hooks() {
+    let dir = std::env::temp_dir().join(format!(
+        "verve-ts-direct-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("math.mts"),
+        "export interface Pair { a: number; b: number }\nexport const sum = (p: Pair): number => p.a + p.b;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("legacy.cts"),
+        "const scale = (x: number, k: number): number => x * k;\nmodule.exports = { scale };\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("entry.ts"),
+        "import { sum, type Pair } from './math.mts';\nimport legacy from './legacy.cts';\nenum Factor { Double = 2 }\nclass Box { constructor(public readonly value: number) {} }\nconst p: Pair = { a: 4, b: 5 };\nconst out = new Box(legacy.scale(sum(p), Factor.Double)).value;\nif (out !== 18) throw new Error('expected 18, got ' + out);\nprocess.exitCode = out;\n",
+    )
+    .unwrap();
+    let code = verve::cli::main([
+        std::ffi::OsString::from("verve"),
+        std::ffi::OsString::from("run"),
+        std::ffi::OsString::from(format!("--allow-read={}", dir.display())),
+        dir.join("entry.ts").into_os_string(),
+    ]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, std::process::ExitCode::from(18));
 }

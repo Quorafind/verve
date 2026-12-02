@@ -8,6 +8,11 @@
 //! or, without it, the test target's own scratch directory. Run with
 //! `cargo test -p verve-dom --test dsh -- --ignored`.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers outside a `#[test]` build fixtures; a failure there is the test failing"
+)]
+
 mod common;
 
 use std::path::{Path, PathBuf};

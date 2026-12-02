@@ -1089,3 +1089,275 @@ fn shipped_proposals_are_available() {
         TestAction::assert_eq("typeof Atomics.pause", js_str!("function")),
     ]);
 }
+
+#[test]
+fn array_iterator_may_be_stepped_again_from_a_length_trap() {
+    // `next` reads the index, then `length`: a call from the `length` trap sees the old index.
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            const log = [];
+            const a = [1, 2];
+            let it, hit = false;
+            const p = new Proxy(a, { get(t, k, r) {
+              if (k === 'length' && !hit) { hit = true; log.push(JSON.stringify(it.next())); }
+              return Reflect.get(t, k, r);
+            } });
+            it = Array.prototype.values.call(p);
+            log.push(JSON.stringify(it.next()));
+            log.push(JSON.stringify(it.next()));
+            log.push(JSON.stringify(it.next()));
+            log.join(' ');
+        "#},
+        js_str!(
+            "{\"value\":1,\"done\":false} {\"value\":1,\"done\":false} {\"value\":2,\"done\":false} {\"done\":true}"
+        ),
+    )]);
+}
+
+#[test]
+fn array_iterator_may_be_stepped_again_from_an_element_trap() {
+    // The outer call has stored `index + 1` before it reads the element.
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            const log = [];
+            let it, hit = false;
+            const p = new Proxy([10, 20, 30], { get(t, k, r) {
+              if (k === '0' && !hit) { hit = true; log.push(JSON.stringify(it.next())); }
+              return Reflect.get(t, k, r);
+            } });
+            it = Array.prototype.values.call(p);
+            log.push(JSON.stringify(it.next()));
+            log.push(JSON.stringify(it.next()));
+            log.push(JSON.stringify(it.next()));
+            log.join(' ');
+        "#},
+        js_str!(
+            "{\"value\":20,\"done\":false} {\"value\":10,\"done\":false} {\"value\":30,\"done\":false} {\"done\":true}"
+        ),
+    )]);
+}
+
+#[test]
+fn array_iterator_may_be_drained_from_a_length_trap() {
+    // A call that drains the iterator from the `length` trap does not stop the outer call.
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            const log = [];
+            let it, hit = false;
+            const p = new Proxy([1, 2, 3], { get(t, k, r) {
+              if (k === 'length' && !hit) { hit = true; for (let i = 0; i < 5; i++) log.push(JSON.stringify(it.next())); }
+              return Reflect.get(t, k, r);
+            } });
+            it = Array.prototype.entries.call(p);
+            log.push(JSON.stringify(it.next()));
+            log.push(JSON.stringify(it.next()));
+            log.join(' ');
+        "#},
+        js_str!(
+            "{\"value\":[0,1],\"done\":false} {\"value\":[1,2],\"done\":false} {\"value\":[2,3],\"done\":false} {\"done\":true} {\"done\":true} {\"value\":[0,1],\"done\":false} {\"value\":[1,2],\"done\":false}"
+        ),
+    )]);
+}
+
+#[test]
+fn array_iterator_may_be_stepped_past_the_end_from_an_element_trap() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            const log = [];
+            let it, hit = false;
+            const p = new Proxy([1, 2], { get(t, k, r) {
+              if (k === '1' && !hit) { hit = true; log.push(JSON.stringify(it.next())); log.push(JSON.stringify(it.next())); }
+              return Reflect.get(t, k, r);
+            } });
+            it = Array.prototype.values.call(p);
+            log.push(JSON.stringify(it.next()));
+            log.push(JSON.stringify(it.next()));
+            log.push(JSON.stringify(it.next()));
+            log.join(' ');
+        "#},
+        js_str!(
+            "{\"value\":1,\"done\":false} {\"done\":true} {\"done\":true} {\"value\":2,\"done\":false} {\"done\":true}"
+        ),
+    )]);
+}
+
+#[test]
+fn array_iterator_may_be_stepped_again_from_a_length_getter() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            const log = [];
+            let it, hit = false;
+            const o = { 0: 'a', 1: 'b', get length() { if (!hit) { hit = true; log.push(JSON.stringify(it.next())); } return 2; } };
+            it = Array.prototype.values.call(o);
+            log.push(JSON.stringify(it.next()));
+            log.push(JSON.stringify(it.next()));
+            log.push(JSON.stringify(it.next()));
+            log.join(' ');
+        "#},
+        js_str!(
+            "{\"value\":\"a\",\"done\":false} {\"value\":\"a\",\"done\":false} {\"value\":\"b\",\"done\":false} {\"done\":true}"
+        ),
+    )]);
+}
+
+#[test]
+fn array_iterator_may_iterate_itself() {
+    // An array iterator over an array iterator has no elements.
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            const it = [1, 2][Symbol.iterator]();
+            const self = Array.prototype.values.call(it);
+            const log = [JSON.stringify(self.next()), JSON.stringify(self.next()), JSON.stringify(it.next()), typeof it.length];
+            log.join(' ');
+        "#},
+        js_str!("{\"done\":true} {\"done\":true} {\"value\":1,\"done\":false} undefined"),
+    )]);
+}
+
+#[test]
+fn array_iterator_entries_may_iterate_itself() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            const it = [1, 2].entries();
+            const self = Array.prototype.entries.call(it);
+            [JSON.stringify(self.next()), JSON.stringify(it.next())].join(" ");
+        "#},
+        js_str!("{\"done\":true} {\"value\":[0,1],\"done\":false}"),
+    )]);
+}
+
+#[test]
+fn concat_dense_fast_path_and_spec_edge_cases() {
+    run_test_actions([
+        TestAction::run_harness(),
+        // Dense i32, f64, string, plain object, self-concat, and shallow clone.
+        TestAction::assert("arrayEquals([1, 2].concat([3, 4], 5, []), [1, 2, 3, 4, 5])"),
+        TestAction::assert("arrayEquals([1, 2].concat(), [1, 2])"),
+        TestAction::assert(
+            "(() => { const a = [1, 2]; return arrayEquals(a.concat(a), [1, 2, 1, 2]); })()",
+        ),
+        TestAction::assert(
+            "arrayEquals([1.5, 2.5].concat([3], 'x', null, undefined), [1.5, 2.5, 3, 'x', null, undefined])",
+        ),
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const o = { k: 1 };
+                const r = ['a', 'b'].concat(['c'], o, Object.create(null));
+                return r.length === 5 && r[0] === 'a' && r[2] === 'c' && r[3] === o;
+            })()
+        "#}),
+        // Own Symbol.isConcatSpreadable on receiver, arg array, or plain object.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const a = [1, 2];
+                a[Symbol.isConcatSpreadable] = false;
+                const r1 = [0].concat(a);
+                const r2 = a.concat([3]);
+                const spreadObj = { 0: 'x', 1: 'y', length: 2, [Symbol.isConcatSpreadable]: true };
+                const r3 = ['w'].concat(spreadObj);
+                return r1.length === 2 && r1[1] === a
+                    && r2.length === 2 && r2[0] === a && r2[1] === 3
+                    && arrayEquals(r3, ['w', 'x', 'y']);
+            })()
+        "#}),
+        // Sparse arrays preserve holes and consult prototype elements.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const sp = [1, , 3];
+                const r = [0].concat(sp);
+                return r.length === 4 && r[0] === 0 && r[1] === 1 && !(2 in r) && r[3] === 3;
+            })()
+        "#}),
+        // Proxy traps are still invoked in spec order.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const log = [];
+                const p = new Proxy([10], {
+                    get(t, k, r) { log.push(String(k)); return Reflect.get(t, k, r); }
+                });
+                const res = [1].concat(p);
+                return arrayEquals(res, [1, 10]) && log.includes('Symbol(Symbol.isConcatSpreadable)');
+            })()
+        "#}),
+        // Subclass / Symbol.species respected.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                class Sub extends Array {}
+                const s = new Sub(1, 2);
+                const r = s.concat([3]);
+                return r instanceof Sub && arrayEquals(r, [1, 2, 3]);
+            })()
+        "#}),
+        // Mutating Array.prototype[Symbol.isConcatSpreadable] deopts cleanly.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                Array.prototype[Symbol.isConcatSpreadable] = false;
+                try {
+                    const a = [1];
+                    const b = [2];
+                    const r = a.concat(b);
+                    return r.length === 2 && r[0] === a && r[1] === b;
+                } finally {
+                    delete Array.prototype[Symbol.isConcatSpreadable];
+                }
+            })()
+        "#}),
+        // Mutating Array[Symbol.species] deopts cleanly.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const orig = Object.getOwnPropertyDescriptor(Array, Symbol.species);
+                let seen = 0;
+                Object.defineProperty(Array, Symbol.species, {
+                    configurable: true,
+                    get() { seen++; return Array; }
+                });
+                try {
+                    const r = [1].concat([2]);
+                    return seen === 1 && arrayEquals(r, [1, 2]);
+                } finally {
+                    Object.defineProperty(Array, Symbol.species, orig);
+                }
+            })()
+        "#}),
+    ]);
+}
+
+#[test]
+fn slice_and_for_each_dense_fast_path_edge_cases() {
+    run_test_actions([
+        TestAction::run_harness(),
+        TestAction::assert("arrayEquals([10, 20, 30, 40].slice(1, 3), [20, 30])"),
+        TestAction::assert("arrayEquals([1.5, 2.5, 3.5].slice(-2), [2.5, 3.5])"),
+        TestAction::assert("arrayEquals(['a', 'b', 'c'].slice(2, 1), [])"),
+        // Strict-mode arguments sliced via Array.prototype.slice.call(arguments, 1).
+        TestAction::assert(indoc! {r#"
+            (() => {
+                'use strict';
+                function f() { return Array.prototype.slice.call(arguments, 1); }
+                return arrayEquals(f('drop', 'x', 'y'), ['x', 'y']);
+            })()
+        "#}),
+        // Side effect in `start.valueOf()` mutating array before copy.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const a = [1, 2, 3];
+                const start = { valueOf() { delete a[1]; return 0; } };
+                const r = a.slice(start);
+                return r.length === 3 && r[0] === 1 && !(1 in r) && r[2] === 3;
+            })()
+        "#}),
+        // forEach mutating elements mid-iteration (deleting / converting to getter).
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const a = [1, 2, 3, 4];
+                const out = [];
+                a.forEach((v, i) => {
+                    out.push(v);
+                    if (i === 0) delete a[2];
+                    if (i === 1) Object.defineProperty(a, 3, { get() { return 40; } });
+                });
+                return arrayEquals(out, [1, 2, 40]);
+            })()
+        "#}),
+    ]);
+}

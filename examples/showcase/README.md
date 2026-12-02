@@ -1,0 +1,77 @@
+# Verve Showcase & Self-Test Packs
+
+[中文说明](README.zh-CN.md)
+
+Ready-to-run scenarios for evaluating both **Verve Electron** (drop-in Electron 39 runtime) and **Verve CLI** (lightweight Node.js / Deno-style runtime).
+
+Every scenario has **zero external npm dependencies** and can be tested in seconds.
+
+---
+
+## 1. Electron Replacement Scenarios (`electron-asar/`)
+
+Launch any `.asar` package directly with Verve's `electron` binary — or simply drag and drop a `.asar` file onto `electron.exe` (or its welcome window):
+
+```sh
+./electron electron-asar/01-quick-start.asar
+./electron electron-asar/02-spa-dashboard.asar
+./electron electron-asar/03-list2000-scroll.asar
+./electron electron-asar/04-cjk-markdown-files.asar
+```
+
+| Scenario | What it tests |
+|---|---|
+| `01-quick-start.asar` | `BrowserWindow`, `contextIsolation` + `preload` + `contextBridge`, `process.versions`, and a live 500-call `ipcRenderer.invoke` latency benchmark |
+| `02-spa-dashboard.asar` | Interactive SPA workspace: dark/light CSS custom-property theme switching, instant search filtering, batch DOM updates (100+ items), and layout timing |
+| `03-list2000-scroll.asar` | 2,000-row DOM layout and smooth 60 fps scrolling with live FPS / `scrollHeight` HUD |
+| `04-cjk-markdown-files.asar` | Chinese / Japanese / Korean / Emoji typography, inline SVG icons, live Markdown preview, native `dialog` open/save, and non-blocking `fs.promises` I/O |
+| `replace-installed-app/` | Zero-risk PowerShell helper to test Verve on a sandboxed **copy** of any installed Electron app (e.g., Obsidian) without touching your original installation or profile |
+
+### Automated Verification
+
+```sh
+node electron-asar/run-all.mjs ./path/to/electron.exe
+```
+
+You can pass either Verve's `electron.exe` or standard Electron's `electron.exe` to compare wall-clock startup time side by side.
+
+---
+
+## 2. Node.js Replacement Scenarios (`node-scenarios/`)
+
+Run individual scripts or the entire verification suite with `verve`:
+
+```sh
+# Run all Node.js-replacement self-tests at once
+verve run -A node-scenarios/run-all.mjs ./path/to/verve
+
+# Or run each scenario individually:
+verve run --allow-net node-scenarios/01-http-api-server/server.mjs
+verve run --allow-read=node-scenarios/02-typescript-esm-cjs node-scenarios/02-typescript-esm-cjs/main.ts
+verve run --allow-read --allow-write node-scenarios/03-stream-crypto-zlib/pipeline.mjs
+verve run node-scenarios/04-sandbox-permissions/sandbox-demo.mjs
+verve run --allow-read=node-scenarios/04-sandbox-permissions node-scenarios/04-sandbox-permissions/sandbox-demo.mjs --expect-granted
+
+# Compare Verve vs your local Node.js installation
+verve run -A node-scenarios/05-bench-vs-node/compare.mjs --verve ./path/to/verve --node node
+```
+
+| Scenario | What it tests |
+|---|---|
+| `01-http-api-server` | Native `node:http` REST server (`/health`, `/echo`, chunked `/stream`) + built-in `fetch` client (pass `--serve` to keep listening) |
+| `02-typescript-esm-cjs` | Zero-config `.ts` execution (`oxc` type stripping + `enum`/parameter-property transform) + ESM `.mts` and CJS `.cts` interop |
+| `03-stream-crypto-zlib` | `node:stream/promises` pipeline (`fs` + `zlib` gzip/brotli) + `node:crypto` SHA-256 and AES-256-GCM verification |
+| `04-sandbox-permissions` | Default zero-trust sandbox (`ERR_ACCESS_DENIED`) vs explicit `--allow-read` permission grant |
+| `05-bench-vs-node` | Side-by-side comparison of cold startup, JSON/regex/Map, native crypto+zlib, and RSS memory against your local `node` |
+
+---
+
+## Building the Packs From Source
+
+From the repository root:
+
+```sh
+node examples/showcase/build-packs.mjs --out dist-showcase
+# or using Verve itself:
+verve run -A examples/showcase/build-packs.mjs --out dist-showcase
+```

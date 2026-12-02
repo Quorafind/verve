@@ -1,0 +1,70 @@
+//! Box layout for Verve's pages, on the renderer's own thread.
+//!
+//! A [`LayoutEngine`] takes the document's `Snapshot`, builds the boxes taffy lays out (block flow
+//! with floats, flexbox, grid; absolute, fixed and sticky positioning; `display: contents`), and
+//! answers what a script and a drawer ask: where every element is, how far a box scrolls, what is
+//! under a point, and the [`DisplayList`] to paint. Nothing here knows GPUI; text is measured
+//! through [`TextMeasurer`].
+
+mod atoms;
+mod background;
+mod cache;
+mod chunks;
+mod controls;
+mod display_list;
+mod edit;
+mod engine;
+mod engine_helpers;
+mod engine_query;
+mod flow;
+pub mod fonts;
+mod geometry;
+mod gradient;
+mod grid;
+mod images;
+mod impact;
+mod incremental;
+mod inline;
+mod layout;
+mod marker;
+mod mask;
+mod measure;
+mod paint;
+mod paint_style;
+mod place;
+mod props;
+mod replaced;
+mod shadow;
+mod shaping;
+mod smooth;
+mod svg;
+pub mod trace;
+mod transform;
+mod tree;
+mod value;
+
+pub use controls::{BULLET, ControlKind, ControlLook, DateKind, PLACEHOLDER, SelectOption};
+pub use display_list::{
+    AppRegionKind, Border, BorderLine, Chunk, ChunkId, Cursor, DecorationKind, DisplayList, Fill,
+    ImageKey, ObjectFit, PaintItem, Placed, PlacedMask, RasterSpec, ResolvedHitbox,
+    ResolvedScroller, Rgba, Shadow, VectorSpec,
+};
+pub use edit::Edits;
+pub use engine::LayoutEngine;
+pub use fonts::{FontRegistry, Platform};
+pub use gradient::{
+    ColorStop, EllipseSize, Extent, Gradient, GradientPosition, LinearDirection, RadialShape,
+    gradient_line, is_gradient,
+};
+pub use images::{ImageFrames, ImageTable, canvas_key, canvas_slot, key_for_url};
+pub use impact::Impact;
+pub use incremental::UpdateStats;
+pub use inline::{
+    DecorationStyle, Fragment, InlineLayout, LineBox, SpanBox, SpanPaint, Stop, TextDecoration,
+    TextFragment, TextPaint, TextShadow,
+};
+pub use marker::{Bullet, Symbol};
+pub use mask::{Composite, MaskItem, MaskLayer};
+pub use measure::{FontKey, FontMetrics, HeadlessMeasurer, PlacedGlyph, ShapedRun, TextMeasurer};
+pub use smooth::{Glides, Smooth};
+pub use svg::rasterize as rasterize_svg;

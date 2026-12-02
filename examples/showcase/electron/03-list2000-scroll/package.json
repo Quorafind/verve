@@ -1,0 +1,6 @@
+{
+  "name": "verve-showcase-list2000-scroll",
+  "version": "1.0.0",
+  "description": "Verve Electron showcase 03: 2,000-row DOM layout and 60fps scrolling stress test",
+  "main": "main.js"
+}

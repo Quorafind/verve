@@ -16,7 +16,6 @@ fn review_navigation_and_forms_only_queue_http_urls() {
         page.eval(r#"
             for (const url of ['javascript:alert(1)', 'file:///C:/Windows/win.ini', 'data:text/html,x', 'custom:x', 'http://[']) {
                 try { location.href = url; } catch (_) {}
-                try { window.open(url); } catch (_) {}
                 const a = document.createElement('a'); a.href = url;
                 try { a.click(); } catch (_) {}
                 const f = document.createElement('form'); f.action = url;
@@ -32,7 +31,7 @@ fn review_navigation_and_forms_only_queue_http_urls() {
             matches!(&requests[0], verve_dom::Request::Navigate { url, .. } if url == "https://example.test/next")
         );
         assert!(
-            matches!(&requests[1], verve_dom::Request::Open(url) if url == "https://example.test/ok")
+            matches!(&requests[1], verve_dom::Request::Open { url, name, features } if url == "https://example.test/ok" && name.is_empty() && features.is_empty())
         );
         assert!(matches!(&requests[2], verve_dom::Request::Submit(_)));
         page.eval("f.submit(); f.action = 'file:///C:/Windows/win.ini'");
@@ -41,6 +40,58 @@ fn review_navigation_and_forms_only_queue_http_urls() {
 }
 
 #[test]
+fn window_open_and_links_with_a_target_ask_the_embedder_for_any_address_but_javascript() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            url: "file:///app/index.html".into(),
+            ..Options::default()
+        });
+        page.eval(
+            r#"
+            window.open('javascript:alert(1)');
+            window.open('about:blank');
+            window.open('data:text/html,x', 'side', 'width=1');
+            const a = document.createElement('a');
+            a.href = 'https://example.test/x';
+            a.target = '_blank';
+            a.click();
+            a.target = '_self';
+            a.click();
+        "#,
+        );
+        let requests = page.document.take_requests();
+        let opens: Vec<_> = requests
+            .iter()
+            .filter_map(|r| match r {
+                verve_dom::Request::Open {
+                    url,
+                    name,
+                    features,
+                } => Some((url.as_str(), name.as_str(), features.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            opens,
+            [
+                ("about:blank", "", ""),
+                ("data:text/html,x", "side", "width=1"),
+                ("https://example.test/x", "", "")
+            ]
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|r| matches!(r, verve_dom::Request::Navigate { .. }))
+        );
+    });
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one table of scripts, a library's feature test each; splitting it would only move rows"
+)]
 fn the_webs_pieces_libraries_test_for_are_there() {
     on_page(|| {
         let mut page = Page::new(Options {
@@ -67,7 +118,7 @@ fn the_webs_pieces_libraries_test_for_are_there() {
             (
                 "(() => { const ns = 'http://www.w3.org/2000/svg'; const s = document.createElementNS(ns, 'svg'), p = document.createElementNS(ns, 'clipPath');
                    s.appendChild(p); return [s instanceof SVGSVGElement, p instanceof SVGElement, p.tagName, p.namespaceURI === ns, s.outerHTML].join(' ') })()",
-                "true true clipPath true <svg><clipPath/></svg>",
+                "true true clipPath true <svg><clipPath></clipPath></svg>",
             ),
             (
                 "(() => { const s = document.createElement('style'); s.textContent = '.a { color: red }'; document.head.appendChild(s);
@@ -76,7 +127,10 @@ fn the_webs_pieces_libraries_test_for_are_there() {
                 "2 .b",
             ),
             ("document.createElement('canvas').getContext('webgl')", "null"),
+            #[cfg(feature = "canvas")]
             ("document.createElement('canvas').getContext('2d').measureText('hello').width > 0", "true"),
+            #[cfg(not(feature = "canvas"))]
+            ("document.createElement('canvas').getContext('2d')", "null"),
             ("(() => { const a = document.createElement('div'), b = document.createElement('p'); a.append(b); return a.compareDocumentPosition(b) + ' ' + b.compareDocumentPosition(a) })()", "20 10"),
             (
                 "(() => { const host = document.createElement('div'); const root = host.attachShadow({ mode: 'open' });
@@ -126,11 +180,34 @@ fn the_webs_pieces_libraries_test_for_are_there() {
             ("document.createElement('div') instanceof HTMLDivElement && document instanceof HTMLDocument && document instanceof Document", "true"),
             ("document.documentElement.namespaceURI + ' ' + document.createElement('x-y').localName", "http://www.w3.org/1999/xhtml x-y"),
             ("history.pushState({ a: 1 }, '', '/next?q=1'); location.href + ' ' + history.state.a + ' ' + history.length", "https://example.test/next?q=1 1 2"),
+            (
+                "(() => { \
+                    const seen = []; \
+                    const cancel = (e) => { seen.push([e.cancelable, e.destination.sameDocument, e.downloadRequest, URL.parse(e.destination.url)?.pathname].join('|')); e.preventDefault(); }; \
+                    navigation.addEventListener('navigate', cancel); \
+                    location.assign('/blocked'); \
+                    navigation.removeEventListener('navigate', cancel); \
+                    return [navigation instanceof Navigation, navigation instanceof EventTarget, navigation.currentEntry.url, navigation.entries().length, navigation.canGoBack, navigation.canGoForward, seen.join(',')].join(' '); \
+                 })()",
+                "true true https://example.test/next?q=1 2 true false true|false||/blocked",
+            ),
+            (
+                "(() => { \
+                    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); \
+                    svg.innerHTML = '<path d=\"M0 0L10 0\"/><path d=\"M0 5L10 5\"/><circle cx=\"5\" cy=\"5\" r=\"2\"/>'; \
+                    return [svg.children.length, svg.children[0].children.length, svg.children[1].namespaceURI, svg.children[2].tagName].join(' '); \
+                 })()",
+                "3 0 http://www.w3.org/2000/svg circle",
+            ),
         ];
         for (source, expected) in cases {
             let answer = page.eval(source);
             assert_eq!(answer.trim_matches('"'), expected, "{source}");
         }
+        assert!(
+            page.document.take_requests().is_empty(),
+            "prevented navigation must not request host load"
+        );
         page.settle();
         assert_eq!(page.console(), "");
     });
@@ -176,5 +253,121 @@ fn xml_http_request_is_answered_through_fetch_on_the_hosts_beat() {
         let done = out.iter().position(|l| l == "state 4").unwrap();
         let end = out.iter().position(|l| l == "end").unwrap();
         assert!(first < done && done < end, "{out:?}");
+    });
+}
+
+/// Electron 39.8.10 (a hidden window; probe `p24` round 3, `probe-svg/out.txt`): HTML serialization
+/// writes start and end tags for every element that is not void, SVG and MathML ones too; only
+/// `XMLSerializer` self-closes an empty element, and it says the namespace where it changes.
+#[test]
+fn html_serialization_does_not_self_close_but_xml_serialization_does() {
+    common::on_page(|| {
+        let mut page = common::Page::new(verve_dom::Options::default());
+        assert_eq!(
+            page.eval(
+                "document.body.innerHTML = '<svg><circle></circle></svg><math><mi></mi></math>'; document.body.innerHTML"
+            ),
+            "<svg><circle></circle></svg><math><mi></mi></math>"
+        );
+        assert_eq!(
+            page.eval("new XMLSerializer().serializeToString(document.body.firstChild)"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><circle/></svg>"
+        );
+    });
+}
+
+#[test]
+fn a_file_page_may_change_its_query_and_fragment_but_not_its_path() {
+    // Chromium's CanChangeToUrlForHistoryApi: a local or opaque origin may rewrite its address
+    // to the same one but for its query and fragment.
+    on_page(|| {
+        let mut page = Page::new(Options {
+            url: "file:///C:/app/doc/page.html".into(),
+            ..Options::default()
+        });
+        assert_eq!(
+            page.eval(
+                "history.replaceState(null, '', location.pathname + '?v=2#x'); location.href"
+            ),
+            "file:///C:/app/doc/page.html?v=2#x"
+        );
+        assert_eq!(
+            page.eval(
+                "try { history.pushState(null, '', 'other.html'); 'moved' } catch (e) { e.name }"
+            ),
+            "SecurityError"
+        );
+    });
+}
+
+#[test]
+fn connected_blank_iframe_exposes_isolated_about_blank_document_and_window() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let summary = page.eval(
+            r#"
+            const style = document.createElement('style');
+            style.textContent = 'body { color: rgb(255, 0, 0); }';
+            document.head.appendChild(style);
+
+            const detached = document.createElement('iframe');
+            const detachedNull = detached.contentDocument === null && detached.contentWindow === null;
+
+            const iframe = document.createElement('iframe');
+            document.body.appendChild(iframe);
+            const doc = iframe.contentDocument;
+            const win = iframe.contentWindow;
+            const sameWin = iframe.contentWindow === win && doc.defaultView === win && win.document === doc;
+            const hostMatch = win.parent === window && win.top === window && win.frameElement === iframe;
+            win.onbeforeunload = () => {};
+            const ownHandler = typeof win.onbeforeunload === 'function' && window.onbeforeunload === null;
+
+            doc.body.innerHTML = '<canvas width="32" height="32"></canvas>';
+            const canvas = doc.body.firstChild;
+            const ownerMatch = canvas.ownerDocument === doc && canvas.isConnected === true;
+            const isolated = document.querySelector('canvas') === null
+                && getComputedStyle(doc.body).color !== 'rgb(255, 0, 0)';
+
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#00ff00';
+            ctx.fillRect(0, 0, 32, 32);
+            const px = Array.from(ctx.getImageData(10, 10, 1, 1).data).join(',');
+
+            iframe.remove();
+            const afterRemove = iframe.contentDocument === null && canvas.isConnected === false;
+
+            [detachedNull, sameWin, hostMatch, ownHandler, ownerMatch, isolated, px, afterRemove].join('|');
+            "#,
+        );
+        assert_eq!(summary, "true|true|true|true|true|true|0,255,0,255|true");
+    });
+}
+
+#[test]
+fn detached_blank_iframe_fires_load_when_ancestor_connects() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            globalThis.loads = 0;
+            globalThis.sawCanvas = false;
+            const host = document.createElement('div');
+            const iframe = document.createElement('iframe');
+            host.appendChild(iframe);
+            globalThis.beforeAttach = iframe.contentDocument === null;
+            iframe.onload = () => {
+                loads++;
+                const body = iframe.contentDocument.body;
+                body.innerHTML = '<canvas>';
+                sawCanvas = body.firstChild.ownerDocument === iframe.contentDocument;
+            };
+            document.body.appendChild(host);
+            "#,
+        );
+        page.runtime.run_microtasks();
+        assert_eq!(
+            page.eval("[beforeAttach, loads, sawCanvas].join('|')"),
+            "true|1|true"
+        );
     });
 }

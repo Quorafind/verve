@@ -1,0 +1,669 @@
+//! The display list: the boxes in the order CSS 2.1 Appendix E paints them.
+//!
+//! Each stacking context paints its own background and border, then the contexts with a negative
+//! `z-index`, the in-flow blocks, the floats, the positioned boxes with `z-index: auto` or `0` in
+//! tree order, and the contexts with a positive `z-index`. A positioned box with `z-index: auto`
+//! paints like a context of its own, but what stacks inside it belongs to the context above.
+//! Text and inline content go between the floats and the positioned boxes.
+//!
+//! Clips, scroll frames and opacity groups are not nested the way the boxes are: a box is cut by
+//! the overflow of its containing blocks, which an absolute box does not share with its parent. So
+//! the painter keeps the stack of effects that is open and, before each box, closes and opens the
+//! difference. A scroll frame is a `PushScroll` after the clip of the container: the items inside
+//! are placed as if it were not scrolled, and the replay moves them.
+
+use std::sync::Arc;
+
+use verve_dom::Rect;
+
+mod control;
+mod repaint;
+mod text;
+
+pub(crate) use text::{EditableCaret, Text};
+
+use crate::display_list::{
+    Border, DisplayList, Fill, ObjectFit, PaintItem, RasterSpec, VectorSpec,
+};
+use crate::layout::Laid;
+use crate::mask::MaskItem;
+use crate::place::{Around, Placed, around, clips_in_frame, padding_box};
+use crate::props::Position;
+use crate::replaced::fit_rect;
+use crate::svg::{Drawing, content_box};
+use crate::tree::BoxTree;
+
+/// What is open around the items being painted.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Effect {
+    Clip(Rect, [f32; 4]),
+    /// The content of a scroll frame, moved by the container's offset when replayed.
+    Scroll(verve_dom::NodeId),
+    /// An opacity group, told apart by the stacking context that makes it.
+    Opacity(f32, usize),
+    /// A mask, told apart by the stacking context that makes it.
+    Mask(Arc<MaskItem>, usize),
+}
+
+/// How a box takes part in its stacking context.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    /// A stacking context at this `z-index`.
+    Context(i32),
+    /// A positioned box with `z-index: auto`: painted as a unit in tree order above the floats.
+    Positioned,
+    Flow,
+}
+
+#[derive(Default)]
+struct Layers {
+    below: Vec<(i32, usize)>,
+    middle: Vec<usize>,
+    above: Vec<(i32, usize)>,
+}
+
+struct Painter<'a> {
+    text: &'a Text<'a>,
+    tree: &'a BoxTree,
+    laid: &'a Laid,
+    placed: &'a Placed,
+    items: Vec<PaintItem>,
+    rasters: Vec<RasterSpec>,
+    /// The inline SVGs, by box.
+    drawings: &'a std::collections::HashMap<usize, Drawing>,
+    vectors: Vec<VectorSpec>,
+    open: Vec<Effect>,
+    /// The opacity groups and masks of the stacking contexts being painted, outermost first.
+    groups: Vec<Effect>,
+    outlines: Vec<usize>,
+    /// The box whose background was given to the canvas.
+    canvas_from: Option<usize>,
+    /// Where the chunks of the list begin.
+    marks: Vec<Mark>,
+    /// What was open at the last mark: shared by the marks that have the same, which are most.
+    entry: Arc<Vec<Effect>>,
+}
+
+/// Where a chunk of the list begins: before the item at `at`, for the box `node`, in part `phase`
+/// of the paint (0: the backgrounds of a block, 1: what follows the blocks, 2: the text of a
+/// block, 3: what follows the text).
+pub(crate) struct Mark {
+    pub at: usize,
+    pub node: verve_dom::NodeId,
+    pub phase: u8,
+    /// The effects that are open where the chunk begins.
+    pub open: Arc<Vec<Effect>>,
+}
+
+/// What a page paints: the items back to front, the gradients they ask the renderer to
+/// rasterise and the SVG text the shell draws.
+pub(crate) struct Painted {
+    pub items: Vec<PaintItem>,
+    pub rasters: Vec<RasterSpec>,
+    pub vectors: Vec<VectorSpec>,
+    pub marks: Vec<Mark>,
+}
+
+/// The items for the page, back to front, and what they ask of the shell.
+pub(crate) fn build(
+    tree: &BoxTree,
+    laid: &Laid,
+    placed: &Placed,
+    text: &Text,
+    drawings: &std::collections::HashMap<usize, Drawing>,
+) -> Painted {
+    let Some(html) = tree.html else {
+        return Painted {
+            items: Vec::new(),
+            rasters: Vec::new(),
+            vectors: Vec::new(),
+            marks: Vec::new(),
+        };
+    };
+    let mut painter = Painter::new(tree, laid, placed, text, drawings);
+    painter.canvas(html);
+    painter.context(html);
+    painter.enter(&[]);
+    Painted {
+        items: painter.items,
+        rasters: painter.rasters,
+        vectors: painter.vectors,
+        marks: painter.marks,
+    }
+}
+
+/// The chunks of `before` that hold the boxes `looks`, painted again from the tree as it is now:
+/// for each, its place in the list and its new items. `None` when one is not a chunk that can be
+/// made alone (see [`repaint`]). With `with_text`, the text of each of them is painted again as
+/// well: for boxes whose lines or places changed and not only their looks.
+pub(crate) fn repaint_chunks(
+    (tree, laid, placed): (&BoxTree, &Laid, &Placed),
+    (text, drawings): (&Text, &std::collections::HashMap<usize, Drawing>),
+    (looks, with_text): (&[usize], bool),
+    before: &DisplayList,
+) -> Option<Vec<(usize, Vec<PaintItem>)>> {
+    repaint::repaint(
+        Painter::new(tree, laid, placed, text, drawings),
+        looks,
+        before,
+        with_text,
+    )
+}
+
+impl<'a> Painter<'a> {
+    fn new(
+        tree: &'a BoxTree,
+        laid: &'a Laid,
+        placed: &'a Placed,
+        text: &'a Text<'a>,
+        drawings: &'a std::collections::HashMap<usize, Drawing>,
+    ) -> Self {
+        Painter {
+            text,
+            tree,
+            laid,
+            placed,
+            items: Vec::new(),
+            rasters: Vec::new(),
+            drawings,
+            vectors: Vec::new(),
+            open: Vec::new(),
+            groups: Vec::new(),
+            outlines: Vec::new(),
+            canvas_from: None,
+            marks: Vec::new(),
+            entry: Arc::default(),
+        }
+    }
+}
+
+impl Painter<'_> {
+    /// The root element's background, or the body's when the root has none, covers the whole
+    /// window and is not painted again by the element.
+    fn canvas(&mut self, html: usize) {
+        let tree = self.tree;
+        let source = [Some(html), tree.body].into_iter().flatten().find(|index| {
+            let paint = &tree.boxes[*index].props.paint;
+            paint.background_color[3] > 0. || !paint.layers.is_empty()
+        });
+        let Some(source) = source else { return };
+        let (width, height) = tree.viewport;
+        let background = tree.boxes[source].props.paint.fills(
+            [width, height],
+            self.laid.padding[source],
+            &mut self.rasters,
+        );
+        self.canvas_from = Some(source);
+        self.items.push(PaintItem::Box {
+            node: tree.boxes[source].node,
+            bounds: Rect::new(0., 0., width, height),
+            radii: [0.; 4],
+            background,
+            border: Border::NONE,
+            shadows: Vec::new(),
+        });
+    }
+
+    fn kind(&self, index: usize) -> Kind {
+        let node = &self.tree.boxes[index];
+        let flex_item = node
+            .flat_parent
+            .is_some_and(|parent| self.tree.boxes[parent].props.display.is_flex_or_grid());
+        let props = &node.props;
+        if props.is_stacking_context(flex_item) {
+            let stacked = props.position.is_positioned() || flex_item;
+            Kind::Context(props.z_index.filter(|_| stacked).unwrap_or(0))
+        } else if matches!(props.position, Position::Relative | Position::Absolute) {
+            Kind::Positioned
+        } else {
+            Kind::Flow
+        }
+    }
+
+    /// Paints a stacking context: `index` and everything stacked inside it.
+    fn context(&mut self, index: usize) {
+        let opacity = self.tree.boxes[index].props.opacity;
+        let groups = self.groups.len();
+        if opacity < 1. {
+            self.groups.push(Effect::Opacity(opacity, index));
+        }
+        if let Some(mask) = self.mask_of(index) {
+            self.groups.push(Effect::Mask(mask, index));
+        }
+        // Outlines wait for the end of the context they are painted in, not of an inner one.
+        let outer_outlines = std::mem::take(&mut self.outlines);
+        self.paint_box(index);
+        let mut layers = Layers::default();
+        self.gather(index, &mut layers);
+        layers.below.sort_by_key(|(z, _)| *z);
+        layers.above.sort_by_key(|(z, _)| *z);
+        for (_, below) in layers.below {
+            self.layer(below);
+        }
+        self.flow_with_floats(index);
+        for middle in layers.middle {
+            self.layer(middle);
+        }
+        for (_, above) in layers.above {
+            self.layer(above);
+        }
+        self.flush_outlines();
+        self.outlines = outer_outlines;
+        self.scroller(index);
+        self.groups.truncate(groups);
+    }
+
+    /// The mask of the box `index`, in the frame it is in.
+    fn mask_of(&mut self, index: usize) -> Option<Arc<MaskItem>> {
+        let node = &self.tree.boxes[index];
+        let style = node.props.paint.mask.as_ref()?;
+        let rect = self.placed.paint_rect[index];
+        let scrolls = around(self.tree, self.laid, self.placed, index)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                Around::Scroll(node) => Some(node),
+                Around::Clip(..) => None,
+            })
+            .collect();
+        Some(Arc::new(style.item(
+            ([rect.x, rect.y], [rect.width, rect.height]),
+            (node.props.paint.border.widths, self.laid.padding[index]),
+            scrolls,
+            &mut self.rasters,
+        )))
+    }
+
+    fn layer(&mut self, index: usize) {
+        match self.kind(index) {
+            Kind::Context(_) => self.context(index),
+            Kind::Positioned | Kind::Flow => self.unit(index),
+        }
+    }
+
+    /// Paints a box that is not a stacking context as a unit: itself, its in-flow blocks and its
+    /// floats.
+    fn unit(&mut self, index: usize) {
+        self.paint_box(index);
+        self.flow_with_floats(index);
+        self.scroller(index);
+    }
+
+    fn flow_with_floats(&mut self, index: usize) {
+        let mut floats = Vec::new();
+        let mut holders = vec![index];
+        self.flow(index, &mut floats, &mut holders);
+        for float in floats {
+            self.unit(float);
+        }
+        // The text and inline boxes of the blocks go over the floats, as CSS 2.1 Appendix E has it.
+        let mut block = None;
+        for &holder in &holders {
+            let top = self.chunk_top(holder);
+            if top != block {
+                block = top;
+                self.mark(top.unwrap_or(index), 2);
+            }
+            self.inline_content(holder);
+        }
+        self.mark(index, 3);
+        // A scroller's bars go over everything inside it, its text too: innermost first.
+        for &holder in holders.iter().skip(1).rev() {
+            self.scroller(holder);
+        }
+    }
+
+    /// The in-flow, non-positioned descendants of `parent`, painted in tree order; floats are
+    /// set aside for after.
+    fn flow(&mut self, parent: usize, floats: &mut Vec<usize>, holders: &mut Vec<usize>) {
+        let tree = self.tree;
+        let chunked = self.is_chunk_parent(parent);
+        for &child in &tree.boxes[parent].children {
+            if self.kind(child) != Kind::Flow {
+                continue;
+            }
+            if tree.boxes[child].props.float {
+                floats.push(child);
+                continue;
+            }
+            if chunked {
+                self.mark(child, 0);
+            }
+            self.paint_box(child);
+            holders.push(child);
+            self.flow(child, floats, holders);
+        }
+        if chunked {
+            self.mark(parent, 1);
+        }
+    }
+
+    /// Whether the blocks inside `index` are chunks of their own: the content of a scroll
+    /// container or the page is a long list of them, and one of them changes at a time.
+    fn is_chunk_parent(&self, index: usize) -> bool {
+        self.placed.frame[index] || Some(index) == self.tree.body
+    }
+
+    /// The block inside a chunk parent that holds `index`, if it is inside one.
+    fn chunk_top(&self, index: usize) -> Option<usize> {
+        let mut at = index;
+        while let Some(parent) = self.tree.boxes[at].flat_parent {
+            if self.is_chunk_parent(parent) {
+                return Some(at);
+            }
+            at = parent;
+        }
+        None
+    }
+
+    /// The next item begins a chunk.
+    fn mark(&mut self, index: usize, phase: u8) {
+        if *self.entry != self.open {
+            self.entry = Arc::new(self.open.clone());
+        }
+        self.marks.push(Mark {
+            at: self.items.len(),
+            node: self.tree.boxes[index].node,
+            phase,
+            open: Arc::clone(&self.entry),
+        });
+    }
+
+    /// Sorts the stacked descendants of `parent` into the layers of the context above them.
+    fn gather(&self, parent: usize, layers: &mut Layers) {
+        for &child in &self.tree.boxes[parent].children {
+            match self.kind(child) {
+                Kind::Context(z) if z < 0 => layers.below.push((z, child)),
+                Kind::Context(z) if z > 0 => layers.above.push((z, child)),
+                Kind::Context(_) => layers.middle.push(child),
+                Kind::Positioned => {
+                    layers.middle.push(child);
+                    self.gather(child, layers);
+                }
+                Kind::Flow => self.gather(child, layers),
+            }
+        }
+    }
+
+    /// Paints one box's own background, border and shadows, and its hitbox.
+    fn paint_box(&mut self, index: usize) {
+        let tree = self.tree;
+        let node = &tree.boxes[index];
+        let rect = self.placed.paint_rect[index];
+        if node.anonymous || rect.width <= 0. || rect.height <= 0. || !node.props.input.visible {
+            return;
+        }
+        let around = around(tree, self.laid, self.placed, index);
+        let visible = visible_part(rect, clips_in_frame(&around));
+        if visible.is_none() && node.props.paint.shadows.is_empty() {
+            return;
+        }
+        self.open_around(&around);
+        let paint = &node.props.paint;
+        let background = if self.canvas_from == Some(index) {
+            Vec::new()
+        } else {
+            paint.fills(
+                [rect.width, rect.height],
+                self.laid.padding[index],
+                &mut self.rasters,
+            )
+        };
+        if !background.is_empty() || paint.border.is_visible() || !paint.shadows.is_empty() {
+            self.items.push(PaintItem::Box {
+                node: node.node,
+                bounds: rect,
+                radii: paint.radii(rect.width, rect.height),
+                background,
+                border: paint.border.clone(),
+                shadows: paint.shadows.clone(),
+            });
+        }
+        self.picture(index, rect);
+        self.control(index, rect);
+        self.marker(index, rect);
+        if paint.outline.is_some() {
+            self.outlines.push(index);
+        }
+        if node.props.input.pointer_events
+            && let Some(bounds) = visible
+        {
+            self.items.push(PaintItem::Hitbox {
+                node: node.pseudo_of.unwrap_or(node.node),
+                bounds,
+                cursor: node.props.input.cursor,
+                app_region: node.props.input.app_region,
+            });
+        }
+    }
+
+    /// The `outside` marker of a list item: at the start edge of its content, on the baseline of
+    /// the first line there is in it. It is no part of the layout, so no box moves for it, and a
+    /// box that changes its looks paints it again with the rest.
+    fn marker(&mut self, index: usize, rect: Rect) {
+        if !self.tree.markers.contains_key(&index) {
+            return;
+        }
+        // The marker is a child of its item: an item that clips (`overflow: hidden`) clips it to
+        // its padding box, which is where it is not, unless the padding is wide enough
+        // (Electron 39.8.10 draws no marker for `li { overflow: hidden }`).
+        let clipped = self.tree.boxes[index].props.clips() && Some(index) != self.tree.html;
+        if clipped {
+            let inside = self.content_around(index);
+            self.open_around(&inside);
+        }
+        self.place_marker(index, rect);
+        if clipped {
+            let outside = around(self.tree, self.laid, self.placed, index);
+            self.open_around(&outside);
+        }
+    }
+
+    fn place_marker(&mut self, index: usize, rect: Rect) {
+        let Some(marker) = self.tree.markers.get(&index) else {
+            return;
+        };
+        let [top, right, _, left] = self.laid.border[index];
+        let [pad_top, pad_right, _, pad_left] = self.laid.padding[index];
+        let from = rect.x + left + pad_left;
+        let to = rect.x + rect.width - right - pad_right;
+        let baseline = self
+            .first_baseline(index)
+            .unwrap_or(rect.y + top + pad_top + marker.baseline);
+        if let Some(bullet) = marker.bullet {
+            let x = bullet.outside_at(from, to);
+            self.items
+                .extend(bullet.items(marker.node, marker.color, x, baseline));
+        } else if !marker.run.glyphs.is_empty() {
+            let x = if marker.rtl {
+                to
+            } else {
+                from - marker.run.width
+            };
+            self.items.push(PaintItem::Glyphs {
+                node: marker.node,
+                origin: [x, baseline],
+                font: marker.run.font,
+                size: marker.run.size,
+                color: marker.color,
+                glyphs: Arc::clone(&marker.run.glyphs),
+            });
+        }
+    }
+
+    /// Where the baseline of the first line in box `index` is, in the space of the page: its own
+    /// first line, or the first one in a box inside it that is in the flow.
+    fn first_baseline(&self, index: usize) -> Option<f32> {
+        let tree = self.tree;
+        if let Some(line) = tree.inline[index]
+            .as_ref()
+            .and_then(|layout| layout.lines.first())
+        {
+            let paint = self.placed.paint_rect[index];
+            let [top, ..] = self.laid.border[index];
+            let [pad_top, ..] = self.laid.padding[index];
+            return Some(paint.y + top + pad_top + line.baseline);
+        }
+        tree.boxes[index].children.iter().find_map(|&child| {
+            let props = &tree.boxes[child].props;
+            let in_flow =
+                !props.float && !props.position.is_out_of_flow() && !tree.boxes[child].atomic;
+            if in_flow {
+                self.first_baseline(child)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The picture of a replaced element, fitted into its content box.
+    fn picture(&mut self, index: usize, rect: Rect) {
+        let node = &self.tree.boxes[index];
+        let content = content_box(rect, self.laid, index);
+        if content.width <= 0. || content.height <= 0. {
+            return;
+        }
+        if let Some(drawing) = self.drawings.get(&index) {
+            // Two copies of one icon are one drawing.
+            if !self.vectors.iter().any(|spec| spec.key == drawing.key) {
+                self.vectors.push(VectorSpec {
+                    key: drawing.key,
+                    source: std::sync::Arc::clone(&drawing.source),
+                });
+            }
+            self.items.push(PaintItem::Image {
+                node: node.node,
+                bounds: content,
+                clip: content,
+                image: drawing.key,
+                fit: ObjectFit::Fill,
+                frame: 0,
+            });
+            return;
+        }
+        let Some(picture) = &node.props.picture else {
+            return;
+        };
+        if picture.natural.contains(&0.) {
+            return;
+        }
+        self.items.push(PaintItem::Image {
+            node: node.node,
+            bounds: fit_rect(picture.fit, picture.natural, content, picture.position),
+            clip: content,
+            image: picture.key,
+            fit: picture.fit,
+            frame: 0,
+        });
+    }
+
+    /// Paints the outlines that waited for the end of their context.
+    fn flush_outlines(&mut self) {
+        let tree = self.tree;
+        for index in std::mem::take(&mut self.outlines) {
+            let node = &tree.boxes[index];
+            let Some(outline) = &node.props.paint.outline else {
+                continue;
+            };
+            let around = around(tree, self.laid, self.placed, index);
+            self.open_around(&around);
+            let rect = self.placed.paint_rect[index];
+            let grow = outline.offset + outline.width;
+            let line = outline.line;
+            let radii = node
+                .props
+                .paint
+                .radii(rect.width, rect.height)
+                .map(|radius| if radius > 0. { radius + grow } else { 0. });
+            self.items.push(PaintItem::Box {
+                node: node.node,
+                bounds: Rect::new(
+                    rect.x - grow,
+                    rect.y - grow,
+                    rect.width + 2. * grow,
+                    rect.height + 2. * grow,
+                ),
+                radii,
+                background: Vec::<Fill>::new(),
+                border: Border {
+                    widths: [outline.width; 4],
+                    colors: [outline.color; 4],
+                    styles: [line; 4],
+                },
+                shadows: Vec::new(),
+            });
+        }
+    }
+
+    /// The scrollbars' place for a box that is a frame; the scroll offset is read from here.
+    fn scroller(&mut self, index: usize) {
+        let tree = self.tree;
+        let node = &tree.boxes[index];
+        if !self.placed.frame[index] || !node.props.input.visible {
+            return;
+        }
+        let around = around(tree, self.laid, self.placed, index);
+        self.open_around(&around);
+        let viewport = if Some(index) == tree.html {
+            Rect::new(0., 0., tree.viewport.0, tree.viewport.1)
+        } else {
+            padding_box(tree, self.laid, self.placed.paint_rect[index], index).0
+        };
+        self.items.push(PaintItem::Scroller {
+            node: node.node,
+            viewport,
+            content: self.placed.content[index],
+            scrollbar: node.props.input.scrollbar,
+        });
+    }
+
+    /// Opens what the items of a box need around them: the opacity groups being painted, then
+    /// the clips and scroll frames of its containing blocks.
+    fn open_around(&mut self, around: &[Around]) {
+        let mut wanted = self.groups.clone();
+        wanted.extend(around.iter().map(|entry| match entry {
+            Around::Clip(rect, radii) => Effect::Clip(*rect, *radii),
+            Around::Scroll(node) => Effect::Scroll(*node),
+        }));
+        self.enter(&wanted);
+    }
+
+    /// Closes the effects that are open and not wanted, and opens the wanted ones that are not.
+    fn enter(&mut self, wanted: &[Effect]) {
+        let shared = self
+            .open
+            .iter()
+            .zip(wanted)
+            .take_while(|(a, b)| a == b)
+            .count();
+        while self.open.len() > shared {
+            match self.open.pop() {
+                Some(Effect::Clip(..)) => self.items.push(PaintItem::PopClip),
+                Some(Effect::Scroll(_)) => self.items.push(PaintItem::PopScroll),
+                Some(Effect::Opacity(..)) => self.items.push(PaintItem::PopOpacity),
+                Some(Effect::Mask(..)) => self.items.push(PaintItem::PopMask),
+                None => break,
+            }
+        }
+        for effect in &wanted[shared..] {
+            self.items.push(match effect {
+                Effect::Clip(bounds, radii) => PaintItem::PushClip {
+                    bounds: *bounds,
+                    radii: *radii,
+                },
+                Effect::Scroll(node) => PaintItem::PushScroll { node: *node },
+                Effect::Opacity(opacity, _) => PaintItem::PushOpacity(*opacity),
+                Effect::Mask(mask, _) => PaintItem::PushMask(Arc::clone(mask)),
+            });
+            self.open.push(effect.clone());
+        }
+    }
+}
+
+/// The part of `rect` that every clip leaves; `None` when nothing of it shows.
+fn visible_part(rect: Rect, clips: impl Iterator<Item = (Rect, [f32; 4])>) -> Option<Rect> {
+    let mut part = rect;
+    for (clip, _) in clips {
+        part = part.intersection(&clip)?;
+    }
+    (part.width > 0. && part.height > 0.).then_some(part)
+}

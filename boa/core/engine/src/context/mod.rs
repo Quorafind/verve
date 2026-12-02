@@ -551,7 +551,7 @@ impl Context {
     /// Replaces the currently active realm with `realm`, and returns the old realm.
     #[inline]
     pub fn enter_realm(&mut self, realm: Realm) -> Realm {
-        std::mem::replace(&mut self.vm.frame_mut().realm, realm)
+        self.vm.frame_mut().realm.replace(realm)
     }
 
     /// Create a new Realm with the default global bindings.
@@ -605,11 +605,7 @@ impl Context {
     /// iteration or call throws a [`RuntimeLimitError::Interrupted`](crate::RuntimeLimitError),
     /// which JavaScript cannot catch. Every handle asked for stops the same context.
     pub fn interrupt_handle(&mut self) -> InterruptHandle {
-        let flag = self
-            .vm
-            .interrupt
-            .get_or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
-        InterruptHandle(std::sync::Arc::clone(flag))
+        InterruptHandle(std::sync::Arc::clone(self.vm.requests()))
     }
 
     /// Get the [`RuntimeLimits`].
@@ -686,7 +682,13 @@ impl Context {
 
     /// Swaps the currently active realm with `realm`.
     pub(crate) fn swap_realm(&mut self, realm: &mut Realm) {
-        std::mem::swap(&mut self.vm.frame_mut().realm, realm);
+        let slot = &mut self.vm.frame_mut().realm;
+        // The same realm on both sides: nothing to swap, and nothing to count.
+        if **slot == *realm {
+            return;
+        }
+        let old = slot.replace(realm.clone());
+        *realm = old;
     }
 
     /// Increment and get the parser identifier.
@@ -895,7 +897,7 @@ impl Context {
         // 1. If the execution context stack is empty, return null.
         // 2. Let ec be the topmost execution context on the execution context stack whose ScriptOrModule component is not null.
         // 3. If no such execution context exists, return null. Otherwise, return ec's ScriptOrModule.
-        if let Some(active_runnable) = &self.vm.frame().active_runnable {
+        if let Some(active_runnable) = &*self.vm.frame().active_runnable {
             return Some(active_runnable.clone());
         }
 
@@ -1373,17 +1375,23 @@ where
 
 /// Stops what a [`Context`] is running, from any thread; see [`Context::interrupt_handle`].
 #[derive(Debug, Clone)]
-pub struct InterruptHandle(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct InterruptHandle(std::sync::Arc<crate::vm::sampling::Requests>);
 
 impl InterruptHandle {
     /// Asks the context to stop: what it is running throws at its next loop iteration or call.
     /// Asked while nothing runs, it stops the next thing that does.
     pub fn interrupt(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.0.flags.fetch_or(
+            crate::vm::sampling::INTERRUPT,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Withdraws a request not yet acted on.
     pub fn clear(&self) {
-        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.0.flags.fetch_and(
+            !crate::vm::sampling::INTERRUPT,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 }

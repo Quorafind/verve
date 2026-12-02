@@ -140,6 +140,11 @@ impl SharedShape {
     pub fn prototype(&self) -> JsPrototype {
         self.inner.prototype.clone()
     }
+    /// The prototype of the shape, without cloning it.
+    pub(crate) fn prototype_ref(&self) -> Option<&JsObject> {
+        self.inner.prototype.as_ref()
+    }
+
     /// Get the property this [`SharedShape`] refers to.
     pub(crate) fn property(&self) -> (PropertyKey, Slot) {
         let inner = self.property_table().inner().borrow();
@@ -455,6 +460,26 @@ impl SharedShape {
         property_table.keys_cloned_n(self.property_count())
     }
 
+    /// Appends enumerable string keys in insertion order.
+    pub(crate) fn collect_enumerable_string_keys(&self, out: &mut Vec<crate::JsString>) {
+        let count = self.property_count();
+        if count == 0 {
+            return;
+        }
+        let property_table = self.property_table().inner().borrow();
+        property_table.collect_enumerable_string_keys_n(count, out);
+    }
+
+    /// Returns whether this shape contains any enumerable string property.
+    pub(crate) fn has_enumerable_string_key(&self) -> bool {
+        let count = self.property_count();
+        if count == 0 {
+            return false;
+        }
+        let property_table = self.property_table().inner().borrow();
+        property_table.has_enumerable_string_key_n(count)
+    }
+
     /// Returns a new [`UniqueShape`] with the properties of the [`SharedShape`].
     pub(crate) fn to_unique(&self) -> UniqueShape {
         UniqueShape::new(
@@ -481,7 +506,6 @@ pub(crate) struct WeakSharedShape {
 
 impl WeakSharedShape {
     /// Whether this is a weak reference to `shape`.
-    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn points_to(&self, shape: &SharedShape) -> bool {
         self.inner.points_to(&shape.inner)

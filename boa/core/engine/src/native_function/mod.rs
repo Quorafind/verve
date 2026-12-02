@@ -305,6 +305,18 @@ impl NativeFunction {
         }
     }
 
+    /// The function pointer backing this `NativeFunction`, or `None` for a closure.
+    ///
+    /// Two builtins built from the same function item compare equal, which is how an optimized
+    /// path tells an untouched intrinsic apart from one a script replaced.
+    #[must_use]
+    pub(crate) const fn as_fn_ptr(&self) -> Option<NativeFunctionPointer> {
+        match &self.inner {
+            Inner::PointerFn(f) => Some(*f),
+            Inner::Closure(_) => None,
+        }
+    }
+
     /// Converts this `NativeFunction` into a `JsFunction` without setting its name or length.
     ///
     /// Useful to create functions that will only be used once, such as callbacks.
@@ -312,6 +324,78 @@ impl NativeFunction {
     pub fn to_js_function(self, realm: &Realm) -> JsFunction {
         FunctionObjectBuilder::new(realm, self).build()
     }
+}
+
+const NATIVE_FUNCTION_CALL_FN: fn(
+    &JsObject,
+    usize,
+    &mut InternalMethodCallContext<'_>,
+) -> JsResult<CallValue> = native_function_call;
+
+/// Whether `vtable` dispatches `[[Call]]` directly to [`native_function_call`].
+#[inline]
+pub(crate) fn is_native_function_call(vtable: &'static InternalObjectMethods) -> bool {
+    std::ptr::fn_addr_eq(vtable.__call__, NATIVE_FUNCTION_CALL_FN)
+}
+
+/// Invokes a [`NativeFunctionObject`] directly with borrowed `this` and `args` slices, avoiding
+/// round-tripping arguments through `context.vm.stack` and skipping `swap_realm` when the target
+/// realm already matches the active realm.
+pub(crate) fn call_native_direct(
+    obj: &JsObject,
+    this: &JsValue,
+    args: &[JsValue],
+    native_source_info: crate::vm::NativeSourceInfo,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    // We technically don't need this since native functions don't push any new frames to the
+    // vm, but we'll eventually have to combine the native stack with the vm stack.
+    context.check_runtime_limits()?;
+
+    let (function, name, is_constructor, mut realm_to_swap) = {
+        let native = obj
+            .downcast_ref::<NativeFunctionObject>()
+            .expect("the object should be a native function object");
+        let swap = native
+            .realm
+            .as_ref()
+            .filter(|r| *r != context.realm())
+            .cloned();
+        (
+            native.f.clone(),
+            native.name.clone(),
+            native.constructor.is_some(),
+            swap,
+        )
+    };
+
+    let pc = context.vm.frame().pc;
+    context
+        .vm
+        .shadow_stack
+        .push_native(pc, name, native_source_info);
+
+    if let Some(ref mut swap) = realm_to_swap {
+        context.swap_realm(swap);
+    }
+    let prev_active = context.vm.native_active_function.replace(obj.clone());
+
+    let result = if is_constructor {
+        function.call(&JsValue::undefined(), args, context)
+    } else {
+        function.call(this, args, context)
+    }
+    .map_err(|err| err.inject_realm(context.realm().clone()));
+    context.sample_native_return();
+
+    context.vm.native_active_function = prev_active;
+    if let Some(ref mut swap) = realm_to_swap {
+        context.swap_realm(swap);
+    }
+
+    context.vm.shadow_stack.pop();
+
+    result
 }
 
 /// Call this object.
@@ -331,47 +415,10 @@ pub(crate) fn native_function_call(
         .calling_convention_pop_arguments(argument_count);
     let _func = context.vm.stack.pop();
     let this = context.vm.stack.pop();
-
-    // We technically don't need this since native functions don't push any new frames to the
-    // vm, but we'll eventually have to combine the native stack with the vm stack.
-    context.check_runtime_limits()?;
-    let this_function_object = obj.clone();
-
-    let NativeFunctionObject {
-        f: function,
-        name,
-        constructor,
-        realm,
-    } = obj
-        .downcast_ref::<NativeFunctionObject>()
-        .expect("the object should be a native function object")
-        .clone();
-
-    let pc = context.vm.frame().pc;
     let native_source_info = context.native_source_info();
-    context
-        .vm
-        .shadow_stack
-        .push_native(pc, name, native_source_info);
 
-    let mut realm = realm.unwrap_or_else(|| context.realm().clone());
-
-    context.swap_realm(&mut realm);
-    context.vm.native_active_function = Some(this_function_object);
-
-    let result = if constructor.is_some() {
-        function.call(&JsValue::undefined(), &args, context)
-    } else {
-        function.call(&this, &args, context)
-    }
-    .map_err(|err| err.inject_realm(context.realm().clone()));
-
-    context.vm.native_active_function = None;
-    context.swap_realm(&mut realm);
-
-    context.vm.shadow_stack.pop();
-
-    context.vm.stack.push(result?);
+    let result = call_native_direct(obj, &this, &args, native_source_info, context)?;
+    context.vm.stack.push(result);
 
     Ok(CallValue::Complete)
 }
@@ -447,6 +494,7 @@ fn native_function_construct(
                 }
             }
         });
+    context.sample_native_return();
 
     context.vm.native_active_function = None;
     context.swap_realm(&mut realm);

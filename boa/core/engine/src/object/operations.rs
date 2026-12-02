@@ -1,4 +1,4 @@
-use super::internal_methods::InternalMethodPropertyContext;
+use super::internal_methods::{InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS};
 use crate::js_error;
 use crate::value::JsVariant;
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
     },
     context::intrinsics::{StandardConstructor, StandardConstructors},
     error::JsNativeError,
-    native_function::NativeFunctionObject,
+    native_function::{NativeFunctionObject, call_native_direct, is_native_function_call},
     object::{CONSTRUCTOR, JsObject, PROTOTYPE, PrivateElement, PrivateName},
     property::{PropertyDescriptor, PropertyDescriptorBuilder, PropertyKey, PropertyNameKind},
     realm::Realm,
@@ -397,6 +397,12 @@ impl JsObject {
         // 1. Assert: Type(O) is Object.
         // 2. Assert: IsPropertyKey(P) is true.
         // 3. Let desc be ? O.[[GetOwnProperty]](P).
+        if std::ptr::fn_addr_eq(
+            self.vtable().__get_own_property__,
+            ORDINARY_INTERNAL_METHODS.__get_own_property__,
+        ) {
+            return Ok(self.borrow().properties.contains_key(&key));
+        }
         let desc =
             self.__get_own_property__(&key, &mut InternalMethodPropertyContext::new(context))?;
         // 4. If desc is undefined, return false.
@@ -436,6 +442,16 @@ impl JsObject {
         // SKIP: 2. If IsCallable(F) is false, throw a TypeError exception.
         // NOTE(HalidOdat): For object's that are not callable we implement a special __call__ internal method
         //                  that throws on call.
+
+        if is_native_function_call(self.vtable()) {
+            return call_native_direct(
+                self,
+                this,
+                args,
+                crate::vm::NativeSourceInfo::caller(),
+                context,
+            );
+        }
 
         context.vm.stack.push(this.clone()); // this
         context.vm.stack.push(self.clone()); // func
@@ -1271,20 +1287,33 @@ impl JsObject {
         constructor: &Self,
         context: &mut Context,
     ) -> JsResult<()> {
-        let constructor_function = constructor
-            .downcast_ref::<OrdinaryFunction>()
-            .js_expect("class constructor must be function object")?;
+        // The lists are copied so that the constructor is not borrowed while the initializers run:
+        // an initializer may write to the class (`static count`), and `O` may be the class itself.
+        let (methods, fields) = {
+            let constructor_function = constructor
+                .downcast_ref::<OrdinaryFunction>()
+                .js_expect("class constructor must be function object")?;
+            if constructor_function.get_private_methods().is_empty()
+                && constructor_function.get_fields().is_empty()
+            {
+                return Ok(());
+            }
+            (
+                constructor_function.get_private_methods().to_vec(),
+                constructor_function.get_fields().to_vec(),
+            )
+        };
 
         // 1. Let methods be the value of constructor.[[PrivateMethods]].
         // 2. For each PrivateElement method of methods, do
-        for (name, method) in constructor_function.get_private_methods() {
+        for (name, method) in &methods {
             // a. Perform ? PrivateMethodOrAccessorAdd(O, method).
             self.private_method_or_accessor_add(name, method, context)?;
         }
 
         // 3. Let fields be the value of constructor.[[Fields]].
         // 4. For each element fieldRecord of fields, do
-        for field_record in constructor_function.get_fields() {
+        for field_record in &fields {
             // a. Perform ? DefineField(O, fieldRecord).
             self.define_field(field_record, context)?;
         }
@@ -1414,6 +1443,14 @@ impl JsValue {
             JsNativeError::typ().with_message("cannot create list from a primitive")
         })?;
 
+        if element_types.is_empty()
+            && let Some((borrowed, _)) = Array::plain_dense_array_like(&obj, context)
+        {
+            return Ok(crate::builtins::array::fast::copy_dense_to_vec(
+                &borrowed.properties().indexed_properties,
+            ));
+        }
+
         // 3. Let len be ? LengthOfArrayLike(obj).
         let len = obj.length_of_array_like(context)?;
 
@@ -1504,10 +1541,14 @@ impl JsValue {
         };
 
         // 2. If C has a [[BoundTargetFunction]] internal slot, then
-        if let Some(bound_function) = function.downcast_ref::<BoundFunction>() {
+        // The target is read first: `InstanceofOperator` runs user code that may write to `C`.
+        let bound_target = function
+            .downcast_ref::<BoundFunction>()
+            .map(|bound_function| bound_function.target_function().clone());
+        if let Some(bc) = bound_target {
             // a. Let BC be C.[[BoundTargetFunction]].
             // b. Return ? InstanceofOperator(O, BC).
-            return object.instance_of(&bound_function.target_function().clone().into(), context);
+            return object.instance_of(&bc.into(), context);
         }
 
         let Some(mut object) = object.as_object() else {

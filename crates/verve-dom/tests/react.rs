@@ -1,6 +1,11 @@
 //! React 18 and react-dom 18, unmodified from npm (`tests/fixtures/node_modules`), rendering
 //! into the document and answering what a person does through the input interface.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers outside a `#[test]` build fixtures; a failure there is the test failing"
+)]
+
 mod common;
 
 use std::path::PathBuf;
@@ -47,7 +52,7 @@ fn create_root_renders_state_effects_lists_and_conditions() {
         let app = page.find("#app");
         let snapshot = page.document.snapshot();
         assert_eq!(snapshot.style(app, "padding-left"), Some("4px"));
-        assert_eq!(snapshot.style(app, "color"), Some("red"));
+        assert_eq!(snapshot.style(app, "color"), Some("rgb(255, 0, 0)"));
         assert!(page.find("#maybe") > 0);
         assert_eq!(page.console(), "");
     });

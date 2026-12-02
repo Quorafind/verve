@@ -1,32 +1,24 @@
 //! Cryptography: the web's `crypto` (`getRandomValues`, `randomUUID`, `crypto.subtle`) and
-//! Node's `crypto` module, both on RustCrypto's crates — digests, HMAC, PBKDF2, HKDF, scrypt and
-//! AES — and the system's randomness.
-//!
-//! What plugins do with it is mostly three things: hash text (`createHash('sha256')`, `md5` for
-//! a cache key), make random ids, and encrypt notes for sync — AES-GCM through `crypto.subtle`
-//! with a key derived from a passphrase by PBKDF2 (Meld Encrypt, Self-hosted LiveSync, Remotely
-//! Save). Those are here whole. Of AES's modes, GCM, CBC, CTR, ECB and the key wrap are written
-//! here over the block cipher itself, so each can be fed a piece at a time as Node's ciphers
-//! are, and GCM takes any length of IV and of tag.
-//!
-//! Public-key cryptography — RSA, elliptic curves, Ed25519 — is not here: asking for it answers
-//! a `NotSupportedError` (web) or throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` (Node).
+//! Node's `crypto` module — hashes, HMAC, PBKDF2, HKDF, scrypt, AES (GCM/CBC/CTR/ECB/KW),
+//! RSA (generate, PKCS#1 v1.5, PSS, OAEP), ECDSA/ECDH (P-256, P-384), Ed25519, and X25519.
 
-use std::cell::RefCell;
-
+mod keys;
+mod node_asym;
+mod ops;
+pub mod primitives;
+mod subtle_asym;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use boa_engine::{
     Context, Finalize, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    Trace, js_string,
-    native_function::NativeFunctionPointer,
-    object::builtins::{JsArray, JsUint8Array},
+    Trace, js_string, native_function::NativeFunctionPointer, object::builtins::JsUint8Array,
 };
 use ghash::universal_hash::UniversalHash;
 use sha2::digest::DynDigest;
+use std::cell::RefCell;
 
 use crate::native::{
-    arg, array, closure, coded_error, function, get, hidden, js_text, methods, object, text_of,
-    type_error,
+    arg, arg_text, array, closure, coded_error, function, get, hidden, js_text, methods, object,
+    text_of, type_error,
 };
 
 // ─── Randomness ─────────────────────────────────────────────────────────────────────────────
@@ -41,7 +33,7 @@ fn random_uuid() -> String {
     let mut b = random_bytes(16);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    let hex = to_hex(&b);
+    let hex = crate::encoding::hex(&b);
     format!(
         "{}-{}-{}-{}-{}",
         &hex[0..8],
@@ -97,10 +89,6 @@ fn fill_random(
 }
 
 // ─── Text and bytes ─────────────────────────────────────────────────────────────────────────
-
-fn to_hex(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 fn from_hex(text: &str) -> Vec<u8> {
     text.as_bytes()
@@ -160,7 +148,7 @@ fn bytes_out(bytes: Vec<u8>, encoding: &JsValue, context: &mut Context) -> JsRes
     let encoding = text_of(encoding, context)?.to_ascii_lowercase();
     let text = match encoding.as_str() {
         "buffer" => return crate::encoding::make_buffer(context, bytes),
-        "hex" => to_hex(&bytes),
+        "hex" => crate::encoding::hex(&bytes),
         "base64" => crate::encoding::base64(&bytes, false),
         "base64url" => crate::encoding::base64(&bytes, true),
         "latin1" | "binary" => bytes.iter().map(|b| char::from(*b)).collect(),
@@ -937,7 +925,10 @@ fn jwk_alg(alg: KeyAlg, length: usize) -> Option<String> {
 
 /// `importKey(format, keyData, algorithm, extractable, usages)`, done now.
 fn import_key(args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let format = text_of(&arg(args, 0), context)?;
+    if subtle_asym::is_asym_alg_name(&algorithm_name(&arg(args, 2), context)?) {
+        return subtle_asym::import_key(args, context);
+    }
+    let format = arg_text(args, 0, context)?;
     let alg = key_alg(&arg(args, 2), context)?;
     let extractable = arg(args, 3).to_boolean();
     let usages = usages_of(&arg(args, 4), context)?;
@@ -980,6 +971,9 @@ fn import_key(args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
 }
 
 fn export_key(format: &str, key: &JsValue, context: &mut Context) -> JsResult<JsValue> {
+    if subtle_asym::is_asym_crypto_key(key) {
+        return subtle_asym::export_key(format, key, context);
+    }
     let object = key
         .as_object()
         .ok_or_else(|| type_error("exportKey: not a CryptoKey"))?;
@@ -1222,11 +1216,14 @@ const SUBTLE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     }),
     subtle_method!("importKey", 5, import_key),
     subtle_method!("exportKey", 2, |args, cx| {
-        let format = text_of(&arg(args, 0), cx)?;
+        let format = arg_text(args, 0, cx)?;
         export_key(&format, &arg(args, 1), cx)
     }),
     subtle_method!("generateKey", 3, |args, cx| {
         let algorithm = arg(args, 0);
+        if subtle_asym::is_asym_alg_name(&algorithm_name(&algorithm, cx)?) {
+            return subtle_asym::generate_key(args, cx);
+        }
         let alg = key_alg(&algorithm, cx)?;
         let length = key_length(&algorithm, alg, cx)?;
         let usages = usages_of(&arg(args, 2), cx)?;
@@ -1239,31 +1236,55 @@ const SUBTLE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         )
     }),
     subtle_method!("deriveBits", 3, |args, cx| {
+        if let Some(out) = subtle_asym::try_derive_bits(args, cx)? {
+            return Ok(out);
+        }
         let bits = arg(args, 2).to_number(cx)? as usize;
-        let bytes = derive_bits(&arg(args, 0), &arg(args, 1), bits, "deriveBits", cx)?;
-        array_buffer(bytes, cx)
+        array_buffer(
+            derive_bits(&arg(args, 0), &arg(args, 1), bits, "deriveBits", cx)?,
+            cx,
+        )
     }),
     subtle_method!("deriveKey", 5, |args, cx| {
         let target = arg(args, 2);
         let alg = key_alg(&target, cx)?;
         let length = key_length(&target, alg, cx)?;
-        let bytes = derive_bits(&arg(args, 0), &arg(args, 1), length * 8, "deriveKey", cx)?;
-        let usages = usages_of(&arg(args, 4), cx)?;
-        make_key(alg, bytes, arg(args, 3).to_boolean(), usages, cx)
+        let base_key = arg(args, 1);
+        let bytes = if subtle_asym::is_asym_crypto_key(&base_key) {
+            subtle_asym::derive_bits(&arg(args, 0), &base_key, Some(length * 8), "deriveKey", cx)?
+        } else {
+            derive_bits(&arg(args, 0), &base_key, length * 8, "deriveKey", cx)?
+        };
+        make_key(
+            alg,
+            bytes,
+            arg(args, 3).to_boolean(),
+            usages_of(&arg(args, 4), cx)?,
+            cx,
+        )
     }),
     subtle_method!("encrypt", 3, |args, cx| {
+        if subtle_asym::is_asym_crypto_key(&arg(args, 1)) {
+            return subtle_asym::encrypt(args, cx);
+        }
         let data = crate::encoding::bytes_of(&arg(args, 2), cx)?
             .ok_or_else(|| type_error("encrypt: the data is not a BufferSource"))?;
         let out = aes_crypt(&arg(args, 0), &arg(args, 1), &data, true, cx)?;
         array_buffer(out, cx)
     }),
     subtle_method!("decrypt", 3, |args, cx| {
+        if subtle_asym::is_asym_crypto_key(&arg(args, 1)) {
+            return subtle_asym::decrypt(args, cx);
+        }
         let data = crate::encoding::bytes_of(&arg(args, 2), cx)?
             .ok_or_else(|| type_error("decrypt: the data is not a BufferSource"))?;
         let out = aes_crypt(&arg(args, 0), &arg(args, 1), &data, false, cx)?;
         array_buffer(out, cx)
     }),
     subtle_method!("sign", 3, |args, cx| {
+        if subtle_asym::is_asym_crypto_key(&arg(args, 1)) {
+            return subtle_asym::sign(args, cx);
+        }
         let name = algorithm_name(&arg(args, 0), cx)?;
         let (alg, secret) = key_for(&arg(args, 1), "sign", cx)?;
         same_alg(&name, alg, cx)?;
@@ -1275,6 +1296,9 @@ const SUBTLE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         array_buffer(Mac::once(hash, &secret, &data), cx)
     }),
     subtle_method!("verify", 4, |args, cx| {
+        if subtle_asym::is_asym_crypto_key(&arg(args, 1)) {
+            return subtle_asym::verify(args, cx);
+        }
         let name = algorithm_name(&arg(args, 0), cx)?;
         let (alg, secret) = key_for(&arg(args, 1), "verify", cx)?;
         same_alg(&name, alg, cx)?;
@@ -1288,7 +1312,7 @@ const SUBTLE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         Ok(same_bytes(&Mac::once(hash, &secret, &data), &signature).into())
     }),
     subtle_method!("wrapKey", 4, |args, cx| {
-        let format = text_of(&arg(args, 0), cx)?;
+        let format = arg_text(args, 0, cx)?;
         let exported = export_key(&format, &arg(args, 1), cx)?;
         let bytes = if format == "jwk" {
             let json = cx.intrinsics().objects().json();
@@ -1316,7 +1340,7 @@ const SUBTLE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         array_buffer(out, cx)
     }),
     subtle_method!("unwrapKey", 7, |args, cx| {
-        let format = text_of(&arg(args, 0), cx)?;
+        let format = arg_text(args, 0, cx)?;
         let wrapped = crate::encoding::bytes_of(&arg(args, 1), cx)?
             .ok_or_else(|| type_error("unwrapKey: the data is not a BufferSource"))?;
         let algorithm = arg(args, 3);
@@ -1760,7 +1784,7 @@ fn create_cipher(
     prototype: &JsObject,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let name = text_of(&arg(args, 0), context)?;
+    let name = arg_text(args, 0, context)?;
     let (size, mode) = cipher_named(&name)
         .ok_or_else(|| coded_error(context, "Invalid cipher type", "ERR_CRYPTO_UNKNOWN_CIPHER"))?;
     let key = key_bytes(&arg(args, 1), &JsValue::undefined(), context)?;
@@ -1955,27 +1979,8 @@ fn make_secret(bytes: Vec<u8>, context: &mut Context) -> JsResult<JsValue> {
 }
 
 const KEY_OBJECT_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
-    ("export", 1, |this, args, cx| {
-        let bytes = secret_of(this).ok_or_else(|| type_error("not a KeyObject"))?;
-        let format = get(&arg(args, 0), "format", cx)?;
-        if crate::print(&format) == "jwk" {
-            let jwk = object(cx);
-            jwk.set(js_string!("kty"), js_text("oct"), false, cx)?;
-            jwk.set(
-                js_string!("k"),
-                js_text(&crate::encoding::base64(&bytes, true)),
-                false,
-                cx,
-            )?;
-            return Ok(jwk.into());
-        }
-        crate::encoding::make_buffer(cx, bytes)
-    }),
-    ("equals", 1, |this, args, _| {
-        let a = secret_of(this).unwrap_or_default();
-        let b = secret_of(&arg(args, 0));
-        Ok(b.is_some_and(|b| same_bytes(&a, &b)).into())
-    }),
+    ("export", 1, node_asym::key_object_export),
+    ("equals", 1, node_asym::key_object_equals),
 ];
 
 // ─── Node's crypto: the module ──────────────────────────────────────────────────────────────
@@ -2274,7 +2279,7 @@ const CRYPTO_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
         let names: Vec<JsValue> = CIPHERS.iter().map(|n| js_text(n)).collect();
         Ok(array(cx, names))
     }),
-    ("getCurves", 0, |_, _, cx| Ok(JsArray::new(cx)?.into())),
+    ("getCurves", 0, node_asym::get_curves),
     ("getFips", 0, |_, _, _| Ok(0.into())),
     ("setFips", 1, |_, _, _| Ok(JsValue::undefined())),
     ("setEngine", 2, |_, _, _| Ok(JsValue::undefined())),
@@ -2284,7 +2289,7 @@ const CRYPTO_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
         make_secret(bytes, cx)
     }),
     ("generateKeySync", 2, |_, args, cx| {
-        let kind = text_of(&arg(args, 0), cx)?;
+        let kind = arg_text(args, 0, cx)?;
         let length = number_member(&arg(args, 1), "length", cx)?.unwrap_or(0.) as usize;
         if !matches!(kind.as_str(), "hmac" | "aes") || length == 0 || !length.is_multiple_of(8) {
             return Err(coded_error(
@@ -2297,7 +2302,7 @@ const CRYPTO_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
     }),
     ("generateKey", 3, |_, args, cx| {
         let callback = arg(args, 2);
-        let kind = text_of(&arg(args, 0), cx)?;
+        let kind = arg_text(args, 0, cx)?;
         let length = number_member(&arg(args, 1), "length", cx)?.unwrap_or(0.) as usize;
         let outcome =
             if matches!(kind.as_str(), "hmac" | "aes") && length > 0 && length.is_multiple_of(8) {
@@ -2311,23 +2316,21 @@ const CRYPTO_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
             };
         answer_later(&callback, outcome, cx)
     }),
-    ("createPublicKey", 1, unsupported),
-    ("createPrivateKey", 1, unsupported),
-    ("createSign", 2, unsupported),
-    ("createVerify", 2, unsupported),
-    ("sign", 4, unsupported),
-    ("verify", 5, unsupported),
-    ("generateKeyPair", 3, unsupported),
-    ("generateKeyPairSync", 2, unsupported),
-    ("publicEncrypt", 2, unsupported),
-    ("privateDecrypt", 2, unsupported),
+    ("createPublicKey", 1, node_asym::create_public_key),
+    ("createPrivateKey", 1, node_asym::create_private_key),
+    ("sign", 4, node_asym::one_shot_sign),
+    ("verify", 5, node_asym::one_shot_verify),
+    ("generateKeyPair", 3, node_asym::generate_key_pair),
+    ("generateKeyPairSync", 2, node_asym::generate_key_pair_sync),
+    ("publicEncrypt", 2, node_asym::public_encrypt),
+    ("privateDecrypt", 2, node_asym::private_decrypt),
     ("privateEncrypt", 2, unsupported),
     ("publicDecrypt", 2, unsupported),
-    ("createECDH", 1, unsupported),
+    ("createECDH", 1, node_asym::create_ecdh),
     ("createDiffieHellman", 2, unsupported),
     ("createDiffieHellmanGroup", 1, unsupported),
     ("getDiffieHellman", 1, unsupported),
-    ("diffieHellman", 1, unsupported),
+    ("diffieHellman", 1, node_asym::diffie_hellman),
     ("generatePrime", 3, unsupported),
     ("generatePrimeSync", 2, unsupported),
     ("checkPrime", 3, unsupported),
@@ -2424,22 +2427,15 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         |_, args, prototype, cx| create_cipher(args, false, prototype, cx),
     )?;
 
+    node_asym::install_classes(context, &module)?;
+
     let (key_object, _) = crate::native::class(
         context,
         crate::native::ClassSpec {
             name: "KeyObject",
             init: |_, _, _| Err(type_error("Illegal constructor")),
             methods: KEY_OBJECT_METHODS,
-            statics: &[("from", 1, |_, args, cx| {
-                let key = arg(args, 0);
-                let bytes = key
-                    .as_object()
-                    .and_then(|o| o.downcast_ref::<KeyData>().map(|d| d.bytes.clone()))
-                    .ok_or_else(|| {
-                        type_error("The \"key\" argument must be an instance of CryptoKey")
-                    })?;
-                make_secret(bytes, cx)
-            })],
+            statics: &[("from", 1, node_asym::key_object_from)],
             ..Default::default()
         },
     )?;
@@ -2499,7 +2495,7 @@ mod tests {
         let key = from_hex("00112233445566778899aabbccddeeff");
         let wrapped = key_wrap(&kek, &key).unwrap();
         assert_eq!(
-            to_hex(&wrapped),
+            crate::encoding::hex(&wrapped),
             "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5"
         );
         assert_eq!(key_unwrap(&kek, &wrapped).unwrap(), key);
@@ -2516,7 +2512,7 @@ mod tests {
         let aad = from_hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
         let sealed = gcm_seal(&key, &iv, &aad, &plain, 16).unwrap();
         assert_eq!(
-            to_hex(&sealed),
+            crate::encoding::hex(&sealed),
             "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47"
         );
         assert_eq!(gcm_open(&key, &iv, &aad, &sealed, 16).unwrap(), plain);
@@ -2526,7 +2522,7 @@ mod tests {
         );
         let sealed = gcm_seal(&key, &iv, &aad, &plain, 16).unwrap();
         assert_eq!(
-            to_hex(&sealed[sealed.len() - 16..]),
+            crate::encoding::hex(&sealed[sealed.len() - 16..]),
             "619cc5aefffe0bfa462af43c1699d050"
         );
     }

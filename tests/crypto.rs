@@ -254,7 +254,7 @@ fn subtle_encrypts_with_a_passphrase_as_sync_plugins_do() {
             out.push(String(wrapped.byteLength));
             const unwrapped = await subtle.unwrapKey('raw', wrapped, kek, 'AES-KW', 'AES-CBC', true, ['decrypt']);
             out.push(hex(await subtle.exportKey('raw', unwrapped)) === hex(await subtle.exportKey('raw', aes)) ? 'same key' : 'different');
-            try { await subtle.generateKey({ name: 'RSA-OAEP' }, true, ['encrypt']); } catch (e) { out.push(e.name) }
+            try { await subtle.generateKey({ name: 'UNSUPPORTED-ALG' }, true, ['encrypt']); } catch (e) { out.push(e.name) }
             exports.result = out;
         })().catch(e => { exports.result = ['failed: ' + e + ' ' + e.stack]; });
     "#);
