@@ -48,6 +48,10 @@ pub(crate) fn settle(tree: &mut BoxTree) -> Laid {
         tree.compute();
         laid = read(tree);
     }
+    if resolve_abs_vertical_auto_margins(tree, &laid) {
+        tree.compute();
+        laid = read(tree);
+    }
     if scale_ratio_heights(tree, &laid) {
         tree.compute();
         laid = read(tree);
@@ -337,6 +341,77 @@ fn resolve_percent_padding(tree: &mut BoxTree, laid: &Laid) -> bool {
         }
         if let Some(share) = shares[1] {
             style.padding.bottom = length(share * basis);
+        }
+        if style != *current {
+            changed |= tree.taffy.set_style(node.taffy, style).is_ok();
+        }
+    }
+    changed
+}
+
+/// Taffy's block layout ignores `margin-top: auto` / `margin-bottom: auto` on an out-of-flow box
+/// even when both `top` and `bottom` insets are definite (CSS 2.1 §10.6.4). Resolve those vertical
+/// auto margins against the containing block's padding-box height so `top: 0; bottom: 0; margin: auto`
+/// centres vertically. Answers whether any box changed.
+fn resolve_abs_vertical_auto_margins(tree: &mut BoxTree, laid: &Laid) -> bool {
+    let resolve_lpa = |dim: taffy::LengthPercentageAuto, basis: f32| -> f32 {
+        let raw = dim.into_raw();
+        if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+            raw.value()
+        } else if raw.tag() == taffy::CompactLength::PERCENT_TAG {
+            raw.value() * basis
+        } else {
+            0.
+        }
+    };
+    let mut changed = false;
+    for (index, node) in tree.boxes.iter().enumerate() {
+        if !node.props.position.is_out_of_flow()
+            || node
+                .parent
+                .is_some_and(|p| tree.boxes[p].props.display.is_flex_or_grid())
+        {
+            continue;
+        }
+        let Ok(current) = tree.taffy.style(node.taffy) else {
+            continue;
+        };
+        if current.inset.top.is_auto()
+            || current.inset.bottom.is_auto()
+            || (!current.margin.top.is_auto() && !current.margin.bottom.is_auto())
+        {
+            continue;
+        }
+        let (cb_w, cb_h) = node.parent.map_or(tree.viewport, |parent| {
+            let [bt, br, bb, bl] = laid.border[parent];
+            (
+                (laid.size[parent][0] - bl - br).max(0.),
+                (laid.size[parent][1] - bt - bb).max(0.),
+            )
+        });
+        let top_in = resolve_lpa(current.inset.top, cb_h);
+        let bottom_in = resolve_lpa(current.inset.bottom, cb_h);
+        let top_auto = current.margin.top.is_auto();
+        let bottom_auto = current.margin.bottom.is_auto();
+        let fixed_margin = if top_auto {
+            0.
+        } else {
+            resolve_lpa(current.margin.top, cb_w)
+        } + if bottom_auto {
+            0.
+        } else {
+            resolve_lpa(current.margin.bottom, cb_w)
+        };
+        let free = cb_h - top_in - bottom_in - laid.size[index][1] - fixed_margin;
+        let mut style = current.clone();
+        match (top_auto, bottom_auto) {
+            (true, true) => {
+                style.margin.top = length(free / 2.);
+                style.margin.bottom = length(free / 2.);
+            }
+            (true, false) => style.margin.top = length(free),
+            (false, true) => style.margin.bottom = length(free),
+            (false, false) => continue,
         }
         if style != *current {
             changed |= tree.taffy.set_style(node.taffy, style).is_ok();

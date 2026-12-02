@@ -393,9 +393,10 @@ impl Painter<'_> {
             return;
         }
         let around = around(tree, self.laid, self.placed, index);
-        let Some(bounds) = visible_part(rect, clips_in_frame(&around)) else {
+        let visible = visible_part(rect, clips_in_frame(&around));
+        if visible.is_none() && node.props.paint.shadows.is_empty() {
             return;
-        };
+        }
         self.open_around(&around);
         let paint = &node.props.paint;
         let background = if self.canvas_from == Some(index) {
@@ -423,7 +424,9 @@ impl Painter<'_> {
         if paint.outline.is_some() {
             self.outlines.push(index);
         }
-        if node.props.input.pointer_events {
+        if node.props.input.pointer_events
+            && let Some(bounds) = visible
+        {
             self.items.push(PaintItem::Hitbox {
                 node: node.pseudo_of.unwrap_or(node.node),
                 bounds,

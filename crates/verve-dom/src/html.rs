@@ -92,7 +92,15 @@ pub enum Context {
 /// Reads `markup` into `parent`, after what is already there, as `innerHTML` does.
 pub fn parse_into(dom: &mut Dom, parent: NodeId, markup: &str) {
     let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
-    parse(dom, parent, markup, Context::Fragment);
+    parse_with_context(dom, parent, parent, markup, Context::Fragment);
+}
+
+/// Reads `markup` into `parent` using `context_element` for the initial namespace and tag
+/// (HTML fragment parsing: `svg.innerHTML = '<path .../><path .../>'` parses in the SVG
+/// namespace so self-closing foreign tags close instead of nesting).
+pub fn parse_fragment(dom: &mut Dom, parent: NodeId, context_element: NodeId, markup: &str) {
+    let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
+    parse_with_context(dom, parent, context_element, markup, Context::Fragment);
 }
 
 /// Same, for a fragment whose scripts run when it is put in a page (a range's contextual
@@ -231,8 +239,8 @@ struct Open {
     namespace: Namespace,
 }
 
-fn open_stack(dom: &Dom, parent: NodeId) -> Vec<Open> {
-    let parent_namespace = dom.get(parent).map_or(Namespace::Html, |n| {
+fn open_stack(dom: &Dom, parent: NodeId, context_element: NodeId) -> Vec<Open> {
+    let parent_namespace = dom.get(context_element).map_or(Namespace::Html, |n| {
         if n.is_element() {
             n.namespace
         } else {
@@ -242,7 +250,7 @@ fn open_stack(dom: &Dom, parent: NodeId) -> Vec<Open> {
     vec![Open {
         id: parent,
         tag: dom
-            .get(parent)
+            .get(context_element)
             .and_then(|n| n.tag())
             .unwrap_or("")
             .to_owned(),
@@ -269,7 +277,17 @@ struct Parser {
 }
 
 fn parse(dom: &mut Dom, parent: NodeId, markup: &str, context: Context) {
-    let mut parser = Parser::new(dom, parent, context);
+    parse_with_context(dom, parent, parent, markup, context);
+}
+
+fn parse_with_context(
+    dom: &mut Dom,
+    parent: NodeId,
+    context_element: NodeId,
+    markup: &str,
+    context: Context,
+) {
+    let mut parser = Parser::new_in(dom, parent, context_element, context);
     parser.scan(
         dom,
         markup,
@@ -282,8 +300,12 @@ fn parse(dom: &mut Dom, parent: NodeId, markup: &str, context: Context) {
 
 impl Parser {
     fn new(dom: &Dom, parent: NodeId, context: Context) -> Self {
+        Self::new_in(dom, parent, parent, context)
+    }
+
+    fn new_in(dom: &Dom, parent: NodeId, context_element: NodeId, context: Context) -> Self {
         Self {
-            stack: open_stack(dom, parent),
+            stack: open_stack(dom, parent, context_element),
             in_body: !matches!(context, Context::Document { .. }),
             context,
         }

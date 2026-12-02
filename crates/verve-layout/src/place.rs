@@ -472,6 +472,10 @@ pub(crate) enum Around {
 /// What box `index` is painted inside. The page is a frame without a clip.
 pub(crate) fn around(tree: &BoxTree, laid: &Laid, placed: &Placed, index: usize) -> Vec<Around> {
     let mut list = Vec::new();
+    if let Some(clip) = &tree.boxes[index].props.paint.clip_path {
+        let (rect, radii) = clip.clip_rect(placed.paint_rect[index]);
+        list.push(Around::Clip(rect, radii));
+    }
     let mut at = tree.boxes[index].parent;
     let mut reached_page = false;
     while let Some(ancestor) = at {
@@ -487,6 +491,10 @@ pub(crate) fn around(tree: &BoxTree, laid: &Laid, placed: &Placed, index: usize)
             }
             let (inner, radii) = padding_box(tree, laid, placed.paint_rect[ancestor], ancestor);
             list.push(Around::Clip(inner, radii));
+        }
+        if let Some(clip) = &node.props.paint.clip_path {
+            let (rect, radii) = clip.clip_rect(placed.paint_rect[ancestor]);
+            list.push(Around::Clip(rect, radii));
         }
         at = node.parent;
     }

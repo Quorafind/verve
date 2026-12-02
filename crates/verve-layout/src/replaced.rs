@@ -8,7 +8,7 @@ use verve_dom::{NodeId, Rect, Snapshot};
 
 use crate::display_list::{ImageKey, ObjectFit};
 use crate::images::{canvas_key, key_for_url};
-use crate::value::{Dim, Units, length_percent, pixels, words};
+use crate::value::{Dim, Units, length_percent, words};
 
 /// The picture a replaced element shows: an `<img>`'s, or a `<video>`'s poster.
 #[derive(Clone, Debug, PartialEq)]
@@ -128,23 +128,39 @@ fn value(word: &str, units: &Units) -> Option<Pos> {
     })
 }
 
-/// The edge-and-offset form of a position, `right 10px bottom 4px`.
+/// The edge-and-offset form of a position, `right 10px bottom 4px` or `right 0.7em top 50%`.
 fn edged(list: &[&str], units: &Units) -> Option<[Option<Pos>; 2]> {
     let mut out = [None; 2];
     let mut at = 0;
     while at < list.len() {
+        if list[at] == "center" {
+            let axis = usize::from(out[0].is_some());
+            out[axis] = Some(Pos::CENTER);
+            at += 1;
+            continue;
+        }
         let (axis, far) = edge(list[at])?;
         let offset = list
             .get(at + 1)
             .filter(|word| edge(word).is_none() && **word != "center");
-        let px = match offset {
-            Some(word) => pixels(word, units)?,
-            None => 0.,
+        let pos = match offset {
+            None => Pos {
+                percent: far,
+                px: 0.,
+            },
+            Some(word) => match length_percent(word, units)? {
+                Dim::Px(px) => Pos {
+                    percent: far,
+                    px: if far > 0. { -px } else { px },
+                },
+                Dim::Percent(p) => Pos {
+                    percent: if far > 0. { 1. - p } else { p },
+                    px: 0.,
+                },
+                Dim::Auto => return None,
+            },
         };
-        out[axis] = Some(Pos {
-            percent: far,
-            px: if far > 0. { -px } else { px },
-        });
+        out[axis] = Some(pos);
         at += 1 + usize::from(offset.is_some());
     }
     Some(out)
@@ -439,6 +455,18 @@ mod tests {
                 px: -4.
             }
         );
+        let pct_edge = position("right 10px top 50%", &u).expect("percent offset in 4-value");
+        assert_eq!(
+            pct_edge,
+            [
+                Pos {
+                    percent: 1.,
+                    px: -10.
+                },
+                Pos::CENTER
+            ]
+        );
+        assert_eq!(position("right 10px center", &u), Some(pct_edge));
         assert_eq!(position("1 2 3 4 5", &u), None);
     }
 

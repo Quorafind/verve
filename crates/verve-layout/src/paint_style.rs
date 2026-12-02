@@ -7,15 +7,15 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use verve_dom::Snapshot;
-use verve_dom::css::{Style, color_with};
+use verve_dom::css::{Style, color_with, length_calc};
+use verve_dom::{Rect, Snapshot};
 
 use crate::background::{Layer, read_layers};
 use crate::display_list::{Border, BorderLine, Fill, ImageKey, RasterSpec, Rgba, Shadow};
 use crate::gradient::{Gradient, gradient_line};
 use crate::mask::MaskStyle;
 use crate::shadow;
-use crate::value::{Dim, Units, length_percent, pixels, words};
+use crate::value::{Dim, Units, call_arguments, length_percent, pixels, words};
 
 /// Set in the `ImageKey` of a rasterised gradient.
 pub(crate) const RASTER_KEY_BIT: u64 = 1 << 63;
@@ -54,6 +54,97 @@ pub(crate) struct Outline {
     pub offset: f32,
 }
 
+/// A `clip-path: inset(top right bottom left [round radii])`, each side/radius stored as
+/// `(pixels, percent_fraction)` so `calc()` mixtures of length and percentage resolve against the
+/// box's final size.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClipInset {
+    sides: [(f32, f32); 4],
+    radii: [(f32, f32); 4],
+}
+
+impl ClipInset {
+    pub(crate) fn parse(text: &str, units: &Units) -> Option<Self> {
+        let inner = words(text)
+            .into_iter()
+            .find_map(|word| call_arguments(word, "inset"))?;
+        let tokens = words(inner);
+        let round_at = tokens
+            .iter()
+            .position(|word| word.eq_ignore_ascii_case("round"));
+        let side_tokens = round_at.map_or(&tokens[..], |at| &tokens[..at]);
+        if side_tokens.is_empty() || side_tokens.len() > 4 {
+            return None;
+        }
+        let read = |token: &str| {
+            let amount = length_calc(
+                token.trim(),
+                units.font_size,
+                units.root_font_size,
+                &units.env,
+            )?;
+            Some((amount.px, amount.percent / 100.))
+        };
+        let parsed_sides: Option<Vec<(f32, f32)>> = side_tokens.iter().map(|t| read(t)).collect();
+        let sides = expand_four(&parsed_sides?)?;
+        let radii = match round_at {
+            None => [(0., 0.); 4],
+            Some(at) => {
+                let raw = &tokens[at + 1..];
+                let horiz = raw
+                    .iter()
+                    .position(|w| *w == "/")
+                    .map_or(raw, |slash| &raw[..slash]);
+                if horiz.is_empty() || horiz.len() > 4 {
+                    return None;
+                }
+                let parsed: Option<Vec<(f32, f32)>> = horiz.iter().map(|t| read(t)).collect();
+                expand_four(&parsed?)?
+            }
+        };
+        Some(Self { sides, radii })
+    }
+
+    /// Resolves the clip rectangle and corner radii against the box's border box.
+    pub(crate) fn clip_rect(&self, bounds: Rect) -> (Rect, [f32; 4]) {
+        let [t, r, b, l] = self.sides;
+        let top = t.0 + t.1 * bounds.height;
+        let right = r.0 + r.1 * bounds.width;
+        let bottom = b.0 + b.1 * bounds.height;
+        let left = l.0 + l.1 * bounds.width;
+        let width = (bounds.width - left - right).max(0.);
+        let height = (bounds.height - top - bottom).max(0.);
+        let rect = Rect::new(bounds.x + left, bounds.y + top, width, height);
+        let mut radii = self
+            .radii
+            .map(|(px, pct)| (px + pct * width.min(height)).max(0.));
+        let [tl, tr, br, bl] = radii;
+        let scale = [
+            width / (tl + tr),
+            height / (tr + br),
+            width / (br + bl),
+            height / (bl + tl),
+        ]
+        .into_iter()
+        .filter(|ratio| ratio.is_finite())
+        .fold(1_f32, f32::min);
+        if scale < 1. {
+            radii = radii.map(|radius| radius * scale);
+        }
+        (rect, radii)
+    }
+}
+
+fn expand_four(values: &[(f32, f32)]) -> Option<[(f32, f32); 4]> {
+    match *values {
+        [a] => Some([a, a, a, a]),
+        [v, h] => Some([v, h, v, h]),
+        [t, h, b] => Some([t, h, b, h]),
+        [t, r, b, l] => Some([t, r, b, l]),
+        _ => None,
+    }
+}
+
 /// The look of one box.
 #[derive(Clone)]
 pub(crate) struct Paint {
@@ -67,6 +158,8 @@ pub(crate) struct Paint {
     pub outline: Option<Outline>,
     /// The box's `mask-image`, if it has one.
     pub mask: Option<MaskStyle>,
+    /// The box's `clip-path: inset(...)`, if it has one.
+    pub clip_path: Option<ClipInset>,
 }
 
 impl Paint {
@@ -80,6 +173,7 @@ impl Paint {
             shadows: Vec::new(),
             outline: None,
             mask: None,
+            clip_path: None,
         }
     }
 
@@ -102,6 +196,7 @@ impl Paint {
         let shadows = text("box-shadow")
             .map(|value| shadow::parse(value, color, units))
             .unwrap_or_default();
+        let clip_path = text("clip-path").and_then(|value| ClipInset::parse(value, units));
         Paint {
             background_color,
             layers,
@@ -110,6 +205,7 @@ impl Paint {
             shadows,
             outline: outline(&text, units, color),
             mask: MaskStyle::read(snapshot, Some(style), color, units),
+            clip_path,
         }
     }
 
@@ -378,6 +474,7 @@ mod tests {
             shadows: Vec::new(),
             outline: None,
             mask: None,
+            clip_path: None,
         }
     }
 
