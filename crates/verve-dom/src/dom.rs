@@ -230,6 +230,8 @@ pub struct Dom {
     pub(crate) files: HashMap<NodeId, Vec<std::path::PathBuf>>,
     /// Whether any node has ever had an inline style declaration using the `inherit` keyword.
     inline_inherit: bool,
+    /// Decoded URL fragment (`#id`) used to evaluate `:target`.
+    target_fragment: Option<String>,
 }
 
 /// What changed since the arena was last asked.
@@ -293,6 +295,7 @@ impl Dom {
             max_nodes: DEFAULT_MAX_NODES,
             files: HashMap::new(),
             inline_inherit: false,
+            target_fragment: None,
         };
         let document = dom.create_document();
         dom.slots[split(document).0].connected = true;
@@ -364,6 +367,47 @@ impl Dom {
     /// changed: when it has not, the sheets read last are still the sheets.
     pub fn styles_revision(&self) -> u64 {
         self.styles_revision
+    }
+
+    /// Updates the document's active URL fragment (`:target`), marking affected elements.
+    pub fn set_target_fragment(&mut self, fragment: Option<&str>) {
+        let next = fragment
+            .filter(|f| !f.is_empty())
+            .map(percent_decode_fragment);
+        if self.target_fragment == next {
+            return;
+        }
+        let old_target = self.target_element();
+        self.target_fragment = next;
+        let new_target = self.target_element();
+        if let Some(id) = old_target {
+            self.mark(id);
+        }
+        if let Some(id) = new_target
+            && Some(id) != old_target
+        {
+            self.mark(id);
+        }
+    }
+
+    /// First element in the main document matching the current URL fragment, if any.
+    pub fn target_element(&self) -> Option<NodeId> {
+        let frag = self.target_fragment.as_deref()?;
+        self.descendants(self.document).into_iter().find(|&id| {
+            self.get(id)
+                .is_some_and(|n| n.is_element() && n.attr("id") == Some(frag))
+        })
+    }
+
+    /// Whether `id` is the document's `:target` element.
+    pub fn is_target(&self, id: NodeId) -> bool {
+        let Some(frag) = self.target_fragment.as_deref() else {
+            return false;
+        };
+        if self.get(id).and_then(|n| n.attr("id")) != Some(frag) {
+            return false;
+        }
+        self.target_element() == Some(id)
     }
 
     /// Marks `id` changed.
@@ -1288,6 +1332,28 @@ impl Dom {
     pub fn is_empty(&self) -> bool {
         self.live == 0
     }
+}
+
+fn percent_decode_fragment(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
 #[cfg(test)]

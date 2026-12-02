@@ -87,9 +87,10 @@ pub(super) enum Pseudo {
     Empty,
     Root,
     Scope,
+    Target,
     Link,
     Defined,
-    /// What is never so here: `:visited`, `:target`, `:fullscreen`…
+    /// What is never so here: `:visited`, `:fullscreen`…
     Never,
     Nth {
         a: i32,
@@ -589,6 +590,7 @@ impl Pseudo {
                     matches!(dom.get(p).map(|n| &n.kind), Some(NodeKind::Document))
                 }),
             },
+            Pseudo::Target => dom.is_target(id),
             Pseudo::Link => matches!(tag, "a" | "area") && node.attr("href").is_some(),
             Pseudo::Defined => true,
             Pseudo::Never => false,
@@ -872,6 +874,84 @@ impl<'a> Parser<'a> {
             break;
         }
         self.depth -= 1;
+        Ok(SelectorList(out))
+    }
+
+    /// Forgiving selector list for `:is()` / `:where()` (Selectors Level 4 §5.2): invalid
+    /// individual complex selectors are dropped instead of invalidating the whole list.
+    fn forgiving_list(&mut self) -> Result<SelectorList, SelectorError> {
+        if self.depth >= 64 {
+            return Err(self.error());
+        }
+        let mut pieces = Vec::new();
+        let mut current = String::new();
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut quote: Option<char> = None;
+        while let Some(c) = self.peek() {
+            if let Some(q) = quote {
+                current.push(c);
+                self.at += 1;
+                if c == '\\' {
+                    if let Some(escaped) = self.peek() {
+                        current.push(escaped);
+                        self.at += 1;
+                    }
+                } else if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if c == '/' && self.peek_at(1) == Some('*') {
+                self.skip_space();
+                current.push(' ');
+                continue;
+            }
+            if c == ')' && paren == 0 && bracket == 0 {
+                break;
+            }
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '\\' => {
+                    current.push(c);
+                    self.at += 1;
+                    if let Some(escaped) = self.peek() {
+                        current.push(escaped);
+                        self.at += 1;
+                    }
+                    continue;
+                }
+                '(' => paren += 1,
+                ')' => paren = paren.saturating_sub(1),
+                '[' => bracket += 1,
+                ']' => bracket = bracket.saturating_sub(1),
+                ',' if paren == 0 && bracket == 0 => {
+                    pieces.push(std::mem::take(&mut current));
+                    self.at += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            current.push(c);
+            self.at += 1;
+        }
+        pieces.push(current);
+
+        let mut out = Vec::new();
+        for piece in pieces {
+            let trimmed = piece.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut sub = Parser::new(trimmed);
+            sub.depth = self.depth + 1;
+            if let Ok(sel) = sub.complex(false) {
+                sub.skip_space();
+                if sub.done() {
+                    out.push(sel);
+                }
+            }
+        }
         Ok(SelectorList(out))
     }
 
@@ -1197,8 +1277,8 @@ impl<'a> Parser<'a> {
     fn functional_pseudo(&mut self, name: &str) -> Result<Pseudo, SelectorError> {
         let pseudo = match name {
             "not" => Pseudo::Not(self.list(false)?),
-            "is" | "matches" | "-webkit-any" | "any" => Pseudo::Is(self.list(false)?),
-            "where" => Pseudo::Where(self.list(false)?),
+            "is" | "matches" | "-webkit-any" | "any" => Pseudo::Is(self.forgiving_list()?),
+            "where" => Pseudo::Where(self.forgiving_list()?),
             "has" => {
                 let list = self.list(true)?;
                 if list.says(&|p| matches!(p, Pseudo::Has(_))) {
@@ -1270,6 +1350,7 @@ impl<'a> Parser<'a> {
             "root" => Pseudo::Root,
             "host" => Pseudo::Host(None),
             "scope" => Pseudo::Scope,
+            "target" => Pseudo::Target,
             "link" | "any-link" => Pseudo::Link,
             "defined" => Pseudo::Defined,
             "first-child" => structural(0, 1, false, false),
@@ -1278,9 +1359,9 @@ impl<'a> Parser<'a> {
             "last-of-type" => structural(0, 1, true, true),
             "only-child" => only(false),
             "only-of-type" => only(true),
-            "visited" | "target" | "target-within" | "fullscreen" | "modal" | "popover-open"
-            | "autofill" | "-webkit-autofill" | "indeterminate" | "invalid" | "user-invalid"
-            | "playing" | "paused" | "picture-in-picture" | "open" => Pseudo::Never,
+            "visited" | "target-within" | "fullscreen" | "modal" | "popover-open" | "autofill"
+            | "-webkit-autofill" | "indeterminate" | "invalid" | "user-invalid" | "playing"
+            | "paused" | "picture-in-picture" | "open" => Pseudo::Never,
             "valid" | "user-valid" | "default" | "in-range" | "local-link" => Pseudo::Defined,
             other
                 if other.starts_with("-webkit-")

@@ -299,13 +299,21 @@ impl State {
         if !self.addresses.contains(&address) {
             self.addresses.push(address);
         }
+        self.set_url(url);
+    }
+
+    /// Sets the document's address and syncs the DOM's `:target` fragment.
+    pub fn set_url(&mut self, url: url::Url) {
+        self.dom.set_target_fragment(url.fragment());
         self.url = url;
     }
 
     #[allow(clippy::too_many_lines)]
     pub fn new(url: url::Url) -> Self {
+        let mut dom = Dom::new();
+        dom.set_target_fragment(url.fragment());
         Self {
-            dom: Dom::new(),
+            dom,
             history: vec![(JsValue::null(), url.to_string())],
             addresses: vec![url.to_string()],
             url,

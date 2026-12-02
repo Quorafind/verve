@@ -110,37 +110,9 @@ fn split_terms(text: &str) -> Vec<String> {
 }
 
 fn feature_matches(feature: &str, env: &Environment) -> bool {
-    // Ranges: `width >= 600px`, `400px < width < 800px`.
-    for op in [">=", "<=", ">", "<", "="] {
-        if feature.contains(op) && !feature.contains(':') {
-            let parts: Vec<&str> = feature.split(op).map(str::trim).collect();
-            if parts.len() == 2 {
-                let (name, value, flipped) = if let Some(v) = media_length(parts[1]) {
-                    (parts[0], v, false)
-                } else if let Some(v) = media_length(parts[0]) {
-                    (parts[1], v, true)
-                } else {
-                    return true;
-                };
-                let have = match name {
-                    "width" => env.width,
-                    "height" => env.height,
-                    _ => return true,
-                };
-                let (a, b) = if flipped {
-                    (value, have)
-                } else {
-                    (have, value)
-                };
-                return match op {
-                    ">=" => a >= b,
-                    "<=" => a <= b,
-                    ">" => a > b,
-                    "<" => a < b,
-                    _ => a == b,
-                };
-            }
-        }
+    // Ranges: `width >= 600px`, `400px < width < 800px`, `400px <= width < 900px`.
+    if !feature.contains(':') && feature.contains(['<', '>', '=']) {
+        return range_matches(feature, env);
     }
     let (name, value) = match feature.split_once(':') {
         Some((name, value)) => (name.trim(), Some(value.trim())),
@@ -174,6 +146,79 @@ fn feature_matches(feature: &str, env: &Environment) -> bool {
         ("display-mode", Some(v)) => v == "browser",
         ("scripting", Some(v)) => v == "enabled",
         _ => true,
+    }
+}
+
+fn range_matches(feature: &str, env: &Environment) -> bool {
+    let (terms, ops) = scan_range(feature);
+    let metric = |name: &str| match name {
+        "width" => Some(env.width),
+        "height" => Some(env.height),
+        _ => None,
+    };
+    match (terms.as_slice(), ops.as_slice()) {
+        ([lhs, rhs], [op]) => {
+            if let (Some(have), Some(val)) = (metric(lhs), media_length(rhs)) {
+                compare_range(have, op, val)
+            } else if let (Some(val), Some(have)) = (media_length(lhs), metric(rhs)) {
+                compare_range(val, op, have)
+            } else {
+                false
+            }
+        }
+        ([lhs, name, rhs], [op1, op2]) => {
+            let same_dir = (matches!(*op1, "<" | "<=") && matches!(*op2, "<" | "<="))
+                || (matches!(*op1, ">" | ">=") && matches!(*op2, ">" | ">="));
+            if !same_dir {
+                return false;
+            }
+            let (Some(a), Some(have), Some(b)) =
+                (media_length(lhs), metric(name), media_length(rhs))
+            else {
+                return false;
+            };
+            compare_range(a, op1, have) && compare_range(have, op2, b)
+        }
+        _ => false,
+    }
+}
+
+fn scan_range(feature: &str) -> (Vec<&str>, Vec<&'static str>) {
+    let mut terms = Vec::new();
+    let mut ops = Vec::new();
+    let bytes = feature.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let op = match bytes[i] {
+            b'<' if bytes.get(i + 1) == Some(&b'=') => Some("<="),
+            b'>' if bytes.get(i + 1) == Some(&b'=') => Some(">="),
+            b'<' => Some("<"),
+            b'>' => Some(">"),
+            b'=' => Some("="),
+            _ => None,
+        };
+        if let Some(op) = op {
+            terms.push(feature[start..i].trim());
+            ops.push(op);
+            i += op.len();
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    terms.push(feature[start..].trim());
+    (terms, ops)
+}
+
+fn compare_range(a: f32, op: &str, b: f32) -> bool {
+    match op {
+        ">=" => a >= b,
+        "<=" => a <= b,
+        ">" => a > b,
+        "<" => a < b,
+        "=" => a == b,
+        _ => false,
     }
 }
 

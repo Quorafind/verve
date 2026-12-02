@@ -444,7 +444,7 @@ impl Document {
     fn start_load(&self, runtime: &mut verve::Runtime, url: &Url) {
         {
             let mut state = self.state.borrow_mut();
-            state.url = url.clone();
+            state.set_url(url.clone());
             state.history = vec![(boa_engine::JsValue::null(), url.to_string())];
             state.history_at = 0;
             state.addresses = vec![url.to_string()];
@@ -620,7 +620,7 @@ impl Document {
                         .push(LoadEvent::Committed(url.to_string()));
                     // The document is the one at the address it was committed at.
                     state.addresses = vec![url.to_string()];
-                    state.url = url;
+                    state.set_url(url);
                 }
                 self.begin(&net::decoded_text(&bytes));
             }

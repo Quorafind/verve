@@ -4,23 +4,26 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::ROOT_FONT_SIZE;
+use super::apply::{apply, says_revert};
 use super::boxes::Boxes;
-use super::calc::length;
+use super::calc::{Metrics, length};
 use super::hints;
-use super::layer::{History, Place};
-use super::logical::{LOGICAL, is_pair, maybe_logical, physical};
-use super::post::{Memo, compute_font_size, compute_math, normalize_colors};
+use super::layer::Place;
+use super::logical::{LOGICAL, physical};
+use super::post::{
+    Memo, compute_font_size, compute_line_height, compute_math, normalize_colors,
+    resolved_line_height,
+};
 use super::profile::{self, Phase};
 use super::pseudo::{PseudoBox, PseudoElement};
 use super::reach::{self, RootMode};
 use super::scope::matched_rules;
 use super::selector::MatchCache;
 use super::sheet::Declaration;
-use super::shorthand::{expansion, longhands, note_var, pending};
+use super::shorthand::{expansion, pending};
 use super::styler::{Features, Styler};
 use super::values::{
-    FONT_LONGHANDS, MAX_VARIABLE_BYTES, absolutize_inherited_lengths, font_longhands, is_inherited,
-    resolve_custom_into, set_declared, substitute,
+    MAX_VARIABLE_BYTES, absolutize_inherited_lengths, is_inherited, resolve_custom_into, substitute,
 };
 use crate::dom::marks::Touch;
 use crate::dom::{Dom, Namespace, Node, NodeId};
@@ -81,6 +84,14 @@ impl Precedence {
             (true, Origin::UserAgent, _) => Self::ImportantUserAgent,
         }
     }
+
+    pub(super) fn origin(self) -> Origin {
+        match self {
+            Self::UserAgent | Self::ImportantUserAgent => Origin::UserAgent,
+            Self::User | Self::ImportantUser => Origin::User,
+            _ => Origin::Author,
+        }
+    }
 }
 
 pub use super::style::Style;
@@ -118,6 +129,8 @@ pub struct Computed {
     overlay: HashMap<NodeId, Arc<Style>>,
     /// Whether any cascaded `font-size` or CSS math expression resolved against viewport units.
     uses_viewport: bool,
+    /// Whether any cascaded color used `light-dark()`.
+    uses_color_scheme: bool,
     /// Reusable color and math parse cache kept across refreshes on the live document.
     memo: ScratchMemo,
 }
@@ -185,7 +198,7 @@ impl Computed {
     /// Cascades `styler` onto every node in the document.
     pub fn cascade(dom: &Dom, styler: &Styler) -> Self {
         let mut out = Computed::default();
-        let mut pass = Pass::new(dom, styler, out.root_font_size(dom), Memo::default());
+        let mut pass = Pass::new(dom, styler, out.root_metrics(dom), Memo::default());
         out.subtree(
             &mut pass,
             dom,
@@ -197,6 +210,7 @@ impl Computed {
         );
         out.boxes.count(dom, &out.styles);
         out.uses_viewport = pass.walk.used_viewport;
+        out.uses_color_scheme = pass.walk.used_color_scheme;
         out.memo.0 = pass.walk.memo;
         out
     }
@@ -230,8 +244,9 @@ impl Computed {
             self.pointer.clear();
             self.boxes.clear();
             self.uses_viewport = false;
+            self.uses_color_scheme = false;
             self.key = Some(key);
-            let mut pass = Pass::new(dom, styler, self.root_font_size(dom), memo);
+            let mut pass = Pass::new(dom, styler, self.root_metrics(dom), memo);
             self.subtree(
                 &mut pass,
                 dom,
@@ -242,6 +257,7 @@ impl Computed {
                 &mut refreshed.before,
             );
             self.uses_viewport = pass.walk.used_viewport;
+            self.uses_color_scheme = pass.walk.used_color_scheme;
             self.memo.0 = pass.walk.memo;
             self.boxes.count(dom, &self.styles);
             refreshed.compared = pass.compared;
@@ -252,7 +268,7 @@ impl Computed {
         }
         let roots = reach::roots(dom, styler.features(), changed, touched, child_from);
         if !roots.is_empty() {
-            let mut pass = Pass::new(dom, styler, self.root_font_size(dom), memo);
+            let mut pass = Pass::new(dom, styler, self.root_metrics(dom), memo);
             for (root, mode) in roots {
                 let inherited = if dom.is_iframe_document_root(root) {
                     Arc::clone(&empty)
@@ -272,6 +288,7 @@ impl Computed {
                 );
             }
             self.uses_viewport |= pass.walk.used_viewport;
+            self.uses_color_scheme |= pass.walk.used_color_scheme;
             self.memo.0 = pass.walk.memo;
             refreshed.compared = pass.compared;
         } else {
@@ -281,11 +298,16 @@ impl Computed {
         refreshed
     }
 
-    fn root_font_size(&self, dom: &Dom) -> f32 {
-        self.style(dom.html)
-            .and_then(|style| style.get("font-size"))
+    fn root_metrics(&self, dom: &Dom) -> (f32, f32) {
+        let Some(style) = self.style(dom.html) else {
+            return (ROOT_FONT_SIZE, ROOT_FONT_SIZE * 1.2);
+        };
+        let font = style
+            .get("font-size")
             .and_then(|size| length(size, ROOT_FONT_SIZE))
-            .unwrap_or(ROOT_FONT_SIZE)
+            .unwrap_or(ROOT_FONT_SIZE);
+        let lh = resolved_line_height(style, font);
+        (font, lh)
     }
 
     /// The nodes whose style is not the one `fresh`, a cascade from nothing, gives them: what an
@@ -323,6 +345,11 @@ impl Computed {
     /// Whether any cascaded `font-size` or math function depended on viewport units.
     pub(crate) fn uses_viewport(&self) -> bool {
         self.uses_viewport
+    }
+
+    /// Whether any cascaded color used `light-dark()`.
+    pub(crate) fn uses_color_scheme(&self) -> bool {
+        self.uses_color_scheme
     }
 
     /// Forgets the styles of nodes that are gone.
@@ -479,9 +506,9 @@ struct Pass<'a> {
 }
 
 impl<'a> Pass<'a> {
-    fn new(dom: &'a Dom, styler: &'a Styler, root_font_size: f32, memo: Memo) -> Self {
+    fn new(dom: &'a Dom, styler: &'a Styler, root_metrics: (f32, f32), memo: Memo) -> Self {
         Self {
-            walk: Walk::new_with_memo(dom, styler, root_font_size, memo),
+            walk: Walk::new_with_memo(dom, styler, root_metrics, memo),
             texts: HashMap::new(),
             compared: Compared::new(),
             markers: HashMap::new(),
@@ -577,7 +604,7 @@ fn style_along(dom: &Dom, styler: &Styler, id: NodeId, wanted: Parts) -> (Style,
         chain.push(node);
         at = dom.flat_parent(node);
     }
-    let mut walk = Walk::new(dom, styler, ROOT_FONT_SIZE);
+    let mut walk = Walk::new(dom, styler, (ROOT_FONT_SIZE, ROOT_FONT_SIZE * 1.2));
     let mut style = Arc::new(Style::new());
     let mut part = Style::new();
     for node in chain.into_iter().rev() {
@@ -626,10 +653,12 @@ pub(crate) fn styles_along(
         }
     }
     if start < chain.len() {
-        let root_font_size = cached
+        let root_metrics = cached
             .filter(|_| start > 0)
-            .map_or(ROOT_FONT_SIZE, |computed| computed.root_font_size(dom));
-        let mut walk = Walk::new(dom, styler, root_font_size);
+            .map_or((ROOT_FONT_SIZE, ROOT_FONT_SIZE * 1.2), |computed| {
+                computed.root_metrics(dom)
+            });
+        let mut walk = Walk::new(dom, styler, root_metrics);
         for &node in &chain[start..] {
             if dom.is_iframe_document_root(node) {
                 parent = Arc::new(Style::new());
@@ -679,7 +708,7 @@ impl Rank {
     }
 
     /// The origin, importance and layer, which `revert-layer` rolls back by.
-    fn place(self) -> Place {
+    pub(super) fn place(self) -> Place {
         (self.precedence, self.layer)
     }
 }
@@ -693,6 +722,8 @@ struct Walk<'a> {
     /// The root element's font size, which `rem` is measured against; sixteen until the root
     /// is styled.
     root_font_size: f32,
+    /// The root element's line height, which `rlh` is measured against.
+    root_line_height: f32,
     /// What values came to, kept for the pass: a page says the same few hundred values over and
     /// over, and working one out is a parse.
     memo: Memo,
@@ -702,12 +733,14 @@ struct Walk<'a> {
     /// What elements with the same parent style, the same declarations and nothing of their own
     /// (no inline style) came to: they are the same style, worked out once. The parent's style is
     /// held with it, so that its address stays its own.
-    shared: HashMap<Shared, (Arc<Style>, Arc<Style>, f32)>,
+    shared: HashMap<Shared, (Arc<Style>, Arc<Style>, f32, f32)>,
     /// What pseudo-element parts with the same host element style and declarations came to
     /// (for instance a universal `::selection` rule matched on every element).
     part_shared: HashMap<PartShared, (Arc<Style>, Arc<Style>)>,
     /// Whether any `font-size` or math function in this pass read viewport units.
     used_viewport: bool,
+    /// Whether any color in this pass read `light-dark()`.
+    used_color_scheme: bool,
 }
 
 /// Maximum inline declarations on an element that still participate in [`Walk::shared`].
@@ -729,6 +762,8 @@ struct Shared {
     revert: bool,
     /// The root font size's bits.
     root_font_size: u32,
+    /// The root line height's bits.
+    root_line_height: u32,
 }
 
 /// What a pseudo-element style made by [`Walk::part_style_shared`] depends on.
@@ -738,6 +773,7 @@ struct PartShared {
     rules: Vec<(Rank, usize)>,
     revert: bool,
     root_font_size: u32,
+    root_line_height: u32,
 }
 
 /// What the cascade makes of a node: its style, whether the pointer being on it would make
@@ -771,21 +807,28 @@ struct Cascading {
 }
 
 impl<'a> Walk<'a> {
-    fn new(dom: &'a Dom, styler: &'a Styler, root_font_size: f32) -> Self {
-        Self::new_with_memo(dom, styler, root_font_size, Memo::default())
+    fn new(dom: &'a Dom, styler: &'a Styler, root_metrics: (f32, f32)) -> Self {
+        Self::new_with_memo(dom, styler, root_metrics, Memo::default())
     }
 
-    fn new_with_memo(dom: &'a Dom, styler: &'a Styler, root_font_size: f32, memo: Memo) -> Self {
+    fn new_with_memo(
+        dom: &'a Dom,
+        styler: &'a Styler,
+        (root_font_size, root_line_height): (f32, f32),
+        memo: Memo,
+    ) -> Self {
         Self {
             dom,
             styler,
             cache: MatchCache::default(),
             root_font_size,
+            root_line_height,
             memo,
             pool: HashMap::new(),
             shared: HashMap::new(),
             part_shared: HashMap::new(),
             used_viewport: false,
+            used_color_scheme: false,
         }
     }
 
@@ -815,6 +858,7 @@ impl<'a> Walk<'a> {
             hidden: cascading.hidden,
             revert: cascading.revert,
             root_font_size: self.root_font_size.to_bits(),
+            root_line_height: self.root_line_height.to_bits(),
         })
     }
 
@@ -841,15 +885,16 @@ impl<'a> Walk<'a> {
         let cascading = Cascading {
             root,
             hidden: node.attr("hidden").is_some() && node.namespace == Namespace::Html,
-            revert: styler.revert_layer || inline.iter().any(says_revert_layer),
+            revert: styler.revert || inline.iter().any(says_revert),
         };
         let lookup = profile::time(Phase::SharedLookup);
         let shared = self.shared_key(inherited, &matched.element, &inline, &hints, cascading);
         let found = shared.as_ref().and_then(|key| self.shared.get(key));
         drop(lookup);
-        let style = if let Some((_, style, font_size)) = found {
+        let style = if let Some((_, style, font_size, line_height)) = found {
             if root {
                 self.root_font_size = *font_size;
+                self.root_line_height = *line_height;
             }
             Arc::clone(style)
         } else {
@@ -867,17 +912,26 @@ impl<'a> Walk<'a> {
                 );
                 matched.element.sort_by_key(|a| a.0);
             }
-            let (style, font_size) = self.compute(matched.element, inherited, cascading);
+            let (style, font_size, line_height) =
+                self.compute(matched.element, inherited, cascading);
             if root {
                 self.root_font_size = font_size;
+                self.root_line_height = line_height;
             }
             let style = {
                 let _time = profile::time(Phase::Interning);
                 intern(&mut self.pool, style)
             };
             if let Some(key) = shared {
-                self.shared
-                    .insert(key, (Arc::clone(inherited), Arc::clone(&style), font_size));
+                self.shared.insert(
+                    key,
+                    (
+                        Arc::clone(inherited),
+                        Arc::clone(&style),
+                        font_size,
+                        line_height,
+                    ),
+                );
             }
             style
         };
@@ -940,14 +994,15 @@ impl<'a> Walk<'a> {
                 .iter()
                 .map(|(rank, declaration)| (*rank, std::ptr::from_ref(*declaration) as usize))
                 .collect(),
-            revert: self.styler.revert_layer,
+            revert: self.styler.revert,
             root_font_size: self.root_font_size.to_bits(),
+            root_line_height: self.root_line_height.to_bits(),
         };
         if let Some((_, style)) = self.part_shared.get(&key) {
             return Arc::clone(style);
         }
         let cascading = Cascading {
-            revert: self.styler.revert_layer,
+            revert: self.styler.revert,
             ..Cascading::default()
         };
         let made = self.compute(declarations, element, cascading).0;
@@ -958,13 +1013,13 @@ impl<'a> Walk<'a> {
     }
 
     /// The style `matched`, lowest rank first, makes over what is `inherited`, with the size of
-    /// its font in pixels.
+    /// its font and line height in pixels.
     fn compute(
         &mut self,
         matched: Vec<(Rank, &Declaration)>,
         inherited: &Style,
         cascading: Cascading,
-    ) -> (Style, f32) {
+    ) -> (Style, f32, f32) {
         let mut style = {
             let _time = profile::time(Phase::Inheritance);
             inheritable(inherited)
@@ -981,7 +1036,13 @@ impl<'a> Walk<'a> {
             .any(|(_, d)| d.name.starts_with("--") || d.value.contains("var("));
         let font = {
             let _time = profile::time(Phase::Declarations);
-            apply(&mut style, matched, inherited, cascading.revert)
+            apply(
+                &mut style,
+                matched,
+                inherited,
+                cascading.revert,
+                cascading.hidden,
+            )
         };
         {
             let _time = profile::time(Phase::Variables);
@@ -989,37 +1050,70 @@ impl<'a> Walk<'a> {
                 resolve_variables(&mut style, inherited);
             }
         }
+        let env = self.styler.environment();
         {
             let _time = profile::time(Phase::Colors);
-            normalize_colors(&mut style, &mut self.memo.colors);
+            normalize_colors(
+                &mut style,
+                env.dark,
+                &mut self.memo,
+                &mut self.used_color_scheme,
+            );
         }
         font.open(&mut style);
-        let root = if cascading.root {
+        let root_font = if cascading.root {
             ROOT_FONT_SIZE
         } else {
             self.root_font_size
         };
-        let env = self.styler.environment();
-        let font_size = {
-            let _time = profile::time(Phase::FontAndMath);
-            let font_size =
-                compute_font_size(&mut style, inherited, root, env, &mut self.used_viewport);
-            compute_math(
-                &mut style,
-                (font_size, root),
-                env,
-                &mut self.memo,
-                &mut self.used_viewport,
-            );
-            font_size
+        let root_lh = if cascading.root {
+            ROOT_FONT_SIZE * 1.2
+        } else {
+            self.root_line_height
         };
+        let (font_size, line_height) =
+            self.resolve_font_and_math(&mut style, inherited, cascading.root, (root_font, root_lh));
         {
             let _time = profile::time(Phase::Absolutize);
-            absolutize_inherited_lengths(&mut style, font_size, root);
+            absolutize_inherited_lengths(&mut style, font_size, root_font);
         }
         style.clear_touched();
         style.intern_customs(&mut self.memo.customs);
-        (style, font_size)
+        (style, font_size, line_height)
+    }
+
+    fn resolve_font_and_math(
+        &mut self,
+        style: &mut Style,
+        inherited: &Style,
+        is_root: bool,
+        (root_font, root_lh): (f32, f32),
+    ) -> (f32, f32) {
+        let _time = profile::time(Phase::FontAndMath);
+        let env = self.styler.environment();
+        let font_size = compute_font_size(
+            style,
+            inherited,
+            (root_font, root_lh),
+            env,
+            &mut self.used_viewport,
+        );
+        let line_height = compute_line_height(
+            style,
+            inherited,
+            font_size,
+            (root_font, root_lh),
+            env,
+            &mut self.used_viewport,
+        );
+        let metrics = Metrics {
+            font_size,
+            root_font_size: if is_root { font_size } else { root_font },
+            line_height,
+            root_line_height: if is_root { line_height } else { root_lh },
+        };
+        compute_math(style, metrics, env, &mut self.memo, &mut self.used_viewport);
+        (font_size, line_height)
     }
 }
 
@@ -1035,187 +1129,6 @@ fn inheritable(parent: &Style) -> Style {
             .map(|(key, value)| (key.clone(), value.clone())),
     );
     out
-}
-
-/// Whether a declaration's value is the keyword `revert-layer`.
-pub(super) fn says_revert_layer(declaration: &Declaration) -> bool {
-    declaration
-        .value
-        .trim()
-        .eq_ignore_ascii_case("revert-layer")
-}
-
-/// The `font` shorthand is opened up once its `var()`s are resolved: the longhands a node
-/// declares after its own `font` win over it, as later declarations do.
-#[derive(Default)]
-struct Font<'a> {
-    own: bool,
-    overridden: Vec<&'a str>,
-}
-
-impl<'a> Font<'a> {
-    fn note(&mut self, property: &'a str) {
-        if property == "font" {
-            self.own = true;
-            self.overridden.clear();
-        } else if self.own && FONT_LONGHANDS.contains(&property) {
-            self.overridden.push(property);
-        }
-    }
-
-    fn open(&self, style: &mut Style) {
-        if !self.own {
-            return;
-        }
-        if let Some(longhands) = style.get("font").and_then(|font| font_longhands(font)) {
-            for (name, value) in longhands {
-                if !self.overridden.contains(&name) {
-                    style.insert(name.to_owned(), value);
-                }
-            }
-        }
-    }
-}
-
-/// Sets `style` by `matched`, lowest rank first. With `revert`, what each longhand was is kept
-/// so that `revert-layer` can roll it back: by longhand, so that `padding: revert-layer` finds
-/// what `padding-top` said and the other way round.
-fn apply<'a>(
-    style: &mut Style,
-    matched: Vec<(Rank, &'a Declaration)>,
-    inherited: &Style,
-    revert: bool,
-) -> Font<'a> {
-    let mut font = Font::default();
-    let mut history = History::default();
-    // Logical properties are swapped for the physical ones the element's own `direction` makes
-    // of them, so `direction` is settled first, over every declaration of the element.
-    let rtl = matched
-        .iter()
-        .any(|(_, d)| maybe_logical(&d.name))
-        .then(|| is_rtl(style, &matched));
-    // `direction: revert` is what the user agent's sheet said (`dir=rtl` is one of its rules),
-    // and the inherited direction when it said nothing.
-    let mut ua_direction: Option<&str> = None;
-    for (rank, declaration) in matched {
-        font.note(&declaration.name);
-        let mut text = declaration.value.as_str();
-        if declaration.name == "direction" {
-            if rank.precedence == Precedence::UserAgent {
-                ua_direction = Some(text);
-            } else if text.trim().eq_ignore_ascii_case("revert") {
-                text = ua_direction.unwrap_or("inherit");
-            }
-        }
-        let mapped = rtl.and_then(|rtl| physical(&declaration.name, text, rtl));
-        match mapped {
-            Some(declared) => {
-                for (name, value) in &declared {
-                    apply_one(style, &mut history, rank, name, value, inherited, revert);
-                }
-                // The two values of `margin-inline: var(--m)` are told apart once `--m` is
-                // known: until then each edge holds the whole text, marked, and the
-                // declaration is kept to be mapped again (see `resolve_variables`).
-                if text.contains("var(") && is_pair(&declaration.name) {
-                    for (name, _) in &declared {
-                        note_var(style, name, true);
-                    }
-                    style.insert(
-                        format!("{LOGICAL}{}", declaration.name),
-                        format!("{}{}", u8::from(rtl.unwrap_or(false)), text),
-                    );
-                }
-            }
-            None => {
-                let name = &declaration.name;
-                let value = text;
-                apply_one(style, &mut history, rank, name, value, inherited, revert);
-            }
-        }
-    }
-    // Keywords are not case sensitive, and what reads `direction` compares it as `rtl`.
-    if let Some(direction) = style.get_mut("direction")
-        && !direction.contains("var(")
-        && direction.bytes().any(|b| b.is_ascii_uppercase())
-    {
-        direction.make_ascii_lowercase();
-    }
-    font
-}
-
-/// Whether the element ends up with `direction: rtl`: the last declaration of it that says a
-/// direction, or what it inherited. (A `var()` there is not known yet, and leaves it as it was.)
-fn is_rtl(style: &Style, matched: &[(Rank, &Declaration)]) -> bool {
-    let mut rtl = style
-        .get("direction")
-        .is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"));
-    let inherited = rtl;
-    // What the user agent's sheet said, which `revert` goes back to.
-    let mut user_agent = None;
-    for (rank, declaration) in matched {
-        if declaration.name == "direction" {
-            let trimmed = declaration.value.trim();
-            let now = if trimmed.eq_ignore_ascii_case("rtl") {
-                Some(true)
-            } else if trimmed.eq_ignore_ascii_case("ltr")
-                || trimmed.eq_ignore_ascii_case("initial")
-                || trimmed.eq_ignore_ascii_case("revert-layer")
-            {
-                Some(false)
-            } else if trimmed.eq_ignore_ascii_case("inherit")
-                || trimmed.eq_ignore_ascii_case("unset")
-            {
-                Some(inherited)
-            } else if trimmed.eq_ignore_ascii_case("revert") {
-                Some(user_agent.unwrap_or(inherited))
-            } else {
-                None
-            };
-            if rank.precedence == Precedence::UserAgent {
-                user_agent = now;
-            }
-            rtl = now.unwrap_or(rtl);
-        }
-    }
-    rtl
-}
-
-/// Applies one declaration, noting what it changed for `revert-layer` when one is about.
-fn apply_one(
-    style: &mut Style,
-    history: &mut History,
-    rank: Rank,
-    name: &str,
-    value: &str,
-    inherited: &Style,
-    revert: bool,
-) {
-    if !revert {
-        set_declared(style, name, value, inherited);
-    } else if value.trim().eq_ignore_ascii_case("revert-layer") {
-        for longhand in longhands(name) {
-            // What the layers under it said, opened up as a declaration is; `unset` when
-            // none did, as a property nothing set.
-            match history.revert(&longhand, rank.place()).map(str::to_owned) {
-                Some(before) => style.insert(longhand, before),
-                // The shorthand's own key: `unset` on it would reach every longhand, and undo
-                // the ones this loop has rolled back already (`longhands` comes in no order).
-                None if longhand == name && expansion(name).is_some() => style.remove(&longhand),
-                None => {
-                    set_declared(style, &longhand, "unset", inherited);
-                    None
-                }
-            };
-        }
-    } else {
-        let before = style.clone();
-        set_declared(style, name, value, inherited);
-        for (key, now) in style.iter() {
-            if before.get(key) != Some(now) {
-                history.record(key, rank.place(), now);
-            }
-        }
-    }
 }
 
 /// The declarations of an element's `style` attribute.
@@ -1269,6 +1182,7 @@ fn is_reopened_shorthand(property: &str) -> bool {
             | "border-color"
             | "border-radius"
             | "outline"
+            | "grid-template"
     )
 }
 

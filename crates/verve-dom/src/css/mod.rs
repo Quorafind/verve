@@ -50,6 +50,7 @@
 //! selector engine of its own.
 
 mod animate;
+mod apply;
 mod bloom;
 mod boxes;
 mod calc;
@@ -74,6 +75,7 @@ mod sheet;
 mod shorthand;
 mod style;
 mod styler;
+pub(crate) mod supports;
 mod syntax;
 mod transform;
 mod values;
@@ -197,5 +199,55 @@ mod tests {
         assert!(MediaQuery::new("(prefers-color-scheme: dark)").matches(&env));
         assert!(MediaQuery::new("print, (width < 600px)").matches(&env));
         assert!(!MediaQuery::new("not all and (prefers-color-scheme: dark)").matches(&env));
+        assert!(MediaQuery::new("(400px <= width < 600px)").matches(&env));
+        assert!(!MediaQuery::new("(500px < width < 600px)").matches(&env));
+        assert!(!MediaQuery::new("(100px < width < 400px)").matches(&env));
+        assert!(!MediaQuery::new("(400px < width > 600px)").matches(&env));
+    }
+
+    #[test]
+    fn phase_a1_cascade_supports_nesting_values_and_cjk() {
+        assert!(supports::evaluate("(display: grid) and (not (foo: bar))"));
+        assert!(!supports::evaluate("(display: grid) and (foo: bar)"));
+        assert!(supports::evaluate("selector(:has(> a))"));
+        assert!(!supports::evaluate("(display: subgrid)"));
+
+        let mut dom = Dom::new();
+        let parent = dom.create_element("div");
+        dom.set_attr(parent, "id", "parent");
+        let child = dom.create_element("div");
+        dom.set_attr(child, "id", "child");
+        dom.append(dom.body, parent);
+        dom.append(parent, child);
+        dom.set_target_fragment(Some("child"));
+
+        let sheet = Sheet::parse(
+            r#"
+            #parent {
+                width: 200px;
+                & > #child {
+                    color: light-dark(rgb(0, 128, 0), rgb(255, 0, 0));
+                    width: calc(100px * sin(90deg));
+                    background-color: rgb(from red calc(r * 0.5) g b);
+                }
+                @media (width >= 1000px) {
+                    height: 50px;
+                }
+            }
+            :is(#child, :unknown-future(1)) { margin-top: 12px; }
+            #child:target { padding-left: 8px; }
+            @supports (not-a-prop: 1px) { #child { width: 999px; } }
+            "#,
+        );
+        let computed = Computed::cascade(&dom, &styler(&sheet));
+        assert_eq!(computed.get(parent, "height"), Some("50px"));
+        assert_eq!(computed.get(child, "color"), Some("rgb(0, 128, 0)"));
+        assert_eq!(computed.get(child, "width"), Some("100px"));
+        assert_eq!(
+            computed.get(child, "background-color"),
+            Some("rgb(128, 0, 0)")
+        );
+        assert_eq!(computed.get(child, "margin-top"), Some("12px"));
+        assert_eq!(computed.get(child, "padding-left"), Some("8px"));
     }
 }

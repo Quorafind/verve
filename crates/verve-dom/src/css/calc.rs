@@ -24,6 +24,26 @@ pub struct LengthCalc {
     pub percent: f32,
 }
 
+/// Font and line-height metrics used to resolve font-relative units (`em`, `rem`, `lh`, `rlh`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Metrics {
+    pub font_size: f32,
+    pub root_font_size: f32,
+    pub line_height: f32,
+    pub root_line_height: f32,
+}
+
+impl Metrics {
+    pub(super) fn from_fonts(font_size: f32, root_font_size: f32) -> Self {
+        Self {
+            font_size,
+            root_font_size,
+            line_height: font_size * 1.2,
+            root_line_height: root_font_size * 1.2,
+        }
+    }
+}
+
 /// A length in pixels: `12px`, `0.5em` against `font_size`, `1rem` against 16, `pt`, a bare
 /// number or `0`, or a `calc()` that comes to one. A percentage, which is of something, is
 /// not a length here.
@@ -41,7 +61,15 @@ pub fn length_calc(
     root_font_size: f32,
     env: &Environment,
 ) -> Option<LengthCalc> {
-    match value(text, font_size, root_font_size, env)? {
+    length_calc_with_metrics(text, Metrics::from_fonts(font_size, root_font_size), env)
+}
+
+pub(super) fn length_calc_with_metrics(
+    text: &str,
+    metrics: Metrics,
+    env: &Environment,
+) -> Option<LengthCalc> {
+    match value(text, metrics, env, &[])? {
         Amount::Length(length) => Some(length),
         Amount::Number(number) => Some(LengthCalc {
             px: number,
@@ -61,10 +89,29 @@ pub(super) fn math_text(
     root_font_size: f32,
     env: &Environment,
 ) -> Option<String> {
+    math_text_with_metrics(text, Metrics::from_fonts(font_size, root_font_size), env)
+}
+
+pub(super) fn math_text_with_metrics(
+    text: &str,
+    metrics: Metrics,
+    env: &Environment,
+) -> Option<String> {
+    math_text_with_vars(text, metrics, env, &[])
+}
+
+/// Evaluates a CSS math function with optional named numeric constants (e.g. relative color
+/// channel identifiers `r`, `g`, `b`, `h`, `s`, `l`, `alpha`).
+pub(super) fn math_text_with_vars(
+    text: &str,
+    metrics: Metrics,
+    env: &Environment,
+    vars: &[(&str, f32)],
+) -> Option<String> {
     if !is_function(text.trim()) {
         return None;
     }
-    Some(match value(text, font_size, root_font_size, env)? {
+    Some(match value(text, metrics, env, vars)? {
         Amount::Length(LengthCalc { px, percent }) => {
             // Chrome writes an infinite length as its largest, `3.35544e+07px`, and `NaN` as 0.
             let px = if px.is_nan() {
@@ -98,7 +145,22 @@ fn is_function(text: &str) -> bool {
     closes_last
         && matches!(
             name.as_str(),
-            "calc" | "min" | "max" | "clamp" | "round" | "mod" | "rem" | "abs" | "sign"
+            "calc"
+                | "min"
+                | "max"
+                | "clamp"
+                | "round"
+                | "mod"
+                | "rem"
+                | "abs"
+                | "sign"
+                | "sin"
+                | "cos"
+                | "tan"
+                | "asin"
+                | "acos"
+                | "atan"
+                | "atan2"
         )
 }
 
@@ -193,6 +255,8 @@ enum Basis {
     Pixel,
     FontSize,
     RootFontSize,
+    LineHeight,
+    RootLineHeight,
     ViewportWidth,
     ViewportHeight,
     ViewportMin,
@@ -216,6 +280,8 @@ fn unit(name: &str) -> Option<Unit> {
         // Half an em stands in for the x-height and the advance of a `0`, which a font knows.
         "ex" | "ch" => length(Basis::FontSize, 0.5),
         "rem" => length(Basis::RootFontSize, 1.),
+        "lh" => length(Basis::LineHeight, 1.),
+        "rlh" => length(Basis::RootLineHeight, 1.),
         "vw" | "svw" | "lvw" | "dvw" => length(Basis::ViewportWidth, 1.),
         "vh" | "svh" | "lvh" | "dvh" => length(Basis::ViewportHeight, 1.),
         "vmin" | "svmin" | "lvmin" | "dvmin" => length(Basis::ViewportMin, 1.),
@@ -232,13 +298,13 @@ fn unit(name: &str) -> Option<Unit> {
 
 /// A value of one dimension or one function, which is what a length or a mathematical value
 /// is, never bare arithmetic.
-fn value(text: &str, font_size: f32, root_font_size: f32, env: &Environment) -> Option<Amount> {
+fn value(text: &str, metrics: Metrics, env: &Environment, vars: &[(&str, f32)]) -> Option<Amount> {
     let mut reader = Reader {
         text: text.trim(),
         at: 0,
-        font_size,
-        root_font_size,
+        metrics,
         env,
+        vars,
     };
     let amount = reader.unary()?;
     reader.skip_space();
@@ -248,9 +314,9 @@ fn value(text: &str, font_size: f32, root_font_size: f32, env: &Environment) -> 
 struct Reader<'a> {
     text: &'a str,
     at: usize,
-    font_size: f32,
-    root_font_size: f32,
+    metrics: Metrics,
     env: &'a Environment,
+    vars: &'a [(&'a str, f32)],
 }
 
 impl Reader<'_> {
@@ -366,8 +432,10 @@ impl Reader<'_> {
             Unit::Length { basis, scale } => {
                 let basis = match basis {
                     Basis::Pixel => 1.,
-                    Basis::FontSize => self.font_size,
-                    Basis::RootFontSize => self.root_font_size,
+                    Basis::FontSize => self.metrics.font_size,
+                    Basis::RootFontSize => self.metrics.root_font_size,
+                    Basis::LineHeight => self.metrics.line_height,
+                    Basis::RootLineHeight => self.metrics.root_line_height,
                     Basis::ViewportWidth => self.env.width / 100.,
                     Basis::ViewportHeight => self.env.height / 100.,
                     Basis::ViewportMin => self.env.width.min(self.env.height) / 100.,
@@ -387,7 +455,7 @@ impl Reader<'_> {
     /// `sign(…)`.
     fn function(&mut self) -> Option<Amount> {
         let start = self.at;
-        while self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+        while self.peek().is_some_and(|c| c.is_ascii_alphanumeric()) {
             self.at += 1;
         }
         let name = self.text[start..self.at].to_ascii_lowercase();
@@ -402,6 +470,13 @@ impl Reader<'_> {
         };
         if let Some(constant) = constant {
             return Some(Amount::Number(constant));
+        }
+        if let Some((_, val)) = self
+            .vars
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&name))
+        {
+            return Some(Amount::Number(*val));
         }
         self.skip_space();
         if !self.eat(b'(') {
@@ -431,6 +506,9 @@ fn apply(name: &str, args: &[Amount]) -> Option<Amount> {
             _ => None,
         };
     }
+    if let Some(trig) = apply_trig(name, args) {
+        return Some(trig);
+    }
     let (kind, numbers) = numbers(args)?;
     match (name, numbers[..].as_ref()) {
         ("min", _) => Some(kind.of_kind(numbers.iter().copied().fold(f32::INFINITY, f32::min))),
@@ -448,6 +526,26 @@ fn apply(name: &str, args: &[Amount]) -> Option<Amount> {
         }
         ("mod", &[a, b]) if b != 0. => Some(kind.of_kind(a - b * (a / b).floor())),
         ("rem", &[a, b]) if b != 0. => Some(kind.of_kind(a % b)),
+        _ => None,
+    }
+}
+
+fn apply_trig(name: &str, args: &[Amount]) -> Option<Amount> {
+    let radians = |arg: Amount| match arg {
+        Amount::Angle(deg) => Some(deg.to_radians()),
+        Amount::Number(rad) => Some(rad),
+        _ => None,
+    };
+    match (name, args) {
+        ("sin", &[arg]) => Some(Amount::Number(radians(arg)?.sin())),
+        ("cos", &[arg]) => Some(Amount::Number(radians(arg)?.cos())),
+        ("tan", &[arg]) => Some(Amount::Number(radians(arg)?.tan())),
+        ("asin", &[Amount::Number(n)]) => Some(Amount::Angle(n.asin().to_degrees())),
+        ("acos", &[Amount::Number(n)]) => Some(Amount::Angle(n.acos().to_degrees())),
+        ("atan", &[Amount::Number(n)]) => Some(Amount::Angle(n.atan().to_degrees())),
+        ("atan2", &[y, x]) if y.same_kind(x) => {
+            Some(Amount::Angle(y.plain()?.atan2(x.plain()?).to_degrees()))
+        }
         _ => None,
     }
 }

@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::animate::Keyframes;
+use super::apply::says_revert;
 use super::bloom::bit_positions;
-use super::cascade::{Origin, says_revert_layer};
+use super::cascade::Origin;
 use super::layer::LayerOrder;
 use super::logical::{maybe_logical, physical};
 use super::media::Environment;
@@ -155,8 +156,8 @@ pub struct Styler {
     uses_ancestors: bool,
     /// How many layers the sheets declare: the order between two layers is their numbering.
     pub(super) layers: u32,
-    /// Whether any declaration says `revert-layer`: the history it needs is kept only then.
-    pub(super) revert_layer: bool,
+    /// Whether any declaration says `revert` or `revert-layer`: the history it needs is kept only then.
+    pub(super) revert: bool,
     /// The parts of elements the rules are about — `::before`, `::-webkit-scrollbar-thumb` —
     /// which are worked out beside each element. A page that says nothing about them pays
     /// nothing for them.
@@ -419,7 +420,7 @@ impl Styler {
                         _ => None,
                     });
                 }
-                out.revert_layer |= rule.declarations.iter().any(says_revert_layer);
+                out.revert |= rule.declarations.iter().any(says_revert);
                 out.features.note_declarations(&rule.declarations);
                 out.focus_within |= rule.selectors.says(&|p| matches!(p, Pseudo::FocusWithin));
                 for selector in &rule.selectors.0 {

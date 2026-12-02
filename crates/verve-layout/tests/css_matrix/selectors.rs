@@ -57,8 +57,8 @@ pub const PROBES: &[Probe] = &[
         category: Category::Selectors,
         id: "sel.functional.is_forgiving",
         name: ":is() / :where() 容错选择器列表",
-        expected: Status::Partial,
-        gap: ":is() 内部任一未知选择器会导致整条规则解析失败，未实现 forgiving list",
+        expected: Status::Supported,
+        gap: "",
         run: probe_forgiving_is,
     },
     Probe {
@@ -81,8 +81,8 @@ pub const PROBES: &[Probe] = &[
         category: Category::Selectors,
         id: "sel.state.target",
         name: ":target 锚点状态伪类",
-        expected: Status::Unsupported,
-        gap: ":target 在选择器求值器中硬编码返回 false (Pseudo::Never)",
+        expected: Status::Supported,
+        gap: "",
         run: probe_target_pseudo,
     },
     Probe {

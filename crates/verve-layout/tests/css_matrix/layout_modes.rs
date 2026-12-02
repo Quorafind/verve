@@ -39,8 +39,8 @@ pub const PROBES: &[Probe] = &[
         category: Category::LayoutModes,
         id: "layout.grid.template_shorthand",
         name: "grid-template 复合简写 (rows / columns)",
-        expected: Status::Partial,
-        gap: "shorthand.rs 未展开 grid-template / grid 复合简写",
+        expected: Status::Supported,
+        gap: "",
         run: probe_grid_template_shorthand,
     },
     Probe {
