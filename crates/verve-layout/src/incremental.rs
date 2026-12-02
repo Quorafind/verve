@@ -132,14 +132,14 @@ pub(crate) fn classify(
     if !same_inputs(old, new, changes, tree) {
         return Step::Full;
     }
+    let mut shown = Shown::new(old, new);
     // Generated boxes that changed: the looks of outside markers and of boxes `::before` and
     // `::after` made, and the content of the blocks that hold the inline ones.
-    let Some(generated) = generated_changes(old, new, tree) else {
+    let Some(generated) = generated_changes(old, new, tree, &mut shown) else {
         return Step::Full;
     };
-    let mut shown = Shown::new(old, new);
     for &node in &changes.removed {
-        if shown.is_shown(node) || reaches_a_drawing(old, new, node) {
+        if shown.is_shown(node) || reaches_a_drawing(old, new, node, &mut shown) {
             return Step::Full;
         }
     }
@@ -152,7 +152,7 @@ pub(crate) fn classify(
     // copies from it.
     for &node in &changes.nodes {
         if !shown.is_shown(node) {
-            if reaches_a_drawing(old, new, node) {
+            if reaches_a_drawing(old, new, node, &mut shown) {
                 return Step::Full;
             }
             continue;
@@ -194,10 +194,10 @@ pub(crate) fn classify(
     looks.sort_unstable();
     looks.dedup();
     if !holders.is_empty() || !restyles.is_empty() {
-        // Taffy's cache does not know the float context a node is laid out in, so a node that
-        // is not dirty keeps the floats it had (or has none): with a float anywhere, a reread
-        // or in-place restyle cannot give what a layout from scratch does.
-        if tree.floats {
+        // When `hoist_floats` reordered Taffy children for an earlier layout, an incremental pass
+        // would not restore the original child order; plain float BFCs are re-dirtied by
+        // `BoxTree::compute_page` via `float_bfc_nodes`.
+        if tree.hoisted {
             return Step::Full;
         }
         if restyles.is_empty() && looks.is_empty() {
@@ -230,15 +230,23 @@ fn classify_restyled(
     let mut restyles: BTreeSet<usize> = BTreeSet::new();
     for &node in restyled {
         let visible = shown.is_shown(node);
-        if !visible && !in_a_drawing(old, new, node) {
+        if !visible {
+            if !in_a_drawing(old, new, node) {
+                continue;
+            }
+            if Impact::between(old.styles.style(node), new.styles.style(node)) == Impact::None {
+                continue;
+            }
+            if has_reachable_svg_ancestor(old, node, &mut shown.old_seen)
+                || has_reachable_svg_ancestor(new, node, &mut shown.new_seen)
+            {
+                return None;
+            }
             continue;
         }
         let impact = Impact::between(old.styles.style(node), new.styles.style(node));
         if impact == Impact::None {
             continue;
-        }
-        if !visible {
-            return None;
         }
         // A text node has no look of its own: the element it is in has it, and that is changed
         // too if it is.
@@ -257,10 +265,17 @@ fn classify_restyled(
                     return None;
                 }
             }
-            // A node with no box of its own (an inline element), whose looks live in
-            // the lines of the block that holds it: that block reads its content again.
+            // A node with no box of its own: either an SVG child graphic whose outer `<svg>`
+            // drawing needs a repaint (its box layout size is unchanged), or an inline element
+            // whose looks live in the lines of the block that holds it.
             (_, None) => {
-                holders.insert(holder_of((old, new), tree, node)?);
+                if in_a_drawing(old, new, node)
+                    && let Some(root) = drawing_root_of((old, new), tree, node)
+                {
+                    looks.push(root);
+                } else {
+                    holders.insert(holder_of((old, new), tree, node)?);
+                }
             }
         }
     }
@@ -822,20 +837,68 @@ fn in_a_drawing(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
     })
 }
 
+/// The box index of the outermost `<svg>` drawing containing SVG child `id`, if both snapshots
+/// keep `id` inside that same root box.
+fn drawing_root_of(
+    (old, new): (&Snapshot, &Snapshot),
+    tree: &BoxTree,
+    id: NodeId,
+) -> Option<usize> {
+    let mut at = new.dom.parent(id).or_else(|| old.dom.parent(id));
+    while let Some(cur) = at {
+        if let Some(&index) = tree.by_node.get(&cur) {
+            return (crate::svg::is_root(old, cur) && crate::svg::is_root(new, cur))
+                .then_some(index);
+        }
+        let parent = new.dom.parent(cur).or_else(|| old.dom.parent(cur));
+        if !in_a_drawing(old, new, cur) {
+            return None;
+        }
+        at = parent;
+    }
+    None
+}
+
+/// Whether `id` or any of its SVG ancestors either carries an `id` attribute (so an external
+/// `<use>` / `url(#...)` can reference it via `svg::find_id`) or is itself rendered (so it lives
+/// inside a visible `<svg>`).
+fn has_reachable_svg_ancestor(
+    snapshot: &Snapshot,
+    id: NodeId,
+    seen: &mut HashMap<NodeId, bool>,
+) -> bool {
+    let mut at = Some(id);
+    while let Some(cur) = at {
+        let Some(node) = snapshot.dom.get(cur) else {
+            break;
+        };
+        if node.namespace == Namespace::Svg
+            && (node.attr("id").is_some() || Shown::is_rendered(snapshot, seen, cur))
+        {
+            return true;
+        }
+        at = node.parent;
+    }
+    false
+}
+
 /// Whether a change to the node `id`, which is not on show, can still change what is. A drawing
 /// copies what its `<use>`, gradients and patterns point at from anywhere in the document (an
-/// icon sprite in a hidden `<svg>`), by the first element with that `id`; so a node of an SVG
-/// namespace, an `id` that came or went, or a subtree with SVG in it put in or taken out, all
-/// reach the drawings that name it.
-fn reaches_a_drawing(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
-    if in_a_drawing(old, new, id) {
+/// icon sprite in a hidden `<svg>`), by the first element with that `id`; so a node inside an
+/// identified or visible SVG ancestor, an `id` that came or went, or a subtree carrying an
+/// identified SVG element put in or taken out, can reach visible drawings. Plain un-identified
+/// `<svg>` icons inside `display: none` subtrees cannot be referenced externally.
+fn reaches_a_drawing(old: &Snapshot, new: &Snapshot, id: NodeId, shown: &mut Shown<'_>) -> bool {
+    if has_reachable_svg_ancestor(old, id, &mut shown.old_seen)
+        || has_reachable_svg_ancestor(new, id, &mut shown.new_seen)
+    {
         return true;
     }
     let (Some(before), Some(after)) = (old.dom.get(id), new.dom.get(id)) else {
         // It is not in one of the two: it came or went with its subtree.
         return [(old, id), (new, id)]
             .iter()
-            .any(|(snapshot, id)| holds_svg(snapshot, *id));
+            .any(|(snapshot, id)| holds_identified_svg(snapshot, *id));
     };
     if before.attr("id") != after.attr("id") {
         return true;
@@ -848,18 +911,21 @@ fn reaches_a_drawing(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
         .children
         .iter()
         .filter(|child| !after.children.contains(child));
-    came.into_iter().any(|child| holds_svg(new, *child))
-        || went.into_iter().any(|child| holds_svg(old, *child))
+    came.into_iter()
+        .any(|child| holds_identified_svg(new, *child))
+        || went
+            .into_iter()
+            .any(|child| holds_identified_svg(old, *child))
 }
 
-/// Whether `id` or anything below it is of an SVG namespace.
-fn holds_svg(snapshot: &Snapshot, id: NodeId) -> bool {
+/// Whether `id` or anything below it is an SVG element with an `id` attribute.
+fn holds_identified_svg(snapshot: &Snapshot, id: NodeId) -> bool {
     let mut stack = vec![id];
     while let Some(node) = stack.pop() {
         let Some(found) = snapshot.dom.get(node) else {
             continue;
         };
-        if found.namespace == Namespace::Svg {
+        if found.namespace == Namespace::Svg && found.attr("id").is_some() {
             return true;
         }
         stack.extend(found.children.iter().copied());
@@ -926,7 +992,12 @@ fn is_generated_part(part: PseudoElement) -> bool {
 /// the box's style moved in its looks only (the colour of an outside marker, the background of
 /// a `::after` a `:hover` changes), a reread of the lines where it is the content of a block that
 /// changed. `None` when one came or went, or its `content` changed, or it moved a box: a layout.
-fn generated_changes(old: &Snapshot, new: &Snapshot, tree: &BoxTree) -> Option<Generated> {
+fn generated_changes(
+    old: &Snapshot,
+    new: &Snapshot,
+    tree: &BoxTree,
+    shown: &mut Shown<'_>,
+) -> Option<Generated> {
     let mut found = Generated::default();
     if Arc::ptr_eq(&old.pseudo, &new.pseudo) {
         return Some(found);
@@ -934,7 +1005,7 @@ fn generated_changes(old: &Snapshot, new: &Snapshot, tree: &BoxTree) -> Option<G
     let mut old_generated = 0usize;
     for (key, before) in old.pseudo.iter() {
         let (node, part) = *key;
-        if !is_generated_part(part) {
+        if !is_generated_part(part) || !shown.is_shown(node) {
             continue;
         }
         old_generated += 1;
@@ -978,7 +1049,7 @@ fn generated_changes(old: &Snapshot, new: &Snapshot, tree: &BoxTree) -> Option<G
     let new_generated = new
         .pseudo
         .keys()
-        .filter(|(_, part)| is_generated_part(*part))
+        .filter(|(node, part)| is_generated_part(*part) && shown.is_shown(*node))
         .count();
     if new_generated != old_generated {
         return None;
