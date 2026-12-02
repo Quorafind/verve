@@ -1,0 +1,974 @@
+//! Sandboxed web page isolate (`WebPageGuest`) and per-tab navigation controller (`TabSession`).
+//!
+//! Each tab runs inside its own [`verve::isolate::Isolate`] with zero Node globals, zero
+//! filesystem access, zero Electron APIs, and Verve's native HTTP/HTTPS/TLS loader. Navigating to
+//! a new document retires the previous isolate and spawns a fresh one so memory from the previous
+//! page is reclaimed immediately.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use verve::boa_engine::JsString;
+use verve::isolate::{Guest, InterruptHandle, Isolate, Options as IsolateOptions, Outbox};
+use verve::{FsAccess, NetworkRule, Permissions, Runtime};
+use verve_dom::{Document, FrameClock, LoadEvent, Options as DomOptions, Request};
+use verve_layout::TextMeasurer;
+use verve_page::{
+    DragInput, PageImages, PageInput, PageLayout, PageView, dispatch_person_input, live_node,
+    split_scrolls,
+};
+
+use crate::cookies::BrowserCookies;
+use crate::history::{History, fallback_title};
+use crate::url_bar::{START_URL, error_page_html, is_allowed_navigation, start_page_html};
+
+/// Standard desktop browser User-Agent sent to web servers.
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.0";
+
+/// Hidden tabs throttle script timers (`setTimeout`/`setInterval`) to 1 Hz.
+const HIDDEN_BEAT: Duration = Duration::from_secs(1);
+
+/// Quiet tabs run a one-shot GC + detached-DOM sweep + allocator purge after this delay.
+const IDLE_SWEEP_DELAY: Duration = Duration::from_secs(2);
+
+/// Configuration passed when spawning a fresh [`WebPageGuest`].
+#[derive(Clone)]
+pub struct PageConfig {
+    pub viewport: (f32, f32),
+    pub scale: f32,
+    pub dark: bool,
+    pub visible: bool,
+    pub measurer: Arc<dyn TextMeasurer>,
+    pub cookies: BrowserCookies,
+}
+
+/// Low-level events emitted by [`WebPageGuest`] to its owning [`TabSession`].
+#[derive(Clone, Debug)]
+pub enum TabEvent {
+    LoadStarted,
+    Committed {
+        url: String,
+    },
+    InPageUrl {
+        url: String,
+    },
+    LoadFinished,
+    LoadFailed {
+        url: String,
+        code: i32,
+        description: String,
+    },
+    TitleChanged(String),
+    NavigateRequest {
+        url: String,
+        replace: bool,
+    },
+    ReloadRequest,
+    OpenTab {
+        url: String,
+    },
+    WriteClipboard {
+        text: String,
+    },
+    ZoomDelta {
+        zoom_in: bool,
+    },
+}
+
+/// High-level actions emitted by [`TabSession::poll`] for the browser UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabAction {
+    /// Tab title, URL, loading state, or history buttons changed.
+    MetaChanged,
+    /// Document switched to a new generation (dismiss open `<select>` popups / typing echo).
+    DocumentChanged(u64),
+    /// Page called `window.open(url)` — open a new tab.
+    OpenTab(String),
+    /// Page wrote text to the clipboard.
+    WriteClipboard(String),
+}
+
+/// One sandboxed web page running inside a dedicated Verve isolate thread.
+pub struct WebPageGuest {
+    runtime: Runtime,
+    document: Document,
+    layout: PageLayout,
+    images: PageImages,
+    drop_effect: Option<verve_dom::DropEffect>,
+    url: String,
+    said_wants_frame: bool,
+    timers_ran: Instant,
+    last_activity: Instant,
+    idle_swept: bool,
+    pending_events: Vec<TabEvent>,
+    stopped: bool,
+}
+
+impl WebPageGuest {
+    /// Constructs a clean, zero-trust web page guest with Node globals stripped.
+    pub fn new(config: PageConfig) -> Self {
+        let mut runtime = build_sandbox_runtime();
+        let document = verve_dom::install(
+            &mut runtime,
+            DomOptions {
+                url: "about:blank".into(),
+                user_agent: Some(USER_AGENT.into()),
+                viewport: config.viewport,
+                device_pixel_ratio: config.scale,
+                dark: config.dark,
+                frames: FrameClock::Host,
+                loader: None,
+                cookies: Some(Box::new(config.cookies)),
+                permissions: None,
+                workers_node: false,
+                ..DomOptions::default()
+            },
+        )
+        .expect("web document installs");
+        if !config.visible {
+            document.set_visibility(&mut runtime, true);
+        }
+        // Keep remote `@font-face` binaries out of GPUI's process-global TextSystem until
+        // per-page font unloading exists, avoiding cross-site leakage across tabs.
+        let layout = PageLayout::install_with_fonts(&document, config.measurer.for_page(), false);
+        let mut images = PageImages::new();
+        if !config.visible {
+            images.set_hidden(true, Instant::now());
+        }
+        Self {
+            runtime,
+            document,
+            layout,
+            images,
+            drop_effect: None,
+            url: String::new(),
+            said_wants_frame: false,
+            timers_ran: Instant::now(),
+            last_activity: Instant::now(),
+            idle_swept: false,
+            pending_events: Vec::new(),
+            stopped: false,
+        }
+    }
+
+    /// Attaches the isolate poker so async network/image completions wake this thread immediately.
+    pub fn attach_waker(&mut self, waker: verve::Waker) {
+        self.runtime.set_waker(Some(waker.clone()));
+        self.images.set_waker(waker);
+    }
+
+    /// Starts loading `url` (built-in `verve://start`, `about:blank`, or HTTP/HTTPS/data).
+    pub fn load_url(&mut self, url: &str) {
+        self.note_activity();
+        self.stopped = false;
+        if url.eq_ignore_ascii_case(START_URL) {
+            self.url = START_URL.to_owned();
+            self.document
+                .load_html(&mut self.runtime, START_URL, &start_page_html());
+            self.collect_load_events();
+            return;
+        }
+        if url.eq_ignore_ascii_case("about:blank") {
+            self.url = "about:blank".to_owned();
+            self.document.load_html(
+                &mut self.runtime,
+                "about:blank",
+                "<!DOCTYPE html><html><head><title>New Tab</title></head><body></body></html>",
+            );
+            self.collect_load_events();
+            return;
+        }
+        if !is_allowed_navigation(url) {
+            self.show_error_page(url, -301, "ERR_DISALLOWED_URL_SCHEME");
+            return;
+        }
+        self.document.navigate_initial(&mut self.runtime, url);
+        self.collect_load_events();
+    }
+
+    /// Evaluates a snippet inside the page (primarily for headless tests and diagnostics).
+    pub fn eval_string(&mut self, script: &str) -> Result<String, String> {
+        self.note_activity();
+        let value = self.runtime.eval(script).map_err(|err| err.to_string())?;
+        let text = verve::native::text_of(&value, self.runtime.context())
+            .map_err(|err| err.to_string())?;
+        Ok(text)
+    }
+
+    /// Applies one shell input message to this page.
+    pub fn apply_input(&mut self, input: PageInput) {
+        if !matches!(input, PageInput::Visibility(false)) {
+            self.note_activity();
+        }
+        match input {
+            PageInput::Viewport { width, height, .. } => {
+                self.document.set_viewport(&mut self.runtime, width, height);
+            }
+            PageInput::ColorScheme { dark } => {
+                self.document.set_color_scheme(&mut self.runtime, dark);
+            }
+            PageInput::Layout(_) | PageInput::ScrollOffsets(_) => {}
+            PageInput::Wheel {
+                pointer,
+                dx,
+                dy,
+                target,
+                smooth,
+            } => self.handle_wheel(&pointer, (dx, dy), target, smooth),
+            PageInput::Focus(on) => self.document.set_window_focus(&mut self.runtime, on),
+            PageInput::Visibility(drawn) => {
+                let hidden = !drawn;
+                self.document.set_visibility(&mut self.runtime, hidden);
+                self.images.set_hidden(hidden, Instant::now());
+            }
+            PageInput::Frame { .. } => self.handle_frame(),
+            PageInput::Drag(drag) => self.handle_drag(drag),
+            PageInput::ClipboardContents { call, data } => {
+                self.document
+                    .settle_clipboard(&mut self.runtime, call, &data);
+            }
+            other => self.handle_person_input(other),
+        }
+    }
+
+    fn handle_wheel(
+        &mut self,
+        pointer: &verve_dom::Pointer,
+        (dx, dy): (f32, f32),
+        target: Option<verve_dom::NodeId>,
+        smooth: Option<Instant>,
+    ) {
+        let node = live_node(&self.document, target);
+        let allowed = match node {
+            Some(node) => self
+                .document
+                .wheel_on(&mut self.runtime, node, pointer, (dx, dy)),
+            None => self.document.wheel(&mut self.runtime, pointer, dx, dy),
+        };
+        if !allowed {
+            return;
+        }
+        if pointer.modifiers.ctrl && dy != 0. {
+            self.pending_events
+                .push(TabEvent::ZoomDelta { zoom_in: dy < 0. });
+            return;
+        }
+        let at = [pointer.x, pointer.y];
+        let by = if pointer.modifiers.shift && dx == 0. {
+            [dy, 0.]
+        } else {
+            [dx, dy]
+        };
+        match smooth {
+            Some(stamp) => self.layout.wheel_smoothly(&self.document, at, by, stamp),
+            None => self.layout.wheel(&mut self.runtime, &self.document, at, by),
+        }
+    }
+
+    fn handle_frame(&mut self) {
+        if !self.document.is_hidden() {
+            self.layout
+                .glide(&mut self.runtime, &self.document, Instant::now());
+            let now = verve::now(self.runtime.context());
+            self.document.frame(&mut self.runtime, now);
+        }
+    }
+
+    fn handle_drag(&mut self, drag: DragInput) {
+        let (runtime, document) = (&mut self.runtime, &self.document);
+        self.drop_effect = match drag {
+            DragInput::Enter { data, pointer } => {
+                Some(document.drag_enter(runtime, data, &pointer))
+            }
+            DragInput::Over { pointer } => Some(document.drag_over(runtime, &pointer)),
+            DragInput::Leave => {
+                document.drag_leave(runtime);
+                None
+            }
+            DragInput::Drop { pointer } => {
+                document.drop(runtime, &pointer);
+                None
+            }
+        };
+    }
+
+    fn handle_person_input(&mut self, input: PageInput) {
+        let moves_caret = matches!(
+            input,
+            PageInput::Key { down: true, .. }
+                | PageInput::Text(_)
+                | PageInput::Composition(_)
+                | PageInput::Pointer { .. }
+        );
+        let before = moves_caret.then(|| self.document.field_mark());
+        let _ = dispatch_person_input(&mut self.runtime, &self.document, input);
+        if before.is_some_and(|before| before != self.document.field_mark()) {
+            self.layout.follow_caret(&mut self.runtime, &self.document);
+        }
+    }
+
+    fn show_error_page(&mut self, url: &str, code: i32, description: &str) {
+        self.pending_events.push(TabEvent::LoadFailed {
+            url: url.to_owned(),
+            code,
+            description: description.to_owned(),
+        });
+        let html = error_page_html(url, code, description);
+        self.document.load_html(&mut self.runtime, url, &html);
+        self.collect_load_events();
+    }
+
+    fn note_activity(&mut self) {
+        self.last_activity = Instant::now();
+        self.idle_swept = false;
+    }
+
+    fn can_idle_sweep(&self) -> bool {
+        !self.idle_swept
+            && !self.document.is_loading()
+            && !self.document.wants_frame()
+            && self.layout.gliding().is_empty()
+    }
+
+    fn maybe_idle_sweep(&mut self) {
+        if !self.can_idle_sweep() {
+            return;
+        }
+        if !self.document.is_hidden() && self.last_activity.elapsed() < IDLE_SWEEP_DELAY {
+            return;
+        }
+        self.document.sweep(&mut self.runtime);
+        verve_page::allocator::purge();
+        self.idle_swept = true;
+    }
+
+    fn collect_load_events(&mut self) {
+        let mut failed: Option<(String, i32, String)> = None;
+        for event in self.document.take_load_events() {
+            match event {
+                LoadEvent::Started => self.pending_events.push(TabEvent::LoadStarted),
+                LoadEvent::Committed(url) => {
+                    self.url.clone_from(&url);
+                    self.pending_events.push(TabEvent::Committed { url });
+                }
+                LoadEvent::Loaded => self.pending_events.push(TabEvent::LoadFinished),
+                LoadEvent::Failed {
+                    code,
+                    description,
+                    url,
+                } => {
+                    if !self.stopped {
+                        failed = Some((url, code, description));
+                    }
+                }
+                LoadEvent::Title(title) => {
+                    self.pending_events.push(TabEvent::TitleChanged(title));
+                }
+                LoadEvent::DomContentLoaded | LoadEvent::Icons(_) | LoadEvent::FirstPaintable => {}
+            }
+        }
+        if let Some((url, code, description)) = failed {
+            self.pending_events.push(TabEvent::LoadFailed {
+                url: url.clone(),
+                code,
+                description: description.clone(),
+            });
+            let html = error_page_html(&url, code, &description);
+            self.document.load_html(&mut self.runtime, &url, &html);
+            let _ = self.document.take_load_events();
+            self.pending_events.push(TabEvent::LoadFinished);
+        }
+        let now = self.document.url();
+        if !self.url.is_empty() && now != self.url {
+            self.url.clone_from(&now);
+            self.pending_events.push(TabEvent::InPageUrl { url: now });
+        }
+    }
+
+    fn collect_requests(&mut self) {
+        let (scrolls, rest) = split_scrolls(self.document.take_requests());
+        for req in rest {
+            match req {
+                Request::Navigate { url, replace } => {
+                    self.pending_events
+                        .push(TabEvent::NavigateRequest { url, replace });
+                }
+                Request::Reload => self.pending_events.push(TabEvent::ReloadRequest),
+                Request::Open { url, .. } => {
+                    self.pending_events.push(TabEvent::OpenTab { url });
+                }
+                Request::WriteClipboard {
+                    text: Some(text), ..
+                } => {
+                    self.pending_events.push(TabEvent::WriteClipboard { text });
+                }
+                Request::Title(title) => {
+                    self.pending_events.push(TabEvent::TitleChanged(title));
+                }
+                _ => {}
+            }
+        }
+        self.layout
+            .reveal(&mut self.runtime, &self.document, scrolls);
+    }
+}
+
+impl Guest for WebPageGuest {
+    type View = PageView;
+    type Event = TabEvent;
+
+    fn tick(&mut self) {
+        if self.document.is_hidden() && self.timers_ran.elapsed() < HIDDEN_BEAT {
+            self.runtime.run_due_free();
+            self.runtime.run_workers();
+            self.runtime.run_microtasks();
+        } else {
+            self.runtime.run_due();
+            self.runtime.run_workers();
+            self.runtime.run_microtasks();
+            self.timers_ran = Instant::now();
+        }
+        self.document.pump_loads(&mut self.runtime);
+        self.collect_load_events();
+        self.document.deliver_layout(&mut self.runtime);
+        self.maybe_idle_sweep();
+    }
+
+    fn next_due(&self) -> Option<Duration> {
+        let held = self
+            .document
+            .is_hidden()
+            .then(|| HIDDEN_BEAT.saturating_sub(self.timers_ran.elapsed()));
+        let until = held.map(|h| self.runtime.now() + h.as_secs_f64() * 1000.);
+        let due = self
+            .runtime
+            .next_due_held(until)
+            .map(|t| Duration::from_secs_f64(((t - self.runtime.now()) / 1000.).max(0.)));
+        let loading_poll = (self.document.is_loading() && self.document.pending_loads() > 0)
+            .then_some(Duration::from_millis(5));
+        let decoding =
+            (self.images.pending() > 0 && !self.images.wakes()).then_some(Duration::from_millis(5));
+        let frame = self.images.next_frame(Instant::now());
+        let release = self.images.next_release();
+        let idle_sweep = self.can_idle_sweep().then(|| {
+            if self.document.is_hidden() {
+                Duration::ZERO
+            } else {
+                IDLE_SWEEP_DELAY.saturating_sub(self.last_activity.elapsed())
+            }
+        });
+        due.into_iter()
+            .chain(loading_poll)
+            .chain(decoding)
+            .chain(frame)
+            .chain(release)
+            .chain(idle_sweep)
+            .min()
+    }
+
+    fn drain(&mut self, out: &mut Outbox<TabEvent>) {
+        self.collect_load_events();
+        self.collect_requests();
+        for event in self.pending_events.drain(..) {
+            out.push(event);
+        }
+    }
+
+    fn publish(&mut self, applied: u64, ran: bool) -> Option<PageView> {
+        self.document.commit_canvases();
+        self.document.ensure_layout();
+        self.layout.follow_focus(&mut self.runtime, &self.document);
+        self.layout
+            .show_selection(&mut self.runtime, &self.document);
+        let update = self.document.update();
+        self.document.wake_frames(&mut self.runtime);
+        let changed = !update.changes.is_empty();
+        let (list, new_list) = self.layout.list();
+        self.images.sync(
+            &update.snapshot.images,
+            &update.snapshot.canvases,
+            (new_list.then_some(&*list), update.snapshot.viewport),
+        );
+        let (images, new_images) = self.images.table();
+        let (list, moved) = self.images.animate(&list, Instant::now());
+        let open_select = self.document.take_open_select();
+        let gliding = self.layout.gliding();
+        let wants_frame =
+            (self.document.wants_frame() || !gliding.is_empty()) && !self.document.is_hidden();
+        let flipped = std::mem::replace(&mut self.said_wants_frame, wants_frame) != wants_frame;
+        let wanted = ran
+            || changed
+            || new_list
+            || new_images
+            || moved
+            || open_select.is_some()
+            || wants_frame
+            || flipped;
+        wanted.then(|| PageView {
+            applied,
+            update: Some(update),
+            wants_frame,
+            gliding,
+            cursor: None,
+            ime_rect: self
+                .document
+                .focused()
+                .and_then(|field| list.caret_of(field))
+                .or_else(|| self.document.caret_rect()),
+            drop_effect: self.drop_effect,
+            display_list: Some(list),
+            images,
+            open_select,
+        })
+    }
+
+    fn interrupt_handle(&mut self) -> Option<InterruptHandle> {
+        Some(self.runtime.interrupt_handle())
+    }
+
+    fn shutdown(&mut self) {
+        self.runtime.flush_code_cache();
+    }
+}
+
+/// Builds a strictly sandboxed browser [`Runtime`]: outbound network allowed, zero filesystem
+/// access, web-standard ESM resolution, and all Node globals removed from the global object.
+fn build_sandbox_runtime() -> Runtime {
+    let mut runtime = Runtime::new();
+    runtime.set_permissions(Permissions {
+        outbound: vec![NetworkRule {
+            host: None,
+            port: None,
+        }],
+        fs_read: FsAccess::Only(Vec::new()),
+        fs_write: FsAccess::Only(Vec::new()),
+        ..Permissions::default()
+    });
+    runtime.set_web_modules(true);
+    let context = runtime.context();
+    let global = context.global_object();
+    for name in verve::NODE_GLOBALS {
+        let _ = global.delete_property_or_throw(JsString::from(name), context);
+    }
+    runtime
+}
+
+/// Owns one browser tab's navigation history and live [`Isolate<WebPageGuest>`].
+pub struct TabSession {
+    id: u64,
+    generation: u64,
+    history: History,
+    loading: bool,
+    viewport: (f32, f32, f32),
+    dark: bool,
+    visible: bool,
+    measurer: Arc<dyn TextMeasurer>,
+    cookies: BrowserCookies,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    isolate: Option<Isolate<WebPageGuest>>,
+}
+
+/// Initial parameters for creating a [`TabSession`].
+pub struct TabInit {
+    pub id: u64,
+    pub url: String,
+    pub viewport: (f32, f32, f32),
+    pub dark: bool,
+    pub visible: bool,
+    pub measurer: Arc<dyn TextMeasurer>,
+    pub cookies: BrowserCookies,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl TabSession {
+    /// Creates a new tab session and immediately begins loading `init.url`.
+    pub fn new(init: TabInit) -> Self {
+        let initial_url = init.url;
+        let mut session = Self {
+            id: init.id,
+            generation: 0,
+            history: History::new(initial_url.clone()),
+            loading: false,
+            viewport: init.viewport,
+            dark: init.dark,
+            visible: init.visible,
+            measurer: init.measurer,
+            cookies: init.cookies,
+            wake: init.wake,
+            isolate: None,
+        };
+        session.spawn_and_load(initial_url);
+        session
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn url(&self) -> &str {
+        self.history
+            .current()
+            .map_or(START_URL, |entry| entry.url.as_str())
+    }
+
+    pub fn title(&self) -> &str {
+        self.history
+            .current()
+            .map_or("New Tab", |entry| entry.title.as_str())
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn can_back(&self) -> bool {
+        self.history.can_back()
+    }
+
+    pub fn can_forward(&self) -> bool {
+        self.history.can_forward()
+    }
+
+    /// Navigates to `url`, pushing onto the history stack (or replacing when `replace` is true).
+    pub fn navigate(&mut self, url: String, replace: bool) {
+        if replace {
+            self.history.replace(url.clone());
+        } else {
+            self.history.push(url.clone());
+        }
+        self.spawn_and_load(url);
+    }
+
+    /// Navigates one step backward in history if possible.
+    pub fn back(&mut self) -> bool {
+        let Some(url) = self.history.back() else {
+            return false;
+        };
+        self.spawn_and_load(url);
+        true
+    }
+
+    /// Navigates one step forward in history if possible.
+    pub fn forward(&mut self) -> bool {
+        let Some(url) = self.history.forward() else {
+            return false;
+        };
+        self.spawn_and_load(url);
+        true
+    }
+
+    /// Reloads the current URL in a fresh isolate.
+    pub fn reload(&mut self) {
+        let url = self.url().to_owned();
+        self.spawn_and_load(url);
+    }
+
+    /// Stops an in-flight load and interrupts any running script.
+    pub fn stop(&mut self) {
+        self.loading = false;
+        if let Some(isolate) = &self.isolate {
+            isolate.interrupt();
+            let _ = isolate.send(|guest, _| {
+                guest.stopped = true;
+            });
+        }
+    }
+
+    /// Updates the viewport size and scale factor, forwarding to the live isolate if changed.
+    pub fn set_viewport(&mut self, width: f32, height: f32, scale: f32) {
+        let next = (width, height, scale);
+        if self.viewport == next || width <= 0. || height <= 0. {
+            return;
+        }
+        self.viewport = next;
+        let _ = self.send_input(PageInput::Viewport {
+            width,
+            height,
+            scale,
+        });
+    }
+
+    /// Updates tab visibility (background tabs throttle timers to 1 Hz and reclaim idle memory).
+    pub fn set_visible(&mut self, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        let _ = self.send_input(PageInput::Visibility(visible));
+    }
+
+    /// Updates dark mode preference (`prefers-color-scheme`).
+    pub fn set_dark(&mut self, dark: bool) {
+        if self.dark == dark {
+            return;
+        }
+        self.dark = dark;
+        let _ = self.send_input(PageInput::ColorScheme { dark });
+    }
+
+    /// Sends one [`PageInput`] to the active isolate and returns its job serial number.
+    pub fn send_input(&self, input: PageInput) -> u64 {
+        let Some(isolate) = &self.isolate else {
+            return 0;
+        };
+        isolate.send(move |guest, _| guest.apply_input(input))
+    }
+
+    /// Sends an evaluation closure to the active isolate (used in tests and CLI verification).
+    pub fn eval_blocking(&self, script: String, timeout: Duration) -> Result<String, String> {
+        let isolate = self
+            .isolate
+            .as_ref()
+            .ok_or_else(|| "no active isolate".to_owned())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        isolate.send(move |guest, _| {
+            let _ = tx.send(guest.eval_string(&script));
+        });
+        rx.recv_timeout(timeout)
+            .map_err(|_| "eval timed out".to_owned())?
+    }
+
+    /// Drains the newest view and any queued page events from the active isolate.
+    pub fn poll(&mut self) -> (Option<PageView>, Vec<TabAction>) {
+        let Some(isolate) = &self.isolate else {
+            return (None, Vec::new());
+        };
+        let view = isolate.take_view();
+        let events = isolate.take_events();
+        let mut actions = Vec::new();
+        let mut meta_dirty = false;
+        let mut pending_nav: Option<(String, bool)> = None;
+        let mut pending_reload = false;
+        for event in events {
+            match event {
+                TabEvent::LoadStarted => {
+                    self.loading = true;
+                    meta_dirty = true;
+                }
+                TabEvent::Committed { url } => {
+                    self.history.update_url(url);
+                    meta_dirty = true;
+                }
+                TabEvent::InPageUrl { url } => {
+                    self.history.update_url(url);
+                    meta_dirty = true;
+                }
+                TabEvent::LoadFinished => {
+                    self.loading = false;
+                    meta_dirty = true;
+                }
+                TabEvent::LoadFailed { url, .. } => {
+                    self.history.update_url(url);
+                    self.loading = false;
+                    meta_dirty = true;
+                }
+                TabEvent::TitleChanged(title) => {
+                    self.history.update_title(title);
+                    meta_dirty = true;
+                }
+                TabEvent::NavigateRequest { url, replace } => {
+                    if is_allowed_navigation(&url) {
+                        pending_nav = Some((url, replace));
+                    }
+                }
+                TabEvent::ReloadRequest => pending_reload = true,
+                TabEvent::OpenTab { url } => {
+                    if is_allowed_navigation(&url) {
+                        actions.push(TabAction::OpenTab(url));
+                    }
+                }
+                TabEvent::WriteClipboard { text } => {
+                    actions.push(TabAction::WriteClipboard(text));
+                }
+                TabEvent::ZoomDelta { .. } => {}
+            }
+        }
+        if let Some((url, replace)) = pending_nav {
+            self.navigate(url, replace);
+            actions.push(TabAction::DocumentChanged(self.generation));
+            meta_dirty = true;
+        } else if pending_reload {
+            self.reload();
+            actions.push(TabAction::DocumentChanged(self.generation));
+            meta_dirty = true;
+        }
+        if meta_dirty {
+            actions.push(TabAction::MetaChanged);
+        }
+        (view, actions)
+    }
+
+    fn spawn_and_load(&mut self, url: String) {
+        if let Some(old) = self.isolate.take() {
+            old.retire();
+        }
+        self.generation += 1;
+        self.loading =
+            !url.eq_ignore_ascii_case(START_URL) && !url.eq_ignore_ascii_case("about:blank");
+        if let Some(entry) = self.history.current()
+            && entry.title.is_empty()
+        {
+            self.history.update_title(fallback_title(&url));
+        }
+        let config = PageConfig {
+            viewport: (self.viewport.0, self.viewport.1),
+            scale: self.viewport.2,
+            dark: self.dark,
+            visible: self.visible,
+            measurer: Arc::clone(&self.measurer),
+            cookies: self.cookies.clone(),
+        };
+        let wake = Arc::clone(&self.wake);
+        let options = IsolateOptions {
+            name: format!("browser-tab-{}-g{}", self.id, self.generation),
+            stack_size: 32 * 1024 * 1024,
+            idle: Duration::from_millis(250),
+        };
+        if let Ok(isolate) =
+            Isolate::spawn(options, move || WebPageGuest::new(config), move || wake())
+        {
+            let poker = isolate.poker();
+            let _ = isolate.send(move |guest, _| {
+                guest.attach_waker(poker);
+                guest.load_url(&url);
+            });
+            self.isolate = Some(isolate);
+        }
+    }
+}
+
+impl Drop for TabSession {
+    fn drop(&mut self) {
+        if let Some(old) = self.isolate.take() {
+            old.retire();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use verve_layout::HeadlessMeasurer;
+
+    use super::*;
+
+    fn start_test_server() -> (String, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let body = match path {
+                            "/page2" => {
+                                "<!DOCTYPE html><html><head><title>Page Two</title></head><body><h1>Second</h1></body></html>"
+                            }
+                            _ => {
+                                "<!DOCTYPE html><html><head><title>Page One</title></head><body><a id='go' href='/page2'>Next</a><script>window.__ok = (typeof process === 'undefined' && typeof require === 'undefined' && typeof Buffer === 'undefined'); document.title = window.__ok ? 'Sandbox OK' : 'Sandbox FAIL';</script></body></html>"
+                            }
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), stop)
+    }
+
+    fn wait_until_loaded(tab: &mut TabSession, timeout: Duration) -> Vec<TabAction> {
+        let start = Instant::now();
+        let mut all_actions = Vec::new();
+        while start.elapsed() < timeout {
+            let (_view, actions) = tab.poll();
+            all_actions.extend(actions);
+            if !tab.is_loading() && tab.title() != "127.0.0.1" && !tab.title().is_empty() {
+                return all_actions;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        all_actions
+    }
+
+    #[test]
+    fn loads_http_enforces_zero_trust_sandbox_and_navigates_history() {
+        let (base, stop) = start_test_server();
+        let mut tab = TabSession::new(TabInit {
+            id: 1,
+            url: format!("{base}/"),
+            viewport: (1024., 720., 1.),
+            dark: false,
+            visible: true,
+            measurer: Arc::new(HeadlessMeasurer),
+            cookies: BrowserCookies::new(),
+            wake: Arc::new(|| {}),
+        });
+
+        wait_until_loaded(&mut tab, Duration::from_secs(5));
+        assert_eq!(tab.title(), "Sandbox OK");
+        assert!(!tab.can_back());
+        assert!(!tab.can_forward());
+
+        // Navigate to page 2 and verify back/forward history.
+        tab.navigate(format!("{base}/page2"), false);
+        wait_until_loaded(&mut tab, Duration::from_secs(5));
+        assert_eq!(tab.title(), "Page Two");
+        assert!(tab.can_back());
+        assert!(!tab.can_forward());
+
+        assert!(tab.back());
+        wait_until_loaded(&mut tab, Duration::from_secs(5));
+        assert_eq!(tab.title(), "Sandbox OK");
+        assert!(tab.can_forward());
+
+        assert!(tab.forward());
+        wait_until_loaded(&mut tab, Duration::from_secs(5));
+        assert_eq!(tab.title(), "Page Two");
+
+        // Trigger window.open from page script and confirm TabAction::OpenTab arrives.
+        let _ = tab.eval_blocking(
+            "window.open('https://example.com', '_blank'); 'ok'".into(),
+            Duration::from_secs(2),
+        );
+        let mut opened = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && opened.is_none() {
+            let (_, actions) = tab.poll();
+            for action in actions {
+                if let TabAction::OpenTab(url) = action {
+                    opened = Some(url);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(opened.as_deref(), Some("https://example.com/"));
+
+        stop.store(true, Ordering::Relaxed);
+    }
+}

@@ -1,0 +1,724 @@
+//! Root GPUI multi-tab browser window (`BrowserWindow`).
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::prelude::*;
+use gpui::{ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, Window, div, px, rgb};
+use verve_layout::TextMeasurer;
+use verve_page::{HoverNotice, PageInput};
+use verve_webview::{DomView, GpuiMeasurer, Shown, white};
+
+use crate::address_bar::{AddressKeyOutcome, UrlEditor, handle_key, render_address_bar};
+use crate::chrome::{
+    TabStripActions, TabStripItem, nav_button, render_hover_pill, render_loading_bar,
+    render_tab_strip,
+};
+use crate::cookies::BrowserCookies;
+use crate::page_guest::{TabAction, TabInit, TabSession};
+use crate::url_bar::{START_URL, normalize_input};
+
+struct BrowserTab {
+    session: TabSession,
+    view: Entity<DomView>,
+    wants_frame: bool,
+    frame_scheduled: bool,
+    hover_url: String,
+    last_viewport: (f32, f32),
+}
+
+/// Top-level GPUI view hosting tabs, navigation chrome, address bar, and the active [`DomView`].
+pub struct BrowserWindow {
+    tabs: Vec<BrowserTab>,
+    active: usize,
+    next_tab_id: u64,
+    address_focus: FocusHandle,
+    url_editor: UrlEditor,
+    measurer: Arc<dyn TextMeasurer>,
+    cookies: BrowserCookies,
+    wake_tx: async_channel::Sender<()>,
+    dark: bool,
+    scale: f32,
+}
+
+impl BrowserWindow {
+    /// Creates a browser window initialized with one or more starting URLs.
+    pub fn new(
+        initial_urls: Vec<String>,
+        measurer: Arc<GpuiMeasurer>,
+        cookies: BrowserCookies,
+        wake_tx: async_channel::Sender<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let scale = window.scale_factor();
+        let address_focus = cx.focus_handle();
+        let mut browser = Self {
+            tabs: Vec::new(),
+            active: 0,
+            next_tab_id: 1,
+            address_focus,
+            url_editor: UrlEditor::new(START_URL),
+            measurer: measurer as Arc<dyn TextMeasurer>,
+            cookies,
+            wake_tx,
+            dark,
+            scale,
+        };
+        let urls = if initial_urls.is_empty() {
+            vec![START_URL.to_owned()]
+        } else {
+            initial_urls
+        };
+        for (i, url) in urls.into_iter().enumerate() {
+            browser.open_tab(url, i == 0, window, cx);
+        }
+        browser.sync_window_meta(window);
+        browser
+    }
+
+    /// Pumps views and events from every live tab isolate onto their GPUI [`DomView`]s.
+    pub fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
+        let mut to_open: Vec<String> = Vec::new();
+        for idx in 0..self.tabs.len() {
+            let is_active = idx == self.active;
+            let (view_opt, actions) = self.tabs[idx].session.poll();
+            if let Some(page_view) = view_opt {
+                self.apply_page_view(idx, page_view, window, cx);
+                changed = true;
+            }
+            for action in actions {
+                match action {
+                    TabAction::MetaChanged => changed = true,
+                    TabAction::DocumentChanged(generation) => {
+                        self.tabs[idx].hover_url.clear();
+                        self.tabs[idx].view.update(cx, |v, cx| {
+                            if v.note_document(generation) {
+                                cx.notify();
+                            }
+                        });
+                        changed = true;
+                    }
+                    TabAction::OpenTab(url) => to_open.push(url),
+                    TabAction::WriteClipboard(text) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+            }
+            if is_active {
+                self.schedule_frame_if_needed(idx, window, cx);
+            }
+        }
+        for url in to_open {
+            self.open_tab(url, true, window, cx);
+            changed = true;
+        }
+        if changed {
+            self.sync_window_meta(window);
+            cx.notify();
+        }
+    }
+
+    fn apply_page_view(
+        &mut self,
+        idx: usize,
+        page_view: verve_page::PageView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = &mut self.tabs[idx];
+        tab.wants_frame = page_view.wants_frame;
+        tab.view.update(cx, |dom, cx| {
+            let mut redraw = false;
+            if let Some(update) = page_view.update
+                && dom.set_page(
+                    update.snapshot,
+                    (page_view.ime_rect, page_view.applied, &page_view.gliding),
+                )
+            {
+                window.invalidate_character_coordinates();
+                redraw = true;
+            }
+            if let Some(list) = page_view.display_list
+                && dom.show(list) != Shown::Unchanged
+            {
+                redraw = true;
+            }
+            if dom.show_images(page_view.images) {
+                redraw = true;
+            }
+            if let Some(select) = page_view.open_select
+                && dom.open_popup(select)
+            {
+                redraw = true;
+            }
+            if redraw {
+                cx.notify();
+            }
+        });
+    }
+
+    fn schedule_frame_if_needed(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        if !tab.wants_frame || tab.frame_scheduled {
+            return;
+        }
+        tab.frame_scheduled = true;
+        let tab_id = tab.session.id();
+        let entity = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.session.id() == tab_id) {
+                    tab.frame_scheduled = false;
+                    if tab.wants_frame {
+                        let _ = tab.session.send_input(PageInput::Frame { now: 0. });
+                    }
+                }
+                this.pump(window, cx);
+            });
+        });
+    }
+
+    /// Opens a new tab at `url`, optionally making it the active tab.
+    pub fn open_tab(
+        &mut self,
+        url: String,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let vp = self.current_viewport(window);
+        let wake_tx = self.wake_tx.clone();
+        let session = TabSession::new(TabInit {
+            id,
+            url,
+            viewport: (vp.0, vp.1, self.scale),
+            dark: self.dark,
+            visible: activate,
+            measurer: Arc::clone(&self.measurer),
+            cookies: self.cookies.clone(),
+            wake: Arc::new(move || {
+                let _ = wake_tx.try_send(());
+            }),
+        });
+        let jobs = Rc::new(Cell::new(0u64));
+        let view = self.make_dom_view(id, jobs, cx);
+        if activate && let Some(prev) = self.tabs.get_mut(self.active) {
+            prev.session.set_visible(false);
+        }
+        self.tabs.push(BrowserTab {
+            session,
+            view,
+            wants_frame: false,
+            frame_scheduled: false,
+            hover_url: String::new(),
+            last_viewport: vp,
+        });
+        if activate {
+            self.active = self.tabs.len() - 1;
+            let cur_url = self.tabs[self.active].session.url().to_owned();
+            self.url_editor.reset_to(&cur_url);
+            if cur_url.eq_ignore_ascii_case(START_URL) {
+                self.focus_address_bar(window, cx);
+            } else {
+                self.focus_active_page(window, cx);
+            }
+            self.sync_window_meta(window);
+        }
+        cx.notify();
+    }
+
+    fn make_dom_view(
+        &self,
+        tab_id: u64,
+        jobs: Rc<Cell<u64>>,
+        cx: &mut Context<Self>,
+    ) -> Entity<DomView> {
+        let measurer = Arc::clone(&self.measurer);
+        let browser_for_input = cx.entity().downgrade();
+        let browser_for_keys = cx.entity().downgrade();
+        let browser_for_hover = cx.entity().downgrade();
+        let jobs_in = Rc::clone(&jobs);
+        let jobs_keys = Rc::clone(&jobs);
+        cx.new(move |cx| {
+            let mut view = DomView::new(Some(white()));
+            view.attach(cx);
+            view.set_echo(measurer, jobs);
+            let app_input = cx.to_async();
+            view.on_input(Rc::new(move |input| {
+                let mut app = app_input.clone();
+                let jobs_in = Rc::clone(&jobs_in);
+                let _ = browser_for_input.update(&mut app, |this, _| {
+                    if let Some(tab) = this.tabs.iter().find(|t| t.session.id() == tab_id) {
+                        jobs_in.set(tab.session.send_input(input));
+                    }
+                });
+            }));
+            let app_keys = cx.to_async();
+            view.on_keys(Rc::new(move |down, key| {
+                let mut app = app_keys.clone();
+                let jobs_keys = Rc::clone(&jobs_keys);
+                let _ = browser_for_keys.update(&mut app, |this, _| {
+                    if let Some(tab) = this.tabs.iter().find(|t| t.session.id() == tab_id) {
+                        jobs_keys.set(tab.session.send_input(PageInput::Key { down, key }));
+                    }
+                });
+            }));
+            let app_hover = cx.to_async();
+            view.on_hover(Rc::new(move |notice| {
+                if let HoverNotice::UpdateTargetUrl(url) = notice {
+                    let mut app = app_hover.clone();
+                    let _ = browser_for_hover.update(&mut app, |this, cx| {
+                        if let Some(tab) = this.tabs.iter_mut().find(|t| t.session.id() == tab_id)
+                            && tab.hover_url != url
+                        {
+                            tab.hover_url = url;
+                            cx.notify();
+                        }
+                    });
+                }
+            }));
+            view
+        })
+    }
+
+    fn current_viewport(&self, window: &Window) -> (f32, f32) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let (w, h) = tab.last_viewport;
+            if w > 0. && h > 0. {
+                return (w, h);
+            }
+        }
+        let bounds = window.viewport_size();
+        let w = f32::from(bounds.width).max(320.);
+        let h = (f32::from(bounds.height) - 80.).max(240.);
+        (w, h)
+    }
+
+    fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() || index == self.active {
+            return;
+        }
+        if let Some(prev) = self.tabs.get_mut(self.active) {
+            prev.session.set_visible(false);
+        }
+        self.active = index;
+        let vp = self.current_viewport(window);
+        let scale = window.scale_factor();
+        let tab = &mut self.tabs[self.active];
+        tab.session.set_viewport(vp.0, vp.1, scale);
+        tab.session.set_visible(true);
+        let url = tab.session.url().to_owned();
+        self.url_editor.reset_to(&url);
+        self.focus_active_page(window, cx);
+        self.sync_window_meta(window);
+        self.schedule_frame_if_needed(self.active, window, cx);
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            window.remove_window();
+            cx.quit();
+            return;
+        }
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        } else if index < self.active {
+            self.active -= 1;
+        }
+        let vp = self.current_viewport(window);
+        let scale = window.scale_factor();
+        let tab = &mut self.tabs[self.active];
+        tab.session.set_viewport(vp.0, vp.1, scale);
+        tab.session.set_visible(true);
+        let url = tab.session.url().to_owned();
+        self.url_editor.reset_to(&url);
+        self.focus_active_page(window, cx);
+        self.sync_window_meta(window);
+        cx.notify();
+    }
+
+    fn navigate_active(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let target = normalize_input(raw);
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        tab.hover_url.clear();
+        tab.session.navigate(target.clone(), false);
+        let generation = tab.session.generation();
+        tab.view.update(cx, |v, cx| {
+            if v.note_document(generation) {
+                cx.notify();
+            }
+        });
+        self.url_editor.reset_to(&target);
+        self.focus_active_page(window, cx);
+        self.sync_window_meta(window);
+        cx.notify();
+    }
+
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.session.back()
+        {
+            tab.hover_url.clear();
+            let generation = tab.session.generation();
+            let url = tab.session.url().to_owned();
+            tab.view.update(cx, |v, _| {
+                v.note_document(generation);
+            });
+            self.url_editor.reset_to(&url);
+            self.sync_window_meta(window);
+            cx.notify();
+        }
+    }
+
+    fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.session.forward()
+        {
+            tab.hover_url.clear();
+            let generation = tab.session.generation();
+            let url = tab.session.url().to_owned();
+            tab.view.update(cx, |v, _| {
+                v.note_document(generation);
+            });
+            self.url_editor.reset_to(&url);
+            self.sync_window_meta(window);
+            cx.notify();
+        }
+    }
+
+    fn reload_or_stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.session.is_loading() {
+            tab.session.stop();
+        } else {
+            tab.hover_url.clear();
+            tab.session.reload();
+            let generation = tab.session.generation();
+            tab.view.update(cx, |v, _| {
+                v.note_document(generation);
+            });
+        }
+        self.sync_window_meta(window);
+        cx.notify();
+    }
+
+    fn focus_address_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.session.url().to_owned())
+            .unwrap_or_else(|| START_URL.to_owned());
+        self.url_editor.focus_select_all(&cur);
+        window.focus(&self.address_focus, cx);
+        cx.notify();
+    }
+
+    fn focus_active_page(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active)
+            && let Some(handle) = tab.view.read(cx).focus_handle()
+        {
+            window.focus(&handle, cx);
+        }
+    }
+
+    fn sync_window_meta(&mut self, window: &mut Window) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let url = tab.session.url().to_owned();
+            let title = tab.session.title();
+            self.url_editor.sync_from_navigation(&url);
+            window.set_window_title(&format!("{title} — Verve Browser"));
+        }
+    }
+
+    fn handle_global_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let accel = ks.modifiers.control || ks.modifiers.platform;
+        if accel && !ks.modifiers.alt {
+            match ks.key.as_str() {
+                "t" => {
+                    self.open_tab(START_URL.to_owned(), true, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "w" => {
+                    self.close_tab(self.active, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "l" => {
+                    self.focus_address_bar(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "r" => {
+                    self.reload_or_stop(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "tab" if self.tabs.len() > 1 => {
+                    let next = if ks.modifiers.shift {
+                        (self.active + self.tabs.len() - 1) % self.tabs.len()
+                    } else {
+                        (self.active + 1) % self.tabs.len()
+                    };
+                    self.select_tab(next, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if ks.modifiers.alt && !accel {
+            match ks.key.as_str() {
+                "left" => {
+                    self.go_back(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "right" => {
+                    self.go_forward(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if ks.key == "f5" {
+            self.reload_or_stop(window, cx);
+            cx.stop_propagation();
+        } else if ks.key == "escape"
+            && let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.session.is_loading()
+        {
+            tab.session.stop();
+            cx.notify();
+        }
+    }
+
+    fn on_address_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match handle_key(&mut self.url_editor, event, cx) {
+            AddressKeyOutcome::Handled => {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            AddressKeyOutcome::Submit(text) => {
+                cx.stop_propagation();
+                self.navigate_active(&text, window, cx);
+            }
+            AddressKeyOutcome::Cancel => {
+                cx.stop_propagation();
+                let cur = self
+                    .tabs
+                    .get(self.active)
+                    .map(|t| t.session.url().to_owned())
+                    .unwrap_or_else(|| START_URL.to_owned());
+                self.url_editor.reset_to(&cur);
+                self.focus_active_page(window, cx);
+                cx.notify();
+            }
+            AddressKeyOutcome::Propagate => {}
+        }
+    }
+
+    fn sync_active_viewport(&mut self, window: &Window, cx: &Context<Self>) {
+        self.scale = window.scale_factor();
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let (w, h) = tab.view.read(cx).viewport();
+        if w > 0. && h > 0. && (w, h) != tab.last_viewport {
+            tab.last_viewport = (w, h);
+            tab.session.set_viewport(w, h, self.scale);
+        }
+    }
+    fn render_toolbar(
+        &self,
+        can_back: bool,
+        can_forward: bool,
+        loading: bool,
+        active_url: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let address = render_address_bar(
+            &self.url_editor,
+            active_url,
+            &self.address_focus,
+            window,
+            |this: &mut Self, _, window, cx| this.focus_address_bar(window, cx),
+            |this: &mut Self, event, window, cx| this.on_address_key(event, window, cx),
+            cx,
+        );
+        div()
+            .id("nav-toolbar")
+            .h(px(42.))
+            .w_full()
+            .px(px(10.))
+            .bg(rgb(0x00ff_ffff))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(nav_button(
+                "nav-back",
+                "←",
+                can_back,
+                |this: &mut Self, _, window, cx| this.go_back(window, cx),
+                cx,
+            ))
+            .child(nav_button(
+                "nav-forward",
+                "→",
+                can_forward,
+                |this: &mut Self, _, window, cx| this.go_forward(window, cx),
+                cx,
+            ))
+            .child(nav_button(
+                "nav-reload",
+                if loading { "✕" } else { "↻" },
+                true,
+                |this: &mut Self, _, window, cx| this.reload_or_stop(window, cx),
+                cx,
+            ))
+            .child(nav_button(
+                "nav-home",
+                "⌂",
+                true,
+                |this: &mut Self, _, window, cx| this.navigate_active(START_URL, window, cx),
+                cx,
+            ))
+            .child(address)
+    }
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let strip_items: Vec<TabStripItem> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| TabStripItem {
+                index,
+                title: tab.session.title().to_owned(),
+                loading: tab.session.is_loading(),
+                active: index == self.active,
+            })
+            .collect();
+        render_tab_strip(
+            strip_items,
+            TabStripActions {
+                on_select: Box::new(|this: &mut Self, idx, window, cx| {
+                    this.select_tab(idx, window, cx);
+                }),
+                on_close: Box::new(|this: &mut Self, idx, window, cx| {
+                    this.close_tab(idx, window, cx);
+                }),
+                on_new_tab: Box::new(|this: &mut Self, window, cx| {
+                    this.open_tab(START_URL.to_owned(), true, window, cx);
+                }),
+            },
+            cx,
+        )
+    }
+}
+
+impl Render for BrowserWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_active_viewport(window, cx);
+        if !self.address_focus.is_focused(window) && self.url_editor.is_editing() {
+            let cur = self
+                .tabs
+                .get(self.active)
+                .map(|t| t.session.url().to_owned())
+                .unwrap_or_else(|| START_URL.to_owned());
+            self.url_editor.reset_to(&cur);
+        }
+
+        let tab_strip = self.render_tabs(cx);
+        let (can_back, can_forward, loading, active_url, hover_url, active_view) = self
+            .tabs
+            .get(self.active)
+            .map(|tab| {
+                (
+                    tab.session.can_back(),
+                    tab.session.can_forward(),
+                    tab.session.is_loading(),
+                    tab.session.url().to_owned(),
+                    tab.hover_url.clone(),
+                    Some(tab.view.clone()),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    false,
+                    false,
+                    false,
+                    START_URL.to_owned(),
+                    String::new(),
+                    None,
+                )
+            });
+
+        let toolbar = self.render_toolbar(can_back, can_forward, loading, &active_url, window, cx);
+        let mut content = div()
+            .id("browser-viewport")
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .overflow_hidden()
+            .bg(rgb(0x00ff_ffff));
+        if let Some(view) = active_view {
+            content = content.child(view);
+        }
+        if !hover_url.is_empty() {
+            content = content.child(render_hover_pill(&hover_url));
+        }
+
+        div()
+            .id("browser-root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x00ff_ffff))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_global_shortcut(event, window, cx);
+            }))
+            .child(tab_strip)
+            .child(toolbar)
+            .child(render_loading_bar(loading))
+            .child(content)
+    }
+}
