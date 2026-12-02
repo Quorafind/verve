@@ -15,7 +15,7 @@ use gpui::{
     Window, linear_color_stop, linear_gradient, point, px, size, transparent_black,
 };
 use verve_dom::Rect;
-use verve_layout::{DisplayList, ImageKey, Rgba, VectorSpec, trace};
+use verve_layout::{DecorationStyle, DisplayList, ImageKey, Rgba, VectorSpec, trace};
 
 use crate::cursor;
 use crate::dom_view::DomState;
@@ -345,9 +345,9 @@ impl DomElement {
             Shape::Decoration {
                 bounds,
                 color,
-                wavy,
+                style,
                 through,
-            } => paint_decoration(*bounds, *color, *wavy, *through, origin, window),
+            } => paint_decoration(*bounds, *color, *style, *through, origin, window),
             Shape::Picture {
                 bounds,
                 visible,
@@ -538,26 +538,53 @@ fn paint_shadow(at: Bounds<Pixels>, radii: [f32; 4], shadow: gpui::BoxShadow, wi
 fn paint_decoration(
     bounds: Rect,
     color: Rgba,
-    wavy: bool,
+    style: DecorationStyle,
     through: bool,
     origin: gpui::Point<Pixels>,
     window: &mut Window,
 ) {
-    let at = in_window(origin, bounds);
     let color = hsla(color);
-    if through {
-        let style = StrikethroughStyle {
-            thickness: px(bounds.height),
-            color: Some(color),
-        };
-        window.paint_strikethrough(at.origin, at.size.width, &style);
-    } else {
-        let style = UnderlineStyle {
-            thickness: px(bounds.height),
-            color: Some(color),
-            wavy,
-        };
-        window.paint_underline(at.origin, at.size.width, &style);
+    match style {
+        DecorationStyle::Double => {
+            let gap = (bounds.height * 1.5).max(1.5);
+            let top = Rect::new(bounds.x, bounds.y - gap * 0.5, bounds.width, bounds.height);
+            let bot = Rect::new(bounds.x, bounds.y + gap * 0.5, bounds.width, bounds.height);
+            window.paint_quad(gpui::fill(in_window(origin, top), color));
+            window.paint_quad(gpui::fill(in_window(origin, bot), color));
+        }
+        DecorationStyle::Dashed | DecorationStyle::Dotted => {
+            let thick = bounds.height.max(1.);
+            let (dash, gap) = if style == DecorationStyle::Dotted {
+                (thick, thick)
+            } else {
+                (thick * 3., thick * 2.)
+            };
+            let mut x = bounds.x;
+            let end = bounds.x + bounds.width;
+            while x < end {
+                let w = dash.min(end - x);
+                let seg = Rect::new(x, bounds.y, w, bounds.height);
+                window.paint_quad(gpui::fill(in_window(origin, seg), color));
+                x += dash + gap;
+            }
+        }
+        DecorationStyle::Solid | DecorationStyle::Wavy => {
+            let at = in_window(origin, bounds);
+            if through && style == DecorationStyle::Solid {
+                let st = StrikethroughStyle {
+                    thickness: px(bounds.height),
+                    color: Some(color),
+                };
+                window.paint_strikethrough(at.origin, at.size.width, &st);
+            } else {
+                let ul = UnderlineStyle {
+                    thickness: px(bounds.height),
+                    color: Some(color),
+                    wavy: style == DecorationStyle::Wavy,
+                };
+                window.paint_underline(at.origin, at.size.width, &ul);
+            }
+        }
     }
 }
 

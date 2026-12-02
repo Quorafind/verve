@@ -451,7 +451,9 @@ fn restyle_candidate(tree: &BoxTree, index: usize) -> bool {
         matches!(
             d,
             Display::Table
+                | Display::TableHeaderGroup
                 | Display::TableRowGroup
+                | Display::TableFooterGroup
                 | Display::TableRow
                 | Display::TableCell
                 | Display::TableCaption
@@ -705,7 +707,9 @@ fn reread_inner(
                 || matches!(
                     node.props.display,
                     Display::Table
+                        | Display::TableHeaderGroup
                         | Display::TableRowGroup
+                        | Display::TableFooterGroup
                         | Display::TableRow
                         | Display::TableCell
                         | Display::TableCaption
@@ -988,7 +992,10 @@ struct Generated {
 fn is_generated_part(part: PseudoElement) -> bool {
     matches!(
         part,
-        PseudoElement::Before | PseudoElement::After | PseudoElement::Marker
+        PseudoElement::Before
+            | PseudoElement::After
+            | PseudoElement::Marker
+            | PseudoElement::Placeholder
     )
 }
 
@@ -1046,6 +1053,9 @@ fn generated_changes(
                     // looks like.
                     (_, None) => found.anchors.push(node),
                 }
+            }
+            PseudoElement::Placeholder => {
+                found.anchors.push(node);
             }
             _ => {}
         }

@@ -73,8 +73,8 @@ pub const PROBES: &[Probe] = &[
         category: Category::Selectors,
         id: "sel.pseudo.placeholder_paint",
         name: "::placeholder 自定义颜色在控件中生效",
-        expected: Status::Partial,
-        gap: "verve-dom 支持 ::placeholder 计算值，但 verve-layout 控件仍写死默认灰色",
+        expected: Status::Supported,
+        gap: "",
         run: probe_placeholder_paint,
     },
     Probe {

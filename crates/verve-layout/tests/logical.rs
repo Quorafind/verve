@@ -177,22 +177,19 @@ fn the_fixture_is_laid_out_as_chromium_lays_it() {
 }
 
 #[test]
-fn an_unknown_float_value_floats_left_for_now() {
+fn unknown_float_values_are_dropped_like_chromium() {
     on_page(|| {
         // `float: left; float: bogus`, `float: right; float: bogus`, `float: inline-start; float:
-        // bogus`: Chromium drops the unknown value at parse time, so those float left, right and
-        // (inline-start) left, the right one at 236. Verve keeps the last value as it is written,
-        // and verve-layout floats every word that is not `none` to the left: all three are on the
-        // left, one after another. When the parser drops what it does not know (another package),
-        // this pin turns into the fixture's own rectangles: `u20-L.b` at [236, 664, 40, 12].
+        // bogus`: unknown `float` values are dropped at parse time, preserving the preceding
+        // valid float declaration just as Chromium does (`u20-L.b` at [236, 664, 40, 12]).
         let page = fixture();
         page.expect_rects(&[
             ("u20-L.a", [4., 664., 40., 12.]),
-            ("u20-L.b", [44., 664., 40., 12.]),
-            ("u20-L.c", [84., 664., 40., 12.]),
+            ("u20-L.b", [236., 664., 40., 12.]),
+            ("u20-L.c", [44., 664., 40., 12.]),
             ("u20-R.a", [284., 664., 40., 12.]),
-            ("u20-R.b", [324., 664., 40., 12.]),
-            ("u20-R.c", [364., 664., 40., 12.]),
+            ("u20-R.b", [516., 664., 40., 12.]),
+            ("u20-R.c", [476., 664., 40., 12.]),
         ]);
     });
 }

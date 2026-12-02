@@ -1,6 +1,6 @@
 //! 7. 文本、行内排版与列表/计数器特性探针。
 
-use verve_layout::PaintItem;
+use verve_layout::{DecorationStyle, PaintItem};
 
 use super::{Category, Probe, Status, check_near, page};
 
@@ -41,24 +41,24 @@ pub const PROBES: &[Probe] = &[
         category: Category::TextLists,
         id: "text.decoration.dashed_dotted_double",
         name: "text-decoration-style: dashed / dotted / double 区分绘制",
-        expected: Status::Partial,
-        gap: "PaintItem::Decoration 仅有 wavy: bool，dashed/dotted/double 全部退化为实线",
+        expected: Status::Supported,
+        gap: "",
         run: probe_dashed_decoration,
     },
     Probe {
         category: Category::TextLists,
         id: "text.shadow.multiple_and_blur",
         name: "text-shadow 多重阴影（与模糊半径）",
-        expected: Status::Partial,
-        gap: "inline/style.rs 仅读取第一层阴影且忽略模糊半径",
+        expected: Status::Supported,
+        gap: "",
         run: probe_multi_text_shadow,
     },
     Probe {
         category: Category::TextLists,
         id: "text.quotes.custom_property",
         name: "quotes 属性自定义 open-quote / close-quote 字符",
-        expected: Status::Partial,
-        gap: "flow.rs / marker.rs 硬编码英文弯引号，未读取 quotes 属性",
+        expected: Status::Supported,
+        gap: "",
         run: probe_custom_quotes,
     },
     Probe {
@@ -145,15 +145,19 @@ fn probe_wavy_decoration() -> Result<(), String> {
         r#"#t { font-size: 16px; text-decoration: underline wavy red; }"#,
         r#"<div id="t">Hello</div>"#,
     );
-    let has_wavy = laid
-        .list()
-        .items
-        .iter()
-        .any(|i| matches!(i, PaintItem::Decoration { wavy: true, .. }));
+    let has_wavy = laid.list().items.iter().any(|i| {
+        matches!(
+            i,
+            PaintItem::Decoration {
+                style: DecorationStyle::Wavy,
+                ..
+            }
+        )
+    });
     if has_wavy {
         Ok(())
     } else {
-        Err("未找到 wavy=true 的 PaintItem::Decoration".into())
+        Err("未找到 style=DecorationStyle::Wavy 的 PaintItem::Decoration".into())
     }
 }
 

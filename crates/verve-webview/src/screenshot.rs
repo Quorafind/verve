@@ -17,7 +17,7 @@ use tiny_skia::{
 };
 use verve_dom::canvas::{blur_pixels, unpremultiply};
 use verve_dom::{NodeId, Rect};
-use verve_layout::{DisplayList, ImageKey, ImageTable, Rgba, gradient_line};
+use verve_layout::{DecorationStyle, DisplayList, ImageKey, ImageTable, Rgba, gradient_line};
 
 use crate::plan::{self, Command, Paint as Fill, Shape};
 use crate::{masked, raster};
@@ -189,11 +189,12 @@ impl<'a> Painter<'a> {
             Shape::Shadow { .. } | Shape::MaskBegin(_) | Shape::MaskEnd => {}
             // The software painter has no fonts: a line through text is a plain bar, and the
             // text itself is left out.
-            Shape::Decoration { bounds, color, .. } => {
-                if let Some(path) = rounded(*bounds, [0.; 4]) {
-                    self.fill(&path, *bounds, &Fill::Solid(*color), mask.as_ref());
-                }
-            }
+            Shape::Decoration {
+                bounds,
+                color,
+                style,
+                ..
+            } => self.decoration(*bounds, *color, *style, mask.as_ref()),
             Shape::Glyphs { .. } => {}
             Shape::Caret { bounds, color } => {
                 if let Some(path) = rounded(*bounds, [0.; 4]) {
@@ -214,6 +215,53 @@ impl<'a> Painter<'a> {
                 (*image, *frame, *alpha),
                 mask.as_ref(),
             ),
+        }
+    }
+
+    fn decoration(
+        &mut self,
+        bounds: Rect,
+        color: Rgba,
+        style: DecorationStyle,
+        mask: Option<&Mask>,
+    ) {
+        let mut draw_bar = |rect: Rect| {
+            if let Some(path) = rounded(rect, [0.; 4]) {
+                self.fill(&path, rect, &Fill::Solid(color), mask);
+            }
+        };
+        match style {
+            DecorationStyle::Double => {
+                let gap = (bounds.height * 1.5).max(1.5);
+                draw_bar(Rect::new(
+                    bounds.x,
+                    bounds.y - gap * 0.5,
+                    bounds.width,
+                    bounds.height,
+                ));
+                draw_bar(Rect::new(
+                    bounds.x,
+                    bounds.y + gap * 0.5,
+                    bounds.width,
+                    bounds.height,
+                ));
+            }
+            DecorationStyle::Dashed | DecorationStyle::Dotted => {
+                let thick = bounds.height.max(1.);
+                let (dash, gap) = if style == DecorationStyle::Dotted {
+                    (thick, thick)
+                } else {
+                    (thick * 3., thick * 2.)
+                };
+                let mut x = bounds.x;
+                let end = bounds.x + bounds.width;
+                while x < end {
+                    let w = dash.min(end - x);
+                    draw_bar(Rect::new(x, bounds.y, w, bounds.height));
+                    x += dash + gap;
+                }
+            }
+            DecorationStyle::Solid | DecorationStyle::Wavy => draw_bar(bounds),
         }
     }
 

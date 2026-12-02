@@ -150,6 +150,34 @@ struct Cell {
     fill_width: bool,
 }
 
+#[derive(Clone, Copy)]
+enum TableSection {
+    Header,
+    Body,
+    Footer,
+}
+
+type TableRowEntry = (Option<NodeId>, Vec<NodeId>);
+
+#[derive(Default)]
+struct TableParts {
+    header_rows: Vec<TableRowEntry>,
+    body_rows: Vec<TableRowEntry>,
+    footer_rows: Vec<TableRowEntry>,
+    top_captions: Vec<NodeId>,
+    bottom_captions: Vec<NodeId>,
+}
+
+impl TableParts {
+    fn bucket(&mut self, section: TableSection) -> &mut Vec<TableRowEntry> {
+        match section {
+            TableSection::Header => &mut self.header_rows,
+            TableSection::Body => &mut self.body_rows,
+            TableSection::Footer => &mut self.footer_rows,
+        }
+    }
+}
+
 pub(crate) struct Builder<'a> {
     pub snapshot: &'a Snapshot,
     pub root_font_size: f32,
@@ -166,6 +194,8 @@ pub(crate) struct Builder<'a> {
     pub ifcs: Vec<(usize, Parts)>,
     /// The `outside` list markers, by box.
     pub markers: Vec<(usize, Marker)>,
+    /// Current CSS `open-quote` / `close-quote` nesting depth.
+    pub quote_depth: usize,
 }
 
 /// The boxes of the document and a taffy tree holding their styles, ready to be laid out. Text is
@@ -190,6 +220,7 @@ pub(crate) fn build(
         cache,
         ifcs: Vec::new(),
         markers: Vec::new(),
+        quote_depth: 0,
     };
     let mut top = Vec::new();
     builder.visit(snapshot.dom.html, None, None, &mut top);
@@ -219,6 +250,7 @@ impl<'a> Builder<'a> {
             cache,
             ifcs: Vec::new(),
             markers: Vec::new(),
+            quote_depth: 0,
         }
     }
 
@@ -415,57 +447,107 @@ impl Builder<'_> {
     /// A table becomes a grid: a column per cell of the widest row, each cell in the row and
     /// column its place in the table says, `colspan` and `rowspan` as spans.
     fn visit_table(&mut self, table: NodeId, index: usize, out: &mut Vec<usize>) {
-        let mut rows: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
-        let mut captions: Vec<NodeId> = Vec::new();
-        self.collect_rows(table, &mut rows, &mut captions);
+        let mut parts = TableParts::default();
+        let children = self.snapshot.dom.flat_children(table);
+        self.collect_table_nodes(&children, TableSection::Body, &mut parts);
+        self.populate_table(Some(table), index, parts, out);
+    }
+
+    /// Populates an anonymous `display: table` grid box from orphan table-internal DOM nodes.
+    pub(crate) fn populate_anonymous_table(
+        &mut self,
+        nodes: &[NodeId],
+        index: usize,
+        out: &mut Vec<usize>,
+    ) {
+        let mut parts = TableParts::default();
+        self.collect_table_nodes(nodes, TableSection::Body, &mut parts);
+        self.populate_table(None, index, parts, out);
+    }
+
+    fn populate_table(
+        &mut self,
+        table: Option<NodeId>,
+        index: usize,
+        mut parts: TableParts,
+        out: &mut Vec<usize>,
+    ) {
+        let mut rows = parts.header_rows;
+        rows.append(&mut parts.body_rows);
+        rows.append(&mut parts.footer_rows);
+
         let units = Units::new(16., self.root_font_size, self.snapshot.viewport);
-        let row_heights: Vec<Option<f32>> = rows
-            .iter()
-            .map(|(tr, _)| {
-                self.snapshot
-                    .style(*tr, "height")
-                    .and_then(|value| pixels(value, &units))
-                    .filter(|h| *h > 0.)
-            })
-            .collect();
         let kept: Vec<(Vec<NodeId>, Option<f32>)> = rows
             .into_iter()
-            .zip(row_heights)
-            .filter(|((_, cells), height)| !cells.is_empty() || height.is_some())
-            .map(|((_, cells), height)| (cells, height))
+            .map(|(tr, cells)| {
+                let height = tr.and_then(|tr| {
+                    self.snapshot
+                        .style(tr, "height")
+                        .and_then(|value| pixels(value, &units))
+                        .filter(|h| *h > 0.)
+                });
+                (cells, height)
+            })
+            .filter(|(cells, height)| !cells.is_empty() || height.is_some())
             .collect();
-        let has_caption = !captions.is_empty();
-        let (placed, columns) = self.place_cells(&kept, u16::from(has_caption));
+
+        let top_n = u16::try_from(parts.top_captions.len()).unwrap_or(0);
+        let bottom_n = u16::try_from(parts.bottom_captions.len()).unwrap_or(0);
+        let (placed, columns) = self.place_cells(&kept, top_n);
         let sized_cols = self.sized_table_columns(&placed, columns);
         let row_mins: Vec<Option<f32>> = kept.iter().map(|(_, h)| *h).collect();
-        self.style_table(index, columns, &sized_cols, has_caption, &row_mins);
-        for caption in captions {
-            self.cell = Some(Cell {
-                row: 1,
-                column: 1,
-                row_span: 1,
-                column_span: columns.max(1),
-                fill_width: false,
-            });
-            self.visit(caption, Some(index), None, out);
-            self.cell = None;
+        self.style_table(
+            table,
+            index,
+            columns,
+            &sized_cols,
+            (top_n, bottom_n),
+            &row_mins,
+        );
+
+        for (i, caption) in parts.top_captions.into_iter().enumerate() {
+            self.visit_caption(caption, index, i as u16 + 1, columns, out);
         }
-        // The widths of the columns can be trusted where the table's own width is given, or the
-        // layout is fixed; an auto-width table shrinks to its content (`item_is_table`), so cells
-        // keep their own widths when the table width is auto.
-        let given = |property: &str, none: &str| {
-            let table = self.boxes[index].node;
+        let fill_width = table.is_some_and(|node| {
             self.snapshot
-                .style(table, property)
-                .is_some_and(|value| value != none)
-        };
-        let fill_width = given("width", "auto")
-            || self.snapshot.style(self.boxes[index].node, "table-layout") == Some("fixed");
+                .style(node, "width")
+                .is_some_and(|value| value != "auto")
+                || self.snapshot.style(node, "table-layout") == Some("fixed")
+        });
         for (cell, slot) in placed {
             self.cell = Some(Cell { fill_width, ..slot });
             self.visit(cell, Some(index), None, out);
             self.cell = None;
         }
+        let body_rows = u16::try_from(kept.len()).unwrap_or(0);
+        for (i, caption) in parts.bottom_captions.into_iter().enumerate() {
+            self.visit_caption(
+                caption,
+                index,
+                top_n + body_rows + i as u16 + 1,
+                columns,
+                out,
+            );
+        }
+    }
+
+    fn visit_caption(
+        &mut self,
+        caption: NodeId,
+        table_index: usize,
+        row: u16,
+        columns: u16,
+        out: &mut Vec<usize>,
+    ) {
+        self.cell = Some(Cell {
+            row,
+            column: 1,
+            row_span: 1,
+            column_span: columns.max(1),
+            fill_width: false,
+        });
+        self.visit(caption, Some(table_index), None, out);
+        self.cell = None;
     }
 
     /// Which 1-based table columns have at least one single-column cell with an explicit width.
@@ -527,29 +609,60 @@ impl Builder<'_> {
             .map_or(1, |span| span.clamp(1, 1000))
     }
 
-    /// The rows of a table in order, row groups opened, and its captions.
-    fn collect_rows(
-        &self,
-        parent: NodeId,
-        rows: &mut Vec<(NodeId, Vec<NodeId>)>,
-        captions: &mut Vec<NodeId>,
-    ) {
-        for child in self.snapshot.dom.flat_children(parent) {
+    /// Collects rows into visual header/body/footer buckets, wraps bare cells into anonymous rows,
+    /// and classifies captions into top/bottom by `caption-side`.
+    fn collect_table_nodes(&self, nodes: &[NodeId], section: TableSection, parts: &mut TableParts) {
+        let mut orphan_cells: Vec<NodeId> = Vec::new();
+        let flush_orphans = |cells: &mut Vec<NodeId>, parts: &mut TableParts| {
+            if !cells.is_empty() {
+                parts.bucket(section).push((None, std::mem::take(cells)));
+            }
+        };
+        for &child in nodes {
             match self.display_of(child) {
-                Display::TableRowGroup => self.collect_rows(child, rows, captions),
-                Display::TableRow => rows.push((
-                    child,
-                    self.snapshot
+                Display::TableHeaderGroup => {
+                    flush_orphans(&mut orphan_cells, parts);
+                    let kids = self.snapshot.dom.flat_children(child);
+                    self.collect_table_nodes(&kids, TableSection::Header, parts);
+                }
+                Display::TableRowGroup => {
+                    flush_orphans(&mut orphan_cells, parts);
+                    let kids = self.snapshot.dom.flat_children(child);
+                    self.collect_table_nodes(&kids, TableSection::Body, parts);
+                }
+                Display::TableFooterGroup => {
+                    flush_orphans(&mut orphan_cells, parts);
+                    let kids = self.snapshot.dom.flat_children(child);
+                    self.collect_table_nodes(&kids, TableSection::Footer, parts);
+                }
+                Display::TableRow => {
+                    flush_orphans(&mut orphan_cells, parts);
+                    let cells = self
+                        .snapshot
                         .dom
                         .flat_children(child)
                         .into_iter()
                         .filter(|cell| self.display_of(*cell) == Display::TableCell)
-                        .collect(),
-                )),
-                Display::TableCaption => captions.push(child),
+                        .collect();
+                    parts.bucket(section).push((Some(child), cells));
+                }
+                Display::TableCell => orphan_cells.push(child),
+                Display::TableCaption => {
+                    flush_orphans(&mut orphan_cells, parts);
+                    let bottom = self
+                        .snapshot
+                        .style(child, "caption-side")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("bottom"));
+                    if bottom {
+                        parts.bottom_captions.push(child);
+                    } else {
+                        parts.top_captions.push(child);
+                    }
+                }
                 _ => {}
             }
         }
+        flush_orphans(&mut orphan_cells, parts);
     }
 
     fn display_of(&self, node: NodeId) -> Display {
@@ -563,44 +676,20 @@ impl Builder<'_> {
     }
 
     /// Gives a table its columns, rows, and the gap between its cells (`border-spacing`, none
-    /// when the borders collapse).
+    /// when the borders collapse or for anonymous tables).
     fn style_table(
         &mut self,
+        table: Option<NodeId>,
         index: usize,
         columns: u16,
         sized_cols: &[bool],
-        has_caption: bool,
+        (top_captions, bottom_captions): (u16, u16),
         row_mins: &[Option<f32>],
     ) {
-        let node = self.boxes[index].node;
-        let units = Units::new(16., self.root_font_size, self.snapshot.viewport);
-        let spacing = if self.snapshot.style(node, "border-collapse") == Some("collapse") {
-            Vec::new()
-        } else {
-            words(self.snapshot.style(node, "border-spacing").unwrap_or("2px"))
-                .into_iter()
-                .filter_map(|part| pixels(part, &units))
-                .collect()
-        };
-        let table_style = self.snapshot.node_style(node);
-        let node_padding = |prop: &str| match table_style.and_then(|s| s.get(prop)) {
-            None => Some(0.),
-            Some(text) => pixels(text, &units),
-        };
-        let [top, right, bottom, left] = [
-            "padding-top",
-            "padding-right",
-            "padding-bottom",
-            "padding-left",
-        ]
-        .map(node_padding);
-        let column_gap = spacing.first().copied().unwrap_or(0.);
-        let row_gap = spacing.get(1).copied().unwrap_or(column_gap);
+        let (column_gap, row_gap, padding) = self.table_spacing_and_padding(table);
         let style = self.boxes[index].props.style_mut();
-        // A table's `width` counts its border and the spacing round the cells, as border-box does.
         style.box_sizing = taffy::BoxSizing::BorderBox;
-        // The spacing runs round the outside of the cells too, which a grid has as padding.
-        if let (Some(top), Some(right), Some(bottom), Some(left)) = (top, right, bottom, left) {
+        if let Some([top, right, bottom, left]) = padding {
             style.padding = taffy::Rect {
                 top: LengthPercentage::length(top + row_gap),
                 right: LengthPercentage::length(right + column_gap),
@@ -626,8 +715,9 @@ impl Builder<'_> {
             })
             .collect();
         if row_mins.iter().any(Option::is_some) {
-            let mut rows = Vec::with_capacity(row_mins.len() + usize::from(has_caption));
-            if has_caption {
+            let cap_total = usize::from(top_captions) + usize::from(bottom_captions);
+            let mut rows = Vec::with_capacity(row_mins.len() + cap_total);
+            for _ in 0..top_captions {
                 rows.push(taffy::GridTemplateComponent::Single(
                     taffy::style_helpers::auto(),
                 ));
@@ -642,12 +732,51 @@ impl Builder<'_> {
                 };
                 rows.push(taffy::GridTemplateComponent::Single(track));
             }
+            for _ in 0..bottom_captions {
+                rows.push(taffy::GridTemplateComponent::Single(
+                    taffy::style_helpers::auto(),
+                ));
+            }
             style.grid_template_rows = rows;
         }
         style.gap = Size {
             width: LengthPercentage::length(column_gap),
             height: LengthPercentage::length(row_gap),
         };
+    }
+
+    fn table_spacing_and_padding(&self, table: Option<NodeId>) -> (f32, f32, Option<[f32; 4]>) {
+        let Some(node) = table else {
+            return (0., 0., Some([0.; 4]));
+        };
+        let units = Units::new(16., self.root_font_size, self.snapshot.viewport);
+        let spacing = if self.snapshot.style(node, "border-collapse") == Some("collapse") {
+            Vec::new()
+        } else {
+            words(self.snapshot.style(node, "border-spacing").unwrap_or("2px"))
+                .into_iter()
+                .filter_map(|part| pixels(part, &units))
+                .collect()
+        };
+        let table_style = self.snapshot.node_style(node);
+        let node_padding = |prop: &str| match table_style.and_then(|s| s.get(prop)) {
+            None => Some(0.),
+            Some(text) => pixels(text, &units),
+        };
+        let sides = [
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ]
+        .map(node_padding);
+        let padding = match sides {
+            [Some(t), Some(r), Some(b), Some(l)] => Some([t, r, b, l]),
+            _ => None,
+        };
+        let column_gap = spacing.first().copied().unwrap_or(0.);
+        let row_gap = spacing.get(1).copied().unwrap_or(column_gap);
+        (column_gap, row_gap, padding)
     }
 
     /// Creates the taffy nodes and joins them as the boxes are joined.

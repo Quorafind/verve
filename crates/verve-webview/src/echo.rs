@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use verve_dom::field::Draft;
 use verve_dom::{Key, NodeId, Snapshot};
-use verve_layout::{BULLET, ControlKind, DisplayList, PLACEHOLDER, PaintItem, TextMeasurer};
+use verve_layout::{BULLET, ControlKind, DisplayList, PaintItem, TextMeasurer};
 use verve_page::{PageInput as ToRendererInput, PointerKind};
 
 /// What a person's input does to a field's text and caret.
@@ -231,11 +231,9 @@ fn redraw(
         PaintItem::Control { node: n, look, .. } if *n == node => Some(look.color),
         _ => None,
     });
-    let color = if *color == PLACEHOLDER {
-        ink.unwrap_or(*color)
-    } else {
-        *color
-    };
+    // Always echo typed input in the control's foreground color (even when a custom
+    // `::placeholder` color was used for the empty state).
+    let color = ink.unwrap_or(*color);
     let (shown, caret) = if password {
         let before = draft.text()[..draft.caret()].chars().count();
         let shown = BULLET.to_string().repeat(draft.text().chars().count());
@@ -379,7 +377,7 @@ mod tests {
                     origin,
                     font,
                     size,
-                    color: PLACEHOLDER,
+                    color: verve_layout::PLACEHOLDER,
                     glyphs: Arc::from(Vec::new()),
                 },
                 field(Rect::new(7., 3., 0., 15.)),

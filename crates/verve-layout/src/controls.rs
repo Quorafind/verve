@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use taffy::Dimension;
 use taffy::style_helpers::{TaffyAuto, length};
-use verve_dom::css::{Style, color_with};
+use verve_dom::css::{PseudoElement, Style, color_with};
 use verve_dom::{NodeId, Rect, Snapshot};
 
 use crate::display_list::Rgba;
@@ -315,12 +315,38 @@ pub(crate) fn shown_text(snapshot: &Snapshot, node: NodeId) -> Option<(String, A
     if text.is_empty()
         && let Some(hint) = placeholder.filter(|hint| !hint.is_empty())
     {
-        let mut style = base;
-        let [r, g, b] = PLACEHOLDER_BYTES;
-        style.insert("color".into(), format!("rgb({r}, {g}, {b})"));
-        return Some((hint.to_owned(), Arc::new(style)));
+        return Some((hint.to_owned(), placeholder_style(snapshot, node, base)));
     }
     Some((text, plain))
+}
+
+fn placeholder_style(snapshot: &Snapshot, node: NodeId, mut style: Style) -> Arc<Style> {
+    let [r, g, b] = PLACEHOLDER_BYTES;
+    style.insert("color".into(), format!("rgb({r}, {g}, {b})"));
+    if let Some(pseudo) = snapshot.pseudo.get(&(node, PseudoElement::Placeholder)) {
+        let host_color = snapshot.style(node, "color");
+        for (k, v) in pseudo.style.iter() {
+            if k == "color" {
+                let same_as_default_host =
+                    host_color == Some(v.as_str()) && matches!(v.as_str(), "rgb(0, 0, 0)" | "#000");
+                if !same_as_default_host {
+                    style.insert(k.to_owned(), v.to_owned());
+                }
+            } else if matches!(
+                k.as_str(),
+                "opacity"
+                    | "font-style"
+                    | "font-weight"
+                    | "font-size"
+                    | "font-family"
+                    | "letter-spacing"
+                    | "text-transform"
+            ) {
+                style.insert(k.to_owned(), v.to_owned());
+            }
+        }
+    }
+    Arc::new(style)
 }
 
 /// A file input's content height: 5px and 1.2 times its font size (21px at 13.3333px).

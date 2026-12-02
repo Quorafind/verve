@@ -55,6 +55,65 @@ pub(crate) struct Read {
     pub rtl: bool,
 }
 
+/// Formats generated `content` items into text, expanding `open-quote` / `close-quote`
+/// against the element's `quotes` property and tracking nesting depth.
+pub(crate) fn resolve_content_quotes(
+    items: &[ContentItem],
+    style: &Style,
+    depth: &mut usize,
+) -> String {
+    let pairs = parse_quotes(style.get("quotes").map(String::as_str));
+    let mut text = String::new();
+    for item in items {
+        match item {
+            ContentItem::Text(piece) => text.push_str(piece),
+            ContentItem::OpenQuote => {
+                if let Some((open, _)) = pairs.get((*depth).min(pairs.len().saturating_sub(1))) {
+                    text.push_str(open);
+                }
+                *depth += 1;
+            }
+            ContentItem::CloseQuote => {
+                *depth = depth.saturating_sub(1);
+                if let Some((_, close)) = pairs.get((*depth).min(pairs.len().saturating_sub(1))) {
+                    text.push_str(close);
+                }
+            }
+            ContentItem::Image(_) => {}
+        }
+    }
+    text
+}
+
+fn parse_quotes(raw: Option<&str>) -> Vec<(String, String)> {
+    let default = || {
+        vec![
+            ("\u{201C}".to_owned(), "\u{201D}".to_owned()),
+            ("\u{2018}".to_owned(), "\u{2019}".to_owned()),
+        ]
+    };
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default();
+    };
+    if raw.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    if raw.eq_ignore_ascii_case("auto") {
+        return default();
+    }
+    let quoted: Vec<String> = verve_dom::css::words(raw)
+        .into_iter()
+        .filter_map(verve_dom::css::unquote)
+        .collect();
+    if quoted.len() < 2 {
+        return default();
+    }
+    quoted
+        .chunks_exact(2)
+        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .collect()
+}
+
 /// The marker of the list item `node`, `None` when it has none to show: `list-style-type: none`
 /// with no `content`, `content: none`, or text that is empty.
 pub(crate) fn read(snapshot: &Snapshot, node: NodeId) -> Option<Read> {
@@ -68,15 +127,8 @@ pub(crate) fn read(snapshot: &Snapshot, node: NodeId) -> Option<Read> {
         return None;
     }
     let explicit = !matches!(content.as_deref(), None | Some("" | "normal"));
-    let mut text = String::new();
-    for item in &pseudo.content {
-        match item {
-            ContentItem::Text(piece) => text.push_str(piece),
-            ContentItem::OpenQuote => text.push('\u{201C}'),
-            ContentItem::CloseQuote => text.push('\u{201D}'),
-            ContentItem::Image(_) => {}
-        }
-    }
+    let mut quote_depth = 0usize;
+    let text = resolve_content_quotes(&pseudo.content, style, &mut quote_depth);
     let look = if !text.is_empty() {
         Look::Text {
             text,

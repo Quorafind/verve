@@ -266,7 +266,7 @@ mod tests {
             ellipsis: false,
             line_clamp: None,
             decorations: Vec::new(),
-            shadow: None,
+            shadows: Vec::new(),
             select_none: false,
         })
     }
@@ -290,7 +290,7 @@ mod tests {
                         paint: Arc::new(TextPaint {
                             color: [0., 0., 0., 1.],
                             decorations: Vec::new(),
-                            shadow: None,
+                            shadows: Vec::new(),
                         }),
                         processed,
                         chars,

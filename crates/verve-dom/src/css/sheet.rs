@@ -48,11 +48,29 @@ fn parse_declaration(declaration: &str) -> Option<Declaration> {
         important = true;
         value = value[..at].trim();
     }
+    if name == "float" && !valid_float_value(value) {
+        return None;
+    }
     (!value.is_empty() || name.starts_with("--")).then(|| Declaration {
         name,
         value: value.to_owned(),
         important,
     })
+}
+
+fn valid_float_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.contains("var(")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("left")
+        || trimmed.eq_ignore_ascii_case("right")
+        || trimmed.eq_ignore_ascii_case("inline-start")
+        || trimmed.eq_ignore_ascii_case("inline-end")
+        || trimmed.eq_ignore_ascii_case("inherit")
+        || trimmed.eq_ignore_ascii_case("initial")
+        || trimmed.eq_ignore_ascii_case("unset")
+        || trimmed.eq_ignore_ascii_case("revert")
+        || trimmed.eq_ignore_ascii_case("revert-layer")
 }
 
 /// The place of a rule that is in no layer: it beats every layer of its importance.
