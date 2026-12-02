@@ -710,5 +710,38 @@ fn regexp_fast_paths_match_spec_and_deopt_on_tampering() {
             "#},
             js_str!("hello world|XXbX|aBc:2|abc:0|a[1]=a1b[2]=b2|bA1b|0|aaa:true"),
         ),
+        // Streaming functional replace fast path: 0 captures, repeated captures reuse, named groups,
+        // lastIndex mutation inside callback, and callback throw propagation.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const out = [];
+                    const re0 = /[A-Z]/g;
+                    let argLens = [];
+                    out.push('fooBarBaz'.replace(re0, function(m, off, s) {
+                        argLens.push(arguments.length + ':' + off + ':' + (s === 'fooBarBaz'));
+                        re0.lastIndex = 999;
+                        return '-' + m.toLowerCase();
+                    }));
+                    out.push(argLens.join(','));
+                    // Optional capture group reused across matches must not leak prior values.
+                    out.push('a1b'.replace(/([a-z])(\d)?/g, (m, c1, c2, off) => `${c1}:${c2 === undefined ? '_' : c2}@${off};`));
+                    // Named groups with multiple matches.
+                    out.push('x1y2'.replace(/(?<ch>[a-z])(?<n>\d)/g, (m, c1, c2, off, s, g) => `${g.ch}=${g.n}`));
+                    // `$` template with repeated captures and missing optional capture.
+                    out.push('a1b'.replace(/([a-z])(\d)?/g, '[$1|$2]'));
+                    // Exception thrown mid-replacement propagates cleanly.
+                    let threw = '';
+                    try {
+                        'AB'.replace(/[A-Z]/g, (m) => { if (m === 'B') throw new Error('stop'); return m.toLowerCase(); });
+                    } catch (e) {
+                        threw = e.message;
+                    }
+                    out.push(threw);
+                    return out.join('|');
+                })()
+            "#},
+            js_str!("foo-bar-baz|3:3:true,3:6:true|a:1@0;b:_@2;|x=1y=2|[a|1][b|]|stop"),
+        ),
     ]);
 }
