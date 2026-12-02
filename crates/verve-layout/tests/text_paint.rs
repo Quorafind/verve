@@ -134,7 +134,7 @@ fn a_decoration_runs_the_width_of_the_text_it_is_on() {
                 kind,
                 bounds,
                 color,
-                wavy,
+                style,
             },
         ] = lines.as_slice()
         else {
@@ -144,7 +144,7 @@ fn a_decoration_runs_the_width_of_the_text_it_is_on() {
         assert_eq!((bounds.x, bounds.width), (10., 15.));
         assert!(bounds.y > 8., "below the baseline: {}", bounds.y);
         assert_eq!(*color, [1., 0., 0., 1.]);
-        assert!(*wavy);
+        assert_eq!(*style, verve_layout::DecorationStyle::Wavy);
     });
 }
 

@@ -12,7 +12,7 @@ use verve_dom::{NodeId, Rect};
 use super::{Effect, Painter};
 use crate::controls::{self, ControlKind, ControlLook, shifted};
 use crate::display_list::{Border, DecorationKind, Fill, PaintItem, Rgba};
-use crate::inline::{DecorationStyle, Fragment, LineBox, SpanBox, SpanPaint, TextFragment};
+use crate::inline::{Fragment, LineBox, SpanBox, SpanPaint, TextFragment};
 use crate::measure::TextMeasurer;
 use crate::place::{Around, clips_in_frame, padding_box};
 
@@ -215,9 +215,9 @@ impl Painter<'_> {
         }
         let at = [origin[0] + text.x, origin[1] + text.baseline];
         let glyphs = &text.run.glyphs;
-        if let Some(shadow) = text.paint.shadow {
+        if !text.paint.shadows.is_empty() {
             // A shadow is the text's shape in one colour: an emoji has none of its own.
-            let shaped = if glyphs.iter().any(|glyph| glyph.is_emoji) {
+            let shaped: Arc<[_]> = if glyphs.iter().any(|glyph| glyph.is_emoji) {
                 glyphs
                     .iter()
                     .filter(|glyph| !glyph.is_emoji)
@@ -226,14 +226,17 @@ impl Painter<'_> {
             } else {
                 Arc::clone(glyphs)
             };
-            self.items.push(PaintItem::Glyphs {
-                node: text.node,
-                origin: [at[0] + shadow.offset[0], at[1] + shadow.offset[1]],
-                font: text.run.font,
-                size: text.run.size,
-                color: shadow.color,
-                glyphs: shaped,
-            });
+            // CSS Text Decoration 3: first shadow in the list paints on top, so emit in reverse.
+            for shadow in text.paint.shadows.iter().rev() {
+                self.items.push(PaintItem::Glyphs {
+                    node: text.node,
+                    origin: [at[0] + shadow.offset[0], at[1] + shadow.offset[1]],
+                    font: text.run.font,
+                    size: text.run.size,
+                    color: shadow.color,
+                    glyphs: Arc::clone(&shaped),
+                });
+            }
         }
         // Underlines and overlines go under the glyphs, a line through them over (CSS 2.1
         // Appendix E, 7.2.1.4.1).
@@ -271,7 +274,7 @@ impl Painter<'_> {
                 kind: decoration.kind,
                 bounds: Rect::new(at[0], top, text.width, thickness),
                 color: decoration.color,
-                wavy: decoration.style == DecorationStyle::Wavy,
+                style: decoration.style,
             });
         }
     }
@@ -298,13 +301,19 @@ fn reaches(line: &LineBox, origin: [f32; 2], around: &[Around]) -> bool {
 /// 0.6 em below it, and the shadow's offset on top of that.
 fn ink(text: &TextFragment, origin: [f32; 2]) -> Rect {
     let size = text.run.size;
-    let [dx, dy] = text.paint.shadow.map_or([0.; 2], |shadow| shadow.offset);
+    let (mut min_dx, mut max_dx, mut min_dy, mut max_dy) = (0_f32, 0_f32, 0_f32, 0_f32);
+    for shadow in &text.paint.shadows {
+        min_dx = min_dx.min(shadow.offset[0] - shadow.blur);
+        max_dx = max_dx.max(shadow.offset[0] + shadow.blur);
+        min_dy = min_dy.min(shadow.offset[1] - shadow.blur);
+        max_dy = max_dy.max(shadow.offset[1] + shadow.blur);
+    }
     let baseline = origin[1] + text.baseline;
     Rect::new(
-        origin[0] + text.x + dx.min(0.),
-        baseline - 1.2 * size + dy.min(0.),
-        text.width + dx.abs(),
-        1.8 * size + dy.abs(),
+        origin[0] + text.x + min_dx,
+        baseline - 1.2 * size + min_dy,
+        text.width + (max_dx - min_dx),
+        1.8 * size + (max_dy - min_dy),
     )
 }
 

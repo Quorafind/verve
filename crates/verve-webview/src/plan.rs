@@ -47,8 +47,8 @@ use std::sync::Arc;
 
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
-    BorderLine, Composite, DecorationKind, DisplayList, Fill, ImageKey, PaintItem, Placed,
-    PlacedGlyph, PlacedMask, ResolvedHitbox, ResolvedScroller, Rgba, trace,
+    BorderLine, Composite, DecorationKind, DecorationStyle, DisplayList, Fill, ImageKey, PaintItem,
+    Placed, PlacedGlyph, PlacedMask, ResolvedHitbox, ResolvedScroller, Rgba, trace,
 };
 
 /// The width of the thin scrollbar a scroll container shows, and the gap to its edge.
@@ -126,7 +126,7 @@ pub enum Shape {
     Decoration {
         bounds: Rect,
         color: Rgba,
-        wavy: bool,
+        style: DecorationStyle,
         /// A line through the text, which GPUI draws as a strikethrough.
         through: bool,
     },
@@ -538,7 +538,7 @@ fn lower_decoration(placed: &Placed, out: &mut Vec<Command>) {
         kind,
         bounds,
         color,
-        wavy,
+        style,
     } = placed.item
     else {
         return;
@@ -548,7 +548,7 @@ fn lower_decoration(placed: &Placed, out: &mut Vec<Command>) {
         shape: Shape::Decoration {
             bounds: placed.in_window(*bounds),
             color: fade(*color, placed.opacity),
-            wavy: *wavy,
+            style: *style,
             through: *kind == DecorationKind::LineThrough,
         },
     });
@@ -1037,7 +1037,7 @@ mod tests {
                 kind: DecorationKind::Underline,
                 bounds: Rect::new(10., 32., 12., 1.),
                 color: BLUE,
-                wavy: true,
+                style: DecorationStyle::Wavy,
             },
             PaintItem::PopOpacity,
             PaintItem::PopScroll,
@@ -1067,7 +1067,7 @@ mod tests {
             Shape::Decoration {
                 bounds: Rect::new(10., 17., 12., 1.),
                 color: [0., 0., 1., 0.5],
-                wavy: true,
+                style: DecorationStyle::Wavy,
                 through: false,
             }
         );

@@ -39,7 +39,9 @@ pub(crate) enum Display {
     InlineFlex,
     InlineGrid,
     Table,
+    TableHeaderGroup,
     TableRowGroup,
+    TableFooterGroup,
     TableRow,
     TableCell,
     TableCaption,
@@ -79,12 +81,9 @@ impl Display {
             (Some("inline-grid"), None, None, None)
             | (Some("inline"), Some("grid"), None, None) => Display::InlineGrid,
             (Some("table" | "inline-table"), None, None, None) => Display::Table,
-            (
-                Some("table-row-group" | "table-header-group" | "table-footer-group"),
-                None,
-                None,
-                None,
-            ) => Display::TableRowGroup,
+            (Some("table-header-group"), None, None, None) => Display::TableHeaderGroup,
+            (Some("table-row-group"), None, None, None) => Display::TableRowGroup,
+            (Some("table-footer-group"), None, None, None) => Display::TableFooterGroup,
             (Some("table-row"), None, None, None) => Display::TableRow,
             (Some("table-cell"), None, None, None) => Display::TableCell,
             (Some("table-caption"), None, None, None) => Display::TableCaption,
@@ -97,7 +96,26 @@ impl Display {
     pub(crate) fn is_transparent(self) -> bool {
         matches!(
             self,
-            Display::Contents | Display::Inline | Display::TableRowGroup | Display::TableRow
+            Display::Contents
+                | Display::Inline
+                | Display::TableHeaderGroup
+                | Display::TableRowGroup
+                | Display::TableFooterGroup
+                | Display::TableRow
+        )
+    }
+
+    /// Whether the element is an internal table box that requires a table wrapper when outside
+    /// an explicit `display: table` container.
+    pub(crate) fn is_table_internal(self) -> bool {
+        matches!(
+            self,
+            Display::TableHeaderGroup
+                | Display::TableRowGroup
+                | Display::TableFooterGroup
+                | Display::TableRow
+                | Display::TableCell
+                | Display::TableCaption
         )
     }
 
@@ -138,7 +156,7 @@ pub(crate) enum Position {
 }
 
 impl Position {
-    fn parse(text: &str) -> Self {
+    pub(crate) fn parse(text: &str) -> Self {
         match text.trim() {
             "relative" => Position::Relative,
             "absolute" => Position::Absolute,
@@ -170,7 +188,7 @@ pub(crate) enum Clip {
 }
 
 impl Clip {
-    fn parse(text: &str) -> Self {
+    pub(crate) fn parse(text: &str) -> Self {
         match text.trim() {
             "hidden" | "clip" => Clip::Hidden,
             "scroll" => Clip::Scroll,
@@ -207,8 +225,8 @@ pub(crate) struct BoxProps {
     pub opacity: f32,
     pub overflow: [Clip; 2],
     pub translation: Option<Translation>,
-    /// `top`, `right`, `bottom`, `left` of a sticky box, in pixels.
-    pub sticky: [Option<f32>; 4],
+    /// `top`, `right`, `bottom`, `left` of a sticky box, as pixel or percentage lengths.
+    pub sticky: [Option<Dim>; 4],
     /// The taffy style, as it was read: what the taffy node was made from. Held while the box is
     /// built, and by a box whose taffy style layout changes (see [`crate::tree::BoxNode::settled`]);
     /// for every other box taffy's own copy is the same, and this is `None`
@@ -310,6 +328,17 @@ impl BoxProps {
             intrinsic: [None; 2],
             baseline: BaselineRule::Last,
         }
+    }
+
+    /// An anonymous `display: table` box wrapping orphan table-internal children.
+    pub(crate) fn anonymous_table() -> Self {
+        let mut props = Self::anonymous();
+        props.display = Display::Table;
+        let style = props.style_mut();
+        style.display = taffy::Display::Grid;
+        style.item_is_table = true;
+        style.box_sizing = BoxSizing::BorderBox;
+        props
     }
 
     /// Whether the box starts a stacking context of its own.
@@ -498,11 +527,10 @@ pub(crate) fn effective_display(snapshot: &Snapshot, node: NodeId, blockify: boo
             .map_or("static", String::as_str),
     );
     let float = !position.is_out_of_flow()
-        && !matches!(
+        && is_float_keyword(
             style
                 .and_then(|s| s.get("float"))
                 .map_or("none", String::as_str),
-            "none" | ""
         );
     let mut display = Display::parse(
         declared_display
@@ -629,8 +657,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     let mut reader = Reader::new(context, node);
     let position = Position::parse(reader.text_or("position", "static"));
     // A box out of flow does not float, whatever `float` says.
-    let float =
-        !position.is_out_of_flow() && !matches!(reader.text_or("float", "none"), "none" | "");
+    let float = !position.is_out_of_flow() && is_float_keyword(reader.text_or("float", "none"));
     let mut display = Display::parse(
         reader
             .text("display")
@@ -719,13 +746,17 @@ fn input_of(reader: &Reader) -> Input {
     }
 }
 
-/// The insets of a sticky box that are lengths; none for any other box.
-fn sticky_insets(reader: &Reader, position: Position) -> [Option<f32>; 4] {
+/// The insets of a sticky box that are lengths or percentages; none for any other box.
+fn sticky_insets(reader: &Reader, position: Position) -> [Option<Dim>; 4] {
     if position != Position::Sticky {
         return [None; 4];
     }
-    ["top", "right", "bottom", "left"]
-        .map(|side| reader.text(side).and_then(|t| pixels(t, &reader.units)))
+    ["top", "right", "bottom", "left"].map(|side| {
+        reader
+            .text(side)
+            .and_then(|t| length_percent(t, &reader.units))
+            .filter(|dim| !matches!(dim, Dim::Auto))
+    })
 }
 
 fn overflow_for(reader: &Reader, tag: Option<&str>) -> [Clip; 2] {
@@ -814,20 +845,31 @@ fn translation_of(reader: &Reader) -> Option<Translation> {
     }
 }
 
+/// Whether `value` is one of the valid CSS `float` keywords that floats a box.
+pub(crate) fn is_float_keyword(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.eq_ignore_ascii_case("left")
+        || trimmed.eq_ignore_ascii_case("right")
+        || trimmed.eq_ignore_ascii_case("inline-start")
+        || trimmed.eq_ignore_ascii_case("inline-end")
+}
+
 /// `inline-start` and `inline-end` as the side an element reading `rtl` means by them; any
 /// other value as it is.
 fn logical_side(value: &str, rtl: bool) -> &str {
-    match (value, rtl) {
-        ("inline-start", false) | ("inline-end", true) => "left",
-        ("inline-start", true) | ("inline-end", false) => "right",
-        _ => value,
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("inline-start") {
+        if rtl { "right" } else { "left" }
+    } else if value.eq_ignore_ascii_case("inline-end") {
+        if rtl { "left" } else { "right" }
+    } else {
+        value
     }
 }
 
-/// Whether `float: value` puts the box on the right. Every value that is not `right` or
-/// `inline-end`/`inline-start` meaning it floats left, as it always has.
+/// Whether `float: value` puts the box on the right.
 fn floats_right(value: &str, rtl: bool) -> bool {
-    logical_side(value, rtl) == "right"
+    logical_side(value, rtl).eq_ignore_ascii_case("right")
 }
 
 /// Display, position, sizes, spacing and borders: the box itself.
@@ -846,6 +888,14 @@ fn box_model(
         _ => taffy::Display::Block,
     };
     style.item_is_table = display == Display::Table;
+    style.direction = if reader
+        .text("direction")
+        .is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"))
+    {
+        taffy::Direction::Rtl
+    } else {
+        taffy::Direction::Ltr
+    };
     style.text_align = match reader.text("text-align").map(str::trim) {
         Some("-webkit-center" | "-moz-center") => taffy::TextAlign::LegacyCenter,
         Some("-webkit-left" | "-moz-left") => taffy::TextAlign::LegacyLeft,
@@ -895,23 +945,27 @@ fn box_model(
     sizes(reader, style);
     spacing(reader, style);
     if position.is_out_of_flow() {
-        // CSS 2.1 §10.3.7 / §10.6.4: auto margins on an out-of-flow box resolve to 0 along any
-        // axis where either start or end inset is auto (taffy otherwise centres them).
-        if style.inset.left.is_auto() || style.inset.right.is_auto() {
-            if style.margin.left.is_auto() {
-                style.margin.left = zero();
-            }
-            if style.margin.right.is_auto() {
-                style.margin.right = zero();
-            }
+        normalize_out_of_flow_margins(style);
+    }
+}
+
+/// CSS 2.1 §10.3.7 / §10.6.4: auto margins on an out-of-flow box resolve to 0 along any axis
+/// where either start or end inset is auto (taffy otherwise centres them).
+fn normalize_out_of_flow_margins(style: &mut taffy::Style) {
+    if style.inset.left.is_auto() || style.inset.right.is_auto() {
+        if style.margin.left.is_auto() {
+            style.margin.left = zero();
         }
-        if style.inset.top.is_auto() || style.inset.bottom.is_auto() {
-            if style.margin.top.is_auto() {
-                style.margin.top = zero();
-            }
-            if style.margin.bottom.is_auto() {
-                style.margin.bottom = zero();
-            }
+        if style.margin.right.is_auto() {
+            style.margin.right = zero();
+        }
+    }
+    if style.inset.top.is_auto() || style.inset.bottom.is_auto() {
+        if style.margin.top.is_auto() {
+            style.margin.top = zero();
+        }
+        if style.margin.bottom.is_auto() {
+            style.margin.bottom = zero();
         }
     }
 }

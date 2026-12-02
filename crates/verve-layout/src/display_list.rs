@@ -18,6 +18,7 @@ use verve_dom::{NodeId, Rect};
 
 use crate::controls::{ControlKind, ControlLook};
 use crate::gradient::Gradient;
+use crate::inline::DecorationStyle;
 use crate::mask::MaskItem;
 use crate::measure::{FontKey, PlacedGlyph};
 
@@ -710,7 +711,7 @@ pub enum PaintItem {
         kind: DecorationKind,
         bounds: Rect,
         color: Rgba,
-        wavy: bool,
+        style: DecorationStyle,
     },
     /// A picture, the whole of it drawn into `bounds` (already fitted to its box) and cut to
     /// `clip` (P35). `fit` is the style's keyword, kept for the record; `frame` is the frame of

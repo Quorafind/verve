@@ -104,7 +104,7 @@ pub struct TextShadow {
 pub struct TextPaint {
     pub color: Rgba,
     pub decorations: Vec<TextDecoration>,
-    pub shadow: Option<TextShadow>,
+    pub shadows: Vec<TextShadow>,
 }
 
 /// Everything layout reads of an element to lay its text out.
@@ -135,7 +135,7 @@ pub(crate) struct TextStyle {
     /// What the element's own `text-decoration` adds; the ancestors' are added when its text is
     /// collected.
     pub decorations: Vec<TextDecoration>,
-    pub shadow: Option<TextShadow>,
+    pub shadows: Vec<TextShadow>,
     /// `user-select: none`: the text takes no part in hit testing for selections.
     pub select_none: bool,
 }
@@ -148,7 +148,7 @@ impl TextStyle {
         TextPaint {
             color: self.color,
             decorations,
-            shadow: self.shadow,
+            shadows: self.shadows.clone(),
         }
     }
 }
@@ -401,14 +401,20 @@ fn from_reader(
             .and_then(|text| text.trim().parse::<u32>().ok())
             .filter(|lines| *lines > 0),
         decorations: decorations(reader, color),
-        shadow: reader
+        shadows: reader
             .text("text-shadow")
-            .and_then(|text| shadow::parse(text, color, &reader.units).into_iter().next())
-            .map(|shadow| TextShadow {
-                offset: shadow.offset,
-                blur: shadow.blur,
-                color: shadow.color,
-            }),
+            .map(|text| {
+                shadow::parse(text, color, &reader.units)
+                    .into_iter()
+                    .filter(|shadow| !shadow.inset)
+                    .map(|shadow| TextShadow {
+                        offset: shadow.offset,
+                        blur: shadow.blur,
+                        color: shadow.color,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         select_none: matches!(
             reader
                 .text("user-select")

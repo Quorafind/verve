@@ -9,14 +9,14 @@
 use std::sync::Arc;
 
 use verve_dom::NodeId;
-use verve_dom::css::{ContentItem, PseudoElement};
+use verve_dom::css::PseudoElement;
 
 use crate::fonts::Platform;
 use crate::grid::Areas;
 use crate::inline::style::{self, Env, TextDecoration};
 use crate::inline::{Collector, Parts, Plan, has_content};
 use crate::marker::{self, Look};
-use crate::props::{BoxProps, Display, effective_display};
+use crate::props::{BoxProps, Display, Position, effective_display, is_float_keyword};
 use crate::tree::{BoxNode, Builder};
 
 /// Whether the owning container blockifies direct children and whether it is a grid container.
@@ -50,6 +50,8 @@ pub(crate) enum Step {
     Block(NodeId, Box<BoxProps>),
     /// A float or an out-of-flow box.
     Aside(NodeId, Box<BoxProps>),
+    /// An internal table box (`table-cell`, `table-row`, etc.) outside an explicit `<table>`.
+    TablePart(NodeId),
 }
 
 impl Builder<'_> {
@@ -204,7 +206,7 @@ impl Builder<'_> {
                         collector.plan(&Plan::Atomic { node, box_index }, self.cache);
                     }
                 }
-                Step::Block(..) | Step::Aside(..) => {}
+                Step::Block(..) | Step::Aside(..) | Step::TablePart(_) => {}
             }
         }
         let webkit_box = snapshot
@@ -250,6 +252,24 @@ impl Builder<'_> {
         steps: &mut Vec<Step>,
     ) {
         let display = effective_display(self.snapshot, child, mode.flex);
+        if !mode.flex && display.is_table_internal() {
+            let style = self.snapshot.node_style(child);
+            let position = Position::parse(
+                style
+                    .and_then(|s| s.get("position"))
+                    .map_or("static", String::as_str),
+            );
+            let float = !position.is_out_of_flow()
+                && is_float_keyword(
+                    style
+                        .and_then(|s| s.get("float"))
+                        .map_or("none", String::as_str),
+                );
+            if !position.is_out_of_flow() && !float {
+                steps.push(Step::TablePart(child));
+                return;
+            }
+        }
         if display == Display::Inline {
             self.inline_element(child, mode, areas, steps);
         } else if display == Display::Contents {
@@ -366,22 +386,15 @@ impl Builder<'_> {
     }
 
     /// The text the generated box `node` shows: what `content` makes of it, in its own style.
-    fn generated_text(&self, node: NodeId, steps: &mut Vec<Step>) {
+    fn generated_text(&mut self, node: NodeId, steps: &mut Vec<Step>) {
         let Some(key) = self.snapshot.pseudo_source(node) else {
             return;
         };
         let Some(pseudo) = self.snapshot.pseudo.get(&key) else {
             return;
         };
-        let mut text = String::new();
-        for item in &pseudo.content {
-            match item {
-                ContentItem::Text(piece) => text.push_str(piece),
-                ContentItem::OpenQuote => text.push('\u{201C}'),
-                ContentItem::CloseQuote => text.push('\u{201D}'),
-                ContentItem::Image(_) => {}
-            }
-        }
+        let text =
+            marker::resolve_content_quotes(&pseudo.content, &pseudo.style, &mut self.quote_depth);
         if !text.is_empty() {
             steps.push(Step::Inline(Plan::Generated {
                 owner: node,
@@ -414,7 +427,33 @@ impl Builder<'_> {
         let mut run: Vec<Step> = Vec::new();
         let mut deferred: Vec<Step> = Vec::new();
         let mut open: Vec<NodeId> = Vec::new();
+        let mut table_parts: Vec<NodeId> = Vec::new();
         for step in steps {
+            if let Step::TablePart(node) = step {
+                if table_parts.is_empty() {
+                    run.extend(open.iter().map(|_| Step::Inline(Plan::Pause)));
+                    let before = std::mem::take(&mut run);
+                    self.flush(
+                        owner,
+                        owner_node,
+                        (before, std::mem::take(&mut deferred)),
+                        out,
+                    );
+                } else if !self.has_content(&run) {
+                    run.clear();
+                }
+                table_parts.push(node);
+                continue;
+            }
+            if !table_parts.is_empty() {
+                let whitespace_only = matches!(&step, Step::Inline(plan) if !has_content(self.snapshot, std::slice::from_ref(plan)));
+                if whitespace_only {
+                    run.push(step);
+                    continue;
+                }
+                self.flush_anonymous_table(owner, std::mem::take(&mut table_parts), out);
+                run.extend(open.iter().map(|n| Step::Inline(Plan::Resume(*n))));
+            }
             match step {
                 Step::Inline(Plan::Open(node)) => {
                     open.push(node);
@@ -441,9 +480,43 @@ impl Builder<'_> {
                     self.make_box(node, *props, Some(owner), out);
                     run.extend(open.iter().map(|n| Step::Inline(Plan::Resume(*n))));
                 }
+                Step::TablePart(_) => unreachable!(),
             }
         }
+        if !table_parts.is_empty() {
+            self.flush_anonymous_table(owner, table_parts, out);
+            run.clear();
+        }
         self.flush(owner, owner_node, (run, deferred), out);
+    }
+
+    fn flush_anonymous_table(&mut self, owner: usize, nodes: Vec<NodeId>, out: &mut Vec<usize>) {
+        let holder = self.anonymous_table_box(owner);
+        self.containers.push((holder, false, false));
+        let mut children = Vec::new();
+        self.populate_anonymous_table(&nodes, holder, &mut children);
+        self.containers.pop();
+        self.boxes[holder].children = children;
+        out.push(holder);
+    }
+
+    fn anonymous_table_box(&mut self, owner: usize) -> usize {
+        let index = self.boxes.len();
+        let node = self.boxes[owner].node;
+        self.boxes.push(BoxNode {
+            node,
+            props: BoxProps::anonymous_table(),
+            taffy: taffy::NodeId::new(0),
+            parent: Some(owner),
+            flat_parent: Some(owner),
+            children: Vec::new(),
+            ghost: None,
+            follows_ghost: [false; 2],
+            anonymous: true,
+            atomic: false,
+            pseudo_of: None,
+        });
+        index
     }
 
     /// Whether a run of steps makes lines.
@@ -562,10 +635,7 @@ fn propagated(env: &Env, node: NodeId) -> Vec<TextDecoration> {
 fn blocks_decoration(env: &Env, node: NodeId) -> bool {
     let snapshot = env.snapshot;
     let display = snapshot.style(node, "display").unwrap_or("").trim();
-    let floats = !matches!(
-        snapshot.style(node, "float").unwrap_or("none").trim(),
-        "none" | ""
-    );
+    let floats = is_float_keyword(snapshot.style(node, "float").unwrap_or("none"));
     let out_of_flow = matches!(
         snapshot.style(node, "position").unwrap_or("static").trim(),
         "absolute" | "fixed"

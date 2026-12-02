@@ -374,8 +374,19 @@ fn sticky_shift(
     natural: [f32; 2],
 ) -> [f32; 2] {
     let node = &tree.boxes[index];
-    let [top, right, bottom, left] = node.props.sticky;
+    let sticky = node.props.sticky;
     let port = scrollport(tree, laid, screen, node.parent);
+    let resolve = |dim: Option<crate::value::Dim>, basis: f32| match dim? {
+        crate::value::Dim::Px(px) => Some(px),
+        crate::value::Dim::Percent(share) => Some(share * basis),
+        crate::value::Dim::Auto => None,
+    };
+    let [top, right, bottom, left] = [
+        resolve(sticky[0], port.height),
+        resolve(sticky[1], port.width),
+        resolve(sticky[2], port.height),
+        resolve(sticky[3], port.width),
+    ];
     let Some(parent) = node.parent else {
         return [0.; 2];
     };
