@@ -300,13 +300,12 @@ const URL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
         };
         Ok(parse(&input, base.as_deref()).is_ok().into())
     }),
-    // A Blob's URL: a name for it, which nothing here fetches.
-    // A blob's address: what it stands for is kept, for a worker made from it.
+    // A Blob's URL: `blob:<origin>/<uuid>` per WHATWG File API, falling back to `null` when
+    // there is no document origin (Node/Worker without a tuple origin).
     ("createObjectURL", 1, |_, args, cx| {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let url = format!("blob:app://su/{n:016x}");
+        let origin = blob_origin(cx);
+        let id = blob_uuid();
+        let url = format!("blob:{origin}/{id}");
         let blob = arg(args, 0);
         let bytes = match blob.as_object() {
             Some(b) => crate::encoding::bytes_of(&b.get(js_string!("__bytes"), cx)?, cx)?,
@@ -326,6 +325,54 @@ const URL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
         Ok(JsValue::undefined())
     }),
 ];
+
+fn blob_origin(cx: &mut Context) -> String {
+    let global = cx.global_object();
+    let Ok(location) = global.get(js_string!("location"), cx) else {
+        return "null".to_owned();
+    };
+    let Some(obj) = location.as_object() else {
+        return "null".to_owned();
+    };
+    let Ok(origin) = obj.get(js_string!("origin"), cx) else {
+        return "null".to_owned();
+    };
+    let Some(text) = origin.as_string() else {
+        return "null".to_owned();
+    };
+    let value = text.to_std_string_escaped();
+    if value.is_empty() || value == "null" {
+        "null".to_owned()
+    } else {
+        value
+    }
+}
+
+fn blob_uuid() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::fill(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
 
 // ─── URLSearchParams ────────────────────────────────────────────────────────────────────────
 

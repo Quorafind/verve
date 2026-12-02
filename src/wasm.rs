@@ -327,23 +327,37 @@ fn call_export(
     }
     let context_ptr: *mut Context = context;
     let outcome = with_store(&wasm, |mut store| {
+        struct ContextGuard<'a, 'b> {
+            store: &'a mut wasmi::StoreContextMut<'b, HostData>,
+            previous: *mut Context,
+        }
+        impl Drop for ContextGuard<'_, '_> {
+            fn drop(&mut self) {
+                self.store.data_mut().context = self.previous;
+            }
+        }
         let previous = store.data().context;
         store.data_mut().context = context_ptr;
-        sync_in(&wasm, &mut store);
+        let guard = ContextGuard {
+            store: &mut store,
+            previous,
+        };
+        sync_in(&wasm, guard.store);
         let params: Vec<Val> = prepared
             .into_iter()
-            .map(|a| val_of(a, &mut store, &wasm))
+            .map(|a| val_of(a, guard.store, &wasm))
             .collect();
         let mut results: Vec<Val> = ty.results().iter().map(|t| Val::default(*t)).collect();
-        let called = func.call(&mut store, &params, &mut results);
-        // SAFETY: the pointer is the `context` this call was made with.
+        let called = func.call(&mut *guard.store, &params, &mut results);
+        // SAFETY: the pointer is the `context` this call was made with and stays valid for the
+        // duration of `call_export`; `guard` restores the previous pointer even on unwind.
         let context = unsafe { &mut *context_ptr };
-        let synced = sync_out(&wasm, &store, context);
+        let synced = sync_out(&wasm, &*guard.store, context);
         let out: Result<JsResult<JsValue>, wasmi::Error> = match called {
             Ok(()) => Ok(synced.and_then(|()| {
                 let values = results
                     .iter()
-                    .map(|v| js_of(v, &store, wasm_id, context))
+                    .map(|v| js_of(v, &*guard.store, wasm_id, context))
                     .collect::<JsResult<Vec<_>>>()?;
                 Ok(match values.len() {
                     0 => JsValue::undefined(),
@@ -353,7 +367,7 @@ fn call_export(
             })),
             Err(error) => Err(error),
         };
-        store.data_mut().context = previous;
+        drop(guard);
         out
     })?;
     match outcome {
@@ -403,11 +417,25 @@ fn host_function(store: &mut Store<HostData>, ty: FuncType, import: usize) -> Fu
                 return Err(throw(context, error));
             }
             // While JavaScript runs, a call back into the module goes through this caller.
+            // Restore the previous pointer via a Drop guard so panics cannot leave a dangling ptr.
+            struct CallerGuard<'a> {
+                slot: &'a std::cell::Cell<*mut ()>,
+                previous: *mut (),
+            }
+            impl Drop for CallerGuard<'_> {
+                fn drop(&mut self) {
+                    self.slot.set(self.previous);
+                }
+            }
             let previous = wasm
                 .caller
                 .replace(&mut caller as *mut Caller<'_, HostData> as *mut ());
+            let caller_guard = CallerGuard {
+                slot: &wasm.caller,
+                previous,
+            };
             let returned = crate::call(context, &function, &JsValue::undefined(), &args);
-            wasm.caller.set(previous);
+            drop(caller_guard);
             let mut ctx = caller.as_context_mut();
             sync_in(&wasm, &mut ctx);
             let returned = match returned {

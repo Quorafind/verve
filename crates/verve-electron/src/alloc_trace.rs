@@ -62,13 +62,14 @@ fn header(layout: Layout) -> usize {
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let head = header(layout);
-        // SAFETY: the size and alignment are the caller's, plus a header that keeps the alignment.
-        let base = unsafe {
-            System.alloc(Layout::from_size_align_unchecked(
-                layout.size() + head,
-                layout.align(),
-            ))
+        let Some(total) = layout.size().checked_add(head) else {
+            return std::ptr::null_mut();
         };
+        let Ok(whole) = Layout::from_size_align(total, layout.align()) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: `whole` was validated by `Layout::from_size_align` with caller's alignment.
+        let base = unsafe { System.alloc(whole) };
         if base.is_null() {
             return base;
         }
