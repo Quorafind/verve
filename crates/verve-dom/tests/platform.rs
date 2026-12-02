@@ -342,3 +342,32 @@ fn connected_blank_iframe_exposes_isolated_about_blank_document_and_window() {
         assert_eq!(summary, "true|true|true|true|true|true|0,255,0,255|true");
     });
 }
+
+#[test]
+fn detached_blank_iframe_fires_load_when_ancestor_connects() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            globalThis.loads = 0;
+            globalThis.sawCanvas = false;
+            const host = document.createElement('div');
+            const iframe = document.createElement('iframe');
+            host.appendChild(iframe);
+            globalThis.beforeAttach = iframe.contentDocument === null;
+            iframe.onload = () => {
+                loads++;
+                const body = iframe.contentDocument.body;
+                body.innerHTML = '<canvas>';
+                sawCanvas = body.firstChild.ownerDocument === iframe.contentDocument;
+            };
+            document.body.appendChild(host);
+            "#,
+        );
+        page.runtime.run_microtasks();
+        assert_eq!(
+            page.eval("[beforeAttach, loads, sawCanvas].join('|')"),
+            "true|1|true"
+        );
+    });
+}

@@ -54,10 +54,12 @@ pub fn with_dom<R>(context: &mut Context, f: impl FnOnce(&mut Dom) -> R) -> R {
 #[inline(never)]
 fn settle(context: &mut Context) {
     let state = shared(context);
-    let (relink_due, mutated, reactions, joined) = {
+    let (relink_due, mutated, reactions, joined, connected_roots) = {
         let mut state = state.borrow_mut();
         let mutated = state.dom.has_mutations() && !state.mutation_queued;
         let moved = state.dom.take_moved();
+        let connected_roots: Vec<NodeId> =
+            moved.iter().filter(|(_, c)| *c).map(|(n, _)| *n).collect();
         // Only custom elements hear what happens to them.
         let attrs = state.dom.take_attr_changes();
         let (joined, written) = if state.load.active {
@@ -71,9 +73,13 @@ fn settle(context: &mut Context) {
             mutated,
             reactions,
             (joined, written),
+            connected_roots,
         )
     };
     let (joined, written) = joined;
+    if !connected_roots.is_empty() {
+        super::iframe::on_connected(context, &connected_roots);
+    }
     if let Err(error) = crate::media::sync(context) {
         verve::report(context, &error);
     }
