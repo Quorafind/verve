@@ -16,7 +16,7 @@ pub fn start() {
 }
 
 /// The shell is up: lets go of the warm-up's device.
-pub(crate) fn finish() {
+pub fn finish() {
     #[cfg(windows)]
     windows::finish();
 }
@@ -46,7 +46,7 @@ mod windows {
 
     pub(super) fn start() {
         let off = std::env::var_os("VERVE_GPU_PREWARM").is_some_and(|value| value == "0");
-        if off || !crate::native::touches_desktop() {
+        if off || std::env::var_os("VERVE_NO_SYSTEM_DIALOGS").is_some() {
             return;
         }
         let (done, wait) = channel();

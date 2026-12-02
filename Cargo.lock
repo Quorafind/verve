@@ -7406,6 +7406,8 @@ dependencies = [
  "verve-dom",
  "verve-electron",
  "verve-layout",
+ "verve-page",
+ "verve-webview",
  "windows-sys 0.61.2",
 ]
 
@@ -7429,6 +7431,21 @@ dependencies = [
  "verve",
  "verve-dom",
  "verve-layout",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "verve-webview"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "image",
+ "tiny-skia",
+ "url",
+ "verve",
+ "verve-dom",
+ "verve-layout",
+ "verve-page",
  "windows-sys 0.61.2",
 ]
 

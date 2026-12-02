@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use gpui::{Pixels, Point};
 use verve_dom::{ExternalDrag, Pointer};
-use verve_electron::msg::{DragInput, ToRendererInput};
+use verve_page::{DragInput, PageInput as ToRendererInput};
 
 use crate::dom_view::DomState;
 use crate::input;

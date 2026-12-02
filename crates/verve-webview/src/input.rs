@@ -7,19 +7,16 @@
 //! display list, the cursor and link reported to the main process, and the order a key takes
 //! ([`KeyRoute`]).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui::{
-    App, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent,
+    App, Bounds, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, Window,
 };
 use verve_dom::{Key, NodeId, Pointer};
-use verve_electron::Hub;
-use verve_electron::ids::ContentsId;
-use verve_electron::msg::{FromShell, PageEvent, PointerKind, ToRendererInput};
+use verve_page::{HoverNotice, PageInput as ToRendererInput, PointerKind};
 
 use crate::dom_view::DomState;
 use crate::{cursor, keymap, link, popup};
@@ -43,21 +40,26 @@ pub(crate) struct Input {
     area_press: bool,
     /// A press went to the pop-up of a drop-down: the page hears neither it nor its release.
     popup_press: bool,
+    /// A press began outside the webview's bounds (e.g. a browser toolbar or address bar): the
+    /// webview ignores both the press and its matching release, and never steals keyboard focus.
+    outside_press: bool,
     /// Where the page's top left corner is in the window.
     pub origin: Point<Pixels>,
     /// Files dragged in from the system are over the window, and the page has been told so.
     pub file_drag: bool,
     /// The pointer is in a drag area, where the page has been told it left.
     in_area: bool,
+    /// The pointer moved outside the webview's bounds without an active button drag.
+    outside_hover: bool,
     /// The characters keys typed that the system will send again as text, oldest first: they are
     /// dropped when they come. The system's thread may handle more keys before the text of the
     /// first arrives (GPUI drains input before the posted `WM_CHAR`), so this is a queue that
     /// only text takes from.
     typed: VecDeque<String>,
-    /// Where a key goes (see [`KeyRoute`]).
+    /// Where a key goes.
     pub keys: Option<Rc<dyn Fn(bool, Key)>>,
-    /// Where what the pointer shows goes: the main process.
-    pub report: Option<Rc<dyn Fn(PageEvent)>>,
+    /// Where hover cursor and target URL changes go.
+    pub report: Option<Rc<dyn Fn(HoverNotice)>>,
 }
 
 /// The most characters waited for; a text that never comes would otherwise fill the queue.
@@ -302,11 +304,11 @@ fn report_hover(state: &mut DomState, over: Option<(NodeId, verve_layout::Cursor
     let mut events = Vec::new();
     if state.input.cursor.unwrap_or("pointer") != name {
         state.input.cursor = Some(name);
-        events.push(PageEvent::CursorChanged(name.to_owned()));
+        events.push(HoverNotice::CursorChanged(name.to_owned()));
     }
     if state.input.link.as_deref() != Some(&url) {
         state.input.link = Some(url.clone());
-        events.push(PageEvent::UpdateTargetUrl(url));
+        events.push(HoverNotice::UpdateTargetUrl(url));
     }
     if let Some(report) = &state.input.report {
         events.into_iter().for_each(|event| report(event));
@@ -325,11 +327,12 @@ fn in_drag_area(state: &DomState, x: f32, y: f32) -> bool {
     })
 }
 
-/// A button went down over the page.
+/// A button went down over the window; ignored when outside `bounds` so clicks on host chrome
+/// (such as a browser toolbar or address bar) do not steal keyboard focus or enter the page.
 pub(crate) fn mouse_down(
     state: &Rc<RefCell<DomState>>,
     event: &MouseDownEvent,
-    origin: Point<Pixels>,
+    bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -337,6 +340,16 @@ pub(crate) fn mouse_down(
     if state.picking {
         return;
     }
+    if !bounds.contains(&event.position) {
+        // Clicking host chrome dismisses any open page pop-up without stealing focus back.
+        if state.popup.take().is_some() | state.pick.take().is_some() {
+            window.refresh();
+        }
+        state.input.outside_press = true;
+        return;
+    }
+    state.input.outside_press = false;
+    let origin = bounds.origin;
     let (x, y) = local(event.position, origin);
     // An open pop-up takes the press: it chooses, or it closes and the page hears nothing. It
     // comes before the window's drag regions, so that a pop-up over one can be clicked.
@@ -374,6 +387,10 @@ pub(crate) fn mouse_up(
     if state.picking || cx.has_active_drag() {
         return;
     }
+    if std::mem::take(&mut state.input.outside_press) {
+        state.input.buttons &= !button_mask(event.button);
+        return;
+    }
     let (x, y) = local(event.position, origin);
     // The release of a press the pop-up took (it chose, or closed) is the pop-up's too.
     if std::mem::take(&mut state.input.popup_press) {
@@ -389,11 +406,12 @@ pub(crate) fn mouse_up(
     state.tell(release(event, origin, target, buttons));
 }
 
-/// The pointer moved over the page.
+/// The pointer moved over the window; leaving `bounds` without an active page drag sends a single
+/// `Leave` and clears hovered cursor/URL state.
 pub(crate) fn mouse_move(
     state: &Rc<RefCell<DomState>>,
     event: &MouseMoveEvent,
-    origin: Point<Pixels>,
+    bounds: Bounds<Pixels>,
     (window, cx): (&mut Window, &App),
 ) {
     let mut state = state.borrow_mut();
@@ -401,6 +419,19 @@ pub(crate) fn mouse_move(
     if state.picking || cx.has_active_drag() {
         return;
     }
+    if state.input.outside_press {
+        return;
+    }
+    if event.pressed_button.is_none() && !bounds.contains(&event.position) {
+        if !std::mem::replace(&mut state.input.outside_hover, true) {
+            state.input.over = None;
+            state.tell(leave());
+            report_hover(&mut state, None);
+        }
+        return;
+    }
+    state.input.outside_hover = false;
+    let origin = bounds.origin;
     state.input.buttons = event.pressed_button.map_or(0, button_mask);
     let (x, y) = local(event.position, origin);
     if popup::on_move(&mut state, x, y) {
@@ -486,49 +517,6 @@ pub(crate) fn modifiers_changed(state: &Rc<RefCell<DomState>>, event: &Modifiers
     };
     if let Some(route) = route {
         changes.into_iter().for_each(|(down, key)| route(down, key));
-    }
-}
-
-/// The way a key takes to the page: a page whose `webContents` listens to `before-input-event`
-/// has the key sent to the main process first, which asks the listeners and passes the key on;
-/// any other page gets it at once. The menu's accelerators are not looked up here: the page
-/// hears the key first, and the main process looks the menu up only for a key it left alone
-/// (Electron 39.8.10, P15's contract as P32 settled it).
-pub(crate) struct KeyRoute {
-    hub: Arc<Hub>,
-    contents: ContentsId,
-    /// The number of the job the last key became: `0` for a key the main process was asked about.
-    jobs: Rc<Cell<u64>>,
-}
-
-impl KeyRoute {
-    pub fn new(hub: Arc<Hub>, contents: ContentsId) -> Self {
-        Self {
-            hub,
-            contents,
-            jobs: Rc::new(Cell::new(0)),
-        }
-    }
-
-    /// Where the job number of what is sent is left.
-    pub fn jobs(&self) -> Rc<Cell<u64>> {
-        Rc::clone(&self.jobs)
-    }
-
-    /// Sends a key where it goes.
-    pub fn send(&self, down: bool, key: Key) {
-        let contents = self.contents;
-        if self.hub.intercepts_keys(contents) {
-            self.jobs.set(0);
-            self.hub.from_shell(FromShell::KeyForContents {
-                contents,
-                down,
-                key,
-            });
-        } else {
-            let job = self.hub.input(contents, ToRendererInput::Key { down, key });
-            self.jobs.set(job);
-        }
     }
 }
 
@@ -683,7 +671,7 @@ mod tests {
     #[test]
     fn a_drag_area_is_where_the_page_hears_nothing() {
         let mut state = DomState::default();
-        state.drag_area = vec![verve_electron::msg::Rect {
+        state.drag_area = vec![verve_dom::Rect {
             x: 0.,
             y: 0.,
             width: 100.,

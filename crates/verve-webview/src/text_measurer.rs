@@ -531,7 +531,7 @@ impl TextMeasurer for GpuiMeasurer {
     }
 
     fn resolve(&self, families: &[String], weight: f32, italic: bool) -> FontKey {
-        verve_electron::trace::mark(verve_electron::trace::Point::FirstResolve);
+        crate::hooks::mark_text_trace(crate::hooks::TextTrace::FirstResolve);
         let mut page = self.page();
         let mut inner = self.lock();
         if page.generation != inner.generation {
@@ -581,7 +581,7 @@ impl TextMeasurer for GpuiMeasurer {
             },
             key,
         );
-        verve_electron::trace::mark(verve_electron::trace::Point::ResolveDone);
+        crate::hooks::mark_text_trace(crate::hooks::TextTrace::ResolveDone);
         key
     }
 
@@ -610,7 +610,7 @@ impl TextMeasurer for GpuiMeasurer {
             inner.metrics.clear();
         }
         inner.metrics.insert(at, metrics);
-        verve_electron::trace::mark(verve_electron::trace::Point::MetricsDone);
+        crate::hooks::mark_text_trace(crate::hooks::TextTrace::MetricsDone);
         metrics
     }
 
@@ -620,7 +620,7 @@ impl TextMeasurer for GpuiMeasurer {
         if let Some(run) = inner.runs.get(&at).and_then(|runs| runs.get(text)) {
             return Arc::clone(run);
         }
-        verve_electron::trace::mark(verve_electron::trace::Point::ShapeStart);
+        crate::hooks::mark_text_trace(crate::hooks::TextTrace::ShapeStart);
         let layout = shape_line(&mut inner, &self.core.system, text, font, size);
         let glyphs: Vec<PlacedGlyph> = layout
             .runs
@@ -654,12 +654,12 @@ impl TextMeasurer for GpuiMeasurer {
             .entry(at)
             .or_default()
             .insert(text.to_owned(), Arc::clone(&shaped));
-        verve_electron::trace::mark(verve_electron::trace::Point::FirstShaped);
+        crate::hooks::mark_text_trace(crate::hooks::TextTrace::FirstShaped);
         shaped
     }
 
     fn finish_layout(&self) {
-        verve_electron::trace::mark(verve_electron::trace::Point::LayoutFinished);
+        crate::hooks::mark_text_trace(crate::hooks::TextTrace::LayoutFinished);
         let mut inner = self.lock();
         if inner.shaped_bytes >= SHAPED_BUDGET {
             inner.shaper = WindowTextSystem::new(Arc::clone(&self.core.system));

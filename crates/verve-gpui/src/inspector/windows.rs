@@ -16,12 +16,11 @@ use verve_electron::log::{Category, Severity};
 use verve_electron::msg::{FromShell, InspectorEvent};
 use verve_layout::DisplayList;
 
-use super::model::Highlight;
 use super::overlay::{PickEvent, Picker};
 use super::view::InspectorView;
-use crate::dom_view::DomView;
 use crate::shell::{Inbox, Item};
 use crate::window::Window as PageWindow;
+use verve_webview::DomView;
 
 /// The size an inspector window opens at.
 const WIDTH: f32 = 980.;
@@ -283,7 +282,7 @@ pub(crate) fn clear_overlay(
     cx: &mut AsyncApp,
 ) {
     on_page_window(windows, contents, cx, |view| {
-        view.set_highlight(None::<Highlight>);
-        view.set_picker(None);
+        view.set_highlight_overlay(None);
+        view.set_picker_overlay(None);
     });
 }

@@ -15,7 +15,7 @@ static BUSY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// What a [`Timer`] adds its time to.
 #[derive(Clone, Copy)]
-pub(crate) enum Busy {
+pub enum Busy {
     /// `Shell::process`: messages, views handed over.
     Pump = 0,
     /// `DomState::plan`: the display list cut to the window.
@@ -25,10 +25,10 @@ pub(crate) enum Busy {
 }
 
 /// Adds the time from its making to its drop to a [`Busy`] total, when the stats are on.
-pub(crate) struct Timer(Option<(Busy, Instant)>);
+pub struct Timer(Option<(Busy, Instant)>);
 
 impl Timer {
-    pub(crate) fn start(what: Busy) -> Self {
+    pub fn start(what: Busy) -> Self {
         Self(ON.load(Ordering::Relaxed).then(|| (what, Instant::now())))
     }
 }
@@ -84,7 +84,7 @@ impl FrameStats {
             self.apart.push(apart);
             // A gap of more than one and a half 60 Hz intervals: what the OS thread did in it.
             if apart > 25. {
-                verve_electron::log::stderr_line(format_args!(
+                crate::hooks::stderr_line(format_args!(
                     "slow frame: apart {apart:.1} ms, built {:.1} ms; since the frame before, pump {:.1} ms, plan {:.1} ms, wheel {:.1} ms",
                     self.built.last().copied().unwrap_or_default(),
                     busy[0] as f32 / 1000.,
@@ -94,7 +94,7 @@ impl FrameStats {
             }
         }
         if self.built.len() >= REPORT_EVERY {
-            verve_electron::log::stderr_line(format_args!(
+            crate::hooks::stderr_line(format_args!(
                 "frames: {} built p50 {:.2} ms p95 {:.2} ms, apart p50 {:.2} ms p95 {:.2} ms",
                 self.built.len(),
                 percentile(&mut self.built, 0.5),
@@ -109,7 +109,7 @@ impl FrameStats {
 }
 
 /// The value `share` of the way up the sorted values, `0` for none.
-pub(crate) fn percentile(values: &mut [f32], share: f32) -> f32 {
+pub fn percentile(values: &mut [f32], share: f32) -> f32 {
     values.sort_by(f32::total_cmp);
     match values.len() {
         0 => 0.,

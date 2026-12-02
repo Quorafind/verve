@@ -1,7 +1,7 @@
 //! The pop-ups of `<input type=color|date|time|datetime-local>`: a grid of colours with a hex
 //! row, a month calendar, a list of times. Drawn in the window over the page, chosen from with the
 //! pointer and the keys; what is chosen goes back as
-//! [`ToRendererInput::Pick`](verve_electron::msg::ToRendererInput) in the way the input writes
+//! [`PageInput::Pick`](verve_page::PageInput) in the way the input writes
 //! its `value`.
 //!
 //! The model ([`Picker`]) is plain data and functions, so that a test can press keys at it with no
@@ -703,7 +703,7 @@ fn settle(state: &mut DomState, outcome: Outcome) {
             if let Some(open) = state.pick.take()
                 && let Some(tell) = &state.tell
             {
-                tell(verve_electron::msg::ToRendererInput::Pick {
+                tell(verve_page::PageInput::Pick {
                     node: open.node,
                     value,
                 });

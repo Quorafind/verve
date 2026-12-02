@@ -15,8 +15,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{AppContext as _, Empty, EntityInputHandler as _, TestAppContext};
-use verve_electron::msg::{CompositionEvent, ToRendererInput};
+use gpui::{
+    AppContext as _, Bounds, Empty, EntityInputHandler as _, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, TestAppContext, point, px, size,
+};
+use verve_page::{CompositionEvent, PageInput as ToRendererInput, PointerKind};
 
 use crate::dom_view::DomState;
 use crate::ime::ImeBridge;
@@ -48,7 +51,7 @@ fn a_composition_is_updated_then_committed_and_the_page_is_told_each_step(cx: &m
             });
             assert!(!state.borrow().composing, "the commit ends it");
         })
-        .unwrap();
+        .expect("window update");
     let told = told.borrow();
     let [
         ToRendererInput::Composition(CompositionEvent::Update { text: first, .. }),
@@ -82,7 +85,7 @@ fn clearing_a_composition_cancels_it_and_clearing_nothing_says_nothing(cx: &mut 
                 bridge.unmark_text(window, cx);
             });
         })
-        .unwrap();
+        .expect("window update");
     let told = told.borrow();
     let kinds: Vec<_> = told
         .iter()
@@ -111,10 +114,94 @@ fn text_a_key_just_typed_is_not_typed_again_when_the_platform_sends_it(cx: &mut 
                 bridge.replace_text_in_range(None, "y", window, cx);
             });
         })
-        .unwrap();
+        .expect("window update");
     let told = told.borrow();
     assert!(
         matches!(&told[..], [ToRendererInput::Text(text)] if text == "y"),
         "{told:?}"
     );
+}
+
+fn left_down(x: f32, y: f32) -> MouseDownEvent {
+    MouseDownEvent {
+        button: MouseButton::Left,
+        position: point(px(x), px(y)),
+        modifiers: gpui::Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    }
+}
+
+fn left_up(x: f32, y: f32) -> MouseUpEvent {
+    MouseUpEvent {
+        button: MouseButton::Left,
+        position: point(px(x), px(y)),
+        modifiers: gpui::Modifiers::default(),
+        click_count: 1,
+    }
+}
+
+#[gpui::test]
+fn embedded_bounds_clip_toolbar_clicks_and_preserve_page_drag_release(cx: &mut TestAppContext) {
+    let (state, told) = listening();
+    let window = cx.add_window(|_, _| Empty);
+    let page_bounds = Bounds::new(point(px(0.), px(72.)), size(px(800.), px(528.)));
+    window
+        .update(cx, |_, window, cx| {
+            let page_focus = cx.focus_handle();
+            let toolbar_focus = cx.focus_handle();
+            state.borrow_mut().focus = Some(page_focus.clone());
+            window.focus(&toolbar_focus, cx);
+
+            // Click in the browser toolbar above the webview: ignored, and toolbar keeps focus.
+            crate::input::mouse_down(&state, &left_down(120., 30.), page_bounds, window, cx);
+            assert!(toolbar_focus.is_focused(window));
+            assert!(told.borrow().is_empty());
+
+            // Release of that toolbar press is also ignored by the page.
+            crate::input::mouse_up(&state, &left_up(120., 30.), page_bounds.origin, cx);
+            assert!(told.borrow().is_empty());
+
+            // Click inside the embedded webview focuses the page with local coordinates (100, 28).
+            crate::input::mouse_down(&state, &left_down(100., 100.), page_bounds, window, cx);
+            assert!(page_focus.is_focused(window));
+
+            // Releasing outside the bounds after a page-originated press still reaches the page.
+            crate::input::mouse_up(&state, &left_up(100., 20.), page_bounds.origin, cx);
+
+            // Moving out into the toolbar without a pressed button sends one Leave.
+            let leave_move = MouseMoveEvent {
+                position: point(px(100.), px(20.)),
+                pressed_button: None,
+                modifiers: gpui::Modifiers::default(),
+            };
+            crate::input::mouse_move(&state, &leave_move, page_bounds, (window, cx));
+            crate::input::mouse_move(&state, &leave_move, page_bounds, (window, cx));
+        })
+        .expect("window update");
+
+    let told = told.borrow();
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(matches!(
+        &told[0],
+        ToRendererInput::Pointer {
+            kind: PointerKind::Down,
+            pointer,
+            ..
+        } if (pointer.x - 100.).abs() < 0.01 && (pointer.y - 28.).abs() < 0.01
+    ));
+    assert!(matches!(
+        &told[1],
+        ToRendererInput::Pointer {
+            kind: PointerKind::Up,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &told[2],
+        ToRendererInput::Pointer {
+            kind: PointerKind::Leave,
+            ..
+        }
+    ));
 }
