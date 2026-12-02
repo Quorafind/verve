@@ -224,7 +224,7 @@ impl WakeSlot {
         }
     }
 
-    fn is_set(&self) -> bool {
+    pub(crate) fn is_set(&self) -> bool {
         self.0.read().is_ok_and(|slot| slot.is_some())
     }
 }
@@ -273,6 +273,7 @@ struct Shared {
     network: RefCell<network::State>,
     /// The host's say over `fetch`: see [`browser_net`].
     browser: RefCell<browser_net::State>,
+    fs_io: RefCell<fs::async_io::State>,
     workers: RefCell<Vec<worker::WorkerSlot>>,
     /// What the host says of the document and its origin, and how it fetches a worker's script.
     worker_host: RefCell<Option<WorkerHost>>,
@@ -576,6 +577,7 @@ impl Runtime {
             blobs: RefCell::new(HashMap::new()),
             network: RefCell::new(network::State::default()),
             browser: RefCell::default(),
+            fs_io: RefCell::default(),
             workers: RefCell::new(Vec::new()),
             worker_host: RefCell::new(None),
             workers_node: std::cell::Cell::new(true),
