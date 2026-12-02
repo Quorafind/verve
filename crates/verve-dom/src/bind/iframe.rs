@@ -8,8 +8,9 @@
 use boa_engine::{Context, JsObject, JsResult, JsValue, js_string, property::PropertyDescriptor};
 use verve::native::{self, js_text};
 
+use super::events;
 use super::node::{read_dom, with_dom, wrap, wrap_opt};
-use super::{Accessor, node_of};
+use super::{Accessor, node_of, queue_microtask};
 use crate::dom::NodeId;
 use crate::state::shared;
 
@@ -60,6 +61,55 @@ const SHARED_GLOBALS: &[&str] = &[
     "performance",
     "console",
 ];
+
+/// Initializes any blank `<iframe>` elements inside newly connected subtrees and queues their
+/// initial `about:blank` `load` events.
+pub(crate) fn on_connected(context: &mut Context, roots: &[NodeId]) {
+    let should_queue = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        let mut iframes = Vec::new();
+        for &root in roots {
+            for id in state.dom.shadow_including_tree(root) {
+                if state.dom.is_blank_iframe(id) {
+                    iframes.push(id);
+                }
+            }
+        }
+        if iframes.is_empty() {
+            return;
+        }
+        for id in iframes {
+            let _ = state.dom.ensure_iframe_document(id);
+            if !state.pending_iframe_loads.contains(&id) {
+                state.pending_iframe_loads.push(id);
+            }
+        }
+        let queue = !state.iframe_load_queued;
+        state.iframe_load_queued = true;
+        queue
+    };
+    if should_queue {
+        queue_microtask(context, "iframeLoad", deliver_loads);
+    }
+}
+
+fn deliver_loads(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let pending = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        state.iframe_load_queued = false;
+        std::mem::take(&mut state.pending_iframe_loads)
+    };
+    for id in pending {
+        if read_dom(context, |dom| dom.is_blank_iframe(id))
+            && let Err(error) = events::fire_at(context, id, "Event", "load", &[], true)
+        {
+            verve::report(context, &error);
+        }
+    }
+    Ok(JsValue::undefined())
+}
 
 /// `HTMLIFrameElement.prototype.contentDocument`.
 pub(crate) fn content_document(
