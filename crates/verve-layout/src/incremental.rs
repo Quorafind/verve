@@ -573,13 +573,15 @@ pub(crate) fn install_patch(
     let mut dirty: HashSet<usize> = HashSet::new();
     for (index, props) in patch.restyles {
         let taffy = tree.boxes[index].taffy;
-        if let Some(new_style) = props.style.as_deref()
-            && tree
+        if let Some(new_style) = props.style.as_deref() {
+            let materialized = tree.taffy.materialize_style(new_style, props.calcs());
+            if tree
                 .taffy
                 .style(taffy)
-                .is_ok_and(|current| current != new_style)
-        {
-            let _ = tree.taffy.set_style(taffy, new_style.clone());
+                .is_ok_and(|current| *current != materialized)
+            {
+                let _ = tree.taffy.set_style(taffy, materialized);
+            }
         }
         tree.boxes[index].props = props;
         tree.boxes[index].shed_style();
@@ -592,13 +594,15 @@ pub(crate) fn install_patch(
     } in patch.rereads
     {
         let taffy = tree.boxes[index].taffy;
-        if let Some(new_style) = props.style.as_deref()
-            && tree
+        if let Some(new_style) = props.style.as_deref() {
+            let materialized = tree.taffy.materialize_style(new_style, props.calcs());
+            if tree
                 .taffy
                 .style(taffy)
-                .is_ok_and(|current| current != new_style)
-        {
-            let _ = tree.taffy.set_style(taffy, new_style.clone());
+                .is_ok_and(|current| *current != materialized)
+            {
+                let _ = tree.taffy.set_style(taffy, materialized);
+            }
         }
         install_one_reread(tree, measurer, index, parts, props, &mut dirty);
     }
@@ -610,12 +614,13 @@ fn restore_settled_styles(tree: &mut BoxTree) {
         let Some(original) = node.props.style.as_deref().filter(|_| node.settled()) else {
             continue;
         };
+        let materialized = tree.taffy.materialize_style(original, node.props.calcs());
         if tree
             .taffy
             .style(node.taffy)
-            .is_ok_and(|style| style != original)
+            .is_ok_and(|style| *style != materialized)
         {
-            let _ = tree.taffy.set_style(node.taffy, original.clone());
+            let _ = tree.taffy.set_style(node.taffy, materialized);
         }
     }
 }

@@ -554,10 +554,14 @@ fn the_page_follows_a_document_that_changes_and_rests_when_it_does_not() {
 fn what_cannot_be_laid_out_is_counted_and_left_alone() {
     on_page(|| {
         let page = page(
-            r#"<div id="m" style="width:calc(100% - 10px);height:10px"></div>
+            r#"<div id="m" style="width:10cqw;height:10px"></div>
                <div id="r" style="transform:rotate(10deg);width:20px;height:10px"></div>"#,
         );
-        assert_eq!(page.rect("m")[2], 800., "a mixed calc() falls back to auto");
+        assert_eq!(
+            page.rect("m")[2],
+            800.,
+            "an unsupported container unit falls back to auto"
+        );
         assert_eq!(page.rect("r"), [0., 10., 20., 10.]);
         assert!(page.engine.unsupported() >= 2);
     });
@@ -1149,5 +1153,190 @@ fn html_table_presentational_hints_center_and_auto_columns_match_hn_layout() {
             (title[0] - (vote[0] + vote[2])).abs() < 1.,
             "title hugs vote: {vote:?} {title:?}"
         );
+    });
+}
+
+#[test]
+fn mixed_calc_min_max_clamp_resolve_across_block_flex_and_grid() {
+    on_page(|| {
+        let page = page(
+            r#"<div style="width:400px">
+                 <div id="lin" style="width:calc(50% - 20px);height:10px"></div>
+                 <div id="neg" style="width:calc(50% - 300px);height:10px"></div>
+                 <div id="min1" style="width:min(50%, 180px);height:10px"></div>
+                 <div id="max1" style="width:max(20%, 100px);height:10px"></div>
+                 <div id="cl1" style="width:clamp(50px, 50%, 180px);height:10px"></div>
+                 <div id="nest" style="width:calc(min(50%, 200px) - 2rem);height:10px"></div>
+                 <div id="vpad" style="width:100px;padding-top:calc(10% + 5px);height:10px"></div>
+                 <div id="mneg" style="width:60px;margin-left:calc(10% - 30px);height:10px"></div>
+                 <div style="display:flex;width:400px">
+                   <div id="fx" style="flex:0 0 calc(50% - 10px);height:10px"></div>
+                 </div>
+                 <div style="display:grid;grid-template-columns:200px 200px;width:400px">
+                   <div id="gr" style="width:calc(50% + 15px);height:10px"></div>
+                 </div>
+               </div>
+               <div style="width:80px">
+                 <div id="cl_lo" style="width:clamp(50px, 50%, 180px);height:10px"></div>
+               </div>"#,
+        );
+        assert_eq!(page.engine.unsupported(), 0);
+        assert!(
+            (page.rect("lin")[2] - 180.).abs() < 0.5,
+            "{:?}",
+            page.rect("lin")
+        );
+        assert!(
+            (page.rect("neg")[2] - 0.).abs() < 0.5,
+            "{:?}",
+            page.rect("neg")
+        );
+        assert!(
+            (page.rect("min1")[2] - 180.).abs() < 0.5,
+            "{:?}",
+            page.rect("min1")
+        );
+        assert!(
+            (page.rect("max1")[2] - 100.).abs() < 0.5,
+            "{:?}",
+            page.rect("max1")
+        );
+        assert!(
+            (page.rect("cl1")[2] - 180.).abs() < 0.5,
+            "{:?}",
+            page.rect("cl1")
+        );
+        assert!(
+            (page.rect("cl_lo")[2] - 50.).abs() < 0.5,
+            "{:?}",
+            page.rect("cl_lo")
+        );
+        assert!(
+            (page.rect("nest")[2] - 168.).abs() < 0.5,
+            "{:?}",
+            page.rect("nest")
+        );
+        // padding-top = 10% of 400 + 5 = 45, total border-box height = 45 + 10 = 55.
+        assert!(
+            (page.rect("vpad")[3] - 55.).abs() < 0.5,
+            "{:?}",
+            page.rect("vpad")
+        );
+        // margin-left = 10% of 400 - 30 = +10.
+        assert!(
+            (page.rect("mneg")[0] - 10.).abs() < 0.5,
+            "{:?}",
+            page.rect("mneg")
+        );
+        assert!(
+            (page.rect("fx")[2] - 190.).abs() < 0.5,
+            "{:?}",
+            page.rect("fx")
+        );
+        // 50% of 200px grid track + 15px = 115px.
+        assert!(
+            (page.rect("gr")[2] - 115.).abs() < 0.5,
+            "{:?}",
+            page.rect("gr")
+        );
+    });
+}
+
+#[test]
+fn intrinsic_width_keywords_size_boxes_and_clamp_to_available_space() {
+    on_page(|| {
+        // HeadlessMeasurer uses 8px per glyph at 16px font-size.
+        // "AA BBBB" -> min-content = 32px ("BBBB"), max-content = 56px (7 chars).
+        let page = page(
+            r#"<div style="width:200px;font-size:16px">
+                 <div id="min_w" style="width:min-content">AA BBBB</div>
+                 <div id="max_w" style="width:max-content">AA BBBB</div>
+                 <div id="fit_wide" style="width:fit-content">AA BBBB</div>
+                 <div id="fit_center" style="width:fit-content;margin:0 auto">ABCD</div>
+                 <div id="fit_bb" style="width:fit-content;padding:0 10px;box-sizing:border-box">ABCD</div>
+                 <div id="fit_max" style="width:fit-content;max-width:40px">AA BBBB</div>
+               </div>
+               <div style="width:44px;font-size:16px">
+                 <div id="fit_narrow" style="width:fit-content">AA BBBB</div>
+               </div>"#,
+        );
+        assert_eq!(page.engine.unsupported(), 0);
+        assert!(
+            (page.rect("min_w")[2] - 32.).abs() < 0.5,
+            "{:?}",
+            page.rect("min_w")
+        );
+        assert!(
+            (page.rect("max_w")[2] - 56.).abs() < 0.5,
+            "{:?}",
+            page.rect("max_w")
+        );
+        assert!(
+            (page.rect("fit_wide")[2] - 56.).abs() < 0.5,
+            "{:?}",
+            page.rect("fit_wide")
+        );
+        // Centred 32px box inside 200px container -> x = 84.
+        assert!(
+            (page.rect("fit_center")[2] - 32.).abs() < 0.5,
+            "{:?}",
+            page.rect("fit_center")
+        );
+        assert!(
+            (page.rect("fit_center")[0] - 84.).abs() < 0.5,
+            "{:?}",
+            page.rect("fit_center")
+        );
+        // Border-box fit-content with 10px horizontal padding -> 32 + 20 = 52px.
+        assert!(
+            (page.rect("fit_bb")[2] - 52.).abs() < 0.5,
+            "{:?}",
+            page.rect("fit_bb")
+        );
+        // Clamped by max-width: 40px.
+        assert!(
+            (page.rect("fit_max")[2] - 40.).abs() < 0.5,
+            "{:?}",
+            page.rect("fit_max")
+        );
+        // Narrow 44px container clamps fit-content between min (32) and max (56) -> 44px.
+        assert!(
+            (page.rect("fit_narrow")[2] - 44.).abs() < 0.5,
+            "{:?}",
+            page.rect("fit_narrow")
+        );
+    });
+}
+
+#[test]
+fn incremental_restyle_between_fixed_calc_and_intrinsic_width() {
+    on_page(|| {
+        let mut page = page(
+            r#"<div style="width:400px;font-size:16px">
+                 <div id="t" style="width:100px;height:20px">ABCD</div>
+               </div>"#,
+        );
+        assert!((page.rect("t")[2] - 100.).abs() < 0.5);
+
+        for (css, want) in [
+            ("calc(50% - 20px)", 180.),
+            ("fit-content", 32.),
+            ("min(50%, 120px)", 120.),
+            ("80px", 80.),
+        ] {
+            page.runtime
+                .eval(&format!(
+                    "document.getElementById('t').style.width = '{css}'"
+                ))
+                .expect("script runs");
+            let update = page.document.update();
+            assert!(page.engine.update(&update.snapshot, &update.changes));
+            page.snapshot = update.snapshot;
+            assert!(
+                (page.rect("t")[2] - want).abs() < 0.5,
+                "after width={css}: got {:?}, want {want}",
+                page.rect("t")
+            );
+        }
     });
 }

@@ -2,9 +2,9 @@
 //! rest of CSS that taffy has no word for (stacking, clipping, sticky offsets, paint).
 //!
 //! The cascade leaves every property as text and only writes what a rule declared, so each read
-//! starts from CSS's initial value. Lengths that cannot be read (a `calc()` mixing pixels with a
-//! percentage, a keyword like `max-content` on a size) fall back to `auto` and are counted in
-//! [`BoxProps::unsupported`], so a page that leans on them can be told.
+//! starts from CSS's initial value. Lengths that cannot be read (such as container query units)
+//! fall back to `auto` and are counted in [`BoxProps::unsupported`], so a page that leans on them
+//! can be told.
 
 use taffy::style_helpers::{TaffyAuto, auto, length, percent, zero};
 use taffy::{
@@ -14,12 +14,13 @@ use taffy::{
 use verve_dom::css::{Style, color_with, initial_value};
 use verve_dom::{NodeId, Snapshot};
 
+use crate::calc_expr::{CalcExpr, encode_calc_handle};
 use crate::display_list::{AppRegionKind, Cursor, Rgba};
 use crate::grid::{self, Raw};
 use crate::paint_style::{Paint, border_side_width};
 use crate::replaced::{self, Replaced};
 use crate::transform::{Translation, parse_transform, parse_translate};
-use crate::value::{Dim, Units, length_percent, number, pixels};
+use crate::value::{Dim, DimVal, Units, length_percent, length_percent_calc, number, pixels};
 
 /// CSS's `display`, reduced to what layout tells apart.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -243,9 +244,14 @@ pub(crate) struct BoxProps {
     /// A form control that shows what it shows by itself: what scrolls in it is its own text, not
     /// the intrinsic size layout measures it with.
     pub draws_itself: bool,
-    /// The share (`0.05` for `5%`) of a percentage `padding-top` and `padding-bottom`, which taffy
-    /// resolves against the wrong side and layout puts right afterwards.
-    pub padding_percent: [Option<f32>; 2],
+    /// The share (`0.05` for `5%`) or calc index of a percentage/calc `padding-top` and
+    /// `padding-bottom`, which taffy resolves against the wrong side and layout puts right afterwards.
+    pub padding_percent: [Option<VerticalPadding>; 2],
+    /// Deferred `calc()` / `min()` / `max()` / `clamp()` expressions referenced by box-local calc
+    /// handles inside `self.style`. `None` for boxes without mixed calc values.
+    pub calcs: Option<Box<[CalcExpr]>>,
+    /// CSS Sizing Level 3 intrinsic width keyword (`min-content`, `max-content`, `fit-content`).
+    pub intrinsic_width: Option<IntrinsicSize>,
     /// The height of the one line a field shows when the field centres it in its box (an input,
     /// a drop-down, a push button), which layout does where it reads the padding.
     pub centre: Option<f32>,
@@ -261,6 +267,23 @@ pub(crate) struct BoxProps {
     pub intrinsic: [Option<f32>; 2],
     /// Where the box's baseline is, for the boxes that do not follow the usual rule.
     pub baseline: BaselineRule,
+}
+
+/// Intrinsic width keyword from CSS Sizing Level 3 (`min-content`, `max-content`, `fit-content`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum IntrinsicSize {
+    Min,
+    Max,
+    Fit,
+}
+
+/// Vertical padding (`padding-top` / `padding-bottom`) that depends on the containing block's
+/// width rather than its height.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum VerticalPadding {
+    Percent(f32),
+    /// Index into [`BoxProps::calcs`].
+    Calc(u32),
 }
 
 /// Where an atomic inline's baseline is.
@@ -320,6 +343,8 @@ impl BoxProps {
             contains_fixed: false,
             draws_itself: false,
             padding_percent: [None; 2],
+            calcs: None,
+            intrinsic_width: None,
             centre: None,
             unsupported: 0,
             grid_areas: grid::Areas::default(),
@@ -354,6 +379,11 @@ impl BoxProps {
     /// Whether the box is a scroll container on either axis.
     pub(crate) fn clips(&self) -> bool {
         self.overflow[0].clips() || self.overflow[1].clips()
+    }
+
+    /// The box-local deferred `calc()` expressions, if any.
+    pub(crate) fn calcs(&self) -> &[CalcExpr] {
+        self.calcs.as_deref().unwrap_or(&[])
     }
 
     /// The style, for what builds the box: it is there until the box is built.
@@ -398,6 +428,8 @@ impl BoxProps {
             contains_fixed,
             draws_itself,
             padding_percent,
+            calcs,
+            intrinsic_width,
             centre,
             unsupported,
             grid_areas,
@@ -414,6 +446,8 @@ impl BoxProps {
             && *overflow == other.overflow
             && *translation == other.translation
             && *sticky == other.sticky
+            && *calcs == other.calcs
+            && *intrinsic_width == other.intrinsic_width
             && self
                 .style
                 .as_deref()
@@ -453,6 +487,8 @@ impl BoxProps {
             contains_fixed,
             draws_itself,
             padding_percent,
+            calcs: _,
+            intrinsic_width: _,
             centre,
             unsupported: _,
             grid_areas,
@@ -550,7 +586,9 @@ struct Reader<'a> {
     units: Units,
     color: Rgba,
     unsupported: u32,
-    padding_percent: [Option<f32>; 2],
+    padding_percent: [Option<VerticalPadding>; 2],
+    calcs: Vec<CalcExpr>,
+    intrinsic_width: Option<IntrinsicSize>,
 }
 
 impl<'a> Reader<'a> {
@@ -564,6 +602,8 @@ impl<'a> Reader<'a> {
             color: [0., 0., 0., 1.],
             unsupported: 0,
             padding_percent: [None; 2],
+            calcs: Vec::new(),
+            intrinsic_width: None,
         };
         if let Some(size) = reader
             .text("font-size")
@@ -599,27 +639,55 @@ impl<'a> Reader<'a> {
             .is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"))
     }
 
-    fn dim(&mut self, property: &str) -> Dim {
+    fn alloc_calc(&mut self, expr: CalcExpr) -> (u32, *const ()) {
+        let idx = self.calcs.len();
+        self.calcs.push(expr);
+        (
+            u32::try_from(idx).unwrap_or(u32::MAX),
+            encode_calc_handle(idx),
+        )
+    }
+
+    fn dim(&mut self, property: &str) -> DimVal {
         let Some(text) = self.text(property) else {
-            return Dim::Auto;
+            return DimVal::Auto;
         };
         self.parse_dim(text)
     }
 
-    fn parse_dim(&mut self, text: &str) -> Dim {
+    fn parse_dim(&mut self, text: &str) -> DimVal {
         if matches!(text, "auto" | "none" | "normal") {
-            return Dim::Auto;
+            return DimVal::Auto;
         }
-        length_percent(text, &self.units).unwrap_or_else(|| {
+        length_percent_calc(text, &self.units).unwrap_or_else(|| {
             self.unsupported += 1;
-            Dim::Auto
+            DimVal::Auto
         })
+    }
+
+    fn dimension_of(&mut self, dim: DimVal) -> Dimension {
+        match dim {
+            DimVal::Auto => auto(),
+            DimVal::Px(px) => length(px),
+            DimVal::Percent(f) => percent(f),
+            DimVal::Calc(expr) => Dimension::calc(self.alloc_calc(expr.non_negative()).1),
+        }
+    }
+
+    fn margin_dim(&mut self, dim: DimVal) -> LengthPercentageAuto {
+        match dim {
+            DimVal::Auto => auto(),
+            DimVal::Px(px) => length(px),
+            DimVal::Percent(f) => percent(f),
+            DimVal::Calc(expr) => LengthPercentageAuto::calc(self.alloc_calc(expr).1),
+        }
     }
 
     fn length_or_zero(&mut self, property: &str) -> LengthPercentage {
         match self.dim(property) {
-            Dim::Px(px) if px >= 0. => length(px),
-            Dim::Percent(f) if f >= 0. => percent(f),
+            DimVal::Px(px) if px >= 0. => length(px),
+            DimVal::Percent(f) if f >= 0. => percent(f),
+            DimVal::Calc(expr) => LengthPercentage::calc(self.alloc_calc(expr.non_negative()).1),
             _ => zero(),
         }
     }
@@ -634,19 +702,16 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn margin_dim(dim: Dim) -> LengthPercentageAuto {
-    match dim {
-        Dim::Auto => auto(),
-        Dim::Px(px) => length(px),
-        Dim::Percent(f) => percent(f),
-    }
-}
-
-fn dimension_of(dim: Dim) -> Dimension {
-    match dim {
-        Dim::Auto => auto(),
-        Dim::Px(px) => length(px),
-        Dim::Percent(f) => percent(f),
+fn parse_intrinsic_size(text: &str) -> Option<IntrinsicSize> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("min-content") {
+        Some(IntrinsicSize::Min)
+    } else if trimmed.eq_ignore_ascii_case("max-content") {
+        Some(IntrinsicSize::Max)
+    } else if trimmed.eq_ignore_ascii_case("fit-content") {
+        Some(IntrinsicSize::Fit)
+    } else {
+        None
     }
 }
 
@@ -722,6 +787,8 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         contains_fixed,
         draws_itself: false,
         padding_percent: reader.padding_percent,
+        calcs: (!reader.calcs.is_empty()).then(|| reader.calcs.into_boxed_slice()),
+        intrinsic_width: reader.intrinsic_width,
         centre: crate::controls::centred_line(snapshot, node),
         unsupported: reader.unsupported,
         style: Some(Box::new(style)),
@@ -930,7 +997,10 @@ fn box_model(
         x: taffy_overflow(overflow_x),
         y: taffy_overflow(overflow_y),
     };
-    let inset = |reader: &mut Reader, side: &str| margin_dim(reader.dim(side));
+    let inset = |reader: &mut Reader, side: &str| {
+        let dim = reader.dim(side);
+        reader.margin_dim(dim)
+    };
     if matches!(
         position,
         Position::Relative | Position::Absolute | Position::Fixed
@@ -979,17 +1049,41 @@ fn taffy_overflow(clip: Clip) -> Overflow {
 }
 
 fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
-    style.size = Size {
-        width: dimension_of(reader.dim("width")),
-        height: dimension_of(reader.dim("height")),
+    let width = if let Some(kind) = reader.text("width").and_then(parse_intrinsic_size) {
+        reader.intrinsic_width = Some(kind);
+        auto()
+    } else {
+        let dim = reader.dim("width");
+        reader.dimension_of(dim)
     };
+    let height = {
+        let dim = reader.dim("height");
+        reader.dimension_of(dim)
+    };
+    let min_w = {
+        let dim = reader.dim("min-width");
+        reader.dimension_of(dim)
+    };
+    let min_h = {
+        let dim = reader.dim("min-height");
+        reader.dimension_of(dim)
+    };
+    let max_w = {
+        let dim = reader.dim("max-width");
+        reader.dimension_of(dim)
+    };
+    let max_h = {
+        let dim = reader.dim("max-height");
+        reader.dimension_of(dim)
+    };
+    style.size = Size { width, height };
     style.min_size = Size {
-        width: dimension_of(reader.dim("min-width")),
-        height: dimension_of(reader.dim("min-height")),
+        width: min_w,
+        height: min_h,
     };
     style.max_size = Size {
-        width: dimension_of(reader.dim("max-width")),
-        height: dimension_of(reader.dim("max-height")),
+        width: max_w,
+        height: max_h,
     };
     style.aspect_ratio = reader.text("aspect-ratio").and_then(aspect_ratio);
 }
@@ -1009,20 +1103,30 @@ fn spacing(reader: &mut Reader, style: &mut taffy::Style) {
     for i in 0..4 {
         margin[i] = match reader.text(MARGIN_SIDES[i]) {
             None => zero(),
-            Some(text) => margin_dim(reader.parse_dim(text)),
+            Some(text) => {
+                let dim = reader.parse_dim(text);
+                reader.margin_dim(dim)
+            }
         };
         if let Some(text) = reader.text(PADDING_SIDES[i]) {
             let dim = reader.parse_dim(text);
             padding[i] = match dim {
-                Dim::Px(px) if px >= 0. => length(px),
-                Dim::Percent(f) if f >= 0. => percent(f),
+                DimVal::Px(px) if px >= 0. => length(px),
+                DimVal::Percent(share) if share >= 0. => {
+                    if i % 2 == 0 {
+                        reader.padding_percent[i / 2] = Some(VerticalPadding::Percent(share));
+                    }
+                    percent(share)
+                }
+                DimVal::Calc(expr) => {
+                    let (idx, ptr) = reader.alloc_calc(expr.non_negative());
+                    if i % 2 == 0 {
+                        reader.padding_percent[i / 2] = Some(VerticalPadding::Calc(idx));
+                    }
+                    LengthPercentage::calc(ptr)
+                }
                 _ => zero(),
             };
-            if i % 2 == 0
-                && let Dim::Percent(share) = dim
-            {
-                reader.padding_percent[i / 2] = Some(share);
-            }
         }
         border[i] = length(reader.border_side(i));
     }
@@ -1118,7 +1222,8 @@ fn flex(reader: &mut Reader, style: &mut taffy::Style) {
         .and_then(number)
         .unwrap_or(1.)
         .max(0.);
-    style.flex_basis = dimension_of(reader.dim("flex-basis"));
+    let flex_basis = reader.dim("flex-basis");
+    style.flex_basis = reader.dimension_of(flex_basis);
     style.gap = Size {
         width: reader.length_or_zero("column-gap"),
         height: reader.length_or_zero("row-gap"),
