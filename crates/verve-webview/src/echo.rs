@@ -2,7 +2,7 @@
 //! while the page is busy, instead of when its script lets go.
 //!
 //! The shell keeps the inputs it sent to the field since the page last answered, each with the
-//! job number [`verve_electron::Hub::input`] gave it. A view says how far the page has got
+//! job number the embedder gave it. A view says how far the page has got
 //! (`applied`), and the edits after it are applied again, on a [`Draft`] of the field as that view
 //! has it, to draw the text and the caret: so nothing typed is lost or doubled whenever the page
 //! catches up, and nothing is kept once it has. The field's font, size, baseline and colour are
@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use verve_dom::field::Draft;
 use verve_dom::{Key, NodeId, Snapshot};
-use verve_electron::msg::{PointerKind, ToRendererInput};
 use verve_layout::{BULLET, ControlKind, DisplayList, PLACEHOLDER, PaintItem, TextMeasurer};
+use verve_page::{PageInput as ToRendererInput, PointerKind};
 
 /// What a person's input does to a field's text and caret.
 #[derive(Clone, Debug, PartialEq)]
@@ -412,7 +412,7 @@ mod tests {
     #[test]
     fn an_input_that_is_not_echoed_blocks_the_echo_until_the_page_has_run_it() {
         let mut echo = Echo::default();
-        let composing = ToRendererInput::Composition(verve_electron::msg::CompositionEvent::Cancel);
+        let composing = ToRendererInput::Composition(verve_page::CompositionEvent::Cancel);
         assert!(!echo.note(&composing, 7, (None, 0)));
         assert_eq!(echo.blocked_until, 7);
         assert!(!echo.active());

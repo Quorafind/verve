@@ -46,14 +46,14 @@ impl DomElement {
         });
         let state = Rc::clone(&self.state);
         window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, _| {
-            if phase.bubble() {
+            if phase.bubble() && bounds.contains(&event.position) {
                 wheel::turned(&state, event, origin, window);
             }
         });
         let state = Rc::clone(&self.state);
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase.bubble() {
-                input::mouse_down(&state, event, origin, window, cx);
+                input::mouse_down(&state, event, bounds, window, cx);
             }
         });
         let state = Rc::clone(&self.state);
@@ -65,7 +65,7 @@ impl DomElement {
         let state = Rc::clone(&self.state);
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
             if phase.bubble() {
-                input::mouse_move(&state, event, origin, (window, cx));
+                input::mouse_move(&state, event, bounds, (window, cx));
             }
         });
         let state = Rc::clone(&self.state);
@@ -164,18 +164,24 @@ impl Element for DomElement {
         for (index, hitbox) in plan.hitboxes.iter().enumerate() {
             while let Some(text) = texts.next_if(|text| text.after <= index) {
                 if let Some((_, shown)) = state.text_cursor(text.node) {
-                    let at = in_window(bounds.origin, text.bounds);
-                    stack.push((window.insert_hitbox(at, HitboxBehavior::Normal), shown));
+                    let at = in_window(bounds.origin, text.bounds).intersect(&bounds);
+                    if !at.is_empty() {
+                        stack.push((window.insert_hitbox(at, HitboxBehavior::Normal), shown));
+                    }
                 }
             }
-            let at = in_window(bounds.origin, hitbox.bounds);
-            let shown = state.cursor_of(hitbox.node, hitbox.cursor);
-            stack.push((window.insert_hitbox(at, HitboxBehavior::Normal), shown));
+            let at = in_window(bounds.origin, hitbox.bounds).intersect(&bounds);
+            if !at.is_empty() {
+                let shown = state.cursor_of(hitbox.node, hitbox.cursor);
+                stack.push((window.insert_hitbox(at, HitboxBehavior::Normal), shown));
+            }
         }
         for text in texts {
             if let Some((_, shown)) = state.text_cursor(text.node) {
-                let at = in_window(bounds.origin, text.bounds);
-                stack.push((window.insert_hitbox(at, HitboxBehavior::Normal), shown));
+                let at = in_window(bounds.origin, text.bounds).intersect(&bounds);
+                if !at.is_empty() {
+                    stack.push((window.insert_hitbox(at, HitboxBehavior::Normal), shown));
+                }
             }
         }
         stack
@@ -201,23 +207,25 @@ impl Element for DomElement {
             let mut state = self.state.borrow_mut();
             (state.list.clone(), state.plan())
         };
-        verve_electron::memtrace::PAINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::hooks::on_paint();
         let mut span = trace::span("shell", "shell.paint");
         if let (Some(list), Some(plan)) = (list, plan) {
             span.arg("commands", plan.commands.len() as u64);
             self.give_back_pictures(window);
-            let mut at = 0;
-            while at < plan.commands.len() {
-                if let Shape::MaskBegin(mask) = &plan.commands[at].shape {
-                    let len = masked::group_len(&plan.commands[at..]);
-                    let group = &plan.commands[at + 1..at + len];
-                    self.paint_masked(mask, group, &list, bounds.origin, window);
-                    at += len + 1;
-                    continue;
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                let mut at = 0;
+                while at < plan.commands.len() {
+                    if let Shape::MaskBegin(mask) = &plan.commands[at].shape {
+                        let len = masked::group_len(&plan.commands[at..]);
+                        let group = &plan.commands[at + 1..at + len];
+                        self.paint_masked(mask, group, &list, bounds.origin, window);
+                        at += len + 1;
+                        continue;
+                    }
+                    self.paint_command(&plan.commands[at], &list, bounds.origin, window);
+                    at += 1;
                 }
-                self.paint_command(&plan.commands[at], &list, bounds.origin, window);
-                at += 1;
-            }
+            });
             self.state.borrow_mut().pictures.end_frame();
             self.blink(&plan, window, cx);
         }

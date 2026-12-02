@@ -13,7 +13,7 @@ use gpui::{
     Bounds, Hitbox, HitboxBehavior, IntoElement, MouseButton, MouseDownEvent, Pixels, Styled,
     WindowControlArea, canvas, point, px, size,
 };
-use verve_electron::msg::Rect;
+use verve_dom::Rect;
 
 /// One element's `-webkit-app-region`, with the box it was laid out in.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,7 +26,7 @@ pub struct AppRegion {
 
 /// The regions a page's display list holds: its hitboxes that have a `-webkit-app-region`, placed
 /// in the window.
-pub(crate) fn regions_of(list: &verve_layout::DisplayList) -> Vec<AppRegion> {
+pub fn regions_of(list: &verve_layout::DisplayList) -> Vec<AppRegion> {
     // Nearly every page has none: looking for one costs a pass over the items, where placing every
     // hitbox of a list of thousands of boxes costs a vector of them, once for each list a scroll makes.
     let has_region = list.items.iter().any(|item| {

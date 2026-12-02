@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use gpui::{Pixels, Point, ScrollWheelEvent, Window, px};
 use verve_dom::Pointer;
-use verve_electron::msg::ToRendererInput;
+use verve_page::PageInput as ToRendererInput;
 
 use crate::dom_view::DomState;
 use crate::{input, keymap};
@@ -98,7 +98,7 @@ pub(crate) fn turned(
     // A mouse wheel eases in, as Chromium's does (not on macOS, and not when the system turns
     // animations off); a touchpad's pixels move the page at once.
     let lines = matches!(event.delta, gpui::ScrollDelta::Lines(_));
-    let smooth = (lines && verve_electron::scrolls_smoothly()).then(std::time::Instant::now);
+    let smooth = (lines && verve_page::scrolls_smoothly()).then(std::time::Instant::now);
     let mut moved = None;
     if !event.modifiers.control
         && let Some(list) = state.list.clone()

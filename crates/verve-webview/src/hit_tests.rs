@@ -188,7 +188,7 @@ fn an_inner_user_select_text_keeps_the_i_beam_under_an_outer_none() {
 fn the_cursor_is_reported_again_when_it_changes_within_one_element() {
     use std::cell::RefCell;
     use std::rc::Rc;
-    use verve_electron::msg::PageEvent;
+    use verve_page::HoverNotice;
     let mut state = showing(PAGE);
     let heard = Rc::new(RefCell::new(Vec::new()));
     let sink = Rc::clone(&heard);
@@ -206,7 +206,7 @@ fn the_cursor_is_reported_again_when_it_changes_within_one_element() {
     crate::input::follow(&mut state, past_them);
     let cursors: Vec<_> = (heard.borrow().iter())
         .filter_map(|event| match event {
-            PageEvent::CursorChanged(name) => Some(name.clone()),
+            HoverNotice::CursorChanged(name) => Some(name.clone()),
             _ => None,
         })
         .collect();

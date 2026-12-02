@@ -39,8 +39,8 @@ pub(crate) struct Pictures {
     by_mask: HashMap<u64, (Option<Baked>, bool)>,
     table: Arc<ImageTable>,
     retired: Vec<Arc<RenderImage>>,
-    /// What the window's pictures tell the memory trace, when `VERVE_TRACE_MEMORY` is on.
-    mem: Option<verve_electron::memtrace::Source>,
+    /// What the window's pictures tell the memory trace, when a hook is registered.
+    mem: Option<Box<dyn crate::hooks::MemorySink>>,
 }
 
 /// A mask group as GPUI's picture, and where its top left is in device pixels.
@@ -293,12 +293,12 @@ impl Pictures {
     fn say_memory(&mut self) {
         use std::sync::atomic::{AtomicU32, Ordering};
         static WINDOWS: AtomicU32 = AtomicU32::new(0);
-        if !verve_electron::memtrace::enabled() {
+        if !crate::hooks::memory_enabled() {
             return;
         }
         if self.mem.is_none() {
             let n = WINDOWS.fetch_add(1, Ordering::Relaxed);
-            self.mem = verve_electron::memtrace::source(format!("pictures {n}"));
+            self.mem = crate::hooks::make_memory_source(format!("pictures {n}"));
         }
         let Some(source) = self.mem.as_ref().filter(|source| source.due()) else {
             return;

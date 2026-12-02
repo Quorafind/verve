@@ -14,7 +14,7 @@ use gpui::{
     Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window, point, px, size,
 };
 use verve_dom::{Draft, NodeId, Rect, Snapshot};
-use verve_electron::msg::{CompositionEvent, ToRendererInput};
+use verve_page::{CompositionEvent, PageInput as ToRendererInput};
 
 use crate::cursor;
 use crate::dom_view::DomState;

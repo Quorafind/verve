@@ -225,15 +225,6 @@ impl Default for Display {
     }
 }
 
-/// A box in screen coordinates, as `screen` and `getBounds` read it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Rect {
-    /// The left edge.
-    pub x: f32,
-    /// The top edge.
-    pub y: f32,
-    /// The width.
-    pub width: f32,
-    /// The height.
-    pub height: f32,
-}
+/// A box in CSS / screen coordinates, shared across `verve-dom`, `verve-webview`, and Electron's
+/// `screen` / `getBounds` messages.
+pub use verve_dom::Rect;

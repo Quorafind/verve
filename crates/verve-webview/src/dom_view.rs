@@ -13,12 +13,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    KeyUpEvent, ModifiersChangedEvent, ParentElement, Render, Rgba, Styled, Window, div, rgb,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, ParentElement, Render, Rgba, Styled, Window,
+    div, rgb,
 };
 use verve_dom::{NodeId, Rect, Snapshot};
-use verve_electron::msg::{PointerKind, ToRendererInput};
 use verve_layout::{Cursor, DisplayList, Glides, ImageTable, TextMeasurer};
+use verve_page::{HoverNotice, PageInput as ToRendererInput, PointerKind};
 
 use crate::app_region::{self, AppRegion};
 use crate::dom_element::DomElement;
@@ -27,17 +28,52 @@ use crate::echo::Echo;
 use crate::frame_stats::FrameStats;
 use crate::ime::{self, ImeBridge};
 use crate::input::{self, Input};
-use crate::inspector::model::Highlight;
-use crate::inspector::overlay::{self, Picker};
 use crate::pictures::Pictures;
 use crate::plan::{self, Plan};
 use crate::popup;
 
 /// What is called as each frame of a window is built.
-type Drawn = Rc<dyn Fn(&Window, Option<verve_electron::msg::Rect>)>;
+pub type Drawn = Rc<dyn Fn(&Window, Option<Rect>)>;
 
-/// What a window tells the page under it: the wheel, for now.
-pub(crate) type Tell = Rc<dyn Fn(ToRendererInput)>;
+/// What a window tells the page under it.
+pub type Tell = Rc<dyn Fn(ToRendererInput)>;
+
+/// Read-only handle into a [`DomView`]'s current display list and predicted scroll offsets,
+/// allowing host overlays (such as DevTools highlight or element pickers) to hit-test and inspect
+/// geometry without coupling `verve-webview` to a specific inspector implementation.
+#[derive(Clone)]
+pub struct DomReadHandle(Rc<RefCell<DomState>>);
+
+impl DomReadHandle {
+    /// Current display list shown by the view, if any.
+    pub fn list(&self) -> Option<Arc<DisplayList>> {
+        self.0.borrow().list.clone()
+    }
+
+    /// Hit-tests `(x, y)` in page CSS pixels against the current display list and predicted scrolls.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
+        let state = self.0.borrow();
+        let predicted = &state.predicted;
+        state
+            .list
+            .as_ref()?
+            .hit_test(x, y, &|node| predicted.get(&node).copied())
+    }
+
+    /// Runs `f` with the current display list and predicted scroll offset lookup.
+    pub fn with_predicted<R>(
+        &self,
+        f: impl FnOnce(&DisplayList, &dyn Fn(NodeId) -> Option<[f32; 2]>) -> R,
+    ) -> Option<R> {
+        let state = self.0.borrow();
+        let list = state.list.as_ref()?;
+        let predicted = &state.predicted;
+        Some(f(list, &|node| predicted.get(&node).copied()))
+    }
+}
+
+/// Host-supplied overlay element rendered above the page.
+pub type OverlayFn = Rc<dyn Fn(&DomReadHandle) -> AnyElement>;
 
 /// A plan with the list and the stamps (predicted offsets, echo) it was made for.
 type Planned = (Arc<DisplayList>, (u64, u64), Rc<Plan>);
@@ -91,7 +127,7 @@ pub(crate) struct DomState {
     /// the page has already ended (the focus moved while it was composing).
     pub ime_pause: bool,
     /// The parts of the window that drag it (`-webkit-app-region: drag`, minus the `no-drag` holes).
-    pub drag_area: Vec<verve_electron::msg::Rect>,
+    pub drag_area: Vec<Rect>,
     /// When the caret of the focused field last moved.
     pub blink: crate::controls::Blink,
     /// The pop-up of a drop-down that is open.
@@ -294,10 +330,10 @@ pub struct DomView {
     regions: Vec<AppRegion>,
     /// Called as each frame is built: how the window knows its first one.
     drawn: Option<Drawn>,
-    /// The node the inspector points at, drawn over the page.
-    highlight: Option<Highlight>,
-    /// Takes the pointer while the inspector picks a node.
-    picker: Option<Picker>,
+    /// Optional host-supplied highlight overlay drawn over the page (e.g. DevTools box model).
+    highlight: Option<OverlayFn>,
+    /// Optional host-supplied pointer-capturing overlay drawn over the page (e.g. element picker).
+    picker: Option<OverlayFn>,
 }
 
 impl DomView {
@@ -317,14 +353,19 @@ impl DomView {
         }
     }
 
-    /// Draws the box of the node `highlight` names over the page, or nothing.
-    pub(crate) fn set_highlight(&mut self, highlight: Option<Highlight>) {
+    /// Returns a read-only handle into the current display list and predicted scroll offsets.
+    pub fn read_handle(&self) -> DomReadHandle {
+        DomReadHandle(Rc::clone(&self.state))
+    }
+
+    /// Draws an optional host overlay (such as an inspector box highlight) over the page.
+    pub fn set_highlight_overlay(&mut self, highlight: Option<OverlayFn>) {
         self.highlight = highlight;
     }
 
     /// Gives the view the keyboard handle and the text input its window needs; called once, as
     /// the view is made.
-    pub(crate) fn attach(&mut self, cx: &mut Context<Self>) {
+    pub fn attach(&mut self, cx: &mut Context<Self>) {
         let ime = cx.new(|_| ImeBridge::new(Rc::clone(&self.state)));
         let mut state = self.state.borrow_mut();
         state.focus = Some(cx.focus_handle());
@@ -332,13 +373,13 @@ impl DomView {
     }
 
     /// The keyboard handle of the page, for the window to give the focus to.
-    pub(crate) fn focus_handle(&self) -> Option<FocusHandle> {
+    pub fn focus_handle(&self) -> Option<FocusHandle> {
         self.state.borrow().focus.clone()
     }
 
     /// Keeps the page as its renderer published it, and where the caret is. Answers whether the
     /// field with the keyboard or the caret moved, which the platform's text input must hear of.
-    pub(crate) fn set_page(
+    pub fn set_page(
         &mut self,
         snapshot: Snapshot,
         (caret, applied, gliding): (Option<Rect>, u64, &[NodeId]),
@@ -388,7 +429,7 @@ impl DomView {
 
     /// Gives the view what shapes the text the echo draws, and the cell in which whatever sends
     /// an input leaves the number of the job it became.
-    pub(crate) fn set_echo(&mut self, measurer: Arc<dyn TextMeasurer>, jobs: Rc<Cell<u64>>) {
+    pub fn set_echo(&mut self, measurer: Arc<dyn TextMeasurer>, jobs: Rc<Cell<u64>>) {
         let mut state = self.state.borrow_mut();
         state.measurer = Some(measurer);
         state.last_job = jobs;
@@ -396,7 +437,7 @@ impl DomView {
 
     /// The page shows the document `generation`: a pop-up that belongs to an earlier one goes.
     /// Answers whether one did.
-    pub(crate) fn note_document(&mut self, generation: u64) -> bool {
+    pub fn note_document(&mut self, generation: u64) -> bool {
         let mut state = self.state.borrow_mut();
         let changed = std::mem::replace(&mut state.document, generation) != generation;
         if !changed {
@@ -412,29 +453,29 @@ impl DomView {
 
     /// Opens the pop-up of the drop-down `select`, which the page asked for. Answers whether it
     /// opened.
-    pub(crate) fn open_popup(&mut self, select: NodeId) -> bool {
+    pub fn open_popup(&mut self, select: NodeId) -> bool {
         let mut state = self.state.borrow_mut();
         popup::open_under(&mut state, select) || crate::picker::open_under(&mut state, select)
     }
 
     /// Closes the pop-up, if one is open. Answers whether one was.
-    pub(crate) fn close_popup(&mut self) -> bool {
+    pub fn close_popup(&mut self) -> bool {
         let mut state = self.state.borrow_mut();
         state.pick.take().is_some() | state.popup.take().is_some()
     }
 
     /// Where the keys and what the pointer shows go.
-    pub(crate) fn on_keys(&mut self, keys: Rc<dyn Fn(bool, verve_dom::Key)>) {
+    pub fn on_keys(&mut self, keys: Rc<dyn Fn(bool, verve_dom::Key)>) {
         self.state.borrow_mut().input.keys = Some(keys);
     }
 
     /// Where the cursor and the link under the pointer are reported.
-    pub(crate) fn on_report(&mut self, report: Rc<dyn Fn(verve_electron::msg::PageEvent)>) {
+    pub fn on_hover(&mut self, report: Rc<dyn Fn(HoverNotice)>) {
         self.state.borrow_mut().input.report = Some(report);
     }
 
-    /// Takes the pointer for `picker` (the inspector's element picker), or gives it back.
-    pub(crate) fn set_picker(&mut self, picker: Option<Picker>) {
+    /// Takes the pointer for a host-supplied picking overlay, or gives it back.
+    pub fn set_picker_overlay(&mut self, picker: Option<OverlayFn>) {
         self.state.borrow_mut().picking = picker.is_some();
         self.picker = picker;
     }
@@ -456,7 +497,7 @@ impl DomView {
     }
 
     /// Tells the page what a person does to the window with `tell`.
-    pub(crate) fn on_input(&mut self, tell: Tell) {
+    pub fn on_input(&mut self, tell: Tell) {
         self.state.borrow_mut().tell = Some(tell);
     }
 
@@ -539,14 +580,7 @@ impl Render for DomView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hole = {
             let state = self.state.borrow();
-            let rect = (state.popup.as_ref().map(|popup| popup.rect))
-                .or(state.pick.as_ref().map(|p| p.rect));
-            rect.map(|rect| verve_electron::msg::Rect {
-                x: rect.x,
-                y: rect.y,
-                width: rect.width,
-                height: rect.height,
-            })
+            (state.popup.as_ref().map(|popup| popup.rect)).or(state.pick.as_ref().map(|p| p.rect))
         };
         if let Some(drawn) = &self.drawn {
             drawn(window, hole);
@@ -593,14 +627,12 @@ impl Render for DomView {
         if let Some(open) = self.state.borrow().pick.as_ref() {
             page = page.child(crate::picker::layer(open));
         }
-        if let Some(highlight) = self.highlight {
-            page = page.child(overlay::highlight_layer(Rc::clone(&self.state), highlight));
+        let read = self.read_handle();
+        if let Some(highlight) = &self.highlight {
+            page = page.child(highlight(&read));
         }
         if let Some(picker) = &self.picker {
-            page = page.child(overlay::pick_layer(
-                Rc::clone(&self.state),
-                Rc::clone(picker),
-            ));
+            page = page.child(picker(&read));
         }
         page
     }

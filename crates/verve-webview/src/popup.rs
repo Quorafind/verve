@@ -1,6 +1,6 @@
 //! The pop-up of a drop-down `<select>`: drawn in the window over the page, from the options the
 //! renderer published, and chosen from with the pointer and the keys. What a person chooses goes
-//! back as [`ToRendererInput::Choose`](verve_electron::msg::ToRendererInput).
+//! back as [`PageInput::Choose`](verve_page::PageInput).
 //!
 //! The model ([`Popup`]) is plain data and functions, so that a test can press keys at it with no
 //! window. The document decides when a pop-up opens (a press `mousedown` did not prevent, F4,
@@ -20,8 +20,8 @@ use std::time::Instant;
 
 use gpui::{FontWeight, IntoElement, ParentElement as _, Styled as _, deferred, div, px, rgb};
 use verve_dom::{NodeId, Rect, TypeAhead};
-use verve_electron::msg::ToRendererInput;
 use verve_layout::{ControlKind, DisplayList, PaintItem, SelectOption};
+use verve_page::PageInput as ToRendererInput;
 
 use crate::dom_view::DomState;
 

@@ -14,7 +14,6 @@ use verve_electron::Hub;
 use verve_electron::ids::{ContentsId, WindowId};
 use verve_electron::msg::{AppEvent, FromShell, ToRendererInput, ToShell, WindowOp};
 
-use crate::app_region::AppRegion;
 use crate::capture::Capture;
 use crate::dialog;
 use crate::inspector::model::Highlight;
@@ -23,6 +22,7 @@ use crate::inspector::windows::{self as inspector_windows, Inspectors};
 use crate::native::{self, Native};
 use crate::platform;
 use crate::window::{self, Opening, Window};
+use verve_webview::AppRegion;
 
 /// What lands in the shell's queue.
 pub(crate) enum Item {
@@ -160,7 +160,8 @@ impl Shell {
     /// Does what the main process asked since the last wake, hands each window what its page
     /// published, and ends the app when the main process says it is ending.
     pub fn process(&mut self, cx: &mut AsyncApp) {
-        let _timed = crate::frame_stats::Timer::start(crate::frame_stats::Busy::Pump);
+        let _timed =
+            verve_webview::frame_stats::Timer::start(verve_webview::frame_stats::Busy::Pump);
         let items = self.messages.take();
         let order = std::sync::atomic::Ordering::Relaxed;
         verve_electron::memtrace::SHELL_ITEMS.fetch_add(items.len() as u64, order);
@@ -198,16 +199,22 @@ impl Shell {
                 }
             }
             Item::Highlight(contents, highlight) => {
+                let overlay = highlight.map(crate::inspector::overlay::highlight_overlay);
                 let windows = &self.windows;
                 inspector_windows::on_page_window(windows, contents, cx, move |view| {
-                    view.set_highlight(highlight);
+                    view.set_highlight_overlay(overlay);
                 });
             }
             Item::Picking(contents, on) => {
-                let picker = on.then(|| inspector_windows::picker(&self.inbox, contents));
+                let picker = on.then(|| {
+                    crate::inspector::overlay::pick_overlay(inspector_windows::picker(
+                        &self.inbox,
+                        contents,
+                    ))
+                });
                 let windows = &self.windows;
                 inspector_windows::on_page_window(windows, contents, cx, move |view| {
-                    view.set_picker(picker);
+                    view.set_picker_overlay(picker);
                 });
             }
             Item::Picked(contents, event) => self.inspectors.picked(contents, event, cx),
