@@ -167,6 +167,10 @@ fn run_inner(
         verve_electron::trace::mark(verve_electron::trace::Point::ShellRunning);
         verve_electron::memtrace::count_thread_messages();
         gpu_warm::finish();
+        if app.exit_code().is_some() {
+            cx.quit();
+            return;
+        }
         // Pages are laid out with GPUI's own text system, whose font ids the windows draw with.
         let measurer = Arc::new(GpuiMeasurer::new(Arc::clone(cx.text_system())));
         let counted = Arc::clone(&measurer);
@@ -178,7 +182,6 @@ fn run_inner(
             // Nothing wakes the shell when a page has been still for long enough.
             wake_every(&inbox, Duration::from_millis(150), cx);
         }
-        let pump = inbox.clone();
         cx.spawn(async move |cx| {
             let mut cx = cx.clone();
             while woken.recv().await.is_ok() {
@@ -190,7 +193,11 @@ fn run_inner(
         cx.observe_displays(move |_, _| displays.push_item(Item::Displays))
             .detach();
         quit_through_the_main_process(&app, cx);
-        pump.push_item(Item::Displays);
+        // Report displays synchronously before `announce_ready` so `screen` is populated before
+        // `app.whenReady()` fires even when the entry script already finished during shell boot.
+        app.from_shell(verve_electron::msg::FromShell::Displays(
+            platform::displays(&cx.to_async()),
+        ));
         verve_electron::trace::mark(verve_electron::trace::Point::ShellReady);
         start(&app, Control(inbox));
     });
