@@ -32,6 +32,10 @@ use crate::renderer_net::{self, RendererNet};
 use crate::renderer_permissions::PagePermissions;
 use crate::{page_script, preload, probe};
 
+/// How long a quiet page waits before running a one-shot GC + detached-DOM sweep and returning
+/// freed heap pages to the operating system.
+const IDLE_SWEEP_DELAY: Duration = Duration::from_secs(2);
+
 /// One page: the runtime its scripts run in, its document, and what it has yet to tell the main
 /// process.
 pub struct RendererGuest {
@@ -71,6 +75,10 @@ pub struct RendererGuest {
     said_wants_frame: bool,
     /// When the page's timers last ran: a page that is out of sight runs them once a second.
     timers_ran: Instant,
+    /// When this page last handled external work or input, for one-shot idle memory reclamation.
+    last_activity: Instant,
+    /// Whether the one-shot idle GC + DOM sweep has already run since the last activity.
+    idle_swept: bool,
     /// What the page tells the memory trace, when `VERVE_TRACE_MEMORY` is on.
     mem: Option<crate::memtrace::Source>,
 }
@@ -139,8 +147,34 @@ impl RendererGuest {
             app_path: hub.options().app_path.clone(),
             said_wants_frame: false,
             timers_ran: Instant::now(),
+            last_activity: Instant::now(),
+            idle_swept: false,
             mem: crate::memtrace::source(format!("renderer {contents}")),
         }
+    }
+
+    fn note_activity(&mut self) {
+        self.last_activity = Instant::now();
+        self.idle_swept = false;
+    }
+
+    fn can_idle_sweep(&self) -> bool {
+        !self.idle_swept
+            && !self.document.is_loading()
+            && !self.document.wants_frame()
+            && self.layout.gliding().is_empty()
+    }
+
+    fn maybe_idle_sweep(&mut self) {
+        if !self.can_idle_sweep() {
+            return;
+        }
+        if !self.document.is_hidden() && self.last_activity.elapsed() < IDLE_SWEEP_DELAY {
+            return;
+        }
+        self.document.sweep(&mut self.runtime);
+        crate::allocator::purge();
+        self.idle_swept = true;
     }
 
     /// Says what this page holds to the memory trace, if it is on and a second has gone.
@@ -194,6 +228,7 @@ impl RendererGuest {
     /// What the main process asks of the page: a load, a message, a script to run, a sheet, an
     /// edit, or to close.
     pub fn apply(&mut self, msg: ToRenderer) {
+        self.note_activity();
         match msg {
             ToRenderer::Load { url, .. } => self.load(&url),
             ToRenderer::Ipc { .. } | ToRenderer::Post { .. } | ToRenderer::InvokeReply { .. } => {
@@ -297,6 +332,7 @@ impl RendererGuest {
 
     /// Evaluates `code` in the page's realm, answering the result as JSON.
     pub fn eval(&mut self, code: &str) -> Result<String, String> {
+        self.note_activity();
         probe::evaluate(&mut self.runtime, code)
     }
 
@@ -327,6 +363,7 @@ impl RendererGuest {
     /// A person's click on the first element `selector` matches; `false` if there is none.
     /// P24/P32 bring the pointer itself, and this stays for shells that have no pointer.
     pub fn click(&mut self, selector: &str) -> bool {
+        self.note_activity();
         let found =
             verve_dom::host::with_dom(self.runtime.context(), |dom| dom.query(dom.body, selector));
         found.is_some_and(|node| {
@@ -337,6 +374,7 @@ impl RendererGuest {
 
     /// A person's typing into whatever has the focus.
     pub fn type_text(&mut self, text: &str) {
+        self.note_activity();
         self.document.type_text(&mut self.runtime, text);
     }
 
@@ -345,6 +383,9 @@ impl RendererGuest {
     /// shell measured ([`ToRendererInput::Layout`]) are not taken; the viewport, the colour scheme
     /// and the frames are; composition goes to the document (P24), focus is P32's.
     pub fn input(&mut self, msg: ToRendererInput) {
+        if !matches!(msg, ToRendererInput::Visibility(false)) {
+            self.note_activity();
+        }
         match msg {
             ToRendererInput::Layout(_) => {}
             ToRendererInput::Viewport { width, height, .. } => {
@@ -639,6 +680,7 @@ impl Guest for RendererGuest {
         // ask for is drained next. The layout itself is made when something reads it, not after
         // each message.
         self.document.deliver_layout(&mut self.runtime);
+        self.maybe_idle_sweep();
     }
 
     fn next_due(&self) -> Option<Duration> {
@@ -661,10 +703,18 @@ impl Guest for RendererGuest {
         // An animated picture on show wakes the page at the end of its frame, by a timer.
         let frame = self.images.next_frame(Instant::now());
         let release = self.images.next_release();
+        let idle_sweep = self.can_idle_sweep().then(|| {
+            if self.document.is_hidden() {
+                Duration::ZERO
+            } else {
+                IDLE_SWEEP_DELAY.saturating_sub(self.last_activity.elapsed())
+            }
+        });
         due.into_iter()
             .chain(soon)
             .chain(frame)
             .chain(release)
+            .chain(idle_sweep)
             .min()
     }
 

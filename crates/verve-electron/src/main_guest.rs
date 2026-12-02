@@ -27,6 +27,10 @@ use crate::launcher::Target;
 use crate::msg::{AppEvent, FromRenderer, FromShell, PageEvent, ToShell, WindowEvent};
 use crate::probe;
 
+/// How long a quiet browser process waits before running a one-shot GC and returning unused
+/// allocator pages to the operating system.
+const IDLE_SWEEP_DELAY: Duration = Duration::from_secs(2);
+
 /// The browser process: its runtime, the API the app's script calls, and what ends the app.
 pub struct MainGuest {
     runtime: Runtime,
@@ -38,6 +42,10 @@ pub struct MainGuest {
     sweep_at: Option<Instant>,
     /// When the pages are next asked whether they are still answering.
     beat_at: Instant,
+    /// When the main isolate last handled external work, for one-shot idle memory reclamation.
+    last_activity: Instant,
+    /// Whether the one-shot idle GC has already run since the last activity.
+    idle_swept: bool,
     /// What the main process tells the memory trace, when `VERVE_TRACE_MEMORY` is on.
     mem: Option<crate::memtrace::Source>,
 }
@@ -79,8 +87,25 @@ impl MainGuest {
             failed: None,
             sweep_at: None,
             beat_at: Instant::now() + HEARTBEAT,
+            last_activity: Instant::now(),
+            idle_swept: false,
             mem: crate::memtrace::source("main"),
         }
+    }
+
+    fn note_activity(&mut self) {
+        self.last_activity = Instant::now();
+        self.idle_swept = false;
+    }
+
+    fn maybe_idle_sweep(&mut self) {
+        if self.idle_swept || self.last_activity.elapsed() < IDLE_SWEEP_DELAY {
+            return;
+        }
+        self.runtime.run_microtasks();
+        self.runtime.collect_garbage();
+        crate::allocator::purge();
+        self.idle_swept = true;
     }
 
     /// Says what the main process holds to the memory trace, if it is on and a second has gone.
@@ -104,6 +129,7 @@ impl MainGuest {
     /// reported the way an uncaught error is (to an `uncaughtException` listener, else the error
     /// box) and the app goes on, as Electron's does.
     pub fn run(&mut self, program: Program) {
+        self.note_activity();
         crate::trace::mark(crate::trace::Point::MainRun);
         self.emit_process("loaded");
         match program {
@@ -220,6 +246,7 @@ impl MainGuest {
 
     /// Evaluates `code` in the main process's realm, answering the result as JSON.
     pub fn eval(&mut self, code: &str) -> Result<String, String> {
+        self.note_activity();
         probe::evaluate(&mut self.runtime, code)
     }
 
@@ -227,6 +254,7 @@ impl MainGuest {
     /// without a microtask checkpoint; a window's events end with the one `window_event` runs, and
     /// every other event is a task of Electron's main process and ends with one here.
     pub fn from_shell(&mut self, msg: FromShell) {
+        self.note_activity();
         let context = self.runtime.context();
         match msg {
             FromShell::Window { window, event } => return self.window_event(window, event),
@@ -284,6 +312,7 @@ impl MainGuest {
     /// `webContents`, each with the microtask checkpoint a task of Electron's main process ends
     /// with.
     pub fn from_renderer(&mut self, contents: ContentsId, event: FromRenderer) {
+        self.note_activity();
         let context = self.runtime.context();
         match event {
             FromRenderer::Ipc { .. }
@@ -564,6 +593,7 @@ impl Guest for MainGuest {
         if let Some(code) = self.failed {
             self.hub.shutdown(code);
         }
+        self.maybe_idle_sweep();
     }
 
     fn next_due(&self) -> Option<Duration> {
@@ -580,10 +610,18 @@ impl Guest for MainGuest {
             .windows
             .any_live()
             .then(|| self.beat_at.saturating_duration_since(Instant::now()));
-        [beat::next_due(&self.runtime), sweep, closing, pages]
-            .into_iter()
-            .flatten()
-            .min()
+        let idle_sweep = (!self.idle_swept)
+            .then(|| IDLE_SWEEP_DELAY.saturating_sub(self.last_activity.elapsed()));
+        [
+            beat::next_due(&self.runtime),
+            sweep,
+            closing,
+            pages,
+            idle_sweep,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn drain(&mut self, _out: &mut Outbox<()>) {

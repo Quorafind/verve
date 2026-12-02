@@ -380,7 +380,7 @@ impl Module {
     /// If the header, module metadata, section bounds, or top-level code block are refused
     /// (see [`code_cache`](crate::code_cache)).
     pub fn from_code_cache_authenticated(
-        bytes: Vec<u8>,
+        bytes: impl Into<crate::code_cache::CodeCacheBuffer>,
         source: &str,
         path: Option<&Path>,
         realm: Option<Realm>,
@@ -389,7 +389,7 @@ impl Module {
         let realm = realm.unwrap_or_else(|| context.realm().clone());
         let source_text = SourceText::from_utf8(source);
         let (code, compiled) = crate::code_cache::read_module_authenticated(
-            bytes,
+            bytes.into(),
             &source_text,
             path,
             &realm,

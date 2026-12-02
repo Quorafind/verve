@@ -43,7 +43,7 @@
 //! must come from a writer the embedder trusts, as it trusts the source text itself; an embedder
 //! that keeps them on disk must authenticate them (Verve signs them with a key of its own).
 
-use std::{cell::OnceCell, path::Path, rc::Rc};
+use std::{cell::OnceCell, ops::Deref, path::Path, rc::Rc, sync::Arc};
 
 use boa_ast::{
     LinearPosition, LinearSpan, Position, Span,
@@ -748,23 +748,110 @@ pub(crate) type Refused = &'static str;
 
 type Read<T> = Result<T, Refused>;
 
+/// Read-only backing bytes for an authenticated code-cache entry.
+///
+/// Allows embedders to pass either owned heap bytes (`Vec<u8>`) or a zero-copy slice of a shared
+/// immutable backing such as a memory-mapped pack file.
+pub struct CodeCacheBuffer {
+    inner: CodeCacheBufferInner,
+}
+
+enum CodeCacheBufferInner {
+    Owned(Box<[u8]>),
+    Shared {
+        backing: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        range: std::ops::Range<usize>,
+    },
+}
+
+impl CodeCacheBuffer {
+    /// Creates a buffer referencing `range` inside a shared immutable `backing`.
+    ///
+    /// Returns `None` if `range` is out of bounds or inverted.
+    #[must_use]
+    pub fn from_shared(
+        backing: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        range: std::ops::Range<usize>,
+    ) -> Option<Self> {
+        let len = (*backing).as_ref().len();
+        if range.start > range.end || range.end > len {
+            return None;
+        }
+        Some(Self {
+            inner: CodeCacheBufferInner::Shared { backing, range },
+        })
+    }
+
+    /// Returns the buffer's bytes as a slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.inner {
+            CodeCacheBufferInner::Owned(bytes) => bytes,
+            CodeCacheBufferInner::Shared { backing, range } => {
+                &(**backing).as_ref()[range.start..range.end]
+            }
+        }
+    }
+}
+
+impl From<Vec<u8>> for CodeCacheBuffer {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            inner: CodeCacheBufferInner::Owned(bytes.into_boxed_slice()),
+        }
+    }
+}
+
+impl From<Box<[u8]>> for CodeCacheBuffer {
+    fn from(bytes: Box<[u8]>) -> Self {
+        Self {
+            inner: CodeCacheBufferInner::Owned(bytes),
+        }
+    }
+}
+
+impl AsRef<[u8]> for CodeCacheBuffer {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Deref for CodeCacheBuffer {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for CodeCacheBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodeCacheBuffer")
+            .field("len", &self.as_slice().len())
+            .finish_non_exhaustive()
+    }
+}
+
 enum CacheBytes<'a> {
     Borrowed(&'a [u8]),
-    Owned(Vec<u8>),
+    Buffer(CodeCacheBuffer),
 }
 
 impl CacheBytes<'_> {
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Borrowed(bytes) => bytes,
-            Self::Owned(bytes) => bytes.as_slice(),
+            Self::Buffer(buffer) => buffer.as_slice(),
         }
     }
 
-    fn into_boxed_slice(self) -> Box<[u8]> {
+    fn into_buffer(self) -> CodeCacheBuffer {
         match self {
-            Self::Borrowed(bytes) => bytes.to_vec().into_boxed_slice(),
-            Self::Owned(bytes) => bytes.into_boxed_slice(),
+            Self::Borrowed(bytes) => CodeCacheBuffer::from(bytes.to_vec()),
+            Self::Buffer(buffer) => buffer,
         }
     }
 }
@@ -1223,7 +1310,7 @@ enum RawConstant {
 /// Code read back — a module's, or a script's: the bytes of its indexed sections, with strings,
 /// scopes and code blocks decoded on demand when functions are first called (see `LazyCode`).
 pub(crate) struct CachedModule {
-    bytes: Box<[u8]>,
+    bytes: CodeCacheBuffer,
     strings_sec: Section,
     scopes_sec: Section,
     codes_sec: Section,
@@ -1545,7 +1632,7 @@ fn make_cached(build: CachedBuild<'_>) -> Rc<CachedModule> {
         None => vec![OnceCell::new(); build.scopes_sec.count].into_boxed_slice(),
     };
     Rc::new(CachedModule {
-        bytes: build.bytes.into_boxed_slice(),
+        bytes: build.bytes.into_buffer(),
         strings_sec: build.strings_sec,
         scopes_sec: build.scopes_sec,
         codes_sec: build.codes_sec,
@@ -1585,14 +1672,14 @@ pub(crate) fn read_module(
 /// module metadata, and top-level code block up front, deferring nested function verification
 /// and decoding until first call.
 pub(crate) fn read_module_authenticated(
-    bytes: Vec<u8>,
+    bytes: CodeCacheBuffer,
     source_text: &SourceText,
     path: Option<&Path>,
     realm: &Realm,
     interner: &mut Interner,
 ) -> Read<(ModuleCode, CompiledModule)> {
     read_module_inner(
-        CacheBytes::Owned(bytes),
+        CacheBytes::Buffer(bytes),
         source_text,
         path,
         realm,
@@ -1720,12 +1807,12 @@ pub(crate) fn read_script(
 /// declarations, section bounds, and top-level code block up front, deferring nested function
 /// verification and decoding until first call.
 pub(crate) fn read_script_authenticated(
-    bytes: Vec<u8>,
+    bytes: CodeCacheBuffer,
     source_text: &SourceText,
     path: Option<&Path>,
     realm: &Realm,
 ) -> Read<(Gc<CodeBlock>, std::ops::Range<u32>)> {
-    read_script_inner(CacheBytes::Owned(bytes), source_text, path, realm, false)
+    read_script_inner(CacheBytes::Buffer(bytes), source_text, path, realm, false)
 }
 
 fn read_script_inner(

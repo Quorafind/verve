@@ -3,6 +3,8 @@ use std::{cell::OnceCell, rc::Rc};
 use boa_ast::LinearSpan;
 use boa_gc::{Finalize, Trace};
 
+use crate::{JsString, string::JsStr};
+
 const DIGEST_K: u64 = 0x517c_c1b7_2722_0a95;
 const DIGEST_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
@@ -276,6 +278,183 @@ impl SpannedSourceText {
             Some(source_text.get_code_points_from_span(span))
         } else {
             None
+        }
+    }
+
+    /// Returns the spanned source text as a [`JsString`] without forcing UTF-16 materialization
+    /// of the whole source file when backed lazily by UTF-8.
+    #[must_use]
+    pub fn to_js_string(&self) -> Option<JsString> {
+        let span = self.span?;
+        let inner = self.source_text.source_text.as_deref()?;
+        if let Some(utf16) = inner.utf16.get() {
+            return Some(JsString::from(utf16.get_code_points_from_span(span)));
+        }
+        let utf8 = inner.utf8.as_deref()?;
+        Some(slice_utf8_by_utf16_span(
+            utf8,
+            span.start().pos(),
+            span.end().pos(),
+        ))
+    }
+}
+
+/// Extracts the UTF-16 code-unit range `[start, end)` from a UTF-8 string without allocating
+/// a full UTF-16 copy of `text`.
+fn slice_utf8_by_utf16_span(text: &str, start: usize, end: usize) -> JsString {
+    if start >= end {
+        return JsString::default();
+    }
+    let bytes = text.as_bytes();
+    if bytes.is_ascii() {
+        let end = end.min(bytes.len());
+        let start = start.min(end);
+        return JsString::from(JsStr::latin1(&bytes[start..end]));
+    }
+    let mut byte_idx = 0usize;
+    let mut u16_pos = 0usize;
+    let len = bytes.len();
+    // Skip forward to `start` (accelerating ASCII runs 8 bytes at a time).
+    while byte_idx < len && u16_pos < start {
+        if start - u16_pos >= 8 && byte_idx + 8 <= len {
+            let chunk = u64::from_ne_bytes([
+                bytes[byte_idx],
+                bytes[byte_idx + 1],
+                bytes[byte_idx + 2],
+                bytes[byte_idx + 3],
+                bytes[byte_idx + 4],
+                bytes[byte_idx + 5],
+                bytes[byte_idx + 6],
+                bytes[byte_idx + 7],
+            ]);
+            if (chunk & 0x8080_8080_8080_8080) == 0 {
+                byte_idx += 8;
+                u16_pos += 8;
+                continue;
+            }
+        }
+        let b = bytes[byte_idx];
+        if b < 0x80 {
+            byte_idx += 1;
+            u16_pos += 1;
+        } else {
+            let ch = text[byte_idx..].chars().next().expect("valid UTF-8");
+            let u16_len = ch.len_utf16();
+            if u16_pos + u16_len > start {
+                // `start` splits a surrogate pair; collect UTF-16 code units for the slice.
+                return slice_utf8_by_utf16_units(text, byte_idx, u16_pos, start, end);
+            }
+            byte_idx += ch.len_utf8();
+            u16_pos += u16_len;
+        }
+    }
+    if byte_idx >= len {
+        return JsString::default();
+    }
+    let slice_start = byte_idx;
+    let mut ascii_only = true;
+    while byte_idx < len && u16_pos < end {
+        if end - u16_pos >= 8 && byte_idx + 8 <= len {
+            let chunk = u64::from_ne_bytes([
+                bytes[byte_idx],
+                bytes[byte_idx + 1],
+                bytes[byte_idx + 2],
+                bytes[byte_idx + 3],
+                bytes[byte_idx + 4],
+                bytes[byte_idx + 5],
+                bytes[byte_idx + 6],
+                bytes[byte_idx + 7],
+            ]);
+            if (chunk & 0x8080_8080_8080_8080) == 0 {
+                byte_idx += 8;
+                u16_pos += 8;
+                continue;
+            }
+        }
+        let b = bytes[byte_idx];
+        if b < 0x80 {
+            byte_idx += 1;
+            u16_pos += 1;
+        } else {
+            ascii_only = false;
+            let ch = text[byte_idx..].chars().next().expect("valid UTF-8");
+            let u16_len = ch.len_utf16();
+            if u16_pos + u16_len > end {
+                return slice_utf8_by_utf16_units(text, slice_start, start, start, end);
+            }
+            byte_idx += ch.len_utf8();
+            u16_pos += u16_len;
+        }
+    }
+    let slice = &text[slice_start..byte_idx];
+    if ascii_only {
+        JsString::from(JsStr::latin1(slice.as_bytes()))
+    } else {
+        JsString::from(slice)
+    }
+}
+
+fn slice_utf8_by_utf16_units(
+    text: &str,
+    mut byte_idx: usize,
+    mut u16_pos: usize,
+    start: usize,
+    end: usize,
+) -> JsString {
+    let mut units = Vec::with_capacity(end.saturating_sub(start));
+    let mut buf = [0u16; 2];
+    while byte_idx < text.len() && u16_pos < end {
+        let ch = text[byte_idx..].chars().next().expect("valid UTF-8");
+        for unit in ch.encode_utf16(&mut buf) {
+            if u16_pos >= start && u16_pos < end {
+                units.push(*unit);
+            }
+            u16_pos += 1;
+        }
+        byte_idx += ch.len_utf8();
+    }
+    JsString::from(&units[..])
+}
+
+#[cfg(test)]
+mod tests {
+    use boa_ast::{LinearPosition, LinearSpan};
+
+    use super::{SourceText, SpannedSourceText};
+
+    #[test]
+    fn to_js_string_slices_utf8_without_materializing_utf16() {
+        let src =
+            "const prefix = '你好😀世界'; function demo(a, b) { return '🎉' + a + b; } // tail";
+        let expected_u16: Vec<u16> = src.encode_utf16().collect();
+        let source_text = SourceText::from_utf8(src);
+
+        // Slice across ASCII, CJK, emoji surrogate pairs, and even mid-surrogate boundaries.
+        let ranges = [
+            (0, 5),
+            (15, 22),
+            (24, expected_u16.len() - 8),
+            (18, 20), // splits '😀'
+            (19, 21), // starts on low surrogate of '😀'
+            (0, expected_u16.len()),
+            (10, 10),
+        ];
+        for (start, end) in ranges {
+            let span = LinearSpan::new(LinearPosition::new(start), LinearPosition::new(end));
+            let spanned = SpannedSourceText::new(source_text.clone(), Some(span));
+            let got = spanned.to_js_string().expect("non-empty source");
+            let got_units: Vec<u16> = got.iter().collect();
+            assert_eq!(got_units, &expected_u16[start..end], "range {start}..{end}");
+            // Must NOT have materialized the whole UTF-16 buffer.
+            assert!(
+                source_text
+                    .source_text
+                    .as_deref()
+                    .expect("inner")
+                    .utf16
+                    .get()
+                    .is_none()
+            );
         }
     }
 }
