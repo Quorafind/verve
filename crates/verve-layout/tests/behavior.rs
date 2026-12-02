@@ -962,3 +962,107 @@ fn canvas_inside_blank_iframe_lays_out_and_paints_in_iframe_bounds() {
         );
     });
 }
+
+#[test]
+fn floated_nav_pills_with_block_links_shrink_to_fit_and_align_right() {
+    on_page(|| {
+        let page = page(
+            r##"<style>
+                 body { margin: 0; font-size: 16px; }
+                 [class*="span"] { float: left; margin-left: 20px; }
+                 .span15 { width: 600px; }
+                 @media (min-width: 768px) and (max-width: 979px) {
+                   .span15 { float: none; display: block; width: auto; margin-left: 180px; }
+                 }
+                 .filters { float: right; margin: 0; padding: 0; list-style: none; }
+                 .nav-pills:before, .nav-pills:after { display: table; content: ""; }
+                 .nav-pills:after { clear: both; }
+                 .nav-pills > li { float: left; }
+                 .nav-pills > li > a { display: block; padding: 8px 12px; margin-right: 2px; line-height: 14px; }
+               </style>
+               <div id="wrap" class="span15">
+                 <ul id="filters" class="filters nav-pills">
+                   <li id="li0"><a id="a0" href="#">top 10</a></li>
+                   <li id="li1"><a id="a1" href="#">top 20</a></li>
+                   <li id="li2"><a id="a2" href="#">all</a></li>
+                 </ul>
+               </div>"##,
+        );
+        // Default test viewport is 800px wide, so the `@media (min-width: 768px) and (max-width: 979px)`
+        // rule applies: `.span15` is `width: auto; margin-left: 180px` -> x=180, width=620, right=800.
+        let wrap = page.rect("wrap");
+        let filters = page.rect("filters");
+        let li0 = page.rect("li0");
+        let li1 = page.rect("li1");
+        let li2 = page.rect("li2");
+        let a0 = page.rect("a0");
+        assert!(
+            (wrap[0] - 180.).abs() < 0.5 && (wrap[2] - 620.).abs() < 0.5,
+            "wrap={wrap:?}"
+        );
+        // All three floated `li` items must share one horizontal row and shrink to their block `a`.
+        assert!(
+            (li0[1] - li1[1]).abs() < 0.5 && (li1[1] - li2[1]).abs() < 0.5,
+            "rows: {li0:?} {li1:?} {li2:?}"
+        );
+        assert!(
+            a0[2] < 100.,
+            "block link inside float must shrink-to-fit, got {a0:?}"
+        );
+        assert!(
+            (li0[0] + li0[2] - li1[0]).abs() < 0.5,
+            "li1 should follow li0: {li0:?} {li1:?}"
+        );
+        assert!(
+            (li1[0] + li1[2] - li2[0]).abs() < 0.5,
+            "li2 should follow li1: {li1:?} {li2:?}"
+        );
+        // Right-floated `ul.filters` must hug the right edge of `.span15` (x=800).
+        let right = filters[0] + filters[2];
+        assert!(
+            (right - (wrap[0] + wrap[2])).abs() < 1.,
+            "filters right={right}, wrap={wrap:?}"
+        );
+        assert!(
+            filters[2] < 300.,
+            "filters width should shrink to its pills, got {filters:?}"
+        );
+    });
+}
+
+#[test]
+fn shrink_to_fit_ancestors_do_not_stretch_nested_block_leaves() {
+    on_page(|| {
+        let page = page(
+            r#"<style>body { margin: 0; font-size: 16px; line-height: 20px; }</style>
+               <div id="abs" style="position:absolute;top:0;left:0">
+                 <div id="abs_child">hello</div>
+               </div>
+               <div style="display:flex;flex-direction:column;align-items:flex-start;width:400px">
+                 <div id="flex_item"><div id="flex_child">world</div></div>
+               </div>
+               <div id="capped" style="float:left;max-width:24px">
+                 <div id="wrapped" style="overflow-wrap:break-word">abcdefgh</div>
+               </div>"#,
+        );
+        let abs = page.rect("abs");
+        let flex_item = page.rect("flex_item");
+        let capped = page.rect("capped");
+        let wrapped = page.rect("wrapped");
+        // HeadlessMeasurer uses 0.5em = 8px per char: "hello" / "world" = 40px, not 800px / 400px.
+        assert!(
+            (abs[2] - 40.).abs() < 1.,
+            "abs should shrink-to-fit, got {abs:?}"
+        );
+        assert!(
+            (flex_item[2] - 40.).abs() < 1.,
+            "flex_item should shrink-to-fit, got {flex_item:?}"
+        );
+        // 8 chars * 8px = 64px wrapped into 24px -> 3 lines -> 60px tall.
+        assert!((capped[2] - 24.).abs() < 1., "capped width: {capped:?}");
+        assert!(
+            wrapped[3] >= 59.,
+            "wrapped block inside capped float must wrap height: {wrapped:?}"
+        );
+    });
+}

@@ -25,7 +25,7 @@ use std::sync::Arc;
 use verve_dom::{NodeId, Rect};
 
 pub(crate) use collect::{Collector, Plan, has_content};
-pub(crate) use ifc::{Atom, Ifc, Parts};
+pub(crate) use ifc::{Atom, Ifc, Parts, RoomFit};
 pub use style::{DecorationStyle, SpanPaint, TextDecoration, TextPaint, TextShadow};
 
 use crate::marker::Bullet;
