@@ -299,3 +299,46 @@ fn a_file_page_may_change_its_query_and_fragment_but_not_its_path() {
         );
     });
 }
+
+#[test]
+fn connected_blank_iframe_exposes_isolated_about_blank_document_and_window() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let summary = page.eval(
+            r#"
+            const style = document.createElement('style');
+            style.textContent = 'body { color: rgb(255, 0, 0); }';
+            document.head.appendChild(style);
+
+            const detached = document.createElement('iframe');
+            const detachedNull = detached.contentDocument === null && detached.contentWindow === null;
+
+            const iframe = document.createElement('iframe');
+            document.body.appendChild(iframe);
+            const doc = iframe.contentDocument;
+            const win = iframe.contentWindow;
+            const sameWin = iframe.contentWindow === win && doc.defaultView === win && win.document === doc;
+            const hostMatch = win.parent === window && win.top === window && win.frameElement === iframe;
+            win.onbeforeunload = () => {};
+            const ownHandler = typeof win.onbeforeunload === 'function' && window.onbeforeunload === null;
+
+            doc.body.innerHTML = '<canvas width="32" height="32"></canvas>';
+            const canvas = doc.body.firstChild;
+            const ownerMatch = canvas.ownerDocument === doc && canvas.isConnected === true;
+            const isolated = document.querySelector('canvas') === null
+                && getComputedStyle(doc.body).color !== 'rgb(255, 0, 0)';
+
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#00ff00';
+            ctx.fillRect(0, 0, 32, 32);
+            const px = Array.from(ctx.getImageData(10, 10, 1, 1).data).join(',');
+
+            iframe.remove();
+            const afterRemove = iframe.contentDocument === null && canvas.isConnected === false;
+
+            [detachedNull, sameWin, hostMatch, ownHandler, ownerMatch, isolated, px, afterRemove].join('|');
+            "#,
+        );
+        assert_eq!(summary, "true|true|true|true|true|true|0,255,0,255|true");
+    });
+}

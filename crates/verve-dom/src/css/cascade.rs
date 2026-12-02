@@ -251,10 +251,13 @@ impl Computed {
         if !roots.is_empty() {
             let mut pass = Pass::new(dom, styler, self.root_font_size(dom), memo);
             for (root, mode) in roots {
-                let inherited = dom
-                    .flat_parent(root)
-                    .and_then(|parent| self.styles.get(&parent).cloned())
-                    .unwrap_or_else(|| Arc::clone(&empty));
+                let inherited = if dom.is_iframe_document_root(root) {
+                    Arc::clone(&empty)
+                } else {
+                    dom.flat_parent(root)
+                        .and_then(|parent| self.styles.get(&parent).cloned())
+                        .unwrap_or_else(|| Arc::clone(&empty))
+                };
                 self.subtree(
                     &mut pass,
                     dom,
@@ -385,7 +388,12 @@ impl Computed {
             };
             if descend {
                 for child in dom.flat_children(id) {
-                    stack.push((child, Arc::clone(&style)));
+                    let next = if dom.is_iframe_document_root(child) {
+                        Arc::new(Style::new())
+                    } else {
+                        Arc::clone(&style)
+                    };
+                    stack.push((child, next));
                 }
             }
             // A style that came out as it was stays the one the snapshots already share.
@@ -570,6 +578,9 @@ fn style_along(dom: &Dom, styler: &Styler, id: NodeId, wanted: Parts) -> (Style,
     let mut style = Arc::new(Style::new());
     let mut part = Style::new();
     for node in chain.into_iter().rev() {
+        if dom.is_iframe_document_root(node) {
+            style = Arc::new(Style::new());
+        }
         // Only the element itself has a part the caller asked about.
         let wanted = if node == id { wanted } else { Parts::No };
         let styled = walk.styled(node, &style, wanted);
@@ -617,6 +628,9 @@ pub(crate) fn styles_along(
             .map_or(ROOT_FONT_SIZE, |computed| computed.root_font_size(dom));
         let mut walk = Walk::new(dom, styler, root_font_size);
         for &node in &chain[start..] {
+            if dom.is_iframe_document_root(node) {
+                parent = Arc::new(Style::new());
+            }
             let styled = walk.styled(node, &parent, Parts::No);
             parent = styled.style;
             out.push(Arc::clone(&parent));
@@ -778,7 +792,7 @@ impl<'a> Walk<'a> {
             matched_rules(self.dom, styler, id, want_parts, &mut self.cache)
         };
         matched.element.sort_by_key(|a| a.0);
-        let root = id == self.dom.html;
+        let root = id == self.dom.html || self.dom.is_iframe_document_root(id);
         let cascading = Cascading {
             root,
             hidden: node.attr("hidden").is_some() && node.namespace == Namespace::Html,

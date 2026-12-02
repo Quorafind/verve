@@ -7,8 +7,8 @@ use boa_engine::{
     Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, js_string,
     object::builtins::{
         JsArray, JsArrayBuffer, JsAsyncGenerator, JsDataView, JsDate, JsGenerator, JsMap,
-        JsPromise, JsProxy, JsRegExp, JsSet, JsTypedArray, JsUint8Array, JsWeakMap, JsWeakSet,
-        js_typed_array_from_kind,
+        JsPromise, JsProxy, JsRegExp, JsSet, JsSharedArrayBuffer, JsTypedArray, JsUint8Array,
+        JsWeakMap, JsWeakSet, js_typed_array_from_kind,
     },
 };
 
@@ -71,6 +71,7 @@ pub(crate) fn refused(source: &JsObject, context: &mut Context) -> bool {
         || JsWeakSet::from_object(source.clone()).is_ok()
         || JsGenerator::from_object(source.clone()).is_ok()
         || JsAsyncGenerator::from_object(source.clone()).is_ok()
+        || JsSharedArrayBuffer::from_object(source.clone()).is_ok()
         || source.prototype().is_some_and(|proto| {
             weak.iter()
                 .any(|class| crate::native::inherits(&proto, class))
@@ -164,6 +165,13 @@ fn copy_view(value: &JsValue, source: &JsObject, from: &mut Context) -> JsResult
     } else {
         return Ok(None);
     };
+    if source
+        .get(js_string!("buffer"), from)?
+        .as_object()
+        .is_some_and(|buffer| JsSharedArrayBuffer::from_object(buffer).is_ok())
+    {
+        return Err(clone_error(from, value));
+    }
     let bytes = crate::encoding::bytes_of(value, from)?.unwrap_or_default();
     Ok(Some(Tree::View { kind, bytes }))
 }

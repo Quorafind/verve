@@ -18,6 +18,7 @@ mod attr_ids;
 mod attrs;
 mod edit;
 mod fields;
+mod iframe;
 pub(crate) mod marks;
 mod names;
 mod node;
@@ -26,6 +27,7 @@ mod reclaim;
 mod shadow;
 
 pub(crate) use edit::Edit;
+use iframe::Iframes;
 pub use names::{camel_name, css_name, parse_style};
 pub use node::{Namespace, Node, NodeId, NodeKind};
 pub(crate) use ranges::{Contents, Ranges, utf16_len};
@@ -213,6 +215,8 @@ pub struct Dom {
     styles: HashSet<NodeId>,
     /// The shadow roots and what is assigned to their slots.
     shadows: Shadows,
+    /// Hosted `about:blank` subdocuments of connected `<iframe>` elements.
+    iframes: Iframes,
     /// Whether something that decides a slot's assignment changed since it was last asked.
     slot_dirty: bool,
     /// Moves when what a `<style>` holds, or which are in the document, may have changed.
@@ -282,6 +286,7 @@ impl Dom {
             design_mode: false,
             styles: HashSet::new(),
             shadows: Shadows::default(),
+            iframes: Iframes::default(),
             slot_dirty: false,
             styles_revision: 0,
             sibling_hint: Default::default(),
@@ -723,6 +728,7 @@ impl Dom {
             return;
         }
         let mut stack = vec![id];
+        let mut detached_docs = Vec::new();
         let mut style = false;
         while let Some(at) = stack.pop() {
             let (index, generation) = split(at);
@@ -737,11 +743,22 @@ impl Dom {
                 style |= node.tag() == Some("style");
                 stack.extend(node.children.iter().copied());
                 stack.extend(self.shadows.root_of_host(at));
+                if connected {
+                    stack.extend(self.iframes.doc_of_host(at));
+                } else if let Some(doc) = self.iframes.forget(at) {
+                    detached_docs.push(doc);
+                    stack.push(doc);
+                }
                 if node.namespace == Namespace::Html
                     && matches!(node.tag(), Some("video" | "audio"))
                 {
                     self.media_changed.insert(at);
                 }
+            }
+        }
+        for doc in detached_docs {
+            if self.exists(doc) {
+                self.roots.insert(doc);
             }
         }
         if style {
@@ -757,7 +774,11 @@ impl Dom {
             if self.partitions.contains(&at) {
                 return at;
             }
-            match self.parent(at) {
+            match self
+                .parent(at)
+                .or_else(|| self.shadow_host(at))
+                .or_else(|| self.iframe_host(at))
+            {
                 Some(parent) => at = parent,
                 None => return at,
             }

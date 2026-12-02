@@ -910,3 +910,55 @@ fn fixed_menu_with_flex_zero_basis_items_fits_its_full_label_width() {
         );
     });
 }
+
+#[test]
+fn canvas_inside_blank_iframe_lays_out_and_paints_in_iframe_bounds() {
+    on_page(|| {
+        let mut page = lay_out(
+            r#"<div style="margin:0;position:relative;width:400px;height:300px">
+                 <iframe id="host" style="margin:0;padding:0;border:0;width:100%;height:100%;overflow:hidden"></iframe>
+               </div>"#,
+            r#"
+            document.body.style.margin = '0';
+            const iframe = document.getElementById('host');
+            const body = iframe.contentDocument.body;
+            body.style.margin = '0';
+            body.style.padding = '0';
+            body.style.width = '100%';
+            body.style.height = '100%';
+            body.innerHTML = '<canvas>';
+            const c = body.firstChild;
+            c.width = 400;
+            c.height = 300;
+            c.style.width = '400px';
+            c.style.height = '300px';
+            const ctx = c.getContext('2d');
+            ctx.fillStyle = '#ff0000';
+            ctx.fillRect(0, 0, 400, 300);
+            globalThis.__ctx = ctx;
+            "#,
+        );
+        let first = page.list().items.iter().find_map(|item| match item {
+            PaintItem::Image { image, bounds, .. } => Some((*image, *bounds)),
+            _ => None,
+        });
+        assert!(
+            matches!(first, Some((_, b)) if b == Rect::new(0., 0., 400., 300.)),
+            "expected canvas image inside iframe bounds, got {first:?}"
+        );
+        // Redrawing inside the iframe must advance the canvas surface generation incrementally.
+        page.runtime
+            .eval("__ctx.fillStyle = '#00ff00'; __ctx.fillRect(0, 0, 400, 300);")
+            .unwrap();
+        let update = page.document.update();
+        assert!(page.engine.update(&update.snapshot, &update.changes));
+        let second = page.list().items.iter().find_map(|item| match item {
+            PaintItem::Image { image, bounds, .. } => Some((*image, *bounds)),
+            _ => None,
+        });
+        assert!(
+            matches!((first, second), (Some((a, _)), Some((b, rect))) if a != b && rect == Rect::new(0., 0., 400., 300.)),
+            "expected canvas generation to advance on redraw: first={first:?}, second={second:?}"
+        );
+    });
+}

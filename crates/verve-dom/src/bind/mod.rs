@@ -22,6 +22,7 @@ pub mod events;
 pub mod fetch;
 pub mod fonts;
 mod geometry;
+pub mod iframe;
 pub mod live;
 pub mod navigation;
 pub mod node;

@@ -654,6 +654,9 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         .filter(|_| matches!(tag, Some("img" | "video")))
         .map(|p| p.natural);
     let follow = intrinsic(&reader, tag, natural, &mut style);
+    if snapshot.dom.is_iframe_document_root(node) && style.size.height == Dimension::AUTO {
+        style.size.height = percent(1.);
+    }
     if context.in_grid {
         grid_item(&reader, context.parent_areas, &mut style);
     }
@@ -683,7 +686,23 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
             .text("opacity")
             .and_then(number)
             .map_or(1., |o| o.clamp(0., 1.)),
-        overflow: overflow_pair(&reader),
+        overflow: if tag == Some("iframe") && snapshot.dom.iframe_document(node).is_some() {
+            let pair = overflow_pair(&reader);
+            [
+                if pair[0].clips() {
+                    pair[0]
+                } else {
+                    Clip::Hidden
+                },
+                if pair[1].clips() {
+                    pair[1]
+                } else {
+                    Clip::Hidden
+                },
+            ]
+        } else {
+            overflow_pair(&reader)
+        },
         translation,
         sticky: sticky_insets(&reader, position),
         paint,

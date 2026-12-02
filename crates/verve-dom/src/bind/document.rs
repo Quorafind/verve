@@ -419,11 +419,11 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| {
             let doc = document_of(this, cx);
             let window = read_dom(cx, |dom| doc == dom.document);
-            Ok(if window {
-                cx.global_object().into()
+            if window {
+                Ok(cx.global_object().into())
             } else {
-                JsValue::null()
-            })
+                super::iframe::window_for_iframe_doc(doc, cx)
+            }
         }),
         None,
     ),
