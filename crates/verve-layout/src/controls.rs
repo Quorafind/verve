@@ -752,7 +752,7 @@ pub(crate) fn look(snapshot: &Snapshot, node: NodeId) -> ControlLook {
         color: ink,
         caret: snapshot
             .style(node, "caret-color")
-            .and_then(|text| color_with(text, [0., 0., 0., 1.]))
+            .and_then(|text| color_with(text, ink))
             .unwrap_or(ink),
         disabled: snapshot.dom.is_disabled(node),
     }

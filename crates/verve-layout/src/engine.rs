@@ -11,7 +11,8 @@ use crate::chunks;
 use crate::display_list::DisplayList;
 use crate::edit::{self, Edits};
 use crate::engine_helpers::{
-    calm, list_changed, list_for, placements, rects_of, reread_markers, scroll_table,
+    calm, editable_caret, is_editable_focus, list_changed, list_for, placements, rects_of,
+    reread_markers, scroll_table,
 };
 use crate::fonts::FontRegistry;
 use crate::incremental::{
@@ -120,6 +121,8 @@ pub(crate) struct State {
     drawings: Option<HashMap<usize, Drawing>>,
     /// The display list; `None` while deferred by [`LayoutEngine::update_geometry`].
     pub(crate) list: Option<Arc<DisplayList>>,
+    /// Box holding the `contenteditable` caret painted in `list`, if any.
+    caret_box: Option<usize>,
     /// Paint-only box changes waiting to be applied to `list` when it is next requested.
     pending_paint: Option<PendingPaint>,
 }
@@ -138,6 +141,7 @@ struct Before<'a> {
     /// The lines of each box before the blocks were read again, and which blocks were.
     lines: &'a [Option<Arc<InlineLayout>>],
     read: &'a [usize],
+    caret_box: Option<usize>,
 }
 
 /// What an edit in place comes to.
@@ -147,6 +151,7 @@ struct InPlace {
     edits: Edits,
     /// Whether the list is not the one there was.
     changed: bool,
+    caret_box: Option<usize>,
 }
 
 /// Lays the tree out, as the span `settle` says.
@@ -545,6 +550,7 @@ impl LayoutEngine {
                     scroll: &state.scroll,
                     lines: &lines,
                     read: &read,
+                    caret_box: state.caret_box,
                 };
                 self.edit_in_place(snapshot, (&state.tree, &laid), &before)
             })
@@ -554,6 +560,7 @@ impl LayoutEngine {
             painted,
             edits,
             changed,
+            caret_box,
         }) = fast
         else {
             // The styles are the same, so are which boxes scroll and are sticky.
@@ -582,6 +589,7 @@ impl LayoutEngine {
             ranks: OnceLock::new(),
             laid,
             list,
+            caret_box,
             pending_paint: None,
             ..state
         });
@@ -677,17 +685,42 @@ impl LayoutEngine {
                 painted: placed,
                 edits,
                 changed: true,
+                caret_box: None,
             });
         };
         let dirty: Vec<usize> = (before.read.iter().chain(&relaid))
             .chain(&changed.moved)
             .copied()
             .collect();
+        self.repaint_in_place(
+            snapshot,
+            (tree, laid, placed),
+            (list_ref, drawings_ref, before.caret_box),
+            (dirty, edits),
+        )
+    }
+
+    fn repaint_in_place(
+        &mut self,
+        snapshot: &Snapshot,
+        (tree, laid, placed): (&BoxTree, &Laid, Arc<Placed>),
+        (list_ref, drawings_ref, prior_caret): (
+            &Arc<DisplayList>,
+            &HashMap<usize, Drawing>,
+            Option<usize>,
+        ),
+        (mut dirty, edits): (Vec<usize>, Edits),
+    ) -> Option<InPlace> {
+        let caret = editable_caret(snapshot, &*self.measurer, tree, self.selection);
+        let caret_box = caret.map(|c| c.box_index);
+        dirty.extend(prior_caret);
+        dirty.extend(caret_box);
         let selection = HashMap::new();
         let text = Text {
             measurer: &*self.measurer,
             snapshot,
             selection: &selection,
+            caret,
         };
         let parts = (tree, laid, &*placed);
         let chunks = paint::repaint_chunks(parts, (&text, drawings_ref), (&dirty, true), list_ref)?;
@@ -709,6 +742,7 @@ impl LayoutEngine {
             painted: placed,
             edits,
             changed: rebuilt > 0,
+            caret_box,
         })
     }
 
@@ -742,20 +776,22 @@ impl LayoutEngine {
             .then(|| placements(&tree, &laid, |index| placed.rect[index]));
         drop(placing);
         let ranks = OnceLock::new();
-        let (drawings, list) = if defer_paint {
+        let (drawings, list, caret_box) = if defer_paint {
             if let Some(before) = before {
                 self.prior_list = Some(before);
             }
-            (None, None)
+            (None, None, None)
         } else {
             let selection = match blocks.as_deref() {
                 Some(blocks) => self.selection_boxes(snapshot, blocks, &ranks),
                 None => HashMap::new(),
             };
+            let caret = editable_caret(snapshot, &*self.measurer, &tree, self.selection);
             let text = Text {
                 measurer: &*self.measurer,
                 snapshot,
                 selection: &selection,
+                caret,
             };
             let drawings = svg::drawings(snapshot, &tree, &laid, &placed, &mut self.svg_cache);
             let (built, rebuilt, reused) = list_for(
@@ -770,7 +806,7 @@ impl LayoutEngine {
             self.stats.rebuilt_chunks = rebuilt;
             self.stats.reused_chunks = reused;
             let list = self.adopt(built);
-            (Some(drawings), Some(list))
+            (Some(drawings), Some(list), caret.map(|c| c.box_index))
         };
         let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
         let located = build_located(&tree, &laid, &placed, blocks, drawings.as_ref());
@@ -793,6 +829,7 @@ impl LayoutEngine {
             scrollers,
             scroll,
             list,
+            caret_box,
             pending_paint: None,
         });
         self.measurer.finish_layout();
@@ -838,11 +875,22 @@ impl LayoutEngine {
         }
         // The places the painter reads are the ones of the last layout, whatever scrolled since.
         let placed = &*state.painted;
+        let caret = editable_caret(
+            &state.snapshot,
+            &*self.measurer,
+            &state.tree,
+            self.selection,
+        );
+        let caret_box = caret.map(|c| c.box_index);
+        if caret_box != state.caret_box {
+            return None;
+        }
         let selection = HashMap::new();
         let text = Text {
             measurer: &*self.measurer,
             snapshot: &state.snapshot,
             selection: &selection,
+            caret,
         };
         let parts = (&state.tree, &state.laid, placed);
         let chunks = paint::repaint_chunks(parts, (&text, drawings_ref), (looks, false), list_ref)?;
@@ -903,10 +951,17 @@ impl LayoutEngine {
         ));
         let blocks = placements(&state.tree, &state.laid, |index| placed.rect[index]);
         let selection = self.selection_boxes(&state.snapshot, &blocks, &state.ranks);
+        let caret = editable_caret(
+            &state.snapshot,
+            &*self.measurer,
+            &state.tree,
+            self.selection,
+        );
         let text = Text {
             measurer: &*self.measurer,
             snapshot: &state.snapshot,
             selection: &selection,
+            caret,
         };
         let drawings = state.drawings.as_ref().expect("drawings were ensured");
         let before = state.list.take().or_else(|| self.prior_list.take());
@@ -953,6 +1008,7 @@ impl LayoutEngine {
             offsets,
             frames,
             list: Some(list),
+            caret_box: caret.map(|c| c.box_index),
             ..state
         });
         self.measurer.finish_layout();
@@ -1044,10 +1100,14 @@ impl LayoutEngine {
         if self.selection == selection {
             return false;
         }
-        // A caret (or no selection) highlights nothing: moving it changes no item, and typing
-        // moves it at every key.
+        // A collapsed selection highlights nothing, except when focus sits inside a
+        // `contenteditable` editing host where moving the caret moves the painted caret item.
         let nothing = |it: Option<Selection>| it.is_none_or(|(from, to)| from == to);
-        let quiet = nothing(self.selection) && nothing(selection);
+        let editing = self
+            .state
+            .as_ref()
+            .is_some_and(|state| is_editable_focus(&state.snapshot));
+        let quiet = !editing && nothing(self.selection) && nothing(selection);
         self.selection = selection;
         if quiet {
             return false;
@@ -1207,10 +1267,17 @@ impl LayoutEngine {
             Some(blocks) => self.selection_boxes(&state.snapshot, blocks, &state.ranks),
             None => HashMap::new(),
         };
+        let caret = editable_caret(
+            &state.snapshot,
+            &*self.measurer,
+            &state.tree,
+            self.selection,
+        );
         let text = Text {
             measurer: &*self.measurer,
             snapshot: &state.snapshot,
             selection: &selection,
+            caret,
         };
         let drawings = state.drawings.as_ref().expect("drawings were ensured");
         let (built, rebuilt, reused) = list_for(
@@ -1241,6 +1308,7 @@ impl LayoutEngine {
             offsets,
             frames,
             list: Some(list.clone()),
+            caret_box: caret.map(|c| c.box_index),
             pending_paint: None,
             ..state
         });

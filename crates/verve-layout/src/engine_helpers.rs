@@ -7,17 +7,19 @@ use std::sync::Arc;
 use verve_dom::{Align, NodeId, Rect, Snapshot};
 
 use crate::chunks;
+use crate::controls;
 use crate::display_list::DisplayList;
 use crate::fonts::FontRegistry;
 use crate::inline::query::{self, Placement};
 use crate::layout::Laid;
 use crate::measure::TextMeasurer;
-use crate::paint::{self, Text};
+use crate::paint::{self, EditableCaret, Text};
 use crate::place::{Placed, Scrollers};
 use crate::props::BoxProps;
 use crate::svg::{self, Drawing};
 use crate::trace;
 use crate::tree::{BoxTree, Builder};
+use crate::value::{Units, pixels};
 
 /// Whether a box's looks are all that change between two props, and in a way the painter's chunks
 /// do not depend on: not whether the box is a group of its own (opacity) and not an outline,
@@ -214,6 +216,125 @@ pub(crate) fn reread_markers(
             }
         }
     }
+}
+
+/// Whether keyboard focus currently sits inside a connected `contenteditable` editing host that
+/// does not paint its own native form-control caret (`<input>` / `<textarea>`).
+pub(crate) fn is_editable_focus(snapshot: &Snapshot) -> bool {
+    let dom = &snapshot.dom;
+    let Some(focused) = dom.focused.filter(|id| dom.is_connected(*id)) else {
+        return false;
+    };
+    let Some(host) = dom.editing_host(focused) else {
+        return false;
+    };
+    !controls::draws_itself(snapshot, host)
+}
+
+/// Computes the collapsed caret inside a focused `contenteditable` host for painting, or `None`
+/// when there is no editable focus, the selection is expanded, or `caret-color` is transparent.
+pub(crate) fn editable_caret(
+    snapshot: &Snapshot,
+    measurer: &dyn TextMeasurer,
+    tree: &BoxTree,
+    selection: Option<((NodeId, usize), (NodeId, usize))>,
+) -> Option<EditableCaret> {
+    if !is_editable_focus(snapshot) {
+        return None;
+    }
+    let dom = &snapshot.dom;
+    let focused = dom.focused?;
+    let host = dom.editing_host(focused)?;
+    let (start, end) = selection?;
+    if start != end || dom.editing_host(start.0) != Some(host) {
+        return None;
+    }
+    let style_node = match dom.get(start.0) {
+        Some(found) if found.is_element() => start.0,
+        _ => dom.parent_element(start.0).unwrap_or(host),
+    };
+    let color = controls::look(snapshot, style_node).caret;
+    if color[3] <= 0. {
+        return None;
+    }
+    let text_pos = if dom.get(start.0).is_some_and(|n| n.is_text()) {
+        Some(start)
+    } else {
+        query::text_position(snapshot, start, true)
+            .or_else(|| query::text_position(snapshot, start, false))
+    };
+    if let Some((text_node, offset)) = text_pos
+        && let Some((box_index, rect)) =
+            query::caret_in_tree(snapshot, measurer, tree, text_node, offset)
+    {
+        return Some(EditableCaret {
+            box_index,
+            node: focused,
+            rect,
+            color,
+        });
+    }
+    let (box_index, rect) = caret_fallback(snapshot, tree, start, style_node)?;
+    Some(EditableCaret {
+        box_index,
+        node: focused,
+        rect,
+        color,
+    })
+}
+
+/// Fallback caret box for an empty line (`<div class="cm-line"><br></div>`) or empty editable
+/// block where no shaped text fragment exists at the collapsed selection boundary.
+fn caret_fallback(
+    snapshot: &Snapshot,
+    tree: &BoxTree,
+    (node, offset): (NodeId, usize),
+    style_node: NodeId,
+) -> Option<(usize, Rect)> {
+    let dom = &snapshot.dom;
+    let mut at = Some(node);
+    let box_index = loop {
+        let cur = at?;
+        if let Some(&index) = tree.by_node.get(&cur) {
+            break index;
+        }
+        at = dom.flat_parent(cur);
+    };
+    let units = Units::new(16., 16., snapshot.viewport);
+    let font_size = snapshot
+        .style(style_node, "font-size")
+        .and_then(|t| pixels(t, &units))
+        .unwrap_or(16.)
+        .max(1.);
+    let line_units = Units::new(font_size, 16., snapshot.viewport);
+    let fallback_h = snapshot
+        .style(style_node, "line-height")
+        .and_then(|t| {
+            let trimmed = t.trim();
+            if let Ok(mult) = trimmed.parse::<f32>() {
+                Some(font_size * mult)
+            } else {
+                pixels(trimmed, &line_units)
+            }
+        })
+        .unwrap_or(font_size * 1.2)
+        .max(font_size);
+    if let Some(layout) = tree.inline[box_index].as_ref()
+        && !layout.lines.is_empty()
+    {
+        let line = if offset > 0 && offset >= dom.flat_children(node).len() {
+            layout.lines.last()?
+        } else {
+            layout.lines.first()?
+        };
+        let height = if line.rect.height > 0. {
+            line.rect.height
+        } else {
+            fallback_h
+        };
+        return Some((box_index, Rect::new(line.rect.x, line.rect.y, 0., height)));
+    }
+    Some((box_index, Rect::new(0., 0., 0., fallback_h)))
 }
 
 #[cfg(test)]

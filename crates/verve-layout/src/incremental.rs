@@ -942,9 +942,12 @@ fn same_focus(old: &Snapshot, new: &Snapshot, tree: &BoxTree) -> bool {
             .into_iter()
             .flatten()
             .all(|node| {
-                tree.by_node
-                    .get(&node)
-                    .is_none_or(|&index| !tree.boxes[index].props.draws_itself)
+                old.dom.editing_host(node).is_none()
+                    && new.dom.editing_host(node).is_none()
+                    && tree
+                        .by_node
+                        .get(&node)
+                        .is_none_or(|&index| !tree.boxes[index].props.draws_itself)
             })
 }
 
