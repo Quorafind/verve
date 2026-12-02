@@ -660,8 +660,11 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     let translation = translation_of(&reader);
     reader.unsupported += u32::from(translation.as_ref().is_some_and(|t| t.lossy));
     let paint = Paint::read(snapshot, reader.style, &reader.units, reader.color);
-    let (isolated, contains_fixed) =
-        containment(&reader, translation.is_some(), paint.mask.is_some());
+    let (isolated, contains_fixed) = containment(
+        &reader,
+        translation.is_some(),
+        paint.mask.is_some() || paint.clip_path.is_some(),
+    );
     let grid_areas = if is_grid {
         grid::areas(reader.text_or("grid-template-areas", "none"))
     } else {
@@ -872,6 +875,26 @@ fn box_model(
     }
     sizes(reader, style);
     spacing(reader, style);
+    if position.is_out_of_flow() {
+        // CSS 2.1 §10.3.7 / §10.6.4: auto margins on an out-of-flow box resolve to 0 along any
+        // axis where either start or end inset is auto (taffy otherwise centres them).
+        if style.inset.left.is_auto() || style.inset.right.is_auto() {
+            if style.margin.left.is_auto() {
+                style.margin.left = zero();
+            }
+            if style.margin.right.is_auto() {
+                style.margin.right = zero();
+            }
+        }
+        if style.inset.top.is_auto() || style.inset.bottom.is_auto() {
+            if style.margin.top.is_auto() {
+                style.margin.top = zero();
+            }
+            if style.margin.bottom.is_auto() {
+                style.margin.bottom = zero();
+            }
+        }
+    }
 }
 
 fn taffy_overflow(clip: Clip) -> Overflow {

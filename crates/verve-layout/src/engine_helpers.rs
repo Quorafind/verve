@@ -29,6 +29,7 @@ pub(crate) fn calm(old: &BoxProps, new: &BoxProps) -> bool {
         && old.opacity == new.opacity
         && old.paint.mask.is_none()
         && new.paint.mask.is_none()
+        && old.paint.clip_path == new.paint.clip_path
         && old.input.visible == new.input.visible
         && old.paint.outline.is_none()
         && new.paint.outline.is_none()

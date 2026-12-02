@@ -832,3 +832,40 @@ fn cached_props_invalidate_on_viewport_root_font_and_respect_container_direction
         assert_eq!(pill_boxes, 1);
     });
 }
+
+#[test]
+fn absolute_auto_margins_resolve_to_zero_when_an_inset_on_that_axis_is_auto() {
+    on_page(|| {
+        let page = page(
+            r#"<div style="position:relative;width:200px;height:40px">
+                 <div id="right_mid" style="position:absolute;top:0;bottom:0;right:2px;width:28px;height:20px;margin:auto"></div>
+                 <div id="both_mid" style="position:absolute;top:0;bottom:0;left:0;right:0;width:28px;height:20px;margin:auto"></div>
+               </div>"#,
+        );
+        // Right-aligned (`200 - 2 - 28 = 170`), vertically centred (`(40 - 20) / 2 = 10`).
+        assert_eq!(page.rect("right_mid"), [170., 10., 28., 20.]);
+        // Both horizontal insets given: centred on both axes (`(200 - 28) / 2 = 86`).
+        assert_eq!(page.rect("both_mid"), [86., 10., 28., 20.]);
+    });
+}
+
+#[test]
+fn clip_path_inset_clips_a_box_and_its_shadows() {
+    on_page(|| {
+        let page = page(
+            r#"<div id="arc" style="position:absolute;left:20px;top:20px;width:12px;height:12px;border-radius:100%;box-shadow:0 0 0 24px white;clip-path:inset(50% -6px 0 50%)"></div>"#,
+        );
+        let list = page.list();
+        let node = page.node("arc");
+        let placed = list.placed(&|_| None);
+        let box_clip = placed
+            .iter()
+            .find_map(|item| match item.item {
+                PaintItem::Box { node: n, .. } if *n == node => item.clip,
+                _ => None,
+            })
+            .expect("clipped box");
+        // Left: 20 + 50% (6) = 26; top: 20 + 50% (6) = 26; width: 12 - 6 - (-6) = 12; height: 6.
+        assert_eq!(box_clip, Rect::new(26., 26., 12., 6.));
+    });
+}

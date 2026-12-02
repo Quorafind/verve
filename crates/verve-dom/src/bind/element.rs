@@ -653,7 +653,7 @@ const ELEMENT_ACCESSORS: &[Accessor] = &[
             let replaced = with_dom(cx, |dom| {
                 let parent = dom.parent(id)?;
                 let fragment = dom.create_fragment();
-                crate::html::parse_into(dom, fragment, &markup);
+                crate::html::parse_fragment(dom, fragment, parent, &markup);
                 let next = dom.sibling(id, 1, false);
                 dom.detach(id);
                 dom.insert_before(parent, fragment, next);
@@ -770,7 +770,7 @@ pub fn set_inner_html(context: &mut Context, id: NodeId, markup: &str) {
     with_dom(context, |dom| {
         dom.empty(target);
         let fragment = dom.create_fragment();
-        crate::html::parse_into(dom, fragment, markup);
+        crate::html::parse_fragment(dom, fragment, target, markup);
         dom.append(target, fragment);
     });
 }
@@ -938,9 +938,18 @@ const ELEMENT_METHODS: &[Method] = &[
         let id = node_of(this)?;
         let place = arg_text(args, 0, cx)?;
         let markup = arg_text(args, 1, cx)?;
+        let outer = matches!(
+            place.to_ascii_lowercase().as_str(),
+            "beforebegin" | "afterend"
+        );
         let fragment = with_dom(cx, |dom| {
             let fragment = dom.create_fragment();
-            crate::html::parse_into(dom, fragment, &markup);
+            let ctx = if outer {
+                dom.parent(id).unwrap_or(id)
+            } else {
+                id
+            };
+            crate::html::parse_fragment(dom, fragment, ctx, &markup);
             fragment
         });
         insert_adjacent(cx, id, &place, fragment)?;

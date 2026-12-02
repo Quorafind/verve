@@ -191,6 +191,14 @@ fn the_webs_pieces_libraries_test_for_are_there() {
                  })()",
                 "true true https://example.test/next?q=1 2 true false true|false||/blocked",
             ),
+            (
+                "(() => { \
+                    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); \
+                    svg.innerHTML = '<path d=\"M0 0L10 0\"/><path d=\"M0 5L10 5\"/><circle cx=\"5\" cy=\"5\" r=\"2\"/>'; \
+                    return [svg.children.length, svg.children[0].children.length, svg.children[1].namespaceURI, svg.children[2].tagName].join(' '); \
+                 })()",
+                "3 0 http://www.w3.org/2000/svg circle",
+            ),
         ];
         for (source, expected) in cases {
             let answer = page.eval(source);
