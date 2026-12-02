@@ -869,3 +869,44 @@ fn clip_path_inset_clips_a_box_and_its_shadows() {
         assert_eq!(box_clip, Rect::new(26., 26., 12., 6.));
     });
 }
+
+#[test]
+fn fixed_menu_with_flex_zero_basis_items_fits_its_full_label_width() {
+    on_page(|| {
+        let page = page(
+            r#"<style>
+                 .menu { position:fixed; left:40px; top:20px; display:flex; flex-direction:column; overflow:hidden; border:1px solid #ccc; }
+                 .scroll { display:flex; flex-direction:column; overflow:hidden; padding:6px; }
+                 .item { display:flex; align-items:center; gap:8px; padding:4px 8px; white-space:nowrap; font-size:16px; }
+                 .icon { flex:0 1 auto; width:16px; height:16px; }
+                 .title { flex:1 0 0; }
+               </style>
+               <div id="menu" class="menu">
+                 <div class="scroll">
+                   <div>
+                     <div id="row" class="item">
+                       <div id="icon" class="icon"></div>
+                       <div id="title" class="title">Open in new tab</div>
+                     </div>
+                   </div>
+                 </div>
+               </div>"#,
+        );
+        let menu = page.rect("menu");
+        let icon = page.rect("icon");
+        let title = page.rect("title");
+        // Headless measurer: 15 chars * 8px = 120px title; icon 16 + gap 8 + title 120 + item pad 16 + scroll pad 12 + border 2 = 174px.
+        assert!(
+            (icon[2] - 16.).abs() < 0.1,
+            "icon must not collapse: {icon:?}"
+        );
+        assert!(
+            title[2] >= 119. && title[2] <= 121.,
+            "title width: {title:?}"
+        );
+        assert!(
+            (menu[2] - 174.).abs() < 1.,
+            "menu must shrink-to-fit full label width, got {menu:?}"
+        );
+    });
+}

@@ -48,6 +48,10 @@ pub(crate) fn settle(tree: &mut BoxTree) -> Laid {
         tree.compute();
         laid = read(tree);
     }
+    if size_shrink_to_fit_flex(tree, &laid) {
+        tree.compute();
+        laid = read(tree);
+    }
     if resolve_abs_vertical_auto_margins(tree, &laid) {
         tree.compute();
         laid = read(tree);
@@ -349,21 +353,143 @@ fn resolve_percent_padding(tree: &mut BoxTree, laid: &Laid) -> bool {
     changed
 }
 
+fn resolve_lpa(dim: taffy::LengthPercentageAuto, basis: f32) -> f32 {
+    let raw = dim.into_raw();
+    if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+        raw.value()
+    } else if raw.tag() == taffy::CompactLength::PERCENT_TAG {
+        raw.value() * basis
+    } else {
+        0.
+    }
+}
+
+fn resolve_opt_dim(dim: taffy::Dimension, basis: f32) -> Option<f32> {
+    let raw = dim.into_raw();
+    if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+        Some(raw.value())
+    } else if raw.tag() == taffy::CompactLength::PERCENT_TAG {
+        Some(raw.value() * basis)
+    } else {
+        None
+    }
+}
+
+/// Out-of-flow shrink-to-fit containers that hold a row flex box with a definite-basis growing
+/// item (`flex: 1 0 0`), which Taffy 0.13 collapses under `AvailableSpace::Definite`.
+fn shrink_to_fit_flex_roots(tree: &BoxTree) -> Vec<usize> {
+    let mut roots = Vec::new();
+    for (index, node) in tree.boxes.iter().enumerate() {
+        let Ok(style) = tree.taffy.style(node.taffy) else {
+            continue;
+        };
+        if style.display != taffy::Display::Flex
+            || !matches!(
+                style.flex_direction,
+                taffy::FlexDirection::Row | taffy::FlexDirection::RowReverse
+            )
+            || !style.size.width.is_auto()
+        {
+            continue;
+        }
+        let has_growing_basis = node.children.iter().any(|&child| {
+            tree.taffy.style(tree.boxes[child].taffy).is_ok_and(|cs| {
+                !tree.boxes[child].props.position.is_out_of_flow()
+                    && cs.flex_grow > 0.
+                    && matches!(
+                        cs.flex_basis.into_raw().tag(),
+                        taffy::CompactLength::LENGTH_TAG | taffy::CompactLength::PERCENT_TAG
+                    )
+            })
+        });
+        if !has_growing_basis {
+            continue;
+        }
+        let mut at = Some(index);
+        while let Some(cur) = at {
+            let cur_node = &tree.boxes[cur];
+            let Ok(cur_style) = tree.taffy.style(cur_node.taffy) else {
+                break;
+            };
+            if cur_node.props.position.is_out_of_flow() {
+                if cur_style.size.width.is_auto()
+                    && (cur_style.inset.left.is_auto() || cur_style.inset.right.is_auto())
+                    && !roots.contains(&cur)
+                {
+                    roots.push(cur);
+                }
+                break;
+            }
+            if !cur_style.size.width.is_auto() {
+                break;
+            }
+            at = cur_node.parent;
+        }
+    }
+    roots
+}
+
+/// Taffy 0.13's `determine_container_main_size` under `AvailableSpace::Definite` sums
+/// `flex_basis.max(explicit_min_size)` instead of running CSS Flexbox §9.9.1 intrinsic sizing,
+/// collapsing shrink-to-fit out-of-flow menus/popovers whose row flex items use `flex: 1 0 0`.
+/// Re-measure such shrink-to-fit out-of-flow containers under `MinContent`/`MaxContent` (where
+/// taffy runs §9.9.1) and apply the CSS 2.1 §10.3.7 shrink-to-fit width.
+fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid) -> bool {
+    let roots = shrink_to_fit_flex_roots(tree);
+    if roots.is_empty() {
+        return false;
+    }
+    for root in roots {
+        let taffy_node = tree.boxes[root].taffy;
+        let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
+            continue;
+        };
+        let cb_w = tree.boxes[root].parent.map_or(tree.viewport.0, |parent| {
+            let [_, br, _, bl] = laid.border[parent];
+            (laid.size[parent][0] - bl - br).max(0.)
+        });
+        let left_in = resolve_lpa(current.inset.left, cb_w);
+        let right_in = resolve_lpa(current.inset.right, cb_w);
+        let margin_h =
+            resolve_lpa(current.margin.left, cb_w) + resolve_lpa(current.margin.right, cb_w);
+        let avail = (cb_w - left_in - right_in - margin_h).max(0.);
+
+        tree.layout_alone(root, taffy::AvailableSpace::MinContent);
+        let min_w = tree.border_width(taffy_node);
+        tree.layout_alone(root, taffy::AvailableSpace::MaxContent);
+        let max_w = tree.border_width(taffy_node);
+        let mut fit = max_w.min(avail).max(min_w);
+
+        let [_, br, _, bl] = laid.border[root];
+        let [_, pr, _, pl] = laid.padding[root];
+        let extra = if current.box_sizing == taffy::BoxSizing::BorderBox {
+            0.
+        } else {
+            bl + br + pl + pr
+        };
+        if let Some(max_lim) = resolve_opt_dim(current.max_size.width, cb_w) {
+            fit = fit.min(max_lim + extra);
+        }
+        if let Some(min_lim) = resolve_opt_dim(current.min_size.width, cb_w) {
+            fit = fit.max(min_lim + extra);
+        }
+        let target = if current.box_sizing == taffy::BoxSizing::BorderBox {
+            fit
+        } else {
+            (fit - bl - br - pl - pr).max(0.)
+        };
+        let mut style = current;
+        style.size.width = length(target);
+        let _ = tree.taffy.set_style(taffy_node, style);
+    }
+    true
+}
+
 /// Taffy's block layout ignores `margin-top: auto` / `margin-bottom: auto` on an out-of-flow box
 /// even when both `top` and `bottom` insets are definite (CSS 2.1 §10.6.4). Resolve those vertical
 /// auto margins against the containing block's padding-box height so `top: 0; bottom: 0; margin: auto`
 /// centres vertically. Answers whether any box changed.
 fn resolve_abs_vertical_auto_margins(tree: &mut BoxTree, laid: &Laid) -> bool {
-    let resolve_lpa = |dim: taffy::LengthPercentageAuto, basis: f32| -> f32 {
-        let raw = dim.into_raw();
-        if raw.tag() == taffy::CompactLength::LENGTH_TAG {
-            raw.value()
-        } else if raw.tag() == taffy::CompactLength::PERCENT_TAG {
-            raw.value() * basis
-        } else {
-            0.
-        }
-    };
     let mut changed = false;
     for (index, node) in tree.boxes.iter().enumerate() {
         if !node.props.position.is_out_of_flow()

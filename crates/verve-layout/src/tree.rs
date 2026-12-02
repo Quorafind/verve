@@ -64,6 +64,7 @@ impl BoxNode {
         self.props.padding_percent != [None; 2]
             || self.props.follow != Follow::Nothing
             || self.follows_ghost != [false; 2]
+            || self.props.position.is_out_of_flow()
     }
 
     /// Lets go of the box's copy of its style when taffy's is the same.
