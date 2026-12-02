@@ -28,5 +28,8 @@ mimalloc-safe = { version = "=0.1.71", features = ["skip_collect_on_exit"] }
 [features]
 jit = ["verve/jit"]
 
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true
