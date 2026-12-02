@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'" />
+  <title>Verve Showcase 04 — CJK Markdown &amp; Async Files</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+        <path fill="#38bdf8" d="M4 4h16v3H4zm0 6h10v3H4zm0 6h16v3H4z" />
+      </svg>
+      <span>Verve Markdown &amp; CJK Studio</span>
+    </div>
+    <div class="actions">
+      <button id="btn-open" type="button">Open File…</button>
+      <button id="btn-save" type="button">Save As…</button>
+      <button id="btn-verify" class="primary" type="button">Verify Async I/O</button>
+    </div>
+  </header>
+
+  <main class="split">
+    <section class="pane">
+      <div class="pane-head">Editor (中文 / 日本語 / 한국어 / Emoji)</div>
+      <textarea id="editor" spellcheck="false"></textarea>
+    </section>
+    <section class="pane">
+      <div class="pane-head">Live Preview <span id="io-status" class="status">Ready</span></div>
+      <article id="preview" class="preview"></article>
+    </section>
+  </main>
+  <script src="renderer.js"></script>
+</body>
+</html>

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'" />
+  <title>Verve Showcase 01 — Quick Start &amp; IPC</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <span class="badge" id="runtime-badge">Detecting runtime…</span>
+      <h1>Verve Electron Quick Start</h1>
+      <p class="subtitle">Drop-in Electron 39 API powered by Boa + GPUI, zero Chromium.</p>
+    </header>
+
+    <section class="grid" id="versions-grid">
+      <article class="card"><span class="label">Electron API</span><strong id="v-electron">—</strong></article>
+      <article class="card"><span class="label">Node API</span><strong id="v-node">—</strong></article>
+      <article class="card"><span class="label">Verve Build</span><strong id="v-verve">—</strong></article>
+      <article class="card"><span class="label">Platform</span><strong id="v-platform">—</strong></article>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Live <code>ipcRenderer.invoke</code> Benchmark</h2>
+        <button id="run-bench" type="button">Run 500 Round-Trips</button>
+      </div>
+      <p class="hint">Sends 500 structured payloads over <code>contextBridge</code> to the main process and measures p50 / p95 / mean latency.</p>
+      <div class="metrics">
+        <div><span class="label">p50</span><strong id="m-p50">—</strong></div>
+        <div><span class="label">p95</span><strong id="m-p95">—</strong></div>
+        <div><span class="label">Mean</span><strong id="m-mean">—</strong></div>
+        <div><span class="label">Status</span><strong id="m-status">Ready</strong></div>
+      </div>
+    </section>
+  </main>
+  <script src="renderer.js"></script>
+</body>
+</html>
