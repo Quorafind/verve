@@ -1066,3 +1066,88 @@ fn shrink_to_fit_ancestors_do_not_stretch_nested_block_leaves() {
         );
     });
 }
+
+#[test]
+fn html_table_presentational_hints_center_and_auto_columns_match_hn_layout() {
+    on_page(|| {
+        let page = page(
+            r##"<style>body { margin: 0; font-size: 16px; line-height: 20px; }</style>
+               <center>
+                 <table id="hnmain" border="0" cellpadding="0" cellspacing="0" width="85%" bgcolor="#f6f6ef">
+                   <tr>
+                     <td id="bar" bgcolor="#ff6600">
+                       <table id="nav" border="0" cellpadding="0" cellspacing="0" width="100%">
+                         <tr>
+                           <td id="logo" style="width:18px;padding-right:4px">Y</td>
+                           <td id="links">Hacker News</td>
+                           <td id="login" style="text-align:right">login</td>
+                         </tr>
+                       </table>
+                     </td>
+                   </tr>
+                   <tr style="height:10px"></tr>
+                   <tr>
+                     <td>
+                       <table id="list" border="0" cellpadding="0" cellspacing="0">
+                         <tr>
+                           <td id="rank" align="right" valign="top">1.</td>
+                           <td id="vote" valign="top">^</td>
+                           <td id="title">Story Title</td>
+                         </tr>
+                       </table>
+                     </td>
+                   </tr>
+                 </table>
+               </center>"##,
+        );
+        // 85% of 800px = 680px, horizontally centred inside `<center>` at x = (800 - 680) / 2 = 60.
+        let main = page.rect("hnmain");
+        assert!(
+            (main[0] - 60.).abs() < 1. && (main[2] - 680.).abs() < 1.,
+            "hnmain={main:?}"
+        );
+        // Presentational `bgcolor` must produce a painted background and `table` resets `<center>` text-align.
+        assert_eq!(
+            page.snapshot.style(page.node("bar"), "background-color"),
+            Some("rgb(255, 102, 0)")
+        );
+        // Explicit-width logo column (22px) must not absorb free space from `<table width="100%">`.
+        let logo = page.rect("logo");
+        let links = page.rect("links");
+        assert!(
+            logo[2] <= 24.,
+            "fixed logo cell should stay compact: {logo:?}"
+        );
+        assert!(
+            (links[0] - (logo[0] + logo[2])).abs() < 1.,
+            "links follow logo: {logo:?} {links:?}"
+        );
+        // Empty `<tr style="height:10px">` adds a 10px vertical gap before the list row.
+        let bar = page.rect("bar");
+        let list = page.rect("list");
+        assert!(
+            (list[1] - (bar[1] + bar[3]) - 10.).abs() < 1.,
+            "bar={bar:?} list={list:?}"
+        );
+        // Auto-width inner table shrinks to its content: narrow rank & vote columns hug the title.
+        let rank = page.rect("rank");
+        let vote = page.rect("vote");
+        let title = page.rect("title");
+        assert!(
+            list[2] < 200.,
+            "auto-width table must shrink-to-fit: {list:?}"
+        );
+        assert!(
+            (rank[0] - main[0]).abs() < 1.,
+            "rank starts at left of table: {rank:?} {main:?}"
+        );
+        assert!(
+            rank[2] < 30. && vote[2] < 30.,
+            "narrow columns: {rank:?} {vote:?}"
+        );
+        assert!(
+            (title[0] - (vote[0] + vote[2])).abs() < 1.,
+            "title hugs vote: {vote:?} {title:?}"
+        );
+    });
+}

@@ -415,11 +415,30 @@ impl Builder<'_> {
     /// A table becomes a grid: a column per cell of the widest row, each cell in the row and
     /// column its place in the table says, `colspan` and `rowspan` as spans.
     fn visit_table(&mut self, table: NodeId, index: usize, out: &mut Vec<usize>) {
-        let mut rows: Vec<Vec<NodeId>> = Vec::new();
+        let mut rows: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
         let mut captions: Vec<NodeId> = Vec::new();
         self.collect_rows(table, &mut rows, &mut captions);
-        let (placed, columns) = self.place_cells(&rows, u16::from(!captions.is_empty()));
-        self.style_table(index, columns);
+        let units = Units::new(16., self.root_font_size, self.snapshot.viewport);
+        let row_heights: Vec<Option<f32>> = rows
+            .iter()
+            .map(|(tr, _)| {
+                self.snapshot
+                    .style(*tr, "height")
+                    .and_then(|value| pixels(value, &units))
+                    .filter(|h| *h > 0.)
+            })
+            .collect();
+        let kept: Vec<(Vec<NodeId>, Option<f32>)> = rows
+            .into_iter()
+            .zip(row_heights)
+            .filter(|((_, cells), height)| !cells.is_empty() || height.is_some())
+            .map(|((_, cells), height)| (cells, height))
+            .collect();
+        let has_caption = !captions.is_empty();
+        let (placed, columns) = self.place_cells(&kept, u16::from(has_caption));
+        let sized_cols = self.sized_table_columns(&placed, columns);
+        let row_mins: Vec<Option<f32>> = kept.iter().map(|(_, h)| *h).collect();
+        self.style_table(index, columns, &sized_cols, has_caption, &row_mins);
         for caption in captions {
             self.cell = Some(Cell {
                 row: 1,
@@ -432,8 +451,8 @@ impl Builder<'_> {
             self.cell = None;
         }
         // The widths of the columns can be trusted where the table's own width is given, or the
-        // layout is fixed; an auto-width table is as wide as its room here (Chromium shrinks it
-        // to its content), so a cell keeps its own width there until that lands (P30/P33).
+        // layout is fixed; an auto-width table shrinks to its content (`item_is_table`), so cells
+        // keep their own widths when the table width is auto.
         let given = |property: &str, none: &str| {
             let table = self.boxes[index].node;
             self.snapshot
@@ -449,12 +468,33 @@ impl Builder<'_> {
         }
     }
 
+    /// Which 1-based table columns have at least one single-column cell with an explicit width.
+    fn sized_table_columns(&self, placed: &[(NodeId, Cell)], columns: u16) -> Vec<bool> {
+        let mut sized = vec![false; usize::from(columns.max(1))];
+        for (cell, slot) in placed {
+            if slot.column_span == 1
+                && let Some(entry) = sized.get_mut(usize::from(slot.column.saturating_sub(1)))
+                && self
+                    .snapshot
+                    .style(*cell, "width")
+                    .is_some_and(|v| !v.trim().eq_ignore_ascii_case("auto"))
+            {
+                *entry = true;
+            }
+        }
+        sized
+    }
+
     /// Where each cell of `rows` goes, `offset` rows down, and how many columns the table has.
-    fn place_cells(&self, rows: &[Vec<NodeId>], offset: u16) -> (Vec<(NodeId, Cell)>, u16) {
+    fn place_cells(
+        &self,
+        rows: &[(Vec<NodeId>, Option<f32>)],
+        offset: u16,
+    ) -> (Vec<(NodeId, Cell)>, u16) {
         let mut occupied: HashSet<(u16, u16)> = HashSet::new();
         let mut columns = 0_u16;
         let mut placed = Vec::new();
-        for (row, cells) in (0_u16..).zip(rows) {
+        for (row, (cells, _)) in (0_u16..).zip(rows) {
             let mut column = 1_u16;
             for cell in cells {
                 while occupied.contains(&(row, column)) {
@@ -491,20 +531,21 @@ impl Builder<'_> {
     fn collect_rows(
         &self,
         parent: NodeId,
-        rows: &mut Vec<Vec<NodeId>>,
+        rows: &mut Vec<(NodeId, Vec<NodeId>)>,
         captions: &mut Vec<NodeId>,
     ) {
         for child in self.snapshot.dom.flat_children(parent) {
             match self.display_of(child) {
                 Display::TableRowGroup => self.collect_rows(child, rows, captions),
-                Display::TableRow => rows.push(
+                Display::TableRow => rows.push((
+                    child,
                     self.snapshot
                         .dom
                         .flat_children(child)
                         .into_iter()
                         .filter(|cell| self.display_of(*cell) == Display::TableCell)
                         .collect(),
-                ),
+                )),
                 Display::TableCaption => captions.push(child),
                 _ => {}
             }
@@ -521,9 +562,16 @@ impl Builder<'_> {
         )
     }
 
-    /// Gives a table its columns and the gap between its cells (`border-spacing`, none when the
-    /// borders collapse).
-    fn style_table(&mut self, index: usize, columns: u16) {
+    /// Gives a table its columns, rows, and the gap between its cells (`border-spacing`, none
+    /// when the borders collapse).
+    fn style_table(
+        &mut self,
+        index: usize,
+        columns: u16,
+        sized_cols: &[bool],
+        has_caption: bool,
+        row_mins: &[Option<f32>],
+    ) {
         let node = self.boxes[index].node;
         let units = Units::new(16., self.root_font_size, self.snapshot.viewport);
         let spacing = if self.snapshot.style(node, "border-collapse") == Some("collapse") {
@@ -560,9 +608,42 @@ impl Builder<'_> {
                 left: LengthPercentage::length(left + column_gap),
             };
         }
-        style.grid_template_columns = (0..columns.max(1))
-            .map(|_| taffy::GridTemplateComponent::Single(taffy::style_helpers::auto()))
+        let col_count = usize::from(columns.max(1));
+        let any_sized = sized_cols.iter().take(col_count).any(|&s| s);
+        let any_unsized = sized_cols.iter().take(col_count).any(|&s| !s);
+        style.grid_template_columns = (0..col_count)
+            .map(|col| {
+                let track =
+                    if any_sized && any_unsized && sized_cols.get(col).copied().unwrap_or(false) {
+                        taffy::style_helpers::minmax(
+                            taffy::style_helpers::min_content(),
+                            taffy::style_helpers::max_content(),
+                        )
+                    } else {
+                        taffy::style_helpers::auto()
+                    };
+                taffy::GridTemplateComponent::Single(track)
+            })
             .collect();
+        if row_mins.iter().any(Option::is_some) {
+            let mut rows = Vec::with_capacity(row_mins.len() + usize::from(has_caption));
+            if has_caption {
+                rows.push(taffy::GridTemplateComponent::Single(
+                    taffy::style_helpers::auto(),
+                ));
+            }
+            for min_h in row_mins {
+                let track = match min_h {
+                    Some(h) => taffy::style_helpers::minmax(
+                        taffy::style_helpers::length(*h),
+                        taffy::style_helpers::auto(),
+                    ),
+                    None => taffy::style_helpers::auto(),
+                };
+                rows.push(taffy::GridTemplateComponent::Single(track));
+            }
+            style.grid_template_rows = rows;
+        }
         style.gap = Size {
             width: LengthPercentage::length(column_gap),
             height: LengthPercentage::length(row_gap),
