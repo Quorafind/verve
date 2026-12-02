@@ -150,7 +150,7 @@ impl BoxTree {
     }
 
     /// Lays out the box `index` as a tree of its own, `width` wide (or as wide as it wants).
-    fn layout_alone(&mut self, index: usize, width: AvailableSpace) {
+    pub(crate) fn layout_alone(&mut self, index: usize, width: AvailableSpace) {
         let space = Size {
             width,
             height: AvailableSpace::MaxContent,
@@ -192,7 +192,7 @@ impl BoxTree {
     }
 
     /// The width of the border box taffy gave a node.
-    fn border_width(&self, node: taffy::NodeId) -> f32 {
+    pub(crate) fn border_width(&self, node: taffy::NodeId) -> f32 {
         self.taffy
             .layout(node)
             .map_or(0., |layout| layout.size.width)
