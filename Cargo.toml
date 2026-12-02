@@ -3,7 +3,7 @@ name = "verve"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Verve, a JavaScript runtime for live plugins: Boa with the web's and Node's everyday APIs in Rust, and isolates — a runtime on a thread of its own, sent jobs, answering with events and snapshots, failing alone."
+description = "Verve: a lightweight Rust JavaScript/TypeScript runtime (Node.js-compatible CLI, embeddable isolate runtime, and the core of Verve's single-binary Electron replacement)."
 publish = false
 
 # A Node-shaped place for a plugin's main.js to run: CommonJS `require`, `module.exports`,
@@ -68,6 +68,15 @@ hkdf = "0.12"
 scrypt = { version = "0.11", default-features = false }
 aes = "0.8"
 ghash = "0.5"
+# Public-key cryptography (`node:crypto` & `crypto.subtle`): RSA (generate, PKCS#1 v1.5, PSS,
+# OAEP), ECDSA/ECDH (P-256, P-384), Ed25519 (via `ring`, already in the graph for rustls),
+# and X25519.
+ring = "0.17"
+rsa = { version = "0.9", default-features = false, features = ["std", "sha2", "sha1", "pem"] }
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "pem"] }
+p384 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "pem"] }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "precomputed-tables"] }
+rand_core = "0.6"
 # `zlib` and the compression streams: deflate by miniz_oxide, in Rust, and brotli.
 flate2 = "1"
 crc32fast = "1"
