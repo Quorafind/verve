@@ -871,6 +871,24 @@ impl PropertyMap {
         self.indexed_properties.values()
     }
 
+    /// Returns `true` if the given key is contained in the [`PropertyMap`], updating `out_slot`
+    /// without materializing a [`PropertyDescriptor`] or cloning the stored property value.
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains_key_with_slot(&self, key: &PropertyKey, out_slot: &mut Slot) -> bool {
+        if let PropertyKey::Index(index) = key {
+            return self.indexed_properties.contains_key(index.get());
+        }
+        if let Some(slot) = self.shape.lookup(key) {
+            out_slot.index = slot.index;
+            out_slot.attributes = (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS)
+                | slot.attributes
+                | SlotAttributes::FOUND;
+            return true;
+        }
+        false
+    }
+
     /// Returns `true` if the given key is contained in the [`PropertyMap`].
     #[inline]
     #[must_use]

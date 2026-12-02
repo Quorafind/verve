@@ -910,9 +910,11 @@ impl OrdinaryObject {
         let key = args.get_or_undefined(0).to_property_key(context)?;
 
         // 2. Let O be ? ToObject(this value).
-        let object = this.to_object(context)?;
-
         // 3. Return ? HasOwnProperty(O, P).
+        if let Some(object) = this.as_object() {
+            return Ok(object.has_own_property(key, context)?.into());
+        }
+        let object = this.to_object(context)?;
         Ok(object.has_own_property(key, context)?.into())
     }
 
@@ -1276,7 +1278,14 @@ impl OrdinaryObject {
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/hasOwn
     pub fn has_own(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let obj be ? ToObject(O).
-        let obj = args.get_or_undefined(0).to_object(context)?;
+        let target = args.get_or_undefined(0);
+        if let Some(obj) = target.as_object() {
+            // 2. Let key be ? ToPropertyKey(P).
+            let key = args.get_or_undefined(1).to_property_key(context)?;
+            // 3. Return ? HasOwnProperty(obj, key).
+            return Ok(obj.has_own_property(key, context)?.into());
+        }
+        let obj = target.to_object(context)?;
 
         // 2. Let key be ? ToPropertyKey(P).
         let key = args.get_or_undefined(1).to_property_key(context)?;

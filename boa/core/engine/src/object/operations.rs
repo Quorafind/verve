@@ -1,4 +1,4 @@
-use super::internal_methods::InternalMethodPropertyContext;
+use super::internal_methods::{InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS};
 use crate::js_error;
 use crate::value::JsVariant;
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
     },
     context::intrinsics::{StandardConstructor, StandardConstructors},
     error::JsNativeError,
-    native_function::NativeFunctionObject,
+    native_function::{NativeFunctionObject, call_native_direct, is_native_function_call},
     object::{CONSTRUCTOR, JsObject, PROTOTYPE, PrivateElement, PrivateName},
     property::{PropertyDescriptor, PropertyDescriptorBuilder, PropertyKey, PropertyNameKind},
     realm::Realm,
@@ -397,6 +397,12 @@ impl JsObject {
         // 1. Assert: Type(O) is Object.
         // 2. Assert: IsPropertyKey(P) is true.
         // 3. Let desc be ? O.[[GetOwnProperty]](P).
+        if std::ptr::fn_addr_eq(
+            self.vtable().__get_own_property__,
+            ORDINARY_INTERNAL_METHODS.__get_own_property__,
+        ) {
+            return Ok(self.borrow().properties.contains_key(&key));
+        }
         let desc =
             self.__get_own_property__(&key, &mut InternalMethodPropertyContext::new(context))?;
         // 4. If desc is undefined, return false.
@@ -436,6 +442,16 @@ impl JsObject {
         // SKIP: 2. If IsCallable(F) is false, throw a TypeError exception.
         // NOTE(HalidOdat): For object's that are not callable we implement a special __call__ internal method
         //                  that throws on call.
+
+        if is_native_function_call(self.vtable()) {
+            return call_native_direct(
+                self,
+                this,
+                args,
+                crate::vm::NativeSourceInfo::caller(),
+                context,
+            );
+        }
 
         context.vm.stack.push(this.clone()); // this
         context.vm.stack.push(self.clone()); // func

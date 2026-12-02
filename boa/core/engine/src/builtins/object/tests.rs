@@ -439,3 +439,60 @@ fn object_prototype_proto_accessor_properties() {
         TestAction::assert_eq("desc.set.name", js_str!("set __proto__")),
     ]);
 }
+
+#[test]
+fn has_own_property_and_in_operator_fast_paths_preserve_spec() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            (() => {
+                const proto = { inherited: 1 };
+                const obj = Object.create(proto);
+                let getterRan = false;
+                Object.defineProperty(obj, 'acc', { get() { getterRan = true; return 42; } });
+                const sym = Symbol('s');
+                obj.own = 10;
+                obj[sym] = 20;
+                const sparse = [1, , 3];
+                const out = [];
+                // Ordinary object, prototype, accessor (getter must not run), symbol, sparse/dense array, String exotic.
+                out.push(
+                    Object.prototype.hasOwnProperty.call(obj, 'own'),
+                    Object.prototype.hasOwnProperty.call(obj, 'inherited'),
+                    Object.prototype.hasOwnProperty.call(obj, 'acc'),
+                    Object.prototype.hasOwnProperty.call(obj, sym),
+                    Object.hasOwn(sparse, 0),
+                    Object.hasOwn(sparse, 1),
+                    Object.hasOwn(sparse, 'length'),
+                    Object.hasOwn('hi', 1),
+                    Object.hasOwn('hi', 2),
+                    'own' in obj,
+                    'inherited' in obj,
+                    'missing' in obj,
+                    'acc' in obj,
+                    getterRan
+                );
+                // Proxy getOwnPropertyDescriptor trap must still be invoked.
+                let proxyTrapKey = '';
+                const p = new Proxy({}, {
+                    getOwnPropertyDescriptor(target, key) {
+                        proxyTrapKey = String(key);
+                        return { configurable: true, enumerable: true, value: 1 };
+                    }
+                });
+                out.push(Object.prototype.hasOwnProperty.call(p, 'trapped'), proxyTrapKey);
+                // Spec evaluation order: hasOwnProperty runs ToPropertyKey before ToObject; Object.hasOwn runs ToObject first.
+                const bomb = { toString() { throw new RangeError('key-first'); } };
+                let e1 = '', e2 = '';
+                try { Object.prototype.hasOwnProperty.call(null, bomb); } catch (e) { e1 = e.name + ':' + e.message; }
+                try { Object.hasOwn(null, bomb); } catch (e) { e2 = e.name; }
+                // Nested Function.prototype.call direct native dispatch.
+                const nested = Function.prototype.call.call(Object.prototype.hasOwnProperty, obj, 'own');
+                out.push(e1, e2, nested);
+                return out.join('|');
+            })()
+        "#},
+        js_str!(
+            "true|false|true|true|true|false|true|true|false|true|true|false|true|false|true|trapped|RangeError:key-first|TypeError|true"
+        ),
+    )]);
+}
