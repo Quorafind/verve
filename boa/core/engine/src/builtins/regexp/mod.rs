@@ -1777,53 +1777,80 @@ impl RegExp {
                 return Ok(s.into());
             }
 
-            let mut replacements = Vec::with_capacity(found_matches.len());
-            for m in found_matches {
-                let position = m.start();
-                let match_end = m.end();
-                let matched = s.get_expect(position..match_end);
-                let n_captures = m.captures.len();
-                let mut captures = Vec::with_capacity(n_captures);
-                for i in 1..=n_captures {
-                    captures.push(Self::capture_value(&s, m.group(i)));
-                }
-                let (named_captures, _) = Self::make_groups(&s, &m, false, context)?;
-                let replacement = match replace_value {
-                    CallableOrString::FunctionalReplace(ref callable) => {
-                        let mut replacer_args = Vec::with_capacity(
-                            n_captures + 3 + usize::from(!named_captures.is_undefined()),
-                        );
-                        replacer_args.push(JsValue::new(matched));
-                        replacer_args.extend(captures);
-                        replacer_args.push(position.into());
-                        replacer_args.push(s.clone().into());
-                        if !named_captures.is_undefined() {
-                            replacer_args.push(named_captures);
-                        }
-                        callable
-                            .call(&JsValue::undefined(), &replacer_args, context)?
-                            .to_string(context)?
-                    }
-                    CallableOrString::ReplaceValue(ref repl_str) => string::get_substitution(
-                        &matched,
-                        &s,
-                        position,
-                        &captures,
-                        &named_captures,
-                        repl_str,
-                        context,
-                    )?,
-                };
-                replacements.push((position, match_end, replacement));
-            }
             let s_str = s.as_str();
-            let mut out = CommonJsStringBuilder::new();
+            let mut out = CommonJsStringBuilder::with_capacity(found_matches.len() * 2 + 1);
             let mut next_source_position = 0;
-            for (position, match_end, replacement) in &replacements {
-                if *position >= next_source_position {
-                    out.push(s_str.get_expect(next_source_position..*position));
-                    out.push(replacement.as_str());
-                    next_source_position = *match_end;
+            match replace_value {
+                CallableOrString::FunctionalReplace(ref callable) => {
+                    let mut replacer_args = Vec::new();
+                    for m in found_matches {
+                        let position = m.start();
+                        let match_end = m.end();
+                        let matched = s.get_expect(position..match_end);
+                        let n_captures = m.captures.len();
+                        let has_named = m.named_groups().len() != 0;
+                        let replacement = if n_captures == 0 && !has_named {
+                            let args = [JsValue::new(matched), position.into(), s.clone().into()];
+                            callable
+                                .call(&JsValue::undefined(), &args, context)?
+                                .to_string(context)?
+                        } else {
+                            replacer_args.clear();
+                            replacer_args.push(JsValue::new(matched));
+                            for i in 1..=n_captures {
+                                replacer_args.push(Self::capture_value(&s, m.group(i)));
+                            }
+                            replacer_args.push(position.into());
+                            replacer_args.push(s.clone().into());
+                            if has_named {
+                                let (named_captures, _) =
+                                    Self::make_groups(&s, &m, false, context)?;
+                                if !named_captures.is_undefined() {
+                                    replacer_args.push(named_captures);
+                                }
+                            }
+                            callable
+                                .call(&JsValue::undefined(), &replacer_args, context)?
+                                .to_string(context)?
+                        };
+                        if position >= next_source_position {
+                            out.push(s_str.get_expect(next_source_position..position));
+                            out.push(replacement);
+                            next_source_position = match_end;
+                        }
+                    }
+                }
+                CallableOrString::ReplaceValue(ref repl_str) => {
+                    let mut captures = Vec::new();
+                    for m in found_matches {
+                        let position = m.start();
+                        let match_end = m.end();
+                        let matched = s.get_expect(position..match_end);
+                        let n_captures = m.captures.len();
+                        captures.clear();
+                        for i in 1..=n_captures {
+                            captures.push(Self::capture_value(&s, m.group(i)));
+                        }
+                        let named_captures = if m.named_groups().len() != 0 {
+                            Self::make_groups(&s, &m, false, context)?.0
+                        } else {
+                            JsValue::undefined()
+                        };
+                        let replacement = string::get_substitution(
+                            &matched,
+                            &s,
+                            position,
+                            &captures,
+                            &named_captures,
+                            repl_str,
+                            context,
+                        )?;
+                        if position >= next_source_position {
+                            out.push(s_str.get_expect(next_source_position..position));
+                            out.push(replacement);
+                            next_source_position = match_end;
+                        }
+                    }
                 }
             }
             if next_source_position < length_s {
