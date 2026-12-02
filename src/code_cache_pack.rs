@@ -7,8 +7,84 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
+
+use boa_engine::code_cache::CodeCacheBuffer;
+
+/// Packs at or above this size are read through a read-only file mapping so cached bytecode stays
+/// in OS file-backed pages rather than private heap allocations.
+pub(super) const MMAP_THRESHOLD: u64 = 512 * 1024;
+
+/// A read-only memory mapping of a pack file, shared across cached modules loaded from it.
+pub(super) struct PackMap(memmap2::Mmap);
+
+impl AsRef<[u8]> for PackMap {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Maps `file` read-only when its size reaches [`MMAP_THRESHOLD`].
+pub(super) fn map_pack(file: &fs::File) -> Option<Arc<PackMap>> {
+    let len = file.metadata().ok()?.len();
+    if len < MMAP_THRESHOLD || len > (MAX_PACK + 12) as u64 {
+        return None;
+    }
+    // SAFETY: Packs are never modified in place — updates write to a new temporary file and
+    // atomically rename it into place, leaving any mapped file descriptor backed by immutable
+    // bytes. Every entry is also verified by HMAC-SHA256 before decoding.
+    let mmap = unsafe { memmap2::MmapOptions::new().map(file).ok()? };
+    Some(Arc::new(PackMap(mmap)))
+}
+
+/// Returns a zero-copy [`CodeCacheBuffer`] referencing `located` inside `map`.
+pub(super) fn read_mapped(
+    map: &Arc<PackMap>,
+    code_start: u64,
+    located: Located,
+) -> Option<CodeCacheBuffer> {
+    let start = usize::try_from(code_start.checked_add(located.offset)?).ok()?;
+    let end = start.checked_add(usize::try_from(located.len).ok()?)?;
+    let backing: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::clone(map) as _;
+    CodeCacheBuffer::from_shared(backing, start..end)
+}
+
+/// Moves `temp` into `path`. On Windows, if `path` is still read-only mapped by live modules,
+/// moves the old file aside to a `.old` sibling first (permitted by NTFS with `FILE_SHARE_DELETE`)
+/// so the updated pack lands atomically without disturbing existing mappings.
+pub(super) fn replace_pack(temp: &Path, path: &Path) -> io::Result<()> {
+    match fs::rename(temp, path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let mut nonce = [0u8; 4];
+            let _ = getrandom::fill(&mut nonce);
+            let mut aside = path.as_os_str().to_owned();
+            aside.push(format!(
+                ".{}.{}.old",
+                std::process::id(),
+                crate::encoding::hex(&nonce)
+            ));
+            let aside = PathBuf::from(aside);
+            fs::rename(path, &aside)?;
+            match fs::rename(temp, path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&aside);
+                    Ok(())
+                }
+                Err(rename_err) => {
+                    let _ = fs::rename(&aside, path);
+                    Err(rename_err)
+                }
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
 
 /// What a pack starts with: the format's name and version. A larger number is not read.
 pub(super) const MAGIC: &[u8; 8] = b"VERVEPK\x02";
@@ -135,6 +211,20 @@ pub(super) fn read_code(file: &mut fs::File, code_start: u64, located: Located) 
     Some(code)
 }
 
+/// Reads an entry from an opened pack, using its read-only mapping when available.
+pub(super) fn read_entry(
+    mmap: Option<&Arc<PackMap>>,
+    file: Option<&mut fs::File>,
+    code_start: u64,
+    located: Located,
+) -> Option<CodeCacheBuffer> {
+    if let Some(mmap) = mmap {
+        read_mapped(mmap, code_start, located)
+    } else {
+        read_code(file?, code_start, located).map(CodeCacheBuffer::from)
+    }
+}
+
 /// The entries of a pack read whole, as far as its index holds, by key and in order.
 #[derive(Default)]
 pub(super) struct OnDisk<'a> {
@@ -192,4 +282,54 @@ pub(super) fn parse_pack(bytes: &[u8]) -> OnDisk<'_> {
         }
     }
     pack
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_pack_maps_read_only_and_can_be_replaced_while_mapped() {
+        let dir = std::env::temp_dir().join(format!("verve-pack-mmap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pack_path = dir.join("test.pack");
+        let temp_path = dir.join("test.pack.tmp");
+
+        let key_a: Key = [0x11; KEY_LEN];
+        let tag_a: Tag = [0x22; TAG_LEN];
+        let payload_a = vec![0xAB; (MMAP_THRESHOLD as usize) + 4096];
+
+        let mut writer = PackWriter::default();
+        writer.put(&key_a, &payload_a, &tag_a);
+        fs::write(&pack_path, writer.finish()).unwrap();
+
+        let mut file = fs::File::open(&pack_path).unwrap();
+        let (index, code_start) = read_index(&mut file).unwrap();
+        let mmap = map_pack(&file).expect("large pack should use read-only mmap");
+        let located = index[&key_a];
+        let buf = read_mapped(&mmap, code_start, located).unwrap();
+        assert_eq!(buf.as_slice(), payload_a.as_slice());
+
+        // Drop the pack's own handles while `buf` still keeps the read-only mapping alive,
+        // then replace the pack on disk (including on Windows where the file is still mapped).
+        drop(mmap);
+        drop(file);
+        let key_b: Key = [0x33; KEY_LEN];
+        let tag_b: Tag = [0x44; TAG_LEN];
+        let mut writer2 = PackWriter::default();
+        writer2.put(&key_b, b"updated-entry", &tag_b);
+        fs::write(&temp_path, writer2.finish()).unwrap();
+        replace_pack(&temp_path, &pack_path).unwrap();
+
+        // The live mapped buffer still reads its immutable bytes, while the new pack is on disk.
+        assert_eq!(buf.as_slice().len(), payload_a.len());
+        assert_eq!(buf.as_slice()[0], 0xAB);
+        let disk = fs::read(&pack_path).unwrap();
+        let parsed = parse_pack(&disk);
+        assert_eq!(parsed.entries[&key_b].0, b"updated-entry");
+
+        drop(buf);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

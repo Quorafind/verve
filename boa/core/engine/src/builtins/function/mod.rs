@@ -938,8 +938,8 @@ impl BuiltInFunctionObject {
             .ok_or_else(|| JsNativeError::typ().with_message("not a function"))?;
 
         let code = function.codeblock();
-        if let Some(code_points) = code.source_info().text_spanned().to_code_points() {
-            return Ok(JsString::from(code_points).into());
+        if let Some(source) = code.source_info().text_spanned().to_js_string() {
+            return Ok(source.into());
         }
 
         Ok(js_string!(

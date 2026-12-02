@@ -81,6 +81,9 @@ rand_core = "0.6"
 flate2 = "1"
 crc32fast = "1"
 brotli = "8"
+# Read-only memory-mapped code cache packs so large cached modules stay file-backed instead of
+# duplicating tens of megabytes into private heap memory.
+memmap2 = "0.9"
 # IndexedDB's databases, kept on disk as JSON.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

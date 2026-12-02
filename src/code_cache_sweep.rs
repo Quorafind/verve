@@ -56,6 +56,10 @@ fn sweep_with(dir: &Path, current: &Path, now: SystemTime, rules: Rules) {
         .filter_map(|entry| {
             let name = entry.file_name();
             let extension = Path::new(&name).extension()?.to_owned();
+            if extension == "old" {
+                let _ = fs::remove_file(entry.path());
+                return None;
+            }
             if extension != "pack" && extension != "seen" {
                 return None;
             }

@@ -13,6 +13,7 @@
 pub mod accelerator;
 #[cfg(feature = "alloc-trace")]
 pub mod alloc_trace;
+pub mod allocator;
 pub mod api;
 mod beat;
 mod files;

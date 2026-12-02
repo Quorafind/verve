@@ -22,7 +22,77 @@ use verve_electron::log::{attach_parent_console, redirect_stderr};
 #[global_allocator]
 static ALLOCATOR: verve_electron::alloc_trace::Counting = verve_electron::alloc_trace::Counting;
 
+#[cfg(all(
+    any(target_os = "windows", target_os = "macos"),
+    not(feature = "alloc-trace")
+))]
+#[global_allocator]
+static ALLOCATOR: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
+
+#[cfg(all(
+    any(target_os = "windows", target_os = "macos"),
+    not(feature = "alloc-trace")
+))]
+fn init_allocator() {
+    // Values from `mimalloc.h`'s `enum mi_option_e`.
+    const MI_OPTION_EAGER_COMMIT: std::ffi::c_int = 3;
+    const MI_OPTION_ABANDONED_PAGE_PURGE: std::ffi::c_int = 12;
+    const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+    const MI_OPTION_ARENA_PURGE_MULT: std::ffi::c_int = 24;
+
+    unsafe extern "C" {
+        fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+        fn mi_collect(force: bool);
+    }
+
+    fn purge() {
+        // SAFETY: `MiMalloc` is the active global allocator and `mi_collect` is a thread-safe
+        // mimalloc entry point that returns unused pages to the operating system.
+        unsafe {
+            mi_collect(true);
+        }
+    }
+
+    // SAFETY: `MiMalloc` is the active global allocator; `mi_option_set_default` updates defaults
+    // before worker threads start while still honoring explicit `MIMALLOC_*` env overrides.
+    // Disabling eager segment commit and enabling immediate/abandoned purging keeps Windows
+    // private commit close to actual live bytes instead of committing untouched 4 MiB segments.
+    unsafe {
+        mi_option_set_default(MI_OPTION_EAGER_COMMIT, 0);
+        mi_option_set_default(MI_OPTION_ABANDONED_PAGE_PURGE, 1);
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 0);
+        mi_option_set_default(MI_OPTION_ARENA_PURGE_MULT, 1);
+    }
+    verve_electron::allocator::register_purge(purge);
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "alloc-trace")))]
+fn init_allocator() {
+    fn purge() {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc extension that returns free pages to
+        // the kernel without invalidating any live allocations.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+    verve_electron::allocator::register_purge(purge);
+}
+
+#[cfg(not(all(
+    any(
+        target_os = "windows",
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ),
+    not(feature = "alloc-trace")
+)))]
+fn init_allocator() {}
+
 fn main() -> ExitCode {
+    init_allocator();
     verve_electron::trace::init();
     verve_electron::memtrace::init();
     let fuses = Fuses::embedded();

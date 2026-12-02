@@ -38,7 +38,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use boa_engine::Context;
+use boa_engine::{Context, code_cache::CodeCacheBuffer};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
@@ -54,7 +54,8 @@ const TAG_DOMAIN: &[u8] = b"verve code cache entry v1";
 const SETTLE: Duration = Duration::from_millis(100);
 
 use crate::code_cache_pack::{
-    Key, Located, MAX_PACK, PackWriter, Tag, parse_pack, read_code, read_index,
+    Key, Located, MAX_PACK, PackMap, PackWriter, Tag, map_pack, parse_pack, read_entry, read_index,
+    replace_pack,
 };
 
 /// The pack as this run knows it: what it opened, what it read, what it has to write.
@@ -65,6 +66,8 @@ pub(crate) struct Pack {
     /// The pack as it was when it was opened: a pack written since replaces the file, not what
     /// this handle reads.
     file: Option<fs::File>,
+    /// Read-only mapping of `file` for large packs so cached modules stay file-backed.
+    mmap: Option<std::sync::Arc<PackMap>>,
     /// Where the code of the pack's entries starts in it.
     code_start: u64,
     /// Each entry of the pack, checked when it is read.
@@ -220,7 +223,7 @@ impl CodeCache {
         name: &str,
         source: &str,
         global: u64,
-    ) -> Result<Option<Vec<u8>>, ()> {
+    ) -> Result<Option<CodeCacheBuffer>, ()> {
         let key = self.key(kind, name, source, global);
         let mut state = self.state.borrow_mut();
         if !state.opened {
@@ -231,6 +234,7 @@ impl CodeCache {
                 // Eviction judges recent use by this time; if it cannot be set, this run just does
                 // not count as a use.
                 let _ = file.set_modified(std::time::SystemTime::now());
+                state.mmap = map_pack(&file);
                 state.index = index;
                 state.code_start = code_start;
                 state.file = Some(file);
@@ -240,10 +244,11 @@ impl CodeCache {
             return Ok(None);
         };
         let code_start = state.code_start;
-        let file = state.file.as_mut().ok_or(())?;
-        let payload = read_code(file, code_start, located).ok_or(())?;
+        let pack = &mut *state;
+        let payload =
+            read_entry(pack.mmap.as_ref(), pack.file.as_mut(), code_start, located).ok_or(())?;
         // Constant time: how much of a forged tag matched says nothing.
-        self.mac(&key, &payload)
+        self.mac(&key, payload.as_slice())
             .verify_slice(&located.tag)
             .map_err(|_| ())?;
         state.used.insert(key);
@@ -302,15 +307,16 @@ impl CodeCache {
             out.put(key, payload, tag);
         }
         let used: Vec<Key> = state.used.iter().copied().collect();
+        let pack = &mut *state;
         for key in &used {
-            let code_start = state.code_start;
-            let from_opened = state.index.get(key).copied().and_then(|located| {
-                let file = state.file.as_mut()?;
-                let payload = read_code(file, code_start, located)?;
-                authentic(key, &payload, &located.tag).then_some((payload, located.tag))
+            let code_start = pack.code_start;
+            let from_opened = pack.index.get(key).copied().and_then(|located| {
+                let payload =
+                    read_entry(pack.mmap.as_ref(), pack.file.as_mut(), code_start, located)?;
+                authentic(key, payload.as_slice(), &located.tag).then_some((payload, located.tag))
             });
             if let Some((payload, tag)) = from_opened {
-                out.put(key, &payload, &tag);
+                out.put(key, payload.as_slice(), &tag);
             } else if let Some((payload, tag)) = on_disk.entries.get(key)
                 && authentic(key, payload, tag)
             {
@@ -325,6 +331,8 @@ impl CodeCache {
                 out.put(key, payload, tag);
             }
         }
+        state.mmap = None;
+        state.file = None;
         // A write that fails (another process has the pack open, the disk is full, the rename is
         // refused) is no error: the entries stay in `pending` for the next flush, and this one
         // neither retries nor bothers the caller.
@@ -407,7 +415,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut file = inheriting_file(&temp)?;
         file.write_all(bytes)?;
         drop(file);
-        fs::rename(&temp, path)
+        replace_pack(&temp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
