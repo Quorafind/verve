@@ -1,0 +1,191 @@
+name: Verve CLI release
+
+# Builds the standalone `verve` CLI (Node.js & TypeScript alternative) with Cranelift JIT
+# across six platforms, runs the Node showcase self-test suite on native runners, packs
+# platform archives + `verve-showcase-pack.zip` + `SHASUMS256.txt`, and creates a Draft
+# GitHub Release when triggered by a `v*` tag push.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading 'v' (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    name: Resolve release metadata
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      is_tag: ${{ steps.resolve.outputs.is_tag }}
+    steps:
+      - name: Validate and resolve version
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            version="${REF_NAME#v}"
+            is_tag="true"
+          else
+            version="${INPUT_VERSION#v}"
+            is_tag="false"
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::version must be valid SemVer (e.g. 0.1.0), got '$version'"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$is_tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.platform }}-${{ matrix.arch }}
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: win32, arch: x64, runner: windows-latest, target: x86_64-pc-windows-msvc, exe: verve.exe, ext: zip, smoke: true }
+          - { platform: win32, arch: arm64, runner: windows-latest, target: aarch64-pc-windows-msvc, exe: verve.exe, ext: zip, smoke: false }
+          - { platform: darwin, arch: arm64, runner: macos-14, target: aarch64-apple-darwin, exe: verve, ext: tar.gz, smoke: true }
+          - { platform: darwin, arch: x64, runner: macos-14, target: x86_64-apple-darwin, exe: verve, ext: tar.gz, smoke: true }
+          - { platform: linux, arch: x64, runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, exe: verve, ext: tar.gz, smoke: true }
+          - { platform: linux, arch: arm64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, exe: verve, ext: tar.gz, smoke: true }
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      ARCHIVE: verve-v${{ needs.meta.outputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.ext }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install Rosetta (macOS x64 on arm64 runner)
+        if: matrix.platform == 'darwin' && matrix.arch == 'x64'
+        run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
+      - name: Build verve CLI (with JIT)
+        shell: bash
+        run: cargo build --locked --release --bin verve --features jit --target ${{ matrix.target }}
+      - name: Sign ad hoc with allow-jit (macOS)
+        if: matrix.platform == 'darwin'
+        run: |
+          codesign --force --options runtime --entitlements ci/macos/allow-jit.entitlements --sign - "target/${{ matrix.target }}/release/verve"
+          codesign --verify --strict --verbose=2 "target/${{ matrix.target }}/release/verve"
+      - name: Report binary size
+        shell: bash
+        run: |
+          size=$(wc -c < "target/${{ matrix.target }}/release/${{ matrix.exe }}")
+          echo "verve (${{ matrix.platform }}-${{ matrix.arch }}): $size bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Smoke & showcase verification
+        if: matrix.smoke
+        shell: bash
+        run: |
+          exe="target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          "$exe" --version
+          "$exe" install --help
+          "$exe" run -A examples/showcase/node/run-all.mjs "$exe"
+      - name: Stage archive files
+        shell: bash
+        run: |
+          mkdir -p stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "stage/${{ matrix.exe }}"
+          cp LICENSE-MIT LICENSE-APACHE README.md README.zh-CN.md stage/
+      - name: Pack tar.gz (unix)
+        if: matrix.platform != 'win32'
+        run: tar -czf "$ARCHIVE" -C stage .
+      - name: Pack zip (windows)
+        if: matrix.platform == 'win32'
+        shell: pwsh
+        run: Compress-Archive -Path stage/* -DestinationPath "$env:ARCHIVE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.platform }}-${{ matrix.arch }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  package:
+    name: Build checksums & showcase pack
+    needs: [meta, build]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: assets
+          merge-multiple: true
+      - name: Build showcase self-test pack
+        run: |
+          node examples/showcase/build-packs.mjs --out showcase-pack
+          (cd showcase-pack && zip -r ../assets/verve-showcase-pack.zip .)
+      - name: Generate SHASUMS256.txt
+        run: |
+          cd assets
+          sha256sum --binary verve-v* verve-showcase-pack.zip > SHASUMS256.txt
+          cat SHASUMS256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verve-release-assets
+          path: |
+            assets/verve-v*
+            assets/verve-showcase-pack.zip
+            assets/SHASUMS256.txt
+
+  draft-release:
+    name: Create Draft GitHub Release
+    needs: [meta, package]
+    if: needs.meta.outputs.is_tag == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.meta.outputs.tag }}
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verve-release-assets
+          path: release-assets
+      - name: Create or update Draft Release
+        run: |
+          notes=$(cat <<EOF
+          ## Verve CLI v${VERSION}
+
+          Lightweight pure-Rust JavaScript & TypeScript runtime targeting Node 22 + Web API compatibility, with zero-config \`.ts\` execution, built-in \`verve install\`, zero-trust permission sandbox, Cranelift JIT, and persistent bytecode caching.
+
+          ### Included Assets
+          - Six-platform \`verve\` CLI archives (\`verve-v${VERSION}-<platform>-<arch>.zip|.tar.gz\`)
+          - \`verve-showcase-pack.zip\` — ready-to-run Node.js CLI & Electron \`.asar\` self-test scenarios
+          - \`SHASUMS256.txt\`
+
+          ### Quick Try
+          \`\`\`sh
+          verve --version
+          verve run -A examples/showcase/node/run-all.mjs verve
+          \`\`\`
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber release-assets/*
+          else
+            gh release create "$TAG" --draft --title "Verve v${VERSION}" --notes "$notes" release-assets/*
+          fi
