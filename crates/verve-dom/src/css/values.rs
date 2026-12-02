@@ -795,7 +795,7 @@ hr, legend, menu, dir, dialog, search, hgroup, center, optgroup { display: block
 head, script, style, template, title, meta, link, base, noscript, datalist, param, area { display: none }
 [hidden] { display: none }
 li { display: list-item }
-table { display: table; border-collapse: separate; border-spacing: 2px }
+table { display: table; border-collapse: separate; border-spacing: 2px; text-align: initial }
 caption { display: table-caption; text-align: center }
 thead { display: table-header-group }
 tbody { display: table-row-group }
@@ -843,7 +843,7 @@ a:any-link { color: #0000ee; text-decoration: underline; cursor: pointer }
 mark { background-color: yellow; color: black }
 hr { border: 1px inset; margin-block: 0.5em }
 button { cursor: default }
-center { text-align: center }
+center { text-align: -webkit-center }
 input[type=hidden] { display: none }
 input, select, textarea, button { font-size: 13.3333px; font-family: Arial; font-weight: 400; font-style: normal; line-height: normal; color: #000; letter-spacing: normal; word-spacing: normal; text-align: start; text-indent: 0; text-transform: none; margin: 0 }
 input { padding: 1px 2px; border: 2px inset #767676; background-color: #fff; white-space: pre }

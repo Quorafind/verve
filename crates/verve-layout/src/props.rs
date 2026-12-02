@@ -642,7 +642,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     }
     let mut style = taffy::Style::default();
     box_model(&mut reader, &mut style, display, position, float);
-    item_alignment(&reader, &mut style);
+    item_alignment(&reader, &mut style, display);
     flex(&mut reader, &mut style);
     let is_grid = matches!(display, Display::Grid | Display::InlineGrid);
     if is_grid {
@@ -845,6 +845,13 @@ fn box_model(
         Display::None | Display::TableColumn => taffy::Display::None,
         _ => taffy::Display::Block,
     };
+    style.item_is_table = display == Display::Table;
+    style.text_align = match reader.text("text-align").map(str::trim) {
+        Some("-webkit-center" | "-moz-center") => taffy::TextAlign::LegacyCenter,
+        Some("-webkit-left" | "-moz-left") => taffy::TextAlign::LegacyLeft,
+        Some("-webkit-right" | "-moz-right") => taffy::TextAlign::LegacyRight,
+        _ => taffy::TextAlign::Auto,
+    };
     style.box_sizing = if reader.text_or("box-sizing", "content-box") == "border-box" {
         BoxSizing::BorderBox
     } else {
@@ -986,12 +993,20 @@ fn spacing(reader: &mut Reader, style: &mut taffy::Style) {
 }
 
 /// `align-*` and `justify-*`.
-fn item_alignment(reader: &Reader, style: &mut taffy::Style) {
+fn item_alignment(reader: &Reader, style: &mut taffy::Style, display: Display) {
     style.align_items = reader.text("align-items").and_then(item_align);
     style.align_self = reader.text("align-self").and_then(item_align);
     style.justify_items = reader.text("justify-items").and_then(item_align);
     style.justify_self = reader.text("justify-self").and_then(item_align);
     style.align_content = reader.text("align-content").and_then(content_align);
+    if display == Display::TableCell && style.align_content.is_none() {
+        style.align_content = match reader.text("vertical-align").map(str::trim) {
+            Some("top") => Some(AlignContent::START),
+            Some("middle") => Some(AlignContent::CENTER),
+            Some("bottom") => Some(AlignContent::END),
+            _ => None,
+        };
+    }
     style.justify_content = reader.text("justify-content").and_then(content_align);
 }
 

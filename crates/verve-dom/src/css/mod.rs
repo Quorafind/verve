@@ -57,6 +57,7 @@ mod cascade;
 mod color;
 mod counters;
 mod easing;
+mod hints;
 mod interpolate;
 mod layer;
 mod logical;

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::ROOT_FONT_SIZE;
 use super::boxes::Boxes;
 use super::calc::length;
+use super::hints;
 use super::layer::{History, Place};
 use super::logical::{LOGICAL, is_pair, maybe_logical, physical};
 use super::post::{Memo, compute_font_size, compute_math, normalize_colors};
@@ -45,6 +46,8 @@ pub(super) enum Precedence {
     UserAgent,
     /// The user's normal declarations.
     User,
+    /// HTML presentational attribute hints (CSS Cascading 4 §6.4.4).
+    Presentational,
     /// Normal author declarations of an inner tree reaching out (`:host`, `::slotted`).
     InnerAuthor,
     /// Normal author declarations.
@@ -651,6 +654,16 @@ pub(super) struct Rank {
 }
 
 impl Rank {
+    /// HTML presentational attribute hints: above user-agent defaults, below any author rule.
+    fn presentational(order: usize) -> Self {
+        Self {
+            precedence: Precedence::Presentational,
+            layer: 0,
+            specificity: (0, 0, 0),
+            order,
+        }
+    }
+
     /// The inline style's: over every rule of its precedence.
     fn inline(important: bool) -> Self {
         Self {
@@ -709,6 +722,8 @@ struct Shared {
     rules: Vec<(Rank, usize)>,
     /// Short inline declarations, by value.
     inline: Vec<(String, String, bool)>,
+    /// HTML presentational hint declarations, by value.
+    hints: Vec<(String, String)>,
     root: bool,
     hidden: bool,
     revert: bool,
@@ -774,6 +789,35 @@ impl<'a> Walk<'a> {
         }
     }
 
+    fn shared_key(
+        &self,
+        inherited: &Arc<Style>,
+        rules: &[(Rank, &Declaration)],
+        inline: &[Declaration],
+        hints: &[Declaration],
+        cascading: Cascading,
+    ) -> Option<Shared> {
+        (inline.len() + hints.len() <= MAX_SHARED_INLINE).then(|| Shared {
+            parent: Arc::as_ptr(inherited) as usize,
+            rules: rules
+                .iter()
+                .map(|(rank, declaration)| (*rank, std::ptr::from_ref(*declaration) as usize))
+                .collect(),
+            inline: inline
+                .iter()
+                .map(|d| (d.name.clone(), d.value.clone(), d.important))
+                .collect(),
+            hints: hints
+                .iter()
+                .map(|d| (d.name.clone(), d.value.clone()))
+                .collect(),
+            root: cascading.root,
+            hidden: cascading.hidden,
+            revert: cascading.revert,
+            root_font_size: self.root_font_size.to_bits(),
+        })
+    }
+
     /// The style of one node from what it `inherited`, with those of its `wanted` parts.
     fn styled(&mut self, id: NodeId, inherited: &Arc<Style>, wanted: Parts) -> Styled {
         let Some(node) = self.dom.get(id).filter(|node| node.is_element()) else {
@@ -784,6 +828,7 @@ impl<'a> Walk<'a> {
             };
         };
         let inline = inline_declarations(node);
+        let hints = hints::presentational(self.dom, id, node);
         let styler = self.styler;
         profile::element();
         let want_parts = !matches!(wanted, Parts::No);
@@ -799,22 +844,7 @@ impl<'a> Walk<'a> {
             revert: styler.revert_layer || inline.iter().any(says_revert_layer),
         };
         let lookup = profile::time(Phase::SharedLookup);
-        let shared = (inline.len() <= MAX_SHARED_INLINE).then(|| Shared {
-            parent: Arc::as_ptr(inherited) as usize,
-            rules: matched
-                .element
-                .iter()
-                .map(|(rank, declaration)| (*rank, std::ptr::from_ref(*declaration) as usize))
-                .collect(),
-            inline: inline
-                .iter()
-                .map(|d| (d.name.clone(), d.value.clone(), d.important))
-                .collect(),
-            root,
-            hidden: cascading.hidden,
-            revert: cascading.revert,
-            root_font_size: self.root_font_size.to_bits(),
-        });
+        let shared = self.shared_key(inherited, &matched.element, &inline, &hints, cascading);
         let found = shared.as_ref().and_then(|key| self.shared.get(key));
         drop(lookup);
         let style = if let Some((_, style, font_size)) = found {
@@ -823,7 +853,13 @@ impl<'a> Walk<'a> {
             }
             Arc::clone(style)
         } else {
-            if !inline.is_empty() {
+            if !hints.is_empty() || !inline.is_empty() {
+                matched.element.extend(
+                    hints
+                        .iter()
+                        .enumerate()
+                        .map(|(i, declaration)| (Rank::presentational(i), declaration)),
+                );
                 matched.element.extend(
                     inline
                         .iter()
