@@ -16,6 +16,8 @@ verve = { path = "../..", default-features = false, features = ["wasm"] }
 verve-dom = { path = "../verve-dom" }
 # The boxes of a page: laid out on its own thread, and the display list the shell draws.
 verve-layout = { path = "../verve-layout" }
+# Shared Electron-free page engine glue: layout bridge, async images, input protocol, purge hook.
+verve-page = { path = "../verve-page" }
 boa_engine = { version = "=0.22.0", default-features = false, features = ["annex-b"] }
 # The collector's `Trace`, for the native state IPC keeps in the engine's objects.
 boa_gc = "=0.22.0"

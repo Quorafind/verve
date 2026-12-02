@@ -28,7 +28,7 @@ const SLOWEST_BLINK: Duration = Duration::from_millis(100);
 
 /// The frames of an animated picture, or `None` when `bytes` are not one (a still picture, or
 /// not a picture at all).
-pub(crate) fn animated(bytes: &[u8]) -> Option<ImageFrames> {
+pub fn animated(bytes: &[u8]) -> Option<ImageFrames> {
     let frames = match image::guess_format(bytes).ok()? {
         ImageFormat::Gif => {
             let decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
@@ -105,8 +105,7 @@ fn gif_loops(bytes: &[u8]) -> u32 {
     }
 }
 
-/// How many times an APNG plays: the `num_plays` of its `acTL` chunk (0 is for ever). Observed in
-/// Electron 39.8.10: `num_plays` 1 and 2 play once and twice.
+/// How many times an APNG plays: the `num_plays` of its `acTL` chunk (0 is for ever).
 fn apng_loops(bytes: &[u8]) -> u32 {
     let Some(at) = bytes.windows(4).position(|window| window == b"acTL") else {
         return 0;
@@ -117,8 +116,7 @@ fn apng_loops(bytes: &[u8]) -> u32 {
 }
 
 /// How many times an animated WebP plays: the loop count in its `ANIM` chunk, 2 bytes little
-/// endian after the 4 of the background colour (0 is for ever). Observed in Electron 39.8.10:
-/// loop counts 1 and 2 play once and twice.
+/// endian after the 4 of the background colour (0 is for ever).
 fn webp_loops(bytes: &[u8]) -> u32 {
     let Some(at) = bytes.windows(4).position(|window| window == b"ANIM") else {
         return 0;
@@ -135,7 +133,7 @@ fn shown_for(delay: Duration) -> Duration {
 
 /// The frame of `frames` shown `elapsed` after it appeared, and how long until another one is
 /// (`None` when it never changes again: a picture of one frame, or one that has played out).
-pub(crate) fn frame_at(frames: &ImageFrames, elapsed: Duration) -> (u32, Option<Duration>) {
+pub fn frame_at(frames: &ImageFrames, elapsed: Duration) -> (u32, Option<Duration>) {
     let total: Duration = frames.frames.iter().map(|(_, d)| shown_for(*d)).sum();
     if frames.frames.len() < 2 || total.is_zero() {
         return (0, None);
