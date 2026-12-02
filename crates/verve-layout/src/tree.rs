@@ -682,6 +682,7 @@ impl Builder<'_> {
                         let _tag = verve::alloc_tag::scope(verve::alloc_tag::IFC);
                         Ifc::new(self.measurer.clone(), parts)
                     };
+                    ifc.box_index = index;
                     ifc.intrinsic = self.boxes[index].props.intrinsic;
                     taffy.new_leaf_with_context(style, ifc)
                 }

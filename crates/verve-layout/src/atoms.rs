@@ -9,26 +9,80 @@
 //! differs from the one its atoms were sized for, they are sized again, deepest first, until the
 //! numbers stop moving.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use taffy::{
     AvailableSpace, CompactLength, Dimension, LengthPercentage, LengthPercentageAuto, Size,
 };
 
-use crate::inline::{Atom, Fragment};
-use crate::props::BaselineRule;
+use crate::inline::{Atom, Fragment, RoomFit};
+use crate::props::{BaselineRule, Display};
 use crate::tree::BoxTree;
 
-/// Whether a box takes the width it is offered rather than the width its content wants: it has a
-/// width of its own, or it is a block in flow, which stretches. Taffy offers a block the width it
-/// will end up with as a definite space, and the lines have to be broken at that width.
-fn fills_room(style: &taffy::Style) -> bool {
-    let tag = style.size.width.into_raw().tag();
-    tag == CompactLength::LENGTH_TAG
-        || tag == CompactLength::PERCENT_TAG
-        || (style.display == taffy::Display::Block
-            && style.float == taffy::Float::None
-            && style.position != taffy::Position::Absolute)
+/// Classifies one box's width determinacy (`is_definite`) and how its inline leaf resolves
+/// `AvailableSpace::Definite` from its style and its layout parent's state.
+fn classify_box_fit(
+    style: &taffy::Style,
+    display: Display,
+    atomic: bool,
+    is_solo_root: bool,
+    parent_definite: bool,
+    parent_display: Option<Display>,
+    parent_style: Option<&taffy::Style>,
+) -> (bool, RoomFit) {
+    let parent_flex_or_grid =
+        parent_display.is_some_and(|d| d.is_flex_or_grid() || d == Display::Table);
+    let is_col_flex_item = parent_style.is_some_and(|ps| {
+        ps.display == taffy::Display::Flex
+            && matches!(
+                ps.flex_direction,
+                taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse
+            )
+    });
+    let col_flex_stretched = is_col_flex_item
+        && !style.margin.left.is_auto()
+        && !style.margin.right.is_auto()
+        && matches!(
+            style
+                .align_self
+                .or_else(|| parent_style.and_then(|ps| ps.align_items)),
+            None | Some(taffy::AlignItems::STRETCH)
+        );
+    let width_tag = style.size.width.into_raw().tag();
+    let is_definite = if width_tag == CompactLength::LENGTH_TAG {
+        true
+    } else if width_tag == CompactLength::PERCENT_TAG {
+        parent_definite && (!parent_flex_or_grid || col_flex_stretched)
+    } else if style.position == taffy::Position::Absolute {
+        parent_definite && !style.inset.left.is_auto() && !style.inset.right.is_auto()
+    } else if is_solo_root
+        || style.float != taffy::Float::None
+        || atomic
+        || display == Display::Table
+    {
+        false
+    } else if parent_flex_or_grid {
+        col_flex_stretched && parent_definite
+    } else {
+        parent_definite
+    };
+    let fit = if is_definite {
+        RoomFit::Fill
+    } else if matches!(
+        style.display,
+        taffy::Display::Block | taffy::Display::FlowRoot
+    ) && style.float == taffy::Float::None
+        && style.position != taffy::Position::Absolute
+        && !atomic
+        && !is_solo_root
+        && (!is_col_flex_item || col_flex_stretched)
+    {
+        RoomFit::ShrinkWidthWrapRoom
+    } else {
+        RoomFit::ShrinkBoth
+    };
+    (is_definite, fit)
 }
 
 /// Whether any of the sizes that `resolve_percentages` reads is a percentage.
@@ -137,13 +191,18 @@ impl BoxTree {
             width: AvailableSpace::Definite(width),
             height: AvailableSpace::Definite(height),
         };
+        let fits = self.room_fits();
         // A layout that fails leaves every box where it was; the previous result stays.
         let _ = self.taffy.compute_layout_with_measure(
             self.root,
             space,
-            |known, available, _, context, style| {
+            |known, available, _, context, _| {
                 context.map_or(Size::ZERO, |ifc| {
-                    ifc.measure(known, available, fills_room(style))
+                    let fit = fits
+                        .get(ifc.box_index)
+                        .copied()
+                        .unwrap_or(RoomFit::ShrinkBoth);
+                    ifc.measure(known, available, fit)
                 })
             },
         );
@@ -160,15 +219,116 @@ impl BoxTree {
             self.dirty_below(index);
         }
         let _ = self.taffy.mark_dirty(node);
+        if self.boxes[index].children.is_empty() {
+            let solo_fit = self
+                .taffy
+                .style(node)
+                .ok()
+                .map_or(RoomFit::ShrinkBoth, |style| {
+                    classify_box_fit(
+                        style,
+                        self.boxes[index].props.display,
+                        self.boxes[index].atomic,
+                        true,
+                        false,
+                        None,
+                        None,
+                    )
+                    .1
+                });
+            let _ = self.taffy.compute_layout_with_measure(
+                node,
+                space,
+                |known, available, _, context, _| {
+                    context.map_or(Size::ZERO, |ifc| ifc.measure(known, available, solo_fit))
+                },
+            );
+            return;
+        }
+        let fits = self.subtree_room_fits(index);
         let _ = self.taffy.compute_layout_with_measure(
             node,
             space,
-            |known, available, _, context, style| {
+            |known, available, _, context, _| {
                 context.map_or(Size::ZERO, |ifc| {
-                    ifc.measure(known, available, fills_room(style))
+                    let fit = fits
+                        .get(&ifc.box_index)
+                        .copied()
+                        .unwrap_or(RoomFit::ShrinkBoth);
+                    ifc.measure(known, available, fit)
                 })
             },
         );
+    }
+
+    /// Classifies [`RoomFit`] for every box in topological order (parents always precede children).
+    fn room_fits(&self) -> Vec<RoomFit> {
+        let count = self.boxes.len();
+        let mut definite = vec![false; count];
+        let mut fits = vec![RoomFit::ShrinkBoth; count];
+        for (index, node) in self.boxes.iter().enumerate() {
+            let Ok(style) = self.taffy.style(node.taffy) else {
+                continue;
+            };
+            let parent = node.parent;
+            let parent_definite = parent.is_none_or(|p| definite[p]);
+            let parent_display = parent.map(|p| self.boxes[p].props.display);
+            let parent_style = parent.and_then(|p| self.taffy.style(self.boxes[p].taffy).ok());
+            let (is_def, fit) = classify_box_fit(
+                style,
+                node.props.display,
+                node.atomic,
+                false,
+                parent_definite,
+                parent_display,
+                parent_style,
+            );
+            definite[index] = is_def;
+            fits[index] = fit;
+        }
+        fits
+    }
+
+    /// Classifies [`RoomFit`] for `root` and its non-atomic descendants in O(subtree) time.
+    fn subtree_room_fits(&self, root: usize) -> HashMap<usize, RoomFit> {
+        let mut order = vec![root];
+        let mut cursor = 0;
+        while cursor < order.len() {
+            let at = order[cursor];
+            cursor += 1;
+            for &child in &self.boxes[at].children {
+                if !self.boxes[child].atomic {
+                    order.push(child);
+                }
+            }
+        }
+        order.sort_unstable();
+        let mut definite = HashMap::with_capacity(order.len());
+        let mut fits = HashMap::with_capacity(order.len());
+        for index in order {
+            let node = &self.boxes[index];
+            let Ok(style) = self.taffy.style(node.taffy) else {
+                continue;
+            };
+            let is_solo_root = index == root;
+            let parent = (!is_solo_root).then_some(node.parent).flatten();
+            let parent_definite =
+                parent.is_some_and(|p| definite.get(&p).copied().unwrap_or(false));
+            let parent_display = parent.map(|p| self.boxes[p].props.display);
+            let parent_style = parent.and_then(|p| self.taffy.style(self.boxes[p].taffy).ok());
+            let (is_def, fit) = classify_box_fit(
+                style,
+                node.props.display,
+                node.atomic,
+                is_solo_root,
+                parent_definite,
+                parent_display,
+                parent_style,
+            );
+            definite.insert(index, is_def);
+            fits.insert(index, fit);
+        }
+        fits
     }
 
     fn subtree_has_float(&self, index: usize) -> bool {

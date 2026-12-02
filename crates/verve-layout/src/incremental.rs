@@ -637,6 +637,7 @@ fn install_one_reread(
     dirty: &mut HashSet<usize>,
 ) {
     let mut ifc = Ifc::new(measurer.clone(), parts);
+    ifc.box_index = index;
     ifc.intrinsic = props.intrinsic;
     let taffy = tree.boxes[index].taffy;
     if let Some(old) = tree.taffy.get_node_context(taffy)

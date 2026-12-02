@@ -160,9 +160,24 @@ impl Atom {
     }
 }
 
+/// How a leaf holding inline content resolves a definite available width from taffy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RoomFit {
+    /// Width is fixed by the box or its containing-block chain: take `room` and wrap at `room`.
+    Fill,
+    /// In-flow block inside a shrink-to-fit ancestor: report fit-content width while probing, and
+    /// wrap height at `room` (the resolved width passed during final layout).
+    ShrinkWidthWrapRoom,
+    /// Shrink-to-fit leaf itself (float, out-of-flow, atomic inline, non-stretched flex item):
+    /// both width and height come from its fit-content width.
+    ShrinkBoth,
+}
+
 /// An inline formatting context.
 pub(crate) struct Ifc {
     pub node: NodeId,
+    /// Index of the box in `BoxTree::boxes` that owns this formatting context.
+    pub(crate) box_index: usize,
     pub root: Arc<TextStyle>,
     pub items: Vec<Item>,
     pub spans: Vec<Span>,
@@ -196,6 +211,7 @@ impl Ifc {
         let chunks = chunks::build(&parts.items, &parts.spans, &parts.root);
         Self {
             node: parts.node,
+            box_index: 0,
             root: parts.root,
             items: parts.items,
             spans: parts.spans,
@@ -273,31 +289,45 @@ impl Ifc {
     }
 
     /// The content size taffy asks for: a width it knows, or the content's own, and the height
-    /// that width makes. `fills_room` says the box will be as wide as the room it is offered.
+    /// that width makes. `fit` tells whether a definite room is the box's fixed width or only an
+    /// upper bound for shrink-to-fit sizing.
     pub(crate) fn measure(
         &mut self,
         known: Size<Option<f32>>,
         available: Size<AvailableSpace>,
-        fills_room: bool,
+        fit: RoomFit,
     ) -> Size<f32> {
-        let width = known
-            .width
-            .or(self.intrinsic[0])
-            .unwrap_or_else(|| match available.width {
-                AvailableSpace::MinContent => self.min_content(),
-                AvailableSpace::MaxContent => self.max_content(),
+        let (width, layout_width) = match known.width.or(self.intrinsic[0]) {
+            Some(width) => (width, width),
+            None => match available.width {
+                AvailableSpace::MinContent => {
+                    let width = self.min_content();
+                    (width, width)
+                }
+                AvailableSpace::MaxContent => {
+                    let width = self.max_content();
+                    (width, width)
+                }
                 // A box that fills the room takes all of it, even when a word is wider (it breaks
                 // there with `overflow-wrap`); one that shrinks to fit never gets narrower than
                 // its longest unbreakable run.
-                AvailableSpace::Definite(room) if fills_room => room,
-                AvailableSpace::Definite(room) => {
-                    self.max_content().min(room).max(self.min_content())
-                }
-            });
+                AvailableSpace::Definite(room) => match fit {
+                    RoomFit::Fill => (room, room),
+                    RoomFit::ShrinkWidthWrapRoom => {
+                        let width = self.max_content().min(room).max(self.min_content());
+                        (width, room)
+                    }
+                    RoomFit::ShrinkBoth => {
+                        let width = self.max_content().min(room).max(self.min_content());
+                        (width, width)
+                    }
+                },
+            },
+        };
         let height = known.height.or(self.intrinsic[1]).unwrap_or_else(|| {
             // A line box wider than the room is still laid out as wide as it is: only an
             // unbounded width makes the lines not wrap.
-            self.layout(width).height
+            self.layout(layout_width).height
         });
         Size { width, height }
     }
