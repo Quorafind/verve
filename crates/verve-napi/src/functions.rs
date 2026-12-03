@@ -11,7 +11,9 @@ use boa_engine::{
 };
 use boa_gc::{Finalize, Trace};
 
-use crate::env::{CallbackFrame, NapiEnv, napi_entry, napi_entry_no_cx, write_out};
+use crate::env::{
+    CallbackFrame, NapiEnv, napi_entry, napi_entry_basic, napi_entry_no_cx, write_out,
+};
 use crate::objects::apply_descriptor;
 use crate::sys::{
     NAPI_AUTO_LENGTH, napi_callback, napi_callback_info, napi_env, napi_function_expected,
@@ -267,7 +269,7 @@ pub unsafe extern "C" fn napi_get_cb_info(
     this_arg: *mut napi_value,
     data: *mut *mut c_void,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         let idx = cbinfo as usize;
         if idx == 0 {
             return napi_invalid_arg;

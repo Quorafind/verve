@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::{Mutex, OnceLock};
 
-use crate::sys::{napi_addon_register_func, napi_module};
+use crate::sys::{NODE_API_DEFAULT_MODULE_API_VERSION, napi_addon_register_func, napi_module};
 
 thread_local! {
     /// Captures a `napi_module*` passed to `napi_module_register` during `dlopen`/`LoadLibraryW`.
@@ -27,7 +27,12 @@ pub unsafe extern "C" fn napi_module_register(module: *mut napi_module) {
 /// initialized per isolate with its own `NapiEnv`.
 #[derive(Clone, Copy)]
 pub(crate) struct LoadedAddon {
+    /// The module's init function; `None` for a module that registered without one (Node:
+    /// "Module has no declared entry point.").
     pub(crate) register: napi_addon_register_func,
+    /// What `node_api_module_get_api_version_v1` answers, as the module says it: 8 for a module
+    /// without it or registered through `napi_module_register`.
+    pub(crate) api_version: i32,
 }
 
 // SAFETY: function pointers live in an unloaded-never dynamic library image valid for process life.
@@ -41,7 +46,8 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, LoadedAddon>> {
 }
 
 /// Loads (or retrieves from the process cache) a `.node` dynamic library and resolves its N-API
-/// registration entry point.
+/// registration entry point, in Node's order: a module that called `napi_module_register` while
+/// it loaded, else `napi_register_module_v1`, else Node's "did not self-register" error.
 pub(crate) fn load_library(path: &Path, flags: c_int) -> Result<LoadedAddon, String> {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Ok(guard) = cache().lock()
@@ -54,45 +60,36 @@ pub(crate) fn load_library(path: &Path, flags: c_int) -> Result<LoadedAddon, Str
     let lib = platform::open(&canonical, flags)?;
     let static_mod = PENDING_MODULE.with(|slot| slot.replace(std::ptr::null()));
 
-    let version_sym = platform::symbol(lib, b"node_api_module_get_api_version_v1\0");
-    let api_version = if let Some(ptr) = version_sym {
-        // SAFETY: `node_api_module_get_api_version_v1` has C signature `int32_t (*)(void)`.
-        let f: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(ptr) };
-        // SAFETY: symbol was resolved from the opened addon library with the standard N-API ABI.
-        unsafe { f() }
-    } else {
-        8
-    };
-    if api_version > crate::sys::NAPI_VERSION as i32 && api_version != i32::MAX {
-        return Err(format!(
-            "Module '{}' requires Node-API version {api_version}, but runtime supports up to {}",
-            canonical.display(),
-            crate::sys::NAPI_VERSION
-        ));
-    }
-
-    let register = if let Some(ptr) = platform::symbol(lib, b"napi_register_module_v1\0") {
+    let addon = if static_mod.is_null() {
+        let Some(ptr) = platform::symbol(lib, b"napi_register_module_v1\0") else {
+            return Err(format!(
+                "Module did not self-register: '{}'.",
+                path.display()
+            ));
+        };
         // SAFETY: `napi_register_module_v1` has C signature `napi_value (*)(napi_env, napi_value)`.
-        let f: unsafe extern "C" fn(
+        let register: unsafe extern "C" fn(
             crate::sys::napi_env,
             crate::sys::napi_value,
         ) -> crate::sys::napi_value = unsafe { std::mem::transmute(ptr) };
-        Some(f)
-    } else if !static_mod.is_null() {
-        // SAFETY: `static_mod` points to static storage registered by `napi_module_register`.
-        unsafe { (*static_mod).nm_register_func }
+        let version_sym = platform::symbol(lib, b"node_api_module_get_api_version_v1\0");
+        let api_version = version_sym.map_or(NODE_API_DEFAULT_MODULE_API_VERSION, |ptr| {
+            // SAFETY: `node_api_module_get_api_version_v1` has C signature `int32_t (*)(void)`.
+            let f: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(ptr) };
+            // SAFETY: symbol resolved from the opened addon library with the standard N-API ABI.
+            unsafe { f() }
+        });
+        LoadedAddon {
+            register: Some(register),
+            api_version,
+        }
     } else {
-        None
+        LoadedAddon {
+            // SAFETY: `static_mod` points to static storage registered by `napi_module_register`.
+            register: unsafe { (*static_mod).nm_register_func },
+            api_version: NODE_API_DEFAULT_MODULE_API_VERSION,
+        }
     };
-
-    if register.is_none() {
-        return Err(format!(
-            "Module '{}' did not self-register via napi_register_module_v1 or napi_module_register",
-            canonical.display()
-        ));
-    }
-
-    let addon = LoadedAddon { register };
     if let Ok(mut guard) = cache().lock() {
         guard.insert(canonical, addon);
     }

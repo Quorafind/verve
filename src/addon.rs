@@ -86,6 +86,27 @@ pub(crate) fn poll(context: &mut Context) -> bool {
     false
 }
 
+/// Runs, right after `gc()` collected, the N-API finalizers Node calls from the collector.
+pub(crate) fn collected(context: &mut Context) {
+    #[cfg(feature = "napi")]
+    {
+        let state = crate::shared(context).addon.inner.borrow().clone();
+        if let Some(state) = state {
+            state.collected(context);
+        }
+    }
+    #[cfg(not(feature = "napi"))]
+    let _ = context;
+}
+
+/// `--force-node-api-uncaught-exceptions-policy`, for every addon this process loads.
+pub(crate) fn set_force_uncaught_exceptions_policy(on: bool) {
+    #[cfg(feature = "napi")]
+    verve_napi::set_force_uncaught_exceptions_policy(on);
+    #[cfg(not(feature = "napi"))]
+    let _ = on;
+}
+
 /// Returns whether any ref'd N-API async work or threadsafe function keeps this isolate alive.
 pub(crate) fn has_active(context: &Context) -> bool {
     #[cfg(feature = "napi")]

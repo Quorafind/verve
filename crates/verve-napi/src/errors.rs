@@ -318,6 +318,37 @@ pub unsafe extern "C" fn napi_fatal_exception(env: napi_env, err: napi_value) ->
     })
 }
 
+/// Node's `OnFatalError`: prints `FATAL ERROR: <location> <message>` (`FATAL ERROR: <message>`
+/// without a location) to stderr and ends the process as Node's `ABORT()` does.
+pub(crate) fn fatal(location: Option<&str>, message: &str) -> ! {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    let _ = match location {
+        Some(location) => writeln!(err, "FATAL ERROR: {location} {message}"),
+        None => writeln!(err, "FATAL ERROR: {message}"),
+    };
+    let _ = err.flush();
+    drop(err);
+    abort_process()
+}
+
+/// Ends the process at once, as Node's `ABORT_NO_BACKTRACE` on Windows: `_exit(134)`, the code
+/// Node's tests take for an abort there (`ExitCode::kAbort`).
+#[cfg(windows)]
+fn abort_process() -> ! {
+    unsafe extern "C" {
+        fn _exit(code: std::ffi::c_int) -> !;
+    }
+    // SAFETY: the C runtime's `_exit` takes any code and does not return.
+    unsafe { _exit(134) }
+}
+
+/// Ends the process at once, as Node's `ABORT_NO_BACKTRACE` elsewhere: `abort()`.
+#[cfg(not(windows))]
+fn abort_process() -> ! {
+    std::process::abort()
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_fatal_error(
     location: *const c_char,
@@ -333,6 +364,6 @@ pub unsafe extern "C" fn napi_fatal_error(
     let msg = unsafe { read_c_bytes(message, message_len) }
         .map(|b| String::from_utf8_lossy(b).into_owned())
         .unwrap_or_default();
-    eprintln!("FATAL ERROR: {loc}: {msg}");
-    std::process::abort();
+    // Node always passes the location on, so an empty one still leaves its space.
+    fatal(Some(&loc), &msg)
 }

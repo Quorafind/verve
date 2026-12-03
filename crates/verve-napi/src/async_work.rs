@@ -11,7 +11,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use boa_engine::{Context, JsValue};
 
 use crate::env::{
-    AsyncCleanupHook, CleanupHook, EnvAsyncBridge, NapiEnv, napi_entry, napi_entry_no_cx, write_out,
+    AsyncCleanupHook, CleanupHook, EnvAsyncBridge, NapiEnv, napi_entry, napi_entry_basic,
+    napi_entry_no_cx, write_out,
 };
 use crate::sys::{
     napi_async_cleanup_hook, napi_async_cleanup_hook_handle, napi_async_complete_callback,
@@ -235,7 +236,7 @@ pub unsafe extern "C" fn napi_queue_async_work(
     env: napi_env,
     work: napi_async_work,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         let id = work as usize;
         let Some(inner) = e.async_works.borrow().get(&id).cloned() else {
             return napi_invalid_arg;
@@ -273,7 +274,7 @@ pub unsafe extern "C" fn napi_cancel_async_work(
     env: napi_env,
     work: napi_async_work,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         let id = work as usize;
         let Some(inner) = e.async_works.borrow().get(&id).cloned() else {
             return napi_invalid_arg;
@@ -384,6 +385,9 @@ pub unsafe extern "C" fn napi_make_callback(
     })
 }
 
+// Node checks only the env for the two callback-scope calls, so an experimental module's
+// collector-time finalizer may make them there; here they take the checked entry and count as
+// calls that may affect the collector: closing a scope runs the microtasks, which is JavaScript.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_open_callback_scope(
     env: napi_env,
@@ -430,7 +434,7 @@ pub unsafe extern "C" fn napi_add_env_cleanup_hook(
     fun: napi_cleanup_hook,
     arg: *mut c_void,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         if fun.is_none() {
             return napi_invalid_arg;
         }
@@ -451,7 +455,7 @@ pub unsafe extern "C" fn napi_remove_env_cleanup_hook(
     fun: napi_cleanup_hook,
     arg: *mut c_void,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         if fun.is_none() {
             return napi_invalid_arg;
         }
@@ -472,7 +476,7 @@ pub unsafe extern "C" fn napi_add_async_cleanup_hook(
     arg: *mut c_void,
     remove_handle: *mut napi_async_cleanup_hook_handle,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         if hook.is_none() {
             return napi_invalid_arg;
         }
@@ -505,7 +509,7 @@ pub unsafe extern "C" fn napi_adjust_external_memory(
     change_in_bytes: i64,
     result: *mut i64,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         let next = e.external_memory.get().saturating_add(change_in_bytes);
         e.external_memory.set(next);
         // SAFETY: `write_out` checks null before writing.
@@ -518,7 +522,7 @@ pub unsafe extern "C" fn napi_get_uv_event_loop(
     env: napi_env,
     r#loop: *mut *mut c_void,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         if !r#loop.is_null() {
             // SAFETY: checked non-null.
             unsafe { *r#loop = null_mut() };

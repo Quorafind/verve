@@ -10,7 +10,8 @@ use boa_engine::{JsBigInt, JsData, JsNativeError, JsObject, JsSymbol, JsValue};
 use boa_gc::{Finalize, Trace};
 
 use crate::env::{
-    NapiEnv, RefSlot, TypeTagEntry, WrapEntry, napi_entry, napi_entry_no_cx, write_out,
+    NapiEnv, RefSlot, TypeTagEntry, WrapEntry, napi_entry, napi_entry_basic, napi_entry_no_cx,
+    write_out,
 };
 use crate::objects::expect_object;
 use crate::sys::{
@@ -44,7 +45,7 @@ pub unsafe extern "C" fn napi_create_external(
     napi_entry(env, false, |e, _cx| {
         let obj = JsObject::from_proto_and_data(None, ExternalData { data });
         if finalize_cb.is_some() {
-            e.register_finalizer(&obj, data, finalize_hint, finalize_cb);
+            e.register_finalizer(&obj, data, finalize_hint, finalize_cb, true);
         }
         let handle = e.alloc_value(obj.into());
         // SAFETY: `write_out` checks null before writing.
@@ -103,7 +104,7 @@ pub unsafe extern "C" fn napi_wrap(
         }
         let finalizer_id = finalize_cb
             .is_some()
-            .then(|| e.register_finalizer(&obj, native_object, finalize_hint, finalize_cb));
+            .then(|| e.register_finalizer(&obj, native_object, finalize_hint, finalize_cb, true));
         e.wraps.borrow_mut().insert(
             id,
             WrapEntry {
@@ -198,7 +199,7 @@ pub unsafe extern "C" fn napi_add_finalizer(
         let Ok(obj) = expect_object(e, js_object, cx) else {
             return e.last_error.borrow().error_code.max(napi_invalid_arg);
         };
-        e.register_finalizer(&obj, finalize_data, finalize_hint, finalize_cb);
+        e.register_finalizer(&obj, finalize_data, finalize_hint, finalize_cb, true);
         if !result.is_null() {
             let r = e.create_ref(obj.into(), 0);
             // SAFETY: checked non-null.
@@ -224,6 +225,11 @@ pub unsafe extern "C" fn napi_create_reference(
         if result.is_null() {
             return napi_invalid_arg;
         }
+        // A module built for an API version below 10 may only refer to objects, functions and
+        // symbols, as in Node.
+        if e.api_version < 10 && !val.is_object() && !val.is_symbol() {
+            return napi_invalid_arg;
+        }
         let r = e.create_ref(val, initial_refcount);
         // SAFETY: checked non-null.
         unsafe { *result = r };
@@ -233,7 +239,7 @@ pub unsafe extern "C" fn napi_create_reference(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_delete_reference(env: napi_env, r#ref: napi_ref) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         let id = r#ref as usize;
         if id == 0 {
             return napi_invalid_arg;
@@ -260,12 +266,9 @@ pub unsafe extern "C" fn napi_reference_ref(
                 *count = count.saturating_add(1);
                 *count
             }
-            RefSlot::WeakObject { weak } => {
-                if let Some(obj) = weak.upgrade() {
-                    *slot = RefSlot::Strong {
-                        value: obj.into(),
-                        count: 1,
-                    };
+            RefSlot::Weak(weak) => {
+                if let Some(value) = weak.upgrade() {
+                    *slot = RefSlot::Strong { value, count: 1 };
                     1
                 } else {
                     *slot = RefSlot::Dead;
@@ -302,17 +305,11 @@ pub unsafe extern "C" fn napi_reference_unref(
                 *count -= 1;
                 let next = *count;
                 if next == 0 {
-                    *slot = if let Some(obj) = value.as_object() {
-                        RefSlot::WeakObject {
-                            weak: obj.downgrade(),
-                        }
-                    } else {
-                        RefSlot::Dead
-                    };
+                    *slot = RefSlot::weak(value);
                 }
                 next
             }
-            RefSlot::WeakObject { .. } | RefSlot::Dead => return napi_generic_failure,
+            RefSlot::Weak(_) | RefSlot::Dead => return napi_generic_failure,
         };
         if !result.is_null() {
             // SAFETY: checked non-null.
@@ -340,13 +337,12 @@ pub unsafe extern "C" fn napi_get_reference_value(
             };
             match slot {
                 RefSlot::Strong { value, .. } => Some(value.clone()),
-                RefSlot::WeakObject { weak } => {
-                    if let Some(obj) = weak.upgrade() {
-                        Some(obj.into())
-                    } else {
+                RefSlot::Weak(weak) => {
+                    let value = weak.upgrade();
+                    if value.is_none() {
                         *slot = RefSlot::Dead;
-                        None
                     }
+                    value
                 }
                 RefSlot::Dead => None,
             }
@@ -370,7 +366,7 @@ pub unsafe extern "C" fn napi_set_instance_data(
     finalize_cb: napi_finalize,
     finalize_hint: *mut c_void,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         let prev = e.instance_data.replace((data, finalize_hint, finalize_cb));
         if let (prev_data, prev_hint, Some(prev_cb)) = prev {
             e.posted_finalizers
@@ -386,7 +382,7 @@ pub unsafe extern "C" fn napi_get_instance_data(
     env: napi_env,
     data: *mut *mut c_void,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         let (ptr, _, _) = e.instance_data.get();
         // SAFETY: `write_out` checks null before writing.
         unsafe { write_out(data, ptr) }
