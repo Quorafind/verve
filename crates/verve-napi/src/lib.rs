@@ -14,6 +14,7 @@ mod objects;
 mod objects_ext;
 pub mod sys;
 mod tsfn;
+mod v10;
 mod values;
 
 use std::cell::RefCell;
@@ -24,6 +25,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use boa_engine::object::builtins::JsArrayBuffer;
 use boa_engine::{Context, JsError, JsNativeError, JsObject, JsResult, JsValue, js_string};
 
 use crate::env::NapiEnv;
@@ -37,6 +39,8 @@ pub struct HostCallbacks {
     pub report_exception: fn(&mut Context, JsValue),
     /// Creates a Node `Buffer` instance from owned bytes.
     pub make_buffer: fn(&mut Context, Vec<u8>) -> JsResult<JsValue>,
+    /// Wraps an existing `JsArrayBuffer` (including zero-copy external buffers) as a Node `Buffer`.
+    pub make_buffer_from_ab: fn(&mut Context, JsArrayBuffer) -> JsResult<JsValue>,
     /// Checks whether a JS value is a Node `Buffer`.
     pub is_buffer: fn(&JsValue, &mut Context) -> bool,
 }
@@ -101,7 +105,9 @@ impl NapiState {
             );
             return Err(JsError::from_opaque(err.into()));
         };
+        let filename = path.to_string_lossy().into_owned();
         let env_box = Box::pin(NapiEnv::new(
+            filename,
             Arc::clone(&self.host),
             Arc::clone(&self.active_refs),
         ));
@@ -182,6 +188,13 @@ impl NapiState {
 /// Keeps all exported `napi_*` / `node_api_*` symbols referenced so linkers pulling from the
 /// static `rlib` never omit an object file before applying the export list.
 pub fn force_link_symbols() {
+    force_link_p0();
+    force_link_p1();
+    force_link_p2();
+    force_link_p3();
+}
+
+fn force_link_p0() {
     let table: &[*const c_void] = &[
         loader::napi_module_register as *const c_void,
         values::napi_get_version as *const c_void,
@@ -260,8 +273,6 @@ pub fn force_link_symbols() {
         functions::napi_run_script as *const c_void,
     ];
     std::hint::black_box(table);
-    force_link_p1();
-    force_link_p2();
 }
 
 fn force_link_p1() {
@@ -344,6 +355,20 @@ fn force_link_p2() {
         tsfn::napi_release_threadsafe_function as *const c_void,
         tsfn::napi_ref_threadsafe_function as *const c_void,
         tsfn::napi_unref_threadsafe_function as *const c_void,
+    ];
+    std::hint::black_box(table);
+}
+
+fn force_link_p3() {
+    let table: &[*const c_void] = &[
+        v10::node_api_symbol_for as *const c_void,
+        v10::node_api_create_property_key_utf8 as *const c_void,
+        v10::node_api_create_property_key_latin1 as *const c_void,
+        v10::node_api_create_property_key_utf16 as *const c_void,
+        v10::node_api_post_finalizer as *const c_void,
+        v10::node_api_create_external_string_latin1 as *const c_void,
+        v10::node_api_create_external_string_utf16 as *const c_void,
+        v10::node_api_get_module_file_name as *const c_void,
     ];
     std::hint::black_box(table);
 }

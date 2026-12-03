@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 
 use boa_engine::builtins::typed_array::TypedArrayKind;
-use boa_engine::object::builtins::{AlignedVec, JsArray, JsArrayBuffer, JsDataView, JsTypedArray};
+use boa_engine::object::builtins::{JsArray, JsArrayBuffer, JsDataView, JsTypedArray};
 use boa_engine::{Context, JsObject, JsValue};
 
 use crate::env::{napi_entry, write_out};
@@ -143,15 +143,11 @@ pub unsafe extern "C" fn napi_create_external_arraybuffer(
         if byte_length > 0 && external_data.is_null() {
             return napi_invalid_arg;
         }
-        let block = if byte_length == 0 {
-            AlignedVec::new(0)
-        } else {
-            // SAFETY: caller guarantees `external_data` points to `byte_length` readable bytes.
-            let slice =
-                unsafe { std::slice::from_raw_parts(external_data.cast::<u8>(), byte_length) };
-            AlignedVec::from_slice(0, slice)
-        };
-        let ab = match JsArrayBuffer::from_byte_block(block, cx) {
+        // SAFETY: caller guarantees `external_data` remains valid for `byte_length` bytes until
+        // `finalize_cb` runs (or env shutdown).
+        let ab = match unsafe {
+            JsArrayBuffer::from_external(external_data.cast::<u8>(), byte_length, cx)
+        } {
             Ok(ab) => ab,
             Err(err) => return e.catch_js_error(err, cx),
         };
@@ -619,20 +615,21 @@ pub unsafe extern "C" fn napi_create_external_buffer(
         if length > 0 && data.is_null() {
             return napi_invalid_arg;
         }
-        let bytes = if length == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: caller guarantees `data` points to `length` readable bytes.
-            unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length).to_vec() }
+        // SAFETY: caller guarantees `data` remains valid for `length` bytes until `finalize_cb`
+        // runs (or env shutdown).
+        let ab = match unsafe { JsArrayBuffer::from_external(data.cast::<u8>(), length, cx) } {
+            Ok(ab) => ab,
+            Err(err) => return e.catch_js_error(err, cx),
         };
-        let buf = match (e.host.make_buffer)(cx, bytes) {
+        let ab_obj: JsObject = ab.clone().into();
+        let buf = match (e.host.make_buffer_from_ab)(cx, ab) {
             Ok(v) => v,
             Err(err) => return e.catch_js_error(err, cx),
         };
-        if finalize_cb.is_some()
-            && let Some(obj) = buf.as_object()
-        {
-            e.register_finalizer(&obj, data, finalize_hint, finalize_cb);
+        // Attach the finalizer to the backing `ArrayBuffer` so `buf.subarray(...)` views keep the
+        // external memory alive even after the original `Buffer` wrapper is collected.
+        if finalize_cb.is_some() {
+            e.register_finalizer(&ab_obj, data, finalize_hint, finalize_cb);
         }
         let handle = e.alloc_value(buf);
         // SAFETY: `write_out` checks null before writing.

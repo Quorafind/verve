@@ -135,4 +135,10 @@ V8/NAN C++ API 模块；libuv API；WASI；为单个模块写专门的兼容补�
 
 ## 状态
 
-（实现者完成后填写）
+已完成（阶段 A / B / C / D 全部交付）：
+
+- 新增 `crates/verve-napi` 实现 Node-API v10 全部 P0/P1/P2/P3 C ABI（导出符号见 `crates/verve-napi/exports/napi.def`，支持现代 `napi_register_module_v1` / `node_api_module_get_api_version_v1` 与老式静态构造器 `napi_module_register`，跨平台 Windows `/DEF:`、Linux `--dynamic-list`、macOS `-exported_symbols_list`）；
+- 为 `boa` 扩展零拷贝外部 `ArrayBuffer`（`JsArrayBuffer::from_external`，见 `boa/SU.md`），支持 `napi_create_external_arraybuffer` 与 `napi_create_external_buffer` 双向零拷贝共享并在 GC 后于主事件循环安全执行终结器；
+- 内核 `verve` 通过默认开启的 `napi` feature 接入 `src/addon.rs`、`Permissions::addon`、`require('./x.node')`、`process.dlopen`、`--allow-addons` / `-A` / `--no-addons`、`process.permission.has('addon')`、`app.asar` VFS 物化以及事件循环保活与退出清理；
+- `verve-electron` 主进程与非沙箱 `nodeIntegration`/preload 渲染器已启用 `addon: true`（沙箱渲染器保持 `false`），`verve-gpui/build.rs` 已为 `electron` 二进制导出全部 Node-API 符号；
+- 已通过真实编译的 C `.node` 集成测试套件（`crates/verve-napi/tests/addon_p0.rs`、`addon_p1.rs`、`addon_p2.rs`、`addon_p3.rs` 及 `tests/napi.rs`）。
