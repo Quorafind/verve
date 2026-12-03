@@ -127,6 +127,7 @@ pub(crate) fn install_classes(context: &mut Context, options: &Options) -> JsRes
     bind::fetch::install(context)?;
     load::install(context)?;
     bind::platform::install(context)?;
+    bind::mse::install(context)?;
     bind::permissions::install(context)?;
     bind::observers::install(context)?;
     bind::xhr::install(context)?;

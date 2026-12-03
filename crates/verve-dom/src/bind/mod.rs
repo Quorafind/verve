@@ -24,6 +24,7 @@ pub mod fonts;
 mod geometry;
 pub mod iframe;
 pub mod live;
+pub mod mse;
 pub mod navigation;
 pub mod node;
 mod node_subtypes;

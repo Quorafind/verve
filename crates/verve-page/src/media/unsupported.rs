@@ -33,9 +33,27 @@ impl MediaBackend for UnsupportedMedia {
 
     fn submit(&mut self, command: MediaCommand, _source: Option<MediaByteSource>) {
         let update = match command.kind {
-            MediaCommandKind::Load { .. } => Some(MediaUpdate::Error {
-                code: 4,
-                message: "MEDIA_ELEMENT_ERROR: Format error".into(),
+            MediaCommandKind::Load { .. } | MediaCommandKind::LoadMse { .. } => {
+                Some(MediaUpdate::Error {
+                    code: 4,
+                    message: "MEDIA_ELEMENT_ERROR: Format error".into(),
+                })
+            }
+            MediaCommandKind::MseAppendBuffer {
+                source_id,
+                buffer_id,
+                ..
+            }
+            | MediaCommandKind::MseRemoveRange {
+                source_id,
+                buffer_id,
+                ..
+            } => Some(MediaUpdate::MseBufferError {
+                source_id,
+                buffer_id,
+                request_id: command.request_id,
+                kind: verve_dom::MseErrorKind::NotSupported,
+                message: "MSE is not supported by this backend".into(),
             }),
             MediaCommandKind::Play => Some(MediaUpdate::CommandFailed {
                 request_id: command.request_id,
