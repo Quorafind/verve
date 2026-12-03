@@ -463,7 +463,7 @@ pub(crate) fn format(path: &Path, source: &str, context: &mut Context) -> JsResu
         Some(false) => return Ok(Format::CommonJs(None)),
         None => {}
     }
-    match crate::code_cache_load::script(&wrapper(source), &source_path_of(&clean(path)), context) {
+    match crate::code_cache_load::script(&wrapper(source), &clean(path), context) {
         Ok(script) => {
             crate::timing::keep_compiled(&clean(path));
             Ok(Format::CommonJs(Some(script)))
@@ -473,13 +473,6 @@ pub(crate) fn format(path: &Path, source: &str, context: &mut Context) -> JsResu
         }
         Err(_) => Ok(Format::CommonJs(None)),
     }
-}
-
-/// The path a module's code is compiled against: its URL, as Node names it.
-fn source_path_of(path: &Path) -> PathBuf {
-    crate::esm_resolve::file_url(path)
-        .map(|url| PathBuf::from(url.as_str()))
-        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The CJS side of a synchronous CJS -> ESM -> CJS cycle cannot expose partial exports.
@@ -590,11 +583,7 @@ pub(crate) fn run_module_with(
             script.evaluate(context)?
         }
         None => {
-            let script = crate::code_cache_load::script(
-                &wrapper(source),
-                &source_path_of(filename),
-                context,
-            )?;
+            let script = crate::code_cache_load::script(&wrapper(source), filename, context)?;
             if let Some(timed) = timed.as_mut() {
                 timed.compiled_last();
             }
