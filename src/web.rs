@@ -65,6 +65,14 @@ pub(crate) fn structured_clone(
             .as_ref()
             .filter(|o| JsArrayBuffer::from_object((*o).clone()).is_ok())
         {
+            // Memory a native addon lent (Node-API external buffers) stays with it: Node marks
+            // such buffers untransferable.
+            if JsArrayBuffer::from_object(buffer.clone()).is_ok_and(|b| b.is_external()) {
+                return Err(clone_error_at(
+                    context,
+                    "Cannot transfer object of unsupported type.",
+                ));
+            }
             if moved.iter().any(|b| JsObject::equals(b, buffer)) {
                 return Err(clone_error_at(
                     context,

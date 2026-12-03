@@ -462,3 +462,34 @@ fn a_host_tree_carries_an_event_down_and_back_up_its_path() {
         ]
     );
 }
+
+/// A buffer over memory a native addon lent (Node-API's external buffers) may be copied but not
+/// transferred: Node marks it untransferable, so the transfer is a `DataCloneError` and the
+/// buffer keeps its memory.
+#[test]
+fn external_memory_is_not_transferred() {
+    let (_, mut rt) = runtime();
+    let memory: &'static mut [u8] = Box::leak(vec![1u8, 2, 3].into_boxed_slice());
+    let context = rt.context();
+    // SAFETY: the leaked memory lives for the rest of the process.
+    let external = unsafe {
+        boa_engine::object::builtins::JsArrayBuffer::from_external(memory.as_mut_ptr(), 3, context)
+    }
+    .expect("external buffer");
+    context
+        .global_object()
+        .set(boa_engine::js_string!("ext"), external, false, context)
+        .expect("set global");
+    let out = rt
+        .eval(
+            "let r; try { structuredClone(ext, { transfer: [ext] }); r = 'moved'; } \
+             catch (e) { r = `${e.name} ${e.code} ${e.message}`; } \
+             [r, ext.byteLength, structuredClone(ext).byteLength].join('|')",
+        )
+        .unwrap();
+    assert_eq!(
+        verve::print(&out),
+        "DataCloneError 25 Failed to execute 'structuredClone' on 'Window': Cannot transfer \
+         object of unsupported type.|3|3"
+    );
+}
