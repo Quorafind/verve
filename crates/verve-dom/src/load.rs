@@ -72,6 +72,7 @@ pub enum Destination {
     Module,
     Style,
     Image,
+    Media,
     Font,
     Icon,
     Fetch,
@@ -170,12 +171,14 @@ pub(crate) enum Wait {
     Fetch(JsFunction, JsFunction),
     /// A worker's script: the runtime's hook hears the text, or why there is none.
     Worker(verve::WorkerScript),
+    /// A host-initiated fetch (such as media byte-range loading) answered through a Rust callback.
+    Callback(Box<dyn FnOnce(LoadResult)>),
 }
 
 impl Wait {
     /// Whether `load` waits for it.
     fn holds_load(&self) -> bool {
-        !matches!(self, Wait::Fetch(..) | Wait::Worker(_))
+        !matches!(self, Wait::Fetch(..) | Wait::Worker(_) | Wait::Callback(_))
     }
 }
 
@@ -482,11 +485,47 @@ impl Document {
         state.load.parser = Some(parser);
     }
 
+    /// Fetches media bytes (optionally with an HTTP `Range: bytes=start-end` header) through the
+    /// document's own [`Loader`] or realm `fetch`, respecting sandbox permissions, cookies, and
+    /// custom protocols. `done` is invoked on the document thread during [`Document::pump_loads`].
+    pub fn fetch_media(
+        &self,
+        runtime: &mut verve::Runtime,
+        url: &str,
+        range: Option<(u64, u64)>,
+        done: Box<dyn FnOnce(LoadResult)>,
+    ) {
+        let base = self.state.borrow().base_url();
+        let Ok(parsed) = Url::parse(url).or_else(|_| base.join(url)) else {
+            let fallback = Url::parse("about:blank").expect("valid fallback url");
+            done(LoadResult::failed(fallback, -300, "ERR_INVALID_URL"));
+            return;
+        };
+        let mut headers = Vec::new();
+        if let Some((start, end)) = range {
+            headers.push(("Range".to_owned(), format!("bytes={start}-{end}")));
+            headers.push(("Accept-Encoding".to_owned(), "identity".to_owned()));
+        }
+        net::start_with_headers(
+            runtime.context(),
+            parsed,
+            Destination::Media,
+            headers,
+            Wait::Callback(done),
+        );
+    }
+
     /// Takes what has arrived and moves the page on as far as it can go. Answers whether
     /// anything happened. The embedder calls it on its beat, and while [`Document::is_loading`].
     pub fn pump_loads(&self, runtime: &mut verve::Runtime) -> bool {
         if !self.state.borrow().load.active {
-            return false;
+            let has_pending = !self.state.borrow().load.waiting.is_empty()
+                || !self.state.borrow().load.inbox.borrow().is_empty();
+            if !has_pending {
+                return false;
+            }
+            runtime.run_microtasks();
+            return self.deliver(runtime);
         }
         let mut did = false;
         loop {
@@ -591,6 +630,7 @@ impl Document {
             },
             Wait::Fetch(resolve, reject) => net::answer(runtime, resolve, reject, result),
             Wait::Worker(script) => script(worker_script(&self.state, result)),
+            Wait::Callback(done) => done(result),
         }
     }
 

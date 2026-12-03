@@ -452,6 +452,7 @@ mod tests {
             drop_effect: None,
             display_list: None,
             images: std::sync::Arc::default(),
+            videos: std::sync::Arc::default(),
             open_select: None,
         }
     }

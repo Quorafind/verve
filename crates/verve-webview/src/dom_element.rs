@@ -14,7 +14,7 @@ use gpui::{
     MouseUpEvent, Pixels, RenderImage, ScrollWheelEvent, StrikethroughStyle, Style, UnderlineStyle,
     Window, linear_color_stop, linear_gradient, point, px, size, transparent_black,
 };
-use verve_dom::Rect;
+use verve_dom::{NodeId, Rect};
 use verve_layout::{DecorationStyle, DisplayList, ImageKey, Rgba, VectorSpec, trace};
 
 use crate::cursor;
@@ -315,16 +315,7 @@ impl DomElement {
         });
         // Text, boxes and pictures are the many shapes of a page: the ones outside the window or
         // outside their own clip are not asked of the text system or uploaded to the atlas.
-        let seen = match &command.shape {
-            Shape::Glyphs { bounds, .. }
-            | Shape::Fill { bounds, .. }
-            | Shape::Border { bounds, .. } => Some(Some(*bounds)),
-            Shape::Picture {
-                bounds, visible, ..
-            } => Some(visible.intersection(bounds)),
-            _ => None,
-        };
-        if let Some(seen) = seen
+        if let Some(seen) = shape_seen(&command.shape)
             && !seen.is_some_and(|seen| self.shows(seen, command.clip, origin, window))
         {
             return;
@@ -363,6 +354,13 @@ impl DomElement {
                 origin,
                 window,
             ),
+            Shape::Video {
+                bounds,
+                visible,
+                radii,
+                node,
+                alpha,
+            } => self.video_picture(*bounds, *visible, *radii, (*node, *alpha), origin, window),
             Shape::Caret { bounds, color } => self.caret(*bounds, *color, list, origin, window),
             Shape::MaskBegin(_) | Shape::MaskEnd => {}
             Shape::Border {
@@ -380,16 +378,12 @@ impl DomElement {
                 spread,
                 color,
                 inset,
-            } => {
-                let shadow = gpui::BoxShadow {
-                    color: hsla(*color),
-                    offset: point(px(offset[0]), px(offset[1])),
-                    blur_radius: px(*blur),
-                    spread_radius: px(*spread),
-                    inset: *inset,
-                };
-                paint_shadow(in_window(origin, *bounds), *radii, shadow, window);
-            }
+            } => paint_shadow_shape(
+                in_window(origin, *bounds),
+                *radii,
+                (*offset, *blur, *spread, *color, *inset),
+                window,
+            ),
         });
     }
 
@@ -510,6 +504,29 @@ impl DomElement {
         );
     }
 
+    /// A live video frame from [`Pictures::video`], stretched over `bounds` and clipped to `visible`.
+    fn video_picture(
+        &self,
+        bounds: Rect,
+        visible: Rect,
+        radii: [f32; 4],
+        (node, alpha): (NodeId, f32),
+        origin: gpui::Point<Pixels>,
+        window: &mut Window,
+    ) {
+        let Some(picture) = self.state.borrow_mut().pictures.video(node, alpha) else {
+            return;
+        };
+        let _ = window.paint_image(
+            in_window(origin, visible),
+            in_window(origin, bounds),
+            corners(radii),
+            picture,
+            0,
+            false,
+        );
+    }
+
     /// The picture of a gradient the renderer asked the shell to rasterise, for the window's scale
     /// and the opacity it is shown with.
     fn picture(
@@ -525,8 +542,36 @@ impl DomElement {
     }
 }
 
+/// Returns the visible rectangle to cull a shape against the viewport, or `None` to skip culling.
+fn shape_seen(shape: &Shape) -> Option<Option<Rect>> {
+    match shape {
+        Shape::Glyphs { bounds, .. }
+        | Shape::Fill { bounds, .. }
+        | Shape::Border { bounds, .. } => Some(Some(*bounds)),
+        Shape::Picture {
+            bounds, visible, ..
+        }
+        | Shape::Video {
+            bounds, visible, ..
+        } => Some(visible.intersection(bounds)),
+        _ => None,
+    }
+}
+
 /// Draws one box shadow, inside the box or behind it.
-fn paint_shadow(at: Bounds<Pixels>, radii: [f32; 4], shadow: gpui::BoxShadow, window: &mut Window) {
+fn paint_shadow_shape(
+    at: Bounds<Pixels>,
+    radii: [f32; 4],
+    (offset, blur, spread, color, inset): ([f32; 2], f32, f32, Rgba, bool),
+    window: &mut Window,
+) {
+    let shadow = gpui::BoxShadow {
+        color: hsla(color),
+        offset: point(px(offset[0]), px(offset[1])),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+        inset,
+    };
     if shadow.inset {
         window.paint_inset_shadows(at, corners(radii), &[shadow]);
     } else {

@@ -434,6 +434,7 @@ impl Shell {
             }
             // The pictures first: the list that names them is drawn with them.
             window.show_images(view.images, cx);
+            window.show_videos(view.videos, cx);
             let list = view.display_list;
             self.inspectors
                 .page(window.contents, generation, view.update, list.clone(), cx);

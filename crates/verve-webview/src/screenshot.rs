@@ -18,6 +18,7 @@ use tiny_skia::{
 use verve_dom::canvas::{blur_pixels, unpremultiply};
 use verve_dom::{NodeId, Rect};
 use verve_layout::{DecorationStyle, DisplayList, ImageKey, ImageTable, Rgba, gradient_line};
+use verve_page::VideoFrameTable;
 
 use crate::plan::{self, Command, Paint as Fill, Shape};
 use crate::{masked, raster};
@@ -37,6 +38,25 @@ pub fn render(
 pub fn render_with(
     list: &DisplayList,
     images: &ImageTable,
+    size: (u32, u32),
+    background: Option<Rgba>,
+    offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+) -> Option<Pixmap> {
+    render_with_videos(
+        list,
+        images,
+        &VideoFrameTable::default(),
+        size,
+        background,
+        offset_of,
+    )
+}
+
+/// [`render_with`] with live video frames from [`VideoFrameTable`].
+pub fn render_with_videos(
+    list: &DisplayList,
+    images: &ImageTable,
+    videos: &VideoFrameTable,
     (width, height): (u32, u32),
     background: Option<Rgba>,
     offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
@@ -45,7 +65,7 @@ pub fn render_with(
     if let Some([r, g, b, a]) = background {
         picture.fill(Color::from_rgba(r, g, b, a)?);
     }
-    let mut painter = Painter::over(picture, list, images);
+    let mut painter = Painter::over(picture, list, images, videos);
     painter.run(&plan::plan(list, offset_of).commands);
     Some(painter.picture)
 }
@@ -86,10 +106,13 @@ pub(crate) struct Painter<'a> {
     pub(crate) picture: Pixmap,
     list: &'a DisplayList,
     images: &'a ImageTable,
+    videos: &'a VideoFrameTable,
     /// The page's pictures made into pixmaps so far, by key and frame.
     pages: Vec<((ImageKey, u32), Arc<Pixmap>)>,
     /// The SVG pictures drawn so far, by key and size.
     vectors: Vec<((ImageKey, u32, u32), Arc<Pixmap>)>,
+    /// Live video frames converted to premultiplied RGBA pixmaps so far, by DOM node.
+    video_pixmaps: Vec<(NodeId, Arc<Pixmap>)>,
     /// The gradients rasterised so far.
     rasters: Vec<(ImageKey, Pixmap)>,
     /// The mask of the clip the last shape was drawn under.
@@ -98,13 +121,20 @@ pub(crate) struct Painter<'a> {
 
 impl<'a> Painter<'a> {
     /// A painter drawing onto `picture`.
-    pub(crate) fn over(picture: Pixmap, list: &'a DisplayList, images: &'a ImageTable) -> Self {
+    pub(crate) fn over(
+        picture: Pixmap,
+        list: &'a DisplayList,
+        images: &'a ImageTable,
+        videos: &'a VideoFrameTable,
+    ) -> Self {
         Painter {
             picture,
             list,
             images,
+            videos,
             pages: Vec::new(),
             vectors: Default::default(),
+            video_pixmaps: Vec::new(),
             rasters: Default::default(),
             mask: None,
         }
@@ -119,6 +149,7 @@ impl<'a> Painter<'a> {
                 if let Some(baked) = masked::bake(
                     self.list,
                     self.images,
+                    self.videos,
                     &commands[at + 1..at + len],
                     mask,
                     1.,
@@ -215,6 +246,13 @@ impl<'a> Painter<'a> {
                 (*image, *frame, *alpha),
                 mask.as_ref(),
             ),
+            Shape::Video {
+                bounds,
+                visible,
+                radii,
+                node,
+                alpha,
+            } => self.video_picture(*bounds, *visible, *radii, (*node, *alpha), mask.as_ref()),
         }
     }
 
@@ -280,6 +318,33 @@ impl<'a> Painter<'a> {
         else {
             return;
         };
+        self.draw_pixmap(&pixmap, bounds, visible, radii, alpha, mask);
+    }
+
+    /// A live video frame stretched over `bounds` and cut to `visible`.
+    fn video_picture(
+        &mut self,
+        bounds: Rect,
+        visible: Rect,
+        radii: [f32; 4],
+        (node, alpha): (NodeId, f32),
+        mask: Option<&Mask>,
+    ) {
+        let Some(pixmap) = self.video_pixmap(node) else {
+            return;
+        };
+        self.draw_pixmap(&pixmap, bounds, visible, radii, alpha, mask);
+    }
+
+    fn draw_pixmap(
+        &mut self,
+        pixmap: &Pixmap,
+        bounds: Rect,
+        visible: Rect,
+        radii: [f32; 4],
+        alpha: f32,
+        mask: Option<&Mask>,
+    ) {
         // Only where the picture is: GPUI draws the part of `visible` inside `bounds`, and the
         // pad of the pattern must not stretch the picture's edge pixels into the rest.
         let Some(shown) = visible.intersection(&bounds) else {
@@ -290,7 +355,7 @@ impl<'a> Painter<'a> {
         };
         let paint = Paint {
             shader: Pattern::new(
-                Pixmap::as_ref(&pixmap),
+                Pixmap::as_ref(pixmap),
                 SpreadMode::Pad,
                 FilterQuality::Bilinear,
                 alpha,
@@ -313,6 +378,16 @@ impl<'a> Painter<'a> {
             Transform::identity(),
             mask,
         );
+    }
+
+    fn video_pixmap(&mut self, node: NodeId) -> Option<Arc<Pixmap>> {
+        if let Some((_, pixmap)) = self.video_pixmaps.iter().find(|(seen, _)| *seen == node) {
+            return Some(Arc::clone(pixmap));
+        }
+        let frame = self.videos.get(node)?;
+        let pixmap = Arc::new(bgra_to_pixmap(&frame.pixels, frame.width, frame.height)?);
+        self.video_pixmaps.push((node, Arc::clone(&pixmap)));
+        Some(pixmap)
     }
 
     /// The SVG under `key` rasterised to fill `bounds` (one pixel to a CSS pixel), made once.
@@ -352,14 +427,7 @@ impl<'a> Painter<'a> {
         }
         let frames = self.images.get(key)?;
         let (bytes, _) = frames.frames.get(frame as usize)?;
-        // The table is straight-alpha BGRA; tiny-skia wants premultiplied RGBA.
-        let mut rgba = bytes.to_vec();
-        for pixel in rgba.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
-        verve_dom::canvas::premultiply(&mut rgba);
-        let size = tiny_skia::IntSize::from_wh(frames.width, frames.height)?;
-        let pixmap = Arc::new(Pixmap::from_vec(rgba, size)?);
+        let pixmap = Arc::new(bgra_to_pixmap(bytes, frames.width, frames.height)?);
         self.pages.push(((key, frame), Arc::clone(&pixmap)));
         Some(pixmap)
     }
@@ -605,6 +673,17 @@ fn ring(bounds: Rect, radii: [f32; 4], [top, right, bottom, left]: [f32; 4]) -> 
     path.push_path(&rounded(bounds, radii)?);
     path.push_path(&rounded(inner, inside)?);
     path.finish()
+}
+
+/// Converts straight-alpha BGRA pixels into a tiny-skia premultiplied RGBA pixmap.
+fn bgra_to_pixmap(bytes: &[u8], width: u32, height: u32) -> Option<Pixmap> {
+    let mut rgba = bytes.to_vec();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    verve_dom::canvas::premultiply(&mut rgba);
+    let size = tiny_skia::IntSize::from_wh(width, height)?;
+    Pixmap::from_vec(rgba, size)
 }
 
 #[cfg(test)]
@@ -906,5 +985,44 @@ mod tests {
         assert_eq!(pixel(&picture, 5, 5), [255, 0, 0, 255]);
         assert_eq!(pixel(&picture, 19, 5), [255, 0, 0, 255]);
         assert_eq!(pixel(&picture, 21, 5), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_video_frame_is_drawn_from_video_table_without_changing_the_list() {
+        let page = list(vec![PaintItem::Video {
+            node: 42,
+            bounds: Rect::new(0., 0., 20., 10.),
+            clip: Rect::new(0., 0., 20., 10.),
+            fit: verve_layout::ObjectFit::Fill,
+        }]);
+        let table_of = |seq: u64, bgra: [u8; 4]| {
+            let frame = Arc::new(verve_page::VideoFrame {
+                seq,
+                width: 2,
+                height: 2,
+                pixels: Arc::from(bgra.repeat(4)),
+            });
+            VideoFrameTable::new([(42, frame)].into())
+        };
+        let first = render_with_videos(
+            &page,
+            &ImageTable::default(),
+            &table_of(1, [255, 0, 0, 255]),
+            (20, 10),
+            Some([1.; 4]),
+            &|_| None,
+        )
+        .expect("first frame");
+        assert_eq!(pixel(&first, 10, 5), [0, 0, 255, 255]);
+        let second = render_with_videos(
+            &page,
+            &ImageTable::default(),
+            &table_of(2, [0, 255, 0, 255]),
+            (20, 10),
+            Some([1.; 4]),
+            &|_| None,
+        )
+        .expect("second frame");
+        assert_eq!(pixel(&second, 10, 5), [0, 255, 0, 255]);
     }
 }

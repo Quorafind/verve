@@ -19,7 +19,7 @@ use gpui::{
 };
 use verve_dom::{NodeId, Rect, Snapshot};
 use verve_layout::{Cursor, DisplayList, Glides, ImageTable, TextMeasurer};
-use verve_page::{HoverNotice, PageInput as ToRendererInput, PointerKind};
+use verve_page::{HoverNotice, PageInput as ToRendererInput, PointerKind, VideoFrameTable};
 
 use crate::app_region::{self, AppRegion};
 use crate::dom_element::DomElement;
@@ -569,6 +569,12 @@ impl DomView {
         state.images = Arc::clone(&table);
         state.pictures.set_table(table);
         true
+    }
+
+    /// Updates the live video frame table without touching the display list or rebuilding the
+    /// paint plan. Returns `true` when any frame changed and the window should repaint.
+    pub fn show_videos(&mut self, table: Arc<VideoFrameTable>) -> bool {
+        self.state.borrow_mut().pictures.set_videos(table)
     }
 
     /// The pictures the window draws.

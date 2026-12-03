@@ -20,10 +20,11 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use gpui::RenderImage;
-use verve_dom::Rect;
+use verve_dom::{NodeId, Rect};
 use verve_layout::{
     DisplayList, ImageFrames, ImageKey, ImageTable, RasterSpec, VectorSpec, canvas_slot,
 };
+use verve_page::{VideoFrame, VideoFrameTable};
 
 use crate::plan::{Command, MaskPlan};
 use crate::raster;
@@ -35,9 +36,12 @@ pub(crate) struct Pictures {
     by_page: HashMap<ImageKey, (Arc<ImageFrames>, Picture)>,
     /// SVG pictures by key and the size in pixels they were drawn at.
     by_vector: HashMap<(ImageKey, u32, u32), Picture>,
+    /// Live video textures indexed by DOM `NodeId` and monotonic frame sequence number.
+    by_video: HashMap<NodeId, (u64, Picture)>,
     /// Mask groups made into pictures, by what they were made from, and whether a frame drew them.
     by_mask: HashMap<u64, (Option<Baked>, bool)>,
     table: Arc<ImageTable>,
+    videos: Arc<VideoFrameTable>,
     retired: Vec<Arc<RenderImage>>,
     /// What the window's pictures tell the memory trace, when a hook is registered.
     mem: Option<Box<dyn crate::hooks::MemorySink>>,
@@ -104,7 +108,13 @@ impl Pictures {
         // What a list makes is the same while its revision is; where the group is in the window
         // moves with the scrolling, which the revision does not say. The text of the group is not
         // part of the picture.
-        (list.revision, scale.to_bits(), Arc::as_ptr(&self.table)).hash(&mut hasher);
+        (
+            list.revision,
+            scale.to_bits(),
+            Arc::as_ptr(&self.table),
+            Arc::as_ptr(&self.videos),
+        )
+            .hash(&mut hasher);
         let mut place = |rect: Rect| {
             [rect.x, rect.y, rect.width, rect.height]
                 .map(f32::to_bits)
@@ -118,8 +128,8 @@ impl Pictures {
         group.len().hash(&mut hasher);
         let key = hasher.finish();
         let made = self.by_mask.entry(key).or_insert_with(|| {
-            let baked =
-                crate::masked::bake(list, &self.table, group, mask, scale).and_then(|baked| {
+            let baked = crate::masked::bake(list, &self.table, &self.videos, group, mask, scale)
+                .and_then(|baked| {
                     let (width, height) = (baked.pixmap.width(), baked.pixmap.height());
                     let mut bytes = baked.pixmap.take();
                     // Premultiplied RGBA to the straight-alpha BGRA of GPUI's sprites.
@@ -156,6 +166,55 @@ impl Pictures {
             }
         }
         self.table = table;
+    }
+
+    /// Updates the current video frame snapshot table without invalidating the display list or
+    /// layout plan. Returns `true` when any node's frame sequence changed or left the table.
+    pub(crate) fn set_videos(&mut self, table: Arc<VideoFrameTable>) -> bool {
+        if Arc::ptr_eq(&self.videos, &table) || self.videos.same_seqs(&table) {
+            return false;
+        }
+        let stale: Vec<NodeId> = self
+            .by_video
+            .iter()
+            .filter(|(node, (seq, _))| table.get(**node).is_none_or(|frame| frame.seq != *seq))
+            .map(|(node, _)| *node)
+            .collect();
+        for node in stale {
+            if let Some((_, mut picture)) = self.by_video.remove(&node) {
+                picture.give_up(&mut self.retired);
+            }
+        }
+        self.videos = table;
+        true
+    }
+
+    /// Returns the GPU sprite image for the latest video frame of `node` at `opacity`.
+    pub(crate) fn video(&mut self, node: NodeId, opacity: f32) -> Option<Arc<RenderImage>> {
+        let frame = Arc::clone(self.videos.get(node)?);
+        let stale = self
+            .by_video
+            .get(&node)
+            .is_some_and(|(seen_seq, _)| *seen_seq != frame.seq);
+        if stale && let Some((_, mut old)) = self.by_video.remove(&node) {
+            old.give_up(&mut self.retired);
+        }
+        let entry = match self.by_video.entry(node) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                let plain = Arc::new(video_picture(&frame)?);
+                slot.insert((
+                    frame.seq,
+                    Picture {
+                        plain,
+                        faded: None,
+                        drawn: false,
+                        idle: 0,
+                    },
+                ))
+            }
+        };
+        shown(&mut entry.1, opacity, &mut self.retired)
     }
 
     /// The picture under `key` for a place `pixels` wide and high (in window pixels), shown at
@@ -267,6 +326,8 @@ impl Pictures {
             .retain(|_, picture| picture.keep(retired, 0));
         // A drawing of a size or a text that a frame did not draw is no use to the next.
         self.by_vector.retain(|_, picture| picture.keep(retired, 0));
+        self.by_video
+            .retain(|_, (_, picture)| picture.keep(retired, 0));
         self.by_page
             .retain(|_, (_, picture)| picture.keep(retired, u32::MAX));
         let mut idle: Vec<(ImageKey, u32, usize)> = self
@@ -311,6 +372,7 @@ impl Pictures {
         let (gradients, gradient_bytes) = sum(&mut self.by_gradient.values());
         let (pages, page_bytes) = sum(&mut self.by_page.values().map(|(_, picture)| picture));
         let (vectors, vector_bytes) = sum(&mut self.by_vector.values());
+        let (videos, video_bytes) = sum(&mut self.by_video.values().map(|(_, picture)| picture));
         let retired: u64 = self
             .retired
             .iter()
@@ -323,6 +385,8 @@ impl Pictures {
             ("page_bytes", page_bytes),
             ("vectors", vectors),
             ("vector_bytes", vector_bytes),
+            ("videos", videos),
+            ("video_bytes", video_bytes),
             ("retired_bytes", retired),
         ]);
     }
@@ -343,6 +407,9 @@ impl Pictures {
         for (_, mut picture) in self.by_vector.drain() {
             picture.give_up(&mut self.retired);
         }
+        for (_, (_, mut picture)) in self.by_video.drain() {
+            picture.give_up(&mut self.retired);
+        }
         for (_, (baked, _)) in self.by_mask.drain() {
             if let Some(baked) = baked {
                 self.retired.push(baked.image);
@@ -351,8 +418,10 @@ impl Pictures {
         self.by_gradient.shrink_to_fit();
         self.by_page.shrink_to_fit();
         self.by_vector.shrink_to_fit();
+        self.by_video.shrink_to_fit();
         self.by_mask.shrink_to_fit();
         self.table = Arc::new(ImageTable::default());
+        self.videos = Arc::new(VideoFrameTable::default());
         for image in self.retired.drain(..) {
             let _ = window.drop_image(image);
         }
@@ -433,6 +502,12 @@ fn page_picture(frames: &ImageFrames) -> Option<RenderImage> {
         .collect();
     let all = all.filter(|all| !all.is_empty())?;
     Some(RenderImage::new(all))
+}
+
+/// Converts a single decoded straight-alpha BGRA video frame into a GPUI sprite image.
+fn video_picture(frame: &VideoFrame) -> Option<RenderImage> {
+    let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels.to_vec())?;
+    Some(RenderImage::new(vec![image::Frame::new(image)]))
 }
 
 /// `spec` drawn at `scale`, as straight-alpha BGRA.
@@ -646,5 +721,37 @@ mod tests {
         // One size at a time: the 8x4 one was given up when the 16x8 one was drawn.
         assert_eq!(pictures.take_retired().len(), 1);
         assert_eq!(pictures.by_vector.len(), 1);
+    }
+
+    #[test]
+    fn video_frames_replace_old_textures_immediately_without_leaking() {
+        let mut pictures = Pictures::default();
+        let frame_table = |seq: u64, b: u8| {
+            let frame = Arc::new(VideoFrame {
+                seq,
+                width: 2,
+                height: 2,
+                pixels: Arc::from([b, 0, 0, 255].repeat(4)),
+            });
+            Arc::new(VideoFrameTable::new([(7, frame)].into()))
+        };
+        assert!(pictures.set_videos(frame_table(1, 10)));
+        assert!(!pictures.set_videos(frame_table(1, 10)));
+        let first = pictures.video(7, 1.).expect("frame 1");
+        let again = pictures.video(7, 1.).expect("frame 1 cached");
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(pictures.take_retired().is_empty());
+
+        // New sequence number immediately retires the previous frame texture.
+        assert!(pictures.set_videos(frame_table(2, 20)));
+        assert_eq!(pictures.take_retired().len(), 1);
+        let second = pictures.video(7, 1.).expect("frame 2");
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(&bytes(&second)[..4], &[20, 0, 0, 255]);
+
+        // Removing the node from the table retires its texture immediately.
+        assert!(pictures.set_videos(Arc::new(VideoFrameTable::default())));
+        assert_eq!(pictures.take_retired().len(), 1);
+        assert!(pictures.by_video.is_empty());
     }
 }

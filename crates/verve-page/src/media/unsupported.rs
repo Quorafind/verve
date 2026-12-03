@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use verve_dom::NodeId;
 
-use super::{CanPlay, MediaBackend, MediaCommand, MediaCommandKind, MediaTypeCheck, MediaUpdate};
+use super::{
+    CanPlay, MediaBackend, MediaByteSource, MediaCommand, MediaCommandKind, MediaTypeCheck,
+    MediaUpdate,
+};
 
 /// 降级媒体后端（亦用于缺少 `mfplat.dll` 的 Windows N/KN 或未启用 `media` feature 的构建）。
 #[derive(Default)]
@@ -28,7 +31,7 @@ impl MediaBackend for UnsupportedMedia {
         Arc::new(|_| CanPlay::No)
     }
 
-    fn submit(&mut self, command: MediaCommand) {
+    fn submit(&mut self, command: MediaCommand, _source: Option<MediaByteSource>) {
         let update = match command.kind {
             MediaCommandKind::Load { .. } => Some(MediaUpdate::Error {
                 code: 4,
@@ -70,22 +73,25 @@ mod tests {
     fn load_fails_with_code_four_and_play_is_refused() {
         let mut backend = UnsupportedMedia::new();
         assert_eq!(backend.can_play_type("video/mp4"), CanPlay::No);
-        backend.submit(cmd(MediaCommandKind::Load {
-            src: "a.mp4".into(),
-            settings: MediaSettings::default(),
-        }));
+        backend.submit(
+            cmd(MediaCommandKind::Load {
+                src: "a.mp4".into(),
+                settings: MediaSettings::default(),
+            }),
+            None,
+        );
         let updates = backend.poll_updates();
         assert!(matches!(
             updates.as_slice(),
             [(3, 1, MediaUpdate::Error { code: 4, .. })]
         ));
-        backend.submit(cmd(MediaCommandKind::Play));
+        backend.submit(cmd(MediaCommandKind::Play), None);
         let updates = backend.poll_updates();
         assert!(matches!(
             updates.as_slice(),
             [(3, 1, MediaUpdate::CommandFailed { request_id: 9, .. })]
         ));
-        backend.submit(cmd(MediaCommandKind::Dispose));
+        backend.submit(cmd(MediaCommandKind::Dispose), None);
         assert!(backend.poll_updates().is_empty());
     }
 }

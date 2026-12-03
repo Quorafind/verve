@@ -1094,17 +1094,37 @@ fn paints_only(before: &verve_dom::css::Style, after: &verve_dom::css::Style) ->
         .all(|name| name.as_str() == "color" || Impact::of(name) <= Impact::Paint)
 }
 
-/// Whether what is drawn on the canvases that are on show is what it was: a canvas draws a
-/// frame the document committed, which is a new generation of its pixels and nothing on its node.
-/// (Nothing of `media` is read: a video's frames are the shell's.)
+/// Whether canvases and live `<video>` surface availability/dimensions are unchanged.
+/// Video `current_time`/`paused`/`buffered` updates intentionally do NOT invalidate layout so
+/// playback frames flow through the separate `VideoFrameTable` without rebuilding `DisplayList`.
 fn same_surfaces(old: &Snapshot, new: &Snapshot, shown: &mut dyn FnMut(NodeId) -> bool) -> bool {
-    old.canvases.len() == new.canvases.len()
+    let same_canvases = old.canvases.len() == new.canvases.len()
         && new.canvases.iter().all(|(node, after)| {
             old.canvases.get(node).is_some_and(|before| {
                 (before.generation, before.width, before.height)
                     == (after.generation, after.width, after.height)
             }) || !shown(*node)
-        })
+        });
+    if !same_canvases {
+        return false;
+    }
+    let video_surface = |snap: &Snapshot, node: NodeId| {
+        snap.media
+            .get(&node)
+            .filter(|m| m.ready_state >= 2 && m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+    };
+    let mut media_unchanged = new
+        .media
+        .keys()
+        .all(|&node| video_surface(old, node) == video_surface(new, node) || !shown(node));
+    if media_unchanged {
+        media_unchanged = old
+            .media
+            .keys()
+            .all(|&node| video_surface(old, node) == video_surface(new, node) || !shown(node));
+    }
+    media_unchanged
 }
 
 /// The props the boxes `looks` have now, if each is its old props but for how it looks.

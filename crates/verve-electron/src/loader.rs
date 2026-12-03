@@ -169,6 +169,7 @@ fn destination_name(destination: Destination) -> &'static str {
         Destination::Style => "style",
         Destination::Image | Destination::Icon => "image",
         Destination::Font => "font",
+        Destination::Media => "media",
         Destination::Fetch => "",
     }
 }

@@ -4,6 +4,7 @@
 //! 与跨平台测试后端（[`MockMediaBackend`]）均实现 [`MediaBackend`]。
 
 mod mock;
+pub mod stream;
 mod unsupported;
 
 use std::collections::HashMap;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 use verve_dom::{Document, NodeId};
 
 pub use mock::{MockMediaBackend, MockSource};
+pub use stream::{CHUNK_SIZE, MediaByteSource, MediaFetchBroker, StreamMeta};
 pub use unsupported::UnsupportedMedia;
 pub use verve_dom::{
     AutoplayPolicy, CanPlay, MediaCommand, MediaCommandKind, MediaTypeCheck, MediaUpdate,
@@ -83,8 +85,9 @@ pub trait MediaBackend: Send {
     /// 返回线程安全的同步能力查询闭包，供 `verve-dom` 在 `Options` 中注册。
     fn capability_checker(&self) -> MediaTypeCheck;
 
-    /// 非阻塞提交一条来自 DOM 的媒体命令。
-    fn submit(&mut self, command: MediaCommand);
+    /// 非阻塞提交一条来自 DOM 的媒体命令；当 `command.kind` 为 `Load` 时，由页面线程经 Verve
+    /// 加载器构造对应的 [`MediaByteSource`] 一并传入，确保后端绝不自行越权联网。
+    fn submit(&mut self, command: MediaCommand, source: Option<MediaByteSource>);
 
     /// 非阻塞排空待注入 DOM 的异步媒体回执：`(node, generation, update)`。
     fn poll_updates(&mut self) -> Vec<(NodeId, u64, MediaUpdate)>;
@@ -112,11 +115,12 @@ pub trait MediaBackend: Send {
 /// 等级联命令在单次排空中收敛，同时防止异常脚本导致无限循环。
 const MAX_PUMP_ROUNDS: usize = 8;
 
-/// 排空文档发出的媒体命令交给 `backend`，并把 `backend` 产出的异步回执注入文档。
-/// 返回本次是否至少应用了一条有效回执（或提交了命令）。
+/// 排空文档发出的媒体命令交给 `backend`，泵送后台字节流拉取请求，并把 `backend` 产出的异步回执注入文档。
+/// 返回本次是否至少应用了一条有效回执（或提交了命令/拉取了字节块）。
 pub fn pump_media(
     document: &Document,
     runtime: &mut verve::Runtime,
+    broker: &MediaFetchBroker,
     backend: &mut dyn MediaBackend,
 ) -> (bool, Option<String>) {
     let mut activity = false;
@@ -125,9 +129,15 @@ pub fn pump_media(
         let commands = document.take_media_commands();
         let had_commands = !commands.is_empty();
         for command in commands {
-            backend.submit(command);
+            let source = match &command.kind {
+                MediaCommandKind::Load { src, .. } => Some(broker.open(runtime, src)),
+                _ => None,
+            };
+            backend.submit(command, source);
             activity = true;
         }
+        let fetched = broker.pump(document, runtime);
+        activity |= fetched;
         let updates = backend.poll_updates();
         let had_updates = !updates.is_empty();
         for (node, generation, update) in updates {
@@ -138,7 +148,7 @@ pub fn pump_media(
                 }
             }
         }
-        if !had_commands && !had_updates {
+        if !had_commands && !had_updates && !fetched {
             break;
         }
     }

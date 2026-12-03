@@ -78,6 +78,17 @@ pub(crate) fn navigable(context: &Context, url: &Url) -> bool {
 
 /// Asks for `url`; the answer is taken by [`crate::Document::pump_loads`] and handed to `wait`.
 pub(crate) fn start(context: &mut Context, url: Url, destination: Destination, wait: Wait) {
+    start_with_headers(context, url, destination, Vec::new(), wait);
+}
+
+/// Asks for `url` with explicit request headers (e.g. `Range` for media streaming).
+pub(crate) fn start_with_headers(
+    context: &mut Context,
+    url: Url,
+    destination: Destination,
+    headers: Vec<(String, String)>,
+    wait: Wait,
+) {
     let (token, inbox, loader) = {
         let state = shared(context);
         let mut state = state.borrow_mut();
@@ -96,7 +107,7 @@ pub(crate) fn start(context: &mut Context, url: Url, destination: Destination, w
         destination,
         initiator,
         method: "GET".into(),
-        headers: Vec::new(),
+        headers,
         body: None,
     };
     send(context, request, inbox, token, loader);
@@ -119,9 +130,13 @@ fn send(
             request,
             Box::new(move |result| inbox.borrow_mut().push((token, result))),
         ),
-        None if is_network(&scheme) => {
-            through_fetch(context, request.url, (inbox, token), document)
-        }
+        None if is_network(&scheme) => through_fetch(
+            context,
+            request.url,
+            &request.headers,
+            (inbox, token),
+            document,
+        ),
         None => inbox
             .borrow_mut()
             .push((token, LoadResult::failed(request.url, -2, "ERR_FAILED"))),
@@ -147,13 +162,14 @@ impl Reply {
         status: u16,
         url: Option<Url>,
         mime: Option<String>,
+        headers: Vec<(String, String)>,
         body: Result<Vec<u8>, LoadError>,
     ) {
         let result = LoadResult {
             status,
             url: url.unwrap_or_else(|| self.url.clone()),
             mime,
-            headers: Vec::new(),
+            headers,
             body,
         };
         self.inbox.borrow_mut().push((self.token, result));
@@ -176,11 +192,17 @@ impl Reply {
             code: -2,
             description: "ERR_FAILED".into(),
         };
-        self.push(0, None, None, Err(error));
+        self.push(0, None, None, Vec::new(), Err(error));
     }
 }
 
-fn through_fetch(context: &mut Context, url: Url, (inbox, token): (Inbox, u64), document: bool) {
+fn through_fetch(
+    context: &mut Context,
+    url: Url,
+    headers: &[(String, String)],
+    (inbox, token): (Inbox, u64),
+    document: bool,
+) {
     let reply = Reply {
         inbox,
         token,
@@ -197,12 +219,27 @@ fn through_fetch(context: &mut Context, url: Url, (inbox, token): (Inbox, u64), 
             .original_fetch
             .clone()
             .unwrap_or_default();
-        let promise = verve::call(
-            context,
-            &fetch,
-            &JsValue::undefined(),
-            &[js_text(reply.url.as_str())],
-        )?;
+        let mut call_args = vec![js_text(reply.url.as_str())];
+        if !headers.is_empty() {
+            let init = object(context);
+            let hdr_obj = object(context);
+            for (name, value) in headers {
+                let _ = hdr_obj.set(
+                    boa_engine::JsString::from(name.as_str()),
+                    js_text(value),
+                    false,
+                    context,
+                );
+            }
+            let _ = init.set(
+                boa_engine::js_string!("headers"),
+                JsValue::from(hdr_obj),
+                false,
+                context,
+            );
+            call_args.push(init.into());
+        }
+        let promise = verve::call(context, &fetch, &JsValue::undefined(), &call_args)?;
         let on_response = closure(context, "response", 0, got_response, copy_of(&reply));
         let on_error = closure(context, "failed", 0, failed, copy_of(&reply));
         invoke(
@@ -308,9 +345,25 @@ fn read_body(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsResult
     let status = get(&response, "status", context)?
         .to_u32(context)
         .unwrap_or(0) as u16;
-    let headers = get(&response, "headers", context)?;
-    let mime = invoke(&headers, "get", &[js_text("content-type")], context)?;
-    let mime = mime.as_string().map(|m| m.to_std_string_escaped());
+    let headers_obj = get(&response, "headers", context)?;
+    let read_header = |name: &str, cx: &mut Context| -> JsResult<Option<String>> {
+        let val = invoke(&headers_obj, "get", &[js_text(name)], cx)?;
+        Ok(val.as_string().map(|m| m.to_std_string_escaped()))
+    };
+    let mime = read_header("content-type", context)?;
+    let mut kept_headers = Vec::new();
+    for name in [
+        "content-type",
+        "content-length",
+        "content-range",
+        "accept-ranges",
+        "etag",
+        "last-modified",
+    ] {
+        if let Some(value) = read_header(name, context)? {
+            kept_headers.push((name.to_owned(), value));
+        }
+    }
     // Where it came from after redirects: relative addresses in it resolve against that.
     // The runtime's own getter, not the page's: `Response.prototype.url` may be replaced.
     let getter = shared(context).borrow().load.original_response_url.clone();
@@ -327,7 +380,7 @@ fn read_body(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsResult
         .and_then(|o| JsArrayBuffer::from_object(o.clone()).ok())
         .and_then(|buffer| buffer.data().map(|data| data.to_vec()));
     match bytes {
-        Some(bytes) => reply.push(status, finally, mime, Ok(bytes)),
+        Some(bytes) => reply.push(status, finally, mime, kept_headers, Ok(bytes)),
         None => reply.fail(),
     }
     Ok(())
