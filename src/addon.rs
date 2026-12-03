@@ -126,6 +126,12 @@ fn get_or_init(context: &Context) -> Rc<verve_napi::NapiState> {
             crate::report(cx, &JsError::from_opaque(val));
         },
         make_buffer: crate::encoding::make_buffer,
+        make_buffer_from_ab: |cx, ab| {
+            let arr: JsObject =
+                boa_engine::object::builtins::JsUint8Array::from_array_buffer(ab, cx)?.into();
+            crate::buffer::as_buffer(cx, &arr)?;
+            Ok(arr.into())
+        },
         is_buffer: |val, cx| crate::buffer::is_buffer(val, cx).unwrap_or(false),
     });
     let state = Rc::new(verve_napi::NapiState::new(host));

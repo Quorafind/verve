@@ -286,8 +286,11 @@ pub(crate) fn encode_pem(label: &str, der: &[u8]) -> String {
     out
 }
 
+/// Decoded PEM block: `(label, headers, der_bytes)`.
+pub(crate) type PemBlock = (String, Vec<(String, String)>, Vec<u8>);
+
 /// Decodes the first PEM block from `input`, returning `(label, headers, der_bytes)`.
-pub(crate) fn decode_pem_block(input: &[u8]) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
+pub(crate) fn decode_pem_block(input: &[u8]) -> Option<PemBlock> {
     let text = std::str::from_utf8(input).ok()?;
     let begin = text.find("-----BEGIN ")?;
     let after_begin = &text[begin + 11..];

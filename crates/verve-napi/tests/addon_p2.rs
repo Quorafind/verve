@@ -370,6 +370,10 @@ fn p2_async_work_tsfn_scopes_and_cleanup_hooks() {
             let arr = boa_engine::object::builtins::JsUint8Array::from_iter(bytes, cx)?;
             Ok(arr.into())
         },
+        make_buffer_from_ab: |cx, ab| {
+            let arr = boa_engine::object::builtins::JsUint8Array::from_array_buffer(ab, cx)?;
+            Ok(arr.into())
+        },
         is_buffer: |_, _| false,
     }));
 

@@ -341,6 +341,14 @@ NAPI_SYM(napi_status, napi_add_async_cleanup_hook, (napi_env env, napi_async_cle
 NAPI_SYM(napi_status, napi_remove_async_cleanup_hook, (napi_async_cleanup_hook_handle remove_handle))
 NAPI_SYM(napi_status, napi_adjust_external_memory, (napi_env env, int64_t change_in_bytes, int64_t* result))
 NAPI_SYM(napi_status, napi_get_uv_event_loop, (napi_env env, void** loop))
+NAPI_SYM(napi_status, node_api_symbol_for, (napi_env env, const char* utf8description, size_t length, napi_value* result))
+NAPI_SYM(napi_status, node_api_create_property_key_utf8, (napi_env env, const char* str, size_t length, napi_value* result))
+NAPI_SYM(napi_status, node_api_create_property_key_latin1, (napi_env env, const char* str, size_t length, napi_value* result))
+NAPI_SYM(napi_status, node_api_create_property_key_utf16, (napi_env env, const uint16_t* str, size_t length, napi_value* result))
+NAPI_SYM(napi_status, node_api_post_finalizer, (napi_env env, napi_finalize finalize_cb, void* finalize_data, void* finalize_hint))
+NAPI_SYM(napi_status, node_api_create_external_string_latin1, (napi_env env, char* str, size_t length, napi_finalize finalize_callback, void* finalize_hint, napi_value* result, bool* copied))
+NAPI_SYM(napi_status, node_api_create_external_string_utf16, (napi_env env, uint16_t* str, size_t length, napi_finalize finalize_callback, void* finalize_hint, napi_value* result, bool* copied))
+NAPI_SYM(napi_status, node_api_get_module_file_name, (napi_env env, const char** result))
 
 #endif
 "#;

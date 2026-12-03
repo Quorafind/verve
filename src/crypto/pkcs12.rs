@@ -149,10 +149,8 @@ fn process_safe_bag(
     let bag_id = read_ber_tag(bag.body, 0x06).ok_or("missing SafeBag OID")?;
     let bag_val = read_ber_tag(bag_id.rest, 0xa0).ok_or("missing SafeBag value")?;
     match bag_id.body {
-        OID_KEY_BAG => {
-            if bundle.private_key_pkcs8.is_none() {
-                bundle.private_key_pkcs8 = Some(bag_val.body.to_vec());
-            }
+        OID_KEY_BAG if bundle.private_key_pkcs8.is_none() => {
+            bundle.private_key_pkcs8 = Some(bag_val.body.to_vec());
         }
         OID_SHROUDED_KEY_BAG => {
             let plain = decrypt_pkcs8_der(bag_val.body, passphrase)?;

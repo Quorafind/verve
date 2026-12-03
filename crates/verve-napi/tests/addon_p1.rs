@@ -405,6 +405,10 @@ fn make_state() -> NapiState {
             let arr = boa_engine::object::builtins::JsUint8Array::from_iter(bytes, cx)?;
             Ok(arr.into())
         },
+        make_buffer_from_ab: |cx, ab| {
+            let arr = boa_engine::object::builtins::JsUint8Array::from_array_buffer(ab, cx)?;
+            Ok(arr.into())
+        },
         is_buffer: |val, _cx| {
             val.as_object()
                 .and_then(|o| boa_engine::object::builtins::JsUint8Array::from_object(o).ok())

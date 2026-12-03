@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -114,6 +114,7 @@ impl EnvAsyncBridge {
 /// borrows.
 pub struct NapiEnv {
     pub(crate) thread_id: ThreadId,
+    pub(crate) module_filename: CString,
     pub(crate) host: Arc<HostCallbacks>,
     pub(crate) active_ref_count: Arc<AtomicUsize>,
     pub(crate) async_bridge: Arc<EnvAsyncBridge>,
@@ -147,15 +148,21 @@ pub struct NapiEnv {
 }
 
 impl NapiEnv {
-    pub(crate) fn new(host: Arc<HostCallbacks>, active_ref_count: Arc<AtomicUsize>) -> Self {
+    pub(crate) fn new(
+        module_filename: String,
+        host: Arc<HostCallbacks>,
+        active_ref_count: Arc<AtomicUsize>,
+    ) -> Self {
         let async_bridge = Arc::new(EnvAsyncBridge {
             wake: Arc::clone(&host.wake),
             alive: AtomicBool::new(true),
             completed_work: Mutex::new(VecDeque::new()),
             tsfn_ready: Mutex::new(VecDeque::new()),
         });
+        let module_filename = CString::new(module_filename.replace('\0', "")).unwrap_or_default();
         Self {
             thread_id: std::thread::current().id(),
+            module_filename,
             host,
             active_ref_count,
             async_bridge,
