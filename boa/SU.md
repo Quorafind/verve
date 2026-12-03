@@ -6,6 +6,13 @@ always agree with one another.
 
 ## What it carries
 
+- `boa_engine`, `builtins/array_buffer`, `object/builtins/jsarraybuffer`: `ArrayBuffer` supports
+  externally owned backing memory (`JsArrayBuffer::from_external`) alongside its owned
+  `AlignedVec<u8>`, so hosts such as Node-API (`napi_create_external_arraybuffer` /
+  `napi_create_external_buffer`) can expose zero-copy native buffers to JavaScript without
+  re-entering JS during GC sweeps; `detach()` and `transfer()` copy out external bytes instead of
+  reallocating or freeing the host's pointer.
+
 - `boa_engine`, `module`, `vm/opcode/call`: `ModuleLoader::prepare_import` runs before a
   dynamic import enters the job queue, so hosts can capture a blob URL before JavaScript revokes
   it. A preparation error rejects the import promise. `Module::load_link_evaluate_sync` loads
