@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use verve_dom::{NodeId, Rect, Snapshot, utf8_offset_to_utf16, utf16_offset_to_utf8};
 
-use super::{Fragment, InlineLayout, LineBox, Stop, TextFragment};
+use super::{Fragment, InlineLayout, LineBox, TextFragment};
 use crate::measure::TextMeasurer;
 
 /// The lines of one inline formatting context, placed on the screen.
@@ -230,7 +230,7 @@ fn local_caret_in(
     offset: usize,
 ) -> Rect {
     let x = x_at(fragment, utf16_offset_to_utf8(source, offset));
-    let metrics = measurer.metrics(fragment.run.font, fragment.run.size);
+    let metrics = measurer.metrics(fragment.font, fragment.size);
     Rect::new(
         fragment.x + x,
         fragment.baseline - metrics.ascent,
@@ -247,7 +247,7 @@ fn caret_in(
     offset: usize,
 ) -> Rect {
     let x = x_at(fragment, utf16_offset_to_utf8(source, offset));
-    let metrics = view.measurer.metrics(fragment.run.font, fragment.run.size);
+    let metrics = view.measurer.metrics(fragment.font, fragment.size);
     block.shifted(Rect::new(
         fragment.x + x,
         fragment.baseline - metrics.ascent,
@@ -266,7 +266,7 @@ fn covered(
     span: ((usize, usize), (usize, usize)),
 ) -> Option<Rect> {
     let (x0, x1) = covered_x(view, fragment, rank, span)?;
-    let metrics = view.measurer.metrics(fragment.run.font, fragment.run.size);
+    let metrics = view.measurer.metrics(fragment.font, fragment.size);
     let rect = Rect::new(
         x0,
         fragment.baseline - metrics.ascent,
@@ -349,9 +349,8 @@ pub(crate) fn selection_rects(
 
 /// How far from the fragment's left edge the caret stands before byte `byte` of the node's text.
 pub(crate) fn x_at(fragment: &TextFragment, byte: usize) -> f32 {
-    let stops: &[Stop] = &fragment.stops;
     let mut at = 0.;
-    for stop in stops {
+    for stop in fragment.stops.iter() {
         if stop.byte as usize <= byte {
             at = stop.x;
         } else {

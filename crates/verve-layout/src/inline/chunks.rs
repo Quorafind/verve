@@ -114,7 +114,7 @@ impl Builder<'_> {
                 self.current.pieces.extend(pending);
                 self.current.pieces.push(Piece::Break);
                 self.current.forced = true;
-                self.out.push(std::mem::take(&mut self.current));
+                self.end_chunk();
                 self.at += 1;
                 self.before = None;
             }
@@ -147,13 +147,13 @@ impl Builder<'_> {
             && style.white_space.wraps()
             && style.word_break == WordBreak::Normal
         {
-            auto_hyphen_char_indices(&text.chars)
+            auto_hyphen_char_indices(&text.processed.text.chars().collect::<Vec<_>>())
         } else {
             Vec::new()
         };
         let mut auto_idx = 0usize;
-        for (at, ch) in text.chars.iter().enumerate() {
-            let mut breaks = self.boundary(*ch);
+        for (at, ch) in text.processed.text.chars().enumerate() {
+            let mut breaks = self.boundary(ch);
             let mut is_soft_hyphen = false;
             if auto_breaks.get(auto_idx) == Some(&at) {
                 auto_idx += 1;
@@ -177,7 +177,7 @@ impl Builder<'_> {
             };
             if !breaks && self.extend_text(index, at) {
                 self.at += ch.len_utf8();
-                self.note(*ch, style.white_space, style.word_break);
+                self.note(ch, style.white_space, style.word_break);
                 continue;
             }
             if is_soft_hyphen && !self.current.pieces.is_empty() {
@@ -185,7 +185,7 @@ impl Builder<'_> {
             }
             self.start(breaks, piece);
             self.at += ch.len_utf8();
-            self.note(*ch, style.white_space, style.word_break);
+            self.note(ch, style.white_space, style.word_break);
         }
     }
 
@@ -250,19 +250,29 @@ impl Builder<'_> {
     /// Puts `piece` at the start of a new chunk when `breaks`, and in the current one otherwise.
     fn start(&mut self, breaks: bool, piece: Piece) {
         if breaks && !self.current.pieces.is_empty() {
-            self.out.push(std::mem::take(&mut self.current));
+            self.end_chunk();
         }
         let pending = std::mem::take(&mut self.pending);
         self.current.pieces.extend(pending);
         self.current.pieces.push(piece);
     }
 
+    /// Ends the chunk being built. The chunks are kept with the formatting context, and most hold
+    /// a word and the elements that open or close around it: each lets go of the room its vector
+    /// grew by (four pieces at least), and the list of them of what its own growth left.
+    fn end_chunk(&mut self) {
+        let mut done = std::mem::take(&mut self.current);
+        done.pieces.shrink_to_fit();
+        self.out.push(done);
+    }
+
     fn finish(mut self) -> Vec<Chunk> {
         let pending = std::mem::take(&mut self.pending);
         self.current.pieces.extend(pending);
         if !self.current.pieces.is_empty() {
-            self.out.push(self.current);
+            self.end_chunk();
         }
+        self.out.shrink_to_fit();
         self.out
     }
 }
@@ -333,10 +343,8 @@ mod tests {
                 Segment::Newline(_) => Item::Break,
                 Segment::Text(processed) => {
                     let run = HeadlessMeasurer.shape(&processed.text, style.font, style.size);
-                    let chars: Vec<char> = processed.text.chars().collect();
-                    let (stops, shifts) =
-                        crate::inline::ifc::stops_of(&run, &processed, &chars, 0., 0.);
-                    Item::Text(TextItem {
+                    let (stops, shifts) = crate::inline::ifc::stops_of(&run, &processed, 0., 0.);
+                    Item::Text(Box::new(TextItem {
                         node: 1,
                         generated: false,
                         bullet: None,
@@ -347,14 +355,13 @@ mod tests {
                             decorations: Vec::new(),
                             shadows: Vec::new(),
                         }),
+                        carets: crate::inline::ifc::carets_of(&processed, stops, text.len() as u32),
                         processed,
-                        chars,
                         order: crate::inline::ifc::glyph_order(&run),
                         run,
-                        stops,
                         shifts,
                         source_len: text.len() as u32,
-                    })
+                    }))
                 }
             })
             .collect()
@@ -372,7 +379,7 @@ mod tests {
                             let Item::Text(text) = &items[*item] else {
                                 return String::new();
                             };
-                            text.chars[*a..*b].iter().collect()
+                            (*a..*b).map(|at| text.ch(at)).collect()
                         }
                         Piece::Break => "<br>".to_owned(),
                         Piece::Atomic(_) => "[]".to_owned(),

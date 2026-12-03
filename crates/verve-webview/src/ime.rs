@@ -247,11 +247,13 @@ fn index_at(state: &DomState, point: Point<Pixels>) -> Option<usize> {
 /// The byte of the text whose boundary is nearest `across` from the start of the glyphs: each
 /// glyph starts a character, and the end of the text is as far past the last glyph as the one
 /// before it was from that.
-fn boundary_near(glyphs: &[verve_layout::PlacedGlyph], end: usize, across: f32) -> usize {
+fn boundary_near(glyphs: &verve_layout::Glyphs, end: usize, across: f32) -> usize {
     let Some(last) = glyphs.last() else {
         return 0;
     };
-    let before = glyphs.len().checked_sub(2).map_or(0., |at| glyphs[at].x);
+    let before = (glyphs.len().checked_sub(2))
+        .and_then(|at| glyphs.get(at))
+        .map_or(0., |glyph| glyph.x);
     let stops = glyphs.iter().map(|glyph| (glyph.x, glyph.byte as usize));
     let ends = std::iter::once((last.x + (last.x - before).max(0.), end));
     let nearest = stops
@@ -284,13 +286,13 @@ mod tests {
 
     #[test]
     fn a_point_goes_to_the_nearest_boundary_and_past_the_last_glyph_to_the_end() {
-        let glyphs = [glyph(0., 0), glyph(6., 1), glyph(12., 2)];
+        let glyphs = vec![glyph(0., 0), glyph(6., 1), glyph(12., 2)].into();
         assert_eq!(boundary_near(&glyphs, 3, -4.), 0);
         assert_eq!(boundary_near(&glyphs, 3, 2.), 0);
         assert_eq!(boundary_near(&glyphs, 3, 4.), 1);
         assert_eq!(boundary_near(&glyphs, 3, 13.), 2);
         assert_eq!(boundary_near(&glyphs, 3, 16.), 3);
         assert_eq!(boundary_near(&glyphs, 3, 99.), 3);
-        assert_eq!(boundary_near(&[], 0, 5.), 0);
+        assert_eq!(boundary_near(&verve_layout::Glyphs::default(), 0, 5.), 0);
     }
 }

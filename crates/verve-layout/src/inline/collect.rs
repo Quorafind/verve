@@ -8,7 +8,8 @@ use std::sync::Arc;
 use verve_dom::css::{PseudoElement, Style};
 use verve_dom::{NodeId, Snapshot};
 
-use super::ifc::{Atom, Item, Parts, Span, TextItem, glyph_order, stops_of};
+use super::Carets;
+use super::ifc::{Atom, Item, Parts, Span, TextItem, carets_of, glyph_order, stops_of};
 use super::space::{CharMap, Flow, Processed, Segment, WhiteSpace, process};
 use super::style::{self, Env, TextDecoration, TextStyle};
 use crate::cache::LayoutCache;
@@ -326,7 +327,7 @@ impl<'a> Collector<'a> {
         if symbol.is_some() {
             self.flow.atomic();
         }
-        self.items.push(Item::Text(TextItem {
+        self.items.push(Item::Text(Box::new(TextItem {
             node: owner,
             generated: true,
             span: self.stack.last().copied(),
@@ -341,13 +342,15 @@ impl<'a> Collector<'a> {
                 text: "\u{2060}".to_owned(),
                 map: vec![CharMap { byte: 0, source: 0 }],
             },
-            chars: vec!['\u{2060}'],
             run,
             order: Vec::new(),
-            stops: vec![0., width],
-            shifts: vec![0., 0.],
+            carets: Arc::new(Carets {
+                x: vec![0., width],
+                bytes: vec![0, 0],
+            }),
+            shifts: Vec::new(),
             source_len: 0,
-        }));
+        })));
     }
 
     fn push_text(
@@ -392,33 +395,24 @@ impl<'a> Collector<'a> {
         // Built a character at a time: what the growth left over is let go, as the item is kept.
         processed.text.shrink_to_fit();
         processed.map.shrink_to_fit();
-        let mut chars: Vec<char> = processed.text.chars().collect();
-        chars.shrink_to_fit();
-        let (stops, shifts) = stops_of(
-            &run,
-            &processed,
-            &chars,
-            style.letter_spacing,
-            style.word_spacing,
-        );
+        let (stops, shifts) = stops_of(&run, &processed, style.letter_spacing, style.word_spacing);
         let paint = Arc::new(style.paint(&self.passed_down()));
         let mut order = glyph_order(&run);
         order.shrink_to_fit();
-        self.items.push(Item::Text(TextItem {
+        self.items.push(Item::Text(Box::new(TextItem {
             node,
             generated,
             bullet: None,
             span: self.stack.last().copied(),
             style: style.clone(),
             paint,
+            carets: carets_of(&processed, stops, source_len),
             processed,
-            chars,
             run,
             order,
-            stops,
             shifts,
             source_len,
-        }));
+        })));
     }
 }
 

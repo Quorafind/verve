@@ -535,7 +535,7 @@ fn bolder_is_taken_once_and_a_percentage_line_height_is_of_the_element_that_wrot
             panic!("text");
         };
         // 400 and bolder is 700, however many elements it is inherited through.
-        assert_eq!(text.run.font, verve_layout::FontKey(700 << 1));
+        assert_eq!(text.font, verve_layout::FontKey(700 << 1));
         assert_eq!(height_of(&page, "c"), 20.);
     });
 }

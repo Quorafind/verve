@@ -14,8 +14,8 @@ use super::lines::{Acc, Placed, item_text, piece_width, trims};
 use super::space::WhiteSpace;
 use super::style::TextAlign;
 use super::vertical::{self, Solved};
-use super::{Fragment, InlineLayout, LineBox, SpanBox, Stop, TextFragment};
-use crate::measure::{PlacedGlyph, ShapedRun};
+use super::{Fragment, InlineLayout, LineBox, SpanBox, Stop, Stops, TextFragment};
+use crate::measure::{Glyphs, PlacedGlyph, ShapedRun};
 
 const EPSILON: f32 = 0.01;
 
@@ -114,6 +114,9 @@ fn one(
     if geometry {
         place.fragments(&acc, &widths, &align, &solved, &mut line);
         place.spans(&acc, &widths, &solved, end, &mut line);
+        // The lines are kept with the block: what the vectors' growth left over goes.
+        line.fragments.shrink_to_fit();
+        line.spans.shrink_to_fit();
     }
     (line, end)
 }
@@ -145,7 +148,7 @@ fn trim(ifc: &Ifc, acc: &mut Acc, start: f32, width: f32) {
                     break;
                 }
                 let mut kept = b;
-                while kept > a && text.chars[kept - 1] == ' ' {
+                while kept > a && text.ch(kept - 1) == ' ' {
                     kept -= 1;
                 }
                 if mode == WhiteSpace::PreWrap && kept < b {
@@ -268,8 +271,8 @@ fn align_of(ifc: &Ifc, acc: &Acc, width: f32, last: bool) -> Align {
 fn is_gap(gap: Gap, text: &TextItem, at: usize, end: usize) -> bool {
     match gap {
         Gap::None => false,
-        Gap::Space => matches!(text.chars[at], ' ' | '\u{A0}'),
-        Gap::Cjk => at + 1 < end && is_cjk(text.chars[at]) && is_cjk(text.chars[at + 1]),
+        Gap::Space => matches!(text.ch(at), ' ' | '\u{A0}'),
+        Gap::Cjk => at + 1 < end && is_cjk(text.ch(at)) && is_cjk(text.ch(at + 1)),
     }
 }
 
@@ -442,18 +445,22 @@ impl Geometry<'_> {
         TextFragment {
             node: self.ifc.node,
             range: 0..0,
-            run: run.clone(),
+            font: run.font,
+            size: run.size,
+            glyphs: Arc::clone(&run.glyphs).into(),
             x: self.left(x, run.width),
             width: run.width,
             baseline,
             paint: Arc::new(root.paint(&[])),
-            stops: vec![
+            stops: [
                 Stop { byte: 0, x: 0. },
                 Stop {
                     byte: 0,
                     x: run.width,
                 },
-            ],
+            ]
+            .into_iter()
+            .collect(),
             generated: true,
             select_none: true,
             bullet: None,
@@ -551,27 +558,39 @@ fn text_fragment(
 ) -> TextFragment {
     let (a, b) = (range.start, range.end);
     let prefix = gap_prefix(align.gap, text, a, b);
-    let base = text.stops[a];
+    let base = text.carets.x[a];
     let first_byte = text.processed.map[a].byte;
     let grown = |at: usize| align.extra * prefix[at - a] as f32;
-    let glyphs: Vec<PlacedGlyph> = text
-        .glyphs_of(a, b)
-        .map(|glyph| {
-            let at = text.char_of(glyph.byte);
-            PlacedGlyph {
-                x: glyph.x + text.shifts[at] - base + grown(at),
-                byte: glyph.byte - first_byte,
-                ..*glyph
-            }
-        })
-        .collect();
+    // Text without spacing or justification is placed as it was shaped: the fragment reads its
+    // part of the run's glyphs, moved to its own left edge.
+    let shared = (text.shifts.is_empty() && align.extra == 0.)
+        .then(|| text.glyph_range(a, b))
+        .flatten();
+    let glyphs = match shared {
+        Some(range) => Glyphs::part(&text.run.glyphs, range, -base, first_byte),
+        None => text
+            .glyphs_of(a, b)
+            .map(|glyph| {
+                let at = text.char_of(glyph.byte);
+                PlacedGlyph {
+                    x: glyph.x + text.shift(at) - base + grown(at),
+                    byte: glyph.byte - first_byte,
+                    ..*glyph
+                }
+            })
+            .collect(),
+    };
     let width = text.width(a, b) + align.extra * prefix[b - a] as f32;
-    let stops = (a..=b)
-        .map(|at| Stop {
-            byte: text.source(at),
-            x: text.stops[at] - base + grown(at),
-        })
-        .collect();
+    let stops = if align.extra == 0. {
+        Stops::part(&text.carets, a..b + 1, -base)
+    } else {
+        (a..=b)
+            .map(|at| Stop {
+                byte: text.carets.bytes[at],
+                x: text.carets.x[at] - base + grown(at),
+            })
+            .collect()
+    };
     TextFragment {
         node: text.node,
         range: if text.generated {
@@ -579,12 +598,9 @@ fn text_fragment(
         } else {
             text.source(a) as usize..text.source(b) as usize
         },
-        run: Arc::new(ShapedRun {
-            font: text.run.font,
-            size: text.run.size,
-            glyphs: glyphs.into(),
-            width,
-        }),
+        font: text.run.font,
+        size: text.run.size,
+        glyphs,
         x,
         width,
         baseline,

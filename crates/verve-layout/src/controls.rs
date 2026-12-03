@@ -22,7 +22,7 @@ use verve_dom::{NodeId, Rect, Snapshot};
 use crate::display_list::Rgba;
 use crate::inline::query::x_at;
 use crate::inline::{Fragment, InlineLayout, LineBox, TextFragment};
-use crate::measure::TextMeasurer;
+use crate::measure::{Glyphs, TextMeasurer};
 use crate::props::{BaselineRule, BoxProps};
 use crate::value::{Units, pixels};
 
@@ -671,7 +671,7 @@ pub(crate) fn empty_glyphs(
         font,
         size,
         color,
-        glyphs: Arc::from(Vec::new()),
+        glyphs: Glyphs::default(),
     })
 }
 
@@ -1140,7 +1140,8 @@ impl<'a> Field<'a> {
                         Fragment::Text(text)
                             if text.generated
                                 && text.node == owner
-                                && !(text.stops.len() == 2 && text.stops[1].byte == 0) =>
+                                && !(text.stops.len() == 2
+                                    && text.stops.get(1).is_some_and(|s| s.byte == 0)) =>
                         {
                             Some((at, line, text))
                         }

@@ -256,7 +256,7 @@ fn redraw(
                         font: run.font,
                         size: run.size,
                         color,
-                        glyphs: Arc::clone(&run.glyphs),
+                        glyphs: Arc::clone(&run.glyphs).into(),
                     });
                 }
             }
@@ -378,7 +378,7 @@ mod tests {
                     font,
                     size,
                     color: verve_layout::PLACEHOLDER,
-                    glyphs: Arc::from(Vec::new()),
+                    glyphs: verve_layout::Glyphs::default(),
                 },
                 field(Rect::new(7., 3., 0., 15.)),
             ]
