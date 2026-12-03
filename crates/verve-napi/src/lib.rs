@@ -4,6 +4,7 @@
 //! opened once per process and initialized per isolate. All C ABI entry points catch panics,
 //! validate the owner isolate thread, and never enter JavaScript during GC sweeps.
 
+mod async_work;
 mod buffers;
 mod env;
 mod errors;
@@ -12,6 +13,7 @@ mod loader;
 mod objects;
 mod objects_ext;
 pub mod sys;
+mod tsfn;
 mod values;
 
 use std::cell::RefCell;
@@ -99,7 +101,10 @@ impl NapiState {
             );
             return Err(JsError::from_opaque(err.into()));
         };
-        let env_box = Box::pin(NapiEnv::new(Arc::clone(&self.host)));
+        let env_box = Box::pin(NapiEnv::new(
+            Arc::clone(&self.host),
+            Arc::clone(&self.active_refs),
+        ));
         let env_ptr: *mut NapiEnv = std::ptr::from_ref(env_box.as_ref().get_ref()).cast_mut();
         self.envs.borrow_mut().push(env_box);
 
@@ -144,7 +149,7 @@ impl NapiState {
         for ptr in ptrs {
             // SAFETY: each env stays alive in `self.envs` throughout `poll`.
             let env_ref = unsafe { &*ptr };
-            if env_ref.run_finalizers(context) {
+            if env_ref.poll(context) {
                 did_work = true;
             }
         }
@@ -256,6 +261,7 @@ pub fn force_link_symbols() {
     ];
     std::hint::black_box(table);
     force_link_p1();
+    force_link_p2();
 }
 
 fn force_link_p1() {
@@ -310,6 +316,34 @@ fn force_link_p1() {
         objects_ext::napi_get_value_bigint_int64 as *const c_void,
         objects_ext::napi_get_value_bigint_uint64 as *const c_void,
         objects_ext::napi_get_value_bigint_words as *const c_void,
+    ];
+    std::hint::black_box(table);
+}
+
+fn force_link_p2() {
+    let table: &[*const c_void] = &[
+        async_work::napi_create_async_work as *const c_void,
+        async_work::napi_delete_async_work as *const c_void,
+        async_work::napi_queue_async_work as *const c_void,
+        async_work::napi_cancel_async_work as *const c_void,
+        async_work::napi_async_init as *const c_void,
+        async_work::napi_async_destroy as *const c_void,
+        async_work::napi_make_callback as *const c_void,
+        async_work::napi_open_callback_scope as *const c_void,
+        async_work::napi_close_callback_scope as *const c_void,
+        async_work::napi_add_env_cleanup_hook as *const c_void,
+        async_work::napi_remove_env_cleanup_hook as *const c_void,
+        async_work::napi_add_async_cleanup_hook as *const c_void,
+        async_work::napi_remove_async_cleanup_hook as *const c_void,
+        async_work::napi_adjust_external_memory as *const c_void,
+        async_work::napi_get_uv_event_loop as *const c_void,
+        tsfn::napi_create_threadsafe_function as *const c_void,
+        tsfn::napi_get_threadsafe_function_context as *const c_void,
+        tsfn::napi_call_threadsafe_function as *const c_void,
+        tsfn::napi_acquire_threadsafe_function as *const c_void,
+        tsfn::napi_release_threadsafe_function as *const c_void,
+        tsfn::napi_ref_threadsafe_function as *const c_void,
+        tsfn::napi_unref_threadsafe_function as *const c_void,
     ];
     std::hint::black_box(table);
 }
