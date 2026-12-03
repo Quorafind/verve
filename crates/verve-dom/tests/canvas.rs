@@ -362,6 +362,32 @@ fn a_pending_decode_rejects_when_the_loader_fails() {
 }
 
 #[test]
+fn images_naming_one_address_ask_for_it_once_and_each_hear_load_once() {
+    on_page(|| {
+        let mut p = page();
+        p.eval(
+            "globalThis.loads = 0;
+             for (let n = 0; n < 3; n++) {
+               const img = new Image(); img.onload = () => loads++;
+               img.src = 'https://cdn.test/spacer.png'; document.body.append(img);
+             }",
+        );
+        let asked = p.image_requests();
+        assert_eq!(asked, ["https://cdn.test/spacer.png"]);
+        let bytes: Arc<[u8]> = payload(PNG_1X1).into();
+        p.document
+            .set_image_bytes(&mut p.runtime, &asked[0], Some("image/png"), bytes.clone());
+        p.settle();
+        assert_eq!(p.eval("loads"), "3");
+        // A second answer for the address owes the elements nothing.
+        p.document
+            .set_image_bytes(&mut p.runtime, &asked[0], Some("image/png"), bytes);
+        p.settle();
+        assert_eq!(p.eval("loads"), "3");
+    });
+}
+
+#[test]
 fn create_image_bitmap_and_offscreen_canvas_hand_over_pixels() {
     on_page(|| {
         let mut p = page();

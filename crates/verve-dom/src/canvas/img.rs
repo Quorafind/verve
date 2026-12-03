@@ -149,7 +149,9 @@ pub(crate) fn start_load(state: &mut State, url: &str, keep: Keep) -> Status {
             Status::Broken
         }
         None => {
-            state.requests.push(Request::Image(url.to_owned()));
+            if state.images.loading.insert(url.to_owned()) {
+                state.requests.push(Request::Image(url.to_owned()));
+            }
             Status::Loading
         }
     }
@@ -185,15 +187,17 @@ pub(crate) fn resolve(document: &url::Url, source: &str) -> Option<String> {
 /// A `decode()` promise waiting for its image.
 type Waiting = Vec<(NodeId, WeakJsObject)>;
 
-/// The loader's answer for `url`: the elements naming it are loaded or broken, the events they
-/// are owed are queued, and the `decode()` promises waiting on them come back to be settled.
+/// The loader's answer for `url`: the elements waiting for it are loaded or broken, the events
+/// they are owed are queued, and the `decode()` promises waiting on them come back to be settled.
+/// An element that already has its answer is owed nothing more.
 pub(crate) fn settle(state: &mut State, url: &str, outcome: Status) -> Waiting {
+    state.images.loading.remove(url);
     let mut waiting = Vec::new();
     for (node, img) in state
         .images
         .nodes
         .iter_mut()
-        .filter(|(_, img)| img.url.as_deref() == Some(url))
+        .filter(|(_, img)| img.url.as_deref() == Some(url) && img.status == Status::Loading)
     {
         state.images.events.push((*node, outcome));
         img.status = outcome;

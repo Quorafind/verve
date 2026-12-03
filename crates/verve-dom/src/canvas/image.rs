@@ -298,6 +298,9 @@ pub struct ImageStore {
     pub failed: HashSet<String>,
     /// The addresses a stylesheet or a `poster` asked the embedder for: asked once.
     pub asked: HashSet<String>,
+    /// The addresses asked of the embedder whose answer has not come. Asked once, however many
+    /// elements name one: a page with a spacer image in every row named it a thousand times.
+    pub loading: HashSet<String>,
     /// The addresses whose pixels taint a canvas.
     #[cfg(feature = "canvas")]
     tainted: HashSet<String>,
