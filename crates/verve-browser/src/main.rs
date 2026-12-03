@@ -138,6 +138,7 @@ fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duratio
 
     let mut latest_list = None;
     let mut latest_images = Arc::new(verve_layout::ImageTable::default());
+    let mut latest_videos = Arc::new(verve_page::VideoFrameTable::default());
     let mut settled_at: Option<Instant> = None;
     while start.elapsed() < timeout {
         let (view, _actions) = tab.poll();
@@ -146,6 +147,7 @@ fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duratio
                 latest_list = Some(list);
             }
             latest_images = v.images;
+            latest_videos = v.videos;
         }
         if !tab.is_loading() && latest_list.is_some() {
             let since = *settled_at.get_or_insert_with(Instant::now);
@@ -176,10 +178,11 @@ fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duratio
     );
 
     if let (Some(path), Some(list)) = (screenshot, latest_list)
-        && let Err(err) = verve_webview::screenshot::write(
+        && let Err(err) = verve_webview::screenshot::write_with_videos(
             &path,
             &list,
             &latest_images,
+            &latest_videos,
             (1280, 800),
             Some([1., 1., 1., 1.]),
         )
