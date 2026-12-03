@@ -39,7 +39,16 @@ impl Painter<'_> {
         }
         let mut up = Some(top);
         while let Some(at) = up {
-            if tree.boxes[at].props.opacity < 1. {
+            let props = &tree.boxes[at].props;
+            if props.opacity < 1.
+                || props.transform.is_some()
+                || !props.paint.filters.is_empty()
+                || !props.paint.backdrop_filters.is_empty()
+                || props.paint.blend_mode != crate::effects::BlendMode::Normal
+                || props.paint.clip_shape.is_some()
+                || props.paint.clip_text
+                || props.paint.border_image.is_some()
+            {
                 return false;
             }
             up = tree.boxes[at].flat_parent;
@@ -75,7 +84,10 @@ impl Painter<'_> {
 /// Whether items hold a picture or a rasterised gradient, which the list's tables are keyed to.
 fn pictured(items: &[PaintItem]) -> bool {
     items.iter().any(|item| match item {
-        PaintItem::Image { .. } | PaintItem::Video { .. } => true,
+        PaintItem::Image { .. }
+        | PaintItem::Video { .. }
+        | PaintItem::BorderImage { .. }
+        | PaintItem::PushTextClip { .. } => true,
         PaintItem::Box { background, .. } => background
             .iter()
             .any(|fill| matches!(fill, Fill::Raster(_) | Fill::Picture { .. })),

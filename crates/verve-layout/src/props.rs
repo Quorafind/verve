@@ -18,9 +18,15 @@ use crate::calc_expr::{CalcExpr, encode_calc_handle};
 use crate::display_list::{AppRegionKind, Cursor, Rgba};
 use crate::grid::{self, Raw};
 use crate::paint_style::{Paint, border_side_width};
+pub(crate) use crate::props_anchor::{AnchorSide, AnchorSpec, MultiCol};
+use crate::props_anchor::{
+    apply_flow_modes, parse_svg_viewbox, read_anchor_spec, read_multicol, svg_attr_dim,
+};
 use crate::replaced::{self, Replaced};
-use crate::transform::{Translation, parse_transform, parse_translate};
-use crate::value::{Dim, DimVal, Units, length_percent, length_percent_calc, number, pixels};
+use crate::transform::{BoxTransform, parse_box_transform};
+use crate::value::{
+    Dim, DimVal, Units, call_arguments, length_percent, length_percent_calc, number, pixels,
+};
 
 /// CSS's `display`, reduced to what layout tells apart.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -225,7 +231,7 @@ pub(crate) struct BoxProps {
     pub order: i32,
     pub opacity: f32,
     pub overflow: [Clip; 2],
-    pub translation: Option<Translation>,
+    pub transform: Option<BoxTransform>,
     /// `top`, `right`, `bottom`, `left` of a sticky box, as pixel or percentage lengths.
     pub sticky: [Option<Dim>; 4],
     /// The taffy style, as it was read: what the taffy node was made from. Held while the box is
@@ -267,6 +273,14 @@ pub(crate) struct BoxProps {
     pub intrinsic: [Option<f32>; 2],
     /// Where the box's baseline is, for the boxes that do not follow the usual rule.
     pub baseline: BaselineRule,
+    /// Element is currently in the document's Top Layer (e.g. `<dialog>.showModal()`).
+    pub top_layer: bool,
+    /// CSS Anchor Positioning metadata (`anchor-name`, `position-anchor`, `anchor()` insets).
+    pub anchor: Option<Box<AnchorSpec>>,
+    /// CSS Subgrid flags `[columns_is_subgrid, rows_is_subgrid]`.
+    pub subgrid: [bool; 2],
+    /// CSS Multi-column container parameters (`column-count` / `column-width` / `column-gap`).
+    pub multicol: Option<MultiCol>,
 }
 
 /// Intrinsic width keyword from CSS Sizing Level 3 (`min-content`, `max-content`, `fit-content`).
@@ -315,6 +329,18 @@ pub(crate) enum Follow {
     /// Neither is given: the size is the picture's own (the content size here), cut by the
     /// limits on both sides as the table of CSS 2.1, 10.4, has it.
     Natural([f32; 2]),
+    /// An inline `<svg>` with a `viewBox` ratio and no explicit CSS/HTML width or height: fills a
+    /// definite container (`100%`) or derives the missing side from its `viewBox` ratio.
+    SvgAuto(f32),
+}
+
+/// Default object size inside `300x150` preserving `ratio` (CSS Images 3 §5.3.1).
+pub(crate) fn default_svg_box(ratio: f32) -> [f32; 2] {
+    if ratio >= 2. {
+        [300., 300. / ratio]
+    } else {
+        [150. * ratio, 150.]
+    }
 }
 
 impl BoxProps {
@@ -328,7 +354,7 @@ impl BoxProps {
             order: 0,
             opacity: 1.,
             overflow: [Clip::Visible; 2],
-            translation: None,
+            transform: None,
             sticky: [None; 4],
             style: Some(Box::default()),
             paint: Paint::none(),
@@ -352,6 +378,10 @@ impl BoxProps {
             follow: Follow::Nothing,
             intrinsic: [None; 2],
             baseline: BaselineRule::Last,
+            top_layer: false,
+            anchor: None,
+            subgrid: [false; 2],
+            multicol: None,
         }
     }
 
@@ -368,10 +398,11 @@ impl BoxProps {
 
     /// Whether the box starts a stacking context of its own.
     pub(crate) fn is_stacking_context(&self, in_flex_or_grid: bool) -> bool {
-        self.position == Position::Fixed
+        self.top_layer
+            || self.position == Position::Fixed
             || self.position == Position::Sticky
             || self.opacity < 1.
-            || self.translation.is_some()
+            || self.transform.is_some()
             || self.isolated
             || (self.z_index.is_some() && (self.position.is_positioned() || in_flex_or_grid))
     }
@@ -419,7 +450,7 @@ impl BoxProps {
             order,
             opacity: _,
             overflow,
-            translation,
+            transform,
             sticky,
             style: _,
             paint: _,
@@ -437,6 +468,10 @@ impl BoxProps {
             follow,
             intrinsic,
             baseline,
+            top_layer,
+            anchor,
+            subgrid,
+            multicol,
         } = self;
         *display == other.display
             && *position == other.position
@@ -444,7 +479,7 @@ impl BoxProps {
             && *z_index == other.z_index
             && *order == other.order
             && *overflow == other.overflow
-            && *translation == other.translation
+            && *transform == other.transform
             && *sticky == other.sticky
             && *calcs == other.calcs
             && *intrinsic_width == other.intrinsic_width
@@ -464,6 +499,10 @@ impl BoxProps {
             && *follow == other.follow
             && *intrinsic == other.intrinsic
             && *baseline == other.baseline
+            && *top_layer == other.top_layer
+            && *anchor == other.anchor
+            && *subgrid == other.subgrid
+            && *multicol == other.multicol
     }
 
     /// Whether `other` keeps the same box-tree topology and layout-tree invariants as `self` so
@@ -478,7 +517,7 @@ impl BoxProps {
             order,
             opacity: _,
             overflow,
-            translation: _,
+            transform: _,
             sticky,
             style: _,
             paint: _,
@@ -496,6 +535,10 @@ impl BoxProps {
             follow,
             intrinsic,
             baseline,
+            top_layer,
+            anchor,
+            subgrid,
+            multicol,
         } = self;
         *display == other.display
             && *position == other.position
@@ -513,6 +556,10 @@ impl BoxProps {
             && *follow == other.follow
             && *intrinsic == other.intrinsic
             && *baseline == other.baseline
+            && *top_layer == other.top_layer
+            && *anchor == other.anchor
+            && *subgrid == other.subgrid
+            && *multicol == other.multicol
     }
 }
 
@@ -720,7 +767,11 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     let snapshot = context.snapshot;
     let tag = snapshot.dom.get(node).and_then(|n| n.tag());
     let mut reader = Reader::new(context, node);
-    let position = Position::parse(reader.text_or("position", "static"));
+    let top_layer = snapshot.dom.is_in_top_layer(node);
+    let mut position = Position::parse(reader.text_or("position", "static"));
+    if top_layer && !position.is_out_of_flow() {
+        position = Position::Fixed;
+    }
     // A box out of flow does not float, whatever `float` says.
     let float = !position.is_out_of_flow() && is_float_keyword(reader.text_or("float", "none"));
     let mut display = Display::parse(
@@ -732,39 +783,22 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     if float || position.is_out_of_flow() || context.blockify {
         display = display.blockified();
     }
-    let mut style = taffy::Style::default();
-    box_model(&mut reader, &mut style, display, position, float);
-    item_alignment(&reader, &mut style, display);
-    flex(&mut reader, &mut style);
-    let is_grid = matches!(display, Display::Grid | Display::InlineGrid);
-    if is_grid {
-        grid_container(&reader, &mut style);
-    }
-    let picture = replaced::read_picture(snapshot, node, tag, &reader.units);
-    let natural = picture
-        .as_ref()
-        .filter(|_| matches!(tag, Some("img" | "video")))
-        .map(|p| p.natural);
-    let follow = intrinsic(&reader, tag, natural, &mut style);
-    if snapshot.dom.is_iframe_document_root(node) && style.size.height == Dimension::AUTO {
-        style.size.height = percent(1.);
-    }
-    if context.in_grid {
-        grid_item(&reader, context.parent_areas, &mut style);
-    }
-    let translation = translation_of(&reader);
-    reader.unsupported += u32::from(translation.as_ref().is_some_and(|t| t.lossy));
+    let (style, subgrid, multicol, picture, follow) =
+        read_layout_style(&mut reader, context, node, tag, display, position, float);
+    let transform = transform_of(&reader);
+    reader.unsupported += u32::from(transform.as_ref().is_some_and(|t| t.lossy));
     let paint = Paint::read(snapshot, reader.style, &reader.units, reader.color);
     let (isolated, contains_fixed) = containment(
         &reader,
-        translation.is_some(),
-        paint.mask.is_some() || paint.clip_path.is_some(),
+        transform.is_some(),
+        paint.mask.is_some() || paint.clip_path.is_some() || paint.clip_shape.is_some(),
     );
-    let grid_areas = if is_grid {
+    let grid_areas = if matches!(display, Display::Grid | Display::InlineGrid) {
         grid::areas(reader.text_or("grid-template-areas", "none"))
     } else {
         grid::Areas::default()
     };
+    let anchor = read_anchor_spec(|k| reader.text(k), &reader.units);
     BoxProps {
         display,
         position,
@@ -779,7 +813,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
             .and_then(number)
             .map_or(1., |o| o.clamp(0., 1.)),
         overflow: overflow_for(&reader, tag),
-        translation,
+        transform,
         sticky: sticky_insets(&reader, position),
         paint,
         input: input_of(&reader),
@@ -797,7 +831,56 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         follow,
         intrinsic: [None; 2],
         baseline: BaselineRule::Last,
+        top_layer,
+        anchor,
+        subgrid,
+        multicol,
     }
+}
+
+fn read_layout_style(
+    reader: &mut Reader,
+    context: &ReadContext,
+    node: NodeId,
+    tag: Option<&str>,
+    display: Display,
+    position: Position,
+    float: bool,
+) -> (
+    taffy::Style,
+    [bool; 2],
+    Option<MultiCol>,
+    Option<Replaced>,
+    Follow,
+) {
+    let mut style = taffy::Style::default();
+    box_model(reader, &mut style, display, position, float);
+    item_alignment(reader, &mut style, display);
+    flex(reader, &mut style);
+    let subgrid = if matches!(display, Display::Grid | Display::InlineGrid) {
+        grid_container(reader, &mut style);
+        [
+            grid::is_subgrid(reader.text_or("grid-template-columns", "none")),
+            grid::is_subgrid(reader.text_or("grid-template-rows", "none")),
+        ]
+    } else {
+        [false; 2]
+    };
+    let multicol = read_multicol(|k| reader.text(k), &reader.units, display);
+    apply_flow_modes(|k| reader.text(k), display, multicol, &mut style);
+    let picture = replaced::read_picture(context.snapshot, node, tag, &reader.units);
+    let natural = picture
+        .as_ref()
+        .filter(|_| matches!(tag, Some("img" | "video")))
+        .map(|p| p.natural);
+    let follow = intrinsic(reader, tag, natural, &mut style);
+    if context.snapshot.dom.is_iframe_document_root(node) && style.size.height == Dimension::AUTO {
+        style.size.height = percent(1.);
+    }
+    if context.in_grid {
+        grid_item(reader, context.parent_areas, &mut style);
+    }
+    (style, subgrid, multicol, picture, follow)
 }
 
 fn input_of(reader: &Reader) -> Input {
@@ -899,17 +982,15 @@ fn app_region(reader: &Reader) -> Option<AppRegionKind> {
     }
 }
 
-fn translation_of(reader: &Reader) -> Option<Translation> {
-    let transform = reader
-        .text("transform")
-        .and_then(|text| parse_transform(text, &reader.units));
-    let translate = reader
-        .text("translate")
-        .and_then(|text| parse_translate(text, &reader.units));
-    match (translate, transform) {
-        (Some(first), Some(second)) => Some(first.then(second)),
-        (first, second) => first.or(second),
-    }
+fn transform_of(reader: &Reader) -> Option<BoxTransform> {
+    parse_box_transform(
+        reader.text("translate"),
+        reader.text("rotate"),
+        reader.text("scale"),
+        reader.text("transform"),
+        reader.text("transform-origin"),
+        &reader.units,
+    )
 }
 
 /// Whether `value` is one of the valid CSS `float` keywords that floats a box.
@@ -998,6 +1079,12 @@ fn box_model(
         y: taffy_overflow(overflow_y),
     };
     let inset = |reader: &mut Reader, side: &str| {
+        if reader
+            .text(side)
+            .is_some_and(|t| call_arguments(t.trim(), "anchor").is_some())
+        {
+            return auto();
+        }
         let dim = reader.dim(side);
         reader.margin_dim(dim)
     };
@@ -1283,6 +1370,54 @@ fn grid_item(reader: &Reader, areas: Option<&grid::Areas>, style: &mut taffy::St
 /// An `<img>` whose picture has arrived is as big as the picture, or follows its ratio from the one
 /// side its attributes or its style give; before that, `width` and `height` together give the
 /// size. Answers how the size follows the ratio, if it does.
+fn intrinsic_svg(reader: &Reader, style: &mut taffy::Style) -> Follow {
+    style.item_is_replaced = true;
+    let dom_node = reader.snapshot.dom.get(reader.node);
+    let said = |name: &str| reader.text(name).is_some();
+    let attr_dim = |name: &str| {
+        dom_node
+            .and_then(|n| n.attr(name))
+            .filter(|_| !said(name))
+            .and_then(|v| svg_attr_dim(v, &reader.units))
+    };
+    let ratio = dom_node
+        .and_then(|n| n.attr("viewBox").or_else(|| n.attr("viewbox")))
+        .and_then(parse_svg_viewbox);
+    if style.size.width == Dimension::AUTO
+        && let Some(dim) = attr_dim("width")
+    {
+        style.size.width = dim;
+    }
+    if style.size.height == Dimension::AUTO
+        && let Some(dim) = attr_dim("height")
+    {
+        style.size.height = dim;
+    }
+    let known = (
+        style.size.width != Dimension::AUTO,
+        style.size.height != Dimension::AUTO,
+    );
+    match (known, ratio, style.aspect_ratio) {
+        ((true, true), _, _) => Follow::Nothing,
+        ((true, false), Some(r), None) => Follow::Height(r),
+        ((false, true), Some(r), None) => Follow::Width(r),
+        ((false, false), Some(r), None) => {
+            style.size.width = percent(1.);
+            style.size.height = percent(1.);
+            Follow::SvgAuto(r)
+        }
+        ((has_w, has_h), _, _) => {
+            if !has_w {
+                style.size.width = length(300.);
+            }
+            if !has_h {
+                style.size.height = length(150.);
+            }
+            Follow::Nothing
+        }
+    }
+}
+
 fn intrinsic(
     reader: &Reader,
     tag: Option<&str>,
@@ -1291,13 +1426,14 @@ fn intrinsic(
 ) -> Follow {
     // A `<video>` with a poster is as big as its poster; without one, 300x150.
     // `<audio controls>` defaults to 300x54 (Electron 39.8.10); without `controls` UA sets `display: none`.
+    if tag == Some("svg") {
+        return intrinsic_svg(reader, style);
+    }
     let sized_by_picture = tag == Some("img") || (tag == Some("video") && natural.is_some());
     let (default_w, default_h) = match tag {
         Some("video") if natural.is_some() => (None, None),
         Some("audio") => (Some(300.), Some(54.)),
-        Some("canvas" | "iframe" | "video" | "embed" | "object" | "svg") => {
-            (Some(300.), Some(150.))
-        }
+        Some("canvas" | "iframe" | "video" | "embed" | "object") => (Some(300.), Some(150.)),
         Some("img") => (None, None),
         _ => return Follow::Nothing,
     };
@@ -1312,9 +1448,15 @@ fn intrinsic(
             .filter(|size| *size >= 0.)
     };
     // The attributes are presentational hints: a declaration of the property, `auto` too, wins.
+    // `<audio>` has no HTML `width`/`height` dimension attributes (HTML §4.8.16).
     let said = |name: &str| reader.text(name).is_some();
-    let wide = attribute("width").filter(|_| !said("width"));
-    let high = attribute("height").filter(|_| !said("height"));
+    let accepts_size_attrs = tag != Some("audio");
+    let wide = accepts_size_attrs
+        .then(|| attribute("width").filter(|_| !said("width")))
+        .flatten();
+    let high = accepts_size_attrs
+        .then(|| attribute("height").filter(|_| !said("height")))
+        .flatten();
     let natural = natural.filter(|size| size[0] > 0. && size[1] > 0.);
     let (css_wide, css_high) = (
         style.size.width != Dimension::AUTO,

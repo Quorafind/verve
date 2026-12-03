@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 use crate::common::{Laid, lay_out};
 
 /// 某项 CSS 特性在当前引擎中的实现状态。
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     /// 完整达到本探针的 W3C/Chromium 标准断言；若失败直接判测试失败（防回归）。

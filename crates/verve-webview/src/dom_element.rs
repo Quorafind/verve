@@ -320,12 +320,24 @@ impl DomElement {
         {
             return;
         }
-        window.with_content_mask(mask, |window| match &command.shape {
-            Shape::Fill {
-                bounds,
-                radii,
-                paint,
-            } => self.fill(*bounds, *radii, paint, list, origin, window),
+        window.with_content_mask(mask, |window| {
+            self.paint_shape(&command.shape, list, origin, window);
+        });
+    }
+
+    fn paint_shape(
+        &self,
+        shape: &Shape,
+        list: &DisplayList,
+        origin: gpui::Point<Pixels>,
+        window: &mut Window,
+    ) {
+        match shape {
+            Shape::Fill { .. }
+            | Shape::EllipticalFill { .. }
+            | Shape::BorderImage { .. }
+            | Shape::Border { .. }
+            | Shape::Shadow { .. } => self.paint_box_shape(shape, list, origin, window),
             Shape::Glyphs {
                 origin: at,
                 size,
@@ -362,7 +374,49 @@ impl DomElement {
                 alpha,
             } => self.video_picture(*bounds, *visible, *radii, (*node, *alpha), origin, window),
             Shape::Caret { bounds, color } => self.caret(*bounds, *color, list, origin, window),
-            Shape::MaskBegin(_) | Shape::MaskEnd => {}
+            Shape::TransformBegin(_)
+            | Shape::TransformEnd
+            | Shape::BlendBegin(_)
+            | Shape::BlendEnd
+            | Shape::FilterBegin { .. }
+            | Shape::FilterEnd
+            | Shape::BackdropFilter { .. }
+            | Shape::MaskBegin(_)
+            | Shape::MaskEnd => {}
+        }
+    }
+
+    fn paint_box_shape(
+        &self,
+        shape: &Shape,
+        list: &DisplayList,
+        origin: gpui::Point<Pixels>,
+        window: &mut Window,
+    ) {
+        match shape {
+            Shape::Fill {
+                bounds,
+                radii,
+                paint,
+            } => self.fill(*bounds, *radii, paint, list, origin, window),
+            Shape::EllipticalFill {
+                bounds,
+                radii_x,
+                radii_y,
+                paint,
+            } => {
+                let radii = [0, 1, 2, 3].map(|i| (radii_x[i] + radii_y[i]) * 0.5);
+                self.fill(*bounds, radii, paint, list, origin, window);
+            }
+            Shape::BorderImage {
+                bounds,
+                widths,
+                paint,
+                fill_center,
+                ..
+            } => {
+                self.paint_border_image(*bounds, *widths, paint, *fill_center, list, origin, window)
+            }
             Shape::Border {
                 bounds,
                 radii,
@@ -384,7 +438,37 @@ impl DomElement {
                 (*offset, *blur, *spread, *color, *inset),
                 window,
             ),
-        });
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_border_image(
+        &self,
+        bounds: Rect,
+        widths: [f32; 4],
+        paint: &crate::plan::Paint,
+        fill_center: bool,
+        list: &DisplayList,
+        origin: gpui::Point<Pixels>,
+        window: &mut Window,
+    ) {
+        if fill_center {
+            self.fill(bounds, [0.; 4], paint, list, origin, window);
+            return;
+        }
+        let [top, right, bottom, left] = widths;
+        let (x, y, w, h) = (bounds.x, bounds.y, bounds.width, bounds.height);
+        for strip in [
+            Rect::new(x, y, w, top),
+            Rect::new(x + w - right, y + top, right, (h - top - bottom).max(0.)),
+            Rect::new(x, y + h - bottom, w, bottom),
+            Rect::new(x, y + top, left, (h - top - bottom).max(0.)),
+        ] {
+            if strip.width > 0. && strip.height > 0. {
+                self.fill(strip, [0.; 4], paint, list, origin, window);
+            }
+        }
     }
 
     /// A mask group: the picture the software painter made of it, and its text over that.
@@ -547,6 +631,8 @@ fn shape_seen(shape: &Shape) -> Option<Option<Rect>> {
     match shape {
         Shape::Glyphs { bounds, .. }
         | Shape::Fill { bounds, .. }
+        | Shape::EllipticalFill { bounds, .. }
+        | Shape::BorderImage { bounds, .. }
         | Shape::Border { bounds, .. } => Some(Some(*bounds)),
         Shape::Picture {
             bounds, visible, ..

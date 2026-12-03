@@ -134,16 +134,26 @@ fn measure(body: &[PaintItem]) -> (Option<Rect>, bool) {
     let mut bounds: Option<Rect> = None;
     for item in body {
         match item {
-            PaintItem::PushClip { .. } | PaintItem::PushOpacity(_) | PaintItem::PushMask(_) => {
+            PaintItem::PushClip { .. }
+            | PaintItem::PushOpacity(_)
+            | PaintItem::PushMask(_)
+            | PaintItem::PushTransform(_)
+            | PaintItem::PushFilter { .. }
+            | PaintItem::PushBlendMode(_)
+            | PaintItem::PushTextClip { .. } => {
                 depth += 1;
             }
             PaintItem::PushScroll { .. } | PaintItem::PopScroll => cullable = false,
-            PaintItem::PopClip | PaintItem::PopOpacity | PaintItem::PopMask => {
-                match depth.checked_sub(1) {
-                    Some(less) => depth = less,
-                    None => cullable = false,
-                }
-            }
+            PaintItem::PopClip
+            | PaintItem::PopOpacity
+            | PaintItem::PopMask
+            | PaintItem::PopTransform
+            | PaintItem::PopFilter
+            | PaintItem::PopBlendMode
+            | PaintItem::PopTextClip => match depth.checked_sub(1) {
+                Some(less) => depth = less,
+                None => cullable = false,
+            },
             other => {
                 if let Some(extent) = other.extent() {
                     bounds = Some(bounds.map_or(extent, |all| all.union(&extent)));

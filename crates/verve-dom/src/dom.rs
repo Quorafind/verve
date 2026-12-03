@@ -232,6 +232,8 @@ pub struct Dom {
     inline_inherit: bool,
     /// Decoded URL fragment (`#id`) used to evaluate `:target`.
     target_fragment: Option<String>,
+    /// Elements currently in the HTML Top Layer (e.g. `<dialog>` opened via `showModal()`).
+    top_layer: Vec<NodeId>,
 }
 
 /// What changed since the arena was last asked.
@@ -296,6 +298,7 @@ impl Dom {
             files: HashMap::new(),
             inline_inherit: false,
             target_fragment: None,
+            top_layer: Vec::new(),
         };
         let document = dom.create_document();
         dom.slots[split(document).0].connected = true;
@@ -408,6 +411,32 @@ impl Dom {
             return false;
         }
         self.target_element() == Some(id)
+    }
+
+    /// Adds `id` to the document's Top Layer stack (e.g. `<dialog>.showModal()`).
+    pub fn push_top_layer(&mut self, id: NodeId) {
+        if !self.top_layer.contains(&id) {
+            self.top_layer.push(id);
+            self.mark(id);
+        }
+    }
+
+    /// Removes `id` from the document's Top Layer stack (e.g. `<dialog>.close()`).
+    pub fn remove_top_layer(&mut self, id: NodeId) {
+        if let Some(pos) = self.top_layer.iter().position(|&n| n == id) {
+            self.top_layer.remove(pos);
+            self.mark(id);
+        }
+    }
+
+    /// Whether `id` is currently connected and in the document's Top Layer (`:modal`).
+    pub fn is_in_top_layer(&self, id: NodeId) -> bool {
+        self.is_connected(id) && self.top_layer.contains(&id)
+    }
+
+    /// Elements currently in the Top Layer, bottom to top.
+    pub fn top_layer(&self) -> &[NodeId] {
+        &self.top_layer
     }
 
     /// Marks `id` changed.

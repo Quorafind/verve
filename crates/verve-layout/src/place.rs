@@ -16,6 +16,7 @@ use verve_dom::{NodeId, Rect};
 
 use crate::layout::{Laid, counted_boxes, extent_of};
 use crate::props::{Clip, Position};
+use crate::transform::Affine2D;
 use crate::tree::BoxTree;
 
 /// Where every box is on the screen, and how far each scroll container is scrolled.
@@ -25,6 +26,8 @@ pub(crate) struct Placed {
     /// The border box of each box as the display list has it: in the space of the frames it is
     /// inside, each taken at offset zero.
     pub paint_rect: Vec<Rect>,
+    /// Non-translation 2D affine transform of each box in its scroll frame's space, if any.
+    pub transform: Vec<Option<[f32; 6]>>,
     /// Whether the box is a frame: a scroll container the display list lets the shell scroll.
     pub frame: Vec<bool>,
     /// How far each box is scrolled (`[0, 0]` for one that does not scroll), after clamping.
@@ -140,9 +143,9 @@ pub(crate) fn screen_of(
             }
         };
         let size = laid.size[at];
-        screen = match &node.props.translation {
-            Some(translation) => {
-                let moved = translation.resolve(size[0], size[1]);
+        screen = match &node.props.transform {
+            Some(transform) => {
+                let moved = transform.resolve(size[0], size[1]);
                 [natural[0] + moved[0], natural[1] + moved[1]]
             }
             None => natural,
@@ -182,6 +185,39 @@ pub(crate) fn scrolling(
         .collect()
 }
 
+fn natural_origin(
+    tree: &BoxTree,
+    laid: &Laid,
+    placed: &Placed,
+    screen: &[[f32; 2]],
+    index: usize,
+) -> ([f32; 2], [f32; 2]) {
+    let node = &tree.boxes[index];
+    let origin = laid.origin[index];
+    match node.parent {
+        Some(parent) => {
+            let p = laid.origin[parent];
+            // The page's scroll is already in where the root element is.
+            let moved = if Some(parent) == tree.html {
+                [0.; 2]
+            } else {
+                placed.offset[parent]
+            };
+            let rel = [origin[0] - p[0] - moved[0], origin[1] - p[1] - moved[1]];
+            (
+                [screen[parent][0] + rel[0], screen[parent][1] + rel[1]],
+                rel,
+            )
+        }
+        None if node.props.position == Position::Fixed => (origin, origin),
+        None => {
+            let page = tree.html.map_or([0.; 2], |html| placed.offset[html]);
+            let pos = [origin[0] - page[0], origin[1] - page[1]];
+            (pos, pos)
+        }
+    }
+}
+
 /// Places the boxes with the scroll offsets `wanted` (by node, clamped to what each box can
 /// scroll to).
 pub(crate) fn place(
@@ -202,6 +238,7 @@ pub(crate) fn place(
     let mut placed = Placed {
         rect: Vec::with_capacity(count),
         paint_rect: Vec::with_capacity(count),
+        transform: Vec::with_capacity(count),
         frame,
         offset,
         content,
@@ -209,28 +246,9 @@ pub(crate) fn place(
     };
     let mut inside: Vec<[f32; 2]> = Vec::with_capacity(count);
     let mut screen: Vec<[f32; 2]> = Vec::with_capacity(count);
+    let mut world: Vec<Affine2D> = Vec::with_capacity(count);
     for (index, node) in tree.boxes.iter().enumerate() {
-        let origin = laid.origin[index];
-        let natural = match node.parent {
-            Some(parent) => {
-                let p = laid.origin[parent];
-                // The page's scroll is already in where the root element is.
-                let moved = if Some(parent) == tree.html {
-                    [0.; 2]
-                } else {
-                    placed.offset[parent]
-                };
-                [
-                    screen[parent][0] + origin[0] - p[0] - moved[0],
-                    screen[parent][1] + origin[1] - p[1] - moved[1],
-                ]
-            }
-            None if node.props.position == Position::Fixed => origin,
-            None => {
-                let page = tree.html.map_or([0.; 2], |html| placed.offset[html]);
-                [origin[0] - page[0], origin[1] - page[1]]
-            }
-        };
+        let (natural, rel_offset) = natural_origin(tree, laid, &placed, &screen, index);
         let mut at = natural;
         let size = laid.size[index];
         let mut shift = [0.; 2];
@@ -239,14 +257,35 @@ pub(crate) fn place(
             at = [at[0] + shift[0], at[1] + shift[1]];
         }
         placed.sticky.push(shift);
-        if let Some(translation) = &node.props.translation {
-            let moved = translation.resolve(size[0], size[1]);
-            at = [at[0] + moved[0], at[1] + moved[1]];
-        }
-        screen.push(at);
-        placed.rect.push(Rect::new(at[0], at[1], size[0], size[1]));
+        let parent_world = node.parent.map_or(Affine2D::IDENTITY, |p| world[p]);
+        let pre_world =
+            parent_world * Affine2D::translate(rel_offset[0] + shift[0], rel_offset[1] + shift[1]);
+        let local_affine = node
+            .props
+            .transform
+            .as_ref()
+            .map(|t| t.resolve_affine(size[0], size[1]))
+            .unwrap_or(Affine2D::IDENTITY);
+        let box_world = pre_world * local_affine;
+        world.push(box_world);
         let within = frames_within(tree, &placed, &inside, index);
         inside.push(within);
+        if local_affine.is_pure_translation() {
+            at = [at[0] + local_affine.m[4], at[1] + local_affine.m[5]];
+            placed.transform.push(None);
+        } else {
+            let paint_origin = [at[0] + within[0], at[1] + within[1]];
+            placed.transform.push(Some(
+                local_affine.around(paint_origin[0], paint_origin[1]).m,
+            ));
+        }
+        screen.push(at);
+        let visual_rect = if box_world.is_pure_translation() {
+            Rect::new(box_world.m[4], box_world.m[5], size[0], size[1])
+        } else {
+            box_world.map_rect(Rect::new(0., 0., size[0], size[1]))
+        };
+        placed.rect.push(visual_rect);
         placed.paint_rect.push(Rect::new(
             at[0] + within[0],
             at[1] + within[1],

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use verve_dom::css::Style;
+use verve_dom::css::{PseudoElement, Style};
 use verve_dom::{NodeId, Snapshot};
 
 use super::ifc::{Atom, Item, Parts, Span, TextItem, glyph_order, stops_of};
@@ -102,6 +102,8 @@ pub(crate) struct Collector<'a> {
     spans: Vec<Span>,
     atoms: Vec<Atom>,
     stack: Vec<usize>,
+    /// Unconsumed `::first-letter` text style for this block container, if any.
+    first_letter: Option<Arc<TextStyle>>,
 }
 
 impl<'a> Collector<'a> {
@@ -115,6 +117,17 @@ impl<'a> Collector<'a> {
         let root = style::read_cached(env, owner, cache);
         let mut styles = HashMap::new();
         styles.insert(owner, root.clone());
+        let first_letter = env
+            .snapshot
+            .pseudo
+            .get(&(owner, PseudoElement::FirstLetter))
+            .map(|pseudo| {
+                let mut merged = env.snapshot.node_style(owner).cloned().unwrap_or_default();
+                for (k, v) in pseudo.style.iter() {
+                    merged.insert(k.clone(), v.clone());
+                }
+                Arc::new(style::read_generated(env, owner, &merged))
+            });
         Self {
             env,
             owner,
@@ -126,6 +139,7 @@ impl<'a> Collector<'a> {
             spans: Vec::new(),
             atoms: Vec::new(),
             stack: Vec::new(),
+            first_letter,
         }
     }
 
@@ -231,6 +245,7 @@ impl<'a> Collector<'a> {
             max_width: 0.,
             min_width: 0.,
             avail: None,
+            avail_h: None,
         });
         self.flow.atomic();
         self.items.push(Item::Atomic(self.atoms.len() - 1));
@@ -339,6 +354,35 @@ impl<'a> Collector<'a> {
         &mut self,
         node: NodeId,
         style: &Arc<TextStyle>,
+        processed: Processed,
+        source_len: u32,
+        generated: bool,
+    ) {
+        if !generated
+            && self.first_letter.is_some()
+            && let Some((fl_start, fl_end)) = first_letter_range(&processed.text)
+        {
+            let fl_style = self.first_letter.take().expect("checked");
+            if fl_start > 0 {
+                let (head, head_src_end) = slice_processed(&processed, 0, fl_start, source_len);
+                self.push_text_run(node, style, head, head_src_end, false);
+            }
+            let (mid, mid_src_end) = slice_processed(&processed, fl_start, fl_end, source_len);
+            self.push_text_run(node, &fl_style, mid, mid_src_end, false);
+            if fl_end < processed.text.len() {
+                let (tail, tail_src_end) =
+                    slice_processed(&processed, fl_end, processed.text.len(), source_len);
+                self.push_text_run(node, style, tail, tail_src_end, false);
+            }
+            return;
+        }
+        self.push_text_run(node, style, processed, source_len, generated);
+    }
+
+    fn push_text_run(
+        &mut self,
+        node: NodeId,
+        style: &Arc<TextStyle>,
         mut processed: Processed,
         source_len: u32,
         generated: bool,
@@ -376,4 +420,80 @@ impl<'a> Collector<'a> {
             source_len,
         }));
     }
+}
+
+/// Finds the byte range `[start..end)` of the CSS `::first-letter` cluster in `text`:
+/// skips leading whitespace, includes leading opening punctuation, the first non-whitespace
+/// base character (plus combining marks), and any immediately trailing closing punctuation.
+fn first_letter_range(text: &str) -> Option<(usize, usize)> {
+    let mut iter = text.char_indices().peekable();
+    while iter.peek().is_some_and(|&(_, ch)| ch.is_whitespace()) {
+        iter.next();
+    }
+    let &(start, _) = iter.peek()?;
+    let is_open_punct = |ch: char| {
+        matches!(
+            ch,
+            '"' | '\'' | '(' | '[' | '{' | '«' | '“' | '‘' | '「' | '『' | '（' | '【' | '¡' | '¿'
+        )
+    };
+    let is_close_punct = |ch: char| {
+        matches!(
+            ch,
+            '"' | '\'' | ')' | ']' | '}' | '»' | '”' | '’' | '」' | '』' | '）' | '】'
+        )
+    };
+    let mut end = start;
+    while let Some(&(idx, ch)) = iter.peek() {
+        if is_open_punct(ch) {
+            end = idx + ch.len_utf8();
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    if let Some((idx, ch)) = iter.next() {
+        end = idx + ch.len_utf8();
+        while let Some(&(cidx, cch)) = iter.peek() {
+            if super::breaks::is_combining(cch) {
+                end = cidx + cch.len_utf8();
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        while let Some(&(pidx, pch)) = iter.peek() {
+            if is_close_punct(pch) {
+                end = pidx + pch.len_utf8();
+                iter.next();
+            } else {
+                break;
+            }
+        }
+    }
+    (end > start).then_some((start, end))
+}
+
+fn slice_processed(
+    processed: &Processed,
+    lo: usize,
+    hi: usize,
+    source_len: u32,
+) -> (Processed, u32) {
+    let text = processed.text[lo..hi].to_owned();
+    let map: Vec<CharMap> = processed
+        .map
+        .iter()
+        .filter(|m| (m.byte as usize) >= lo && (m.byte as usize) < hi)
+        .map(|m| CharMap {
+            byte: m.byte - lo as u32,
+            source: m.source,
+        })
+        .collect();
+    let end_source = processed
+        .map
+        .iter()
+        .find(|m| (m.byte as usize) >= hi)
+        .map_or(source_len, |m| m.source);
+    (Processed { text, map }, end_source)
 }

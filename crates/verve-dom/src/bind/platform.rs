@@ -700,7 +700,43 @@ const CSS_FUNCTIONS: &[Method] = &[
         };
         Ok(supported.into())
     }),
-    ("registerProperty", 1, |_, _, _| Ok(JsValue::undefined())),
+    ("registerProperty", 1, |_, args, cx| {
+        let Some(def) = args.first().and_then(JsValue::as_object) else {
+            return Ok(JsValue::undefined());
+        };
+        let def_val: JsValue = def.into();
+        let name = get(&def_val, "name", cx)?
+            .as_string()
+            .map(|s| s.to_std_string_escaped())
+            .unwrap_or_default();
+        if !name.starts_with("--") || name.len() <= 2 {
+            return Ok(JsValue::undefined());
+        }
+        let syntax = get(&def_val, "syntax", cx)?
+            .as_string()
+            .map(|s| s.to_std_string_escaped())
+            .unwrap_or_else(|| "*".to_owned());
+        let inherits = get(&def_val, "inherits", cx)?.to_boolean();
+        let initial = get(&def_val, "initialValue", cx)?;
+        let initial_decl = if !initial.is_undefined() && !initial.is_null() {
+            let val = initial.to_string(cx)?.to_std_string_escaped();
+            format!("initial-value: {val};")
+        } else {
+            String::new()
+        };
+        let css = format!(
+            "@property {name} {{ syntax: \"{}\"; inherits: {}; {initial_decl} }}",
+            syntax.replace('"', "\\\""),
+            if inherits { "true" } else { "false" }
+        );
+        let shared_state = shared(cx);
+        let mut state = shared_state.borrow_mut();
+        state.put_sheet(
+            crate::state::SheetOwner::Embedder(format!("__verve_property_{name}")),
+            &css,
+        );
+        Ok(JsValue::undefined())
+    }),
 ];
 
 // ─── Geometry ───────────────────────────────────────────────────────────────────────────────

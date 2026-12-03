@@ -47,6 +47,10 @@ pub(super) struct Acc {
     pub first: bool,
     /// The ellipsis that ends the line, and where it goes.
     pub ellipsis: Option<(f32, Arc<ShapedRun>)>,
+    /// Whether the most recently placed chunk on this line ended at a soft-hyphen opportunity.
+    pub soft_hyphen: bool,
+    /// Visible `'-'` appended when this line broke at a soft-hyphen opportunity.
+    pub trailing_hyphen: Option<(f32, Arc<ShapedRun>)>,
 }
 
 /// The lines so far.
@@ -73,8 +77,12 @@ pub(super) fn build(ifc: &Ifc, width: f32) -> InlineLayout {
         },
         stack: Vec::new(),
     };
-    for chunk in &ifc.chunks {
-        filler.place(chunk.clone());
+    for (idx, chunk) in ifc.chunks.iter().enumerate() {
+        let next_fit = ifc.chunks.get(idx + 1).map(|next| {
+            let (full, trailing) = widths(ifc, next, width);
+            full - trailing
+        });
+        filler.place(chunk.clone(), next_fit);
     }
     let lines = filler.close();
     finish::all(ifc, lines, width)
@@ -82,12 +90,19 @@ pub(super) fn build(ifc: &Ifc, width: f32) -> InlineLayout {
 
 impl Filler<'_> {
     /// Puts a chunk on the current line, or on the lines after it.
-    fn place(&mut self, mut chunk: Chunk) {
+    fn place(&mut self, mut chunk: Chunk, next_fit: Option<f32>) {
         loop {
             let (full, trailing) = widths(self.ifc, &chunk, self.width);
             let fit = full - trailing;
             let room = self.width - self.current.x;
-            if fit <= room + EPSILON {
+            let hyphen_reserve =
+                if chunk.soft_hyphen && next_fit.is_some_and(|nf| fit + nf > room + EPSILON) {
+                    let root = &self.ifc.root;
+                    self.ifc.measurer.shape("-", root.font, root.size).width
+                } else {
+                    0.
+                };
+            if fit + hyphen_reserve <= room + EPSILON {
                 self.put(&chunk);
                 return;
             }
@@ -124,6 +139,7 @@ impl Filler<'_> {
             self.current.x += width;
             self.track(piece);
         }
+        self.current.soft_hyphen = chunk.soft_hyphen;
         if chunk.forced {
             self.break_line(true);
         }
@@ -173,6 +189,12 @@ impl Filler<'_> {
             ..Acc::default()
         };
         let mut done = std::mem::replace(&mut self.current, next);
+        if !forced && done.soft_hyphen {
+            let root = &self.ifc.root;
+            let run = self.ifc.measurer.shape("-", root.font, root.size);
+            done.trailing_hyphen = Some((done.x, run.clone()));
+            done.x += run.width;
+        }
         done.forced = forced;
         self.lines.push(done);
     }

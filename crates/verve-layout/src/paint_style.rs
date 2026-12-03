@@ -12,6 +12,7 @@ use verve_dom::{Rect, Snapshot};
 
 use crate::background::{Layer, read_layers};
 use crate::display_list::{Border, BorderLine, Fill, ImageKey, RasterSpec, Rgba, Shadow};
+use crate::effects::{BlendMode, BorderImageSpec, ClipShapeSpec, FilterOp, parse_filters};
 use crate::gradient::{Gradient, gradient_line};
 use crate::mask::MaskStyle;
 use crate::shadow;
@@ -160,6 +161,18 @@ pub(crate) struct Paint {
     pub mask: Option<MaskStyle>,
     /// The box's `clip-path: inset(...)`, if it has one.
     pub clip_path: Option<ClipInset>,
+    /// The box's geometric `clip-path` (`polygon()`, `circle()`, `ellipse()`, `path()`).
+    pub clip_shape: Option<ClipShapeSpec>,
+    /// CSS `filter` operations.
+    pub filters: Vec<FilterOp>,
+    /// CSS `backdrop-filter` operations.
+    pub backdrop_filters: Vec<FilterOp>,
+    /// CSS `mix-blend-mode`.
+    pub blend_mode: BlendMode,
+    /// Whether `background-clip: text` clips backgrounds to the element's text glyphs.
+    pub clip_text: bool,
+    /// CSS `border-image` 9-slice specification.
+    pub border_image: Option<BorderImageSpec>,
 }
 
 impl Paint {
@@ -174,6 +187,12 @@ impl Paint {
             outline: None,
             mask: None,
             clip_path: None,
+            clip_shape: None,
+            filters: Vec::new(),
+            backdrop_filters: Vec::new(),
+            blend_mode: BlendMode::Normal,
+            clip_text: false,
+            border_image: None,
         }
     }
 
@@ -196,7 +215,25 @@ impl Paint {
         let shadows = text("box-shadow")
             .map(|value| shadow::parse(value, color, units))
             .unwrap_or_default();
-        let clip_path = text("clip-path").and_then(|value| ClipInset::parse(value, units));
+        let raw_clip = text("clip-path");
+        let clip_path = raw_clip.and_then(|value| ClipInset::parse(value, units));
+        let clip_shape = if clip_path.is_none() {
+            raw_clip.and_then(|value| ClipShapeSpec::parse(value, units))
+        } else {
+            None
+        };
+        let filters = text("filter")
+            .map(|v| parse_filters(v, color, units))
+            .unwrap_or_default();
+        let backdrop_filters = text("backdrop-filter")
+            .map(|v| parse_filters(v, color, units))
+            .unwrap_or_default();
+        let blend_mode = text("mix-blend-mode").map_or(BlendMode::Normal, BlendMode::parse);
+        let clip_text = text("background-clip").is_some_and(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("text"))
+        });
+        let border_image = BorderImageSpec::read(snapshot, style, color, units);
         Paint {
             background_color,
             layers,
@@ -206,6 +243,12 @@ impl Paint {
             outline: outline(&text, units, color),
             mask: MaskStyle::read(snapshot, Some(style), color, units),
             clip_path,
+            clip_shape,
+            filters,
+            backdrop_filters,
+            blend_mode,
+            clip_text,
+            border_image,
         }
     }
 
@@ -236,6 +279,37 @@ impl Paint {
     /// Whether the corners are the same as `other`'s.
     pub(crate) fn same_corners(&self, other: &Paint) -> bool {
         self.radii == other.radii
+    }
+
+    /// Resolves elliptical corner radii `(rx, Option<ry>)` with CSS Backgrounds 3 corner overlap
+    /// scaling. Returns `ry = None` when all four corners are circular (`rx == ry`).
+    pub(crate) fn radii_xy(&self, width: f32, height: f32) -> ([f32; 4], Option<[f32; 4]>) {
+        let mut rx = [0.; 4];
+        let mut ry = [0.; 4];
+        for i in 0..4 {
+            rx[i] = resolve(self.radii[i].0, width).max(0.);
+            ry[i] = resolve(self.radii[i].1, height).max(0.);
+        }
+        let ratios = [
+            width / (rx[0] + rx[1]),
+            width / (rx[2] + rx[3]),
+            height / (ry[1] + ry[2]),
+            height / (ry[3] + ry[0]),
+        ];
+        let scale = ratios
+            .into_iter()
+            .filter(|ratio| ratio.is_finite())
+            .fold(1_f32, f32::min);
+        if scale < 1. {
+            rx = rx.map(|r| r * scale);
+            ry = ry.map(|r| r * scale);
+        }
+        let elliptical = (0..4).any(|i| (rx[i] - ry[i]).abs() > 1e-3);
+        if elliptical {
+            (rx, Some(ry))
+        } else {
+            (rx, None)
+        }
     }
 
     /// The corner radii in a box of `width` by `height`: an elliptical corner takes the smaller of
@@ -475,6 +549,12 @@ mod tests {
             outline: None,
             mask: None,
             clip_path: None,
+            clip_shape: None,
+            filters: Vec::new(),
+            backdrop_filters: Vec::new(),
+            blend_mode: BlendMode::Normal,
+            clip_text: false,
+            border_image: None,
         }
     }
 

@@ -68,6 +68,9 @@ impl BoxNode {
             || self.props.position.is_out_of_flow()
             || self.props.intrinsic_width.is_some()
             || self.props.calcs.is_some()
+            || self.props.anchor.is_some()
+            || self.props.subgrid != [false; 2]
+            || self.props.multicol.is_some()
     }
 
     /// Lets go of the box's copy of its style when taffy's is the same.
@@ -137,9 +140,11 @@ pub(crate) struct BoxTree {
     pub laid_once: bool,
     /// For each atomic inline, the room (`avail`) it was last sized for, once it was: an atom
     /// whose taffy root has not been made dirty since, offered the same room, is as it was.
-    pub atom_sized: Vec<Option<Option<f32>>>,
+    pub atom_sized: Vec<Option<(Option<f32>, Option<f32>)>>,
     /// The `outside` list markers, by the box of their item: painted by it, in no line.
     pub markers: HashMap<usize, Marker>,
+    /// Box indices of elements currently in the HTML Top Layer, bottom to top.
+    pub top_layer: Vec<usize>,
 }
 
 /// Where a table cell goes in the grid a table becomes.
@@ -268,6 +273,7 @@ impl<'a> Builder<'a> {
     ) -> BoxProps {
         let tag = self.snapshot.dom.get(node).and_then(|n| n.tag());
         if let Some(arc) = self.snapshot.node_style_arc(node)
+            && !self.snapshot.dom.is_in_top_layer(node)
             && is_cacheable_box(tag, arc, areas)
         {
             let initial = Display::parse(initial_value("display", tag).unwrap_or("inline"));
@@ -431,6 +437,9 @@ impl Builder<'_> {
     /// containing block: the nearest positioned or transformed ancestor) and a fixed box (the
     /// nearest transformed one, else the viewport).
     fn layout_parent(&self, props: &BoxProps, flat_parent: Option<usize>) -> Option<usize> {
+        if props.top_layer {
+            return None;
+        }
         let nearest = |wants: fn(&(usize, bool, bool)) -> bool| {
             self.containers
                 .iter()
@@ -808,25 +817,8 @@ impl Builder<'_> {
         for node in &mut self.boxes {
             node.shed_style();
         }
-        let (width, height) = viewport;
-        let root_style = taffy::Style {
-            display: taffy::Display::Block,
-            size: Size {
-                width: length(width),
-                height: length(height),
-            },
-            ..taffy::Style::default()
-        };
-        let top: Vec<taffy::NodeId> = self
-            .boxes
-            .iter()
-            .filter(|node| node.parent.is_none())
-            .map(|node| node.taffy)
-            .collect();
-        let root = taffy
-            .new_with_children(root_style, &top)
-            .expect("the root holds nodes of this tree");
-        let by_node = self
+        let root = Self::create_taffy_root(&mut taffy, &self.boxes, viewport);
+        let by_node: HashMap<NodeId, usize> = self
             .boxes
             .iter()
             .enumerate()
@@ -846,6 +838,14 @@ impl Builder<'_> {
         } else {
             Vec::new()
         };
+        let top_layer: Vec<usize> = self
+            .snapshot
+            .dom
+            .top_layer()
+            .iter()
+            .filter_map(|node| by_node.get(node).copied())
+            .filter(|&idx| self.boxes[idx].props.top_layer)
+            .collect();
         let atoms_count = atoms.len();
         BoxTree {
             boxes: self.boxes,
@@ -866,7 +866,32 @@ impl Builder<'_> {
             laid_once: false,
             atom_sized: vec![None; atoms_count],
             markers: self.markers.into_iter().collect(),
+            top_layer,
         }
+    }
+
+    fn create_taffy_root(
+        taffy: &mut LayoutTree<Ifc>,
+        boxes: &[BoxNode],
+        viewport: (f32, f32),
+    ) -> taffy::NodeId {
+        let (width, height) = viewport;
+        let root_style = taffy::Style {
+            display: taffy::Display::Block,
+            size: Size {
+                width: length(width),
+                height: length(height),
+            },
+            ..taffy::Style::default()
+        };
+        let top: Vec<taffy::NodeId> = boxes
+            .iter()
+            .filter(|node| node.parent.is_none())
+            .map(|node| node.taffy)
+            .collect();
+        taffy
+            .new_with_children(root_style, &top)
+            .expect("the root holds nodes of this tree")
     }
 
     /// Creates the taffy node of every box: a leaf from its style, holding the inline content if

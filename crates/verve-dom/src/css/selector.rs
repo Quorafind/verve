@@ -81,6 +81,10 @@ pub(super) enum Pseudo {
     Enabled,
     Required,
     Optional,
+    Valid,
+    Invalid,
+    InRange,
+    OutOfRange,
     ReadOnly,
     ReadWrite,
     PlaceholderShown,
@@ -88,6 +92,7 @@ pub(super) enum Pseudo {
     Root,
     Scope,
     Target,
+    Modal,
     Link,
     Defined,
     /// What is never so here: `:visited`, `:fullscreen`…
@@ -574,6 +579,16 @@ impl Pseudo {
             Pseudo::Enabled => is_field(tag) && !disabled(dom, id),
             Pseudo::Required => node.attr("required").is_some(),
             Pseudo::Optional => is_field(tag) && node.attr("required").is_none(),
+            Pseudo::Valid => {
+                super::validity::is_validatable_subject(dom, id, node, tag)
+                    && super::validity::is_subject_valid(dom, id, node, tag)
+            }
+            Pseudo::Invalid => {
+                super::validity::is_validatable_subject(dom, id, node, tag)
+                    && !super::validity::is_subject_valid(dom, id, node, tag)
+            }
+            Pseudo::InRange => super::validity::range_status(dom, id, node, tag) == Some(true),
+            Pseudo::OutOfRange => super::validity::range_status(dom, id, node, tag) == Some(false),
             Pseudo::ReadOnly => !editable(dom, id),
             Pseudo::ReadWrite => editable(dom, id),
             Pseudo::PlaceholderShown => {
@@ -591,6 +606,7 @@ impl Pseudo {
                 }),
             },
             Pseudo::Target => dom.is_target(id),
+            Pseudo::Modal => dom.is_in_top_layer(id),
             Pseudo::Link => matches!(tag, "a" | "area") && node.attr("href").is_some(),
             Pseudo::Defined => true,
             Pseudo::Never => false,
@@ -786,7 +802,7 @@ fn nth(a: i32, b: i32, index: i32) -> bool {
 
 /// Whether `:disabled` holds for the form control or option `id`. An option is disabled by its own
 /// attribute or its `<optgroup>`'s, not by a disabled fieldset around its select.
-fn disabled(dom: &Dom, id: NodeId) -> bool {
+pub(super) fn disabled(dom: &Dom, id: NodeId) -> bool {
     match dom.get(id).and_then(|n| n.tag()) {
         Some("option") => dom.option_disabled(id),
         Some("optgroup") => dom.get(id).is_some_and(|n| n.attr("disabled").is_some()),
@@ -1351,6 +1367,7 @@ impl<'a> Parser<'a> {
             "host" => Pseudo::Host(None),
             "scope" => Pseudo::Scope,
             "target" => Pseudo::Target,
+            "modal" => Pseudo::Modal,
             "link" | "any-link" => Pseudo::Link,
             "defined" => Pseudo::Defined,
             "first-child" => structural(0, 1, false, false),
@@ -1359,10 +1376,14 @@ impl<'a> Parser<'a> {
             "last-of-type" => structural(0, 1, true, true),
             "only-child" => only(false),
             "only-of-type" => only(true),
-            "visited" | "target-within" | "fullscreen" | "modal" | "popover-open" | "autofill"
-            | "-webkit-autofill" | "indeterminate" | "invalid" | "user-invalid" | "playing"
-            | "paused" | "picture-in-picture" | "open" => Pseudo::Never,
-            "valid" | "user-valid" | "default" | "in-range" | "local-link" => Pseudo::Defined,
+            "visited" | "target-within" | "fullscreen" | "popover-open" | "autofill"
+            | "-webkit-autofill" | "indeterminate" | "playing" | "paused"
+            | "picture-in-picture" | "open" => Pseudo::Never,
+            "invalid" | "user-invalid" => Pseudo::Invalid,
+            "valid" | "user-valid" => Pseudo::Valid,
+            "in-range" => Pseudo::InRange,
+            "out-of-range" => Pseudo::OutOfRange,
+            "default" | "local-link" => Pseudo::Defined,
             other
                 if other.starts_with("-webkit-")
                     || other.starts_with("-moz-")

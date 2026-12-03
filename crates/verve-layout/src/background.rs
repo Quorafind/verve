@@ -175,6 +175,23 @@ pub(crate) fn read_prefixed(
 }
 
 impl BgPicture {
+    /// A simple single-tile stretched picture helper (used by `border-image`).
+    pub(crate) fn simple(key: ImageKey, natural: [f32; 2]) -> Self {
+        Self {
+            key,
+            natural,
+            ratio_only: false,
+            size: Size::Lengths(
+                crate::value::Dim::Percent(1.),
+                crate::value::Dim::Percent(1.),
+            ),
+            position: [Pos::START; 2],
+            repeat: [Repeat::Single; 2],
+            origin: Edge::Border,
+            clip: Edge::Border,
+        }
+    }
+
     /// The tiles of this layer in a box of `size`, with borders and paddings `[top, right, bottom,
     /// left]` as given. `None` when nothing of the layer shows.
     pub(crate) fn fill(&self, size: [f32; 2], border: [f32; 4], padding: [f32; 4]) -> Option<Fill> {

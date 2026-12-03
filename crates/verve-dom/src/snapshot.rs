@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::canvas;
-use crate::css::{Computed, PseudoBox, PseudoElement, Style};
+use crate::css::{Computed, PseudoBox, PseudoElement, ScrollAnimSpec, Style};
 use crate::dom::{Dom, NodeId};
 use crate::media::MediaState;
 
@@ -37,6 +37,8 @@ pub struct SnapshotData {
     /// that are no boxes of their own: `::placeholder`, `::selection`, a scrollbar's thumb.
     /// They are not in the DOM, as in a browser.
     pub pseudo: Arc<HashMap<(NodeId, PseudoElement), PseudoBox>>,
+    /// Active scroll-driven CSS animations (`animation-timeline: scroll(...)`).
+    pub scroll_animations: Arc<Vec<ScrollAnimSpec>>,
 }
 
 impl std::ops::Deref for Snapshot {
@@ -48,6 +50,30 @@ impl std::ops::Deref for Snapshot {
 }
 
 impl Snapshot {
+    /// Returns a cloned snapshot with `overrides` merged into its computed styles.
+    pub fn with_style_overrides(&self, overrides: &HashMap<NodeId, Style>) -> Self {
+        if overrides.is_empty() {
+            return self.clone();
+        }
+        let mut styles = self.styles.clone();
+        styles.apply_overrides(overrides);
+        Snapshot(Arc::new(SnapshotData {
+            dom: self.dom.clone(),
+            styles,
+            revision: self.revision,
+            viewport: self.viewport,
+            url: self.url.clone(),
+            scroll_offsets: self.scroll_offsets.clone(),
+            media: self.media.clone(),
+            canvases: self.canvases.clone(),
+            images: self.images.clone(),
+            image_sources: self.image_sources.clone(),
+            base_url: self.base_url.clone(),
+            pseudo: self.pseudo.clone(),
+            scroll_animations: self.scroll_animations.clone(),
+        }))
+    }
+
     /// A node's computed value of `property`.
     pub fn style(&self, node: NodeId, property: &str) -> Option<&str> {
         self.node_style(node)

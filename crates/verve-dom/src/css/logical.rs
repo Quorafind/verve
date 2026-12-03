@@ -21,13 +21,67 @@ pub(super) fn maybe_logical(name: &str) -> bool {
         || name.starts_with("border-end-")
 }
 
-/// The physical side of an edge: `inline` is the horizontal axis, `start` its first edge.
-fn side(inline: bool, start: bool, rtl: bool) -> &'static str {
-    match (inline, start, rtl) {
-        (true, true, false) | (true, false, true) => "left",
-        (true, _, _) => "right",
-        (false, true, _) => "top",
-        (false, false, _) => "bottom",
+/// CSS `writing-mode` simplified to the three physical axis orientations relevant to logical
+/// property mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WritingMode {
+    #[default]
+    HorizontalTb,
+    VerticalRl,
+    VerticalLr,
+}
+
+impl WritingMode {
+    pub(super) fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "vertical-rl" | "sideways-rl" => Self::VerticalRl,
+            "vertical-lr" | "sideways-lr" => Self::VerticalLr,
+            _ => Self::HorizontalTb,
+        }
+    }
+
+    pub(super) fn is_vertical(self) -> bool {
+        !matches!(self, Self::HorizontalTb)
+    }
+
+    pub(super) fn code(self) -> char {
+        match self {
+            Self::HorizontalTb => 'h',
+            Self::VerticalRl => 'r',
+            Self::VerticalLr => 'l',
+        }
+    }
+
+    pub(super) fn from_code(ch: char) -> Self {
+        match ch {
+            'r' => Self::VerticalRl,
+            'l' => Self::VerticalLr,
+            _ => Self::HorizontalTb,
+        }
+    }
+}
+
+/// The physical side of an edge under `(direction, writing-mode)` (CSS Logical Properties 1 §2).
+fn side(inline: bool, start: bool, rtl: bool, wm: WritingMode) -> &'static str {
+    match wm {
+        WritingMode::HorizontalTb => match (inline, start, rtl) {
+            (true, true, false) | (true, false, true) => "left",
+            (true, _, _) => "right",
+            (false, true, _) => "top",
+            (false, false, _) => "bottom",
+        },
+        WritingMode::VerticalRl => match (inline, start, rtl) {
+            (true, true, false) | (true, false, true) => "top",
+            (true, _, _) => "bottom",
+            (false, true, _) => "right",
+            (false, false, _) => "left",
+        },
+        WritingMode::VerticalLr => match (inline, start, rtl) {
+            (true, true, false) | (true, false, true) => "top",
+            (true, _, _) => "bottom",
+            (false, true, _) => "left",
+            (false, false, _) => "right",
+        },
     }
 }
 
@@ -85,54 +139,47 @@ pub(super) fn is_pair(name: &str) -> bool {
     }
 }
 
-/// The physical declarations `name: value` stands for on an element that reads `rtl`, in the
+/// The physical declarations `name: value` stands for on an element with `(rtl, wm)`, in the
 /// order they apply; `None` when `name` is no logical property. With an empty `value` the
 /// names alone are right.
-pub(super) fn physical(name: &str, value: &str, rtl: bool) -> Option<Vec<(String, String)>> {
+pub(super) fn physical(
+    name: &str,
+    value: &str,
+    rtl: bool,
+    wm: WritingMode,
+) -> Option<Vec<(String, String)>> {
     if !maybe_logical(name) {
         return None;
     }
     let one = |name: &str| Some(vec![(name.to_owned(), value.to_owned())]);
+    let vert = wm.is_vertical();
     match name {
-        "inline-size" => return one("width"),
-        "block-size" => return one("height"),
-        "min-inline-size" => return one("min-width"),
-        "min-block-size" => return one("min-height"),
-        "max-inline-size" => return one("max-width"),
-        "max-block-size" => return one("max-height"),
-        "border-start-start-radius" => {
-            return one(if rtl {
-                "border-top-right-radius"
+        "inline-size" => return one(if vert { "height" } else { "width" }),
+        "block-size" => return one(if vert { "width" } else { "height" }),
+        "min-inline-size" => return one(if vert { "min-height" } else { "min-width" }),
+        "min-block-size" => return one(if vert { "min-width" } else { "min-height" }),
+        "max-inline-size" => return one(if vert { "max-height" } else { "max-width" }),
+        "max-block-size" => return one(if vert { "max-width" } else { "max-height" }),
+        "border-start-start-radius"
+        | "border-start-end-radius"
+        | "border-end-start-radius"
+        | "border-end-end-radius" => {
+            let block_start = name.starts_with("border-start-");
+            let inline_start = name.ends_with("-start-radius");
+            let b = side(false, block_start, rtl, wm);
+            let i = side(true, inline_start, rtl, wm);
+            let (v, h) = if matches!(b, "top" | "bottom") {
+                (b, i)
             } else {
-                "border-top-left-radius"
-            });
-        }
-        "border-start-end-radius" => {
-            return one(if rtl {
-                "border-top-left-radius"
-            } else {
-                "border-top-right-radius"
-            });
-        }
-        "border-end-start-radius" => {
-            return one(if rtl {
-                "border-bottom-right-radius"
-            } else {
-                "border-bottom-left-radius"
-            });
-        }
-        "border-end-end-radius" => {
-            return one(if rtl {
-                "border-bottom-left-radius"
-            } else {
-                "border-bottom-right-radius"
-            });
+                (i, b)
+            };
+            return Some(vec![(format!("border-{v}-{h}-radius"), value.to_owned())]);
         }
         _ => {}
     }
     let (family, rest) = name.split_once('-')?;
     if family == "border" {
-        return border(rest, value, rtl);
+        return border(rest, value, rtl, wm);
     }
     let named = |side: &str| match family {
         "margin" | "padding" => format!("{family}-{side}"),
@@ -143,14 +190,14 @@ pub(super) fn physical(name: &str, value: &str, rtl: bool) -> Option<Vec<(String
     }
     let (inline, edge) = axis(rest)?;
     Some(match edge {
-        Some(start) => vec![(named(side(inline, start, rtl)), value.to_owned())],
+        Some(start) => vec![(named(side(inline, start, rtl, wm)), value.to_owned())],
         None => {
             let Some((first, second)) = pair(value) else {
                 return Some(Vec::new());
             };
             vec![
-                (named(side(inline, true, rtl)), first),
-                (named(side(inline, false, rtl)), second),
+                (named(side(inline, true, rtl, wm)), first),
+                (named(side(inline, false, rtl, wm)), second),
             ]
         }
     })
@@ -158,7 +205,7 @@ pub(super) fn physical(name: &str, value: &str, rtl: bool) -> Option<Vec<(String
 
 /// `border-inline-start`, `border-block-end-width`, `border-inline-color`… (`rest` is what
 /// follows `border-`).
-fn border(rest: &str, value: &str, rtl: bool) -> Option<Vec<(String, String)>> {
+fn border(rest: &str, value: &str, rtl: bool, wm: WritingMode) -> Option<Vec<(String, String)>> {
     let (head, tail) = match rest.split_once('-') {
         Some((head, tail)) if head == "inline" || head == "block" => (head, tail),
         _ if rest == "inline" || rest == "block" => (rest, ""),
@@ -166,7 +213,7 @@ fn border(rest: &str, value: &str, rtl: bool) -> Option<Vec<(String, String)>> {
     };
     let inline = head == "inline";
     let physical = |start: bool, part: &str| {
-        let side = side(inline, start, rtl);
+        let side = side(inline, start, rtl, wm);
         if part.is_empty() {
             format!("border-{side}")
         } else {
@@ -205,7 +252,10 @@ pub(crate) fn computed(style: &Style, property: &str, tag: Option<&str>) -> Opti
     let rtl = style
         .get("direction")
         .is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"));
-    let names = physical(property, "", rtl)?;
+    let wm = style
+        .get("writing-mode")
+        .map_or(WritingMode::HorizontalTb, |w| WritingMode::parse(w));
+    let names = physical(property, "", rtl, wm)?;
     let read = |name: &str| -> String {
         if name.matches('-').count() == 1 && name.starts_with("border-") {
             // A side's shorthand: width, style and color.
@@ -230,7 +280,7 @@ mod tests {
     use super::*;
 
     fn names(name: &str, rtl: bool) -> Vec<String> {
-        physical(name, "1px", rtl)
+        physical(name, "1px", rtl, WritingMode::HorizontalTb)
             .unwrap()
             .into_iter()
             .map(|(n, _)| n)
@@ -259,7 +309,8 @@ mod tests {
 
     #[test]
     fn pairs_open_start_first() {
-        let both = physical("margin-inline", "4px 5px", true).unwrap();
+        let h = WritingMode::HorizontalTb;
+        let both = physical("margin-inline", "4px 5px", true, h).unwrap();
         assert_eq!(
             both,
             [
@@ -267,7 +318,7 @@ mod tests {
                 ("margin-left".into(), "5px".into())
             ]
         );
-        let one = physical("padding-block", "3px", false).unwrap();
+        let one = physical("padding-block", "3px", false, h).unwrap();
         assert_eq!(
             one,
             [
@@ -275,7 +326,7 @@ mod tests {
                 ("padding-bottom".into(), "3px".into())
             ]
         );
-        let colors = physical("border-inline-color", "red rgb(1, 2, 3)", false).unwrap();
+        let colors = physical("border-inline-color", "red rgb(1, 2, 3)", false, h).unwrap();
         assert_eq!(
             colors[1],
             ("border-right-color".into(), "rgb(1, 2, 3)".into())
@@ -292,7 +343,31 @@ mod tests {
             "display",
             "border-image",
         ] {
-            assert!(physical(name, "1px", false).is_none(), "{name}");
+            assert!(
+                physical(name, "1px", false, WritingMode::HorizontalTb).is_none(),
+                "{name}"
+            );
         }
+    }
+
+    #[test]
+    fn vertical_writing_mode_rotates_axes() {
+        let vrl = WritingMode::VerticalRl;
+        assert_eq!(
+            physical("inline-size", "80px", false, vrl).unwrap(),
+            [("height".into(), "80px".into())]
+        );
+        assert_eq!(
+            physical("block-size", "40px", false, vrl).unwrap(),
+            [("width".into(), "40px".into())]
+        );
+        assert_eq!(
+            physical("margin-block-start", "10px", false, vrl).unwrap(),
+            [("margin-right".into(), "10px".into())]
+        );
+        assert_eq!(
+            physical("margin-inline-start", "5px", false, vrl).unwrap(),
+            [("margin-top".into(), "5px".into())]
+        );
     }
 }

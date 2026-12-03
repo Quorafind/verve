@@ -360,18 +360,102 @@ fn sample(stops: &[(f32, &str, &Easing)], t: f32) -> String {
     stops.last().map_or_else(String::new, |s| s.1.to_owned())
 }
 
+/// Scroll container source for `animation-timeline: scroll(...)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollSource {
+    Nearest,
+    Root,
+    Self_,
+}
+
+/// Scroll axis for `animation-timeline: scroll(...)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollAxis {
+    Block,
+    Inline,
+    X,
+    Y,
+}
+
+/// Parsed CSS `animation-timeline: scroll([source] [axis])`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollTimeline {
+    pub source: ScrollSource,
+    pub axis: ScrollAxis,
+}
+
+impl ScrollTimeline {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let args = lower
+            .strip_prefix("scroll(")
+            .and_then(|s| s.strip_suffix(')'))?;
+        let mut source = ScrollSource::Nearest;
+        let mut axis = ScrollAxis::Block;
+        for word in args.split_whitespace() {
+            match word {
+                "nearest" => source = ScrollSource::Nearest,
+                "root" => source = ScrollSource::Root,
+                "self" => source = ScrollSource::Self_,
+                "block" => axis = ScrollAxis::Block,
+                "inline" => axis = ScrollAxis::Inline,
+                "x" => axis = ScrollAxis::X,
+                "y" => axis = ScrollAxis::Y,
+                _ => return None,
+            }
+        }
+        Some(Self { source, axis })
+    }
+}
+
+/// Snapshot descriptor for an active scroll-driven CSS animation.
+#[derive(Clone, Debug)]
+pub struct ScrollAnimSpec {
+    pub node: NodeId,
+    pub timeline: ScrollTimeline,
+    keyframes: Arc<Keyframes>,
+    interval: Easing,
+    direction: Direction,
+    base: Arc<Style>,
+}
+
+impl PartialEq for ScrollAnimSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node
+            && self.timeline == other.timeline
+            && self.direction == other.direction
+            && Arc::ptr_eq(&self.keyframes, &other.keyframes)
+    }
+}
+
+impl ScrollAnimSpec {
+    /// Evaluates the animated properties at normalized scroll progress `progress` in `0..=1`.
+    pub fn evaluate(&self, progress: f32) -> Style {
+        let clamped = progress.clamp(0., 1.);
+        let t = match self.direction {
+            Direction::Reverse | Direction::AlternateReverse => 1. - clamped,
+            Direction::Normal | Direction::Alternate => clamped,
+        };
+        self.keyframes.style_at(&self.base, t, &self.interval)
+    }
+}
+
 /// What an animation drives.
 enum Drives {
     Transition {
         property: String,
         from: String,
         to: String,
+        allow_discrete: bool,
     },
     Animation {
         name: String,
         keyframes: Arc<Keyframes>,
         /// How it moves from one keyframe to the next, when the keyframe says nothing.
         interval: Easing,
+        /// Optional scroll-driven timeline (`animation-timeline: scroll(...)`).
+        timeline: Option<ScrollTimeline>,
     },
     Script {
         keyframes: Arc<Keyframes>,
@@ -424,6 +508,17 @@ impl Running {
         matches!(self.drives, Drives::Transition { .. })
     }
 
+    /// Whether this animation is driven by a scroll timeline instead of wall-clock time.
+    pub(crate) fn is_scroll_driven(&self) -> bool {
+        matches!(
+            self.drives,
+            Drives::Animation {
+                timeline: Some(_),
+                ..
+            }
+        )
+    }
+
     /// Milliseconds into its effect at `now`: where it stands, a held one where it is held.
     pub(crate) fn time(&self, now: f64) -> f64 {
         match (self.hold, self.start) {
@@ -471,9 +566,19 @@ impl Running {
         }
         let progress = self.timing.progress(self.time(now))?;
         match &self.drives {
-            Drives::Transition { property, from, to } => {
+            Drives::Transition {
+                property,
+                from,
+                to,
+                allow_discrete,
+            } => {
                 let mut style = Style::new();
-                style.insert(property.clone(), interpolate(from, to, progress));
+                let value = if *allow_discrete && !can_interpolate(from, to) {
+                    discrete_transition_value(property, from, to, progress)
+                } else {
+                    interpolate(from, to, progress)
+                };
+                style.insert(property.clone(), value);
                 Some(style)
             }
             Drives::Animation {
@@ -687,6 +792,7 @@ impl AnimationStore {
         self.running.iter().any(|r| {
             r.state == PlayState::Running
                 && r.rate != 0.
+                && !r.is_scroll_driven()
                 && (visible(r.node) || (r.is_script() && r.timing.iterations.is_finite()))
         })
     }
@@ -729,11 +835,13 @@ impl AnimationStore {
         property: &str,
         ends: (&str, &str),
         timing: Timing,
+        allow_discrete: bool,
     ) {
         let drives = Drives::Transition {
             property: property.to_owned(),
             from: ends.0.to_owned(),
             to: ends.1.to_owned(),
+            allow_discrete,
         };
         self.push(node, drives, timing, Arc::default());
     }
@@ -888,7 +996,7 @@ impl AnimationStore {
         }));
         let mut ended = Vec::new();
         for r in &mut self.running {
-            if r.state != PlayState::Running {
+            if r.state != PlayState::Running || r.is_scroll_driven() {
                 continue;
             }
             if r.start.is_none() {
@@ -1011,7 +1119,8 @@ impl AnimationStore {
         }
         let wanted = transitions(base);
         if has_running {
-            let covered = |property: &str| wanted.iter().any(|(p, _)| p == property || p == "all");
+            let covered =
+                |property: &str| wanted.iter().any(|(p, _, _)| p == property || p == "all");
             let stale: Vec<u32> = self
                 .running
                 .iter()
@@ -1021,7 +1130,7 @@ impl AnimationStore {
             for id in stale {
                 self.cancel(id);
             }
-        } else if !wanted.iter().any(|(_, timing)| timing.duration > 0.) {
+        } else if !wanted.iter().any(|(_, timing, _)| timing.duration > 0.) {
             return;
         }
         // A node new to the document does not transition into it.
@@ -1029,10 +1138,10 @@ impl AnimationStore {
         // `all` moves whatever changed; a list moves the properties it names.
         let mut properties: Vec<&str> = wanted
             .iter()
-            .map(|(p, _)| p.as_str())
+            .map(|(p, _, _)| p.as_str())
             .filter(|p| *p != "all")
             .collect();
-        if wanted.iter().any(|(p, _)| p == "all") {
+        if wanted.iter().any(|(p, _, _)| p == "all") {
             let prev_plain = previous.plain();
             let base_plain = base.plain();
             let changed = |p: &&String| prev_plain.get(*p) != base_plain.get(*p);
@@ -1048,13 +1157,14 @@ impl AnimationStore {
         properties.dedup();
         for property in properties {
             // The last entry that names it (or `all`) is the one that applies.
-            let Some((_, timing)) = wanted.iter().rfind(|(p, _)| p == property || p == "all")
+            let Some((_, timing, allow_discrete)) =
+                wanted.iter().rfind(|(p, _, _)| p == property || p == "all")
             else {
                 continue;
             };
             let ends = (value_of(previous, property), value_of(base, property));
             if let (Some(from), Some(to)) = ends {
-                self.restart_transition(node, property, (from, to), timing);
+                self.restart_transition(node, property, (from, to), timing, *allow_discrete);
             }
         }
     }
@@ -1080,6 +1190,7 @@ impl AnimationStore {
         property: &str,
         (from, to): (&str, &str),
         timing: &Timing,
+        allow_discrete: bool,
     ) {
         let going = self.transition_of(node, property);
         // A duration of nothing is no transition, and ends the one that was under way.
@@ -1098,8 +1209,8 @@ impl AnimationStore {
             }
             None => from.to_owned(),
         };
-        if can_interpolate(&from, to) {
-            self.start_transition(node, property, (&from, to), timing.clone());
+        if can_interpolate(&from, to) || (allow_discrete && from.trim() != to.trim()) {
+            self.start_transition(node, property, (&from, to), timing.clone(), allow_discrete);
         }
     }
 
@@ -1132,9 +1243,10 @@ impl AnimationStore {
         }
         for CssAnimation {
             name,
-            timing,
+            mut timing,
             interval,
             paused,
+            timeline,
         } in wanted
         {
             let running = self.running.iter().find(|r| {
@@ -1150,18 +1262,54 @@ impl AnimationStore {
                         continue;
                     };
                     let keyframes = keyframes.in_context(base);
+                    if timeline.is_some() {
+                        if timing.duration <= 0. {
+                            timing.duration = 1000.;
+                        }
+                        timing.fill = Fill::Both;
+                    }
                     let drives = Drives::Animation {
                         name,
                         keyframes,
                         interval,
+                        timeline,
                     };
                     let id = self.push(node, drives, timing, base.clone());
+                    if timeline.is_some()
+                        && let Some(r) = self.find_mut(id)
+                    {
+                        r.hold = Some(0.);
+                    }
                     if paused {
                         self.pause(id);
                     }
                 }
             }
         }
+    }
+
+    /// Active scroll-driven animations for layout-side evaluation against scroll container extents.
+    pub(crate) fn scroll_animations(&self) -> Vec<ScrollAnimSpec> {
+        self.running
+            .iter()
+            .filter(|r| r.state != PlayState::Idle)
+            .filter_map(|r| match &r.drives {
+                Drives::Animation {
+                    keyframes,
+                    interval,
+                    timeline: Some(timeline),
+                    ..
+                } => Some(ScrollAnimSpec {
+                    node: r.node,
+                    timeline: *timeline,
+                    keyframes: keyframes.clone(),
+                    interval: interval.clone(),
+                    direction: r.timing.direction,
+                    base: r.base.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Writes what `id` shows now into the style of its element: `commitStyles()`.
@@ -1205,15 +1353,16 @@ fn timing_from(
 /// The transitions a node's style asks for: each property (a shorthand opened into its
 /// longhands, or `all`, which is what a style that names none means) and when it runs. A
 /// transition shows its starting value through its delay.
-pub(crate) fn transitions(style: &Style) -> Vec<(String, Timing)> {
+pub(crate) fn transitions(style: &Style) -> Vec<(String, Timing, bool)> {
     let mut properties = listed(style, "transition-property");
     if properties.is_empty() {
         properties.push("all".to_owned());
     }
-    let (durations, delays, functions) = (
+    let (durations, delays, functions, behaviors) = (
         listed(style, "transition-duration"),
         listed(style, "transition-delay"),
         listed(style, "transition-timing-function"),
+        listed(style, "transition-behavior"),
     );
     let mut out = Vec::new();
     for (index, property) in properties.iter().enumerate() {
@@ -1224,13 +1373,37 @@ pub(crate) fn transitions(style: &Style) -> Vec<(String, Timing)> {
             fill: Fill::Backwards,
             ..timing_from(&durations, &delays, &functions, index)
         };
+        let allow_discrete =
+            at(&behaviors, index).is_some_and(|b| b.trim().eq_ignore_ascii_case("allow-discrete"));
         out.extend(
             longhands(property)
                 .into_iter()
-                .map(|name| (name, timing.clone())),
+                .map(|name| (name, timing.clone(), allow_discrete)),
         );
     }
     out
+}
+
+/// CSS Transitions 2 §2.1 discrete transition value: `display` / `content-visibility` stay visible
+/// across the whole active interval `(0, 1)` so fade-out/in animations remain visible.
+fn discrete_transition_value(property: &str, from: &str, to: &str, progress: f32) -> String {
+    let (from, to) = (from.trim(), to.trim());
+    if property == "display" {
+        if from != "none" && to == "none" {
+            return if progress < 1. { from } else { to }.to_owned();
+        }
+        if from == "none" && to != "none" {
+            return if progress > 0. { to } else { from }.to_owned();
+        }
+    } else if property == "content-visibility" {
+        if from != "hidden" && to == "hidden" {
+            return if progress < 1. { from } else { to }.to_owned();
+        }
+        if from == "hidden" && to != "hidden" {
+            return if progress > 0. { to } else { from }.to_owned();
+        }
+    }
+    if progress < 0.5 { from } else { to }.to_owned()
 }
 
 /// One animation a node's style asks for.
@@ -1242,6 +1415,7 @@ pub(crate) struct CssAnimation {
     /// how the whole iteration moves.
     pub(crate) interval: Easing,
     pub(crate) paused: bool,
+    pub(crate) timeline: Option<ScrollTimeline>,
 }
 
 /// The animations a node's style asks for.
@@ -1250,7 +1424,7 @@ pub(crate) fn animations(style: &Style) -> Vec<CssAnimation> {
     if names.is_empty() || names.iter().all(|name| name == "none") {
         return Vec::new();
     }
-    let (durations, delays, functions, counts, directions, fills, states) = (
+    let (durations, delays, functions, counts, directions, fills, states, timelines) = (
         listed(style, "animation-duration"),
         listed(style, "animation-delay"),
         listed(style, "animation-timing-function"),
@@ -1258,6 +1432,7 @@ pub(crate) fn animations(style: &Style) -> Vec<CssAnimation> {
         listed(style, "animation-direction"),
         listed(style, "animation-fill-mode"),
         listed(style, "animation-play-state"),
+        listed(style, "animation-timeline"),
     );
     names
         .into_iter()
@@ -1275,66 +1450,18 @@ pub(crate) fn animations(style: &Style) -> Vec<CssAnimation> {
                 ..timing_from(&durations, &delays, &functions, index)
             };
             let interval = std::mem::replace(&mut timing.easing, Easing::Linear);
+            let timeline = at(&timelines, index).and_then(ScrollTimeline::parse);
             CssAnimation {
                 name,
                 timing,
                 interval,
                 paused: at(&states, index) == Some("paused"),
+                timeline,
             }
         })
         .collect()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keyframes_take_the_base_value_at_both_ends() {
-        let keyframes = Keyframes::parse("50% { opacity: 0.5 }");
-        let mut base = Style::new();
-        base.insert("opacity".into(), "1".into());
-        let linear = Easing::Linear;
-        assert_eq!(keyframes.style_at(&base, 0., &linear)["opacity"], "1");
-        assert_eq!(keyframes.style_at(&base, 0.5, &linear)["opacity"], "0.5");
-        assert_eq!(keyframes.style_at(&base, 1., &linear)["opacity"], "1");
-        // A property the element has no value for starts from its initial one.
-        let keyframes = Keyframes::parse("to { transform: rotate(360deg) }");
-        let half = keyframes.style_at(&Style::new(), 0.5, &linear);
-        assert_eq!(half["transform"], "rotate(180deg)");
-    }
-
-    #[test]
-    fn keyframes_open_shorthands_and_move_on_by_their_own_easing() {
-        let keyframes = Keyframes::parse(
-            "from { background: red; animation-timing-function: steps(2, end) } to { background: blue }",
-        );
-        let mut base = Style::new();
-        base.insert("background-color".into(), "red".into());
-        let style = keyframes.style_at(&base, 0.4, &Easing::Linear);
-        // The first frame's `steps(2)` holds red until the half, and the shorthand is gone.
-        assert_eq!(style["background-color"], "red");
-        assert!(
-            !style.contains_key("animation-timing-function") && !style.contains_key("background")
-        );
-    }
-
-    #[test]
-    fn fractional_iterations_end_part_way_and_a_delay_obeys_the_direction() {
-        let timing = Timing {
-            duration: 100.,
-            iterations: 2.5,
-            fill: Fill::Forwards,
-            ..Timing::default()
-        };
-        assert_eq!(timing.progress(250.), Some(0.5));
-        let backwards = Timing {
-            duration: 100.,
-            delay: 50.,
-            direction: Direction::Reverse,
-            fill: Fill::Backwards,
-            ..Timing::default()
-        };
-        assert_eq!(backwards.progress(10.), Some(1.));
-    }
-}
+#[path = "animate_tests.rs"]
+mod tests;

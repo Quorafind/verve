@@ -9,13 +9,13 @@ use super::apply::says_revert;
 use super::bloom::bit_positions;
 use super::cascade::Origin;
 use super::layer::LayerOrder;
-use super::logical::{maybe_logical, physical};
+use super::logical::{WritingMode, maybe_logical, physical};
 use super::media::Environment;
 use super::profile;
 use super::pseudo::PseudoElement;
 use super::scope::{Reach, ScopeIndex};
 use super::selector::{Combinator, Compound, Pseudo, Visit};
-use super::sheet::{Declaration, Rule, Sheet};
+use super::sheet::{Declaration, RegisteredProperty, Rule, Sheet};
 use super::shorthand::longhands;
 use super::values::is_inherited;
 use crate::dom::{Dom, Node, NodeId, NodeKind};
@@ -169,6 +169,10 @@ pub struct Styler {
     features: Features,
     /// Every `@keyframes` the sheets declare, by name; a later one of the same name wins.
     keyframes: HashMap<String, Arc<Keyframes>>,
+    /// Every valid `@property` definition across active sheets, keyed by custom property name.
+    pub(super) properties: HashMap<String, RegisteredProperty>,
+    /// Whether any active rule is enclosed in a `@container` query.
+    pub(super) has_container_queries: bool,
 }
 
 /// A sibling compound on the right side of `+` or `~`, optionally bounded by a `>` parent shape.
@@ -307,10 +311,16 @@ impl Features {
                     };
                     note_inherit(&decl.name);
                     if maybe_logical(&decl.name) {
-                        for rtl in [false, true] {
-                            if let Some(mapped) = physical(&decl.name, "inherit", rtl) {
-                                for (phys, _) in mapped {
-                                    note_inherit(&phys);
+                        for wm in [
+                            WritingMode::HorizontalTb,
+                            WritingMode::VerticalRl,
+                            WritingMode::VerticalLr,
+                        ] {
+                            for rtl in [false, true] {
+                                if let Some(mapped) = physical(&decl.name, "inherit", rtl, wm) {
+                                    for (phys, _) in mapped {
+                                        note_inherit(&phys);
+                                    }
                                 }
                             }
                         }
@@ -392,6 +402,9 @@ impl Styler {
         for (_, sheet, _) in sheets {
             out.keyframes
                 .extend(sheet.keyframes.iter().map(|(n, k)| (n.clone(), k.clone())));
+            for prop in &sheet.properties {
+                out.properties.insert(prop.name.clone(), prop.clone());
+            }
         }
         let mut class_freq: HashMap<&str, usize> = HashMap::new();
         for (_, sheet, _) in sheets {
@@ -421,6 +434,7 @@ impl Styler {
                     });
                 }
                 out.revert |= rule.declarations.iter().any(says_revert);
+                out.has_container_queries |= !rule.containers.is_empty();
                 out.features.note_declarations(&rule.declarations);
                 out.focus_within |= rule.selectors.says(&|p| matches!(p, Pseudo::FocusWithin));
                 for selector in &rule.selectors.0 {

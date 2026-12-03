@@ -25,6 +25,13 @@ pub(crate) struct Template {
     pub names: Vec<Vec<String>>,
 }
 
+/// Whether a `grid-template-columns` / `grid-template-rows` value declares `subgrid`.
+pub(crate) fn is_subgrid(text: &str) -> bool {
+    words(text)
+        .first()
+        .is_some_and(|w| w.eq_ignore_ascii_case("subgrid"))
+}
+
 /// A track list: `200px 1fr`, `repeat(3, minmax(0, 1fr))`, `[full-start] 1fr [full-end]`.
 pub(crate) fn template(text: &str, units: &Units) -> Template {
     let mut result = Template::default();

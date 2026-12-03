@@ -27,7 +27,10 @@ pub(super) const DIALOG_METHODS: &[Method] = &[
     }),
     ("showModal", 0, |this, _, cx| {
         let id = node_of(this)?;
-        with_dom(cx, |dom| dom.set_attr(id, "open", ""));
+        with_dom(cx, |dom| {
+            dom.set_attr(id, "open", "");
+            dom.push_top_layer(id);
+        });
         Ok(JsValue::undefined())
     }),
     ("close", 1, |this, args, cx| {
@@ -38,7 +41,10 @@ pub(super) const DIALOG_METHODS: &[Method] = &[
         {
             hidden(&object, js_string!("__returnValue"), js_text(&value), cx)?;
         }
-        with_dom(cx, |dom| dom.remove_attr(id, "open"));
+        with_dom(cx, |dom| {
+            dom.remove_attr(id, "open");
+            dom.remove_top_layer(id);
+        });
         if was_open {
             crate::bind::events::fire(cx, this, "Event", "close", &[])?;
         }

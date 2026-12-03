@@ -21,6 +21,7 @@ pub(super) fn expansion(key: &str) -> Option<Expand> {
             border
         }
         "border-radius" => radius,
+        "border-image" => border_image,
         "background" => background,
         "mask" => mask,
         "gap" | "grid-gap" => gap,
@@ -32,6 +33,8 @@ pub(super) fn expansion(key: &str) -> Option<Expand> {
         "list-style" => list_style,
         "transition" => transition,
         "animation" => animation,
+        "container" => container,
+        "columns" => columns,
         _ => return None,
     })
 }
@@ -79,6 +82,46 @@ fn sides(style: &mut Style, key: &str, value: &str) {
     style.insert(key.to_owned(), value.to_owned());
 }
 
+fn columns(style: &mut Style, key: &str, value: &str) {
+    let varied = value.contains("var(");
+    note_var(style, "column-width", varied);
+    note_var(style, "column-count", varied);
+    let mut col_width = "auto".to_owned();
+    let mut col_count = "auto".to_owned();
+    for tok in words(value) {
+        if tok.eq_ignore_ascii_case("auto") {
+            continue;
+        }
+        if tok.parse::<u32>().is_ok() {
+            col_count = tok.to_owned();
+        } else {
+            col_width = tok.to_owned();
+        }
+    }
+    style.insert("column-width".into(), col_width);
+    style.insert("column-count".into(), col_count);
+    style.insert(key.to_owned(), value.to_owned());
+}
+
+fn container(style: &mut Style, key: &str, value: &str) {
+    let varied = value.contains("var(");
+    let (name, kind) = match value.split_once('/') {
+        Some((n, t)) => (n.trim(), t.trim()),
+        None => (value.trim(), "normal"),
+    };
+    note_var(style, "container-name", varied);
+    note_var(style, "container-type", varied);
+    style.insert(
+        "container-name".into(),
+        if name.is_empty() { "none" } else { name }.to_owned(),
+    );
+    style.insert(
+        "container-type".into(),
+        if kind.is_empty() { "normal" } else { kind }.to_owned(),
+    );
+    style.insert(key.to_owned(), value.to_owned());
+}
+
 fn border_sides(style: &mut Style, key: &str, value: &str) {
     let part = key.trim_start_matches("border-");
     let varied = value.contains("var(");
@@ -116,15 +159,112 @@ fn border(style: &mut Style, key: &str, value: &str) {
 }
 
 fn radius(style: &mut Style, key: &str, value: &str) {
-    let first = value.split('/').next().unwrap_or(value);
     let varied = value.contains("var(");
     let corners = ["top-left", "top-right", "bottom-right", "bottom-left"];
-    for (corner, v) in corners.iter().zip(box_sides(first)) {
+    let (horiz_raw, vert_raw) = match value.split_once('/') {
+        Some((h, v)) => (h, Some(v)),
+        None => (value, None),
+    };
+    let horiz = box_sides(horiz_raw);
+    let vert = vert_raw.map(box_sides);
+    for (idx, corner) in corners.iter().enumerate() {
         let name = format!("border-{corner}-radius");
         note_var(style, &name, varied);
-        style.insert(name, v);
+        let h = &horiz[idx];
+        let combined = match &vert {
+            Some(vs) if &vs[idx] != h => format!("{h} {}", vs[idx]),
+            _ => h.clone(),
+        };
+        style.insert(name, combined);
     }
     style.insert(key.to_owned(), value.to_owned());
+}
+
+fn border_image_tokens(value: &str) -> Vec<String> {
+    split_outside(value, ' ')
+        .into_iter()
+        .flat_map(|w| {
+            let w = w.trim().to_owned();
+            if w.contains('(') || !w.contains('/') {
+                return vec![w];
+            }
+            let mut out = Vec::new();
+            for (i, part) in w.split('/').enumerate() {
+                if i > 0 {
+                    out.push("/".to_owned());
+                }
+                if !part.is_empty() {
+                    out.push(part.to_owned());
+                }
+            }
+            out
+        })
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+fn border_image(style: &mut Style, key: &str, value: &str) {
+    const LONGHANDS: [(&str, &str); 5] = [
+        ("border-image-source", "none"),
+        ("border-image-slice", "100%"),
+        ("border-image-width", "1"),
+        ("border-image-outset", "0"),
+        ("border-image-repeat", "stretch"),
+    ];
+    style.insert(key.to_owned(), value.to_owned());
+    let varied = value.contains("var(");
+    for (longhand, initial) in LONGHANDS {
+        if varied {
+            style.insert(pending(longhand), String::new());
+            style.insert(longhand.into(), initial.into());
+        } else {
+            style.remove(&pending(longhand));
+        }
+    }
+    if varied {
+        return;
+    }
+    let mut source = "none".to_owned();
+    let (mut slice_parts, mut width_parts, mut outset_parts, mut repeat_parts) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut slash_stage = 0u8;
+    for tok in border_image_tokens(value) {
+        if tok == "/" {
+            slash_stage = (slash_stage + 1).min(2);
+        } else if tok.starts_with("url(") || tok.contains("gradient(") {
+            source = tok;
+        } else if tok.eq_ignore_ascii_case("none") {
+            source = "none".to_owned();
+        } else if matches!(
+            tok.to_ascii_lowercase().as_str(),
+            "stretch" | "repeat" | "round" | "space"
+        ) {
+            repeat_parts.push(tok.to_ascii_lowercase());
+        } else if tok.eq_ignore_ascii_case("fill") {
+            slice_parts.push("fill".to_owned());
+        } else {
+            match slash_stage {
+                0 => slice_parts.push(tok),
+                1 => width_parts.push(tok),
+                _ => outset_parts.push(tok),
+            }
+        }
+    }
+    let join_or = |parts: Vec<String>, fallback: &str| {
+        if parts.is_empty() {
+            fallback.to_owned()
+        } else {
+            parts.join(" ")
+        }
+    };
+    style.insert("border-image-source".into(), source);
+    style.insert("border-image-slice".into(), join_or(slice_parts, "100%"));
+    style.insert("border-image-width".into(), join_or(width_parts, "1"));
+    style.insert("border-image-outset".into(), join_or(outset_parts, "0"));
+    style.insert(
+        "border-image-repeat".into(),
+        join_or(repeat_parts, "stretch"),
+    );
 }
 
 /// One layer of a `background` shorthand, as the longhands it sets.
@@ -180,7 +320,7 @@ fn background_layer(text: &str) -> Layer {
             "repeat" | "repeat-x" | "repeat-y" | "no-repeat" | "space" | "round" => {
                 layer.repeat.push(token);
             }
-            "border-box" | "padding-box" | "content-box" => layer.boxes.push(token),
+            "border-box" | "padding-box" | "content-box" | "text" => layer.boxes.push(token),
             "scroll" | "fixed" | "local" => {}
             "add" | "subtract" | "intersect" | "exclude" | "source-over" | "source-in"
             | "source-out" | "xor" | "destination-out" => layer.composite.push(token),
@@ -623,6 +763,11 @@ const TRANSITION: &[Slot] = &[
         longhand: "transition-timing-function",
         takes: Easing::is_easing,
         initial: "ease",
+    },
+    Slot {
+        longhand: "transition-behavior",
+        takes: |word| matches!(word, "normal" | "allow-discrete"),
+        initial: "normal",
     },
     Slot {
         longhand: "transition-property",

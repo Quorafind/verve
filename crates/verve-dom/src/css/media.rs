@@ -238,3 +238,214 @@ fn resolution(text: &str) -> Option<f32> {
         })
         .or_else(|| text.parse().ok())
 }
+
+/// A CSS `@container` size query (`@container [name] (<condition>)`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContainerQuery {
+    pub name: Option<String>,
+    pub condition: String,
+}
+
+impl ContainerQuery {
+    /// Parses the prelude of `@container` into an optional container name and condition expression.
+    pub fn parse(prelude: &str) -> Self {
+        let trimmed = prelude.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty()
+            || trimmed.starts_with('(')
+            || lower.starts_with("not ")
+            || lower.starts_with("not(")
+        {
+            return Self {
+                name: None,
+                condition: trimmed.to_owned(),
+            };
+        }
+        let split_at = trimmed
+            .find(|c: char| c.is_ascii_whitespace() || c == '(')
+            .unwrap_or(trimmed.len());
+        let head = trimmed[..split_at].trim();
+        let rest = trimmed[split_at..].trim();
+        if head.is_empty() || head.eq_ignore_ascii_case("and") || head.eq_ignore_ascii_case("or") {
+            Self {
+                name: None,
+                condition: trimmed.to_owned(),
+            }
+        } else {
+            Self {
+                name: Some(head.to_owned()),
+                condition: rest.to_owned(),
+            }
+        }
+    }
+
+    /// Evaluates the container condition against a container's resolved inline (`width`) and
+    /// optional block (`height`, `Some` only for `container-type: size`) sizes in CSS pixels.
+    pub fn matches_size(&self, width: f32, height: Option<f32>) -> bool {
+        let cond = self.condition.trim();
+        if cond.is_empty() {
+            return true;
+        }
+        eval_container_expr(cond, width, height)
+    }
+}
+
+fn eval_container_expr(expr: &str, width: f32, height: Option<f32>) -> bool {
+    let trimmed = expr.trim();
+    // Handle top-level `or` disjunctions first.
+    let or_parts = split_keyword_top(trimmed, "or");
+    if or_parts.len() > 1 {
+        return or_parts
+            .iter()
+            .any(|part| eval_container_expr(part, width, height));
+    }
+    // Handle top-level `and` conjunctions.
+    let and_parts = split_keyword_top(trimmed, "and");
+    if and_parts.len() > 1 {
+        return and_parts
+            .iter()
+            .all(|part| eval_container_expr(part, width, height));
+    }
+    // Handle leading `not`.
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("not ")
+        .or_else(|| lower.strip_prefix("not(").map(|_| &lower[3..]))
+    {
+        let start = trimmed.len() - rest.len();
+        return !eval_container_expr(trimmed[start..].trim(), width, height);
+    }
+    // Strip outer parens.
+    let inner = match trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        Some(inner) => inner.trim(),
+        None => return false,
+    };
+    // Nested compound condition inside parens, e.g. `((min-width: 200px) and (max-width: 500px))`.
+    if inner.starts_with('(')
+        || inner.to_ascii_lowercase().starts_with("not ")
+        || inner.to_ascii_lowercase().starts_with("not(")
+        || split_keyword_top(inner, "and").len() > 1
+        || split_keyword_top(inner, "or").len() > 1
+    {
+        return eval_container_expr(inner, width, height);
+    }
+    container_feature_matches(inner, width, height)
+}
+
+fn split_keyword_top<'a>(text: &'a str, kw: &str) -> Vec<&'a str> {
+    let bytes = text.as_bytes();
+    let kw_len = kw.len();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ if depth == 0
+                && i + kw_len <= bytes.len()
+                && text[i..i + kw_len].eq_ignore_ascii_case(kw) =>
+            {
+                let prev_ok =
+                    i > start && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')');
+                let next_ok = i + kw_len < bytes.len()
+                    && (bytes[i + kw_len].is_ascii_whitespace() || bytes[i + kw_len] == b'(');
+                if prev_ok && next_ok {
+                    parts.push(text[start..i].trim());
+                    i += kw_len;
+                    start = i;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(text[start..].trim());
+    parts
+}
+
+fn container_feature_matches(feature: &str, width: f32, height: Option<f32>) -> bool {
+    let lower = feature.to_ascii_lowercase();
+    if !lower.contains(':') && lower.contains(['<', '>', '=']) {
+        return container_range_matches(&lower, width, height);
+    }
+    let (name, value) = match lower.split_once(':') {
+        Some((name, value)) => (name.trim(), Some(value.trim())),
+        None => (lower.trim(), None),
+    };
+    match (name, value) {
+        ("min-width" | "min-inline-size", Some(v)) => media_length(v).is_some_and(|w| width >= w),
+        ("max-width" | "max-inline-size", Some(v)) => media_length(v).is_some_and(|w| width <= w),
+        ("width" | "inline-size", Some(v)) => {
+            media_length(v).is_some_and(|w| (width - w).abs() < 0.01)
+        }
+        ("width" | "inline-size", None) => width > 0.,
+        ("min-height" | "min-block-size", Some(v)) => height
+            .zip(media_length(v))
+            .is_some_and(|(h, target)| h >= target),
+        ("max-height" | "max-block-size", Some(v)) => height
+            .zip(media_length(v))
+            .is_some_and(|(h, target)| h <= target),
+        ("height" | "block-size", Some(v)) => height
+            .zip(media_length(v))
+            .is_some_and(|(h, target)| (h - target).abs() < 0.01),
+        ("height" | "block-size", None) => height.is_some_and(|h| h > 0.),
+        ("orientation", Some(v)) => height.is_some_and(|h| (v == "landscape") == (width >= h)),
+        ("min-aspect-ratio", Some(v)) => height
+            .zip(parse_ratio(v))
+            .is_some_and(|(h, r)| h > 0. && width / h >= r),
+        ("max-aspect-ratio", Some(v)) => height
+            .zip(parse_ratio(v))
+            .is_some_and(|(h, r)| h > 0. && width / h <= r),
+        ("aspect-ratio", Some(v)) => height
+            .zip(parse_ratio(v))
+            .is_some_and(|(h, r)| h > 0. && (width / h - r).abs() < 0.001),
+        _ => false,
+    }
+}
+
+fn container_range_matches(feature: &str, width: f32, height: Option<f32>) -> bool {
+    let (terms, ops) = scan_range(feature);
+    let metric = |name: &str| match name {
+        "width" | "inline-size" => Some(width),
+        "height" | "block-size" => height,
+        _ => None,
+    };
+    match (terms.as_slice(), ops.as_slice()) {
+        ([lhs, rhs], [op]) => {
+            if let (Some(have), Some(val)) = (metric(lhs), media_length(rhs)) {
+                compare_range(have, op, val)
+            } else if let (Some(val), Some(have)) = (media_length(lhs), metric(rhs)) {
+                compare_range(val, op, have)
+            } else {
+                false
+            }
+        }
+        ([lhs, name, rhs], [op1, op2]) => {
+            let same_dir = (matches!(*op1, "<" | "<=") && matches!(*op2, "<" | "<="))
+                || (matches!(*op1, ">" | ">=") && matches!(*op2, ">" | ">="));
+            if !same_dir {
+                return false;
+            }
+            let (Some(a), Some(have), Some(b)) =
+                (media_length(lhs), metric(name), media_length(rhs))
+            else {
+                return false;
+            };
+            compare_range(a, op1, have) && compare_range(have, op2, b)
+        }
+        _ => false,
+    }
+}
+
+fn parse_ratio(text: &str) -> Option<f32> {
+    if let Some((a, b)) = text.split_once('/') {
+        let num = a.trim().parse::<f32>().ok()?;
+        let den = b.trim().parse::<f32>().ok()?;
+        (den > 0.).then_some(num / den)
+    } else {
+        text.trim().parse::<f32>().ok().filter(|v| *v > 0.)
+    }
+}

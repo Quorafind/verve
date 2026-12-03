@@ -78,12 +78,14 @@ mod styler;
 pub(crate) mod supports;
 mod syntax;
 mod transform;
+mod validity;
 mod values;
 
 pub(crate) use animate::{
     AnimationStore, Direction, Event as AnimationEvent, Fill, Keyframes,
     Outcome as AnimationOutcome, PlayState, Timing,
 };
+pub use animate::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
 pub use calc::{LengthCalc, angle, length, length_calc, number};
 pub(crate) use cascade::style_of_part;
 pub use cascade::{Computed, Origin, Refreshed, Style, style_of};
@@ -101,7 +103,7 @@ pub use syntax::{
     call_arguments, font_families, function_name, function_parts, split_slices, split_trimmed,
     unquote, words,
 };
-pub use transform::{TransformArgument, TransformFunction, transform_list};
+pub use transform::{TransformArgument, TransformFunction, parse_angle_rad, transform_list};
 pub(crate) use values::{
     ROOT_FONT_SIZE, computed_lengths, font_longhands, font_size_px, value_or_initial,
 };

@@ -17,10 +17,12 @@ use std::sync::Arc;
 use verve_dom::{NodeId, Rect};
 
 use crate::controls::{ControlKind, ControlLook};
+use crate::effects::{BlendMode, BorderImageRepeat, FilterOp};
 use crate::gradient::Gradient;
 use crate::inline::DecorationStyle;
 use crate::mask::MaskItem;
 use crate::measure::{FontKey, PlacedGlyph};
+use crate::transform::Affine2D;
 
 /// A colour as red, green, blue and alpha, each in `0..=1`.
 pub type Rgba = [f32; 4];
@@ -158,11 +160,18 @@ impl DisplayList {
         y: f32,
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
     ) -> Option<NodeId> {
-        self.resolved_hitboxes(offset_of)
-            .into_iter()
-            .rev()
-            .find(|hitbox| hitbox.bounds.contains(x, y))
-            .map(|hitbox| hitbox.node)
+        self.placed(offset_of).into_iter().rev().find_map(|placed| {
+            let hitbox = placed.hitbox()?;
+            let (px, py) = match placed.transform {
+                Some(m) => {
+                    let inv = Affine2D { m }.inverse()?;
+                    let pt = inv.map_point(x, y);
+                    (pt[0], pt[1])
+                }
+                None => (x, y),
+            };
+            hitbox.bounds.contains(px, py).then_some(hitbox.node)
+        })
     }
 
     /// Every hitbox in paint order (later covers earlier), in window coordinates: moved by the
@@ -264,60 +273,107 @@ impl DisplayList {
             let item = &self.items[at];
             at += 1;
             match item {
-                PaintItem::PushClip { bounds, .. } => {
+                PaintItem::PushClip { .. }
+                | PaintItem::PushScroll { .. }
+                | PaintItem::PushOpacity(_)
+                | PaintItem::PushMask(_)
+                | PaintItem::PushTransform(_)
+                | PaintItem::PushFilter { .. }
+                | PaintItem::PushBlendMode(_)
+                | PaintItem::PushTextClip { .. } => {
                     open.push(now);
-                    let seen = Rect::new(
-                        bounds.x - now.shift[0],
-                        bounds.y - now.shift[1],
-                        bounds.width,
-                        bounds.height,
-                    );
-                    now.clip = Some(now.clip.map_or(seen, |outer| meet(outer, seen)));
-                }
-                PaintItem::PushScroll { node } => {
-                    open.push(now);
-                    let offset = offset_of(*node)
-                        .or_else(|| self.scrolls.get(node).copied())
-                        .unwrap_or([0.; 2]);
-                    now.shift = [now.shift[0] + offset[0], now.shift[1] + offset[1]];
-                    walk.frames.push(Frame {
-                        node: *node,
-                        parent: now.frame,
-                    });
-                    now.frame = Some(walk.frames.len() - 1);
-                }
-                PaintItem::PushOpacity(alpha) => {
-                    open.push(now);
-                    now.opacity *= alpha;
-                }
-                PaintItem::PushMask(mask) => {
-                    open.push(now);
-                    self.open_mask(mask, &mut now, &mut walk, offset_of);
+                    self.push_effect(item, at - 1, &mut now, &mut walk, offset_of);
                 }
                 PaintItem::PopClip
                 | PaintItem::PopScroll
                 | PaintItem::PopOpacity
-                | PaintItem::PopMask => {
+                | PaintItem::PopMask
+                | PaintItem::PopTransform
+                | PaintItem::PopFilter
+                | PaintItem::PopBlendMode
+                | PaintItem::PopTextClip => {
                     now = open.pop().unwrap_or(Under::OUTSIDE);
                 }
                 item if !keep(item) => {}
-                item => walk.placed.push(Placed {
-                    item,
-                    shift: now.shift,
-                    clip: now.clip,
-                    opacity: now.opacity,
-                    frame: now.frame,
-                    mask: now.mask,
-                    listed: match item {
-                        PaintItem::Scroller { node, .. } => {
-                            self.scrolls.get(node).copied().unwrap_or([0.; 2])
-                        }
-                        _ => [0.; 2],
-                    },
-                }),
+                item => walk.placed.push(self.place_item(item, &now)),
             }
         }
         walk
+    }
+
+    fn push_effect<'a>(
+        &'a self,
+        item: &'a PaintItem,
+        item_index: usize,
+        now: &mut Under,
+        walk: &mut Walk<'a>,
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+    ) {
+        match item {
+            PaintItem::PushClip { bounds, .. } => {
+                let seen = Rect::new(
+                    bounds.x - now.shift[0],
+                    bounds.y - now.shift[1],
+                    bounds.width,
+                    bounds.height,
+                );
+                now.clip = Some(now.clip.map_or(seen, |outer| meet(outer, seen)));
+            }
+            PaintItem::PushScroll { node } => {
+                let offset = offset_of(*node)
+                    .or_else(|| self.scrolls.get(node).copied())
+                    .unwrap_or([0.; 2]);
+                now.shift = [now.shift[0] + offset[0], now.shift[1] + offset[1]];
+                walk.frames.push(Frame {
+                    node: *node,
+                    parent: now.frame,
+                });
+                now.frame = Some(walk.frames.len() - 1);
+            }
+            PaintItem::PushOpacity(alpha) => now.opacity *= alpha,
+            PaintItem::PushMask(mask) => self.open_mask(mask, now, walk, offset_of),
+            PaintItem::PushTransform(matrix) => {
+                let in_window = Affine2D { m: *matrix }.around(-now.shift[0], -now.shift[1]);
+                now.transform = Some(match now.transform {
+                    Some(prev) => (Affine2D { m: prev } * in_window).m,
+                    None => in_window.m,
+                });
+            }
+            PaintItem::PushFilter { .. } => now.filter = Some((item_index, now.shift)),
+            PaintItem::PushBlendMode(mode) => now.blend_mode = *mode,
+            _ => {}
+        }
+    }
+
+    fn place_item<'a>(&'a self, item: &'a PaintItem, now: &Under) -> Placed<'a> {
+        let filter = now.filter.and_then(|(idx, fshift)| match &self.items[idx] {
+            PaintItem::PushFilter { bounds, filters } => Some((
+                Rect::new(
+                    bounds.x - fshift[0],
+                    bounds.y - fshift[1],
+                    bounds.width,
+                    bounds.height,
+                ),
+                filters.as_slice(),
+            )),
+            _ => None,
+        });
+        let listed = match item {
+            PaintItem::Scroller { node, .. } => self.scrolls.get(node).copied().unwrap_or([0.; 2]),
+            _ => [0.; 2],
+        };
+        Placed {
+            item,
+            shift: now.shift,
+            clip: now.clip,
+            opacity: now.opacity,
+            frame: now.frame,
+            mask: now.mask,
+            transform: now.transform,
+            blend_mode: now.blend_mode,
+            filter,
+            listed,
+        }
     }
 
     /// Opens `mask` in the walk: its box is moved by how far the scroll containers it is in have
@@ -502,7 +558,9 @@ impl PaintItem {
             // A control may draw a focus ring beyond its box.
             PaintItem::Image { bounds, .. }
             | PaintItem::Video { bounds, .. }
-            | PaintItem::Control { bounds, .. } => Some(grow(bounds, 4.)),
+            | PaintItem::Control { bounds, .. }
+            | PaintItem::BackdropFilter { bounds, .. }
+            | PaintItem::BorderImage { bounds, .. } => Some(grow(bounds, 4.)),
             PaintItem::Scroller { viewport, .. } => Some(*viewport),
             PaintItem::Hitbox { bounds, .. } => Some(*bounds),
             _ => None,
@@ -518,6 +576,9 @@ struct Under {
     opacity: f32,
     frame: Option<usize>,
     mask: Option<usize>,
+    transform: Option<[f32; 6]>,
+    blend_mode: BlendMode,
+    filter: Option<(usize, [f32; 2])>,
 }
 
 impl Under {
@@ -528,6 +589,9 @@ impl Under {
         opacity: 1.,
         frame: None,
         mask: None,
+        transform: None,
+        blend_mode: BlendMode::Normal,
+        filter: None,
     };
 }
 
@@ -577,6 +641,12 @@ pub struct Placed<'a> {
     frame: Option<usize>,
     /// The innermost mask it is in, as an index into the masks [`DisplayList::placed_masked`] gives.
     pub mask: Option<usize>,
+    /// Cumulative 2D affine transform in window coordinates (`[a, b, c, d, e, f]`), if non-identity.
+    pub transform: Option<[f32; 6]>,
+    /// Active `mix-blend-mode` compositing mode.
+    pub blend_mode: BlendMode,
+    /// Active CSS `filter` bounds (window space) and operation list, if inside a filter group.
+    pub filter: Option<(Rect, &'a [FilterOp])>,
     /// For a [`PaintItem::Scroller`], the offset the list has for it.
     listed: [f32; 2],
 }
@@ -689,8 +759,11 @@ pub enum PaintItem {
     Box {
         node: NodeId,
         bounds: Rect,
-        /// The radius of each corner (top left, top right, bottom right, bottom left).
+        /// The radius (or horizontal radius when `radii_y` is `Some`) of each corner
+        /// (top left, top right, bottom right, bottom left).
         radii: [f32; 4],
+        /// Optional vertical radii for elliptical `border-radius: x / y` corners.
+        radii_y: Option<[f32; 4]>,
         /// Back to front.
         background: Vec<Fill>,
         border: Border,
@@ -759,6 +832,41 @@ pub enum PaintItem {
     /// Everything up to the matching [`PaintItem::PopMask`] shows only where the mask does (P45).
     PushMask(Arc<MaskItem>),
     PopMask,
+    /// Everything up to the matching [`PaintItem::PopTransform`] is drawn under the 2D affine
+    /// transform `[a, b, c, d, e, f]` in the current scroll frame's coordinate space.
+    PushTransform([f32; 6]),
+    PopTransform,
+    /// Everything up to the matching [`PaintItem::PopFilter`] is rasterized and filtered.
+    PushFilter {
+        bounds: Rect,
+        filters: Vec<FilterOp>,
+    },
+    PopFilter,
+    /// Filters the already-painted backdrop behind `bounds` before the box paints itself.
+    BackdropFilter {
+        bounds: Rect,
+        radii: [f32; 4],
+        filters: Vec<FilterOp>,
+    },
+    /// Everything up to the matching [`PaintItem::PopBlendMode`] is composited with `mix-blend-mode`.
+    PushBlendMode(BlendMode),
+    PopBlendMode,
+    /// Clips `fills` to the glyphs emitted before [`PaintItem::PopTextClip`] (`background-clip: text`).
+    PushTextClip {
+        bounds: Rect,
+        fills: Vec<Fill>,
+    },
+    PopTextClip,
+    /// Nine-slice CSS `border-image` painted around `bounds`.
+    BorderImage {
+        node: NodeId,
+        bounds: Rect,
+        widths: [f32; 4],
+        fill: Fill,
+        slice: [f32; 4],
+        fill_center: bool,
+        repeat: [BorderImageRepeat; 2],
+    },
     /// Where the pointer reaches `node`. `bounds` is the border box in the space of the frames it
     /// is in, cut to the clips in the same frame; [`DisplayList::resolved_hitboxes`] places it.
     Hitbox {

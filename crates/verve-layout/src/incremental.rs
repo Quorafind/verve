@@ -1001,6 +1001,7 @@ fn is_generated_part(part: PseudoElement) -> bool {
             | PseudoElement::After
             | PseudoElement::Marker
             | PseudoElement::Placeholder
+            | PseudoElement::FirstLetter
     )
 }
 
@@ -1061,6 +1062,9 @@ fn generated_changes(
             }
             PseudoElement::Placeholder => {
                 found.anchors.push(node);
+            }
+            PseudoElement::FirstLetter => {
+                return None;
             }
             _ => {}
         }

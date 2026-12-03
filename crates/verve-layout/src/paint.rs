@@ -25,6 +25,7 @@ pub(crate) use text::{EditableCaret, Text};
 use crate::display_list::{
     Border, DisplayList, Fill, ObjectFit, PaintItem, RasterSpec, VectorSpec,
 };
+use crate::effects::{BlendMode, FilterOp};
 use crate::layout::Laid;
 use crate::mask::MaskItem;
 use crate::place::{Around, Placed, around, clips_in_frame, padding_box};
@@ -43,6 +44,12 @@ pub(crate) enum Effect {
     Opacity(f32, usize),
     /// A mask, told apart by the stacking context that makes it.
     Mask(Arc<MaskItem>, usize),
+    /// A non-translation 2D affine transform in frame space.
+    Transform([f32; 6], usize),
+    /// A `filter` effect group.
+    Filter(Rect, Vec<FilterOp>, usize),
+    /// A `mix-blend-mode` compositing group.
+    Blend(BlendMode, usize),
 }
 
 /// How a box takes part in its stacking context.
@@ -124,6 +131,11 @@ pub(crate) fn build(
     painter.canvas(html);
     painter.context(html);
     painter.enter(&[]);
+    for &top_idx in &tree.top_layer {
+        painter.paint_backdrop(top_idx);
+        painter.context(top_idx);
+        painter.enter(&[]);
+    }
     Painted {
         items: painter.items,
         rasters: painter.rasters,
@@ -198,6 +210,43 @@ impl Painter<'_> {
             node: tree.boxes[source].node,
             bounds: Rect::new(0., 0., width, height),
             radii: [0.; 4],
+            radii_y: None,
+            background,
+            border: Border::NONE,
+            shadows: Vec::new(),
+        });
+    }
+
+    /// Paints the full-viewport `::backdrop` behind a Top Layer element (e.g. `<dialog showModal>`).
+    fn paint_backdrop(&mut self, index: usize) {
+        let node = self.tree.boxes[index].node;
+        let (width, height) = self.tree.viewport;
+        let snapshot = self.text.snapshot;
+        let background = if let Some(pseudo) = snapshot
+            .pseudo
+            .get(&(node, verve_dom::css::PseudoElement::Backdrop))
+        {
+            let units = crate::value::Units::new(16., 16., snapshot.viewport);
+            let paint = crate::paint_style::Paint::read(
+                snapshot,
+                Some(&pseudo.style),
+                &units,
+                [0., 0., 0., 1.],
+            );
+            let fills = paint.fills([width, height], [0.; 4], &mut self.rasters);
+            if fills.is_empty() {
+                vec![Fill::Color([0., 0., 0., 0.1])]
+            } else {
+                fills
+            }
+        } else {
+            vec![Fill::Color([0., 0., 0., 0.1])]
+        };
+        self.items.push(PaintItem::Box {
+            node,
+            bounds: Rect::new(0., 0., width, height),
+            radii: [0.; 4],
+            radii_y: None,
             background,
             border: Border::NONE,
             shadows: Vec::new(),
@@ -227,8 +276,25 @@ impl Painter<'_> {
         if opacity < 1. {
             self.groups.push(Effect::Opacity(opacity, index));
         }
+        if let Some(clip_mask) = self.clip_shape_mask_of(index) {
+            self.groups.push(Effect::Mask(clip_mask, index));
+        }
         if let Some(mask) = self.mask_of(index) {
             self.groups.push(Effect::Mask(mask, index));
+        }
+        if let Some(matrix) = self.placed.transform[index] {
+            self.groups.push(Effect::Transform(matrix, index));
+        }
+        let paint = &self.tree.boxes[index].props.paint;
+        if !paint.filters.is_empty() {
+            self.groups.push(Effect::Filter(
+                self.placed.paint_rect[index],
+                paint.filters.clone(),
+                index,
+            ));
+        }
+        if paint.blend_mode != BlendMode::Normal {
+            self.groups.push(Effect::Blend(paint.blend_mode, index));
         }
         // Outlines wait for the end of the context they are painted in, not of an inner one.
         let outer_outlines = std::mem::take(&mut self.outlines);
@@ -251,6 +317,26 @@ impl Painter<'_> {
         self.outlines = outer_outlines;
         self.scroller(index);
         self.groups.truncate(groups);
+    }
+
+    /// A geometric `clip-path` (`polygon()`, `circle()`, `ellipse()`, `path()`) turned into a
+    /// `MaskItem`, in the frame the box is in.
+    fn clip_shape_mask_of(&self, index: usize) -> Option<Arc<MaskItem>> {
+        let node = &self.tree.boxes[index];
+        let spec = node.props.paint.clip_shape.as_ref()?;
+        let rect = self.placed.paint_rect[index];
+        let scrolls = around(self.tree, self.laid, self.placed, index)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                Around::Scroll(node) => Some(node),
+                Around::Clip(..) => None,
+            })
+            .collect();
+        Some(Arc::new(MaskItem::from_clip_shape(
+            rect,
+            scrolls,
+            spec.resolve(rect),
+        )))
     }
 
     /// The mask of the box `index`, in the frame it is in.
@@ -318,7 +404,7 @@ impl Painter<'_> {
         let tree = self.tree;
         let chunked = self.is_chunk_parent(parent);
         for &child in &tree.boxes[parent].children {
-            if self.kind(child) != Kind::Flow {
+            if tree.boxes[child].props.top_layer || self.kind(child) != Kind::Flow {
                 continue;
             }
             if tree.boxes[child].props.float {
@@ -371,6 +457,9 @@ impl Painter<'_> {
     /// Sorts the stacked descendants of `parent` into the layers of the context above them.
     fn gather(&self, parent: usize, layers: &mut Layers) {
         for &child in &self.tree.boxes[parent].children {
+            if self.tree.boxes[child].props.top_layer {
+                continue;
+            }
             match self.kind(child) {
                 Kind::Context(z) if z < 0 => layers.below.push((z, child)),
                 Kind::Context(z) if z > 0 => layers.above.push((z, child)),
@@ -399,7 +488,15 @@ impl Painter<'_> {
         }
         self.open_around(&around);
         let paint = &node.props.paint;
-        let background = if self.canvas_from == Some(index) {
+        let (radii, radii_y) = paint.radii_xy(rect.width, rect.height);
+        if !paint.backdrop_filters.is_empty() {
+            self.items.push(PaintItem::BackdropFilter {
+                bounds: rect,
+                radii,
+                filters: paint.backdrop_filters.clone(),
+            });
+        }
+        let background = if self.canvas_from == Some(index) || paint.clip_text {
             Vec::new()
         } else {
             paint.fills(
@@ -408,16 +505,9 @@ impl Painter<'_> {
                 &mut self.rasters,
             )
         };
-        if !background.is_empty() || paint.border.is_visible() || !paint.shadows.is_empty() {
-            self.items.push(PaintItem::Box {
-                node: node.node,
-                bounds: rect,
-                radii: paint.radii(rect.width, rect.height),
-                background,
-                border: paint.border.clone(),
-                shadows: paint.shadows.clone(),
-            });
-        }
+        let has_border_img =
+            self.push_box_and_border_image(index, rect, radii, radii_y, background);
+        let _ = has_border_img;
         self.picture(index, rect);
         self.control(index, rect);
         self.marker(index, rect);
@@ -434,6 +524,56 @@ impl Painter<'_> {
                 app_region: node.props.input.app_region,
             });
         }
+    }
+
+    fn push_box_and_border_image(
+        &mut self,
+        index: usize,
+        rect: Rect,
+        radii: [f32; 4],
+        radii_y: Option<[f32; 4]>,
+        background: Vec<Fill>,
+    ) -> bool {
+        let node = &self.tree.boxes[index];
+        let paint = &node.props.paint;
+        let border_img = paint
+            .border_image
+            .as_ref()
+            .filter(|_| paint.border.widths.iter().any(|w| *w > 0.))
+            .and_then(|spec| {
+                let (fill, slice) =
+                    spec.resolve_fill([rect.width, rect.height], &mut self.rasters)?;
+                Some((fill, slice, spec.fill_center, spec.repeat))
+            });
+        let box_border = if border_img.is_some() {
+            Border::NONE
+        } else {
+            paint.border.clone()
+        };
+        if !background.is_empty() || box_border.is_visible() || !paint.shadows.is_empty() {
+            self.items.push(PaintItem::Box {
+                node: node.node,
+                bounds: rect,
+                radii,
+                radii_y,
+                background,
+                border: box_border,
+                shadows: paint.shadows.clone(),
+            });
+        }
+        if let Some((fill, slice, fill_center, repeat)) = border_img {
+            self.items.push(PaintItem::BorderImage {
+                node: node.node,
+                bounds: rect,
+                widths: paint.border.widths,
+                fill,
+                slice,
+                fill_center,
+                repeat,
+            });
+            return true;
+        }
+        false
     }
 
     /// The `outside` marker of a list item: at the start edge of its content, on the baseline of
@@ -592,6 +732,7 @@ impl Painter<'_> {
                     rect.height + 2. * grow,
                 ),
                 radii,
+                radii_y: None,
                 background: Vec::<Fill>::new(),
                 border: Border {
                     widths: [outline.width; 4],
@@ -650,6 +791,9 @@ impl Painter<'_> {
                 Some(Effect::Scroll(_)) => self.items.push(PaintItem::PopScroll),
                 Some(Effect::Opacity(..)) => self.items.push(PaintItem::PopOpacity),
                 Some(Effect::Mask(..)) => self.items.push(PaintItem::PopMask),
+                Some(Effect::Transform(..)) => self.items.push(PaintItem::PopTransform),
+                Some(Effect::Filter(..)) => self.items.push(PaintItem::PopFilter),
+                Some(Effect::Blend(..)) => self.items.push(PaintItem::PopBlendMode),
                 None => break,
             }
         }
@@ -662,6 +806,12 @@ impl Painter<'_> {
                 Effect::Scroll(node) => PaintItem::PushScroll { node: *node },
                 Effect::Opacity(opacity, _) => PaintItem::PushOpacity(*opacity),
                 Effect::Mask(mask, _) => PaintItem::PushMask(Arc::clone(mask)),
+                Effect::Transform(matrix, _) => PaintItem::PushTransform(*matrix),
+                Effect::Filter(bounds, filters, _) => PaintItem::PushFilter {
+                    bounds: *bounds,
+                    filters: filters.clone(),
+                },
+                Effect::Blend(mode, _) => PaintItem::PushBlendMode(*mode),
             });
             self.open.push(effect.clone());
         }

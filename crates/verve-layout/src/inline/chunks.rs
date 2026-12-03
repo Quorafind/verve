@@ -5,7 +5,7 @@
 //! `word-break` and `white-space` add to those places and take from them. A chunk is what lies
 //! between two places: the line builder puts it on a line whole, or starts a new line for it.
 
-use super::breaks::{WordBreak, opportunities, splits_letters};
+use super::breaks::{Hyphens, WordBreak, hyphenation_points, opportunities, splits_letters};
 use super::ifc::{Item, Span, TextItem};
 use super::space::WhiteSpace;
 use super::style::TextStyle;
@@ -31,6 +31,9 @@ pub(crate) struct Chunk {
     pub pieces: Vec<Piece>,
     /// A forced break ends the chunk.
     pub forced: bool,
+    /// This chunk ended at a soft hyphenation opportunity (`hyphens: auto` or U+00AD);
+    /// if a line breaks immediately after it, a visible `'-'` is appended.
+    pub soft_hyphen: bool,
 }
 
 /// The character before a place, and what decides whether a line may break after it.
@@ -140,8 +143,33 @@ impl Builder<'_> {
 
     fn text(&mut self, index: usize, text: &TextItem) {
         let style = &text.style;
+        let auto_breaks = if style.hyphens == Hyphens::Auto
+            && style.white_space.wraps()
+            && style.word_break == WordBreak::Normal
+        {
+            auto_hyphen_char_indices(&text.chars)
+        } else {
+            Vec::new()
+        };
+        let mut auto_idx = 0usize;
         for (at, ch) in text.chars.iter().enumerate() {
-            let breaks = self.boundary(*ch);
+            let mut breaks = self.boundary(*ch);
+            let mut is_soft_hyphen = false;
+            if auto_breaks.get(auto_idx) == Some(&at) {
+                auto_idx += 1;
+                if !breaks {
+                    breaks = true;
+                    is_soft_hyphen = true;
+                }
+            }
+            if !breaks
+                && style.hyphens != Hyphens::None
+                && style.white_space.wraps()
+                && self.before.is_some_and(|b| b.ch == '\u{00AD}')
+            {
+                breaks = true;
+                is_soft_hyphen = true;
+            }
             let piece = Piece::Text {
                 item: index,
                 a: at,
@@ -151,6 +179,9 @@ impl Builder<'_> {
                 self.at += ch.len_utf8();
                 self.note(*ch, style.white_space, style.word_break);
                 continue;
+            }
+            if is_soft_hyphen && !self.current.pieces.is_empty() {
+                self.current.soft_hyphen = true;
             }
             self.start(breaks, piece);
             self.at += ch.len_utf8();
@@ -236,6 +267,29 @@ impl Builder<'_> {
     }
 }
 
+/// Computes ascending character indices inside `chars` where `hyphens: auto` may hyphenate
+/// contiguous ASCII alphabetic words.
+fn auto_hyphen_char_indices(chars: &[char]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_alphabetic() {
+            let start = i;
+            let mut word = String::new();
+            while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                word.push(chars[i]);
+                i += 1;
+            }
+            for offset in hyphenation_points(&word) {
+                out.push(start + offset);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +308,7 @@ mod tests {
             white_space,
             word_break,
             overflow_wrap: crate::inline::breaks::OverflowWrap::Normal,
+            hyphens: Hyphens::Manual,
             align: TextAlign::Start,
             indent: crate::value::Dim::Px(0.),
             transform: Transform::None,

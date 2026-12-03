@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use super::cascade::{Precedence, Rank};
 use super::layer::{History, Place};
-use super::logical::{LOGICAL, is_pair, maybe_logical, physical};
+use super::logical::{LOGICAL, WritingMode, is_pair, maybe_logical, physical};
 use super::sheet::Declaration;
 use super::shorthand::{expansion, longhands, note_var};
 use super::style::Style;
@@ -68,12 +68,12 @@ pub(super) fn apply<'a>(
     if revert && hidden {
         history.record("display", (Precedence::UserAgent, 0), Some("none"));
     }
-    // Logical properties are swapped for the physical ones the element's own `direction` makes
-    // of them, so `direction` is settled first, over every declaration of the element.
-    let rtl = matched
+    // Logical properties are swapped for the physical ones the element's own `direction` and
+    // `writing-mode` make of them, so both are settled first over every declaration.
+    let logical_axes = matched
         .iter()
         .any(|(_, d)| maybe_logical(&d.name))
-        .then(|| is_rtl(style, &matched));
+        .then(|| (is_rtl(style, &matched), writing_mode_of(style, &matched)));
     // `direction: revert` is what the user agent's sheet said (`dir=rtl` is one of its rules),
     // and the inherited direction when it said nothing.
     let mut ua_direction: Option<&str> = None;
@@ -87,7 +87,7 @@ pub(super) fn apply<'a>(
                 text = ua_direction.unwrap_or("inherit");
             }
         }
-        let mapped = rtl.and_then(|rtl| physical(&declaration.name, text, rtl));
+        let mapped = logical_axes.and_then(|(rtl, wm)| physical(&declaration.name, text, rtl, wm));
         match mapped {
             Some(declared) => {
                 for (name, value) in &declared {
@@ -100,9 +100,10 @@ pub(super) fn apply<'a>(
                     for (name, _) in &declared {
                         note_var(style, name, true);
                     }
+                    let (rtl, wm) = logical_axes.unwrap_or((false, WritingMode::HorizontalTb));
                     style.insert(
                         format!("{LOGICAL}{}", declaration.name),
-                        format!("{}{}", u8::from(rtl.unwrap_or(false)), text),
+                        format!("{}{}{}", u8::from(rtl), wm.code(), text),
                     );
                 }
             }
@@ -158,6 +159,46 @@ fn is_rtl(style: &Style, matched: &[(Rank, &Declaration)]) -> bool {
         }
     }
     rtl
+}
+
+fn writing_mode_of(style: &Style, matched: &[(Rank, &Declaration)]) -> WritingMode {
+    let mut wm = style
+        .get("writing-mode")
+        .map_or(WritingMode::HorizontalTb, |w| WritingMode::parse(w));
+    let inherited = wm;
+    let mut user_agent = None;
+    for (rank, declaration) in matched {
+        if declaration.name == "writing-mode" {
+            let trimmed = declaration.value.trim();
+            let now = if trimmed.eq_ignore_ascii_case("initial")
+                || trimmed.eq_ignore_ascii_case("revert-layer")
+                || trimmed.eq_ignore_ascii_case("horizontal-tb")
+            {
+                Some(WritingMode::HorizontalTb)
+            } else if trimmed.eq_ignore_ascii_case("vertical-rl")
+                || trimmed.eq_ignore_ascii_case("sideways-rl")
+            {
+                Some(WritingMode::VerticalRl)
+            } else if trimmed.eq_ignore_ascii_case("vertical-lr")
+                || trimmed.eq_ignore_ascii_case("sideways-lr")
+            {
+                Some(WritingMode::VerticalLr)
+            } else if trimmed.eq_ignore_ascii_case("inherit")
+                || trimmed.eq_ignore_ascii_case("unset")
+            {
+                Some(inherited)
+            } else if trimmed.eq_ignore_ascii_case("revert") {
+                Some(user_agent.unwrap_or(inherited))
+            } else {
+                None
+            };
+            if rank.precedence == Precedence::UserAgent {
+                user_agent = now;
+            }
+            wm = now.unwrap_or(wm);
+        }
+    }
+    wm
 }
 
 /// Applies one declaration, noting what it changed for `revert` / `revert-layer` when present.
