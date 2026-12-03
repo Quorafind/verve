@@ -157,3 +157,4 @@ EXPORTS
     node_api_create_external_string_latin1
     node_api_create_external_string_utf16
     node_api_get_module_file_name
+    node_api_create_buffer_from_arraybuffer

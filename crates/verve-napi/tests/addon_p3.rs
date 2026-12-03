@@ -156,6 +156,23 @@ static napi_value test_v10_apis(napi_env env, napi_callback_info info) {
   return out;
 }
 
+/* bufFromAb(ab, offset, length): the Buffer, a thrown RangeError, or the failing status. */
+static napi_value buf_from_ab(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3], out;
+  uint32_t off, len;
+  NAPI_CALL(napi_get_cb_info, env, info, &argc, argv, NULL, NULL);
+  NAPI_CALL(napi_get_value_uint32, env, argv[1], &off);
+  NAPI_CALL(napi_get_value_uint32, env, argv[2], &len);
+  napi_status st = NAPI_CALL(node_api_create_buffer_from_arraybuffer, env, argv[0], off, len, &out);
+  if (st == napi_ok) return out;
+  bool pending = false;
+  NAPI_CALL(napi_is_exception_pending, env, &pending);
+  if (pending) return NULL;
+  NAPI_CALL(napi_create_int32, env, (int32_t)st, &out);
+  return out;
+}
+
 static napi_value counters_fn(napi_env env, napi_callback_info info) {
   (void)info;
   napi_value obj, v1, v2, v3, v4;
@@ -179,6 +196,7 @@ NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports)
     { "readBufRaw", NULL, read_buf_raw, NULL, NULL, NULL, napi_default_method, NULL },
     { "testV10", NULL, test_v10_apis, NULL, NULL, NULL, napi_default_method, NULL },
     { "counters", NULL, counters_fn, NULL, NULL, NULL, napi_default_method, NULL },
+    { "bufFromAb", NULL, buf_from_ab, NULL, NULL, NULL, napi_default_method, NULL },
   };
   NAPI_CALL(napi_define_properties, env, exports, sizeof(props) / sizeof(props[0]), props);
   return exports;
@@ -310,6 +328,20 @@ fn p3_zero_copy_external_buffers_and_node_api_v10() {
               r.extLat, r.extU16, r.copied, r.filename.endsWith('p3_v10.node')].join('|')"
         ),
         "true|1|2|3|Hi!|OK!|true|true"
+    );
+    // node_api_create_buffer_from_arraybuffer: a view sharing the memory, a RangeError past the
+    // end, and napi_arraybuffer_expected (19) for anything else.
+    assert_eq!(
+        eval_str(
+            &mut context,
+            "(() => { const ab = new ArrayBuffer(8); const u = new Uint8Array(ab); \
+             u.set([1, 2, 3, 4, 5, 6, 7, 8]); const b = p3.bufFromAb(ab, 2, 4); b[1] = 99; \
+             let past; try { p3.bufFromAb(ab, 6, 4); past = 'no throw'; } \
+             catch (e) { past = e instanceof RangeError && e.code; } \
+             return [b.length, b[0], b[3], b.buffer === ab, u[3], past, \
+                     p3.bufFromAb({}, 0, 0)].join('|'); })()"
+        ),
+        "4|3|6|true|99|ERR_OUT_OF_RANGE|19"
     );
     assert!(state.poll(&mut context));
     assert_eq!(

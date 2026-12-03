@@ -296,6 +296,7 @@ fn force_link_p1() {
         buffers::napi_create_buffer as *const c_void,
         buffers::napi_create_buffer_copy as *const c_void,
         buffers::napi_create_external_buffer as *const c_void,
+        buffers::node_api_create_buffer_from_arraybuffer as *const c_void,
         buffers::napi_is_buffer as *const c_void,
         buffers::napi_get_buffer_info as *const c_void,
         objects_ext::napi_wrap as *const c_void,
