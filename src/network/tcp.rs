@@ -28,6 +28,21 @@ impl boa_gc::Finalize for Handle {
     }
 }
 
+#[cfg(unix)]
+#[derive(Trace, boa_gc::Finalize, JsData)]
+pub(crate) struct ReceivedFds {
+    #[unsafe_ignore_trace]
+    pub(crate) queue: std::cell::RefCell<std::collections::VecDeque<std::os::fd::OwnedFd>>,
+}
+
+#[cfg(unix)]
+pub(crate) fn take_received_fd(socket: &JsValue, cx: &mut Context) -> Option<std::os::fd::OwnedFd> {
+    let holder = get(socket, "__ipcFds", cx).ok()?;
+    let obj = holder.as_object()?;
+    let data = obj.downcast_ref::<ReceivedFds>()?;
+    data.queue.borrow_mut().pop_front()
+}
+
 pub(crate) fn attach(target: &JsObject, cx: &mut Context) -> JsResult<Id> {
     let id = super::register(target, cx)?;
     let sender = crate::shared(cx)
@@ -596,6 +611,33 @@ pub(crate) fn deliver(id: Id, target: &JsObject, event: Event, cx: &mut Context)
             super::send(cx, Command::Accept(id));
         }
         Event::Data(data) => {
+            let n = data.len();
+            let read = get(&this, "bytesRead", cx)?.as_number().unwrap_or(0.);
+            put(&this, "bytesRead", read + n as f64, cx)?;
+            let buffer = crate::encoding::make_buffer(cx, data)?;
+            let more = invoke(&this, "push", &[buffer], cx)?.to_boolean();
+            if more && !get(&this, "__networkPaused", cx)?.to_boolean() {
+                super::send(cx, Command::Read(id, true));
+            }
+        }
+        #[cfg(unix)]
+        Event::DataWithFds(data, fds) => {
+            let holder = get(&this, "__ipcFds", cx)?;
+            if let Some(obj) = holder.as_object()
+                && let Some(stored) = obj.downcast_ref::<ReceivedFds>()
+            {
+                stored.queue.borrow_mut().extend(fds);
+            } else {
+                let mut queue = std::collections::VecDeque::new();
+                queue.extend(fds);
+                let obj = JsObject::from_proto_and_data(
+                    None,
+                    ReceivedFds {
+                        queue: std::cell::RefCell::new(queue),
+                    },
+                );
+                hidden(target, js_string!("__ipcFds"), obj, cx)?;
+            }
             let n = data.len();
             let read = get(&this, "bytesRead", cx)?.as_number().unwrap_or(0.);
             put(&this, "bytesRead", read + n as f64, cx)?;

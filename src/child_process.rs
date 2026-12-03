@@ -14,6 +14,7 @@
 mod denied;
 mod exec;
 mod fork;
+pub(crate) mod handle;
 mod ipc;
 mod launch;
 mod pipes;
@@ -40,6 +41,7 @@ use crate::sockets::{emitter_class, emitter_init, make};
 use launch::{Mode, Parent};
 use spec::{Behavior, Parsed, Serialization, SpawnSpec, Stdio};
 
+pub(crate) use handle::{ExportedHandle, HandleKind};
 pub(crate) use ipc::join_parent;
 pub(crate) use launch::{Flow, Io, Process};
 pub(crate) use pipes::Pipes;
