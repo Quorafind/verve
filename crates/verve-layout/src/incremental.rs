@@ -1108,21 +1108,59 @@ fn same_surfaces(old: &Snapshot, new: &Snapshot, shown: &mut dyn FnMut(NodeId) -
     if !same_canvases {
         return false;
     }
-    let video_surface = |snap: &Snapshot, node: NodeId| {
-        snap.media
+    let media_sig = |snap: &Snapshot, node: NodeId| {
+        let video = snap
+            .media
             .get(&node)
             .filter(|m| m.ready_state >= 2 && m.width > 0 && m.height > 0)
-            .map(|m| (m.width, m.height))
+            .map(|m| (m.width, m.height));
+        let has_controls = snap
+            .dom
+            .get(node)
+            .is_some_and(|n| n.attr("controls").is_some());
+        let bar = has_controls.then(|| {
+            snap.media.get(&node).map(|m| {
+                let dur = m
+                    .duration
+                    .filter(|d| d.is_finite() && *d > 0.)
+                    .unwrap_or(0.);
+                let progress = if dur > 0. {
+                    ((m.current_time / dur).clamp(0., 1.) * 500.).round() as u32
+                } else {
+                    0
+                };
+                let buffered = if dur > 0. {
+                    let end = m
+                        .buffered
+                        .iter()
+                        .map(|(_, e)| *e)
+                        .reduce(f64::max)
+                        .unwrap_or(0.);
+                    ((end / dur).clamp(0., 1.) * 200.).round() as u32
+                } else {
+                    0
+                };
+                (
+                    m.paused,
+                    m.settings.muted,
+                    (m.settings.volume.clamp(0., 1.) * 100.).round() as u8,
+                    dur > 0.,
+                    progress,
+                    buffered,
+                )
+            })
+        });
+        (video, bar)
     };
     let mut media_unchanged = new
         .media
         .keys()
-        .all(|&node| video_surface(old, node) == video_surface(new, node) || !shown(node));
+        .all(|&node| media_sig(old, node) == media_sig(new, node) || !shown(node));
     if media_unchanged {
         media_unchanged = old
             .media
             .keys()
-            .all(|&node| video_surface(old, node) == video_surface(new, node) || !shown(node));
+            .all(|&node| media_sig(old, node) == media_sig(new, node) || !shown(node));
     }
     media_unchanged
 }

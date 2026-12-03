@@ -79,6 +79,9 @@ use boa_engine::{Context, JsValue};
 
 pub use clipboard::ClipboardData;
 pub use controls::file_input::FileRequest;
+pub use controls::media_controls::{
+    MEDIA_THUMB_RADIUS, MediaBarHit, MediaBarLayout, VIDEO_BAR_HEIGHT,
+};
 pub use controls::select_keys::TypeAhead;
 pub use cookies::CookieBackend;
 pub use css::{Computed, Environment, Style};

@@ -7,8 +7,10 @@
 
 use std::time::{Duration, Instant};
 
-use verve_dom::Rect;
-use verve_layout::{ControlKind, ControlLook, DateKind, PaintItem, Placed, Rgba, SelectOption};
+use verve_dom::{MEDIA_THUMB_RADIUS, MediaBarLayout, Rect};
+use verve_layout::{
+    ControlKind, ControlLook, DateKind, MediaBarState, PaintItem, Placed, Rgba, SelectOption,
+};
 
 use crate::plan::{Command, Paint, Shape, fade as fade_color};
 
@@ -100,6 +102,7 @@ pub(crate) fn lower(placed: &Placed, out: &mut Vec<Command>) {
         }
         ControlKind::Date { kind, .. } => date_icon(at, *kind, look, &mut shapes),
         ControlKind::File { button, inset, .. } => file(at, (*button, *inset), look, &mut shapes),
+        ControlKind::MediaBar(bar) => media_bar(at, *bar, look, &mut shapes),
     }
     out.extend(shapes.into_iter().map(|shape| Command {
         clip: placed.clip,
@@ -392,6 +395,178 @@ fn meter(at: Rect, [value, min, max, low, high, optimum]: [f64; 6], out: &mut Ve
     ));
 }
 
+/// Built-in HTML5 `<video controls>` / `<audio controls>` playback bar, sharing exact geometry
+/// with `verve_dom::MediaBarLayout` so painting and pointer hit-testing stay pixel-aligned.
+fn media_bar(at: Rect, state: MediaBarState, look: &ControlLook, out: &mut Vec<Shape>) {
+    let layout = MediaBarLayout::compute(at, state.is_video);
+    if layout.bar.width < 24. || layout.bar.height < 12. {
+        return;
+    }
+    let (bg, fg, track_bg, buffered_fg) = if state.is_video {
+        (
+            [0.07, 0.08, 0.1, 0.82],
+            [0.96, 0.97, 0.99, 1.],
+            [1., 1., 1., 0.28],
+            [1., 1., 1., 0.5],
+        )
+    } else {
+        (
+            [0.945, 0.95, 0.96, 1.],
+            [0.16, 0.17, 0.2, 1.],
+            [0.76, 0.78, 0.82, 1.],
+            [0.62, 0.65, 0.7, 1.],
+        )
+    };
+    let radius = if state.is_video {
+        0.
+    } else {
+        (layout.bar.height * 0.5).min(27.)
+    };
+    out.push(fill(layout.bar, radius, bg));
+    if !state.is_video {
+        out.push(ring(layout.bar, radius, 1., [0.82, 0.84, 0.87, 1.]));
+    }
+    draw_play_pause_icon(layout.play_btn, state.paused, fg, out);
+    let progress = if state.duration > 0. {
+        (state.current_time / state.duration).clamp(0., 1.) as f32
+    } else {
+        0.
+    };
+    let buffered = if state.duration > 0. {
+        (state.buffered_end / state.duration).clamp(0., 1.) as f32
+    } else {
+        0.
+    };
+    draw_media_slider(
+        layout.seek_track,
+        progress,
+        Some(buffered),
+        (track_bg, buffered_fg, look.accent, fg),
+        out,
+    );
+    draw_mute_icon(layout.mute_btn, state.muted || state.volume <= 0., fg, out);
+    if let Some(vol_rect) = layout.volume_track {
+        let level = if state.muted { 0. } else { state.volume as f32 };
+        draw_media_slider(
+            vol_rect,
+            level.clamp(0., 1.),
+            None,
+            (track_bg, buffered_fg, look.accent, fg),
+            out,
+        );
+    }
+}
+
+fn draw_play_pause_icon(btn: Rect, paused: bool, color: Rgba, out: &mut Vec<Shape>) {
+    let side = (btn.width.min(btn.height) * 0.52).max(8.);
+    let cx = btn.x + btn.width * 0.5;
+    let cy = btn.y + btn.height * 0.5;
+    if !paused {
+        let bar_w = (side * 0.28).max(2.2);
+        let gap = (side * 0.24).max(2.);
+        let top = cy - side * 0.5;
+        out.push(fill(
+            Rect::new(cx - gap * 0.5 - bar_w, top, bar_w, side),
+            1.,
+            color,
+        ));
+        out.push(fill(Rect::new(cx + gap * 0.5, top, bar_w, side), 1., color));
+        return;
+    }
+    // Right-pointing play triangle approximated with horizontal slices (works identically in GPUI
+    // and the software screenshot renderer).
+    let steps = 7usize;
+    let left = cx - side * 0.36;
+    let slice_h = side / steps as f32;
+    let half = (steps as f32 - 1.) * 0.5;
+    for i in 0..steps {
+        let dist = (i as f32 - half).abs() / (half + 0.5);
+        let w = (side * 0.9 * (1. - dist)).max(1.5);
+        let y = cy - side * 0.5 + i as f32 * slice_h;
+        out.push(fill(Rect::new(left, y, w, slice_h + 0.4), 0.5, color));
+    }
+}
+
+fn draw_mute_icon(btn: Rect, muted: bool, color: Rgba, out: &mut Vec<Shape>) {
+    let side = (btn.width.min(btn.height) * 0.5).max(8.);
+    let cx = btn.x + btn.width * 0.5;
+    let cy = btn.y + btn.height * 0.5;
+    let body = Rect::new(cx - side * 0.45, cy - side * 0.22, side * 0.3, side * 0.44);
+    let cone = Rect::new(cx - side * 0.18, cy - side * 0.4, side * 0.3, side * 0.8);
+    out.push(fill(body, 1., color));
+    out.push(fill(cone, 1., color));
+    if muted {
+        let slash = [
+            [cx - side * 0.45, cy - side * 0.45],
+            [cx + side * 0.5, cy + side * 0.45],
+        ];
+        out.extend(squares(
+            &slash,
+            1.8,
+            Rect::new(0., 0., 0., 0.),
+            [0.92, 0.28, 0.28, 1.],
+        ));
+    } else {
+        out.push(fill(
+            Rect::new(cx + side * 0.24, cy - side * 0.24, 1.8, side * 0.48),
+            1.,
+            color,
+        ));
+        out.push(fill(
+            Rect::new(cx + side * 0.44, cy - side * 0.38, 1.8, side * 0.76),
+            1.,
+            color,
+        ));
+    }
+}
+
+fn draw_media_slider(
+    slot: Rect,
+    ratio: f32,
+    buffered: Option<f32>,
+    (track_bg, buffered_fg, accent, thumb_fg): (Rgba, Rgba, Rgba, Rgba),
+    out: &mut Vec<Shape>,
+) {
+    if slot.width < 12. {
+        return;
+    }
+    let inset = MEDIA_THUMB_RADIUS.min(slot.width * 0.25);
+    let track_x = slot.x + inset;
+    let track_w = (slot.width - inset * 2.).max(1.);
+    let track_h = 4.;
+    let track_y = slot.y + (slot.height - track_h) * 0.5;
+    out.push(fill(
+        Rect::new(track_x, track_y, track_w, track_h),
+        2.,
+        track_bg,
+    ));
+    if let Some(buf) = buffered
+        && buf > 0.
+    {
+        out.push(fill(
+            Rect::new(track_x, track_y, track_w * buf.clamp(0., 1.), track_h),
+            2.,
+            buffered_fg,
+        ));
+    }
+    let filled_w = track_w * ratio.clamp(0., 1.);
+    if filled_w > 0. {
+        out.push(fill(
+            Rect::new(track_x, track_y, filled_w, track_h),
+            2.,
+            accent,
+        ));
+    }
+    let thumb_d = MEDIA_THUMB_RADIUS * 2.;
+    let thumb_x = track_x + filled_w - MEDIA_THUMB_RADIUS;
+    let thumb_y = slot.y + (slot.height - thumb_d) * 0.5;
+    out.push(fill(
+        Rect::new(thumb_x, thumb_y, thumb_d, thumb_d),
+        MEDIA_THUMB_RADIUS,
+        thumb_fg,
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,5 +695,35 @@ mod tests {
         };
         assert_eq!(color_at(8.)[1], 0.627);
         assert_eq!(color_at(1.)[0], 0.8);
+    }
+
+    #[test]
+    fn media_bar_lowers_to_pure_geometric_shapes_for_video_and_audio() {
+        let state = MediaBarState {
+            is_video: true,
+            paused: true,
+            muted: false,
+            current_time: 2.5,
+            duration: 10.,
+            buffered_end: 5.,
+            volume: 0.75,
+        };
+        let list = DisplayList {
+            items: vec![PaintItem::Control {
+                node: 9,
+                bounds: Rect::new(0., 0., 300., 150.),
+                kind: ControlKind::MediaBar(state),
+                look: ControlLook {
+                    accent: [0., 0.46, 1., 1.],
+                    color: [0., 0., 0., 1.],
+                    caret: [0., 0., 0., 1.],
+                    disabled: false,
+                },
+            }]
+            .into(),
+            ..DisplayList::default()
+        };
+        let plan = crate::plan::plan(&list, &|_| None);
+        assert!(plan.commands.len() >= 12, "expected full bar shapes");
     }
 }
