@@ -1,12 +1,14 @@
 //! Node-API error creation, throwing, exception queries, `napi_get_last_error_info`, and fatal
 //! error handling.
 
-use std::ffi::c_char;
+use std::ffi::{CStr, c_char};
 
 use boa_engine::builtins::error::ErrorKind;
 use boa_engine::{Context, JsNativeError, JsValue, js_string};
 
-use crate::env::{NapiEnv, napi_entry, napi_entry_no_cx, read_c_bytes, write_out};
+use crate::env::{
+    NapiEnv, napi_entry, napi_entry_keep_error, napi_entry_no_cx, read_c_bytes, write_out,
+};
 use crate::sys::{
     NAPI_AUTO_LENGTH, napi_env, napi_extended_error_info, napi_invalid_arg, napi_ok, napi_status,
     napi_string_expected, napi_value,
@@ -49,7 +51,7 @@ fn create_error_impl(
             return napi_invalid_arg;
         };
         if !msg_val.is_string() {
-            return e.set_last_error(napi_string_expected, c"Error message must be a string");
+            return e.set_last_error(napi_string_expected);
         }
         let code_val = if code.is_null() {
             None
@@ -58,7 +60,7 @@ fn create_error_impl(
                 return napi_invalid_arg;
             };
             if !v.is_undefined() && !v.is_string() {
-                return e.set_last_error(napi_string_expected, c"Error code must be a string");
+                return e.set_last_error(napi_string_expected);
             }
             Some(v)
         };
@@ -249,15 +251,59 @@ pub unsafe extern "C" fn napi_get_and_clear_last_exception(
     })
 }
 
+/// Node's message for each `napi_status`, indexed by the status: what
+/// `napi_get_last_error_info` reports, whatever call recorded the status.
+const ERROR_MESSAGES: [Option<&CStr>; 24] = [
+    None,
+    Some(c"Invalid argument"),
+    Some(c"An object was expected"),
+    Some(c"A string was expected"),
+    Some(c"A string or symbol was expected"),
+    Some(c"A function was expected"),
+    Some(c"A number was expected"),
+    Some(c"A boolean was expected"),
+    Some(c"An array was expected"),
+    Some(c"Unknown failure"),
+    Some(c"An exception is pending"),
+    Some(c"The async work item was cancelled"),
+    Some(c"napi_escape_handle already called on scope"),
+    Some(c"Invalid handle scope usage"),
+    Some(c"Invalid callback scope usage"),
+    Some(c"Thread-safe function queue is full"),
+    Some(c"Thread-safe function handle is closing"),
+    Some(c"A bigint was expected"),
+    Some(c"A date was expected"),
+    Some(c"An arraybuffer was expected"),
+    Some(c"A detachable arraybuffer was expected"),
+    Some(c"Main thread would deadlock"),
+    Some(c"External buffers are not allowed"),
+    Some(c"Cannot run JavaScript"),
+];
+
+/// `napi_get_last_error_info`: the env's last error, its message filled in from the status as
+/// Node does when asked. The call itself leaves the last error as it was.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_last_error_info(
     env: napi_env,
     result: *mut *const napi_extended_error_info,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e: &NapiEnv| {
-        let ptr = e.last_error.as_ptr().cast_const();
-        // SAFETY: `last_error` lives inside `NapiEnv` for the env's lifetime; `write_out` checks null.
-        unsafe { write_out(result, ptr) }
+    napi_entry_keep_error(env, |e: &NapiEnv| {
+        if result.is_null() {
+            return e.set_last_error(napi_invalid_arg);
+        }
+        let code = e.last_error.borrow().error_code;
+        if code == napi_ok {
+            e.clear_last_error();
+        } else {
+            let message = usize::try_from(code)
+                .ok()
+                .and_then(|i| ERROR_MESSAGES.get(i).copied().flatten())
+                .map_or(std::ptr::null(), CStr::as_ptr);
+            e.last_error.borrow_mut().error_message = message;
+        }
+        // SAFETY: checked non-null; `last_error` lives inside `NapiEnv` for the env's lifetime.
+        unsafe { *result = e.last_error.as_ptr().cast_const() };
+        napi_ok
     })
 }
 

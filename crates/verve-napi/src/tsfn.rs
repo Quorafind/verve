@@ -4,7 +4,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -148,10 +147,13 @@ fn invoke_tsfn_js(
             let func_handle = js_func
                 .map(|v| env_ref.alloc_value(v))
                 .unwrap_or_else(null_mut);
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                // SAFETY: `call_js_cb` registered by the addon on this isolate thread.
-                unsafe { call_js(env_ptr, func_handle, tsfn.context as *mut c_void, data) }
-            }));
+            // SAFETY: `call_js_cb` registered by the addon on this isolate thread.
+            let (_, exc) = env_ref.call_into_module(|| unsafe {
+                call_js(env_ptr, func_handle, tsfn.context as *mut c_void, data)
+            });
+            if let Some(exc) = exc {
+                env_ref.set_pending_exception(exc);
+            }
         } else if let Some(func_val) = js_func
             && let Some(callable) = func_val.as_callable()
         {
@@ -179,17 +181,15 @@ fn finalize_tsfn(e: &NapiEnv, env_ptr: napi_env, tsfn: &TsfnInner, context: &mut
     e.tsfn_js.borrow_mut().remove(&tsfn.id);
     let _ = remove_tsfn(tsfn.id);
     if let Some(fin_cb) = tsfn.finalize_cb {
-        e.enter_context(context, |_| {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                // SAFETY: `thread_finalize_cb` registered by the addon for this env.
-                unsafe {
-                    fin_cb(
-                        env_ptr,
-                        tsfn.finalize_data as *mut c_void,
-                        tsfn.context as *mut c_void,
-                    )
-                }
-            }));
+        e.enter_context(context, |env_ref| {
+            // SAFETY: `thread_finalize_cb` registered by the addon for this env.
+            let _ = env_ref.call_into_module(|| unsafe {
+                fin_cb(
+                    env_ptr,
+                    tsfn.finalize_data as *mut c_void,
+                    tsfn.context as *mut c_void,
+                )
+            });
         });
     }
 }

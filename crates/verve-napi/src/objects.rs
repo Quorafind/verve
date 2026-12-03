@@ -27,7 +27,7 @@ pub(crate) fn expect_object(
         return Err(napi_invalid_arg);
     };
     v.to_object(cx)
-        .map_err(|_| e.set_last_error(napi_object_expected, c"An object was expected"))
+        .map_err(|_| e.set_last_error(napi_object_expected))
 }
 
 fn to_property_key(val: JsValue, cx: &mut Context) -> Result<PropertyKey, boa_engine::JsError> {

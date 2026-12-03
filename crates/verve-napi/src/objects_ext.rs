@@ -592,10 +592,10 @@ pub unsafe extern "C" fn napi_get_date_value(
             return napi_invalid_arg;
         };
         let Some(obj) = val.as_object() else {
-            return e.set_last_error(napi_date_expected, c"A date was expected");
+            return e.set_last_error(napi_date_expected);
         };
         let Ok(date) = JsDate::from_object(obj) else {
-            return e.set_last_error(napi_date_expected, c"A date was expected");
+            return e.set_last_error(napi_date_expected);
         };
         match date.get_time(cx) {
             Ok(v) => {
@@ -626,7 +626,7 @@ pub unsafe extern "C" fn napi_create_symbol(
             } else if let Some(s) = v.as_string() {
                 Some(s)
             } else {
-                return e.set_last_error(napi_string_expected, c"A string was expected");
+                return e.set_last_error(napi_string_expected);
             }
         };
         let Some(sym) = JsSymbol::new(desc) else {
@@ -749,7 +749,7 @@ pub unsafe extern "C" fn napi_get_value_bigint_int64(
             return napi_invalid_arg;
         };
         let Some(bi) = val.as_bigint() else {
-            return e.set_last_error(napi_bigint_expected, c"A bigint was expected");
+            return e.set_last_error(napi_bigint_expected);
         };
         let (sign, words) = bigint_to_sign_and_words(&bi);
         let low = words.first().copied().unwrap_or(0);
@@ -784,7 +784,7 @@ pub unsafe extern "C" fn napi_get_value_bigint_uint64(
             return napi_invalid_arg;
         };
         let Some(bi) = val.as_bigint() else {
-            return e.set_last_error(napi_bigint_expected, c"A bigint was expected");
+            return e.set_last_error(napi_bigint_expected);
         };
         let (sign, words) = bigint_to_sign_and_words(&bi);
         let low = words.first().copied().unwrap_or(0);
@@ -819,7 +819,7 @@ pub unsafe extern "C" fn napi_get_value_bigint_words(
             return napi_invalid_arg;
         };
         let Some(bi) = val.as_bigint() else {
-            return e.set_last_error(napi_bigint_expected, c"A bigint was expected");
+            return e.set_last_error(napi_bigint_expected);
         };
         let (sign, mag_words) = bigint_to_sign_and_words(&bi);
         if !sign_bit.is_null() {

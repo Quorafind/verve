@@ -19,7 +19,6 @@ mod values;
 
 use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -120,16 +119,14 @@ impl NapiState {
         let env_ref = unsafe { &*env_ptr };
         let result = env_ref.enter_context(context, |e| {
             let exports_handle = e.alloc_value(JsValue::from(exports.clone()));
-            let ret = catch_unwind(AssertUnwindSafe(|| {
-                // SAFETY: invoking the addon's N-API registration entry point on the isolate thread.
-                unsafe { register(env_ptr, exports_handle) }
-            }));
-            if let Some(exc) = e.take_pending_exception() {
+            // SAFETY: invoking the addon's N-API registration entry point on the isolate thread.
+            let (ret, exc) = e.call_into_module(|| unsafe { register(env_ptr, exports_handle) });
+            if let Some(exc) = exc {
                 return Err(JsError::from_opaque(exc));
             }
             match ret {
-                Ok(new_exports) => Ok(e.read_value(new_exports)),
-                Err(_) => Err(JsNativeError::error()
+                Some(new_exports) => Ok(e.read_value(new_exports)),
+                None => Err(JsNativeError::error()
                     .with_message("Native addon panicked during module initialization")
                     .into()),
             }

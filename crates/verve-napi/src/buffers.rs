@@ -75,10 +75,10 @@ pub unsafe extern "C" fn napi_get_array_length(
             return napi_invalid_arg;
         };
         let Some(obj) = val.as_object() else {
-            return e.set_last_error(napi_array_expected, c"An array was expected");
+            return e.set_last_error(napi_array_expected);
         };
         let Ok(arr) = JsArray::from_object(obj) else {
-            return e.set_last_error(napi_array_expected, c"An array was expected");
+            return e.set_last_error(napi_array_expected);
         };
         match arr.length(cx) {
             Ok(len) => {
@@ -191,10 +191,10 @@ pub unsafe extern "C" fn napi_get_arraybuffer_info(
             return napi_invalid_arg;
         };
         let Some(obj) = val.as_object() else {
-            return e.set_last_error(napi_arraybuffer_expected, c"An ArrayBuffer was expected");
+            return e.set_last_error(napi_arraybuffer_expected);
         };
         let Ok(ab) = JsArrayBuffer::from_object(obj) else {
-            return e.set_last_error(napi_arraybuffer_expected, c"An ArrayBuffer was expected");
+            return e.set_last_error(napi_arraybuffer_expected);
         };
         let (ptr, len) = ab_raw_ptr_len(&ab);
         if !data.is_null() {
@@ -219,10 +219,10 @@ pub unsafe extern "C" fn napi_detach_arraybuffer(
             return napi_invalid_arg;
         };
         let Some(obj) = val.as_object() else {
-            return e.set_last_error(napi_arraybuffer_expected, c"An ArrayBuffer was expected");
+            return e.set_last_error(napi_arraybuffer_expected);
         };
         let Ok(ab) = JsArrayBuffer::from_object(obj) else {
-            return e.set_last_error(napi_arraybuffer_expected, c"An ArrayBuffer was expected");
+            return e.set_last_error(napi_arraybuffer_expected);
         };
         if ab.data().is_none() {
             return napi_ok;
@@ -305,10 +305,10 @@ pub unsafe extern "C" fn napi_create_typedarray(
             return napi_invalid_arg;
         };
         let Some(ab_obj) = ab_val.as_object() else {
-            return e.set_last_error(napi_arraybuffer_expected, c"An ArrayBuffer was expected");
+            return e.set_last_error(napi_arraybuffer_expected);
         };
         if JsArrayBuffer::from_object(ab_obj.clone()).is_err() {
-            return e.set_last_error(napi_arraybuffer_expected, c"An ArrayBuffer was expected");
+            return e.set_last_error(napi_arraybuffer_expected);
         }
         let Some(ctor) = typed_array_ctor(r#type, cx) else {
             return napi_invalid_arg;
@@ -438,10 +438,10 @@ pub unsafe extern "C" fn napi_create_dataview(
             return napi_invalid_arg;
         };
         let Some(ab_obj) = ab_val.as_object() else {
-            return e.set_last_error(napi_arraybuffer_expected, c"An ArrayBuffer was expected");
+            return e.set_last_error(napi_arraybuffer_expected);
         };
         let Ok(ab) = JsArrayBuffer::from_object(ab_obj) else {
-            return e.set_last_error(napi_arraybuffer_expected, c"An ArrayBuffer was expected");
+            return e.set_last_error(napi_arraybuffer_expected);
         };
         match JsDataView::from_js_array_buffer(
             ab,
@@ -659,7 +659,7 @@ pub unsafe extern "C" fn node_api_create_buffer_from_arraybuffer(
             .as_object()
             .and_then(|o| JsArrayBuffer::from_object(o.clone()).ok())
         else {
-            return e.set_last_error(napi_arraybuffer_expected, c"An ArrayBuffer was expected");
+            return e.set_last_error(napi_arraybuffer_expected);
         };
         if byte_offset
             .checked_add(byte_length)
@@ -675,7 +675,7 @@ pub unsafe extern "C" fn node_api_create_buffer_from_arraybuffer(
                 cx,
             );
             e.set_pending_exception(error.into());
-            return e.set_last_error(crate::sys::napi_pending_exception, c"Pending exception");
+            return e.set_last_error(crate::sys::napi_pending_exception);
         }
         // A `Buffer` over the whole buffer gives the prototype a `Buffer` view has.
         let whole = match (e.host.make_buffer_from_ab)(cx, ab.clone()) {
