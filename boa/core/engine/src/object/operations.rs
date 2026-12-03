@@ -109,9 +109,7 @@ impl JsObject {
         )?;
         // 5. If success is false and Throw is true, throw a TypeError exception.
         if !success && throw {
-            return Err(JsNativeError::typ()
-                .with_message(format!("cannot set non-writable property: {key}"))
-                .into());
+            return Err(set_property_error(self, &key, &self.clone().into()).into());
         }
         // 6. Return success.
         Ok(success)
@@ -351,9 +349,7 @@ impl JsObject {
         let success = self.__delete__(&key, &mut InternalMethodPropertyContext::new(context))?;
         // 4. If success is false, throw a TypeError exception.
         if !success {
-            return Err(JsNativeError::typ()
-                .with_message(format!("cannot delete non-configurable property: {key}"))
-                .into());
+            return Err(delete_property_error(self, &key).into());
         }
         // 5. Return success.
         Ok(success)
@@ -1600,4 +1596,95 @@ impl JsValue {
             }
         }
     }
+}
+
+/// Formats `#<ClassName>` for an object without invoking any user code or accessors.
+fn object_display_name(object: &JsObject) -> String {
+    let mut current = Some(object.clone());
+    let ctor_key = PropertyKey::from(CONSTRUCTOR);
+    let name_key = PropertyKey::from(crate::js_string!("name"));
+    while let Some(obj) = current {
+        let found = obj.borrow().properties().get(&ctor_key);
+        if let Some(desc) = found {
+            if let Some(mut ctor) = desc.value().and_then(JsValue::as_object) {
+                while let Some(target) = ctor
+                    .downcast_ref::<Proxy>()
+                    .and_then(|proxy| proxy.target().cloned())
+                {
+                    ctor = target;
+                }
+                if let Some(name_desc) = ctor.borrow().properties().get(&name_key)
+                    && let Some(name) = name_desc.value().and_then(JsValue::as_string)
+                {
+                    let text = name.to_std_string_escaped();
+                    if !text.is_empty() {
+                        return format!("#<{text}>");
+                    }
+                }
+            }
+            break;
+        }
+        current = obj.prototype();
+    }
+    if object.is_array() {
+        "#<Array>".to_owned()
+    } else {
+        "#<Object>".to_owned()
+    }
+}
+
+/// Builds a V8-compatible `TypeError` for a failed strict-mode `[[Set]]` without side effects.
+pub(crate) fn set_property_error(
+    object: &JsObject,
+    key: &PropertyKey,
+    receiver: &JsValue,
+) -> JsNativeError {
+    let target_obj = receiver.as_object().unwrap_or_else(|| object.clone());
+    let target = object_display_name(&target_obj);
+    let mut current = Some(object.clone());
+    while let Some(obj) = current {
+        let found = obj.borrow().properties().get(key);
+        if let Some(desc) = found {
+            if desc.is_accessor_descriptor() && desc.set().is_none_or(JsValue::is_undefined) {
+                return JsNativeError::typ().with_message(format!(
+                    "Cannot set property {key} of {target} which has only a getter"
+                ));
+            }
+            if desc.writable() == Some(false) {
+                return JsNativeError::typ().with_message(format!(
+                    "Cannot assign to read only property '{key}' of object '{target}'"
+                ));
+            }
+            break;
+        }
+        current = obj.prototype();
+    }
+    if let Some(recv) = receiver.as_object() {
+        if let Some(desc) = recv.borrow().properties().get(key)
+            && desc.writable() == Some(false)
+        {
+            return JsNativeError::typ().with_message(format!(
+                "Cannot assign to read only property '{key}' of object '{target}'"
+            ));
+        }
+        if !recv.extensible() {
+            return JsNativeError::typ().with_message(format!(
+                "Cannot add property {key}, object is not extensible"
+            ));
+        }
+    }
+    if !object.extensible() {
+        return JsNativeError::typ().with_message(format!(
+            "Cannot add property {key}, object is not extensible"
+        ));
+    }
+    JsNativeError::typ().with_message(format!(
+        "Cannot assign to read only property '{key}' of object '{target}'"
+    ))
+}
+
+/// Builds a V8-compatible `TypeError` for a failed strict-mode `[[Delete]]` without side effects.
+pub(crate) fn delete_property_error(object: &JsObject, key: &PropertyKey) -> JsNativeError {
+    let target = object_display_name(object);
+    JsNativeError::typ().with_message(format!("Cannot delete property '{key}' of {target}"))
 }
