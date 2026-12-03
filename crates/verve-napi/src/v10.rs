@@ -5,9 +5,7 @@ use std::ffi::{c_char, c_void};
 
 use boa_engine::{JsString, JsValue, js_string};
 
-use crate::env::{
-    NapiEnv, napi_entry, napi_entry_basic, napi_entry_no_cx, read_c_bytes, write_out,
-};
+use crate::env::{napi_entry, napi_entry_basic, napi_entry_no_cx, read_c_bytes, write_out};
 use crate::sys::{
     NAPI_AUTO_LENGTH, napi_env, napi_finalize, napi_invalid_arg, napi_ok, napi_status, napi_value,
 };
@@ -99,6 +97,8 @@ pub unsafe extern "C" fn node_api_create_property_key_utf16(
                 n += 1;
             }
             n
+        } else if length > i32::MAX as usize {
+            return napi_invalid_arg;
         } else {
             length
         };
@@ -129,35 +129,6 @@ pub unsafe extern "C" fn node_api_post_finalizer(
     })
 }
 
-/// Hands back an external string the way Node does when it copies one: `copied` is set, and the
-/// finalizer has been called, inside this call, by the time it returns, since the string no
-/// longer needs `str`. Official Node 22 makes a real external string instead (`copied` false,
-/// the finalizer at collection); Boa has none, so Verve always takes Node's copying path (the
-/// one its V8-sandbox build takes), and Node's `test_string` check that wants `copied` false
-/// cannot pass.
-fn copied_external_string(
-    e: &NapiEnv,
-    value: JsValue,
-    str_ptr: *mut c_void,
-    finalize_callback: napi_finalize,
-    finalize_hint: *mut c_void,
-    result: *mut napi_value,
-    copied: *mut bool,
-) -> napi_status {
-    if result.is_null() {
-        return napi_invalid_arg;
-    }
-    let handle = e.alloc_value(value);
-    // SAFETY: checked non-null.
-    unsafe { *result = handle };
-    if !copied.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { *copied = true };
-    }
-    e.call_finalizer(finalize_callback, str_ptr, finalize_hint, true);
-    napi_ok
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn node_api_create_external_string_latin1(
     env: napi_env,
@@ -169,22 +140,37 @@ pub unsafe extern "C" fn node_api_create_external_string_latin1(
     copied: *mut bool,
 ) -> napi_status {
     napi_entry(env, true, |e, _cx| {
-        // SAFETY: caller guarantees `str_ptr` has `length` bytes or NUL termination.
-        let Some(bytes) = (unsafe { read_c_bytes(str_ptr.cast_const(), length) }) else {
+        if str_ptr.is_null() || result.is_null() {
             return napi_invalid_arg;
+        }
+        let len = if length == NAPI_AUTO_LENGTH {
+            // SAFETY: NUL-terminated Latin-1 string per Node-API spec.
+            unsafe {
+                std::ffi::CStr::from_ptr(str_ptr.cast_const())
+                    .to_bytes()
+                    .len()
+            }
+        } else {
+            if length > i32::MAX as usize {
+                return napi_invalid_arg;
+            }
+            length
         };
-        let s: String = bytes.iter().map(|&b| char::from(b)).collect();
-        let value = JsValue::from(JsString::from(s));
-        let raw = str_ptr.cast::<c_void>();
-        copied_external_string(
-            e,
-            value,
-            raw,
-            finalize_callback,
-            finalize_hint,
-            result,
-            copied,
-        )
+        let on_drop =
+            e.register_external_string_finalizer(str_ptr.cast(), finalize_hint, finalize_callback);
+        // SAFETY: caller guarantees `str_ptr` remains valid and immutable for `len` bytes until
+        // `finalize_callback` runs.
+        let value = JsValue::from(unsafe {
+            JsString::from_external_latin1(str_ptr.cast::<u8>(), len, on_drop)
+        });
+        let handle = e.alloc_value(value);
+        // SAFETY: `result` checked non-null.
+        unsafe { *result = handle };
+        if !copied.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { *copied = false };
+        }
+        napi_ok
     })
 }
 
@@ -199,7 +185,7 @@ pub unsafe extern "C" fn node_api_create_external_string_utf16(
     copied: *mut bool,
 ) -> napi_status {
     napi_entry(env, true, |e, _cx| {
-        if str_ptr.is_null() {
+        if str_ptr.is_null() || result.is_null() {
             return napi_invalid_arg;
         }
         let len = if length == NAPI_AUTO_LENGTH {
@@ -210,21 +196,26 @@ pub unsafe extern "C" fn node_api_create_external_string_utf16(
             }
             n
         } else {
+            if length > i32::MAX as usize {
+                return napi_invalid_arg;
+            }
             length
         };
-        // SAFETY: caller guarantees `str_ptr` has `len` readable `u16` code units.
-        let units = unsafe { std::slice::from_raw_parts(str_ptr, len) };
-        let value = JsValue::from(JsString::from(units));
-        let raw = str_ptr.cast::<c_void>();
-        copied_external_string(
-            e,
-            value,
-            raw,
-            finalize_callback,
-            finalize_hint,
-            result,
-            copied,
-        )
+        let on_drop =
+            e.register_external_string_finalizer(str_ptr.cast(), finalize_hint, finalize_callback);
+        // SAFETY: caller guarantees `str_ptr` remains valid and immutable for `len` UTF-16 units
+        // until `finalize_callback` runs.
+        let value = JsValue::from(unsafe {
+            JsString::from_external_utf16(str_ptr.cast_const(), len, on_drop)
+        });
+        let handle = e.alloc_value(value);
+        // SAFETY: `result` checked non-null.
+        unsafe { *result = handle };
+        if !copied.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { *copied = false };
+        }
+        napi_ok
     })
 }
 

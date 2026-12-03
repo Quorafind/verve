@@ -36,6 +36,12 @@ impl Cloned {
         copy::out(value, context).map(Self)
     }
 
+    /// Like [`Cloned::from_value`], also allowing `SharedArrayBuffer` and typed-array/DataView
+    /// views over it to share their backing store across threads in the same process.
+    pub fn from_value_shared(value: &JsValue, context: &mut Context) -> JsResult<Self> {
+        copy::out_shared(value, context).map(Self)
+    }
+
     /// The clone, made again in `context`'s realm.
     ///
     /// # Errors

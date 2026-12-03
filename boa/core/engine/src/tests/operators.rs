@@ -620,7 +620,7 @@ fn delete_non_configurable() {
     run_test_actions([TestAction::assert_native_error(
         "'use strict'; delete Boolean.prototype",
         JsNativeErrorKind::Type,
-        "Cannot delete property",
+        "Cannot delete property 'prototype' of #<Function>",
     )]);
 }
 
@@ -635,7 +635,7 @@ fn delete_non_configurable_in_function() {
             t()
         "#},
         JsNativeErrorKind::Type,
-        "Cannot delete property",
+        "Cannot delete property 'prototype' of #<Function>",
     )]);
 }
 
@@ -664,7 +664,7 @@ fn delete_in_function_global_strict() {
             a();
         "#},
         JsNativeErrorKind::Type,
-        "Cannot delete property",
+        "Cannot delete property 'prototype' of #<Function>",
     )]);
 }
 
@@ -698,7 +698,7 @@ fn delete_in_strict_function_returned() {
             a()();
         "#},
         JsNativeErrorKind::Type,
-        "Cannot delete property",
+        "Cannot delete property 'prototype' of #<Function>",
     )]);
 }
 

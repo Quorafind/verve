@@ -3,6 +3,10 @@
 use std::{
     cell::{Cell, RefCell},
     slice,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use boa_gc::{Ephemeron, Finalize, Gc, Trace, WeakGc};
@@ -26,14 +30,21 @@ use super::{BuiltInConstructor, BuiltInObject, IntrinsicObject, builder::BuiltIn
 #[cfg(test)]
 mod tests;
 
-/// On GG collection, sends a message to a [`FinalizationRegistry`] indicating that it needs to
-/// be collected.
+/// On GC collection, signals a [`FinalizationRegistry`] that it has dead cells to clean up.
 #[derive(Trace)]
-struct CleanupSignaler(#[unsafe_ignore_trace] Cell<Option<async_channel::WeakSender<()>>>);
+struct CleanupSignaler {
+    #[unsafe_ignore_trace]
+    sender: Cell<Option<async_channel::WeakSender<()>>>,
+    #[unsafe_ignore_trace]
+    dirty: Cell<Option<Arc<AtomicBool>>>,
+}
 
 impl Finalize for CleanupSignaler {
     fn finalize(&self) {
-        if let Some(sender) = self.0.take()
+        if let Some(dirty) = self.dirty.take() {
+            dirty.store(true, Ordering::Release);
+        }
+        if let Some(sender) = self.sender.take()
             && let Some(sender) = sender.upgrade()
         {
             // We don't need to handle errors:
@@ -66,6 +77,8 @@ pub(crate) struct FinalizationRegistry {
     callback: JobCallback,
     #[unsafe_ignore_trace]
     cleanup_notifier: async_channel::Sender<()>,
+    #[unsafe_ignore_trace]
+    cleanup_dirty: Arc<AtomicBool>,
     cells: Vec<RegistryCell>,
 }
 
@@ -147,6 +160,7 @@ impl BuiltInConstructor for FinalizationRegistry {
         let cells = Vec::new();
 
         let (sender, receiver) = async_channel::bounded(1);
+        let cleanup_dirty = Arc::new(AtomicBool::new(false));
 
         let registry = JsObject::new_unique(
             prototype,
@@ -155,10 +169,12 @@ impl BuiltInConstructor for FinalizationRegistry {
                 callback,
                 cells,
                 cleanup_notifier: sender,
+                cleanup_dirty: Arc::clone(&cleanup_dirty),
             },
         );
 
         let weak_registry = WeakGc::new(registry.inner());
+        context.register_finalization_registry(weak_registry.clone(), cleanup_dirty);
 
         {
             async fn inner_cleanup(
@@ -267,9 +283,10 @@ impl FinalizationRegistry {
         let cell = RegistryCell {
             target: Ephemeron::new(
                 target_obj.inner(),
-                CleanupSignaler(Cell::new(Some(
-                    registry.cleanup_notifier.clone().downgrade(),
-                ))),
+                CleanupSignaler {
+                    sender: Cell::new(Some(registry.cleanup_notifier.clone().downgrade())),
+                    dirty: Cell::new(Some(Arc::clone(&registry.cleanup_dirty))),
+                },
             ),
             held_value: held_value.clone(),
             unregister_token,
@@ -336,7 +353,10 @@ impl FinalizationRegistry {
                 let _key = cell.target.key();
                 // TODO: it might be better to add a special ref for the value that
                 // also preserves the original key instead.
-                cell.target.value().and_then(|v| v.0.take());
+                if let Some(signaler) = cell.target.value() {
+                    signaler.sender.take();
+                    signaler.dirty.take();
+                }
 
                 // ii. Set removed to true.
                 removed = true;
@@ -363,6 +383,10 @@ impl FinalizationRegistry {
         obj: &JsObject<FinalizationRegistry>,
         context: &mut Context,
     ) -> JsResult<()> {
+        obj.borrow()
+            .data()
+            .cleanup_dirty
+            .store(false, Ordering::Release);
         // 1. Assert: finalizationRegistry has [[Cells]] and [[CleanupCallback]] internal slots.
         // let obj = obj.borrow_mut();
         // let registry = obj.data_mut();

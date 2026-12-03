@@ -43,6 +43,14 @@ pub struct Proxy {
     data: Option<(JsObject, JsObject)>,
 }
 
+impl Proxy {
+    /// Returns the underlying target object if this proxy has not been revoked.
+    #[must_use]
+    pub(crate) fn target(&self) -> Option<&JsObject> {
+        self.data.as_ref().map(|(target, _)| target)
+    }
+}
+
 impl JsData for Proxy {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
         static BASIC: InternalObjectMethods = InternalObjectMethods {

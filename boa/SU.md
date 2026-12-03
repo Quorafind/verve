@@ -6,6 +6,28 @@ always agree with one another.
 
 ## What it carries
 
+- `boa_string`, `vtable/external.rs`, `lib.rs`: a sixth string kind, `JsStringKind::External`,
+  backed by externally owned Latin-1 (`JsString::from_external_latin1`) or UTF-16
+  (`JsString::from_external_utf16`) buffers with a drop hook fired once the last reference goes
+  away, so Node-API's `node_api_create_external_string_{latin1,utf16}` can expose zero-copy
+  external strings (`copied = false`) without re-entering JS during GC sweeps.
+
+- `boa_engine`, `builtins/finalization_registry`, `context/mod.rs`: each `FinalizationRegistry`
+  registers a weak entry plus dirty atomic flag with `Context`, and
+  `Context::run_finalization_registries()` synchronously runs pending cleanup callbacks without
+  requiring a persistent async `FutureGroup` per registry (while preserving existing
+  `SimpleJobExecutor` async job behavior).
+
+- `boa_engine`, `object/operations.rs`, `builtins/proxy/mod.rs`, `vm/opcode/set/property.rs`,
+  `vm/opcode/delete/mod.rs`: strict-mode property write/delete failures format V8-compatible
+  `TypeError` messages on the cold failure path (`Cannot add property ..., object is not
+  extensible`, `Cannot set property ... of #<...> which has only a getter`, `Cannot assign to read
+  only property '...' of object '#<...>'`, `Cannot delete property '...' of #<...>`) without
+  invoking user code, unwrapping `Proxy::target()` to recover proxied class constructor names.
+
+- `boa_engine`, `builtins/error/stack.rs`, `context/mod.rs`: `Context::capture_call_sites(limit)`
+  exposes `CallSiteInfo` entries from the shadow stack for host APIs such as `util.getCallSites()`.
+
 - `boa_engine`, `builtins/array_buffer`, `object/builtins/jsarraybuffer`: `ArrayBuffer` supports
   externally owned backing memory (`JsArrayBuffer::from_external`) alongside its owned
   `AlignedVec<u8>`, so hosts such as Node-API (`napi_create_external_arraybuffer` /
