@@ -355,6 +355,30 @@ static napi_value null_freed_count(napi_env env, napi_callback_info info) {
   return out;
 }
 
+/* Teardown: what the finalizers run as the env ends find. */
+static int teardown_count = 0;
+
+static void teardown_data_fin(napi_env env, void* data, void* hint) {
+  (void)env; (void)hint;
+  fprintf(stderr, "instance data finalized after %d\n", *(int*)data);
+  fflush(stderr);
+}
+
+static void teardown_obj_fin(napi_env env, void* data, void* hint) {
+  int* inst = NULL;
+  (void)data; (void)hint;
+  NAPI_CALL(napi_get_instance_data, env, (void**)&inst);
+  fprintf(stderr, "object finalizer: instance data %s\n", inst != NULL ? "set" : "NULL");
+  fflush(stderr);
+  if (inst != NULL) (*inst)++;
+}
+
+static napi_value teardown_setup(napi_env env, napi_callback_info info) {
+  NAPI_CALL(napi_set_instance_data, env, &teardown_count, teardown_data_fin, NULL);
+  NAPI_CALL(napi_wrap, env, arg0(env, info), &teardown_count, teardown_obj_fin, NULL, NULL);
+  return NULL;
+}
+
 #define FN(name) { #name, NULL, name, NULL, NULL, NULL, napi_default, NULL }
 
 NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
@@ -365,7 +389,7 @@ NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports)
     FN(external_throwing), FN(add_counting_finalizer), FN(add_js_finalizer),
     FN(finalizer_counts), FN(file_name), FN(fatal), FN(tsfn_abort_held), FN(tsfn_late_calls),
     FN(tsfn_counts), FN(tsfn_call_once), FN(external_string), FN(null_arraybuffer),
-    FN(null_buffer), FN(null_freed_count),
+    FN(null_buffer), FN(null_freed_count), FN(teardown_setup),
   };
   NAPI_CALL(napi_define_properties, env, exports, sizeof(props) / sizeof(props[0]), props);
   return exports;
@@ -803,8 +827,8 @@ fn modules_that_cannot_load_fail_as_in_node() {
     );
 }
 
-/// The child side of [`run_child`]: a scenario that ends the process. Does nothing in a normal
-/// test run.
+/// The child side of [`run_child`]: a scenario that ends the process, or whose finalizers write
+/// to stderr as the env ends. Does nothing in a normal test run.
 #[test]
 fn fatal_child() {
     let Ok(scenario) = std::env::var(CHILD_VAR) else {
@@ -819,9 +843,29 @@ fn fatal_child() {
             boa_gc::force_collect();
             state.collected(cx);
         }),
+        "teardown" => {
+            with_addon("child-teardown", None, |_, cx| {
+                eval_str(cx, "globalThis.kept = {}; addon.teardown_setup(kept)");
+            });
+            return;
+        }
         _ => {}
     }
     panic!("the scenario {scenario} should have ended the process");
+}
+
+/// A finalizer run as the env ends still finds the instance data, whose own finalizer runs
+/// last, as in Node (node's js-native-api/6_object_wrap does `*data += 1` in its destructor).
+#[test]
+fn instance_data_is_finalized_last_at_teardown() {
+    let (code, stderr) = run_child("teardown");
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let object = stderr.find("object finalizer: instance data set");
+    let data = stderr.find("instance data finalized after 1");
+    assert!(
+        object.is_some() && data.is_some() && object < data,
+        "{stderr}"
+    );
 }
 
 /// A14: `napi_fatal_error` prints Node's `FATAL ERROR: <location> <message>` and aborts as Node
