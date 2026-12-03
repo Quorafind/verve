@@ -1,10 +1,14 @@
 //! The shell's side of the Hub: messages to and from it, the displays it reported and the colour
 //! scheme the pages are told.
 
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use super::{Hub, lock};
 use crate::msg::{AppEvent, Display, FromShell, ThemeSource, ToRendererInput, ToShell};
+
+/// How long what needs the shell waits for a starting one to be up.
+const SHELL_WAIT: Duration = Duration::from_secs(5);
 
 /// The colour scheme the pages are told: the system's, unless `nativeTheme.themeSource` forces one.
 pub(super) struct Theme {
@@ -77,13 +81,14 @@ impl Hub {
     /// Records the displays the shell has: a window the main process makes opens on the primary
     /// one, and `getBounds()` answers where, before the shell has said.
     pub fn set_displays(&self, displays: Vec<Display>) {
-        *lock(&self.displays) = displays;
+        *lock(&self.displays) = Some(displays);
+        self.displays_said.notify_all();
     }
 
     /// The display new windows open on: the primary one the shell reported, or a 1920 x 1080
     /// screen when it has reported none.
     pub fn primary_display(&self) -> Display {
-        let displays = lock(&self.displays);
+        let displays = self.displays();
         let primary = displays.iter().find(|d| d.primary).or(displays.first());
         primary.cloned().unwrap_or_default()
     }
@@ -95,9 +100,32 @@ impl Hub {
         *lock(&self.observer) = Some(Arc::new(observer));
     }
 
-    /// The displays the shell last reported.
+    /// The displays the shell last reported, once it is up (see [`Hub::wait_for_shell`]).
     pub fn displays(&self) -> Vec<Display> {
-        lock(&self.displays).clone()
+        self.wait_for_shell().clone().unwrap_or_default()
+    }
+
+    /// Waits, [`SHELL_WAIT`] at most, for a shell that is starting to be up, and answers the
+    /// displays it reported. The app's script runs while the shell starts (its isolate and
+    /// modules overlap GPUI's start), but `screen`, and a window's page, which is laid out with
+    /// the shell's text measurer, need the shell: its first report of the displays comes once it
+    /// is up, after it set the measurer. With no shell, or one that already reported, there is
+    /// nothing to wait for.
+    pub(crate) fn wait_for_shell(&self) -> MutexGuard<'_, Option<Vec<Display>>> {
+        let starting = lock(&self.shell).is_some();
+        let said = lock(&self.displays);
+        if !starting {
+            return said;
+        }
+        self.displays_said
+            .wait_timeout_while(said, SHELL_WAIT, |said| said.is_none())
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+    }
+
+    /// The displays the shell has reported so far, without waiting for its first report.
+    pub fn reported_displays(&self) -> Vec<Display> {
+        lock(&self.displays).clone().unwrap_or_default()
     }
 
     /// Whether pages are drawn dark: a new page, and the isolate a navigation gives it, starts
