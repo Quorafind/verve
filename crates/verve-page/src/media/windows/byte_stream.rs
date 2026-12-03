@@ -19,15 +19,12 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::{
-    BOOL, Error as WinError, GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Ref,
+    BOOL, Error as WinError, GUID, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Ref,
     Result as WinResult, implement,
 };
 
 use super::loader::MfLibrary;
 use crate::media::MediaByteSource;
-
-/// `MF_E_BYTESTREAM_UNKNOWN_LENGTH` (0xC00D36B8)。
-const MF_E_BYTESTREAM_UNKNOWN_LENGTH: HRESULT = HRESULT(0xC00D_36B8_u32 as i32);
 
 /// 在 `IMFAsyncResult` 附带的 `IMFAttributes` 中保存单次异步读取字节数的私有属性 GUID。
 const ATTR_BYTES_READ: GUID = GUID::from_u128(0x7c9f_8e11_4b4a_4a92_9b88_51a6_40f3_1d01);
@@ -214,10 +211,9 @@ impl IMFByteStream_Impl for ManagedByteStream_Impl {
             return Err(WinError::from(MF_E_SHUTDOWN));
         }
         self.ensure_probed().map_err(io_to_win)?;
-        self.source
-            .meta()
-            .total_len
-            .ok_or_else(|| WinError::from(MF_E_BYTESTREAM_UNKNOWN_LENGTH))
+        // `IMFByteStream::GetLength` answers -1 (S_OK) for a length it does not know (a live
+        // or `Content-Range: bytes …/*` stream), not an error.
+        Ok(self.source.meta().total_len.unwrap_or(u64::MAX))
     }
 
     fn SetLength(&self, _qwlength: u64) -> WinResult<()> {
