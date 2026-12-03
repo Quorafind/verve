@@ -4,6 +4,7 @@
 //! opened once per process and initialized per isolate. All C ABI entry points catch panics,
 //! validate the owner isolate thread, and never enter JavaScript during GC sweeps.
 
+mod buffers;
 mod env;
 mod errors;
 mod functions;
@@ -252,6 +253,63 @@ pub fn force_link_symbols() {
         functions::napi_new_instance as *const c_void,
         functions::napi_define_class as *const c_void,
         functions::napi_run_script as *const c_void,
+    ];
+    std::hint::black_box(table);
+    force_link_p1();
+}
+
+fn force_link_p1() {
+    let table: &[*const c_void] = &[
+        buffers::napi_create_array as *const c_void,
+        buffers::napi_create_array_with_length as *const c_void,
+        buffers::napi_is_array as *const c_void,
+        buffers::napi_get_array_length as *const c_void,
+        buffers::napi_create_arraybuffer as *const c_void,
+        buffers::napi_create_external_arraybuffer as *const c_void,
+        buffers::napi_is_arraybuffer as *const c_void,
+        buffers::napi_get_arraybuffer_info as *const c_void,
+        buffers::napi_detach_arraybuffer as *const c_void,
+        buffers::napi_is_detached_arraybuffer as *const c_void,
+        buffers::napi_create_typedarray as *const c_void,
+        buffers::napi_is_typedarray as *const c_void,
+        buffers::napi_get_typedarray_info as *const c_void,
+        buffers::napi_create_dataview as *const c_void,
+        buffers::napi_is_dataview as *const c_void,
+        buffers::napi_get_dataview_info as *const c_void,
+        buffers::napi_create_buffer as *const c_void,
+        buffers::napi_create_buffer_copy as *const c_void,
+        buffers::napi_create_external_buffer as *const c_void,
+        buffers::napi_is_buffer as *const c_void,
+        buffers::napi_get_buffer_info as *const c_void,
+        objects_ext::napi_wrap as *const c_void,
+        objects_ext::napi_unwrap as *const c_void,
+        objects_ext::napi_remove_wrap as *const c_void,
+        objects_ext::napi_create_reference as *const c_void,
+        objects_ext::napi_delete_reference as *const c_void,
+        objects_ext::napi_reference_ref as *const c_void,
+        objects_ext::napi_reference_unref as *const c_void,
+        objects_ext::napi_get_reference_value as *const c_void,
+        objects_ext::napi_create_external as *const c_void,
+        objects_ext::napi_get_value_external as *const c_void,
+        objects_ext::napi_add_finalizer as *const c_void,
+        objects_ext::napi_set_instance_data as *const c_void,
+        objects_ext::napi_get_instance_data as *const c_void,
+        objects_ext::napi_type_tag_object as *const c_void,
+        objects_ext::napi_check_object_type_tag as *const c_void,
+        objects_ext::napi_create_promise as *const c_void,
+        objects_ext::napi_resolve_deferred as *const c_void,
+        objects_ext::napi_reject_deferred as *const c_void,
+        objects_ext::napi_is_promise as *const c_void,
+        objects_ext::napi_create_date as *const c_void,
+        objects_ext::napi_is_date as *const c_void,
+        objects_ext::napi_get_date_value as *const c_void,
+        objects_ext::napi_create_symbol as *const c_void,
+        objects_ext::napi_create_bigint_int64 as *const c_void,
+        objects_ext::napi_create_bigint_uint64 as *const c_void,
+        objects_ext::napi_create_bigint_words as *const c_void,
+        objects_ext::napi_get_value_bigint_int64 as *const c_void,
+        objects_ext::napi_get_value_bigint_uint64 as *const c_void,
+        objects_ext::napi_get_value_bigint_words as *const c_void,
     ];
     std::hint::black_box(table);
 }
