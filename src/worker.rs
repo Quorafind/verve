@@ -263,6 +263,8 @@ enum ToWorker {
 pub(crate) enum FromWorker {
     Message(Cloned),
     Console(Level, String),
+    /// A hosted module worker needs a dependency fetched through the page's [`crate::WorkerHost`].
+    FetchModule(url::Url, Sender<Result<String, String>>),
     /// The script never came (a failed fetch): the page's `Worker` hears an `error` event.
     Failed(String),
     Closed,
@@ -311,6 +313,7 @@ fn epoch_ms() -> f64 {
 const WORKER_STACK: usize = 16 * 1024 * 1024;
 
 /// What a worker's realm is granted, as its page's embedder set it for the page's workers.
+#[derive(Clone)]
 struct Grant {
     permissions: crate::Permissions,
     code_cache_protection: crate::code_cache::Protection,
@@ -323,15 +326,162 @@ struct Grant {
     local_refused: bool,
 }
 
+/// How a module worker resolves non-local module URLs (`app://`, `http://`, `https://`).
+enum ModuleFetch {
+    /// No remote module hook (local `file:`, `blob:`, `data:` workers).
+    None,
+    /// Delegate every dependency fetch to the page's [`crate::WorkerHost`].
+    Hosted,
+    /// Standalone CLI mode: fetch same-origin `http:`/`https:` dependencies directly via `fetch`.
+    Remote(String),
+}
+
 /// What a worker starts with: its name, its script and where it came from, and its grant.
 struct Launch {
     name: String,
     script: String,
+    /// When `Some`, the worker thread fetches its own entry script over `http:`/`https:` before
+    /// evaluating it (standalone mode with no [`crate::WorkerHost`]).
+    remote_entry: Option<url::Url>,
     url: String,
     module: bool,
+    module_fetch: ModuleFetch,
     grant: Grant,
     /// The page's waker, told whenever the worker sends it something.
     wake: Arc<crate::WakeSlot>,
+}
+
+/// Fetches an `http:`/`https:` script or ES module for a standalone remote worker, honoring the
+/// worker's network permissions, trusted CAs, proxy configuration, and same-origin redirect rules.
+fn fetch_remote_url(
+    url: &url::Url,
+    expected_origin: &str,
+    grant: &Grant,
+    progress: &Progress,
+) -> Result<String, String> {
+    if url.origin().ascii_serialization() != expected_origin {
+        return Err(format!(
+            "cross-origin module '{url}' cannot be loaded from '{expected_origin}'"
+        ));
+    }
+    let mut fetcher = Runtime::new();
+    fetcher.set_permissions(grant.permissions.clone());
+    for pem in &grant.trusted {
+        let _ = fetcher.add_trusted_certificates(pem);
+    }
+    fetcher.set_proxy_env(grant.proxy.clone());
+    let target = serde_json::to_string(url.as_str()).map_err(|e| e.to_string())?;
+    let code = format!(
+        "globalThis.__r = null;
+         fetch({target})
+           .then(async (res) => {{
+             const body = await res.text();
+             globalThis.__r = {{ ok: res.ok, status: res.status, url: res.url, body }};
+           }})
+           .catch((err) => {{
+             globalThis.__r = {{ err: String(err && err.message ? err.message : err) }};
+           }});"
+    );
+    fetcher.eval(&code)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if progress.cancelled.load(Ordering::SeqCst) {
+            return Err("worker terminated".to_owned());
+        }
+        fetcher.run_due();
+        fetcher.run_workers();
+        let ready = fetcher
+            .eval("globalThis.__r !== null")
+            .map(|v| v.to_boolean())
+            .unwrap_or(false);
+        if ready {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("timed out fetching '{url}'"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let err = crate::print(&fetcher.eval("globalThis.__r.err || ''")?);
+    if !err.is_empty() {
+        return Err(err);
+    }
+    let ok = fetcher.eval("Boolean(globalThis.__r.ok)")?.to_boolean();
+    let status = fetcher
+        .eval("Number(globalThis.__r.status)")?
+        .as_number()
+        .unwrap_or(0.0) as u16;
+    if !ok {
+        return Err(format!("HTTP status {status} fetching '{url}'"));
+    }
+    let final_url = crate::print(&fetcher.eval("String(globalThis.__r.url || '')")?);
+    if !final_url.is_empty()
+        && let Ok(parsed) = url::Url::parse(&final_url)
+        && parsed.origin().ascii_serialization() != expected_origin
+    {
+        return Err(format!(
+            "the script was redirected to '{parsed}', which is of another origin"
+        ));
+    }
+    Ok(crate::print(&fetcher.eval("String(globalThis.__r.body)")?))
+}
+
+/// Installs the ESM `ModuleSource` hook for a hosted or standalone remote module worker, caching
+/// every lookup (success or failure) so each dependency URL is fetched at most once.
+fn install_worker_module_source(
+    runtime: &mut Runtime,
+    entry_url: &str,
+    entry_source: &str,
+    mode: ModuleFetch,
+    out: Outbox,
+    grant: Grant,
+    progress: Arc<Progress>,
+) {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    if matches!(mode, ModuleFetch::None) {
+        return;
+    }
+    let cache: Rc<RefCell<HashMap<String, Option<Rc<str>>>>> = Rc::default();
+    cache
+        .borrow_mut()
+        .insert(entry_url.to_owned(), Some(Rc::from(entry_source)));
+    runtime.set_module_source(Some(Rc::new(move |dep: &url::Url| {
+        let key = dep.as_str();
+        if let Some(cached) = cache.borrow().get(key) {
+            return cached.clone();
+        }
+        let fetched = match &mode {
+            ModuleFetch::None => None,
+            ModuleFetch::Hosted => {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                if out
+                    .send(FromWorker::FetchModule(dep.clone(), reply_tx))
+                    .is_err()
+                {
+                    None
+                } else {
+                    loop {
+                        if progress.cancelled.load(Ordering::SeqCst) {
+                            break None;
+                        }
+                        match reply_rx.recv_timeout(Duration::from_millis(20)) {
+                            Ok(Ok(text)) => break Some(Rc::from(text)),
+                            Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => break None,
+                            Err(RecvTimeoutError::Timeout) => {}
+                        }
+                    }
+                }
+            }
+            ModuleFetch::Remote(origin) => fetch_remote_url(dep, origin, &grant, &progress)
+                .ok()
+                .map(Rc::from),
+        };
+        cache.borrow_mut().insert(key.to_owned(), fetched.clone());
+        fetched
+    })));
 }
 
 /// A worker's life, on its thread: the script run, then every message heard and every timer
@@ -344,14 +494,30 @@ fn worker_thread(
 ) {
     let Launch {
         name,
-        script,
+        mut script,
+        remote_entry,
         url,
         module,
+        module_fetch,
         grant,
         wake,
     } = launch;
     let out = Outbox { out, wake };
     let startup = Startup(&progress);
+    if let Some(entry_url) = remote_entry {
+        let origin = entry_url.origin().ascii_serialization();
+        match fetch_remote_url(&entry_url, &origin, &grant, &progress) {
+            Ok(text) => script = text,
+            Err(reason) => {
+                if !progress.cancelled.load(Ordering::SeqCst) {
+                    let _ = out.send(FromWorker::Failed(reason));
+                    let _ = out.send(FromWorker::Closed);
+                }
+                return;
+            }
+        }
+    }
+    let grant_for_fetch = grant.clone();
     let mut runtime = match worker_runtime(&name, grant) {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -363,6 +529,20 @@ fn worker_thread(
             return;
         }
     };
+    if module {
+        install_worker_module_source(
+            &mut runtime,
+            &url,
+            &script,
+            module_fetch,
+            Outbox {
+                out: out.out.clone(),
+                wake: out.wake.clone(),
+            },
+            grant_for_fetch,
+            Arc::clone(&progress),
+        );
+    }
     let evaluated = if module {
         runtime
             .load_esm(std::path::Path::new(&url), &script)
@@ -601,6 +781,12 @@ impl Start {
         }
     }
 
+    /// Starts the thread to fetch `address` over `http:`/`https:` and run it.
+    fn run_remote(mut self, address: url::Url) {
+        self.launch.remote_entry = Some(address);
+        self.run(String::new());
+    }
+
     /// The script did not come: the page's `Worker` gets an `error` event and nothing runs.
     fn fail(self, reason: &str) {
         let out = Outbox {
@@ -617,6 +803,8 @@ enum Script {
     Text(String),
     /// At the host's own address (`app://`, `https://`): fetched through its hook, later.
     Hosted(url::Url, crate::WorkerSource),
+    /// Standalone mode (no host hook): fetched over `http:`/`https:` on the worker thread.
+    Remote(url::Url),
     /// Never fetched: the worker's `error` event says why, the way Chromium's does for a script
     /// that cannot be had (a `file:` page asking for a web address).
     Refused(String),
@@ -637,11 +825,7 @@ fn cross_origin(script: &str, origin: &str, context: &mut Context) -> JsError {
 /// page may never load (`SecurityError`), and the host decides what an origin is and which are
 /// the same: its own schemes are standard or opaque. A page with no address, or no host hook
 /// (`verve run`), takes only what is in hand: `blob:`, `data:` and `file:` addresses.
-fn resolve_script(
-    url: &str,
-    module: bool,
-    context: &mut Context,
-) -> JsResult<(Script, Option<url::Url>)> {
+fn resolve_script(url: &str, context: &mut Context) -> JsResult<(Script, Option<url::Url>)> {
     let host = shared(context).worker_host.borrow().clone();
     let document = host.as_ref().and_then(|host| (host.document)());
     let parsed = match &document {
@@ -673,8 +857,8 @@ fn resolve_script(
         return Ok((local_script(&parsed, key, context)?, Some(parsed)));
     }
     let (Some(host), Some(document)) = (host, document) else {
-        // No host to fetch from: only what is in hand, and a file only past the permission, and
-        // never where the realm refuses local files (a worker of a page that is not a local one).
+        // No host to fetch from: a file only past the permission (never where local files are
+        // refused), or an `http:`/`https:` script fetched under the worker's network permissions.
         if scheme == "file" {
             if shared(context).esm.refuses_local() {
                 // Chromium's `SecurityError` for a script of another origin, which a worker of a
@@ -682,6 +866,12 @@ fn resolve_script(
                 return Err(cross_origin(parsed.as_str(), "null", context));
             }
             return Ok((local_script(&parsed, key, context)?, Some(parsed)));
+        }
+        if matches!(scheme.as_str(), "http" | "https")
+            && let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default())
+            && grant_of(context).permissions.allows_outbound(host, port)
+        {
+            return Ok((Script::Remote(parsed.clone()), Some(parsed)));
         }
         return Err(not_a_script(url));
     };
@@ -691,15 +881,6 @@ fn resolve_script(
             return Err(cross_origin(parsed.as_str(), &page_origin, context));
         }
         return Ok((local_script(&parsed, key, context)?, Some(parsed)));
-    }
-    if module {
-        return Err(crate::native::coded_error(
-            context,
-            &format!(
-                "Failed to construct 'Worker': a module worker at '{parsed}' is not supported yet"
-            ),
-            "ERR_NOT_SUPPORTED",
-        ));
     }
     if document.scheme() == "file" {
         let reason = format!("a page of a file cannot load the script at '{parsed}'");
@@ -782,7 +963,7 @@ fn construct_worker(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
     if !kind.is_undefined() && !module && crate::native::text_of(&kind, context)? != "classic" {
         return Err(type_error("Worker type must be classic or module"));
     }
-    let (script, absolute) = resolve_script(&url, module, context)?;
+    let (script, absolute) = resolve_script(&url, context)?;
     let name = match options.as_object() {
         Some(o) => o.get(js_string!("name"), context)?,
         None => JsValue::undefined(),
@@ -803,11 +984,18 @@ fn construct_worker(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
         Some(found) => found.to_string(),
         None => url.clone(),
     };
+    let module_fetch = match (&script, module) {
+        (Script::Hosted(..), true) => ModuleFetch::Hosted,
+        (Script::Remote(addr), true) => ModuleFetch::Remote(addr.origin().ascii_serialization()),
+        _ => ModuleFetch::None,
+    };
     let launch = Launch {
         name,
         script: String::new(),
+        remote_entry: None,
         url: named,
         module,
+        module_fetch,
         grant: grant_of(context),
         wake: shared(context).wake.clone(),
     };
@@ -826,6 +1014,7 @@ fn construct_worker(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
                 Err(reason) => start.fail(&reason),
             }),
         ),
+        Script::Remote(address) => start.run_remote(address),
         Script::Refused(reason) => start.fail(&reason),
     }
     let state = shared(context);
@@ -946,6 +1135,30 @@ pub(crate) fn run_workers(page: &mut Context, deadline: Option<std::time::Instan
                     Err(error) => crate::report(page, &error),
                 },
                 FromWorker::Console(level, text) => crate::console_line(page, level, text),
+                FromWorker::FetchModule(dep_url, reply_tx) => {
+                    let host = shared(page).worker_host.borrow().clone();
+                    let document = host.as_ref().and_then(|h| (h.document)());
+                    match (host, document) {
+                        (Some(host), Some(doc)) => {
+                            let page_origin = (host.origin)(&doc);
+                            if page_origin == "null" || (host.origin)(&dep_url) != page_origin {
+                                let _ = reply_tx.send(Err(format!(
+                                    "cross-origin module '{dep_url}' cannot be loaded from '{page_origin}'"
+                                )));
+                            } else {
+                                (host.source)(
+                                    &dep_url,
+                                    Box::new(move |fetched| {
+                                        let _ = reply_tx.send(fetched);
+                                    }),
+                                );
+                            }
+                        }
+                        _ => {
+                            let _ = reply_tx.send(Err("no worker host".to_owned()));
+                        }
+                    }
+                }
                 FromWorker::Failed(reason) => {
                     crate::console_line(
                         page,
