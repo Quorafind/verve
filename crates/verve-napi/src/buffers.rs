@@ -37,8 +37,12 @@ pub unsafe extern "C" fn napi_create_array_with_length(
     result: *mut napi_value,
 ) -> napi_status {
     napi_entry(env, false, |e, cx| {
+        // Node hands the length to `v8::Array::New(isolate, int)`: it is cut to an `int`, and a
+        // negative one (`SIZE_MAX` among them) makes an empty array.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let length = (length as i32).max(0);
         let ctor = cx.intrinsics().constructors().array().constructor();
-        let arr = match ctor.construct(&[JsValue::from(length as f64)], None, cx) {
+        let arr = match ctor.construct(&[JsValue::from(length)], None, cx) {
             Ok(obj) => obj,
             Err(err) => return e.catch_js_error(err, cx),
         };
