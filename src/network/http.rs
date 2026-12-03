@@ -1173,7 +1173,7 @@ fn release(request: &JsValue, socket: &JsValue, cx: &mut Context) -> JsResult<()
     let key = text_of(&get(request, "__httpOrigin", cx)?, cx)?;
     pool_remove(&agent, "sockets", &key, socket, cx)?;
     let keep = get(&agent, "keepAlive", cx)?.to_boolean()
-        && !crate::print(&connection).eq_ignore_ascii_case("close")
+        && super::keep_alive::kept(&message, &connection, cx)?
         && get(request, "finished", cx)?.to_boolean();
     put(socket, "__httpRequest", JsValue::undefined(), cx)?;
     emit(request, "close", &[], cx)?;
@@ -1376,7 +1376,7 @@ fn request(args: &[JsValue], https: bool, cx: &mut Context) -> JsResult<JsValue>
             if candidate.is_undefined() {
                 break;
             }
-            if !get(&candidate, "destroyed", cx)?.to_boolean() {
+            if super::keep_alive::reusable(&candidate, cx)? {
                 reused = candidate;
                 break;
             }

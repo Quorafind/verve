@@ -80,6 +80,14 @@ fn run(body: &str) -> String {
 /// A one-request-per-connection HTTP server on a Rust thread: each connection is answered with
 /// `hello` and closed. Answers its port.
 fn plain_server(connections: usize) -> u16 {
+    answering(
+        connections,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+    )
+}
+
+/// A server on a Rust thread that answers each connection's request with `reply` and closes it.
+fn answering(connections: usize, reply: &'static [u8]) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -93,9 +101,7 @@ fn plain_server(connections: usize) -> u16 {
                     Ok(n) => seen.extend_from_slice(&buffer[..n]),
                 }
             }
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
-            );
+            let _ = stream.write_all(reply);
         }
     });
     port
@@ -167,6 +173,24 @@ fn sse_events_arrive_as_they_are_sent() {
         run(&body),
         r#"[true,200,"text/event-stream",["POST","application/json","Bearer key","{\"stream\":true}"],["{\"n\":1}","{\"n\":2}","{\"n\":3}","[DONE]"]]"#
     );
+}
+
+#[test]
+fn an_http_1_0_answer_ends_its_connection_and_the_next_fetch_opens_another() {
+    // As Python's `http.server` answers: HTTP/1.0 with no `Connection` header, then it hangs up.
+    // The connection is not kept for the next request, which a page sends at once (its first
+    // stylesheet after the document), and which failed on the hung-up socket.
+    let port = answering(3, b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+    let body = format!(
+        r#"
+        const texts = [];
+        for (let n = 0; n < 3; n++) {{
+            texts.push(await (await fetch('http://127.0.0.1:{port}/' + n)).text());
+        }}
+        globalThis.result = texts;
+    "#
+    );
+    assert_eq!(run(&body), r#"["hello","hello","hello"]"#);
 }
 
 #[test]
