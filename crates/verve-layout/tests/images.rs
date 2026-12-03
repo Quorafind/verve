@@ -544,6 +544,59 @@ fn video_emits_paint_item_video_and_time_updates_keep_display_list_revision() {
 }
 
 #[test]
+fn controls_time_updates_repaint_the_bar_without_a_layout() {
+    on_page(|| {
+        let mut page = page(&format!(
+            r#"<p>before</p><video id="v" controls poster="{P40X20}" src="https://media.test/clip.mp4" width="160" height="90"></video><p>after</p>"#
+        ));
+        let node = page.node("v");
+        let cmds = page.document.take_media_commands();
+        let generation = cmds[0].generation;
+        for update in [
+            verve_dom::MediaUpdate::Metadata {
+                duration: 10.,
+                width: 320,
+                height: 180,
+                seekable: true,
+            },
+            verve_dom::MediaUpdate::FrameReady,
+        ] {
+            page.document
+                .media_update(&mut page.runtime, node, generation, update)
+                .expect("media update");
+        }
+        let u1 = page.document.update();
+        page.engine.update(&u1.snapshot, &u1.changes);
+        let list1 = page.engine.display_list();
+
+        // Playback moves the bar's progress: the bar is painted again, nothing is laid out.
+        page.document
+            .media_update(
+                &mut page.runtime,
+                node,
+                generation,
+                verve_dom::MediaUpdate::Time { current_time: 5. },
+            )
+            .expect("time update");
+        let u2 = page.document.update();
+        let stats = page.engine.update_with_stats(&u2.snapshot, &u2.changes);
+        assert!(!stats.full, "a controls bar update is no full layout");
+        assert_eq!(stats.relayout_nodes, 0, "and lays nothing out");
+        let list2 = page.engine.display_list();
+        assert_ne!(list2.revision, list1.revision, "the bar is painted again");
+        let shown_time = list2.items.iter().find_map(|item| match item {
+            PaintItem::Control {
+                node: n,
+                kind: verve_layout::ControlKind::MediaBar(bar),
+                ..
+            } if *n == node => Some(bar.current_time),
+            _ => None,
+        });
+        assert_eq!(shown_time, Some(5.), "the bar shows the new time");
+    });
+}
+
+#[test]
 fn audio_controls_defaults_to_300x54_and_emits_media_bar_control() {
     on_page(|| {
         let page = page(
