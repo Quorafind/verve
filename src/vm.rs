@@ -51,8 +51,8 @@ use boa_engine::{
 use boa_gc::{Finalize, GcRefCell, Trace};
 
 use crate::native::{
-    ClassSpec, arg, arg_text, array, class, closure, coded_error, coded_error_value, exports, get,
-    hidden, invoke, js_text, list_of, object, settled, text_of,
+    ClassSpec, arg, arg_text, array, class, coded_error, exports, get, hidden, invoke, js_text,
+    list_of, object, settled, text_of,
 };
 use crate::world::in_realm;
 
@@ -793,128 +793,6 @@ pub(crate) fn v8_module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         ],
     )?;
     module.set(js_string!("startupSnapshot"), startup, false, context)?;
-    Ok(module.into())
-}
-
-// ─── worker_threads ─────────────────────────────────────────────────────────────────────────
-
-/// `setEnvironmentData`'s values, for the realm.
-struct EnvironmentData(JsObject);
-
-fn environment_data(context: &mut Context) -> JsResult<JsObject> {
-    if let Some(data) = context.get_data::<EnvironmentData>() {
-        return Ok(data.0.clone());
-    }
-    let map = crate::native::construct_global(context, "Map", &[])?;
-    context.insert_data(EnvironmentData(map.clone()));
-    Ok(map)
-}
-
-fn worker_init(this: &JsObject, _: &[JsValue], context: &mut Context) -> JsResult<()> {
-    // Refused as Node refuses it without `--allow-worker`, before anything is started.
-    crate::permission::worker(context)?;
-    let emitter = crate::modules::node_module(context, "events")?;
-    crate::call(context, &emitter, &this.clone().into(), &[])?;
-    this.set(js_string!("threadId"), -1, false, context)?;
-    let error = coded_error_value(
-        context,
-        "worker_threads.Worker cannot start a thread here: use the web's Worker",
-        "ERR_WORKER_INIT_FAILED",
-    );
-    let fire = closure(
-        context,
-        "",
-        0,
-        |_, _, (worker, error): &(JsObject, JsValue), cx| {
-            let worker: JsValue = worker.clone().into();
-            if invoke(&worker, "listenerCount", &[js_text("error")], cx)?.to_number(cx)? > 0. {
-                invoke(&worker, "emit", &[js_text("error"), error.clone()], cx)?;
-            }
-            invoke(&worker, "emit", &[js_text("exit"), 1.into()], cx)?;
-            Ok(JsValue::undefined())
-        },
-        (this.clone(), error),
-    );
-    crate::microtask(context, fire.into(), Vec::new());
-    Ok(())
-}
-
-pub(crate) fn worker_threads_module(context: &mut Context, _: &str) -> JsResult<JsValue> {
-    let module = object(context);
-    module.set(js_string!("isMainThread"), true, false, context)?;
-    module.set(js_string!("parentPort"), JsValue::null(), false, context)?;
-    module.set(js_string!("workerData"), JsValue::null(), false, context)?;
-    module.set(js_string!("threadId"), 0, false, context)?;
-    module.set(js_string!("isInternalThread"), false, false, context)?;
-    let limits = object(context);
-    module.set(js_string!("resourceLimits"), limits, false, context)?;
-    let share = boa_engine::JsSymbol::new(Some(js_string!("nodejs.worker_threads.SHARE_ENV")))
-        .map_or(JsValue::undefined(), JsValue::from);
-    module.set(js_string!("SHARE_ENV"), share, false, context)?;
-    for name in ["MessageChannel", "MessagePort", "BroadcastChannel"] {
-        let global = crate::native::global(context, name)?;
-        module.set(JsString::from(name), global, false, context)?;
-    }
-    let emitter = crate::modules::node_module(context, "events")?.as_object();
-    let (worker, _) = class(
-        context,
-        ClassSpec {
-            name: "Worker",
-            length: 2,
-            parent: emitter.as_ref(),
-            init: worker_init,
-            methods: &[
-                ("postMessage", 2, |_, _, _| Ok(JsValue::undefined())),
-                ("terminate", 0, |_, _, cx| settled(Ok(1.into()), cx)),
-                ("ref", 0, |this, _, _| Ok(this.clone())),
-                ("unref", 0, |this, _, _| Ok(this.clone())),
-                ("getHeapSnapshot", 0, |_, _, cx| {
-                    settled(
-                        Err(coded_error(
-                            cx,
-                            "The worker is not running",
-                            "ERR_WORKER_NOT_RUNNING",
-                        )),
-                        cx,
-                    )
-                }),
-            ],
-            ..ClassSpec::default()
-        },
-    )?;
-    module.set(js_string!("Worker"), worker, false, context)?;
-    exports(
-        context,
-        &module,
-        &[
-            (
-                "markAsUntransferable",
-                1,
-                |_, _, _| Ok(JsValue::undefined()),
-            ),
-            ("isMarkedAsUntransferable", 1, |_, _, _| Ok(false.into())),
-            ("markAsUncloneable", 1, |_, _, _| Ok(JsValue::undefined())),
-            ("moveMessagePortToContext", 2, |_, args, _| Ok(arg(args, 0))),
-            (
-                "receiveMessageOnPort",
-                1,
-                |_, _, _| Ok(JsValue::undefined()),
-            ),
-            ("getEnvironmentData", 1, |_, args, cx| {
-                let map = environment_data(cx)?;
-                invoke(&map.into(), "get", &[arg(args, 0)], cx)
-            }),
-            ("setEnvironmentData", 2, |_, args, cx| {
-                let map: JsValue = environment_data(cx)?.into();
-                if arg(args, 1).is_undefined() {
-                    invoke(&map, "delete", &[arg(args, 0)], cx)?;
-                } else {
-                    invoke(&map, "set", &[arg(args, 0), arg(args, 1)], cx)?;
-                }
-                Ok(JsValue::undefined())
-            }),
-        ],
-    )?;
     Ok(module.into())
 }
 
