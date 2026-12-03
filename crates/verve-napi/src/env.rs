@@ -3,20 +3,22 @@
 //! entry wrappers.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::thread::ThreadId;
 
+use boa_engine::builtins::promise::ResolvingFunctions;
 use boa_engine::object::WeakJsObject;
-use boa_engine::{Context, JsError, JsValue};
+use boa_engine::{Context, JsError, JsObject, JsValue};
 
 use crate::HostCallbacks;
 use crate::sys::{
     napi_async_cleanup_hook, napi_cleanup_hook, napi_env, napi_extended_error_info, napi_finalize,
     napi_generic_failure, napi_handle_scope_mismatch, napi_invalid_arg, napi_ok,
-    napi_pending_exception, napi_status, napi_value,
+    napi_pending_exception, napi_ref, napi_status, napi_type_tag, napi_value,
 };
 
 /// A handle-scope frame recording where its slots begin in `NapiEnv::handles`.
@@ -34,8 +36,29 @@ pub(crate) struct CallbackFrame {
     pub(crate) data: *mut c_void,
 }
 
+/// Entry in `NapiEnv::refs`: strong while `count > 0`, weak (`WeakJsObject`) when `count == 0`.
+pub(crate) enum RefSlot {
+    Strong { value: JsValue, count: u32 },
+    WeakObject { weak: WeakJsObject },
+    Dead,
+}
+
+/// Native pointer attached to a JS object via `napi_wrap`.
+pub(crate) struct WrapEntry {
+    pub(crate) weak: WeakJsObject,
+    pub(crate) data: *mut c_void,
+    pub(crate) finalizer_id: Option<u64>,
+}
+
+/// 128-bit type tag attached to a JS object via `napi_type_tag_object`.
+pub(crate) struct TypeTagEntry {
+    pub(crate) weak: WeakJsObject,
+    pub(crate) tag: napi_type_tag,
+}
+
 /// Queued finalizer waiting for the event loop turn after GC (never invoked inside GC).
 pub(crate) struct PendingFinalizer {
+    pub(crate) id: u64,
     pub(crate) weak: WeakJsObject,
     pub(crate) data: *mut c_void,
     pub(crate) hint: *mut c_void,
@@ -67,7 +90,14 @@ pub struct NapiEnv {
     pub(crate) handles: RefCell<Vec<JsValue>>,
     pub(crate) scopes: RefCell<Vec<ScopeFrame>>,
     pub(crate) callbacks: RefCell<Vec<CallbackFrame>>,
+    pub(crate) refs: RefCell<HashMap<usize, RefSlot>>,
+    pub(crate) next_ref_id: Cell<usize>,
+    pub(crate) wraps: RefCell<HashMap<usize, WrapEntry>>,
+    pub(crate) type_tags: RefCell<HashMap<usize, TypeTagEntry>>,
+    pub(crate) deferreds: RefCell<HashMap<usize, ResolvingFunctions>>,
+    pub(crate) next_deferred_id: Cell<usize>,
     pub(crate) finalizers: RefCell<Vec<PendingFinalizer>>,
+    pub(crate) next_finalizer_id: Cell<u64>,
     pub(crate) posted_finalizers: RefCell<Vec<(*mut c_void, *mut c_void, napi_finalize)>>,
     pub(crate) pending_exception: RefCell<Option<JsValue>>,
     pub(crate) last_error: RefCell<napi_extended_error_info>,
@@ -86,7 +116,14 @@ impl NapiEnv {
             handles: RefCell::new(Vec::with_capacity(64)),
             scopes: RefCell::new(Vec::with_capacity(16)),
             callbacks: RefCell::new(Vec::with_capacity(8)),
+            refs: RefCell::new(HashMap::new()),
+            next_ref_id: Cell::new(1),
+            wraps: RefCell::new(HashMap::new()),
+            type_tags: RefCell::new(HashMap::new()),
+            deferreds: RefCell::new(HashMap::new()),
+            next_deferred_id: Cell::new(1),
             finalizers: RefCell::new(Vec::new()),
+            next_finalizer_id: Cell::new(1),
             posted_finalizers: RefCell::new(Vec::new()),
             pending_exception: RefCell::new(None),
             last_error: RefCell::new(napi_extended_error_info {
@@ -100,6 +137,57 @@ impl NapiEnv {
             async_cleanup_hooks: RefCell::new(Vec::new()),
             shutting_down: Cell::new(false),
         }
+    }
+
+    /// Returns a stable GC-heap address key for `obj` (always paired with `WeakJsObject::upgrade`
+    /// + `JsObject::equals` to prevent ABA reuse after collection).
+    pub(crate) fn object_id(obj: &JsObject) -> usize {
+        std::ptr::from_ref(obj.as_ref()).cast::<()>() as usize
+    }
+
+    /// Registers a weak object finalizer to run on the isolate event loop after GC.
+    pub(crate) fn register_finalizer(
+        &self,
+        obj: &JsObject,
+        data: *mut c_void,
+        hint: *mut c_void,
+        cb: napi_finalize,
+    ) -> u64 {
+        let id = self.next_finalizer_id.get();
+        self.next_finalizer_id.set(id.wrapping_add(1));
+        self.finalizers.borrow_mut().push(PendingFinalizer {
+            id,
+            weak: obj.downgrade(),
+            data,
+            hint,
+            cb,
+        });
+        id
+    }
+
+    /// Cancels a previously registered finalizer by its unique ID (used by `napi_remove_wrap`).
+    pub(crate) fn cancel_finalizer(&self, id: u64) {
+        self.finalizers.borrow_mut().retain(|item| item.id != id);
+    }
+
+    /// Allocates a new `napi_ref` slot for `value` with the given `initial_refcount`.
+    pub(crate) fn create_ref(&self, value: JsValue, initial_refcount: u32) -> napi_ref {
+        let id = self.next_ref_id.get();
+        self.next_ref_id.set(id.wrapping_add(1).max(1));
+        let slot = if initial_refcount > 0 {
+            RefSlot::Strong {
+                value,
+                count: initial_refcount,
+            }
+        } else if let Some(obj) = value.as_object() {
+            RefSlot::WeakObject {
+                weak: obj.downgrade(),
+            }
+        } else {
+            RefSlot::Dead
+        };
+        self.refs.borrow_mut().insert(id, slot);
+        id as napi_ref
     }
 
     pub(crate) fn is_owner_thread(&self) -> bool {
@@ -351,6 +439,10 @@ impl NapiEnv {
                 }));
             }
         });
+        self.refs.borrow_mut().clear();
+        self.wraps.borrow_mut().clear();
+        self.type_tags.borrow_mut().clear();
+        self.deferreds.borrow_mut().clear();
         self.handles.borrow_mut().clear();
     }
 }

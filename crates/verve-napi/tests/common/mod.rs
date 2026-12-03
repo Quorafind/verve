@@ -99,6 +99,26 @@ typedef enum {
 } napi_key_conversion;
 
 typedef struct {
+  uint64_t lower;
+  uint64_t upper;
+} napi_type_tag;
+
+typedef enum {
+  napi_int8_array = 0,
+  napi_uint8_array,
+  napi_uint8_clamped_array,
+  napi_int16_array,
+  napi_uint16_array,
+  napi_int32_array,
+  napi_uint32_array,
+  napi_float32_array,
+  napi_float64_array,
+  napi_bigint64_array,
+  napi_biguint64_array,
+  napi_float16_array,
+} napi_typedarray_type;
+
+typedef struct {
   const char* error_message;
   void* engine_reserved;
   uint32_t engine_error_code;
@@ -233,6 +253,56 @@ NAPI_SYM(napi_status, napi_get_new_target, (napi_env env, napi_callback_info cbi
 NAPI_SYM(napi_status, napi_new_instance, (napi_env env, napi_value constructor, size_t argc, const napi_value* argv, napi_value* result))
 NAPI_SYM(napi_status, napi_define_class, (napi_env env, const char* utf8name, size_t length, napi_callback constructor, void* data, size_t property_count, const napi_property_descriptor* properties, napi_value* result))
 NAPI_SYM(napi_status, napi_run_script, (napi_env env, napi_value script, napi_value* result))
+NAPI_SYM(napi_status, napi_create_array, (napi_env env, napi_value* result))
+NAPI_SYM(napi_status, napi_create_array_with_length, (napi_env env, size_t length, napi_value* result))
+NAPI_SYM(napi_status, napi_is_array, (napi_env env, napi_value value, bool* result))
+NAPI_SYM(napi_status, napi_get_array_length, (napi_env env, napi_value value, uint32_t* result))
+NAPI_SYM(napi_status, napi_create_arraybuffer, (napi_env env, size_t byte_length, void** data, napi_value* result))
+NAPI_SYM(napi_status, napi_create_external_arraybuffer, (napi_env env, void* external_data, size_t byte_length, napi_finalize finalize_cb, void* finalize_hint, napi_value* result))
+NAPI_SYM(napi_status, napi_is_arraybuffer, (napi_env env, napi_value value, bool* result))
+NAPI_SYM(napi_status, napi_get_arraybuffer_info, (napi_env env, napi_value arraybuffer, void** data, size_t* byte_length))
+NAPI_SYM(napi_status, napi_detach_arraybuffer, (napi_env env, napi_value arraybuffer))
+NAPI_SYM(napi_status, napi_is_detached_arraybuffer, (napi_env env, napi_value value, bool* result))
+NAPI_SYM(napi_status, napi_create_typedarray, (napi_env env, napi_typedarray_type type, size_t length, napi_value arraybuffer, size_t byte_offset, napi_value* result))
+NAPI_SYM(napi_status, napi_is_typedarray, (napi_env env, napi_value value, bool* result))
+NAPI_SYM(napi_status, napi_get_typedarray_info, (napi_env env, napi_value typedarray, napi_typedarray_type* type, size_t* length, void** data, napi_value* arraybuffer, size_t* byte_offset))
+NAPI_SYM(napi_status, napi_create_dataview, (napi_env env, size_t length, napi_value arraybuffer, size_t byte_offset, napi_value* result))
+NAPI_SYM(napi_status, napi_is_dataview, (napi_env env, napi_value value, bool* result))
+NAPI_SYM(napi_status, napi_get_dataview_info, (napi_env env, napi_value dataview, size_t* bytelength, void** data, napi_value* arraybuffer, size_t* byte_offset))
+NAPI_SYM(napi_status, napi_create_buffer, (napi_env env, size_t length, void** data, napi_value* result))
+NAPI_SYM(napi_status, napi_create_buffer_copy, (napi_env env, size_t length, const void* data, void** result_data, napi_value* result))
+NAPI_SYM(napi_status, napi_create_external_buffer, (napi_env env, size_t length, void* data, napi_finalize finalize_cb, void* finalize_hint, napi_value* result))
+NAPI_SYM(napi_status, napi_is_buffer, (napi_env env, napi_value value, bool* result))
+NAPI_SYM(napi_status, napi_get_buffer_info, (napi_env env, napi_value value, void** data, size_t* length))
+NAPI_SYM(napi_status, napi_wrap, (napi_env env, napi_value js_object, void* native_object, napi_finalize finalize_cb, void* finalize_hint, napi_ref* result))
+NAPI_SYM(napi_status, napi_unwrap, (napi_env env, napi_value js_object, void** result))
+NAPI_SYM(napi_status, napi_remove_wrap, (napi_env env, napi_value js_object, void** result))
+NAPI_SYM(napi_status, napi_create_reference, (napi_env env, napi_value value, uint32_t initial_refcount, napi_ref* result))
+NAPI_SYM(napi_status, napi_delete_reference, (napi_env env, napi_ref ref))
+NAPI_SYM(napi_status, napi_reference_ref, (napi_env env, napi_ref ref, uint32_t* result))
+NAPI_SYM(napi_status, napi_reference_unref, (napi_env env, napi_ref ref, uint32_t* result))
+NAPI_SYM(napi_status, napi_get_reference_value, (napi_env env, napi_ref ref, napi_value* result))
+NAPI_SYM(napi_status, napi_create_external, (napi_env env, void* data, napi_finalize finalize_cb, void* finalize_hint, napi_value* result))
+NAPI_SYM(napi_status, napi_get_value_external, (napi_env env, napi_value value, void** result))
+NAPI_SYM(napi_status, napi_add_finalizer, (napi_env env, napi_value js_object, void* finalize_data, napi_finalize finalize_cb, void* finalize_hint, napi_ref* result))
+NAPI_SYM(napi_status, napi_set_instance_data, (napi_env env, void* data, napi_finalize finalize_cb, void* finalize_hint))
+NAPI_SYM(napi_status, napi_get_instance_data, (napi_env env, void** data))
+NAPI_SYM(napi_status, napi_type_tag_object, (napi_env env, napi_value js_object, const napi_type_tag* type_tag))
+NAPI_SYM(napi_status, napi_check_object_type_tag, (napi_env env, napi_value js_object, const napi_type_tag* type_tag, bool* result))
+NAPI_SYM(napi_status, napi_create_promise, (napi_env env, napi_deferred* deferred, napi_value* promise))
+NAPI_SYM(napi_status, napi_resolve_deferred, (napi_env env, napi_deferred deferred, napi_value resolution))
+NAPI_SYM(napi_status, napi_reject_deferred, (napi_env env, napi_deferred deferred, napi_value rejection))
+NAPI_SYM(napi_status, napi_is_promise, (napi_env env, napi_value value, bool* is_promise))
+NAPI_SYM(napi_status, napi_create_date, (napi_env env, double time, napi_value* result))
+NAPI_SYM(napi_status, napi_is_date, (napi_env env, napi_value value, bool* is_date))
+NAPI_SYM(napi_status, napi_get_date_value, (napi_env env, napi_value value, double* result))
+NAPI_SYM(napi_status, napi_create_symbol, (napi_env env, napi_value description, napi_value* result))
+NAPI_SYM(napi_status, napi_create_bigint_int64, (napi_env env, int64_t value, napi_value* result))
+NAPI_SYM(napi_status, napi_create_bigint_uint64, (napi_env env, uint64_t value, napi_value* result))
+NAPI_SYM(napi_status, napi_create_bigint_words, (napi_env env, int sign_bit, size_t word_count, const uint64_t* words, napi_value* result))
+NAPI_SYM(napi_status, napi_get_value_bigint_int64, (napi_env env, napi_value value, int64_t* result, bool* lossless))
+NAPI_SYM(napi_status, napi_get_value_bigint_uint64, (napi_env env, napi_value value, uint64_t* result, bool* lossless))
+NAPI_SYM(napi_status, napi_get_value_bigint_words, (napi_env env, napi_value value, int* sign_bit, size_t* word_count, uint64_t* words))
 
 #endif
 "#;
