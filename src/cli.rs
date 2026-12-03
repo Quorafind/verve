@@ -45,6 +45,7 @@
 //! | `--stack-size=<KiB>`, `--stack_size=<KiB>` | the script thread's stack, in KiB as V8's |
 //! | `--no-warnings` | `process.emitWarning` writes nothing |
 //! | `--jitless` | hot functions stay interpreted, whatever `VERVE_JIT` says (Node's flag) |
+//! | `--expose-gc`, `--expose_gc` | `globalThis.gc()` runs a full collection now (V8's flag, which Node passes on) |
 //! | `--code-cache=<dir>` | keep the compiled code of the modules loaded in `dir` between runs (also `VERVE_CODE_CACHE=<dir>`); signed with the user's own secret, see `Runtime::set_code_cache_dir_with_user_secret` |
 //! | `--no-code-cache` | keep no compiled code; without it, `verve run` keeps it in the user's own folder (`VERVE_CODE_CACHE=0` does the same) |
 //! | `--experimental-vm-modules`, `--no-addons` | accepted; nothing to change here |
@@ -90,7 +91,7 @@ const USAGE: &str = "usage: verve [run] [flags] <entry.js|.mjs|.cjs|.ts|.mts|.ct
 flags: -A/--allow-all, --allow-read[=paths], --allow-fs-read=<path>, --allow-write[=paths],
        --allow-fs-write=<path>, --allow-net[=hosts], --allow-worker, --allow-child-process/--allow-run,
        --allow-addons, --no-addons, --permission, --use-env-proxy,
-       --disable-proto=throw|delete, --stack-size=<KiB>, --no-warnings, --jitless,
+       --disable-proto=throw|delete, --stack-size=<KiB>, --no-warnings, --jitless, --expose-gc,
        --code-cache=<dir>, --no-code-cache,
        --experimental-vm-modules, --max-old-space-size=<MiB>";
 
@@ -116,6 +117,8 @@ struct Options {
     disable_proto: Option<Proto>,
     no_warnings: bool,
     jitless: bool,
+    /// `--expose-gc`: a global `gc()` that collects at once.
+    expose_gc: bool,
     code_cache: Option<PathBuf>,
     /// `--no-code-cache`: no compiled code is kept, whatever the environment says.
     no_code_cache: bool,
@@ -291,6 +294,7 @@ fn parse(args: Vec<String>, node: bool) -> Result<Command, String> {
             "--permission" | "--experimental-permission" => options.permission = true,
             "--no-warnings" => options.no_warnings = true,
             "--jitless" => options.jitless = true,
+            "--expose-gc" | "--expose_gc" => options.expose_gc = true,
             "--code-cache" => {
                 options.code_cache = Some(PathBuf::from(needs_value("--code-cache")?))
             }
@@ -601,6 +605,12 @@ fn script(options: Options, argv0: String, embedder: Setup) -> i32 {
         eprintln!("verve: {}", crate::describe(context, &error));
         return 70;
     }
+    if options.expose_gc
+        && let Err(error) = expose_gc(context)
+    {
+        eprintln!("verve: {}", crate::describe(context, &error));
+        return 70;
+    }
     let started = match (&options.eval, &entry) {
         (Some(source), _) => eval(context, source).and_then(|value| {
             if options.print {
@@ -730,6 +740,20 @@ fn disable_proto(context: &mut Context, proto: Proto) -> JsResult<()> {
     Ok(())
 }
 
+/// `--expose-gc`: `gc()` collects everything unreachable before it returns, so a test can watch a
+/// `WeakRef`, a `FinalizationRegistry` or a native addon's finalizer (which runs on the next turn of
+/// the event loop, as Node's do) without waiting for the allocator to decide.
+fn expose_gc(context: &mut Context) -> JsResult<()> {
+    context.register_global_builtin_callable(
+        js_string!("gc"),
+        0,
+        boa_engine::NativeFunction::from_fn_ptr(|_, _, _| {
+            boa_gc::force_collect();
+            Ok(JsValue::undefined())
+        }),
+    )
+}
+
 /// Whether anything can still make progress; see the module's exit rule.
 fn alive(runtime: &mut Runtime) -> bool {
     let context = runtime.context();
@@ -837,6 +861,19 @@ mod tests {
         };
         assert_eq!(run(embed), 42, "the script sees what setup defined");
         assert_eq!(run(|_| Err("no".into())), 70, "a failed setup ends the run");
+    }
+
+    #[test]
+    fn expose_gc_gives_a_global_gc() {
+        let run = |args: &[&str]| script(options(args), "verve".into(), |_| Ok(()));
+        // What it collects is seen through a native addon's finalizers: `verve-napi`'s tests.
+        let probe = "typeof gc === 'function' && gc() === undefined || process.exit(3)";
+        assert_eq!(run(&["--expose-gc", "-e", probe]), 0);
+        assert_eq!(run(&["--expose_gc", "-e", probe]), 0);
+        assert_eq!(
+            run(&["-e", "typeof gc === 'undefined' || process.exit(4)"]),
+            0
+        );
     }
 
     #[test]
