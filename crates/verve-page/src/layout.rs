@@ -124,6 +124,7 @@ impl PageLayout {
                 BoxQuery::BoundingRect(node) => BoxAnswer::Rect(engine.bounding_rect(node)),
                 BoxQuery::Fragments(node) => BoxAnswer::Fragments(engine.inline_fragments(node)),
                 BoxQuery::ScrollExtent(node) => BoxAnswer::Extent(engine.scroll_extent(node)),
+                BoxQuery::Content(node) => BoxAnswer::Rect(engine.content_rect(node)),
             }
         })));
         document.set_style_offset_parent(true);

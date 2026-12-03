@@ -148,7 +148,7 @@ impl Document {
         let Some(is_video) = media_controls_tag(&self.state.borrow().dom, target) else {
             return false;
         };
-        let Some(rect) = self.rect(target) else {
+        let Some(rect) = self.content_rect(target) else {
             return false;
         };
         let layout = MediaBarLayout::compute(rect, is_video);
@@ -183,7 +183,7 @@ impl Document {
         let Some(is_video) = media_controls_tag(&self.state.borrow().dom, node) else {
             return false;
         };
-        let Some(rect) = self.rect(node) else {
+        let Some(rect) = self.content_rect(node) else {
             return true;
         };
         let layout = MediaBarLayout::compute(rect, is_video);
