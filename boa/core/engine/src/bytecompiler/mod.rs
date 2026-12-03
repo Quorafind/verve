@@ -35,7 +35,7 @@ mod utils;
 
 use std::{
     borrow::{Borrow, BorrowMut},
-    cell::Cell,
+    cell::{Cell, RefCell},
     ops::{Deref, DerefMut},
 };
 
@@ -94,16 +94,47 @@ pub(crate) trait ToJsString {
     fn to_js_string(&self, interner: &Interner) -> JsString;
 }
 
+thread_local! {
+    /// The strings made of one interner's symbols, by symbol: every function compiled with that
+    /// interner shares one [`JsString`] per name or literal, instead of each code block holding
+    /// its own copy of `length`, `prototype` or a string literal. It follows the interner last
+    /// compiled with; a symbol of another interner starts it afresh.
+    static SYM_STRINGS: RefCell<(usize, Vec<Option<JsString>>)> =
+        const { RefCell::new((0, Vec::new())) };
+}
+
 impl ToJsString for Sym {
-    #[allow(clippy::cast_possible_truncation)]
     fn to_js_string(&self, interner: &Interner) -> JsString {
-        let utf16 = interner.resolve_expect(*self).utf16();
-        if interner.is_latin1(*self) {
-            let bytes: Vec<u8> = utf16.iter().map(|&c| c as u8).collect();
-            js_string!(JsStr::latin1(&bytes))
-        } else {
-            js_string!(utf16)
-        }
+        let index = self.get();
+        SYM_STRINGS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let (owner, strings) = &mut *cache;
+            if *owner != interner.id() {
+                *owner = interner.id();
+                strings.clear();
+                strings.shrink_to_fit();
+            }
+            if let Some(Some(string)) = strings.get(index) {
+                return string.clone();
+            }
+            let string = sym_to_js_string(*self, interner);
+            if strings.len() <= index {
+                strings.resize(index + 1, None);
+            }
+            strings[index] = Some(string.clone());
+            string
+        })
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn sym_to_js_string(sym: Sym, interner: &Interner) -> JsString {
+    let utf16 = interner.resolve_expect(sym).utf16();
+    if interner.is_latin1(sym) {
+        let bytes: Vec<u8> = utf16.iter().map(|&c| c as u8).collect();
+        js_string!(JsStr::latin1(&bytes))
+    } else {
+        js_string!(utf16)
     }
 }
 
@@ -2862,5 +2893,34 @@ impl<'ctx> ByteCompiler<'ctx> {
         object: &Register,
     ) {
         self.compile_declaration_pattern_impl(pattern, def, object);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use boa_interner::Interner;
+
+    use super::ToJsString;
+
+    #[test]
+    fn a_symbol_gives_one_shared_string_per_interner() {
+        let mut interner = Interner::new();
+        let name = interner.get_or_intern("someLongPropertyName");
+        let wide = interner.get_or_intern("名前");
+        let first = name.to_js_string(&interner);
+        let again = name.to_js_string(&interner);
+        assert_eq!(first, "someLongPropertyName");
+        assert!(
+            first.ptr_eq(&again),
+            "the same symbol shares one allocation"
+        );
+        assert_eq!(wide.to_js_string(&interner), "名前");
+
+        // Another interner's symbols mean other strings: the cache starts afresh for it.
+        let mut other = Interner::new();
+        let other_name = other.get_or_intern("different");
+        assert_eq!(other_name.to_js_string(&other), "different");
+        let back = name.to_js_string(&interner);
+        assert_eq!(back, "someLongPropertyName");
     }
 }
