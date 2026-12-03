@@ -172,8 +172,32 @@ fn an_interface_prototype_names_its_constructor() {
     assert_eq!(
         js(
             &mut rt,
-            "['IDBDatabase', 'IDBRequest', 'IDBKeyRange'].every((n) => globalThis[n].prototype.constructor === globalThis[n])"
+            "['IDBFactory', 'IDBVersionChangeEvent', 'IDBDatabase', 'IDBRequest', 'IDBKeyRange'].every((n) => globalThis[n].prototype.constructor === globalThis[n])"
         ),
         "true"
+    );
+    assert_eq!(js(&mut rt, "indexedDB instanceof IDBFactory"), "true");
+    assert_eq!(
+        js(
+            &mut rt,
+            "(() => { try { new IDBFactory(); return 'ok'; } catch (e) { return e.name; } })()"
+        ),
+        "TypeError"
+    );
+    assert_eq!(
+        js(
+            &mut rt,
+            "const ev = new IDBVersionChangeEvent('upgradeneeded', { oldVersion: 1, newVersion: 2 });
+             [ev instanceof IDBVersionChangeEvent, ev instanceof Event, ev.type, ev.oldVersion, ev.newVersion].join()"
+        ),
+        "true,true,upgradeneeded,1,2"
+    );
+    assert_eq!(
+        js(
+            &mut rt,
+            "const ev2 = new IDBVersionChangeEvent('versionchange');
+             [ev2.oldVersion, ev2.newVersion === null].join()"
+        ),
+        "0,true"
     );
 }
