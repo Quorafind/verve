@@ -80,8 +80,20 @@ pub fn png(
     size: (u32, u32),
     background: Option<Rgba>,
 ) -> Result<Vec<u8>, String> {
-    let picture =
-        render_with(list, images, size, background, &|_| None).ok_or("the picture has no size")?;
+    png_with_videos(list, images, &VideoFrameTable::default(), size, background)
+}
+
+/// [`png`] with the frames `videos` holds drawn where the list shows its videos (without
+/// them a ready `<video>` is an empty box).
+pub fn png_with_videos(
+    list: &DisplayList,
+    images: &ImageTable,
+    videos: &VideoFrameTable,
+    size: (u32, u32),
+    background: Option<Rgba>,
+) -> Result<Vec<u8>, String> {
+    let picture = render_with_videos(list, images, videos, size, background, &|_| None)
+        .ok_or("the picture has no size")?;
     let (width, height) = (picture.width(), picture.height());
     // The picture is premultiplied; a PNG is straight.
     let mut pixels = picture.take();
@@ -101,7 +113,26 @@ pub fn write(
     size: (u32, u32),
     background: Option<Rgba>,
 ) -> Result<(), String> {
-    let bytes = png(list, images, size, background)?;
+    write_with_videos(
+        path,
+        list,
+        images,
+        &VideoFrameTable::default(),
+        size,
+        background,
+    )
+}
+
+/// Writes [`png_with_videos`] to `path`.
+pub fn write_with_videos(
+    path: &Path,
+    list: &DisplayList,
+    images: &ImageTable,
+    videos: &VideoFrameTable,
+    size: (u32, u32),
+    background: Option<Rgba>,
+) -> Result<(), String> {
+    let bytes = png_with_videos(list, images, videos, size, background)?;
     std::fs::write(path, bytes).map_err(|error| format!("{}: {error}", path.display()))
 }
 

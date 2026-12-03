@@ -60,6 +60,8 @@ pub enum BoxQuery {
     BoundingRect(NodeId),
     Fragments(NodeId),
     ScrollExtent(NodeId),
+    /// The content box (the border box less borders and padding), answered as a `Rect`.
+    Content(NodeId),
 }
 
 /// Answer to a [`BoxQuery`].

@@ -200,6 +200,13 @@ struct ProbeChannel {
 
 static PROBE: OnceLock<Option<ProbeChannel>> = OnceLock::new();
 
+/// The longest type string the probe is asked about; a longer one is answered `""` (real MIME
+/// types with their codecs are far shorter, and the string is the page's to choose).
+const MAX_PROBE_TYPE_LEN: usize = 256;
+
+/// How many answers the process-wide probe cache keeps before it starts afresh.
+const MAX_PROBE_CACHE: usize = 256;
+
 #[implement(IMFMediaEngineNotify)]
 struct NoopNotify;
 
@@ -211,7 +218,7 @@ impl IMFMediaEngineNotify_Impl for NoopNotify_Impl {
 
 fn probe_can_play_type(mf: &Arc<MfLibrary>, mime: &str) -> CanPlay {
     let key = mime.trim().to_ascii_lowercase();
-    if key.is_empty() {
+    if key.is_empty() || key.len() > MAX_PROBE_TYPE_LEN {
         return CanPlay::No;
     }
     let Some(probe) = PROBE.get_or_init(|| spawn_probe_thread(Arc::clone(mf))) else {
@@ -229,14 +236,16 @@ fn probe_can_play_type(mf: &Arc<MfLibrary>, mime: &str) -> CanPlay {
     if probe.tx.send((key.clone(), reply_tx)).is_err() {
         return CanPlay::No;
     }
-    let ans = reply_rx
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap_or(CanPlay::No);
-    probe
-        .cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, ans);
+    // A probe that did not answer in time (Media Foundation still starting, say) is not an
+    // answer to keep: the next call asks again.
+    let Ok(ans) = reply_rx.recv_timeout(Duration::from_secs(2)) else {
+        return CanPlay::No;
+    };
+    let mut cache = probe.cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_PROBE_CACHE {
+        cache.clear();
+    }
+    cache.insert(key, ans);
     ans
 }
 

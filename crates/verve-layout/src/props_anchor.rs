@@ -1,9 +1,10 @@
 //! CSS Multi-column、Anchor Positioning 与内联 SVG 尺寸属性解析辅助。
 
-use taffy::style_helpers::{length, percent, zero};
+use taffy::style_helpers::{TaffyAuto, length, percent, zero};
 use taffy::{AlignItems, Dimension, FlexDirection, Size};
+use verve_dom::{NodeId, Snapshot};
 
-use crate::props::Display;
+use crate::props::{Display, Follow};
 use crate::value::{Dim, Units, call_arguments, length_percent, pixels, split_outside, words};
 
 /// CSS Multi-column layout specification for a block container.
@@ -196,5 +197,59 @@ pub(crate) fn svg_attr_dim(raw: &str, units: &Units) -> Option<Dimension> {
         Dim::Px(px) if px >= 0. => Some(length(px)),
         Dim::Percent(p) if p >= 0. => Some(percent(p)),
         _ => None,
+    }
+}
+
+pub(crate) fn intrinsic_svg<'a>(
+    snapshot: &Snapshot,
+    node: NodeId,
+    units: &Units,
+    text: impl Fn(&str) -> Option<&'a str>,
+    style: &mut taffy::Style,
+) -> Follow {
+    style.item_is_replaced = true;
+    let dom_node = snapshot.dom.get(node);
+    let said = |name: &str| text(name).is_some();
+    let attr_dim = |name: &str| {
+        dom_node
+            .and_then(|n| n.attr(name))
+            .filter(|_| !said(name))
+            .and_then(|v| svg_attr_dim(v, units))
+    };
+    let ratio = dom_node
+        .and_then(|n| n.attr("viewBox").or_else(|| n.attr("viewbox")))
+        .and_then(parse_svg_viewbox);
+    if style.size.width == Dimension::AUTO
+        && let Some(dim) = attr_dim("width")
+    {
+        style.size.width = dim;
+    }
+    if style.size.height == Dimension::AUTO
+        && let Some(dim) = attr_dim("height")
+    {
+        style.size.height = dim;
+    }
+    let known = (
+        style.size.width != Dimension::AUTO,
+        style.size.height != Dimension::AUTO,
+    );
+    match (known, ratio, style.aspect_ratio) {
+        ((true, true), _, _) => Follow::Nothing,
+        ((true, false), Some(r), None) => Follow::Height(r),
+        ((false, true), Some(r), None) => Follow::Width(r),
+        ((false, false), Some(r), None) => {
+            style.size.width = percent(1.);
+            style.size.height = percent(1.);
+            Follow::SvgAuto(r)
+        }
+        ((has_w, has_h), _, _) => {
+            if !has_w {
+                style.size.width = length(300.);
+            }
+            if !has_h {
+                style.size.height = length(150.);
+            }
+            Follow::Nothing
+        }
     }
 }

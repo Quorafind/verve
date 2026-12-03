@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use verve_dom::{Document, LoadResult};
 
@@ -15,6 +16,10 @@ pub const CHUNK_SIZE: u64 = 256 * 1024;
 
 /// 单路媒体流内存缓存的最大分片数（64 × 256 KiB = 16 MiB）。
 const MAX_CACHED_CHUNKS: usize = 64;
+
+/// How long a read waits for the chunk it needs before it fails (and the next read asks for the
+/// chunk again): a fetch that never settles must not block a decoder thread for ever.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 流元数据快照。
 #[derive(Clone, Debug, Default)]
@@ -45,6 +50,9 @@ struct StreamInner {
     content_type: Option<String>,
     chunks: HashMap<u64, CachedChunk>,
     in_flight: HashSet<u64>,
+    /// Chunks whose last fetch failed, with why: the read waiting for one fails, and the next
+    /// read asks again (a failure is no longer the whole stream's).
+    failed: HashMap<u64, String>,
     clock: u64,
     error: Option<String>,
     cancelled: bool,
@@ -73,6 +81,7 @@ impl MediaByteSource {
                     content_type,
                     chunks: HashMap::new(),
                     in_flight: HashSet::new(),
+                    failed: HashMap::new(),
                     clock: 0,
                     error: None,
                     cancelled: false,
@@ -96,6 +105,7 @@ impl MediaByteSource {
                     content_type: None,
                     chunks: HashMap::new(),
                     in_flight: HashSet::new(),
+                    failed: HashMap::new(),
                     clock: 0,
                     error: Some(message.into()),
                     cancelled: false,
@@ -144,6 +154,7 @@ impl MediaByteSource {
                     content_type: None,
                     chunks: HashMap::new(),
                     in_flight: HashSet::new(),
+                    failed: HashMap::new(),
                     clock: 0,
                     error: None,
                     cancelled: false,
@@ -197,6 +208,7 @@ impl MediaByteSource {
         let mut guard = lock
             .lock()
             .map_err(|_| io::Error::other("media stream lock poisoned"))?;
+        let deadline = Instant::now() + READ_TIMEOUT;
         loop {
             if guard.cancelled {
                 return Err(io::Error::new(
@@ -219,10 +231,23 @@ impl MediaByteSource {
             if let Some(copied) = read_from_cache(&mut guard, chunk_idx, offset, dst) {
                 return Ok(copied);
             }
+            if let Some(why) = guard.failed.remove(&chunk_idx) {
+                return Err(io::Error::other(why));
+            }
             self.ensure_chunk_requested(&mut guard, chunk_idx)?;
+            let now = Instant::now();
+            if now >= deadline {
+                // The fetch may still come; a later read asks again if it does not.
+                guard.in_flight.remove(&chunk_idx);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "media chunk fetch timed out",
+                ));
+            }
             guard = cvar
-                .wait(guard)
-                .map_err(|_| io::Error::other("media stream condvar poisoned"))?;
+                .wait_timeout(guard, deadline - now)
+                .map_err(|_| io::Error::other("media stream condvar poisoned"))?
+                .0;
         }
     }
 
@@ -236,9 +261,15 @@ impl MediaByteSource {
                 "no fetch broker attached",
             ));
         };
-        let start = chunk_idx * CHUNK_SIZE;
-        let end = guard.total_len.map_or(start + CHUNK_SIZE - 1, |t| {
-            (start + CHUNK_SIZE - 1).min(t.saturating_sub(1))
+        let chunk_start = chunk_idx * CHUNK_SIZE;
+        // A chunk a server answered in part is asked for the rest.
+        let held = guard
+            .chunks
+            .get(&chunk_idx)
+            .map_or(0, |chunk| chunk.bytes.len() as u64);
+        let start = chunk_start + held;
+        let end = guard.total_len.map_or(chunk_start + CHUNK_SIZE - 1, |t| {
+            (chunk_start + CHUNK_SIZE - 1).min(t.saturating_sub(1))
         });
         guard.in_flight.insert(chunk_idx);
         let req = ChunkRequest {
@@ -263,39 +294,43 @@ impl MediaByteSource {
         Ok(())
     }
 
-    /// 由页面线程在 `Document::fetch_media` 回调中交付一个分片或完整响应。
-    pub(crate) fn deliver_result(&self, chunk_idx: u64, result: LoadResult) {
+    /// 由页面线程在 `Document::fetch_media` 回调中交付一个分片或完整响应。`start` is the
+    /// offset the request asked from.
+    pub(crate) fn deliver_result(&self, chunk_idx: u64, start: u64, result: LoadResult) {
         let (lock, cvar) = &*self.state;
         let Ok(mut guard) = lock.lock() else {
             return;
         };
         guard.in_flight.remove(&chunk_idx);
-        if guard.cancelled {
+        // Cancelled, or a whole body already arrived (another chunk's request was answered with
+        // all of it): nothing to keep.
+        if guard.cancelled || guard.full.is_some() {
             cvar.notify_all();
             return;
         }
         let bytes = match result.body {
             Ok(bytes) if result.status == 0 || (200..300).contains(&result.status) => bytes,
             Ok(_) if result.status == 416 => {
-                // Range Not Satisfiable：若已拿到总长则视为 EOF，否则回报错。
-                if let Some((_, _, Some(total))) =
-                    header_value(&result.headers, "content-range").and_then(parse_content_range)
-                {
-                    guard.total_len = Some(total);
-                    cvar.notify_all();
-                    return;
-                }
-                guard.error = Some("HTTP 416 Range Not Satisfiable".into());
+                // Range Not Satisfiable: the resource ends at or before `start`.
+                let total = header_value(&result.headers, "content-range")
+                    .and_then(parse_content_range)
+                    .and_then(|(_, _, total)| total)
+                    .unwrap_or_else(|| guard.total_len.map_or(start, |t| t.min(start)));
+                guard.total_len = Some(total);
                 cvar.notify_all();
                 return;
             }
             Ok(_) => {
-                guard.error = Some(format!("HTTP {}", result.status));
+                guard
+                    .failed
+                    .insert(chunk_idx, format!("HTTP {}", result.status));
                 cvar.notify_all();
                 return;
             }
             Err(err) => {
-                guard.error = Some(format!("{} ({})", err.description, err.code));
+                guard
+                    .failed
+                    .insert(chunk_idx, format!("{} ({})", err.description, err.code));
                 cvar.notify_all();
                 return;
             }
@@ -306,14 +341,34 @@ impl MediaByteSource {
                 .or_else(|| header_value(&result.headers, "content-type").map(str::to_owned));
         }
         if result.status == 206 {
-            if let Some((_, _, total)) =
-                header_value(&result.headers, "content-range").and_then(parse_content_range)
-                && total.is_some()
-            {
-                guard.total_len = total;
+            let range =
+                header_value(&result.headers, "content-range").and_then(parse_content_range);
+            if let Some((_, _, Some(total))) = range {
+                guard.total_len = Some(total);
             }
             guard.seekable = true;
-            insert_chunk(&mut guard, chunk_idx, Arc::from(bytes));
+            // Where the body starts. A server may answer from another offset or with more than
+            // was asked (some ignore the end of a range): only the bytes of this chunk from
+            // `start` on are kept, so a chunk never holds more than `CHUNK_SIZE`.
+            let from = range.and_then(|(from, _, _)| from).unwrap_or(start);
+            let len = bytes.len() as u64;
+            if from > start || from + len <= start {
+                guard.failed.insert(
+                    chunk_idx,
+                    format!("HTTP 206 answered bytes {from}.. for a request from {start}"),
+                );
+                cvar.notify_all();
+                return;
+            }
+            let chunk_end = (chunk_idx + 1) * CHUNK_SIZE;
+            let skip = (start - from) as usize;
+            let keep = ((chunk_end - start) as usize).min(bytes.len() - skip);
+            append_chunk(
+                &mut guard,
+                chunk_idx,
+                start - chunk_idx * CHUNK_SIZE,
+                &bytes[skip..skip + keep],
+            );
         } else {
             // 200 OK 或本地协议返回完整体：直接驻留内存全随机可读。
             let len = bytes.len() as u64;
@@ -379,11 +434,12 @@ impl MediaFetchBroker {
             }
             let stream = req.stream;
             let chunk_idx = req.chunk_idx;
+            let start = req.range.0;
             document.fetch_media(
                 runtime,
                 &req.url,
                 Some(req.range),
-                Box::new(move |result| stream.deliver_result(chunk_idx, result)),
+                Box::new(move |result| stream.deliver_result(chunk_idx, start, result)),
             );
             dispatched = true;
         }
@@ -412,11 +468,17 @@ fn read_from_cache(
 ) -> Option<usize> {
     guard.clock = guard.clock.wrapping_add(1);
     let stamp = guard.clock;
+    let chunk_start = chunk_idx * CHUNK_SIZE;
+    let whole = guard.total_len.map_or(CHUNK_SIZE, |t| {
+        t.saturating_sub(chunk_start).min(CHUNK_SIZE)
+    });
     let chunk = guard.chunks.get_mut(&chunk_idx)?;
     chunk.last_use = stamp;
     let within = (offset % CHUNK_SIZE) as usize;
     if within >= chunk.bytes.len() {
-        return Some(0);
+        // Past what a server answered of this chunk: the end of the resource only if the chunk
+        // is whole, else the rest is asked for.
+        return ((chunk.bytes.len() as u64) >= whole).then_some(0);
     }
     let count = (chunk.bytes.len() - within).min(dst.len());
     dst[..count].copy_from_slice(&chunk.bytes[within..within + count]);
@@ -439,6 +501,22 @@ fn insert_chunk(guard: &mut StreamInner, chunk_idx: u64, bytes: Arc<[u8]>) {
             last_use: stamp,
         },
     );
+}
+
+/// Keeps `bytes`, which start `at` bytes into chunk `chunk_idx`: the whole chunk, or the rest of
+/// one a server answered in part. Bytes that do not continue what is held are dropped.
+fn append_chunk(guard: &mut StreamInner, chunk_idx: u64, at: u64, bytes: &[u8]) {
+    let held = guard
+        .chunks
+        .get(&chunk_idx)
+        .map(|chunk| Arc::clone(&chunk.bytes));
+    let joined: Arc<[u8]> = match held {
+        Some(held) if held.len() as u64 == at => held.iter().chain(bytes).copied().collect(),
+        Some(_) => return,
+        None if at == 0 => Arc::from(bytes),
+        None => return,
+    };
+    insert_chunk(guard, chunk_idx, joined);
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -608,5 +686,129 @@ mod tests {
         ));
         stop.store(true, Ordering::Relaxed);
         let _ = server_thread.join();
+    }
+
+    /// A remote source whose chunk requests the test answers itself, as a server would.
+    fn answered_source(
+        payload: Vec<u8>,
+        answer: impl Fn(&[u8], (u64, u64), usize) -> LoadResult + Send + 'static,
+        reads: impl FnOnce(MediaByteSource) + Send + 'static,
+    ) -> usize {
+        let (tx, rx) = mpsc::channel::<ChunkRequest>();
+        let source = MediaByteSource::open_remote(
+            "https://media.test/clip.mp4".into(),
+            tx,
+            Arc::new(Mutex::new(None)),
+        );
+        let reader_source = source.clone();
+        let reader = std::thread::spawn(move || reads(reader_source));
+        let mut asked = 0;
+        while !reader.is_finished() {
+            if let Ok(req) = rx.recv_timeout(Duration::from_millis(20)) {
+                let result = answer(&payload, req.range, asked);
+                asked += 1;
+                req.stream
+                    .deliver_result(req.chunk_idx, req.range.0, result);
+            }
+        }
+        reader.join().expect("the reads passed");
+        let held: usize = source
+            .state
+            .0
+            .lock()
+            .expect("lock")
+            .chunks
+            .values()
+            .map(|chunk| chunk.bytes.len())
+            .max()
+            .unwrap_or(0);
+        assert!(held as u64 <= CHUNK_SIZE, "a chunk holds {held} bytes");
+        asked
+    }
+
+    fn partial(payload: &[u8], from: usize, to: usize) -> LoadResult {
+        LoadResult {
+            status: 206,
+            url: "https://media.test/clip.mp4".parse().expect("url"),
+            mime: Some("video/mp4".into()),
+            headers: vec![(
+                "Content-Range".into(),
+                format!("bytes {from}-{}/{}", to - 1, payload.len()),
+            )],
+            body: Ok(payload[from..to].to_vec()),
+        }
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn a_range_answered_with_the_rest_of_the_file_keeps_one_chunk() {
+        let payload = pattern(3 * CHUNK_SIZE as usize);
+        let expected = payload[CHUNK_SIZE as usize + 7..CHUNK_SIZE as usize + 39].to_vec();
+        // The server honours the start of a range only, and sends everything after it.
+        answered_source(
+            payload,
+            |payload, (start, _), _| partial(payload, start as usize, payload.len()),
+            move |source| {
+                let mut buf = [0u8; 32];
+                assert_eq!(source.read_at(CHUNK_SIZE + 7, &mut buf).expect("read"), 32);
+                assert_eq!(buf.as_slice(), expected.as_slice());
+            },
+        );
+    }
+
+    #[test]
+    fn a_server_that_caps_ranges_is_asked_for_the_rest_of_the_chunk() {
+        let payload = pattern(CHUNK_SIZE as usize + 100);
+        let at = 100 * 1024;
+        let expected = payload[at..at + 16].to_vec();
+        // Every answer stops after 64 KiB.
+        let asked = answered_source(
+            payload,
+            |payload, (start, end), _| {
+                let to = (end as usize + 1).min(start as usize + 64 * 1024);
+                partial(payload, start as usize, to)
+            },
+            move |source| {
+                let mut buf = [0u8; 16];
+                assert_eq!(source.read_at(at as u64, &mut buf).expect("read"), 16);
+                assert_eq!(buf.as_slice(), expected.as_slice(), "not an early end");
+            },
+        );
+        assert_eq!(asked, 2, "the first 64 KiB, then the rest");
+    }
+
+    #[test]
+    fn a_failed_chunk_fails_one_read_and_the_next_read_asks_again() {
+        let payload = pattern(1000);
+        let expected = payload[..8].to_vec();
+        answered_source(
+            payload,
+            |payload, (start, end), asked| {
+                if asked == 0 {
+                    return LoadResult {
+                        status: 503,
+                        url: "https://media.test/clip.mp4".parse().expect("url"),
+                        mime: None,
+                        headers: Vec::new(),
+                        body: Ok(Vec::new()),
+                    };
+                }
+                partial(
+                    payload,
+                    start as usize,
+                    (end as usize + 1).min(payload.len()),
+                )
+            },
+            move |source| {
+                let mut buf = [0u8; 8];
+                let first = source.read_at(0, &mut buf);
+                assert!(first.is_err(), "the 503 fails this read: {first:?}");
+                assert_eq!(source.read_at(0, &mut buf).expect("retried"), 8);
+                assert_eq!(buf.as_slice(), expected.as_slice());
+            },
+        );
     }
 }
