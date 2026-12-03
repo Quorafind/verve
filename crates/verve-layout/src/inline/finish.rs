@@ -39,8 +39,9 @@ struct Align {
     gap: Gap,
 }
 
-/// The lines of an inline formatting context, laid out.
-pub(super) fn all(ifc: &Ifc, mut lines: Vec<Acc>, width: f32) -> InlineLayout {
+/// The lines of an inline formatting context, laid out. Without `geometry` the lines have their
+/// boxes and baselines but no fragments or span boxes: enough to tell how big they are.
+pub(super) fn all(ifc: &Ifc, mut lines: Vec<Acc>, width: f32, geometry: bool) -> InlineLayout {
     let clamped = clamp(ifc, &mut lines);
     let count = lines.len();
     let mut out: Vec<LineBox> = Vec::with_capacity(count);
@@ -49,7 +50,7 @@ pub(super) fn all(ifc: &Ifc, mut lines: Vec<Acc>, width: f32) -> InlineLayout {
     for (at, acc) in lines.into_iter().enumerate() {
         let last = at + 1 == count;
         let ellipsis = clamped && last;
-        let (line, end) = one(ifc, acc, width, y, (last, ellipsis));
+        let (line, end) = one(ifc, acc, width, y, (last, ellipsis), geometry);
         y += line.rect.height;
         reach = reach.max(end);
         out.push(line);
@@ -82,6 +83,7 @@ fn one(
     width: f32,
     y: f32,
     (last, clamped): (bool, bool),
+    geometry: bool,
 ) -> (LineBox, f32) {
     let start = start_of(ifc, &acc, width);
     trim(ifc, &mut acc, start, width);
@@ -109,8 +111,10 @@ fn one(
         fragments: Vec::new(),
         spans: Vec::new(),
     };
-    place.fragments(&acc, &widths, &align, &solved, &mut line);
-    place.spans(&acc, &widths, &solved, end, &mut line);
+    if geometry {
+        place.fragments(&acc, &widths, &align, &solved, &mut line);
+        place.spans(&acc, &widths, &solved, end, &mut line);
+    }
     (line, end)
 }
 

@@ -192,7 +192,12 @@ pub(crate) struct Ifc {
     pub(super) chunks: Vec<Chunk>,
     /// The content size of a form control, which it measures as whatever its text is.
     pub(crate) intrinsic: [Option<f32>; 2],
-    laid: HashMap<u32, Arc<InlineLayout>>,
+    /// The width and height of the lines at each content width measured, by the width's bits.
+    /// Taffy asks for many widths while it sizes columns and tracks, and wants only the size.
+    sizes: HashMap<u32, [f32; 2]>,
+    /// The lines last laid out in full, with their glyphs, and the bits of the width they were
+    /// laid out at: the block's own, which the box tree keeps.
+    laid: Option<(u32, Arc<InlineLayout>)>,
     min: Option<f32>,
     max: Option<f32>,
 }
@@ -223,7 +228,8 @@ impl Ifc {
             measurer,
             chunks,
             intrinsic: [None; 2],
-            laid: HashMap::new(),
+            sizes: HashMap::new(),
+            laid: None,
             min: None,
             max: None,
         }
@@ -241,15 +247,36 @@ impl Ifc {
     /// The lines at a content width of `width`; `f32::INFINITY` lays out without wrapping.
     pub(crate) fn layout(&mut self, width: f32) -> Arc<InlineLayout> {
         let key = width.to_bits();
-        if let Some(found) = self.laid.get(&key) {
+        if let Some((at, found)) = &self.laid
+            && *at == key
+        {
             return found.clone();
         }
-        let made = Arc::new(super::lines::build(self, width));
-        if self.laid.len() > 16 {
-            self.laid.clear();
-        }
-        self.laid.insert(key, made.clone());
+        let made = Arc::new(super::lines::build(self, width, true));
+        self.note_size(key, &made);
+        self.laid = Some((key, made.clone()));
         made
+    }
+
+    /// How wide and high the lines are at a content width of `width`. Only the lines laid out
+    /// last keep their glyphs: on a long page the ones of every width a table tried took
+    /// several times what the page shows.
+    fn size(&mut self, width: f32) -> [f32; 2] {
+        let key = width.to_bits();
+        if let Some(found) = self.sizes.get(&key) {
+            return *found;
+        }
+        let made = super::lines::build(self, width, false);
+        self.note_size(key, &made)
+    }
+
+    fn note_size(&mut self, key: u32, made: &InlineLayout) -> [f32; 2] {
+        if self.sizes.len() >= 64 {
+            self.sizes.clear();
+        }
+        let size = [made.width, made.height];
+        self.sizes.insert(key, size);
+        size
     }
 
     /// The width of the longest line when nothing wraps but forced breaks.
@@ -257,7 +284,7 @@ impl Ifc {
         if let Some(width) = self.max {
             return width;
         }
-        let width = self.layout(f32::INFINITY).width;
+        let width = self.size(f32::INFINITY)[0];
         self.max = Some(width);
         width
     }
@@ -284,7 +311,8 @@ impl Ifc {
         if same {
             return false;
         }
-        self.laid.clear();
+        self.sizes.clear();
+        self.laid = None;
         self.min = None;
         self.max = None;
         true
@@ -329,7 +357,7 @@ impl Ifc {
         let height = known.height.or(self.intrinsic[1]).unwrap_or_else(|| {
             // A line box wider than the room is still laid out as wide as it is: only an
             // unbounded width makes the lines not wrap.
-            self.layout(layout_width).height
+            self.size(layout_width)[1]
         });
         Size { width, height }
     }
