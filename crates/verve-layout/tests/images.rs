@@ -577,3 +577,90 @@ fn audio_controls_defaults_to_300x54_and_emits_media_bar_control() {
         assert!(has_video_bar, "<video controls> should emit MediaBar");
     });
 }
+
+#[test]
+fn inline_svg_fills_definite_container_and_respects_viewbox_ratio() {
+    on_page(|| {
+        let page = page(
+            r#"
+            <a id="btn" style="display:inline-block;width:40px;height:40px;padding:8px;box-sizing:border-box">
+                <svg id="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg>
+            </a>
+            <div style="width:200px"><svg id="resp" viewBox="0 0 100 50"></svg></div>
+            <svg id="one_w" viewBox="0 0 48 24" style="width:40px"></svg>
+            <svg id="one_h" viewBox="0 0 48 24" style="height:20px"></svg>
+            <div style="width:100px;height:60px"><svg id="pct" width="50%" height="100%" viewBox="0 0 24 24"></svg></div>
+            "#,
+        );
+        assert_eq!(page.rect("icon")[2..], [24., 24.]);
+        assert_eq!(page.rect("resp")[2..], [200., 100.]);
+        assert_eq!(page.rect("one_w")[2..], [40., 20.]);
+        assert_eq!(page.rect("one_h")[2..], [40., 20.]);
+        assert_eq!(page.rect("pct")[2..], [50., 60.]);
+    });
+}
+
+#[test]
+fn audio_ignores_html_dimension_attrs_and_media_bar_shows_requested_state() {
+    on_page(|| {
+        let mut page = page(
+            r#"
+            <audio id="a1" controls width="500" height="200"></audio>
+            <audio id="a2" controls style="width:400px;height:80px"></audio>
+            <video id="v" controls width="240" height="120" src="clip.mp4"></video>
+            "#,
+        );
+        assert_eq!(page.rect("a1")[2..], [300., 54.]);
+        assert_eq!(page.rect("a2")[2..], [400., 80.]);
+
+        let cmds = page.document.take_media_commands();
+        let load = cmds.into_iter().next().expect("video load");
+        page.document
+            .media_update(
+                &mut page.runtime,
+                load.node,
+                load.generation,
+                verve_dom::MediaUpdate::Metadata {
+                    duration: 10.,
+                    width: 240,
+                    height: 120,
+                    seekable: true,
+                },
+            )
+            .expect("metadata");
+        page.document
+            .media_update(
+                &mut page.runtime,
+                load.node,
+                load.generation,
+                verve_dom::MediaUpdate::FrameReady,
+            )
+            .expect("frame ready");
+        // 发起静音播放与 seek，但故意不回执 Playing/Seeked，验证控制条展示的是请求态。
+        page.runtime
+            .eval("const v = document.getElementById('v'); v.muted = true; v.play(); v.currentTime = 3;")
+            .expect("request play and seek");
+        page.runtime.run_microtasks();
+        let update = page.document.update();
+        page.engine.update(&update.snapshot, &update.changes);
+        let bar = page
+            .engine
+            .display_list()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                PaintItem::Control {
+                    node,
+                    kind: verve_layout::ControlKind::MediaBar(bar),
+                    ..
+                } if *node == load.node => Some(*bar),
+                _ => None,
+            })
+            .expect("video media bar");
+        assert!(!bar.paused, "bar should reflect pending play request");
+        assert!(
+            (bar.current_time - 3.).abs() < 1e-6,
+            "bar should reflect pending seek"
+        );
+    });
+}

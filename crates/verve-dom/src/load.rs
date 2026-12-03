@@ -662,7 +662,7 @@ impl Document {
                     state.addresses = vec![url.to_string()];
                     state.set_url(url);
                 }
-                self.begin(&net::decoded_text(&bytes));
+                self.begin(&net::decoded_text_for(&bytes, result.mime.as_deref(), true));
             }
         }
     }

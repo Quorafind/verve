@@ -70,7 +70,20 @@ impl Painter<'_> {
             controls::field_selection(self.text.snapshot, tree.boxes[owner].node, &layout)
         });
         let selected = own.as_ref().or_else(|| self.text.selection.get(&index));
+        let owner_paint = &tree.boxes[owner].props.paint;
+        let text_clip_fills = if owner_paint.clip_text {
+            let owner_rect = self.placed.paint_rect[owner];
+            let fills = owner_paint.fills(
+                [owner_rect.width, owner_rect.height],
+                self.laid.padding[owner],
+                &mut self.rasters,
+            );
+            (!fills.is_empty()).then_some((owner_rect, fills))
+        } else {
+            None
+        };
         let mut opened = false;
+        let mut pushed_text_clip = false;
         let clipped = clips_in_frame(&around).next().is_some();
         for line in &layout.lines {
             if clipped && !reaches(line, origin, &around) {
@@ -79,6 +92,13 @@ impl Painter<'_> {
             if !opened {
                 self.enter(&wanted);
                 opened = true;
+                if let Some((bounds, fills)) = &text_clip_fills {
+                    self.items.push(PaintItem::PushTextClip {
+                        bounds: *bounds,
+                        fills: fills.clone(),
+                    });
+                    pushed_text_clip = true;
+                }
             }
             for span in &line.spans {
                 if let Some(paint) = &span.paint {
@@ -96,6 +116,9 @@ impl Painter<'_> {
                     self.glyphs(text, origin);
                 }
             }
+        }
+        if pushed_text_clip {
+            self.items.push(PaintItem::PopTextClip);
         }
         self.text_field(index, &wanted);
         self.editable_caret(index, Some(&wanted));
@@ -191,6 +214,7 @@ impl Painter<'_> {
             node: 0,
             bounds,
             radii: [0.; 4],
+            radii_y: None,
             background: vec![Fill::Color(SELECTION)],
             border: Border::NONE,
             shadows: Vec::new(),
@@ -341,6 +365,7 @@ fn span_box(span: &SpanBox, paint: &SpanPaint, origin: [f32; 2]) -> PaintItem {
         node: span.node,
         bounds: shifted(span.rect, origin),
         radii,
+        radii_y: None,
         background,
         border,
         shadows: Vec::new(),

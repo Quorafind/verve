@@ -368,7 +368,10 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
     // `-webkit-mask-*` names the same properties as `mask-*` (Chromium shares their computed values).
     let key = key
         .strip_prefix("-webkit-")
-        .filter(|rest| rest.starts_with("mask"))
+        .filter(|rest| {
+            rest.starts_with("mask")
+                || matches!(*rest, "background-clip" | "backdrop-filter" | "clip-path")
+        })
         .unwrap_or(key);
     // A longhand declared after a shorthand with a `var()` in it is not for that shorthand to
     // set again when the `var()` is read.
@@ -800,6 +803,8 @@ aside, header, footer, nav, main, form, fieldset, figure, figcaption, address, d
 hr, legend, menu, dir, dialog, search, hgroup, center, optgroup { display: block }
 head, script, style, template, title, meta, link, base, noscript, datalist, param, area { display: none }
 [hidden] { display: none }
+dialog:not([open]) { display: none }
+dialog:modal { position: fixed; inset: 0; margin: auto; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em) }
 li { display: list-item }
 table { display: table; border-collapse: separate; border-spacing: 2px; text-align: initial }
 caption { display: table-caption; text-align: center }

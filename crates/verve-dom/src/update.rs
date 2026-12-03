@@ -115,6 +115,7 @@ impl Document {
             image_sources: state.images.sources(),
             base_url: state.base_url().to_string(),
             pseudo: view.computed.pseudo().clone(),
+            scroll_animations: Arc::new(state.animations.scroll_animations()),
         }))
     }
 }

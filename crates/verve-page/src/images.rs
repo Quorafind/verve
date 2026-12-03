@@ -830,6 +830,7 @@ mod tests {
                     bounds: verve_dom::Rect::new(0., 0., 1., 1.),
                     scrolls: Vec::new(),
                     layers: vec![layer],
+                    clip_shape: None,
                 })),
                 PaintItem::PopMask,
             ]

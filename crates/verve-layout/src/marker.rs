@@ -279,6 +279,7 @@ impl Bullet {
                     node,
                     bounds: Rect::new(left, top + row as f32, width, 1.),
                     radii: [0.; 4],
+                    radii_y: None,
                     background: vec![Fill::Color(color)],
                     border: Border::NONE,
                     shadows: Vec::new(),
@@ -295,6 +296,7 @@ impl Bullet {
                 node,
                 bounds: Rect::new(x - 0.5, top - 0.5, side + 1., side + 1.),
                 radii: [side / 2. + 0.5; 4],
+                radii_y: None,
                 background: Vec::new(),
                 border: Border {
                     widths: [1.; 4],
@@ -311,6 +313,7 @@ impl Bullet {
                 } else {
                     0.
                 }; 4],
+                radii_y: None,
                 background: vec![Fill::Color(color)],
                 border: Border::NONE,
                 shadows: Vec::new(),

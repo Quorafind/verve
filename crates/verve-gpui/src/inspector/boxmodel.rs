@@ -276,6 +276,7 @@ mod tests {
             node: div,
             bounds: Rect::new(28., 18., 100., 50.),
             radii: [0.; 4],
+            radii_y: None,
             background: Vec::new(),
             border,
             shadows: Vec::new(),

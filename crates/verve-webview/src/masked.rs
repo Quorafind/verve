@@ -9,9 +9,9 @@
 
 use std::sync::Arc;
 
-use tiny_skia::Pixmap;
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 use verve_dom::Rect;
-use verve_layout::{Composite, DisplayList, ImageTable};
+use verve_layout::{ClipPathShape, Composite, DisplayList, FilterOp, ImageTable};
 use verve_page::VideoFrameTable;
 
 use crate::plan::{Command, MaskPlan, MaskPlanLayer, Shape};
@@ -49,7 +49,7 @@ pub(crate) fn bake(
     scale: f32,
 ) -> Option<Baked> {
     let (x, y, width, height) = device_rect(mask.bounds, scale)?;
-    if mask.layers.is_empty() {
+    if mask.layers.is_empty() && mask.clip_shape.is_none() {
         return None;
     }
     let mut covered = Painter::over(Pixmap::new(width, height)?, list, images, videos);
@@ -66,6 +66,17 @@ pub(crate) fn bake(
                 .into_iter()
                 .zip(below)
                 .map(|(above, below)| combine(layer.composite, above, below))
+                .collect(),
+        });
+    }
+    if let Some(shape) = &mask.clip_shape {
+        let shape_cov = rasterize_clip_shape(shape, mask.bounds, (x, y, width, height), scale)?;
+        under = Some(match under {
+            None => shape_cov,
+            Some(below) => shape_cov
+                .into_iter()
+                .zip(below)
+                .map(|(a, b)| a * b)
                 .collect(),
         });
     }
@@ -112,7 +123,7 @@ fn combine(how: Composite, above: f32, below: f32) -> f32 {
 
 /// `commands` with their places moved to a picture whose top left is `(x, y)` device pixels at
 /// `scale`. Text is left out: the software painter does not draw it.
-fn moved_all(commands: &[Command], origin: (i32, i32), scale: f32) -> Vec<Command> {
+pub(crate) fn moved_all(commands: &[Command], origin: (i32, i32), scale: f32) -> Vec<Command> {
     commands
         .iter()
         .filter_map(|command| moved(command, origin, scale))
@@ -126,51 +137,21 @@ fn moved(command: &Command, (x, y): (i32, i32), k: f32) -> Option<Command> {
         k,
     };
     let mut shape = command.shape.clone();
-    match &mut shape {
-        Shape::Glyphs { .. } => return None,
-        Shape::Shadow {
-            bounds,
-            radii,
-            offset,
-            blur,
-            spread,
-            ..
-        } => {
-            *offset = offset.map(|v| v * k);
-            (*blur, *spread) = (*blur * k, *spread * k);
-            to.place(bounds, Some(radii));
-        }
-        Shape::Fill { bounds, radii, .. } | Shape::Border { bounds, radii, .. } => {
-            to.place(bounds, Some(radii))
-        }
-        Shape::Picture {
-            bounds,
-            visible,
-            radii,
-            ..
-        }
-        | Shape::Video {
-            bounds,
-            visible,
-            radii,
-            ..
-        } => {
-            to.place(visible, Some(radii));
-            to.place(bounds, None);
-        }
-        Shape::Decoration { bounds, .. } | Shape::Caret { bounds, .. } => {
-            to.place(bounds, None);
-        }
-        Shape::MaskBegin(plan) => *plan = Arc::new(to.mask(plan)),
-        Shape::MaskEnd => {}
-    }
-    if let Shape::Border { widths, .. } = &mut shape {
-        *widths = widths.map(|w| w * k);
+    if !to.move_shape(&mut shape) {
+        return None;
     }
     Some(Command {
         clip: command.clip.as_ref().map(|clip| to.rect(clip)),
         shape,
     })
+}
+
+fn move_transform(m: &mut [f32; 6], tx: f32, ty: f32, k: f32) {
+    // p' = k*p - (tx, ty) => M' = T(-tx,-ty) * S(k) * M * S(1/k) * T(tx,ty)
+    let [a, b, c, d, e, f] = *m;
+    let new_e = a * tx + c * ty + e * k - tx;
+    let new_f = b * tx + d * ty + f * k - ty;
+    *m = [a, b, c, d, new_e, new_f];
 }
 
 /// A move to a picture's top left, then a scale.
@@ -181,6 +162,104 @@ struct Move {
 }
 
 impl Move {
+    fn move_shape(&self, shape: &mut Shape) -> bool {
+        let k = self.k;
+        match shape {
+            Shape::Glyphs { .. } => return false,
+            Shape::Shadow { .. }
+            | Shape::Fill { .. }
+            | Shape::Border { .. }
+            | Shape::EllipticalFill { .. }
+            | Shape::BorderImage { .. } => self.move_box_shape(shape),
+            Shape::BackdropFilter {
+                bounds,
+                radii,
+                filters,
+            } => {
+                self.place(bounds, Some(radii));
+                scale_filters(filters, k);
+            }
+            Shape::TransformBegin(m) => move_transform(m, self.x, self.y, k),
+            Shape::FilterBegin { bounds, filters } => {
+                self.place(bounds, None);
+                scale_filters(filters, k);
+            }
+            Shape::Picture {
+                bounds,
+                visible,
+                radii,
+                ..
+            }
+            | Shape::Video {
+                bounds,
+                visible,
+                radii,
+                ..
+            } => {
+                self.place(visible, Some(radii));
+                self.place(bounds, None);
+            }
+            Shape::Decoration { bounds, .. } | Shape::Caret { bounds, .. } => {
+                self.place(bounds, None);
+            }
+            Shape::MaskBegin(plan) => *plan = Arc::new(self.mask(plan)),
+            Shape::TransformEnd
+            | Shape::BlendBegin(_)
+            | Shape::BlendEnd
+            | Shape::FilterEnd
+            | Shape::MaskEnd => {}
+        }
+        true
+    }
+
+    fn move_box_shape(&self, shape: &mut Shape) {
+        let k = self.k;
+        match shape {
+            Shape::Shadow {
+                bounds,
+                radii,
+                offset,
+                blur,
+                spread,
+                ..
+            } => {
+                *offset = offset.map(|v| v * k);
+                (*blur, *spread) = (*blur * k, *spread * k);
+                self.place(bounds, Some(radii));
+            }
+            Shape::Fill { bounds, radii, .. } => self.place(bounds, Some(radii)),
+            Shape::Border {
+                bounds,
+                radii,
+                widths,
+                ..
+            } => {
+                self.place(bounds, Some(radii));
+                *widths = widths.map(|w| w * k);
+            }
+            Shape::EllipticalFill {
+                bounds,
+                radii_x,
+                radii_y,
+                ..
+            } => {
+                self.place(bounds, Some(radii_x));
+                *radii_y = radii_y.map(|r| r * k);
+            }
+            Shape::BorderImage {
+                bounds,
+                widths,
+                slice,
+                ..
+            } => {
+                self.place(bounds, None);
+                *widths = widths.map(|w| w * k);
+                *slice = slice.map(|s| s * k);
+            }
+            _ => {}
+        }
+    }
+
     fn rect(&self, r: &Rect) -> Rect {
         Rect::new(
             r.x * self.k - self.x,
@@ -209,8 +288,252 @@ impl Move {
                     luminance: layer.luminance,
                 })
                 .collect(),
+            clip_shape: plan
+                .clip_shape
+                .as_ref()
+                .map(|s| scale_clip_shape(s, self.k)),
         }
     }
+}
+
+fn scale_filters(filters: &mut [FilterOp], k: f32) {
+    for op in filters {
+        match op {
+            FilterOp::Blur(r) => *r *= k,
+            FilterOp::DropShadow { offset, blur, .. } => {
+                offset[0] *= k;
+                offset[1] *= k;
+                *blur *= k;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scale_clip_shape(shape: &ClipPathShape, k: f32) -> ClipPathShape {
+    match shape {
+        ClipPathShape::Polygon { even_odd, points } => ClipPathShape::Polygon {
+            even_odd: *even_odd,
+            points: points.iter().map(|[x, y]| [x * k, y * k]).collect(),
+        },
+        ClipPathShape::Circle { cx, cy, r } => ClipPathShape::Circle {
+            cx: cx * k,
+            cy: cy * k,
+            r: r * k,
+        },
+        ClipPathShape::Ellipse { cx, cy, rx, ry } => ClipPathShape::Ellipse {
+            cx: cx * k,
+            cy: cy * k,
+            rx: rx * k,
+            ry: ry * k,
+        },
+        ClipPathShape::Path { even_odd, d } => ClipPathShape::Path {
+            even_odd: *even_odd,
+            d: d.clone(),
+        },
+    }
+}
+
+fn rasterize_clip_shape(
+    shape: &ClipPathShape,
+    bounds: Rect,
+    (x, y, width, height): (i32, i32, u32, u32),
+    scale: f32,
+) -> Option<Vec<f32>> {
+    let mut pixmap = Pixmap::new(width, height)?;
+    let (path, rule) = match shape {
+        ClipPathShape::Polygon { even_odd, points } => {
+            let mut pb = PathBuilder::new();
+            let Some((first, rest)) = points.split_first() else {
+                return Some(vec![0.; (width * height) as usize]);
+            };
+            pb.move_to(first[0], first[1]);
+            for pt in rest {
+                pb.line_to(pt[0], pt[1]);
+            }
+            pb.close();
+            (
+                pb.finish()?,
+                if *even_odd {
+                    FillRule::EvenOdd
+                } else {
+                    FillRule::Winding
+                },
+            )
+        }
+        ClipPathShape::Circle { cx, cy, r } => {
+            if *r <= 0. {
+                return Some(vec![0.; (width * height) as usize]);
+            }
+            (PathBuilder::from_circle(*cx, *cy, *r)?, FillRule::Winding)
+        }
+        ClipPathShape::Ellipse { cx, cy, rx, ry } => {
+            if *rx <= 0. || *ry <= 0. {
+                return Some(vec![0.; (width * height) as usize]);
+            }
+            let oval = tiny_skia::Rect::from_xywh(cx - rx, cy - ry, rx * 2., ry * 2.)?;
+            (PathBuilder::from_oval(oval)?, FillRule::Winding)
+        }
+        ClipPathShape::Path { even_odd, d } => (
+            parse_svg_path(d)?,
+            if *even_odd {
+                FillRule::EvenOdd
+            } else {
+                FillRule::Winding
+            },
+        ),
+    };
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    paint.set_color(Color::WHITE);
+    let transform = Transform::from_scale(scale, scale)
+        .post_translate(bounds.x * scale - x as f32, bounds.y * scale - y as f32);
+    pixmap.fill_path(&path, &paint, rule, transform, None);
+    Some(coverage(&pixmap, false))
+}
+
+fn skip_svg_sep(bytes: &[u8], idx: &mut usize) {
+    while *idx < bytes.len() && (bytes[*idx].is_ascii_whitespace() || bytes[*idx] == b',') {
+        *idx += 1;
+    }
+}
+
+fn read_svg_num(d: &str, idx: &mut usize) -> Option<f32> {
+    let bytes = d.as_bytes();
+    skip_svg_sep(bytes, idx);
+    let start = *idx;
+    if *idx < bytes.len() && matches!(bytes[*idx], b'+' | b'-') {
+        *idx += 1;
+    }
+    let mut dot = false;
+    while *idx < bytes.len() {
+        match bytes[*idx] {
+            b'0'..=b'9' => *idx += 1,
+            b'.' if !dot => {
+                dot = true;
+                *idx += 1;
+            }
+            b'e' | b'E' => {
+                *idx += 1;
+                if *idx < bytes.len() && matches!(bytes[*idx], b'+' | b'-') {
+                    *idx += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    (*idx > start)
+        .then(|| d[start..*idx].parse::<f32>().ok())
+        .flatten()
+}
+
+fn apply_svg_curve(
+    pb: &mut PathBuilder,
+    cmd: u8,
+    d: &str,
+    i: &mut usize,
+    cur: &mut (f32, f32),
+) -> bool {
+    let rel = cmd.is_ascii_lowercase();
+    let (ox, oy) = if rel { *cur } else { (0., 0.) };
+    if matches!(cmd, b'C' | b'c') {
+        let Some(v) = (0..6)
+            .map(|_| read_svg_num(d, i))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        pb.cubic_to(
+            ox + v[0],
+            oy + v[1],
+            ox + v[2],
+            oy + v[3],
+            ox + v[4],
+            oy + v[5],
+        );
+        *cur = (ox + v[4], oy + v[5]);
+        return true;
+    }
+    let Some(v) = (0..4)
+        .map(|_| read_svg_num(d, i))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    pb.quad_to(ox + v[0], oy + v[1], ox + v[2], oy + v[3]);
+    *cur = (ox + v[2], oy + v[3]);
+    true
+}
+
+/// Parses basic SVG path commands (`M/m/L/l/H/h/V/v/C/c/Q/q/Z/z`) into a `tiny_skia::Path`.
+fn parse_svg_path(d: &str) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    let bytes = d.as_bytes();
+    let (mut i, mut cmd) = (0usize, b'M');
+    let (mut cur, mut start) = ((0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32));
+    while i < bytes.len() {
+        skip_svg_sep(bytes, &mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i].is_ascii_alphabetic() {
+            cmd = bytes[i];
+            i += 1;
+        }
+        match cmd {
+            b'M' | b'm' => {
+                let (Some(x), Some(y)) = (read_svg_num(d, &mut i), read_svg_num(d, &mut i)) else {
+                    break;
+                };
+                cur = if cmd == b'm' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
+                start = cur;
+                pb.move_to(cur.0, cur.1);
+                cmd = if cmd == b'm' { b'l' } else { b'L' };
+            }
+            b'L' | b'l' => {
+                let (Some(x), Some(y)) = (read_svg_num(d, &mut i), read_svg_num(d, &mut i)) else {
+                    break;
+                };
+                cur = if cmd == b'l' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
+                pb.line_to(cur.0, cur.1);
+            }
+            b'H' | b'h' => {
+                let Some(x) = read_svg_num(d, &mut i) else {
+                    break;
+                };
+                cur.0 = if cmd == b'h' { cur.0 + x } else { x };
+                pb.line_to(cur.0, cur.1);
+            }
+            b'V' | b'v' => {
+                let Some(y) = read_svg_num(d, &mut i) else {
+                    break;
+                };
+                cur.1 = if cmd == b'v' { cur.1 + y } else { y };
+                pb.line_to(cur.0, cur.1);
+            }
+            b'C' | b'c' | b'Q' | b'q' => {
+                if !apply_svg_curve(&mut pb, cmd, d, &mut i, &mut cur) {
+                    break;
+                }
+            }
+            b'Z' | b'z' => {
+                pb.close();
+                cur = start;
+            }
+            _ => break,
+        }
+    }
+    pb.finish()
 }
 
 /// The commands of the group that begins at `commands[0]` (a [`Shape::MaskBegin`]): how many there

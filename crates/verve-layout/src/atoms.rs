@@ -18,7 +18,7 @@ use taffy::{
 
 use crate::inline::{Atom, Fragment, Ifc, RoomFit};
 use crate::layout_tree::LayoutTree;
-use crate::props::{BaselineRule, Display};
+use crate::props::{BaselineRule, Display, Follow, default_svg_box};
 use crate::tree::BoxTree;
 
 /// Classifies one box's width determinacy (`is_definite`) and how its inline leaf resolves
@@ -91,8 +91,11 @@ pub(crate) fn has_percentages(style: &taffy::Style) -> bool {
     let relative =
         |value: CompactLength| value.tag() == CompactLength::PERCENT_TAG || value.is_calc();
     relative(style.size.width.into_raw())
+        || relative(style.size.height.into_raw())
         || relative(style.min_size.width.into_raw())
+        || relative(style.min_size.height.into_raw())
         || relative(style.max_size.width.into_raw())
+        || relative(style.max_size.height.into_raw())
         || [
             style.padding.left,
             style.padding.right,
@@ -112,17 +115,27 @@ pub(crate) fn has_percentages(style: &taffy::Style) -> bool {
 }
 
 /// Makes the percentages and deferred `calc()` values of a box's width, margins and padding
-/// lengths of `basis`, the width of the content of the block the box is in. Heights are left
-/// alone: a percentage height of a block whose height is not known is `auto`, as taffy takes it.
-fn resolve_percentages(taffy: &LayoutTree<Ifc>, style: &mut taffy::Style, basis: f32) {
-    let dimension = |value: &mut Dimension| {
-        if let Some(px) = taffy.resolve_relative_compact(value.into_raw(), basis) {
+/// lengths of `basis`, the width of the content of the block the box is in, and resolves height
+/// percentages when the enclosing block has a definite content height (`basis_h`).
+fn resolve_percentages(
+    taffy: &LayoutTree<Ifc>,
+    style: &mut taffy::Style,
+    basis: f32,
+    basis_h: Option<f32>,
+) {
+    let dimension = |value: &mut Dimension, b: f32| {
+        if let Some(px) = taffy.resolve_relative_compact(value.into_raw(), b) {
             *value = Dimension::length(px);
         }
     };
-    dimension(&mut style.size.width);
-    dimension(&mut style.min_size.width);
-    dimension(&mut style.max_size.width);
+    dimension(&mut style.size.width, basis);
+    dimension(&mut style.min_size.width, basis);
+    dimension(&mut style.max_size.width, basis);
+    if let Some(bh) = basis_h {
+        dimension(&mut style.size.height, bh);
+        dimension(&mut style.min_size.height, bh);
+        dimension(&mut style.max_size.height, bh);
+    }
     let pad = |value: &mut LengthPercentage| {
         if let Some(px) = taffy.resolve_relative_compact(value.into_raw(), basis) {
             *value = LengthPercentage::length(px);
@@ -379,11 +392,11 @@ impl BoxTree {
             // (an edit inside it marks its root) and it is offered the room it was sized for, its
             // size is the one it has.
             let clean = self.taffy.dirty(node).is_ok_and(|dirty| !dirty);
-            if clean && self.atom_sized[at] == Some(before.avail) {
+            if clean && self.atom_sized[at] == Some((before.avail, before.avail_h)) {
                 continue;
             }
             let sized = self.size_atom(node, box_index, before.clone(), &mut known[at]);
-            self.atom_sized[at] = Some(before.avail);
+            self.atom_sized[at] = Some((before.avail, before.avail_h));
             let changed = self
                 .taffy
                 .get_node_context_mut(holder_node)
@@ -410,18 +423,39 @@ impl BoxTree {
         known: &mut Option<(f32, f32)>,
     ) -> Atom {
         let original = self.taffy.style(node).ok().cloned();
-        let fixed = original
-            .as_ref()
-            .is_some_and(|style| !has_percentages(style) && !self.holds_atoms(box_index));
+        let follow = self.boxes[box_index].props.follow;
+        let fixed = follow == Follow::Nothing
+            && original
+                .as_ref()
+                .is_some_and(|style| !has_percentages(style) && !self.holds_atoms(box_index));
         // Only a style that has percentages is changed, and put back: setting a style makes the
         // box dirty, and a box that was not touched is left clean.
-        let resolved = match (&original, atom.avail) {
-            (Some(style), Some(avail)) => {
-                let mut resolved = style.clone();
-                resolve_percentages(&self.taffy, &mut resolved, avail);
-                (resolved != *style).then_some(resolved)
+        let resolved = if let (Some(style), Follow::SvgAuto(ratio)) = (&original, follow) {
+            let mut resolved = style.clone();
+            let [w, h] = match (
+                atom.avail.filter(|w| *w > SAME),
+                atom.avail_h.filter(|h| *h > SAME),
+            ) {
+                (Some(w), Some(h)) => [w, h],
+                (Some(w), None) => [w, w / ratio],
+                (None, Some(h)) => [h * ratio, h],
+                (None, None) => default_svg_box(ratio),
+            };
+            resolved.size.width = Dimension::length(w);
+            resolved.size.height = Dimension::length(h);
+            if let Some(avail) = atom.avail {
+                resolve_percentages(&self.taffy, &mut resolved, avail, atom.avail_h);
             }
-            _ => None,
+            (resolved != *style).then_some(resolved)
+        } else {
+            match (&original, atom.avail) {
+                (Some(style), Some(avail)) => {
+                    let mut resolved = style.clone();
+                    resolve_percentages(&self.taffy, &mut resolved, avail, atom.avail_h);
+                    (resolved != *style).then_some(resolved)
+                }
+                _ => None,
+            }
         };
         let changed = resolved.is_some();
         if let Some(resolved) = resolved {
@@ -491,6 +525,23 @@ impl BoxTree {
         (layout.size.width - border.left - border.right - padding.left - padding.right).max(0.)
     }
 
+    /// The definite content height of `index`, if its style gives it a definite height.
+    fn definite_content_height(&self, index: usize) -> Option<f32> {
+        let style = self.taffy.style(self.boxes[index].taffy).ok()?;
+        let has_definite_h = !style.size.height.is_auto()
+            || (style.position == taffy::Position::Absolute
+                && !style.inset.top.is_auto()
+                && !style.inset.bottom.is_auto());
+        if !has_definite_h {
+            return None;
+        }
+        let layout = self.taffy.layout(self.boxes[index].taffy).ok()?;
+        let (border, padding) = (layout.border, layout.padding);
+        let h = (layout.size.height - border.top - border.bottom - padding.top - padding.bottom)
+            .max(0.);
+        (h > SAME).then_some(h)
+    }
+
     /// The distance from the top of a box's border box to the baseline of its last line: an
     /// atomic inline sits on it. `None` for a box with no line in flow, and for one that clips
     /// (its bottom margin edge is its baseline then).
@@ -553,6 +604,7 @@ impl BoxTree {
         for at in 0..self.atoms.len() {
             let (holder, slot) = (self.atoms[at].holder, self.atoms[at].slot);
             let width = self.content_width(holder);
+            let height = self.definite_content_height(holder);
             let node = self.boxes[holder].taffy;
             let Some(ifc) = self.taffy.get_node_context_mut(node) else {
                 continue;
@@ -560,6 +612,15 @@ impl BoxTree {
             let atom = &mut ifc.atoms[slot];
             if atom.avail.is_none_or(|known| (known - width).abs() > SAME) {
                 atom.avail = Some(width);
+                changed = true;
+            }
+            let h_differs = match (atom.avail_h, height) {
+                (Some(a), Some(b)) => (a - b).abs() > SAME,
+                (None, None) => false,
+                _ => true,
+            };
+            if h_differs {
+                atom.avail_h = height;
                 changed = true;
             }
         }

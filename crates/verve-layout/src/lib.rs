@@ -14,6 +14,7 @@ mod chunks;
 mod controls;
 mod display_list;
 mod edit;
+mod effects;
 mod engine;
 mod engine_helpers;
 mod engine_paint;
@@ -36,6 +37,7 @@ mod paint;
 mod paint_style;
 mod place;
 mod props;
+mod props_anchor;
 mod replaced;
 mod shadow;
 mod shaping;
@@ -55,6 +57,7 @@ pub use display_list::{
     ResolvedScroller, Rgba, Shadow, VectorSpec,
 };
 pub use edit::Edits;
+pub use effects::{BlendMode, BorderImageRepeat, ClipPathShape, FilterOp};
 pub use engine::LayoutEngine;
 pub use fonts::{FontRegistry, Platform};
 pub use gradient::{
@@ -73,3 +76,4 @@ pub use mask::{Composite, MaskItem, MaskLayer};
 pub use measure::{FontKey, FontMetrics, HeadlessMeasurer, PlacedGlyph, ShapedRun, TextMeasurer};
 pub use smooth::{Glides, Smooth};
 pub use svg::rasterize as rasterize_svg;
+pub use transform::Affine2D;

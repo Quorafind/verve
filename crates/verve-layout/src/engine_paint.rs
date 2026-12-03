@@ -4,11 +4,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use verve_dom::css::{ScrollAxis, ScrollSource, Style};
 use verve_dom::{NodeId, Rect, Snapshot, SvgBox};
 
 use crate::chunks;
 use crate::display_list::DisplayList;
-use crate::engine::{LayoutEngine, Located, Selection, State, next_revision};
+use crate::engine::{LayoutEngine, Located, Selection, State, next_revision, settled};
 use crate::engine_helpers::{
     editable_caret, is_editable_focus, list_changed, list_for, placements, rects_of, scroll_table,
 };
@@ -221,7 +222,7 @@ impl LayoutEngine {
         };
         let no_list = state.list.is_none();
         if state.sticky {
-            return if defer_paint || no_list {
+            let moved = if defer_paint || no_list {
                 if let Some(state) = &mut self.state {
                     if let Some(list) = state.list.take() {
                         self.prior_list = Some(list);
@@ -232,6 +233,7 @@ impl LayoutEngine {
             } else {
                 self.replace()
             };
+            return self.apply_scroll_animations(defer_paint) || moved;
         }
         // Only the boxes that scroll can differ: the rest are at zero and are no frames.
         let now = place::scrolling(&state.tree, &state.laid, &state.scrollers, &state.scroll);
@@ -240,7 +242,7 @@ impl LayoutEngine {
             .iter()
             .any(|at| at.frame != state.frames[at.index] || (moved(at) && !at.frame))
         {
-            return if defer_paint || no_list {
+            let changed = if defer_paint || no_list {
                 if let Some(state) = &mut self.state {
                     if let Some(list) = state.list.take() {
                         self.prior_list = Some(list);
@@ -251,6 +253,7 @@ impl LayoutEngine {
             } else {
                 self.replace()
             };
+            return self.apply_scroll_animations(defer_paint) || changed;
         }
         if !now.iter().any(moved) {
             return false;
@@ -265,6 +268,7 @@ impl LayoutEngine {
                 state.painted_stale = true;
                 state.placed_fresh = false;
             }
+            let _ = self.apply_scroll_animations(true);
             return true;
         }
         let scrolls = scroll_table(
@@ -284,6 +288,111 @@ impl LayoutEngine {
             }
             state.located = OnceLock::new();
             state.placed_fresh = false;
+        }
+        let _ = self.apply_scroll_animations(defer_paint);
+        true
+    }
+
+    fn collect_scroll_overrides(&self) -> Option<HashMap<NodeId, Style>> {
+        let state = self.state.as_ref()?;
+        if state.snapshot.scroll_animations.is_empty() {
+            return None;
+        }
+        let mut map: HashMap<NodeId, Style> = HashMap::new();
+        let mut any_diff = false;
+        for spec in state.snapshot.scroll_animations.iter() {
+            let Some(&box_idx) = state.tree.by_node.get(&spec.node) else {
+                continue;
+            };
+            let scroller_idx = match spec.timeline.source {
+                ScrollSource::Self_ => Some(box_idx),
+                ScrollSource::Root => state.tree.html,
+                ScrollSource::Nearest => {
+                    let mut cur = state.tree.boxes[box_idx].parent;
+                    let mut found = None;
+                    while let Some(anc) = cur {
+                        if place::scrolls(&state.tree, anc) {
+                            found = Some(anc);
+                            break;
+                        }
+                        cur = state.tree.boxes[anc].parent;
+                    }
+                    found.or(state.tree.html)
+                }
+            };
+            let Some(sidx) = scroller_idx else { continue };
+            let port = if Some(sidx) == state.tree.html {
+                [state.tree.viewport.0, state.tree.viewport.1]
+            } else {
+                state.laid.client(sidx)
+            };
+            let content = state.painted.content[sidx];
+            let max = [
+                (content[0] - port[0]).max(0.),
+                (content[1] - port[1]).max(0.),
+            ];
+            let offset = state.offsets[sidx];
+            let axis = match spec.timeline.axis {
+                ScrollAxis::Inline | ScrollAxis::X => 0,
+                ScrollAxis::Block | ScrollAxis::Y => 1,
+            };
+            let progress = if max[axis] > 0. {
+                (offset[axis] / max[axis]).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let evaluated = spec.evaluate(progress);
+            for (k, v) in evaluated.iter() {
+                if state.snapshot.style(spec.node, k) != Some(v.as_str()) {
+                    any_diff = true;
+                }
+            }
+            let entry = map.entry(spec.node).or_default();
+            for (k, v) in evaluated.iter() {
+                entry.insert(k.clone(), v.clone());
+            }
+        }
+        any_diff.then_some(map)
+    }
+
+    /// Evaluates active `animation-timeline: scroll(...)` specs against current scroll positions
+    /// and updates layout when any scroll-driven property changed.
+    pub(crate) fn apply_scroll_animations(&mut self, defer_paint: bool) -> bool {
+        let Some(overrides) = self.collect_scroll_overrides() else {
+            return false;
+        };
+        let prev = self.state.take().expect("state checked");
+        let saved_key = prev.key;
+        let saved_scroll = prev.scroll;
+        let saved_snapshot_offsets = prev.snapshot_offsets;
+        let before_list = prev.list.or_else(|| self.prior_list.take());
+        let driven = prev.snapshot.with_style_overrides(&overrides);
+        let mut tree = crate::tree::build(&driven, &self.measurer, &self.fonts, &mut self.cache);
+        let laid = settled(&mut tree);
+        self.lay_out(
+            &driven,
+            saved_key,
+            (tree, laid),
+            before_list,
+            None,
+            defer_paint,
+        );
+        if let Some(state) = self.state.as_mut() {
+            state.snapshot_offsets = saved_snapshot_offsets;
+            if state.scroll != saved_scroll {
+                state.scroll = saved_scroll;
+                let placed = Arc::new(place(
+                    &state.tree,
+                    &state.laid,
+                    &state.scrollers,
+                    &state.scroll,
+                ));
+                state.offsets = placed.offset.clone();
+                state.frames = placed.frame.clone();
+                state.painted = placed;
+                state.located = OnceLock::new();
+                state.placed_fresh = true;
+            }
         }
         true
     }

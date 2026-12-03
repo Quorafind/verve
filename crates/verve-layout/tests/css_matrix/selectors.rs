@@ -65,8 +65,8 @@ pub const PROBES: &[Probe] = &[
         category: Category::Selectors,
         id: "sel.pseudo.first_letter_box",
         name: "::first-letter 伪元素生成独立样式盒",
-        expected: Status::Partial,
-        gap: "verve-dom 计算了 ::first-letter 样式，但 verve-layout 未生成对应首字盒",
+        expected: Status::Supported,
+        gap: "",
         run: probe_first_letter,
     },
     Probe {
@@ -89,8 +89,8 @@ pub const PROBES: &[Probe] = &[
         category: Category::Selectors,
         id: "sel.state.invalid_validity",
         name: ":invalid 表单校验状态伪类",
-        expected: Status::Unsupported,
-        gap: ":invalid 硬编码返回 false，:valid 硬编码返回 true",
+        expected: Status::Supported,
+        gap: "",
         run: probe_invalid_pseudo,
     },
 ];

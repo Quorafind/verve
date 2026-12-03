@@ -48,13 +48,13 @@ pub struct LayoutEngine {
     /// What text is measured with: the one the engine was given, behind a cache of shaped runs.
     pub(crate) measurer: Arc<dyn TextMeasurer>,
     pub(crate) shapes: Arc<CachedMeasurer>,
-    fonts: FontRegistry,
+    pub(crate) fonts: FontRegistry,
     /// The document's selection, as the DOM says its ends.
     pub(crate) selection: Option<Selection>,
     /// The boxes inside the inline SVGs of the last layout, by the text of the drawing.
     pub(crate) svg_cache: svg::Cache,
     /// Bounded cache of parsed `BoxProps` and `TextStyle` shared across full rebuilds.
-    cache: LayoutCache,
+    pub(crate) cache: LayoutCache,
     /// The last built display list retained across deferred geometry updates so the next paint
     /// still reuses unchanged chunks.
     pub(crate) prior_list: Option<Arc<DisplayList>>,
@@ -153,7 +153,7 @@ struct InPlace {
 }
 
 /// Lays the tree out, as the span `settle` says.
-fn settled(tree: &mut BoxTree) -> Laid {
+pub(crate) fn settled(tree: &mut BoxTree) -> Laid {
     let _span = trace::span("layout", "settle");
     let _tag = verve::alloc_tag::scope(verve::alloc_tag::SETTLE);
     settle(tree)
@@ -343,7 +343,11 @@ impl LayoutEngine {
         self.stats.full = true;
         let laid = settled(&mut tree);
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::PLACE_LIST);
-        self.lay_out(snapshot, key, (tree, laid), before, None, defer_paint)
+        let changed = self.lay_out(snapshot, key, (tree, laid), before, None, defer_paint);
+        if !snapshot.scroll_animations.is_empty() && !snapshot.scroll_offsets.is_empty() {
+            let _ = self.apply_scroll_animations(defer_paint);
+        }
+        changed
     }
 
     fn try_same_key(
@@ -764,7 +768,7 @@ impl LayoutEngine {
     /// Lays out `tree`, which stands for `snapshot`, and replaces what the engine keeps with the
     /// result. `before` is the list the engine had, for the chunks that did not change.
     /// When `defer_paint` is true, `svg::drawings` and `DisplayList` are deferred until requested.
-    fn lay_out(
+    pub(crate) fn lay_out(
         &mut self,
         snapshot: &Snapshot,
         key: (u64, [u32; 2], u64),

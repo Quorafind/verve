@@ -47,8 +47,9 @@ use std::sync::Arc;
 
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
-    BorderLine, Composite, DecorationKind, DecorationStyle, DisplayList, Fill, ImageKey, PaintItem,
-    Placed, PlacedGlyph, PlacedMask, ResolvedHitbox, ResolvedScroller, Rgba, trace,
+    BlendMode, BorderLine, ClipPathShape, Composite, DecorationKind, DecorationStyle, DisplayList,
+    Fill, FilterOp, ImageKey, PaintItem, Placed, PlacedGlyph, PlacedMask, ResolvedHitbox,
+    ResolvedScroller, Rgba, trace,
 };
 
 /// The width of the thin scrollbar a scroll container shows, and the gap to its edge.
@@ -167,6 +168,39 @@ pub enum Shape {
         color: Rgba,
         dashed: bool,
     },
+    /// A box fill with distinct horizontal and vertical corner radii (`border-radius: rx / ry`).
+    EllipticalFill {
+        bounds: Rect,
+        radii_x: [f32; 4],
+        radii_y: [f32; 4],
+        paint: Paint,
+    },
+    /// Opens / closes a 2D affine transform (`[a, b, c, d, e, f]`) in window coordinates.
+    TransformBegin([f32; 6]),
+    TransformEnd,
+    /// Opens / closes a `mix-blend-mode` compositing scope.
+    BlendBegin(BlendMode),
+    BlendEnd,
+    /// Opens / closes a CSS `filter` offscreen group.
+    FilterBegin {
+        bounds: Rect,
+        filters: Vec<FilterOp>,
+    },
+    FilterEnd,
+    /// Filters the backdrop pixels behind `bounds` (`backdrop-filter`).
+    BackdropFilter {
+        bounds: Rect,
+        radii: [f32; 4],
+        filters: Vec<FilterOp>,
+    },
+    /// Nine-slice CSS `border-image` drawn around `bounds`.
+    BorderImage {
+        bounds: Rect,
+        widths: [f32; 4],
+        paint: Paint,
+        slice: [f32; 4],
+        fill_center: bool,
+    },
 }
 
 impl Shape {
@@ -175,12 +209,23 @@ impl Shape {
         match self {
             Shape::Shadow { bounds, .. }
             | Shape::Fill { bounds, .. }
+            | Shape::EllipticalFill { bounds, .. }
             | Shape::Decoration { bounds, .. }
             | Shape::Picture { bounds, .. }
             | Shape::Video { bounds, .. }
             | Shape::Caret { bounds, .. }
-            | Shape::Border { bounds, .. } => Some(*bounds),
-            Shape::Glyphs { .. } | Shape::MaskBegin(_) | Shape::MaskEnd => None,
+            | Shape::Border { bounds, .. }
+            | Shape::BackdropFilter { bounds, .. }
+            | Shape::BorderImage { bounds, .. } => Some(*bounds),
+            Shape::Glyphs { .. }
+            | Shape::MaskBegin(_)
+            | Shape::MaskEnd
+            | Shape::TransformBegin(_)
+            | Shape::TransformEnd
+            | Shape::BlendBegin(_)
+            | Shape::BlendEnd
+            | Shape::FilterBegin { .. }
+            | Shape::FilterEnd => None,
         }
     }
 }
@@ -192,6 +237,8 @@ pub struct MaskPlan {
     pub bounds: Rect,
     /// The first layer is on top.
     pub layers: Vec<MaskPlanLayer>,
+    /// Optional geometric `clip-path` shape in box-local CSS pixels.
+    pub clip_shape: Option<ClipPathShape>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -237,6 +284,108 @@ pub fn plan_within(
     lower(items, &masks, offset_of)
 }
 
+struct EffectScopes {
+    masks: Vec<usize>,
+    filter: Option<(Rect, Vec<FilterOp>)>,
+    blend: BlendMode,
+    transform: Option<[f32; 6]>,
+}
+
+impl EffectScopes {
+    fn new() -> Self {
+        Self {
+            masks: Vec::new(),
+            filter: None,
+            blend: BlendMode::Normal,
+            transform: None,
+        }
+    }
+    fn sync(
+        &mut self,
+        placed: &Placed<'_>,
+        all_masks: &[PlacedMask<'_>],
+        made: &mut [Option<Arc<MaskPlan>>],
+        commands: &mut Vec<Command>,
+    ) {
+        let mut chain = Vec::new();
+        let mut at = placed.mask;
+        while let Some(id) = at {
+            chain.push(id);
+            at = all_masks[id].parent;
+        }
+        chain.reverse();
+        let want_filter = placed.filter.map(|(b, f)| (b, f.to_vec()));
+        let shared = self
+            .masks
+            .iter()
+            .zip(&chain)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let masks_changed = shared < self.masks.len() || shared < chain.len();
+        let filter_changed = masks_changed || self.filter != want_filter;
+        let blend_changed = filter_changed || self.blend != placed.blend_mode;
+        let transform_changed = blend_changed || self.transform != placed.transform;
+        if transform_changed && self.transform.take().is_some() {
+            commands.push(plain_cmd(Shape::TransformEnd));
+        }
+        if blend_changed && self.blend != BlendMode::Normal {
+            commands.push(plain_cmd(Shape::BlendEnd));
+            self.blend = BlendMode::Normal;
+        }
+        if filter_changed && self.filter.take().is_some() {
+            commands.push(plain_cmd(Shape::FilterEnd));
+        }
+        if masks_changed {
+            for _ in shared..self.masks.len() {
+                commands.push(end_mask());
+            }
+            self.masks.truncate(shared);
+            for &id in &chain[shared..] {
+                let plan = made[id].get_or_insert_with(|| Arc::new(mask_plan(&all_masks[id])));
+                commands.push(Command {
+                    clip: None,
+                    shape: Shape::MaskBegin(Arc::clone(plan)),
+                });
+                self.masks.push(id);
+            }
+        }
+        if let Some((bounds, filters)) = want_filter
+            && self.filter.is_none()
+        {
+            commands.push(plain_cmd(Shape::FilterBegin {
+                bounds,
+                filters: filters.clone(),
+            }));
+            self.filter = Some((bounds, filters));
+        }
+        if placed.blend_mode != BlendMode::Normal && self.blend == BlendMode::Normal {
+            commands.push(plain_cmd(Shape::BlendBegin(placed.blend_mode)));
+            self.blend = placed.blend_mode;
+        }
+        if let Some(matrix) = placed.transform
+            && self.transform.is_none()
+        {
+            commands.push(plain_cmd(Shape::TransformBegin(matrix)));
+            self.transform = Some(matrix);
+        }
+    }
+
+    fn close_all(&self, commands: &mut Vec<Command>) {
+        if self.transform.is_some() {
+            commands.push(plain_cmd(Shape::TransformEnd));
+        }
+        if self.blend != BlendMode::Normal {
+            commands.push(plain_cmd(Shape::BlendEnd));
+        }
+        if self.filter.is_some() {
+            commands.push(plain_cmd(Shape::FilterEnd));
+        }
+        for _ in &self.masks {
+            commands.push(end_mask());
+        }
+    }
+}
+
 fn lower(
     items: Vec<Placed<'_>>,
     masks: &[PlacedMask<'_>],
@@ -244,8 +393,7 @@ fn lower(
 ) -> Plan {
     let _span = trace::span("shell", "plan");
     let mut out = Plan::default();
-    // The masks open around the shapes being made, and the plans made for them.
-    let mut open: Vec<usize> = Vec::new();
+    let mut scopes = EffectScopes::new();
     let mut made: Vec<Option<Arc<MaskPlan>>> = vec![None; masks.len()];
     for (at, placed) in items.iter().enumerate() {
         let start = out.commands.len();
@@ -259,46 +407,46 @@ fn lower(
             PaintItem::Glyphs { .. } => {
                 lower_glyphs(placed, &mut out.commands);
                 if !is_shadow(&items, at) {
-                    let after = out.hitboxes.len();
-                    out.texts.extend(text_box(placed, after));
+                    out.texts.extend(text_box(placed, out.hitboxes.len()));
                 }
             }
             PaintItem::Image { .. } => lower_image(placed, &mut out.commands),
             PaintItem::Video { .. } => lower_video(placed, &mut out.commands),
             PaintItem::Decoration { .. } => lower_decoration(placed, &mut out.commands),
+            PaintItem::BackdropFilter {
+                bounds,
+                radii,
+                filters,
+            } => {
+                let bounds = placed.in_window(*bounds);
+                if bounds.width > 0. && bounds.height > 0. && !filters.is_empty() {
+                    out.commands.push(Command {
+                        clip: placed.clip,
+                        shape: Shape::BackdropFilter {
+                            bounds,
+                            radii: *radii,
+                            filters: filters.clone(),
+                        },
+                    });
+                }
+            }
+            PaintItem::BorderImage { .. } => lower_border_image(placed, &mut out.commands),
             PaintItem::Hitbox { .. } => out.hitboxes.extend(placed.hitbox()),
             PaintItem::Control { .. } => crate::controls::lower(placed, &mut out.commands),
             _ => {}
         }
         if out.commands.len() > start {
             let shapes = out.commands.split_off(start);
-            let mut chain = Vec::new();
-            let mut at = placed.mask;
-            while let Some(id) = at {
-                chain.push(id);
-                at = masks[id].parent;
-            }
-            chain.reverse();
-            let shared = open.iter().zip(&chain).take_while(|(a, b)| a == b).count();
-            for _ in shared..open.len() {
-                out.commands.push(end_mask());
-            }
-            open.truncate(shared);
-            for &id in &chain[shared..] {
-                let plan = made[id].get_or_insert_with(|| Arc::new(mask_plan(&masks[id])));
-                out.commands.push(Command {
-                    clip: None,
-                    shape: Shape::MaskBegin(Arc::clone(plan)),
-                });
-                open.push(id);
-            }
+            scopes.sync(placed, masks, &mut made, &mut out.commands);
             out.commands.extend(shapes);
         }
     }
-    for _ in &open {
-        out.commands.push(end_mask());
-    }
+    scopes.close_all(&mut out.commands);
     out
+}
+
+fn plain_cmd(shape: Shape) -> Command {
+    Command { clip: None, shape }
 }
 
 fn end_mask() -> Command {
@@ -333,7 +481,11 @@ fn mask_plan(placed: &PlacedMask<'_>) -> MaskPlan {
             }
         })
         .collect();
-    MaskPlan { bounds, layers }
+    MaskPlan {
+        bounds,
+        layers,
+        clip_shape: item.clip_shape.clone(),
+    }
 }
 
 pub(crate) fn fade(color: Rgba, opacity: f32) -> Rgba {
@@ -344,6 +496,7 @@ fn lower_box(placed: &Placed, out: &mut Vec<Command>) {
     let PaintItem::Box {
         bounds,
         radii,
+        radii_y,
         background,
         border,
         shadows,
@@ -357,7 +510,24 @@ fn lower_box(placed: &Placed, out: &mut Vec<Command>) {
         return;
     }
     let opacity = placed.opacity;
+    let elliptical = radii_y.filter(|ry| ry != radii);
     let mut push = |shape: Shape| {
+        let shape = match (elliptical, shape) {
+            (
+                Some(ry),
+                Shape::Fill {
+                    bounds,
+                    radii,
+                    paint,
+                },
+            ) => Shape::EllipticalFill {
+                bounds,
+                radii_x: radii,
+                radii_y: ry,
+                paint,
+            },
+            (_, other) => other,
+        };
         out.push(Command {
             clip: placed.clip,
             shape,
@@ -376,6 +546,55 @@ fn lower_box(placed: &Placed, out: &mut Vec<Command>) {
     if border.is_visible() {
         lower_border(border, bounds, *radii, opacity, &mut push);
     }
+}
+
+fn lower_border_image(placed: &Placed, out: &mut Vec<Command>) {
+    let PaintItem::BorderImage {
+        bounds,
+        widths,
+        fill,
+        slice,
+        fill_center,
+        ..
+    } = placed.item
+    else {
+        return;
+    };
+    let bounds = placed.in_window(*bounds);
+    if bounds.width <= 0. || bounds.height <= 0. {
+        return;
+    }
+    let opacity = placed.opacity;
+    let paint = match fill {
+        Fill::Color(color) => Paint::Solid(fade(*color, opacity)),
+        Fill::Raster(key) => Paint::Raster {
+            key: *key,
+            alpha: opacity,
+        },
+        Fill::Linear { angle, stops } => match stops.as_slice() {
+            [(only, _)] => Paint::Solid(fade(*only, opacity)),
+            [(from, a), .., (to, b)] => Paint::Linear {
+                angle: *angle,
+                from: (fade(*from, opacity), *a),
+                to: (fade(*to, opacity), *b),
+            },
+            [] => return,
+        },
+        Fill::Picture { image, .. } => Paint::Raster {
+            key: *image,
+            alpha: opacity,
+        },
+    };
+    out.push(Command {
+        clip: placed.clip,
+        shape: Shape::BorderImage {
+            bounds,
+            widths: *widths,
+            paint,
+            slice: *slice,
+            fill_center: *fill_center,
+        },
+    });
 }
 
 fn lower_image(placed: &Placed, out: &mut Vec<Command>) {
@@ -702,6 +921,58 @@ fn lower_strips(
     }
 }
 
+fn shade_border_color(color: Rgba, lighter: bool) -> Rgba {
+    if lighter {
+        [
+            color[0] + (1. - color[0]) * 0.45,
+            color[1] + (1. - color[1]) * 0.45,
+            color[2] + (1. - color[2]) * 0.45,
+            color[3],
+        ]
+    } else {
+        [color[0] * 0.55, color[1] * 0.55, color[2] * 0.55, color[3]]
+    }
+}
+
+fn lower_double_border(
+    bounds: Rect,
+    radii: [f32; 4],
+    widths_drawn: [f32; 4],
+    color: Rgba,
+    push: &mut impl FnMut(Shape),
+) {
+    let outer_w = widths_drawn.map(|w| if w > 0. { (w / 3.).floor().max(1.) } else { 0. });
+    push(Shape::Border {
+        bounds,
+        radii,
+        widths: outer_w,
+        color,
+        dashed: false,
+    });
+    let inset = [0, 1, 2, 3].map(|i| widths_drawn[i] - outer_w[i]);
+    let inner_bounds = Rect::new(
+        bounds.x + inset[3],
+        bounds.y + inset[0],
+        (bounds.width - inset[3] - inset[1]).max(0.),
+        (bounds.height - inset[0] - inset[2]).max(0.),
+    );
+    if inner_bounds.width > 0. && inner_bounds.height > 0. {
+        let inner_radii = [
+            (radii[0] - inset[0].max(inset[3])).max(0.),
+            (radii[1] - inset[0].max(inset[1])).max(0.),
+            (radii[2] - inset[2].max(inset[1])).max(0.),
+            (radii[3] - inset[2].max(inset[3])).max(0.),
+        ];
+        push(Shape::Border {
+            bounds: inner_bounds,
+            radii: inner_radii,
+            widths: outer_w,
+            color,
+            dashed: false,
+        });
+    }
+}
+
 fn lower_border(
     border: &verve_layout::Border,
     bounds: Rect,
@@ -710,7 +981,7 @@ fn lower_border(
     push: &mut impl FnMut(Shape),
 ) {
     let widths = border.widths;
-    let colors = border.colors.map(|color| fade(color, opacity));
+    let base_colors = border.colors.map(|color| fade(color, opacity));
     let drawn = |side: usize| {
         widths[side] > 0.
             && border.colors[side][3] > 0.
@@ -720,6 +991,28 @@ fn lower_border(
     let Some(first) = (0..4).find(|side| drawn(*side)) else {
         return;
     };
+    if (0..4).all(|side| {
+        !drawn(side)
+            || (base_colors[side] == base_colors[first]
+                && border.styles[side] == BorderLine::Double
+                && widths_drawn[side] >= 3.)
+    }) {
+        lower_double_border(bounds, radii, widths_drawn, base_colors[first], push);
+        return;
+    }
+    // 3D beveled borders (inset / outset / groove / ridge): top+left vs bottom+right shade/tint.
+    let colors = [0, 1, 2, 3].map(|side| {
+        let top_or_left = side == 0 || side == 3;
+        match border.styles[side] {
+            BorderLine::Inset | BorderLine::Groove => {
+                shade_border_color(base_colors[side], !top_or_left)
+            }
+            BorderLine::Outset | BorderLine::Ridge => {
+                shade_border_color(base_colors[side], top_or_left)
+            }
+            _ => base_colors[side],
+        }
+    });
     if (0..4).all(|side| !drawn(side) || colors[side] == colors[first]) {
         let dashed = (0..4).any(|side| {
             drawn(side) && matches!(border.styles[side], BorderLine::Dashed | BorderLine::Dotted)
@@ -811,6 +1104,7 @@ mod tests {
             node: 1,
             bounds: Rect::new(10., 20., 100., 50.),
             radii: [4.; 4],
+            radii_y: None,
             background,
             border,
             shadows,
@@ -943,13 +1237,20 @@ mod tests {
             .map(|shape| match shape {
                 Shape::Shadow { inset: false, .. } => "drop",
                 Shape::Shadow { inset: true, .. } => "inset",
-                Shape::Fill { .. } => "fill",
-                Shape::Border { .. } => "border",
+                Shape::Fill { .. } | Shape::EllipticalFill { .. } => "fill",
+                Shape::Border { .. } | Shape::BorderImage { .. } => "border",
                 Shape::Glyphs { .. } | Shape::Decoration { .. } => "text",
                 Shape::Picture { .. } => "picture",
                 Shape::Video { .. } => "video",
                 Shape::Caret { .. } => "caret",
                 Shape::MaskBegin(_) | Shape::MaskEnd => "mask",
+                Shape::TransformBegin(_)
+                | Shape::TransformEnd
+                | Shape::BlendBegin(_)
+                | Shape::BlendEnd
+                | Shape::FilterBegin { .. }
+                | Shape::FilterEnd
+                | Shape::BackdropFilter { .. } => "effect",
             })
             .collect();
         assert_eq!(kinds, ["drop", "fill", "inset", "border"]);
@@ -986,6 +1287,7 @@ mod tests {
                     luminance: false,
                 },
             ],
+            clip_shape: None,
         };
         let drawn = shapes(masked_box(mask, 1));
         let [Shape::MaskBegin(plan), Shape::Fill { .. }, Shape::MaskEnd] = &drawn[..] else {
@@ -1006,6 +1308,7 @@ mod tests {
                 bounds: Rect::new(0., 0., 10., 10.),
                 scrolls: Vec::new(),
                 layers: Vec::new(),
+                clip_shape: None,
             },
             7,
         ));

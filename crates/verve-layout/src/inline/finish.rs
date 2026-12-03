@@ -391,6 +391,10 @@ impl Geometry<'_> {
             }
         }
         self.hung(acc, places, solved, line);
+        if let Some((x, run)) = &acc.trailing_hyphen {
+            line.fragments
+                .push(Fragment::Text(self.ellipsis(*x, run, line.baseline)));
+        }
         if let Some((x, run)) = &acc.ellipsis {
             line.fragments
                 .push(Fragment::Text(self.ellipsis(*x, run, line.baseline)));

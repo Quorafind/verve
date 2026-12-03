@@ -555,7 +555,7 @@ fn what_cannot_be_laid_out_is_counted_and_left_alone() {
     on_page(|| {
         let page = page(
             r#"<div id="m" style="width:10cqw;height:10px"></div>
-               <div id="r" style="transform:rotate(10deg);width:20px;height:10px"></div>"#,
+               <div id="r" style="transform:rotateX(10deg);width:20px;height:10px"></div>"#,
         );
         assert_eq!(
             page.rect("m")[2],

@@ -11,6 +11,7 @@ use verve_dom::{NodeId, Rect, Snapshot};
 
 use crate::background::{Layer, MASK_PROPS, nth, read_prefixed};
 use crate::display_list::{Fill, RasterSpec, Rgba};
+use crate::effects::ClipPathShape;
 use crate::paint_style::fill_of;
 use crate::value::{Units, split_outside};
 
@@ -61,8 +62,26 @@ pub struct MaskItem {
     pub bounds: Rect,
     /// The scroll containers the box is in: where it is in the window moves with them.
     pub scrolls: Vec<NodeId>,
-    /// The first layer is on top, as in CSS. No layers is a mask that shows nothing.
+    /// The first layer is on top, as in CSS. No layers is a mask that shows nothing (unless
+    /// `clip_shape` is set).
     pub layers: Vec<MaskLayer>,
+    /// Optional geometric `clip-path` (`polygon()`, `circle()`, `ellipse()`, `path()`) mask.
+    pub clip_shape: Option<ClipPathShape>,
+}
+
+impl MaskItem {
+    pub(crate) fn from_clip_shape(
+        bounds: Rect,
+        scrolls: Vec<NodeId>,
+        shape: ClipPathShape,
+    ) -> Self {
+        Self {
+            bounds,
+            scrolls,
+            layers: Vec::new(),
+            clip_shape: Some(shape),
+        }
+    }
 }
 
 /// The mask of a box as its style says, before the box has a size.
@@ -143,6 +162,7 @@ impl MaskStyle {
             bounds: Rect::new(at[0], at[1], size[0], size[1]),
             scrolls,
             layers,
+            clip_shape: None,
         }
     }
 }

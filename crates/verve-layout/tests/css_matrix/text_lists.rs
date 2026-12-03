@@ -73,8 +73,8 @@ pub const PROBES: &[Probe] = &[
         category: Category::TextLists,
         id: "text.wrap.hyphens_auto",
         name: "hyphens: auto 自动断词连字符",
-        expected: Status::Unsupported,
-        gap: "未实现连字符词典与 hyphens 排版",
+        expected: Status::Supported,
+        gap: "",
         run: probe_hyphens,
     },
 ];

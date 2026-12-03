@@ -55,8 +55,8 @@ pub const PROBES: &[Probe] = &[
         category: Category::Cascade,
         id: "cascade.container.size_query",
         name: "@container 尺寸容器查询",
-        expected: Status::Unsupported,
-        gap: "未实现 container-type 与 @container 规则求值",
+        expected: Status::Supported,
+        gap: "",
         run: probe_container_query,
     },
     Probe {
@@ -71,8 +71,8 @@ pub const PROBES: &[Probe] = &[
         category: Category::Cascade,
         id: "cascade.property.typed_custom",
         name: "@property 类型化自定义属性 (inherits: false / initial-value)",
-        expected: Status::Unsupported,
-        gap: "sheet.rs 丢弃 @property，registerProperty 为空操作",
+        expected: Status::Supported,
+        gap: "",
         run: probe_at_property,
     },
     Probe {

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
 
 use super::animate::Keyframes;
-use super::media::{Environment, MediaQuery};
+use super::media::{ContainerQuery, Environment, MediaQuery};
 use super::selector::{Pseudo, SelectorList};
 use super::supports;
 use super::syntax::{matching_brace, split_outside, split_slices, strip_comments};
@@ -82,6 +82,8 @@ pub(super) struct Rule {
     pub(super) selectors: SelectorList,
     pub(super) declarations: Vec<Declaration>,
     pub(super) media: Vec<MediaQuery>,
+    /// Enclosing `@container` size queries, outermost first.
+    pub(super) containers: Vec<ContainerQuery>,
     /// The `@layer` it is in, as a place in its sheet's [`Sheet::layers`]; [`LAYERLESS`] when it
     /// is in none.
     pub(super) layer: u32,
@@ -89,6 +91,15 @@ pub(super) struct Rule {
     pub(super) selector_pointer: Vec<bool>,
     /// For each selector of the rule, what the elements above its subject must have.
     pub(super) required: Vec<Vec<u64>>,
+}
+
+/// A CSS `@property` (CSS Properties and Values API 1) registration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisteredProperty {
+    pub name: String,
+    pub syntax: String,
+    pub inherits: bool,
+    pub initial_value: Option<String>,
 }
 
 /// One stylesheet: a `<style>`'s text, an adopted sheet, the embedder's own.
@@ -101,6 +112,8 @@ pub struct Sheet {
     pub(super) layers: Vec<String>,
     /// Every `@keyframes` it declares, by name.
     pub(super) keyframes: HashMap<String, Arc<Keyframes>>,
+    /// Every valid `@property` rule declared in this sheet.
+    pub(super) properties: Vec<RegisteredProperty>,
     /// The text it was read from, comments and all: what the CSSOM shows.
     source: String,
 }
@@ -115,6 +128,7 @@ impl Sheet {
             rules: parser.rules,
             layers: parser.layers,
             keyframes: parser.keyframes,
+            properties: parser.properties,
             source,
         }
     }
@@ -135,9 +149,12 @@ impl Sheet {
         self.rules.is_empty()
     }
 
-    /// Whether this sheet contributes any rules, layers or `@keyframes` to the cascade.
+    /// Whether this sheet contributes any rules, layers, `@keyframes` or `@property` to the cascade.
     pub(crate) fn has_effect(&self) -> bool {
-        !self.rules.is_empty() || !self.keyframes.is_empty() || !self.layers.is_empty()
+        !self.rules.is_empty()
+            || !self.keyframes.is_empty()
+            || !self.layers.is_empty()
+            || !self.properties.is_empty()
     }
 
     /// Whether any rule's `@media` applicability flips between `before` and `after`.
@@ -186,6 +203,8 @@ struct SheetParser {
     rules: Vec<Arc<Rule>>,
     layers: Vec<String>,
     keyframes: HashMap<String, Arc<Keyframes>>,
+    properties: Vec<RegisteredProperty>,
+    containers: Vec<ContainerQuery>,
     anonymous: usize,
 }
 
@@ -265,6 +284,16 @@ impl SheetParser {
                         .insert(name.to_owned(), Arc::new(Keyframes::parse(body)));
                 }
             }
+            "property" => {
+                if let Some(reg) = parse_at_property(condition, body) {
+                    self.properties.push(reg);
+                }
+            }
+            "container" => {
+                self.containers.push(ContainerQuery::parse(condition));
+                self.block(body, media, path);
+                self.containers.pop();
+            }
             "supports" if supports::evaluate(condition) => self.block(body, media, path),
             "document" | "-moz-document" | "scope" | "starting-style" => {
                 self.block(body, media, path)
@@ -309,6 +338,7 @@ impl SheetParser {
             selectors,
             declarations,
             media: media.to_vec(),
+            containers: self.containers.clone(),
             layer,
             selector_pointer,
             required,
@@ -406,6 +436,11 @@ impl SheetParser {
             }
             "supports" if supports::evaluate(condition) => {
                 self.parse_style_body(parent, selectors, body, media, path, depth + 1);
+            }
+            "container" => {
+                self.containers.push(ContainerQuery::parse(condition));
+                self.parse_style_body(parent, selectors, body, media, path, depth + 1);
+                self.containers.pop();
             }
             "layer" => {
                 let named = condition.trim();
@@ -579,4 +614,135 @@ fn replace_ampersand(selector: &str, replacement: &str) -> Option<String> {
         }
     }
     replaced.then_some(out)
+}
+
+/// Parses an `@property --name { syntax: "..."; inherits: true|false; initial-value: ...; }` rule.
+pub(crate) fn parse_at_property(condition: &str, body: &str) -> Option<RegisteredProperty> {
+    let name = condition.trim();
+    if !name.starts_with("--") || name.len() <= 2 || name.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let mut syntax: Option<String> = None;
+    let mut inherits: Option<bool> = None;
+    let mut initial_value: Option<String> = None;
+    for decl in declarations(body) {
+        match decl.name.as_str() {
+            "syntax" => {
+                let raw = decl.value.trim();
+                let unquoted = raw
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
+                syntax = Some(unquoted.trim().to_owned());
+            }
+            "inherits" => match decl.value.trim().to_ascii_lowercase().as_str() {
+                "true" => inherits = Some(true),
+                "false" => inherits = Some(false),
+                _ => return None,
+            },
+            "initial-value" => {
+                initial_value = Some(decl.value.trim().to_owned());
+            }
+            _ => {}
+        }
+    }
+    let syntax = syntax?;
+    let inherits = inherits?;
+    if syntax != "*" && initial_value.is_none() {
+        return None;
+    }
+    if let Some(init) = initial_value.as_deref()
+        && !matches_property_syntax(&syntax, init)
+    {
+        return None;
+    }
+    Some(RegisteredProperty {
+        name: name.to_owned(),
+        syntax,
+        inherits,
+        initial_value,
+    })
+}
+
+/// Basic CSS Properties & Values syntax validation for `@property` values.
+pub(super) fn matches_property_syntax(syntax: &str, value: &str) -> bool {
+    let syntax = syntax.trim();
+    let value = value.trim();
+    if syntax == "*" {
+        return true;
+    }
+    if value.is_empty() {
+        return false;
+    }
+    for alt in syntax.split('|') {
+        let token = alt.trim().trim_end_matches(['+', '#']);
+        if match_single_syntax(token, value) {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_single_syntax(token: &str, value: &str) -> bool {
+    match token {
+        "*" => true,
+        "<length>" => is_length_value(value),
+        "<percentage>" => value
+            .strip_suffix('%')
+            .is_some_and(|n| n.trim().parse::<f32>().is_ok()),
+        "<length-percentage>" => {
+            is_length_value(value)
+                || value
+                    .strip_suffix('%')
+                    .is_some_and(|n| n.trim().parse::<f32>().is_ok())
+        }
+        "<number>" => value.parse::<f32>().is_ok(),
+        "<integer>" => value.parse::<i64>().is_ok(),
+        "<color>" => super::color::color(value).is_some(),
+        "<angle>" => {
+            let lower = value.to_ascii_lowercase();
+            ["deg", "rad", "grad", "turn"].iter().any(|u| {
+                lower
+                    .strip_suffix(u)
+                    .is_some_and(|n| n.parse::<f32>().is_ok())
+            }) || value == "0"
+        }
+        "<time>" => {
+            let lower = value.to_ascii_lowercase();
+            ["ms", "s"].iter().any(|u| {
+                lower
+                    .strip_suffix(u)
+                    .is_some_and(|n| n.parse::<f32>().is_ok())
+            })
+        }
+        "<custom-ident>"
+        | "<string>"
+        | "<url>"
+        | "<image>"
+        | "<transform-function>"
+        | "<transform-list>"
+        | "<resolution>" => !value.is_empty(),
+        literal => literal.eq_ignore_ascii_case(value),
+    }
+}
+
+fn is_length_value(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower == "0"
+        || lower.starts_with("calc(")
+        || lower.starts_with("min(")
+        || lower.starts_with("max(")
+        || lower.starts_with("clamp(")
+    {
+        return true;
+    }
+    const UNITS: &[&str] = &[
+        "px", "em", "rem", "vw", "vh", "vmin", "vmax", "svw", "svh", "lvw", "lvh", "dvw", "dvh",
+        "cm", "mm", "in", "pt", "pc", "q", "ch", "ex", "lh", "rlh", "cqw", "cqh", "cqi", "cqb",
+    ];
+    UNITS.iter().any(|u| {
+        lower
+            .strip_suffix(u)
+            .is_some_and(|n| !n.is_empty() && n.parse::<f32>().is_ok())
+    })
 }

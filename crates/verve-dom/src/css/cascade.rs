@@ -9,7 +9,8 @@ use super::boxes::Boxes;
 use super::calc::{Metrics, length};
 use super::hints;
 use super::layer::Place;
-use super::logical::{LOGICAL, physical};
+use super::logical::{LOGICAL, WritingMode, physical};
+use super::media::Environment;
 use super::post::{
     Memo, compute_font_size, compute_line_height, compute_math, normalize_colors,
     resolved_line_height,
@@ -17,7 +18,7 @@ use super::post::{
 use super::profile::{self, Phase};
 use super::pseudo::{PseudoBox, PseudoElement};
 use super::reach::{self, RootMode};
-use super::scope::matched_rules;
+use super::scope::{ContainerBox, matched_rules, record_container_box};
 use super::selector::MatchCache;
 use super::sheet::Declaration;
 use super::shorthand::{expansion, pending};
@@ -178,6 +179,18 @@ impl Computed {
         changed
     }
 
+    /// Merges per-node style overrides (e.g. scroll-driven animations evaluated by layout) into the
+    /// overlay layer so subsequent style reads see the overridden values.
+    pub fn apply_overrides(&mut self, overrides: &HashMap<NodeId, Style>) {
+        for (&node, extra) in overrides {
+            let mut merged = self.style(node).cloned().unwrap_or_default();
+            for (k, v) in extra.iter() {
+                merged.insert(k.clone(), v.clone());
+            }
+            self.overlay.insert(node, Arc::new(merged));
+        }
+    }
+
     /// Whether a `:hover` or `:active` rule would change how `node` looks.
     pub fn hover_sensitive(&self, node: NodeId) -> bool {
         self.pointer.contains(&node)
@@ -270,6 +283,15 @@ impl Computed {
         if !roots.is_empty() {
             let mut pass = Pass::new(dom, styler, self.root_metrics(dom), memo);
             for (root, mode) in roots {
+                if styler.has_container_queries {
+                    seed_ancestor_containers(
+                        dom,
+                        root,
+                        &self.styles,
+                        styler.environment(),
+                        &mut pass.walk.containers,
+                    );
+                }
                 let inherited = if dom.is_iframe_document_root(root) {
                     Arc::clone(&empty)
                 } else {
@@ -405,17 +427,21 @@ impl Computed {
             if is_element {
                 self.boxes.note_node(dom, id, old.as_deref(), &style);
             }
-            let descend = match mode {
-                RootMode::Whole => true,
-                RootMode::Prune => !same,
-                RootMode::StyleOnly => {
-                    !same
-                        && (dom.has_inline_inherit()
-                            || old.as_deref().is_none_or(|old| {
-                                !same_propagated_style(old, &style, styler.features())
-                            }))
-                }
-            };
+            let is_container_change = styler.has_container_queries
+                && !same
+                && (is_size_container(&style) || old.as_deref().is_some_and(is_size_container));
+            let descend = is_container_change
+                || match mode {
+                    RootMode::Whole => true,
+                    RootMode::Prune => !same,
+                    RootMode::StyleOnly => {
+                        !same
+                            && (dom.has_inline_inherit()
+                                || old.as_deref().is_none_or(|old| {
+                                    !same_propagated_style(old, &style, styler.features())
+                                }))
+                    }
+                };
             if descend {
                 for child in dom.flat_children(id) {
                     let next = if dom.is_iframe_document_root(child) {
@@ -741,6 +767,8 @@ struct Walk<'a> {
     used_viewport: bool,
     /// Whether any color in this pass read `light-dark()`.
     used_color_scheme: bool,
+    /// Resolved size containers computed so far during this top-down walk (`@container` support).
+    containers: HashMap<NodeId, ContainerBox>,
 }
 
 /// Maximum inline declarations on an element that still participate in [`Walk::shared`].
@@ -829,6 +857,7 @@ impl<'a> Walk<'a> {
             part_shared: HashMap::new(),
             used_viewport: false,
             used_color_scheme: false,
+            containers: HashMap::new(),
         }
     }
 
@@ -878,7 +907,14 @@ impl<'a> Walk<'a> {
         let want_parts = !matches!(wanted, Parts::No);
         let mut matched = {
             let _time = profile::time(Phase::Matching);
-            matched_rules(self.dom, styler, id, want_parts, &mut self.cache)
+            matched_rules(
+                self.dom,
+                styler,
+                id,
+                want_parts,
+                &mut self.cache,
+                &self.containers,
+            )
         };
         matched.element.sort_by_key(|a| a.0);
         let root = id == self.dom.html || self.dom.is_iframe_document_root(id);
@@ -887,54 +923,23 @@ impl<'a> Walk<'a> {
             hidden: node.attr("hidden").is_some() && node.namespace == Namespace::Html,
             revert: styler.revert || inline.iter().any(says_revert),
         };
-        let lookup = profile::time(Phase::SharedLookup);
-        let shared = self.shared_key(inherited, &matched.element, &inline, &hints, cascading);
-        let found = shared.as_ref().and_then(|key| self.shared.get(key));
-        drop(lookup);
-        let style = if let Some((_, style, font_size, line_height)) = found {
-            if root {
-                self.root_font_size = *font_size;
-                self.root_line_height = *line_height;
-            }
-            Arc::clone(style)
-        } else {
-            if !hints.is_empty() || !inline.is_empty() {
-                matched.element.extend(
-                    hints
-                        .iter()
-                        .enumerate()
-                        .map(|(i, declaration)| (Rank::presentational(i), declaration)),
-                );
-                matched.element.extend(
-                    inline
-                        .iter()
-                        .map(|declaration| (Rank::inline(declaration.important), declaration)),
-                );
-                matched.element.sort_by_key(|a| a.0);
-            }
-            let (style, font_size, line_height) =
-                self.compute(matched.element, inherited, cascading);
-            if root {
-                self.root_font_size = font_size;
-                self.root_line_height = line_height;
-            }
-            let style = {
-                let _time = profile::time(Phase::Interning);
-                intern(&mut self.pool, style)
-            };
-            if let Some(key) = shared {
-                self.shared.insert(
-                    key,
-                    (
-                        Arc::clone(inherited),
-                        Arc::clone(&style),
-                        font_size,
-                        line_height,
-                    ),
-                );
-            }
-            style
-        };
+        let style = self.resolve_element_style(
+            inherited,
+            matched.element,
+            &inline,
+            &hints,
+            cascading,
+            root,
+        );
+        if styler.has_container_queries {
+            record_container_box(
+                self.dom,
+                id,
+                &style,
+                styler.environment(),
+                &mut self.containers,
+            );
+        }
         let parts = {
             let _time = profile::time(Phase::Parts);
             self.wanted_parts(node, matched.parts, wanted, &style)
@@ -944,6 +949,63 @@ impl<'a> Walk<'a> {
             pointer: matched.pointer,
             parts,
         }
+    }
+
+    fn resolve_element_style<'b>(
+        &mut self,
+        inherited: &Arc<Style>,
+        mut matched: Vec<(Rank, &'b Declaration)>,
+        inline: &'b [Declaration],
+        hints: &'b [Declaration],
+        cascading: Cascading,
+        root: bool,
+    ) -> Arc<Style> {
+        let lookup = profile::time(Phase::SharedLookup);
+        let shared = self.shared_key(inherited, &matched, inline, hints, cascading);
+        let found = shared.as_ref().and_then(|key| self.shared.get(key));
+        drop(lookup);
+        if let Some((_, style, font_size, line_height)) = found {
+            if root {
+                self.root_font_size = *font_size;
+                self.root_line_height = *line_height;
+            }
+            return Arc::clone(style);
+        }
+        if !hints.is_empty() || !inline.is_empty() {
+            matched.extend(
+                hints
+                    .iter()
+                    .enumerate()
+                    .map(|(i, declaration)| (Rank::presentational(i), declaration)),
+            );
+            matched.extend(
+                inline
+                    .iter()
+                    .map(|declaration| (Rank::inline(declaration.important), declaration)),
+            );
+            matched.sort_by_key(|a| a.0);
+        }
+        let (style, font_size, line_height) = self.compute(matched, inherited, cascading);
+        if root {
+            self.root_font_size = font_size;
+            self.root_line_height = line_height;
+        }
+        let style = {
+            let _time = profile::time(Phase::Interning);
+            intern(&mut self.pool, style)
+        };
+        if let Some(key) = shared {
+            self.shared.insert(
+                key,
+                (
+                    Arc::clone(inherited),
+                    Arc::clone(&style),
+                    font_size,
+                    line_height,
+                ),
+            );
+        }
+        style
     }
 
     /// The styles of the parts of `node` (as `wanted` says) that `matched` has rules for, with
@@ -1024,6 +1086,7 @@ impl<'a> Walk<'a> {
             let _time = profile::time(Phase::Inheritance);
             inheritable(inherited)
         };
+        self.seed_registered_properties(&mut style);
         // `hidden` is the user agent's `display: none`, under any author rule.
         if cascading.hidden {
             style.insert("display".into(), "none".into());
@@ -1046,10 +1109,14 @@ impl<'a> Walk<'a> {
         };
         {
             let _time = profile::time(Phase::Variables);
-            if varied || style.plain().keys().any(|key| key.starts_with('\u{0}')) {
+            if varied
+                || !self.styler.properties.is_empty()
+                || style.plain().keys().any(|key| key.starts_with('\u{0}'))
+            {
                 resolve_variables(&mut style, inherited);
             }
         }
+        self.validate_registered_properties(&mut style, inherited);
         let env = self.styler.environment();
         {
             let _time = profile::time(Phase::Colors);
@@ -1061,15 +1128,10 @@ impl<'a> Walk<'a> {
             );
         }
         font.open(&mut style);
-        let root_font = if cascading.root {
-            ROOT_FONT_SIZE
+        let (root_font, root_lh) = if cascading.root {
+            (ROOT_FONT_SIZE, ROOT_FONT_SIZE * 1.2)
         } else {
-            self.root_font_size
-        };
-        let root_lh = if cascading.root {
-            ROOT_FONT_SIZE * 1.2
-        } else {
-            self.root_line_height
+            (self.root_font_size, self.root_line_height)
         };
         let (font_size, line_height) =
             self.resolve_font_and_math(&mut style, inherited, cascading.root, (root_font, root_lh));
@@ -1080,6 +1142,44 @@ impl<'a> Walk<'a> {
         style.clear_touched();
         style.intern_customs(&mut self.memo.customs);
         (style, font_size, line_height)
+    }
+
+    fn seed_registered_properties(&self, style: &mut Style) {
+        for reg in self.styler.properties.values() {
+            if !reg.inherits {
+                style.remove(&reg.name);
+            }
+            if style.get(&reg.name).is_none()
+                && let Some(init) = &reg.initial_value
+            {
+                style.insert(reg.name.clone(), init.clone());
+            }
+        }
+    }
+
+    fn validate_registered_properties(&self, style: &mut Style, inherited: &Style) {
+        for reg in self.styler.properties.values() {
+            if let Some(val) = style.get(&reg.name)
+                && !super::sheet::matches_property_syntax(&reg.syntax, val)
+            {
+                let fallback = if reg.inherits {
+                    inherited
+                        .get(&reg.name)
+                        .cloned()
+                        .or_else(|| reg.initial_value.clone())
+                } else {
+                    reg.initial_value.clone()
+                };
+                match fallback {
+                    Some(fb) => {
+                        style.insert(reg.name.clone(), fb);
+                    }
+                    None => {
+                        style.remove(&reg.name);
+                    }
+                }
+            }
+        }
     }
 
     fn resolve_font_and_math(
@@ -1262,10 +1362,14 @@ fn map_waiting_logical(style: &mut Style) {
         .map(|(key, text)| (key[LOGICAL.len()..].to_owned(), text.clone()))
         .collect();
     for (name, text) in waiting {
-        let (rtl, value) = text.split_at(1.min(text.len()));
-        let rtl = rtl == "1";
-        let names = physical(&name, "", rtl).unwrap_or_default();
-        let values = physical(&name, value, rtl).unwrap_or_default();
+        let mut chars = text.chars();
+        let rtl = chars.next() == Some('1');
+        let wm = chars
+            .next()
+            .map_or(WritingMode::HorizontalTb, WritingMode::from_code);
+        let value = chars.as_str();
+        let names = physical(&name, "", rtl, wm).unwrap_or_default();
+        let values = physical(&name, value, rtl, wm).unwrap_or_default();
         for (at, (edge, _)) in names.iter().enumerate() {
             if !style.contains_key(&pending(edge)) {
                 continue;
@@ -1274,6 +1378,35 @@ fn map_waiting_logical(style: &mut Style) {
                 Some((_, text)) => style.insert(edge.clone(), text.clone()),
                 None => style.remove(edge),
             };
+        }
+    }
+}
+
+fn is_size_container(style: &Style) -> bool {
+    style.get("container-type").is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "inline-size" | "size"
+        )
+    })
+}
+
+fn seed_ancestor_containers(
+    dom: &Dom,
+    root: NodeId,
+    styles: &HashMap<NodeId, Arc<Style>>,
+    env: &Environment,
+    containers: &mut HashMap<NodeId, ContainerBox>,
+) {
+    let mut chain = Vec::new();
+    let mut anc = dom.flat_parent(root);
+    while let Some(id) = anc {
+        chain.push(id);
+        anc = dom.flat_parent(id);
+    }
+    for id in chain.into_iter().rev() {
+        if let Some(style) = styles.get(&id) {
+            record_container_box(dom, id, style, env, containers);
         }
     }
 }

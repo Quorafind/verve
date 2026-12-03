@@ -132,6 +132,8 @@ pub(crate) struct Atom {
     pub min_width: f32,
     /// The width of the block's content it was sized for.
     pub avail: Option<f32>,
+    /// The definite content height of the block it was sized for, if known.
+    pub avail_h: Option<f32>,
 }
 
 impl Atom {

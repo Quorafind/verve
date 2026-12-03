@@ -10,7 +10,14 @@ use super::syntax::{css_words, decimal, function_parts, split_outside, split_tri
 type Lerp = fn(&str, &str, f32) -> Option<String>;
 
 /// The kinds of value that move between two ends, tried in turn.
-const LERPS: &[Lerp] = &[number, measure, tint, visibility, structure];
+const LERPS: &[Lerp] = &[
+    number,
+    measure,
+    mixed_px_percent,
+    tint,
+    visibility,
+    structure,
+];
 
 /// The value part of the way from `from` to `to`. Values of a kind that moves — numbers,
 /// lengths and other measures, colors, `visibility`, lists and functions of those that line up
@@ -51,6 +58,62 @@ fn measure(from: &str, to: &str, t: f32) -> Option<String> {
     let alike =
         unit_a == unit_b || (unit_a.is_empty() && a == 0.) || (unit_b.is_empty() && b == 0.);
     alike.then(|| format!("{}{unit}", decimal(a + (b - a) * t)))
+}
+
+/// Linearly interpolates between mixed `px`, `%`, and linear `calc(...)` combinations
+/// (CSS Values 4 §10), producing a `px`, `%`, or `calc(...)` expression.
+fn mixed_px_percent(from: &str, to: &str, t: f32) -> Option<String> {
+    let (a_px, a_pct) = linear_px_pct(from)?;
+    let (b_px, b_pct) = linear_px_pct(to)?;
+    let px = a_px + (b_px - a_px) * t;
+    let pct = a_pct + (b_pct - a_pct) * t;
+    let has_px = px.abs() > 1e-4;
+    let has_pct = pct.abs() > 1e-4;
+    Some(match (has_pct, has_px) {
+        (false, false) => "0px".to_owned(),
+        (false, true) => format!("{}px", decimal(px)),
+        (true, false) => format!("{}%", decimal(pct)),
+        (true, true) if px >= 0. => format!("calc({}% + {}px)", decimal(pct), decimal(px)),
+        (true, true) => format!("calc({}% - {}px)", decimal(pct), decimal(-px)),
+    })
+}
+
+fn linear_px_pct(text: &str) -> Option<(f32, f32)> {
+    let trimmed = text.trim();
+    if let Some((n, unit)) = measured(trimmed) {
+        return match unit {
+            "px" => Some((n, 0.)),
+            "%" => Some((0., n)),
+            "" if n == 0. => Some((0., 0.)),
+            _ => None,
+        };
+    }
+    let (name, inner) = function_parts(trimmed)?;
+    if !name.eq_ignore_ascii_case("calc") {
+        return None;
+    }
+    let mut px = 0.;
+    let mut pct = 0.;
+    let mut sign = 1.;
+    let mut saw = false;
+    for tok in css_words(inner) {
+        match tok {
+            "+" => sign = 1.,
+            "-" => sign = -1.,
+            other => {
+                let (n, unit) = measured(other)?;
+                match unit {
+                    "px" => px += sign * n,
+                    "%" => pct += sign * n,
+                    "" if n == 0. => {}
+                    _ => return None,
+                }
+                sign = 1.;
+                saw = true;
+            }
+        }
+    }
+    saw.then_some((px, pct))
 }
 
 /// A number and the unit after it: `12px` as `(12, "px")`.
