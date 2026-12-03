@@ -546,14 +546,23 @@ impl Painter<'_> {
         if picture.natural.contains(&0.) {
             return;
         }
-        self.items.push(PaintItem::Image {
-            node: node.node,
-            bounds: fit_rect(picture.fit, picture.natural, content, picture.position),
-            clip: content,
-            image: picture.key,
-            fit: picture.fit,
-            frame: 0,
-        });
+        let bounds = fit_rect(picture.fit, picture.natural, content, picture.position);
+        match picture.kind {
+            crate::replaced::ReplacedKind::Picture(image) => self.items.push(PaintItem::Image {
+                node: node.node,
+                bounds,
+                clip: content,
+                image,
+                fit: picture.fit,
+                frame: 0,
+            }),
+            crate::replaced::ReplacedKind::Video => self.items.push(PaintItem::Video {
+                node: node.node,
+                bounds,
+                clip: content,
+                fit: picture.fit,
+            }),
+        }
     }
 
     /// Paints the outlines that waited for the end of their context.

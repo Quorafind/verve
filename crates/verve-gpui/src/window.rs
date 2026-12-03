@@ -22,7 +22,7 @@ use verve_electron::msg::{
     WindowOp, WindowOptions,
 };
 use verve_layout::{DisplayList, ImageTable};
-use verve_page::HoverNotice;
+use verve_page::{HoverNotice, VideoFrameTable};
 use verve_webview::{
     AppRegion, DomView, GpuiMeasurer, Shown, drag_area_without, regions_of, white,
 };
@@ -583,6 +583,15 @@ impl Window {
     pub fn show_images(&self, table: Arc<ImageTable>, cx: &mut AsyncApp) {
         let _ = self.handle.update(cx, |view, _, cx| {
             if view.show_images(table) {
+                cx.notify();
+            }
+        });
+    }
+
+    /// Hands the window the latest live video frame table without rebuilding its display list.
+    pub fn show_videos(&self, table: Arc<VideoFrameTable>, cx: &mut AsyncApp) {
+        let _ = self.handle.update(cx, |view, _, cx| {
+            if view.show_videos(table) {
                 cx.notify();
             }
         });

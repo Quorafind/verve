@@ -182,6 +182,9 @@ impl BrowserWindow {
             if dom.show_images(page_view.images) {
                 redraw = true;
             }
+            if dom.show_videos(page_view.videos) {
+                redraw = true;
+            }
             if let Some(select) = page_view.open_select
                 && dom.open_popup(select)
             {

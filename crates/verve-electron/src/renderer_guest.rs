@@ -29,7 +29,7 @@ use crate::msg::{
 use crate::renderer_net::{self, RendererNet};
 use crate::renderer_permissions::PagePermissions;
 use crate::{page_script, preload, probe};
-use verve_page::{PageImages, PageLayout};
+use verve_page::{MediaFetchBroker, PageImages, PageLayout, VideoFrameTable};
 
 /// How long a quiet page waits before running a one-shot GC + detached-DOM sweep and returning
 /// freed heap pages to the operating system.
@@ -46,6 +46,10 @@ pub struct RendererGuest {
     images: PageImages,
     /// What answers the page's `<video>` and `<audio>`.
     media: Box<dyn MediaBackend>,
+    /// Page-thread byte broker for active media sources.
+    media_broker: MediaFetchBroker,
+    /// Last published live video frame table.
+    published_videos: Arc<VideoFrameTable>,
     /// Everything the page has to tell the main process, in the order it happened: console lines,
     /// lifecycle, requests and IPC. It leaves as one job after each job the page runs.
     outbox: Outbox,
@@ -138,6 +142,8 @@ impl RendererGuest {
             layout,
             images: PageImages::new(),
             media,
+            media_broker: MediaFetchBroker::new(),
+            published_videos: Arc::new(VideoFrameTable::default()),
             outbox,
             contents,
             generation,
@@ -225,6 +231,8 @@ impl RendererGuest {
     /// Lets work finished on another thread — a socket, a worker — wake the isolate.
     pub fn set_waker(&mut self, waker: verve::Waker) {
         self.images.set_waker(waker.clone());
+        self.media_broker.set_waker(Some(waker.clone()));
+        self.media.set_waker(Some(waker.clone()));
         self.runtime.set_waker(Some(waker));
     }
 
@@ -341,8 +349,16 @@ impl RendererGuest {
 
     /// Answers the media commands the page gave through the configured [`MediaBackend`].
     fn serve_media(&mut self) {
-        let (_, error) =
-            verve_page::pump_media(&self.document, &mut self.runtime, self.media.as_mut());
+        let _ = self.media.tick(Instant::now());
+        let (activity, error) = verve_page::pump_media(
+            &self.document,
+            &mut self.runtime,
+            &self.media_broker,
+            self.media.as_mut(),
+        );
+        if activity {
+            self.document.pump_loads(&mut self.runtime);
+        }
         if let Some(error) = error {
             crate::log::stderr!("electron: a media answer was refused: {error}");
         }
@@ -692,8 +708,7 @@ impl Guest for RendererGuest {
             .saturating_sub(self.loader.waiting());
         // A decoder that cannot wake the page is asked after.
         let decoding = self.images.pending() > 0 && !self.images.wakes();
-        let soon = ((self.document.is_loading() && unasked > 0) || decoding)
-            .then_some(Duration::from_millis(5));
+        let soon = (unasked > 0 || decoding).then_some(Duration::from_millis(5));
         // An animated picture on show wakes the page at the end of its frame, by a timer.
         let frame = self.images.next_frame(Instant::now());
         let release = self.images.next_release();
@@ -741,6 +756,11 @@ impl Guest for RendererGuest {
         );
         let (images, new_images) = self.images.table();
         let (list, moved) = self.images.animate(&list, Instant::now());
+        let latest_videos = self.media.snapshot_frames();
+        let new_videos = !self.published_videos.same_seqs(&latest_videos);
+        if new_videos {
+            self.published_videos = Arc::new(latest_videos);
+        }
         let open_select = self.document.take_open_select();
         // The shell sends frames while the view says the page wants them, so a page that is out
         // of sight wants none, and a change of what it wants is published.
@@ -752,6 +772,7 @@ impl Guest for RendererGuest {
             || changed
             || new_list
             || new_images
+            || new_videos
             || moved
             || open_select.is_some()
             || wants_frame
@@ -770,6 +791,7 @@ impl Guest for RendererGuest {
             drop_effect: self.drop_effect,
             display_list: Some(list),
             images,
+            videos: Arc::clone(&self.published_videos),
             open_select,
         })
     }

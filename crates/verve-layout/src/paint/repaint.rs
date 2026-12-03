@@ -75,7 +75,7 @@ impl Painter<'_> {
 /// Whether items hold a picture or a rasterised gradient, which the list's tables are keyed to.
 fn pictured(items: &[PaintItem]) -> bool {
     items.iter().any(|item| match item {
-        PaintItem::Image { .. } => true,
+        PaintItem::Image { .. } | PaintItem::Video { .. } => true,
         PaintItem::Box { background, .. } => background
             .iter()
             .any(|fill| matches!(fill, Fill::Raster(_) | Fill::Picture { .. })),

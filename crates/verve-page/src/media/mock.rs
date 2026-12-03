@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use verve_dom::{MediaSettings, NodeId};
 
 use super::{
-    CanPlay, MediaBackend, MediaCommand, MediaCommandKind, MediaTypeCheck, MediaUpdate, VideoFrame,
-    VideoFrameTable,
+    CanPlay, MediaBackend, MediaByteSource, MediaCommand, MediaCommandKind, MediaTypeCheck,
+    MediaUpdate, VideoFrame, VideoFrameTable,
 };
 
 /// 为特定 URL（或默认回退）配置的模拟媒体源行为。
@@ -309,7 +309,7 @@ impl MediaBackend for MockMediaBackend {
         Arc::new(move |mime| match_mime(&table, mime))
     }
 
-    fn submit(&mut self, command: MediaCommand) {
+    fn submit(&mut self, command: MediaCommand, _source: Option<MediaByteSource>) {
         let (node, generation, req) = (command.node, command.generation, command.request_id);
         match command.kind {
             MediaCommandKind::Load { src, settings } => {
@@ -478,7 +478,7 @@ fn tint_bgra(base: [u8; 4], seq: u64) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::{UnsupportedMedia, pump_media};
+    use crate::media::{MediaFetchBroker, UnsupportedMedia, pump_media};
     use verve::Runtime;
     use verve_dom::{AutoplayPolicy, Options};
 
@@ -528,7 +528,8 @@ mod tests {
             v.append(s1, s2); document.body.append(v);
             "#,
         );
-        let (active, err) = pump_media(&doc, &mut runtime, &mut backend);
+        let broker = MediaFetchBroker::new();
+        let (active, err) = pump_media(&doc, &mut runtime, &broker, &mut backend);
         assert!(active && err.is_none());
         assert_eq!(
             eval_str(
@@ -546,7 +547,7 @@ mod tests {
             .seq;
 
         backend.advance(Duration::from_secs(1));
-        pump_media(&doc, &mut runtime, &mut backend);
+        pump_media(&doc, &mut runtime, &broker, &mut backend);
         let second_seq = backend
             .snapshot_frames()
             .iter()
@@ -558,7 +559,7 @@ mod tests {
         assert_eq!(eval_str(&mut runtime, "v.currentTime"), "1");
 
         backend.advance(Duration::from_secs(5));
-        pump_media(&doc, &mut runtime, &mut backend);
+        pump_media(&doc, &mut runtime, &broker, &mut backend);
         assert_eq!(
             eval_str(&mut runtime, "[v.ended, v.paused].join('|')"),
             "true|true"
@@ -568,6 +569,7 @@ mod tests {
     #[test]
     fn unsupported_backend_settles_play_promise_instead_of_hanging() {
         let mut backend = UnsupportedMedia::new();
+        let broker = MediaFetchBroker::new();
         let mut runtime = Runtime::new();
         let doc = verve_dom::install(
             &mut runtime,
@@ -589,7 +591,7 @@ mod tests {
                 "#,
             )
             .expect("evals");
-        pump_media(&doc, &mut runtime, &mut backend);
+        pump_media(&doc, &mut runtime, &broker, &mut backend);
         runtime.run_microtasks();
         let status = runtime
             .eval("[outcome, v.networkState, v.error ? v.error.code : 0].join('|')")

@@ -480,3 +480,65 @@ fn video_and_audio_fallback_children_are_not_laid_out_or_painted() {
         assert_eq!(page.rect("v")[3], 80.);
     });
 }
+
+#[test]
+fn video_emits_paint_item_video_and_time_updates_keep_display_list_revision() {
+    on_page(|| {
+        let mut page = page(&format!(
+            r#"<video id="v" poster="{P40X20}" src="https://media.test/clip.mp4" width="160" height="90"></video>"#
+        ));
+        let node = page.node("v");
+        let cmds = page.document.take_media_commands();
+        let generation = cmds[0].generation;
+        // Before FrameReady, <video> falls back to its poster PaintItem::Image.
+        assert!(
+            page.items_of("v")
+                .iter()
+                .any(|item| matches!(item, PaintItem::Image { .. }))
+        );
+        page.document
+            .media_update(
+                &mut page.runtime,
+                node,
+                generation,
+                verve_dom::MediaUpdate::Metadata {
+                    duration: 10.,
+                    width: 320,
+                    height: 180,
+                    seekable: true,
+                },
+            )
+            .expect("metadata");
+        page.document
+            .media_update(
+                &mut page.runtime,
+                node,
+                generation,
+                verve_dom::MediaUpdate::FrameReady,
+            )
+            .expect("frame ready");
+        let u1 = page.document.update();
+        page.engine.update(&u1.snapshot, &u1.changes);
+        let list1 = page.engine.display_list();
+        assert!(
+            list1
+                .items
+                .iter()
+                .any(|item| matches!(item, PaintItem::Video { node: n, .. } if *n == node)),
+            "ready video must emit PaintItem::Video"
+        );
+        // Playback time progression must NOT bump DisplayList::revision.
+        page.document
+            .media_update(
+                &mut page.runtime,
+                node,
+                generation,
+                verve_dom::MediaUpdate::Time { current_time: 1.5 },
+            )
+            .expect("time update");
+        let u2 = page.document.update();
+        page.engine.update(&u2.snapshot, &u2.changes);
+        let list2 = page.engine.display_list();
+        assert_eq!(list2.revision, list1.revision);
+    });
+}

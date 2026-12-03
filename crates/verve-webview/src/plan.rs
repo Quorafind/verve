@@ -140,6 +140,15 @@ pub enum Shape {
         frame: u32,
         alpha: f32,
     },
+    /// A live video frame looked up from [`verve_page::VideoFrameTable`] by `node`, drawn into
+    /// `bounds` and clipped to `visible` without touching the display list on frame updates.
+    Video {
+        bounds: Rect,
+        visible: Rect,
+        radii: [f32; 4],
+        node: NodeId,
+        alpha: f32,
+    },
     /// A text field's caret, `bounds` wide as the caret is: the window blinks it, a screenshot
     /// shows it.
     Caret {
@@ -168,6 +177,7 @@ impl Shape {
             | Shape::Fill { bounds, .. }
             | Shape::Decoration { bounds, .. }
             | Shape::Picture { bounds, .. }
+            | Shape::Video { bounds, .. }
             | Shape::Caret { bounds, .. }
             | Shape::Border { bounds, .. } => Some(*bounds),
             Shape::Glyphs { .. } | Shape::MaskBegin(_) | Shape::MaskEnd => None,
@@ -254,6 +264,7 @@ fn lower(
                 }
             }
             PaintItem::Image { .. } => lower_image(placed, &mut out.commands),
+            PaintItem::Video { .. } => lower_video(placed, &mut out.commands),
             PaintItem::Decoration { .. } => lower_decoration(placed, &mut out.commands),
             PaintItem::Hitbox { .. } => out.hitboxes.extend(placed.hitbox()),
             PaintItem::Control { .. } => crate::controls::lower(placed, &mut out.commands),
@@ -391,6 +402,30 @@ fn lower_image(placed: &Placed, out: &mut Vec<Command>) {
             radii: [0.; 4],
             image: *image,
             frame: *frame,
+            alpha: placed.opacity,
+        },
+    });
+}
+
+fn lower_video(placed: &Placed, out: &mut Vec<Command>) {
+    let PaintItem::Video {
+        node, bounds, clip, ..
+    } = placed.item
+    else {
+        return;
+    };
+    let visible = placed.in_window(*clip);
+    let bounds = placed.in_window(*bounds);
+    if visible.width <= 0. || visible.height <= 0. || bounds.width <= 0. || bounds.height <= 0. {
+        return;
+    }
+    out.push(Command {
+        clip: placed.clip,
+        shape: Shape::Video {
+            bounds,
+            visible,
+            radii: [0.; 4],
+            node: *node,
             alpha: placed.opacity,
         },
     });
@@ -912,6 +947,7 @@ mod tests {
                 Shape::Border { .. } => "border",
                 Shape::Glyphs { .. } | Shape::Decoration { .. } => "text",
                 Shape::Picture { .. } => "picture",
+                Shape::Video { .. } => "video",
                 Shape::Caret { .. } => "caret",
                 Shape::MaskBegin(_) | Shape::MaskEnd => "mask",
             })

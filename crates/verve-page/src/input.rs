@@ -145,6 +145,9 @@ pub struct PageView {
     pub display_list: Option<std::sync::Arc<verve_layout::DisplayList>>,
     /// The pictures the page has decoded, which the display list names by key.
     pub images: std::sync::Arc<verve_layout::ImageTable>,
+    /// Latest decoded video frames indexed by DOM `NodeId` (updated independently of
+    /// `display_list` so video playback never clones or bumps `DisplayList::revision`).
+    pub videos: std::sync::Arc<crate::media::VideoFrameTable>,
     /// The drop-down `<select>` whose pop-up a person asked for with this view's input.
     pub open_select: Option<verve_dom::NodeId>,
 }

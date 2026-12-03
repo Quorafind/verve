@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tiny_skia::Pixmap;
 use verve_dom::Rect;
 use verve_layout::{Composite, DisplayList, ImageTable};
+use verve_page::VideoFrameTable;
 
 use crate::plan::{Command, MaskPlan, MaskPlanLayer, Shape};
 use crate::screenshot::Painter;
@@ -42,6 +43,7 @@ pub(crate) fn device_rect(bounds: Rect, scale: f32) -> Option<(i32, i32, u32, u3
 pub(crate) fn bake(
     list: &DisplayList,
     images: &ImageTable,
+    videos: &VideoFrameTable,
     group: &[Command],
     mask: &MaskPlan,
     scale: f32,
@@ -50,12 +52,12 @@ pub(crate) fn bake(
     if mask.layers.is_empty() {
         return None;
     }
-    let mut covered = Painter::over(Pixmap::new(width, height)?, list, images);
+    let mut covered = Painter::over(Pixmap::new(width, height)?, list, images, videos);
     covered.run(&moved_all(group, (x, y), scale));
     // Bottom layer first: each layer above combines with what is under it.
     let mut under: Option<Vec<f32>> = None;
     for layer in mask.layers.iter().rev() {
-        let mut painter = Painter::over(Pixmap::new(width, height)?, list, images);
+        let mut painter = Painter::over(Pixmap::new(width, height)?, list, images, videos);
         painter.run(&moved_all(&layer.commands, (x, y), scale));
         let coverage = coverage(&painter.picture, layer.luminance);
         under = Some(match under {
@@ -142,6 +144,12 @@ fn moved(command: &Command, (x, y): (i32, i32), k: f32) -> Option<Command> {
             to.place(bounds, Some(radii))
         }
         Shape::Picture {
+            bounds,
+            visible,
+            radii,
+            ..
+        }
+        | Shape::Video {
             bounds,
             visible,
             radii,

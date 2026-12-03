@@ -500,9 +500,9 @@ impl PaintItem {
             }
             PaintItem::Decoration { bounds, .. } => Some(grow(bounds, 2.)),
             // A control may draw a focus ring beyond its box.
-            PaintItem::Image { bounds, .. } | PaintItem::Control { bounds, .. } => {
-                Some(grow(bounds, 4.))
-            }
+            PaintItem::Image { bounds, .. }
+            | PaintItem::Video { bounds, .. }
+            | PaintItem::Control { bounds, .. } => Some(grow(bounds, 4.)),
             PaintItem::Scroller { viewport, .. } => Some(*viewport),
             PaintItem::Hitbox { bounds, .. } => Some(*bounds),
             _ => None,
@@ -723,6 +723,15 @@ pub enum PaintItem {
         image: ImageKey,
         fit: ObjectFit,
         frame: u32,
+    },
+    /// Live video surface for a `<video>` element whose first frame is ready.
+    /// Pixels are supplied via a separate per-node `VideoFrameTable` so advancing frames never
+    /// clones the `DisplayList` or bumps its revision.
+    Video {
+        node: NodeId,
+        bounds: Rect,
+        clip: Rect,
+        fit: ObjectFit,
     },
     /// A form control the shell draws in the platform's way (P32).
     Control {

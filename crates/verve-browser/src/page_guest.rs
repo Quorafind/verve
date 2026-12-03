@@ -14,8 +14,8 @@ use verve::{FsAccess, NetworkRule, Permissions, Runtime};
 use verve_dom::{AutoplayPolicy, Document, FrameClock, LoadEvent, Options as DomOptions, Request};
 use verve_layout::TextMeasurer;
 use verve_page::{
-    DragInput, MediaBackend, PageImages, PageInput, PageLayout, PageView, UnsupportedMedia,
-    dispatch_person_input, live_node, pump_media, split_scrolls,
+    DragInput, MediaBackend, MediaFetchBroker, PageImages, PageInput, PageLayout, PageView,
+    UnsupportedMedia, VideoFrameTable, dispatch_person_input, live_node, pump_media, split_scrolls,
 };
 
 use crate::cookies::BrowserCookies;
@@ -105,7 +105,9 @@ pub struct WebPageGuest {
     layout: PageLayout,
     images: PageImages,
     media: Box<dyn MediaBackend>,
+    media_broker: MediaFetchBroker,
     media_next_due: Option<Duration>,
+    published_videos: Arc<VideoFrameTable>,
     drop_effect: Option<verve_dom::DropEffect>,
     url: String,
     said_wants_frame: bool,
@@ -164,7 +166,9 @@ impl WebPageGuest {
             layout,
             images,
             media,
+            media_broker: MediaFetchBroker::new(),
             media_next_due: None,
+            published_videos: Arc::new(VideoFrameTable::default()),
             drop_effect: None,
             url: String::new(),
             said_wants_frame: false,
@@ -183,6 +187,7 @@ impl WebPageGuest {
     pub fn attach_waker(&mut self, waker: verve::Waker) {
         self.runtime.set_waker(Some(waker.clone()));
         self.images.set_waker(waker.clone());
+        self.media_broker.set_waker(Some(waker.clone()));
         self.media.set_waker(Some(waker));
     }
 
@@ -388,6 +393,7 @@ impl WebPageGuest {
             && !self.document.is_loading()
             && !self.document.wants_frame()
             && self.layout.gliding().is_empty()
+            && self.media_next_due.is_none()
     }
 
     fn can_hibernate(&self) -> bool {
@@ -464,8 +470,14 @@ impl WebPageGuest {
 
     fn serve_media(&mut self) {
         self.media_next_due = self.media.tick(Instant::now());
-        let (activity, _) = pump_media(&self.document, &mut self.runtime, self.media.as_mut());
+        let (activity, _) = pump_media(
+            &self.document,
+            &mut self.runtime,
+            &self.media_broker,
+            self.media.as_mut(),
+        );
         if activity {
+            self.document.pump_loads(&mut self.runtime);
             self.media_next_due = self.media.tick(Instant::now());
         }
     }
@@ -530,8 +542,7 @@ impl Guest for WebPageGuest {
             .runtime
             .next_due_held(until)
             .map(|t| Duration::from_secs_f64(((t - self.runtime.now()) / 1000.).max(0.)));
-        let loading_poll = (self.document.is_loading() && self.document.pending_loads() > 0)
-            .then_some(Duration::from_millis(5));
+        let loading_poll = (self.document.pending_loads() > 0).then_some(Duration::from_millis(5));
         let decoding =
             (self.images.pending() > 0 && !self.images.wakes()).then_some(Duration::from_millis(5));
         let frame = self.images.next_frame(Instant::now());
@@ -590,6 +601,11 @@ impl Guest for WebPageGuest {
         );
         let (images, new_images) = self.images.table();
         let (list, moved) = self.images.animate(&list, Instant::now());
+        let latest_videos = self.media.snapshot_frames();
+        let new_videos = !self.published_videos.same_seqs(&latest_videos);
+        if new_videos {
+            self.published_videos = Arc::new(latest_videos);
+        }
         let open_select = self.document.take_open_select();
         let gliding = self.layout.gliding();
         let wants_frame = self.document.wants_frame() || !gliding.is_empty();
@@ -599,6 +615,7 @@ impl Guest for WebPageGuest {
             || changed
             || new_list
             || new_images
+            || new_videos
             || moved
             || open_select.is_some()
             || wants_frame
@@ -617,6 +634,7 @@ impl Guest for WebPageGuest {
             drop_effect: self.drop_effect,
             display_list: Some(list),
             images,
+            videos: Arc::clone(&self.published_videos),
             open_select,
         })
     }
@@ -1217,5 +1235,69 @@ mod tests {
             .eval_string("[__v.paused, __v.readyState, __v.videoWidth, __v.videoHeight].join('|')")
             .expect("reads status");
         assert_eq!(status, "false|3|64|36");
+    }
+
+    #[test]
+    fn mock_video_frames_update_independently_of_display_list_revision() {
+        let mock = verve_page::MockMediaBackend::new().with_source(
+            "https://media.test/clip.mp4",
+            verve_page::MockSource::Ready {
+                duration: 5.0,
+                width: 40,
+                height: 20,
+                seekable: true,
+                bgra: [255, 0, 0, 255],
+            },
+        );
+        let mut guest = WebPageGuest::new_with_media(
+            PageConfig {
+                viewport: (200., 100.),
+                scale: 1.,
+                dark: false,
+                visible: true,
+                measurer: Arc::new(HeadlessMeasurer),
+                cookies: BrowserCookies::new(),
+            },
+            Box::new(mock),
+        );
+        guest.document.load_html(
+            &mut guest.runtime,
+            "https://media.test/",
+            r#"<!doctype html><style>html,body{margin:0}video{display:block}</style><video id="v" width="80" height="40" src="https://media.test/clip.mp4"></video>"#,
+        );
+        guest.tick();
+        let view1 = guest.publish(1, true).expect("initial view");
+        let list1 = view1.display_list.as_ref().expect("display list");
+        let (&node, frame1) = view1.videos.iter().next().expect("initial video frame");
+        assert_eq!(frame1.seq, 1);
+        let shot1 = verve_webview::screenshot::render_with_videos(
+            list1,
+            &view1.images,
+            &view1.videos,
+            (100, 60),
+            Some([1.; 4]),
+            &|_| None,
+        )
+        .expect("shot1");
+        let p1 = shot1.pixel(10, 10).expect("pixel");
+        assert_eq!(
+            [p1.red(), p1.green(), p1.blue(), p1.alpha()],
+            [0, 0, 255, 255]
+        );
+
+        // Seeking produces a newer video frame without bumping DisplayList::revision.
+        guest
+            .eval_string("document.getElementById('v').currentTime = 2.0; 'ok'")
+            .expect("seek");
+        guest.tick();
+        let view2 = guest.publish(2, false).expect("updated video view");
+        let list2 = view2.display_list.as_ref().expect("display list");
+        let frame2 = view2.videos.get(node).expect("updated frame");
+        assert!(frame2.seq > frame1.seq);
+        assert_eq!(
+            list2.revision, list1.revision,
+            "video frame change must not rebuild DisplayList"
+        );
+        assert_ne!(frame2.pixels.as_ref(), frame1.pixels.as_ref());
     }
 }
