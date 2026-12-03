@@ -134,6 +134,20 @@ static napi_value scopes_fn(napi_env env, napi_callback_info info) {
   return escaped;
 }
 
+/* node-addon-api's common shape: `Napi::HandleScope scope(env)` first, then return a value made
+   inside it. V8 keeps the closed scope's slot until something else takes it (node-pty does this). */
+static napi_value closed_scope_return_fn(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_handle_scope scope;
+  napi_value obj, num;
+  NAPI_CALL(napi_open_handle_scope, env, &scope);
+  NAPI_CALL(napi_create_object, env, &obj);
+  NAPI_CALL(napi_create_int32, env, 42, &num);
+  NAPI_CALL(napi_set_named_property, env, obj, "pty", num);
+  NAPI_CALL(napi_close_handle_scope, env, scope);
+  return obj;
+}
+
 static napi_value call_cb_fn(napi_env env, napi_callback_info info) {
   size_t argc = 2;
   napi_value argv[2];
@@ -265,6 +279,7 @@ NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports)
   napi_property_descriptor props[] = {
     { "strings", NULL, strings_fn, NULL, NULL, NULL, napi_default_method, NULL },
     { "scopes", NULL, scopes_fn, NULL, NULL, NULL, napi_default_method, NULL },
+    { "closed", NULL, closed_scope_return_fn, NULL, NULL, NULL, napi_default_method, NULL },
     { "callCb", NULL, call_cb_fn, NULL, NULL, NULL, napi_default_method, NULL },
     { "versionInfo", NULL, version_info_fn, NULL, NULL, NULL, napi_default_method, NULL },
     { "runScript", NULL, run_script_fn, NULL, NULL, NULL, napi_default_method, NULL },
@@ -368,8 +383,11 @@ fn modern_p0_addon_covers_values_strings_objects_functions_classes_and_errors() 
         "héllo🚀|héllo🚀|Aé!|10|7"
     );
 
-    // HandleScope + EscapableHandleScope + escape_called_twice check
-    assert_eq!(eval_str(&mut context, "addon.scopes()"), "escaped-ok");
+    // Handle scopes, escape_called_twice, and a value returned from a closed scope (V8's slot)
+    assert_eq!(
+        eval_str(&mut context, "addon.scopes() + addon.closed().pty"),
+        "escaped-ok42"
+    );
 
     // Callback invocation + exception capture and clearing
     assert_eq!(
