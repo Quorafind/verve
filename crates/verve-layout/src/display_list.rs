@@ -21,7 +21,7 @@ use crate::effects::{BlendMode, BorderImageRepeat, FilterOp};
 use crate::gradient::Gradient;
 use crate::inline::DecorationStyle;
 use crate::mask::MaskItem;
-use crate::measure::{FontKey, PlacedGlyph};
+use crate::measure::{FontKey, Glyphs};
 use crate::transform::Affine2D;
 
 /// A colour as red, green, blue and alpha, each in `0..=1`.
@@ -777,7 +777,7 @@ pub enum PaintItem {
         font: FontKey,
         size: f32,
         color: Rgba,
-        glyphs: Arc<[PlacedGlyph]>,
+        glyphs: Glyphs,
     },
     /// An underline, overline or line-through (P31).
     Decoration {

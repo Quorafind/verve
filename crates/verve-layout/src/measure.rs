@@ -5,6 +5,7 @@
 //! [`FontKey`], a run of text comes back shaped. [`HeadlessMeasurer`] is the measurer for runs with
 //! no window: every character half an em wide, the ascent four fifths of an em.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 /// A font, as the measurer that resolved it names it: opaque, and good on any thread (GPUI's
@@ -44,6 +45,112 @@ pub struct PlacedGlyph {
 /// compares by pointer first when the glyphs are `Eq`, and the shaping cache hands the same
 /// array to every use of a run.
 impl Eq for PlacedGlyph {}
+
+/// Glyphs to draw from the start of a piece of text: an array a run was shaped into, or the part
+/// of one that a line holds, read as if that part had been shaped alone. A line shares the array
+/// of the text it shows (and the display list shares it with the line) instead of each holding
+/// a copy, which on a page of text was most of what its glyphs took.
+#[derive(Clone, Debug)]
+pub struct Glyphs {
+    all: Arc<[PlacedGlyph]>,
+    from: u32,
+    to: u32,
+    /// Added to each glyph's `x`.
+    dx: f32,
+    /// Taken off each glyph's `byte`.
+    bytes: u32,
+}
+
+impl Glyphs {
+    /// `all[range]`, each glyph moved by `dx` and its byte counted from `bytes`.
+    pub fn part(all: &Arc<[PlacedGlyph]>, range: Range<usize>, dx: f32, bytes: u32) -> Self {
+        Self {
+            all: Arc::clone(all),
+            from: range.start as u32,
+            to: range.end as u32,
+            dx,
+            bytes,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        (self.to - self.from) as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.to == self.from
+    }
+
+    fn placed(&self, glyph: &PlacedGlyph) -> PlacedGlyph {
+        PlacedGlyph {
+            x: glyph.x + self.dx,
+            byte: glyph.byte - self.bytes,
+            ..*glyph
+        }
+    }
+
+    pub fn get(&self, at: usize) -> Option<PlacedGlyph> {
+        let index = self.from as usize + at;
+        (index < self.to as usize).then(|| self.placed(&self.all[index]))
+    }
+
+    pub fn first(&self) -> Option<PlacedGlyph> {
+        self.get(0)
+    }
+
+    pub fn last(&self) -> Option<PlacedGlyph> {
+        self.len().checked_sub(1).and_then(|at| self.get(at))
+    }
+
+    /// The glyphs in order, placed.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = PlacedGlyph> + ExactSizeIterator + '_ {
+        self.all[self.from as usize..self.to as usize]
+            .iter()
+            .map(|glyph| self.placed(glyph))
+    }
+}
+
+impl Default for Glyphs {
+    fn default() -> Self {
+        Vec::new().into()
+    }
+}
+
+impl From<Arc<[PlacedGlyph]>> for Glyphs {
+    fn from(all: Arc<[PlacedGlyph]>) -> Self {
+        let to = all.len() as u32;
+        Self {
+            all,
+            from: 0,
+            to,
+            dx: 0.,
+            bytes: 0,
+        }
+    }
+}
+
+impl From<Vec<PlacedGlyph>> for Glyphs {
+    fn from(glyphs: Vec<PlacedGlyph>) -> Self {
+        Arc::<[PlacedGlyph]>::from(glyphs).into()
+    }
+}
+
+impl FromIterator<PlacedGlyph> for Glyphs {
+    fn from_iter<I: IntoIterator<Item = PlacedGlyph>>(glyphs: I) -> Self {
+        glyphs.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+/// The same glyphs placed the same: by pointer first, as a list is compared with the one before
+/// it after every change.
+impl PartialEq for Glyphs {
+    fn eq(&self, other: &Self) -> bool {
+        let same = Arc::ptr_eq(&self.all, &other.all)
+            && (self.from, self.to, self.bytes) == (other.from, other.to, other.bytes)
+            && self.dx.to_bits() == other.dx.to_bits();
+        same || (self.len() == other.len() && self.iter().eq(other.iter()))
+    }
+}
 
 /// A run of text in one font, shaped.
 #[derive(Clone, Debug, PartialEq)]

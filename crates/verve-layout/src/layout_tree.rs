@@ -49,7 +49,8 @@ pub(crate) struct LayoutTree<NodeContext = ()> {
     nodes: Vec<NodeData>,
     children: Vec<Vec<NodeId>>,
     parents: Vec<Option<NodeId>>,
-    contexts: Vec<Option<NodeContext>>,
+    /// Boxed: most nodes have none, and an inline formatting context is a few hundred bytes.
+    contexts: Vec<Option<Box<NodeContext>>>,
     calcs: Vec<CalcExpr>,
     use_rounding: bool,
 }
@@ -106,7 +107,7 @@ impl<NodeContext> LayoutTree<NodeContext> {
         self.nodes.push(NodeData::new(style));
         self.children.push(Vec::new());
         self.parents.push(None);
-        self.contexts.push(context);
+        self.contexts.push(context.map(Box::new));
         NodeId::from(idx)
     }
 
@@ -165,12 +166,12 @@ impl<NodeContext> LayoutTree<NodeContext> {
 
     #[inline]
     pub(crate) fn get_node_context(&self, node: NodeId) -> Option<&NodeContext> {
-        self.contexts.get(usize::from(node))?.as_ref()
+        self.contexts.get(usize::from(node))?.as_deref()
     }
 
     #[inline]
     pub(crate) fn get_node_context_mut(&mut self, node: NodeId) -> Option<&mut NodeContext> {
-        self.contexts.get_mut(usize::from(node))?.as_mut()
+        self.contexts.get_mut(usize::from(node))?.as_deref_mut()
     }
 
     #[inline]
@@ -180,7 +181,7 @@ impl<NodeContext> LayoutTree<NodeContext> {
         context: Option<NodeContext>,
     ) -> TaffyResult<()> {
         let idx = self.valid_index(node, TaffyError::InvalidInputNode)?;
-        self.contexts[idx] = context;
+        self.contexts[idx] = context.map(Box::new);
         self.mark_dirty(node)
     }
 
@@ -417,7 +418,7 @@ where
                 (_, false) => {
                     let style = &view.tree.nodes[idx].style;
                     let calcs = &view.tree.calcs;
-                    let context = view.tree.contexts[idx].as_mut();
+                    let context = view.tree.contexts[idx].as_deref_mut();
                     let measure = |known, available| {
                         (view.measure_function)(known, available, node_id, context, style)
                     };

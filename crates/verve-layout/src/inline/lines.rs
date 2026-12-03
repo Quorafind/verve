@@ -275,7 +275,7 @@ fn trailing_space(ifc: &Ifc, chunk: &Chunk, width: f32) -> f32 {
                     return total;
                 }
                 let mut start = *b;
-                while start > *a && text.chars[start - 1] == ' ' {
+                while start > *a && text.ch(start - 1) == ' ' {
                     start -= 1;
                 }
                 total += text.width(start, *b);
@@ -328,12 +328,12 @@ fn cut_point(text: &TextItem, (a, b): (usize, usize), room: f32, before: bool) -
     if cut == a && !before {
         cut = a + 1;
     }
-    while cut < b && cut > a && is_combining(text.chars[cut]) {
+    while cut < b && cut > a && is_combining(text.ch(cut)) {
         cut -= 1;
     }
     if cut == a && !before {
         cut = a + 1;
-        while cut < b && is_combining(text.chars[cut]) {
+        while cut < b && is_combining(text.ch(cut)) {
             cut += 1;
         }
     }

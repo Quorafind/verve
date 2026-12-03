@@ -73,7 +73,9 @@ pub use inline::{
 };
 pub use marker::{Bullet, Symbol};
 pub use mask::{Composite, MaskItem, MaskLayer};
-pub use measure::{FontKey, FontMetrics, HeadlessMeasurer, PlacedGlyph, ShapedRun, TextMeasurer};
+pub use measure::{
+    FontKey, FontMetrics, Glyphs, HeadlessMeasurer, PlacedGlyph, ShapedRun, TextMeasurer,
+};
 pub use smooth::{Glides, Smooth};
 pub use svg::rasterize as rasterize_svg;
 pub use transform::Affine2D;

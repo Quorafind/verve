@@ -759,12 +759,12 @@ fn paint_glyphs(
     at: [f32; 2],
     size: f32,
     color: Rgba,
-    glyphs: &[verve_layout::PlacedGlyph],
+    glyphs: &verve_layout::Glyphs,
     origin: gpui::Point<Pixels>,
     window: &mut Window,
 ) {
     let color = hsla(color);
-    for glyph in glyphs {
+    for glyph in glyphs.iter() {
         if glyph.is_emoji && color.a <= 0.004 {
             continue;
         }

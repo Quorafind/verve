@@ -5,7 +5,6 @@
 //! content is in (which, for a block that scrolls, includes its own frame).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use verve_dom::{NodeId, Rect};
 
@@ -13,7 +12,7 @@ use super::{Effect, Painter};
 use crate::controls::{self, ControlKind, ControlLook, shifted};
 use crate::display_list::{Border, DecorationKind, Fill, PaintItem, Rgba};
 use crate::inline::{Fragment, LineBox, SpanBox, SpanPaint, TextFragment};
-use crate::measure::TextMeasurer;
+use crate::measure::{Glyphs, TextMeasurer};
 use crate::place::{Around, clips_in_frame, padding_box};
 
 /// A collapsed caret painted inside a focused `contenteditable` editing host.
@@ -234,31 +233,27 @@ impl Painter<'_> {
             ));
             return;
         }
-        if text.run.glyphs.is_empty() {
+        if text.glyphs.is_empty() {
             return;
         }
         let at = [origin[0] + text.x, origin[1] + text.baseline];
-        let glyphs = &text.run.glyphs;
+        let glyphs = &text.glyphs;
         if !text.paint.shadows.is_empty() {
             // A shadow is the text's shape in one colour: an emoji has none of its own.
-            let shaped: Arc<[_]> = if glyphs.iter().any(|glyph| glyph.is_emoji) {
-                glyphs
-                    .iter()
-                    .filter(|glyph| !glyph.is_emoji)
-                    .copied()
-                    .collect()
+            let shaped: Glyphs = if glyphs.iter().any(|glyph| glyph.is_emoji) {
+                glyphs.iter().filter(|glyph| !glyph.is_emoji).collect()
             } else {
-                Arc::clone(glyphs)
+                glyphs.clone()
             };
             // CSS Text Decoration 3: first shadow in the list paints on top, so emit in reverse.
             for shadow in text.paint.shadows.iter().rev() {
                 self.items.push(PaintItem::Glyphs {
                     node: text.node,
                     origin: [at[0] + shadow.offset[0], at[1] + shadow.offset[1]],
-                    font: text.run.font,
-                    size: text.run.size,
+                    font: text.font,
+                    size: text.size,
                     color: shadow.color,
-                    glyphs: Arc::clone(&shaped),
+                    glyphs: shaped.clone(),
                 });
             }
         }
@@ -268,18 +263,18 @@ impl Painter<'_> {
         self.items.push(PaintItem::Glyphs {
             node: text.node,
             origin: at,
-            font: text.run.font,
-            size: text.run.size,
+            font: text.font,
+            size: text.size,
             color: text.paint.color,
-            glyphs: Arc::clone(glyphs),
+            glyphs: glyphs.clone(),
         });
         self.decorations(text, at, false);
     }
 
     /// The decorations of `text` that go under its glyphs (`under`) or over them.
     fn decorations(&mut self, text: &TextFragment, at: [f32; 2], under: bool) {
-        let size = text.run.size;
-        let metrics = self.text.measurer.metrics(text.run.font, size);
+        let size = text.size;
+        let metrics = self.text.measurer.metrics(text.font, size);
         for decoration in &text.paint.decorations {
             let below = decoration.kind != DecorationKind::LineThrough;
             if decoration.color[3] <= 0. || below != under {
@@ -324,7 +319,7 @@ fn reaches(line: &LineBox, origin: [f32; 2], around: &[Around]) -> bool {
 /// Where the glyphs and decorations of `text` can reach: from about 1.2 em above the baseline to
 /// 0.6 em below it, and the shadow's offset on top of that.
 fn ink(text: &TextFragment, origin: [f32; 2]) -> Rect {
-    let size = text.run.size;
+    let size = text.size;
     let (mut min_dx, mut max_dx, mut min_dy, mut max_dy) = (0_f32, 0_f32, 0_f32, 0_f32);
     for shadow in &text.paint.shadows {
         min_dx = min_dx.min(shadow.offset[0] - shadow.blur);

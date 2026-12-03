@@ -48,7 +48,7 @@ use std::sync::Arc;
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
     BlendMode, BorderLine, ClipPathShape, Composite, DecorationKind, DecorationStyle, DisplayList,
-    Fill, FilterOp, ImageKey, PaintItem, Placed, PlacedGlyph, PlacedMask, ResolvedHitbox,
+    Fill, FilterOp, Glyphs, ImageKey, PaintItem, Placed, PlacedMask, ResolvedHitbox,
     ResolvedScroller, Rgba, trace,
 };
 
@@ -120,7 +120,7 @@ pub enum Shape {
         origin: [f32; 2],
         size: f32,
         color: Rgba,
-        glyphs: Arc<[PlacedGlyph]>,
+        glyphs: Glyphs,
         bounds: Rect,
     },
     /// An underline, overline or line-through: `bounds` is the line itself.
@@ -740,7 +740,7 @@ fn lower_glyphs(placed: &Placed, out: &mut Vec<Command>) {
             origin: [at.x, at.y],
             size: *size,
             color: fade(*color, placed.opacity),
-            glyphs: Arc::clone(glyphs),
+            glyphs: glyphs.clone(),
             bounds: Rect::new(at.x - size * 0.5, at.y - size * 1.2, reach, size * 1.8),
         },
     });
@@ -1094,7 +1094,7 @@ fn lower_scrollbars(scroller: &ResolvedScroller, out: &mut Vec<Command>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use verve_layout::{Border, Composite, Cursor, DecorationKind, FontKey, Shadow};
+    use verve_layout::{Border, Composite, Cursor, DecorationKind, FontKey, PlacedGlyph, Shadow};
 
     const RED: Rgba = [1., 0., 0., 1.];
     const BLUE: Rgba = [0., 0., 1., 1.];

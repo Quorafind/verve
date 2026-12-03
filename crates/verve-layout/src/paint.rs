@@ -625,7 +625,7 @@ impl Painter<'_> {
                 font: marker.run.font,
                 size: marker.run.size,
                 color: marker.color,
-                glyphs: Arc::clone(&marker.run.glyphs),
+                glyphs: Arc::clone(&marker.run.glyphs).into(),
             });
         }
     }
