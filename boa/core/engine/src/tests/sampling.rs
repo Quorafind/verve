@@ -13,6 +13,7 @@ thread_local! {
 }
 
 /// `ask()`: a native that asks for a sample, which is taken as it returns.
+#[allow(clippy::unnecessary_wraps)]
 fn ask(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     HANDLE.with(|handle| {
         if let Some(handle) = handle.borrow().as_ref() {
