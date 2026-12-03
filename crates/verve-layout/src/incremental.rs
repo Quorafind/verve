@@ -170,9 +170,9 @@ pub(crate) fn classify(
             };
         }
     }
-    if !same_surfaces(old, new, &mut |node| shown.is_shown(node)) {
+    let Some(bars) = surface_changes(old, new, &mut |node| shown.is_shown(node)) else {
         return Step::Full;
-    }
+    };
     for &anchor in &generated.anchors {
         match holder_of((old, new), tree, anchor) {
             Some(holder) => holders.insert(holder),
@@ -191,6 +191,14 @@ pub(crate) fn classify(
         return Step::Full;
     };
     looks.extend(generated.looks);
+    // A media element whose built-in controls show another state (time, buffered, volume,
+    // paused, muted) is painted again; its box stays where it is.
+    for node in bars {
+        let Some(&index) = tree.by_node.get(&node) else {
+            return Step::Full;
+        };
+        looks.push(index);
+    }
     looks.sort_unstable();
     looks.dedup();
     if !holders.is_empty() || !restyles.is_empty() {
@@ -1094,10 +1102,16 @@ fn paints_only(before: &verve_dom::css::Style, after: &verve_dom::css::Style) ->
         .all(|name| name.as_str() == "color" || Impact::of(name) <= Impact::Paint)
 }
 
-/// Whether canvases and live `<video>` surface availability/dimensions are unchanged.
-/// Video `current_time`/`paused`/`buffered` updates intentionally do NOT invalidate layout so
-/// playback frames flow through the separate `VideoFrameTable` without rebuilding `DisplayList`.
-fn same_surfaces(old: &Snapshot, new: &Snapshot, shown: &mut dyn FnMut(NodeId) -> bool) -> bool {
+/// What changed of the canvases and media surfaces on show: `None` when a canvas or a
+/// `<video>` surface came, went or changed size (a layout), else the media elements whose
+/// built-in controls show another state, which only need painting again. Playback time alone
+/// changes nothing for an element without controls: its frames flow through the separate
+/// `VideoFrameTable` without rebuilding the `DisplayList`.
+fn surface_changes(
+    old: &Snapshot,
+    new: &Snapshot,
+    shown: &mut dyn FnMut(NodeId) -> bool,
+) -> Option<Vec<NodeId>> {
     let same_canvases = old.canvases.len() == new.canvases.len()
         && new.canvases.iter().all(|(node, after)| {
             old.canvases.get(node).is_some_and(|before| {
@@ -1106,7 +1120,7 @@ fn same_surfaces(old: &Snapshot, new: &Snapshot, shown: &mut dyn FnMut(NodeId) -
             }) || !shown(*node)
         });
     if !same_canvases {
-        return false;
+        return None;
     }
     let media_sig = |snap: &Snapshot, node: NodeId| {
         let video = snap
@@ -1152,17 +1166,19 @@ fn same_surfaces(old: &Snapshot, new: &Snapshot, shown: &mut dyn FnMut(NodeId) -
         });
         (video, bar)
     };
-    let mut media_unchanged = new
-        .media
-        .keys()
-        .all(|&node| media_sig(old, node) == media_sig(new, node) || !shown(node));
-    if media_unchanged {
-        media_unchanged = old
-            .media
-            .keys()
-            .all(|&node| media_sig(old, node) == media_sig(new, node) || !shown(node));
+    let mut bars = Vec::new();
+    let nodes: BTreeSet<NodeId> = old.media.keys().chain(new.media.keys()).copied().collect();
+    for node in nodes {
+        let (before, after) = (media_sig(old, node), media_sig(new, node));
+        if before == after || !shown(node) {
+            continue;
+        }
+        if before.0 != after.0 {
+            return None;
+        }
+        bars.push(node);
     }
-    media_unchanged
+    Some(bars)
 }
 
 /// The props the boxes `looks` have now, if each is its old props but for how it looks.
