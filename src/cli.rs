@@ -125,6 +125,7 @@ struct Options {
     /// `--force-node-api-uncaught-exceptions-policy`: Node's policy for exceptions native
     /// addons leave uncaught applies to addons built for Node-API below 10 too.
     force_napi_uncaught_policy: bool,
+    report: crate::report::ReportOptions,
     code_cache: Option<PathBuf>,
     /// `--no-code-cache`: no compiled code is kept, whatever the environment says.
     no_code_cache: bool,
@@ -301,6 +302,12 @@ fn parse(args: Vec<String>, node: bool) -> Result<Command, String> {
             "--no-warnings" => options.no_warnings = true,
             "--jitless" => options.jitless = true,
             "--expose-gc" | "--expose_gc" => options.expose_gc = true,
+            "--gc-global" | "--no-concurrent-array-buffer-sweeping" => {}
+            "--gc-interval" => {
+                let n = needs_value("--gc-interval")?;
+                n.parse::<i64>()
+                    .map_err(|_| format!("--gc-interval: not an integer: {n}"))?;
+            }
             "--force-node-api-uncaught-exceptions-policy" => {
                 options.force_napi_uncaught_policy = match value.as_deref() {
                     None | Some("true") => true,
@@ -315,6 +322,20 @@ fn parse(args: Vec<String>, node: bool) -> Result<Command, String> {
             }
             "--no-force-node-api-uncaught-exceptions-policy" => {
                 options.force_napi_uncaught_policy = false;
+            }
+            "--report-on-fatalerror" => options.report.on_fatalerror = true,
+            "--report-uncaught-exception" => options.report.on_uncaught_exception = true,
+            "--report-on-signal" => options.report.on_signal = true,
+            "--report-compact" => options.report.compact = true,
+            "--report-exclude-env" => options.report.exclude_env = true,
+            "--report-directory" | "--report-dir" => {
+                options.report.directory = needs_value(&flag)?;
+            }
+            "--report-filename" => {
+                options.report.filename = needs_value("--report-filename")?;
+            }
+            "--report-signal" => {
+                options.report.signal = Some(needs_value("--report-signal")?);
             }
             "--napi-modules" => {}
             "--code-cache" => {
@@ -628,8 +649,10 @@ fn script(options: Options, argv0: String, embedder: Setup) -> i32 {
         return 70;
     }
     crate::addon::set_force_uncaught_exceptions_policy(options.force_napi_uncaught_policy);
+    crate::report::configure(&options.report, options.node, true);
+    crate::addon::set_fatal_report_hook(Some(crate::report::on_fatal_error));
     if options.expose_gc
-        && let Err(error) = expose_gc(context)
+        && let Err(error) = install_expose_gc(context)
     {
         eprintln!("verve: {}", crate::describe(context, &error));
         return 70;
@@ -768,7 +791,8 @@ fn disable_proto(context: &mut Context, proto: Proto) -> JsResult<()> {
 /// allocator to decide. A finalizer runs on the next turn of the event loop, as Node's do, except
 /// those Node calls from the collector itself (objects of addons built with `NAPI_EXPERIMENTAL`),
 /// which run before `gc()` returns.
-fn expose_gc(context: &mut Context) -> JsResult<()> {
+pub(crate) fn install_expose_gc(context: &mut Context) -> JsResult<()> {
+    crate::shared(context).expose_gc.set(true);
     context.register_global_builtin_callable(
         js_string!("gc"),
         0,
@@ -786,6 +810,7 @@ fn alive(runtime: &mut Runtime) -> bool {
     crate::has_ref_timers(context)
         || crate::process::stdin_keeps_alive(context)
         || crate::worker::alive(context)
+        || crate::worker_threads::alive(context)
         || crate::network::keeps_alive(context)
         || crate::addon::has_active(context)
 }

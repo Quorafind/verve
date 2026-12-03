@@ -215,7 +215,7 @@ fn user() -> String {
         .unwrap_or_default()
 }
 
-fn cores() -> usize {
+pub(crate) fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
@@ -227,7 +227,7 @@ fn meminfo(key: &str) -> Option<f64> {
     Some(kb * 1024.)
 }
 
-fn release() -> String {
+pub(crate) fn release() -> String {
     if let Ok(text) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
         return text.trim().to_owned();
     }
@@ -238,7 +238,7 @@ fn release() -> String {
     }
 }
 
-fn os_type() -> &'static str {
+pub(crate) fn os_type() -> &'static str {
     match std::env::consts::OS {
         "windows" => "Windows_NT",
         "macos" | "ios" => "Darwin",
@@ -248,7 +248,7 @@ fn os_type() -> &'static str {
     }
 }
 
-fn machine() -> &'static str {
+pub(crate) fn machine() -> &'static str {
     match std::env::consts::ARCH {
         "x86_64" => "x86_64",
         "aarch64" => {
@@ -263,28 +263,44 @@ fn machine() -> &'static str {
     }
 }
 
+pub(crate) fn arch_name() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
+        other => other,
+    }
+}
+
+pub(crate) fn os_version() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Windows 10 Pro",
+        "macos" => "Darwin Kernel Version 24.0.0",
+        _ => "#1 SMP",
+    }
+}
+
+pub(crate) fn hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|t| t.trim().to_owned())
+        })
+        .unwrap_or_else(|| "localhost".into())
+}
+
 const OS_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("platform", 0, |_, _, _| {
         Ok(js_text(crate::node::platform()))
     }),
     ("type", 0, |_, _, _| Ok(js_text(os_type()))),
-    ("arch", 0, |_, _, _| {
-        Ok(js_text(match std::env::consts::ARCH {
-            "x86_64" => "x64",
-            "aarch64" => "arm64",
-            "x86" => "ia32",
-            other => other,
-        }))
-    }),
+    ("arch", 0, |_, _, _| Ok(js_text(arch_name()))),
     ("machine", 0, |_, _, _| Ok(js_text(machine()))),
     ("release", 0, |_, _, _| Ok(js_text(&release()))),
-    ("version", 0, |_, _, _| {
-        Ok(js_text(match std::env::consts::OS {
-            "windows" => "Windows 10 Pro",
-            "macos" => "Darwin Kernel Version 24.0.0",
-            _ => "#1 SMP",
-        }))
-    }),
+    ("version", 0, |_, _, _| Ok(js_text(os_version()))),
     ("homedir", 0, |_, _, _| Ok(js_text(&home()))),
     ("tmpdir", 0, |_, _, _| {
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
@@ -296,18 +312,7 @@ const OS_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
             trimmed
         }))
     }),
-    ("hostname", 0, |_, _, _| {
-        let name = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .ok()
-            .or_else(|| {
-                std::fs::read_to_string("/etc/hostname")
-                    .ok()
-                    .map(|t| t.trim().to_owned())
-            })
-            .unwrap_or_else(|| "localhost".into());
-        Ok(js_text(&name))
-    }),
+    ("hostname", 0, |_, _, _| Ok(js_text(&hostname()))),
     ("cpus", 0, |_, _, cx| {
         let mut list = Vec::new();
         for _ in 0..cores() {

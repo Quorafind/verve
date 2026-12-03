@@ -51,6 +51,7 @@ pub(crate) const MODULES: &[(&str, crate::ModuleMaker)] = &[
     ("module", crate::modules::module_module),
     ("timers", crate::timers::module),
     ("async_hooks", crate::hooks::async_hooks_module),
+    ("domain", crate::domain::module),
     (
         "diagnostics_channel",
         crate::hooks::diagnostics_channel_module,
@@ -62,7 +63,7 @@ pub(crate) const MODULES: &[(&str, crate::ModuleMaker)] = &[
     ("timers/promises", crate::timers::promises_module),
     ("vm", crate::vm::vm_module),
     ("v8", crate::vm::v8_module),
-    ("worker_threads", crate::vm::worker_threads_module),
+    ("worker_threads", crate::worker_threads::module),
     ("wasi", crate::vm::wasi_module),
     ("readline", crate::readline::readline_module),
     (
