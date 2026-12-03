@@ -2,6 +2,7 @@
 //! RSA encryption/decryption (OAEP & PKCS#1 v1.5), and ECDH / X25519 key agreement.
 
 use p256::ecdsa::signature::hazmat::{PrehashSigner as _, PrehashVerifier as _};
+use rsa::traits::{PrivateKeyParts as _, PublicKeyParts as _};
 use rsa::{BigUint, Oaep, Pkcs1v15Encrypt, Pkcs1v15Sign, Pss, RsaPrivateKey};
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
@@ -19,6 +20,12 @@ pub(crate) enum RsaSignPadding {
 pub(crate) enum RsaEncPadding {
     Pkcs1v15,
     Oaep { hash: HashAlg },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RsaPrivEncPadding {
+    Pkcs1v15,
+    NoPadding,
 }
 
 pub(crate) fn generate_rsa(
@@ -300,6 +307,92 @@ pub(crate) fn rsa_decrypt(
         RsaEncPadding::Oaep { hash } => sk
             .decrypt(oaep_scheme(hash, label)?, data)
             .map_err(|e| format!("RSA-OAEP decrypt failed: {e}")),
+    }
+}
+
+fn fixed_be(n: &BigUint, width: usize) -> Vec<u8> {
+    let raw = n.to_bytes_be();
+    if raw.len() >= width {
+        return raw[raw.len() - width..].to_vec();
+    }
+    let mut out = vec![0u8; width - raw.len()];
+    out.extend_from_slice(&raw);
+    out
+}
+
+/// RSA private-key encryption (`RSA_private_encrypt`, PKCS#1 v1.5 type-1 block or raw).
+pub(crate) fn rsa_private_encrypt(
+    key: &AsymKey,
+    data: &[u8],
+    padding: RsaPrivEncPadding,
+) -> Result<Vec<u8>, String> {
+    let AsymKey::RsaPrivate(sk) = key else {
+        return Err("RSA privateEncrypt requires an RSA private key".to_owned());
+    };
+    let k = sk.size();
+    let em = match padding {
+        RsaPrivEncPadding::Pkcs1v15 => {
+            if data.len() + 11 > k {
+                return Err("data too large for key size".to_owned());
+            }
+            let ps_len = k - data.len() - 3;
+            let mut em = Vec::with_capacity(k);
+            em.push(0x00);
+            em.push(0x01);
+            em.extend(std::iter::repeat_n(0xff, ps_len));
+            em.push(0x00);
+            em.extend_from_slice(data);
+            em
+        }
+        RsaPrivEncPadding::NoPadding => {
+            if data.len() != k {
+                return Err("data length must match RSA modulus size for RSA_NO_PADDING".to_owned());
+            }
+            data.to_vec()
+        }
+    };
+    let m = BigUint::from_bytes_be(&em);
+    if &m >= sk.n() {
+        return Err("data too large for RSA modulus".to_owned());
+    }
+    let c = m.modpow(sk.d(), sk.n());
+    Ok(fixed_be(&c, k))
+}
+
+/// RSA public-key decryption (`RSA_public_decrypt`, PKCS#1 v1.5 type-1 block or raw).
+pub(crate) fn rsa_public_decrypt(
+    key: &AsymKey,
+    data: &[u8],
+    padding: RsaPrivEncPadding,
+) -> Result<Vec<u8>, String> {
+    let pub_key = key.to_public()?;
+    let AsymKey::RsaPublic(pk) = pub_key else {
+        return Err("RSA publicDecrypt requires an RSA key".to_owned());
+    };
+    let k = pk.size();
+    if data.len() != k {
+        return Err("ciphertext length must match RSA modulus size".to_owned());
+    }
+    let c = BigUint::from_bytes_be(data);
+    if &c >= pk.n() {
+        return Err("ciphertext too large for RSA modulus".to_owned());
+    }
+    let em = fixed_be(&c.modpow(pk.e(), pk.n()), k);
+    match padding {
+        RsaPrivEncPadding::NoPadding => Ok(em),
+        RsaPrivEncPadding::Pkcs1v15 => {
+            if em.len() < 11 || em[0] != 0x00 || em[1] != 0x01 {
+                return Err("invalid PKCS#1 type-1 padding".to_owned());
+            }
+            let sep = em[2..]
+                .iter()
+                .position(|&b| b != 0xff)
+                .ok_or("missing PKCS#1 padding separator")?;
+            if sep < 8 || em[2 + sep] != 0x00 {
+                return Err("invalid PKCS#1 padding".to_owned());
+            }
+            Ok(em[2 + sep + 1..].to_vec())
+        }
     }
 }
 
