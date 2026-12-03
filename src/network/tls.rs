@@ -22,6 +22,9 @@ pub(crate) struct Options {
     pub trusted: Vec<Vec<u8>>,
     pub cert: Vec<u8>,
     pub key: Vec<u8>,
+    pub passphrase: Option<Vec<u8>>,
+    /// PKCS#12 (`.pfx` / `.p12`) bundles as `(raw_bytes, optional_entry_passphrase)`.
+    pub pfx: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     pub alpn: Vec<Vec<u8>>,
     pub reject: bool,
     pub min: String,
@@ -45,12 +48,19 @@ pub(crate) fn options(value: &JsValue, host: &str, cx: &mut Context) -> JsResult
     };
     let bytes = |v: &JsValue, cx: &mut Context| -> JsResult<Vec<u8>> {
         Ok(crate::encoding::bytes_of(v, cx)?.unwrap_or_else(|| {
-            if v.is_undefined() {
+            if v.is_undefined() || v.is_null() {
                 Vec::new()
             } else {
                 crate::print(v).into_bytes()
             }
         }))
+    };
+    let opt_bytes = |v: &JsValue, cx: &mut Context| -> JsResult<Option<Vec<u8>>> {
+        if v.is_undefined() || v.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(bytes(v, cx)?))
+        }
     };
     let mut ca = Vec::new();
     let roots = field("ca", cx)?;
@@ -61,6 +71,42 @@ pub(crate) fn options(value: &JsValue, host: &str, cx: &mut Context) -> JsResult
             }
         } else {
             ca.push(bytes(&roots, cx)?);
+        }
+    }
+    let mut passphrase = opt_bytes(&field("passphrase", cx)?, cx)?;
+    let raw_key = field("key", cx)?;
+    let key = if raw_key.is_object()
+        && !raw_key.is_string()
+        && crate::encoding::bytes_of(&raw_key, cx)?.is_none()
+    {
+        let pem = get(&raw_key, "pem", cx)?;
+        let key_pass = opt_bytes(&get(&raw_key, "passphrase", cx)?, cx)?;
+        if key_pass.is_some() {
+            passphrase = key_pass;
+        }
+        bytes(&pem, cx)?
+    } else {
+        bytes(&raw_key, cx)?
+    };
+    let mut pfx = Vec::new();
+    let raw_pfx = field("pfx", cx)?;
+    if !raw_pfx.is_undefined() && !raw_pfx.is_null() {
+        let items = if raw_pfx.as_object().is_some_and(|o| o.is_array()) {
+            list_of(&raw_pfx, cx)?
+        } else {
+            vec![raw_pfx]
+        };
+        for item in items {
+            if item.is_object()
+                && !item.is_string()
+                && crate::encoding::bytes_of(&item, cx)?.is_none()
+            {
+                let buf = bytes(&get(&item, "buf", cx)?, cx)?;
+                let item_pass = opt_bytes(&get(&item, "passphrase", cx)?, cx)?;
+                pfx.push((buf, item_pass));
+            } else {
+                pfx.push((bytes(&item, cx)?, None));
+            }
         }
     }
     let mut alpn = Vec::new();
@@ -98,7 +144,9 @@ pub(crate) fn options(value: &JsValue, host: &str, cx: &mut Context) -> JsResult
         ca,
         trusted: crate::shared(cx).network.borrow().trusted.clone(),
         cert: bytes(&field("cert", cx)?, cx)?,
-        key: bytes(&field("key", cx)?, cx)?,
+        key,
+        passphrase,
+        pfx,
         alpn,
         reject: reject.is_undefined() || reject.to_boolean(),
         min: text(field("minVersion", cx)?),
@@ -118,9 +166,59 @@ pub(crate) fn certificates(
 ) -> io::Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
     rustls_pemfile::certs(&mut Cursor::new(pem)).collect::<Result<Vec<_>, _>>()
 }
-fn key(pem: &[u8]) -> io::Result<rustls::pki_types::PrivateKeyDer<'static>> {
-    rustls_pemfile::private_key(&mut Cursor::new(pem))?
-        .ok_or_else(|| invalid("PEM private key is missing"))
+fn key(
+    pem: &[u8],
+    passphrase: Option<&[u8]>,
+) -> io::Result<rustls::pki_types::PrivateKeyDer<'static>> {
+    if passphrase.is_none()
+        && let Ok(Some(found)) = rustls_pemfile::private_key(&mut Cursor::new(pem))
+    {
+        return Ok(found);
+    }
+    if pem.is_empty() {
+        return Err(invalid("PEM private key is missing"));
+    }
+    let pkcs8 = crate::crypto::decrypt_private_key_pkcs8_der(pem, passphrase).map_err(invalid)?;
+    Ok(rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8),
+    ))
+}
+fn credentials(
+    options: &Options,
+) -> io::Result<(
+    Vec<rustls::pki_types::CertificateDer<'static>>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+)> {
+    if !options.pfx.is_empty() {
+        let mut certs = Vec::new();
+        let mut priv_key = None;
+        for (raw, item_pass) in &options.pfx {
+            let pass = item_pass
+                .as_deref()
+                .or(options.passphrase.as_deref())
+                .unwrap_or(&[]);
+            let bundle = crate::crypto::parse_pfx(raw, pass).map_err(invalid)?;
+            for der in bundle.certs_der {
+                certs.push(rustls::pki_types::CertificateDer::from(der));
+            }
+            if priv_key.is_none()
+                && let Some(pkcs8) = bundle.private_key_pkcs8
+            {
+                priv_key = Some(rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8),
+                ));
+            }
+        }
+        let priv_key = priv_key.ok_or_else(|| invalid("PKCS#12 bundle contains no private key"))?;
+        if certs.is_empty() {
+            return Err(invalid("PKCS#12 bundle contains no certificate"));
+        }
+        return Ok((certs, priv_key));
+    }
+    Ok((
+        certificates(&options.cert)?,
+        key(&options.key, options.passphrase.as_deref())?,
+    ))
 }
 fn roots(options: &Options) -> io::Result<rustls::RootCertStore> {
     let mut roots = rustls::RootCertStore::empty();
@@ -337,11 +435,12 @@ pub(crate) fn client(options: &Options) -> io::Result<rustls::Connection> {
             custom_identity: options.custom_identity,
             error: options.verification.clone(),
         }));
-    let mut config = if options.cert.is_empty() {
+    let mut config = if options.cert.is_empty() && options.pfx.is_empty() {
         builder.with_no_client_auth()
     } else {
+        let (certs, priv_key) = credentials(options)?;
         builder
-            .with_client_auth_cert(certificates(&options.cert)?, key(&options.key)?)
+            .with_client_auth_cert(certs, priv_key)
             .map_err(invalid)?
     };
     config.alpn_protocols = options.alpn.clone();
@@ -452,16 +551,16 @@ pub(crate) fn server(options: &Options) -> io::Result<rustls::Connection> {
         builder.with_no_client_auth()
     };
     let mut config = if options.contexts.is_empty() {
-        builder
-            .with_single_cert(certificates(&options.cert)?, key(&options.key)?)
-            .map_err(invalid)?
+        let (certs, priv_key) = credentials(options)?;
+        builder.with_single_cert(certs, priv_key).map_err(invalid)?
     } else {
         let signer = |option: &Options| -> io::Result<rustls::sign::CertifiedKey> {
+            let (certs, priv_key) = credentials(option)?;
             Ok(rustls::sign::CertifiedKey::new(
-                certificates(&option.cert)?,
+                certs,
                 provider
                     .key_provider
-                    .load_private_key(key(&option.key)?)
+                    .load_private_key(priv_key)
                     .map_err(invalid)?,
             ))
         };

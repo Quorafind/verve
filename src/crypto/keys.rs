@@ -286,8 +286,8 @@ pub(crate) fn encode_pem(label: &str, der: &[u8]) -> String {
     out
 }
 
-/// Decodes the first PEM block from `input`, returning `(label, der_bytes)`.
-pub(crate) fn decode_pem(input: &[u8]) -> Option<(String, Vec<u8>)> {
+/// Decodes the first PEM block from `input`, returning `(label, headers, der_bytes)`.
+pub(crate) fn decode_pem_block(input: &[u8]) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
     let text = std::str::from_utf8(input).ok()?;
     let begin = text.find("-----BEGIN ")?;
     let after_begin = &text[begin + 11..];
@@ -296,12 +296,26 @@ pub(crate) fn decode_pem(input: &[u8]) -> Option<(String, Vec<u8>)> {
     let body_start = &after_begin[header_end + 5..];
     let end_marker = format!("-----END {label}-----");
     let end = body_start.find(&end_marker)?;
-    let b64: String = body_start[..end]
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
+    let mut headers = Vec::new();
+    let mut b64 = String::new();
+    let mut in_headers = true;
+    for raw_line in body_start[..end].lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if !headers.is_empty() {
+                in_headers = false;
+            }
+            continue;
+        }
+        if in_headers && let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_owned(), v.trim().to_owned()));
+            continue;
+        }
+        in_headers = false;
+        b64.push_str(line);
+    }
     let der = crate::encoding::unbase64(&b64)?;
-    Some((label, der))
+    Some((label, headers, der))
 }
 
 struct Tlv<'a> {
@@ -441,6 +455,7 @@ pub(crate) fn parse_public_bytes(
     bytes: &[u8],
     format: Option<&str>,
     key_type: Option<&str>,
+    passphrase: Option<&[u8]>,
 ) -> Result<AsymKey, String> {
     if format == Some("der") {
         return match key_type {
@@ -460,7 +475,7 @@ pub(crate) fn parse_public_bytes(
                 }),
         };
     }
-    if let Some((label, der)) = decode_pem(bytes) {
+    if let Some((label, _, der)) = decode_pem_block(bytes) {
         return match label.as_str() {
             "PUBLIC KEY" => parse_spki_der(&der),
             "RSA PUBLIC KEY" => rsa::RsaPublicKey::from_pkcs1_der(&der)
@@ -472,20 +487,26 @@ pub(crate) fn parse_public_bytes(
                 })?;
                 parse_spki_der(spki)
             }
-            "PRIVATE KEY" | "RSA PRIVATE KEY" | "EC PRIVATE KEY" => {
-                parse_private_bytes(bytes, Some("pem"), None)?.to_public()
+            "PRIVATE KEY" | "ENCRYPTED PRIVATE KEY" | "RSA PRIVATE KEY" | "EC PRIVATE KEY" => {
+                parse_private_bytes(bytes, Some("pem"), None, passphrase)?.to_public()
             }
             other => Err(format!("unsupported PEM label: {other}")),
         };
     }
-    parse_spki_der(bytes)
-        .or_else(|_| parse_private_bytes(bytes, Some("der"), None).and_then(|k| k.to_public()))
+    parse_spki_der(bytes).or_else(|_| {
+        parse_private_bytes(bytes, Some("der"), None, passphrase).and_then(|k| k.to_public())
+    })
+}
+
+fn require_passphrase(passphrase: Option<&[u8]>) -> Result<&[u8], String> {
+    passphrase.ok_or_else(|| "encrypted private key requires a passphrase".to_owned())
 }
 
 pub(crate) fn parse_private_bytes(
     bytes: &[u8],
     format: Option<&str>,
     key_type: Option<&str>,
+    passphrase: Option<&[u8]>,
 ) -> Result<AsymKey, String> {
     if format == Some("der") {
         return match key_type {
@@ -497,6 +518,14 @@ pub(crate) fn parse_private_bytes(
                 .or_else(|_| p384::SecretKey::from_sec1_der(bytes).map(AsymKey::P384Private))
                 .map_err(|e| format!("invalid SEC1 private key: {e}")),
             _ => parse_pkcs8_der(bytes)
+                .or_else(|e| {
+                    if let Some(pass) = passphrase
+                        && let Ok(plain) = super::encrypted::decrypt_pkcs8_der(bytes, pass)
+                    {
+                        return parse_pkcs8_der(&plain);
+                    }
+                    Err(e)
+                })
                 .or_else(|_| {
                     rsa::RsaPrivateKey::from_pkcs1_der(bytes)
                         .map(|k| AsymKey::RsaPrivate(Box::new(k)))
@@ -512,9 +541,23 @@ pub(crate) fn parse_private_bytes(
                 }),
         };
     }
-    if let Some((label, der)) = decode_pem(bytes) {
+    if let Some((label, headers, raw_der)) = decode_pem_block(bytes) {
+        let dek_info = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("DEK-Info"))
+            .map(|(_, v)| v.as_str());
+        let der = if let Some(dek) = dek_info {
+            super::encrypted::decrypt_legacy_pem(dek, &raw_der, require_passphrase(passphrase)?)?
+        } else {
+            raw_der
+        };
         return match label.as_str() {
             "PRIVATE KEY" => parse_pkcs8_der(&der),
+            "ENCRYPTED PRIVATE KEY" => {
+                let plain =
+                    super::encrypted::decrypt_pkcs8_der(&der, require_passphrase(passphrase)?)?;
+                parse_pkcs8_der(&plain)
+            }
             "RSA PRIVATE KEY" => rsa::RsaPrivateKey::from_pkcs1_der(&der)
                 .map(|k| AsymKey::RsaPrivate(Box::new(k)))
                 .map_err(|e| format!("invalid RSA PRIVATE KEY: {e}")),
@@ -522,13 +565,19 @@ pub(crate) fn parse_private_bytes(
                 .map(AsymKey::P256Private)
                 .or_else(|_| p384::SecretKey::from_sec1_der(&der).map(AsymKey::P384Private))
                 .map_err(|e| format!("invalid EC PRIVATE KEY: {e}")),
-            "ENCRYPTED PRIVATE KEY" => {
-                Err("encrypted PKCS#8 private keys (passphrase) are not supported".to_owned())
-            }
             other => Err(format!("unsupported private PEM label: {other}")),
         };
     }
-    parse_private_bytes(bytes, Some("der"), key_type)
+    parse_private_bytes(bytes, Some("der"), key_type, passphrase)
+}
+
+/// Parses and decrypts any supported PEM or DER private key into a plaintext PKCS#8 DER blob,
+/// used by `node:tls` when loading passphrase-protected private keys.
+pub(crate) fn decrypt_private_key_pkcs8_der(
+    bytes: &[u8],
+    passphrase: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    parse_private_bytes(bytes, None, None, passphrase)?.to_pkcs8_der()
 }
 
 pub(crate) fn parse_raw_public(curve_or_okp: &str, bytes: &[u8]) -> Result<AsymKey, String> {
