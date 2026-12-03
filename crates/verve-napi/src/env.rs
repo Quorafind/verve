@@ -120,6 +120,10 @@ pub struct NapiEnv {
     pub(crate) async_bridge: Arc<EnvAsyncBridge>,
     pub(crate) cx: Cell<*mut Context>,
     pub(crate) handles: RefCell<Vec<JsValue>>,
+    /// How many of `handles` belong to open scopes. A closed scope only lowers it, as V8 does:
+    /// its slots stay readable until a later value takes them or the callback returns, because
+    /// node-addon-api code commonly returns a value made inside a `Napi::HandleScope` it opened.
+    pub(crate) top: Cell<usize>,
     pub(crate) scopes: RefCell<Vec<ScopeFrame>>,
     pub(crate) callbacks: RefCell<Vec<CallbackFrame>>,
     pub(crate) refs: RefCell<HashMap<usize, RefSlot>>,
@@ -168,6 +172,7 @@ impl NapiEnv {
             async_bridge,
             cx: Cell::new(null_mut()),
             handles: RefCell::new(Vec::with_capacity(64)),
+            top: Cell::new(0),
             scopes: RefCell::new(Vec::with_capacity(16)),
             callbacks: RefCell::new(Vec::with_capacity(8)),
             refs: RefCell::new(HashMap::new()),
@@ -267,7 +272,7 @@ impl NapiEnv {
     /// Runs `f` with `context` temporarily bound to this env and a fresh handle scope open.
     pub(crate) fn enter_context<R>(&self, context: &mut Context, f: impl FnOnce(&Self) -> R) -> R {
         let prev = self.cx.replace(std::ptr::from_mut(context));
-        let scope_base = self.handles.borrow().len();
+        let scope_base = self.top.get();
         self.scopes.borrow_mut().push(ScopeFrame {
             base: scope_base,
             escape_slot: None,
@@ -281,6 +286,7 @@ impl NapiEnv {
             fn drop(&mut self) {
                 if let Some(frame) = self.env.scopes.borrow_mut().pop() {
                     self.env.handles.borrow_mut().truncate(frame.base);
+                    self.env.top.set(frame.base);
                 }
                 self.env.cx.set(self.prev);
             }
@@ -307,9 +313,21 @@ impl NapiEnv {
 
     /// Interns `value` in the current handle scope and returns its 1-based opaque `napi_value`.
     pub(crate) fn alloc_value(&self, value: JsValue) -> napi_value {
+        (self.push_slot(value) + 1) as napi_value
+    }
+
+    /// Puts `value` in the first slot above the open scopes, reusing a closed scope's, and
+    /// answers its index.
+    fn push_slot(&self, value: JsValue) -> usize {
         let mut handles = self.handles.borrow_mut();
-        handles.push(value);
-        handles.len() as napi_value
+        let top = self.top.get();
+        if top < handles.len() {
+            handles[top] = value;
+        } else {
+            handles.push(value);
+        }
+        self.top.set(top + 1);
+        top
     }
 
     /// Looks up a 1-based `napi_value` slot, returning a cloned `JsValue`.
@@ -322,17 +340,9 @@ impl NapiEnv {
     }
 
     pub(crate) fn open_scope(&self, escapable: bool) -> usize {
-        let mut handles = self.handles.borrow_mut();
-        let escape_slot = if escapable {
-            // Reserve one slot in the parent scope that `napi_escape_handle` will overwrite.
-            let slot = handles.len();
-            handles.push(JsValue::undefined());
-            Some(slot)
-        } else {
-            None
-        };
-        let base = handles.len();
-        drop(handles);
+        // Reserve one slot in the parent scope that `napi_escape_handle` will overwrite.
+        let escape_slot = escapable.then(|| self.push_slot(JsValue::undefined()));
+        let base = self.top.get();
         let mut scopes = self.scopes.borrow_mut();
         scopes.push(ScopeFrame {
             base,
@@ -348,7 +358,7 @@ impl NapiEnv {
             return napi_handle_scope_mismatch;
         }
         if let Some(frame) = scopes.pop() {
-            self.handles.borrow_mut().truncate(frame.base);
+            self.top.set(frame.base);
         }
         napi_ok
     }
@@ -488,6 +498,7 @@ impl NapiEnv {
         self.async_contexts.borrow_mut().clear();
         self.tsfn_js.borrow_mut().clear();
         self.handles.borrow_mut().clear();
+        self.top.set(0);
     }
 
     fn run_cleanup_hooks(&self) {
