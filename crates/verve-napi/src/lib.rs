@@ -14,8 +14,11 @@ mod objects;
 mod objects_ext;
 pub mod sys;
 mod tsfn;
+mod uv_shim;
 mod v10;
 mod values;
+
+pub use errors::set_fatal_report_hook;
 
 use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
@@ -44,10 +47,31 @@ pub struct HostCallbacks {
     pub is_buffer: fn(&JsValue, &mut Context) -> bool,
 }
 
+/// Optional host hooks bridging Node-API async operations and callbacks to `node:async_hooks`
+/// and `node:domain`.
+#[derive(Clone, Copy)]
+pub struct RuntimeHooks {
+    /// Fires `async_hooks` `init` for a resource and returns the allocated async ID.
+    pub async_init: fn(&mut Context, &JsObject, &str) -> u64,
+    /// Pushes `(async_id, resource)` onto the execution stack and fires `before` hooks.
+    pub async_before: fn(&mut Context, u64, &JsObject),
+    /// Fires `after` hooks and pops `async_id` from the execution stack.
+    pub async_after: fn(&mut Context, u64),
+    /// Schedules asynchronous `destroy` hook delivery for `async_id`.
+    pub async_destroy: fn(&mut Context, u64),
+    /// Enters `recv.domain` (if present and active) and returns the entered domain object.
+    pub domain_enter: fn(&mut Context, &JsValue) -> Option<JsObject>,
+    /// Exits a domain previously entered by `domain_enter`.
+    pub domain_exit: fn(&mut Context, &JsObject),
+    /// Tags a thrown JS error with the domain that was active in `napi_make_callback`.
+    pub domain_attach_thrown: fn(&mut Context, &JsValue, &JsObject),
+}
+
 /// Per-isolate N-API manager owning every loaded addon's [`NapiEnv`] and tracking active ref'd
 /// async handles that keep the process alive.
 pub struct NapiState {
     host: Arc<HostCallbacks>,
+    runtime_hooks: RefCell<Option<RuntimeHooks>>,
     envs: RefCell<Vec<Pin<Box<NapiEnv>>>>,
     active_refs: Arc<AtomicUsize>,
 }
@@ -59,8 +83,18 @@ impl NapiState {
         force_link_symbols();
         Self {
             host,
+            runtime_hooks: RefCell::new(None),
             envs: RefCell::new(Vec::new()),
             active_refs: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Installs optional `async_hooks` and `domain` runtime bridges used by every addon loaded
+    /// in this isolate.
+    pub fn set_runtime_hooks(&self, hooks: RuntimeHooks) {
+        *self.runtime_hooks.borrow_mut() = Some(hooks);
+        for env in self.envs.borrow().iter() {
+            env.runtime_hooks.set(Some(hooks));
         }
     }
 
@@ -113,6 +147,7 @@ impl NapiState {
             filename,
             api_version,
             Arc::clone(&self.host),
+            *self.runtime_hooks.borrow(),
             Arc::clone(&self.active_refs),
         ));
         let env_ptr: *mut NapiEnv = std::ptr::from_ref(env_box.as_ref().get_ref()).cast_mut();
@@ -293,6 +328,7 @@ pub fn force_link_symbols() {
     force_link_p1();
     force_link_p2();
     force_link_p3();
+    force_link_uv();
 }
 
 fn force_link_p0() {
@@ -471,6 +507,36 @@ fn force_link_p3() {
         v10::node_api_create_external_string_latin1 as *const c_void,
         v10::node_api_create_external_string_utf16 as *const c_void,
         v10::node_api_get_module_file_name as *const c_void,
+    ];
+    std::hint::black_box(table);
+}
+
+fn force_link_uv() {
+    let table: &[*const c_void] = &[
+        uv_shim::uv_async_init as *const c_void,
+        uv_shim::uv_async_send as *const c_void,
+        uv_shim::uv_check_init as *const c_void,
+        uv_shim::uv_check_start as *const c_void,
+        uv_shim::uv_check_stop as *const c_void,
+        uv_shim::uv_idle_init as *const c_void,
+        uv_shim::uv_idle_start as *const c_void,
+        uv_shim::uv_idle_stop as *const c_void,
+        uv_shim::uv_close as *const c_void,
+        uv_shim::uv_ref as *const c_void,
+        uv_shim::uv_unref as *const c_void,
+        uv_shim::uv_is_closing as *const c_void,
+        uv_shim::uv_is_active as *const c_void,
+        uv_shim::uv_queue_work as *const c_void,
+        uv_shim::uv_mutex_init as *const c_void,
+        uv_shim::uv_mutex_lock as *const c_void,
+        uv_shim::uv_mutex_trylock as *const c_void,
+        uv_shim::uv_mutex_unlock as *const c_void,
+        uv_shim::uv_mutex_destroy as *const c_void,
+        uv_shim::uv_thread_create as *const c_void,
+        uv_shim::uv_thread_join as *const c_void,
+        uv_shim::uv_sleep as *const c_void,
+        uv_shim::uv_hrtime as *const c_void,
+        uv_shim::uv_now as *const c_void,
     ];
     std::hint::black_box(table);
 }
