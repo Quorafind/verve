@@ -108,13 +108,15 @@ impl Pictures {
         // What a list makes is the same while its revision is; where the group is in the window
         // moves with the scrolling, which the revision does not say. The text of the group is not
         // part of the picture.
-        (
-            list.revision,
-            scale.to_bits(),
-            Arc::as_ptr(&self.table),
-            Arc::as_ptr(&self.videos),
-        )
-            .hash(&mut hasher);
+        (list.revision, scale.to_bits(), Arc::as_ptr(&self.table)).hash(&mut hasher);
+        // A group that draws a video is made again for each of its frames, by the frame's own
+        // number; one without is kept while video elsewhere on the page plays.
+        for command in group {
+            if let crate::plan::Shape::Video { node, .. } = command.shape {
+                let seq = self.videos.get(node).map(|frame| frame.seq);
+                (node, seq).hash(&mut hasher);
+            }
+        }
         let mut place = |rect: Rect| {
             [rect.x, rect.y, rect.width, rect.height]
                 .map(f32::to_bits)
@@ -753,5 +755,63 @@ mod tests {
         assert!(pictures.set_videos(Arc::new(VideoFrameTable::default())));
         assert_eq!(pictures.take_retired().len(), 1);
         assert!(pictures.by_video.is_empty());
+    }
+
+    #[test]
+    fn a_mask_without_video_is_kept_while_frames_change_and_one_with_video_is_remade() {
+        let mut pictures = Pictures::default();
+        let list = DisplayList::default();
+        let rect = Rect::new(0., 0., 4., 4.);
+        let mask = MaskPlan {
+            bounds: rect,
+            layers: Vec::new(),
+        };
+        let fill = vec![Command {
+            clip: None,
+            shape: crate::plan::Shape::Fill {
+                bounds: rect,
+                radii: [0.; 4],
+                paint: crate::plan::Paint::Solid([1., 0., 0., 1.]),
+            },
+        }];
+        let video = vec![Command {
+            clip: None,
+            shape: crate::plan::Shape::Video {
+                bounds: rect,
+                visible: rect,
+                radii: [0.; 4],
+                node: 7,
+                alpha: 1.,
+            },
+        }];
+        let frames = |seq: u64| {
+            let frame = Arc::new(VideoFrame {
+                seq,
+                width: 2,
+                height: 2,
+                pixels: Arc::from([0u8, 0, 0, 255].repeat(4)),
+            });
+            Arc::new(VideoFrameTable::new([(7, frame)].into()))
+        };
+
+        pictures.set_videos(frames(1));
+        let _ = pictures.masked(&list, (&mask, &fill), 1.);
+        let _ = pictures.masked(&list, (&mask, &video), 1.);
+        assert_eq!(pictures.by_mask.len(), 2);
+
+        // The next frame: the group without video keeps its bake, the video's is made again.
+        pictures.set_videos(frames(2));
+        let _ = pictures.masked(&list, (&mask, &fill), 1.);
+        assert_eq!(
+            pictures.by_mask.len(),
+            2,
+            "no new bake for the group without video"
+        );
+        let _ = pictures.masked(&list, (&mask, &video), 1.);
+        assert_eq!(
+            pictures.by_mask.len(),
+            3,
+            "the video's group shows the new frame"
+        );
     }
 }
