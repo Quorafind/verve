@@ -39,8 +39,8 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Pipes::{
-    CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_WAIT,
+    CreateNamedPipeW, CreatePipe, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
@@ -85,17 +85,29 @@ impl Drop for Owned {
 }
 
 /// The parent's end of a pipe, for the reactor to poll.
-pub(crate) struct Io(NamedPipe);
+pub(crate) struct Io(NamedPipe, Option<u32>);
 
 impl Io {
     /// A pipe the child was started with, found at descriptor `fd` of the table it inherited.
     pub(super) fn inherited(fd: i32) -> Option<Self> {
         let handle = inherited_handle(fd)?;
+        let mut server_pid: u32 = 0;
+        // SAFETY: `handle` is an inherited named-pipe handle; `server_pid` is a valid out pointer.
+        let peer = (unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) } != 0
+            && server_pid != 0)
+            .then_some(server_pid);
         // SAFETY: the handle was handed down for this use and nothing else owns it; the parent
         // opened it overlapped, as a named pipe the reactor can poll must be.
-        Some(Self(unsafe {
-            NamedPipe::from_raw_handle(handle as RawHandle)
-        }))
+        Some(Self(
+            unsafe { NamedPipe::from_raw_handle(handle as RawHandle) },
+            peer,
+        ))
+    }
+
+    /// The PID of the server process that created this named pipe (the parent process for a child's
+    /// inherited IPC pipe), used by `WSADuplicateSocketW` when transferring sockets to the parent.
+    pub(crate) fn peer_pid(&self) -> Option<u32> {
+        self.1
     }
 
     /// Windows cannot close one direction of a pipe: the caller drops it instead.
@@ -832,7 +844,7 @@ fn named_pipe(flow: Flow, child_polls: bool) -> io::Result<(Parent, ChildEnd)> {
     // SAFETY: the handle is an overlapped pipe, which nothing else owns now.
     let parent = unsafe { NamedPipe::from_raw_handle(handle as RawHandle) };
     Ok((
-        Parent::Reactor(Io(parent)),
+        Parent::Reactor(Io(parent, None)),
         ChildEnd {
             handle: Owned(client),
             flags: FOPEN | FPIPE,

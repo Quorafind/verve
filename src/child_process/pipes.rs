@@ -34,8 +34,15 @@ struct Channel {
     inflight: bool,
     ended: bool,
     finished: bool,
-    writes: VecDeque<(Vec<u8>, usize)>,
+    writes: VecDeque<PipeWrite>,
     end: bool,
+}
+
+struct PipeWrite {
+    data: Vec<u8>,
+    at: usize,
+    #[cfg(unix)]
+    fd: Option<std::os::fd::OwnedFd>,
 }
 
 /// Every pipe and running program of one reactor.
@@ -72,7 +79,22 @@ impl Pipes {
             }
             Command::Write(id, data) if self.channels.contains_key(&id) => {
                 if let Some(c) = self.channels.get_mut(&id) {
-                    c.writes.push_back((data, 0));
+                    c.writes.push_back(PipeWrite {
+                        data,
+                        at: 0,
+                        #[cfg(unix)]
+                        fd: None,
+                    });
+                }
+            }
+            #[cfg(unix)]
+            Command::PipeWriteWithFd(id, data, fd) if self.channels.contains_key(&id) => {
+                if let Some(c) = self.channels.get_mut(&id) {
+                    c.writes.push_back(PipeWrite {
+                        data,
+                        at: 0,
+                        fd: Some(fd),
+                    });
                 }
             }
             Command::End(id) if self.channels.contains_key(&id) => {
@@ -166,13 +188,31 @@ impl Channel {
             return;
         };
         while self.writable {
-            let Some((data, at)) = self.writes.front_mut() else {
+            let Some(item) = self.writes.front_mut() else {
                 break;
             };
-            if *at < data.len() {
-                match io.write(&data[*at..]) {
+            if item.at < item.data.len() {
+                #[cfg(unix)]
+                let wrote = if let Some(ref fd) = item.fd {
+                    use std::os::fd::AsRawFd;
+                    super::handle::send_with_fd(
+                        io.as_raw_fd(),
+                        &item.data[item.at..],
+                        fd.as_raw_fd(),
+                    )
+                } else {
+                    io.write(&item.data[item.at..])
+                };
+                #[cfg(not(unix))]
+                let wrote = io.write(&item.data[item.at..]);
+                match wrote {
                     Ok(n) => {
-                        *at += n;
+                        item.at += n;
+                        #[cfg(unix)]
+                        {
+                            // Ancillary fd is transmitted with the first bytes of the chunk.
+                            item.fd = None;
+                        }
                         self.inflight = cfg!(windows);
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -188,8 +228,8 @@ impl Channel {
                     }
                 }
             }
-            if *at >= data.len() {
-                let len = data.len();
+            if item.at >= item.data.len() {
+                let len = item.data.len();
                 self.writes.pop_front();
                 let _ = out.send((id, Event::Written(len)));
             }
@@ -221,8 +261,30 @@ impl Channel {
             return;
         };
         let mut chunk = vec![0; CHUNK];
-        match io.read(&mut chunk) {
+        #[cfg(unix)]
+        let read_result = if self.flow == Flow::Both {
+            super::handle::recv_with_fds(io.as_raw_fd(), &mut chunk)
+        } else {
+            io.read(&mut chunk).map(|n| (n, Vec::new()))
+        };
+        #[cfg(not(unix))]
+        let read_result = io.read(&mut chunk);
+        match read_result {
+            #[cfg(unix)]
+            Ok((0, _)) => self.ended_with(id, out, Event::End),
+            #[cfg(unix)]
+            Ok((n, fds)) => {
+                chunk.truncate(n);
+                self.credit = false;
+                if fds.is_empty() {
+                    let _ = out.send((id, Event::Data(chunk)));
+                } else {
+                    let _ = out.send((id, Event::DataWithFds(chunk, fds)));
+                }
+            }
+            #[cfg(not(unix))]
             Ok(0) => self.ended_with(id, out, Event::End),
+            #[cfg(not(unix))]
             Ok(n) => {
                 chunk.truncate(n);
                 self.credit = false;

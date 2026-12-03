@@ -46,6 +46,16 @@ impl Io {
     pub(super) fn shutdown_write(&mut self) -> bool {
         self.0.shutdown(std::net::Shutdown::Write).is_ok()
     }
+
+    /// The underlying socket descriptor, for `SCM_RIGHTS` handle transfers over IPC.
+    pub(crate) fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+
+    /// Unix `SCM_RIGHTS` transfers descriptors without targeting a peer PID.
+    pub(crate) fn peer_pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 impl io::Read for Io {

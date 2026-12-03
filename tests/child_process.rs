@@ -470,7 +470,7 @@ fn sending_a_handle_is_refused_and_a_closed_channel_is_reported() {
     ));
     assert_eq!(
         stdout.trim(),
-        "ERR_IPC_CHANNEL_CLOSED false ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"
+        "ERR_IPC_CHANNEL_CLOSED false ERR_INVALID_HANDLE_TYPE"
     );
 }
 
@@ -689,4 +689,117 @@ fn a_detached_child_leads_a_session_of_its_own() {
         "#,
     );
     assert_eq!(stdout.trim(), "true true");
+}
+
+#[test]
+fn fork_transfers_tcp_socket_handle_both_ways() {
+    let dir = common::Dir::new("fork-handle-socket");
+    let child = dir.file(
+        "child.js",
+        r#"
+        const net = require('net');
+        process.on('message', (msg, handle) => {
+            if (msg === 'socket' && handle) {
+                handle.on('data', (chunk) => {
+                    handle.end('child:' + chunk.toString());
+                });
+            } else if (msg && msg.connectPort) {
+                const c = net.connect(msg.connectPort, '127.0.0.1', () => {
+                    process.send('back', c);
+                });
+            } else if (msg === 'done') {
+                process.disconnect();
+            }
+        });
+        "#,
+    );
+    let child = serde_json::to_string(&child.to_string_lossy()).unwrap();
+    let stdout = output(&format!(
+        r#"
+        const net = require('net');
+        const {{ fork }} = require('child_process');
+        const child = fork({child}, [], {{ execPath: {exe}, execArgv: ['-A'], silent: true }});
+        const out = [];
+
+        // 1) Parent accepts a TCP connection and hands the socket to the child.
+        const s1 = net.createServer((sock) => {{
+            sock.pause();
+            child.send('socket', sock);
+        }});
+        s1.listen(0, '127.0.0.1', () => {{
+            const client = net.connect(s1.address().port, '127.0.0.1', () => {{
+                client.write('hello');
+            }});
+            let buf = '';
+            client.on('data', (d) => buf += d.toString());
+            client.on('end', () => {{
+                out.push(buf);
+                s1.close();
+                // 2) Child opens a TCP socket and sends it back to the parent.
+                const s2 = net.createServer((srvSock) => {{
+                    let got = '';
+                    srvSock.on('data', (d) => got += d.toString());
+                    srvSock.on('end', () => {{
+                        out.push(got);
+                        s2.close();
+                        child.send('done');
+                    }});
+                }});
+                s2.listen(0, '127.0.0.1', () => {{
+                    child.send({{ connectPort: s2.address().port }});
+                }});
+            }});
+        }});
+        child.on('message', (msg, handle) => {{
+            if (msg === 'back' && handle) {{
+                handle.end('from-parent-via-child-sock');
+            }}
+        }});
+        child.on('close', () => console.log(out.join('|')));
+        "#,
+        exe = verve_path()
+    ));
+    assert_eq!(stdout.trim(), "child:hello|from-parent-via-child-sock");
+}
+
+#[test]
+fn fork_transfers_tcp_server_handle_to_child() {
+    let dir = common::Dir::new("fork-handle-server");
+    let child = dir.file(
+        "child.js",
+        r#"
+        process.on('message', (msg, server) => {
+            if (msg === 'server' && server) {
+                server.on('connection', (sock) => {
+                    sock.end('handled-by-child:' + server.address().port);
+                    server.close(() => process.disconnect());
+                });
+                process.send('ready');
+            }
+        });
+        "#,
+    );
+    let child = serde_json::to_string(&child.to_string_lossy()).unwrap();
+    let stdout = output(&format!(
+        r#"
+        const net = require('net');
+        const {{ fork }} = require('child_process');
+        const child = fork({child}, [], {{ execPath: {exe}, execArgv: ['-A'], silent: true }});
+        const srv = net.createServer();
+        srv.listen(0, '127.0.0.1', () => {{
+            const port = srv.address().port;
+            child.on('message', (m) => {{
+                if (m === 'ready') {{
+                    const c = net.connect(port, '127.0.0.1');
+                    let buf = '';
+                    c.on('data', (d) => buf += d.toString());
+                    c.on('end', () => console.log(buf === 'handled-by-child:' + port));
+                }}
+            }});
+            child.send('server', srv);
+        }});
+        "#,
+        exe = verve_path()
+    ));
+    assert_eq!(stdout.trim(), "true");
 }
