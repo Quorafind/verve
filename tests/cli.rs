@@ -82,7 +82,7 @@ fn the_version_and_bad_flags() {
         "{}",
         ran.stderr
     );
-    assert!(ran.stderr.contains("usage: verve run"), "{}", ran.stderr);
+    assert!(ran.stderr.contains("usage: verve [run]"), "{}", ran.stderr);
     let ran = verve(&["run"], &std::env::temp_dir(), b"");
     assert_eq!(ran.code, 9);
 }
