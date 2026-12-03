@@ -183,7 +183,7 @@ const PROCESS_FUNCTIONS: &[(
                 "ERR_INVALID_ARG_TYPE",
             ));
         }
-        crate::microtask(cx, callback, args.iter().skip(1).cloned().collect());
+        crate::next_tick(cx, callback, args.iter().skip(1).cloned().collect());
         Ok(JsValue::undefined())
     }),
     ("cwd", 0, |_, _, cx| {
@@ -412,6 +412,10 @@ fn exit_behavior(context: &Context) -> ExitBehavior {
 
 /// `process.exit(code)`: what the realm's [`ExitBehavior`] says happens.
 fn exit(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let parsed_code = exit_code_of(&arg(args, 0), context)?;
+    if let Some(err) = crate::worker_threads::request_exit(context, parsed_code) {
+        return Err(err);
+    }
     match exit_behavior(context) {
         ExitBehavior::Note => note_exit(this, args, context),
         ExitBehavior::Process => {
@@ -638,6 +642,7 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
         process.set(JsString::from(name), stream, false, context)?;
     }
     crate::permission::install(context, &process)?;
+    crate::report::install(context, &process)?;
     crate::native::define_global(context, "process", process)?;
     Ok(())
 }
@@ -700,15 +705,13 @@ fn apply_arguments(context: &mut Context, process: &JsObject, info: &ProcessInfo
     Ok(())
 }
 
-fn apply_versions(context: &mut Context, process: &JsObject, info: &ProcessInfo) -> JsResult<()> {
-    let versions = object(context);
-    versions.set(js_string!("node"), js_text(NODE_VERSION), false, context)?;
-    if info.electron_fields {
-        for (key, value) in [("electron", ELECTRON_VERSION), ("chrome", CHROME_VERSION)] {
-            versions.set(JsString::from(key), js_text(value), false, context)?;
-        }
+pub(crate) fn versions_list(electron_fields: bool) -> Vec<(&'static str, &'static str)> {
+    let mut list = vec![("node", NODE_VERSION)];
+    if electron_fields {
+        list.push(("electron", ELECTRON_VERSION));
+        list.push(("chrome", CHROME_VERSION));
     }
-    for (key, value) in [
+    list.extend_from_slice(&[
         ("v8", V8_VERSION),
         ("uv", "1.51.0"),
         ("zlib", "1.3.0.1-motley"),
@@ -716,10 +719,17 @@ fn apply_versions(context: &mut Context, process: &JsObject, info: &ProcessInfo)
         ("napi", "10"),
         ("openssl", "0.0.0"),
         ("unicode", "16.0"),
-    ] {
+    ]);
+    list
+}
+
+fn apply_versions(context: &mut Context, process: &JsObject, info: &ProcessInfo) -> JsResult<()> {
+    let versions = object(context);
+    for (key, value) in versions_list(info.electron_fields) {
         versions.set(JsString::from(key), js_text(value), false, context)?;
     }
     process.set(js_string!("versions"), versions, false, context)?;
+    crate::report::update_process_info(info.electron_fields, false);
     Ok(())
 }
 
@@ -766,7 +776,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
 /// streams are the process's file descriptors, `process.exit` ends the process, an uncaught
 /// error or unhandled rejection ends it with 1, and `process.stdin` reads the real input.
 pub(crate) struct Profile {
-    no_warnings: bool,
+    pub(crate) no_warnings: bool,
     /// Set once `exit` listeners have been told; a second exit does not tell them again.
     exiting: Cell<bool>,
     stdin: RefCell<Stdin>,
@@ -879,6 +889,7 @@ pub(crate) fn become_process(context: &mut Context, setup: Setup) -> JsResult<()
         let verve = js_text(env!("CARGO_PKG_VERSION"));
         versions.set(js_string!("verve"), verve, false, context)?;
     }
+    crate::report::update_process_info(info.electron_fields, true);
 
     let readable = class_of(context, "stream", "Readable")?;
     let options = object(context);
@@ -1158,6 +1169,7 @@ pub(crate) fn exiting(context: &mut Context, code: Option<i32>) -> i32 {
     {
         return code;
     }
+    crate::hooks::drain_destroys(context);
     let process = crate::native::global(context, "process").unwrap_or_default();
     if let Some(process) = process.as_object() {
         let _ = process.set(js_string!("exitCode"), code, false, context);
@@ -1234,6 +1246,9 @@ pub(crate) fn uncaught(context: &mut Context, error: &JsError) {
     if profile.exiting.get() {
         print_uncaught(context, error);
         finish(7);
+    }
+    if crate::domain::handle_error(context, error) {
+        return;
     }
     let process = crate::native::global(context, "process").unwrap_or_default();
     let listening = invoke(

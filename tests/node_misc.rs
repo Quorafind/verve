@@ -57,6 +57,7 @@ fn every_module_loads_by_both_names() {
         "diagnostics_channel",
         "dns",
         "dns/promises",
+        "domain",
         "fs",
         "fs/promises",
         "http",
@@ -452,9 +453,6 @@ fn vm_v8_and_worker_threads() {
         log.push(wt.isMainThread, String(wt.parentPort), wt.threadId);
         wt.setEnvironmentData('k', 'v');
         log.push(wt.getEnvironmentData('k'));
-        const w = new wt.Worker('x.js');
-        w.on('error', e => log.push(e.code));
-        w.on('exit', c => log.push('exit ' + c));
         "#,
         0.,
     );
@@ -477,8 +475,6 @@ fn vm_v8_and_worker_threads() {
             "null",
             "0",
             "v",
-            "ERR_WORKER_INIT_FAILED",
-            "exit 1",
         ],
     );
 }

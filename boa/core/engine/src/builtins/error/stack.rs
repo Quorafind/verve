@@ -151,6 +151,35 @@ impl CallSite {
     }
 }
 
+/// Plain data of a captured call site for host APIs such as `util.getCallSites`.
+#[derive(Debug, Clone)]
+pub struct CallSiteInfo {
+    /// Function name, if any.
+    pub function_name: Option<JsString>,
+    /// Source file or script name, if any.
+    pub file_name: Option<JsString>,
+    /// 1-based line number, if known.
+    pub line: Option<u32>,
+    /// 1-based column number, if known.
+    pub column: Option<u32>,
+    /// Whether this frame is a native function.
+    pub native: bool,
+}
+
+/// Captures up to `limit` call sites from the shadow stack, newest first.
+pub(crate) fn capture_call_site_infos(context: &Context, limit: usize) -> Vec<CallSiteInfo> {
+    let backtrace = context.vm.shadow_stack.capture(limit, None);
+    call_sites(&backtrace)
+        .map(|site| CallSiteInfo {
+            function_name: site.function_name,
+            file_name: site.file_name,
+            line: site.line,
+            column: site.column,
+            native: site.native,
+        })
+        .collect()
+}
+
 /// The call sites of `backtrace`, newest first.
 fn call_sites(backtrace: &Backtrace) -> impl Iterator<Item = CallSite> + '_ {
     backtrace.iter().rev().filter_map(CallSite::from_entry)

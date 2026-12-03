@@ -2689,8 +2689,8 @@ const UTIL_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
         Ok(crate::native::construct_global(cx, "AbortController", &[])?.into())
     }),
     ("parseArgs", 1, parse_args),
-    ("getCallSite", 1, |_, _, cx| Ok(JsArray::new(cx)?.into())),
-    ("getCallSites", 1, |_, _, cx| Ok(JsArray::new(cx)?.into())),
+    ("getCallSite", 1, crate::jobs::get_call_sites),
+    ("getCallSites", 1, crate::jobs::get_call_sites),
     // The old type checks Node keeps for compatibility.
     ("isArray", 1, |_, args, _| {
         Ok(arg(args, 0)

@@ -329,12 +329,19 @@ static void str_fin(napi_env env, void* data, void* hint) {
 static napi_value external_string(napi_env env, napi_callback_info info) {
   static char text[] = "abc";
   char buf[32];
-  bool copied = false;
+  bool copied = true;
   napi_value s, out;
   (void)info;
   NAPI_CALL(node_api_create_external_string_latin1, env, text, 3, str_fin, NULL, &s, &copied);
   snprintf(buf, sizeof buf, "%d|%d", (int)copied, str_freed);
   NAPI_CALL(napi_create_string_utf8, env, buf, NAPI_AUTO_LENGTH, &out);
+  return out;
+}
+
+static napi_value external_string_freed_count(napi_env env, napi_callback_info info) {
+  napi_value out;
+  (void)info;
+  NAPI_CALL(napi_create_int32, env, str_freed, &out);
   return out;
 }
 
@@ -421,7 +428,7 @@ NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports)
     FN(external_throwing), FN(add_counting_finalizer), FN(add_js_finalizer),
     FN(finalizer_counts), FN(file_name), FN(fatal), FN(tsfn_abort_held), FN(tsfn_late_calls),
     FN(tsfn_counts), FN(tsfn_call_once), FN(tsfn_ref_closed), FN(external_string),
-    FN(null_arraybuffer),
+    FN(external_string_freed_count), FN(null_arraybuffer),
     FN(null_buffer), FN(null_freed_count), FN(teardown_setup), FN(getters_without_result),
   };
   NAPI_CALL(napi_define_properties, env, exports, sizeof(props) / sizeof(props[0]), props);
@@ -992,11 +999,14 @@ fn tsfn_exceptions_follow_the_uncaught_policy() {
     });
 }
 
-/// A12: an external string is copied, so its finalizer has run by the time the call returns.
+/// A12: an external string is zero-copy (`copied == false`), so its finalizer is deferred until
+/// the string is dropped and polled.
 #[test]
-fn copied_external_strings_are_finalized_at_once() {
-    with_addon("ext-string", None, |_, cx| {
-        assert_eq!(eval_str(cx, "addon.external_string()"), "1|1");
+fn external_strings_are_zero_copy_and_finalized_after_drop() {
+    with_addon("ext-string", None, |state, cx| {
+        assert_eq!(eval_str(cx, "addon.external_string()"), "0|0");
+        state.poll(cx);
+        assert_eq!(eval_str(cx, "addon.external_string_freed_count()"), "1");
     });
 }
 

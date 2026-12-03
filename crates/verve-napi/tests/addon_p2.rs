@@ -207,14 +207,14 @@ static napi_value test_misc_p2(napi_env env, napi_callback_info info) {
   NAPI_CALL(napi_adjust_external_memory, env, 4096, &mem1);
   NAPI_CALL(napi_adjust_external_memory, env, -1024, &mem2);
 
-  // get_uv_event_loop must return napi_generic_failure
-  void* uv_loop = (void*)0x1;
+  // get_uv_event_loop returns a live libuv-shim loop handle
+  void* uv_loop = NULL;
   napi_status uv_st = NAPI_CALL(napi_get_uv_event_loop, env, &uv_loop);
 
   int32_t cb_num = 0;
   NAPI_CALL(napi_get_value_int32, env, out_val, &cb_num);
   bool all_ok = cb_num == 123 && mem1 == 4096 && mem2 == 3072
-    && uv_st == napi_generic_failure && uv_loop == NULL;
+    && uv_st == napi_ok && uv_loop != NULL;
 
   napi_value b;
   NAPI_CALL(napi_get_boolean, env, all_ok, &b);

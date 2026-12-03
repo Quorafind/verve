@@ -2,6 +2,7 @@
 //! error handling.
 
 use std::ffi::{CStr, c_char};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use boa_engine::builtins::error::ErrorKind;
 use boa_engine::{Context, JsNativeError, JsValue, js_string};
@@ -318,6 +319,17 @@ pub unsafe extern "C" fn napi_fatal_exception(env: napi_env, err: napi_value) ->
     })
 }
 
+/// Optional host callback invoked right before terminating on `napi_fatal_error` (used to emit
+/// diagnostic reports for `--report-on-fatalerror`). Stored lock-free so fatal aborts from worker
+/// threads can never deadlock.
+static FATAL_REPORT_HOOK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Installs or clears the process-wide fatal-error hook called before process termination.
+pub fn set_fatal_report_hook(hook: Option<fn(Option<&str>, &str)>) {
+    let ptr = hook.map_or(std::ptr::null_mut(), |f| f as *mut ());
+    FATAL_REPORT_HOOK.store(ptr, Ordering::Release);
+}
+
 /// Node's `OnFatalError`: prints `FATAL ERROR: <location> <message>` (`FATAL ERROR: <message>`
 /// without a location) to stderr and ends the process as Node's `ABORT()` does.
 pub(crate) fn fatal(location: Option<&str>, message: &str) -> ! {
@@ -329,6 +341,15 @@ pub(crate) fn fatal(location: Option<&str>, message: &str) -> ! {
     };
     let _ = err.flush();
     drop(err);
+    let hook_ptr = FATAL_REPORT_HOOK.load(Ordering::Acquire);
+    if !hook_ptr.is_null() {
+        // SAFETY: `FATAL_REPORT_HOOK` only ever stores null or a `fn(Option<&str>, &str)` cast
+        // in `set_fatal_report_hook`.
+        let hook: fn(Option<&str>, &str) = unsafe { std::mem::transmute(hook_ptr) };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hook(location, message);
+        }));
+    }
     abort_process()
 }
 

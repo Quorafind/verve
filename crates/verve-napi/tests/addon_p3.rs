@@ -138,7 +138,7 @@ static napi_value test_v10_apis(napi_env env, napi_callback_info info) {
 
   uint16_t* ext_u16 = (uint16_t*)malloc(4 * sizeof(uint16_t));
   ext_u16[0] = 'O'; ext_u16[1] = 'K'; ext_u16[2] = '!'; ext_u16[3] = 0;
-  bool copied_u16 = false;
+  bool copied_u16 = true;
   napi_value s_u16;
   NAPI_CALL(node_api_create_external_string_utf16, env, ext_u16, NAPI_AUTO_LENGTH, ext_str_fin, NULL, &s_u16, &copied_u16);
 
@@ -147,7 +147,7 @@ static napi_value test_v10_apis(napi_env env, napi_callback_info info) {
   NAPI_CALL(node_api_get_module_file_name, env, &fname);
   napi_value v_fname, v_copied;
   NAPI_CALL(napi_create_string_utf8, env, fname ? fname : "", NAPI_AUTO_LENGTH, &v_fname);
-  NAPI_CALL(napi_get_boolean, env, copied_lat && copied_u16, &v_copied);
+  NAPI_CALL(napi_get_boolean, env, copied_lat || copied_u16, &v_copied);
 
   NAPI_CALL(napi_set_named_property, env, out, "extLat", s_lat);
   NAPI_CALL(napi_set_named_property, env, out, "extU16", s_u16);
@@ -323,11 +323,11 @@ fn p3_zero_copy_external_buffers_and_node_api_v10() {
     assert_eq!(
         eval_str(
             &mut context,
-            "const r = p3.testV10(); \
+            "let r = p3.testV10(); \
              [r.sym === Symbol.for('verve.global.sym'), r.kUtf8, r['k\u{00e9}y'], r.u16, \
               r.extLat, r.extU16, r.copied, r.filename.endsWith('p3_v10.node')].join('|')"
         ),
-        "true|1|2|3|Hi!|OK!|true|true"
+        "true|1|2|3|Hi!|OK!|false|true"
     );
     // node_api_create_buffer_from_arraybuffer: a view sharing the memory, a RangeError past the
     // end, and napi_arraybuffer_expected (19) for anything else.
@@ -349,7 +349,14 @@ fn p3_zero_copy_external_buffers_and_node_api_v10() {
             &mut context,
             "const c3 = p3.counters(); [c3.posted, c3.extStrFreed].join('|')"
         ),
-        "42|2"
+        "42|0"
+    );
+    eval_str(&mut context, "r = null;");
+    boa_gc::force_collect();
+    state.poll(&mut context);
+    assert_eq!(
+        eval_str(&mut context, "String(p3.counters().extStrFreed)"),
+        "2"
     );
 
     state.shutdown(&mut context);

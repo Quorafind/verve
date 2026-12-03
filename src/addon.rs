@@ -107,6 +107,14 @@ pub(crate) fn set_force_uncaught_exceptions_policy(on: bool) {
     let _ = on;
 }
 
+/// Registers a host hook invoked before `napi_fatal_error` terminates the process.
+pub(crate) fn set_fatal_report_hook(hook: Option<fn(Option<&str>, &str)>) {
+    #[cfg(feature = "napi")]
+    verve_napi::set_fatal_report_hook(hook);
+    #[cfg(not(feature = "napi"))]
+    let _ = hook;
+}
+
 /// Returns whether any ref'd N-API async work or threadsafe function keeps this isolate alive.
 pub(crate) fn has_active(context: &Context) -> bool {
     #[cfg(feature = "napi")]
@@ -156,6 +164,15 @@ fn get_or_init(context: &Context) -> Rc<verve_napi::NapiState> {
         is_buffer: |val, cx| crate::buffer::is_buffer(val, cx).unwrap_or(false),
     });
     let state = Rc::new(verve_napi::NapiState::new(host));
+    state.set_runtime_hooks(verve_napi::RuntimeHooks {
+        async_init: |cx, resource, kind| crate::hooks::emit_init(cx, resource, kind, None),
+        async_before: crate::hooks::emit_before,
+        async_after: crate::hooks::emit_after,
+        async_destroy: crate::hooks::schedule_destroy,
+        domain_enter: crate::domain::enter_from_receiver,
+        domain_exit: crate::domain::exit,
+        domain_attach_thrown: crate::domain::attach_thrown,
+    });
     *shared.addon.inner.borrow_mut() = Some(Rc::clone(&state));
     state
 }
