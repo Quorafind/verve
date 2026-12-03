@@ -397,7 +397,15 @@ static void teardown_obj_fin(napi_env env, void* data, void* hint) {
   if (inst != NULL) (*inst)++;
 }
 
+static void replaced_data_fin(napi_env env, void* data, void* hint) {
+  (void)env; (void)data; (void)hint;
+  fprintf(stderr, "replaced instance data finalized\n");
+  fflush(stderr);
+}
+
 static napi_value teardown_setup(napi_env env, napi_callback_info info) {
+  /* Instance data that is replaced is dropped, its finalizer never called, as in Node. */
+  NAPI_CALL(napi_set_instance_data, env, &teardown_count, replaced_data_fin, NULL);
   NAPI_CALL(napi_set_instance_data, env, &teardown_count, teardown_data_fin, NULL);
   NAPI_CALL(napi_wrap, env, arg0(env, info), &teardown_count, teardown_obj_fin, NULL, NULL);
   return NULL;
@@ -893,10 +901,15 @@ fn fatal_child() {
 
 /// A finalizer run as the env ends still finds the instance data, whose own finalizer runs
 /// last, as in Node (node's js-native-api/6_object_wrap does `*data += 1` in its destructor).
+/// Instance data the module replaced is never finalized: Node only drops it.
 #[test]
 fn instance_data_is_finalized_last_at_teardown() {
     let (code, stderr) = run_child("teardown");
     assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("replaced instance data finalized"),
+        "{stderr}"
+    );
     let object = stderr.find("object finalizer: instance data set");
     let data = stderr.find("instance data finalized after 1");
     assert!(
