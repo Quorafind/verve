@@ -6,6 +6,27 @@ always agree with one another.
 
 ## What it carries
 
+- `boa_engine`, `builtins/array_buffer`, `object/builtins/jsarraybuffer`: `ArrayBuffer` supports
+  externally owned backing memory (`JsArrayBuffer::from_external`) alongside its owned
+  `AlignedVec<u8>`, so hosts such as Node-API (`napi_create_external_arraybuffer` /
+  `napi_create_external_buffer`) can expose zero-copy native buffers to JavaScript without
+  re-entering JS during GC sweeps; `detach()` and `transfer()` copy out external bytes instead of
+  reallocating or freeing the host's pointer.
+
+- `boa_engine`, `object/operations`: `JsObject::delete_property` is the object's `[[Delete]]`
+  for a key, answering `false` for a property that cannot be deleted where
+  `delete_property_or_throw` throws — Node-API's `napi_delete_property` reports that outcome
+  rather than throwing.
+
+- `boa_engine`, `symbol`: `JsSymbol::downgrade` makes a `WeakJsSymbol`, which does not keep the
+  symbol alive and gives it back (`upgrade`) while something else still holds it; a well-known
+  symbol, or one in the `Symbol.for` registry, is always held. Node-API's references hold a
+  symbol weakly when their count drops to 0, as V8's `CanBeHeldWeakly` allows.
+
+- `boa_engine`, `object/builtins/jsarraybuffer`: `JsArrayBuffer::is_external` tells a buffer over
+  the host's memory (`from_external`, not detached since). Node marks Node-API external buffers
+  untransferable, so Su's `structuredClone`/`postMessage` refuse to transfer them.
+
 - `boa_engine`, `module`, `vm/opcode/call`: `ModuleLoader::prepare_import` runs before a
   dynamic import enters the job queue, so hosts can capture a blob URL before JavaScript revokes
   it. A preparation error rejects the import promise. `Module::load_link_evaluate_sync` loads

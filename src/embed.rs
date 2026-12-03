@@ -191,8 +191,9 @@ impl Runtime {
     /// `SecurityError` is thrown at once (a `file:` document gets an `error` event instead);
     /// one that does is handed to `source`, which answers later: the worker's thread starts then,
     /// with the messages posted meanwhile waiting for it, or the `Worker` gets an `error` event
-    /// when the script did not come, or never starts when the page terminated it first. A module
-    /// worker at such an address throws `ERR_NOT_SUPPORTED`. `None` takes the hook away.
+    /// when the script did not come, or never starts when the page terminated it first. Module
+    /// workers (`{ type: 'module' }`) resolve relative static and dynamic imports against the
+    /// worker's URL and fetch same-origin dependencies through `source`. `None` takes the hook away.
     pub fn set_worker_host(&mut self, host: Option<WorkerHost>) {
         *shared(&self.context).worker_host.borrow_mut() = host;
     }
@@ -256,5 +257,30 @@ impl Runtime {
     /// host answers with `document.baseURI`. See [`ImportBase`].
     pub fn set_import_base(&mut self, base: Option<ImportBase>) {
         shared(&self.context).esm.set_import_base(base);
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        crate::addon::shutdown(&mut self.context);
+    }
+}
+
+/// `VERVE_JIT=0` switches the JIT off, `VERVE_JIT_THRESHOLD=<n>` sets its compile threshold, and
+/// `VERVE_JIT_BACKGROUND=0` compiles inline. Boa's `BOA_JIT*` variables apply first.
+#[cfg(feature = "jit")]
+pub(crate) fn jit_from_env(context: &mut Context) {
+    let options = context.jit_options_mut();
+    if let Ok(value) = std::env::var("VERVE_JIT") {
+        options.enabled = !matches!(value.trim(), "0" | "off" | "false" | "no");
+    }
+    if let Some(threshold) = std::env::var("VERVE_JIT_THRESHOLD")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+    {
+        options.threshold = threshold;
+    }
+    if let Ok(value) = std::env::var("VERVE_JIT_BACKGROUND") {
+        options.background = !matches!(value.trim(), "0" | "off" | "false" | "no");
     }
 }

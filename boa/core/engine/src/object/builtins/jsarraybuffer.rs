@@ -132,6 +132,44 @@ impl JsArrayBuffer {
         Ok(Self { inner: obj })
     }
 
+    /// Creates a fixed-length `ArrayBuffer` backed directly by externally owned memory without
+    /// copying.
+    ///
+    /// # Safety
+    /// If `byte_length > 0`, `ptr` must be non-null and point to a readable and writable region of
+    /// at least `byte_length` bytes that stays valid until the `ArrayBuffer` is garbage collected
+    /// or detached. Deallocation remains the caller's responsibility.
+    pub unsafe fn from_external(
+        ptr: *mut u8,
+        byte_length: usize,
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        let constructor = context
+            .intrinsics()
+            .constructors()
+            .array_buffer()
+            .constructor()
+            .into();
+        let prototype = get_prototype_from_constructor(
+            &constructor,
+            StandardConstructors::array_buffer,
+            context,
+        )?;
+        // SAFETY: invariants are upheld by the caller of `from_external`.
+        let buffer = unsafe { ArrayBuffer::from_external(ptr, byte_length, JsValue::undefined()) };
+        let obj = JsObject::new(context.root_shape(), prototype, buffer);
+        Ok(Self { inner: obj })
+    }
+
+    /// Whether the buffer's memory is the host's, made by [`JsArrayBuffer::from_external`] and
+    /// not detached since. Such memory belongs to whoever made it, so a host refuses to move it
+    /// elsewhere (Node marks Node-API external buffers untransferable).
+    #[inline]
+    #[must_use]
+    pub fn is_external(&self) -> bool {
+        self.inner.borrow().data().is_external()
+    }
+
     /// Set a maximum length for the underlying array buffer.
     #[inline]
     #[must_use]

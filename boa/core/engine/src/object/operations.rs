@@ -316,6 +316,24 @@ impl JsObject {
         Ok(success)
     }
 
+    /// The object's `[[Delete]]` for `key`: `false` for a property that cannot be deleted, where
+    /// [`JsObject::delete_property_or_throw`] throws. A host deleting on a caller's behalf (as
+    /// Node-API's `napi_delete_property` does) reports the outcome instead of throwing.
+    ///
+    /// More information:
+    /// - [ECMAScript reference][spec]
+    ///
+    /// [spec]: https://tc39.es/ecma262/#sec-ordinary-object-internal-methods-and-internal-slots-delete-p
+    pub fn delete_property<K>(&self, key: K, context: &mut Context) -> JsResult<bool>
+    where
+        K: Into<PropertyKey>,
+    {
+        self.__delete__(
+            &key.into(),
+            &mut InternalMethodPropertyContext::new(context),
+        )
+    }
+
     /// Defines the property or throws a `TypeError` if the operation fails.
     ///
     /// More information:

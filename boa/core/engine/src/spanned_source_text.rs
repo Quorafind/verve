@@ -416,6 +416,17 @@ fn slice_utf8_by_utf16_units(
     JsString::from(&units[..])
 }
 
+impl std::fmt::Debug for SpannedSourceText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceTextSpanned").finish()
+    }
+}
+impl std::fmt::Debug for SourceText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceTextInner").finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use boa_ast::{LinearPosition, LinearSpan};
@@ -456,16 +467,5 @@ mod tests {
                     .is_none()
             );
         }
-    }
-}
-
-impl std::fmt::Debug for SpannedSourceText {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SourceTextSpanned").finish()
-    }
-}
-impl std::fmt::Debug for SourceText {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SourceTextInner").finish()
     }
 }

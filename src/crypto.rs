@@ -2,9 +2,11 @@
 //! Node's `crypto` module — hashes, HMAC, PBKDF2, HKDF, scrypt, AES (GCM/CBC/CTR/ECB/KW),
 //! RSA (generate, PKCS#1 v1.5, PSS, OAEP), ECDSA/ECDH (P-256, P-384), Ed25519, and X25519.
 
+mod encrypted;
 mod keys;
 mod node_asym;
 mod ops;
+mod pkcs12;
 pub mod primitives;
 mod subtle_asym;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
@@ -13,6 +15,8 @@ use boa_engine::{
     Trace, js_string, native_function::NativeFunctionPointer, object::builtins::JsUint8Array,
 };
 use ghash::universal_hash::UniversalHash;
+pub(crate) use keys::decrypt_private_key_pkcs8_der;
+pub(crate) use pkcs12::parse_pfx;
 use sha2::digest::DynDigest;
 use std::cell::RefCell;
 
@@ -2324,8 +2328,8 @@ const CRYPTO_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("generateKeyPairSync", 2, node_asym::generate_key_pair_sync),
     ("publicEncrypt", 2, node_asym::public_encrypt),
     ("privateDecrypt", 2, node_asym::private_decrypt),
-    ("privateEncrypt", 2, unsupported),
-    ("publicDecrypt", 2, unsupported),
+    ("privateEncrypt", 2, node_asym::private_encrypt),
+    ("publicDecrypt", 2, node_asym::public_decrypt),
     ("createECDH", 1, node_asym::create_ecdh),
     ("createDiffieHellman", 2, unsupported),
     ("createDiffieHellmanGroup", 1, unsupported),
@@ -2469,14 +2473,12 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn counters_wrap_within_their_bits() {
         let mut c = [0u8; 16];
         c[15] = 0xff;
         increment(&mut c, 8);
-        assert_eq!(c[15], 0);
-        assert_eq!(c[14], 0);
+        assert_eq!((c[14], c[15]), (0, 0));
         c[15] = 0xff;
         increment(&mut c, 16);
         assert_eq!((c[14], c[15]), (1, 0));
@@ -2484,14 +2486,9 @@ mod tests {
         increment(&mut c, 128);
         assert_eq!(c, [0; 16]);
     }
-
     #[test]
     fn key_wrap_matches_rfc_3394() {
-        let kek = from_hex(
-            "000102030405060708090A0B0C0D0E0F"
-                .to_ascii_lowercase()
-                .as_str(),
-        );
+        let kek = from_hex("000102030405060708090a0b0c0d0e0f");
         let key = from_hex("00112233445566778899aabbccddeeff");
         let wrapped = key_wrap(&kek, &key).unwrap();
         assert_eq!(

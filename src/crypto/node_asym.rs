@@ -12,13 +12,15 @@ use boa_engine::{
 use p256::elliptic_curve::sec1::ToEncodedPoint as _;
 use rsa::traits::PublicKeyParts as _;
 
+use super::encrypted::{EncCipher, encrypt_legacy_pem, encrypt_pkcs8_der};
 use super::keys::{
     AsymKey, Curve, encode_pem, key_from_jwk, key_to_jwk_fields, parse_private_bytes,
     parse_public_bytes,
 };
 use super::ops::{
-    RsaEncPadding, RsaSignPadding, derive_shared_secret, generate_ec, generate_ed25519,
-    generate_rsa, generate_x25519, rsa_decrypt, rsa_encrypt, sign_asymmetric, verify_asymmetric,
+    RsaEncPadding, RsaPrivEncPadding, RsaSignPadding, derive_shared_secret, generate_ec,
+    generate_ed25519, generate_rsa, generate_x25519, rsa_decrypt, rsa_encrypt, rsa_private_encrypt,
+    rsa_public_decrypt, sign_asymmetric, verify_asymmetric,
 };
 use super::subtle_asym::AsymCryptoKey;
 use super::{
@@ -30,6 +32,7 @@ use crate::native::{
 };
 
 const RSA_PKCS1_PADDING: i32 = 1;
+const RSA_NO_PADDING: i32 = 3;
 const RSA_PKCS1_OAEP_PADDING: i32 = 4;
 const RSA_PKCS1_PSS_PADDING: i32 = 6;
 const RSA_PSS_SALTLEN_DIGEST: i64 = -1;
@@ -152,14 +155,17 @@ pub(super) fn export_asym_key(
 ) -> JsResult<JsValue> {
     let format = opt_str(options, "format", context)?.unwrap_or_else(|| "pem".to_owned());
     let key_type = opt_str(options, "type", context)?;
+    let cipher_name = opt_str(options, "cipher", context)?;
+    let passphrase = opt_bytes(options, "passphrase", context)?;
     if format == "jwk" {
         return Ok(jwk_object_from_key(key, context)?.into());
     }
-    let (der, pem_label) = if key.is_private() {
-        match key_type.as_deref().unwrap_or("pkcs8") {
-            "pkcs8" => (key.to_pkcs8_der(), "PRIVATE KEY"),
-            "pkcs1" => (key.to_pkcs1_der(), "RSA PRIVATE KEY"),
-            "sec1" => (key.to_sec1_der(), "EC PRIVATE KEY"),
+    let (der, pem_label, resolved_type) = if key.is_private() {
+        let resolved = key_type.as_deref().unwrap_or("pkcs8");
+        match resolved {
+            "pkcs8" => (key.to_pkcs8_der(), "PRIVATE KEY", "pkcs8"),
+            "pkcs1" => (key.to_pkcs1_der(), "RSA PRIVATE KEY", "pkcs1"),
+            "sec1" => (key.to_sec1_der(), "EC PRIVATE KEY", "sec1"),
             other => {
                 return Err(coded_error(
                     context,
@@ -169,9 +175,10 @@ pub(super) fn export_asym_key(
             }
         }
     } else {
-        match key_type.as_deref().unwrap_or("spki") {
-            "spki" => (key.to_spki_der(), "PUBLIC KEY"),
-            "pkcs1" => (key.to_pkcs1_der(), "RSA PUBLIC KEY"),
+        let resolved = key_type.as_deref().unwrap_or("spki");
+        match resolved {
+            "spki" => (key.to_spki_der(), "PUBLIC KEY", "spki"),
+            "pkcs1" => (key.to_pkcs1_der(), "RSA PUBLIC KEY", "pkcs1"),
             other => {
                 return Err(coded_error(
                     context,
@@ -182,6 +189,63 @@ pub(super) fn export_asym_key(
         }
     };
     let der = der.map_err(|m| coded_error(context, &m, "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE"))?;
+    if cipher_name.is_some() || passphrase.is_some() {
+        if !key.is_private() {
+            return Err(coded_error(
+                context,
+                "cannot encrypt a public key",
+                "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE",
+            ));
+        }
+        let Some(cname) = cipher_name else {
+            return Err(coded_error(
+                context,
+                "passphrase requires a cipher option",
+                "ERR_INVALID_ARG_VALUE",
+            ));
+        };
+        let Some(pass) = passphrase else {
+            return Err(coded_error(
+                context,
+                "cipher requires a passphrase option",
+                "ERR_INVALID_ARG_VALUE",
+            ));
+        };
+        let cipher = EncCipher::from_name(&cname).ok_or_else(|| {
+            coded_error(
+                context,
+                &format!("Unknown cipher: {cname}"),
+                "ERR_CRYPTO_UNKNOWN_CIPHER",
+            )
+        })?;
+        return match (resolved_type, format.as_str()) {
+            ("pkcs8", "der") => {
+                let enc = encrypt_pkcs8_der(&der, cipher, &pass)
+                    .map_err(|m| coded_error(context, &m, "ERR_CRYPTO_OPERATION_FAILED"))?;
+                crate::encoding::make_buffer(context, enc)
+            }
+            ("pkcs8", "pem") => {
+                let enc = encrypt_pkcs8_der(&der, cipher, &pass)
+                    .map_err(|m| coded_error(context, &m, "ERR_CRYPTO_OPERATION_FAILED"))?;
+                Ok(js_text(&encode_pem("ENCRYPTED PRIVATE KEY", &enc)))
+            }
+            ("pkcs1" | "sec1", "pem") => {
+                let pem = encrypt_legacy_pem(pem_label, &der, cipher, &pass)
+                    .map_err(|m| coded_error(context, &m, "ERR_CRYPTO_OPERATION_FAILED"))?;
+                Ok(js_text(&pem))
+            }
+            (_, "der") => Err(coded_error(
+                context,
+                "encrypted DER export is only supported for pkcs8",
+                "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE",
+            )),
+            (_, other) => Err(coded_error(
+                context,
+                &format!("unsupported key export format: {other}"),
+                "ERR_INVALID_ARG_VALUE",
+            )),
+        };
+    }
     match format.as_str() {
         "der" => crate::encoding::make_buffer(context, der),
         "pem" => Ok(js_text(&encode_pem(pem_label, &der))),
@@ -274,6 +338,17 @@ fn opt_str(val: &JsValue, name: &str, context: &mut Context) -> JsResult<Option<
     Ok(Some(text_of(&prop, context)?))
 }
 
+fn opt_bytes(val: &JsValue, name: &str, context: &mut Context) -> JsResult<Option<Vec<u8>>> {
+    if !val.is_object() {
+        return Ok(None);
+    }
+    let prop = get(val, name, context)?;
+    if prop.is_undefined() || prop.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(data_bytes(&prop, &JsValue::undefined(), context)?))
+}
+
 fn parse_key_input(input: &JsValue, private: bool, context: &mut Context) -> JsResult<AsymKey> {
     if let Some(existing) = asym_key_of(input) {
         if private && !existing.is_private() {
@@ -334,20 +409,31 @@ fn parse_key_input(input: &JsValue, private: bool, context: &mut Context) -> JsR
                 };
             }
             let enc = get(input, "encoding", context)?;
+            let passphrase = opt_bytes(input, "passphrase", context)?;
             let bytes = data_bytes(&inner, &enc, context)?;
             return if private {
-                parse_private_bytes(&bytes, format.as_deref(), key_type.as_deref())
+                parse_private_bytes(
+                    &bytes,
+                    format.as_deref(),
+                    key_type.as_deref(),
+                    passphrase.as_deref(),
+                )
             } else {
-                parse_public_bytes(&bytes, format.as_deref(), key_type.as_deref())
+                parse_public_bytes(
+                    &bytes,
+                    format.as_deref(),
+                    key_type.as_deref(),
+                    passphrase.as_deref(),
+                )
             }
             .map_err(|m| coded_error(context, &m, "ERR_OSSL_UNSUPPORTED"));
         }
     }
     let bytes = data_bytes(input, &JsValue::undefined(), context)?;
     if private {
-        parse_private_bytes(&bytes, None, None)
+        parse_private_bytes(&bytes, None, None, None)
     } else {
-        parse_public_bytes(&bytes, None, None)
+        parse_public_bytes(&bytes, None, None, None)
     }
     .map_err(|m| coded_error(context, &m, "ERR_OSSL_UNSUPPORTED"))
 }
@@ -742,6 +828,51 @@ pub(super) fn private_decrypt(
     let data = data_bytes(&arg(args, 1), &JsValue::undefined(), cx)?;
     let out = rsa_decrypt(&key, &data, scheme, label.as_deref())
         .map_err(|m| coded_error(cx, &m, "ERR_OSSL_RSA_OAEP_DECODING_ERROR"))?;
+    crate::encoding::make_buffer(cx, out)
+}
+
+fn priv_enc_padding(key_arg: &JsValue, cx: &mut Context) -> JsResult<RsaPrivEncPadding> {
+    let mut padding = RSA_PKCS1_PADDING;
+    if key_arg.is_object()
+        && !key_arg.is_string()
+        && asym_key_of(key_arg).is_none()
+        && crate::encoding::bytes_of(key_arg, cx)?.is_none()
+        && let Some(p) = number_member(key_arg, "padding", cx)?
+    {
+        padding = p as i32;
+    }
+    match padding {
+        RSA_PKCS1_PADDING => Ok(RsaPrivEncPadding::Pkcs1v15),
+        RSA_NO_PADDING => Ok(RsaPrivEncPadding::NoPadding),
+        other => Err(coded_error(
+            cx,
+            &format!("unsupported RSA padding: {other}"),
+            "ERR_INVALID_ARG_VALUE",
+        )),
+    }
+}
+
+pub(super) fn private_encrypt(
+    _: &JsValue,
+    args: &[JsValue],
+    cx: &mut Context,
+) -> JsResult<JsValue> {
+    let key_arg = arg(args, 0);
+    let key = parse_key_input(&key_arg, true, cx)?;
+    let padding = priv_enc_padding(&key_arg, cx)?;
+    let data = data_bytes(&arg(args, 1), &JsValue::undefined(), cx)?;
+    let out = rsa_private_encrypt(&key, &data, padding)
+        .map_err(|m| coded_error(cx, &m, "ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE"))?;
+    crate::encoding::make_buffer(cx, out)
+}
+
+pub(super) fn public_decrypt(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let key_arg = arg(args, 0);
+    let key = parse_key_input(&key_arg, false, cx)?;
+    let padding = priv_enc_padding(&key_arg, cx)?;
+    let data = data_bytes(&arg(args, 1), &JsValue::undefined(), cx)?;
+    let out = rsa_public_decrypt(&key, &data, padding)
+        .map_err(|m| coded_error(cx, &m, "ERR_OSSL_RSA_PADDING_CHECK_FAILED"))?;
     crate::encoding::make_buffer(cx, out)
 }
 

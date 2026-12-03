@@ -187,6 +187,8 @@ pub(crate) fn poll(cx: &mut Context, deadline: Option<std::time::Instant>) -> us
                     let event = r.events.try_recv().ok()?;
                     let n = match &event.1 {
                         Event::Data(bytes) | Event::Datagram(bytes, _) => bytes.len(),
+                        #[cfg(unix)]
+                        Event::DataWithFds(bytes, _) => bytes.len(),
                         _ => 0,
                     };
                     r.counters

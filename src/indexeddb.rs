@@ -9,6 +9,8 @@
 //! kept on disk, one JSON file each, in the folder the host names
 //! ([`crate::Runtime::set_storage_dir`]); with none, in memory for the life of the runtime.
 
+mod globals;
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -21,7 +23,6 @@ use boa_engine::{
         FunctionObjectBuilder,
         builtins::{JsArray, JsArrayBuffer, JsDate, JsMap, JsSet, JsUint8Array},
     },
-    property::Attribute,
 };
 use serde::{Deserialize, Serialize};
 
@@ -861,7 +862,23 @@ fn hidden_text(target: &JsValue, name: &str, context: &mut Context) -> Option<St
 /// An event target's listeners and `on…` handler hear `kind`. Answers whether a listener
 /// called `preventDefault`.
 fn fire(target: &JsObject, kind: &str, extra: &[(&str, JsValue)], context: &mut Context) -> bool {
-    let event = object(context);
+    let event = if matches!(kind, "upgradeneeded" | "versionchange")
+        && let Ok(ev) = crate::dom_events::new_event(context, kind)
+    {
+        if let Some(proto) = context
+            .global_object()
+            .get(js_string!("IDBVersionChangeEvent"), context)
+            .ok()
+            .and_then(|c| c.as_object())
+            .and_then(|c| c.get(js_string!("prototype"), context).ok())
+            .and_then(|p| p.as_object())
+        {
+            ev.set_prototype(Some(proto));
+        }
+        ev
+    } else {
+        object(context)
+    };
     let _ = event.set(js_string!("type"), js_text(kind), false, context);
     let _ = event.set(js_string!("target"), target.clone(), false, context);
     let _ = event.set(js_string!("currentTarget"), target.clone(), false, context);
@@ -2411,66 +2428,13 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             range_class.set(JsString::from(*name), f, false, context)?;
         }
     }
-    let factory = object(context);
-    for (name, length, f) in [
-        ("open", 2, open as NativeFunctionPointer),
-        ("deleteDatabase", 1, delete_database),
-        ("cmp", 2, |_, args, cx| {
-            let a = require_key(&arg(args, 0), cx)?;
-            let b = require_key(&arg(args, 1), cx)?;
-            Ok(match a.cmp(&b) {
-                Ordering::Less => -1,
-                Ordering::Equal => 0,
-                Ordering::Greater => 1,
-            }
-            .into())
-        }),
-        ("databases", 0, |_, _, cx| {
-            let state = idb(cx);
-            let names: Vec<(String, u64)> = {
-                let mut state = state.idb.borrow_mut();
-                if let Some(dir) = state.dir.clone()
-                    && let Ok(entries) = std::fs::read_dir(dir)
-                {
-                    for entry in entries.flatten() {
-                        let file = entry.file_name().to_string_lossy().into_owned();
-                        if let Some(name) = file.strip_suffix(".idb.json") {
-                            state.database(name);
-                        }
-                    }
-                }
-                state
-                    .databases
-                    .iter()
-                    .map(|(n, d)| (n.clone(), d.version))
-                    .collect()
-            };
-            let mut out = Vec::new();
-            for (name, version) in names {
-                let info = object(cx);
-                info.set(js_string!("name"), js_text(&name), false, cx)?;
-                info.set(js_string!("version"), version as f64, false, cx)?;
-                out.push(info.into());
-            }
-            let list = JsArray::from_iter(out, cx);
-            Ok(boa_engine::object::builtins::JsPromise::resolve(list, cx)?.into())
-        }),
-    ] {
-        let f = function(context, name, length, f);
-        factory.set(JsString::from(name), f, false, context)?;
-    }
-    context.register_global_property(
-        js_string!("indexedDB"),
-        factory,
-        Attribute::WRITABLE | Attribute::CONFIGURABLE,
-    )?;
-    Ok(())
+    globals::install_factory_and_events(context)
 }
 
 /// Where the databases are kept from now on.
 pub(crate) fn set_dir(context: &Context, dir: Option<PathBuf>) {
-    let state = idb(context);
-    let mut state = state.idb.borrow_mut();
+    let holder = idb(context);
+    let mut state = holder.idb.borrow_mut();
     state.dir = dir;
     state.databases.clear();
 }
@@ -2478,7 +2442,6 @@ pub(crate) fn set_dir(context: &Context, dir: Option<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn keys_order_as_the_spec_says() {
         let mut keys = vec![

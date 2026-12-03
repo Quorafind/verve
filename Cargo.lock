@@ -7324,6 +7324,7 @@ dependencies = [
  "unicode-segmentation",
  "ureq",
  "url",
+ "verve-napi",
  "wasmi",
  "wat",
  "web-time",
@@ -7418,6 +7419,16 @@ dependencies = [
  "unicode-linebreak",
  "verve",
  "verve-dom",
+]
+
+[[package]]
+name = "verve-napi"
+version = "0.1.0"
+dependencies = [
+ "boa_engine",
+ "boa_gc",
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
