@@ -48,11 +48,13 @@ pub(crate) fn list_for(
 ) -> (DisplayList, usize, usize) {
     let _span = trace::span("layout", "display_list");
     let paint::Painted {
-        items,
+        mut items,
         rasters,
         vectors,
         marks,
     } = paint::build(tree, laid, placed, text, drawings);
+    // The list is kept until the page paints again: what the vector's growth left over goes.
+    items.shrink_to_fit();
     let root = tree
         .html
         .filter(|html| placed.frame[*html])
