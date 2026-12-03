@@ -6,7 +6,7 @@ use std::ffi::{c_int, c_void};
 use std::ptr::null_mut;
 
 use boa_engine::object::builtins::{JsDate, JsPromise};
-use boa_engine::{JsBigInt, JsData, JsObject, JsSymbol, JsValue};
+use boa_engine::{JsBigInt, JsData, JsNativeError, JsObject, JsSymbol, JsValue};
 use boa_gc::{Finalize, Trace};
 
 use crate::env::{
@@ -686,6 +686,10 @@ pub unsafe extern "C" fn napi_create_bigint_uint64(
     })
 }
 
+/// The most 64-bit words a BigInt may have: V8's `BigInt::kMaxLength` on a 64-bit target
+/// (`kMaxLengthBits`, 2^30 bits).
+const BIGINT_MAX_WORDS: usize = (1 << 30) / 64;
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_bigint_words(
     env: napi_env,
@@ -694,9 +698,14 @@ pub unsafe extern "C" fn napi_create_bigint_words(
     words: *const u64,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
-        if word_count > 0 && words.is_null() {
+    napi_entry(env, false, |e, cx| {
+        if words.is_null() || result.is_null() || word_count > i32::MAX as usize {
             return napi_invalid_arg;
+        }
+        // V8 refuses a BigInt over `BigInt::kMaxLength` words before reading any of them.
+        if word_count > BIGINT_MAX_WORDS {
+            let err = JsNativeError::range().with_message("Maximum BigInt size exceeded");
+            return e.catch_js_error(err.into(), cx);
         }
         let slice = if word_count == 0 {
             &[]

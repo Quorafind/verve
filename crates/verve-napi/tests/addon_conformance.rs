@@ -12,6 +12,8 @@ use verve_napi::{HostCallbacks, NapiState};
 
 const ADDON_C: &str = r#"
 #include "verve_napi_test.h"
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -94,12 +96,60 @@ static napi_value delete_prop(napi_env env, napi_callback_info info) {
   return bool_or_status(env, st, deleted);
 }
 
+static napi_value int64_of(napi_env env, napi_callback_info info) {
+  int64_t v = -1;
+  char buf[32];
+  NAPI_CALL(napi_get_value_int64, env, arg0(env, info), &v);
+  snprintf(buf, sizeof buf, "%lld", (long long)v);
+  napi_value out;
+  NAPI_CALL(napi_create_string_utf8, env, buf, NAPI_AUTO_LENGTH, &out);
+  return out;
+}
+
+/* `word_count` past INT_MAX is refused before `words` (10 words here) is read. */
+static napi_value bigint_too_big(napi_env env, napi_callback_info info) {
+  (void)info;
+  uint64_t words[10] = {0};
+  napi_value out;
+  return describe(env, NAPI_CALL(napi_create_bigint_words, env, 0, SIZE_MAX, words, &out));
+}
+
+/* `word_count` past the BigInt size: the engine's RangeError is left pending. */
+static napi_value bigint_too_long(napi_env env, napi_callback_info info) {
+  (void)info;
+  uint64_t words[10] = {0};
+  napi_value out;
+  napi_status st = NAPI_CALL(napi_create_bigint_words, env, 0, INT_MAX, words, &out);
+  return st == napi_pending_exception ? NULL : describe(env, st);
+}
+
+static napi_value array_size_max(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value arr;
+  NAPI_CALL(napi_create_array_with_length, env, SIZE_MAX, &arr);
+  return arr;
+}
+
+static napi_value ctor(napi_env env, napi_callback_info info) {
+  napi_value self;
+  NAPI_CALL(napi_get_cb_info, env, info, NULL, NULL, &self, NULL);
+  return self;
+}
+
+static napi_value class_null_name(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value cls;
+  return describe(env, NAPI_CALL(napi_define_class, env, NULL, NAPI_AUTO_LENGTH, ctor, NULL, 0,
+                                 NULL, &cls));
+}
+
 #define FN(name) { #name, NULL, name, NULL, NULL, NULL, napi_default, NULL }
 
 NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   napi_property_descriptor props[] = {
     FN(null_result), FN(wrap_twice), FN(fail_number), FN(code_on_entry),
-    FN(has_own), FN(delete_prop),
+    FN(has_own), FN(delete_prop), FN(int64_of), FN(bigint_too_big), FN(bigint_too_long),
+    FN(array_size_max), FN(class_null_name),
   };
   NAPI_CALL(napi_define_properties, env, exports, sizeof(props) / sizeof(props[0]), props);
   return exports;
@@ -249,6 +299,57 @@ fn delete_property_answers_false_when_it_cannot_delete() {
                 "const p = { foo: 1 }; [addon.delete_prop(p, 'foo'), 'foo' in p].join('|')"
             ),
             "true|false"
+        );
+    });
+}
+
+/// A7: `napi_get_value_int64` answers 0 for every non-finite number, and saturates finite ones.
+#[test]
+fn int64_of_infinity_is_zero() {
+    with_addon("int64", |_, cx| {
+        assert_eq!(
+            eval_str(
+                cx,
+                "[Infinity, -Infinity, NaN, 1e300, -1e300, -3.7]                  .map(addon.int64_of).join('|')"
+            ),
+            "0|0|0|9223372036854775807|-9223372036854775808|-3"
+        );
+    });
+}
+
+/// A8: `napi_create_bigint_words` bounds `word_count` before it reads a word.
+#[test]
+fn bigint_words_bound_the_word_count() {
+    with_addon("bigint-words", |_, cx| {
+        assert_eq!(
+            eval_str(cx, "addon.bigint_too_big()"),
+            "1|1|Invalid argument"
+        );
+        assert_eq!(
+            eval_str(
+                cx,
+                "try { addon.bigint_too_long(); 'no throw' }                  catch (e) { `${e.name}: ${e.message}` }"
+            ),
+            "RangeError: Maximum BigInt size exceeded"
+        );
+    });
+}
+
+/// A9: `napi_create_array_with_length(SIZE_MAX)` makes an empty array, as Node's `int` cut does;
+/// A10: `napi_define_class` refuses a NULL name.
+#[test]
+fn array_length_and_class_name_follow_node() {
+    with_addon("array-class", |_, cx| {
+        assert_eq!(
+            eval_str(
+                cx,
+                "const a = addon.array_size_max(); `${Array.isArray(a)}|${a.length}`"
+            ),
+            "true|0"
+        );
+        assert_eq!(
+            eval_str(cx, "addon.class_null_name()"),
+            "1|1|Invalid argument"
         );
     });
 }

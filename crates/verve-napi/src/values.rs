@@ -312,7 +312,9 @@ pub unsafe extern "C" fn napi_get_value_int64(
         let Some(n) = val.as_number() else {
             return e.set_last_error(napi_number_expected);
         };
-        let out = if n.is_nan() {
+        // V8's `IntegerValue` saturates; Node answers 0 for every non-finite value, as
+        // `napi_get_value_int32` does.
+        let out = if !n.is_finite() {
             0
         } else if n >= i64::MAX as f64 {
             i64::MAX

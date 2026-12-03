@@ -14,8 +14,8 @@ use boa_gc::{Finalize, Trace};
 use crate::env::{CallbackFrame, NapiEnv, napi_entry, napi_entry_no_cx, write_out};
 use crate::objects::apply_descriptor;
 use crate::sys::{
-    napi_callback, napi_callback_info, napi_env, napi_function_expected, napi_invalid_arg, napi_ok,
-    napi_property_descriptor, napi_static, napi_status, napi_value,
+    NAPI_AUTO_LENGTH, napi_callback, napi_callback_info, napi_env, napi_function_expected,
+    napi_invalid_arg, napi_ok, napi_property_descriptor, napi_static, napi_status, napi_value,
 };
 use crate::values::c_utf8_to_js_string;
 
@@ -383,20 +383,24 @@ pub unsafe extern "C" fn napi_define_class(
     result: *mut napi_value,
 ) -> napi_status {
     napi_entry(env, false, |e, cx| {
+        if result.is_null() {
+            return napi_invalid_arg;
+        }
         let Some(ctor_cb) = constructor else {
             return napi_invalid_arg;
         };
         if property_count > 0 && properties.is_null() {
             return napi_invalid_arg;
         }
-        let name = if utf8name.is_null() {
-            String::new()
-        } else {
-            // SAFETY: caller passed valid UTF-8 name per N-API spec.
-            unsafe { c_utf8_to_js_string(utf8name, length) }
-                .map(|s| s.to_std_string_lossy())
-                .unwrap_or_default()
-        };
+        // A class needs a name, as in Node (`CHECK_NEW_FROM_UTF8_LEN`): no NULL, and no
+        // explicit length past `INT_MAX`.
+        if utf8name.is_null() || (length != NAPI_AUTO_LENGTH && length > i32::MAX as usize) {
+            return napi_invalid_arg;
+        }
+        // SAFETY: caller passed valid UTF-8 name per N-API spec.
+        let name = unsafe { c_utf8_to_js_string(utf8name, length) }
+            .map(|s| s.to_std_string_lossy())
+            .unwrap_or_default();
         let ctor = match make_callback_function(e, &name, ctor_cb, data, cx) {
             Ok(c) => c,
             Err(err) => return e.catch_js_error(err, cx),
