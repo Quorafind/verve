@@ -23,6 +23,7 @@
 //! - A request made while no script runs is not charged to anything: it is counted as idle when
 //!   the next script starts.
 
+use std::fmt::Write as _;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicU8, AtomicU32, Ordering},
@@ -162,7 +163,9 @@ impl Sampler {
         for entry in entries {
             let id = match entry {
                 ShadowEntry::Bytecode { source_info, .. } => self.code_label(source_info),
-                ShadowEntry::Native { function_name, .. } => self.native_label(function_name),
+                ShadowEntry::Native { function_name, .. } => {
+                    self.native_label(function_name.as_ref())
+                }
             };
             self.stack.push(id);
         }
@@ -183,8 +186,9 @@ impl Sampler {
         id
     }
 
-    fn native_label(&mut self, name: &Option<JsString>) -> u32 {
-        if let Some(id) = self.natives.get(name) {
+    fn native_label(&mut self, name: Option<&JsString>) -> u32 {
+        let key = name.cloned();
+        if let Some(id) = self.natives.get(&key) {
             return *id;
         }
         let label = match name {
@@ -194,7 +198,7 @@ impl Sampler {
             _ => String::from("(native)"),
         };
         let id = self.profile.intern(clean(label));
-        self.natives.insert(name.clone(), id);
+        self.natives.insert(key, id);
         id
     }
 }
@@ -203,7 +207,8 @@ impl Sampler {
 /// `hot (app.js:1:5230)`. The column is kept: a minified script is one line.
 fn code_label(info: &SourceInfo) -> Box<str> {
     let name = info.function_name();
-    let mut label = if name.is_empty() {
+    // A script's own code is `<main>` to the engine: anonymous, as in a stack trace.
+    let mut label = if name.is_empty() || name == &crate::js_string!("<main>") {
         String::from("(anonymous)")
     } else {
         name.to_std_string_escaped()
@@ -214,9 +219,9 @@ fn code_label(info: &SourceInfo) -> Box<str> {
         .map()
         .entries()
         .iter()
-        .find_map(|entry| entry.position())
+        .find_map(super::source_info::Entry::position)
     {
-        label.push_str(&format!(":{}:{}", at.line_number(), at.column_number()));
+        let _ = write!(label, ":{}:{}", at.line_number(), at.column_number());
     }
     label.push(')');
     clean(label)
