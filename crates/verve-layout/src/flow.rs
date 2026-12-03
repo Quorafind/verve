@@ -274,9 +274,11 @@ impl Builder<'_> {
             self.inline_element(child, mode, areas, steps);
         } else if display == Display::Contents {
             // It makes no box, but its `::before` and `::after` are made, in its parent's content.
-            self.generated(child, PseudoElement::Before, (mode, areas), steps);
-            self.flatten(child, mode, areas, steps);
-            self.generated(child, PseudoElement::After, (mode, areas), steps);
+            if !crate::replaced::has_no_inner_boxes(self.snapshot, child) {
+                self.generated(child, PseudoElement::Before, (mode, areas), steps);
+                self.flatten(child, mode, areas, steps);
+                self.generated(child, PseudoElement::After, (mode, areas), steps);
+            }
         } else if display.is_transparent() {
             self.flatten(child, mode, areas, steps);
         } else if display.has_box() {
@@ -307,6 +309,7 @@ impl Builder<'_> {
         match tag {
             Some("br") => steps.push(Step::Inline(Plan::Break)),
             Some("wbr") => steps.push(Step::Inline(Plan::WordBreak)),
+            _ if crate::replaced::has_no_inner_boxes(self.snapshot, node) => {}
             _ => {
                 steps.push(Step::Inline(Plan::Open(node)));
                 self.generated(node, PseudoElement::Before, (mode, areas), steps);

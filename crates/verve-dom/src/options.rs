@@ -1,6 +1,9 @@
 //! What a window is made with: the address, the viewport, who loads its resources.
 
-use crate::{CookieBackend, FrameClock, Loader, PermissionBackend, StorageBackend};
+use crate::{
+    AutoplayPolicy, CookieBackend, FrameClock, Loader, MediaTypeCheck, PermissionBackend,
+    StorageBackend,
+};
 
 /// What the window is.
 pub struct Options {
@@ -45,6 +48,10 @@ pub struct Options {
     /// what is not stated is not granted: the default is `false`, and only a host that gives its
     /// page Node says otherwise. See `verve::Runtime::set_workers_node`.
     pub workers_node: bool,
+    /// 自动播放策略：浏览器端默认允许静音自动播放，Electron 端可配置为 `AllowAll`。
+    pub autoplay_policy: AutoplayPolicy,
+    /// 同步媒体格式能力查询回调（供 `HTMLMediaElement.canPlayType()` 与 `<source>` 选源使用）。
+    pub media_can_play: Option<MediaTypeCheck>,
 }
 
 impl Default for Options {
@@ -67,6 +74,8 @@ impl Default for Options {
             cookies: None,
             permissions: None,
             workers_node: false,
+            autoplay_policy: AutoplayPolicy::default(),
+            media_can_play: None,
         }
     }
 }

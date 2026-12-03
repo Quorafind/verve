@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use verve::isolate::{Guest, InterruptHandle, Outbox as IsolateOutbox};
 use verve::{Level, Runtime};
-use verve_dom::{Document, FrameClock, LoadEvent, Options};
+use verve_dom::{AutoplayPolicy, Document, FrameClock, LoadEvent, Options};
 
 use crate::api::{self, ipc_renderer::Outbox};
 use crate::beat;
@@ -106,6 +106,7 @@ impl RendererGuest {
             network.session,
             network.privileged.clone(),
         );
+        let media: Box<dyn MediaBackend> = Box::new(Unsupported::new());
         let document = verve_dom::install(
             &mut runtime,
             Options {
@@ -121,6 +122,9 @@ impl RendererGuest {
                 // A page's workers are new realms: they have Node only where `webPreferences`
                 // say so, and not because the page's own realm keeps it for a preload.
                 workers_node: preload::workers_have_node(&prefs),
+                // Electron's default autoplay policy is `no-user-gesture-required`.
+                autoplay_policy: AutoplayPolicy::AllowAll,
+                media_can_play: Some(media.capability_checker()),
                 ..Options::default()
             },
         )
@@ -133,7 +137,7 @@ impl RendererGuest {
             document,
             layout,
             images: PageImages::new(),
-            media: Box::new(Unsupported),
+            media,
             outbox,
             contents,
             generation,
@@ -335,21 +339,12 @@ impl RendererGuest {
         probe::evaluate(&mut self.runtime, code)
     }
 
-    /// Answers the media commands the page gave: this host plays nothing, so a source fails with
-    /// `MEDIA_ERR_SRC_NOT_SUPPORTED`.
+    /// Answers the media commands the page gave through the configured [`MediaBackend`].
     fn serve_media(&mut self) {
-        for command in self.document.take_media_commands() {
-            for update in self.media.handle(&command) {
-                let sent = self.document.media_update(
-                    &mut self.runtime,
-                    command.node,
-                    command.generation,
-                    update,
-                );
-                if let Err(error) = sent {
-                    crate::log::stderr!("electron: a media answer was refused: {error}");
-                }
-            }
+        let (_, error) =
+            verve_page::pump_media(&self.document, &mut self.runtime, self.media.as_mut());
+        if let Some(error) = error {
+            crate::log::stderr!("electron: a media answer was refused: {error}");
         }
     }
 

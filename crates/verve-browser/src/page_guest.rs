@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 use verve::boa_engine::JsString;
 use verve::isolate::{Guest, InterruptHandle, Isolate, Options as IsolateOptions, Outbox};
 use verve::{FsAccess, NetworkRule, Permissions, Runtime};
-use verve_dom::{Document, FrameClock, LoadEvent, Options as DomOptions, Request};
+use verve_dom::{AutoplayPolicy, Document, FrameClock, LoadEvent, Options as DomOptions, Request};
 use verve_layout::TextMeasurer;
 use verve_page::{
-    DragInput, PageImages, PageInput, PageLayout, PageView, dispatch_person_input, live_node,
-    split_scrolls,
+    DragInput, MediaBackend, PageImages, PageInput, PageLayout, PageView, UnsupportedMedia,
+    dispatch_person_input, live_node, pump_media, split_scrolls,
 };
 
 use crate::cookies::BrowserCookies;
@@ -104,6 +104,8 @@ pub struct WebPageGuest {
     document: Document,
     layout: PageLayout,
     images: PageImages,
+    media: Box<dyn MediaBackend>,
+    media_next_due: Option<Duration>,
     drop_effect: Option<verve_dom::DropEffect>,
     url: String,
     said_wants_frame: bool,
@@ -120,6 +122,11 @@ pub struct WebPageGuest {
 impl WebPageGuest {
     /// Constructs a clean, zero-trust web page guest with Node globals stripped.
     pub fn new(config: PageConfig) -> Self {
+        Self::new_with_media(config, Box::new(UnsupportedMedia::new()))
+    }
+
+    /// Constructs a web page guest wired to a specific [`MediaBackend`] (e.g. OS decoder or mock).
+    pub fn new_with_media(config: PageConfig, mut media: Box<dyn MediaBackend>) -> Self {
         let mut runtime = build_sandbox_runtime();
         let document = verve_dom::install(
             &mut runtime,
@@ -134,12 +141,15 @@ impl WebPageGuest {
                 cookies: Some(Box::new(config.cookies)),
                 permissions: None,
                 workers_node: false,
+                autoplay_policy: AutoplayPolicy::AllowMuted,
+                media_can_play: Some(media.capability_checker()),
                 ..DomOptions::default()
             },
         )
         .expect("web document installs");
         if !config.visible {
             document.set_visibility(&mut runtime, true);
+            media.set_hidden(true);
         }
         // Keep remote `@font-face` binaries out of GPUI's process-global TextSystem until
         // per-page font unloading exists, avoiding cross-site leakage across tabs.
@@ -153,6 +163,8 @@ impl WebPageGuest {
             document,
             layout,
             images,
+            media,
+            media_next_due: None,
             drop_effect: None,
             url: String::new(),
             said_wants_frame: false,
@@ -167,10 +179,11 @@ impl WebPageGuest {
         }
     }
 
-    /// Attaches the isolate poker so async network/image completions wake this thread immediately.
+    /// Attaches the isolate poker so async network/image/media completions wake this thread immediately.
     pub fn attach_waker(&mut self, waker: verve::Waker) {
         self.runtime.set_waker(Some(waker.clone()));
-        self.images.set_waker(waker);
+        self.images.set_waker(waker.clone());
+        self.media.set_waker(Some(waker));
     }
 
     /// Starts loading `url` (built-in `verve://start`, `about:blank`, or HTTP/HTTPS/data).
@@ -211,6 +224,29 @@ impl WebPageGuest {
         Ok(text)
     }
 
+    /// What this page holds, for memory diagnostics: this isolate thread's collector, the layout
+    /// engine, decoded pictures and the code cache. Runs on the isolate thread.
+    pub fn memory_fields(&self) -> Vec<(&'static str, u64)> {
+        let gc = verve::boa_gc::stats();
+        let mut out = vec![
+            ("gc_bytes", gc.bytes_allocated as u64),
+            ("gc_threshold", gc.threshold as u64),
+            ("gc_collections", gc.collections as u64),
+            ("gc_nodes", gc.nodes as u64),
+            ("hibernated", u64::from(self.hibernated)),
+        ];
+        out.extend(self.layout.memory());
+        out.extend(self.images.memory());
+        if let Some(cc) = self.runtime.code_cache_memory() {
+            out.extend([
+                ("cc_index_entries", cc.index_entries),
+                ("cc_pending_entries", cc.pending_entries),
+                ("cc_pending_bytes", cc.pending_bytes),
+            ]);
+        }
+        out
+    }
+
     /// Applies one shell input message to this page.
     pub fn apply_input(&mut self, input: PageInput) {
         if !matches!(input, PageInput::Visibility(false)) {
@@ -236,6 +272,7 @@ impl WebPageGuest {
                 let hidden = !drawn;
                 self.document.set_visibility(&mut self.runtime, hidden);
                 self.images.set_hidden(hidden, Instant::now());
+                self.media.set_hidden(hidden);
                 if hidden {
                     self.hidden_since.get_or_insert_with(Instant::now);
                 } else {
@@ -425,6 +462,14 @@ impl WebPageGuest {
         }
     }
 
+    fn serve_media(&mut self) {
+        self.media_next_due = self.media.tick(Instant::now());
+        let (activity, _) = pump_media(&self.document, &mut self.runtime, self.media.as_mut());
+        if activity {
+            self.media_next_due = self.media.tick(Instant::now());
+        }
+    }
+
     fn collect_requests(&mut self) {
         let (scrolls, rest) = split_scrolls(self.document.take_requests());
         for req in rest {
@@ -469,6 +514,7 @@ impl Guest for WebPageGuest {
             self.timers_ran = Instant::now();
         }
         self.document.pump_loads(&mut self.runtime);
+        self.serve_media();
         self.collect_load_events();
         self.document.deliver_layout(&mut self.runtime);
         self.maybe_idle_sweep();
@@ -506,6 +552,7 @@ impl Guest for WebPageGuest {
             .chain(loading_poll)
             .chain(decoding)
             .chain(frame)
+            .chain(self.media_next_due)
             .chain(release)
             .chain(idle_sweep)
             .chain(hibernate)
@@ -513,6 +560,7 @@ impl Guest for WebPageGuest {
     }
 
     fn drain(&mut self, out: &mut Outbox<TabEvent>) {
+        self.serve_media();
         self.collect_load_events();
         self.collect_requests();
         for event in self.pending_events.drain(..) {
@@ -782,6 +830,24 @@ impl TabSession {
         });
         rx.recv_timeout(timeout)
             .map_err(|_| "eval timed out".to_owned())?
+    }
+
+    /// Runs `job` on the active isolate's thread and waits for its answer (diagnostics and tests).
+    pub fn with_guest_blocking<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut WebPageGuest) -> R + Send + 'static,
+        timeout: Duration,
+    ) -> Result<R, String> {
+        let isolate = self
+            .isolate
+            .as_ref()
+            .ok_or_else(|| "no active isolate".to_owned())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        isolate.send(move |guest, _| {
+            let _ = tx.send(job(guest));
+        });
+        rx.recv_timeout(timeout)
+            .map_err(|_| "guest job timed out".to_owned())
     }
 
     /// Drains the newest view and any queued page events from the active isolate.
@@ -1073,5 +1139,83 @@ mod tests {
                 .is_some(),
             "foreground tab rebuilds its display list after hibernation"
         );
+    }
+
+    #[test]
+    fn default_media_backend_settles_video_errors_instead_of_hanging() {
+        let mut guest = WebPageGuest::new(PageConfig {
+            viewport: (800., 600.),
+            scale: 1.,
+            dark: false,
+            visible: true,
+            measurer: Arc::new(HeadlessMeasurer),
+            cookies: BrowserCookies::new(),
+        });
+        guest.load_url(START_URL);
+        guest
+            .eval_string(
+                r#"
+                window.__res = 'pending';
+                window.__v = document.createElement('video');
+                __v.src = 'https://example.com/movie.mp4';
+                document.body.append(__v);
+                __v.play().then(() => window.__res = 'ok', e => window.__res = e.name);
+                'started'
+                "#,
+            )
+            .expect("evals");
+        guest.tick();
+        let status = guest
+            .eval_string(
+                "[window.__res, __v.networkState, __v.error ? __v.error.code : 0].join('|')",
+            )
+            .expect("reads status");
+        assert_eq!(status, "NotSupportedError|3|4");
+    }
+
+    #[test]
+    fn mock_media_backend_drives_autoplay_and_source_fallback_in_browser_guest() {
+        let mock = verve_page::MockMediaBackend::new().with_source(
+            "https://media.test/clip.mp4",
+            verve_page::MockSource::Ready {
+                duration: 5.0,
+                width: 64,
+                height: 36,
+                seekable: true,
+                bgra: [0, 0, 255, 255],
+            },
+        );
+        let mut guest = WebPageGuest::new_with_media(
+            PageConfig {
+                viewport: (800., 600.),
+                scale: 1.,
+                dark: false,
+                visible: true,
+                measurer: Arc::new(HeadlessMeasurer),
+                cookies: BrowserCookies::new(),
+            },
+            Box::new(mock),
+        );
+        guest.load_url(START_URL);
+        guest
+            .eval_string(
+                r#"
+                window.__v = document.createElement('video');
+                __v.muted = true;
+                __v.autoplay = true;
+                const s = document.createElement('source');
+                s.src = 'https://media.test/clip.mp4';
+                s.type = 'video/mp4';
+                __v.append(s);
+                document.body.append(__v);
+                'ok'
+                "#,
+            )
+            .expect("evals");
+        guest.tick();
+        let status = guest
+            .eval_string("[__v.paused, __v.readyState, __v.videoWidth, __v.videoHeight].join('|')")
+            .expect("reads status");
+        assert_eq!(status, "false|3|64|36");
     }
 }

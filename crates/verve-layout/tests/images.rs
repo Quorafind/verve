@@ -460,3 +460,23 @@ fn a_drawing_with_only_a_viewbox_is_as_big_as_fits_the_area() {
         assert_eq!(rounded(tile)[2..], [40, 40]);
     });
 }
+
+#[test]
+fn video_and_audio_fallback_children_are_not_laid_out_or_painted() {
+    on_page(|| {
+        let page = page(
+            r#"<video id="v" width="120" height="80">Your browser does not support video</video><audio id="a" controls>Your browser does not support audio</audio><video style="display:inline">Inline fallback</video>"#,
+        );
+        let list = page.list();
+        let has_text = list
+            .items
+            .iter()
+            .any(|item| matches!(item, PaintItem::Glyphs { .. }));
+        assert!(
+            !has_text,
+            "fallback text inside <video>/<audio> must not be painted"
+        );
+        assert_eq!(page.rect("v")[2], 120.);
+        assert_eq!(page.rect("v")[3], 80.);
+    });
+}
