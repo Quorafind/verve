@@ -18,10 +18,19 @@ pub(crate) enum Tree {
     },
     /// An `ArrayBuffer`'s bytes.
     ArrayBuffer(Vec<u8>),
+    /// A `SharedArrayBuffer` shared across threads in the same process.
+    SharedArrayBuffer(boa_engine::builtins::array_buffer::SharedArrayBuffer),
     /// A typed array or a `DataView`: what it showed, and the kind it was.
     View {
         kind: ViewKind,
         bytes: Vec<u8>,
+    },
+    /// A typed array or `DataView` backed by a `SharedArrayBuffer`.
+    SharedView {
+        kind: ViewKind,
+        buffer: boa_engine::builtins::array_buffer::SharedArrayBuffer,
+        byte_offset: usize,
+        byte_length: usize,
     },
     /// A `Blob`, or a `File` when it has a name.
     Blob {
@@ -129,6 +138,23 @@ impl ViewKind {
             Self::BigUint64 => K::BigUint64,
             Self::DataView => return None,
         })
+    }
+    /// Global constructor name and element byte size (1 for `DataView`).
+    pub(crate) const fn ctor_and_elem_size(self) -> (&'static str, usize) {
+        match self {
+            Self::Int8 => ("Int8Array", 1),
+            Self::Uint8 => ("Uint8Array", 1),
+            Self::Uint8Clamped => ("Uint8ClampedArray", 1),
+            Self::Int16 => ("Int16Array", 2),
+            Self::Uint16 => ("Uint16Array", 2),
+            Self::Int32 => ("Int32Array", 4),
+            Self::Uint32 => ("Uint32Array", 4),
+            Self::Float32 => ("Float32Array", 4),
+            Self::Float64 => ("Float64Array", 8),
+            Self::BigInt64 => ("BigInt64Array", 8),
+            Self::BigUint64 => ("BigUint64Array", 8),
+            Self::DataView => ("DataView", 1),
+        }
     }
 }
 
