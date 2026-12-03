@@ -17,6 +17,7 @@ use crate::chrome::{
     render_tab_strip,
 };
 use crate::cookies::BrowserCookies;
+use crate::discard::{Background, Policy};
 use crate::page_guest::{TabAction, TabInit, TabSession};
 use crate::url_bar::{START_URL, normalize_input};
 
@@ -49,6 +50,9 @@ pub struct BrowserWindow {
     wake_tx: async_channel::Sender<()>,
     dark: bool,
     scale: f32,
+    /// When background tabs are discarded, and when a wake-up to look again is already set.
+    discard: Policy,
+    discard_wake_at: Option<Instant>,
 }
 
 impl BrowserWindow {
@@ -78,6 +82,8 @@ impl BrowserWindow {
             wake_tx,
             dark,
             scale,
+            discard: Policy::default(),
+            discard_wake_at: None,
         };
         let urls = if initial_urls.is_empty() {
             vec![START_URL.to_owned()]
@@ -148,10 +154,104 @@ impl BrowserWindow {
             self.open_tab(url, true, window, cx);
             changed = true;
         }
+        changed |= self.discard_background_tabs(window, cx);
         if changed {
             self.sync_window_meta(window);
             cx.notify();
         }
+    }
+
+    /// Discards the background tabs the [`Policy`] picks, and sets a wake-up for when the next
+    /// one is due. Answers whether it discarded any.
+    fn discard_background_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        let background: Vec<Background> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(index, tab)| *index != self.active && tab.session.borrow().can_discard())
+            .filter_map(|(index, tab)| {
+                tab.hidden_since.map(|since| Background {
+                    index,
+                    hidden_for: now.saturating_duration_since(since),
+                })
+            })
+            .collect();
+        let mut discarded = false;
+        for index in self.discard.pick(&background) {
+            let tab = &mut self.tabs[index];
+            if tab.session.borrow_mut().discard() {
+                tab.surface_released = true;
+                tab.view.update(cx, |v, _| v.release_surface(window));
+                discarded = true;
+            }
+        }
+        if discarded {
+            verve_page::allocator::purge();
+        }
+        let rest: Vec<Background> = background
+            .into_iter()
+            .filter(|tab| !self.tabs[tab.index].session.borrow().is_discarded())
+            .collect();
+        if let Some(due) = self.discard.next_due(&rest) {
+            self.wake_discard_after(due, cx);
+        }
+        discarded
+    }
+
+    /// Wakes the window `due` from now to look at the background tabs again, unless an earlier
+    /// wake-up is already set.
+    fn wake_discard_after(&mut self, due: Duration, cx: &mut Context<Self>) {
+        let delay = due + Duration::from_millis(50);
+        let now = Instant::now();
+        let at = now + delay;
+        if self
+            .discard_wake_at
+            .is_some_and(|armed| armed > now && armed <= at)
+        {
+            return;
+        }
+        self.discard_wake_at = Some(at);
+        let wake = self.wake_tx.clone();
+        let timer = cx.background_executor().timer(delay);
+        cx.background_executor()
+            .spawn(async move {
+                timer.await;
+                let _ = wake.try_send(());
+            })
+            .detach();
+    }
+
+    /// Shows the tab at `index`: its viewport, visibility and address. A discarded tab loads its
+    /// page again, in a new document generation its view hears of.
+    fn show_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> String {
+        let vp = self.current_viewport(window);
+        let scale = window.scale_factor();
+        let tab = &mut self.tabs[index];
+        tab.hidden_since = None;
+        tab.surface_released = false;
+        let (url, reloaded) = {
+            let mut session = tab.session.borrow_mut();
+            let before = session.generation();
+            session.set_viewport(vp.0, vp.1, scale);
+            session.set_visible(true);
+            let generation = session.generation();
+            (
+                session.url().to_owned(),
+                (generation != before).then_some(generation),
+            )
+        };
+        if let Some(generation) = reloaded {
+            tab.hover_url.borrow_mut().clear();
+            tab.rendered_hover_url.clear();
+            tab.view.update(cx, |v, cx| {
+                v.release_surface(window);
+                if v.note_document(generation) {
+                    cx.notify();
+                }
+            });
+        }
+        url
     }
 
     fn apply_page_view(
@@ -367,16 +467,7 @@ impl BrowserWindow {
         }
         self.mark_tab_hidden(self.active, cx);
         self.active = index;
-        self.tabs[self.active].hidden_since = None;
-        self.tabs[self.active].surface_released = false;
-        let vp = self.current_viewport(window);
-        let scale = window.scale_factor();
-        let url = {
-            let mut session = self.tabs[self.active].session.borrow_mut();
-            session.set_viewport(vp.0, vp.1, scale);
-            session.set_visible(true);
-            session.url().to_owned()
-        };
+        let url = self.show_tab(self.active, window, cx);
         self.url_editor.reset_to(&url);
         self.focus_active_page(window, cx);
         self.sync_window_meta(window);
@@ -402,16 +493,7 @@ impl BrowserWindow {
         } else if index < self.active {
             self.active -= 1;
         }
-        self.tabs[self.active].hidden_since = None;
-        self.tabs[self.active].surface_released = false;
-        let vp = self.current_viewport(window);
-        let scale = window.scale_factor();
-        let url = {
-            let mut session = self.tabs[self.active].session.borrow_mut();
-            session.set_viewport(vp.0, vp.1, scale);
-            session.set_visible(true);
-            session.url().to_owned()
-        };
+        let url = self.show_tab(self.active, window, cx);
         self.url_editor.reset_to(&url);
         self.focus_active_page(window, cx);
         self.sync_window_meta(window);
@@ -878,5 +960,53 @@ mod tests {
         cx.simulate_keystrokes("ctrl-w");
         let count = window.read_with(cx, |view, _| view.tabs.len());
         assert_eq!(count, 1);
+    }
+
+    #[gpui::test]
+    fn a_discarded_background_tab_loads_again_when_selected(cx: &mut TestAppContext) {
+        let (wake_tx, _wake_rx) = async_channel::bounded::<()>(16);
+        let cookies = BrowserCookies::new();
+        let (window, cx) = cx.add_window_view(|window, cx| {
+            let measurer = Arc::new(GpuiMeasurer::new(Arc::clone(cx.text_system())));
+            BrowserWindow::new(
+                vec![START_URL.to_owned()],
+                measurer,
+                cookies,
+                wake_tx,
+                window,
+                cx,
+            )
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+
+        // A second tab sends the first to the background, where a policy without grace lets
+        // its page go at the next pump.
+        cx.simulate_keystrokes("ctrl-t");
+        let generation = window.update_in(cx, |view, window, cx| {
+            view.discard = Policy {
+                live: 0,
+                grace: Duration::ZERO,
+                idle: Duration::ZERO,
+            };
+            view.pump(window, cx);
+            let session = view.tabs[0].session.borrow();
+            assert!(session.is_discarded(), "the background tab was discarded");
+            assert!(
+                !view.tabs[1].session.borrow().is_discarded(),
+                "not the shown one"
+            );
+            session.generation()
+        });
+
+        // Selecting it again loads its page in a new generation.
+        cx.simulate_keystrokes("ctrl-tab");
+        window.read_with(cx, |view, _| {
+            assert_eq!(view.active, 0);
+            let session = view.tabs[0].session.borrow();
+            assert!(!session.is_discarded());
+            assert_eq!(session.generation(), generation + 1);
+            assert_eq!(session.url(), START_URL);
+        });
     }
 }

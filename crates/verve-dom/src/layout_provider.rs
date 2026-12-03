@@ -301,6 +301,18 @@ impl Document {
         state.editing.caret = None;
     }
 
+    /// The provider let its layout go (a background page releasing memory): every read of
+    /// geometry, `offset*` and `client*` included, and [`Document::ensure_layout`] ask it to lay
+    /// the document out afresh, though the document did not change. Unlike
+    /// [`Document::invalidate_layout`], which leaves what a scroll does not move answered as it
+    /// was laid out.
+    pub fn forget_layout(&self) {
+        let mut state = self.state.borrow_mut();
+        state.laid = None;
+        state.rects_stale = true;
+        state.editing.caret = None;
+    }
+
     /// Lays the document out now if it changed since the provider last did: what a scroll alone
     /// does not ([`Document::invalidate_layout`]). Nothing happens without a provider.
     pub fn ensure_layout(&self) {

@@ -245,6 +245,12 @@ impl LayoutEngine {
 
     /// Drops the laid-out box tree, display list, and per-page caches so a background tab keeps
     /// minimal memory; the next layout update rebuilds from the live DOM snapshot.
+    /// Whether the engine holds a laid-out tree or a display list: false after
+    /// [`LayoutEngine::release_caches`] until something lays the document out again.
+    pub fn holds_layout(&self) -> bool {
+        self.state.is_some() || self.prior_list.is_some()
+    }
+
     pub fn release_caches(&mut self) {
         self.state = None;
         self.prior_list = None;
