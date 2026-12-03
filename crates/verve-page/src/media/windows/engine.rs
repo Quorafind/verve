@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use verve_dom::{MediaCommand, MediaCommandKind, MediaSettings, MediaUpdate, NodeId};
+use windows::Win32::Foundation::S_OK;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Multithread};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::{
@@ -19,12 +20,12 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MEDIA_ENGINE_ERR_ABORTED, MF_MEDIA_ENGINE_ERR_DECODE, MF_MEDIA_ENGINE_ERR_NETWORK,
     MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED, MF_MEDIA_ENGINE_EVENT, MF_MEDIA_ENGINE_EVENT_CANPLAY,
     MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH, MF_MEDIA_ENGINE_EVENT_DOWNLOADCOMPLETE,
-    MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR,
-    MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, MF_MEDIA_ENGINE_EVENT_LOADEDDATA,
-    MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_EVENT_PAUSE,
-    MF_MEDIA_ENGINE_EVENT_PLAYING, MF_MEDIA_ENGINE_EVENT_PROGRESS, MF_MEDIA_ENGINE_EVENT_SEEKED,
-    MF_MEDIA_ENGINE_EVENT_TIMEUPDATE, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_VERSION,
-    MFSTARTUP_NOSOCKET,
+    MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE, MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR,
+    MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, MF_MEDIA_ENGINE_EVENT_FORMATCHANGE,
+    MF_MEDIA_ENGINE_EVENT_LOADEDDATA, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
+    MF_MEDIA_ENGINE_EVENT_PAUSE, MF_MEDIA_ENGINE_EVENT_PLAYING, MF_MEDIA_ENGINE_EVENT_PROGRESS,
+    MF_MEDIA_ENGINE_EVENT_SEEKED, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE, MF_MEDIA_ENGINE_EXTENSION,
+    MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_VERSION, MFSTARTUP_NOSOCKET,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -34,11 +35,15 @@ use windows::core::{BSTR, Interface, Result as WinResult, implement};
 use super::byte_stream::ManagedByteStream;
 use super::frame::FrameGrabber;
 use super::loader::MfLibrary;
+use super::mse_source::{MSE_URL_PREFIX, MseMediaEngineExtension};
+use crate::media::mse::MseSession;
 use crate::media::{MediaByteSource, VideoFrame, VideoFrameTable};
 
 const VIDEO_TICK_INTERVAL: Duration = Duration::from_millis(16);
 const AUDIO_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const TIME_PUSH_INTERVAL: Duration = Duration::from_millis(200);
+/// 全部播放器卸载后，后台 MF/D3D11 管理线程自动退出释放 GPU 与线程资源的默认宽限时间。
+pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 发送到后台 Media Foundation 管理线程的消息。
 pub(crate) enum WorkerMsg {
@@ -59,6 +64,8 @@ pub(crate) struct SharedBridge {
     pub(crate) updates: Mutex<Vec<(NodeId, u64, MediaUpdate)>>,
     pub(crate) frames: RwLock<HashMap<NodeId, Arc<VideoFrame>>>,
     pub(crate) waker: Mutex<Option<verve::Waker>>,
+    /// 当前存活 worker 的命令发送端；与 worker 空闲退出加同一把锁协调，杜绝“刚发命令线程正好退出”的竞态。
+    pub(crate) active_tx: Mutex<Option<Sender<WorkerMsg>>>,
 }
 
 impl SharedBridge {
@@ -67,6 +74,7 @@ impl SharedBridge {
             updates: Mutex::new(Vec::new()),
             frames: RwLock::new(HashMap::new()),
             waker: Mutex::new(None),
+            active_tx: Mutex::new(None),
         }
     }
 
@@ -148,7 +156,8 @@ struct PlayerEntry {
     generation: u64,
     engine: IMFMediaEngine,
     _engine_ex: IMFMediaEngineEx,
-    source: MediaByteSource,
+    source: Option<MediaByteSource>,
+    mse: Option<Arc<MseSession>>,
     grabber: FrameGrabber,
     width: u32,
     height: u32,
@@ -165,7 +174,12 @@ struct PlayerEntry {
 
 impl PlayerEntry {
     fn shutdown(self) {
-        self.source.cancel();
+        if let Some(source) = self.source {
+            source.cancel();
+        }
+        if let Some(mse) = self.mse {
+            mse.shutdown();
+        }
         // SAFETY: `self.engine` 为有效 `IMFMediaEngine`，释放前显式关闭以停止音频输出与回调。
         unsafe {
             let _ = self.engine.Shutdown();
@@ -179,12 +193,14 @@ pub(crate) fn run_worker(
     tx_self: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
     bridge: Arc<SharedBridge>,
+    idle_timeout: Duration,
 ) {
     // SAFETY: 在专属后台线程初始化 COM MTA；退出前成对调用 `CoUninitialize`。
     let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let com_inited = com_hr.is_ok();
     if mf.startup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
         drain_with_error(&rx, &bridge, "Media Foundation startup failed");
+        *bridge.active_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if com_inited {
             // SAFETY: 与上面的 `CoInitializeEx` 成对释放。
             unsafe { CoUninitialize() };
@@ -192,13 +208,16 @@ pub(crate) fn run_worker(
         return;
     }
 
-    match EngineWorker::new(Arc::clone(&mf), tx_self, Arc::clone(&bridge)) {
+    match EngineWorker::new(Arc::clone(&mf), tx_self, Arc::clone(&bridge), idle_timeout) {
         Ok(mut worker) => worker.run_loop(&rx),
-        Err(err) => drain_with_error(
-            &rx,
-            &bridge,
-            &format!("Media Foundation init failed: {err}"),
-        ),
+        Err(err) => {
+            drain_with_error(
+                &rx,
+                &bridge,
+                &format!("Media Foundation init failed: {err}"),
+            );
+            *bridge.active_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 
     let _ = mf.shutdown();
@@ -215,15 +234,40 @@ fn drain_with_error(rx: &Receiver<WorkerMsg>, bridge: &SharedBridge, msg: &str) 
                 if let Some(src) = source {
                     src.cancel();
                 }
-                if matches!(cmd.kind, MediaCommandKind::Load { .. }) {
-                    bridge.push_update(
-                        cmd.node,
-                        cmd.generation,
-                        MediaUpdate::Error {
-                            code: 4,
-                            message: msg.to_owned(),
-                        },
-                    );
+                match cmd.kind {
+                    MediaCommandKind::Load { .. } | MediaCommandKind::LoadMse { .. } => {
+                        bridge.push_update(
+                            cmd.node,
+                            cmd.generation,
+                            MediaUpdate::Error {
+                                code: 4,
+                                message: msg.to_owned(),
+                            },
+                        );
+                    }
+                    MediaCommandKind::MseAppendBuffer {
+                        source_id,
+                        buffer_id,
+                        ..
+                    }
+                    | MediaCommandKind::MseRemoveRange {
+                        source_id,
+                        buffer_id,
+                        ..
+                    } => {
+                        bridge.push_update(
+                            cmd.node,
+                            cmd.generation,
+                            MediaUpdate::MseBufferError {
+                                source_id,
+                                buffer_id,
+                                request_id: cmd.request_id,
+                                kind: verve_dom::MseErrorKind::NotSupported,
+                                message: msg.to_owned(),
+                            },
+                        );
+                    }
+                    _ => {}
                 }
             }
             WorkerMsg::Shutdown => break,
@@ -243,6 +287,8 @@ struct EngineWorker {
     players: HashMap<NodeId, PlayerEntry>,
     hidden: bool,
     frame_seq: u64,
+    idle_timeout: Duration,
+    idle_since: Option<Instant>,
 }
 
 impl EngineWorker {
@@ -250,6 +296,7 @@ impl EngineWorker {
         mf: Arc<MfLibrary>,
         tx_self: Sender<WorkerMsg>,
         bridge: Arc<SharedBridge>,
+        idle_timeout: Duration,
     ) -> WinResult<Self> {
         let (device, ctx) = mf.create_d3d11_device()?;
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
@@ -278,6 +325,8 @@ impl EngineWorker {
             players: HashMap::new(),
             hidden: false,
             frame_seq: 0,
+            idle_timeout,
+            idle_since: None,
         })
     }
 
@@ -300,23 +349,70 @@ impl EngineWorker {
                 }
                 while let Ok(queued) = rx.try_recv() {
                     if !self.handle_msg(queued) {
-                        self.shutdown_all();
+                        self.finish_loop();
                         return;
                     }
                 }
             }
             self.pump_playback();
+            if self.try_idle_exit(rx) {
+                break;
+            }
         }
+        self.finish_loop();
+    }
+
+    fn finish_loop(&mut self) {
         self.shutdown_all();
+        *self
+            .bridge
+            .active_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// 播放器全部清空且持续空闲满 `idle_timeout` 时，在 `active_tx` 互斥保护下原子注销通道并退出线程。
+    fn try_idle_exit(&mut self, rx: &Receiver<WorkerMsg>) -> bool {
+        if !self.players.is_empty() {
+            self.idle_since = None;
+            return false;
+        }
+        let since = *self.idle_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < self.idle_timeout {
+            return false;
+        }
+        let mut slot = self
+            .bridge
+            .active_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(msg) = rx.try_recv() {
+            drop(slot);
+            self.idle_since = None;
+            return !self.handle_msg(msg);
+        }
+        *slot = None;
+        true
     }
 
     fn poll_interval(&self) -> Option<Duration> {
+        if self.players.is_empty() {
+            let wait = self.idle_since.map_or(self.idle_timeout, |since| {
+                self.idle_timeout
+                    .saturating_sub(since.elapsed())
+                    .max(Duration::from_millis(20))
+            });
+            return Some(wait);
+        }
         let mut any_audio_playing = false;
         for player in self.players.values() {
+            let need_video_tick = player.playing
+                || player.pending_seek.is_some()
+                || (player.metadata_sent && !player.frame_ready_sent);
+            if need_video_tick && player.has_video && !self.hidden {
+                return Some(VIDEO_TICK_INTERVAL);
+            }
             if player.playing {
-                if player.has_video && !self.hidden {
-                    return Some(VIDEO_TICK_INTERVAL);
-                }
                 any_audio_playing = true;
             }
         }
@@ -399,15 +495,7 @@ impl EngineWorker {
                 }
                 self.bridge.remove_frame(node);
             }
-            MediaCommandKind::LoadMse { .. }
-            | MediaCommandKind::MseAddSourceBuffer { .. }
-            | MediaCommandKind::MseRemoveSourceBuffer { .. }
-            | MediaCommandKind::MseAppendBuffer { .. }
-            | MediaCommandKind::MseAbort { .. }
-            | MediaCommandKind::MseRemoveRange { .. }
-            | MediaCommandKind::MseChangeType { .. }
-            | MediaCommandKind::MseSetDuration { .. }
-            | MediaCommandKind::MseEndOfStream { .. } => {}
+            other => self.handle_mse_command(node, generation, req, other),
         }
     }
 
@@ -484,19 +572,34 @@ impl EngineWorker {
         }
         // SAFETY: `dwflags = 0` 创建 Frame-Server 模式的 `IMFMediaEngine`。
         let engine = unsafe { self.factory.CreateInstance(0, &attrs)? };
-        let engine_ex: IMFMediaEngineEx = engine.cast()?;
-        apply_settings(&engine, settings);
-        let stream = ManagedByteStream::create(Arc::clone(&self.mf), source.clone(), url_hint)?;
-        let bstr_url = BSTR::from(url_hint);
-        // SAFETY: 仅通过自定义 `IMFByteStream` 供源，严禁使用 `SetSource` 让 MF 自行联网。
-        unsafe {
-            engine_ex.SetSourceFromByteStream(&stream, &bstr_url)?;
-        }
+        let setup = (|| -> WinResult<IMFMediaEngineEx> {
+            let engine_ex: IMFMediaEngineEx = engine.cast()?;
+            apply_settings(&engine, settings);
+            let stream = ManagedByteStream::create(Arc::clone(&self.mf), source.clone(), url_hint)?;
+            let bstr_url = BSTR::from(url_hint);
+            // SAFETY: 仅通过自定义 `IMFByteStream` 供源，严禁使用 `SetSource` 让 MF 自行联网。
+            unsafe {
+                engine_ex.SetSourceFromByteStream(&stream, &bstr_url)?;
+            }
+            Ok(engine_ex)
+        })();
+        let engine_ex = match setup {
+            Ok(ex) => ex,
+            Err(err) => {
+                source.cancel();
+                // SAFETY: `CreateInstance` 成功后若后续配置或供源失败，显式关闭释放引擎与回调。
+                unsafe {
+                    let _ = engine.Shutdown();
+                }
+                return Err(err);
+            }
+        };
         Ok(PlayerEntry {
             generation,
             engine,
             _engine_ex: engine_ex,
-            source,
+            source: Some(source),
+            mse: None,
             grabber: FrameGrabber::default(),
             width: 0,
             height: 0,
@@ -510,6 +613,264 @@ impl EngineWorker {
             pending_pause: None,
             pending_seek: None,
         })
+    }
+
+    fn handle_load_mse(
+        &mut self,
+        node: NodeId,
+        generation: u64,
+        source_id: u32,
+        settings: MediaSettings,
+    ) {
+        if let Some(old) = self.players.remove(&node) {
+            old.shutdown();
+        }
+        self.bridge.remove_frame(node);
+        match self.create_mse_player(node, generation, source_id, settings) {
+            Ok(entry) => {
+                self.players.insert(node, entry);
+            }
+            Err(err) => {
+                self.bridge.push_update(
+                    node,
+                    generation,
+                    MediaUpdate::Error {
+                        code: 4,
+                        message: format!("Media Foundation MSE load failed: {err}"),
+                    },
+                );
+            }
+        }
+    }
+
+    fn create_mse_player(
+        &self,
+        node: NodeId,
+        generation: u64,
+        source_id: u32,
+        settings: MediaSettings,
+    ) -> WinResult<PlayerEntry> {
+        let session = MseSession::new(source_id);
+        let extension = MseMediaEngineExtension::create(Arc::clone(&self.mf), Arc::clone(&session));
+        let attrs = self.mf.create_attributes(5)?;
+        let notify: IMFMediaEngineNotify = EngineNotify {
+            node,
+            generation,
+            tx: self.tx_self.clone(),
+        }
+        .into();
+        // SAFETY: 为 MSE 播放器注册自定义 `MF_MEDIA_ENGINE_EXTENSION` 与 DXGI / BGRA 渲染参数。
+        unsafe {
+            attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
+            attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &self.dxgi_manager)?;
+            attrs.SetUnknown(&MF_MEDIA_ENGINE_EXTENSION, &extension)?;
+            attrs.SetUINT32(
+                &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+                DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
+            )?;
+        }
+        // SAFETY: 创建 Frame-Server 模式 `IMFMediaEngine` 并以虚拟 `verve-mse://` 协议触发扩展拦截。
+        let engine = unsafe { self.factory.CreateInstance(0, &attrs)? };
+        let setup = (|| -> WinResult<IMFMediaEngineEx> {
+            let engine_ex: IMFMediaEngineEx = engine.cast()?;
+            apply_settings(&engine, settings);
+            let mse_url = BSTR::from(format!("{MSE_URL_PREFIX}{source_id}"));
+            // SAFETY: 该虚拟协议仅被 `MseMediaEngineExtension::BeginCreateObject` 拦截，绝不触网。
+            unsafe {
+                engine.SetSource(&mse_url)?;
+            }
+            Ok(engine_ex)
+        })();
+        let engine_ex = match setup {
+            Ok(ex) => ex,
+            Err(err) => {
+                session.shutdown();
+                // SAFETY: `CreateInstance` 成功后若 MSE 供源失败，显式关闭释放引擎与扩展回调。
+                unsafe {
+                    let _ = engine.Shutdown();
+                }
+                return Err(err);
+            }
+        };
+        Ok(PlayerEntry {
+            generation,
+            engine,
+            _engine_ex: engine_ex,
+            source: None,
+            mse: Some(session),
+            grabber: FrameGrabber::default(),
+            width: 0,
+            height: 0,
+            has_video: false,
+            playing: false,
+            metadata_sent: false,
+            frame_ready_sent: false,
+            last_pts: None,
+            last_time_push: Instant::now(),
+            pending_play: None,
+            pending_pause: None,
+            pending_seek: None,
+        })
+    }
+
+    fn mse_session(&self, node: NodeId, generation: u64) -> Option<Arc<MseSession>> {
+        self.players
+            .get(&node)
+            .filter(|p| p.generation == generation)
+            .and_then(|p| p.mse.clone())
+    }
+
+    fn handle_mse_command(
+        &mut self,
+        node: NodeId,
+        generation: u64,
+        request_id: u64,
+        kind: MediaCommandKind,
+    ) {
+        match kind {
+            MediaCommandKind::LoadMse {
+                source_id,
+                settings,
+            } => self.handle_load_mse(node, generation, source_id, settings),
+            MediaCommandKind::MseAddSourceBuffer {
+                buffer_id, mime, ..
+            } => {
+                if let Some(session) = self.mse_session(node, generation) {
+                    session.add_source_buffer(buffer_id, &mime);
+                }
+            }
+            MediaCommandKind::MseRemoveSourceBuffer { buffer_id, .. } => {
+                if let Some(session) = self.mse_session(node, generation) {
+                    session.remove_source_buffer(buffer_id);
+                }
+            }
+            MediaCommandKind::MseAbort { buffer_id, .. } => {
+                if let Some(session) = self.mse_session(node, generation) {
+                    session.abort(buffer_id);
+                }
+            }
+            MediaCommandKind::MseChangeType {
+                buffer_id, mime, ..
+            } => {
+                if let Some(session) = self.mse_session(node, generation) {
+                    session.change_type(buffer_id, &mime);
+                }
+            }
+            MediaCommandKind::MseSetDuration { duration, .. } => {
+                if let Some(session) = self.mse_session(node, generation) {
+                    session.set_duration(duration);
+                }
+            }
+            MediaCommandKind::MseEndOfStream { error, .. } => {
+                if let Some(session) = self.mse_session(node, generation) {
+                    session.end_of_stream(error);
+                }
+            }
+            MediaCommandKind::MseAppendBuffer {
+                source_id,
+                buffer_id,
+                mode,
+                timestamp_offset,
+                append_window_start,
+                append_window_end,
+                data,
+            } => self.handle_mse_append(
+                node,
+                generation,
+                request_id,
+                source_id,
+                buffer_id,
+                mode,
+                timestamp_offset,
+                append_window_start,
+                append_window_end,
+                &data,
+            ),
+            MediaCommandKind::MseRemoveRange {
+                source_id,
+                buffer_id,
+                start,
+                end,
+            } => self.handle_mse_remove(
+                node, generation, request_id, source_id, buffer_id, start, end,
+            ),
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_mse_append(
+        &mut self,
+        node: NodeId,
+        generation: u64,
+        request_id: u64,
+        source_id: u32,
+        buffer_id: u32,
+        mode: verve_dom::AppendMode,
+        timestamp_offset: f64,
+        append_window_start: f64,
+        append_window_end: f64,
+        data: &[u8],
+    ) {
+        let Some(session) = self.mse_session(node, generation) else {
+            return;
+        };
+        let update = match session.append_buffer(
+            buffer_id,
+            mode,
+            timestamp_offset,
+            append_window_start,
+            append_window_end,
+            data,
+        ) {
+            Ok(out) => MediaUpdate::MseBufferUpdated {
+                source_id,
+                buffer_id,
+                request_id,
+                buffered: out.buffered,
+                timestamp_offset: out.timestamp_offset,
+                active: out.active,
+                duration: out.duration,
+            },
+            Err(fail) => MediaUpdate::MseBufferError {
+                source_id,
+                buffer_id,
+                request_id,
+                kind: fail.kind,
+                message: fail.message,
+            },
+        };
+        self.bridge.push_update(node, generation, update);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_mse_remove(
+        &mut self,
+        node: NodeId,
+        generation: u64,
+        request_id: u64,
+        source_id: u32,
+        buffer_id: u32,
+        start: f64,
+        end: f64,
+    ) {
+        if let Some(session) = self.mse_session(node, generation)
+            && let Some(out) = session.remove_range(buffer_id, start, end)
+        {
+            self.bridge.push_update(
+                node,
+                generation,
+                MediaUpdate::MseBufferUpdated {
+                    source_id,
+                    buffer_id,
+                    request_id,
+                    buffered: out.buffered,
+                    timestamp_offset: None,
+                    active: out.active,
+                    duration: out.duration,
+                },
+            );
+        }
     }
 
     fn handle_play(&mut self, node: NodeId, generation: u64, request_id: u64) {
@@ -583,9 +944,13 @@ impl EngineWorker {
             return;
         };
         match ev {
-            MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA => {
+            MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA
+            | MF_MEDIA_ENGINE_EVENT_FORMATCHANGE
+            | MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE => {
                 emit_metadata(node, generation, player, &self.bridge);
-                emit_buffered(node, generation, &player.engine, &self.bridge);
+                if player.mse.is_none() {
+                    emit_buffered(node, generation, &player.engine, &self.bridge);
+                }
             }
             MF_MEDIA_ENGINE_EVENT_LOADEDDATA
             | MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY
@@ -613,7 +978,9 @@ impl EngineWorker {
                 self.bridge
                     .push_update(node, generation, MediaUpdate::Ended);
             }
-            MF_MEDIA_ENGINE_EVENT_PROGRESS | MF_MEDIA_ENGINE_EVENT_DOWNLOADCOMPLETE => {
+            MF_MEDIA_ENGINE_EVENT_PROGRESS | MF_MEDIA_ENGINE_EVENT_DOWNLOADCOMPLETE
+                if player.mse.is_none() =>
+            {
                 emit_buffered(node, generation, &player.engine, &self.bridge);
             }
             MF_MEDIA_ENGINE_EVENT_ERROR => {
@@ -643,7 +1010,9 @@ impl EngineWorker {
         if !player.metadata_sent {
             emit_metadata(node, generation, player, &self.bridge);
         }
-        emit_buffered(node, generation, &player.engine, &self.bridge);
+        if player.mse.is_none() {
+            emit_buffered(node, generation, &player.engine, &self.bridge);
+        }
         if player.has_video && !self.hidden {
             self.frame_seq += 1;
             let seq = self.frame_seq;
@@ -719,6 +1088,9 @@ impl EngineWorker {
                 let current_time = unsafe { player.engine.GetCurrentTime() };
                 if current_time.is_finite() {
                     player.last_time_push = now;
+                    if let Some(session) = &player.mse {
+                        session.set_playback_time(current_time);
+                    }
                     self.bridge.push_update(
                         node,
                         player.generation,
@@ -735,6 +1107,9 @@ fn emit_time(node: NodeId, generation: u64, player: &mut PlayerEntry, bridge: &S
     let current_time = unsafe { player.engine.GetCurrentTime() };
     if current_time.is_finite() {
         player.last_time_push = Instant::now();
+        if let Some(session) = &player.mse {
+            session.set_playback_time(current_time);
+        }
         bridge.push_update(node, generation, MediaUpdate::Time { current_time });
     }
 }
@@ -752,7 +1127,7 @@ fn apply_settings(engine: &IMFMediaEngine, settings: MediaSettings) {
 
 fn emit_metadata(node: NodeId, generation: u64, player: &mut PlayerEntry, bridge: &SharedBridge) {
     // SAFETY: 在所属 MTA 线程查询元数据属性。
-    let (duration, has_video, width, height, seekable) = unsafe {
+    let (mf_duration, has_video, width, height, mf_seekable) = unsafe {
         let duration = player.engine.GetDuration();
         let has_video = player.engine.HasVideo().as_bool();
         let (mut w, mut h) = (0u32, 0u32);
@@ -762,6 +1137,17 @@ fn emit_metadata(node: NodeId, generation: u64, player: &mut PlayerEntry, bridge
         let seekable = player.engine.GetSeekable().is_ok_and(|r| r.GetLength() > 0);
         (duration, has_video, w, h, seekable)
     };
+    let duration = player
+        .mse
+        .as_ref()
+        .and_then(|s| s.effective_duration())
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(if mf_duration.is_nan() {
+            0.
+        } else {
+            mf_duration
+        });
+    let seekable = mf_seekable || player.mse.is_some();
     player.has_video = has_video && width > 0 && height > 0;
     player.width = width;
     player.height = height;
@@ -770,7 +1156,7 @@ fn emit_metadata(node: NodeId, generation: u64, player: &mut PlayerEntry, bridge
         node,
         generation,
         MediaUpdate::Metadata {
-            duration: if duration.is_nan() { 0. } else { duration },
+            duration,
             width,
             height,
             seekable,
@@ -814,14 +1200,18 @@ fn try_grab_frame(
     if player.width == 0 || player.height == 0 {
         return;
     }
-    // SAFETY: 询问 `IMFMediaEngine` 是否有待呈现的新视频帧 PTS。
-    let tick_pts = unsafe { player.engine.OnVideoStreamTick() }.ok();
-    let should_grab = match tick_pts {
-        Some(pts) if pts >= 0 && (force || player.last_pts != Some(pts)) => {
-            player.last_pts = Some(pts);
-            true
-        }
-        _ => force,
+    let mut pts = -1i64;
+    // SAFETY: 直接调用 `IMFMediaEngine::OnVideoStreamTick` 虚表方法，严格区分 `S_OK` 与 `S_FALSE`。
+    // `windows` crate 的高层封装会将 `S_FALSE` 也映射为 `Ok`，但 MF Frame-Server 约定仅当
+    // 返回 `S_OK` 且 `pts >= 0` 时才有可转出的真实解码帧；`S_FALSE` 期间转出只会涂出黑帧。
+    let hr = unsafe {
+        (Interface::vtable(&player.engine).OnVideoStreamTick)(player.engine.as_raw(), &mut pts)
+    };
+    let should_grab = if hr == S_OK && pts >= 0 && (force || player.last_pts != Some(pts)) {
+        player.last_pts = Some(pts);
+        true
+    } else {
+        false
     };
     if !should_grab {
         return;
