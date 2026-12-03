@@ -139,6 +139,9 @@ pub struct NapiEnv {
     pub(crate) callback_scope_depth: Cell<usize>,
     pub(crate) tsfn_js: RefCell<HashMap<usize, Option<JsValue>>>,
     pub(crate) finalizers: RefCell<Vec<PendingFinalizer>>,
+    /// The collector's count of collections when the weak tables were last swept: an object can
+    /// only have died in a collection since, so a turn with none skips the sweep.
+    pub(crate) swept_at: Cell<usize>,
     pub(crate) next_finalizer_id: Cell<u64>,
     pub(crate) posted_finalizers: RefCell<Vec<(*mut c_void, *mut c_void, napi_finalize)>>,
     pub(crate) pending_exception: RefCell<Option<JsValue>>,
@@ -188,6 +191,7 @@ impl NapiEnv {
             callback_scope_depth: Cell::new(0),
             tsfn_js: RefCell::new(HashMap::new()),
             finalizers: RefCell::new(Vec::new()),
+            swept_at: Cell::new(boa_gc::stats().collections),
             next_finalizer_id: Cell::new(1),
             posted_finalizers: RefCell::new(Vec::new()),
             pending_exception: RefCell::new(None),
@@ -431,7 +435,16 @@ impl NapiEnv {
     /// Drains dead weak finalizers and explicitly posted finalizers on the isolate thread.
     pub(crate) fn run_finalizers(&self, context: &mut Context) -> bool {
         let mut ready = Vec::new();
-        {
+        let collections = boa_gc::stats().collections;
+        if collections != self.swept_at.replace(collections) {
+            // The wrap and type-tag tables are keyed by address: entries of dead objects go now,
+            // or every short-lived wrapped object would keep one until the isolate ends.
+            self.wraps
+                .borrow_mut()
+                .retain(|_, entry| entry.weak.upgrade().is_some());
+            self.type_tags
+                .borrow_mut()
+                .retain(|_, entry| entry.weak.upgrade().is_some());
             let mut list = self.finalizers.borrow_mut();
             let mut i = 0;
             while i < list.len() {
