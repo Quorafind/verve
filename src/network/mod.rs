@@ -4,6 +4,7 @@
 pub(crate) mod dns;
 pub(crate) mod fetch;
 pub(crate) mod http;
+pub(crate) mod keep_alive;
 pub(crate) mod proxy;
 pub(crate) mod reactor;
 pub(crate) mod tcp;
