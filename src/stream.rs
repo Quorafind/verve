@@ -82,7 +82,7 @@ fn listener_count(stream: &JsValue, name: &str, context: &mut Context) -> JsResu
 /// `f` with `args` a tick from now, as Node's `process.nextTick`.
 fn next_tick(context: &mut Context, f: NativeFunctionPointer, args: Vec<JsValue>) {
     let f = function(context, "", 0, f);
-    crate::microtask(context, f.into(), args);
+    crate::next_tick(context, f.into(), args);
 }
 
 /// Calls the method `name` of any value, a string's included.
@@ -1425,7 +1425,7 @@ fn readable_pipe(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
     let end_handler = sget(&ps, if do_end { "onend" } else { "unpipe" }, context)?;
     put(&ps, "endFn", end_handler.clone(), context)?;
     if flag(&state, "endEmitted", context)? {
-        crate::microtask(context, end_handler, Vec::new());
+        crate::next_tick(context, end_handler, Vec::new());
     } else {
         invoke(this, "once", &[js_text("end"), end_handler], context)?;
     }
@@ -2313,7 +2313,7 @@ fn write(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Js
         None
     };
     if let Some(error) = error {
-        crate::microtask(context, callback, vec![error.clone()]);
+        crate::next_tick(context, callback, vec![error.clone()]);
         error_or_destroy(this, error.clone(), true, context)?;
         return Ok(error);
     }
@@ -2764,9 +2764,9 @@ fn end(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVa
     }
     if callback.is_callable() {
         if !error.is_undefined() {
-            crate::microtask(context, callback, vec![error]);
+            crate::next_tick(context, callback, vec![error]);
         } else if flag(&state, "finished", context)? {
-            crate::microtask(context, callback, vec![JsValue::null()]);
+            crate::next_tick(context, callback, vec![JsValue::null()]);
         } else {
             invoke(
                 &sget(&state, "__onFinished", context)?,
@@ -3752,7 +3752,7 @@ fn eos(
     let done = (!readable || readable_finished) && (!writable || writable_finished);
     if closed || error_emitted || (done && !will_close && (r.is_some() || w.is_some())) {
         let onclose = sget(&st, "onclose", context)?;
-        crate::microtask(context, onclose, Vec::new());
+        crate::next_tick(context, onclose, Vec::new());
     }
     let signal = get(options, "signal", context)?;
     if signal.is_object() {
@@ -3772,7 +3772,7 @@ fn eos(
         );
         put(&st, "signal", signal.clone(), context)?;
         if get(&signal, "aborted", context)?.to_boolean() {
-            crate::microtask(context, on_abort.into(), Vec::new());
+            crate::next_tick(context, on_abort.into(), Vec::new());
         } else {
             put(&st, "onabort", on_abort.clone(), context)?;
             invoke(
@@ -4054,7 +4054,7 @@ fn run_pipeline(
             st.clone(),
         );
         if get(&signal, "aborted", context)?.to_boolean() {
-            crate::microtask(context, on_abort.into(), Vec::new());
+            crate::next_tick(context, on_abort.into(), Vec::new());
         } else {
             invoke(
                 &signal,
@@ -4088,7 +4088,7 @@ fn pipeline_finish(st: &JsObject, error: JsValue, context: &mut Context) -> JsRe
     } else {
         vec![error]
     };
-    crate::microtask(context, callback, args);
+    crate::next_tick(context, callback, args);
     Ok(())
 }
 
