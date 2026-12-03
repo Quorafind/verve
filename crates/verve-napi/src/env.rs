@@ -393,13 +393,36 @@ impl NapiEnv {
         }
     }
 
-    pub(crate) fn set_last_error(&self, code: napi_status, msg: &'static CStr) -> napi_status {
+    /// Records `code` as the last error, as Node's `napi_set_last_error` does: the message is
+    /// looked up from the code only when `napi_get_last_error_info` asks for it.
+    pub(crate) fn set_last_error(&self, code: napi_status) -> napi_status {
         let mut err = self.last_error.borrow_mut();
         err.error_code = code;
-        err.error_message = msg.as_ptr();
         err.engine_error_code = 0;
         err.engine_reserved = null_mut();
         code
+    }
+
+    /// Leaves the status a call returns as the last error, as every Node-API call does: an
+    /// `napi_ok` clears it, anything else is recorded however the call came to return it.
+    fn record_status(&self, status: napi_status) {
+        if status == napi_ok {
+            self.clear_last_error();
+        } else {
+            self.set_last_error(status);
+        }
+    }
+
+    /// Runs module code the way Node's `CallIntoModule` does: the last error is cleared first,
+    /// so the code never sees one left by an earlier call, and a panic stops at the boundary.
+    /// Answers what the code returned (`None` after a panic) and the exception it left pending.
+    pub(crate) fn call_into_module<R>(
+        &self,
+        call: impl FnOnce() -> R,
+    ) -> (Option<R>, Option<JsValue>) {
+        self.clear_last_error();
+        let ret = catch_unwind(AssertUnwindSafe(call)).ok();
+        (ret, self.take_pending_exception())
     }
 
     pub(crate) fn clear_last_error(&self) {
@@ -429,7 +452,7 @@ impl NapiEnv {
             .into_opaque(context)
             .unwrap_or_else(|_| JsValue::undefined());
         self.set_pending_exception(val);
-        self.set_last_error(napi_pending_exception, c"Pending exception")
+        self.set_last_error(napi_pending_exception)
     }
 
     /// Drains dead weak finalizers and explicitly posted finalizers on the isolate thread.
@@ -464,13 +487,11 @@ impl NapiEnv {
             return false;
         }
         let env_ptr = std::ptr::from_ref(self).cast_mut();
-        self.enter_context(context, |_| {
+        self.enter_context(context, |e| {
             for (data, hint, cb) in ready {
                 if let Some(fun) = cb {
-                    let _ = catch_unwind(AssertUnwindSafe(|| {
-                        // SAFETY: finalizer callback registered by the addon for this env.
-                        unsafe { fun(env_ptr, data, hint) }
-                    }));
+                    // SAFETY: finalizer callback registered by the addon for this env.
+                    let _ = e.call_into_module(|| unsafe { fun(env_ptr, data, hint) });
                 }
             }
         });
@@ -541,32 +562,44 @@ impl NapiEnv {
         let env_ptr = std::ptr::from_ref(self).cast_mut();
         let remaining: Vec<PendingFinalizer> = std::mem::take(&mut *self.finalizers.borrow_mut());
         let posted: Vec<_> = std::mem::take(&mut *self.posted_finalizers.borrow_mut());
-        self.enter_context(context, |_| {
+        self.enter_context(context, |e| {
             for item in remaining {
                 if let Some(fun) = item.cb {
-                    let _ = catch_unwind(AssertUnwindSafe(|| {
-                        // SAFETY: pending object finalizer registered for this env.
-                        unsafe { fun(env_ptr, item.data, item.hint) }
-                    }));
+                    // SAFETY: pending object finalizer registered for this env.
+                    let _ = e.call_into_module(|| unsafe { fun(env_ptr, item.data, item.hint) });
                 }
             }
             for (data, hint, cb) in posted {
                 if let Some(fun) = cb {
-                    let _ = catch_unwind(AssertUnwindSafe(|| {
-                        // SAFETY: posted finalizer callback registered for this env.
-                        unsafe { fun(env_ptr, data, hint) }
-                    }));
+                    // SAFETY: posted finalizer callback registered for this env.
+                    let _ = e.call_into_module(|| unsafe { fun(env_ptr, data, hint) });
                 }
             }
             let (data, hint, cb) = self.instance_data.replace((null_mut(), null_mut(), None));
             if let Some(fun) = cb {
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    // SAFETY: instance-data finalizer registered via `napi_set_instance_data`.
-                    unsafe { fun(env_ptr, data, hint) }
-                }));
+                // SAFETY: instance-data finalizer registered via `napi_set_instance_data`.
+                let _ = e.call_into_module(|| unsafe { fun(env_ptr, data, hint) });
             }
         });
     }
+}
+
+/// Validates `env` (non-null, owner thread), catches panics across FFI, invokes `body`, and,
+/// when `record` is set, leaves the status it returns as the env's last error.
+fn enter(env: napi_env, record: bool, body: impl FnOnce(&NapiEnv) -> napi_status) -> napi_status {
+    if env.is_null() {
+        return napi_invalid_arg;
+    }
+    // SAFETY: caller passed a live `napi_env` created by `NapiEnv::new`.
+    let env_ref = unsafe { &*env };
+    if !env_ref.is_owner_thread() {
+        return napi_generic_failure;
+    }
+    let status = catch_unwind(AssertUnwindSafe(|| body(env_ref))).unwrap_or(napi_generic_failure);
+    if record {
+        env_ref.record_status(status);
+    }
+    status
 }
 
 /// Validates `env` (non-null, owner thread), catches panics across FFI, and invokes `body`.
@@ -578,46 +611,35 @@ pub(crate) fn napi_entry(
     allow_pending_exception: bool,
     body: impl FnOnce(&NapiEnv, &mut Context) -> napi_status,
 ) -> napi_status {
-    if env.is_null() {
-        return napi_invalid_arg;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: caller passed a live `napi_env` created by `NapiEnv::new`.
-        let env_ref = unsafe { &*env };
-        if !env_ref.is_owner_thread() {
-            return napi_generic_failure;
-        }
+    enter(env, true, |env_ref| {
         if !allow_pending_exception && env_ref.has_pending_exception() {
-            return env_ref.set_last_error(napi_pending_exception, c"Pending exception");
+            return napi_pending_exception;
         }
         env_ref.clear_last_error();
         // SAFETY: validated owner thread; context pointer is active during synchronous FFI frames.
         let Some(cx) = (unsafe { env_ref.context() }) else {
-            return env_ref.set_last_error(napi_generic_failure, c"No active JS context");
+            return napi_generic_failure;
         };
         body(env_ref, cx)
-    }));
-    result.unwrap_or(napi_generic_failure)
+    })
 }
 
 /// Variant of [`napi_entry`] for APIs that do not require an active JS context (e.g.
-/// `napi_get_last_error_info`, `napi_is_exception_pending`, `napi_get_version`).
+/// `napi_is_exception_pending`, `napi_get_version`).
 pub(crate) fn napi_entry_no_cx(
     env: napi_env,
     body: impl FnOnce(&NapiEnv) -> napi_status,
 ) -> napi_status {
-    if env.is_null() {
-        return napi_invalid_arg;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: caller passed a live `napi_env`.
-        let env_ref = unsafe { &*env };
-        if !env_ref.is_owner_thread() {
-            return napi_generic_failure;
-        }
-        body(env_ref)
-    }));
-    result.unwrap_or(napi_generic_failure)
+    enter(env, true, body)
+}
+
+/// Variant of [`napi_entry_no_cx`] that leaves the last error as `body` set it: only
+/// `napi_get_last_error_info`, which reports the last error rather than replacing it.
+pub(crate) fn napi_entry_keep_error(
+    env: napi_env,
+    body: impl FnOnce(&NapiEnv) -> napi_status,
+) -> napi_status {
+    enter(env, false, body)
 }
 
 /// Reads a C string with either explicit byte length or `NAPI_AUTO_LENGTH` (NUL-terminated).

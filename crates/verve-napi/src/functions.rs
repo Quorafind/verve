@@ -2,7 +2,6 @@
 //! `napi_new_instance`, `napi_define_class`, and `napi_run_script`.
 
 use std::ffi::{c_char, c_void};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use boa_engine::object::builtins::JsProxy;
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
@@ -55,17 +54,15 @@ fn invoke_napi_callback(
             stack.len()
         };
         let info = frame_idx as napi_callback_info;
-        let ret = catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: invoking addon callback with live `env` and active `info` frame.
-            unsafe { (cap.cb)(cap.env, info) }
-        }));
+        // SAFETY: invoking addon callback with live `env` and active `info` frame.
+        let (ret, exc) = e.call_into_module(|| unsafe { (cap.cb)(cap.env, info) });
         let _ = e.callbacks.borrow_mut().pop();
-        if let Some(exc) = e.take_pending_exception() {
+        if let Some(exc) = exc {
             return Err(JsError::from_opaque(exc));
         }
         match ret {
-            Ok(handle) => Ok(e.read_value(handle).unwrap_or_else(JsValue::undefined)),
-            Err(_) => Err(boa_engine::JsNativeError::error()
+            Some(handle) => Ok(e.read_value(handle).unwrap_or_else(JsValue::undefined)),
+            None => Err(boa_engine::JsNativeError::error()
                 .with_message("Native addon callback panicked")
                 .into()),
         }
@@ -237,7 +234,7 @@ pub unsafe extern "C" fn napi_call_function(
             return napi_invalid_arg;
         };
         let Some(callable) = func_val.as_object().filter(JsObject::is_callable) else {
-            return e.set_last_error(napi_function_expected, c"A function was expected");
+            return e.set_last_error(napi_function_expected);
         };
         let mut js_args = Vec::with_capacity(argc);
         if argc > 0 {
@@ -353,7 +350,7 @@ pub unsafe extern "C" fn napi_new_instance(
             return napi_invalid_arg;
         };
         let Some(ctor) = ctor_val.as_object().filter(JsObject::is_constructor) else {
-            return e.set_last_error(napi_function_expected, c"A constructor was expected");
+            return e.set_last_error(napi_function_expected);
         };
         let mut js_args = Vec::with_capacity(argc);
         if argc > 0 {
@@ -441,7 +438,7 @@ pub unsafe extern "C" fn napi_run_script(
             return napi_invalid_arg;
         };
         let Some(js_str) = val.as_string() else {
-            return e.set_last_error(crate::sys::napi_string_expected, c"A string was expected");
+            return e.set_last_error(crate::sys::napi_string_expected);
         };
         let text = js_str.to_std_string_lossy();
         match cx.eval(Source::from_bytes(text.as_bytes())) {

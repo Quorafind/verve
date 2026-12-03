@@ -176,7 +176,7 @@ pub unsafe extern "C" fn napi_get_value_bool(
             return napi_invalid_arg;
         };
         let Some(b) = val.as_boolean() else {
-            return e.set_last_error(napi_boolean_expected, c"A boolean was expected");
+            return e.set_last_error(napi_boolean_expected);
         };
         // SAFETY: `write_out` checks null.
         unsafe { write_out(result, b) }
@@ -248,7 +248,7 @@ pub unsafe extern "C" fn napi_get_value_double(
             return napi_invalid_arg;
         };
         let Some(n) = val.as_number() else {
-            return e.set_last_error(napi_number_expected, c"A number was expected");
+            return e.set_last_error(napi_number_expected);
         };
         // SAFETY: `write_out` checks null.
         unsafe { write_out(result, n) }
@@ -274,7 +274,7 @@ pub unsafe extern "C" fn napi_get_value_int32(
             return napi_invalid_arg;
         };
         let Some(n) = val.as_number() else {
-            return e.set_last_error(napi_number_expected, c"A number was expected");
+            return e.set_last_error(napi_number_expected);
         };
         // SAFETY: `write_out` checks null.
         unsafe { write_out(result, to_int32_trunc(n)) }
@@ -292,7 +292,7 @@ pub unsafe extern "C" fn napi_get_value_uint32(
             return napi_invalid_arg;
         };
         let Some(n) = val.as_number() else {
-            return e.set_last_error(napi_number_expected, c"A number was expected");
+            return e.set_last_error(napi_number_expected);
         };
         // SAFETY: `write_out` checks null.
         unsafe { write_out(result, to_int32_trunc(n) as u32) }
@@ -310,7 +310,7 @@ pub unsafe extern "C" fn napi_get_value_int64(
             return napi_invalid_arg;
         };
         let Some(n) = val.as_number() else {
-            return e.set_last_error(napi_number_expected, c"A number was expected");
+            return e.set_last_error(napi_number_expected);
         };
         let out = if n.is_nan() {
             0
@@ -411,7 +411,7 @@ pub unsafe extern "C" fn napi_get_value_string_utf8(
             return napi_invalid_arg;
         };
         let Some(js_str) = val.as_string() else {
-            return e.set_last_error(napi_string_expected, c"A string was expected");
+            return e.set_last_error(napi_string_expected);
         };
         let utf8 = js_str.to_std_string_lossy();
         let bytes = utf8.as_bytes();
@@ -456,7 +456,7 @@ pub unsafe extern "C" fn napi_get_value_string_latin1(
             return napi_invalid_arg;
         };
         let Some(js_str) = val.as_string() else {
-            return e.set_last_error(napi_string_expected, c"A string was expected");
+            return e.set_last_error(napi_string_expected);
         };
         let latin1: Vec<u8> = match js_str.as_str().variant() {
             JsStrVariant::Latin1(s) => s.to_vec(),
@@ -499,7 +499,7 @@ pub unsafe extern "C" fn napi_get_value_string_utf16(
             return napi_invalid_arg;
         };
         let Some(js_str) = val.as_string() else {
-            return e.set_last_error(napi_string_expected, c"A string was expected");
+            return e.set_last_error(napi_string_expected);
         };
         let units: Vec<u16> = js_str.iter().collect();
         if buf.is_null() {

@@ -146,11 +146,10 @@ pub(crate) fn drain_completed(e: &NapiEnv, context: &mut Context) -> bool {
         let status = item.status;
         if let Some(cb) = complete {
             e.enter_context(context, |env_ref| {
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    // SAFETY: `complete` callback registered by the addon on this isolate thread.
-                    unsafe { cb(env_ptr, status, data_ptr) }
-                }));
-                if let Some(exc) = env_ref.take_pending_exception() {
+                // SAFETY: `complete` callback registered by the addon on this isolate thread.
+                let (_, exc) =
+                    env_ref.call_into_module(|| unsafe { cb(env_ptr, status, data_ptr) });
+                if let Some(exc) = exc {
                     // SAFETY: inside active `enter_context` on the isolate owner thread.
                     if let Some(cx) = unsafe { env_ref.context() } {
                         (env_ref.host.report_exception)(cx, exc);
@@ -353,7 +352,7 @@ pub unsafe extern "C" fn napi_make_callback(
             return napi_invalid_arg;
         };
         let Some(callable) = func_val.as_callable() else {
-            return e.set_last_error(napi_function_expected, c"A function was expected");
+            return e.set_last_error(napi_function_expected);
         };
         let receiver = e.read_value(recv).unwrap_or_else(JsValue::undefined);
         let mut js_args = Vec::with_capacity(argc);
@@ -524,9 +523,6 @@ pub unsafe extern "C" fn napi_get_uv_event_loop(
             // SAFETY: checked non-null.
             unsafe { *r#loop = null_mut() };
         }
-        e.set_last_error(
-            napi_generic_failure,
-            c"Verve does not expose a libuv event loop",
-        )
+        e.set_last_error(napi_generic_failure)
     })
 }
