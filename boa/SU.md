@@ -23,6 +23,10 @@ always agree with one another.
   symbol, or one in the `Symbol.for` registry, is always held. Node-API's references hold a
   symbol weakly when their count drops to 0, as V8's `CanBeHeldWeakly` allows.
 
+- `boa_engine`, `object/builtins/jsarraybuffer`: `JsArrayBuffer::is_external` tells a buffer over
+  the host's memory (`from_external`, not detached since). Node marks Node-API external buffers
+  untransferable, so Su's `structuredClone`/`postMessage` refuse to transfer them.
+
 - `boa_engine`, `module`, `vm/opcode/call`: `ModuleLoader::prepare_import` runs before a
   dynamic import enters the job queue, so hosts can capture a blob URL before JavaScript revokes
   it. A preparation error rejects the import promise. `Module::load_link_evaluate_sync` loads

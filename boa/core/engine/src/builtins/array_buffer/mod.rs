@@ -304,6 +304,11 @@ impl ArrayBuffer {
         self.data.as_ref().map_or(0, BufferData::len)
     }
 
+    /// Whether the buffer's memory is the host's (made by [`ArrayBuffer::from_external`]).
+    pub(crate) const fn is_external(&self) -> bool {
+        matches!(self.data, Some(BufferData::External { .. }))
+    }
+
     pub(crate) fn bytes(&self) -> Option<&[u8]> {
         self.data.as_ref().map(BufferData::as_slice)
     }

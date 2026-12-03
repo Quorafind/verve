@@ -161,6 +161,15 @@ impl JsArrayBuffer {
         Ok(Self { inner: obj })
     }
 
+    /// Whether the buffer's memory is the host's, made by [`JsArrayBuffer::from_external`] and
+    /// not detached since. Such memory belongs to whoever made it, so a host refuses to move it
+    /// elsewhere (Node marks Node-API external buffers untransferable).
+    #[inline]
+    #[must_use]
+    pub fn is_external(&self) -> bool {
+        self.inner.borrow().data().is_external()
+    }
+
     /// Set a maximum length for the underlying array buffer.
     #[inline]
     #[must_use]
