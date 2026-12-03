@@ -608,15 +608,17 @@ fn source_elements_filter_by_type_and_fall_back_on_error() {
             r#"
             globalThis.v = document.createElement('video');
             globalThis.errs = []; globalThis.playResult = 'pending';
-            const add = (src, type, tag) => {
+            const mk = (src, type, tag) => {
                 const s = document.createElement('source');
                 s.src = src; s.type = type;
                 s.addEventListener('error', () => errs.push(tag));
-                v.append(s);
+                return s;
             };
-            add('skip.ogv', 'video/ogg', 's0');
-            add('bad.mp4', 'video/mp4', 's1');
-            add('good.mp4', 'video/mp4', 's2');
+            v.append(
+                mk('skip.ogv', 'video/ogg', 's0'),
+                mk('bad.mp4', 'video/mp4', 's1'),
+                mk('good.mp4', 'video/mp4', 's2'),
+            );
             v.addEventListener('error', () => errs.push('video'));
             document.body.append(v);
             v.play().then(() => playResult = 'ok', e => playResult = e.name);

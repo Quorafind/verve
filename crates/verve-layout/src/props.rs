@@ -19,9 +19,7 @@ use crate::display_list::{AppRegionKind, Cursor, Rgba};
 use crate::grid::{self, Raw};
 use crate::paint_style::{Paint, border_side_width};
 pub(crate) use crate::props_anchor::{AnchorSide, AnchorSpec, MultiCol};
-use crate::props_anchor::{
-    apply_flow_modes, parse_svg_viewbox, read_anchor_spec, read_multicol, svg_attr_dim,
-};
+use crate::props_anchor::{apply_flow_modes, intrinsic_svg, read_anchor_spec, read_multicol};
 use crate::replaced::{self, Replaced};
 use crate::transform::{BoxTransform, parse_box_transform};
 use crate::value::{
@@ -615,15 +613,33 @@ pub(crate) fn effective_display(snapshot: &Snapshot, node: NodeId, blockify: boo
                 .and_then(|s| s.get("float"))
                 .map_or("none", String::as_str),
         );
-    let mut display = Display::parse(
+    let display = Display::parse(
         declared_display
             .or_else(|| initial_value("display", tag))
             .unwrap_or("inline"),
     );
-    if float || position.is_out_of_flow() || blockify {
-        display = display.blockified();
+    as_laid_out(
+        snapshot,
+        node,
+        display,
+        float || position.is_out_of_flow() || blockify,
+    )
+}
+
+/// `display` as layout takes it: blockified for a float, a box out of flow or a flex or grid
+/// item (`blockify`), and an atomic inline for a replaced element or a control whose `display`
+/// is `inline`, as in a browser (an inline box around it would hold nothing and show nothing).
+fn as_laid_out(snapshot: &Snapshot, node: NodeId, display: Display, blockify: bool) -> Display {
+    let display = if blockify {
+        display.blockified()
+    } else {
+        display
+    };
+    if display == Display::Inline && crate::replaced::is_atomic_inline(snapshot, node) {
+        Display::InlineBlock
+    } else {
+        display
     }
-    display
 }
 
 struct Reader<'a> {
@@ -762,6 +778,16 @@ fn parse_intrinsic_size(text: &str) -> Option<IntrinsicSize> {
     }
 }
 
+/// The `display` [`read`] lays the node out with: its own or its element's initial one, as
+/// [`as_laid_out`] takes it.
+fn laid_out_display(reader: &Reader<'_>, tag: Option<&str>, blockify: bool) -> Display {
+    let declared = reader
+        .text("display")
+        .or_else(|| initial_value("display", tag));
+    let display = Display::parse(declared.unwrap_or("inline"));
+    as_laid_out(reader.snapshot, reader.node, display, blockify)
+}
+
 /// Reads one node.
 pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     let snapshot = context.snapshot;
@@ -774,15 +800,8 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     }
     // A box out of flow does not float, whatever `float` says.
     let float = !position.is_out_of_flow() && is_float_keyword(reader.text_or("float", "none"));
-    let mut display = Display::parse(
-        reader
-            .text("display")
-            .or_else(|| initial_value("display", tag))
-            .unwrap_or("inline"),
-    );
-    if float || position.is_out_of_flow() || context.blockify {
-        display = display.blockified();
-    }
+    let blockify = float || position.is_out_of_flow() || context.blockify;
+    let display = laid_out_display(&reader, tag, blockify);
     let (style, subgrid, multicol, picture, follow) =
         read_layout_style(&mut reader, context, node, tag, display, position, float);
     let transform = transform_of(&reader);
@@ -1370,54 +1389,6 @@ fn grid_item(reader: &Reader, areas: Option<&grid::Areas>, style: &mut taffy::St
 /// An `<img>` whose picture has arrived is as big as the picture, or follows its ratio from the one
 /// side its attributes or its style give; before that, `width` and `height` together give the
 /// size. Answers how the size follows the ratio, if it does.
-fn intrinsic_svg(reader: &Reader, style: &mut taffy::Style) -> Follow {
-    style.item_is_replaced = true;
-    let dom_node = reader.snapshot.dom.get(reader.node);
-    let said = |name: &str| reader.text(name).is_some();
-    let attr_dim = |name: &str| {
-        dom_node
-            .and_then(|n| n.attr(name))
-            .filter(|_| !said(name))
-            .and_then(|v| svg_attr_dim(v, &reader.units))
-    };
-    let ratio = dom_node
-        .and_then(|n| n.attr("viewBox").or_else(|| n.attr("viewbox")))
-        .and_then(parse_svg_viewbox);
-    if style.size.width == Dimension::AUTO
-        && let Some(dim) = attr_dim("width")
-    {
-        style.size.width = dim;
-    }
-    if style.size.height == Dimension::AUTO
-        && let Some(dim) = attr_dim("height")
-    {
-        style.size.height = dim;
-    }
-    let known = (
-        style.size.width != Dimension::AUTO,
-        style.size.height != Dimension::AUTO,
-    );
-    match (known, ratio, style.aspect_ratio) {
-        ((true, true), _, _) => Follow::Nothing,
-        ((true, false), Some(r), None) => Follow::Height(r),
-        ((false, true), Some(r), None) => Follow::Width(r),
-        ((false, false), Some(r), None) => {
-            style.size.width = percent(1.);
-            style.size.height = percent(1.);
-            Follow::SvgAuto(r)
-        }
-        ((has_w, has_h), _, _) => {
-            if !has_w {
-                style.size.width = length(300.);
-            }
-            if !has_h {
-                style.size.height = length(150.);
-            }
-            Follow::Nothing
-        }
-    }
-}
-
 fn intrinsic(
     reader: &Reader,
     tag: Option<&str>,
@@ -1427,7 +1398,13 @@ fn intrinsic(
     // A `<video>` with a poster is as big as its poster; without one, 300x150.
     // `<audio controls>` defaults to 300x54 (Electron 39.8.10); without `controls` UA sets `display: none`.
     if tag == Some("svg") {
-        return intrinsic_svg(reader, style);
+        return intrinsic_svg(
+            reader.snapshot,
+            reader.node,
+            &reader.units,
+            |k| reader.text(k),
+            style,
+        );
     }
     let sized_by_picture = tag == Some("img") || (tag == Some("video") && natural.is_some());
     let (default_w, default_h) = match tag {

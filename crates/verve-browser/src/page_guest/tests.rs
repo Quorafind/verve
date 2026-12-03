@@ -674,3 +674,53 @@ fn audible_playback_keeps_the_tab_alive_and_muting_lets_it_go() {
         "muted playback can be let go"
     );
 }
+
+#[test]
+fn media_controls_answer_where_they_are_drawn_on_a_padded_bordered_video() {
+    let mock = verve_page::MockMediaBackend::new().with_source(
+        "https://media.test/movie.mp4",
+        verve_page::MockSource::Ready {
+            duration: 10.0,
+            width: 300,
+            height: 150,
+            seekable: true,
+            bgra: [255, 0, 0, 255],
+        },
+    );
+    let mut guest = WebPageGuest::new_with_media(test_config((500., 400.)), Box::new(mock));
+    guest.document.load_html(
+        &mut guest.runtime,
+        "https://media.test/",
+        r#"<!doctype html><style>html,body{margin:0}video{display:block;border:6px solid black;padding:10px 20px 40px}</style><video id="v" controls width="300" height="150" src="https://media.test/movie.mp4"></video><script>window.v = document.getElementById('v');</script>"#,
+    );
+    guest.tick();
+    let view = guest.publish(1, true).expect("initial view");
+    let list = view.display_list.as_ref().expect("list");
+    let (node, drawn) = list
+        .items
+        .iter()
+        .find_map(|item| match item {
+            verve_layout::PaintItem::Control {
+                node,
+                bounds,
+                kind: verve_layout::ControlKind::MediaBar(_),
+                ..
+            } => Some((*node, *bounds)),
+            _ => None,
+        })
+        .expect("the controls are drawn");
+    assert_eq!((drawn.x, drawn.y), (26., 16.), "drawn in the content box");
+
+    // 70% along the seek track as drawn: a seek, not a click on the picture.
+    let bar = verve_dom::MediaBarLayout::compute(drawn, true);
+    let x = bar.seek_track.x + bar.seek_track.width * 0.7;
+    let y = bar.seek_track.y + bar.seek_track.height * 0.5;
+    click_node(&mut guest, node, x, y);
+    let t: f64 = guest
+        .eval_string("v.currentTime")
+        .expect("t")
+        .parse()
+        .expect("f64");
+    assert!((6.0..=8.0).contains(&t), "seeked to {t}");
+    assert_eq!(guest.eval_string("v.paused").as_deref(), Ok("true"));
+}
