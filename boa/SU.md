@@ -13,6 +13,11 @@ always agree with one another.
   re-entering JS during GC sweeps; `detach()` and `transfer()` copy out external bytes instead of
   reallocating or freeing the host's pointer.
 
+- `boa_engine`, `object/operations`: `JsObject::delete_property` is the object's `[[Delete]]`
+  for a key, answering `false` for a property that cannot be deleted where
+  `delete_property_or_throw` throws — Node-API's `napi_delete_property` reports that outcome
+  rather than throwing.
+
 - `boa_engine`, `module`, `vm/opcode/call`: `ModuleLoader::prepare_import` runs before a
   dynamic import enters the job queue, so hosts can capture a blob URL before JavaScript revokes
   it. A preparation error rejects the import promise. `Module::load_link_evaluate_sync` loads

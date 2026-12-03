@@ -64,11 +64,42 @@ static napi_value code_on_entry(napi_env env, napi_callback_info info) {
   return out;
 }
 
+static void args2(napi_env env, napi_callback_info info, napi_value* argv) {
+  size_t argc = 2;
+  argv[0] = argv[1] = NULL;
+  NAPI_CALL(napi_get_cb_info, env, info, &argc, argv, NULL, NULL);
+}
+
+static napi_value bool_or_status(napi_env env, napi_status st, bool value) {
+  if (st != napi_ok) return describe(env, st);
+  napi_value out;
+  NAPI_CALL(napi_get_boolean, env, value, &out);
+  return out;
+}
+
+static napi_value has_own(napi_env env, napi_callback_info info) {
+  napi_value argv[2];
+  args2(env, info, argv);
+  bool has = false;
+  /* Called first: C leaves the order of a call's arguments open (MSVC goes right to left). */
+  napi_status st = NAPI_CALL(napi_has_own_property, env, argv[0], argv[1], &has);
+  return bool_or_status(env, st, has);
+}
+
+static napi_value delete_prop(napi_env env, napi_callback_info info) {
+  napi_value argv[2];
+  args2(env, info, argv);
+  bool deleted = false;
+  napi_status st = NAPI_CALL(napi_delete_property, env, argv[0], argv[1], &deleted);
+  return bool_or_status(env, st, deleted);
+}
+
 #define FN(name) { #name, NULL, name, NULL, NULL, NULL, napi_default, NULL }
 
 NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   napi_property_descriptor props[] = {
     FN(null_result), FN(wrap_twice), FN(fail_number), FN(code_on_entry),
+    FN(has_own), FN(delete_prop),
   };
   NAPI_CALL(napi_define_properties, env, exports, sizeof(props) / sizeof(props[0]), props);
   return exports;
@@ -176,6 +207,48 @@ fn last_error_is_recorded_and_cleared_on_entry() {
         assert_eq!(
             eval_str(cx, "addon.fail_number('x'); addon.code_on_entry()"),
             "0"
+        );
+    });
+}
+
+/// A3: `napi_has_own_property` takes a name (string or symbol) and never coerces the key.
+#[test]
+fn has_own_property_wants_a_name() {
+    with_addon("has-own", |_, cx| {
+        assert_eq!(
+            eval_str(cx, "addon.has_own({ 1: 1 }, 1)"),
+            "4|4|A string or symbol was expected"
+        );
+        assert_eq!(
+            eval_str(cx, "addon.has_own({}, {})"),
+            "4|4|A string or symbol was expected"
+        );
+        assert_eq!(eval_str(cx, "addon.has_own({ a: 1 }, 'a')"), "true");
+        assert_eq!(
+            eval_str(cx, "const s = Symbol(); addon.has_own({ [s]: 1 }, s)"),
+            "true"
+        );
+    });
+}
+
+/// A4: `napi_delete_property` answers `false` for a property that cannot be deleted.
+#[test]
+fn delete_property_answers_false_when_it_cannot_delete() {
+    with_addon("delete", |_, cx| {
+        assert_eq!(
+            eval_str(
+                cx,
+                "const o = {}; Object.defineProperty(o, 'foo', { value: 1 }); \
+                 [addon.delete_prop(o, 'foo'), 'foo' in o].join('|')"
+            ),
+            "false|true"
+        );
+        assert_eq!(
+            eval_str(
+                cx,
+                "const p = { foo: 1 }; [addon.delete_prop(p, 'foo'), 'foo' in p].join('|')"
+            ),
+            "true|false"
         );
     });
 }

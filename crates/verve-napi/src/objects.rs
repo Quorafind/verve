@@ -5,7 +5,7 @@ use std::ffi::c_char;
 
 use boa_engine::object::builtins::JsArray;
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
-use boa_engine::{Context, JsObject, JsString, JsValue, js_string};
+use boa_engine::{Context, JsObject, JsString, JsValue, JsVariant, js_string};
 
 use crate::env::{NapiEnv, napi_entry, write_out};
 use crate::functions::make_callback_function;
@@ -13,8 +13,9 @@ use crate::sys::{
     NAPI_AUTO_LENGTH, napi_configurable, napi_enumerable, napi_env, napi_invalid_arg,
     napi_key_collection_mode, napi_key_configurable, napi_key_conversion, napi_key_enumerable,
     napi_key_filter, napi_key_include_prototypes, napi_key_numbers_to_strings,
-    napi_key_skip_strings, napi_key_skip_symbols, napi_key_writable, napi_object_expected, napi_ok,
-    napi_property_attributes, napi_property_descriptor, napi_status, napi_value, napi_writable,
+    napi_key_skip_strings, napi_key_skip_symbols, napi_key_writable, napi_name_expected,
+    napi_object_expected, napi_ok, napi_property_attributes, napi_property_descriptor, napi_status,
+    napi_value, napi_writable,
 };
 use crate::values::c_utf8_to_js_string;
 
@@ -144,7 +145,9 @@ pub unsafe extern "C" fn napi_delete_property(
             Ok(pk) => pk,
             Err(err) => return e.catch_js_error(err, cx),
         };
-        match obj.delete_property_or_throw(pk, cx) {
+        // `[[Delete]]` itself, as V8's `Object::Delete`: a property that cannot be deleted
+        // answers `false` rather than throwing.
+        match obj.delete_property(pk, cx) {
             Ok(deleted) => {
                 if !result.is_null() {
                     // SAFETY: checked non-null.
@@ -165,15 +168,21 @@ pub unsafe extern "C" fn napi_has_own_property(
     result: *mut bool,
 ) -> napi_status {
     napi_entry(env, false, |e, cx| {
-        let Ok(obj) = expect_object(e, object, cx) else {
-            return e.last_error.borrow().error_code.max(napi_invalid_arg);
-        };
+        // Node's order: the key and the result are there, then the object, then the key's type.
         let Some(k) = e.read_value(key) else {
             return napi_invalid_arg;
         };
-        let pk = match to_property_key(k, cx) {
-            Ok(pk) => pk,
-            Err(err) => return e.catch_js_error(err, cx),
+        if result.is_null() {
+            return napi_invalid_arg;
+        }
+        let Ok(obj) = expect_object(e, object, cx) else {
+            return e.last_error.borrow().error_code.max(napi_invalid_arg);
+        };
+        // Node takes only a name here: a string or a symbol, never coerced.
+        let pk = match k.variant() {
+            JsVariant::String(s) => PropertyKey::from(s),
+            JsVariant::Symbol(s) => PropertyKey::from(s),
+            _ => return napi_name_expected,
         };
         match obj.has_own_property(pk, cx) {
             Ok(has) => {
@@ -336,7 +345,7 @@ pub unsafe extern "C" fn napi_delete_element(
         let Ok(obj) = expect_object(e, object, cx) else {
             return e.last_error.borrow().error_code.max(napi_invalid_arg);
         };
-        match obj.delete_property_or_throw(index, cx) {
+        match obj.delete_property(index, cx) {
             Ok(deleted) => {
                 if !result.is_null() {
                     // SAFETY: checked non-null.
