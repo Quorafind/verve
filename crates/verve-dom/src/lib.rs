@@ -47,7 +47,9 @@ pub mod keys;
 mod layout_provider;
 mod load;
 mod media;
+mod media_protocol;
 mod media_select;
+mod mse;
 mod options;
 mod permissions;
 mod person;
@@ -94,9 +96,11 @@ pub use install::install;
 pub(crate) use install::install_classes;
 pub use load::{Destination, LoadError, LoadEvent, LoadRequest, LoadResult, Loader, Ready};
 pub use media::{
-    MediaCommand, MediaCommandKind, MediaError, MediaSettings, MediaState, MediaUpdate,
+    AppendMode, EndOfStreamError, MediaCommand, MediaCommandKind, MediaError, MediaSettings,
+    MediaSourceReadyState, MediaState, MediaUpdate, MseErrorKind,
 };
 pub use media_select::{AutoplayPolicy, CanPlay, MediaTypeCheck};
+pub use mse::{can_parse_mse_mime, intersect_mse_buffered};
 pub use options::Options;
 pub use permissions::PermissionBackend;
 pub(crate) use pointer_input::hit_test;

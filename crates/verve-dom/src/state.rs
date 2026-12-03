@@ -205,6 +205,7 @@ pub struct State {
     pub selection_seen: u64,
     pub selection_queued: bool,
     pub media: crate::media::MediaStore,
+    pub mse: crate::mse::MseStore,
     /// The pixels and objects of the page's canvases.
     #[cfg(feature = "canvas")]
     pub canvas: crate::canvas::CanvasStore,
@@ -354,6 +355,7 @@ impl State {
             selection_seen: 0,
             selection_queued: false,
             media: crate::media::MediaStore::default(),
+            mse: crate::mse::MseStore::default(),
             #[cfg(feature = "canvas")]
             canvas: crate::canvas::CanvasStore::default(),
             images: crate::canvas::ImageStore::default(),

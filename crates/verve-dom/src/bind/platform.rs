@@ -707,11 +707,6 @@ const CSS_FUNCTIONS: &[Method] = &[
 
 // ─── Media, animations, drag and drop ───────────────────────────────────────────────────────
 
-/// An empty `TimeRanges`.
-pub fn empty_ranges(context: &mut Context) -> JsResult<JsValue> {
-    time_ranges(context, &[])
-}
-
 /// A `TimeRanges` object backed by normalized `(start, end)` intervals in seconds.
 pub fn time_ranges(context: &mut Context, intervals: &[(f64, f64)]) -> JsResult<JsValue> {
     let ranges = native::object(context);

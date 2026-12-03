@@ -365,6 +365,15 @@ impl MediaBackend for MockMediaBackend {
                     self.players.remove(&node);
                 }
             }
+            MediaCommandKind::LoadMse { .. }
+            | MediaCommandKind::MseAddSourceBuffer { .. }
+            | MediaCommandKind::MseRemoveSourceBuffer { .. }
+            | MediaCommandKind::MseAppendBuffer { .. }
+            | MediaCommandKind::MseAbort { .. }
+            | MediaCommandKind::MseRemoveRange { .. }
+            | MediaCommandKind::MseChangeType { .. }
+            | MediaCommandKind::MseSetDuration { .. }
+            | MediaCommandKind::MseEndOfStream { .. } => {}
         }
     }
 
