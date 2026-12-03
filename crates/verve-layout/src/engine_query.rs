@@ -66,6 +66,15 @@ impl LayoutEngine {
         })
     }
 
+    /// One element's content box: its border box less its borders and padding, the area a
+    /// media element or a control draws itself in (as the painter places it).
+    pub fn content_rect(&self, node: NodeId) -> Option<Rect> {
+        let rect = self.rect(node)?;
+        let state = self.state.as_ref()?;
+        let &index = state.tree.by_node.get(&node)?;
+        Some(crate::svg::content_box(rect, &state.laid, index))
+    }
+
     /// One element's border box.
     pub fn rect(&self, node: NodeId) -> Option<Rect> {
         let state = self.state.as_ref()?;
