@@ -630,3 +630,36 @@ fn audio_controls_defaults_to_300x54_and_emits_media_bar_control() {
         assert!(has_video_bar, "<video controls> should emit MediaBar");
     });
 }
+
+#[test]
+fn replaced_elements_and_controls_with_display_inline_keep_their_box() {
+    on_page(|| {
+        let page = page(&format!(
+            r#"<p>a <img id="img" style="display:inline" width="30" height="20" src="{P40X20}"> b <video id="video" style="display:inline" width="40" height="20">fallback</video> c <canvas id="canvas" style="display:inline" width="50" height="20"></canvas> d <input id="input" style="display:inline;width:60px"> e <svg id="svg" style="display:inline" width="70" height="20"></svg> f</p>"#
+        ));
+        let line = page.rect("img");
+        for (id, width) in [
+            ("img", 30.),
+            ("video", 40.),
+            ("canvas", 50.),
+            ("input", 60.),
+            ("svg", 70.),
+        ] {
+            let rect = page.rect(id);
+            assert!(
+                rect[2] >= width && rect[3] > 0.,
+                "{id} with display:inline is an atomic inline of its own size: {rect:?}"
+            );
+            // Inline, in the text's line: not a block of its own.
+            assert!(
+                rect[1] < line[1] + line[3] && line[1] < rect[1] + rect[3],
+                "{id} is on the line the image is on: {rect:?} vs {line:?}"
+            );
+        }
+        let has_fallback_text = page
+            .items_of("video")
+            .iter()
+            .any(|item| matches!(item, PaintItem::Glyphs { .. }));
+        assert!(!has_fallback_text, "a video's fallback is not painted");
+    });
+}
