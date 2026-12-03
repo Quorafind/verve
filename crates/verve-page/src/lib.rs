@@ -10,6 +10,7 @@ pub mod frames;
 pub mod images;
 pub mod input;
 pub mod layout;
+pub mod media;
 
 pub use images::PageImages;
 pub use input::{
@@ -17,6 +18,10 @@ pub use input::{
     dispatch_person_input, live_node,
 };
 pub use layout::{PageLayout, split_scrolls};
+pub use media::{
+    AutoplayPolicy, CanPlay, MediaBackend, MockMediaBackend, MockSource, UnsupportedMedia,
+    VideoFrame, VideoFrameTable, pump_media,
+};
 
 /// Key-value telemetry fields reported by page subsystems (`PageLayout::memory`, `PageImages::memory`).
 pub type MemoryFields = Vec<(&'static str, u64)>;

@@ -55,12 +55,14 @@ pub(crate) fn read_picture(
     })
 }
 
-/// Whether `node` shows a picture and nothing of what is inside it: a drawing, or a canvas (its
-/// children are the fallback of a browser with no canvas). Elements that draw their own content
-/// (P32's form controls) are added here, not beside the caller.
+/// Whether `node` shows its own media/drawing surface and none of its fallback child boxes
+/// (`<svg>`, `<canvas>`, `<video>`, `<audio>`, or self-drawing form controls).
 pub(crate) fn has_no_inner_boxes(snapshot: &Snapshot, node: NodeId) -> bool {
     crate::svg::is_root(snapshot, node)
-        || snapshot.dom.get(node).and_then(|n| n.tag()) == Some("canvas")
+        || matches!(
+            snapshot.dom.get(node).and_then(|n| n.tag()),
+            Some("canvas" | "video" | "audio")
+        )
         || crate::controls::draws_itself(snapshot, node)
 }
 

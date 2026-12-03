@@ -46,6 +46,8 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
         s.load.loader = options.loader.take().map(Rc::from);
         s.cookies = options.cookies.take().map(Rc::from);
         s.permissions = options.permissions.take().map(Rc::from);
+        s.media.autoplay_policy = options.autoplay_policy;
+        s.media.can_play = options.media_can_play.take();
         s.load.active = s.load.loader.is_some();
         let document = s.dom.document;
         if options.user_agent_sheet {

@@ -427,10 +427,26 @@ impl Dom {
     }
 
     fn mark_media(&mut self, id: NodeId) {
-        if self.get(id).is_some_and(|n| {
-            n.namespace == Namespace::Html && matches!(n.tag(), Some("video" | "audio"))
-        }) {
-            self.media_changed.insert(id);
+        let Some(node) = self.get(id) else {
+            return;
+        };
+        if node.namespace != Namespace::Html {
+            return;
+        }
+        match node.tag() {
+            Some("video" | "audio") => {
+                self.media_changed.insert(id);
+            }
+            Some("source") => {
+                if let Some(parent) = self.parent(id)
+                    && self.get(parent).is_some_and(|p| {
+                        p.namespace == Namespace::Html && matches!(p.tag(), Some("video" | "audio"))
+                    })
+                {
+                    self.media_changed.insert(parent);
+                }
+            }
+            _ => {}
         }
     }
 

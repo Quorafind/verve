@@ -709,19 +709,63 @@ const CSS_FUNCTIONS: &[Method] = &[
 
 /// An empty `TimeRanges`.
 pub fn empty_ranges(context: &mut Context) -> JsResult<JsValue> {
+    time_ranges(context, &[])
+}
+
+/// A `TimeRanges` object backed by normalized `(start, end)` intervals in seconds.
+pub fn time_ranges(context: &mut Context, intervals: &[(f64, f64)]) -> JsResult<JsValue> {
     let ranges = native::object(context);
-    set(&ranges, "length", 0, context)?;
-    for name in ["start", "end"] {
-        let f = function(context, name, 1, |_, _, cx| {
-            Err(super::dom_error(
-                cx,
-                "The index provided is out of range.",
-                "IndexSizeError",
-            ))
-        });
-        set(&ranges, name, f, context)?;
+    let mut flat = Vec::with_capacity(intervals.len() * 2);
+    for &(start, end) in intervals {
+        flat.push(start);
+        flat.push(end);
     }
+    set(&ranges, "length", intervals.len() as u32, context)?;
+    let start_fn = native::closure(
+        context,
+        "start",
+        1,
+        |_, args, data: &Vec<f64>, cx| range_bound(data, args, cx, false),
+        flat.clone(),
+    );
+    let end_fn = native::closure(
+        context,
+        "end",
+        1,
+        |_, args, data: &Vec<f64>, cx| range_bound(data, args, cx, true),
+        flat,
+    );
+    set(&ranges, "start", start_fn, context)?;
+    set(&ranges, "end", end_fn, context)?;
     Ok(ranges.into())
+}
+
+fn range_bound(
+    flat: &[f64],
+    args: &[JsValue],
+    cx: &mut Context,
+    is_end: bool,
+) -> JsResult<JsValue> {
+    let raw = native::arg(args, 0).to_number(cx)?;
+    if !raw.is_finite() || raw < 0. {
+        return Err(super::dom_error(
+            cx,
+            "The index provided is out of range.",
+            "IndexSizeError",
+        ));
+    }
+    let idx = raw.trunc() as usize;
+    let slot = idx
+        .checked_mul(2)
+        .and_then(|base| base.checked_add(usize::from(is_end)));
+    let Some(&value) = slot.and_then(|pos| flat.get(pos)) else {
+        return Err(super::dom_error(
+            cx,
+            "The index provided is out of range.",
+            "IndexSizeError",
+        ));
+    };
+    Ok(value.into())
 }
 
 // ─── Element constructors ───────────────────────────────────────────────────────────────────

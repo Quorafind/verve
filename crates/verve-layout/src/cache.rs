@@ -145,6 +145,7 @@ pub(crate) fn is_cacheable_box(
         Some(
             "img"
                 | "video"
+                | "audio"
                 | "canvas"
                 | "iframe"
                 | "embed"
