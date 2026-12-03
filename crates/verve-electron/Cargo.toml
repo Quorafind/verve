@@ -82,6 +82,8 @@ jit = ["verve/jit"]
 # A counting global allocator for the memory trace (`alloc_<thread>`); see `alloc_trace.rs`. Only the
 # `electron` binary installs it, and only when this is on.
 alloc-trace = []
+# Opt-in native OS HTML5 media decoding backend (off by default to protect the 40 MiB budget).
+media = ["verve-page/media"]
 
 [lints]
 workspace = true

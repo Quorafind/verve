@@ -15,7 +15,8 @@ use verve_dom::{AutoplayPolicy, Document, FrameClock, LoadEvent, Options as DomO
 use verve_layout::TextMeasurer;
 use verve_page::{
     DragInput, MediaBackend, MediaFetchBroker, PageImages, PageInput, PageLayout, PageView,
-    UnsupportedMedia, VideoFrameTable, dispatch_person_input, live_node, pump_media, split_scrolls,
+    VideoFrameTable, default_media_backend, dispatch_person_input, live_node, pump_media,
+    split_scrolls,
 };
 
 use crate::cookies::BrowserCookies;
@@ -122,9 +123,9 @@ pub struct WebPageGuest {
 }
 
 impl WebPageGuest {
-    /// Constructs a clean, zero-trust web page guest with Node globals stripped.
+    /// Constructs a clean, zero-trust web page guest with Node globals stripped and native media enabled.
     pub fn new(config: PageConfig) -> Self {
-        Self::new_with_media(config, Box::new(UnsupportedMedia::new()))
+        Self::new_with_media(config, default_media_backend())
     }
 
     /// Constructs a web page guest wired to a specific [`MediaBackend`] (e.g. OS decoder or mock).
@@ -1005,6 +1006,7 @@ mod tests {
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let mut buf = [0u8; 2048];
                         let n = stream.read(&mut buf).unwrap_or(0);
                         let req = String::from_utf8_lossy(&buf[..n]);
@@ -1160,15 +1162,18 @@ mod tests {
     }
 
     #[test]
-    fn default_media_backend_settles_video_errors_instead_of_hanging() {
-        let mut guest = WebPageGuest::new(PageConfig {
-            viewport: (800., 600.),
-            scale: 1.,
-            dark: false,
-            visible: true,
-            measurer: Arc::new(HeadlessMeasurer),
-            cookies: BrowserCookies::new(),
-        });
+    fn unsupported_media_backend_settles_video_errors_instead_of_hanging() {
+        let mut guest = WebPageGuest::new_with_media(
+            PageConfig {
+                viewport: (800., 600.),
+                scale: 1.,
+                dark: false,
+                visible: true,
+                measurer: Arc::new(HeadlessMeasurer),
+                cookies: BrowserCookies::new(),
+            },
+            Box::new(verve_page::UnsupportedMedia::new()),
+        );
         guest.load_url(START_URL);
         guest
             .eval_string(
@@ -1299,5 +1304,75 @@ mod tests {
             "video frame change must not rebuild DisplayList"
         );
         assert_ne!(frame2.pixels.as_ref(), frame1.pixels.as_ref());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_media_backend_decodes_data_wav_in_browser_guest() {
+        let mut guest = WebPageGuest::new(PageConfig {
+            viewport: (400., 200.),
+            scale: 1.,
+            dark: false,
+            visible: true,
+            measurer: Arc::new(HeadlessMeasurer),
+            cookies: BrowserCookies::new(),
+        });
+        let can_mp4 = guest
+            .eval_string("document.createElement('video').canPlayType('video/mp4')")
+            .expect("canPlayType");
+        if can_mp4.is_empty() {
+            return;
+        }
+        // Build a valid 200ms 16kHz 16-bit mono PCM WAV in JS and load it via data: URL.
+        guest.document.load_html(
+            &mut guest.runtime,
+            "https://media.test/",
+            r#"<!doctype html><audio id="a" muted></audio>"#,
+        );
+        guest
+            .eval_string(
+                r#"
+                const sr = 16000, n = 3200, dataBytes = n * 2;
+                const buf = new ArrayBuffer(44 + dataBytes);
+                const v = new DataView(buf);
+                const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+                w(0, 'RIFF'); v.setUint32(4, 36 + dataBytes, true); w(8, 'WAVE');
+                w(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+                v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+                v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+                w(36, 'data'); v.setUint32(40, dataBytes, true);
+                let bin = '';
+                const bytes = new Uint8Array(buf);
+                for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+                const a = document.getElementById('a');
+                a.src = 'data:audio/wav;base64,' + btoa(bin);
+                'ok'
+                "#,
+            )
+            .expect("creates wav");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            guest.tick();
+            if guest
+                .eval_string("document.getElementById('a').readyState >= 2")
+                .as_deref()
+                == Ok("true")
+            {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            ready,
+            "native Windows MF backend should decode data:audio/wav"
+        );
+        let dur: f64 = guest
+            .eval_string("document.getElementById('a').duration")
+            .expect("duration")
+            .parse()
+            .expect("f64");
+        assert!(dur > 0.1 && dur < 0.5, "duration={dur}");
     }
 }

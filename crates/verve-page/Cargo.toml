@@ -6,6 +6,12 @@ license = "MIT OR Apache-2.0"
 description = "Shared page engine glue for Verve embedders: layout/DOM bridge, async image decoding, input protocol, and allocator purge hooks, with zero GPUI or Electron dependencies."
 publish = false
 
+[features]
+# Enables native OS media decoding backends (e.g. Windows Media Foundation loaded dynamically at
+# runtime). Off by default so embedders like `verve-electron` keep zero extra binary footprint
+# unless explicitly opted in.
+media = ["dep:windows", "dep:windows-core"]
+
 [dependencies]
 verve = { path = "../..", default-features = false }
 verve-dom = { path = "../verve-dom" }
@@ -14,6 +20,18 @@ image = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+windows-core = { version = "0.62.2", optional = true }
+windows = { version = "0.62.2", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Variant",
+] }
 
 [lints]
 workspace = true

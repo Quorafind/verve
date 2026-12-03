@@ -6,6 +6,8 @@
 mod mock;
 pub mod stream;
 mod unsupported;
+#[cfg(all(windows, feature = "media"))]
+pub mod windows;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,6 +21,16 @@ pub use unsupported::UnsupportedMedia;
 pub use verve_dom::{
     AutoplayPolicy, CanPlay, MediaCommand, MediaCommandKind, MediaTypeCheck, MediaUpdate,
 };
+
+/// 构造当前平台默认的原生媒体后端；若系统缺少媒体库（例如未装 Media Feature Pack 的
+/// Windows N/KN）或未启用 `media` feature，则优雅退回 [`UnsupportedMedia`]。
+pub fn default_media_backend() -> Box<dyn MediaBackend> {
+    #[cfg(all(windows, feature = "media"))]
+    if let Some(backend) = windows::WindowsMediaBackend::try_new() {
+        return Box::new(backend);
+    }
+    Box::new(UnsupportedMedia::new())
+}
 
 /// 一帧已解码、可直接提交呈现的 straight-alpha BGRA 视频帧。
 #[derive(Clone, Debug)]
