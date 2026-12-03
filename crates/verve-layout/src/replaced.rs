@@ -78,6 +78,36 @@ pub(crate) fn read_picture(
     })
 }
 
+/// Whether `node` is an atomic inline when its `display` is `inline`, as in a browser: a replaced
+/// element (`<img>`, `<video>`, `<canvas>`, `<iframe>`, the outer `<svg>`) or a form control,
+/// never an inline box around its children (it would hold none, and show nothing). `<object>`
+/// and `<embed>` are left out: their children are fallback content a page shows.
+pub(crate) fn is_atomic_inline(snapshot: &Snapshot, node: NodeId) -> bool {
+    let Some(found) = snapshot.dom.get(node) else {
+        return false;
+    };
+    let html = found.namespace == verve_dom::dom::Namespace::Html;
+    crate::svg::is_root(snapshot, node)
+        || (html
+            && matches!(
+                found.tag(),
+                Some(
+                    "img"
+                        | "video"
+                        | "audio"
+                        | "canvas"
+                        | "iframe"
+                        | "input"
+                        | "select"
+                        | "textarea"
+                        | "button"
+                        | "progress"
+                        | "meter"
+                )
+            ))
+        || crate::controls::draws_itself(snapshot, node)
+}
+
 /// Whether `node` shows its own media/drawing surface and none of its fallback child boxes
 /// (`<svg>`, `<canvas>`, `<video>`, `<audio>`, or self-drawing form controls).
 pub(crate) fn has_no_inner_boxes(snapshot: &Snapshot, node: NodeId) -> bool {

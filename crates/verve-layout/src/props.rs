@@ -568,15 +568,33 @@ pub(crate) fn effective_display(snapshot: &Snapshot, node: NodeId, blockify: boo
                 .and_then(|s| s.get("float"))
                 .map_or("none", String::as_str),
         );
-    let mut display = Display::parse(
+    let display = Display::parse(
         declared_display
             .or_else(|| initial_value("display", tag))
             .unwrap_or("inline"),
     );
-    if float || position.is_out_of_flow() || blockify {
-        display = display.blockified();
+    as_laid_out(
+        snapshot,
+        node,
+        display,
+        float || position.is_out_of_flow() || blockify,
+    )
+}
+
+/// `display` as layout takes it: blockified for a float, a box out of flow or a flex or grid
+/// item (`blockify`), and an atomic inline for a replaced element or a control whose `display`
+/// is `inline`, as in a browser (an inline box around it would hold nothing and show nothing).
+fn as_laid_out(snapshot: &Snapshot, node: NodeId, display: Display, blockify: bool) -> Display {
+    let display = if blockify {
+        display.blockified()
+    } else {
+        display
+    };
+    if display == Display::Inline && crate::replaced::is_atomic_inline(snapshot, node) {
+        Display::InlineBlock
+    } else {
+        display
     }
-    display
 }
 
 struct Reader<'a> {
@@ -715,6 +733,16 @@ fn parse_intrinsic_size(text: &str) -> Option<IntrinsicSize> {
     }
 }
 
+/// The `display` [`read`] lays the node out with: its own or its element's initial one, as
+/// [`as_laid_out`] takes it.
+fn laid_out_display(reader: &Reader<'_>, tag: Option<&str>, blockify: bool) -> Display {
+    let declared = reader
+        .text("display")
+        .or_else(|| initial_value("display", tag));
+    let display = Display::parse(declared.unwrap_or("inline"));
+    as_laid_out(reader.snapshot, reader.node, display, blockify)
+}
+
 /// Reads one node.
 pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     let snapshot = context.snapshot;
@@ -723,15 +751,8 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     let position = Position::parse(reader.text_or("position", "static"));
     // A box out of flow does not float, whatever `float` says.
     let float = !position.is_out_of_flow() && is_float_keyword(reader.text_or("float", "none"));
-    let mut display = Display::parse(
-        reader
-            .text("display")
-            .or_else(|| initial_value("display", tag))
-            .unwrap_or("inline"),
-    );
-    if float || position.is_out_of_flow() || context.blockify {
-        display = display.blockified();
-    }
+    let blockify = float || position.is_out_of_flow() || context.blockify;
+    let display = laid_out_display(&reader, tag, blockify);
     let mut style = taffy::Style::default();
     box_model(&mut reader, &mut style, display, position, float);
     item_alignment(&reader, &mut style, display);
