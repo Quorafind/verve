@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use verve::isolate::{Health, Isolate, Options as IsolateOptions};
@@ -125,9 +125,12 @@ pub struct Hub {
     overlay: Mutex<Option<Arc<dyn Overlay>>>,
     /// Told of every [`FromShell`] before the main process is: how a test watches what a shell says.
     observer: Mutex<Option<ShellObserver>>,
-    /// The displays the shell last reported: kept here so that what it says before the main
-    /// process is up is still there when `screen` is first asked.
-    displays: Mutex<Vec<Display>>,
+    /// The displays the shell last reported, `None` until its first report: kept here so that
+    /// what it says before the main process is up is still there when `screen` is first asked.
+    displays: Mutex<Option<Vec<Display>>>,
+    /// Told when the shell reports displays: the app's script runs while the shell starts, and
+    /// `screen` waits on it for the first report.
+    displays_said: Condvar,
     theme: Mutex<Theme>,
     /// The terminal output of the app: this process's, unless a test gave the Hub its own.
     log: OnceLock<Arc<Log>>,
@@ -180,7 +183,8 @@ impl Hub {
             beats: AtomicU64::new(0),
             overlay: Mutex::new(None),
             observer: Mutex::new(None),
-            displays: Mutex::new(Vec::new()),
+            displays: Mutex::new(None),
+            displays_said: Condvar::new(),
             theme: Mutex::new(theme),
             log: OnceLock::new(),
             devtools: Mutex::new(BTreeSet::new()),
