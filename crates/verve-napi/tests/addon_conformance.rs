@@ -308,6 +308,53 @@ static napi_value tsfn_call_once(napi_env env, napi_callback_info info) {
   return NULL;
 }
 
+/* External strings and buffers over no memory. */
+static int str_freed = 0, null_freed = 0;
+
+static void str_fin(napi_env env, void* data, void* hint) {
+  (void)env; (void)hint;
+  if (data != NULL) str_freed++;
+}
+
+/* `copied|finalizer calls so far`, read before the call that made the string returns. */
+static napi_value external_string(napi_env env, napi_callback_info info) {
+  static char text[] = "abc";
+  char buf[32];
+  bool copied = false;
+  napi_value s, out;
+  (void)info;
+  NAPI_CALL(node_api_create_external_string_latin1, env, text, 3, str_fin, NULL, &s, &copied);
+  snprintf(buf, sizeof buf, "%d|%d", (int)copied, str_freed);
+  NAPI_CALL(napi_create_string_utf8, env, buf, NAPI_AUTO_LENGTH, &out);
+  return out;
+}
+
+static void null_fin(napi_env env, void* data, void* hint) {
+  (void)env; (void)hint;
+  if (data == NULL) null_freed++;
+}
+
+static napi_value null_arraybuffer(napi_env env, napi_callback_info info) {
+  napi_value ab;
+  (void)info;
+  NAPI_CALL(napi_create_external_arraybuffer, env, NULL, 0, null_fin, NULL, &ab);
+  return ab;
+}
+
+static napi_value null_buffer(napi_env env, napi_callback_info info) {
+  napi_value b;
+  (void)info;
+  NAPI_CALL(napi_create_external_buffer, env, 0, NULL, null_fin, NULL, &b);
+  return b;
+}
+
+static napi_value null_freed_count(napi_env env, napi_callback_info info) {
+  napi_value out;
+  (void)info;
+  NAPI_CALL(napi_create_int32, env, null_freed, &out);
+  return out;
+}
+
 #define FN(name) { #name, NULL, name, NULL, NULL, NULL, napi_default, NULL }
 
 NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
@@ -317,7 +364,8 @@ NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports)
     FN(array_size_max), FN(class_null_name), FN(ref_weak), FN(ref_value), FN(ref_strong),
     FN(external_throwing), FN(add_counting_finalizer), FN(add_js_finalizer),
     FN(finalizer_counts), FN(file_name), FN(fatal), FN(tsfn_abort_held), FN(tsfn_late_calls),
-    FN(tsfn_counts), FN(tsfn_call_once),
+    FN(tsfn_counts), FN(tsfn_call_once), FN(external_string), FN(null_arraybuffer),
+    FN(null_buffer), FN(null_freed_count),
   };
   NAPI_CALL(napi_define_properties, env, exports, sizeof(props) / sizeof(props[0]), props);
   return exports;
@@ -841,5 +889,32 @@ fn tsfn_exceptions_follow_the_uncaught_policy() {
             ),
             "callback error|0"
         );
+    });
+}
+
+/// A12: an external string is copied, so its finalizer has run by the time the call returns.
+#[test]
+fn copied_external_strings_are_finalized_at_once() {
+    with_addon("ext-string", None, |_, cx| {
+        assert_eq!(eval_str(cx, "addon.external_string()"), "1|1");
+    });
+}
+
+/// A13: an external buffer over no memory is detached, and its finalizer still runs, on a later
+/// turn.
+#[test]
+fn external_buffers_over_no_memory_are_detached() {
+    with_addon("null-buffer", None, |state, cx| {
+        assert_eq!(
+            eval_str(
+                cx,
+                "const ab = addon.null_arraybuffer(); const b = addon.null_buffer(); \
+                 [ab instanceof ArrayBuffer, ab.byteLength, ab.detached, b.length, \
+                 b.buffer.detached, addon.null_freed_count()].join('|')"
+            ),
+            "true|0|true|0|true|0"
+        );
+        state.poll(cx);
+        assert_eq!(eval_str(cx, "addon.null_freed_count()"), "2");
     });
 }

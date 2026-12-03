@@ -7,7 +7,7 @@ use boa_engine::builtins::typed_array::TypedArrayKind;
 use boa_engine::object::builtins::{JsArray, JsArrayBuffer, JsDataView, JsTypedArray};
 use boa_engine::{Context, JsObject, JsValue};
 
-use crate::env::{napi_entry, write_out};
+use crate::env::{NapiEnv, napi_entry, write_out};
 use crate::sys::{
     napi_array_expected, napi_arraybuffer_expected, napi_bigint64_array, napi_biguint64_array,
     napi_env, napi_finalize, napi_float32_array, napi_float64_array, napi_int8_array,
@@ -134,6 +134,18 @@ pub unsafe extern "C" fn napi_create_arraybuffer(
     })
 }
 
+/// An external buffer made over no memory, as Node's `CallbackInfo::CreateTrackedArrayBuffer`
+/// makes it: detached at once, and its finalizer called on a later turn all the same.
+fn no_memory(e: &NapiEnv, ab: &JsArrayBuffer, finalize_cb: napi_finalize, hint: *mut c_void) {
+    let _ = ab.detach(&JsValue::undefined());
+    if finalize_cb.is_some() {
+        e.posted_finalizers
+            .borrow_mut()
+            .push((null_mut(), hint, finalize_cb));
+        e.async_bridge.wake();
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_external_arraybuffer(
     env: napi_env,
@@ -146,6 +158,16 @@ pub unsafe extern "C" fn napi_create_external_arraybuffer(
     napi_entry(env, false, |e, cx| {
         if byte_length > 0 && external_data.is_null() {
             return napi_invalid_arg;
+        }
+        if external_data.is_null() {
+            let ab = match JsArrayBuffer::new(0, cx) {
+                Ok(ab) => ab,
+                Err(err) => return e.catch_js_error(err, cx),
+            };
+            no_memory(e, &ab, finalize_cb, finalize_hint);
+            let handle = e.alloc_value(ab.into());
+            // SAFETY: `write_out` checks null before writing.
+            return unsafe { write_out(result, handle) };
         }
         // SAFETY: caller guarantees `external_data` remains valid for `byte_length` bytes until
         // `finalize_cb` runs (or env shutdown).
@@ -619,20 +641,27 @@ pub unsafe extern "C" fn napi_create_external_buffer(
         if length > 0 && data.is_null() {
             return napi_invalid_arg;
         }
-        // SAFETY: caller guarantees `data` remains valid for `length` bytes until `finalize_cb`
-        // runs (or env shutdown).
-        let ab = match unsafe { JsArrayBuffer::from_external(data.cast::<u8>(), length, cx) } {
+        let ab = if data.is_null() {
+            JsArrayBuffer::new(0, cx)
+        } else {
+            // SAFETY: caller guarantees `data` remains valid for `length` bytes until
+            // `finalize_cb` runs (or env shutdown).
+            unsafe { JsArrayBuffer::from_external(data.cast::<u8>(), length, cx) }
+        };
+        let ab = match ab {
             Ok(ab) => ab,
             Err(err) => return e.catch_js_error(err, cx),
         };
         let ab_obj: JsObject = ab.clone().into();
-        let buf = match (e.host.make_buffer_from_ab)(cx, ab) {
+        let buf = match (e.host.make_buffer_from_ab)(cx, ab.clone()) {
             Ok(v) => v,
             Err(err) => return e.catch_js_error(err, cx),
         };
-        // Attach the finalizer to the backing `ArrayBuffer` so `buf.subarray(...)` views keep the
-        // external memory alive even after the original `Buffer` wrapper is collected.
-        if finalize_cb.is_some() {
+        if data.is_null() {
+            no_memory(e, &ab, finalize_cb, finalize_hint);
+        } else if finalize_cb.is_some() {
+            // Attach the finalizer to the backing `ArrayBuffer` so `buf.subarray(...)` views keep
+            // the external memory alive even after the original `Buffer` wrapper is collected.
             e.register_finalizer(&ab_obj, data, finalize_hint, finalize_cb, false);
         }
         let handle = e.alloc_value(buf);
