@@ -8,7 +8,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
@@ -69,7 +69,7 @@ pub(super) fn replace_pack(temp: &Path, path: &Path) -> io::Result<()> {
                 std::process::id(),
                 crate::encoding::hex(&nonce)
             ));
-            let aside = PathBuf::from(aside);
+            let aside = std::path::PathBuf::from(aside);
             fs::rename(path, &aside)?;
             match fs::rename(temp, path) {
                 Ok(()) => {
