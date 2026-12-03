@@ -699,23 +699,38 @@ impl NapiEnv {
         }
     }
 
-    /// Runs every finalizer left when the env ends. What they throw is dropped, as Node drops
-    /// it while the environment is terminating.
+    /// Runs every finalizer left when the env ends, and the ones those queue in turn (a posted
+    /// finalizer, a wrap made in a finalizer), as Node's `FinalizeAll` runs its list until it is
+    /// empty. What they throw is dropped, as Node drops it while the environment is terminating.
+    /// The instance data goes after the rest, which may still read it (Node runs its list
+    /// newest first, so there it is last only when it was set first).
     fn drain_remaining_finalizers(&self, context: &mut Context) {
         let env_ptr = std::ptr::from_ref(self).cast_mut();
-        let remaining: Vec<PendingFinalizer> = std::mem::take(&mut *self.finalizers.borrow_mut());
-        let posted: Vec<_> = std::mem::take(&mut *self.posted_finalizers.borrow_mut());
-        let (data, hint, cb) = self.instance_data.replace((null_mut(), null_mut(), None));
-        let all = remaining
-            .into_iter()
-            .map(|item| (item.data, item.hint, item.cb))
-            .chain(posted)
-            .chain(std::iter::once((data, hint, cb)));
+        let call = |e: &NapiEnv, (data, hint, cb): (*mut c_void, *mut c_void, napi_finalize)| {
+            if let Some(fun) = cb {
+                // SAFETY: finalizer callback registered by the addon for this env.
+                let _ = e.call_into_module(|| unsafe { fun(env_ptr, data, hint) });
+            }
+        };
         self.enter_context(context, |e| {
-            for (data, hint, cb) in all {
-                if let Some(fun) = cb {
-                    // SAFETY: finalizer callback registered by the addon for this env.
-                    let _ = e.call_into_module(|| unsafe { fun(env_ptr, data, hint) });
+            loop {
+                let remaining: Vec<PendingFinalizer> =
+                    std::mem::take(&mut *e.finalizers.borrow_mut());
+                let posted: Vec<_> = std::mem::take(&mut *e.posted_finalizers.borrow_mut());
+                if remaining.is_empty() && posted.is_empty() {
+                    let data = e.instance_data.replace((null_mut(), null_mut(), None));
+                    if data.2.is_none() {
+                        break;
+                    }
+                    // What its finalizer queues runs in the next round.
+                    call(e, data);
+                    continue;
+                }
+                for item in remaining {
+                    call(e, (item.data, item.hint, item.cb));
+                }
+                for item in posted {
+                    call(e, item);
                 }
             }
         });
