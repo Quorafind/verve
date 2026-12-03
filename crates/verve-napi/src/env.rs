@@ -16,14 +16,15 @@ use boa_engine::object::WeakJsObject;
 use boa_engine::symbol::WeakJsSymbol;
 use boa_engine::{Context, JsError, JsObject, JsValue, js_string};
 
-use crate::HostCallbacks;
-use crate::async_work::{AsyncWorkInner, CompletedWork};
+use crate::async_work::{AsyncCleanupState, AsyncWorkInner, CompletedWork};
 use crate::sys::{
     NAPI_VERSION_EXPERIMENTAL, napi_async_cleanup_hook, napi_cleanup_hook, napi_env,
     napi_extended_error_info, napi_finalize, napi_generic_failure, napi_handle_scope_mismatch,
     napi_invalid_arg, napi_ok, napi_pending_exception, napi_ref, napi_status, napi_type_tag,
     napi_value,
 };
+use crate::uv_shim::UvLoop;
+use crate::{HostCallbacks, RuntimeHooks};
 
 /// A handle-scope frame recording where its slots begin in `NapiEnv::handles`.
 pub(crate) struct ScopeFrame {
@@ -107,17 +108,54 @@ pub(crate) struct PendingFinalizer {
     pub(crate) from_gc: bool,
 }
 
+/// Resource held by a `napi_async_context`: strongly owned when N-API synthesized a default
+/// resource (caller passed `NULL`), or weakly held when the caller supplied its own JS object.
+pub(crate) enum AsyncResourceRef {
+    Owned(JsObject),
+    Weak(WeakJsObject),
+}
+
+impl AsyncResourceRef {
+    /// Resolves to the live resource object, synthesizing a fresh plain object if a caller-supplied
+    /// weak resource has already been garbage-collected (matching Node's recovery path).
+    pub(crate) fn resolve_or_fresh(&self, cx: &Context) -> JsObject {
+        match self {
+            Self::Owned(obj) => obj.clone(),
+            Self::Weak(weak) => weak
+                .upgrade()
+                .unwrap_or_else(|| JsObject::with_object_proto(cx.intrinsics())),
+        }
+    }
+}
+
+/// State associated with one `napi_async_context`.
+pub(crate) struct AsyncContextRecord {
+    pub(crate) async_id: u64,
+    pub(crate) resource: AsyncResourceRef,
+}
+
+/// Active `napi_callback_scope` entry on `NapiEnv::callback_scopes`.
+pub(crate) struct CallbackScopeEntry {
+    pub(crate) id: usize,
+    pub(crate) async_id: u64,
+}
+
 /// Deferred cleanup hook registered by `napi_add_env_cleanup_hook`.
 pub(crate) struct CleanupHook {
     pub(crate) fun: napi_cleanup_hook,
     pub(crate) arg: *mut c_void,
 }
 
+/// Deferred external-string finalizer tracked until either GC drop or env shutdown.
+pub(crate) type ExternalStringFinalizer =
+    (Arc<AtomicBool>, *mut c_void, *mut c_void, napi_finalize);
+
 /// Asynchronous cleanup hook registered by `napi_add_async_cleanup_hook`.
 pub(crate) struct AsyncCleanupHook {
-    pub(crate) id: u64,
+    pub(crate) handle_id: usize,
     pub(crate) fun: napi_async_cleanup_hook,
     pub(crate) arg: *mut c_void,
+    pub(crate) state: Arc<AsyncCleanupState>,
 }
 
 /// Cross-thread bridge owned jointly by `NapiEnv`, the async-work pool, and TSFN producers.
@@ -129,6 +167,7 @@ pub(crate) struct EnvAsyncBridge {
     pub(crate) alive: AtomicBool,
     pub(crate) completed_work: Mutex<VecDeque<CompletedWork>>,
     pub(crate) tsfn_ready: Mutex<VecDeque<usize>>,
+    pub(crate) external_finalizers: Mutex<Vec<(usize, usize, napi_finalize)>>,
 }
 
 impl EnvAsyncBridge {
@@ -156,6 +195,7 @@ pub struct NapiEnv {
     pub(crate) thread_id: ThreadId,
     pub(crate) module_filename: CString,
     pub(crate) host: Arc<HostCallbacks>,
+    pub(crate) runtime_hooks: Cell<Option<RuntimeHooks>>,
     /// The Node-API version the module was built for, at least 8, or
     /// `NAPI_VERSION_EXPERIMENTAL`: it decides which of Node's rules for older modules apply.
     pub(crate) api_version: i32,
@@ -164,6 +204,7 @@ pub struct NapiEnv {
     pub(crate) in_gc_finalizer: Cell<bool>,
     pub(crate) active_ref_count: Arc<AtomicUsize>,
     pub(crate) async_bridge: Arc<EnvAsyncBridge>,
+    pub(crate) uv_loop: Arc<UvLoop>,
     pub(crate) cx: Cell<*mut Context>,
     pub(crate) handles: RefCell<Vec<JsValue>>,
     /// How many of `handles` belong to open scopes. A closed scope only lowers it, as V8 does:
@@ -179,10 +220,13 @@ pub struct NapiEnv {
     pub(crate) deferreds: RefCell<HashMap<usize, ResolvingFunctions>>,
     pub(crate) next_deferred_id: Cell<usize>,
     pub(crate) async_works: RefCell<HashMap<usize, Arc<AsyncWorkInner>>>,
+    pub(crate) async_work_resources: RefCell<HashMap<usize, (u64, JsObject)>>,
     pub(crate) next_async_work_id: Cell<usize>,
-    pub(crate) async_contexts: RefCell<HashMap<usize, Option<JsValue>>>,
+    pub(crate) async_contexts: RefCell<HashMap<usize, AsyncContextRecord>>,
     pub(crate) next_async_context_id: Cell<usize>,
-    pub(crate) callback_scope_depth: Cell<usize>,
+    pub(crate) pending_async_destroys: RefCell<Vec<u64>>,
+    pub(crate) callback_scopes: RefCell<Vec<CallbackScopeEntry>>,
+    pub(crate) next_callback_scope_id: Cell<usize>,
     pub(crate) tsfn_js: RefCell<HashMap<usize, Option<JsValue>>>,
     pub(crate) finalizers: RefCell<Vec<PendingFinalizer>>,
     /// The collector's count of collections when the weak tables were last swept: an object can
@@ -190,12 +234,12 @@ pub struct NapiEnv {
     pub(crate) swept_at: Cell<usize>,
     pub(crate) next_finalizer_id: Cell<u64>,
     pub(crate) posted_finalizers: RefCell<Vec<(*mut c_void, *mut c_void, napi_finalize)>>,
+    pub(crate) external_string_finalizers: RefCell<Vec<ExternalStringFinalizer>>,
     pub(crate) pending_exception: RefCell<Option<JsValue>>,
     pub(crate) last_error: RefCell<napi_extended_error_info>,
     pub(crate) instance_data: Cell<(*mut c_void, *mut c_void, napi_finalize)>,
     pub(crate) cleanup_hooks: RefCell<Vec<CleanupHook>>,
     pub(crate) async_cleanup_hooks: RefCell<Vec<AsyncCleanupHook>>,
-    pub(crate) next_async_cleanup_id: Cell<u64>,
     pub(crate) external_memory: Cell<i64>,
     pub(crate) shutting_down: Cell<bool>,
 }
@@ -205,6 +249,7 @@ impl NapiEnv {
         module_filename: String,
         api_version: i32,
         host: Arc<HostCallbacks>,
+        runtime_hooks: Option<RuntimeHooks>,
         active_ref_count: Arc<AtomicUsize>,
     ) -> Self {
         let async_bridge = Arc::new(EnvAsyncBridge {
@@ -212,16 +257,20 @@ impl NapiEnv {
             alive: AtomicBool::new(true),
             completed_work: Mutex::new(VecDeque::new()),
             tsfn_ready: Mutex::new(VecDeque::new()),
+            external_finalizers: Mutex::new(Vec::new()),
         });
+        let uv_loop = UvLoop::create(Arc::clone(&async_bridge), Arc::clone(&active_ref_count));
         let module_filename = CString::new(module_filename.replace('\0', "")).unwrap_or_default();
         Self {
             thread_id: std::thread::current().id(),
             module_filename,
             host,
+            runtime_hooks: Cell::new(runtime_hooks),
             api_version,
             in_gc_finalizer: Cell::new(false),
             active_ref_count,
             async_bridge,
+            uv_loop,
             cx: Cell::new(null_mut()),
             handles: RefCell::new(Vec::with_capacity(64)),
             top: Cell::new(0),
@@ -234,15 +283,19 @@ impl NapiEnv {
             deferreds: RefCell::new(HashMap::new()),
             next_deferred_id: Cell::new(1),
             async_works: RefCell::new(HashMap::new()),
+            async_work_resources: RefCell::new(HashMap::new()),
             next_async_work_id: Cell::new(1),
             async_contexts: RefCell::new(HashMap::new()),
             next_async_context_id: Cell::new(1),
-            callback_scope_depth: Cell::new(0),
+            pending_async_destroys: RefCell::new(Vec::new()),
+            callback_scopes: RefCell::new(Vec::new()),
+            next_callback_scope_id: Cell::new(1),
             tsfn_js: RefCell::new(HashMap::new()),
             finalizers: RefCell::new(Vec::new()),
             swept_at: Cell::new(boa_gc::stats().collections),
             next_finalizer_id: Cell::new(1),
             posted_finalizers: RefCell::new(Vec::new()),
+            external_string_finalizers: RefCell::new(Vec::new()),
             pending_exception: RefCell::new(None),
             last_error: RefCell::new(napi_extended_error_info {
                 error_message: null(),
@@ -253,7 +306,6 @@ impl NapiEnv {
             instance_data: Cell::new((null_mut(), null_mut(), None)),
             cleanup_hooks: RefCell::new(Vec::new()),
             async_cleanup_hooks: RefCell::new(Vec::new()),
-            next_async_cleanup_id: Cell::new(1),
             external_memory: Cell::new(0),
             shutting_down: Cell::new(false),
         }
@@ -621,11 +673,57 @@ impl NapiEnv {
         });
     }
 
+    /// Registers a drop-hook finalizer for an externally owned `JsString`.
+    ///
+    /// When the string's last reference drops while the env is alive, the finalizer is queued
+    /// through `EnvAsyncBridge::external_finalizers` so it runs on the isolate thread rather than
+    /// synchronously inside a GC sweep. If the env shuts down while the string is still alive,
+    /// `drain_remaining_finalizers` runs the finalizer once and marks it fired so the later drop
+    /// becomes a no-op.
+    pub(crate) fn register_external_string_finalizer(
+        &self,
+        data: *mut c_void,
+        hint: *mut c_void,
+        cb: napi_finalize,
+    ) -> Option<Box<dyn FnOnce()>> {
+        cb?;
+        let fired = Arc::new(AtomicBool::new(false));
+        self.external_string_finalizers
+            .borrow_mut()
+            .push((Arc::clone(&fired), data, hint, cb));
+        let bridge = Arc::clone(&self.async_bridge);
+        let data_addr = data as usize;
+        let hint_addr = hint as usize;
+        Some(Box::new(move || {
+            if !bridge.alive.load(Ordering::Acquire) {
+                return;
+            }
+            if fired.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            if let Ok(mut queue) = bridge.external_finalizers.lock() {
+                queue.push((data_addr, hint_addr, cb));
+            }
+            bridge.wake();
+        }))
+    }
+
     /// Drains dead weak finalizers and explicitly posted finalizers on the isolate thread.
     pub(crate) fn run_finalizers(&self, context: &mut Context) -> bool {
         let dead = self.sweep_dead();
         let posted = std::mem::take(&mut *self.posted_finalizers.borrow_mut());
-        if dead.is_empty() && posted.is_empty() {
+        let external: Vec<_> = self
+            .async_bridge
+            .external_finalizers
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        if !external.is_empty() {
+            self.external_string_finalizers
+                .borrow_mut()
+                .retain(|(fired, ..)| !fired.load(Ordering::Acquire));
+        }
+        if dead.is_empty() && posted.is_empty() && external.is_empty() {
             return false;
         }
         self.enter_context(context, |e| {
@@ -634,6 +732,9 @@ impl NapiEnv {
             }
             for (data, hint, cb) in posted {
                 e.call_finalizer(cb, data, hint, true);
+            }
+            for (data, hint, cb) in external {
+                e.call_finalizer(cb, data as *mut c_void, hint as *mut c_void, true);
             }
         });
         true
@@ -649,45 +750,62 @@ impl NapiEnv {
         if crate::tsfn::drain_ready(self, context) {
             did_work = true;
         }
+        if self.uv_loop.poll(self, context) {
+            did_work = true;
+        }
         if self.run_finalizers(context) {
+            did_work = true;
+        }
+        if self.flush_pending_async_destroys(context) {
             did_work = true;
         }
         did_work
     }
 
-    /// Runs cleanup hooks (LIFO), aborts remaining TSFNs, and runs finalizers on shutdown.
+    /// Flushes any `napi_async_destroy` IDs recorded while no JS `Context` was entered.
+    pub(crate) fn flush_pending_async_destroys(&self, context: &mut Context) -> bool {
+        let pending = std::mem::take(&mut *self.pending_async_destroys.borrow_mut());
+        if pending.is_empty() {
+            return false;
+        }
+        if let Some(hooks) = self.runtime_hooks.get() {
+            for id in pending {
+                (hooks.async_destroy)(context, id);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Runs async cleanup hooks (driving the uv shim until they finish), aborts remaining TSFNs,
+    /// runs sync cleanup hooks (LIFO), and runs finalizers on shutdown.
     pub(crate) fn shutdown(&self, context: &mut Context) {
         if self.shutting_down.replace(true) {
             return;
         }
+        crate::async_work::run_async_cleanup_hooks(self, context);
         self.async_bridge.alive.store(false, Ordering::Release);
+        self.uv_loop.shutdown();
         crate::tsfn::shutdown_env(self, context);
         crate::async_work::shutdown_env(self);
-        self.run_cleanup_hooks();
+        self.run_sync_cleanup_hooks();
         self.drain_remaining_finalizers(context);
         self.refs.borrow_mut().clear();
         self.wraps.borrow_mut().clear();
         self.type_tags.borrow_mut().clear();
         self.deferreds.borrow_mut().clear();
         self.async_works.borrow_mut().clear();
+        self.async_work_resources.borrow_mut().clear();
         self.async_contexts.borrow_mut().clear();
+        self.pending_async_destroys.borrow_mut().clear();
+        self.callback_scopes.borrow_mut().clear();
         self.tsfn_js.borrow_mut().clear();
         self.handles.borrow_mut().clear();
         self.top.set(0);
     }
 
-    fn run_cleanup_hooks(&self) {
-        let async_hooks: Vec<AsyncCleanupHook> =
-            std::mem::take(&mut *self.async_cleanup_hooks.borrow_mut());
-        for hook in async_hooks.into_iter().rev() {
-            if let Some(fun) = hook.fun {
-                let handle = hook.id as crate::sys::napi_async_cleanup_hook_handle;
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    // SAFETY: async cleanup hook registered by the addon for this env.
-                    unsafe { fun(handle, hook.arg) }
-                }));
-            }
-        }
+    fn run_sync_cleanup_hooks(&self) {
         let hooks: Vec<CleanupHook> = std::mem::take(&mut *self.cleanup_hooks.borrow_mut());
         for hook in hooks.into_iter().rev() {
             if let Some(fun) = hook.fun {
@@ -717,7 +835,25 @@ impl NapiEnv {
                 let remaining: Vec<PendingFinalizer> =
                     std::mem::take(&mut *e.finalizers.borrow_mut());
                 let posted: Vec<_> = std::mem::take(&mut *e.posted_finalizers.borrow_mut());
-                if remaining.is_empty() && posted.is_empty() {
+                let queued_ext: Vec<_> = e
+                    .async_bridge
+                    .external_finalizers
+                    .lock()
+                    .map(|mut q| std::mem::take(&mut *q))
+                    .unwrap_or_default();
+                if remaining.is_empty() && posted.is_empty() && queued_ext.is_empty() {
+                    let ext_strings =
+                        std::mem::take(&mut *e.external_string_finalizers.borrow_mut());
+                    let mut ran_ext = false;
+                    for (fired, data, hint, cb) in ext_strings {
+                        if !fired.swap(true, Ordering::AcqRel) {
+                            ran_ext = true;
+                            call(e, (data, hint, cb));
+                        }
+                    }
+                    if ran_ext {
+                        continue;
+                    }
                     let data = e.instance_data.replace((null_mut(), null_mut(), None));
                     if data.2.is_none() {
                         break;
@@ -731,6 +867,9 @@ impl NapiEnv {
                 }
                 for item in posted {
                     call(e, item);
+                }
+                for (data, hint, cb) in queued_ext {
+                    call(e, (data as *mut c_void, hint as *mut c_void, cb));
                 }
             }
         });
@@ -860,6 +999,8 @@ pub(crate) unsafe fn read_c_bytes<'a>(ptr: *const c_char, len: usize) -> Option<
     if len == crate::sys::NAPI_AUTO_LENGTH {
         // SAFETY: NUL-terminated C string per N-API contract.
         Some(unsafe { CStr::from_ptr(ptr) }.to_bytes())
+    } else if len > i32::MAX as usize {
+        None
     } else {
         // SAFETY: caller guaranteed `len` readable bytes.
         Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })

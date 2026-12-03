@@ -410,6 +410,8 @@ pub unsafe extern "C" fn napi_create_string_utf16(
             }
             // SAFETY: `n` code units were validated readable above.
             unsafe { std::slice::from_raw_parts(str_ptr, n) }
+        } else if length > i32::MAX as usize {
+            return napi_invalid_arg;
         } else {
             // SAFETY: caller guaranteed `length` UTF-16 code units.
             unsafe { std::slice::from_raw_parts(str_ptr, length) }
