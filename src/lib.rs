@@ -25,6 +25,7 @@
 pub use boa_engine;
 pub use boa_gc;
 
+mod addon;
 pub mod alloc_tag;
 mod assert;
 pub mod blob;
@@ -287,6 +288,9 @@ struct Shared {
     /// WebAssembly's modules and instances.
     #[cfg(feature = "wasm")]
     wasm: RefCell<wasm::WasmState>,
+    /// Native `.node` addons (N-API) loaded in this realm.
+    #[cfg(feature = "napi")]
+    addon: addon::AddonState,
     /// Who to wake when the network or a worker has something for this realm.
     wake: std::sync::Arc<WakeSlot>,
     /// Set when this realm is a process of its own (`verve run`): see `process::Profile`.
@@ -529,7 +533,7 @@ impl Runtime {
                 .set_native_stack_limit(stack / 2);
         }
         #[cfg(feature = "jit")]
-        jit_from_env(&mut context);
+        embed::jit_from_env(&mut context);
         // A whole test suite can run with a code cache: see the `code-cache-env` feature.
         #[cfg(feature = "code-cache-env")]
         let code_cache = std::env::var_os("VERVE_CODE_CACHE")
@@ -586,6 +590,8 @@ impl Runtime {
             idb: RefCell::new(indexeddb::IdbState::default()),
             #[cfg(feature = "wasm")]
             wasm: RefCell::new(wasm::WasmState::default()),
+            #[cfg(feature = "napi")]
+            addon: addon::AddonState::default(),
             wake: std::sync::Arc::default(),
             profile: RefCell::new(None),
             process: RefCell::new(ProcessInfo::default()),
@@ -909,6 +915,7 @@ impl Runtime {
         let busy = network::poll(&mut self.context, None) > 0;
         let busy = worker::run_workers(&mut self.context, None) || busy;
         let busy = messaging::poll(&mut self.context) || busy;
+        let busy = addon::poll(&mut self.context) || busy;
         self.run_microtasks();
         busy
     }
@@ -919,6 +926,7 @@ impl Runtime {
         let busy = network::poll(&mut self.context, Some(deadline)) > 0;
         let busy = worker::run_workers(&mut self.context, Some(deadline)) || busy;
         let busy = messaging::poll(&mut self.context) || busy;
+        let busy = addon::poll(&mut self.context) || busy;
         self.run_microtasks();
         busy
     }
@@ -973,7 +981,7 @@ impl Runtime {
         // A worker's, on this realm's clock.
         let worker = worker::next_due(&self.context, woken).map(|wait| self.now() + wait);
         let looking = network::active(&self.context) && (!woken || network::queued(&self.context))
-            || !woken && messaging::active(&self.context);
+            || !woken && (messaging::active(&self.context) || addon::has_active(&self.context));
         let own = if looking {
             Some(own.map_or(self.now() + 1., |due| due.min(self.now() + 1.)))
         } else {
@@ -1359,25 +1367,6 @@ fn clear_timer_native(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
         clear_timer(context, id as u32);
     }
     Ok(JsValue::undefined())
-}
-
-/// `VERVE_JIT=0` switches the JIT off, `VERVE_JIT_THRESHOLD=<n>` sets its compile threshold, and
-/// `VERVE_JIT_BACKGROUND=0` compiles inline. Boa's `BOA_JIT*` variables apply first.
-#[cfg(feature = "jit")]
-fn jit_from_env(context: &mut Context) {
-    let options = context.jit_options_mut();
-    if let Ok(value) = std::env::var("VERVE_JIT") {
-        options.enabled = !matches!(value.trim(), "0" | "off" | "false" | "no");
-    }
-    if let Some(threshold) = std::env::var("VERVE_JIT_THRESHOLD")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-    {
-        options.threshold = threshold;
-    }
-    if let Ok(value) = std::env::var("VERVE_JIT_BACKGROUND") {
-        options.background = !matches!(value.trim(), "0" | "off" | "false" | "no");
-    }
 }
 
 #[cfg(test)]

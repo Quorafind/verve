@@ -918,6 +918,7 @@ fn grant_of(context: &Context) -> Grant {
             fs_read: disk(&network.permissions.fs_read),
             fs_write: disk(&network.permissions.fs_write),
             worker: network.permissions.worker,
+            addon: node && network.permissions.addon,
             ..network.worker_permissions.clone()
         },
         node,

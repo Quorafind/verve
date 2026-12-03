@@ -52,6 +52,8 @@ pub struct Permissions {
     pub fs_write: FsAccess,
     /// Whether the realm may start workers: Node's `--allow-worker`.
     pub worker: bool,
+    /// Whether the realm may load native `.node` addons: Node's `--allow-addons`.
+    pub addon: bool,
 }
 
 impl Default for Permissions {
@@ -64,6 +66,7 @@ impl Default for Permissions {
             fs_read: FsAccess::All,
             fs_write: FsAccess::All,
             worker: true,
+            addon: false,
         }
     }
 }
@@ -476,6 +479,7 @@ fn has(args: &[JsValue], context: &mut Context) -> JsResult<bool> {
         // The reserved child-process bit: it says whether this realm may start one, once
         // anything could (P17).
         "child" => permissions.child_process,
+        "addon" => permissions.addon && cfg!(feature = "napi"),
         // Verve's own: the outbound rules, for a `host` or `host:port`.
         "net" => match reference {
             None => permissions

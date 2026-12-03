@@ -259,3 +259,28 @@ impl Runtime {
         shared(&self.context).esm.set_import_base(base);
     }
 }
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        crate::addon::shutdown(&mut self.context);
+    }
+}
+
+/// `VERVE_JIT=0` switches the JIT off, `VERVE_JIT_THRESHOLD=<n>` sets its compile threshold, and
+/// `VERVE_JIT_BACKGROUND=0` compiles inline. Boa's `BOA_JIT*` variables apply first.
+#[cfg(feature = "jit")]
+pub(crate) fn jit_from_env(context: &mut Context) {
+    let options = context.jit_options_mut();
+    if let Ok(value) = std::env::var("VERVE_JIT") {
+        options.enabled = !matches!(value.trim(), "0" | "off" | "false" | "no");
+    }
+    if let Some(threshold) = std::env::var("VERVE_JIT_THRESHOLD")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+    {
+        options.threshold = threshold;
+    }
+    if let Ok(value) = std::env::var("VERVE_JIT_BACKGROUND") {
+        options.background = !matches!(value.trim(), "0" | "off" | "false" | "no");
+    }
+}

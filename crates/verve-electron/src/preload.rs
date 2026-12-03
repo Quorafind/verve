@@ -103,7 +103,10 @@ pub(crate) fn node_in_realm(prefs: &WebPreferences) -> bool {
 /// the disk. (Its own `file:` scripts are the document's to load, by `set_local_modules`.)
 pub(crate) fn permissions_for(prefs: &WebPreferences) -> verve::Permissions {
     if node_in_realm(prefs) {
-        return verve::Permissions::all();
+        return verve::Permissions {
+            addon: true,
+            ..verve::Permissions::all()
+        };
     }
     verve::Permissions {
         outbound: vec![verve::NetworkRule {
@@ -827,6 +830,7 @@ mod tests {
             let granted = permissions_for(&page);
             assert_eq!(granted.fs_read != none, disk, "{page:?}");
             assert_eq!(granted.fs_write != none, disk, "{page:?}");
+            assert_eq!(granted.addon, disk, "{page:?}");
         }
         assert!(!page_has_node(&prefs(true, true, false, false)));
         assert!(page_has_node(&prefs(true, false, false, false)));
