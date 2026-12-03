@@ -277,6 +277,15 @@ static napi_value tsfn_abort_held(napi_env env, napi_callback_info info) {
   return NULL;
 }
 
+/* Node's `Ref` of a closed function does nothing (`uv_ref` of a closed handle). */
+static napi_value tsfn_ref_closed(napi_env env, napi_callback_info info) {
+  napi_value out;
+  napi_status st = NAPI_CALL(napi_ref_threadsafe_function, env, tsfn);
+  (void)info;
+  NAPI_CALL(napi_create_int32, env, (int32_t)st, &out);
+  return out;
+}
+
 /* The other holder calls the closed function twice. */
 static napi_value tsfn_late_calls(napi_env env, napi_callback_info info) {
   char buf[32];
@@ -403,7 +412,8 @@ NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports)
     FN(array_size_max), FN(class_null_name), FN(ref_weak), FN(ref_value), FN(ref_strong),
     FN(external_throwing), FN(add_counting_finalizer), FN(add_js_finalizer),
     FN(finalizer_counts), FN(file_name), FN(fatal), FN(tsfn_abort_held), FN(tsfn_late_calls),
-    FN(tsfn_counts), FN(tsfn_call_once), FN(external_string), FN(null_arraybuffer),
+    FN(tsfn_counts), FN(tsfn_call_once), FN(tsfn_ref_closed), FN(external_string),
+    FN(null_arraybuffer),
     FN(null_buffer), FN(null_freed_count), FN(teardown_setup), FN(getters_without_result),
   };
   NAPI_CALL(napi_define_properties, env, exports, sizeof(props) / sizeof(props[0]), props);
@@ -921,13 +931,19 @@ fn gc_finalizer_calling_the_engine_is_fatal() {
 
 /// A18, A19: an aborting release closes the function while another thread still holds it: the
 /// finalizer runs, items left are handed back with no env, and the other holder's later calls
-/// get `napi_closing` (counting it as gone), then `napi_invalid_arg`.
+/// get `napi_closing` (counting it as gone), then `napi_invalid_arg`. A `ref` of the closed
+/// function keeps nothing alive.
 #[test]
 fn tsfn_abort_closes_while_others_hold_it() {
     with_addon("tsfn-abort", None, |state, cx| {
         eval_str(cx, "addon.tsfn_abort_held()");
         state.poll(cx);
         assert_eq!(eval_str(cx, "addon.tsfn_counts()"), "0|2|1");
+        assert_eq!(eval_str(cx, "addon.tsfn_ref_closed()"), "0");
+        assert!(
+            !state.has_active(),
+            "a closed function keeps the isolate alive"
+        );
         assert_eq!(eval_str(cx, "addon.tsfn_late_calls()"), "16|1");
     });
 }
