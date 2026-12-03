@@ -480,6 +480,7 @@ impl BrowserWindow {
             return;
         }
         let closing = self.tabs.remove(index);
+        closing.session.borrow_mut().close();
         closing.view.update(cx, |v, _| v.release_surface(window));
         drop(closing);
         verve_page::allocator::purge();
@@ -1008,5 +1009,42 @@ mod tests {
             assert_eq!(session.generation(), generation + 1);
             assert_eq!(session.url(), START_URL);
         });
+    }
+
+    #[gpui::test]
+    fn closing_a_tab_lets_its_page_and_view_go(cx: &mut TestAppContext) {
+        let (wake_tx, _wake_rx) = async_channel::bounded::<()>(16);
+        let cookies = BrowserCookies::new();
+        let (window, cx) = cx.add_window_view(|window, cx| {
+            let measurer = Arc::new(GpuiMeasurer::new(Arc::clone(cx.text_system())));
+            BrowserWindow::new(
+                vec![START_URL.to_owned()],
+                measurer,
+                cookies,
+                wake_tx,
+                window,
+                cx,
+            )
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-t");
+        cx.run_until_parked();
+        let (session, view) = window.read_with(cx, |browser, _| {
+            let tab = &browser.tabs[1];
+            (Rc::downgrade(&tab.session), tab.view.downgrade())
+        });
+
+        cx.simulate_keystrokes("ctrl-w");
+        cx.run_until_parked();
+        assert_eq!(window.read_with(cx, |browser, _| browser.tabs.len()), 1);
+        assert!(
+            view.upgrade().is_none(),
+            "the closed tab's view is released"
+        );
+        assert!(
+            session.upgrade().is_none(),
+            "the closed tab's session, and with it its page, is dropped"
+        );
     }
 }

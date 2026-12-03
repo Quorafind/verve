@@ -692,6 +692,19 @@ pub(crate) fn seek(context: &mut Context, node: NodeId, position: f64) -> JsResu
 }
 
 impl Document {
+    /// Whether a media element of the document is playing with sound, as its backend last
+    /// acknowledged: what a host that lets background pages go must keep alive.
+    pub fn media_audible(&self) -> bool {
+        self.state.borrow().media.records.values().any(|record| {
+            let data = &record.data;
+            data.generation != 0
+                && !data.paused
+                && !data.ended
+                && !data.settings.muted
+                && data.settings.volume > 0.
+        })
+    }
+
     /// 设置宿主同步媒体能力查询回调（用于 `canPlayType()` 与 `<source>` 选源）。
     pub fn set_media_can_play(&self, checker: Option<MediaTypeCheck>) {
         self.state.borrow_mut().media.can_play = checker;
