@@ -195,14 +195,107 @@ fn a_worker_terminated_before_its_script_arrives_never_starts() {
 }
 
 #[test]
-fn a_module_worker_at_a_host_address_is_not_supported_yet() {
+fn a_module_worker_at_a_host_address_loads_static_and_dynamic_same_origin_imports() {
     let (mut rt, pending) = realm();
-    let out = js(
+    js(
         &mut rt,
-        "try { new Worker('w.js', { type: 'module' }); 'no' } catch (e) { e.code }",
+        "globalThis.w = new Worker('w.mjs', { type: 'module' });
+         w.onmessage = (e) => heard.push(e.data);
+         w.onerror = () => heard.push('error');",
     );
-    assert_eq!(out, "ERR_NOT_SUPPORTED");
+    let (url, done) = pending.borrow_mut().pop().unwrap();
+    assert_eq!(url, "app://host/dir/w.mjs");
+    done(Ok("import { base } from './dep.mjs';
+         const lazy = await import('./lazy.mjs');
+         postMessage(import.meta.url + '|' + (base + lazy.extra));"
+        .to_owned()));
+
+    // Pump until the worker asks for dep.mjs and lazy.mjs, answering each via the host hook.
+    for _ in 0..80 {
+        rt.wait_for_workers(Duration::from_millis(50));
+        rt.run_workers();
+        while let Some((req, reply)) = pending.borrow_mut().pop() {
+            match req.as_str() {
+                "app://host/dir/dep.mjs" => reply(Ok("export const base = 40;".to_owned())),
+                "app://host/dir/lazy.mjs" => reply(Ok("export const extra = 2;".to_owned())),
+                other => reply(Err(format!("unexpected {other}"))),
+            }
+        }
+        if js(&mut rt, "heard.length == 1") == "true" {
+            break;
+        }
+    }
+    assert_eq!(js(&mut rt, "heard[0]"), "app://host/dir/w.mjs|42");
+}
+
+#[test]
+fn a_module_worker_at_a_host_address_refuses_cross_origin_imports() {
+    let (mut rt, pending) = realm();
+    js(
+        &mut rt,
+        "globalThis.w = new Worker('w.mjs', { type: 'module' });
+         w.onerror = () => heard.push('error');",
+    );
+    let (_, done) = pending.borrow_mut().pop().unwrap();
+    done(Ok("import 'http://other.test/bad.mjs';".to_owned()));
+    beat(&mut rt, "heard.length == 1");
+    assert_eq!(js(&mut rt, "heard[0]"), "error");
     assert!(pending.borrow().is_empty());
+}
+
+#[test]
+fn a_standalone_http_module_worker_fetches_entry_and_relative_imports() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("GET /worker.mjs ") {
+                "import { v } from './helper.mjs'; postMessage(import.meta.url + ':' + v);"
+            } else if req.starts_with("GET /helper.mjs ") {
+                "export const v = 'ok';"
+            } else {
+                ""
+            };
+            let status = if body.is_empty() {
+                "404 Not Found"
+            } else {
+                "200 OK"
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut rt = Runtime::new();
+    let mut perms = verve::Permissions::default();
+    perms.outbound.push(verve::NetworkRule {
+        host: Some("127.0.0.1".into()),
+        port: Some(addr.port()),
+    });
+    rt.set_permissions(perms.clone());
+    rt.set_worker_permissions(perms);
+    rt.eval("globalThis.heard = [];").unwrap();
+    let entry = format!("http://{addr}/worker.mjs");
+    js(
+        &mut rt,
+        &format!(
+            "globalThis.w = new Worker('{entry}', {{ type: 'module' }});
+             w.onmessage = (e) => heard.push(e.data);"
+        ),
+    );
+    beat(&mut rt, "heard.length == 1");
+    assert_eq!(js(&mut rt, "heard[0]"), format!("{entry}:ok"));
+    let _ = server.join();
 }
 
 #[test]

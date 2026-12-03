@@ -191,8 +191,9 @@ impl Runtime {
     /// `SecurityError` is thrown at once (a `file:` document gets an `error` event instead);
     /// one that does is handed to `source`, which answers later: the worker's thread starts then,
     /// with the messages posted meanwhile waiting for it, or the `Worker` gets an `error` event
-    /// when the script did not come, or never starts when the page terminated it first. A module
-    /// worker at such an address throws `ERR_NOT_SUPPORTED`. `None` takes the hook away.
+    /// when the script did not come, or never starts when the page terminated it first. Module
+    /// workers (`{ type: 'module' }`) resolve relative static and dynamic imports against the
+    /// worker's URL and fetch same-origin dependencies through `source`. `None` takes the hook away.
     pub fn set_worker_host(&mut self, host: Option<WorkerHost>) {
         *shared(&self.context).worker_host.borrow_mut() = host;
     }
