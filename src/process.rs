@@ -350,12 +350,36 @@ const PROCESS_FUNCTIONS: &[(
             .with_message(format!("No such binding: {name}"))
             .into())
     }),
-    ("dlopen", 2, |_, _, cx| {
-        Err(coded_error(
-            cx,
-            "process.dlopen: native addons cannot be loaded",
-            "ERR_DLOPEN_FAILED",
-        ))
+    ("dlopen", 2, |_, args, cx| {
+        let module = arg(args, 0).as_object().ok_or_else(|| {
+            coded_error(
+                cx,
+                "The \"module\" argument must be of type object",
+                "ERR_INVALID_ARG_TYPE",
+            )
+        })?;
+        let filename = arg_text(args, 1, cx)?;
+        let flags = match arg(args, 2) {
+            v if v.is_undefined() => 0,
+            v => v.to_i32(cx)? as std::ffi::c_int,
+        };
+        let exports = match module.get(js_string!("exports"), cx)?.as_object() {
+            Some(obj) => obj,
+            None => {
+                let fresh = object(cx);
+                module.set(js_string!("exports"), fresh.clone(), false, cx)?;
+                fresh
+            }
+        };
+        let path = std::path::PathBuf::from(&filename);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            let cwd = crate::shared(cx).cwd.borrow().clone();
+            std::path::PathBuf::from(cwd).join(path)
+        };
+        crate::addon::load_addon(cx, &path, &module, &exports, flags)?;
+        Ok(JsValue::undefined())
     }),
     ("umask", 1, |_, _, _| Ok(0o022.into())),
     ("getActiveResourcesInfo", 0, |_, _, cx| {
@@ -1141,8 +1165,10 @@ pub(crate) fn exiting(context: &mut Context, code: Option<i32>) -> i32 {
     }
     if let Err(error) = invoke(&process, "emit", &[js_text("exit"), code.into()], context) {
         print_uncaught(context, &error);
+        crate::addon::shutdown(context);
         return 7;
     }
+    crate::addon::shutdown(context);
     exit_code(context)
 }
 

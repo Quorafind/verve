@@ -20,7 +20,7 @@ path = "src/bin/verve.rs"
 # `verve-electron`: Electron on Verve, the app's processes and the messages between them.
 # `verve-gpui`: the shell those processes' windows are drawn by, and the `electron` binary.
 # `verve-layout`: the boxes of a page, laid out on its own thread, and the display list that draws them.
-members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout"]
+members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-napi", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout"]
 # Boa keeps its own workspace, as upstream has it, so `git subtree pull` stays a plain merge.
 exclude = ["boa"]
 
@@ -93,6 +93,8 @@ unicode-segmentation = "1.12"
 iana-time-zone = "0.1"
 # WebAssembly, run by an interpreter written in Rust. Only with the `wasm` feature.
 wasmi = { version = "0.35", optional = true }
+# Node-API (N-API v10) native addons (`.node`). Only with the `napi` feature.
+verve-napi = { path = "crates/verve-napi", optional = true }
 
 # Permissioned TCP/UDP: one portable readiness reactor, with kernel socket options; `os-ext` for
 # the pipes of child processes (`mio::windows::NamedPipe`, `mio::net::UnixStream` pairs).
@@ -148,7 +150,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 [features]
 # Every API Verve carries by default. An Electron build turns off what its compatibility target
 # does not need, one switch at a time; see `docs/electron/size.md`.
-default = ["npm", "typescript", "wasm", "dns-records", "x509", "brotli"]
+default = ["npm", "typescript", "wasm", "napi", "dns-records", "x509", "brotli"]
 # The npm installer: an embedder that installs no packages leaves out its HTTP client.
 npm = ["dep:ureq", "dep:tar", "dep:base64"]
 # `module.stripTypeScriptTypes`: oxc's TypeScript parser and transformer. Without it the
@@ -166,6 +168,8 @@ typescript = [
 ]
 # `WebAssembly`, run by wasmi. Without it there is no `WebAssembly` global.
 wasm = ["dep:wasmi"]
+# Node-API (N-API v10) native `.node` addons via `require` and `process.dlopen`.
+napi = ["dep:verve-napi"]
 # `dns.resolve4/6/Txt/Srv`: record queries by hickory. Without it only `dns.lookup` answers.
 dns-records = ["dep:hickory-resolver"]
 # `getPeerCertificate`'s subject, issuer, validity and SANs, by x509-parser. Without it the

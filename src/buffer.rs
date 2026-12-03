@@ -307,7 +307,7 @@ pub(crate) fn make(context: &mut Context, bytes: Vec<u8>) -> JsResult<JsValue> {
     Ok(array.into())
 }
 
-fn as_buffer(context: &mut Context, array: &JsObject) -> JsResult<()> {
+pub(crate) fn as_buffer(context: &mut Context, array: &JsObject) -> JsResult<()> {
     let prototype = buffer_prototype(context)?;
     array.set_prototype(Some(prototype));
     Ok(())
@@ -321,7 +321,7 @@ fn is_uint8(value: &JsValue) -> bool {
         .is_some_and(|k| matches!(format!("{k:?}").as_str(), "Uint8" | "Uint8Clamped"))
 }
 
-fn is_buffer(value: &JsValue, context: &mut Context) -> JsResult<bool> {
+pub(crate) fn is_buffer(value: &JsValue, context: &mut Context) -> JsResult<bool> {
     let Some(object) = value.as_object() else {
         return Ok(false);
     };

@@ -88,11 +88,11 @@ const USAGE: &str = "usage: verve [run] [flags] <entry.js|.mjs|.cjs|.ts|.mts|.ct
        verve --version
 
 flags: -A/--allow-all, --allow-read[=paths], --allow-fs-read=<path>, --allow-write[=paths],
-       --allow-fs-write=<path>, --allow-net[=hosts], --allow-worker, --allow-child-process/--allow-run, --permission,
-       --use-env-proxy,
+       --allow-fs-write=<path>, --allow-net[=hosts], --allow-worker, --allow-child-process/--allow-run,
+       --allow-addons, --no-addons, --permission, --use-env-proxy,
        --disable-proto=throw|delete, --stack-size=<KiB>, --no-warnings, --jitless,
        --code-cache=<dir>, --no-code-cache,
-       --experimental-vm-modules, --no-addons, --max-old-space-size=<MiB>";
+       --experimental-vm-modules, --max-old-space-size=<MiB>";
 
 /// What the command line asked for.
 #[derive(Debug, Default)]
@@ -103,6 +103,8 @@ struct Options {
     net: Option<Vec<NetworkRule>>,
     worker: bool,
     child_process: bool,
+    addons: bool,
+    no_addons: bool,
     /// `-p`: the value of the `-e` script is printed.
     print: bool,
     /// `--permission`: Node's permission model asked for, which `main_node` otherwise leaves off.
@@ -283,6 +285,8 @@ fn parse(args: Vec<String>, node: bool) -> Result<Command, String> {
             }
             "--allow-worker" => options.worker = true,
             "--allow-child-process" | "--allow-run" => options.child_process = true,
+            "--allow-addons" => options.addons = true,
+            "--no-addons" => options.no_addons = true,
             "--use-env-proxy" => options.use_env_proxy = true,
             "--permission" | "--experimental-permission" => options.permission = true,
             "--no-warnings" => options.no_warnings = true,
@@ -291,7 +295,7 @@ fn parse(args: Vec<String>, node: bool) -> Result<Command, String> {
                 options.code_cache = Some(PathBuf::from(needs_value("--code-cache")?))
             }
             "--no-code-cache" => options.no_code_cache = true,
-            "--experimental-vm-modules" | "--no-addons" => {}
+            "--experimental-vm-modules" => {}
             "--max-old-space-size" => {
                 let size = needs_value("--max-old-space-size")?;
                 size.parse::<u64>()
@@ -320,10 +324,8 @@ fn parse(args: Vec<String>, node: bool) -> Result<Command, String> {
                 options.eval = Some(needs_value("--print")?);
                 options.print = true;
             }
-            "--allow-addons" | "--allow-wasi" => {
-                return Err(format!(
-                    "{flag}: Verve has no native addons or WASI to allow"
-                ));
+            "--allow-wasi" => {
+                return Err(format!("{flag}: Verve has no WASI to allow"));
             }
             // Node's and V8's many other flags mean nothing here, and are not an error there.
             "-r" | "--require" | "--import" | "--loader" | "--experimental-loader" if node => {
@@ -392,9 +394,11 @@ fn net_rule(entry: &str) -> Result<NetworkRule, String> {
 /// The grants the options come to; `entry` may always be read.
 fn permissions(options: &Options, entry: Option<&Path>) -> Permissions {
     if options.all || (options.node && !options.permission) {
-        // `-A` grants programs too, which `Permissions::all()` leaves to the embedder.
+        // `-A` grants programs and native addons too (unless `--no-addons` was given), which
+        // `Permissions::all()` leaves to the embedder.
         return Permissions {
             child_process: true,
+            addon: !options.no_addons,
             ..Permissions::all()
         };
     }
@@ -411,6 +415,7 @@ fn permissions(options: &Options, entry: Option<&Path>) -> Permissions {
     permissions.fs_write = fs(&options.write, None);
     permissions.worker = options.worker;
     permissions.child_process = options.child_process;
+    permissions.addon = options.addons && !options.no_addons;
     if let Some(rules) = &options.net {
         let any = rules.iter().any(|r| r.host.is_none() && r.port.is_none());
         permissions.outbound = rules.clone();
@@ -732,6 +737,7 @@ fn alive(runtime: &mut Runtime) -> bool {
         || crate::process::stdin_keeps_alive(context)
         || crate::worker::alive(context)
         || crate::network::keeps_alive(context)
+        || crate::addon::has_active(context)
 }
 
 /// The loop: input, I/O, timers and workers heard, then a sleep until the next timer or a
@@ -912,7 +918,8 @@ mod tests {
     fn unknown_flags_and_missing_scripts_are_errors() {
         assert!(parse(vec!["--frobnicate".into(), "x.js".into()], false).is_err());
         assert!(parse(vec!["run".into()], false).is_err());
-        assert!(parse(vec!["--allow-addons".into(), "x.js".into()], false).is_err());
+        assert!(parse(vec!["--allow-wasi".into(), "x.js".into()], false).is_err());
+        assert!(parse(vec!["--allow-addons".into(), "x.js".into()], false).is_ok());
         assert!(parse(vec!["--allow-child-process".into(), "x.js".into()], false).is_ok());
     }
 }

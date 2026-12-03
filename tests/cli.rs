@@ -580,11 +580,11 @@ fn no_warnings_and_the_flags_with_nothing_to_change() {
         ],
     );
     assert_eq!((accepted.code, accepted.stdout.as_str()), (0, "fine\n"));
-    // Programs are a grant of their own, in Node's spelling and Deno's; addons and WASI are not.
-    for flag in ["--allow-child-process", "--allow-run"] {
+    // Programs and native addons are grants of their own; WASI is not.
+    for flag in ["--allow-child-process", "--allow-run", "--allow-addons"] {
         assert_eq!(eval("0", &[flag]).code, 0, "{flag}");
     }
-    assert_eq!(eval("0", &["--allow-addons"]).code, 9);
+    assert_eq!(eval("0", &["--allow-wasi"]).code, 9);
 }
 
 #[test]

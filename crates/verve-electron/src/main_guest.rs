@@ -69,6 +69,7 @@ impl MainGuest {
         // and a utility process are given their own permissions elsewhere, and keep them.
         runtime.set_permissions(verve::Permissions {
             child_process: true,
+            addon: true,
             ..verve::Permissions::all()
         });
         set_up_process(&mut runtime, &hub);

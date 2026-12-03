@@ -1,0 +1,439 @@
+//! Per-(addon, isolate) `NapiEnv`: handle scopes, active `Context` re-entrancy guard, thread
+//! ownership validation, pending exception state, `napi_extended_error_info`, and panic-safe FFI
+//! entry wrappers.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::{CStr, c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use std::thread::ThreadId;
+
+use boa_engine::object::WeakJsObject;
+use boa_engine::{Context, JsError, JsValue};
+
+use crate::HostCallbacks;
+use crate::sys::{
+    napi_async_cleanup_hook, napi_cleanup_hook, napi_env, napi_extended_error_info, napi_finalize,
+    napi_generic_failure, napi_handle_scope_mismatch, napi_invalid_arg, napi_ok,
+    napi_pending_exception, napi_status, napi_value,
+};
+
+/// A handle-scope frame recording where its slots begin in `NapiEnv::handles`.
+pub(crate) struct ScopeFrame {
+    pub(crate) base: usize,
+    pub(crate) escape_slot: Option<usize>,
+    pub(crate) escaped: bool,
+}
+
+/// Active callback invocation info stored on a stack so nested JS <-> C calls stay isolated.
+pub(crate) struct CallbackFrame {
+    pub(crate) this: JsValue,
+    pub(crate) args: Vec<JsValue>,
+    pub(crate) new_target: JsValue,
+    pub(crate) data: *mut c_void,
+}
+
+/// Queued finalizer waiting for the event loop turn after GC (never invoked inside GC).
+pub(crate) struct PendingFinalizer {
+    pub(crate) weak: WeakJsObject,
+    pub(crate) data: *mut c_void,
+    pub(crate) hint: *mut c_void,
+    pub(crate) cb: napi_finalize,
+}
+
+/// Deferred cleanup hook registered by `napi_add_env_cleanup_hook`.
+pub(crate) struct CleanupHook {
+    pub(crate) fun: napi_cleanup_hook,
+    pub(crate) arg: *mut c_void,
+}
+
+/// Asynchronous cleanup hook registered by `napi_add_async_cleanup_hook`.
+pub(crate) struct AsyncCleanupHook {
+    pub(crate) id: u64,
+    pub(crate) fun: napi_async_cleanup_hook,
+    pub(crate) arg: *mut c_void,
+}
+
+/// Per-(addon, isolate) N-API environment.
+///
+/// All mutable fields use interior mutability (`Cell` / `RefCell`) held only for brief,
+/// non-reentrant critical sections so C -> JS -> C re-entrancy never panics on overlapping
+/// borrows.
+pub struct NapiEnv {
+    pub(crate) thread_id: ThreadId,
+    pub(crate) host: Arc<HostCallbacks>,
+    pub(crate) cx: Cell<*mut Context>,
+    pub(crate) handles: RefCell<Vec<JsValue>>,
+    pub(crate) scopes: RefCell<Vec<ScopeFrame>>,
+    pub(crate) callbacks: RefCell<Vec<CallbackFrame>>,
+    pub(crate) finalizers: RefCell<Vec<PendingFinalizer>>,
+    pub(crate) posted_finalizers: RefCell<Vec<(*mut c_void, *mut c_void, napi_finalize)>>,
+    pub(crate) pending_exception: RefCell<Option<JsValue>>,
+    pub(crate) last_error: RefCell<napi_extended_error_info>,
+    pub(crate) instance_data: Cell<(*mut c_void, *mut c_void, napi_finalize)>,
+    pub(crate) cleanup_hooks: RefCell<Vec<CleanupHook>>,
+    pub(crate) async_cleanup_hooks: RefCell<Vec<AsyncCleanupHook>>,
+    pub(crate) shutting_down: Cell<bool>,
+}
+
+impl NapiEnv {
+    pub(crate) fn new(host: Arc<HostCallbacks>) -> Self {
+        Self {
+            thread_id: std::thread::current().id(),
+            host,
+            cx: Cell::new(null_mut()),
+            handles: RefCell::new(Vec::with_capacity(64)),
+            scopes: RefCell::new(Vec::with_capacity(16)),
+            callbacks: RefCell::new(Vec::with_capacity(8)),
+            finalizers: RefCell::new(Vec::new()),
+            posted_finalizers: RefCell::new(Vec::new()),
+            pending_exception: RefCell::new(None),
+            last_error: RefCell::new(napi_extended_error_info {
+                error_message: null(),
+                engine_reserved: null_mut(),
+                engine_error_code: 0,
+                error_code: napi_ok,
+            }),
+            instance_data: Cell::new((null_mut(), null_mut(), None)),
+            cleanup_hooks: RefCell::new(Vec::new()),
+            async_cleanup_hooks: RefCell::new(Vec::new()),
+            shutting_down: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn is_owner_thread(&self) -> bool {
+        std::thread::current().id() == self.thread_id
+    }
+
+    /// Runs `f` with `context` temporarily bound to this env and a fresh handle scope open.
+    pub(crate) fn enter_context<R>(&self, context: &mut Context, f: impl FnOnce(&Self) -> R) -> R {
+        let prev = self.cx.replace(std::ptr::from_mut(context));
+        let scope_base = self.handles.borrow().len();
+        self.scopes.borrow_mut().push(ScopeFrame {
+            base: scope_base,
+            escape_slot: None,
+            escaped: false,
+        });
+        struct Guard<'a> {
+            env: &'a NapiEnv,
+            prev: *mut Context,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if let Some(frame) = self.env.scopes.borrow_mut().pop() {
+                    self.env.handles.borrow_mut().truncate(frame.base);
+                }
+                self.env.cx.set(self.prev);
+            }
+        }
+        let _guard = Guard { env: self, prev };
+        f(self)
+    }
+
+    /// Borrows the currently active Boa `Context` mutably.
+    ///
+    /// # Safety
+    /// Caller must be on the isolate's owner thread inside an active `enter_context` frame, and
+    /// must not hold another `&mut Context` simultaneously.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn context(&self) -> Option<&mut Context> {
+        let ptr = self.cx.get();
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: pointer is set by `enter_context` for the duration of the synchronous FFI call.
+            Some(unsafe { &mut *ptr })
+        }
+    }
+
+    /// Interns `value` in the current handle scope and returns its 1-based opaque `napi_value`.
+    pub(crate) fn alloc_value(&self, value: JsValue) -> napi_value {
+        let mut handles = self.handles.borrow_mut();
+        handles.push(value);
+        handles.len() as napi_value
+    }
+
+    /// Looks up a 1-based `napi_value` slot, returning a cloned `JsValue`.
+    pub(crate) fn read_value(&self, handle: napi_value) -> Option<JsValue> {
+        let idx = handle as usize;
+        if idx == 0 {
+            return None;
+        }
+        self.handles.borrow().get(idx - 1).cloned()
+    }
+
+    pub(crate) fn open_scope(&self, escapable: bool) -> usize {
+        let mut handles = self.handles.borrow_mut();
+        let escape_slot = if escapable {
+            // Reserve one slot in the parent scope that `napi_escape_handle` will overwrite.
+            let slot = handles.len();
+            handles.push(JsValue::undefined());
+            Some(slot)
+        } else {
+            None
+        };
+        let base = handles.len();
+        drop(handles);
+        let mut scopes = self.scopes.borrow_mut();
+        scopes.push(ScopeFrame {
+            base,
+            escape_slot,
+            escaped: false,
+        });
+        scopes.len()
+    }
+
+    pub(crate) fn close_scope(&self, token: usize) -> napi_status {
+        let mut scopes = self.scopes.borrow_mut();
+        if scopes.len() != token {
+            return napi_handle_scope_mismatch;
+        }
+        if let Some(frame) = scopes.pop() {
+            self.handles.borrow_mut().truncate(frame.base);
+        }
+        napi_ok
+    }
+
+    pub(crate) fn escape_handle(
+        &self,
+        token: usize,
+        value: JsValue,
+    ) -> Result<napi_value, napi_status> {
+        let mut scopes = self.scopes.borrow_mut();
+        let Some(frame) = scopes.get_mut(token.wrapping_sub(1)) else {
+            return Err(napi_handle_scope_mismatch);
+        };
+        let Some(slot) = frame.escape_slot else {
+            return Err(napi_invalid_arg);
+        };
+        if frame.escaped {
+            return Err(crate::sys::napi_escape_called_twice);
+        }
+        frame.escaped = true;
+        drop(scopes);
+        let mut handles = self.handles.borrow_mut();
+        if let Some(entry) = handles.get_mut(slot) {
+            *entry = value;
+            Ok((slot + 1) as napi_value)
+        } else {
+            Err(napi_generic_failure)
+        }
+    }
+
+    pub(crate) fn set_last_error(&self, code: napi_status, msg: &'static CStr) -> napi_status {
+        let mut err = self.last_error.borrow_mut();
+        err.error_code = code;
+        err.error_message = msg.as_ptr();
+        err.engine_error_code = 0;
+        err.engine_reserved = null_mut();
+        code
+    }
+
+    pub(crate) fn clear_last_error(&self) {
+        let mut err = self.last_error.borrow_mut();
+        err.error_code = napi_ok;
+        err.error_message = null();
+        err.engine_error_code = 0;
+        err.engine_reserved = null_mut();
+    }
+
+    pub(crate) fn has_pending_exception(&self) -> bool {
+        self.pending_exception.borrow().is_some()
+    }
+
+    pub(crate) fn set_pending_exception(&self, value: JsValue) {
+        *self.pending_exception.borrow_mut() = Some(value);
+    }
+
+    pub(crate) fn take_pending_exception(&self) -> Option<JsValue> {
+        self.pending_exception.borrow_mut().take()
+    }
+
+    /// Converts a Boa `JsError` caught during a N-API call into a pending exception and returns
+    /// `napi_pending_exception`.
+    pub(crate) fn catch_js_error(&self, error: JsError, context: &mut Context) -> napi_status {
+        let val = error
+            .into_opaque(context)
+            .unwrap_or_else(|_| JsValue::undefined());
+        self.set_pending_exception(val);
+        self.set_last_error(napi_pending_exception, c"Pending exception")
+    }
+
+    /// Drains dead weak finalizers and explicitly posted finalizers on the isolate thread.
+    pub(crate) fn run_finalizers(&self, context: &mut Context) -> bool {
+        let mut ready = Vec::new();
+        {
+            let mut list = self.finalizers.borrow_mut();
+            let mut i = 0;
+            while i < list.len() {
+                if list[i].weak.upgrade().is_none() {
+                    let item = list.swap_remove(i);
+                    ready.push((item.data, item.hint, item.cb));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        {
+            let mut posted = self.posted_finalizers.borrow_mut();
+            ready.append(&mut posted);
+        }
+        if ready.is_empty() {
+            return false;
+        }
+        let env_ptr = std::ptr::from_ref(self).cast_mut();
+        self.enter_context(context, |_| {
+            for (data, hint, cb) in ready {
+                if let Some(fun) = cb {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        // SAFETY: finalizer callback registered by the addon for this env.
+                        unsafe { fun(env_ptr, data, hint) }
+                    }));
+                }
+            }
+        });
+        true
+    }
+
+    /// Runs cleanup hooks (LIFO) and instance-data finalizer when the isolate shuts down.
+    pub(crate) fn shutdown(&self, context: &mut Context) {
+        if self.shutting_down.replace(true) {
+            return;
+        }
+        let env_ptr = std::ptr::from_ref(self).cast_mut();
+        // Run async cleanup hooks first, then sync cleanup hooks in LIFO order.
+        let async_hooks: Vec<AsyncCleanupHook> =
+            std::mem::take(&mut *self.async_cleanup_hooks.borrow_mut());
+        for hook in async_hooks.into_iter().rev() {
+            if let Some(fun) = hook.fun {
+                let handle = hook.id as crate::sys::napi_async_cleanup_hook_handle;
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    // SAFETY: async cleanup hook registered by the addon for this env.
+                    unsafe { fun(handle, hook.arg) }
+                }));
+            }
+        }
+        let hooks: Vec<CleanupHook> = std::mem::take(&mut *self.cleanup_hooks.borrow_mut());
+        for hook in hooks.into_iter().rev() {
+            if let Some(fun) = hook.fun {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    // SAFETY: sync cleanup hook registered by the addon for this env.
+                    unsafe { fun(hook.arg) }
+                }));
+            }
+        }
+        // Drain any remaining finalizers on teardown.
+        let remaining: Vec<PendingFinalizer> = std::mem::take(&mut *self.finalizers.borrow_mut());
+        let posted: Vec<_> = std::mem::take(&mut *self.posted_finalizers.borrow_mut());
+        self.enter_context(context, |_| {
+            for item in remaining {
+                if let Some(fun) = item.cb {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        // SAFETY: pending object finalizer registered for this env.
+                        unsafe { fun(env_ptr, item.data, item.hint) }
+                    }));
+                }
+            }
+            for (data, hint, cb) in posted {
+                if let Some(fun) = cb {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        // SAFETY: posted finalizer callback registered for this env.
+                        unsafe { fun(env_ptr, data, hint) }
+                    }));
+                }
+            }
+            let (data, hint, cb) = self.instance_data.replace((null_mut(), null_mut(), None));
+            if let Some(fun) = cb {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    // SAFETY: instance-data finalizer registered via `napi_set_instance_data`.
+                    unsafe { fun(env_ptr, data, hint) }
+                }));
+            }
+        });
+        self.handles.borrow_mut().clear();
+    }
+}
+
+/// Validates `env` (non-null, owner thread), catches panics across FFI, and invokes `body`.
+///
+/// When `allow_pending_exception` is `false`, returns `napi_pending_exception` immediately if an
+/// uncaught JS exception is already pending on `env`.
+pub(crate) fn napi_entry(
+    env: napi_env,
+    allow_pending_exception: bool,
+    body: impl FnOnce(&NapiEnv, &mut Context) -> napi_status,
+) -> napi_status {
+    if env.is_null() {
+        return napi_invalid_arg;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller passed a live `napi_env` created by `NapiEnv::new`.
+        let env_ref = unsafe { &*env };
+        if !env_ref.is_owner_thread() {
+            return napi_generic_failure;
+        }
+        if !allow_pending_exception && env_ref.has_pending_exception() {
+            return env_ref.set_last_error(napi_pending_exception, c"Pending exception");
+        }
+        env_ref.clear_last_error();
+        // SAFETY: validated owner thread; context pointer is active during synchronous FFI frames.
+        let Some(cx) = (unsafe { env_ref.context() }) else {
+            return env_ref.set_last_error(napi_generic_failure, c"No active JS context");
+        };
+        body(env_ref, cx)
+    }));
+    result.unwrap_or(napi_generic_failure)
+}
+
+/// Variant of [`napi_entry`] for APIs that do not require an active JS context (e.g.
+/// `napi_get_last_error_info`, `napi_is_exception_pending`, `napi_get_version`).
+pub(crate) fn napi_entry_no_cx(
+    env: napi_env,
+    body: impl FnOnce(&NapiEnv) -> napi_status,
+) -> napi_status {
+    if env.is_null() {
+        return napi_invalid_arg;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller passed a live `napi_env`.
+        let env_ref = unsafe { &*env };
+        if !env_ref.is_owner_thread() {
+            return napi_generic_failure;
+        }
+        body(env_ref)
+    }));
+    result.unwrap_or(napi_generic_failure)
+}
+
+/// Reads a C string with either explicit byte length or `NAPI_AUTO_LENGTH` (NUL-terminated).
+///
+/// # Safety
+/// `ptr` must be valid for `len` bytes (or NUL-terminated when `len == NAPI_AUTO_LENGTH`).
+pub(crate) unsafe fn read_c_bytes<'a>(ptr: *const c_char, len: usize) -> Option<&'a [u8]> {
+    if ptr.is_null() {
+        return if len == 0 { Some(&[]) } else { None };
+    }
+    if len == crate::sys::NAPI_AUTO_LENGTH {
+        // SAFETY: NUL-terminated C string per N-API contract.
+        Some(unsafe { CStr::from_ptr(ptr) }.to_bytes())
+    } else {
+        // SAFETY: caller guaranteed `len` readable bytes.
+        Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
+    }
+}
+
+/// Writes `value` to `*out` if `out` is non-null, returning `napi_invalid_arg` if null.
+///
+/// # Safety
+/// `out` must be null or valid for writes.
+pub(crate) unsafe fn write_out<T>(out: *mut T, value: T) -> napi_status {
+    if out.is_null() {
+        return napi_invalid_arg;
+    }
+    // SAFETY: checked non-null and aligned per C ABI contract.
+    unsafe {
+        *out = value;
+    }
+    napi_ok
+}

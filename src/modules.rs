@@ -190,6 +190,7 @@ const RESOLVE_EXTS: &[&str] = &[
     "js",
     "json",
     "cjs",
+    "node",
     #[cfg(feature = "typescript")]
     "ts",
     #[cfg(feature = "typescript")]
@@ -200,6 +201,7 @@ const INDEX_FILES: &[&str] = &[
     "index.js",
     "index.json",
     "index.cjs",
+    "index.node",
     #[cfg(feature = "typescript")]
     "index.ts",
     #[cfg(feature = "typescript")]
@@ -378,13 +380,15 @@ pub(crate) fn load_file(
         return get(&cached, "exports", context);
     }
     if path.extension().is_some_and(|ext| ext == "node") {
-        // What Node says under `--no-addons`: there is no native code to load
-        // here, and a package that falls back from its addon checks this code.
-        return Err(crate::native::coded_error(
-            context,
-            "Cannot load native addon because loading addons is disabled.",
-            "ERR_DLOPEN_DISABLED",
-        ));
+        let module = module_object(context, path, parent)?;
+        let exports = module
+            .get(js_string!("exports"), context)?
+            .as_object()
+            .unwrap_or_else(|| object(context));
+        crate::addon::load_addon(context, path, &module, &exports, 0)?;
+        module.set(js_string!("loaded"), true, false, context)?;
+        cache(context).set(key, module.clone(), false, context)?;
+        return module.get(js_string!("exports"), context);
     }
     crate::permission::read(context, path)?;
     let view = View::of(context);
