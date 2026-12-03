@@ -242,6 +242,72 @@ static napi_value fatal(napi_env env, napi_callback_info info) {
   return NULL;
 }
 
+/* Thread-safe functions, driven from the main thread alone: enough for the queue's states. */
+static napi_threadsafe_function tsfn;
+static int tsfn_called = 0, tsfn_freed = 0, tsfn_finalized = 0;
+
+static void tsfn_call_js(napi_env env, napi_value cb, void* ctx, void* data) {
+  (void)cb; (void)ctx; (void)data;
+  if (env == NULL) {
+    tsfn_freed++; /* left in the queue when the function closed */
+    return;
+  }
+  tsfn_called++;
+}
+
+static void tsfn_fin(napi_env env, void* data, void* hint) {
+  (void)env; (void)data; (void)hint;
+  tsfn_finalized++;
+}
+
+static napi_value tsfn_name(napi_env env) {
+  napi_value name;
+  NAPI_CALL(napi_create_string_utf8, env, "tsfn", NAPI_AUTO_LENGTH, &name);
+  return name;
+}
+
+/* Two holders; one queues two items and releases with abort while the other still holds. */
+static napi_value tsfn_abort_held(napi_env env, napi_callback_info info) {
+  (void)info;
+  NAPI_CALL(napi_create_threadsafe_function, env, NULL, NULL, tsfn_name(env), 0, 2, NULL,
+            tsfn_fin, NULL, tsfn_call_js, &tsfn);
+  NAPI_CALL(napi_call_threadsafe_function, tsfn, (void*)1, napi_tsfn_nonblocking);
+  NAPI_CALL(napi_call_threadsafe_function, tsfn, (void*)2, napi_tsfn_nonblocking);
+  NAPI_CALL(napi_release_threadsafe_function, tsfn, napi_tsfn_abort);
+  return NULL;
+}
+
+/* The other holder calls the closed function twice. */
+static napi_value tsfn_late_calls(napi_env env, napi_callback_info info) {
+  char buf[32];
+  napi_value out;
+  (void)info;
+  napi_status a = NAPI_CALL(napi_call_threadsafe_function, tsfn, (void*)3, napi_tsfn_nonblocking);
+  napi_status b = NAPI_CALL(napi_call_threadsafe_function, tsfn, (void*)4, napi_tsfn_nonblocking);
+  snprintf(buf, sizeof buf, "%d|%d", (int)a, (int)b);
+  NAPI_CALL(napi_create_string_utf8, env, buf, NAPI_AUTO_LENGTH, &out);
+  return out;
+}
+
+static napi_value tsfn_counts(napi_env env, napi_callback_info info) {
+  char buf[48];
+  napi_value out;
+  (void)info;
+  snprintf(buf, sizeof buf, "%d|%d|%d", tsfn_called, tsfn_freed, tsfn_finalized);
+  NAPI_CALL(napi_create_string_utf8, env, buf, NAPI_AUTO_LENGTH, &out);
+  return out;
+}
+
+/* One call of the JS function given, through Node's default `CallJs`, then the last release. */
+static napi_value tsfn_call_once(napi_env env, napi_callback_info info) {
+  napi_threadsafe_function t;
+  NAPI_CALL(napi_create_threadsafe_function, env, arg0(env, info), NULL, tsfn_name(env), 0, 1,
+            NULL, NULL, NULL, NULL, &t);
+  NAPI_CALL(napi_call_threadsafe_function, t, NULL, napi_tsfn_nonblocking);
+  NAPI_CALL(napi_release_threadsafe_function, t, napi_tsfn_release);
+  return NULL;
+}
+
 #define FN(name) { #name, NULL, name, NULL, NULL, NULL, napi_default, NULL }
 
 NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
@@ -250,7 +316,8 @@ NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports)
     FN(has_own), FN(delete_prop), FN(int64_of), FN(bigint_too_big), FN(bigint_too_long),
     FN(array_size_max), FN(class_null_name), FN(ref_weak), FN(ref_value), FN(ref_strong),
     FN(external_throwing), FN(add_counting_finalizer), FN(add_js_finalizer),
-    FN(finalizer_counts), FN(file_name), FN(fatal),
+    FN(finalizer_counts), FN(file_name), FN(fatal), FN(tsfn_abort_held), FN(tsfn_late_calls),
+    FN(tsfn_counts), FN(tsfn_call_once),
   };
   NAPI_CALL(napi_define_properties, env, exports, sizeof(props) / sizeof(props[0]), props);
   return exports;
@@ -731,4 +798,48 @@ fn gc_finalizer_calling_the_engine_is_fatal() {
         stderr.contains("FATAL ERROR: Finalizer is calling a function that may affect GC state."),
         "{stderr}"
     );
+}
+
+/// A18, A19: an aborting release closes the function while another thread still holds it: the
+/// finalizer runs, items left are handed back with no env, and the other holder's later calls
+/// get `napi_closing` (counting it as gone), then `napi_invalid_arg`.
+#[test]
+fn tsfn_abort_closes_while_others_hold_it() {
+    with_addon("tsfn-abort", None, |state, cx| {
+        eval_str(cx, "addon.tsfn_abort_held()");
+        state.poll(cx);
+        assert_eq!(eval_str(cx, "addon.tsfn_counts()"), "0|2|1");
+        assert_eq!(eval_str(cx, "addon.tsfn_late_calls()"), "16|1");
+    });
+}
+
+/// A17: what a thread-safe function's call leaves uncaught is uncaught from Node-API 10 on;
+/// below it, only the DEP0168 warning is emitted (without the policy flag).
+#[test]
+fn tsfn_exceptions_follow_the_uncaught_policy() {
+    let throw_once = "globalThis.warnings = []; \
+        globalThis.process = { emitWarning: (...a) => warnings.push(a.join('|')) }; \
+        addon.tsfn_call_once(() => { throw new Error('callback error'); });";
+    with_addon("tsfn-v8", None, |state, cx| {
+        eval_str(cx, throw_once);
+        state.poll(cx);
+        assert_eq!(eval_str(cx, "reported.length"), "0");
+        assert_eq!(
+            eval_str(cx, "warnings.join()"),
+            "Uncaught N-API callback exception detected, please run node with option \
+             --force-node-api-uncaught-exceptions-policy=true to handle those exceptions \
+             properly.|DeprecationWarning|DEP0168"
+        );
+    });
+    with_addon("tsfn-v10", Some(API_10), |state, cx| {
+        eval_str(cx, throw_once);
+        state.poll(cx);
+        assert_eq!(
+            eval_str(
+                cx,
+                "reported.map((e) => e.message).join() + '|' + warnings.length"
+            ),
+            "callback error|0"
+        );
+    });
 }

@@ -4,13 +4,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use boa_engine::{Context, JsValue};
 
-use crate::env::{EnvAsyncBridge, NapiEnv, napi_entry, napi_entry_no_cx};
+use crate::env::{EnvAsyncBridge, NapiEnv, napi_entry, napi_entry_basic};
 use crate::sys::{
     napi_closing, napi_env, napi_finalize, napi_generic_failure, napi_invalid_arg, napi_ok,
     napi_queue_full, napi_status, napi_threadsafe_function, napi_threadsafe_function_call_js,
@@ -18,11 +19,14 @@ use crate::sys::{
     napi_tsfn_blocking, napi_value,
 };
 
+/// The state Node's `ThreadSafeFunction` keeps under its mutex.
 struct TsfnQueue {
     items: VecDeque<usize>,
     thread_count: usize,
+    /// Node's `is_closing`: set by an aborting release, by the loop once the queue is drained
+    /// with no thread left, or by teardown. A closing function takes no more calls.
     closing: bool,
-    aborted: bool,
+    /// The finalizer has run (Node's `handles_closing`): what is left only answers late callers.
     finalized: bool,
 }
 
@@ -45,6 +49,10 @@ unsafe impl Send for TsfnInner {}
 // SAFETY: all mutable state inside `TsfnInner` is synchronized by `Mutex` or atomics.
 unsafe impl Sync for TsfnInner {}
 
+/// How many queued calls one turn of the loop makes before it yields (Node's
+/// `kMaxIterationCount`).
+const MAX_CALLS_PER_TURN: usize = 1000;
+
 fn registry() -> &'static Mutex<HashMap<usize, Arc<TsfnInner>>> {
     static REG: OnceLock<Mutex<HashMap<usize, Arc<TsfnInner>>>> = OnceLock::new();
     REG.get_or_init(|| Mutex::new(HashMap::new()))
@@ -63,8 +71,15 @@ fn lookup_tsfn(handle: napi_threadsafe_function) -> Option<Arc<TsfnInner>> {
     registry().lock().ok()?.get(&id).cloned()
 }
 
-fn remove_tsfn(id: usize) -> Option<Arc<TsfnInner>> {
-    registry().lock().ok()?.remove(&id)
+/// Forgets a finalized function once no thread holds it any more. Until then it stays, so a
+/// thread that still calls it gets `napi_closing`, as from Node's live object.
+fn forget_if_done(tsfn: &TsfnInner, q: &TsfnQueue) {
+    if q.finalized
+        && q.thread_count == 0
+        && let Ok(mut reg) = registry().lock()
+    {
+        reg.remove(&tsfn.id);
+    }
 }
 
 /// Drains all queued TSFN callbacks and finalizes closed TSFNs on the isolate thread.
@@ -87,63 +102,85 @@ pub(crate) fn drain_ready(e: &NapiEnv, context: &mut Context) -> bool {
         let Some(tsfn) = lookup_tsfn(id as napi_threadsafe_function) else {
             continue;
         };
-        if dispatch_one_tsfn(e, &tsfn, context) {
+        if dispatch_tsfn(e, &tsfn, context) {
             did_work = true;
         }
     }
     did_work
 }
 
-fn dispatch_one_tsfn(e: &NapiEnv, tsfn: &Arc<TsfnInner>, context: &mut Context) -> bool {
+/// What one step of the dispatch loop does (Node's `DispatchOne`).
+enum Step {
+    /// Call the module with the item; `close` once the queue is empty with no thread left.
+    Call { data: usize, close: bool },
+    /// The function is closing: finalize it.
+    Finalize,
+    /// Nothing queued.
+    Idle,
+}
+
+/// Node's `Dispatch`: calls queued items until the queue is empty or the turn's share is
+/// used, then finalizes the function if it has closed.
+fn dispatch_tsfn(e: &NapiEnv, tsfn: &Arc<TsfnInner>, context: &mut Context) -> bool {
     let mut did_work = false;
-    let env_ptr = std::ptr::from_ref(e).cast_mut();
-    loop {
-        let next_item = {
-            let Ok(mut q) = tsfn.queue.lock() else {
-                break;
-            };
-            let item = q.items.pop_front();
-            if item.is_some() && tsfn.max_queue_size > 0 {
-                tsfn.space_cv.notify_one();
+    for _ in 0..MAX_CALLS_PER_TURN {
+        match next_step(tsfn) {
+            Step::Idle => return did_work,
+            Step::Finalize => {
+                finalize_tsfn(e, tsfn, context);
+                return true;
             }
-            (item, q.aborted)
-        };
-        let (Some(data), aborted) = next_item else {
-            break;
-        };
-        did_work = true;
-        if !aborted && e.async_bridge.alive.load(Ordering::Acquire) {
-            invoke_tsfn_js(e, env_ptr, tsfn, data as *mut c_void, context);
+            Step::Call { data, close } => {
+                did_work = true;
+                if e.async_bridge.alive.load(Ordering::Acquire) {
+                    invoke_tsfn_js(e, tsfn, data as *mut c_void, context);
+                }
+                if close {
+                    finalize_tsfn(e, tsfn, context);
+                    return true;
+                }
+            }
         }
     }
-    let should_finalize = {
-        let Ok(mut q) = tsfn.queue.lock() else {
-            return did_work;
-        };
-        if q.closing && q.thread_count == 0 && !q.finalized && q.items.is_empty() {
-            q.finalized = true;
-            true
-        } else {
-            false
-        }
-    };
-    if should_finalize {
-        did_work = true;
-        finalize_tsfn(e, env_ptr, tsfn, context);
-    }
+    // More is queued: let the loop run other work before the rest.
+    tsfn.bridge.notify_tsfn(tsfn.id);
     did_work
 }
 
-fn invoke_tsfn_js(
-    e: &NapiEnv,
-    env_ptr: napi_env,
-    tsfn: &TsfnInner,
-    data: *mut c_void,
-    context: &mut Context,
-) {
+fn next_step(tsfn: &TsfnInner) -> Step {
+    let Ok(mut q) = tsfn.queue.lock() else {
+        return Step::Idle;
+    };
+    if q.finalized {
+        return Step::Idle;
+    }
+    if q.closing {
+        return Step::Finalize;
+    }
+    let was_full = tsfn.max_queue_size > 0 && q.items.len() >= tsfn.max_queue_size;
+    let item = q.items.pop_front();
+    if item.is_some() && was_full {
+        tsfn.space_cv.notify_one();
+    }
+    let close = q.items.is_empty() && q.thread_count == 0;
+    if close {
+        q.closing = true;
+        tsfn.space_cv.notify_all();
+    }
+    match item {
+        Some(data) => Step::Call { data, close },
+        None if close => Step::Finalize,
+        None => Step::Idle,
+    }
+}
+
+/// Calls the module for one queued item, as Node's `CallbackIntoModule<false>`: what the call
+/// leaves uncaught follows the module's uncaught-exception policy.
+fn invoke_tsfn_js(e: &NapiEnv, tsfn: &TsfnInner, data: *mut c_void, context: &mut Context) {
+    let env_ptr = std::ptr::from_ref(e).cast_mut();
     let js_func = e.tsfn_js.borrow().get(&tsfn.id).cloned().flatten();
     e.enter_context(context, |env_ref| {
-        if let Some(call_js) = tsfn.call_js_cb {
+        let exc = if let Some(call_js) = tsfn.call_js_cb {
             let func_handle = js_func
                 .map(|v| env_ref.alloc_value(v))
                 .unwrap_or_else(null_mut);
@@ -151,75 +188,92 @@ fn invoke_tsfn_js(
             let (_, exc) = env_ref.call_into_module(|| unsafe {
                 call_js(env_ptr, func_handle, tsfn.context as *mut c_void, data)
             });
-            if let Some(exc) = exc {
-                env_ref.set_pending_exception(exc);
-            }
-        } else if let Some(func_val) = js_func
-            && let Some(callable) = func_val.as_callable()
-        {
-            // SAFETY: inside `enter_context` on the isolate owner thread.
-            if let Some(cx) = unsafe { env_ref.context() }
+            exc
+        } else {
+            // Node's default `CallJs`: the function, called with no arguments.
+            if let Some(func_val) = js_func
+                && let Some(callable) = func_val.as_callable()
+                // SAFETY: inside `enter_context` on the isolate owner thread.
+                && let Some(cx) = unsafe { env_ref.context() }
                 && let Err(err) = callable.call(&JsValue::undefined(), &[], cx)
             {
                 let _ = env_ref.catch_js_error(err, cx);
             }
-        }
-        if let Some(exc) = env_ref.take_pending_exception() {
-            // SAFETY: inside `enter_context` on the isolate owner thread.
-            if let Some(cx) = unsafe { env_ref.context() } {
-                (env_ref.host.report_exception)(cx, exc);
-            }
+            env_ref.take_pending_exception()
+        };
+        if let Some(exc) = exc {
+            env_ref.report_uncaught(exc, false);
         }
     });
     let _ = context.run_jobs();
 }
 
-fn finalize_tsfn(e: &NapiEnv, env_ptr: napi_env, tsfn: &TsfnInner, context: &mut Context) {
+/// Node's `Finalize` and `EmptyQueueAndDelete`: the finalizer (its exception under the
+/// uncaught-exception policy, dropped during teardown), then the module's `call_js_cb` with no
+/// env and no function for each item still queued, so it can free their data.
+fn finalize_tsfn(e: &NapiEnv, tsfn: &TsfnInner, context: &mut Context) {
+    let left: Vec<usize> = {
+        let Ok(mut q) = tsfn.queue.lock() else {
+            return;
+        };
+        if q.finalized {
+            return;
+        }
+        q.finalized = true;
+        q.closing = true;
+        tsfn.space_cv.notify_all();
+        q.items.drain(..).collect()
+    };
     if tsfn.refed.swap(false, Ordering::AcqRel) {
         e.sub_active_ref();
     }
     e.tsfn_js.borrow_mut().remove(&tsfn.id);
-    let _ = remove_tsfn(tsfn.id);
-    if let Some(fin_cb) = tsfn.finalize_cb {
-        e.enter_context(context, |env_ref| {
-            // SAFETY: `thread_finalize_cb` registered by the addon for this env.
-            let _ = env_ref.call_into_module(|| unsafe {
-                fin_cb(
-                    env_ptr,
-                    tsfn.finalize_data as *mut c_void,
+    let teardown = e.shutting_down.get();
+    e.enter_context(context, |env_ref| {
+        let data = tsfn.finalize_data as *mut c_void;
+        let hint = tsfn.context as *mut c_void;
+        if teardown {
+            if let Some(fin_cb) = tsfn.finalize_cb {
+                let env_ptr = std::ptr::from_ref(env_ref).cast_mut();
+                // SAFETY: `thread_finalize_cb` registered by the addon for this env.
+                let _ = env_ref.call_into_module(|| unsafe { fin_cb(env_ptr, data, hint) });
+            }
+        } else {
+            env_ref.call_finalizer(tsfn.finalize_cb, data, hint, false);
+        }
+    });
+    if let Some(call_js) = tsfn.call_js_cb {
+        for item in left {
+            // SAFETY: Node calls `call_js_cb` with no env and no function for the items left
+            // when the function closes; the addon only frees their data then.
+            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                call_js(
+                    null_mut(),
+                    null_mut(),
                     tsfn.context as *mut c_void,
+                    item as *mut c_void,
                 )
-            });
-        });
+            }));
+        }
+    }
+    if let Ok(q) = tsfn.queue.lock() {
+        forget_if_done(tsfn, &q);
     }
 }
 
-/// Aborts and finalizes all remaining TSFNs owned by `e` when the isolate shuts down.
+/// Closes and finalizes every TSFN `e` still has when the isolate shuts down (Node's
+/// `Cleanup` hook: `CloseHandlesAndMaybeDelete(true)`).
 pub(crate) fn shutdown_env(e: &NapiEnv, context: &mut Context) {
     let ids: Vec<usize> = e.tsfn_js.borrow().keys().copied().collect();
-    let env_ptr = std::ptr::from_ref(e).cast_mut();
     for id in ids {
         let Some(tsfn) = lookup_tsfn(id as napi_threadsafe_function) else {
             continue;
         };
-        let should_finalize = {
-            let Ok(mut q) = tsfn.queue.lock() else {
-                continue;
-            };
+        if let Ok(mut q) = tsfn.queue.lock() {
             q.closing = true;
-            q.aborted = true;
-            q.items.clear();
             tsfn.space_cv.notify_all();
-            if q.finalized {
-                false
-            } else {
-                q.finalized = true;
-                true
-            }
-        };
-        if should_finalize {
-            finalize_tsfn(e, env_ptr, &tsfn, context);
         }
+        finalize_tsfn(e, &tsfn, context);
     }
 }
 
@@ -265,7 +319,6 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
                 items: VecDeque::new(),
                 thread_count: initial_thread_count,
                 closing: false,
-                aborted: false,
                 finalized: false,
             }),
             space_cv: Condvar::new(),
@@ -322,7 +375,13 @@ pub unsafe extern "C" fn napi_call_threadsafe_function(
             Err(_) => return napi_generic_failure,
         }
     }
+    // Node's `Push` on a closing function: the calling thread is taken as gone.
     if q.closing {
+        if q.thread_count == 0 {
+            return napi_invalid_arg;
+        }
+        q.thread_count -= 1;
+        forget_if_done(&tsfn, &q);
         return napi_closing;
     }
     q.items.push_back(data as usize);
@@ -356,6 +415,8 @@ pub unsafe extern "C" fn napi_release_threadsafe_function(
     let Some(tsfn) = lookup_tsfn(func) else {
         return napi_invalid_arg;
     };
+    // Node's `Release`: the last release lets the loop drain the queue and close the function;
+    // an aborting one closes it at once, whoever else still holds it.
     let notify = {
         let Ok(mut q) = tsfn.queue.lock() else {
             return napi_generic_failure;
@@ -364,16 +425,17 @@ pub unsafe extern "C" fn napi_release_threadsafe_function(
             return napi_invalid_arg;
         }
         q.thread_count -= 1;
-        if mode == napi_tsfn_abort {
-            q.closing = true;
-            q.aborted = true;
-            tsfn.space_cv.notify_all();
+        forget_if_done(&tsfn, &q);
+        let ending = q.thread_count == 0 || mode == napi_tsfn_abort;
+        if ending && !q.closing {
+            q.closing = mode == napi_tsfn_abort;
+            if q.closing {
+                tsfn.space_cv.notify_all();
+            }
+            true
+        } else {
+            false
         }
-        if q.thread_count == 0 {
-            q.closing = true;
-            tsfn.space_cv.notify_all();
-        }
-        q.closing
     };
     if notify {
         tsfn.bridge.notify_tsfn(tsfn.id);
@@ -386,7 +448,7 @@ pub unsafe extern "C" fn napi_ref_threadsafe_function(
     env: napi_env,
     func: napi_threadsafe_function,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         let Some(tsfn) = lookup_tsfn(func) else {
             return napi_invalid_arg;
         };
@@ -402,7 +464,7 @@ pub unsafe extern "C" fn napi_unref_threadsafe_function(
     env: napi_env,
     func: napi_threadsafe_function,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         let Some(tsfn) = lookup_tsfn(func) else {
             return napi_invalid_arg;
         };
