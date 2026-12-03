@@ -355,6 +355,21 @@ static napi_value null_freed_count(napi_env env, napi_callback_info info) {
   return out;
 }
 
+/* The statuses of the number and boolean getters given a value of the wrong type and no
+   `result`. */
+static napi_value getters_without_result(napi_env env, napi_callback_info info) {
+  napi_value v = arg0(env, info), out;
+  char buf[64];
+  snprintf(buf, sizeof buf, "%d|%d|%d|%d|%d",
+           (int)NAPI_CALL(napi_get_value_bool, env, v, NULL),
+           (int)NAPI_CALL(napi_get_value_int32, env, v, NULL),
+           (int)NAPI_CALL(napi_get_value_uint32, env, v, NULL),
+           (int)NAPI_CALL(napi_get_value_int64, env, v, NULL),
+           (int)NAPI_CALL(napi_get_value_double, env, v, NULL));
+  NAPI_CALL(napi_create_string_utf8, env, buf, NAPI_AUTO_LENGTH, &out);
+  return out;
+}
+
 /* Teardown: what the finalizers run as the env ends find. */
 static int teardown_count = 0;
 
@@ -389,7 +404,7 @@ NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports)
     FN(external_throwing), FN(add_counting_finalizer), FN(add_js_finalizer),
     FN(finalizer_counts), FN(file_name), FN(fatal), FN(tsfn_abort_held), FN(tsfn_late_calls),
     FN(tsfn_counts), FN(tsfn_call_once), FN(external_string), FN(null_arraybuffer),
-    FN(null_buffer), FN(null_freed_count), FN(teardown_setup),
+    FN(null_buffer), FN(null_freed_count), FN(teardown_setup), FN(getters_without_result),
   };
   NAPI_CALL(napi_define_properties, env, exports, sizeof(props) / sizeof(props[0]), props);
   return exports;
@@ -612,6 +627,18 @@ fn delete_property_answers_false_when_it_cannot_delete() {
                 "const p = { foo: 1 }; [addon.delete_prop(p, 'foo'), 'foo' in p].join('|')"
             ),
             "true|false"
+        );
+    });
+}
+
+/// A1: the number and boolean getters check for a missing `result` before the value's type:
+/// `napi_invalid_arg` (1), not `napi_number_expected` / `napi_boolean_expected`.
+#[test]
+fn getters_check_the_result_before_the_type() {
+    with_addon("getters", None, |_, cx| {
+        assert_eq!(
+            eval_str(cx, "addon.getters_without_result({})"),
+            "1|1|1|1|1"
         );
     });
 }

@@ -175,6 +175,10 @@ pub unsafe extern "C" fn napi_get_value_bool(
         let Some(val) = e.read_value(value) else {
             return napi_invalid_arg;
         };
+        // Node checks `result` (`CHECK_ARG`) before the value's type.
+        if result.is_null() {
+            return napi_invalid_arg;
+        }
         let Some(b) = val.as_boolean() else {
             return e.set_last_error(napi_boolean_expected);
         };
@@ -247,6 +251,10 @@ pub unsafe extern "C" fn napi_get_value_double(
         let Some(val) = e.read_value(value) else {
             return napi_invalid_arg;
         };
+        // Node checks `result` (`CHECK_ARG`) before the value's type.
+        if result.is_null() {
+            return napi_invalid_arg;
+        }
         let Some(n) = val.as_number() else {
             return e.set_last_error(napi_number_expected);
         };
@@ -273,6 +281,10 @@ pub unsafe extern "C" fn napi_get_value_int32(
         let Some(val) = e.read_value(value) else {
             return napi_invalid_arg;
         };
+        // Node checks `result` (`CHECK_ARG`) before the value's type.
+        if result.is_null() {
+            return napi_invalid_arg;
+        }
         let Some(n) = val.as_number() else {
             return e.set_last_error(napi_number_expected);
         };
@@ -291,6 +303,10 @@ pub unsafe extern "C" fn napi_get_value_uint32(
         let Some(val) = e.read_value(value) else {
             return napi_invalid_arg;
         };
+        // Node checks `result` (`CHECK_ARG`) before the value's type.
+        if result.is_null() {
+            return napi_invalid_arg;
+        }
         let Some(n) = val.as_number() else {
             return e.set_last_error(napi_number_expected);
         };
@@ -309,6 +325,10 @@ pub unsafe extern "C" fn napi_get_value_int64(
         let Some(val) = e.read_value(value) else {
             return napi_invalid_arg;
         };
+        // Node checks `result` (`CHECK_ARG`) before the value's type.
+        if result.is_null() {
+            return napi_invalid_arg;
+        }
         let Some(n) = val.as_number() else {
             return e.set_last_error(napi_number_expected);
         };
