@@ -452,6 +452,12 @@ pub unsafe extern "C" fn napi_ref_threadsafe_function(
         let Some(tsfn) = lookup_tsfn(func) else {
             return napi_invalid_arg;
         };
+        // A finalized function (still listed while a thread holds it) keeps nothing alive:
+        // Node's `uv_ref` of its closed handle does nothing, and no finalize would undo the count.
+        // Ref and finalize both run on the isolate thread, so the flag cannot change under us.
+        if tsfn.queue.lock().map_or(true, |q| q.finalized) {
+            return napi_ok;
+        }
         if !tsfn.refed.swap(true, Ordering::AcqRel) {
             e.add_active_ref();
         }
