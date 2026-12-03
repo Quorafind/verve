@@ -194,3 +194,141 @@ fn cli_addon_permissions_require_cache_and_dlopen() {
     assert_eq!(failed.code, 0, "{}", failed.stderr);
     assert_eq!(failed.stdout.trim(), "ERR_DLOPEN_FAILED");
 }
+
+const ASYNC_KEEPALIVE_C: &str = r#"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+typedef struct napi_env__* napi_env;
+typedef struct napi_value__* napi_value;
+typedef struct napi_callback_info__* napi_callback_info;
+typedef struct napi_async_work__* napi_async_work;
+typedef struct napi_ref__* napi_ref;
+typedef int napi_status;
+typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
+typedef void (*napi_async_execute_callback)(napi_env, void*);
+typedef void (*napi_async_complete_callback)(napi_env, napi_status, void*);
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#define EXPORT __declspec(dllexport)
+#define SYM(ret, name, args) \
+  typedef ret (*p_##name) args; \
+  static p_##name get_##name(void) { \
+    static p_##name fn = NULL; \
+    if (!fn) fn = (p_##name)(void*)GetProcAddress(GetModuleHandleW(NULL), #name); \
+    return fn; \
+  }
+#define CALL(name, ...) (get_##name()(__VA_ARGS__))
+#define SLEEP_MS(ms) Sleep(ms)
+#else
+#include <unistd.h>
+#define EXPORT __attribute__((visibility("default")))
+#define SYM(ret, name, args) extern ret name args;
+#define CALL(name, ...) (name(__VA_ARGS__))
+#define SLEEP_MS(ms) usleep((ms) * 1000)
+#endif
+
+SYM(napi_status, napi_create_int32, (napi_env, int32_t, napi_value*))
+SYM(napi_status, napi_create_string_utf8, (napi_env, const char*, size_t, napi_value*))
+SYM(napi_status, napi_get_undefined, (napi_env, napi_value*))
+SYM(napi_status, napi_get_cb_info, (napi_env, napi_callback_info, size_t*, napi_value*, napi_value*, void**))
+SYM(napi_status, napi_create_function, (napi_env, const char*, size_t, napi_callback, void*, napi_value*))
+SYM(napi_status, napi_set_named_property, (napi_env, napi_value, const char*, napi_value))
+SYM(napi_status, napi_create_reference, (napi_env, napi_value, uint32_t, napi_ref*))
+SYM(napi_status, napi_get_reference_value, (napi_env, napi_ref, napi_value*))
+SYM(napi_status, napi_delete_reference, (napi_env, napi_ref))
+SYM(napi_status, napi_call_function, (napi_env, napi_value, napi_value, size_t, const napi_value*, napi_value*))
+SYM(napi_status, napi_create_async_work, (napi_env, napi_value, napi_value, napi_async_execute_callback, napi_async_complete_callback, void*, napi_async_work*))
+SYM(napi_status, napi_queue_async_work, (napi_env, napi_async_work))
+SYM(napi_status, napi_delete_async_work, (napi_env, napi_async_work))
+
+typedef struct {
+  napi_ref cb_ref;
+  napi_async_work work;
+  int32_t answer;
+} Job;
+
+static void exec_job(napi_env env, void* data) {
+  (void)env;
+  Job* job = (Job*)data;
+  SLEEP_MS(40);
+  job->answer = 1337;
+}
+
+static void done_job(napi_env env, napi_status status, void* data) {
+  (void)status;
+  Job* job = (Job*)data;
+  napi_value cb, recv, arg;
+  CALL(napi_get_reference_value, env, job->cb_ref, &cb);
+  CALL(napi_get_undefined, env, &recv);
+  CALL(napi_create_int32, env, job->answer, &arg);
+  CALL(napi_call_function, env, recv, cb, 1, &arg, NULL);
+  CALL(napi_delete_reference, env, job->cb_ref);
+  CALL(napi_delete_async_work, env, job->work);
+  free(job);
+}
+
+static napi_value start_job(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  CALL(napi_get_cb_info, env, info, &argc, argv, NULL, NULL);
+  Job* job = (Job*)calloc(1, sizeof(Job));
+  CALL(napi_create_reference, env, argv[0], 1, &job->cb_ref);
+  napi_value name;
+  CALL(napi_create_string_utf8, env, "keepalive", (size_t)-1, &name);
+  CALL(napi_create_async_work, env, NULL, name, exec_job, done_job, job, &job->work);
+  CALL(napi_queue_async_work, env, job->work);
+  napi_value u;
+  CALL(napi_get_undefined, env, &u);
+  return u;
+}
+
+EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+  napi_value fn;
+  CALL(napi_create_function, env, "startJob", (size_t)-1, start_job, NULL, &fn);
+  CALL(napi_set_named_property, env, exports, "startJob", fn);
+  return exports;
+}
+"#;
+
+#[test]
+fn cli_async_work_keeps_process_alive_until_completion_then_exits() {
+    let dir = Dir::new("napi-async-cli");
+    let src = dir.0.join("async_job.c");
+    let out = dir.0.join("async_job.node");
+    std::fs::write(&src, ASYNC_KEEPALIVE_C).expect("write async C source");
+    let compiler = ["clang", "gcc", "cc"]
+        .into_iter()
+        .find(|c| Command::new(c).arg("--version").output().is_ok())
+        .expect("a C compiler is required");
+    let mut cmd = Command::new(compiler);
+    cmd.arg("-shared");
+    #[cfg(not(windows))]
+    cmd.arg("-fPIC");
+    #[cfg(target_os = "macos")]
+    cmd.args(["-undefined", "dynamic_lookup"]);
+    cmd.arg(&src).arg("-o").arg(&out);
+    #[cfg(windows)]
+    cmd.arg("-lkernel32");
+    let res = cmd.output().expect("compile async addon");
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    let ran = verve(
+        &[
+            "-A",
+            "-e",
+            "const a = require('./async_job.node'); a.startJob((v) => console.log('done', v));",
+        ],
+        &dir.0,
+        b"",
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout.trim(), "done 1337");
+}

@@ -3,11 +3,12 @@
 //! entry wrappers.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
 use boa_engine::builtins::promise::ResolvingFunctions;
@@ -15,6 +16,7 @@ use boa_engine::object::WeakJsObject;
 use boa_engine::{Context, JsError, JsObject, JsValue};
 
 use crate::HostCallbacks;
+use crate::async_work::{AsyncWorkInner, CompletedWork};
 use crate::sys::{
     napi_async_cleanup_hook, napi_cleanup_hook, napi_env, napi_extended_error_info, napi_finalize,
     napi_generic_failure, napi_handle_scope_mismatch, napi_invalid_arg, napi_ok,
@@ -78,6 +80,33 @@ pub(crate) struct AsyncCleanupHook {
     pub(crate) arg: *mut c_void,
 }
 
+/// Cross-thread bridge owned jointly by `NapiEnv`, the async-work pool, and TSFN producers.
+///
+/// Background threads never dereference raw `*mut NapiEnv`; they push completion notices into this
+/// `Arc` and invoke `wake`, checking `alive` so teardown races can never cause use-after-free.
+pub(crate) struct EnvAsyncBridge {
+    pub(crate) wake: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) alive: AtomicBool,
+    pub(crate) completed_work: Mutex<VecDeque<CompletedWork>>,
+    pub(crate) tsfn_ready: Mutex<VecDeque<usize>>,
+}
+
+impl EnvAsyncBridge {
+    pub(crate) fn wake(&self) {
+        (self.wake)();
+    }
+
+    pub(crate) fn notify_tsfn(&self, tsfn_id: usize) {
+        if !self.alive.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut ready) = self.tsfn_ready.lock() {
+            ready.push_back(tsfn_id);
+        }
+        self.wake();
+    }
+}
+
 /// Per-(addon, isolate) N-API environment.
 ///
 /// All mutable fields use interior mutability (`Cell` / `RefCell`) held only for brief,
@@ -86,6 +115,8 @@ pub(crate) struct AsyncCleanupHook {
 pub struct NapiEnv {
     pub(crate) thread_id: ThreadId,
     pub(crate) host: Arc<HostCallbacks>,
+    pub(crate) active_ref_count: Arc<AtomicUsize>,
+    pub(crate) async_bridge: Arc<EnvAsyncBridge>,
     pub(crate) cx: Cell<*mut Context>,
     pub(crate) handles: RefCell<Vec<JsValue>>,
     pub(crate) scopes: RefCell<Vec<ScopeFrame>>,
@@ -96,6 +127,12 @@ pub struct NapiEnv {
     pub(crate) type_tags: RefCell<HashMap<usize, TypeTagEntry>>,
     pub(crate) deferreds: RefCell<HashMap<usize, ResolvingFunctions>>,
     pub(crate) next_deferred_id: Cell<usize>,
+    pub(crate) async_works: RefCell<HashMap<usize, Arc<AsyncWorkInner>>>,
+    pub(crate) next_async_work_id: Cell<usize>,
+    pub(crate) async_contexts: RefCell<HashMap<usize, Option<JsValue>>>,
+    pub(crate) next_async_context_id: Cell<usize>,
+    pub(crate) callback_scope_depth: Cell<usize>,
+    pub(crate) tsfn_js: RefCell<HashMap<usize, Option<JsValue>>>,
     pub(crate) finalizers: RefCell<Vec<PendingFinalizer>>,
     pub(crate) next_finalizer_id: Cell<u64>,
     pub(crate) posted_finalizers: RefCell<Vec<(*mut c_void, *mut c_void, napi_finalize)>>,
@@ -104,14 +141,24 @@ pub struct NapiEnv {
     pub(crate) instance_data: Cell<(*mut c_void, *mut c_void, napi_finalize)>,
     pub(crate) cleanup_hooks: RefCell<Vec<CleanupHook>>,
     pub(crate) async_cleanup_hooks: RefCell<Vec<AsyncCleanupHook>>,
+    pub(crate) next_async_cleanup_id: Cell<u64>,
+    pub(crate) external_memory: Cell<i64>,
     pub(crate) shutting_down: Cell<bool>,
 }
 
 impl NapiEnv {
-    pub(crate) fn new(host: Arc<HostCallbacks>) -> Self {
+    pub(crate) fn new(host: Arc<HostCallbacks>, active_ref_count: Arc<AtomicUsize>) -> Self {
+        let async_bridge = Arc::new(EnvAsyncBridge {
+            wake: Arc::clone(&host.wake),
+            alive: AtomicBool::new(true),
+            completed_work: Mutex::new(VecDeque::new()),
+            tsfn_ready: Mutex::new(VecDeque::new()),
+        });
         Self {
             thread_id: std::thread::current().id(),
             host,
+            active_ref_count,
+            async_bridge,
             cx: Cell::new(null_mut()),
             handles: RefCell::new(Vec::with_capacity(64)),
             scopes: RefCell::new(Vec::with_capacity(16)),
@@ -122,6 +169,12 @@ impl NapiEnv {
             type_tags: RefCell::new(HashMap::new()),
             deferreds: RefCell::new(HashMap::new()),
             next_deferred_id: Cell::new(1),
+            async_works: RefCell::new(HashMap::new()),
+            next_async_work_id: Cell::new(1),
+            async_contexts: RefCell::new(HashMap::new()),
+            next_async_context_id: Cell::new(1),
+            callback_scope_depth: Cell::new(0),
+            tsfn_js: RefCell::new(HashMap::new()),
             finalizers: RefCell::new(Vec::new()),
             next_finalizer_id: Cell::new(1),
             posted_finalizers: RefCell::new(Vec::new()),
@@ -135,8 +188,18 @@ impl NapiEnv {
             instance_data: Cell::new((null_mut(), null_mut(), None)),
             cleanup_hooks: RefCell::new(Vec::new()),
             async_cleanup_hooks: RefCell::new(Vec::new()),
+            next_async_cleanup_id: Cell::new(1),
+            external_memory: Cell::new(0),
             shutting_down: Cell::new(false),
         }
+    }
+
+    pub(crate) fn add_active_ref(&self) {
+        self.active_ref_count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn sub_active_ref(&self) {
+        self.active_ref_count.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Returns a stable GC-heap address key for `obj` (always paired with `WeakJsObject::upgrade`
@@ -384,13 +447,43 @@ impl NapiEnv {
         true
     }
 
-    /// Runs cleanup hooks (LIFO) and instance-data finalizer when the isolate shuts down.
+    /// Drains completed async work, threadsafe function calls, and GC finalizers on the isolate
+    /// thread. Returns `true` if any work was dispatched.
+    pub(crate) fn poll(&self, context: &mut Context) -> bool {
+        let mut did_work = false;
+        if crate::async_work::drain_completed(self, context) {
+            did_work = true;
+        }
+        if crate::tsfn::drain_ready(self, context) {
+            did_work = true;
+        }
+        if self.run_finalizers(context) {
+            did_work = true;
+        }
+        did_work
+    }
+
+    /// Runs cleanup hooks (LIFO), aborts remaining TSFNs, and runs finalizers on shutdown.
     pub(crate) fn shutdown(&self, context: &mut Context) {
         if self.shutting_down.replace(true) {
             return;
         }
-        let env_ptr = std::ptr::from_ref(self).cast_mut();
-        // Run async cleanup hooks first, then sync cleanup hooks in LIFO order.
+        self.async_bridge.alive.store(false, Ordering::Release);
+        crate::tsfn::shutdown_env(self, context);
+        crate::async_work::shutdown_env(self);
+        self.run_cleanup_hooks();
+        self.drain_remaining_finalizers(context);
+        self.refs.borrow_mut().clear();
+        self.wraps.borrow_mut().clear();
+        self.type_tags.borrow_mut().clear();
+        self.deferreds.borrow_mut().clear();
+        self.async_works.borrow_mut().clear();
+        self.async_contexts.borrow_mut().clear();
+        self.tsfn_js.borrow_mut().clear();
+        self.handles.borrow_mut().clear();
+    }
+
+    fn run_cleanup_hooks(&self) {
         let async_hooks: Vec<AsyncCleanupHook> =
             std::mem::take(&mut *self.async_cleanup_hooks.borrow_mut());
         for hook in async_hooks.into_iter().rev() {
@@ -411,7 +504,10 @@ impl NapiEnv {
                 }));
             }
         }
-        // Drain any remaining finalizers on teardown.
+    }
+
+    fn drain_remaining_finalizers(&self, context: &mut Context) {
+        let env_ptr = std::ptr::from_ref(self).cast_mut();
         let remaining: Vec<PendingFinalizer> = std::mem::take(&mut *self.finalizers.borrow_mut());
         let posted: Vec<_> = std::mem::take(&mut *self.posted_finalizers.borrow_mut());
         self.enter_context(context, |_| {
@@ -439,11 +535,6 @@ impl NapiEnv {
                 }));
             }
         });
-        self.refs.borrow_mut().clear();
-        self.wraps.borrow_mut().clear();
-        self.type_tags.borrow_mut().clear();
-        self.deferreds.borrow_mut().clear();
-        self.handles.borrow_mut().clear();
     }
 }
 

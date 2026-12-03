@@ -118,6 +118,22 @@ typedef enum {
   napi_float16_array,
 } napi_typedarray_type;
 
+typedef enum {
+  napi_tsfn_release = 0,
+  napi_tsfn_abort = 1,
+} napi_threadsafe_function_release_mode;
+
+typedef enum {
+  napi_tsfn_nonblocking = 0,
+  napi_tsfn_blocking = 1,
+} napi_threadsafe_function_call_mode;
+
+typedef void (*napi_async_execute_callback)(napi_env env, void* data);
+typedef void (*napi_async_complete_callback)(napi_env env, napi_status status, void* data);
+typedef void (*napi_threadsafe_function_call_js)(napi_env env, napi_value js_callback, void* context, void* data);
+typedef void (*napi_cleanup_hook)(void* arg);
+typedef void (*napi_async_cleanup_hook)(napi_async_cleanup_hook_handle handle, void* data);
+
 typedef struct {
   const char* error_message;
   void* engine_reserved;
@@ -303,6 +319,28 @@ NAPI_SYM(napi_status, napi_create_bigint_words, (napi_env env, int sign_bit, siz
 NAPI_SYM(napi_status, napi_get_value_bigint_int64, (napi_env env, napi_value value, int64_t* result, bool* lossless))
 NAPI_SYM(napi_status, napi_get_value_bigint_uint64, (napi_env env, napi_value value, uint64_t* result, bool* lossless))
 NAPI_SYM(napi_status, napi_get_value_bigint_words, (napi_env env, napi_value value, int* sign_bit, size_t* word_count, uint64_t* words))
+NAPI_SYM(napi_status, napi_create_async_work, (napi_env env, napi_value async_resource, napi_value async_resource_name, napi_async_execute_callback execute, napi_async_complete_callback complete, void* data, napi_async_work* result))
+NAPI_SYM(napi_status, napi_delete_async_work, (napi_env env, napi_async_work work))
+NAPI_SYM(napi_status, napi_queue_async_work, (napi_env env, napi_async_work work))
+NAPI_SYM(napi_status, napi_cancel_async_work, (napi_env env, napi_async_work work))
+NAPI_SYM(napi_status, napi_async_init, (napi_env env, napi_value async_resource, napi_value async_resource_name, napi_async_context* result))
+NAPI_SYM(napi_status, napi_async_destroy, (napi_env env, napi_async_context async_context))
+NAPI_SYM(napi_status, napi_make_callback, (napi_env env, napi_async_context async_context, napi_value recv, napi_value func, size_t argc, const napi_value* argv, napi_value* result))
+NAPI_SYM(napi_status, napi_open_callback_scope, (napi_env env, napi_value resource_object, napi_async_context context, napi_callback_scope* result))
+NAPI_SYM(napi_status, napi_close_callback_scope, (napi_env env, napi_callback_scope scope))
+NAPI_SYM(napi_status, napi_create_threadsafe_function, (napi_env env, napi_value func, napi_value async_resource, napi_value async_resource_name, size_t max_queue_size, size_t initial_thread_count, void* thread_finalize_data, napi_finalize thread_finalize_cb, void* context, napi_threadsafe_function_call_js call_js_cb, napi_threadsafe_function* result))
+NAPI_SYM(napi_status, napi_get_threadsafe_function_context, (napi_threadsafe_function func, void** result))
+NAPI_SYM(napi_status, napi_call_threadsafe_function, (napi_threadsafe_function func, void* data, napi_threadsafe_function_call_mode is_blocking))
+NAPI_SYM(napi_status, napi_acquire_threadsafe_function, (napi_threadsafe_function func))
+NAPI_SYM(napi_status, napi_release_threadsafe_function, (napi_threadsafe_function func, napi_threadsafe_function_release_mode mode))
+NAPI_SYM(napi_status, napi_ref_threadsafe_function, (napi_env env, napi_threadsafe_function func))
+NAPI_SYM(napi_status, napi_unref_threadsafe_function, (napi_env env, napi_threadsafe_function func))
+NAPI_SYM(napi_status, napi_add_env_cleanup_hook, (napi_env env, napi_cleanup_hook fun, void* arg))
+NAPI_SYM(napi_status, napi_remove_env_cleanup_hook, (napi_env env, napi_cleanup_hook fun, void* arg))
+NAPI_SYM(napi_status, napi_add_async_cleanup_hook, (napi_env env, napi_async_cleanup_hook hook, void* arg, napi_async_cleanup_hook_handle* remove_handle))
+NAPI_SYM(napi_status, napi_remove_async_cleanup_hook, (napi_async_cleanup_hook_handle remove_handle))
+NAPI_SYM(napi_status, napi_adjust_external_memory, (napi_env env, int64_t change_in_bytes, int64_t* result))
+NAPI_SYM(napi_status, napi_get_uv_event_loop, (napi_env env, void** loop))
 
 #endif
 "#;
