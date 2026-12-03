@@ -63,8 +63,9 @@ struct Filler<'a> {
     stack: Vec<usize>,
 }
 
-/// The lines of `ifc` at a content width of `width`.
-pub(super) fn build(ifc: &Ifc, width: f32) -> InlineLayout {
+/// The lines of `ifc` at a content width of `width`; without `geometry`, only their boxes (see
+/// [`finish::all`]).
+pub(super) fn build(ifc: &Ifc, width: f32, geometry: bool) -> InlineLayout {
     let indent = ifc.root.indent.resolve(width);
     let mut filler = Filler {
         ifc,
@@ -85,7 +86,7 @@ pub(super) fn build(ifc: &Ifc, width: f32) -> InlineLayout {
         filler.place(chunk.clone(), next_fit);
     }
     let lines = filler.close();
-    finish::all(ifc, lines, width)
+    finish::all(ifc, lines, width, geometry)
 }
 
 impl Filler<'_> {
