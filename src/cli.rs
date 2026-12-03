@@ -46,6 +46,8 @@
 //! | `--no-warnings` | `process.emitWarning` writes nothing |
 //! | `--jitless` | hot functions stay interpreted, whatever `VERVE_JIT` says (Node's flag) |
 //! | `--expose-gc`, `--expose_gc` | `globalThis.gc()` runs a full collection now (V8's flag, which Node passes on) |
+//! | `--force-node-api-uncaught-exceptions-policy[=true\|false]`, `--no-force-node-api-uncaught-exceptions-policy` | an exception a native addon's thread-safe function leaves is uncaught even for an addon built for Node-API below 10, which otherwise only gets the DEP0168 warning (Node's flag) |
+//! | `--napi-modules` | accepted; nothing to change here (Node's no-op flag) |
 //! | `--code-cache=<dir>` | keep the compiled code of the modules loaded in `dir` between runs (also `VERVE_CODE_CACHE=<dir>`); signed with the user's own secret, see `Runtime::set_code_cache_dir_with_user_secret` |
 //! | `--no-code-cache` | keep no compiled code; without it, `verve run` keeps it in the user's own folder (`VERVE_CODE_CACHE=0` does the same) |
 //! | `--experimental-vm-modules`, `--no-addons` | accepted; nothing to change here |
@@ -92,6 +94,7 @@ flags: -A/--allow-all, --allow-read[=paths], --allow-fs-read=<path>, --allow-wri
        --allow-fs-write=<path>, --allow-net[=hosts], --allow-worker, --allow-child-process/--allow-run,
        --allow-addons, --no-addons, --permission, --use-env-proxy,
        --disable-proto=throw|delete, --stack-size=<KiB>, --no-warnings, --jitless, --expose-gc,
+       --force-node-api-uncaught-exceptions-policy[=true|false], --napi-modules,
        --code-cache=<dir>, --no-code-cache,
        --experimental-vm-modules, --max-old-space-size=<MiB>";
 
@@ -119,6 +122,9 @@ struct Options {
     jitless: bool,
     /// `--expose-gc`: a global `gc()` that collects at once.
     expose_gc: bool,
+    /// `--force-node-api-uncaught-exceptions-policy`: Node's policy for exceptions native
+    /// addons leave uncaught applies to addons built for Node-API below 10 too.
+    force_napi_uncaught_policy: bool,
     code_cache: Option<PathBuf>,
     /// `--no-code-cache`: no compiled code is kept, whatever the environment says.
     no_code_cache: bool,
@@ -295,6 +301,22 @@ fn parse(args: Vec<String>, node: bool) -> Result<Command, String> {
             "--no-warnings" => options.no_warnings = true,
             "--jitless" => options.jitless = true,
             "--expose-gc" | "--expose_gc" => options.expose_gc = true,
+            "--force-node-api-uncaught-exceptions-policy" => {
+                options.force_napi_uncaught_policy = match value.as_deref() {
+                    None | Some("true") => true,
+                    Some("false") => false,
+                    Some(other) => {
+                        return Err(format!(
+                            "--force-node-api-uncaught-exceptions-policy takes true or false, \
+                             not {other}"
+                        ));
+                    }
+                };
+            }
+            "--no-force-node-api-uncaught-exceptions-policy" => {
+                options.force_napi_uncaught_policy = false;
+            }
+            "--napi-modules" => {}
             "--code-cache" => {
                 options.code_cache = Some(PathBuf::from(needs_value("--code-cache")?))
             }
@@ -605,6 +627,7 @@ fn script(options: Options, argv0: String, embedder: Setup) -> i32 {
         eprintln!("verve: {}", crate::describe(context, &error));
         return 70;
     }
+    crate::addon::set_force_uncaught_exceptions_policy(options.force_napi_uncaught_policy);
     if options.expose_gc
         && let Err(error) = expose_gc(context)
     {
@@ -741,14 +764,17 @@ fn disable_proto(context: &mut Context, proto: Proto) -> JsResult<()> {
 }
 
 /// `--expose-gc`: `gc()` collects everything unreachable before it returns, so a test can watch a
-/// `WeakRef`, a `FinalizationRegistry` or a native addon's finalizer (which runs on the next turn of
-/// the event loop, as Node's do) without waiting for the allocator to decide.
+/// `WeakRef`, a `FinalizationRegistry` or a native addon's finalizer without waiting for the
+/// allocator to decide. A finalizer runs on the next turn of the event loop, as Node's do, except
+/// those Node calls from the collector itself (objects of addons built with `NAPI_EXPERIMENTAL`),
+/// which run before `gc()` returns.
 fn expose_gc(context: &mut Context) -> JsResult<()> {
     context.register_global_builtin_callable(
         js_string!("gc"),
         0,
-        boa_engine::NativeFunction::from_fn_ptr(|_, _, _| {
+        boa_engine::NativeFunction::from_fn_ptr(|_, _, context| {
             boa_gc::force_collect();
+            crate::addon::collected(context);
             Ok(JsValue::undefined())
         }),
     )

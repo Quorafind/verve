@@ -7,6 +7,11 @@ use std::ffi::{c_char, c_int, c_uint, c_void};
 
 pub const NAPI_VERSION: u32 = 10;
 pub const NAPI_AUTO_LENGTH: usize = usize::MAX;
+/// The API version of a module built with `NAPI_EXPERIMENTAL`.
+pub const NAPI_VERSION_EXPERIMENTAL: i32 = i32::MAX;
+/// The API version a module is held to when it names none, or one below it (Node's
+/// `NODE_API_DEFAULT_MODULE_API_VERSION`).
+pub const NODE_API_DEFAULT_MODULE_API_VERSION: i32 = 8;
 
 pub type napi_env = *mut crate::env::NapiEnv;
 pub type napi_value = *mut c_void;

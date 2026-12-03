@@ -6,7 +6,7 @@ use std::ffi::{c_char, c_void};
 use boa_engine::string::JsStrVariant;
 use boa_engine::{Context, JsString, JsValue, JsVariant};
 
-use crate::env::{napi_entry, napi_entry_no_cx, read_c_bytes, write_out};
+use crate::env::{napi_entry, napi_entry_basic, napi_entry_no_cx, read_c_bytes, write_out};
 use crate::sys::{
     NAPI_AUTO_LENGTH, NAPI_VERSION, napi_bigint, napi_boolean, napi_boolean_expected, napi_env,
     napi_escapable_handle_scope, napi_external, napi_function, napi_handle_scope, napi_invalid_arg,
@@ -31,7 +31,7 @@ static NODE_VERSION: SyncNodeVersion = SyncNodeVersion(napi_node_version {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_version(env: napi_env, result: *mut u32) -> napi_status {
-    napi_entry_no_cx(env, |_| {
+    napi_entry_basic(env, |_| {
         // SAFETY: `write_out` checks null before writing.
         unsafe { write_out(result, NAPI_VERSION) }
     })
@@ -42,7 +42,7 @@ pub unsafe extern "C" fn napi_get_node_version(
     env: napi_env,
     version: *mut *const napi_node_version,
 ) -> napi_status {
-    napi_entry_no_cx(env, |_| {
+    napi_entry_basic(env, |_| {
         // SAFETY: `NODE_VERSION` has `'static` lifetime; `write_out` checks null.
         unsafe { write_out(version, &raw const NODE_VERSION.0) }
     })

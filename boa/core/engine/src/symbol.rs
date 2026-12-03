@@ -319,6 +319,60 @@ impl JsSymbol {
     }
 }
 
+impl JsSymbol {
+    /// A weak handle to this symbol: it does not keep the symbol alive, and
+    /// [`WeakJsSymbol::upgrade`] gives the symbol back while something else still holds it.
+    /// Hosts that must hold a symbol weakly (Node-API's weak references) use it; a symbol in the
+    /// `Symbol.for` registry, or a well-known one, is always held.
+    #[inline]
+    #[must_use]
+    pub fn downgrade(&self) -> WeakJsSymbol {
+        match self.repr.unwrap() {
+            UnwrappedTagged::Ptr(ptr) => {
+                // SAFETY: the pointer came from an `Arc::into_raw` call and `self` keeps it
+                // alive; `ManuallyDrop` leaves its strong count as it was.
+                let arc = ManuallyDrop::new(unsafe { Arc::from_raw(ptr.as_ptr().cast_const()) });
+                WeakJsSymbol {
+                    inner: WeakSymbolInner::Shared(Arc::downgrade(&arc)),
+                }
+            }
+            UnwrappedTagged::Tag(_) => WeakJsSymbol {
+                inner: WeakSymbolInner::WellKnown(self.clone()),
+            },
+        }
+    }
+}
+
+/// A weak handle to a [`JsSymbol`], made by [`JsSymbol::downgrade`].
+#[derive(Debug, Clone)]
+pub struct WeakJsSymbol {
+    inner: WeakSymbolInner,
+}
+
+#[derive(Debug, Clone)]
+enum WeakSymbolInner {
+    /// A well-known symbol, which is never dropped.
+    WellKnown(JsSymbol),
+    /// A symbol made at run time, alive while any `JsSymbol` holds it.
+    Shared(std::sync::Weak<RawJsSymbol>),
+}
+
+impl WeakJsSymbol {
+    /// The symbol, if something still holds it.
+    #[inline]
+    #[must_use]
+    pub fn upgrade(&self) -> Option<JsSymbol> {
+        match &self.inner {
+            WeakSymbolInner::WellKnown(symbol) => Some(symbol.clone()),
+            WeakSymbolInner::Shared(weak) => weak.upgrade().map(|arc| JsSymbol {
+                // SAFETY: pointers returned by `Arc::into_raw` are non-null; the strong count
+                // taken by `upgrade` now belongs to the new `JsSymbol`.
+                repr: unsafe { Tagged::from_ptr(Arc::into_raw(arc).cast_mut()) },
+            }),
+        }
+    }
+}
+
 impl Clone for JsSymbol {
     fn clone(&self) -> Self {
         if let UnwrappedTagged::Ptr(ptr) = self.repr.unwrap() {

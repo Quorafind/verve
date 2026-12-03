@@ -18,6 +18,11 @@ always agree with one another.
   `delete_property_or_throw` throws — Node-API's `napi_delete_property` reports that outcome
   rather than throwing.
 
+- `boa_engine`, `symbol`: `JsSymbol::downgrade` makes a `WeakJsSymbol`, which does not keep the
+  symbol alive and gives it back (`upgrade`) while something else still holds it; a well-known
+  symbol, or one in the `Symbol.for` registry, is always held. Node-API's references hold a
+  symbol weakly when their count drops to 0, as V8's `CanBeHeldWeakly` allows.
+
 - `boa_engine`, `module`, `vm/opcode/call`: `ModuleLoader::prepare_import` runs before a
   dynamic import enters the job queue, so hosts can capture a blob URL before JavaScript revokes
   it. A preparation error rejects the import promise. `Module::load_link_evaluate_sync` loads

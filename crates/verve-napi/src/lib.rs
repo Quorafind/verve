@@ -22,7 +22,7 @@ use std::ffi::{c_int, c_void};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use boa_engine::object::builtins::JsArrayBuffer;
 use boa_engine::{Context, JsError, JsNativeError, JsObject, JsResult, JsValue, js_string};
@@ -90,23 +90,28 @@ impl NapiState {
             JsError::from_opaque(err.into())
         })?;
         let Some(register) = addon.register else {
-            let err = JsNativeError::error()
-                .with_message(format!(
-                    "Module '{}' has no N-API register function",
-                    path.display()
-                ))
-                .into_opaque(context);
-            let _ = err.set(
-                js_string!("code"),
-                js_string!("ERR_DLOPEN_FAILED"),
-                false,
-                context,
-            );
-            return Err(JsError::from_opaque(err.into()));
+            return Err(JsNativeError::error()
+                .with_message("Module has no declared entry point.")
+                .into());
         };
-        let filename = path.to_string_lossy().into_owned();
+        let filename = module_file_url(context, module, path);
+        // Node's `node_napi_env__::New`: a version below the default is raised to it, one above
+        // what this runtime supports (other than the experimental one) refuses the module.
+        let api_version = addon
+            .api_version
+            .max(sys::NODE_API_DEFAULT_MODULE_API_VERSION);
+        if api_version > sys::NAPI_VERSION as i32 && api_version != sys::NAPI_VERSION_EXPERIMENTAL {
+            return Err(JsNativeError::error()
+                .with_message(format!(
+                    "{filename} requires Node-API version {api_version}, but this version of \
+                     Node.js only supports version {} add-ons.",
+                    sys::NAPI_VERSION
+                ))
+                .into());
+        }
         let env_box = Box::pin(NapiEnv::new(
             filename,
+            api_version,
             Arc::clone(&self.host),
             Arc::clone(&self.active_refs),
         ));
@@ -159,6 +164,23 @@ impl NapiState {
         did_work
     }
 
+    /// Runs, right after a collection the script asked for (`gc()` with `--expose-gc`), the
+    /// finalizers Node calls from the collector: those of objects of modules built with
+    /// `NAPI_EXPERIMENTAL`. Other finalizers wait for [`NapiState::poll`], as in Node.
+    pub fn collected(&self, context: &mut Context) {
+        let ptrs: Vec<*mut NapiEnv> = self
+            .envs
+            .borrow()
+            .iter()
+            .map(|e| std::ptr::from_ref(e.as_ref().get_ref()).cast_mut())
+            .collect();
+        for ptr in ptrs {
+            // SAFETY: each env stays alive in `self.envs` until `shutdown`.
+            let env_ref = unsafe { &*ptr };
+            env_ref.collected(context);
+        }
+    }
+
     /// Returns `true` while any ref'd async work or threadsafe function keeps the isolate alive.
     #[must_use]
     pub fn has_active(&self) -> bool {
@@ -180,6 +202,88 @@ impl NapiState {
         }
         self.envs.borrow_mut().clear();
     }
+}
+
+/// Whether `--force-node-api-uncaught-exceptions-policy` is on: process-wide, as Node's option.
+static FORCE_UNCAUGHT_EXCEPTIONS_POLICY: AtomicBool = AtomicBool::new(false);
+
+/// Turns Node's `--force-node-api-uncaught-exceptions-policy` on or off: when on, an exception a
+/// thread-safe function's call or finalizer leaves is uncaught even for a module built for an
+/// API version below 10, which otherwise only gets the DEP0168 warning.
+pub fn set_force_uncaught_exceptions_policy(on: bool) {
+    FORCE_UNCAUGHT_EXCEPTIONS_POLICY.store(on, Ordering::Relaxed);
+}
+
+/// Whether [`set_force_uncaught_exceptions_policy`] turned the policy on.
+pub(crate) fn force_uncaught_exceptions_policy() -> bool {
+    FORCE_UNCAUGHT_EXCEPTIONS_POLICY.load(Ordering::Relaxed)
+}
+
+/// The module's file name as Node gives it to the module (`node_api_get_module_file_name`): the
+/// `file://` URL of `module.filename`. Where Node has no `filename` (a bare object given to
+/// `process.dlopen`) it gives `""`; the path the module was loaded from is used instead.
+fn module_file_url(context: &mut Context, module: &JsObject, path: &Path) -> String {
+    let filename = module
+        .get(js_string!("filename"), context)
+        .ok()
+        .and_then(|v| v.as_string().map(|s| s.to_std_string_lossy()))
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    file_url(&filename)
+}
+
+/// The `file://` URL of a path as Node's `node::url::FromFilePath` (ada's `href_from_file`)
+/// makes it: tabs and newlines dropped, `\` separating segments as `/` does, `.` and `..`
+/// segments resolved (a drive letter stays), and bytes outside the URL path set
+/// percent-encoded, `%` among them.
+pub(crate) fn file_url(path: &str) -> String {
+    let cleaned: String = path
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let rest = cleaned.strip_prefix(['/', '\\']).unwrap_or(&cleaned);
+    let parts: Vec<&str> = rest.split(['/', '\\']).collect();
+    let mut segments: Vec<String> = Vec::with_capacity(parts.len());
+    for (i, part) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        match *part {
+            "." => {}
+            ".." => {
+                let drive = segments.len() == 1 && is_drive_letter(&segments[0]);
+                if !drive {
+                    segments.pop();
+                }
+            }
+            _ => {
+                segments.push(percent_encode_path(part));
+                continue;
+            }
+        }
+        if last {
+            segments.push(String::new());
+        }
+    }
+    format!("file:///{}", segments.join("/"))
+}
+
+/// Whether a path segment is a Windows drive letter (`C:`).
+fn is_drive_letter(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// A path segment with the bytes of the URL path percent-encode set (C0 controls, space, `"`,
+/// `#`, `<`, `>`, `?`, `` ` ``, `{`, `}`, non-ASCII) and `%` itself encoded.
+fn percent_encode_path(segment: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(segment.len());
+    for &b in segment.as_bytes() {
+        if b <= 0x20 || b >= 0x7F || b"\"#<>?`{}%".contains(&b) {
+            let _ = write!(out, "%{b:02X}");
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    out
 }
 
 /// Keeps all exported `napi_*` / `node_api_*` symbols referenced so linkers pulling from the
@@ -378,5 +482,20 @@ mod tests {
     #[test]
     fn force_link_exports_table_is_intact() {
         force_link_symbols();
+    }
+
+    /// A15: the module file name is a `file://` URL as Node's `FromFilePath` makes it.
+    #[test]
+    fn file_url_matches_node() {
+        assert_eq!(file_url(r"E:\a\b c\m.node"), "file:///E:/a/b%20c/m.node");
+        assert_eq!(
+            file_url("/home/u/100%/x#y.node"),
+            "file:///home/u/100%25/x%23y.node"
+        );
+        assert_eq!(file_url(r"C:\a\.\b\..\m.node"), "file:///C:/a/m.node");
+        assert_eq!(file_url("/a/b/.."), "file:///a/");
+        assert_eq!(file_url(r"D:\..\m.node"), "file:///D:/m.node");
+        assert_eq!(file_url("/tmp/\u{e9}.node"), "file:///tmp/%C3%A9.node");
+        assert_eq!(file_url(""), "file:///");
     }
 }

@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -143,18 +144,127 @@ static napi_value class_null_name(napi_env env, napi_callback_info info) {
                                  NULL, &cls));
 }
 
+/* References: `ref_weak` keeps a count-0 reference in a slot and answers the slot. */
+static napi_ref refs[16];
+static int refs_used = 0;
+
+static napi_value ref_weak(napi_env env, napi_callback_info info) {
+  napi_value out;
+  int i = refs_used++;
+  NAPI_CALL(napi_create_reference, env, arg0(env, info), 0, &refs[i]);
+  NAPI_CALL(napi_create_int32, env, i, &out);
+  return out;
+}
+
+static napi_value ref_value(napi_env env, napi_callback_info info) {
+  int32_t i = 0;
+  napi_value out = NULL;
+  NAPI_CALL(napi_get_value_int32, env, arg0(env, info), &i);
+  NAPI_CALL(napi_get_reference_value, env, refs[i], &out);
+  return out;
+}
+
+static napi_value ref_strong(napi_env env, napi_callback_info info) {
+  napi_ref r;
+  napi_status st = NAPI_CALL(napi_create_reference, env, arg0(env, info), 1, &r);
+  if (st == napi_ok) NAPI_CALL(napi_delete_reference, env, r);
+  return describe(env, st);
+}
+
+/* Finalizers. */
+static int finalized = 0, posted = 0;
+
+static void throwing_fin(napi_env env, void* data, void* hint) {
+  (void)data; (void)hint;
+  NAPI_CALL(napi_throw_error, env, NULL, "finalizer error");
+}
+
+static napi_value external_throwing(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value ext;
+  NAPI_CALL(napi_create_external, env, NULL, throwing_fin, NULL, &ext);
+  return NULL;
+}
+
+static void posted_fin(napi_env env, void* data, void* hint) {
+  (void)env; (void)data; (void)hint;
+  posted++;
+}
+
+/* Only calls a finalizer running from the collector may make. */
+static void counting_fin(napi_env env, void* data, void* hint) {
+  void* inst = NULL;
+  (void)data; (void)hint;
+  NAPI_CALL(napi_get_instance_data, env, &inst);
+  finalized++;
+  NAPI_CALL(node_api_post_finalizer, env, posted_fin, NULL, NULL);
+}
+
+static napi_value add_counting_finalizer(napi_env env, napi_callback_info info) {
+  NAPI_CALL(napi_add_finalizer, env, arg0(env, info), NULL, counting_fin, NULL, NULL);
+  return NULL;
+}
+
+static void js_fin(napi_env env, void* data, void* hint) {
+  napi_value obj;
+  (void)data; (void)hint;
+  NAPI_CALL(napi_create_object, env, &obj);
+}
+
+static napi_value add_js_finalizer(napi_env env, napi_callback_info info) {
+  NAPI_CALL(napi_add_finalizer, env, arg0(env, info), NULL, js_fin, NULL, NULL);
+  return NULL;
+}
+
+static napi_value finalizer_counts(napi_env env, napi_callback_info info) {
+  char buf[32];
+  napi_value out;
+  (void)info;
+  snprintf(buf, sizeof buf, "%d|%d", finalized, posted);
+  NAPI_CALL(napi_create_string_utf8, env, buf, NAPI_AUTO_LENGTH, &out);
+  return out;
+}
+
+static napi_value file_name(napi_env env, napi_callback_info info) {
+  const char* name = NULL;
+  napi_value out;
+  (void)info;
+  NAPI_CALL(node_api_get_module_file_name, env, &name);
+  NAPI_CALL(napi_create_string_utf8, env, name, NAPI_AUTO_LENGTH, &out);
+  return out;
+}
+
+NAPI_SYM(void, napi_fatal_error, (const char* location, size_t location_len, const char* message, size_t message_len))
+
+static napi_value fatal(napi_env env, napi_callback_info info) {
+  (void)env; (void)info;
+  NAPI_CALL(napi_fatal_error, "test_fatal::Test", NAPI_AUTO_LENGTH, "fatal message", NAPI_AUTO_LENGTH);
+  return NULL;
+}
+
 #define FN(name) { #name, NULL, name, NULL, NULL, NULL, napi_default, NULL }
 
 NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   napi_property_descriptor props[] = {
     FN(null_result), FN(wrap_twice), FN(fail_number), FN(code_on_entry),
     FN(has_own), FN(delete_prop), FN(int64_of), FN(bigint_too_big), FN(bigint_too_long),
-    FN(array_size_max), FN(class_null_name),
+    FN(array_size_max), FN(class_null_name), FN(ref_weak), FN(ref_value), FN(ref_strong),
+    FN(external_throwing), FN(add_counting_finalizer), FN(add_js_finalizer),
+    FN(finalizer_counts), FN(file_name), FN(fatal),
   };
   NAPI_CALL(napi_define_properties, env, exports, sizeof(props) / sizeof(props[0]), props);
   return exports;
 }
+
+#ifdef CONF_API_VERSION
+NAPI_EXPORT int32_t node_api_module_get_api_version_v1(void) { return CONF_API_VERSION; }
+#endif
 "#;
+
+/// The line that builds the addon for Node-API 10 (`node_api_module_get_api_version_v1`).
+const API_10: &str = "#define CONF_API_VERSION 10";
+/// The line that builds the addon as `NAPI_EXPERIMENTAL` does (`NAPI_VERSION_EXPERIMENTAL`).
+const EXPERIMENTAL: &str = "#define CONF_API_VERSION 2147483647";
 
 /// The host: what a finalizer or callback leaves uncaught is kept in `globalThis.reported`.
 fn make_state() -> NapiState {
@@ -197,14 +307,25 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-/// A realm with the addon at `globalThis.addon` and an empty `globalThis.reported`.
-fn load(state: &NapiState, path: &std::path::Path) -> Context {
-    let mut context = Context::default();
+/// A `module` object with an empty `exports`, and `filename` when one is given.
+fn module_object(context: &mut Context, filename: Option<&str>) -> (JsObject, JsObject) {
     let module = JsObject::with_object_proto(context.intrinsics());
     let exports = JsObject::with_object_proto(context.intrinsics());
     module
-        .set(js_string!("exports"), exports.clone(), false, &mut context)
+        .set(js_string!("exports"), exports.clone(), false, context)
         .expect("set exports");
+    if let Some(filename) = filename {
+        module
+            .set(js_string!("filename"), js_string!(filename), false, context)
+            .expect("set filename");
+    }
+    (module, exports)
+}
+
+/// A realm with the addon at `globalThis.addon` and an empty `globalThis.reported`.
+fn load(state: &NapiState, path: &Path, filename: Option<&str>) -> Context {
+    let mut context = Context::default();
+    let (module, exports) = module_object(&mut context, filename);
     state
         .load_addon(&mut context, path, &module, &exports, 0)
         .expect("load conformance addon");
@@ -232,22 +353,75 @@ fn eval_str(context: &mut Context, code: &str) -> String {
         .to_std_string_escaped()
 }
 
-/// Builds the addon once per test into a folder of its own and loads it into a fresh realm.
-fn with_addon(tag: &str, test: impl FnOnce(&NapiState, &mut Context)) {
+/// Builds the addon once per test into a folder of its own, with `config` (a `#define` line)
+/// before the source, and loads it into a fresh realm.
+fn with_addon(tag: &str, config: Option<&str>, test: impl FnOnce(&NapiState, &mut Context)) {
     let dir = temp_dir(tag);
-    let path = common::compile_addon(&dir, "conformance", ADDON_C);
+    let source = format!("{}\n{ADDON_C}", config.unwrap_or_default());
+    let path = common::compile_addon(&dir, "conformance", &source);
     let state = make_state();
-    let mut context = load(&state, &path);
+    let mut context = load(&state, &path, None);
     test(&state, &mut context);
     state.shutdown(&mut context);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What loading `source` fails with: `code|message` of the error.
+fn load_error(tag: &str, source: &str) -> String {
+    let dir = temp_dir(tag);
+    let path = common::compile_addon(&dir, "broken", source);
+    let state = make_state();
+    let mut context = Context::default();
+    let (module, exports) = module_object(&mut context, None);
+    let err = state
+        .load_addon(&mut context, &path, &module, &exports, 0)
+        .expect_err("the module should not load");
+    let err = err.into_opaque(&mut context).expect("opaque error");
+    let obj = err.as_object().expect("an Error object");
+    let mut field = |name| {
+        obj.get(js_string!(name), &mut context)
+            .expect("get")
+            .to_string(&mut context)
+            .expect("to_string")
+            .to_std_string_escaped()
+    };
+    let out = format!("{}|{}", field("code"), field("message"));
+    let _ = std::fs::remove_dir_all(&dir);
+    out.replace(&*path.display().to_string(), "<path>")
+}
+
+const CHILD_VAR: &str = "VERVE_NAPI_CONFORMANCE_CHILD";
+
+/// Runs a scenario that ends the process in a child copy of this test binary
+/// ([`fatal_child`]); answers its exit code and what it wrote to stderr.
+fn run_child(scenario: &str) -> (Option<i32>, String) {
+    let exe = std::env::current_exe().expect("test binary");
+    let out = std::process::Command::new(exe)
+        .args(["fatal_child", "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD_VAR, scenario)
+        .output()
+        .expect("spawn child");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Whether a child ended as Node's `ABORT()` ends a process: exit code 134 on Windows, SIGABRT
+/// elsewhere.
+fn aborted(code: Option<i32>) -> bool {
+    if cfg!(windows) {
+        code == Some(134)
+    } else {
+        code.is_none()
+    }
 }
 
 /// A1: a failure returned for a bad argument is the last error, with Node's message for it;
 /// A2: module code finds no last error left from an earlier call when it is entered.
 #[test]
 fn last_error_is_recorded_and_cleared_on_entry() {
-    with_addon("last-error", |_, cx| {
+    with_addon("last-error", None, |_, cx| {
         assert_eq!(eval_str(cx, "addon.null_result()"), "1|1|Invalid argument");
         assert_eq!(eval_str(cx, "addon.wrap_twice({})"), "1|1|Invalid argument");
         assert_eq!(
@@ -264,7 +438,7 @@ fn last_error_is_recorded_and_cleared_on_entry() {
 /// A3: `napi_has_own_property` takes a name (string or symbol) and never coerces the key.
 #[test]
 fn has_own_property_wants_a_name() {
-    with_addon("has-own", |_, cx| {
+    with_addon("has-own", None, |_, cx| {
         assert_eq!(
             eval_str(cx, "addon.has_own({ 1: 1 }, 1)"),
             "4|4|A string or symbol was expected"
@@ -284,7 +458,7 @@ fn has_own_property_wants_a_name() {
 /// A4: `napi_delete_property` answers `false` for a property that cannot be deleted.
 #[test]
 fn delete_property_answers_false_when_it_cannot_delete() {
-    with_addon("delete", |_, cx| {
+    with_addon("delete", None, |_, cx| {
         assert_eq!(
             eval_str(
                 cx,
@@ -306,11 +480,12 @@ fn delete_property_answers_false_when_it_cannot_delete() {
 /// A7: `napi_get_value_int64` answers 0 for every non-finite number, and saturates finite ones.
 #[test]
 fn int64_of_infinity_is_zero() {
-    with_addon("int64", |_, cx| {
+    with_addon("int64", None, |_, cx| {
         assert_eq!(
             eval_str(
                 cx,
-                "[Infinity, -Infinity, NaN, 1e300, -1e300, -3.7]                  .map(addon.int64_of).join('|')"
+                "[Infinity, -Infinity, NaN, 1e300, -1e300, -3.7] \
+                 .map(addon.int64_of).join('|')"
             ),
             "0|0|0|9223372036854775807|-9223372036854775808|-3"
         );
@@ -320,7 +495,7 @@ fn int64_of_infinity_is_zero() {
 /// A8: `napi_create_bigint_words` bounds `word_count` before it reads a word.
 #[test]
 fn bigint_words_bound_the_word_count() {
-    with_addon("bigint-words", |_, cx| {
+    with_addon("bigint-words", None, |_, cx| {
         assert_eq!(
             eval_str(cx, "addon.bigint_too_big()"),
             "1|1|Invalid argument"
@@ -328,7 +503,8 @@ fn bigint_words_bound_the_word_count() {
         assert_eq!(
             eval_str(
                 cx,
-                "try { addon.bigint_too_long(); 'no throw' }                  catch (e) { `${e.name}: ${e.message}` }"
+                "try { addon.bigint_too_long(); 'no throw' } \
+                 catch (e) { `${e.name}: ${e.message}` }"
             ),
             "RangeError: Maximum BigInt size exceeded"
         );
@@ -339,7 +515,7 @@ fn bigint_words_bound_the_word_count() {
 /// A10: `napi_define_class` refuses a NULL name.
 #[test]
 fn array_length_and_class_name_follow_node() {
-    with_addon("array-class", |_, cx| {
+    with_addon("array-class", None, |_, cx| {
         assert_eq!(
             eval_str(
                 cx,
@@ -352,4 +528,207 @@ fn array_length_and_class_name_follow_node() {
             "1|1|Invalid argument"
         );
     });
+}
+
+/// A11: a reference with no count left holds a symbol weakly, as an object: it reads the symbol
+/// while something holds it (always for a registered or well-known one), nothing after.
+#[test]
+fn weak_references_hold_symbols() {
+    with_addon("weak-symbol", Some(API_10), |_, cx| {
+        eval_str(
+            cx,
+            "globalThis.kept = Symbol('kept'); \
+             globalThis.slots = [addon.ref_weak(kept), addon.ref_weak(Symbol.for('registered')), \
+             addon.ref_weak(Symbol('dropped')), addon.ref_weak(Symbol.iterator)];",
+        );
+        boa_gc::force_collect();
+        assert_eq!(
+            eval_str(
+                cx,
+                "const [a, b, c, d] = slots; [addon.ref_value(a) === kept, \
+                 addon.ref_value(b) === Symbol.for('registered'), typeof addon.ref_value(c), \
+                 addon.ref_value(d) === Symbol.iterator].join('|')"
+            ),
+            "true|true|undefined|true"
+        );
+    });
+}
+
+/// A17: a module built for an API version below 10 may refer only to objects, functions and
+/// symbols; from 10 on any value.
+#[test]
+fn references_follow_the_module_api_version() {
+    with_addon("ref-v8", None, |_, cx| {
+        assert_eq!(eval_str(cx, "addon.ref_strong(1)"), "1|1|Invalid argument");
+        assert_eq!(
+            eval_str(cx, "addon.ref_strong('s')"),
+            "1|1|Invalid argument"
+        );
+        assert_eq!(eval_str(cx, "addon.ref_strong(Symbol())"), "0|0|(null)");
+        assert_eq!(eval_str(cx, "addon.ref_strong(() => 1)"), "0|0|(null)");
+    });
+    with_addon("ref-v10", Some(API_10), |_, cx| {
+        assert_eq!(eval_str(cx, "addon.ref_strong(1)"), "0|0|(null)");
+        assert_eq!(eval_str(cx, "addon.ref_strong(undefined)"), "0|0|(null)");
+    });
+}
+
+/// A6: what a finalizer throws is reported as uncaught, as Node's `CallFinalizer` does.
+#[test]
+fn finalizer_exceptions_are_uncaught() {
+    with_addon("fin-throw", None, |state, cx| {
+        eval_str(cx, "addon.external_throwing()");
+        boa_gc::force_collect();
+        state.poll(cx);
+        assert_eq!(
+            eval_str(cx, "reported.map((e) => e.message).join()"),
+            "finalizer error"
+        );
+    });
+}
+
+/// A5: an experimental module's object finalizers run when the collection the script asked for
+/// ends, before the event loop turns; what they post waits for the loop.
+#[test]
+fn experimental_finalizers_run_at_collection() {
+    with_addon("fin-gc", Some(EXPERIMENTAL), |state, cx| {
+        eval_str(cx, "addon.add_counting_finalizer({})");
+        boa_gc::force_collect();
+        state.collected(cx);
+        assert_eq!(eval_str(cx, "addon.finalizer_counts()"), "1|0");
+        state.poll(cx);
+        assert_eq!(eval_str(cx, "addon.finalizer_counts()"), "1|1");
+    });
+    // A module built for a released version keeps its finalizers for the event loop.
+    with_addon("fin-loop", Some(API_10), |state, cx| {
+        eval_str(cx, "addon.add_counting_finalizer({})");
+        boa_gc::force_collect();
+        state.collected(cx);
+        assert_eq!(eval_str(cx, "addon.finalizer_counts()"), "0|0");
+        state.poll(cx);
+        assert_eq!(eval_str(cx, "addon.finalizer_counts()"), "1|0");
+    });
+}
+
+/// A15: the module file name is the `file://` URL of `module.filename`.
+#[test]
+fn module_file_name_is_a_file_url() {
+    with_addon("file-name", None, |_, cx| {
+        assert_eq!(
+            eval_str(
+                cx,
+                "const f = addon.file_name(); \
+                 `${f.startsWith('file:///')}|${f.endsWith('/conformance.node')}|${f.includes('\\\\')}`"
+            ),
+            "true|true|false"
+        );
+    });
+    let dir = temp_dir("file-name-module");
+    let path = common::compile_addon(&dir, "conformance", ADDON_C);
+    let state = make_state();
+    let mut context = load(&state, &path, Some(r"C:\some dir\50%\m.node"));
+    assert_eq!(
+        eval_str(&mut context, "addon.file_name()"),
+        "file:///C:/some%20dir/50%25/m.node"
+    );
+    state.shutdown(&mut context);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const NULL_INIT_C: &str = r#"
+#include "verve_napi_test.h"
+static napi_module null_mod = { 1, 0, __FILE__, NULL, "null_init", NULL, {0} };
+#ifdef _WIN32
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
+  (void)h; (void)r;
+  if (reason == DLL_PROCESS_ATTACH) NAPI_CALL(napi_module_register, &null_mod);
+  return TRUE;
+}
+#else
+__attribute__((constructor)) static void register_null(void) {
+  NAPI_CALL(napi_module_register, &null_mod);
+}
+#endif
+"#;
+
+const NO_REGISTRATION_C: &str = r#"
+#include "verve_napi_test.h"
+NAPI_EXPORT int not_an_addon = 1;
+"#;
+
+const TOO_NEW_C: &str = r#"
+#include "verve_napi_test.h"
+NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+  (void)env;
+  return exports;
+}
+NAPI_EXPORT int32_t node_api_module_get_api_version_v1(void) { return 11; }
+"#;
+
+/// A16, A17: a module with no entry point, one that never registers, and one built for a later
+/// API version fail with Node's errors.
+#[test]
+fn modules_that_cannot_load_fail_as_in_node() {
+    assert_eq!(
+        load_error("null-init", NULL_INIT_C),
+        "undefined|Module has no declared entry point."
+    );
+    assert_eq!(
+        load_error("no-register", NO_REGISTRATION_C),
+        "ERR_DLOPEN_FAILED|Module did not self-register: '<path>'."
+    );
+    let too_new = load_error("too-new", TOO_NEW_C);
+    assert!(
+        too_new.starts_with("undefined|file:///")
+            && too_new.ends_with(
+                "/broken.node requires Node-API version 11, but this version of Node.js only \
+                 supports version 10 add-ons."
+            ),
+        "{too_new}"
+    );
+}
+
+/// The child side of [`run_child`]: a scenario that ends the process. Does nothing in a normal
+/// test run.
+#[test]
+fn fatal_child() {
+    let Ok(scenario) = std::env::var(CHILD_VAR) else {
+        return;
+    };
+    match scenario.as_str() {
+        "fatal_error" => with_addon("child-fatal", None, |_, cx| {
+            eval_str(cx, "addon.fatal()");
+        }),
+        "gc_access" => with_addon("child-gc", Some(EXPERIMENTAL), |state, cx| {
+            eval_str(cx, "addon.add_js_finalizer({})");
+            boa_gc::force_collect();
+            state.collected(cx);
+        }),
+        _ => {}
+    }
+    panic!("the scenario {scenario} should have ended the process");
+}
+
+/// A14: `napi_fatal_error` prints Node's `FATAL ERROR: <location> <message>` and aborts as Node
+/// does (exit code 134 on Windows).
+#[test]
+fn fatal_error_prints_node_text_and_aborts() {
+    let (code, stderr) = run_child("fatal_error");
+    assert!(aborted(code), "exit code {code:?}, stderr: {stderr}");
+    assert!(
+        stderr.contains("FATAL ERROR: test_fatal::Test fatal message"),
+        "{stderr}"
+    );
+}
+
+/// A5: a finalizer an experimental module runs from the collector may not call into the
+/// engine; doing so is Node's fatal error.
+#[test]
+fn gc_finalizer_calling_the_engine_is_fatal() {
+    let (code, stderr) = run_child("gc_access");
+    assert!(aborted(code), "exit code {code:?}, stderr: {stderr}");
+    assert!(
+        stderr.contains("FATAL ERROR: Finalizer is calling a function that may affect GC state."),
+        "{stderr}"
+    );
 }

@@ -5,7 +5,7 @@ use std::ffi::{c_char, c_void};
 
 use boa_engine::{JsString, JsValue, js_string};
 
-use crate::env::{napi_entry, napi_entry_no_cx, read_c_bytes, write_out};
+use crate::env::{napi_entry, napi_entry_basic, napi_entry_no_cx, read_c_bytes, write_out};
 use crate::sys::{
     NAPI_AUTO_LENGTH, napi_env, napi_finalize, napi_invalid_arg, napi_ok, napi_status, napi_value,
 };
@@ -115,7 +115,7 @@ pub unsafe extern "C" fn node_api_post_finalizer(
     finalize_data: *mut c_void,
     finalize_hint: *mut c_void,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         if finalize_cb.is_none() {
             return napi_invalid_arg;
         }
@@ -212,7 +212,7 @@ pub unsafe extern "C" fn node_api_get_module_file_name(
     env: napi_env,
     result: *mut *const c_char,
 ) -> napi_status {
-    napi_entry_no_cx(env, |e| {
+    napi_entry_basic(env, |e| {
         // SAFETY: `e.module_filename` is owned by the pinned `NapiEnv` for the isolate's lifetime.
         unsafe { write_out(result, e.module_filename.as_ptr()) }
     })

@@ -13,14 +13,16 @@ use std::thread::ThreadId;
 
 use boa_engine::builtins::promise::ResolvingFunctions;
 use boa_engine::object::WeakJsObject;
-use boa_engine::{Context, JsError, JsObject, JsValue};
+use boa_engine::symbol::WeakJsSymbol;
+use boa_engine::{Context, JsError, JsObject, JsValue, js_string};
 
 use crate::HostCallbacks;
 use crate::async_work::{AsyncWorkInner, CompletedWork};
 use crate::sys::{
-    napi_async_cleanup_hook, napi_cleanup_hook, napi_env, napi_extended_error_info, napi_finalize,
-    napi_generic_failure, napi_handle_scope_mismatch, napi_invalid_arg, napi_ok,
-    napi_pending_exception, napi_ref, napi_status, napi_type_tag, napi_value,
+    NAPI_VERSION_EXPERIMENTAL, napi_async_cleanup_hook, napi_cleanup_hook, napi_env,
+    napi_extended_error_info, napi_finalize, napi_generic_failure, napi_handle_scope_mismatch,
+    napi_invalid_arg, napi_ok, napi_pending_exception, napi_ref, napi_status, napi_type_tag,
+    napi_value,
 };
 
 /// A handle-scope frame recording where its slots begin in `NapiEnv::handles`.
@@ -38,11 +40,45 @@ pub(crate) struct CallbackFrame {
     pub(crate) data: *mut c_void,
 }
 
-/// Entry in `NapiEnv::refs`: strong while `count > 0`, weak (`WeakJsObject`) when `count == 0`.
+/// Entry in `NapiEnv::refs`: strong while `count > 0`, weak when `count == 0` and the value can
+/// be held weakly, dead otherwise (V8 resets the handle of a primitive then).
 pub(crate) enum RefSlot {
     Strong { value: JsValue, count: u32 },
-    WeakObject { weak: WeakJsObject },
+    Weak(WeakValue),
     Dead,
+}
+
+/// A value held without keeping it alive: an object or a symbol, what V8's `CanBeHeldWeakly`
+/// allows.
+pub(crate) enum WeakValue {
+    Object(WeakJsObject),
+    Symbol(WeakJsSymbol),
+}
+
+impl WeakValue {
+    /// A weak hold on `value`, or `None` for a value that cannot be held weakly.
+    pub(crate) fn of(value: &JsValue) -> Option<Self> {
+        if let Some(obj) = value.as_object() {
+            Some(Self::Object(obj.downgrade()))
+        } else {
+            value.as_symbol().map(|sym| Self::Symbol(sym.downgrade()))
+        }
+    }
+
+    /// The value, while something else still holds it.
+    pub(crate) fn upgrade(&self) -> Option<JsValue> {
+        match self {
+            Self::Object(weak) => weak.upgrade().map(JsValue::from),
+            Self::Symbol(weak) => weak.upgrade().map(JsValue::from),
+        }
+    }
+}
+
+impl RefSlot {
+    /// The slot a reference whose count has dropped to 0 keeps for `value`.
+    pub(crate) fn weak(value: &JsValue) -> Self {
+        WeakValue::of(value).map_or(Self::Dead, Self::Weak)
+    }
 }
 
 /// Native pointer attached to a JS object via `napi_wrap`.
@@ -58,13 +94,17 @@ pub(crate) struct TypeTagEntry {
     pub(crate) tag: napi_type_tag,
 }
 
-/// Queued finalizer waiting for the event loop turn after GC (never invoked inside GC).
+/// Finalizer of an object, run once the collector has taken the object.
 pub(crate) struct PendingFinalizer {
     pub(crate) id: u64,
     pub(crate) weak: WeakJsObject,
     pub(crate) data: *mut c_void,
     pub(crate) hint: *mut c_void,
     pub(crate) cb: napi_finalize,
+    /// Whether the finalizer belongs to the object itself (`napi_wrap`, `napi_add_finalizer`,
+    /// `napi_create_external`), which Node runs from the collector for an experimental module,
+    /// rather than to memory behind it (external buffers), which Node always frees later.
+    pub(crate) from_gc: bool,
 }
 
 /// Deferred cleanup hook registered by `napi_add_env_cleanup_hook`.
@@ -116,6 +156,12 @@ pub struct NapiEnv {
     pub(crate) thread_id: ThreadId,
     pub(crate) module_filename: CString,
     pub(crate) host: Arc<HostCallbacks>,
+    /// The Node-API version the module was built for, at least 8, or
+    /// `NAPI_VERSION_EXPERIMENTAL`: it decides which of Node's rules for older modules apply.
+    pub(crate) api_version: i32,
+    /// Set while finalizers run as if from the collector (an experimental module's object
+    /// finalizers): a call that may affect GC state is then a fatal error, as in Node.
+    pub(crate) in_gc_finalizer: Cell<bool>,
     pub(crate) active_ref_count: Arc<AtomicUsize>,
     pub(crate) async_bridge: Arc<EnvAsyncBridge>,
     pub(crate) cx: Cell<*mut Context>,
@@ -157,6 +203,7 @@ pub struct NapiEnv {
 impl NapiEnv {
     pub(crate) fn new(
         module_filename: String,
+        api_version: i32,
         host: Arc<HostCallbacks>,
         active_ref_count: Arc<AtomicUsize>,
     ) -> Self {
@@ -171,6 +218,8 @@ impl NapiEnv {
             thread_id: std::thread::current().id(),
             module_filename,
             host,
+            api_version,
+            in_gc_finalizer: Cell::new(false),
             active_ref_count,
             async_bridge,
             cx: Cell::new(null_mut()),
@@ -224,13 +273,15 @@ impl NapiEnv {
         std::ptr::from_ref(obj.as_ref()).cast::<()>() as usize
     }
 
-    /// Registers a weak object finalizer to run on the isolate event loop after GC.
+    /// Registers a finalizer to run once the collector has taken `obj`; `from_gc` as in
+    /// [`PendingFinalizer::from_gc`].
     pub(crate) fn register_finalizer(
         &self,
         obj: &JsObject,
         data: *mut c_void,
         hint: *mut c_void,
         cb: napi_finalize,
+        from_gc: bool,
     ) -> u64 {
         let id = self.next_finalizer_id.get();
         self.next_finalizer_id.set(id.wrapping_add(1));
@@ -240,6 +291,7 @@ impl NapiEnv {
             data,
             hint,
             cb,
+            from_gc,
         });
         id
     }
@@ -258,12 +310,8 @@ impl NapiEnv {
                 value,
                 count: initial_refcount,
             }
-        } else if let Some(obj) = value.as_object() {
-            RefSlot::WeakObject {
-                weak: obj.downgrade(),
-            }
         } else {
-            RefSlot::Dead
+            RefSlot::weak(&value)
         };
         self.refs.borrow_mut().insert(id, slot);
         id as napi_ref
@@ -455,44 +503,137 @@ impl NapiEnv {
         self.set_last_error(napi_pending_exception)
     }
 
+    /// Whether the module was built with `NAPI_EXPERIMENTAL`.
+    pub(crate) fn is_experimental(&self) -> bool {
+        self.api_version == NAPI_VERSION_EXPERIMENTAL
+    }
+
+    /// Node's `CheckGCAccess`: a call that may affect GC state, made by a finalizer that runs
+    /// as if from the collector, ends the process.
+    pub(crate) fn check_gc_access(&self) {
+        if self.is_experimental() && self.in_gc_finalizer.get() {
+            crate::errors::fatal(
+                None,
+                "Finalizer is calling a function that may affect GC state.\n\
+                 The finalizers are run directly from GC and must not affect GC state.\n\
+                 Use `node_api_post_finalizer` from inside of the finalizer to work around this \
+                 issue.\nIt schedules the call as a new task in the event loop.",
+            );
+        }
+    }
+
+    /// Hands an exception module code left uncaught to the host, under Node's policy
+    /// (`CallbackIntoModule`): for a module built for an API version below 10, an exception from
+    /// a callback that does not `enforce` the policy (a thread-safe function's call or finalizer)
+    /// only emits the DEP0168 warning, unless `--force-node-api-uncaught-exceptions-policy` is
+    /// on. Runs inside [`NapiEnv::enter_context`].
+    pub(crate) fn report_uncaught(&self, exception: JsValue, enforce: bool) {
+        // SAFETY: inside `enter_context` on the isolate owner thread.
+        let Some(cx) = (unsafe { self.context() }) else {
+            return;
+        };
+        if !enforce && self.api_version < 10 && !crate::force_uncaught_exceptions_policy() {
+            emit_uncaught_warning(cx);
+        } else {
+            (self.host.report_exception)(cx, exception);
+        }
+    }
+
+    /// Calls a finalizer as Node's `CallFinalizer` does: as module code, with an exception it
+    /// leaves reported by [`NapiEnv::report_uncaught`]. Runs inside [`NapiEnv::enter_context`].
+    pub(crate) fn call_finalizer(
+        &self,
+        cb: napi_finalize,
+        data: *mut c_void,
+        hint: *mut c_void,
+        enforce: bool,
+    ) {
+        let Some(fun) = cb else {
+            return;
+        };
+        let env_ptr = std::ptr::from_ref(self).cast_mut();
+        // SAFETY: finalizer callback registered by the addon for this env.
+        let (_, exc) = self.call_into_module(|| unsafe { fun(env_ptr, data, hint) });
+        if let Some(exc) = exc {
+            self.report_uncaught(exc, enforce);
+        }
+    }
+
+    /// Calls the finalizer of an object the collector has taken: for an experimental module, one
+    /// of [`PendingFinalizer::from_gc`] runs as if from the collector, as Node's
+    /// `InvokeFinalizerFromGC` runs it.
+    fn call_dead_finalizer(&self, item: &PendingFinalizer) {
+        let in_gc = item.from_gc && self.is_experimental();
+        let saved = self
+            .in_gc_finalizer
+            .replace(self.in_gc_finalizer.get() || in_gc);
+        self.call_finalizer(item.cb, item.data, item.hint, true);
+        self.in_gc_finalizer.set(saved);
+    }
+
+    /// Takes out the finalizers of objects the collector has taken, once per collection; the
+    /// wrap and type-tag tables lose their dead entries at the same time.
+    fn sweep_dead(&self) -> Vec<PendingFinalizer> {
+        let collections = boa_gc::stats().collections;
+        if collections == self.swept_at.replace(collections) {
+            return Vec::new();
+        }
+        // The wrap and type-tag tables are keyed by address: entries of dead objects go now,
+        // or every short-lived wrapped object would keep one until the isolate ends.
+        self.wraps
+            .borrow_mut()
+            .retain(|_, entry| entry.weak.upgrade().is_some());
+        self.type_tags
+            .borrow_mut()
+            .retain(|_, entry| entry.weak.upgrade().is_some());
+        let mut list = self.finalizers.borrow_mut();
+        let (dead, alive) = std::mem::take(&mut *list)
+            .into_iter()
+            .partition(|item| item.weak.upgrade().is_none());
+        *list = alive;
+        dead
+    }
+
+    /// Runs, right after a collection the script asked for (`gc()`), the finalizers an
+    /// experimental module's objects had: Node calls them from the collector. Memory finalizers
+    /// still wait for the next turn of the event loop.
+    pub(crate) fn collected(&self, context: &mut Context) {
+        if !self.is_experimental() || self.shutting_down.get() {
+            return;
+        }
+        let dead = self.sweep_dead();
+        if dead.is_empty() {
+            return;
+        }
+        let (now, later): (Vec<_>, Vec<_>) = dead.into_iter().partition(|item| item.from_gc);
+        if !later.is_empty() {
+            self.posted_finalizers.borrow_mut().extend(
+                later
+                    .into_iter()
+                    .map(|item| (item.data, item.hint, item.cb)),
+            );
+            (self.host.wake)();
+        }
+        self.enter_context(context, |e| {
+            for item in &now {
+                e.call_dead_finalizer(item);
+            }
+        });
+    }
+
     /// Drains dead weak finalizers and explicitly posted finalizers on the isolate thread.
     pub(crate) fn run_finalizers(&self, context: &mut Context) -> bool {
-        let mut ready = Vec::new();
-        let collections = boa_gc::stats().collections;
-        if collections != self.swept_at.replace(collections) {
-            // The wrap and type-tag tables are keyed by address: entries of dead objects go now,
-            // or every short-lived wrapped object would keep one until the isolate ends.
-            self.wraps
-                .borrow_mut()
-                .retain(|_, entry| entry.weak.upgrade().is_some());
-            self.type_tags
-                .borrow_mut()
-                .retain(|_, entry| entry.weak.upgrade().is_some());
-            let mut list = self.finalizers.borrow_mut();
-            let mut i = 0;
-            while i < list.len() {
-                if list[i].weak.upgrade().is_none() {
-                    let item = list.swap_remove(i);
-                    ready.push((item.data, item.hint, item.cb));
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        {
-            let mut posted = self.posted_finalizers.borrow_mut();
-            ready.append(&mut posted);
-        }
-        if ready.is_empty() {
+        let dead = self.sweep_dead();
+        let posted = std::mem::take(&mut *self.posted_finalizers.borrow_mut());
+        if dead.is_empty() && posted.is_empty() {
             return false;
         }
-        let env_ptr = std::ptr::from_ref(self).cast_mut();
         self.enter_context(context, |e| {
-            for (data, hint, cb) in ready {
-                if let Some(fun) = cb {
-                    // SAFETY: finalizer callback registered by the addon for this env.
-                    let _ = e.call_into_module(|| unsafe { fun(env_ptr, data, hint) });
-                }
+            for item in &dead {
+                e.call_dead_finalizer(item);
+            }
+            for (data, hint, cb) in posted {
+                e.call_finalizer(cb, data, hint, true);
             }
         });
         true
@@ -558,35 +699,72 @@ impl NapiEnv {
         }
     }
 
+    /// Runs every finalizer left when the env ends. What they throw is dropped, as Node drops
+    /// it while the environment is terminating.
     fn drain_remaining_finalizers(&self, context: &mut Context) {
         let env_ptr = std::ptr::from_ref(self).cast_mut();
         let remaining: Vec<PendingFinalizer> = std::mem::take(&mut *self.finalizers.borrow_mut());
         let posted: Vec<_> = std::mem::take(&mut *self.posted_finalizers.borrow_mut());
+        let (data, hint, cb) = self.instance_data.replace((null_mut(), null_mut(), None));
+        let all = remaining
+            .into_iter()
+            .map(|item| (item.data, item.hint, item.cb))
+            .chain(posted)
+            .chain(std::iter::once((data, hint, cb)));
         self.enter_context(context, |e| {
-            for item in remaining {
-                if let Some(fun) = item.cb {
-                    // SAFETY: pending object finalizer registered for this env.
-                    let _ = e.call_into_module(|| unsafe { fun(env_ptr, item.data, item.hint) });
-                }
-            }
-            for (data, hint, cb) in posted {
+            for (data, hint, cb) in all {
                 if let Some(fun) = cb {
-                    // SAFETY: posted finalizer callback registered for this env.
+                    // SAFETY: finalizer callback registered by the addon for this env.
                     let _ = e.call_into_module(|| unsafe { fun(env_ptr, data, hint) });
                 }
-            }
-            let (data, hint, cb) = self.instance_data.replace((null_mut(), null_mut(), None));
-            if let Some(fun) = cb {
-                // SAFETY: instance-data finalizer registered via `napi_set_instance_data`.
-                let _ = e.call_into_module(|| unsafe { fun(env_ptr, data, hint) });
             }
         });
     }
 }
 
-/// Validates `env` (non-null, owner thread), catches panics across FFI, invokes `body`, and,
-/// when `record` is set, leaves the status it returns as the env's last error.
-fn enter(env: napi_env, record: bool, body: impl FnOnce(&NapiEnv) -> napi_status) -> napi_status {
+/// Node's process-level warning for an exception a module left uncaught where the old policy
+/// applies: `process.emitWarning(message, "DeprecationWarning", "DEP0168")`.
+fn emit_uncaught_warning(context: &mut Context) {
+    let global = context.global_object();
+    let Ok(process) = global.get(js_string!("process"), context) else {
+        return;
+    };
+    let Some(process) = process.as_object() else {
+        return;
+    };
+    let Ok(emit) = process.get(js_string!("emitWarning"), context) else {
+        return;
+    };
+    let Some(emit) = emit.as_callable() else {
+        return;
+    };
+    let args = [
+        js_string!(
+            "Uncaught N-API callback exception detected, please run node with option \
+             --force-node-api-uncaught-exceptions-policy=true to handle those exceptions properly."
+        )
+        .into(),
+        js_string!("DeprecationWarning").into(),
+        js_string!("DEP0168").into(),
+    ];
+    let _ = emit.call(&process.into(), &args, context);
+}
+
+/// How an entry point treats the env before running its body.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// Any call: a finalizer running as if from the collector may not make it, and the status
+    /// it returns becomes the last error.
+    Checked,
+    /// A call Node allows from such a finalizer (`CHECK_ENV` alone); its status is recorded.
+    Basic,
+    /// `napi_get_last_error_info`: allowed from such a finalizer, and leaves the last error.
+    KeepError,
+}
+
+/// Validates `env` (non-null, owner thread), catches panics across FFI, invokes `body`, and
+/// records the status it returns as the env's last error unless `kind` says otherwise.
+fn enter(env: napi_env, kind: Entry, body: impl FnOnce(&NapiEnv) -> napi_status) -> napi_status {
     if env.is_null() {
         return napi_invalid_arg;
     }
@@ -595,6 +773,10 @@ fn enter(env: napi_env, record: bool, body: impl FnOnce(&NapiEnv) -> napi_status
     if !env_ref.is_owner_thread() {
         return napi_generic_failure;
     }
+    if kind == Entry::Checked {
+        env_ref.check_gc_access();
+    }
+    let record = kind != Entry::KeepError;
     let status = catch_unwind(AssertUnwindSafe(|| body(env_ref))).unwrap_or(napi_generic_failure);
     if record {
         env_ref.record_status(status);
@@ -611,7 +793,7 @@ pub(crate) fn napi_entry(
     allow_pending_exception: bool,
     body: impl FnOnce(&NapiEnv, &mut Context) -> napi_status,
 ) -> napi_status {
-    enter(env, true, |env_ref| {
+    enter(env, Entry::Checked, |env_ref| {
         if !allow_pending_exception && env_ref.has_pending_exception() {
             return napi_pending_exception;
         }
@@ -625,21 +807,31 @@ pub(crate) fn napi_entry(
 }
 
 /// Variant of [`napi_entry`] for APIs that do not require an active JS context (e.g.
-/// `napi_is_exception_pending`, `napi_get_version`).
+/// `napi_is_exception_pending`, `napi_get_value_int32`).
 pub(crate) fn napi_entry_no_cx(
     env: napi_env,
     body: impl FnOnce(&NapiEnv) -> napi_status,
 ) -> napi_status {
-    enter(env, true, body)
+    enter(env, Entry::Checked, body)
 }
 
-/// Variant of [`napi_entry_no_cx`] that leaves the last error as `body` set it: only
+/// Variant of [`napi_entry_no_cx`] for the calls Node allows from a finalizer that runs as if
+/// from the collector (`napi_get_instance_data`, `napi_delete_reference`,
+/// `node_api_post_finalizer`, …): they take a `node_api_basic_env`.
+pub(crate) fn napi_entry_basic(
+    env: napi_env,
+    body: impl FnOnce(&NapiEnv) -> napi_status,
+) -> napi_status {
+    enter(env, Entry::Basic, body)
+}
+
+/// Variant of [`napi_entry_basic`] that leaves the last error as `body` set it: only
 /// `napi_get_last_error_info`, which reports the last error rather than replacing it.
 pub(crate) fn napi_entry_keep_error(
     env: napi_env,
     body: impl FnOnce(&NapiEnv) -> napi_status,
 ) -> napi_status {
-    enter(env, false, body)
+    enter(env, Entry::KeepError, body)
 }
 
 /// Reads a C string with either explicit byte length or `NAPI_AUTO_LENGTH` (NUL-terminated).

@@ -157,7 +157,7 @@ pub unsafe extern "C" fn napi_create_external_arraybuffer(
         };
         let ab_obj: JsObject = ab.into();
         if finalize_cb.is_some() {
-            e.register_finalizer(&ab_obj, external_data, finalize_hint, finalize_cb);
+            e.register_finalizer(&ab_obj, external_data, finalize_hint, finalize_cb, false);
         }
         let handle = e.alloc_value(ab_obj.into());
         // SAFETY: `write_out` checks null before writing.
@@ -633,7 +633,7 @@ pub unsafe extern "C" fn napi_create_external_buffer(
         // Attach the finalizer to the backing `ArrayBuffer` so `buf.subarray(...)` views keep the
         // external memory alive even after the original `Buffer` wrapper is collected.
         if finalize_cb.is_some() {
-            e.register_finalizer(&ab_obj, data, finalize_hint, finalize_cb);
+            e.register_finalizer(&ab_obj, data, finalize_hint, finalize_cb, false);
         }
         let handle = e.alloc_value(buf);
         // SAFETY: `write_out` checks null before writing.
