@@ -46,7 +46,9 @@ mod transform;
 mod tree;
 mod value;
 
-pub use controls::{BULLET, ControlKind, ControlLook, DateKind, PLACEHOLDER, SelectOption};
+pub use controls::{
+    BULLET, ControlKind, ControlLook, DateKind, MediaBarState, PLACEHOLDER, SelectOption,
+};
 pub use display_list::{
     AppRegionKind, Border, BorderLine, Chunk, ChunkId, Cursor, DecorationKind, DisplayList, Fill,
     ImageKey, ObjectFit, PaintItem, Placed, PlacedMask, RasterSpec, ResolvedHitbox,

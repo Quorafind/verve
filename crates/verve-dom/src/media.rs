@@ -193,7 +193,7 @@ pub(crate) struct Record {
     seek: Option<u64>,
     restart_after_seek: bool,
     terminal: bool,
-    muted_override: bool,
+    pub(crate) muted_override: bool,
     settings_requests: Vec<(u64, MediaCommandKind)>,
 }
 
@@ -330,7 +330,7 @@ fn active(context: &Context, node: NodeId, generation: u64) -> bool {
             .is_some_and(|record| record.data.generation == generation && !record.terminal)
 }
 
-fn fire(context: &mut Context, node: NodeId, kind: &str) -> JsResult<()> {
+pub(crate) fn fire(context: &mut Context, node: NodeId, kind: &str) -> JsResult<()> {
     bind::events::fire_at(
         context,
         node,
@@ -342,7 +342,7 @@ fn fire(context: &mut Context, node: NodeId, kind: &str) -> JsResult<()> {
     Ok(())
 }
 
-fn ensure(context: &mut Context, node: NodeId) -> JsResult<()> {
+pub(crate) fn ensure(context: &mut Context, node: NodeId) -> JsResult<()> {
     let state = shared(context);
     let mut state = state.borrow_mut();
     if !state.dom.get(node).is_some_and(|n| {
@@ -547,7 +547,7 @@ fn load(context: &mut Context, node: NodeId) -> JsResult<()> {
     Ok(())
 }
 
-fn queue_setting(context: &mut Context, node: NodeId, kind: MediaCommandKind) {
+pub(crate) fn queue_setting(context: &mut Context, node: NodeId, kind: MediaCommandKind) {
     let state = shared(context);
     let mut state = state.borrow_mut();
     if state.media.records[&node].data.generation != 0 && !state.media.records[&node].terminal {
@@ -566,7 +566,7 @@ fn queue_setting(context: &mut Context, node: NodeId, kind: MediaCommandKind) {
     state.dom.mark(node);
 }
 
-fn play(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
+pub(crate) fn play(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
     ensure(context, node)?;
     let needs_load = shared(context).borrow().media.records[&node]
         .data
@@ -631,7 +631,7 @@ fn play(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
     promise(context, node, request)
 }
 
-fn pause(context: &mut Context, node: NodeId) -> JsResult<()> {
+pub(crate) fn pause(context: &mut Context, node: NodeId) -> JsResult<()> {
     ensure(context, node)?;
     settle(
         context,
@@ -652,7 +652,7 @@ fn pause(context: &mut Context, node: NodeId) -> JsResult<()> {
     Ok(())
 }
 
-fn seek(context: &mut Context, node: NodeId, position: f64) -> JsResult<()> {
+pub(crate) fn seek(context: &mut Context, node: NodeId, position: f64) -> JsResult<()> {
     ensure(context, node)?;
     if !position.is_finite() || position < 0. {
         return Err(type_error("currentTime 必须是有限非负数"));

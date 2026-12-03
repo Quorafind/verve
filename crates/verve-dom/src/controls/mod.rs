@@ -7,6 +7,7 @@ pub(crate) mod field_input;
 pub(crate) mod field_undo;
 pub(crate) mod file_input;
 pub(crate) mod list_box;
+pub(crate) mod media_controls;
 pub(crate) mod picker;
 pub(crate) mod range_drag;
 pub(crate) mod select_keys;

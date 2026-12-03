@@ -156,6 +156,9 @@ impl Document {
             self.insert_into(runtime, target, &key.key, "insertText");
         } else if allowed && self.takes_select_keys(target) {
             self.select_typed(runtime, target, &key.key);
+        } else if allowed && self.is_media_controls(target) {
+            let acted = self.media_key(runtime, target, &key.key);
+            self.acted(acted);
         }
     }
 
@@ -199,6 +202,12 @@ impl Document {
             {
                 let moved = self.range_key(runtime, target, &key.key);
                 self.acted(moved);
+            }
+            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End"
+                if self.is_media_controls(target) =>
+            {
+                let acted = self.media_key(runtime, target, &key.key);
+                self.acted(acted);
             }
             "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End" | "PageUp"
             | "PageDown" | " "

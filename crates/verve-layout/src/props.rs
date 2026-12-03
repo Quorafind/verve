@@ -1290,11 +1290,15 @@ fn intrinsic(
     style: &mut taffy::Style,
 ) -> Follow {
     // A `<video>` with a poster is as big as its poster; without one, 300x150.
+    // `<audio controls>` defaults to 300x54 (Electron 39.8.10); without `controls` UA sets `display: none`.
     let sized_by_picture = tag == Some("img") || (tag == Some("video") && natural.is_some());
-    let default = match tag {
-        Some("video") if natural.is_some() => None,
-        Some("canvas" | "iframe" | "video" | "embed" | "object" | "svg") => Some(300.),
-        Some("img") => None,
+    let (default_w, default_h) = match tag {
+        Some("video") if natural.is_some() => (None, None),
+        Some("audio") => (Some(300.), Some(54.)),
+        Some("canvas" | "iframe" | "video" | "embed" | "object" | "svg") => {
+            (Some(300.), Some(150.))
+        }
+        Some("img") => (None, None),
         _ => return Follow::Nothing,
     };
     style.item_is_replaced = true;
@@ -1317,12 +1321,10 @@ fn intrinsic(
         style.size.height != Dimension::AUTO,
     );
     if !css_wide {
-        style.size.width = wide.or(default).map_or(Dimension::AUTO, length);
+        style.size.width = wide.or(default_w).map_or(Dimension::AUTO, length);
     }
     if !css_high {
-        style.size.height = high
-            .or(default.map(|width| width / 2.))
-            .map_or(Dimension::AUTO, length);
+        style.size.height = high.or(default_h).map_or(Dimension::AUTO, length);
     }
     let known = (
         style.size.width != Dimension::AUTO,

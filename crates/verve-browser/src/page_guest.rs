@@ -1161,17 +1161,21 @@ mod tests {
         );
     }
 
+    fn test_config(viewport: (f32, f32)) -> PageConfig {
+        PageConfig {
+            viewport,
+            scale: 1.,
+            dark: false,
+            visible: true,
+            measurer: Arc::new(HeadlessMeasurer),
+            cookies: BrowserCookies::new(),
+        }
+    }
+
     #[test]
     fn unsupported_media_backend_settles_video_errors_instead_of_hanging() {
         let mut guest = WebPageGuest::new_with_media(
-            PageConfig {
-                viewport: (800., 600.),
-                scale: 1.,
-                dark: false,
-                visible: true,
-                measurer: Arc::new(HeadlessMeasurer),
-                cookies: BrowserCookies::new(),
-            },
+            test_config((800., 600.)),
             Box::new(verve_page::UnsupportedMedia::new()),
         );
         guest.load_url(START_URL);
@@ -1208,17 +1212,7 @@ mod tests {
                 bgra: [0, 0, 255, 255],
             },
         );
-        let mut guest = WebPageGuest::new_with_media(
-            PageConfig {
-                viewport: (800., 600.),
-                scale: 1.,
-                dark: false,
-                visible: true,
-                measurer: Arc::new(HeadlessMeasurer),
-                cookies: BrowserCookies::new(),
-            },
-            Box::new(mock),
-        );
+        let mut guest = WebPageGuest::new_with_media(test_config((800., 600.)), Box::new(mock));
         guest.load_url(START_URL);
         guest
             .eval_string(
@@ -1254,17 +1248,7 @@ mod tests {
                 bgra: [255, 0, 0, 255],
             },
         );
-        let mut guest = WebPageGuest::new_with_media(
-            PageConfig {
-                viewport: (200., 100.),
-                scale: 1.,
-                dark: false,
-                visible: true,
-                measurer: Arc::new(HeadlessMeasurer),
-                cookies: BrowserCookies::new(),
-            },
-            Box::new(mock),
-        );
+        let mut guest = WebPageGuest::new_with_media(test_config((200., 100.)), Box::new(mock));
         guest.document.load_html(
             &mut guest.runtime,
             "https://media.test/",
@@ -1374,5 +1358,131 @@ mod tests {
             .parse()
             .expect("f64");
         assert!(dur > 0.1 && dur < 0.5, "duration={dur}");
+    }
+
+    fn click_node(g: &mut WebPageGuest, node: verve_dom::NodeId, x: f32, y: f32) {
+        let p = verve_dom::Pointer {
+            x,
+            y,
+            button: 0,
+            buttons: 1,
+            ..Default::default()
+        };
+        g.apply_input(PageInput::Pointer {
+            kind: verve_page::PointerKind::Down,
+            pointer: p,
+            target: Some(node),
+        });
+        g.apply_input(PageInput::Pointer {
+            kind: verve_page::PointerKind::Up,
+            pointer: verve_dom::Pointer { buttons: 0, ..p },
+            target: Some(node),
+        });
+        g.tick();
+    }
+
+    fn press_key_once(g: &mut WebPageGuest, key: &str) {
+        g.apply_input(PageInput::Key {
+            down: true,
+            key: verve_dom::Key {
+                key: key.into(),
+                code: key.into(),
+                ..Default::default()
+            },
+        });
+        g.tick();
+    }
+
+    fn drag_node(g: &mut WebPageGuest, node: verve_dom::NodeId, from: (f32, f32), to_x: f32) {
+        let p = verve_dom::Pointer {
+            x: from.0,
+            y: from.1,
+            button: 0,
+            buttons: 1,
+            ..Default::default()
+        };
+        g.apply_input(PageInput::Pointer {
+            kind: verve_page::PointerKind::Down,
+            pointer: p,
+            target: Some(node),
+        });
+        g.apply_input(PageInput::Pointer {
+            kind: verve_page::PointerKind::Move,
+            pointer: verve_dom::Pointer { x: to_x, ..p },
+            target: Some(node),
+        });
+        g.apply_input(PageInput::Pointer {
+            kind: verve_page::PointerKind::Up,
+            pointer: verve_dom::Pointer {
+                x: to_x,
+                buttons: 0,
+                ..p
+            },
+            target: Some(node),
+        });
+        g.tick();
+    }
+
+    #[test]
+    fn built_in_media_controls_play_seek_drag_mute_and_keyboard_work_end_to_end() {
+        let mock = verve_page::MockMediaBackend::new().with_source(
+            "https://media.test/movie.mp4",
+            verve_page::MockSource::Ready {
+                duration: 10.0,
+                width: 300,
+                height: 150,
+                seekable: true,
+                bgra: [255, 0, 0, 255],
+            },
+        );
+        let mut guest = WebPageGuest::new_with_media(test_config((400., 300.)), Box::new(mock));
+        guest.document.load_html(
+            &mut guest.runtime,
+            "https://media.test/",
+            r#"<!doctype html><style>html,body{margin:0}video{display:block}</style><video id="v" controls width="300" height="150" src="https://media.test/movie.mp4"></video><script>window.v = document.getElementById('v');</script>"#,
+        );
+        guest.tick();
+        let view = guest.publish(1, true).expect("initial view");
+        let list = view.display_list.as_ref().expect("list");
+        let (&node, _) = view.videos.iter().next().expect("video frame");
+        let bar =
+            verve_dom::MediaBarLayout::compute(verve_dom::Rect::new(0., 0., 300., 150.), true);
+
+        click_node(&mut guest, node, bar.play_btn.x + 6., bar.play_btn.y + 6.);
+        assert_eq!(guest.eval_string("v.paused").as_deref(), Ok("false"));
+
+        let mid_x = bar.seek_track.x + bar.seek_track.width * 0.5;
+        let mid_y = bar.seek_track.y + bar.seek_track.height * 0.5;
+        drag_node(&mut guest, node, (bar.seek_track.x + 12., mid_y), mid_x);
+        let t: f64 = guest
+            .eval_string("v.currentTime")
+            .expect("t")
+            .parse()
+            .expect("f64");
+        assert!((4.0..=6.0).contains(&t), "seeked time={t}");
+
+        click_node(&mut guest, node, bar.mute_btn.x + 6., bar.mute_btn.y + 6.);
+        assert_eq!(guest.eval_string("v.muted").as_deref(), Ok("true"));
+        press_key_once(&mut guest, " ");
+        assert_eq!(guest.eval_string("v.paused").as_deref(), Ok("true"));
+        press_key_once(&mut guest, "m");
+        assert_eq!(guest.eval_string("v.muted").as_deref(), Ok("false"));
+
+        let shot = verve_webview::screenshot::render_with_videos(
+            list,
+            &view.images,
+            &view.videos,
+            (300, 150),
+            Some([1.; 4]),
+            &|_| None,
+        )
+        .expect("screenshot");
+        let top = shot.pixel(150, 20).expect("top");
+        assert_eq!([top.red(), top.green(), top.blue()], [0, 0, 255]);
+        let bottom = shot.pixel(150, 145).expect("bottom bar");
+        assert!(
+            bottom.blue() < 80,
+            "control bar should darken bottom: {bottom:?}"
+        );
     }
 }

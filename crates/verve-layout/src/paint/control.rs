@@ -14,6 +14,18 @@ impl Painter<'_> {
     pub(super) fn control(&mut self, index: usize, rect: Rect) {
         let snapshot = self.text.snapshot;
         let node = self.tree.boxes[index].node;
+        if let Some(kind) = controls::media_bar_kind(snapshot, node) {
+            let content = crate::svg::content_box(rect, self.laid, index);
+            if content.width > 0. && content.height > 0. {
+                self.items.push(PaintItem::Control {
+                    node,
+                    bounds: content,
+                    kind,
+                    look: controls::look(snapshot, node),
+                });
+            }
+            return;
+        }
         if !controls::draws_itself(snapshot, node)
             || controls::is_text_field(snapshot, node)
             || controls::list_pitch(snapshot, node).is_some()

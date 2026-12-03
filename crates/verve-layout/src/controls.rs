@@ -114,6 +114,20 @@ pub enum ControlKind {
         /// (top, right, bottom, left). The button is as high as the room that is left.
         inset: [f32; 4],
     },
+    /// Built-in HTML5 `<video controls>` / `<audio controls>` playback bar.
+    MediaBar(MediaBarState),
+}
+
+/// Visual state painted by the built-in HTML5 media control bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaBarState {
+    pub is_video: bool,
+    pub paused: bool,
+    pub muted: bool,
+    pub current_time: f64,
+    pub duration: f64,
+    pub buffered_end: f64,
+    pub volume: f64,
 }
 
 /// One option of a [`ControlKind::Select`].
@@ -793,6 +807,35 @@ pub(crate) fn is_plain(snapshot: &Snapshot, node: NodeId) -> bool {
         snapshot.style(node, "-webkit-appearance").map(str::trim),
         Some("none")
     )
+}
+
+/// Whether `node` is a `<video controls>` or `<audio controls>` and should paint a built-in bar.
+pub(crate) fn media_bar_kind(snapshot: &Snapshot, node: NodeId) -> Option<ControlKind> {
+    let found = snapshot.dom.get(node)?;
+    found.attr("controls")?;
+    let is_video = match found.tag()? {
+        "video" => true,
+        "audio" => false,
+        _ => return None,
+    };
+    let state = snapshot.media.get(&node);
+    let duration = state
+        .and_then(|m| m.duration)
+        .filter(|d| d.is_finite() && *d > 0.)
+        .unwrap_or(0.);
+    let buffered_end = state
+        .and_then(|m| m.buffered.iter().map(|(_, e)| *e).reduce(f64::max))
+        .filter(|e| e.is_finite() && *e >= 0.)
+        .unwrap_or(0.);
+    Some(ControlKind::MediaBar(MediaBarState {
+        is_video,
+        paused: state.is_none_or(|m| m.paused),
+        muted: state.map_or(found.attr("muted").is_some(), |m| m.settings.muted),
+        current_time: state.map_or(0., |m| m.current_time.max(0.)),
+        duration,
+        buffered_end,
+        volume: state.map_or(1., |m| m.settings.volume.clamp(0., 1.)),
+    }))
 }
 
 /// The [`ControlKind`] of `node`, if the shell draws something beside its box and text. A text

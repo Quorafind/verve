@@ -542,3 +542,38 @@ fn video_emits_paint_item_video_and_time_updates_keep_display_list_revision() {
         assert_eq!(list2.revision, list1.revision);
     });
 }
+
+#[test]
+fn audio_controls_defaults_to_300x54_and_emits_media_bar_control() {
+    on_page(|| {
+        let page = page(
+            r#"<audio id="a" controls></audio><video id="v" controls width="240" height="120"></video>"#,
+        );
+        assert_eq!(page.rect("a")[2..], [300., 54.]);
+        let list = page.list();
+        let audio_node = page.node("a");
+        let video_node = page.node("v");
+        let has_audio_bar = list.items.iter().any(|item| {
+            matches!(
+                item,
+                PaintItem::Control {
+                    node,
+                    kind: verve_layout::ControlKind::MediaBar(bar),
+                    ..
+                } if *node == audio_node && !bar.is_video
+            )
+        });
+        let has_video_bar = list.items.iter().any(|item| {
+            matches!(
+                item,
+                PaintItem::Control {
+                    node,
+                    kind: verve_layout::ControlKind::MediaBar(bar),
+                    ..
+                } if *node == video_node && bar.is_video
+            )
+        });
+        assert!(has_audio_bar, "<audio controls> should emit MediaBar");
+        assert!(has_video_bar, "<video controls> should emit MediaBar");
+    });
+}
