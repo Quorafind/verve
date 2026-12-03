@@ -349,6 +349,7 @@ NAPI_SYM(napi_status, node_api_post_finalizer, (napi_env env, napi_finalize fina
 NAPI_SYM(napi_status, node_api_create_external_string_latin1, (napi_env env, char* str, size_t length, napi_finalize finalize_callback, void* finalize_hint, napi_value* result, bool* copied))
 NAPI_SYM(napi_status, node_api_create_external_string_utf16, (napi_env env, uint16_t* str, size_t length, napi_finalize finalize_callback, void* finalize_hint, napi_value* result, bool* copied))
 NAPI_SYM(napi_status, node_api_get_module_file_name, (napi_env env, const char** result))
+NAPI_SYM(napi_status, node_api_create_buffer_from_arraybuffer, (napi_env env, napi_value arraybuffer, size_t byte_offset, size_t byte_length, napi_value* result))
 
 #endif
 "#;

@@ -637,6 +637,70 @@ pub unsafe extern "C" fn napi_create_external_buffer(
     })
 }
 
+/// `node_api_create_buffer_from_arraybuffer` (Node 22.12): a `Buffer` over `byte_length` bytes of
+/// `arraybuffer` from `byte_offset`, sharing its memory. Past the end is a pending `RangeError`
+/// (`ERR_OUT_OF_RANGE`), as Node throws.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_create_buffer_from_arraybuffer(
+    env: napi_env,
+    arraybuffer: napi_value,
+    byte_offset: usize,
+    byte_length: usize,
+    result: *mut napi_value,
+) -> napi_status {
+    napi_entry(env, false, |e, cx| {
+        if result.is_null() {
+            return napi_invalid_arg;
+        }
+        let Some(ab_val) = e.read_value(arraybuffer) else {
+            return napi_invalid_arg;
+        };
+        let Some(ab) = ab_val
+            .as_object()
+            .and_then(|o| JsArrayBuffer::from_object(o.clone()).ok())
+        else {
+            return e.set_last_error(napi_arraybuffer_expected, c"An ArrayBuffer was expected");
+        };
+        if byte_offset
+            .checked_add(byte_length)
+            .is_none_or(|end| end > ab.byte_length())
+        {
+            let error = boa_engine::JsNativeError::range()
+                .with_message("The byte offset + length is out of range")
+                .into_opaque(cx);
+            let _ = error.set(
+                boa_engine::js_string!("code"),
+                boa_engine::js_string!("ERR_OUT_OF_RANGE"),
+                false,
+                cx,
+            );
+            e.set_pending_exception(error.into());
+            return e.set_last_error(crate::sys::napi_pending_exception, c"Pending exception");
+        }
+        // A `Buffer` over the whole buffer gives the prototype a `Buffer` view has.
+        let whole = match (e.host.make_buffer_from_ab)(cx, ab.clone()) {
+            Ok(v) => v,
+            Err(err) => return e.catch_js_error(err, cx),
+        };
+        let Some(ctor) = typed_array_ctor(napi_uint8_array, cx) else {
+            return napi_invalid_arg;
+        };
+        let args = [
+            ab_val.clone(),
+            JsValue::from(byte_offset as f64),
+            JsValue::from(byte_length as f64),
+        ];
+        let view = match ctor.construct(&args, None, cx) {
+            Ok(view) => view,
+            Err(err) => return e.catch_js_error(err, cx),
+        };
+        view.set_prototype(whole.as_object().and_then(|w| w.prototype()));
+        let handle = e.alloc_value(view.into());
+        // SAFETY: `write_out` checks null before writing.
+        unsafe { write_out(result, handle) }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_is_buffer(
     env: napi_env,
