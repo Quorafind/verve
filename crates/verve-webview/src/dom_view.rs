@@ -336,6 +336,20 @@ pub struct DomView {
     picker: Option<OverlayFn>,
 }
 
+impl Drop for DomView {
+    /// The text-input bridge holds the view's state as the state holds the bridge: without
+    /// letting go of it here the two keep each other alive, and with them the host's callbacks
+    /// and whatever they reach (a browser tab's page, for one).
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.ime = None;
+            state.tell = None;
+            state.input.keys = None;
+            state.input.report = None;
+        }
+    }
+}
+
 impl DomView {
     /// A view with nothing to draw yet, over `background` (`None` for a window that is transparent).
     pub fn new(background: Option<Rgba>) -> Self {
