@@ -367,12 +367,9 @@ pub unsafe extern "C" fn napi_set_instance_data(
     finalize_hint: *mut c_void,
 ) -> napi_status {
     napi_entry_basic(env, |e| {
-        let prev = e.instance_data.replace((data, finalize_hint, finalize_cb));
-        if let (prev_data, prev_hint, Some(prev_cb)) = prev {
-            e.posted_finalizers
-                .borrow_mut()
-                .push((prev_data, prev_hint, Some(prev_cb)));
-        }
+        // The old data's finalizer is dropped, never called: Node's contract ("not finalize any
+        // old data there may be"), and an addon that replaces its data frees the old block itself.
+        e.instance_data.set((data, finalize_hint, finalize_cb));
         napi_ok
     })
 }
