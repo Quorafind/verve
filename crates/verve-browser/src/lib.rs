@@ -5,6 +5,7 @@ pub mod address_bar;
 pub mod app;
 pub mod chrome;
 pub mod cookies;
+pub mod discard;
 pub mod history;
 pub mod page_guest;
 pub mod url_bar;

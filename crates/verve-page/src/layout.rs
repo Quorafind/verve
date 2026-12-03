@@ -5,7 +5,7 @@
 //! and the owner of the [`LayoutEngine`], which also keeps the display list the shell draws and
 //! does the scrolling scripts ask for.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -55,6 +55,8 @@ pub struct PageLayout {
     parked: HashMap<NodeId, f32>,
     /// The containers a mouse wheel is easing along a curve.
     glides: Glides,
+    /// How many times the document has been laid out or asked where its boxes are.
+    uses: Rc<Cell<u64>>,
 }
 
 impl PageLayout {
@@ -69,7 +71,19 @@ impl PageLayout {
         self.glides = Glides::default();
         self.published = 0;
         self.engine.borrow_mut().release_caches();
-        document.invalidate_layout();
+        document.forget_layout();
+    }
+
+    /// Whether the engine holds a laid-out tree (false after [`PageLayout::hibernate`] until
+    /// the document is laid out again, by a script reading geometry, say).
+    pub fn holds_layout(&self) -> bool {
+        self.engine.borrow().holds_layout()
+    }
+
+    /// A count that moves whenever the document is laid out or asked for its boxes' geometry:
+    /// a host compares two readings to tell whether the layout was used in between.
+    pub fn uses(&self) -> u64 {
+        self.uses.get()
     }
 
     /// Lays `document` out from now on, measuring text with `measurer` and registering loaded
@@ -89,14 +103,19 @@ impl PageLayout {
         allow_remote_fonts: bool,
     ) -> Self {
         let engine = Rc::new(RefCell::new(LayoutEngine::new(Arc::clone(&measurer))));
+        let uses = Rc::new(Cell::new(0u64));
         let provider = Rc::clone(&engine);
+        let laid_out = Rc::clone(&uses);
         document.set_layout_provider(Some(Box::new(move |update| {
+            laid_out.set(laid_out.get().wrapping_add(1));
             lay_out(&mut provider.borrow_mut(), update)
         })));
         // Per-node geometry, rect, fragment and scroll-extent queries read directly from the
         // engine on demand without copying whole-tree tables into `verve-dom`.
         let queries = Rc::clone(&engine);
+        let asked = Rc::clone(&uses);
         document.set_box_query_provider(Some(Box::new(move |query| {
+            asked.set(asked.get().wrapping_add(1));
             let engine = queries.borrow();
             match query {
                 BoxQuery::Client(node) => BoxAnswer::Rect(engine.client_box(node)),
@@ -157,6 +176,7 @@ impl PageLayout {
             focus: None,
             parked: HashMap::new(),
             glides: Glides::default(),
+            uses,
         }
     }
 

@@ -5,6 +5,7 @@
 //! a new document retires the previous isolate and spawns a fresh one so memory from the previous
 //! page is reclaimed immediately.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -84,6 +85,9 @@ pub enum TabEvent {
     ZoomDelta {
         zoom_in: bool,
     },
+    /// The page has work a person would miss if its tab were discarded (media playing), or no
+    /// longer has.
+    KeepAlive(bool),
 }
 
 /// High-level actions emitted by [`TabSession::poll`] for the browser UI.
@@ -117,6 +121,10 @@ pub struct WebPageGuest {
     idle_swept: bool,
     hidden_since: Option<Instant>,
     hibernated: bool,
+    /// The layout's use count when this guest last looked, and when it last saw it move.
+    layout_uses: u64,
+    layout_used_at: Instant,
+    said_keep_alive: bool,
     needs_publish: bool,
     pending_events: Vec<TabEvent>,
     stopped: bool,
@@ -178,6 +186,9 @@ impl WebPageGuest {
             idle_swept: false,
             hidden_since: (!config.visible).then(Instant::now),
             hibernated: false,
+            layout_uses: 0,
+            layout_used_at: Instant::now(),
+            said_keep_alive: false,
             needs_publish: config.visible,
             pending_events: Vec::new(),
             stopped: false,
@@ -397,21 +408,42 @@ impl WebPageGuest {
             && self.media_next_due.is_none()
     }
 
-    fn can_hibernate(&self) -> bool {
-        self.document.is_hidden() && !self.hibernated && !self.document.is_loading()
+    /// Notes whether the layout was used (laid out, or asked for geometry) since the last look.
+    fn note_layout_use(&mut self) {
+        let uses = self.layout.uses();
+        if uses != self.layout_uses {
+            self.layout_uses = uses;
+            self.layout_used_at = Instant::now();
+        }
+    }
+
+    /// How long until this hidden page hibernates: [`HIBERNATE_DELAY`] after it was hidden, and,
+    /// once hibernated, again when a script has laid it out since (by reading geometry) and the
+    /// layout has then gone unused for as long. `None` when there is nothing to release.
+    fn hibernate_due(&self) -> Option<Duration> {
+        if !self.document.is_hidden() || self.document.is_loading() {
+            return None;
+        }
+        let hidden = self.hidden_since.map_or(HIBERNATE_DELAY, |since| {
+            HIBERNATE_DELAY.saturating_sub(since.elapsed())
+        });
+        if !self.hibernated {
+            return Some(hidden);
+        }
+        self.layout
+            .holds_layout()
+            .then(|| hidden.max(HIBERNATE_DELAY.saturating_sub(self.layout_used_at.elapsed())))
     }
 
     fn maybe_idle_sweep(&mut self) {
-        if self.can_hibernate()
-            && self
-                .hidden_since
-                .is_some_and(|since| since.elapsed() >= HIBERNATE_DELAY)
-        {
+        if self.hibernate_due().is_some_and(|due| due.is_zero()) {
             self.layout.hibernate(&self.document);
-            self.images.purge_hidden();
-            self.document.release_transient_caches(&mut self.runtime);
+            if !self.hibernated {
+                self.images.purge_hidden();
+                self.document.release_transient_caches(&mut self.runtime);
+                self.hibernated = true;
+            }
             verve_page::allocator::purge();
-            self.hibernated = true;
             self.idle_swept = true;
             return;
         }
@@ -481,6 +513,11 @@ impl WebPageGuest {
             self.document.pump_loads(&mut self.runtime);
             self.media_next_due = self.media.tick(Instant::now());
         }
+        let keep_alive = self.media_next_due.is_some();
+        if keep_alive != self.said_keep_alive {
+            self.said_keep_alive = keep_alive;
+            self.pending_events.push(TabEvent::KeepAlive(keep_alive));
+        }
     }
 
     fn collect_requests(&mut self) {
@@ -529,7 +566,13 @@ impl Guest for WebPageGuest {
         self.document.pump_loads(&mut self.runtime);
         self.serve_media();
         self.collect_load_events();
-        self.document.deliver_layout(&mut self.runtime);
+        // A hidden document skips the rendering steps, as in a browser: its resize and
+        // intersection observers hear of changes once it is shown, rather than laying the page
+        // out again every beat in the background (which also undid hibernation).
+        if !self.document.is_hidden() {
+            self.document.deliver_layout(&mut self.runtime);
+        }
+        self.note_layout_use();
         self.maybe_idle_sweep();
     }
 
@@ -555,11 +598,7 @@ impl Guest for WebPageGuest {
                 IDLE_SWEEP_DELAY.saturating_sub(self.last_activity.elapsed())
             }
         });
-        let hibernate = self.can_hibernate().then(|| {
-            self.hidden_since.map_or(HIBERNATE_DELAY, |since| {
-                HIBERNATE_DELAY.saturating_sub(since.elapsed())
-            })
-        });
+        let hibernate = self.hibernate_due();
         due.into_iter()
             .chain(loading_poll)
             .chain(decoding)
@@ -685,6 +724,13 @@ pub struct TabSession {
     cookies: BrowserCookies,
     wake: Arc<dyn Fn() + Send + Sync>,
     isolate: Option<Isolate<WebPageGuest>>,
+    /// The page was let go in the background ([`TabSession::discard`]); showing the tab loads
+    /// its current history entry again.
+    discarded: bool,
+    /// The person typed into this document: what they typed would be lost with it.
+    typed: Cell<bool>,
+    /// The page says it has work a person would miss (media playing).
+    keep_alive: bool,
 }
 
 /// Initial parameters for creating a [`TabSession`].
@@ -715,6 +761,9 @@ impl TabSession {
             cookies: init.cookies,
             wake: init.wake,
             isolate: None,
+            discarded: false,
+            typed: Cell::new(false),
+            keep_alive: false,
         };
         session.spawn_and_load(initial_url);
         session
@@ -812,12 +861,48 @@ impl TabSession {
     }
 
     /// Updates tab visibility (background tabs throttle timers to 1 Hz and reclaim idle memory).
+    /// Showing a discarded tab loads its current history entry again, in a new generation.
     pub fn set_visible(&mut self, visible: bool) {
         if self.visible == visible {
             return;
         }
         self.visible = visible;
+        if visible && self.discarded {
+            let url = self.url().to_owned();
+            self.spawn_and_load(url);
+            return;
+        }
         let _ = self.send_input(PageInput::Visibility(visible));
+    }
+
+    /// Whether [`TabSession::discard`] would let this tab's page go: it is hidden and live, the
+    /// person has not typed into it, and it has no media playing.
+    pub fn can_discard(&self) -> bool {
+        !self.visible
+            && !self.discarded
+            && self.isolate.is_some()
+            && !self.typed.get()
+            && !self.keep_alive
+    }
+
+    /// Lets a background tab's page go: its isolate, and with it the script state, document,
+    /// layout and all the memory they hold, is retired; the tab keeps its history and title.
+    /// Showing the tab again loads its current entry afresh. Answers whether it did.
+    pub fn discard(&mut self) -> bool {
+        if !self.can_discard() {
+            return false;
+        }
+        if let Some(old) = self.isolate.take() {
+            old.retire();
+        }
+        self.discarded = true;
+        self.loading = false;
+        true
+    }
+
+    /// Whether the tab's page was discarded and has not been loaded again yet.
+    pub fn is_discarded(&self) -> bool {
+        self.discarded
     }
 
     /// Updates dark mode preference (`prefers-color-scheme`).
@@ -834,6 +919,9 @@ impl TabSession {
         let Some(isolate) = &self.isolate else {
             return 0;
         };
+        if matches!(input, PageInput::Text(_) | PageInput::Composition(_)) {
+            self.typed.set(true);
+        }
         isolate.send(move |guest, _| guest.apply_input(input))
     }
 
@@ -922,6 +1010,7 @@ impl TabSession {
                     actions.push(TabAction::WriteClipboard(text));
                 }
                 TabEvent::ZoomDelta { .. } => {}
+                TabEvent::KeepAlive(on) => self.keep_alive = on,
             }
         }
         if let Some((url, replace)) = pending_nav {
@@ -943,6 +1032,9 @@ impl TabSession {
         if let Some(old) = self.isolate.take() {
             old.retire();
         }
+        self.discarded = false;
+        self.typed.set(false);
+        self.keep_alive = false;
         self.generation += 1;
         self.loading =
             !url.eq_ignore_ascii_case(START_URL) && !url.eq_ignore_ascii_case("about:blank");
@@ -1156,7 +1248,7 @@ mod tests {
             restored
                 .as_ref()
                 .and_then(|v| v.display_list.as_ref())
-                .is_some(),
+                .is_some_and(|list| !list.items.is_empty()),
             "foreground tab rebuilds its display list after hibernation"
         );
     }
@@ -1484,5 +1576,135 @@ mod tests {
             bottom.blue() < 80,
             "control bar should darken bottom: {bottom:?}"
         );
+    }
+
+    fn headless_guest(visible: bool) -> WebPageGuest {
+        WebPageGuest::new(PageConfig {
+            visible,
+            ..test_config((800., 600.))
+        })
+    }
+
+    fn eval(guest: &mut WebPageGuest, script: &str) -> String {
+        guest.eval_string(script).expect("script runs")
+    }
+
+    #[test]
+    fn hidden_pages_hold_resize_observations_until_shown() {
+        let mut guest = headless_guest(true);
+        guest.document.load_html(
+            &mut guest.runtime,
+            "https://page.test/",
+            "<!doctype html><div id=box style='width:100px;height:20px'></div><script>             window.__calls = 0;             new ResizeObserver(() => { window.__calls++; })               .observe(document.getElementById('box'));</script>",
+        );
+        guest.tick();
+        assert!(guest.publish(1, true).is_some());
+        guest.tick();
+        assert_eq!(
+            eval(&mut guest, "String(__calls)"),
+            "1",
+            "first observation"
+        );
+
+        guest.apply_input(PageInput::Visibility(false));
+        eval(
+            &mut guest,
+            "document.getElementById('box').style.width = '200px'; 'ok'",
+        );
+        let uses = guest.layout.uses();
+        for _ in 0..3 {
+            guest.tick();
+        }
+        assert_eq!(
+            eval(&mut guest, "String(__calls)"),
+            "1",
+            "held while hidden"
+        );
+        assert_eq!(
+            guest.layout.uses(),
+            uses,
+            "a hidden tab is not laid out every beat"
+        );
+
+        guest.apply_input(PageInput::Visibility(true));
+        assert!(guest.publish(2, true).is_some());
+        guest.tick();
+        assert_eq!(
+            eval(&mut guest, "String(__calls)"),
+            "2",
+            "delivered once shown"
+        );
+    }
+
+    #[test]
+    fn a_layout_a_hidden_script_brings_back_is_released_again_once_quiet() {
+        let mut guest = headless_guest(true);
+        guest.document.load_html(
+            &mut guest.runtime,
+            "https://page.test/",
+            "<!doctype html><div id=box style='width:100px;height:20px'></div>",
+        );
+        guest.tick();
+        assert!(guest.publish(1, true).is_some());
+        guest.apply_input(PageInput::Visibility(false));
+        guest.hidden_since = Some(Instant::now() - HIBERNATE_DELAY - Duration::from_secs(1));
+        guest.tick();
+        assert!(guest.hibernated);
+        assert!(!guest.layout.holds_layout());
+        assert_eq!(guest.hibernate_due(), None, "nothing left to release");
+
+        // A background script reads geometry: the page is laid out again to answer it.
+        let width = "String(document.getElementById('box').offsetWidth)";
+        assert_eq!(eval(&mut guest, width), "100");
+        assert!(guest.layout.holds_layout());
+        guest.tick();
+        assert!(guest.layout.holds_layout(), "kept while it is being used");
+        assert!(guest.hibernate_due().is_some_and(|due| !due.is_zero()));
+
+        // Unused for the hibernation delay: let go again; geometry still answers after.
+        guest.layout_used_at = Instant::now() - HIBERNATE_DELAY - Duration::from_secs(1);
+        guest.tick();
+        assert!(!guest.layout.holds_layout());
+        assert_eq!(eval(&mut guest, width), "100");
+    }
+
+    #[test]
+    fn a_discarded_tab_loads_again_when_shown_and_typed_tabs_are_kept() {
+        let mut tab = TabSession::new(TabInit {
+            id: 7,
+            url: START_URL.to_owned(),
+            viewport: (800., 600., 1.),
+            dark: false,
+            visible: true,
+            measurer: Arc::new(HeadlessMeasurer),
+            cookies: BrowserCookies::new(),
+            wake: Arc::new(|| {}),
+        });
+        let wait = Duration::from_secs(10);
+        let mark = "window.__mark = 'kept'; window.__mark";
+        assert_eq!(tab.eval_blocking(mark.into(), wait).as_deref(), Ok("kept"));
+        assert!(!tab.can_discard(), "a shown tab stays");
+
+        tab.set_visible(false);
+        assert!(tab.can_discard());
+        let generation = tab.generation();
+        assert!(tab.discard());
+        assert!(tab.is_discarded());
+        assert!(!tab.discard(), "already discarded");
+        assert!(tab.eval_blocking("1".into(), wait).is_err(), "no page left");
+        assert_eq!(tab.url(), START_URL);
+
+        tab.set_visible(true);
+        assert!(!tab.is_discarded());
+        assert_eq!(tab.generation(), generation + 1, "a new document");
+        assert_eq!(tab.url(), START_URL);
+        let fresh = tab.eval_blocking("String(window.__mark)".into(), wait);
+        assert_eq!(fresh.as_deref(), Ok("undefined"), "loaded afresh");
+
+        // What the person typed would be lost with the page: such a tab is kept.
+        tab.send_input(PageInput::Text("x".into()));
+        tab.set_visible(false);
+        assert!(!tab.can_discard());
+        assert!(!tab.discard());
     }
 }
