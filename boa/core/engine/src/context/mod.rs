@@ -1,9 +1,15 @@
 //! The ECMAScript context.
 
 use std::any::Any;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{cell::Cell, path::Path, rc::Rc};
 
+pub use crate::builtins::error::CallSiteInfo;
 use boa_ast::StatementList;
+use boa_gc::WeakGc;
 use boa_interner::Interner;
 use boa_parser::source::ReadChar;
 pub use hooks::{DefaultHooks, HostHooks};
@@ -20,13 +26,14 @@ use crate::js_error;
 use crate::module::DynModuleLoader;
 use crate::vm::{CodeBlock, RuntimeLimits, create_function_object_fast};
 use crate::{
-    HostDefined, JsNativeError, JsResult, JsString, JsValue, Source, builtins,
+    HostDefined, JsError, JsNativeError, JsResult, JsString, JsValue, Source, builtins,
+    builtins::finalization_registry::FinalizationRegistry,
     class::{Class, ClassBuilder},
     job::{JobExecutor, SimpleJobExecutor},
     js_string,
     module::{IdleModuleLoader, ModuleLoader, SimpleModuleLoader},
     native_function::NativeFunction,
-    object::{FunctionObjectBuilder, JsObject, shape::RootShape},
+    object::{FunctionObjectBuilder, JsObject, VTableObject, shape::RootShape},
     optimizer::{Optimizer, OptimizerOptions, OptimizerStatistics},
     property::{Attribute, PropertyDescriptor, PropertyKey},
     realm::Realm,
@@ -106,6 +113,8 @@ pub struct Context {
     pub(crate) vm: Vm,
 
     pub(crate) kept_alive: Vec<JsObject>,
+
+    finalization_registries: Vec<(WeakGc<VTableObject<FinalizationRegistry>>, Arc<AtomicBool>)>,
 
     can_block: bool,
 
@@ -538,6 +547,38 @@ impl Context {
         self.kept_alive.clear();
     }
 
+    /// Records a [`FinalizationRegistry`] so synchronous hosts can drive its cleanup callbacks
+    /// without running a persistent async future per registry.
+    pub(crate) fn register_finalization_registry(
+        &mut self,
+        registry: WeakGc<VTableObject<FinalizationRegistry>>,
+        dirty: Arc<AtomicBool>,
+    ) {
+        self.finalization_registries.push((registry, dirty));
+    }
+
+    /// Runs cleanup callbacks for every live [`FinalizationRegistry`] whose registered targets
+    /// were collected, returning any errors thrown by those callbacks.
+    pub fn run_finalization_registries(&mut self) -> Vec<JsError> {
+        let mut ready = Vec::new();
+        self.finalization_registries.retain(|(weak, dirty)| {
+            let Some(registry) = weak.upgrade() else {
+                return false;
+            };
+            if dirty.swap(false, Ordering::AcqRel) {
+                ready.push(JsObject::from_inner(registry));
+            }
+            true
+        });
+        let mut errors = Vec::new();
+        for registry in ready {
+            if let Err(err) = FinalizationRegistry::cleanup(&registry, self) {
+                errors.push(err);
+            }
+        }
+        errors
+    }
+
     /// Retrieves the current stack trace of the context.
     ///
     /// The stack trace is returned ordered with the most recent frames first.
@@ -546,6 +587,12 @@ impl Context {
         // The first frame is always a dummy frame (see `Vm` implementation for more details),
         // so skip the dummy frame and return the reversed list so that the most recent frames are first.
         self.vm.frames.iter().skip(1).rev()
+    }
+
+    /// Captures up to `limit` call sites (newest first) with source file, line, column and name.
+    #[must_use]
+    pub fn capture_call_sites(&self, limit: usize) -> Vec<CallSiteInfo> {
+        builtins::error::capture_call_site_infos(self, limit)
     }
 
     /// Replaces the currently active realm with `realm`, and returns the old realm.
@@ -605,7 +652,7 @@ impl Context {
     /// iteration or call throws a [`RuntimeLimitError::Interrupted`](crate::RuntimeLimitError),
     /// which JavaScript cannot catch. Every handle asked for stops the same context.
     pub fn interrupt_handle(&mut self) -> InterruptHandle {
-        InterruptHandle(std::sync::Arc::clone(self.vm.requests()))
+        InterruptHandle(Arc::clone(self.vm.requests()))
     }
 
     /// Get the [`RuntimeLimits`].
@@ -1290,6 +1337,7 @@ impl ContextBuilder {
             #[cfg(feature = "fuzz")]
             instructions_remaining: self.instructions_remaining,
             kept_alive: Vec::new(),
+            finalization_registries: Vec::new(),
             host_hooks,
             clock,
             job_executor,
@@ -1375,23 +1423,21 @@ where
 
 /// Stops what a [`Context`] is running, from any thread; see [`Context::interrupt_handle`].
 #[derive(Debug, Clone)]
-pub struct InterruptHandle(std::sync::Arc<crate::vm::sampling::Requests>);
+pub struct InterruptHandle(Arc<crate::vm::sampling::Requests>);
 
 impl InterruptHandle {
     /// Asks the context to stop: what it is running throws at its next loop iteration or call.
     /// Asked while nothing runs, it stops the next thing that does.
     pub fn interrupt(&self) {
-        self.0.flags.fetch_or(
-            crate::vm::sampling::INTERRUPT,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.0
+            .flags
+            .fetch_or(crate::vm::sampling::INTERRUPT, Ordering::Relaxed);
     }
 
     /// Withdraws a request not yet acted on.
     pub fn clear(&self) {
-        self.0.flags.fetch_and(
-            !crate::vm::sampling::INTERRUPT,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.0
+            .flags
+            .fetch_and(!crate::vm::sampling::INTERRUPT, Ordering::Relaxed);
     }
 }

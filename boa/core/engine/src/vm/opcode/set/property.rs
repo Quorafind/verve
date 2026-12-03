@@ -3,7 +3,7 @@ use crate::JsValue;
 use crate::value::JsVariant;
 use crate::vm::opcode::{IndexOperand, RegisterOperand, nullish_base_error};
 use crate::{
-    Context, JsNativeError, JsObject, JsResult,
+    Context, JsObject, JsResult,
     builtins::{
         function::set_function_name, typed_array::object::typed_array_element_set_shortcut,
     },
@@ -151,9 +151,7 @@ fn set_by_name(
     let context = &mut InternalMethodPropertyContext::new(context);
     let succeeded = object.__set__(name.clone(), value.clone(), receiver.clone(), context)?;
     if !succeeded && context.vm.frame().code_block.strict() {
-        return Err(JsNativeError::typ()
-            .with_message(format!("cannot set non-writable property: {name}"))
-            .into());
+        return Err(crate::object::operations::set_property_error(&object, &name, receiver).into());
     }
 
     // Cache the property. A set of `length` is never cached: on an array it has to run
@@ -299,9 +297,9 @@ impl SetPropertyByValue {
             &mut context.into(),
         )?;
         if !succeeded && context.vm.frame().code_block.strict() {
-            return Err(JsNativeError::typ()
-                .with_message(format!("cannot set non-writable property: {key}"))
-                .into());
+            return Err(
+                crate::object::operations::set_property_error(&object, &key, &receiver).into(),
+            );
         }
 
         Ok(())

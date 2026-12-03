@@ -100,7 +100,7 @@ fn assigning_a_new_property_walks_the_prototype_chain() {
         TestAction::assert_native_error(
             "(function () { 'use strict'; const o = Object.create(lockedProto); o.x = 5; })()",
             JsNativeErrorKind::Type,
-            "cannot set non-writable property: x",
+            "Cannot assign to read only property 'x' of object '#<Object>'",
         ),
         // A setter on the prototype runs, and nothing is created on the receiver.
         TestAction::run(
@@ -135,7 +135,7 @@ fn assigning_a_new_property_walks_the_prototype_chain() {
         TestAction::assert_native_error(
             "(function () { 'use strict'; const o = Object.preventExtensions({}); o.x = 1; })()",
             JsNativeErrorKind::Type,
-            "cannot set non-writable property: x",
+            "Cannot add property x, object is not extensible",
         ),
         // A frozen data property on the receiver itself stays non-writable.
         TestAction::run("const frozen = Object.freeze({ x: 1 }); frozen.x = 2;"),

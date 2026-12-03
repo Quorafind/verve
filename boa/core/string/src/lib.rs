@@ -29,7 +29,7 @@ use crate::display::{JsStrDisplayEscaped, JsStrDisplayLossy, JsStringDebugInfo};
 use crate::iter::CodePointsIter;
 use crate::r#type::{Latin1, Utf16};
 pub use crate::vtable::StaticString;
-use crate::vtable::{RopeString, SequenceString, SliceString};
+use crate::vtable::{ExternalString, RopeString, SequenceString, SliceString};
 #[doc(inline)]
 pub use crate::{
     builder::{CommonJsStringBuilder, Latin1JsStringBuilder, Utf16JsStringBuilder},
@@ -121,6 +121,9 @@ pub(crate) enum JsStringKind {
 
     /// A lazy concatenation of two strings, flattened on first read. See [`RopeString`].
     Rope = 4,
+
+    /// An externally owned Latin1 or UTF-16 string with a drop hook. See [`ExternalString`].
+    External = 5,
 }
 
 /// A Latin1 or UTF-16–encoded, reference counted, immutable string.
@@ -576,6 +579,53 @@ impl JsString {
         Self {
             ptr: NonNull::from_ref(str).cast(),
         }
+    }
+
+    /// Creates a [`JsString`] backed by externally owned Latin-1 bytes, invoking `on_drop` once
+    /// the last reference to the string is dropped.
+    ///
+    /// # Safety
+    ///
+    /// - If `len > 0`, `ptr` must be non-null and valid for reads of `len` bytes for the entire
+    ///   lifetime of the returned [`JsString`], and the bytes must not be mutated.
+    #[must_use]
+    pub unsafe fn from_external_latin1(
+        ptr: *const u8,
+        len: usize,
+        on_drop: Option<Box<dyn FnOnce()>>,
+    ) -> Self {
+        let slice = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: guaranteed by caller when `len > 0`.
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        // SAFETY: backing slice remains valid until `on_drop` fires.
+        unsafe { ExternalString::create(JsStr::latin1(slice), on_drop) }
+    }
+
+    /// Creates a [`JsString`] backed by externally owned UTF-16 code units, invoking `on_drop`
+    /// once the last reference to the string is dropped.
+    ///
+    /// # Safety
+    ///
+    /// - If `len > 0`, `ptr` must be non-null, aligned to `align_of::<u16>()`, and valid for
+    ///   reads of `len` `u16` units for the entire lifetime of the returned [`JsString`], and the
+    ///   units must not be mutated.
+    #[must_use]
+    pub unsafe fn from_external_utf16(
+        ptr: *const u16,
+        len: usize,
+        on_drop: Option<Box<dyn FnOnce()>>,
+    ) -> Self {
+        let slice = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: guaranteed by caller when `len > 0`.
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        // SAFETY: backing slice remains valid until `on_drop` fires.
+        unsafe { ExternalString::create(JsStr::utf16(slice), on_drop) }
     }
 
     /// Create a [`JsString`] from an existing `JsString` and start, end
