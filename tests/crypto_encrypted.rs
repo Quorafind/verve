@@ -38,16 +38,16 @@ fn run(body: &str) -> Vec<String> {
 
 fn run_tls(script: &str) -> String {
     let mut rt = Runtime::new();
-    let mut permissions = Permissions::default();
-    permissions.listen = ListenPermission::Any;
-    permissions.outbound.push(NetworkRule {
-        host: Some("127.0.0.1".into()),
-        port: None,
-    });
-    permissions.outbound.push(NetworkRule {
-        host: Some("localhost".into()),
-        port: None,
-    });
+    let permissions = Permissions {
+        listen: ListenPermission::Any,
+        outbound: ["127.0.0.1", "localhost"]
+            .map(|host| NetworkRule {
+                host: Some(host.into()),
+                port: None,
+            })
+            .into(),
+        ..Permissions::default()
+    };
     rt.set_permissions(permissions);
     let prelude = tls_support::prelude();
     let source = format!("{prelude}\n{script}");
