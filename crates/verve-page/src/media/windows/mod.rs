@@ -10,6 +10,8 @@ mod byte_stream;
 mod engine;
 mod frame;
 mod loader;
+mod mse_source;
+mod mse_types;
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
@@ -28,7 +30,7 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{BSTR, Result as WinResult, implement};
 
-use engine::{SharedBridge, WorkerMsg, run_worker};
+use engine::{DEFAULT_IDLE_TIMEOUT, SharedBridge, WorkerMsg, run_worker};
 use loader::MfLibrary;
 
 use crate::media::{MediaBackend, MediaByteSource, VideoFrame, VideoFrameTable};
@@ -37,9 +39,9 @@ use crate::media::{MediaBackend, MediaByteSource, VideoFrame, VideoFrameTable};
 pub struct WindowsMediaBackend {
     mf: Arc<MfLibrary>,
     bridge: Arc<SharedBridge>,
-    worker_tx: Option<Sender<WorkerMsg>>,
     worker_thread: Option<JoinHandle<()>>,
     hidden: bool,
+    idle_timeout: Duration,
 }
 
 impl WindowsMediaBackend {
@@ -50,35 +52,78 @@ impl WindowsMediaBackend {
         Some(Self {
             mf,
             bridge: Arc::new(SharedBridge::new()),
-            worker_tx: None,
             worker_thread: None,
             hidden: false,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
         })
     }
 
-    fn ensure_worker(&mut self) -> Option<&Sender<WorkerMsg>> {
-        if self.worker_tx.is_none() {
-            let (tx, rx) = mpsc::channel::<WorkerMsg>();
-            let tx_self = tx.clone();
-            let mf = Arc::clone(&self.mf);
-            let bridge = Arc::clone(&self.bridge);
-            let handle = std::thread::Builder::new()
-                .name("verve-mf-engine".into())
-                .spawn(move || run_worker(mf, tx_self, rx, bridge))
-                .ok()?;
-            if self.hidden {
-                let _ = tx.send(WorkerMsg::SetHidden(true));
+    fn has_active_worker(&self) -> bool {
+        self.bridge
+            .active_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn send_or_spawn(&mut self, msg: WorkerMsg) -> Result<(), WorkerMsg> {
+        let msg = {
+            let mut slot = self
+                .bridge
+                .active_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = slot.as_ref() {
+                match tx.send(msg) {
+                    Ok(()) => return Ok(()),
+                    Err(mpsc::SendError(unsent)) => {
+                        *slot = None;
+                        unsent
+                    }
+                }
+            } else {
+                msg
             }
-            self.worker_tx = Some(tx);
-            self.worker_thread = Some(handle);
+        };
+        if let Some(old) = self.worker_thread.take() {
+            let _ = old.join();
         }
-        self.worker_tx.as_ref()
+        let (tx, rx) = mpsc::channel::<WorkerMsg>();
+        let tx_self = tx.clone();
+        let mf = Arc::clone(&self.mf);
+        let bridge = Arc::clone(&self.bridge);
+        let idle_timeout = self.idle_timeout;
+        let Ok(handle) = std::thread::Builder::new()
+            .name("verve-mf-engine".into())
+            .spawn(move || run_worker(mf, tx_self, rx, bridge, idle_timeout))
+        else {
+            return Err(msg);
+        };
+        let mut slot = self
+            .bridge
+            .active_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.hidden {
+            let _ = tx.send(WorkerMsg::SetHidden(true));
+        }
+        let sent = tx.send(msg);
+        *slot = Some(tx);
+        drop(slot);
+        self.worker_thread = Some(handle);
+        sent.map_err(|err| err.0)
     }
 }
 
 impl Drop for WindowsMediaBackend {
     fn drop(&mut self) {
-        if let Some(tx) = self.worker_tx.take() {
+        let tx = self
+            .bridge
+            .active_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(tx) = tx {
             let _ = tx.send(WorkerMsg::Shutdown);
         }
         if let Some(handle) = self.worker_thread.take() {
@@ -102,13 +147,13 @@ impl MediaBackend for WindowsMediaBackend {
     }
 
     fn submit(&mut self, command: MediaCommand, source: Option<MediaByteSource>) {
-        if matches!(command.kind, verve_dom::MediaCommandKind::Dispose) && self.worker_tx.is_none()
+        if matches!(command.kind, verve_dom::MediaCommandKind::Dispose) && !self.has_active_worker()
         {
             return;
         }
-        if let Some(tx) = self.ensure_worker() {
-            let _ = tx.send(WorkerMsg::Command(command, source));
-        } else if let Some(src) = source {
+        if let Err(WorkerMsg::Command(_, Some(src))) =
+            self.send_or_spawn(WorkerMsg::Command(command, source))
+        {
             src.cancel();
         }
     }
@@ -136,7 +181,12 @@ impl MediaBackend for WindowsMediaBackend {
 
     fn set_hidden(&mut self, hidden: bool) {
         self.hidden = hidden;
-        if let Some(tx) = &self.worker_tx {
+        let slot = self
+            .bridge
+            .active_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = slot.as_ref() {
             let _ = tx.send(WorkerMsg::SetHidden(hidden));
         }
     }
@@ -370,5 +420,305 @@ mod tests {
             },
             None,
         );
+    }
+
+    fn eval_text(runtime: &mut verve::Runtime, code: &str) -> String {
+        let val = runtime.eval(code).expect("eval");
+        val.to_string(runtime.context())
+            .expect("to_string")
+            .to_std_string_escaped()
+    }
+
+    fn pump_until(
+        document: &verve_dom::Document,
+        runtime: &mut verve::Runtime,
+        broker: &crate::media::MediaFetchBroker,
+        backend: &mut WindowsMediaBackend,
+        timeout: Duration,
+        mut pred: impl FnMut(&mut verve::Runtime, &WindowsMediaBackend) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let _ = crate::media::pump_media(document, runtime, broker, backend);
+            runtime.run_microtasks();
+            if pred(runtime, backend) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        false
+    }
+
+    fn make_real_h264_and_aac_fmp4(frames: usize, y: u8, cb: u8, cr: u8) -> (Vec<u8>, Vec<u8>) {
+        use crate::media::mse::test_fmp4::{
+            AAC_LC_48K_STEREO_SILENCE, TestSample, audio_init_segment, h264_avcc_idr_frame,
+            media_segment, video_init_segment,
+        };
+        let v_init = video_init_segment(1, 30_000, 64, 64, (frames as u32) * 1_000);
+        let idr = h264_avcc_idr_frame(64, 64, y, cb, cr, 0);
+        let v_samples: Vec<TestSample<'_>> = (0..frames)
+            .map(|_| TestSample {
+                duration: 1_000,
+                is_keyframe: true,
+                cto: 0,
+                data: &idr,
+            })
+            .collect();
+        let v_seg = media_segment(1, 1, 0, &v_samples);
+
+        let audio_frames = ((frames as u64 * 48_000) / (30 * 1024)).max(4) as usize;
+        let a_init = audio_init_segment(1, 48_000, 2, (audio_frames as u32) * 1024);
+        let a_samples: Vec<TestSample<'_>> = (0..audio_frames)
+            .map(|_| TestSample {
+                duration: 1024,
+                is_keyframe: true,
+                cto: 0,
+                data: AAC_LC_48K_STEREO_SILENCE,
+            })
+            .collect();
+        let a_seg = media_segment(1, 1, 0, &a_samples);
+        ([v_init, v_seg].concat(), [a_init, a_seg].concat())
+    }
+
+    fn assert_decoded_blue_64x64(backend: &WindowsMediaBackend) {
+        let frames = backend.snapshot_frames();
+        let (_, frame) = frames.iter().next().expect("decoded frame");
+        assert_eq!((frame.width, frame.height), (64, 64));
+        let mid = (32 * 64 + 32) * 4;
+        let (b, g, r, a) = (
+            frame.pixels[mid],
+            frame.pixels[mid + 1],
+            frame.pixels[mid + 2],
+            frame.pixels[mid + 3],
+        );
+        assert_eq!(a, 255, "alpha must be opaque");
+        assert!(
+            b > r.saturating_add(40),
+            "expected blue pixel, got BGRA=({b},{g},{r},{a})"
+        );
+    }
+
+    #[test]
+    fn windows_mf_mse_decodes_real_h264_and_aac_end_to_end() {
+        let Some(mut backend) = WindowsMediaBackend::try_new() else {
+            return;
+        };
+        let mut runtime = verve::Runtime::new();
+        let document = verve_dom::install(
+            &mut runtime,
+            verve_dom::Options {
+                url: "https://win-mse.test/player".into(),
+                media_can_play: Some(backend.capability_checker()),
+                ..verve_dom::Options::default()
+            },
+        )
+        .expect("install");
+        let broker = crate::media::MediaFetchBroker::new();
+        let (v_bytes, a_bytes) = make_real_h264_and_aac_fmp4(12, 41, 240, 110);
+        let script = format!(
+            r#"
+            globalThis.v = document.createElement('video');
+            v.muted = true;
+            document.body.append(v);
+            globalThis.ms = new MediaSource();
+            globalThis.done = 0;
+            globalThis.seekedCount = 0;
+            v.addEventListener('seeked', () => globalThis.seekedCount++);
+            ms.addEventListener('sourceopen', () => {{
+                const vsb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+                const asb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+                const onEnd = () => {{ if (++globalThis.done === 2) ms.endOfStream(); }};
+                vsb.addEventListener('updateend', onEnd);
+                asb.addEventListener('updateend', onEnd);
+                vsb.appendBuffer(new Uint8Array({v_bytes:?}));
+                asb.appendBuffer(new Uint8Array({a_bytes:?}));
+            }});
+            v.src = URL.createObjectURL(ms);
+            "#
+        );
+        runtime.eval(&script).expect("eval");
+        runtime.run_microtasks();
+
+        let ready = pump_until(
+            &document,
+            &mut runtime,
+            &broker,
+            &mut backend,
+            Duration::from_secs(8),
+            |rt, be| {
+                eval_text(rt, "String(v.readyState >= 3 && !v.error)") == "true"
+                    && !be.snapshot_frames().is_empty()
+            },
+        );
+        assert!(ready, "MF MSE 未就绪");
+        assert_eq!(
+            eval_text(&mut runtime, "[v.videoWidth,v.videoHeight].join('x')"),
+            "64x64"
+        );
+        assert_decoded_blue_64x64(&backend);
+
+        runtime.eval("v.currentTime = 0.1;").expect("seek");
+        assert!(pump_until(
+            &document,
+            &mut runtime,
+            &broker,
+            &mut backend,
+            Duration::from_secs(5),
+            |rt, _| eval_text(rt, "String(seekedCount >= 1)") == "true",
+        ));
+        runtime.eval("v.play();").expect("play");
+        assert!(pump_until(
+            &document,
+            &mut runtime,
+            &broker,
+            &mut backend,
+            Duration::from_secs(6),
+            |rt, _| eval_text(rt, "String(v.ended)") == "true",
+        ));
+    }
+
+    #[test]
+    fn windows_mf_mse_underrun_resumes_after_second_append() {
+        use crate::media::mse::test_fmp4::{
+            TestSample, h264_avcc_idr_frame, media_segment, video_init_segment,
+        };
+        let Some(mut backend) = WindowsMediaBackend::try_new() else {
+            return;
+        };
+        let mut runtime = verve::Runtime::new();
+        let document = verve_dom::install(
+            &mut runtime,
+            verve_dom::Options {
+                url: "https://win-mse.test/underrun".into(),
+                media_can_play: Some(backend.capability_checker()),
+                ..verve_dom::Options::default()
+            },
+        )
+        .expect("install");
+        let broker = crate::media::MediaFetchBroker::new();
+        let v_init = video_init_segment(1, 30_000, 64, 64, 0);
+        let idr = h264_avcc_idr_frame(64, 64, 149, 43, 21, 0); // 绿色
+        let samples: Vec<TestSample<'_>> = (0..6)
+            .map(|_| TestSample {
+                duration: 1_000,
+                is_keyframe: true,
+                cto: 0,
+                data: &idr,
+            })
+            .collect();
+        let seg1 = [v_init, media_segment(1, 1, 0, &samples)].concat();
+        let seg2 = media_segment(2, 1, 6_000, &samples);
+        let script = format!(
+            r#"
+            globalThis.v = document.createElement('video');
+            v.muted = true;
+            document.body.append(v);
+            globalThis.ms = new MediaSource();
+            ms.addEventListener('sourceopen', () => {{
+                globalThis.sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+                sb.appendBuffer(new Uint8Array({seg1:?}));
+            }});
+            v.srcObject = ms;
+            "#
+        );
+        runtime.eval(&script).expect("eval");
+        runtime.run_microtasks();
+        assert!(pump_until(
+            &document,
+            &mut runtime,
+            &broker,
+            &mut backend,
+            Duration::from_secs(6),
+            |rt, _| eval_text(rt, "String(v.readyState >= 3 && !sb.updating)") == "true",
+        ));
+        runtime.eval("v.play();").expect("play");
+        // 未 endOfStream 前欠载挂起，绝不能误报 ended
+        let _ = pump_until(
+            &document,
+            &mut runtime,
+            &broker,
+            &mut backend,
+            Duration::from_millis(350),
+            |_, _| false,
+        );
+        assert_eq!(eval_text(&mut runtime, "String(v.ended)"), "false");
+
+        // 追加第二段并 endOfStream，唤醒挂起的 RequestSample 并正常播完触发 ended
+        let append2 = format!(
+            "sb.addEventListener('updateend', () => ms.endOfStream(), {{ once: true }}); sb.appendBuffer(new Uint8Array({seg2:?}));"
+        );
+        runtime.eval(&append2).expect("append2");
+        let ended2 = pump_until(
+            &document,
+            &mut runtime,
+            &broker,
+            &mut backend,
+            Duration::from_secs(6),
+            |rt, _| eval_text(rt, "String(v.ended)") == "true",
+        );
+        let diag2 = eval_text(
+            &mut runtime,
+            "[ms.readyState,v.readyState,v.paused,v.ended,v.currentTime,v.duration,v.error && v.error.message].join('|')",
+        );
+        assert!(ended2, "underrun 恢复未触发 ended: {diag2}");
+    }
+
+    #[test]
+    fn idle_worker_exits_after_dispose_and_respawns_on_next_load() {
+        let Some(mut backend) = WindowsMediaBackend::try_new() else {
+            return;
+        };
+        backend.idle_timeout = Duration::from_millis(80);
+        let settings = MediaSettings {
+            volume: 0.0,
+            muted: true,
+            playback_rate: 1.0,
+            looping: false,
+        };
+        let load_once =
+            |be: &mut WindowsMediaBackend, generation: u64| {
+                let wav = make_silent_wav(16_000, 200);
+                let source = MediaByteSource::from_memory(Arc::from(wav), Some("audio/wav".into()));
+                be.submit(
+                    MediaCommand {
+                        node: 202,
+                        generation,
+                        request_id: generation,
+                        kind: MediaCommandKind::Load {
+                            src: "blob:verve-test/idle.wav".into(),
+                            settings,
+                        },
+                    },
+                    Some(source),
+                );
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < deadline {
+                    if be.poll_updates().into_iter().any(|(_, g, u)| {
+                        g == generation && matches!(u, MediaUpdate::Metadata { .. })
+                    }) {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                false
+            };
+
+        assert!(load_once(&mut backend, 1), "首次加载应就绪");
+        assert!(backend.has_active_worker());
+        backend.submit(
+            MediaCommand {
+                node: 202,
+                generation: 1,
+                request_id: 99,
+                kind: MediaCommandKind::Dispose,
+            },
+            None,
+        );
+        let wait_idle = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_idle && backend.has_active_worker() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!backend.has_active_worker(), "空闲超时后后台线程应自动回收");
+        assert!(load_once(&mut backend, 2), "空闲回收后再加载应自动重建");
     }
 }

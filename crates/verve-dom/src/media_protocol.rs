@@ -281,6 +281,10 @@ pub struct MediaState {
     pub buffered: Vec<(f64, f64)>,
     pub played: Vec<(f64, f64)>,
     pub error: Option<MediaError>,
+    /// 内置控制条乐观展示用的挂起播放/暂停请求态（不改变 JS 读取的已确认 `paused`）。
+    pub pending_paused: Option<bool>,
+    /// 内置控制条乐观展示用的挂起 Seek 目标时间（不改变 JS 读取的已确认 `current_time`）。
+    pub pending_seek_time: Option<f64>,
 }
 
 impl Default for MediaState {
@@ -302,6 +306,8 @@ impl Default for MediaState {
             buffered: Vec::new(),
             played: Vec::new(),
             error: None,
+            pending_paused: None,
+            pending_seek_time: None,
         }
     }
 }

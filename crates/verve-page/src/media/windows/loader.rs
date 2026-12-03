@@ -17,7 +17,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SDK_VERSION, ID3D11Device, ID3D11DeviceContext,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFAsyncCallback, IMFAsyncResult, IMFAttributes, IMFDXGIDeviceManager,
+    IMFAsyncCallback, IMFAsyncResult, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer,
+    IMFMediaEventQueue, IMFMediaType, IMFPresentationDescriptor, IMFSample, IMFStreamDescriptor,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -31,6 +32,14 @@ type FnMfCreateDxgiDeviceManager = unsafe extern "system" fn(*mut u32, *mut *mut
 type FnMfCreateAsyncResult =
     unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
 type FnMfInvokeCallback = unsafe extern "system" fn(*mut c_void) -> HRESULT;
+type FnMfCreateEventQueue = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
+type FnMfCreateMediaType = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
+type FnMfCreateMemoryBuffer = unsafe extern "system" fn(u32, *mut *mut c_void) -> HRESULT;
+type FnMfCreatePresentationDescriptor =
+    unsafe extern "system" fn(u32, *const *mut c_void, *mut *mut c_void) -> HRESULT;
+type FnMfCreateSample = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
+type FnMfCreateStreamDescriptor =
+    unsafe extern "system" fn(u32, u32, *const *mut c_void, *mut *mut c_void) -> HRESULT;
 type FnD3d11CreateDevice = unsafe extern "system" fn(
     *mut c_void,
     D3D_DRIVER_TYPE,
@@ -52,6 +61,12 @@ pub(crate) struct MfLibrary {
     mf_create_dxgi_device_manager: FnMfCreateDxgiDeviceManager,
     mf_create_async_result: FnMfCreateAsyncResult,
     mf_invoke_callback: FnMfInvokeCallback,
+    mf_create_event_queue: FnMfCreateEventQueue,
+    mf_create_media_type: FnMfCreateMediaType,
+    mf_create_memory_buffer: FnMfCreateMemoryBuffer,
+    mf_create_presentation_descriptor: FnMfCreatePresentationDescriptor,
+    mf_create_sample: FnMfCreateSample,
+    mf_create_stream_descriptor: FnMfCreateStreamDescriptor,
     d3d11_create_device: FnD3d11CreateDevice,
 }
 
@@ -76,7 +91,7 @@ impl MfLibrary {
         let d3d11 =
             unsafe { LoadLibraryExW(w!("d3d11.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
 
-        // SAFETY: 各导出符号名与微软官方 Win32 ABI 签名完全一致。
+        // SAFETY: 各导出符号名与微软官方 Win32 ABI 签名完全一致，均来自系统 mfplat.dll / d3d11.dll。
         unsafe {
             Some(Arc::new(Self {
                 mf_startup: resolve(mfplat, s!("MFStartup"))?,
@@ -85,6 +100,15 @@ impl MfLibrary {
                 mf_create_dxgi_device_manager: resolve(mfplat, s!("MFCreateDXGIDeviceManager"))?,
                 mf_create_async_result: resolve(mfplat, s!("MFCreateAsyncResult"))?,
                 mf_invoke_callback: resolve(mfplat, s!("MFInvokeCallback"))?,
+                mf_create_event_queue: resolve(mfplat, s!("MFCreateEventQueue"))?,
+                mf_create_media_type: resolve(mfplat, s!("MFCreateMediaType"))?,
+                mf_create_memory_buffer: resolve(mfplat, s!("MFCreateMemoryBuffer"))?,
+                mf_create_presentation_descriptor: resolve(
+                    mfplat,
+                    s!("MFCreatePresentationDescriptor"),
+                )?,
+                mf_create_sample: resolve(mfplat, s!("MFCreateSample"))?,
+                mf_create_stream_descriptor: resolve(mfplat, s!("MFCreateStreamDescriptor"))?,
                 d3d11_create_device: resolve(d3d11, s!("D3D11CreateDevice"))?,
             }))
         }
@@ -146,6 +170,76 @@ impl MfLibrary {
     pub(crate) fn invoke_callback(&self, result: &IMFAsyncResult) -> WinResult<()> {
         // SAFETY: `result` 为有效 `IMFAsyncResult` COM 对象。
         unsafe { (self.mf_invoke_callback)(result.as_raw()).ok() }
+    }
+
+    pub(crate) fn create_event_queue(&self) -> WinResult<IMFMediaEventQueue> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `raw` 为有效输出指针，成功时接管 MF 返回的 COM 引用。
+        unsafe {
+            (self.mf_create_event_queue)(&mut raw).ok()?;
+            Ok(IMFMediaEventQueue::from_raw(raw))
+        }
+    }
+
+    pub(crate) fn create_media_type(&self) -> WinResult<IMFMediaType> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `raw` 为有效输出指针，成功时接管 MF 返回的 COM 引用。
+        unsafe {
+            (self.mf_create_media_type)(&mut raw).ok()?;
+            Ok(IMFMediaType::from_raw(raw))
+        }
+    }
+
+    pub(crate) fn create_memory_buffer(&self, max_len: u32) -> WinResult<IMFMediaBuffer> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `raw` 为有效输出指针，成功时接管 MF 返回的 COM 引用。
+        unsafe {
+            (self.mf_create_memory_buffer)(max_len, &mut raw).ok()?;
+            Ok(IMFMediaBuffer::from_raw(raw))
+        }
+    }
+
+    pub(crate) fn create_sample(&self) -> WinResult<IMFSample> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `raw` 为有效输出指针，成功时接管 MF 返回的 COM 引用。
+        unsafe {
+            (self.mf_create_sample)(&mut raw).ok()?;
+            Ok(IMFSample::from_raw(raw))
+        }
+    }
+
+    pub(crate) fn create_stream_descriptor(
+        &self,
+        stream_id: u32,
+        types: &[IMFMediaType],
+    ) -> WinResult<IMFStreamDescriptor> {
+        let ptrs: Vec<*mut c_void> = types.iter().map(Interface::as_raw).collect();
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `ptrs` 中的指针在本次调用期间均由 `types` 保活；成功时接管返回的 COM 引用。
+        unsafe {
+            (self.mf_create_stream_descriptor)(
+                stream_id,
+                ptrs.len() as u32,
+                ptrs.as_ptr(),
+                &mut raw,
+            )
+            .ok()?;
+            Ok(IMFStreamDescriptor::from_raw(raw))
+        }
+    }
+
+    pub(crate) fn create_presentation_descriptor(
+        &self,
+        descs: &[IMFStreamDescriptor],
+    ) -> WinResult<IMFPresentationDescriptor> {
+        let ptrs: Vec<*mut c_void> = descs.iter().map(Interface::as_raw).collect();
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `ptrs` 中的指针在本次调用期间均由 `descs` 保活；成功时接管返回的 COM 引用。
+        unsafe {
+            (self.mf_create_presentation_descriptor)(ptrs.len() as u32, ptrs.as_ptr(), &mut raw)
+                .ok()?;
+            Ok(IMFPresentationDescriptor::from_raw(raw))
+        }
     }
 
     /// 创建支持 BGRA + 视频加速的 D3D11 设备；硬件不可用时自动退回 WARP 软件设备。

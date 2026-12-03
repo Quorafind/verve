@@ -116,6 +116,8 @@ pub(crate) struct DragState {
     pub(crate) range: Option<(NodeId, String)>,
     /// The media element whose built-in seek or volume track is being dragged.
     pub(crate) media: Option<(NodeId, crate::controls::media_controls::MediaDragKind)>,
+    /// The media built-in button pressed on `mousedown`, awaiting an uncancelled `click`.
+    pub(crate) media_button: Option<(NodeId, crate::controls::media_controls::MediaButtonKind)>,
     /// A range input let go with a value that is not the one it was pressed at: its `change` is
     /// owed after the `mouseup`.
     pub(crate) changed: Option<NodeId>,
@@ -254,6 +256,7 @@ impl Document {
         self.view.borrow_mut().drag.words = None;
         self.view.borrow_mut().drag.range = None;
         self.view.borrow_mut().drag.media = None;
+        self.view.borrow_mut().drag.media_button = None;
         let pressed = pointer.button == 0 && placed && !armed;
         if pressed
             && (self.range_pressed(runtime, target, pointer)
@@ -521,6 +524,7 @@ impl Document {
             }
             return None;
         };
+        self.view.borrow_mut().drag.media_button = None;
         if active.over != Some(target) {
             self.aim(runtime, &mut active, target, pointer, true);
         }

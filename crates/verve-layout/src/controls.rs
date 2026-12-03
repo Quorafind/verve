@@ -829,9 +829,11 @@ pub(crate) fn media_bar_kind(snapshot: &Snapshot, node: NodeId) -> Option<Contro
         .unwrap_or(0.);
     Some(ControlKind::MediaBar(MediaBarState {
         is_video,
-        paused: state.is_none_or(|m| m.paused),
+        paused: state.is_none_or(|m| m.pending_paused.unwrap_or(m.paused)),
         muted: state.map_or(found.attr("muted").is_some(), |m| m.settings.muted),
-        current_time: state.map_or(0., |m| m.current_time.max(0.)),
+        current_time: state.map_or(0., |m| {
+            m.pending_seek_time.unwrap_or(m.current_time).max(0.)
+        }),
         duration,
         buffered_end,
         volume: state.map_or(1., |m| m.settings.volume.clamp(0., 1.)),

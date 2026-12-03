@@ -22,6 +22,13 @@ pub(crate) enum MediaDragKind {
     Volume,
 }
 
+/// 控制栏中在 `click` 时生效的按钮类型（`mousedown` 仅按下不立即切换）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaButtonKind {
+    PlayPause,
+    MuteToggle,
+}
+
 /// 一次指针点击在媒体控制栏上的命中分区。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MediaBarHit {
@@ -138,7 +145,10 @@ fn media_controls_tag(dom: &Dom, node: NodeId) -> Option<bool> {
 }
 
 impl Document {
-    /// 左键按下在 `<video controls>` / `<audio controls>` 上时处理播放/暂停、静音与进度/音量拖动。
+    /// 左键按下在 `<video controls>` / `<audio controls>` 上时处理滑轨拖动与按钮按压记录。
+    ///
+    /// 播放/暂停与静音按钮遵循标准浏览器语义：仅在 `mousedown` 记录按压，待未取消的 `click`
+    /// 且松开仍在同一按钮区域内时才真正切换状态。
     pub(crate) fn media_pressed(
         &self,
         runtime: &mut verve::Runtime,
@@ -157,8 +167,16 @@ impl Document {
         };
         let cx = runtime.context();
         match hit {
-            MediaBarHit::PlayPause => toggle_play_pause(cx, target),
-            MediaBarHit::MuteToggle => toggle_muted(cx, target),
+            MediaBarHit::PlayPause => {
+                self.view.borrow_mut().drag.media_button =
+                    Some((target, MediaButtonKind::PlayPause));
+                return true;
+            }
+            MediaBarHit::MuteToggle => {
+                self.view.borrow_mut().drag.media_button =
+                    Some((target, MediaButtonKind::MuteToggle));
+                return true;
+            }
             MediaBarHit::Seek(ratio) => {
                 self.view.borrow_mut().drag.media = Some((target, MediaDragKind::Seek));
                 seek_to_ratio(cx, target, ratio);
@@ -170,6 +188,37 @@ impl Document {
         }
         runtime.run_microtasks();
         true
+    }
+
+    /// 在未取消的左键 `click` 后执行内置播放/暂停或静音按钮的默认激活行为。
+    pub(crate) fn media_clicked(
+        &self,
+        runtime: &mut verve::Runtime,
+        clicked: NodeId,
+        pressed: (NodeId, MediaButtonKind),
+        pointer: &Pointer,
+    ) {
+        let (node, button) = pressed;
+        if clicked != node {
+            return;
+        }
+        let Some(is_video) = media_controls_tag(&self.state.borrow().dom, node) else {
+            return;
+        };
+        let Some(rect) = self.rect(node) else {
+            return;
+        };
+        let layout = MediaBarLayout::compute(rect, is_video);
+        let Some(hit) = layout.hit_test(pointer.x, pointer.y, rect, is_video) else {
+            return;
+        };
+        let cx = runtime.context();
+        match (button, hit) {
+            (MediaButtonKind::PlayPause, MediaBarHit::PlayPause) => toggle_play_pause(cx, node),
+            (MediaButtonKind::MuteToggle, MediaBarHit::MuteToggle) => toggle_muted(cx, node),
+            _ => return,
+        }
+        runtime.run_microtasks();
     }
 
     /// 按住左键拖动媒体控制栏的进度条或音量条。
@@ -216,8 +265,16 @@ impl Document {
         runtime: &mut verve::Runtime,
         target: NodeId,
         key: &str,
+        modifiers: crate::Modifiers,
     ) -> bool {
         if !self.is_media_controls(target) {
+            return false;
+        }
+        // 不吞掉任何带 Ctrl / Alt / Meta 修饰的组合键（如 Alt+ArrowLeft 浏览器后退）。
+        if modifiers.ctrl || modifiers.alt || modifiers.meta {
+            return false;
+        }
+        if modifiers.shift && !matches!(key, "K" | "M") {
             return false;
         }
         let cx = runtime.context();
@@ -244,7 +301,11 @@ fn toggle_play_pause(context: &mut Context, node: NodeId) {
     let paused = {
         let state = shared(context);
         let state = state.borrow();
-        state.media.records.get(&node).is_none_or(|r| r.data.paused)
+        state
+            .media
+            .records
+            .get(&node)
+            .is_none_or(|r| r.data.pending_paused.unwrap_or(r.data.paused))
     };
     if paused {
         let _ = media::play(context, node);
@@ -358,7 +419,7 @@ fn step_time(context: &mut Context, node: NodeId, delta: f64) {
             return;
         };
         (
-            rec.data.current_time,
+            rec.data.pending_seek_time.unwrap_or(rec.data.current_time),
             rec.data.duration.unwrap_or(f64::INFINITY),
         )
     };

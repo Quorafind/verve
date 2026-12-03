@@ -1,6 +1,6 @@
 //! GUI 无关的媒体协议。这里保存状态与命令，不保存解码器、时钟或像素。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use boa_engine::{
@@ -31,6 +31,8 @@ pub(crate) struct MediaStore {
     serial: u64,
     pub can_play: Option<MediaTypeCheck>,
     pub autoplay_policy: AutoplayPolicy,
+    queued_source_errors: VecDeque<NodeId>,
+    source_errors_queued: bool,
 }
 
 #[derive(Default)]
@@ -40,7 +42,11 @@ pub(crate) struct Record {
     from_attr: bool,
     candidates: Vec<SourceCandidate>,
     candidate_index: usize,
+    /// HTML 规范 `can autoplay` 的反向标志：默认允许（`false`），`play()`/`pause()` 或首次判定后置 `true`，`load()` 重置为 `false`。
+    autoplay_disabled: bool,
     autoplay_pending: bool,
+    /// `<source>` 资源选择是否已耗尽全部候选（避免 `play()` 再次调用 `load()` 触发递归）。
+    selection_exhausted: bool,
     connected: bool,
     pending: Vec<(u64, WeakJsObject)>,
     transport: Option<(u64, bool)>,
@@ -214,6 +220,30 @@ pub(crate) fn ensure(context: &mut Context, node: NodeId) -> JsResult<()> {
     Ok(())
 }
 
+fn source_change_requires_load(
+    record: &Record,
+    signature: &SourceSignature,
+    connected: bool,
+) -> bool {
+    if record.src_object.is_some() {
+        return false;
+    }
+    if connected && !record.connected && record.data.generation == 0 && !record.selection_exhausted
+    {
+        return true;
+    }
+    if record.source_sig == *signature {
+        return false;
+    }
+    let involves_src_attr = matches!(record.source_sig, SourceSignature::Attr(_))
+        || matches!(signature, SourceSignature::Attr(_));
+    if involves_src_attr {
+        return true;
+    }
+    // HTML 规范 §4.8.11.5：增删改 `<source>` 子元素仅在 networkState 为 EMPTY(0) 或 NO_SOURCE(3) 时触发选源。
+    matches!(record.data.network_state, 0 | 3)
+}
+
 /// DOM 自身的变更队列不依赖 MutationObserver，也不消耗绘制层的变化。
 pub(crate) fn sync(context: &mut Context) -> JsResult<()> {
     let nodes = shared(context).borrow_mut().dom.take_media_changes();
@@ -243,9 +273,7 @@ pub(crate) fn sync(context: &mut Context) -> JsResult<()> {
             let policy = state.media.autoplay_policy;
             let record = state.media.records.get_mut(&node).expect("record");
             let removed = record.connected && !connected;
-            let changed = record.src_object.is_none()
-                && (record.source_sig != signature
-                    || (connected && !record.connected && record.data.generation == 0));
+            let changed = source_change_requires_load(record, &signature, connected);
             let loop_changed = record.data.settings.looping != looping;
             record.connected = connected;
             record.source_sig = signature;
@@ -254,27 +282,27 @@ pub(crate) fn sync(context: &mut Context) -> JsResult<()> {
                 record.data.settings.muted = muted;
             }
             record.data.settings.looping = looping;
-            if autoplay && record.data.paused && !record.data.ended {
+            if !record.autoplay_disabled && autoplay && record.data.paused && !record.data.ended {
                 record.autoplay_pending = true;
             } else if !autoplay {
                 record.autoplay_pending = false;
             }
             if !removed
                 && !changed
+                && !record.autoplay_disabled
                 && record.autoplay_pending
                 && record.data.ready_state >= 3
                 && record.data.paused
                 && record.transport.is_none()
-                && policy.allows(record.data.settings.muted, activated)
             {
+                record.autoplay_disabled = true;
                 record.autoplay_pending = false;
-                let request = state.media.command(node, MediaCommandKind::Play);
-                state
-                    .media
-                    .records
-                    .get_mut(&node)
-                    .expect("record")
-                    .transport = Some((request, false));
+                if policy.allows(record.data.settings.muted, activated) {
+                    let request = state.media.command(node, MediaCommandKind::Play);
+                    let rec = state.media.records.get_mut(&node).expect("record");
+                    rec.transport = Some((request, false));
+                    rec.data.pending_paused = Some(false);
+                }
             }
             (removed, changed, loop_changed)
         };
@@ -318,7 +346,9 @@ fn dispose(context: &mut Context, node: NodeId) -> JsResult<()> {
         record.terminal = false;
         record.candidates.clear();
         record.candidate_index = 0;
+        record.autoplay_disabled = false;
         record.autoplay_pending = false;
+        record.selection_exhausted = false;
         record.settings_requests.clear();
     }
     state.dom.mark(node);
@@ -337,6 +367,49 @@ pub(crate) fn reload_for_src_object(context: &mut Context, node: NodeId) -> JsRe
     load(context, node)
 }
 
+fn queue_rejected_source_errors(context: &mut Context, rejected: Vec<NodeId>) {
+    if rejected.is_empty() {
+        return;
+    }
+    let need_schedule = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        state.media.queued_source_errors.extend(rejected);
+        if state.media.source_errors_queued {
+            false
+        } else {
+            state.media.source_errors_queued = true;
+            true
+        }
+    };
+    if need_schedule {
+        bind::queue_microtask(context, "mediaSourceErrors", flush_source_errors_cb);
+    }
+}
+
+fn flush_source_errors_cb(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    loop {
+        let next = {
+            let state = shared(context);
+            let mut state = state.borrow_mut();
+            match state.media.queued_source_errors.pop_front() {
+                Some(node) => Some(node),
+                None => {
+                    state.media.source_errors_queued = false;
+                    None
+                }
+            }
+        };
+        let Some(source_node) = next else {
+            break;
+        };
+        if shared(context).borrow().dom.exists(source_node) {
+            fire(context, source_node, "error")?;
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
 fn load(context: &mut Context, node: NodeId) -> JsResult<()> {
     ensure(context, node)?;
     crate::mse::detach(context, node)?;
@@ -350,11 +423,7 @@ fn load(context: &mut Context, node: NodeId) -> JsResult<()> {
     if let Some((generation, source_id, settings)) = pending_mse {
         finish_mse_attach(context, node, generation, source_id, settings)?;
     }
-    for source_node in rejected_sources {
-        if shared(context).borrow().dom.exists(source_node) {
-            fire(context, source_node, "error")?;
-        }
-    }
+    queue_rejected_source_errors(context, rejected_sources);
     Ok(())
 }
 
@@ -392,7 +461,9 @@ fn prepare_load(
     record.from_attr = resolved.from_attr;
     record.candidates = resolved.candidates;
     record.candidate_index = 0;
+    record.autoplay_disabled = false;
     record.autoplay_pending = has_autoplay;
+    record.selection_exhausted = !has_source && !resolved.rejected_sources.is_empty();
     record.transport = None;
     record.seek = None;
     record.restart_after_seek = false;
@@ -493,14 +564,22 @@ pub(crate) fn queue_setting(context: &mut Context, node: NodeId, kind: MediaComm
     state.dom.mark(node);
 }
 
-pub(crate) fn play(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
-    ensure(context, node)?;
-    let needs_load = shared(context).borrow().media.records[&node]
-        .data
-        .generation
-        == 0;
+fn prepare_play(context: &mut Context, node: NodeId) -> JsResult<bool> {
+    let needs_load = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        let rec = state.media.records.get_mut(&node).expect("record");
+        rec.autoplay_disabled = true;
+        rec.autoplay_pending = false;
+        rec.data.generation == 0 && !rec.selection_exhausted
+    };
     if needs_load {
         load(context, node)?;
+        // 新 load 会重置 autoplay_disabled，脚本显式调用 play() 仍需保持禁用后续隐式 autoplay。
+        if let Some(rec) = shared(context).borrow_mut().media.records.get_mut(&node) {
+            rec.autoplay_disabled = true;
+            rec.autoplay_pending = false;
+        }
     }
     let (ended, seeking, generation) = {
         let state = shared(context);
@@ -511,14 +590,26 @@ pub(crate) fn play(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
     if ended && !seeking {
         seek(context, node, 0.)?;
         if !active(context, node, generation) {
-            let error = dom_error(context, "媒体源在 seeking 事件中已失效", "AbortError");
-            return native::settled(Err(error), context);
+            return Ok(false);
         }
     }
-    let (generation, terminal, error, ready, paused, existing) = {
+    Ok(true)
+}
+
+pub(crate) fn play(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
+    ensure(context, node)?;
+    if !prepare_play(context, node)? {
+        let error = dom_error(context, "媒体源在 seeking 事件中已失效", "AbortError");
+        return native::settled(Err(error), context);
+    }
+    let (generation, terminal, error, ready, paused, existing, allowed_by_policy) = {
         let state = shared(context);
         let state = state.borrow();
         let r = &state.media.records[&node];
+        let allowed = state
+            .media
+            .autoplay_policy
+            .allows(r.data.settings.muted, state.activation.is_some());
         (
             r.data.generation,
             r.terminal,
@@ -526,6 +617,7 @@ pub(crate) fn play(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
             r.data.ready_state,
             r.data.paused,
             r.transport,
+            allowed,
         )
     };
     if generation == 0 || terminal {
@@ -538,6 +630,14 @@ pub(crate) fn play(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
         );
         return native::settled(Err(error), context);
     }
+    if !allowed_by_policy {
+        let error = dom_error(
+            context,
+            "play() failed because the user didn't interact with the document first.",
+            "NotAllowedError",
+        );
+        return native::settled(Err(error), context);
+    }
     if !paused && ready >= 3 && existing.is_none() {
         return native::settled(Ok(JsValue::undefined()), context);
     }
@@ -547,12 +647,10 @@ pub(crate) fn play(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
         let state = shared(context);
         let mut state = state.borrow_mut();
         let request = state.media.command(node, MediaCommandKind::Play);
-        state
-            .media
-            .records
-            .get_mut(&node)
-            .expect("record")
-            .transport = Some((request, false));
+        let rec = state.media.records.get_mut(&node).expect("record");
+        rec.transport = Some((request, false));
+        rec.data.pending_paused = Some(false);
+        state.dom.mark(node);
         request
     };
     promise(context, node, request)
@@ -569,12 +667,15 @@ pub(crate) fn pause(context: &mut Context, node: NodeId) -> JsResult<()> {
     let state = shared(context);
     let mut state = state.borrow_mut();
     let r = state.media.records.get_mut(&node).expect("record");
+    r.autoplay_disabled = true;
     r.autoplay_pending = false;
     if r.data.generation != 0 && (!r.data.paused || r.transport.is_some()) {
         let request = state.media.command(node, MediaCommandKind::Pause);
         let r = state.media.records.get_mut(&node).expect("record");
         r.transport = Some((request, true));
+        r.data.pending_paused = Some(true);
         r.restart_after_seek = false;
+        state.dom.mark(node);
     }
     Ok(())
 }
@@ -604,15 +705,17 @@ pub(crate) fn seek(context: &mut Context, node: NodeId, position: f64) -> JsResu
             .data
             .duration
             .unwrap_or(f64::INFINITY);
+        let target_time = position.min(duration);
         let request = state.media.command(
             node,
             MediaCommandKind::Seek {
-                current_time: position.min(duration),
+                current_time: target_time,
             },
         );
         let r = state.media.records.get_mut(&node).expect("record");
         r.seek = Some(request);
         r.data.seeking = true;
+        r.data.pending_seek_time = Some(target_time);
         state.dom.mark(node);
     }
     fire(context, node, "seeking")
@@ -831,25 +934,24 @@ fn apply_frame_ready(state: &mut State, node: NodeId) -> JsResult<Option<Effects
         }
         r.data.ready_state = 3;
         r.data.network_state = 1;
-        let allow = r.autoplay_pending
-            && r.data.paused
-            && r.transport.is_none()
-            && policy.allows(r.data.settings.muted, activated);
-        if allow {
+        let pending = !r.autoplay_disabled && r.autoplay_pending;
+        // 规范：首次到达 canplay 时消费本次自动播放资格，被策略拦截后绝不在后续页面点击时复活。
+        if pending {
+            r.autoplay_disabled = true;
             r.autoplay_pending = false;
         }
-        allow
+        pending
+            && r.data.paused
+            && r.transport.is_none()
+            && policy.allows(r.data.settings.muted, activated)
     };
     let mut effects = Effects::default();
     effects.events.extend(["loadeddata", "canplay"]);
     if should_autoplay {
         let request = state.media.command(node, MediaCommandKind::Play);
-        state
-            .media
-            .records
-            .get_mut(&node)
-            .expect("record")
-            .transport = Some((request, false));
+        let rec = state.media.records.get_mut(&node).expect("record");
+        rec.transport = Some((request, false));
+        rec.data.pending_paused = Some(false);
     }
     Ok(Some(effects))
 }
@@ -867,6 +969,7 @@ fn apply_playing(state: &mut State, node: NodeId, request_id: u64) -> JsResult<O
     }
     effects.events.push("playing");
     r.data.paused = false;
+    r.data.pending_paused = None;
     r.data.ended = false;
     r.data.error = None;
     effects.transport = r.transport;
@@ -880,6 +983,7 @@ fn apply_paused(state: &mut State, node: NodeId, request_id: u64) -> JsResult<Op
         return Ok(None);
     }
     r.data.paused = true;
+    r.data.pending_paused = None;
     effects.events.push("pause");
     effects.transport = r.transport;
     Ok(Some(effects))
@@ -930,18 +1034,16 @@ fn apply_seeked(
     }
     r.data.current_time = position(current_time)?.min(r.data.duration.unwrap_or(f64::INFINITY));
     r.data.seeking = false;
+    r.data.pending_seek_time = None;
     r.data.ended = false;
     r.seek = None;
     effects.events.extend(["timeupdate", "seeked"]);
     if r.restart_after_seek {
         r.restart_after_seek = false;
         let request = state.media.command(node, MediaCommandKind::Play);
-        state
-            .media
-            .records
-            .get_mut(&node)
-            .expect("record")
-            .transport = Some((request, false));
+        let rec = state.media.records.get_mut(&node).expect("record");
+        rec.transport = Some((request, false));
+        rec.data.pending_paused = Some(false);
     }
     Ok(Some(effects))
 }
@@ -953,6 +1055,7 @@ fn apply_ended(state: &mut State, node: NodeId) -> JsResult<Option<Effects>> {
     }
     if r.data.settings.looping && r.data.seekable {
         r.data.seeking = true;
+        r.data.pending_seek_time = Some(0.);
         r.restart_after_seek = true;
         let request = state
             .media
@@ -961,6 +1064,7 @@ fn apply_ended(state: &mut State, node: NodeId) -> JsResult<Option<Effects>> {
         effects.events.push("seeking");
     } else {
         r.data.paused = true;
+        r.data.pending_paused = None;
         r.data.ended = true;
         effects.settlement = r.transport.map(|(request, _)| {
             (
@@ -977,6 +1081,51 @@ fn apply_ended(state: &mut State, node: NodeId) -> JsResult<Option<Effects>> {
     Ok(Some(effects))
 }
 
+fn advance_source_candidate(
+    state: &mut State,
+    node: NodeId,
+    failed_source: Option<NodeId>,
+    next_idx: usize,
+    next_url: String,
+    settings: MediaSettings,
+    had_play: bool,
+) -> Effects {
+    let next_gen = state.media.next();
+    state.media.commands.retain(|c| c.node != node);
+    let r = state.media.records.get_mut(&node).expect("active record");
+    r.candidate_index = next_idx;
+    r.seek = None;
+    r.restart_after_seek = false;
+    r.settings_requests.clear();
+    r.data = MediaState {
+        generation: next_gen,
+        src: next_url.clone(),
+        settings,
+        network_state: 2,
+        ..MediaState::default()
+    };
+    state.media.command(
+        node,
+        MediaCommandKind::Load {
+            src: next_url,
+            settings,
+        },
+    );
+    if had_play {
+        let play_req = state.media.command(node, MediaCommandKind::Play);
+        let r = state.media.records.get_mut(&node).expect("active record");
+        r.transport = Some((play_req, false));
+        r.data.pending_paused = Some(false);
+        for (req, _) in &mut r.pending {
+            *req = play_req;
+        }
+    }
+    Effects {
+        source_error: failed_source,
+        ..Effects::default()
+    }
+}
+
 fn apply_error(
     state: &mut State,
     node: NodeId,
@@ -986,70 +1135,55 @@ fn apply_error(
     if !(1..=4).contains(&code) {
         return Err(type_error("MediaError code 必须为 1..=4"));
     }
-    let next_candidate = {
+    // 仅在尚未进入 HAVE_METADATA (ready_state == 0) 时允许 `<source>` 候选回退。
+    let source_selection = {
         let r = state.media.records.get(&node).expect("active record");
-        if !r.from_attr && r.candidate_index + 1 < r.candidates.len() {
-            Some((
-                r.candidates[r.candidate_index].source_node,
-                r.candidate_index + 1,
-                r.candidates[r.candidate_index + 1].url.clone(),
-                r.data.settings,
-                r.transport.is_some_and(|(_, paused)| !paused),
-            ))
+        if !r.from_attr && r.data.ready_state == 0 {
+            let failed_source = r
+                .candidates
+                .get(r.candidate_index)
+                .and_then(|c| c.source_node);
+            if r.candidate_index + 1 < r.candidates.len() {
+                Some(Ok((
+                    failed_source,
+                    r.candidate_index + 1,
+                    r.candidates[r.candidate_index + 1].url.clone(),
+                    r.data.settings,
+                    r.transport.is_some_and(|(_, paused)| !paused),
+                )))
+            } else {
+                Some(Err(failed_source))
+            }
         } else {
             None
         }
     };
-    if let Some((failed_source, next_idx, next_url, settings, had_play)) = next_candidate {
-        let next_gen = state.media.next();
-        state.media.commands.retain(|c| c.node != node);
-        let r = state.media.records.get_mut(&node).expect("active record");
-        r.candidate_index = next_idx;
-        r.seek = None;
-        r.restart_after_seek = false;
-        r.settings_requests.clear();
-        r.data = MediaState {
-            generation: next_gen,
-            src: next_url.clone(),
-            settings,
-            network_state: 2,
-            ..MediaState::default()
-        };
-        state.media.command(
-            node,
-            MediaCommandKind::Load {
-                src: next_url,
-                settings,
-            },
-        );
-        if had_play {
-            let play_req = state.media.command(node, MediaCommandKind::Play);
-            let r = state.media.records.get_mut(&node).expect("active record");
-            r.transport = Some((play_req, false));
-            for (req, _) in &mut r.pending {
-                *req = play_req;
-            }
-        }
-        return Ok(Some(Effects {
-            source_error: failed_source,
-            ..Effects::default()
-        }));
+    if let Some(Ok((failed, next_idx, next_url, settings, had_play))) = source_selection {
+        let effects =
+            advance_source_candidate(state, node, failed, next_idx, next_url, settings, had_play);
+        return Ok(Some(effects));
     }
     let (r, mut effects) = open_record(state, node);
-    r.data.error = Some(MediaError {
-        code,
-        message: message.clone(),
-    });
     r.data.paused = true;
+    r.data.pending_paused = None;
     r.data.seeking = false;
+    r.data.pending_seek_time = None;
     r.data.ready_state = 0;
     r.data.network_state = 3;
     r.transport = None;
     r.seek = None;
     r.restart_after_seek = false;
     r.terminal = true;
-    effects.events.push("error");
-    effects.settlement = Some((None, Some(("NotSupportedError".into(), message))));
+    effects.settlement = Some((None, Some(("NotSupportedError".into(), message.clone()))));
+    if let Some(Err(last_source)) = source_selection {
+        // HTML 规范：`<source>` 模式耗尽全部候选时错误派发在最后一个 `<source>`，元素自身 `error` 保持 null。
+        r.data.error = None;
+        r.selection_exhausted = true;
+        effects.source_error = last_source;
+    } else {
+        r.data.error = Some(MediaError { code, message });
+        effects.events.push("error");
+    }
     state.media.commands.retain(|c| c.node != node);
     Ok(Some(effects))
 }
@@ -1071,6 +1205,7 @@ fn apply_command_failed(
     r.settings_requests.retain(|(id, _)| *id != request_id);
     if play || pause {
         r.transport = None;
+        r.data.pending_paused = None;
     }
     if play {
         r.data.paused = true;
@@ -1078,6 +1213,7 @@ fn apply_command_failed(
     if seek {
         r.seek = None;
         r.data.seeking = false;
+        r.data.pending_seek_time = None;
         r.restart_after_seek = false;
     }
     r.data.error = Some(MediaError {

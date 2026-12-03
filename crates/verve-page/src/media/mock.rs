@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use verve_dom::{MediaSettings, NodeId};
 
+use super::mse::MseSession;
+use super::mse::types::secs_to_hns;
 use super::{
     CanPlay, MediaBackend, MediaByteSource, MediaCommand, MediaCommandKind, MediaTypeCheck,
     MediaUpdate, VideoFrame, VideoFrameTable,
@@ -41,6 +43,9 @@ struct MockPlayer {
     ended: bool,
     last_tick: Option<Instant>,
     frame: Option<Arc<VideoFrame>>,
+    mse: Option<Arc<MseSession>>,
+    metadata_sent: bool,
+    frame_ready_sent: bool,
 }
 
 /// 跨平台内存模拟媒体后端（支持脚本化媒体源配置、可控假时钟 `advance()` 与合成视频帧）。
@@ -62,6 +67,7 @@ impl Default for MockMediaBackend {
             default_source: None,
             supported_mimes: Arc::new(vec![
                 ("video/mp4".into(), CanPlay::Probably),
+                ("audio/mp4".into(), CanPlay::Probably),
                 ("audio/mpeg".into(), CanPlay::Probably),
                 ("audio/wav".into(), CanPlay::Maybe),
             ]),
@@ -113,6 +119,9 @@ impl MockMediaBackend {
                 continue;
             }
             let next = (player.current_time + secs * player.settings.playback_rate).max(0.);
+            if let Some(session) = &player.mse {
+                session.set_playback_time(next);
+            }
             if player.duration.is_finite() && next >= player.duration {
                 player.current_time = player.duration;
                 player.playing = false;
@@ -187,6 +196,9 @@ impl MockMediaBackend {
                         ended: false,
                         last_tick: None,
                         frame,
+                        mse: None,
+                        metadata_sent: true,
+                        frame_ready_sent: true,
                     },
                 );
                 self.pending.push((
@@ -240,6 +252,9 @@ impl MockMediaBackend {
         let clamped = current_time.clamp(0., player.duration);
         player.current_time = clamped;
         player.ended = false;
+        if let Some(session) = &player.mse {
+            session.seek_all(secs_to_hns(clamped));
+        }
         if player.width > 0 && player.height > 0 {
             self.frame_seq += 1;
             player.frame = Some(make_solid_frame(
@@ -291,6 +306,260 @@ impl MockMediaBackend {
             player.last_tick = None;
             self.pending
                 .push((node, generation, MediaUpdate::Paused { request_id }));
+        }
+    }
+
+    fn handle_load_mse(
+        &mut self,
+        node: NodeId,
+        generation: u64,
+        source_id: u32,
+        settings: MediaSettings,
+    ) {
+        if let Some(old) = self.players.remove(&node)
+            && let Some(session) = old.mse
+        {
+            session.shutdown();
+        }
+        self.players.insert(
+            node,
+            MockPlayer {
+                generation,
+                duration: f64::INFINITY,
+                width: 0,
+                height: 0,
+                seekable: true,
+                bgra: [0x20, 0xA0, 0xE0, 0xFF],
+                settings,
+                current_time: 0.,
+                playing: false,
+                ended: false,
+                last_tick: None,
+                frame: None,
+                mse: Some(MseSession::new(source_id)),
+                metadata_sent: false,
+                frame_ready_sent: false,
+            },
+        );
+    }
+
+    fn handle_mse_command(
+        &mut self,
+        node: NodeId,
+        generation: u64,
+        request_id: u64,
+        kind: MediaCommandKind,
+    ) {
+        match kind {
+            MediaCommandKind::LoadMse {
+                source_id,
+                settings,
+            } => self.handle_load_mse(node, generation, source_id, settings),
+            MediaCommandKind::MseAddSourceBuffer {
+                buffer_id, mime, ..
+            } => {
+                if let Some(session) = self.mse_of(node, generation) {
+                    session.add_source_buffer(buffer_id, &mime);
+                }
+            }
+            MediaCommandKind::MseRemoveSourceBuffer { buffer_id, .. } => {
+                if let Some(session) = self.mse_of(node, generation) {
+                    session.remove_source_buffer(buffer_id);
+                }
+            }
+            MediaCommandKind::MseAbort { buffer_id, .. } => {
+                if let Some(session) = self.mse_of(node, generation) {
+                    session.abort(buffer_id);
+                }
+            }
+            MediaCommandKind::MseChangeType {
+                buffer_id, mime, ..
+            } => {
+                if let Some(session) = self.mse_of(node, generation) {
+                    session.change_type(buffer_id, &mime);
+                }
+            }
+            MediaCommandKind::MseSetDuration { duration, .. } => {
+                if let Some(session) = self.mse_of(node, generation) {
+                    session.set_duration(duration);
+                }
+                if let Some(p) = self
+                    .players
+                    .get_mut(&node)
+                    .filter(|p| p.generation == generation)
+                {
+                    p.duration = duration;
+                }
+            }
+            MediaCommandKind::MseEndOfStream { error, .. } => {
+                if let Some(session) = self.mse_of(node, generation) {
+                    session.end_of_stream(error);
+                    self.sync_mse_readiness(node, generation, &session);
+                }
+            }
+            MediaCommandKind::MseAppendBuffer {
+                source_id,
+                buffer_id,
+                mode,
+                timestamp_offset,
+                append_window_start,
+                append_window_end,
+                data,
+            } => self.handle_mse_append(
+                node,
+                generation,
+                request_id,
+                source_id,
+                buffer_id,
+                mode,
+                timestamp_offset,
+                append_window_start,
+                append_window_end,
+                &data,
+            ),
+            MediaCommandKind::MseRemoveRange {
+                source_id,
+                buffer_id,
+                start,
+                end,
+            } => self.handle_mse_remove(
+                node, generation, request_id, source_id, buffer_id, start, end,
+            ),
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_mse_append(
+        &mut self,
+        node: NodeId,
+        generation: u64,
+        request_id: u64,
+        source_id: u32,
+        buffer_id: u32,
+        mode: verve_dom::AppendMode,
+        timestamp_offset: f64,
+        append_window_start: f64,
+        append_window_end: f64,
+        data: &[u8],
+    ) {
+        let Some(session) = self.mse_of(node, generation) else {
+            return;
+        };
+        let update = match session.append_buffer(
+            buffer_id,
+            mode,
+            timestamp_offset,
+            append_window_start,
+            append_window_end,
+            data,
+        ) {
+            Ok(out) => MediaUpdate::MseBufferUpdated {
+                source_id,
+                buffer_id,
+                request_id,
+                buffered: out.buffered,
+                timestamp_offset: out.timestamp_offset,
+                active: out.active,
+                duration: out.duration,
+            },
+            Err(fail) => MediaUpdate::MseBufferError {
+                source_id,
+                buffer_id,
+                request_id,
+                kind: fail.kind,
+                message: fail.message,
+            },
+        };
+        self.pending.push((node, generation, update));
+        self.sync_mse_readiness(node, generation, &session);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_mse_remove(
+        &mut self,
+        node: NodeId,
+        generation: u64,
+        request_id: u64,
+        source_id: u32,
+        buffer_id: u32,
+        start: f64,
+        end: f64,
+    ) {
+        if let Some(session) = self.mse_of(node, generation)
+            && let Some(out) = session.remove_range(buffer_id, start, end)
+        {
+            self.pending.push((
+                node,
+                generation,
+                MediaUpdate::MseBufferUpdated {
+                    source_id,
+                    buffer_id,
+                    request_id,
+                    buffered: out.buffered,
+                    timestamp_offset: None,
+                    active: out.active,
+                    duration: out.duration,
+                },
+            ));
+        }
+    }
+
+    fn mse_of(&self, node: NodeId, generation: u64) -> Option<Arc<MseSession>> {
+        self.players
+            .get(&node)
+            .filter(|p| p.generation == generation)
+            .and_then(|p| p.mse.clone())
+    }
+
+    fn sync_mse_readiness(&mut self, node: NodeId, generation: u64, session: &Arc<MseSession>) {
+        let Some(player) = self
+            .players
+            .get_mut(&node)
+            .filter(|p| p.generation == generation)
+        else {
+            return;
+        };
+        if session.is_topology_ready() {
+            let (w, h) = session.video_dimensions();
+            let dur = session.effective_duration().unwrap_or(f64::INFINITY);
+            let dims_changed = player.width != w || player.height != h;
+            let dur_changed = (player.duration - dur).abs() > 1e-6 && dur.is_finite();
+            player.width = w;
+            player.height = h;
+            if dur.is_finite() {
+                player.duration = dur;
+            }
+            if !player.metadata_sent || dims_changed || dur_changed {
+                player.metadata_sent = true;
+                self.pending.push((
+                    node,
+                    generation,
+                    MediaUpdate::Metadata {
+                        duration: player.duration,
+                        width: w,
+                        height: h,
+                        seekable: true,
+                    },
+                ));
+            }
+        }
+        if player.metadata_sent
+            && !player.frame_ready_sent
+            && !session.overall_buffered().is_empty()
+        {
+            player.frame_ready_sent = true;
+            if player.width > 0 && player.height > 0 {
+                self.frame_seq += 1;
+                player.frame = Some(make_solid_frame(
+                    self.frame_seq,
+                    player.width,
+                    player.height,
+                    player.bgra,
+                ));
+            }
+            self.pending
+                .push((node, generation, MediaUpdate::FrameReady));
         }
     }
 }
@@ -361,19 +630,13 @@ impl MediaBackend for MockMediaBackend {
                     .players
                     .get(&node)
                     .is_some_and(|p| p.generation == generation)
+                    && let Some(old) = self.players.remove(&node)
+                    && let Some(session) = old.mse
                 {
-                    self.players.remove(&node);
+                    session.shutdown();
                 }
             }
-            MediaCommandKind::LoadMse { .. }
-            | MediaCommandKind::MseAddSourceBuffer { .. }
-            | MediaCommandKind::MseRemoveSourceBuffer { .. }
-            | MediaCommandKind::MseAppendBuffer { .. }
-            | MediaCommandKind::MseAbort { .. }
-            | MediaCommandKind::MseRemoveRange { .. }
-            | MediaCommandKind::MseChangeType { .. }
-            | MediaCommandKind::MseSetDuration { .. }
-            | MediaCommandKind::MseEndOfStream { .. } => {}
+            other => self.handle_mse_command(node, generation, req, other),
         }
     }
 
@@ -594,6 +857,7 @@ mod tests {
                 r#"
                 globalThis.outcome = 'pending';
                 globalThis.v = document.createElement('video');
+                v.muted = true;
                 v.src = 'clip.mp4';
                 document.body.append(v);
                 v.play().then(() => outcome = 'ok', e => outcome = e.name);

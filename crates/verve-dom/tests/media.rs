@@ -18,6 +18,7 @@ use verve_dom::{
 fn video() -> Page {
     let mut page = Page::new(Options {
         url: "https://pet.test/app/index.html".into(),
+        autoplay_policy: AutoplayPolicy::AllowAll,
         ..Options::default()
     });
     page.eval(
@@ -556,6 +557,7 @@ fn can_play_type_delegates_to_host_capability_checker() {
     on_page(|| {
         let mut page = Page::new(Options {
             url: "https://pet.test/app/index.html".into(),
+            autoplay_policy: AutoplayPolicy::AllowAll,
             media_can_play: Some(Arc::new(|mime| {
                 let lower = mime.to_ascii_lowercase();
                 if lower.starts_with("video/mp4") {
@@ -592,6 +594,7 @@ fn source_elements_filter_by_type_and_fall_back_on_error() {
     on_page(|| {
         let mut page = Page::new(Options {
             url: "https://pet.test/app/index.html".into(),
+            autoplay_policy: AutoplayPolicy::AllowAll,
             media_can_play: Some(Arc::new(|mime| {
                 if mime.to_ascii_lowercase().starts_with("video/mp4") {
                     CanPlay::Maybe
@@ -604,32 +607,29 @@ fn source_elements_filter_by_type_and_fall_back_on_error() {
         page.eval(
             r#"
             globalThis.v = document.createElement('video');
-            globalThis.errs = [];
-            globalThis.playResult = 'pending';
-            const s0 = document.createElement('source');
-            s0.src = 'skip.ogv'; s0.type = 'video/ogg';
-            s0.addEventListener('error', () => errs.push('s0'));
-            const s1 = document.createElement('source');
-            s1.src = 'bad.mp4'; s1.type = 'video/mp4';
-            s1.addEventListener('error', () => errs.push('s1'));
-            const s2 = document.createElement('source');
-            s2.src = 'good.mp4'; s2.type = 'video/mp4';
-            s2.addEventListener('error', () => errs.push('s2'));
+            globalThis.errs = []; globalThis.playResult = 'pending';
+            const add = (src, type, tag) => {
+                const s = document.createElement('source');
+                s.src = src; s.type = type;
+                s.addEventListener('error', () => errs.push(tag));
+                v.append(s);
+            };
+            add('skip.ogv', 'video/ogg', 's0');
+            add('bad.mp4', 'video/mp4', 's1');
+            add('good.mp4', 'video/mp4', 's2');
             v.addEventListener('error', () => errs.push('video'));
-            v.append(s0, s1, s2);
             document.body.append(v);
             v.play().then(() => playResult = 'ok', e => playResult = e.name);
             "#,
         );
-        let commands = page.document.take_media_commands();
-        let first_load = commands
-            .iter()
+        let first_load = page
+            .document
+            .take_media_commands()
+            .into_iter()
             .find(|c| matches!(c.kind, Command::Load { .. }))
-            .expect("first valid <source> emits Load")
-            .clone();
+            .expect("first valid <source> emits Load");
         assert!(
-            matches!(&first_load.kind, Command::Load { src, .. } if src == "https://pet.test/app/bad.mp4"),
-            "unsupported video/ogg must be skipped: {first_load:?}"
+            matches!(&first_load.kind, Command::Load { src, .. } if src == "https://pet.test/app/bad.mp4")
         );
         assert_eq!(page.eval("errs.join(',')"), "s0");
         assert!(update(
@@ -637,21 +637,23 @@ fn source_elements_filter_by_type_and_fall_back_on_error() {
             &first_load,
             Update::Error {
                 code: 3,
-                message: "corrupt mp4".into(),
+                message: "corrupt mp4".into()
             }
         ));
-        assert_eq!(page.eval("errs.join(',')"), "s0,s1");
-        assert_eq!(page.eval("playResult"), "pending");
+        assert_eq!(
+            page.eval("[errs.join(','), playResult].join('|')"),
+            "s0,s1|pending"
+        );
         let fallback = page.document.take_media_commands();
         let second_load = fallback
             .iter()
             .find(|c| matches!(c.kind, Command::Load { .. }))
-            .expect("fallback <source> emits Load")
+            .unwrap()
             .clone();
         let second_play = fallback
             .iter()
             .find(|c| matches!(c.kind, Command::Play))
-            .expect("pending play carries over to fallback source")
+            .unwrap()
             .clone();
         assert!(
             matches!(&second_load.kind, Command::Load { src, .. } if src == "https://pet.test/app/good.mp4")
@@ -661,7 +663,7 @@ fn source_elements_filter_by_type_and_fall_back_on_error() {
             &mut page,
             &second_play,
             Update::Playing {
-                request_id: second_play.request_id,
+                request_id: second_play.request_id
             }
         ));
         assert_eq!(
@@ -763,6 +765,372 @@ fn buffered_played_and_seekable_expose_normalized_time_ranges() {
         assert_eq!(
             page.eval("[v.played.length, v.played.start(0), v.played.end(0)].join('|')"),
             "1|0|2.5"
+        );
+    });
+}
+
+#[test]
+fn pause_cancels_autoplay_even_after_dom_mutation() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            url: "https://pet.test/app/index.html".into(),
+            autoplay_policy: AutoplayPolicy::AllowMuted,
+            ..Options::default()
+        });
+        page.eval(
+            r#"
+            globalThis.v = document.createElement('video');
+            v.autoplay = true; v.muted = true; v.src = 'clip.mp4';
+            document.body.append(v);
+            "#,
+        );
+        let load_cmd = page.document.take_media_commands().pop().unwrap();
+        ready(&mut page, &load_cmd);
+        let play_cmd = page.document.take_media_commands().pop().unwrap();
+        assert!(matches!(play_cmd.kind, Command::Play));
+        assert!(update(
+            &mut page,
+            &play_cmd,
+            Update::Playing {
+                request_id: play_cmd.request_id
+            }
+        ));
+        // 脚本调用 pause() 后，即使再次修改 DOM 属性触发 sync()，也不得重新自动播放。
+        page.eval("v.pause(); v.title = 'paused-by-script';");
+        let cmds = page.document.take_media_commands();
+        assert!(cmds.iter().any(|c| matches!(c.kind, Command::Pause)));
+        assert!(!cmds.iter().any(|c| matches!(c.kind, Command::Play)));
+        let pause_cmd = cmds
+            .into_iter()
+            .find(|c| matches!(c.kind, Command::Pause))
+            .unwrap();
+        assert!(update(
+            &mut page,
+            &pause_cmd,
+            Update::Paused {
+                request_id: pause_cmd.request_id
+            }
+        ));
+        page.eval("v.setAttribute('data-ping', '1');");
+        assert!(
+            page.document.take_media_commands().is_empty(),
+            "paused autoplay video must stay paused after subsequent DOM sync"
+        );
+        assert_eq!(page.eval("String(v.paused)"), "true");
+    });
+}
+
+#[test]
+fn blocked_unmuted_autoplay_does_not_resurrect_after_click() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            url: "https://pet.test/app/index.html".into(),
+            autoplay_policy: AutoplayPolicy::AllowMuted,
+            ..Options::default()
+        });
+        page.eval(
+            r#"
+            globalThis.v = document.createElement('video');
+            v.autoplay = true; v.src = 'loud.mp4';
+            document.body.append(v);
+            "#,
+        );
+        let load_cmd = page.document.take_media_commands().pop().unwrap();
+        ready(&mut page, &load_cmd);
+        assert!(page.document.take_media_commands().is_empty());
+
+        // 用户随后在页面点击激活手势并触发 DOM 变更，先前被拦截的 autoplay 不应复活。
+        let body = page.document.dom().body;
+        page.document.press(&mut page.runtime, body);
+        page.eval("v.setAttribute('data-after-click', '1');");
+        assert!(
+            page.document.take_media_commands().is_empty(),
+            "blocked autoplay must be consumed on first readiness check"
+        );
+    });
+}
+
+#[test]
+fn script_play_enforces_autoplay_policy() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            url: "https://pet.test/app/index.html".into(),
+            autoplay_policy: AutoplayPolicy::AllowMuted,
+            ..Options::default()
+        });
+        page.eval(
+            r#"
+            globalThis.v = document.createElement('video');
+            v.src = 'sound.mp4';
+            document.body.append(v);
+            globalThis.r1 = 'pending'; globalThis.r2 = 'pending';
+            "#,
+        );
+        let load_cmd = page.document.take_media_commands().pop().unwrap();
+        ready(&mut page, &load_cmd);
+        page.eval("v.play().then(() => r1 = 'ok', e => r1 = e.name);");
+        page.runtime.run_microtasks();
+        assert_eq!(page.eval("r1"), "NotAllowedError");
+        assert!(page.document.take_media_commands().is_empty());
+
+        // 静音播放或用户交互激活后允许 play()。
+        let body = page.document.dom().body;
+        page.document.press(&mut page.runtime, body);
+        page.eval("v.play().then(() => r2 = 'ok', e => r2 = e.name);");
+        let cmds = page.document.take_media_commands();
+        assert!(cmds.iter().any(|c| matches!(c.kind, Command::Play)));
+
+        // UserGestureRequired 下即便静音、无手势也必须返回 NotAllowedError。
+        let mut strict = Page::new(Options {
+            url: "https://pet.test/app/index.html".into(),
+            autoplay_policy: AutoplayPolicy::UserGestureRequired,
+            ..Options::default()
+        });
+        strict.eval(
+            r#"
+            globalThis.v = document.createElement('video');
+            v.muted = true; v.src = 'quiet.mp4';
+            document.body.append(v);
+            globalThis.r = 'pending';
+            "#,
+        );
+        let strict_load = strict.document.take_media_commands().pop().unwrap();
+        ready(&mut strict, &strict_load);
+        strict.eval("v.play().then(() => r = 'ok', e => r = e.name);");
+        strict.runtime.run_microtasks();
+        assert_eq!(strict.eval("r"), "NotAllowedError");
+    });
+}
+
+#[test]
+fn exhausted_source_children_fire_error_on_last_source_with_null_video_error() {
+    on_page(|| {
+        let mut page = video();
+        page.eval(
+            r#"
+            globalThis.log = [];
+            const s1 = document.createElement('source'); s1.src = 'a.mp4';
+            s1.addEventListener('error', () => log.push('s1'));
+            const s2 = document.createElement('source'); s2.src = 'b.mp4';
+            s2.addEventListener('error', () => log.push('s2'));
+            v.addEventListener('error', () => log.push('video'));
+            v.append(s1, s2);
+            "#,
+        );
+        let load1 = page.document.take_media_commands().pop().unwrap();
+        assert!(update(
+            &mut page,
+            &load1,
+            Update::Error {
+                code: 4,
+                message: "a failed".into()
+            }
+        ));
+        let load2 = page.document.take_media_commands().pop().unwrap();
+        assert!(update(
+            &mut page,
+            &load2,
+            Update::Error {
+                code: 4,
+                message: "b failed".into()
+            }
+        ));
+        assert_eq!(
+            page.eval("[log.join(','), v.networkState, v.error === null].join('|')"),
+            "s1,s2|3|true"
+        );
+    });
+}
+
+#[test]
+fn type_rejected_source_fires_error_async_and_play_in_handler_does_not_recurse() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            url: "https://pet.test/app/index.html".into(),
+            autoplay_policy: AutoplayPolicy::AllowAll,
+            media_can_play: Some(Arc::new(|_| CanPlay::No)),
+            ..Options::default()
+        });
+        page.eval(
+            r#"
+            globalThis.v = document.createElement('video');
+            globalThis.syncCount = -1;
+            globalThis.errCount = 0;
+            globalThis.playErr = 'pending';
+            const s = document.createElement('source');
+            s.src = 'nope.ogv'; s.type = 'video/ogg';
+            s.addEventListener('error', () => {
+                errCount++;
+                v.play().catch(e => playErr = e.name);
+            });
+            document.body.append(v);
+            v.append(s);
+            syncCount = errCount;
+            "#,
+        );
+        page.runtime.run_microtasks();
+        assert_eq!(
+            page.eval("[syncCount, errCount, playErr, v.networkState, v.error === null].join('|')"),
+            "0|1|NotSupportedError|3|true"
+        );
+    });
+}
+
+#[test]
+fn post_metadata_error_does_not_fall_back_and_live_source_append_does_not_reload() {
+    on_page(|| {
+        let mut page = video();
+        page.eval(
+            r#"
+            globalThis.log = [];
+            const s1 = document.createElement('source'); s1.src = 'first.mp4';
+            s1.addEventListener('error', () => log.push('s1'));
+            const s2 = document.createElement('source'); s2.src = 'second.mp4';
+            s2.addEventListener('error', () => log.push('s2'));
+            v.addEventListener('error', () => log.push('video'));
+            v.append(s1, s2);
+            "#,
+        );
+        let load1 = page.document.take_media_commands().pop().unwrap();
+        assert!(update(
+            &mut page,
+            &load1,
+            Update::Metadata {
+                duration: 5.,
+                width: 160,
+                height: 90,
+                seekable: true
+            }
+        ));
+        // 元数据就绪期间新增第三个 <source> 不应触发重载。
+        page.eval(
+            "const s3 = document.createElement('source'); s3.src = 'third.mp4'; v.append(s3);",
+        );
+        assert!(
+            page.document.take_media_commands().is_empty(),
+            "appending <source> while already loaded must not restart load()"
+        );
+        // 进入 HAVE_METADATA 后的解码错误属于当前媒体资源，不能回退到 s2。
+        assert!(update(
+            &mut page,
+            &load1,
+            Update::Error {
+                code: 3,
+                message: "mid-stream decode error".into()
+            }
+        ));
+        assert!(page.document.take_media_commands().is_empty());
+        assert_eq!(
+            page.eval("[log.join(','), v.error ? v.error.code : 0].join('|')"),
+            "video|3"
+        );
+    });
+}
+
+fn setup_controls_video() -> (Page, verve_dom::NodeId, verve_dom::MediaBarLayout) {
+    let mut page = Page::new(Options {
+        url: "https://pet.test/app/index.html".into(),
+        autoplay_policy: AutoplayPolicy::AllowMuted,
+        ..Options::default()
+    });
+    page.eval(
+        r#"
+        globalThis.v = document.createElement('video');
+        v.controls = true; v.src = 'clip.mp4';
+        document.body.append(v);
+        "#,
+    );
+    let load_cmd = page.document.take_media_commands().pop().unwrap();
+    ready(&mut page, &load_cmd);
+    let rect = verve_dom::Rect::new(0., 0., 300., 150.);
+    page.document
+        .set_layout(&mut page.runtime, [(load_cmd.node, rect)]);
+    let bar = verve_dom::MediaBarLayout::compute(rect, true);
+    (page, load_cmd.node, bar)
+}
+
+#[test]
+fn media_controls_activate_on_uncanceled_click_and_ignore_modified_keys() {
+    on_page(|| {
+        let (mut page, node, bar) = setup_controls_video();
+        let at = |x: f32, y: f32, buttons: u16| verve_dom::Pointer {
+            x,
+            y,
+            buttons,
+            count: 1,
+            ..verve_dom::Pointer::default()
+        };
+
+        // 1. mousedown 不得提前发出 Play 命令；松开触发未取消 click 才发出。
+        let play_pt = (bar.play_btn.x + 4., bar.play_btn.y + 4.);
+        let mute_pt = (bar.mute_btn.x + 4., bar.mute_btn.y + 4.);
+        page.document
+            .pointer_down_on(&mut page.runtime, node, &at(play_pt.0, play_pt.1, 1));
+        assert!(page.document.take_media_commands().is_empty());
+        page.document
+            .pointer_up_on(&mut page.runtime, node, &at(play_pt.0, play_pt.1, 0));
+        assert!(
+            page.document
+                .take_media_commands()
+                .iter()
+                .any(|c| matches!(c.kind, Command::Play))
+        );
+
+        // 2. 移出按钮松开不切换；click preventDefault 也不切换。
+        page.document
+            .pointer_down_on(&mut page.runtime, node, &at(mute_pt.0, mute_pt.1, 1));
+        page.document
+            .pointer_up_on(&mut page.runtime, node, &at(play_pt.0, play_pt.1, 0));
+        assert_eq!(page.eval("String(v.muted)"), "false");
+
+        page.eval("v.addEventListener('click', e => e.preventDefault(), { once: true });");
+        page.document
+            .pointer_down_on(&mut page.runtime, node, &at(mute_pt.0, mute_pt.1, 1));
+        page.document
+            .pointer_up_on(&mut page.runtime, node, &at(mute_pt.0, mute_pt.1, 0));
+        assert_eq!(page.eval("String(v.muted)"), "false");
+
+        // 3. Alt/Ctrl/Shift 修饰方向键不触发 seek，纯 ArrowRight 才触发。
+        page.document.focus(&mut page.runtime, Some(node));
+        for modifiers in [
+            verve_dom::Modifiers {
+                alt: true,
+                ..verve_dom::Modifiers::default()
+            },
+            verve_dom::Modifiers {
+                ctrl: true,
+                ..verve_dom::Modifiers::default()
+            },
+            verve_dom::Modifiers {
+                shift: true,
+                ..verve_dom::Modifiers::default()
+            },
+        ] {
+            page.document.key_down(
+                &mut page.runtime,
+                &verve_dom::Key {
+                    key: "ArrowRight".into(),
+                    code: "ArrowRight".into(),
+                    modifiers,
+                    repeat: false,
+                },
+            );
+            assert!(page.document.take_media_commands().is_empty());
+        }
+        page.document.key_down(
+            &mut page.runtime,
+            &verve_dom::Key {
+                key: "ArrowRight".into(),
+                code: "ArrowRight".into(),
+                modifiers: verve_dom::Modifiers::default(),
+                repeat: false,
+            },
+        );
+        assert!(
+            page.document
+                .take_media_commands()
+                .iter()
+                .any(|c| matches!(c.kind, Command::Seek { .. }))
         );
     });
 }

@@ -4,6 +4,7 @@
 //! 与跨平台测试后端（[`MockMediaBackend`]）均实现 [`MediaBackend`]。
 
 mod mock;
+pub mod mse;
 pub mod stream;
 mod unsupported;
 #[cfg(all(windows, feature = "media"))]

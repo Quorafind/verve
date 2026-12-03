@@ -194,6 +194,7 @@ fn unsupported_media_backend_settles_video_errors_instead_of_hanging() {
             r#"
                 window.__res = 'pending';
                 window.__v = document.createElement('video');
+                __v.muted = true;
                 __v.src = 'https://example.com/movie.mp4';
                 document.body.append(__v);
                 __v.play().then(() => window.__res = 'ok', e => window.__res = e.name);
@@ -659,6 +660,8 @@ fn audible_playback_keeps_the_tab_alive_and_muting_lets_it_go() {
         None,
         "a paused video keeps nothing alive"
     );
+    let body = guest.document.dom().body;
+    guest.document.press(&mut guest.runtime, body);
     eval(
         &mut guest,
         "v = document.getElementById('v'); v.play(); 'ok'",
