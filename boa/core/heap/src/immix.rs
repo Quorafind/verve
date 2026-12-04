@@ -4,6 +4,7 @@
 
 use core::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use boa_jit_abi::{Bump, CELL_ALIGN};
 
@@ -16,7 +17,17 @@ const LINE_YOUNG: u8 = 1;
 const LINE_OLD: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct BlockAddr(usize);
+pub(crate) struct BlockAddr(pub(crate) usize);
+
+impl BlockAddr {
+    pub(crate) const fn from_addr(addr: usize) -> Self {
+        Self(addr & BLOCK_MASK)
+    }
+
+    pub(crate) const fn base(self) -> usize {
+        self.0
+    }
+}
 
 /// Per-block GC metadata stored outside the 32 `KiB` cell block.
 #[derive(Debug)]
@@ -25,7 +36,7 @@ pub struct BlockSideTable {
     alloc_bitmap: [u64; BITMAP_WORDS],
     line_marks: [u8; LINES_PER_BLOCK],
     logged_bitmap: [Cell<u64>; BITMAP_WORDS],
-    pinned_bitmap: [u64; BITMAP_WORDS],
+    pinned_bitmap: Rc<[Cell<u64>; BITMAP_WORDS]>,
     finalizers: Vec<u16>,
 }
 
@@ -44,7 +55,7 @@ impl BlockSideTable {
             alloc_bitmap: [0; BITMAP_WORDS],
             line_marks: [LINE_FREE; LINES_PER_BLOCK],
             logged_bitmap: [const { Cell::new(0) }; BITMAP_WORDS],
-            pinned_bitmap: [0; BITMAP_WORDS],
+            pinned_bitmap: Rc::new([const { Cell::new(0) }; BITMAP_WORDS]),
             finalizers: Vec::new(),
         }
     }
@@ -91,6 +102,58 @@ impl BlockSideTable {
             self.finalizers
                 .push(u16::try_from(offset).expect("u16 offset"));
         }
+    }
+
+    pub(crate) fn record_evacuated(&mut self, offset: usize, size: usize, has_finalize: bool) {
+        Self::write_bit(&mut self.alloc_bitmap, offset, true);
+        Self::write_bit(&mut self.mark_bitmap, offset, true);
+        self.mark_lines_old(offset, size);
+        if has_finalize {
+            self.finalizers
+                .push(u16::try_from(offset).expect("u16 offset"));
+        }
+    }
+
+    pub(crate) fn unmark(&mut self, offset: usize) {
+        Self::write_bit(&mut self.mark_bitmap, offset, false);
+    }
+
+    pub(crate) fn finalizers(&self) -> &[u16] {
+        &self.finalizers
+    }
+
+    pub(crate) fn has_any_marked(&self) -> bool {
+        self.mark_bitmap.iter().any(|&w| w != 0)
+    }
+
+    pub(crate) fn count_young_lines(&self) -> usize {
+        let mut count = 0usize;
+        for &m in &self.line_marks {
+            if m == LINE_YOUNG {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub(crate) fn line_fragmentation(&self) -> (usize, usize) {
+        let mut live_lines = 0usize;
+        let mut holes = 0usize;
+        let mut seen_live = false;
+        let mut in_hole = false;
+        for &mark in &self.line_marks {
+            if mark != LINE_FREE {
+                live_lines += 1;
+                if in_hole {
+                    holes += 1;
+                    in_hole = false;
+                }
+                seen_live = true;
+            } else if seen_live {
+                in_hole = true;
+            }
+        }
+        (live_lines, holes)
     }
 
     /// Returns `true` if the cell at `offset` is marked (old/sticky or marked in current GC).
@@ -150,12 +213,21 @@ impl BlockSideTable {
     /// Returns `true` if the J2b pinned bit is set for `offset`.
     #[must_use]
     pub fn is_pinned(&self, offset: usize) -> bool {
-        Self::test(&self.pinned_bitmap, offset)
+        let w = offset / CELL_ALIGN;
+        (self.pinned_bitmap[w / 64].get() & (1u64 << (w % 64))) != 0
     }
 
     /// Sets or clears the J2b pinned bit for `offset`.
     pub fn set_pinned(&mut self, offset: usize, value: bool) {
-        Self::write_bit(&mut self.pinned_bitmap, offset, value);
+        self.set_pinned_cell(offset, value);
+    }
+
+    pub(crate) fn set_pinned_cell(&self, offset: usize, value: bool) {
+        set_cell_bitmap_bit(&self.pinned_bitmap, offset, value);
+    }
+
+    pub(crate) fn pinned_bitmap_rc(&self) -> Rc<[Cell<u64>; BITMAP_WORDS]> {
+        Rc::clone(&self.pinned_bitmap)
     }
 
     pub(crate) fn clear(&mut self, reset_all: bool) {
@@ -165,30 +237,51 @@ impl BlockSideTable {
         }
         if reset_all {
             self.alloc_bitmap = [0; BITMAP_WORDS];
-            self.pinned_bitmap = [0; BITMAP_WORDS];
+            self.pinned_bitmap = Rc::new([const { Cell::new(0) }; BITMAP_WORDS]);
             self.finalizers.clear();
         }
     }
 
     pub(crate) fn iter_allocated_offsets(&self) -> impl Iterator<Item = usize> + '_ {
-        self.alloc_bitmap.iter().enumerate().flat_map(|(w, &bits)| {
-            let mut rem = bits;
-            core::iter::from_fn(move || {
-                (rem != 0).then(|| {
-                    let tz = rem.trailing_zeros() as usize;
-                    rem &= rem - 1;
-                    (w * 64 + tz) * CELL_ALIGN
-                })
-            })
-        })
+        iter_bitmap_offsets(&self.alloc_bitmap)
+    }
+
+    pub(crate) fn iter_marked_offsets(&self) -> impl Iterator<Item = usize> + '_ {
+        iter_bitmap_offsets(&self.mark_bitmap)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.alloc_bitmap == [0; BITMAP_WORDS]
             && self.line_marks == [LINE_FREE; LINES_PER_BLOCK]
             && self.logged_bitmap.iter().all(|c| c.get() == 0)
+            && self.pinned_bitmap.iter().all(|c| c.get() == 0)
             && self.finalizers.is_empty()
     }
+}
+
+pub(crate) fn set_cell_bitmap_bit(bitmap: &[Cell<u64>; BITMAP_WORDS], offset: usize, value: bool) {
+    let w = offset / CELL_ALIGN;
+    let mask = 1u64 << (w % 64);
+    let cell = &bitmap[w / 64];
+    let bits = cell.get();
+    if value {
+        cell.set(bits | mask);
+    } else {
+        cell.set(bits & !mask);
+    }
+}
+
+fn iter_bitmap_offsets(bitmap: &[u64; BITMAP_WORDS]) -> impl Iterator<Item = usize> + '_ {
+    bitmap.iter().enumerate().flat_map(|(w, &bits)| {
+        let mut rem = bits;
+        core::iter::from_fn(move || {
+            (rem != 0).then(|| {
+                let tz = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                (w * 64 + tz) * CELL_ALIGN
+            })
+        })
+    })
 }
 
 #[derive(Debug)]
@@ -254,6 +347,18 @@ impl ImmixBlock {
             }
         }
     }
+    pub(crate) fn rebuild_lines_and_finalizers_from_marks(&mut self) {
+        self.side.line_marks.fill(LINE_FREE);
+        let kept_offsets: Vec<usize> = self.side.iter_marked_offsets().collect();
+        for off in kept_offsets {
+            let size = self.mem.cell_at(off).as_cell_ref().byte_size();
+            self.side.mark_lines_old(off, size);
+        }
+        let marks = &self.side.mark_bitmap;
+        self.side
+            .finalizers
+            .retain(|&off| BlockSideTable::test(marks, usize::from(off)));
+    }
 }
 
 #[derive(Debug, Default)]
@@ -267,7 +372,7 @@ pub(crate) struct ImmixSpace {
 }
 
 impl ImmixSpace {
-    fn take_free_block(&mut self) -> BlockAddr {
+    pub(crate) fn take_free_block(&mut self) -> BlockAddr {
         if let Some(id) = self.free_blocks.pop() {
             self.blocks.get_mut(&id).expect("pooled").in_free_pool = false;
             return id;
@@ -414,6 +519,29 @@ impl ImmixSpace {
         for &id in &self.young_blocks {
             if let Some(b) = self.blocks.get_mut(&id) {
                 collect_block_finalizers(b, true, out);
+            }
+        }
+    }
+
+    pub(crate) fn young_blocks(&self) -> &[BlockAddr] {
+        &self.young_blocks
+    }
+
+    pub(crate) fn finish_evac_blocks_minor(&mut self, evac_blocks: &[BlockAddr]) {
+        for &id in evac_blocks {
+            if let Some(b) = self.blocks.get_mut(&id) {
+                let used = b
+                    .side
+                    .line_marks
+                    .iter()
+                    .filter(|&&m| m != LINE_FREE)
+                    .count();
+                if used < LINES_PER_BLOCK {
+                    b.next_scan_line = 0;
+                    self.recyclable_blocks.push(id);
+                } else {
+                    b.next_scan_line = LINES_PER_BLOCK;
+                }
             }
         }
     }

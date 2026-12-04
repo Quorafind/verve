@@ -1,10 +1,11 @@
 //! Immix-style garbage collected heap, compile-time safe handles, and cell runtime for Boa JIT v2.
 //!
-//! Implements the J1 non-moving core heap with `ImmixSpace`, `LargeSpace`, `PermSpace`,
-//! four handle families (`NoGc`/`Gc`/`Value`, `Scope`/`Local`/`LocalValue`,
-//! `GlobalTable`/`Global`/`GlobalValue`, `Member`/`HeapValue`/`WeakMember`),
-//! iterative mark-sweep collection, ephemerons, weak slots, finalizers, `Trace` derive,
-//! and `Heap::verify`. All `unsafe` code is encapsulated inside [`raw`].
+//! Implements `ImmixSpace`, `LargeSpace`, `PermSpace`, four handle families
+//! (`NoGc`/`Gc`/`Value`, `Scope`/`Local`/`LocalValue`, `GlobalTable`/`Global`/`GlobalValue`,
+//! `Member`/`HeapValue`/`WeakMember`), iterative mark-evacuate-sweep sticky-generational
+//! collection with forwarding pointers and [`PinGuard`] pinning, ephemerons, weak slots,
+//! finalizers, `Trace` derive, and `Heap::verify`. All `unsafe` code is encapsulated inside
+//! [`raw`].
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
@@ -20,6 +21,7 @@ mod immix;
 mod large;
 mod managed;
 mod member;
+mod moving;
 mod perm;
 mod raw;
 mod scope;
@@ -35,6 +37,8 @@ mod generational_tests;
 #[cfg(test)]
 mod handle_tests;
 #[cfg(test)]
+mod moving_tests;
+#[cfg(test)]
 mod tests;
 
 pub use boa_jit_abi::{Bump, CELL_ALIGN, RawValue, ValueTag};
@@ -45,11 +49,12 @@ pub use handle::{Gc, HeapCell, NoGc, Value};
 pub use immix::BlockSideTable;
 pub use managed::{ManagedCell, managed_shape};
 pub use member::{HeapValue, Member, WeakMember};
+pub use moving::PinGuard;
 pub use raw::{
     BITMAP_WORDS, BLOCK_MASK, BLOCK_SIZE, CellHeader, CellKind, CellPtr, CellRef, CellShape,
     EphemeronValueSlot, EphemeronValueSlotRef, GlobalSlot, GlobalSlotHeader, LARGE_THRESHOLD,
-    LINE_SIZE, LINES_PER_BLOCK, RawGlobalSlot, SizeRule, WeakSlot, WeakSlotRef, align_up,
-    clone_raw_global, drop_raw_global, raw_global_value,
+    LINE_SIZE, LINES_PER_BLOCK, RawGlobalSlot, RawValueSlotRef, SizeRule, WeakSlot, WeakSlotRef,
+    align_up, clone_raw_global, drop_raw_global, raw_global_value, raw_value_slot_ref,
 };
 pub use scope::{Local, LocalValue, Scope};
 pub use stats::{DEFAULT_GC_THRESHOLD_BYTES, DEFAULT_MAX_POOLED_BLOCKS, HeapConfig, HeapStats};

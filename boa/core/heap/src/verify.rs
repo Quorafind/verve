@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use boa_jit_abi::{CELL_ALIGN, FORWARDING_BIT, RawValue};
 
 use crate::gc::{Heap, Visitor};
-use crate::raw::{BLOCK_SIZE, CellPtr, LINE_SIZE, align_up};
+use crate::raw::{BLOCK_SIZE, CellPtr, LINE_SIZE, align_up, read_forwarding};
 
 /// Structural integrity violation detected by [`Heap::verify`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +48,12 @@ pub enum VerifyError {
         /// Young-generation target referenced by `owner`.
         target: CellPtr,
     },
+    /// An `ImmixSpace` block's `finalizers` list disagrees with its live finalizable cells.
+    InconsistentFinalizers(usize),
+    /// A tracked weak-container owner no longer points to a live cell.
+    InvalidWeakOwner(usize),
+    /// A pending `FinalizationRegistry` entry no longer points to a live cell.
+    InvalidFinalizationReg(usize),
 }
 
 struct VerifyCtx<'a> {
@@ -68,6 +74,7 @@ pub(crate) fn verify_heap(heap: &Heap, roots: &[CellPtr]) -> Result<(), Vec<Veri
     ctx.verify_large();
     ctx.verify_perm();
     ctx.verify_roots(roots);
+    ctx.verify_registries();
     if ctx.errors.is_empty() {
         Ok(())
     } else {
@@ -85,11 +92,15 @@ impl VerifyCtx<'_> {
                 }
                 continue;
             }
+            let mut expected_fin = HashSet::new();
             for off in block.side.iter_allocated_offsets() {
                 let cell = block.mem.cell_at(off);
                 let Some(sz) = self.verify_cell(cell, BLOCK_SIZE - off, false) else {
                     continue;
                 };
+                if cell.as_cell_ref().kind().finalize.is_some() {
+                    expected_fin.insert(u16::try_from(off).expect("u16 offset"));
+                }
                 for line in off / LINE_SIZE..=(off + sz - 1) / LINE_SIZE {
                     if block.side.line_mark(line) == 0 {
                         self.errors.push(VerifyError::CellInFreeLine {
@@ -98,6 +109,17 @@ impl VerifyCtx<'_> {
                         });
                     }
                 }
+            }
+            let mut seen_fin = HashSet::new();
+            let mut fin_ok = true;
+            for &off in block.side.finalizers() {
+                if !expected_fin.contains(&off) || !seen_fin.insert(off) {
+                    fin_ok = false;
+                }
+            }
+            if !fin_ok || seen_fin.len() != expected_fin.len() {
+                self.errors
+                    .push(VerifyError::InconsistentFinalizers(block.mem.base_addr()));
             }
         }
     }
@@ -139,10 +161,26 @@ impl VerifyCtx<'_> {
         self.heap.global_slab.visit_live_slots(&mut check_slot);
     }
 
+    fn verify_registries(&mut self) {
+        for &owner in &self.heap.weak_owners {
+            if !self.heap.is_live(owner) {
+                self.errors
+                    .push(VerifyError::InvalidWeakOwner(owner.addr()));
+            }
+        }
+        for &(target, _) in &self.heap.finalization_regs {
+            if !self.heap.is_live(target) {
+                self.errors
+                    .push(VerifyError::InvalidFinalizationReg(target.addr()));
+            }
+        }
+    }
+
     fn verify_cell(&mut self, cell: CellPtr, bound: usize, exact: bool) -> Option<usize> {
         let word = cell.read_header_word();
         let ok = word != 0
             && (word & FORWARDING_BIT) == 0
+            && read_forwarding(cell).is_none()
             && word.is_multiple_of(CELL_ALIGN)
             && self.heap.known_shapes.contains(&word);
         if !ok {

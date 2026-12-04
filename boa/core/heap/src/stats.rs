@@ -83,6 +83,10 @@ pub struct HeapStats {
     pub old_live_bytes: usize,
     /// Cumulative bytes reclaimed across completed GC cycles.
     pub reclaimed_bytes: usize,
+    /// Cumulative number of live cells relocated by moving GC.
+    pub moved_objects: u64,
+    /// Cumulative bytes copied across live cells relocated by moving GC.
+    pub moved_bytes: usize,
     /// Wall-clock duration of the latest GC cycle.
     pub last_pause: Duration,
     /// Cumulative wall-clock duration spent in GC cycles.

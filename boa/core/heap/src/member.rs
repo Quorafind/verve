@@ -10,7 +10,7 @@ use boa_jit_abi::RawValue;
 
 use crate::gc::{Heap, Visitor};
 use crate::handle::{Gc, HeapCell, NoGc, Value};
-use crate::raw::{CellPtr, WeakSlot, weak_slot_ref};
+use crate::raw::{CellPtr, WeakSlot, raw_value_slot_ref, weak_slot_ref};
 
 /// Arbitrary NaN-boxed value stored inside a GC-managed heap cell.
 #[repr(transparent)]
@@ -56,7 +56,7 @@ impl HeapValue {
 
     /// Records this field with `visitor` during GC tracing.
     pub fn trace(&self, visitor: &mut Visitor) {
-        visitor.visit_raw_value(self.0.get());
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.0));
     }
 }
 
