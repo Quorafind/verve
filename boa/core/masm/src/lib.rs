@@ -1,16 +1,24 @@
-//! Portable macro-assembler framework and native instruction encoders for Boa JIT v2.
+//! Portable macro-assembler framework, native instruction encoders, and executable
+//! memory management for Boa JIT v2.
 //!
-//! This crate has zero external dependencies and provides the architecture-independent
-//! [`Assembler`] buffer, typed [`Label`] allocation, forward/backward branch fixup
-//! patching, and architecture-specific instruction encoders (starting with [`x64`]).
+//! This crate provides:
+//! - the architecture-independent [`Assembler`] buffer, typed [`Label`] allocation,
+//!   and forward/backward branch fixup patching;
+//! - target instruction encoders (starting with [`x64`]);
+//! - the portable [`macro_asm::MacroAssembler`] trait and architecture backends;
+//! - [`exec`], the sole module permitted to use `unsafe` code, providing W^X
+//!   executable code pages, memory budgets, and platform unwind registration.
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
-#![cfg_attr(not(test), forbid(unsafe_code))]
+#![cfg_attr(not(test), deny(unsafe_code))]
 
 use core::fmt;
 use core::marker::PhantomData;
 use std::error::Error;
 
+#[allow(unsafe_code)]
+pub mod exec;
+pub mod macro_asm;
 pub mod x64;
 
 /// Opaque handle to a code position within an [`Assembler`].

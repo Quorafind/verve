@@ -1,6 +1,6 @@
 [package]
 name = "boa_masm"
-description = "Portable macro-assembler and native instruction encoders for Boa JIT v2."
+description = "Portable macro-assembler, native instruction encoders, and executable memory manager for Boa JIT v2."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -9,6 +9,17 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+boa_jit_abi.workspace = true
+# W^X page allocation and protection for executable code regions.
+region = "3.0.2"
+
+# `MAP_JIT` pages on macOS, which the hardened runtime allows with `allow-jit` alone.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.180"
+
+# Instruction cache maintenance for freshly written code; x86-64 keeps its caches coherent.
+[target.'cfg(not(target_arch = "x86_64"))'.dependencies]
+wasmtime-internal-jit-icache-coherence = "=48.0.7"
 
 [lints]
 workspace = true
