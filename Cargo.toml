@@ -110,6 +110,9 @@ hickory-resolver = { version = "0.24", features = ["system-config"], optional = 
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 # Native trust anchors; loaded off the JavaScript thread.
 rustls-native-certs = "0.8"
+# Bundled Mozilla root certificates so Windows lazy-downloaded roots (e.g. Certainly, new ISRG/GTS)
+# verify reliably on first visit alongside system/enterprise trust anchors.
+webpki-roots = "1.0"
 # Node's PEM ca/cert/key options, parsed without OpenSSL.
 rustls-pemfile = "2.2"
 # Decode getPeerCertificate metadata; TLS verification itself remains rustls/webpki. Only with

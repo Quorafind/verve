@@ -125,7 +125,8 @@ fn key(pem: &[u8]) -> io::Result<rustls::pki_types::PrivateKeyDer<'static>> {
 fn native_roots() -> &'static Arc<rustls::RootCertStore> {
     static NATIVE: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
     NATIVE.get_or_init(|| {
-        let mut store = rustls::RootCertStore::empty();
+        let mut store =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for cert in rustls_native_certs::load_native_certs().certs {
             let _ = store.add(cert);
         }
@@ -987,4 +988,15 @@ pub(crate) fn secured(target: &JsValue, info: SessionInfo, cx: &mut Context) -> 
         tcp::emit(target, "secureConnect", &[], cx)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::native_roots;
+
+    #[test]
+    fn native_roots_includes_bundled_mozilla_roots() {
+        let roots = native_roots();
+        assert!(roots.len() >= webpki_roots::TLS_SERVER_ROOTS.len());
+    }
 }
