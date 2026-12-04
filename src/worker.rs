@@ -192,7 +192,8 @@ fn remove_listener(
 
 /// A `message` event carrying `data`, heard by `target`'s `onmessage` and its listeners.
 fn dispatch_message(target: &JsObject, data: JsValue, context: &mut Context) {
-    let event = JsObject::with_object_proto(context.intrinsics());
+    let proto = context.intrinsics().constructors().object().prototype();
+    let event = JsObject::with_object_proto_in(proto, context.heap_mut());
     let _ = event.set(js_string!("type"), js_string!("message"), false, context);
     let _ = event.set(js_string!("data"), data, false, context);
     let _ = event.set(js_string!("target"), target.clone(), false, context);
@@ -932,7 +933,8 @@ fn grant_of(context: &Context) -> Grant {
 
 /// The `Worker` object the page holds: listener lists, `onmessage`, `onerror` and its id.
 fn worker_object(this: &JsValue, id: u32, context: &mut Context) -> JsResult<JsObject> {
-    let object = JsObject::with_object_proto(context.intrinsics());
+    let proto = context.intrinsics().constructors().object().prototype();
+    let object = JsObject::with_object_proto_in(proto, context.heap_mut());
     if let Some(constructor) = this.as_object() {
         let prototype = constructor.get(js_string!("prototype"), context)?;
         object.set_prototype(prototype.as_object());
@@ -1259,16 +1261,16 @@ fn is_working(page: &Context, horizon: Duration) -> bool {
 }
 
 pub fn install(context: &mut Context) -> JsResult<()> {
-    let class: JsObject = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(construct_worker),
-    )
-    .name(js_string!("Worker"))
-    .length(2)
-    .constructor(true)
-    .build()
-    .into();
-    let prototype = JsObject::with_object_proto(context.intrinsics());
+    let realm = context.realm().clone();
+    let class: JsObject =
+        FunctionObjectBuilder::new(&realm, NativeFunction::from_fn_ptr(construct_worker))
+            .name(js_string!("Worker"))
+            .length(2)
+            .constructor(true)
+            .build_in(context.heap_mut())
+            .into();
+    let proto = context.intrinsics().constructors().object().prototype();
+    let prototype = JsObject::with_object_proto_in(proto, context.heap_mut());
     for (name, length, f) in WORKER_METHODS {
         let method = function(context, name, *length, *f);
         prototype.set(JsString::from(*name), method, false, context)?;

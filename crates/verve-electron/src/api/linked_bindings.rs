@@ -185,7 +185,7 @@ fn record_of(target: &JsObject, create: bool, context: &mut Context) -> JsResult
     if !create {
         return Ok(None);
     }
-    let record = JsObject::with_null_proto();
+    let record = JsObject::with_null_proto_in(context.heap_mut());
     table.set(target, record.clone().into(), context)?;
     Ok(Some(record))
 }
@@ -231,8 +231,8 @@ fn object_hash(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
 
 /// `requestGarbageCollectionForTesting()`: collects. Electron 39.8.10 without `--expose-gc` ends
 /// the process with a fatal V8 error here; a collection is all a caller can have asked for.
-fn collect(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    boa_engine::gc::force_collect();
+fn collect(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    context.collect_gc();
     Ok(JsValue::undefined())
 }
 

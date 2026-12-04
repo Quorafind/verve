@@ -214,7 +214,8 @@ struct PendingPlay {
 
 fn promise(context: &mut Context, node: NodeId, request: u64) -> JsResult<JsValue> {
     let (promise, resolvers) = JsPromise::new_pending(context);
-    let pending = JsObject::from_proto_and_data(None, PendingPlay { resolvers });
+    let pending =
+        JsObject::from_proto_and_data_in(None, PendingPlay { resolvers }, context.heap_mut());
     JsObject::from(promise.clone()).define_property_or_throw(
         JsSymbol::new(None).expect("媒体 Promise 的 symbol 空间不会耗尽"),
         PropertyDescriptor::builder().value(pending.clone()),

@@ -42,8 +42,8 @@ pub unsafe extern "C" fn napi_create_external(
     finalize_hint: *mut c_void,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_entry(env, false, |e, _cx| {
-        let obj = JsObject::from_proto_and_data(None, ExternalData { data });
+    napi_entry(env, false, |e, cx| {
+        let obj = JsObject::from_proto_and_data_in(None, ExternalData { data }, cx.heap_mut());
         if finalize_cb.is_some() {
             e.register_finalizer(&obj, data, finalize_hint, finalize_cb, true);
         }

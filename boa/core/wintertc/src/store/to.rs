@@ -30,7 +30,8 @@ fn try_fields_into_js_object(
     seen: &mut ReverseSeenMap,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let dolly = JsObject::with_object_proto(context.intrinsics());
+    let proto = context.intrinsics().constructors().object().prototype();
+    let dolly = JsObject::with_object_proto_in(proto, context.heap_mut());
     seen.insert(store, dolly.clone());
 
     for (k, v) in fields {

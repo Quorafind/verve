@@ -169,7 +169,11 @@ fn construct_face(
         resolve: resolvers.resolve,
         reject: resolvers.reject,
     };
-    let object = JsObject::from_proto_and_data(prototype, FaceData(GcRefCell::new(face)));
+    let object = JsObject::from_proto_and_data_in(
+        prototype,
+        FaceData(GcRefCell::new(face)),
+        context.heap_mut(),
+    );
     if has_bytes {
         accept(context, &object, bytes.into())?;
     }

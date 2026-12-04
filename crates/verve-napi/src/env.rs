@@ -118,12 +118,13 @@ pub(crate) enum AsyncResourceRef {
 impl AsyncResourceRef {
     /// Resolves to the live resource object, synthesizing a fresh plain object if a caller-supplied
     /// weak resource has already been garbage-collected (matching Node's recovery path).
-    pub(crate) fn resolve_or_fresh(&self, cx: &Context) -> JsObject {
+    pub(crate) fn resolve_or_fresh(&self, cx: &mut Context) -> JsObject {
         match self {
             Self::Owned(obj) => obj.clone(),
-            Self::Weak(weak) => weak
-                .upgrade()
-                .unwrap_or_else(|| JsObject::with_object_proto(cx.intrinsics())),
+            Self::Weak(weak) => weak.upgrade().unwrap_or_else(|| {
+                let proto = cx.intrinsics().constructors().object().prototype();
+                JsObject::with_object_proto_in(proto, cx.heap_mut())
+            }),
         }
     }
 }

@@ -65,7 +65,7 @@ pub(crate) fn wrap(context: &mut Context, image: NativeImage) -> JsResult<JsValu
     let data = ImageData {
         image: RefCell::new(image),
     };
-    Ok(JsObject::from_proto_and_data(prototype, data).into())
+    Ok(JsObject::from_proto_and_data_in(prototype, data, context.heap_mut()).into())
 }
 
 /// The image `value` stands for where an API takes "a path or a `NativeImage`" (the tray's

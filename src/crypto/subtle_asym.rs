@@ -152,7 +152,7 @@ fn make_asym_crypto_key(
     }
     let kind = key.kind_str();
     let usage_list = array(cx, usages.iter().map(|u| js_text(u)).collect());
-    let obj = JsObject::from_proto_and_data(
+    let obj = JsObject::from_proto_and_data_in(
         prototype,
         AsymCryptoKey {
             alg,
@@ -160,6 +160,7 @@ fn make_asym_crypto_key(
             extractable,
             usages,
         },
+        cx.heap_mut(),
     );
     obj.set(js_string!("type"), js_text(kind), false, cx)?;
     obj.set(js_string!("extractable"), extractable, false, cx)?;

@@ -95,7 +95,7 @@ fn build_proxy_handler(
                 .and_then(|nt| nt.get(js_string!("prototype"), cx).ok())
                 .and_then(|v| v.as_object())
                 .unwrap_or_else(|| default_proto.clone());
-            let instance = JsObject::from_proto_and_data(Some(inst_proto), ());
+            let instance = JsObject::from_proto_and_data_in(Some(inst_proto), (), cx.heap_mut());
             let res =
                 invoke_napi_callback(*cap, instance.clone().into(), call_args, new_target, cx)?;
             if res.is_object() {
@@ -106,17 +106,18 @@ fn build_proxy_handler(
         },
         (cap, default_proto),
     );
-    let apply_fn: JsObject = FunctionObjectBuilder::new(cx.realm(), apply_trap)
+    let realm = cx.realm().clone();
+    let apply_fn: JsObject = FunctionObjectBuilder::new(&realm, apply_trap)
         .name(js_string!("apply"))
         .length(3)
-        .build()
+        .build_in(cx.heap_mut())
         .into();
-    let construct_fn: JsObject = FunctionObjectBuilder::new(cx.realm(), construct_trap)
+    let construct_fn: JsObject = FunctionObjectBuilder::new(&realm, construct_trap)
         .name(js_string!("construct"))
         .length(3)
-        .build()
+        .build_in(cx.heap_mut())
         .into();
-    let handler = JsObject::with_null_proto();
+    let handler = JsObject::with_null_proto_in(cx.heap_mut());
     handler.set(js_string!("apply"), apply_fn, false, cx)?;
     handler.set(js_string!("construct"), construct_fn, false, cx)?;
     Ok(handler)
@@ -134,9 +135,11 @@ pub(crate) fn make_callback_function(
         cb,
         data,
     };
-    let proto = JsObject::with_object_proto(cx.intrinsics());
+    let obj_proto = cx.intrinsics().constructors().object().prototype();
+    let proto = JsObject::with_object_proto_in(obj_proto, cx.heap_mut());
+    let realm = cx.realm().clone();
     let target: JsObject = FunctionObjectBuilder::new(
-        cx.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
             |this, args, cap: &CallbackCapture, cx| {
                 invoke_napi_callback(*cap, this.clone(), args.to_vec(), JsValue::undefined(), cx)
@@ -146,7 +149,7 @@ pub(crate) fn make_callback_function(
     )
     .name(JsString::from(name))
     .constructor(true)
-    .build()
+    .build_in(cx.heap_mut())
     .into();
     target.define_property_or_throw(
         js_string!("prototype"),
@@ -159,7 +162,8 @@ pub(crate) fn make_callback_function(
     )?;
 
     let handler = build_proxy_handler(cap, proto.clone(), cx)?;
-    let proxy: JsObject = JsProxy::from_target_and_handler(target, handler).into();
+    let proxy: JsObject =
+        JsProxy::from_target_and_handler_in(target, handler, cx.heap_mut()).into();
     proto.define_property_or_throw(
         js_string!("constructor"),
         PropertyDescriptor::builder()

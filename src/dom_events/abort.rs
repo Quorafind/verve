@@ -9,7 +9,7 @@ use crate::native::{arg, closure, type_error};
 /// A signal not aborted, of the realm's own `AbortSignal`.
 pub(crate) fn new_signal(context: &mut Context) -> JsResult<JsObject> {
     let prototype = dom(context)?.abort_signal_proto.clone();
-    Ok(JsObject::from_proto_and_data(
+    Ok(JsObject::from_proto_and_data_in(
         prototype,
         TargetData::new(Kind::Signal {
             aborted: false,
@@ -17,6 +17,7 @@ pub(crate) fn new_signal(context: &mut Context) -> JsResult<JsObject> {
             removals: Vec::new(),
             dependents: Vec::new(),
         }),
+        context.heap_mut(),
     ))
 }
 

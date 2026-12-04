@@ -856,7 +856,7 @@ fn make_key(
     }
     let usage_values: Vec<JsValue> = usages.iter().map(|u| js_text(u)).collect();
     let usage_list = array(context, usage_values);
-    let key = JsObject::from_proto_and_data(
+    let key = JsObject::from_proto_and_data_in(
         prototype,
         KeyData {
             alg,
@@ -864,6 +864,7 @@ fn make_key(
             extractable,
             usages,
         },
+        context.heap_mut(),
     );
     key.set(js_string!("type"), js_text("secret"), false, context)?;
     key.set(js_string!("extractable"), extractable, false, context)?;
@@ -1519,15 +1520,12 @@ fn finalized(context: &mut Context) -> JsError {
 }
 
 /// An object on `prototype` holding `state`.
-fn node_object(prototype: &JsObject, state: State) -> JsValue {
-    JsObject::from_proto_and_data(
-        Some(prototype.clone()),
-        NodeCrypto {
-            state: RefCell::new(state),
-            output: RefCell::new(Vec::new()),
-        },
-    )
-    .into()
+fn node_object(proto: Option<&JsObject>, state: State, context: &mut Context) -> JsValue {
+    let data = NodeCrypto {
+        state: RefCell::new(state),
+        output: RefCell::new(Vec::new()),
+    };
+    JsObject::from_proto_and_data_in(proto.cloned(), data, context.heap_mut()).into()
 }
 
 fn hash_update(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -1572,14 +1570,7 @@ const HASH_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         })?;
         let copy = copy.ok_or_else(|| finalized(cx))?;
         let prototype = this.as_object().and_then(|o| o.prototype());
-        Ok(JsObject::from_proto_and_data(
-            prototype,
-            NodeCrypto {
-                state: RefCell::new(copy),
-                output: RefCell::new(Vec::new()),
-            },
-        )
-        .into())
+        Ok(node_object(prototype.as_ref(), copy, cx))
     }),
     ("write", 3, |this, args, cx| {
         hash_update(this, args, cx)?;
@@ -1845,7 +1836,11 @@ fn create_cipher(
         tag_len,
         tag: None,
     };
-    Ok(node_object(prototype, State::Cipher(Box::new(cipher))))
+    Ok(node_object(
+        Some(prototype),
+        State::Cipher(Box::new(cipher)),
+        context,
+    ))
 }
 
 fn with_cipher<R>(
@@ -1976,7 +1971,7 @@ fn make_secret(bytes: Vec<u8>, context: &mut Context) -> JsResult<JsValue> {
         .ok()
         .and_then(|p| p.as_object());
     let size = bytes.len();
-    let key = JsObject::from_proto_and_data(prototype, SecretKey { bytes });
+    let key = JsObject::from_proto_and_data_in(prototype, SecretKey { bytes }, context.heap_mut());
     key.set(js_string!("type"), js_text("secret"), false, context)?;
     key.set(js_string!("symmetricKeySize"), size, false, context)?;
     Ok(key.into())
@@ -2366,8 +2361,9 @@ fn maker(
 ) -> JsResult<()> {
     let function = closure(context, names.0, 2, make, prototype.clone());
     module.set(JsString::from(names.0), function, false, context)?;
+    let realm = context.realm().clone();
     let class: JsObject = boa_engine::object::FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         boa_engine::NativeFunction::from_copy_closure_with_captures(
             move |_, args, prototype: &JsObject, context| {
                 make(&JsValue::undefined(), args, prototype, context)
@@ -2378,7 +2374,7 @@ fn maker(
     .name(JsString::from(names.1))
     .length(2)
     .constructor(true)
-    .build()
+    .build_in(context.heap_mut())
     .into();
     class.set(js_string!("prototype"), prototype.clone(), false, context)?;
     hidden(prototype, js_string!("constructor"), class.clone(), context)?;
@@ -2399,7 +2395,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         &hash,
         |_, args, prototype, cx| {
             let alg = hash_alg_arg(&arg(args, 0), cx)?;
-            Ok(node_object(prototype, State::Hash(alg.hasher())))
+            Ok(node_object(Some(prototype), State::Hash(alg.hasher()), cx))
         },
     )?;
     let hmac = emitter_prototype(context, HASH_METHODS)?;
@@ -2411,7 +2407,11 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         |_, args, prototype, cx| {
             let alg = hash_alg_arg(&arg(args, 0), cx)?;
             let key = key_bytes(&arg(args, 1), &JsValue::undefined(), cx)?;
-            Ok(node_object(prototype, State::Hmac(Mac::new(alg, &key))))
+            Ok(node_object(
+                Some(prototype),
+                State::Hmac(Mac::new(alg, &key)),
+                cx,
+            ))
         },
     )?;
     let cipher = emitter_prototype(context, CIPHER_METHODS)?;

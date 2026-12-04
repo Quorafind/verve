@@ -797,7 +797,7 @@ pub(crate) fn install_expose_gc(context: &mut Context) -> JsResult<()> {
         js_string!("gc"),
         0,
         boa_engine::NativeFunction::from_fn_ptr(|_, _, context| {
-            boa_gc::force_collect();
+            context.collect_gc();
             crate::addon::collected(context);
             Ok(JsValue::undefined())
         }),

@@ -839,7 +839,11 @@ fn install_documents(context: &mut Context) -> JsResult<()> {
             construct: |new_target, _, cx| {
                 let prototype = super::prototype_of_target(new_target, cx)?;
                 let id = with_dom(cx, Dom::create_document);
-                let object = verve::dom_events::host_target(prototype, super::node::host_id_of(id));
+                let object = verve::dom_events::host_target_in(
+                    prototype,
+                    super::node::host_id_of(id),
+                    cx.heap_mut(),
+                );
                 super::node::adopt(cx, id, &object);
                 Ok(object.into())
             },

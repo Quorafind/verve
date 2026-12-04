@@ -8,7 +8,7 @@ use boa_engine::realm::Realm;
 use boa_engine::{Context, Finalize, JsObject, JsResult, JsValue, Trace, js_string};
 use boa_gc::{Gc, GcRefCell};
 
-use super::{EventData, EventState, Listener, call_listener, dom, holder};
+use super::{EventData, EventState, Kind, Listener, TargetData, call_listener, dom, holder};
 use crate::clone::Cloned;
 use crate::world::{
     current_world, in_realm, in_world, realm_data, set_realm_data, world_global, world_of_global,
@@ -178,9 +178,10 @@ fn mirror_of(event: &JsObject, source: &Source, context: &mut Context) -> JsResu
         .map(|data| data.0.borrow().clone())
         .ok_or_else(|| crate::native::type_error("Illegal invocation"))?;
     translate(&mut state, &source.realm, context)?;
-    Ok(JsObject::from_proto_and_data(
+    Ok(JsObject::from_proto_and_data_in(
         prototype,
         EventData(GcRefCell::new(state)),
+        context.heap_mut(),
     ))
 }
 
@@ -217,4 +218,55 @@ fn translate(state: &mut EventState, from: &Realm, context: &mut Context) -> JsR
         *value = mine(value, context)?;
     }
     Ok(())
+}
+
+/// A new target on `prototype` that a host knows by `id` — a node of its document. See
+/// [`super::host_id`] and [`super::hold`].
+pub fn host_target(prototype: JsObject, id: u64) -> JsObject {
+    let kind = Kind::Host {
+        id,
+        held: Vec::new(),
+    };
+    JsObject::from_proto_and_data(prototype, TargetData::new(kind))
+}
+
+/// [`host_target`] allocating in `heap`.
+pub fn host_target_in(prototype: JsObject, id: u64, heap: &mut boa_engine::heap::Heap) -> JsObject {
+    let kind = Kind::Host {
+        id,
+        held: Vec::new(),
+    };
+    JsObject::from_proto_and_data_in(prototype, TargetData::new(kind), heap)
+}
+
+/// [`host_target`] for a node that has an object in another world already: `sibling`, which the
+/// new one shares its listeners with, as every world's objects for a node hear the same events.
+pub fn host_target_beside(prototype: JsObject, id: u64, sibling: &JsObject) -> JsObject {
+    let kind = Kind::Host {
+        id,
+        held: Vec::new(),
+    };
+    let data = match sibling.downcast_ref::<TargetData>() {
+        Some(sibling) => sibling.sharing(kind),
+        None => TargetData::new(kind),
+    };
+    JsObject::from_proto_and_data(prototype, data)
+}
+
+/// [`host_target_beside`] allocating in `heap`.
+pub fn host_target_beside_in(
+    prototype: JsObject,
+    id: u64,
+    sibling: &JsObject,
+    heap: &mut boa_engine::heap::Heap,
+) -> JsObject {
+    let kind = Kind::Host {
+        id,
+        held: Vec::new(),
+    };
+    let data = match sibling.downcast_ref::<TargetData>() {
+        Some(sibling) => sibling.sharing(kind),
+        None => TargetData::new(kind),
+    };
+    JsObject::from_proto_and_data_in(prototype, data, heap)
 }

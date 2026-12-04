@@ -64,12 +64,16 @@ thread_local! {
     static NEXT_GLOBAL: RefCell<Option<JsObject>> = const { RefCell::new(None) };
 }
 
-/// The engine's `create_global_object` hook: an ordinary object — or, for a context's realm, a
+/// The engine's `create_global_object_in` hook: an ordinary object — or, for a context's realm, a
 /// proxy over one, whose handler is empty while the realm installs its builtins.
-pub(crate) fn global_object(intrinsics: &Intrinsics) -> JsObject {
-    let global = JsObject::with_object_proto(intrinsics);
+pub(crate) fn global_object(
+    intrinsics: &Intrinsics,
+    heap: &mut boa_engine::heap::Heap,
+) -> JsObject {
+    let global =
+        JsObject::with_object_proto_in(intrinsics.constructors().object().prototype(), heap);
     match NEXT_GLOBAL.with(|next| next.borrow_mut().take()) {
-        Some(handler) => JsProxy::from_target_and_handler(global, handler).into(),
+        Some(handler) => JsProxy::from_target_and_handler_in(global, handler, heap).into(),
         None => global,
     }
 }
@@ -304,7 +308,7 @@ fn create_context(
     if let Some(realm) = realm_of(&sandbox.clone().into(), context)? {
         return Ok(realm);
     }
-    let handler = JsObject::with_null_proto();
+    let handler = JsObject::with_null_proto_in(context.heap_mut());
     NEXT_GLOBAL.with(|next| next.replace(Some(handler.clone())));
     let made = context.create_realm();
     NEXT_GLOBAL.with(|next| next.take());
@@ -332,7 +336,8 @@ fn create_context(
         compiling: Cell::new(false),
         import: GcRefCell::new(options.import),
     });
-    let record = JsObject::from_proto_and_data(None, ContextRealm(realm.clone()));
+    let record =
+        JsObject::from_proto_and_data_in(None, ContextRealm(realm.clone()), context.heap_mut());
     contexts(context).set(sandbox, record.into(), context)?;
     Ok(realm)
 }

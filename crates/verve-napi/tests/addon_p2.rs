@@ -328,8 +328,9 @@ fn pump_until(
 
 fn load_into_global(state: &NapiState, path: &std::path::Path, name: &str) -> Context {
     let mut context = Context::default();
-    let module = JsObject::with_object_proto(context.intrinsics());
-    let exports = JsObject::with_object_proto(context.intrinsics());
+    let proto = context.intrinsics().constructors().object().prototype();
+    let module = JsObject::with_object_proto_in(proto.clone(), context.heap_mut());
+    let exports = JsObject::with_object_proto_in(proto, context.heap_mut());
     module
         .set(js_string!("exports"), exports.clone(), false, &mut context)
         .expect("set exports");

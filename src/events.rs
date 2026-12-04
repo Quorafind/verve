@@ -68,7 +68,7 @@ fn events_of(target: &JsObject, context: &mut Context) -> JsResult<JsObject> {
     if let Some(events) = events.as_object() {
         return Ok(events);
     }
-    let events = JsObject::with_null_proto();
+    let events = JsObject::with_null_proto_in(context.heap_mut());
     target.set(js_string!("_events"), events.clone(), false, context)?;
     target.set(js_string!("_eventsCount"), 0, false, context)?;
     Ok(events)
@@ -378,12 +378,8 @@ fn forget_event(
 ) -> JsResult<()> {
     let count = count_of(target, context)? - 1.;
     if count <= 0. {
-        target.set(
-            js_string!("_events"),
-            JsObject::with_null_proto(),
-            false,
-            context,
-        )?;
+        let empty = JsObject::with_null_proto_in(context.heap_mut());
+        target.set(js_string!("_events"), empty, false, context)?;
         target.set(js_string!("_eventsCount"), 0, false, context)?;
     } else {
         events.delete_property_or_throw(key, context)?;
@@ -408,12 +404,8 @@ fn remove_all_listeners(
     // Nobody listening for `removeListener`: nothing to announce, so simply forgotten.
     if !events.has_own_property(js_string!("removeListener"), context)? {
         if args.is_empty() || name.is_undefined() {
-            target.set(
-                js_string!("_events"),
-                JsObject::with_null_proto(),
-                false,
-                context,
-            )?;
+            let empty = JsObject::with_null_proto_in(context.heap_mut());
+            target.set(js_string!("_events"), empty, false, context)?;
             target.set(js_string!("_eventsCount"), 0, false, context)?;
         } else {
             let key = name.to_property_key(context)?;
@@ -432,12 +424,8 @@ fn remove_all_listeners(
             remove_all_listeners(this, &[JsValue::from(key)], context)?;
         }
         remove_all_listeners(this, &[js_text("removeListener")], context)?;
-        target.set(
-            js_string!("_events"),
-            JsObject::with_null_proto(),
-            false,
-            context,
-        )?;
+        let empty = JsObject::with_null_proto_in(context.heap_mut());
+        target.set(js_string!("_events"), empty, false, context)?;
         target.set(js_string!("_eventsCount"), 0, false, context)?;
         return Ok(this.clone());
     }
@@ -614,12 +602,8 @@ fn init_emitter(target: &JsObject, args: &[JsValue], context: &mut Context) -> J
         None => JsValue::undefined(),
     };
     if events.is_undefined() || events == inherited {
-        target.set(
-            js_string!("_events"),
-            JsObject::with_null_proto(),
-            false,
-            context,
-        )?;
+        let empty = JsObject::with_null_proto_in(context.heap_mut());
+        target.set(js_string!("_events"), empty, false, context)?;
         target.set(js_string!("_eventsCount"), 0, false, context)?;
     }
     let max = target.get(js_string!("_maxListeners"), context)?;

@@ -137,7 +137,8 @@ pub(crate) fn new_port(context: &mut Context, end: PortEnd) -> JsResult<JsObject
             ..PortState::default()
         }),
     };
-    let port = JsObject::from_proto_and_data(prototype(context)?, data);
+    let proto = prototype(context)?;
+    let port = JsObject::from_proto_and_data_in(proto, data, context.heap_mut());
     emitter_init(&port, &[], context)?;
     ports(context).open.borrow_mut().push(port.clone());
     Ok(port)

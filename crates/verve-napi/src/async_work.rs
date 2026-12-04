@@ -262,11 +262,15 @@ pub unsafe extern "C" fn napi_create_async_work(
             None => return napi_invalid_arg,
         };
         let resource_obj = if async_resource.is_null() {
-            JsObject::with_object_proto(cx.intrinsics())
+            let proto = cx.intrinsics().constructors().object().prototype();
+            JsObject::with_object_proto_in(proto, cx.heap_mut())
         } else {
             match e.read_value(async_resource).and_then(|v| v.as_object()) {
                 Some(obj) => obj,
-                None => JsObject::with_object_proto(cx.intrinsics()),
+                None => {
+                    let proto = cx.intrinsics().constructors().object().prototype();
+                    JsObject::with_object_proto_in(proto, cx.heap_mut())
+                }
             }
         };
         let id = e.next_async_work_id.get();
@@ -401,13 +405,15 @@ pub unsafe extern "C" fn napi_async_init(
             None => return napi_invalid_arg,
         };
         let (res_obj, res_ref) = if async_resource.is_null() {
-            let owned = JsObject::with_object_proto(cx.intrinsics());
+            let proto = cx.intrinsics().constructors().object().prototype();
+            let owned = JsObject::with_object_proto_in(proto, cx.heap_mut());
             (owned.clone(), AsyncResourceRef::Owned(owned))
         } else if let Some(obj) = e.read_value(async_resource).and_then(|v| v.as_object()) {
             let weak = obj.downgrade();
             (obj, AsyncResourceRef::Weak(weak))
         } else {
-            let owned = JsObject::with_object_proto(cx.intrinsics());
+            let proto = cx.intrinsics().constructors().object().prototype();
+            let owned = JsObject::with_object_proto_in(proto, cx.heap_mut());
             (owned.clone(), AsyncResourceRef::Owned(owned))
         };
         let async_id = e

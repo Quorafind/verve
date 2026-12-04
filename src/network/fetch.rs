@@ -169,7 +169,7 @@ fn begin(
         "error" => Redirect::Error,
         _ => Redirect::Follow,
     };
-    let fetch = JsObject::from_proto_and_data(
+    let fetch = JsObject::from_proto_and_data_in(
         None,
         Fetch {
             resolvers: Some(resolvers.clone()),
@@ -195,6 +195,7 @@ fn begin(
                 response: None,
             }),
         },
+        cx.heap_mut(),
     );
     if signal.is_object() {
         let listener: JsValue = closure(cx, "", 1, on_abort, fetch.clone()).into();

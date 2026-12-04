@@ -117,8 +117,8 @@ struct ViaData {
     via: Via,
 }
 
-pub(crate) fn via_object(via: Via) -> JsObject {
-    JsObject::from_proto_and_data(None, ViaData { via })
+pub(crate) fn via_object(via: Via, cx: &mut Context) -> JsObject {
+    JsObject::from_proto_and_data_in(None, ViaData { via }, cx.heap_mut())
 }
 
 /// The route a connection's options carry, if they carry one.
@@ -152,7 +152,7 @@ pub(crate) fn via(
         port,
         authorization: None,
     };
-    let route = via_object(Via { proxy, tunnel });
+    let route = via_object(Via { proxy, tunnel }, cx);
     crate::native::hidden(options, js_string!("__verveVia"), route, cx)
 }
 

@@ -300,7 +300,7 @@ fn restore_value(stored: &Stored, context: &mut Context) -> JsResult<JsValue> {
             JsArray::from_iter(out, context).into()
         }
         Stored::Object(fields) => {
-            let object = JsObject::with_object_proto(context.intrinsics());
+            let object = object(context);
             for (name, item) in fields {
                 let item = restore_value(item, context)?;
                 object.set(JsString::from(name.as_str()), item, false, context)?;
@@ -886,8 +886,9 @@ fn fire(target: &JsObject, kind: &str, extra: &[(&str, JsValue)], context: &mut 
         let _ = event.set(JsString::from(*key), value.clone(), false, context);
     }
     let _ = hidden(&event, js_string!("__prevented"), false, context);
+    let realm = context.realm().clone();
     let prevent = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_fn_ptr(|this, _, cx| {
             if let Some(event) = this.as_object() {
                 event.set(js_string!("__prevented"), true, false, cx)?;
@@ -896,13 +897,13 @@ fn fire(target: &JsObject, kind: &str, extra: &[(&str, JsValue)], context: &mut 
             Ok(JsValue::undefined())
         }),
     )
-    .build();
+    .build_in(context.heap_mut());
     let _ = event.set(js_string!("preventDefault"), prevent, false, context);
     let stop = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())),
     )
-    .build();
+    .build_in(context.heap_mut());
     let _ = event.set(js_string!("stopPropagation"), stop, false, context);
     let mut handlers = Vec::new();
     if let Ok(handler) = target.get(JsString::from(format!("on{kind}")), context)
@@ -978,7 +979,8 @@ const TARGET_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 
 /// Runs `f` as a task of its own, after the script that asked and its microtasks.
 fn task(context: &mut Context, f: NativeFunction) -> JsResult<()> {
-    let function = FunctionObjectBuilder::new(context.realm(), f).build();
+    let realm = context.realm().clone();
+    let function = FunctionObjectBuilder::new(&realm, f).build_in(context.heap_mut());
     let set_timeout = context
         .global_object()
         .get(js_string!("setTimeout"), context)?;
@@ -1371,8 +1373,9 @@ fn database_object(context: &mut Context, name: &str) -> JsResult<JsObject> {
 fn string_list(context: &mut Context, names: Vec<String>) -> JsValue {
     let items: Vec<JsValue> = names.iter().map(|n| js_text(n)).collect();
     let list = JsArray::from_iter(items, context);
+    let realm = context.realm().clone();
     let contains = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_fn_ptr(|this, args, cx| {
             let wanted = arg_text(args, 0, cx)?;
             Ok(list_from(this, cx)?
@@ -1384,9 +1387,9 @@ fn string_list(context: &mut Context, names: Vec<String>) -> JsValue {
                 .into())
         }),
     )
-    .build();
+    .build_in(context.heap_mut());
     let item = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_fn_ptr(|this, args, cx| {
             let at = arg(args, 0).to_number(cx)? as usize;
             Ok(list_from(this, cx)?
@@ -1395,7 +1398,7 @@ fn string_list(context: &mut Context, names: Vec<String>) -> JsValue {
                 .unwrap_or(JsValue::null()))
         }),
     )
-    .build();
+    .build_in(context.heap_mut());
     let _ = list.set(js_string!("contains"), contains, false, context);
     let _ = list.set(js_string!("item"), item, false, context);
     list.into()

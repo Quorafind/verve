@@ -124,9 +124,10 @@ pub fn create(
     effect_allowed: &str,
 ) -> JsObject {
     let prototype = class_prototype(context, "DataTransfer");
-    JsObject::from_proto_and_data(
+    JsObject::from_proto_and_data_in(
         prototype,
         Transfer(GcRefCell::new(new_store(mode, entries, effect_allowed))),
+        context.heap_mut(),
     )
 }
 
@@ -173,7 +174,12 @@ pub fn image_hot_spot(transfer: &JsObject) -> Option<(i32, i32)> {
 fn construct(new_target: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let prototype = prototype_of_target(new_target, context)?;
     let store = new_store(Mode::Write, Vec::new(), "none");
-    Ok(JsObject::from_proto_and_data(prototype, Transfer(GcRefCell::new(store))).into())
+    Ok(JsObject::from_proto_and_data_in(
+        prototype,
+        Transfer(GcRefCell::new(store)),
+        context.heap_mut(),
+    )
+    .into())
 }
 
 fn file_type(file: &JsObject, context: &mut Context) -> JsResult<String> {
@@ -184,12 +190,13 @@ fn file_type(file: &JsObject, context: &mut Context) -> JsResult<String> {
 /// The `DataTransferItem` for `entry`.
 fn item_object(context: &mut Context, transfer: &JsObject, entry: Entry) -> JsObject {
     let prototype = class_prototype(context, "DataTransferItem");
-    JsObject::from_proto_and_data(
+    JsObject::from_proto_and_data_in(
         prototype,
         Item {
             transfer: transfer.clone(),
             entry,
         },
+        context.heap_mut(),
     )
 }
 
@@ -334,7 +341,8 @@ fn items(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
         return Ok(list.into());
     }
     let prototype = class_prototype(cx, "DataTransferItemList");
-    let list = JsObject::from_proto_and_data(prototype, ItemList(transfer.clone()));
+    let list =
+        JsObject::from_proto_and_data_in(prototype, ItemList(transfer.clone()), cx.heap_mut());
     set(&list, "length", 0, cx)?;
     with(this, |s| s.items = Some(list.clone()))?;
     rebuild(cx, &transfer)?;

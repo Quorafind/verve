@@ -77,12 +77,13 @@ fn construct_url(
     };
     let url = parse(&input, base.as_deref()).map_err(type_error)?;
     let prototype = prototype_of(new_target, "URL", context)?;
-    let object = JsObject::from_proto_and_data(
+    let object = JsObject::from_proto_and_data_in(
         prototype,
         UrlData {
             url: RefCell::new(url),
             params: boa_gc::GcRefCell::new(None),
         },
+        context.heap_mut(),
     );
     Ok(object.into())
 }
@@ -251,12 +252,13 @@ fn search_params(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResu
     }
     let pairs = with_url(this, |u| u.query_pairs().into_owned().collect())?;
     let prototype = prototype_of(&JsValue::undefined(), "URLSearchParams", context)?;
-    let params = JsObject::from_proto_and_data(
+    let params = JsObject::from_proto_and_data_in(
         prototype,
         ParamsData {
             pairs: RefCell::new(pairs),
             owner: boa_gc::GcRefCell::new(Some(object.clone())),
         },
+        context.heap_mut(),
     );
     if let Some(data) = object.downcast_ref::<UrlData>() {
         *data.params.borrow_mut() = Some(params.clone());
@@ -283,12 +285,13 @@ const URL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
             return Ok(JsValue::null());
         };
         let prototype = prototype_of(&JsValue::undefined(), "URL", cx)?;
-        let object = JsObject::from_proto_and_data(
+        let object = JsObject::from_proto_and_data_in(
             prototype,
             UrlData {
                 url: RefCell::new(url),
                 params: boa_gc::GcRefCell::new(None),
             },
+            cx.heap_mut(),
         );
         Ok(object.into())
     }),
@@ -374,12 +377,13 @@ fn construct_params(
             .collect();
     }
     let prototype = prototype_of(new_target, "URLSearchParams", context)?;
-    Ok(JsObject::from_proto_and_data(
+    Ok(JsObject::from_proto_and_data_in(
         prototype,
         ParamsData {
             pairs: RefCell::new(pairs),
             owner: boa_gc::GcRefCell::new(None),
         },
+        context.heap_mut(),
     )
     .into())
 }

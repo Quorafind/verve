@@ -274,7 +274,7 @@ fn verify_external_buffers(context: &mut Context, state: &NapiState) {
         ),
         "AZCDEF"
     );
-    boa_gc::force_collect();
+    context.collect_gc();
     state.poll(context);
     assert_eq!(
         eval_str(
@@ -284,7 +284,7 @@ fn verify_external_buffers(context: &mut Context, state: &NapiState) {
         "1|0"
     );
     eval_str(context, "sub = null;");
-    boa_gc::force_collect();
+    context.collect_gc();
     state.poll(context);
     assert_eq!(
         eval_str(
@@ -302,8 +302,9 @@ fn p3_zero_copy_external_buffers_and_node_api_v10() {
 
     let mut context = Context::default();
     let state = make_state();
-    let module = JsObject::with_object_proto(context.intrinsics());
-    let exports = JsObject::with_object_proto(context.intrinsics());
+    let proto = context.intrinsics().constructors().object().prototype();
+    let module = JsObject::with_object_proto_in(proto.clone(), context.heap_mut());
+    let exports = JsObject::with_object_proto_in(proto, context.heap_mut());
     module
         .set(js_string!("exports"), exports.clone(), false, &mut context)
         .expect("set exports");
@@ -352,7 +353,7 @@ fn p3_zero_copy_external_buffers_and_node_api_v10() {
         "42|0"
     );
     eval_str(&mut context, "r = null;");
-    boa_gc::force_collect();
+    context.collect_gc();
     state.poll(&mut context);
     assert_eq!(
         eval_str(&mut context, "String(p3.counters().extStrFreed)"),

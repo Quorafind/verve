@@ -339,6 +339,25 @@ __attribute__((constructor)) static void register_legacy(void) {
 #endif
 "#;
 
+fn load_addon_into_global(state: &NapiState, context: &mut Context, addon_path: &std::path::Path) {
+    let proto = context.intrinsics().constructors().object().prototype();
+    let module = JsObject::with_object_proto_in(proto.clone(), context.heap_mut());
+    let exports = JsObject::with_object_proto_in(proto, context.heap_mut());
+    module
+        .set(js_string!("exports"), exports.clone(), false, context)
+        .expect("set exports");
+    state
+        .load_addon(context, addon_path, &module, &exports, 0)
+        .expect("load modern addon");
+    let loaded_exports = module
+        .get(js_string!("exports"), context)
+        .expect("get exports");
+    context
+        .global_object()
+        .set(js_string!("addon"), loaded_exports, false, context)
+        .expect("set global addon");
+}
+
 #[test]
 fn modern_p0_addon_covers_values_strings_objects_functions_classes_and_errors() {
     let dir = temp_dir("p0-modern");
@@ -346,23 +365,7 @@ fn modern_p0_addon_covers_values_strings_objects_functions_classes_and_errors() 
 
     let mut context = Context::default();
     let state = make_state();
-    let module = JsObject::with_object_proto(context.intrinsics());
-    let exports = JsObject::with_object_proto(context.intrinsics());
-    module
-        .set(js_string!("exports"), exports.clone(), false, &mut context)
-        .expect("set exports");
-
-    state
-        .load_addon(&mut context, &addon_path, &module, &exports, 0)
-        .expect("load modern addon");
-
-    let loaded_exports = module
-        .get(js_string!("exports"), &mut context)
-        .expect("get exports");
-    context
-        .global_object()
-        .set(js_string!("addon"), loaded_exports, false, &mut context)
-        .expect("set global addon");
+    load_addon_into_global(&state, &mut context, &addon_path);
 
     // Arithmetic + closure data + typed error on invalid arg
     assert_eq!(eval_str(&mut context, "addon.addWithBias(15, 17)"), "42");
@@ -446,8 +449,9 @@ fn legacy_napi_module_register_constructor_loads_and_replaces_exports() {
 
     let mut context = Context::default();
     let state = make_state();
-    let module = JsObject::with_object_proto(context.intrinsics());
-    let exports = JsObject::with_object_proto(context.intrinsics());
+    let proto = context.intrinsics().constructors().object().prototype();
+    let module = JsObject::with_object_proto_in(proto.clone(), context.heap_mut());
+    let exports = JsObject::with_object_proto_in(proto, context.heap_mut());
     module
         .set(js_string!("exports"), exports.clone(), false, &mut context)
         .expect("set exports");
@@ -473,8 +477,9 @@ fn legacy_napi_module_register_constructor_loads_and_replaces_exports() {
     // again for the new isolate's NapiEnv.
     let mut context2 = Context::default();
     let state2 = make_state();
-    let module2 = JsObject::with_object_proto(context2.intrinsics());
-    let exports2 = JsObject::with_object_proto(context2.intrinsics());
+    let proto2 = context2.intrinsics().constructors().object().prototype();
+    let module2 = JsObject::with_object_proto_in(proto2.clone(), context2.heap_mut());
+    let exports2 = JsObject::with_object_proto_in(proto2, context2.heap_mut());
     module2
         .set(
             js_string!("exports"),

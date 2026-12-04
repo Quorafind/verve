@@ -488,8 +488,9 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 
 /// A `module` object with an empty `exports`, and `filename` when one is given.
 fn module_object(context: &mut Context, filename: Option<&str>) -> (JsObject, JsObject) {
-    let module = JsObject::with_object_proto(context.intrinsics());
-    let exports = JsObject::with_object_proto(context.intrinsics());
+    let proto = context.intrinsics().constructors().object().prototype();
+    let module = JsObject::with_object_proto_in(proto.clone(), context.heap_mut());
+    let exports = JsObject::with_object_proto_in(proto, context.heap_mut());
     module
         .set(js_string!("exports"), exports.clone(), false, context)
         .expect("set exports");
@@ -732,7 +733,7 @@ fn weak_references_hold_symbols() {
              globalThis.slots = [addon.ref_weak(kept), addon.ref_weak(Symbol.for('registered')), \
              addon.ref_weak(Symbol('dropped')), addon.ref_weak(Symbol.iterator)];",
         );
-        boa_gc::force_collect();
+        cx.collect_gc();
         assert_eq!(
             eval_str(
                 cx,
@@ -769,7 +770,7 @@ fn references_follow_the_module_api_version() {
 fn finalizer_exceptions_are_uncaught() {
     with_addon("fin-throw", None, |state, cx| {
         eval_str(cx, "addon.external_throwing()");
-        boa_gc::force_collect();
+        cx.collect_gc();
         state.poll(cx);
         assert_eq!(
             eval_str(cx, "reported.map((e) => e.message).join()"),
@@ -784,7 +785,7 @@ fn finalizer_exceptions_are_uncaught() {
 fn experimental_finalizers_run_at_collection() {
     with_addon("fin-gc", Some(EXPERIMENTAL), |state, cx| {
         eval_str(cx, "addon.add_counting_finalizer({})");
-        boa_gc::force_collect();
+        cx.collect_gc();
         state.collected(cx);
         assert_eq!(eval_str(cx, "addon.finalizer_counts()"), "1|0");
         state.poll(cx);
@@ -793,7 +794,7 @@ fn experimental_finalizers_run_at_collection() {
     // A module built for a released version keeps its finalizers for the event loop.
     with_addon("fin-loop", Some(API_10), |state, cx| {
         eval_str(cx, "addon.add_counting_finalizer({})");
-        boa_gc::force_collect();
+        cx.collect_gc();
         state.collected(cx);
         assert_eq!(eval_str(cx, "addon.finalizer_counts()"), "0|0");
         state.poll(cx);
@@ -892,7 +893,7 @@ fn fatal_child() {
         }),
         "gc_access" => with_addon("child-gc", Some(EXPERIMENTAL), |state, cx| {
             eval_str(cx, "addon.add_js_finalizer({})");
-            boa_gc::force_collect();
+            cx.collect_gc();
             state.collected(cx);
         }),
         "teardown" => {

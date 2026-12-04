@@ -309,7 +309,7 @@ fn static_ranges_and_collected_ranges() {
         page.eval(
             "for (var i = 0; i < 5000; i++) { var q = document.createRange(); q.setStart(t, 0); }",
         );
-        boa_gc::force_collect();
+        page.runtime.context().collect_gc();
         page.eval("document.createRange().collapsed");
         let kept = page.document.live_ranges();
         assert!(kept < 20, "{kept} ranges remain after a collection");

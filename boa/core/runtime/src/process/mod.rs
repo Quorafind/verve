@@ -82,7 +82,8 @@ impl Process {
 
         let provider = Rc::new(provider);
 
-        let env = JsObject::default(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let env = JsObject::with_object_proto_in(proto, context.heap_mut());
         for (key, value) in provider.env() {
             env.set(key, JsValue::from(value), false, context)?;
         }

@@ -397,21 +397,22 @@ fn install_matrix_steps(
     prototype: &JsObject,
     own: &JsObject,
 ) -> JsResult<()> {
+    let realm = context.realm().clone();
     for name in MATRIX_STEPS {
         let name: &'static str = name;
         let answer = FunctionObjectBuilder::new(
-            context.realm(),
+            &realm,
             NativeFunction::from_copy_closure(move |this, args, cx| {
                 let m = matrix_step(this, args, cx, name)?;
                 make_matrix(cx, &m)
             }),
         )
         .name(JsString::from(name))
-        .build();
+        .build_in(context.heap_mut());
         set(prototype, name, answer, context)?;
         let self_name = format!("{}Self", if name == "inverse" { "invert" } else { name });
         let in_place = FunctionObjectBuilder::new(
-            context.realm(),
+            &realm,
             NativeFunction::from_copy_closure(move |this, args, cx| {
                 let m = matrix_step(this, args, cx, name)?;
                 if let Some(object) = this.as_object() {
@@ -421,7 +422,7 @@ fn install_matrix_steps(
             }),
         )
         .name(JsString::from(self_name.as_str()))
-        .build();
+        .build_in(context.heap_mut());
         set(own, &self_name, in_place, context)?;
     }
     Ok(())
