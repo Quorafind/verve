@@ -262,7 +262,7 @@ fn search_params(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResu
         },
         context.heap_mut(),
     );
-    if let Some(data) = object.downcast_ref::<UrlData>() {
+    if let Some(data) = object.downcast_mut::<UrlData>() {
         *data.params.borrow_mut() = Some(HeapObj::from_js_object(params.clone()));
     }
     Ok(params.into())

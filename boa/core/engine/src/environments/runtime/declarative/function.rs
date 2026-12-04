@@ -61,7 +61,7 @@ impl FunctionEnvironment {
     ///
     /// Panics if the binding value is out of range.
     #[track_caller]
-    pub(crate) fn set(&self, index: u32, value: JsValue) {
+    pub(super) fn set(&self, index: u32, value: JsValue) {
         self.bindings.borrow_mut()[index as usize] = Some(HeapVal::from_js_value(value));
     }
 
@@ -139,7 +139,7 @@ impl FunctionEnvironment {
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-bindthisvalue
-    pub(crate) fn bind_this_value(&self, value: JsObject) -> JsResult<()> {
+    pub(super) fn bind_this_value(&self, value: JsObject) -> JsResult<()> {
         let mut this = self.slots.this.borrow_mut();
         match &*this {
             StoredThisBindingStatus::Lexical => {

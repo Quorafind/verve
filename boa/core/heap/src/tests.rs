@@ -8,9 +8,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::{
-    BLOCK_MASK, BLOCK_SIZE, CELL_ALIGN, CellHeader, CellKind, CellPtr, CellRef, CellShape,
-    CellSpace, FinalizationToken, Heap, HeapConfig, LARGE_THRESHOLD, LINE_SIZE, RawValue, SizeRule,
-    VerifyError, Visitor, WeakSlot, untyped_cell_type_id,
+    BLOCK_MASK, BLOCK_SIZE, CellHeader, CellKind, CellPtr, CellRef, CellShape, CellSpace,
+    FinalizationToken, Heap, HeapConfig, IMMIX_HEADER_BYTES, LARGE_THRESHOLD, LINE_SIZE, RawValue,
+    SizeRule, VerifyError, Visitor, WeakSlot, untyped_cell_type_id,
 };
 
 // ---------------------------------------------------------------------------
@@ -268,7 +268,7 @@ fn bump_alloc_and_block_reuse_for_100k_short_lived_cells() {
     let first = alloc_link(&mut heap, 0, None);
     let bump_after_first = heap.bump();
     assert_eq!(heap.space_of(first), Some(CellSpace::Immix));
-    assert_eq!(first.addr() & !BLOCK_MASK, CELL_ALIGN);
+    assert_eq!(first.addr() & !BLOCK_MASK, IMMIX_HEADER_BYTES);
     assert!(bump_after_first.cursor > first.addr());
     assert_eq!(
         bump_after_first.limit - (first.addr() & BLOCK_MASK),

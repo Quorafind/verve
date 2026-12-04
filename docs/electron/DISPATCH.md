@@ -86,4 +86,5 @@ PR 描述给出删减行数、合并了哪些重复、`cargo test --workspace` �
 | JIT-7 | J1-9、J1-10、J1-11b（并行） | J1-9 `builtins/` 核心容器与异步内建迁移；J1-10 `builtins/` 其余内建与 `object/builtins/` 核查迁移；J1-11b `verve/src` 82 处 `Trace`/闭包捕获迁移与根 `tests/` 尾巴收口（已合并至 `main`） |
 | JIT-8a | J1-11c、J2b-1（并行） | J1-11c 跨模块 5 处边界残留收口；J2b-1 对象惰性 32 位身份哈希与移动安全 `ForwardTransition`/`HeapWeakMap`（已合并至 `main`） |
 | JIT-8b | J1-11d、J1-11e（并行） | J1-11d 翻闸前 `&mut Heap` 全链路透传、3 个 DST 延迟内化零 `unsafe`、`BufferObject`/`verve-napi` 与 107 处 `as_js_*` 收口；J1-11e `boa_jit_abi`/`boa_heap` 翻闸核心原语（`from_symbol_addr`、`TypeId`、`owner_slab`、`HeapWeakMap` drop 钩子、GC epoch）（已合并至 `main`） |
-| JIT-8c | J1-12 → J1-z1 → J1-z2 | Phase J1 全部收官：`boa_heap` 全切、`boa/core/gc` 彻底删除（净减 5,886 行，0 `boa_gc` 残留，已合入 `main`）；下一步进入 J2（分代写屏障与 minor GC 开启）→ J3（对象模型）→ J4（固定栈帧）→ J5–J7 |
+| JIT-8c | J1-12 → J1-z1 → J1-z2 | Phase J1 全部收官：`boa_heap` 全切、`boa/core/gc` 彻底删除（净减 5,886 行，0 `boa_gc` 残留，已合入 `main`） |
+| JIT-9 | J2（单包收官） | Phase J2 全部收官：分代写屏障 `mark_dirty_cell`、sticky minor GC + 幸存者复制与 `GlobalSlab` O(1) 槽回收全面启用（2,906 项高压 test262 0 差异、`splay` JIT -11.1%，已合入 `main`）；下一步 J3 对象模型（J3-A1/A2/B/C/D）→ J4 固定栈帧 → J5–J7 |

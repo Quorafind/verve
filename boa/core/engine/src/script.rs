@@ -124,9 +124,14 @@ impl Script {
         &self.inner.host_defined
     }
 
-    /// Gets the loaded modules of this script.
-    pub(crate) fn loaded_modules(&self) -> &HeapRefCell<FxHashMap<JsString, HeapModule>> {
-        &self.inner.loaded_modules
+    /// Records a loaded module for `specifier` if absent and triggers the write barrier.
+    pub(crate) fn insert_loaded_module(&self, specifier: JsString, module: HeapModule) {
+        self.inner
+            .loaded_modules
+            .borrow_mut()
+            .entry(specifier)
+            .or_insert(module);
+        self.inner.mark_dirty();
     }
 
     /// Abstract operation [`ParseScript ( sourceText, realm, hostDefined )`][spec].
@@ -452,6 +457,7 @@ impl Script {
         };
 
         *self.inner.phase.borrow_mut() = ScriptPhase::Codeblock(cb.clone());
+        self.inner.mark_dirty();
 
         Ok(cb)
     }

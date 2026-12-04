@@ -171,17 +171,24 @@ impl EnvironmentStack {
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-getthisenvironment
+    pub(crate) fn get_this_environment_box<'a>(
+        &'a self,
+        global: &'a HeapBox<DeclarativeEnvironment>,
+    ) -> &'a HeapBox<DeclarativeEnvironment> {
+        for (env, _) in self.iter_from_tip() {
+            if let Some(decl) = env.as_declarative().filter(|decl| decl.has_this_binding()) {
+                return decl;
+            }
+        }
+
+        global
+    }
+
     pub(crate) fn get_this_environment<'a>(
         &'a self,
         global: &'a HeapBox<DeclarativeEnvironment>,
     ) -> &'a DeclarativeEnvironmentKind {
-        for (env, _) in self.iter_from_tip() {
-            if let Some(decl) = env.as_declarative().filter(|decl| decl.has_this_binding()) {
-                return decl.kind();
-            }
-        }
-
-        global.kind()
+        self.get_this_environment_box(global).kind()
     }
 
     /// `GetThisBinding`
@@ -338,7 +345,7 @@ impl EnvironmentStack {
                 .and_then(Environment::as_declarative)
                 .expect("must be declarative environment"),
         };
-        env.set(binding_index, value);
+        DeclarativeEnvironment::set(env, binding_index, value);
     }
 
     /// Set the value of a binding if it is uninitialized.
@@ -362,7 +369,7 @@ impl EnvironmentStack {
                 .expect("must be declarative environment"),
         };
         if env.get(binding_index).is_none() {
-            env.set(binding_index, value);
+            DeclarativeEnvironment::set(env, binding_index, value);
         }
     }
 
@@ -705,11 +712,11 @@ impl Context {
             }
             BindingLocatorScope::GlobalDeclarative => {
                 let env = self.vm.frame().realm.environment();
-                env.set(locator.binding_index(), value);
+                DeclarativeEnvironment::set(env, locator.binding_index(), value);
             }
             BindingLocatorScope::Stack(index) => match self.environment_expect(index) {
                 Environment::Declarative(decl) => {
-                    decl.set(locator.binding_index(), value);
+                    DeclarativeEnvironment::set(decl, locator.binding_index(), value);
                 }
                 Environment::Object(obj) => {
                     let key = locator.name().clone();

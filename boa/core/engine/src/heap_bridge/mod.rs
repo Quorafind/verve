@@ -17,13 +17,13 @@ mod traced_tests;
 
 pub use boa_heap::{
     Bump, CELL_ALIGN, CellHeader, CellKind, CellPtr, CellRef, CellShape, CellSpace,
-    EphemeronValueSlot, EphemeronValueSlotRef, FinalizationToken, Gc, Global, GlobalSlot,
+    EphemeronValueSlot, EphemeronValueSlotRef, FinalizationToken, Gc, GcKind, Global, GlobalSlot,
     GlobalSlotHeader, GlobalTable, GlobalValue, Heap, HeapCell, HeapConfig, HeapStats, HeapValue,
     HeapWeakMap, Local, LocalValue, ManagedCell, Member, NoGc, RawGlobalSlot, RawValue,
     RawWeakSlot, Scope, SizeRule, Trace, Value, ValueTag, VerifyError, Visitor, WeakMember,
     WeakSlot, WeakSlotRef, clone_raw_global, clone_raw_weak, collection_epoch, drop_raw_global,
-    drop_raw_weak, managed_shape, raw_global_value, raw_weak_cell_ptr, raw_weak_from_cell,
-    trace_cell,
+    drop_raw_weak, managed_shape, mark_dirty_cell, raw_global_value, raw_weak_cell_ptr,
+    raw_weak_from_cell, trace_cell,
 };
 pub use facade::{FacadeObject, FacadeValue};
 pub use slots::{HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakObj};
@@ -126,7 +126,7 @@ impl Context {
         value: T,
     ) -> Local<'s, ManagedCell<T>> {
         if self.heap.will_trigger_zeal() {
-            self.collect_heap();
+            let _ = self.collect_heap_auto();
             self.heap.alloc_managed_without_zeal(scope, value)
         } else {
             self.heap.alloc_managed(scope, value)
@@ -139,7 +139,20 @@ impl Context {
         Trace::trace(&self.root_shape, visitor);
     }
 
-    /// Runs an exact garbage collection on [`Context::heap`], scanning `Scope`, `GlobalTable`,
+    /// Runs an automatic generational (minor or full) garbage collection on [`Context::heap`]
+    /// according to the heap's current thresholds and generational mode.
+    pub fn collect_heap_auto(&mut self) -> GcKind {
+        // Clear the single-slot weak construct cache before GC so no off-heap `WeakSlot` dangles.
+        self.vm.construct_prototype_slot = None;
+        let mut visitor = Visitor::new();
+        self.vm.trace_heap_roots(&mut visitor);
+        Trace::trace(&self.root_shape, &mut visitor);
+        let kind = self.heap.collect_recommended_with_roots_visitor(&visitor);
+        self.process_pending_finalizations();
+        kind
+    }
+
+    /// Runs an exact full garbage collection on [`Context::heap`], scanning `Scope`, `GlobalTable`,
     /// `RawGlobalSlot`, `Vm`, and `Context` roots, relocating movable root slots in place, and
     /// routing any newly dead `FinalizationRegistry` targets into pending cleanups.
     pub fn collect_heap(&mut self) {

@@ -9,7 +9,7 @@ use boa_jit_abi::{CELL_ALIGN, FORWARDING_BIT, RawValue};
 
 use crate::gc::{Heap, Visitor};
 use crate::raw::{
-    BLOCK_SIZE, CellPtr, LINE_SIZE, PREFIX_SLAB_BIT, align_up, read_forwarding,
+    BLOCK_SIZE, CellPtr, IMMIX_HEADER_BYTES, LINE_SIZE, PREFIX_SLAB_BIT, align_up, read_forwarding,
     read_owner_slab_checked,
 };
 
@@ -82,6 +82,7 @@ fn verify_heap_inner(
     roots: &[CellPtr],
     root_visitor: Option<&Visitor>,
 ) -> Result<(), Vec<VerifyError>> {
+    heap.flush_slab_dirty();
     let mut ctx = VerifyCtx {
         heap,
         remembered: heap.remembered.borrow().iter().copied().collect(),
@@ -104,20 +105,26 @@ impl VerifyCtx<'_> {
     fn verify_immix(&mut self) {
         let expected_slab = self.heap.global_slab.owner_ptr();
         for block in self.heap.immix.blocks.values() {
+            let expected_side = Some(core::ptr::from_ref(&*block.side));
             if block.in_free_pool {
-                if !block.side.is_empty() || block.mem.read_slab_ptr(0) != Some(expected_slab) {
+                if !block.side.is_empty()
+                    || block.mem.read_slab_ptr(0) != Some(expected_slab)
+                    || block.mem.read_side_table_ptr(CELL_ALIGN) != expected_side
+                {
                     self.errors
                         .push(VerifyError::CorruptFreeBlock(block.mem.base_addr()));
                 }
                 continue;
             }
-            if block.mem.read_slab_ptr(0) != Some(expected_slab) {
+            if block.mem.read_slab_ptr(0) != Some(expected_slab)
+                || block.mem.read_side_table_ptr(CELL_ALIGN) != expected_side
+            {
                 self.errors
                     .push(VerifyError::InvalidHeader(block.mem.base_addr()));
             }
             let mut expected_fin = HashSet::new();
             for off in block.side.iter_allocated_offsets() {
-                if off < CELL_ALIGN {
+                if off < IMMIX_HEADER_BYTES {
                     self.errors
                         .push(VerifyError::InvalidHeader(block.mem.base_addr() + off));
                     continue;
@@ -140,7 +147,7 @@ impl VerifyCtx<'_> {
             }
             let mut seen_fin = HashSet::new();
             let mut fin_ok = true;
-            for &off in block.side.finalizers() {
+            for &off in &*block.side.finalizers() {
                 if !expected_fin.contains(&off) || !seen_fin.insert(off) {
                     fin_ok = false;
                 }

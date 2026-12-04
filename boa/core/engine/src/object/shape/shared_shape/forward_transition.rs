@@ -192,9 +192,17 @@ struct Inner {
 ///
 /// Both property and prototype transitions hold weak references so unreachable shapes and
 /// prototype objects can be garbage collected without leaking.
-#[derive(Default, Debug, Trace)]
+#[derive(Default, Debug)]
 pub(super) struct ForwardTransition {
     inner: HeapRefCell<Inner>,
+}
+
+impl Trace for ForwardTransition {
+    #[inline]
+    fn trace(&self, visitor: &mut boa_heap::Visitor) {
+        visitor.note_weak_container();
+        self.inner.trace(visitor);
+    }
 }
 
 impl ForwardTransition {

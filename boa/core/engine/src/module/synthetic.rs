@@ -216,7 +216,7 @@ impl SyntheticModule {
                     export_name.to_std_string_escaped()
                 ))
             })?;
-        env.set(locator.binding_index(), export_value);
+        DeclarativeEnvironment::set(&env, locator.binding_index(), export_value);
 
         Ok(())
     }
@@ -362,6 +362,7 @@ impl SyntheticModule {
                 environment: env,
                 eval_context: (envs, cb),
             });
+        module_self.mark_dirty();
 
         // 5. Return unused.
     }
@@ -448,6 +449,7 @@ impl SyntheticModule {
             },
             _ => unreachable!("checks above ensure the module is linked"),
         });
+        module_self.mark_dirty();
 
         // 16. Return pc.[[Promise]].
         Ok(promise)

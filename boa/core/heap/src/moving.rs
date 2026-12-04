@@ -8,14 +8,14 @@ use core::fmt;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use boa_jit_abi::{CELL_ALIGN, RawValue};
+use boa_jit_abi::RawValue;
 
 use crate::gc::{FinalizationToken, Visitor};
 use crate::global::GlobalTable;
 use crate::immix::{BlockAddr, ImmixSpace, set_cell_bitmap_bit};
 use crate::raw::{
-    BITMAP_WORDS, BLOCK_SIZE, CellPtr, GlobalSlab, GlobalSlabPtr, LINE_SIZE, LINES_PER_BLOCK,
-    ScopeArena, read_forwarding, relocate_cell_bytes,
+    BITMAP_WORDS, BLOCK_SIZE, CellPtr, GlobalSlab, GlobalSlabPtr, IMMIX_HEADER_BYTES, LINE_SIZE,
+    LINES_PER_BLOCK, ScopeArena, read_forwarding, relocate_cell_bytes,
 };
 
 #[derive(Debug)]
@@ -272,8 +272,8 @@ impl EvacBump {
         let id = immix.take_free_block(owner_slab);
         self.evac_blocks.push(id);
         self.cur_block = Some(id);
-        self.cursor_off = CELL_ALIGN + size;
-        (id, CELL_ALIGN)
+        self.cursor_off = IMMIX_HEADER_BYTES + size;
+        (id, IMMIX_HEADER_BYTES)
     }
 }
 

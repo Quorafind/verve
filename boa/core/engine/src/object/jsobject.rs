@@ -105,7 +105,7 @@ thread_local! {
     /// Fallback heap used only by legacy heapless constructors/mutators (e.g. standalone doc-tests).
     static FALLBACK_HEAP: RefCell<boa_heap::Heap> = RefCell::new({
         let mut heap = boa_heap::Heap::new();
-        heap.set_generational(false);
+        heap.set_generational(true);
         heap.set_defer_zeal(true);
         heap
     });
@@ -1006,7 +1006,10 @@ impl<T: NativeObject> JsObject<T> {
     /// ```
     #[inline]
     pub fn try_borrow_mut(&self) -> StdResult<RefMut<'_, Object<T>>, BorrowMutError> {
-        self.vtable_object().object.try_borrow_mut()
+        let cell = self.cell_ptr();
+        let guard = cell_vtable_object::<T>(cell).object.try_borrow_mut()?;
+        boa_heap::mark_dirty_cell(cell);
+        Ok(guard)
     }
 
     /// Checks if the garbage collected memory is the same.
@@ -1649,7 +1652,9 @@ pub(crate) fn cell_try_borrow<'a, T: NativeObject>(
 pub(crate) fn cell_try_borrow_mut<'a, T: NativeObject>(
     cell: CellPtr,
 ) -> StdResult<RefMut<'a, Object<T>>, BorrowMutError> {
-    cell_vtable_object::<T>(cell).object.try_borrow_mut()
+    let guard = cell_vtable_object::<T>(cell).object.try_borrow_mut()?;
+    boa_heap::mark_dirty_cell(cell);
+    Ok(guard)
 }
 
 #[inline]
@@ -1671,7 +1676,9 @@ pub(crate) fn cell_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Option<Re
     }
     // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<VTableObject<U>>`.
     let vt = unsafe { managed_payload_ref::<VTableObject<U>>(cell) };
-    Some(RefMut::map(vt.object.borrow_mut(), Object::data_mut))
+    let guard = RefMut::map(vt.object.borrow_mut(), Object::data_mut);
+    boa_heap::mark_dirty_cell(cell);
+    Some(guard)
 }
 
 #[inline]
@@ -1695,10 +1702,13 @@ pub(crate) fn cell_try_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Optio
     }
     // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<VTableObject<U>>`.
     let vt = unsafe { managed_payload_ref::<VTableObject<U>>(cell) };
-    vt.object
+    let guard = vt
+        .object
         .try_borrow_mut()
         .ok()
-        .map(|obj| RefMut::map(obj, Object::data_mut))
+        .map(|obj| RefMut::map(obj, Object::data_mut))?;
+    boa_heap::mark_dirty_cell(cell);
+    Some(guard)
 }
 
 /// Heap-traced wrapper around [`boa_heap::HeapWeakMap`] for `WeakMap` and `WeakSet`.

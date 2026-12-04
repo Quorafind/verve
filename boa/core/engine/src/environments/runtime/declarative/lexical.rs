@@ -35,7 +35,7 @@ impl LexicalEnvironment {
     ///
     /// Panics if the binding value is out of range.
     #[track_caller]
-    pub(crate) fn set(&self, index: u32, value: JsValue) {
+    pub(super) fn set(&self, index: u32, value: JsValue) {
         self.bindings.borrow_mut()[index as usize] = Some(HeapVal::from_js_value(value));
     }
 

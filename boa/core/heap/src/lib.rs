@@ -56,13 +56,13 @@ pub use member::{HeapValue, Member, WeakMember};
 pub use moving::PinGuard;
 pub use raw::{
     BITMAP_WORDS, BLOCK_MASK, BLOCK_SIZE, CellHeader, CellKind, CellPtr, CellRef, CellShape,
-    EphemeronValueSlot, EphemeronValueSlotRef, GlobalSlot, GlobalSlotHeader, LARGE_THRESHOLD,
-    LINE_SIZE, LINES_PER_BLOCK, PREFIX_SLAB_BIT, RawGlobalSlot, RawValueSlotRef, RawWeakSlot,
-    SizeRule, WeakSlot, WeakSlotRef, align_up, cell_header_payload_offset, cell_payload_prefix_ref,
-    cell_ptr_from_raw_value, clone_raw_global, clone_raw_weak, drop_raw_global, drop_raw_weak,
-    managed_payload_ref, raw_global_cell_ptr, raw_global_equals, raw_global_from_cell,
-    raw_global_value, raw_value_slot_ref, raw_weak_cell_ptr, raw_weak_from_cell,
-    untyped_cell_type_id, weak_slot_ref,
+    EphemeronValueSlot, EphemeronValueSlotRef, GlobalSlot, GlobalSlotHeader, IMMIX_HEADER_BYTES,
+    LARGE_THRESHOLD, LINE_SIZE, LINES_PER_BLOCK, PREFIX_SLAB_BIT, RawGlobalSlot, RawValueSlotRef,
+    RawWeakSlot, SizeRule, WeakSlot, WeakSlotRef, align_up, cell_header_payload_offset,
+    cell_payload_prefix_ref, cell_ptr_from_raw_value, clone_raw_global, clone_raw_weak,
+    drop_raw_global, drop_raw_weak, managed_payload_ref, mark_dirty_cell, raw_global_cell_ptr,
+    raw_global_equals, raw_global_from_cell, raw_global_value, raw_value_slot_ref,
+    raw_weak_cell_ptr, raw_weak_from_cell, untyped_cell_type_id, weak_slot_ref,
 };
 pub use scope::{Local, LocalValue, Scope};
 pub use stats::{DEFAULT_GC_THRESHOLD_BYTES, DEFAULT_MAX_POOLED_BLOCKS, HeapConfig, HeapStats};

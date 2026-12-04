@@ -74,6 +74,7 @@ pub(super) fn register_class(context: &mut Context, prototype: &JsObject, name: 
         prototype: HeapObj::from_js_object(prototype.clone()),
         name,
     });
+    names.0.mark_dirty();
 }
 
 /// The web class of the running realm that `event` is an instance of, nearest first.

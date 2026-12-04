@@ -68,7 +68,7 @@ impl ImportMeta {
         // 4. If importMeta is empty, then
         // 5. Else,
         //     a. Assert: importMeta is an Object.
-        let import_meta = src.get_or_init_import_meta(|| {
+        let import_meta = src.get_or_init_import_meta(&module, || {
             // a. Set importMeta to OrdinaryObjectCreate(null).
             let import_meta = JsObject::with_null_proto_in(&mut context.heap);
 

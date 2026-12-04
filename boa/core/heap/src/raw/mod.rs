@@ -15,6 +15,7 @@ use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
 use boa_jit_abi::{CELL_ALIGN, FORWARDING_BIT, RawValue};
 
 use crate::gc::Visitor;
+use crate::immix::BlockSideTable;
 use crate::managed::{ManagedCell, managed_shape};
 use crate::trace::Trace;
 
@@ -39,6 +40,10 @@ pub const BLOCK_MASK: usize = !(BLOCK_SIZE - 1);
 pub const LARGE_THRESHOLD: usize = 8 * 1024;
 /// Number of `u64` words in a per-block bitmap with 1 bit per 8 bytes (64).
 pub const BITMAP_WORDS: usize = BLOCK_SIZE / CELL_ALIGN / 64;
+/// Byte size of the leading header reserved in every `ImmixSpace` block: offset `0..8` holds the
+/// owning [`GlobalSlabPtr`], and offset `8..16` holds `*const BlockSideTable` for fast write
+/// barriers without borrowing [`crate::Heap`].
+pub const IMMIX_HEADER_BYTES: usize = 2 * CELL_ALIGN;
 /// Low-bit marker (`bit 1`) placed in `LargeSpace` and `PermSpace` cell headers to indicate that
 /// the owning [`GlobalSlab`] pointer is stored at `cell.addr() - CELL_ALIGN`.
 pub const PREFIX_SLAB_BIT: usize = 0x2;
@@ -47,6 +52,8 @@ const HEADER_FLAGS_MASK: usize = FORWARDING_BIT | PREFIX_SLAB_BIT;
 const _: () = {
     assert!(BLOCK_SIZE.is_power_of_two() && LINE_SIZE.is_power_of_two() && CELL_ALIGN == 8);
     assert!(LINES_PER_BLOCK == 128 && BITMAP_WORDS == 64 && LARGE_THRESHOLD < BLOCK_SIZE);
+    assert!(IMMIX_HEADER_BYTES == 16 && IMMIX_HEADER_BYTES < LINE_SIZE);
+    assert!(size_of::<*const BlockSideTable>() == CELL_ALIGN);
     assert!(size_of::<CellHeader>() == CELL_ALIGN && align_of::<CellHeader>() == CELL_ALIGN);
     assert!(size_of::<CellHeader>() == size_of::<usize>());
     assert!(size_of::<Cell<RawValue>>() == CELL_ALIGN);
@@ -506,7 +513,7 @@ pub(crate) fn relocate_cell_bytes(
     assert!(
         size >= CELL_ALIGN
             && size.is_multiple_of(CELL_ALIGN)
-            && dst_off >= CELL_ALIGN
+            && dst_off >= IMMIX_HEADER_BYTES
             && dst_off.is_multiple_of(CELL_ALIGN)
             && dst_off
                 .checked_add(size)
@@ -684,6 +691,50 @@ pub fn raw_weak_from_cell(cell: CellPtr) -> RawWeakSlot {
     slab.alloc_weak(raw)
 }
 
+/// Fast-path generational write barrier that logs `cell` into its owning heap without requiring
+/// `&Heap` or thread-local storage.
+///
+/// For `ImmixSpace` cells (the 99.9% fast path), reads `*const BlockSideTable` from block offset
+/// `8..16` and returns immediately after a single bitmap test when `cell` is young or already
+/// logged; only previously unlogged old cells set their logged bit and enqueue into the owning
+/// [`GlobalSlab`]. `LargeSpace` and `PermSpace` cells enqueue via their `-CELL_ALIGN` slab prefix
+/// and are filtered on flush.
+#[inline]
+pub fn mark_dirty_cell(cell: CellPtr) {
+    let header_word = cell.read_header_word();
+    if (header_word & FORWARDING_BIT) != 0 {
+        return;
+    }
+    if (header_word & PREFIX_SLAB_BIT) != 0 {
+        // SAFETY: Live `LargeSpace` and `PermSpace` cells store their owning `GlobalSlabPtr` at
+        // `cell - CELL_ALIGN`, inside the same allocation, and `Heap.global_slab` outlives them.
+        let raw = unsafe { cell.0.as_ptr().cast::<*mut GlobalSlab>().sub(1).read() };
+        if let Some(slab_ptr) = GlobalSlabPtr::from_raw(raw) {
+            // SAFETY: `slab_ptr` points to the live heap's `!Unpin` `Box<GlobalSlab>`.
+            unsafe { slab_ptr.as_ref() }.push_dirty(cell);
+        }
+        return;
+    }
+    let block_base = cell.0.as_ptr().map_addr(|addr| addr & BLOCK_MASK);
+    let off = cell.addr() & (BLOCK_SIZE - 1);
+    // SAFETY: Every live `ImmixSpace` block stores its `!Unpin` boxed `*const BlockSideTable` at
+    // offset `8..16`, which outlives all cells in the block and mutates only via `Cell`/`RefCell`.
+    let side_ptr = unsafe { block_base.cast::<*const BlockSideTable>().add(1).read() };
+    // SAFETY: Non-null `side_ptr` references the live `BlockSideTable` for this block.
+    let Some(side) = (unsafe { side_ptr.as_ref() }) else {
+        return;
+    };
+    if !side.is_marked(off) || !side.try_log(off) {
+        return;
+    }
+    // SAFETY: Offset `0..8` of the same Immix block holds the owning `GlobalSlabPtr`.
+    let slab_raw = unsafe { block_base.cast::<*mut GlobalSlab>().read() };
+    if let Some(slab_ptr) = GlobalSlabPtr::from_raw(slab_raw) {
+        // SAFETY: `slab_ptr` points to the live heap's `!Unpin` `Box<GlobalSlab>`.
+        unsafe { slab_ptr.as_ref() }.push_dirty(cell);
+    }
+}
+
 /// Decodes a NaN-boxed object [`RawValue`] into a [`CellPtr`], returning `None` for non-object
 /// values or null/misaligned addresses.
 #[must_use]
@@ -843,6 +894,46 @@ impl RawRegion {
                 .read()
         };
         GlobalSlabPtr::from_raw(raw)
+    }
+
+    pub(crate) fn write_side_table_ptr(&mut self, offset: usize, side: *const BlockSideTable) {
+        assert!(
+            offset.is_multiple_of(CELL_ALIGN)
+                && offset
+                    .checked_add(CELL_ALIGN)
+                    .is_some_and(|end| end <= self.layout.size()),
+            "write_side_table_ptr alignment or bounds violation"
+        );
+        let _ = side.expose_provenance();
+        // SAFETY: `offset` is `CELL_ALIGN`-aligned and `[offset..offset + CELL_ALIGN)` is in bounds;
+        // `size_of::<*const BlockSideTable>() == CELL_ALIGN` is statically verified.
+        unsafe {
+            self.ptr
+                .as_ptr()
+                .add(offset / CELL_ALIGN)
+                .cast::<*const BlockSideTable>()
+                .write(side);
+        }
+    }
+
+    pub(crate) fn read_side_table_ptr(&self, offset: usize) -> Option<*const BlockSideTable> {
+        assert!(
+            offset.is_multiple_of(CELL_ALIGN)
+                && offset
+                    .checked_add(CELL_ALIGN)
+                    .is_some_and(|end| end <= self.layout.size()),
+            "read_side_table_ptr alignment or bounds violation"
+        );
+        // SAFETY: `offset` is `CELL_ALIGN`-aligned and `[offset..offset + CELL_ALIGN)` lies within
+        // this zero-initialized `RawRegion`.
+        let raw = unsafe {
+            self.ptr
+                .as_ptr()
+                .add(offset / CELL_ALIGN)
+                .cast::<*const BlockSideTable>()
+                .read()
+        };
+        (!raw.is_null()).then_some(raw)
     }
 
     pub(crate) fn set_prefix_slab(&mut self, offset: usize) {

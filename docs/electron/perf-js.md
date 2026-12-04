@@ -691,3 +691,17 @@ Classic suite (`run.sh --classic --runs 3`, median (best), ms) on branch `jit-v2
 | `splay` | 7.2 (7.2) | 197.9 (196.5) | 278.4 (273.8) | 27× | 39× |
 
 Compared to J1-12 (before `boa_gc` removal and `GcTraced` elimination), removing the synthetic `Finalize` `Drop` impls and `boa_gc::Tracer` bridge immediately recovered 10–19 % interpreter throughput and 4–10 % JIT throughput across all five programs (`richards` interp 5353.8 -> 4364.1 ms, `navierstokes` interp 503.4 -> 410.1 ms, `splay` interp 308.5 -> 278.4 ms). Details in `packages/J1-z2-remove-boa-gc.md`.
+
+### J2: generational write barriers, sticky minor GC, survivor evacuation, and O(1) `GlobalSlab` (Phase J2 complete)
+
+Classic suite (`run.sh --classic --runs 5`, median (best), ms) on branch `jit-v2/main` after enabling `heap.set_generational(true)`, zero-`&Heap` Immix `mark_dirty_cell` write barriers, minor GC `root_visitor` survivor relocation, and O(1) 4 KiB-aligned `SlotChunk` free-queue recycling. Verve built with `cargo build --release --bin verve --no-default-features --features wasm,jit` (25,425,920 bytes), `--no-code-cache`, against Node v22.21.1.
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `richards` | 10.1 (9.9) | 2603.8 (2592.1) | 4600.4 (4572.5) | 258× | 455× |
+| `deltablue` | 5.8 (5.3) | 1848.7 (1843.9) | 2503.3 (2497.2) | 319× | 432× |
+| `raytrace` | 5.7 (5.5) | 964.6 (956.6) | 1499.8 (1489.5) | 169× | 263× |
+| `navierstokes` | 3.8 (3.8) | 125.5 (122.8) | 434.1 (431.7) | 33× | 114× |
+| `splay` | 7.3 (7.1) | 175.9 (174.8) | 285.1 (271.8) | 24× | 39× |
+
+On allocation- and GC-heavy `splay`, sticky minor GC + survivor evacuation cut JIT runtime by **11.1 %** vs J1-z2 (`197.9 -> 175.9 ms`, **−14.2 %** vs J1-12 `205.0 ms`), closing within 8 % of pre-v2 Boa despite still carrying transitional `RawGlobalSlot` VM stack handles and baseline pointer fallback. Compute-bound suites pay a small ~5 % per-`borrow_mut` barrier check until J3 (in-object slots without `RefCell`) and J4 (raw-value `JsStack`). Details in `packages/J2-generational-and-moving-enablement.md`.

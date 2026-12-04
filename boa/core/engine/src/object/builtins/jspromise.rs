@@ -1075,22 +1075,23 @@ impl JsPromise {
         // Mostly based from:
         // https://docs.rs/wasm-bindgen-futures/0.4.37/src/wasm_bindgen_futures/lib.rs.html#109-168
 
-        fn finish(state: &HeapRefCell<Inner>, val: JsResult<JsValue>) {
+        fn finish(state: &HeapBox<HeapRefCell<Inner>>, val: JsResult<JsValue>) {
             let task = {
-                let mut state = state.borrow_mut();
+                let mut inner = state.borrow_mut();
 
                 // The engine ensures both `resolve` and `reject` are called only once,
                 // and only one of them.
-                debug_assert!(state.result.is_none());
+                debug_assert!(inner.result.is_none());
 
                 // Store the received value into the state shared by the resolving functions
                 // and the `JsFuture` itself. This will be accessed when the executor polls
                 // the `JsFuture` again.
-                state.result = Some(
+                inner.result = Some(
                     val.map(HeapVal::from_js_value)
                         .map_err(StoredError::from_js_error),
                 );
-                state.task.take()
+                state.mark_dirty();
+                inner.task.take()
             };
 
             // `task` could be `None` if the `JsPromise` was already fulfilled before polling

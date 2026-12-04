@@ -92,7 +92,7 @@ impl CacheEntry {
 }
 
 /// An inline cache entry for a property access.
-#[derive(Clone, Debug, Trace)]
+#[derive(Clone, Debug)]
 pub(crate) struct InlineCache {
     /// The property that is accessed.
     pub(crate) name: JsString,
@@ -101,11 +101,20 @@ pub(crate) struct InlineCache {
     pub(crate) entries: HeapRefCell<ArrayVec<CacheEntry, PIC_CAPACITY>>,
 
     /// Whether this access site has seen too many shapes and should no longer be cached.
-    #[boa_heap(ignore)]
     pub(crate) megamorphic: Cell<bool>,
 
     /// The properties this site has created, for a set.
     pub(crate) adds: AddCache,
+}
+
+impl Trace for InlineCache {
+    #[inline]
+    fn trace(&self, visitor: &mut boa_heap::Visitor) {
+        visitor.note_weak_container();
+        self.name.trace(visitor);
+        self.entries.trace(visitor);
+        self.adds.trace(visitor);
+    }
 }
 
 impl fmt::Display for InlineCache {

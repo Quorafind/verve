@@ -336,6 +336,7 @@ impl PromiseCapability {
 
                     // d. Set promiseCapability.[[Reject]] to reject.
                     promise_capability.reject = HeapVal::from_js_value(reject.clone());
+                    captures.mark_dirty();
 
                     // e. Return undefined.
                     Ok(JsValue::undefined())
@@ -768,6 +769,7 @@ impl Promise {
                         // 8. Set values[index] to x.
                         captures.values.borrow_mut()[captures.index] =
                             HeapVal::from_js_value(args.get_or_undefined(0).clone());
+                        captures.values.mark_dirty();
 
                         // 9. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
                         captures
@@ -1017,6 +1019,7 @@ impl Promise {
                         // 12. Set values[index] to obj.
                         captures.values.borrow_mut()[captures.index] =
                             HeapVal::from_js_value(obj.into());
+                        captures.values.mark_dirty();
 
                         // 13. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
                         captures
@@ -1116,6 +1119,7 @@ impl Promise {
                         // 12. Set values[index] to obj.
                         captures.values.borrow_mut()[captures.index] =
                             HeapVal::from_js_value(obj.into());
+                        captures.values.mark_dirty();
 
                         // 13. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
                         captures
@@ -1385,6 +1389,7 @@ impl Promise {
                                 // a. Set values[index] to x.
                                 captures.values.borrow_mut()[captures.index] =
                                     HeapVal::from_js_value(x);
+                                captures.values.mark_dirty();
                             } else {
                                 // 4. Else (variant is all-settled)
                                 // a. Let obj be OrdinaryObjectCreate(%Object.prototype%).
@@ -1404,6 +1409,7 @@ impl Promise {
                                 // d. Set values[index] to obj.
                                 captures.values.borrow_mut()[captures.index] =
                                     HeapVal::from_js_value(obj.into());
+                                captures.values.mark_dirty();
                             }
 
                             // 5. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
@@ -1485,6 +1491,7 @@ impl Promise {
                                 // 6. Set values[index] to obj.
                                 captures.values.borrow_mut()[captures.index] =
                                     HeapVal::from_js_value(obj.into());
+                                captures.values.mark_dirty();
 
                                 // 7. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
                                 captures
@@ -1702,6 +1709,7 @@ impl Promise {
                         // 8. Set errors[index] to x.
                         captures.errors.borrow_mut()[captures.index] =
                             HeapVal::from_js_value(args.get_or_undefined(0).clone());
+                        captures.errors.mark_dirty();
 
                         // 9. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
                         captures

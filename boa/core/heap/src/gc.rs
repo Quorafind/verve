@@ -703,6 +703,29 @@ impl Heap {
         }
     }
 
+    pub(crate) fn flush_slab_dirty(&self) {
+        let mut pending = Vec::new();
+        self.global_slab.drain_dirty(&mut pending);
+        if pending.is_empty() {
+            return;
+        }
+        let mut remembered = self.remembered.borrow_mut();
+        for cell in pending {
+            let addr = cell.addr();
+            if let Some((table, off)) = self.immix.side_at(addr) {
+                if table.is_allocated(off)
+                    && table.line_mark(off / LINE_SIZE) != 0
+                    && table.is_marked(off)
+                    && table.is_logged(off)
+                {
+                    remembered.push(cell);
+                }
+            } else if self.large.try_log_old(addr).unwrap_or(false) || self.perm.try_log(addr) {
+                remembered.push(cell);
+            }
+        }
+    }
+
     fn try_log_old_owner(&self, owner: CellPtr) -> bool {
         let addr = owner.addr();
         if let Some((table, off)) = self.immix.side_at(addr) {
@@ -851,6 +874,7 @@ impl Heap {
     /// Returns `true` if `cell` currently has its write-barrier logged bit set.
     #[must_use]
     pub fn is_logged(&self, cell: CellPtr) -> bool {
+        self.flush_slab_dirty();
         let addr = cell.addr();
         if let Some((table, off)) = self.immix.side_at(addr) {
             return table.is_allocated(off)
@@ -863,6 +887,7 @@ impl Heap {
     /// Returns the number of old-generation owners currently queued in the remembered set.
     #[must_use]
     pub fn remembered_len(&self) -> usize {
+        self.flush_slab_dirty();
         self.remembered.borrow().len()
     }
 
@@ -1019,6 +1044,41 @@ impl Heap {
         }
     }
 
+    /// Runs a minor collection using an externally populated root [`Visitor`], verifying before
+    /// and after when `verify_on_gc` is set and relocating any writable root slots in place.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `verify_on_gc` is enabled and verification detects any violation.
+    pub fn collect_minor_with_roots_visitor(&mut self, root_visitor: &Visitor) {
+        if self.verify_on_gc() {
+            let pre = self.verify_with_visitor(root_visitor);
+            assert!(pre.is_ok(), "pre-GC heap verification failed: {pre:?}");
+        }
+        self.collect_minor_inner(&[], Some(root_visitor));
+        if self.verify_on_gc() {
+            let post = self.verify_with_visitor(root_visitor);
+            assert!(post.is_ok(), "post-GC heap verification failed: {post:?}");
+        }
+    }
+
+    /// Runs either a full or minor collection with an externally populated root [`Visitor`] based
+    /// on generational mode and the old-generation threshold, verifying before and after when
+    /// `verify_on_gc` is set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `verify_on_gc` is enabled and verification detects any violation.
+    pub fn collect_recommended_with_roots_visitor(&mut self, root_visitor: &Visitor) -> GcKind {
+        if !self.is_generational() || self.should_collect_full() {
+            self.collect_with_roots_visitor(root_visitor);
+            GcKind::Full
+        } else {
+            self.collect_minor_with_roots_visitor(root_visitor);
+            GcKind::Minor
+        }
+    }
+
     /// Runs either a full or minor collection based on the old-generation threshold and returns
     /// which [`GcKind`] was executed.
     pub fn collect_recommended(&mut self, roots: &[CellPtr]) -> GcKind {
@@ -1040,15 +1100,23 @@ impl Heap {
     /// Runs a sticky-generational minor collection scanning roots, remembered old owners, and
     /// weak containers while leaving unreachable old cells untouched.
     pub fn collect_minor(&mut self, roots: &[CellPtr]) {
+        self.collect_minor_inner(roots, None);
+    }
+
+    fn collect_minor_inner(&mut self, roots: &[CellPtr], root_visitor: Option<&Visitor>) {
         let started = Instant::now();
         self.in_gc.set(true);
         let _in_gc = InGcGuard(Rc::clone(&self.in_gc));
 
+        self.flush_slab_dirty();
         let young_snaps = snapshot_young_blocks(&self.immix);
         self.immix.prepare_minor_gc();
 
         let mut work = MarkWork::default();
         self.mark_roots(roots, &mut work);
+        if let Some(rv) = root_visitor {
+            self.mark_root_visitor(rv, &mut work);
+        }
         let scanned_remembered = self.scan_remembered(&mut work);
         self.scan_old_weak_owners(&mut work);
         self.mark_to_fixed_point(&mut work);
@@ -1061,12 +1129,16 @@ impl Heap {
         self.large.collect_finalizers_minor(&mut dead);
         run_finalizers(&dead);
 
-        let evac = self.evacuate_and_relocate_minor(&mut work, &young_snaps, &scanned_remembered);
+        let evac = self.evacuate_and_relocate_minor(
+            &mut work,
+            &young_snaps,
+            &scanned_remembered,
+            root_visitor,
+        );
 
         self.immix.sweep_minor(self.config.max_pooled_blocks);
         self.large.sweep_minor();
         self.prune_dead_pins();
-        self.global_slab.reclaim_freed();
 
         self.finish_minor_stats(
             started.elapsed(),
@@ -1088,6 +1160,7 @@ impl Heap {
         self.in_gc.set(true);
         let _in_gc = InGcGuard(Rc::clone(&self.in_gc));
 
+        self.global_slab.clear_dirty();
         self.remembered.get_mut().clear();
         self.weak_owners.clear();
         self.weak_owners_set.clear();
@@ -1116,7 +1189,6 @@ impl Heap {
         self.immix.sweep(self.config.max_pooled_blocks);
         self.large.sweep();
         self.prune_dead_pins();
-        self.global_slab.reclaim_freed();
 
         self.finish_full_stats(
             started.elapsed(),
@@ -1131,6 +1203,7 @@ impl Heap {
         work: &mut MarkWork,
         young_snaps: &HashMap<crate::immix::BlockAddr, YoungBlockSnapshot>,
         scanned_remembered: &[CellPtr],
+        root_visitor: Option<&Visitor>,
     ) -> EvacSummary {
         let candidates = select_minor_candidates(
             &work.live_immix,
@@ -1157,6 +1230,9 @@ impl Heap {
                 &mut self.weak_owners,
                 &mut self.weak_owners_set,
             );
+            if let Some(rv) = root_visitor {
+                relocate_visitor_slots(rv);
+            }
             let mut visitor = Visitor::new();
             let mut visited = HashSet::new();
             relocate_cell_list(scanned_remembered, &mut visitor, &mut visited);

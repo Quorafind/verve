@@ -118,12 +118,19 @@ impl AddEntry {
 }
 
 /// The adds a site has seen.
-#[derive(Clone, Debug, Default, Trace)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct AddCache {
     entries: HeapRefCell<Vec<AddEntry>>,
     /// Whether the site has seen too many shapes: it records no more.
-    #[boa_heap(ignore)]
     full: std::cell::Cell<bool>,
+}
+
+impl Trace for AddCache {
+    #[inline]
+    fn trace(&self, visitor: &mut boa_heap::Visitor) {
+        visitor.note_weak_container();
+        self.entries.trace(visitor);
+    }
 }
 
 impl AddCache {

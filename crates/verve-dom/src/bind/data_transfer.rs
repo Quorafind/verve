@@ -156,7 +156,7 @@ pub fn create(
 
 fn with<R>(this: &JsValue, f: impl FnOnce(&mut Store) -> R) -> JsResult<R> {
     let object = this.as_object();
-    match object.as_ref().and_then(|o| o.downcast_ref::<Transfer>()) {
+    match object.as_ref().and_then(|o| o.downcast_mut::<Transfer>()) {
         Some(transfer) => Ok(f(&mut transfer.0.borrow_mut())),
         None => Err(type_error("Illegal invocation: not a DataTransfer")),
     }

@@ -118,7 +118,7 @@ pub struct Fonts {
 /// Runs `f` on the face `value` is the object of.
 fn with_face<R>(value: &JsValue, f: impl FnOnce(&mut Face) -> R) -> JsResult<R> {
     let object = value.as_object();
-    match object.as_ref().and_then(|o| o.downcast_ref::<FaceData>()) {
+    match object.as_ref().and_then(|o| o.downcast_mut::<FaceData>()) {
         Some(data) => Ok(f(&mut data.0.borrow_mut())),
         None => Err(type_error("Illegal invocation")),
     }

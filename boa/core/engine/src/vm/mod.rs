@@ -1119,7 +1119,7 @@ impl Context {
             ) {
                 ControlFlow::Continue(()) => {
                     if self.heap.should_collect() {
-                        self.collect_heap();
+                        let _ = self.collect_heap_auto();
                     }
                 }
                 ControlFlow::Break(value) => return value,
@@ -1174,7 +1174,7 @@ impl Context {
             ) {
                 ControlFlow::Continue(()) => {
                     if self.heap.should_collect() {
-                        self.collect_heap();
+                        let _ = self.collect_heap_auto();
                     }
                     #[cfg(feature = "jit")]
                     if self.vm.jit.pending

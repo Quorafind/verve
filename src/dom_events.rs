@@ -629,7 +629,7 @@ fn with_event<R>(this: &JsValue, f: impl FnOnce(&mut EventState) -> R) -> JsResu
         .as_object()
         .ok_or_else(|| type_error("Illegal invocation"))?;
     let data = object
-        .downcast_ref::<EventData>()
+        .downcast_mut::<EventData>()
         .ok_or_else(|| type_error("Illegal invocation"))?;
     let mut state = data.0.borrow_mut();
     Ok(f(&mut state))
@@ -839,7 +839,7 @@ pub(crate) fn with_target<R>(this: &JsValue, f: impl FnOnce(&TargetData) -> R) -
         .as_object()
         .ok_or_else(|| type_error("Illegal invocation"))?;
     let data = object
-        .downcast_ref::<TargetData>()
+        .downcast_mut::<TargetData>()
         .ok_or_else(|| type_error("Illegal invocation"))?;
     Ok(f(&data))
 }
@@ -904,6 +904,7 @@ fn add_listener(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
             heap,
         );
         listeners.push(listener.clone());
+        data.listeners.mark_dirty();
         Some(listener)
     })?;
     let Some(listener) = listener else {
@@ -923,7 +924,7 @@ fn follow_signal(
     listener: HeapBox<Listener>,
     context: &mut Context,
 ) -> JsResult<()> {
-    if let Some(data) = signal.downcast_ref::<TargetData>()
+    if let Some(data) = signal.downcast_mut::<TargetData>()
         && let Kind::Signal { removals, .. } = &mut *data.kind.borrow_mut()
     {
         removals.push((HeapObj::from(target), listener));
@@ -1016,7 +1017,7 @@ pub fn dispatch_value(target: &JsValue, event: &JsObject, context: &mut Context)
     }
     let path = hooks::path_of(target, event, context)?;
     let (kind, bubbles) = {
-        let data = event.downcast_ref::<EventData>().expect("an event");
+        let data = event.downcast_mut::<EventData>().expect("an event");
         let mut state = data.0.borrow_mut();
         if state.dispatching {
             drop(state);
@@ -1053,7 +1054,7 @@ pub fn dispatch_value(target: &JsValue, event: &JsObject, context: &mut Context)
         };
         hooks::apply(context, scope.as_ref(), this, target, event);
         {
-            let data = event.downcast_ref::<EventData>().expect("an event");
+            let data = event.downcast_mut::<EventData>().expect("an event");
             let mut state = data.0.borrow_mut();
             if state.stop {
                 break;
@@ -1280,6 +1281,7 @@ fn set_handler_in(
             data.listeners
                 .borrow_mut()
                 .push(HeapBox::new_in(entry, heap));
+            data.listeners.mark_dirty();
         }
     }
 }
@@ -1539,7 +1541,7 @@ pub fn host_id(object: &JsObject) -> Option<u64> {
 
 /// Changes what a host target keeps alive with it. Does nothing for any other object.
 pub fn hold(object: &JsObject, f: impl FnOnce(&mut Vec<JsObject>)) {
-    if let Some(data) = object.downcast_ref::<TargetData>()
+    if let Some(data) = object.downcast_mut::<TargetData>()
         && let Kind::Host { held, .. } = &mut *data.kind.borrow_mut()
     {
         let mut rooted: Vec<JsObject> = held.iter().map(HeapObj::to_js_object).collect();
