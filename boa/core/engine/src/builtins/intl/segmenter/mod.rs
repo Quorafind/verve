@@ -14,7 +14,7 @@ use crate::{
     realm::Realm,
     string::StaticJsStrings,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_string::JsStrVariant;
 use icu_collator::provider::CollationDiacriticsV1;
 use icu_locale::Locale;
@@ -35,15 +35,13 @@ use super::{
     locale::{canonicalize_locale_list, filter_locales, resolve_locale},
     options::IntlOptions,
 };
-
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, JsData)]
 // SAFETY: `Segmenter` doesn't contain any traceable data.
-#[boa_gc(unsafe_empty_trace)]
+#[boa_heap(empty)]
 pub(crate) struct Segmenter {
     locale: Locale,
     native: NativeSegmenter,
 }
-
 #[derive(Debug)]
 pub(crate) enum NativeSegmenter {
     Grapheme(Box<GraphemeClusterSegmenter>),

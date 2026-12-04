@@ -18,7 +18,7 @@ verve-dom = { path = "../verve-dom" }
 verve-layout = { path = "../verve-layout" }
 boa_engine = { version = "=0.22.0", default-features = false, features = ["annex-b"] }
 # The collector's `Trace`, for the native state IPC keeps in the engine's objects.
-boa_gc = "=0.22.0"
+boa_heap = { workspace = true }
 # The address `loadURL` is given, read as the kernel's `data:` processor reads it.
 url = "2.5"
 # An app's `package.json`: its name, version and `main`.

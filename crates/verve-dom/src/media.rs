@@ -4,17 +4,17 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsSymbol, JsValue, Trace,
+    Context, JsData, JsObject, JsResult, JsSymbol, JsValue,
     heap::HeapObj,
     object::{WeakJsObject, builtins::JsPromise},
     property::PropertyDescriptor,
 };
+use boa_heap::Trace;
 use verve::native::{self, arg, js_text, type_error};
 
 use crate::bind::{self, Accessor, Method, dom_error, node_of};
 use crate::state::{State, shared};
 use crate::{Document, NodeId};
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MediaSettings {
     pub muted: bool,
@@ -43,7 +43,6 @@ pub struct MediaCommand {
     pub request_id: u64,
     pub kind: MediaCommandKind,
 }
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum MediaCommandKind {
     /// blob 地址从 Runtime::object_url_bytes 读取；其他地址由宿主权限策略处理。
@@ -108,7 +107,6 @@ pub enum MediaUpdate {
         message: String,
     },
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaError {
     pub code: u16,
@@ -157,14 +155,12 @@ impl Default for MediaState {
         }
     }
 }
-
 #[derive(Default)]
 pub(crate) struct MediaStore {
     pub records: HashMap<NodeId, Record>,
     commands: Vec<MediaCommand>,
     serial: u64,
 }
-
 #[derive(Default)]
 pub(crate) struct Record {
     pub data: MediaState,
@@ -207,7 +203,7 @@ impl MediaStore {
 }
 
 // Promise 只由 JS 图保活。Rust 状态只握弱引用，避免 then 回调闭包把脱离的节点永久钉住。
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct PendingPlay {
     resolve: HeapObj,
     reject: HeapObj,
@@ -700,7 +696,6 @@ fn same_generation(context: &Context, node: NodeId, generation: u64) -> bool {
 
 /// A play promise settled: which one (none for all), and the error it was rejected with.
 type Settlement = (Option<u64>, Option<(String, String)>);
-
 #[derive(Default)]
 struct Effects {
     events: Vec<&'static str>,

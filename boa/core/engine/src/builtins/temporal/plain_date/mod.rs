@@ -20,7 +20,7 @@ use crate::{
     string::StaticJsStrings,
     value::IntoOrUndefined,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use icu_calendar::AnyCalendarKind;
 use temporal_rs::{
     Calendar, MonthCode, PlainDate as InnerDate, TinyAsciiStr,
@@ -36,7 +36,6 @@ use super::{
     to_temporal_timezone_identifier,
 };
 use super::{create_temporal_month_day, create_temporal_year_month};
-
 #[cfg(feature = "temporal")]
 #[cfg(test)]
 mod tests;
@@ -55,8 +54,8 @@ mod tests;
 /// [spec]: https://tc39.es/proposal-temporal/#sec-temporal-plaindate-objects
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/PlainDate
 /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.PlainDate.html
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
-#[boa_gc(unsafe_empty_trace)]
+#[derive(Debug, Clone, Trace, JsData)]
+#[boa_heap(empty)]
 pub struct PlainDate {
     pub(crate) inner: InnerDate,
 }

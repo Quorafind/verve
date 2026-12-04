@@ -24,12 +24,12 @@ use crate::{
     value::JsValue,
     vm::{CallFrame, CallFrameFlags, CompletionRecord, GeneratorResumeKind, Stack},
 };
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::Trace;
 
 use super::{BuiltInBuilder, IntrinsicObject};
 
 /// Indicates the state of a generator.
-#[derive(Debug, Finalize)]
+#[derive(Debug, Trace)]
 pub(crate) enum GeneratorState {
     SuspendedStart {
         /// The `[[GeneratorContext]]` internal slot.
@@ -43,22 +43,13 @@ pub(crate) enum GeneratorState {
     Completed,
 }
 
-// Need to manually implement, since `Trace` adds a `Drop` impl which disallows destructuring.
-unsafe impl Trace for GeneratorState {
-    custom_trace!(this, mark, {
-        match &this {
-            Self::SuspendedStart { context } | Self::SuspendedYield { context } => mark(context),
-            Self::Executing | Self::Completed => {}
-        }
-    });
-}
-
 /// Holds all information that a generator needs to continue it's execution.
 ///
 /// All of the fields must be changed with those that are currently present in the
 /// context/vm before the generator execution starts/resumes and after it has ended/yielded.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub(crate) struct GeneratorContext {
+    #[boa_heap(ignore)]
     pub(crate) stack: Stack,
     pub(crate) call_frame: Option<CallFrame>,
 }
@@ -148,7 +139,7 @@ impl GeneratorContext {
 }
 
 /// The internal representation of a `Generator` object.
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub struct Generator {
     /// The `[[GeneratorState]]` internal slot.
     pub(crate) state: GeneratorState,

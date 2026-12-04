@@ -18,7 +18,6 @@
 mod table;
 #[cfg(test)]
 pub(crate) mod tests;
-
 pub use table::TableData;
 
 use boa_engine::JsVariant;
@@ -30,7 +29,7 @@ use boa_engine::{
     object::{JsObject, ObjectInitializer},
     value::{JsValue, Numeric},
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use comfy_table::{Cell, Table};
 use rustc_hash::FxHashMap;
 use std::{
@@ -137,7 +136,7 @@ pub trait Logger: Trace {
 /// Implements the [`Logger`] trait and output errors to stderr and all
 /// the others to stdout. Will add indentation based on the number of
 /// groups.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Copy, Clone, Trace)]
 pub struct DefaultLogger;
 
 impl Logger for DefaultLogger {
@@ -165,7 +164,7 @@ impl Logger for DefaultLogger {
 }
 
 /// A logger that drops all logging. Useful for testing.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Copy, Clone, Trace)]
 pub struct NullLogger;
 
 impl Logger for NullLogger {
@@ -283,7 +282,7 @@ fn formatter(data: &[JsValue], context: &mut Context) -> JsResult<String> {
 /// The current state of the console, passed to the logger backend.
 /// This should not be copied or cloned. References are only valid
 /// for the current logging call.
-#[derive(Debug, Default, Trace, Finalize)]
+#[derive(Debug, Default, Trace)]
 pub struct ConsoleState {
     /// The map of console counters, used in `console.count()`.
     count_map: FxHashMap<JsString, u32>,
@@ -324,7 +323,7 @@ impl ConsoleState {
 }
 
 /// This is the internal console object state.
-#[derive(Debug, Default, Trace, Finalize, JsData)]
+#[derive(Debug, Default, Trace, JsData)]
 pub struct Console {
     state: ConsoleState,
 }

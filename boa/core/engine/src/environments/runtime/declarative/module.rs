@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use boa_ast::scope::Scope;
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     JsString, JsValue,
@@ -17,15 +17,15 @@ enum BindingAccessor {
 }
 
 /// An indirect reference to a binding inside an environment.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 struct IndirectBinding {
     module: HeapModule,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     accessor: RefCell<BindingAccessor>,
 }
 
 /// The type of binding a [`ModuleEnvironment`] can contain.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 enum BindingType {
     Direct(Option<HeapVal>),
     Indirect(IndirectBinding),
@@ -38,12 +38,12 @@ enum BindingType {
 ///
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-module-environment-records
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub(crate) struct ModuleEnvironment {
     bindings: HeapRefCell<Vec<BindingType>>,
 
     // Safety: Nothing in CompileTimeEnvironment needs tracing.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     compile: Scope,
 }
 

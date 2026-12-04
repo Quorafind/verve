@@ -1,4 +1,4 @@
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use icu_segmenter::{
     iterators::{GraphemeClusterBreakIterator, SentenceBreakIterator, WordBreakIterator},
     scaffold::{Latin1, Utf16},
@@ -51,8 +51,7 @@ impl NativeSegmentIterator<'_, '_> {
         }
     }
 }
-
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct SegmentIterator {
     segmenter: HeapObj,
     string: JsString,

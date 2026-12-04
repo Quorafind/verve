@@ -9,8 +9,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use boa_engine::gc::{Finalize, Trace};
 use boa_engine::{Context, JsData, JsObject, JsResult, JsValue};
+use boa_heap::Trace;
 use verve::clone::Cloned;
 use verve::events::emitter_init;
 use verve::messaging::{PortEnd, PortEvent, remote_port_pair};
@@ -31,12 +31,11 @@ struct Ports {
 }
 
 /// What a `MessagePortMain` is: the kernel's end, and where the port is in its life.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct PortData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     state: RefCell<PortState>,
 }
-
 #[derive(Default)]
 struct PortState {
     /// `None` once the port was transferred: it is "neutered", and every call on it is ignored.
@@ -336,7 +335,6 @@ fn emit_message(
     define::emit(context, port, "message", &[event.into()])?;
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

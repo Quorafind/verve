@@ -16,7 +16,7 @@ use crate::{
     realm::Realm,
     string::StaticJsStrings,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use temporal_rs::{
     Calendar, MonthCode, PlainMonthDay as InnerMonthDay,
@@ -39,8 +39,8 @@ use super::{DateTimeValues, create_temporal_date, is_partial_temporal_object};
 /// [spec]: https://tc39.es/proposal-temporal/#sec-temporal-plainmonthday-objects
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/PlainMonthDay
 /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.PlainMonthDay.html
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
-#[boa_gc(unsafe_empty_trace)] // Safety: PlainMonthDay contains no traceable inner fields.
+#[derive(Debug, Clone, Trace, JsData)]
+#[boa_heap(empty)] // Safety: PlainMonthDay contains no traceable inner fields.
 pub struct PlainMonthDay {
     pub(crate) inner: InnerMonthDay,
 }

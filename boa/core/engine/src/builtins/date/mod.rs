@@ -7,6 +7,10 @@
 //! [spec]: https://tc39.es/ecma262/#sec-date-objects
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Date
 
+#[cfg(feature = "intl")]
+use crate::builtins::intl::date_time_format::{
+    FormatDefaults, FormatType, create_date_time_format, format_timestamp_with_dtf,
+};
 use crate::{
     Context, JsArgs, JsData, JsResult, JsString,
     builtins::{
@@ -29,22 +33,16 @@ use crate::{
     symbol::JsSymbol,
     value::{JsValue, PreferredType},
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_macros::js_str;
-
-#[cfg(feature = "intl")]
-use crate::builtins::intl::date_time_format::{
-    FormatDefaults, FormatType, create_date_time_format, format_timestamp_with_dtf,
-};
-
-pub(crate) mod utils;
 
 #[cfg(test)]
 mod tests;
+pub(crate) mod utils;
 
 /// The internal representation of a `Date` object.
-#[derive(Debug, Copy, Clone, Trace, Finalize, JsData)]
-#[boa_gc(empty_trace)]
+#[derive(Debug, Copy, Clone, Trace, JsData)]
+#[boa_heap(empty)]
 pub struct Date(f64);
 
 impl Date {

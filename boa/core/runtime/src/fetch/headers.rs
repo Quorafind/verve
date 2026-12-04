@@ -7,9 +7,8 @@ use super::headers_iterator::{HeadersIterator, IterationKind};
 use boa_engine::interop::JsClass;
 use boa_engine::object::builtins::TypedJsFunction;
 use boa_engine::value::{Convert, TryFromJs};
-use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, Trace, boa_class, js_error,
-};
+use boa_engine::{Context, JsData, JsObject, JsResult, JsString, JsValue, boa_class, js_error};
+use boa_heap::Trace;
 use http::header::HeaderMap as HttpHeaderMap;
 use http::{HeaderName, HeaderValue};
 use std::cell::RefCell;
@@ -47,9 +46,9 @@ fn to_header_value(value: impl AsRef<str>) -> JsResult<HeaderValue> {
 }
 
 /// A JavaScript wrapper for the `Headers` object.
-#[derive(Debug, Default, Clone, JsData, Trace, Finalize)]
+#[derive(Debug, Default, Clone, JsData, Trace)]
 pub struct JsHeaders {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) headers: Rc<RefCell<HttpHeaderMap>>,
 }
 
@@ -81,7 +80,6 @@ impl JsHeaders {
         }
     }
 }
-
 #[boa_class(rename = "Headers")]
 #[boa(rename_all = "camelCase")]
 impl JsHeaders {

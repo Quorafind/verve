@@ -34,7 +34,6 @@ struct Hook {
     resolve: Option<JsObject>,
     load: Option<JsObject>,
 }
-
 #[derive(Default)]
 struct Chain {
     hooks: RefCell<Vec<Hook>>,
@@ -137,7 +136,7 @@ pub(crate) fn register_hooks(
 // ─── Resolving ──────────────────────────────────────────────────────────────────────────────
 
 /// What the runtime's own resolution needs besides the specifier: carried down the chain.
-#[derive(Clone, boa_gc::Trace, boa_gc::Finalize)]
+#[derive(Clone, boa_heap::Trace)]
 struct ResolveBase {
     parent: JsString,
     check_file: bool,

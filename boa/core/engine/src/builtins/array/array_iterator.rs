@@ -4,7 +4,6 @@
 //!  - [ECMAScript reference][spec]
 //!
 //! [spec]: https://tc39.es/ecma262/#sec-array-iterator-objects
-
 #[cfg(feature = "jit")]
 use crate::builtins::iterable::Declined;
 use crate::{
@@ -23,7 +22,7 @@ use crate::{
     realm::Realm,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 /// The Array Iterator object represents an iteration over an array. It implements the iterator protocol.
 ///
@@ -31,11 +30,11 @@ use boa_gc::{Finalize, Trace};
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-array-iterator-objects
-#[derive(Debug, Clone, Finalize, Trace, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub(crate) struct ArrayIterator {
     array: HeapObj,
     next_index: u64,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     kind: PropertyNameKind,
     done: bool,
 }

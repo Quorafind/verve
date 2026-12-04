@@ -16,9 +16,10 @@ use boa_engine::object::builtins::{
 use boa_engine::object::{FunctionObjectBuilder, IntegrityLevel};
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
 use boa_engine::{
-    Context, Finalize, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Source, Trace, js_string,
+    Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, Source,
+    js_string,
 };
+use boa_heap::Trace;
 use verve::clone::Cloned;
 use verve::native::{self, arg};
 use verve::{MAIN_WORLD, WorldId, current_world, in_realm, in_world, world_realm};
@@ -164,12 +165,12 @@ fn proxies(context: &mut Context) -> JsWeakMap {
 }
 
 /// What a bridged function calls: the function, and the worlds the call goes between.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Crossing {
     original: HeapObj,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     from: WorldId,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     to: WorldId,
 }
 
@@ -198,7 +199,6 @@ pub(crate) fn bridge_value(
         walk.value(value, cx)
     })
 }
-
 struct Walk {
     from: WorldId,
     to: WorldId,

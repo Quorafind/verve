@@ -13,11 +13,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use boa_engine::gc::{Finalize, Trace};
 use boa_engine::heap::{HeapBox, HeapObj, HeapWeakBox};
 use boa_engine::object::builtins::{JsFunction, JsPromise};
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
+use boa_heap::Trace;
 use verve::clone::Cloned;
 use verve::events::emitter_init;
 use verve::messaging::PortEnd;
@@ -369,9 +369,9 @@ fn emit_chain(
 
 /// What a `sendSync` is answered with, held by the event's `returnValue` setter: when the
 /// event is collected with the reply unsent, the page is told no answer is coming.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct ReplySlot {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     reply: RefCell<Option<SyncReply>>,
 }
 
@@ -505,9 +505,9 @@ pub(crate) fn sweep(context: &mut Context) -> Option<Instant> {
 // ---------- invoke ----------
 
 /// The page and call an `invoke` answers, and the channel for the log.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct Pending {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     hub: Arc<Hub>,
     contents: ContentsId,
     call: u64,

@@ -10,7 +10,7 @@ use boa_engine::property::PropertyDescriptor;
 use boa_engine::{
     Context, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction, Source, js_string,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::env::{
     CallbackFrame, NapiEnv, napi_entry, napi_entry_basic, napi_entry_no_cx, write_out,
@@ -30,10 +30,10 @@ struct CallbackCapture {
     data: *mut c_void,
 }
 
-impl Finalize for CallbackCapture {}
 // SAFETY: `CallbackCapture` holds only raw non-GC pointers to `NapiEnv`, C code, and user data.
-unsafe impl Trace for CallbackCapture {
-    boa_gc::empty_trace!();
+impl Trace for CallbackCapture {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 fn invoke_napi_callback(
@@ -188,7 +188,6 @@ fn extract_arg_array(val: Option<&JsValue>, cx: &mut Context) -> JsResult<Vec<Js
     }
     Ok(out)
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_function(
     env: napi_env,
@@ -220,7 +219,6 @@ pub unsafe extern "C" fn napi_create_function(
         }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_call_function(
     env: napi_env,
@@ -264,7 +262,6 @@ pub unsafe extern "C" fn napi_call_function(
         }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_cb_info(
     env: napi_env,
@@ -312,7 +309,6 @@ pub unsafe extern "C" fn napi_get_cb_info(
         napi_ok
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_new_target(
     env: napi_env,
@@ -340,7 +336,6 @@ pub unsafe extern "C" fn napi_get_new_target(
         unsafe { write_out(result, handle) }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_new_instance(
     env: napi_env,
@@ -377,7 +372,6 @@ pub unsafe extern "C" fn napi_new_instance(
         }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_define_class(
     env: napi_env,
@@ -437,7 +431,6 @@ pub unsafe extern "C" fn napi_define_class(
         unsafe { write_out(result, handle) }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_run_script(
     env: napi_env,

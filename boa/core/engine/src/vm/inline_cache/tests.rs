@@ -19,11 +19,8 @@ fn get_own_property_internal_method() {
     // The bytecode is read before the function first runs.
     context.set_lazy_compile(false);
 
-    let o = context
-        .intrinsics()
-        .templates()
-        .ordinary_object()
-        .create(OrdinaryObject, Vec::default());
+    let template = context.intrinsics().templates().ordinary_object().clone();
+    let o = template.create_in(OrdinaryObject, Vec::default(), context.heap_mut());
 
     let property: PropertyKey = js_string!("prop").into();
     let value = 100;
@@ -66,11 +63,8 @@ fn get_internal_method() {
     // The bytecode is read before the function first runs.
     context.set_lazy_compile(false);
 
-    let o = context
-        .intrinsics()
-        .templates()
-        .ordinary_object()
-        .create(OrdinaryObject, Vec::default());
+    let template = context.intrinsics().templates().ordinary_object().clone();
+    let o = template.create_in(OrdinaryObject, Vec::default(), context.heap_mut());
 
     let property: PropertyKey = js_string!("prop").into();
     let value = 100;
@@ -113,11 +107,8 @@ fn get_internal_method_in_prototype() {
     // The bytecode is read before the function first runs.
     context.set_lazy_compile(false);
 
-    let o = context
-        .intrinsics()
-        .templates()
-        .ordinary_object()
-        .create(OrdinaryObject, Vec::default());
+    let template = context.intrinsics().templates().ordinary_object().clone();
+    let o = template.create_in(OrdinaryObject, Vec::default(), context.heap_mut());
 
     let property: PropertyKey = js_string!("prop").into();
     let value = 100;
@@ -163,11 +154,8 @@ fn define_own_property_internal_method_non_existent_property() {
     // The bytecode is read before the function first runs.
     context.set_lazy_compile(false);
 
-    let o = context
-        .intrinsics()
-        .templates()
-        .ordinary_object()
-        .create(OrdinaryObject, Vec::default());
+    let template = context.intrinsics().templates().ordinary_object().clone();
+    let o = template.create_in(OrdinaryObject, Vec::default(), context.heap_mut());
 
     let property: PropertyKey = js_string!("prop").into();
     let value = 100;
@@ -219,11 +207,8 @@ fn define_own_property_internal_method_existing_property_property() {
     // The bytecode is read before the function first runs.
     context.set_lazy_compile(false);
 
-    let o = context
-        .intrinsics()
-        .templates()
-        .ordinary_object()
-        .create(OrdinaryObject, Vec::default());
+    let template = context.intrinsics().templates().ordinary_object().clone();
+    let o = template.create_in(OrdinaryObject, Vec::default(), context.heap_mut());
 
     let property: PropertyKey = js_string!("prop").into();
     let value = 100;
@@ -287,11 +272,8 @@ fn set_internal_method() {
     // The bytecode is read before the function first runs.
     context.set_lazy_compile(false);
 
-    let o = context
-        .intrinsics()
-        .templates()
-        .ordinary_object()
-        .create(OrdinaryObject, Vec::default());
+    let template = context.intrinsics().templates().ordinary_object().clone();
+    let o = template.create_in(OrdinaryObject, Vec::default(), context.heap_mut());
 
     let property: PropertyKey = js_string!("prop").into();
     let value = 100;

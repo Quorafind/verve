@@ -9,7 +9,7 @@ use std::rc::Rc;
 use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::object::builtins::JsPromise;
 use boa_engine::{Context, JsResult, JsValue, js_string};
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use super::spec;
 use crate::native::{
@@ -31,11 +31,11 @@ struct Capture {
 }
 
 /// What the handlers of one run share.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct Run {
     child: HeapObj,
     callback: HeapVal,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     capture: Rc<RefCell<Capture>>,
 }
 

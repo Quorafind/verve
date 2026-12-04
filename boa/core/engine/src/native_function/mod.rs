@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::{Trace, Visitor};
 use boa_string::JsString;
 
 use crate::job::NativeAsyncJob;
@@ -46,7 +46,7 @@ trait TraceableClosure: Trace {
     fn call(&self, this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue>;
 }
 
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Closure<F, T>
 where
     F: Fn(&JsValue, &[JsValue], &T, &mut Context) -> JsResult<JsValue>,
@@ -55,7 +55,7 @@ where
     // SAFETY: `NativeFunction`'s safe API ensures only `Copy` closures are stored; its unsafe API,
     // on the other hand, explains the invariants to hold in order for this to be safe, shifting
     // the responsibility to the caller.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     f: F,
     captures: T,
 }
@@ -70,7 +70,7 @@ where
     }
 }
 
-#[derive(Clone, Debug, Finalize)]
+#[derive(Clone, Debug)]
 /// The data of an object containing a `NativeFunction`.
 pub struct NativeFunctionObject {
     /// The rust function.
@@ -86,12 +86,12 @@ pub struct NativeFunctionObject {
     pub(crate) realm: Option<Realm>,
 }
 
-// SAFETY: this traces all fields that need to be traced by the GC.
-unsafe impl Trace for NativeFunctionObject {
-    custom_trace!(this, mark, {
-        mark(&this.f);
-        mark(&this.realm);
-    });
+impl Trace for NativeFunctionObject {
+    #[inline]
+    fn trace(&self, visitor: &mut Visitor) {
+        self.f.trace(visitor);
+        self.realm.trace(visitor);
+    }
 }
 
 impl JsData for NativeFunctionObject {
@@ -128,8 +128,7 @@ impl JsData for NativeFunctionObject {
 /// to use. All other closures can also be stored in a `NativeFunction`, albeit by using an `unsafe`
 /// API, but note that passing closures implicitly capturing traceable types could cause
 /// **Undefined Behaviour**.
-#[derive(Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Clone, Trace)]
 pub struct NativeFunction {
     inner: Inner,
 }
@@ -137,12 +136,9 @@ pub struct NativeFunction {
 #[derive(Clone, Copy)]
 struct FnPtr(NativeFunctionPointer);
 
-impl Finalize for FnPtr {}
-
-#[derive(Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Clone, Trace)]
 enum Inner {
-    PointerFn(#[unsafe_ignore_trace] FnPtr),
+    PointerFn(#[boa_heap(ignore)] FnPtr),
     Closure(DeferredBox<dyn TraceableClosure>),
 }
 

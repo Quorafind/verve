@@ -14,13 +14,12 @@ use crate::{
     property::{DescriptorKind, PropertyDescriptor, PropertyKey},
 };
 use boa_ast::{function::FormalParameterList, operations::bound_names, scope::Scope};
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_interner::Interner;
 use rustc_hash::FxHashMap;
 use thin_vec::{ThinVec, thin_vec};
-
-#[derive(Debug, Copy, Clone, Trace, Finalize, JsData)]
-#[boa_gc(empty_trace)]
+#[derive(Debug, Copy, Clone, Trace, JsData)]
+#[boa_heap(empty)]
 pub(crate) struct UnmappedArguments;
 
 impl UnmappedArguments {
@@ -83,9 +82,9 @@ impl UnmappedArguments {
 /// `MappedArguments` represents an Arguments exotic object.
 ///
 /// This struct stores all the data to access mapped function parameters in their environment.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct MappedArguments {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     binding_indices: Vec<Option<u32>>,
     environment: HeapBox<DeclarativeEnvironment>,
 }

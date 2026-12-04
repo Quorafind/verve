@@ -38,7 +38,6 @@ description = "Boa is a Javascript lexer, parser and compiler written in Rust. C
 # Repo Crates
 boa_ast = { version = "~0.22.0", path = "core/ast" }
 boa_engine = { version = "~0.22.0", path = "core/engine", default-features = false }
-boa_gc = { version = "~0.22.0", path = "core/gc" }
 boa_heap = { version = "~0.22.0", path = "core/heap" }
 boa_icu_provider = { version = "~0.22.0", path = "core/icu_provider" }
 boa_interner = { version = "~0.22.0", path = "core/interner" }

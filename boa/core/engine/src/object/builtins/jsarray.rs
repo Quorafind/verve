@@ -6,11 +6,10 @@ use crate::{
     object::{JsFunction, JsObject},
     value::{IntoOrUndefined, TryFromJs},
 };
-use boa_gc::{Finalize, Trace};
 use std::ops::Deref;
 
 /// `JsArray` provides a wrapper for Boa's implementation of the JavaScript `Array` object.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct JsArray {
     inner: JsObject,
 }

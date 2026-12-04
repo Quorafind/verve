@@ -5,7 +5,59 @@
 
 use std::ops::{Deref, DerefMut};
 
-pub use boa_gc::GcZeal;
+/// Stress mode controlling how frequently the garbage collector triggers collections.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GcZeal {
+    /// Normal threshold-based collection policy.
+    #[default]
+    Off,
+    /// Trigger a collection on every allocation.
+    Alloc,
+    /// Trigger a collection at every safepoint (reserved for the moving heap).
+    Safepoint,
+    /// Trigger a full collection every `n` allocations (`n >= 1`).
+    FullEvery(u32),
+}
+
+impl GcZeal {
+    /// Parses a `BOA_GC_ZEAL` value (`off`, `alloc`, `safepoint`, or `full:<n>` with `n >= 1`).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("off") {
+            return Some(Self::Off);
+        }
+        if trimmed.eq_ignore_ascii_case("alloc") {
+            return Some(Self::Alloc);
+        }
+        if trimmed.eq_ignore_ascii_case("safepoint") {
+            return Some(Self::Safepoint);
+        }
+        if let Some((prefix, count)) = trimmed.split_once(':')
+            && prefix.eq_ignore_ascii_case("full")
+            && let Ok(every) = count.parse::<u32>()
+            && every >= 1
+        {
+            return Some(Self::FullEvery(every));
+        }
+        None
+    }
+
+    /// Reads the zeal mode from `BOA_GC_ZEAL`, falling back to [`GcZeal::Off`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        lookup("BOA_GC_ZEAL")
+            .and_then(|value| Self::parse(&value))
+            .unwrap_or_default()
+    }
+}
 
 /// Execution tier selection mode, configured via `BOA_TIER` or `JitOptions`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -161,23 +213,17 @@ impl HeapOptions {
 
 /// Mutable guard returned by [`Context::heap_options_mut`](crate::Context::heap_options_mut).
 ///
-/// When dropped, changes to [`HeapOptions::zeal`] and [`HeapOptions::verify`] are synchronized
-/// with `boa_gc::set_zeal` and `Context::heap`.
+/// When dropped, changes to [`HeapOptions::zeal`], [`HeapOptions::move_all`], and
+/// [`HeapOptions::verify`] are synchronized with `Context::heap`.
 #[derive(Debug)]
 pub struct HeapOptionsGuard<'a> {
     options: &'a mut HeapOptions,
     heap: &'a mut boa_heap::Heap,
-    previous_zeal: GcZeal,
 }
 
 impl<'a> HeapOptionsGuard<'a> {
     pub(crate) const fn new(options: &'a mut HeapOptions, heap: &'a mut boa_heap::Heap) -> Self {
-        let previous_zeal = options.zeal;
-        Self {
-            options,
-            heap,
-            previous_zeal,
-        }
+        Self { options, heap }
     }
 }
 
@@ -197,9 +243,6 @@ impl DerefMut for HeapOptionsGuard<'_> {
 
 impl Drop for HeapOptionsGuard<'_> {
     fn drop(&mut self) {
-        if self.options.zeal != self.previous_zeal {
-            boa_gc::set_zeal(self.options.zeal);
-        }
         crate::heap_bridge::sync_heap_options(self.options, self.heap);
     }
 }
@@ -371,19 +414,19 @@ mod tests {
     }
 
     #[test]
-    fn context_heap_options_syncs_zeal_to_boa_gc() {
+    fn context_heap_options_syncs_zeal_to_heap() {
         let handle = std::thread::spawn(|| {
-            boa_gc::set_zeal(GcZeal::Off);
             let mut context = Context::default();
             assert_eq!(context.heap_options().zeal, GcZeal::Off);
+            assert_eq!(context.heap().zeal(), None);
 
             context.heap_options_mut().zeal = GcZeal::Alloc;
             assert_eq!(context.heap_options().zeal, GcZeal::Alloc);
-            assert_eq!(boa_gc::zeal(), GcZeal::Alloc);
+            assert_eq!(context.heap().zeal(), Some(1));
 
             context.heap_options_mut().verify = true;
             assert!(context.heap_options().verify);
-            assert_eq!(boa_gc::zeal(), GcZeal::Alloc);
+            assert_eq!(context.heap().zeal(), Some(1));
 
             context.set_heap_options(HeapOptions {
                 zeal: GcZeal::FullEvery(4),
@@ -398,10 +441,10 @@ mod tests {
                     verify: false,
                 }
             );
-            assert_eq!(boa_gc::zeal(), GcZeal::FullEvery(4));
+            assert_eq!(context.heap().zeal(), Some(4));
 
             context.heap_options_mut().zeal = GcZeal::Off;
-            assert_eq!(boa_gc::zeal(), GcZeal::Off);
+            assert_eq!(context.heap().zeal(), None);
         });
         handle.join().unwrap();
     }

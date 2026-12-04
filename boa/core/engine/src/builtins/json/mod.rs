@@ -15,7 +15,7 @@
 
 use rustc_hash::FxHashSet;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_macros::{js_str, utf16};
 
 use crate::JsExpect;
@@ -50,7 +50,7 @@ use parse::JsonNode;
 mod tests;
 
 /// Marker struct for the `[[IsRawJSON]]` internal slot.
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct RawJson;
 
 /// JavaScript `JSON` global object.
@@ -957,7 +957,6 @@ impl Json {
         Ok(r#final)
     }
 }
-
 struct StateRecord {
     replacer_function: Option<JsObject>,
     stack_set: FxHashSet<JsObject>,

@@ -21,7 +21,6 @@ use crate::canvas::image::{ElementImage, Keep, Status, image_size};
 use crate::canvas::{Axis, set_dimension};
 use crate::dom::NodeId;
 use crate::state::{State, shared};
-
 pub const IMAGE_ACCESSORS: &[Accessor] = &[
     (
         "naturalWidth",
@@ -59,11 +58,9 @@ pub const IMAGE_ACCESSORS: &[Accessor] = &[
         Some(|this, args, cx| set_dimension(this, args, cx, Axis::Height)),
     ),
 ];
-
 pub const IMAGE_METHODS: &[Method] = &[("decode", 0, |this, _, cx| {
     decode_promise(cx, node_of(this)?)
 })];
-
 pub const IMAGE_REFLECTED: &[(&str, &str, Reflect)] = &[
     ("srcset", "srcset", Reflect::Text),
     ("sizes", "sizes", Reflect::Text),
@@ -313,7 +310,7 @@ fn rendered(context: &mut Context, node: NodeId, axis: Axis) -> u32 {
 // ─── decode() ───────────────────────────────────────────────────────────────────────────────
 
 /// A `decode()` promise waiting for the image: settled by [`deliver`].
-#[derive(boa_engine::Trace, boa_engine::Finalize, boa_engine::JsData)]
+#[derive(boa_heap::Trace, boa_engine::JsData)]
 struct PendingDecode {
     resolve: HeapObj,
     reject: HeapObj,

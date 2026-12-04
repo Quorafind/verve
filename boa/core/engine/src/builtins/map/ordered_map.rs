@@ -1,7 +1,7 @@
 //! Implements a map type that preserves insertion order.
 
 use crate::{JsData, JsValue, heap::HeapVal, object::JsObject};
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::{Trace, Visitor};
 use indexmap::{Equivalent, IndexMap};
 use std::{
     cell::Cell,
@@ -62,7 +62,6 @@ impl MapValue for HeapVal {
         slot.clone()
     }
 }
-
 #[cfg(test)]
 impl MapValue for i32 {
     type Slot = Self;
@@ -82,7 +81,6 @@ impl MapValue for i32 {
         *slot
     }
 }
-
 #[derive(PartialEq, Eq, Clone, Debug)]
 pub(crate) enum MapKey {
     Key(HeapVal),
@@ -109,7 +107,7 @@ impl Equivalent<MapKey> for JsValue {
 }
 
 /// A structure wrapping `indexmap::IndexMap`.
-#[derive(Finalize, JsData)]
+#[derive(JsData)]
 pub struct OrderedMap<V: MapValue> {
     map: IndexMap<MapKey, Option<V::Slot>>,
     lock: Rc<Cell<u32>>,
@@ -133,18 +131,18 @@ where
     }
 }
 
-unsafe impl<V: MapValue> Trace for OrderedMap<V>
+impl<V: MapValue> Trace for OrderedMap<V>
 where
     V::Slot: Trace,
 {
-    custom_trace!(this, mark, {
-        for (k, v) in &this.map {
+    fn trace(&self, visitor: &mut Visitor) {
+        for (k, v) in &self.map {
             if let MapKey::Key(key) = k {
-                mark(key);
+                key.trace(visitor);
             }
-            mark(v);
+            v.trace(visitor);
         }
-    });
+    }
 }
 
 impl<V: MapValue> Debug for OrderedMap<V>
@@ -358,11 +356,11 @@ impl<V: MapValue> OrderedMap<V> {
 
 pub(crate) struct MapLock<'a, V: MapValue + 'static>(&'a JsObject<OrderedMap<V>>)
 where
-    V::Slot: Trace + Finalize + 'static;
+    V::Slot: Trace + 'static;
 
 impl<'a, V: MapValue + 'static> MapLock<'a, V>
 where
-    V::Slot: Trace + Finalize + 'static,
+    V::Slot: Trace + 'static,
 {
     pub(crate) fn new(js_object: &'a JsObject<OrderedMap<V>>) -> Self {
         js_object.borrow_mut().data_mut().lock();
@@ -372,7 +370,7 @@ where
 
 impl<V: MapValue + 'static> Drop for MapLock<'_, V>
 where
-    V::Slot: Trace + Finalize + 'static,
+    V::Slot: Trace + 'static,
 {
     fn drop(&mut self) {
         self.0.borrow_mut().data_mut().unlock();

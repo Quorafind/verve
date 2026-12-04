@@ -8,7 +8,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use boa_engine::{Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace, js_string};
+use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, js_string};
+use boa_heap::Trace;
 use verve::native::{self, arg, arg_text, hidden, js_text, type_error};
 
 use super::node::{read_dom, with_dom, wrap};
@@ -21,14 +22,14 @@ use crate::state::{class_prototype, shared};
 /// What a `Range` object holds: its slot in the arena's table.
 #[derive(Trace, JsData)]
 pub struct RangeHandle {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     slot: u32,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     queue: Arc<Mutex<Vec<u32>>>,
 }
 
-impl Finalize for RangeHandle {
-    fn finalize(&self) {
+impl Drop for RangeHandle {
+    fn drop(&mut self) {
         if let Ok(mut queue) = self.queue.lock() {
             queue.push(self.slot);
         }

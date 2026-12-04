@@ -22,9 +22,8 @@ use crate::{
     string::StaticJsStrings,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
-
-#[derive(Debug, Trace, Finalize, JsData)]
+use boa_heap::Trace;
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct NativeWeakMap(TracedWeakMap);
 
 impl NativeWeakMap {
@@ -67,10 +66,8 @@ impl NativeWeakMap {
         }
     }
 }
-
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub(crate) struct WeakMap;
-
 #[cfg(test)]
 mod tests;
 

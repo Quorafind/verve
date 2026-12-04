@@ -1,4 +1,4 @@
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use super::Array;
 use crate::builtins::AsyncFromSyncIterator;
@@ -207,16 +207,13 @@ impl Array {
         Ok(promise.into())
     }
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct GlobalState {
     mapfn: Option<HeapObj>,
     this_arg: HeapVal,
     resolvers: StoredResolvingFunctions,
 }
-
-#[derive(Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Trace)]
 enum AsyncIteratorStateMachine {
     LoopStart {
         a: HeapObj,
@@ -514,9 +511,7 @@ fn from_async_iterator(
         result => result,
     }
 }
-
-#[derive(Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Trace)]
 #[allow(clippy::enum_variant_names)]
 enum ArrayLikeStateMachine {
     LoopStart {

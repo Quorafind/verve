@@ -9,7 +9,7 @@
 //! [spec]: https://tc39.es/ecma262/#sec-array-objects
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use thin_vec::ThinVec;
 
 use crate::{
@@ -43,7 +43,6 @@ use crate::value::JsVariant;
 pub(crate) use array_iterator::ArrayIterator;
 
 mod from_async;
-
 #[cfg(test)]
 mod tests;
 
@@ -55,8 +54,8 @@ pub(crate) enum Direction {
 }
 
 /// JavaScript `Array` built-in implementation.
-#[derive(Debug, Clone, Copy, Trace, Finalize)]
-#[boa_gc(empty_trace)]
+#[derive(Debug, Clone, Copy, Trace)]
+#[boa_heap(empty)]
 pub(crate) struct Array;
 
 /// Definitions of the internal object methods for array exotic objects.

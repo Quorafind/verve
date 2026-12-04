@@ -1,7 +1,7 @@
 //! Where compiled code finds an object's shape, properties and borrow flag, and the caches it
 //! keeps for property accesses.
 //!
-//! The offsets come from `offset_of!` and from `boa_gc::raw`, except where a `Vec` keeps its
+//! The offsets come from `offset_of!` and from `boa_heap`, except where a `Vec` keeps its
 //! pointer and length and a `ThinVec` its length and elements, which Rust does not say and are
 //! found by looking at real ones. All of them are checked against a real object, on each thread,
 //! before any code relies on them: if anything does not match, property and element accesses are
@@ -15,7 +15,7 @@
 //! - a `GcRefCell`'s flag is `0` when unborrowed and `usize::MAX` when borrowed mutably;
 //! - a `Shape` is two words, equal exactly for the same shape (`Inner` is `repr(u64)`); a shared
 //!   shape never changes its properties or their slots; a shape is freed only by a collection,
-//!   which `boa_gc::raw::collections` counts first;
+//!   which `boa_heap::collection_epoch_ptr` counts first;
 //! - an array's vtable is `ARRAY_EXOTIC_INTERNAL_METHODS`, and its `length` is its first slot;
 //! - `IndexedProperties` is a tag word (`DenseI32`, `DenseF64`, `DenseElement` are 0, 1, 2) and
 //!   a `ThinVec` whose header is its length and capacity, its elements after.
@@ -27,7 +27,7 @@ use thin_vec::ThinVec;
 use super::typed_elements::{self, TypedLayout};
 use crate::{
     JsObject, JsValue,
-    heap::{GcTraced, HeapRefCell, HeapVal},
+    heap::{HeapRefCell, HeapVal},
     object::{
         ErasedObject, ErasedVTableObject, IndexedProperties, PropertyMap, VTABLE_OBJECT_OFFSETS,
     },
@@ -54,7 +54,7 @@ pub(crate) struct ObjectLayout {
     /// header at `thin_data`, for `i32`, `f64` and `JsValue` alike.
     pub(crate) thin_len: i32,
     pub(crate) thin_data: i32,
-    /// This thread's count of garbage collections (`boa_gc::raw::collections`).
+    /// This thread's count of garbage collections (`boa_heap::collection_epoch_ptr`).
     pub(crate) collections: *const Cell<u64>,
     /// Where the elements of typed arrays are, if that checked out too.
     pub(crate) typed: Option<TypedLayout>,
@@ -184,7 +184,7 @@ fn probe_ref_cell_offsets(cell_offset: usize) -> Option<(usize, usize)> {
 
 fn compute() -> Option<ObjectLayout> {
     let (vtable, cell) = VTABLE_OBJECT_OFFSETS;
-    let base = boa_heap::cell_header_payload_offset::<GcTraced<ErasedVTableObject>>();
+    let base = boa_heap::cell_header_payload_offset::<ErasedVTableObject>();
     let cell = base + cell;
     let (flag_offset, value_offset) = probe_ref_cell_offsets(cell)?;
     let object = cell + value_offset;

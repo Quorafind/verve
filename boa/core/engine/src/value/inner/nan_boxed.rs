@@ -111,8 +111,7 @@ use crate::builtins::is_html_dda::IsHTMLDDA;
 use crate::{
     JsBigInt, JsObject, JsSymbol, JsVariant, bigint::RawBigInt, symbol::RawJsSymbol, value::Type,
 };
-use boa_gc::{Finalize, Trace};
-use boa_heap::{GlobalSlot, RawValue, ValueTag};
+use boa_heap::GlobalSlot;
 use boa_string::JsString;
 use core::fmt;
 use static_assertions::const_assert;
@@ -343,14 +342,6 @@ impl fmt::Debug for NanBoxedValue {
             JsVariant::String(n) => f.debug_tuple("String").field(&n).finish(),
         }
     }
-}
-
-impl Finalize for NanBoxedValue {}
-
-// SAFETY: `NanBoxedValue` object payloads store immobile `boa_heap::RawGlobalSlot` handles that
-// are rooted and relocated directly by `boa_heap::GlobalSlab`.
-unsafe impl Trace for NanBoxedValue {
-    boa_gc::empty_trace!();
 }
 
 impl Clone for NanBoxedValue {
@@ -861,139 +852,6 @@ impl Drop for NanBoxedValue {
             _ => {}
         }
     }
-}
-
-/// Packs an owned [`JsString`] into a `STRING_TAG` [`RawValue`] without touching refcount.
-#[inline]
-#[must_use]
-pub(crate) fn pack_string_leaf(value: JsString) -> RawValue {
-    let addr = value.into_raw().as_ptr().expose_provenance();
-    RawValue::from_string_addr(addr).expect("JsString raw pointer fits in 48-bit aligned RawValue")
-}
-
-/// Packs an owned [`JsSymbol`] into a `SYMBOL_TAG` [`RawValue`] without touching refcount.
-#[inline]
-#[must_use]
-pub(crate) fn pack_symbol_leaf(value: JsSymbol) -> RawValue {
-    let addr = value.into_raw().as_ptr().expose_provenance();
-    RawValue::from_symbol_addr(addr).expect("JsSymbol raw pointer fits in 48-bit RawValue")
-}
-
-/// Packs an owned [`JsBigInt`] into a `BIGINT_TAG` [`RawValue`] without touching refcount.
-#[inline]
-#[must_use]
-pub(crate) fn pack_bigint_leaf(value: JsBigInt) -> RawValue {
-    let addr = value.into_raw().as_ptr().expose_provenance();
-    RawValue::from_bigint_addr(addr).expect("JsBigInt raw pointer fits in 48-bit aligned RawValue")
-}
-
-/// Retains one reference count on an external RC leaf (`JsString`, `JsSymbol`, or `JsBigInt`).
-#[inline]
-pub(crate) fn retain_external_leaf(raw: RawValue) {
-    match raw.tag() {
-        ValueTag::String => {
-            if let Some(addr) = raw.as_pointer_addr()
-                && let Some(ptr) = NonNull::new(ptr::with_exposed_provenance_mut(addr))
-            {
-                // SAFETY: `raw` was produced by `pack_string_leaf` and still owns a live `JsString`.
-                let s = unsafe { ManuallyDrop::new(JsString::from_raw(ptr)) };
-                mem::forget((*s).clone());
-            }
-        }
-        ValueTag::Symbol => {
-            if let Some(addr) = raw.as_pointer_addr()
-                && let Some(ptr) = NonNull::new(ptr::with_exposed_provenance_mut(addr))
-            {
-                // SAFETY: `raw` was produced by `pack_symbol_leaf` and still owns a live `JsSymbol`.
-                let s = unsafe { ManuallyDrop::new(JsSymbol::from_raw(ptr)) };
-                mem::forget((*s).clone());
-            }
-        }
-        ValueTag::BigInt => {
-            if let Some(addr) = raw.as_pointer_addr()
-                && let Some(ptr) = NonNull::new(ptr::with_exposed_provenance_mut(addr))
-            {
-                // SAFETY: `raw` was produced by `pack_bigint_leaf` and still owns a live `JsBigInt`.
-                let b = unsafe { ManuallyDrop::new(JsBigInt::from_raw(ptr.as_ptr())) };
-                mem::forget((*b).clone());
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Releases one reference count on an external RC leaf (`JsString`, `JsSymbol`, or `JsBigInt`).
-#[inline]
-pub(crate) fn release_external_leaf(raw: RawValue) {
-    match raw.tag() {
-        ValueTag::String => {
-            if let Some(addr) = raw.as_pointer_addr()
-                && let Some(ptr) = NonNull::new(ptr::with_exposed_provenance_mut(addr))
-            {
-                // SAFETY: Caller transfers ownership of one `JsString` handle packed by `pack_string_leaf`.
-                drop(unsafe { JsString::from_raw(ptr) });
-            }
-        }
-        ValueTag::Symbol => {
-            if let Some(addr) = raw.as_pointer_addr()
-                && let Some(ptr) = NonNull::new(ptr::with_exposed_provenance_mut(addr))
-            {
-                // SAFETY: Caller transfers ownership of one `JsSymbol` handle packed by `pack_symbol_leaf`.
-                drop(unsafe { JsSymbol::from_raw(ptr) });
-            }
-        }
-        ValueTag::BigInt => {
-            if let Some(addr) = raw.as_pointer_addr()
-                && let Some(ptr) = NonNull::new(ptr::with_exposed_provenance_mut(addr))
-            {
-                // SAFETY: Caller transfers ownership of one `JsBigInt` handle packed by `pack_bigint_leaf`.
-                drop(unsafe { JsBigInt::from_raw(ptr.as_ptr()) });
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Clones out the [`JsString`] stored inside a `STRING_TAG` [`RawValue`].
-#[inline]
-#[must_use]
-pub(crate) fn clone_string_leaf(raw: RawValue) -> Option<JsString> {
-    if raw.tag() != ValueTag::String {
-        return None;
-    }
-    let addr = raw.as_pointer_addr()?;
-    let ptr = NonNull::new(ptr::with_exposed_provenance_mut(addr))?;
-    // SAFETY: `raw` was packed by `pack_string_leaf` and remains live for the duration of this borrow.
-    let s = unsafe { ManuallyDrop::new(JsString::from_raw(ptr)) };
-    Some((*s).clone())
-}
-
-/// Clones out the [`JsSymbol`] stored inside a `SYMBOL_TAG` [`RawValue`].
-#[inline]
-#[must_use]
-pub(crate) fn clone_symbol_leaf(raw: RawValue) -> Option<JsSymbol> {
-    if raw.tag() != ValueTag::Symbol {
-        return None;
-    }
-    let addr = raw.as_pointer_addr()?;
-    let ptr = NonNull::new(ptr::with_exposed_provenance_mut(addr))?;
-    // SAFETY: `raw` was packed by `pack_symbol_leaf` and remains live for the duration of this borrow.
-    let s = unsafe { ManuallyDrop::new(JsSymbol::from_raw(ptr)) };
-    Some((*s).clone())
-}
-
-/// Clones out the [`JsBigInt`] stored inside a `BIGINT_TAG` [`RawValue`].
-#[inline]
-#[must_use]
-pub(crate) fn clone_bigint_leaf(raw: RawValue) -> Option<JsBigInt> {
-    if raw.tag() != ValueTag::BigInt {
-        return None;
-    }
-    let addr = raw.as_pointer_addr()?;
-    let ptr = NonNull::new(ptr::with_exposed_provenance_mut(addr))?;
-    // SAFETY: `raw` was packed by `pack_bigint_leaf` and remains live for the duration of this borrow.
-    let b = unsafe { ManuallyDrop::new(JsBigInt::from_raw(ptr.as_ptr())) };
-    Some((*b).clone())
 }
 
 #[cfg(test)]

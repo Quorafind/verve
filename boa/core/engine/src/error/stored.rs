@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     heap::HeapVal,
@@ -17,35 +17,28 @@ use super::{
 };
 
 /// In-heap mirror of [`JsError`] whose opaque payloads are held as [`HeapVal`] slots.
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct StoredError {
     inner: StoredRepr,
     backtrace: Option<Backtrace>,
 }
-
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone, Trace)]
 enum StoredRepr {
     Opaque(HeapVal),
     Native(Box<StoredNativeError>),
     Engine(StoredEngineError),
 }
-
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone, Trace)]
 struct StoredNativeError {
     kind: StoredNativeErrorKind,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     message: Cow<'static, str>,
     cause: Option<Box<StoredError>>,
     realm: Option<Realm>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     stack: IgnoreEq<ErrorStack>,
 }
-
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone, Trace)]
 enum StoredNativeErrorKind {
     Aggregate(Vec<StoredError>),
     Error,
@@ -56,9 +49,7 @@ enum StoredNativeErrorKind {
     Type,
     Uri,
 }
-
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone, Trace)]
 #[allow(variant_size_differences)]
 enum StoredEngineError {
     #[cfg(feature = "fuzz")]
@@ -66,11 +57,9 @@ enum StoredEngineError {
     RuntimeLimit(RuntimeLimitError),
     Panic(StoredPanicError),
 }
-
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone, Trace)]
 struct StoredPanicError {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     message: Box<str>,
     source: Option<Box<StoredError>>,
 }

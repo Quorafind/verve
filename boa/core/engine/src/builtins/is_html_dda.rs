@@ -10,7 +10,7 @@
 //!
 //! [spec]: https://tc39.es/ecma262/#sec-IsHTMLDDA-internal-slot
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     JsResult, JsValue,
@@ -28,8 +28,8 @@ use crate::{
 /// legacy `document.all` behavior per ECMAScript Annex B §B.3.6.
 ///
 /// The object is callable — when called, it returns `undefined`.
-#[derive(Debug, Clone, Copy, Trace, Finalize)]
-#[boa_gc(empty_trace)]
+#[derive(Debug, Clone, Copy, Trace)]
+#[boa_heap(empty)]
 pub struct IsHTMLDDA;
 
 impl JsData for IsHTMLDDA {

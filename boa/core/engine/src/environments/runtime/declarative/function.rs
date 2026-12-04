@@ -1,5 +1,5 @@
 use boa_ast::scope::Scope;
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::Trace;
 use std::cell::RefCell;
 
 use crate::{
@@ -7,18 +7,17 @@ use crate::{
     builtins::function::OrdinaryFunction,
     heap::{HeapObj, HeapRefCell, HeapVal},
 };
-
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub(crate) struct FunctionEnvironment {
     bindings: HeapRefCell<Vec<Option<HeapVal>>>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     deletable_bindings: RefCell<Vec<bool>>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     deleted_bindings: RefCell<Vec<bool>>,
     slots: Box<FunctionSlots>,
 
     // Safety: Nothing in `Scope` needs tracing.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     scope: Scope,
 }
 
@@ -232,7 +231,7 @@ impl FunctionEnvironment {
 }
 
 /// Describes the status of a `this` binding in function environments.
-#[derive(Clone, Debug, Finalize)]
+#[derive(Clone, Debug)]
 pub(crate) enum ThisBindingStatus {
     /// Function doesn't have a `this` binding. (arrow functions and async arrow functions)
     Lexical,
@@ -242,17 +241,8 @@ pub(crate) enum ThisBindingStatus {
     Initialized(JsValue),
 }
 
-unsafe impl Trace for ThisBindingStatus {
-    custom_trace!(this, mark, {
-        match this {
-            Self::Initialized(obj) => mark(obj),
-            Self::Lexical | Self::Uninitialized => {}
-        }
-    });
-}
-
 /// In-heap representation of [`ThisBindingStatus`] using [`HeapVal`].
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 enum StoredThisBindingStatus {
     Lexical,
     Uninitialized,
@@ -272,7 +262,7 @@ impl From<ThisBindingStatus> for StoredThisBindingStatus {
 }
 
 /// Holds the internal slots of a function environment.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 pub(crate) struct FunctionSlots {
     /// The `[[ThisValue]]` and `[[ThisBindingStatus]]`  internal slots.
     this: HeapRefCell<StoredThisBindingStatus>,

@@ -8,7 +8,7 @@
 //! where that is known without running anything (see [`AddEntry`]).
 
 use arrayvec::ArrayVec;
-use boa_macros::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     JsObject, JsValue,
@@ -47,14 +47,14 @@ pub(crate) fn has_ordinary_property_methods(vtable: &InternalObjectMethods) -> b
 
 /// What a prototype was when an entry was recorded: its shape and, for a unique shape, the number
 /// of properties in it.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 struct Stamp {
     shape: WeakShape,
     /// A unique shape gains properties in place and keeps its identity, so its identity alone
     /// does not say it still lacks the name. Everything else it can do (lose a property, change
     /// one's kind or attributes, change prototype) makes a new shape, so identity and count
     /// together pin its table. Zero for a shared shape, which never changes.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     properties: u32,
 }
 
@@ -86,12 +86,12 @@ impl Stamp {
 ///   from every prototype: no setter, no read-only property, nothing that `[[Set]]` would
 ///   find.
 /// - Whether the receiver is extensible is not in the shape, so it is read on every hit.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 struct AddEntry {
     from: WeakShape,
     to: WeakShape,
     /// The index of the new property in the storage: the storage's length before the insert.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     index: u32,
     /// The prototypes, nearest first.
     chain: ArrayVec<Stamp, CAPACITY>,
@@ -118,11 +118,11 @@ impl AddEntry {
 }
 
 /// The adds a site has seen.
-#[derive(Clone, Debug, Default, Trace, Finalize)]
+#[derive(Clone, Debug, Default, Trace)]
 pub(crate) struct AddCache {
     entries: HeapRefCell<Vec<AddEntry>>,
     /// Whether the site has seen too many shapes: it records no more.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     full: std::cell::Cell<bool>,
 }
 

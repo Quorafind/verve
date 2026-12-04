@@ -7,29 +7,28 @@
 use std::cell::RefCell;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, Trace,
+    Context, JsData, JsObject, JsResult, JsString, JsValue,
     heap::{HeapObj, HeapRefCell},
     js_string,
     native_function::NativeFunctionPointer,
     object::builtins::JsArray,
     property::{PropertyDescriptor, PropertyKey},
 };
+use boa_heap::Trace;
 
 use crate::native::{
     PlainClass, arg, arg_text, define_global, function, js_text, plain_class, text_of, type_error,
 };
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct UrlData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     url: RefCell<url::Url>,
     /// Its `searchParams`, made once.
     params: HeapRefCell<Option<HeapObj>>,
 }
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct ParamsData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pairs: RefCell<Vec<(String, String)>>,
     /// The URL these are the query of, if they are one's.
     owner: HeapRefCell<Option<HeapObj>>,
@@ -561,7 +560,6 @@ fn global_class(
     define_global(context, name, class.clone())?;
     Ok((class, prototype))
 }
-
 pub fn install(context: &mut Context) -> JsResult<()> {
     let (url_class, url_proto) = global_class(context, "URL", construct_url, URL_METHODS)?;
     for (name, get, set) in URL_ACCESSORS {

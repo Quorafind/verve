@@ -1,4 +1,6 @@
 //! A Rust API wrapper for Boa's `ArrayBuffer` Builtin ECMAScript Object
+#[doc(inline)]
+pub use crate::builtins::array_buffer::AlignedVec;
 use crate::object::{Ref, RefMut};
 use crate::{
     Context, JsResult, JsValue,
@@ -8,15 +10,10 @@ use crate::{
     object::{JsObject, internal_methods::get_prototype_from_constructor},
     value::TryFromJs,
 };
-use boa_gc::{Finalize, Trace};
 use std::ops::Deref;
 
-#[doc(inline)]
-pub use crate::builtins::array_buffer::AlignedVec;
-
 /// `JsArrayBuffer` provides a wrapper for Boa's implementation of the ECMAScript `ArrayBuffer` object
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone)]
 pub struct JsArrayBuffer {
     inner: JsObject<ArrayBuffer>,
 }
@@ -394,7 +391,6 @@ impl TryFromJs for JsArrayBuffer {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

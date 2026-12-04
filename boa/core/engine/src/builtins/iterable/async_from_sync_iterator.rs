@@ -11,7 +11,7 @@ use crate::{
     object::{FunctionObjectBuilder, JsObject},
     realm::Realm,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 /// `%AsyncFromSyncIteratorPrototype%` object.
 ///
@@ -19,7 +19,7 @@ use boa_gc::{Finalize, Trace};
 ///  - [ECMA reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-properties-of-async-from-sync-iterator-instances
-#[derive(Clone, Debug, Finalize, Trace, JsData)]
+#[derive(Clone, Debug, Trace, JsData)]
 pub(crate) struct AsyncFromSyncIterator {
     // The [[SyncIteratorRecord]] internal slot.
     sync_iterator_record: IteratorRecord,

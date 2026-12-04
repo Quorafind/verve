@@ -12,26 +12,26 @@ use boa_engine::{
     Context, JsData, JsObject, JsResult, JsString, JsValue, heap::HeapVal, js_string,
     native_function::NativeFunctionPointer,
 };
-use boa_gc::Trace;
+use boa_heap::Trace;
 use std::net::{IpAddr, SocketAddr};
 
 #[derive(Trace, JsData)]
 struct Handle {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     id: Id,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     sender: super::reactor::Sender,
 }
-impl boa_gc::Finalize for Handle {
-    fn finalize(&self) {
+impl Drop for Handle {
+    fn drop(&mut self) {
         self.sender.send(Command::Close(self.id));
     }
 }
 
 #[cfg(unix)]
-#[derive(Trace, boa_gc::Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(crate) struct ReceivedFds {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) queue: std::cell::RefCell<std::collections::VecDeque<std::os::fd::OwnedFd>>,
 }
 

@@ -13,7 +13,7 @@ rust-version.workspace = true
 [dev-dependencies]
 trybuild.workspace = true
 boa_engine = { workspace = true, features = ["embedded_lz4"] }
-boa_gc.workspace = true
+boa_heap.workspace = true
 
 [lints]
 workspace = true

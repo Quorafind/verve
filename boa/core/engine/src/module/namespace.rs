@@ -3,7 +3,7 @@ use std::hash::BuildHasherDefault;
 use indexmap::IndexSet;
 use rustc_hash::{FxHashMap, FxHasher};
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::heap::HeapVal;
 use crate::object::internal_methods::immutable_prototype::immutable_prototype_exotic_set_prototype_of;
@@ -22,10 +22,10 @@ use super::{BindingName, HeapModule, ResolvedBinding};
 /// Module namespace exotic object.
 ///
 /// Exposes the bindings exported by a [`Module`] to be accessed from ECMAScript code.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct ModuleNamespace {
     module: HeapModule,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     exports: IndexSet<JsString, BuildHasherDefault<FxHasher>>,
     /// Cached binding resolutions for each export name.
     /// Populated once during namespace creation; bindings are immutable after linking.

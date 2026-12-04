@@ -1,10 +1,9 @@
 //! Bridge between `boa_engine` (`Context` / `Vm`) and the J1 Immix garbage-collected [`Heap`].
 //!
 //! Re-exports the safe handle families from [`boa_heap`], synchronizes [`HeapOptions`]
-//! (`BOA_GC_ZEAL`, `BOA_HEAP_VERIFY`, `BOA_GC_MOVE_ALL`) into `Context::heap`, bridges
-//! `#[derive(boa_gc::Trace)]` types into `boa_heap::Trace` via [`GcTraced`], implements exact root
-//! tracing for `Vm` and `Context`, and exports the in-heap slot wrappers ([`HeapVal`], [`HeapObj`],
-//! [`HeapWeakObj`], [`HeapBox`], [`HeapWeakBox`], [`HeapRefCell`], [`TracedValue`]).
+//! (`BOA_GC_ZEAL`, `BOA_HEAP_VERIFY`, `BOA_GC_MOVE_ALL`) into `Context::heap`, implements exact
+//! root tracing for `Vm` and `Context`, and exports the in-heap slot wrappers ([`HeapVal`],
+//! [`HeapObj`], [`HeapWeakObj`], [`HeapBox`], [`HeapWeakBox`], [`HeapRefCell`], [`TracedValue`]).
 
 #![forbid(unsafe_code)]
 
@@ -32,19 +31,7 @@ pub(crate) use slots::{RootedBox, gc_collection_epoch};
 pub use traced::TracedValue;
 
 use crate::context::Context;
-use crate::object::trace_gc_into_heap;
 use crate::vm::{GcZeal, HeapOptions, Vm};
-
-/// Transparent adapter bridging `#[derive(boa_gc::Trace)]` types into [`boa_heap::Trace`].
-#[repr(transparent)]
-pub(crate) struct GcTraced<T: boa_gc::Trace + 'static>(pub(crate) T);
-
-impl<T: boa_gc::Trace + 'static> Trace for GcTraced<T> {
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor) {
-        trace_gc_into_heap(&self.0, visitor);
-    }
-}
 
 /// Converts [`GcZeal`] into [`Heap::set_zeal`]'s allocation interval.
 #[must_use]
@@ -97,7 +84,7 @@ impl Vm {
             visitor.visit_cell(cell);
         }
         for frame in &self.frames {
-            trace_gc_into_heap(frame, visitor);
+            Trace::trace(frame, visitor);
         }
     }
 }
@@ -149,7 +136,7 @@ impl Context {
     /// Traces all exact [`boa_heap`] roots held directly by this [`Context`] and its [`Vm`].
     pub fn trace_heap_roots(&self, visitor: &mut Visitor) {
         self.vm.trace_heap_roots(visitor);
-        trace_gc_into_heap(&self.root_shape, visitor);
+        Trace::trace(&self.root_shape, visitor);
     }
 
     /// Runs an exact garbage collection on [`Context::heap`], scanning `Scope`, `GlobalTable`,
@@ -160,7 +147,7 @@ impl Context {
         self.vm.construct_prototype_slot = None;
         let mut visitor = Visitor::new();
         self.vm.trace_heap_roots(&mut visitor);
-        trace_gc_into_heap(&self.root_shape, &mut visitor);
+        Trace::trace(&self.root_shape, &mut visitor);
         self.heap.collect_with_roots_visitor(&visitor);
         self.process_pending_finalizations();
     }

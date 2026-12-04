@@ -19,11 +19,10 @@ use crate::{
     string::StaticJsStrings,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use super::iterable::IteratorHint;
-
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct NativeWeakSet(TracedWeakMap);
 
 impl NativeWeakSet {
@@ -51,8 +50,7 @@ impl NativeWeakSet {
             .is_some()
     }
 }
-
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub(crate) struct WeakSet;
 
 impl IntrinsicObject for WeakSet {
@@ -283,6 +281,5 @@ impl WeakSet {
         Ok(set.contains_key(&value).into())
     }
 }
-
 #[cfg(test)]
 mod tests;

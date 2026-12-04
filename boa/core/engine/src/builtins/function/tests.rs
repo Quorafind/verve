@@ -1,6 +1,7 @@
 use crate::{
     JsNativeErrorKind, JsValue, TestAction,
     error::JsNativeError,
+    heap::HeapObj,
     js_string,
     native_function::NativeFunction,
     object::{FunctionObjectBuilder, JsObject},
@@ -155,6 +156,7 @@ fn closure_capture_clone() {
                         let hw = js_string!(
                             string,
                             &object
+                                .to_js_object()
                                 .__get_own_property__(
                                     &js_string!("key").into(),
                                     &mut context.into()
@@ -166,7 +168,7 @@ fn closure_capture_clone() {
                         );
                         Ok(hw.into())
                     },
-                    (string, object),
+                    (string, HeapObj::from_js_object(object)),
                 ),
             )
             .name(js_str!("closure"))

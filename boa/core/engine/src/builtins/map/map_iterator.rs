@@ -23,15 +23,13 @@ use crate::{
 };
 use std::{cell::Cell, rc::Rc};
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 type JsOrderedMap = OrderedMap<JsValue>;
-
-#[derive(Debug, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Trace)]
 struct MapIteratorLock {
     map: Option<HeapObj<JsOrderedMap>>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     lock: Option<Rc<Cell<u32>>>,
 }
 
@@ -74,11 +72,11 @@ impl Drop for MapIteratorLock {
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-map-iterator-objects
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct MapIterator {
     iterated_map: Option<MapIteratorLock>,
     next_index: usize,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     iteration_kind: PropertyNameKind,
 }
 

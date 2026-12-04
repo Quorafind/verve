@@ -30,7 +30,7 @@ use boa_engine::{
 };
 
 /// Promise resolving functions stored inside GC-traced structs or closure captures.
-#[derive(Clone, boa_gc::Trace, boa_gc::Finalize)]
+#[derive(Clone, boa_heap::Trace)]
 pub(crate) struct HeapResolvers {
     pub(crate) resolve: HeapObj,
     pub(crate) reject: HeapObj,
@@ -207,7 +207,7 @@ pub fn function(
 }
 
 /// A function holding `captures`, which it is handed each time it is called.
-pub fn closure<T: boa_gc::Trace + 'static>(
+pub fn closure<T: boa_heap::Trace + 'static>(
     context: &mut Context,
     name: &str,
     length: usize,
@@ -231,7 +231,7 @@ pub type ClosureFn<T> = fn(&JsValue, &[JsValue], &T, &mut Context) -> JsResult<J
 /// `promise.then(ok, err)` where both reactions hold `captures`: `ok` runs with the value the
 /// promise is fulfilled with, `err` with the reason it is rejected with. Answers the promise
 /// `then` made.
-pub fn then<T: boa_gc::Trace + Clone + 'static>(
+pub fn then<T: boa_heap::Trace + Clone + 'static>(
     context: &mut Context,
     promise: &JsValue,
     ok: ClosureFn<T>,
@@ -578,10 +578,10 @@ fn construct(
 #[derive(Clone, Copy)]
 struct InitBox(Init);
 
-impl boa_gc::Finalize for InitBox {}
 // SAFETY: a function pointer holds no garbage-collected value.
-unsafe impl boa_gc::Trace for InitBox {
-    boa_gc::empty_trace!();
+impl boa_heap::Trace for InitBox {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// Makes a class: answers its constructor — the `Proxy` JavaScript sees — and its prototype.
@@ -731,14 +731,13 @@ pub fn define_global(context: &mut Context, name: &str, value: impl Into<JsValue
 
 /// What makes a global, the first time it is read.
 pub type GlobalMaker = fn(&mut Context) -> JsResult<JsValue>;
-
 #[derive(Clone, Copy)]
 struct MakerBox(GlobalMaker);
 
-impl boa_gc::Finalize for MakerBox {}
 // SAFETY: a function pointer holds no garbage-collected value.
-unsafe impl boa_gc::Trace for MakerBox {
-    boa_gc::empty_trace!();
+impl boa_heap::Trace for MakerBox {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// A global made the first time it is read — or written, which simply puts the new value in its

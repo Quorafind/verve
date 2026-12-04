@@ -1,23 +1,22 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::{Console, ConsoleState, Logger, NullLogger, formatter};
 use crate::test::{TestAction, run_test_actions, run_test_actions_with};
-use boa_engine::heap::{HeapBox, HeapRefCell};
 use boa_engine::{Context, JsError, JsResult, JsValue, js_string, property::Attribute};
 use indoc::indoc;
-
 #[test]
 fn formatter_no_args_is_empty_string() {
     run_test_actions([TestAction::inspect_context(|ctx| {
         assert_eq!(formatter(&[], ctx).unwrap(), "");
     })]);
 }
-
 #[test]
 fn formatter_empty_format_string_is_empty_string() {
     run_test_actions([TestAction::inspect_context(|ctx| {
         assert_eq!(formatter(&[JsValue::new(js_string!())], ctx).unwrap(), "");
     })]);
 }
-
 #[test]
 fn formatter_format_without_args_renders_verbatim() {
     run_test_actions([TestAction::inspect_context(|ctx| {
@@ -27,7 +26,6 @@ fn formatter_format_without_args_renders_verbatim() {
         );
     })]);
 }
-
 #[test]
 fn formatter_empty_format_string_concatenates_rest_of_args() {
     run_test_actions([TestAction::inspect_context(|ctx| {
@@ -45,7 +43,6 @@ fn formatter_empty_format_string_concatenates_rest_of_args() {
         );
     })]);
 }
-
 #[test]
 fn formatter_utf_8_checks() {
     run_test_actions([TestAction::inspect_context(|ctx| {
@@ -64,7 +61,6 @@ fn formatter_utf_8_checks() {
         );
     })]);
 }
-
 #[test]
 fn formatter_trailing_format_leader_renders() {
     run_test_actions([TestAction::inspect_context(|ctx| {
@@ -81,7 +77,6 @@ fn formatter_trailing_format_leader_renders() {
         );
     })]);
 }
-
 #[test]
 #[allow(clippy::approx_constant)]
 fn formatter_float_format_works() {
@@ -92,7 +87,6 @@ fn formatter_float_format_works() {
         );
     })]);
 }
-
 #[test]
 fn console_log_cyclic() {
     let mut context = Context::default();
@@ -113,9 +107,10 @@ fn console_log_cyclic() {
 }
 
 /// A logger that records all log messages.
-#[derive(Clone, Debug, Default, boa_engine::Trace, boa_engine::Finalize)]
+#[derive(Clone, Debug, Default, boa_heap::Trace)]
 pub(crate) struct RecordingLogger {
-    pub log: HeapBox<HeapRefCell<String>>,
+    #[boa_heap(ignore)]
+    pub log: Rc<RefCell<String>>,
 }
 
 impl Logger for RecordingLogger {
@@ -336,7 +331,6 @@ fn console_namespace_object_class_string() {
         &mut context,
     );
 }
-
 #[test]
 fn console_log_arguments() {
     let mut context = Context::default();
@@ -364,7 +358,6 @@ fn console_log_arguments() {
         "# }
     );
 }
-
 #[test]
 fn console_log_regexp() {
     let mut context = Context::default();
@@ -392,7 +385,6 @@ fn console_log_regexp() {
         "# }
     );
 }
-
 #[test]
 fn console_log_date() {
     let mut context = Context::default();
@@ -416,7 +408,6 @@ fn console_log_date() {
         "# }
     );
 }
-
 #[test]
 fn trace_with_stack_trace() {
     let mut context = Context::default();

@@ -17,7 +17,7 @@ use crate::{
     string::{CodePoint, StaticJsStrings},
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 /// The `StringIterator` object represents an iteration over a string. It implements the iterator protocol.
 ///
@@ -25,7 +25,7 @@ use boa_gc::{Finalize, Trace};
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-string-iterator-objects
-#[derive(Debug, Clone, Finalize, Trace, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub(crate) struct StringIterator {
     string: JsString,
     next_index: usize,

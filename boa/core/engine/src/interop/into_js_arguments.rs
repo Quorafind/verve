@@ -308,12 +308,12 @@ impl<'a, T: NativeObject + 'static> TryFromJsArgument<'a> for JsClass<T> {
 ///
 /// For example,
 /// ```
-/// # use boa_engine::{Context, Finalize, JsData, JsValue, Trace, IntoJsFunctionCopied};
+/// # use boa_engine::{Context, JsData, JsValue, IntoJsFunctionCopied};
 /// # use boa_engine::interop::ContextData;
+/// # use boa_heap::Trace;
 ///
-/// #[derive(Clone, Debug, Finalize, JsData, Trace)]
+/// #[derive(Clone, Debug, JsData, Trace)]
 /// struct CustomHostDefinedStruct {
-///     #[unsafe_ignore_trace]
 ///     pub counter: usize,
 /// }
 /// let mut context = Context::default();

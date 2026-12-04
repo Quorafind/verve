@@ -1,4 +1,4 @@
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use thin_vec::ThinVec;
 
 use crate::{
@@ -15,7 +15,7 @@ use super::{SharedShape, TransitionKey};
 
 /// Represent a template of an objects properties and prototype.
 /// This is used to construct as many objects  as needed from a predefined [`SharedShape`].
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct ObjectTemplate {
     shape: SharedShape,
 }
@@ -125,12 +125,6 @@ impl ObjectTemplate {
             heap,
         );
         self
-    }
-
-    /// Create an object from the [`ObjectTemplate`] (test-only transitional entry point).
-    #[cfg(test)]
-    pub(crate) fn create<T: NativeObject>(&self, data: T, storage: Vec<JsValue>) -> JsObject {
-        crate::object::with_fallback_heap(|heap| self.create_in(data, storage, heap))
     }
 
     /// Create an object from the [`ObjectTemplate`] in `heap`.

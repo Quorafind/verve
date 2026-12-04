@@ -7,7 +7,6 @@ use num_integer::Integer;
 use num_traits::ToPrimitive;
 use std::{ops::Sub, sync::LazyLock};
 
-use boa_gc::{Finalize, Trace};
 #[doc(inline)]
 pub use boa_macros::TryFromJs;
 pub use boa_macros::TryIntoJs;
@@ -114,7 +113,7 @@ pub use boa_macros::js_value;
 /// let value = JsValue::new(3);
 /// assert_eq!(value.to_string(&mut context), Ok(js_string!("3")));
 /// ```
-#[derive(Finalize, Debug, Clone, Trace)]
+#[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct JsValue(inner::InnerValue);
 

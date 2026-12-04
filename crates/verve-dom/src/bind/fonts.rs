@@ -12,11 +12,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsSymbol, JsValue, Trace,
+    Context, JsData, JsObject, JsResult, JsSymbol, JsValue,
     heap::{HeapObj, HeapRefCell, HeapVal},
     js_string,
     object::builtins::JsPromise,
 };
+use boa_heap::Trace;
 use verve::native::{
     self, arg, function, get, hidden, illegal_constructor, js_text, text_of, type_error,
 };
@@ -27,7 +28,6 @@ use super::{
 };
 use crate::state::shared;
 use crate::{FontData, FontFaceId, FontOutcome, Request};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FaceStatus {
     Unloaded,
@@ -73,24 +73,22 @@ const DESCRIPTORS: [(&str, &str); 13] = [
     ("lineGapOverride", "normal"),
     ("sizeAdjust", "100%"),
 ];
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Face {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     id: FontFaceId,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     descriptors: Vec<String>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     status: FaceStatus,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     source: Source,
     /// The promise of `loaded`, and what settles it.
     loaded: HeapVal,
     resolve: HeapObj,
     reject: HeapObj,
 }
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct FaceData(HeapRefCell<Face>);
 
 /// What `ready` is: a promise already  or one waiting for the fonts loading now.
@@ -569,7 +567,6 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     hidden(&set, JsSymbol::iterator(), iterate, context)?;
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::families;

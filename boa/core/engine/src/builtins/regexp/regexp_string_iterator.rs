@@ -22,7 +22,7 @@ use crate::{
     realm::Realm,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use regexp::{RegExp, advance_string_index};
 
 /// The `RegExp String Iterator` object.
@@ -31,7 +31,7 @@ use regexp::{RegExp, advance_string_index};
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-regexp-string-iterator-objects
-#[derive(Debug, Clone, Finalize, Trace, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub(crate) struct RegExpStringIterator {
     matcher: HeapObj,
     string: JsString,

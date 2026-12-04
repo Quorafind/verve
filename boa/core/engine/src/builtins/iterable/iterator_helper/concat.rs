@@ -1,6 +1,6 @@
 use std::{cell::Cell, collections::VecDeque};
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     JsObject,
@@ -12,9 +12,7 @@ use crate::{
 };
 
 use super::super::get_iterator_direct;
-
-#[derive(Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Trace)]
 pub(crate) struct IterableRecord {
     pub(crate) iterable: HeapObj,
     pub(crate) open_method: HeapObj,
@@ -34,8 +32,7 @@ impl IterableRecord {
 /// Concatenate a list of iterators.
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-iterator.concat
-#[derive(Trace, Finalize, Default)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Trace, Default)]
 pub(crate) enum Concat {
     #[default]
     Completed,

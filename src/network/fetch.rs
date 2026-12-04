@@ -30,7 +30,7 @@ use boa_engine::{
     heap::{HeapObj, HeapVal},
     js_string,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use std::io::Write;
 use std::rc::Rc;
 
@@ -98,7 +98,6 @@ pub fn fetch_internal(
 }
 
 // ─── One fetch ──────────────────────────────────────────────────────────────────────────────
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Redirect {
     Follow,
@@ -121,8 +120,7 @@ struct Hop {
     paused: bool,
     decoders: Vec<Decoder>,
 }
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Fetch {
     /// The response promise's, until it settles.
     resolvers: Option<HeapResolvers>,
@@ -133,10 +131,10 @@ struct Fetch {
     message: HeapVal,
     /// The response's body, once there is a response with one.
     stream: Option<HeapObj>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     hop: Hop,
     /// The host's watch over the request, when the realm has a hook.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     gate: Option<Gate>,
 }
 
@@ -1286,7 +1284,6 @@ impl Decoder {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

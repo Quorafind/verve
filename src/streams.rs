@@ -31,7 +31,7 @@ use boa_engine::{
     },
     property::PropertyDescriptor,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::native::{
     HeapResolvers, arg, array, get, hidden, invoke, js_text, object, settled, text_of, type_error,
@@ -252,7 +252,7 @@ fn view_of_first(view: &JsObject, count: usize, context: &mut Context) -> JsResu
 // ─── The classes, made once ─────────────────────────────────────────────────────────────────
 
 /// Every class of the standard, for the realm: made at the first touch of any of them.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct Classes {
     pub readable: HeapObj,
     readable_proto: HeapObj,
@@ -732,23 +732,21 @@ fn strategy_of(
 }
 
 // ─── ReadableStream ─────────────────────────────────────────────────────────────────────────
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
     Open,
     Closed,
     Errored,
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Chunk {
     value: HeapVal,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     size: f64,
 }
 
 /// A `read()` waiting for a chunk: a default reader's, or a BYOB reader's with the view to fill.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 enum ReadRequest {
     Chunk(HeapResolvers),
     Into(HeapResolvers, HeapObj),
@@ -763,29 +761,29 @@ impl ReadRequest {
 }
 
 /// A `ReadableStream`, and its controller's state: the queue, the strategy, the source.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(crate) struct Readable {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     phase: Phase,
     error: HeapVal,
     reader: Option<HeapObj>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     disturbed: bool,
     controller: Option<HeapObj>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     bytes: bool,
     queue: VecDeque<Chunk>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     queue_size: f64,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     started: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     close_requested: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pulling: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pull_again: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     high_water_mark: f64,
     size: HeapVal,
     source: HeapVal,
@@ -960,7 +958,7 @@ fn setup_readable(
 }
 
 /// What a controller holds: the stream it controls.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Controlled {
     stream: HeapObj,
 }
@@ -1398,7 +1396,7 @@ const READABLE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 // ─── Readers ────────────────────────────────────────────────────────────────────────────────
 
 /// A reader: the stream it is locked to, and its `closed` promise.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Reader {
     stream: Option<HeapObj>,
     closed: HeapObj,
@@ -1592,12 +1590,12 @@ const BYOB_READER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 // ─── Async iteration ────────────────────────────────────────────────────────────────────────
 
 /// `for await (const chunk of stream)`: a reader read until done, released then.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Iteration {
     reader: HeapObj,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     prevent_cancel: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     done: bool,
 }
 
@@ -1810,19 +1808,19 @@ fn readable_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
 
 /// What two branches of a `tee` share: the reader of the stream they split, and whether each
 /// was cancelled, and why.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Tee {
     stream: HeapObj,
     reader: HeapObj,
     branches: Vec<HeapObj>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     reading: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     read_again: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     cancelled: [bool; 2],
     reasons: Vec<HeapVal>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     bytes: bool,
     cancel_promise: HeapObj,
     cancel_resolvers: Option<HeapResolvers>,
@@ -2008,21 +2006,21 @@ fn tee_cancel(
 // ─── pipeTo ─────────────────────────────────────────────────────────────────────────────────
 
 /// A pipe under way: the reader and writer it holds, and what it was told not to do.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Pipe {
     source: HeapObj,
     dest: HeapObj,
     reader: HeapObj,
     writer: HeapObj,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     prevent_close: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     prevent_abort: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     prevent_cancel: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     shutting_down: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     finished: bool,
     signal: HeapVal,
     listener: HeapVal,
@@ -2396,7 +2394,6 @@ fn pipe_finish(
 }
 
 // ─── WritableStream ─────────────────────────────────────────────────────────────────────────
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WPhase {
     Writable,
@@ -2404,46 +2401,44 @@ enum WPhase {
     Errored,
     Closed,
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Write {
     chunk: HeapVal,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     size: f64,
     resolvers: HeapResolvers,
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct PendingAbort {
     promise: HeapObj,
     resolvers: HeapResolvers,
     reason: HeapVal,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     was_erroring: bool,
 }
 
 /// A `WritableStream`, and its controller's state: the queue of writes, the sink, the strategy.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(crate) struct Writable {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     phase: WPhase,
     error: HeapVal,
     writer: Option<HeapObj>,
     controller: Option<HeapObj>,
     queue: VecDeque<Write>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     queue_size: f64,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     in_flight_write: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     in_flight_close: bool,
     close_resolvers: Option<HeapResolvers>,
     abort: Option<PendingAbort>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     backpressure: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     started: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     high_water_mark: f64,
     size: HeapVal,
     sink: HeapVal,
@@ -2585,7 +2580,7 @@ fn setup_writable(
 }
 
 /// A writer: the stream it is locked to, and its `ready` and `closed` promises.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Writer {
     stream: Option<HeapObj>,
     ready: HeapObj,
@@ -2726,7 +2721,6 @@ fn update_backpressure(context: &mut Context, stream: &JsObject) {
         }
     }
 }
-
 enum Next {
     Nothing,
     FinishErroring,
@@ -3152,11 +3146,11 @@ const WRITABLE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 // ─── TransformStream ────────────────────────────────────────────────────────────────────────
 
 /// A `TransformStream`: its two sides, the transformer, and the backpressure between them.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(crate) struct Transform {
     readable: Option<HeapObj>,
     writable: Option<HeapObj>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     backpressure: bool,
     backpressure_changed: Option<(HeapObj, HeapResolvers)>,
     controller: Option<HeapObj>,
@@ -3562,7 +3556,7 @@ const TRANSFORM_CONTROLLER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 
 /// What a `TextEncoderStream`-like class holds: the `TransformStream` doing the work, and
 /// whatever else its getters answer.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(crate) struct Pair {
     transform: HeapObj,
     extra: HeapVal,
@@ -3691,19 +3685,19 @@ pub(crate) fn native_transform<T: Trace + Clone + 'static>(
 
 /// A text stream's carry-over between chunks: a high surrogate waiting for its pair, or the
 /// bytes of a character split across chunks.
-#[derive(Trace, Finalize, JsData, Default)]
+#[derive(Trace, JsData, Default)]
 struct TextCarry {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     high_surrogate: Option<u16>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pending: Vec<u8>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     bom_seen: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     encoding: String,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     fatal: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     ignore_bom: bool,
 }
 
@@ -3973,7 +3967,6 @@ const GLOBALS: &[(&str, crate::native::GlobalMaker)] = &[
     global_class!("TextEncoderStream", text_encoder_stream),
     global_class!("TextDecoderStream", text_decoder_stream),
 ];
-
 pub fn install(context: &mut Context) -> JsResult<()> {
     for (name, make) in GLOBALS {
         crate::native::lazy_global(context, name, *make)?;

@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use super::handle::{ExportedHandle, HandleKind, RestoredHandle};
 use super::launch::{self, Flow};
@@ -90,12 +90,12 @@ fn frame(mode: Serialization, payload: &[u8]) -> Vec<u8> {
 }
 
 /// What the data handler of one channel holds.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct Receiver {
     owner: HeapObj,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     decoder: Rc<RefCell<Decoder>>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     mode: Serialization,
 }
 
@@ -524,7 +524,6 @@ pub(super) fn send(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     );
     invoke(&socket, "write", &[buffer, done.into()], context)
 }
-
 #[cfg(unix)]
 type MaybeFd = Option<std::os::fd::OwnedFd>;
 #[cfg(not(unix))]
@@ -769,7 +768,6 @@ pub(crate) fn join_parent(context: &mut Context) -> JsResult<()> {
     )?;
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

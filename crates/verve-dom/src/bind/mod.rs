@@ -8,7 +8,6 @@
 //!
 //! An object that stands for something else the document keeps — a node's `classList`, its
 //! `style`, a `<style>`'s sheet — carries a [`Handle`]: what kind of thing, and its number.
-
 pub mod animation;
 pub mod attr;
 pub mod caret;
@@ -40,11 +39,11 @@ pub mod window;
 pub mod xhr;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction,
-    Trace, js_string,
+    Context, JsData, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string,
     native_function::NativeFunctionPointer,
     property::{Attribute, PropertyDescriptor},
 };
+use boa_heap::Trace;
 use verve::native::{self, arg, function, get, js_text, text_of, type_error};
 
 use crate::dom::NodeId;
@@ -72,7 +71,6 @@ pub type Accessor = (
     Option<NativeFunctionPointer>,
     Option<NativeFunctionPointer>,
 );
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     ClassList,
@@ -110,27 +108,24 @@ pub enum Kind {
     /// An `Attr`: `id` is its element (`NONE` once it was taken off), `serial` its attribute.
     Attr,
 }
-
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub struct Handle {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub kind: Kind,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub id: u32,
     /// For a computed style: the part of the element, if any, that it is about.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub target: computed::Target,
     /// For an `Attr`: the number of the attribute it was taken of.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub serial: u32,
 }
-
 pub fn handle(value: &JsValue) -> Option<(Kind, u32)> {
     let object = value.as_object()?;
     let handle = object.downcast_ref::<Handle>()?;
     Some((handle.kind, handle.id))
 }
-
 pub fn handle_of(value: &JsValue, kind: Kind) -> Option<u32> {
     handle(value).filter(|(k, _)| *k == kind).map(|(_, id)| id)
 }
@@ -145,7 +140,6 @@ pub fn node_id(value: &JsValue) -> Option<NodeId> {
     let object = value.as_object()?;
     verve::dom_events::host_id(&object).and_then(node::node_of_host)
 }
-
 pub fn node_of(value: &JsValue) -> JsResult<NodeId> {
     node_id(value).ok_or_else(|| type_error("Illegal invocation: not a Node"))
 }
@@ -172,7 +166,6 @@ pub fn opt_string(
     }
     Ok(Some(text_of(&value, context)?))
 }
-
 pub fn set(
     object: &JsObject,
     key: &str,

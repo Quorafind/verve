@@ -19,13 +19,12 @@ use crate::{
     realm::Realm,
     string::StaticJsStrings,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use temporal_rs::{
     Duration as InnerDuration,
     options::{RoundingIncrement, RoundingMode, RoundingOptions, ToStringRoundingOptions, Unit},
     partial::PartialDuration,
 };
-
 #[cfg(test)]
 mod tests;
 
@@ -40,8 +39,8 @@ mod tests;
 /// [spec]: https://tc39.es/proposal-temporal/#sec-temporal-duration-objects
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/Duration
 /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.Duration.html
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
-#[boa_gc(unsafe_empty_trace)] // Safety: Does not contain any traceable fields.
+#[derive(Debug, Clone, Trace, JsData)]
+#[boa_heap(empty)] // Safety: Does not contain any traceable fields.
 pub struct Duration {
     pub(crate) inner: Box<InnerDuration>,
 }

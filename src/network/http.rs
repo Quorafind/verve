@@ -11,9 +11,8 @@ use boa_engine::{
     Context, JsData, JsObject, JsResult, JsString, JsValue, js_string,
     native_function::NativeFunctionPointer,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use std::cell::RefCell;
-
 #[derive(Debug)]
 struct Head {
     method: String,
@@ -270,9 +269,9 @@ impl Parser {
 fn find(bytes: &[u8], pattern: &[u8]) -> Option<usize> {
     bytes.windows(pattern.len()).position(|v| v == pattern)
 }
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Data {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     parser: RefCell<Parser>,
 }
 fn parser(socket: &JsValue, cx: &mut Context) -> JsResult<JsObject> {
@@ -1741,7 +1740,6 @@ pub(crate) fn install(module: &JsObject, https: bool, cx: &mut Context) -> JsRes
     module.set(js_string!("createServer"), create, false, cx)?;
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

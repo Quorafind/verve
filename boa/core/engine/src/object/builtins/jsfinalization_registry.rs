@@ -1,6 +1,5 @@
 use std::ops::Deref;
 
-use boa_gc::{Finalize, Trace};
 
 use crate::{
     builtins::finalization_registry::FinalizationRegistry, object::JsObjectType, realm::Realm,
@@ -11,7 +10,7 @@ use crate::{
 /// [`FinalizationRegistry`] object.
 ///
 /// [`FinalizationRegistry`]: https://tc39.es/ecma262/#sec-finalization-registry-objects
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct JsFinalizationRegistry {
     inner: JsObject,
 }

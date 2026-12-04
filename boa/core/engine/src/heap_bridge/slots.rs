@@ -3,7 +3,7 @@
 //! - [`HeapVal`]: 8-byte `TracedValue` (bare `CellPtr` for objects + direct RC leaves).
 //! - [`HeapObj<T>`]: 8-byte `Cell<RawValue>` bare heap object slot (relocatable, zero cycle leak).
 //! - [`HeapWeakObj<T>`]: 8-byte in-heap [`WeakSlot`] for objects.
-//! - [`HeapBox<T>`]: 8-byte `Cell<RawValue>` bare heap pointer to `ManagedCell<GcTraced<T>>`.
+//! - [`HeapBox<T>`]: 8-byte `Cell<RawValue>` bare heap pointer to `ManagedCell<T>`.
 //! - [`HeapWeakBox<T>`]: 8-byte in-heap [`WeakSlot`] for `HeapBox<T>`.
 //! - [`HeapRefCell<T>`]: transparent wrapper over `std::cell::RefCell<T>`.
 //! - [`RootedBox<T>`]: 8-byte `RawGlobalSlot`-rooted box for handles that may escape outside `Vm`
@@ -18,11 +18,10 @@ use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::ops::Deref;
 
-use boa_gc::{Finalize, Trace};
 use boa_heap::{
-    CellPtr, Heap, RawGlobalSlot, RawValue, ValueTag, Visitor, WeakSlot, cell_ptr_from_raw_value,
-    clone_raw_global, drop_raw_global, raw_global_cell_ptr, raw_global_equals,
-    raw_global_from_cell, raw_value_slot_ref, weak_slot_ref,
+    CellPtr, Heap, RawGlobalSlot, RawValue, Trace, ValueTag, Visitor, WeakSlot,
+    cell_ptr_from_raw_value, clone_raw_global, drop_raw_global, raw_global_cell_ptr,
+    raw_global_equals, raw_global_from_cell, raw_value_slot_ref, weak_slot_ref,
 };
 
 use crate::builtins::Number;
@@ -31,36 +30,26 @@ use crate::object::{
     BorrowError, BorrowMutError, ErasedObjectData, JsObject, JsPrototype, NativeObject, Object,
     Ref, RefMut, cell_borrow, cell_borrow_mut, cell_downcast_mut, cell_downcast_ref,
     cell_identity_hash, cell_is, cell_is_array, cell_is_callable, cell_is_constructor,
-    cell_to_js_object, cell_try_borrow, cell_try_borrow_mut, cell_vtable, managed_gc_traced_ref,
-    with_fallback_heap,
+    cell_to_js_object, cell_try_borrow, cell_try_borrow_mut, cell_vtable, managed_box_ref,
 };
 use crate::value::hash::{hash_null, hash_number, hash_undefined};
 use crate::{JsBigInt, JsString, JsSymbol, JsValue, JsVariant};
 
-use super::{GcTraced, TracedValue};
+use super::TracedValue;
 
 /// In-heap JavaScript value slot backed by [`TracedValue`].
 #[repr(transparent)]
 #[derive(Clone, Debug, Default)]
 pub struct HeapVal(TracedValue);
 
-impl Finalize for HeapVal {}
-
-impl boa_heap::Trace for HeapVal {
+impl Trace for HeapVal {
     #[inline]
     fn trace(&self, visitor: &mut Visitor) {
-        boa_heap::Trace::trace(&self.0, visitor);
+        Trace::trace(&self.0, visitor);
     }
 }
 
 impl HeapVal {
-    /// Returns the underlying [`TracedValue`] slot.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn as_traced(&self) -> &TracedValue {
-        &self.0
-    }
-
     /// Wraps a [`JsValue`] into an in-heap slot.
     #[inline]
     #[must_use]
@@ -416,9 +405,7 @@ pub struct HeapObj<T: NativeObject = ErasedObjectData> {
     _marker: PhantomData<*const T>,
 }
 
-impl<T: NativeObject> Finalize for HeapObj<T> {}
-
-impl<T: NativeObject> boa_heap::Trace for HeapObj<T> {
+impl<T: NativeObject> Trace for HeapObj<T> {
     #[inline]
     fn trace(&self, visitor: &mut Visitor) {
         visitor.visit_raw_value_slot(raw_value_slot_ref(&self.slot));
@@ -426,12 +413,6 @@ impl<T: NativeObject> boa_heap::Trace for HeapObj<T> {
 }
 
 impl<T: NativeObject> HeapObj<T> {
-    /// Returns the internal `Cell<RawValue>` slot for exact tracing and moving relocation.
-    #[inline]
-    pub(crate) const fn raw_slot(&self) -> &Cell<RawValue> {
-        &self.slot
-    }
-
     /// Wraps a bare live heap [`CellPtr`] into a [`HeapObj<T>`].
     #[inline]
     #[must_use]
@@ -668,9 +649,7 @@ pub struct HeapWeakObj<T: NativeObject = ErasedObjectData> {
     _marker: PhantomData<*const T>,
 }
 
-impl<T: NativeObject> Finalize for HeapWeakObj<T> {}
-
-impl<T: NativeObject> boa_heap::Trace for HeapWeakObj<T> {
+impl<T: NativeObject> Trace for HeapWeakObj<T> {
     #[inline]
     fn trace(&self, visitor: &mut Visitor) {
         visitor.visit_weak_slot(weak_slot_ref(&self.slot));
@@ -678,11 +657,6 @@ impl<T: NativeObject> boa_heap::Trace for HeapWeakObj<T> {
 }
 
 impl<T: NativeObject> HeapWeakObj<T> {
-    #[inline]
-    pub(crate) const fn weak_slot(&self) -> &WeakSlot {
-        &self.slot
-    }
-
     #[inline]
     #[must_use]
     pub(crate) fn from_cell_ptr(cell: CellPtr) -> Self {
@@ -760,9 +734,7 @@ pub struct HeapBox<T: Trace + 'static> {
     _marker: PhantomData<*const T>,
 }
 
-impl<T: Trace + 'static> Finalize for HeapBox<T> {}
-
-impl<T: Trace + 'static> boa_heap::Trace for HeapBox<T> {
+impl<T: Trace + 'static> Trace for HeapBox<T> {
     #[inline]
     fn trace(&self, visitor: &mut Visitor) {
         visitor.visit_raw_value_slot(raw_value_slot_ref(&self.slot));
@@ -770,11 +742,6 @@ impl<T: Trace + 'static> boa_heap::Trace for HeapBox<T> {
 }
 
 impl<T: Trace + 'static> HeapBox<T> {
-    #[inline]
-    pub(crate) const fn raw_slot(&self) -> &Cell<RawValue> {
-        &self.slot
-    }
-
     #[inline]
     #[must_use]
     fn from_cell_ptr(cell: CellPtr) -> Self {
@@ -793,18 +760,11 @@ impl<T: Trace + 'static> HeapBox<T> {
         cell_ptr_from_raw_value(self.slot.get()).expect("HeapBox must reference a valid heap cell")
     }
 
-    /// Allocates `value` in the fallback heap (legacy heapless constructor).
-    #[inline]
-    #[must_use]
-    pub fn new(value: T) -> Self {
-        with_fallback_heap(|heap| Self::new_in(value, heap))
-    }
-
-    /// Allocates `value` directly in `heap` as a `ManagedCell<GcTraced<T>>`.
+    /// Allocates `value` directly in `heap` as a `ManagedCell<T>`.
     #[inline]
     #[must_use]
     pub fn new_in(value: T, heap: &mut Heap) -> Self {
-        let cell = heap.alloc_managed_raw(GcTraced(value));
+        let cell = heap.alloc_managed_raw(value);
         Self::from_cell_ptr(cell)
     }
 
@@ -813,7 +773,7 @@ impl<T: Trace + 'static> HeapBox<T> {
     #[must_use]
     #[allow(clippy::should_implement_trait)]
     pub fn as_ref(&self) -> &T {
-        managed_gc_traced_ref::<T>(self.cell_ptr())
+        managed_box_ref::<T>(self.cell_ptr())
     }
 
     /// Returns `true` if `a` and `b` point to the exact same heap allocation.
@@ -860,13 +820,6 @@ impl<T: Trace + 'static> Clone for HeapBox<T> {
     }
 }
 
-impl<T: Trace + Default + 'static> Default for HeapBox<T> {
-    #[inline]
-    fn default() -> Self {
-        Self::new(T::default())
-    }
-}
-
 impl<T: Trace + fmt::Debug + 'static> fmt::Debug for HeapBox<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self.as_ref(), f)
@@ -896,9 +849,7 @@ pub struct HeapWeakBox<T: Trace + 'static> {
     _marker: PhantomData<*const T>,
 }
 
-impl<T: Trace + 'static> Finalize for HeapWeakBox<T> {}
-
-impl<T: Trace + 'static> boa_heap::Trace for HeapWeakBox<T> {
+impl<T: Trace + 'static> Trace for HeapWeakBox<T> {
     #[inline]
     fn trace(&self, visitor: &mut Visitor) {
         visitor.visit_weak_slot(weak_slot_ref(&self.slot));
@@ -906,11 +857,6 @@ impl<T: Trace + 'static> boa_heap::Trace for HeapWeakBox<T> {
 }
 
 impl<T: Trace + 'static> HeapWeakBox<T> {
-    #[inline]
-    pub(crate) const fn weak_slot(&self) -> &WeakSlot {
-        &self.slot
-    }
-
     /// Creates a weak handle referencing `boxed`.
     #[inline]
     #[must_use]
@@ -975,9 +921,7 @@ pub(crate) struct RootedBox<T: Trace + 'static> {
     _marker: PhantomData<*const T>,
 }
 
-impl<T: Trace + 'static> Finalize for RootedBox<T> {}
-
-impl<T: Trace + 'static> boa_heap::Trace for RootedBox<T> {
+impl<T: Trace + 'static> Trace for RootedBox<T> {
     #[inline]
     fn trace(&self, _visitor: &mut Visitor) {}
 }
@@ -987,7 +931,7 @@ impl<T: Trace + 'static> RootedBox<T> {
     #[inline]
     #[must_use]
     pub(crate) fn new_in(value: T, heap: &mut Heap) -> Self {
-        let cell = heap.alloc_managed_raw(GcTraced(value));
+        let cell = heap.alloc_managed_raw(value);
         Self {
             slot: raw_global_from_cell(cell),
             _marker: PhantomData,
@@ -1030,7 +974,7 @@ impl<T: Trace + 'static> Deref for RootedBox<T> {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        managed_gc_traced_ref::<T>(self.cell_ptr())
+        managed_box_ref::<T>(self.cell_ptr())
     }
 }
 
@@ -1061,12 +1005,10 @@ impl<T: Trace + fmt::Debug + 'static> fmt::Debug for RootedBox<T> {
 #[repr(transparent)]
 pub struct HeapRefCell<T: ?Sized + 'static>(RefCell<T>);
 
-impl<T: ?Sized + 'static> Finalize for HeapRefCell<T> {}
-
-impl<T: boa_heap::Trace + ?Sized + 'static> boa_heap::Trace for HeapRefCell<T> {
+impl<T: Trace + ?Sized + 'static> Trace for HeapRefCell<T> {
     #[inline]
     fn trace(&self, visitor: &mut Visitor) {
-        boa_heap::Trace::trace(&*self.0.borrow(), visitor);
+        Trace::trace(&*self.0.borrow(), visitor);
     }
 }
 

@@ -1,4 +1,4 @@
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use itertools::Itertools;
 
 use crate::{
@@ -12,8 +12,7 @@ use crate::{
 };
 
 use super::{SegmentIterator, Segmenter, create_segment_data_object};
-
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct Segments {
     segmenter: HeapObj,
     string: JsString,

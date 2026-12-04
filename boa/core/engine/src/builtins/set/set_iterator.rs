@@ -20,13 +20,11 @@ use crate::{
 };
 use std::{cell::Cell, rc::Rc};
 
-use boa_gc::{Finalize, Trace};
-
-#[derive(Debug, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+use boa_heap::Trace;
+#[derive(Debug, Trace)]
 struct SetIteratorLock {
     set: Option<HeapObj<OrderedSet>>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     lock: Option<Rc<Cell<u32>>>,
 }
 
@@ -69,11 +67,11 @@ impl Drop for SetIteratorLock {
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-set-iterator-objects
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct SetIterator {
     iterated_set: Option<SetIteratorLock>,
     next_index: usize,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     iteration_kind: PropertyNameKind,
 }
 

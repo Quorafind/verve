@@ -19,7 +19,7 @@ use crate::{
     symbol::JsSymbol,
     vm::CompletionRecord,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 mod async_from_sync_iterator;
 mod entry_destructuring;
@@ -29,7 +29,6 @@ mod iterator_prototype;
 pub(crate) mod wrap_for_valid_iterator;
 
 pub(crate) use entry_destructuring::entry_destructuring_is_unobservable;
-
 #[cfg(test)]
 mod tests;
 
@@ -62,7 +61,7 @@ pub(crate) use if_abrupt_close_iterator;
 use super::OrdinaryObject;
 
 /// The built-in iterator prototypes.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct IteratorPrototypes {
     /// The `IteratorPrototype` object.
     iterator: HeapObj,
@@ -451,7 +450,7 @@ impl JsValue {
 }
 
 /// The result of the iteration process.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub struct IteratorResult {
     object: HeapObj,
 }
@@ -521,7 +520,7 @@ impl IteratorResult {
 ///  - [ECMA reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-iterator-records
-#[derive(Clone, Debug, Finalize, Trace)]
+#[derive(Clone, Debug, Trace)]
 pub struct IteratorRecord {
     /// `[[Iterator]]`
     ///
@@ -543,12 +542,12 @@ pub struct IteratorRecord {
 
     /// How to step this record without making result objects, when `next_method` is a built-in
     /// iterator's own `next`. Decided once, when the record is made by `GetIterator`.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     stepper: Option<Stepper>,
 }
 
 /// The result of the last step of an [`IteratorRecord`].
-#[derive(Clone, Debug, Finalize, Trace)]
+#[derive(Clone, Debug, Trace)]
 enum LastResult {
     /// The object a `next` call returned.
     Object(IteratorResult),

@@ -25,7 +25,7 @@ use crate::{
     symbol::JsSymbol,
     value::{JsValue, Numeric},
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 mod builtin;
 mod element;
@@ -314,7 +314,6 @@ impl TypedArrayMarker for BigUint64Array {
 #[derive(Debug, Copy, Clone)]
 #[cfg(feature = "float16")]
 pub struct Float16Array;
-
 #[cfg(feature = "float16")]
 impl TypedArrayMarker for Float16Array {
     type Element = Float16;
@@ -350,8 +349,8 @@ pub(crate) enum ContentType {
 }
 
 /// List of all typed array kinds.
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Trace, Finalize)]
-#[boa_gc(empty_trace)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Trace)]
+#[boa_heap(empty)]
 pub enum TypedArrayKind {
     /// 8-bit signed integers.
     Int8,
@@ -715,7 +714,6 @@ impl From<u64> for TypedArrayElement {
         Self::BigUint64(value)
     }
 }
-
 #[cfg(feature = "float16")]
 impl From<Float16> for TypedArrayElement {
     fn from(value: Float16) -> Self {
@@ -755,6 +753,5 @@ impl From<TypedArrayElement> for JsValue {
         .into()
     }
 }
-
 #[cfg(test)]
 mod tests;

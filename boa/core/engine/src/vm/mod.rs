@@ -4,6 +4,8 @@
 //! This module will provide an instruction set for the AST to use, various traits,
 //! plus an interpreter to execute those instructions
 
+#[cfg(feature = "trace")]
+use crate::sys::time::Instant;
 use crate::{
     Context, JsError, JsExpect, JsNativeError, JsObject, JsResult, JsString, JsValue, Module,
     builtins::promise::{PromiseCapability, ResolvingFunctions},
@@ -15,16 +17,15 @@ use crate::{
     vm::opcode::{OPCODE_HANDLERS, OPCODE_HANDLERS_BUDGET},
     vm::shadow_stack::ErrorStack,
 };
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::Trace;
+#[allow(unused_imports)]
+pub(crate) use opcode::{Instruction, InstructionIterator, Opcode};
 use shadow_stack::ShadowStack;
 use std::{future::Future, ops::ControlFlow, path::Path, pin::Pin, task};
 
-#[cfg(feature = "trace")]
-use crate::sys::time::Instant;
-
-#[allow(unused_imports)]
-pub(crate) use opcode::{Instruction, InstructionIterator, Opcode};
-
+pub use options::{DeoptStress, GcZeal, HeapOptions, HeapOptionsGuard, TierMode};
+pub use runtime_limits::RuntimeLimits;
+pub use sampling::{JsProfile, ProfileSnapshot, SampleHandle};
 pub(crate) use {
     call_frame::CallFrameFlags,
     code_block::{
@@ -34,10 +35,6 @@ pub(crate) use {
     completion_record::CompletionRecord,
     inline_cache::InlineCache,
 };
-
-pub use options::{DeoptStress, GcZeal, HeapOptions, HeapOptionsGuard, TierMode};
-pub use runtime_limits::RuntimeLimits;
-pub use sampling::{JsProfile, ProfileSnapshot, SampleHandle};
 pub use {
     call_frame::{CallFrame, GeneratorResumeKind},
     code_block::CodeBlock,
@@ -54,19 +51,16 @@ mod inline_cache;
 pub(crate) mod options;
 mod runtime_limits;
 
+#[cfg(feature = "jit")]
+pub(crate) mod jit;
 pub(crate) mod opcode;
 pub(crate) mod sampling;
 pub(crate) mod shadow_stack;
-
-#[cfg(feature = "jit")]
-pub(crate) mod jit;
 #[cfg(feature = "jit")]
 pub use jit::{JitOptions, JitStats, JitUnavailable, jit_unavailable, object_layout_checked};
-pub(crate) mod source_info;
-
 #[cfg(feature = "flowgraph")]
 pub mod flowgraph;
-
+pub(crate) mod source_info;
 #[cfg(test)]
 mod tests;
 
@@ -142,6 +136,7 @@ pub struct Vm {
 
 /// Arguments popped off the [`Stack`]: inline when there are few, else in a `Vec`.
 #[derive(Debug)]
+#[cfg_attr(feature = "jsvalue-enum", allow(variant_size_differences))]
 pub(crate) enum PoppedArguments {
     Inline(arrayvec::ArrayVec<JsValue, { PoppedArguments::INLINE }>),
     Heap(Vec<JsValue>),
@@ -196,7 +191,7 @@ impl std::ops::Deref for PoppedArguments {
 ///           ▲                                  ▲
 ///           └─ fp                              └─ rp
 /// ```
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug)]
 pub(crate) struct Stack {
     stack: Vec<JsValue>,
 }
@@ -465,21 +460,12 @@ impl Stack {
 }
 
 /// Active runnable in the current vm context.
-#[derive(Debug, Clone, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub enum ActiveRunnable {
     /// A [**Script Record**](https://tc39.es/ecma262/#sec-script-records)
     Script(Script),
     /// A [**Source Text Module Record**](https://tc39.es/ecma262/#sec-source-text-module-records).
     Module(Module),
-}
-
-unsafe impl Trace for ActiveRunnable {
-    custom_trace!(this, mark, {
-        match this {
-            Self::Script(script) => mark(script),
-            Self::Module(module) => mark(module),
-        }
-    });
 }
 
 impl ActiveRunnable {
@@ -504,7 +490,7 @@ impl ActiveRunnable {
 }
 
 /// Unrooted in-heap representation of [`ActiveRunnable`].
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) enum HeapActiveRunnable {
     Script(HeapScript),
     Module(crate::module::HeapModule),
@@ -834,7 +820,6 @@ impl Vm {
         std::mem::take(&mut self.return_value)
     }
 }
-
 #[allow(clippy::print_stdout)]
 #[cfg(feature = "trace")]
 impl Context {

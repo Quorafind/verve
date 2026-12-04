@@ -25,7 +25,7 @@ use crate::{
     symbol::JsSymbol,
 };
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use icu_locale::{LanguageIdentifier, extensions::unicode};
 use icu_provider::{DataMarker, DataMarkerAttributes};
 use static_assertions::const_assert;
@@ -99,8 +99,8 @@ const_assert! {!<Segmenter as Service>::LangMarker::INFO.is_singleton}
 const_assert! {!<DateTimeFormat as Service>::LangMarker::INFO.is_singleton}
 
 /// JavaScript `Intl` object.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
-#[boa_gc(unsafe_empty_trace)]
+#[derive(Debug, Clone, Trace, JsData)]
+#[boa_heap(empty)]
 pub struct Intl {
     fallback_symbol: JsSymbol,
 }

@@ -361,7 +361,7 @@ version = "0.22.0"
 dependencies = [
  "async-channel",
  "boa_engine",
- "boa_gc",
+ "boa_heap",
  "boa_parser",
  "boa_runtime",
  "clap",
@@ -390,7 +390,6 @@ dependencies = [
  "async-channel",
  "bitflags 2.13.1",
  "boa_ast",
- "boa_gc",
  "boa_heap",
  "boa_icu_provider",
  "boa_interner",
@@ -478,7 +477,7 @@ version = "0.22.0"
 dependencies = [
  "boa_ast",
  "boa_engine",
- "boa_gc",
+ "boa_heap",
  "boa_interner",
  "boa_parser",
  "boa_runtime",
@@ -489,19 +488,6 @@ dependencies = [
  "smol",
  "time",
  "tokio",
-]
-
-[[package]]
-name = "boa_gc"
-version = "0.22.0"
-dependencies = [
- "arrayvec",
- "boa_macros",
- "boa_string",
- "either",
- "hashbrown 0.17.1",
- "icu_locale_core",
- "thin-vec",
 ]
 
 [[package]]
@@ -546,7 +532,7 @@ name = "boa_interner"
 version = "0.22.0"
 dependencies = [
  "arbitrary",
- "boa_gc",
+ "boa_heap",
  "boa_macros",
  "hashbrown 0.17.1",
  "indexmap",
@@ -580,7 +566,7 @@ name = "boa_macros_tests"
 version = "0.22.0"
 dependencies = [
  "boa_engine",
- "boa_gc",
+ "boa_heap",
  "trybuild",
 ]
 
@@ -637,7 +623,7 @@ name = "boa_runtime"
 version = "0.22.0"
 dependencies = [
  "boa_engine",
- "boa_gc",
+ "boa_heap",
  "boa_wintertc",
  "bus",
  "bytemuck",
@@ -706,7 +692,7 @@ version = "0.22.0"
 dependencies = [
  "base64 0.23.1",
  "boa_engine",
- "boa_gc",
+ "boa_heap",
  "comfy-table",
  "futures-lite",
  "indoc",

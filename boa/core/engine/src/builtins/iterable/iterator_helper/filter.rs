@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     JsValue,
@@ -15,8 +15,7 @@ use crate::{
 /// Yields only values that satisfy `predicate(value, counter) == true`.
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-iterator.prototype.filter
-#[derive(Trace, Finalize, Default)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Trace, Default)]
 pub(crate) enum Filter {
     #[default]
     Completed,

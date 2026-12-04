@@ -377,7 +377,7 @@ impl Context {
     ///
     /// # Example
     /// ```ignore
-    /// #[derive(Debug, Trace, Finalize)]
+    /// #[derive(Debug, Trace)]
     /// struct MyClass;
     ///
     /// impl Class for MyClass {
@@ -422,7 +422,7 @@ impl Context {
     ///
     /// # Example
     /// ```ignore
-    /// #[derive(Debug, Trace, Finalize)]
+    /// #[derive(Debug, Trace)]
     /// struct MyClass;
     ///
     /// impl Class for MyClass {
@@ -743,20 +743,16 @@ impl Context {
 
     /// Returns a mutable guard for this context's [`HeapOptions`].
     ///
-    /// Changes to [`HeapOptions::zeal`] and [`HeapOptions::verify`] are synchronized with
-    /// `boa_gc` and [`Context::heap`] when the guard drops.
+    /// Changes to [`HeapOptions::zeal`], [`HeapOptions::move_all`], and [`HeapOptions::verify`]
+    /// are synchronized with [`Context::heap`] when the guard drops.
     #[inline]
     pub fn heap_options_mut(&mut self) -> HeapOptionsGuard<'_> {
         HeapOptionsGuard::new(&mut self.heap_options, &mut self.heap)
     }
 
-    /// Replaces this context's [`HeapOptions`], synchronizing [`HeapOptions::zeal`] and
-    /// [`HeapOptions::verify`] with `boa_gc` and [`Context::heap`].
+    /// Replaces this context's [`HeapOptions`], synchronizing them with [`Context::heap`].
     #[inline]
     pub fn set_heap_options(&mut self, options: HeapOptions) {
-        if options.zeal != self.heap_options.zeal {
-            boa_gc::set_zeal(options.zeal);
-        }
         self.heap_options = options;
         crate::heap_bridge::sync_heap_options(&self.heap_options, &mut self.heap);
     }
@@ -1388,13 +1384,7 @@ impl ContextBuilder {
             CANNOT_BLOCK_COUNTER.set(CANNOT_BLOCK_COUNTER.get() + 1);
         }
 
-        let heap_options = self.heap_options.unwrap_or_else(|| {
-            let mut options = HeapOptions::from_env();
-            if std::env::var_os("BOA_GC_ZEAL").is_none() {
-                options.zeal = boa_gc::zeal();
-            }
-            options
-        });
+        let heap_options = self.heap_options.unwrap_or_else(HeapOptions::from_env);
         let mut heap = boa_heap::Heap::new();
         heap.set_generational(false);
         heap.set_defer_zeal(true);

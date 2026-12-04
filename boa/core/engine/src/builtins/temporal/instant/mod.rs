@@ -23,7 +23,7 @@ use crate::{
     string::StaticJsStrings,
     value::PreferredType,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use num_traits::ToPrimitive;
 use temporal_rs::options::{ToStringRoundingOptions, Unit};
 use temporal_rs::{
@@ -42,8 +42,8 @@ use temporal_rs::{
 /// [spec]: https://tc39.es/proposal-temporal/#sec-temporal-instant-objects
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/Instant
 /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.Instant.html
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
-#[boa_gc(unsafe_empty_trace)] // Safety: Does not contain any traceable fields.
+#[derive(Debug, Clone, Trace, JsData)]
+#[boa_heap(empty)] // Safety: Does not contain any traceable fields.
 pub struct Instant {
     pub(crate) inner: Box<InnerInstant>,
 }

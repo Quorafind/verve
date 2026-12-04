@@ -14,7 +14,7 @@ use crate::{
     object::JsObject,
     value::TryFromJs,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use std::cell::RefCell;
 use std::{future::Future, pin::Pin, task};
 
@@ -109,7 +109,7 @@ use std::{future::Future, pin::Pin, task};
 /// ```
 ///
 /// [promise]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct JsPromise {
     inner: JsObject<Promise>,
 }
@@ -1444,11 +1444,10 @@ impl std::fmt::Debug for JsFuture {
         f.debug_struct("JsFuture").finish_non_exhaustive()
     }
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Inner {
     result: Option<Result<HeapVal, StoredError>>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     task: Option<task::Waker>,
 }
 

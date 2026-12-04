@@ -2,9 +2,8 @@ use crate::{
     JsValue,
     heap::{HeapRefCell, HeapVal},
 };
-use boa_gc::{Finalize, Trace};
-
-#[derive(Debug, Trace, Finalize)]
+use boa_heap::Trace;
+#[derive(Debug, Trace)]
 pub(crate) struct GlobalEnvironment {
     bindings: HeapRefCell<Vec<Option<HeapVal>>>,
 }

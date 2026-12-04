@@ -6,7 +6,7 @@ use crate::{
 };
 use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, js_string};
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -44,9 +44,9 @@ impl Write for Memory {
         Ok(())
     }
 }
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Wire {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     socket: RefCell<tungstenite::WebSocket<Memory>>,
     transport: HeapVal,
 }

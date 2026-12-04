@@ -8,7 +8,6 @@ use crate::{
     object::{FunctionObjectBuilder, JsObject},
     value::TryFromJs,
 };
-use boa_gc::{Finalize, Trace};
 
 /// `JsProxy` provides a wrapper for Boa's implementation of the ECMAScript `Proxy` object
 ///
@@ -22,7 +21,7 @@ use boa_gc::{Finalize, Trace};
 /// [get]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy/Proxy/get
 /// [delete]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy/Proxy/deleteProperty
 /// [proxy]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct JsProxy {
     inner: JsObject,
 }
@@ -118,7 +117,7 @@ impl TryFromJs for JsProxy {
 ///
 /// [proxy]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy
 /// [revocable]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy/revocable
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug)]
 pub struct JsRevocableProxy {
     proxy: JsProxy,
     revoker: JsFunction,

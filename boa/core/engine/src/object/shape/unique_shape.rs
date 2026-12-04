@@ -1,6 +1,6 @@
 use std::{cell::RefCell, fmt::Debug};
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     heap::{HeapBox, HeapObj, HeapRefCell, HeapWeakBox},
@@ -13,12 +13,12 @@ use super::{
 };
 
 /// The internal representation of [`UniqueShape`].
-#[derive(Default, Debug, Trace, Finalize)]
+#[derive(Default, Debug, Trace)]
 struct Inner {
     /// The property table that maps a [`PropertyKey`] to a slot in the objects storage.
     //
     // SAFETY: This is safe because nothing in this field needs tracing.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     property_table: RefCell<PropertyTableInner>,
 
     /// The prototype of the shape.
@@ -31,7 +31,7 @@ struct Inner {
 /// the builtin object.
 ///
 /// Cloning this does a shallow clone.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct UniqueShape {
     inner: HeapBox<Inner>,
 }
@@ -298,7 +298,7 @@ impl UniqueShape {
 }
 
 /// Represents a weak reference to [`UniqueShape`].
-#[derive(Debug, Clone, Trace, Finalize, PartialEq)]
+#[derive(Debug, Clone, Trace, PartialEq)]
 pub(crate) struct WeakUniqueShape {
     inner: HeapWeakBox<Inner>,
 }

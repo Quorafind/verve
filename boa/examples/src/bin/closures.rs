@@ -4,12 +4,14 @@
 use std::cell::{Cell, RefCell};
 
 use boa_engine::{
-    Context, JsError, JsNativeError, JsString, JsValue, Source, js_string,
+    Context, JsError, JsNativeError, JsString, JsValue, Source,
+    heap::{HeapObj, HeapRefCell},
+    js_string,
     native_function::NativeFunction,
     object::{FunctionObjectBuilder, JsObject, builtins::JsArray},
     property::{Attribute, PropertyDescriptor},
 };
-use boa_gc::{Finalize, GcRefCell, Trace};
+use boa_heap::Trace;
 
 fn main() -> Result<(), JsError> {
     // We create a new `Context` to create a new Javascript executor.
@@ -42,10 +44,10 @@ fn main() -> Result<(), JsError> {
     // inside Javascript!
 
     // This struct is passed to a closure as a capture.
-    #[derive(Debug, Clone, Trace, Finalize)]
+    #[derive(Debug, Clone, Trace)]
     struct BigStruct {
         greeting: JsString,
-        object: JsObject,
+        object: HeapObj,
     }
 
     // We create a new `JsObject` with some data
@@ -63,7 +65,7 @@ fn main() -> Result<(), JsError> {
     // Now, we execute some operations that return a `Clone` type
     let clone_variable = BigStruct {
         greeting: JsString::from("Hello!"),
-        object,
+        object: HeapObj::from_js_object(object),
     };
 
     // We can use `FunctionBuilder` to define a closure with additional captures and custom property
@@ -76,7 +78,7 @@ fn main() -> Result<(), JsError> {
                 let BigStruct { greeting, object } = &mut *captures;
                 println!("Called `createMessage`");
                 // We obtain the `name` property of `captures.object`
-                let name = object.get(js_string!("name"), context)?;
+                let name = object.to_js_object().get(js_string!("name"), context)?;
 
                 // We create a new message from our captured variable.
                 let message = js_string!(
@@ -96,7 +98,7 @@ fn main() -> Result<(), JsError> {
                 Ok(message.into())
             },
             // Here is where we move `clone_variable` into the closure.
-            GcRefCell::new(clone_variable),
+            HeapRefCell::new(clone_variable),
         ),
     )
     // And here we assign `createMessage` to the `name` property of the closure.

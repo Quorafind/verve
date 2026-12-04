@@ -18,7 +18,7 @@ use boa_ast::{
     },
     scope::BindingLocator,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_interner::Interner;
 use boa_macros::js_str;
 use dynify::Dynify;
@@ -58,8 +58,7 @@ use super::{
 /// but with a state machine-like design for better correctness.
 ///
 /// [cyclic]: https://tc39.es/ecma262/#table-cyclic-module-fields
-#[derive(Debug, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Trace)]
 enum ModuleStatus {
     Unlinked {
         source: ModuleSource,
@@ -229,23 +228,21 @@ impl ModuleStatus {
 
 /// The code of a [`SourceTextModule`] before it is linked: its syntax tree, or its code compiled
 /// already.
-#[derive(Debug, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Trace)]
 enum ModuleSource {
-    Ast(#[unsafe_ignore_trace] Box<boa_ast::Module>),
+    Ast(#[boa_heap(ignore)] Box<boa_ast::Module>),
     Compiled(Box<CompiledModule>),
 }
 
 /// A module's compiled code: its scope, its body and the functions it declares, which linking
 /// puts in its environment.
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct CompiledModule {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) scope: boa_ast::scope::Scope,
     pub(crate) codeblock: HeapBox<CodeBlock>,
     /// Each function declaration: its index in the body's constants, and its binding.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) functions: Vec<(u32, BindingLocator)>,
     /// Whether every function in it is compiled, as a code cache needs.
     pub(crate) eager: bool,
@@ -255,8 +252,7 @@ pub(crate) struct CompiledModule {
 ///
 /// Stores the required context data that needs to be in place before executing the
 /// inner code of the module.
-#[derive(Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Clone, Trace)]
 struct SourceTextContext {
     codeblock: HeapBox<CodeBlock>,
     environments: EnvironmentStack,
@@ -276,13 +272,13 @@ impl std::fmt::Debug for SourceTextContext {
 /// ECMAScript's [**Source Text Module Records**][spec].
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-source-text-module-records
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct SourceTextModule {
     status: HeapRefCell<ModuleStatus>,
     loaded_modules: HeapRefCell<FxHashMap<super::ModuleRequest, HeapModule>>,
     async_parent_modules: HeapRefCell<Vec<HeapModule>>,
     import_meta: HeapRefCell<Option<HeapObj>>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     code: ModuleCode,
 }
 
@@ -296,7 +292,6 @@ impl std::fmt::Debug for SourceTextModule {
             .finish_non_exhaustive()
     }
 }
-
 #[derive(Debug)]
 pub(crate) struct ModuleCode {
     pub(crate) has_tla: bool,
@@ -307,7 +302,6 @@ pub(crate) struct ModuleCode {
     pub(crate) indirect_export_entries: Vec<IndirectExportEntry>,
     pub(crate) star_export_entries: Vec<super::ModuleRequest>,
 }
-
 struct ModuleRequestsVisitor<'a> {
     interner: &'a Interner,
     requests: IndexSet<super::ModuleRequest, BuildHasherDefault<FxHasher>>,

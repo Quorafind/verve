@@ -14,7 +14,7 @@ use crate::{
 };
 use bitflags::bitflags;
 use boa_ast::scope::{BindingLocator, Scope};
-use boa_gc::{Finalize, Trace, empty_trace};
+use boa_heap::Trace;
 use boa_interner::Interner;
 use itertools::Itertools;
 use std::{cell::Cell, fmt::Display, fmt::Write as _};
@@ -28,7 +28,7 @@ use super::{
 
 bitflags! {
     /// Flags for [`CodeBlock`].
-    #[derive(Clone, Copy, Debug, Finalize)]
+    #[derive(Clone, Copy, Debug)]
     pub(crate) struct CodeBlockFlags: u16 {
         /// Is this function in strict mode.
         const STRICT = 0b0000_0001;
@@ -69,8 +69,9 @@ impl CodeBlockFlags {
 }
 
 // SAFETY: Nothing in CodeBlockFlags needs tracing, so this is safe.
-unsafe impl Trace for CodeBlockFlags {
-    empty_trace!();
+impl Trace for CodeBlockFlags {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// This represents a range in the code that handles exception throws.
@@ -98,22 +99,21 @@ impl Handler {
         pc < self.end.as_u32() && pc >= self.start.as_u32()
     }
 }
-
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 pub(crate) enum Constant {
     /// Property field names and private names `[[description]]`s.
     String(JsString),
     Function(HeapBox<CodeBlock>),
-    BigInt(#[unsafe_ignore_trace] JsBigInt),
+    BigInt(#[boa_heap(ignore)] JsBigInt),
 
     /// Declarative or function scope.
     // Safety: Nothing in `Scope` needs tracing, so this is safe.
-    Scope(#[unsafe_ignore_trace] Scope),
+    Scope(#[boa_heap(ignore)] Scope),
 }
 
 /// Binding information about a global function.
-#[derive(Copy, Clone, Debug, Trace, Finalize)]
-#[boa_gc(empty_trace)]
+#[derive(Copy, Clone, Debug, Trace)]
+#[boa_heap(empty)]
 pub(crate) struct GlobalFunctionBinding {
     /// The index of the global function's name in the constants array.
     pub(crate) name_index: u32,
@@ -126,9 +126,9 @@ pub(crate) struct GlobalFunctionBinding {
 /// A `CodeBlock` is generated for each function compiled by the
 /// [`ByteCompiler`](crate::bytecompiler::ByteCompiler). It stores the bytecode and the other
 /// attributes of the function.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 pub struct CodeBlock {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) flags: Cell<CodeBlockFlags>,
 
     /// The number of arguments expected.
@@ -142,21 +142,21 @@ pub struct CodeBlock {
     pub(crate) this_mode: ThisMode,
 
     /// Used for constructing a `MappedArguments` object.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) mapped_arguments_binding_indices: ThinVec<Option<u32>>,
 
     /// Bytecode
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) bytecode: Bytecode,
 
     pub(crate) constants: ThinVec<Constant>,
 
     /// Locators for all bindings in the codeblock.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) bindings: Box<[BindingLocator]>,
 
     /// Exception [`Handler`]s.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) handlers: ThinVec<Handler>,
 
     /// inline caching
@@ -173,12 +173,12 @@ pub struct CodeBlock {
     pub(crate) debug_id: u64,
 
     #[cfg(feature = "trace")]
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) traced: Cell<bool>,
 
     /// How hot the code is, and its compiled code once it is.
     #[cfg(feature = "jit")]
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) jit: super::jit::JitSlot,
 
     /// For a function whose body is compiled when it is first called: what that needs, then
@@ -190,11 +190,11 @@ pub struct CodeBlock {
 /// The body of a function that is compiled when the function is first called (see
 /// `FunctionCompiler::lazy`), or read back from a code cache then: pending until then, the
 /// code after.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct LazyCode {
     // Safety: nothing pending needs tracing: a syntax tree, scopes, strings and bytes hold no
     // `Gc`.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pending: std::cell::RefCell<Option<Pending>>,
     compiled: HeapRefCell<Option<HeapBox<CodeBlock>>>,
 }

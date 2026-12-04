@@ -22,7 +22,7 @@ use crate::{
     symbol::JsSymbol,
     value::JsValue,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use bytemuck::{bytes_of, bytes_of_mut};
 
 use super::{
@@ -35,7 +35,7 @@ use super::{
 };
 
 /// The internal representation of a `DataView` object.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub struct DataView {
     pub(crate) viewed_array_buffer: BufferObject,
     pub(crate) byte_length: Option<u64>,

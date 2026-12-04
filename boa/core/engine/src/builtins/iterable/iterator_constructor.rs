@@ -26,7 +26,7 @@ use crate::{
     string::StaticJsStrings,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use super::{iterator_helper::IteratorHelper, wrap_for_valid_iterator::WrapForValidIterator};
 
@@ -36,7 +36,7 @@ use super::{iterator_helper::IteratorHelper, wrap_for_valid_iterator::WrapForVal
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-iterator-constructor
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub(crate) struct IteratorConstructor;
 
 impl IntrinsicObject for IteratorConstructor {

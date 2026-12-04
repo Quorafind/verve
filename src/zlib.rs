@@ -15,9 +15,10 @@ use std::cell::RefCell;
 use std::io::Write;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    Trace, heap::HeapObj, js_string, native_function::NativeFunctionPointer,
+    Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, heap::HeapObj,
+    js_string, native_function::NativeFunctionPointer,
 };
+use boa_heap::Trace;
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
 use crate::native::{
@@ -207,7 +208,6 @@ impl Deflater {
         Ok(out)
     }
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     /// Unzip, before it has seen which format it has.
@@ -430,7 +430,6 @@ pub(crate) enum Codec {
     #[cfg(not(feature = "brotli"))]
     Unsupported,
 }
-
 #[cfg(not(feature = "brotli"))]
 fn unsupported() -> ZlibError {
     ZlibError {
@@ -630,9 +629,9 @@ fn input_bytes(value: &JsValue, context: &mut Context) -> JsResult<Vec<u8>> {
 }
 
 /// A codec as JavaScript holds it.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct CodecData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     codec: RefCell<Codec>,
 }
 
@@ -911,14 +910,13 @@ const KINDS: &[(Kind, &str, &str, &str)] = &[
         "BrotliDecompress",
     ),
 ];
-
 #[derive(Clone, Copy)]
 struct KindBox(Kind);
 
-impl Finalize for KindBox {}
 // SAFETY: a `Kind` holds no garbage-collected value.
-unsafe impl boa_gc::Trace for KindBox {
-    boa_gc::empty_trace!();
+impl boa_heap::Trace for KindBox {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// zlib's numbers, as `zlib.constants` has them.
@@ -1128,7 +1126,6 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
     module.set(js_string!("codes"), codes, false, context)?;
     Ok(module.into())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1240,9 +1237,9 @@ mod tests {
 // ─── CompressionStream and DecompressionStream ──────────────────────────────────────────────
 
 /// A web compression stream's codec, held by its transformer.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct WebCodec {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     codec: RefCell<Codec>,
 }
 

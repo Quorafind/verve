@@ -1,13 +1,13 @@
-use boa_engine::{Context, Finalize, JsResult, Trace};
+use boa_engine::{Context, JsResult};
+use boa_heap::Trace;
 use boa_runtime::{ConsoleState, Logger};
 use rustyline::ExternalPrinter;
 use std::fmt::Debug;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
-
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 pub(crate) struct SharedExternalPrinterLogger {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     inner: Arc<Mutex<Option<Box<dyn ExternalPrinter + Send>>>>,
 }
 

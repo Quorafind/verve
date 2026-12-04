@@ -22,12 +22,12 @@ use std::cmp::Ordering;
 
 use boa_engine::heap::HeapObj;
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsString, JsSymbol, JsValue, NativeFunction,
-    Trace, js_string,
+    Context, JsData, JsObject, JsResult, JsString, JsSymbol, JsValue, NativeFunction, js_string,
     native_function::NativeFunctionPointer,
     object::FunctionObjectBuilder,
     property::{Attribute, PropertyDescriptor},
 };
+use boa_heap::Trace;
 
 use crate::native::{
     arg, arg_text, array, get, hidden, js_text, list_of, object, range_error, text_of, type_error,
@@ -323,14 +323,13 @@ pub(crate) type Accessors = &'static [(
     NativeFunctionPointer,
     Option<NativeFunctionPointer>,
 )];
-
 #[derive(Clone, Copy)]
 struct MakeBox(Make);
 
-impl Finalize for MakeBox {}
 // SAFETY: a function pointer holds no garbage-collected value.
-unsafe impl Trace for MakeBox {
-    boa_gc::empty_trace!();
+impl Trace for MakeBox {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 fn intl_object<T: boa_engine::object::NativeObject>(
@@ -476,8 +475,7 @@ pub(crate) fn bound(
 }
 
 // ─── Collator ───────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct CollatorData {
     locale: String,
     usage: String,
@@ -717,12 +715,11 @@ const COLLATOR_ACCESSORS: Accessors = &[(
 )];
 
 // ─── PluralRules ────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct PluralData {
     locale: String,
     ordinal: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     digits: number::Digits,
 }
 
@@ -807,8 +804,7 @@ const PLURAL_METHODS: Methods = &[
 ];
 
 // ─── RelativeTimeFormat ─────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct RelativeData {
     locale: String,
     style: String,
@@ -978,8 +974,7 @@ const RELATIVE_METHODS: Methods = &[
 ];
 
 // ─── ListFormat ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct ListData {
     locale: String,
     kind: String,
@@ -1081,8 +1076,7 @@ const LIST_METHODS: Methods = &[
 ];
 
 // ─── DisplayNames ───────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct DisplayData {
     locale: String,
     style: String,
@@ -1387,10 +1381,9 @@ const DISPLAY_METHODS: Methods = &[
 ];
 
 // ─── Locale ─────────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct LocaleData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     tag: Tag,
 }
 
@@ -1660,8 +1653,7 @@ const LOCALE_ACCESSORS: Accessors = &[
 ];
 
 // ─── Segmenter ──────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct SegmenterData {
     locale: String,
     granularity: String,
@@ -1857,7 +1849,6 @@ fn route_prototypes(context: &mut Context) -> JsResult<()> {
 }
 
 // ─── Installing it ──────────────────────────────────────────────────────────────────────────
-
 pub fn install(context: &mut Context) -> JsResult<()> {
     let intl = object(context);
     let classes: [(&str, usize, Make, Methods, Accessors); 9] = [
@@ -1945,7 +1936,6 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     )?;
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

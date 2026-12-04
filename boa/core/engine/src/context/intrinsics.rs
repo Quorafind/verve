@@ -1,7 +1,9 @@
 //! Data structures that contain intrinsic objects and constructors.
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
+#[cfg(feature = "intl")]
+use crate::builtins::intl::Intl;
 use crate::{
     JsSymbol,
     builtins::{Array, OrdinaryObject, iterable::IteratorPrototypes, uri::UriFunctions},
@@ -15,14 +17,11 @@ use crate::{
     property::{Attribute, PropertyKey},
 };
 
-#[cfg(feature = "intl")]
-use crate::builtins::intl::Intl;
-
 /// The intrinsic objects and constructors.
 ///
 /// `Intrinsics` is internally stored using a `Gc`, which makes it cheapily cloneable
 /// for multiple references to the same set of intrinsic objects.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct Intrinsics {
     /// Cached standard constructors
     pub(super) constructors: StandardConstructors,
@@ -71,7 +70,7 @@ impl Intrinsics {
 }
 
 /// Stores a constructor (such as `Object`) and its corresponding prototype.
-#[derive(Debug, Trace, Finalize, Clone)]
+#[derive(Debug, Trace, Clone)]
 pub struct StandardConstructor {
     constructor: HeapObj,
     prototype: HeapObj,
@@ -126,7 +125,7 @@ impl StandardConstructor {
 }
 
 /// Cached core standard constructors.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct StandardConstructors {
     object: StandardConstructor,
     proxy: StandardConstructor,
@@ -1086,7 +1085,7 @@ impl StandardConstructors {
 }
 
 /// Cached intrinsic objects
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct IntrinsicObjects {
     /// [`%Reflect%`](https://tc39.es/ecma262/#sec-reflect)
     reflect: HeapObj,
@@ -1409,7 +1408,7 @@ impl IntrinsicObjects {
 }
 
 /// Contains commonly used [`ObjectTemplate`]s.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub(crate) struct ObjectTemplates {
     iterator_result: ObjectTemplate,
     ordinary_object: ObjectTemplate,

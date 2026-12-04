@@ -1,4 +1,4 @@
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     Context, JsExpect, JsObject, JsResult, JsValue,
@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// Binds a `Function Object` when `bind` is called.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct BoundFunction {
     target_function: HeapObj,
     this: HeapVal,

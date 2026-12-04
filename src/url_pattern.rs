@@ -15,9 +15,10 @@
 //! or read as a pathname against `baseURL`.
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, Trace, heap::HeapObj,
-    js_string, native_function::NativeFunctionPointer,
+    Context, JsData, JsObject, JsResult, JsString, JsValue, heap::HeapObj, js_string,
+    native_function::NativeFunctionPointer,
 };
+use boa_heap::Trace;
 
 use crate::native::{arg, arg_text, get, invoke, js_text, object, text_of, type_error};
 
@@ -37,7 +38,6 @@ enum Kind {
     /// `*`: anything.
     Wildcard,
 }
-
 #[derive(Debug, Clone)]
 struct Part {
     kind: Kind,
@@ -311,14 +311,14 @@ fn regex_of(parts: &[Part], segment: &str) -> (String, Vec<String>, bool) {
 
 /// A pattern made: for each part, its pattern as given, its regular expression and the names of
 /// its groups.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Pattern {
     regexes: Vec<HeapObj>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     patterns: Vec<String>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     names: Vec<Vec<String>>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     custom: bool,
 }
 
@@ -718,7 +718,6 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
         Ok(class.into())
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

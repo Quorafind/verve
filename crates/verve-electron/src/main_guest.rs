@@ -119,6 +119,11 @@ impl MainGuest {
         source.set(fields);
     }
 
+    /// Runs garbage collection on the main process's JavaScript heap.
+    pub fn collect_gc(&mut self) {
+        self.runtime.collect_garbage();
+    }
+
     /// Lets work finished on another thread — a socket, a worker — wake the isolate.
     pub fn set_waker(&mut self, waker: verve::Waker) {
         api::message_port_main::set_waker(self.runtime.context(), waker.clone());

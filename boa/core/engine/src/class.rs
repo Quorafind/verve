@@ -13,10 +13,10 @@
 //! #    JsArgs, Source, JsObject, js_str, js_string,
 //! #    JsNativeError, JsData,
 //! # };
-//! # use boa_gc::{Finalize, Trace};
+//! # use boa_heap::Trace;
 //! #
 //! // Can also be a struct containing `Trace` types.
-//! #[derive(Debug, Trace, Finalize, JsData)]
+//! #[derive(Debug, Trace, JsData)]
 //! enum Animal {
 //!     Cat,
 //!     Dog,

@@ -14,8 +14,8 @@ use crate::{
         promise::{PromiseCapability, StoredPromiseCapability, if_abrupt_reject_promise},
     },
     context::intrinsics::Intrinsics,
-    error::JsNativeError,
-    heap::HeapObj,
+    error::{JsNativeError, StoredError},
+    heap::{HeapObj, HeapVal},
     js_string,
     native_function::NativeFunction,
     object::{CONSTRUCTOR, FunctionObjectBuilder, JsObject},
@@ -26,7 +26,7 @@ use crate::{
     value::JsValue,
     vm::{CompletionRecord, GeneratorResumeKind},
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use std::{collections::VecDeque, slice};
 
 use super::{BuiltInBuilder, IntrinsicObject};
@@ -41,26 +41,57 @@ pub(crate) enum AsyncGeneratorState {
     Completed,
 }
 
+#[derive(Debug, Clone, Trace)]
+enum StoredCompletionRecord {
+    Normal(HeapVal),
+    Return(HeapVal),
+    Throw(StoredError),
+}
+
+impl StoredCompletionRecord {
+    fn from_completion(completion: CompletionRecord) -> Self {
+        match completion {
+            CompletionRecord::Normal(v) => Self::Normal(HeapVal::from_js_value(v)),
+            CompletionRecord::Return(v) => Self::Return(HeapVal::from_js_value(v)),
+            CompletionRecord::Throw(e) => Self::Throw(StoredError::from_js_error(e)),
+        }
+    }
+
+    fn to_completion(&self) -> CompletionRecord {
+        match self {
+            Self::Normal(v) => CompletionRecord::Normal(v.to_js_value()),
+            Self::Return(v) => CompletionRecord::Return(v.to_js_value()),
+            Self::Throw(e) => CompletionRecord::Throw(e.to_js_error()),
+        }
+    }
+}
+
 /// `AsyncGeneratorRequest Records`
 ///
 /// More information:
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-asyncgeneratorrequest-records
-#[derive(Debug, Clone, Finalize, Trace)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct AsyncGeneratorRequest {
     /// The `[[Completion]]` slot.
-    pub(crate) completion: CompletionRecord,
+    completion: StoredCompletionRecord,
 
     /// The `[[Capability]]` slot.
     capability: StoredPromiseCapability,
 }
 
+impl AsyncGeneratorRequest {
+    pub(crate) fn completion(&self) -> CompletionRecord {
+        self.completion.to_completion()
+    }
+}
+
 /// The internal representation of an `AsyncGenerator` object.
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub struct AsyncGenerator {
     /// The `[[AsyncGeneratorState]]` internal slot.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) state: AsyncGeneratorState,
 
     /// The `[[AsyncGeneratorContext]]` internal slot.
@@ -386,7 +417,7 @@ impl AsyncGenerator {
         let mut r#gen = generator.borrow_mut();
         // 1. Let request be AsyncGeneratorRequest { [[Completion]]: completion, [[Capability]]: promiseCapability }.
         let request = AsyncGeneratorRequest {
-            completion,
+            completion: StoredCompletionRecord::from_completion(completion),
             capability: StoredPromiseCapability::from_capability(promise_capability),
         };
 
@@ -695,7 +726,7 @@ impl AsyncGenerator {
                 .front()
                 .js_expect("must have entry")?
                 .completion
-                .clone();
+                .to_completion();
 
             // b. Let completion be Completion(next.[[Completion]]).
             match next {

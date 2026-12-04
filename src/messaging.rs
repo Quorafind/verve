@@ -21,7 +21,7 @@ use boa_engine::{
     native_function::NativeFunctionPointer,
 };
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::clone::Cloned;
 use crate::dom_events::{
@@ -29,11 +29,10 @@ use crate::dom_events::{
     new_event_of, set_handler, web_class, with_target,
 };
 use crate::native::{arg, arg_text, closure, get, hidden, js_text, object, text_of, type_error};
-
 pub use remote::{PortEnd, PortEvent, remote_port_pair};
 
 /// The classes, and the broadcast channels open in this realm.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct Messaging {
     pub(crate) message_channel: HeapObj,
     pub(crate) message_port: HeapObj,

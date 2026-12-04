@@ -6,11 +6,15 @@ use dynify::Dynify;
 use super::{IndexOperand, RegisterOperand};
 use crate::{
     Context, JsError, JsExpect, JsObject, JsResult, JsValue, NativeFunction,
-    builtins::{Promise, promise::PromiseCapability},
+    builtins::{
+        Promise,
+        promise::{PromiseCapability, StoredPromiseCapability},
+    },
     error::JsNativeError,
+    heap::HeapObj,
     job::NativeAsyncJob,
     module::{ImportAttribute, ModuleKind, ModuleRequest, Referrer},
-    object::FunctionObjectBuilder,
+    object::{FunctionObjectBuilder, JsFunction},
     vm::opcode::Operation,
 };
 
@@ -446,6 +450,8 @@ async fn load_dyn_import(
     // 3. Let loadPromise be module.LoadRequestedModules().
     let load = module.load(&mut context.borrow_mut());
 
+    let stored_cap = StoredPromiseCapability::from_capability(cap.clone());
+
     // 4. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures promiseCapability and performs the following steps when called:
     // 5. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
     let on_rejected = {
@@ -463,7 +469,7 @@ async fn load_dyn_import(
                     //     b. Return unused.
                     Ok(JsValue::undefined())
                 },
-                cap.clone(),
+                stored_cap.clone(),
             ),
         )
         .build_in(&mut ctx.heap)
@@ -519,7 +525,9 @@ async fn load_dyn_import(
                     Promise::perform_promise_then(
                         &evaluate,
                         Some(fulfill),
-                        Some(on_rejected.clone()),
+                        Some(JsFunction::from_object_unchecked(
+                            on_rejected.to_js_object(),
+                        )),
                         None,
                         context,
                     );
@@ -527,7 +535,11 @@ async fn load_dyn_import(
                     // g. Return unused.
                     Ok(JsValue::undefined())
                 },
-                (module.clone(), cap.clone(), on_rejected.clone()),
+                (
+                    module.clone(),
+                    stored_cap,
+                    HeapObj::from_js_object(on_rejected.clone().into()),
+                ),
             ),
         )
         .build_in(&mut ctx.heap)

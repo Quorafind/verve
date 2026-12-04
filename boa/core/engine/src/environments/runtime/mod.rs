@@ -4,7 +4,7 @@ use crate::{
     object::{JsObject, PrivateName},
 };
 use boa_ast::scope::{BindingLocator, BindingLocatorScope, Scope};
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use thin_vec::ThinVec;
 
 mod declarative;
@@ -25,7 +25,7 @@ pub(crate) use self::{
 /// The chain is immutable from the perspective of other holders — pushing
 /// creates a new tip node, leaving existing nodes untouched. This makes
 /// cloning the chain O(1) (a single `Gc` ref-count bump).
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 pub(crate) struct EnvironmentNode {
     env: Environment,
     parent: Option<HeapBox<EnvironmentNode>>,
@@ -40,13 +40,13 @@ pub(crate) struct EnvironmentNode {
 /// The global declarative environment is NOT stored here — it lives in the
 /// [`crate::realm::Realm`] and is accessed via `frame.realm.environment()`.
 /// This avoids a `Gc` clone on every function call.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 pub(crate) struct EnvironmentStack {
     /// The tip (most recently pushed) environment in the chain.
     tip: Option<HeapBox<EnvironmentNode>>,
 
     /// Number of environments in the chain (not counting global).
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     depth: u32,
 
     private_stack: ThinVec<HeapBox<PrivateEnvironment>>,
@@ -60,7 +60,7 @@ pub(crate) struct SavedEnvironments {
 }
 
 /// A runtime environment.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 pub(crate) enum Environment {
     Declarative(HeapBox<DeclarativeEnvironment>),
     Object(HeapObj),
