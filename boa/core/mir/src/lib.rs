@@ -24,6 +24,11 @@ pub use ir::{
     Func, Inst, IntCmp, IntrinsicOp, OnOverflow, Op, OpSignature, OperandRepr, Repr, Terminator,
     TypeSet, TypedArrayKind, ValueData, VirtualObject,
 };
+pub use pass::{
+    IntRange, PassStats, PipelineStats, const_fold, dce, escape_and_forward, gvn, licm,
+    propagate_types_and_simplify_boxes, range_analysis, replace_uses, run_default_pipeline,
+    run_default_pipeline_checked,
+};
 pub use print::format_func;
 pub use snapshot::{
     CompareBits, CompiledFunction, ConstSnap, Dependency, DependencyEpochs, FunctionSnap,
