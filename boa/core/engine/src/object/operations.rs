@@ -686,13 +686,10 @@ impl JsObject {
         // NOTE: This is an optimization, most of the cases that `LengthOfArrayLike` will be called
         //       is for arrays. The "length" property of an array is stored in the first index.
         if self.is_array() {
-            let borrowed_object = self.borrow();
+            let len_val = self.borrow().properties().storage[0].to_js_value();
             // NOTE: using `to_u32` instead of `to_length` is an optimization,
             //       since arrays are limited to [0, 2^32 - 1] range.
-            return borrowed_object.properties().storage[0]
-                .as_js_value()
-                .to_u32(context)
-                .map(u64::from);
+            return len_val.to_u32(context).map(u64::from);
         }
 
         // 2. Return ℝ(? ToLength(? Get(obj, "length"))).
@@ -1614,7 +1611,7 @@ fn object_display_name(object: &JsObject) -> String {
             if let Some(mut ctor) = desc.value().and_then(JsValue::as_object) {
                 while let Some(target) = ctor
                     .downcast_ref::<Proxy>()
-                    .and_then(|proxy| proxy.target().cloned())
+                    .and_then(|proxy| proxy.target())
                 {
                     ctor = target;
                 }

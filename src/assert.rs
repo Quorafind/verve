@@ -691,7 +691,7 @@ fn rejects(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
         "",
         1,
         |_, _, (expected, message): &(HeapVal, HeapVal), cx| {
-            let message = message.as_js_value();
+            let message = &message.to_js_value();
             let mut generated = "Missing expected rejection".to_owned();
             if message.is_string() {
                 generated.push_str(&format!(": {}", crate::print(message)));
@@ -716,8 +716,8 @@ fn rejects(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
         |_, args, (expected, message): &(HeapVal, HeapVal), cx| {
             check_thrown(
                 &arg(args, 0),
-                expected.as_js_value(),
-                message.as_js_value(),
+                &expected.to_js_value(),
+                &message.to_js_value(),
                 "rejects",
                 cx,
             )?;
@@ -746,7 +746,7 @@ fn does_not_reject(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
         "",
         1,
         |_, args, (expected, message): &(HeapVal, HeapVal), cx| {
-            let message = message.as_js_value();
+            let message = &message.to_js_value();
             let thrown = arg(args, 0);
             let described = described(&thrown, cx)?;
             let mut generated = "Got unwanted rejection".to_owned();

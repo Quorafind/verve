@@ -691,9 +691,9 @@ pub(crate) fn require_function(
             }
             require(
                 context,
-                &folder_of(folder.as_js_value()),
+                &folder_of(&folder.to_js_value()),
                 &name,
-                module.as_js_value().as_object().as_ref(),
+                module.as_object().as_ref(),
             )
         },
         captured.clone(),
@@ -705,7 +705,7 @@ pub(crate) fn require_function(
         |_, args, (folder, _): &(HeapVal, HeapVal), context| {
             let name = arg_text(args, 0, context)?;
             // `{ paths: [...] }`: the folders to resolve from instead of the module's own.
-            let mut folders = vec![folder_of(folder.as_js_value())];
+            let mut folders = vec![folder_of(&folder.to_js_value())];
             if let Some(paths) = get(&arg(args, 1), "paths", context)?.as_object() {
                 folders = crate::native::list_of(&paths.into(), context)?
                     .iter()
@@ -735,7 +735,7 @@ pub(crate) fn require_function(
             }
             Ok(array(
                 context,
-                lookup_paths(&folder_of(folder.as_js_value())),
+                lookup_paths(&folder_of(&folder.to_js_value())),
             ))
         },
         captured,

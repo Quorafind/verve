@@ -724,7 +724,7 @@ fn call(
     state: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let state = state.as_js_object();
+    let state = &state.to_js_object();
     if !state.get(js_string!("warned"), context)?.to_boolean() {
         state.set(js_string!("warned"), true, false, context)?;
         let process = crate::native::global(context, "process")?;

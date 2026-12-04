@@ -146,8 +146,8 @@ impl SharedShape {
         self.inner.prototype.as_ref().map(HeapObj::to_js_object)
     }
     /// The prototype of the shape, without cloning it.
-    pub(crate) fn prototype_ref(&self) -> Option<&JsObject> {
-        self.inner.prototype.as_ref().map(HeapObj::as_js_object)
+    pub(crate) fn prototype_ref(&self) -> Option<&HeapObj> {
+        self.inner.prototype.as_ref()
     }
 
     /// Get the property this [`SharedShape`] refers to.
@@ -173,33 +173,40 @@ impl SharedShape {
         self.inner
             .prototype
             .as_ref()
-            .is_some_and(|proto| proto.as_js_object() == prototype)
+            .is_some_and(|proto| proto.equals_js_object(prototype))
     }
 
-    /// Create a new [`SharedShape`].
-    fn new(inner: Inner) -> Self {
+    /// Create a new [`SharedShape`] in `heap`.
+    fn new_in(inner: Inner, heap: &mut boa_heap::Heap) -> Self {
         Self {
-            inner: HeapBox::new(inner),
+            inner: HeapBox::new_in(inner, heap),
         }
     }
 
-    /// Create a root [`SharedShape`].
+    /// Create a root [`SharedShape`] in `heap`.
     #[must_use]
-    pub(crate) fn root() -> Self {
-        Self::new(Inner {
-            forward_transitions: ForwardTransition::default(),
-            prototype: None,
-            property_count: 0,
-            // Most of the time the root shape initiates with between 1-4 properties.
-            property_table: PropertyTable::with_capacity(4),
-            previous: None,
-            flags: ShapeFlags::default(),
-            transition_count: 0,
-        })
+    pub(crate) fn root_in(heap: &mut boa_heap::Heap) -> Self {
+        Self::new_in(
+            Inner {
+                forward_transitions: ForwardTransition::default(),
+                prototype: None,
+                property_count: 0,
+                // Most of the time the root shape initiates with between 1-4 properties.
+                property_table: PropertyTable::with_capacity(4),
+                previous: None,
+                flags: ShapeFlags::default(),
+                transition_count: 0,
+            },
+            heap,
+        )
     }
 
     /// Create a [`SharedShape`] change prototype transition.
-    pub(crate) fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
+    pub(crate) fn change_prototype_transition(
+        &self,
+        prototype: JsPrototype,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         if let Some(shape) = self.forward_transitions().get_prototype(&prototype) {
             if let Some(inner) = shape.upgrade() {
                 return Self { inner };
@@ -216,7 +223,7 @@ impl SharedShape {
             transition_count: self.transition_count() + 1,
             flags: ShapeFlags::prototype_transition_from(self.flags()),
         };
-        let new_shape = Self::new(new_inner_shape);
+        let new_shape = Self::new_in(new_inner_shape, heap);
 
         self.forward_transitions()
             .insert_prototype(new_shape.inner.prototype.as_ref(), &new_shape.inner);
@@ -225,7 +232,11 @@ impl SharedShape {
     }
 
     /// Create a [`SharedShape`] insert property transition.
-    pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
+    pub(crate) fn insert_property_transition(
+        &self,
+        key: TransitionKey,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         // Check if we have already created such a transition, if so use it!
         if let Some(shape) = self.forward_transitions().get_property(&key) {
             if let Some(inner) = shape.upgrade() {
@@ -249,7 +260,7 @@ impl SharedShape {
             transition_count: self.transition_count() + 1,
             flags: ShapeFlags::insert_property_transition_from(self.flags()),
         };
-        let new_shape = Self::new(new_inner_shape);
+        let new_shape = Self::new_in(new_inner_shape, heap);
 
         self.forward_transitions()
             .insert_property(key, &new_shape.inner);
@@ -261,6 +272,7 @@ impl SharedShape {
     pub(crate) fn change_attributes_transition(
         &self,
         key: TransitionKey,
+        heap: &mut boa_heap::Heap,
     ) -> ChangeTransition<Self> {
         let slot = self.property_table().get_expect(&key.property_key);
 
@@ -299,7 +311,7 @@ impl SharedShape {
                 transition_count: self.transition_count() + 1,
                 flags: ShapeFlags::configure_property_transition_from(self.flags()),
             };
-            let shape = Self::new(inner_shape);
+            let shape = Self::new_in(inner_shape, heap);
 
             self.forward_transitions()
                 .insert_property(key, &shape.inner);
@@ -315,11 +327,11 @@ impl SharedShape {
 
         // Apply prototype transition, if it was found.
         if let Some(prototype) = prototype {
-            base = base.change_prototype_transition(prototype);
+            base = base.change_prototype_transition(prototype, heap);
         }
 
         // Apply this property.
-        base = base.insert_property_transition(key);
+        base = base.insert_property_transition(key, heap);
 
         // Apply previous properties.
         for (property_key, attributes) in transitions.into_iter().rev() {
@@ -327,7 +339,7 @@ impl SharedShape {
                 property_key,
                 attributes,
             };
-            base = base.insert_property_transition(transition);
+            base = base.insert_property_transition(transition, heap);
         }
 
         // Determine action to be performed on the storage.
@@ -426,12 +438,16 @@ impl SharedShape {
     }
 
     /// Remove a property from [`SharedShape`], returning the new [`SharedShape`].
-    pub(crate) fn remove_property_transition(&self, key: &PropertyKey) -> Self {
+    pub(crate) fn remove_property_transition(
+        &self,
+        key: &PropertyKey,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         let (mut base, prototype, transitions) = self.rollback_before(key);
 
         // Apply prototype transition, if it was found.
         if let Some(prototype) = prototype {
-            base = base.change_prototype_transition(prototype);
+            base = base.change_prototype_transition(prototype, heap);
         }
 
         for (property_key, attributes) in transitions.into_iter().rev() {
@@ -439,7 +455,7 @@ impl SharedShape {
                 property_key,
                 attributes,
             };
-            base = base.insert_property_transition(transition);
+            base = base.insert_property_transition(transition, heap);
         }
 
         base
@@ -489,13 +505,14 @@ impl SharedShape {
     }
 
     /// Returns a new [`UniqueShape`] with the properties of the [`SharedShape`].
-    pub(crate) fn to_unique(&self) -> UniqueShape {
+    pub(crate) fn to_unique(&self, heap: &mut boa_heap::Heap) -> UniqueShape {
         UniqueShape::new(
             self.prototype(),
             self.property_table()
                 .inner()
                 .borrow()
                 .clone_count(self.property_count()),
+            heap,
         )
     }
 

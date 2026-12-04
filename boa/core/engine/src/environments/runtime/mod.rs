@@ -204,8 +204,8 @@ impl EnvironmentStack {
     }
 
     /// Push a new object environment on the environments stack.
-    pub(crate) fn push_object(&mut self, object: JsObject) {
-        self.push_env(Environment::Object(HeapObj::from_js_object(object)));
+    pub(crate) fn push_object(&mut self, object: JsObject, heap: &mut boa_heap::Heap) {
+        self.push_env(Environment::Object(HeapObj::from_js_object(object)), heap);
     }
 
     /// Push a lexical environment on the environments stack and return it's index.
@@ -213,18 +213,23 @@ impl EnvironmentStack {
         &mut self,
         bindings_count: u32,
         global: &Gc<DeclarativeEnvironment>,
+        heap: &mut boa_heap::Heap,
     ) -> u32 {
         let (poisoned, with) = self.compute_poisoned_with(global);
 
         let index = self.depth;
 
-        self.push_env(Environment::Declarative(HeapBox::new(
-            DeclarativeEnvironment::new(
-                DeclarativeEnvironmentKind::Lexical(LexicalEnvironment::new(bindings_count)),
-                poisoned,
-                with,
-            ),
-        )));
+        self.push_env(
+            Environment::Declarative(HeapBox::new_in(
+                DeclarativeEnvironment::new(
+                    DeclarativeEnvironmentKind::Lexical(LexicalEnvironment::new(bindings_count)),
+                    poisoned,
+                    with,
+                ),
+                heap,
+            )),
+            heap,
+        );
 
         index
     }
@@ -235,34 +240,43 @@ impl EnvironmentStack {
         scope: Scope,
         function_slots: FunctionSlots,
         global: &Gc<DeclarativeEnvironment>,
+        heap: &mut boa_heap::Heap,
     ) {
         let num_bindings = scope.num_bindings_non_local();
 
         let (poisoned, with) = self.compute_poisoned_with(global);
 
-        self.push_env(Environment::Declarative(HeapBox::new(
-            DeclarativeEnvironment::new(
-                DeclarativeEnvironmentKind::Function(FunctionEnvironment::new(
-                    num_bindings,
-                    function_slots,
-                    scope,
-                )),
-                poisoned,
-                with,
-            ),
-        )));
+        self.push_env(
+            Environment::Declarative(HeapBox::new_in(
+                DeclarativeEnvironment::new(
+                    DeclarativeEnvironmentKind::Function(FunctionEnvironment::new(
+                        num_bindings,
+                        function_slots,
+                        scope,
+                    )),
+                    poisoned,
+                    with,
+                ),
+                heap,
+            )),
+            heap,
+        );
     }
 
     /// Push a module environment on the environments stack.
-    pub(crate) fn push_module(&mut self, scope: Scope) {
+    pub(crate) fn push_module(&mut self, scope: Scope, heap: &mut boa_heap::Heap) {
         let num_bindings = scope.num_bindings_non_local();
-        self.push_env(Environment::Declarative(HeapBox::new(
-            DeclarativeEnvironment::new(
-                DeclarativeEnvironmentKind::Module(ModuleEnvironment::new(num_bindings, scope)),
-                false,
-                false,
-            ),
-        )));
+        self.push_env(
+            Environment::Declarative(HeapBox::new_in(
+                DeclarativeEnvironment::new(
+                    DeclarativeEnvironmentKind::Module(ModuleEnvironment::new(num_bindings, scope)),
+                    false,
+                    false,
+                ),
+                heap,
+            )),
+            heap,
+        );
     }
 
     /// Pop environment from the environments stack.
@@ -405,11 +419,14 @@ impl EnvironmentStack {
     // ---- Private helpers ----
 
     /// Push an environment onto the chain.
-    fn push_env(&mut self, env: Environment) {
-        self.tip = Some(HeapBox::new(EnvironmentNode {
-            env,
-            parent: self.tip.take(),
-        }));
+    fn push_env(&mut self, env: Environment, heap: &mut boa_heap::Heap) {
+        self.tip = Some(HeapBox::new_in(
+            EnvironmentNode {
+                env,
+                parent: self.tip.take(),
+            },
+            heap,
+        ));
         self.depth += 1;
     }
 

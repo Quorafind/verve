@@ -527,7 +527,7 @@ fn item_kind(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue
 fn item_type(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     Ok(match &item_of(this)?.1 {
         HeapEntry::Text { kind, .. } => js_text(kind),
-        HeapEntry::File(file) => js_text(&file_type(file.as_js_object(), cx)?),
+        HeapEntry::File(file) => js_text(&file_type(&file.to_js_object(), cx)?),
     })
 }
 
@@ -549,7 +549,7 @@ fn item_as_string(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResul
             |_, _, (callback, data): &(HeapVal, String), cx| {
                 verve::call(
                     cx,
-                    callback.as_js_value(),
+                    &callback.to_js_value(),
                     &JsValue::undefined(),
                     &[js_text(data)],
                 )

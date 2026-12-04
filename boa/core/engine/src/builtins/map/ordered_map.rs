@@ -19,8 +19,8 @@ pub trait MapValue: Sized {
     /// Unwraps an in-heap slot back into the logical value.
     fn from_slot(slot: Self::Slot) -> Self;
 
-    /// Borrows the logical value from an in-heap slot.
-    fn as_value(slot: &Self::Slot) -> &Self;
+    /// Extracts a logical value from an in-heap slot.
+    fn to_value(slot: &Self::Slot) -> Self;
 }
 
 impl MapValue for JsValue {
@@ -37,8 +37,8 @@ impl MapValue for JsValue {
     }
 
     #[inline]
-    fn as_value(slot: &Self::Slot) -> &Self {
-        slot.as_js_value()
+    fn to_value(slot: &Self::Slot) -> Self {
+        slot.to_js_value()
     }
 }
 
@@ -56,8 +56,8 @@ impl MapValue for HeapVal {
     }
 
     #[inline]
-    fn as_value(slot: &Self::Slot) -> &Self {
-        slot
+    fn to_value(slot: &Self::Slot) -> Self {
+        slot.clone()
     }
 }
 
@@ -76,8 +76,8 @@ impl MapValue for i32 {
     }
 
     #[inline]
-    fn as_value(slot: &Self::Slot) -> &Self {
-        slot
+    fn to_value(slot: &Self::Slot) -> Self {
+        *slot
     }
 }
 
@@ -91,7 +91,7 @@ pub(crate) enum MapKey {
 impl Hash for MapKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
-            Self::Key(v) => v.as_js_value().hash(state),
+            Self::Key(v) => v.hash(state),
             Self::Empty(e) => e.hash(state),
         }
     }
@@ -100,7 +100,7 @@ impl Hash for MapKey {
 impl Equivalent<MapKey> for JsValue {
     fn equivalent(&self, key: &MapKey) -> bool {
         match key {
-            MapKey::Key(v) => v.as_js_value() == self,
+            MapKey::Key(v) => v.equals_js_value(self),
             MapKey::Empty(_) => false,
         }
     }
@@ -272,12 +272,12 @@ impl<V: MapValue> OrderedMap<V> {
         self.empty_count = len;
     }
 
-    /// Return a reference to the value stored for `key`, if it is present,
+    /// Return the value stored for `key`, if it is present,
     /// else `None`.
     ///
     /// Computes in **O(1)** time (average).
-    pub fn get(&self, key: &JsValue) -> Option<&V> {
-        self.map.get(key).and_then(Option::as_ref).map(V::as_value)
+    pub fn get(&self, key: &JsValue) -> Option<V> {
+        self.map.get(key).and_then(Option::as_ref).map(V::to_value)
     }
 
     /// Get a key-value pair by index.
@@ -286,19 +286,19 @@ impl<V: MapValue> OrderedMap<V> {
     ///
     /// Computes in O(1) time.
     #[must_use]
-    pub fn get_index(&self, index: usize) -> Option<(&JsValue, &V)> {
+    pub fn get_index(&self, index: usize) -> Option<(JsValue, V)> {
         if let (MapKey::Key(key), Some(value)) = self.map.get_index(index)? {
-            Some((key.as_js_value(), V::as_value(value)))
+            Some((key.to_js_value(), V::to_value(value)))
         } else {
             None
         }
     }
 
     /// Return an iterator over the key-value pairs of the map, in their order
-    pub fn iter(&self) -> impl Iterator<Item = (&JsValue, &V)> {
+    pub fn iter(&self) -> impl Iterator<Item = (JsValue, V)> {
         self.map.iter().filter_map(|o| {
             if let (MapKey::Key(key), Some(value)) = o {
-                Some((key.as_js_value(), V::as_value(value)))
+                Some((key.to_js_value(), V::to_value(value)))
             } else {
                 None
             }

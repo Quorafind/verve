@@ -55,7 +55,7 @@ impl PushValueToArray {
         // Fast path: push directly to dense indexed storage.
         {
             let mut o_mut = o.borrow_mut();
-            let len = o_mut.properties().storage[0].as_js_value().as_i32();
+            let len = o_mut.properties().storage[0].as_i32();
             if let Some(len) = len
                 && o_mut.properties_mut().indexed_properties.push_dense(&value)
             {

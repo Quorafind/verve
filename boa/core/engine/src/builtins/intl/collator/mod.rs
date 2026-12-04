@@ -382,7 +382,6 @@ impl Collator {
                         // NOTE: The collator is borrowed only now, since `ToString` above can run
                         // user code that reads `compare` and so borrows the collator mutably.
                         let collator = collator
-                            .as_js_object()
                             .downcast_ref::<Self>()
                             .js_expect("checked above that the object was a collator object")?;
 

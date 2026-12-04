@@ -90,12 +90,12 @@ pub(crate) fn fail_later_with(
                     cx,
                 )?;
             }
-            if close.as_js_value().is_object() {
+            if close.is_object() {
                 if let Some(t) = target.as_object() {
                     t.set(js_string!("destroyed"), true, false, cx)?;
                 }
                 let mut args = vec![js_text("close")];
-                args.extend(crate::native::list_of(close.as_js_value(), cx)?);
+                args.extend(crate::native::list_of(&close.to_js_value(), cx)?);
                 invoke(&target, "emit", &args, cx)?;
             }
             Ok(JsValue::undefined())

@@ -62,9 +62,12 @@ struct Named {
 struct ClassNames(HeapBox<HeapRefCell<Vec<Named>>>);
 
 /// Notes that `prototype` is the web class `name`'s in the running realm.
-pub(super) fn register_class(context: &Context, prototype: &JsObject, name: &'static str) {
+pub(super) fn register_class(context: &mut Context, prototype: &JsObject, name: &'static str) {
     let names = realm_data::<ClassNames>(context).unwrap_or_else(|| {
-        let names = ClassNames(HeapBox::new(HeapRefCell::new(Vec::new())));
+        let names = ClassNames(HeapBox::new_in(
+            HeapRefCell::new(Vec::new()),
+            context.heap_mut(),
+        ));
         set_realm_data(context, names.clone());
         names
     });
@@ -82,7 +85,7 @@ fn class_name(event: &JsObject, context: &Context) -> Option<&'static str> {
     while let Some(prototype) = at {
         if let Some(found) = names
             .iter()
-            .find(|n| JsObject::equals(n.prototype.as_js_object(), &prototype))
+            .find(|n| n.prototype.equals_js_object(&prototype))
         {
             return Some(found.name);
         }
@@ -169,7 +172,7 @@ fn mirror_of(event: &JsObject, source: &Source, context: &mut Context) -> JsResu
         Some(prototype) => prototype,
         None => dom(context)?
             .event
-            .as_js_object()
+            .to_js_object()
             .get(js_string!("prototype"), context)?
             .as_object()
             .expect("the Event class has a prototype"),
@@ -206,17 +209,17 @@ fn translate(state: &mut EventState, from: &Realm, context: &mut Context) -> JsR
             Err(_) => Ok(JsValue::null()),
         }
     };
-    state.target = HeapVal::from_js_value(same(state.target.as_js_value(), context)?);
-    state.current = HeapVal::from_js_value(same(state.current.as_js_value(), context)?);
+    state.target = HeapVal::from_js_value(same(&state.target.to_js_value(), context)?);
+    state.current = HeapVal::from_js_value(same(&state.current.to_js_value(), context)?);
     let mut path = Vec::with_capacity(state.path.len());
     for item in &state.path {
-        if let Some(item) = counterpart(item.as_js_value(), context)? {
+        if let Some(item) = counterpart(&item.to_js_value(), context)? {
             path.push(HeapVal::from_js_value(item));
         }
     }
     state.path = path;
     for (_, value) in &mut state.fields {
-        *value = HeapVal::from_js_value(mine(value.as_js_value(), context)?);
+        *value = HeapVal::from_js_value(mine(&value.to_js_value(), context)?);
     }
     Ok(())
 }
@@ -228,7 +231,8 @@ pub fn host_target_in(prototype: JsObject, id: u64, heap: &mut boa_engine::heap:
         id,
         held: Vec::new(),
     };
-    JsObject::from_proto_and_data_in(prototype, TargetData::new(kind), heap)
+    let data = TargetData::new(kind, heap);
+    JsObject::from_proto_and_data_in(prototype, data, heap)
 }
 
 /// [`host_target_in`] for a node that has an object in another world already: `sibling`, which the
@@ -245,7 +249,7 @@ pub fn host_target_beside_in(
     };
     let data = match sibling.downcast_ref::<TargetData>() {
         Some(sibling) => sibling.sharing(kind),
-        None => TargetData::new(kind),
+        None => TargetData::new(kind, heap),
     };
     JsObject::from_proto_and_data_in(prototype, data, heap)
 }

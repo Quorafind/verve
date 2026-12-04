@@ -449,7 +449,7 @@ impl Set {
         // 7. Repeat, while index < numEntries,
         while index < obj.borrow().data().full_len() {
             // a. Let e be entries[index].
-            let e = obj.borrow().data().get_index(index).cloned();
+            let e = obj.borrow().data().get_index(index);
 
             // b. Set index to index + 1.
             index += 1;
@@ -505,7 +505,7 @@ impl Set {
                     return Ok(());
                 }
 
-                let value = set.get_index(index).cloned();
+                let value = set.get_index(index);
                 // A tombstone left by a `delete` is not a value to hand out.
                 index += 1;
                 value
@@ -618,7 +618,7 @@ impl Set {
             // c. Repeat, while index < thisSize,
             while index < this_size {
                 // i. Let e be O.[[SetData]][index].
-                let e = this.borrow().data().get_index(index).cloned();
+                let e = this.borrow().data().get_index(index);
 
                 // ii. Set index to index + 1.
                 index += 1;
@@ -708,7 +708,7 @@ impl Set {
         // 7. Repeat, while index < thisSize,
         while index < this_size {
             // a. Let e be O.[[SetData]][index].
-            let e = this.borrow().data().get_index(index).cloned();
+            let e = this.borrow().data().get_index(index);
 
             // b. Set index to index + 1.
             index += 1;
@@ -958,7 +958,7 @@ impl Set {
             // c. Repeat, while index < thisSize,
             while index < this_size {
                 // i. Let e be O.[[SetData]][index].
-                let e = this.borrow().data().get_index(index).cloned();
+                let e = this.borrow().data().get_index(index);
                 // ii. Set index to index + 1.
                 index += 1;
 
@@ -1061,7 +1061,7 @@ impl Set {
             //  c. Repeat, while index < thisSize,
             while index < this_size {
                 // i. Let e be resultSetData[index].
-                let e = result_set.get_index(index).cloned();
+                let e = result_set.get_index(index);
 
                 // ii. If e is not empty, then
                 if let Some(e) = e {

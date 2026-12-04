@@ -851,7 +851,7 @@ pub(crate) fn accepted(
         1,
         |_, args, (server, socket): &(boa_engine::heap::HeapVal, boa_engine::heap::HeapVal), cx| {
             tcp::emit(
-                server.as_js_value(),
+                &server.to_js_value(),
                 "tlsClientError",
                 &[arg(args, 0), socket.to_js_value()],
                 cx,

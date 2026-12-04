@@ -68,7 +68,7 @@ impl Filter {
                             };
 
                             // iii. Let selected be Completion(Call(predicate, undefined, « value, 𝔽(counter) »)).
-                            let selected = match predicate.as_js_object().call(
+                            let selected = match predicate.to_js_object().call(
                                 &JsValue::undefined(),
                                 &[value.clone(), counter.into()],
                                 context,

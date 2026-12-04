@@ -101,7 +101,7 @@ impl FlatMap {
                             };
 
                             let mapped_value = if_abrupt_close_iterator!(
-                                mapper.as_js_object().call(
+                                mapper.to_js_object().call(
                                     &JsValue::undefined(),
                                     &[value, counter.into()],
                                     context

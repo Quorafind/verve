@@ -14,7 +14,7 @@ use std::fmt::Debug;
 
 use boa_gc::{Finalize, Trace};
 
-use crate::{JsObject, property::PropertyKey};
+use crate::property::PropertyKey;
 
 use self::{
     shared_shape::{TransitionKey, WeakSharedShape},
@@ -75,11 +75,17 @@ pub struct Shape {
 impl Default for Shape {
     #[inline]
     fn default() -> Self {
-        UniqueShape::default().into()
+        let mut heap = boa_heap::Heap::new();
+        Self::default_in(&mut heap)
     }
 }
 
 impl Shape {
+    /// Creates an empty unique [`Shape`] allocated in `heap`.
+    #[inline]
+    pub(crate) fn default_in(heap: &mut boa_heap::Heap) -> Self {
+        UniqueShape::default_in(heap).into()
+    }
     /// The max transition count of a [`SharedShape`] from the root node,
     /// before the shape will be converted into a [`UniqueShape`]
     ///
@@ -118,12 +124,16 @@ impl Shape {
     /// Create an insert property transitions returning the new transitioned [`Shape`].
     ///
     /// NOTE: This assumes that there is no property with the given key!
-    pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
+    pub(crate) fn insert_property_transition(
+        &self,
+        key: TransitionKey,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         match &self.inner {
             Inner::Shared(shape) => {
-                let shape = shape.insert_property_transition(key);
+                let shape = shape.insert_property_transition(key, heap);
                 if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
-                    return shape.to_unique().into();
+                    return shape.to_unique(heap).into();
                 }
                 shape.into()
             }
@@ -138,13 +148,14 @@ impl Shape {
     pub(crate) fn change_attributes_transition(
         &self,
         key: TransitionKey,
+        heap: &mut boa_heap::Heap,
     ) -> ChangeTransition<Self> {
         match &self.inner {
             Inner::Shared(shape) => {
-                let change_transition = shape.change_attributes_transition(key);
+                let change_transition = shape.change_attributes_transition(key, heap);
                 let shape =
                     if change_transition.shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
-                        change_transition.shape.to_unique().into()
+                        change_transition.shape.to_unique(heap).into()
                     } else {
                         change_transition.shape.into()
                     };
@@ -153,43 +164,51 @@ impl Shape {
                     action: change_transition.action,
                 }
             }
-            Inner::Unique(shape) => shape.change_attributes_transition(&key),
+            Inner::Unique(shape) => shape.change_attributes_transition(&key, heap),
         }
     }
 
     /// Remove a property property from the [`Shape`] returning the new transitioned [`Shape`].
     ///
     /// NOTE: This assumes that there already is a property with the given key!
-    pub(crate) fn remove_property_transition(&self, key: &PropertyKey) -> Self {
+    pub(crate) fn remove_property_transition(
+        &self,
+        key: &PropertyKey,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         match &self.inner {
             Inner::Shared(shape) => {
-                let shape = shape.remove_property_transition(key);
+                let shape = shape.remove_property_transition(key, heap);
                 if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
-                    return shape.to_unique().into();
+                    return shape.to_unique(heap).into();
                 }
                 shape.into()
             }
-            Inner::Unique(shape) => shape.remove_property_transition(key).into(),
+            Inner::Unique(shape) => shape.remove_property_transition(key, heap).into(),
         }
     }
 
     /// Create a prototype transitions returning the new transitioned [`Shape`].
-    pub(crate) fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
+    pub(crate) fn change_prototype_transition(
+        &self,
+        prototype: JsPrototype,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         match &self.inner {
             Inner::Shared(shape) => {
-                let shape = shape.change_prototype_transition(prototype);
+                let shape = shape.change_prototype_transition(prototype, heap);
                 if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
-                    return shape.to_unique().into();
+                    return shape.to_unique(heap).into();
                 }
                 shape.into()
             }
-            Inner::Unique(shape) => shape.change_prototype_transition(prototype).into(),
+            Inner::Unique(shape) => shape.change_prototype_transition(prototype, heap).into(),
         }
     }
 
     /// The prototype of a shared shape, without cloning it (`None` for a unique shape, whose
     /// prototype can be changed in place and has to be read through its cell).
-    pub(crate) fn shared_prototype(&self) -> Option<&JsObject> {
+    pub(crate) fn shared_prototype(&self) -> Option<&crate::heap::HeapObj> {
         match &self.inner {
             Inner::Shared(shape) => shape.prototype_ref(),
             Inner::Unique(_) => None,

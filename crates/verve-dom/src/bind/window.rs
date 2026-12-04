@@ -646,7 +646,7 @@ const FRAME_FUNCTIONS: &[Method] = &[
                 set(&deadline, "timeRemaining", remaining, cx)?;
                 verve::call(
                     cx,
-                    callback.as_js_value(),
+                    &callback.to_js_value(),
                     &JsValue::undefined(),
                     &[deadline.into()],
                 )

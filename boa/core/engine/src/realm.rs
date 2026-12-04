@@ -98,21 +98,24 @@ impl Realm {
         let global_this = hooks
             .create_global_this_in(&intrinsics, heap)
             .unwrap_or_else(|| global_object.clone());
-        let environment = HeapBox::new(DeclarativeEnvironment::global());
+        let environment = HeapBox::new_in(DeclarativeEnvironment::global(), heap);
         let scope = Scope::new_global();
 
         let realm = Self {
-            inner: HeapBox::new(Inner {
-                intrinsics,
-                environment,
-                scope,
-                global_object: HeapObj::from_js_object(global_object),
-                global_this: HeapObj::from_js_object(global_this),
-                template_map: HeapRefCell::default(),
-                loaded_modules: HeapRefCell::default(),
-                host_classes: HeapRefCell::default(),
-                host_defined: HeapRefCell::default(),
-            }),
+            inner: HeapBox::new_in(
+                Inner {
+                    intrinsics,
+                    environment,
+                    scope,
+                    global_object: HeapObj::from_js_object(global_object),
+                    global_this: HeapObj::from_js_object(global_this),
+                    template_map: HeapRefCell::default(),
+                    loaded_modules: HeapRefCell::default(),
+                    host_classes: HeapRefCell::default(),
+                    host_defined: HeapRefCell::default(),
+                },
+                heap,
+            ),
         };
 
         realm.initialize(heap);
@@ -184,12 +187,12 @@ impl Realm {
         &self.inner.scope
     }
 
-    pub(crate) fn global_object(&self) -> &JsObject {
-        self.inner.global_object.as_js_object()
+    pub(crate) fn global_object(&self) -> JsObject {
+        self.inner.global_object.to_js_object()
     }
 
-    pub(crate) fn global_this(&self) -> &JsObject {
-        self.inner.global_this.as_js_object()
+    pub(crate) fn global_this(&self) -> JsObject {
+        self.inner.global_this.to_js_object()
     }
 
     pub(crate) fn loaded_modules(&self) -> &GcRefCell<FxHashMap<JsString, Module>> {

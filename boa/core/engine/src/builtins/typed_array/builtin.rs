@@ -1830,7 +1830,7 @@ impl BuiltinTypedArray {
                 subslice.clone(context)?
             };
 
-            src_buf_obj = BufferObject::Buffer(s);
+            src_buf_obj = BufferObject::from_buffer(s);
 
             // d. Let srcByteIndex be 0.
             0
@@ -2794,7 +2794,7 @@ impl BuiltinTypedArray {
         // 10. Return O.
         Ok(TypedArray::new(
             // 6. Set O.[[ViewedArrayBuffer]] to data.
-            BufferObject::Buffer(data),
+            BufferObject::from_buffer(data),
             T::ERASED,
             // 8. Set O.[[ByteOffset]] to 0.
             0,
@@ -3020,7 +3020,7 @@ impl BuiltinTypedArray {
             &context.root_shape,
             proto,
             TypedArray::new(
-                BufferObject::Buffer(new_buffer),
+                BufferObject::from_buffer(new_buffer),
                 element_type,
                 0,
                 Some(byte_length),

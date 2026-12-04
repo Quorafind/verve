@@ -202,14 +202,14 @@ const XHR_METHODS: &[Method] = &[
             cx,
             "response",
             0,
-            |_, args, xhr: &HeapVal, cx| answered(xhr.as_js_value(), &arg(args, 0), cx),
+            |_, args, xhr: &HeapVal, cx| answered(&xhr.to_js_value(), &arg(args, 0), cx),
             HeapVal::from_js_value(this.clone()),
         );
         let on_error = closure(
             cx,
             "error",
             0,
-            |_, _, xhr: &HeapVal, cx| failed(xhr.as_js_value(), "error", cx),
+            |_, _, xhr: &HeapVal, cx| failed(&xhr.to_js_value(), "error", cx),
             HeapVal::from_js_value(this.clone()),
         );
         call_method(&promise, "then", &[on_response.into(), on_error.into()], cx)?;
@@ -288,14 +288,14 @@ fn answered(xhr: &JsValue, response: &JsValue, context: &mut Context) -> JsResul
         context,
         "body",
         0,
-        |_, args, xhr: &HeapVal, cx| loaded(xhr.as_js_value(), &arg(args, 0), cx),
+        |_, args, xhr: &HeapVal, cx| loaded(&xhr.to_js_value(), &arg(args, 0), cx),
         HeapVal::from_js_value(xhr.clone()),
     );
     let on_error = closure(
         context,
         "error",
         0,
-        |_, _, xhr: &HeapVal, cx| failed(xhr.as_js_value(), "error", cx),
+        |_, _, xhr: &HeapVal, cx| failed(&xhr.to_js_value(), "error", cx),
         HeapVal::from_js_value(xhr.clone()),
     );
     call_method(&body, "then", &[on_body.into(), on_error.into()], context)?;

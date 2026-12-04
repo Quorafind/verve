@@ -93,11 +93,13 @@ pub unsafe extern "C" fn napi_wrap(
         let id = NapiEnv::object_id(&obj);
         {
             let wraps = e.wraps.borrow();
-            if let Some(existing) = wraps.get(&id)
-                && existing
-                    .weak
-                    .upgrade()
-                    .is_some_and(|w| JsObject::equals(&w, &obj))
+            if let Some(bucket) = wraps.get(&id)
+                && bucket.iter().any(|existing| {
+                    existing
+                        .weak
+                        .upgrade()
+                        .is_some_and(|w| JsObject::equals(&w, &obj))
+                })
             {
                 return napi_invalid_arg;
             }
@@ -105,14 +107,14 @@ pub unsafe extern "C" fn napi_wrap(
         let finalizer_id = finalize_cb
             .is_some()
             .then(|| e.register_finalizer(&obj, native_object, finalize_hint, finalize_cb, true));
-        e.wraps.borrow_mut().insert(
-            id,
-            WrapEntry {
-                weak: obj.downgrade(),
-                data: native_object,
-                finalizer_id,
-            },
-        );
+        let mut wraps = e.wraps.borrow_mut();
+        let bucket = wraps.entry(id).or_default();
+        bucket.retain(|entry| entry.weak.upgrade().is_some());
+        bucket.push(WrapEntry {
+            weak: obj.downgrade(),
+            data: native_object,
+            finalizer_id,
+        });
         if !result.is_null() {
             let r = e.create_ref(obj.into(), 0);
             // SAFETY: checked non-null.
@@ -133,12 +135,14 @@ pub unsafe extern "C" fn napi_unwrap(
             return e.last_error.borrow().error_code.max(napi_invalid_arg);
         };
         let id = NapiEnv::object_id(&obj);
-        let found = e.wraps.borrow().get(&id).and_then(|entry| {
-            entry
-                .weak
-                .upgrade()
-                .filter(|w| JsObject::equals(w, &obj))
-                .map(|_| entry.data)
+        let found = e.wraps.borrow().get(&id).and_then(|bucket| {
+            bucket.iter().find_map(|entry| {
+                entry
+                    .weak
+                    .upgrade()
+                    .filter(|w| JsObject::equals(w, &obj))
+                    .map(|_| entry.data)
+            })
         });
         let Some(ptr) = found else {
             return napi_invalid_arg;
@@ -161,13 +165,23 @@ pub unsafe extern "C" fn napi_remove_wrap(
         let id = NapiEnv::object_id(&obj);
         let removed = {
             let mut wraps = e.wraps.borrow_mut();
-            let matches = wraps.get(&id).is_some_and(|entry| {
-                entry
-                    .weak
-                    .upgrade()
-                    .is_some_and(|w| JsObject::equals(&w, &obj))
-            });
-            if matches { wraps.remove(&id) } else { None }
+            let mut removed = None;
+            let mut empty = false;
+            if let Some(bucket) = wraps.get_mut(&id) {
+                if let Some(pos) = bucket.iter().position(|entry| {
+                    entry
+                        .weak
+                        .upgrade()
+                        .is_some_and(|w| JsObject::equals(&w, &obj))
+                }) {
+                    removed = Some(bucket.swap_remove(pos));
+                }
+                empty = bucket.is_empty();
+            }
+            if empty {
+                wraps.remove(&id);
+            }
+            removed
         };
         let Some(entry) = removed else {
             return napi_invalid_arg;
@@ -401,23 +415,22 @@ pub unsafe extern "C" fn napi_type_tag_object(
         };
         let id = NapiEnv::object_id(&obj);
         let mut tags = e.type_tags.borrow_mut();
-        if let Some(existing) = tags.get(&id)
-            && existing
+        let bucket = tags.entry(id).or_default();
+        bucket.retain(|entry| entry.weak.upgrade().is_some());
+        if bucket.iter().any(|existing| {
+            existing
                 .weak
                 .upgrade()
                 .is_some_and(|w| JsObject::equals(&w, &obj))
-        {
+        }) {
             return napi_invalid_arg;
         }
         // SAFETY: checked non-null; `napi_type_tag` is `Copy`.
         let tag = unsafe { *type_tag };
-        tags.insert(
-            id,
-            TypeTagEntry {
-                weak: obj.downgrade(),
-                tag,
-            },
-        );
+        bucket.push(TypeTagEntry {
+            weak: obj.downgrade(),
+            tag,
+        });
         napi_ok
     })
 }
@@ -439,12 +452,14 @@ pub unsafe extern "C" fn napi_check_object_type_tag(
         // SAFETY: checked non-null.
         let want = unsafe { *type_tag };
         let id = NapiEnv::object_id(&obj);
-        let matched = e.type_tags.borrow().get(&id).is_some_and(|entry| {
-            entry
-                .weak
-                .upgrade()
-                .is_some_and(|w| JsObject::equals(&w, &obj))
-                && entry.tag == want
+        let matched = e.type_tags.borrow().get(&id).is_some_and(|bucket| {
+            bucket.iter().any(|entry| {
+                entry
+                    .weak
+                    .upgrade()
+                    .is_some_and(|w| JsObject::equals(&w, &obj))
+                    && entry.tag == want
+            })
         });
         // SAFETY: `write_out` checks null before writing.
         unsafe { write_out(result, matched) }

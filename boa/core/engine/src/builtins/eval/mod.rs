@@ -27,7 +27,6 @@ use boa_ast::{
     operations::{ContainsSymbol, contains, contains_arguments},
     scope::Scope,
 };
-use boa_gc::Gc;
 use boa_parser::{Parser, Source};
 
 use super::{BuiltInBuilder, IntrinsicObject};
@@ -152,9 +151,8 @@ impl Eval {
             //     b. If thisEnvRec is a Function Environment Record, then
             Some(function_env) if direct => {
                 // i. Let F be thisEnvRec.[[FunctionObject]].
-                let function_object = function_env
-                    .slots()
-                    .function_object()
+                let func_obj = function_env.slots().function_object();
+                let function_object = func_obj
                     .downcast_ref::<OrdinaryFunction>()
                     .js_expect("must be function object")?;
 
@@ -278,6 +276,7 @@ impl Eval {
         let source_text = SourceText::new(source);
         let spanned_source_text = SpannedSourceText::new_source_only(source_text);
 
+        let (interner, heap) = context.interner_and_heap_mut();
         let mut compiler = ByteCompiler::new(
             js_string!("<eval>"),
             body.strict(),
@@ -286,7 +285,8 @@ impl Eval {
             lexical_scope.clone(),
             false,
             false,
-            context.interner_mut(),
+            interner,
+            heap,
             in_with,
             spanned_source_text,
             // TODO: Could give more information from previous shadow stack.
@@ -324,7 +324,8 @@ impl Eval {
 
         compiler.compile_statement_list(body.statements(), true, false);
 
-        let code_block = Gc::new(compiler.finish());
+        let code_block =
+            crate::heap::HeapBox::new_in(compiler.finish(), &mut context.heap).into_gc();
 
         // Strict calls don't need extensions, since all strict eval calls push a new
         // function environment before evaluating.
@@ -349,11 +350,14 @@ impl Eval {
         // in `eval_declaration_instantiation` get their proper
         // environment stack.
         {
-            let frame = context.vm.frame_mut();
-            let global = frame.realm.environment();
-            frame
-                .environments
-                .push_lexical(lexical_scope.num_bindings_non_local(), global);
+            let ctx: &mut Context = context;
+            let frame = ctx.vm.frame_mut();
+            let global = frame.realm.environment().clone();
+            frame.environments.push_lexical(
+                lexical_scope.num_bindings_non_local(),
+                &global,
+                &mut ctx.heap,
+            );
         }
 
         context

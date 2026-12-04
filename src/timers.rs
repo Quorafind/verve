@@ -213,7 +213,7 @@ fn aborted(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     crate::clear_timer(context, *id);
-    let error = abort_error(signal.as_js_value(), context)?;
+    let error = abort_error(&signal.to_js_value(), context)?;
     resolvers.reject(error, context)?;
     Ok(JsValue::undefined())
 }
@@ -268,7 +268,7 @@ fn interval_tick(
     iterator: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let iterator = iterator.as_js_object();
+    let iterator = &iterator.to_js_object();
     let waiting =
         crate::native::list_of(&iterator.get(js_string!("__waiting"), context)?, context)?;
     let value = iterator.get(js_string!("__value"), context)?;

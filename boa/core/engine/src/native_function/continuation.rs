@@ -1,8 +1,9 @@
 use std::ops::ControlFlow;
 
-use boa_gc::{Finalize, Gc, Trace};
+use boa_gc::{Finalize, Trace};
 
-use crate::{Context, JsError, JsResult, JsValue, heap::HeapBox, vm::CompletionRecord};
+use super::DeferredBox;
+use crate::{Context, JsError, JsResult, JsValue, vm::CompletionRecord};
 
 /// Utility trait to make it easy to break from a coroutine using the `?` operator.
 pub(crate) trait CoroutineBranch<T> {
@@ -71,8 +72,9 @@ where
 /// API, but note that passing closures implicitly capturing traceable types could cause
 /// **Undefined Behaviour**.
 #[derive(Clone, Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
 pub(crate) struct NativeCoroutine {
-    inner: HeapBox<dyn TraceableCoroutine>,
+    inner: DeferredBox<dyn TraceableCoroutine>,
 }
 
 impl std::fmt::Debug for NativeCoroutine {
@@ -105,19 +107,19 @@ impl NativeCoroutine {
         F: Fn(CompletionRecord, &T, &mut Context) -> CoroutineState + 'static,
         T: Trace + 'static,
     {
-        // Hopefully, this unsafe operation will be replaced by the `CoerceUnsized` API in the
-        // future: https://github.com/rust-lang/rust/issues/18598
-        let ptr = Gc::into_raw(Gc::new(Coroutine {
+        let boxed: Box<dyn TraceableCoroutine> = Box::new(Coroutine {
             f: closure,
             captures,
-        }));
-        // SAFETY: The pointer returned by `into_raw` is only used to coerce to a trait object,
-        // meaning this is safe.
-        unsafe {
-            Self {
-                inner: HeapBox::from_gc(Gc::from_raw(ptr)),
-            }
+        });
+        Self {
+            inner: DeferredBox::pending(boxed),
         }
+    }
+
+    /// Materializes a pending coroutine into `heap` as a fixed-size [`HeapBox`].
+    #[inline]
+    pub(crate) fn materialize_in(&mut self, heap: &mut boa_heap::Heap) {
+        self.inner.materialize_in(heap);
     }
 
     /// Calls this `NativeCoroutine`, forwarding the arguments to the corresponding function.
@@ -127,6 +129,6 @@ impl NativeCoroutine {
         completion: CompletionRecord,
         context: &mut Context,
     ) -> CoroutineState {
-        self.inner.call(completion, context)
+        self.inner.as_inner().call(completion, context)
     }
 }

@@ -2423,7 +2423,7 @@ fn deprecate(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
         &crate::print(&name),
         0,
         |this, args, (f, message, code, state): &(HeapVal, HeapVal, HeapVal, HeapObj), cx| {
-            let state = state.as_js_object();
+            let state = &state.to_js_object();
             if !state.get(js_string!("warned"), cx)?.to_boolean() {
                 state.set(js_string!("warned"), true, false, cx)?;
                 let process = crate::native::global(cx, "process")?;

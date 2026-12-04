@@ -470,7 +470,7 @@ impl RegExp {
                 .templates()
                 .regexp_without_proto()
                 .clone();
-            template.set_prototype(prototype);
+            template.set_prototype(prototype, &mut context.heap);
             template.create_in(regexp, vec![0.into()], &mut context.heap)
         } else {
             context
@@ -2462,8 +2462,12 @@ const FLAG_GETTERS: [NativeFunctionPointer; 8] = [
 ];
 
 #[inline]
-fn is_native_fn(val: &JsValue, expected: NativeFunctionPointer, realm: &Realm) -> bool {
-    let Some(obj) = val.as_object() else {
+fn is_native_fn(
+    val: &crate::heap::HeapVal,
+    expected: NativeFunctionPointer,
+    realm: &Realm,
+) -> bool {
+    let Some(obj) = val.as_heap_object() else {
         return false;
     };
     let Some(native) = obj.downcast_ref::<NativeFunctionObject>() else {
@@ -2568,7 +2572,7 @@ fn check_proto_storage(
     if check_exec
         && !storage
             .get(slots.exec_slot as usize)
-            .is_some_and(|v| is_native_fn(v.as_js_value(), RegExp::exec, realm))
+            .is_some_and(|v| is_native_fn(v, RegExp::exec, realm))
     {
         return false;
     }
@@ -2576,14 +2580,14 @@ fn check_proto_storage(
         if matches!(mode, ProtoCheck::Full)
             && !storage
                 .get(slots.flags_slot as usize)
-                .is_some_and(|v| is_native_fn(v.as_js_value(), RegExp::get_flags, realm))
+                .is_some_and(|v| is_native_fn(v, RegExp::get_flags, realm))
         {
             return false;
         }
         for (slot_idx, expected) in slots.flag_slots.into_iter().zip(FLAG_GETTERS) {
             if !storage
                 .get(slot_idx as usize)
-                .is_some_and(|v| is_native_fn(v.as_js_value(), expected, realm))
+                .is_some_and(|v| is_native_fn(v, expected, realm))
             {
                 return false;
             }
@@ -2630,13 +2634,7 @@ fn fast_regexp_for_exec(
         if !shape.is_shared() || shape.to_addr_usize() != template_shape.to_addr_usize() {
             return None;
         }
-        rx_ref
-            .properties()
-            .storage
-            .first()?
-            .as_js_value()
-            .as_i32()?
-            .max(0) as usize
+        rx_ref.properties().storage.first()?.as_i32()?.max(0) as usize
     };
     if !proto_is_untouched(mode, context) {
         return None;

@@ -1061,7 +1061,7 @@ fn answer(
                 (bool, HeapVal, String, String),
             ),
              cx| {
-                let request = request.as_js_object();
+                let request = &request.to_js_object();
                 let tx = (*tx >= 0.).then_some(*tx as u32);
                 request.set(js_string!("readyState"), js_string!("done"), false, cx)?;
                 if *ok {
@@ -1220,9 +1220,9 @@ fn abort(context: &mut Context, tx: u32) -> JsResult<()> {
         context,
         NativeFunction::from_copy_closure_with_captures(
             |_, _, (object, open_request): &(HeapObj, Option<HeapObj>), cx| {
-                fire(object.as_js_object(), "abort", &[], cx);
+                fire(&object.to_js_object(), "abort", &[], cx);
                 if let Some(request) = open_request {
-                    let request = request.as_js_object();
+                    let request = &request.to_js_object();
                     let error = dom_exception(cx, "AbortError", "The version change was aborted.");
                     request.set(js_string!("error"), error, false, cx)?;
                     fire(request, "error", &[], cx);
@@ -1309,7 +1309,7 @@ fn open(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
         context,
         NativeFunction::from_copy_closure_with_captures(
             |_, _, (request, tx, old, new): &(HeapObj, f64, f64, f64), cx| {
-                let request = request.as_js_object();
+                let request = &request.to_js_object();
                 let tx = *tx as u32;
                 request.set(js_string!("readyState"), js_string!("done"), false, cx)?;
                 fire(

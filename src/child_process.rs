@@ -262,7 +262,7 @@ fn pipe_socket(child: &JsObject, io: Io, flow: Flow, context: &mut Context) -> J
         "",
         0,
         |_, _, child: &HeapObj, cx| {
-            let child = child.as_js_object();
+            let child = &child.to_js_object();
             count_open(child, -1, cx)?;
             maybe_close(child, cx)?;
             Ok(JsValue::undefined())
@@ -306,7 +306,7 @@ fn fail(
         "",
         0,
         |_, _, (child, failure, errno): &(HeapObj, HeapVal, f64), cx| {
-            let child = child.as_js_object();
+            let child = &child.to_js_object();
             let this: JsValue = child.clone().into();
             child.set(js_string!("exitCode"), *errno, false, cx)?;
             invoke(
@@ -366,7 +366,7 @@ fn watch_limits(child: &JsObject, behavior: &Behavior, context: &mut Context) ->
             "",
             0,
             |_, _, (child, signal, kill): &(HeapObj, HeapObj, i32), cx| {
-                abort(child.as_js_object(), signal.as_js_object(), *kill, cx)
+                abort(&child.to_js_object(), &signal.to_js_object(), *kill, cx)
             },
             (
                 HeapObj::from(child.clone()),

@@ -225,12 +225,12 @@ impl StoredResolvingFunctions {
         }
     }
 
-    pub(crate) const fn resolve(&self) -> &JsObject {
-        self.resolve.as_js_object()
+    pub(crate) fn resolve(&self) -> JsObject {
+        self.resolve.to_js_object()
     }
 
-    pub(crate) const fn reject(&self) -> &JsObject {
-        self.reject.as_js_object()
+    pub(crate) fn reject(&self) -> JsObject {
+        self.reject.to_js_object()
     }
 }
 
@@ -253,11 +253,11 @@ impl StoredPromiseCapability {
         }
     }
 
-    pub(crate) const fn resolve(&self) -> &JsObject {
+    pub(crate) fn resolve(&self) -> JsObject {
         self.functions.resolve()
     }
 
-    pub(crate) const fn reject(&self) -> &JsObject {
+    pub(crate) fn reject(&self) -> JsObject {
         self.functions.reject()
     }
 }
@@ -316,10 +316,13 @@ impl PromiseCapability {
 
         // 2. NOTE: C is assumed to be a constructor function that supports the parameter conventions of the Promise constructor (see 27.2.3.1).
         // 3. Let promiseCapability be the PromiseCapability Record { [[Promise]]: undefined, [[Resolve]]: undefined, [[Reject]]: undefined }.
-        let promise_capability = HeapBox::new(HeapRefCell::new(RejectResolve {
-            reject: HeapVal::undefined(),
-            resolve: HeapVal::undefined(),
-        }));
+        let promise_capability = HeapBox::new_in(
+            HeapRefCell::new(RejectResolve {
+                reject: HeapVal::undefined(),
+                resolve: HeapVal::undefined(),
+            }),
+            &mut context.heap,
+        );
 
         // 4. Let executorClosure be a new Abstract Closure with parameters (resolve, reject) that captures promiseCapability and performs the following steps when called:
         // 5. Let executor be CreateBuiltinFunction(executorClosure, 2, "", « »).
@@ -329,14 +332,14 @@ impl PromiseCapability {
                 |_this, args: &[JsValue], captures, _| {
                     let mut promise_capability = captures.borrow_mut();
                     // a. If promiseCapability.[[Resolve]] is not undefined, throw a TypeError exception.
-                    if !promise_capability.resolve.as_js_value().is_undefined() {
+                    if !promise_capability.resolve.is_undefined() {
                         return Err(JsNativeError::typ()
                             .with_message("promiseCapability.[[Resolve]] is not undefined")
                             .into());
                     }
 
                     // b. If promiseCapability.[[Reject]] is not undefined, throw a TypeError exception.
-                    if !promise_capability.reject.as_js_value().is_undefined() {
+                    if !promise_capability.reject.is_undefined() {
                         return Err(JsNativeError::typ()
                             .with_message("promiseCapability.[[Reject]] is not undefined")
                             .into());
@@ -734,7 +737,7 @@ impl Promise {
         }
 
         // 1. Let values be a new empty List.
-        let values = HeapBox::new(HeapRefCell::new(Vec::new()));
+        let values = HeapBox::new_in(HeapRefCell::new(Vec::new()), &mut context.heap);
 
         // 2. Let remainingElementsCount be the Record { [[Value]]: 1 }.
         let remaining_elements_count = Rc::new(Cell::new(1));
@@ -802,7 +805,7 @@ impl Promise {
                             );
 
                             // b. Return ? Call(promiseCapability.[[Resolve]], undefined, « valuesArray »).
-                            return captures.capability_resolve.as_js_object().call(
+                            return captures.capability_resolve.to_js_object().call(
                                 &JsValue::undefined(),
                                 &[values_array.into()],
                                 context,
@@ -958,7 +961,7 @@ impl Promise {
         }
 
         // 1. Let values be a new empty List.
-        let values = HeapBox::new(HeapRefCell::new(Vec::new()));
+        let values = HeapBox::new_in(HeapRefCell::new(Vec::new()), &mut context.heap);
 
         // 2. Let remainingElementsCount be the Record { [[Value]]: 1 }.
         let remaining_elements_count = Rc::new(Cell::new(1));
@@ -1051,7 +1054,7 @@ impl Promise {
                             );
 
                             // b. Return ? Call(promiseCapability.[[Resolve]], undefined, « valuesArray »).
-                            return captures.capability.as_js_object().call(
+                            return captures.capability.to_js_object().call(
                                 &JsValue::undefined(),
                                 &[values_array.into()],
                                 context,
@@ -1150,7 +1153,7 @@ impl Promise {
                             );
 
                             // b. Return ? Call(promiseCapability.[[Resolve]], undefined, « valuesArray »).
-                            return captures.capability.as_js_object().call(
+                            return captures.capability.to_js_object().call(
                                 &JsValue::undefined(),
                                 &[values_array.into()],
                                 context,
@@ -1345,7 +1348,7 @@ impl Promise {
         let keys = Rc::new(RefCell::new(Vec::new()));
 
         // 3. Let values be a new empty List.
-        let values = HeapBox::new(HeapRefCell::new(Vec::new()));
+        let values = HeapBox::new_in(HeapRefCell::new(Vec::new()), &mut context.heap);
 
         // 4. Let remainingElementsCount be the Record { [[Value]]: 1 }.
         let remaining_elements_count = Rc::new(Cell::new(1));
@@ -1381,7 +1384,7 @@ impl Promise {
 
                 // vi. Let onFulfilled be a new Abstract Closure...
                 let on_fulfilled = FunctionObjectBuilder::new(
-                    context.realm(),
+                    context.vm.realm(),
                     NativeFunction::from_copy_closure_with_captures(
                         |_, args, captures, context| {
                             // 1. If alreadyCalled.[[Value]] is true, return undefined.
@@ -1434,7 +1437,7 @@ impl Promise {
                                     context,
                                 );
                                 // b. Return ? Call(resultCapability.[[Resolve]], undefined, « result »).
-                                return captures.capability.as_js_object().call(
+                                return captures.capability.to_js_object().call(
                                     &JsValue::undefined(),
                                     &[result.into()],
                                     context,
@@ -1460,7 +1463,7 @@ impl Promise {
                 .name("")
                 .length(1)
                 .constructor(false)
-                .build();
+                .build_in(&mut context.heap);
 
                 // vii-viii. Build onRejected
                 let on_rejected = if variant == KeyedVariant::All {
@@ -1512,7 +1515,7 @@ impl Promise {
                                         &captures.values.borrow(),
                                         context,
                                     );
-                                    return captures.capability.as_js_object().call(
+                                    return captures.capability.to_js_object().call(
                                         &JsValue::undefined(),
                                         &[result.into()],
                                         context,
@@ -1666,7 +1669,7 @@ impl Promise {
         }
 
         // 1. Let errors be a new empty List.
-        let errors = HeapBox::new(HeapRefCell::new(Vec::new()));
+        let errors = HeapBox::new_in(HeapRefCell::new(Vec::new()), &mut context.heap);
 
         // 2. Let remainingElementsCount be the Record { [[Value]]: 1 }.
         let remaining_elements_count = Rc::new(Cell::new(1));
@@ -1738,7 +1741,7 @@ impl Promise {
                             .with_message("no promise in Promise.any was fulfilled.");
 
                             // c. Return ? Call(promiseCapability.[[Reject]], undefined, « error »).
-                            return captures.capability_reject.as_js_object().call(
+                            return captures.capability_reject.to_js_object().call(
                                 &JsValue::undefined(),
                                 &[error.into_opaque(context).into()],
                                 context,
@@ -2140,7 +2143,7 @@ impl Promise {
                     let value = args.get_or_undefined(0);
 
                     // i. Let result be ? Call(onFinally, undefined).
-                    let result = captures.on_finally.as_js_object().call(
+                    let result = captures.on_finally.to_js_object().call(
                         &JsValue::undefined(),
                         &[],
                         context,
@@ -2148,7 +2151,7 @@ impl Promise {
 
                     // ii. Let promise be ? PromiseResolve(C, result).
                     let promise =
-                        Self::promise_resolve(captures.c.as_js_object(), result, context)?;
+                        Self::promise_resolve(&captures.c.to_js_object(), result, context)?;
 
                     // iii. Let returnValue be a new Abstract Closure with no parameters that captures value and performs the following steps when called:
                     let return_value = FunctionObjectBuilder::new(
@@ -2197,7 +2200,7 @@ impl Promise {
                     let reason = args.get_or_undefined(0);
 
                     // i. Let result be ? Call(onFinally, undefined).
-                    let result = captures.on_finally.as_js_object().call(
+                    let result = captures.on_finally.to_js_object().call(
                         &JsValue::undefined(),
                         &[],
                         context,
@@ -2205,7 +2208,7 @@ impl Promise {
 
                     // ii. Let promise be ? PromiseResolve(C, result).
                     let promise =
-                        Self::promise_resolve(captures.c.as_js_object(), result, context)?;
+                        Self::promise_resolve(&captures.c.to_js_object(), result, context)?;
 
                     // iii. Let throwReason be a new Abstract Closure with no parameters that captures reason and performs the following steps when called:
                     let throw_reason = FunctionObjectBuilder::new(
@@ -2584,7 +2587,10 @@ impl Promise {
         // 1. Let alreadyResolved be the Record { [[Value]]: false }.
         // 5. Set resolve.[[Promise]] to promise.
         // 6. Set resolve.[[AlreadyResolved]] to alreadyResolved.
-        let promise = HeapBox::new(Cell::new(Some(HeapObj::from_js_object(promise.clone()))));
+        let promise = HeapBox::new_in(
+            Cell::new(Some(HeapObj::from_js_object(promise.clone()))),
+            &mut context.heap,
+        );
 
         // 2. Let stepsResolve be the algorithm steps defined in Promise Resolve Functions.
         // 3. Let lengthResolve be the number of non-optional parameters of the function definition in Promise Resolve Functions.

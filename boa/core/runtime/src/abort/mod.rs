@@ -174,8 +174,7 @@ impl JsAbortSignal {
         {
             let listeners = self.listeners.borrow();
             if listeners.iter().any(|listener| {
-                listener.event_type == event_type
-                    && JsObject::equals(listener.callback.as_js_object(), &callback)
+                listener.event_type == event_type && listener.callback.equals_js_object(&callback)
             }) {
                 return;
             }
@@ -188,8 +187,7 @@ impl JsAbortSignal {
 
     fn remove_event_listener(&self, event_type: JsString, callback: JsFunction) {
         self.listeners.borrow_mut().retain(|listener| {
-            listener.event_type != event_type
-                || !JsObject::equals(listener.callback.as_js_object(), &callback)
+            listener.event_type != event_type || !listener.callback.equals_js_object(&callback)
         });
     }
 }
@@ -219,7 +217,7 @@ impl JsAbortController {
     fn abort(&self, reason: Option<JsValue>, context: &mut Context) -> JsResult<()> {
         let abort_reason = reason.unwrap_or_else(|| make_abort_error(context));
 
-        let Some(signal) = self.signal.as_js_object().downcast_ref::<JsAbortSignal>() else {
+        let Some(signal) = self.signal.downcast_ref::<JsAbortSignal>() else {
             return Err(js_error!(TypeError: "AbortController: invalid signal object"));
         };
         signal.signal_abort(abort_reason, context)

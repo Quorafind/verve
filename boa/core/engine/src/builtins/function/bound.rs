@@ -32,7 +32,7 @@ impl JsData for BoundFunction {
             ..ORDINARY_INTERNAL_METHODS
         };
 
-        if self.target_function.as_js_object().is_constructor() {
+        if self.target_function.is_constructor() {
             &CONSTRUCTOR_METHODS
         } else {
             &FUNCTION_METHODS
@@ -79,16 +79,16 @@ impl BoundFunction {
         .upcast())
     }
 
-    /// Get a reference to the bound function's this.
+    /// Get the bound function's `this` value.
     #[must_use]
-    pub const fn this(&self) -> &JsValue {
-        self.this.as_js_value()
+    pub fn this(&self) -> JsValue {
+        self.this.to_js_value()
     }
 
-    /// Get a reference to the bound function's target function.
+    /// Get the bound function's target function.
     #[must_use]
-    pub const fn target_function(&self) -> &JsObject {
-        self.target_function.as_js_object()
+    pub fn target_function(&self) -> JsObject {
+        self.target_function.to_js_object()
     }
 
     /// Get the bound function's args.
@@ -126,7 +126,7 @@ fn bound_function_exotic_call(
     context
         .vm
         .stack
-        .calling_convention_set_this(argument_count, bound_this.clone());
+        .calling_convention_set_this(argument_count, bound_this);
 
     // 3. Let boundArgs be F.[[BoundArguments]].
     let bound_args = bound_function.args();

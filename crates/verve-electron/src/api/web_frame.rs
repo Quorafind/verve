@@ -263,13 +263,12 @@ fn answer(
         "",
         1,
         |_, args, pending: &PendingExecute, cx| {
-            let callback = pending.callback.as_js_value();
             let outcome = match bridge_value(&arg(args, 0), pending.from, pending.to, cx) {
                 Ok(value) => {
-                    if callback.is_callable() {
+                    if pending.callback.is_callable() {
                         verve::call(
                             cx,
-                            callback,
+                            &pending.callback.to_js_value(),
                             &JsValue::undefined(),
                             std::slice::from_ref(&value),
                         )?;
@@ -279,8 +278,8 @@ fn answer(
                 Err(error) => Err(error.into_opaque(cx).unwrap_or_default()),
             };
             let (settler, value) = match outcome {
-                Ok(value) => (pending.resolve.as_js_object(), value),
-                Err(reason) => (pending.reject.as_js_object(), reason),
+                Ok(value) => (pending.resolve.to_js_object(), value),
+                Err(reason) => (pending.reject.to_js_object(), reason),
             };
             settler.call(&JsValue::undefined(), &[value], cx)?;
             Ok(JsValue::undefined())
@@ -302,7 +301,7 @@ fn answer(
                 .with_message(SCRIPT_FAILED)
                 .into_opaque(cx);
             reject
-                .as_js_object()
+                .to_js_object()
                 .call(&JsValue::undefined(), &[error.into()], cx)?;
             Ok(JsValue::undefined())
         },

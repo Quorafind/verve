@@ -2364,7 +2364,7 @@ fn maker(
     let build = |name: &str, ctor: bool, cx: &mut Context| -> JsObject {
         let f = boa_engine::NativeFunction::from_copy_closure_with_captures(
             move |_, args, proto: &HeapObj, cx| {
-                make(&JsValue::undefined(), args, proto.as_js_object(), cx)
+                make(&JsValue::undefined(), args, &proto.to_js_object(), cx)
             },
             HeapObj::from(prototype.clone()),
         );

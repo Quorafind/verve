@@ -11,6 +11,7 @@ use crate::{
     environments::{DeclarativeEnvironment, EnvironmentStack},
     heap::{HeapBox, HeapObj, HeapRefCell},
     js_string,
+    native_function::DeferredBox,
     object::JsPromise,
     vm::{ActiveRunnable, CallFrame, CodeBlock, source_info::SourcePath},
 };
@@ -53,8 +54,9 @@ where
 /// API, but note that passing closures implicitly capturing traceable types could cause
 /// **Undefined Behaviour**.
 #[derive(Clone, Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
 pub struct SyntheticModuleInitializer {
-    inner: HeapBox<dyn TraceableCallback>,
+    inner: DeferredBox<dyn TraceableCallback>,
 }
 
 impl std::fmt::Debug for SyntheticModuleInitializer {
@@ -118,26 +120,25 @@ impl SyntheticModuleInitializer {
         F: Fn(&SyntheticModule, &T, &mut Context) -> JsResult<()> + 'static,
         T: Trace + 'static,
     {
-        // Hopefully, this unsafe operation will be replaced by the `CoerceUnsized` API in the
-        // future: https://github.com/rust-lang/rust/issues/18598
-        let ptr = Gc::into_raw(Gc::new(Callback {
+        let boxed: Box<dyn TraceableCallback> = Box::new(Callback {
             f: closure,
             captures,
-        }));
-
-        // SAFETY: The pointer returned by `into_raw` is only used to coerce to a trait object,
-        // meaning this is safe.
-        unsafe {
-            Self {
-                inner: HeapBox::from_gc(Gc::from_raw(ptr)),
-            }
+        });
+        Self {
+            inner: DeferredBox::pending(boxed),
         }
+    }
+
+    /// Materializes a pending callback into `heap` as a fixed-size [`HeapBox`].
+    #[inline]
+    pub(crate) fn materialize_in(&mut self, heap: &mut boa_heap::Heap) {
+        self.inner.materialize_in(heap);
     }
 
     /// Calls this `SyntheticModuleInitializer`, forwarding the arguments to the corresponding function.
     #[inline]
     pub(crate) fn call(&self, module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
-        self.inner.call(module, context)
+        self.inner.as_inner().call(module, context)
     }
 }
 
@@ -309,6 +310,7 @@ impl SyntheticModule {
 
         // TODO: A bit of a hack to be able to pass the currently active runnable without an
         // available codeblock to execute.
+        let (interner, heap) = context.interner_and_heap_mut();
         let compiler = ByteCompiler::new(
             js_string!("<synthetic>"),
             true,
@@ -317,7 +319,8 @@ impl SyntheticModule {
             module_scope.clone(),
             false,
             false,
-            context.interner_mut(),
+            interner,
+            heap,
             false,
             // A synthetic module does not contain `SourceText`
             SpannedSourceText::new_empty(),
@@ -336,10 +339,10 @@ impl SyntheticModule {
 
         module_scope.escape_all_bindings();
 
-        let cb = HeapBox::new(compiler.finish());
+        let cb = HeapBox::new_in(compiler.finish(), &mut context.heap);
 
         let mut envs = EnvironmentStack::new();
-        envs.push_module(module_scope);
+        envs.push_module(module_scope, &mut context.heap);
 
         for locator in exports {
             //     b. Perform ! env.InitializeBinding(exportName, undefined).

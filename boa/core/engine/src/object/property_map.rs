@@ -550,13 +550,35 @@ impl PropertyMap {
         }
     }
 
+    /// Creates an empty [`PropertyMap`] with a unique shape allocated in `heap`.
+    #[must_use]
+    #[inline]
+    pub(crate) fn default_in(heap: &mut boa_heap::Heap) -> Self {
+        Self {
+            indexed_properties: IndexedProperties::default(),
+            shape: Shape::default_in(heap),
+            storage: Vec::default(),
+        }
+    }
+
     /// Construct a [`PropertyMap`] with the given prototype with a unique [`Shape`].
     #[must_use]
     #[inline]
     pub fn from_prototype_unique_shape(prototype: JsPrototype) -> Self {
+        let mut heap = boa_heap::Heap::new();
+        Self::from_prototype_unique_shape_in(prototype, &mut heap)
+    }
+
+    /// Construct a [`PropertyMap`] in `heap` with the given prototype and a unique [`Shape`].
+    #[must_use]
+    #[inline]
+    pub fn from_prototype_unique_shape_in(
+        prototype: JsPrototype,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         Self {
             indexed_properties: IndexedProperties::default(),
-            shape: UniqueShape::new(prototype, PropertyTableInner::default()).into(),
+            shape: UniqueShape::new(prototype, PropertyTableInner::default(), heap).into(),
             storage: Vec::default(),
         }
     }
@@ -568,7 +590,21 @@ impl PropertyMap {
         root_shape: &RootShape,
         prototype: JsPrototype,
     ) -> Self {
-        let shape = root_shape.shape().change_prototype_transition(prototype);
+        let mut heap = boa_heap::Heap::new();
+        Self::from_prototype_with_shared_shape_in(root_shape, prototype, &mut heap)
+    }
+
+    /// Construct a [`PropertyMap`] in `heap` with the given prototype and a shared [`Shape`].
+    #[must_use]
+    #[inline]
+    pub fn from_prototype_with_shared_shape_in(
+        root_shape: &RootShape,
+        prototype: JsPrototype,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
+        let shape = root_shape
+            .shape()
+            .change_prototype_transition(prototype, heap);
         Self {
             indexed_properties: IndexedProperties::default(),
             shape: shape.into(),
@@ -635,8 +671,19 @@ impl PropertyMap {
 
     /// Insert the given property descriptor with the given key [`PropertyMap`].
     pub fn insert(&mut self, key: &PropertyKey, property: PropertyDescriptor) -> bool {
+        let mut heap = boa_heap::Heap::new();
+        self.insert_in(key, property, &mut heap)
+    }
+
+    /// Insert the given property descriptor with the given key into [`PropertyMap`] using `heap`.
+    pub fn insert_in(
+        &mut self,
+        key: &PropertyKey,
+        property: PropertyDescriptor,
+        heap: &mut boa_heap::Heap,
+    ) -> bool {
         let mut dummy_slot = Slot::new();
-        self.insert_with_slot(key, property, &mut dummy_slot)
+        self.insert_with_slot(key, property, &mut dummy_slot, heap)
     }
 
     /// Insert the given property descriptor with the given key [`PropertyMap`].
@@ -645,6 +692,7 @@ impl PropertyMap {
         key: &PropertyKey,
         property: PropertyDescriptor,
         out_slot: &mut Slot,
+        heap: &mut boa_heap::Heap,
     ) -> bool {
         if let PropertyKey::Index(index) = key {
             return self.indexed_properties.insert(index.get(), property);
@@ -660,7 +708,7 @@ impl PropertyMap {
                     property_key: key.clone(),
                     attributes,
                 };
-                let transition = self.shape.change_attributes_transition(key);
+                let transition = self.shape.change_attributes_transition(key, heap);
                 self.shape = transition.shape;
                 match transition.action {
                     ChangeTransitionAction::Nothing => {}
@@ -706,7 +754,7 @@ impl PropertyMap {
             property_key: key.clone(),
             attributes,
         };
-        self.shape = self.shape.insert_property_transition(transition_key);
+        self.shape = self.shape.insert_property_transition(transition_key, heap);
 
         // Make Sure that if we are inserting, it has the correct slot index.
         debug_assert_eq!(
@@ -747,6 +795,12 @@ impl PropertyMap {
 
     /// Remove the property with the given key from the [`PropertyMap`].
     pub fn remove(&mut self, key: &PropertyKey) -> bool {
+        let mut heap = boa_heap::Heap::new();
+        self.remove_in(key, &mut heap)
+    }
+
+    /// Remove the property with the given key from the [`PropertyMap`] using `heap`.
+    pub fn remove_in(&mut self, key: &PropertyKey, heap: &mut boa_heap::Heap) -> bool {
         if let PropertyKey::Index(index) = key {
             return self.indexed_properties.remove(index.get());
         }
@@ -757,7 +811,7 @@ impl PropertyMap {
             }
             self.storage.remove(slot.index as usize);
 
-            self.shape = self.shape.remove_property_transition(key);
+            self.shape = self.shape.remove_property_transition(key, heap);
             return true;
         }
 

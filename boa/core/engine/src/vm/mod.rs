@@ -15,7 +15,7 @@ use crate::{
     vm::opcode::{OPCODE_HANDLERS, OPCODE_HANDLERS_BUDGET},
     vm::shadow_stack::ErrorStack,
 };
-use boa_gc::{Finalize, Gc, Trace, custom_trace};
+use boa_gc::{Finalize, Trace, custom_trace};
 use shadow_stack::ShadowStack;
 use std::{future::Future, ops::ControlFlow, path::Path, pin::Pin, task};
 
@@ -500,11 +500,12 @@ impl ActiveRunnable {
 }
 
 impl Vm {
-    /// Creates a new virtual machine.
-    pub(crate) fn new(realm: Realm) -> Self {
+    /// Creates a new virtual machine in `heap`.
+    pub(crate) fn new_in(realm: Realm, heap: &mut boa_heap::Heap) -> Self {
         let mut frames = Vec::with_capacity(16);
         frames.push(CallFrame::new(
-            Gc::new(CodeBlock::new(JsString::default(), 0, true)),
+            crate::heap::HeapBox::new_in(CodeBlock::new(JsString::default(), 0, true), heap)
+                .into_gc(),
             None,
             EnvironmentStack::new(),
             realm,

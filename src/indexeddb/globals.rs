@@ -27,7 +27,7 @@ pub(super) fn install_factory_and_events(context: &mut Context) -> JsResult<()> 
             |_, args, (event_ctor, prototype): &(HeapObj, HeapObj), cx| {
                 let kind = arg_text(args, 0, cx)?;
                 let init = arg(args, 1);
-                let ev = event_ctor.as_js_object().construct(
+                let ev = event_ctor.to_js_object().construct(
                     &[js_text(&kind), init.clone()],
                     None,
                     cx,

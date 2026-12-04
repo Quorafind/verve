@@ -432,7 +432,7 @@ fn delete_compacts_once_tombstones_outnumber_the_entries() {
     // it left nine tombstones, in 49 slots for the 40 entries that remain.
     assert_eq!(map.len(), 40);
     assert_eq!(map.full_len(), 49);
-    assert_eq!(map.get(&JsValue::new(60)), Some(&60));
+    assert_eq!(map.get(&JsValue::new(60)), Some(60));
 }
 
 /// An iterator that runs to its end has to give the lock back: it takes the lock out of itself and

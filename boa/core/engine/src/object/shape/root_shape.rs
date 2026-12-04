@@ -13,13 +13,21 @@ pub struct RootShape {
 impl Default for RootShape {
     #[inline]
     fn default() -> Self {
-        Self {
-            shape: SharedShape::root(),
-        }
+        let mut heap = boa_heap::Heap::new();
+        Self::new_in(&mut heap)
     }
 }
 
 impl RootShape {
+    /// Creates a new [`RootShape`] allocated in `heap`.
+    #[inline]
+    #[must_use]
+    pub fn new_in(heap: &mut boa_heap::Heap) -> Self {
+        Self {
+            shape: SharedShape::root_in(heap),
+        }
+    }
+
     /// Gets the inner [`SharedShape`].
     #[must_use]
     pub const fn shape(&self) -> &SharedShape {

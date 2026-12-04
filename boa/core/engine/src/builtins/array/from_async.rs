@@ -4,14 +4,12 @@ use super::Array;
 use crate::builtins::AsyncFromSyncIterator;
 use crate::builtins::iterable::IteratorRecord;
 use crate::builtins::promise::StoredResolvingFunctions;
-use crate::error::PanicError;
+use crate::error::{PanicError, StoredError};
 use crate::heap::{HeapObj, HeapVal};
 use crate::native_function::{CoroutineBranch, CoroutineState, NativeCoroutine};
 use crate::object::{JsFunction, JsPromise};
 use crate::vm::CompletionRecord;
-use crate::{
-    Context, JsArgs, JsError, JsExpect, JsNativeError, JsResult, JsSymbol, JsValue, js_string,
-};
+use crate::{Context, JsArgs, JsExpect, JsNativeError, JsResult, JsSymbol, JsValue, js_string};
 use std::cell::Cell;
 
 impl Array {
@@ -234,14 +232,14 @@ enum AsyncIteratorStateMachine {
         a: HeapObj,
         k: u64,
         iterator_record: IteratorRecord,
-        mapped_value: Option<Result<HeapVal, JsError>>,
+        mapped_value: Option<Result<HeapVal, StoredError>>,
     },
     AsyncIteratorCloseStart {
-        err: JsError,
+        err: StoredError,
         iterator: HeapObj,
     },
     AsyncIteratorCloseEnd {
-        err: JsError,
+        err: StoredError,
     },
 }
 
@@ -288,13 +286,15 @@ fn from_async_iterator(
                     // a. Let error be ThrowCompletion(a newly created TypeError object).
                     // b. Return ? AsyncIteratorClose(iteratorRecord, error).
                     sm = AsyncIteratorStateMachine::AsyncIteratorCloseStart {
-                        err: JsNativeError::typ()
-                            .with_message(
-                                "Array.fromAsync: \
-                                            reached the maximum number of elements in an array \
-                                            (2^53 - 1)",
-                            )
-                            .into(),
+                        err: StoredError::from_js_error(
+                            JsNativeError::typ()
+                                .with_message(
+                                    "Array.fromAsync: \
+                                                reached the maximum number of elements in an array \
+                                                (2^53 - 1)",
+                                )
+                                .into(),
+                        ),
                         iterator: HeapObj::from_js_object(iterator_record.iterator().clone()),
                     };
                 }
@@ -319,7 +319,7 @@ fn from_async_iterator(
                     // 7. If done is true,
                     if iterator_record.done() {
                         // a. Perform ? Set(A, "length", 𝔽(k), true).
-                        a.as_js_object()
+                        a.to_js_object()
                             .set(js_string!("length"), k, true, context)
                             .branch()?;
 
@@ -349,8 +349,8 @@ fn from_async_iterator(
                         // a. Let mappedValue be Call(mapfn, thisArg, « nextValue, 𝔽(k) »).
                         // b. IfAbruptCloseAsyncIterator(mappedValue, iteratorRecord).
                         // https://tc39.es/proposal-array-from-async/#sec-ifabruptcloseasynciterator
-                        let mapped_value = match mapfn.as_js_object().call(
-                            global_state.this_arg.as_js_value(),
+                        let mapped_value = match mapfn.to_js_object().call(
+                            &global_state.this_arg.to_js_value(),
                             &[next_value, k.into()],
                             context,
                         ) {
@@ -359,7 +359,7 @@ fn from_async_iterator(
                                 // a. Perform ? AsyncIteratorClose(iteratorRecord, value).
                                 // b. Return value.
                                 sm = AsyncIteratorStateMachine::AsyncIteratorCloseStart {
-                                    err,
+                                    err: StoredError::from_js_error(err),
                                     iterator: HeapObj::from_js_object(
                                         iterator_record.iterator().clone(),
                                     ),
@@ -412,32 +412,34 @@ fn from_async_iterator(
 
                     // d. IfAbruptCloseAsyncIterator(mappedValue, iteratorRecord).
                     // https://tc39.es/proposal-array-from-async/#sec-ifabruptcloseasynciterator
-                    let mapped_value =
-                        match mapped_value.map_or(result, |res| res.map(HeapVal::into_js_value)) {
-                            // 1. If value is an abrupt completion, then
-                            Err(err) => {
-                                // a. Perform ? AsyncIteratorClose(iteratorRecord, value).
-                                // b. Return value.
-                                sm = AsyncIteratorStateMachine::AsyncIteratorCloseStart {
-                                    err,
-                                    iterator: HeapObj::from_js_object(
-                                        iterator_record.iterator().clone(),
-                                    ),
-                                };
-                                continue;
-                            }
-                            // 2. Else if value is a Completion Record, set value to value.[[Value]].
-                            Ok(value) => value,
-                        };
+                    let mapped_value = match mapped_value.map_or(result, |res| {
+                        res.map(HeapVal::into_js_value)
+                            .map_err(StoredError::into_js_error)
+                    }) {
+                        // 1. If value is an abrupt completion, then
+                        Err(err) => {
+                            // a. Perform ? AsyncIteratorClose(iteratorRecord, value).
+                            // b. Return value.
+                            sm = AsyncIteratorStateMachine::AsyncIteratorCloseStart {
+                                err: StoredError::from_js_error(err),
+                                iterator: HeapObj::from_js_object(
+                                    iterator_record.iterator().clone(),
+                                ),
+                            };
+                            continue;
+                        }
+                        // 2. Else if value is a Completion Record, set value to value.[[Value]].
+                        Ok(value) => value,
+                    };
 
                     // 11. Let defineStatus be CreateDataPropertyOrThrow(A, Pk, mappedValue).
                     sm = if let Err(err) =
-                        a.as_js_object()
+                        a.to_js_object()
                             .create_data_property_or_throw(k, mapped_value, context)
                     {
                         // 12. If defineStatus is an abrupt completion, return ? AsyncIteratorClose(iteratorRecord, defineStatus).
                         AsyncIteratorStateMachine::AsyncIteratorCloseStart {
-                            err,
+                            err: StoredError::from_js_error(err),
                             iterator: HeapObj::from_js_object(iterator_record.iterator().clone()),
                         }
                     } else {
@@ -463,15 +465,15 @@ fn from_async_iterator(
                     //     d. If innerResult is a normal completion, set innerResult to Completion(Await(innerResult.[[Value]])).
                     // 5. If completion is a throw completion, return ? completion.
                     let Ok(Some(ret)) = iterator
-                        .as_js_object()
+                        .to_js_object()
                         .get_method(js_string!("return"), context)
                     else {
-                        return CoroutineState::Break(Err(err));
+                        return CoroutineState::Break(Err(err.into_js_error()));
                     };
 
                     let Ok(value) = ret.call(&iterator.into_js_object().into(), &[], context)
                     else {
-                        return CoroutineState::Break(Err(err));
+                        return CoroutineState::Break(Err(err.into_js_error()));
                     };
 
                     state_machine.set(Some(AsyncIteratorStateMachine::AsyncIteratorCloseEnd {
@@ -482,7 +484,7 @@ fn from_async_iterator(
                 AsyncIteratorStateMachine::AsyncIteratorCloseEnd { err } => {
                     // Awaited `innerResult.[[Value]]`.
                     // Only need to return the original error.
-                    return CoroutineState::Break(Err(err));
+                    return CoroutineState::Break(Err(err.into_js_error()));
                 }
             }
         }
@@ -560,7 +562,7 @@ fn from_array_like(
                     // vii. Repeat, while k < len,
                     if k >= len {
                         // viii. Perform ? Set(A, "length", 𝔽(len), true).
-                        a.as_js_object()
+                        a.to_js_object()
                             .set(js_string!("length"), len, true, context)
                             .branch()?;
 
@@ -586,7 +588,7 @@ fn from_array_like(
 
                     // 1. Let Pk be ! ToString(𝔽(k)).
                     // 2. Let kValue be ? Get(arrayLike, Pk).
-                    let k_value = array_like.as_js_object().get(k, context).branch()?;
+                    let k_value = array_like.to_js_object().get(k, context).branch()?;
                     state_machine.set(Some(ArrayLikeStateMachine::LoopContinue {
                         array_like,
                         a,
@@ -614,9 +616,9 @@ fn from_array_like(
                     if let Some(mapfn) = &global_state.mapfn {
                         // a. Let mappedValue be ? Call(mapfn, thisArg, « kValue, 𝔽(k) »).
                         let mapped_value = mapfn
-                            .as_js_object()
+                            .to_js_object()
                             .call(
-                                global_state.this_arg.as_js_value(),
+                                &global_state.this_arg.to_js_value(),
                                 &[k_value, k.into()],
                                 context,
                             )
@@ -657,7 +659,7 @@ fn from_array_like(
                     let mapped_value = mapped_value.map_or(result, HeapVal::into_js_value);
 
                     // 6. Perform ? CreateDataPropertyOrThrow(A, Pk, mappedValue).
-                    a.as_js_object()
+                    a.to_js_object()
                         .create_data_property_or_throw(k, mapped_value, context)
                         .branch()?;
 

@@ -90,7 +90,7 @@ impl Concat {
 
                             // i. Let iter be ? Call(iterable.[[OpenMethod]], iterable.[[Iterable]]).
                             let iter = open_method
-                                .as_js_object()
+                                .into_js_object()
                                 .call(&iterable.into_js_object().into(), &[], context)
                                 .branch()?;
                             let Some(iter) = iter.as_object() else {

@@ -583,7 +583,7 @@ impl AsyncGenerator {
             context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, generator, context| {
-                    let generator = generator.as_js_object();
+                    let generator = generator.to_js_object();
                     // a. Assert: generator.[[AsyncGeneratorState]] is draining-queue.
                     assert_eq!(
                         generator.borrow().data().state,
@@ -594,10 +594,10 @@ impl AsyncGenerator {
                     let result = Ok(args.get_or_undefined(0).clone());
 
                     // c. Perform AsyncGeneratorCompleteStep(generator, result, true).
-                    Self::complete_step(generator, result, true, None, context)?;
+                    Self::complete_step(&generator, result, true, None, context)?;
 
                     // d. Perform AsyncGeneratorDrainQueue(generator).
-                    Self::drain_queue(generator, context)?;
+                    Self::drain_queue(&generator, context)?;
 
                     // e. Return undefined.
                     Ok(JsValue::undefined())
@@ -615,7 +615,7 @@ impl AsyncGenerator {
             context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, generator, context| {
-                    let generator = generator.as_js_object();
+                    let generator = generator.to_js_object();
                     // a. Assert: generator.[[AsyncGeneratorState]] is draining-queue.
                     assert_eq!(
                         generator.borrow().data().state,
@@ -626,10 +626,10 @@ impl AsyncGenerator {
                     let result = Err(JsError::from_opaque(args.get_or_undefined(0).clone()));
 
                     // c. Perform AsyncGeneratorCompleteStep(generator, result, true).
-                    Self::complete_step(generator, result, true, None, context)?;
+                    Self::complete_step(&generator, result, true, None, context)?;
 
                     // d. Perform AsyncGeneratorDrainQueue(generator).
-                    Self::drain_queue(generator, context)?;
+                    Self::drain_queue(&generator, context)?;
 
                     // e. Return undefined.
                     Ok(JsValue::undefined())

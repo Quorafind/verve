@@ -155,20 +155,6 @@ impl JsObject {
         Self::with_object_proto(intrinsics)
     }
 
-    /// Creates a new `JsObject` from its inner object and its vtable.
-    pub(crate) fn from_object_and_vtable<T: NativeObject>(
-        object: Object<T>,
-        vtable: &'static InternalObjectMethods,
-    ) -> Self {
-        let inner = Gc::new(VTableObject {
-            vtable,
-            identity_hash: Cell::new(0),
-            object: GcRefCell::new(object),
-        });
-
-        JsObject { inner }.upcast()
-    }
-
     /// Creates a new `JsObject` in `heap` from its inner object and its vtable.
     pub(crate) fn from_object_and_vtable_in<T: NativeObject>(
         object: Object<T>,
@@ -306,7 +292,7 @@ impl JsObject {
     pub fn from_proto_and_data_in<O: Into<Option<Self>>, T: NativeObject>(
         prototype: O,
         data: T,
-        _heap: &mut boa_heap::Heap,
+        heap: &mut boa_heap::Heap,
     ) -> Self {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
@@ -314,7 +300,7 @@ impl JsObject {
             identity_hash: Cell::new(0),
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
-                properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
+                properties: PropertyMap::from_prototype_unique_shape_in(prototype.into(), heap),
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
@@ -332,7 +318,7 @@ impl JsObject {
         root_shape: &RootShape,
         prototype: O,
         data: T,
-        _heap: &mut boa_heap::Heap,
+        heap: &mut boa_heap::Heap,
     ) -> JsObject<T> {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
@@ -340,9 +326,10 @@ impl JsObject {
             identity_hash: Cell::new(0),
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
-                properties: PropertyMap::from_prototype_with_shared_shape(
+                properties: PropertyMap::from_prototype_with_shared_shape_in(
                     root_shape,
                     prototype.into(),
+                    heap,
                 ),
                 extensible: true,
                 private_elements: ThinVec::new(),
@@ -912,10 +899,10 @@ Cannot both specify accessors and a value or writable attribute",
     #[inline]
     pub(crate) fn into_buffer_object(self) -> Result<BufferObject, JsObject> {
         match self.downcast::<ArrayBuffer>() {
-            Ok(buffer) => Ok(BufferObject::Buffer(buffer)),
+            Ok(buffer) => Ok(BufferObject::from_buffer(buffer)),
             Err(object) => object
                 .downcast::<SharedArrayBuffer>()
-                .map(BufferObject::SharedBuffer),
+                .map(BufferObject::from_shared_buffer),
         }
     }
 }
@@ -1110,6 +1097,14 @@ impl<T: NativeObject> JsObject<T> {
         self.borrow_mut().set_prototype(prototype)
     }
 
+    /// Sets the prototype of this object, allocating any new shape in `heap`.
+    #[inline]
+    #[track_caller]
+    #[allow(clippy::must_use_candidate)]
+    pub fn set_prototype_in(&self, prototype: JsPrototype, heap: &mut boa_heap::Heap) -> bool {
+        self.borrow_mut().set_prototype_in(prototype, heap)
+    }
+
     /// Helper function for property insertion.
     #[track_caller]
     pub(crate) fn insert<K, P>(&self, key: K, property: P) -> bool
@@ -1118,6 +1113,16 @@ impl<T: NativeObject> JsObject<T> {
         P: Into<PropertyDescriptor>,
     {
         self.borrow_mut().insert(key, property)
+    }
+
+    /// Helper function for property insertion allocating shapes in `heap`.
+    #[track_caller]
+    pub(crate) fn insert_in<K, P>(&self, key: K, property: P, heap: &mut boa_heap::Heap) -> bool
+    where
+        K: Into<PropertyKey>,
+        P: Into<PropertyDescriptor>,
+    {
+        self.borrow_mut().insert_in(key, property, heap)
     }
 
     /// Inserts a field in the object `properties` without checking if it's writable.
@@ -1130,6 +1135,15 @@ impl<T: NativeObject> JsObject<T> {
         P: Into<PropertyDescriptor>,
     {
         self.insert(key.into(), property)
+    }
+
+    /// Inserts a field in the object `properties` using `heap` without checking if it's writable.
+    pub fn insert_property_in<K, P>(&self, key: K, property: P, heap: &mut boa_heap::Heap) -> bool
+    where
+        K: Into<PropertyKey>,
+        P: Into<PropertyDescriptor>,
+    {
+        self.insert_in(key.into(), property, heap)
     }
 
     /// It determines if Object is a callable function with a `[[Call]]` internal method.
@@ -1270,7 +1284,7 @@ impl<T: NativeObject> JsObject<T> {
         root_shape: &RootShape,
         prototype: O,
         data: T,
-        _heap: &mut boa_heap::Heap,
+        heap: &mut boa_heap::Heap,
     ) -> Self {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
@@ -1278,9 +1292,10 @@ impl<T: NativeObject> JsObject<T> {
             identity_hash: Cell::new(0),
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
-                properties: PropertyMap::from_prototype_with_shared_shape(
+                properties: PropertyMap::from_prototype_with_shared_shape_in(
                     root_shape,
                     prototype.into(),
+                    heap,
                 ),
                 extensible: true,
                 private_elements: ThinVec::new(),
@@ -1327,7 +1342,7 @@ impl<T: NativeObject> JsObject<T> {
     pub fn new_unique_in<O: Into<Option<JsObject>>>(
         prototype: O,
         data: T,
-        _heap: &mut boa_heap::Heap,
+        heap: &mut boa_heap::Heap,
     ) -> Self {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
@@ -1335,7 +1350,7 @@ impl<T: NativeObject> JsObject<T> {
             identity_hash: Cell::new(0),
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
-                properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
+                properties: PropertyMap::from_prototype_unique_shape_in(prototype.into(), heap),
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),

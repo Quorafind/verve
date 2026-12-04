@@ -31,6 +31,7 @@ use crate::{
     builtins::{Promise, promise::PromiseCapability},
     bytecompiler::{BindingAccessOpcode, ByteCompiler, FunctionSpec, ToJsString},
     environments::{DeclarativeEnvironment, EnvironmentStack},
+    error::StoredError,
     heap::{HeapBox, HeapObj, HeapRefCell},
     job::NativeAsyncJob,
     js_string,
@@ -96,7 +97,7 @@ enum ModuleStatus {
         environment: HeapBox<DeclarativeEnvironment>,
         top_level_capability: Option<PromiseCapability>,
         cycle_root: Module,
-        error: Option<JsError>,
+        error: Option<StoredError>,
     },
 }
 
@@ -177,7 +178,7 @@ impl ModuleStatus {
     }
 
     /// If this module is in the evaluated state, gets its `error` field.
-    const fn evaluation_error(&self) -> Option<&JsError> {
+    const fn evaluation_error(&self) -> Option<&StoredError> {
         match &self {
             Self::Evaluated { error, .. } => error.as_ref(),
             _ => None,
@@ -1227,7 +1228,7 @@ impl SourceTextModule {
                                 environment,
                                 top_level_capability,
                                 cycle_root,
-                                error: Some(err.clone()),
+                                error: Some(StoredError::from_js_error(err.clone())),
                             }
                         },
                         _ => panic!(
@@ -1299,7 +1300,9 @@ impl SourceTextModule {
             }
             //     a. If module.[[EvaluationError]] is empty, return index.
             //     b. Otherwise, return ? module.[[EvaluationError]].
-            ModuleStatus::Evaluated { error, .. } => return error.clone().map_or(Ok(index), Err),
+            ModuleStatus::Evaluated { error, .. } => {
+                return error.as_ref().map_or(Ok(index), |e| Err(e.to_js_error()));
+            }
             ModuleStatus::Linked { .. } => {
                 // 4. Assert: module.[[Status]] is linked.
                 // evaluate a linked module
@@ -1388,7 +1391,7 @@ impl SourceTextModule {
                             // 3. If requiredModule.[[EvaluationError]] is not empty, return ? requiredModule.[[EvaluationError]].
                             ModuleStatus::Evaluated {
                                 error: Some(error), ..
-                            } => return Err(error.clone()),
+                            } => return Err(error.to_js_error()),
                             ModuleStatus::Evaluated { .. } => (cycle_root.clone(), false, None),
                             _ => unreachable!(
                                 "2. Assert: requiredModule.[[Status]] is either evaluating-async or evaluated."
@@ -1682,6 +1685,7 @@ impl SourceTextModule {
     ) -> JsResult<CompiledModule> {
         let env = source.scope().clone();
         let spanned_source_text = SpannedSourceText::new_source_only(source_text.clone());
+        let (interner, heap) = context.interner_and_heap_mut();
         let mut compiler = ByteCompiler::new(
             js_string!("<main>"),
             true,
@@ -1690,7 +1694,8 @@ impl SourceTextModule {
             env.clone(),
             self.code.has_tla,
             false,
-            context.interner_mut(),
+            interner,
+            heap,
             false,
             spanned_source_text,
             self.code.path.clone().into(),
@@ -1789,7 +1794,7 @@ impl SourceTextModule {
 
         compiler.compile_module_item_list(source.items());
 
-        let codeblock = HeapBox::new(compiler.finish());
+        let codeblock = HeapBox::new_in(compiler.finish(), &mut context.heap);
         Ok(CompiledModule {
             scope: env,
             codeblock,
@@ -2002,7 +2007,7 @@ impl SourceTextModule {
 
         // 8. Let moduleContext be a new ECMAScript code execution context.
         let mut envs = EnvironmentStack::new();
-        envs.push_module(env);
+        envs.push_module(env, &mut context.heap);
 
         // 9. Set the Function of moduleContext to null.
         // 10. Assert: module.[[Realm]] is not undefined.
@@ -2406,7 +2411,7 @@ fn async_module_execution_rejected(
                 environment,
                 top_level_capability,
                 cycle_root,
-                error: Some(error.clone()),
+                error: Some(StoredError::from_js_error(error.clone())),
             },
             _ => unreachable!(),
         });

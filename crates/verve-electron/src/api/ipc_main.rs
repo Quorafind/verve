@@ -394,9 +394,12 @@ fn sync_heard(
         return Ok(());
     }
     let event = make_event(Heard::Sync, page, id, context)?;
-    let slot = HeapBox::new(ReplySlot {
-        reply: RefCell::new(Some(reply)),
-    });
+    let slot = HeapBox::new_in(
+        ReplySlot {
+            reply: RefCell::new(Some(reply)),
+        },
+        context.heap_mut(),
+    );
     *state(context)?.last_sync.borrow_mut() = Some(slot.downgrade());
     let setter = native::closure(context, "set returnValue", 1, set_return_value, slot);
     let getter = native::function(context, "get returnValue", 0, |_, _, _| {

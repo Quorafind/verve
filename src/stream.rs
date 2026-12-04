@@ -127,7 +127,7 @@ fn state_closure(
 ) -> JsObject {
     let realm = context.realm().clone();
     let f = NativeFunction::from_copy_closure_with_captures(
-        move |this, args, s: &HeapObj, cx| f(this, args, s.as_js_object(), cx),
+        move |this, args, s: &HeapObj, cx| f(this, args, &s.to_js_object(), cx),
         HeapObj::from(state.clone()),
     );
     FunctionObjectBuilder::new(&realm, f)
@@ -3999,7 +3999,7 @@ fn run_pipeline(
                 "onStreamDone",
                 1,
                 |_, args, (st, is_last): &(HeapObj, bool), cx| {
-                    let st = st.as_js_object();
+                    let st = &st.to_js_object();
                     let error = arg(args, 0);
                     if !error.is_null_or_undefined() {
                         pipeline_finish(st, error, cx)?;

@@ -287,7 +287,8 @@ impl IteratorHelper {
     }
 
     /// Creates a new `IteratorHelper` object.
-    pub(crate) fn create(op: NativeCoroutine, context: &mut Context) -> JsObject {
+    pub(crate) fn create(mut op: NativeCoroutine, context: &mut Context) -> JsObject {
+        op.materialize_in(&mut context.heap);
         // All eager iterators follow the following steps:
         //
         // i. Let result be CreateIteratorFromClosure(

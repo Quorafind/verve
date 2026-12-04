@@ -453,6 +453,12 @@ impl Context {
         &mut self.interner
     }
 
+    /// Splits borrows of the string interner and managed heap.
+    #[inline]
+    pub(crate) fn interner_and_heap_mut(&mut self) -> (&mut Interner, &mut boa_heap::Heap) {
+        (&mut self.interner, &mut self.heap)
+    }
+
     /// Returns the global object.
     #[inline]
     #[must_use]
@@ -1343,12 +1349,12 @@ impl ContextBuilder {
         let mut heap = boa_heap::Heap::new();
         crate::heap_bridge::sync_heap_options(&heap_options, &mut heap);
 
-        let root_shape = RootShape::default();
+        let root_shape = RootShape::new_in(&mut heap);
 
         let host_hooks = self.host_hooks.unwrap_or(Rc::new(DefaultHooks));
         let clock = self.clock.unwrap_or_else(|| Rc::new(StdClock::new()));
         let realm = Realm::create_in(host_hooks.as_ref(), &root_shape, &mut heap)?;
-        let vm = Vm::new(realm);
+        let vm = Vm::new_in(realm, &mut heap);
 
         let module_loader: Rc<dyn DynModuleLoader> = if let Some(loader) = self.module_loader {
             loader

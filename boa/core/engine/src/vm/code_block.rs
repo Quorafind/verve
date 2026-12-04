@@ -241,6 +241,7 @@ impl LazyCode {
         stub: &CodeBlock,
         eager: bool,
         interner: &mut Interner,
+        heap: &mut boa_heap::Heap,
     ) -> Result<HeapBox<CodeBlock>, &'static str> {
         if let Some(code) = self.get() {
             return Ok(code);
@@ -261,8 +262,8 @@ impl LazyCode {
                 .ok_or("a function's code is being made already")?
         };
         let code = match pending {
-            Pending::Ast(function) => function.compile(eager, interner),
-            Pending::Cached(module, index) => HeapBox::new(module.code(index)?),
+            Pending::Ast(function) => function.compile(eager, interner, heap),
+            Pending::Cached(module, index) => HeapBox::new_in(module.code(index, heap)?, heap),
         };
         debug_assert!(
             stub.agrees_with(&code),
@@ -322,20 +323,25 @@ impl CodeBlock {
     pub(crate) fn compiled(
         code: &HeapBox<Self>,
         interner: &mut Interner,
+        heap: &mut boa_heap::Heap,
     ) -> Result<HeapBox<Self>, &'static str> {
         match &code.lazy {
             None => Ok(code.clone()),
-            Some(lazy) => lazy.compile(code, false, interner),
+            Some(lazy) => lazy.compile(code, false, interner, heap),
         }
     }
 
     /// Like [`CodeBlock::compiled`], with the functions nested in the body compiled at once
     /// too; for code being compiled with the interner it was parsed with, so it always can be.
-    pub(crate) fn compiled_eagerly(code: &HeapBox<Self>, interner: &mut Interner) -> HeapBox<Self> {
+    pub(crate) fn compiled_eagerly(
+        code: &HeapBox<Self>,
+        interner: &mut Interner,
+        heap: &mut boa_heap::Heap,
+    ) -> HeapBox<Self> {
         match &code.lazy {
             None => code.clone(),
             Some(lazy) => lazy
-                .compile(code, true, interner)
+                .compile(code, true, interner, heap)
                 .expect("nested functions are compiled with their own interner"),
         }
     }
@@ -343,7 +349,10 @@ impl CodeBlock {
     /// The code that runs for this function without compiling anything: this code block, the
     /// body compiled from it, or the code block read back from a code cache for it, which is
     /// made now if it is not yet. `None` for a function still to compile from its syntax tree.
-    pub(crate) fn read_back(code: &HeapBox<Self>) -> Option<HeapBox<Self>> {
+    pub(crate) fn read_back(
+        code: &HeapBox<Self>,
+        heap: &mut boa_heap::Heap,
+    ) -> Option<HeapBox<Self>> {
         let Some(lazy) = &code.lazy else {
             return Some(code.clone());
         };
@@ -354,7 +363,8 @@ impl CodeBlock {
             return None;
         }
         // Reading back needs no interner: a cached code block holds its strings itself.
-        lazy.compile(code, false, &mut Interner::default()).ok()
+        lazy.compile(code, false, &mut Interner::default(), heap)
+            .ok()
     }
 
     /// This code block, or the body compiled from it if it has been compiled: never compiles.
@@ -1352,7 +1362,7 @@ pub(crate) fn create_function_object(
         )
     };
 
-    template.set_prototype(prototype);
+    template.set_prototype(prototype, &mut context.heap);
 
     let constructor = template.create_in(function, storage, &mut context.heap);
 

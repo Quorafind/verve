@@ -630,7 +630,7 @@ fn require_through(context: &mut Context, node: JsValue, sandboxed: bool) -> JsR
             if *sandboxed && !SANDBOX_MODULES.contains(&name.as_str()) {
                 return Err(native::error(format!("module not found: {name}")));
             }
-            verve::call(cx, node.as_js_value(), &JsValue::undefined(), args)
+            verve::call(cx, &node.to_js_value(), &JsValue::undefined(), args)
         },
         (HeapVal::from_js_value(node.clone()), sandboxed),
     );

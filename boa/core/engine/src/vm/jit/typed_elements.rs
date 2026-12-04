@@ -142,7 +142,7 @@ fn offset(bytes: usize) -> Option<i32> {
 /// A view of 8 bytes at `byte_offset` of a buffer, of the given kind and length.
 fn view(buffer: &JsObject, kind: TypedArrayKind, length: Option<u64>) -> Option<JsObject> {
     let buffer = buffer.clone().downcast::<ArrayBuffer>().ok()?;
-    let data = TypedArray::new(BufferObject::Buffer(buffer), kind, 8, None, length);
+    let data = TypedArray::new(BufferObject::from_buffer(buffer), kind, 8, None, length);
     Some(JsObject::from_proto_and_data(None, data))
 }
 

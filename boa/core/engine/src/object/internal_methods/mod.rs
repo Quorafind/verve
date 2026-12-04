@@ -44,6 +44,12 @@ impl<'ctx> InternalMethodPropertyContext<'ctx> {
     pub(crate) fn slot(&mut self) -> &mut Slot {
         &mut self.slot
     }
+
+    /// Splits borrows of the inline-cache [`Slot`] and the context's [`boa_heap::Heap`].
+    #[inline]
+    pub(crate) fn slot_and_heap_mut(&mut self) -> (&mut Slot, &mut boa_heap::Heap) {
+        (&mut self.slot, &mut self.context.heap)
+    }
 }
 
 impl Deref for InternalMethodPropertyContext<'_> {
@@ -532,7 +538,7 @@ pub(crate) fn ordinary_get_prototype_of(
 pub(crate) fn ordinary_set_prototype_of(
     obj: &JsObject,
     val: JsPrototype,
-    _: &mut Context,
+    context: &mut Context,
 ) -> JsResult<bool> {
     // 1. Assert: Either Type(V) is Object or Type(V) is Null.
     // 2. Let current be O.[[Prototype]].
@@ -573,7 +579,7 @@ pub(crate) fn ordinary_set_prototype_of(
     }
 
     // 9. Set O.[[Prototype]] to V.
-    obj.set_prototype(val);
+    obj.set_prototype_in(val, &mut context.heap);
 
     // 10. Return true.
     Ok(true)
@@ -657,12 +663,13 @@ pub(crate) fn ordinary_define_own_property(
     let extensible = obj.__is_extensible__(context)?;
 
     // 3. Return ValidateAndApplyPropertyDescriptor(O, P, extensible, Desc, current).
+    let (slot, heap) = context.slot_and_heap_mut();
     Ok(validate_and_apply_property_descriptor(
-        Some((obj, key)),
+        Some((obj, key, heap)),
         extensible,
         desc,
         current,
-        context.slot(),
+        slot,
     ))
 }
 
@@ -955,7 +962,7 @@ pub(crate) fn ordinary_delete(
             // 4. If desc.[[Configurable]] is true, then
             Some(desc) if desc.expect_configurable() => {
                 // a. Remove the own property with name P from O.
-                obj.borrow_mut().remove(key);
+                obj.borrow_mut().remove_in(key, &mut context.heap);
                 // b. Return true.
                 true
             }
@@ -1024,7 +1031,7 @@ pub(crate) fn is_compatible_property_descriptor(
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-validateandapplypropertydescriptor
 pub(crate) fn validate_and_apply_property_descriptor(
-    obj_and_key: Option<(&JsObject, &PropertyKey)>,
+    obj_and_key: Option<(&JsObject, &PropertyKey, &mut boa_heap::Heap)>,
     extensible: bool,
     desc: PropertyDescriptor,
     current: Option<PropertyDescriptor>,
@@ -1041,7 +1048,7 @@ pub(crate) fn validate_and_apply_property_descriptor(
 
         // b. Assert: extensible is true.
 
-        if let Some((obj, key)) = obj_and_key {
+        if let Some((obj, key, heap)) = obj_and_key {
             obj.borrow_mut().properties.insert_with_slot(
                 key,
                 // c. If IsGenericDescriptor(Desc) is true or IsDataDescriptor(Desc) is true, then
@@ -1065,6 +1072,7 @@ pub(crate) fn validate_and_apply_property_descriptor(
                     desc.into_accessor_defaulted()
                 },
                 slot,
+                heap,
             );
         }
 
@@ -1157,13 +1165,13 @@ pub(crate) fn validate_and_apply_property_descriptor(
     }
 
     // 9. If O is not undefined, then
-    if let Some((obj, key)) = obj_and_key {
+    if let Some((obj, key, heap)) = obj_and_key {
         // a. For each field of Desc that is present, set the corresponding attribute of the
         // property named P of object O to the value of the field.
         current.fill_with(desc);
         obj.borrow_mut()
             .properties
-            .insert_with_slot(key, current, slot);
+            .insert_with_slot(key, current, slot, heap);
         slot.attributes |= SlotAttributes::FOUND;
     }
 

@@ -62,45 +62,47 @@ pub(crate) struct OrdinaryObject;
 
 /// Applies the pending builder data to the object.
 pub(crate) trait ApplyToObject {
-    fn apply_to(self, object: &JsObject);
+    fn apply_to(self, object: &JsObject, heap: &mut boa_heap::Heap);
 }
 
 impl ApplyToObject for Constructor {
-    fn apply_to(self, object: &JsObject) {
-        object.insert(
+    fn apply_to(self, object: &JsObject, heap: &mut boa_heap::Heap) {
+        object.insert_in(
             PROTOTYPE,
             PropertyDescriptor::builder()
                 .value(self.prototype.clone())
                 .writable(false)
                 .enumerable(false)
                 .configurable(false),
+            heap,
         );
 
         {
             let mut prototype = self.prototype.borrow_mut();
-            prototype.set_prototype(self.inherits);
-            prototype.insert(
+            prototype.set_prototype_in(self.inherits, heap);
+            prototype.insert_in(
                 CONSTRUCTOR,
                 PropertyDescriptor::builder()
                     .value(object.clone())
                     .writable(self.attributes.writable())
                     .enumerable(self.attributes.enumerable())
                     .configurable(self.attributes.configurable()),
+                heap,
             );
         }
     }
 }
 
 impl ApplyToObject for ConstructorNoProto {
-    fn apply_to(self, _: &JsObject) {}
+    fn apply_to(self, _: &JsObject, _: &mut boa_heap::Heap) {}
 }
 
 impl ApplyToObject for OrdinaryFunction {
-    fn apply_to(self, _: &JsObject) {}
+    fn apply_to(self, _: &JsObject, _: &mut boa_heap::Heap) {}
 }
 
 impl<S: ApplyToObject + IsConstructor> ApplyToObject for Callable<S> {
-    fn apply_to(self, object: &JsObject) {
+    fn apply_to(self, object: &JsObject, heap: &mut boa_heap::Heap) {
         {
             let mut function = object
                 .downcast_mut::<NativeFunctionObject>()
@@ -109,29 +111,31 @@ impl<S: ApplyToObject + IsConstructor> ApplyToObject for Callable<S> {
             function.constructor = S::IS_CONSTRUCTOR.then_some(ConstructorKind::Base);
             function.realm = Some(self.realm);
         }
-        object.insert(
+        object.insert_in(
             StaticJsStrings::LENGTH,
             PropertyDescriptor::builder()
                 .value(self.length)
                 .writable(false)
                 .enumerable(false)
                 .configurable(true),
+            heap,
         );
-        object.insert(
+        object.insert_in(
             js_string!("name"),
             PropertyDescriptor::builder()
                 .value(self.name)
                 .writable(false)
                 .enumerable(false)
                 .configurable(true),
+            heap,
         );
 
-        self.kind.apply_to(object);
+        self.kind.apply_to(object, heap);
     }
 }
 
 impl ApplyToObject for OrdinaryObject {
-    fn apply_to(self, _: &JsObject) {}
+    fn apply_to(self, _: &JsObject, _: &mut boa_heap::Heap) {}
 }
 
 /// Builder for creating built-in objects, like `Array`.
@@ -658,13 +662,14 @@ impl<T> BuiltInBuilder<'_, '_, T> {
             .length(length)
             .build();
 
-        self.object.insert(
+        self.object.insert_in(
             binding.binding,
             PropertyDescriptor::builder()
                 .value(function)
                 .writable(true)
                 .enumerable(false)
                 .configurable(true),
+            self.heap,
         );
         self
     }
@@ -680,7 +685,7 @@ impl<T> BuiltInBuilder<'_, '_, T> {
             .writable(attribute.writable())
             .enumerable(attribute.enumerable())
             .configurable(attribute.configurable());
-        self.object.insert(key, property);
+        self.object.insert_in(key, property, self.heap);
         self
     }
 
@@ -709,7 +714,7 @@ impl<T> BuiltInBuilder<'_, '_, T> {
 
         let key = key.into();
 
-        self.object.insert(key, property);
+        self.object.insert_in(key, property, self.heap);
 
         self
     }
@@ -745,9 +750,10 @@ impl<FnTyp> BuiltInBuilder<'_, '_, Callable<FnTyp>> {
 impl BuiltInBuilder<'_, '_, OrdinaryObject> {
     /// Build the builtin object.
     pub(crate) fn build(self) -> JsObject {
-        self.kind.apply_to(&self.object);
+        self.kind.apply_to(&self.object, self.heap);
 
-        self.object.set_prototype(Some(self.prototype));
+        self.object
+            .set_prototype_in(Some(self.prototype), self.heap);
 
         self.object
     }
@@ -756,9 +762,10 @@ impl BuiltInBuilder<'_, '_, OrdinaryObject> {
 impl<FnTyp: ApplyToObject + IsConstructor> BuiltInBuilder<'_, '_, Callable<FnTyp>> {
     /// Build the builtin callable.
     pub(crate) fn build(self) -> JsFunction {
-        self.kind.apply_to(&self.object);
+        self.kind.apply_to(&self.object, self.heap);
 
-        self.object.set_prototype(Some(self.prototype));
+        self.object
+            .set_prototype_in(Some(self.prototype), self.heap);
 
         JsFunction::from_object_unchecked(self.object)
     }

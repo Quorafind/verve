@@ -232,7 +232,7 @@ impl Iterator {
             );
         };
         // 5. Set iterated to ? GetIteratorDirect(O).
-        let iterated = get_iterator_direct(iterated.iterator(), context)?;
+        let iterated = get_iterator_direct(&iterated.iterator(), context)?;
 
         // 6-8 are deferred to `IteratorHelper::create` and `Map::new`.
         let result = IteratorHelper::create(iterator_helper::Map::new(iterated, mapper), context);
@@ -271,7 +271,7 @@ impl Iterator {
         };
 
         // 5. Set iterated to ? GetIteratorDirect(O).
-        let iterated = get_iterator_direct(iterated.iterator(), context)?;
+        let iterated = get_iterator_direct(&iterated.iterator(), context)?;
 
         // 6-8 are deferred to `IteratorHelper::create` and `Filter::new`.
         let result =
@@ -332,7 +332,7 @@ impl Iterator {
         };
 
         // 9. Set iterated to ? GetIteratorDirect(O).
-        let iterated = get_iterator_direct(iterated.iterator(), context)?;
+        let iterated = get_iterator_direct(&iterated.iterator(), context)?;
 
         // 10-12 are deferred to `IteratorHelper::create` and `Take::new`.
         let result =
@@ -392,7 +392,7 @@ impl Iterator {
             }
         };
         // 9. Set iterated to ? GetIteratorDirect(O).
-        let iterated = get_iterator_direct(iterated.iterator(), context)?;
+        let iterated = get_iterator_direct(&iterated.iterator(), context)?;
 
         // 10-12 are deferred to `IteratorHelper::create` and `Drop::new`.
         let result =
@@ -432,7 +432,7 @@ impl Iterator {
         };
 
         // 5. Set iterated to ? GetIteratorDirect(O).
-        let iterated = get_iterator_direct(iterated.iterator(), context)?;
+        let iterated = get_iterator_direct(&iterated.iterator(), context)?;
 
         // 6-8 are deferred to `IteratorHelper::create` and `FlatMap::new`.
         let helper =
@@ -540,7 +540,7 @@ impl Iterator {
         };
 
         // 5. Set iterated to ? GetIteratorDirect(O).
-        let mut iterated = get_iterator_direct(iterated.iterator(), context)?;
+        let mut iterated = get_iterator_direct(&iterated.iterator(), context)?;
 
         let (mut accumulator, mut counter) = if let Some(acc) = args.get(1).cloned() {
             // 7. Else,
@@ -635,7 +635,7 @@ impl Iterator {
         };
 
         // 5. Set iterated to ? GetIteratorDirect(O).
-        let mut iterated = get_iterator_direct(iterated.iterator(), context)?;
+        let mut iterated = get_iterator_direct(&iterated.iterator(), context)?;
 
         // 6. Let counter be 0.
         let mut counter = 0u64;
@@ -691,7 +691,7 @@ impl Iterator {
         };
 
         // 5. Set iterated to ? GetIteratorDirect(O).
-        let mut iterated = get_iterator_direct(iterated.iterator(), context)?;
+        let mut iterated = get_iterator_direct(&iterated.iterator(), context)?;
 
         // 6. Let counter be 0.
         let mut counter = 0u64;
@@ -750,7 +750,7 @@ impl Iterator {
         };
 
         // 5. Set iterated to ? GetIteratorDirect(O).
-        let mut iterated = get_iterator_direct(iterated.iterator(), context)?;
+        let mut iterated = get_iterator_direct(&iterated.iterator(), context)?;
 
         // 6. Let counter be 0.
         let mut counter = 0u64;
@@ -809,7 +809,7 @@ impl Iterator {
             );
         };
         // 5. Set iterated to ? GetIteratorDirect(O).
-        let mut iterated = get_iterator_direct(iterated.iterator(), context)?;
+        let mut iterated = get_iterator_direct(&iterated.iterator(), context)?;
 
         // 6. Let counter be 0.
         let mut counter = 0u64;

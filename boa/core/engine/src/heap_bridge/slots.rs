@@ -13,11 +13,14 @@ use core::mem::{align_of, size_of};
 use core::ops::Deref;
 
 use boa_gc::{Finalize, Gc, GcRef, GcRefCell, GcRefMut, Trace, WeakGc};
+use boa_heap::Heap;
 
-use crate::JsValue;
+use crate::object::internal_methods::InternalObjectMethods;
 use crate::object::{
-    BorrowError, BorrowMutError, ErasedObjectData, JsObject, NativeObject, WeakJsObject,
+    BorrowError, BorrowMutError, ErasedObjectData, JsObject, JsPrototype, NativeObject, Object,
+    WeakJsObject,
 };
+use crate::{JsBigInt, JsString, JsSymbol, JsValue};
 
 /// In-heap JavaScript value slot.
 ///
@@ -50,13 +53,6 @@ impl HeapVal {
         self.0
     }
 
-    /// Borrows the underlying [`JsValue`] for read-only inspection during the J1 transition.
-    #[inline]
-    #[must_use]
-    pub const fn as_js_value(&self) -> &JsValue {
-        &self.0
-    }
-
     /// Creates a slot initialized to JavaScript `undefined`.
     #[inline]
     #[must_use]
@@ -70,12 +66,188 @@ impl HeapVal {
     pub const fn null() -> Self {
         Self(JsValue::null())
     }
+
+    /// Returns `true` if the stored value is JavaScript `undefined`.
+    #[inline]
+    #[must_use]
+    pub fn is_undefined(&self) -> bool {
+        self.0.is_undefined()
+    }
+
+    /// Returns `true` if the stored value is JavaScript `null`.
+    #[inline]
+    #[must_use]
+    pub fn is_null(&self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Returns `true` if the stored value is JavaScript `null` or `undefined`.
+    #[inline]
+    #[must_use]
+    pub fn is_null_or_undefined(&self) -> bool {
+        self.0.is_null_or_undefined()
+    }
+
+    /// Returns `true` if the stored value is a boolean.
+    #[inline]
+    #[must_use]
+    pub fn is_boolean(&self) -> bool {
+        self.0.is_boolean()
+    }
+
+    /// Returns `true` if the stored value is a number.
+    #[inline]
+    #[must_use]
+    pub fn is_number(&self) -> bool {
+        self.0.is_number()
+    }
+
+    /// Returns `true` if the stored value is a string.
+    #[inline]
+    #[must_use]
+    pub fn is_string(&self) -> bool {
+        self.0.is_string()
+    }
+
+    /// Returns `true` if the stored value is a symbol.
+    #[inline]
+    #[must_use]
+    pub fn is_symbol(&self) -> bool {
+        self.0.is_symbol()
+    }
+
+    /// Returns `true` if the stored value is a `BigInt`.
+    #[inline]
+    #[must_use]
+    pub fn is_bigint(&self) -> bool {
+        self.0.is_bigint()
+    }
+
+    /// Returns `true` if the stored value is an object.
+    #[inline]
+    #[must_use]
+    pub fn is_object(&self) -> bool {
+        self.0.is_object()
+    }
+
+    /// Returns `true` if the stored value is a callable object.
+    #[inline]
+    #[must_use]
+    pub fn is_callable(&self) -> bool {
+        self.0.is_callable()
+    }
+
+    /// Returns `true` if the stored value is a constructor object.
+    #[inline]
+    #[must_use]
+    pub fn is_constructor(&self) -> bool {
+        self.0.is_constructor()
+    }
+
+    /// Returns the boolean payload if this slot holds a boolean.
+    #[inline]
+    #[must_use]
+    pub fn as_boolean(&self) -> Option<bool> {
+        self.0.as_boolean()
+    }
+
+    /// Returns the `f64` payload if this slot holds a number.
+    #[inline]
+    #[must_use]
+    pub fn as_number(&self) -> Option<f64> {
+        self.0.as_number()
+    }
+
+    /// Returns the `i32` value if this slot holds an integral number fitting in `i32`.
+    #[inline]
+    #[must_use]
+    pub fn as_i32(&self) -> Option<i32> {
+        self.0.as_i32()
+    }
+
+    /// Returns the string payload if this slot holds a string.
+    #[inline]
+    #[must_use]
+    pub fn as_string(&self) -> Option<JsString> {
+        self.0.as_string()
+    }
+
+    /// Returns the symbol payload if this slot holds a symbol.
+    #[inline]
+    #[must_use]
+    pub fn as_symbol(&self) -> Option<JsSymbol> {
+        self.0.as_symbol()
+    }
+
+    /// Returns the `BigInt` payload if this slot holds a `BigInt`.
+    #[inline]
+    #[must_use]
+    pub fn as_bigint(&self) -> Option<JsBigInt> {
+        self.0.as_bigint()
+    }
+
+    /// Returns the stored object as a [`HeapObj`] if this slot holds an object.
+    #[inline]
+    #[must_use]
+    pub fn as_heap_object(&self) -> Option<HeapObj> {
+        self.0.as_object().map(HeapObj::from_js_object)
+    }
+
+    /// Returns a rooted [`JsObject`] if this slot holds an object.
+    #[inline]
+    #[must_use]
+    pub fn as_object(&self) -> Option<JsObject> {
+        self.0.as_object()
+    }
+
+    /// Returns a rooted callable [`JsObject`] if this slot holds a callable object.
+    #[inline]
+    #[must_use]
+    pub fn as_callable(&self) -> Option<JsObject> {
+        self.0.as_callable()
+    }
+
+    /// Returns `true` if `self` equals `other` under Rust `PartialEq` (`JsValue::eq`).
+    #[inline]
+    #[must_use]
+    pub fn equals_js_value(&self, other: &JsValue) -> bool {
+        &self.0 == other
+    }
+
+    /// Returns the NaN-boxed raw 64-bit representation of this slot.
+    #[cfg(feature = "jit")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn raw_bits(&self) -> u64 {
+        self.0.raw_bits()
+    }
+
+    /// Returns `true` if `self` and `other` are equal under ECMAScript `SameValue`.
+    #[inline]
+    #[must_use]
+    pub fn same_value_with(&self, other: &JsValue) -> bool {
+        JsValue::same_value(&self.0, other)
+    }
+
+    /// Returns `true` if `self` and `other` are strictly equal (`===`).
+    #[inline]
+    #[must_use]
+    pub fn strict_equals_value(&self, other: &JsValue) -> bool {
+        self.0.strict_equals(other)
+    }
 }
 
 impl From<JsValue> for HeapVal {
     #[inline]
     fn from(value: JsValue) -> Self {
         Self::from_js_value(value)
+    }
+}
+
+impl Hash for HeapVal {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
     }
 }
 
@@ -105,13 +277,6 @@ impl<T: NativeObject> HeapObj<T> {
     #[must_use]
     pub fn into_js_object(self) -> JsObject<T> {
         self.0
-    }
-
-    /// Borrows the underlying [`JsObject<T>`] for read-only inspection during the J1 transition.
-    #[inline]
-    #[must_use]
-    pub const fn as_js_object(&self) -> &JsObject<T> {
-        &self.0
     }
 
     /// Returns `true` if `self` and `other` point to the exact same object allocation.
@@ -147,6 +312,111 @@ impl<T: NativeObject> HeapObj<T> {
     #[must_use]
     pub fn upcast(self) -> HeapObj {
         HeapObj(self.0.upcast())
+    }
+
+    /// Immutably borrows the underlying [`Object<T>`].
+    #[inline]
+    #[must_use]
+    #[track_caller]
+    pub fn borrow(&self) -> GcRef<'_, Object<T>> {
+        self.0.borrow()
+    }
+
+    /// Mutably borrows the underlying [`Object<T>`].
+    #[inline]
+    #[must_use]
+    #[track_caller]
+    pub fn borrow_mut(&self) -> GcRefMut<'_, Object<T>> {
+        self.0.borrow_mut()
+    }
+
+    /// Fallibly borrows the underlying [`Object<T>`] immutably.
+    #[inline]
+    pub fn try_borrow(&self) -> Result<GcRef<'_, Object<T>>, BorrowError> {
+        self.0.try_borrow()
+    }
+
+    /// Fallibly borrows the underlying [`Object<T>`] mutably.
+    #[inline]
+    pub fn try_borrow_mut(&self) -> Result<GcRefMut<'_, Object<T>>, BorrowMutError> {
+        self.0.try_borrow_mut()
+    }
+
+    /// Returns `true` if `self` points to the exact same object allocation as `other`.
+    #[inline]
+    #[must_use]
+    pub fn equals_js_object(&self, other: &JsObject<T>) -> bool {
+        JsObject::equals(&self.0, other)
+    }
+
+    /// Returns `true` if this object is callable.
+    #[inline]
+    #[must_use]
+    pub fn is_callable(&self) -> bool {
+        self.0.is_callable()
+    }
+
+    /// Returns `true` if this object is a constructor.
+    #[inline]
+    #[must_use]
+    pub fn is_constructor(&self) -> bool {
+        self.0.is_constructor()
+    }
+
+    /// Returns the object's internal methods vtable.
+    #[inline]
+    #[must_use]
+    pub fn vtable(&self) -> &'static InternalObjectMethods {
+        self.0.vtable()
+    }
+
+    /// Returns the prototype of this object.
+    #[inline]
+    #[must_use]
+    pub fn prototype(&self) -> JsPrototype {
+        self.0.prototype()
+    }
+}
+
+impl HeapObj {
+    /// Returns `true` if this object is an `Array` exotic object.
+    #[inline]
+    #[must_use]
+    pub fn is_array(&self) -> bool {
+        self.0.is_array()
+    }
+
+    /// Checks whether this object's inner native data is of type `U`.
+    #[inline]
+    #[must_use]
+    #[track_caller]
+    pub fn is<U: NativeObject>(&self) -> bool {
+        self.0.is::<U>()
+    }
+
+    /// Downcasts this generic [`HeapObj`] to a typed [`HeapObj<U>`].
+    #[inline]
+    pub fn downcast<U: NativeObject>(self) -> Result<HeapObj<U>, Self> {
+        self.0
+            .downcast::<U>()
+            .map(HeapObj::from_js_object)
+            .map_err(HeapObj::from_js_object)
+    }
+
+    /// Immutably borrows the object's inner native data as `U` if the type matches.
+    #[inline]
+    #[must_use]
+    #[track_caller]
+    pub fn downcast_ref<U: NativeObject>(&self) -> Option<GcRef<'_, U>> {
+        self.0.downcast_ref::<U>()
+    }
+
+    /// Mutably borrows the object's inner native data as `U` if the type matches.
+    #[inline]
+    #[must_use]
+    #[track_caller]
+    pub fn downcast_mut<U: NativeObject>(&self) -> Option<GcRefMut<'_, U>> {
+        self.0.downcast_mut::<U>()
     }
 }
 
@@ -267,6 +537,13 @@ impl<T: Trace + 'static> HeapBox<T> {
     #[inline]
     #[must_use]
     pub fn new(value: T) -> Self {
+        Self(Gc::new(value))
+    }
+
+    /// Allocates `value` explicitly in `heap` (transitional wrapper ahead of the J1-12 cutover).
+    #[inline]
+    #[must_use]
+    pub fn new_in(value: T, _heap: &mut Heap) -> Self {
         Self(Gc::new(value))
     }
 }

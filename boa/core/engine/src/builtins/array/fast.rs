@@ -130,7 +130,7 @@ fn dense_array_ref(o: &JsObject, array_shape: usize) -> Option<(Ref<'_, ErasedOb
     if props.shape.to_addr_usize() != array_shape {
         return None;
     }
-    let len = props.storage.first()?.as_js_value().as_number()?;
+    let len = props.storage.first()?.as_number()?;
     let elements = dense_len(&props.indexed_properties)?;
     if len.to_bits() != (elements as f64).to_bits() {
         return None;
@@ -237,7 +237,7 @@ impl Array {
             if props.shape.to_addr_usize() != args_shape {
                 return None;
             }
-            let len = props.storage.first()?.as_js_value().as_number()?;
+            let len = props.storage.first()?.as_number()?;
             let elements = dense_len(&props.indexed_properties)?;
             if len.to_bits() != (elements as f64).to_bits() {
                 return None;
