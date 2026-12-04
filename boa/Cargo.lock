@@ -507,6 +507,8 @@ name = "boa_heap"
 version = "0.22.0"
 dependencies = [
  "boa_jit_abi",
+ "boa_macros",
+ "trybuild",
 ]
 
 [[package]]
@@ -578,6 +580,12 @@ dependencies = [
 [[package]]
 name = "boa_masm"
 version = "0.22.0"
+dependencies = [
+ "boa_jit_abi",
+ "libc",
+ "region",
+ "wasmtime-internal-jit-icache-coherence",
+]
 
 [[package]]
 name = "boa_mir"
@@ -585,6 +593,10 @@ version = "0.22.0"
 dependencies = [
  "bitflags 2.13.1",
  "boa_jit_abi",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-native",
+ "region",
 ]
 
 [[package]]

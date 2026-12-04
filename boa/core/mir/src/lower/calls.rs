@@ -1,0 +1,166 @@
+//! Lowering of runtime, JS, and native calls, write-barrier slow paths, and post-call checks.
+
+use boa_jit_abi::{RuntimeFn, jit_context_offsets};
+use cranelift_codegen::ir::types::{I8, I64};
+use cranelift_codegen::ir::{InstBuilder, SigRef, Value};
+
+use crate::index::{BuiltinId, FsId, ValueId};
+use crate::ir::{CallTarget, DeoptReason};
+
+use super::{LowerError, Lowerer, ValRes, jcx_offset};
+
+impl Lowerer<'_, '_> {
+    pub(super) fn lower_call_runtime(
+        &mut self,
+        rt_fn: RuntimeFn,
+        args: &[ValueId],
+        fs: FsId,
+    ) -> ValRes {
+        let raw_args: Vec<Value> = args
+            .iter()
+            .map(|&a| self.clif_val(a))
+            .collect::<Result<_, _>>()?;
+        self.emit_runtime_call_raw(rt_fn, &raw_args, fs)
+    }
+
+    pub(super) fn lower_call_js(
+        &mut self,
+        target: CallTarget,
+        receiver: ValueId,
+        args: &[ValueId],
+        fs: FsId,
+    ) -> ValRes {
+        let callee = match target {
+            CallTarget::Dynamic(vid) => self.clif_val(vid)?,
+            CallTarget::Known(href) => self.load_heap_ref(href)?,
+            CallTarget::Direct(fref) => self.b.ins().iconst(I64, i64::from(fref.raw())),
+        };
+        self.emit_generic_call(callee, receiver, args, fs)
+    }
+
+    pub(super) fn lower_call_native(
+        &mut self,
+        builtin: BuiltinId,
+        receiver: ValueId,
+        args: &[ValueId],
+        fs: FsId,
+    ) -> ValRes {
+        let callee = self.b.ins().iconst(I64, i64::from(builtin.raw()));
+        self.emit_generic_call(callee, receiver, args, fs)
+    }
+
+    fn emit_generic_call(
+        &mut self,
+        callee: Value,
+        receiver: ValueId,
+        args: &[ValueId],
+        fs: FsId,
+    ) -> ValRes {
+        let mut raw = Vec::with_capacity(args.len() + 2);
+        raw.push(callee);
+        raw.push(self.clif_val(receiver)?);
+        for &arg in args {
+            raw.push(self.clif_val(arg)?);
+        }
+        self.emit_runtime_call_raw(RuntimeFn::CallGeneric, &raw, fs)
+    }
+
+    pub(super) fn emit_runtime_call_raw(
+        &mut self,
+        rt_fn: RuntimeFn,
+        extra_args: &[Value],
+        fs: FsId,
+    ) -> ValRes {
+        let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
+        let fn_ptr = self.load_t(self.ptr_ty, table, jcx_offset(rt_fn.table_byte_offset()));
+        let sig_ref = self.runtime_call_sig(extra_args.len());
+        let mut call_args = Vec::with_capacity(extra_args.len() + 1);
+        call_args.push(self.jcx);
+        call_args.extend_from_slice(extra_args);
+
+        let call = self.b.ins().call_indirect(sig_ref, fn_ptr, &call_args);
+        let ret = self.b.inst_results(call)[0];
+        self.meta.call_frame_states.push(Some(fs));
+
+        self.emit_exception_check();
+        self.emit_invalidation_check(fs)?;
+        Ok(ret)
+    }
+
+    pub(super) fn emit_write_barrier(&mut self, owner: Value, value: Value) {
+        let side_table = self.load_jcx_ptr(jit_context_offsets::SIDE_TABLE_BASE);
+        let (wb_bb, inv_bb, call_bb, cont_bb) = (
+            self.cold_block(),
+            self.cold_block(),
+            self.cold_block(),
+            self.b.create_block(),
+        );
+        self.br_nz(side_table, wb_bb, cont_bb);
+
+        self.b.switch_to_block(wb_bb);
+        let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
+        self.br_nz(table, inv_bb, cont_bb);
+
+        self.b.switch_to_block(inv_bb);
+        let fn_ptr = self.load_t(
+            self.ptr_ty,
+            table,
+            jcx_offset(RuntimeFn::WriteBarrier.table_byte_offset()),
+        );
+        self.br_nz(fn_ptr, call_bb, cont_bb);
+
+        self.b.switch_to_block(call_bb);
+        let sig = self.write_barrier_sig();
+        self.b
+            .ins()
+            .call_indirect(sig, fn_ptr, &[self.jcx, owner, value]);
+        self.meta.call_frame_states.push(None);
+        self.b.ins().jump(cont_bb, &[]);
+        self.b.switch_to_block(cont_bb);
+    }
+
+    pub(super) fn emit_exception_check(&mut self) {
+        let flag = self.load_t(
+            I8,
+            self.jcx,
+            jcx_offset(jit_context_offsets::PENDING_EXCEPTION),
+        );
+        let (exc_bb, cont_bb) = (self.exception_exit_block(), self.b.create_block());
+        self.br_nz(flag, exc_bb, cont_bb);
+        self.b.switch_to_block(cont_bb);
+    }
+
+    pub(super) fn emit_invalidation_check(&mut self, fs: FsId) -> Result<(), LowerError> {
+        let inv_ptr = self.load_jcx_ptr(jit_context_offsets::CODE_INVALIDATED);
+        let (check_bb, cont_bb) = (self.b.create_block(), self.b.create_block());
+        self.br_nz(inv_ptr, check_bb, cont_bb);
+
+        self.b.switch_to_block(check_bb);
+        let flag = self.load_t(I8, inv_ptr, 0);
+        let deopt_bb = self.register_deopt(fs, DeoptReason::Invalidated)?;
+        self.br_nz(flag, deopt_bb, cont_bb);
+        self.b.switch_to_block(cont_bb);
+        Ok(())
+    }
+
+    fn runtime_call_sig(&mut self, extra_argc: usize) -> SigRef {
+        if let Some(&sig) = self.sigs.rt.get(&extra_argc) {
+            return sig;
+        }
+        let mut params = Vec::with_capacity(extra_argc + 1);
+        params.push(self.ptr_ty);
+        params.resize(extra_argc + 1, I64);
+        let sig_ref = self.import_sig(&params, Some(I64));
+        self.sigs.rt.insert(extra_argc, sig_ref);
+        sig_ref
+    }
+
+    fn write_barrier_sig(&mut self) -> SigRef {
+        if let Some(sig) = self.sigs.wb {
+            return sig;
+        }
+        let sig_ref = self.import_sig(&[self.ptr_ty, I64, I64], None);
+        self.sigs.wb = Some(sig_ref);
+        sig_ref
+    }
+}

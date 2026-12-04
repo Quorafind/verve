@@ -1,0 +1,518 @@
+//! MIR-to-Cranelift (CLIF) lowering and native machine-code compilation.
+//!
+//! Lowers verified [`Func`] SSA graphs into host-native machine code using the uniform C ABI
+//! `extern "C" fn(jcx: *mut JitContext, args_ptr: *const u64, out_ret: *mut u64) -> u32`.
+//! Every [`Repr::Tagged`] value is registered for Cranelift user stack maps so moving GC
+//! can trace and update live heap roots across calls.
+
+mod calls;
+mod deopt;
+mod guards;
+mod ops;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
+
+use boa_jit_abi::{Status, jit_context_offsets};
+use cranelift_codegen::Context as ClifContext;
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::types::{F64, I8, I32, I64};
+use cranelift_codegen::ir::{
+    AbiParam, Block, BlockArg, Function, InstBuilder, MemFlagsData, SigRef, Signature, Type,
+    UserFuncName, Value,
+};
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa, TargetIsa};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+
+use crate::index::{BlockId, FsId, HeapRef, ValueId};
+use crate::ir::{DeoptReason, Func, Repr, Terminator};
+use crate::snapshot::{CompiledFunction, Dependency};
+use crate::verify::{DomTree, VerifyError, verify};
+
+/// Cranelift backend optimization level for MIR lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OptLevel {
+    /// Disable backend optimizations for fastest compilation.
+    None,
+    /// Optimize generated machine code for execution speed.
+    Speed,
+}
+
+/// Configuration controlling MIR verification, CLIF verification, and optimization level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LowerOptions {
+    /// Whether to run [`verify`] on the MIR [`Func`] before lowering.
+    pub verify_mir: bool,
+    /// Whether to run Cranelift's CLIF verifier on the lowered function.
+    pub verify_clif: bool,
+    /// Cranelift backend optimization level.
+    pub opt_level: OptLevel,
+}
+
+impl Default for LowerOptions {
+    fn default() -> Self {
+        Self {
+            verify_mir: cfg!(debug_assertions),
+            verify_clif: cfg!(debug_assertions),
+            opt_level: OptLevel::Speed,
+        }
+    }
+}
+
+/// Error returned when lowering or compiling a MIR [`Func`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LowerError {
+    /// MIR structural or SSA verification failed prior to lowering.
+    VerifyFailed(Vec<VerifyError>),
+    /// An unsupported MIR operation or target construct was encountered.
+    UnsupportedOp(&'static str),
+    /// The host target ISA could not be constructed by Cranelift.
+    IsaUnavailable(String),
+    /// Cranelift lowering, CLIF verification, or code generation failed.
+    Cranelift(String),
+}
+
+impl fmt::Display for LowerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::VerifyFailed(e) => write!(f, "MIR verification failed with {} error(s)", e.len()),
+            Self::UnsupportedOp(op) => write!(f, "unsupported MIR operation: {op}"),
+            Self::IsaUnavailable(msg) => write!(f, "target ISA unavailable: {msg}"),
+            Self::Cranelift(msg) => write!(f, "cranelift error: {msg}"),
+        }
+    }
+}
+
+impl Error for LowerError {}
+
+/// Value buffer layout recorded for a single cold deoptimization exit.
+///
+/// Values are written sequentially as 8-byte slots into `JitContext::deopt_buf`: `Tagged`/`Word`
+/// as raw 64-bit bits, `Int32` sign-extended to `i64`, `Float64` as IEEE-754 bits, `Bool` as `0`/`1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeoptLayout {
+    /// Identifier passed to `RuntimeFn::Deoptimize(jcx, deopt_id)`.
+    pub deopt_id: u32,
+    /// Frame state associated with this deoptimization site.
+    pub fs: FsId,
+    /// Diagnostic reason for the deoptimization exit.
+    pub reason: DeoptReason,
+    /// Representations of the live SSA values written into `deopt_buf`, in slot order.
+    pub value_reprs: Vec<Repr>,
+}
+
+/// Complete pure-data (`Send`) output of MIR lowering and native compilation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LowerOutput {
+    /// Compiled native machine code and runtime metadata tables.
+    pub compiled: CompiledFunction,
+    /// Per-exit deoptimization buffer layouts indexed by [`DeoptLayout::deopt_id`].
+    pub deopt_layouts: Vec<DeoptLayout>,
+}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<LowerOutput>();
+    assert_send::<DeoptLayout>();
+    assert_send::<LowerError>();
+};
+
+/// Lowers `func` to Cranelift IR and compiles it to host-native machine code.
+///
+/// # Errors
+/// Returns [`LowerError`] if MIR verification fails, the host ISA is unavailable,
+/// or Cranelift fails to verify or compile the lowered function.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+pub fn lower_and_compile(func: &Func, options: &LowerOptions) -> Result<LowerOutput, LowerError> {
+    let (isa, clif_func, meta) = prepare_clif(func, *options)?;
+    let mut ctx = ClifContext::for_function(clif_func);
+    let compiled = ctx
+        .compile(&*isa, &mut ControlPlane::default())
+        .map_err(|err| LowerError::Cranelift(format!("{:?}", err.inner)))?;
+    if !compiled.buffer.relocs().is_empty() {
+        return Err(LowerError::Cranelift(
+            "compiled code unexpectedly requires external relocations".to_owned(),
+        ));
+    }
+    let safepoints = compiled
+        .buffer
+        .user_stack_maps()
+        .iter()
+        .enumerate()
+        .map(|(idx, &(code_offset, _sp_to_fp, ref map))| {
+            let offsets: Box<[u32]> = map.entries().map(|(_ty, offset)| offset).collect();
+            let lazy_fs = meta.call_frame_states.get(idx).copied().flatten();
+            (code_offset, offsets, lazy_fs)
+        })
+        .collect();
+    Ok(LowerOutput {
+        compiled: CompiledFunction {
+            code: compiled.code_buffer().to_vec(),
+            deopt_table: meta.deopt_table,
+            safepoints,
+            handlers: Vec::new(),
+            constants: meta.constants,
+            dependencies: meta.dependencies,
+        },
+        deopt_layouts: meta.deopt_layouts,
+    })
+}
+
+/// Lowers `func` to textual Cranelift IR (CLIF) without emitting machine code.
+///
+/// # Errors
+/// Returns [`LowerError`] if MIR verification fails, the host ISA is unavailable,
+/// or CLIF verification fails when enabled.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+pub fn lower_to_clif_text(func: &Func, options: &LowerOptions) -> Result<String, LowerError> {
+    let (isa, clif_func, _meta) = prepare_clif(func, *options)?;
+    if options.verify_clif {
+        cranelift_codegen::verify_function(&clif_func, &*isa)
+            .map_err(|errs| LowerError::Cranelift(errs.to_string()))?;
+    }
+    Ok(clif_func.display().to_string())
+}
+
+fn prepare_clif(
+    func: &Func,
+    options: LowerOptions,
+) -> Result<(OwnedTargetIsa, Function, LowerMeta), LowerError> {
+    if options.verify_mir {
+        verify(func).map_err(LowerError::VerifyFailed)?;
+    }
+    let isa = build_isa(options)?;
+    let (clif_func, meta) = lower_to_clif(func, &*isa)?;
+    Ok((isa, clif_func, meta))
+}
+
+fn build_isa(options: LowerOptions) -> Result<OwnedTargetIsa, LowerError> {
+    let mut flags = settings::builder();
+    let opt = match options.opt_level {
+        OptLevel::None => "none",
+        OptLevel::Speed => "speed",
+    };
+    let settings_list = [
+        ("opt_level", opt),
+        (
+            "enable_verifier",
+            if options.verify_clif { "true" } else { "false" },
+        ),
+        ("preserve_frame_pointers", "true"),
+        ("enable_probestack", "true"),
+        ("probestack_strategy", "inline"),
+    ];
+    for (name, val) in settings_list {
+        flags
+            .set(name, val)
+            .map_err(|e| LowerError::IsaUnavailable(format!("setting {name}={val}: {e}")))?;
+    }
+    let isa = cranelift_native::builder()
+        .map_err(|msg| LowerError::IsaUnavailable(msg.to_owned()))?
+        .finish(settings::Flags::new(flags))
+        .map_err(|e| LowerError::IsaUnavailable(e.to_string()))?;
+    if isa.pointer_type() != I64 {
+        return Err(LowerError::IsaUnavailable(
+            "boa_mir lowering requires a 64-bit host target".to_owned(),
+        ));
+    }
+    Ok(isa)
+}
+
+pub(super) type ValRes = Result<Value, LowerError>;
+pub(super) type OptVal = Result<Option<Value>, LowerError>;
+
+#[derive(Default)]
+pub(super) struct LowerMeta {
+    pub(super) constants: Vec<HeapRef>,
+    pub(super) dependencies: Vec<Dependency>,
+    pub(super) deopt_layouts: Vec<DeoptLayout>,
+    pub(super) deopt_table: Vec<(u32, FsId, DeoptReason)>,
+    pub(super) call_frame_states: Vec<Option<FsId>>,
+}
+
+#[derive(Default)]
+pub(super) struct SigCache {
+    pub(super) rt: HashMap<usize, SigRef>,
+    pub(super) deopt: Option<SigRef>,
+    pub(super) wb: Option<SigRef>,
+}
+
+pub(super) struct PendingDeopt {
+    pub(super) block: Block,
+    pub(super) deopt_id: u32,
+    pub(super) live_values: Vec<ValueId>,
+}
+
+pub(super) struct Lowerer<'a, 'b> {
+    pub(super) func: &'a Func,
+    pub(super) b: FunctionBuilder<'b>,
+    pub(super) call_conv: CallConv,
+    pub(super) ptr_ty: Type,
+    pub(super) jcx: Value,
+    pub(super) args_ptr: Value,
+    pub(super) out_ret: Value,
+    pub(super) blocks: Vec<Option<Block>>,
+    pub(super) values: Vec<Option<Value>>,
+    pub(super) const_map: HashMap<HeapRef, usize>,
+    pub(super) pending_deopts: Vec<PendingDeopt>,
+    pub(super) exception_block: Option<Block>,
+    pub(super) sigs: SigCache,
+    pub(super) meta: LowerMeta,
+}
+
+fn lower_to_clif(func: &Func, isa: &dyn TargetIsa) -> Result<(Function, LowerMeta), LowerError> {
+    let (call_conv, ptr_ty) = (CallConv::triple_default(isa.triple()), isa.pointer_type());
+    let mut sig = Signature::new(call_conv);
+    sig.params.extend([AbiParam::new(ptr_ty); 3]);
+    sig.returns.push(AbiParam::new(I32));
+
+    let mut clif_func = Function::with_name_signature(UserFuncName::default(), sig);
+    let mut bctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut clif_func, &mut bctx);
+
+    let prologue = builder.create_block();
+    builder.append_block_params_for_function_params(prologue);
+    builder.switch_to_block(prologue);
+    let p = builder.block_params(prologue);
+    let (jcx, args_ptr, out_ret) = (p[0], p[1], p[2]);
+
+    let lowerer = Lowerer {
+        func,
+        b: builder,
+        call_conv,
+        ptr_ty,
+        jcx,
+        args_ptr,
+        out_ret,
+        blocks: vec![None; func.blocks.len()],
+        values: vec![None; func.values.len()],
+        const_map: HashMap::new(),
+        pending_deopts: Vec::new(),
+        exception_block: None,
+        sigs: SigCache::default(),
+        meta: LowerMeta::default(),
+    };
+    let meta = lowerer.run(isa)?;
+    Ok((clif_func, meta))
+}
+
+impl Lowerer<'_, '_> {
+    fn run(mut self, isa: &dyn TargetIsa) -> Result<LowerMeta, LowerError> {
+        let dom = DomTree::compute(self.func);
+        let rpo = dom.rpo();
+        if rpo.is_empty() {
+            return Err(LowerError::Cranelift("no reachable entry block".to_owned()));
+        }
+        let entry_mir = self.func.entry;
+        if !self.func.blocks[entry_mir].params.is_empty() {
+            return Err(LowerError::Cranelift(
+                "entry block must not declare block parameters".to_owned(),
+            ));
+        }
+
+        for &bid in rpo {
+            let bb = self.b.create_block();
+            self.blocks[bid.index()] = Some(bb);
+            for &pv in &self.func.blocks[bid].params {
+                let ty = repr_to_clif(self.func.values[pv].repr, self.ptr_ty);
+                let cv = self.b.append_block_param(bb, ty);
+                self.bind_value(pv, cv);
+            }
+        }
+        let entry_clif = self.clif_block(entry_mir)?;
+        self.b.ins().jump(entry_clif, &[]);
+
+        for &bid in rpo {
+            let bb = self.clif_block(bid)?;
+            self.b.switch_to_block(bb);
+            for &iid in &self.func.blocks[bid].insts {
+                self.lower_inst(iid)?;
+            }
+            self.lower_terminator(&self.func.blocks[bid].term)?;
+        }
+
+        self.emit_pending_deopts()?;
+        if let Some(bb) = self.exception_block {
+            self.b.switch_to_block(bb);
+            self.ret_status(Status::Exception);
+        }
+        self.b.seal_all_blocks();
+        self.b.finalize(isa.frontend_config());
+        Ok(self.meta)
+    }
+
+    fn lower_terminator(&mut self, term: &Terminator) -> Result<(), LowerError> {
+        match term {
+            Terminator::Jump { target, args } => {
+                let (dst, a) = (self.clif_block(*target)?, self.block_args(args)?);
+                self.b.ins().jump(dst, &a);
+            }
+            Terminator::Branch {
+                cond,
+                then_target,
+                then_args,
+                else_target,
+                else_args,
+            } => {
+                let c = self.clif_val(*cond)?;
+                let (tb, eb) = (
+                    self.clif_block(*then_target)?,
+                    self.clif_block(*else_target)?,
+                );
+                let (ta, ea) = (self.block_args(then_args)?, self.block_args(else_args)?);
+                self.b.ins().brif(c, tb, &ta, eb, &ea);
+            }
+            Terminator::Switch {
+                discr,
+                cases,
+                default_target,
+                default_args,
+            } => self.lower_switch(*discr, cases, *default_target, default_args)?,
+            Terminator::Return(val) => {
+                let ret = self.clif_val(*val)?;
+                self.store_t(ret, self.out_ret, 0);
+                self.ret_status(Status::Ok);
+            }
+            Terminator::Deopt { fs, reason } => {
+                let deopt_bb = self.register_deopt(*fs, *reason)?;
+                self.b.ins().jump(deopt_bb, &[]);
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_switch(
+        &mut self,
+        discr: ValueId,
+        cases: &[(i32, BlockId, Vec<ValueId>)],
+        default_target: BlockId,
+        default_args: &[ValueId],
+    ) -> Result<(), LowerError> {
+        let d = self.clif_val(discr)?;
+        let (def_bb, def_args) = (
+            self.clif_block(default_target)?,
+            self.block_args(default_args)?,
+        );
+        if cases.is_empty() {
+            self.b.ins().jump(def_bb, &def_args);
+            return Ok(());
+        }
+        for (idx, (val, target, args)) in cases.iter().enumerate() {
+            let cmp = self.b.ins().icmp_imm_s(IntCC::Equal, d, i64::from(*val));
+            let (tb, ta) = (self.clif_block(*target)?, self.block_args(args)?);
+            if idx + 1 == cases.len() {
+                self.b.ins().brif(cmp, tb, &ta, def_bb, &def_args);
+            } else {
+                let next_bb = self.b.create_block();
+                self.b.ins().brif(cmp, tb, &ta, next_bb, &[]);
+                self.b.switch_to_block(next_bb);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn import_sig(&mut self, params: &[Type], ret: Option<Type>) -> SigRef {
+        let mut sig = Signature::new(self.call_conv);
+        sig.params.extend(params.iter().copied().map(AbiParam::new));
+        if let Some(r) = ret {
+            sig.returns.push(AbiParam::new(r));
+        }
+        self.b.import_signature(sig)
+    }
+    pub(super) fn bind_value(&mut self, vid: ValueId, cv: Value) {
+        if self.func.values[vid].repr == Repr::Tagged {
+            self.b.declare_value_needs_stack_map(cv);
+        }
+        self.values[vid.index()] = Some(cv);
+    }
+    pub(super) fn clif_val(&self, vid: ValueId) -> ValRes {
+        self.values
+            .get(vid.index())
+            .copied()
+            .flatten()
+            .ok_or_else(|| LowerError::Cranelift(format!("undefined SSA value {vid}")))
+    }
+    pub(super) fn clif_block(&self, bid: BlockId) -> Result<Block, LowerError> {
+        self.blocks
+            .get(bid.index())
+            .copied()
+            .flatten()
+            .ok_or_else(|| LowerError::Cranelift(format!("undefined block {bid}")))
+    }
+    pub(super) fn block_args(&self, args: &[ValueId]) -> Result<Vec<BlockArg>, LowerError> {
+        args.iter()
+            .map(|&v| self.clif_val(v).map(BlockArg::Value))
+            .collect()
+    }
+    pub(super) fn iconst64(&mut self, bits: u64) -> Value {
+        self.b.ins().iconst(I64, bits.cast_signed())
+    }
+    pub(super) fn load_t(&mut self, ty: Type, ptr: Value, off: i32) -> Value {
+        self.b.ins().load(ty, MemFlagsData::trusted(), ptr, off)
+    }
+    pub(super) fn store_t(&mut self, val: Value, ptr: Value, off: i32) {
+        self.b.ins().store(MemFlagsData::trusted(), val, ptr, off);
+    }
+    pub(super) fn cold_block(&mut self) -> Block {
+        let bb = self.b.create_block();
+        self.b.set_cold_block(bb);
+        bb
+    }
+    pub(super) fn br_nz(&mut self, val: Value, nz_bb: Block, z_bb: Block) {
+        let cond = self.b.ins().icmp_imm_s(IntCC::NotEqual, val, 0);
+        self.b.ins().brif(cond, nz_bb, &[], z_bb, &[]);
+    }
+    pub(super) fn ret_status(&mut self, status: Status) {
+        let code = self.b.ins().iconst(I32, i64::from(status as u32));
+        self.b.ins().return_(&[code]);
+    }
+    pub(super) fn load_jcx_ptr(&mut self, byte_offset: usize) -> Value {
+        self.load_t(self.ptr_ty, self.jcx, jcx_offset(byte_offset))
+    }
+    pub(super) fn load_heap_ref(&mut self, href: HeapRef) -> ValRes {
+        let idx = *self.const_map.entry(href).or_insert_with(|| {
+            let next = self.meta.constants.len();
+            self.meta.constants.push(href);
+            next
+        });
+        let pool = self.load_jcx_ptr(jit_context_offsets::CONST_POOL);
+        let off = idx
+            .checked_mul(8)
+            .and_then(|b| i32::try_from(b).ok())
+            .ok_or_else(|| LowerError::Cranelift("constant pool offset overflow".to_owned()))?;
+        Ok(self.load_t(I64, pool, off))
+    }
+    pub(super) fn record_dependency(&mut self, dep: Dependency) {
+        if !self.meta.dependencies.contains(&dep) {
+            self.meta.dependencies.push(dep);
+        }
+    }
+    pub(super) fn exception_exit_block(&mut self) -> Block {
+        if let Some(bb) = self.exception_block {
+            bb
+        } else {
+            let bb = self.cold_block();
+            self.exception_block = Some(bb);
+            bb
+        }
+    }
+}
+
+pub(super) const fn repr_to_clif(repr: Repr, ptr_ty: Type) -> Type {
+    match repr {
+        Repr::Tagged => I64,
+        Repr::Int32 => I32,
+        Repr::Float64 => F64,
+        Repr::Bool => I8,
+        Repr::Word => ptr_ty,
+    }
+}
+
+pub(super) fn jcx_offset(offset: usize) -> i32 {
+    i32::try_from(offset).expect("JitContext field offset always fits in i32")
+}
