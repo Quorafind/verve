@@ -112,7 +112,8 @@ pub(super) fn make_asym_key_object(key: AsymKey, context: &mut Context) -> JsRes
         }
         _ => {}
     }
-    let obj = JsObject::from_proto_and_data(prototype, AsymKeyObject { key });
+    let obj =
+        JsObject::from_proto_and_data_in(prototype, AsymKeyObject { key }, context.heap_mut());
     obj.set(js_string!("type"), js_text(kind), false, context)?;
     obj.set(
         js_string!("asymmetricKeyType"),
@@ -581,12 +582,13 @@ pub(super) fn install_classes(context: &mut Context, module: &JsObject) -> JsRes
         &sign_proto,
         |_, args, prototype, cx| {
             let alg = hash_alg_arg(&arg(args, 0), cx)?;
-            let obj = JsObject::from_proto_and_data(
+            let obj = JsObject::from_proto_and_data_in(
                 Some(prototype.clone()),
                 SignVerifyState {
                     alg,
                     buf: RefCell::new(Vec::new()),
                 },
+                cx.heap_mut(),
             );
             Ok(obj.into())
         },
@@ -599,12 +601,13 @@ pub(super) fn install_classes(context: &mut Context, module: &JsObject) -> JsRes
         &verify_proto,
         |_, args, prototype, cx| {
             let alg = hash_alg_arg(&arg(args, 0), cx)?;
-            let obj = JsObject::from_proto_and_data(
+            let obj = JsObject::from_proto_and_data_in(
                 Some(prototype.clone()),
                 SignVerifyState {
                     alg,
                     buf: RefCell::new(Vec::new()),
                 },
+                cx.heap_mut(),
             );
             Ok(obj.into())
         },
@@ -1064,12 +1067,13 @@ pub(super) fn create_ecdh(_: &JsValue, args: &[JsValue], cx: &mut Context) -> Js
     })?;
     let proto = object(cx);
     methods(cx, &proto, ECDH_METHODS)?;
-    let obj = JsObject::from_proto_and_data(
+    let obj = JsObject::from_proto_and_data_in(
         Some(proto),
         EcdhState {
             curve,
             key: RefCell::new(None),
         },
+        cx.heap_mut(),
     );
     Ok(obj.into())
 }

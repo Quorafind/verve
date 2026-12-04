@@ -510,7 +510,8 @@ fn world_globals(setup: &Setup, context: &mut Context) -> JsResult<Vec<JsValue>>
 /// `process` as a sandboxed preload has it: what the platform and the page are, and a few
 /// functions about the process.
 fn sandbox_process(context: &mut Context, full: &JsObject) -> JsResult<JsObject> {
-    let limited = JsObject::with_object_proto(context.intrinsics());
+    let proto = context.intrinsics().constructors().object().prototype();
+    let limited = JsObject::with_object_proto_in(proto, context.heap_mut());
     // The running world's own `EventEmitter` is what it extends: the page's, if `full` were asked.
     let emitter = verve::events::emitter_class(context)?;
     limited.set_prototype(emitter.get(js_string!("prototype"), context)?.as_object());

@@ -332,6 +332,18 @@ unsafe impl Trace for MakeBox {
     boa_gc::empty_trace!();
 }
 
+fn intl_object<T: boa_engine::object::NativeObject>(
+    proto: &JsObject,
+    data: T,
+    cx: &mut Context,
+) -> JsResult<JsObject> {
+    Ok(JsObject::from_proto_and_data_in(
+        proto.clone(),
+        data,
+        cx.heap_mut(),
+    ))
+}
+
 /// An `Intl` class: callable with or without `new` (as `Intl.DateTimeFormat()` is), with
 /// `supportedLocalesOf`, and `Intl.Name` as its `toStringTag`.
 fn intl_class(
@@ -343,8 +355,9 @@ fn intl_class(
     accessors: Accessors,
 ) -> JsResult<JsObject> {
     let prototype = object(context);
+    let realm = context.realm().clone();
     let constructor: JsObject = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
             |this, args, (prototype, make): &(JsObject, MakeBox), context| {
                 let own = match this.as_object() {
@@ -362,7 +375,7 @@ fn intl_class(
     .name(JsString::from(name))
     .length(length)
     .constructor(true)
-    .build()
+    .build_in(context.heap_mut())
     .into();
     crate::native::methods(context, &prototype, methods)?;
     crate::native::accessors(context, &prototype, accessors)?;
@@ -646,17 +659,15 @@ fn make_collator(
     )?
     .unwrap_or_else(|| "variant".into());
     let ignore_punctuation = option_bool(&options, "ignorePunctuation", context)?.unwrap_or(false);
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        CollatorData {
-            locale: tag.base_name(),
-            usage,
-            sensitivity,
-            ignore_punctuation,
-            numeric,
-            case_first,
-        },
-    ))
+    let data = CollatorData {
+        locale: tag.base_name(),
+        usage,
+        sensitivity,
+        ignore_punctuation,
+        numeric,
+        case_first,
+    };
+    intl_object(prototype, data, context)
 }
 
 fn collator_compare(
@@ -748,14 +759,12 @@ fn make_plural_rules(
     let kind = option_str(&options, "type", &["cardinal", "ordinal"], context)?
         .unwrap_or_else(|| "cardinal".into());
     let digits = number::digit_options(&options, 0, 3, context)?;
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        PluralData {
-            locale: tag.base_name(),
-            ordinal: kind == "ordinal",
-            digits,
-        },
-    ))
+    let data = PluralData {
+        locale: tag.base_name(),
+        ordinal: kind == "ordinal",
+        digits,
+    };
+    intl_object(prototype, data, context)
 }
 
 const PLURAL_METHODS: Methods = &[
@@ -911,14 +920,12 @@ fn make_relative(
         .unwrap_or_else(|| "long".into());
     let numeric = option_str(&options, "numeric", &["always", "auto"], context)?
         .unwrap_or_else(|| "always".into());
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        RelativeData {
-            locale: tag.base_name(),
-            style,
-            numeric,
-        },
-    ))
+    let data = RelativeData {
+        locale: tag.base_name(),
+        style,
+        numeric,
+    };
+    intl_object(prototype, data, context)
 }
 
 fn relative_args(
@@ -1037,14 +1044,12 @@ fn make_list_format(
     .unwrap_or_else(|| "conjunction".into());
     let style = option_str(&options, "style", &["long", "short", "narrow"], context)?
         .unwrap_or_else(|| "long".into());
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        ListData {
-            locale: tag.base_name(),
-            kind,
-            style,
-        },
-    ))
+    let data = ListData {
+        locale: tag.base_name(),
+        kind,
+        style,
+    };
+    intl_object(prototype, data, context)
 }
 
 const LIST_METHODS: Methods = &[
@@ -1348,15 +1353,13 @@ fn make_display_names(
         .ok_or_else(|| type_error("Intl.DisplayNames: the type option is required"))?;
     let fallback = option_str(&options, "fallback", &["code", "none"], context)?
         .unwrap_or_else(|| "code".into());
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        DisplayData {
-            locale: tag.base_name(),
-            style,
-            kind,
-            fallback,
-        },
-    ))
+    let data = DisplayData {
+        locale: tag.base_name(),
+        style,
+        kind,
+        fallback,
+    };
+    intl_object(prototype, data, context)
 }
 
 const DISPLAY_METHODS: Methods = &[
@@ -1477,22 +1480,20 @@ fn make_locale(
         tag.unicode.push((key.to_owned(), value));
     }
     tag.unicode.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        LocaleData { tag },
-    ))
+    intl_object(prototype, LocaleData { tag }, context)
 }
 
 fn locale_tag(this: &JsValue) -> JsResult<Tag> {
     Ok(data_of::<LocaleData>(this, "Locale")?.tag.clone())
 }
 
-fn new_locale(this: &JsValue, tag: Tag) -> JsResult<JsValue> {
+fn new_locale(this: &JsValue, tag: Tag, context: &mut Context) -> JsResult<JsValue> {
     let prototype = this
         .as_object()
         .and_then(|o| o.prototype())
         .ok_or_else(|| type_error("not an Intl.Locale"))?;
-    Ok(JsObject::from_proto_and_data(prototype, LocaleData { tag }).into())
+    let data = LocaleData { tag };
+    Ok(JsObject::from_proto_and_data_in(prototype, data, context.heap_mut()).into())
 }
 
 /// `weekInfo`: the week as the region counts it — Monday first, except where Sunday is.
@@ -1537,14 +1538,14 @@ const LOCALE_METHODS: Methods = &[
     ("toJSON", 0, |this, _, _| {
         Ok(js_text(&locale_tag(this)?.to_string()))
     }),
-    ("maximize", 0, |this, _, _| {
+    ("maximize", 0, |this, _, cx| {
         let mut tag = locale_tag(this)?;
         let (script, region) = likely(&tag.language);
         tag.script.get_or_insert_with(|| script.to_owned());
         tag.region.get_or_insert_with(|| region.to_owned());
-        new_locale(this, tag)
+        new_locale(this, tag, cx)
     }),
-    ("minimize", 0, |this, _, _| {
+    ("minimize", 0, |this, _, cx| {
         let mut tag = locale_tag(this)?;
         let (script, region) = likely(&tag.language);
         if tag.script.as_deref() == Some(script) {
@@ -1553,7 +1554,7 @@ const LOCALE_METHODS: Methods = &[
         if tag.region.as_deref() == Some(region) {
             tag.region = None;
         }
-        new_locale(this, tag)
+        new_locale(this, tag, cx)
     }),
     ("getWeekInfo", 0, |this, _, cx| {
         week_info(&locale_tag(this)?, cx)
@@ -1723,13 +1724,11 @@ fn make_segmenter(
         context,
     )?
     .unwrap_or_else(|| "grapheme".into());
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        SegmenterData {
-            locale: tag.base_name(),
-            granularity,
-        },
-    ))
+    let data = SegmenterData {
+        locale: tag.base_name(),
+        granularity,
+    };
+    intl_object(prototype, data, context)
 }
 
 /// `segmenter.segment(text)`: the segments, iterable, with `containing(index)`.

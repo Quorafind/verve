@@ -562,7 +562,7 @@ fn construct(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
         .get(js_string!("prototype"), context)?
         .as_object()
         .unwrap_or_else(|| object(context));
-    Ok(JsObject::from_proto_and_data(
+    Ok(JsObject::from_proto_and_data_in(
         Some(prototype),
         Pattern {
             regexes,
@@ -570,6 +570,7 @@ fn construct(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
             names,
             custom,
         },
+        context.heap_mut(),
     )
     .into())
 }

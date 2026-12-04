@@ -934,9 +934,10 @@ pub(crate) fn make(
         Defaults::Date,
         context,
     )?;
-    Ok(JsObject::from_proto_and_data(
+    Ok(JsObject::from_proto_and_data_in(
         prototype.clone(),
         DateFormatData { options },
+        context.heap_mut(),
     ))
 }
 

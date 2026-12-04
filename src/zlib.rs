@@ -675,11 +675,13 @@ pub(crate) fn codec_object(
     kind: Kind,
     options: Options,
 ) -> JsResult<JsObject> {
-    let codec = JsObject::from_proto_and_data(
-        Some(context.intrinsics().constructors().object().prototype()),
+    let proto = context.intrinsics().constructors().object().prototype();
+    let codec = JsObject::from_proto_and_data_in(
+        Some(proto),
         CodecData {
             codec: RefCell::new(Codec::new(kind, options)),
         },
+        context.heap_mut(),
     );
     crate::native::methods(context, &codec, CODEC_METHODS)?;
     Ok(codec)
@@ -1053,8 +1055,9 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         );
         module.set(JsString::from(*create), create_fn, false, context)?;
         // `new zlib.Gzip(options)`, as old code writes it, makes the same stream.
+        let realm = context.realm().clone();
         let class_fn: JsObject = boa_engine::object::FunctionObjectBuilder::new(
-            context.realm(),
+            &realm,
             boa_engine::NativeFunction::from_copy_closure_with_captures(
                 |_, args, kind: &KindBox, cx| create_stream(kind.0, args, cx),
                 kind,
@@ -1063,7 +1066,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         .name(JsString::from(*class))
         .length(1)
         .constructor(true)
-        .build()
+        .build_in(context.heap_mut())
         .into();
         module.set(JsString::from(*class), class_fn, false, context)?;
     }
@@ -1280,11 +1283,12 @@ fn construct_web_codec(
             "Failed to construct '{name}': Unsupported compression format: '{format}'"
         ))
     })?;
-    let state = JsObject::from_proto_and_data(
+    let state = JsObject::from_proto_and_data_in(
         None,
         WebCodec {
             codec: RefCell::new(Codec::new(kind, Options::default())),
         },
+        context.heap_mut(),
     );
     let transform = crate::streams::native_transform(
         context,

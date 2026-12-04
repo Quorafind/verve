@@ -2900,7 +2900,7 @@ fn parse_args(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<
             known.push((name, is_string, short, multiple));
         }
     }
-    let values = JsObject::with_null_proto();
+    let values = JsObject::with_null_proto_in(context.heap_mut());
     let positionals = JsArray::new(context)?;
     let mut at = 0;
     let store =

@@ -52,7 +52,7 @@ pub(crate) fn attach(target: &JsObject, cx: &mut Context) -> JsResult<Id> {
         .as_ref()
         .map(|r| r.sender.clone());
     if let Some(sender) = sender {
-        let handle = JsObject::from_proto_and_data(None, Handle { id, sender });
+        let handle = JsObject::from_proto_and_data_in(None, Handle { id, sender }, cx.heap_mut());
         hidden(target, js_string!("__networkHandle"), handle, cx)?;
     }
     Ok(id)
@@ -630,11 +630,12 @@ pub(crate) fn deliver(id: Id, target: &JsObject, event: Event, cx: &mut Context)
             } else {
                 let mut queue = std::collections::VecDeque::new();
                 queue.extend(fds);
-                let obj = JsObject::from_proto_and_data(
+                let obj = JsObject::from_proto_and_data_in(
                     None,
                     ReceivedFds {
                         queue: std::cell::RefCell::new(queue),
                     },
+                    cx.heap_mut(),
                 );
                 hidden(target, js_string!("__ipcFds"), obj, cx)?;
             }

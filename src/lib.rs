@@ -486,13 +486,14 @@ impl Runtime {
                 "0" | "off" | "false" | "no"
             )
         }));
+        let module_cache = JsObject::with_null_proto_in(context.heap_mut());
         context.insert_data(Rc::new(Shared {
             clock: Box::new(clock),
             next_timer: Cell::new(1),
             timers: RefCell::new(BTreeMap::new()),
             builtins: RefCell::new(HashMap::new()),
             families: RefCell::new(Vec::new()),
-            module_cache: JsObject::with_null_proto(),
+            module_cache,
             esm,
             called_on: RefCell::new(None),
             cwd: RefCell::new(
@@ -1065,7 +1066,7 @@ impl Runtime {
 
     /// Runs the collector, so what nothing holds any more is gone.
     pub fn collect_garbage(&mut self) {
-        boa_gc::force_collect();
+        self.context.collect_gc();
     }
 }
 

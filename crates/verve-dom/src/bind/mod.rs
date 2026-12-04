@@ -312,7 +312,7 @@ pub fn handle_instance(
     context: &mut Context,
 ) -> JsResult<JsObject> {
     let prototype = prototype_of_target(new_target, context)?;
-    Ok(JsObject::from_proto_and_data(
+    Ok(JsObject::from_proto_and_data_in(
         prototype,
         Handle {
             kind,
@@ -320,6 +320,7 @@ pub fn handle_instance(
             target: computed::Target::default(),
             serial: 0,
         },
+        context.heap_mut(),
     ))
 }
 
@@ -337,9 +338,9 @@ pub fn prototype_of_target(new_target: &JsValue, context: &mut Context) -> JsRes
 }
 
 /// An instance of one of the classes made here, made by the host itself.
-pub fn native_instance(context: &Context, class: &str, kind: Kind, id: u32) -> JsObject {
+pub fn native_instance(context: &mut Context, class: &str, kind: Kind, id: u32) -> JsObject {
     let prototype = crate::state::class_prototype(context, class);
-    JsObject::from_proto_and_data(
+    JsObject::from_proto_and_data_in(
         prototype,
         Handle {
             kind,
@@ -347,6 +348,7 @@ pub fn native_instance(context: &Context, class: &str, kind: Kind, id: u32) -> J
             target: computed::Target::default(),
             serial: 0,
         },
+        context.heap_mut(),
     )
 }
 

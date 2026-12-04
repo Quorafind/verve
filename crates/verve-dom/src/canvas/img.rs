@@ -337,7 +337,8 @@ fn decode_promise(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
 
 fn wait_for(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
     let (promise, resolvers) = boa_engine::object::builtins::JsPromise::new_pending(context);
-    let pending = JsObject::from_proto_and_data(None, PendingDecode { resolvers });
+    let pending =
+        JsObject::from_proto_and_data_in(None, PendingDecode { resolvers }, context.heap_mut());
     let weak = pending.downgrade();
     if let Some(wrapper) = bind::node::existing_wrapper(context, node) {
         verve::dom_events::hold(&wrapper, |held| held.push(pending));

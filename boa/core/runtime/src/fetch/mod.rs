@@ -253,14 +253,13 @@ pub fn register<F: Fetcher>(
     .ok_or_else(|| js_error!(Error: "Headers class should be registered"))?
     .prototype();
 
-    let iterator = FunctionObjectBuilder::new(
-        context.realm(),
-        NativeFunction::from_fn_ptr(headers_symbol_iterator),
-    )
-    .name(js_string!("[Symbol.iterator]"))
-    .length(0)
-    .constructor(false)
-    .build();
+    let realm = context.realm().clone();
+    let iterator =
+        FunctionObjectBuilder::new(&realm, NativeFunction::from_fn_ptr(headers_symbol_iterator))
+            .name(js_string!("[Symbol.iterator]"))
+            .length(0)
+            .constructor(false)
+            .build_in(context.heap_mut());
 
     headers_proto.define_property_or_throw(
         JsSymbol::iterator(),

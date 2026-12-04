@@ -157,7 +157,8 @@ pub(crate) fn received(value: &JsValue, context: &mut Context) -> String {
 
 /// A new empty object on `Object.prototype`.
 pub fn object(context: &mut Context) -> JsObject {
-    JsObject::with_object_proto(context.intrinsics())
+    let proto = context.intrinsics().constructors().object().prototype();
+    JsObject::with_object_proto_in(proto, context.heap_mut())
 }
 
 /// A native function `name` of `length` parameters, running `f`.
@@ -167,10 +168,11 @@ pub fn function(
     length: usize,
     f: NativeFunctionPointer,
 ) -> JsObject {
-    FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(f))
+    let realm = context.realm().clone();
+    FunctionObjectBuilder::new(&realm, NativeFunction::from_fn_ptr(f))
         .name(JsString::from(name))
         .length(length)
-        .build()
+        .build_in(context.heap_mut())
         .into()
 }
 
@@ -182,13 +184,14 @@ pub fn closure<T: boa_gc::Trace + 'static>(
     f: fn(&JsValue, &[JsValue], &T, &mut Context) -> JsResult<JsValue>,
     captures: T,
 ) -> JsObject {
+    let realm = context.realm().clone();
     FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(f, captures),
     )
     .name(JsString::from(name))
     .length(length)
-    .build()
+    .build_in(context.heap_mut())
     .into()
 }
 
@@ -559,8 +562,9 @@ pub fn class(context: &mut Context, spec: ClassSpec<'_>) -> JsResult<(JsObject, 
     if let Some(parent_prototype) = parent_prototype {
         prototype.set_prototype(Some(parent_prototype));
     }
+    let realm = context.realm().clone();
     let constructor: JsObject = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
             construct,
             (prototype.clone(), InitBox(spec.init)),
@@ -569,7 +573,7 @@ pub fn class(context: &mut Context, spec: ClassSpec<'_>) -> JsResult<(JsObject, 
     .name(JsString::from(spec.name))
     .length(spec.length)
     .constructor(true)
-    .build()
+    .build_in(context.heap_mut())
     .into();
     if let Some(parent) = spec.parent {
         constructor.set_prototype(Some(parent.clone()));
@@ -611,11 +615,12 @@ pub fn constructor(
     length: usize,
     f: NativeFunctionPointer,
 ) -> JsObject {
-    FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(f))
+    let realm = context.realm().clone();
+    FunctionObjectBuilder::new(&realm, NativeFunction::from_fn_ptr(f))
         .name(JsString::from(name))
         .length(length)
         .constructor(true)
-        .build()
+        .build_in(context.heap_mut())
         .into()
 }
 
@@ -709,9 +714,10 @@ unsafe impl boa_gc::Trace for MakerBox {
 /// name, cached by an earlier read, then calls the next `new Name()` without its `new.target`.
 pub fn lazy_global(context: &mut Context, name: &str, make: GlobalMaker) -> JsResult<()> {
     let key = JsString::from(name);
-    let cell = JsObject::with_null_proto();
+    let cell = JsObject::with_null_proto_in(context.heap_mut());
+    let realm = context.realm().clone();
     let getter = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
             |_, _, (cell, make, name): &(JsObject, MakerBox, String), context| {
                 if cell.has_own_property(js_string!("value"), context)? {
@@ -732,9 +738,9 @@ pub fn lazy_global(context: &mut Context, name: &str, make: GlobalMaker) -> JsRe
         ),
     )
     .name(JsString::from(format!("get {name}")))
-    .build();
+    .build_in(context.heap_mut());
     let setter = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
             |_, args, cell: &JsObject, context| {
                 cell.set(js_string!("value"), arg(args, 0), false, context)?;
@@ -745,7 +751,7 @@ pub fn lazy_global(context: &mut Context, name: &str, make: GlobalMaker) -> JsRe
     )
     .name(JsString::from(format!("set {name}")))
     .length(1)
-    .build();
+    .build_in(context.heap_mut());
     context.global_object().define_property_or_throw(
         key,
         PropertyDescriptor::builder()

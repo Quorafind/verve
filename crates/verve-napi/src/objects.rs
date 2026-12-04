@@ -38,7 +38,8 @@ fn to_property_key(val: JsValue, cx: &mut Context) -> Result<PropertyKey, boa_en
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_object(env: napi_env, result: *mut napi_value) -> napi_status {
     napi_entry(env, false, |e, cx| {
-        let obj = JsObject::with_object_proto(cx.intrinsics());
+        let proto = cx.intrinsics().constructors().object().prototype();
+        let obj = JsObject::with_object_proto_in(proto, cx.heap_mut());
         let handle = e.alloc_value(obj.into());
         // SAFETY: `write_out` checks null.
         unsafe { write_out(result, handle) }

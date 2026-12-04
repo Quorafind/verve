@@ -71,7 +71,7 @@ fn build(context: &mut Context, class: &str, query: Query, named: bool) -> JsRes
         found: RefCell::default(),
         named,
     };
-    let target = JsObject::from_proto_and_data(prototype, live);
+    let target = JsObject::from_proto_and_data_in(prototype, live, context.heap_mut());
     let proxy = JsProxyBuilder::new(target)
         .get(trap_get)
         .has(trap_has)

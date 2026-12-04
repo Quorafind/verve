@@ -287,7 +287,7 @@ pub(crate) fn connect(
                     proxy,
                     tunnel: true,
                 };
-                let route = super::proxy::via_object(via);
+                let route = super::proxy::via_object(via, cx);
                 hidden(&options, js_string!("__verveVia"), route, cx)?;
             }
             Some(Err(_)) => return Ok(false),
@@ -334,12 +334,13 @@ pub(crate) fn connect(
                         .max_frame_size(Some(16 * 1024 * 1024)),
                 ),
             );
-            let native = JsObject::from_proto_and_data(
+            let native = JsObject::from_proto_and_data_in(
                 None,
                 Wire {
                     socket: RefCell::new(ws),
                     transport: transport.clone(),
                 },
+                cx.heap_mut(),
             );
             hidden(target, js_string!("__webSocket"), native, cx)?;
             hidden(target, js_string!("__wsTransport"), transport.clone(), cx)?;

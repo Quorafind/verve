@@ -222,8 +222,9 @@ pub fn web_class(
     if let Some((_, parent_proto)) = parent {
         prototype.set_prototype(Some(parent_proto.clone()));
     }
+    let realm = context.realm().clone();
     let constructor: JsObject = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
             |this, args, (prototype, make): &(JsObject, MakeBox), context| {
                 let Some(new_target) = this.as_object() else {
@@ -242,7 +243,7 @@ pub fn web_class(
     .name(JsString::from(name))
     .length(length)
     .constructor(true)
-    .build()
+    .build_in(context.heap_mut())
     .into();
     if let Some((parent, _)) = parent {
         constructor.set_prototype(Some(parent.clone()));
@@ -304,10 +305,12 @@ fn make_classes(context: &mut Context) -> JsResult<Dom> {
         context,
         "EventTarget",
         0,
-        |prototype, _, _| {
-            Ok(JsObject::from_proto_and_data(
+        |prototype, _, cx| {
+            let data = TargetData::new(Kind::Plain);
+            Ok(JsObject::from_proto_and_data_in(
                 prototype.clone(),
-                TargetData::new(Kind::Plain),
+                data,
+                cx.heap_mut(),
             ))
         },
         None,
@@ -618,9 +621,11 @@ fn make_event(
         path: Vec::new(),
         fields: own,
     };
-    Ok(JsObject::from_proto_and_data(
+    let data = EventData(GcRefCell::new(state));
+    Ok(JsObject::from_proto_and_data_in(
         prototype.clone(),
-        EventData(GcRefCell::new(state)),
+        data,
+        context.heap_mut(),
     ))
 }
 
@@ -1378,8 +1383,9 @@ pub fn define_event_class(
     // The constructor `web_class` made calls a plain `Make`, which carries nothing; this class's
     // fields are on its constructor instead, read when it makes an event.
     let fields_list = FieldList(fields);
+    let realm = context.realm().clone();
     let make = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
             |this, args, (prototype, fields, name): &(JsObject, FieldList, JsString), context| {
                 let Some(new_target) = this.as_object() else {
@@ -1403,7 +1409,7 @@ pub fn define_event_class(
     .name(JsString::from(name))
     .length(1)
     .constructor(true)
-    .build();
+    .build_in(context.heap_mut());
     let constructor_object: JsObject = make.into();
     constructor_object.set_prototype(Some(parent.0.clone()));
     constructor_object.define_property_or_throw(
@@ -1503,31 +1509,7 @@ pub fn default_prevented(event: &JsValue) -> JsResult<bool> {
     with_event(event, |state| state.canceled)
 }
 
-/// A new target on `prototype` that a host knows by `id` — a node of its document. See
-/// [`host_id`] and [`hold`].
-pub fn host_target(prototype: JsObject, id: u64) -> JsObject {
-    JsObject::from_proto_and_data(
-        prototype,
-        TargetData::new(Kind::Host {
-            id,
-            held: Vec::new(),
-        }),
-    )
-}
-
-/// [`host_target`] for a node that has an object in another world already: `sibling`, which the
-/// new one shares its listeners with, as every world's objects for a node hear the same events.
-pub fn host_target_beside(prototype: JsObject, id: u64, sibling: &JsObject) -> JsObject {
-    let kind = Kind::Host {
-        id,
-        held: Vec::new(),
-    };
-    let data = match sibling.downcast_ref::<TargetData>() {
-        Some(sibling) => sibling.sharing(kind),
-        None => TargetData::new(kind),
-    };
-    JsObject::from_proto_and_data(prototype, data)
-}
+pub use worlds::{host_target, host_target_beside, host_target_beside_in, host_target_in};
 
 /// The number a host target was made with, when `object` is one.
 pub fn host_id(object: &JsObject) -> Option<u64> {
@@ -1568,7 +1550,7 @@ pub fn install_window_target(context: &mut Context) -> JsResult<JsObject> {
         Some(main) => main.sharing(Kind::Plain),
         None => TargetData::new(Kind::Plain),
     };
-    let target = JsObject::from_proto_and_data(prototype, data);
+    let target = JsObject::from_proto_and_data_in(prototype, data, context.heap_mut());
     crate::world::set_realm_data(context, WindowTarget(target.clone()));
     Ok(target)
 }
@@ -1733,13 +1715,11 @@ fn make_dom_exception(
     } else {
         (text_of(&options, context)?, None)
     };
-    let exception = JsObject::from_proto_and_data(
-        prototype.clone(),
-        DomExceptionData {
-            name: name.clone(),
-            message: message.clone(),
-        },
-    );
+    let data = DomExceptionData {
+        name: name.clone(),
+        message: message.clone(),
+    };
+    let exception = JsObject::from_proto_and_data_in(prototype.clone(), data, context.heap_mut());
     // A stack, as an `Error` made here has.
     let error = context.intrinsics().constructors().error().constructor();
     let made = error.construct(&[js_text(&message)], None, context)?;

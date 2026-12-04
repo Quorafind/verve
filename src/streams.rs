@@ -91,15 +91,16 @@ pub(crate) fn when<T: Trace + Clone + 'static>(
 }
 
 fn reaction<T: Trace + 'static>(context: &mut Context, captures: T, f: Reaction<T>) -> JsFunction {
+    let realm = context.realm().clone();
     FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
             move |_, args, captures: &T, context| f(captures, arg(args, 0), context),
             captures,
         ),
     )
     .length(1)
-    .build()
+    .build_in(context.heap_mut())
 }
 
 /// A reaction that rethrows: a rejection kept a rejection.
@@ -818,7 +819,7 @@ fn construct_readable(
 ) -> JsResult<JsValue> {
     let proto = classes(context)?.readable_proto.clone();
     let proto = prototype_for(this, "ReadableStream", proto, context)?;
-    let stream = JsObject::from_proto_and_data(Some(proto), Readable::new());
+    let stream = JsObject::from_proto_and_data_in(Some(proto), Readable::new(), context.heap_mut());
     setup_readable(context, &stream, &arg(args, 0), &arg(args, 1))?;
     Ok(stream.into())
 }
@@ -830,7 +831,7 @@ pub(crate) fn new_readable(
     strategy: &JsValue,
 ) -> JsResult<JsObject> {
     let proto = classes(context)?.readable_proto.clone();
-    let stream = JsObject::from_proto_and_data(Some(proto), Readable::new());
+    let stream = JsObject::from_proto_and_data_in(Some(proto), Readable::new(), context.heap_mut());
     setup_readable(context, &stream, source, strategy)?;
     Ok(stream)
 }
@@ -887,12 +888,10 @@ fn setup_readable(
     } else {
         classes.controller_proto.clone()
     };
-    let controller = JsObject::from_proto_and_data(
-        Some(proto),
-        Controlled {
-            stream: stream.clone(),
-        },
-    );
+    let data = Controlled {
+        stream: stream.clone(),
+    };
+    let controller = JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut());
     with_readable(stream, |r| {
         r.bytes = bytes;
         r.high_water_mark = mark;
@@ -1420,14 +1419,12 @@ fn acquire_reader_on(
             None
         }
     };
-    let reader = JsObject::from_proto_and_data(
-        Some(proto),
-        Reader {
-            stream: Some(stream.clone()),
-            closed,
-            closed_resolvers: resolvers,
-        },
-    );
+    let data = Reader {
+        stream: Some(stream.clone()),
+        closed,
+        closed_resolvers: resolvers,
+    };
+    let reader = JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut());
     with_readable(stream, |r| r.reader = Some(reader.clone()));
     Ok(reader)
 }
@@ -1577,15 +1574,12 @@ fn readable_values(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     let prevent_cancel = get(&arg(args, 0), "preventCancel", context)?.to_boolean();
     let reader = acquire_reader(context, &stream, false)?;
     let proto = classes(context)?.iterator_proto.clone();
-    Ok(JsObject::from_proto_and_data(
-        Some(proto),
-        Iteration {
-            reader,
-            prevent_cancel,
-            done: false,
-        },
-    )
-    .into())
+    let data = Iteration {
+        reader,
+        prevent_cancel,
+        done: false,
+    };
+    Ok(JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut()).into())
 }
 
 fn iteration_of(value: &JsValue) -> JsResult<JsObject> {
@@ -1808,21 +1802,19 @@ pub(crate) fn tee(context: &mut Context, stream: &JsObject) -> JsResult<(JsObjec
     let reader = acquire_reader(context, stream, false)?;
     let (cancel_promise, cancel_resolvers) = pending(context);
     let bytes = with_readable(stream, |r| r.bytes);
-    let tee = JsObject::from_proto_and_data(
-        None,
-        Tee {
-            stream: stream.clone(),
-            reader: reader.clone(),
-            branches: Vec::new(),
-            reading: false,
-            read_again: false,
-            cancelled: [false, false],
-            reasons: vec![JsValue::undefined(), JsValue::undefined()],
-            bytes,
-            cancel_promise,
-            cancel_resolvers: Some(cancel_resolvers),
-        },
-    );
+    let data = Tee {
+        stream: stream.clone(),
+        reader: reader.clone(),
+        branches: Vec::new(),
+        reading: false,
+        read_again: false,
+        cancelled: [false, false],
+        reasons: vec![JsValue::undefined(), JsValue::undefined()],
+        bytes,
+        cancel_promise,
+        cancel_resolvers: Some(cancel_resolvers),
+    };
+    let tee = JsObject::from_proto_and_data_in(None, data, context.heap_mut());
     let mut branches = Vec::new();
     for which in 0..2usize {
         let source = object(context);
@@ -2026,23 +2018,21 @@ fn pipe_to(
     let reader = acquire_reader(context, source, false)?;
     let writer = acquire_writer(context, &dest)?;
     let (promise, resolvers) = pending(context);
-    let pipe = JsObject::from_proto_and_data(
-        None,
-        Pipe {
-            source: source.clone(),
-            dest: dest.clone(),
-            reader: reader.clone(),
-            writer: writer.clone(),
-            prevent_close,
-            prevent_abort,
-            prevent_cancel,
-            shutting_down: false,
-            finished: false,
-            signal: signal.clone(),
-            listener: JsValue::undefined(),
-            resolvers,
-        },
-    );
+    let data = Pipe {
+        source: source.clone(),
+        dest: dest.clone(),
+        reader: reader.clone(),
+        writer: writer.clone(),
+        prevent_close,
+        prevent_abort,
+        prevent_cancel,
+        shutting_down: false,
+        finished: false,
+        signal: signal.clone(),
+        listener: JsValue::undefined(),
+        resolvers,
+    };
+    let pipe = JsObject::from_proto_and_data_in(None, data, context.heap_mut());
     if signal.is_object() {
         if get(&signal, "aborted", context)?.to_boolean() {
             pipe_abort(context, &pipe)?;
@@ -2440,7 +2430,8 @@ fn construct_writable(
 ) -> JsResult<JsValue> {
     let proto = classes(context)?.writable_proto.clone();
     let proto = prototype_for(this, "WritableStream", proto, context)?;
-    let stream = JsObject::from_proto_and_data(Some(proto), new_writable_state());
+    let data = new_writable_state();
+    let stream = JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut());
     setup_writable(context, &stream, &arg(args, 0), &arg(args, 1))?;
     Ok(stream.into())
 }
@@ -2476,7 +2467,8 @@ pub(crate) fn new_writable(
     strategy: &JsValue,
 ) -> JsResult<JsObject> {
     let proto = classes(context)?.writable_proto.clone();
-    let stream = JsObject::from_proto_and_data(Some(proto), new_writable_state());
+    let data = new_writable_state();
+    let stream = JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut());
     setup_writable(context, &stream, sink, strategy)?;
     Ok(stream)
 }
@@ -2503,12 +2495,10 @@ fn setup_writable(
     let close = method_of(&sink, "close", context)?;
     let abort = method_of(&sink, "abort", context)?;
     let proto = classes(context)?.writable_controller_proto.clone();
-    let controller = JsObject::from_proto_and_data(
-        Some(proto),
-        Controlled {
-            stream: stream.clone(),
-        },
-    );
+    let data = Controlled {
+        stream: stream.clone(),
+    };
+    let controller = JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut());
     // The controller's `signal`, aborted when the stream is.
     let abort_controller = crate::native::construct_global(context, "AbortController", &[])
         .map(JsValue::from)
@@ -2611,16 +2601,14 @@ fn acquire_writer_on(
             None
         }
     };
-    let writer = JsObject::from_proto_and_data(
-        Some(proto),
-        Writer {
-            stream: Some(stream.clone()),
-            ready,
-            ready_resolvers,
-            closed,
-            closed_resolvers,
-        },
-    );
+    let data = Writer {
+        stream: Some(stream.clone()),
+        ready,
+        ready_resolvers,
+        closed,
+        closed_resolvers,
+    };
+    let writer = JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut());
     with_writable(stream, |w| w.writer = Some(writer.clone()));
     Ok(writer)
 }
@@ -3227,20 +3215,18 @@ fn make_transform(
     let transform_fn = method_of(&transformer, "transform", context)?;
     let flush = method_of(&transformer, "flush", context)?;
     let cancel = method_of(&transformer, "cancel", context)?;
-    let stream = JsObject::from_proto_and_data(
-        Some(proto),
-        Transform {
-            readable: None,
-            writable: None,
-            backpressure: false,
-            backpressure_changed: None,
-            controller: None,
-            transformer: transformer.clone(),
-            transform: transform_fn,
-            flush,
-            cancel,
-        },
-    );
+    let data = Transform {
+        readable: None,
+        writable: None,
+        backpressure: false,
+        backpressure_changed: None,
+        controller: None,
+        transformer: transformer.clone(),
+        transform: transform_fn,
+        flush,
+        cancel,
+    };
+    let stream = JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut());
     let (start_promise, start_resolvers) = pending(context);
     let sink = object(context);
     let starting = native(
@@ -3299,12 +3285,10 @@ fn make_transform(
     };
     let readable = new_readable(context, &source.into(), &readable_strategy)?;
     let proto = classes(context)?.transform_controller_proto.clone();
-    let controller = JsObject::from_proto_and_data(
-        Some(proto),
-        Controlled {
-            stream: stream.clone(),
-        },
-    );
+    let data = Controlled {
+        stream: stream.clone(),
+    };
+    let controller = JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut());
     with_transform(&stream, |t| {
         t.readable = Some(readable);
         t.writable = Some(writable);
@@ -3629,9 +3613,11 @@ pub(crate) fn pair_instance(
     extra: JsValue,
 ) -> JsResult<JsObject> {
     let proto = prototype_for(new_target, name, fallback, context)?;
-    Ok(JsObject::from_proto_and_data(
+    let data = Pair { transform, extra };
+    Ok(JsObject::from_proto_and_data_in(
         Some(proto),
-        Pair { transform, extra },
+        data,
+        context.heap_mut(),
     ))
 }
 
@@ -3645,8 +3631,9 @@ pub(crate) fn native_transform<T: Trace + Clone + 'static>(
     flush: fn(&T, &JsValue, &mut Context) -> JsResult<()>,
 ) -> JsResult<JsObject> {
     let transformer = object(context);
+    let realm = context.realm().clone();
     let on_chunk = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
             move |_, args, state: &T, cx| {
                 transform(state, arg(args, 0), &arg(args, 1), cx)?;
@@ -3657,9 +3644,9 @@ pub(crate) fn native_transform<T: Trace + Clone + 'static>(
     )
     .name(js_string!("transform"))
     .length(2)
-    .build();
+    .build_in(context.heap_mut());
     let on_end = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
             move |_, args, state: &T, cx| {
                 flush(state, &arg(args, 0), cx)?;
@@ -3670,7 +3657,7 @@ pub(crate) fn native_transform<T: Trace + Clone + 'static>(
     )
     .name(js_string!("flush"))
     .length(1)
-    .build();
+    .build_in(context.heap_mut());
     transformer.set(js_string!("transform"), on_chunk, false, context)?;
     transformer.set(js_string!("flush"), on_end, false, context)?;
     new_transform(context, &transformer.into())
@@ -3707,7 +3694,7 @@ fn construct_text_encoder_stream(
             "Class constructor TextEncoderStream cannot be invoked without 'new'",
         ));
     }
-    let carry = JsObject::from_proto_and_data(None, TextCarry::default());
+    let carry = JsObject::from_proto_and_data_in(None, TextCarry::default(), context.heap_mut());
     let transform = native_transform(
         context,
         carry,
@@ -3893,17 +3880,15 @@ fn construct_text_decoder_stream(
     let options = arg(args, 1);
     let fatal = get(&options, "fatal", context)?.to_boolean();
     let ignore_bom = get(&options, "ignoreBOM", context)?.to_boolean();
-    let carry = JsObject::from_proto_and_data(
-        None,
-        TextCarry {
-            encoding: encoding.to_owned(),
-            fatal,
-            ignore_bom,
-            high_surrogate: None,
-            pending: Vec::new(),
-            bom_seen: false,
-        },
-    );
+    let data = TextCarry {
+        encoding: encoding.to_owned(),
+        fatal,
+        ignore_bom,
+        high_surrogate: None,
+        pending: Vec::new(),
+        bom_seen: false,
+    };
+    let carry = JsObject::from_proto_and_data_in(None, data, context.heap_mut());
     let transform = native_transform(
         context,
         carry,

@@ -819,14 +819,15 @@ fn construct_assertion_error(
 }
 
 fn assertion_error(context: &mut Context) -> JsResult<JsObject> {
+    let realm = context.realm().clone();
     let class: JsObject = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_fn_ptr(construct_assertion_error),
     )
     .name(js_string!("AssertionError"))
     .length(1)
     .constructor(true)
-    .build()
+    .build_in(context.heap_mut())
     .into();
     let (error_prototype, error_constructor) = {
         let error = context.intrinsics().constructors().error();

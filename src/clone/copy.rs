@@ -426,7 +426,8 @@ fn make(tree: &Tree, to: &mut Context, made: &mut Made) -> JsResult<JsValue> {
         } => make_shared_view(*kind, buffer, *byte_offset, *byte_length, to, made)?,
         Tree::Map(_) | Tree::Set(_) | Tree::Array(_) => make_collection(tree, to, made)?,
         Tree::Object(fields) => {
-            let object = JsObject::with_object_proto(to.intrinsics());
+            let proto = to.intrinsics().constructors().object().prototype();
+            let object = JsObject::with_object_proto_in(proto, to.heap_mut());
             made.push(object.clone());
             for (name, item) in fields {
                 let item = make(item, to, made)?;

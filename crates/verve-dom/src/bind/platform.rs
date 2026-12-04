@@ -728,12 +728,13 @@ fn element_constructor(
     make: boa_engine::native_function::NativeFunctionPointer,
 ) -> JsResult<()> {
     let prototype = crate::state::class_prototype(context, class);
+    let realm = context.realm().clone();
     let constructor: JsObject =
-        FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(make))
+        FunctionObjectBuilder::new(&realm, NativeFunction::from_fn_ptr(make))
             .name(JsString::from(name))
             .length(0)
             .constructor(true)
-            .build()
+            .build_in(context.heap_mut())
             .into();
     constructor.define_property_or_throw(
         js_string!("prototype"),

@@ -38,7 +38,7 @@ impl Finalize for RangeHandle {
 /// A `Range` object for `slot`, taking over the reference `slot` was allocated with.
 fn range_object(context: &mut Context, slot: u32, prototype: JsObject) -> JsObject {
     let queue = shared(context).borrow().dom.ranges.release_queue();
-    JsObject::from_proto_and_data(prototype, RangeHandle { slot, queue })
+    JsObject::from_proto_and_data_in(prototype, RangeHandle { slot, queue }, context.heap_mut())
 }
 
 /// A new `Range` holding `data`.

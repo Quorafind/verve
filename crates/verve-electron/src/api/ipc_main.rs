@@ -484,7 +484,7 @@ pub(crate) fn sweep(context: &mut Context) -> Option<Instant> {
     if Instant::now() < due {
         return Some(due);
     }
-    boa_engine::gc::force_collect();
+    context.collect_gc();
     let mut watched = state.unanswered.borrow_mut();
     watched.retain_mut(|(weak, tries)| {
         *tries += 1;

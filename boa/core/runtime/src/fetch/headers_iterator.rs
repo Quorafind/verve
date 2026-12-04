@@ -116,7 +116,7 @@ impl HeadersIterator {
             .ok_or_else(|| boa_engine::js_error!(Error: "Headers Iterator not registered"))?
             .prototype();
 
-        let headers_iterator = JsObject::from_proto_and_data(proto, iter);
+        let headers_iterator = JsObject::from_proto_and_data_in(proto, iter, context.heap_mut());
         Ok(headers_iterator.into())
     }
 }

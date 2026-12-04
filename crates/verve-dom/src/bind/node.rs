@@ -208,8 +208,13 @@ fn make_wrapper(context: &mut Context, id: NodeId) -> Option<JsObject> {
         }
     };
     let object = match sibling_wrapper(context, id) {
-        Some(sibling) => verve::dom_events::host_target_beside(prototype, host_id_of(id), &sibling),
-        None => verve::dom_events::host_target(prototype, host_id_of(id)),
+        Some(sibling) => verve::dom_events::host_target_beside_in(
+            prototype,
+            host_id_of(id),
+            &sibling,
+            context.heap_mut(),
+        ),
+        None => verve::dom_events::host_target_in(prototype, host_id_of(id), context.heap_mut()),
     };
     shared(context)
         .borrow_mut()
@@ -1231,7 +1236,7 @@ fn construct_node(
 ) -> JsResult<JsValue> {
     let prototype = prototype_of_target(new_target, context)?;
     let id = with_dom(context, make);
-    let object = verve::dom_events::host_target(prototype, host_id_of(id));
+    let object = verve::dom_events::host_target_in(prototype, host_id_of(id), context.heap_mut());
     adopt(context, id, &object);
     Ok(object.into())
 }

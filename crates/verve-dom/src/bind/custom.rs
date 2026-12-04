@@ -99,7 +99,11 @@ pub fn construct_html_element(
         return Ok(object.into());
     }
     let id = with_dom(context, |dom| dom.create_element(&tag));
-    let object = verve::dom_events::host_target(prototype, super::node::host_id_of(id));
+    let object = verve::dom_events::host_target_in(
+        prototype,
+        super::node::host_id_of(id),
+        context.heap_mut(),
+    );
     super::node::adopt(context, id, &object);
     shared(context).borrow_mut().custom.nodes.insert(id);
     Ok(object.into())

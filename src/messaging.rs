@@ -83,7 +83,7 @@ pub(crate) fn make_classes(
         0,
         |prototype, _, cx| {
             let port_proto = dom(cx)?.messaging.port_proto.clone();
-            let (one, two) = (new_port(&port_proto), new_port(&port_proto));
+            let (one, two) = (new_port(&port_proto, cx), new_port(&port_proto, cx));
             entangle(&one, &two)?;
             entangle(&two, &one)?;
             let channel = object(cx);
@@ -154,8 +154,8 @@ pub(crate) fn make_classes(
 
 // ─── MessagePort ────────────────────────────────────────────────────────────────────────────
 
-fn new_port(proto: &JsObject) -> JsObject {
-    JsObject::from_proto_and_data(
+fn new_port(proto: &JsObject, context: &mut Context) -> JsObject {
+    JsObject::from_proto_and_data_in(
         proto.clone(),
         TargetData::new(Kind::Port {
             other: None,
@@ -163,6 +163,7 @@ fn new_port(proto: &JsObject) -> JsObject {
             closed: false,
             queue: Vec::new(),
         }),
+        context.heap_mut(),
     )
 }
 
@@ -301,7 +302,7 @@ const PORT_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 /// The realm's classes could not be made.
 pub fn adopt_port(end: PortEnd, context: &mut Context) -> JsResult<JsValue> {
     let proto = dom(context)?.messaging.port_proto.clone();
-    let port = new_port(&proto);
+    let port = new_port(&proto, context);
     attach(&port, end, context)?;
     Ok(port.into())
 }
@@ -533,12 +534,13 @@ fn make_channel(
         ));
     }
     let name = arg_text(args, 0, context)?;
-    let channel = JsObject::from_proto_and_data(
+    let channel = JsObject::from_proto_and_data_in(
         prototype.clone(),
         TargetData::new(Kind::Channel {
             name,
             closed: false,
         }),
+        context.heap_mut(),
     );
     dom(context)?
         .messaging
@@ -671,7 +673,7 @@ fn make_socket(
         ));
     }
     let href = url.to_string();
-    let socket = JsObject::from_proto_and_data(
+    let socket = JsObject::from_proto_and_data_in(
         prototype.clone(),
         TargetData::new(Kind::Socket {
             url: href.clone(),
@@ -679,6 +681,7 @@ fn make_socket(
             binary_type: "blob".into(),
             buffered: 0.,
         }),
+        context.heap_mut(),
     );
     if crate::network::websocket::connect(&socket, &url, &arg(args, 1), context)? {
         return Ok(socket);

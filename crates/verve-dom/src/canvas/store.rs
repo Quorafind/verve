@@ -125,7 +125,7 @@ impl CanvasStore {
 /// The script object for `id`: the one handed out before while a script still holds it, else a
 /// new `class` object.
 pub fn canvas_object(
-    context: &Context,
+    context: &mut Context,
     id: CanvasId,
     (kind, class): (Kind, &'static str),
 ) -> JsObject {

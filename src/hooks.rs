@@ -115,8 +115,12 @@ pub(crate) struct Hooks;
 struct Registered(#[unsafe_ignore_trace] Vec<(JsObject, JsValue)>);
 
 impl HostHooks for Hooks {
-    fn create_global_object(&self, intrinsics: &Intrinsics) -> JsObject {
-        crate::vm::global_object(intrinsics)
+    fn create_global_object_in(
+        &self,
+        intrinsics: &Intrinsics,
+        heap: &mut boa_engine::heap::Heap,
+    ) -> JsObject {
+        crate::vm::global_object(intrinsics, heap)
     }
 
     fn ensure_can_compile_strings(
@@ -841,7 +845,7 @@ fn channel(context: &mut Context, name: &JsValue) -> JsResult<JsValue> {
     let registry = match context.get_data::<Channels>() {
         Some(channels) => channels.0.clone(),
         None => {
-            let registry = JsObject::with_null_proto();
+            let registry = JsObject::with_null_proto_in(context.heap_mut());
             context.insert_data(Channels(registry.clone()));
             registry
         }

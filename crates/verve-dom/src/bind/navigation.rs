@@ -36,7 +36,11 @@ fn make_entry(
     state: JsValue,
 ) -> JsResult<JsObject> {
     let prototype = crate::state::class_prototype(context, "NavigationHistoryEntry");
-    let object = verve::dom_events::host_target(prototype, ENTRY_TAG | (index as u64));
+    let object = verve::dom_events::host_target_in(
+        prototype,
+        ENTRY_TAG | (index as u64),
+        context.heap_mut(),
+    );
     set(&object, "id", js_text(&entry_id(index)), context)?;
     set(&object, "key", js_text(&entry_key(index)), context)?;
     set(&object, "url", js_text(url), context)?;
@@ -318,7 +322,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     )?;
     verve::dom_events::handler_accessors(context, &nav_proto, NAV_HANDLER_EVENTS)?;
 
-    let navigation = verve::dom_events::host_target(nav_proto, NAV_TAG);
+    let navigation = verve::dom_events::host_target_in(nav_proto, NAV_TAG, context.heap_mut());
     context.register_global_property(js_string!("navigation"), navigation, Attribute::all())?;
     Ok(())
 }

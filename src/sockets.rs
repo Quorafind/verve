@@ -858,7 +858,7 @@ fn headers(this: &JsValue, context: &mut Context) -> JsResult<JsObject> {
     if let Some(headers) = existing.as_object() {
         return Ok(headers);
     }
-    let headers = JsObject::with_null_proto();
+    let headers = JsObject::with_null_proto_in(context.heap_mut());
     if let Some(target) = this.as_object() {
         crate::native::hidden(&target, js_string!("__headers"), headers.clone(), context)?;
     }
@@ -892,7 +892,7 @@ const OUTGOING_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     }),
     ("getHeaders", 0, |this, _, cx| {
         let own = headers(this, cx)?;
-        let copy = JsObject::with_null_proto();
+        let copy = JsObject::with_null_proto_in(cx.heap_mut());
         for key in own.own_property_keys(cx)? {
             let value = own.get(key.clone(), cx)?;
             copy.set(key, value, false, cx)?;

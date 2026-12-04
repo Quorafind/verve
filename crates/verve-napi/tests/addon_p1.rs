@@ -466,7 +466,7 @@ fn verify_buffers_and_lifecycle(context: &mut Context, state: &NapiState) {
         ),
         "77|88|-1|999"
     );
-    boa_gc::force_collect();
+    context.collect_gc();
     assert!(state.poll(context));
     assert_eq!(
         eval_str(
@@ -488,10 +488,10 @@ fn verify_refs_promises_and_scalars(context: &mut Context) {
         ),
         "alive"
     );
-    boa_gc::force_collect();
+    context.collect_gc();
     assert_eq!(eval_str(context, "p1.getSavedRef().label"), "alive");
     assert_eq!(eval_str(context, "p1.unrefSaved()"), "0");
-    boa_gc::force_collect();
+    context.collect_gc();
     assert_eq!(eval_str(context, "typeof p1.getSavedRef()"), "undefined");
 
     assert_eq!(
@@ -531,8 +531,9 @@ fn p1_arrays_buffers_wrap_refs_finalizers_promises_dates_symbols_and_bigints() {
 
     let mut context = Context::default();
     let state = make_state();
-    let module = JsObject::with_object_proto(context.intrinsics());
-    let exports = JsObject::with_object_proto(context.intrinsics());
+    let proto = context.intrinsics().constructors().object().prototype();
+    let module = JsObject::with_object_proto_in(proto.clone(), context.heap_mut());
+    let exports = JsObject::with_object_proto_in(proto, context.heap_mut());
     module
         .set(js_string!("exports"), exports.clone(), false, &mut context)
         .expect("set exports");

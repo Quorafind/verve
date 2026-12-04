@@ -931,9 +931,10 @@ pub(crate) fn make(
     context: &mut Context,
 ) -> JsResult<JsObject> {
     let options = number_options(&arg(args, 0), &arg(args, 1), context)?;
-    Ok(JsObject::from_proto_and_data(
+    Ok(JsObject::from_proto_and_data_in(
         prototype.clone(),
         NumberFormatData { options },
+        context.heap_mut(),
     ))
 }
 

@@ -18,8 +18,9 @@ pub(super) fn install_factory_and_events(context: &mut Context) -> JsResult<()> 
     let (event_ctor, event_proto) = classes.event;
     let prototype = object(context);
     prototype.set_prototype(Some(event_proto));
+    let realm = context.realm().clone();
     let ctor: JsObject = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
             |_, args, (event_ctor, prototype): &(JsObject, JsObject), cx| {
                 let kind = arg_text(args, 0, cx)?;
@@ -48,7 +49,7 @@ pub(super) fn install_factory_and_events(context: &mut Context) -> JsResult<()> 
     .name(js_string!("IDBVersionChangeEvent"))
     .length(1)
     .constructor(true)
-    .build()
+    .build_in(context.heap_mut())
     .into();
     ctor.set_prototype(Some(event_ctor));
     hidden(&prototype, js_string!("constructor"), ctor.clone(), context)?;

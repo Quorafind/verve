@@ -1510,7 +1510,7 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
         let uint8 = context.intrinsics().constructors().typed_uint8_array();
         (uint8.prototype(), uint8.constructor())
     };
-    let prototype = JsObject::with_null_proto();
+    let prototype = JsObject::with_null_proto_in(context.heap_mut());
     prototype.set_prototype(Some(uint8_prototype));
     crate::native::methods(context, &prototype, METHODS)?;
     crate::native::methods(context, &prototype, NUMBERS)?;

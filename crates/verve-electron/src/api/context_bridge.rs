@@ -289,7 +289,8 @@ impl Walk {
     /// An object, as a plain one of the world it goes to: its own enumerable properties, string
     /// and symbol keyed, getters read, the prototype left behind.
     fn plain(&mut self, source: &JsObject, context: &mut Context) -> JsResult<JsValue> {
-        let copy = JsObject::with_object_proto(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let copy = JsObject::with_object_proto_in(proto, context.heap_mut());
         self.seen.insert(source.clone(), copy.clone());
         for key in source.own_property_keys(context)? {
             if !self.read(context, |cx| is_enumerable(source, &key, cx))? {
@@ -426,8 +427,9 @@ fn proxy_function(
         }
         return proxy_function(&source, world, to, context);
     }
+    let realm = context.realm().clone();
     let proxy = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
             |_, args, crossing: &Crossing, context| call_across(crossing, args, context),
             Crossing {
@@ -439,7 +441,7 @@ fn proxy_function(
     )
     .name(js_string!(""))
     .length(0)
-    .build();
+    .build_in(context.heap_mut());
     let record = JsArray::from_iter([original.clone().into(), JsValue::from(from)], context);
     proxies(context).set(&proxy, record.into(), context)?;
     Ok(proxy.into())
@@ -508,8 +510,9 @@ fn proxy_promise(
         resolvers.reject.clone().into(),
     );
     let settle = |resolve: bool, context: &mut Context| -> JsResult<JsFunction> {
+        let realm = context.realm().clone();
         let function = FunctionObjectBuilder::new(
-            context.realm(),
+            &realm,
             NativeFunction::from_copy_closure_with_captures(
                 move |_, args, (on_resolve, on_reject): &(JsObject, JsObject), context| {
                     let value = arg(args, 0);
@@ -528,7 +531,7 @@ fn proxy_promise(
                 settlers.clone(),
             ),
         )
-        .build();
+        .build_in(context.heap_mut());
         JsFunction::from_object(function.into()).ok_or_else(|| native::error("not a function"))
     };
     let (on_value, on_reason) = (settle(true, context)?, settle(false, context)?);
@@ -539,7 +542,7 @@ fn proxy_promise(
     // engine's own constructor.
     in_world(context, from, |cx| -> JsResult<()> {
         let (relay, resolvers) = JsPromise::new_pending(cx);
-        let plain = JsObject::with_null_proto();
+        let plain = JsObject::with_null_proto_in(cx.heap_mut());
         JsObject::from(relay.clone()).create_data_property_or_throw(
             js_string!("constructor"),
             plain,

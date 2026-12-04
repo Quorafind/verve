@@ -302,7 +302,7 @@ fn init_outgoing(target: &JsObject, _: &[JsValue], cx: &mut Context) -> JsResult
     )?;
     target.set(js_string!("headersSent"), false, false, cx)?;
     target.set(js_string!("statusCode"), 200, false, cx)?;
-    let headers = JsObject::with_null_proto();
+    let headers = JsObject::with_null_proto_in(cx.heap_mut());
     hidden(target, js_string!("__headers"), headers, cx)?;
     let names = object(cx);
     hidden(target, js_string!("__headerNames"), names, cx)?;
@@ -632,8 +632,8 @@ fn assign_headers(
     join: bool,
     cx: &mut Context,
 ) -> JsResult<()> {
-    let headers = JsObject::with_null_proto();
-    let distinct = JsObject::with_null_proto();
+    let headers = JsObject::with_null_proto_in(cx.heap_mut());
+    let distinct = JsObject::with_null_proto_in(cx.heap_mut());
     let mut raw = Vec::new();
     const SINGLE: &[&str] = &[
         "age",
@@ -889,12 +889,10 @@ fn attach(socket: &JsValue, response: bool, server: JsValue, cx: &mut Context) -
     if get(socket, "__httpParser", cx)?.is_object() {
         return Ok(());
     }
-    let native = JsObject::from_proto_and_data(
-        None,
-        Data {
-            parser: RefCell::new(Parser::new(response)),
-        },
-    );
+    let data = Data {
+        parser: RefCell::new(Parser::new(response)),
+    };
+    let native = JsObject::from_proto_and_data_in(None, data, cx.heap_mut());
     put(socket, "__httpParser", native, cx)?;
     put(socket, "__httpServer", server, cx)?;
     let data = closure(
@@ -1026,13 +1024,15 @@ fn agent_init(target: &JsObject, args: &[JsValue], cx: &mut Context) -> JsResult
         )?;
     }
     for key in ["sockets", "freeSockets", "requests"] {
-        target.set(JsString::from(key), JsObject::with_null_proto(), false, cx)?;
+        let map = JsObject::with_null_proto_in(cx.heap_mut());
+        target.set(JsString::from(key), map, false, cx)?;
     }
     // Node 24's `proxyEnv`: this agent's own proxy variables (`process.env` or any object).
     let env = get(&options, "proxyEnv", cx)?;
     if env.is_object() {
         let config = std::rc::Rc::new(proxy::config_of_env(&env, cx)?);
-        let data = JsObject::from_proto_and_data(None, proxy::ConfigData { config });
+        let data = proxy::ConfigData { config };
+        let data = JsObject::from_proto_and_data_in(None, data, cx.heap_mut());
         hidden(target, js_string!("__proxyConfig"), data, cx)?;
     }
     Ok(())
@@ -1406,7 +1406,7 @@ fn request(args: &[JsValue], https: bool, cx: &mut Context) -> JsResult<JsValue>
             connection_options.set(js_string!("path"), socket_path, false, cx)?;
         }
         if let Some(via) = &via {
-            let route = proxy::via_object(via.clone());
+            let route = proxy::via_object(via.clone(), cx);
             hidden(&connection_options, js_string!("__verveVia"), route, cx)?;
         }
         let connection_options: JsValue = connection_options.into();
