@@ -1,0 +1,15 @@
+[package]
+name = "boa_regex"
+description = "ECMAScript regular expression bytecode compiler and backtracking VM for Boa JIT v2."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+
+[lints]
+workspace = true

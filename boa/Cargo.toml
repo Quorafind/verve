@@ -47,6 +47,7 @@ boa_macros = { version = "~0.22.0", path = "core/macros" }
 boa_masm = { version = "~0.22.0", path = "core/masm" }
 boa_mir = { version = "~0.22.0", path = "core/mir" }
 boa_parser = { version = "~0.22.0", path = "core/parser" }
+boa_regex = { version = "~0.22.0", path = "core/regex" }
 boa_runtime = { version = "~0.22.0", path = "core/runtime" }
 boa_string = { version = "~0.22.0", path = "core/string" }
 boa_wintertc = { version = "~0.22.0", path = "core/wintertc" }
