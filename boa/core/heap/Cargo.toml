@@ -10,6 +10,10 @@ rust-version.workspace = true
 
 [dependencies]
 boa_jit_abi.workspace = true
+boa_macros.workspace = true
+
+[dev-dependencies]
+trybuild.workspace = true
 
 [lints]
 workspace = true
