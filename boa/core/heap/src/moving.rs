@@ -15,7 +15,7 @@ use crate::global::GlobalTable;
 use crate::immix::{BlockAddr, ImmixSpace, set_cell_bitmap_bit};
 use crate::raw::{
     BITMAP_WORDS, BLOCK_SIZE, CellPtr, GlobalSlab, GlobalSlabPtr, IMMIX_HEADER_BYTES, LINE_SIZE,
-    LINES_PER_BLOCK, ScopeArena, read_forwarding, relocate_cell_bytes,
+    LINES_PER_BLOCK, ScopeArena, read_forwarding, relocate_cell_bytes, relocate_heap_shape_header,
 };
 
 #[derive(Debug)]
@@ -435,6 +435,7 @@ pub(crate) fn relocate_cell_list(
         if !visited.insert(cell) {
             continue;
         }
+        relocate_heap_shape_header(cell);
         visitor.clear(true);
         let r = cell.as_cell_ref();
         (r.kind().trace)(r, visitor);

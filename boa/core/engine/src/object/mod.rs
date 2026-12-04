@@ -30,7 +30,9 @@ use std::{
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod header;
 pub(crate) mod internal_methods;
+pub(crate) mod slots;
 
 pub mod builtins;
 mod datatypes;

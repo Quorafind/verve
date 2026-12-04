@@ -8,12 +8,13 @@ use core::cell::RefCell;
 use core::mem::size_of;
 
 use crate::{
-    BLOCK_MASK, CELL_ALIGN, CellHeader, CellKind, CellPtr, CellShape, CellSpace, GcKind, Heap,
-    HeapConfig, HeapWeakMap, IMMIX_HEADER_BYTES, LARGE_THRESHOLD, LINE_SIZE, ManagedCell, RawValue,
-    SizeRule, VerifyError, Visitor, cell_header_payload_offset, cell_ptr_from_raw_value,
-    clone_raw_weak, collection_epoch, collection_epoch_ptr, drop_raw_global, drop_raw_weak,
-    managed_shape, mark_dirty_cell, raw_global_cell_ptr, raw_global_equals, raw_global_from_cell,
-    raw_value_slot_ref, raw_weak_cell_ptr, raw_weak_from_cell, untyped_cell_type_id,
+    BLOCK_MASK, CELL_ALIGN, CellHeader, CellKind, CellPtr, CellRef, CellShape, CellSpace, GcKind,
+    Heap, HeapConfig, HeapWeakMap, IMMIX_HEADER_BYTES, LARGE_THRESHOLD, LINE_SIZE, ManagedCell,
+    RawValue, SHAPE_INSTANCE_KIND_OFFSET, SizeRule, VerifyError, Visitor,
+    cell_header_payload_offset, cell_ptr_from_raw_value, clone_raw_weak, collection_epoch,
+    collection_epoch_ptr, drop_raw_global, drop_raw_weak, managed_shape, mark_dirty_cell,
+    raw_global_cell_ptr, raw_global_equals, raw_global_from_cell, raw_value_slot_ref,
+    raw_weak_cell_ptr, raw_weak_from_cell, set_heap_shape, untyped_cell_type_id,
 };
 
 #[derive(boa_heap::Trace)]
@@ -980,4 +981,273 @@ fn global_slab_o1_reuses_slots_across_chunks_and_survives_out_of_order_drop() {
     // Dropping the heap before the final handle must not UAF when the leaked handle drops later.
     drop(heap);
     assert_eq!(drop_raw_global(leaked), 0);
+}
+
+#[repr(C)]
+struct MockShapeCell {
+    header: CellHeader,
+    instance_kind: &'static CellKind,
+    id: u32,
+    instance_words: u16,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(MockShapeCell, instance_kind) == SHAPE_INSTANCE_KIND_OFFSET);
+};
+
+static MOCK_SHAPE_KIND: CellKind = CellKind {
+    name: "MockShapeCell",
+    size: SizeRule::Fixed(size_of::<MockShapeCell>()),
+    trace: |_, _| {},
+    finalize: None,
+    type_id: TypeId::of::<MockShapeCell>,
+};
+static MOCK_SHAPE_CELL_SHAPE: CellShape = CellShape {
+    kind: &MOCK_SHAPE_KIND,
+};
+
+fn mock_js_object_size(cell: CellRef<'_>) -> usize {
+    let shape = cell
+        .heap_shape()
+        .expect("MockJsObject must have heap shape");
+    let shape_cell = shape
+        .as_cell_ref()
+        .downcast_ref::<MockShapeCell>(&MOCK_SHAPE_CELL_SHAPE)
+        .expect("MockShapeCell");
+    usize::from(shape_cell.instance_words) * CELL_ALIGN
+}
+
+fn mock_js_object_trace(cell: CellRef<'_>, visitor: &mut Visitor) {
+    // Payload words after `+0` shape word: `[slots, elements, hash+flags, in0, in1, in2, in3]`.
+    let words = cell.payload_values();
+    visitor.visit_raw_value_slot(raw_value_slot_ref(&words[0]));
+    visitor.visit_raw_value_slot(raw_value_slot_ref(&words[1]));
+    for slot in &words[3..7] {
+        visitor.visit_raw_value_slot(raw_value_slot_ref(slot));
+    }
+}
+
+static MOCK_JS_OBJECT_KIND: CellKind = CellKind {
+    name: "MockJsObject64",
+    size: SizeRule::Dynamic(mock_js_object_size),
+    trace: mock_js_object_trace,
+    finalize: None,
+    type_id: untyped_cell_type_id,
+};
+
+fn mock_shape_id(heap: &Heap, obj: CellPtr) -> u32 {
+    let shape = heap
+        .cell_ref(obj)
+        .expect("obj live")
+        .heap_shape()
+        .expect("obj heap shape");
+    heap.cell_ref(shape)
+        .expect("shape live")
+        .downcast_ref::<MockShapeCell>(&MOCK_SHAPE_CELL_SHAPE)
+        .expect("MockShapeCell")
+        .id
+}
+
+#[test]
+fn heap_shaped_object_relocates_shape_and_slots_across_minor_and_full_gc() {
+    use core::cell::Cell;
+
+    let mut heap = Heap::new();
+    heap.set_generational(true);
+    heap.set_move_all(true);
+    heap.set_verify_on_gc(true);
+
+    let shape1 = heap.alloc_fixed(
+        &MOCK_SHAPE_CELL_SHAPE,
+        MockShapeCell {
+            header: CellHeader::new(&MOCK_SHAPE_CELL_SHAPE),
+            instance_kind: &MOCK_JS_OBJECT_KIND,
+            id: 1,
+            instance_words: 8, // 64 bytes = 32B header + 4 in-object RawValue slots
+        },
+    );
+    let child_a = heap.alloc_managed_raw(SmallManaged { id: 10 });
+    let child_b = heap.alloc_managed_raw(SmallManaged { id: 20 });
+
+    let obj = heap.alloc_heap_shaped_raw(shape1, 64, |_| {});
+    assert_eq!(heap.cell_ref(obj).expect("obj").byte_size(), 64);
+    assert_eq!(heap.cell_ref(obj).expect("obj").heap_shape(), Some(shape1));
+    assert!(!obj.is_managed::<SmallManaged>());
+    {
+        let words = heap.cell_ref(obj).expect("obj").payload_values();
+        assert_eq!(words.len(), 7);
+        words[0].set(RawValue::NULL);
+        words[1].set(RawValue::NULL);
+        words[3].set(RawValue::from_i32(42));
+        words[4].set(RawValue::from_f64(3.5));
+        words[5].set(child_a.to_raw_value().expect("child_a raw"));
+        words[6].set(child_b.to_raw_value().expect("child_b raw"));
+    }
+
+    // Root only `obj`; `shape1`, `child_a`, and `child_b` stay alive strictly through `obj`.
+    let root_obj = Cell::new(obj.to_raw_value().expect("obj raw"));
+    let mut rv = Visitor::new();
+    rv.visit_raw_value_slot(raw_value_slot_ref(&root_obj));
+
+    // Round 1 (minor GC + move_all): promotes and relocates `obj`, `shape1`, `child_a`, `child_b`.
+    heap.collect_minor_with_roots_visitor(&rv);
+    let obj_after_minor = cell_ptr_from_raw_value(root_obj.get()).expect("relocated obj");
+    let shape1_after_minor = heap
+        .cell_ref(obj_after_minor)
+        .expect("obj live")
+        .heap_shape()
+        .expect("heap shape");
+    assert_ne!(obj_after_minor, obj);
+    assert_ne!(shape1_after_minor, shape1);
+    assert!(heap.is_old(obj_after_minor) && heap.is_old(shape1_after_minor));
+    assert_eq!(mock_shape_id(&heap, obj_after_minor), 1);
+
+    // Upgrade the old object to a brand-new young `shape2` via `set_heap_shape` (fires write barrier).
+    let shape2 = heap.alloc_fixed(
+        &MOCK_SHAPE_CELL_SHAPE,
+        MockShapeCell {
+            header: CellHeader::new(&MOCK_SHAPE_CELL_SHAPE),
+            instance_kind: &MOCK_JS_OBJECT_KIND,
+            id: 2,
+            instance_words: 8,
+        },
+    );
+    assert!(heap.is_young(shape2));
+    set_heap_shape(obj_after_minor, shape2);
+    assert!(heap.is_logged(obj_after_minor));
+    assert!(heap.verify_with_visitor(&rv).is_ok());
+
+    // Round 2 (minor GC): old `obj` stays put while young `shape2` is kept alive & relocated via
+    // the remembered set; old `shape1` is not referenced anymore.
+    heap.collect_minor_with_roots_visitor(&rv);
+    let obj_r2 = cell_ptr_from_raw_value(root_obj.get()).expect("obj r2");
+    assert_eq!(obj_r2, obj_after_minor);
+    let shape2_r2 = heap
+        .cell_ref(obj_r2)
+        .expect("obj live")
+        .heap_shape()
+        .expect("shape2");
+    assert_ne!(shape2_r2, shape2);
+    assert_eq!(mock_shape_id(&heap, obj_r2), 2);
+
+    // Round 3 (full GC + move_all): moves both `obj` and `shape2` again, and pins a second copy
+    // to exercise `rebuild_lines_and_finalizers_from_marks` with a moving `ShapeCell`.
+    let pin_guard = heap.pin_cell(obj_r2);
+    heap.collect_with_roots_visitor(&rv);
+    let obj_r3 = cell_ptr_from_raw_value(root_obj.get()).expect("obj r3");
+    assert_eq!(obj_r3, obj_r2);
+    let shape2_r3 = heap
+        .cell_ref(obj_r3)
+        .expect("obj live")
+        .heap_shape()
+        .expect("shape2 r3");
+    assert_ne!(shape2_r3, shape2_r2);
+    assert_eq!(mock_shape_id(&heap, obj_r3), 2);
+    drop(pin_guard);
+
+    // Round 4 (full GC + move_all, unpinned): both `obj` and `shape2` move together.
+    heap.collect_with_roots_visitor(&rv);
+    let obj_r4 = cell_ptr_from_raw_value(root_obj.get()).expect("obj r4");
+    let shape2_r4 = heap
+        .cell_ref(obj_r4)
+        .expect("obj live")
+        .heap_shape()
+        .expect("shape2 r4");
+    assert_ne!(obj_r4, obj_r3);
+    assert_ne!(shape2_r4, shape2_r3);
+    assert_eq!(mock_shape_id(&heap, obj_r4), 2);
+
+    let words = heap.cell_ref(obj_r4).expect("obj").payload_values();
+    assert_eq!(words[3].get().as_i32(), Some(42));
+    assert_eq!(words[4].get().as_f64(), Some(3.5));
+    let new_a = cell_ptr_from_raw_value(words[5].get()).expect("new child_a");
+    let new_b = cell_ptr_from_raw_value(words[6].get()).expect("new child_b");
+    assert_ne!(new_a, child_a);
+    assert_ne!(new_b, child_b);
+    assert_eq!(read_small_managed_id(&heap, new_a), 10);
+    assert_eq!(read_small_managed_id(&heap, new_b), 20);
+    assert!(heap.verify_with_visitor(&rv).is_ok());
+}
+
+fn dyn_slot_size(cell: CellRef<'_>) -> usize {
+    let cap = usize::try_from(cell.read_dynamic_len_word()).expect("slot capacity fits in usize");
+    2 * CELL_ALIGN + cap * CELL_ALIGN
+}
+
+fn dyn_slot_trace(cell: CellRef<'_>, visitor: &mut Visitor) {
+    let words = cell.payload_values();
+    for slot in &words[1..] {
+        visitor.visit_raw_value_slot(raw_value_slot_ref(slot));
+    }
+}
+
+static DYN_SLOT_KIND: CellKind = CellKind {
+    name: "DynSlotArrayTest",
+    size: SizeRule::Dynamic(dyn_slot_size),
+    trace: dyn_slot_trace,
+    finalize: None,
+    type_id: untyped_cell_type_id,
+};
+static DYN_SLOT_SHAPE: CellShape = CellShape {
+    kind: &DYN_SLOT_KIND,
+};
+
+#[test]
+fn alloc_dynamic_and_perm_dynamic_survive_move_all_and_reclaim() {
+    use core::cell::Cell;
+
+    let mut heap = Heap::new();
+    heap.set_generational(true);
+    heap.set_move_all(true);
+    heap.set_verify_on_gc(true);
+
+    // Permanent empty singleton (cap = 0 -> 16B; bytes 8..16 zeroed to cap = 0).
+    let empty_perm = heap.alloc_perm_dynamic_raw(&DYN_SLOT_SHAPE, 16, |_| {});
+    assert_eq!(heap.space_of(empty_perm), Some(CellSpace::Perm));
+    assert_eq!(heap.cell_ref(empty_perm).expect("perm").byte_size(), 16);
+
+    // Immix dynamic array (cap = 4 -> 48B) holding a live child and an unreachable sibling array.
+    let child = heap.alloc_managed_raw(SmallManaged { id: 88 });
+    let live_arr = heap.alloc_dynamic(&DYN_SLOT_SHAPE, 16 + 4 * 8, |body| {
+        body[..8].copy_from_slice(&4u64.to_ne_bytes());
+    });
+    let dead_arr = heap.alloc_dynamic(&DYN_SLOT_SHAPE, 16 + 4 * 8, |body| {
+        body[..8].copy_from_slice(&4u64.to_ne_bytes());
+    });
+    // LargeSpace dynamic array (cap = 1500 -> 12016B > 8 KiB).
+    let large_arr = heap.alloc_dynamic(&DYN_SLOT_SHAPE, 16 + 1500 * 8, |body| {
+        body[..8].copy_from_slice(&1500u64.to_ne_bytes());
+    });
+    assert_eq!(heap.space_of(live_arr), Some(CellSpace::Immix));
+    assert_eq!(heap.space_of(large_arr), Some(CellSpace::Large));
+
+    {
+        let words = heap.cell_ref(live_arr).expect("live_arr").payload_values();
+        words[1].set(RawValue::from_i32(7));
+        words[2].set(child.to_raw_value().expect("child raw"));
+    }
+
+    let root_arr = Cell::new(live_arr.to_raw_value().expect("arr raw"));
+    let root_large = Cell::new(large_arr.to_raw_value().expect("large raw"));
+    let mut rv = Visitor::new();
+    rv.visit_raw_value_slot(raw_value_slot_ref(&root_arr));
+    rv.visit_raw_value_slot(raw_value_slot_ref(&root_large));
+
+    heap.collect_minor_with_roots_visitor(&rv);
+    let after_minor = cell_ptr_from_raw_value(root_arr.get()).expect("relocated after minor");
+    assert_ne!(after_minor, live_arr);
+    heap.collect_with_roots_visitor(&rv);
+
+    assert!(!heap.is_live(dead_arr));
+    assert!(heap.is_live(empty_perm));
+    let new_arr = cell_ptr_from_raw_value(root_arr.get()).expect("relocated live_arr");
+    assert_ne!(new_arr, after_minor);
+    assert_eq!(heap.cell_ref(new_arr).expect("live").byte_size(), 48);
+    let words = heap.cell_ref(new_arr).expect("live").payload_values();
+    assert_eq!(words[1].get().as_i32(), Some(7));
+    let new_child = cell_ptr_from_raw_value(words[2].get()).expect("relocated child");
+    assert!(heap.is_live(new_child));
+    assert_eq!(read_small_managed_id(&heap, new_child), 88);
+    assert_eq!(cell_ptr_from_raw_value(root_large.get()), Some(large_arr));
+    assert!(heap.verify_with_visitor(&rv).is_ok());
 }

@@ -5,12 +5,14 @@
 use core::cell::Cell;
 use std::collections::HashSet;
 
-use boa_jit_abi::{CELL_ALIGN, FORWARDING_BIT, RawValue};
+use boa_jit_abi::{
+    CELL_ALIGN, FORWARDING_BIT, HEAP_SHAPE_BIT, RawValue, SHAPE_INSTANCE_KIND_OFFSET,
+};
 
 use crate::gc::{Heap, Visitor};
 use crate::raw::{
-    BLOCK_SIZE, CellPtr, IMMIX_HEADER_BYTES, LINE_SIZE, PREFIX_SLAB_BIT, align_up, read_forwarding,
-    read_owner_slab_checked,
+    BLOCK_SIZE, CellPtr, HEADER_FLAGS_MASK, IMMIX_HEADER_BYTES, LINE_SIZE, PREFIX_SLAB_BIT,
+    align_up, read_forwarding, read_owner_slab_checked,
 };
 
 /// Structural integrity violation detected by [`Heap::verify`].
@@ -239,6 +241,28 @@ impl VerifyCtx<'_> {
         }
     }
 
+    fn verify_heap_shape(&self, addr: usize) -> Option<CellPtr> {
+        let shape_ptr = CellPtr::from_addr(addr)?;
+        if !self.heap.is_live(shape_ptr) {
+            return None;
+        }
+        let shape_hdr = shape_ptr.read_header_word();
+        if shape_hdr == 0
+            || (shape_hdr & (FORWARDING_BIT | HEAP_SHAPE_BIT)) != 0
+            || read_forwarding(shape_ptr).is_some()
+        {
+            return None;
+        }
+        let static_shape = shape_hdr & !HEADER_FLAGS_MASK;
+        if !self.heap.known_shapes.contains(&static_shape) {
+            return None;
+        }
+        if shape_ptr.as_cell_ref().byte_size() < SHAPE_INSTANCE_KIND_OFFSET + CELL_ALIGN {
+            return None;
+        }
+        Some(shape_ptr)
+    }
+
     fn verify_cell(
         &mut self,
         cell: CellPtr,
@@ -248,19 +272,30 @@ impl VerifyCtx<'_> {
     ) -> Option<usize> {
         let word = cell.read_header_word();
         let has_prefix = (word & PREFIX_SLAB_BIT) != 0;
-        let shape_word = word & !PREFIX_SLAB_BIT;
-        let ok = word != 0
+        let has_heap_shape = (word & HEAP_SHAPE_BIT) != 0;
+        let base_word = word & !HEADER_FLAGS_MASK;
+        let base_ok = word != 0
             && (word & FORWARDING_BIT) == 0
             && has_prefix == expect_prefix_slab
             && read_forwarding(cell).is_none()
-            && shape_word != 0
-            && shape_word.is_multiple_of(CELL_ALIGN)
-            && self.heap.known_shapes.contains(&shape_word)
+            && base_word != 0
+            && base_word.is_multiple_of(CELL_ALIGN)
             && read_owner_slab_checked(cell) == Some(self.heap.global_slab.owner_ptr());
-        if !ok {
+        let heap_shape = if !base_ok {
             self.errors.push(VerifyError::InvalidHeader(cell.addr()));
             return None;
-        }
+        } else if has_heap_shape {
+            let Some(shape_ptr) = self.verify_heap_shape(base_word) else {
+                self.errors.push(VerifyError::InvalidHeader(cell.addr()));
+                return None;
+            };
+            Some(shape_ptr)
+        } else if self.heap.known_shapes.contains(&base_word) {
+            None
+        } else {
+            self.errors.push(VerifyError::InvalidHeader(cell.addr()));
+            return None;
+        };
         let raw = cell.as_cell_ref().raw_byte_size();
         let aligned = align_up(raw, CELL_ALIGN);
         if raw < CELL_ALIGN || aligned > bound || (exact && aligned != bound) {
@@ -273,11 +308,11 @@ impl VerifyCtx<'_> {
         self.visitor.clear(true);
         let r = cell.as_cell_ref();
         (r.kind().trace)(r, &mut self.visitor);
-        self.verify_edges(cell);
+        self.verify_edges(cell, heap_shape);
         Some(aligned)
     }
 
-    fn verify_edges(&mut self, owner: CellPtr) {
+    fn verify_edges(&mut self, owner: CellPtr, heap_shape: Option<CellPtr>) {
         let from = owner.addr();
         let mut check = |target: usize| {
             if self.heap.space_of_addr(target).is_none() {
@@ -324,6 +359,14 @@ impl VerifyCtx<'_> {
             && self.heap.is_old(owner)
             && !(self.heap.is_logged(owner) && self.remembered.contains(&owner))
         {
+            if let Some(shape) = heap_shape
+                && self.heap.is_young(shape)
+            {
+                self.errors.push(VerifyError::MissingWriteBarrier {
+                    owner,
+                    target: shape,
+                });
+            }
             for &target in &self.visitor.cells {
                 if self.heap.is_young(target) {
                     self.errors

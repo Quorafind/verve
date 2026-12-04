@@ -140,7 +140,7 @@ fn alloc_vtable_object<T: NativeObject>(
 
 /// Generates the next non-zero 32-bit object identity hash on the current thread.
 #[inline]
-fn next_identity_hash() -> u32 {
+pub(super) fn next_identity_hash() -> u32 {
     IDENTITY_HASH_STATE.with(|state| {
         let mut x = state.get();
         if x == 0 {

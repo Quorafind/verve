@@ -48,7 +48,7 @@ impl<'g, T: HeapCell> Gc<'g, T> {
             .cell_ref(ptr)
             .expect("Gc target must be live in Heap");
         assert!(
-            no_gc.heap().shape_matches_type::<T>(cell.shape()),
+            cell.heap_shape().is_none() && no_gc.heap().shape_matches_type::<T>(cell.shape()),
             "cell shape mismatches requested HeapCell type"
         );
         Self {
@@ -212,6 +212,9 @@ impl<'g> Value<'g> {
     pub fn as_gc<T: HeapCell>(self, no_gc: NoGc<'g>) -> Option<Gc<'g, T>> {
         let ptr = self.as_cell_ptr()?;
         let cell = no_gc.heap().cell_ref(ptr)?;
+        if cell.heap_shape().is_some() {
+            return None;
+        }
         no_gc
             .heap()
             .shape_matches_type::<T>(cell.shape())

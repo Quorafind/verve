@@ -41,6 +41,178 @@ pub const POINTER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 pub const CELL_ALIGN: usize = 8;
 /// Low-bit marker placed in a cell header word during moving GC forwarding (J2b).
 pub const FORWARDING_BIT: usize = 1;
+/// Low-bit marker (`bit 2`) in a cell header word denoting a heap-allocated `ShapeCell` pointer.
+pub const HEAP_SHAPE_BIT: usize = 0x4;
+
+/// Byte size of the flat 4-word `ObjectHeader` prefix shared by JIT v2 JS objects.
+pub const OBJECT_HEADER_SIZE: usize = 32;
+/// Byte offset of `ObjectHeader::shape`.
+pub const OBJECT_SHAPE_OFFSET: usize = 0;
+/// Byte offset of `ObjectHeader::slots`.
+pub const OBJECT_SLOTS_OFFSET: usize = 8;
+/// Byte offset of `ObjectHeader::elements`.
+pub const OBJECT_ELEMENTS_OFFSET: usize = 16;
+/// Byte offset of `ObjectHeader::hash`.
+pub const OBJECT_HASH_OFFSET: usize = 24;
+/// Byte offset of `ObjectHeader::flags`.
+pub const OBJECT_FLAGS_OFFSET: usize = 28;
+/// Byte offset of the first in-object property slot in a plain `Ordinary` object.
+pub const INOBJECT_SLOTS_OFFSET: usize = 32;
+/// Byte offset of `SlotArrayCell::capacity` (`u32`).
+pub const SLOT_ARRAY_CAPACITY_OFFSET: usize = 8;
+/// Byte offset of `SlotArrayCell::used` (`u32`).
+pub const SLOT_ARRAY_USED_OFFSET: usize = 12;
+/// Byte offset of the first slot word in `SlotArrayCell`.
+pub const SLOT_ARRAY_DATA_OFFSET: usize = 16;
+/// Byte offset of `ArrayObjectCell::length` (`u32`).
+pub const ARRAY_LENGTH_OFFSET: usize = 32;
+/// Byte offset of `ArrayObjectCell::flags` (`u32`).
+pub const ARRAY_FLAGS_OFFSET: usize = 36;
+/// Byte offset of `ElementsCell::capacity` (`u32`).
+pub const ELEMENTS_CAPACITY_OFFSET: usize = 8;
+/// Byte offset of `ElementsCell::flags` (`u32`).
+pub const ELEMENTS_FLAGS_OFFSET: usize = 12;
+/// Byte offset of the first element word in `ElementsCell`.
+pub const ELEMENTS_DATA_OFFSET: usize = 16;
+/// Byte offset of `ShapeCell::instance_kind` (`&'static CellKind`).
+pub const SHAPE_INSTANCE_KIND_OFFSET: usize = 8;
+
+/// Coarse runtime classification stored on `ShapeCell` to dispatch object internal methods.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum InstanceType {
+    Ordinary = 0,
+    Array = 1,
+    Function = 2,
+    BoundFunction = 3,
+    TypedArray = 4,
+    ArrayBuffer = 5,
+    DataView = 6,
+    StringObject = 7,
+    RegExp = 8,
+    Date = 9,
+    Map = 10,
+    Set = 11,
+    Promise = 12,
+    Generator = 13,
+    Proxy = 14,
+    Host = 15,
+    Boxed = 16,
+}
+
+/// Representation tag for an object's indexed element backing store.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum ElementsKind {
+    Empty = 0,
+    PackedInt32 = 1,
+    HoleyInt32 = 2,
+    PackedNumber = 3,
+    HoleyNumber = 4,
+    PackedAny = 5,
+    HoleyAny = 6,
+    Dictionary = 7,
+    TypedInt8 = 8,
+    TypedUint8 = 9,
+    TypedUint8Clamped = 10,
+    TypedInt16 = 11,
+    TypedUint16 = 12,
+    TypedInt32 = 13,
+    TypedUint32 = 14,
+    TypedFloat16 = 15,
+    TypedFloat32 = 16,
+    TypedFloat64 = 17,
+    TypedBigInt64 = 18,
+    TypedBigUint64 = 19,
+}
+
+impl ElementsKind {
+    /// Returns `true` for a packed (hole-free) dense JS elements store.
+    #[must_use]
+    pub const fn is_packed(self) -> bool {
+        matches!(
+            self,
+            Self::PackedInt32 | Self::PackedNumber | Self::PackedAny
+        )
+    }
+
+    /// Returns `true` for a holey dense JS elements store.
+    #[must_use]
+    pub const fn is_holey(self) -> bool {
+        matches!(self, Self::HoleyInt32 | Self::HoleyNumber | Self::HoleyAny)
+    }
+
+    /// Returns `true` for any `TypedArray` backing view.
+    #[must_use]
+    pub const fn is_typed(self) -> bool {
+        (self as u8) >= (Self::TypedInt8 as u8)
+    }
+}
+
+macro_rules! define_u32_flags {
+    ($(#[$meta:meta])* pub struct $name:ident { $(const $fname:ident = $fval:expr;)* }) => {
+        $(#[$meta])*
+        #[repr(transparent)]
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+        pub struct $name(u32);
+        #[allow(missing_docs)]
+        impl $name {
+            pub const EMPTY: Self = Self(0);
+            $(pub const $fname: Self = Self($fval);)*
+            pub const ALL: Self = Self(0 $(| $fval)*);
+            #[must_use] pub const fn bits(self) -> u32 { self.0 }
+            #[must_use] pub const fn from_bits_truncate(bits: u32) -> Self { Self(bits & Self::ALL.0) }
+            #[must_use] pub const fn from_bits_retain(bits: u32) -> Self { Self(bits) }
+            #[must_use] pub const fn is_empty(self) -> bool { self.0 == 0 }
+            #[must_use] pub const fn contains(self, other: Self) -> bool { (self.0 & other.0) == other.0 }
+            #[must_use] pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
+            #[must_use] pub const fn difference(self, other: Self) -> Self { Self(self.0 & !other.0) }
+        }
+        impl core::ops::BitOr for $name {
+            type Output = Self;
+            fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
+        }
+        impl core::ops::BitOrAssign for $name {
+            fn bitor_assign(&mut self, rhs: Self) { self.0 |= rhs.0; }
+        }
+        impl core::ops::BitAnd for $name {
+            type Output = Self;
+            fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) }
+        }
+        impl core::ops::BitAndAssign for $name {
+            fn bitand_assign(&mut self, rhs: Self) { self.0 &= rhs.0; }
+        }
+    };
+}
+
+define_u32_flags! {
+    /// Per-instance 32-bit flag word stored in `ObjectHeader::flags`.
+    pub struct ObjectFlags {
+        const NOT_EXTENSIBLE = 1 << 0;
+        const SEALED = 1 << 1;
+        const FROZEN = 1 << 2;
+        const IS_HTML_DDA = 1 << 3;
+        const HAS_PRIVATE_ELEMENTS = 1 << 4;
+        const IS_PROTOTYPE = 1 << 5;
+        const WATCHED = 1 << 6;
+    }
+}
+
+define_u32_flags! {
+    /// Per-shape 32-bit flag word stored in `ShapeCell::flags`.
+    pub struct ShapeFlags {
+        const DICTIONARY = 1 << 0;
+        const PROTOTYPE_SHAPE = 1 << 1;
+        const NOT_EXTENSIBLE = 1 << 2;
+        const SEALED = 1 << 3;
+        const FROZEN = 1 << 4;
+        const WATCHED = 1 << 5;
+        const DEPRECATED = 1 << 6;
+        const STABLE = 1 << 7;
+    }
+}
 
 /// Classification of a NaN-boxed [`RawValue`].
 #[repr(u8)]
@@ -334,6 +506,29 @@ const _: () = {
     assert!(jit_context_offsets::CODE_INVALIDATED == 9 * WORD);
     assert!(jit_context_offsets::PENDING_EXCEPTION == 10 * WORD);
     assert!(jit_context_offsets::INTERRUPT_FLAG == 10 * WORD + 1);
+
+    assert!(HEAP_SHAPE_BIT == 0x4);
+    assert!((FORWARDING_BIT & HEAP_SHAPE_BIT) == 0);
+    assert!(OBJECT_HEADER_SIZE == 32);
+    assert!(OBJECT_SHAPE_OFFSET == 0);
+    assert!(OBJECT_SLOTS_OFFSET == 8);
+    assert!(OBJECT_ELEMENTS_OFFSET == 16);
+    assert!(OBJECT_HASH_OFFSET == 24);
+    assert!(OBJECT_FLAGS_OFFSET == 28);
+    assert!(INOBJECT_SLOTS_OFFSET == OBJECT_HEADER_SIZE);
+    assert!(SLOT_ARRAY_CAPACITY_OFFSET == 8);
+    assert!(SLOT_ARRAY_USED_OFFSET == 12);
+    assert!(SLOT_ARRAY_DATA_OFFSET == 16);
+    assert!(ARRAY_LENGTH_OFFSET == OBJECT_HEADER_SIZE);
+    assert!(ARRAY_FLAGS_OFFSET == 36);
+    assert!(ELEMENTS_CAPACITY_OFFSET == 8);
+    assert!(ELEMENTS_FLAGS_OFFSET == 12);
+    assert!(ELEMENTS_DATA_OFFSET == 16);
+    assert!(SHAPE_INSTANCE_KIND_OFFSET == CELL_ALIGN);
+    assert!(size_of::<InstanceType>() == 1);
+    assert!(size_of::<ElementsKind>() == 1);
+    assert!(size_of::<ObjectFlags>() == 4);
+    assert!(size_of::<ShapeFlags>() == 4);
 };
 
 /// Status code returned across the `extern "C"` JIT/runtime boundary.
@@ -544,5 +739,30 @@ mod tests {
             usize::from(TargetLayout::HOST.jcx_interrupt_flag),
             jit_context_offsets::INTERRUPT_FLAG
         );
+    }
+
+    #[test]
+    fn object_abi_flags_and_elements_kind_invariants() {
+        assert!(ElementsKind::PackedInt32.is_packed());
+        assert!(!ElementsKind::HoleyInt32.is_packed());
+        assert!(ElementsKind::HoleyAny.is_holey());
+        assert!(ElementsKind::TypedInt8.is_typed());
+        assert!(ElementsKind::TypedBigUint64.is_typed());
+        assert!(!ElementsKind::Dictionary.is_typed());
+
+        let mut of = ObjectFlags::EMPTY;
+        assert!(of.is_empty());
+        of |= ObjectFlags::NOT_EXTENSIBLE | ObjectFlags::WATCHED;
+        assert!(of.contains(ObjectFlags::NOT_EXTENSIBLE));
+        assert!(of.contains(ObjectFlags::WATCHED));
+        assert!(!of.contains(ObjectFlags::FROZEN));
+        assert_eq!(
+            of.difference(ObjectFlags::WATCHED),
+            ObjectFlags::NOT_EXTENSIBLE
+        );
+
+        let sf = ShapeFlags::STABLE.union(ShapeFlags::PROTOTYPE_SHAPE);
+        assert!(sf.contains(ShapeFlags::STABLE));
+        assert_eq!(ShapeFlags::from_bits_truncate(u32::MAX), ShapeFlags::ALL);
     }
 }
