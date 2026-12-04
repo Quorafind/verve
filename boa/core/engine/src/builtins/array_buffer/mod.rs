@@ -27,6 +27,7 @@ use crate::{
     builtins::BuiltInObject,
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
+    heap::HeapVal,
     js_string,
     object::{JsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
@@ -275,7 +276,7 @@ pub struct ArrayBuffer {
     max_byte_len: Option<u64>,
 
     /// The `[[ArrayBufferDetachKey]]` internal slot.
-    detach_key: JsValue,
+    detach_key: HeapVal,
 }
 
 impl ArrayBuffer {
@@ -283,7 +284,7 @@ impl ArrayBuffer {
         Self {
             data: Some(BufferData::Owned(data)),
             max_byte_len: None,
-            detach_key,
+            detach_key: HeapVal::from_js_value(detach_key),
         }
     }
 
@@ -296,7 +297,7 @@ impl ArrayBuffer {
         Self {
             data: Some(BufferData::External { ptr, len }),
             max_byte_len: None,
-            detach_key,
+            detach_key: HeapVal::from_js_value(detach_key),
         }
     }
 
@@ -380,7 +381,7 @@ impl ArrayBuffer {
     ///
     /// Throws an error if the provided detach key is invalid.
     pub fn detach(&mut self, key: &JsValue) -> JsResult<Option<AlignedVec<u8>>> {
-        if !JsValue::same_value(&self.detach_key, key) {
+        if !JsValue::same_value(self.detach_key.as_js_value(), key) {
             return Err(JsNativeError::typ()
                 .with_message("Cannot detach array buffer with different key")
                 .into());
@@ -882,7 +883,7 @@ impl ArrayBuffer {
             .filter(|_| !TO_FIXED_LENGTH);
 
         // 8. If arrayBuffer.[[ArrayBufferDetachKey]] is not undefined, throw a TypeError exception.
-        if !buf.borrow().data().detach_key.is_undefined() {
+        if !buf.borrow().data().detach_key.as_js_value().is_undefined() {
             buf.borrow_mut().data_mut().data = Some(taken);
             return Err(JsNativeError::typ()
                 .with_message("cannot transfer a buffer with a detach key")
@@ -932,7 +933,7 @@ impl ArrayBuffer {
             ArrayBuffer {
                 data: Some(BufferData::Owned(bytes)),
                 max_byte_len: new_max_len,
-                detach_key: JsValue::undefined(),
+                detach_key: HeapVal::undefined(),
             },
             &mut context.heap,
         )
@@ -988,7 +989,7 @@ impl ArrayBuffer {
                 // 8. If allocatingResizableBuffer is true, then
                 //    c. Set obj.[[ArrayBufferMaxByteLength]] to maxByteLength.
                 max_byte_len,
-                detach_key: JsValue::undefined(),
+                detach_key: HeapVal::undefined(),
             },
             &mut context.heap,
         );

@@ -16,6 +16,7 @@ use crate::{
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
+    heap::HeapObj,
     js_string,
     object::{JsObject, RefMut},
     property::{Attribute, PropertyNameKind},
@@ -32,7 +33,7 @@ use boa_gc::{Finalize, Trace};
 /// [spec]: https://tc39.es/ecma262/#sec-array-iterator-objects
 #[derive(Debug, Clone, Finalize, Trace, JsData)]
 pub(crate) struct ArrayIterator {
-    array: JsObject,
+    array: HeapObj,
     next_index: u64,
     #[unsafe_ignore_trace]
     kind: PropertyNameKind,
@@ -60,7 +61,7 @@ impl IntrinsicObject for ArrayIterator {
 impl ArrayIterator {
     fn new(array: JsObject, kind: PropertyNameKind) -> Self {
         Self {
-            array,
+            array: HeapObj::from_js_object(array),
             kind,
             next_index: 0,
             done: false,
@@ -117,14 +118,18 @@ impl ArrayIterator {
     ) -> Result<Option<JsValue>, Declined> {
         let mut iterator = object.try_downcast_mut::<Self>().ok_or(Declined)?;
         let kind = iterator.kind;
-        if matches!(kind, PropertyNameKind::Key) || !iterator.array.is_array() {
+        if matches!(kind, PropertyNameKind::Key) || !iterator.array.as_js_object().is_array() {
             return Err(Declined);
         }
         if iterator.done {
             return Ok(None);
         }
         let index = iterator.next_index;
-        let array = iterator.array.try_borrow().map_err(|_| Declined)?;
+        let array = iterator
+            .array
+            .as_js_object()
+            .try_borrow()
+            .map_err(|_| Declined)?;
         let length = array
             .properties()
             .storage
@@ -169,7 +174,11 @@ impl ArrayIterator {
             if iterator.done {
                 return Ok(None);
             }
-            (iterator.array.clone(), iterator.next_index, iterator.kind)
+            (
+                iterator.array.to_js_object(),
+                iterator.next_index,
+                iterator.kind,
+            )
         };
 
         let len = if let Some(f) = array.downcast_ref::<TypedArray>() {

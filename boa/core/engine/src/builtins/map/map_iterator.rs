@@ -14,6 +14,7 @@ use crate::{
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
+    heap::HeapObj,
     js_string,
     object::JsObject,
     property::{Attribute, PropertyNameKind},
@@ -23,12 +24,12 @@ use crate::{
 use boa_gc::{Finalize, Trace};
 
 #[derive(Debug, Trace)]
-struct MapIteratorLock(Option<JsObject<OrderedMap<JsValue>>>);
+struct MapIteratorLock(Option<HeapObj<OrderedMap<JsValue>>>);
 
 impl MapIteratorLock {
     fn new(js_object: JsObject<OrderedMap<JsValue>>) -> Self {
         js_object.borrow_mut().data_mut().lock();
-        Self(Some(js_object))
+        Self(Some(HeapObj::from_js_object(js_object)))
     }
 
     /// The lock is taken out of the iterator at the end of the map, so dropping it as a plain value
@@ -36,7 +37,7 @@ impl MapIteratorLock {
     /// abandoned half-way is finalized instead.
     fn release(mut self) {
         if let Some(js_object) = self.0.take() {
-            js_object.borrow_mut().data_mut().unlock();
+            js_object.as_js_object().borrow_mut().data_mut().unlock();
         }
     }
 }
@@ -44,7 +45,7 @@ impl MapIteratorLock {
 impl Finalize for MapIteratorLock {
     fn finalize(&self) {
         if let Some(js_object) = &self.0 {
-            js_object.borrow_mut().data_mut().unlock();
+            js_object.as_js_object().borrow_mut().data_mut().unlock();
         }
     }
 }
@@ -141,7 +142,11 @@ impl MapIterator {
 
         if let Some(obj) = map_iterator.iterated_map.take() {
             let e = {
-                let entries = obj.0.as_ref().expect("a taken lock is still held here");
+                let entries = obj
+                    .0
+                    .as_ref()
+                    .expect("a taken lock is still held here")
+                    .as_js_object();
                 let mut entries = entries.borrow_mut();
                 let entries = entries.data_mut();
                 let len = entries.full_len();

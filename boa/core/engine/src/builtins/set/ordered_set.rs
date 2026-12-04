@@ -1,6 +1,6 @@
 //! Implements a set type that preserves insertion order.
 
-use crate::{JsData, JsValue, builtins::map::ordered_map::MapKey, object::JsObject};
+use crate::{JsData, JsValue, builtins::map::ordered_map::MapKey, heap::HeapVal, object::JsObject};
 use boa_gc::{Finalize, Trace, custom_trace};
 use indexmap::IndexSet;
 use std::fmt::Debug;
@@ -92,7 +92,8 @@ impl OrderedSet {
     ///
     /// Computes in **O(1)** time (amortized average).
     pub fn add(&mut self, value: JsValue) -> bool {
-        self.inner.insert(MapKey::Key(value))
+        self.inner
+            .insert(MapKey::Key(HeapVal::from_js_value(value)))
     }
 
     /// Delete the `value` from the set and return true if successful
@@ -163,7 +164,7 @@ impl OrderedSet {
     #[must_use]
     pub fn get_index(&self, index: usize) -> Option<&JsValue> {
         if let MapKey::Key(value) = self.inner.get_index(index)? {
-            Some(value)
+            Some(value.as_js_value())
         } else {
             None
         }
@@ -173,7 +174,7 @@ impl OrderedSet {
     pub fn iter(&self) -> impl Iterator<Item = &JsValue> {
         self.inner.iter().filter_map(|v| {
             if let MapKey::Key(v) = v {
-                Some(v)
+                Some(v.as_js_value())
             } else {
                 None
             }

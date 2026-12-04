@@ -5,6 +5,7 @@ use boa_gc::{Finalize, Trace};
 use crate::{
     JsValue,
     builtins::iterable::{IteratorRecord, get_iterator_flattenable},
+    heap::HeapObj,
     native_function::{CoroutineBranch, CoroutineState, NativeCoroutine},
     object::JsFunction,
     vm::CompletionRecord,
@@ -23,13 +24,13 @@ pub(crate) enum FlatMap {
     Completed,
     Mapping {
         iterated: IteratorRecord,
-        mapper: JsFunction,
+        mapper: HeapObj,
         counter: u64,
     },
     Yielding {
         iterated: IteratorRecord,
         inner_iterator: IteratorRecord,
-        mapper: JsFunction,
+        mapper: HeapObj,
         counter: u64,
     },
 }
@@ -100,7 +101,7 @@ impl FlatMap {
                             };
 
                             let mapped_value = if_abrupt_close_iterator!(
-                                mapper.call(
+                                mapper.as_js_object().call(
                                     &JsValue::undefined(),
                                     &[value, counter.into()],
                                     context
@@ -162,7 +163,7 @@ impl FlatMap {
             },
             Cell::new(Self::Mapping {
                 iterated,
-                mapper,
+                mapper: HeapObj::from_js_object(mapper.into()),
                 counter: 0,
             }),
         )

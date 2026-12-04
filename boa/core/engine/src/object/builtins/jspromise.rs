@@ -8,11 +8,12 @@ use crate::{
         Promise,
         promise::{PromiseState, ResolvingFunctions},
     },
+    heap::{HeapBox, HeapObj, HeapRefCell, HeapVal},
     job::NativeAsyncJob,
     object::JsObject,
     value::TryFromJs,
 };
-use boa_gc::{Finalize, Gc, GcRefCell, Trace};
+use boa_gc::{Finalize, Trace};
 use std::cell::RefCell;
 use std::{future::Future, pin::Pin, task};
 
@@ -109,7 +110,7 @@ use std::{future::Future, pin::Pin, task};
 /// [promise]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise
 #[derive(Debug, Clone, Trace, Finalize)]
 pub struct JsPromise {
-    inner: JsObject<Promise>,
+    inner: HeapObj<Promise>,
 }
 
 impl JsPromise {
@@ -182,7 +183,9 @@ impl JsPromise {
                 .js_expect("default `reject` function cannot throw")?;
         }
 
-        Ok(Self { inner: promise })
+        Ok(Self {
+            inner: HeapObj::from_js_object(promise),
+        })
     }
 
     /// Creates a new pending promise and returns it and its associated `ResolvingFunctions`.
@@ -268,7 +271,9 @@ impl JsPromise {
                 .with_message("`object` is not a Promise")
                 .into());
         };
-        Ok(Self { inner })
+        Ok(Self {
+            inner: HeapObj::from_js_object(inner),
+        })
     }
 
     /// Creates a new `JsPromise` from a [`Future`]-like.
@@ -484,7 +489,7 @@ impl JsPromise {
     #[inline]
     #[must_use]
     pub fn state(&self) -> PromiseState {
-        self.inner.borrow().data().state().clone()
+        self.inner.as_js_object().borrow().data().state().clone()
     }
 
     /// Schedules callback functions to run when the promise settles.
@@ -1073,7 +1078,7 @@ impl JsPromise {
         // Mostly based from:
         // https://docs.rs/wasm-bindgen-futures/0.4.37/src/wasm_bindgen_futures/lib.rs.html#109-168
 
-        fn finish(state: &GcRefCell<Inner>, val: JsResult<JsValue>) {
+        fn finish(state: &HeapRefCell<Inner>, val: JsResult<JsValue>) {
             let task = {
                 let mut state = state.borrow_mut();
 
@@ -1084,7 +1089,7 @@ impl JsPromise {
                 // Store the received value into the state shared by the resolving functions
                 // and the `JsFuture` itself. This will be accessed when the executor polls
                 // the `JsFuture` again.
-                state.result = Some(val);
+                state.result = Some(val.map(HeapVal::from_js_value));
                 state.task.take()
             };
 
@@ -1095,7 +1100,7 @@ impl JsPromise {
             }
         }
 
-        let state = Gc::new(GcRefCell::new(Inner {
+        let state = HeapBox::new(HeapRefCell::new(Inner {
             result: None,
             task: None,
         }));
@@ -1363,7 +1368,7 @@ impl JsPromise {
 
         // 7. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
         Promise::perform_promise_then(
-            &self.inner,
+            self.inner.as_js_object(),
             Some(on_fulfilled),
             Some(on_rejected),
             None,
@@ -1374,21 +1379,23 @@ impl JsPromise {
 
 impl From<JsObject<Promise>> for JsPromise {
     fn from(value: JsObject<Promise>) -> Self {
-        Self { inner: value }
+        Self {
+            inner: HeapObj::from_js_object(value),
+        }
     }
 }
 
 impl From<JsPromise> for JsObject {
     #[inline]
     fn from(o: JsPromise) -> Self {
-        o.inner.clone().upcast()
+        o.inner.to_js_object().upcast()
     }
 }
 
 impl From<JsPromise> for JsValue {
     #[inline]
     fn from(o: JsPromise) -> Self {
-        o.inner.clone().into()
+        o.inner.to_js_object().into()
     }
 }
 
@@ -1397,7 +1404,7 @@ impl std::ops::Deref for JsPromise {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.inner
+        self.inner.as_js_object()
     }
 }
 
@@ -1426,7 +1433,7 @@ impl TryIntoJs for JsPromise {
 ///
 /// The only way to construct an instance of `JsFuture` is by calling [`JsPromise::into_js_future`].
 pub struct JsFuture {
-    inner: Gc<GcRefCell<Inner>>,
+    inner: HeapBox<HeapRefCell<Inner>>,
 }
 
 impl std::fmt::Debug for JsFuture {
@@ -1437,7 +1444,7 @@ impl std::fmt::Debug for JsFuture {
 
 #[derive(Trace, Finalize)]
 struct Inner {
-    result: Option<JsResult<JsValue>>,
+    result: Option<Result<HeapVal, JsError>>,
     #[unsafe_ignore_trace]
     task: Option<task::Waker>,
 }
@@ -1451,7 +1458,7 @@ impl Future for JsFuture {
         let mut inner = self.inner.borrow_mut();
 
         if let Some(result) = inner.result.take() {
-            return task::Poll::Ready(result);
+            return task::Poll::Ready(result.map(HeapVal::into_js_value));
         }
 
         inner.task = Some(cx.waker().clone());

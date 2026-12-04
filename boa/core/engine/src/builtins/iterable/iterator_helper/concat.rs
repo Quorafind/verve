@@ -5,6 +5,7 @@ use boa_gc::{Finalize, Trace};
 use crate::{
     JsObject,
     builtins::iterable::IteratorRecord,
+    heap::HeapObj,
     js_error,
     native_function::{CoroutineBranch, CoroutineState, NativeCoroutine},
     object::JsFunction,
@@ -15,8 +16,17 @@ use super::super::get_iterator_direct;
 #[derive(Trace, Finalize)]
 #[boa_gc(unsafe_no_drop)]
 pub(crate) struct IterableRecord {
-    pub(crate) iterable: JsObject,
-    pub(crate) open_method: JsFunction,
+    pub(crate) iterable: HeapObj,
+    pub(crate) open_method: HeapObj,
+}
+
+impl IterableRecord {
+    pub(crate) fn new(iterable: JsObject, open_method: JsFunction) -> Self {
+        Self {
+            iterable: HeapObj::from_js_object(iterable),
+            open_method: HeapObj::from_js_object(open_method.into()),
+        }
+    }
 }
 
 /// [`Iterator.concat ( ...items )`][spec]
@@ -79,7 +89,10 @@ impl Concat {
                             };
 
                             // i. Let iter be ? Call(iterable.[[OpenMethod]], iterable.[[Iterable]]).
-                            let iter = open_method.call(&iterable.into(), &[], context).branch()?;
+                            let iter = open_method
+                                .as_js_object()
+                                .call(&iterable.into_js_object().into(), &[], context)
+                                .branch()?;
                             let Some(iter) = iter.as_object() else {
                                 // ii. If iter is not an Object, throw a TypeError exception.
                                 return CoroutineState::Break(Err(

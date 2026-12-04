@@ -11,10 +11,11 @@ use crate::{
         Promise,
         generator::GeneratorContext,
         iterable::create_iter_result_object,
-        promise::{PromiseCapability, if_abrupt_reject_promise},
+        promise::{PromiseCapability, StoredPromiseCapability, if_abrupt_reject_promise},
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
+    heap::HeapObj,
     js_string,
     native_function::NativeFunction,
     object::{CONSTRUCTOR, FunctionObjectBuilder, JsObject},
@@ -52,7 +53,7 @@ pub(crate) struct AsyncGeneratorRequest {
     pub(crate) completion: CompletionRecord,
 
     /// The `[[Capability]]` slot.
-    capability: PromiseCapability,
+    capability: StoredPromiseCapability,
 }
 
 /// The internal representation of an `AsyncGenerator` object.
@@ -386,7 +387,7 @@ impl AsyncGenerator {
         // 1. Let request be AsyncGeneratorRequest { [[Completion]]: completion, [[Capability]]: promiseCapability }.
         let request = AsyncGeneratorRequest {
             completion,
-            capability: promise_capability,
+            capability: StoredPromiseCapability::from_capability(promise_capability),
         };
 
         // 2. Append request to the end of generator.[[AsyncGeneratorQueue]].
@@ -582,6 +583,7 @@ impl AsyncGenerator {
             context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, generator, context| {
+                    let generator = generator.as_js_object();
                     // a. Assert: generator.[[AsyncGeneratorState]] is draining-queue.
                     assert_eq!(
                         generator.borrow().data().state,
@@ -600,7 +602,7 @@ impl AsyncGenerator {
                     // e. Return undefined.
                     Ok(JsValue::undefined())
                 },
-                generator.clone(),
+                HeapObj::from_js_object(generator.clone()),
             ),
         )
         .name(js_string!())
@@ -613,6 +615,7 @@ impl AsyncGenerator {
             context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, generator, context| {
+                    let generator = generator.as_js_object();
                     // a. Assert: generator.[[AsyncGeneratorState]] is draining-queue.
                     assert_eq!(
                         generator.borrow().data().state,
@@ -631,7 +634,7 @@ impl AsyncGenerator {
                     // e. Return undefined.
                     Ok(JsValue::undefined())
                 },
-                generator.clone(),
+                HeapObj::from_js_object(generator.clone()),
             ),
         )
         .name(js_string!())

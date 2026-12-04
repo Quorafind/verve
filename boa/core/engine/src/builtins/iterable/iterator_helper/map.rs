@@ -5,6 +5,7 @@ use boa_gc::{Finalize, Trace};
 use crate::{
     JsValue,
     builtins::iterable::IteratorRecord,
+    heap::HeapObj,
     native_function::{CoroutineBranch, CoroutineState, NativeCoroutine},
     object::JsFunction,
 };
@@ -21,7 +22,7 @@ pub(crate) enum Map {
     Completed,
     Yielding {
         iterated: IteratorRecord,
-        mapper: JsFunction,
+        mapper: HeapObj,
         counter: u64,
     },
 }
@@ -58,7 +59,11 @@ impl Map {
                         // iii. Let mapped be Completion(Call(mapper, undefined, « value, 𝔽(counter) »)).
                         // iv. IfAbruptCloseIterator(mapped, iterated).
                         let value = if_abrupt_close_iterator!(
-                            mapper.call(&JsValue::undefined(), &[value, counter.into()], context,),
+                            mapper.as_js_object().call(
+                                &JsValue::undefined(),
+                                &[value, counter.into()],
+                                context,
+                            ),
                             iterated,
                             context
                         );
@@ -77,7 +82,7 @@ impl Map {
             },
             Cell::new(Self::Yielding {
                 iterated,
-                mapper,
+                mapper: HeapObj::from_js_object(mapper.into()),
                 counter: 0,
             }),
         )

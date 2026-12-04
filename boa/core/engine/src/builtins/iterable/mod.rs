@@ -9,6 +9,7 @@ use crate::{
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
+    heap::{HeapObj, HeapVal},
     js_string,
     native_function::{
         CoroutineBranch, CoroutineState, NativeFunctionObject, NativeFunctionPointer,
@@ -64,105 +65,105 @@ use super::OrdinaryObject;
 #[derive(Debug, Trace, Finalize)]
 pub struct IteratorPrototypes {
     /// The `IteratorPrototype` object.
-    iterator: JsObject,
+    iterator: HeapObj,
 
     /// The `AsyncIteratorPrototype` object.
-    async_iterator: JsObject,
+    async_iterator: HeapObj,
 
     /// The `AsyncFromSyncIteratorPrototype` prototype object.
-    async_from_sync_iterator: JsObject,
+    async_from_sync_iterator: HeapObj,
 
     /// The `ArrayIteratorPrototype` prototype object.
-    array: JsObject,
+    array: HeapObj,
 
     /// The `SetIteratorPrototype` prototype object.
-    set: JsObject,
+    set: HeapObj,
 
     /// The `StringIteratorPrototype` prototype object.
-    string: JsObject,
+    string: HeapObj,
 
     /// The `RegExpStringIteratorPrototype` prototype object.
-    regexp_string: JsObject,
+    regexp_string: HeapObj,
 
     /// The `MapIteratorPrototype` prototype object.
-    map: JsObject,
+    map: HeapObj,
 
     /// The `%SegmentIteratorPrototype%` prototype object.
     #[cfg(feature = "intl")]
-    segment: JsObject,
+    segment: HeapObj,
 
     /// The `%IteratorHelperPrototype%` prototype object.
-    iterator_helper: JsObject,
+    iterator_helper: HeapObj,
 
     /// The `%WrapForValidIteratorPrototype%` prototype object.
-    wrap_for_valid_iterator: JsObject,
+    wrap_for_valid_iterator: HeapObj,
 }
 
 impl IteratorPrototypes {
     /// Creates uninitialized iterator prototype objects in `heap`.
     pub(crate) fn uninit(heap: &mut boa_heap::Heap) -> Self {
         Self {
-            iterator: JsObject::with_null_proto_in(heap),
-            async_iterator: JsObject::with_null_proto_in(heap),
-            async_from_sync_iterator: JsObject::with_null_proto_in(heap),
-            array: JsObject::with_null_proto_in(heap),
-            set: JsObject::with_null_proto_in(heap),
-            string: JsObject::with_null_proto_in(heap),
-            regexp_string: JsObject::with_null_proto_in(heap),
-            map: JsObject::with_null_proto_in(heap),
+            iterator: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
+            async_iterator: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
+            async_from_sync_iterator: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
+            array: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
+            set: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
+            string: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
+            regexp_string: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
+            map: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
             #[cfg(feature = "intl")]
-            segment: JsObject::with_null_proto_in(heap),
-            iterator_helper: JsObject::with_null_proto_in(heap),
-            wrap_for_valid_iterator: JsObject::with_null_proto_in(heap),
+            segment: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
+            iterator_helper: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
+            wrap_for_valid_iterator: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
         }
     }
     /// Returns the `ArrayIteratorPrototype` object.
     #[inline]
     #[must_use]
     pub fn array(&self) -> JsObject {
-        self.array.clone()
+        self.array.to_js_object()
     }
 
     /// Returns the `AsyncIteratorPrototype` object.
     #[inline]
     #[must_use]
     pub fn async_iterator(&self) -> JsObject {
-        self.async_iterator.clone()
+        self.async_iterator.to_js_object()
     }
 
     /// Returns the `AsyncFromSyncIteratorPrototype` object.
     #[inline]
     #[must_use]
     pub fn async_from_sync_iterator(&self) -> JsObject {
-        self.async_from_sync_iterator.clone()
+        self.async_from_sync_iterator.to_js_object()
     }
 
     /// Returns the `SetIteratorPrototype` object.
     #[inline]
     #[must_use]
     pub fn set(&self) -> JsObject {
-        self.set.clone()
+        self.set.to_js_object()
     }
 
     /// Returns the `StringIteratorPrototype` object.
     #[inline]
     #[must_use]
     pub fn string(&self) -> JsObject {
-        self.string.clone()
+        self.string.to_js_object()
     }
 
     /// Returns the `RegExpStringIteratorPrototype` object.
     #[inline]
     #[must_use]
     pub fn regexp_string(&self) -> JsObject {
-        self.regexp_string.clone()
+        self.regexp_string.to_js_object()
     }
 
     /// Returns the `MapIteratorPrototype` object.
     #[inline]
     #[must_use]
     pub fn map(&self) -> JsObject {
-        self.map.clone()
+        self.map.to_js_object()
     }
 
     /// Returns the `%SegmentIteratorPrototype%` object.
@@ -170,21 +171,21 @@ impl IteratorPrototypes {
     #[must_use]
     #[cfg(feature = "intl")]
     pub fn segment(&self) -> JsObject {
-        self.segment.clone()
+        self.segment.to_js_object()
     }
 
     /// Returns the `%IteratorHelperPrototype%` object.
     #[inline]
     #[must_use]
     pub fn iterator_helper(&self) -> JsObject {
-        self.iterator_helper.clone()
+        self.iterator_helper.to_js_object()
     }
 
     /// Returns the `%WrapForValidIteratorPrototype%` object.
     #[inline]
     #[must_use]
     pub fn wrap_for_valid_iterator(&self) -> JsObject {
-        self.wrap_for_valid_iterator.clone()
+        self.wrap_for_valid_iterator.to_js_object()
     }
 }
 
@@ -389,7 +390,7 @@ impl JsValue {
         // 4. Let iteratorRecord be the Iterator Record { [[Iterator]]: iterator, [[NextMethod]]: nextMethod, [[Done]]: false }.
         // 5. Return iteratorRecord.
         let mut record = IteratorRecord::new(iterator_obj.clone(), next_method);
-        record.stepper = Stepper::of(&record.next_method, context);
+        record.stepper = Stepper::of(record.next_method.as_js_value(), context);
         Ok(record)
     }
 
@@ -452,7 +453,7 @@ impl JsValue {
 /// The result of the iteration process.
 #[derive(Debug, Clone, Trace, Finalize)]
 pub struct IteratorResult {
-    object: JsObject,
+    object: HeapObj,
 }
 
 impl IteratorResult {
@@ -460,7 +461,9 @@ impl IteratorResult {
     /// the value is not a [`JsObject`]
     pub(crate) fn from_value(value: JsValue) -> JsResult<Self> {
         if let Some(object) = value.into_object() {
-            Ok(Self { object })
+            Ok(Self {
+                object: HeapObj::from_js_object(object),
+            })
         } else {
             Err(JsNativeError::typ()
                 .with_message("next value should be an object")
@@ -470,7 +473,7 @@ impl IteratorResult {
 
     /// Gets the inner object of this `IteratorResult`.
     pub(crate) const fn object(&self) -> &JsObject {
-        &self.object
+        self.object.as_js_object()
     }
 
     /// `IteratorComplete ( iterResult )`
@@ -485,7 +488,11 @@ impl IteratorResult {
     #[inline]
     pub fn complete(&self, context: &mut Context) -> JsResult<bool> {
         // 1. Return ToBoolean(? Get(iterResult, "done")).
-        Ok(self.object.get(js_string!("done"), context)?.to_boolean())
+        Ok(self
+            .object
+            .as_js_object()
+            .get(js_string!("done"), context)?
+            .to_boolean())
     }
 
     /// `IteratorValue ( iterResult )`
@@ -501,7 +508,7 @@ impl IteratorResult {
     #[inline]
     pub fn value(&self, context: &mut Context) -> JsResult<JsValue> {
         // 1. Return ? Get(iterResult, "value").
-        self.object.get(js_string!("value"), context)
+        self.object.as_js_object().get(js_string!("value"), context)
     }
 }
 
@@ -519,12 +526,12 @@ pub struct IteratorRecord {
     /// `[[Iterator]]`
     ///
     /// An object that conforms to the `Iterator` or `AsyncIterator` interface.
-    iterator: JsObject,
+    iterator: HeapObj,
 
     /// `[[NextMethod]]`
     ///
     /// The `next` method of the `[[Iterator]]` object.
-    next_method: JsValue,
+    next_method: HeapVal,
 
     /// `[[Done]]`
     ///
@@ -548,10 +555,10 @@ enum LastResult {
 
     /// The value of a step made without a result object. After the last step it is `undefined`,
     /// as in the object the built-in `next` would have made.
-    Value(JsValue),
+    Value(HeapVal),
 
     /// The `[key, value]` entry of a step made without a result object or the entry array.
-    Entry(JsValue, JsValue),
+    Entry(HeapVal, HeapVal),
 }
 
 impl IteratorRecord {
@@ -560,10 +567,10 @@ impl IteratorRecord {
     #[must_use]
     pub fn new(iterator: JsObject, next_method: JsValue) -> Self {
         Self {
-            iterator,
-            next_method,
+            iterator: HeapObj::from_js_object(iterator),
+            next_method: HeapVal::from_js_value(next_method),
             done: false,
-            last_result: LastResult::Value(JsValue::undefined()),
+            last_result: LastResult::Value(HeapVal::undefined()),
             stepper: None,
         }
     }
@@ -573,22 +580,22 @@ impl IteratorRecord {
     #[must_use]
     pub(crate) fn with_stepper(iterator: JsObject, next_method: JsValue, stepper: Stepper) -> Self {
         Self {
-            iterator,
-            next_method,
+            iterator: HeapObj::from_js_object(iterator),
+            next_method: HeapVal::from_js_value(next_method),
             done: false,
-            last_result: LastResult::Value(JsValue::undefined()),
+            last_result: LastResult::Value(HeapVal::undefined()),
             stepper: Some(stepper),
         }
     }
 
     /// Get the `[[Iterator]]` field of the `IteratorRecord`.
     pub(crate) const fn iterator(&self) -> &JsObject {
-        &self.iterator
+        self.iterator.as_js_object()
     }
 
     /// Gets the `[[NextMethod]]` field of the `IteratorRecord`.
     pub(crate) const fn next_method(&self) -> &JsValue {
-        &self.next_method
+        self.next_method.as_js_value()
     }
 
     /// Gets the last result object of the iterator record, making it if the last step was made
@@ -692,8 +699,9 @@ impl IteratorRecord {
         // simplifies the instructions below.
         self.set_done_on_err(|iter| {
             iter.next_method
+                .as_js_value()
                 .call(
-                    &iter.iterator.clone().into(),
+                    &iter.iterator.to_js_object().into(),
                     value.map_or(&[], std::slice::from_ref),
                     context,
                 )
@@ -711,7 +719,7 @@ impl IteratorRecord {
     /// the common case that needs neither a [`Step`] nor a [`Context`].
     pub(crate) const fn unboxed_value(&self) -> Option<&JsValue> {
         match &self.last_result {
-            LastResult::Value(value) => Some(value),
+            LastResult::Value(value) => Some(value.as_js_value()),
             _ => None,
         }
     }
@@ -719,8 +727,10 @@ impl IteratorRecord {
     /// The last step if it was made without a result object.
     pub(crate) fn unboxed_step(&self) -> Option<Step> {
         match &self.last_result {
-            LastResult::Value(value) => Some(Step::Value(value.clone())),
-            LastResult::Entry(key, value) => Some(Step::Entry(key.clone(), value.clone())),
+            LastResult::Value(value) => Some(Step::Value(value.to_js_value())),
+            LastResult::Entry(key, value) => {
+                Some(Step::Entry(key.to_js_value(), value.to_js_value()))
+            }
             LastResult::Object(_) => None,
         }
     }
@@ -737,8 +747,10 @@ impl IteratorRecord {
             let step = step?;
             iter.done = step.is_none();
             iter.last_result = match (step, second) {
-                (Some(key), Some(value)) => LastResult::Entry(key, value),
-                (step, _) => LastResult::Value(step.unwrap_or_default()),
+                (Some(key), Some(value)) => {
+                    LastResult::Entry(HeapVal::from_js_value(key), HeapVal::from_js_value(value))
+                }
+                (step, _) => LastResult::Value(HeapVal::from_js_value(step.unwrap_or_default())),
             };
             Ok(iter.done)
         })
@@ -758,7 +770,7 @@ impl IteratorRecord {
         self.set_done_on_err(|iter| {
             if let Some(stepper) = iter.stepper {
                 let mut second = None;
-                let step = stepper.advance(&iter.iterator, context, &mut second);
+                let step = stepper.advance(iter.iterator.as_js_object(), context, &mut second);
                 return iter.finish_unboxed_step(step, second);
             }
 
@@ -847,7 +859,7 @@ impl IteratorRecord {
         // 1. Assert: Type(iteratorRecord.[[Iterator]]) is Object.
 
         // 2. Let iterator be iteratorRecord.[[Iterator]].
-        let iterator = &self.iterator;
+        let iterator = self.iterator.as_js_object();
 
         // 3. Let innerResult be Completion(GetMethod(iterator, "return")).
         let inner_result = iterator.get_method(js_string!("return"), context);
