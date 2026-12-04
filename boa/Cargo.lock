@@ -503,6 +503,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "boa_heap"
+version = "0.22.0"
+dependencies = [
+ "boa_jit_abi",
+]
+
+[[package]]
 name = "boa_icu_provider"
 version = "0.22.0"
 dependencies = [
@@ -542,6 +549,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "boa_jit_abi"
+version = "0.22.0"
+
+[[package]]
 name = "boa_macros"
 version = "0.22.0"
 dependencies = [
@@ -562,6 +573,18 @@ dependencies = [
  "boa_engine",
  "boa_gc",
  "trybuild",
+]
+
+[[package]]
+name = "boa_masm"
+version = "0.22.0"
+
+[[package]]
+name = "boa_mir"
+version = "0.22.0"
+dependencies = [
+ "bitflags 2.13.1",
+ "boa_jit_abi",
 ]
 
 [[package]]

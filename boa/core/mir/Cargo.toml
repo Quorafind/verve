@@ -1,0 +1,16 @@
+[package]
+name = "boa_mir"
+description = "SSA mid-level IR, verifier, passes, and lowering for Boa JIT v2 optimizing tier."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+boa_jit_abi.workspace = true
+
+[lints]
+workspace = true

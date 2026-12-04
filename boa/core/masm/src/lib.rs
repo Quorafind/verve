@@ -1,0 +1,275 @@
+//! Portable macro-assembler framework and native instruction encoders for Boa JIT v2.
+//!
+//! This crate has zero external dependencies and provides the architecture-independent
+//! [`Assembler`] buffer, typed [`Label`] allocation, forward/backward branch fixup
+//! patching, and architecture-specific instruction encoders (starting with [`x64`]).
+
+#![cfg_attr(not(test), forbid(clippy::unwrap_used))]
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
+use core::fmt;
+use core::marker::PhantomData;
+use std::error::Error;
+
+pub mod x64;
+
+/// Opaque handle to a code position within an [`Assembler`].
+///
+/// Labels are created via [`Assembler::new_label`], referenced by branch instructions,
+/// and anchored to a byte offset via [`Assembler::bind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Label(u32);
+
+impl Label {
+    /// Returns the raw zero-based index of this label.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Target architecture register and condition code types.
+pub trait Arch {
+    /// General-purpose integer register type.
+    type Gpr: Copy + Eq + fmt::Debug;
+    /// Floating-point / SIMD register type.
+    type Fpr: Copy + Eq + fmt::Debug;
+    /// Branch and conditional-operation predicate type.
+    type Cond: Copy + Eq + fmt::Debug;
+}
+
+/// Errors produced while binding labels or finalizing emitted machine code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsmError {
+    /// A label was allocated (and possibly referenced) but never bound before [`Assembler::finish`].
+    UnboundLabel(Label),
+    /// [`Assembler::bind`] was called more than once for the same label.
+    DuplicateBind(Label),
+    /// A relative branch displacement or buffer offset exceeded the target encoding range.
+    DispOutOfRange,
+}
+
+impl fmt::Display for AsmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::UnboundLabel(label) => write!(f, "unbound label #{}", label.0),
+            Self::DuplicateBind(label) => write!(f, "label #{} bound more than once", label.0),
+            Self::DispOutOfRange => write!(f, "relative branch displacement out of range"),
+        }
+    }
+}
+
+impl Error for AsmError {}
+
+/// Encoding kind of a deferred branch fixup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixupKind {
+    /// PC-relative signed 32-bit displacement (`target - (patch_offset + 4)`).
+    Rel32,
+}
+
+/// Deferred relocation site waiting for its target [`Label`] to be bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fixup {
+    offset: usize,
+    kind: FixupKind,
+}
+
+/// Resolution state of a single [`Label`].
+#[derive(Debug, Clone)]
+enum LabelState {
+    Unbound(Vec<Fixup>),
+    Bound(usize),
+}
+
+/// Architecture-parameterized byte buffer and label backpatching engine.
+pub struct Assembler<A: Arch> {
+    buf: Vec<u8>,
+    labels: Vec<LabelState>,
+    pending_error: Option<AsmError>,
+    _arch: PhantomData<A>,
+}
+
+impl<A: Arch> fmt::Debug for Assembler<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Assembler")
+            .field("len", &self.buf.len())
+            .field("labels", &self.labels.len())
+            .field("pending_error", &self.pending_error)
+            .finish()
+    }
+}
+
+impl<A: Arch> Default for Assembler<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A: Arch> Assembler<A> {
+    /// Creates an empty assembler buffer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            labels: Vec::new(),
+            pending_error: None,
+            _arch: PhantomData,
+        }
+    }
+
+    /// Creates an empty assembler buffer with pre-allocated byte capacity.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+            labels: Vec::new(),
+            pending_error: None,
+            _arch: PhantomData,
+        }
+    }
+
+    /// Returns the bytes emitted so far.
+    #[must_use]
+    pub fn buf(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// Returns the current byte offset in the code buffer.
+    #[must_use]
+    pub fn offset(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Allocates a new unbound [`Label`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if more than `u32::MAX` labels are allocated in a single assembler.
+    #[must_use]
+    pub fn new_label(&mut self) -> Label {
+        let id = u32::try_from(self.labels.len()).expect("label count exceeds u32::MAX");
+        self.labels.push(LabelState::Unbound(Vec::new()));
+        Label(id)
+    }
+
+    /// Binds `label` to the current buffer offset and patches all recorded forward references.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AsmError::DuplicateBind`] if `label` was already bound,
+    /// [`AsmError::UnboundLabel`] if `label` does not belong to this assembler, or
+    /// [`AsmError::DispOutOfRange`] if any forward reference cannot reach the target offset.
+    pub fn bind(&mut self, label: Label) -> Result<(), AsmError> {
+        let target = self.offset();
+        let Some(slot) = self.labels.get_mut(label.index()) else {
+            return Err(AsmError::UnboundLabel(label));
+        };
+        if matches!(slot, LabelState::Bound(_)) {
+            return Err(AsmError::DuplicateBind(label));
+        }
+        let prev = core::mem::replace(slot, LabelState::Bound(target));
+        let LabelState::Unbound(fixups) = prev else {
+            return Err(AsmError::DuplicateBind(label));
+        };
+        for fixup in fixups {
+            self.apply_fixup(fixup, target)?;
+        }
+        Ok(())
+    }
+
+    /// Validates that every allocated label has been bound and returns the final machine code.
+    ///
+    /// # Errors
+    ///
+    /// Returns any deferred displacement error recorded during emission, or
+    /// [`AsmError::UnboundLabel`] for the first label that was never bound.
+    pub fn finish(self) -> Result<Vec<u8>, AsmError> {
+        if let Some(err) = self.pending_error {
+            return Err(err);
+        }
+        for (id, state) in (0_u32..).zip(&self.labels) {
+            if matches!(state, LabelState::Unbound(_)) {
+                return Err(AsmError::UnboundLabel(Label(id)));
+            }
+        }
+        Ok(self.buf)
+    }
+
+    pub(crate) fn emit_u8(&mut self, byte: u8) {
+        self.buf.push(byte);
+    }
+
+    pub(crate) fn emit_u32(&mut self, value: u32) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub(crate) fn emit_u64(&mut self, value: u64) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub(crate) fn emit_i32(&mut self, value: i32) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub(crate) fn emit_slice(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Emits a 32-bit PC-relative displacement to `label`, either immediately (backward branch)
+    /// or as a zero placeholder with a recorded fixup (forward branch).
+    pub(crate) fn emit_rel32(&mut self, label: Label) {
+        let patch_offset = self.offset();
+        match self.labels.get_mut(label.index()) {
+            Some(LabelState::Bound(target)) => {
+                let target = *target;
+                match compute_rel32(target, patch_offset) {
+                    Ok(disp) => self.emit_i32(disp),
+                    Err(err) => {
+                        self.pending_error.get_or_insert(err);
+                        self.emit_i32(0);
+                    }
+                }
+            }
+            Some(LabelState::Unbound(fixups)) => {
+                fixups.push(Fixup {
+                    offset: patch_offset,
+                    kind: FixupKind::Rel32,
+                });
+                self.emit_i32(0);
+            }
+            None => {
+                self.pending_error
+                    .get_or_insert(AsmError::UnboundLabel(label));
+                self.emit_i32(0);
+            }
+        }
+    }
+
+    fn apply_fixup(&mut self, fixup: Fixup, target: usize) -> Result<(), AsmError> {
+        match fixup.kind {
+            FixupKind::Rel32 => {
+                let disp = compute_rel32(target, fixup.offset)?;
+                let end = fixup
+                    .offset
+                    .checked_add(4)
+                    .ok_or(AsmError::DispOutOfRange)?;
+                let slice = self
+                    .buf
+                    .get_mut(fixup.offset..end)
+                    .ok_or(AsmError::DispOutOfRange)?;
+                slice.copy_from_slice(&disp.to_le_bytes());
+                Ok(())
+            }
+        }
+    }
+}
+
+fn compute_rel32(target: usize, patch_offset: usize) -> Result<i32, AsmError> {
+    let next_ip = patch_offset
+        .checked_add(4)
+        .ok_or(AsmError::DispOutOfRange)?;
+    let target_i = i128::try_from(target).map_err(|_| AsmError::DispOutOfRange)?;
+    let next_i = i128::try_from(next_ip).map_err(|_| AsmError::DispOutOfRange)?;
+    i32::try_from(target_i - next_i).map_err(|_| AsmError::DispOutOfRange)
+}

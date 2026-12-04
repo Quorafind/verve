@@ -1,0 +1,15 @@
+[package]
+name = "boa_heap"
+description = "Immix-style garbage collected heap and cell runtime for Boa JIT v2."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+boa_jit_abi.workspace = true
+
+[lints]
+workspace = true
