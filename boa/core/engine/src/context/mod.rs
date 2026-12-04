@@ -137,6 +137,7 @@ pub struct Context {
 
     optimizer_options: OptimizerOptions,
     heap_options: HeapOptions,
+    pub(crate) heap: boa_heap::Heap,
     root_shape: RootShape,
 
     /// Whether a function's body is compiled when it is first called, not with the code that
@@ -163,7 +164,8 @@ impl std::fmt::Debug for Context {
             .field("clock", &"Clock")
             .field("module_loader", &"ModuleLoader")
             .field("optimizer_options", &self.optimizer_options)
-            .field("heap_options", &self.heap_options);
+            .field("heap_options", &self.heap_options)
+            .field("heap_stats", &self.heap.stats());
 
         #[cfg(feature = "intl")]
         debug.field("intl_provider", &self.intl_provider);
@@ -687,19 +689,22 @@ impl Context {
 
     /// Returns a mutable guard for this context's [`HeapOptions`].
     ///
-    /// Changes to [`HeapOptions::zeal`] are synchronized with `boa_gc` when the guard drops.
+    /// Changes to [`HeapOptions::zeal`] and [`HeapOptions::verify`] are synchronized with
+    /// `boa_gc` and [`Context::heap`] when the guard drops.
     #[inline]
     pub fn heap_options_mut(&mut self) -> HeapOptionsGuard<'_> {
-        HeapOptionsGuard::new(&mut self.heap_options)
+        HeapOptionsGuard::new(&mut self.heap_options, &mut self.heap)
     }
 
-    /// Replaces this context's [`HeapOptions`], synchronizing [`HeapOptions::zeal`] with `boa_gc`.
+    /// Replaces this context's [`HeapOptions`], synchronizing [`HeapOptions::zeal`] and
+    /// [`HeapOptions::verify`] with `boa_gc` and [`Context::heap`].
     #[inline]
     pub fn set_heap_options(&mut self, options: HeapOptions) {
         if options.zeal != self.heap_options.zeal {
             boa_gc::set_zeal(options.zeal);
         }
         self.heap_options = options;
+        crate::heap_bridge::sync_heap_options(&self.heap_options, &mut self.heap);
     }
 
     /// Returns `true` if this context can be suspended by an `Atomics.wait` call.
@@ -1341,6 +1346,8 @@ impl ContextBuilder {
         if std::env::var_os("BOA_GC_ZEAL").is_none() {
             heap_options.zeal = boa_gc::zeal();
         }
+        let mut heap = boa_heap::Heap::new();
+        crate::heap_bridge::sync_heap_options(&heap_options, &mut heap);
 
         let mut context = Context {
             interner: self.interner.unwrap_or_default(),
@@ -1377,6 +1384,7 @@ impl ContextBuilder {
             module_loader,
             optimizer_options: OptimizerOptions::OPTIMIZE_ALL,
             heap_options,
+            heap,
             root_shape,
             lazy_compile: lazy_compile_default(),
             parser_identifier: 0,

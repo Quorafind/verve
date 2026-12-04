@@ -18,6 +18,7 @@ mod global;
 mod handle;
 mod immix;
 mod large;
+mod managed;
 mod member;
 mod perm;
 mod raw;
@@ -25,7 +26,10 @@ mod scope;
 mod stats;
 mod trace;
 mod verify;
+mod weak_map;
 
+#[cfg(test)]
+mod bridge_tests;
 #[cfg(test)]
 mod handle_tests;
 #[cfg(test)]
@@ -37,12 +41,16 @@ pub use gc::{CellSpace, FinalizationToken, Heap, Visitor};
 pub use global::{Global, GlobalTable, GlobalValue};
 pub use handle::{Gc, HeapCell, NoGc, Value};
 pub use immix::BlockSideTable;
+pub use managed::{ManagedCell, managed_shape};
 pub use member::{HeapValue, Member, WeakMember};
 pub use raw::{
     BITMAP_WORDS, BLOCK_MASK, BLOCK_SIZE, CellHeader, CellKind, CellPtr, CellRef, CellShape,
-    LARGE_THRESHOLD, LINE_SIZE, LINES_PER_BLOCK, SizeRule, WeakSlot, WeakSlotRef, align_up,
+    EphemeronValueSlot, EphemeronValueSlotRef, GlobalSlot, GlobalSlotHeader, LARGE_THRESHOLD,
+    LINE_SIZE, LINES_PER_BLOCK, RawGlobalSlot, SizeRule, WeakSlot, WeakSlotRef, align_up,
+    clone_raw_global, drop_raw_global, raw_global_value,
 };
 pub use scope::{Local, LocalValue, Scope};
 pub use stats::{DEFAULT_GC_THRESHOLD_BYTES, DEFAULT_MAX_POOLED_BLOCKS, HeapConfig, HeapStats};
 pub use trace::{Trace, trace_cell};
 pub use verify::VerifyError;
+pub use weak_map::HeapWeakMap;

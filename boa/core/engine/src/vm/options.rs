@@ -161,18 +161,21 @@ impl HeapOptions {
 
 /// Mutable guard returned by [`Context::heap_options_mut`](crate::Context::heap_options_mut).
 ///
-/// When dropped, any change made to [`HeapOptions::zeal`] is synchronized to `boa_gc::set_zeal`.
+/// When dropped, changes to [`HeapOptions::zeal`] and [`HeapOptions::verify`] are synchronized
+/// with `boa_gc::set_zeal` and `Context::heap`.
 #[derive(Debug)]
 pub struct HeapOptionsGuard<'a> {
     options: &'a mut HeapOptions,
+    heap: &'a mut boa_heap::Heap,
     previous_zeal: GcZeal,
 }
 
 impl<'a> HeapOptionsGuard<'a> {
-    pub(crate) const fn new(options: &'a mut HeapOptions) -> Self {
+    pub(crate) const fn new(options: &'a mut HeapOptions, heap: &'a mut boa_heap::Heap) -> Self {
         let previous_zeal = options.zeal;
         Self {
             options,
+            heap,
             previous_zeal,
         }
     }
@@ -197,6 +200,7 @@ impl Drop for HeapOptionsGuard<'_> {
         if self.options.zeal != self.previous_zeal {
             boa_gc::set_zeal(self.options.zeal);
         }
+        crate::heap_bridge::sync_heap_options(self.options, self.heap);
     }
 }
 

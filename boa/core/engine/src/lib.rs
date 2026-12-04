@@ -90,6 +90,8 @@ pub mod code_cache;
 pub mod context;
 pub mod environments;
 pub mod error;
+pub mod heap_bridge;
+pub use heap_bridge as heap;
 pub mod interop;
 pub mod job;
 pub mod module;
