@@ -7359,6 +7359,7 @@ dependencies = [
  "verve-layout",
  "verve-page",
  "verve-webview",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -25,6 +25,9 @@ cookie = { version = "0.18", default-features = false }
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 mimalloc-safe = { version = "=0.1.71", features = ["skip_collect_on_exit"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }
+
 [features]
 jit = ["verve/jit"]
 
