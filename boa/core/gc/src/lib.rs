@@ -84,8 +84,8 @@ type ErasedWeakMapBoxPointer = NonNull<dyn ErasedWeakMapBox>;
 thread_local!(static GC_DROPPING: Cell<bool> = const { Cell::new(false) });
 // Collections run on this thread; what `raw::collections` points to.
 thread_local!(static COLLECTIONS: Cell<u64> = const { Cell::new(0) });
-thread_local!(static BOA_GC: RefCell<BoaGc> = RefCell::new( BoaGc {
-    config: GcConfig::default(),
+thread_local!(static BOA_GC: RefCell<BoaGc> = RefCell::new(BoaGc {
+    config: GcConfig::from_env(),
     runtime: GcRuntimeData::default(),
     strongs: Vec::default(),
     weaks: Vec::default(),
@@ -96,12 +96,68 @@ thread_local!(static BOA_GC: RefCell<BoaGc> = RefCell::new( BoaGc {
 /// How many dead nodes an allocation frees, at most, of those a collection left unfreed.
 const FREE_PER_ALLOCATION: usize = 32;
 
+/// Stress mode controlling how frequently the garbage collector triggers collections.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GcZeal {
+    /// Normal threshold-based collection policy.
+    #[default]
+    Off,
+    /// Trigger a collection on every allocation.
+    Alloc,
+    /// Trigger a collection at every safepoint (reserved for the moving heap).
+    Safepoint,
+    /// Trigger a full collection every `n` allocations (`n >= 1`).
+    FullEvery(u32),
+}
+
+impl GcZeal {
+    /// Parses a `BOA_GC_ZEAL` value (`off`, `alloc`, `safepoint`, or `full:<n>` with `n >= 1`).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("off") {
+            return Some(Self::Off);
+        }
+        if trimmed.eq_ignore_ascii_case("alloc") {
+            return Some(Self::Alloc);
+        }
+        if trimmed.eq_ignore_ascii_case("safepoint") {
+            return Some(Self::Safepoint);
+        }
+        if let Some((prefix, count)) = trimmed.split_once(':')
+            && prefix.eq_ignore_ascii_case("full")
+            && let Ok(every) = count.parse::<u32>()
+            && every >= 1
+        {
+            return Some(Self::FullEvery(every));
+        }
+        None
+    }
+
+    /// Reads the zeal mode from `BOA_GC_ZEAL`, falling back to [`GcZeal::Off`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        lookup("BOA_GC_ZEAL")
+            .and_then(|value| Self::parse(&value))
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct GcConfig {
     /// The threshold at which the garbage collector will trigger a collection.
     threshold: usize,
     /// The percentage of used space at which the garbage collector will trigger a collection.
     used_space_percentage: usize,
+    /// Stress mode controlling extra collections.
+    zeal: GcZeal,
 }
 
 /// Initial allocation threshold before the first automatic collection (24 `MiB`).
@@ -116,6 +172,16 @@ impl Default for GcConfig {
         Self {
             threshold: DEFAULT_THRESHOLD,
             used_space_percentage: DEFAULT_USED_SPACE_PERCENTAGE,
+            zeal: GcZeal::Off,
+        }
+    }
+}
+
+impl GcConfig {
+    fn from_env() -> Self {
+        Self {
+            zeal: GcZeal::from_env(),
+            ..Self::default()
         }
     }
 }
@@ -124,6 +190,8 @@ impl Default for GcConfig {
 struct GcRuntimeData {
     collections: usize,
     bytes_allocated: usize,
+    alloc_count: u32,
+    collecting: bool,
 }
 
 #[derive(Debug)]
@@ -254,9 +322,36 @@ impl Allocator {
     }
 
     fn manage_state(gc: &mut BoaGc) {
-        if gc.runtime.bytes_allocated > gc.config.threshold {
-            Collector::collect(gc);
+        if gc.runtime.collecting || GC_DROPPING.with(Cell::get) {
+            return;
+        }
 
+        let exceeded_threshold = gc.runtime.bytes_allocated > gc.config.threshold;
+        let zeal_triggered = match gc.config.zeal {
+            GcZeal::Off | GcZeal::Safepoint => false,
+            GcZeal::Alloc => true,
+            GcZeal::FullEvery(every) => {
+                if every == 0 {
+                    false
+                } else {
+                    gc.runtime.alloc_count = gc.runtime.alloc_count.saturating_add(1);
+                    if gc.runtime.alloc_count >= every {
+                        gc.runtime.alloc_count = 0;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+
+        if !exceeded_threshold && !zeal_triggered {
+            return;
+        }
+
+        Collector::collect(gc);
+
+        if exceeded_threshold {
             let live = gc.runtime.bytes_allocated;
             let pct = gc.config.used_space_percentage.clamp(1, 99);
             // Grow threshold when live heap stays above the target live ratio; shrink gently
@@ -289,9 +384,25 @@ struct Unreachables {
 /// Mark -> Sweep -> Finalize
 struct Collector;
 
+/// Resets [`GcRuntimeData::collecting`] on scope exit, even when unwinding.
+struct CollectingGuard<'a>(&'a mut BoaGc);
+
+impl Drop for CollectingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.runtime.collecting = false;
+    }
+}
+
 impl Collector {
     /// Run a collection on the full heap.
     fn collect(gc: &mut BoaGc) {
+        if gc.runtime.collecting {
+            return;
+        }
+        gc.runtime.collecting = true;
+        let guard = CollectingGuard(gc);
+        let gc = &mut *guard.0;
+
         gc.runtime.collections += 1;
         // Before anything is freed: whoever keeps addresses of allocations, checked against
         // this count, sees them as possibly stale from here on.
@@ -678,6 +789,21 @@ pub fn stats() -> GcStats {
     })
 }
 
+/// Returns the garbage collector zeal mode for this thread.
+#[must_use]
+pub fn zeal() -> GcZeal {
+    BOA_GC.with(|current| current.borrow().config.zeal)
+}
+
+/// Sets the garbage collector zeal mode for this thread and resets its allocation counter.
+pub fn set_zeal(zeal: GcZeal) {
+    BOA_GC.with(|current| {
+        let mut gc = current.borrow_mut();
+        gc.config.zeal = zeal;
+        gc.runtime.alloc_count = 0;
+    });
+}
+
 /// Forcefully runs a garbage collection of all inaccessible nodes.
 pub fn force_collect() {
     BOA_GC.with(|current| {
@@ -704,4 +830,151 @@ pub fn has_weak_maps() -> bool {
 
         !gc.weak_maps.is_empty()
     })
+}
+
+#[cfg(test)]
+mod zeal_tests {
+    use super::{Allocator, BOA_GC, Collector, Gc, GcZeal, set_zeal, stats, zeal};
+
+    #[test]
+    fn parse_valid_zeal_modes() {
+        assert_eq!(GcZeal::parse("off"), Some(GcZeal::Off));
+        assert_eq!(GcZeal::parse(" OFF "), Some(GcZeal::Off));
+        assert_eq!(GcZeal::parse("alloc"), Some(GcZeal::Alloc));
+        assert_eq!(GcZeal::parse("Alloc"), Some(GcZeal::Alloc));
+        assert_eq!(GcZeal::parse("safepoint"), Some(GcZeal::Safepoint));
+        assert_eq!(GcZeal::parse("SAFEPOINT"), Some(GcZeal::Safepoint));
+        assert_eq!(GcZeal::parse("full:1"), Some(GcZeal::FullEvery(1)));
+        assert_eq!(GcZeal::parse(" FULL:12 "), Some(GcZeal::FullEvery(12)));
+    }
+
+    #[test]
+    fn parse_invalid_zeal_modes() {
+        for invalid in [
+            "",
+            "   ",
+            "0",
+            "1",
+            "bogus",
+            "full",
+            "full:",
+            "full:0",
+            "full:-3",
+            "full:abc",
+            "full:1:2",
+            "full: 4",
+            "full:99999999999999999999",
+        ] {
+            assert_eq!(
+                GcZeal::parse(invalid),
+                None,
+                "expected `{invalid}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn from_lookup_handles_missing_valid_and_invalid() {
+        assert_eq!(GcZeal::from_lookup(|_| None), GcZeal::Off);
+        assert_eq!(
+            GcZeal::from_lookup(|k| (k == "BOA_GC_ZEAL").then(|| "alloc".to_string())),
+            GcZeal::Alloc
+        );
+        assert_eq!(
+            GcZeal::from_lookup(|k| (k == "BOA_GC_ZEAL").then(|| "full:5".to_string())),
+            GcZeal::FullEvery(5)
+        );
+        assert_eq!(
+            GcZeal::from_lookup(|k| (k == "BOA_GC_ZEAL").then(|| "full:0".to_string())),
+            GcZeal::Off
+        );
+    }
+
+    #[test]
+    fn zeal_alloc_collects_on_every_allocation() {
+        let handle = std::thread::spawn(|| {
+            set_zeal(GcZeal::Off);
+            assert_eq!(zeal(), GcZeal::Off);
+            let before_off = stats().collections;
+            let _keep: Vec<_> = (0_u32..4).map(Gc::new).collect();
+            assert_eq!(stats().collections, before_off);
+
+            set_zeal(GcZeal::Alloc);
+            assert_eq!(zeal(), GcZeal::Alloc);
+            let before = stats().collections;
+            let a = Gc::new(1_u32);
+            assert_eq!(stats().collections, before + 1);
+            let b = Gc::new(2_u32);
+            assert_eq!(stats().collections, before + 2);
+            let c = Gc::new(3_u32);
+            assert_eq!(stats().collections, before + 3);
+            assert_eq!((*a, *b, *c), (1, 2, 3));
+
+            set_zeal(GcZeal::Off);
+            let after_off = stats().collections;
+            let _d = Gc::new(4_u32);
+            assert_eq!(stats().collections, after_off);
+        });
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn zeal_full_every_collects_on_nth_allocation() {
+        let handle = std::thread::spawn(|| {
+            set_zeal(GcZeal::FullEvery(3));
+            assert_eq!(zeal(), GcZeal::FullEvery(3));
+            let base = stats().collections;
+            let mut roots = Vec::new();
+            for expected_delta in [0, 0, 1, 1, 1, 2, 2] {
+                roots.push(Gc::new(expected_delta));
+                assert_eq!(stats().collections, base + expected_delta);
+            }
+
+            // Changing zeal resets the allocation counter.
+            set_zeal(GcZeal::FullEvery(2));
+            let reset_base = stats().collections;
+            roots.push(Gc::new(10_usize));
+            assert_eq!(stats().collections, reset_base);
+            roots.push(Gc::new(11_usize));
+            assert_eq!(stats().collections, reset_base + 1);
+            assert_eq!(roots.len(), 9);
+        });
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn zeal_safepoint_and_zero_interval_do_not_collect_early() {
+        let handle = std::thread::spawn(|| {
+            set_zeal(GcZeal::Safepoint);
+            let base = stats().collections;
+            let _a: Vec<_> = (0_u32..5).map(Gc::new).collect();
+            assert_eq!(stats().collections, base);
+
+            set_zeal(GcZeal::FullEvery(0));
+            let _b: Vec<_> = (0_u32..5).map(Gc::new).collect();
+            assert_eq!(stats().collections, base);
+        });
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn collecting_flag_prevents_reentrant_collection() {
+        let handle = std::thread::spawn(|| {
+            set_zeal(GcZeal::Alloc);
+            let _root = Gc::new(42_u32);
+            BOA_GC.with(|cell| {
+                let mut gc = cell.borrow_mut();
+                let before = gc.runtime.collections;
+                gc.runtime.collecting = true;
+                Allocator::manage_state(&mut gc);
+                Collector::collect(&mut gc);
+                assert_eq!(gc.runtime.collections, before);
+                gc.runtime.collecting = false;
+                Collector::collect(&mut gc);
+                assert_eq!(gc.runtime.collections, before + 1);
+                assert!(!gc.runtime.collecting);
+            });
+        });
+        handle.join().unwrap();
+    }
 }
