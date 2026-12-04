@@ -12,7 +12,7 @@ use crate::{
     Global, GlobalValue, Heap, HeapConfig, HeapValue, HeapWeakMap, LARGE_THRESHOLD, Local,
     LocalValue, ManagedCell, Member, PinGuard, RawGlobalSlot, RawValue, SizeRule, Value, Visitor,
     WeakMember, clone_raw_global, drop_raw_global, raw_global_value, raw_value_slot_ref,
-    trace_cell,
+    trace_cell, untyped_cell_type_id,
 };
 
 // ---------------------------------------------------------------------------
@@ -131,6 +131,7 @@ static PERM_HOLDER_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<PermHolder>()),
     trace: |cell, visitor| trace_cell::<PermHolder>(cell, &PERM_HOLDER_SHAPE, visitor),
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 static PERM_HOLDER_SHAPE: CellShape = CellShape {
     kind: &PERM_HOLDER_KIND,
@@ -147,6 +148,7 @@ static READONLY_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<ReadOnlyLink>()),
     trace: trace_readonly_link,
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 static READONLY_SHAPE: CellShape = CellShape {
     kind: &READONLY_KIND,

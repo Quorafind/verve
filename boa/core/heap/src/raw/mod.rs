@@ -4,6 +4,7 @@
 //! `#![forbid(unsafe_code)]`.
 
 use core::alloc::Layout;
+use core::any::TypeId;
 use core::cell::Cell;
 use core::fmt;
 use core::marker::PhantomData;
@@ -14,13 +15,15 @@ use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
 use boa_jit_abi::{CELL_ALIGN, FORWARDING_BIT, RawValue};
 
 use crate::gc::Visitor;
+use crate::managed::{ManagedCell, managed_shape};
+use crate::trace::Trace;
 
 mod global_slab;
 mod scope_arena;
-pub(crate) use global_slab::GlobalSlab;
+pub(crate) use global_slab::{GlobalSlab, GlobalSlabPtr};
 pub use global_slab::{
     GlobalSlot, GlobalSlotHeader, RawGlobalSlot, clone_raw_global, drop_raw_global,
-    raw_global_value,
+    raw_global_equals, raw_global_value,
 };
 pub(crate) use scope_arena::{RawScopeSlot, ScopeArena, ScopeArenaInner};
 
@@ -36,6 +39,10 @@ pub const BLOCK_MASK: usize = !(BLOCK_SIZE - 1);
 pub const LARGE_THRESHOLD: usize = 8 * 1024;
 /// Number of `u64` words in a per-block bitmap with 1 bit per 8 bytes (64).
 pub const BITMAP_WORDS: usize = BLOCK_SIZE / CELL_ALIGN / 64;
+/// Low-bit marker (`bit 1`) placed in `LargeSpace` and `PermSpace` cell headers to indicate that
+/// the owning [`GlobalSlab`] pointer is stored at `cell.addr() - CELL_ALIGN`.
+pub const PREFIX_SLAB_BIT: usize = 0x2;
+const HEADER_FLAGS_MASK: usize = FORWARDING_BIT | PREFIX_SLAB_BIT;
 
 const _: () = {
     assert!(BLOCK_SIZE.is_power_of_two() && LINE_SIZE.is_power_of_two() && CELL_ALIGN == 8);
@@ -43,6 +50,9 @@ const _: () = {
     assert!(size_of::<CellHeader>() == CELL_ALIGN && align_of::<CellHeader>() == CELL_ALIGN);
     assert!(size_of::<CellHeader>() == size_of::<usize>());
     assert!(size_of::<Cell<RawValue>>() == CELL_ALIGN);
+    assert!(align_of::<CellShape>() >= CELL_ALIGN);
+    assert!((FORWARDING_BIT & PREFIX_SLAB_BIT) == 0);
+    assert!((HEADER_FLAGS_MASK & !(CELL_ALIGN - 1)) == 0);
 };
 
 /// Rounds `size` up to the next multiple of power-of-two `align`.
@@ -61,8 +71,10 @@ pub const fn align_up(size: usize, align: usize) -> usize {
 
 /// Leading 8-byte header stored at the start of every heap cell.
 ///
-/// Live cells store an 8-byte-aligned `&'static CellShape` pointer (low bit `0`); during J2b
-/// moving collection, evacuated source cells temporarily hold `(new_ptr.addr() | FORWARDING_BIT)`.
+/// Live cells store an 8-byte-aligned `&'static CellShape` pointer (bit `0` clear; bit `1`
+/// [`PREFIX_SLAB_BIT`] set for `LargeSpace` and `PermSpace` cells whose owning slab pointer lives
+/// at `-CELL_ALIGN`). During J2b moving collection, evacuated source cells temporarily hold
+/// `(new_ptr.addr() | FORWARDING_BIT)`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellHeader(NonNull<CellShape>);
@@ -72,6 +84,22 @@ impl CellHeader {
     #[must_use]
     pub const fn new(shape: &'static CellShape) -> Self {
         Self(NonNull::from_ref(shape))
+    }
+
+    /// Returns a copy of this header with [`PREFIX_SLAB_BIT`] set.
+    #[must_use]
+    pub fn with_prefix_slab(self) -> Self {
+        debug_assert!(!self.is_forwarded());
+        let tagged = self.0.as_ptr().map_addr(|addr| addr | PREFIX_SLAB_BIT);
+        // SAFETY: `self.0` is non-null and setting `PREFIX_SLAB_BIT` keeps it non-null while
+        // preserving pointer provenance of the underlying `&'static CellShape`.
+        Self(unsafe { NonNull::new_unchecked(tagged) })
+    }
+
+    /// Returns `true` if [`PREFIX_SLAB_BIT`] is set on this header word.
+    #[must_use]
+    pub fn has_prefix_slab(self) -> bool {
+        ((self.0.as_ptr() as usize) & PREFIX_SLAB_BIT) != 0
     }
 
     /// Returns `true` if this header currently stores a moving-GC forwarding pointer.
@@ -100,9 +128,11 @@ impl CellHeader {
             !self.is_forwarded(),
             "cannot read CellShape from a forwarded CellHeader"
         );
-        // SAFETY: Non-forwarded `CellHeader` values are constructed exclusively from
-        // `&'static CellShape` pointers whose low bit is `0`.
-        unsafe { self.0.as_ref() }
+        let clean = self.0.as_ptr().map_addr(|addr| addr & !HEADER_FLAGS_MASK);
+        // SAFETY: Non-forwarded `CellHeader` values are constructed from 8-byte-aligned
+        // `&'static CellShape` pointers, optionally tagged with `PREFIX_SLAB_BIT`. Masking off
+        // `HEADER_FLAGS_MASK` with `map_addr` preserves provenance and restores `&'static CellShape`.
+        unsafe { &*clean }
     }
 }
 
@@ -132,6 +162,15 @@ impl fmt::Debug for SizeRule {
     }
 }
 
+struct UntypedCell;
+
+/// Default [`CellKind::type_id`] callback for untyped or dynamic cells that do not wrap a single
+/// [`ManagedCell<T>`] payload type.
+#[must_use]
+pub fn untyped_cell_type_id() -> TypeId {
+    TypeId::of::<UntypedCell>()
+}
+
 /// Metadata defining sizing, tracing, and optional finalization for a family of cells.
 #[derive(Clone, Copy)]
 pub struct CellKind {
@@ -143,6 +182,11 @@ pub struct CellKind {
     pub trace: fn(CellRef<'_>, &mut Visitor),
     /// Optional finalizer called once on cell death or when the heap is dropped.
     pub finalize: Option<fn(CellRef<'_>)>,
+    /// Stable [`TypeId`] provider for cross-CGU type identity checks without borrowing [`crate::Heap`].
+    ///
+    /// For [`ManagedCell<T>`] shapes this returns `TypeId::of::<ManagedCell<T>>()`. Prefer
+    /// [`CellPtr::is_managed`] when checking managed cells.
+    pub type_id: fn() -> TypeId,
 }
 
 impl fmt::Debug for CellKind {
@@ -167,6 +211,20 @@ impl CellPtr {
     #[must_use]
     pub fn to_raw_value(self) -> Option<RawValue> {
         RawValue::from_object_addr(self.addr())
+    }
+
+    /// Returns `true` if this live, non-forwarded cell is a [`ManagedCell<T>`].
+    ///
+    /// Uses [`CellKind::type_id`] as a cross-CGU fallback so type checks do not rely on static
+    /// `&CellShape` pointer identity across crates or codegen units.
+    #[must_use]
+    pub fn is_managed<T: Trace + 'static>(self) -> bool {
+        if (self.read_header_word() & FORWARDING_BIT) != 0 {
+            return false;
+        }
+        let shape = self.as_cell_ref().shape();
+        ptr::eq(shape, managed_shape::<T>())
+            || (shape.kind.type_id)() == TypeId::of::<ManagedCell<T>>()
     }
 
     pub(crate) fn from_addr(addr: usize) -> Option<Self> {
@@ -228,10 +286,12 @@ impl<'a> CellRef<'a> {
     /// Downcasts this cell to `&'a T` after checking shape identity, alignment, and size.
     #[must_use]
     pub fn downcast_ref<T: 'static>(self, expected_shape: &'static CellShape) -> Option<&'a T> {
-        let ok = ptr::eq(self.shape(), expected_shape)
-            && align_of::<T>() <= CELL_ALIGN
-            && size_of::<T>() <= self.byte_size();
-        // SAFETY: Shape identity, alignment <= `CELL_ALIGN`, and bounds were verified above.
+        let shape = self.shape();
+        let same_type = ptr::eq(shape, expected_shape)
+            || ((shape.kind.type_id)() == TypeId::of::<T>()
+                && (expected_shape.kind.type_id)() == TypeId::of::<T>());
+        let ok = same_type && align_of::<T>() <= CELL_ALIGN && size_of::<T>() <= self.byte_size();
+        // SAFETY: Shape or `TypeId` identity, alignment <= `CELL_ALIGN`, and bounds were verified.
         ok.then(|| unsafe { &*self.0.0.as_ptr().cast::<T>() })
     }
 
@@ -443,6 +503,7 @@ pub(crate) fn relocate_cell_bytes(
     assert!(
         size >= CELL_ALIGN
             && size.is_multiple_of(CELL_ALIGN)
+            && dst_off >= CELL_ALIGN
             && dst_off.is_multiple_of(CELL_ALIGN)
             && dst_off
                 .checked_add(size)
@@ -450,8 +511,8 @@ pub(crate) fn relocate_cell_bytes(
         "relocate_cell_bytes alignment or bounds violation"
     );
     assert!(
-        read_forwarding(old).is_none(),
-        "cannot relocate an already-forwarded cell"
+        read_forwarding(old).is_none() && (old.read_header_word() & PREFIX_SLAB_BIT) == 0,
+        "cannot relocate an already-forwarded or prefix-slab cell"
     );
     let old_addr = old.addr();
     let new_addr = dst.base_addr() + dst_off;
@@ -531,6 +592,155 @@ pub(crate) fn deref_cell<'g, T: 'static>(cell: CellPtr) -> &'g T {
     unsafe { &*cell.0.as_ptr().cast::<T>() }
 }
 
+/// Reads the owning [`GlobalSlabPtr`] associated with a live, non-forwarded cell.
+///
+/// Returns `None` if `cell` is forwarded or the stored slab pointer is null.
+pub(crate) fn read_owner_slab_checked(cell: CellPtr) -> Option<GlobalSlabPtr> {
+    let header_word = cell.read_header_word();
+    if (header_word & FORWARDING_BIT) != 0 {
+        return None;
+    }
+    // SAFETY:
+    // 1. Live `ImmixSpace` cells live in 32 KiB-aligned `RawRegion` blocks with `owner_slab`
+    //    initialized at offset `0..CELL_ALIGN` (`addr & BLOCK_MASK`), inside the same allocation.
+    // 2. Live `LargeSpace` and `PermSpace` cells set `PREFIX_SLAB_BIT` and store `owner_slab`
+    //    at `cell - CELL_ALIGN`, inside the same `RawRegion` allocation.
+    // 3. `sub(1)` / `map_addr` preserve `cell`'s allocation provenance without integer casts.
+    let raw = unsafe {
+        if (header_word & PREFIX_SLAB_BIT) != 0 {
+            cell.0.as_ptr().cast::<*mut GlobalSlab>().sub(1).read()
+        } else {
+            cell.0
+                .as_ptr()
+                .map_addr(|addr| addr & BLOCK_MASK)
+                .cast::<*mut GlobalSlab>()
+                .read()
+        }
+    };
+    GlobalSlabPtr::from_raw(raw)
+}
+
+/// Allocates a new persistent [`RawGlobalSlot`] for `cell` in the [`crate::Heap`] that owns it,
+/// without requiring `&Heap` or thread-local storage.
+///
+/// Reads `cell`'s leading [`CellHeader`] word: if [`PREFIX_SLAB_BIT`] is set (`LargeSpace` or
+/// `PermSpace`), reads the owning `GlobalSlab` pointer from `cell.addr() - CELL_ALIGN`; otherwise
+/// (`ImmixSpace`), reads it from the 32 `KiB` block base `cell.addr() & BLOCK_MASK`.
+///
+/// # Panics
+///
+/// Panics if `cell` is forwarded, lacks an owning slab pointer, or exceeds the 48-bit NaN-boxed
+/// object address range.
+#[must_use]
+pub fn raw_global_from_cell(cell: CellPtr) -> RawGlobalSlot {
+    let slab_ptr =
+        read_owner_slab_checked(cell).expect("live non-forwarded cell must have an owning slab");
+    let raw = cell
+        .to_raw_value()
+        .expect("live cell fits in 48-bit aligned RawValue");
+    // SAFETY: `slab_ptr` points to `Heap.global_slab: Box<GlobalSlab>`, which is `!Unpin` and
+    // declared after all spaces in `Heap` so it outlives every live cell and finalizer.
+    let slab = unsafe { slab_ptr.as_ref() };
+    slab.alloc(raw)
+}
+
+/// Decodes a NaN-boxed object [`RawValue`] into a [`CellPtr`], returning `None` for non-object
+/// values or null/misaligned addresses.
+#[must_use]
+pub fn cell_ptr_from_raw_value(raw: RawValue) -> Option<CellPtr> {
+    CellPtr::from_object_raw_value(raw)
+}
+
+/// Extracts the [`CellPtr`] stored inside `slot` if it holds a valid object [`RawValue`].
+#[must_use]
+pub fn raw_global_cell_ptr(slot: RawGlobalSlot) -> Option<CellPtr> {
+    cell_ptr_from_raw_value(slot.get_raw())
+}
+
+/// Borrows the `T` payload inside a live [`ManagedCell<T>`] without borrowing [`crate::Heap`].
+///
+/// # Safety
+///
+/// Callers must uphold all of the following for the entire returned lifetime `'a`:
+/// 1. `cell` refers to a currently live, initialized, non-forwarded [`ManagedCell<T>`].
+/// 2. No garbage collection that could reclaim or relocate `cell` occurs while `&'a T` is alive
+///    (for example, the caller prevents GC or pins `cell`).
+/// 3. No mutable reference (`&mut T`) aliases `cell`'s payload during `'a`.
+///
+/// # Panics
+///
+/// Panics if `cell` is forwarded, is not a [`ManagedCell<T>`] per [`CellPtr::is_managed`], or
+/// has an incompatible alignment or payload size.
+#[must_use]
+pub unsafe fn managed_payload_ref<'a, T: Trace + 'static>(cell: CellPtr) -> &'a T {
+    assert!(
+        cell.is_managed::<T>(),
+        "managed_payload_ref target is not a live ManagedCell<T>"
+    );
+    let value_offset = ManagedCell::<T>::value_offset();
+    assert!(
+        align_of::<T>() <= CELL_ALIGN
+            && value_offset >= CELL_ALIGN
+            && value_offset
+                .checked_add(size_of::<T>())
+                .is_some_and(|end| end <= cell.as_cell_ref().byte_size()),
+        "managed cell layout incompatible for payload access"
+    );
+    // SAFETY: Caller upholds liveness, immobility for `'a`, and aliasing invariants; type identity
+    // (`is_managed::<T>()`), alignment, and payload bounds were verified above.
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        &*cell.0.as_ptr().cast::<u8>().add(value_offset).cast::<T>()
+    }
+}
+
+/// Returns the byte offset of `T` from the leading [`CellHeader`] inside [`ManagedCell<T>`].
+#[must_use]
+pub const fn cell_header_payload_offset<T: Trace + 'static>() -> usize {
+    ManagedCell::<T>::value_offset()
+}
+
+/// Borrows a `#[repr(C)]` prefix `T` starting at byte offset [`CELL_ALIGN`] inside a live,
+/// non-forwarded heap cell without checking concrete [`TypeId`] or borrowing [`crate::Heap`].
+///
+/// Intended for type-erased handles (such as `JsObject<ErasedObjectData>`) backed by a concrete
+/// `ManagedCell<Big>` whose payload shares a `#[repr(C)]` leading prefix of type `T`.
+///
+/// # Safety
+///
+/// Callers must uphold all of the following for the entire returned lifetime `'a`:
+/// 1. `cell` refers to a currently live, initialized, non-forwarded heap cell.
+/// 2. The payload bytes beginning at `cell.addr() + CELL_ALIGN` store a valid, initialized
+///    `#[repr(C)]` prefix of type `T`.
+/// 3. No garbage collection that could reclaim or relocate `cell` occurs while `&'a T` is alive.
+/// 4. No mutable reference aliases the borrowed prefix bytes during `'a`.
+///
+/// # Panics
+///
+/// Panics if `cell` is forwarded, `align_of::<T>() > CELL_ALIGN`, or `CELL_ALIGN + size_of::<T>()`
+/// exceeds `cell`'s aligned byte size.
+#[must_use]
+pub unsafe fn cell_payload_prefix_ref<'a, T: 'static>(cell: CellPtr) -> &'a T {
+    assert!(
+        (cell.read_header_word() & FORWARDING_BIT) == 0,
+        "cell_payload_prefix_ref target must not be forwarded"
+    );
+    assert!(
+        align_of::<T>() <= CELL_ALIGN
+            && CELL_ALIGN
+                .checked_add(size_of::<T>())
+                .is_some_and(|end| end <= cell.as_cell_ref().byte_size()),
+        "cell layout incompatible for payload prefix access"
+    );
+    // SAFETY: Caller guarantees `cell` is live, immobile for `'a`, unaliased by `&mut`, and
+    // stores a valid `#[repr(C)]` prefix `T` at byte offset `CELL_ALIGN`; non-forwarded header,
+    // alignment <= `CELL_ALIGN`, and bounds were verified above.
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        &*cell.0.as_ptr().cast::<u8>().add(CELL_ALIGN).cast::<T>()
+    }
+}
+
 /// Owned, aligned, zero-initialized memory region backing all three heap spaces.
 #[derive(Debug)]
 pub(crate) struct RawRegion {
@@ -554,6 +764,65 @@ impl RawRegion {
 
     pub(crate) fn base_addr(&self) -> usize {
         self.ptr.as_ptr() as usize
+    }
+
+    pub(crate) fn write_slab_ptr(&mut self, offset: usize, slab: GlobalSlabPtr) {
+        assert!(
+            offset.is_multiple_of(CELL_ALIGN)
+                && offset
+                    .checked_add(CELL_ALIGN)
+                    .is_some_and(|end| end <= self.layout.size()),
+            "write_slab_ptr alignment or bounds violation"
+        );
+        // SAFETY: `offset` is `CELL_ALIGN`-aligned and `[offset..offset + CELL_ALIGN)` is in bounds;
+        // `size_of::<GlobalSlabPtr>() == CELL_ALIGN` is statically verified.
+        unsafe {
+            self.ptr
+                .as_ptr()
+                .add(offset / CELL_ALIGN)
+                .cast::<*mut GlobalSlab>()
+                .write(slab.as_raw());
+        }
+    }
+
+    pub(crate) fn read_slab_ptr(&self, offset: usize) -> Option<GlobalSlabPtr> {
+        assert!(
+            offset.is_multiple_of(CELL_ALIGN)
+                && offset
+                    .checked_add(CELL_ALIGN)
+                    .is_some_and(|end| end <= self.layout.size()),
+            "read_slab_ptr alignment or bounds violation"
+        );
+        // SAFETY: `offset` is `CELL_ALIGN`-aligned and `[offset..offset + CELL_ALIGN)` lies within
+        // this zero-initialized `RawRegion`.
+        let raw = unsafe {
+            self.ptr
+                .as_ptr()
+                .add(offset / CELL_ALIGN)
+                .cast::<*mut GlobalSlab>()
+                .read()
+        };
+        GlobalSlabPtr::from_raw(raw)
+    }
+
+    pub(crate) fn set_prefix_slab(&mut self, offset: usize) {
+        assert!(
+            offset.is_multiple_of(CELL_ALIGN)
+                && offset
+                    .checked_add(CELL_ALIGN)
+                    .is_some_and(|end| end <= self.layout.size()),
+            "set_prefix_slab alignment or bounds violation"
+        );
+        // SAFETY: `offset` points to a newly initialized `CellHeader` within `self`.
+        unsafe {
+            let hdr_ptr = self
+                .ptr
+                .as_ptr()
+                .add(offset / CELL_ALIGN)
+                .cast::<CellHeader>();
+            let hdr = hdr_ptr.read();
+            hdr_ptr.write(hdr.with_prefix_slab());
+        }
     }
 
     pub(crate) fn cell_at(&self, offset: usize) -> CellPtr {
@@ -625,5 +894,225 @@ impl Drop for RawRegion {
     fn drop(&mut self) {
         // SAFETY: `self.ptr` was allocated with `self.layout` in `RawRegion::new_aligned`.
         unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::size_of;
+
+    use super::*;
+    use crate::{Heap, LARGE_THRESHOLD, collection_epoch, collection_epoch_ptr};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct PayloadA {
+        tag: u64,
+        value: i64,
+    }
+
+    impl Trace for PayloadA {
+        fn trace(&self, _visitor: &mut Visitor) {}
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct PayloadB {
+        code: u32,
+    }
+
+    impl Trace for PayloadB {
+        fn trace(&self, _visitor: &mut Visitor) {}
+    }
+
+    struct LargePayload {
+        id: u64,
+        bytes: [u8; 10 * 1024],
+    }
+
+    impl Trace for LargePayload {
+        fn trace(&self, _visitor: &mut Visitor) {}
+    }
+
+    #[test]
+    fn managed_payload_ref_reads_immix_large_and_perm_cells_accurately() {
+        assert!(size_of::<ManagedCell<LargePayload>>() > LARGE_THRESHOLD);
+        assert_eq!(cell_header_payload_offset::<PayloadA>(), CELL_ALIGN);
+        assert_eq!(cell_header_payload_offset::<PayloadB>(), CELL_ALIGN);
+
+        let mut heap = Heap::new();
+        let immix_a = heap.alloc_managed_raw(PayloadA {
+            tag: 0xAA,
+            value: -42,
+        });
+        let immix_b = heap.alloc_managed_raw(PayloadB { code: 7 });
+        let large_cell = heap.alloc_managed_raw(LargePayload {
+            id: 999,
+            bytes: [0x5C; 10 * 1024],
+        });
+        let perm_a = heap.alloc_perm(
+            managed_shape::<PayloadA>(),
+            ManagedCell::new(PayloadA {
+                tag: 0xBB,
+                value: 1234,
+            }),
+        );
+
+        assert!(immix_a.is_managed::<PayloadA>());
+        assert!(!immix_a.is_managed::<PayloadB>());
+        assert!(immix_b.is_managed::<PayloadB>());
+        assert!(!immix_b.is_managed::<PayloadA>());
+        assert!(large_cell.is_managed::<LargePayload>());
+        assert!(!large_cell.is_managed::<PayloadA>());
+        assert!(perm_a.is_managed::<PayloadA>());
+        assert!(!perm_a.is_managed::<PayloadB>());
+
+        // SAFETY: All four cells are live in `heap`, immobile while `heap` is not mutated, and
+        // have verified `ManagedCell<T>` shapes above.
+        unsafe {
+            let a = managed_payload_ref::<PayloadA>(immix_a);
+            assert_eq!(
+                a,
+                &PayloadA {
+                    tag: 0xAA,
+                    value: -42
+                }
+            );
+            let b = managed_payload_ref::<PayloadB>(immix_b);
+            assert_eq!(b, &PayloadB { code: 7 });
+            let lg = managed_payload_ref::<LargePayload>(large_cell);
+            assert_eq!(lg.id, 999);
+            assert!(lg.bytes.iter().all(|&byte| byte == 0x5C));
+            let pa = managed_payload_ref::<PayloadA>(perm_a);
+            assert_eq!(
+                pa,
+                &PayloadA {
+                    tag: 0xBB,
+                    value: 1234
+                }
+            );
+        }
+        assert!(heap.verify(&[immix_a, immix_b, large_cell]).is_ok());
+    }
+
+    #[test]
+    #[should_panic(expected = "managed_payload_ref target is not a live ManagedCell<T>")]
+    fn managed_payload_ref_rejects_mismatched_type() {
+        let mut heap = Heap::new();
+        let cell = heap.alloc_managed_raw(PayloadA { tag: 1, value: 2 });
+        // SAFETY: `cell` is live and immobile; this test verifies the runtime type-mismatch panic.
+        let _ = unsafe { managed_payload_ref::<PayloadB>(cell) };
+    }
+
+    #[test]
+    fn collection_epoch_ptr_tracks_minor_and_full_collections_live() {
+        let ptr_first = collection_epoch_ptr();
+        let ptr_second = collection_epoch_ptr();
+        assert_eq!(ptr_first, ptr_second);
+
+        let mut heap_a = Heap::new();
+        let mut heap_b = Heap::new();
+        let before = collection_epoch();
+        // SAFETY: `ptr_first` points to the current thread's `GLOBAL_COLLECTION_EPOCH` TLS cell.
+        assert_eq!(unsafe { (*ptr_first).get() }, before);
+
+        heap_a.collect_minor_auto();
+        assert_eq!(collection_epoch(), before + 1);
+        // SAFETY: Same thread-local cell as above.
+        assert_eq!(unsafe { (*ptr_first).get() }, before + 1);
+
+        heap_b.collect_auto();
+        assert_eq!(collection_epoch(), before + 2);
+        // SAFETY: Same thread-local cell as above.
+        assert_eq!(unsafe { (*ptr_first).get() }, before + 2);
+    }
+
+    #[repr(C)]
+    #[derive(Debug, PartialEq, Eq)]
+    struct Prefix {
+        tag: u64,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct BigCell {
+        prefix: Prefix,
+        extra: u64,
+    }
+
+    impl Trace for BigCell {
+        fn trace(&self, _visitor: &mut Visitor) {}
+    }
+
+    #[repr(C)]
+    struct LargeBigCell {
+        prefix: Prefix,
+        blob: [u8; 10 * 1024],
+    }
+
+    impl Trace for LargeBigCell {
+        fn trace(&self, _visitor: &mut Visitor) {}
+    }
+
+    #[test]
+    fn cell_payload_prefix_ref_reads_erased_prefix_across_all_spaces() {
+        assert!(size_of::<ManagedCell<LargeBigCell>>() > LARGE_THRESHOLD);
+        let mut heap = Heap::new();
+        let immix = heap.alloc_managed_raw(BigCell {
+            prefix: Prefix {
+                tag: 0x1111,
+                flags: 1,
+            },
+            extra: 42,
+        });
+        let large = heap.alloc_managed_raw(LargeBigCell {
+            prefix: Prefix {
+                tag: 0x2222,
+                flags: 2,
+            },
+            blob: [0xEE; 10 * 1024],
+        });
+        let perm = heap.alloc_perm(
+            managed_shape::<BigCell>(),
+            ManagedCell::new(BigCell {
+                prefix: Prefix {
+                    tag: 0x3333,
+                    flags: 3,
+                },
+                extra: 99,
+            }),
+        );
+
+        assert!(immix.is_managed::<BigCell>());
+        assert!(large.is_managed::<LargeBigCell>());
+        assert!(perm.is_managed::<BigCell>());
+
+        // SAFETY: All three cells are live, immobile while `heap` is not mutated, and wrap
+        // `#[repr(C)]` payloads whose leading field at offset `CELL_ALIGN` is `Prefix`.
+        unsafe {
+            assert_eq!(
+                cell_payload_prefix_ref::<Prefix>(immix),
+                &Prefix {
+                    tag: 0x1111,
+                    flags: 1
+                }
+            );
+            assert_eq!(
+                cell_payload_prefix_ref::<Prefix>(large),
+                &Prefix {
+                    tag: 0x2222,
+                    flags: 2
+                }
+            );
+            assert_eq!(
+                cell_payload_prefix_ref::<Prefix>(perm),
+                &Prefix {
+                    tag: 0x3333,
+                    flags: 3
+                }
+            );
+            assert_eq!(managed_payload_ref::<BigCell>(immix).extra, 42);
+            assert_eq!(managed_payload_ref::<LargeBigCell>(large).blob[0], 0xEE);
+            assert_eq!(managed_payload_ref::<BigCell>(perm).extra, 99);
+        }
+        assert!(heap.verify(&[immix, large]).is_ok());
     }
 }

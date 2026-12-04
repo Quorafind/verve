@@ -6,6 +6,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::fmt;
+use core::marker::PhantomPinned;
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr::{self, NonNull};
 
@@ -171,6 +172,12 @@ pub fn raw_global_value(slot: RawGlobalSlot) -> RawValue {
     slot.get_raw()
 }
 
+/// Returns `true` if `a` and `b` refer to the same slot or currently store equal [`RawValue`]s.
+#[must_use]
+pub fn raw_global_equals(a: RawGlobalSlot, b: RawGlobalSlot) -> bool {
+    a == b || a.get_raw() == b.get_raw()
+}
+
 /// Chunked immobile slab storing [`GlobalSlot`] entries for one [`crate::Heap`].
 #[derive(Default)]
 struct GlobalSlabState {
@@ -271,34 +278,79 @@ impl Drop for GlobalSlabState {
 }
 
 /// Interior-mutable wrapper around [`GlobalSlabState`] allowing no-GC slot allocation via `&Heap`.
+///
+/// Marked `!Unpin` via [`PhantomPinned`] so `Box<GlobalSlab>` never claims unique aliasing across
+/// `Heap` moves while Immix block headers and Large/Perm cell prefixes hold pointers to it.
 #[derive(Default)]
-pub(crate) struct GlobalSlab(RefCell<GlobalSlabState>);
+pub(crate) struct GlobalSlab {
+    state: RefCell<GlobalSlabState>,
+    _pinned: PhantomPinned,
+}
+
+/// Non-null pointer to a heap's immobile `Box<GlobalSlab>`, embedded in Immix block offset `0`
+/// and in the `CELL_ALIGN`-byte prefix of `LargeSpace` / `PermSpace` cells.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GlobalSlabPtr(NonNull<GlobalSlab>);
+
+const _: () = {
+    assert!(size_of::<GlobalSlabPtr>() == CELL_ALIGN);
+    assert!(align_of::<GlobalSlabPtr>() == CELL_ALIGN);
+};
+
+impl GlobalSlabPtr {
+    pub(crate) fn from_raw(ptr: *mut GlobalSlab) -> Option<Self> {
+        NonNull::new(ptr).map(Self)
+    }
+
+    pub(crate) const fn as_raw(self) -> *mut GlobalSlab {
+        self.0.as_ptr()
+    }
+
+    /// Borrows the owning [`GlobalSlab`].
+    ///
+    /// # Safety
+    ///
+    /// The owning [`crate::Heap`] must still be alive so its `Box<GlobalSlab>` has not been
+    /// dropped.
+    pub(crate) unsafe fn as_ref<'a>(self) -> &'a GlobalSlab {
+        // SAFETY: Caller guarantees the owning `Heap` (and its `Box<GlobalSlab>`) is alive;
+        // `GlobalSlab` is `!Unpin` and mediates mutation strictly through `RefCell`.
+        unsafe { self.0.as_ref() }
+    }
+}
 
 impl GlobalSlab {
+    pub(crate) fn owner_ptr(&self) -> GlobalSlabPtr {
+        let ptr = ptr::from_ref(self).cast_mut();
+        let _ = ptr.expose_provenance();
+        GlobalSlabPtr(NonNull::new(ptr).expect("non-null GlobalSlab"))
+    }
+
     pub(crate) fn alloc(&self, value: RawValue) -> RawGlobalSlot {
-        self.0.borrow_mut().alloc(value)
+        self.state.borrow_mut().alloc(value)
     }
 
     pub(crate) fn reclaim_freed(&self) {
-        self.0.borrow_mut().reclaim_freed();
+        self.state.borrow_mut().reclaim_freed();
     }
 
     pub(crate) fn visit_live_slots(&self, f: impl FnMut(&Cell<RawValue>)) {
-        self.0.borrow().visit_live_slots(f);
+        self.state.borrow().visit_live_slots(f);
     }
 
     pub(crate) fn live_count(&self) -> usize {
-        self.0.borrow().live_count()
+        self.state.borrow().live_count()
     }
 
     pub(crate) fn slot_count(&self) -> usize {
-        self.0.borrow().allocated
+        self.state.borrow().allocated
     }
 }
 
 impl fmt::Debug for GlobalSlab {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = self.0.borrow();
+        let s = self.state.borrow();
         write!(
             f,
             "GlobalSlab(live={}, allocated={}, chunks={})",

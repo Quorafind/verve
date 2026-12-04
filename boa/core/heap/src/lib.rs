@@ -33,6 +33,8 @@ mod weak_map;
 #[cfg(test)]
 mod bridge_tests;
 #[cfg(test)]
+mod cutover_tests;
+#[cfg(test)]
 mod generational_tests;
 #[cfg(test)]
 mod handle_tests;
@@ -43,7 +45,9 @@ mod tests;
 
 pub use boa_jit_abi::{Bump, CELL_ALIGN, RawValue, ValueTag};
 pub use boa_macros::HeapTrace as Trace;
-pub use gc::{CellSpace, FinalizationToken, GcKind, Heap, Visitor};
+pub use gc::{
+    CellSpace, FinalizationToken, GcKind, Heap, Visitor, collection_epoch, collection_epoch_ptr,
+};
 pub use global::{Global, GlobalTable, GlobalValue};
 pub use handle::{Gc, HeapCell, NoGc, Value};
 pub use immix::BlockSideTable;
@@ -53,8 +57,11 @@ pub use moving::PinGuard;
 pub use raw::{
     BITMAP_WORDS, BLOCK_MASK, BLOCK_SIZE, CellHeader, CellKind, CellPtr, CellRef, CellShape,
     EphemeronValueSlot, EphemeronValueSlotRef, GlobalSlot, GlobalSlotHeader, LARGE_THRESHOLD,
-    LINE_SIZE, LINES_PER_BLOCK, RawGlobalSlot, RawValueSlotRef, SizeRule, WeakSlot, WeakSlotRef,
-    align_up, clone_raw_global, drop_raw_global, raw_global_value, raw_value_slot_ref,
+    LINE_SIZE, LINES_PER_BLOCK, PREFIX_SLAB_BIT, RawGlobalSlot, RawValueSlotRef, SizeRule,
+    WeakSlot, WeakSlotRef, align_up, cell_header_payload_offset, cell_payload_prefix_ref,
+    cell_ptr_from_raw_value, clone_raw_global, drop_raw_global, managed_payload_ref,
+    raw_global_cell_ptr, raw_global_equals, raw_global_from_cell, raw_global_value,
+    raw_value_slot_ref, untyped_cell_type_id,
 };
 pub use scope::{Local, LocalValue, Scope};
 pub use stats::{DEFAULT_GC_THRESHOLD_BYTES, DEFAULT_MAX_POOLED_BLOCKS, HeapConfig, HeapStats};

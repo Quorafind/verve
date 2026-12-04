@@ -33,6 +33,33 @@ use crate::verify::{VerifyError, verify_heap};
 
 static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
 
+thread_local! {
+    static GLOBAL_COLLECTION_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Returns the monotonic garbage-collection epoch counter for the current thread.
+///
+/// Increments by `1` whenever any [`Heap`] on this thread completes a minor or full GC cycle.
+#[must_use]
+pub fn collection_epoch() -> u64 {
+    GLOBAL_COLLECTION_EPOCH.with(Cell::get)
+}
+
+/// Returns a thread-stable pointer to the current thread's monotonic GC epoch [`Cell<u64>`].
+///
+/// The returned pointer remains valid for the lifetime of the current thread and can be embedded
+/// into JIT inline caches to detect intervening collections without calling into the runtime.
+#[must_use]
+pub fn collection_epoch_ptr() -> *const Cell<u64> {
+    GLOBAL_COLLECTION_EPOCH.with(core::ptr::from_ref)
+}
+
+fn bump_collection_epoch() {
+    GLOBAL_COLLECTION_EPOCH.with(|epoch| {
+        epoch.set(epoch.get().wrapping_add(1));
+    });
+}
+
 /// Space that owns a live cell inside [`Heap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CellSpace {
@@ -57,6 +84,8 @@ pub enum GcKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FinalizationToken(pub u64);
 
+type EphemeronValueEntry = (WeakSlotRef, EphemeronValueSlotRef, Option<fn(RawValue)>);
+
 /// Reusable collector passed to [`crate::CellKind::trace`] to record outgoing edges.
 #[derive(Debug, Default)]
 pub struct Visitor {
@@ -67,7 +96,7 @@ pub struct Visitor {
     pub(crate) ephemerons: Vec<(CellPtr, CellPtr)>,
     pub(crate) weak_slots: Vec<WeakSlotRef>,
     pub(crate) ephemeron_slots: Vec<(WeakSlotRef, WeakSlotRef)>,
-    pub(crate) ephemeron_value_slots: Vec<(WeakSlotRef, EphemeronValueSlotRef)>,
+    pub(crate) ephemeron_value_slots: Vec<EphemeronValueEntry>,
     pub(crate) saw_weak_or_ephemeron: bool,
 }
 
@@ -166,8 +195,19 @@ impl Visitor {
     /// If `key` stays live, any object pointer inside `value` is marked; if `key` dies,
     /// `key` is cleared to `None` and `value` is reset to [`RawValue::HOLE`].
     pub fn visit_ephemeron_value(&mut self, key: WeakSlotRef, value: EphemeronValueSlotRef) {
+        self.visit_ephemeron_value_with_drop(key, value, None);
+    }
+
+    /// Records a weak-key ephemeron value pair with an optional drop callback invoked when GC
+    /// clears a dead key's non-`HOLE` value.
+    pub fn visit_ephemeron_value_with_drop(
+        &mut self,
+        key: WeakSlotRef,
+        value: EphemeronValueSlotRef,
+        on_drop: Option<fn(RawValue)>,
+    ) {
         self.saw_weak_or_ephemeron = true;
-        self.ephemeron_value_slots.push((key, value));
+        self.ephemeron_value_slots.push((key, value, on_drop));
         if let Some(k) = key.get() {
             let raw = value.get();
             if let Some(addr) = raw.is_object().then(|| raw.as_pointer_addr()).flatten() {
@@ -209,7 +249,9 @@ pub struct Heap {
     pub(crate) shape_types: HashMap<usize, TypeId>,
     pub(crate) scope_arena: ScopeArena,
     pub(crate) global_table: GlobalTable,
-    pub(crate) global_slab: GlobalSlab,
+    // Heap-boxed for address stability across `Heap` moves, and declared after `immix`, `large`,
+    // and `perm` so all spaces and cell finalizers finish before `global_slab` is dropped.
+    pub(crate) global_slab: Box<GlobalSlab>,
     pub(crate) remembered: RefCell<Vec<CellPtr>>,
     pub(crate) weak_owners: Vec<CellPtr>,
     weak_owners_set: HashSet<CellPtr>,
@@ -254,7 +296,7 @@ impl Heap {
             shape_types: HashMap::new(),
             scope_arena: ScopeArena::new(id),
             global_table: GlobalTable::new(id),
-            global_slab: GlobalSlab::default(),
+            global_slab: Box::default(),
             remembered: RefCell::new(Vec::new()),
             weak_owners: Vec::new(),
             weak_owners_set: HashSet::new(),
@@ -285,7 +327,9 @@ impl Heap {
     }
 
     pub(crate) fn shape_matches_type<T: 'static>(&self, shape: &'static CellShape) -> bool {
-        self.shape_types.get(&(core::ptr::from_ref(shape) as usize)) == Some(&TypeId::of::<T>())
+        (shape.kind.type_id)() == TypeId::of::<T>()
+            || self.shape_types.get(&(core::ptr::from_ref(shape) as usize))
+                == Some(&TypeId::of::<T>())
     }
 
     fn prepare_fixed<T: 'static>(&mut self, shape: &'static CellShape) -> (usize, bool) {
@@ -635,10 +679,13 @@ impl Heap {
         if check_zeal {
             self.note_allocation_zeal();
         }
+        let owner_slab = self.global_slab.owner_ptr();
         let cell = if aligned <= LARGE_THRESHOLD {
-            self.immix.alloc_with(has_finalize, aligned, write)
+            self.immix
+                .alloc_with(owner_slab, has_finalize, aligned, write)
         } else {
-            self.large.alloc_with(has_finalize, aligned, write)
+            self.large
+                .alloc_with(owner_slab, has_finalize, aligned, write)
         };
         self.stats.allocated_bytes += aligned;
         self.stats.live_bytes += aligned;
@@ -687,9 +734,10 @@ impl Heap {
     /// Panics if `shape.kind.size` mismatches `size_of::<T>()` or `init` lacks a matching [`crate::CellHeader`].
     pub fn alloc_perm<T: 'static>(&mut self, shape: &'static CellShape, init: T) -> CellPtr {
         let (aligned, fin) = self.prepare_fixed::<T>(shape);
-        let cell = self
-            .perm
-            .alloc_with(fin, aligned, |m, o| m.write_fixed(o, shape, init));
+        let owner_slab = self.global_slab.owner_ptr();
+        let cell = self.perm.alloc_with(owner_slab, fin, aligned, |m, o| {
+            m.write_fixed(o, shape, init)
+        });
         self.stats.allocated_bytes += aligned;
         self.stats.live_bytes += aligned;
         (self.stats.perm_objects, self.stats.perm_bytes) =
@@ -797,10 +845,13 @@ impl Heap {
         self.stats.old_live_bytes >= self.next_gc_threshold
     }
 
-    /// Returns `true` when either a minor or full collection budget has been reached.
+    /// Returns `true` when a minor/full allocation budget or GC zeal trigger has been reached.
     #[must_use]
-    pub const fn should_collect(&self) -> bool {
-        self.should_collect_minor() || self.should_collect_full()
+    pub fn should_collect(&self) -> bool {
+        !self.in_gc.get()
+            && (self.should_collect_minor()
+                || self.should_collect_full()
+                || self.will_trigger_zeal())
     }
 
     /// Returns the current adaptive minor GC young-generation budget in bytes.
@@ -992,8 +1043,10 @@ impl Heap {
             self.move_all,
             self.evacuate_young,
         );
+        let owner_slab = self.global_slab.owner_ptr();
         let summary = evacuate_immix_cells(
             &mut self.immix,
+            owner_slab,
             &mut work.live_immix,
             &candidates,
             &work.unmovable,
@@ -1021,8 +1074,10 @@ impl Heap {
 
     fn evacuate_and_relocate_full(&mut self, work: &mut MarkWork) -> EvacSummary {
         let candidates = select_full_candidates(&self.immix, self.move_all);
+        let owner_slab = self.global_slab.owner_ptr();
         let summary = evacuate_immix_cells(
             &mut self.immix,
+            owner_slab,
             &mut work.live_immix,
             &candidates,
             &work.unmovable,
@@ -1157,6 +1212,7 @@ impl Heap {
         self.young_budget =
             self.config
                 .adapt_young_budget(self.young_budget, prev_young, promoted_bytes);
+        bump_collection_epoch();
     }
 
     fn finish_full_stats(
@@ -1180,6 +1236,7 @@ impl Heap {
 
         self.zeal_counter = 0;
         self.next_gc_threshold = self.config.next_threshold(marked_bytes);
+        bump_collection_epoch();
     }
 
     /// Verifies structural integrity of all spaces, active [`Scope`]s, and [`GlobalTable`] roots.
@@ -1274,10 +1331,16 @@ impl Heap {
                 v.clear();
             }
         }
-        for &(k, v) in &visitor.ephemeron_value_slots {
+        for &(k, v, on_drop) in &visitor.ephemeron_value_slots {
             if k.get().is_some_and(|c| !alive(c.addr())) {
                 k.clear();
+                let old_val = v.get();
                 v.clear();
+                if let Some(drop_fn) = on_drop
+                    && !old_val.is_hole()
+                {
+                    drop_fn(old_val);
+                }
             }
         }
         self.finalization_regs.retain(|&(target, token)| {

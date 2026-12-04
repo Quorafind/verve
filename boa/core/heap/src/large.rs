@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use boa_jit_abi::CELL_ALIGN;
 
-use crate::raw::{CellPtr, RawRegion};
+use crate::raw::{CellPtr, GlobalSlabPtr, RawRegion};
 
 #[derive(Debug)]
 pub(crate) struct LargeCell {
@@ -28,12 +28,18 @@ pub(crate) struct LargeSpace {
 impl LargeSpace {
     pub(crate) fn alloc_with(
         &mut self,
+        owner_slab: GlobalSlabPtr,
         has_finalize: bool,
         byte_size: usize,
         write: impl FnOnce(&mut RawRegion, usize) -> CellPtr,
     ) -> CellPtr {
-        let mut mem = RawRegion::new_aligned(byte_size, CELL_ALIGN);
-        let cell = write(&mut mem, 0);
+        let region_bytes = byte_size
+            .checked_add(CELL_ALIGN)
+            .expect("LargeSpace allocation size overflow");
+        let mut mem = RawRegion::new_aligned(region_bytes, CELL_ALIGN);
+        mem.write_slab_ptr(0, owner_slab);
+        let cell = write(&mut mem, CELL_ALIGN);
+        mem.set_prefix_slab(CELL_ALIGN);
         let addr = cell.addr();
         let entry = LargeCell {
             _mem: mem,

@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use boa_jit_abi::CELL_ALIGN;
 
-use crate::raw::{BLOCK_SIZE, CellPtr, RawRegion};
+use crate::raw::{BLOCK_SIZE, CellPtr, GlobalSlabPtr, RawRegion};
 
 #[derive(Debug, Default)]
 pub(crate) struct PermSpace {
@@ -39,12 +39,19 @@ impl PermSpace {
 
     pub(crate) fn alloc_with(
         &mut self,
+        owner_slab: GlobalSlabPtr,
         has_finalize: bool,
         aligned_bytes: usize,
         write: impl FnOnce(&mut RawRegion, usize) -> CellPtr,
     ) -> CellPtr {
-        let (chunk_idx, offset) = self.reserve(aligned_bytes);
-        let ptr = write(&mut self.chunks[chunk_idx], offset);
+        let slot_bytes = aligned_bytes
+            .checked_add(CELL_ALIGN)
+            .expect("PermSpace allocation size overflow");
+        let (chunk_idx, offset) = self.reserve(slot_bytes);
+        let chunk = &mut self.chunks[chunk_idx];
+        chunk.write_slab_ptr(offset, owner_slab);
+        let ptr = write(chunk, offset + CELL_ALIGN);
+        chunk.set_prefix_slab(offset + CELL_ALIGN);
         assert!(self.cells.insert(ptr.addr()), "duplicate PermSpace address");
         if has_finalize {
             self.finalizers.push(ptr);
