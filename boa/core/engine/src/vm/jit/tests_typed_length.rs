@@ -34,8 +34,8 @@ pub(super) fn context_with_natives(mode: Mode) -> Context {
         .register_global_callable(
             js_string!("gc"),
             0,
-            NativeFunction::from_fn_ptr(|_, _, _| {
-                boa_gc::force_collect();
+            NativeFunction::from_fn_ptr(|_, _, context| {
+                context.collect_gc();
                 Ok(JsValue::undefined())
             }),
         )

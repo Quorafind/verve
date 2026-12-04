@@ -35,6 +35,21 @@ impl Hash for RationalHashable {
     }
 }
 
+#[inline]
+pub(crate) fn hash_undefined<H: Hasher>(state: &mut H) {
+    UndefinedHashable.hash(state);
+}
+
+#[inline]
+pub(crate) fn hash_null<H: Hasher>(state: &mut H) {
+    NullHashable.hash(state);
+}
+
+#[inline]
+pub(crate) fn hash_number<H: Hasher>(value: f64, state: &mut H) {
+    RationalHashable(value).hash(state);
+}
+
 impl Hash for JsValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self.variant() {

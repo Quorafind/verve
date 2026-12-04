@@ -237,10 +237,6 @@ impl StoredResolvingFunctions {
 /// In-heap storage representation for [`PromiseCapability`].
 #[derive(Debug, Clone, Trace, Finalize)]
 pub(crate) struct StoredPromiseCapability {
-    #[allow(
-        dead_code,
-        reason = "keeps `[[Capability]].[[Promise]]` traced while stored in heap records"
-    )]
     promise: HeapObj,
     functions: StoredResolvingFunctions,
 }
@@ -251,6 +247,10 @@ impl StoredPromiseCapability {
             promise: HeapObj::from_js_object(capability.promise),
             functions: StoredResolvingFunctions::from_resolving_functions(capability.functions),
         }
+    }
+
+    pub(crate) fn promise(&self) -> JsObject {
+        self.promise.to_js_object()
     }
 
     pub(crate) fn resolve(&self) -> JsObject {

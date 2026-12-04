@@ -1,5 +1,5 @@
 use boa_ast::scope::Scope;
-use boa_gc::{Finalize, Gc, Trace};
+use boa_gc::{Finalize, Trace};
 use rustc_hash::FxHashSet;
 
 use super::{BindingName, ResolveExportError, ResolvedBinding};
@@ -283,7 +283,7 @@ impl SyntheticModule {
         if self.export_names.contains(export_name) {
             // 2. Return ResolvedBinding Record { [[Module]]: module, [[BindingName]]: exportName }.
             Ok(ResolvedBinding {
-                module: module_self.clone(),
+                module: module_self.to_heap(),
                 binding_name: BindingName::Name(export_name.clone()),
             })
         } else {
@@ -362,7 +362,7 @@ impl SyntheticModule {
         self.state
             .borrow_mut()
             .transition(|_| ModuleStatus::Linked {
-                environment: HeapBox::from_gc(env),
+                environment: env,
                 eval_context: (envs, cb),
             });
 
@@ -403,7 +403,7 @@ impl SyntheticModule {
 
         let env_fp = environments.len() as u32;
         let callframe = CallFrame::new(
-            codeblock.into_gc(),
+            codeblock,
             // 4. Set the ScriptOrModule of moduleContext to module.
             Some(ActiveRunnable::Module(module_self.clone())),
             // 5. Set the VariableEnvironment of moduleContext to module.[[Environment]].
@@ -456,11 +456,11 @@ impl SyntheticModule {
         Ok(promise)
     }
 
-    pub(crate) fn environment(&self) -> Option<Gc<DeclarativeEnvironment>> {
+    pub(crate) fn environment(&self) -> Option<HeapBox<DeclarativeEnvironment>> {
         match &*self.state.borrow() {
             ModuleStatus::Unlinked => None,
             ModuleStatus::Linked { environment, .. }
-            | ModuleStatus::Evaluated { environment, .. } => Some(environment.to_gc()),
+            | ModuleStatus::Evaluated { environment, .. } => Some(environment.clone()),
         }
     }
 }

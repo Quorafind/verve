@@ -75,8 +75,7 @@ pub struct Shape {
 impl Default for Shape {
     #[inline]
     fn default() -> Self {
-        let mut heap = boa_heap::Heap::new();
-        Self::default_in(&mut heap)
+        crate::object::with_fallback_heap(Self::default_in)
     }
 }
 

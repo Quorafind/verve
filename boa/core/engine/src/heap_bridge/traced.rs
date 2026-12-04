@@ -1,32 +1,32 @@
-//! 8-byte in-heap [`TracedValue`] prototype with exact GC tracing and external RC leaf `Drop`.
+//! 8-byte in-heap [`TracedValue`] with exact GC tracing and direct external RC leaf `Drop`.
 //!
-//! [`TracedValue`] models the final J1-12 in-heap value slot layout (`8` bytes, `8`-byte aligned):
-//! - Scalars (`Int32`, `Float64`, `Bool`, `Null`, `Undefined`, `Hole`) are stored inline with zero
-//!   drop work and zero heap allocation.
-//! - `OBJECT_TAG` stores a bare 48-bit [`boa_heap::CellPtr`] (not a [`boa_heap::RawGlobalSlot`]), traced by
-//!   [`boa_heap::Trace`] so self-referential object graphs are reclaimed without cycle leaks.
-//! - External RC leaves (`JsString`, `JsSymbol`, `JsBigInt`, remaining off-heap until J9a) maintain
-//!   exact reference counts on `Clone`, overwrite (`set` / `replace` / `clear`), `Drop`, and GC
-//!   finalization of any owning [`boa_heap::ManagedCell`].
-//!
-//! ## J1-12 Cutover Contract
-//!
-//! While `heap_bridge` remains `#![forbid(unsafe_code)]` during J1-6..J1-11, external RC leaf
-//! payloads are stored in a thread-local table keyed by aligned 48-bit slot addresses packed under
-//! `STRING_TAG` / `SYMBOL_TAG` / `BIGINT_TAG`. At the J1-12 atomic cutover, only the three private
-//! bridge helpers (`pack_external_leaf`, `retain_external_leaf`, `release_external_leaf`) switch to
-//! direct `NanBoxedValue` raw-pointer operations inside `value/inner/nan_boxed.rs`; the 8-byte
-//! layout, public API, GC tracing, and write-barrier contract stay unchanged.
+//! Layout (`8` bytes, `8`-byte aligned):
+//! - Scalars (`Int32`, `Float64`, `Bool`, `Null`, `Undefined`, `Hole`) are stored inline.
+//! - `OBJECT_TAG` stores a bare 48-bit [`boa_heap::CellPtr`] traced via
+//!   [`boa_heap::Visitor::visit_raw_value_slot`] so self-referential object graphs are reclaimed
+//!   and relocated cleanly by moving GC without allocating `RawGlobalSlot`s.
+//! - External RC leaves (`JsString`, `JsSymbol`, `JsBigInt`) pack their raw pointers directly
+//!   through `value/inner` helpers and maintain exact reference counts on `Clone`, overwrite,
+//!   `Drop`, and GC finalization.
 
 #![forbid(unsafe_code)]
 
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::fmt;
 use core::mem::{ManuallyDrop, align_of, size_of};
 
-use boa_heap::{CELL_ALIGN, Gc, Heap, HeapCell, NoGc, RawValue, Trace, Value, ValueTag, Visitor};
+use boa_gc::Finalize;
+use boa_heap::{
+    CellPtr, Gc, Heap, HeapCell, NoGc, RawValue, Trace, Value, ValueTag, Visitor,
+    cell_ptr_from_raw_value, raw_value_slot_ref,
+};
 
-use crate::{JsBigInt, JsString, JsSymbol};
+use crate::object::{ErasedObjectData, cell_to_js_object};
+use crate::value::inner::{
+    clone_bigint_leaf, clone_string_leaf, clone_symbol_leaf, pack_bigint_leaf, pack_string_leaf,
+    pack_symbol_leaf, release_external_leaf, retain_external_leaf,
+};
+use crate::{JsBigInt, JsObject, JsString, JsSymbol, JsValue, JsVariant};
 
 /// 8-byte NaN-boxed in-heap value slot traced directly by [`boa_heap`].
 #[repr(transparent)]
@@ -39,137 +39,8 @@ const _: () = {
     assert!(align_of::<TracedValue>() == align_of::<RawValue>());
 };
 
-enum ExternalLeaf {
-    String {
-        value: JsString,
-        #[cfg(test)]
-        _drop_guard: Option<Box<dyn core::any::Any>>,
-    },
-    Symbol(JsSymbol),
-    BigInt(JsBigInt),
-}
-
-struct ExternalLeafSlot {
-    leaf: Option<ExternalLeaf>,
-    ref_count: u32,
-}
-
-#[derive(Default)]
-struct ExternalLeafTable {
-    slots: Vec<ExternalLeafSlot>,
-    free: Vec<usize>,
-    live_count: usize,
-}
-
-impl ExternalLeafTable {
-    fn alloc(&mut self, leaf: ExternalLeaf) -> usize {
-        let index = if let Some(idx) = self.free.pop() {
-            let slot = &mut self.slots[idx];
-            debug_assert!(slot.leaf.is_none() && slot.ref_count == 0);
-            slot.leaf = Some(leaf);
-            slot.ref_count = 1;
-            idx
-        } else {
-            let idx = self.slots.len();
-            self.slots.push(ExternalLeafSlot {
-                leaf: Some(leaf),
-                ref_count: 1,
-            });
-            idx
-        };
-        self.live_count += 1;
-        index
-    }
-
-    fn retain(&mut self, index: usize) {
-        let slot = self
-            .slots
-            .get_mut(index)
-            .expect("TracedValue external leaf index must be valid");
-        assert!(slot.ref_count > 0, "TracedValue retain on dead leaf slot");
-        slot.ref_count = slot
-            .ref_count
-            .checked_add(1)
-            .expect("TracedValue external leaf refcount overflow");
-    }
-
-    fn release(&mut self, index: usize) -> Option<ExternalLeaf> {
-        let slot = self.slots.get_mut(index)?;
-        assert!(
-            slot.ref_count > 0,
-            "TracedValue double-free on external leaf slot"
-        );
-        slot.ref_count -= 1;
-        if slot.ref_count == 0 {
-            self.live_count -= 1;
-            self.free.push(index);
-            slot.leaf.take()
-        } else {
-            None
-        }
-    }
-
-    fn ref_count(&self, index: usize) -> Option<u32> {
-        let slot = self.slots.get(index)?;
-        (slot.ref_count > 0).then_some(slot.ref_count)
-    }
-}
-
-thread_local! {
-    static EXTERNAL_LEAVES: RefCell<ExternalLeafTable> = RefCell::new(ExternalLeafTable::default());
-}
-
 const fn is_external_leaf_tag(tag: ValueTag) -> bool {
     matches!(tag, ValueTag::String | ValueTag::Symbol | ValueTag::BigInt)
-}
-
-fn encode_leaf_addr(index: usize) -> usize {
-    index
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(CELL_ALIGN))
-        .expect("external leaf index fits in 48-bit aligned address")
-}
-
-fn decode_leaf_index(raw: RawValue) -> Option<usize> {
-    if !is_external_leaf_tag(raw.tag()) {
-        return None;
-    }
-    let addr = raw.as_pointer_addr()?;
-    (addr >= CELL_ALIGN && addr.is_multiple_of(CELL_ALIGN)).then_some(addr / CELL_ALIGN - 1)
-}
-
-fn pack_external_leaf(leaf: ExternalLeaf) -> RawValue {
-    let tag = match &leaf {
-        ExternalLeaf::String { .. } => ValueTag::String,
-        ExternalLeaf::Symbol(_) => ValueTag::Symbol,
-        ExternalLeaf::BigInt(_) => ValueTag::BigInt,
-    };
-    let index = EXTERNAL_LEAVES.with(|table| table.borrow_mut().alloc(leaf));
-    let addr = encode_leaf_addr(index);
-    let raw = match tag {
-        ValueTag::String => RawValue::from_string_addr(addr),
-        ValueTag::Symbol => RawValue::from_symbol_addr(addr),
-        ValueTag::BigInt => RawValue::from_bigint_addr(addr),
-        _ => unreachable!("only external leaf tags are packed"),
-    };
-    raw.expect("encoded external leaf address fits in 48-bit tagged RawValue")
-}
-
-fn retain_external_leaf(raw: RawValue) {
-    if let Some(index) = decode_leaf_index(raw) {
-        let _ = EXTERNAL_LEAVES.try_with(|table| table.borrow_mut().retain(index));
-    }
-}
-
-fn release_external_leaf(raw: RawValue) {
-    if let Some(index) = decode_leaf_index(raw) {
-        // Drop any final leaf outside the `RefCell` borrow so nested drops cannot re-enter mutably.
-        let dropped = EXTERNAL_LEAVES
-            .try_with(|table| table.borrow_mut().release(index))
-            .ok()
-            .flatten();
-        drop(dropped);
-    }
 }
 
 impl TracedValue {
@@ -210,12 +81,19 @@ impl TracedValue {
     }
 
     /// Creates a `TracedValue` holding a bare untracked [`boa_heap::CellPtr`] under `OBJECT_TAG`.
-    ///
-    /// Unlike [`crate::heap::FacadeValue`], this allocates no [`boa_heap::RawGlobalSlot`]; the
-    /// object stays alive only while reachable from GC roots through [`Trace`].
     #[must_use]
     pub fn from_gc<T: HeapCell>(gc: Gc<'_, T>) -> Self {
         Self(Cell::new(gc.to_raw_value()))
+    }
+
+    /// Creates a `TracedValue` holding a bare heap [`CellPtr`] under `OBJECT_TAG`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_cell_ptr(cell: CellPtr) -> Self {
+        Self(Cell::new(
+            cell.to_raw_value()
+                .expect("live heap cell fits in 48-bit aligned RawValue"),
+        ))
     }
 
     /// Creates a `TracedValue` from an unrooted [`Value<'_>`] (scalar or bare heap object).
@@ -236,166 +114,204 @@ impl TracedValue {
     /// Creates a `TracedValue` owning an external reference-counted [`JsString`] leaf.
     #[must_use]
     pub fn from_string(value: JsString) -> Self {
-        Self(Cell::new(pack_external_leaf(ExternalLeaf::String {
-            value,
-            #[cfg(test)]
-            _drop_guard: None,
-        })))
-    }
-
-    /// Test-only constructor attaching a drop probe to an external [`JsString`] leaf.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn from_string_with_drop_guard(
-        value: JsString,
-        guard: Box<dyn core::any::Any>,
-    ) -> Self {
-        Self(Cell::new(pack_external_leaf(ExternalLeaf::String {
-            value,
-            _drop_guard: Some(guard),
-        })))
+        Self(Cell::new(pack_string_leaf(value)))
     }
 
     /// Creates a `TracedValue` owning an external reference-counted [`JsSymbol`] leaf.
     #[must_use]
     pub fn from_symbol(value: JsSymbol) -> Self {
-        Self(Cell::new(pack_external_leaf(ExternalLeaf::Symbol(value))))
+        Self(Cell::new(pack_symbol_leaf(value)))
     }
 
     /// Creates a `TracedValue` owning an external reference-counted [`JsBigInt`] leaf.
     #[must_use]
     pub fn from_bigint(value: JsBigInt) -> Self {
-        Self(Cell::new(pack_external_leaf(ExternalLeaf::BigInt(value))))
+        Self(Cell::new(pack_bigint_leaf(value)))
+    }
+
+    /// Converts a rooted [`JsValue`] into an untracked in-heap [`TracedValue`].
+    #[inline]
+    #[must_use]
+    #[expect(clippy::needless_pass_by_value)]
+    pub(crate) fn from_js_value(value: JsValue) -> Self {
+        match value.variant() {
+            JsVariant::Undefined => Self::undefined(),
+            JsVariant::Null => Self::null(),
+            JsVariant::Boolean(b) => Self::from_bool(b),
+            JsVariant::Integer32(i) => Self::from_i32(i),
+            JsVariant::Float64(f) => Self::from_f64(f),
+            JsVariant::String(s) => Self::from_string(s),
+            JsVariant::Symbol(s) => Self::from_symbol(s),
+            JsVariant::BigInt(b) => Self::from_bigint(b),
+            JsVariant::Object(o) => Self::from_cell_ptr(o.cell_ptr()),
+        }
+    }
+
+    /// Materializes this in-heap slot as a rooted [`JsValue`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_js_value(&self) -> JsValue {
+        let raw = self.0.get();
+        match raw.tag() {
+            ValueTag::Undefined | ValueTag::Hole => JsValue::undefined(),
+            ValueTag::Null => JsValue::null(),
+            ValueTag::Bool => JsValue::new(raw.as_bool().unwrap_or(false)),
+            ValueTag::Int32 => JsValue::new(raw.as_i32().unwrap_or(0)),
+            ValueTag::Float64 => JsValue::new(raw.as_f64().unwrap_or(f64::NAN)),
+            ValueTag::String => {
+                clone_string_leaf(raw).map_or_else(JsValue::undefined, JsValue::new)
+            }
+            ValueTag::Symbol => {
+                clone_symbol_leaf(raw).map_or_else(JsValue::undefined, JsValue::new)
+            }
+            ValueTag::BigInt => {
+                clone_bigint_leaf(raw).map_or_else(JsValue::undefined, JsValue::new)
+            }
+            ValueTag::Object => cell_ptr_from_raw_value(raw)
+                .map_or_else(JsValue::undefined, |cell| {
+                    JsValue::from(cell_to_js_object::<ErasedObjectData>(cell))
+                }),
+        }
+    }
+
+    /// Consumes `self` and returns its raw bits without releasing any owned external RC leaf.
+    ///
+    /// Callers storing the returned [`RawValue`] in an untyped container (such as `HeapWeakMap`)
+    /// must eventually pass it to [`TracedValue::release_raw`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn into_raw_forget(self) -> RawValue {
+        let raw = self.0.get();
+        let _ = ManuallyDrop::new(self);
+        raw
+    }
+
+    /// Clones a [`TracedValue`] out of a raw value stored in an untyped slot (e.g. `HeapWeakMap`),
+    /// retaining one reference count if `raw` holds an external RC leaf.
+    #[inline]
+    #[must_use]
+    pub(crate) fn clone_from_raw(raw: RawValue) -> Self {
+        retain_external_leaf(raw);
+        Self(Cell::new(raw))
+    }
+
+    /// Releases one reference count on `raw` if it holds an external RC leaf (`fn(RawValue)` hook
+    /// suitable for [`boa_heap::HeapWeakMap::with_value_drop`]).
+    #[inline]
+    pub(crate) fn release_raw(raw: RawValue) {
+        release_external_leaf(raw);
     }
 
     /// Returns the raw 64-bit NaN-boxed representation currently stored in this slot.
+    #[inline]
     #[must_use]
     pub fn raw(&self) -> RawValue {
         self.0.get()
     }
 
     /// Returns the raw 64-bit integer bits currently stored in this slot.
+    #[inline]
     #[must_use]
     pub fn to_bits(&self) -> u64 {
         self.0.get().to_bits()
     }
 
     /// Classifies the stored value into its [`ValueTag`].
+    #[inline]
     #[must_use]
     pub fn tag(&self) -> ValueTag {
         self.0.get().tag()
     }
 
     /// Returns `true` if this slot currently holds `undefined`.
+    #[inline]
     #[must_use]
     pub fn is_undefined(&self) -> bool {
         self.0.get().to_bits() == RawValue::UNDEFINED.to_bits()
     }
 
     /// Returns `true` if this slot currently holds `null`.
+    #[inline]
     #[must_use]
     pub fn is_null(&self) -> bool {
         self.0.get().to_bits() == RawValue::NULL.to_bits()
     }
 
     /// Returns `true` if this slot currently holds the internal `HOLE` sentinel.
+    #[inline]
     #[must_use]
     pub fn is_hole(&self) -> bool {
         self.0.get().is_hole()
     }
 
     /// Returns `true` if this slot holds a bare `OBJECT_TAG` heap cell pointer.
+    #[inline]
     #[must_use]
     pub fn is_object(&self) -> bool {
         self.0.get().is_object()
     }
 
     /// Returns `true` if this slot holds an external RC leaf (`String`, `Symbol`, or `BigInt`).
+    #[inline]
     #[must_use]
     pub fn is_external_leaf(&self) -> bool {
         is_external_leaf_tag(self.tag())
     }
 
+    /// Returns the bare [`CellPtr`] if this slot holds an object.
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_cell_ptr(&self) -> Option<CellPtr> {
+        cell_ptr_from_raw_value(self.0.get())
+    }
+
     /// Extracts an inline `i32` if present.
+    #[inline]
     #[must_use]
     pub fn as_i32(&self) -> Option<i32> {
         self.0.get().as_i32()
     }
 
     /// Extracts an `f64` if present.
+    #[inline]
     #[must_use]
     pub fn as_f64(&self) -> Option<f64> {
         self.0.get().as_f64()
     }
 
     /// Extracts a `bool` if present.
+    #[inline]
     #[must_use]
     pub fn as_bool(&self) -> Option<bool> {
         self.0.get().as_bool()
     }
 
     /// Clones out the stored [`JsString`] if this slot holds a string leaf.
+    #[inline]
     #[must_use]
     pub fn as_string(&self) -> Option<JsString> {
-        let raw = self.0.get();
-        if raw.tag() != ValueTag::String {
-            return None;
-        }
-        let index = decode_leaf_index(raw)?;
-        EXTERNAL_LEAVES.with(|table| {
-            let table = table.borrow();
-            match table.slots.get(index)?.leaf.as_ref()? {
-                ExternalLeaf::String { value, .. } => Some(value.clone()),
-                _ => None,
-            }
-        })
+        clone_string_leaf(self.0.get())
     }
 
     /// Clones out the stored [`JsSymbol`] if this slot holds a symbol leaf.
+    #[inline]
     #[must_use]
     pub fn as_symbol(&self) -> Option<JsSymbol> {
-        let raw = self.0.get();
-        if raw.tag() != ValueTag::Symbol {
-            return None;
-        }
-        let index = decode_leaf_index(raw)?;
-        EXTERNAL_LEAVES.with(|table| {
-            let table = table.borrow();
-            match table.slots.get(index)?.leaf.as_ref()? {
-                ExternalLeaf::Symbol(value) => Some(value.clone()),
-                _ => None,
-            }
-        })
+        clone_symbol_leaf(self.0.get())
     }
 
     /// Clones out the stored [`JsBigInt`] if this slot holds a `BigInt` leaf.
+    #[inline]
     #[must_use]
     pub fn as_bigint(&self) -> Option<JsBigInt> {
-        let raw = self.0.get();
-        if raw.tag() != ValueTag::BigInt {
-            return None;
-        }
-        let index = decode_leaf_index(raw)?;
-        EXTERNAL_LEAVES.with(|table| {
-            let table = table.borrow();
-            match table.slots.get(index)?.leaf.as_ref()? {
-                ExternalLeaf::BigInt(value) => Some(value.clone()),
-                _ => None,
-            }
-        })
+        clone_bigint_leaf(self.0.get())
     }
 
-    /// Returns the current reference count of an external RC leaf, or `None` for scalars/objects.
+    /// Returns a rooted [`JsObject`] if this slot holds an object.
+    #[inline]
     #[must_use]
-    pub fn external_ref_count(&self) -> Option<u32> {
-        let index = decode_leaf_index(self.0.get())?;
-        EXTERNAL_LEAVES.with(|table| table.borrow().ref_count(index))
-    }
-
-    /// Returns the number of live external RC leaf slots on the current thread.
-    #[must_use]
-    pub fn live_external_leaf_count() -> usize {
-        EXTERNAL_LEAVES.with(|table| table.borrow().live_count)
+    pub(crate) fn as_object(&self) -> Option<JsObject> {
+        self.as_cell_ptr().map(cell_to_js_object)
     }
 
     /// Reads a scalar or live object slot as an unrooted [`Value<'g>`] bound to `no_gc`.
@@ -431,7 +347,6 @@ impl TracedValue {
                 .expect("TracedValue object target must be live in Heap");
             assert!(heap.is_live(target), "TracedValue target wrong Heap");
         }
-        // Transfer ownership of `value`'s raw bits into `self` without running `value`'s Drop.
         let _ = ManuallyDrop::new(value);
         let old_raw = self.0.replace(new_raw);
         release_external_leaf(old_raw);
@@ -462,6 +377,7 @@ impl Default for TracedValue {
 }
 
 impl Clone for TracedValue {
+    #[inline]
     fn clone(&self) -> Self {
         let raw = self.0.get();
         retain_external_leaf(raw);
@@ -470,16 +386,19 @@ impl Clone for TracedValue {
 }
 
 impl Drop for TracedValue {
+    #[inline]
     fn drop(&mut self) {
         let old_raw = self.0.replace(RawValue::UNDEFINED);
         release_external_leaf(old_raw);
     }
 }
 
+impl Finalize for TracedValue {}
+
 impl Trace for TracedValue {
     #[inline]
     fn trace(&self, visitor: &mut Visitor) {
-        visitor.visit_raw_value(self.0.get());
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.0));
     }
 }
 

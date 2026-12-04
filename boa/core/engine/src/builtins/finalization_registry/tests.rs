@@ -16,7 +16,7 @@ mod miri {
             registry.register(["foo"]);
         "#}),
             TestAction::assert_eq("counter", 0),
-            TestAction::inspect_context(|_| boa_gc::force_collect()),
+            TestAction::inspect_context(crate::Context::collect_gc),
             TestAction::inspect_context(|ctx| ctx.run_jobs().unwrap()),
             // Callback should run at least once
             TestAction::assert_eq("counter", 1),
@@ -40,7 +40,7 @@ mod miri {
 
         "#}),
             TestAction::assert_eq("counter", 0),
-            TestAction::inspect_context(|_| boa_gc::force_collect()),
+            TestAction::inspect_context(crate::Context::collect_gc),
             TestAction::inspect_context(|ctx| ctx.run_jobs().unwrap()),
             // Callback shouldn't run
             TestAction::assert_eq("counter", 0),
@@ -59,7 +59,7 @@ mod miri {
             registry.register(["foo"], { increment: 5 });
         "#}),
             TestAction::assert_eq("counter", 0),
-            TestAction::inspect_context(|_| boa_gc::force_collect()),
+            TestAction::inspect_context(crate::Context::collect_gc),
             TestAction::inspect_context(|ctx| ctx.run_jobs().unwrap()),
             // Registry should handover the held value as argument
             TestAction::assert_eq("counter", 5),
@@ -80,7 +80,7 @@ mod miri {
             registry.unregister({});
         "#}),
             TestAction::assert_eq("counter", 0),
-            TestAction::inspect_context(|_| boa_gc::force_collect()),
+            TestAction::inspect_context(crate::Context::collect_gc),
             TestAction::inspect_context(|ctx| ctx.run_jobs().unwrap()),
             // Object should not have been unregistered if the token is not the correct one
             TestAction::assert_eq("counter", 1),

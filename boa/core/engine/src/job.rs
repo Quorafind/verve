@@ -34,7 +34,6 @@ use crate::context::time::{JsDuration, JsInstant};
 use crate::sys::time;
 use crate::{
     Context, JsResult, JsValue,
-    heap::HeapObj,
     object::{JsFunction, NativeObject},
     realm::Realm,
 };
@@ -641,7 +640,7 @@ impl PromiseJob {
 /// [spec]: https://tc39.es/ecma262/#sec-jobcallback-records
 #[derive(Trace, Finalize)]
 pub struct JobCallback {
-    callback: HeapObj,
+    callback: JsFunction,
     host_defined: Box<dyn NativeObject>,
 }
 
@@ -659,7 +658,7 @@ impl JobCallback {
     #[inline]
     pub fn new<T: NativeObject>(callback: JsFunction, host_defined: T) -> Self {
         Self {
-            callback: HeapObj::from_js_object(callback.into()),
+            callback,
             host_defined: Box::new(host_defined),
         }
     }
@@ -668,7 +667,7 @@ impl JobCallback {
     #[inline]
     #[must_use]
     pub fn callback(&self) -> JsFunction {
-        JsFunction::from_object_unchecked(self.callback.to_js_object())
+        self.callback.clone()
     }
 
     /// Gets a reference to the host defined additional field as an [`NativeObject`] trait object.

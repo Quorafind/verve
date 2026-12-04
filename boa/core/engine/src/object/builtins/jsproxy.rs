@@ -40,8 +40,9 @@ impl JsProxy {
     /// a proxy reads them from it at each operation.
     #[must_use]
     pub fn from_target_and_handler(target: JsObject, handler: JsObject) -> Self {
-        let mut heap = boa_heap::Heap::new();
-        Self::from_target_and_handler_in(target, handler, &mut heap)
+        crate::object::with_fallback_heap(|heap| {
+            Self::from_target_and_handler_in(target, handler, heap)
+        })
     }
 
     /// Creates a proxy of `target` in `heap` whose traps are `handler`'s, without a [`Context`].

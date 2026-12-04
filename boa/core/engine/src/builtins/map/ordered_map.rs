@@ -4,8 +4,10 @@ use crate::{JsData, JsValue, heap::HeapVal, object::JsObject};
 use boa_gc::{Finalize, Trace, custom_trace};
 use indexmap::{Equivalent, IndexMap};
 use std::{
+    cell::Cell,
     fmt::Debug,
     hash::{Hash, Hasher},
+    rc::Rc,
 };
 
 /// Maps a logical map value type `V` to its in-heap storage slot inside [`OrderedMap`].
@@ -110,7 +112,7 @@ impl Equivalent<MapKey> for JsValue {
 #[derive(Finalize, JsData)]
 pub struct OrderedMap<V: MapValue> {
     map: IndexMap<MapKey, Option<V::Slot>>,
-    lock: u32,
+    lock: Rc<Cell<u32>>,
     empty_count: usize,
 }
 
@@ -125,7 +127,7 @@ where
         // and a locked map never compacts.
         Self {
             map: self.map.clone(),
-            lock: 0,
+            lock: Rc::new(Cell::new(0)),
             empty_count: self.empty_count,
         }
     }
@@ -166,7 +168,7 @@ impl<V: MapValue> OrderedMap<V> {
     pub fn new() -> Self {
         Self {
             map: IndexMap::new(),
-            lock: 0,
+            lock: Rc::new(Cell::new(0)),
             empty_count: 0,
         }
     }
@@ -176,7 +178,7 @@ impl<V: MapValue> OrderedMap<V> {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             map: IndexMap::with_capacity(capacity),
-            lock: 0,
+            lock: Rc::new(Cell::new(0)),
             empty_count: 0,
         }
     }
@@ -257,7 +259,7 @@ impl<V: MapValue> OrderedMap<V> {
     /// replaces every entry with a tombstone: the iterator keeps counting from where it was and
     /// goes on to see entries inserted after the `clear()`.
     pub fn clear(&mut self) {
-        if self.lock == 0 {
+        if self.lock.get() == 0 {
             self.map.clear();
             self.map.shrink_to_fit();
             self.empty_count = 0;
@@ -313,17 +315,24 @@ impl<V: MapValue> OrderedMap<V> {
         self.map.contains_key(key)
     }
 
+    /// Returns a shared handle to this map's iterator lock counter for safe `Drop` without
+    /// borrowing the map during GC finalization.
+    pub(crate) fn lock_handle(&self) -> Rc<Cell<u32>> {
+        Rc::clone(&self.lock)
+    }
+
     /// Increases the lock counter.
     ///
     /// This allows objects to be removed from the map during iteration without affecting the indexes until the iteration has completed.
     pub(crate) fn lock(&mut self) {
-        self.lock += 1;
+        self.lock.set(self.lock.get() + 1);
     }
 
     /// Decreases the lock counter and, if 0, removes all empty entries.
     pub(crate) fn unlock(&mut self) {
-        self.lock -= 1;
-        if self.lock == 0 {
+        let next = self.lock.get().saturating_sub(1);
+        self.lock.set(next);
+        if next == 0 {
             self.drop_tombstones();
         }
     }
@@ -336,12 +345,12 @@ impl<V: MapValue> OrderedMap<V> {
     /// releases it in `next`, which is what lets a `for…of` or an `Array.from` be followed by
     /// deletions that compact.
     fn compact(&mut self) {
-        if self.lock == 0 && self.empty_count * 2 > self.map.len() {
+        if self.lock.get() == 0 && self.empty_count * 2 > self.map.len() {
             self.drop_tombstones();
         }
     }
 
-    fn drop_tombstones(&mut self) {
+    pub(crate) fn drop_tombstones(&mut self) {
         self.map.retain(|k, _| matches!(k, MapKey::Key(_)));
         self.empty_count = 0;
     }

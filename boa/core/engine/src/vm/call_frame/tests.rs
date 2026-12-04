@@ -3,15 +3,13 @@
 //! or without the `jit` feature; `vm/jit/tests_call_frame.rs` runs the same kinds of script in
 //! every mode of the JIT.
 
-use boa_gc::force_collect;
-
 use crate::{Context, JsValue, NativeFunction, Source, js_string};
 
 /// A context with `collect()`, which runs the garbage collector, as a global.
 pub(crate) fn context_with_collect() -> Context {
     let mut context = Context::default();
-    let collect = NativeFunction::from_fn_ptr(|_, _, _| {
-        force_collect();
+    let collect = NativeFunction::from_fn_ptr(|_, _, context| {
+        context.collect_gc();
         Ok(JsValue::undefined())
     });
     context

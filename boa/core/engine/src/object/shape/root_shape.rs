@@ -13,8 +13,7 @@ pub struct RootShape {
 impl Default for RootShape {
     #[inline]
     fn default() -> Self {
-        let mut heap = boa_heap::Heap::new();
-        Self::new_in(&mut heap)
+        crate::object::with_fallback_heap(Self::new_in)
     }
 }
 

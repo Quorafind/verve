@@ -54,7 +54,6 @@ use boa_ast::{
     expression::Identifier,
     scope::{BindingLocator, BindingParts, Scope, ScopeParts},
 };
-use boa_gc::Gc;
 use boa_interner::{Interner, Sym};
 use rustc_hash::{FxHashMap, FxHashSet};
 use thin_vec::ThinVec;
@@ -304,7 +303,7 @@ pub(crate) fn write_module(
 /// written down (a function not compiled yet, a scope outside the realm's, or inconsistent global
 /// lexical binding indices).
 pub(crate) fn write_script(
-    codeblock: &Gc<CodeBlock>,
+    codeblock: &HeapBox<CodeBlock>,
     source_text: &SourceText,
     realm: &Realm,
     interner: &Interner,
@@ -336,7 +335,7 @@ pub(crate) fn write_script(
             write_u8(&mut meta, binding.flags);
         }
     }
-    writer.collect_code(&HeapBox::from_gc(codeblock.clone()))?;
+    writer.collect_code(codeblock)?;
     writer.collect_scopes()?;
 
     let (scope_offsets, scope_payload) = writer.build_scopes()?;
@@ -1816,7 +1815,7 @@ pub(crate) fn read_script(
     path: Option<&Path>,
     realm: &Realm,
     heap: &mut boa_heap::Heap,
-) -> Read<(Gc<CodeBlock>, std::ops::Range<u32>)> {
+) -> Read<(HeapBox<CodeBlock>, std::ops::Range<u32>)> {
     read_script_inner(
         CacheBytes::Borrowed(bytes),
         source_text,
@@ -1836,7 +1835,7 @@ pub(crate) fn read_script_authenticated(
     path: Option<&Path>,
     realm: &Realm,
     heap: &mut boa_heap::Heap,
-) -> Read<(Gc<CodeBlock>, std::ops::Range<u32>)> {
+) -> Read<(HeapBox<CodeBlock>, std::ops::Range<u32>)> {
     read_script_inner(
         CacheBytes::Buffer(bytes),
         source_text,
@@ -1854,7 +1853,7 @@ fn read_script_inner(
     realm: &Realm,
     heap: &mut boa_heap::Heap,
     eager_verify: bool,
-) -> Read<(Gc<CodeBlock>, std::ops::Range<u32>)> {
+) -> Read<(HeapBox<CodeBlock>, std::ops::Range<u32>)> {
     let slice = bytes.as_slice();
     let mut reader = Reader {
         bytes: slice,
@@ -1939,7 +1938,7 @@ fn read_script_inner(
         path,
         verified_eagerly: eager_verify,
     });
-    let codeblock = HeapBox::new_in(script.code(0, heap)?, heap).into_gc();
+    let codeblock = HeapBox::new_in(script.code(0, heap)?, heap);
     let range = if script.pending_lexicals.is_empty() {
         0..0
     } else {

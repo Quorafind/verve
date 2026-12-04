@@ -1,70 +1,92 @@
-//! Zero-cross-heap-cycle transitional slot wrappers for J1-6..J1-11.
+//! In-heap GC slot wrappers backed directly by [`boa_heap`].
 //!
-//! Each wrapper is `#[repr(transparent)]` over its current `boa_gc` / `JsValue` / `JsObject`
-//! backing representation so existing memory layouts (including the baseline JIT `ObjectLayout`
-//! and 16-byte `Shape`) remain byte-identical during progressive migration, while exposing the
-//! explicit slot API shape expected at the J1-12 atomic cutover into `boa_heap`.
+//! - [`HeapVal`]: 8-byte `TracedValue` (bare `CellPtr` for objects + direct RC leaves).
+//! - [`HeapObj<T>`]: 8-byte `Cell<RawValue>` bare heap object slot (relocatable, zero cycle leak).
+//! - [`HeapWeakObj<T>`]: 8-byte in-heap [`WeakSlot`] for objects.
+//! - [`HeapBox<T>`]: 8-byte `Cell<RawValue>` bare heap pointer to `ManagedCell<GcTraced<T>>`.
+//! - [`HeapWeakBox<T>`]: 8-byte in-heap [`WeakSlot`] for `HeapBox<T>`.
+//! - [`HeapRefCell<T>`]: transparent wrapper over `std::cell::RefCell<T>`.
+//! - [`RootedBox<T>`]: 8-byte `RawGlobalSlot`-rooted box for handles that may escape outside `Vm`
+//!   (such as `Realm`, `Script`, and `Module`).
 
 #![forbid(unsafe_code)]
 
+use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::hash::{Hash, Hasher};
+use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::ops::Deref;
 
-use boa_gc::{Finalize, Gc, GcRef, GcRefCell, GcRefMut, Trace, WeakGc};
-use boa_heap::Heap;
+use boa_gc::{Finalize, Trace};
+use boa_heap::{
+    CellPtr, Heap, RawGlobalSlot, RawValue, ValueTag, WeakSlot, cell_ptr_from_raw_value,
+    clone_raw_global, drop_raw_global, raw_global_cell_ptr, raw_global_equals,
+    raw_global_from_cell,
+};
 
+use crate::builtins::Number;
 use crate::object::internal_methods::InternalObjectMethods;
 use crate::object::{
     BorrowError, BorrowMutError, ErasedObjectData, JsObject, JsPrototype, NativeObject, Object,
-    WeakJsObject,
+    Ref, RefMut, cell_borrow, cell_borrow_mut, cell_downcast_mut, cell_downcast_ref,
+    cell_identity_hash, cell_is, cell_is_array, cell_is_callable, cell_is_constructor,
+    cell_to_js_object, cell_try_borrow, cell_try_borrow_mut, cell_vtable, managed_gc_traced_ref,
+    with_fallback_heap,
 };
-use crate::{JsBigInt, JsString, JsSymbol, JsValue};
+use crate::value::hash::{hash_null, hash_number, hash_undefined};
+use crate::{JsBigInt, JsString, JsSymbol, JsValue, JsVariant};
 
-/// In-heap JavaScript value slot.
-///
-/// Intentionally does **not** implement `Deref<Target = JsValue>` so every read/write crossing
-/// between heap storage and rooted facade handles stays explicit ahead of the J1-12 cutover.
+use super::{GcTraced, TracedValue};
+
+/// In-heap JavaScript value slot backed by [`TracedValue`].
 #[repr(transparent)]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
-pub struct HeapVal(JsValue);
+#[derive(Clone, Debug, Default)]
+pub struct HeapVal(TracedValue);
+
+impl Finalize for HeapVal {}
 
 impl HeapVal {
+    /// Returns the underlying [`TracedValue`] slot.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_traced(&self) -> &TracedValue {
+        &self.0
+    }
+
     /// Wraps a [`JsValue`] into an in-heap slot.
     #[inline]
     #[must_use]
-    pub const fn from_js_value(value: JsValue) -> Self {
-        Self(value)
+    pub fn from_js_value(value: JsValue) -> Self {
+        Self(TracedValue::from_js_value(value))
     }
 
     /// Clones the stored slot out as a rooted [`JsValue`].
     #[inline]
     #[must_use]
     pub fn to_js_value(&self) -> JsValue {
-        self.0.clone()
+        self.0.to_js_value()
     }
 
-    /// Consumes this slot and returns the underlying [`JsValue`].
+    /// Consumes this slot and returns a rooted [`JsValue`].
     #[inline]
     #[must_use]
     pub fn into_js_value(self) -> JsValue {
-        self.0
+        self.0.to_js_value()
     }
 
     /// Creates a slot initialized to JavaScript `undefined`.
     #[inline]
     #[must_use]
     pub const fn undefined() -> Self {
-        Self(JsValue::undefined())
+        Self(TracedValue::undefined())
     }
 
     /// Creates a slot initialized to JavaScript `null`.
     #[inline]
     #[must_use]
     pub const fn null() -> Self {
-        Self(JsValue::null())
+        Self(TracedValue::null())
     }
 
     /// Returns `true` if the stored value is JavaScript `undefined`.
@@ -85,42 +107,42 @@ impl HeapVal {
     #[inline]
     #[must_use]
     pub fn is_null_or_undefined(&self) -> bool {
-        self.0.is_null_or_undefined()
+        self.is_undefined() || self.is_null()
     }
 
     /// Returns `true` if the stored value is a boolean.
     #[inline]
     #[must_use]
     pub fn is_boolean(&self) -> bool {
-        self.0.is_boolean()
+        self.0.tag() == ValueTag::Bool
     }
 
     /// Returns `true` if the stored value is a number.
     #[inline]
     #[must_use]
     pub fn is_number(&self) -> bool {
-        self.0.is_number()
+        matches!(self.0.tag(), ValueTag::Int32 | ValueTag::Float64)
     }
 
     /// Returns `true` if the stored value is a string.
     #[inline]
     #[must_use]
     pub fn is_string(&self) -> bool {
-        self.0.is_string()
+        self.0.tag() == ValueTag::String
     }
 
     /// Returns `true` if the stored value is a symbol.
     #[inline]
     #[must_use]
     pub fn is_symbol(&self) -> bool {
-        self.0.is_symbol()
+        self.0.tag() == ValueTag::Symbol
     }
 
     /// Returns `true` if the stored value is a `BigInt`.
     #[inline]
     #[must_use]
     pub fn is_bigint(&self) -> bool {
-        self.0.is_bigint()
+        self.0.tag() == ValueTag::BigInt
     }
 
     /// Returns `true` if the stored value is an object.
@@ -134,35 +156,48 @@ impl HeapVal {
     #[inline]
     #[must_use]
     pub fn is_callable(&self) -> bool {
-        self.0.is_callable()
+        self.0.as_cell_ptr().is_some_and(cell_is_callable)
     }
 
     /// Returns `true` if the stored value is a constructor object.
     #[inline]
     #[must_use]
     pub fn is_constructor(&self) -> bool {
-        self.0.is_constructor()
+        self.0.as_cell_ptr().is_some_and(cell_is_constructor)
     }
 
     /// Returns the boolean payload if this slot holds a boolean.
     #[inline]
     #[must_use]
     pub fn as_boolean(&self) -> Option<bool> {
-        self.0.as_boolean()
+        self.0.as_bool()
     }
 
     /// Returns the `f64` payload if this slot holds a number.
     #[inline]
     #[must_use]
     pub fn as_number(&self) -> Option<f64> {
-        self.0.as_number()
+        match self.0.tag() {
+            ValueTag::Int32 => self.0.as_i32().map(f64::from),
+            ValueTag::Float64 => self.0.as_f64(),
+            _ => None,
+        }
     }
 
     /// Returns the `i32` value if this slot holds an integral number fitting in `i32`.
     #[inline]
     #[must_use]
     pub fn as_i32(&self) -> Option<i32> {
-        self.0.as_i32()
+        if let Some(i) = self.0.as_i32() {
+            return Some(i);
+        }
+        if let Some(f) = self.0.as_f64() {
+            let i = f as i32;
+            if f.to_bits() == f64::from(i).to_bits() {
+                return Some(i);
+            }
+        }
+        None
     }
 
     /// Returns the string payload if this slot holds a string.
@@ -190,7 +225,7 @@ impl HeapVal {
     #[inline]
     #[must_use]
     pub fn as_heap_object(&self) -> Option<HeapObj> {
-        self.0.as_object().map(HeapObj::from_js_object)
+        self.0.as_cell_ptr().map(HeapObj::from_cell_ptr)
     }
 
     /// Returns a rooted [`JsObject`] if this slot holds an object.
@@ -204,14 +239,42 @@ impl HeapVal {
     #[inline]
     #[must_use]
     pub fn as_callable(&self) -> Option<JsObject> {
-        self.0.as_callable()
+        self.0
+            .as_cell_ptr()
+            .filter(|&cell| cell_is_callable(cell))
+            .map(cell_to_js_object)
     }
 
-    /// Returns `true` if `self` equals `other` under Rust `PartialEq` (`JsValue::eq`).
+    /// Returns `true` if `self` equals `other` under Rust `PartialEq` (`JsValue::same_value_zero`).
     #[inline]
     #[must_use]
     pub fn equals_js_value(&self, other: &JsValue) -> bool {
-        &self.0 == other
+        match (self.0.tag(), other.variant()) {
+            (ValueTag::Undefined | ValueTag::Hole, JsVariant::Undefined)
+            | (ValueTag::Null, JsVariant::Null) => true,
+            (ValueTag::Bool, JsVariant::Boolean(b)) => self.0.as_bool() == Some(b),
+            (ValueTag::Int32, JsVariant::Integer32(b)) => self.0.as_i32() == Some(b),
+            (ValueTag::Int32, JsVariant::Float64(b)) => self
+                .0
+                .as_i32()
+                .is_some_and(|a| Number::same_value_zero(f64::from(a), b)),
+            (ValueTag::Float64, JsVariant::Integer32(b)) => self
+                .0
+                .as_f64()
+                .is_some_and(|a| Number::same_value_zero(a, f64::from(b))),
+            (ValueTag::Float64, JsVariant::Float64(b)) => self
+                .0
+                .as_f64()
+                .is_some_and(|a| Number::same_value_zero(a, b)),
+            (ValueTag::String, JsVariant::String(b)) => self.0.as_string().as_ref() == Some(&b),
+            (ValueTag::Symbol, JsVariant::Symbol(b)) => self.0.as_symbol().as_ref() == Some(&b),
+            (ValueTag::BigInt, JsVariant::BigInt(b)) => self
+                .0
+                .as_bigint()
+                .is_some_and(|a| JsBigInt::same_value_zero(&a, &b)),
+            (ValueTag::Object, JsVariant::Object(b)) => self.0.as_cell_ptr() == Some(b.cell_ptr()),
+            _ => false,
+        }
     }
 
     /// Returns the NaN-boxed raw 64-bit representation of this slot.
@@ -219,21 +282,47 @@ impl HeapVal {
     #[inline]
     #[must_use]
     pub(crate) fn raw_bits(&self) -> u64 {
-        self.0.raw_bits()
+        self.0.to_bits()
     }
 
     /// Returns `true` if `self` and `other` are equal under ECMAScript `SameValue`.
     #[inline]
     #[must_use]
     pub fn same_value_with(&self, other: &JsValue) -> bool {
-        JsValue::same_value(&self.0, other)
+        match (self.0.tag(), other.variant()) {
+            (ValueTag::Int32, JsVariant::Float64(b)) => self
+                .0
+                .as_i32()
+                .is_some_and(|a| Number::same_value(f64::from(a), b)),
+            (ValueTag::Float64, JsVariant::Integer32(b)) => self
+                .0
+                .as_f64()
+                .is_some_and(|a| Number::same_value(a, f64::from(b))),
+            (ValueTag::Float64, JsVariant::Float64(b)) => {
+                self.0.as_f64().is_some_and(|a| Number::same_value(a, b))
+            }
+            _ => self.equals_js_value(other),
+        }
     }
 
     /// Returns `true` if `self` and `other` are strictly equal (`===`).
     #[inline]
     #[must_use]
     pub fn strict_equals_value(&self, other: &JsValue) -> bool {
-        self.0.strict_equals(other)
+        match (self.0.tag(), other.variant()) {
+            (ValueTag::Int32, JsVariant::Float64(b)) => self
+                .0
+                .as_i32()
+                .is_some_and(|a| Number::equal(f64::from(a), b)),
+            (ValueTag::Float64, JsVariant::Integer32(b)) => self
+                .0
+                .as_f64()
+                .is_some_and(|a| Number::equal(a, f64::from(b))),
+            (ValueTag::Float64, JsVariant::Float64(b)) => {
+                self.0.as_f64().is_some_and(|a| Number::equal(a, b))
+            }
+            _ => self.equals_js_value(other),
+        }
     }
 }
 
@@ -244,137 +333,232 @@ impl From<JsValue> for HeapVal {
     }
 }
 
-impl Hash for HeapVal {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
+impl PartialEq for HeapVal {
+    fn eq(&self, other: &Self) -> bool {
+        let lhs = self.0.raw();
+        let rhs = other.0.raw();
+        if lhs == rhs {
+            return true;
+        }
+        match (lhs.tag(), rhs.tag()) {
+            (ValueTag::Int32, ValueTag::Float64) => self
+                .0
+                .as_i32()
+                .zip(other.0.as_f64())
+                .is_some_and(|(a, b)| Number::same_value_zero(f64::from(a), b)),
+            (ValueTag::Float64, ValueTag::Int32) => self
+                .0
+                .as_f64()
+                .zip(other.0.as_i32())
+                .is_some_and(|(a, b)| Number::same_value_zero(a, f64::from(b))),
+            (ValueTag::Float64, ValueTag::Float64) => self
+                .0
+                .as_f64()
+                .zip(other.0.as_f64())
+                .is_some_and(|(a, b)| Number::same_value_zero(a, b)),
+            (ValueTag::String, ValueTag::String) => self.0.as_string() == other.0.as_string(),
+            (ValueTag::Symbol, ValueTag::Symbol) => self.0.as_symbol() == other.0.as_symbol(),
+            (ValueTag::BigInt, ValueTag::BigInt) => self
+                .0
+                .as_bigint()
+                .zip(other.0.as_bigint())
+                .is_some_and(|(a, b)| JsBigInt::same_value_zero(&a, &b)),
+            _ => false,
+        }
     }
 }
 
-/// In-heap strong object reference slot.
+impl Eq for HeapVal {}
+
+impl Hash for HeapVal {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.0.tag() {
+            ValueTag::Undefined | ValueTag::Hole => hash_undefined(state),
+            ValueTag::Null => hash_null(state),
+            ValueTag::Bool => self.0.as_bool().unwrap_or(false).hash(state),
+            ValueTag::Int32 => hash_number(f64::from(self.0.as_i32().unwrap_or(0)), state),
+            ValueTag::Float64 => hash_number(self.0.as_f64().unwrap_or(f64::NAN), state),
+            ValueTag::String => {
+                if let Some(s) = self.0.as_string() {
+                    s.hash(state);
+                }
+            }
+            ValueTag::Symbol => {
+                if let Some(s) = self.0.as_symbol() {
+                    Hash::hash(&s, state);
+                }
+            }
+            ValueTag::BigInt => {
+                if let Some(b) = self.0.as_bigint() {
+                    b.hash(state);
+                }
+            }
+            ValueTag::Object => {
+                if let Some(cell) = self.0.as_cell_ptr() {
+                    cell_identity_hash(cell).hash(state);
+                }
+            }
+        }
+    }
+}
+
+/// In-heap strong object reference slot storing a bare relocatable `Cell<RawValue>`.
 #[repr(transparent)]
-#[derive(Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
-pub struct HeapObj<T: NativeObject = ErasedObjectData>(JsObject<T>);
+pub struct HeapObj<T: NativeObject = ErasedObjectData> {
+    slot: Cell<RawValue>,
+    _marker: PhantomData<*const T>,
+}
+
+impl<T: NativeObject> Finalize for HeapObj<T> {}
 
 impl<T: NativeObject> HeapObj<T> {
-    /// Wraps a [`JsObject<T>`] into an in-heap object slot.
+    /// Returns the internal `Cell<RawValue>` slot for exact tracing and moving relocation.
     #[inline]
-    #[must_use]
-    pub const fn from_js_object(object: JsObject<T>) -> Self {
-        Self(object)
+    pub(crate) const fn raw_slot(&self) -> &Cell<RawValue> {
+        &self.slot
     }
 
-    /// Clones the stored slot out as a rooted [`JsObject<T>`].
+    /// Wraps a bare live heap [`CellPtr`] into a [`HeapObj<T>`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_cell_ptr(cell: CellPtr) -> Self {
+        Self {
+            slot: Cell::new(
+                cell.to_raw_value()
+                    .expect("live heap cell fits in 48-bit aligned RawValue"),
+            ),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns the underlying live [`CellPtr`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn cell_ptr(&self) -> CellPtr {
+        cell_ptr_from_raw_value(self.slot.get()).expect("HeapObj must reference a valid heap cell")
+    }
+
+    /// Wraps a [`JsObject<T>`] into an in-heap object slot (releasing the `RawGlobalSlot`).
+    #[inline]
+    #[must_use]
+    #[expect(clippy::needless_pass_by_value)]
+    pub fn from_js_object(object: JsObject<T>) -> Self {
+        Self::from_cell_ptr(object.cell_ptr())
+    }
+
+    /// Materializes a rooted [`JsObject<T>`] from this in-heap slot.
     #[inline]
     #[must_use]
     pub fn to_js_object(&self) -> JsObject<T> {
-        self.0.clone()
+        cell_to_js_object::<T>(self.cell_ptr())
     }
 
-    /// Consumes this slot and returns the underlying [`JsObject<T>`].
+    /// Consumes this slot and returns a rooted [`JsObject<T>`].
     #[inline]
     #[must_use]
     pub fn into_js_object(self) -> JsObject<T> {
-        self.0
+        self.to_js_object()
     }
 
     /// Returns `true` if `self` and `other` point to the exact same object allocation.
     #[inline]
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        JsObject::equals(&self.0, &other.0)
+        self.slot.get() == other.slot.get()
     }
 
     /// Returns this object's move-stable, non-zero 32-bit identity hash.
     #[inline]
     #[must_use]
     pub fn identity_hash(&self) -> u32 {
-        self.0.identity_hash()
+        cell_identity_hash(self.cell_ptr())
     }
 
-    /// Returns a stable identity address for the underlying object allocation.
+    /// Returns the current byte address of the underlying object cell.
     #[inline]
     #[must_use]
     pub fn addr(&self) -> usize {
-        core::ptr::from_ref(self.0.as_ref()).cast::<()>() as usize
+        self.cell_ptr().addr()
     }
 
-    /// Creates a non-owning weak handle referencing this object.
+    /// Creates a non-owning in-heap weak handle referencing this object.
     #[inline]
     #[must_use]
     pub fn downgrade(&self) -> HeapWeakObj<T> {
-        HeapWeakObj(self.0.downgrade())
+        HeapWeakObj::from_cell_ptr(self.cell_ptr())
     }
 
     /// Erases the concrete native object type `T` into a generic [`HeapObj`].
     #[inline]
     #[must_use]
     pub fn upcast(self) -> HeapObj {
-        HeapObj(self.0.upcast())
+        HeapObj {
+            slot: self.slot,
+            _marker: PhantomData,
+        }
     }
 
     /// Immutably borrows the underlying [`Object<T>`].
     #[inline]
     #[must_use]
     #[track_caller]
-    pub fn borrow(&self) -> GcRef<'_, Object<T>> {
-        self.0.borrow()
+    pub fn borrow(&self) -> Ref<'_, Object<T>> {
+        cell_borrow::<T>(self.cell_ptr())
     }
 
     /// Mutably borrows the underlying [`Object<T>`].
     #[inline]
     #[must_use]
     #[track_caller]
-    pub fn borrow_mut(&self) -> GcRefMut<'_, Object<T>> {
-        self.0.borrow_mut()
+    pub fn borrow_mut(&self) -> RefMut<'_, Object<T>> {
+        cell_borrow_mut::<T>(self.cell_ptr())
     }
 
     /// Fallibly borrows the underlying [`Object<T>`] immutably.
     #[inline]
-    pub fn try_borrow(&self) -> Result<GcRef<'_, Object<T>>, BorrowError> {
-        self.0.try_borrow()
+    pub fn try_borrow(&self) -> Result<Ref<'_, Object<T>>, BorrowError> {
+        cell_try_borrow::<T>(self.cell_ptr())
     }
 
     /// Fallibly borrows the underlying [`Object<T>`] mutably.
     #[inline]
-    pub fn try_borrow_mut(&self) -> Result<GcRefMut<'_, Object<T>>, BorrowMutError> {
-        self.0.try_borrow_mut()
+    pub fn try_borrow_mut(&self) -> Result<RefMut<'_, Object<T>>, BorrowMutError> {
+        cell_try_borrow_mut::<T>(self.cell_ptr())
     }
 
     /// Returns `true` if `self` points to the exact same object allocation as `other`.
     #[inline]
     #[must_use]
     pub fn equals_js_object(&self, other: &JsObject<T>) -> bool {
-        JsObject::equals(&self.0, other)
+        self.cell_ptr() == other.cell_ptr()
     }
 
     /// Returns `true` if this object is callable.
     #[inline]
     #[must_use]
     pub fn is_callable(&self) -> bool {
-        self.0.is_callable()
+        cell_is_callable(self.cell_ptr())
     }
 
     /// Returns `true` if this object is a constructor.
     #[inline]
     #[must_use]
     pub fn is_constructor(&self) -> bool {
-        self.0.is_constructor()
+        cell_is_constructor(self.cell_ptr())
     }
 
     /// Returns the object's internal methods vtable.
     #[inline]
     #[must_use]
     pub fn vtable(&self) -> &'static InternalObjectMethods {
-        self.0.vtable()
+        cell_vtable(self.cell_ptr())
     }
 
     /// Returns the prototype of this object.
     #[inline]
     #[must_use]
     pub fn prototype(&self) -> JsPrototype {
-        self.0.prototype()
+        self.borrow().prototype()
     }
 }
 
@@ -383,7 +567,7 @@ impl HeapObj {
     #[inline]
     #[must_use]
     pub fn is_array(&self) -> bool {
-        self.0.is_array()
+        cell_is_array(self.cell_ptr())
     }
 
     /// Checks whether this object's inner native data is of type `U`.
@@ -391,39 +575,46 @@ impl HeapObj {
     #[must_use]
     #[track_caller]
     pub fn is<U: NativeObject>(&self) -> bool {
-        self.0.is::<U>()
+        cell_is::<U>(self.cell_ptr())
     }
 
     /// Downcasts this generic [`HeapObj`] to a typed [`HeapObj<U>`].
     #[inline]
     pub fn downcast<U: NativeObject>(self) -> Result<HeapObj<U>, Self> {
-        self.0
-            .downcast::<U>()
-            .map(HeapObj::from_js_object)
-            .map_err(HeapObj::from_js_object)
+        if self.is::<U>() {
+            Ok(HeapObj {
+                slot: self.slot,
+                _marker: PhantomData,
+            })
+        } else {
+            Err(self)
+        }
     }
 
     /// Immutably borrows the object's inner native data as `U` if the type matches.
     #[inline]
     #[must_use]
     #[track_caller]
-    pub fn downcast_ref<U: NativeObject>(&self) -> Option<GcRef<'_, U>> {
-        self.0.downcast_ref::<U>()
+    pub fn downcast_ref<U: NativeObject>(&self) -> Option<Ref<'_, U>> {
+        cell_downcast_ref::<U>(self.cell_ptr())
     }
 
     /// Mutably borrows the object's inner native data as `U` if the type matches.
     #[inline]
     #[must_use]
     #[track_caller]
-    pub fn downcast_mut<U: NativeObject>(&self) -> Option<GcRefMut<'_, U>> {
-        self.0.downcast_mut::<U>()
+    pub fn downcast_mut<U: NativeObject>(&self) -> Option<RefMut<'_, U>> {
+        cell_downcast_mut::<U>(self.cell_ptr())
     }
 }
 
 impl<T: NativeObject> Clone for HeapObj<T> {
     #[inline]
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            slot: Cell::new(self.slot.get()),
+            _marker: PhantomData,
+        }
     }
 }
 
@@ -445,7 +636,7 @@ impl<T: NativeObject> Hash for HeapObj<T> {
 
 impl<T: NativeObject> fmt::Debug for HeapObj<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("HeapObj").field(&self.0).finish()
+        f.debug_tuple("HeapObj").field(&self.slot.get()).finish()
     }
 }
 
@@ -456,125 +647,137 @@ impl<T: NativeObject> From<JsObject<T>> for HeapObj<T> {
     }
 }
 
-/// In-heap weak object reference slot that does not keep its target alive.
+/// In-heap weak object reference slot backed by [`boa_heap::WeakSlot`].
 #[repr(transparent)]
-#[derive(Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
-pub struct HeapWeakObj<T: NativeObject = ErasedObjectData>(WeakJsObject<T>);
+pub struct HeapWeakObj<T: NativeObject = ErasedObjectData> {
+    slot: WeakSlot,
+    _marker: PhantomData<*const T>,
+}
+
+impl<T: NativeObject> Finalize for HeapWeakObj<T> {}
 
 impl<T: NativeObject> HeapWeakObj<T> {
+    #[inline]
+    pub(crate) const fn weak_slot(&self) -> &WeakSlot {
+        &self.slot
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_cell_ptr(cell: CellPtr) -> Self {
+        Self {
+            slot: WeakSlot::new(Some(cell)),
+            _marker: PhantomData,
+        }
+    }
+
     /// Creates a weak object slot from a [`JsObject<T>`].
     #[inline]
     #[must_use]
     pub fn from_js_object(object: &JsObject<T>) -> Self {
-        Self(object.downgrade())
+        Self::from_cell_ptr(object.cell_ptr())
     }
 
     /// Creates a weak object slot from a [`HeapObj<T>`].
     #[inline]
     #[must_use]
     pub fn from_heap_obj(object: &HeapObj<T>) -> Self {
-        object.downgrade()
+        Self::from_cell_ptr(object.cell_ptr())
     }
 
     /// Upgrades to a strong [`JsObject<T>`] if the target has not been collected.
     #[inline]
     #[must_use]
     pub fn upgrade(&self) -> Option<JsObject<T>> {
-        self.0.upgrade()
+        self.slot.get().map(cell_to_js_object::<T>)
     }
 
     /// Upgrades to a strong [`HeapObj<T>`] if the target has not been collected.
     #[inline]
     #[must_use]
     pub fn upgrade_heap(&self) -> Option<HeapObj<T>> {
-        self.0.upgrade().map(HeapObj::from_js_object)
+        self.slot.get().map(HeapObj::from_cell_ptr)
     }
 
     /// Returns `true` if the target object is still alive.
     #[inline]
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        self.0.is_alive()
+        self.slot.get().is_some()
     }
 
-    /// Wraps a transitional [`WeakJsObject<T>`] handle into a [`HeapWeakObj<T>`].
+    /// Returns `true` if this weak slot currently points to the same live object as `target`.
     #[inline]
     #[must_use]
-    pub const fn from_weak_js_object(weak: WeakJsObject<T>) -> Self {
-        Self(weak)
-    }
-
-    /// Clones out the underlying [`WeakJsObject<T>`] during the J1 transition.
-    #[inline]
-    #[must_use]
-    pub fn to_weak_js_object(&self) -> WeakJsObject<T> {
-        self.0.clone()
+    pub(crate) fn points_to_js_object(&self, target: &JsObject<T>) -> bool {
+        self.slot.get() == Some(target.cell_ptr())
     }
 }
 
 impl<T: NativeObject> Clone for HeapWeakObj<T> {
     #[inline]
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            slot: WeakSlot::new(self.slot.get()),
+            _marker: PhantomData,
+        }
     }
 }
 
 impl<T: NativeObject> fmt::Debug for HeapWeakObj<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("HeapWeakObj").field(&self.0).finish()
+        f.debug_tuple("HeapWeakObj")
+            .field(&self.slot.get())
+            .finish()
     }
 }
 
 /// In-heap GC-managed strong pointer to an internal engine cell `T`.
 #[repr(transparent)]
-#[derive(Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
-pub struct HeapBox<T: Trace + ?Sized + 'static>(Gc<T>);
+pub struct HeapBox<T: Trace + 'static> {
+    slot: Cell<RawValue>,
+    _marker: PhantomData<*const T>,
+}
+
+impl<T: Trace + 'static> Finalize for HeapBox<T> {}
 
 impl<T: Trace + 'static> HeapBox<T> {
-    /// Allocates `value` in the managed heap.
+    #[inline]
+    pub(crate) const fn raw_slot(&self) -> &Cell<RawValue> {
+        &self.slot
+    }
+
+    #[inline]
+    #[must_use]
+    fn from_cell_ptr(cell: CellPtr) -> Self {
+        Self {
+            slot: Cell::new(
+                cell.to_raw_value()
+                    .expect("live heap cell fits in 48-bit aligned RawValue"),
+            ),
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn cell_ptr(&self) -> CellPtr {
+        cell_ptr_from_raw_value(self.slot.get()).expect("HeapBox must reference a valid heap cell")
+    }
+
+    /// Allocates `value` in the fallback heap (legacy heapless constructor).
     #[inline]
     #[must_use]
     pub fn new(value: T) -> Self {
-        Self(Gc::new(value))
+        with_fallback_heap(|heap| Self::new_in(value, heap))
     }
 
-    /// Allocates `value` explicitly in `heap` (transitional wrapper ahead of the J1-12 cutover).
+    /// Allocates `value` directly in `heap` as a `ManagedCell<GcTraced<T>>`.
     #[inline]
     #[must_use]
-    pub fn new_in(value: T, _heap: &mut Heap) -> Self {
-        Self(Gc::new(value))
-    }
-}
-
-impl<T: Trace + ?Sized + 'static> HeapBox<T> {
-    /// Wraps an existing `boa_gc::Gc<T>` (including unsized trait objects) during J1 transition.
-    #[inline]
-    #[must_use]
-    pub const fn from_gc(gc: Gc<T>) -> Self {
-        Self(gc)
-    }
-
-    /// Clones out the underlying `boa_gc::Gc<T>` across transitional module boundaries.
-    #[inline]
-    #[must_use]
-    pub fn to_gc(&self) -> Gc<T> {
-        self.0.clone()
-    }
-
-    /// Consumes this [`HeapBox<T>`] and returns the underlying `boa_gc::Gc<T>`.
-    #[inline]
-    #[must_use]
-    pub fn into_gc(self) -> Gc<T> {
-        self.0
-    }
-
-    /// Borrows the underlying `boa_gc::Gc<T>` across transitional module boundaries.
-    #[inline]
-    #[must_use]
-    pub const fn as_gc(&self) -> &Gc<T> {
-        &self.0
+    pub fn new_in(value: T, heap: &mut Heap) -> Self {
+        let cell = heap.alloc_managed_raw(GcTraced(value));
+        Self::from_cell_ptr(cell)
     }
 
     /// Borrows the contained value `T`.
@@ -582,44 +785,50 @@ impl<T: Trace + ?Sized + 'static> HeapBox<T> {
     #[must_use]
     #[allow(clippy::should_implement_trait)]
     pub fn as_ref(&self) -> &T {
-        &self.0
+        managed_gc_traced_ref::<T>(self.cell_ptr())
     }
 
     /// Returns `true` if `a` and `b` point to the exact same heap allocation.
     #[inline]
     #[must_use]
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
-        Gc::ptr_eq(&a.0, &b.0)
+        a.slot.get() == b.slot.get()
     }
 
-    /// Creates a weak reference to this [`HeapBox<T>`].
+    /// Creates an in-heap weak reference to this [`HeapBox<T>`].
     #[inline]
     #[must_use]
     pub fn downgrade(&self) -> HeapWeakBox<T> {
-        HeapWeakBox(WeakGc::new(&self.0))
+        HeapWeakBox {
+            slot: WeakSlot::new(Some(self.cell_ptr())),
+            _marker: PhantomData,
+        }
     }
 }
 
-impl<T: Trace + ?Sized + 'static> AsRef<T> for HeapBox<T> {
+impl<T: Trace + 'static> AsRef<T> for HeapBox<T> {
     #[inline]
     fn as_ref(&self) -> &T {
-        &self.0
+        HeapBox::as_ref(self)
     }
 }
 
-impl<T: Trace + ?Sized + 'static> Deref for HeapBox<T> {
+impl<T: Trace + 'static> Deref for HeapBox<T> {
     type Target = T;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.0
+        HeapBox::as_ref(self)
     }
 }
 
-impl<T: Trace + ?Sized + 'static> Clone for HeapBox<T> {
+impl<T: Trace + 'static> Clone for HeapBox<T> {
     #[inline]
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            slot: Cell::new(self.slot.get()),
+            _marker: PhantomData,
+        }
     }
 }
 
@@ -630,35 +839,43 @@ impl<T: Trace + Default + 'static> Default for HeapBox<T> {
     }
 }
 
-impl<T: Trace + fmt::Debug + ?Sized + 'static> fmt::Debug for HeapBox<T> {
+impl<T: Trace + fmt::Debug + 'static> fmt::Debug for HeapBox<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0, f)
+        fmt::Debug::fmt(self.as_ref(), f)
     }
 }
 
-impl<T: Trace + PartialEq + ?Sized + 'static> PartialEq for HeapBox<T> {
+impl<T: Trace + PartialEq + 'static> PartialEq for HeapBox<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        *self.0 == *other.0
+        *self.as_ref() == *other.as_ref()
     }
 }
 
-impl<T: Trace + Eq + ?Sized + 'static> Eq for HeapBox<T> {}
+impl<T: Trace + Eq + 'static> Eq for HeapBox<T> {}
 
-impl<T: Trace + Hash + ?Sized + 'static> Hash for HeapBox<T> {
+impl<T: Trace + Hash + 'static> Hash for HeapBox<T> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
+        self.as_ref().hash(state);
     }
 }
 
-/// In-heap weak pointer to a [`HeapBox<T>`].
+/// In-heap weak pointer to a [`HeapBox<T>`] backed by [`boa_heap::WeakSlot`].
 #[repr(transparent)]
-#[derive(Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
-pub struct HeapWeakBox<T: Trace + ?Sized + 'static>(WeakGc<T>);
+pub struct HeapWeakBox<T: Trace + 'static> {
+    slot: WeakSlot,
+    _marker: PhantomData<*const T>,
+}
 
-impl<T: Trace + ?Sized + 'static> HeapWeakBox<T> {
+impl<T: Trace + 'static> Finalize for HeapWeakBox<T> {}
+
+impl<T: Trace + 'static> HeapWeakBox<T> {
+    #[inline]
+    pub(crate) const fn weak_slot(&self) -> &WeakSlot {
+        &self.slot
+    }
+
     /// Creates a weak handle referencing `boxed`.
     #[inline]
     #[must_use]
@@ -670,65 +887,148 @@ impl<T: Trace + ?Sized + 'static> HeapWeakBox<T> {
     #[inline]
     #[must_use]
     pub fn upgrade(&self) -> Option<HeapBox<T>> {
-        self.0.upgrade().map(HeapBox)
+        self.slot.get().map(HeapBox::from_cell_ptr)
     }
 
     /// Returns `true` if the referenced allocation has not been collected.
     #[inline]
     #[must_use]
     pub fn is_upgradable(&self) -> bool {
-        self.0.is_upgradable()
+        self.slot.get().is_some()
     }
 
     /// Returns `true` if this weak reference points to `target` while `target` is alive.
     #[inline]
     #[must_use]
     pub fn points_to(&self, target: &HeapBox<T>) -> bool {
-        self.0.points_to(&target.0)
+        self.slot.get() == Some(target.cell_ptr())
     }
 }
 
 impl<T: Trace + 'static> Clone for HeapWeakBox<T> {
     #[inline]
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            slot: WeakSlot::new(self.slot.get()),
+            _marker: PhantomData,
+        }
     }
 }
 
 impl<T: Trace + 'static> PartialEq for HeapWeakBox<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.slot.get() == other.slot.get()
     }
 }
 
 impl<T: Trace + 'static> Eq for HeapWeakBox<T> {}
 
-impl<T: Trace + fmt::Debug + ?Sized + 'static> fmt::Debug for HeapWeakBox<T> {
+impl<T: Trace + fmt::Debug + 'static> fmt::Debug for HeapWeakBox<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0, f)
+        f.debug_tuple("HeapWeakBox")
+            .field(&self.slot.get())
+            .finish()
     }
 }
 
-/// In-heap interior-mutable cell with dynamically checked borrows.
+/// Rooted 8-byte GC handle backed by an immobile [`RawGlobalSlot`] for handles that may escape
+/// outside the VM root set (such as `Realm`, `Script`, and `Module`).
 #[repr(transparent)]
-#[derive(Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
-pub struct HeapRefCell<T: ?Sized + 'static>(GcRefCell<T>);
+pub(crate) struct RootedBox<T: Trace + 'static> {
+    slot: RawGlobalSlot,
+    _marker: PhantomData<*const T>,
+}
+
+impl<T: Trace + 'static> Finalize for RootedBox<T> {}
+
+impl<T: Trace + 'static> RootedBox<T> {
+    /// Allocates `value` in `heap` and returns a persistent rooted handle to it.
+    #[inline]
+    #[must_use]
+    pub(crate) fn new_in(value: T, heap: &mut Heap) -> Self {
+        let cell = heap.alloc_managed_raw(GcTraced(value));
+        Self {
+            slot: raw_global_from_cell(cell),
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    fn cell_ptr(&self) -> CellPtr {
+        raw_global_cell_ptr(self.slot).expect("RootedBox must reference a live heap cell")
+    }
+
+    /// Returns `true` if `a` and `b` reference the same underlying heap allocation.
+    #[inline]
+    #[must_use]
+    pub(crate) fn ptr_eq(a: &Self, b: &Self) -> bool {
+        raw_global_equals(a.slot, b.slot)
+    }
+
+    /// Creates an unrooted in-heap [`HeapBox<T>`] pointing to the same cell.
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_heap_box(&self) -> HeapBox<T> {
+        HeapBox::from_cell_ptr(self.cell_ptr())
+    }
+
+    /// Upgrades an in-heap [`HeapBox<T>`] into a rooted [`RootedBox<T>`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_heap_box(boxed: &HeapBox<T>) -> Self {
+        Self {
+            slot: raw_global_from_cell(boxed.cell_ptr()),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T: Trace + 'static> Deref for RootedBox<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        managed_gc_traced_ref::<T>(self.cell_ptr())
+    }
+}
+
+impl<T: Trace + 'static> Clone for RootedBox<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            slot: clone_raw_global(self.slot),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T: Trace + 'static> Drop for RootedBox<T> {
+    #[inline]
+    fn drop(&mut self) {
+        let _ = drop_raw_global(self.slot);
+    }
+}
+
+impl<T: Trace + fmt::Debug + 'static> fmt::Debug for RootedBox<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+/// In-heap interior-mutable cell backed directly by `std::cell::RefCell<T>`.
+#[repr(transparent)]
+pub struct HeapRefCell<T: ?Sized + 'static>(RefCell<T>);
+
+impl<T: ?Sized + 'static> Finalize for HeapRefCell<T> {}
 
 impl<T: 'static> HeapRefCell<T> {
     /// Creates a new [`HeapRefCell`] containing `value`.
     #[inline]
     #[must_use]
     pub const fn new(value: T) -> Self {
-        Self(GcRefCell::new(value))
-    }
-
-    /// Wraps an existing `boa_gc::GcRefCell<T>` during the J1 transition.
-    #[inline]
-    #[must_use]
-    pub const fn from_gc_ref_cell(cell: GcRefCell<T>) -> Self {
-        Self(cell)
+        Self(RefCell::new(value))
     }
 
     /// Consumes the cell and returns the wrapped value.
@@ -740,10 +1040,10 @@ impl<T: 'static> HeapRefCell<T> {
 }
 
 impl<T: ?Sized + 'static> HeapRefCell<T> {
-    /// Borrows the underlying `boa_gc::GcRefCell<T>` across transitional module boundaries.
+    /// Returns the underlying `std::cell::RefCell<T>`.
     #[inline]
     #[must_use]
-    pub const fn as_gc_ref_cell(&self) -> &GcRefCell<T> {
+    pub(crate) const fn as_ref_cell(&self) -> &RefCell<T> {
         &self.0
     }
 
@@ -751,7 +1051,7 @@ impl<T: ?Sized + 'static> HeapRefCell<T> {
     #[inline]
     #[must_use]
     #[track_caller]
-    pub fn borrow(&self) -> GcRef<'_, T> {
+    pub fn borrow(&self) -> Ref<'_, T> {
         self.0.borrow()
     }
 
@@ -759,19 +1059,19 @@ impl<T: ?Sized + 'static> HeapRefCell<T> {
     #[inline]
     #[must_use]
     #[track_caller]
-    pub fn borrow_mut(&self) -> GcRefMut<'_, T> {
+    pub fn borrow_mut(&self) -> RefMut<'_, T> {
         self.0.borrow_mut()
     }
 
     /// Fallibly borrows the wrapped value immutably.
     #[inline]
-    pub fn try_borrow(&self) -> Result<GcRef<'_, T>, BorrowError> {
+    pub fn try_borrow(&self) -> Result<Ref<'_, T>, BorrowError> {
         self.0.try_borrow().map_err(|_| BorrowError)
     }
 
     /// Fallibly borrows the wrapped value mutably.
     #[inline]
-    pub fn try_borrow_mut(&self) -> Result<GcRefMut<'_, T>, BorrowMutError> {
+    pub fn try_borrow_mut(&self) -> Result<RefMut<'_, T>, BorrowMutError> {
         self.0.try_borrow_mut().map_err(|_| BorrowMutError)
     }
 }
@@ -806,28 +1106,27 @@ impl<T: PartialEq + ?Sized + 'static> PartialEq for HeapRefCell<T> {
 impl<T: Eq + ?Sized + 'static> Eq for HeapRefCell<T> {}
 
 const _: () = {
-    assert!(size_of::<HeapVal>() == size_of::<JsValue>());
-    assert!(align_of::<HeapVal>() == align_of::<JsValue>());
-    assert!(size_of::<HeapObj>() == size_of::<JsObject>());
-    assert!(align_of::<HeapObj>() == align_of::<JsObject>());
-    assert!(size_of::<HeapWeakObj>() == size_of::<WeakJsObject>());
-    assert!(align_of::<HeapWeakObj>() == align_of::<WeakJsObject>());
-    assert!(size_of::<HeapBox<u64>>() == size_of::<Gc<u64>>());
-    assert!(align_of::<HeapBox<u64>>() == align_of::<Gc<u64>>());
-    assert!(size_of::<HeapWeakBox<u64>>() == size_of::<WeakGc<u64>>());
-    assert!(align_of::<HeapWeakBox<u64>>() == align_of::<WeakGc<u64>>());
-    assert!(size_of::<HeapRefCell<u64>>() == size_of::<GcRefCell<u64>>());
-    assert!(align_of::<HeapRefCell<u64>>() == align_of::<GcRefCell<u64>>());
+    assert!(size_of::<HeapVal>() == 8);
+    assert!(align_of::<HeapVal>() == 8);
+    assert!(size_of::<HeapObj>() == 8);
+    assert!(align_of::<HeapObj>() == 8);
+    assert!(size_of::<HeapWeakObj>() == 8);
+    assert!(align_of::<HeapWeakObj>() == 8);
+    assert!(size_of::<HeapBox<u64>>() == 8);
+    assert!(align_of::<HeapBox<u64>>() == 8);
+    assert!(size_of::<HeapWeakBox<u64>>() == 8);
+    assert!(align_of::<HeapWeakBox<u64>>() == 8);
+    assert!(size_of::<RootedBox<u64>>() == 8);
+    assert!(align_of::<RootedBox<u64>>() == 8);
+    assert!(size_of::<HeapRefCell<u64>>() == size_of::<RefCell<u64>>());
+    assert!(align_of::<HeapRefCell<u64>>() == align_of::<RefCell<u64>>());
     assert!(size_of::<Vec<HeapVal>>() == size_of::<Vec<JsValue>>());
     assert!(size_of::<thin_vec::ThinVec<HeapVal>>() == size_of::<thin_vec::ThinVec<JsValue>>());
 };
 
 /// Returns the monotonic garbage-collection epoch counter for the current thread.
-///
-/// Used by weak caches (such as `ForwardTransition` prototype maps) to lazily prune dead weak
-/// entries once per collection without scanning on hot paths when no GC has occurred.
 #[inline]
 #[must_use]
 pub(crate) fn gc_collection_epoch() -> u64 {
-    boa_gc::stats().collections as u64
+    boa_heap::collection_epoch()
 }

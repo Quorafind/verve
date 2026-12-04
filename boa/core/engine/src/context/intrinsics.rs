@@ -214,7 +214,7 @@ impl StandardConstructors {
     /// Creates an uninitialized set of standard constructors in `heap`.
     pub(crate) fn uninit(heap: &mut boa_heap::Heap) -> Self {
         let obj_proto = JsObject::from_object_and_vtable_in(
-            Object::<OrdinaryObject>::default(),
+            Object::<OrdinaryObject>::default_in(heap),
             &IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
             heap,
         );

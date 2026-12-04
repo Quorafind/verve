@@ -3,13 +3,13 @@
 use crate::{JsData, JsValue, builtins::map::ordered_map::MapKey, heap::HeapVal, object::JsObject};
 use boa_gc::{Finalize, Trace, custom_trace};
 use indexmap::IndexSet;
-use std::fmt::Debug;
+use std::{cell::Cell, fmt::Debug, rc::Rc};
 
 /// A type wrapping `indexmap::IndexSet`
 #[derive(Default, Finalize, JsData)]
 pub struct OrderedSet {
     inner: IndexSet<MapKey>,
-    lock: u32,
+    lock: Rc<Cell<u32>>,
     empty_count: usize,
 }
 
@@ -19,7 +19,7 @@ impl Clone for OrderedSet {
         // carried the lock over could never compact.
         Self {
             inner: self.inner.clone(),
-            lock: 0,
+            lock: Rc::new(Cell::new(0)),
             empty_count: self.empty_count,
         }
     }
@@ -53,7 +53,7 @@ impl OrderedSet {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             inner: IndexSet::with_capacity(capacity),
-            lock: 0,
+            lock: Rc::new(Cell::new(0)),
             empty_count: 0,
         }
     }
@@ -133,7 +133,7 @@ impl OrderedSet {
     /// set keeps its length and empties each value, which is what the specification describes, so
     /// an iterator that is part-way through goes on to see values added after the `clear()`.
     pub fn clear(&mut self) {
-        if self.lock == 0 {
+        if self.lock.get() == 0 {
             self.inner.clear();
             self.inner.shrink_to_fit();
             self.empty_count = 0;
@@ -181,17 +181,24 @@ impl OrderedSet {
         })
     }
 
+    /// Returns a shared handle to this set's iterator lock counter for safe `Drop` without
+    /// borrowing the set during GC finalization.
+    pub(crate) fn lock_handle(&self) -> Rc<Cell<u32>> {
+        Rc::clone(&self.lock)
+    }
+
     /// Increases the lock counter and returns a lock object that will decrement the counter when dropped.
     ///
     /// This allows objects to be removed from the set during iteration without affecting the indexes until the iteration has completed.
     pub(crate) fn lock(&mut self) {
-        self.lock += 1;
+        self.lock.set(self.lock.get() + 1);
     }
 
     /// Decreases the lock counter and, if 0, removes all empty entries.
     pub(crate) fn unlock(&mut self) {
-        self.lock -= 1;
-        if self.lock == 0 {
+        let next = self.lock.get().saturating_sub(1);
+        self.lock.set(next);
+        if next == 0 {
             self.drop_tombstones();
         }
     }
@@ -200,12 +207,12 @@ impl OrderedSet {
     /// [`OrderedMap`][crate::builtins::map::ordered_map::OrderedMap] does; an iterator releases the
     /// lock when it runs to its end.
     fn compact(&mut self) {
-        if self.lock == 0 && self.empty_count * 2 > self.inner.len() {
+        if self.lock.get() == 0 && self.empty_count * 2 > self.inner.len() {
             self.drop_tombstones();
         }
     }
 
-    fn drop_tombstones(&mut self) {
+    pub(crate) fn drop_tombstones(&mut self) {
         self.inner.retain(|k| matches!(k, MapKey::Key(_)));
         self.empty_count = 0;
     }

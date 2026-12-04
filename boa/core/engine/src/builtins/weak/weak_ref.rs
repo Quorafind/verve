@@ -1,11 +1,12 @@
-use boa_gc::{Finalize, Trace, WeakGc};
+use boa_gc::{Finalize, Trace};
 
 use crate::{
     Context, JsArgs, JsNativeError, JsResult, JsString, JsValue,
     builtins::{BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+    heap::HeapWeakObj,
     js_string,
-    object::{ErasedVTableObject, JsObject, internal_methods::get_prototype_from_constructor},
+    object::{JsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
@@ -87,7 +88,7 @@ impl BuiltInConstructor for WeakRef {
         let weak_ref = JsObject::from_proto_and_data_with_shared_shape_in(
             &context.root_shape,
             prototype,
-            WeakGc::new(target.inner()),
+            HeapWeakObj::from_js_object(&target),
             &mut context.heap,
         );
 
@@ -112,7 +113,7 @@ impl WeakRef {
         let object = this.as_object();
         let weak_ref = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<WeakGc<ErasedVTableObject>>)
+            .and_then(JsObject::downcast_ref::<HeapWeakObj>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "WeakRef.prototype.deref: expected `this` to be a `WeakRef` object",
@@ -126,8 +127,6 @@ impl WeakRef {
         // 1. Let target be weakRef.[[WeakRefTarget]].
         // 2. If target is not empty, then
         if let Some(object) = weak_ref.upgrade() {
-            let object = JsObject::from(object);
-
             // a. Perform AddToKeptObjects(target).
             context.kept_alive.push(object.clone());
 
@@ -162,7 +161,7 @@ mod tests {
             ),
             TestAction::inspect_context(|context| {
                 context.clear_kept_objects();
-                boa_gc::force_collect();
+                context.collect_gc();
             }),
             TestAction::assert_eq("ptr.deref()", JsValue::undefined()),
         ]);

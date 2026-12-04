@@ -29,13 +29,13 @@ use crate::{
     error::JsNativeError,
     heap::{HeapObj, HeapVal},
     js_string,
-    object::{JsObject, internal_methods::get_prototype_from_constructor},
+    object::{JsObject, Ref, RefMut, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, GcRef, GcRefMut, Trace};
+use boa_gc::{Finalize, Trace};
 
 use self::utils::{SliceRef, SliceRefMut};
 
@@ -152,27 +152,25 @@ impl BufferObject {
     /// Wraps an [`ArrayBuffer`] object into a [`BufferObject`].
     #[inline]
     #[must_use]
-    pub(crate) const fn from_buffer(buffer: JsObject<ArrayBuffer>) -> Self {
+    pub(crate) fn from_buffer(buffer: JsObject<ArrayBuffer>) -> Self {
         Self::Buffer(HeapObj::from_js_object(buffer))
     }
 
     /// Wraps a [`SharedArrayBuffer`] object into a [`BufferObject`].
     #[inline]
     #[must_use]
-    pub(crate) const fn from_shared_buffer(buffer: JsObject<SharedArrayBuffer>) -> Self {
+    pub(crate) fn from_shared_buffer(buffer: JsObject<SharedArrayBuffer>) -> Self {
         Self::SharedBuffer(HeapObj::from_js_object(buffer))
     }
 
     /// Gets the buffer data of the object.
     #[inline]
     #[must_use]
-    pub(crate) fn as_buffer(
-        &self,
-    ) -> BufferRef<GcRef<'_, ArrayBuffer>, GcRef<'_, SharedArrayBuffer>> {
+    pub(crate) fn as_buffer(&self) -> BufferRef<Ref<'_, ArrayBuffer>, Ref<'_, SharedArrayBuffer>> {
         match self {
-            Self::Buffer(buf) => BufferRef::Buffer(GcRef::map(buf.borrow(), |o| o.data())),
+            Self::Buffer(buf) => BufferRef::Buffer(Ref::map(buf.borrow(), |o| o.data())),
             Self::SharedBuffer(buf) => {
-                BufferRef::SharedBuffer(GcRef::map(buf.borrow(), |o| o.data()))
+                BufferRef::SharedBuffer(Ref::map(buf.borrow(), |o| o.data()))
             }
         }
     }
@@ -182,13 +180,13 @@ impl BufferObject {
     #[track_caller]
     pub(crate) fn as_buffer_mut(
         &self,
-    ) -> BufferRefMut<GcRefMut<'_, ArrayBuffer>, GcRefMut<'_, SharedArrayBuffer>> {
+    ) -> BufferRefMut<RefMut<'_, ArrayBuffer>, RefMut<'_, SharedArrayBuffer>> {
         match self {
             Self::Buffer(buf) => {
-                BufferRefMut::Buffer(GcRefMut::map(buf.borrow_mut(), |o| o.data_mut()))
+                BufferRefMut::Buffer(RefMut::map(buf.borrow_mut(), |o| o.data_mut()))
             }
             Self::SharedBuffer(buf) => {
-                BufferRefMut::SharedBuffer(GcRefMut::map(buf.borrow_mut(), |o| o.data_mut()))
+                BufferRefMut::SharedBuffer(RefMut::map(buf.borrow_mut(), |o| o.data_mut()))
             }
         }
     }

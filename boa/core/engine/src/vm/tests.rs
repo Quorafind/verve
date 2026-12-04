@@ -556,7 +556,7 @@ fn long_object_chain_gc_trace_stack_overflow() {
                 old = { old };
             }
         "#}),
-        TestAction::inspect_context(|_| boa_gc::force_collect()),
+        TestAction::inspect_context(Context::collect_gc),
     ]);
 }
 

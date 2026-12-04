@@ -4,24 +4,32 @@
 
 use core::hash::{Hash, Hasher};
 use core::mem::{align_of, size_of};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use boa_gc::{Gc, GcRefCell, WeakGc};
 use rustc_hash::FxHasher;
 use thin_vec::ThinVec;
 
 use crate::builtins::object::OrdinaryObject;
-
+use crate::context::ContextBuilder;
 use crate::heap::{
     HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakObj, ManagedCell, Trace,
-    TracedValue, ValueTag,
+    TracedValue, ValueTag, Visitor,
 };
 use crate::object::shape::{Shape, SharedShape};
-use crate::object::{IndexedProperties, JsObject, WeakJsObject};
-use crate::vm::GcZeal;
+use crate::object::{
+    IndexedProperties, JsObject, WeakJsObject, fallback_heap_allocated_bytes, trace_gc_into_heap,
+};
+use crate::vm::{GcZeal, HeapOptions};
 use crate::{Context, JsBigInt, JsString, JsSymbol, JsValue, Source, js_string};
+
+fn collect_with(heap: &mut boa_heap::Heap, trace_roots: impl FnOnce(&mut Visitor)) {
+    let mut visitor = Visitor::new();
+    trace_roots(&mut visitor);
+    heap.collect_with_roots_visitor(&visitor);
+}
 
 struct DropCounter(Arc<AtomicUsize>);
 
@@ -75,6 +83,9 @@ fn traced_value_8byte_scalars_and_cyclic_graph_collection() {
     let drops = Arc::new(AtomicUsize::new(0));
     let mut context = Context::default();
     context.heap_options_mut().verify = true;
+    context.collect_heap();
+    let baseline_live = context.heap_stats().live_bytes;
+    let globals_before = context.heap().live_raw_globals();
 
     let (a_ptr, b_ptr, c_ptr) = context.scope(|context, scope| {
         let a = context.alloc_managed(scope, TracedNode::new(1, TracedValue::undefined(), &drops));
@@ -101,7 +112,7 @@ fn traced_value_8byte_scalars_and_cyclic_graph_collection() {
         }
 
         // Bare CellPtr under OBJECT_TAG must never allocate RawGlobalSlots.
-        assert_eq!(context.heap().live_raw_globals(), 0);
+        assert_eq!(context.heap().live_raw_globals(), globals_before);
         context.collect_heap();
         assert!(context.verify_heap().is_ok());
         assert!(context.heap().is_live(a.cell_ptr()));
@@ -127,101 +138,90 @@ fn traced_value_8byte_scalars_and_cyclic_graph_collection() {
     assert!(!context.heap().is_live(b_ptr));
     assert!(!context.heap().is_live(c_ptr));
     assert_eq!(drops.load(Ordering::Relaxed), 3);
-    assert_eq!(context.heap_stats().live_bytes, 0);
+    assert_eq!(context.heap_stats().live_bytes, baseline_live);
 }
 
 #[test]
 fn traced_value_external_rc_leaf_roundtrip_and_refcounts() {
-    let handle = std::thread::spawn(|| {
-        assert_eq!(TracedValue::live_external_leaf_count(), 0);
+    // Verify JsString, JsSymbol, and JsBigInt roundtrip and clone/drop refcounts directly
+    // through their native external RC headers (zero TLS side-table).
+    let probe = JsString::from("dynamic-heap-traced-leaf-string-unique-rc");
+    assert_eq!(probe.refcount(), Some(1));
 
-        // Verify JsString, JsSymbol, and JsBigInt roundtrip and clone/drop refcounts.
-        let s = TracedValue::from_string(JsString::from("dynamic-heap-traced-leaf-string"));
-        let sym = TracedValue::from_symbol(JsSymbol::new(Some(js_string!("leaf"))).expect("sym"));
-        let big = TracedValue::from_bigint(JsBigInt::from(123_456_789_i64));
-        assert_eq!(TracedValue::live_external_leaf_count(), 3);
-        assert_eq!(s.external_ref_count(), Some(1));
-        assert_eq!(
-            s.as_string(),
-            Some(JsString::from("dynamic-heap-traced-leaf-string"))
-        );
-        assert!(sym.as_symbol().is_some());
-        assert_eq!(big.as_bigint(), Some(JsBigInt::from(123_456_789_i64)));
+    let s = TracedValue::from_string(probe.clone());
+    assert_eq!(probe.refcount(), Some(2));
+    assert!(s.is_external_leaf());
 
-        let s_clone = s.clone();
-        assert_eq!(s.external_ref_count(), Some(2));
-        assert_eq!(s, s_clone);
-        drop(s_clone);
-        assert_eq!(s.external_ref_count(), Some(1));
-        drop(s);
-        drop(sym);
-        drop(big);
-        assert_eq!(TracedValue::live_external_leaf_count(), 0);
-    });
-    handle
-        .join()
-        .expect("external RC roundtrip test thread succeeded");
+    let sym = TracedValue::from_symbol(JsSymbol::new(Some(js_string!("leaf"))).expect("sym"));
+    let big = TracedValue::from_bigint(JsBigInt::from(123_456_789_i64));
+    assert_eq!(s.as_string(), Some(probe.clone()));
+    assert!(sym.as_symbol().is_some());
+    assert_eq!(big.as_bigint(), Some(JsBigInt::from(123_456_789_i64)));
+
+    let s_clone = s.clone();
+    assert_eq!(probe.refcount(), Some(3));
+    assert_eq!(s, s_clone);
+    drop(s_clone);
+    assert_eq!(probe.refcount(), Some(2));
+    drop(s);
+    assert_eq!(probe.refcount(), Some(1));
+    drop(sym);
+    drop(big);
 }
 
 #[test]
 fn traced_value_external_rc_leaves_drop_on_overwrite_clear_and_gc_finalize() {
-    let handle = std::thread::spawn(|| {
-        assert_eq!(TracedValue::live_external_leaf_count(), 0);
-        let cell_drops = Arc::new(AtomicUsize::new(0));
-        let leaf_drops = Arc::new(AtomicUsize::new(0));
-        let mut context = Context::default();
-        context.heap_options_mut().verify = true;
+    let cell_drops = Arc::new(AtomicUsize::new(0));
+    let mut context = Context::default();
+    context.heap_options_mut().verify = true;
+    context.collect_heap();
+    let baseline_live = context.heap_stats().live_bytes;
 
-        let leaf_a = TracedValue::from_string_with_drop_guard(
-            JsString::from("leaf-a-overwrite"),
-            Box::new(DropCounter(Arc::clone(&leaf_drops))),
-        );
-        let leaf_b = TracedValue::from_string_with_drop_guard(
-            JsString::from("leaf-b-finalized"),
-            Box::new(DropCounter(Arc::clone(&leaf_drops))),
-        );
-        let leaf_c = TracedValue::from_string_with_drop_guard(
-            JsString::from("leaf-c-clear"),
-            Box::new(DropCounter(Arc::clone(&leaf_drops))),
-        );
-        assert_eq!(TracedValue::live_external_leaf_count(), 3);
+    let probe_a = JsString::from("leaf-a-overwrite-rc-probe");
+    let probe_b = JsString::from("leaf-b-finalized-rc-probe");
+    let probe_c = JsString::from("leaf-c-clear-rc-probe");
+    assert_eq!(probe_a.refcount(), Some(1));
+    assert_eq!(probe_b.refcount(), Some(1));
+    assert_eq!(probe_c.refcount(), Some(1));
 
-        // Repeated clear must release once and never double-free.
-        let prev = leaf_c.replace(TracedValue::from_i32(7));
-        assert_eq!(leaf_drops.load(Ordering::Relaxed), 0);
-        assert_eq!(prev.as_string(), Some(JsString::from("leaf-c-clear")));
-        prev.clear();
-        prev.clear();
-        assert_eq!(leaf_drops.load(Ordering::Relaxed), 1);
-        drop(prev);
-        drop(leaf_c);
-        assert_eq!(leaf_drops.load(Ordering::Relaxed), 1);
+    let leaf_a = TracedValue::from_string(probe_a.clone());
+    let leaf_b = TracedValue::from_string(probe_b.clone());
+    let leaf_c = TracedValue::from_string(probe_c.clone());
+    assert_eq!(probe_a.refcount(), Some(2));
+    assert_eq!(probe_b.refcount(), Some(2));
+    assert_eq!(probe_c.refcount(), Some(2));
 
-        let cell_ptr = context.scope(|context, scope| {
-            let cell = context.alloc_managed(scope, TracedNode::new(10, leaf_a, &cell_drops));
-            {
-                let no_gc = context.no_gc();
-                let gc = cell.get(no_gc);
-                // Overwriting `leaf_a` with `leaf_b` must drop `leaf_a` immediately.
-                gc.as_ref().value().slot.set(gc, leaf_b, context.heap());
-            }
-            assert_eq!(leaf_drops.load(Ordering::Relaxed), 2);
-            assert_eq!(TracedValue::live_external_leaf_count(), 1);
-            cell.cell_ptr()
-        });
+    // Repeated clear must release once and never double-free.
+    let prev = leaf_c.replace(TracedValue::from_i32(7));
+    assert_eq!(probe_c.refcount(), Some(2));
+    assert_eq!(prev.as_string(), Some(probe_c.clone()));
+    prev.clear();
+    prev.clear();
+    assert_eq!(probe_c.refcount(), Some(1));
+    drop(prev);
+    drop(leaf_c);
+    assert_eq!(probe_c.refcount(), Some(1));
 
-        // Reclaiming the owning ManagedCell runs finalizer -> TracedValue::drop -> drops `leaf_b`.
-        context.collect_heap();
-        assert!(context.verify_heap().is_ok());
-        assert!(!context.heap().is_live(cell_ptr));
-        assert_eq!(cell_drops.load(Ordering::Relaxed), 1);
-        assert_eq!(leaf_drops.load(Ordering::Relaxed), 3);
-        assert_eq!(TracedValue::live_external_leaf_count(), 0);
-        assert_eq!(context.heap_stats().live_bytes, 0);
+    let cell_ptr = context.scope(|context, scope| {
+        let cell = context.alloc_managed(scope, TracedNode::new(10, leaf_a, &cell_drops));
+        {
+            let no_gc = context.no_gc();
+            let gc = cell.get(no_gc);
+            // Overwriting `leaf_a` with `leaf_b` must drop `leaf_a` immediately.
+            gc.as_ref().value().slot.set(gc, leaf_b, context.heap());
+        }
+        assert_eq!(probe_a.refcount(), Some(1));
+        assert_eq!(probe_b.refcount(), Some(2));
+        cell.cell_ptr()
     });
-    handle
-        .join()
-        .expect("external RC leaf test thread succeeded");
+
+    // Reclaiming the owning ManagedCell runs finalizer -> TracedValue::drop -> drops `leaf_b`.
+    context.collect_heap();
+    assert!(context.verify_heap().is_ok());
+    assert!(!context.heap().is_live(cell_ptr));
+    assert_eq!(cell_drops.load(Ordering::Relaxed), 1);
+    assert_eq!(probe_b.refcount(), Some(1));
+    assert_eq!(context.heap_stats().live_bytes, baseline_live);
 }
 
 #[test]
@@ -232,125 +232,128 @@ fn transitional_slot_wrappers_layout_and_semantics() {
     assert_eq!(align_of::<HeapObj>(), align_of::<JsObject>());
     assert_eq!(size_of::<HeapWeakObj>(), size_of::<WeakJsObject>());
     assert_eq!(align_of::<HeapWeakObj>(), align_of::<WeakJsObject>());
-    assert_eq!(size_of::<HeapBox<u64>>(), size_of::<Gc<u64>>());
-    assert_eq!(align_of::<HeapBox<u64>>(), align_of::<Gc<u64>>());
-    assert_eq!(size_of::<HeapWeakBox<u64>>(), size_of::<WeakGc<u64>>());
-    assert_eq!(align_of::<HeapWeakBox<u64>>(), align_of::<WeakGc<u64>>());
-    assert_eq!(size_of::<HeapRefCell<u64>>(), size_of::<GcRefCell<u64>>());
-    assert_eq!(align_of::<HeapRefCell<u64>>(), align_of::<GcRefCell<u64>>());
+    assert_eq!(size_of::<HeapBox<u64>>(), 8);
+    assert_eq!(align_of::<HeapBox<u64>>(), 8);
+    assert_eq!(size_of::<HeapWeakBox<u64>>(), 8);
+    assert_eq!(align_of::<HeapWeakBox<u64>>(), 8);
+    assert_eq!(size_of::<HeapRefCell<u64>>(), size_of::<RefCell<u64>>());
+    assert_eq!(align_of::<HeapRefCell<u64>>(), align_of::<RefCell<u64>>());
     assert_eq!(size_of::<Shape>(), 16);
     assert_eq!(size_of::<IndexedProperties>(), 16);
     assert_eq!(size_of::<ThinVec<HeapVal>>(), size_of::<ThinVec<JsValue>>());
 
-    let handle = std::thread::spawn(|| {
-        boa_gc::set_zeal(GcZeal::Off);
-        let hv = HeapVal::from(JsValue::from(99));
-        assert_eq!(hv.as_i32(), Some(99));
-        assert_eq!(hv.to_js_value().as_i32(), Some(99));
-        assert_eq!(hv.clone().into_js_value().as_i32(), Some(99));
-        assert!(HeapVal::undefined().is_undefined());
-        assert!(HeapVal::null().is_null());
+    let hv = HeapVal::from(JsValue::from(99));
+    assert_eq!(hv.as_i32(), Some(99));
+    assert_eq!(hv.to_js_value().as_i32(), Some(99));
+    assert_eq!(hv.clone().into_js_value().as_i32(), Some(99));
+    assert!(HeapVal::undefined().is_undefined());
+    assert!(HeapVal::null().is_null());
 
-        let obj = JsObject::with_null_proto();
-        let ho = HeapObj::from(obj.clone());
-        let ho_clone = ho.clone();
-        assert!(ho.ptr_eq(&ho_clone));
-        assert_eq!(ho.addr(), ho_clone.addr());
-        let mut set = HashSet::new();
-        set.insert(ho.clone());
-        assert!(set.contains(&ho_clone));
-        let weak_obj = ho.downgrade();
-        assert!(weak_obj.is_alive());
-        assert!(weak_obj.upgrade_heap().is_some_and(|u| u.ptr_eq(&ho)));
-        drop(set);
-        drop(ho);
-        drop(ho_clone);
-        drop(obj);
-        boa_gc::force_collect();
-        assert!(!weak_obj.is_alive());
-        assert!(weak_obj.upgrade().is_none());
+    let mut heap = boa_heap::Heap::new();
+    let obj = JsObject::with_null_proto_in(&mut heap);
+    let ho = HeapObj::from(obj.clone());
+    let ho_clone = ho.clone();
+    assert!(ho.ptr_eq(&ho_clone));
+    assert_eq!(ho.addr(), ho_clone.addr());
+    #[expect(clippy::mutable_key_type)]
+    let mut set = HashSet::new();
+    set.insert(ho.clone());
+    assert!(set.contains(&ho_clone));
+    let weak_obj = ho.downgrade();
+    let out_weak = obj.downgrade();
+    assert!(weak_obj.is_alive());
+    assert!(out_weak.is_alive());
+    assert!(weak_obj.upgrade_heap().is_some_and(|u| u.ptr_eq(&ho)));
+    drop(set);
+    drop(obj);
+    collect_with(&mut heap, |v| trace_gc_into_heap(&weak_obj, v));
+    assert!(!weak_obj.is_alive());
+    assert!(weak_obj.upgrade().is_none());
+    assert!(!out_weak.is_alive());
+    assert!(out_weak.upgrade().is_none());
+    drop(out_weak);
 
-        let mut heap = boa_heap::Heap::new();
-        let boxed = HeapBox::new_in(HeapRefCell::new(10u32), &mut heap);
-        let weak_box = HeapWeakBox::from_box(&boxed);
-        assert!(weak_box.points_to(&boxed));
-        assert_eq!(*boxed.borrow(), 10);
-        *boxed.borrow_mut() = 25;
-        assert_eq!(*boxed.borrow(), 25);
-        {
-            let _guard = boxed.borrow_mut();
-            assert!(boxed.try_borrow().is_err());
-            assert!(boxed.try_borrow_mut().is_err());
-        }
-        assert!(HeapBox::ptr_eq(&boxed, &weak_box.upgrade().expect("live")));
-        drop(boxed);
-        boa_gc::force_collect();
-        assert!(!weak_box.is_upgradable());
-        assert!(weak_box.upgrade().is_none());
-        assert_eq!(HeapRefCell::new(7u32).into_inner(), 7);
-    });
-    handle.join().expect("slot wrapper test thread succeeded");
+    let boxed = HeapBox::new_in(HeapRefCell::new(10u32), &mut heap);
+    let weak_box = HeapWeakBox::from_box(&boxed);
+    assert!(weak_box.points_to(&boxed));
+    assert_eq!(*boxed.borrow(), 10);
+    *boxed.borrow_mut() = 25;
+    assert_eq!(*boxed.borrow(), 25);
+    {
+        let _guard = boxed.borrow_mut();
+        assert!(boxed.try_borrow().is_err());
+        assert!(boxed.try_borrow_mut().is_err());
+    }
+    assert!(HeapBox::ptr_eq(&boxed, &weak_box.upgrade().expect("live")));
+    let _ = boxed;
+    collect_with(&mut heap, |v| trace_gc_into_heap(&weak_box, v));
+    assert!(!weak_box.is_upgradable());
+    assert!(weak_box.upgrade().is_none());
+    assert_eq!(HeapRefCell::new(7u32).into_inner(), 7);
 }
 
 #[test]
 fn forward_transition_weak_prototype_keys_collect_and_prune_dead_entries() {
-    let handle = std::thread::spawn(|| {
-        boa_gc::set_zeal(GcZeal::Off);
-        let mut heap = boa_heap::Heap::new();
-        let root = SharedShape::root_in(&mut heap);
+    let mut heap = boa_heap::Heap::new();
+    let root = SharedShape::root_in(&mut heap);
 
-        let proto_a = JsObject::with_null_proto_in(&mut heap);
-        let weak_a = HeapWeakObj::from_js_object(&proto_a);
-        let shape_a = root.change_prototype_transition(Some(proto_a.clone()), &mut heap);
-        assert_eq!(root.prototype_transitions_count().0, 1);
-        assert_eq!(
-            root.lookup_prototype_transition(&Some(proto_a.clone()))
-                .map(|s| s.to_addr_usize()),
-            Some(shape_a.to_addr_usize())
-        );
+    let proto_a = JsObject::with_null_proto_in(&mut heap);
+    let weak_a = HeapWeakObj::from_js_object(&proto_a);
+    let shape_a = root.change_prototype_transition(Some(proto_a.clone()), &mut heap);
+    assert_eq!(root.prototype_transitions_count().0, 1);
+    assert_eq!(
+        root.lookup_prototype_transition(&Some(proto_a.clone()))
+            .map(|s| s.to_addr_usize()),
+        Some(shape_a.to_addr_usize())
+    );
 
-        // Dropping both `shape_a` and `proto_a` must allow GC to reclaim `proto_a` immediately
-        // because `ForwardTransition` holds only a weak prototype key.
-        drop(shape_a);
-        drop(proto_a);
-        boa_gc::force_collect();
-        assert!(!weak_a.is_alive());
-
-        // Subsequent lookup automatically prunes the stale weak-key entry.
-        assert!(root.lookup_prototype_transition(&None).is_none());
-        assert_eq!(root.prototype_transitions_count().0, 0);
-
-        // Mix one dying prototype with one live prototype; inserting a third prunes only the dead one.
-        let proto_dead = JsObject::with_null_proto_in(&mut heap);
-        let weak_dead = HeapWeakObj::from_js_object(&proto_dead);
-        let shape_dead = root.change_prototype_transition(Some(proto_dead.clone()), &mut heap);
-
-        let proto_live = JsObject::with_null_proto_in(&mut heap);
-        let shape_live = root.change_prototype_transition(Some(proto_live.clone()), &mut heap);
-        assert_eq!(root.prototype_transitions_count().0, 2);
-
-        drop(shape_dead);
-        drop(proto_dead);
-        boa_gc::force_collect();
-        assert!(!weak_dead.is_alive());
-
-        let proto_new = JsObject::with_null_proto_in(&mut heap);
-        let shape_new = root.change_prototype_transition(Some(proto_new.clone()), &mut heap);
-        assert_eq!(root.prototype_transitions_count().0, 2);
-        assert_eq!(
-            root.lookup_prototype_transition(&Some(proto_live))
-                .map(|s| s.to_addr_usize()),
-            Some(shape_live.to_addr_usize())
-        );
-        assert_eq!(
-            root.lookup_prototype_transition(&Some(proto_new))
-                .map(|s| s.to_addr_usize()),
-            Some(shape_new.to_addr_usize())
-        );
+    // Dropping both `shape_a` and `proto_a` must allow GC to reclaim `proto_a` immediately
+    // because `ForwardTransition` holds only a weak prototype key.
+    drop(shape_a);
+    drop(proto_a);
+    collect_with(&mut heap, |v| {
+        trace_gc_into_heap(&root, v);
+        trace_gc_into_heap(&weak_a, v);
     });
-    handle
-        .join()
-        .expect("weak forward transition test thread succeeded");
+    assert!(!weak_a.is_alive());
+
+    // Subsequent lookup automatically prunes the stale weak-key entry.
+    assert!(root.lookup_prototype_transition(&None).is_none());
+    assert_eq!(root.prototype_transitions_count().0, 0);
+
+    // Mix one dying prototype with one live prototype; inserting a third prunes only the dead one.
+    let proto_dead = JsObject::with_null_proto_in(&mut heap);
+    let weak_dead = HeapWeakObj::from_js_object(&proto_dead);
+    let shape_dead = root.change_prototype_transition(Some(proto_dead.clone()), &mut heap);
+
+    let proto_live = JsObject::with_null_proto_in(&mut heap);
+    let shape_live = root.change_prototype_transition(Some(proto_live.clone()), &mut heap);
+    assert_eq!(root.prototype_transitions_count().0, 2);
+
+    drop(shape_dead);
+    drop(proto_dead);
+    collect_with(&mut heap, |v| {
+        trace_gc_into_heap(&root, v);
+        trace_gc_into_heap(&shape_live, v);
+        trace_gc_into_heap(&weak_dead, v);
+    });
+    assert!(!weak_dead.is_alive());
+
+    let proto_new = JsObject::with_null_proto_in(&mut heap);
+    let shape_new = root.change_prototype_transition(Some(proto_new.clone()), &mut heap);
+    assert_eq!(root.prototype_transitions_count().0, 2);
+    assert_eq!(
+        root.lookup_prototype_transition(&Some(proto_live.clone()))
+            .map(|s| s.to_addr_usize()),
+        Some(shape_live.to_addr_usize())
+    );
+    assert_eq!(
+        root.lookup_prototype_transition(&Some(proto_new.clone()))
+            .map(|s| s.to_addr_usize()),
+        Some(shape_new.to_addr_usize())
+    );
+    drop(proto_new);
+    drop(proto_live);
 }
 
 #[test]
@@ -387,9 +390,10 @@ fn deterministic_hash<T: Hash>(value: &T) -> u64 {
 
 fn assert_js_map_set_with_colliding_object_keys() {
     let mut context = Context::default();
-    let c1 = JsObject::with_object_proto(context.intrinsics());
-    let c2 = JsObject::with_object_proto(context.intrinsics());
-    let c3 = JsObject::with_object_proto(context.intrinsics());
+    let proto = context.intrinsics().constructors().object().prototype();
+    let c1 = JsObject::with_object_proto_in(proto.clone(), context.heap_mut());
+    let c2 = JsObject::with_object_proto_in(proto.clone(), context.heap_mut());
+    let c3 = JsObject::with_object_proto_in(proto, context.heap_mut());
     for obj in [&c1, &c2, &c3] {
         obj.set_identity_hash_for_test(0xABCD_1234);
     }
@@ -435,7 +439,8 @@ fn assert_js_map_set_with_colliding_object_keys() {
 #[test]
 fn js_object_identity_hash_lazy_stable_and_map_set_semantics() {
     // 1. Lazy initialization, borrow_mut safety, and upcast/downcast consistency.
-    let typed = JsObject::new_unique(None, OrdinaryObject);
+    let mut heap = boa_heap::Heap::new();
+    let typed = JsObject::new_unique_in(None, OrdinaryObject, &mut heap);
     assert_eq!(typed.raw_identity_hash(), 0);
     let h = {
         let _mut_guard = typed.borrow_mut();
@@ -455,8 +460,8 @@ fn js_object_identity_hash_lazy_stable_and_map_set_semantics() {
     assert_eq!(roundtrip.identity_hash(), h);
 
     // 2. Hash for JsObject / JsValue / HeapObj depends only on identity_hash, not memory address.
-    let obj_a = JsObject::with_null_proto();
-    let obj_b = JsObject::with_null_proto();
+    let obj_a = JsObject::with_null_proto_in(&mut heap);
+    let obj_b = JsObject::with_null_proto_in(&mut heap);
     assert!(!JsObject::equals(&obj_a, &obj_b));
     obj_a.set_identity_hash_for_test(0x1357_2468);
     obj_b.set_identity_hash_for_test(0x1357_2468);
@@ -475,6 +480,10 @@ fn js_object_identity_hash_lazy_stable_and_map_set_semantics() {
     set.insert(obj_b.clone());
     assert_eq!(set.len(), 2);
     assert!(set.contains(&obj_a) && set.contains(&obj_b));
+    drop(set);
+    drop(obj_b);
+    drop(obj_a);
+    drop(roundtrip);
 
     // 3. End-to-end JS Map and Set with colliding 32-bit identity hashes and distinct objects.
     assert_js_map_set_with_colliding_object_keys();
@@ -482,73 +491,334 @@ fn js_object_identity_hash_lazy_stable_and_map_set_semantics() {
 
 #[test]
 fn forward_transition_identity_hash_buckets_collisions_and_pruning() {
-    let handle = std::thread::spawn(|| {
-        boa_gc::set_zeal(GcZeal::Off);
-        let mut heap = boa_heap::Heap::new();
-        let root = SharedShape::root_in(&mut heap);
+    let mut heap = boa_heap::Heap::new();
+    let root = SharedShape::root_in(&mut heap);
 
-        // Dedicated null-prototype slot coexists with object-prototype hash buckets.
-        let shape_null = root.change_prototype_transition(None, &mut heap);
-        assert_eq!(root.prototype_transitions_count().0, 1);
-        assert_eq!(
-            root.lookup_prototype_transition(&None)
-                .map(|s| s.to_addr_usize()),
-            Some(shape_null.to_addr_usize())
-        );
+    // Dedicated null-prototype slot coexists with object-prototype hash buckets.
+    let shape_null = root.change_prototype_transition(None, &mut heap);
+    assert_eq!(root.prototype_transitions_count().0, 1);
+    assert_eq!(
+        root.lookup_prototype_transition(&None)
+            .map(|s| s.to_addr_usize()),
+        Some(shape_null.to_addr_usize())
+    );
 
-        // Force three distinct prototype objects into the exact same 32-bit identity hash bucket.
-        let proto_a = JsObject::with_null_proto_in(&mut heap);
-        let proto_b = JsObject::with_null_proto_in(&mut heap);
-        let proto_c = JsObject::with_null_proto_in(&mut heap);
-        for proto in [&proto_a, &proto_b, &proto_c] {
-            proto.set_identity_hash_for_test(0x5A5A_A5A5);
-        }
-        let weak_a = HeapWeakObj::from_js_object(&proto_a);
-        let weak_b = HeapWeakObj::from_js_object(&proto_b);
+    // Force three distinct prototype objects into the exact same 32-bit identity hash bucket.
+    let proto_a = JsObject::with_null_proto_in(&mut heap);
+    let proto_b = JsObject::with_null_proto_in(&mut heap);
+    let proto_c = JsObject::with_null_proto_in(&mut heap);
+    for proto in [&proto_a, &proto_b, &proto_c] {
+        proto.set_identity_hash_for_test(0x5A5A_A5A5);
+    }
+    let weak_a = HeapWeakObj::from_js_object(&proto_a);
+    let weak_b = HeapWeakObj::from_js_object(&proto_b);
 
-        let shape_a = root.change_prototype_transition(Some(proto_a.clone()), &mut heap);
-        let shape_b = root.change_prototype_transition(Some(proto_b.clone()), &mut heap);
-        assert_ne!(shape_a.to_addr_usize(), shape_b.to_addr_usize());
-        assert_eq!(root.prototype_transitions_count().0, 3);
+    let shape_a = root.change_prototype_transition(Some(proto_a.clone()), &mut heap);
+    let shape_b = root.change_prototype_transition(Some(proto_b.clone()), &mut heap);
+    assert_ne!(shape_a.to_addr_usize(), shape_b.to_addr_usize());
+    assert_eq!(root.prototype_transitions_count().0, 3);
 
-        // Both colliding prototypes hit their respective shapes; absent colliding proto_c misses
-        // without disturbing live entries in the same bucket.
-        assert_eq!(
-            root.lookup_prototype_transition(&Some(proto_a.clone()))
-                .map(|s| s.to_addr_usize()),
-            Some(shape_a.to_addr_usize())
-        );
-        assert_eq!(
-            root.lookup_prototype_transition(&Some(proto_b.clone()))
-                .map(|s| s.to_addr_usize()),
-            Some(shape_b.to_addr_usize())
-        );
-        assert!(root.lookup_prototype_transition(&Some(proto_c)).is_none());
-        assert_eq!(root.prototype_transitions_count().0, 3);
+    // Both colliding prototypes hit their respective shapes; absent colliding proto_c misses
+    // without disturbing live entries in the same bucket.
+    assert_eq!(
+        root.lookup_prototype_transition(&Some(proto_a.clone()))
+            .map(|s| s.to_addr_usize()),
+        Some(shape_a.to_addr_usize())
+    );
+    assert_eq!(
+        root.lookup_prototype_transition(&Some(proto_b.clone()))
+            .map(|s| s.to_addr_usize()),
+        Some(shape_b.to_addr_usize())
+    );
+    assert!(root.lookup_prototype_transition(&Some(proto_c)).is_none());
+    assert_eq!(root.prototype_transitions_count().0, 3);
 
-        // Collect proto_a while keeping proto_b and null alive; lookup prunes only proto_a.
-        drop(shape_a);
-        drop(proto_a);
-        boa_gc::force_collect();
-        assert!(!weak_a.is_alive());
-        assert!(weak_b.is_alive());
-        assert_eq!(
-            root.lookup_prototype_transition(&Some(proto_b.clone()))
-                .map(|s| s.to_addr_usize()),
-            Some(shape_b.to_addr_usize())
-        );
-        assert_eq!(root.prototype_transitions_count().0, 2);
-
-        // Collect remaining prototypes and shapes; empty bucket and null slot are pruned cleanly.
-        drop(shape_b);
-        drop(proto_b);
-        drop(shape_null);
-        boa_gc::force_collect();
-        assert!(!weak_b.is_alive());
-        assert!(root.lookup_prototype_transition(&None).is_none());
-        assert_eq!(root.prototype_transitions_count().0, 0);
+    // Collect proto_a while keeping proto_b and null alive; lookup prunes only proto_a.
+    drop(shape_a);
+    drop(proto_a);
+    collect_with(&mut heap, |v| {
+        trace_gc_into_heap(&root, v);
+        trace_gc_into_heap(&shape_b, v);
+        trace_gc_into_heap(&shape_null, v);
+        trace_gc_into_heap(&weak_a, v);
+        trace_gc_into_heap(&weak_b, v);
     });
-    handle
-        .join()
-        .expect("identity-hash forward transition test thread succeeded");
+    assert!(!weak_a.is_alive());
+    assert!(weak_b.is_alive());
+    assert_eq!(
+        root.lookup_prototype_transition(&Some(proto_b.clone()))
+            .map(|s| s.to_addr_usize()),
+        Some(shape_b.to_addr_usize())
+    );
+    assert_eq!(root.prototype_transitions_count().0, 2);
+
+    // Collect remaining prototypes and shapes; empty bucket and null slot are pruned cleanly.
+    drop(shape_b);
+    drop(proto_b);
+    drop(shape_null);
+    collect_with(&mut heap, |v| {
+        trace_gc_into_heap(&root, v);
+        trace_gc_into_heap(&weak_b, v);
+    });
+    assert!(!weak_b.is_alive());
+    assert!(root.lookup_prototype_transition(&None).is_none());
+    assert_eq!(root.prototype_transitions_count().0, 0);
+}
+
+#[test]
+fn cutover_zero_boa_gc_allocations_and_zero_fallback_heap_on_js_eval() {
+    let handle = std::thread::spawn(|| {
+        let gc_bytes_before = boa_gc::stats().bytes_allocated;
+        let fallback_before = fallback_heap_allocated_bytes();
+
+        let mut context = ContextBuilder::new()
+            .heap_options(HeapOptions {
+                zeal: GcZeal::Off,
+                move_all: false,
+                verify: true,
+            })
+            .build()
+            .expect("context build succeeds");
+
+        let result = context
+            .eval(Source::from_bytes(
+                r#"
+                class Counter {
+                    #n = 1;
+                    inc(d) { this.#n += d; return this.#n; }
+                }
+                const c = new Counter();
+                const m = new Map([[c, [1, 2, 3]]]);
+                const s = new Set([c]);
+                const wm = new WeakMap([[c, "held"]]);
+                const ws = new WeakSet([c]);
+                const wr = new WeakRef(c);
+                let finalized = 0;
+                const fr = new FinalizationRegistry(() => { finalized += 1; });
+                fr.register({});
+                let resolved = 0;
+                Promise.resolve(c.inc(40)).then(v => { resolved = v; });
+                m.get(c).length + (s.has(c) ? 1 : 0) + (wm.get(c) === "held" ? 1 : 0)
+                    + (ws.has(c) ? 1 : 0) + (wr.deref() === c ? 1 : 0);
+                "#,
+            ))
+            .expect("script eval succeeds");
+        assert_eq!(result.as_i32(), Some(7));
+        context.collect_gc();
+        context.run_jobs().expect("jobs succeed");
+        let after = context
+            .eval(Source::from_bytes("resolved * 10 + finalized"))
+            .expect("post-job eval succeeds");
+        assert_eq!(after.as_i32(), Some(411));
+        assert!(context.verify_heap().is_ok());
+
+        assert!(context.heap_stats().allocated_bytes > 0);
+        assert_eq!(boa_gc::stats().bytes_allocated, gc_bytes_before);
+        assert_eq!(fallback_heap_allocated_bytes(), fallback_before);
+    });
+    handle.join().expect("cutover allocation thread succeeded");
+}
+
+#[test]
+fn cutover_self_referential_objects_and_closure_cycles_reclaimed() {
+    let mut context = ContextBuilder::new()
+        .heap_options(HeapOptions {
+            zeal: GcZeal::Off,
+            move_all: false,
+            verify: true,
+        })
+        .build()
+        .expect("context build succeeds");
+
+    let cycle_obj = context
+        .eval(Source::from_bytes(
+            r#"
+            globalThis.holder = (function make() {
+                const a = { tag: "cycle", payload: new Array(64).fill(7) };
+                a.self = a;
+                const fn = () => a.tag;
+                a.fn = fn;
+                return a;
+            })();
+            globalThis.holder;
+            "#,
+        ))
+        .expect("cycle setup succeeds")
+        .as_object()
+        .expect("cycle is an object");
+    let weak = cycle_obj.downgrade();
+    assert!(weak.is_alive());
+    assert!(weak.upgrade().is_some());
+
+    context
+        .eval(Source::from_bytes("globalThis.holder = null;"))
+        .expect("clear global holder");
+    drop(cycle_obj);
+    let live_before = context.heap_stats().live_bytes;
+
+    context.collect_gc();
+    assert!(!weak.is_alive());
+    assert!(weak.upgrade().is_none());
+    assert!(context.heap_stats().live_bytes < live_before);
+    assert!(context.verify_heap().is_ok());
+}
+
+#[test]
+fn cutover_weakmap_external_rc_values_no_leak_on_overwrite_delete_dead_key_and_drop() {
+    let mut context = ContextBuilder::new()
+        .heap_options(HeapOptions {
+            zeal: GcZeal::Off,
+            move_all: false,
+            verify: true,
+        })
+        .build()
+        .expect("context build succeeds");
+
+    let s_overwrite = JsString::from("weakmap-overwrite-external-rc-probe-1");
+    let s_delete = JsString::from("weakmap-delete-external-rc-probe-2");
+    let s_dead_key = JsString::from("weakmap-dead-key-external-rc-probe-3");
+    let s_drop_map = JsString::from("weakmap-drop-table-external-rc-probe-4");
+    for s in [&s_overwrite, &s_delete, &s_dead_key, &s_drop_map] {
+        assert_eq!(s.refcount(), Some(1));
+    }
+
+    let global = context.global_object();
+    for (name, val) in [
+        ("sOverwrite", JsValue::from(s_overwrite.clone())),
+        ("sDelete", JsValue::from(s_delete.clone())),
+        ("sDeadKey", JsValue::from(s_dead_key.clone())),
+        ("sDropMap", JsValue::from(s_drop_map.clone())),
+    ] {
+        global
+            .set(js_string!(name), val, false, &mut context)
+            .expect("bind global probe");
+    }
+
+    // Exercise overwrite, explicit delete, dead-key reclamation, and whole-WeakMap reclamation.
+    context
+        .eval(Source::from_bytes(
+            r#"
+            globalThis.wm = new WeakMap();
+            globalThis.kLive = {};
+            wm.set(kLive, sOverwrite);
+            wm.set(kLive, sDelete);
+            wm.delete(kLive);
+            wm.set({}, sDeadKey);
+            wm.set({}, Symbol("dead-sym"));
+            wm.set({}, 123456789012345678901234567890n);
+            {
+                const ephemeral = new WeakMap();
+                ephemeral.set(kLive, sDropMap);
+            }
+            sOverwrite = null;
+            sDelete = null;
+            sDeadKey = null;
+            sDropMap = null;
+            "#,
+        ))
+        .expect("weakmap script succeeds");
+
+    context.collect_gc();
+    assert_eq!(s_overwrite.refcount(), Some(1));
+    assert_eq!(s_delete.refcount(), Some(1));
+    assert_eq!(s_dead_key.refcount(), Some(1));
+    assert_eq!(s_drop_map.refcount(), Some(1));
+    assert!(context.verify_heap().is_ok());
+}
+
+#[test]
+fn cutover_out_of_heap_weak_jsobject_clears_on_death_and_relocates_under_move_all() {
+    let mut context = ContextBuilder::new()
+        .heap_options(HeapOptions {
+            zeal: GcZeal::Off,
+            move_all: true,
+            verify: true,
+        })
+        .build()
+        .expect("context build succeeds");
+
+    let live_obj = JsObject::with_null_proto_in(context.heap_mut());
+    live_obj
+        .set(js_string!("answer"), JsValue::new(42), false, &mut context)
+        .expect("set live answer");
+    let dead_obj = JsObject::with_null_proto_in(context.heap_mut());
+
+    let weak_live = live_obj.downgrade();
+    let weak_dead = dead_obj.downgrade();
+    context
+        .global_object()
+        .set(js_string!("kept"), live_obj, false, &mut context)
+        .expect("root live_obj on global");
+    drop(dead_obj);
+
+    context.collect_gc();
+    context.collect_gc();
+    assert!(context.verify_heap().is_ok());
+
+    assert!(!weak_dead.is_alive());
+    assert!(weak_dead.upgrade().is_none());
+
+    let upgraded = weak_live.upgrade().expect("live weak object relocated");
+    let answer = upgraded
+        .get(js_string!("answer"), &mut context)
+        .expect("read relocated property");
+    assert_eq!(answer.as_i32(), Some(42));
+    let kept = context
+        .global_object()
+        .get(js_string!("kept"), &mut context)
+        .expect("read global kept")
+        .as_object()
+        .expect("kept is object");
+    assert!(JsObject::equals(&upgraded, &kept));
+}
+
+#[test]
+fn cutover_complex_script_verify_heap_clean_with_move_all_and_iterators() {
+    let mut context = ContextBuilder::new()
+        .heap_options(HeapOptions {
+            zeal: GcZeal::Off,
+            move_all: true,
+            verify: true,
+        })
+        .build()
+        .expect("context build succeeds");
+
+    let res = context
+        .eval(Source::from_bytes(
+            r#"
+            const map = new Map([[1, "a"], [2, "b"], [3, "c"]]);
+            const set = new Set([10, 20, 30]);
+            let acc = 0;
+            for (const [k] of map) { acc += k; break; }
+            for (const v of set) { acc += v; break; }
+            const wm = new WeakMap();
+            const ws = new WeakSet();
+            let live = { v: 7 };
+            wm.set(live, "ok");
+            ws.add(live);
+            const wr = new WeakRef(live);
+            let cleaned = 0;
+            const fr = new FinalizationRegistry(h => { cleaned += h; });
+            fr.register({ dead: true }, 5);
+            let promised = 0;
+            Promise.resolve(acc).then(x => { promised = x + wr.deref().v; });
+            acc;
+            "#,
+        ))
+        .expect("complex script succeeds");
+    assert_eq!(res.as_i32(), Some(11));
+    assert!(context.verify_heap().is_ok());
+
+    context.collect_gc();
+    assert!(context.verify_heap().is_ok());
+    context.run_jobs().expect("jobs succeed");
+    context.collect_gc();
+    assert!(context.verify_heap().is_ok());
+
+    let summary = context
+        .eval(Source::from_bytes(
+            "promised * 100 + cleaned * 10 + (wm.get(live) === 'ok' && ws.has(live) ? 1 : 0)",
+        ))
+        .expect("summary eval succeeds");
+    assert_eq!(summary.as_i32(), Some(1851));
 }

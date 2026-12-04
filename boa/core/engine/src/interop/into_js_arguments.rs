@@ -1,6 +1,6 @@
+use crate::object::{Ref, RefMut};
 use boa_engine::value::TryFromJs;
 use boa_engine::{Context, JsNativeError, JsObject, JsResult, JsValue, NativeObject};
-use boa_gc::{GcRef, GcRefMut};
 use std::ops::Deref;
 
 /// Create a Rust value from a JS argument. This trait is used to
@@ -256,8 +256,8 @@ impl<T: NativeObject> JsClass<T> {
     /// This does not panic if the type is wrong, as the type is checked
     /// during the construction of the `JsClass` instance.
     #[must_use]
-    pub fn borrow(&self) -> GcRef<'_, T> {
-        GcRef::map(self.inner.borrow(), |obj| obj.data())
+    pub fn borrow(&self) -> Ref<'_, T> {
+        Ref::map(self.inner.borrow(), |obj| obj.data())
     }
 
     /// Borrow a mutable reference to the class instance of type `T`.
@@ -266,8 +266,8 @@ impl<T: NativeObject> JsClass<T> {
     ///
     /// Panics if the object is currently mutably borrowed.
     #[must_use]
-    pub fn borrow_mut(&self) -> GcRefMut<'_, T> {
-        GcRefMut::map(self.inner.borrow_mut(), |obj| obj.data_mut())
+    pub fn borrow_mut(&self) -> RefMut<'_, T> {
+        RefMut::map(self.inner.borrow_mut(), |obj| obj.data_mut())
     }
 }
 

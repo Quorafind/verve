@@ -30,6 +30,7 @@ fn set_new_own_property(
     key: &PropertyKey,
     value: JsValue,
     adds: &AddCache,
+    heap: &mut boa_heap::Heap,
 ) -> bool {
     if !has_ordinary_property_methods(object.vtable()) {
         return false;
@@ -54,7 +55,7 @@ fn set_new_own_property(
     }
 
     let from = object.borrow().shape().clone();
-    object.borrow_mut().properties.insert(
+    object.borrow_mut().properties.insert_in(
         key,
         PropertyDescriptor::builder()
             .value(value)
@@ -62,6 +63,7 @@ fn set_new_own_property(
             .enumerable(true)
             .configurable(true)
             .build(),
+        heap,
     );
     adds.record(&from, key, object);
     true
@@ -144,7 +146,9 @@ fn set_by_name(
         return Ok(());
     }
     let name: PropertyKey = ic.name.clone().into();
-    if is_receiver && set_new_own_property(&object, &name, value.clone(), &ic.adds) {
+    if is_receiver
+        && set_new_own_property(&object, &name, value.clone(), &ic.adds, &mut context.heap)
+    {
         return Ok(());
     }
 

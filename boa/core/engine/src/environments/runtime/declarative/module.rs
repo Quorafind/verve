@@ -6,7 +6,7 @@ use boa_gc::{Finalize, Trace};
 use crate::{
     JsString, JsValue,
     heap::{HeapRefCell, HeapVal},
-    module::Module,
+    module::{HeapModule, Module},
 };
 
 /// Type of accessor used to access an indirect binding.
@@ -19,7 +19,7 @@ enum BindingAccessor {
 /// An indirect reference to a binding inside an environment.
 #[derive(Clone, Debug, Trace, Finalize)]
 struct IndirectBinding {
-    module: Module,
+    module: HeapModule,
     #[unsafe_ignore_trace]
     accessor: RefCell<BindingAccessor>,
 }
@@ -73,6 +73,7 @@ impl ModuleEnvironment {
         match &bindings[index as usize] {
             BindingType::Direct(v) => v.as_ref().map(HeapVal::to_js_value),
             BindingType::Indirect(IndirectBinding { module, accessor }) => {
+                let module = module.to_module();
                 let env = module.environment()?;
 
                 match &*accessor.clone().borrow() {
@@ -120,11 +121,16 @@ impl ModuleEnvironment {
     ///
     /// Panics if the binding value is out of range.
     #[track_caller]
-    pub(crate) fn set_indirect(&self, index: u32, target_module: Module, target_binding: JsString) {
+    pub(crate) fn set_indirect(
+        &self,
+        index: u32,
+        target_module: &Module,
+        target_binding: JsString,
+    ) {
         let mut bindings = self.bindings.borrow_mut();
 
         bindings[index as usize] = BindingType::Indirect(IndirectBinding {
-            module: target_module,
+            module: target_module.to_heap(),
             accessor: RefCell::new(BindingAccessor::Identifier(target_binding)),
         });
     }

@@ -3,8 +3,6 @@
 //! calls across realms, frames of generators and async functions moved off the stack, the garbage
 //! collector running in the middle of calls, and `error.stack`.
 
-use boa_gc::force_collect;
-
 use crate::{JsValue, NativeFunction, Source, js_string};
 
 use super::tests::{Mode, SHOW, context, same, same_after_jobs};
@@ -56,8 +54,8 @@ fn moved_frames_keep_their_function() {
 /// Runs `source` in `mode` in a context with `collect()`, which runs the garbage collector.
 fn run_with_collect(source: &str, mode: Mode) -> String {
     let mut context = context(mode);
-    let collect = NativeFunction::from_fn_ptr(|_, _, _| {
-        force_collect();
+    let collect = NativeFunction::from_fn_ptr(|_, _, context| {
+        context.collect_gc();
         Ok(JsValue::undefined())
     });
     context

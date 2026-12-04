@@ -35,7 +35,7 @@ use crate::{
     string::StaticJsStrings,
     symbol::JsSymbol,
     value::IntegerOrInfinity,
-    vm::{ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock, Lent},
+    vm::{ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock, HeapActiveRunnable, Lent},
 };
 use boa_ast::{
     Position, Span, Spanned, StatementList,
@@ -46,7 +46,7 @@ use boa_ast::{
     },
     scope::BindingLocatorScope,
 };
-use boa_gc::{self, Finalize, Gc, Trace, custom_trace};
+use boa_gc::{self, Finalize, Trace, custom_trace};
 use boa_interner::Sym;
 use boa_macros::js_str;
 use boa_parser::{Parser, Source};
@@ -270,7 +270,7 @@ pub struct OrdinaryFunction {
     pub(crate) home_object: Option<HeapObj>,
 
     /// The `[[ScriptOrModule]]` internal slot.
-    pub(crate) script_or_module: Option<ActiveRunnable>,
+    pub(crate) script_or_module: Option<HeapActiveRunnable>,
 
     /// The [`Realm`] the function is defined in.
     pub(crate) realm: Realm,
@@ -314,7 +314,7 @@ impl OrdinaryFunction {
             code,
             environments,
             home_object: None,
-            script_or_module,
+            script_or_module: script_or_module.map(|r| r.to_heap()),
             realm,
             fields: ThinVec::default(),
             private_methods: ThinVec::default(),
@@ -323,8 +323,8 @@ impl OrdinaryFunction {
 
     /// Returns the codeblock handle of the function.
     #[must_use]
-    pub(crate) const fn code(&self) -> &Gc<CodeBlock> {
-        self.code.as_gc()
+    pub(crate) const fn code(&self) -> &HeapBox<CodeBlock> {
+        &self.code
     }
 
     /// Returns the boxed codeblock handle of the function.
@@ -340,7 +340,7 @@ impl OrdinaryFunction {
     }
 
     /// Push a private environment to the function.
-    pub(crate) fn push_private_environment(&mut self, environment: Gc<PrivateEnvironment>) {
+    pub(crate) fn push_private_environment(&mut self, environment: HeapBox<PrivateEnvironment>) {
         self.environments.push_private(environment);
     }
 
@@ -1236,9 +1236,9 @@ pub(crate) fn function_call(
 /// or module and its realm. The code, the script or module and the realm are lent by the function
 /// and the environments are lent too, until the frame first pushes or pops one.
 pub(crate) type FunctionParts = (
-    Lent<Gc<CodeBlock>>,
+    Lent<HeapBox<CodeBlock>>,
     Lent<EnvironmentStack>,
-    Lent<Option<ActiveRunnable>>,
+    Lent<Option<HeapActiveRunnable>>,
     Lent<Realm>,
 );
 
@@ -1276,7 +1276,7 @@ pub(crate) unsafe fn lend_function_parts(function: &OrdinaryFunction) -> Functio
 /// The parts of a frame for a call of `function`, which the frame owns.
 pub(crate) fn own_function_parts(function: &OrdinaryFunction) -> FunctionParts {
     (
-        Lent::owned(function.code.to_gc()),
+        Lent::owned(function.code.clone()),
         Lent::owned(function.environments.clone()),
         Lent::owned(function.script_or_module.clone()),
         Lent::owned(function.realm.clone()),

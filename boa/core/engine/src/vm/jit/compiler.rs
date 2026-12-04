@@ -861,8 +861,8 @@ impl Translator<'_> {
         }
         self.b.ins().brif(is_pointer, pointer, &[], fast, &[]);
 
-        // An object is dropped inline: one reference fewer. (Compiled code never runs while
-        // the collector drops, when a drop must not count.) Other pointers by `jit_store`.
+        // An object is dropped inline when its global-slot refcount stays > 1; the last
+        // reference goes through `jit_store` so `RawGlobalSlot::dec_ref` clears the slot to HOLE.
         self.b.switch_to_block(pointer);
         let top = self.b.ins().ushr_imm_s(old, 48);
         let is_object = self
@@ -873,6 +873,13 @@ impl Translator<'_> {
         self.b.switch_to_block(object);
         let address = self.b.ins().band_imm_s(old, bits::POINTER_MASK);
         let references = self.b.ins().load(I32, MemFlagsData::trusted(), address, 0);
+        let last = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, references, 1);
+        let dec = self.b.create_block();
+        self.b.ins().brif(last, slow, &[], dec, &[]);
+        self.b.switch_to_block(dec);
         let fewer = self.b.ins().iadd_imm_s(references, -1);
         self.b
             .ins()
@@ -1569,8 +1576,8 @@ impl Translator<'_> {
         self.b.ins().brif(is_pointer, yes, &[], no, &[]);
     }
 
-    /// The address of the object `value` holds, or `miss` if it holds none. Leaves the builder
-    /// in a new block.
+    /// The cell address of the object `value` holds, or `miss` if it holds none. Leaves the
+    /// builder in a new block.
     fn object_address(&mut self, value: Value, miss: Block) -> Value {
         let top = self.b.ins().ushr_imm_s(value, 48);
         let is_object = self
@@ -1580,7 +1587,9 @@ impl Translator<'_> {
         let object = self.b.create_block();
         self.b.ins().brif(is_object, object, &[], miss, &[]);
         self.b.switch_to_block(object);
-        self.b.ins().band_imm_s(value, bits::POINTER_MASK)
+        let slot = self.b.ins().band_imm_s(value, bits::POINTER_MASK);
+        let raw = self.load_at(I64, slot, 8);
+        self.b.ins().band_imm_s(raw, bits::POINTER_MASK)
     }
 
     fn load_at(&mut self, ty: cranelift_codegen::ir::Type, address: Value, offset: i32) -> Value {
@@ -1675,12 +1684,8 @@ impl Translator<'_> {
             self.b.switch_to_block(readable);
             let slot = self.cached_slot(layout, address, site, miss);
             let property = self.load_at(I64, slot, 0);
-            let pointer = self.b.create_block();
             let store = self.b.create_block();
-            self.branch_pointer(property, pointer, store);
-            self.b.switch_to_block(pointer);
-            self.count_reference(property, miss);
-            self.b.ins().jump(store, &[]);
+            self.branch_pointer(property, miss, store);
             self.b.switch_to_block(store);
             self.store(dst, property);
             self.b.ins().jump(done, &[]);
@@ -1927,7 +1932,6 @@ impl Translator<'_> {
             self.b.ins().jump(store, &[BlockArg::Value(boxed)]);
             self.b.switch_to_block(value);
             let element = self.load_at(I64, element, 0);
-            let pointer = self.b.create_block();
             let top = self.b.ins().ushr_imm_s(element, 50);
             let is_pointer = self
                 .b
@@ -1935,10 +1939,7 @@ impl Translator<'_> {
                 .icmp_imm_s(IntCC::Equal, top, bits::POINTER_TOP14);
             self.b
                 .ins()
-                .brif(is_pointer, pointer, &[], store, &[BlockArg::Value(element)]);
-            self.b.switch_to_block(pointer);
-            self.count_reference(element, miss);
-            self.b.ins().jump(store, &[BlockArg::Value(element)]);
+                .brif(is_pointer, miss, &[], store, &[BlockArg::Value(element)]);
             self.b.switch_to_block(store);
             let result = self.b.block_params(store)[0];
             self.store(dst, result);
@@ -2053,61 +2054,17 @@ impl Translator<'_> {
         self.b.switch_to_block(done);
     }
 
-    /// Replaces the value at `slot` with `new`, as `*slot = new.clone()` does, when the old
-    /// value owns nothing or is an object and the new one owns nothing or is an object whose
-    /// count can grow; `miss`, having changed nothing, otherwise. Leaves the builder in a new
-    /// block.
+    /// Replaces the value at `slot` with `new`, as `*slot = HeapVal::from_js_value(new)` does,
+    /// when neither the old nor the new value holds a pointer; `miss`, having changed nothing,
+    /// otherwise. Leaves the builder in a new block.
     fn replace_value(&mut self, slot: Value, new: Value, miss: Block) {
         let old = self.load_at(I64, slot, 0);
-        let old_pointer = self.b.create_block();
-        let old_checked = self.b.create_block();
-        self.b.append_block_param(old_checked, I8);
-        let no = self.b.ins().iconst(I8, 0);
-        let top = self.b.ins().ushr_imm_s(old, 50);
-        let is_pointer = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::Equal, top, bits::POINTER_TOP14);
-        self.b.ins().brif(
-            is_pointer,
-            old_pointer,
-            &[],
-            old_checked,
-            &[BlockArg::Value(no)],
-        );
-        self.b.switch_to_block(old_pointer);
-        let top = self.b.ins().ushr_imm_s(old, 48);
-        let is_object = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::Equal, top, bits::TOP16_OBJECT);
-        let yes = self.b.ins().iconst(I8, 1);
-        self.b
-            .ins()
-            .brif(is_object, old_checked, &[BlockArg::Value(yes)], miss, &[]);
-        self.b.switch_to_block(old_checked);
-        let old_is_object = self.b.block_params(old_checked)[0];
-        let new_pointer = self.b.create_block();
+        let check_new = self.b.create_block();
+        self.branch_pointer(old, miss, check_new);
+        self.b.switch_to_block(check_new);
         let write = self.b.create_block();
-        self.branch_pointer(new, new_pointer, write);
-        self.b.switch_to_block(new_pointer);
-        self.count_reference(new, miss);
-        self.b.ins().jump(write, &[]);
+        self.branch_pointer(new, miss, write);
         self.b.switch_to_block(write);
-        let drop_old = self.b.create_block();
-        let written = self.b.create_block();
-        self.b
-            .ins()
-            .brif(old_is_object, drop_old, &[], written, &[]);
-        self.b.switch_to_block(drop_old);
-        let old_address = self.b.ins().band_imm_s(old, bits::POINTER_MASK);
-        let references = self.load_at(I32, old_address, 0);
-        let fewer = self.b.ins().iadd_imm_s(references, -1);
-        self.b
-            .ins()
-            .store(MemFlagsData::trusted(), fewer, old_address, 0);
-        self.b.ins().jump(written, &[]);
-        self.b.switch_to_block(written);
         self.b.ins().store(MemFlagsData::trusted(), new, slot, 0);
     }
 
@@ -2407,19 +2364,14 @@ impl Translator<'_> {
     fn compared_by_identity(&mut self, value: Value) -> Value {
         let top = self.b.ins().ushr_imm_s(value, 48);
         let mut result = None;
-        for tag in [
-            bits::TOP16_BOOLEAN,
-            bits::TOP16_OTHER,
-            bits::TOP16_OBJECT,
-            bits::TOP16_SYMBOL,
-        ] {
+        for tag in [bits::TOP16_BOOLEAN, bits::TOP16_OTHER, bits::TOP16_SYMBOL] {
             let is = self.b.ins().icmp_imm_s(IntCC::Equal, top, tag);
             result = Some(match result {
                 Some(previous) => self.b.ins().bor(previous, is),
                 None => is,
             });
         }
-        result.expect("four tags")
+        result.expect("three tags")
     }
 
     /// `Inc`/`Dec` on an int that does not overflow: `src` keeps its value, `dst` gets the new

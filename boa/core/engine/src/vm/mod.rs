@@ -11,7 +11,7 @@ use crate::{
     object::JsFunction,
     object::shape::{WeakShape, slot::Slot},
     realm::Realm,
-    script::Script,
+    script::{HeapScript, Script},
     vm::opcode::{OPCODE_HANDLERS, OPCODE_HANDLERS_BUDGET},
     vm::shadow_stack::ErrorStack,
 };
@@ -207,12 +207,6 @@ impl Stack {
         Self {
             stack: Vec::with_capacity(capacity),
         }
-    }
-
-    /// Returns the active stack values slice for exact GC root scanning.
-    #[inline]
-    pub(crate) fn as_slice(&self) -> &[JsValue] {
-        &self.stack
     }
 
     /// Get a register value by index, relative to the given frame's `rp`.
@@ -489,6 +483,16 @@ unsafe impl Trace for ActiveRunnable {
 }
 
 impl ActiveRunnable {
+    /// Converts this rooted runnable into an unrooted in-heap [`HeapActiveRunnable`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_heap(&self) -> HeapActiveRunnable {
+        match self {
+            Self::Script(script) => HeapActiveRunnable::Script(script.to_heap()),
+            Self::Module(module) => HeapActiveRunnable::Module(module.to_heap()),
+        }
+    }
+
     /// Gets the path of the runnable, if it has one.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
@@ -499,13 +503,31 @@ impl ActiveRunnable {
     }
 }
 
+/// Unrooted in-heap representation of [`ActiveRunnable`].
+#[derive(Debug, Clone, Trace, Finalize)]
+pub(crate) enum HeapActiveRunnable {
+    Script(HeapScript),
+    Module(crate::module::HeapModule),
+}
+
+impl HeapActiveRunnable {
+    /// Upgrades this in-heap runnable into a rooted [`ActiveRunnable`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_active_runnable(&self) -> ActiveRunnable {
+        match self {
+            Self::Script(script) => ActiveRunnable::Script(script.to_script()),
+            Self::Module(module) => ActiveRunnable::Module(module.to_module()),
+        }
+    }
+}
+
 impl Vm {
     /// Creates a new virtual machine in `heap`.
     pub(crate) fn new_in(realm: Realm, heap: &mut boa_heap::Heap) -> Self {
         let mut frames = Vec::with_capacity(16);
         frames.push(CallFrame::new(
-            crate::heap::HeapBox::new_in(CodeBlock::new(JsString::default(), 0, true), heap)
-                .into_gc(),
+            crate::heap::HeapBox::new_in(CodeBlock::new(JsString::default(), 0, true), heap),
             None,
             EnvironmentStack::new(),
             realm,
@@ -1110,7 +1132,11 @@ impl Context {
                 },
                 opcode,
             ) {
-                ControlFlow::Continue(()) => {}
+                ControlFlow::Continue(()) => {
+                    if self.heap.should_collect() {
+                        self.collect_heap();
+                    }
+                }
                 ControlFlow::Break(value) => return value,
             }
 
@@ -1162,6 +1188,9 @@ impl Context {
                 opcode,
             ) {
                 ControlFlow::Continue(()) => {
+                    if self.heap.should_collect() {
+                        self.collect_heap();
+                    }
                     #[cfg(feature = "jit")]
                     if self.vm.jit.pending
                         && let Some(value) = self.jit_poll()

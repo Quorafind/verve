@@ -219,9 +219,9 @@ impl<T: NativeObject> JsData for HeapObj<T> {}
 
 impl<T: NativeObject> JsData for HeapWeakObj<T> {}
 
-impl<T: Trace + ?Sized + 'static> JsData for HeapBox<T> {}
+impl<T: Trace + 'static> JsData for HeapBox<T> {}
 
-impl<T: Trace + ?Sized + 'static> JsData for HeapWeakBox<T> {}
+impl<T: Trace + 'static> JsData for HeapWeakBox<T> {}
 
 impl<T: ?Sized + 'static> JsData for HeapRefCell<T> {}
 

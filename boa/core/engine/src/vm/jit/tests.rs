@@ -102,9 +102,11 @@ fn tag_bits_match_the_engine() {
     assert_eq!(JsValue::null().raw_bits(), bits::OTHER as u64);
     assert_eq!(JsValue::undefined().raw_bits(), bits::UNDEFINED as u64);
     assert_eq!(JsValue::nan().raw_bits(), bits::CANONICAL_NAN as u64);
-    let object = JsValue::from(crate::JsObject::with_null_proto());
+    let mut heap = boa_heap::Heap::new();
+    let object = JsValue::from(crate::JsObject::with_null_proto_in(&mut heap));
     assert_eq!(object.raw_bits() >> 48, bits::TOP16_OBJECT as u64);
     assert_eq!(object.raw_bits() >> 50, bits::POINTER_TOP14 as u64);
+    drop(object);
     let string = JsValue::from(js_string!("s"));
     assert_eq!(string.raw_bits() >> 50, bits::POINTER_TOP14 as u64);
     let symbol = JsValue::from(crate::JsSymbol::new(None).expect("a symbol"));
@@ -417,8 +419,8 @@ fn garbage_collection_during_compiled_code() {
             .register_global_callable(
                 js_string!("gc"),
                 0,
-                NativeFunction::from_fn_ptr(|_, _, _| {
-                    boa_gc::force_collect();
+                NativeFunction::from_fn_ptr(|_, _, context| {
+                    context.collect_gc();
                     COLLECTIONS.fetch_add(1, Ordering::Relaxed);
                     Ok(JsValue::undefined())
                 }),
@@ -796,7 +798,7 @@ fn compile_limits_hold_and_code_is_given_back() {
     let before = context.jit_stats();
     assert!(before.live_functions >= 1, "{before:?}");
     assert_eq!(before.code_bytes % 4096, 0);
-    boa_gc::force_collect();
+    context.collect_gc();
     let after = context.jit_stats();
     assert!(
         after.live_functions < before.live_functions,
@@ -992,8 +994,8 @@ fn garbage_collection_during_nested_calls() {
             .register_global_callable(
                 js_string!("gc"),
                 0,
-                NativeFunction::from_fn_ptr(|_, _, _| {
-                    boa_gc::force_collect();
+                NativeFunction::from_fn_ptr(|_, _, context| {
+                    context.collect_gc();
                     COLLECTIONS.fetch_add(1, Ordering::Relaxed);
                     Ok(JsValue::undefined())
                 }),
@@ -1095,8 +1097,8 @@ fn property_caches_survive_collections() {
             .register_global_callable(
                 js_string!("gc"),
                 0,
-                NativeFunction::from_fn_ptr(|_, _, _| {
-                    boa_gc::force_collect();
+                NativeFunction::from_fn_ptr(|_, _, context| {
+                    context.collect_gc();
                     Ok(JsValue::undefined())
                 }),
             )
@@ -1131,8 +1133,8 @@ fn collections_invalidate_property_caches() {
         .register_global_callable(
             js_string!("gc"),
             0,
-            NativeFunction::from_fn_ptr(|_, _, _| {
-                boa_gc::force_collect();
+            NativeFunction::from_fn_ptr(|_, _, context| {
+                context.collect_gc();
                 Ok(JsValue::undefined())
             }),
         )

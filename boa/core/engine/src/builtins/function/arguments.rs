@@ -14,7 +14,7 @@ use crate::{
     property::{DescriptorKind, PropertyDescriptor, PropertyKey},
 };
 use boa_ast::{function::FormalParameterList, operations::bound_names, scope::Scope};
-use boa_gc::{Finalize, Gc, Trace};
+use boa_gc::{Finalize, Trace};
 use boa_interner::Interner;
 use rustc_hash::FxHashMap;
 use thin_vec::{ThinVec, thin_vec};
@@ -219,7 +219,7 @@ impl MappedArguments {
         func: &JsObject,
         binding_indices: &[Option<u32>],
         arguments_list: &[JsValue],
-        env: &Gc<DeclarativeEnvironment>,
+        env: &HeapBox<DeclarativeEnvironment>,
         realm: &crate::realm::Realm,
         heap: &mut boa_heap::Heap,
     ) -> JsObject {
@@ -239,7 +239,7 @@ impl MappedArguments {
         let range = binding_indices.len().min(len);
         let map = MappedArguments {
             binding_indices: binding_indices[..range].to_vec(),
-            environment: HeapBox::from_gc(env.clone()),
+            environment: env.clone(),
         };
 
         // %Array.prototype.values%

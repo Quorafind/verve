@@ -324,8 +324,7 @@ impl Eval {
 
         compiler.compile_statement_list(body.statements(), true, false);
 
-        let code_block =
-            crate::heap::HeapBox::new_in(compiler.finish(), &mut context.heap).into_gc();
+        let code_block = crate::heap::HeapBox::new_in(compiler.finish(), &mut context.heap);
 
         // Strict calls don't need extensions, since all strict eval calls push a new
         // function environment before evaluating.

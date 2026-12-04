@@ -193,6 +193,19 @@ impl<T: Default> Default for Object<T> {
     }
 }
 
+impl<T: Default> Object<T> {
+    /// Creates a default [`Object<T>`] whose property map shape is allocated in `heap`.
+    #[must_use]
+    pub(crate) fn default_in(heap: &mut boa_heap::Heap) -> Self {
+        Self {
+            properties: PropertyMap::default_in(heap),
+            extensible: true,
+            private_elements: ThinVec::new(),
+            data: ObjectData::default(),
+        }
+    }
+}
+
 /// A Private Name.
 #[derive(Clone, Debug, PartialEq, Eq, Trace, Finalize)]
 pub struct PrivateName {
@@ -304,8 +317,7 @@ impl<T: ?Sized> Object<T> {
     /// [spec]: https://tc39.es/ecma262/#sec-invariants-of-the-essential-internal-methods
     #[track_caller]
     pub fn set_prototype<O: Into<JsPrototype>>(&mut self, prototype: O) -> bool {
-        let mut heap = boa_heap::Heap::new();
-        self.set_prototype_in(prototype, &mut heap)
+        with_fallback_heap(|heap| self.set_prototype_in(prototype, heap))
     }
 
     /// Sets the prototype instance of the object, allocating any new shape in `heap`.
@@ -350,8 +362,7 @@ impl<T: ?Sized> Object<T> {
         K: Into<PropertyKey>,
         P: Into<PropertyDescriptor>,
     {
-        let mut heap = boa_heap::Heap::new();
-        self.insert_in(key, property, &mut heap)
+        with_fallback_heap(|heap| self.insert_in(key, property, heap))
     }
 
     /// Inserts a field in the object `properties` using `heap` without checking if it's writable.
@@ -510,8 +521,7 @@ impl<'realm> FunctionObjectBuilder<'realm> {
     /// Build the function object.
     #[must_use]
     pub fn build(self) -> JsFunction {
-        let mut heap = boa_heap::Heap::new();
-        self.build_in(&mut heap)
+        with_fallback_heap(|heap| self.build_in(heap))
     }
 
     /// Build the function object in `heap`.

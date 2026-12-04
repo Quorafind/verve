@@ -8,11 +8,12 @@
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/WeakSet
 
 use crate::{
-    Context, JsArgs, JsResult, JsString, JsValue,
+    Context, JsArgs, JsData, JsResult, JsString, JsValue,
     builtins::{BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+    heap::{HeapWeakMap, RawValue},
     js_error, js_string,
-    object::{ErasedVTableObject, JsObject, internal_methods::get_prototype_from_constructor},
+    object::{JsObject, TracedWeakMap, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
@@ -22,7 +23,34 @@ use boa_gc::{Finalize, Trace};
 
 use super::iterable::IteratorHint;
 
-pub(crate) type NativeWeakSet = boa_gc::WeakMap<ErasedVTableObject, ()>;
+#[derive(Debug, Trace, Finalize, JsData)]
+pub(crate) struct NativeWeakSet(TracedWeakMap);
+
+impl NativeWeakSet {
+    pub(crate) fn new() -> Self {
+        Self(TracedWeakMap(HeapWeakMap::new()))
+    }
+
+    fn contains_key(&self, key: &JsObject) -> bool {
+        self.0
+            .0
+            .contains_key_hashed(key.cell_ptr(), key.identity_hash())
+    }
+
+    fn insert(&mut self, key: &JsObject) {
+        let _ = self
+            .0
+            .0
+            .insert_hashed(key.cell_ptr(), key.identity_hash(), RawValue::TRUE);
+    }
+
+    fn remove(&mut self, key: &JsObject) -> bool {
+        self.0
+            .0
+            .remove_hashed(key.cell_ptr(), key.identity_hash())
+            .is_some()
+    }
+}
 
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct WeakSet;
@@ -161,14 +189,14 @@ impl WeakSet {
 
         // 4. Let entries be the List that is S.[[WeakSetData]].
         // 5. For each element e of entries, do
-        if set.contains_key(value.inner()) {
+        if set.contains_key(&value) {
             // a. If e is not empty and SameValue(e, value) is true, then
             // i. Return S.
             return Ok(this.clone());
         }
 
         // 6. Append value as the last element of entries.
-        set.insert(value.inner(), ());
+        set.insert(&value);
 
         // 7. Return S.
         Ok(this.clone())
@@ -213,7 +241,7 @@ impl WeakSet {
         // i. Replace the element of entries whose value is e with an element whose value is empty.
         // ii. Return true.
         // 6. Return false.
-        Ok(set.remove(value.inner()).into())
+        Ok(set.remove(&value).into())
     }
 
     /// `WeakSet.prototype.has( value )`
@@ -252,7 +280,7 @@ impl WeakSet {
         // 5. For each element e of entries, do
         // a. If e is not empty and SameValue(e, value) is true, return true.
         // 6. Return false.
-        Ok(set.contains_key(value.inner()).into())
+        Ok(set.contains_key(&value).into())
     }
 }
 
