@@ -27,9 +27,9 @@ use super::{Error, ErrorKind};
 pub(crate) struct AggregateError;
 
 impl IntrinsicObject for AggregateError {
-    fn init(realm: &Realm) {
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
         let attribute = Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE;
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .prototype(realm.intrinsics().constructors().error().constructor())
             .inherits(Some(realm.intrinsics().constructors().error().prototype()))
             .property(js_string!("name"), Self::NAME, attribute)
@@ -85,10 +85,12 @@ impl BuiltInConstructor for AggregateError {
             StandardConstructors::aggregate_error,
             context,
         )?;
-        let o = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let err = Error::with_caller_position(ErrorKind::Aggregate, context);
+        let o = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
-            Error::with_caller_position(ErrorKind::Aggregate, context),
+            err,
+            &mut context.heap,
         )
         .upcast();
 

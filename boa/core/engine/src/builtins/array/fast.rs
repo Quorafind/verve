@@ -281,7 +281,7 @@ impl Array {
     pub(crate) fn concat_dense(
         this: &JsValue,
         args: &[JsValue],
-        context: &Context,
+        context: &mut Context,
     ) -> Option<JsObject> {
         let this_obj = this.as_object()?;
         let array_shape = context
@@ -375,10 +375,17 @@ impl Array {
 
         Some(
             context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .array()
-                .create_with_indexed_properties(Array, vec![JsValue::new(cap)], indexed),
+                .create_with_indexed_properties_in(
+                    Array,
+                    vec![JsValue::new(cap)],
+                    indexed,
+                    &mut context.heap,
+                ),
         )
     }
 
@@ -387,7 +394,7 @@ impl Array {
         o: &JsObject,
         start: u64,
         end: u64,
-        context: &Context,
+        context: &mut Context,
     ) -> Option<JsObject> {
         let (borrowed, elements) = Self::plain_dense_array_like(o, context)?;
         if o.is_array() {
@@ -426,10 +433,17 @@ impl Array {
         drop(borrowed);
         Some(
             context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .array()
-                .create_with_indexed_properties(Array, vec![JsValue::new(count)], indexed),
+                .create_with_indexed_properties_in(
+                    Array,
+                    vec![JsValue::new(count)],
+                    indexed,
+                    &mut context.heap,
+                ),
         )
     }
 }

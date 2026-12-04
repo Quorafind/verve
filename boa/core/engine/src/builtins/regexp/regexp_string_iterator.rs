@@ -40,8 +40,8 @@ pub(crate) struct RegExpStringIterator {
 }
 
 impl IntrinsicObject for RegExpStringIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(realm.intrinsics().constructors().iterator().prototype())
             .static_method(Self::next, js_string!("next"), 0)
             .static_property(
@@ -94,14 +94,15 @@ impl RegExpStringIterator {
 
         // 5. Return ! CreateIteratorFromClosure(closure, "%RegExpStringIteratorPrototype%", %RegExpStringIteratorPrototype%).
 
-        let regexp_string_iterator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let regexp_string_iterator = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context
                 .intrinsics()
                 .objects()
                 .iterator_prototypes()
                 .regexp_string(),
             Self::new(matcher, string, global, unicode),
+            &mut context.heap,
         );
 
         regexp_string_iterator.into()

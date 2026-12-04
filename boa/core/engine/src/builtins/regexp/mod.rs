@@ -98,44 +98,44 @@ impl RegExp {
 }
 
 impl IntrinsicObject for RegExp {
-    fn init(realm: &Realm) {
-        let get_species = BuiltInBuilder::callable(realm, Self::get_species)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let get_species = BuiltInBuilder::callable(realm, heap, Self::get_species)
             .name(js_string!("get [Symbol.species]"))
             .build();
 
         let flag_attributes = Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE;
 
-        let get_has_indices = BuiltInBuilder::callable(realm, Self::get_has_indices)
+        let get_has_indices = BuiltInBuilder::callable(realm, heap, Self::get_has_indices)
             .name(js_string!("get hasIndices"))
             .build();
-        let get_global = BuiltInBuilder::callable(realm, Self::get_global)
+        let get_global = BuiltInBuilder::callable(realm, heap, Self::get_global)
             .name(js_string!("get global"))
             .build();
-        let get_ignore_case = BuiltInBuilder::callable(realm, Self::get_ignore_case)
+        let get_ignore_case = BuiltInBuilder::callable(realm, heap, Self::get_ignore_case)
             .name(js_string!("get ignoreCase"))
             .build();
-        let get_multiline = BuiltInBuilder::callable(realm, Self::get_multiline)
+        let get_multiline = BuiltInBuilder::callable(realm, heap, Self::get_multiline)
             .name(js_string!("get multiline"))
             .build();
-        let get_dot_all = BuiltInBuilder::callable(realm, Self::get_dot_all)
+        let get_dot_all = BuiltInBuilder::callable(realm, heap, Self::get_dot_all)
             .name(js_string!("get dotAll"))
             .build();
-        let get_unicode = BuiltInBuilder::callable(realm, Self::get_unicode)
+        let get_unicode = BuiltInBuilder::callable(realm, heap, Self::get_unicode)
             .name(js_string!("get unicode"))
             .build();
-        let get_unicode_sets = BuiltInBuilder::callable(realm, Self::get_unicode_sets)
+        let get_unicode_sets = BuiltInBuilder::callable(realm, heap, Self::get_unicode_sets)
             .name(js_string!("get unicodeSets"))
             .build();
-        let get_sticky = BuiltInBuilder::callable(realm, Self::get_sticky)
+        let get_sticky = BuiltInBuilder::callable(realm, heap, Self::get_sticky)
             .name(js_string!("get sticky"))
             .build();
-        let get_flags = BuiltInBuilder::callable(realm, Self::get_flags)
+        let get_flags = BuiltInBuilder::callable(realm, heap, Self::get_flags)
             .name(js_string!("get flags"))
             .build();
-        let get_source = BuiltInBuilder::callable(realm, Self::get_source)
+        let get_source = BuiltInBuilder::callable(realm, heap, Self::get_source)
             .name(js_string!("get source"))
             .build();
-        let regexp = BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        let regexp = BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_method(Self::escape, js_string!("escape"), 1)
             .static_accessor(
                 JsSymbol::species(),
@@ -471,13 +471,15 @@ impl RegExp {
                 .regexp_without_proto()
                 .clone();
             template.set_prototype(prototype);
-            template.create(regexp, vec![0.into()])
+            template.create_in(regexp, vec![0.into()], &mut context.heap)
         } else {
             context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .regexp()
-                .create(regexp, vec![0.into()])
+                .create_in(regexp, vec![0.into()], &mut context.heap)
         };
 
         // 23. Return obj.
@@ -1391,8 +1393,8 @@ impl RegExp {
         }
 
         // a. Let groups be OrdinaryObjectCreate(null).
-        let groups = JsObject::with_null_proto();
-        let group_names = has_indices.then(JsObject::with_null_proto);
+        let groups = JsObject::with_null_proto_in(&mut context.heap);
+        let group_names = has_indices.then(|| JsObject::with_null_proto_in(&mut context.heap));
 
         // e. If the ith capture of R was defined with a GroupName, then
         // i. Let s be the CapturingGroupName of that GroupName.

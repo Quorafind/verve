@@ -3,14 +3,22 @@
 #![forbid(unsafe_code)]
 
 use core::mem::size_of;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::builtins::OrdinaryObject;
+use crate::context::intrinsics::Intrinsics;
+use crate::context::{ContextBuilder, DefaultHooks, HostHooks};
 use crate::heap::{
-    FacadeObject, FacadeValue, HeapValue, ManagedCell, Member, Trace, Value, ValueTag, Visitor,
+    FacadeObject, FacadeValue, Heap, HeapValue, ManagedCell, Member, Trace, Value, ValueTag,
+    Visitor,
 };
+use crate::object::internal_methods::ORDINARY_INTERNAL_METHODS;
+use crate::object::{FunctionObjectBuilder, JsObject, Object};
 use crate::vm::{GcZeal, HeapOptions};
-use crate::{Context, Source};
+use crate::{Context, JsValue, NativeFunction, Source, js_string};
 
 struct DropFlag(Arc<AtomicUsize>);
 
@@ -292,4 +300,239 @@ fn facade_value_and_object_8byte_nan_boxed_roundtrip_and_refcount() {
     drop(reused);
     context.collect_heap();
     assert_eq!(drops.load(Ordering::Relaxed), 2);
+}
+
+struct HeapInitProbeHooks {
+    global_object_calls: Rc<Cell<usize>>,
+    global_this_calls: Rc<Cell<usize>>,
+    saw_verify_on_gc: Rc<Cell<bool>>,
+}
+
+impl HostHooks for HeapInitProbeHooks {
+    fn create_global_object_in(&self, intrinsics: &Intrinsics, heap: &mut Heap) -> JsObject {
+        self.global_object_calls
+            .set(self.global_object_calls.get() + 1);
+        self.saw_verify_on_gc.set(heap.verify_on_gc());
+        // Collect directly on the heap handed to `Realm::create_in` to prove it is the
+        // same initialized heap that later moves into `Context`.
+        heap.collect_with_verify(&[]);
+        JsObject::with_object_proto_in(intrinsics.constructors().object().prototype(), heap)
+    }
+
+    fn create_global_this_in(
+        &self,
+        _intrinsics: &Intrinsics,
+        _heap: &mut Heap,
+    ) -> Option<JsObject> {
+        self.global_this_calls.set(self.global_this_calls.get() + 1);
+        None
+    }
+}
+
+#[test]
+fn context_builder_initializes_heap_before_realm_with_verify_option() {
+    let global_object_calls = Rc::new(Cell::new(0));
+    let global_this_calls = Rc::new(Cell::new(0));
+    let saw_verify_on_gc = Rc::new(Cell::new(false));
+    let hooks = Rc::new(HeapInitProbeHooks {
+        global_object_calls: Rc::clone(&global_object_calls),
+        global_this_calls: Rc::clone(&global_this_calls),
+        saw_verify_on_gc: Rc::clone(&saw_verify_on_gc),
+    });
+
+    let mut context = ContextBuilder::new()
+        .host_hooks(hooks)
+        .heap_options(HeapOptions {
+            zeal: GcZeal::Off,
+            move_all: false,
+            verify: true,
+        })
+        .build()
+        .expect("ContextBuilder::build should succeed");
+
+    assert_eq!(global_object_calls.get(), 1);
+    assert_eq!(global_this_calls.get(), 1);
+    assert!(saw_verify_on_gc.get());
+    assert!(context.heap().verify_on_gc());
+    assert_eq!(context.heap_stats().collections, 1);
+    assert!(context.verify_heap().is_ok());
+
+    let val = context
+        .eval(Source::from_bytes("1 + 2"))
+        .expect("eval should succeed in initialized realm");
+    assert_eq!(val.as_i32(), Some(3));
+}
+
+#[test]
+fn context_create_realm_uses_realm_create_in_and_isolates_realms() {
+    let global_object_calls = Rc::new(Cell::new(0));
+    let global_this_calls = Rc::new(Cell::new(0));
+    let saw_verify_on_gc = Rc::new(Cell::new(false));
+    let hooks = Rc::new(HeapInitProbeHooks {
+        global_object_calls: Rc::clone(&global_object_calls),
+        global_this_calls: Rc::clone(&global_this_calls),
+        saw_verify_on_gc: Rc::clone(&saw_verify_on_gc),
+    });
+
+    let mut context = ContextBuilder::new()
+        .host_hooks(hooks)
+        .heap_options(HeapOptions {
+            zeal: GcZeal::Off,
+            move_all: false,
+            verify: true,
+        })
+        .build()
+        .expect("initial context build succeeds");
+
+    context
+        .eval(Source::from_bytes(
+            "globalThis.realmTag = 'first'; globalThis.onlyFirst = 123;",
+        ))
+        .expect("first realm setup succeeds");
+    let first_proto = context.intrinsics().constructors().object().prototype();
+
+    let second = context.create_realm().expect("create_realm succeeds");
+    assert_eq!(global_object_calls.get(), 2);
+    assert_eq!(global_this_calls.get(), 2);
+    assert_eq!(context.heap_stats().collections, 2);
+
+    let first = context.enter_realm(second);
+    let second_proto = context.intrinsics().constructors().object().prototype();
+    assert!(!JsObject::equals(&first_proto, &second_proto));
+
+    let isolated = context
+        .eval(Source::from_bytes(
+            "globalThis.realmTag = 'second'; typeof globalThis.onlyFirst === 'undefined'",
+        ))
+        .expect("second realm eval succeeds");
+    assert_eq!(isolated.as_boolean(), Some(true));
+
+    let _second = context.enter_realm(first);
+    let first_check = context
+        .eval(Source::from_bytes(
+            "globalThis.realmTag === 'first' && globalThis.onlyFirst === 123",
+        ))
+        .expect("first realm stays intact");
+    assert_eq!(first_check.as_boolean(), Some(true));
+}
+
+#[test]
+fn context_collect_gc_reclaims_both_boa_heap_and_boa_gc_objects() {
+    let handle = std::thread::spawn(|| {
+        boa_gc::set_zeal(GcZeal::Off);
+        let heap_drops = Arc::new(AtomicUsize::new(0));
+        let mut context = ContextBuilder::new()
+            .heap_options(HeapOptions {
+                zeal: GcZeal::Off,
+                move_all: false,
+                verify: true,
+            })
+            .build()
+            .expect("context build succeeds");
+
+        let heap_cell_ptr = context.scope(|context, scope| {
+            let cell = context.alloc_managed(scope, EngineCell::new(99, &heap_drops));
+            cell.cell_ptr()
+        });
+
+        let gc_drop_probe: Rc<str> = Rc::from("boa-gc-drop-probe");
+        let gc_holder = boa_gc::Gc::new(Rc::clone(&gc_drop_probe));
+        assert_eq!(Rc::strong_count(&gc_drop_probe), 2);
+
+        let cycle = JsObject::with_null_proto_in(context.heap_mut());
+        cycle
+            .set(js_string!("self"), cycle.clone(), false, &mut context)
+            .expect("self property assignment succeeds");
+        let weak_cycle = cycle.downgrade();
+
+        drop(gc_holder);
+        drop(cycle);
+
+        assert_eq!(heap_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(Rc::strong_count(&gc_drop_probe), 2);
+        assert!(weak_cycle.is_alive());
+
+        context.collect_gc();
+
+        assert_eq!(heap_drops.load(Ordering::Relaxed), 1);
+        assert!(!context.heap().is_live(heap_cell_ptr));
+        assert_eq!(Rc::strong_count(&gc_drop_probe), 1);
+        assert!(!weak_cycle.is_alive());
+        assert!(context.verify_heap().is_ok());
+    });
+    handle.join().expect("collect_gc test thread succeeded");
+}
+
+#[test]
+fn explicit_heap_object_constructors_and_default_hooks_work() {
+    let mut context = Context::default();
+    let obj_proto = context.intrinsics().constructors().object().prototype();
+
+    let null_obj = JsObject::with_null_proto_in(context.heap_mut());
+    assert!(null_obj.is_ordinary());
+    assert!(null_obj.prototype().is_none());
+
+    let ordinary = JsObject::with_object_proto_in(obj_proto.clone(), context.heap_mut());
+    assert!(ordinary.is_ordinary());
+    assert_eq!(ordinary.prototype(), Some(obj_proto.clone()));
+
+    let with_data =
+        JsObject::from_proto_and_data_in(obj_proto.clone(), 42.0_f64, context.heap_mut());
+    assert_eq!(with_data.prototype(), Some(obj_proto.clone()));
+    assert_eq!(
+        with_data.downcast_ref::<f64>().map(|v| v.to_bits()),
+        Some(42.0_f64.to_bits())
+    );
+
+    let shared_typed = JsObject::from_proto_and_data_with_shared_shape_in(
+        &context.root_shape,
+        obj_proto.clone(),
+        true,
+        &mut context.heap,
+    );
+    assert_eq!(shared_typed.prototype(), Some(obj_proto.clone()));
+    assert!(*shared_typed.borrow().data());
+
+    let new_typed = JsObject::new_in(
+        &context.root_shape,
+        obj_proto.clone(),
+        7.5_f64,
+        &mut context.heap,
+    );
+    assert_eq!(new_typed.borrow().data().to_bits(), 7.5_f64.to_bits());
+    assert!(new_typed.upcast().is::<f64>());
+
+    let unique_typed = JsObject::new_unique_in(None, OrdinaryObject, context.heap_mut());
+    assert!(unique_typed.prototype().is_none());
+    assert!(unique_typed.upcast().is_ordinary());
+
+    let from_vtable = JsObject::from_object_and_vtable_in(
+        Object::<OrdinaryObject>::default(),
+        &ORDINARY_INTERNAL_METHODS,
+        context.heap_mut(),
+    );
+    assert!(from_vtable.is_ordinary());
+    assert!(from_vtable.prototype().is_none());
+
+    let default_global =
+        DefaultHooks.create_global_object_in(context.vm.realm().intrinsics(), &mut context.heap);
+    assert!(default_global.is_ordinary());
+    assert_eq!(default_global.prototype(), Some(obj_proto));
+    assert!(
+        DefaultHooks
+            .create_global_this_in(context.vm.realm().intrinsics(), &mut context.heap)
+            .is_none()
+    );
+
+    let func = FunctionObjectBuilder::new(
+        context.vm.realm(),
+        NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::new(7))),
+    )
+    .name(js_string!("seven"))
+    .length(0)
+    .build_in(&mut context.heap);
+    let result = func
+        .call(&JsValue::undefined(), &[], &mut context)
+        .expect("FunctionObjectBuilder::build_in call succeeds");
+    assert_eq!(result.as_i32(), Some(7));
 }

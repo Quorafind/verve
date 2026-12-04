@@ -72,12 +72,12 @@ impl Service for Collator {
 }
 
 impl IntrinsicObject for Collator {
-    fn init(realm: &Realm) {
-        let compare = BuiltInBuilder::callable(realm, Self::compare)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let compare = BuiltInBuilder::callable(realm, heap, Self::compare)
             .name(js_string!("get compare"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_method(
                 Self::supported_locales_of,
                 js_string!("supportedLocalesOf"),
@@ -276,8 +276,8 @@ impl BuiltInConstructor for Collator {
 
         let prototype =
             get_prototype_from_constructor(new_target, StandardConstructors::collator, context)?;
-        let collator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let collator = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             Self {
                 locale,
@@ -292,6 +292,7 @@ impl BuiltInConstructor for Collator {
                 collator,
                 bound_compare: None,
             },
+            &mut context.heap,
         );
 
         // 31. Return collator.
@@ -356,7 +357,7 @@ impl Collator {
             f
         } else {
             let bound_compare = FunctionObjectBuilder::new(
-                context.realm(),
+                context.vm.realm(),
                 // 10.3.3.1. Collator Compare Functions
                 // https://tc39.es/ecma402/#sec-collator-compare-functions
                 NativeFunction::from_copy_closure_with_captures(
@@ -394,7 +395,7 @@ impl Collator {
                 ),
             )
             .length(2)
-            .build();
+            .build_in(&mut context.heap);
 
             collator.bound_compare = Some(bound_compare.clone());
             bound_compare
@@ -428,10 +429,12 @@ impl Collator {
 
         // 3. Let options be OrdinaryObjectCreate(%Object.prototype%).
         let options = context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .ordinary_object()
-            .create(OrdinaryObject, vec![]);
+            .create_in(OrdinaryObject, vec![], &mut context.heap);
 
         // 4. For each row of Table 4, except the header row, in table order, do
         //     a. Let p be the Property value of the current row.

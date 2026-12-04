@@ -76,16 +76,17 @@ impl JsData for Array {
 }
 
 impl IntrinsicObject for Array {
-    fn init(realm: &Realm) {
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
         let symbol_iterator = JsSymbol::iterator();
         let symbol_unscopables = JsSymbol::unscopables();
 
-        let get_species = BuiltInBuilder::callable(realm, Self::get_species)
+        let get_species = BuiltInBuilder::callable(realm, heap, Self::get_species)
             .name(js_string!("get [Symbol.species]"))
             .build();
 
         let values_function = BuiltInBuilder::callable_with_object(
             realm,
+            heap,
             realm.intrinsics().objects().array_prototype_values().into(),
             Self::values,
         )
@@ -94,6 +95,7 @@ impl IntrinsicObject for Array {
 
         let to_string_function = BuiltInBuilder::callable_with_object(
             realm,
+            heap,
             realm
                 .intrinsics()
                 .objects()
@@ -104,9 +106,9 @@ impl IntrinsicObject for Array {
         .name(js_string!("toString"))
         .build();
 
-        let unscopables_object = Self::unscopables_object();
+        let unscopables_object = Self::unscopables_object(heap);
 
-        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             // Static Methods
             .static_method(Self::from, js_string!("from"), 1)
             .static_method(Self::is_array, js_string!("isArray"), 1)
@@ -333,10 +335,12 @@ impl Array {
         // Fast path:
         if prototype.is_none() {
             return Ok(context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .array()
-                .create(Array, vec![JsValue::new(length)]));
+                .create_in(Array, vec![JsValue::new(length)], &mut context.heap));
         }
 
         // 7. Return A.
@@ -355,15 +359,21 @@ impl Array {
             .has_prototype(&prototype)
         {
             return Ok(context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .array()
-                .create(Array, vec![JsValue::new(length)]));
+                .create_in(Array, vec![JsValue::new(length)], &mut context.heap));
         }
 
-        let array =
-            JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), prototype, Array)
-                .upcast();
+        let array = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            prototype,
+            Array,
+            &mut context.heap,
+        )
+        .upcast();
 
         // 6. Perform ! OrdinaryDefineOwnProperty(A, "length", PropertyDescriptor { [[Value]]: 𝔽(length), [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: false }).
         ordinary_define_own_property(
@@ -387,7 +397,7 @@ impl Array {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-createarrayfromlist
-    pub(crate) fn create_array_from_list<I>(elements: I, context: &Context) -> JsObject
+    pub(crate) fn create_array_from_list<I>(elements: I, context: &mut Context) -> JsObject
     where
         I: IntoIterator<Item = JsValue>,
     {
@@ -403,13 +413,16 @@ impl Array {
         let length = elements.len();
 
         context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .array()
-            .create_with_indexed_properties(
+            .create_with_indexed_properties_in(
                 Array,
                 vec![JsValue::new(length)],
                 IndexedProperties::from_dense_js_value(elements),
+                &mut context.heap,
             )
     }
 
@@ -3407,9 +3420,9 @@ impl Array {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-array.prototype-@@unscopables
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/@@unscopables
-    pub(crate) fn unscopables_object() -> JsObject {
+    pub(crate) fn unscopables_object(heap: &mut boa_heap::Heap) -> JsObject {
         // 1. Let unscopableList be OrdinaryObjectCreate(null).
-        let unscopable_list = JsObject::with_null_proto();
+        let unscopable_list = JsObject::with_null_proto_in(heap);
         let true_prop = PropertyDescriptor::builder()
             .value(true)
             .writable(true)

@@ -45,9 +45,13 @@ impl JsDate {
     pub fn new(context: &mut Context) -> Self {
         let prototype = context.intrinsics().constructors().date().prototype();
         let now = Date::utc_now(context);
-        let inner =
-            JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), prototype, now)
-                .upcast();
+        let inner = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            prototype,
+            now,
+            &mut context.heap,
+        )
+        .upcast();
 
         Self { inner }
     }
@@ -551,10 +555,11 @@ impl JsDate {
         let date_time = Date::new((t.unix_timestamp() * 1000 + i64::from(t.millisecond())) as f64);
 
         Ok(Self {
-            inner: JsObject::from_proto_and_data_with_shared_shape(
-                context.root_shape(),
+            inner: JsObject::from_proto_and_data_with_shared_shape_in(
+                &context.root_shape,
                 prototype,
                 date_time,
+                &mut context.heap,
             )
             .upcast(),
         })

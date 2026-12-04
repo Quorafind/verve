@@ -61,8 +61,8 @@ pub(crate) struct SetIterator {
 }
 
 impl IntrinsicObject for SetIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(realm.intrinsics().constructors().iterator().prototype())
             .static_method(Self::next, js_string!("next"), 0)
             .static_property(
@@ -90,16 +90,17 @@ impl SetIterator {
     pub(crate) fn create_set_iterator(
         set: JsObject<OrderedSet>,
         kind: PropertyNameKind,
-        context: &Context,
+        context: &mut Context,
     ) -> JsValue {
-        let set_iterator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let set_iterator = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().objects().iterator_prototypes().set(),
             Self {
                 iterated_set: Some(SetIteratorLock::new(set)),
                 next_index: 0,
                 iteration_kind: kind,
             },
+            &mut context.heap,
         );
         set_iterator.into()
     }

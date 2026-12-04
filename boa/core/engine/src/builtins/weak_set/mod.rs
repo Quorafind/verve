@@ -32,8 +32,8 @@ impl IntrinsicObject for WeakSet {
         Self::STANDARD_CONSTRUCTOR(intrinsics.constructors()).constructor()
     }
 
-    fn init(realm: &Realm) {
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .property(
                 JsSymbol::to_string_tag(),
                 Self::NAME,
@@ -83,10 +83,11 @@ impl BuiltInConstructor for WeakSet {
         // 3. Set set.[[WeakSetData]] to a new empty List.
         let prototype =
             get_prototype_from_constructor(new_target, StandardConstructors::weak_set, context)?;
-        let weak_set = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let weak_set = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             NativeWeakSet::new(),
+            &mut context.heap,
         )
         .upcast();
 

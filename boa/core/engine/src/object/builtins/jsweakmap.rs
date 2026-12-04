@@ -27,10 +27,11 @@ impl JsWeakMap {
     #[inline]
     pub fn new(context: &mut Context) -> Self {
         Self {
-            inner: JsObject::from_proto_and_data_with_shared_shape(
-                context.root_shape(),
+            inner: JsObject::from_proto_and_data_with_shared_shape_in(
+                &context.root_shape,
                 context.intrinsics().constructors().weak_map().prototype(),
                 NativeWeakMap::new(),
+                &mut context.heap,
             )
             .upcast(),
         }

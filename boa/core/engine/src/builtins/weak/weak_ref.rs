@@ -30,8 +30,8 @@ impl IntrinsicObject for WeakRef {
         Self::STANDARD_CONSTRUCTOR(intrinsics.constructors()).constructor()
     }
 
-    fn init(realm: &Realm) {
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .property(
                 JsSymbol::to_string_tag(),
                 js_string!("WeakRef"),
@@ -84,10 +84,11 @@ impl BuiltInConstructor for WeakRef {
         // 5. Set weakRef.[[WeakRefTarget]] to target.
         let prototype =
             get_prototype_from_constructor(new_target, StandardConstructors::weak_ref, context)?;
-        let weak_ref = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let weak_ref = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             WeakGc::new(target.inner()),
+            &mut context.heap,
         );
 
         // 4. Perform AddToKeptObjects(target).

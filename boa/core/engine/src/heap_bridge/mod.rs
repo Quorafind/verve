@@ -171,6 +171,15 @@ impl Context {
         self.heap.collect_with_verify(visitor.cells());
     }
 
+    /// Runs garbage collection across both the transitional `boa_gc` heap and [`Context::heap`].
+    ///
+    /// During the J1 transition, this collects `boa_gc` first and then runs an exact collection
+    /// on [`Context::heap`].
+    pub fn collect_gc(&mut self) {
+        boa_gc::force_collect();
+        self.collect_heap();
+    }
+
     /// Verifies structural integrity of [`Context::heap`] against all active roots.
     pub fn verify_heap(&self) -> Result<(), Vec<VerifyError>> {
         let mut visitor = Visitor::new();

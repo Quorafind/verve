@@ -407,30 +407,30 @@ impl ArrayBuffer {
 }
 
 impl IntrinsicObject for ArrayBuffer {
-    fn init(realm: &Realm) {
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
         let flag_attributes = Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE;
 
-        let get_species = BuiltInBuilder::callable(realm, Self::get_species)
+        let get_species = BuiltInBuilder::callable(realm, heap, Self::get_species)
             .name(js_string!("get [Symbol.species]"))
             .build();
 
-        let get_byte_length = BuiltInBuilder::callable(realm, Self::get_byte_length)
+        let get_byte_length = BuiltInBuilder::callable(realm, heap, Self::get_byte_length)
             .name(js_string!("get byteLength"))
             .build();
 
-        let get_resizable = BuiltInBuilder::callable(realm, Self::get_resizable)
+        let get_resizable = BuiltInBuilder::callable(realm, heap, Self::get_resizable)
             .name(js_string!("get resizable"))
             .build();
 
-        let get_max_byte_length = BuiltInBuilder::callable(realm, Self::get_max_byte_length)
+        let get_max_byte_length = BuiltInBuilder::callable(realm, heap, Self::get_max_byte_length)
             .name(js_string!("get maxByteLength"))
             .build();
 
-        let get_detached = BuiltInBuilder::callable(realm, Self::get_detached)
+        let get_detached = BuiltInBuilder::callable(realm, heap, Self::get_detached)
             .name(js_string!("get detached"))
             .build();
 
-        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_accessor(
                 JsSymbol::species(),
                 Some(get_species),
@@ -926,14 +926,15 @@ impl ArrayBuffer {
             .array_buffer()
             .prototype();
 
-        Ok(JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             ArrayBuffer {
                 data: Some(BufferData::Owned(bytes)),
                 max_byte_len: new_max_len,
                 detach_key: JsValue::undefined(),
             },
+            &mut context.heap,
         )
         .into())
     }
@@ -977,8 +978,8 @@ impl ArrayBuffer {
         //        throw if, for example, virtual memory cannot be reserved up front.
         let block = create_byte_data_block(byte_len, max_byte_len, context)?;
 
-        let obj = JsObject::new(
-            context.root_shape(),
+        let obj = JsObject::new_in(
+            &context.root_shape,
             prototype,
             Self {
                 // 6. Set obj.[[ArrayBufferData]] to block.
@@ -989,6 +990,7 @@ impl ArrayBuffer {
                 max_byte_len,
                 detach_key: JsValue::undefined(),
             },
+            &mut context.heap,
         );
 
         // 9. Return obj.

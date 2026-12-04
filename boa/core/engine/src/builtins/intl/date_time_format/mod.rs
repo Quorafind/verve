@@ -104,13 +104,13 @@ impl Service for DateTimeFormat {
 }
 
 impl IntrinsicObject for DateTimeFormat {
-    fn init(realm: &Realm) {
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
         use crate::JsSymbol;
-        let get_format = BuiltInBuilder::callable(realm, Self::get_format)
+        let get_format = BuiltInBuilder::callable(realm, heap, Self::get_format)
             .name(js_string!("get format"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_method(
                 Self::supported_locales_of,
                 js_string!("supportedLocalesOf"),
@@ -192,7 +192,7 @@ impl BuiltInConstructor for DateTimeFormat {
             FormatDefaults::Date,
             context,
         )?;
-        let date_time_format = JsObject::from_proto_and_data(prototype, dtf);
+        let date_time_format = JsObject::from_proto_and_data_in(prototype, dtf, &mut context.heap);
 
         // 3. If the implementation supports the normative optional constructor mode of 4.3 Note 1, then
         //     a. Let this be the this value.
@@ -261,7 +261,7 @@ impl DateTimeFormat {
         } else {
             // a. Let F be a new built-in function object as defined in DateTime Format Functions (11.5.4).
             let bound_format = FunctionObjectBuilder::new(
-                context.realm(),
+                context.vm.realm(),
                 NativeFunction::from_copy_closure_with_captures(
                     |_, args, dtf, context| {
                         // 1. Let dtf be F.[[DateTimeFormat]].
@@ -287,7 +287,7 @@ impl DateTimeFormat {
                 ),
             )
             .length(1)
-            .build();
+            .build_in(&mut context.heap);
 
             // b. Set F.[[DateTimeFormat]] to dtf.
             // c. Set dtf.[[BoundFormat]] to F.

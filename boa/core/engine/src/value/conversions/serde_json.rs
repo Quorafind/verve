@@ -66,7 +66,8 @@ impl JsValue {
                 Ok(Array::create_array_from_list(arr, context).into())
             }
             Value::Object(obj) => {
-                let js_obj = JsObject::with_object_proto(context.intrinsics());
+                let proto = context.intrinsics().constructors().object().prototype();
+                let js_obj = JsObject::with_object_proto_in(proto, &mut context.heap);
                 for (key, value) in obj {
                     let property = PropertyDescriptor::builder()
                         .value(Self::from_json(value, context)?)

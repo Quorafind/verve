@@ -95,8 +95,8 @@ impl JsData for Proxy {
 }
 
 impl IntrinsicObject for Proxy {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_method(Self::revocable, js_string!("revocable"), 2)
             .build_without_prototype();
     }
@@ -188,10 +188,11 @@ impl Proxy {
         // i. Set P.[[Construct]] as specified in 10.5.13.
         // 6. Set P.[[ProxyTarget]] to target.
         // 7. Set P.[[ProxyHandler]] to handler.
-        let p = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let p = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().constructors().object().prototype(),
             Self::new(target.clone(), handler.clone()),
+            &mut context.heap,
         )
         .upcast();
 
@@ -223,7 +224,7 @@ impl Proxy {
             },
             GcRefCell::new(Some(proxy)),
         )
-        .to_js_function(context.realm())
+        .to_js_function_in(context.vm.realm(), &mut context.heap)
     }
 
     /// `28.2.2.1 Proxy.revocable ( target, handler )`
@@ -240,7 +241,8 @@ impl Proxy {
         let revoker = Self::revoker(p.clone(), context);
 
         // 5. Let result be ! OrdinaryObjectCreate(%Object.prototype%).
-        let result = JsObject::with_object_proto(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let result = JsObject::with_object_proto_in(proto, &mut context.heap);
 
         // 6. Perform ! CreateDataPropertyOrThrow(result, "proxy", p).
         result

@@ -123,10 +123,11 @@ impl JsArrayBuffer {
 
         // 3. Set obj.[[ArrayBufferData]] to block.
         // 4. Set obj.[[ArrayBufferByteLength]] to byteLength.
-        let obj = JsObject::new(
-            context.root_shape(),
+        let obj = JsObject::new_in(
+            &context.root_shape,
             prototype,
             ArrayBuffer::from_data(block, JsValue::undefined()),
+            &mut context.heap,
         );
 
         Ok(Self { inner: obj })
@@ -157,7 +158,7 @@ impl JsArrayBuffer {
         )?;
         // SAFETY: invariants are upheld by the caller of `from_external`.
         let buffer = unsafe { ArrayBuffer::from_external(ptr, byte_length, JsValue::undefined()) };
-        let obj = JsObject::new(context.root_shape(), prototype, buffer);
+        let obj = JsObject::new_in(&context.root_shape, prototype, buffer, &mut context.heap);
         Ok(Self { inner: obj })
     }
 

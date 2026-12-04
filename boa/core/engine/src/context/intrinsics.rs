@@ -39,13 +39,13 @@ impl Intrinsics {
     /// To initialize all the intrinsics with their spec properties, see [`Realm::initialize`].
     ///
     /// [`Realm::initialize`]: crate::realm::Realm::initialize
-    pub(crate) fn uninit(root_shape: &RootShape) -> Option<Self> {
-        let constructors = StandardConstructors::default();
+    pub(crate) fn uninit(root_shape: &RootShape, heap: &mut boa_heap::Heap) -> Option<Self> {
+        let constructors = StandardConstructors::uninit(heap);
         let templates = ObjectTemplates::new(root_shape, &constructors);
 
         Some(Self {
             constructors,
-            objects: IntrinsicObjects::uninit()?,
+            objects: IntrinsicObjects::uninit(heap)?,
             templates,
         })
     }
@@ -76,16 +76,15 @@ pub struct StandardConstructor {
     prototype: JsObject,
 }
 
-impl Default for StandardConstructor {
-    fn default() -> Self {
+impl StandardConstructor {
+    /// Creates an uninitialized `StandardConstructor` in `heap`.
+    pub(crate) fn uninit(heap: &mut boa_heap::Heap) -> Self {
         Self {
-            constructor: JsFunction::empty_intrinsic_function(true),
-            prototype: JsObject::with_null_proto(),
+            constructor: JsFunction::empty_intrinsic_function_in(true, heap),
+            prototype: JsObject::with_null_proto_in(heap),
         }
     }
-}
 
-impl StandardConstructor {
     /// Creates a new `StandardConstructor` from the constructor and the prototype.
     pub(crate) fn new(constructor: JsFunction, prototype: JsObject) -> Self {
         Self {
@@ -94,10 +93,10 @@ impl StandardConstructor {
         }
     }
 
-    /// Build a constructor with a defined prototype.
-    fn with_prototype(prototype: JsObject) -> Self {
+    /// Build a constructor with a defined prototype in `heap`.
+    fn with_prototype(prototype: JsObject, heap: &mut boa_heap::Heap) -> Self {
         Self {
-            constructor: JsFunction::empty_intrinsic_function(true),
+            constructor: JsFunction::empty_intrinsic_function_in(true, heap),
             prototype,
         }
     }
@@ -206,100 +205,102 @@ pub struct StandardConstructors {
     calendar: StandardConstructor,
 }
 
-impl Default for StandardConstructors {
-    fn default() -> Self {
+impl StandardConstructors {
+    /// Creates an uninitialized set of standard constructors in `heap`.
+    pub(crate) fn uninit(heap: &mut boa_heap::Heap) -> Self {
+        let obj_proto = JsObject::from_object_and_vtable_in(
+            Object::<OrdinaryObject>::default(),
+            &IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
+            heap,
+        );
+        let arr_proto = JsObject::from_proto_and_data_in(None, Array, heap);
+        let num_proto = JsObject::from_proto_and_data_in(None, 0.0, heap);
+        let bool_proto = JsObject::from_proto_and_data_in(None, false, heap);
+        let str_proto = JsObject::from_proto_and_data_in(None, js_string!(), heap);
         Self {
-            object: StandardConstructor::with_prototype(JsObject::from_object_and_vtable(
-                Object::<OrdinaryObject>::default(),
-                &IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
-            )),
-            async_generator_function: StandardConstructor::default(),
-            proxy: StandardConstructor::default(),
-            date: StandardConstructor::default(),
+            object: StandardConstructor::with_prototype(obj_proto, heap),
+            async_generator_function: StandardConstructor::uninit(heap),
+            proxy: StandardConstructor::uninit(heap),
+            date: StandardConstructor::uninit(heap),
             function: StandardConstructor {
-                constructor: JsFunction::empty_intrinsic_function(true),
-                prototype: JsFunction::empty_intrinsic_function(false).into(),
+                constructor: JsFunction::empty_intrinsic_function_in(true, heap),
+                prototype: JsFunction::empty_intrinsic_function_in(false, heap).into(),
             },
-            async_function: StandardConstructor::default(),
-            generator_function: StandardConstructor::default(),
-            array: StandardConstructor::with_prototype(JsObject::from_proto_and_data(None, Array)),
-            bigint: StandardConstructor::default(),
-            number: StandardConstructor::with_prototype(JsObject::from_proto_and_data(None, 0.0)),
-            boolean: StandardConstructor::with_prototype(JsObject::from_proto_and_data(
-                None, false,
-            )),
-            string: StandardConstructor::with_prototype(JsObject::from_proto_and_data(
-                None,
-                js_string!(),
-            )),
-            regexp: StandardConstructor::default(),
-            symbol: StandardConstructor::default(),
-            error: StandardConstructor::default(),
-            type_error: StandardConstructor::default(),
-            reference_error: StandardConstructor::default(),
-            range_error: StandardConstructor::default(),
-            syntax_error: StandardConstructor::default(),
-            eval_error: StandardConstructor::default(),
-            uri_error: StandardConstructor::default(),
-            aggregate_error: StandardConstructor::default(),
-            map: StandardConstructor::default(),
-            set: StandardConstructor::default(),
-            typed_array: StandardConstructor::default(),
-            typed_int8_array: StandardConstructor::default(),
-            typed_uint8_array: StandardConstructor::default(),
-            typed_uint8clamped_array: StandardConstructor::default(),
-            typed_int16_array: StandardConstructor::default(),
-            typed_uint16_array: StandardConstructor::default(),
-            typed_int32_array: StandardConstructor::default(),
-            typed_uint32_array: StandardConstructor::default(),
-            typed_bigint64_array: StandardConstructor::default(),
-            typed_biguint64_array: StandardConstructor::default(),
+            async_function: StandardConstructor::uninit(heap),
+            generator_function: StandardConstructor::uninit(heap),
+            array: StandardConstructor::with_prototype(arr_proto, heap),
+            bigint: StandardConstructor::uninit(heap),
+            number: StandardConstructor::with_prototype(num_proto, heap),
+            boolean: StandardConstructor::with_prototype(bool_proto, heap),
+            string: StandardConstructor::with_prototype(str_proto, heap),
+            regexp: StandardConstructor::uninit(heap),
+            symbol: StandardConstructor::uninit(heap),
+            error: StandardConstructor::uninit(heap),
+            type_error: StandardConstructor::uninit(heap),
+            reference_error: StandardConstructor::uninit(heap),
+            range_error: StandardConstructor::uninit(heap),
+            syntax_error: StandardConstructor::uninit(heap),
+            eval_error: StandardConstructor::uninit(heap),
+            uri_error: StandardConstructor::uninit(heap),
+            aggregate_error: StandardConstructor::uninit(heap),
+            map: StandardConstructor::uninit(heap),
+            set: StandardConstructor::uninit(heap),
+            typed_array: StandardConstructor::uninit(heap),
+            typed_int8_array: StandardConstructor::uninit(heap),
+            typed_uint8_array: StandardConstructor::uninit(heap),
+            typed_uint8clamped_array: StandardConstructor::uninit(heap),
+            typed_int16_array: StandardConstructor::uninit(heap),
+            typed_uint16_array: StandardConstructor::uninit(heap),
+            typed_int32_array: StandardConstructor::uninit(heap),
+            typed_uint32_array: StandardConstructor::uninit(heap),
+            typed_bigint64_array: StandardConstructor::uninit(heap),
+            typed_biguint64_array: StandardConstructor::uninit(heap),
             #[cfg(feature = "float16")]
-            typed_float16_array: StandardConstructor::default(),
-            typed_float32_array: StandardConstructor::default(),
-            typed_float64_array: StandardConstructor::default(),
-            array_buffer: StandardConstructor::default(),
-            shared_array_buffer: StandardConstructor::default(),
-            data_view: StandardConstructor::default(),
-            date_time_format: StandardConstructor::default(),
-            promise: StandardConstructor::default(),
-            weak_ref: StandardConstructor::default(),
-            weak_map: StandardConstructor::default(),
-            weak_set: StandardConstructor::default(),
-            iterator: StandardConstructor::default(),
-            finalization_registry: StandardConstructor::default(),
+            typed_float16_array: StandardConstructor::uninit(heap),
+            typed_float32_array: StandardConstructor::uninit(heap),
+            typed_float64_array: StandardConstructor::uninit(heap),
+            array_buffer: StandardConstructor::uninit(heap),
+            shared_array_buffer: StandardConstructor::uninit(heap),
+            data_view: StandardConstructor::uninit(heap),
+            date_time_format: StandardConstructor::uninit(heap),
+            promise: StandardConstructor::uninit(heap),
+            weak_ref: StandardConstructor::uninit(heap),
+            weak_map: StandardConstructor::uninit(heap),
+            weak_set: StandardConstructor::uninit(heap),
+            iterator: StandardConstructor::uninit(heap),
+            finalization_registry: StandardConstructor::uninit(heap),
             #[cfg(feature = "intl")]
-            collator: StandardConstructor::default(),
+            collator: StandardConstructor::uninit(heap),
             #[cfg(feature = "intl")]
-            list_format: StandardConstructor::default(),
+            list_format: StandardConstructor::uninit(heap),
             #[cfg(feature = "intl")]
-            locale: StandardConstructor::default(),
+            locale: StandardConstructor::uninit(heap),
             #[cfg(feature = "intl")]
-            segmenter: StandardConstructor::default(),
+            segmenter: StandardConstructor::uninit(heap),
             #[cfg(feature = "intl")]
-            plural_rules: StandardConstructor::default(),
+            plural_rules: StandardConstructor::uninit(heap),
             #[cfg(feature = "intl")]
-            number_format: StandardConstructor::default(),
+            number_format: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            instant: StandardConstructor::default(),
+            instant: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            plain_date_time: StandardConstructor::default(),
+            plain_date_time: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            plain_date: StandardConstructor::default(),
+            plain_date: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            plain_time: StandardConstructor::default(),
+            plain_time: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            plain_year_month: StandardConstructor::default(),
+            plain_year_month: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            plain_month_day: StandardConstructor::default(),
+            plain_month_day: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            time_zone: StandardConstructor::default(),
+            time_zone: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            duration: StandardConstructor::default(),
+            duration: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            zoned_date_time: StandardConstructor::default(),
+            zoned_date_time: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            calendar: StandardConstructor::default(),
+            calendar: StandardConstructor::uninit(heap),
         }
     }
 }
@@ -1164,36 +1165,36 @@ impl IntrinsicObjects {
     ///
     /// [`Realm::initialize`]: crate::realm::Realm::initialize
     #[allow(clippy::unnecessary_wraps)]
-    pub(crate) fn uninit() -> Option<Self> {
+    pub(crate) fn uninit(heap: &mut boa_heap::Heap) -> Option<Self> {
         Some(Self {
-            reflect: JsObject::with_null_proto(),
-            math: JsObject::with_null_proto(),
-            json: JsObject::with_null_proto(),
-            throw_type_error: JsFunction::empty_intrinsic_function(false),
-            array_prototype_values: JsFunction::empty_intrinsic_function(false),
-            array_prototype_to_string: JsFunction::empty_intrinsic_function(false),
-            iterator_prototypes: IteratorPrototypes::default(),
-            generator: JsObject::with_null_proto(),
-            async_generator: JsObject::with_null_proto(),
-            atomics: JsObject::with_null_proto(),
-            eval: JsFunction::empty_intrinsic_function(false),
-            uri_functions: UriFunctions::default(),
-            is_finite: JsFunction::empty_intrinsic_function(false),
-            is_nan: JsFunction::empty_intrinsic_function(false),
-            parse_float: JsFunction::empty_intrinsic_function(false),
-            parse_int: JsFunction::empty_intrinsic_function(false),
+            reflect: JsObject::with_null_proto_in(heap),
+            math: JsObject::with_null_proto_in(heap),
+            json: JsObject::with_null_proto_in(heap),
+            throw_type_error: JsFunction::empty_intrinsic_function_in(false, heap),
+            array_prototype_values: JsFunction::empty_intrinsic_function_in(false, heap),
+            array_prototype_to_string: JsFunction::empty_intrinsic_function_in(false, heap),
+            iterator_prototypes: IteratorPrototypes::uninit(heap),
+            generator: JsObject::with_null_proto_in(heap),
+            async_generator: JsObject::with_null_proto_in(heap),
+            atomics: JsObject::with_null_proto_in(heap),
+            eval: JsFunction::empty_intrinsic_function_in(false, heap),
+            uri_functions: UriFunctions::uninit(heap),
+            is_finite: JsFunction::empty_intrinsic_function_in(false, heap),
+            is_nan: JsFunction::empty_intrinsic_function_in(false, heap),
+            parse_float: JsFunction::empty_intrinsic_function_in(false, heap),
+            parse_int: JsFunction::empty_intrinsic_function_in(false, heap),
             #[cfg(feature = "annex-b")]
-            escape: JsFunction::empty_intrinsic_function(false),
+            escape: JsFunction::empty_intrinsic_function_in(false, heap),
             #[cfg(feature = "annex-b")]
-            unescape: JsFunction::empty_intrinsic_function(false),
+            unescape: JsFunction::empty_intrinsic_function_in(false, heap),
             #[cfg(feature = "intl")]
-            intl: JsObject::new_unique(None, Intl::new()?),
+            intl: JsObject::new_unique_in(None, Intl::new()?, heap),
             #[cfg(feature = "intl")]
-            segments_prototype: JsObject::with_null_proto(),
+            segments_prototype: JsObject::with_null_proto_in(heap),
             #[cfg(feature = "temporal")]
-            temporal: JsObject::with_null_proto(),
+            temporal: JsObject::with_null_proto_in(heap),
             #[cfg(feature = "temporal")]
-            now: JsObject::with_null_proto(),
+            now: JsObject::with_null_proto_in(heap),
         })
     }
 

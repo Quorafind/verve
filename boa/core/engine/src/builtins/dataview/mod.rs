@@ -94,22 +94,22 @@ impl DataView {
 }
 
 impl IntrinsicObject for DataView {
-    fn init(realm: &Realm) {
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
         let flag_attributes = Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE;
 
-        let get_buffer = BuiltInBuilder::callable(realm, Self::get_buffer)
+        let get_buffer = BuiltInBuilder::callable(realm, heap, Self::get_buffer)
             .name(js_string!("get buffer"))
             .build();
 
-        let get_byte_length = BuiltInBuilder::callable(realm, Self::get_byte_length)
+        let get_byte_length = BuiltInBuilder::callable(realm, heap, Self::get_byte_length)
             .name(js_string!("get byteLength"))
             .build();
 
-        let get_byte_offset = BuiltInBuilder::callable(realm, Self::get_byte_offset)
+        let get_byte_offset = BuiltInBuilder::callable(realm, heap, Self::get_byte_offset)
             .name(js_string!("get byteOffset"))
             .build();
 
-        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .accessor(
                 js_string!("buffer"),
                 Some(get_buffer),
@@ -294,8 +294,8 @@ impl BuiltInConstructor for DataView {
                 .into());
         }
 
-        let obj = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let obj = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             Self {
                 // 15. Set O.[[ViewedArrayBuffer]] to buffer.
@@ -305,6 +305,7 @@ impl BuiltInConstructor for DataView {
                 // 17. Set O.[[ByteOffset]] to offset.
                 byte_offset: offset,
             },
+            &mut context.heap,
         );
 
         // 18. Return O.

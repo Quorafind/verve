@@ -15,10 +15,12 @@ impl StoreEmptyObject {
     #[inline(always)]
     pub(crate) fn operation(dst: RegisterOperand, context: &mut Context) {
         let o = context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .ordinary_object()
-            .create(OrdinaryObject, Vec::default());
+            .create_in(OrdinaryObject, Vec::default(), &mut context.heap);
         context.vm.set_register(dst.into(), o.into());
     }
 }

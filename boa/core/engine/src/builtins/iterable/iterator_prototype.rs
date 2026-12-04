@@ -26,20 +26,20 @@ use crate::{
 pub(crate) struct Iterator;
 
 impl IntrinsicObject for Iterator {
-    fn init(realm: &Realm) {
-        let get_constructor = BuiltInBuilder::callable(realm, Self::get_constructor)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let get_constructor = BuiltInBuilder::callable(realm, heap, Self::get_constructor)
             .name(js_string!("get constructor"))
             .build();
-        let set_constructor = BuiltInBuilder::callable(realm, Self::set_constructor)
+        let set_constructor = BuiltInBuilder::callable(realm, heap, Self::set_constructor)
             .name(js_string!("set constructor"))
             .build();
-        let get_to_string_tag = BuiltInBuilder::callable(realm, Self::get_to_string_tag)
+        let get_to_string_tag = BuiltInBuilder::callable(realm, heap, Self::get_to_string_tag)
             .name(js_string!("get [Symbol.toStringTag]"))
             .build();
-        let set_to_string_tag = BuiltInBuilder::callable(realm, Self::set_to_string_tag)
+        let set_to_string_tag = BuiltInBuilder::callable(realm, heap, Self::set_to_string_tag)
             .name(js_string!("set [Symbol.toStringTag]"))
             .build();
-        let builder = BuiltInBuilder::with_intrinsic::<Self>(realm)
+        let builder = BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .static_method(|v, _, _| Ok(v.clone()), JsSymbol::iterator(), 0)
             .static_method(Self::map, js_string!("map"), 1)
             .static_method(Self::filter, js_string!("filter"), 1)

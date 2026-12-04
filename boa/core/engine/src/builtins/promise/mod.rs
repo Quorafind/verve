@@ -251,7 +251,7 @@ impl PromiseCapability {
         // 4. Let executorClosure be a new Abstract Closure with parameters (resolve, reject) that captures promiseCapability and performs the following steps when called:
         // 5. Let executor be CreateBuiltinFunction(executorClosure, 2, "", « »).
         let executor = FunctionObjectBuilder::new(
-            context.realm(),
+            context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args: &[JsValue], captures, _| {
                     let mut promise_capability = captures.borrow_mut();
@@ -286,7 +286,7 @@ impl PromiseCapability {
         )
         .name("")
         .length(2)
-        .build()
+        .build_in(&mut context.heap)
         .into();
 
         // 6. Let promise be ? Construct(C, « executor »).
@@ -338,12 +338,12 @@ impl PromiseCapability {
 }
 
 impl IntrinsicObject for Promise {
-    fn init(realm: &Realm) {
-        let get_species = BuiltInBuilder::callable(realm, Self::get_species)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let get_species = BuiltInBuilder::callable(realm, heap, Self::get_species)
             .name(js_string!("get [Symbol.species]"))
             .build();
 
-        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_method(Self::all, js_string!("all"), 1)
             .static_method(Self::all_settled, js_string!("allSettled"), 1)
             .static_method(Self::any, js_string!("any"), 1)
@@ -421,14 +421,15 @@ impl BuiltInConstructor for Promise {
         let promise =
             get_prototype_from_constructor(new_target, StandardConstructors::promise, context)?;
 
-        let promise = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let promise = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             promise,
             // 4. Set promise.[[PromiseState]] to pending.
             // 5. Set promise.[[PromiseFulfillReactions]] to a new empty List.
             // 6. Set promise.[[PromiseRejectReactions]] to a new empty List.
             // 7. Set promise.[[PromiseIsHandled]] to false.
             Self::new(),
+            &mut context.heap,
         );
 
         // 8. Let resolvingFunctions be CreateResolvingFunctions(promise).
@@ -555,10 +556,17 @@ impl Promise {
         // 4. Perform ! CreateDataPropertyOrThrow(obj, "promise", promiseCapability.[[Promise]]).
         // 5. Perform ! CreateDataPropertyOrThrow(obj, "resolve", promiseCapability.[[Resolve]]).
         // 6. Perform ! CreateDataPropertyOrThrow(obj, "reject", promiseCapability.[[Reject]]).
-        let obj = context.intrinsics().templates().with_resolvers().create(
-            OrdinaryObject,
-            vec![promise.into(), resolve.into(), reject.into()],
-        );
+        let obj = context
+            .vm
+            .realm()
+            .intrinsics()
+            .templates()
+            .with_resolvers()
+            .create_in(
+                OrdinaryObject,
+                vec![promise.into(), resolve.into(), reject.into()],
+                &mut context.heap,
+            );
 
         // 7. Return obj.
         Ok(obj.into())
@@ -679,7 +687,7 @@ impl Promise {
             // k. Set onFulfilled.[[Capability]] to resultCapability.
             // l. Set onFulfilled.[[RemainingElements]] to remainingElementsCount.
             let on_fulfilled = FunctionObjectBuilder::new(
-                context.realm(),
+                context.vm.realm(),
                 NativeFunction::from_copy_closure_with_captures(
                     |_, args, captures, context| {
                         // https://tc39.es/ecma262/#sec-promise.all-resolve-element-functions
@@ -738,7 +746,7 @@ impl Promise {
             .name("")
             .length(1)
             .constructor(false)
-            .build();
+            .build_in(&mut context.heap);
 
             // m. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] + 1.
             remaining_elements_count.set(remaining_elements_count.get() + 1);
@@ -897,7 +905,7 @@ impl Promise {
             // l. Set onFulfilled.[[Capability]] to resultCapability.
             // m. Set onFulfilled.[[RemainingElements]] to remainingElementsCount.
             let on_fulfilled = FunctionObjectBuilder::new(
-                context.realm(),
+                context.vm.realm(),
                 NativeFunction::from_copy_closure_with_captures(
                     |_, args, captures, context| {
                         // https://tc39.es/ecma262/#sec-promise.allsettled-resolve-element-functions
@@ -919,7 +927,8 @@ impl Promise {
                         // 8. Let remainingElementsCount be F.[[RemainingElements]].
 
                         // 9. Let obj be OrdinaryObjectCreate(%Object.prototype%).
-                        let obj = JsObject::with_object_proto(context.intrinsics());
+                        let proto = context.intrinsics().constructors().object().prototype();
+                        let obj = JsObject::with_object_proto_in(proto, &mut context.heap);
 
                         // 10. Perform ! CreateDataPropertyOrThrow(obj, "status", "fulfilled").
                         obj.create_data_property_or_throw(
@@ -976,7 +985,7 @@ impl Promise {
             .name("")
             .length(1)
             .constructor(false)
-            .build();
+            .build_in(&mut context.heap);
 
             // n. Let stepsRejected be the algorithm steps defined in Promise.allSettled Reject Element Functions.
             // o. Let lengthRejected be the number of non-optional parameters of the function definition in Promise.allSettled Reject Element Functions.
@@ -987,7 +996,7 @@ impl Promise {
             // t. Set onRejected.[[Capability]] to resultCapability.
             // u. Set onRejected.[[RemainingElements]] to remainingElementsCount.
             let on_rejected = FunctionObjectBuilder::new(
-                context.realm(),
+                context.vm.realm(),
                 NativeFunction::from_copy_closure_with_captures(
                     |_, args, captures, context| {
                         // https://tc39.es/ecma262/#sec-promise.allsettled-reject-element-functions
@@ -1009,7 +1018,8 @@ impl Promise {
                         // 8. Let remainingElementsCount be F.[[RemainingElements]].
 
                         // 9. Let obj be OrdinaryObjectCreate(%Object.prototype%).
-                        let obj = JsObject::with_object_proto(context.intrinsics());
+                        let proto = context.intrinsics().constructors().object().prototype();
+                        let obj = JsObject::with_object_proto_in(proto, &mut context.heap);
 
                         // 10. Perform ! CreateDataPropertyOrThrow(obj, "status", "rejected").
                         obj.create_data_property_or_throw(
@@ -1066,7 +1076,7 @@ impl Promise {
             .name("")
             .length(1)
             .constructor(false)
-            .build();
+            .build_in(&mut context.heap);
 
             // v. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] + 1.
             remaining_elements_count.set(remaining_elements_count.get() + 1);
@@ -1291,7 +1301,9 @@ impl Promise {
                             } else {
                                 // 4. Else (variant is all-settled)
                                 // a. Let obj be OrdinaryObjectCreate(%Object.prototype%).
-                                let obj = JsObject::with_object_proto(context.intrinsics());
+                                let proto =
+                                    context.intrinsics().constructors().object().prototype();
+                                let obj = JsObject::with_object_proto_in(proto, &mut context.heap);
                                 // b. Perform ! CreateDataPropertyOrThrow(obj, "status", "fulfilled").
                                 obj.create_data_property_or_throw(
                                     js_string!("status"),
@@ -1353,7 +1365,7 @@ impl Promise {
                 } else {
                     // Else (variant is all-settled), let onRejected be a new Abstract Closure...
                     let on_rejected_fn = FunctionObjectBuilder::new(
-                        context.realm(),
+                        context.vm.realm(),
                         NativeFunction::from_copy_closure_with_captures(
                             |_, args, captures, context| {
                                 // 1. If alreadyCalled.[[Value]] is true, return undefined.
@@ -1367,7 +1379,9 @@ impl Promise {
                                 let x = args.get_or_undefined(0).clone();
 
                                 // 3. Let obj be OrdinaryObjectCreate(%Object.prototype%).
-                                let obj = JsObject::with_object_proto(context.intrinsics());
+                                let proto =
+                                    context.intrinsics().constructors().object().prototype();
+                                let obj = JsObject::with_object_proto_in(proto, &mut context.heap);
                                 // 4. Perform ! CreateDataPropertyOrThrow(obj, "status", "rejected").
                                 obj.create_data_property_or_throw(
                                     js_string!("status"),
@@ -1572,7 +1586,7 @@ impl Promise {
             // k. Set onRejected.[[Capability]] to resultCapability.
             // l. Set onRejected.[[RemainingElements]] to remainingElementsCount.
             let on_rejected = FunctionObjectBuilder::new(
-                context.realm(),
+                context.vm.realm(),
                 NativeFunction::from_copy_closure_with_captures(
                     |_, args, captures, context| {
                         // https://tc39.es/ecma262/#sec-promise.any-reject-element-functions
@@ -1639,7 +1653,7 @@ impl Promise {
             .name("")
             .length(1)
             .constructor(false)
-            .build();
+            .build_in(&mut context.heap);
 
             // m. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] + 1.
             remaining_elements_count.set(remaining_elements_count.get() + 1);
@@ -2005,7 +2019,7 @@ impl Promise {
 
         // a. Let thenFinallyClosure be a new Abstract Closure with parameters (value) that captures onFinally and C and performs the following steps when called:
         let then_finally_closure = FunctionObjectBuilder::new(
-            context.realm(),
+            context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, captures, context| {
                     /// Capture object for the abstract `returnValue` closure.
@@ -2026,7 +2040,7 @@ impl Promise {
 
                     // iii. Let returnValue be a new Abstract Closure with no parameters that captures value and performs the following steps when called:
                     let return_value = FunctionObjectBuilder::new(
-                        context.realm(),
+                        context.vm.realm(),
                         NativeFunction::from_copy_closure_with_captures(
                             |_this, _args, captures, _context| {
                                 // 1. Return value.
@@ -2039,7 +2053,7 @@ impl Promise {
                     );
 
                     // iv. Let valueThunk be CreateBuiltinFunction(returnValue, 0, "", « »).
-                    let value_thunk = return_value.length(0).name("").build();
+                    let value_thunk = return_value.length(0).name("").build_in(&mut context.heap);
 
                     // v. Return ? Invoke(promise, "then", « valueThunk »).
                     promise.invoke(js_string!("then"), &[value_thunk.into()], context)
@@ -2052,11 +2066,14 @@ impl Promise {
         );
 
         // b. Let thenFinally be CreateBuiltinFunction(thenFinallyClosure, 1, "", « »).
-        let then_finally = then_finally_closure.length(1).name("").build();
+        let then_finally = then_finally_closure
+            .length(1)
+            .name("")
+            .build_in(&mut context.heap);
 
         // c. Let catchFinallyClosure be a new Abstract Closure with parameters (reason) that captures onFinally and C and performs the following steps when called:
         let catch_finally_closure = FunctionObjectBuilder::new(
-            context.realm(),
+            context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, captures, context| {
                     /// Capture object for the abstract `throwReason` closure.
@@ -2077,7 +2094,7 @@ impl Promise {
 
                     // iii. Let throwReason be a new Abstract Closure with no parameters that captures reason and performs the following steps when called:
                     let throw_reason = FunctionObjectBuilder::new(
-                        context.realm(),
+                        context.vm.realm(),
                         NativeFunction::from_copy_closure_with_captures(
                             |_this, _args, captures, _context| {
                                 // 1. Return ThrowCompletion(reason).
@@ -2090,7 +2107,7 @@ impl Promise {
                     );
 
                     // iv. Let thrower be CreateBuiltinFunction(throwReason, 0, "", « »).
-                    let thrower = throw_reason.length(0).name("").build();
+                    let thrower = throw_reason.length(0).name("").build_in(&mut context.heap);
 
                     // v. Return ? Invoke(promise, "then", « thrower »).
                     promise.invoke(js_string!("then"), &[thrower.into()], context)
@@ -2100,7 +2117,10 @@ impl Promise {
         );
 
         // d. Let catchFinally be CreateBuiltinFunction(catchFinallyClosure, 1, "", « »).
-        let catch_finally = catch_finally_closure.length(1).name("").build();
+        let catch_finally = catch_finally_closure
+            .length(1)
+            .name("")
+            .build_in(&mut context.heap);
 
         (then_finally, catch_finally)
     }
@@ -2451,7 +2471,7 @@ impl Promise {
         // 3. Let lengthResolve be the number of non-optional parameters of the function definition in Promise Resolve Functions.
         // 4. Let resolve be CreateBuiltinFunction(stepsResolve, lengthResolve, "", « [[Promise]], [[AlreadyResolved]] »).
         let resolve = FunctionObjectBuilder::new(
-            context.realm(),
+            context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, captures, context| {
                     // https://tc39.es/ecma262/#sec-promise-resolve-functions
@@ -2540,7 +2560,7 @@ impl Promise {
         .name("")
         .length(1)
         .constructor(false)
-        .build();
+        .build_in(&mut context.heap);
 
         // 10. Set reject.[[Promise]] to promise.
         // 11. Set reject.[[AlreadyResolved]] to alreadyResolved.
@@ -2548,7 +2568,7 @@ impl Promise {
         // 8. Let lengthReject be the number of non-optional parameters of the function definition in Promise Reject Functions.
         // 9. Let reject be CreateBuiltinFunction(stepsReject, lengthReject, "", « [[Promise]], [[AlreadyResolved]] »).
         let reject = FunctionObjectBuilder::new(
-            context.realm(),
+            context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, captures, context| {
                     // https://tc39.es/ecma262/#sec-promise-reject-functions
@@ -2575,7 +2595,7 @@ impl Promise {
         .name("")
         .length(1)
         .constructor(false)
-        .build();
+        .build_in(&mut context.heap);
 
         // 12. Return the Record { [[Resolve]]: resolve, [[Reject]]: reject }.
         ResolvingFunctions { resolve, reject }
@@ -2761,7 +2781,7 @@ fn create_keyed_result_object(
     debug_assert_eq!(keys.len(), values.len());
 
     // 2. Let obj be OrdinaryObjectCreate(null).
-    let obj = JsObject::with_null_proto();
+    let obj = JsObject::with_null_proto_in(&mut context.heap);
 
     // 3. For each integer i such that 0 ≤ i < the number of elements in keys, in ascending order, do
     for (key, value) in keys.iter().zip(values.iter()) {

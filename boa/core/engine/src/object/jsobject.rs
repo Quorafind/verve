@@ -142,6 +142,20 @@ impl JsObject {
         JsObject { inner }.upcast()
     }
 
+    /// Creates a new `JsObject` in `heap` from its inner object and its vtable.
+    pub(crate) fn from_object_and_vtable_in<T: NativeObject>(
+        object: Object<T>,
+        vtable: &'static InternalObjectMethods,
+        _heap: &mut boa_heap::Heap,
+    ) -> Self {
+        let inner = Gc::new(VTableObject {
+            object: GcRefCell::new(object),
+            vtable,
+        });
+
+        JsObject { inner }.upcast()
+    }
+
     /// Creates a new ordinary object with its prototype set to the `Object` prototype.
     ///
     /// This is equivalent to calling the specification's abstract operation
@@ -168,6 +182,17 @@ impl JsObject {
         )
     }
 
+    /// Creates a new ordinary object in `heap` with its prototype set to `proto`.
+    ///
+    /// Equivalent to [`OrdinaryObjectCreate(proto)`][call].
+    ///
+    /// [call]: https://tc39.es/ecma262/#sec-ordinaryobjectcreate
+    #[inline]
+    #[must_use]
+    pub fn with_object_proto_in(proto: Self, heap: &mut boa_heap::Heap) -> Self {
+        Self::from_proto_and_data_in(proto, OrdinaryObject, heap)
+    }
+
     /// Creates a new ordinary object, with its prototype set to null.
     ///
     /// This is equivalent to calling the specification's abstract operation
@@ -187,6 +212,17 @@ impl JsObject {
     #[must_use]
     pub fn with_null_proto() -> Self {
         Self::from_proto_and_data(None, OrdinaryObject)
+    }
+
+    /// Creates a new ordinary object in `heap` with its prototype set to null.
+    ///
+    /// Equivalent to [`OrdinaryObjectCreate(null)`][call].
+    ///
+    /// [call]: https://tc39.es/ecma262/#sec-ordinaryobjectcreate
+    #[inline]
+    #[must_use]
+    pub fn with_null_proto_in(heap: &mut boa_heap::Heap) -> Self {
+        Self::from_proto_and_data_in(None, OrdinaryObject, heap)
     }
 
     /// Creates a new object with the provided prototype and object data.
@@ -233,17 +269,40 @@ impl JsObject {
         JsObject { inner }.upcast()
     }
 
-    /// Creates a new object with the provided prototype and object data.
+    /// Creates a new object in `heap` with the provided prototype and object data.
     ///
-    /// This is equivalent to calling the specification's abstract operation [`OrdinaryObjectCreate`],
-    /// with the difference that the `additionalInternalSlotsList` parameter is determined by
-    /// the provided `data`.
+    /// Equivalent to [`OrdinaryObjectCreate`][call] with internal slots determined by `data`.
     ///
-    /// [`OrdinaryObjectCreate`]: https://tc39.es/ecma262/#sec-ordinaryobjectcreate
-    pub(crate) fn from_proto_and_data_with_shared_shape<O: Into<Option<Self>>, T: NativeObject>(
+    /// [call]: https://tc39.es/ecma262/#sec-ordinaryobjectcreate
+    pub fn from_proto_and_data_in<O: Into<Option<Self>>, T: NativeObject>(
+        prototype: O,
+        data: T,
+        _heap: &mut boa_heap::Heap,
+    ) -> Self {
+        let internal_methods = data.internal_methods();
+        let inner = Gc::new(VTableObject {
+            object: GcRefCell::new(Object {
+                data: ObjectData::new(data),
+                properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
+                extensible: true,
+                private_elements: ThinVec::new(),
+            }),
+            vtable: internal_methods,
+        });
+
+        JsObject { inner }.upcast()
+    }
+
+    /// Creates a new typed object in `heap` using a shared shape rooted at `root_shape`.
+    ///
+    /// Equivalent to [`OrdinaryObjectCreate`][call] with internal slots determined by `data`.
+    ///
+    /// [call]: https://tc39.es/ecma262/#sec-ordinaryobjectcreate
+    pub fn from_proto_and_data_with_shared_shape_in<O: Into<Option<Self>>, T: NativeObject>(
         root_shape: &RootShape,
         prototype: O,
         data: T,
+        _heap: &mut boa_heap::Heap,
     ) -> JsObject<T> {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
@@ -1143,6 +1202,30 @@ impl<T: NativeObject> JsObject<T> {
         Self { inner }
     }
 
+    /// Creates a new typed `JsObject` in `heap` from its root shape, prototype, and data.
+    pub fn new_in<O: Into<Option<JsObject>>>(
+        root_shape: &RootShape,
+        prototype: O,
+        data: T,
+        _heap: &mut boa_heap::Heap,
+    ) -> Self {
+        let internal_methods = data.internal_methods();
+        let inner = Gc::new(VTableObject {
+            object: GcRefCell::new(Object {
+                data: ObjectData::new(data),
+                properties: PropertyMap::from_prototype_with_shared_shape(
+                    root_shape,
+                    prototype.into(),
+                ),
+                extensible: true,
+                private_elements: ThinVec::new(),
+            }),
+            vtable: internal_methods,
+        });
+
+        Self { inner }
+    }
+
     /// Creates a new `JsObject` from prototype, and data.
     ///
     /// Note that the returned object will not be erased to be convertible to a
@@ -1161,6 +1244,26 @@ impl<T: NativeObject> JsObject<T> {
     /// assert!(obj.prototype().is_none());
     /// ```
     pub fn new_unique<O: Into<Option<JsObject>>>(prototype: O, data: T) -> Self {
+        let internal_methods = data.internal_methods();
+        let inner = Gc::new(VTableObject {
+            object: GcRefCell::new(Object {
+                data: ObjectData::new(data),
+                properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
+                extensible: true,
+                private_elements: ThinVec::new(),
+            }),
+            vtable: internal_methods,
+        });
+
+        Self { inner }
+    }
+
+    /// Creates a new typed `JsObject` in `heap` with a unique shape from its prototype and data.
+    pub fn new_unique_in<O: Into<Option<JsObject>>>(
+        prototype: O,
+        data: T,
+        _heap: &mut boa_heap::Heap,
+    ) -> Self {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
             object: GcRefCell::new(Object {

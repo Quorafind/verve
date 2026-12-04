@@ -98,26 +98,24 @@ pub struct IteratorPrototypes {
     wrap_for_valid_iterator: JsObject,
 }
 
-impl Default for IteratorPrototypes {
-    fn default() -> Self {
+impl IteratorPrototypes {
+    /// Creates uninitialized iterator prototype objects in `heap`.
+    pub(crate) fn uninit(heap: &mut boa_heap::Heap) -> Self {
         Self {
-            iterator: JsObject::with_null_proto(),
-            async_iterator: JsObject::with_null_proto(),
-            async_from_sync_iterator: JsObject::with_null_proto(),
-            array: JsObject::with_null_proto(),
-            set: JsObject::with_null_proto(),
-            string: JsObject::with_null_proto(),
-            regexp_string: JsObject::with_null_proto(),
-            map: JsObject::with_null_proto(),
+            iterator: JsObject::with_null_proto_in(heap),
+            async_iterator: JsObject::with_null_proto_in(heap),
+            async_from_sync_iterator: JsObject::with_null_proto_in(heap),
+            array: JsObject::with_null_proto_in(heap),
+            set: JsObject::with_null_proto_in(heap),
+            string: JsObject::with_null_proto_in(heap),
+            regexp_string: JsObject::with_null_proto_in(heap),
+            map: JsObject::with_null_proto_in(heap),
             #[cfg(feature = "intl")]
-            segment: JsObject::with_null_proto(),
-            iterator_helper: JsObject::with_null_proto(),
-            wrap_for_valid_iterator: JsObject::with_null_proto(),
+            segment: JsObject::with_null_proto_in(heap),
+            iterator_helper: JsObject::with_null_proto_in(heap),
+            wrap_for_valid_iterator: JsObject::with_null_proto_in(heap),
         }
     }
-}
-
-impl IteratorPrototypes {
     /// Returns the `ArrayIteratorPrototype` object.
     #[inline]
     #[must_use]
@@ -199,8 +197,8 @@ impl IteratorPrototypes {
 pub(crate) struct AsyncIterator;
 
 impl IntrinsicObject for AsyncIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .static_method(|v, _, _| Ok(v.clone()), JsSymbol::async_iterator(), 0)
             .build();
     }
@@ -219,10 +217,12 @@ pub fn create_iter_result_object(value: JsValue, done: bool, context: &mut Conte
     // 3. Perform ! CreateDataPropertyOrThrow(obj, "value", value).
     // 4. Perform ! CreateDataPropertyOrThrow(obj, "done", done).
     let obj = context
+        .vm
+        .realm()
         .intrinsics()
         .templates()
         .iterator_result()
-        .create(OrdinaryObject, vec![value, done.into()]);
+        .create_in(OrdinaryObject, vec![value, done.into()], &mut context.heap);
 
     // 5. Return obj.
     obj.into()

@@ -305,15 +305,15 @@ impl OrdinaryFunction {
 pub struct BuiltInFunctionObject;
 
 impl IntrinsicObject for BuiltInFunctionObject {
-    fn init(realm: &Realm) {
-        let has_instance = BuiltInBuilder::callable(realm, Self::has_instance)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let has_instance = BuiltInBuilder::callable(realm, heap, Self::has_instance)
             .name(js_string!("[Symbol.hasInstance]"))
             .length(1)
             .build();
 
         let throw_type_error = realm.intrinsics().objects().throw_type_error();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .method(Self::apply, js_string!("apply"), 2)
             .method(Self::bind, js_string!("bind"), 1)
             .method(Self::call, js_string!("call"), 1)
@@ -335,7 +335,7 @@ impl IntrinsicObject for BuiltInFunctionObject {
 
         let prototype = realm.intrinsics().constructors().function().prototype();
 
-        BuiltInBuilder::callable_with_object(realm, prototype.clone(), Self::prototype)
+        BuiltInBuilder::callable_with_object(realm, heap, prototype.clone(), Self::prototype)
             .name(js_string!())
             .length(0)
             .build();
@@ -1324,10 +1324,11 @@ fn construct_this(
                 get_prototype_from_constructor(new_target, StandardConstructors::object, context)?
             }
         };
-        let this = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let this = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             OrdinaryObject,
+            &mut context.heap,
         )
         .upcast();
 

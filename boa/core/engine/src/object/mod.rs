@@ -455,6 +455,23 @@ impl<'realm> FunctionObjectBuilder<'realm> {
 
         JsFunction::from_object_unchecked(object)
     }
+
+    /// Build the function object in `heap`.
+    #[must_use]
+    pub fn build_in(self, heap: &mut boa_heap::Heap) -> JsFunction {
+        let object = self.realm.intrinsics().templates().function().create_in(
+            NativeFunctionObject {
+                f: self.function,
+                name: self.name.clone(),
+                constructor: self.constructor,
+                realm: Some(self.realm.clone()),
+            },
+            vec![self.length.into(), self.name.into()],
+            heap,
+        );
+
+        JsFunction::from_object_unchecked(object)
+    }
 }
 
 /// Builder for creating objects with properties.
@@ -500,16 +517,19 @@ impl<'ctx> ObjectInitializer<'ctx> {
     /// Create a new `ObjectBuilder`.
     #[inline]
     pub fn new(context: &'ctx mut Context) -> Self {
-        let object = JsObject::with_object_proto(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let object = JsObject::with_object_proto_in(proto, &mut context.heap);
         Self { context, object }
     }
 
     /// Create a new `ObjectBuilder` with custom [`NativeObject`] data.
     pub fn with_native_data<T: NativeObject>(data: T, context: &'ctx mut Context) -> Self {
-        let object = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
-            context.intrinsics().constructors().object().prototype(),
+        let proto = context.intrinsics().constructors().object().prototype();
+        let object = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            proto,
             data,
+            &mut context.heap,
         )
         .upcast();
         Self { context, object }
@@ -521,9 +541,13 @@ impl<'ctx> ObjectInitializer<'ctx> {
         proto: JsObject,
         context: &'ctx mut Context,
     ) -> Self {
-        let object =
-            JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), proto, data)
-                .upcast();
+        let object = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            proto,
+            data,
+            &mut context.heap,
+        )
+        .upcast();
         Self { context, object }
     }
 
@@ -533,11 +557,11 @@ impl<'ctx> ObjectInitializer<'ctx> {
         B: Into<FunctionBinding>,
     {
         let binding = binding.into();
-        let function = FunctionObjectBuilder::new(self.context.realm(), function)
+        let function = FunctionObjectBuilder::new(self.context.vm.realm(), function)
             .name(binding.name)
             .length(length)
             .constructor(false)
-            .build();
+            .build_in(&mut self.context.heap);
 
         self.object.borrow_mut().insert(
             binding.binding,
@@ -656,11 +680,11 @@ impl<'ctx> ConstructorBuilder<'ctx> {
         B: Into<FunctionBinding>,
     {
         let binding = binding.into();
-        let function = FunctionObjectBuilder::new(self.context.realm(), function)
+        let function = FunctionObjectBuilder::new(self.context.vm.realm(), function)
             .name(binding.name)
             .length(length)
             .constructor(false)
-            .build();
+            .build_in(&mut self.context.heap);
 
         self.prototype.insert(
             binding.binding,
@@ -684,11 +708,11 @@ impl<'ctx> ConstructorBuilder<'ctx> {
         B: Into<FunctionBinding>,
     {
         let binding = binding.into();
-        let function = FunctionObjectBuilder::new(self.context.realm(), function)
+        let function = FunctionObjectBuilder::new(self.context.vm.realm(), function)
             .name(binding.name)
             .length(length)
             .constructor(false)
-            .build();
+            .build_in(&mut self.context.heap);
 
         self.constructor_object.insert(
             binding.binding,
@@ -890,7 +914,11 @@ impl<'ctx> ConstructorBuilder<'ctx> {
                 );
             }
 
-            JsObject::from_object_and_vtable(self.prototype, &ORDINARY_INTERNAL_METHODS)
+            JsObject::from_object_and_vtable_in(
+                self.prototype,
+                &ORDINARY_INTERNAL_METHODS,
+                &mut self.context.heap,
+            )
         };
 
         let constructor = {
@@ -934,7 +962,11 @@ impl<'ctx> ConstructorBuilder<'ctx> {
                 );
             }
 
-            JsObject::from_object_and_vtable(constructor, internal_methods)
+            JsObject::from_object_and_vtable_in(
+                constructor,
+                internal_methods,
+                &mut self.context.heap,
+            )
         };
 
         {

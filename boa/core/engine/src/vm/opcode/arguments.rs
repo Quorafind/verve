@@ -35,7 +35,8 @@ impl CreateMappedArgumentsObject {
             &code.mapped_arguments_binding_indices,
             args,
             &env,
-            context,
+            context.vm.realm(),
+            &mut context.heap,
         );
         context.vm.set_register(value.into(), arguments.into());
     }

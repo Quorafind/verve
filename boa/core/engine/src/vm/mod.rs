@@ -690,6 +690,14 @@ impl Vm {
         unsafe { self.frames.last_mut().unwrap_unchecked() }
     }
 
+    /// Returns the active [`Realm`] of the current call frame.
+    ///
+    /// Exposed on [`Vm`] so internal callers can borrow `context.vm` alongside `&mut context.heap`.
+    #[inline]
+    pub(crate) fn realm(&self) -> &Realm {
+        &self.frame().realm
+    }
+
     /// The word other threads set their requests in, made on first use.
     pub(crate) fn requests(&mut self) -> &std::sync::Arc<sampling::Requests> {
         self.requests.get_or_insert_with(std::sync::Arc::default)

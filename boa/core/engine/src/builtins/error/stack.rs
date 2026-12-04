@@ -200,10 +200,11 @@ pub(super) fn format_stack(
         let prototype = call_site_prototype(context);
         let sites = call_sites(backtrace)
             .map(|site| {
-                JsObject::from_proto_and_data_with_shared_shape(
-                    context.root_shape(),
+                JsObject::from_proto_and_data_with_shared_shape_in(
+                    &context.root_shape,
                     prototype.clone(),
                     site,
+                    &mut context.heap,
                 )
                 .upcast()
                 .into()
@@ -261,7 +262,7 @@ pub(super) fn capture_stack_trace(
         formatted: GcRefCell::new(None),
     });
     let get = FunctionObjectBuilder::new(
-        context.realm(),
+        context.vm.realm(),
         NativeFunction::from_copy_closure_with_captures(
             |this, _, captured: &Gc<Captured>, context| {
                 if let Some(value) = captured.formatted.borrow().as_ref() {
@@ -278,9 +279,9 @@ pub(super) fn capture_stack_trace(
         ),
     )
     .name(js_string!("stack"))
-    .build();
+    .build_in(&mut context.heap);
     let set = FunctionObjectBuilder::new(
-        context.realm(),
+        context.vm.realm(),
         NativeFunction::from_fn_ptr(|this, args, context| {
             if let Some(this) = this.as_object() {
                 this.define_property_or_throw(
@@ -298,7 +299,7 @@ pub(super) fn capture_stack_trace(
     )
     .name(js_string!("stack"))
     .length(1)
-    .build();
+    .build_in(&mut context.heap);
 
     target.define_property_or_throw(
         js_string!("stack"),
