@@ -242,7 +242,7 @@ fn a_checkboxs_indeterminate_is_the_documents_and_a_click_ends_it() {
     page.eval("document.getElementById('c').indeterminate = true");
     let cb = page.find("#c");
     let held = verve_dom::host::with_dom(page.runtime.context(), |dom| {
-        dom.get(cb).map(|n| n.indeterminate)
+        dom.get(cb).map(|n| n.indeterminate())
     });
     assert_eq!(held, Some(true), "the layout reads it from the node");
     assert_eq!(

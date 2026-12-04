@@ -160,8 +160,8 @@ fn caret_rect(view: &View, rank: &dyn Fn(NodeId) -> usize, at: (usize, usize)) -
                     continue;
                 }
                 let source = node_text(view.snapshot, text.node)?;
-                let begin = utf8_offset_to_utf16(source, text.range.start);
-                let finish = utf8_offset_to_utf16(source, text.range.end);
+                let begin = utf8_offset_to_utf16(source, text.range.start as usize);
+                let finish = utf8_offset_to_utf16(source, text.range.end as usize);
                 if (begin..finish).contains(&at.1) {
                     return Some(caret_in(view, block, text, source, at.1));
                 }
@@ -195,8 +195,8 @@ pub(crate) fn caret_in_tree(
                 if text.generated || text.node != text_node {
                     continue;
                 }
-                let begin = utf8_offset_to_utf16(source, text.range.start);
-                let finish = utf8_offset_to_utf16(source, text.range.end);
+                let begin = utf8_offset_to_utf16(source, text.range.start as usize);
+                let finish = utf8_offset_to_utf16(source, text.range.end as usize);
                 if (begin..finish).contains(&utf16_offset) {
                     return Some(local_caret_in(measurer, text, source, utf16_offset));
                 }
@@ -209,7 +209,7 @@ pub(crate) fn caret_in_tree(
     };
     let mut at = snapshot.dom.flat_parent(text_node);
     while let Some(node) = at {
-        if let Some(&index) = tree.by_node.get(&node) {
+        if let Some(index) = tree.box_of(node) {
             if let Some(rect) = scan(index) {
                 return Some((index, rect));
             }
@@ -293,8 +293,14 @@ fn covered_x(
         return None;
     }
     let source = node_text(view.snapshot, fragment.node)?;
-    let begin = (at, utf8_offset_to_utf16(source, fragment.range.start));
-    let finish = (at, utf8_offset_to_utf16(source, fragment.range.end));
+    let begin = (
+        at,
+        utf8_offset_to_utf16(source, fragment.range.start as usize),
+    );
+    let finish = (
+        at,
+        utf8_offset_to_utf16(source, fragment.range.end as usize),
+    );
     if finish <= from || begin >= to {
         return None;
     }
@@ -350,7 +356,7 @@ pub(crate) fn selection_rects(
 /// How far from the fragment's left edge the caret stands before byte `byte` of the node's text.
 pub(crate) fn x_at(fragment: &TextFragment, byte: usize) -> f32 {
     let mut at = 0.;
-    for stop in fragment.stops.iter() {
+    for stop in fragment.stops() {
         if stop.byte as usize <= byte {
             at = stop.x;
         } else {
@@ -399,7 +405,7 @@ pub(crate) fn position_at(view: &View, x: f32, y: f32) -> Option<(NodeId, usize)
                     _ => None,
                 })?;
             let source = node_text(view.snapshot, fragment.node)?;
-            let byte = fragment.stops.iter().map(|stop| stop.byte).max()?;
+            let byte = fragment.stops().map(|stop| stop.byte).max()?;
             Some((fragment.node, utf8_offset_to_utf16(source, byte as usize)))
         })
 }
@@ -439,8 +445,7 @@ fn distance(fragment: &TextFragment, x: f32) -> f32 {
 fn nearest_stop(fragment: &TextFragment, x: f32) -> Option<u32> {
     let local = x - fragment.x;
     fragment
-        .stops
-        .iter()
+        .stops()
         .min_by(|a, b| {
             (a.x - local)
                 .abs()

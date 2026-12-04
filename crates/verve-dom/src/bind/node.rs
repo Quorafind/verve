@@ -521,7 +521,7 @@ const NODE_ACCESSORS: &[Accessor] = &[
                     Some(NodeKind::Text(_)) => "#text".into(),
                     Some(NodeKind::Comment(_)) => "#comment".into(),
                     Some(NodeKind::Document) => "#document".into(),
-                    Some(NodeKind::Doctype(name)) => name.clone(),
+                    Some(NodeKind::Doctype(name)) => name.to_string(),
                     _ => "#document-fragment".into(),
                 }
             })))
@@ -845,10 +845,10 @@ fn equal_nodes(dom: &Dom, a: NodeId, b: NodeId) -> bool {
     ax.sort();
     ay.sort();
     ax == ay
-        && x.children.len() == y.children.len()
-        && x.children
+        && x.children().len() == y.children().len()
+        && x.children()
             .iter()
-            .zip(&y.children)
+            .zip(y.children())
             .all(|(c, d)| equal_nodes(dom, *c, *d))
 }
 

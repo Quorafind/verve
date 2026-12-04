@@ -21,33 +21,35 @@ impl Dom {
         let mut saw_inherit = false;
         match name.as_str() {
             "class" => {
-                node.classes = value.split_whitespace().map(str::to_owned).collect();
+                let classes: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
+                let data = node.element_mut();
+                data.set_classes_vec(classes);
                 // An empty `class=""` is an attribute still.
-                upsert(&mut node.attrs, "class", "");
+                data.upsert_attr("class", "");
             }
             "style" => {
                 let (style, important) = parse_style(value);
                 saw_inherit = style
                     .iter()
                     .any(|(_, v)| v.trim().eq_ignore_ascii_case("inherit"));
-                node.style = style;
-                node.important = important;
-                upsert(&mut node.attrs, "style", "");
+                let data = node.element_mut();
+                data.set_style_vecs(style, important);
+                data.upsert_attr("style", "");
             }
-            "value" if node.draft.is_some() => {
+            "value" if node.draft().is_some() => {
                 // The default value: what the field shows until something is typed or set.
-                upsert(&mut node.attrs, &name, value);
-                if !node.dirty_value {
-                    node.draft = Some(Draft::new(value));
+                node.element_mut().upsert_attr(&name, value);
+                if !node.dirty_value() {
+                    node.set_draft(Some(Draft::new(value)));
                 }
             }
             "checked" if node.tag() == Some("input") => {
-                upsert(&mut node.attrs, &name, value);
-                if !node.dirty_checked {
-                    node.checked = true;
+                node.element_mut().upsert_attr(&name, value);
+                if !node.dirty_checked() {
+                    node.set_checked(true);
                 }
             }
-            _ => upsert(&mut node.attrs, &name, value),
+            _ => node.element_mut().upsert_attr(&name, value),
         }
         if saw_inherit {
             self.inline_inherit = true;
@@ -81,6 +83,24 @@ impl Dom {
         }
     }
 
+    /// Records initial `on*` event-handler attributes on parser-created elements when
+    /// `watch_attrs` is active so disconnected `innerHTML` fragments still install handlers.
+    pub(crate) fn log_parsed_handlers(&mut self, id: NodeId, data: &super::ElementData) {
+        if !self.watch_attrs {
+            return;
+        }
+        for (name, value) in &data.attrs {
+            if name.len() > 2 && name.starts_with("on") {
+                self.attr_log.push(AttrChange {
+                    node: id,
+                    name: name.to_string(),
+                    old: None,
+                    new: Some(value.to_string()),
+                });
+            }
+        }
+    }
+
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
         let name = if self.get(id).is_some_and(|n| n.namespace == Namespace::Html) {
             name.to_ascii_lowercase()
@@ -94,17 +114,15 @@ impl Dom {
         self.attr_ids.forget(id, &name);
         if let Some(node) = self.node_mut(id) {
             match name.as_str() {
-                "class" => node.classes.clear(),
-                "style" => {
-                    node.style.clear();
-                    node.important.clear();
-                }
-                "checked" if node.tag() == Some("input") && !node.dirty_checked => {
-                    node.checked = false
+                "class" => node.element_mut().clear_classes(),
+                "style" => node.element_mut().clear_style(),
+                "checked" if node.tag() == Some("input") && !node.dirty_checked() => {
+                    node.set_checked(false);
                 }
                 _ => {}
             }
-            node.attrs.retain(|(key, _)| *key != name);
+            node.element_mut().remove_attr(&name);
+            node.prune_empty_element();
             if name == "style" {
                 self.mark_style(id);
             } else {
@@ -134,7 +152,7 @@ impl Dom {
             name
         };
         match name {
-            "class" => node.attr("class").map(|_| node.classes.join(" ")),
+            "class" => node.attr("class").map(|_| node.classes_joined()),
             "style" => node.attr("style").map(|_| style_text(node)),
             other => node.attr(other).map(str::to_owned),
         }
@@ -145,12 +163,12 @@ impl Dom {
         let Some(node) = self.get(id) else {
             return Vec::new();
         };
-        node.attrs
+        node.attrs()
             .iter()
-            .map(|(key, value)| match key.as_str() {
-                "class" => (key.clone(), node.classes.join(" ")),
-                "style" => (key.clone(), style_text(node)),
-                _ => (key.clone(), value.clone()),
+            .map(|(key, value)| match key.as_ref() {
+                "class" => (key.to_string(), node.classes_joined()),
+                "style" => (key.to_string(), style_text(node)),
+                _ => (key.to_string(), value.to_string()),
             })
             .collect()
     }
@@ -161,12 +179,15 @@ impl Dom {
         let Some(node) = self.node_mut(id) else {
             return;
         };
-        let before = node.classes.clone();
-        f(&mut node.classes);
-        if node.classes == before && node.attr("class").is_some() {
+        let before: Vec<String> = node.classes().iter().map(|c| c.to_string()).collect();
+        let mut after = before.clone();
+        f(&mut after);
+        if after == before && node.attr("class").is_some() {
             return;
         }
-        upsert(&mut node.attrs, "class", "");
+        let data = node.element_mut();
+        data.set_classes_vec(after);
+        data.upsert_attr("class", "");
         self.mark(id);
         self.record(Mutation::Attributes {
             target: id,
@@ -213,25 +234,20 @@ impl Dom {
             if node.style_value(property).is_none() {
                 return;
             }
-            node.style.retain(|(k, _)| k != property);
-            node.important.retain(|k| k != property);
+            node.element_mut().remove_style_prop(property);
         } else {
             if node.style_value(property) == Some(value)
-                && node.important.iter().any(|k| k == property) == important
+                && node.has_important(property) == important
             {
                 return;
             }
             // Setting a property that is there takes it from its place to the end, as
             // CSSOM's "set a CSS declaration" does, so the later of two names in one logical
             // group (`margin-left`, `margin-inline-start`) wins.
-            node.style.retain(|(k, _)| k != property);
-            node.style.push((property.to_owned(), value.to_owned()));
-            node.important.retain(|k| k != property);
-            if important {
-                node.important.push(property.to_owned());
-            }
+            node.element_mut()
+                .set_style_prop(property, value, important);
         }
-        upsert(&mut node.attrs, "style", "");
+        node.element_mut().upsert_attr("style", "");
         if value.trim().eq_ignore_ascii_case("inherit") {
             self.inline_inherit = true;
         }
@@ -244,19 +260,12 @@ impl Dom {
     }
 }
 
-pub(super) fn upsert(list: &mut Vec<(String, String)>, key: &str, value: &str) {
-    match list.iter_mut().find(|(k, _)| k == key) {
-        Some(entry) => entry.1 = value.to_owned(),
-        None => list.push((key.to_owned(), value.to_owned())),
-    }
-}
-
 /// The inline style as `style="…"` writes it.
 fn style_text(node: &Node) -> String {
-    node.style
+    node.style()
         .iter()
         .map(|(k, v)| {
-            if node.important.contains(k) {
+            if node.has_important(k) {
                 format!("{k}: {v} !important;")
             } else {
                 format!("{k}: {v};")

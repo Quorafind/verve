@@ -860,11 +860,11 @@ pub(crate) fn kind_of(
             return Some(text_field(snapshot, node, lines, origin));
         }
         Sort::Checkbox => ControlKind::Checkbox {
-            checked: found.checked,
-            indeterminate: found.indeterminate,
+            checked: found.checked(),
+            indeterminate: found.indeterminate(),
         },
         Sort::Radio => ControlKind::Radio {
-            checked: found.checked,
+            checked: found.checked(),
         },
         Sort::Select => ControlKind::Select {
             options: options_of(snapshot, node),
@@ -985,7 +985,7 @@ fn text_field(
         multiline,
         focused,
     };
-    let Some(draft) = found.and_then(|n| n.draft.as_ref()) else {
+    let Some(draft) = found.and_then(|n| n.draft()) else {
         return none;
     };
     let field = Field::of(snapshot, node, lines, draft.text());
@@ -1025,7 +1025,7 @@ pub(crate) fn field_selection(
     lines: &InlineLayout,
 ) -> Vec<Rect> {
     let dom = &snapshot.dom;
-    let Some(draft) = dom.get(node).and_then(|found| found.draft.as_ref()) else {
+    let Some(draft) = dom.get(node).and_then(|found| found.draft()) else {
         return Vec::new();
     };
     let selection = draft.selection();
@@ -1043,7 +1043,7 @@ pub(crate) fn field_hit(
     lines: &InlineLayout,
     (x, y): (f32, f32),
 ) -> Option<(usize, usize)> {
-    let draft = snapshot.dom.get(node)?.draft.as_ref()?;
+    let draft = snapshot.dom.get(node)?.draft()?;
     Some(Field::of(snapshot, node, Some(lines), draft.text()).hit(x, y))
 }
 
@@ -1055,7 +1055,7 @@ pub(crate) fn caret_spot(
     lines: Option<&InlineLayout>,
 ) -> Option<Rect> {
     let dom = &snapshot.dom;
-    let draft = dom.get(node)?.draft.as_ref()?;
+    let draft = dom.get(node)?.draft()?;
     if dom.focused != Some(node) {
         return None;
     }
@@ -1135,13 +1135,10 @@ impl<'a> Field<'a> {
                 line.fragments
                     .iter()
                     .filter_map(move |fragment| match fragment {
-                        // The ellipsis of `text-overflow` is generated text of the field too: it has
-                        // two stops, both at byte 0.
+                        // The ellipsis of `text-overflow` is generated text of the field too;
+                        // skip synthesized markers that do not map to value characters.
                         Fragment::Text(text)
-                            if text.generated
-                                && text.node == owner
-                                && !(text.stops.len() == 2
-                                    && text.stops.get(1).is_some_and(|s| s.byte == 0)) =>
+                            if text.generated && text.node == owner && !text.is_marker() =>
                         {
                             Some((at, line, text))
                         }
@@ -1157,7 +1154,7 @@ impl<'a> Field<'a> {
         // The last piece that ends at or before the caret, with the line it is on.
         let mut before: Option<(usize, usize, Spot)> = None;
         for (index, line, piece) in self.pieces() {
-            let (Some(first), Some(last)) = (piece.stops.first(), piece.stops.last()) else {
+            let (Some(first), Some(last)) = (piece.first_stop(), piece.last_stop()) else {
                 continue;
             };
             let (first, last) = (first.byte as usize, last.byte as usize);
@@ -1244,16 +1241,16 @@ impl<'a> Field<'a> {
         let Some(&(_, _, piece)) = near else {
             let behind = pieces.iter().rev().find(|(at, ..)| *at < row);
             let from = behind.map_or((0, row), |(at, _, p)| {
-                (p.stops.last().map_or(0, |s| s.byte as usize), row - at)
+                (p.last_stop().map_or(0, |s| s.byte as usize), row - at)
             });
             let spot = self.after_breaks(from.0, from.1);
             return (self.value_byte(spot), self.value_byte(spot));
         };
         let local = x - piece.x;
-        let nearest = (piece.stops.iter())
+        let nearest = (piece.stops())
             .min_by(|a, b| (a.x - local).abs().total_cmp(&(b.x - local).abs()))
             .map_or(0, |stop| stop.byte as usize);
-        let last = piece.stops.last().map_or(0, |stop| stop.byte as usize);
+        let last = piece.last_stop().map_or(0, |stop| stop.byte as usize);
         // A line that ends in a break: its end is before the break, not after it.
         let nearest = if nearest == last
             && last > 0
@@ -1266,7 +1263,7 @@ impl<'a> Field<'a> {
         } else {
             nearest
         };
-        let before = piece.stops.iter().rev().find(|stop| stop.x <= local);
+        let before = piece.stops().rev().find(|stop| stop.x <= local);
         let mut under = before.map_or(0, |stop| stop.byte as usize);
         if under >= last {
             under = if self
@@ -1276,12 +1273,7 @@ impl<'a> Field<'a> {
             {
                 last
             } else {
-                piece
-                    .stops
-                    .iter()
-                    .rev()
-                    .nth(1)
-                    .map_or(0, |s| s.byte as usize)
+                piece.stops().rev().nth(1).map_or(0, |s| s.byte as usize)
             };
         }
         (self.value_byte(nearest), self.value_byte(under))
@@ -1335,7 +1327,7 @@ impl<'a> Field<'a> {
         let (from, to) = (self.shown_byte(from), self.shown_byte(to));
         self.pieces()
             .filter_map(|(_, line, piece)| {
-                let (first, last) = (piece.stops.first()?, piece.stops.last()?);
+                let (first, last) = (piece.first_stop()?, piece.last_stop()?);
                 let (low, high) = (from.max(first.byte as usize), to.min(last.byte as usize));
                 (high > low).then(|| {
                     let (x0, x1) = (piece.x + x_at(piece, low), piece.x + x_at(piece, high));

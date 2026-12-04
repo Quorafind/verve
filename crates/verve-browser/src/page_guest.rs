@@ -37,6 +37,10 @@ const IDLE_SWEEP_DELAY: Duration = Duration::from_secs(2);
 /// once idle in the background for this duration.
 const HIBERNATE_DELAY: Duration = Duration::from_secs(6);
 
+/// Maximum duration to hold back first paint while render-blocking `<head>` stylesheets load,
+/// preventing FOUC while guaranteeing progress if a stylesheet server hangs.
+const BLOCKING_SHEET_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Per-tab Boa GC minimum allocation threshold (8 MiB instead of the 24 MiB desktop-app default).
 const TAB_GC_THRESHOLD: usize = 8 * 1024 * 1024;
 
@@ -126,6 +130,7 @@ pub struct WebPageGuest {
     layout_used_at: Instant,
     said_keep_alive: bool,
     needs_publish: bool,
+    blocking_since: Option<Instant>,
     pending_events: Vec<TabEvent>,
     stopped: bool,
 }
@@ -190,6 +195,7 @@ impl WebPageGuest {
             layout_used_at: Instant::now(),
             said_keep_alive: false,
             needs_publish: config.visible,
+            blocking_since: None,
             pending_events: Vec::new(),
             stopped: false,
         }
@@ -207,6 +213,7 @@ impl WebPageGuest {
     pub fn load_url(&mut self, url: &str) {
         self.note_activity();
         self.stopped = false;
+        self.blocking_since = None;
         if url.eq_ignore_ascii_case(START_URL) {
             self.url = START_URL.to_owned();
             self.document
@@ -599,6 +606,9 @@ impl Guest for WebPageGuest {
             }
         });
         let hibernate = self.hibernate_due();
+        let blocking_release = self
+            .blocking_since
+            .and_then(|since| BLOCKING_SHEET_TIMEOUT.checked_sub(since.elapsed()));
         due.into_iter()
             .chain(loading_poll)
             .chain(decoding)
@@ -607,6 +617,7 @@ impl Guest for WebPageGuest {
             .chain(release)
             .chain(idle_sweep)
             .chain(hibernate)
+            .chain(blocking_release)
             .min()
     }
 
@@ -623,6 +634,15 @@ impl Guest for WebPageGuest {
         if self.document.is_hidden() {
             self.said_wants_frame = false;
             return None;
+        }
+        if !self.stopped && self.document.has_blocking_sheets() {
+            let since = *self.blocking_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < BLOCKING_SHEET_TIMEOUT {
+                self.needs_publish = true;
+                return None;
+            }
+        } else {
+            self.blocking_since = None;
         }
         let forced = std::mem::take(&mut self.needs_publish);
         self.document.commit_canvases();
@@ -658,7 +678,6 @@ impl Guest for WebPageGuest {
             || new_videos
             || moved
             || open_select.is_some()
-            || wants_frame
             || flipped;
         wanted.then(|| PageView {
             applied,
@@ -975,8 +994,13 @@ impl TabSession {
         };
         let view = isolate.take_view();
         let events = isolate.take_events();
+        let dead = matches!(isolate.health(), verve::isolate::Health::Dead(_));
         let mut actions = Vec::new();
         let mut meta_dirty = false;
+        if dead && self.loading {
+            self.loading = false;
+            meta_dirty = true;
+        }
         let mut pending_nav: Option<(String, bool)> = None;
         let mut pending_reload = false;
         for event in events {

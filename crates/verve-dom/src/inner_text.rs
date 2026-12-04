@@ -74,7 +74,7 @@ fn collect(dom: &Dom, styles: &impl Fn(NodeId) -> Styles, id: NodeId, out: &mut 
             }
             return;
         }
-        NodeKind::Element(tag) => tag.as_str(),
+        NodeKind::Element(tag) => tag.as_ref(),
         _ => "",
     };
     let own = (!element.is_empty()).then(|| styles(id));

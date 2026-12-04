@@ -32,8 +32,8 @@ impl Dom {
             }
             if let Some(node) = slot.node.take() {
                 match Arc::try_unwrap(node) {
-                    Ok(node) => stack.extend(node.children),
-                    Err(shared) => stack.extend(shared.children.iter().copied()),
+                    Ok(mut node) => stack.extend(node.children_mut().take_vec()),
+                    Err(shared) => stack.extend(shared.children().iter().copied()),
                 }
                 stack.extend(self.shadows.forget(at));
                 stack.extend(self.iframes.forget(at));

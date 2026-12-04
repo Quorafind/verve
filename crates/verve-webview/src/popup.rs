@@ -78,21 +78,19 @@ pub(crate) fn find(
     offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
 ) -> Option<(Rect, Arc<[SelectOption]>)> {
     list.placed(offset_of).into_iter().find_map(|placed| {
-        let PaintItem::Control {
-            node: found,
-            bounds,
-            kind:
-                ControlKind::Select {
-                    options,
-                    list: None,
-                    ..
-                },
-            look,
-        } = placed.item
+        let PaintItem::Control(ctrl) = placed.item else {
+            return None;
+        };
+        let ControlKind::Select {
+            options,
+            list: None,
+            ..
+        } = &ctrl.kind
         else {
             return None;
         };
-        (*found == node && !look.disabled).then(|| (placed.in_window(*bounds), Arc::clone(options)))
+        (ctrl.node == node && !ctrl.look.disabled)
+            .then(|| (placed.in_window(ctrl.bounds), Arc::clone(options)))
     })
 }
 

@@ -50,6 +50,10 @@ pub struct DisplayList {
     /// node; one that is not in it is at `[0, 0]`. This is where the offsets are: the items hold
     /// none, so scrolling a frame makes no item different.
     pub scrolls: HashMap<NodeId, [f32; 2]>,
+    /// Scroll-frame nodes that enclose at least one `position: sticky` box. Their sticky items
+    /// have their offset compensation baked into `items` at `scrolls`, so the shell must not
+    /// speculatively shift these frames ahead of the renderer.
+    pub sticky_scrolls: Arc<Vec<NodeId>>,
 }
 
 /// Names a chunk across the lists one engine makes, so that a chunk is known again when the list
@@ -91,7 +95,7 @@ fn reframe(item: &mut PaintItem, frame_of: &dyn Fn(ImageKey) -> Option<u32>) {
                 *frame = at;
             }
         }
-        PaintItem::Box { background, .. } => background.iter_mut().for_each(|fill| {
+        PaintItem::Box(item) => item.background.iter_mut().for_each(|fill| {
             if let Fill::Picture { image, frame, .. } = fill
                 && let Some(at) = frame_of(*image)
             {
@@ -221,7 +225,14 @@ impl DisplayList {
     /// The caret of the text field `node` in the window, as wide as the caret is: where the
     /// shell puts a candidate window. `None` when the field has none (it has no focus).
     pub fn caret_of(&self, node: NodeId) -> Option<Rect> {
-        let is_it = |item: &PaintItem| matches!(item, PaintItem::Control { node: n, kind: ControlKind::TextField { caret: Some(_), .. }, .. } if *n == node);
+        let is_it = |item: &PaintItem| {
+            matches!(
+                item,
+                PaintItem::Control(ctrl)
+                    if ctrl.node == node
+                        && matches!(ctrl.kind, ControlKind::TextField { caret: Some(_), .. })
+            )
+        };
         if !self.items.iter().any(is_it) {
             return None;
         }
@@ -229,13 +240,12 @@ impl DisplayList {
             .placed
             .into_iter()
             .find_map(|placed| match placed.item {
-                PaintItem::Control {
-                    kind:
-                        ControlKind::TextField {
-                            caret: Some(caret), ..
-                        },
-                    ..
-                } if is_it(placed.item) => Some(placed.in_window(*caret)),
+                PaintItem::Control(ctrl) if is_it(placed.item) => match ctrl.kind {
+                    ControlKind::TextField {
+                        caret: Some(caret), ..
+                    } => Some(placed.in_window(caret)),
+                    _ => None,
+                },
                 _ => None,
             })
     }
@@ -278,7 +288,7 @@ impl DisplayList {
                 | PaintItem::PushOpacity(_)
                 | PaintItem::PushMask(_)
                 | PaintItem::PushTransform(_)
-                | PaintItem::PushFilter { .. }
+                | PaintItem::PushFilter(_)
                 | PaintItem::PushBlendMode(_)
                 | PaintItem::PushTextClip { .. } => {
                     open.push(now);
@@ -310,7 +320,7 @@ impl DisplayList {
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
     ) {
         match item {
-            PaintItem::PushClip { bounds, .. } => {
+            PaintItem::PushClip { bounds, radii } => {
                 let seen = Rect::new(
                     bounds.x - now.shift[0],
                     bounds.y - now.shift[1],
@@ -318,6 +328,9 @@ impl DisplayList {
                     bounds.height,
                 );
                 now.clip = Some(now.clip.map_or(seen, |outer| meet(outer, seen)));
+                if radii.iter().any(|&r| r > 0.01) {
+                    now.rounded_clip = Some((seen, *radii));
+                }
             }
             PaintItem::PushScroll { node } => {
                 let offset = offset_of(*node)
@@ -330,34 +343,61 @@ impl DisplayList {
                 });
                 now.frame = Some(walk.frames.len() - 1);
             }
-            PaintItem::PushOpacity(alpha) => now.opacity *= alpha,
+            PaintItem::PushOpacity(alpha) => {
+                if now.opacity_group.is_none() && *alpha > 0.001 && *alpha < 0.999 {
+                    now.opacity_group = Some((item_index, *alpha));
+                }
+                now.opacity *= alpha;
+            }
             PaintItem::PushMask(mask) => self.open_mask(mask, now, walk, offset_of),
-            PaintItem::PushTransform(matrix) => {
-                let in_window = Affine2D { m: *matrix }.around(-now.shift[0], -now.shift[1]);
+            PaintItem::PushTransform(tf) => {
+                // `PushTransform` opens in stacking-context order (before inner `PushScroll`
+                // frames), so it derives its scroll shift from its own enclosing scroll chain —
+                // matching `open_mask` — rather than `now.shift` (which is still `[0, 0]`).
+                let tshift = self.scroll_shift(&tf.scrolls, offset_of);
+                let in_window = Affine2D { m: tf.matrix }.around(-tshift[0], -tshift[1]);
                 now.transform = Some(match now.transform {
                     Some(prev) => (Affine2D { m: prev } * in_window).m,
                     None => in_window.m,
                 });
             }
-            PaintItem::PushFilter { .. } => now.filter = Some((item_index, now.shift)),
+            PaintItem::PushFilter(filter) => {
+                let fshift = self.scroll_shift(&filter.scrolls, offset_of);
+                now.filter = Some((item_index, fshift));
+            }
             PaintItem::PushBlendMode(mode) => now.blend_mode = *mode,
+            PaintItem::PushTextClip { .. } => now.text_clip = Some((item_index, now.shift)),
             _ => {}
         }
     }
 
     fn place_item<'a>(&'a self, item: &'a PaintItem, now: &Under) -> Placed<'a> {
         let filter = now.filter.and_then(|(idx, fshift)| match &self.items[idx] {
-            PaintItem::PushFilter { bounds, filters } => Some((
+            PaintItem::PushFilter(filter) => Some((
                 Rect::new(
-                    bounds.x - fshift[0],
-                    bounds.y - fshift[1],
-                    bounds.width,
-                    bounds.height,
+                    filter.bounds.x - fshift[0],
+                    filter.bounds.y - fshift[1],
+                    filter.bounds.width,
+                    filter.bounds.height,
                 ),
-                filters.as_slice(),
+                filter.filters.as_slice(),
             )),
             _ => None,
         });
+        let text_clip = now
+            .text_clip
+            .and_then(|(idx, tshift)| match &self.items[idx] {
+                PaintItem::PushTextClip { bounds, fills } => Some((
+                    Rect::new(
+                        bounds.x - tshift[0],
+                        bounds.y - tshift[1],
+                        bounds.width,
+                        bounds.height,
+                    ),
+                    fills.as_slice(),
+                )),
+                _ => None,
+            });
         let listed = match item {
             PaintItem::Scroller { node, .. } => self.scrolls.get(node).copied().unwrap_or([0.; 2]),
             _ => [0.; 2],
@@ -366,14 +406,31 @@ impl DisplayList {
             item,
             shift: now.shift,
             clip: now.clip,
+            rounded_clip: now.rounded_clip,
             opacity: now.opacity,
+            opacity_group: now.opacity_group,
             frame: now.frame,
             mask: now.mask,
             transform: now.transform,
             blend_mode: now.blend_mode,
             filter,
+            text_clip,
             listed,
         }
+    }
+
+    /// Combined scroll shift for a list of enclosing scroll-frame nodes.
+    fn scroll_shift(
+        &self,
+        scrolls: &[NodeId],
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+    ) -> [f32; 2] {
+        scrolls.iter().fold([0.; 2], |shift, node| {
+            let offset = offset_of(*node)
+                .or_else(|| self.scrolls.get(node).copied())
+                .unwrap_or([0.; 2]);
+            [shift[0] + offset[0], shift[1] + offset[1]]
+        })
     }
 
     /// Opens `mask` in the walk: its box is moved by how far the scroll containers it is in have
@@ -385,12 +442,7 @@ impl DisplayList {
         walk: &mut Walk<'a>,
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
     ) {
-        let shift = mask.scrolls.iter().fold([0.; 2], |shift, node| {
-            let offset = offset_of(*node)
-                .or_else(|| self.scrolls.get(node).copied())
-                .unwrap_or([0.; 2]);
-            [shift[0] + offset[0], shift[1] + offset[1]]
-        });
+        let shift = self.scroll_shift(&mask.scrolls, offset_of);
         walk.masks.push(PlacedMask {
             item: mask,
             shift,
@@ -497,12 +549,15 @@ impl Chunk {
         let Some(bounds) = self.bounds else {
             return true;
         };
-        let shown = Rect::new(
+        let mut shown = Rect::new(
             bounds.x - now.shift[0],
             bounds.y - now.shift[1],
             bounds.width,
             bounds.height,
         );
+        if let Some(m) = now.transform {
+            shown = Affine2D { m }.map_rect(shown);
+        }
         shown.intersection(window).is_some()
             && now
                 .clip
@@ -525,10 +580,9 @@ impl PaintItem {
             )
         };
         match self {
-            PaintItem::Box {
-                bounds, shadows, ..
-            } => {
-                let by = shadows
+            PaintItem::Box(item) => {
+                let by = item
+                    .shadows
                     .iter()
                     .map(|shadow| {
                         // GPUI takes the blur as the deviation of the blur and draws to three of
@@ -538,7 +592,7 @@ impl PaintItem {
                             + shadow.offset[0].abs().max(shadow.offset[1].abs())
                     })
                     .fold(0., f32::max);
-                Some(grow(bounds, by))
+                Some(grow(&item.bounds, by))
             }
             PaintItem::Glyphs {
                 origin,
@@ -558,9 +612,9 @@ impl PaintItem {
             // A control may draw a focus ring beyond its box.
             PaintItem::Image { bounds, .. }
             | PaintItem::Video { bounds, .. }
-            | PaintItem::Control { bounds, .. }
-            | PaintItem::BackdropFilter { bounds, .. }
-            | PaintItem::BorderImage { bounds, .. } => Some(grow(bounds, 4.)),
+            | PaintItem::BackdropFilter { bounds, .. } => Some(grow(bounds, 4.)),
+            PaintItem::Control(ctrl) => Some(grow(&ctrl.bounds, 4.)),
+            PaintItem::BorderImage(img) => Some(grow(&img.bounds, 4.)),
             PaintItem::Scroller { viewport, .. } => Some(*viewport),
             PaintItem::Hitbox { bounds, .. } => Some(*bounds),
             _ => None,
@@ -572,26 +626,32 @@ impl PaintItem {
 #[derive(Clone, Copy)]
 struct Under {
     clip: Option<Rect>,
+    rounded_clip: Option<(Rect, [f32; 4])>,
     shift: [f32; 2],
     opacity: f32,
+    opacity_group: Option<(usize, f32)>,
     frame: Option<usize>,
     mask: Option<usize>,
     transform: Option<[f32; 6]>,
     blend_mode: BlendMode,
     filter: Option<(usize, [f32; 2])>,
+    text_clip: Option<(usize, [f32; 2])>,
 }
 
 impl Under {
     /// Under nothing: the page before any effect opens.
     const OUTSIDE: Under = Under {
         clip: None,
+        rounded_clip: None,
         shift: [0.; 2],
         opacity: 1.,
+        opacity_group: None,
         frame: None,
         mask: None,
         transform: None,
         blend_mode: BlendMode::Normal,
         filter: None,
+        text_clip: None,
     };
 }
 
@@ -635,8 +695,13 @@ pub struct Placed<'a> {
     pub shift: [f32; 2],
     /// The clips it is under, met, in window coordinates.
     pub clip: Option<Rect>,
+    /// Active rounded clip (`overflow: hidden` with `border-radius` or `clip-path: inset(... round ...)`).
+    pub rounded_clip: Option<(Rect, [f32; 4])>,
     /// The opacity of the groups it is in, multiplied.
     pub opacity: f32,
+    /// Enclosing `PushOpacity` group `(item_index, alpha)` when `0 < alpha < 1`, for isolated
+    /// group-opacity compositing when shapes within the group overlap.
+    pub opacity_group: Option<(usize, f32)>,
     /// The innermost scroll frame it is in, as an index into the walk's frame table.
     frame: Option<usize>,
     /// The innermost mask it is in, as an index into the masks [`DisplayList::placed_masked`] gives.
@@ -647,6 +712,8 @@ pub struct Placed<'a> {
     pub blend_mode: BlendMode,
     /// Active CSS `filter` bounds (window space) and operation list, if inside a filter group.
     pub filter: Option<(Rect, &'a [FilterOp])>,
+    /// Active `background-clip: text` fill bounds (window space) and fills, if inside a text-clip group.
+    pub text_clip: Option<(Rect, &'a [Fill])>,
     /// For a [`PaintItem::Scroller`], the offset the list has for it.
     listed: [f32; 2],
 }
@@ -752,24 +819,70 @@ pub struct ResolvedHitbox {
     pub app_region: Option<AppRegionKind>,
 }
 
+/// Payload of [`PaintItem::Box`], boxed out of the enum so compact variants (`Glyphs`, `Hitbox`,
+/// `PushClip`, etc.) stay small.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoxItem {
+    pub node: NodeId,
+    pub bounds: Rect,
+    /// The radius (or horizontal radius when `radii_y` is `Some`) of each corner
+    /// (top left, top right, bottom right, bottom left).
+    pub radii: [f32; 4],
+    /// Optional vertical radii for elliptical `border-radius: x / y` corners.
+    pub radii_y: Option<[f32; 4]>,
+    /// Back to front.
+    pub background: Vec<Fill>,
+    /// Per-layer `background-blend-mode` aligned with `background` (empty when all `Normal`).
+    pub background_blend: Vec<BlendMode>,
+    pub border: Border,
+    /// First in the list is on top, as in CSS.
+    pub shadows: Vec<Shadow>,
+}
+
+/// Payload of [`PaintItem::Control`], boxed out of the enum.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlItem {
+    pub node: NodeId,
+    pub bounds: Rect,
+    pub kind: ControlKind,
+    pub look: ControlLook,
+}
+
+/// Payload of [`PaintItem::BorderImage`], boxed out of the enum.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BorderImageItem {
+    pub node: NodeId,
+    pub bounds: Rect,
+    pub widths: [f32; 4],
+    pub fill: Fill,
+    pub slice: [f32; 4],
+    pub fill_center: bool,
+    pub repeat: [BorderImageRepeat; 2],
+}
+
+/// Payload of [`PaintItem::PushTransform`], boxed out of the enum.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransformItem {
+    pub matrix: [f32; 6],
+    /// Enclosing scroll-frame nodes whose scroll offsets shift this transform's anchor into
+    /// window space (matching [`MaskItem::scrolls`]).
+    pub scrolls: Vec<NodeId>,
+}
+
+/// Payload of [`PaintItem::PushFilter`], boxed out of the enum.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilterItem {
+    pub bounds: Rect,
+    pub filters: Vec<FilterOp>,
+    /// Enclosing scroll-frame nodes whose scroll offsets shift `bounds` into window space.
+    pub scrolls: Vec<NodeId>,
+}
+
 /// One thing to draw, or a change to how the items after it are drawn.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaintItem {
     /// A box: its shadows, then its backgrounds, then its border.
-    Box {
-        node: NodeId,
-        bounds: Rect,
-        /// The radius (or horizontal radius when `radii_y` is `Some`) of each corner
-        /// (top left, top right, bottom right, bottom left).
-        radii: [f32; 4],
-        /// Optional vertical radii for elliptical `border-radius: x / y` corners.
-        radii_y: Option<[f32; 4]>,
-        /// Back to front.
-        background: Vec<Fill>,
-        border: Border,
-        /// First in the list is on top, as in CSS.
-        shadows: Vec<Shadow>,
-    },
+    Box(Box<BoxItem>),
     /// Text in one font and colour (P31).
     Glyphs {
         node: NodeId,
@@ -807,12 +920,7 @@ pub enum PaintItem {
         fit: ObjectFit,
     },
     /// A form control the shell draws in the platform's way (P32).
-    Control {
-        node: NodeId,
-        bounds: Rect,
-        kind: ControlKind,
-        look: ControlLook,
-    },
+    Control(Box<ControlItem>),
     /// Everything up to the matching [`PaintItem::PopClip`] is cut to `bounds` with rounded corners.
     PushClip {
         bounds: Rect,
@@ -833,14 +941,11 @@ pub enum PaintItem {
     PushMask(Arc<MaskItem>),
     PopMask,
     /// Everything up to the matching [`PaintItem::PopTransform`] is drawn under the 2D affine
-    /// transform `[a, b, c, d, e, f]` in the current scroll frame's coordinate space.
-    PushTransform([f32; 6]),
+    /// transform `[a, b, c, d, e, f]` in the coordinate space of its enclosing scroll frames.
+    PushTransform(Box<TransformItem>),
     PopTransform,
     /// Everything up to the matching [`PaintItem::PopFilter`] is rasterized and filtered.
-    PushFilter {
-        bounds: Rect,
-        filters: Vec<FilterOp>,
-    },
+    PushFilter(Box<FilterItem>),
     PopFilter,
     /// Filters the already-painted backdrop behind `bounds` before the box paints itself.
     BackdropFilter {
@@ -858,15 +963,7 @@ pub enum PaintItem {
     },
     PopTextClip,
     /// Nine-slice CSS `border-image` painted around `bounds`.
-    BorderImage {
-        node: NodeId,
-        bounds: Rect,
-        widths: [f32; 4],
-        fill: Fill,
-        slice: [f32; 4],
-        fill_center: bool,
-        repeat: [BorderImageRepeat; 2],
-    },
+    BorderImage(Box<BorderImageItem>),
     /// Where the pointer reaches `node`. `bounds` is the border box in the space of the frames it
     /// is in, cut to the clips in the same frame; [`DisplayList::resolved_hitboxes`] places it.
     Hitbox {
@@ -902,8 +999,9 @@ pub enum Fill {
     /// ([`DisplayList::rasters`]) and the picture is stretched over the box.
     Raster(ImageKey),
     /// A `background-image: url()` layer: the tiles of the picture, cut to `area`. Rectangles are
-    /// relative to the top left of the box's border box. The tile at `(i, j)` is `tile` moved by
-    /// `(i * step[0], j * step[1])`, for `i` below `count[0]` and `j` below `count[1]`.
+    /// relative to the top left of the box's border box unless `fixed` is true (viewport-relative).
+    /// The tile at `(i, j)` is `tile` moved by `(i * step[0], j * step[1])`, for `i` below
+    /// `count[0]` and `j` below `count[1]`.
     Picture {
         image: ImageKey,
         area: Rect,
@@ -911,6 +1009,8 @@ pub enum Fill {
         step: [f32; 2],
         count: [u32; 2],
         frame: u32,
+        /// Whether `background-attachment: fixed` anchors tiles to the viewport origin.
+        fixed: bool,
     },
 }
 
@@ -1119,11 +1219,7 @@ mod tests {
         let list = DisplayList {
             revision: 1,
             items: vec![hitbox(1, 0.), hitbox(2, 5.), PaintItem::PopClip].into(),
-            rasters: Default::default(),
-            vectors: Default::default(),
-            root: None,
-            chunks: Default::default(),
-            scrolls: HashMap::new(),
+            ..DisplayList::default()
         };
         let none = |_: NodeId| None;
         assert_eq!(list.hit_test(2., 2., &none), Some(1));
@@ -1154,11 +1250,8 @@ mod tests {
                 },
             ]
             .into(),
-            rasters: Default::default(),
-            vectors: Default::default(),
-            root: None,
-            chunks: Default::default(),
             scrolls: HashMap::from([(9, [120., 0.])]),
+            ..DisplayList::default()
         };
         let own = |_: NodeId| None;
         // At the list's own offset the box (150..160 in the frame) is at 30..40 in the window.
@@ -1202,11 +1295,8 @@ mod tests {
                 scroller(1, 100., [100., 400.]),
             ]
             .into(),
-            rasters: Default::default(),
-            vectors: Default::default(),
-            root: None,
-            chunks: Default::default(),
             scrolls: HashMap::from([(2, [0., 50.])]),
+            ..DisplayList::default()
         };
         let own = |_: NodeId| None;
         // Down: the inner one is at its end, so the outer takes it.
@@ -1240,11 +1330,7 @@ mod tests {
                 hitbox(3, 0.),
             ]
             .into(),
-            rasters: Default::default(),
-            vectors: Default::default(),
-            root: None,
-            chunks: Default::default(),
-            scrolls: HashMap::new(),
+            ..DisplayList::default()
         };
         let seen: Vec<f32> = list
             .placed(&|_| None)
@@ -1301,5 +1387,10 @@ mod frames {
             bounds.x = 5.;
         }
         list
+    }
+
+    #[test]
+    fn paint_item_stays_compact() {
+        assert!(std::mem::size_of::<PaintItem>() <= 72);
     }
 }

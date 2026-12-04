@@ -1,6 +1,7 @@
 //! The layout engine: a snapshot in, geometry and a display list out.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -10,7 +11,9 @@ use crate::cache::LayoutCache;
 use crate::chunks;
 use crate::display_list::DisplayList;
 use crate::edit::{self, Edits};
-use crate::engine_helpers::{calm, editable_caret, list_for, placements, rects_of, reread_markers};
+use crate::engine_helpers::{
+    calm, canvas_frame_only, editable_caret, list_for, placements, rects_of, reread_markers,
+};
 use crate::engine_paint::{build_located, scroll_steady};
 use crate::fonts::FontRegistry;
 use crate::incremental::{
@@ -53,6 +56,8 @@ pub struct LayoutEngine {
     pub(crate) selection: Option<Selection>,
     /// The boxes inside the inline SVGs of the last layout, by the text of the drawing.
     pub(crate) svg_cache: svg::Cache,
+    /// Cross-layout cache of serialized inline `<svg>` drawings, keyed by root DOM node.
+    pub(crate) svg_drawings: svg::DrawingCache,
     /// Bounded cache of parsed `BoxProps` and `TextStyle` shared across full rebuilds.
     pub(crate) cache: LayoutCache,
     /// The last built display list retained across deferred geometry updates so the next paint
@@ -73,6 +78,7 @@ pub(crate) type Selection = ((NodeId, usize), (NodeId, usize));
 pub(crate) struct PendingPaint {
     pub(crate) looks: Vec<usize>,
     pub(crate) calm: bool,
+    pub(crate) canvas_only: bool,
     pub(crate) moved: bool,
 }
 
@@ -223,6 +229,7 @@ impl LayoutEngine {
             fonts: FontRegistry::default(),
             selection: None,
             svg_cache: svg::Cache::new(),
+            svg_drawings: svg::DrawingCache::new(),
             cache: LayoutCache::default(),
             prior_list: None,
             state: None,
@@ -255,6 +262,7 @@ impl LayoutEngine {
         self.state = None;
         self.prior_list = None;
         self.svg_cache = svg::Cache::new();
+        self.svg_drawings.clear();
         self.cache = LayoutCache::default();
         self.shapes.clear();
         self.edits = Edits::default();
@@ -322,6 +330,18 @@ impl LayoutEngine {
         );
         if let Some(changed) = self.try_same_key(snapshot, changes, key, defer_paint) {
             return changed;
+        }
+        if let Some(state) = &self.state {
+            if state.key.2 != key.2 {
+                self.svg_drawings.clear();
+            } else {
+                svg::invalidate_drawings(
+                    &mut self.svg_drawings,
+                    &state.snapshot,
+                    snapshot,
+                    changes,
+                );
+            }
         }
         if let Some(changed) = self.try_incremental(snapshot, changes, key, defer_paint) {
             return changed;
@@ -458,7 +478,7 @@ impl LayoutEngine {
         &mut self,
         snapshot: &Snapshot,
         key: (u64, [u32; 2], u64),
-        patches: Vec<(usize, crate::props::BoxProps)>,
+        patches: Vec<(usize, Rc<crate::props::BoxProps>)>,
         defer_paint: bool,
     ) -> bool {
         let state = self.state.as_mut().expect("paint step has state");
@@ -471,6 +491,11 @@ impl LayoutEngine {
             && patches
                 .iter()
                 .all(|(index, props)| calm(&state.tree.boxes[*index].props, props));
+        let canvas_only = calm
+            && patches.iter().all(|(i, p)| {
+                let b = &state.tree.boxes[*i];
+                !b.anonymous && canvas_frame_only(&b.props, p, &state.snapshot, snapshot, b.node)
+            });
         for (index, props) in patches {
             state.tree.boxes[index].props = props;
             state.tree.boxes[index].shed_style();
@@ -496,16 +521,16 @@ impl LayoutEngine {
                 }
                 state.pending_paint = None;
             } else if state.list.is_some() {
-                match &mut state.pending_paint {
-                    Some(pending) => {
-                        pending.looks.extend(looks);
-                        pending.calm &= calm;
-                        pending.moved |= moved;
-                    }
-                    None => {
-                        state.pending_paint = Some(PendingPaint { looks, calm, moved });
-                    }
-                }
+                let pending = state.pending_paint.get_or_insert(PendingPaint {
+                    looks: Vec::new(),
+                    calm: true,
+                    canvas_only: true,
+                    moved: false,
+                });
+                pending.looks.extend(looks);
+                pending.calm &= calm;
+                pending.canvas_only &= canvas_only;
+                pending.moved |= moved;
             }
             if moved {
                 let _ = self.scroll(true);
@@ -518,12 +543,17 @@ impl LayoutEngine {
                 merged.extend(looks);
                 merged.sort_unstable();
                 merged.dedup();
-                return self.repaint(&merged, pending.calm && calm, pending.moved || moved);
+                return self.repaint(
+                    &merged,
+                    pending.calm && calm,
+                    pending.canvas_only && canvas_only,
+                    pending.moved || moved,
+                );
             }
             let _ = self.ensure_display_list();
             return true;
         }
-        self.repaint(&looks, calm, moved)
+        self.repaint(&looks, calm, canvas_only, moved)
     }
 
     /// The blocks `rereads` were read again from `snapshot` and nothing else changed: their lines
@@ -812,7 +842,14 @@ impl LayoutEngine {
                 selection: &selection,
                 caret,
             };
-            let drawings = svg::drawings(snapshot, &tree, &laid, &placed, &mut self.svg_cache);
+            let drawings = svg::drawings(
+                snapshot,
+                &tree,
+                &laid,
+                &placed,
+                &mut self.svg_cache,
+                &mut self.svg_drawings,
+            );
             let (built, rebuilt, reused) = list_for(
                 &tree,
                 &laid,

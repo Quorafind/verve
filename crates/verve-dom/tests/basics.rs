@@ -303,3 +303,32 @@ fn remove_attribute_node_refuses_an_attr_of_an_attribute_that_was_removed_and_se
         assert_eq!(out, "1|NotFoundError|3|2");
     });
 }
+
+#[test]
+fn element_attributes_is_a_live_same_object_named_node_map() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let out = page.eval(
+            r#"
+            const el = document.createElement('div');
+            el.setAttribute('a', '1');
+            el.setAttribute('b', '2');
+            el.setAttribute('c', '3');
+            const attrs = el.attributes;
+            const sameRef = attrs === el.attributes;
+            let removed = 0;
+            while (attrs.length > 0) {
+              el.removeAttributeNode(attrs[0]);
+              removed++;
+            }
+            const custom = document.createAttribute('data-k');
+            custom.value = 'v';
+            el.setAttributeNode(custom);
+            const afterSet = attrs.length + ':' + attrs['data-k'].value;
+            el.removeAttributeNode(custom);
+            [sameRef, removed, attrs.length, afterSet, el.hasAttributes()].join('|')
+            "#,
+        );
+        assert_eq!(out, "true|3|0|1:v|false");
+    });
+}

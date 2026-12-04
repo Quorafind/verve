@@ -6,25 +6,114 @@
 //! little difference. Inset shadows and dashed borders are not drawn as such: an inset shadow is
 //! left out and a dashed border is solid.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use tiny_skia::{
-    BlendMode as SkiaBlendMode, Color, FillRule, FilterQuality, GradientStop, LinearGradient, Mask,
-    Paint, Path as SkiaPath, PathBuilder, Pattern, Pixmap, PixmapPaint, Point, SpreadMode,
-    Transform,
+    BlendMode as SkiaBlendMode, Color, FillRule, FilterQuality, Mask, Paint, Path as SkiaPath,
+    PathBuilder, Pattern, Pixmap, PixmapPaint, SpreadMode, Transform,
 };
-use verve_dom::canvas::{blur_pixels, premultiply, unpremultiply};
+use verve_dom::canvas::{blur_pixels, unpremultiply};
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
-    BlendMode, DecorationStyle, DisplayList, FilterOp, ImageKey, ImageTable, Rgba, gradient_line,
+    BorderLine, DecorationStyle, DisplayList, FilterOp, ImageKey, ImageTable, Rgba,
 };
 use verve_page::VideoFrameTable;
 
-use crate::plan::{self, Command, Paint as Fill, Shape};
+mod borders;
+mod filters;
+mod skia;
+
+pub(crate) use filters::{apply_filters, filter_group_len, filter_margin};
+pub(crate) use skia::rounded;
+use skia::{bgra_to_pixmap, linear, ring, rounded_elliptical, skia_blend, solid};
+
+use crate::glyph_raster::GlyphRasterizer;
+use crate::plan::{self, Command, Paint as Fill, Shape, TextClipPlan};
 use crate::{masked, raster};
+
+/// Bounded thread-local cache of rasterized SVG pixmaps shared across offscreen effect bakes
+/// (`bake_rounded_clip`, `bake_transform`, `bake_filter`, `bake_mask`) so scrolling or animating
+/// transforms over large inline SVGs does not re-run `resvg::render` every frame.
+const VECTOR_CACHE_MAX_BYTES: usize = 32 << 20;
+const VECTOR_CACHE_MAX_SIDE: u32 = 4096;
+const VECTOR_CACHE_MAX_PIXELS: u64 = 16 << 20;
+
+#[derive(Default)]
+struct VectorPixmapCache {
+    entries: HashMap<(ImageKey, u32, u32), (Arc<Pixmap>, u64)>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl VectorPixmapCache {
+    fn get(&mut self, key: (ImageKey, u32, u32)) -> Option<Arc<Pixmap>> {
+        self.clock = self.clock.wrapping_add(1);
+        let entry = self.entries.get_mut(&key)?;
+        entry.1 = self.clock;
+        Some(Arc::clone(&entry.0))
+    }
+
+    fn insert(&mut self, key: (ImageKey, u32, u32), pixmap: Arc<Pixmap>) {
+        let size = pixmap.data().len();
+        if size > VECTOR_CACHE_MAX_BYTES {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        if let Some((old, _)) = self.entries.insert(key, (pixmap, self.clock)) {
+            self.bytes = self.bytes.saturating_sub(old.data().len());
+        }
+        self.bytes += size;
+        while self.bytes > VECTOR_CACHE_MAX_BYTES && self.entries.len() > 1 {
+            let Some((&oldest_key, _)) = self.entries.iter().min_by_key(|(_, (_, tick))| *tick)
+            else {
+                break;
+            };
+            if let Some((evicted, _)) = self.entries.remove(&oldest_key) {
+                self.bytes = self.bytes.saturating_sub(evicted.data().len());
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+}
+
+thread_local! {
+    static SHARED_VECTOR_PIXMAPS: RefCell<VectorPixmapCache> =
+        RefCell::new(VectorPixmapCache::default());
+}
+
+/// Drops all cached rasterized SVG pixmaps on the current UI thread.
+pub(crate) fn clear_vector_cache() {
+    SHARED_VECTOR_PIXMAPS.with(|cache| cache.borrow_mut().clear());
+}
+
+/// Clamps an SVG rasterization target `(w, h)` proportionally within safe side & pixel budgets
+/// so large scaled vectors render downsampled instead of failing to blank.
+pub(crate) fn clamp_svg_raster_size(w: f32, h: f32) -> (u32, u32) {
+    let mut fw = w.max(1.);
+    let mut fh = h.max(1.);
+    let max_side = VECTOR_CACHE_MAX_SIDE as f32;
+    if fw > max_side || fh > max_side {
+        let s = max_side / fw.max(fh);
+        fw *= s;
+        fh *= s;
+    }
+    let pixels = f64::from(fw) * f64::from(fh);
+    if pixels > VECTOR_CACHE_MAX_PIXELS as f64 {
+        let s = ((VECTOR_CACHE_MAX_PIXELS as f64) / pixels).sqrt() as f32;
+        fw *= s;
+        fh *= s;
+    }
+    (fw.round().max(1.) as u32, fh.round().max(1.) as u32)
+}
 
 /// Draws `list` into a `width` x `height` picture over `background` (`None` is transparent), with
 /// the containers scrolled to the offsets the list holds except where `offset_of` says otherwise.
@@ -136,11 +225,29 @@ pub fn write_with_videos(
     std::fs::write(path, bytes).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Optional glyph rasterization context threaded into [`Painter`] for offscreen text effects.
+pub(crate) struct GlyphCtx<'a> {
+    pub rasterizer: &'a mut GlyphRasterizer,
+    pub text_system: Option<&'a Arc<gpui::TextSystem>>,
+    pub scale: f32,
+}
+
+impl GlyphCtx<'_> {
+    pub(crate) fn reborrow(&mut self) -> GlyphCtx<'_> {
+        GlyphCtx {
+            rasterizer: self.rasterizer,
+            text_system: self.text_system,
+            scale: self.scale,
+        }
+    }
+}
+
 pub(crate) struct Painter<'a> {
     pub(crate) picture: Pixmap,
     list: &'a DisplayList,
     images: &'a ImageTable,
     videos: &'a VideoFrameTable,
+    glyph_ctx: Option<GlyphCtx<'a>>,
     /// The page's pictures made into pixmaps so far, by key and frame.
     pages: Vec<((ImageKey, u32), Arc<Pixmap>)>,
     /// The SVG pictures drawn so far, by key and size.
@@ -165,11 +272,23 @@ impl<'a> Painter<'a> {
         images: &'a ImageTable,
         videos: &'a VideoFrameTable,
     ) -> Self {
+        Self::over_with_glyphs(picture, list, images, videos, None)
+    }
+
+    /// A painter drawing onto `picture` with optional software glyph rasterization.
+    pub(crate) fn over_with_glyphs(
+        picture: Pixmap,
+        list: &'a DisplayList,
+        images: &'a ImageTable,
+        videos: &'a VideoFrameTable,
+        glyph_ctx: Option<GlyphCtx<'a>>,
+    ) -> Self {
         Painter {
             picture,
             list,
             images,
             videos,
+            glyph_ctx,
             pages: Vec::new(),
             vectors: Default::default(),
             video_pixmaps: Vec::new(),
@@ -194,12 +313,13 @@ impl<'a> Painter<'a> {
             .unwrap_or(SkiaBlendMode::SourceOver)
     }
 
-    /// Draws `commands` in order; a mask or filter group is made into a picture and laid on.
+    /// Draws `commands` in order; a mask, filter or text-clip group is made into a picture and laid on.
     pub(crate) fn run(&mut self, commands: &[Command]) {
         let mut at = 0;
         while at < commands.len() {
             if let Shape::MaskBegin(mask) = &commands[at].shape {
                 let len = masked::group_len(&commands[at..]);
+                let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
                 if let Some(baked) = masked::bake(
                     self.list,
                     self.images,
@@ -207,6 +327,7 @@ impl<'a> Painter<'a> {
                     &commands[at + 1..at + len],
                     mask,
                     1.,
+                    glyph_ctx,
                 ) {
                     let paint = PixmapPaint {
                         blend_mode: self.current_blend(),
@@ -231,9 +352,123 @@ impl<'a> Painter<'a> {
                 at += len + 1;
                 continue;
             }
+            if let Shape::TextClipBegin(plan) = &commands[at].shape {
+                let len = masked::text_clip_group_len(&commands[at..]);
+                let group = &commands[at + 1..at + len];
+                self.draw_text_clip(plan, group);
+                at += len + 1;
+                continue;
+            }
+            if let Shape::RoundedClipBegin { bounds, radii } = &commands[at].shape {
+                let len = masked::rounded_clip_group_len(&commands[at..]);
+                let group = &commands[at + 1..at + len];
+                self.draw_rounded_clip(*bounds, *radii, group);
+                at += len + 1;
+                continue;
+            }
+            if let Shape::OpacityBegin(alpha) = &commands[at].shape {
+                let len = masked::opacity_group_len(&commands[at..]);
+                let group = &commands[at + 1..at + len];
+                self.draw_opacity_group(*alpha, group);
+                at += len + 1;
+                continue;
+            }
             self.draw(&commands[at]);
             at += 1;
         }
+    }
+
+    fn draw_rounded_clip(&mut self, bounds: Rect, radii: [f32; 4], group: &[Command]) {
+        let Some((left, top, width, height)) = masked::device_rect(bounds, 1.) else {
+            return;
+        };
+        let Some(content) = Pixmap::new(width, height) else {
+            return;
+        };
+        let inner = {
+            let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
+            let mut sub =
+                Painter::over_with_glyphs(content, self.list, self.images, self.videos, glyph_ctx);
+            sub.run(&masked::moved_all(group, (left, top), 1.));
+            sub.picture
+        };
+        let local = Rect::new(
+            bounds.x - left as f32,
+            bounds.y - top as f32,
+            bounds.width,
+            bounds.height,
+        );
+        let (Some(mut out), Some(path)) = (Pixmap::new(width, height), rounded(local, radii))
+        else {
+            return;
+        };
+        let clip_paint = Paint {
+            shader: Pattern::new(
+                inner.as_ref(),
+                SpreadMode::Pad,
+                FilterQuality::Nearest,
+                1.,
+                Transform::identity(),
+            ),
+            anti_alias: true,
+            ..Paint::default()
+        };
+        out.fill_path(
+            &path,
+            &clip_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+        let paint = PixmapPaint {
+            blend_mode: self.current_blend(),
+            ..PixmapPaint::default()
+        };
+        self.picture.draw_pixmap(
+            left,
+            top,
+            out.as_ref(),
+            &paint,
+            self.current_transform(),
+            None,
+        );
+    }
+
+    fn draw_opacity_group(&mut self, alpha: f32, group: &[Command]) {
+        let Some(bounds) = crate::effects_bake::commands_bounds(group) else {
+            return;
+        };
+        let Some((left, top, width, height)) = masked::device_rect(bounds, 1.) else {
+            return;
+        };
+        let Some(pixmap) = Pixmap::new(width, height) else {
+            return;
+        };
+        let mut inner = {
+            let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
+            let mut sub =
+                Painter::over_with_glyphs(pixmap, self.list, self.images, self.videos, glyph_ctx);
+            sub.run(&masked::moved_all(group, (left, top), 1.));
+            sub.picture
+        };
+        let factor = alpha.clamp(0., 1.);
+        if factor < 0.999 {
+            for byte in inner.data_mut() {
+                *byte = (f32::from(*byte) * factor).round() as u8;
+            }
+        }
+        let paint = PixmapPaint {
+            blend_mode: self.current_blend(),
+            ..PixmapPaint::default()
+        };
+        self.picture.draw_pixmap(
+            left,
+            top,
+            inner.as_ref(),
+            &paint,
+            self.current_transform(),
+            None,
+        );
     }
 
     fn draw_filtered(&mut self, bounds: Rect, filters: &[FilterOp], group: &[Command]) {
@@ -245,9 +480,14 @@ impl<'a> Painter<'a> {
         let Some(pixmap) = Pixmap::new(width, height) else {
             return;
         };
-        let mut sub = Painter::over(pixmap, self.list, self.images, self.videos);
-        sub.run(&masked::moved_all(group, (left, top), 1.));
-        apply_filters(&mut sub.picture, filters);
+        let filtered = {
+            let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
+            let mut sub =
+                Painter::over_with_glyphs(pixmap, self.list, self.images, self.videos, glyph_ctx);
+            sub.run(&masked::moved_all(group, (left, top), 1.));
+            apply_filters(&mut sub.picture, filters);
+            sub.picture
+        };
         let paint = PixmapPaint {
             blend_mode: self.current_blend(),
             ..PixmapPaint::default()
@@ -255,7 +495,91 @@ impl<'a> Painter<'a> {
         self.picture.draw_pixmap(
             left,
             top,
-            sub.picture.as_ref(),
+            filtered.as_ref(),
+            &paint,
+            self.current_transform(),
+            None,
+        );
+    }
+
+    fn draw_text_clip(&mut self, plan: &TextClipPlan, group: &[Command]) {
+        let Some((left, top, width, height)) = masked::device_rect(plan.bounds, 1.) else {
+            return;
+        };
+        let (Some(fill_pix), Some(mask_pix)) =
+            (Pixmap::new(width, height), Pixmap::new(width, height))
+        else {
+            return;
+        };
+        let mut mask_painter = Painter::over_with_glyphs(
+            mask_pix,
+            self.list,
+            self.images,
+            self.videos,
+            self.glyph_ctx.as_mut().map(GlyphCtx::reborrow),
+        );
+        for cmd in group {
+            if let Shape::Glyphs {
+                origin,
+                size,
+                glyphs,
+                ..
+            } = &cmd.shape
+            {
+                let local_origin = [origin[0] - left as f32, origin[1] - top as f32];
+                let clip_mask = cmd.clip.and_then(|c| {
+                    mask_painter.mask_of(Rect::new(
+                        c.x - left as f32,
+                        c.y - top as f32,
+                        c.width,
+                        c.height,
+                    ))
+                });
+                mask_painter.draw_glyphs(
+                    local_origin,
+                    *size,
+                    [1., 1., 1., 1.],
+                    glyphs,
+                    clip_mask.as_ref(),
+                );
+            }
+        }
+        let mut fill_painter = Painter::over(fill_pix, self.list, self.images, self.videos);
+        fill_painter.run(&masked::moved_all(&plan.fills, (left, top), 1.));
+        for (dst, m) in fill_painter
+            .picture
+            .data_mut()
+            .chunks_exact_mut(4)
+            .zip(mask_painter.picture.data().chunks_exact(4))
+        {
+            let cov = u16::from(m[3]);
+            for c in dst {
+                *c = ((u16::from(*c) * cov + 127) / 255) as u8;
+            }
+        }
+        // Semi-transparent or opaque glyph color paints over the clipped background fills.
+        if group
+            .iter()
+            .any(|cmd| matches!(cmd.shape, Shape::Glyphs { color, .. } if color[3] > 0.004))
+        {
+            let mut over = Painter::over_with_glyphs(
+                fill_painter.picture,
+                self.list,
+                self.images,
+                self.videos,
+                self.glyph_ctx.as_mut().map(GlyphCtx::reborrow),
+            );
+            over.run(&masked::moved_all(group, (left, top), 1.));
+            fill_painter.picture = over.picture;
+        }
+        let paint = PixmapPaint {
+            blend_mode: self.current_blend(),
+            ..PixmapPaint::default()
+        };
+        self.picture.draw_pixmap(
+            left,
+            top,
+            fill_painter.picture.as_ref(),
             &paint,
             self.current_transform(),
             None,
@@ -280,27 +604,14 @@ impl<'a> Painter<'a> {
             | Shape::EllipticalFill { .. }
             | Shape::BorderImage { .. }
             | Shape::Border { .. }
+            | Shape::StyledBorder { .. }
+            | Shape::Shadow { inset: false, .. }
             | Shape::Caret { .. } => self.draw_box_shape(&command.shape, mask.as_ref()),
             Shape::BackdropFilter {
                 bounds,
                 radii,
                 filters,
             } => self.backdrop_filter(*bounds, *radii, filters, mask.as_ref()),
-            Shape::Shadow {
-                inset: false,
-                bounds,
-                radii,
-                offset,
-                blur,
-                spread,
-                color,
-            } => self.shadow(
-                *bounds,
-                *radii,
-                [*offset, [*blur, *spread]],
-                *color,
-                mask.as_ref(),
-            ),
             Shape::Decoration {
                 bounds,
                 color,
@@ -328,12 +639,87 @@ impl<'a> Painter<'a> {
                 node,
                 alpha,
             } => self.video_picture(*bounds, *visible, *radii, (*node, *alpha), mask.as_ref()),
+            Shape::Glyphs {
+                origin,
+                size,
+                color,
+                glyphs,
+                ..
+            } => self.draw_glyphs(*origin, *size, *color, glyphs, mask.as_ref()),
             Shape::FilterBegin { .. }
             | Shape::FilterEnd
             | Shape::Shadow { .. }
             | Shape::MaskBegin(_)
             | Shape::MaskEnd
-            | Shape::Glyphs { .. } => {}
+            | Shape::TextClipBegin(_)
+            | Shape::TextClipEnd
+            | Shape::RoundedClipBegin { .. }
+            | Shape::RoundedClipEnd
+            | Shape::OpacityBegin(_)
+            | Shape::OpacityEnd => {}
+        }
+    }
+
+    fn draw_glyphs(
+        &mut self,
+        origin: [f32; 2],
+        size: f32,
+        color: Rgba,
+        glyphs: &verve_layout::Glyphs,
+        mask: Option<&Mask>,
+    ) {
+        if color[3] <= 0.004 || self.glyph_ctx.is_none() {
+            return;
+        }
+        let xf = self.current_transform();
+        let blend = self.current_blend();
+        let [cr, cg, cb, ca] = color;
+        let paint = PixmapPaint {
+            blend_mode: blend,
+            quality: FilterQuality::Bilinear,
+            ..PixmapPaint::default()
+        };
+        for glyph in glyphs.iter() {
+            let Some(ctx) = self.glyph_ctx.as_mut() else {
+                return;
+            };
+            let scale = ctx.scale;
+            let Some(bmp) = ctx
+                .rasterizer
+                .rasterize(ctx.text_system, glyph.font, glyph.id, size)
+            else {
+                continue;
+            };
+            let Some(int_size) = tiny_skia::IntSize::from_wh(bmp.width, bmp.height) else {
+                continue;
+            };
+            let mut rgba = Vec::with_capacity((bmp.width as usize) * (bmp.height as usize) * 4);
+            for &cov in &bmp.alpha {
+                let a = (f32::from(cov) / 255.) * ca;
+                rgba.push((cr * a * 255.).round().clamp(0., 255.) as u8);
+                rgba.push((cg * a * 255.).round().clamp(0., 255.) as u8);
+                rgba.push((cb * a * 255.).round().clamp(0., 255.) as u8);
+                rgba.push((a * 255.).round().clamp(0., 255.) as u8);
+            }
+            let Some(gpix) = Pixmap::from_vec(rgba, int_size) else {
+                continue;
+            };
+            let gx = origin[0] + glyph.x * scale + bmp.left as f32;
+            let gy = origin[1] + bmp.top as f32;
+            if xf.is_identity() {
+                self.picture.draw_pixmap(
+                    gx.round() as i32,
+                    gy.round() as i32,
+                    gpix.as_ref(),
+                    &paint,
+                    Transform::identity(),
+                    mask,
+                );
+            } else {
+                let placed_xf = xf.pre_translate(gx, gy);
+                self.picture
+                    .draw_pixmap(0, 0, gpix.as_ref(), &paint, placed_xf, mask);
+            }
         }
     }
 
@@ -362,26 +748,26 @@ impl<'a> Painter<'a> {
                 bounds,
                 widths,
                 paint,
+                slice,
                 fill_center,
-                ..
-            } => {
-                let path = if *fill_center {
-                    rounded(*bounds, [0.; 4])
-                } else {
-                    ring(*bounds, [0.; 4], *widths)
-                };
-                if let Some(path) = path {
-                    self.fill_rule(&path, *bounds, paint, FillRule::EvenOdd, mask);
-                }
-            }
+            } => self.draw_border_image(*bounds, *widths, paint, *slice, *fill_center, mask),
             Shape::Border {
                 bounds,
                 radii,
                 widths,
                 color,
-                ..
+                dashed,
             } => {
-                if let Some(ring) = ring(*bounds, *radii, *widths) {
+                if *dashed {
+                    self.draw_styled_border(
+                        *bounds,
+                        *radii,
+                        *widths,
+                        [*color; 4],
+                        [BorderLine::Dashed; 4],
+                        mask,
+                    );
+                } else if let Some(ring) = ring(*bounds, *radii, *widths) {
                     let mut paint = solid(*color);
                     paint.blend_mode = self.current_blend();
                     let xf = self.current_transform();
@@ -389,6 +775,23 @@ impl<'a> Painter<'a> {
                         .fill_path(&ring, &paint, FillRule::EvenOdd, xf, mask);
                 }
             }
+            Shape::StyledBorder {
+                bounds,
+                radii,
+                widths,
+                colors,
+                styles,
+            } => self.draw_styled_border(*bounds, *radii, *widths, *colors, *styles, mask),
+            Shape::Shadow {
+                inset: false,
+                bounds,
+                radii,
+                offset,
+                blur,
+                spread,
+                color,
+                ..
+            } => self.shadow(*bounds, *radii, [*offset, [*blur, *spread]], *color, mask),
             Shape::Caret { bounds, color } => {
                 if let Some(path) = rounded(*bounds, [0.; 4]) {
                     self.fill(&path, *bounds, &Fill::Solid(*color), mask);
@@ -531,14 +934,20 @@ impl<'a> Painter<'a> {
 
     /// The SVG under `key` rasterised to fill `bounds` (one pixel to a CSS pixel), made once.
     fn vector_pixmap(&mut self, key: ImageKey, bounds: Rect) -> Option<Arc<Pixmap>> {
-        let width = bounds.width.round().clamp(1., 8192.) as u32;
-        let height = bounds.height.round().clamp(1., 8192.) as u32;
+        let (width, height) = clamp_svg_raster_size(bounds.width, bounds.height);
         if let Some((_, pixmap)) = self
             .vectors
             .iter()
             .find(|(seen, _)| *seen == (key, width, height))
         {
             return Some(Arc::clone(pixmap));
+        }
+        if let Some(cached) =
+            SHARED_VECTOR_PIXMAPS.with(|cache| cache.borrow_mut().get((key, width, height)))
+        {
+            self.vectors
+                .push(((key, width, height), Arc::clone(&cached)));
+            return Some(cached);
         }
         let source = self
             .list
@@ -554,6 +963,11 @@ impl<'a> Painter<'a> {
         verve_dom::canvas::premultiply(&mut rgba);
         let size = tiny_skia::IntSize::from_wh(width, height)?;
         let pixmap = Arc::new(Pixmap::from_vec(rgba, size)?);
+        SHARED_VECTOR_PIXMAPS.with(|cache| {
+            cache
+                .borrow_mut()
+                .insert((key, width, height), Arc::clone(&pixmap));
+        });
         self.vectors
             .push(((key, width, height), Arc::clone(&pixmap)));
         Some(pixmap)
@@ -730,7 +1144,8 @@ impl<'a> Painter<'a> {
             bounds.width + 2. * spread,
             bounds.height + 2. * spread,
         );
-        let radii = radii.map(|radius| (radius + spread).max(0.));
+        let orig_radii = radii;
+        let shadow_radii = radii.map(|radius| (radius + spread).max(0.));
         let left = shape.x.floor() as i32 - reach;
         let top = shape.y.floor() as i32 - reach;
         let width = (shape.width.ceil() as i32 + 2 * reach + 1).max(1) as u32;
@@ -744,7 +1159,7 @@ impl<'a> Painter<'a> {
                     shape.width,
                     shape.height,
                 ),
-                radii,
+                shadow_radii,
             ),
         ) else {
             return;
@@ -757,678 +1172,35 @@ impl<'a> Painter<'a> {
             None,
         );
         blur_pixels(&mut layer, blur / 2.);
+        // CSS Backgrounds 3 §7.1.3: outer drop shadows are clipped outside the border box so they
+        // never show through a transparent or semi-transparent box interior.
+        if let Some(cut) = rounded(
+            Rect::new(
+                bounds.x - left as f32,
+                bounds.y - top as f32,
+                bounds.width,
+                bounds.height,
+            ),
+            orig_radii,
+        ) {
+            let mut punch = solid([1., 1., 1., 1.]);
+            punch.blend_mode = SkiaBlendMode::DestinationOut;
+            layer.fill_path(&cut, &punch, FillRule::Winding, Transform::identity(), None);
+        }
+        let paint = PixmapPaint {
+            blend_mode: self.current_blend(),
+            ..PixmapPaint::default()
+        };
         self.picture.draw_pixmap(
             left,
             top,
             layer.as_ref(),
-            &PixmapPaint::default(),
-            Transform::identity(),
+            &paint,
+            self.current_transform(),
             mask,
         );
     }
 }
 
-fn solid([r, g, b, a]: Rgba) -> Paint<'static> {
-    let mut paint = Paint {
-        anti_alias: true,
-        ..Paint::default()
-    };
-    paint.set_color(Color::from_rgba(r, g, b, a).unwrap_or(Color::TRANSPARENT));
-    paint
-}
-
-/// The shader of a two-stop linear gradient over `bounds`: CSS's gradient line, centred in the
-/// box, as long as the box is along it.
-fn linear(
-    bounds: Rect,
-    angle: f32,
-    (from, at): (Rgba, f32),
-    (to, then): (Rgba, f32),
-) -> Option<tiny_skia::Shader<'static>> {
-    let ([dx, dy], length) = gradient_line(angle, [bounds.width, bounds.height]);
-    let (cx, cy) = (bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.);
-    let start = Point::from_xy(cx - dx * length / 2., cy - dy * length / 2.);
-    let end = Point::from_xy(cx + dx * length / 2., cy + dy * length / 2.);
-    let color = |[r, g, b, a]: Rgba| Color::from_rgba(r, g, b, a);
-    LinearGradient::new(
-        start,
-        end,
-        vec![
-            GradientStop::new(at.clamp(0., 1.), color(from)?),
-            GradientStop::new(then.clamp(0., 1.), color(to)?),
-        ],
-        SpreadMode::Pad,
-        Transform::identity(),
-    )
-}
-
-/// A rectangle with rounded corners (top left, top right, bottom right, bottom left). Radii that
-/// would overlap along an edge are scaled down together (CSS Backgrounds 3, "Corner Overlap");
-/// one corner may be as big as the box is high or wide, as in `border-start-start-radius: 24px`
-/// on a 50 by 30 box.
-fn rounded(rect: Rect, radii: [f32; 4]) -> Option<SkiaPath> {
-    rounded_elliptical(rect, radii, radii)
-}
-
-/// A rectangle with distinct horizontal (`rx`) and vertical (`ry`) corner radii.
-fn rounded_elliptical(rect: Rect, radii_x: [f32; 4], radii_y: [f32; 4]) -> Option<SkiaPath> {
-    let rx = radii_x.map(|r| r.max(0.));
-    let ry = radii_y.map(|r| r.max(0.));
-    let scale = [
-        rect.width / (rx[0] + rx[1]),
-        rect.height / (ry[1] + ry[2]),
-        rect.width / (rx[2] + rx[3]),
-        rect.height / (ry[3] + ry[0]),
-    ]
-    .into_iter()
-    .filter(|ratio| ratio.is_finite())
-    .fold(1_f32, f32::min);
-    let [tlx, trx, brx, blx] = rx.map(|r| r * scale);
-    let [tly, try_, bry, bly] = ry.map(|r| r * scale);
-    let k = 0.552_284_8;
-    let (x, y, right, bottom) = (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
-    let mut path = PathBuilder::new();
-    path.move_to(x + tlx, y);
-    path.line_to(right - trx, y);
-    path.cubic_to(
-        right - trx * (1. - k),
-        y,
-        right,
-        y + try_ * (1. - k),
-        right,
-        y + try_,
-    );
-    path.line_to(right, bottom - bry);
-    path.cubic_to(
-        right,
-        bottom - bry * (1. - k),
-        right - brx * (1. - k),
-        bottom,
-        right - brx,
-        bottom,
-    );
-    path.line_to(x + blx, bottom);
-    path.cubic_to(
-        x + blx * (1. - k),
-        bottom,
-        x,
-        bottom - bly * (1. - k),
-        x,
-        bottom - bly,
-    );
-    path.line_to(x, y + tly);
-    path.cubic_to(x, y + tly * (1. - k), x + tlx * (1. - k), y, x + tlx, y);
-    path.close();
-    path.finish()
-}
-
-fn skia_blend(mode: BlendMode) -> SkiaBlendMode {
-    match mode {
-        BlendMode::Normal => SkiaBlendMode::SourceOver,
-        BlendMode::Multiply => SkiaBlendMode::Multiply,
-        BlendMode::Screen => SkiaBlendMode::Screen,
-        BlendMode::Overlay => SkiaBlendMode::Overlay,
-        BlendMode::Darken => SkiaBlendMode::Darken,
-        BlendMode::Lighten => SkiaBlendMode::Lighten,
-        BlendMode::ColorDodge => SkiaBlendMode::ColorDodge,
-        BlendMode::ColorBurn => SkiaBlendMode::ColorBurn,
-        BlendMode::HardLight => SkiaBlendMode::HardLight,
-        BlendMode::SoftLight => SkiaBlendMode::SoftLight,
-        BlendMode::Difference => SkiaBlendMode::Difference,
-        BlendMode::Exclusion => SkiaBlendMode::Exclusion,
-        BlendMode::Hue => SkiaBlendMode::Hue,
-        BlendMode::Saturation => SkiaBlendMode::Saturation,
-        BlendMode::Color => SkiaBlendMode::Color,
-        BlendMode::Luminosity => SkiaBlendMode::Luminosity,
-    }
-}
-
-fn filter_group_len(commands: &[Command]) -> usize {
-    let mut depth = 0_usize;
-    for (at, command) in commands.iter().enumerate() {
-        match command.shape {
-            Shape::FilterBegin { .. } => depth += 1,
-            Shape::FilterEnd => {
-                depth -= 1;
-                if depth == 0 {
-                    return at;
-                }
-            }
-            _ => {}
-        }
-    }
-    commands.len()
-}
-
-fn filter_margin(filters: &[FilterOp]) -> f32 {
-    let mut m = 0.0_f32;
-    for op in filters {
-        match op {
-            FilterOp::Blur(r) => m += (r * 3.).ceil(),
-            FilterOp::DropShadow { offset, blur, .. } => {
-                m += (blur * 3.).ceil() + offset[0].abs().max(offset[1].abs());
-            }
-            _ => {}
-        }
-    }
-    m.min(128.)
-}
-
-/// Applies CSS `filter` / `backdrop-filter` operations to a premultiplied RGBA pixmap in place.
-fn apply_filters(pixmap: &mut Pixmap, filters: &[FilterOp]) {
-    for op in filters {
-        match *op {
-            FilterOp::Blur(radius) if radius > 0. => blur_pixels(pixmap, radius),
-            FilterOp::DropShadow {
-                offset,
-                blur,
-                color,
-            } => {
-                apply_drop_shadow(pixmap, offset, blur, color);
-            }
-            FilterOp::Brightness(_)
-            | FilterOp::Contrast(_)
-            | FilterOp::Grayscale(_)
-            | FilterOp::Saturate(_)
-            | FilterOp::Sepia(_)
-            | FilterOp::Invert(_)
-            | FilterOp::HueRotate(_)
-            | FilterOp::Opacity(_) => apply_color_filter(pixmap, op),
-            _ => {}
-        }
-    }
-}
-
-fn apply_drop_shadow(pixmap: &mut Pixmap, offset: [f32; 2], blur: f32, color: [f32; 4]) {
-    let (w, h) = (pixmap.width(), pixmap.height());
-    let Some(mut shadow) = Pixmap::new(w, h) else {
-        return;
-    };
-    let [sr, sg, sb, sa] = color;
-    for (dst, src) in shadow
-        .data_mut()
-        .chunks_exact_mut(4)
-        .zip(pixmap.data().chunks_exact(4))
-    {
-        let a = (f32::from(src[3]) / 255.) * sa;
-        dst[0] = (sr * a * 255.).round().clamp(0., 255.) as u8;
-        dst[1] = (sg * a * 255.).round().clamp(0., 255.) as u8;
-        dst[2] = (sb * a * 255.).round().clamp(0., 255.) as u8;
-        dst[3] = (a * 255.).round().clamp(0., 255.) as u8;
-    }
-    if blur > 0. {
-        blur_pixels(&mut shadow, blur);
-    }
-    let Some(mut out) = Pixmap::new(w, h) else {
-        return;
-    };
-    out.draw_pixmap(
-        offset[0].round() as i32,
-        offset[1].round() as i32,
-        shadow.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        None,
-    );
-    out.draw_pixmap(
-        0,
-        0,
-        pixmap.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        None,
-    );
-    *pixmap = out;
-}
-
-fn apply_color_filter(pixmap: &mut Pixmap, op: &FilterOp) {
-    let data = pixmap.data_mut();
-    unpremultiply(data);
-    for px in data.chunks_exact_mut(4) {
-        let mut r = f32::from(px[0]) / 255.;
-        let mut g = f32::from(px[1]) / 255.;
-        let mut b = f32::from(px[2]) / 255.;
-        let mut a = f32::from(px[3]) / 255.;
-        match *op {
-            FilterOp::Brightness(v) => (r, g, b) = (r * v, g * v, b * v),
-            FilterOp::Contrast(v) => {
-                (r, g, b) = (
-                    (r - 0.5) * v + 0.5,
-                    (g - 0.5) * v + 0.5,
-                    (b - 0.5) * v + 0.5,
-                );
-            }
-            FilterOp::Grayscale(v) => {
-                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                (r, g, b) = (
-                    r * (1. - v) + lum * v,
-                    g * (1. - v) + lum * v,
-                    b * (1. - v) + lum * v,
-                );
-            }
-            FilterOp::Saturate(v) => {
-                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                (r, g, b) = (
-                    lum + (r - lum) * v,
-                    lum + (g - lum) * v,
-                    lum + (b - lum) * v,
-                );
-            }
-            FilterOp::Sepia(v) => {
-                let nr = (0.393 * r + 0.769 * g + 0.189 * b).min(1.);
-                let ng = (0.349 * r + 0.686 * g + 0.168 * b).min(1.);
-                let nb = (0.272 * r + 0.534 * g + 0.131 * b).min(1.);
-                (r, g, b) = (
-                    r * (1. - v) + nr * v,
-                    g * (1. - v) + ng * v,
-                    b * (1. - v) + nb * v,
-                );
-            }
-            FilterOp::Invert(v) => {
-                (r, g, b) = (
-                    r * (1. - v) + (1. - r) * v,
-                    g * (1. - v) + (1. - g) * v,
-                    b * (1. - v) + (1. - b) * v,
-                );
-            }
-            FilterOp::HueRotate(rad) => {
-                let (c, s) = (rad.cos(), rad.sin());
-                let nr = r * (0.213 + c * 0.787 - s * 0.213)
-                    + g * (0.715 - c * 0.715 - s * 0.715)
-                    + b * (0.072 - c * 0.072 + s * 0.928);
-                let ng = r * (0.213 - c * 0.213 + s * 0.143)
-                    + g * (0.715 + c * 0.285 + s * 0.140)
-                    + b * (0.072 - c * 0.072 - s * 0.283);
-                let nb = r * (0.213 - c * 0.213 - s * 0.787)
-                    + g * (0.715 - c * 0.715 + s * 0.715)
-                    + b * (0.072 + c * 0.928 + s * 0.072);
-                (r, g, b) = (nr, ng, nb);
-            }
-            FilterOp::Opacity(v) => a *= v,
-            _ => {}
-        }
-        px[0] = (r.clamp(0., 1.) * 255.).round() as u8;
-        px[1] = (g.clamp(0., 1.) * 255.).round() as u8;
-        px[2] = (b.clamp(0., 1.) * 255.).round() as u8;
-        px[3] = (a.clamp(0., 1.) * 255.).round() as u8;
-    }
-    premultiply(data);
-}
-
-/// The border: the box less its padding box, whose corners are rounded less by the widths.
-fn ring(bounds: Rect, radii: [f32; 4], [top, right, bottom, left]: [f32; 4]) -> Option<SkiaPath> {
-    let inner = Rect::new(
-        bounds.x + left,
-        bounds.y + top,
-        (bounds.width - left - right).max(0.),
-        (bounds.height - top - bottom).max(0.),
-    );
-    let [tl, tr, br, bl] = radii;
-    let inside = [
-        (tl - left.max(top)).max(0.),
-        (tr - right.max(top)).max(0.),
-        (br - right.max(bottom)).max(0.),
-        (bl - left.max(bottom)).max(0.),
-    ];
-    let mut path = PathBuilder::new();
-    path.push_path(&rounded(bounds, radii)?);
-    path.push_path(&rounded(inner, inside)?);
-    path.finish()
-}
-
-/// Converts straight-alpha BGRA pixels into a tiny-skia premultiplied RGBA pixmap.
-fn bgra_to_pixmap(bytes: &[u8], width: u32, height: u32) -> Option<Pixmap> {
-    let mut rgba = bytes.to_vec();
-    for pixel in rgba.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    verve_dom::canvas::premultiply(&mut rgba);
-    let size = tiny_skia::IntSize::from_wh(width, height)?;
-    Pixmap::from_vec(rgba, size)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use verve_layout::{Border, BorderLine, Fill as ListFill, PaintItem};
-
-    fn list(items: Vec<PaintItem>) -> DisplayList {
-        DisplayList {
-            revision: 1,
-            items: items.into(),
-            rasters: Default::default(),
-            vectors: Default::default(),
-            root: None,
-            ..DisplayList::default()
-        }
-    }
-
-    fn pixel(picture: &Pixmap, x: u32, y: u32) -> [u8; 4] {
-        let pixel = picture.pixel(x, y).expect("a pixel");
-        [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()]
-    }
-
-    fn mask_page(layers: Vec<verve_layout::MaskLayer>) -> DisplayList {
-        list(vec![
-            PaintItem::PushMask(std::sync::Arc::new(verve_layout::MaskItem {
-                bounds: Rect::new(0., 0., 40., 10.),
-                scrolls: Vec::new(),
-                layers,
-                clip_shape: None,
-            })),
-            PaintItem::Box {
-                node: 1,
-                bounds: Rect::new(0., 0., 40., 10.),
-                radii: [0.; 4],
-                radii_y: None,
-                background: vec![ListFill::Color([0., 0., 0., 1.])],
-                border: Border::NONE,
-                shadows: Vec::new(),
-            },
-            PaintItem::PopMask,
-        ])
-    }
-
-    fn fade_out(composite: verve_layout::Composite, luminance: bool) -> verve_layout::MaskLayer {
-        let opaque = if luminance { [1.; 4] } else { [0., 0., 0., 1.] };
-        verve_layout::MaskLayer {
-            fills: vec![ListFill::Linear {
-                angle: 90.,
-                stops: vec![(opaque, 0.), ([0.; 4], 1.)],
-            }],
-            composite,
-            luminance,
-        }
-    }
-
-    fn shown(page: &DisplayList, x: u32) -> u8 {
-        let picture = render(page, (40, 10), Some([1.; 4]), &|_| None).unwrap();
-        255 - pixel(&picture, x, 5)[0]
-    }
-
-    #[test]
-    fn a_mask_lets_the_box_show_where_it_covers_and_a_layer_less_mask_shows_nothing() {
-        use verve_layout::Composite::{Add, DestinationOut, Exclude, Intersect, Subtract};
-        // A black box on white, masked by a fade from opaque on the left to clear on the right.
-        let fade = mask_page(vec![fade_out(Add, false)]);
-        assert!(shown(&fade, 2) > 225, "{}", shown(&fade, 2));
-        assert!(shown(&fade, 37) < 20, "{}", shown(&fade, 37));
-        // The same fade as luminance (white to transparent white): the box shows as much.
-        let lum = mask_page(vec![fade_out(Add, true)]);
-        assert!(shown(&lum, 2) > 200 && shown(&lum, 37) < 20);
-        assert_eq!(shown(&mask_page(Vec::new()), 20), 0);
-        // The fade over a solid layer: add shows everything, subtract nothing, intersect the fade,
-        // and exclude and destination-out the opposite fade.
-        let solid = verve_layout::MaskLayer {
-            fills: vec![ListFill::Color([0., 0., 0., 1.])],
-            composite: Add,
-            luminance: false,
-        };
-        let with = |composite| mask_page(vec![fade_out(composite, false), solid.clone()]);
-        let at = |composite, x| shown(&with(composite), x);
-        assert!(at(Add, 2) > 225 && at(Add, 37) > 225);
-        assert!(at(Subtract, 2) < 20 && at(Subtract, 37) < 20);
-        assert!(at(Intersect, 2) > 225 && at(Intersect, 37) < 20);
-        assert!(at(Exclude, 2) < 20 && at(Exclude, 37) > 225);
-        assert!(at(DestinationOut, 2) < 20 && at(DestinationOut, 37) > 225);
-    }
-
-    #[test]
-    fn a_mask_made_of_a_picture_shows_the_box_where_the_picture_is() {
-        // A 1x1 opaque picture as a 20x10 tile, once: the left half of a 40x10 box shows.
-        let key = ImageKey(8);
-        let table = table_of(key, 1, &[0, 0, 0, 255]);
-        let layer = verve_layout::MaskLayer {
-            fills: vec![ListFill::Picture {
-                image: key,
-                area: Rect::new(0., 0., 40., 10.),
-                tile: Rect::new(0., 0., 20., 10.),
-                step: [20., 10.],
-                count: [1, 1],
-                frame: 0,
-            }],
-            composite: verve_layout::Composite::Add,
-            luminance: false,
-        };
-        let page = mask_page(vec![layer]);
-        let picture = render_with(&page, &table, (40, 10), Some([1.; 4]), &|_| None).unwrap();
-        assert_eq!(pixel(&picture, 5, 5), [0, 0, 0, 255]);
-        assert_eq!(pixel(&picture, 35, 5), [255, 255, 255, 255]);
-        // Without the picture in the table the layer shows nothing, and so does the box.
-        let missing = render_with(
-            &page,
-            &ImageTable::default(),
-            (40, 10),
-            Some([1.; 4]),
-            &|_| None,
-        )
-        .unwrap();
-        assert_eq!(pixel(&missing, 5, 5), [255, 255, 255, 255]);
-    }
-
-    #[test]
-    fn a_picture_is_stretched_over_its_rectangle_and_cut_to_its_clip() {
-        // Two pixels side by side, straight-alpha BGRA: red, then blue.
-        let bytes: std::sync::Arc<[u8]> =
-            std::sync::Arc::from(vec![0, 0, 255, 255, 255, 0, 0, 255]);
-        let frames = verve_layout::ImageFrames {
-            width: 2,
-            height: 1,
-            frames: vec![(bytes, std::time::Duration::ZERO)],
-            loops: 1,
-        };
-        let key = ImageKey(5);
-        let table = ImageTable::new([(key, std::sync::Arc::new(frames))].into());
-        let page = list(vec![PaintItem::Image {
-            node: 1,
-            bounds: Rect::new(0., 0., 40., 10.),
-            clip: Rect::new(0., 0., 35., 10.),
-            image: key,
-            fit: verve_layout::ObjectFit::Fill,
-            frame: 0,
-        }]);
-        let picture = render_with(&page, &table, (40, 10), Some([1.; 4]), &|_| None).unwrap();
-        // The texels' centers are at 10 and 30: the sampling blends between them, and is the
-        // texel's color on either side.
-        assert_eq!(pixel(&picture, 5, 5), [255, 0, 0, 255]);
-        assert_eq!(pixel(&picture, 33, 5), [0, 0, 255, 255]);
-        // Past the clip the page shows through.
-        assert_eq!(pixel(&picture, 37, 5), [255, 255, 255, 255]);
-    }
-
-    fn table_of(key: ImageKey, width: u32, bgra: &[u8]) -> ImageTable {
-        let frames = verve_layout::ImageFrames {
-            width,
-            height: (bgra.len() / 4) as u32 / width,
-            frames: vec![(std::sync::Arc::from(bgra), std::time::Duration::ZERO)],
-            loops: 1,
-        };
-        ImageTable::new([(key, std::sync::Arc::new(frames))].into())
-    }
-
-    #[test]
-    fn a_picture_smaller_than_its_clip_leaves_the_rest_to_the_page() {
-        // `object-fit: contain` of a 2:1 picture in a 40x10 box: it fills the middle only.
-        let key = ImageKey(6);
-        let table = table_of(key, 2, &[0, 0, 255, 255, 255, 0, 0, 255]);
-        let page = list(vec![PaintItem::Image {
-            node: 1,
-            bounds: Rect::new(10., 0., 20., 10.),
-            clip: Rect::new(0., 0., 40., 10.),
-            image: key,
-            fit: verve_layout::ObjectFit::Contain,
-            frame: 0,
-        }]);
-        let picture = render_with(&page, &table, (40, 10), Some([1.; 4]), &|_| None).unwrap();
-        assert_eq!(pixel(&picture, 5, 5), [255, 255, 255, 255]);
-        assert_eq!(pixel(&picture, 12, 5), [255, 0, 0, 255]);
-        assert_eq!(pixel(&picture, 28, 5), [0, 0, 255, 255]);
-        assert_eq!(pixel(&picture, 35, 5), [255, 255, 255, 255]);
-    }
-
-    #[test]
-    fn background_tiles_are_painted_where_they_are_and_not_over_the_gaps() {
-        // A 1x1 green picture as 5x5 tiles every 10px, 2x2 of them, in a 20x20 area.
-        let key = ImageKey(7);
-        let table = table_of(key, 1, &[0, 255, 0, 255]);
-        let page = list(vec![PaintItem::Box {
-            node: 1,
-            bounds: Rect::new(0., 0., 20., 20.),
-            radii: [0.; 4],
-            radii_y: None,
-            background: vec![ListFill::Picture {
-                image: key,
-                area: Rect::new(0., 0., 20., 20.),
-                tile: Rect::new(0., 0., 5., 5.),
-                step: [10., 10.],
-                count: [2, 2],
-                frame: 0,
-            }],
-            border: Border::NONE,
-            shadows: Vec::new(),
-        }]);
-        let picture = render_with(&page, &table, (20, 20), Some([1.; 4]), &|_| None).unwrap();
-        for (x, y) in [(2, 2), (12, 2), (2, 12), (12, 12)] {
-            assert_eq!(pixel(&picture, x, y), [0, 255, 0, 255], "tile at {x},{y}");
-        }
-        for (x, y) in [(7, 7), (17, 7), (7, 17), (17, 17), (7, 2)] {
-            assert_eq!(
-                pixel(&picture, x, y),
-                [255, 255, 255, 255],
-                "gap at {x},{y}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_box_with_a_border_is_drawn_where_the_list_says() {
-        let mut border = Border::NONE;
-        border.widths = [2.; 4];
-        border.colors = [[0., 0., 1., 1.]; 4];
-        border.styles = [BorderLine::Solid; 4];
-        let page = list(vec![PaintItem::Box {
-            node: 1,
-            bounds: Rect::new(10., 10., 30., 20.),
-            radii: [0.; 4],
-            radii_y: None,
-            background: vec![ListFill::Color([1., 0., 0., 1.])],
-            border,
-            shadows: Vec::new(),
-        }]);
-        let picture = render(&page, (60, 40), Some([1.; 4]), &|_| None).unwrap();
-        assert_eq!(pixel(&picture, 5, 5), [255, 255, 255, 255]);
-        assert_eq!(pixel(&picture, 11, 20), [0, 0, 255, 255]);
-        assert_eq!(pixel(&picture, 25, 20), [255, 0, 0, 255]);
-        assert_eq!(pixel(&picture, 45, 20), [255, 255, 255, 255]);
-    }
-
-    #[test]
-    fn a_clip_keeps_a_scrolled_box_inside_its_container() {
-        let port = Rect::new(0., 0., 20., 20.);
-        let mut page = list(vec![
-            PaintItem::PushClip {
-                bounds: port,
-                radii: [0.; 4],
-            },
-            PaintItem::PushScroll { node: 9 },
-            PaintItem::Box {
-                node: 2,
-                bounds: Rect::new(0., 30., 40., 40.),
-                radii: [0.; 4],
-                radii_y: None,
-                background: vec![ListFill::Color([0., 0., 0., 1.])],
-                border: Border::NONE,
-                shadows: Vec::new(),
-            },
-            PaintItem::PopScroll,
-            PaintItem::PopClip,
-            PaintItem::Scroller {
-                node: 9,
-                viewport: port,
-                content: [40., 100.],
-                scrollbar: false,
-            },
-        ]);
-        page.scrolls.insert(9, [0., 20.]);
-        // Scrolled 20: the box is at 10..50, clipped to the first 20 rows.
-        let picture = render(&page, (40, 40), None, &|_| None).unwrap();
-        assert_eq!(pixel(&picture, 5, 15), [0, 0, 0, 255]);
-        assert_eq!(pixel(&picture, 5, 25)[3], 0);
-        assert_eq!(pixel(&picture, 30, 15)[3], 0);
-        // The shell has scrolled on to 30: the box starts at 0.
-        let picture = render(&page, (40, 40), None, &|node| {
-            (node == 9).then_some([0., 30.])
-        })
-        .unwrap();
-        assert_eq!(pixel(&picture, 5, 1), [0, 0, 0, 255]);
-    }
-
-    #[test]
-    fn an_svg_is_drawn_at_the_size_it_is_shown_at() {
-        let key = ImageKey(8);
-        let source = br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><rect width="1" height="1" fill="red"/><rect x="1" width="1" height="1" fill="blue"/></svg>"#;
-        let mut page = list(vec![PaintItem::Image {
-            node: 1,
-            bounds: Rect::new(0., 0., 40., 20.),
-            clip: Rect::new(0., 0., 40., 20.),
-            image: key,
-            fit: verve_layout::ObjectFit::Fill,
-            frame: 0,
-        }]);
-        std::sync::Arc::make_mut(&mut page.vectors).push(verve_layout::VectorSpec {
-            key,
-            source: std::sync::Arc::from(&source[..]),
-        });
-        let picture = render_with(
-            &page,
-            &ImageTable::default(),
-            (40, 20),
-            Some([1.; 4]),
-            &|_| None,
-        )
-        .unwrap();
-        // Two halves, with the edge between them where it falls at 40 pixels, not blurred from 2.
-        assert_eq!(pixel(&picture, 5, 5), [255, 0, 0, 255]);
-        assert_eq!(pixel(&picture, 19, 5), [255, 0, 0, 255]);
-        assert_eq!(pixel(&picture, 21, 5), [0, 0, 255, 255]);
-    }
-
-    #[test]
-    fn a_video_frame_is_drawn_from_video_table_without_changing_the_list() {
-        let page = list(vec![PaintItem::Video {
-            node: 42,
-            bounds: Rect::new(0., 0., 20., 10.),
-            clip: Rect::new(0., 0., 20., 10.),
-            fit: verve_layout::ObjectFit::Fill,
-        }]);
-        let table_of = |seq: u64, bgra: [u8; 4]| {
-            let frame = Arc::new(verve_page::VideoFrame {
-                seq,
-                width: 2,
-                height: 2,
-                pixels: Arc::from(bgra.repeat(4)),
-            });
-            VideoFrameTable::new([(42, frame)].into())
-        };
-        let first = render_with_videos(
-            &page,
-            &ImageTable::default(),
-            &table_of(1, [255, 0, 0, 255]),
-            (20, 10),
-            Some([1.; 4]),
-            &|_| None,
-        )
-        .expect("first frame");
-        assert_eq!(pixel(&first, 10, 5), [0, 0, 255, 255]);
-        let second = render_with_videos(
-            &page,
-            &ImageTable::default(),
-            &table_of(2, [0, 255, 0, 255]),
-            (20, 10),
-            Some([1.; 4]),
-            &|_| None,
-        )
-        .expect("second frame");
-        assert_eq!(pixel(&second, 10, 5), [0, 255, 0, 255]);
-    }
-}
+mod tests;

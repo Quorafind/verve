@@ -14,12 +14,15 @@ use std::sync::Arc;
 
 use crate::input::LastInput;
 
+pub(crate) mod atoms;
 mod attr_ids;
 mod attrs;
 mod edit;
 mod fields;
+mod ids;
 mod iframe;
 pub(crate) mod marks;
+mod mutation;
 mod names;
 mod node;
 mod ranges;
@@ -27,119 +30,19 @@ mod reclaim;
 mod shadow;
 
 pub(crate) use edit::Edit;
+pub(crate) use ids::pseudo_place;
+pub use ids::{DEFAULT_MAX_NODES, is_pseudo_node, pseudo_node};
+use ids::{INDEX_MASK, MAX_GENERATION, Slot, join, split};
 use iframe::Iframes;
+pub(crate) use mutation::AttrChange;
+pub use mutation::Mutation;
 pub use names::{camel_name, css_name, parse_style};
-pub use node::{Namespace, Node, NodeId, NodeKind};
+pub use node::{ControlState, ElementData, Namespace, Node, NodeId, NodeKind};
 pub(crate) use ranges::{Contents, Ranges, utf16_len};
 pub use ranges::{Direction, RangeData, RangeError};
 use shadow::Shadows;
 pub(crate) use shadow::is_custom_element_name;
 pub use shadow::{Shadow, ShadowMode, SlotAssignment};
-
-/// One place in the arena: the node living there, and how many nodes have lived there before
-/// it — so an id kept past its node's life names nothing rather than its successor.
-///
-/// The node is held by an `Arc`: a copy of the arena — the snapshot a drawer reads, on another
-/// thread — shares every node with it, and a node changed afterwards is copied then.
-///
-/// A place whose generation has run out is retired, never reused: no id is ever given twice.
-#[derive(Clone, Debug, Default)]
-struct Slot {
-    generation: u32,
-    /// The node is in the window's document — kept here so asking is not a walk to the root.
-    connected: bool,
-    node: Option<Arc<Node>>,
-}
-
-const INDEX_BITS: u32 = 24;
-const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
-/// A slot retires when its generation runs out, so that an old handle never names a node made
-/// later. The last two generations (254, 255) go to no node: they are the ids of generated boxes
-/// (see [`pseudo_node`]).
-const MAX_GENERATION: u32 = u8::MAX as u32 - 2;
-/// The generations the ids of generated boxes carry: no arena node ever has one.
-const GENERATION_BEFORE: u32 = u8::MAX as u32;
-const GENERATION_AFTER: u32 = u8::MAX as u32 - 1;
-
-fn split(id: NodeId) -> (usize, u32) {
-    ((id & INDEX_MASK) as usize, id >> INDEX_BITS)
-}
-
-fn join(index: usize, generation: u32) -> NodeId {
-    (generation << INDEX_BITS) | index as u32
-}
-
-/// The id a layout gives the box `::before` or `::after` of the element `source` makes, so that
-/// the box can be read like an element's: it carries the arena place of `source` and a generation
-/// no node has. `None` for any other part.
-pub fn pseudo_node(source: NodeId, part: crate::css::PseudoElement) -> Option<NodeId> {
-    use crate::css::PseudoElement;
-    let generation = match part {
-        PseudoElement::Before => GENERATION_BEFORE,
-        PseudoElement::After => GENERATION_AFTER,
-        _ => return None,
-    };
-    Some(join((source & INDEX_MASK) as usize, generation))
-}
-
-/// The arena place and the part a generated box's id (see [`pseudo_node`]) stands for.
-pub(crate) fn pseudo_place(id: NodeId) -> Option<(usize, crate::css::PseudoElement)> {
-    use crate::css::PseudoElement;
-    let part = match id >> INDEX_BITS {
-        GENERATION_BEFORE => PseudoElement::Before,
-        GENERATION_AFTER => PseudoElement::After,
-        _ => return None,
-    };
-    Some(((id & INDEX_MASK) as usize, part))
-}
-
-/// Whether `id` is the id of a generated box and no node's.
-pub fn is_pseudo_node(id: NodeId) -> bool {
-    pseudo_place(id).is_some()
-}
-
-/// How many nodes an arena holds at most, unless told otherwise ([`Dom::max_nodes`]).
-pub const DEFAULT_MAX_NODES: usize = 1 << 24;
-
-/// An attribute that changed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AttrChange {
-    pub node: NodeId,
-    pub name: String,
-    pub old: Option<String>,
-    pub new: Option<String>,
-}
-
-/// What a script's change was, as a `MutationObserver` hears it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Mutation {
-    ChildList {
-        target: NodeId,
-        added: Vec<NodeId>,
-        removed: Vec<NodeId>,
-        previous: Option<NodeId>,
-        next: Option<NodeId>,
-    },
-    Attributes {
-        target: NodeId,
-        name: String,
-        old: Option<String>,
-    },
-    CharacterData {
-        target: NodeId,
-        old: String,
-    },
-}
-
-impl Mutation {
-    pub fn target(&self) -> NodeId {
-        match self {
-            Self::ChildList { target, .. }
-            | Self::Attributes { target, .. }
-            | Self::CharacterData { target, .. } => *target,
-        }
-    }
-}
 
 /// The document: one tree under `<html>`, every node made but not (yet) put in it, and the
 /// documents `DOMParser` makes, kept in one arena for the life of the realm.
@@ -487,7 +390,11 @@ impl Dom {
 
     /// What changed since the last time this was asked, and forgets it.
     pub fn take_changes(&mut self) -> Changes {
-        self.changed_set.clear();
+        if self.changed_set.capacity() > 256 {
+            self.changed_set = HashSet::new();
+        } else {
+            self.changed_set.clear();
+        }
         Changes {
             nodes: std::mem::take(&mut self.changed),
             touched: std::mem::take(&mut self.touched),
@@ -567,18 +474,60 @@ impl Dom {
     }
 
     pub fn create_element_ns(&mut self, tag: &str, namespace: Namespace) -> NodeId {
-        let tag = tag.to_ascii_lowercase();
-        let style = tag == "style";
-        let mut node = Node::new(NodeKind::Element(tag));
+        let lower = tag.to_ascii_lowercase();
+        let style = lower == "style";
+        let interned = atoms::intern_tag(&lower);
+        let mut node = Node::new(NodeKind::Element(interned));
         node.namespace = namespace;
         if namespace != Namespace::Html {
-            node.draft = None;
+            node.set_draft(None);
         }
         let id = self.insert(node);
         if style {
             self.styles.insert(id);
         }
         id
+    }
+
+    /// Fast parser constructor installing a shared `ElementData` and optional initial
+    /// `ControlState` directly, bypassing per-attribute COW and mutation bookkeeping.
+    pub(crate) fn create_element_parsed(
+        &mut self,
+        tag: &str,
+        namespace: Namespace,
+        element: Option<Arc<ElementData>>,
+        control: Option<Box<ControlState>>,
+        has_inline_inherit: bool,
+        slot_attr: bool,
+    ) -> NodeId {
+        let style = tag == "style";
+        let interned = atoms::intern_tag(tag);
+        let node = Node::with_parts(NodeKind::Element(interned), namespace, element, control);
+        let id = self.insert(node);
+        if style {
+            self.styles.insert(id);
+        }
+        if has_inline_inherit {
+            self.inline_inherit = true;
+        }
+        if slot_attr {
+            self.note_slot_input(Some("slot"));
+        }
+        id
+    }
+
+    pub(crate) fn create_text_arc(&mut self, text: Arc<str>) -> NodeId {
+        self.insert(Node::new(NodeKind::Text(text)))
+    }
+
+    pub(crate) fn shrink_children(&mut self, id: NodeId) {
+        if let Some(node) = self.node_mut(id) {
+            node.children_mut().shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn shrink_after_parse(&mut self) {
+        self.slots.shrink_to_fit();
     }
 
     /// The `<style>` elements in the document `root` is, with the stylesheet each holds, in
@@ -639,11 +588,11 @@ impl Dom {
     }
 
     pub fn create_comment(&mut self, data: &str) -> NodeId {
-        self.insert(Node::new(NodeKind::Comment(data.to_owned())))
+        self.insert(Node::new(NodeKind::Comment(Arc::from(data))))
     }
 
     pub fn create_text(&mut self, text: &str) -> NodeId {
-        self.insert(Node::new(NodeKind::Text(text.to_owned())))
+        self.insert(Node::new(NodeKind::Text(Arc::from(text))))
     }
 
     pub fn create_fragment(&mut self) -> NodeId {
@@ -651,7 +600,7 @@ impl Dom {
     }
 
     pub fn create_doctype(&mut self, name: &str) -> NodeId {
-        self.insert(Node::new(NodeKind::Doctype(name.to_owned())))
+        self.insert(Node::new(NodeKind::Doctype(name.into())))
     }
 
     /// A document of its own, outside the window's: what `DOMParser` makes.
@@ -703,11 +652,11 @@ impl Dom {
     }
 
     pub fn children(&self, id: NodeId) -> &[NodeId] {
-        self.get(id).map_or(&[], |node| &node.children)
+        self.get(id).map_or(&[], Node::children)
     }
 
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
-        self.get(id).and_then(|node| node.parent)
+        self.get(id).and_then(Node::parent)
     }
 
     /// The element `id` is in, if what it is in is an element.
@@ -830,7 +779,7 @@ impl Dom {
             slot.connected = connected;
             if let Some(node) = &slot.node {
                 style |= node.tag() == Some("style");
-                stack.extend(node.children.iter().copied());
+                stack.extend(node.children().iter().copied());
                 stack.extend(self.shadows.root_of_host(at));
                 if connected {
                     stack.extend(self.iframes.doc_of_host(at));
@@ -893,7 +842,7 @@ impl Dom {
         };
         self.ranges_removing(id, parent, at);
         if let Some(node) = self.node_mut(parent) {
-            node.children.remove(at);
+            node.children_mut().remove(at);
         }
         self.note_slot_input(None);
         self.unlink(id);
@@ -931,7 +880,7 @@ impl Dom {
         }
         for parent in parents {
             if let Some(node) = self.node_mut(parent) {
-                node.children.retain(|id| !selected.contains(id));
+                node.children_mut().retain(|id| !selected.contains(&id));
             }
         }
         for id in ids {
@@ -960,7 +909,7 @@ impl Dom {
     fn unlink(&mut self, id: NodeId) {
         let was_connected = self.is_connected(id);
         if let Some(node) = self.node_mut(id) {
-            node.parent = None;
+            node.set_parent(None);
         }
         if self
             .focused
@@ -1051,7 +1000,7 @@ impl Dom {
             // A fragment gives up all its children at once, heard as one change of each list.
             self.ranges_emptying(child);
             let moved = match self.node_mut(child) {
-                Some(fragment) => std::mem::take(&mut fragment.children),
+                Some(fragment) => fragment.children_mut().take_vec(),
                 None => Vec::new(),
             };
             if moved.is_empty() {
@@ -1059,7 +1008,7 @@ impl Dom {
             }
             for node in &moved {
                 if let Some(node) = self.node_mut(*node) {
-                    node.parent = None;
+                    node.set_parent(None);
                 }
             }
             self.mark(child);
@@ -1095,7 +1044,7 @@ impl Dom {
         let Some(node) = self.node_mut(parent) else {
             return false;
         };
-        node.children.splice(at..at, nodes.iter().copied());
+        node.children_mut().insert_slice(at, &nodes);
         self.ranges_inserted(parent, at, nodes.len());
         let (previous, next) = if self.record_mutations {
             let children = self.children(parent);
@@ -1109,7 +1058,7 @@ impl Dom {
         for child in &nodes {
             let child = *child;
             if let Some(node) = self.node_mut(child) {
-                node.parent = Some(parent);
+                node.set_parent(Some(parent));
             }
             self.roots.remove(&child);
             self.relinked.push(child);
@@ -1133,7 +1082,7 @@ impl Dom {
     /// Takes every child out of `id`, recording each removal in document order.
     pub fn empty(&mut self, id: NodeId) {
         let children = match self.node_mut(id) {
-            Some(node) if !node.children.is_empty() => std::mem::take(&mut node.children),
+            Some(node) if !node.children().is_empty() => node.children_mut().take_vec(),
             _ => return,
         };
         self.note_slot_input(None);
@@ -1158,7 +1107,7 @@ impl Dom {
     pub fn text_content(&self, id: NodeId) -> String {
         // A comment's is its own data; inside anything else, comments are no text.
         if let Some(NodeKind::Comment(data)) = self.get(id).map(|n| &n.kind) {
-            return data.clone();
+            return data.to_string();
         }
         let mut out = String::new();
         self.collect_text(id, &mut out);
@@ -1172,7 +1121,7 @@ impl Dom {
             match &node.kind {
                 NodeKind::Text(text) => out.push_str(text),
                 NodeKind::Comment(_) | NodeKind::Doctype(_) => {}
-                _ => stack.extend(node.children.iter().rev()),
+                _ => stack.extend(node.children().iter().rev()),
             }
         }
     }
@@ -1181,7 +1130,7 @@ impl Dom {
     /// text node's or a comment's own data, for those.
     pub fn set_text(&mut self, id: NodeId, text: &str) {
         let old = match self.get(id).map(|n| &n.kind) {
-            Some(NodeKind::Text(own) | NodeKind::Comment(own)) => Some(own.clone()),
+            Some(NodeKind::Text(own) | NodeKind::Comment(own)) => Some(own.to_string()),
             _ => None,
         };
         if let Some(old) = old {
@@ -1196,7 +1145,7 @@ impl Dom {
                 ..
             }) = self.node_mut(id)
             {
-                *own = text.to_owned();
+                *own = Arc::from(text);
             }
             self.mark(id);
             self.record(Mutation::CharacterData { target: id, old });
@@ -1219,7 +1168,10 @@ impl Dom {
             ..
         }) = self.node_mut(id)
         {
-            own.push_str(text);
+            let mut joined = String::with_capacity(own.len() + text.len());
+            joined.push_str(own);
+            joined.push_str(text);
+            *own = Arc::from(joined);
             self.mark(id);
             if let Some(old) = old {
                 self.record(Mutation::CharacterData { target: id, old });
@@ -1303,7 +1255,7 @@ impl Dom {
         while let Some((from, to)) = stack.pop() {
             let copies = self.clone_children(from, to, &mut stack);
             if let Some(node) = self.node_mut(to) {
-                node.children = copies;
+                *node.children_mut() = node::Children::from_vec(copies);
             }
         }
     }
@@ -1323,7 +1275,7 @@ impl Dom {
                 continue;
             };
             if let Some(node) = self.node_mut(made) {
-                node.parent = Some(to);
+                node.set_parent(Some(to));
             }
             self.roots.remove(&made);
             copies.push(made);
@@ -1335,8 +1287,8 @@ impl Dom {
     /// A copy of the node alone, in no tree.
     fn clone_one(&mut self, id: NodeId) -> Option<NodeId> {
         let mut node = self.get(id)?.clone();
-        node.children = Vec::new();
-        node.parent = None;
+        *node.children_mut() = node::Children::Empty;
+        node.set_parent(None);
         let style = node.tag() == Some("style");
         let copy = self.insert(node);
         if style {

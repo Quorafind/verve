@@ -412,7 +412,7 @@ const DOCTYPE_ACCESSORS: &[Accessor] = &[
             let id = node_of(this)?;
             Ok(js_text(&read_dom(cx, |dom| {
                 match dom.get(id).map(|n| &n.kind) {
-                    Some(NodeKind::Doctype(name)) => name.clone(),
+                    Some(NodeKind::Doctype(name)) => name.to_string(),
                     _ => String::new(),
                 }
             })))

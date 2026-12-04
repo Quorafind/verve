@@ -450,8 +450,12 @@ fn the_drawer_resolves_a_length_against_its_basis() {
     assert_eq!(calc("2em").unwrap().px, 32.);
     assert_eq!(calc("calc(1rem + 2px)").unwrap().px, 18.);
     assert_eq!(calc("50%").unwrap().percent, 50.);
-    // A container unit is the layout's to know; so is what is not a length.
-    assert_eq!(calc("10cqw"), None);
+    // Without an enclosing size container, container units fall back to the small viewport size.
+    assert_eq!(calc("10cqw").unwrap().px, 80.);
+    assert_eq!(calc("10cqh").unwrap().px, 60.);
+    assert_eq!(calc("10cqmin").unwrap().px, 60.);
+    assert_eq!(calc("10cqmax").unwrap().px, 80.);
+    assert_eq!(calc("10bogus"), None);
     assert_eq!(calc("auto"), None);
 }
 

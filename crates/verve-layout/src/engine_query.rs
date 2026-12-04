@@ -71,7 +71,7 @@ impl LayoutEngine {
     pub fn content_rect(&self, node: NodeId) -> Option<Rect> {
         let rect = self.rect(node)?;
         let state = self.state.as_ref()?;
-        let &index = state.tree.by_node.get(&node)?;
+        let index = state.tree.box_of(node)?;
         Some(crate::svg::content_box(rect, &state.laid, index))
     }
 
@@ -79,7 +79,7 @@ impl LayoutEngine {
     pub fn rect(&self, node: NodeId) -> Option<Rect> {
         let state = self.state.as_ref()?;
         if state.placed_fresh
-            && let Some(&index) = state.tree.by_node.get(&node)
+            && let Some(index) = state.tree.box_of(node)
         {
             return Some(state.painted.rect[index]);
         }
@@ -139,7 +139,7 @@ impl LayoutEngine {
     /// laid out: `None` for an element that does not.
     pub fn inline_layout(&self, node: NodeId) -> Option<Arc<crate::InlineLayout>> {
         let state = self.state.as_ref()?;
-        let index = *state.tree.by_node.get(&node)?;
+        let index = state.tree.box_of(node)?;
         state.tree.inline[index].clone()
     }
 
@@ -207,7 +207,7 @@ impl LayoutEngine {
         let mut at = dom.flat_parent(text);
         let index = loop {
             let node = at?;
-            if let Some(&index) = state.tree.by_node.get(&node) {
+            if let Some(index) = state.tree.box_of(node) {
                 break index;
             }
             at = dom.flat_parent(node);
@@ -243,7 +243,7 @@ impl LayoutEngine {
     /// `[scrollWidth, scrollHeight]` of an element, and `None` for one with no box.
     pub fn scroll_extent(&self, node: NodeId) -> Option<[f32; 2]> {
         let state = self.state.as_ref()?;
-        let index = *state.tree.by_node.get(&node)?;
+        let index = state.tree.box_of(node)?;
         Some(if place::scrolls(&state.tree, index) {
             if state.placed_fresh {
                 state.painted.content[index]
@@ -259,7 +259,7 @@ impl LayoutEngine {
     pub fn scroll_offset(&self, node: NodeId) -> [f32; 2] {
         self.state
             .as_ref()
-            .and_then(|state| Some(state.offsets[*state.tree.by_node.get(&node)?]))
+            .and_then(|state| Some(state.offsets[state.tree.box_of(node)?]))
             .unwrap_or([0.; 2])
     }
 
@@ -276,7 +276,7 @@ impl LayoutEngine {
     /// not a field with a box.
     pub fn field_offset_at(&self, node: NodeId, x: f32, y: f32) -> Option<(usize, usize)> {
         let state = self.state.as_ref()?;
-        let index = *state.tree.by_node.get(&node)?;
+        let index = state.tree.box_of(node)?;
         let lines = state.tree.inline[index].as_deref()?;
         let rect = state.located().placed.rect[index];
         let [top, _, _, left] = state.laid.border[index];
@@ -294,7 +294,7 @@ impl LayoutEngine {
     /// the content box. `None` for a node that is not a list box with a box.
     pub fn list_rows(&self, node: NodeId) -> Option<(f32, f32, f32)> {
         let state = self.state.as_ref()?;
-        let index = *state.tree.by_node.get(&node)?;
+        let index = state.tree.box_of(node)?;
         let pitch = crate::controls::list_pitch(&state.snapshot, node)?;
         let rect = state.located().placed.rect[index];
         let [border_top, _, border_bottom, _] = state.laid.border[index];
@@ -313,7 +313,7 @@ impl LayoutEngine {
         let Some(state) = &self.state else {
             return Vec::new();
         };
-        let Some(&index) = state.tree.by_node.get(&node) else {
+        let Some(index) = state.tree.box_of(node) else {
             return Vec::new();
         };
         let lines = state.tree.inline[index].as_deref();
@@ -359,6 +359,21 @@ impl LayoutEngine {
     /// Answers the boxes that moved, with their new offsets. The caller reports them to the
     /// document ([`verve_dom::Document::set_scroll_offsets`]).
     pub fn apply_scroll(&mut self, request: &ScrollRequest) -> Vec<(NodeId, [f32; 2])> {
+        self.apply_scroll_inner(request, false)
+    }
+
+    /// Like [`LayoutEngine::apply_scroll`], but defers rebuilding the [`DisplayList`] until
+    /// [`LayoutEngine::ensure_display_list`] is called so scroll-triggered JS `scroll` / `rAF`
+    /// updates coalesce with sticky placement into one display list per frame.
+    pub fn apply_scroll_deferred(&mut self, request: &ScrollRequest) -> Vec<(NodeId, [f32; 2])> {
+        self.apply_scroll_inner(request, true)
+    }
+
+    fn apply_scroll_inner(
+        &mut self,
+        request: &ScrollRequest,
+        defer_paint: bool,
+    ) -> Vec<(NodeId, [f32; 2])> {
         let Some(before) = self
             .state
             .as_ref()
@@ -372,18 +387,19 @@ impl LayoutEngine {
                 self.set_scroll(
                     *node,
                     [left.unwrap_or(current[0]), top.unwrap_or(current[1])],
+                    defer_paint,
                 );
             }
             ScrollRequest::By { node, left, top } => {
                 let current = self.scroll_offset(*node);
-                self.set_scroll(*node, [current[0] + left, current[1] + top]);
+                self.set_scroll(*node, [current[0] + left, current[1] + top], defer_paint);
             }
             ScrollRequest::Reveal {
                 node,
                 block,
                 inline,
                 ..
-            } => self.reveal(*node, *block, *inline),
+            } => self.reveal(*node, *block, *inline, defer_paint),
         }
         let after = self.scroll_offsets();
         let mut moved: Vec<(NodeId, [f32; 2])> = after
@@ -394,15 +410,15 @@ impl LayoutEngine {
         moved
     }
 
-    fn set_scroll(&mut self, node: NodeId, offset: [f32; 2]) {
+    fn set_scroll(&mut self, node: NodeId, offset: [f32; 2], defer_paint: bool) {
         let Some(state) = &mut self.state else { return };
-        let Some(&index) = state.tree.by_node.get(&node) else {
+        let Some(index) = state.tree.box_of(node) else {
             return;
         };
         if !place::scrolls(&state.tree, index) {
             return;
         }
-        let defer = state.list.is_none();
+        let defer = defer_paint || state.list.is_none();
         state.scroll.insert(node, offset);
         self.scroll(defer);
         // What is kept is where the box came to rest, not where it was asked to go.
@@ -412,24 +428,24 @@ impl LayoutEngine {
     }
 
     /// `scrollIntoView`: scrolls the containers above `node`, innermost first, until it shows.
-    fn reveal(&mut self, node: NodeId, block: Align, inline: Align) {
+    fn reveal(&mut self, node: NodeId, block: Align, inline: Align, defer_paint: bool) {
         let Some(state) = &self.state else { return };
-        let Some(&target) = state.tree.by_node.get(&node) else {
+        let Some(target) = state.tree.box_of(node) else {
             return;
         };
         let tree = &state.tree;
         let mut chain = Vec::new();
-        let mut at = tree.boxes[target].parent;
+        let mut at = tree.boxes[target].parent();
         while let Some(index) = at {
-            if tree.boxes[index].props.clips() && Some(index) != tree.html {
+            if tree.boxes[index].props.is_scroll_container() && Some(index) != tree.html {
                 chain.push(tree.boxes[index].node);
             }
-            at = tree.boxes[index].parent;
+            at = tree.boxes[index].parent();
         }
         chain.extend(tree.html.map(|html| tree.boxes[html].node));
         for container in chain {
             let Some(state) = &self.state else { return };
-            let Some(&index) = state.tree.by_node.get(&container) else {
+            let Some(index) = state.tree.box_of(container) else {
                 continue;
             };
             let port = if Some(index) == state.tree.html {
@@ -461,7 +477,7 @@ impl LayoutEngine {
                     current[1],
                 ),
             ];
-            self.set_scroll(container, wanted);
+            self.set_scroll(container, wanted, defer_paint);
         }
     }
 }

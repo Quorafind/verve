@@ -150,7 +150,7 @@ fn held_by(cx: &mut Context, target: NodeId) -> Held {
             crate::bind::element::ensure_draft(dom, target);
             let text = dom
                 .get(target)
-                .and_then(|n| n.draft.as_ref())
+                .and_then(|n| n.draft())
                 .map(|d| d.selected_text().to_owned())
                 .unwrap_or_default();
             return Held { text, html: None };
@@ -236,7 +236,7 @@ fn cut_from_field(cx: &mut Context, field: NodeId, user: bool) -> JsResult<bool>
     }
     let changed = with_dom(cx, |dom| {
         crate::bind::element::ensure_draft(dom, field);
-        let draft = dom.get_mut(field).and_then(|n| n.draft.as_mut());
+        let draft = dom.get_mut(field).and_then(|n| n.draft_mut());
         draft.is_some_and(|d| d.take_selection())
     });
     if changed {

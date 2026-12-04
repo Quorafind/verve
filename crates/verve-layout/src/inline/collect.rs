@@ -8,13 +8,12 @@ use std::sync::Arc;
 use verve_dom::css::{PseudoElement, Style};
 use verve_dom::{NodeId, Snapshot};
 
-use super::Carets;
-use super::ifc::{Atom, Item, Parts, Span, TextItem, carets_of, glyph_order, stops_of};
-use super::space::{CharMap, Flow, Processed, Segment, WhiteSpace, process};
-use super::style::{self, Env, TextDecoration, TextStyle};
+use super::ifc::{Atom, Item, Parts, Span, TextItem};
+use super::space::{ByteMap, Flow, Processed, Segment, WhiteSpace, process};
+use super::style::{self, Env, TextDecoration, TextPaint, TextStyle};
 use crate::cache::LayoutCache;
 use crate::marker::{Bullet, Symbol};
-use crate::measure::ShapedRun;
+use crate::measure::{GlyphBuf, ShapedRun};
 
 /// One thing the tree builder found in the content of a block, in document order.
 #[derive(Clone, Debug)]
@@ -100,9 +99,10 @@ pub(crate) struct Collector<'a> {
     styles: HashMap<NodeId, Arc<TextStyle>>,
     flow: Flow,
     items: Vec<Item>,
+    texts: Vec<TextItem>,
     spans: Vec<Span>,
     atoms: Vec<Atom>,
-    stack: Vec<usize>,
+    stack: Vec<u32>,
     /// Unconsumed `::first-letter` text style for this block container, if any.
     first_letter: Option<Arc<TextStyle>>,
 }
@@ -137,6 +137,7 @@ impl<'a> Collector<'a> {
             styles,
             flow: Flow::new(),
             items: Vec::new(),
+            texts: Vec::new(),
             spans: Vec::new(),
             atoms: Vec::new(),
             stack: Vec::new(),
@@ -170,12 +171,14 @@ impl<'a> Collector<'a> {
     /// The content, with the facts about the block that decide `text-overflow` and the clamp.
     pub(crate) fn finish(mut self, clips: bool, webkit_box: bool) -> Parts {
         self.items.shrink_to_fit();
+        self.texts.shrink_to_fit();
         self.spans.shrink_to_fit();
         self.atoms.shrink_to_fit();
         Parts {
             node: self.owner,
             root: self.root,
             items: self.items,
+            texts: self.texts,
             spans: self.spans,
             atoms: self.atoms,
             clips,
@@ -199,27 +202,42 @@ impl<'a> Collector<'a> {
             return passed;
         }
         passed.extend(self.root.decorations.iter().cloned());
-        for span in &self.stack[..self.stack.len() - 1] {
-            passed.extend(self.spans[*span].style.decorations.iter().cloned());
+        for &span in &self.stack[..self.stack.len() - 1] {
+            passed.extend(self.spans[span as usize].style.decorations.iter().cloned());
         }
         passed
+    }
+
+    /// Shared paint for text in `style`, reusing `style.default_paint` without allocation when no
+    /// decorations are inherited from ancestors.
+    fn paint_for(&self, style: &TextStyle) -> Arc<TextPaint> {
+        let has_passed = !self.inherited.is_empty()
+            || (!self.stack.is_empty()
+                && (!self.root.decorations.is_empty()
+                    || self.stack[..self.stack.len() - 1]
+                        .iter()
+                        .any(|&span| !self.spans[span as usize].style.decorations.is_empty())));
+        if !has_passed {
+            return Arc::clone(&style.default_paint);
+        }
+        style.paint_arc(&self.passed_down())
     }
 
     /// Starts an inline element; when it `resumes` after a block, it has no start edge.
     fn open(&mut self, node: NodeId, resumes: bool, cache: &mut LayoutCache) {
         let style = self.style_of(node, cache);
-        let mut edges = style::edges_of(self.env, node);
-        if resumes {
-            edges.cut(3);
-        }
-        self.spans.push(Span {
+        let mut span = Span {
             node,
             parent: self.stack.last().copied(),
             style,
-            edges,
+            edges: style::edges_of(self.env, node),
             paint: style::span_paint(self.env, node),
-        });
-        let index = self.spans.len() - 1;
+        };
+        if resumes {
+            span.cut_edge(3);
+        }
+        self.spans.push(span);
+        let index = (self.spans.len() - 1) as u32;
         self.stack.push(index);
         self.items.push(Item::Open(index));
     }
@@ -228,7 +246,7 @@ impl<'a> Collector<'a> {
     fn close(&mut self, splits: bool) {
         if let Some(span) = self.stack.pop() {
             if splits {
-                self.spans[span].edges.cut(1);
+                self.spans[span as usize].cut_edge(1);
             }
             self.items.push(Item::Close(span));
         }
@@ -249,7 +267,7 @@ impl<'a> Collector<'a> {
             avail_h: None,
         });
         self.flow.atomic();
-        self.items.push(Item::Atomic(self.atoms.len() - 1));
+        self.items.push(Item::Atomic((self.atoms.len() - 1) as u32));
     }
 
     fn text(&mut self, node: NodeId, parent: NodeId, cache: &mut LayoutCache) {
@@ -320,37 +338,35 @@ impl<'a> Collector<'a> {
         let run = Arc::new(ShapedRun {
             font: style.font,
             size: style.size,
-            glyphs: Arc::from(Vec::new()),
+            glyphs: GlyphBuf::empty(),
             width,
         });
-        let paint = Arc::new(style.paint(&self.passed_down()));
+        let paint = self.paint_for(&style);
         if symbol.is_some() {
             self.flow.atomic();
         }
-        self.items.push(Item::Text(Box::new(TextItem {
-            node: owner,
-            generated: true,
-            span: self.stack.last().copied(),
-            bullet: symbol.map(|symbol| Bullet {
-                symbol,
-                ascent: style.metrics.ascent,
-                rtl: style.rtl,
-            }),
+        let bullet = symbol.map(|symbol| Bullet {
+            symbol,
+            ascent: style.metrics.ascent,
+            rtl: style.rtl,
+        });
+        let processed = Processed {
+            text: "\u{2060}".into(),
+            map: ByteMap::Shift(0),
+        };
+        let idx = self.texts.len() as u32;
+        self.texts.push(TextItem::new(
+            owner,
+            true,
+            bullet,
+            self.stack.last().copied(),
             style,
             paint,
-            processed: Processed {
-                text: "\u{2060}".to_owned(),
-                map: vec![CharMap { byte: 0, source: 0 }],
-            },
+            processed,
             run,
-            order: Vec::new(),
-            carets: Arc::new(Carets {
-                x: vec![0., width],
-                bytes: vec![0, 0],
-            }),
-            shifts: Vec::new(),
-            source_len: 0,
-        })));
+            0,
+        ));
+        self.items.push(Item::Text(idx));
     }
 
     fn push_text(
@@ -386,33 +402,26 @@ impl<'a> Collector<'a> {
         &mut self,
         node: NodeId,
         style: &Arc<TextStyle>,
-        mut processed: Processed,
+        processed: Processed,
         source_len: u32,
         generated: bool,
     ) {
         let measurer = self.env.measurer;
         let run = measurer.shape(&processed.text, style.font, style.size);
-        // Built a character at a time: what the growth left over is let go, as the item is kept.
-        processed.text.shrink_to_fit();
-        processed.map.shrink_to_fit();
-        let (stops, shifts) = stops_of(&run, &processed, style.letter_spacing, style.word_spacing);
-        let paint = Arc::new(style.paint(&self.passed_down()));
-        let mut order = glyph_order(&run);
-        order.shrink_to_fit();
-        self.items.push(Item::Text(Box::new(TextItem {
+        let paint = self.paint_for(style);
+        let idx = self.texts.len() as u32;
+        self.texts.push(TextItem::new(
             node,
             generated,
-            bullet: None,
-            span: self.stack.last().copied(),
-            style: style.clone(),
+            None,
+            self.stack.last().copied(),
+            style.clone(),
             paint,
-            carets: carets_of(&processed, stops, source_len),
             processed,
             run,
-            order,
-            shifts,
             source_len,
-        })));
+        ));
+        self.items.push(Item::Text(idx));
     }
 }
 
@@ -474,20 +483,12 @@ fn slice_processed(
     hi: usize,
     source_len: u32,
 ) -> (Processed, u32) {
-    let text = processed.text[lo..hi].to_owned();
-    let map: Vec<CharMap> = processed
-        .map
-        .iter()
-        .filter(|m| (m.byte as usize) >= lo && (m.byte as usize) < hi)
-        .map(|m| CharMap {
-            byte: m.byte - lo as u32,
-            source: m.source,
-        })
-        .collect();
-    let end_source = processed
-        .map
-        .iter()
-        .find(|m| (m.byte as usize) >= hi)
-        .map_or(source_len, |m| m.source);
+    let text = processed.text[lo..hi].into();
+    let map = processed.map.slice(lo as u32, hi as u32);
+    let end_source = if hi >= processed.text.len() {
+        source_len
+    } else {
+        processed.map.source_of(hi as u32)
+    };
     (Processed { text, map }, end_source)
 }

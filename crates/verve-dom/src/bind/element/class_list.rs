@@ -115,7 +115,7 @@ pub(super) const CLASS_LIST_METHODS: &[Method] = &[
         let id = list_node(this)?;
         let index = arg(args, 0).to_number(cx)? as usize;
         Ok(read_dom(cx, |dom| {
-            dom.get(id).and_then(|n| n.classes.get(index).cloned())
+            dom.get(id).and_then(|n| n.classes().get(index).cloned())
         })
         .map_or(JsValue::null(), |c| js_text(&c)))
     }),
@@ -123,7 +123,9 @@ pub(super) const CLASS_LIST_METHODS: &[Method] = &[
     ("forEach", 1, |this, args, cx| {
         let id = list_node(this)?;
         let classes = read_dom(cx, |dom| {
-            dom.get(id).map(|n| n.classes.clone()).unwrap_or_default()
+            dom.get(id)
+                .map(|n| n.classes().to_vec())
+                .unwrap_or_default()
         });
         for (index, class) in classes.iter().enumerate() {
             verve::call(
@@ -138,7 +140,7 @@ pub(super) const CLASS_LIST_METHODS: &[Method] = &[
     ("toString", 0, |this, _, cx| {
         let id = list_node(this)?;
         Ok(js_text(&read_dom(cx, |dom| {
-            dom.get(id).map(|n| n.classes.join(" ")).unwrap_or_default()
+            dom.get(id).map(|n| n.classes_joined()).unwrap_or_default()
         })))
     }),
 ];
@@ -148,7 +150,7 @@ pub(super) const CLASS_LIST_ACCESSORS: &[Accessor] = &[
         "length",
         Some(|this, _, cx| {
             let id = list_node(this)?;
-            Ok(read_dom(cx, |dom| dom.get(id).map_or(0, |n| n.classes.len())).into())
+            Ok(read_dom(cx, |dom| dom.get(id).map_or(0, |n| n.classes().len())).into())
         }),
         None,
     ),
@@ -181,7 +183,7 @@ pub(super) fn class_list(context: &mut Context, id: NodeId) -> JsResult<JsValue>
                 if let Ok(index) = name.parse::<usize>() {
                     let id = handle_of(&target, Kind::ClassList).unwrap_or_default();
                     return Ok(read_dom(cx, |dom| {
-                        dom.get(id).and_then(|n| n.classes.get(index).cloned())
+                        dom.get(id).and_then(|n| n.classes().get(index).cloned())
                     })
                     .map_or(JsValue::undefined(), |c| js_text(&c)));
                 }

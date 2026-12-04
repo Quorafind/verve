@@ -93,6 +93,30 @@ pub const PROBES: &[Probe] = &[
         gap: "",
         run: probe_trig_math,
     },
+    Probe {
+        category: Category::Values,
+        id: "val.units.container_query",
+        name: "容器查询长度单位 cqw / cqh / cqi / cqb / cqmin / cqmax",
+        expected: Status::Supported,
+        gap: "",
+        run: probe_container_units,
+    },
+    Probe {
+        category: Category::Values,
+        id: "val.math.exp_and_round_strategy",
+        name: "CSS Values 4 指数数学函数 (pow/sqrt/hypot/log/exp) 与 round(策略)",
+        expected: Status::Supported,
+        gap: "",
+        run: probe_exp_and_round,
+    },
+    Probe {
+        category: Category::Values,
+        id: "val.units.font_and_logical_viewport",
+        name: "字体与逻辑视口单位 cap / ic / vi / vb",
+        expected: Status::Supported,
+        gap: "",
+        run: probe_font_logical_units,
+    },
 ];
 
 fn probe_math_px() -> Result<(), String> {
@@ -133,7 +157,7 @@ fn probe_modern_colors() -> Result<(), String> {
     );
     let bg_of = |id: &str| {
         laid.items_of(id).into_iter().find_map(|item| match item {
-            PaintItem::Box { background, .. } => background.into_iter().find_map(|f| match f {
+            PaintItem::Box(b) => b.background.into_iter().find_map(|f| match f {
                 Fill::Color(c) => Some(c),
                 _ => None,
             }),
@@ -213,7 +237,7 @@ fn probe_relative_color_calc() -> Result<(), String> {
         r#"<div id="t"></div>"#,
     );
     let fill = laid.items_of("t").into_iter().find_map(|item| match item {
-        PaintItem::Box { background, .. } => background.into_iter().find_map(|f| match f {
+        PaintItem::Box(b) => b.background.into_iter().find_map(|f| match f {
             Fill::Color(c) => Some(c),
             _ => None,
         }),
@@ -237,7 +261,7 @@ fn probe_light_dark() -> Result<(), String> {
         r#"<div id="t"></div>"#,
     );
     let has_green = laid.items_of("t").into_iter().any(|item| match item {
-        PaintItem::Box { background, .. } => background.iter().any(|f| match f {
+        PaintItem::Box(b) => b.background.iter().any(|f| match f {
             Fill::Color(c) => c[1] > 0.4 && c[0] < 0.1,
             _ => false,
         }),
@@ -270,4 +294,50 @@ fn probe_trig_math() -> Result<(), String> {
         r#"<div id="t"></div>"#,
     );
     check_near("100px * sin(90deg)", laid.rect("t")[2], 100.0)
+}
+
+fn probe_container_units() -> Result<(), String> {
+    let laid = page(
+        r#"
+        #box { container-type: size; width: 400px; height: 200px; }
+        #a { width: 50cqw; height: 25cqh; }
+        #b { width: 10cqmin; height: 10cqmax; }
+        "#,
+        r#"<div id="box"><div id="a"></div><div id="b"></div></div>"#,
+    );
+    check_near("50cqw of 400", laid.rect("a")[2], 200.0)?;
+    check_near("25cqh of 200", laid.rect("a")[3], 50.0)?;
+    check_near("10cqmin of (400,200)", laid.rect("b")[2], 20.0)?;
+    check_near("10cqmax of (400,200)", laid.rect("b")[3], 40.0)
+}
+
+fn probe_exp_and_round() -> Result<(), String> {
+    let laid = page(
+        r#"
+        #a { width: calc(10px * pow(2, 4)); height: calc(10px * sqrt(9)); }
+        #b { width: hypot(30px, 40px); height: round(up, 21px, 10px); }
+        #c { width: calc(10px * log(100, 10)); height: round(down, 29px, 10px); }
+        "#,
+        r#"<div id="a"></div><div id="b"></div><div id="c"></div>"#,
+    );
+    check_near("10px * pow(2,4)", laid.rect("a")[2], 160.0)?;
+    check_near("10px * sqrt(9)", laid.rect("a")[3], 30.0)?;
+    check_near("hypot(30px, 40px)", laid.rect("b")[2], 50.0)?;
+    check_near("round(up, 21px, 10px)", laid.rect("b")[3], 30.0)?;
+    check_near("10px * log(100, 10)", laid.rect("c")[2], 20.0)?;
+    check_near("round(down, 29px, 10px)", laid.rect("c")[3], 20.0)
+}
+
+fn probe_font_logical_units() -> Result<(), String> {
+    let laid = page(
+        r#"
+        #a { font-size: 20px; width: 5ic; height: 10vi; }
+        #b { font-size: 20px; width: 10cap; height: 10vb; }
+        "#,
+        r#"<div id="a"></div><div id="b"></div>"#,
+    );
+    check_near("5ic at 20px", laid.rect("a")[2], 100.0)?;
+    check_near("10vi of 800", laid.rect("a")[3], 80.0)?;
+    check_near("10cap at 20px", laid.rect("b")[2], 140.0)?;
+    check_near("10vb of 600", laid.rect("b")[3], 60.0)
 }

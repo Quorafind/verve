@@ -16,11 +16,18 @@ mod entities;
 mod markup;
 mod write;
 
+use std::sync::Arc;
+
 use entities::named;
 use markup::{Tag, cdata, comment, declaration};
 pub use write::{inner, inner_xml, outer, outer_xml};
 
-use crate::dom::{Dom, Namespace, NodeId, NodeKind, ShadowMode, SlotAssignment};
+use crate::dom::atoms::{ParseInterner, intern_attr};
+use crate::dom::{
+    ControlState, Dom, ElementData, Namespace, NodeId, NodeKind, ShadowMode, SlotAssignment,
+    parse_style,
+};
+use crate::field::Draft;
 
 const VOID: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
@@ -184,6 +191,7 @@ impl StreamParser {
 
     /// Reads on to the next `<script>`, or as far as the markup given goes.
     pub fn step(&mut self, dom: &mut Dom) -> Step {
+        let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
         let feed = Feed {
             pause: true,
             eof: self.eof,
@@ -194,7 +202,11 @@ impl StreamParser {
         self.tail = self.tail.min(self.inserted);
         match script {
             Some(script) => Step::Script(script),
-            None if self.eof && self.text.is_empty() => Step::Done,
+            None if self.eof && self.text.is_empty() => {
+                self.parser.finish(dom);
+                self.text = String::new();
+                Step::Done
+            }
             None => Step::NeedMore,
         }
     }
@@ -221,6 +233,7 @@ impl StreamParser {
     /// as far as it goes: a script it writes runs before `document.write` returns. What lies
     /// after the point is an outer script's text, read when that script is done.
     pub fn step_inserted(&mut self, dom: &mut Dom) -> Step {
+        let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
         let feed = Feed {
             pause: true,
             eof: false,
@@ -274,6 +287,7 @@ struct Parser {
     /// In a whole document, what comes before `<body>` that belongs in `<head>` goes there.
     in_body: bool,
     context: Context,
+    interner: ParseInterner,
 }
 
 fn parse(dom: &mut Dom, parent: NodeId, markup: &str, context: Context) {
@@ -296,6 +310,7 @@ fn parse_with_context(
             eof: true,
         },
     );
+    parser.finish(dom);
 }
 
 impl Parser {
@@ -308,7 +323,16 @@ impl Parser {
             stack: open_stack(dom, parent, context_element),
             in_body: !matches!(context, Context::Document { .. }),
             context,
+            interner: ParseInterner::default(),
         }
+    }
+
+    fn finish(&mut self, dom: &mut Dom) {
+        for open in &self.stack {
+            dom.shrink_children(open.id);
+        }
+        self.interner.clear();
+        dom.shrink_after_parse();
     }
 
     /// A whole document's own `<html>`, `<head>` and `<body>`: what they say lands on the
@@ -395,16 +419,17 @@ impl Parser {
         let context = self.context;
         let stack = &mut self.stack;
         let in_body = &mut self.in_body;
+        let interner = &mut self.interner;
         let total = text.len();
         let mut rest = text;
         while !rest.is_empty() {
             let Some(lt) = rest.find('<') else {
-                push_text(dom, stack, rest, true, context, in_body);
+                push_text(dom, stack, interner, rest, true, context, in_body);
                 rest = "";
                 break;
             };
             if lt > 0 {
-                push_text(dom, stack, &rest[..lt], true, context, in_body);
+                push_text(dom, stack, interner, &rest[..lt], true, context, in_body);
             }
             rest = &rest[lt..];
             if let Some(after) = rest.strip_prefix("<!--") {
@@ -415,7 +440,7 @@ impl Parser {
                 continue;
             }
             if let Some(after) = rest.strip_prefix("<![CDATA[") {
-                rest = cdata(dom, stack, after, context, in_body);
+                rest = cdata(dom, stack, interner, after, context, in_body);
                 continue;
             }
             if rest.starts_with("<!") || rest.starts_with("<?") {
@@ -428,11 +453,11 @@ impl Parser {
                 .next()
                 .is_some_and(|c| c.is_ascii_alphabetic() || c == '/');
             if !opens_tag {
-                push_text(dom, stack, "<", false, context, in_body);
+                push_text(dom, stack, interner, "<", false, context, in_body);
                 rest = &rest[1..];
                 continue;
             }
-            match tag(dom, stack, in_body, context, rest, feed) {
+            match tag(dom, stack, interner, in_body, context, rest, feed) {
                 Tag::Read(next) => rest = next,
                 Tag::Wait(at) => {
                     rest = at;
@@ -450,6 +475,7 @@ impl Parser {
 fn tag<'a>(
     dom: &mut Dom,
     stack: &mut Vec<Open>,
+    interner: &mut ParseInterner,
     in_body: &mut bool,
     context: Context,
     mut rest: &'a str,
@@ -486,7 +512,7 @@ fn tag<'a>(
         tag_start,
         rest,
     };
-    open_element(dom, stack, context, &start, feed)
+    open_element(dom, stack, interner, context, &start, feed)
 }
 
 /// A start tag, read: its name and attributes, and the markup from its `<` and after it.
@@ -517,6 +543,7 @@ fn namespace_of(stack: &[Open], name: &str) -> Namespace {
 fn open_element<'a>(
     dom: &mut Dom,
     stack: &mut Vec<Open>,
+    interner: &mut ParseInterner,
     context: Context,
     start: &Start<'_, 'a>,
     feed: Feed,
@@ -524,7 +551,7 @@ fn open_element<'a>(
     let (name, attrs, rest) = (start.name, start.attrs, start.rest);
     let namespace = namespace_of(stack, name);
     if namespace == Namespace::Html {
-        imply_end_tags(stack, name);
+        imply_end_tags(dom, stack, name);
     }
     // Rows written straight into a table are in a body of it.
     if namespace == Namespace::Html
@@ -550,9 +577,20 @@ fn open_element<'a>(
         // The element's text has not all arrived.
         return Tag::Wait(start.tag_start);
     }
-    let element = dom.create_element_ns(name, namespace);
+    let parsed = build_parsed_attrs(name, namespace, attrs, interner);
+    let log_data = dom.watch_attrs.then(|| parsed.element.clone()).flatten();
+    let element = dom.create_element_parsed(
+        name,
+        namespace,
+        parsed.element,
+        parsed.control,
+        parsed.has_inline_inherit,
+        parsed.slot_attr,
+    );
+    if let Some(data) = log_data {
+        dom.log_parsed_handlers(element, &data);
+    }
     mark_made_by_parser(dom, stack, element, name, namespace, feed);
-    set_attrs(dom, element, attrs, namespace, false);
     dom.append(current(stack), element);
     let closes = if namespace == Namespace::Html {
         VOID.contains(&name)
@@ -577,6 +615,98 @@ fn open_element<'a>(
         namespace,
     });
     Tag::Read(rest)
+}
+
+#[derive(Default)]
+struct ParsedAttrs {
+    element: Option<Arc<ElementData>>,
+    control: Option<Box<ControlState>>,
+    has_inline_inherit: bool,
+    slot_attr: bool,
+}
+
+fn build_parsed_attrs(
+    tag: &str,
+    namespace: Namespace,
+    attrs: &str,
+    interner: &mut ParseInterner,
+) -> ParsedAttrs {
+    let mut control =
+        (namespace == Namespace::Html && matches!(tag, "input" | "textarea")).then(|| {
+            Box::new(ControlState {
+                draft: Some(Draft::default()),
+                ..ControlState::default()
+            })
+        });
+    if attrs.trim().is_empty() {
+        return ParsedAttrs {
+            control,
+            ..ParsedAttrs::default()
+        };
+    }
+    let (mut raw_attrs, mut classes, mut style, mut important) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut has_inline_inherit, mut slot_attr) = (false, false);
+    for (raw_key, value) in parse_attrs(attrs) {
+        let key = if namespace == Namespace::Html {
+            raw_key.to_ascii_lowercase()
+        } else {
+            svg_attribute_case(&raw_key)
+        };
+        if raw_attrs
+            .iter()
+            .any(|(k, _): &(Arc<str>, Box<str>)| k.as_ref() == key)
+        {
+            continue;
+        }
+        slot_attr |= matches!(key.as_str(), "slot" | "name");
+        match key.as_str() {
+            "class" => {
+                classes = value
+                    .split_whitespace()
+                    .map(|c| interner.intern_class(c))
+                    .collect();
+                raw_attrs.push((intern_attr("class"), Box::from("")));
+            }
+            "style" => {
+                let (parsed_style, parsed_imp) = parse_style(&value);
+                has_inline_inherit |= parsed_style
+                    .iter()
+                    .any(|(_, v)| v.trim().eq_ignore_ascii_case("inherit"));
+                style = parsed_style
+                    .into_iter()
+                    .map(|(k, v)| (intern_attr(&k), v.into_boxed_str()))
+                    .collect();
+                important = parsed_imp.into_iter().map(|k| intern_attr(&k)).collect();
+                raw_attrs.push((intern_attr("style"), Box::from("")));
+            }
+            "value" if control.as_ref().is_some_and(|c| c.draft.is_some()) => {
+                if let Some(c) = control.as_deref_mut() {
+                    c.draft = Some(Draft::new(&value));
+                }
+                raw_attrs.push((intern_attr("value"), value.into_boxed_str()));
+            }
+            "checked" if namespace == Namespace::Html && tag == "input" => {
+                if let Some(c) = control.as_deref_mut() {
+                    c.checked = true;
+                }
+                raw_attrs.push((intern_attr("checked"), value.into_boxed_str()));
+            }
+            _ => raw_attrs.push((intern_attr(&key), value.into_boxed_str())),
+        }
+    }
+    let data = ElementData {
+        attrs: raw_attrs.into_boxed_slice(),
+        classes: classes.into_boxed_slice(),
+        style: style.into_boxed_slice(),
+        important: important.into_boxed_slice(),
+    };
+    ParsedAttrs {
+        element: (!data.is_empty()).then(|| interner.intern_element_data(data)),
+        control,
+        has_inline_inherit,
+        slot_attr,
+    }
 }
 
 /// What the parser notes of the element it made. A script of the page's own parse has its
@@ -656,8 +786,14 @@ fn find_end_tag(text: &str, name: &str) -> usize {
     text.len()
 }
 
+fn truncate_stack(dom: &mut Dom, stack: &mut Vec<Open>, at: usize) {
+    for closed in stack.drain(at..) {
+        dom.shrink_children(closed.id);
+    }
+}
+
 /// Closes what starting `tag` implies is over.
-fn imply_end_tags(stack: &mut Vec<Open>, tag: &str) {
+fn imply_end_tags(dom: &mut Dom, stack: &mut Vec<Open>, tag: &str) {
     let open = |stack: &Vec<Open>, names: &[&str], fence: &[&str]| -> Option<usize> {
         for (i, o) in stack.iter().enumerate().rev() {
             if i == 0 {
@@ -683,38 +819,42 @@ fn imply_end_tags(stack: &mut Vec<Open>, tag: &str) {
     if CLOSES_P.contains(&tag)
         && let Some(at) = open(stack, &["p"], scope_fence)
     {
-        stack.truncate(at);
+        truncate_stack(dom, stack, at);
     }
-    let close_nearest = |stack: &mut Vec<Open>, names: &[&str], fence: &[&str]| {
+    let close_nearest = |dom: &mut Dom, stack: &mut Vec<Open>, names: &[&str], fence: &[&str]| {
         if let Some(at) = open(stack, names, fence) {
-            stack.truncate(at);
+            truncate_stack(dom, stack, at);
         }
     };
     match tag {
-        "li" => close_nearest(stack, &["li"], &["ul", "ol", "menu", "table", "div"]),
-        "dt" | "dd" => close_nearest(stack, &["dt", "dd"], &["dl", "table", "div"]),
-        "option" => close_nearest(stack, &["option"], &["select", "datalist", "optgroup"]),
-        "optgroup" => close_nearest(stack, &["option", "optgroup"], &["select"]),
+        "li" => close_nearest(dom, stack, &["li"], &["ul", "ol", "menu", "table", "div"]),
+        "dt" | "dd" => close_nearest(dom, stack, &["dt", "dd"], &["dl", "table", "div"]),
+        "option" => close_nearest(dom, stack, &["option"], &["select", "datalist", "optgroup"]),
+        "optgroup" => close_nearest(dom, stack, &["option", "optgroup"], &["select"]),
         "tr" => close_nearest(
+            dom,
             stack,
             &["tr", "td", "th"],
             &["table", "thead", "tbody", "tfoot"],
         ),
-        "td" | "th" => close_nearest(stack, &["td", "th"], &["tr", "table"]),
+        "td" | "th" => close_nearest(dom, stack, &["td", "th"], &["tr", "table"]),
         "thead" | "tbody" | "tfoot" => close_nearest(
+            dom,
             stack,
             &[
                 "thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup",
             ],
             &["table"],
         ),
-        "caption" | "colgroup" => close_nearest(stack, &["caption", "colgroup"], &["table"]),
+        "caption" | "colgroup" => close_nearest(dom, stack, &["caption", "colgroup"], &["table"]),
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
             if stack.last().is_some_and(|o| {
                 matches!(o.tag.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
             }) =>
         {
-            stack.pop();
+            if let Some(closed) = stack.pop() {
+                dom.shrink_children(closed.id);
+            }
         }
         _ => {}
     }
@@ -726,7 +866,8 @@ fn close(dom: &mut Dom, stack: &mut Vec<Open>, name: &str, context: Context, in_
         match name {
             "head" => {
                 *in_body = true;
-                stack.truncate(1);
+                truncate_stack(dom, stack, 1);
+                dom.shrink_children(stack[0].id);
                 stack[0] = Open {
                     id: body,
                     tag: "body".into(),
@@ -745,7 +886,7 @@ fn close(dom: &mut Dom, stack: &mut Vec<Open>, name: &str, context: Context, in_
         })
         .filter(|at| *at > 0);
     match at {
-        Some(at) => stack.truncate(at),
+        Some(at) => truncate_stack(dom, stack, at),
         // `</p>` with no `<p>` open is an empty paragraph; `</br>` a `<br>`.
         None if name == "p" || name == "br" => {
             let element = dom.create_element(name);
@@ -893,6 +1034,7 @@ fn parse_attrs(text: &str) -> Vec<(String, String)> {
 fn push_text(
     dom: &mut Dom,
     stack: &mut Vec<Open>,
+    interner: &mut ParseInterner,
     raw: &str,
     references: bool,
     context: Context,
@@ -914,7 +1056,8 @@ fn push_text(
             return;
         }
         *in_body = true;
-        stack.truncate(1);
+        truncate_stack(dom, stack, 1);
+        dom.shrink_children(stack[0].id);
         stack[0] = Open {
             id: body,
             tag: "body".into(),
@@ -929,7 +1072,7 @@ fn push_text(
         dom.append_text(last, &text);
         return;
     }
-    let node = dom.create_text(&text);
+    let node = dom.create_text_arc(interner.intern_text(&text));
     dom.append(parent, node);
 }
 
@@ -1284,5 +1427,55 @@ mod tests {
         assert!(!dom.is_started(again));
         let link = dom.query(body, "link").unwrap();
         assert!(dom.is_parser_made(link));
+    }
+
+    #[test]
+    fn parser_shares_identical_element_data_and_short_text_with_cow_isolation() {
+        let mut dom = Dom::new();
+        let root = dom.create_element("div");
+        parse_into(
+            &mut dom,
+            root,
+            "<span class=\"comhead\" data-k=\"v\">reply</span>\
+             <span class=\"comhead\" data-k=\"v\">reply</span>",
+        );
+        let kids = dom.children(root).to_vec();
+        assert_eq!(kids.len(), 2);
+        let a = dom.get(kids[0]).expect("first span");
+        let b = dom.get(kids[1]).expect("second span");
+        let ea = a.element_data().expect("a element_data");
+        let eb = b.element_data().expect("b element_data");
+        assert!(
+            Arc::ptr_eq(ea, eb),
+            "identical parser-created elements should share ElementData"
+        );
+        let ta = dom.children(kids[0])[0];
+        let tb = dom.children(kids[1])[0];
+        let (NodeKind::Text(sa), NodeKind::Text(sb)) = (
+            &dom.get(ta).expect("a text").kind,
+            &dom.get(tb).expect("b text").kind,
+        ) else {
+            panic!("expected text nodes");
+        };
+        assert!(
+            Arc::ptr_eq(sa, sb),
+            "repeated short text nodes should share Arc<str>"
+        );
+
+        // Mutating one element clones on write without affecting its sibling.
+        dom.set_attr(kids[0], "data-k", "changed");
+        assert_eq!(dom.get_attr(kids[0], "data-k").as_deref(), Some("changed"));
+        assert_eq!(dom.get_attr(kids[1], "data-k").as_deref(), Some("v"));
+        let ea2 = dom
+            .get(kids[0])
+            .expect("first span")
+            .element_data()
+            .expect("a2");
+        let eb2 = dom
+            .get(kids[1])
+            .expect("second span")
+            .element_data()
+            .expect("b2");
+        assert!(!Arc::ptr_eq(ea2, eb2));
     }
 }

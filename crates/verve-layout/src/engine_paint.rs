@@ -35,8 +35,20 @@ impl LayoutEngine {
     /// chunk that can be painted alone (`calm` says the change keeps what the painter keeps
     /// outside them) and nothing moved, only those chunks are made again, and no box is placed
     /// again; otherwise [`LayoutEngine::replace`]. Answers whether the list changed.
-    pub(crate) fn repaint(&mut self, looks: &[usize], calm: bool, moved: bool) -> bool {
+    pub(crate) fn repaint(
+        &mut self,
+        looks: &[usize],
+        calm: bool,
+        canvas_only: bool,
+        moved: bool,
+    ) -> bool {
         let _span = trace::span("layout", "repaint");
+        if canvas_only
+            && !moved
+            && let Some(changed) = self.repaint_canvases(looks)
+        {
+            return changed;
+        }
         if calm && let Some(changed) = self.repaint_chunks(looks, moved) {
             return changed;
         }
@@ -48,6 +60,80 @@ impl LayoutEngine {
             self.stats.moved = was;
         }
         changed
+    }
+
+    /// Fast path for same-size `<canvas>` frame commits: updates `PaintItem::Image` keys in place
+    /// and bumps only the affected chunks' revisions without running `place()` or `paint::build()`.
+    fn repaint_canvases(&mut self, looks: &[usize]) -> Option<bool> {
+        let state = self.state.as_ref()?;
+        let list_ref = state.list.as_ref()?;
+        if state.painted_stale || looks.is_empty() {
+            return None;
+        }
+        let mut updates: Vec<(NodeId, crate::display_list::ImageKey)> =
+            Vec::with_capacity(looks.len());
+        for &index in looks {
+            let box_node = state.tree.boxes.get(index)?;
+            let picture = box_node.props.picture()?;
+            let crate::replaced::ReplacedKind::Picture(new_key) = picture.kind else {
+                return None;
+            };
+            crate::images::canvas_slot(new_key)?;
+            updates.push((box_node.node, new_key));
+        }
+        let mut matched_nodes = 0usize;
+        let mut any_changed = false;
+        let mut hit_indices: Vec<usize> = Vec::with_capacity(updates.len());
+        for (item_idx, item) in list_ref.items.iter().enumerate() {
+            if let crate::display_list::PaintItem::Image { node, image, .. } = item
+                && let Some((_, new_key)) = updates.iter().find(|(n, _)| n == node)
+            {
+                matched_nodes += 1;
+                if *image != *new_key {
+                    any_changed = true;
+                    hit_indices.push(item_idx);
+                }
+            }
+        }
+        if matched_nodes < updates.len() {
+            // A canvas was not painted in the previous list (e.g. newly sized or unclipped): fall
+            // back to a full repaint so it is emitted cleanly.
+            return None;
+        }
+        if !any_changed {
+            self.stats.rebuilt_chunks = 0;
+            self.stats.reused_chunks = list_ref.chunks().len();
+            return Some(false);
+        }
+        let mut items = (*list_ref.items).clone();
+        for &item_idx in &hit_indices {
+            if let crate::display_list::PaintItem::Image { node, image, .. } = &mut items[item_idx]
+                && let Some((_, new_key)) = updates.iter().find(|(n, _)| n == node)
+            {
+                *image = *new_key;
+            }
+        }
+        let mut chunks = (*list_ref.chunks).clone();
+        let mut rebuilt = 0usize;
+        for chunk in &mut chunks {
+            if hit_indices.iter().any(|&i| chunk.range.contains(&i)) {
+                chunk.revision = next_revision();
+                rebuilt += 1;
+            }
+        }
+        self.stats.rebuilt_chunks = rebuilt;
+        self.stats.reused_chunks = chunks.len().saturating_sub(rebuilt);
+        let list = DisplayList {
+            revision: 0,
+            items: items.into(),
+            chunks: chunks.into(),
+            ..(**list_ref).clone()
+        };
+        let list = self.adopt(list);
+        if let Some(state) = &mut self.state {
+            state.list = Some(list);
+        }
+        Some(true)
     }
 
     fn repaint_chunks(&mut self, looks: &[usize], moved: bool) -> Option<bool> {
@@ -301,21 +387,21 @@ impl LayoutEngine {
         let mut map: HashMap<NodeId, Style> = HashMap::new();
         let mut any_diff = false;
         for spec in state.snapshot.scroll_animations.iter() {
-            let Some(&box_idx) = state.tree.by_node.get(&spec.node) else {
+            let Some(box_idx) = state.tree.box_of(spec.node) else {
                 continue;
             };
             let scroller_idx = match spec.timeline.source {
                 ScrollSource::Self_ => Some(box_idx),
                 ScrollSource::Root => state.tree.html,
                 ScrollSource::Nearest => {
-                    let mut cur = state.tree.boxes[box_idx].parent;
+                    let mut cur = state.tree.boxes[box_idx].parent();
                     let mut found = None;
                     while let Some(anc) = cur {
                         if place::scrolls(&state.tree, anc) {
                             found = Some(anc);
                             break;
                         }
-                        cur = state.tree.boxes[anc].parent;
+                        cur = state.tree.boxes[anc].parent();
                     }
                     found.or(state.tree.html)
                 }
@@ -361,6 +447,7 @@ impl LayoutEngine {
         let Some(overrides) = self.collect_scroll_overrides() else {
             return false;
         };
+        self.svg_drawings.clear();
         let prev = self.state.take().expect("state checked");
         let saved_key = prev.key;
         let saved_scroll = prev.scroll;
@@ -490,6 +577,7 @@ impl LayoutEngine {
             &state.laid,
             &state.painted,
             &mut self.svg_cache,
+            &mut self.svg_drawings,
         );
         state.drawings = Some(drawings);
     }
@@ -549,7 +637,7 @@ impl LayoutEngine {
             let mut looks = pending.looks;
             looks.sort_unstable();
             looks.dedup();
-            let _ = self.repaint(&looks, pending.calm, pending.moved);
+            let _ = self.repaint(&looks, pending.calm, pending.canvas_only, pending.moved);
             return self.display_list();
         }
         if let Some(list) = &state.list {

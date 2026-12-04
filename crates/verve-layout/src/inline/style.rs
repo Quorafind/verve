@@ -137,6 +137,9 @@ pub(crate) struct TextStyle {
     /// collected.
     pub decorations: Vec<TextDecoration>,
     pub shadows: Vec<TextShadow>,
+    /// Shared default paint (`color` + own `decorations` + own `shadows`), reused directly by text
+    /// items that have no decorations inherited from ancestor inline/block elements.
+    pub default_paint: Arc<TextPaint>,
     /// `user-select: none`: the text takes no part in hit testing for selections.
     pub select_none: bool,
 }
@@ -150,6 +153,16 @@ impl TextStyle {
             color: self.color,
             decorations,
             shadows: self.shadows.clone(),
+        }
+    }
+
+    /// Returns a shared [`TextPaint`], cloning [`Self::default_paint`] without heap allocation when
+    /// no ancestor decorations apply.
+    pub(crate) fn paint_arc(&self, inherited: &[TextDecoration]) -> Arc<TextPaint> {
+        if inherited.is_empty() {
+            Arc::clone(&self.default_paint)
+        } else {
+            Arc::new(self.paint(inherited))
         }
     }
 }
@@ -377,6 +390,13 @@ fn from_reader(
         word_break = "normal";
     }
     let font = reader.env.measurer.resolve(&families, weight, italic);
+    let own_decorations = decorations(reader, color);
+    let own_shadows = text_shadows(reader, color);
+    let default_paint = Arc::new(TextPaint {
+        color,
+        decorations: own_decorations.clone(),
+        shadows: own_shadows.clone(),
+    });
     TextStyle {
         size,
         font,
@@ -407,21 +427,9 @@ fn from_reader(
             .text("-webkit-line-clamp")
             .and_then(|text| text.trim().parse::<u32>().ok())
             .filter(|lines| *lines > 0),
-        decorations: decorations(reader, color),
-        shadows: reader
-            .text("text-shadow")
-            .map(|text| {
-                shadow::parse(text, color, &reader.units)
-                    .into_iter()
-                    .filter(|shadow| !shadow.inset)
-                    .map(|shadow| TextShadow {
-                        offset: shadow.offset,
-                        blur: shadow.blur,
-                        color: shadow.color,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        decorations: own_decorations,
+        shadows: own_shadows,
+        default_paint,
         select_none: matches!(
             reader
                 .text("user-select")
@@ -429,6 +437,23 @@ fn from_reader(
             Some("none")
         ),
     }
+}
+
+fn text_shadows(reader: &Reader, color: Rgba) -> Vec<TextShadow> {
+    reader
+        .text("text-shadow")
+        .map(|text| {
+            shadow::parse(text, color, &reader.units)
+                .into_iter()
+                .filter(|shadow| !shadow.inset)
+                .map(|shadow| TextShadow {
+                    offset: shadow.offset,
+                    blur: shadow.blur,
+                    color: shadow.color,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn line_height(reader: &Reader) -> LineHeight {
@@ -653,6 +678,14 @@ pub(crate) struct Edges {
 }
 
 impl Edges {
+    /// Whether all margins, paddings, and border widths are zero.
+    pub(crate) fn is_zero(&self) -> bool {
+        let zero_dim = |d: Dim| matches!(d, Dim::Px(v) | Dim::Percent(v) if v == 0.);
+        self.border == [0.; 4]
+            && self.margin.into_iter().all(zero_dim)
+            && self.padding.into_iter().all(zero_dim)
+    }
+
     /// Takes away the margin, border and padding of one side (0 top, 1 right, 2 bottom, 3 left).
     pub(crate) fn cut(&mut self, side: usize) {
         self.margin[side] = Dim::Px(0.);
@@ -672,8 +705,8 @@ pub(crate) fn margins_of(env: &Env, node: NodeId) -> [Dim; 4] {
     })
 }
 
-/// The margins, paddings and border widths of an inline element.
-pub(crate) fn edges_of(env: &Env, node: NodeId) -> Edges {
+/// The margins, paddings and border widths of an inline element; `None` when all sides are zero.
+pub(crate) fn edges_of(env: &Env, node: NodeId) -> Option<Box<Edges>> {
     let reader = unit_reader(env, node);
     let margin = std::array::from_fn(|side| {
         reader
@@ -694,11 +727,12 @@ pub(crate) fn edges_of(env: &Env, node: NodeId) -> Edges {
             &reader.units,
         )
     });
-    Edges {
+    let edges = Edges {
         margin,
         padding,
         border,
-    }
+    };
+    (!edges.is_zero()).then(|| Box::new(edges))
 }
 
 /// What an inline element paints of its own box: a plain background colour, a border and rounded

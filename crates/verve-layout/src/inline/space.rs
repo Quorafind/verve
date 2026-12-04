@@ -112,28 +112,109 @@ impl Flow {
     }
 }
 
-/// One character of laid-out text and where it came from.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CharMap {
-    /// Its first byte in the processed text.
-    pub byte: u32,
-    /// The byte of the text node it stands for.
-    pub source: u32,
+/// Maps processed UTF-8 byte offsets back to byte offsets in the source text node.
+///
+/// Most text has a single constant offset (e.g. `0` for unchanged text, or `+k` when leading
+/// whitespace was dropped), stored inline with zero heap allocation. Only text with internal
+/// whitespace collapsing, tab expansion, or length-changing `text-transform` allocates a compact
+/// run table of `(processed_byte, delta)` change points where `source = byte + delta`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ByteMap {
+    /// Every byte maps by the same signed offset: `source = byte.wrapping_add_signed(delta)`.
+    Shift(i32),
+    /// Sorted by `processed_byte` (strictly ascending), at least 2 entries, first starts at `0`.
+    Runs(Box<[(u32, i32)]>),
+}
+
+impl Default for ByteMap {
+    fn default() -> Self {
+        Self::Shift(0)
+    }
+}
+
+impl ByteMap {
+    /// Compresses per-character `(processed_byte, source_byte)` pairs into a `ByteMap`.
+    fn from_pairs(pairs: &[(u32, u32)]) -> Self {
+        if pairs.is_empty() {
+            return Self::Shift(0);
+        }
+        let mut runs: Vec<(u32, i32)> = Vec::new();
+        for &(byte, source) in pairs {
+            let delta = source.wrapping_sub(byte) as i32;
+            if runs.last().is_none_or(|&(_, prev)| prev != delta) {
+                runs.push((byte, delta));
+            }
+        }
+        if runs.len() == 1 {
+            Self::Shift(runs[0].1)
+        } else {
+            Self::Runs(runs.into_boxed_slice())
+        }
+    }
+
+    /// Maps a processed UTF-8 byte offset `< text.len()` to its source byte offset.
+    pub(crate) fn source_of(&self, byte: u32) -> u32 {
+        match self {
+            Self::Shift(delta) => byte.wrapping_add_signed(*delta),
+            Self::Runs(runs) => {
+                let idx = runs
+                    .partition_point(|&(start, _)| start <= byte)
+                    .saturating_sub(1);
+                byte.wrapping_add_signed(runs[idx].1)
+            }
+        }
+    }
+
+    /// Re-bases the mapping for sub-slice `[lo..hi)` so relative byte `0` corresponds to `lo`.
+    pub(crate) fn slice(&self, lo: u32, hi: u32) -> Self {
+        let shift = lo as i32;
+        match self {
+            Self::Shift(delta) => Self::Shift(delta.wrapping_add(shift)),
+            Self::Runs(runs) => {
+                let first = runs
+                    .partition_point(|&(start, _)| start <= lo)
+                    .saturating_sub(1);
+                let end = runs.partition_point(|&(start, _)| start < hi);
+                if end <= first + 1 {
+                    return Self::Shift(runs[first].1.wrapping_add(shift));
+                }
+                let mut out = Vec::with_capacity(end - first);
+                for (i, &(start, delta)) in runs[first..end].iter().enumerate() {
+                    let rel = if i == 0 { 0 } else { start - lo };
+                    out.push((rel, delta.wrapping_add(shift)));
+                }
+                Self::Runs(out.into_boxed_slice())
+            }
+        }
+    }
+
+    /// Returns a relative-byte run table for `[lo..hi)` only when the offset varies within the
+    /// slice; returns `None` when every byte in `[lo..hi)` shares one constant offset.
+    pub(crate) fn slice_runs(&self, lo: u32, hi: u32) -> Option<Box<[(u32, i32)]>> {
+        match self.slice(lo, hi) {
+            Self::Shift(_) => None,
+            Self::Runs(runs) => Some(runs),
+        }
+    }
 }
 
 /// The text of one line of a text node, after white space and `text-transform`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Processed {
-    pub text: String,
-    pub map: Vec<CharMap>,
+    pub text: Box<str>,
+    pub map: ByteMap,
 }
 
-impl Processed {
+/// Scratch builder used while collapsing white space into one [`Processed`] segment.
+#[derive(Default)]
+struct ProcessedBuilder {
+    text: String,
+    pairs: Vec<(u32, u32)>,
+}
+
+impl ProcessedBuilder {
     fn push(&mut self, ch: char, source: usize) {
-        self.map.push(CharMap {
-            byte: self.text.len() as u32,
-            source: source as u32,
-        });
+        self.pairs.push((self.text.len() as u32, source as u32));
         self.text.push(ch);
     }
 
@@ -141,11 +222,18 @@ impl Processed {
     fn pop_space(&mut self) -> bool {
         if self.text.ends_with(' ') {
             self.text.pop();
-            self.map.pop();
+            self.pairs.pop();
             true
         } else {
             false
         }
+    }
+
+    fn take_processed(&mut self) -> Processed {
+        let text = std::mem::take(&mut self.text).into_boxed_str();
+        let map = ByteMap::from_pairs(&self.pairs);
+        self.pairs.clear();
+        Processed { text, map }
     }
 }
 
@@ -181,7 +269,7 @@ pub(crate) fn process(
     flow: &mut Flow,
 ) -> Vec<Segment> {
     let mut out: Vec<Segment> = Vec::new();
-    let mut line = Processed::default();
+    let mut line = ProcessedBuilder::default();
     let chars: Vec<(usize, char)> = source.char_indices().collect();
     let mut at = 0;
     let mut scratch: Vec<char> = Vec::new();
@@ -197,7 +285,7 @@ pub(crate) fn process(
                 flow.after_space = false;
             }
             if !line.text.is_empty() {
-                out.push(Segment::Text(std::mem::take(&mut line)));
+                out.push(Segment::Text(line.take_processed()));
             }
             out.push(Segment::Newline(byte as u32));
             flow.newline();
@@ -240,7 +328,7 @@ pub(crate) fn process(
         flow.last = Some(ch);
     }
     if !line.text.is_empty() {
-        out.push(Segment::Text(line));
+        out.push(Segment::Text(line.take_processed()));
     }
     out
 }
@@ -269,7 +357,7 @@ mod tests {
         segments
             .iter()
             .map(|segment| match segment {
-                Segment::Text(p) => p.text.clone(),
+                Segment::Text(p) => p.text.to_string(),
                 Segment::Newline(_) => "\\n".to_owned(),
             })
             .collect()
@@ -347,11 +435,65 @@ mod tests {
         let [Segment::Text(text)] = segments.as_slice() else {
             panic!("one segment");
         };
-        assert_eq!(text.text, "a é");
-        let sources: Vec<u32> = text.map.iter().map(|c| c.source).collect();
-        assert_eq!(sources, vec![0, 1, 3]);
-        let bytes: Vec<u32> = text.map.iter().map(|c| c.byte).collect();
+        assert_eq!(&*text.text, "a é");
+        let bytes: Vec<u32> = text.text.char_indices().map(|(b, _)| b as u32).collect();
         assert_eq!(bytes, vec![0, 1, 2]);
+        let sources: Vec<u32> = bytes.iter().map(|&b| text.map.source_of(b)).collect();
+        assert_eq!(sources, vec![0, 1, 3]);
+    }
+
+    #[test]
+    fn byte_map_uses_shift_for_constant_offset_and_slices_accurately() {
+        let segments = run("   hello world", WhiteSpace::Normal);
+        let [Segment::Text(text)] = segments.as_slice() else {
+            panic!("one segment");
+        };
+        assert_eq!(&*text.text, "hello world");
+        assert_eq!(text.map, ByteMap::Shift(3));
+        assert_eq!(text.map.source_of(0), 3);
+        assert_eq!(text.map.source_of(6), 9);
+        assert_eq!(text.map.slice(6, 11), ByteMap::Shift(9));
+        assert!(text.map.slice_runs(6, 11).is_none());
+
+        // Internal collapse, tab expansion, and length-changing uppercase all map accurately.
+        let collapsed = run("x  a  b", WhiteSpace::Normal);
+        let [Segment::Text(col)] = collapsed.as_slice() else {
+            panic!("one segment");
+        };
+        assert_eq!(&*col.text, "x a b");
+        let sub = col.map.slice(1, 5); // " a b"
+        assert_eq!(
+            (0..4).map(|b| sub.source_of(b)).collect::<Vec<_>>(),
+            vec![1, 3, 4, 6]
+        );
+        // Sub-slice inside a single run degrades back to Shift.
+        assert_eq!(col.map.slice(2, 4), ByteMap::Shift(3));
+
+        let tabbed = run("ab\tc", WhiteSpace::Pre);
+        let [Segment::Text(tab)] = tabbed.as_slice() else {
+            panic!("one segment");
+        };
+        assert_eq!(&*tab.text, "ab      c");
+        assert_eq!(
+            (0..9).map(|b| tab.map.source_of(b)).collect::<Vec<_>>(),
+            vec![0, 1, 2, 2, 2, 2, 2, 2, 3]
+        );
+
+        let upper = process(
+            "straße",
+            WhiteSpace::Normal,
+            Transform::Uppercase,
+            8,
+            &mut Flow::new(),
+        );
+        let [Segment::Text(up)] = upper.as_slice() else {
+            panic!("one segment");
+        };
+        assert_eq!(&*up.text, "STRASSE");
+        assert_eq!(
+            (0..7).map(|b| up.map.source_of(b)).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 4, 6]
+        );
     }
 
     #[test]

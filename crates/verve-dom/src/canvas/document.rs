@@ -19,6 +19,7 @@ impl Document {
             let mut imgs = Vec::new();
             let mut wanted = Vec::new();
             let base = state.base_url().to_string();
+            let dpr = state.env.device_pixel_ratio;
             for &id in view.changed.iter().chain(view.restyled.iter()) {
                 let Some(node) = state.dom.get(id) else {
                     continue;
@@ -26,16 +27,21 @@ impl Document {
                 if node.tag() == Some("img") {
                     imgs.push(id);
                 }
-                for property in ["background-image", "list-style-image", "mask-image"] {
+                for property in [
+                    "background-image",
+                    "list-style-image",
+                    "mask-image",
+                    "border-image-source",
+                ] {
                     let value = view.computed.get(id, property).unwrap_or_default();
-                    wanted.extend(sources::css_urls(&base, value));
+                    wanted.extend(sources::css_urls_for(&base, value, dpr));
                 }
                 // The pictures of a generated box (Obsidian's icons are masks on `::before`).
                 for part in [PseudoElement::Before, PseudoElement::After] {
                     if let Some(made) = view.computed.pseudo().get(&(id, part)) {
-                        for property in ["background-image", "mask-image"] {
+                        for property in ["background-image", "mask-image", "border-image-source"] {
                             let value = made.style.get(property).map_or("", String::as_str);
-                            wanted.extend(sources::css_urls(&base, value));
+                            wanted.extend(sources::css_urls_for(&base, value, dpr));
                         }
                     }
                 }

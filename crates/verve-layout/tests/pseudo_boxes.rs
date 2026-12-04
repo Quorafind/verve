@@ -260,7 +260,7 @@ fn an_inline_pseudo_element_with_padding_takes_room_and_paints_its_background() 
             .items
             .iter()
             .filter_map(|item| match item {
-                PaintItem::Box { node, bounds, .. } if *node == made => Some(*bounds),
+                PaintItem::Box(b) if b.node == made => Some(b.bounds),
                 _ => None,
             })
             .collect();

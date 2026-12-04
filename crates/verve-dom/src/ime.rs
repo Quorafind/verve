@@ -193,7 +193,7 @@ impl Document {
         if self.is_text_field(target) {
             with_dom(cx, |dom| {
                 crate::bind::element::ensure_draft(dom, target);
-                if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft.as_mut()) {
+                if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft_mut()) {
                     draft.replace_and_mark_utf16(None, text, selection);
                 }
             });
@@ -266,7 +266,7 @@ impl Document {
         if field {
             with_dom(cx, |dom| {
                 crate::bind::element::ensure_draft(dom, target);
-                if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft.as_mut()) {
+                if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft_mut()) {
                     draft.replace_utf16(None, text);
                 }
             });
@@ -482,7 +482,7 @@ pub(crate) fn end_for_blur(cx: &mut Context, leaving: NodeId) -> JsResult<()> {
             String::from_utf16_lossy(&all[start.min(end)..end])
         }
         None => {
-            let draft = dom.get_mut(leaving).and_then(|n| n.draft.as_mut());
+            let draft = dom.get_mut(leaving).and_then(|n| n.draft_mut());
             draft.map_or_else(String::new, |draft| {
                 let spelled = draft.marked().map(|range| draft.text()[range].to_owned());
                 draft.unmark();

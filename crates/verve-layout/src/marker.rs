@@ -14,7 +14,7 @@ use std::sync::Arc;
 use verve_dom::css::{ContentItem, PseudoElement, Style};
 use verve_dom::{NodeId, Rect, Snapshot};
 
-use crate::display_list::{Border, BorderLine, Fill, PaintItem, Rgba};
+use crate::display_list::{Border, BorderLine, BoxItem, Fill, PaintItem, Rgba};
 use crate::fonts::Platform;
 use crate::inline::style::{self, Env};
 use crate::inline::vertical;
@@ -275,15 +275,16 @@ impl Bullet {
                 } else {
                     x + (shift * scale).round()
                 };
-                PaintItem::Box {
+                PaintItem::Box(Box::new(BoxItem {
                     node,
                     bounds: Rect::new(left, top + row as f32, width, 1.),
                     radii: [0.; 4],
                     radii_y: None,
                     background: vec![Fill::Color(color)],
+                    background_blend: Vec::new(),
                     border: Border::NONE,
                     shadows: Vec::new(),
-                }
+                }))
             })
             .collect()
     }
@@ -292,20 +293,21 @@ impl Bullet {
         let side = self.side();
         let rect = Rect::new(x, top, side, side);
         match self.symbol {
-            Symbol::Circle => PaintItem::Box {
+            Symbol::Circle => PaintItem::Box(Box::new(BoxItem {
                 node,
                 bounds: Rect::new(x - 0.5, top - 0.5, side + 1., side + 1.),
                 radii: [side / 2. + 0.5; 4],
                 radii_y: None,
                 background: Vec::new(),
+                background_blend: Vec::new(),
                 border: Border {
                     widths: [1.; 4],
                     colors: [color; 4],
                     styles: [BorderLine::Solid; 4],
                 },
                 shadows: Vec::new(),
-            },
-            symbol => PaintItem::Box {
+            })),
+            symbol => PaintItem::Box(Box::new(BoxItem {
                 node,
                 bounds: rect,
                 radii: [if symbol == Symbol::Disc {
@@ -315,9 +317,10 @@ impl Bullet {
                 }; 4],
                 radii_y: None,
                 background: vec![Fill::Color(color)],
+                background_blend: Vec::new(),
                 border: Border::NONE,
                 shadows: Vec::new(),
-            },
+            })),
         }
     }
 }
@@ -368,7 +371,7 @@ impl Builder<'_> {
                 Arc::new(ShapedRun {
                     font: text.font,
                     size: text.size,
-                    glyphs: Arc::from(Vec::new()),
+                    glyphs: crate::measure::GlyphBuf::empty(),
                     width: 0.,
                 }),
                 Some(Bullet {

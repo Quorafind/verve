@@ -112,7 +112,7 @@ impl Document {
                 return false;
             }
             if let Some(n) = dom.get_mut(node) {
-                n.dirty_value = true;
+                n.set_dirty_value(true);
             }
             dom.set_value(node, &value)
         });

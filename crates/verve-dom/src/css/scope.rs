@@ -16,7 +16,7 @@ use super::selector::{
     Compound, MatchCache, MatchContext, MatchMemo, Parser, Pseudo, Selector, SelectorError,
     SelectorList,
 };
-use super::sheet::Declaration;
+use super::sheet::{Declaration, ScopeBound};
 use super::styler::{BucketEntry, Styler};
 use super::values::ROOT_FONT_SIZE;
 use crate::dom::{Dom, NodeId};
@@ -444,6 +444,87 @@ fn matches_container_queries(
     true
 }
 
+/// Resolves the nearest query container's inline (`width`) and block (`height`) sizes for
+/// container-query length units (`cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`).
+pub(super) fn query_container_sizes(
+    dom: &Dom,
+    id: NodeId,
+    containers: &HashMap<NodeId, ContainerBox>,
+) -> (Option<f32>, Option<f32>) {
+    if containers.is_empty() {
+        return (None, None);
+    }
+    let mut width = None;
+    let mut height = None;
+    let mut anc = dom.flat_parent(id);
+    while let Some(p) = anc {
+        if let Some(cbox) = containers.get(&p) {
+            if width.is_none() {
+                width = Some(cbox.width);
+            }
+            if height.is_none() && cbox.height.is_some() {
+                height = cbox.height;
+            }
+            if width.is_some() && height.is_some() {
+                break;
+            }
+        }
+        anc = dom.flat_parent(p);
+    }
+    (width, height)
+}
+
+/// Checks whether `id` falls within every enclosing `@scope` boundary and returns the innermost
+/// scope root together with its hop distance (for CSS Cascading 6 proximity ranking).
+fn match_scopes(dom: &Dom, id: NodeId, scopes: &[ScopeBound]) -> Option<(Option<NodeId>, u32)> {
+    let mut chain = vec![id];
+    let mut cur = dom.flat_parent(id);
+    while let Some(parent) = cur {
+        chain.push(parent);
+        cur = dom.flat_parent(parent);
+    }
+    let mut active_root = None;
+    let mut active_hops = 0u32;
+    let plain = MatchContext::default();
+    for bound in scopes {
+        let Some(root_sel) = &bound.root else {
+            // Implicit scope root: treat document root as matching if not blocked by limit.
+            if let Some(limit_sel) = &bound.limit
+                && chain
+                    .iter()
+                    .any(|&n| limit_sel.matches_with(dom, n, &plain))
+            {
+                return None;
+            }
+            continue;
+        };
+        let mut matched_one = None;
+        for (hop, &cand_root) in chain.iter().enumerate() {
+            if !root_sel.matches_with(dom, cand_root, &plain) {
+                continue;
+            }
+            let blocked = bound.limit.as_ref().is_some_and(|limit_sel| {
+                let ctx = MatchContext {
+                    scope: Some(cand_root),
+                    hover_probe: None,
+                };
+                // Lower boundary excludes limit elements and their descendants, but never the scope root itself.
+                chain[..hop]
+                    .iter()
+                    .any(|&node| limit_sel.matches_with(dom, node, &ctx))
+            });
+            if !blocked {
+                matched_one = Some((cand_root, hop as u32));
+                break;
+            }
+        }
+        let (root_node, hops) = matched_one?;
+        active_root = Some(root_node);
+        active_hops = hops;
+    }
+    Some((active_root, active_hops))
+}
+
 /// The declarations of the rules that match `id`, with those written for a part of it kept
 /// apart. When `want_parts` is false, pseudo-element rules are skipped completely.
 pub(super) fn matched_rules<'a>(
@@ -451,6 +532,7 @@ pub(super) fn matched_rules<'a>(
     styler: &'a Styler,
     id: NodeId,
     want_parts: bool,
+    include_starting: bool,
     cache: &mut MatchCache,
     containers: &HashMap<NodeId, ContainerBox>,
 ) -> Matched<'a> {
@@ -473,6 +555,9 @@ pub(super) fn matched_rules<'a>(
             return;
         }
         let entry = &styler.rules[cand.rule as usize];
+        if entry.rule.starting && !include_starting {
+            return;
+        }
         if !from_scope && !same_tree && cand.is_author() && entry.tree != tree {
             return;
         }
@@ -481,6 +566,14 @@ pub(super) fn matched_rules<'a>(
         {
             return;
         }
+        let (scope_root, proximity) = if entry.rule.scopes.is_empty() {
+            (None, 0u32)
+        } else {
+            let Some((root, hops)) = match_scopes(dom, id, &entry.rule.scopes) else {
+                return;
+            };
+            (root, u32::MAX - hops.min(u32::MAX - 1))
+        };
         let k = cand.selector as usize;
         if let Some(bloom) = bloom
             && cand.has_multi_req()
@@ -491,33 +584,61 @@ pub(super) fn matched_rules<'a>(
             return;
         }
         let selector = &entry.rule.selectors.0[k];
-        if selector.matches_cached(dom, id, &matching, memo) {
-            profile::count(profile::Counter::Matched, 1);
-            let specificity = selector.specificity();
-            // The tree a declaration comes from decides between it and one from another tree.
-            let inner = matches!(selector.subject().reach, Reach::Host | Reach::Slotted)
-                && entry.tree != tree;
-            let declarations = match selector.pseudo_element() {
-                Some(part) => matched.part(part),
-                None => &mut matched.element,
+        let matched_sel = if scope_root.is_some() {
+            let scoped = MatchContext {
+                scope: scope_root,
+                hover_probe: None,
             };
-            for declaration in &entry.rule.declarations {
-                let rank = Rank {
-                    precedence: Precedence::of(declaration.important, entry.origin, inner),
-                    layer: layer::key(entry.layer, declaration.important, styler.layers),
-                    specificity,
-                    order: entry.order,
-                };
-                declarations.push((rank, declaration));
-            }
+            selector.matches_with(dom, id, &scoped)
+        } else {
+            selector.matches_cached(dom, id, &matching, memo)
+        };
+        if matched_sel {
+            push_matched_declarations(
+                &mut matched,
+                entry,
+                selector,
+                tree,
+                styler.layers,
+                proximity,
+            );
         } else if cand.is_pointer() && !matched.pointer {
             // Would the pointer on it make this selector apply?
             let probe = MatchContext {
-                scope: None,
+                scope: scope_root,
                 hover_probe: Some(id),
             };
             matched.pointer = selector.matches_with(dom, id, &probe);
         }
     });
     matched
+}
+
+fn push_matched_declarations<'a>(
+    matched: &mut Matched<'a>,
+    entry: &'a super::styler::RuleEntry,
+    selector: &Selector,
+    tree: NodeId,
+    layers: u32,
+    proximity: u32,
+) {
+    profile::count(profile::Counter::Matched, 1);
+    let specificity = selector.specificity();
+    // The tree a declaration comes from decides between it and one from another tree.
+    let inner =
+        matches!(selector.subject().reach, Reach::Host | Reach::Slotted) && entry.tree != tree;
+    let declarations = match selector.pseudo_element() {
+        Some(part) => matched.part(part),
+        None => &mut matched.element,
+    };
+    for declaration in &entry.rule.declarations {
+        let rank = Rank {
+            precedence: Precedence::of(declaration.important, entry.origin, inner),
+            layer: layer::key(entry.layer, declaration.important, layers),
+            specificity,
+            proximity,
+            order: entry.order,
+        };
+        declarations.push((rank, declaration));
+    }
 }

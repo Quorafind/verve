@@ -1,7 +1,7 @@
 //! What a markup read finds besides elements: comments, CDATA sections, doctypes and bogus
 //! comments, and what reading a tag came to.
 
-use super::{Context, Dom, Namespace, NodeId, NodeKind, Open, current, push_text};
+use super::{Context, Dom, Namespace, NodeId, NodeKind, Open, ParseInterner, current, push_text};
 
 /// What reading a start or end tag came to.
 pub(super) enum Tag<'a> {
@@ -37,6 +37,7 @@ pub(super) fn comment<'a>(
 pub(super) fn cdata<'a>(
     dom: &mut Dom,
     stack: &mut Vec<Open>,
+    interner: &mut ParseInterner,
     after: &'a str,
     context: Context,
     in_body: &mut bool,
@@ -46,7 +47,7 @@ pub(super) fn cdata<'a>(
         None => (after, ""),
     };
     if stack.last().is_some_and(|o| o.namespace != Namespace::Html) {
-        push_text(dom, stack, data, false, context, in_body);
+        push_text(dom, stack, interner, data, false, context, in_body);
     } else {
         let comment = dom.create_comment(&format!("[CDATA[{data}]]"));
         dom.append(current(stack), comment);

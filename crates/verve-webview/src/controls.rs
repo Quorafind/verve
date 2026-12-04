@@ -56,12 +56,12 @@ impl Blink {
 
 /// The shapes of the control item `placed`, appended to `out`.
 pub(crate) fn lower(placed: &Placed, out: &mut Vec<Command>) {
-    let PaintItem::Control {
-        bounds, kind, look, ..
-    } = placed.item
-    else {
+    let PaintItem::Control(ctrl) = placed.item else {
         return;
     };
+    let verve_layout::ControlItem {
+        bounds, kind, look, ..
+    } = &**ctrl;
     let mut shapes = Vec::new();
     let at = placed.in_window(*bounds);
     match kind {
@@ -584,12 +584,12 @@ mod tests {
 
     fn shapes_with(kind: ControlKind, look: ControlLook) -> Vec<Shape> {
         let list = DisplayList {
-            items: vec![PaintItem::Control {
+            items: vec![PaintItem::Control(Box::new(verve_layout::ControlItem {
                 node: 3,
                 bounds: Rect::new(10., 20., 13., 13.),
                 kind,
                 look,
-            }]
+            }))]
             .into(),
             ..DisplayList::default()
         };
@@ -709,7 +709,7 @@ mod tests {
             volume: 0.75,
         };
         let list = DisplayList {
-            items: vec![PaintItem::Control {
+            items: vec![PaintItem::Control(Box::new(verve_layout::ControlItem {
                 node: 9,
                 bounds: Rect::new(0., 0., 300., 150.),
                 kind: ControlKind::MediaBar(state),
@@ -719,7 +719,7 @@ mod tests {
                     caret: [0., 0., 0., 1.],
                     disabled: false,
                 },
-            }]
+            }))]
             .into(),
             ..DisplayList::default()
         };

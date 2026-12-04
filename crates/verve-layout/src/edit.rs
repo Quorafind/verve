@@ -124,9 +124,8 @@ pub(crate) fn edits_of(
 ) -> Option<Edits> {
     let mut edits = Edits::default();
     let has_box = |node: NodeId| {
-        tree.by_node
-            .get(&node)
-            .is_some_and(|&index| !tree.boxes[index].anonymous)
+        tree.box_of(node)
+            .is_some_and(|index| !tree.boxes[index].anonymous)
     };
     for &index in changed.moved.iter().chain(&changed.extents) {
         let node = &tree.boxes[index];

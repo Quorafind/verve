@@ -156,6 +156,10 @@ impl DomState {
         self.generation += 1;
     }
 
+    pub(crate) fn bump_generation(&mut self) {
+        self.generation += 1;
+    }
+
     /// The mouse wheel, at `stamp`, takes `node` to `to` along a curve, on from where one it is on
     /// has it: the renderer's curve, which starts at the same instant.
     pub(crate) fn glide(&mut self, node: NodeId, to: [f32; 2], stamp: std::time::Instant) {
@@ -552,9 +556,20 @@ impl DomView {
 
     fn show_list(&mut self, list: Arc<DisplayList>) -> Shown {
         let mut state = self.state.borrow_mut();
+        let mut sticky_cleared = false;
+        if !list.sticky_scrolls.is_empty() {
+            for &node in list.sticky_scrolls.iter() {
+                state.glides.end(node);
+                if state.predicted.remove(&node).is_some() {
+                    sticky_cleared = true;
+                }
+            }
+        }
         let predicted = !state.predicted.is_empty() && state.applied >= state.predicted_job;
         if predicted {
             state.predicted.clear();
+        }
+        if predicted || sticky_cleared {
             state.generation += 1;
         }
         // Lists are numbered across the process, so one number is one list.
@@ -563,7 +578,7 @@ impl DomView {
             .as_ref()
             .is_some_and(|seen| seen.revision == list.revision)
         {
-            return if predicted {
+            return if predicted || sticky_cleared {
                 Shown::Redraw
             } else {
                 Shown::Unchanged
@@ -764,5 +779,28 @@ mod tests {
         view.state.borrow_mut().predict(7, [0., 40.]);
         let moved = view.state.borrow_mut().plan().expect("a plan");
         assert!(!Rc::ptr_eq(&first, &moved));
+    }
+
+    #[test]
+    fn sticky_scrolls_clears_shell_prediction_and_glides_even_before_predicted_job_lands() {
+        let mut view = DomView::new(None);
+        view.show(list(1));
+        let t0 = std::time::Instant::now();
+        {
+            let mut state = view.state.borrow_mut();
+            state.glide(7, [0., 120.], t0);
+            state.predict(7, [0., 60.]);
+            state.predicted_job = 10;
+            state.applied = 5;
+        }
+        let sticky_list = Arc::new(DisplayList {
+            revision: 2,
+            sticky_scrolls: Arc::new(vec![7]),
+            ..DisplayList::default()
+        });
+        assert_eq!(view.show(sticky_list), Shown::New);
+        let state = view.state.borrow();
+        assert!(!state.predicted.contains_key(&7));
+        assert!(state.glides.is_empty());
     }
 }

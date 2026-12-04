@@ -73,7 +73,7 @@ impl Bloom {
         if let Some(id) = node.attr("id") {
             self.add(token(Kind::Id, id));
         }
-        for class in &node.classes {
+        for class in node.classes() {
             self.add(token(Kind::Class, class));
         }
     }

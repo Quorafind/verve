@@ -1,0 +1,385 @@
+//! Tests of the pictures a window keeps: made once, made again when replaced, faded copies,
+//! video frames, and the cache of baked effects.
+
+use super::*;
+use crate::plan::Shape;
+use verve_layout::{ColorStop, Gradient, LinearDirection};
+
+fn spec() -> RasterSpec {
+    let stop = |color| ColorStop {
+        color,
+        position: None,
+    };
+    RasterSpec {
+        key: ImageKey(1 << 63),
+        gradient: Gradient::Linear {
+            direction: LinearDirection::Angle(90.),
+            stops: vec![stop([1., 0., 0., 0.5]), stop([0., 0., 1., 0.5])],
+            repeating: false,
+        },
+        size: [4., 2.],
+    }
+}
+
+fn bytes(picture: &RenderImage) -> Vec<u8> {
+    picture.as_bytes(0).expect("pixels").to_vec()
+}
+
+#[test]
+fn a_translucent_gradient_is_straight_alpha_and_fading_scales_only_alpha() {
+    let mut pictures = Pictures::default();
+    let plain = pictures.get(&spec(), 1., 1.).expect("a picture");
+    let first = bytes(&plain)[..4].to_vec();
+    // BGRA of a half-transparent, almost red pixel: its color is not darkened by its alpha.
+    assert!(first[2] > 200 && first[0] < 60, "{first:?}");
+    assert!((120..=135).contains(&first[3]), "{first:?}");
+    let faded = pictures.get(&spec(), 1., 0.5).expect("a picture");
+    let second = bytes(&faded)[..4].to_vec();
+    assert_eq!(second[..3], first[..3]);
+    assert_eq!(
+        u32::from(second[3]),
+        (f32::from(first[3]) * 0.5).round() as u32
+    );
+}
+
+fn table_of(color: u8) -> Arc<ImageTable> {
+    let bytes: Arc<[u8]> = Arc::from(vec![color, 0, 0, 255]);
+    let frames = ImageFrames {
+        width: 1,
+        height: 1,
+        frames: vec![(bytes, std::time::Duration::ZERO)],
+        loops: 1,
+    };
+    Arc::new(ImageTable::new([(ImageKey(3), Arc::new(frames))].into()))
+}
+
+#[test]
+fn a_page_picture_is_made_once_remade_when_replaced_and_given_up_when_not_drawn() {
+    let mut pictures = Pictures::default();
+    assert!(pictures.image(ImageKey(3), 1.).is_none());
+    pictures.set_table(table_of(1));
+    let first = pictures.image(ImageKey(3), 1.).expect("a picture");
+    let again = pictures.image(ImageKey(3), 1.).expect("a picture");
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_eq!(first.frame_count(), 1);
+    // The table replaced the picture: the old one is given up, the new one is made.
+    pictures.set_table(table_of(2));
+    let next = pictures.image(ImageKey(3), 1.).expect("a picture");
+    assert!(!Arc::ptr_eq(&first, &next));
+    assert_eq!(pictures.take_retired().len(), 1);
+    pictures.end_frame();
+    // Drawn once more within the grace period it is the same picture.
+    assert!(Arc::ptr_eq(
+        &next,
+        &pictures.image(ImageKey(3), 1.).unwrap()
+    ));
+    // Not drawn for a long while, it is kept while the table holds it and what is not drawn
+    // fits the budget,
+    for _ in 0..1000 {
+        pictures.end_frame();
+    }
+    assert!(pictures.take_retired().is_empty());
+    assert_eq!(pictures.by_page.len(), 1);
+    // and is given up at once when the renderer lets go of it (it is out of the table).
+    pictures.set_table(Arc::new(ImageTable::default()));
+    assert!(pictures.by_page.is_empty());
+    assert_eq!(pictures.take_retired().len(), 1);
+    // Pictures not drawn that do not fit the budget: the least recently drawn goes first.
+    // Each 2048x1280 BGRA image is 10 MiB: one fits within `IDLE_BYTES` (16 MiB), two do not.
+    let big = |_| {
+        Arc::new(ImageFrames {
+            width: 2048,
+            height: 1280,
+            frames: vec![(
+                Arc::from(vec![0u8; 2048 * 1280 * 4]),
+                std::time::Duration::ZERO,
+            )],
+            loops: 1,
+        })
+    };
+    pictures.set_table(Arc::new(ImageTable::new(
+        [(ImageKey(4), big(4)), (ImageKey(5), big(5))].into(),
+    )));
+    pictures.image(ImageKey(4), 1.).expect("a picture");
+    pictures.end_frame();
+    pictures.image(ImageKey(5), 1.).expect("a picture");
+    pictures.end_frame();
+    pictures.end_frame();
+    assert!(
+        !pictures.by_page.contains_key(&ImageKey(4)),
+        "the older goes first"
+    );
+    assert!(pictures.by_page.contains_key(&ImageKey(5)));
+}
+
+#[test]
+fn a_faded_copy_is_kept_for_one_opacity_and_a_picture_not_drawn_is_given_up() {
+    let mut pictures = Pictures::default();
+    let a = pictures.get(&spec(), 1., 0.5).expect("a picture");
+    let b = pictures.get(&spec(), 1., 0.5).expect("a picture");
+    assert!(Arc::ptr_eq(&a, &b));
+    let c = pictures.get(&spec(), 1., 0.25).expect("a picture");
+    assert!(!Arc::ptr_eq(&a, &c));
+    // The copy for 0.5 is given up at once (a frame later it reaches the atlas).
+    assert_eq!(pictures.take_retired().len(), 1);
+    // A frame that draws nothing gives up the picture and its copy.
+    pictures.end_frame();
+    pictures.end_frame();
+    assert_eq!(pictures.take_retired().len(), 2);
+    assert!(pictures.by_gradient.is_empty());
+}
+
+#[test]
+fn a_newer_generation_of_a_canvas_gives_up_the_older_at_once() {
+    let mut pictures = Pictures::default();
+    let surface = |color: u8| ImageFrames {
+        width: 1,
+        height: 1,
+        frames: vec![(Arc::from(vec![color, 0, 0, 255]), std::time::Duration::ZERO)],
+        loops: 1,
+    };
+    let (first, next) = (
+        verve_layout::canvas_key(9, 1),
+        verve_layout::canvas_key(9, 2),
+    );
+    let table = |key, color| Arc::new(ImageTable::new([(key, Arc::new(surface(color)))].into()));
+    pictures.set_table(table(first, 1));
+    let old = pictures.image(first, 1.).expect("a surface");
+    pictures.set_table(table(next, 2));
+    let new = pictures.image(next, 1.).expect("a surface");
+    assert!(!Arc::ptr_eq(&old, &new));
+    // Not after a grace period of 300 frames: when the newer one is first drawn.
+    assert_eq!(pictures.take_retired().len(), 1);
+    assert_eq!(pictures.by_page.len(), 1);
+}
+
+#[test]
+fn a_drawing_is_rasterised_for_the_size_asked_and_again_for_another() {
+    let mut pictures = Pictures::default();
+    let key = ImageKey(11);
+    let source: Arc<[u8]> = Arc::from(
+        &br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><rect width="4" height="2" fill="red"/></svg>"#[..],
+    );
+    let spec = [VectorSpec { key, source }];
+    let small = pictures.page(key, 1., &spec, [8., 4.]).expect("a picture");
+    assert_eq!(small.size(0).width.0, 8);
+    let again = pictures.page(key, 1., &spec, [8., 4.]).expect("a picture");
+    assert!(Arc::ptr_eq(&small, &again));
+    // Drawn at the size it is shown at, not stretched from the first.
+    let large = pictures.page(key, 1., &spec, [16., 8.]).expect("a picture");
+    assert_eq!((large.size(0).width.0, large.size(0).height.0), (16, 8));
+    // Red and opaque, as BGRA.
+    assert_eq!(&large.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
+    // One size at a time: the 8x4 one was given up when the 16x8 one was drawn.
+    assert_eq!(pictures.take_retired().len(), 1);
+    assert_eq!(pictures.by_vector.len(), 1);
+}
+
+#[test]
+fn video_frames_replace_old_textures_immediately_without_leaking() {
+    let mut pictures = Pictures::default();
+    let frame_table = |seq: u64, b: u8| {
+        let frame = Arc::new(VideoFrame {
+            seq,
+            width: 2,
+            height: 2,
+            pixels: Arc::from([b, 0, 0, 255].repeat(4)),
+        });
+        Arc::new(VideoFrameTable::new([(7, frame)].into()))
+    };
+    assert!(pictures.set_videos(frame_table(1, 10)));
+    assert!(!pictures.set_videos(frame_table(1, 10)));
+    let first = pictures.video(7, 1.).expect("frame 1");
+    let again = pictures.video(7, 1.).expect("frame 1 cached");
+    assert!(Arc::ptr_eq(&first, &again));
+    assert!(pictures.take_retired().is_empty());
+
+    // New sequence number immediately retires the previous frame texture.
+    assert!(pictures.set_videos(frame_table(2, 20)));
+    assert_eq!(pictures.take_retired().len(), 1);
+    let second = pictures.video(7, 1.).expect("frame 2");
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(&bytes(&second)[..4], &[20, 0, 0, 255]);
+
+    // Removing the node from the table retires its texture immediately.
+    assert!(pictures.set_videos(Arc::new(VideoFrameTable::default())));
+    assert_eq!(pictures.take_retired().len(), 1);
+    assert!(pictures.by_video.is_empty());
+}
+
+#[test]
+fn a_mask_without_video_is_kept_while_frames_change_and_one_with_video_is_remade() {
+    let mut pictures = Pictures::default();
+    let list = DisplayList::default();
+    let rect = Rect::new(0., 0., 4., 4.);
+    let mask = MaskPlan {
+        bounds: rect,
+        layers: Vec::new(),
+        clip_shape: None,
+    };
+    let fill = vec![Command {
+        clip: None,
+        shape: crate::plan::Shape::Fill {
+            bounds: rect,
+            radii: [0.; 4],
+            paint: crate::plan::Paint::Solid([1., 0., 0., 1.]),
+        },
+    }];
+    let video = vec![Command {
+        clip: None,
+        shape: crate::plan::Shape::Video {
+            bounds: rect,
+            visible: rect,
+            radii: [0.; 4],
+            node: 7,
+            alpha: 1.,
+        },
+    }];
+    let frames = |seq: u64| {
+        let frame = Arc::new(VideoFrame {
+            seq,
+            width: 2,
+            height: 2,
+            pixels: Arc::from([0u8, 0, 0, 255].repeat(4)),
+        });
+        Arc::new(VideoFrameTable::new([(7, frame)].into()))
+    };
+
+    pictures.set_videos(frames(1));
+    let _ = pictures.masked(&list, (&mask, &fill), 1., None);
+    let _ = pictures.masked(&list, (&mask, &video), 1., None);
+    assert_eq!(pictures.by_mask.len(), 2);
+
+    // The next frame: the group without video keeps its bake, the video's is made again.
+    pictures.set_videos(frames(2));
+    let _ = pictures.masked(&list, (&mask, &fill), 1., None);
+    assert_eq!(
+        pictures.by_mask.len(),
+        2,
+        "no new bake for the group without video"
+    );
+    let _ = pictures.masked(&list, (&mask, &video), 1., None);
+    assert_eq!(
+        pictures.by_mask.len(),
+        3,
+        "the video's group shows the new frame"
+    );
+}
+
+#[test]
+fn effect_cache_survives_revision_table_and_scroll_translation() {
+    let mut pictures = Pictures::default();
+    let mut list = DisplayList {
+        revision: 1,
+        ..DisplayList::default()
+    };
+    let viewport = Rect::new(0., 0., 400., 400.);
+    let make_fill = |x: f32, y: f32| {
+        vec![Command {
+            clip: None,
+            shape: Shape::Fill {
+                bounds: Rect::new(x, y, 40., 20.),
+                radii: [0.; 4],
+                paint: Paint::Solid([0.4, 0.2, 0.8, 1.]),
+            },
+        }]
+    };
+    let filters = [FilterOp::Blur(4.)];
+
+    // First bake at (60.3, 180.3) under revision 1.
+    let first = pictures
+        .filtered(
+            &list,
+            (
+                Rect::new(60.3, 180.3, 40., 20.),
+                &filters,
+                &make_fill(60.3, 180.3),
+            ),
+            viewport,
+            1.,
+            None,
+        )
+        .expect("first filtered bake");
+    assert_eq!(pictures.by_mask.len(), 1);
+
+    // Unrelated canvas animation bumps `list.revision` and swaps `ImageTable`, and the user
+    // scrolls down by 100px: the static glow must hit the cache and shift its device origin.
+    list.revision = 99;
+    pictures.set_table(table_of(7));
+    let scrolled = pictures
+        .filtered(
+            &list,
+            (
+                Rect::new(60.3, 80.3, 40., 20.),
+                &filters,
+                &make_fill(60.3, 80.3),
+            ),
+            viewport,
+            1.,
+            None,
+        )
+        .expect("cached scrolled bake");
+    assert_eq!(pictures.by_mask.len(), 1);
+    assert!(Arc::ptr_eq(&first.image, &scrolled.image));
+    assert_eq!(scrolled.x, first.x);
+    assert_eq!(scrolled.y, first.y - 100);
+}
+
+#[test]
+fn effect_cache_invalidates_when_content_or_referenced_image_changes() {
+    let mut pictures = Pictures::default();
+    let list = DisplayList::default();
+    let viewport = Rect::new(0., 0., 200., 200.);
+    let bounds = Rect::new(10., 10., 20., 20.);
+    let fill = |color: Rgba| {
+        vec![Command {
+            clip: None,
+            shape: Shape::Fill {
+                bounds,
+                radii: [0.; 4],
+                paint: Paint::Solid(color),
+            },
+        }]
+    };
+    let a = pictures
+        .rounded_clipped(
+            &list,
+            (bounds, [6.; 4], &fill([1., 0., 0., 1.])),
+            viewport,
+            1.,
+            None,
+        )
+        .expect("red rounded clip");
+    let b = pictures
+        .rounded_clipped(
+            &list,
+            (bounds, [6.; 4], &fill([0., 1., 0., 1.])),
+            viewport,
+            1.,
+            None,
+        )
+        .expect("green rounded clip");
+    assert!(!Arc::ptr_eq(&a.image, &b.image));
+
+    // Referenced image replacement in `ImageTable` must also miss and re-bake.
+    pictures.set_table(table_of(10));
+    let pic = vec![Command {
+        clip: None,
+        shape: Shape::Picture {
+            bounds,
+            visible: bounds,
+            radii: [0.; 4],
+            image: ImageKey(3),
+            frame: 0,
+            alpha: 1.,
+        },
+    }];
+    let p1 = pictures
+        .rounded_clipped(&list, (bounds, [6.; 4], &pic), viewport, 1., None)
+        .expect("image v1");
+    pictures.set_table(table_of(20));
+    let p2 = pictures
+        .rounded_clipped(&list, (bounds, [6.; 4], &pic), viewport, 1., None)
+        .expect("image v2");
+    assert!(!Arc::ptr_eq(&p1.image, &p2.image));
+}

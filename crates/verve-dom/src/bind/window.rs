@@ -1112,7 +1112,7 @@ pub fn form_entries(
                     let kind = super::element::input_type(dom, control);
                     match kind.as_str() {
                         "checkbox" | "radio" => {
-                            if node.checked {
+                            if node.checked() {
                                 out.push((
                                     name.to_owned(),
                                     node.attr("value").unwrap_or("on").to_owned(),

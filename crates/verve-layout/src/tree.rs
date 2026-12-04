@@ -14,6 +14,7 @@
 //! stood, for the insets the style leaves `auto` on both sides.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use taffy::style_helpers::{auto, length};
@@ -25,25 +26,43 @@ use crate::cache::{LayoutCache, is_cacheable_box};
 use crate::fonts::FontRegistry;
 use crate::grid::Areas;
 use crate::inline::{Ifc, InlineLayout, Parts};
-use crate::layout_tree::LayoutTree;
+use crate::layout_tree::{CellPlacement, LayoutTree, StylePool};
 use crate::marker::Marker;
 use crate::measure::TextMeasurer;
 use crate::props::{BoxProps, Display, Follow, Position, ReadContext, effective_display, read};
 use crate::value::{Units, pixels, words};
 
-/// One box of the page.
+/// Sentinel for an absent box/taffy/DOM index in compact `u32` fields on [`BoxNode`].
+const NO_INDEX: u32 = u32::MAX;
+
+#[inline]
+fn pack_index(index: Option<usize>) -> u32 {
+    index.map_or(NO_INDEX, |i| i as u32)
+}
+
+#[inline]
+fn unpack_index(raw: u32) -> Option<usize> {
+    (raw != NO_INDEX).then_some(raw as usize)
+}
+
+/// One box of the page (48 bytes).
 pub(crate) struct BoxNode {
     pub node: NodeId,
-    pub props: BoxProps,
+    pub props: Rc<BoxProps>,
     pub taffy: taffy::NodeId,
-    /// The box taffy lays this one out in; `None` is the initial containing block.
-    pub parent: Option<usize>,
+    /// The box taffy lays this one out in; `NO_INDEX` is the initial containing block.
+    parent_raw: u32,
     /// The box this one is painted inside, in the flat tree.
-    pub flat_parent: Option<usize>,
-    /// The boxes painted inside this one, in tree order (`order` applied for flex and grid).
-    pub children: Vec<usize>,
+    flat_parent_raw: u32,
     /// Where the box would be without its insets, for an absolute box laid out elsewhere.
-    pub ghost: Option<taffy::NodeId>,
+    ghost_raw: u32,
+    /// The element a generated box (`::before`, `::after`) is made for: `node` is the id of the
+    /// box (see `verve_dom::dom::pseudo_node`), and what the pointer hits there is this element.
+    pseudo_of_raw: u32,
+    /// Range in [`BoxTree::child_pool`] of the boxes painted inside this one, in tree order
+    /// (`order` applied for flex and grid).
+    children_start: u32,
+    children_len: u32,
     /// Which axes (x, y) take their position from the ghost.
     pub follows_ghost: [bool; 2],
     /// A box that holds a run of inline content beside block boxes: it stands for no element
@@ -51,12 +70,65 @@ pub(crate) struct BoxNode {
     pub anonymous: bool,
     /// An atomic inline: a box in a line, laid out on its own and placed by the line.
     pub atomic: bool,
-    /// The element a generated box (`::before`, `::after`) is made for: `node` is the id of the
-    /// box (see `verve_dom::dom::pseudo_node`), and what the pointer hits there is this element.
-    pub pseudo_of: Option<NodeId>,
 }
 
 impl BoxNode {
+    #[inline]
+    pub(crate) fn parent(&self) -> Option<usize> {
+        unpack_index(self.parent_raw)
+    }
+
+    #[inline]
+    pub(crate) fn flat_parent(&self) -> Option<usize> {
+        unpack_index(self.flat_parent_raw)
+    }
+
+    #[inline]
+    pub(crate) fn ghost(&self) -> Option<taffy::NodeId> {
+        unpack_index(self.ghost_raw).map(taffy::NodeId::from)
+    }
+
+    #[inline]
+    pub(crate) fn set_ghost(&mut self, ghost: Option<taffy::NodeId>) {
+        self.ghost_raw = ghost.map_or(NO_INDEX, |id| usize::from(id) as u32);
+    }
+
+    #[inline]
+    pub(crate) fn pseudo_of(&self) -> Option<NodeId> {
+        (self.pseudo_of_raw != NO_INDEX).then_some(self.pseudo_of_raw)
+    }
+
+    #[inline]
+    pub(crate) fn has_children(&self) -> bool {
+        self.children_len != 0
+    }
+
+    #[inline]
+    pub(crate) fn new(
+        node: NodeId,
+        props: Rc<BoxProps>,
+        parent: Option<usize>,
+        flat_parent: Option<usize>,
+        follows_ghost: [bool; 2],
+        anonymous: bool,
+        pseudo_of: Option<NodeId>,
+    ) -> Self {
+        Self {
+            node,
+            props,
+            taffy: taffy::NodeId::new(0),
+            parent_raw: pack_index(parent),
+            flat_parent_raw: pack_index(flat_parent),
+            ghost_raw: NO_INDEX,
+            pseudo_of_raw: pseudo_of.unwrap_or(NO_INDEX),
+            children_start: 0,
+            children_len: 0,
+            follows_ghost,
+            anonymous,
+            atomic: false,
+        }
+    }
+
     /// Whether layout changes this box's taffy style from the one its props say (a percentage
     /// padding or a size that follows what it holds, or a position that follows its ghost):
     /// such a box keeps its own copy of the style, to put back. Every other box's taffy style is
@@ -67,16 +139,18 @@ impl BoxNode {
             || self.follows_ghost != [false; 2]
             || self.props.position.is_out_of_flow()
             || self.props.intrinsic_width.is_some()
-            || self.props.calcs.is_some()
-            || self.props.anchor.is_some()
+            || self.props.has_calcs()
+            || self.props.anchor().is_some()
             || self.props.subgrid != [false; 2]
-            || self.props.multicol.is_some()
+            || self.props.multicol().is_some()
     }
 
-    /// Lets go of the box's copy of its style when taffy's is the same.
+    /// Lets go of the box's own style copy when unshared and taffy's is the same.
     pub(crate) fn shed_style(&mut self) {
-        if !self.settled() {
-            self.props.style = None;
+        if !self.settled()
+            && let Some(props) = Rc::get_mut(&mut self.props)
+        {
+            props.style = None;
         }
     }
 }
@@ -90,6 +164,21 @@ impl BoxTree {
             .style
             .as_deref()
             .or_else(|| self.taffy.style(node.taffy).ok())
+    }
+
+    /// The box indices painted inside box `index`, in tree order (`order` applied for flex/grid).
+    #[inline]
+    pub(crate) fn children(&self, index: usize) -> &[u32] {
+        let node = &self.boxes[index];
+        let start = node.children_start as usize;
+        let len = node.children_len as usize;
+        &self.child_pool[start..start + len]
+    }
+
+    /// Looks up the non-anonymous box index for `node`.
+    #[inline]
+    pub(crate) fn box_of(&self, node: NodeId) -> Option<usize> {
+        self.by_node.get(&node).map(|&idx| idx as usize)
     }
 }
 
@@ -107,6 +196,8 @@ pub(crate) struct AtomRef {
 /// The boxes of a page, in an order where a parent always comes before its children.
 pub(crate) struct BoxTree {
     pub boxes: Vec<BoxNode>,
+    /// Flat child index pool indexed by [`BoxNode::children_start`] and [`BoxNode::children_len`].
+    child_pool: Vec<u32>,
     /// The tree taffy lays out; a block of inline content is a leaf holding its [`Ifc`].
     pub taffy: LayoutTree<Ifc>,
     /// The initial containing block: the viewport at the origin.
@@ -116,7 +207,7 @@ pub(crate) struct BoxTree {
     pub html: Option<usize>,
     /// The box of `<body>`, whose background the page may take over.
     pub body: Option<usize>,
-    pub by_node: HashMap<NodeId, usize>,
+    pub by_node: HashMap<NodeId, u32>,
     /// How many style values fell back to their initial value.
     pub unsupported: u32,
     /// Every atomic inline.
@@ -190,10 +281,14 @@ pub(crate) struct Builder<'a> {
     pub snapshot: &'a Snapshot,
     pub root_font_size: f32,
     pub boxes: Vec<BoxNode>,
+    /// Per-box children collected during tree construction and flattened into `BoxTree::child_pool`.
+    pub box_children: Vec<Vec<usize>>,
     /// The ancestors that can contain absolute boxes, innermost last: a box, whether it is
     /// positioned and whether it has a transform.
     pub containers: Vec<(usize, bool, bool)>,
     cell: Option<Cell>,
+    /// Table cell / caption grid placements installed onto `LayoutTree` nodes during `finish`.
+    cell_placements: Vec<(usize, CellPlacement)>,
     pub unsupported: u32,
     pub measurer: Arc<dyn TextMeasurer>,
     pub fonts: &'a FontRegistry,
@@ -220,8 +315,10 @@ pub(crate) fn build(
         snapshot,
         root_font_size,
         boxes: Vec::new(),
+        box_children: Vec::new(),
         containers: Vec::new(),
         cell: None,
+        cell_placements: Vec::new(),
         unsupported: 0,
         measurer: measurer.clone(),
         fonts,
@@ -250,8 +347,10 @@ impl<'a> Builder<'a> {
             snapshot,
             root_font_size,
             boxes: Vec::new(),
+            box_children: Vec::new(),
             containers: Vec::new(),
             cell: None,
+            cell_placements: Vec::new(),
             unsupported: 0,
             measurer: measurer.clone(),
             fonts,
@@ -270,7 +369,7 @@ impl<'a> Builder<'a> {
         areas: Option<&Areas>,
         blockify: bool,
         in_grid: bool,
-    ) -> BoxProps {
+    ) -> Rc<BoxProps> {
         let tag = self.snapshot.dom.get(node).and_then(|n| n.tag());
         if let Some(arc) = self.snapshot.node_style_arc(node)
             && !self.snapshot.dom.is_in_top_layer(node)
@@ -280,24 +379,24 @@ impl<'a> Builder<'a> {
             if let Some(cached) = self.cache.get_props(arc, initial, blockify, in_grid) {
                 return cached;
             }
-            let props = read_props(
+            let props = Rc::new(read_props(
                 self.snapshot,
                 &*self.measurer,
                 self.root_font_size,
                 node,
                 (areas, blockify, in_grid),
-            );
+            ));
             self.cache
                 .insert_props(arc, initial, blockify, in_grid, &props);
             return props;
         }
-        read_props(
+        Rc::new(read_props(
             self.snapshot,
             &*self.measurer,
             self.root_font_size,
             node,
             (areas, blockify, in_grid),
-        )
+        ))
     }
 }
 
@@ -384,47 +483,53 @@ impl Builder<'_> {
     pub(crate) fn make_box(
         &mut self,
         node: NodeId,
-        mut props: BoxProps,
+        mut props: Rc<BoxProps>,
         parent: Option<usize>,
         out: &mut Vec<usize>,
     ) {
-        if let Some(cell) = self.cell.take() {
+        let placement = self.cell.take().map(|cell| {
             place_cell(&mut props, cell);
-        }
+            CellPlacement {
+                row: cell.row,
+                column: cell.column,
+                row_span: cell.row_span,
+                column_span: cell.column_span,
+            }
+        });
         let index = self.boxes.len();
+        if let Some(placement) = placement {
+            self.cell_placements.push((index, placement));
+        }
         let layout_parent = self.layout_parent(&props, parent);
         let ghost_axes = ghost_axes(&props, parent != layout_parent);
-        self.boxes.push(BoxNode {
+        let pseudo_of = self.snapshot.pseudo_source(node).map(|(source, _)| source);
+        self.boxes.push(BoxNode::new(
             node,
-            taffy: taffy::NodeId::new(0),
-            parent: layout_parent,
-            flat_parent: parent,
-            children: Vec::new(),
-            ghost: None,
-            follows_ghost: ghost_axes,
-            anonymous: false,
-            atomic: false,
-            pseudo_of: self.snapshot.pseudo_source(node).map(|(source, _)| source),
             props,
-        });
+            layout_parent,
+            parent,
+            ghost_axes,
+            false,
+            pseudo_of,
+        ));
+        self.box_children.push(Vec::new());
         let props = &self.boxes[index].props;
         let display = props.display;
-        let areas = props.grid_areas.clone();
+        let areas = props.grid_areas().cloned();
         let container = (index, props.position.is_positioned(), props.contains_fixed);
         self.containers.push(container);
         let mut children = Vec::new();
         if display == Display::Table {
             self.visit_table(node, index, &mut children);
         } else {
-            let areas = (!areas.is_empty()).then_some(&areas);
-            self.build_content(node, index, areas, &mut children);
+            self.build_content(node, index, areas.as_ref(), &mut children);
         }
         self.containers.pop();
         if self.boxes[index].props.display.is_flex_or_grid() {
             let boxes = &self.boxes;
             children.sort_by_key(|child| boxes[*child].props.order);
         }
-        self.boxes[index].children = children;
+        self.box_children[index] = children;
         if display == Display::ListItem
             && let Some(marker) = self.outside_marker(node)
         {
@@ -699,7 +804,7 @@ impl Builder<'_> {
         row_mins: &[Option<f32>],
     ) {
         let (column_gap, row_gap, padding) = self.table_spacing_and_padding(table);
-        let style = self.boxes[index].props.style_mut();
+        let style = Rc::make_mut(&mut self.boxes[index].props).style_mut();
         style.box_sizing = taffy::BoxSizing::BorderBox;
         if let Some([top, right, bottom, left]) = padding {
             style.padding = taffy::Rect {
@@ -801,40 +906,49 @@ impl Builder<'_> {
             .iter()
             .filter(|node| node.follows_ghost != [false; 2])
             .count();
-        let mut taffy: LayoutTree<Ifc> = LayoutTree::with_capacity(self.boxes.len() + ghosts + 1);
-        taffy.disable_rounding();
+        let mut taffy: LayoutTree<Ifc> = {
+            let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
+            LayoutTree::with_capacity(self.boxes.len() + ghosts + 1)
+        };
         let html_node = self.snapshot.dom.html;
         let html = self.boxes.iter().position(|b| b.node == html_node);
         // The root element starts a block formatting context: nothing collapses through it.
         if let Some(root) = html.map(|i| &mut self.boxes[i])
             && root.props.style().display == taffy::Display::Block
         {
-            root.props.style_mut().display = taffy::Display::FlowRoot;
+            Rc::make_mut(&mut root.props).style_mut().display = taffy::Display::FlowRoot;
         }
-        let (atoms, holders) = self.make_nodes(&mut taffy);
-        join_children(&mut self.boxes, &mut taffy);
-        // Taffy has the styles now; a box that layout does not change keeps no second copy.
+        let mut style_pool = StylePool::default();
+        let (atoms, holders) = self.make_nodes(&mut taffy, &mut style_pool);
+        join_children(
+            &mut self.boxes,
+            &self.box_children,
+            &mut taffy,
+            &mut style_pool,
+        );
+        drop(style_pool);
         for node in &mut self.boxes {
             node.shed_style();
         }
         let root = Self::create_taffy_root(&mut taffy, &self.boxes, viewport);
-        let by_node: HashMap<NodeId, usize> = self
+        taffy.shrink_to_fit();
+        let by_node: HashMap<NodeId, u32> = self
             .boxes
             .iter()
             .enumerate()
             .filter(|(_, b)| !b.anonymous)
-            .map(|(i, b)| (b.node, i))
+            .map(|(i, b)| (b.node, i as u32))
             .collect();
         let body = self
             .boxes
             .iter()
             .position(|b| b.node == self.snapshot.dom.body && !b.anonymous);
-        // The boxes were pushed one at a time: what the vector's growth left over is let go.
+        let child_pool = flatten_children(&mut self.boxes, &self.box_children);
         self.boxes.shrink_to_fit();
         let count = self.boxes.len();
         let floats = self.boxes.iter().any(|node| node.props.float);
         let float_bfc_nodes = if floats {
-            collect_float_bfc_nodes(&self.boxes, html)
+            collect_float_bfc_nodes(&self.boxes, &self.box_children, html)
         } else {
             Vec::new()
         };
@@ -843,12 +957,13 @@ impl Builder<'_> {
             .dom
             .top_layer()
             .iter()
-            .filter_map(|node| by_node.get(node).copied())
+            .filter_map(|node| by_node.get(node).map(|&i| i as usize))
             .filter(|&idx| self.boxes[idx].props.top_layer)
             .collect();
         let atoms_count = atoms.len();
         BoxTree {
             boxes: self.boxes,
+            child_pool,
             taffy,
             root,
             viewport,
@@ -886,17 +1001,22 @@ impl Builder<'_> {
         };
         let top: Vec<taffy::NodeId> = boxes
             .iter()
-            .filter(|node| node.parent.is_none())
+            .filter(|node| node.parent().is_none())
             .map(|node| node.taffy)
             .collect();
+        let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
         taffy
-            .new_with_children(root_style, &top)
+            .new_with_children(Rc::new(root_style), &top)
             .expect("the root holds nodes of this tree")
     }
 
     /// Creates the taffy node of every box: a leaf from its style, holding the inline content if
     /// the box has any. Answers the atomic inlines and the boxes that hold content.
-    fn make_nodes(&mut self, taffy: &mut LayoutTree<Ifc>) -> (Vec<AtomRef>, Vec<usize>) {
+    fn make_nodes(
+        &mut self,
+        taffy: &mut LayoutTree<Ifc>,
+        style_pool: &mut StylePool,
+    ) -> (Vec<AtomRef>, Vec<usize>) {
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
         let mut contents: HashMap<usize, Parts> =
             std::mem::take(&mut self.ifcs).into_iter().collect();
@@ -904,9 +1024,10 @@ impl Builder<'_> {
         let mut holders = Vec::new();
         for index in 0..self.boxes.len() {
             // A taffy node is made from the style and holds no copy the boxes could drift from.
-            let style = taffy.materialize_style(
-                self.boxes[index].props.style(),
+            let style = taffy.materialize_style_rc_pooled(
+                self.boxes[index].props.style_rc(),
                 self.boxes[index].props.calcs(),
+                style_pool,
             );
             let node = match contents.remove(&index) {
                 Some(parts) => {
@@ -931,15 +1052,18 @@ impl Builder<'_> {
             };
             self.boxes[index].taffy = node.expect("a taffy leaf is made from a style alone");
         }
+        for (index, placement) in std::mem::take(&mut self.cell_placements) {
+            taffy.set_cell(self.boxes[index].taffy, placement);
+        }
         (atoms, holders)
     }
 
     fn depth_of(&self, index: usize) -> usize {
         let mut depth = 0;
-        let mut at = self.boxes[index].parent;
+        let mut at = self.boxes[index].parent();
         while let Some(parent) = at {
             depth += 1;
-            at = self.boxes[parent].parent;
+            at = self.boxes[parent].parent();
         }
         depth
     }
@@ -947,29 +1071,39 @@ impl Builder<'_> {
 
 /// Sets each taffy node's children: its flat children that it lays out, in paint order, and then
 /// the absolute boxes hung under it from elsewhere. A hung box's ghost stays in its flat parent.
-fn join_children(boxes: &mut [BoxNode], taffy: &mut LayoutTree<Ifc>) {
+fn join_children(
+    boxes: &mut [BoxNode],
+    box_children: &[Vec<usize>],
+    taffy: &mut LayoutTree<Ifc>,
+    style_pool: &mut StylePool,
+) {
+    let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
     for node in boxes.iter_mut() {
         if node.follows_ghost != [false; 2] {
-            let style = taffy.materialize_style(node.props.style(), node.props.calcs());
-            node.ghost = taffy.new_leaf(style).ok();
+            let style = taffy.materialize_style_rc_pooled(
+                node.props.style_rc(),
+                node.props.calcs(),
+                style_pool,
+            );
+            node.set_ghost(taffy.new_leaf(style).ok());
         }
     }
     let mut lists: Vec<Vec<taffy::NodeId>> = vec![Vec::new(); boxes.len()];
-    for (index, node) in boxes.iter().enumerate() {
-        for &child in &node.children {
+    for (index, children) in box_children.iter().enumerate() {
+        for &child in children {
             let child = &boxes[child];
             // An atomic inline is placed by its line, not by taffy: it is no child of the leaf.
-            if child.parent == Some(index) && !child.atomic {
+            if child.parent() == Some(index) && !child.atomic {
                 lists[index].push(child.taffy);
             }
-            if let Some(ghost) = child.ghost {
+            if let Some(ghost) = child.ghost() {
                 lists[index].push(ghost);
             }
         }
     }
     for node in boxes.iter() {
-        if let Some(parent) = node.parent
-            && node.flat_parent != Some(parent)
+        if let Some(parent) = node.parent()
+            && node.flat_parent() != Some(parent)
         {
             lists[parent].push(node.taffy);
         }
@@ -1004,24 +1138,28 @@ fn establishes_bfc(boxes: &[BoxNode], html: Option<usize>, index: usize) -> bool
         || node.props.clips()
         || !matches!(node.props.display, Display::Block | Display::ListItem)
         || node
-            .parent
+            .parent()
             .is_some_and(|p| boxes[p].props.display.is_flex_or_grid())
 }
 
 /// Collects every box index participating in any BFC that contains a float (including direct
 /// child-BFC boundaries that must avoid sibling floats, without descending inside unrelated BFCs).
-fn collect_float_bfc_nodes(boxes: &[BoxNode], html: Option<usize>) -> Vec<usize> {
+fn collect_float_bfc_nodes(
+    boxes: &[BoxNode],
+    box_children: &[Vec<usize>],
+    html: Option<usize>,
+) -> Vec<usize> {
     let mut bfc_roots: Vec<Option<usize>> = Vec::new();
     for node in boxes {
         if !node.props.float || node.props.position.is_out_of_flow() {
             continue;
         }
-        let mut at = node.parent;
+        let mut at = node.parent();
         while let Some(cur) = at {
             if establishes_bfc(boxes, html, cur) {
                 break;
             }
-            at = boxes[cur].parent;
+            at = boxes[cur].parent();
         }
         if !bfc_roots.contains(&at) {
             bfc_roots.push(at);
@@ -1041,7 +1179,7 @@ fn collect_float_bfc_nodes(boxes: &[BoxNode], html: Option<usize>) -> Vec<usize>
             }
             None => {
                 for (i, node) in boxes.iter().enumerate() {
-                    if node.parent.is_none() && !visited[i] {
+                    if node.parent().is_none() && !visited[i] {
                         visited[i] = true;
                         out.push(i);
                         if !establishes_bfc(boxes, html, i) {
@@ -1052,9 +1190,9 @@ fn collect_float_bfc_nodes(boxes: &[BoxNode], html: Option<usize>) -> Vec<usize>
             }
         }
         while let Some(cur) = stack.pop() {
-            for &child in &boxes[cur].children {
+            for &child in &box_children[cur] {
                 let c = &boxes[child];
-                if c.parent != Some(cur) || c.atomic || c.props.position.is_out_of_flow() {
+                if c.parent() != Some(cur) || c.atomic || c.props.position.is_out_of_flow() {
                     continue;
                 }
                 if !visited[child] {
@@ -1079,23 +1217,56 @@ fn occupy(taken: &mut HashSet<(u16, u16)>, from: (u16, u16), spans: (u16, u16)) 
     }
 }
 
-fn place_cell(props: &mut BoxProps, cell: Cell) {
+fn flatten_children(boxes: &mut [BoxNode], box_children: &[Vec<usize>]) -> Vec<u32> {
+    let total: usize = box_children.iter().map(Vec::len).sum();
+    let mut pool = Vec::with_capacity(total);
+    for (node, list) in boxes.iter_mut().zip(box_children) {
+        node.children_start = pool.len() as u32;
+        node.children_len = list.len() as u32;
+        pool.extend(list.iter().map(|&c| c as u32));
+    }
+    pool
+}
+
+fn place_cell(props: &mut Rc<BoxProps>, cell: Cell) {
     // A cell's `width` and `height` are the least it takes: it grows to its column and its row
     // (Electron 39.8.10: a 50px cell under a 56px one is 56 wide).
-    let style = props.style_mut();
     let auto = taffy::Dimension::auto();
-    if cell.fill_width && style.size.width != auto {
-        style.min_size.width = std::mem::replace(&mut style.size.width, auto);
+    let cur = props.style();
+    let move_w = cell.fill_width && cur.size.width != auto;
+    let move_h = cur.size.height != auto;
+    if move_w || move_h {
+        let style = Rc::make_mut(props).style_mut();
+        if move_w {
+            style.min_size.width = std::mem::replace(&mut style.size.width, auto);
+        }
+        if move_h {
+            style.min_size.height = std::mem::replace(&mut style.size.height, auto);
+        }
     }
-    if style.size.height != auto {
-        style.min_size.height = std::mem::replace(&mut style.size.height, auto);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paint_style::Paint;
+
+    #[test]
+    fn box_node_and_props_stay_compact() {
+        assert!(
+            std::mem::size_of::<BoxNode>() <= 56,
+            "BoxNode grew to {} bytes",
+            std::mem::size_of::<BoxNode>()
+        );
+        assert!(
+            std::mem::size_of::<Paint>() <= 128,
+            "Paint grew to {} bytes",
+            std::mem::size_of::<Paint>()
+        );
+        assert!(
+            std::mem::size_of::<BoxProps>() <= 256,
+            "BoxProps grew to {} bytes",
+            std::mem::size_of::<BoxProps>()
+        );
     }
-    props.style_mut().grid_row = taffy::Line {
-        start: taffy::style_helpers::line(i16::try_from(cell.row).unwrap_or(1)),
-        end: taffy::style_helpers::span(cell.row_span),
-    };
-    props.style_mut().grid_column = taffy::Line {
-        start: taffy::style_helpers::line(i16::try_from(cell.column).unwrap_or(1)),
-        end: taffy::style_helpers::span(cell.column_span),
-    };
 }

@@ -11,7 +11,7 @@ use crate::dom::{Dom, NodeId};
 fn selection_part(this: &JsValue, context: &mut Context, end: bool) -> JsResult<JsValue> {
     let id = node_of(this)?;
     Ok(read_dom(context, |dom| {
-        dom.get(id).and_then(|n| n.draft.as_ref()).map(|d| {
+        dom.get(id).and_then(|n| n.draft()).map(|d| {
             let range = d.selection();
             d.offset_to_utf16(if end { range.end } else { range.start })
         })
@@ -23,21 +23,21 @@ fn selection_part(this: &JsValue, context: &mut Context, end: bool) -> JsResult<
 pub fn ensure_draft(dom: &mut Dom, id: NodeId) {
     let value = dom.value(id);
     if let Some(node) = dom.get_mut(id)
-        && node.draft.is_some()
-        && !node.dirty_value
+        && node.draft().is_some()
+        && !node.dirty_value()
     {
         let at = value.len();
         let mut draft = crate::field::Draft::new(value);
         draft.place(at);
-        node.draft = Some(draft);
-        node.dirty_value = true;
+        node.set_draft(Some(draft));
+        node.set_dirty_value(true);
     }
 }
 
 fn set_selection(context: &mut Context, id: NodeId, start: Option<f64>, end: Option<f64>) {
     with_dom(context, |dom| {
         ensure_draft(dom, id);
-        if let Some(draft) = dom.get_mut(id).and_then(|n| n.draft.as_mut()) {
+        if let Some(draft) = dom.get_mut(id).and_then(|n| n.draft_mut()) {
             let range = draft.selection();
             let start = start.map_or(range.start, |s| draft.offset_from_utf16(s.max(0.) as usize));
             let end = end
@@ -70,7 +70,7 @@ pub(super) const FIELD_ACCESSORS: &[Accessor] = &[
                 .remove(&id);
             with_dom(cx, |dom| {
                 if let Some(node) = dom.get_mut(id) {
-                    node.dirty_value = true;
+                    node.set_dirty_value(true);
                 }
                 dom.set_value(id, &value)
             });
@@ -129,7 +129,7 @@ pub(super) const FIELD_ACCESSORS: &[Accessor] = &[
             Ok(js_text(read_dom(cx, |dom| {
                 if dom
                     .get(id)
-                    .and_then(|n| n.draft.as_ref())
+                    .and_then(|n| n.draft())
                     .is_some_and(|d| d.is_reversed())
                 {
                     "backward"
@@ -160,7 +160,7 @@ pub(super) const FIELD_METHODS: &[Method] = &[
         let id = node_of(this)?;
         with_dom(cx, |dom| {
             ensure_draft(dom, id);
-            if let Some(draft) = dom.get_mut(id).and_then(|n| n.draft.as_mut()) {
+            if let Some(draft) = dom.get_mut(id).and_then(|n| n.draft_mut()) {
                 draft.select_all();
             }
         });
@@ -180,7 +180,7 @@ pub(super) const FIELD_METHODS: &[Method] = &[
         let (start, end) = (arg(args, 1), arg(args, 2));
         with_dom(cx, |dom| {
             ensure_draft(dom, id);
-            if let Some(draft) = dom.get_mut(id).and_then(|n| n.draft.as_mut()) {
+            if let Some(draft) = dom.get_mut(id).and_then(|n| n.draft_mut()) {
                 if !start.is_undefined() {
                     let s = start.as_number().unwrap_or(0.) as usize;
                     let e = end.as_number().unwrap_or(s as f64) as usize;
@@ -263,7 +263,7 @@ pub(super) const INPUT_ACCESSORS: &[Accessor] = &[
         "checked",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            Ok(read_dom(cx, |dom| dom.get(id).is_some_and(|n| n.checked)).into())
+            Ok(read_dom(cx, |dom| dom.get(id).is_some_and(|n| n.checked())).into())
         }),
         Some(|this, args, cx| {
             let id = node_of(this)?;
@@ -295,14 +295,14 @@ pub(super) const INPUT_ACCESSORS: &[Accessor] = &[
         "indeterminate",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            Ok(read_dom(cx, |dom| dom.get(id).is_some_and(|n| n.indeterminate)).into())
+            Ok(read_dom(cx, |dom| dom.get(id).is_some_and(|n| n.indeterminate())).into())
         }),
         Some(|this, args, cx| {
             let id = node_of(this)?;
             let on = arg(args, 0).to_boolean();
             with_dom(cx, |dom| {
                 if let Some(node) = dom.get_mut(id) {
-                    node.indeterminate = on;
+                    node.set_indeterminate(on);
                 }
                 dom.mark(id);
             });
@@ -452,7 +452,7 @@ pub fn option_selected(dom: &Dom, option: NodeId) -> bool {
     match select_of_option(dom, option) {
         Some(select) if is_multiple(dom, select) => dom
             .get(option)
-            .is_some_and(|n| n.checked || (!n.dirty_checked && n.attr("selected").is_some())),
+            .is_some_and(|n| n.checked() || (!n.dirty_checked() && n.attr("selected").is_some())),
         Some(select) => dom.selected_option(select) == Some(option),
         None => dom
             .get(option)
@@ -465,8 +465,8 @@ pub fn set_option_selected(dom: &mut Dom, option: NodeId, on: bool) {
     match select_of_option(dom, option) {
         Some(select) if is_multiple(dom, select) => {
             if let Some(node) = dom.get_mut(option) {
-                node.checked = on;
-                node.dirty_checked = true;
+                node.set_checked(on);
+                node.set_dirty_checked(true);
             }
             dom.mark(select);
         }
@@ -825,12 +825,13 @@ pub(super) const FORM_METHODS: &[Method] = &[
             with_dom(cx, |dom| {
                 for control in form_controls(dom, id) {
                     if let Some(node) = dom.get_mut(control) {
-                        node.dirty_value = false;
-                        node.dirty_checked = false;
-                        node.checked = node.attr("checked").is_some();
-                        node.selected = None;
+                        node.set_dirty_value(false);
+                        node.set_dirty_checked(false);
+                        let is_checked = node.attr("checked").is_some();
+                        node.set_checked(is_checked);
+                        node.set_selected(None);
                         let default = node.attr("value").unwrap_or("").to_owned();
-                        if let Some(draft) = node.draft.as_mut() {
+                        if let Some(draft) = node.draft_mut() {
                             *draft = crate::field::Draft::new(default);
                         }
                     }

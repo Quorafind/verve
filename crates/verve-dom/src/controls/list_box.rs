@@ -30,7 +30,7 @@ impl Dom {
     /// is chosen: a list box has no choice until a person or a `selected` attribute makes one.
     pub fn selected_option(&self, select: NodeId) -> Option<NodeId> {
         let options = self.options(select);
-        match self.get(select)?.selected {
+        match self.get(select)?.selected() {
             Some(index) => options.get(index).copied(),
             None => options
                 .iter()

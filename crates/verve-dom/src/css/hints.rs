@@ -158,6 +158,29 @@ fn push_valign(out: &mut Vec<Declaration>, raw: &str) {
     }
 }
 
+fn parse_font_size(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let level: i32 = if let Some(rest) = trimmed.strip_prefix('+') {
+        3 + rest.trim().parse::<i32>().ok()?
+    } else if let Some(rest) = trimmed.strip_prefix('-') {
+        3 - rest.trim().parse::<i32>().ok()?
+    } else {
+        trimmed.parse::<i32>().ok()?
+    };
+    Some(match level.clamp(1, 7) {
+        1 => "x-small",
+        2 => "small",
+        3 => "medium",
+        4 => "large",
+        5 => "x-large",
+        6 => "xx-large",
+        _ => "xxx-large",
+    })
+}
+
 /// Returns presentational-hint CSS declarations derived from `node`'s HTML attributes.
 pub(super) fn presentational(dom: &Dom, id: NodeId, node: &Node) -> Vec<Declaration> {
     if node.namespace != Namespace::Html {
@@ -171,7 +194,7 @@ pub(super) fn presentational(dom: &Dom, id: NodeId, node: &Node) -> Vec<Declarat
         tag,
         "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
     );
-    if node.attrs.is_empty() && !is_cell {
+    if node.attrs().is_empty() && !is_cell {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -204,6 +227,17 @@ pub(super) fn presentational(dom: &Dom, id: NodeId, node: &Node) -> Vec<Declarat
     }
     if let Some(align) = node.attr("align") {
         push_align(&mut out, tag, align);
+    }
+    if tag == "font" {
+        if let Some(color) = node.attr("color").and_then(parse_legacy_color) {
+            out.push(decl("color", color));
+        }
+        if let Some(size) = node.attr("size").and_then(parse_font_size) {
+            out.push(decl("font-size", size.to_owned()));
+        }
+        if let Some(face) = node.attr("face").map(str::trim).filter(|f| !f.is_empty()) {
+            out.push(decl("font-family", face.to_owned()));
+        }
     }
     if is_table_part && tag != "table" {
         let valign = node

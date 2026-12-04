@@ -101,7 +101,7 @@ fn line_of(snapshot: &Snapshot, node: NodeId, depth: usize, rect: Option<Rect>) 
         if let Some(id) = element.attr("id").filter(|id| !id.is_empty()) {
             line.push_str(&format!("#{id}"));
         }
-        for class in &element.classes {
+        for class in element.classes() {
             line.push_str(&format!(".{class}"));
         }
     }

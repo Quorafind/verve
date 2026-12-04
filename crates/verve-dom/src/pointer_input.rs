@@ -147,7 +147,7 @@ impl Document {
                     .borrow()
                     .dom
                     .get(focus)
-                    .is_some_and(|n| n.draft.is_some());
+                    .is_some_and(|n| n.draft().is_some());
                 if field {
                     bind::node::with_dom(runtime.context(), |dom| {
                         bind::element::ensure_draft(dom, focus)

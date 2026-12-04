@@ -28,7 +28,7 @@ impl Document {
         while let Some(node) = at {
             let found = dom.get(node)?;
             if matches!(found.tag(), Some("input" | "textarea")) {
-                let live = found.draft.is_some() && !dom.is_disabled(node);
+                let live = found.draft().is_some() && !dom.is_disabled(node);
                 return live.then_some(node);
             }
             at = dom.parent(node);
@@ -44,7 +44,7 @@ impl Document {
     pub fn field_mark(&self) -> Option<(NodeId, u64)> {
         let state = self.state.borrow();
         let node = state.dom.focused?;
-        let draft = state.dom.get(node)?.draft.as_ref()?;
+        let draft = state.dom.get(node)?.draft()?;
         let mut hasher = DefaultHasher::new();
         draft.text().hash(&mut hasher);
         (draft.caret(), draft.selection(), draft.marked()).hash(&mut hasher);
@@ -126,7 +126,7 @@ fn select_in(
         bind::element::ensure_draft(dom, field);
         let multiline = dom.get(field).and_then(|n| n.tag()) == Some("textarea");
         let mut shown = Draft::default();
-        if let Some(draft) = dom.get_mut(field).and_then(|n| n.draft.as_mut()) {
+        if let Some(draft) = dom.get_mut(field).and_then(|n| n.draft_mut()) {
             change(draft, multiline);
             shown = draft.clone();
             dom.mark(field);

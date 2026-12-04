@@ -14,8 +14,8 @@ use verve_dom::Rect;
 use verve_layout::{ClipPathShape, Composite, DisplayList, FilterOp, ImageTable};
 use verve_page::VideoFrameTable;
 
-use crate::plan::{Command, MaskPlan, MaskPlanLayer, Shape};
-use crate::screenshot::Painter;
+use crate::plan::{Command, MaskPlan, MaskPlanLayer, Shape, TextClipPlan};
+use crate::screenshot::{GlyphCtx, Painter};
 
 /// The most pixels a side of a masked picture has.
 const MOST_SIDE: u32 = 4096;
@@ -40,6 +40,7 @@ pub(crate) fn device_rect(bounds: Rect, scale: f32) -> Option<(i32, i32, u32, u3
 
 /// The group's shapes, cut to the mask. `None` when nothing of it shows (a mask with no layers,
 /// or a box of no size).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bake(
     list: &DisplayList,
     images: &ImageTable,
@@ -47,12 +48,14 @@ pub(crate) fn bake(
     group: &[Command],
     mask: &MaskPlan,
     scale: f32,
+    glyph_ctx: Option<GlyphCtx<'_>>,
 ) -> Option<Baked> {
     let (x, y, width, height) = device_rect(mask.bounds, scale)?;
     if mask.layers.is_empty() && mask.clip_shape.is_none() {
         return None;
     }
-    let mut covered = Painter::over(Pixmap::new(width, height)?, list, images, videos);
+    let mut covered =
+        Painter::over_with_glyphs(Pixmap::new(width, height)?, list, images, videos, glyph_ctx);
     covered.run(&moved_all(group, (x, y), scale));
     // Bottom layer first: each layer above combines with what is under it.
     let mut under: Option<Vec<f32>> = None;
@@ -165,10 +168,21 @@ impl Move {
     fn move_shape(&self, shape: &mut Shape) -> bool {
         let k = self.k;
         match shape {
-            Shape::Glyphs { .. } => return false,
+            Shape::Glyphs {
+                origin,
+                size,
+                bounds,
+                ..
+            } => {
+                origin[0] = origin[0] * k - self.x;
+                origin[1] = origin[1] * k - self.y;
+                *size *= k;
+                *bounds = self.rect(bounds);
+            }
             Shape::Shadow { .. }
             | Shape::Fill { .. }
             | Shape::Border { .. }
+            | Shape::StyledBorder { .. }
             | Shape::EllipticalFill { .. }
             | Shape::BorderImage { .. } => self.move_box_shape(shape),
             Shape::BackdropFilter {
@@ -203,11 +217,17 @@ impl Move {
                 self.place(bounds, None);
             }
             Shape::MaskBegin(plan) => *plan = Arc::new(self.mask(plan)),
+            Shape::TextClipBegin(plan) => *plan = Arc::new(self.text_clip(plan)),
+            Shape::RoundedClipBegin { bounds, radii } => self.place(bounds, Some(radii)),
             Shape::TransformEnd
             | Shape::BlendBegin(_)
             | Shape::BlendEnd
             | Shape::FilterEnd
-            | Shape::MaskEnd => {}
+            | Shape::MaskEnd
+            | Shape::TextClipEnd
+            | Shape::RoundedClipEnd
+            | Shape::OpacityBegin(_)
+            | Shape::OpacityEnd => {}
         }
         true
     }
@@ -233,6 +253,12 @@ impl Move {
                 radii,
                 widths,
                 ..
+            }
+            | Shape::StyledBorder {
+                bounds,
+                radii,
+                widths,
+                ..
             } => {
                 self.place(bounds, Some(radii));
                 *widths = widths.map(|w| w * k);
@@ -246,15 +272,9 @@ impl Move {
                 self.place(bounds, Some(radii_x));
                 *radii_y = radii_y.map(|r| r * k);
             }
-            Shape::BorderImage {
-                bounds,
-                widths,
-                slice,
-                ..
-            } => {
+            Shape::BorderImage { bounds, widths, .. } => {
                 self.place(bounds, None);
                 *widths = widths.map(|w| w * k);
-                *slice = slice.map(|s| s * k);
             }
             _ => {}
         }
@@ -294,9 +314,17 @@ impl Move {
                 .map(|s| scale_clip_shape(s, self.k)),
         }
     }
+
+    fn text_clip(&self, plan: &TextClipPlan) -> TextClipPlan {
+        let origin = (self.x as i32, self.y as i32);
+        TextClipPlan {
+            bounds: self.rect(&plan.bounds),
+            fills: moved_all(&plan.fills, origin, self.k),
+        }
+    }
 }
 
-fn scale_filters(filters: &mut [FilterOp], k: f32) {
+pub(crate) fn scale_filters(filters: &mut [FilterOp], k: f32) {
     for op in filters {
         match op {
             FilterOp::Blur(r) => *r *= k,
@@ -536,22 +564,72 @@ fn parse_svg_path(d: &str) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
-/// The commands of the group that begins at `commands[0]` (a [`Shape::MaskBegin`]): how many there
-/// are before its end, which is the next [`Shape::MaskEnd`] at the same depth. A group that is
-/// not closed runs to the end.
-pub(crate) fn group_len(commands: &[Command]) -> usize {
+/// Index of the matching close command for an open command at `commands[0]`.
+pub(crate) fn paired_len(
+    commands: &[Command],
+    is_open: impl Fn(&Shape) -> bool,
+    is_close: impl Fn(&Shape) -> bool,
+) -> usize {
     let mut depth = 0_usize;
     for (at, command) in commands.iter().enumerate() {
-        match command.shape {
-            Shape::MaskBegin(_) => depth += 1,
-            Shape::MaskEnd => {
-                depth -= 1;
-                if depth == 0 {
-                    return at;
-                }
+        if is_open(&command.shape) {
+            depth += 1;
+        } else if is_close(&command.shape) {
+            depth -= 1;
+            if depth == 0 {
+                return at;
             }
-            _ => {}
         }
     }
     commands.len()
+}
+
+/// The commands of the group that begins at `commands[0]` (a [`Shape::MaskBegin`]): how many there
+/// are before its end, which is the next [`Shape::MaskEnd`] at the same depth.
+pub(crate) fn group_len(commands: &[Command]) -> usize {
+    paired_len(
+        commands,
+        |s| matches!(s, Shape::MaskBegin(_)),
+        |s| matches!(s, Shape::MaskEnd),
+    )
+}
+
+pub(crate) fn transform_group_len(commands: &[Command]) -> usize {
+    paired_len(
+        commands,
+        |s| matches!(s, Shape::TransformBegin(_)),
+        |s| matches!(s, Shape::TransformEnd),
+    )
+}
+
+pub(crate) fn blend_group_len(commands: &[Command]) -> usize {
+    paired_len(
+        commands,
+        |s| matches!(s, Shape::BlendBegin(_)),
+        |s| matches!(s, Shape::BlendEnd),
+    )
+}
+
+pub(crate) fn text_clip_group_len(commands: &[Command]) -> usize {
+    paired_len(
+        commands,
+        |s| matches!(s, Shape::TextClipBegin(_)),
+        |s| matches!(s, Shape::TextClipEnd),
+    )
+}
+
+pub(crate) fn rounded_clip_group_len(commands: &[Command]) -> usize {
+    paired_len(
+        commands,
+        |s| matches!(s, Shape::RoundedClipBegin { .. }),
+        |s| matches!(s, Shape::RoundedClipEnd),
+    )
+}
+
+pub(crate) fn opacity_group_len(commands: &[Command]) -> usize {
+    paired_len(
+        commands,
+        |s| matches!(s, Shape::OpacityBegin(_)),
+        |s| matches!(s, Shape::OpacityEnd),
+    )
 }

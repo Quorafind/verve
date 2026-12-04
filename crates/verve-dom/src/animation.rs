@@ -33,7 +33,7 @@ pub(crate) fn restyle(
     let was_empty = state.animations.is_empty();
     state
         .animations
-        .restart(styler, (before, computed), restyled);
+        .restart(&state.dom, styler, (before, computed), restyled);
     // The embedder is asked for a frame when there is something to move, or to tell: what a
     // restyle cancelled is told on the next frame.
     let wanted = (was_empty && !state.animations.is_empty()) || state.animations.has_events();

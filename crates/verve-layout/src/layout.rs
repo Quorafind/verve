@@ -111,7 +111,8 @@ fn hoist_floats(tree: &mut BoxTree, laid: &Laid) -> bool {
     }
     let mut moves: Vec<(taffy::NodeId, taffy::NodeId, Vec<taffy::NodeId>, bool)> = Vec::new();
     for (parent, node) in tree.boxes.iter().enumerate() {
-        if node.props.display.is_flex_or_grid() || node.children.len() < 2 {
+        let children = tree.children(parent);
+        if node.props.display.is_flex_or_grid() || children.len() < 2 {
             continue;
         }
         let [_, right, _, left] = laid.border[parent];
@@ -122,16 +123,16 @@ fn hoist_floats(tree: &mut BoxTree, laid: &Laid) -> bool {
             props.float && !props.position.is_out_of_flow()
         };
         let mut at = 0;
-        while at < node.children.len() {
-            let holder = node.children[at];
+        while at < children.len() {
+            let holder = children[at] as usize;
             at += 1;
             let lines = match &tree.inline[holder] {
                 Some(lines) if tree.boxes[holder].anonymous => lines,
                 _ => continue,
             };
-            let group: Vec<usize> = node.children[at..]
+            let group: Vec<usize> = children[at..]
                 .iter()
-                .copied()
+                .map(|&c| c as usize)
                 .take_while(|child| floated(*child))
                 .collect();
             if group.is_empty() {
@@ -203,7 +204,7 @@ fn read(tree: &BoxTree) -> Laid {
             laid.extent.push([0.; 2]);
             continue;
         };
-        let at = match (tree.atom_at[index], node.parent) {
+        let at = match (tree.atom_at[index], node.parent()) {
             // An atomic inline is where its line put it, in the content box of its block, moved
             // by its `left`/`top` when it is relative (taffy laid it out alone, so it did not).
             (Some(inside), Some(parent)) => {
@@ -217,7 +218,7 @@ fn read(tree: &BoxTree) -> Laid {
                 ]
             }
             _ => {
-                let base = node.parent.map_or([0.; 2], |parent| laid.origin[parent]);
+                let base = node.parent().map_or([0.; 2], |parent| laid.origin[parent]);
                 [base[0] + layout.location.x, base[1] + layout.location.y]
             }
         };
@@ -290,12 +291,16 @@ fn shifted_children(
     index: usize,
     layout: &taffy::Layout,
 ) -> Option<([f32; 2], [f32; 2])> {
-    let children = &tree.boxes[index].children;
-    if !children.iter().any(|&c| offset_of(tree, c) != [0.; 2]) {
+    let children = tree.children(index);
+    if !children
+        .iter()
+        .any(|&c| offset_of(tree, c as usize) != [0.; 2])
+    {
         return None;
     }
     let (mut flow, mut shifted) = ([0.; 2], [0.; 2]);
     for &child in children {
+        let child = child as usize;
         let Ok(at) = tree.taffy.layout(tree.boxes[child].taffy) else {
             continue;
         };
@@ -348,7 +353,7 @@ fn resolve_percent_padding(tree: &mut BoxTree, laid: &Laid) -> bool {
         .map(|node| (node, node.props.padding_percent))
         .filter(|(_, shares)| *shares != [None; 2])
     {
-        let basis = node.parent.map_or(tree.viewport.0, |parent| {
+        let basis = node.parent().map_or(tree.viewport.0, |parent| {
             let [_, right, _, left] = laid.border[parent];
             let [_, pad_right, _, pad_left] = laid.padding[parent];
             let inner = laid.size[parent][0] - left - right;
@@ -423,16 +428,18 @@ fn measure_intrinsic_width(tree: &mut BoxTree, laid: &Laid, index: usize) -> Opt
     let taffy_node = tree.boxes[index].taffy;
     let current = tree.taffy.style(taffy_node).ok()?.clone();
     let out_of_flow = tree.boxes[index].props.position.is_out_of_flow();
-    let cb_w = tree.boxes[index].parent.map_or(tree.viewport.0, |parent| {
-        let [_, br, _, bl] = laid.border[parent];
-        let inner = laid.size[parent][0] - bl - br;
-        if out_of_flow {
-            inner.max(0.)
-        } else {
-            let [_, pr, _, pl] = laid.padding[parent];
-            (inner - pl - pr).max(0.)
-        }
-    });
+    let cb_w = tree.boxes[index]
+        .parent()
+        .map_or(tree.viewport.0, |parent| {
+            let [_, br, _, bl] = laid.border[parent];
+            let inner = laid.size[parent][0] - bl - br;
+            if out_of_flow {
+                inner.max(0.)
+            } else {
+                let [_, pr, _, pl] = laid.padding[parent];
+                (inner - pl - pr).max(0.)
+            }
+        });
     let margin_h = resolve_lpa(&tree.taffy, current.margin.left, cb_w)
         + resolve_lpa(&tree.taffy, current.margin.right, cb_w);
     let insets_h = if out_of_flow {
@@ -493,7 +500,8 @@ fn shrink_to_fit_flex_roots(tree: &BoxTree) -> Vec<usize> {
         {
             continue;
         }
-        let has_growing_basis = node.children.iter().any(|&child| {
+        let has_growing_basis = tree.children(index).iter().any(|&child| {
+            let child = child as usize;
             tree.taffy.style(tree.boxes[child].taffy).is_ok_and(|cs| {
                 let raw = cs.flex_basis.into_raw();
                 !tree.boxes[child].props.position.is_out_of_flow()
@@ -525,7 +533,7 @@ fn shrink_to_fit_flex_roots(tree: &BoxTree) -> Vec<usize> {
             if !cur_style.size.width.is_auto() {
                 break;
             }
-            at = cur_node.parent;
+            at = cur_node.parent();
         }
     }
     roots
@@ -546,7 +554,7 @@ fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid) -> bool {
         let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
             continue;
         };
-        let cb_w = tree.boxes[root].parent.map_or(tree.viewport.0, |parent| {
+        let cb_w = tree.boxes[root].parent().map_or(tree.viewport.0, |parent| {
             let [_, br, _, bl] = laid.border[parent];
             (laid.size[parent][0] - bl - br).max(0.)
         });
@@ -596,7 +604,7 @@ fn resolve_subgrids(tree: &mut BoxTree) -> bool {
         if subgrid == [false; 2] {
             continue;
         }
-        let Some(parent) = tree.boxes[index].parent else {
+        let Some(parent) = tree.boxes[index].parent() else {
             continue;
         };
         if !matches!(
@@ -711,7 +719,7 @@ fn subgrid_slice_range(line: &taffy::Line<GridPlacement<String>>, total: usize) 
 fn resolve_multicol(tree: &mut BoxTree, laid: &Laid) -> bool {
     let mut changed = false;
     for index in 0..tree.boxes.len() {
-        let Some(mc) = tree.boxes[index].props.multicol else {
+        let Some(mc) = tree.boxes[index].props.multicol() else {
             continue;
         };
         let [_, br, _, bl] = laid.border[index];
@@ -736,10 +744,10 @@ fn resolve_multicol(tree: &mut BoxTree, laid: &Laid) -> bool {
             }
             (None, None) => continue,
         };
-        let flow_children = tree.boxes[index]
-            .children
+        let flow_children = tree
+            .children(index)
             .iter()
-            .filter(|&&c| !tree.boxes[c].props.position.is_out_of_flow())
+            .filter(|&&c| !tree.boxes[c as usize].props.position.is_out_of_flow())
             .count();
         let rows = flow_children.div_ceil(cols).max(1);
         let taffy_node = tree.boxes[index].taffy;
@@ -838,7 +846,7 @@ fn resolve_anchor_positions(tree: &mut BoxTree, laid: &Laid) -> bool {
     let mut anchors: HashMap<String, Rect> = HashMap::new();
     let mut targets: Vec<usize> = Vec::new();
     for (i, node) in tree.boxes.iter().enumerate() {
-        let Some(spec) = node.props.anchor.as_deref() else {
+        let Some(spec) = node.props.anchor() else {
             continue;
         };
         if let Some(name) = &spec.anchor_name {
@@ -854,10 +862,10 @@ fn resolve_anchor_positions(tree: &mut BoxTree, laid: &Laid) -> bool {
     }
     let mut changed = false;
     for index in targets {
-        let Some(spec) = tree.boxes[index].props.anchor.clone() else {
+        let Some(spec) = tree.boxes[index].props.anchor().cloned() else {
             continue;
         };
-        let cb = match tree.boxes[index].parent {
+        let cb = match tree.boxes[index].parent() {
             None => Rect::new(0., 0., tree.viewport.0, tree.viewport.1),
             Some(parent) => {
                 let ([bt, _, _, bl], [cw, ch]) = (laid.border[parent], laid.client(parent));
@@ -897,7 +905,7 @@ fn resolve_abs_vertical_auto_margins(tree: &mut BoxTree, laid: &Laid) -> bool {
     for (index, node) in tree.boxes.iter().enumerate() {
         if !node.props.position.is_out_of_flow()
             || node
-                .parent
+                .parent()
                 .is_some_and(|p| tree.boxes[p].props.display.is_flex_or_grid())
         {
             continue;
@@ -911,7 +919,7 @@ fn resolve_abs_vertical_auto_margins(tree: &mut BoxTree, laid: &Laid) -> bool {
         {
             continue;
         }
-        let (cb_w, cb_h) = node.parent.map_or(tree.viewport, |parent| {
+        let (cb_w, cb_h) = node.parent().map_or(tree.viewport, |parent| {
             let [bt, br, bb, bl] = laid.border[parent];
             (
                 (laid.size[parent][0] - bl - br).max(0.),
@@ -978,7 +986,7 @@ fn scale_ratio_heights(tree: &mut BoxTree, laid: &Laid) -> bool {
             Follow::Width(ratio) => [content[1] * ratio, content[1]],
             Follow::Natural(size) => {
                 // A percentage limit is of the content width of the block the picture is in.
-                let basis = node.parent.map(|parent| {
+                let basis = node.parent().map(|parent| {
                     let [_, right, _, left] = laid.border[parent];
                     let [_, pad_right, _, pad_left] = laid.padding[parent];
                     (laid.size[parent][0] - left - right - pad_left - pad_right).max(0.)
@@ -1094,7 +1102,7 @@ fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
     let mut moved = false;
     for index in 0..tree.boxes.len() {
         let node = &tree.boxes[index];
-        let (Some(ghost), Some(flat)) = (node.ghost, node.flat_parent) else {
+        let (Some(ghost), Some(flat)) = (node.ghost(), node.flat_parent()) else {
             continue;
         };
         let Ok(stand_in) = tree.taffy.layout(ghost) else {
@@ -1109,7 +1117,7 @@ fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
             laid.origin[flat][0] + location.x,
             laid.origin[flat][1] + location.y,
         ];
-        let pad_origin = node.parent.map_or([0.; 2], |parent| {
+        let pad_origin = node.parent().map_or([0.; 2], |parent| {
             [
                 laid.origin[parent][0] + laid.border[parent][3],
                 laid.origin[parent][1] + laid.border[parent][0],
@@ -1136,7 +1144,7 @@ pub(crate) fn counted_boxes(tree: &BoxTree) -> Vec<usize> {
     let mut counts = vec![true; tree.boxes.len()];
     let mut counted = Vec::new();
     for (index, node) in tree.boxes.iter().enumerate() {
-        let inherited = node.parent.is_none_or(|parent| {
+        let inherited = node.parent().is_none_or(|parent| {
             counts[parent] && (!tree.boxes[parent].props.clips() || Some(parent) == tree.html)
         });
         counts[index] = inherited && node.props.position != Position::Fixed;

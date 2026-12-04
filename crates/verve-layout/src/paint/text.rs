@@ -10,7 +10,7 @@ use verve_dom::{NodeId, Rect};
 
 use super::{Effect, Painter};
 use crate::controls::{self, ControlKind, ControlLook, shifted};
-use crate::display_list::{Border, DecorationKind, Fill, PaintItem, Rgba};
+use crate::display_list::{Border, BoxItem, ControlItem, DecorationKind, Fill, PaintItem, Rgba};
 use crate::inline::{Fragment, LineBox, SpanBox, SpanPaint, TextFragment};
 use crate::measure::{Glyphs, TextMeasurer};
 use crate::place::{Around, clips_in_frame, padding_box};
@@ -52,7 +52,7 @@ impl Painter<'_> {
         };
         let node = &tree.boxes[index];
         let owner = if node.anonymous {
-            node.parent.unwrap_or(index)
+            node.parent().unwrap_or(index)
         } else {
             index
         };
@@ -75,6 +75,7 @@ impl Painter<'_> {
             let fills = owner_paint.fills(
                 [owner_rect.width, owner_rect.height],
                 self.laid.padding[owner],
+                self.tree.viewport,
                 &mut self.rasters,
             );
             (!fills.is_empty()).then_some((owner_rect, fills))
@@ -135,7 +136,7 @@ impl Painter<'_> {
         let tree = self.tree;
         let node = &tree.boxes[index];
         let owner = if node.anonymous {
-            node.parent.unwrap_or(index)
+            node.parent().unwrap_or(index)
         } else {
             index
         };
@@ -154,7 +155,7 @@ impl Painter<'_> {
             let owned = self.wanted(&around);
             self.enter(&owned);
         }
-        self.items.push(PaintItem::Control {
+        self.items.push(PaintItem::Control(Box::new(ControlItem {
             node: caret.node,
             bounds: rect,
             kind: ControlKind::TextField {
@@ -169,7 +170,7 @@ impl Painter<'_> {
                 caret: caret.color,
                 disabled: false,
             },
-        });
+        })));
     }
 
     /// What the content of box `index` is painted inside: what the box itself is, and its own
@@ -209,20 +210,21 @@ impl Painter<'_> {
         if bounds.width <= 0. || bounds.height <= 0. {
             return;
         }
-        self.items.push(PaintItem::Box {
+        self.items.push(PaintItem::Box(Box::new(BoxItem {
             node: 0,
             bounds,
             radii: [0.; 4],
             radii_y: None,
             background: vec![Fill::Color(SELECTION)],
+            background_blend: Vec::new(),
             border: Border::NONE,
             shadows: Vec::new(),
-        });
+        })));
     }
 
     /// One piece of text: its shadow, its glyphs, then the lines drawn through it.
     fn glyphs(&mut self, text: &TextFragment, origin: [f32; 2]) {
-        if let Some(bullet) = text.bullet {
+        if let Some(bullet) = text.bullet() {
             // The bullet of an `inside` list marker is a dot, not glyphs.
             let x = bullet.inside_at(origin[0] + text.x, text.width);
             self.items.extend(bullet.items(
@@ -240,7 +242,7 @@ impl Painter<'_> {
         let glyphs = &text.glyphs;
         if !text.paint.shadows.is_empty() {
             // A shadow is the text's shape in one colour: an emoji has none of its own.
-            let shaped: Glyphs = if glyphs.iter().any(|glyph| glyph.is_emoji) {
+            let shaped: Glyphs = if glyphs.has_emoji() {
                 glyphs.iter().filter(|glyph| !glyph.is_emoji).collect()
             } else {
                 glyphs.clone()
@@ -356,13 +358,14 @@ fn span_box(span: &SpanBox, paint: &SpanPaint, origin: [f32; 2]) -> PaintItem {
     } else {
         Vec::new()
     };
-    PaintItem::Box {
+    PaintItem::Box(Box::new(BoxItem {
         node: span.node,
         bounds: shifted(span.rect, origin),
         radii,
         radii_y: None,
         background,
+        background_blend: Vec::new(),
         border,
         shadows: Vec::new(),
-    }
+    }))
 }

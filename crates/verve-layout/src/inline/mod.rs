@@ -32,10 +32,10 @@ use crate::marker::Bullet;
 use crate::measure::{FontKey, Glyphs};
 
 /// The lines of one inline formatting context. Every position is in CSS pixels from the top left
-/// of the block's content box.
+/// of the block's content box (32 bytes).
 #[derive(Clone, Debug, PartialEq)]
 pub struct InlineLayout {
-    pub lines: Vec<LineBox>,
+    pub lines: Box<[LineBox]>,
     /// The height of the lines together: the content height of the block.
     pub height: f32,
     /// The distance from the top to the baseline of the first line, and of the last.
@@ -45,16 +45,16 @@ pub struct InlineLayout {
     pub width: f32,
 }
 
-/// One line.
+/// One line (56 bytes).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineBox {
     /// The line box: as wide as the block's content and as high as the line.
     pub rect: Rect,
     /// The baseline's distance from the top of the block's content.
     pub baseline: f32,
-    pub fragments: Vec<Fragment>,
+    pub fragments: Box<[Fragment]>,
     /// One border box for each inline element that has content on this line, outermost first.
-    pub spans: Vec<SpanBox>,
+    pub spans: Box<[SpanBox]>,
 }
 
 /// What a line holds.
@@ -68,6 +68,20 @@ pub enum Fragment {
     },
 }
 
+/// Cold per-fragment metadata allocated only when a fragment needs non-trivial mapping,
+/// explicit caret stops (e.g. `text-align: justify`, ligatures, reordered glyphs), or a list
+/// marker bullet.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FragmentExtras {
+    /// The bullet of an `inside` list marker, to be drawn where the fragment is: it has no glyphs.
+    pub bullet: Option<Bullet>,
+    /// Relative-byte to signed-delta runs for fragments whose source byte offset shifts internally
+    /// (collapsed spaces, expanded tabs, length-changing `text-transform`).
+    pub byte_map: Option<Box<[(u32, i32)]>>,
+    /// Explicit caret stops when they cannot be derived directly from `glyphs` + `range`.
+    pub stops: Option<Box<[Stop]>>,
+}
+
 /// Text on one line, in one font and style.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextFragment {
@@ -76,8 +90,9 @@ pub struct TextFragment {
     /// `verve_dom::dom::pseudo_node`), whose style is the text's own and whose source is the
     /// element the pointer is over.
     pub node: NodeId,
-    /// The bytes of the text node's text this covers (empty for generated text).
-    pub range: Range<usize>,
+    /// The bytes of the text node (or generated value string) this covers; `0..0` for markers
+    /// such as ellipses, trailing hyphens, and list bullets.
+    pub range: Range<u32>,
     /// The font and size the text was shaped in.
     pub font: FontKey,
     pub size: f32,
@@ -90,14 +105,73 @@ pub struct TextFragment {
     /// The baseline's distance from the top of the block's content.
     pub baseline: f32,
     pub paint: Arc<TextPaint>,
-    /// Where a caret can stand: the byte of the text node and the x from the fragment's left edge,
-    /// each character in turn, then the end.
-    pub stops: Stops,
     pub generated: bool,
     /// The text cannot be selected.
     pub select_none: bool,
-    /// The bullet of an `inside` list marker, to be drawn where the fragment is: it has no glyphs.
-    pub bullet: Option<Bullet>,
+    /// Synthesized layout marker (ellipsis, soft-hyphen dash, list bullet/strut) that does not
+    /// map back to source characters.
+    pub(crate) is_marker: bool,
+    /// Cold metadata (`bullet`, non-linear `byte_map`, fallback `stops`); `None` for 99%+ of
+    /// fragments.
+    pub(crate) extra: Option<Box<FragmentExtras>>,
+}
+
+impl TextFragment {
+    /// The bullet of an `inside` list marker, if this fragment is one.
+    pub fn bullet(&self) -> Option<Bullet> {
+        self.extra.as_deref().and_then(|e| e.bullet)
+    }
+
+    /// Whether this fragment is a synthesized marker (ellipsis, trailing hyphen, list bullet).
+    pub(crate) fn is_marker(&self) -> bool {
+        self.is_marker
+    }
+
+    /// Maps a glyph's fragment-relative processed byte to its source byte offset.
+    fn map_byte(&self, rel_byte: u32) -> u32 {
+        if let Some(runs) = self.extra.as_deref().and_then(|e| e.byte_map.as_deref()) {
+            let idx = runs
+                .partition_point(|&(start, _)| start <= rel_byte)
+                .saturating_sub(1);
+            rel_byte.wrapping_add_signed(runs[idx].1)
+        } else {
+            self.range.start.wrapping_add(rel_byte)
+        }
+    }
+
+    /// Caret stops along this fragment: each character boundary in order, followed by the end.
+    /// Computed on demand from `glyphs` without heap allocation for ordinary text.
+    pub fn stops(&self) -> StopsIter<'_> {
+        if let Some(stops) = self.extra.as_deref().and_then(|e| e.stops.as_deref()) {
+            StopsIter::Slice(stops.iter())
+        } else {
+            StopsIter::FromGlyphs {
+                fragment: self,
+                lo: 0,
+                hi: self.glyphs.len(),
+                end_emitted: false,
+            }
+        }
+    }
+
+    /// The first caret stop of this fragment, in O(1).
+    pub fn first_stop(&self) -> Option<Stop> {
+        self.stops().next()
+    }
+
+    /// The last caret stop of this fragment, in O(1).
+    pub fn last_stop(&self) -> Option<Stop> {
+        self.stops().next_back()
+    }
+
+    /// Number of caret stops in this fragment.
+    pub fn stops_len(&self) -> usize {
+        if let Some(stops) = self.extra.as_deref().and_then(|e| e.stops.as_deref()) {
+            stops.len()
+        } else {
+            self.stops().count()
+        }
+    }
 }
 
 /// A caret position in a text fragment.
@@ -107,93 +181,88 @@ pub struct Stop {
     pub x: f32,
 }
 
-/// Where a caret can stand along a run of text: at each character boundary, its x along the run
-/// (letter and word spacing added) and the byte of the text node it stands before. One more than
-/// there are characters.
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct Carets {
-    pub x: Vec<f32>,
-    pub bytes: Vec<u32>,
+/// Zero-allocation double-ended iterator over a [`TextFragment`]'s caret [`Stop`]s.
+pub enum StopsIter<'a> {
+    Slice(std::slice::Iter<'a, Stop>),
+    FromGlyphs {
+        fragment: &'a TextFragment,
+        lo: usize,
+        hi: usize,
+        end_emitted: bool,
+    },
 }
 
-/// The caret positions of a fragment: the part of its text's [`Carets`] that the fragment holds,
-/// read from the fragment's left edge. Shared with the text instead of copied for each line.
-#[derive(Clone, Debug)]
-pub struct Stops {
-    carets: Arc<Carets>,
-    from: u32,
-    to: u32,
-    /// Added to each x.
-    dx: f32,
-}
+impl Iterator for StopsIter<'_> {
+    type Item = Stop;
 
-impl Stops {
-    /// The boundaries `range` of `carets`, moved by `dx`.
-    pub(crate) fn part(carets: &Arc<Carets>, range: Range<usize>, dx: f32) -> Self {
-        Self {
-            carets: Arc::clone(carets),
-            from: range.start as u32,
-            to: range.end as u32,
-            dx,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        (self.to - self.from) as usize
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.to == self.from
-    }
-
-    pub fn get(&self, at: usize) -> Option<Stop> {
-        let index = self.from as usize + at;
-        (index < self.to as usize).then(|| Stop {
-            byte: self.carets.bytes[index],
-            x: self.carets.x[index] + self.dx,
-        })
-    }
-
-    pub fn first(&self) -> Option<Stop> {
-        self.get(0)
-    }
-
-    pub fn last(&self) -> Option<Stop> {
-        self.len().checked_sub(1).and_then(|at| self.get(at))
-    }
-
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = Stop> + ExactSizeIterator + '_ {
-        (0..self.len()).map(|at| {
-            let index = self.from as usize + at;
-            Stop {
-                byte: self.carets.bytes[index],
-                x: self.carets.x[index] + self.dx,
+    fn next(&mut self) -> Option<Stop> {
+        match self {
+            Self::Slice(iter) => iter.next().copied(),
+            Self::FromGlyphs {
+                fragment,
+                lo,
+                hi,
+                end_emitted,
+            } => {
+                if *lo < *hi {
+                    let byte = fragment.glyphs.byte_at(*lo);
+                    let x = fragment.glyphs.x_at(*lo);
+                    *lo += 1;
+                    while *lo < *hi && fragment.glyphs.byte_at(*lo) == byte {
+                        *lo += 1;
+                    }
+                    Some(Stop {
+                        byte: fragment.map_byte(byte),
+                        x,
+                    })
+                } else if !*end_emitted {
+                    *end_emitted = true;
+                    Some(Stop {
+                        byte: fragment.range.end,
+                        x: fragment.width,
+                    })
+                } else {
+                    None
+                }
             }
-        })
-    }
-}
-
-impl FromIterator<Stop> for Stops {
-    fn from_iter<I: IntoIterator<Item = Stop>>(stops: I) -> Self {
-        let (x, bytes) = stops.into_iter().map(|stop| (stop.x, stop.byte)).unzip();
-        let carets = Arc::new(Carets { x, bytes });
-        let to = carets.x.len() as u32;
-        Self {
-            carets,
-            from: 0,
-            to,
-            dx: 0.,
         }
     }
 }
 
-/// The same stops: by pointer first, as the lines are compared with the ones before them.
-impl PartialEq for Stops {
-    fn eq(&self, other: &Self) -> bool {
-        let same = Arc::ptr_eq(&self.carets, &other.carets)
-            && (self.from, self.to) == (other.from, other.to)
-            && self.dx.to_bits() == other.dx.to_bits();
-        same || (self.len() == other.len() && self.iter().eq(other.iter()))
+impl DoubleEndedIterator for StopsIter<'_> {
+    fn next_back(&mut self) -> Option<Stop> {
+        match self {
+            Self::Slice(iter) => iter.next_back().copied(),
+            Self::FromGlyphs {
+                fragment,
+                lo,
+                hi,
+                end_emitted,
+            } => {
+                if !*end_emitted {
+                    *end_emitted = true;
+                    return Some(Stop {
+                        byte: fragment.range.end,
+                        x: fragment.width,
+                    });
+                }
+                if *lo < *hi {
+                    let byte = fragment.glyphs.byte_at(*hi - 1);
+                    let mut start = *hi - 1;
+                    while start > *lo && fragment.glyphs.byte_at(start - 1) == byte {
+                        start -= 1;
+                    }
+                    let x = fragment.glyphs.x_at(start);
+                    *hi = start;
+                    Some(Stop {
+                        byte: fragment.map_byte(byte),
+                        x,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -208,4 +277,17 @@ pub struct SpanBox {
     pub ends: bool,
     /// The element's own background and border, if it has any.
     pub paint: Option<Arc<SpanPaint>>,
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn inline_layout_types_stay_compact() {
+        assert!(std::mem::size_of::<InlineLayout>() <= 32);
+        assert!(std::mem::size_of::<LineBox>() <= 56);
+        assert!(std::mem::size_of::<TextFragment>() <= 80);
+        assert!(std::mem::size_of::<Fragment>() <= 80);
+    }
 }

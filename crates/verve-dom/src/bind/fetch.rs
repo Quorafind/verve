@@ -1,8 +1,11 @@
 //! DOM 地址解析与传输分离；真正的请求仍经过安装前的 Verve fetch 和权限链。
 
-use boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
+use boa_engine::{
+    Context, JsObject, JsResult, JsValue, js_string, object::builtins::JsProxyBuilder,
+    property::Attribute,
+};
 use boa_gc::{Finalize, Trace};
-use verve::native::{self, arg, closure, get, js_text, text_of, type_error};
+use verve::native::{self, arg, closure, get, js_text, list_of, text_of, type_error};
 
 use crate::state::shared;
 
@@ -26,7 +29,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     let original = original
         .as_callable()
         .ok_or_else(|| type_error("DOM requires the runtime's fetch"))?;
-    let request = global.get(js_string!("Request"), context)?;
+    let request = install_request_proxy(context)?;
     // The page loads its own subresources through this one, whatever it makes of `window.fetch`.
     shared(context).borrow_mut().load.original_fetch = Some(original.clone().into());
     shared(context).borrow_mut().load.original_response_url = response_url_getter(context);
@@ -46,6 +49,47 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     let xhr = closure(context, "fetch", 0, page_fetch, xhr);
     shared(context).borrow_mut().load.dom_xhr_fetch = Some(xhr.into());
     Ok(())
+}
+
+/// Wraps `globalThis.Request` so relative URLs (e.g. `new Request('/models/foo.glb')`) resolve
+/// against the document's `base_url` before constructing Verve's native `Request`.
+fn install_request_proxy(context: &mut Context) -> JsResult<JsValue> {
+    let original = context
+        .global_object()
+        .get(js_string!("Request"), context)?;
+    let Some(original_obj) = original.as_object() else {
+        return Ok(original);
+    };
+    let proxy = JsProxyBuilder::new(original_obj)
+        .construct(|_, args, cx| {
+            let target_val = arg(args, 0);
+            let target = target_val
+                .as_object()
+                .ok_or_else(|| type_error("no Request"))?;
+            let mut given = list_of(&arg(args, 1), cx)?;
+            let new_target = arg(args, 2);
+            if let Some(first) = given.first() {
+                let is_request = first.is_object() && first.instance_of(&target_val, cx)?;
+                if !is_request {
+                    let address = text_of(first, cx)?;
+                    let resolved =
+                        shared(cx).borrow().base_url().join(&address).map_err(|_| {
+                            type_error(format!("Failed to parse URL from {address}"))
+                        })?;
+                    given[0] = js_text(resolved.as_str());
+                }
+            }
+            let made = target.construct(&given, new_target.as_object().as_ref(), cx)?;
+            Ok(made.into())
+        })
+        .build(context)?;
+    let value: JsValue = JsObject::from(proxy).into();
+    context.register_global_property(
+        js_string!("Request"),
+        value.clone(),
+        Attribute::WRITABLE | Attribute::CONFIGURABLE,
+    )?;
+    Ok(value)
 }
 
 /// What the page's `fetch` (and the `XMLHttpRequest` that asks through its twin) keeps.

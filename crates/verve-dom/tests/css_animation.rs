@@ -1046,3 +1046,27 @@ fn a_hover_transition_runs_on_the_pages_own_clock_with_no_frame_loop() {
         assert_eq!(page.eval("ended.join()"), "end");
     });
 }
+
+#[test]
+fn animation_start_time_id_effect_and_timeline_are_writable() {
+    on_page(|| {
+        let mut page = page_with("", "");
+        let out = page.eval(
+            "'use strict';
+             const a = box.animate([{ opacity: '0' }, { opacity: '1' }], { duration: 1000, id: 'fade' });
+             const initialId = a.id;
+             a.id = 'fade2';
+             a.startTime = 50;
+             const st = a.startTime;
+             a.effect = { custom: 1 };
+             const eff = a.effect && a.effect.custom;
+             const hasTimeline = a.timeline !== null && typeof a.timeline.currentTime === 'number';
+             a.timeline = null;
+             const tlAfter = a.timeline;
+             a.startTime = null;
+             const stNull = a.startTime === null && a.playState === 'paused';
+             [initialId, a.id, st, eff, hasTimeline, tlAfter === null, stNull].join(',');",
+        );
+        assert_eq!(out, "fade,fade2,50,1,true,true,true");
+    });
+}

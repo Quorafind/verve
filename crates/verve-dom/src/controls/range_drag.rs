@@ -91,8 +91,8 @@ impl Dom {
         let (min, max, _) = self.range_limits(id);
         let node = self.get(id);
         let typed = node
-            .filter(|n| n.dirty_value)
-            .and_then(|n| n.draft.as_ref())
+            .filter(|n| n.dirty_value())
+            .and_then(|n| n.draft())
             .map(|draft| draft.text().to_owned());
         let wanted = typed
             .or_else(|| node.and_then(|n| n.attr("value")).map(str::to_owned))

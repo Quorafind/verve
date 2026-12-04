@@ -67,7 +67,7 @@ fn text_is_painted_over_the_background_of_its_block_and_of_the_block_after() {
             .items
             .iter()
             .filter_map(|item| match item {
-                PaintItem::Box { .. } => Some("box"),
+                PaintItem::Box(_) => Some("box"),
                 PaintItem::Glyphs { .. } => Some("glyphs"),
                 _ => None,
             })
@@ -84,19 +84,13 @@ fn an_inline_element_has_a_box_for_its_background_and_border() {
             r#"<div>ab <span id="s" style="background:#ff0;border:1px solid #000;padding:0 2px">cd</span></div>"#,
         );
         let items = page.items_of("s");
-        let Some(PaintItem::Box {
-            bounds,
-            background,
-            border,
-            ..
-        }) = items.first()
-        else {
+        let Some(PaintItem::Box(b)) = items.first() else {
             panic!("a box for the span, got {items:?}");
         };
         // "ab " is 15 wide; the border and the padding add 3 on each side of the 10 of "cd".
-        assert_eq!((bounds.x, bounds.width), (15., 16.));
-        assert_eq!(background, &vec![Fill::Color([1., 1., 0., 1.])]);
-        assert_eq!(border.widths, [1.; 4]);
+        assert_eq!((b.bounds.x, b.bounds.width), (15., 16.));
+        assert_eq!(&b.background, &vec![Fill::Color([1., 1., 0., 1.])]);
+        assert_eq!(b.border.widths, [1.; 4]);
     });
 }
 
@@ -109,7 +103,7 @@ fn an_inline_element_over_two_lines_keeps_its_border_on_the_outer_sides() {
         let boxes = page.items_of("s");
         assert_eq!(boxes.len(), 2, "one box on each line, got {boxes:?}");
         let sides = |item: &PaintItem| match item {
-            PaintItem::Box { border, .. } => (border.widths[3], border.widths[1]),
+            PaintItem::Box(b) => (b.border.widths[3], b.border.widths[1]),
             _ => panic!("a box"),
         };
         assert_eq!(sides(&boxes[0]), (1., 0.));
@@ -158,15 +152,15 @@ fn a_selection_fills_the_height_of_the_line() {
             .list()
             .items
             .iter()
-            .filter(|item| matches!(item, PaintItem::Box { node: 0, .. }))
+            .filter(|item| matches!(item, PaintItem::Box(b) if b.node == 0))
             .cloned()
             .collect();
-        let [PaintItem::Box { bounds, .. }] = boxes.as_slice() else {
+        let [PaintItem::Box(b)] = boxes.as_slice() else {
             panic!("one selection box, got {boxes:?}");
         };
         // Two characters of 5, the whole 20 high line, not the 10 high font.
         assert_eq!(
-            (bounds.x, bounds.y, bounds.width, bounds.height),
+            (b.bounds.x, b.bounds.y, b.bounds.width, b.bounds.height),
             (5., 0., 10., 20.)
         );
         // The same selection again changes nothing, and none takes the box away.
@@ -177,7 +171,7 @@ fn a_selection_fills_the_height_of_the_line() {
                 .list()
                 .items
                 .iter()
-                .any(|item| matches!(item, PaintItem::Box { node: 0, .. }))
+                .any(|item| matches!(item, PaintItem::Box(b) if b.node == 0))
         );
     });
 }
@@ -226,7 +220,7 @@ fn a_spans_box_comes_before_its_text_and_lines_go_under_or_over_it() {
             .items
             .iter()
             .filter_map(|item| match item {
-                PaintItem::Box { .. } => Some("box".to_owned()),
+                PaintItem::Box(_) => Some("box".to_owned()),
                 PaintItem::Glyphs { .. } => Some("glyphs".to_owned()),
                 PaintItem::Decoration { kind, .. } => Some(format!("{kind:?}")),
                 _ => None,

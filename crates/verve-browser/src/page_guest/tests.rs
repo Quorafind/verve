@@ -700,12 +700,11 @@ fn media_controls_answer_where_they_are_drawn_on_a_padded_bordered_video() {
         .items
         .iter()
         .find_map(|item| match item {
-            verve_layout::PaintItem::Control {
-                node,
-                bounds,
-                kind: verve_layout::ControlKind::MediaBar(_),
-                ..
-            } => Some((*node, *bounds)),
+            verve_layout::PaintItem::Control(ctrl)
+                if matches!(ctrl.kind, verve_layout::ControlKind::MediaBar(_)) =>
+            {
+                Some((ctrl.node, ctrl.bounds))
+            }
             _ => None,
         })
         .expect("the controls are drawn");
@@ -723,4 +722,100 @@ fn media_controls_answer_where_they_are_drawn_on_a_padded_bordered_video() {
         .expect("f64");
     assert!((6.0..=8.0).contains(&t), "seeked to {t}");
     assert_eq!(guest.eval_string("v.paused").as_deref(), Ok("true"));
+}
+
+fn start_delayed_css_server() -> (String, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stylesheet test server");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("local addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body) = if path == "/news.css" {
+                        std::thread::sleep(Duration::from_millis(160));
+                        (
+                            "text/css; charset=utf-8",
+                            "body{font-family:Verdana,sans-serif;font-size:10pt} a:link{color:#000000;text-decoration:none}",
+                        )
+                    } else {
+                        (
+                            "text/html; charset=utf-8",
+                            "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/news.css\"><title>HN Ready</title></head><body><a id=\"lnk\" href=\"/news\">Hacker News</a><a href=\"/h\"><font id=\"f\" size=\"-2\" color=\"#AFAFAF\">help</font></a></body></html>",
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), stop)
+}
+
+#[test]
+fn blocking_head_stylesheet_holds_fouc_and_applies_link_and_font_styles() {
+    let (base, stop) = start_delayed_css_server();
+    let mut tab = TabSession::new(TabInit {
+        id: 77,
+        url: format!("{base}/"),
+        viewport: (800., 600., 1.),
+        dark: false,
+        visible: true,
+        measurer: Arc::new(HeadlessMeasurer),
+        cookies: BrowserCookies::new(),
+        wake: Arc::new(|| {}),
+    });
+    let start = Instant::now();
+    let mut saw_fouc_blue_link = false;
+    while start.elapsed() < Duration::from_secs(5) {
+        let (view, _) = tab.poll();
+        if let Some(v) = view
+            && let Some(list) = v.display_list
+        {
+            for item in list.items.iter() {
+                if let verve_layout::PaintItem::Glyphs { color, .. } = item
+                    && color[2] > 0.8
+                    && color[0] < 0.1
+                {
+                    saw_fouc_blue_link = true;
+                }
+            }
+        }
+        if !tab.is_loading() && tab.title() == "HN Ready" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !saw_fouc_blue_link,
+        "must not publish unstyled blue link FOUC"
+    );
+    assert_eq!(tab.title(), "HN Ready");
+    let styles = tab
+        .eval_blocking(
+            "const a=getComputedStyle(document.getElementById('lnk')); const f=getComputedStyle(document.getElementById('f')); [a.color, a.textDecoration, f.color, f.fontSize].join('|')".into(),
+            Duration::from_secs(2),
+        )
+        .expect("eval styles");
+    assert_eq!(styles, "rgb(0, 0, 0)|none|rgb(175, 175, 175)|10px");
+    stop.store(true, Ordering::Relaxed);
 }

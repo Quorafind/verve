@@ -15,7 +15,8 @@
 use boa_engine::{
     Context, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string,
     object::FunctionObjectBuilder,
-    property::{Attribute, PropertyDescriptor},
+    object::builtins::JsProxyBuilder,
+    property::{Attribute, PropertyDescriptor, PropertyKey},
 };
 use verve::native::{
     self, arg, arg_text, function, get, hidden, illegal_constructor, js_text, list_of, text_of,
@@ -39,36 +40,124 @@ pub use dom_geometry::{identity_matrix, make_rect, new_point};
 
 pub use super::attr::attr_object;
 
-/// `element.attributes`: an array of `Attr`s with a named node map's methods, each also under
-/// its name, as `attributes.href`.
+/// `element.attributes`: a live `[SameObject]` `NamedNodeMap` proxy over the element's attributes,
+/// supporting indexed access (`attributes[0]`), `length`, named lookup (`attributes.href`), and
+/// iteration while reflecting mutations immediately (e.g. `removeAttributeNode` loops).
 pub fn attributes(this: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     let id = node_of(this)?;
-    let pairs = read_dom(context, |dom| dom.attributes(id));
-    let mut items = Vec::new();
-    for (name, value) in &pairs {
-        items.push(attr_object(
-            context,
-            this,
-            name,
-            value,
-            &JsValue::undefined(),
-        )?);
+    super::live::same_object(this, "__attributes", context, |cx| {
+        let target = native_instance(cx, "NamedNodeMap", Kind::Plain, id);
+        hidden(&target, js_string!("__owner"), wrap(cx, id), cx)?;
+        let proxy = JsProxyBuilder::new(target)
+            .get(attr_map_get)
+            .has(attr_map_has)
+            .own_keys(attr_map_own_keys)
+            .get_own_property_descriptor(attr_map_get_own_descriptor)
+            .build(cx)?;
+        Ok(JsObject::from(proxy).into())
+    })
+}
+
+fn attr_map_id(target: &JsValue) -> NodeId {
+    handle_of(target, Kind::Plain).unwrap_or_default()
+}
+
+fn attr_map_index(key: &PropertyKey) -> Option<usize> {
+    match key {
+        PropertyKey::Index(i) => Some(i.get() as usize),
+        _ => None,
     }
-    let list = native::array(context, items.clone());
-    if let Some(object) = list.as_object() {
-        let prototype = crate::state::class_prototype(context, "NamedNodeMap");
-        object.set_prototype(Some(prototype));
-        hidden(&object, js_string!("__owner"), this.clone(), context)?;
-        for ((name, _), attr) in pairs.iter().zip(items) {
-            if name.parse::<u32>().is_ok()
-                || object.has_own_property(JsString::from(name.as_str()), context)?
-            {
-                continue;
-            }
-            hidden(&object, JsString::from(name.as_str()), attr, context)?;
+}
+
+fn attr_map_get(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let target_val = arg(args, 0);
+    let target = target_val.as_object().expect("a proxy's target");
+    let key = arg(args, 1).to_property_key(cx)?;
+    let id = attr_map_id(&target_val);
+    if let Some(at) = attr_map_index(&key) {
+        let pairs = read_dom(cx, |dom| dom.attributes(id));
+        let Some((name, value)) = pairs.get(at) else {
+            return Ok(JsValue::undefined());
+        };
+        let owner = wrap(cx, id);
+        return attr_object(cx, &owner, name, value, &JsValue::undefined());
+    }
+    if key == PropertyKey::from(js_string!("length")) {
+        let len = read_dom(cx, |dom| dom.attributes(id).len());
+        return Ok(len.into());
+    }
+    let found = target.get(key.clone(), cx)?;
+    if !found.is_undefined() {
+        return Ok(found);
+    }
+    if let PropertyKey::String(name) = &key {
+        let name_str = name.to_std_string_escaped();
+        let pairs = read_dom(cx, |dom| dom.attributes(id));
+        if let Some((attr_name, value)) = pairs
+            .iter()
+            .find(|(n, _)| n == &name_str || n.eq_ignore_ascii_case(&name_str))
+        {
+            let owner = wrap(cx, id);
+            return attr_object(cx, &owner, attr_name, value, &JsValue::undefined());
         }
     }
-    Ok(list)
+    Ok(JsValue::undefined())
+}
+
+fn attr_map_has(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let target_val = arg(args, 0);
+    let target = target_val.as_object().expect("a proxy's target");
+    let key = arg(args, 1).to_property_key(cx)?;
+    let id = attr_map_id(&target_val);
+    if let Some(at) = attr_map_index(&key) {
+        let len = read_dom(cx, |dom| dom.attributes(id).len());
+        return Ok((at < len).into());
+    }
+    if key == PropertyKey::from(js_string!("length")) || target.has_property(key.clone(), cx)? {
+        return Ok(true.into());
+    }
+    if let PropertyKey::String(name) = &key {
+        let name_str = name.to_std_string_escaped();
+        let has = read_dom(cx, |dom| {
+            dom.attributes(id)
+                .iter()
+                .any(|(n, _)| n == &name_str || n.eq_ignore_ascii_case(&name_str))
+        });
+        return Ok(has.into());
+    }
+    Ok(false.into())
+}
+
+fn attr_map_own_keys(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let id = attr_map_id(&arg(args, 0));
+    let len = read_dom(cx, |dom| dom.attributes(id).len());
+    let keys: Vec<JsValue> = (0..len).map(|i| js_text(&i.to_string())).collect();
+    Ok(native::array(cx, keys))
+}
+
+fn attr_map_get_own_descriptor(
+    _: &JsValue,
+    args: &[JsValue],
+    cx: &mut Context,
+) -> JsResult<JsValue> {
+    let target_val = arg(args, 0);
+    let key = arg(args, 1).to_property_key(cx)?;
+    let Some(at) = attr_map_index(&key) else {
+        return Ok(JsValue::undefined());
+    };
+    let id = attr_map_id(&target_val);
+    let pairs = read_dom(cx, |dom| dom.attributes(id));
+    let Some((name, value)) = pairs.get(at) else {
+        return Ok(JsValue::undefined());
+    };
+    let owner = wrap(cx, id);
+    let attr = attr_object(cx, &owner, name, value, &JsValue::undefined())?;
+    let descriptor = native::object(cx);
+    set(&descriptor, "value", attr, cx)?;
+    set(&descriptor, "writable", false, cx)?;
+    set(&descriptor, "enumerable", true, cx)?;
+    set(&descriptor, "configurable", true, cx)?;
+    Ok(descriptor.into())
 }
 
 const NAMED_NODE_MAP_METHODS: &[Method] = &[
@@ -86,10 +175,14 @@ const NAMED_NODE_MAP_METHODS: &[Method] = &[
     }),
     ("getNamedItem", 1, |this, args, cx| {
         let name = arg_text(args, 0, cx)?;
-        for attr in list_of(this, cx)? {
-            if text_of(&get(&attr, "name", cx)?, cx)?.eq_ignore_ascii_case(&name) {
-                return Ok(attr);
-            }
+        let owner = get(this, "__owner", cx)?;
+        let id = node_of(&owner)?;
+        let pairs = read_dom(cx, |dom| dom.attributes(id));
+        if let Some((attr_name, value)) = pairs
+            .iter()
+            .find(|(n, _)| n == &name || n.eq_ignore_ascii_case(&name))
+        {
+            return attr_object(cx, &owner, attr_name, value, &JsValue::undefined());
         }
         Ok(JsValue::null())
     }),
@@ -102,11 +195,7 @@ const NAMED_NODE_MAP_METHODS: &[Method] = &[
     }),
     ("setNamedItem", 1, |this, args, cx| {
         let owner = get(this, "__owner", cx)?;
-        let attr = arg(args, 0);
-        let name = get(&attr, "name", cx)?;
-        let value = get(&attr, "value", cx)?;
-        super::call_method(&owner, "setAttribute", &[name, value], cx)?;
-        Ok(JsValue::null())
+        super::call_method(&owner, "setAttributeNode", &[arg(args, 0)], cx)
     }),
 ];
 
@@ -132,10 +221,22 @@ const ATTRIBUTE_METHODS: &[Method] = &[
         }
     }),
     ("setAttributeNode", 1, |this, args, cx| {
+        let id = node_of(this)?;
         let attr = arg(args, 0);
         let name = get(&attr, "name", cx)?;
+        let name_str = text_of(&name, cx)?;
         let value = get(&attr, "value", cx)?;
         super::call_method(this, "setAttribute", &[name, value], cx)?;
+        if let Some(obj) = attr.as_object() {
+            let serial = with_dom(cx, |dom| dom.attr_number(id, &name_str));
+            if let Some(mut handle) = obj.downcast_mut::<super::Handle>()
+                && handle.kind == Kind::Attr
+            {
+                handle.id = id;
+                handle.serial = serial;
+            }
+            let _ = obj.set(js_string!("ownerElement"), this.clone(), false, cx);
+        }
         Ok(JsValue::null())
     }),
     ("removeAttributeNode", 1, super::attr::remove_attribute_node),

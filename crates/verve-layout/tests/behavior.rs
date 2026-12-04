@@ -23,7 +23,7 @@ fn page(html: &str) -> Laid {
 fn boxes_of(page: &Laid, id: &str) -> Vec<PaintItem> {
     page.items_of(id)
         .into_iter()
-        .filter(|item| matches!(item, PaintItem::Box { .. }))
+        .filter(|item| matches!(item, PaintItem::Box(_)))
         .collect()
 }
 
@@ -75,29 +75,19 @@ fn a_box_paints_its_background_border_radius_and_shadow() {
                 border-radius:10px;box-shadow:0 2px 4px rgba(0,0,0,.5)"></div>"##,
         );
         let items = boxes_of(&page, "b");
-        let [
-            PaintItem::Box {
-                bounds,
-                radii,
-                background,
-                border,
-                shadows,
-                ..
-            },
-        ] = items.as_slice()
-        else {
+        let [PaintItem::Box(b)] = items.as_slice() else {
             panic!("one box item, got {items:?}");
         };
-        assert_eq!(*bounds, Rect::new(0., 0., 104., 54.));
-        assert_eq!(*radii, [10.; 4]);
-        assert_eq!(*background, vec![Fill::Color([1., 0., 0., 1.])]);
-        assert_eq!(border.widths, [2.; 4]);
-        assert_eq!(border.colors, [[0., 0., 1., 1.]; 4]);
-        assert_eq!(border.styles, [BorderLine::Solid; 4]);
-        assert_eq!(shadows.len(), 1);
-        assert_eq!(shadows[0].offset, [0., 2.]);
-        assert_eq!(shadows[0].blur, 4.);
-        assert_eq!(shadows[0].color, [0., 0., 0., 0.5]);
+        assert_eq!(b.bounds, Rect::new(0., 0., 104., 54.));
+        assert_eq!(b.radii, [10.; 4]);
+        assert_eq!(b.background, vec![Fill::Color([1., 0., 0., 1.])]);
+        assert_eq!(b.border.widths, [2.; 4]);
+        assert_eq!(b.border.colors, [[0., 0., 1., 1.]; 4]);
+        assert_eq!(b.border.styles, [BorderLine::Solid; 4]);
+        assert_eq!(b.shadows.len(), 1);
+        assert_eq!(b.shadows[0].offset, [0., 2.]);
+        assert_eq!(b.shadows[0].blur, 4.);
+        assert_eq!(b.shadows[0].color, [0., 0., 0., 0.5]);
     });
 }
 
@@ -110,21 +100,15 @@ fn the_canvas_takes_the_bodys_background_when_the_root_has_none() {
         );
         let body = page.snapshot.dom.body;
         let items = page.list().items.clone();
-        let Some(PaintItem::Box {
-            node,
-            bounds,
-            background,
-            ..
-        }) = items.first()
-        else {
+        let Some(PaintItem::Box(b)) = items.first() else {
             panic!("the first item is the canvas, got {:?}", items.first());
         };
-        assert_eq!(*node, body);
-        assert_eq!(*bounds, Rect::new(0., 0., 800., 600.));
-        assert_eq!(*background, vec![Fill::Color([0., 1., 0., 1.])]);
+        assert_eq!(b.node, body);
+        assert_eq!(b.bounds, Rect::new(0., 0., 800., 600.));
+        assert_eq!(b.background, vec![Fill::Color([0., 1., 0., 1.])]);
         let for_body = items
             .iter()
-            .filter(|item| matches!(item, PaintItem::Box { node, .. } if *node == body))
+            .filter(|item| matches!(item, PaintItem::Box(b) if b.node == body))
             .count();
         assert_eq!(for_body, 1, "the body does not paint the background again");
     });
@@ -140,12 +124,12 @@ fn overflow_hidden_clips_what_is_inside_it() {
         let items = page.list().items.clone();
         let own = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == page.node("p")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == page.node("p")),
         );
         let push = position_of(&items, |i| matches!(i, PaintItem::PushClip { .. }));
         let child = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == page.node("c")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == page.node("c")),
         );
         let pop = position_of(&items, |i| matches!(i, PaintItem::PopClip));
         assert!(own < push && push < child && child < pop, "{items:?}");
@@ -221,16 +205,16 @@ fn a_masked_box_and_its_descendants_are_in_a_mask_group() {
         let items = laid.list().items.clone();
         let own = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == laid.node("b")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == laid.node("b")),
         );
         let push = position_of(&items, |i| matches!(i, PaintItem::PushMask(_)));
         let masked = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == laid.node("m")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == laid.node("m")),
         );
         let inner = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == laid.node("mc")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == laid.node("mc")),
         );
         let pop = position_of(&items, |i| *i == PaintItem::PopMask);
         assert!(
@@ -291,11 +275,11 @@ fn opacity_groups_a_context_and_siblings_are_separate_groups() {
         let push = position_of(&items, |i| *i == PaintItem::PushOpacity(0.5));
         let own = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == page.node("o")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == page.node("o")),
         );
         let inner = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == page.node("oc")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == page.node("oc")),
         );
         let pop = position_of(&items, |i| *i == PaintItem::PopOpacity);
         assert!(push < own && own < inner && inner < pop, "{items:?}");
@@ -451,8 +435,8 @@ fn an_outline_waits_for_its_own_context_not_an_inner_one() {
         let items = page.list().items.clone();
         let pop = position_of(&items, |i| *i == PaintItem::PopOpacity);
         let outline = position_of(&items, |i| {
-            matches!(i, PaintItem::Box { node, bounds, .. }
-                if *node == page.node("ol") && bounds.x == -3.)
+            matches!(i, PaintItem::Box(b)
+                if b.node == page.node("ol") && b.bounds.x == -3.)
         });
         assert!(pop < outline, "the outline is outside the group: {items:?}");
     });
@@ -554,13 +538,13 @@ fn the_page_follows_a_document_that_changes_and_rests_when_it_does_not() {
 fn what_cannot_be_laid_out_is_counted_and_left_alone() {
     on_page(|| {
         let page = page(
-            r#"<div id="m" style="width:10cqw;height:10px"></div>
+            r#"<div id="m" style="width:anchor-size(width);height:10px"></div>
                <div id="r" style="transform:rotateX(10deg);width:20px;height:10px"></div>"#,
         );
         assert_eq!(
             page.rect("m")[2],
             800.,
-            "an unsupported container unit falls back to auto"
+            "an unsupported length function falls back to auto"
         );
         assert_eq!(page.rect("r"), [0., 10., 20., 10.]);
         assert!(page.engine.unsupported() >= 2);
@@ -575,7 +559,7 @@ fn gradients_the_shell_can_paint_stay_linear_and_the_rest_are_rasterised() {
                <div id="rad" style="width:100px;height:50px;background-image:radial-gradient(circle, red, blue)"></div>"#,
         );
         let fills = |id: &str| match boxes_of(&page, id).as_slice() {
-            [PaintItem::Box { background, .. }] => background.clone(),
+            [PaintItem::Box(b)] => b.background.clone(),
             other => panic!("{id}: {other:?}"),
         };
         assert_eq!(
@@ -606,12 +590,12 @@ fn an_outline_is_a_box_outside_the_border_box_that_takes_no_room() {
         assert_eq!(page.rect("ol"), [0., 0., 100., 50.]);
         assert_eq!(page.rect("next")[1], 50.);
         let outline = boxes_of(&page, "ol");
-        let [PaintItem::Box { bounds, border, .. }] = outline.as_slice() else {
+        let [PaintItem::Box(b)] = outline.as_slice() else {
             panic!("the outline is the only box item: {outline:?}");
         };
-        assert_eq!(*bounds, Rect::new(-5., -5., 110., 60.));
-        assert_eq!(border.widths, [3.; 4]);
-        assert_eq!(border.colors[0], [1., 0., 0., 1.]);
+        assert_eq!(b.bounds, Rect::new(-5., -5., 110., 60.));
+        assert_eq!(b.border.widths, [3.; 4]);
+        assert_eq!(b.border.colors[0], [1., 0., 0., 1.]);
     });
 }
 
@@ -829,9 +813,7 @@ fn cached_props_invalidate_on_viewport_root_font_and_respect_container_direction
         let pill_boxes = list
             .items
             .iter()
-            .filter(
-                |item| matches!(item, PaintItem::Box { border, .. } if border.widths == [2.; 4]),
-            )
+            .filter(|item| matches!(item, PaintItem::Box(b) if b.border.widths == [2.; 4]))
             .count();
         assert_eq!(pill_boxes, 1);
     });
@@ -865,7 +847,7 @@ fn clip_path_inset_clips_a_box_and_its_shadows() {
         let box_clip = placed
             .iter()
             .find_map(|item| match item.item {
-                PaintItem::Box { node: n, .. } if *n == node => item.clip,
+                PaintItem::Box(b) if b.node == node => item.clip,
                 _ => None,
             })
             .expect("clipped box");

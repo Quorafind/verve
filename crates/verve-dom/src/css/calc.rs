@@ -24,13 +24,16 @@ pub struct LengthCalc {
     pub percent: f32,
 }
 
-/// Font and line-height metrics used to resolve font-relative units (`em`, `rem`, `lh`, `rlh`).
+/// Font, line-height, and query-container metrics used to resolve relative units
+/// (`em`, `rem`, `lh`, `rlh`, `cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Metrics {
     pub font_size: f32,
     pub root_font_size: f32,
     pub line_height: f32,
     pub root_line_height: f32,
+    pub container_width: Option<f32>,
+    pub container_height: Option<f32>,
 }
 
 impl Metrics {
@@ -40,6 +43,8 @@ impl Metrics {
             root_font_size,
             line_height: font_size * 1.2,
             root_line_height: root_font_size * 1.2,
+            container_width: None,
+            container_height: None,
         }
     }
 }
@@ -154,6 +159,11 @@ fn is_function(text: &str) -> bool {
                 | "rem"
                 | "abs"
                 | "sign"
+                | "pow"
+                | "sqrt"
+                | "hypot"
+                | "log"
+                | "exp"
                 | "sin"
                 | "cos"
                 | "tan"
@@ -261,9 +271,13 @@ enum Basis {
     ViewportHeight,
     ViewportMin,
     ViewportMax,
+    ContainerWidth,
+    ContainerHeight,
+    ContainerMin,
+    ContainerMax,
 }
 
-/// The one table of units. `None` for one that is the layout's to know — a container unit.
+/// The one table of units.
 fn unit(name: &str) -> Option<Unit> {
     let length = |basis, scale| Unit::Length { basis, scale };
     Some(match name.to_ascii_lowercase().as_str() {
@@ -277,15 +291,28 @@ fn unit(name: &str) -> Option<Unit> {
         "mm" => length(Basis::Pixel, 96. / 25.4),
         "q" => length(Basis::Pixel, 96. / 25.4 / 4.),
         "em" => length(Basis::FontSize, 1.),
-        // Half an em stands in for the x-height and the advance of a `0`, which a font knows.
+        // Approximations for font metrics when cascade runs without a font handle.
         "ex" | "ch" => length(Basis::FontSize, 0.5),
+        "cap" => length(Basis::FontSize, 0.7),
+        "ic" => length(Basis::FontSize, 1.),
         "rem" => length(Basis::RootFontSize, 1.),
+        "rex" | "rch" => length(Basis::RootFontSize, 0.5),
+        "rcap" => length(Basis::RootFontSize, 0.7),
+        "ric" => length(Basis::RootFontSize, 1.),
         "lh" => length(Basis::LineHeight, 1.),
         "rlh" => length(Basis::RootLineHeight, 1.),
-        "vw" | "svw" | "lvw" | "dvw" => length(Basis::ViewportWidth, 1.),
-        "vh" | "svh" | "lvh" | "dvh" => length(Basis::ViewportHeight, 1.),
+        "vw" | "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" => {
+            length(Basis::ViewportWidth, 1.)
+        }
+        "vh" | "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" => {
+            length(Basis::ViewportHeight, 1.)
+        }
         "vmin" | "svmin" | "lvmin" | "dvmin" => length(Basis::ViewportMin, 1.),
         "vmax" | "svmax" | "lvmax" | "dvmax" => length(Basis::ViewportMax, 1.),
+        "cqw" | "cqi" => length(Basis::ContainerWidth, 1.),
+        "cqh" | "cqb" => length(Basis::ContainerHeight, 1.),
+        "cqmin" => length(Basis::ContainerMin, 1.),
+        "cqmax" => length(Basis::ContainerMax, 1.),
         "deg" => Unit::Angle(1.),
         "grad" => Unit::Angle(0.9),
         "rad" => Unit::Angle(180. / std::f32::consts::PI),
@@ -440,6 +467,22 @@ impl Reader<'_> {
                     Basis::ViewportHeight => self.env.height / 100.,
                     Basis::ViewportMin => self.env.width.min(self.env.height) / 100.,
                     Basis::ViewportMax => self.env.width.max(self.env.height) / 100.,
+                    Basis::ContainerWidth => {
+                        self.metrics.container_width.unwrap_or(self.env.width) / 100.
+                    }
+                    Basis::ContainerHeight => {
+                        self.metrics.container_height.unwrap_or(self.env.height) / 100.
+                    }
+                    Basis::ContainerMin => {
+                        let cw = self.metrics.container_width.unwrap_or(self.env.width);
+                        let ch = self.metrics.container_height.unwrap_or(self.env.height);
+                        cw.min(ch) / 100.
+                    }
+                    Basis::ContainerMax => {
+                        let cw = self.metrics.container_width.unwrap_or(self.env.width);
+                        let ch = self.metrics.container_height.unwrap_or(self.env.height);
+                        cw.max(ch) / 100.
+                    }
                 };
                 Amount::Length(LengthCalc {
                     px: number * scale * basis,
@@ -482,6 +525,9 @@ impl Reader<'_> {
         if !self.eat(b'(') {
             return None;
         }
+        if name == "round" {
+            return self.round_call();
+        }
         let mut args = Vec::new();
         loop {
             args.push(self.sum()?);
@@ -495,6 +541,78 @@ impl Reader<'_> {
         }
         apply(&name, &args)
     }
+
+    /// Reads `round([nearest | up | down | to-zero,] value[, step])`.
+    fn round_call(&mut self) -> Option<Amount> {
+        self.skip_space();
+        let saved = self.at;
+        let kw_start = self.at;
+        while self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'-')
+        {
+            self.at += 1;
+        }
+        let strategy = if self.at > kw_start {
+            let word = self.text[kw_start..self.at].to_ascii_lowercase();
+            let parsed = match word.as_str() {
+                "nearest" => Some(RoundStrategy::Nearest),
+                "up" => Some(RoundStrategy::Up),
+                "down" => Some(RoundStrategy::Down),
+                "to-zero" => Some(RoundStrategy::ToZero),
+                _ => None,
+            };
+            self.skip_space();
+            if let Some(s) = parsed
+                && self.eat(b',')
+            {
+                s
+            } else {
+                self.at = saved;
+                RoundStrategy::Nearest
+            }
+        } else {
+            RoundStrategy::Nearest
+        };
+        let mut args = Vec::new();
+        loop {
+            args.push(self.sum()?);
+            self.skip_space();
+            if self.eat(b')') {
+                break;
+            }
+            if !self.eat(b',') {
+                return None;
+            }
+        }
+        apply_round(strategy, &args)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RoundStrategy {
+    Nearest,
+    Up,
+    Down,
+    ToZero,
+}
+
+fn apply_round(strategy: RoundStrategy, args: &[Amount]) -> Option<Amount> {
+    let (kind, vals) = numbers(args)?;
+    let (val, step) = match *vals.as_slice() {
+        [v] => (v, 1.),
+        [v, s] if s != 0. => (v, s.abs()),
+        _ => return None,
+    };
+    let q = val / step;
+    let rounded = match strategy {
+        // CSS Values 4 §10.6: half-way rounds toward +infinity.
+        RoundStrategy::Nearest => (q + 0.5).floor(),
+        RoundStrategy::Up => q.ceil(),
+        RoundStrategy::Down => q.floor(),
+        RoundStrategy::ToZero => q.trunc(),
+    };
+    Some(kind.of_kind(rounded * step))
 }
 
 /// The function `name` of `args`. Most compare numbers, which a percentage is not until a
@@ -509,6 +627,9 @@ fn apply(name: &str, args: &[Amount]) -> Option<Amount> {
     if let Some(trig) = apply_trig(name, args) {
         return Some(trig);
     }
+    if let Some(exp) = apply_exp(name, args) {
+        return Some(exp);
+    }
     let (kind, numbers) = numbers(args)?;
     match (name, numbers[..].as_ref()) {
         ("min", _) => Some(kind.of_kind(numbers.iter().copied().fold(f32::INFINITY, f32::min))),
@@ -518,14 +639,25 @@ fn apply(name: &str, args: &[Amount]) -> Option<Amount> {
         ("clamp", &[least, value, most]) => Some(kind.of_kind(value.min(most).max(least))),
         ("abs", &[one]) => Some(kind.of_kind(one.abs())),
         ("sign", &[one]) => Some(Amount::Number(one.signum())),
-        // `round(<strategy>, value)` has a keyword, which this reader does not take as a
-        // number, so it never gets here.
-        ("round", &[one]) => Some(kind.of_kind(one.round())),
-        ("round", &[value, step]) if step != 0. => {
-            Some(kind.of_kind((value / step).round() * step))
+        ("hypot", vals) if !vals.is_empty() => {
+            let sum_sq: f32 = vals.iter().map(|v| v * v).sum();
+            Some(kind.of_kind(sum_sq.sqrt()))
         }
         ("mod", &[a, b]) if b != 0. => Some(kind.of_kind(a - b * (a / b).floor())),
         ("rem", &[a, b]) if b != 0. => Some(kind.of_kind(a % b)),
+        _ => None,
+    }
+}
+
+fn apply_exp(name: &str, args: &[Amount]) -> Option<Amount> {
+    match (name, args) {
+        ("pow", &[Amount::Number(base), Amount::Number(exp)]) => {
+            Some(Amount::Number(base.powf(exp)))
+        }
+        ("sqrt", &[Amount::Number(x)]) => Some(Amount::Number(x.sqrt())),
+        ("exp", &[Amount::Number(x)]) => Some(Amount::Number(x.exp())),
+        ("log", &[Amount::Number(x)]) => Some(Amount::Number(x.ln())),
+        ("log", &[Amount::Number(x), Amount::Number(base)]) => Some(Amount::Number(x.log(base))),
         _ => None,
     }
 }

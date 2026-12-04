@@ -109,14 +109,25 @@ pub(crate) fn turned(
             target.or_else(|| state.predicted.get(&node).copied())
         };
         if let Some((node, to)) = list.wheel(x, y, delta, &held) {
-            if let Some(stamp) = smooth {
-                state.glide(node, to, stamp);
-            } else {
+            if list.sticky_scrolls.contains(&node) {
+                // Sticky boxes bake their offset compensation into `list` at the renderer's scroll
+                // offset; speculatively shifting the frame on the UI thread would drag sticky
+                // scenes off-screen and snap them back when the renderer publishes.
                 state.glides.end(node);
-                state.predict(node, to);
+                if state.predicted.remove(&node).is_some() {
+                    state.bump_generation();
+                    window.refresh();
+                }
+            } else {
+                if let Some(stamp) = smooth {
+                    state.glide(node, to, stamp);
+                } else {
+                    state.glides.end(node);
+                    state.predict(node, to);
+                }
+                moved = Some(node);
+                window.refresh();
             }
-            moved = Some(node);
-            window.refresh();
         }
     }
     if let Some(tell) = &state.tell {

@@ -46,9 +46,9 @@ impl Placed {
     }
 }
 
-/// Whether the box has a scroll offset of its own: a clipping box, or the page.
+/// Whether the box has a scroll offset of its own: a scroll container, or the page.
 pub(crate) fn scrolls(tree: &BoxTree, index: usize) -> bool {
-    tree.boxes[index].props.clips() || Some(index) == tree.html
+    tree.boxes[index].props.is_scroll_container() || Some(index) == tree.html
 }
 
 /// The boxes that scroll (a clipping box, or the page), and how big the page's content is: what a
@@ -112,7 +112,7 @@ pub(crate) fn screen_of(
     index: usize,
 ) -> Option<[f32; 2]> {
     let mut chain = vec![index];
-    while let Some(parent) = tree.boxes[*chain.last()?].parent {
+    while let Some(parent) = tree.boxes[*chain.last()?].parent() {
         chain.push(parent);
     }
     // From the root down, as `place` goes.
@@ -123,7 +123,7 @@ pub(crate) fn screen_of(
             return None;
         }
         let origin = laid.origin[at];
-        let natural = match node.parent {
+        let natural = match node.parent() {
             Some(parent) => {
                 let p = laid.origin[parent];
                 let moved = if Some(parent) == tree.html {
@@ -143,7 +143,7 @@ pub(crate) fn screen_of(
             }
         };
         let size = laid.size[at];
-        screen = match &node.props.transform {
+        screen = match node.props.transform() {
             Some(transform) => {
                 let moved = transform.resolve(size[0], size[1]);
                 [natural[0] + moved[0], natural[1] + moved[1]]
@@ -194,7 +194,7 @@ fn natural_origin(
 ) -> ([f32; 2], [f32; 2]) {
     let node = &tree.boxes[index];
     let origin = laid.origin[index];
-    match node.parent {
+    match node.parent() {
         Some(parent) => {
             let p = laid.origin[parent];
             // The page's scroll is already in where the root element is.
@@ -257,13 +257,12 @@ pub(crate) fn place(
             at = [at[0] + shift[0], at[1] + shift[1]];
         }
         placed.sticky.push(shift);
-        let parent_world = node.parent.map_or(Affine2D::IDENTITY, |p| world[p]);
+        let parent_world = node.parent().map_or(Affine2D::IDENTITY, |p| world[p]);
         let pre_world =
             parent_world * Affine2D::translate(rel_offset[0] + shift[0], rel_offset[1] + shift[1]);
         let local_affine = node
             .props
-            .transform
-            .as_ref()
+            .transform()
             .map(|t| t.resolve_affine(size[0], size[1]))
             .unwrap_or(Affine2D::IDENTITY);
         let box_world = pre_world * local_affine;
@@ -343,8 +342,8 @@ fn scroll_of(
         [true; 2]
     } else {
         [
-            node.props.overflow[0].clips(),
-            node.props.overflow[1].clips(),
+            node.props.overflow[0].is_scroll_container(),
+            node.props.overflow[1].is_scroll_container(),
         ]
     };
     let clamp = |axis: usize| {
@@ -371,7 +370,9 @@ fn is_frame(tree: &BoxTree, index: usize, most: [f32; 2]) -> bool {
     let scrollable = |clip: Clip| matches!(clip, Clip::Scroll | Clip::Auto);
     let movable = most[0] > 0. || most[1] > 0.;
     if Some(index) == tree.html {
-        return movable && !props.overflow.contains(&Clip::Hidden);
+        let can_scroll_any = (most[0] > 0. && props.overflow[0] != Clip::Cut)
+            || (most[1] > 0. && props.overflow[1] != Clip::Cut);
+        return can_scroll_any && !props.overflow.contains(&Clip::Hidden);
     }
     props.overflow.into_iter().any(scrollable)
         && (movable || props.overflow.contains(&Clip::Scroll))
@@ -381,7 +382,7 @@ fn is_frame(tree: &BoxTree, index: usize, most: [f32; 2]) -> bool {
 /// had taken off for them, and its painted position has put back.
 fn frames_within(tree: &BoxTree, placed: &Placed, inside: &[[f32; 2]], index: usize) -> [f32; 2] {
     let node = &tree.boxes[index];
-    let (base, frame) = match node.parent {
+    let (base, frame) = match node.parent() {
         Some(parent) => (inside[parent], parent),
         None if node.props.position == Position::Fixed || Some(index) == tree.html => {
             return [0.; 2];
@@ -413,8 +414,8 @@ fn sticky_shift(
     natural: [f32; 2],
 ) -> [f32; 2] {
     let node = &tree.boxes[index];
-    let sticky = node.props.sticky;
-    let port = scrollport(tree, laid, screen, node.parent);
+    let sticky = node.props.sticky();
+    let port = scrollport(tree, laid, screen, node.parent());
     let resolve = |dim: Option<crate::value::Dim>, basis: f32| match dim? {
         crate::value::Dim::Px(px) => Some(px),
         crate::value::Dim::Percent(share) => Some(share * basis),
@@ -426,7 +427,7 @@ fn sticky_shift(
         resolve(sticky[2], port.height),
         resolve(sticky[3], port.width),
     ];
-    let Some(parent) = node.parent else {
+    let Some(parent) = node.parent() else {
         return [0.; 2];
     };
     let [bt, br, bb, bl] = laid.border[parent];
@@ -492,11 +493,11 @@ fn stick(at: f32, len: f32, insets: [Option<f32>; 2], port: [f32; 2], limits: [f
 }
 
 /// The part of the screen a scroll container shows its content in: the padding box of the
-/// nearest clipping ancestor, or the viewport.
+/// nearest scroll-container ancestor (ignoring `overflow: clip`), or the viewport.
 fn scrollport(tree: &BoxTree, laid: &Laid, screen: &[[f32; 2]], from: Option<usize>) -> Rect {
     let mut at = from;
     while let Some(index) = at {
-        if tree.boxes[index].props.clips() && Some(index) != tree.html {
+        if tree.boxes[index].props.is_scroll_container() && Some(index) != tree.html {
             let [top, _, _, left] = laid.border[index];
             let client = laid.client(index);
             return Rect::new(
@@ -506,7 +507,7 @@ fn scrollport(tree: &BoxTree, laid: &Laid, screen: &[[f32; 2]], from: Option<usi
                 client[1],
             );
         }
-        at = tree.boxes[index].parent;
+        at = tree.boxes[index].parent();
     }
     Rect::new(0., 0., tree.viewport.0, tree.viewport.1)
 }
@@ -522,11 +523,11 @@ pub(crate) enum Around {
 /// What box `index` is painted inside. The page is a frame without a clip.
 pub(crate) fn around(tree: &BoxTree, laid: &Laid, placed: &Placed, index: usize) -> Vec<Around> {
     let mut list = Vec::new();
-    if let Some(clip) = &tree.boxes[index].props.paint.clip_path {
+    if let Some(clip) = tree.boxes[index].props.paint.clip_path() {
         let (rect, radii) = clip.clip_rect(placed.paint_rect[index]);
         list.push(Around::Clip(rect, radii));
     }
-    let mut at = tree.boxes[index].parent;
+    let mut at = tree.boxes[index].parent();
     let mut reached_page = false;
     while let Some(ancestor) = at {
         let node = &tree.boxes[ancestor];
@@ -542,14 +543,14 @@ pub(crate) fn around(tree: &BoxTree, laid: &Laid, placed: &Placed, index: usize)
             let (inner, radii) = padding_box(tree, laid, placed.paint_rect[ancestor], ancestor);
             list.push(Around::Clip(inner, radii));
         }
-        if let Some(clip) = &node.props.paint.clip_path {
+        if let Some(clip) = node.props.paint.clip_path() {
             let (rect, radii) = clip.clip_rect(placed.paint_rect[ancestor]);
             list.push(Around::Clip(rect, radii));
         }
-        at = node.parent;
+        at = node.parent();
     }
     let fixed_to_viewport =
-        tree.boxes[index].props.position == Position::Fixed && tree.boxes[index].parent.is_none();
+        tree.boxes[index].props.position == Position::Fixed && tree.boxes[index].parent().is_none();
     if !reached_page
         && Some(index) != tree.html
         && !fixed_to_viewport

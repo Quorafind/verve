@@ -95,7 +95,8 @@ fn picture_fill(page: &Laid, id: &str) -> Fill {
     page.items_of(id)
         .into_iter()
         .find_map(|item| match item {
-            PaintItem::Box { background, .. } => background
+            PaintItem::Box(b) => b
+                .background
                 .into_iter()
                 .find(|fill| matches!(fill, Fill::Picture { .. })),
             _ => None,
@@ -585,11 +586,10 @@ fn controls_time_updates_repaint_the_bar_without_a_layout() {
         let list2 = page.engine.display_list();
         assert_ne!(list2.revision, list1.revision, "the bar is painted again");
         let shown_time = list2.items.iter().find_map(|item| match item {
-            PaintItem::Control {
-                node: n,
-                kind: verve_layout::ControlKind::MediaBar(bar),
-                ..
-            } if *n == node => Some(bar.current_time),
+            PaintItem::Control(ctrl) if ctrl.node == node => match ctrl.kind {
+                verve_layout::ControlKind::MediaBar(bar) => Some(bar.current_time),
+                _ => None,
+            },
             _ => None,
         });
         assert_eq!(shown_time, Some(5.), "the bar shows the new time");
@@ -609,21 +609,17 @@ fn audio_controls_defaults_to_300x54_and_emits_media_bar_control() {
         let has_audio_bar = list.items.iter().any(|item| {
             matches!(
                 item,
-                PaintItem::Control {
-                    node,
-                    kind: verve_layout::ControlKind::MediaBar(bar),
-                    ..
-                } if *node == audio_node && !bar.is_video
+                PaintItem::Control(ctrl)
+                    if ctrl.node == audio_node
+                        && matches!(ctrl.kind, verve_layout::ControlKind::MediaBar(bar) if !bar.is_video)
             )
         });
         let has_video_bar = list.items.iter().any(|item| {
             matches!(
                 item,
-                PaintItem::Control {
-                    node,
-                    kind: verve_layout::ControlKind::MediaBar(bar),
-                    ..
-                } if *node == video_node && bar.is_video
+                PaintItem::Control(ctrl)
+                    if ctrl.node == video_node
+                        && matches!(ctrl.kind, verve_layout::ControlKind::MediaBar(bar) if bar.is_video)
             )
         });
         assert!(has_audio_bar, "<audio controls> should emit MediaBar");
@@ -704,11 +700,10 @@ fn audio_ignores_html_dimension_attrs_and_media_bar_shows_requested_state() {
             .items
             .iter()
             .find_map(|item| match item {
-                PaintItem::Control {
-                    node,
-                    kind: verve_layout::ControlKind::MediaBar(bar),
-                    ..
-                } if *node == load.node => Some(*bar),
+                PaintItem::Control(ctrl) if ctrl.node == load.node => match ctrl.kind {
+                    verve_layout::ControlKind::MediaBar(bar) => Some(bar),
+                    _ => None,
+                },
                 _ => None,
             })
             .expect("video media bar");

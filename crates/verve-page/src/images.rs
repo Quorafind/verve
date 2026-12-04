@@ -238,9 +238,10 @@ impl PageImages {
         }
         let any = list.items.iter().any(|item| match item {
             PaintItem::Image { .. } => true,
-            PaintItem::Box { background, .. } => {
-                background.iter().any(|fill| picture_of(fill).is_some())
-            }
+            PaintItem::Box(item) => item
+                .background
+                .iter()
+                .any(|fill| picture_of(fill).is_some()),
             PaintItem::PushMask(mask) => mask
                 .layers
                 .iter()
@@ -551,12 +552,24 @@ impl PageImages {
     }
 }
 
-/// The pixels of a canvas as the shell draws them: straight-alpha BGRA.
+/// The pixels of a canvas as the shell draws them: straight-alpha BGRA in a single pass.
 fn surface(frame: &CanvasFrame) -> ImageFrames {
-    let mut pixels = frame.pixels.to_vec();
-    unpremultiply(&mut pixels);
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
+    let src = &frame.pixels;
+    let mut pixels = Vec::with_capacity(src.len());
+    for px in src.chunks_exact(4) {
+        let a = px[3];
+        if a == 255 {
+            pixels.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        } else if a == 0 {
+            pixels.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let alpha = u32::from(a);
+            let half = alpha / 2;
+            let b = ((u32::from(px[2]) * 255 + half) / alpha).min(255) as u8;
+            let g = ((u32::from(px[1]) * 255 + half) / alpha).min(255) as u8;
+            let r = ((u32::from(px[0]) * 255 + half) / alpha).min(255) as u8;
+            pixels.extend_from_slice(&[b, g, r, a]);
+        }
     }
     ImageFrames {
         width: frame.width,
@@ -574,17 +587,21 @@ fn names_in(list: &DisplayList, viewport: (f32, f32)) -> HashSet<ImageKey> {
     for placed in list.placed(&|_| None) {
         let (bounds, keys): (Rect, Vec<ImageKey>) = match placed.item {
             PaintItem::Image { image, bounds, .. } => (*bounds, vec![*image]),
-            PaintItem::Box {
-                background, bounds, ..
-            } => (*bounds, background.iter().filter_map(picture_of).collect()),
+            PaintItem::Box(item) => (
+                item.bounds,
+                item.background.iter().filter_map(picture_of).collect(),
+            ),
             _ => continue,
         };
-        let at = Rect::new(
+        let mut at = Rect::new(
             bounds.x - placed.shift[0],
             bounds.y - placed.shift[1],
             bounds.width,
             bounds.height,
         );
+        if let Some(m) = placed.transform {
+            at = map_rect(at, m);
+        }
         if near.is_none_or(|near| near.intersection(&at).is_some()) {
             named.extend(keys);
         }
@@ -603,6 +620,31 @@ fn names_in(list: &DisplayList, viewport: (f32, f32)) -> HashSet<ImageKey> {
         }
     }
     named
+}
+
+fn map_rect(r: Rect, m: [f32; 6]) -> Rect {
+    let corners = [
+        (r.x, r.y),
+        (r.x + r.width, r.y),
+        (r.x, r.y + r.height),
+        (r.x + r.width, r.y + r.height),
+    ];
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (x, y) in corners {
+        let tx = m[0] * x + m[2] * y + m[4];
+        let ty = m[1] * x + m[3] * y + m[5];
+        min_x = min_x.min(tx);
+        min_y = min_y.min(ty);
+        max_x = max_x.max(tx);
+        max_y = max_y.max(ty);
+    }
+    Rect::new(
+        min_x,
+        min_y,
+        (max_x - min_x).max(0.),
+        (max_y - min_y).max(0.),
+    )
 }
 
 fn picture_of(fill: &Fill) -> Option<ImageKey> {
@@ -819,6 +861,7 @@ mod tests {
                 step: [1., 1.],
                 count: [1, 1],
                 frame: 0,
+                fixed: false,
             }],
             composite: verve_layout::Composite::Add,
             luminance: false,

@@ -793,16 +793,16 @@ pub fn set_checked(context: &mut Context, id: NodeId, on: bool) {
                 .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
         });
         if let Some(node) = dom.get_mut(id) {
-            node.checked = on;
-            node.dirty_checked = true;
+            node.set_checked(on);
+            node.set_dirty_checked(true);
         }
         if radio && on {
             for other in radio_group(dom, id) {
                 if other != id
                     && let Some(node) = dom.get_mut(other)
                 {
-                    node.checked = false;
-                    node.dirty_checked = true;
+                    node.set_checked(false);
+                    node.set_dirty_checked(true);
                 }
             }
         }
@@ -851,19 +851,19 @@ fn tick(context: &mut Context, node: NodeId, kind: Activation) -> Ticked {
         let group: Vec<(NodeId, bool)> = if radio {
             radio_group(dom, node)
                 .into_iter()
-                .map(|n| (n, dom.get(n).is_some_and(|x| x.checked)))
+                .map(|n| (n, dom.get(n).is_some_and(|x| x.checked())))
                 .collect()
         } else {
-            vec![(node, dom.get(node).is_some_and(|x| x.checked))]
+            vec![(node, dom.get(node).is_some_and(|x| x.checked()))]
         };
-        (group, dom.get(node).is_some_and(|x| x.indeterminate))
+        (group, dom.get(node).is_some_and(|x| x.indeterminate()))
     });
     let on = radio || !was.iter().any(|(n, checked)| *n == node && *checked);
     set_checked(context, node, on);
     if !radio && dash {
         with_dom(context, |dom| {
             if let Some(found) = dom.get_mut(node) {
-                found.indeterminate = false;
+                found.set_indeterminate(false);
             }
             dom.mark(node);
         });
@@ -884,11 +884,11 @@ fn untick_or_fire(
         with_dom(context, |dom| {
             for (node, checked) in &was {
                 if let Some(n) = dom.get_mut(*node) {
-                    n.checked = *checked;
+                    n.set_checked(*checked);
                 }
             }
             if let Some(n) = dom.get_mut(activator) {
-                n.indeterminate = dash;
+                n.set_indeterminate(dash);
             }
             dom.mark(activator);
         });
@@ -898,7 +898,7 @@ fn untick_or_fire(
         dom.get(activator).is_some_and(|n| {
             was.iter()
                 .find(|(x, _)| *x == activator)
-                .is_none_or(|(_, c)| *c != n.checked)
+                .is_none_or(|(_, c)| *c != n.checked())
         })
     });
     if changed {

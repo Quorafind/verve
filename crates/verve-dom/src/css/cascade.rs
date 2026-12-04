@@ -18,7 +18,7 @@ use super::post::{
 use super::profile::{self, Phase};
 use super::pseudo::{PseudoBox, PseudoElement};
 use super::reach::{self, RootMode};
-use super::scope::{ContainerBox, matched_rules, record_container_box};
+use super::scope::{ContainerBox, matched_rules, query_container_sizes, record_container_box};
 use super::selector::MatchCache;
 use super::sheet::Declaration;
 use super::shorthand::{expansion, pending};
@@ -132,6 +132,8 @@ pub struct Computed {
     uses_viewport: bool,
     /// Whether any cascaded color used `light-dark()`.
     uses_color_scheme: bool,
+    /// Whether any cascaded element established a CSS size container (`container-type`).
+    has_containers: bool,
     /// Reusable color and math parse cache kept across refreshes on the live document.
     memo: ScratchMemo,
 }
@@ -224,6 +226,7 @@ impl Computed {
         out.boxes.count(dom, &out.styles);
         out.uses_viewport = pass.walk.used_viewport;
         out.uses_color_scheme = pass.walk.used_color_scheme;
+        out.has_containers = pass.walk.saw_container;
         out.memo.0 = pass.walk.memo;
         out
     }
@@ -258,6 +261,7 @@ impl Computed {
             self.boxes.clear();
             self.uses_viewport = false;
             self.uses_color_scheme = false;
+            self.has_containers = false;
             self.key = Some(key);
             let mut pass = Pass::new(dom, styler, self.root_metrics(dom), memo);
             self.subtree(
@@ -271,6 +275,7 @@ impl Computed {
             );
             self.uses_viewport = pass.walk.used_viewport;
             self.uses_color_scheme = pass.walk.used_color_scheme;
+            self.has_containers = pass.walk.saw_container;
             self.memo.0 = pass.walk.memo;
             self.boxes.count(dom, &self.styles);
             refreshed.compared = pass.compared;
@@ -283,7 +288,7 @@ impl Computed {
         if !roots.is_empty() {
             let mut pass = Pass::new(dom, styler, self.root_metrics(dom), memo);
             for (root, mode) in roots {
-                if styler.has_container_queries {
+                if styler.has_container_queries || self.has_containers {
                     seed_ancestor_containers(
                         dom,
                         root,
@@ -311,6 +316,7 @@ impl Computed {
             }
             self.uses_viewport |= pass.walk.used_viewport;
             self.uses_color_scheme |= pass.walk.used_color_scheme;
+            self.has_containers |= pass.walk.saw_container;
             self.memo.0 = pass.walk.memo;
             refreshed.compared = pass.compared;
         } else {
@@ -427,8 +433,7 @@ impl Computed {
             if is_element {
                 self.boxes.note_node(dom, id, old.as_deref(), &style);
             }
-            let is_container_change = styler.has_container_queries
-                && !same
+            let is_container_change = !same
                 && (is_size_container(&style) || old.as_deref().is_some_and(is_size_container));
             let descend = is_container_change
                 || match mode {
@@ -503,7 +508,7 @@ impl Computed {
                 .markers
                 .entry(Arc::as_ptr(style))
                 .or_insert_with(|| {
-                    let marker = pass.walk.part_style_shared(Vec::new(), style);
+                    let marker = pass.walk.part_style_shared(Vec::new(), style, (None, None));
                     (Arc::clone(style), marker)
                 })
                 .1
@@ -612,18 +617,29 @@ impl Refreshed {
 /// The style of one node, worked out along its ancestors from the root: what
 /// `getComputedStyle` answers in the middle of a turn, before the document is cascaded again.
 pub fn style_of(dom: &Dom, styler: &Styler, id: NodeId) -> Style {
-    style_along(dom, styler, id, Parts::No).0
+    style_along(dom, styler, id, Parts::No, false).0
+}
+
+/// The before-change starting style of `id`, including `@starting-style` rules on `id`.
+pub(super) fn starting_style_of(dom: &Dom, styler: &Styler, id: NodeId) -> Style {
+    style_along(dom, styler, id, Parts::No, true).0
 }
 
 /// [`style_of`] for one of the element's parts: `::before`'s style, which inherits from the
-/// element and is set by the rules written `::before` — what `getComputedStyle(el, '::before')`
+/// element and is set by the rules written `::before` — what `getComputedStyle(element, '::before')`
 /// answers, whether or not the part has a box.
 pub(crate) fn style_of_part(dom: &Dom, styler: &Styler, id: NodeId, part: PseudoElement) -> Style {
-    style_along(dom, styler, id, Parts::Only(part)).1
+    style_along(dom, styler, id, Parts::Only(part), false).1
 }
 
 /// The style of `id` and of the `wanted` part of it, worked out down from the root.
-fn style_along(dom: &Dom, styler: &Styler, id: NodeId, wanted: Parts) -> (Style, Style) {
+fn style_along(
+    dom: &Dom,
+    styler: &Styler,
+    id: NodeId,
+    wanted: Parts,
+    include_starting: bool,
+) -> (Style, Style) {
     let mut chain = vec![id];
     let mut at = dom.flat_parent(id);
     while let Some(node) = at {
@@ -637,9 +653,9 @@ fn style_along(dom: &Dom, styler: &Styler, id: NodeId, wanted: Parts) -> (Style,
         if dom.is_iframe_document_root(node) {
             style = Arc::new(Style::new());
         }
-        // Only the element itself has a part the caller asked about.
+        // Only the element itself has a part the caller asked about or `@starting-style` applied.
         let wanted = if node == id { wanted } else { Parts::No };
-        let styled = walk.styled(node, &style, wanted);
+        let styled = walk.styled_with(node, &style, wanted, include_starting && node == id);
         style = styled.style;
         part = styled
             .parts
@@ -698,13 +714,15 @@ pub(crate) fn styles_along(
 }
 
 /// Where a declaration ranks in the cascade, lowest first: its precedence, then the layer it
-/// is in, then the specificity of its selector, then the order of its rule.
+/// is in, then the specificity of its selector, then `@scope` proximity, then the order of its rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Rank {
     pub(super) precedence: Precedence,
     /// The layer's place as [`layer::key`] gives it.
     pub(super) layer: u32,
     pub(super) specificity: (u32, u32, u32),
+    /// `@scope` proximity (`0` for unscoped; `u32::MAX - hops` for scoped, higher wins).
+    pub(super) proximity: u32,
     pub(super) order: usize,
 }
 
@@ -715,6 +733,7 @@ impl Rank {
             precedence: Precedence::Presentational,
             layer: 0,
             specificity: (0, 0, 0),
+            proximity: 0,
             order,
         }
     }
@@ -729,6 +748,7 @@ impl Rank {
             },
             layer: 0,
             specificity: (u32::MAX, 0, 0),
+            proximity: 0,
             order: usize::MAX,
         }
     }
@@ -767,8 +787,10 @@ struct Walk<'a> {
     used_viewport: bool,
     /// Whether any color in this pass read `light-dark()`.
     used_color_scheme: bool,
-    /// Resolved size containers computed so far during this top-down walk (`@container` support).
+    /// Resolved size containers computed so far during this top-down walk (`@container` & `cq*`).
     containers: HashMap<NodeId, ContainerBox>,
+    /// Whether any element walked in this pass established a size container.
+    saw_container: bool,
 }
 
 /// Maximum inline declarations on an element that still participate in [`Walk::shared`].
@@ -792,6 +814,8 @@ struct Shared {
     root_font_size: u32,
     /// The root line height's bits.
     root_line_height: u32,
+    /// Nearest query-container `(width, height)` bits (`u32::MAX` when absent).
+    container_size: (u32, u32),
 }
 
 /// What a pseudo-element style made by [`Walk::part_style_shared`] depends on.
@@ -802,6 +826,7 @@ struct PartShared {
     revert: bool,
     root_font_size: u32,
     root_line_height: u32,
+    container_size: (u32, u32),
 }
 
 /// What the cascade makes of a node: its style, whether the pointer being on it would make
@@ -858,6 +883,7 @@ impl<'a> Walk<'a> {
             used_viewport: false,
             used_color_scheme: false,
             containers: HashMap::new(),
+            saw_container: false,
         }
     }
 
@@ -868,6 +894,7 @@ impl<'a> Walk<'a> {
         inline: &[Declaration],
         hints: &[Declaration],
         cascading: Cascading,
+        container: (Option<f32>, Option<f32>),
     ) -> Option<Shared> {
         (inline.len() + hints.len() <= MAX_SHARED_INLINE).then(|| Shared {
             parent: Arc::as_ptr(inherited) as usize,
@@ -888,11 +915,25 @@ impl<'a> Walk<'a> {
             revert: cascading.revert,
             root_font_size: self.root_font_size.to_bits(),
             root_line_height: self.root_line_height.to_bits(),
+            container_size: (
+                container.0.map_or(u32::MAX, f32::to_bits),
+                container.1.map_or(u32::MAX, f32::to_bits),
+            ),
         })
     }
 
     /// The style of one node from what it `inherited`, with those of its `wanted` parts.
     fn styled(&mut self, id: NodeId, inherited: &Arc<Style>, wanted: Parts) -> Styled {
+        self.styled_with(id, inherited, wanted, false)
+    }
+
+    fn styled_with(
+        &mut self,
+        id: NodeId,
+        inherited: &Arc<Style>,
+        wanted: Parts,
+        include_starting: bool,
+    ) -> Styled {
         let Some(node) = self.dom.get(id).filter(|node| node.is_element()) else {
             return Styled {
                 style: Arc::new(inheritable(inherited)),
@@ -912,6 +953,7 @@ impl<'a> Walk<'a> {
                 styler,
                 id,
                 want_parts,
+                include_starting,
                 &mut self.cache,
                 &self.containers,
             )
@@ -923,6 +965,7 @@ impl<'a> Walk<'a> {
             hidden: node.attr("hidden").is_some() && node.namespace == Namespace::Html,
             revert: styler.revert || inline.iter().any(says_revert),
         };
+        let container = query_container_sizes(self.dom, id, &self.containers);
         let style = self.resolve_element_style(
             inherited,
             matched.element,
@@ -930,8 +973,12 @@ impl<'a> Walk<'a> {
             &hints,
             cascading,
             root,
+            container,
         );
-        if styler.has_container_queries {
+        if styler.has_container_queries || is_size_container(&style) {
+            if is_size_container(&style) {
+                self.saw_container = true;
+            }
             record_container_box(
                 self.dom,
                 id,
@@ -942,7 +989,7 @@ impl<'a> Walk<'a> {
         }
         let parts = {
             let _time = profile::time(Phase::Parts);
-            self.wanted_parts(node, matched.parts, wanted, &style)
+            self.wanted_parts(node, matched.parts, wanted, &style, container)
         };
         Styled {
             style,
@@ -951,6 +998,7 @@ impl<'a> Walk<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_element_style<'b>(
         &mut self,
         inherited: &Arc<Style>,
@@ -959,9 +1007,10 @@ impl<'a> Walk<'a> {
         hints: &'b [Declaration],
         cascading: Cascading,
         root: bool,
+        container: (Option<f32>, Option<f32>),
     ) -> Arc<Style> {
         let lookup = profile::time(Phase::SharedLookup);
-        let shared = self.shared_key(inherited, &matched, inline, hints, cascading);
+        let shared = self.shared_key(inherited, &matched, inline, hints, cascading, container);
         let found = shared.as_ref().and_then(|key| self.shared.get(key));
         drop(lookup);
         if let Some((_, style, font_size, line_height)) = found {
@@ -985,7 +1034,8 @@ impl<'a> Walk<'a> {
             );
             matched.sort_by_key(|a| a.0);
         }
-        let (style, font_size, line_height) = self.compute(matched, inherited, cascading);
+        let (style, font_size, line_height) =
+            self.compute(matched, inherited, cascading, container);
         if root {
             self.root_font_size = font_size;
             self.root_line_height = line_height;
@@ -1016,6 +1066,7 @@ impl<'a> Walk<'a> {
         matched: Vec<(PseudoElement, Vec<(Rank, &Declaration)>)>,
         wanted: Parts,
         style: &Arc<Style>,
+        container: (Option<f32>, Option<f32>),
     ) -> Vec<(PseudoElement, Arc<Style>)> {
         let mut parts = Vec::new();
         for (part, mut declarations) in matched {
@@ -1032,13 +1083,13 @@ impl<'a> Walk<'a> {
             };
             if wanted {
                 declarations.sort_by_key(|a| a.0);
-                parts.push((part, self.part_style_shared(declarations, style)));
+                parts.push((part, self.part_style_shared(declarations, style, container)));
             }
         }
         if let Parts::Only(only) = wanted
             && parts.is_empty()
         {
-            parts.push((only, self.part_style_shared(Vec::new(), style)));
+            parts.push((only, self.part_style_shared(Vec::new(), style, container)));
         }
         parts
     }
@@ -1049,6 +1100,7 @@ impl<'a> Walk<'a> {
         &mut self,
         declarations: Vec<(Rank, &Declaration)>,
         element: &Arc<Style>,
+        container: (Option<f32>, Option<f32>),
     ) -> Arc<Style> {
         let key = PartShared {
             element: Arc::as_ptr(element) as usize,
@@ -1059,6 +1111,10 @@ impl<'a> Walk<'a> {
             revert: self.styler.revert,
             root_font_size: self.root_font_size.to_bits(),
             root_line_height: self.root_line_height.to_bits(),
+            container_size: (
+                container.0.map_or(u32::MAX, f32::to_bits),
+                container.1.map_or(u32::MAX, f32::to_bits),
+            ),
         };
         if let Some((_, style)) = self.part_shared.get(&key) {
             return Arc::clone(style);
@@ -1067,7 +1123,7 @@ impl<'a> Walk<'a> {
             revert: self.styler.revert,
             ..Cascading::default()
         };
-        let made = self.compute(declarations, element, cascading).0;
+        let made = self.compute(declarations, element, cascading, container).0;
         let style = intern(&mut self.pool, made);
         self.part_shared
             .insert(key, (Arc::clone(element), Arc::clone(&style)));
@@ -1081,6 +1137,7 @@ impl<'a> Walk<'a> {
         matched: Vec<(Rank, &Declaration)>,
         inherited: &Style,
         cascading: Cascading,
+        container: (Option<f32>, Option<f32>),
     ) -> (Style, f32, f32) {
         let mut style = {
             let _time = profile::time(Phase::Inheritance);
@@ -1133,8 +1190,13 @@ impl<'a> Walk<'a> {
         } else {
             (self.root_font_size, self.root_line_height)
         };
-        let (font_size, line_height) =
-            self.resolve_font_and_math(&mut style, inherited, cascading.root, (root_font, root_lh));
+        let (font_size, line_height) = self.resolve_font_and_math(
+            &mut style,
+            inherited,
+            cascading.root,
+            (root_font, root_lh),
+            container,
+        );
         {
             let _time = profile::time(Phase::Absolutize);
             absolutize_inherited_lengths(&mut style, font_size, root_font);
@@ -1188,6 +1250,7 @@ impl<'a> Walk<'a> {
         inherited: &Style,
         is_root: bool,
         (root_font, root_lh): (f32, f32),
+        container: (Option<f32>, Option<f32>),
     ) -> (f32, f32) {
         let _time = profile::time(Phase::FontAndMath);
         let env = self.styler.environment();
@@ -1195,6 +1258,7 @@ impl<'a> Walk<'a> {
             style,
             inherited,
             (root_font, root_lh),
+            container,
             env,
             &mut self.used_viewport,
         );
@@ -1203,6 +1267,7 @@ impl<'a> Walk<'a> {
             inherited,
             font_size,
             (root_font, root_lh),
+            container,
             env,
             &mut self.used_viewport,
         );
@@ -1211,6 +1276,8 @@ impl<'a> Walk<'a> {
             root_font_size: if is_root { font_size } else { root_font },
             line_height,
             root_line_height: if is_root { line_height } else { root_lh },
+            container_width: container.0,
+            container_height: container.1,
         };
         compute_math(style, metrics, env, &mut self.memo, &mut self.used_viewport);
         (font_size, line_height)
@@ -1233,12 +1300,12 @@ fn inheritable(parent: &Style) -> Style {
 
 /// The declarations of an element's `style` attribute.
 fn inline_declarations(node: &Node) -> Vec<Declaration> {
-    node.style
+    node.style()
         .iter()
         .map(|(name, value)| Declaration {
-            name: name.clone(),
-            value: value.clone(),
-            important: node.important.contains(name),
+            name: name.to_string(),
+            value: value.to_string(),
+            important: node.has_important(name),
         })
         .collect()
 }

@@ -229,7 +229,7 @@ impl BoxTree {
             self.dirty_below(index);
         }
         let _ = self.taffy.mark_dirty(node);
-        if self.boxes[index].children.is_empty() {
+        if !self.boxes[index].has_children() {
             let solo_fit = self
                 .taffy
                 .style(node)
@@ -280,7 +280,7 @@ impl BoxTree {
             let Ok(style) = self.taffy.style(node.taffy) else {
                 continue;
             };
-            let parent = node.parent;
+            let parent = node.parent();
             let parent_definite = parent.is_none_or(|p| definite[p]);
             let parent_display = parent.map(|p| self.boxes[p].props.display);
             let parent_style = parent.and_then(|p| self.taffy.style(self.boxes[p].taffy).ok());
@@ -306,7 +306,8 @@ impl BoxTree {
         while cursor < order.len() {
             let at = order[cursor];
             cursor += 1;
-            for &child in &self.boxes[at].children {
+            for &child in self.children(at) {
+                let child = child as usize;
                 if !self.boxes[child].atomic {
                     order.push(child);
                 }
@@ -321,7 +322,7 @@ impl BoxTree {
                 continue;
             };
             let is_solo_root = index == root;
-            let parent = (!is_solo_root).then_some(node.parent).flatten();
+            let parent = (!is_solo_root).then_some(node.parent()).flatten();
             let parent_definite =
                 parent.is_some_and(|p| definite.get(&p).copied().unwrap_or(false));
             let parent_display = parent.map(|p| self.boxes[p].props.display);
@@ -342,22 +343,24 @@ impl BoxTree {
     }
 
     fn subtree_has_float(&self, index: usize) -> bool {
-        let mut stack = self.boxes[index].children.clone();
+        let mut stack: Vec<u32> = self.children(index).to_vec();
         while let Some(at) = stack.pop() {
+            let at = at as usize;
             if self.boxes[at].props.float {
                 return true;
             }
-            stack.extend(self.boxes[at].children.iter().copied());
+            stack.extend_from_slice(self.children(at));
         }
         false
     }
 
     /// Drops what taffy cached for every box below `index` (see `BoxTree::floats`).
     fn dirty_below(&mut self, index: usize) {
-        let mut stack = self.boxes[index].children.clone();
+        let mut stack: Vec<u32> = self.children(index).to_vec();
         while let Some(at) = stack.pop() {
+            let at = at as usize;
             let _ = self.taffy.mark_dirty(self.boxes[at].taffy);
-            stack.extend(self.boxes[at].children.iter().copied());
+            stack.extend_from_slice(self.children(at));
         }
     }
 
@@ -422,7 +425,7 @@ impl BoxTree {
         atom: Atom,
         known: &mut Option<(f32, f32)>,
     ) -> Atom {
-        let original = self.taffy.style(node).ok().cloned();
+        let original = self.taffy.style_rc(node).ok().cloned();
         let follow = self.boxes[box_index].props.follow;
         let fixed = follow == Follow::Nothing
             && original
@@ -431,7 +434,7 @@ impl BoxTree {
         // Only a style that has percentages is changed, and put back: setting a style makes the
         // box dirty, and a box that was not touched is left clean.
         let resolved = if let (Some(style), Follow::SvgAuto(ratio)) = (&original, follow) {
-            let mut resolved = style.clone();
+            let mut resolved = (**style).clone();
             let [w, h] = match (
                 atom.avail.filter(|w| *w > SAME),
                 atom.avail_h.filter(|h| *h > SAME),
@@ -446,13 +449,13 @@ impl BoxTree {
             if let Some(avail) = atom.avail {
                 resolve_percentages(&self.taffy, &mut resolved, avail, atom.avail_h);
             }
-            (resolved != *style).then_some(resolved)
+            (resolved != **style).then_some(resolved)
         } else {
             match (&original, atom.avail) {
                 (Some(style), Some(avail)) => {
-                    let mut resolved = style.clone();
+                    let mut resolved = (**style).clone();
                     resolve_percentages(&self.taffy, &mut resolved, avail, atom.avail_h);
-                    (resolved != *style).then_some(resolved)
+                    (resolved != **style).then_some(resolved)
                 }
                 _ => None,
             }
@@ -463,7 +466,7 @@ impl BoxTree {
         }
         let sized = self.fit_atom(node, box_index, atom, known, fixed);
         if changed && let Some(style) = original {
-            let _ = self.taffy.set_style(node, style);
+            let _ = self.taffy.set_style_rc(node, style);
         }
         sized
     }
@@ -510,10 +513,9 @@ impl BoxTree {
 
     /// Whether an atomic inline is somewhere in the box (an atom in an atom).
     fn holds_atoms(&self, index: usize) -> bool {
-        self.boxes[index]
-            .children
+        self.children(index)
             .iter()
-            .any(|child| self.boxes[*child].atomic || self.holds_atoms(*child))
+            .any(|&child| self.boxes[child as usize].atomic || self.holds_atoms(child as usize))
     }
 
     /// The width of the content box of a box taffy has laid out.
@@ -580,8 +582,9 @@ impl BoxTree {
             });
             return Some(offset + baseline);
         }
-        let children: Vec<usize> = self.boxes[index].children.clone();
+        let children: Vec<u32> = self.children(index).to_vec();
         for child in children.into_iter().rev() {
+            let child = child as usize;
             let b = &self.boxes[child];
             if b.atomic || b.props.float || b.props.position.is_out_of_flow() {
                 continue;
@@ -637,10 +640,11 @@ impl BoxTree {
                 continue;
             };
             let layout = ifc.layout(width);
+            ifc.compact_after_layout();
             for line in &layout.lines {
                 for fragment in &line.fragments {
                     if let Fragment::Atomic { node, rect } = fragment
-                        && let Some(&atom) = self.by_node.get(node)
+                        && let Some(atom) = self.box_of(*node)
                     {
                         self.atom_at[atom] = Some([rect.x, rect.y]);
                     }
