@@ -277,6 +277,7 @@ pub(super) fn capture_stack_trace(
                 };
                 let value = format_stack(&this, &captured.backtrace, context)?;
                 *captured.formatted.borrow_mut() = Some(HeapVal::from_js_value(value.clone()));
+                captured.mark_dirty();
                 Ok(value)
             },
             captured,

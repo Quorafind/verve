@@ -1386,7 +1386,7 @@ impl ContextBuilder {
 
         let heap_options = self.heap_options.unwrap_or_else(HeapOptions::from_env);
         let mut heap = boa_heap::Heap::new();
-        heap.set_generational(false);
+        heap.set_generational(true);
         heap.set_defer_zeal(true);
         crate::heap_bridge::sync_heap_options(&heap_options, &mut heap);
 

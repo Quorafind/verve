@@ -537,10 +537,10 @@ fn run_script_in(
 ) -> JsResult<JsValue> {
     let (code, filename) = script_code(this, context)?;
     let import = get(this, "__import", context)?;
-    if !import.is_undefined() {
-        contextified(realm, |c| {
-            *c.import.borrow_mut() = HeapVal::from_js_value(import);
-        });
+    if !import.is_undefined()
+        && let Some(c) = realm.host_defined_mut().get::<Contextified>()
+    {
+        *c.import.borrow_mut() = HeapVal::from_js_value(import);
     }
     let timeout = timeout_of(options, context)?;
     run_in_realm(&code, &filename, realm, timeout, context)

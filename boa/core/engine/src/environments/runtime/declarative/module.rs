@@ -104,7 +104,7 @@ impl ModuleEnvironment {
     ///
     /// Panics if the binding value is out of range.
     #[track_caller]
-    pub(crate) fn set(&self, index: u32, value: JsValue) {
+    pub(super) fn set(&self, index: u32, value: JsValue) {
         let mut bindings = self.bindings.borrow_mut();
 
         match &mut bindings[index as usize] {
@@ -121,7 +121,7 @@ impl ModuleEnvironment {
     ///
     /// Panics if the binding value is out of range.
     #[track_caller]
-    pub(crate) fn set_indirect(
+    pub(super) fn set_indirect(
         &self,
         index: u32,
         target_module: &Module,

@@ -74,6 +74,7 @@ impl UniqueShape {
     ) {
         *self.inner.property_table.borrow_mut() = property_table;
         *self.inner.prototype.borrow_mut() = prototype.map(HeapObj::from_js_object);
+        self.inner.mark_dirty();
     }
 
     /// Get the prototype of the [`UniqueShape`].

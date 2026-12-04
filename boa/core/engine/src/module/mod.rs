@@ -220,6 +220,12 @@ impl HeapModule {
 }
 
 impl Module {
+    /// Records this module cell in its owning heap's generational write barrier.
+    #[inline]
+    pub(crate) fn mark_dirty(&self) {
+        self.inner.mark_dirty();
+    }
+
     /// Converts this rooted [`Module`] into an unrooted in-heap [`HeapModule`].
     #[inline]
     #[must_use]
@@ -398,7 +404,7 @@ impl Module {
         let ModuleKind::SourceText(module) = self.kind() else {
             return Ok(None);
         };
-        if !module.compile_for_cache(context)? {
+        if !module.compile_for_cache(self, context)? {
             return Ok(None);
         }
         let Some((compiled, source_text)) = module.cacheable() else {
@@ -951,10 +957,13 @@ impl Module {
         // 2. Let namespace be module.[[Namespace]].
         // 3. If namespace is empty, then
         // 4. Return namespace.
-        self.inner
+        let mut inserted = false;
+        let namespace = self
+            .inner
             .namespace
             .borrow_mut()
             .get_or_insert_with(|| {
+                inserted = true;
                 // a. Let exportedNames be module.GetExportedNames().
                 let exported_names =
                     self.get_exported_names(&mut Vec::default(), context.interner());
@@ -975,7 +984,11 @@ impl Module {
                 //     d. Set namespace to ModuleNamespaceCreate(module, unambiguousNames).
                 HeapObj::from_js_object(ModuleNamespace::create(self, unambiguous_names, context))
             })
-            .to_js_object()
+            .to_js_object();
+        if inserted {
+            self.mark_dirty();
+        }
+        namespace
     }
 
     /// Preserves live bindings when a host exposes an additional namespace marker.

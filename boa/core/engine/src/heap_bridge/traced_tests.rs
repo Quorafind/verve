@@ -15,11 +15,13 @@ use thin_vec::ThinVec;
 use crate::builtins::object::OrdinaryObject;
 use crate::context::ContextBuilder;
 use crate::heap::{
-    HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakObj, ManagedCell, Trace,
+    GcKind, HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakObj, ManagedCell, Trace,
     TracedValue, ValueTag, Visitor,
 };
+use crate::module::Module;
 use crate::object::shape::{Shape, SharedShape};
 use crate::object::{IndexedProperties, JsObject, WeakJsObject, fallback_heap_allocated_bytes};
+use crate::script::Script;
 use crate::vm::{GcZeal, HeapOptions};
 use crate::{Context, JsBigInt, JsString, JsSymbol, JsValue, Source, js_string};
 
@@ -817,4 +819,121 @@ fn cutover_complex_script_verify_heap_clean_with_move_all_and_iterators() {
         ))
         .expect("summary eval succeeds");
     assert_eq!(summary.as_i32(), Some(1851));
+}
+
+fn setup_generational_old_gen_fixture(context: &mut Context) -> (Script, Module) {
+    context
+        .eval(Source::from_bytes(
+            r#"
+            globalThis.oldArr = [];
+            globalThis.oldObj = { tag: 0 };
+            globalThis.oldMap = new Map();
+            globalThis.oldSet = new Set();
+            globalThis.oldProto = { base: 1 };
+            let closedVal = null;
+            globalThis.setClosed = (v) => { closedVal = v; };
+            globalThis.getClosed = () => closedVal;
+            globalThis.readProp = (o) => o.k;
+            let resolveAll, resolveSettled, rejectAny;
+            globalThis.pAll = Promise.all([new Promise(r => { resolveAll = r; })]);
+            globalThis.pSettled = Promise.allSettled([new Promise(r => { resolveSettled = r; })]);
+            globalThis.pAny = Promise.any([new Promise((_, j) => { rejectAny = j; })]);
+            globalThis.finishPromises = (v) => { resolveAll(v); resolveSettled(v); rejectAny(v); };
+            globalThis.pResult = 0;
+            pAll.then(a => { pResult += a[0].round; });
+            pSettled.then(a => { pResult += a[0].value.round * 10; });
+            pAny.catch(e => { pResult += e.errors[0].round * 100; });
+            "#,
+        ))
+        .expect("old-gen setup succeeds");
+
+    let script = Script::parse(
+        Source::from_bytes("globalThis.scriptRan = { ok: 7 }; 7"),
+        None,
+        context,
+    )
+    .expect("script parse succeeds");
+    let module = Module::parse(
+        Source::from_bytes("export const meta = import.meta; export const val = { m: 9 };"),
+        None,
+        context,
+    )
+    .expect("module parse succeeds");
+
+    context.collect_gc();
+    assert!(context.verify_heap().is_ok());
+    (script, module)
+}
+
+#[test]
+fn generational_write_barriers_survive_minor_moving_gc_with_verify() {
+    let mut context = ContextBuilder::new()
+        .heap_options(HeapOptions {
+            zeal: GcZeal::Off,
+            move_all: true,
+            verify: true,
+        })
+        .build()
+        .expect("context build succeeds");
+    assert!(context.heap().is_generational());
+
+    let (deferred_script, deferred_module) = setup_generational_old_gen_fixture(&mut context);
+
+    for round in 1..=5i32 {
+        let code = format!(
+            r#"
+            (function(r) {{
+                const y = {{ round: r, k: r * 3 }};
+                oldArr.push(y);
+                oldObj.latest = y;
+                oldMap.set(r, y);
+                oldSet.add(y);
+                setClosed(y);
+                Object.setPrototypeOf(oldProto, {{ protoRound: r }});
+                readProp(y);
+                readProp({{ k: r, extra: r }});
+                if (r === 3) finishPromises({{ round: r }});
+            }})({round});
+            "#
+        );
+        context
+            .eval(Source::from_bytes(&code))
+            .expect("round mutation succeeds");
+        assert_eq!(context.collect_heap_auto(), GcKind::Minor);
+        assert!(context.verify_heap().is_ok());
+    }
+
+    let script_val = deferred_script
+        .evaluate(&mut context)
+        .expect("old script eval succeeds");
+    assert_eq!(script_val.as_i32(), Some(7));
+    let mod_promise = deferred_module.load_link_evaluate(&mut context);
+    context.run_jobs().expect("jobs succeed");
+    assert_eq!(
+        mod_promise.state(),
+        crate::builtins::promise::PromiseState::Fulfilled(JsValue::undefined())
+    );
+    let mod_val = deferred_module
+        .namespace(&mut context)
+        .get(js_string!("val"), &mut context)
+        .expect("module export val")
+        .as_object()
+        .expect("val is object")
+        .get(js_string!("m"), &mut context)
+        .expect("val.m");
+    assert_eq!(mod_val.as_i32(), Some(9));
+
+    assert_eq!(context.collect_heap_auto(), GcKind::Minor);
+    assert!(context.verify_heap().is_ok());
+    assert!(context.heap_stats().minor_collections >= 6);
+
+    let check = context
+        .eval(Source::from_bytes(
+            "oldArr.length === 5 && oldArr[4].round === 5 && oldObj.latest.round === 5 \
+             && oldMap.get(4).round === 4 && oldSet.size === 5 && getClosed().round === 5 \
+             && Object.getPrototypeOf(oldProto).protoRound === 5 && pResult === 333 \
+             && scriptRan.ok === 7",
+        ))
+        .expect("final verification eval succeeds");
+    assert_eq!(check.as_boolean(), Some(true));
 }

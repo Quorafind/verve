@@ -140,7 +140,7 @@ impl MappedArguments {
     /// [spec]: https://tc39.es/ecma262/#sec-makeargsetter
     pub(crate) fn set(&self, index: u32, value: &JsValue) {
         if let Some(binding_index) = self.binding_indices.get(index as usize).copied().flatten() {
-            self.environment.set(binding_index, value.clone());
+            DeclarativeEnvironment::set(&self.environment, binding_index, value.clone());
         }
     }
 }

@@ -153,7 +153,9 @@ impl Realm {
     #[inline]
     #[must_use]
     pub fn host_defined_mut(&self) -> RefMut<'_, HostDefined> {
-        self.inner.host_defined.borrow_mut()
+        let guard = self.inner.host_defined.borrow_mut();
+        self.inner.mark_dirty();
+        guard
     }
 
     /// Checks if this `Realm` has the class `C` registered into its class map.
@@ -193,8 +195,13 @@ impl Realm {
         self.inner.global_this.to_js_object()
     }
 
-    pub(crate) fn loaded_modules(&self) -> &HeapRefCell<FxHashMap<JsString, HeapModule>> {
-        &self.inner.loaded_modules
+    pub(crate) fn insert_loaded_module(&self, specifier: JsString, module: HeapModule) {
+        self.inner
+            .loaded_modules
+            .borrow_mut()
+            .entry(specifier)
+            .or_insert(module);
+        self.inner.mark_dirty();
     }
 
     /// Resizes the number of bindings on the global environment.
@@ -217,6 +224,7 @@ impl Realm {
             .template_map
             .borrow_mut()
             .insert(site, HeapObj::from_js_object(template));
+        self.inner.mark_dirty();
     }
 
     pub(crate) fn lookup_template(&self, site: u64) -> Option<JsObject> {
@@ -259,6 +267,7 @@ impl Realm {
             .host_classes
             .borrow_mut()
             .insert(TypeId::of::<C>(), spec);
+        self.inner.mark_dirty();
     }
 
     /// Unregister a class `C` in this realm.

@@ -760,6 +760,13 @@ impl<T: Trace + 'static> HeapBox<T> {
         cell_ptr_from_raw_value(self.slot.get()).expect("HeapBox must reference a valid heap cell")
     }
 
+    /// Records this cell in its owning heap's generational write barrier when mutating
+    /// interior-mutable references stored inside it.
+    #[inline]
+    pub fn mark_dirty(&self) {
+        boa_heap::mark_dirty_cell(self.cell_ptr());
+    }
+
     /// Allocates `value` directly in `heap` as a `ManagedCell<T>`.
     #[inline]
     #[must_use]
@@ -942,6 +949,12 @@ impl<T: Trace + 'static> RootedBox<T> {
     #[must_use]
     fn cell_ptr(&self) -> CellPtr {
         raw_global_cell_ptr(self.slot).expect("RootedBox must reference a live heap cell")
+    }
+
+    /// Records the underlying cell in its owning heap's generational write barrier.
+    #[inline]
+    pub(crate) fn mark_dirty(&self) {
+        boa_heap::mark_dirty_cell(self.cell_ptr());
     }
 
     /// Returns `true` if `a` and `b` reference the same underlying heap allocation.

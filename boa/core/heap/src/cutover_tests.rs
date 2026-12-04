@@ -8,12 +8,12 @@ use core::cell::RefCell;
 use core::mem::size_of;
 
 use crate::{
-    BLOCK_MASK, CELL_ALIGN, CellHeader, CellKind, CellPtr, CellShape, CellSpace, Heap, HeapConfig,
-    HeapWeakMap, LARGE_THRESHOLD, LINE_SIZE, ManagedCell, RawValue, SizeRule, Visitor,
-    cell_header_payload_offset, cell_ptr_from_raw_value, clone_raw_weak, collection_epoch,
-    collection_epoch_ptr, drop_raw_global, drop_raw_weak, managed_shape, raw_global_cell_ptr,
-    raw_global_equals, raw_global_from_cell, raw_value_slot_ref, raw_weak_cell_ptr,
-    raw_weak_from_cell, untyped_cell_type_id,
+    BLOCK_MASK, CELL_ALIGN, CellHeader, CellKind, CellPtr, CellShape, CellSpace, GcKind, Heap,
+    HeapConfig, HeapWeakMap, IMMIX_HEADER_BYTES, LARGE_THRESHOLD, LINE_SIZE, ManagedCell, RawValue,
+    SizeRule, VerifyError, Visitor, cell_header_payload_offset, cell_ptr_from_raw_value,
+    clone_raw_weak, collection_epoch, collection_epoch_ptr, drop_raw_global, drop_raw_weak,
+    managed_shape, mark_dirty_cell, raw_global_cell_ptr, raw_global_equals, raw_global_from_cell,
+    raw_value_slot_ref, raw_weak_cell_ptr, raw_weak_from_cell, untyped_cell_type_id,
 };
 
 #[derive(boa_heap::Trace)]
@@ -182,10 +182,10 @@ fn immix_offset_zero_survives_line_reuse_and_overflow() {
     });
     heap.set_verify_on_gc(true);
 
-    // 1. Free only line 0 of block 0 while pinning lines 1..128 (so block 0 has only 248B free).
+    // 1. Free only line 0 of block 0 while pinning lines 1..128 (so block 0 has only 240B free).
     let kept_lines = heap.scope(|heap, scope| {
         let dead_line0 = heap.alloc_managed_raw(SmallManaged { id: 0 });
-        assert_eq!(dead_line0.addr() & !BLOCK_MASK, CELL_ALIGN);
+        assert_eq!(dead_line0.addr() & !BLOCK_MASK, IMMIX_HEADER_BYTES);
         // Advance past line 0 into line 1 before pinning lines 1..128 with 256B cells.
         let _pad_line0 = heap.alloc_managed_raw(SmallManaged { id: 1 });
         let mut kept = Vec::new();
@@ -196,23 +196,23 @@ fn immix_offset_zero_survives_line_reuse_and_overflow() {
                     bytes: [u8::try_from(i % 251).expect("u8"); LINE_SIZE - CELL_ALIGN],
                 },
             );
-            assert!(cell.cell_ptr().addr() & !BLOCK_MASK >= CELL_ALIGN);
+            assert!(cell.cell_ptr().addr() & !BLOCK_MASK >= IMMIX_HEADER_BYTES);
             kept.push(heap.make_global(cell.get(heap.no_gc())));
         }
         kept
     });
     heap.collect_with_verify(&[]);
 
-    // Reusing line 0 for a small cell lands at offset `CELL_ALIGN` (never offset 0).
+    // Reusing line 0 for a small cell lands at offset `IMMIX_HEADER_BYTES` (never offset 0..16).
     let reused_line0 = heap.alloc_managed_raw(SmallManaged { id: 99 });
-    assert_eq!(reused_line0.addr() & !BLOCK_MASK, CELL_ALIGN);
+    assert_eq!(reused_line0.addr() & !BLOCK_MASK, IMMIX_HEADER_BYTES);
 
-    // Requesting a 256B cell when only < 248B remain in line 0 must advance cleanly without
-    // overwriting offset 0 or panicking.
+    // Requesting a 256B cell when only < 240B remain in line 0 must advance cleanly without
+    // overwriting the 16B block header or panicking.
     let extra_line = heap.alloc_managed_raw(ExactLineManaged {
         bytes: [0x7E; LINE_SIZE - CELL_ALIGN],
     });
-    assert!(extra_line.addr() & !BLOCK_MASK >= CELL_ALIGN);
+    assert!(extra_line.addr() & !BLOCK_MASK >= IMMIX_HEADER_BYTES);
     assert_eq!(
         heap.cell_ref(extra_line)
             .expect("extra live")
@@ -227,7 +227,7 @@ fn immix_offset_zero_survives_line_reuse_and_overflow() {
     assert_eq!(drop_raw_global(extra_slot), 0);
 
     // 2. Force the overflow allocation path (> LINE_SIZE, <= LARGE_THRESHOLD) when current bump
-    //    cannot fit 528B: the fresh overflow block must also start at `CELL_ALIGN`.
+    //    cannot fit 528B: the fresh overflow block must also start at `IMMIX_HEADER_BYTES`.
     let mut pad_guards = Vec::new();
     for _ in 0..126 {
         let c = heap.alloc_managed_raw(ExactLineManaged {
@@ -239,7 +239,7 @@ fn immix_offset_zero_survives_line_reuse_and_overflow() {
         id: 55,
         pad: [0x33; 512],
     });
-    assert_eq!(overflow.addr() & !BLOCK_MASK, CELL_ALIGN);
+    assert_eq!(overflow.addr() & !BLOCK_MASK, IMMIX_HEADER_BYTES);
     assert_eq!(
         heap.cell_ref(overflow)
             .expect("overflow live")
@@ -279,7 +279,7 @@ fn immix_offset_zero_survives_pool_reuse_and_move_all() {
         let mut out = Vec::new();
         for i in 0..300u64 {
             let c = heap.alloc_managed(scope, SmallManaged { id: i });
-            assert!(c.cell_ptr().addr() & !BLOCK_MASK >= CELL_ALIGN);
+            assert!(c.cell_ptr().addr() & !BLOCK_MASK >= IMMIX_HEADER_BYTES);
             if i % 3 == 0 {
                 out.push(heap.make_global(c.get(heap.no_gc())));
             }
@@ -295,7 +295,7 @@ fn immix_offset_zero_survives_pool_reuse_and_move_all() {
         }
         for g in &roots {
             let ptr = g.cell_ptr();
-            assert!(ptr.addr() & !BLOCK_MASK >= CELL_ALIGN);
+            assert!(ptr.addr() & !BLOCK_MASK >= IMMIX_HEADER_BYTES);
             let slot = raw_global_from_cell(ptr);
             assert_eq!(raw_global_cell_ptr(slot), Some(ptr));
             assert_eq!(drop_raw_global(slot), 0);
@@ -809,4 +809,175 @@ fn heap_trace_empty_and_assoc_types_relocate_under_move_all() {
         Some(relocated)
     );
     assert!(heap.verify_auto().is_ok());
+}
+
+#[derive(boa_heap::Trace)]
+struct DirtyImmixOwner {
+    child: core::cell::Cell<crate::HeapValue>,
+}
+
+#[derive(boa_heap::Trace)]
+struct DirtyLargeOwner {
+    child: core::cell::Cell<crate::HeapValue>,
+    #[boa_heap(ignore)]
+    _pad: [u8; 10 * 1024],
+}
+
+fn write_child_cell(cell: &core::cell::Cell<crate::HeapValue>, target: CellPtr, heap: &Heap) {
+    let val =
+        crate::Value::from_raw_in_window(target.to_raw_value().expect("target"), heap.no_gc());
+    cell.set(crate::HeapValue::new(val));
+}
+
+fn read_dirty_child<T: crate::Trace + 'static>(
+    heap: &Heap,
+    owner: CellPtr,
+    field: fn(&T) -> &core::cell::Cell<crate::HeapValue>,
+) -> CellPtr {
+    let payload = heap
+        .cell_ref(owner)
+        .expect("owner live")
+        .downcast_ref::<ManagedCell<T>>(managed_shape::<T>())
+        .expect("owner type")
+        .value();
+    cell_ptr_from_raw_value(read_cell_heap_value(field(payload))).expect("child ptr")
+}
+
+fn setup_promoted_owners(
+    heap: &mut Heap,
+) -> (
+    core::cell::Cell<RawValue>,
+    core::cell::Cell<RawValue>,
+    CellPtr,
+) {
+    use core::cell::Cell;
+    let immix = heap.alloc_managed_raw(DirtyImmixOwner {
+        child: Cell::new(crate::HeapValue::undefined()),
+    });
+    let large = heap.alloc_managed_raw(DirtyLargeOwner {
+        child: Cell::new(crate::HeapValue::undefined()),
+        _pad: [0u8; 10 * 1024],
+    });
+    let perm = heap.alloc_perm(
+        managed_shape::<DirtyImmixOwner>(),
+        ManagedCell::new(DirtyImmixOwner {
+            child: Cell::new(crate::HeapValue::undefined()),
+        }),
+    );
+    let root_immix = Cell::new(immix.to_raw_value().expect("immix raw"));
+    let root_large = Cell::new(large.to_raw_value().expect("large raw"));
+    let mut promote_rv = Visitor::new();
+    promote_rv.visit_raw_value_slot(raw_value_slot_ref(&root_immix));
+    promote_rv.visit_raw_value_slot(raw_value_slot_ref(&root_large));
+    heap.collect_with_roots_visitor(&promote_rv);
+    (root_immix, root_large, perm)
+}
+
+#[test]
+fn mark_dirty_cell_covers_immix_large_perm_and_minor_relocates_root_visitor() {
+    use core::cell::Cell;
+
+    let mut heap = Heap::new();
+    heap.set_verify_on_gc(true);
+    heap.set_move_all(true);
+
+    let (root_immix, root_large, perm_owner) = setup_promoted_owners(&mut heap);
+    let old_immix = cell_ptr_from_raw_value(root_immix.get()).expect("old immix");
+    let old_large = cell_ptr_from_raw_value(root_large.get()).expect("old large");
+    assert!(heap.is_old(old_immix) && heap.is_old(old_large) && heap.is_old(perm_owner));
+
+    let [y_immix, y_large, y_perm, y_root] =
+        [11u64, 22, 33, 44].map(|id| heap.alloc_managed_raw(SmallManaged { id }));
+    let y_root_slot = Cell::new(y_root.to_raw_value().expect("y_root raw"));
+
+    let immix_ref = heap
+        .cell_ref(old_immix)
+        .expect("old immix")
+        .downcast_ref::<ManagedCell<DirtyImmixOwner>>(managed_shape::<DirtyImmixOwner>())
+        .expect("DirtyImmixOwner");
+    write_child_cell(&immix_ref.value().child, y_immix, &heap);
+    let large_ref = heap
+        .cell_ref(old_large)
+        .expect("old large")
+        .downcast_ref::<ManagedCell<DirtyLargeOwner>>(managed_shape::<DirtyLargeOwner>())
+        .expect("DirtyLargeOwner");
+    write_child_cell(&large_ref.value().child, y_large, &heap);
+    let perm_ref = heap
+        .cell_ref(perm_owner)
+        .expect("perm")
+        .downcast_ref::<ManagedCell<DirtyImmixOwner>>(managed_shape::<DirtyImmixOwner>())
+        .expect("perm DirtyImmixOwner");
+    write_child_cell(&perm_ref.value().child, y_perm, &heap);
+
+    let mut rv = Visitor::new();
+    rv.visit_raw_value_slot(raw_value_slot_ref(&root_immix));
+    rv.visit_raw_value_slot(raw_value_slot_ref(&root_large));
+    rv.visit_raw_value_slot(raw_value_slot_ref(&y_root_slot));
+
+    let errs = heap
+        .verify_with_visitor(&rv)
+        .expect_err("missing write barriers must be detected");
+    for (owner, target) in [
+        (old_immix, y_immix),
+        (old_large, y_large),
+        (perm_owner, y_perm),
+    ] {
+        assert!(errs.contains(&VerifyError::MissingWriteBarrier { owner, target }));
+    }
+
+    for cell in [old_immix, old_large, perm_owner, y_root] {
+        mark_dirty_cell(cell);
+    }
+    assert!(heap.verify_with_visitor(&rv).is_ok());
+    assert_eq!(heap.remembered_len(), 3);
+
+    assert_eq!(
+        heap.collect_recommended_with_roots_visitor(&rv),
+        GcKind::Minor
+    );
+    assert_eq!(heap.stats().minor_collections, 1);
+
+    let new_y_root = cell_ptr_from_raw_value(y_root_slot.get()).expect("relocated y_root");
+    let new_y_immix = read_dirty_child::<DirtyImmixOwner>(&heap, old_immix, |o| &o.child);
+    let new_y_large = read_dirty_child::<DirtyLargeOwner>(&heap, old_large, |o| &o.child);
+    let new_y_perm = read_dirty_child::<DirtyImmixOwner>(&heap, perm_owner, |o| &o.child);
+    for (new_p, old_p, id) in [
+        (new_y_root, y_root, 44),
+        (new_y_immix, y_immix, 11),
+        (new_y_large, y_large, 22),
+        (new_y_perm, y_perm, 33),
+    ] {
+        assert_ne!(new_p, old_p);
+        assert_eq!(read_small_managed_id(&heap, new_p), id);
+    }
+}
+
+#[test]
+fn global_slab_o1_reuses_slots_across_chunks_and_survives_out_of_order_drop() {
+    let mut heap = Heap::new();
+    let target = heap.alloc_managed_raw(SmallManaged { id: 7 });
+    let mut slots = Vec::new();
+    for _ in 0..600 {
+        slots.push(raw_global_from_cell(target));
+    }
+    let peak_slots = heap.raw_global_slot_count();
+    assert_eq!(peak_slots, 600);
+
+    for s in slots.drain(..) {
+        assert_eq!(drop_raw_global(s), 0);
+    }
+    assert_eq!(heap.live_raw_globals(), 0);
+
+    // Re-allocating 600 slots reuses every freed slot in O(1) without growing slab capacity.
+    for _ in 0..600 {
+        slots.push(raw_global_from_cell(target));
+    }
+    assert_eq!(heap.raw_global_slot_count(), peak_slots);
+    let leaked = slots.pop().expect("leaked handle");
+    for s in slots {
+        assert_eq!(drop_raw_global(s), 0);
+    }
+    // Dropping the heap before the final handle must not UAF when the leaked handle drops later.
+    drop(heap);
+    assert_eq!(drop_raw_global(leaked), 0);
 }

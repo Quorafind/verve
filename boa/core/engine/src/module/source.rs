@@ -548,19 +548,21 @@ impl SourceTextModule {
 
             // 1. If result is a normal completion, then
             if let Ok(loaded) = &completion {
-                let ModuleKind::SourceText(src) = src.kind() else {
+                let ModuleKind::SourceText(src_mod) = src.kind() else {
                     unreachable!("captured src must be a source text module");
                 };
                 // a. If referrer.[[LoadedModules]] contains a Record whose [[Specifier]] is specifier, then
                 // b. Else,
                 //    i. Append the Record { [[Specifier]]: specifier, [[Module]]: result.[[Value]] } to referrer.[[LoadedModules]].
-                let mut loaded_modules = src.loaded_modules.borrow_mut();
+                let mut loaded_modules = src_mod.loaded_modules.borrow_mut();
                 let entry = loaded_modules
                     .entry(request)
                     .or_insert_with(|| loaded.to_heap());
 
                 //    i. Assert: That Record's [[Module]] is result.[[Value]].
                 assert!(entry.matches(loaded));
+                drop(loaded_modules);
+                src.mark_dirty();
             }
 
             // 2. If payload is a GraphLoadingState Record, then
@@ -690,6 +692,7 @@ impl SourceTextModule {
                 self.loaded_modules
                     .borrow_mut()
                     .insert(request.clone(), fetched.to_heap());
+                module.mark_dirty();
                 fetched
             };
             dependencies.push(loaded);
@@ -1213,7 +1216,10 @@ impl SourceTextModule {
             // 9. If result is an abrupt completion, then
             Err(err) => {
                 // a. For each Cyclic Module Record m of stack, do
-                for m in stack.iter().filter_map(|cmr| cmr.kind().as_source_text()) {
+                for cmr in &stack {
+                    let Some(m) = cmr.kind().as_source_text() else {
+                        continue;
+                    };
                     m.status.borrow_mut().transition(|current| match current {
                         // i. Assert: m.[[Status]] is evaluating.
                         ModuleStatus::Evaluating {
@@ -1240,6 +1246,7 @@ impl SourceTextModule {
                             "can only transition to `Evaluated` from the `Evaluating` or `EvaluatingAsync states"
                         ),
                     });
+                    cmr.mark_dirty();
                 }
                 // b. Assert: module.[[Status]] is evaluated.
                 // c. Assert: module.[[EvaluationError]] is result.
@@ -1336,6 +1343,7 @@ impl SourceTextModule {
             },
             _ => unreachable!("already asserted that this state is `Linked`. "),
         });
+        module_self.mark_dirty();
 
         let module_index = index;
 
@@ -1409,7 +1417,7 @@ impl SourceTextModule {
                     ),
                 };
 
-                let ModuleKind::SourceText(required_module) = required_module.kind() else {
+                let ModuleKind::SourceText(required_module_src) = required_module.kind() else {
                     unreachable!("required_module must be a source text module");
                 };
 
@@ -1428,10 +1436,11 @@ impl SourceTextModule {
                     // 1. Set module.[[PendingAsyncDependencies]] to module.[[PendingAsyncDependencies]] + 1.
                     pending_async_dependencies += 1;
                     // 2. Append module to requiredModule.[[AsyncParentModules]].
-                    required_module
+                    required_module_src
                         .async_parent_modules
                         .borrow_mut()
                         .push(module_self.to_heap());
+                    required_module.mark_dirty();
                 }
             }
         }
@@ -1488,6 +1497,7 @@ impl SourceTextModule {
                 let ModuleKind::SourceText(required_module_src) = required_module.kind() else {
                     unreachable!("iii. Assert: requiredModule is a Cyclic Module Record.");
                 };
+                required_module.mark_dirty();
                 required_module_src.status.borrow_mut().transition(|current| match current {
                 ModuleStatus::Evaluating {
                             environment,
@@ -1812,7 +1822,11 @@ impl SourceTextModule {
 
     /// Compiles the module now, with every function it declares, if it has not been compiled
     /// or linked yet: the code a code cache writes down. Answers whether it is compiled so.
-    pub(crate) fn compile_for_cache(&self, context: &mut Context) -> JsResult<bool> {
+    pub(crate) fn compile_for_cache(
+        &self,
+        module_self: &Module,
+        context: &mut Context,
+    ) -> JsResult<bool> {
         let compiled = {
             let status = self.status.borrow();
             match &*status {
@@ -1829,6 +1843,7 @@ impl SourceTextModule {
         };
         if let ModuleStatus::Unlinked { source, .. } = &mut *self.status.borrow_mut() {
             *source = ModuleSource::Compiled(Box::new(compiled));
+            module_self.mark_dirty();
         }
         Ok(true)
     }
@@ -2058,18 +2073,16 @@ impl SourceTextModule {
                 } => match export_locator.binding_name() {
                     BindingName::Name(name) => {
                         let frame = context.vm.frame();
-                        frame
+                        let env = frame
                             .environments
                             .current_declarative_ref(frame.realm.environment())
-                            .js_expect("must be declarative")?
-                            .kind()
-                            .as_module()
-                            .js_expect("last environment should be the module env")?
-                            .set_indirect(
-                                locator.binding_index(),
-                                &export_locator.module(),
-                                name.clone(),
-                            );
+                            .js_expect("must be declarative")?;
+                        DeclarativeEnvironment::set_indirect(
+                            env,
+                            locator.binding_index(),
+                            &export_locator.module(),
+                            name.clone(),
+                        );
                     }
                     BindingName::Namespace => {
                         let namespace = export_locator.module().namespace(context);
@@ -2131,6 +2144,7 @@ impl SourceTextModule {
                 "should only transition to the `PreLinked` state from the `Linking` state"
             ),
         });
+        module_self.mark_dirty();
 
         // 26. Return unused.
         Ok(())
@@ -2204,24 +2218,38 @@ impl SourceTextModule {
         }
     }
 
-    /// Gets the loaded modules of this module.
-    pub(crate) fn loaded_modules(
+    /// Records a loaded module for `request` if absent and triggers the write barrier on `module_self`.
+    pub(crate) fn insert_loaded_module(
         &self,
-    ) -> &HeapRefCell<FxHashMap<super::ModuleRequest, HeapModule>> {
-        &self.loaded_modules
+        module_self: &Module,
+        request: super::ModuleRequest,
+        loaded: HeapModule,
+    ) {
+        self.loaded_modules
+            .borrow_mut()
+            .entry(request)
+            .or_insert(loaded);
+        module_self.mark_dirty();
     }
 
     /// Gets the import meta object of this module, or initializes
     /// it using the provided callback.
-    pub(crate) fn get_or_init_import_meta(&self, init: impl FnOnce() -> JsObject) -> JsObject {
+    pub(crate) fn get_or_init_import_meta(
+        &self,
+        module_self: &Module,
+        init: impl FnOnce() -> JsObject,
+    ) -> JsObject {
         if let Some(import_meta) = self.import_meta.borrow().as_ref() {
             return import_meta.to_js_object();
         }
         let import_meta = init();
-        self.import_meta
+        let result = self
+            .import_meta
             .borrow_mut()
             .get_or_insert_with(|| HeapObj::from_js_object(import_meta))
-            .to_js_object()
+            .to_js_object();
+        module_self.mark_dirty();
+        result
     }
 
     /// Gets the declarative environment of this module.
@@ -2427,6 +2455,7 @@ fn async_module_execution_rejected(
             },
             _ => unreachable!(),
         });
+    module.mark_dirty();
 
     // 8. NOTE: module.[[AsyncEvaluationOrder]] is set to done for symmetry with
     //    AsyncModuleExecutionFulfilled. In InnerModuleEvaluation, the value of a

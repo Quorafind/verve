@@ -386,33 +386,17 @@ async fn load_dyn_import(
                 panic!("referrer cannot be a synthetic module");
             };
 
-            let mut loaded_modules = src.loaded_modules().borrow_mut();
-
             //     a. If referrer.[[LoadedModules]] contains a Record whose [[Specifier]] is specifier, then
             //     b. Else,
             //         i. Append the Record { [[Specifier]]: specifier, [[Module]]: result.[[Value]] } to referrer.[[LoadedModules]].
-            let entry = loaded_modules
-                .entry(request)
-                .or_insert_with(|| module.to_heap());
-
-            //         i. Assert: That Record's [[Module]] is result.[[Value]].
-            let _ = entry; // Su: not asserted, see boa/SU.md (a host may resolve a pair anew).
-
-            // Same steps apply to referrers below
+            //         i. Assert: That Record's [[Module]] is result.[[Value]]. (Su: not asserted, see boa/SU.md)
+            src.insert_loaded_module(&mod_ref, request, module.to_heap());
         }
         Referrer::Realm(realm) => {
-            let mut loaded_modules = realm.loaded_modules().borrow_mut();
-            let entry = loaded_modules
-                .entry(request.specifier().clone())
-                .or_insert_with(|| module.to_heap());
-            let _ = entry; // Su: not asserted, see boa/SU.md (a host may resolve a pair anew).
+            realm.insert_loaded_module(request.specifier().clone(), module.to_heap());
         }
         Referrer::Script(script) => {
-            let mut loaded_modules = script.loaded_modules().borrow_mut();
-            let entry = loaded_modules
-                .entry(request.specifier().clone())
-                .or_insert_with(|| module.to_heap());
-            let _ = entry; // Su: not asserted, see boa/SU.md (a host may resolve a pair anew).
+            script.insert_loaded_module(request.specifier().clone(), module.to_heap());
         }
     }
 

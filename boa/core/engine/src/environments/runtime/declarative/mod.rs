@@ -8,7 +8,7 @@ pub(crate) use global::GlobalEnvironment;
 pub(crate) use lexical::LexicalEnvironment;
 pub(crate) use module::ModuleEnvironment;
 
-use crate::{JsResult, JsValue};
+use crate::{JsObject, JsResult, JsString, JsValue, heap::HeapBox, module::Module};
 use boa_heap::Trace;
 use std::cell::Cell;
 
@@ -80,14 +80,52 @@ impl DeclarativeEnvironment {
         self.kind.get(index)
     }
 
-    /// Sets the binding value from the environment by index.
+    /// Sets the binding value from the environment by index and invokes the generational write
+    /// barrier on `this`.
     ///
     /// # Panics
     ///
     /// Panics if the binding value is out of range.
     #[track_caller]
-    pub(crate) fn set(&self, index: u32, value: JsValue) {
-        self.kind.set(index, value);
+    pub(crate) fn set(this: &HeapBox<Self>, index: u32, value: JsValue) {
+        this.kind.set(index, value);
+        this.mark_dirty();
+    }
+
+    /// Binds the `this` value of a function environment and invokes the generational write barrier
+    /// on `this`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `this` is not a function environment.
+    pub(crate) fn bind_this_value(this: &HeapBox<Self>, value: JsObject) -> JsResult<()> {
+        let func = this
+            .kind
+            .as_function()
+            .expect("bind_this_value requires a function environment");
+        func.bind_this_value(value)?;
+        this.mark_dirty();
+        Ok(())
+    }
+
+    /// Creates an indirect binding reference on a module environment and invokes the generational
+    /// write barrier on `this`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `this` is not a module environment or `index` is out of range.
+    #[track_caller]
+    pub(crate) fn set_indirect(
+        this: &HeapBox<Self>,
+        index: u32,
+        target_module: &Module,
+        target_binding: JsString,
+    ) {
+        this.kind
+            .as_module()
+            .expect("set_indirect requires a module environment")
+            .set_indirect(index, target_module, target_binding);
+        this.mark_dirty();
     }
 
     #[track_caller]
@@ -214,7 +252,7 @@ impl DeclarativeEnvironmentKind {
     ///
     /// Panics if the binding value is out of range.
     #[track_caller]
-    pub(crate) fn set(&self, index: u32, value: JsValue) {
+    fn set(&self, index: u32, value: JsValue) {
         match self {
             Self::Lexical(inner) => inner.set(index, value),
             Self::Global(inner) => inner.set(index, value),

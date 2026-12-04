@@ -322,11 +322,12 @@ pub fn adopt_port(end: PortEnd, context: &mut Context) -> JsResult<JsValue> {
 fn attach(port: &JsObject, end: PortEnd, context: &mut Context) -> JsResult<()> {
     let wake = Arc::clone(&crate::shared(context).wake);
     end.set_waker(Arc::new(move || wake.wake()));
-    let messaging = &dom(context)?.messaging;
-    messaging
+    let dom = dom(context)?;
+    dom.messaging
         .remotes
         .borrow_mut()
         .push((HeapObj::from_js_object(port.clone()), end));
+    dom.mark_dirty();
     Ok(())
 }
 
@@ -561,11 +562,12 @@ fn make_channel(
         context.heap_mut(),
     );
     let channel = JsObject::from_proto_and_data_in(prototype.clone(), data, context.heap_mut());
-    dom(context)?
-        .messaging
+    let dom = dom(context)?;
+    dom.messaging
         .channels
         .borrow_mut()
         .push(HeapObj::from_js_object(channel.clone()));
+    dom.mark_dirty();
     Ok(channel)
 }
 

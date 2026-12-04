@@ -238,7 +238,7 @@ impl LazyCode {
     /// through what it should not have, a code block that cannot be read back.
     fn compile(
         &self,
-        stub: &CodeBlock,
+        stub: &HeapBox<CodeBlock>,
         eager: bool,
         interner: &mut Interner,
         heap: &mut boa_heap::Heap,
@@ -270,6 +270,7 @@ impl LazyCode {
             "a lazily compiled function must be what its stub said it would be"
         );
         *self.compiled.borrow_mut() = Some(code.clone());
+        stub.mark_dirty();
         Ok(code)
     }
 }
