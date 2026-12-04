@@ -12,6 +12,7 @@ use std::{cell::Cell, fmt::Write};
 use crate::{
     Context, JsArgs, JsData, JsNativeError, JsResult, JsString, JsValue,
     builtins::function::OrdinaryFunction,
+    heap::{HeapBox, HeapRefCell, HeapVal},
     js_string,
     native_function::NativeFunction,
     object::{FunctionObjectBuilder, JsObject, ObjectInitializer, builtins::JsArray},
@@ -22,7 +23,7 @@ use crate::{
     },
 };
 use boa_ast::Position;
-use boa_gc::{Finalize, Gc, GcRefCell, Trace};
+use boa_gc::{Finalize, Trace};
 
 use super::Error;
 
@@ -242,7 +243,7 @@ pub(super) fn capture_stack_trace(
     #[derive(Trace, Finalize)]
     struct Captured {
         backtrace: Backtrace,
-        formatted: GcRefCell<Option<JsValue>>,
+        formatted: HeapRefCell<Option<HeapVal>>,
     }
 
     let Some(target) = args.get_or_undefined(0).as_object() else {
@@ -257,22 +258,22 @@ pub(super) fn capture_stack_trace(
 
     // The stack is formatted when first read, as in V8, so a `message` or `name` set after the
     // capture is in its first line.
-    let captured = Gc::new(Captured {
+    let captured = HeapBox::new(Captured {
         backtrace,
-        formatted: GcRefCell::new(None),
+        formatted: HeapRefCell::new(None),
     });
     let get = FunctionObjectBuilder::new(
         context.vm.realm(),
         NativeFunction::from_copy_closure_with_captures(
-            |this, _, captured: &Gc<Captured>, context| {
+            |this, _, captured: &HeapBox<Captured>, context| {
                 if let Some(value) = captured.formatted.borrow().as_ref() {
-                    return Ok(value.clone());
+                    return Ok(value.to_js_value());
                 }
                 let Some(this) = this.as_object() else {
                     return Ok(JsValue::undefined());
                 };
                 let value = format_stack(&this, &captured.backtrace, context)?;
-                *captured.formatted.borrow_mut() = Some(value.clone());
+                *captured.formatted.borrow_mut() = Some(HeapVal::from_js_value(value.clone()));
                 Ok(value)
             },
             captured,

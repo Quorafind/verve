@@ -14,6 +14,7 @@ use boa_gc::{Ephemeron, Finalize, Gc, Trace, WeakGc};
 use crate::{
     Context, JsArgs, JsData, JsObject, JsResult, JsSymbol, JsValue, JsVariant,
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+    heap::HeapVal,
     job::{Job, JobCallback, NativeAsyncJob},
     js_error, js_string,
     object::{
@@ -61,7 +62,7 @@ impl Finalize for CleanupSignaler {
 #[derive(Trace, Finalize)]
 pub(crate) struct RegistryCell {
     target: Ephemeron<ErasedVTableObject, CleanupSignaler>,
-    held_value: JsValue,
+    held_value: HeapVal,
     unregister_token: Option<WeakGc<ErasedVTableObject>>,
 }
 
@@ -289,7 +290,7 @@ impl FinalizationRegistry {
                     dirty: Cell::new(Some(Arc::clone(&registry.cleanup_dirty))),
                 },
             ),
-            held_value: held_value.clone(),
+            held_value: HeapVal::from_js_value(held_value.clone()),
             unregister_token,
         };
 
@@ -411,10 +412,11 @@ impl FinalizationRegistry {
                 // b. Remove cell from finalizationRegistry.[[Cells]].
                 let cell = obj.borrow_mut().data_mut().cells.swap_remove(i);
                 // c. Perform ? HostCallJobCallback(callback, undefined, « cell.[[HeldValue]] »).
+                let held_value = cell.held_value.to_js_value();
                 let result = context.host_hooks().call_job_callback(
                     &callback,
                     &JsValue::undefined(),
-                    slice::from_ref(&cell.held_value),
+                    slice::from_ref(&held_value),
                     context,
                 );
 

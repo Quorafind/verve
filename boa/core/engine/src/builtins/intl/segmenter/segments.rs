@@ -6,6 +6,7 @@ use crate::{
     JsValue,
     builtins::{BuiltInBuilder, IntrinsicObject},
     context::intrinsics::Intrinsics,
+    heap::HeapObj,
     js_string,
     realm::Realm,
 };
@@ -14,7 +15,7 @@ use super::{SegmentIterator, Segmenter, create_segment_data_object};
 
 #[derive(Debug, Trace, Finalize, JsData)]
 pub(crate) struct Segments {
-    segmenter: JsObject,
+    segmenter: HeapObj,
     string: JsString,
 }
 
@@ -44,7 +45,10 @@ impl Segments {
         JsObject::from_proto_and_data_with_shared_shape_in(
             &context.root_shape,
             context.intrinsics().objects().segments_prototype(),
-            Self { segmenter, string },
+            Self {
+                segmenter: HeapObj::from_js_object(segmenter),
+                string,
+            },
             &mut context.heap,
         )
         .upcast()
@@ -68,6 +72,7 @@ impl Segments {
         // 3. Let segmenter be segments.[[SegmentsSegmenter]].
         let segmenter = segments
             .segmenter
+            .as_js_object()
             .downcast_ref::<Segmenter>()
             .js_expect("segments object should contain a segmenter")?;
 
@@ -123,9 +128,11 @@ impl Segments {
         // 3. Let segmenter be segments.[[SegmentsSegmenter]].
         // 4. Let string be segments.[[SegmentsString]].
         // 5. Return ! CreateSegmentIterator(segmenter, string).
-        Ok(
-            SegmentIterator::create(segments.segmenter.clone(), segments.string.clone(), context)
-                .into(),
+        Ok(SegmentIterator::create(
+            segments.segmenter.to_js_object(),
+            segments.string.clone(),
+            context,
         )
+        .into())
     }
 }

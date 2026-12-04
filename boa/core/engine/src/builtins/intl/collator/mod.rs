@@ -15,12 +15,10 @@ use crate::{
         options::get_option,
     },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+    heap::HeapObj,
     js_string,
     native_function::NativeFunction,
-    object::{
-        FunctionObjectBuilder, JsFunction, JsObject,
-        internal_methods::get_prototype_from_constructor,
-    },
+    object::{FunctionObjectBuilder, JsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
@@ -50,7 +48,7 @@ pub(crate) struct Collator {
     sensitivity: Sensitivity,
     ignore_punctuation: bool,
     collator: icu_collator::Collator,
-    bound_compare: Option<JsFunction>,
+    bound_compare: Option<HeapObj>,
 }
 
 // SAFETY: only `bound_compare` is a traceable object.
@@ -353,15 +351,15 @@ impl Collator {
         //     a. Let F be a new built-in function object as defined in 10.3.3.1.
         //     b. Set F.[[Collator]] to collator.
         //     c. Set collator.[[BoundCompare]] to F.
-        let bound_compare = if let Some(f) = collator.bound_compare.clone() {
-            f
+        let bound_compare = if let Some(f) = collator.bound_compare.as_ref() {
+            f.to_js_object()
         } else {
             let bound_compare = FunctionObjectBuilder::new(
                 context.vm.realm(),
                 // 10.3.3.1. Collator Compare Functions
                 // https://tc39.es/ecma402/#sec-collator-compare-functions
                 NativeFunction::from_copy_closure_with_captures(
-                    |_, args, collator, context| {
+                    |_, args, collator: &HeapObj, context| {
                         // 1. Let collator be F.[[Collator]].
                         // 2. Assert: Type(collator) is Object and collator has an [[InitializedCollator]] internal slot.
                         // 3. If x is not provided, let x be undefined.
@@ -384,6 +382,7 @@ impl Collator {
                         // NOTE: The collator is borrowed only now, since `ToString` above can run
                         // user code that reads `compare` and so borrows the collator mutably.
                         let collator = collator
+                            .as_js_object()
                             .downcast_ref::<Self>()
                             .js_expect("checked above that the object was a collator object")?;
 
@@ -391,13 +390,14 @@ impl Collator {
 
                         Ok(result.into())
                     },
-                    collator_obj,
+                    HeapObj::from_js_object(collator_obj),
                 ),
             )
             .length(2)
             .build_in(&mut context.heap);
 
-            collator.bound_compare = Some(bound_compare.clone());
+            let bound_compare: JsObject = bound_compare.into();
+            collator.bound_compare = Some(HeapObj::from_js_object(bound_compare.clone()));
             bound_compare
         };
 

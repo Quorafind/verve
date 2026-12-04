@@ -22,6 +22,7 @@ use crate::{
     Context, JsArgs, JsData, JsExpect, JsResult, JsString,
     builtins::{BuiltInObject, iterable::IteratorHint, map},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+    heap::HeapObj,
     js_error, js_string,
     native_function::NativeFunction,
     object::{
@@ -1321,7 +1322,7 @@ impl OrdinaryObject {
         let closure = FunctionObjectBuilder::new(
             context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
-                |_, args, obj, context| {
+                |_, args, obj: &HeapObj, context| {
                     let key = args.get_or_undefined(0);
                     let value = args.get_or_undefined(1);
 
@@ -1329,12 +1330,16 @@ impl OrdinaryObject {
                     let property_key = key.to_property_key(context)?;
 
                     // b. Perform ! CreateDataPropertyOrThrow(obj, propertyKey, value).
-                    obj.create_data_property_or_throw(property_key, value.clone(), context)?;
+                    obj.as_js_object().create_data_property_or_throw(
+                        property_key,
+                        value.clone(),
+                        context,
+                    )?;
 
                     // c. Return undefined.
                     Ok(JsValue::undefined())
                 },
-                obj.clone(),
+                HeapObj::from_js_object(obj.clone()),
             ),
         );
 

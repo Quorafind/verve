@@ -8,6 +8,7 @@ use crate::{
     Context, JsData, JsExpect, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
     builtins::{BuiltInBuilder, IntrinsicObject, iterable::create_iter_result_object},
     context::intrinsics::Intrinsics,
+    heap::HeapObj,
     js_string,
     property::Attribute,
     realm::Realm,
@@ -53,7 +54,7 @@ impl NativeSegmentIterator<'_, '_> {
 
 #[derive(Debug, Trace, Finalize, JsData)]
 pub(crate) struct SegmentIterator {
-    segmenter: JsObject,
+    segmenter: HeapObj,
     string: JsString,
     next_segment_index: usize,
 }
@@ -94,7 +95,7 @@ impl SegmentIterator {
                 .iterator_prototypes()
                 .segment(),
             Self {
-                segmenter,
+                segmenter: HeapObj::from_js_object(segmenter),
                 string,
                 next_segment_index: 0,
             },
@@ -126,6 +127,7 @@ impl SegmentIterator {
             // 3. Let segmenter be iterator.[[IteratingSegmenter]].
             let segmenter = iter
                 .segmenter
+                .as_js_object()
                 .downcast_ref::<Segmenter>()
                 .js_expect("segment iterator object should contain a segmenter")
                 .ok()?;

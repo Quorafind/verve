@@ -28,10 +28,10 @@ use crate::{
         options::get_option,
     },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+    heap::HeapObj,
     js_string,
     object::{
-        FunctionObjectBuilder, JsFunction, ObjectInitializer,
-        internal_methods::get_prototype_from_constructor,
+        FunctionObjectBuilder, ObjectInitializer, internal_methods::get_prototype_from_constructor,
     },
     property::{Attribute, PropertyDescriptor},
     realm::Realm,
@@ -120,7 +120,7 @@ pub(crate) struct NumberFormat {
     digit_options: DigitFormatOptions,
     use_grouping: GroupingStrategy,
     sign_display: SignDisplay,
-    bound_format: Option<JsFunction>,
+    bound_format: Option<HeapObj>,
 }
 
 // SAFETY: the implementation correctly traces the only field
@@ -597,8 +597,8 @@ impl NumberFormat {
         let nf_clone = nf.clone();
         let mut nf = nf.borrow_mut();
 
-        let bound_format = if let Some(f) = nf.data_mut().bound_format.clone() {
-            f
+        let bound_format = if let Some(f) = nf.data_mut().bound_format.as_ref() {
+            f.to_js_object()
         } else {
             // 4. If nf.[[BoundFormat]] is undefined, then
             //     a. Let F be a new built-in function object as defined in Number Format Functions (15.5.2).
@@ -609,7 +609,7 @@ impl NumberFormat {
                 // Number Format Functions
                 // <https://tc39.es/ecma402/#sec-number-format-functions>
                 NativeFunction::from_copy_closure_with_captures(
-                    |_, args, nf, context| {
+                    |_, args, nf: &HeapObj<Self>, context| {
                         // 1. Let nf be F.[[NumberFormat]].
                         // 2. Assert: Type(nf) is Object and nf has an [[InitializedNumberFormat]] internal slot.
 
@@ -620,15 +620,23 @@ impl NumberFormat {
                         let mut x = to_intl_mathematical_value(value, context)?;
 
                         // 5. Return FormatNumeric(nf, x).
-                        Ok(js_string!(nf.borrow().data().format(&mut x).write_to_string()).into())
+                        Ok(js_string!(
+                            nf.as_js_object()
+                                .borrow()
+                                .data()
+                                .format(&mut x)
+                                .write_to_string()
+                        )
+                        .into())
                     },
-                    nf_clone,
+                    HeapObj::from_js_object(nf_clone),
                 ),
             )
             .length(2)
             .build_in(&mut context.heap);
 
-            nf.data_mut().bound_format = Some(bound_format.clone());
+            let bound_format: JsObject = bound_format.into();
+            nf.data_mut().bound_format = Some(HeapObj::from_js_object(bound_format.clone()));
             bound_format
         };
 
