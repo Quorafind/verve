@@ -25,7 +25,7 @@ path = "src/bin/verve.rs"
 # `verve-browser`: standalone multi-tab sandboxed web browser, zero Electron deps.
 members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-page", "crates/verve-webview", "crates/verve-browser", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout"]
 # Boa keeps its own workspace, as upstream has it, so `git subtree pull` stays a plain merge.
-exclude = ["boa"]
+exclude = ["boa", "patches/taffy"]
 
 [workspace.dependencies]
 # GPUI is Rebon's fork of Zed's, at the revision Rebon itself locks (rebon/app/Cargo.toml,
@@ -214,6 +214,9 @@ boa_interner = { path = "boa/core/interner" }
 boa_macros = { path = "boa/core/macros" }
 boa_parser = { path = "boa/core/parser" }
 boa_string = { path = "boa/core/string" }
+# Local patch for `taffy = 0.13.0` fixing the IEEE-754 `f32` ULP infinite loop in CSS Grid
+# `distribute_space_up_to_limits` (e.g. `47.76185 + (218.84532 - 47.76185) < 218.84532`).
+taffy = { path = "patches/taffy" }
 
 # The interpreter unoptimised is several times slower, in tests as anywhere.
 [profile.dev.package.boa_engine]
