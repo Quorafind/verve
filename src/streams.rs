@@ -3678,22 +3678,11 @@ pub(crate) fn native_transform<T: Trace + Clone + 'static>(
 
 // ─── TextEncoderStream and TextDecoderStream ────────────────────────────────────────────────
 
-/// A text stream's carry-over between chunks: a high surrogate waiting for its pair, or the
-/// bytes of a character split across chunks.
+/// A `TextEncoderStream`'s carry-over between chunks: a high surrogate waiting for its pair.
 #[derive(Trace, Finalize, JsData, Default)]
 struct TextCarry {
     #[unsafe_ignore_trace]
     high_surrogate: Option<u16>,
-    #[unsafe_ignore_trace]
-    pending: Vec<u8>,
-    #[unsafe_ignore_trace]
-    bom_seen: bool,
-    #[unsafe_ignore_trace]
-    encoding: String,
-    #[unsafe_ignore_trace]
-    fatal: bool,
-    #[unsafe_ignore_trace]
-    ignore_bom: bool,
 }
 
 fn construct_text_encoder_stream(
@@ -3759,117 +3748,6 @@ fn construct_text_encoder_stream(
     .into())
 }
 
-/// The encoding a `TextDecoder` label names, as `TextDecoder` reads them.
-fn decoder_encoding(label: &str) -> Option<&'static str> {
-    match label.trim().to_ascii_lowercase().as_str() {
-        "utf-8" | "utf8" | "unicode-1-1-utf-8" => Some("utf-8"),
-        "utf-16le" | "utf-16" => Some("utf-16le"),
-        "latin1" | "iso-8859-1" | "windows-1252" | "ascii" | "us-ascii" => Some("windows-1252"),
-        _ => None,
-    }
-}
-
-/// Decodes what is pending in `carry` — all of it when `last` — leaving a character split
-/// across chunks for the next one.
-fn decode_carry(carry: &mut TextCarry, last: bool) -> Result<String, &'static str> {
-    let mut out = String::new();
-    match carry.encoding.as_str() {
-        "utf-16le" => {
-            if !carry.bom_seen && !carry.ignore_bom {
-                if carry.pending.len() < 2 && !last {
-                    return Ok(out);
-                }
-                if carry.pending.starts_with(&[0xff, 0xfe]) {
-                    carry.pending.drain(..2);
-                }
-            }
-            carry.bom_seen = true;
-            let whole = carry.pending.len() / 2 * 2;
-            let mut units: Vec<u16> = carry.pending[..whole]
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                .collect();
-            let mut keep: Vec<u8> = carry.pending[whole..].to_vec();
-            if !last && units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
-                let high = units.pop().expect("a unit");
-                let mut held = high.to_le_bytes().to_vec();
-                held.extend(keep);
-                keep = held;
-            }
-            for c in char::decode_utf16(units) {
-                match c {
-                    Ok(c) => out.push(c),
-                    Err(_) if carry.fatal => return Err("The data is not valid utf-16le"),
-                    Err(_) => out.push('\u{FFFD}'),
-                }
-            }
-            if last && !keep.is_empty() {
-                if carry.fatal {
-                    return Err("The data ends in the middle of a character");
-                }
-                out.push('\u{FFFD}');
-                keep.clear();
-            }
-            carry.pending = keep;
-        }
-        "windows-1252" => {
-            out.extend(carry.pending.drain(..).map(char::from));
-        }
-        _ => {
-            if !carry.bom_seen && !carry.ignore_bom {
-                if carry.pending.len() < 3
-                    && [0xef, 0xbb, 0xbf].starts_with(&carry.pending)
-                    && !last
-                {
-                    return Ok(out);
-                }
-                if carry.pending.starts_with(&[0xef, 0xbb, 0xbf]) {
-                    carry.pending.drain(..3);
-                }
-            }
-            carry.bom_seen = true;
-            let mut at = 0;
-            loop {
-                match std::str::from_utf8(&carry.pending[at..]) {
-                    Ok(text) => {
-                        out.push_str(text);
-                        at = carry.pending.len();
-                        break;
-                    }
-                    Err(error) => {
-                        let valid = error.valid_up_to();
-                        out.push_str(
-                            std::str::from_utf8(&carry.pending[at..at + valid])
-                                .expect("valid utf-8"),
-                        );
-                        at += valid;
-                        match error.error_len() {
-                            Some(bad) => {
-                                if carry.fatal {
-                                    return Err("The data is not valid utf-8");
-                                }
-                                out.push('\u{FFFD}');
-                                at += bad;
-                            }
-                            None if last => {
-                                if carry.fatal {
-                                    return Err("The data ends in the middle of a character");
-                                }
-                                out.push('\u{FFFD}');
-                                at = carry.pending.len();
-                                break;
-                            }
-                            None => break,
-                        }
-                    }
-                }
-            }
-            carry.pending.drain(..at);
-        }
-    }
-    Ok(out)
-}
-
 fn construct_text_decoder_stream(
     this: &JsValue,
     args: &[JsValue],
@@ -3881,29 +3759,20 @@ fn construct_text_decoder_stream(
             "Class constructor TextDecoderStream cannot be invoked without 'new'",
         ));
     }
-    let label = match arg(args, 0) {
-        l if l.is_undefined() => "utf-8".to_owned(),
-        l => text_of(&l, context)?,
-    };
-    let encoding = decoder_encoding(&label).ok_or_else(|| {
-        crate::native::range_error(format!(
-            "TextDecoderStream: the encoding '{label}' is not supported"
-        ))
-    })?;
-    let options = arg(args, 1);
-    let fatal = get(&options, "fatal", context)?.to_boolean();
-    let ignore_bom = get(&options, "ignoreBOM", context)?.to_boolean();
+    let decoding =
+        crate::encoding::decoding_from("TextDecoderStream", &arg(args, 0), &arg(args, 1), context)?;
+    let (encoding, fatal, ignore_bom) = (decoding.name(), decoding.fatal(), decoding.ignore_bom());
     let carry = JsObject::from_proto_and_data(
         None,
-        TextCarry {
-            encoding: encoding.to_owned(),
-            fatal,
-            ignore_bom,
-            high_surrogate: None,
-            pending: Vec::new(),
-            bom_seen: false,
-        },
+        crate::encoding::DecoderState(std::cell::RefCell::new(decoding)),
     );
+    fn decode(carry: &JsObject, bytes: &[u8], stream: bool) -> JsResult<String> {
+        let state = carry
+            .downcast_ref::<crate::encoding::DecoderState>()
+            .expect("a decoder");
+        let text = state.0.borrow_mut().decode(bytes, stream);
+        text.map_err(|()| type_error("TextDecoderStream: The encoded data was not valid."))
+    }
     let transform = native_transform(
         context,
         carry,
@@ -3911,23 +3780,14 @@ fn construct_text_decoder_stream(
             let bytes = crate::encoding::bytes_of(&chunk, cx)?.ok_or_else(|| {
                 type_error("TextDecoderStream: a chunk must be an ArrayBuffer or a view of one")
             })?;
-            let text = {
-                let mut c = carry.downcast_mut::<TextCarry>().expect("a carry");
-                c.pending.extend(bytes);
-                decode_carry(&mut c, false)
-            };
-            let text = text.map_err(type_error)?;
+            let text = decode(carry, &bytes, true)?;
             if !text.is_empty() {
                 transform_enqueue(cx, controller, js_text(&text))?;
             }
             Ok(())
         },
         |carry, controller, cx| {
-            let text = decode_carry(
-                &mut carry.downcast_mut::<TextCarry>().expect("a carry"),
-                true,
-            )
-            .map_err(type_error)?;
+            let text = decode(carry, &[], false)?;
             if !text.is_empty() {
                 transform_enqueue(cx, controller, js_text(&text))?;
             }
@@ -3935,7 +3795,7 @@ fn construct_text_decoder_stream(
         },
     )?;
     let extra = object(context);
-    extra.set(js_string!("encoding"), js_text(encoding), false, context)?;
+    extra.set(js_string!("encoding"), js_text(&encoding), false, context)?;
     extra.set(js_string!("fatal"), fatal, false, context)?;
     extra.set(js_string!("ignoreBOM"), ignore_bom, false, context)?;
     Ok(pair_instance(
