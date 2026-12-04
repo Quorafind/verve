@@ -24,10 +24,30 @@ use crate::state::{State, shared};
 /// The number a canvas, gradient, pattern, path or bitmap is stored under.
 pub type CanvasId = u32;
 
+/// The rendering context mode locked to a canvas on its first successful `getContext()` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextMode {
+    TwoD,
+    BitmapRenderer,
+    #[cfg(feature = "gpu")]
+    WebGpu,
+    #[cfg(feature = "gpu")]
+    WebGl,
+    #[cfg(feature = "gpu")]
+    WebGl2,
+}
+
 /// A document's canvas state.
 #[derive(Default)]
 pub struct CanvasStore {
     pub canvases: HashMap<CanvasId, Canvas2d>,
+    /// The locked context mode of each canvas that has handed out a rendering context.
+    pub modes: HashMap<CanvasId, ContextMode>,
+    /// The owner (DOM element or OffscreenCanvas) of each canvas id, across 2D and GPU contexts.
+    pub owners: HashMap<CanvasId, CanvasOwner>,
+    /// WebGPU and WebGL 1/2 contexts and offscreen surfaces when the `gpu` feature is enabled.
+    #[cfg(feature = "gpu")]
+    pub gpu: crate::canvas::gpu_store::GpuStore,
     pub gradients: HashMap<CanvasId, GradientSpec>,
     pub patterns: HashMap<CanvasId, PatternSpec>,
     /// `Path2D`'s paths.
@@ -47,15 +67,61 @@ pub struct CanvasStore {
 }
 
 impl CanvasStore {
-    fn allocate(&mut self) -> CanvasId {
+    pub(crate) fn allocate(&mut self) -> CanvasId {
         self.next += 1;
         self.next
     }
 
     pub fn add_canvas(&mut self, canvas: Canvas2d) -> CanvasId {
         let id = self.allocate();
+        self.owners.insert(id, canvas.owner);
         self.canvases.insert(id, canvas);
         id
+    }
+
+    /// The owner of `id`, whether 2D or GPU-backed.
+    pub fn owner_of(&self, id: CanvasId) -> Option<CanvasOwner> {
+        self.owners
+            .get(&id)
+            .copied()
+            .or_else(|| self.canvases.get(&id).map(|canvas| canvas.owner))
+    }
+
+    /// Current pixel dimensions of canvas `id`, whether 2D or GPU-backed.
+    pub fn canvas_size(&self, id: CanvasId) -> Option<(u32, u32)> {
+        if let Some(canvas) = self.canvases.get(&id) {
+            return Some((canvas.width, canvas.height));
+        }
+        #[cfg(feature = "gpu")]
+        if let Some(entry) = self.gpu.entries.get(&id) {
+            return Some((entry.width, entry.height));
+        }
+        None
+    }
+
+    /// Resizes one side of canvas `id`, dispatching to 2D or GPU backing as appropriate.
+    pub fn resize_canvas_side(&mut self, id: CanvasId, axis: crate::canvas::Axis, value: u32) {
+        if let Some(canvas) = self.canvases.get_mut(&id) {
+            canvas.resize_side(axis, value);
+        }
+        #[cfg(feature = "gpu")]
+        if let Some(entry) = self.gpu.entries.get(&id) {
+            let (width, height) = match axis {
+                crate::canvas::Axis::Width => (value, entry.height),
+                crate::canvas::Axis::Height => (entry.width, value),
+            };
+            self.gpu.resize(id, width, height);
+        }
+    }
+
+    /// Exports the current premultiplied pixels of canvas `id` and its taint flag.
+    pub fn export_canvas(&mut self, id: CanvasId) -> Option<(Option<Pixmap>, bool)> {
+        #[cfg(feature = "gpu")]
+        if let Some(exported) = self.gpu.export_pixmap(id) {
+            return Some(exported);
+        }
+        let canvas = self.canvases.get(&id)?;
+        Some((canvas.pixmap.clone(), canvas.tainted))
     }
 
     pub fn add_gradient(&mut self, gradient: GradientSpec) -> CanvasId {
@@ -113,7 +179,20 @@ impl CanvasStore {
 
     /// Drops what the nodes in `gone` drew into.
     pub fn forget_elements(&mut self, gone: &HashSet<NodeId>) {
+        let dropped: Vec<CanvasId> = self
+            .elements
+            .iter()
+            .filter(|(node, _)| gone.contains(node))
+            .map(|(_, id)| *id)
+            .collect();
         self.elements.retain(|node, _| !gone.contains(node));
+        for id in dropped {
+            self.canvases.remove(&id);
+            self.modes.remove(&id);
+            self.owners.remove(&id);
+            #[cfg(feature = "gpu")]
+            self.gpu.forget(id);
+        }
         self.canvases.retain(|_, canvas| match canvas.owner {
             CanvasOwner::Element(node) => !gone.contains(&node),
             CanvasOwner::Offscreen => true,
@@ -153,12 +232,12 @@ pub fn owner_of_context(this: &JsValue, context: &mut Context) -> JsResult<JsVal
     let id = handle_of(this, Kind::Context2d)
         .or_else(|| handle_of(this, Kind::BitmapRenderer))
         .ok_or_else(|| illegal_invocation("CanvasRenderingContext2D"))?;
-    let owner = shared(context)
-        .borrow()
-        .canvas
-        .canvases
-        .get(&id)
-        .map(|canvas| canvas.owner);
+    owner_value_of(id, context)
+}
+
+/// Resolves the `HTMLCanvasElement` or `OffscreenCanvas` owning canvas `id`.
+pub fn owner_value_of(id: CanvasId, context: &mut Context) -> JsResult<JsValue> {
+    let owner = shared(context).borrow().canvas.owner_of(id);
     Ok(match owner {
         Some(CanvasOwner::Element(node)) => wrap(context, node),
         Some(CanvasOwner::Offscreen) => {
@@ -194,18 +273,23 @@ pub fn read_canvas<R>(
 
 /// Every canvas whose pixels moved since the last frame: the nodes the drawer must repaint.
 pub fn commit(state: &mut State) -> Vec<NodeId> {
-    state
+    #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+    let mut nodes: Vec<NodeId> = state
         .canvas
         .canvases
         .values_mut()
         .filter_map(Canvas2d::commit)
-        .collect()
+        .collect();
+    #[cfg(feature = "gpu")]
+    nodes.extend(state.canvas.gpu.commit());
+    nodes
 }
 
 /// The frames the drawer paints, by the `<canvas>` they belong to.
 pub fn snapshot_canvases(state: &State) -> HashMap<NodeId, CanvasFrame> {
     let attached = |node: &NodeId| state.dom.is_connected(*node);
-    state
+    #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+    let mut frames: HashMap<NodeId, CanvasFrame> = state
         .canvas
         .canvases
         .values()
@@ -215,7 +299,10 @@ pub fn snapshot_canvases(state: &State) -> HashMap<NodeId, CanvasFrame> {
             }
             _ => None,
         })
-        .collect()
+        .collect();
+    #[cfg(feature = "gpu")]
+    state.canvas.gpu.snapshot_into(attached, &mut frames);
+    frames
 }
 
 /// Tells the console once that a `<video>` is no canvas image source: a page that draws one

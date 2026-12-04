@@ -31,12 +31,17 @@ image = { workspace = true }
 fontdb = { optional = true, version = "0.23", default-features = false, features = ["std", "fs", "memmap"] }
 rustybuzz = { optional = true, version = "0.20", default-features = false, features = ["std"] }
 skrifa = { optional = true, version = "0.36", default-features = false, features = ["std"] }
+# WebGPU and WebGL 1/2: cross-platform wgpu backend, opt-in so embedders like Electron keep their
+# binary size budget unless enabled.
+verve-gpu = { optional = true, path = "../verve-gpu" }
 
 [features]
 default = ["canvas"]
 # Canvas 2D: the CPU rasteriser and the font stack. Without it `getContext('2d')` answers
 # `null` and `<img>` still reads its size from the header.
 canvas = ["dep:tiny-skia", "dep:fontdb", "dep:rustybuzz", "dep:skrifa"]
+# GPU-accelerated `<canvas>` contexts (`webgpu`, `webgl`, `webgl2`) and `navigator.gpu`.
+gpu = ["canvas", "dep:verve-gpu"]
 
 # `verve-dom run`: `verve run`, with a document in the realm.
 [[bin]]

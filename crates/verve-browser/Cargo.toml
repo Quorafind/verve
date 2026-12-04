@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 verve = { path = "../..", default-features = false, features = ["wasm"] }
-verve-dom = { path = "../verve-dom" }
+verve-dom = { path = "../verve-dom", features = ["gpu"] }
 verve-layout = { path = "../verve-layout" }
 verve-page = { path = "../verve-page", features = ["media"] }
 verve-webview = { path = "../verve-webview" }

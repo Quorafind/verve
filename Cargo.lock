@@ -7377,6 +7377,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "verve",
+ "verve-gpu",
 ]
 
 [[package]]

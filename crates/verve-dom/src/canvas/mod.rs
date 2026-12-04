@@ -21,7 +21,13 @@ pub use self::effects::blur_pixels;
 mod element;
 #[cfg(feature = "canvas")]
 mod fonts;
+#[cfg(feature = "gpu")]
+pub(crate) mod gpu_store;
 mod image;
+#[cfg(feature = "gpu")]
+pub(crate) mod webgl;
+#[cfg(feature = "gpu")]
+pub(crate) mod webgpu;
 pub use self::image::{premultiply, unpremultiply};
 mod img;
 pub mod sources;

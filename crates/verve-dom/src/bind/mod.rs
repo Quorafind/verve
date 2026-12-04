@@ -107,6 +107,76 @@ pub enum Kind {
     /// An `ImageBitmapRenderingContext`, by the canvas it shows.
     #[cfg(feature = "canvas")]
     BitmapRenderer,
+    /// WebGPU host object handles backed by `verve_gpu::webgpu::WebGpuEngine`.
+    #[cfg(feature = "gpu")]
+    Gpu,
+    #[cfg(feature = "gpu")]
+    GpuAdapter,
+    #[cfg(feature = "gpu")]
+    GpuDevice,
+    #[cfg(feature = "gpu")]
+    GpuQueue,
+    #[cfg(feature = "gpu")]
+    GpuBuffer,
+    #[cfg(feature = "gpu")]
+    GpuTexture,
+    #[cfg(feature = "gpu")]
+    GpuTextureView,
+    #[cfg(feature = "gpu")]
+    GpuSampler,
+    #[cfg(feature = "gpu")]
+    GpuBindGroupLayout,
+    #[cfg(feature = "gpu")]
+    GpuBindGroup,
+    #[cfg(feature = "gpu")]
+    GpuPipelineLayout,
+    #[cfg(feature = "gpu")]
+    GpuShaderModule,
+    #[cfg(feature = "gpu")]
+    GpuRenderPipeline,
+    #[cfg(feature = "gpu")]
+    GpuComputePipeline,
+    #[cfg(feature = "gpu")]
+    GpuCommandEncoder,
+    #[cfg(feature = "gpu")]
+    GpuRenderPassEncoder,
+    #[cfg(feature = "gpu")]
+    GpuComputePassEncoder,
+    #[cfg(feature = "gpu")]
+    GpuCommandBuffer,
+    #[cfg(feature = "gpu")]
+    GpuQuerySet,
+    #[cfg(feature = "gpu")]
+    GpuCanvasContext,
+    /// WebGL 1/2 rendering contexts and GL object handles.
+    #[cfg(feature = "gpu")]
+    WebGlContext,
+    #[cfg(feature = "gpu")]
+    WebGl2Context,
+    #[cfg(feature = "gpu")]
+    WebGlBuffer,
+    #[cfg(feature = "gpu")]
+    WebGlTexture,
+    #[cfg(feature = "gpu")]
+    WebGlShader,
+    #[cfg(feature = "gpu")]
+    WebGlProgram,
+    #[cfg(feature = "gpu")]
+    WebGlFramebuffer,
+    #[cfg(feature = "gpu")]
+    WebGlRenderbuffer,
+    #[cfg(feature = "gpu")]
+    WebGlVertexArrayObject,
+    #[cfg(feature = "gpu")]
+    WebGlSampler,
+    #[cfg(feature = "gpu")]
+    WebGlUniformLocation,
+    #[cfg(feature = "gpu")]
+    WebGlSync,
+    #[cfg(feature = "gpu")]
+    WebGlQuery,
+    #[cfg(feature = "gpu")]
+    WebGlTransformFeedback,
     /// An instance whose state is all in its own properties.
     Plain,
     /// An `Attr`: `id` is its element (`NONE` once it was taken off), `serial` its attribute.
