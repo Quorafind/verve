@@ -271,12 +271,28 @@ impl WeakMapStorage {
 #[derive(Default)]
 pub struct HeapWeakMap {
     storage: RefCell<WeakMapStorage>,
+    on_value_drop: Option<fn(RawValue)>,
 }
 
 impl HeapWeakMap {
-    /// Creates an empty [`HeapWeakMap`].
+    /// Creates an empty [`HeapWeakMap`] without a value drop callback.
     #[must_use]
     pub const fn new() -> Self {
+        Self::new_inner(None)
+    }
+
+    /// Creates an empty [`HeapWeakMap`] that invokes `on_drop` for each non-`HOLE` value
+    /// discarded when its key is collected by GC or when this map itself is dropped.
+    ///
+    /// Mutating methods that return a previous value ([`Self::insert`], [`Self::insert_hashed`],
+    /// [`Self::remove`], [`Self::remove_hashed`]) return ownership to the caller without invoking
+    /// `on_drop`.
+    #[must_use]
+    pub const fn with_value_drop(on_drop: fn(RawValue)) -> Self {
+        Self::new_inner(Some(on_drop))
+    }
+
+    const fn new_inner(on_value_drop: Option<fn(RawValue)>) -> Self {
         Self {
             storage: RefCell::new(WeakMapStorage {
                 entries: Vec::new(),
@@ -284,6 +300,7 @@ impl HeapWeakMap {
                 free_slots: Vec::new(),
                 has_unhashed: false,
             }),
+            on_value_drop,
         }
     }
 
@@ -406,15 +423,35 @@ impl HeapWeakMap {
     }
 }
 
+impl Drop for HeapWeakMap {
+    fn drop(&mut self) {
+        let Some(on_drop) = self.on_value_drop else {
+            return;
+        };
+        let storage = self.storage.get_mut();
+        for entry in &storage.entries {
+            if entry.key.get().is_some() {
+                entry.key.set(None);
+                let val = entry.value.get();
+                entry.value.set(RawValue::HOLE);
+                if !val.is_hole() {
+                    on_drop(val);
+                }
+            }
+        }
+    }
+}
+
 impl Trace for HeapWeakMap {
     fn trace(&self, visitor: &mut Visitor) {
         visitor.note_weak_container();
         let storage = self.storage.borrow();
         for entry in &storage.entries {
             if entry.key.get().is_some() {
-                visitor.visit_ephemeron_value(
+                visitor.visit_ephemeron_value_with_drop(
                     weak_slot_ref(&entry.key),
                     ephemeron_value_slot_ref(&entry.value),
+                    self.on_value_drop,
                 );
             }
         }

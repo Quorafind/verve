@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::{
     CellHeader, CellKind, CellShape, Heap, HeapCell, HeapValue, Member, SizeRule, Trace, Value,
-    ValueTag, WeakMember, trace_cell,
+    ValueTag, WeakMember, trace_cell, untyped_cell_type_id,
 };
 
 #[derive(Debug, Default)]
@@ -37,6 +37,7 @@ static GRAPH_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<GraphNode>()),
     trace: |cell, visitor| trace_cell::<GraphNode>(cell, &GRAPH_SHAPE, visitor),
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 
 static GRAPH_SHAPE: CellShape = CellShape { kind: &GRAPH_KIND };
@@ -59,6 +60,7 @@ static OTHER_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<OtherCell>()),
     trace: |cell, visitor| trace_cell::<OtherCell>(cell, &OTHER_SHAPE, visitor),
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 
 static OTHER_SHAPE: CellShape = CellShape { kind: &OTHER_KIND };
@@ -99,6 +101,7 @@ static HOLDER_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<GenericHolder<OtherCell>>()),
     trace: |cell, visitor| trace_cell::<GenericHolder<OtherCell>>(cell, &HOLDER_SHAPE, visitor),
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 
 static HOLDER_SHAPE: CellShape = CellShape { kind: &HOLDER_KIND };
@@ -126,6 +129,7 @@ static COMPLEX_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<ComplexCell>()),
     trace: |cell, visitor| trace_cell::<ComplexCell>(cell, &COMPLEX_SHAPE, visitor),
     finalize: Some(finalize_complex),
+    type_id: untyped_cell_type_id,
 };
 
 static COMPLEX_SHAPE: CellShape = CellShape {

@@ -10,7 +10,7 @@ use std::rc::Rc;
 use crate::{
     CellHeader, CellKind, CellPtr, CellRef, CellShape, CellSpace, FinalizationToken, GcKind, Heap,
     HeapConfig, HeapValue, HeapWeakMap, LARGE_THRESHOLD, LINE_SIZE, ManagedCell, Member, RawValue,
-    SizeRule, Trace, Value, VerifyError, Visitor, WeakMember, WeakSlot,
+    SizeRule, Trace, Value, VerifyError, Visitor, WeakMember, WeakSlot, untyped_cell_type_id,
 };
 
 // ---------------------------------------------------------------------------
@@ -85,6 +85,7 @@ static RAW_LINK_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<RawLink>()),
     trace: trace_raw_link,
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 static RAW_LINK_SHAPE: CellShape = CellShape {
     kind: &RAW_LINK_KIND,
@@ -126,6 +127,7 @@ static MEDIUM_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<MediumCell>()),
     trace: |_, _| {},
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 static MEDIUM_SHAPE: CellShape = CellShape { kind: &MEDIUM_KIND };
 
@@ -143,6 +145,7 @@ static LARGE_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<LargeCellNode>()),
     trace: trace_large_node,
     finalize: Some(finalize_large_node),
+    type_id: untyped_cell_type_id,
 };
 static LARGE_SHAPE: CellShape = CellShape { kind: &LARGE_KIND };
 
@@ -195,6 +198,7 @@ static WEAK_BOX_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<WeakBox>()),
     trace: trace_weak_box,
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 static WEAK_BOX_SHAPE: CellShape = CellShape {
     kind: &WEAK_BOX_KIND,
@@ -221,6 +225,7 @@ static EPH_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<EphTable>()),
     trace: trace_eph_table,
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 static EPH_SHAPE: CellShape = CellShape { kind: &EPH_KIND };
 
@@ -247,6 +252,7 @@ static FIN_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<FinNode>()),
     trace: |_, _| {},
     finalize: Some(finalize_fin_node),
+    type_id: untyped_cell_type_id,
 };
 static FIN_SHAPE: CellShape = CellShape { kind: &FIN_KIND };
 

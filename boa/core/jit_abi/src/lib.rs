@@ -144,10 +144,17 @@ impl RawValue {
         Self::from_tagged_addr(STRING_TAG, addr)
     }
 
-    /// Encodes a symbol pointer address.
+    /// Encodes a non-null 48-bit symbol pointer or tagged well-known symbol address.
+    ///
+    /// Well-known `JsSymbol` pointers may use low tag bits, so this constructor validates non-zero
+    /// 48-bit width without requiring [`CELL_ALIGN`] alignment.
     #[must_use]
     pub const fn from_symbol_addr(addr: usize) -> Option<Self> {
-        Self::from_tagged_addr(SYMBOL_TAG, addr)
+        let bits = addr as u64;
+        if bits == 0 || (bits & !POINTER_MASK) != 0 {
+            return None;
+        }
+        Some(Self(SYMBOL_TAG | bits))
     }
 
     /// Encodes a `BigInt` pointer address.
@@ -487,6 +494,36 @@ mod tests {
         assert!(!sym.is_object());
         assert!(sym.is_pointer());
         assert_eq!(sym.as_pointer_addr(), Some(addr));
+    }
+
+    #[test]
+    fn raw_value_symbol_addr_allows_low_tag_bits_while_others_require_align() {
+        assert!(RawValue::from_symbol_addr(0).is_none());
+        assert!(RawValue::from_symbol_addr(1usize << 48).is_none());
+        assert!(RawValue::from_symbol_addr((1usize << 48) | 1).is_none());
+
+        let tagged_addrs = [
+            0x1usize,
+            0x3usize,
+            0x5usize,
+            0x7usize,
+            0x0000_1234_5678_9AB1usize,
+            0x0000_1234_5678_9AB3usize,
+            0x0000_1234_5678_9AB5usize,
+            0x0000_1234_5678_9AB7usize,
+            0x0000_FFFF_FFFF_FFFFusize,
+        ];
+        for addr in tagged_addrs {
+            let sym = RawValue::from_symbol_addr(addr).expect("valid 48-bit tagged symbol addr");
+            assert_eq!(sym.tag(), ValueTag::Symbol);
+            assert!(sym.is_pointer());
+            assert!(!sym.is_object());
+            assert_eq!(sym.as_pointer_addr(), Some(addr));
+
+            assert!(RawValue::from_object_addr(addr).is_none());
+            assert!(RawValue::from_string_addr(addr).is_none());
+            assert!(RawValue::from_bigint_addr(addr).is_none());
+        }
     }
 
     #[test]

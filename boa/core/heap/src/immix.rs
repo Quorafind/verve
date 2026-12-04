@@ -9,7 +9,8 @@ use std::rc::Rc;
 use boa_jit_abi::{Bump, CELL_ALIGN};
 
 use crate::raw::{
-    BITMAP_WORDS, BLOCK_MASK, BLOCK_SIZE, CellPtr, LINE_SIZE, LINES_PER_BLOCK, RawRegion,
+    BITMAP_WORDS, BLOCK_MASK, BLOCK_SIZE, CellPtr, GlobalSlabPtr, LINE_SIZE, LINES_PER_BLOCK,
+    RawRegion,
 };
 
 const LINE_FREE: u8 = 0;
@@ -96,6 +97,7 @@ impl BlockSideTable {
     }
 
     pub(crate) fn record_alloc(&mut self, offset: usize, size: usize, has_finalize: bool) {
+        debug_assert!(offset >= CELL_ALIGN);
         Self::write_bit(&mut self.alloc_bitmap, offset, true);
         self.mark_lines_young(offset, size);
         if has_finalize {
@@ -105,6 +107,7 @@ impl BlockSideTable {
     }
 
     pub(crate) fn record_evacuated(&mut self, offset: usize, size: usize, has_finalize: bool) {
+        debug_assert!(offset >= CELL_ALIGN);
         Self::write_bit(&mut self.alloc_bitmap, offset, true);
         Self::write_bit(&mut self.mark_bitmap, offset, true);
         self.mark_lines_old(offset, size);
@@ -295,7 +298,6 @@ pub(crate) struct ImmixBlock {
 
 impl ImmixBlock {
     fn find_free_lines(&mut self, min_bytes: usize) -> Option<(usize, usize)> {
-        let needed = min_bytes.div_ceil(LINE_SIZE);
         let mut i = self.next_scan_line;
         while i < LINES_PER_BLOCK {
             if self.side.line_marks[i] != LINE_FREE {
@@ -306,9 +308,16 @@ impl ImmixBlock {
             while i < LINES_PER_BLOCK && self.side.line_marks[i] == LINE_FREE {
                 i += 1;
             }
-            if i - start >= needed {
+            // Offset `0..CELL_ALIGN` in every Immix block holds the owning `GlobalSlabPtr`.
+            let start_off = if start == 0 {
+                CELL_ALIGN
+            } else {
+                start * LINE_SIZE
+            };
+            let end_off = i * LINE_SIZE;
+            if end_off.saturating_sub(start_off) >= min_bytes {
                 self.next_scan_line = i;
-                return Some((start * LINE_SIZE, i * LINE_SIZE));
+                return Some((start_off, end_off));
             }
         }
         self.next_scan_line = LINES_PER_BLOCK;
@@ -372,12 +381,15 @@ pub(crate) struct ImmixSpace {
 }
 
 impl ImmixSpace {
-    pub(crate) fn take_free_block(&mut self) -> BlockAddr {
+    pub(crate) fn take_free_block(&mut self, owner_slab: GlobalSlabPtr) -> BlockAddr {
         if let Some(id) = self.free_blocks.pop() {
-            self.blocks.get_mut(&id).expect("pooled").in_free_pool = false;
+            let blk = self.blocks.get_mut(&id).expect("pooled");
+            blk.in_free_pool = false;
+            debug_assert_eq!(blk.mem.read_slab_ptr(0), Some(owner_slab));
             return id;
         }
-        let mem = RawRegion::new_aligned(BLOCK_SIZE, BLOCK_SIZE);
+        let mut mem = RawRegion::new_aligned(BLOCK_SIZE, BLOCK_SIZE);
+        mem.write_slab_ptr(0, owner_slab);
         let id = BlockAddr(mem.base_addr());
         let side = Box::default();
         let blk = ImmixBlock {
@@ -400,7 +412,7 @@ impl ImmixSpace {
         })
     }
 
-    fn reserve(&mut self, size: usize) -> (BlockAddr, usize) {
+    fn reserve(&mut self, owner_slab: GlobalSlabPtr, size: usize) -> (BlockAddr, usize) {
         if let Some(hit) = Self::try_bump(&mut self.bump, size) {
             return hit;
         }
@@ -408,13 +420,13 @@ impl ImmixSpace {
             if let Some(hit) = Self::try_bump(&mut self.overflow_bump, size) {
                 return hit;
             }
-            let id = self.take_free_block();
+            let id = self.take_free_block(owner_slab);
             self.blocks.get_mut(&id).expect("overflow").next_scan_line = LINES_PER_BLOCK;
             self.overflow_bump = Bump {
-                cursor: id.0 + size,
+                cursor: id.0 + CELL_ALIGN + size,
                 limit: id.0 + BLOCK_SIZE,
             };
-            return (id, 0);
+            return (id, CELL_ALIGN);
         }
         let next = (self.bump.limit != 0)
             .then(|| BlockAddr((self.bump.limit - 1) & BLOCK_MASK))
@@ -424,19 +436,32 @@ impl ImmixSpace {
                     .find_free_lines(size)
                     .map(|w| (id, w))
             });
-        let (id, (s, e)) = next.unwrap_or_else(|| {
-            let id = self
-                .recyclable_blocks
-                .pop()
-                .unwrap_or_else(|| self.take_free_block());
-            let w = self
-                .blocks
-                .get_mut(&id)
-                .expect("next")
-                .find_free_lines(size)
-                .expect("free");
-            (id, w)
-        });
+        let (id, (s, e)) = if let Some(found) = next {
+            found
+        } else {
+            let mut found = None;
+            while let Some(cand) = self.recyclable_blocks.pop() {
+                if let Some(w) = self
+                    .blocks
+                    .get_mut(&cand)
+                    .expect("recyclable block")
+                    .find_free_lines(size)
+                {
+                    found = Some((cand, w));
+                    break;
+                }
+            }
+            found.unwrap_or_else(|| {
+                let id = self.take_free_block(owner_slab);
+                let w = self
+                    .blocks
+                    .get_mut(&id)
+                    .expect("next")
+                    .find_free_lines(size)
+                    .expect("free");
+                (id, w)
+            })
+        };
         self.bump = Bump {
             cursor: id.0 + s + size,
             limit: id.0 + e,
@@ -446,11 +471,12 @@ impl ImmixSpace {
 
     pub(crate) fn alloc_with(
         &mut self,
+        owner_slab: GlobalSlabPtr,
         has_finalize: bool,
         aligned_bytes: usize,
         write: impl FnOnce(&mut RawRegion, usize) -> CellPtr,
     ) -> CellPtr {
-        let (id, off) = self.reserve(aligned_bytes);
+        let (id, off) = self.reserve(owner_slab, aligned_bytes);
         let b = self.blocks.get_mut(&id).expect("reserved");
         let ptr = write(&mut b.mem, off);
         b.side.record_alloc(off, aligned_bytes, has_finalize);

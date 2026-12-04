@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use core::any::TypeId;
 use core::fmt;
 use core::mem::{align_of, needs_drop, offset_of, size_of};
 
@@ -53,6 +54,12 @@ impl<T: Trace + 'static> ManagedCell<T> {
     pub const fn value(&self) -> &T {
         &self.value
     }
+
+    /// Returns the byte offset of `value` relative to the start of [`ManagedCell<T>`].
+    #[must_use]
+    pub(crate) const fn value_offset() -> usize {
+        offset_of!(Self, value)
+    }
 }
 
 impl<T: Trace + 'static> HeapCell for ManagedCell<T> {
@@ -88,6 +95,7 @@ impl<T: Trace + 'static> ManagedShapeSpec for T {
         } else {
             None
         },
+        type_id: TypeId::of::<ManagedCell<T>>,
     };
     const SHAPE: CellShape = CellShape { kind: &Self::KIND };
 }
@@ -99,10 +107,10 @@ pub const fn managed_shape<T: Trace + 'static>() -> &'static CellShape {
 }
 
 fn trace_managed<T: Trace + 'static>(cell: CellRef<'_>, visitor: &mut Visitor) {
-    let payload = ref_managed_payload::<T>(cell, offset_of!(ManagedCell<T>, value));
+    let payload = ref_managed_payload::<T>(cell, ManagedCell::<T>::value_offset());
     payload.trace(visitor);
 }
 
 fn finalize_managed<T: Trace + 'static>(cell: CellRef<'_>) {
-    drop_managed_payload::<T>(cell, offset_of!(ManagedCell<T>, value));
+    drop_managed_payload::<T>(cell, ManagedCell::<T>::value_offset());
 }

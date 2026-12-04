@@ -8,7 +8,10 @@ use std::collections::HashSet;
 use boa_jit_abi::{CELL_ALIGN, FORWARDING_BIT, RawValue};
 
 use crate::gc::{Heap, Visitor};
-use crate::raw::{BLOCK_SIZE, CellPtr, LINE_SIZE, align_up, read_forwarding};
+use crate::raw::{
+    BLOCK_SIZE, CellPtr, LINE_SIZE, PREFIX_SLAB_BIT, align_up, read_forwarding,
+    read_owner_slab_checked,
+};
 
 /// Structural integrity violation detected by [`Heap::verify`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,18 +87,28 @@ pub(crate) fn verify_heap(heap: &Heap, roots: &[CellPtr]) -> Result<(), Vec<Veri
 
 impl VerifyCtx<'_> {
     fn verify_immix(&mut self) {
+        let expected_slab = self.heap.global_slab.owner_ptr();
         for block in self.heap.immix.blocks.values() {
             if block.in_free_pool {
-                if !block.side.is_empty() {
+                if !block.side.is_empty() || block.mem.read_slab_ptr(0) != Some(expected_slab) {
                     self.errors
                         .push(VerifyError::CorruptFreeBlock(block.mem.base_addr()));
                 }
                 continue;
             }
+            if block.mem.read_slab_ptr(0) != Some(expected_slab) {
+                self.errors
+                    .push(VerifyError::InvalidHeader(block.mem.base_addr()));
+            }
             let mut expected_fin = HashSet::new();
             for off in block.side.iter_allocated_offsets() {
+                if off < CELL_ALIGN {
+                    self.errors
+                        .push(VerifyError::InvalidHeader(block.mem.base_addr() + off));
+                    continue;
+                }
                 let cell = block.mem.cell_at(off);
-                let Some(sz) = self.verify_cell(cell, BLOCK_SIZE - off, false) else {
+                let Some(sz) = self.verify_cell(cell, BLOCK_SIZE - off, false, false) else {
                     continue;
                 };
                 if cell.as_cell_ref().kind().finalize.is_some() {
@@ -126,14 +139,14 @@ impl VerifyCtx<'_> {
 
     fn verify_large(&mut self) {
         for entry in self.heap.large.cells.values() {
-            let _ = self.verify_cell(entry.cell, entry.byte_size, true);
+            let _ = self.verify_cell(entry.cell, entry.byte_size, true, true);
         }
     }
 
     fn verify_perm(&mut self) {
         for &addr in &self.heap.perm.cells {
             if let Some(cell) = CellPtr::from_addr(addr) {
-                let _ = self.verify_cell(cell, usize::MAX, false);
+                let _ = self.verify_cell(cell, usize::MAX, false, true);
             } else {
                 self.errors.push(VerifyError::InvalidHeader(addr));
             }
@@ -176,13 +189,24 @@ impl VerifyCtx<'_> {
         }
     }
 
-    fn verify_cell(&mut self, cell: CellPtr, bound: usize, exact: bool) -> Option<usize> {
+    fn verify_cell(
+        &mut self,
+        cell: CellPtr,
+        bound: usize,
+        exact: bool,
+        expect_prefix_slab: bool,
+    ) -> Option<usize> {
         let word = cell.read_header_word();
+        let has_prefix = (word & PREFIX_SLAB_BIT) != 0;
+        let shape_word = word & !PREFIX_SLAB_BIT;
         let ok = word != 0
             && (word & FORWARDING_BIT) == 0
+            && has_prefix == expect_prefix_slab
             && read_forwarding(cell).is_none()
-            && word.is_multiple_of(CELL_ALIGN)
-            && self.heap.known_shapes.contains(&word);
+            && shape_word != 0
+            && shape_word.is_multiple_of(CELL_ALIGN)
+            && self.heap.known_shapes.contains(&shape_word)
+            && read_owner_slab_checked(cell) == Some(self.heap.global_slab.owner_ptr());
         if !ok {
             self.errors.push(VerifyError::InvalidHeader(cell.addr()));
             return None;
@@ -231,11 +255,16 @@ impl VerifyCtx<'_> {
                     .iter()
                     .flat_map(|&(k, v)| [k, v]),
             )
-            .chain(self.visitor.ephemeron_value_slots.iter().map(|&(k, _)| k));
+            .chain(
+                self.visitor
+                    .ephemeron_value_slots
+                    .iter()
+                    .map(|&(k, _, _)| k),
+            );
         slots
             .filter_map(crate::raw::WeakSlotRef::get)
             .for_each(|c| check(c.addr()));
-        for &(_, val_slot) in &self.visitor.ephemeron_value_slots {
+        for &(_, val_slot, _) in &self.visitor.ephemeron_value_slots {
             let val = val_slot.get();
             if val.is_object() {
                 check(val.as_pointer_addr().unwrap_or(0));

@@ -8,14 +8,14 @@ use core::fmt;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use boa_jit_abi::RawValue;
+use boa_jit_abi::{CELL_ALIGN, RawValue};
 
 use crate::gc::{FinalizationToken, Visitor};
 use crate::global::GlobalTable;
 use crate::immix::{BlockAddr, ImmixSpace, set_cell_bitmap_bit};
 use crate::raw::{
-    BITMAP_WORDS, BLOCK_SIZE, CellPtr, GlobalSlab, LINE_SIZE, LINES_PER_BLOCK, ScopeArena,
-    read_forwarding, relocate_cell_bytes,
+    BITMAP_WORDS, BLOCK_SIZE, CellPtr, GlobalSlab, GlobalSlabPtr, LINE_SIZE, LINES_PER_BLOCK,
+    ScopeArena, read_forwarding, relocate_cell_bytes,
 };
 
 #[derive(Debug)]
@@ -255,7 +255,12 @@ struct EvacBump {
 }
 
 impl EvacBump {
-    fn reserve(&mut self, immix: &mut ImmixSpace, size: usize) -> (BlockAddr, usize) {
+    fn reserve(
+        &mut self,
+        immix: &mut ImmixSpace,
+        owner_slab: GlobalSlabPtr,
+        size: usize,
+    ) -> (BlockAddr, usize) {
         if let Some(id) = self.cur_block
             && let Some(end) = self.cursor_off.checked_add(size)
             && end <= BLOCK_SIZE
@@ -264,11 +269,11 @@ impl EvacBump {
             self.cursor_off = end;
             return (id, off);
         }
-        let id = immix.take_free_block();
+        let id = immix.take_free_block(owner_slab);
         self.evac_blocks.push(id);
         self.cur_block = Some(id);
-        self.cursor_off = size;
-        (id, 0)
+        self.cursor_off = CELL_ALIGN + size;
+        (id, CELL_ALIGN)
     }
 }
 
@@ -281,6 +286,7 @@ pub(crate) struct EvacSummary {
 
 pub(crate) fn evacuate_immix_cells(
     immix: &mut ImmixSpace,
+    owner_slab: GlobalSlabPtr,
     live_immix: &mut [CellPtr],
     candidates: &HashSet<BlockAddr>,
     unmovable: &HashSet<CellPtr>,
@@ -309,7 +315,7 @@ pub(crate) fn evacuate_immix_cells(
         let cell_ref = old.as_cell_ref();
         let size = cell_ref.byte_size();
         let has_finalize = cell_ref.kind().finalize.is_some();
-        let (dst_id, dst_off) = evac.reserve(immix, size);
+        let (dst_id, dst_off) = evac.reserve(immix, owner_slab, size);
         debug_assert!(dst_id != src_id && !candidates.contains(&dst_id));
 
         let dst = immix.blocks.get_mut(&dst_id).expect("evac dst block");
@@ -380,7 +386,7 @@ fn relocate_visitor_slots(visitor: &Visitor) {
             v.update(new_ptr);
         }
     }
-    for (k, v) in &visitor.ephemeron_value_slots {
+    for (k, v, _) in &visitor.ephemeron_value_slots {
         if let Some(old) = k.get()
             && let Some(new_ptr) = read_forwarding(old)
         {

@@ -17,7 +17,7 @@ static KIND: CellKind = CellKind {
     name: "Node",
     size: SizeRule::Fixed(size_of::<Node>()),
     trace: |_, _| {},
-    finalize: None,
+    finalize: None, type_id: boa_heap::untyped_cell_type_id,
 };
 static SHAPE: CellShape = CellShape { kind: &KIND };
 

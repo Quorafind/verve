@@ -8,9 +8,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::{
-    BLOCK_MASK, BLOCK_SIZE, CellHeader, CellKind, CellPtr, CellRef, CellShape, CellSpace,
-    FinalizationToken, Heap, HeapConfig, LARGE_THRESHOLD, LINE_SIZE, RawValue, SizeRule,
-    VerifyError, Visitor, WeakSlot,
+    BLOCK_MASK, BLOCK_SIZE, CELL_ALIGN, CellHeader, CellKind, CellPtr, CellRef, CellShape,
+    CellSpace, FinalizationToken, Heap, HeapConfig, LARGE_THRESHOLD, LINE_SIZE, RawValue, SizeRule,
+    VerifyError, Visitor, WeakSlot, untyped_cell_type_id,
 };
 
 // ---------------------------------------------------------------------------
@@ -30,6 +30,7 @@ static LINK_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<LinkNode>()),
     trace: trace_link_node,
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 static LINK_SHAPE: CellShape = CellShape { kind: &LINK_KIND };
 
@@ -57,6 +58,7 @@ static MEDIUM_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<MediumCell>()),
     trace: |_, _| {},
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 static MEDIUM_SHAPE: CellShape = CellShape { kind: &MEDIUM_KIND };
 
@@ -74,6 +76,7 @@ static LARGE_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<LargeNode>()),
     trace: trace_large_node,
     finalize: Some(finalize_large_node),
+    type_id: untyped_cell_type_id,
 };
 static LARGE_SHAPE: CellShape = CellShape { kind: &LARGE_KIND };
 
@@ -99,6 +102,7 @@ static DYN_ARRAY_KIND: CellKind = CellKind {
     size: SizeRule::Dynamic(dyn_array_size),
     trace: trace_dyn_array,
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 static DYN_ARRAY_SHAPE: CellShape = CellShape {
     kind: &DYN_ARRAY_KIND,
@@ -140,6 +144,7 @@ static WEAK_BOX_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<WeakBox>()),
     trace: trace_weak_box,
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 static WEAK_BOX_SHAPE: CellShape = CellShape {
     kind: &WEAK_BOX_KIND,
@@ -167,6 +172,7 @@ static EPHEMERON_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<EphemeronTable>()),
     trace: trace_ephemeron_table,
     finalize: None,
+    type_id: untyped_cell_type_id,
 };
 static EPHEMERON_SHAPE: CellShape = CellShape {
     kind: &EPHEMERON_KIND,
@@ -210,6 +216,7 @@ static FINALIZABLE_KIND: CellKind = CellKind {
     size: SizeRule::Fixed(size_of::<FinalizableCell>()),
     trace: |_, _| {},
     finalize: Some(finalize_cell),
+    type_id: untyped_cell_type_id,
 };
 static FINALIZABLE_SHAPE: CellShape = CellShape {
     kind: &FINALIZABLE_KIND,
@@ -261,7 +268,7 @@ fn bump_alloc_and_block_reuse_for_100k_short_lived_cells() {
     let first = alloc_link(&mut heap, 0, None);
     let bump_after_first = heap.bump();
     assert_eq!(heap.space_of(first), Some(CellSpace::Immix));
-    assert_eq!(first.addr() & !BLOCK_MASK, 0);
+    assert_eq!(first.addr() & !BLOCK_MASK, CELL_ALIGN);
     assert!(bump_after_first.cursor > first.addr());
     assert_eq!(
         bump_after_first.limit - (first.addr() & BLOCK_MASK),
