@@ -1,6 +1,16 @@
-use crate::{JsObject, JsSymbol, object::shape::slot::SlotAttributes, property::PropertyKey};
+use crate::{
+    JsObject, JsSymbol,
+    object::{shape::slot::SlotAttributes, trace_gc_into_heap},
+    property::PropertyKey,
+};
 
 use super::{SharedShape, TransitionKey};
+
+fn collect_shape(heap: &mut boa_heap::Heap, shape: &SharedShape) {
+    let mut visitor = boa_heap::Visitor::new();
+    trace_gc_into_heap(shape, &mut visitor);
+    heap.collect_with_roots_visitor(&visitor);
+}
 
 #[test]
 fn test_prune_property_on_counter_limit() {
@@ -27,7 +37,7 @@ fn test_prune_property_on_counter_limit() {
         (255, 255)
     );
 
-    boa_gc::force_collect();
+    collect_shape(&mut heap, &shape);
 
     {
         shape.insert_property_transition(
@@ -59,7 +69,7 @@ fn test_prune_property_on_counter_limit() {
         (2, 1)
     );
 
-    boa_gc::force_collect();
+    collect_shape(&mut heap, &shape);
 
     assert_eq!(
         shape.forward_transitions().property_transitions_count(),
@@ -87,7 +97,7 @@ fn test_prune_prototype_on_counter_limit() {
         shape.change_prototype_transition(Some(proto), &mut heap);
     }
 
-    boa_gc::force_collect();
+    collect_shape(&mut heap, &shape);
 
     assert_eq!(
         shape.forward_transitions().prototype_transitions_count(),
@@ -114,7 +124,7 @@ fn test_prune_prototype_on_counter_limit() {
         (2, 1)
     );
 
-    boa_gc::force_collect();
+    collect_shape(&mut heap, &shape);
 
     assert_eq!(
         shape.forward_transitions().prototype_transitions_count(),

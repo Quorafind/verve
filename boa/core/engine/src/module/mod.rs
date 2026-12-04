@@ -27,13 +27,15 @@ use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rustc_hash::FxHashSet;
 
 use boa_ast::declaration::ImportAttribute as AstImportAttribute;
 use boa_engine::js_string;
 use boa_engine::property::PropertyKey;
 use boa_engine::value::TryFromJs;
-use boa_gc::{Finalize, Gc, Trace};
+use boa_gc::{Finalize, Trace};
 use boa_interner::Interner;
 use boa_parser::source::ReadChar;
 use boa_parser::{Parser, Source};
@@ -52,7 +54,7 @@ use crate::{
     builtins,
     builtins::promise::{PromiseCapability, PromiseState},
     environments::DeclarativeEnvironment,
-    heap::{HeapBox, HeapObj, HeapRefCell},
+    heap::{HeapBox, HeapObj, HeapRefCell, RootedBox},
     object::{JsObject, JsPromise},
     realm::Realm,
 };
@@ -167,12 +169,66 @@ impl ModuleRequest {
     }
 }
 
+static NEXT_MODULE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// ECMAScript's [**Abstract module record**][spec].
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-abstract-module-records
 #[derive(Clone, Trace, Finalize)]
 pub struct Module {
+    inner: RootedBox<ModuleRepr>,
+}
+
+/// Unrooted in-heap reference to a [`Module`] record.
+#[derive(Clone, Trace, Finalize)]
+pub(crate) struct HeapModule {
     inner: HeapBox<ModuleRepr>,
+}
+
+impl std::fmt::Debug for HeapModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeapModule")
+            .field("id", &self.inner.id)
+            .finish()
+    }
+}
+
+impl PartialEq for HeapModule {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        HeapBox::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for HeapModule {}
+
+impl HeapModule {
+    /// Upgrades this in-heap handle into a rooted [`Module`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_module(&self) -> Module {
+        Module {
+            inner: RootedBox::from_heap_box(&self.inner),
+        }
+    }
+
+    /// Compares this in-heap module handle against a rooted [`Module`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches(&self, other: &Module) -> bool {
+        HeapBox::ptr_eq(&self.inner, &other.inner.to_heap_box())
+    }
+}
+
+impl Module {
+    /// Converts this rooted [`Module`] into an unrooted in-heap [`HeapModule`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_heap(&self) -> HeapModule {
+        HeapModule {
+            inner: self.inner.to_heap_box(),
+        }
+    }
 }
 
 impl std::fmt::Debug for Module {
@@ -187,6 +243,7 @@ impl std::fmt::Debug for Module {
 
 #[derive(Trace, Finalize)]
 struct ModuleRepr {
+    id: u64,
     realm: Realm,
     namespace: HeapRefCell<Option<HeapObj>>,
     kind: ModuleKind,
@@ -216,9 +273,9 @@ impl ModuleKind {
 /// Return value of the [`Module::resolve_export`] operation.
 ///
 /// Indicates how to access a specific export in a module.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Trace, Finalize)]
 pub(crate) struct ResolvedBinding {
-    module: Module,
+    module: HeapModule,
     binding_name: BindingName,
 }
 
@@ -226,7 +283,7 @@ pub(crate) struct ResolvedBinding {
 ///
 /// Note that a resolved binding can resolve to a single binding inside a module (`export var a = 1"`)
 /// or to a whole module namespace (`export * as ns from "mod.js"`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Trace, Finalize)]
 pub(crate) enum BindingName {
     /// A local binding.
     Name(JsString),
@@ -236,13 +293,18 @@ pub(crate) enum BindingName {
 
 impl ResolvedBinding {
     /// Gets the module from which the export resolved.
-    pub(crate) const fn module(&self) -> &Module {
+    pub(crate) fn module(&self) -> Module {
+        self.module.to_module()
+    }
+
+    /// Borrows the in-heap module handle for pointer-identity comparisons.
+    pub(crate) const fn heap_module(&self) -> &HeapModule {
         &self.module
     }
 
     /// Consumes `self` and returns the module from which the export resolved.
     pub(crate) fn into_module(self) -> Module {
-        self.module
+        self.module.to_module()
     }
 
     /// Gets a reference to the binding associated with the resolved export.
@@ -288,8 +350,9 @@ impl Module {
         let src = SourceTextModule::new(module, context.interner(), source_text, path.clone());
 
         let module = Self {
-            inner: HeapBox::new_in(
+            inner: RootedBox::new_in(
                 ModuleRepr {
+                    id: NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed),
                     realm,
                     namespace: HeapRefCell::default(),
                     kind: ModuleKind::SourceText(Box::new(src)),
@@ -449,8 +512,9 @@ impl Module {
     ) -> Self {
         let module = SourceTextModule::from_compiled(code, compiled, source_text);
         Self {
-            inner: HeapBox::new_in(
+            inner: RootedBox::new_in(
                 ModuleRepr {
+                    id: NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed),
                     realm,
                     namespace: HeapRefCell::default(),
                     kind: ModuleKind::SourceText(Box::new(module)),
@@ -482,8 +546,9 @@ impl Module {
         let synth = SyntheticModule::new(names, evaluation_steps);
 
         Self {
-            inner: HeapBox::new_in(
+            inner: RootedBox::new_in(
                 ModuleRepr {
+                    id: NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed),
                     realm,
                     namespace: HeapRefCell::default(),
                     kind: ModuleKind::Synthetic(Box::new(synth)),
@@ -552,7 +617,7 @@ impl Module {
     }
 
     /// Gets the declarative environment of this `Module`.
-    pub(crate) fn environment(&self) -> Option<Gc<DeclarativeEnvironment>> {
+    pub(crate) fn environment(&self) -> Option<HeapBox<DeclarativeEnvironment>> {
         match self.kind() {
             ModuleKind::SourceText(src) => src.environment(),
             ModuleKind::Synthetic(syn) => syn.environment(),
@@ -912,11 +977,7 @@ impl Module {
                     .collect();
 
                 //     d. Set namespace to ModuleNamespaceCreate(module, unambiguousNames).
-                HeapObj::from_js_object(ModuleNamespace::create(
-                    self.clone(),
-                    unambiguous_names,
-                    context,
-                ))
+                HeapObj::from_js_object(ModuleNamespace::create(self, unambiguous_names, context))
             })
             .to_js_object()
     }
@@ -940,7 +1001,7 @@ impl Module {
             }
             data.exports().iter().cloned().collect()
         };
-        ModuleNamespace::create_with_marker(self.clone(), names, name, value, context)
+        ModuleNamespace::create_with_marker(self, names, name, value, context)
     }
 
     /// Get an exported value from the module.
@@ -982,7 +1043,7 @@ impl Module {
 impl PartialEq for Module {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        HeapBox::ptr_eq(&self.inner, &other.inner)
+        RootedBox::ptr_eq(&self.inner, &other.inner)
     }
 }
 
@@ -991,7 +1052,7 @@ impl Eq for Module {}
 impl Hash for Module {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self.inner.as_ref(), state);
+        self.inner.id.hash(state);
     }
 }
 
@@ -1031,13 +1092,14 @@ impl<T: IntoIterator<Item = (JsString, NativeFunction)> + Clone> IntoJsModule fo
 fn into_js_module() {
     use boa_engine::interop::{ContextData, JsRest};
     use boa_engine::{
-        Context, IntoJsFunctionCopied, JsValue, Module, Source, UnsafeIntoJsFunction, js_string,
+        Context, IntoJsFunctionCopied, JsData, JsValue, Module, Source, UnsafeIntoJsFunction,
+        js_string,
     };
-    use boa_gc::{Gc, GcRefCell};
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    type ResultType = Gc<GcRefCell<JsValue>>;
+    #[derive(Clone, Trace, Finalize, JsData)]
+    struct ResultType(#[unsafe_ignore_trace] Rc<RefCell<JsValue>>);
 
     let loader = Rc::new(MapModuleLoader::default());
     let mut context = Context::builder()
@@ -1049,7 +1111,7 @@ fn into_js_module() {
     let bar_count = Rc::new(RefCell::new(0));
     let dad_count = Rc::new(RefCell::new(0));
 
-    context.insert_data(Gc::new(GcRefCell::new(JsValue::undefined())));
+    context.insert_data(ResultType(Rc::new(RefCell::new(JsValue::undefined()))));
 
     let module = unsafe {
         vec![
@@ -1095,7 +1157,7 @@ fn into_js_module() {
             (
                 js_string!("send"),
                 (move |value: JsValue, ContextData(result): ContextData<ResultType>| {
-                    *result.borrow_mut() = value;
+                    *result.0.borrow_mut() = value;
                 })
                 .into_js_function_copied(&mut context),
             ),
@@ -1132,7 +1194,7 @@ fn into_js_module() {
         promise_result.state()
     );
 
-    let result = context.get_data::<ResultType>().unwrap().borrow().clone();
+    let result = context.get_data::<ResultType>().unwrap().0.borrow().clone();
 
     assert_eq!(*foo_count.borrow(), 2);
     assert_eq!(*bar_count.borrow(), 15);

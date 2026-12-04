@@ -1,10 +1,10 @@
 //! Bridge between `boa_engine` (`Context` / `Vm`) and the J1 Immix garbage-collected [`Heap`].
 //!
-//! This module re-exports the safe handle families from [`boa_heap`], synchronizes [`HeapOptions`]
-//! (`BOA_GC_ZEAL` / `BOA_HEAP_VERIFY`) into `Context::heap`, implements exact root tracing hooks
-//! for `Vm` and `Context`, provides the 8-byte NaN-boxed [`FacadeValue`] / [`FacadeObject`] and
-//! [`TracedValue`] prototypes, and exports the J1 transitional in-heap slot wrappers
-//! ([`HeapVal`], [`HeapObj`], [`HeapWeakObj`], [`HeapBox`], [`HeapWeakBox`], [`HeapRefCell`]).
+//! Re-exports the safe handle families from [`boa_heap`], synchronizes [`HeapOptions`]
+//! (`BOA_GC_ZEAL`, `BOA_HEAP_VERIFY`, `BOA_GC_MOVE_ALL`) into `Context::heap`, bridges
+//! `#[derive(boa_gc::Trace)]` types into `boa_heap::Trace` via [`GcTraced`], implements exact root
+//! tracing for `Vm` and `Context`, and exports the in-heap slot wrappers ([`HeapVal`], [`HeapObj`],
+//! [`HeapWeakObj`], [`HeapBox`], [`HeapWeakBox`], [`HeapRefCell`], [`TracedValue`]).
 
 #![forbid(unsafe_code)]
 
@@ -20,22 +20,33 @@ pub use boa_heap::{
     Bump, CELL_ALIGN, CellHeader, CellKind, CellPtr, CellRef, CellShape, CellSpace,
     EphemeronValueSlot, EphemeronValueSlotRef, FinalizationToken, Gc, Global, GlobalSlot,
     GlobalSlotHeader, GlobalTable, GlobalValue, Heap, HeapCell, HeapConfig, HeapStats, HeapValue,
-    HeapWeakMap, Local, LocalValue, ManagedCell, Member, NoGc, RawGlobalSlot, RawValue, Scope,
-    SizeRule, Trace, Value, ValueTag, VerifyError, Visitor, WeakMember, WeakSlot, WeakSlotRef,
-    clone_raw_global, drop_raw_global, managed_shape, raw_global_value, trace_cell,
+    HeapWeakMap, Local, LocalValue, ManagedCell, Member, NoGc, RawGlobalSlot, RawValue,
+    RawWeakSlot, Scope, SizeRule, Trace, Value, ValueTag, VerifyError, Visitor, WeakMember,
+    WeakSlot, WeakSlotRef, clone_raw_global, clone_raw_weak, collection_epoch, drop_raw_global,
+    drop_raw_weak, managed_shape, raw_global_value, raw_weak_cell_ptr, raw_weak_from_cell,
+    trace_cell,
 };
 pub use facade::{FacadeObject, FacadeValue};
-pub(crate) use slots::gc_collection_epoch;
 pub use slots::{HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakObj};
+pub(crate) use slots::{RootedBox, gc_collection_epoch};
 pub use traced::TracedValue;
 
 use crate::context::Context;
-use crate::object::JsObject;
-use crate::realm::Realm;
-use crate::value::JsValue;
+use crate::object::trace_gc_into_heap;
 use crate::vm::{GcZeal, HeapOptions, Vm};
 
-/// Converts `boa_gc`'s [`GcZeal`] mode into [`Heap::set_zeal`]'s allocation interval.
+/// Transparent adapter bridging `#[derive(boa_gc::Trace)]` types into [`boa_heap::Trace`].
+#[repr(transparent)]
+pub(crate) struct GcTraced<T: boa_gc::Trace + 'static>(pub(crate) T);
+
+impl<T: boa_gc::Trace + 'static> Trace for GcTraced<T> {
+    #[inline]
+    fn trace(&self, visitor: &mut Visitor) {
+        trace_gc_into_heap(&self.0, visitor);
+    }
+}
+
+/// Converts [`GcZeal`] into [`Heap::set_zeal`]'s allocation interval.
 #[must_use]
 pub(crate) const fn gc_zeal_to_heap_every(zeal: GcZeal) -> Option<u32> {
     match zeal {
@@ -51,23 +62,12 @@ pub(crate) const fn gc_zeal_to_heap_every(zeal: GcZeal) -> Option<u32> {
     }
 }
 
-/// Synchronizes [`HeapOptions`] (`zeal` and `verify`) onto a [`Heap`] instance.
+/// Synchronizes [`HeapOptions`] (`zeal`, `verify`, `move_all`) onto a [`Heap`] instance.
 pub(crate) const fn sync_heap_options(options: &HeapOptions, heap: &mut Heap) {
     heap.set_zeal(gc_zeal_to_heap_every(options.zeal));
     heap.set_verify_on_gc(options.verify);
+    heap.set_move_all(options.move_all);
 }
-
-/// Transitional root hook for `JsValue` slots during J1-3 before `JsObject` migrates in J1-4.
-#[inline]
-const fn trace_js_value_root(_value: &JsValue, _visitor: &mut Visitor) {}
-
-/// Transitional root hook for `JsObject` slots during J1-3 before `JsObject` migrates in J1-4.
-#[inline]
-const fn trace_js_object_root(_object: &JsObject, _visitor: &mut Visitor) {}
-
-/// Transitional root hook for `Realm` slots during J1-3 before `Realm` migrates.
-#[inline]
-const fn trace_realm_root(_realm: &Realm, _visitor: &mut Visitor) {}
 
 impl Vm {
     /// Pushes a managed [`CellPtr`] onto the VM's exact root stack.
@@ -88,26 +88,16 @@ impl Vm {
 
     /// Traces all exact [`boa_heap`] roots reachable from this [`Vm`].
     ///
-    /// Covers the VM's explicit managed root stack as well as the transitional hooks for
-    /// `stack`, `return_value`, `pending_exception`, `native_active_function`, and `frames`.
+    /// Covers the VM's explicit managed root stack and every active call frame (`code_block`,
+    /// `iterators`, `active_runnable`, `environments`, `realm`). Stack values, `return_value`,
+    /// `pending_exception`, `native_active_function`, and `vm.realm` hold `RawGlobalSlot` roots
+    /// scanned directly by `boa_heap::GlobalSlab`.
     pub fn trace_heap_roots(&self, visitor: &mut Visitor) {
         for &cell in &self.heap_roots {
             visitor.visit_cell(cell);
         }
-        for value in self.stack.as_slice() {
-            trace_js_value_root(value, visitor);
-        }
-        trace_js_value_root(&self.return_value, visitor);
-        if let Some(err) = &self.pending_exception
-            && let Some(opaque) = err.as_opaque()
-        {
-            trace_js_value_root(opaque, visitor);
-        }
-        if let Some(active_fn) = &self.native_active_function {
-            trace_js_object_root(active_fn, visitor);
-        }
         for frame in &self.frames {
-            trace_realm_root(&frame.realm, visitor);
+            trace_gc_into_heap(frame, visitor);
         }
     }
 }
@@ -134,9 +124,6 @@ impl Context {
     }
 
     /// Enters a lexical root [`Scope`], lending both `&mut Context` and `&Scope<'s>` to `f`.
-    ///
-    /// The higher-ranked lifetime `for<'s>` prevents [`Local`] / [`LocalValue`] handles from
-    /// escaping `f` without calling [`Scope::escape`].
     pub fn scope<R>(&mut self, f: impl for<'s> FnOnce(&mut Self, &Scope<'s>) -> R) -> R {
         Heap::scope_with(self, |ctx| &ctx.heap, f)
     }
@@ -162,29 +149,24 @@ impl Context {
     /// Traces all exact [`boa_heap`] roots held directly by this [`Context`] and its [`Vm`].
     pub fn trace_heap_roots(&self, visitor: &mut Visitor) {
         self.vm.trace_heap_roots(visitor);
-        for kept in &self.kept_alive {
-            trace_js_object_root(kept, visitor);
-        }
-        trace_realm_root(self.realm(), visitor);
+        trace_gc_into_heap(&self.root_shape, visitor);
     }
 
     /// Runs an exact garbage collection on [`Context::heap`], scanning `Scope`, `GlobalTable`,
-    /// `RawGlobalSlot`, `Vm`, and `Context` roots.
-    ///
-    /// When [`HeapOptions::verify`] (`BOA_HEAP_VERIFY`) is enabled, runs [`Heap::verify`] before
-    /// and after collection and panics if any invariant fails.
+    /// `RawGlobalSlot`, `Vm`, and `Context` roots, relocating movable root slots in place, and
+    /// routing any newly dead `FinalizationRegistry` targets into pending cleanups.
     pub fn collect_heap(&mut self) {
+        // Clear the single-slot weak construct cache before GC so no off-heap `WeakSlot` dangles.
+        self.vm.construct_prototype_slot = None;
         let mut visitor = Visitor::new();
-        self.trace_heap_roots(&mut visitor);
-        self.heap.collect_with_verify(visitor.cells());
+        self.vm.trace_heap_roots(&mut visitor);
+        trace_gc_into_heap(&self.root_shape, &mut visitor);
+        self.heap.collect_with_roots_visitor(&visitor);
+        self.process_pending_finalizations();
     }
 
-    /// Runs garbage collection across both the transitional `boa_gc` heap and [`Context::heap`].
-    ///
-    /// During the J1 transition, this collects `boa_gc` first and then runs an exact collection
-    /// on [`Context::heap`].
+    /// Runs garbage collection on [`Context::heap`].
     pub fn collect_gc(&mut self) {
-        boa_gc::force_collect();
         self.collect_heap();
     }
 
@@ -192,7 +174,7 @@ impl Context {
     pub fn verify_heap(&self) -> Result<(), Vec<VerifyError>> {
         let mut visitor = Visitor::new();
         self.trace_heap_roots(&mut visitor);
-        self.heap.verify(visitor.cells())
+        self.heap.verify_with_visitor(&visitor)
     }
 
     /// Returns a snapshot of runtime statistics for [`Context::heap`].

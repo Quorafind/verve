@@ -18,31 +18,47 @@ use crate::{
     realm::Realm,
     symbol::JsSymbol,
 };
+use std::{cell::Cell, rc::Rc};
+
 use boa_gc::{Finalize, Trace};
 
-#[derive(Debug, Trace)]
-struct SetIteratorLock(Option<HeapObj<OrderedSet>>);
+#[derive(Debug, Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
+struct SetIteratorLock {
+    set: Option<HeapObj<OrderedSet>>,
+    #[unsafe_ignore_trace]
+    lock: Option<Rc<Cell<u32>>>,
+}
 
 impl SetIteratorLock {
     fn new(js_object: JsObject<OrderedSet>) -> Self {
-        js_object.borrow_mut().data_mut().lock();
-        Self(Some(HeapObj::from_js_object(js_object)))
+        let lock = js_object.borrow().data().lock_handle();
+        lock.set(lock.get() + 1);
+        Self {
+            set: Some(HeapObj::from_js_object(js_object)),
+            lock: Some(lock),
+        }
     }
 
-    /// The lock is taken out of the iterator at the end of the set, so dropping it as a plain value
-    /// cannot reach `Finalize`; releasing it here keeps the count right. An iterator that is
-    /// abandoned half-way is finalized instead.
+    /// Releases the lock at normal iterator exhaustion and compacts tombstones if unlocked.
     fn release(mut self) {
-        if let Some(js_object) = self.0.take() {
-            js_object.borrow_mut().data_mut().unlock();
+        if let Some(lock) = self.lock.take() {
+            let next = lock.get().saturating_sub(1);
+            lock.set(next);
+            if next == 0
+                && let Some(js_object) = self.set.take()
+            {
+                js_object.borrow_mut().data_mut().drop_tombstones();
+            }
         }
     }
 }
 
-impl Finalize for SetIteratorLock {
-    fn finalize(&self) {
-        if let Some(js_object) = &self.0 {
-            js_object.borrow_mut().data_mut().unlock();
+impl Drop for SetIteratorLock {
+    fn drop(&mut self) {
+        // Only touch the shared `Rc<Cell<u32>>` so GC drop order can never UAF the set cell.
+        if let Some(lock) = self.lock.take() {
+            lock.set(lock.get().saturating_sub(1));
         }
     }
 }
@@ -133,7 +149,7 @@ impl SetIterator {
 
         if let Some(obj) = set_iterator.iterated_set.take() {
             let e = {
-                let entries = obj.0.as_ref().expect("a taken lock is still held here");
+                let entries = obj.set.as_ref().expect("a taken lock is still held here");
                 let mut entries = entries.borrow_mut();
                 let entries = entries.data_mut();
                 let len = entries.full_len();

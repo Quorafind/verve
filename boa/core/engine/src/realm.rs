@@ -16,14 +16,14 @@ use crate::{
         intrinsics::{Intrinsics, StandardConstructor},
     },
     environments::DeclarativeEnvironment,
-    heap::{HeapBox, HeapObj, HeapRefCell},
-    module::Module,
-    object::shape::RootShape,
+    heap::{HeapBox, HeapObj, HeapRefCell, RootedBox},
+    module::HeapModule,
+    object::{Ref, RefMut, shape::RootShape},
 };
 use boa_ast::scope::Scope;
 use boa_engine::JsValue;
 use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
-use boa_gc::{Finalize, Gc, GcRef, GcRefCell, GcRefMut, Trace};
+use boa_gc::{Finalize, Trace};
 use rustc_hash::FxHashMap;
 
 /// Representation of a Realm.
@@ -31,14 +31,14 @@ use rustc_hash::FxHashMap;
 /// In the specification these are called Realm Records.
 #[derive(Clone, Trace, Finalize)]
 pub struct Realm {
-    inner: HeapBox<Inner>,
+    inner: RootedBox<Inner>,
 }
 
 impl Eq for Realm {}
 
 impl PartialEq for Realm {
     fn eq(&self, other: &Self) -> bool {
-        HeapBox::ptr_eq(&self.inner, &other.inner)
+        RootedBox::ptr_eq(&self.inner, &other.inner)
     }
 }
 
@@ -69,18 +69,17 @@ struct Inner {
     global_object: HeapObj,
     global_this: HeapObj,
     template_map: HeapRefCell<FxHashMap<u64, HeapObj>>,
-    loaded_modules: HeapRefCell<FxHashMap<JsString, Module>>,
+    loaded_modules: HeapRefCell<FxHashMap<JsString, HeapModule>>,
     host_classes: HeapRefCell<FxHashMap<TypeId, StandardConstructor>>,
 
     host_defined: HeapRefCell<HostDefined>,
 }
 
 impl Realm {
-    /// Create a new [`Realm`] in a fresh transitional [`boa_heap::Heap`].
+    /// Create a new [`Realm`] in the fallback [`boa_heap::Heap`].
     #[inline]
     pub fn create(hooks: &dyn HostHooks, root_shape: &RootShape) -> JsResult<Self> {
-        let mut heap = boa_heap::Heap::new();
-        Self::create_in(hooks, root_shape, &mut heap)
+        crate::object::with_fallback_heap(|heap| Self::create_in(hooks, root_shape, heap))
     }
 
     /// Create a new [`Realm`] in `heap`.
@@ -102,7 +101,7 @@ impl Realm {
         let scope = Scope::new_global();
 
         let realm = Self {
-            inner: HeapBox::new_in(
+            inner: RootedBox::new_in(
                 Inner {
                     intrinsics,
                     environment,
@@ -140,7 +139,7 @@ impl Realm {
     /// Panics if [`HostDefined`] field is mutably borrowed.
     #[inline]
     #[must_use]
-    pub fn host_defined(&self) -> GcRef<'_, HostDefined> {
+    pub fn host_defined(&self) -> Ref<'_, HostDefined> {
         self.inner.host_defined.borrow()
     }
 
@@ -154,7 +153,7 @@ impl Realm {
     /// Panics if [`HostDefined`] field is borrowed.
     #[inline]
     #[must_use]
-    pub fn host_defined_mut(&self) -> GcRefMut<'_, HostDefined> {
+    pub fn host_defined_mut(&self) -> RefMut<'_, HostDefined> {
         self.inner.host_defined.borrow_mut()
     }
 
@@ -177,8 +176,8 @@ impl Realm {
             .cloned()
     }
 
-    pub(crate) fn environment(&self) -> &Gc<DeclarativeEnvironment> {
-        self.inner.environment.as_gc()
+    pub(crate) fn environment(&self) -> &HeapBox<DeclarativeEnvironment> {
+        &self.inner.environment
     }
 
     /// Returns the scope of this realm.
@@ -195,8 +194,8 @@ impl Realm {
         self.inner.global_this.to_js_object()
     }
 
-    pub(crate) fn loaded_modules(&self) -> &GcRefCell<FxHashMap<JsString, Module>> {
-        self.inner.loaded_modules.as_gc_ref_cell()
+    pub(crate) fn loaded_modules(&self) -> &HeapRefCell<FxHashMap<JsString, HeapModule>> {
+        &self.inner.loaded_modules
     }
 
     /// Resizes the number of bindings on the global environment.

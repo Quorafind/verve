@@ -35,14 +35,14 @@
 //!   `Float64Array.prototype` has it): the read refuses such an object, and the access takes
 //!   its ordinary path.
 
-use std::{mem::ManuallyDrop, ptr::NonNull};
-
+use boa_heap::CellPtr;
 use boa_string::StaticJsStrings;
 
 use super::layout::SiteCache;
 use crate::{
     JsObject, JsValue,
     builtins::typed_array::object::{typed_array_length_guard, typed_array_length_read},
+    object::{ErasedObjectData, cell_try_borrow},
     property::PropertyKey,
 };
 
@@ -56,7 +56,7 @@ impl SiteCache {
     /// that `object` has the shape of one without being it).
     pub(crate) fn typed_array_length(&self, object: &JsObject) -> Option<JsValue> {
         // SAFETY: the cell lives as long as the thread, which runs this code.
-        let collections = unsafe { (*boa_gc::raw::collections()).get() };
+        let collections = unsafe { (*boa_heap::collection_epoch_ptr()).get() };
         if self.holds(object, collections)
             || (typed_array_length_guard(object) && {
                 self.remember(object, collections);
@@ -84,14 +84,12 @@ impl SiteCache {
             return false;
         }
         for index in 0..depth {
-            let address = self.objects[index].get() as *mut _;
-            // SAFETY: the address is of a prototype the chain had when the site was filled, and
-            // no collection has run since. The prototypes before this one have the shapes they
-            // had then, and a shape holds its prototype, so it is alive; it is borrowed, never
-            // dropped (`from_raw` takes a count that was not given).
-            let prototype =
-                ManuallyDrop::new(unsafe { JsObject::from_raw(NonNull::new_unchecked(address)) });
-            let Ok(prototype) = prototype.try_borrow() else {
+            let Some(cell) = CellPtr::from_addr(self.objects[index].get() as usize) else {
+                return false;
+            };
+            // `cell` is a prototype cell from when the site was filled, and no collection has
+            // run since; the shapes before it still hold it live at the same address.
+            let Ok(prototype) = cell_try_borrow::<ErasedObjectData>(cell) else {
                 return false;
             };
             let words = &self.chain[index];
@@ -134,11 +132,7 @@ impl SiteCache {
             self.chain[index][0].set(tag);
             self.chain[index][1].set(pointer);
             self.lens[index + 1].set(borrowed_prototype.properties().storage.len() as u32);
-            // Keeps the count the clone took: it is given back at once.
-            let raw = prototype.clone().into_raw();
-            self.objects[index].set(raw.as_ptr() as u64);
-            // SAFETY: `raw` is the pointer of the clone just made.
-            drop(unsafe { JsObject::from_raw(raw) });
+            self.objects[index].set(prototype.cell_ptr().addr() as u64);
             if let Some(slot) = shape.lookup(&key) {
                 let Some(getter) = borrowed_prototype
                     .properties()

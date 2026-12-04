@@ -8,7 +8,7 @@ mod tests;
 
 pub(crate) use lent::Lent;
 
-use super::ActiveRunnable;
+use super::{ActiveRunnable, HeapActiveRunnable};
 use crate::{
     JsValue,
     builtins::iterable::IteratorRecord,
@@ -20,7 +20,7 @@ use crate::{
 };
 use boa_ast::Position;
 use boa_ast::scope::BindingLocator;
-use boa_gc::{Finalize, Gc, Trace};
+use boa_gc::{Finalize, Trace};
 use boa_string::JsString;
 use thin_vec::ThinVec;
 
@@ -77,7 +77,7 @@ pub struct CallFrame {
     pub(crate) loop_iteration_count: u64,
 
     /// `[[ScriptOrModule]]`
-    pub(crate) active_runnable: Lent<Option<ActiveRunnable>>,
+    pub(crate) active_runnable: Lent<Option<HeapActiveRunnable>>,
 
     /// \[\[Environment\]\]
     pub(crate) environments: Lent<EnvironmentStack>,
@@ -91,8 +91,7 @@ pub struct CallFrame {
 }
 
 const _: () = {
-    assert!(size_of::<Lent<HeapBox<CodeBlock>>>() == size_of::<Lent<Gc<CodeBlock>>>());
-    assert!(align_of::<Lent<HeapBox<CodeBlock>>>() == align_of::<Lent<Gc<CodeBlock>>>());
+    assert!(size_of::<Lent<HeapBox<CodeBlock>>>() == 16);
 };
 
 impl Clone for CallFrame {
@@ -121,8 +120,8 @@ impl CallFrame {
     /// Retrieves the [`CodeBlock`] of this call frame.
     #[inline]
     #[must_use]
-    pub fn code_block(&self) -> &Gc<CodeBlock> {
-        self.code_block.as_gc()
+    pub fn code_block(&self) -> &HeapBox<CodeBlock> {
+        &self.code_block
     }
 
     /// Retrieves a tuple of `(`[`JsString`]`, `[`SourcePath`]`, `[`Position`]`)` to know the
@@ -170,41 +169,23 @@ impl CallFrame {
 
     /// Creates a new `CallFrame` with the provided `CodeBlock`.
     pub(crate) fn new(
-        code_block: Gc<CodeBlock>,
+        code_block: HeapBox<CodeBlock>,
         active_runnable: Option<ActiveRunnable>,
         environments: EnvironmentStack,
         realm: Realm,
     ) -> Self {
-        Self::with_boxed_handles(
-            Lent::owned(HeapBox::from_gc(code_block)),
-            Lent::owned(active_runnable),
+        Self::with_handles(
+            Lent::owned(code_block),
+            Lent::owned(active_runnable.map(|r| r.to_heap())),
             Lent::owned(environments),
             Lent::owned(realm),
         )
     }
 
     /// Creates a new `CallFrame` from handles that may be lent by the callee.
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "keeps `FunctionParts` signature unchanged while wrapping into `HeapBox`"
-    )]
     pub(crate) fn with_handles(
-        code_block: Lent<Gc<CodeBlock>>,
-        active_runnable: Lent<Option<ActiveRunnable>>,
-        environments: Lent<EnvironmentStack>,
-        realm: Lent<Realm>,
-    ) -> Self {
-        Self::with_boxed_handles(
-            Lent::owned(HeapBox::from_gc((*code_block).clone())),
-            active_runnable,
-            environments,
-            realm,
-        )
-    }
-
-    fn with_boxed_handles(
         code_block: Lent<HeapBox<CodeBlock>>,
-        active_runnable: Lent<Option<ActiveRunnable>>,
+        active_runnable: Lent<Option<HeapActiveRunnable>>,
         environments: Lent<EnvironmentStack>,
         realm: Lent<Realm>,
     ) -> Self {

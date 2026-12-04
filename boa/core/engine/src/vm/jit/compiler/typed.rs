@@ -27,7 +27,7 @@ use cranelift_codegen::ir::{
     types::{F32, F64, I8, I16, I32, I64},
 };
 
-use super::Translator;
+use super::{Translator, bits};
 use crate::vm::jit::{
     layout::ObjectLayout,
     typed_elements::{ElementClass, KIND_CLASSES, TypedLayout},
@@ -85,7 +85,9 @@ impl Translator<'_> {
         self.require(ok, miss);
 
         // What the buffer says: usable, not detached, and the view and the index inside it.
+        // `BufferObject::Buffer` holds an `OBJECT_TAG`-tagged `HeapObj<ArrayBuffer>` cell pointer.
         let buffer = self.load_at(I64, object, typed.buffer);
+        let buffer = self.b.ins().band_imm_s(buffer, bits::POINTER_MASK);
         let buffer_flag = self.load_at(I64, buffer, layout.flag);
         let data = self.load_at(I64, buffer, typed.bytes);
         let buffer_len = self.load_at(I64, buffer, typed.bytes_len);

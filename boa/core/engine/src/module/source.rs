@@ -18,7 +18,7 @@ use boa_ast::{
     },
     scope::BindingLocator,
 };
-use boa_gc::{Finalize, Gc, GcRefCell, Trace};
+use boa_gc::{Finalize, Trace};
 use boa_interner::Interner;
 use boa_macros::js_str;
 use dynify::Dynify;
@@ -28,7 +28,10 @@ use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use crate::{
     Context, JsArgs, JsError, JsExpect, JsNativeError, JsObject, JsResult, JsString, JsValue,
     NativeFunction, SpannedSourceText,
-    builtins::{Promise, promise::PromiseCapability},
+    builtins::{
+        Promise,
+        promise::{PromiseCapability, StoredPromiseCapability},
+    },
     bytecompiler::{BindingAccessOpcode, ByteCompiler, FunctionSpec, ToJsString},
     environments::{DeclarativeEnvironment, EnvironmentStack},
     error::StoredError,
@@ -45,8 +48,8 @@ use crate::{
 };
 
 use super::{
-    BindingName, GraphLoadingState, Module, Referrer, ResolveExportError, ResolvedBinding,
-    SourceText,
+    BindingName, GraphLoadingState, HeapModule, Module, Referrer, ResolveExportError,
+    ResolvedBinding, SourceText,
 };
 
 /// Current status of a [`SourceTextModule`].
@@ -80,23 +83,23 @@ enum ModuleStatus {
     Evaluating {
         environment: HeapBox<DeclarativeEnvironment>,
         context: SourceTextContext,
-        top_level_capability: Option<PromiseCapability>,
-        cycle_root: Module,
+        top_level_capability: Option<StoredPromiseCapability>,
+        cycle_root: HeapModule,
         ancestor_index: usize,
         async_evaluation_order: Option<usize>,
     },
     EvaluatingAsync {
         environment: HeapBox<DeclarativeEnvironment>,
         context: SourceTextContext,
-        top_level_capability: Option<PromiseCapability>,
-        cycle_root: Module,
+        top_level_capability: Option<StoredPromiseCapability>,
+        cycle_root: HeapModule,
         async_evaluation_order: usize,
         pending_async_dependencies: usize,
     },
     Evaluated {
         environment: HeapBox<DeclarativeEnvironment>,
-        top_level_capability: Option<PromiseCapability>,
-        cycle_root: Module,
+        top_level_capability: Option<StoredPromiseCapability>,
+        cycle_root: HeapModule,
         error: Option<StoredError>,
     },
 }
@@ -156,7 +159,7 @@ impl ModuleStatus {
 
     /// If this module is the top module being evaluated and is in the evaluating state, gets its top
     /// level capability.
-    const fn top_level_capability(&self) -> Option<&PromiseCapability> {
+    const fn top_level_capability(&self) -> Option<&StoredPromiseCapability> {
         match &self {
             Self::Unlinked { .. }
             | Self::Linking { .. }
@@ -186,24 +189,24 @@ impl ModuleStatus {
     }
 
     /// If this module is in the evaluating state, gets its cycle root.
-    const fn cycle_root(&self) -> Option<&Module> {
+    fn cycle_root(&self) -> Option<Module> {
         match &self {
             Self::Evaluating { cycle_root, .. }
             | Self::EvaluatingAsync { cycle_root, .. }
-            | Self::Evaluated { cycle_root, .. } => Some(cycle_root),
+            | Self::Evaluated { cycle_root, .. } => Some(cycle_root.to_module()),
             _ => None,
         }
     }
 
     /// Gets the declarative environment from the module status.
-    fn environment(&self) -> Option<Gc<DeclarativeEnvironment>> {
+    fn environment(&self) -> Option<HeapBox<DeclarativeEnvironment>> {
         match self {
             ModuleStatus::Unlinked { .. } | ModuleStatus::Linking { .. } => None,
             ModuleStatus::PreLinked { environment, .. }
             | ModuleStatus::Linked { environment, .. }
             | ModuleStatus::Evaluating { environment, .. }
             | ModuleStatus::EvaluatingAsync { environment, .. }
-            | ModuleStatus::Evaluated { environment, .. } => Some(environment.to_gc()),
+            | ModuleStatus::Evaluated { environment, .. } => Some(environment.clone()),
         }
     }
 
@@ -276,8 +279,8 @@ impl std::fmt::Debug for SourceTextContext {
 #[derive(Trace, Finalize)]
 pub(crate) struct SourceTextModule {
     status: HeapRefCell<ModuleStatus>,
-    loaded_modules: HeapRefCell<FxHashMap<super::ModuleRequest, Module>>,
-    async_parent_modules: HeapRefCell<Vec<Module>>,
+    loaded_modules: HeapRefCell<FxHashMap<super::ModuleRequest, HeapModule>>,
+    async_parent_modules: HeapRefCell<Vec<HeapModule>>,
     import_meta: HeapRefCell<Option<HeapObj>>,
     #[unsafe_ignore_trace]
     code: ModuleCode,
@@ -560,10 +563,10 @@ impl SourceTextModule {
                 let mut loaded_modules = src.loaded_modules.borrow_mut();
                 let entry = loaded_modules
                     .entry(request)
-                    .or_insert_with(|| loaded.clone());
+                    .or_insert_with(|| loaded.to_heap());
 
                 //    i. Assert: That Record's [[Module]] is result.[[Value]].
-                assert_eq!(entry, loaded);
+                assert!(entry.matches(loaded));
             }
 
             // 2. If payload is a GraphLoadingState Record, then
@@ -619,7 +622,11 @@ impl SourceTextModule {
             // d. For each String required of module.[[RequestedModules]], do
             for required in requested {
                 // i. If module.[[LoadedModules]] contains a Record whose [[Specifier]] is required, then
-                let loaded = self.loaded_modules.borrow().get(required).cloned();
+                let loaded = self
+                    .loaded_modules
+                    .borrow()
+                    .get(required)
+                    .map(HeapModule::to_module);
                 if let Some(loaded) = loaded {
                     // 1. Let record be that Record.
                     // 2. Perform InnerModuleLoading(state, record.[[Module]]).
@@ -656,7 +663,11 @@ impl SourceTextModule {
     ) -> JsResult<Vec<Module>> {
         let mut dependencies = Vec::with_capacity(self.code.requested_modules.len());
         for request in &self.code.requested_modules {
-            let cached = self.loaded_modules.borrow().get(request).cloned();
+            let cached = self
+                .loaded_modules
+                .borrow()
+                .get(request)
+                .map(HeapModule::to_module);
             let loaded = if let Some(loaded) = cached {
                 loaded
             } else {
@@ -684,7 +695,7 @@ impl SourceTextModule {
                 };
                 self.loaded_modules
                     .borrow_mut()
-                    .insert(request.clone(), fetched.clone());
+                    .insert(request.clone(), fetched.to_heap());
                 fetched
             };
             dependencies.push(loaded);
@@ -753,7 +764,7 @@ impl SourceTextModule {
         // 8. For each ExportEntry Record e of module.[[StarExportEntries]], do
         for e in &self.code.star_export_entries {
             // a. Let requestedModule be GetImportedModule(module, e.[[ModuleRequest]]).
-            let requested_module = self.loaded_modules.borrow()[e].clone();
+            let requested_module = self.loaded_modules.borrow()[e].to_module();
 
             // b. Let starNames be requestedModule.GetExportedNames(exportStarSet).
             // c. For each element n of starNames, do
@@ -803,7 +814,7 @@ impl SourceTextModule {
                 // i. Assert: module provides the direct binding for this export.
                 // ii. Return ResolvedBinding Record { [[Module]]: module, [[BindingName]]: e.[[LocalName]] }.
                 return Ok(ResolvedBinding {
-                    module: module_self.clone(),
+                    module: module_self.to_heap(),
                     binding_name: BindingName::Name(e.local_name().to_js_string(interner)),
                 });
             }
@@ -819,13 +830,13 @@ impl SourceTextModule {
                     e.attributes(),
                     interner,
                 );
-                let imported_module = self.loaded_modules.borrow()[&module_request].clone();
+                let imported_module = self.loaded_modules.borrow()[&module_request].to_module();
                 return match e.import_name() {
                     // ii. If e.[[ImportName]] is all, then
                     //    1. Assert: module does not provide the direct binding for this export.
                     //    2. Return ResolvedBinding Record { [[Module]]: importedModule, [[BindingName]]: namespace }.
                     ReExportImportName::Star => Ok(ResolvedBinding {
-                        module: imported_module,
+                        module: imported_module.to_heap(),
                         binding_name: BindingName::Namespace,
                     }),
                     // iii. Else,
@@ -853,7 +864,7 @@ impl SourceTextModule {
         // 9. For each ExportEntry Record e of module.[[StarExportEntries]], do
         for e in &self.code.star_export_entries {
             // a. Let importedModule be GetImportedModule(module, e.[[ModuleRequest]]).
-            let imported_module = self.loaded_modules.borrow()[e].clone();
+            let imported_module = self.loaded_modules.borrow()[e].to_module();
             // b. Let resolution be importedModule.ResolveExport(exportName, resolveSet).
             let resolution =
                 match imported_module.resolve_export(export_name, resolve_set, interner) {
@@ -870,7 +881,7 @@ impl SourceTextModule {
                 //    1. Assert: There is more than one * import that includes the requested name.
                 //    2. If resolution.[[Module]] and starResolution.[[Module]] are not the same Module Record,
                 //       return ambiguous.
-                if resolution.module() != star_resolution.module() {
+                if resolution.heap_module() != star_resolution.heap_module() {
                     return Err(ResolveExportError::Ambiguous);
                 }
                 // 3. If resolution.[[BindingName]] is not starResolution.[[BindingName]] and either
@@ -1009,7 +1020,7 @@ impl SourceTextModule {
         // 9. For each ModuleRequest Record request of module.[[RequestedModules]], do
         for required in &self.code.requested_modules {
             // a. Let requiredModule be GetImportedModule(module, required).
-            let required_module = self.loaded_modules.borrow()[required].clone();
+            let required_module = self.loaded_modules.borrow()[required].to_module();
 
             // b. Set index to ? InnerModuleLinking(requiredModule, stack, index).
             index = required_module.inner_link(stack, index, context)?;
@@ -1142,11 +1153,11 @@ impl SourceTextModule {
                     top_level_capability,
                     ..
                 } => (
-                    cycle_root.clone(),
+                    cycle_root.to_module(),
                     top_level_capability
                         .as_ref()
                         .map(|cap| {
-                            JsPromise::from_object(cap.promise().clone()).js_expect(
+                            JsPromise::from_object(cap.promise()).js_expect(
                                 "promise created from the %Promise% intrinsic is always native",
                             )
                         })
@@ -1324,8 +1335,8 @@ impl SourceTextModule {
             } => ModuleStatus::Evaluating {
                 environment,
                 context,
-                top_level_capability: capability,
-                cycle_root: module_self.clone(),
+                top_level_capability: capability.map(StoredPromiseCapability::from_capability),
+                cycle_root: module_self.to_heap(),
                 ancestor_index: index,
                 async_evaluation_order: None,
             },
@@ -1344,7 +1355,7 @@ impl SourceTextModule {
         // 11. 11. For each ModuleRequest Record request of module.[[RequestedModules]], do
         for required in &self.code.requested_modules {
             // a. Let requiredModule be GetImportedModule(module, required).
-            let required_module = self.loaded_modules.borrow()[required].clone();
+            let required_module = self.loaded_modules.borrow()[required].to_module();
             // b. Set index to ? InnerModuleEvaluation(requiredModule, stack, index).
             index = required_module.inner_evaluate(stack, index, context)?;
 
@@ -1379,6 +1390,7 @@ impl SourceTextModule {
                     ModuleStatus::EvaluatingAsync { cycle_root, .. }
                     | ModuleStatus::Evaluated { cycle_root, .. } => {
                         // 1. Set requiredModule to requiredModule.[[CycleRoot]].
+                        let cycle_root = cycle_root.to_module();
                         let ModuleKind::SourceText(cycle_root_src) = cycle_root.kind() else {
                             unreachable!("cycle_root must be a source text module");
                         };
@@ -1425,7 +1437,7 @@ impl SourceTextModule {
                     required_module
                         .async_parent_modules
                         .borrow_mut()
-                        .push(module_self.clone());
+                        .push(module_self.to_heap());
                 }
             }
         }
@@ -1499,7 +1511,7 @@ impl SourceTextModule {
                                 cycle_root: if is_self {
                                     cycle_root
                                 } else {
-                                    module_self.clone()
+                                    module_self.to_heap()
                                 },
                                 async_evaluation_order,
                                 pending_async_dependencies,
@@ -1513,7 +1525,7 @@ impl SourceTextModule {
                                 cycle_root: if is_self {
                                     cycle_root
                                 } else {
-                                    module_self.clone()
+                                    module_self.to_heap()
                                 },
                                 error: None,
                             }
@@ -1615,6 +1627,7 @@ impl SourceTextModule {
         // 1. For each Cyclic Module Record m of module.[[AsyncParentModules]], do
         let parents = std::mem::take(&mut *self.async_parent_modules.borrow_mut());
         for m in parents {
+            let m = m.to_module();
             let ModuleKind::SourceText(m_src) = m.kind() else {
                 continue;
             };
@@ -1625,10 +1638,10 @@ impl SourceTextModule {
 
             {
                 let m_status = m_src.status.borrow();
-                let Some(cycle_root) = m_status
-                    .cycle_root()
-                    .and_then(|root| root.kind().as_source_text())
-                else {
+                let Some(cycle_root) = m_status.cycle_root() else {
+                    continue;
+                };
+                let Some(cycle_root) = cycle_root.kind().as_source_text() else {
                     continue;
                 };
 
@@ -1945,7 +1958,7 @@ impl SourceTextModule {
                 entry.attributes(),
                 context.interner(),
             );
-            let imported_module = self.loaded_modules.borrow()[&module_request].clone();
+            let imported_module = self.loaded_modules.borrow()[&module_request].to_module();
 
             if let ImportName::Name(name) = entry.import_name() {
                 let name = name.to_js_string(context.interner());
@@ -2017,7 +2030,7 @@ impl SourceTextModule {
         // 14. Set the LexicalEnvironment of moduleContext to module.[[Environment]].
         // 15. Set the PrivateEnvironment of moduleContext to null.
         let call_frame = CallFrame::new(
-            codeblock.to_gc(),
+            codeblock.clone(),
             Some(ActiveRunnable::Module(module_self.clone())),
             envs,
             realm.clone(),
@@ -2060,12 +2073,12 @@ impl SourceTextModule {
                             .js_expect("last environment should be the module env")?
                             .set_indirect(
                                 locator.binding_index(),
-                                export_locator.module().clone(),
+                                &export_locator.module(),
                                 name.clone(),
                             );
                     }
                     BindingName::Namespace => {
-                        let namespace = export_locator.module.namespace(context);
+                        let namespace = export_locator.module().namespace(context);
                         let frame = context.vm.frame_mut();
                         let global = frame.realm.environment();
                         frame.environments.put_lexical_value(
@@ -2112,7 +2125,7 @@ impl SourceTextModule {
         // 16. Set module.[[Context]] to moduleContext.
         self.status.borrow_mut().transition(|state| match state {
             ModuleStatus::Linking { ancestor_index, .. } => ModuleStatus::PreLinked {
-                environment: HeapBox::from_gc(env),
+                environment: env,
                 ancestor_index,
                 context: SourceTextContext {
                     codeblock,
@@ -2157,7 +2170,7 @@ impl SourceTextModule {
         // 7. Set the LexicalEnvironment of moduleContext to module.[[Environment]].
         let env_fp = environments.len() as u32;
         let callframe = CallFrame::new(
-            codeblock.into_gc(),
+            codeblock,
             Some(ActiveRunnable::Module(module_self.clone())),
             environments,
             realm,
@@ -2198,8 +2211,10 @@ impl SourceTextModule {
     }
 
     /// Gets the loaded modules of this module.
-    pub(crate) fn loaded_modules(&self) -> &GcRefCell<FxHashMap<super::ModuleRequest, Module>> {
-        self.loaded_modules.as_gc_ref_cell()
+    pub(crate) fn loaded_modules(
+        &self,
+    ) -> &HeapRefCell<FxHashMap<super::ModuleRequest, HeapModule>> {
+        &self.loaded_modules
     }
 
     /// Gets the import meta object of this module, or initializes
@@ -2216,7 +2231,7 @@ impl SourceTextModule {
     }
 
     /// Gets the declarative environment of this module.
-    pub(crate) fn environment(&self) -> Option<Gc<DeclarativeEnvironment>> {
+    pub(crate) fn environment(&self) -> Option<HeapBox<DeclarativeEnvironment>> {
         self.status.borrow().environment()
     }
 }
@@ -2264,7 +2279,10 @@ fn async_module_execution_fulfilled(module: &Module, context: &mut Context) -> J
     // 7. If module.[[TopLevelCapability]] is not empty, then
     if let Some(cap) = module_src.status.borrow().top_level_capability() {
         // a. Assert: module.[[CycleRoot]] and module are the same Module Record.
-        debug_assert_eq!(module_src.status.borrow().cycle_root(), Some(module));
+        debug_assert_eq!(
+            module_src.status.borrow().cycle_root().as_ref(),
+            Some(module)
+        );
 
         // b. Perform ! Call(module.[[TopLevelCapability]].[[Resolve]], undefined, « undefined »).
         cap.resolve()
@@ -2361,7 +2379,7 @@ fn async_module_execution_fulfilled(module: &Module, context: &mut Context) -> J
         // 3. If m.[[TopLevelCapability]] is not empty, then
         if let Some(cap) = status.top_level_capability() {
             // a. Assert: m.[[CycleRoot]] and m are the same Module Record..
-            debug_assert_eq!(status.cycle_root(), Some(&m));
+            debug_assert_eq!(status.cycle_root().as_ref(), Some(&m));
 
             // b. Perform ! Call(m.[[TopLevelCapability]].[[Resolve]], undefined, « undefined »).
             cap.resolve()
@@ -2427,7 +2445,7 @@ fn async_module_execution_rejected(
         // 9. If module.[[TopLevelCapability]] is not empty, then
         if let Some(cap) = status.top_level_capability() {
             // a. Assert: module.[[CycleRoot]] is module.
-            debug_assert_eq!(status.cycle_root(), Some(module));
+            debug_assert_eq!(status.cycle_root().as_ref(), Some(module));
 
             // b. Perform ! Call(module.[[TopLevelCapability]].[[Reject]], undefined, « error »).
             cap.reject()
@@ -2443,7 +2461,7 @@ fn async_module_execution_rejected(
     // 10. For each Cyclic Module Record m of module.[[AsyncParentModules]], do
     for m in std::mem::take(&mut *module_src.async_parent_modules.borrow_mut()) {
         // a. Perform AsyncModuleExecutionRejected(m, error).
-        async_module_execution_rejected(&m, error, context)?;
+        async_module_execution_rejected(&m.to_module(), error, context)?;
     }
     // 11. Return unused.
     Ok(())

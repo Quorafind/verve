@@ -130,8 +130,7 @@ impl ObjectTemplate {
     /// Create an object from the [`ObjectTemplate`] (test-only transitional entry point).
     #[cfg(test)]
     pub(crate) fn create<T: NativeObject>(&self, data: T, storage: Vec<JsValue>) -> JsObject {
-        let mut heap = boa_heap::Heap::new();
-        self.create_in(data, storage, &mut heap)
+        crate::object::with_fallback_heap(|heap| self.create_in(data, storage, heap))
     }
 
     /// Create an object from the [`ObjectTemplate`] in `heap`.

@@ -9,7 +9,6 @@ use std::{cell::Cell, path::Path, rc::Rc};
 
 pub use crate::builtins::error::CallSiteInfo;
 use boa_ast::StatementList;
-use boa_gc::WeakGc;
 use boa_interner::Interner;
 use boa_parser::source::ReadChar;
 pub use hooks::{DefaultHooks, HostHooks};
@@ -35,7 +34,7 @@ use crate::{
     js_string,
     module::{IdleModuleLoader, ModuleLoader, SimpleModuleLoader},
     native_function::NativeFunction,
-    object::{FunctionObjectBuilder, JsObject, VTableObject, shape::RootShape},
+    object::{FunctionObjectBuilder, JsObject, WeakJsObject, shape::RootShape},
     optimizer::{Optimizer, OptimizerOptions, OptimizerStatistics},
     property::{Attribute, PropertyDescriptor, PropertyKey},
     realm::Realm,
@@ -101,6 +100,14 @@ thread_local! {
 ///
 /// assert_eq!(value.as_number(), Some(12.0))
 /// ```
+struct FinalizationRegistryEntry {
+    id: u64,
+    registry: WeakJsObject<FinalizationRegistry>,
+    dirty: Arc<AtomicBool>,
+    notifier: async_channel::WeakSender<()>,
+}
+
+/// ECMAScript context. It is the primary way to interact with the runtime.
 pub struct Context {
     /// String interner in the context.
     interner: Interner,
@@ -116,7 +123,8 @@ pub struct Context {
 
     pub(crate) kept_alive: Vec<JsObject>,
 
-    finalization_registries: Vec<(WeakGc<VTableObject<FinalizationRegistry>>, Arc<AtomicBool>)>,
+    finalization_registries: Vec<FinalizationRegistryEntry>,
+    next_finalization_registry_id: u64,
 
     can_block: bool,
 
@@ -137,7 +145,6 @@ pub struct Context {
 
     optimizer_options: OptimizerOptions,
     heap_options: HeapOptions,
-    pub(crate) heap: boa_heap::Heap,
     pub(crate) root_shape: RootShape,
 
     /// Whether a function's body is compiled when it is first called, not with the code that
@@ -148,6 +155,11 @@ pub struct Context {
     parser_identifier: u32,
 
     data: HostDefined<dyn Any>,
+
+    /// Garbage-collected heap for this context. Declared last so every rooted/weak handle on
+    /// `Context` (`vm`, `kept_alive`, `finalization_registries`, `job_executor`, `module_loader`,
+    /// `data`) drops before `heap` tears down its slabs and spaces.
+    pub(crate) heap: boa_heap::Heap,
 }
 
 impl std::fmt::Debug for Context {
@@ -559,26 +571,62 @@ impl Context {
         self.kept_alive.clear();
     }
 
-    /// Records a [`FinalizationRegistry`] so synchronous hosts can drive its cleanup callbacks
-    /// without running a persistent async future per registry.
+    /// Allocates the next unique identifier for a [`FinalizationRegistry`] on this context.
+    pub(crate) fn next_finalization_registry_id(&mut self) -> u64 {
+        let id = self.next_finalization_registry_id;
+        self.next_finalization_registry_id = id.wrapping_add(1);
+        id
+    }
+
+    /// Records a [`FinalizationRegistry`] so GC collections can route dead target tokens to it
+    /// and synchronous hosts can drive its cleanup callbacks.
     pub(crate) fn register_finalization_registry(
         &mut self,
-        registry: WeakGc<VTableObject<FinalizationRegistry>>,
+        id: u64,
+        registry: WeakJsObject<FinalizationRegistry>,
         dirty: Arc<AtomicBool>,
+        notifier: async_channel::WeakSender<()>,
     ) {
-        self.finalization_registries.push((registry, dirty));
+        self.finalization_registries
+            .push(FinalizationRegistryEntry {
+                id,
+                registry,
+                dirty,
+                notifier,
+            });
+    }
+
+    /// Drains pending finalization tokens produced by [`boa_heap::Heap`] and notifies the
+    /// corresponding live [`FinalizationRegistry`] instances.
+    pub(crate) fn process_pending_finalizations(&mut self) {
+        let tokens = self.heap.take_pending_cleanups();
+        if tokens.is_empty() {
+            return;
+        }
+        self.finalization_registries.retain(|entry| {
+            if !entry.registry.is_alive() {
+                return false;
+            }
+            if tokens.iter().any(|t| t.0 == entry.id) {
+                entry.dirty.store(true, Ordering::Release);
+                if let Some(sender) = entry.notifier.upgrade() {
+                    let _ = sender.try_send(());
+                }
+            }
+            true
+        });
     }
 
     /// Runs cleanup callbacks for every live [`FinalizationRegistry`] whose registered targets
     /// were collected, returning any errors thrown by those callbacks.
     pub fn run_finalization_registries(&mut self) -> Vec<JsError> {
         let mut ready = Vec::new();
-        self.finalization_registries.retain(|(weak, dirty)| {
-            let Some(registry) = weak.upgrade() else {
+        self.finalization_registries.retain(|entry| {
+            let Some(registry) = entry.registry.upgrade() else {
                 return false;
             };
-            if dirty.swap(false, Ordering::AcqRel) {
-                ready.push(JsObject::from_inner(registry));
+            if entry.dirty.swap(false, Ordering::AcqRel) {
+                ready.push(registry);
             }
             true
         });
@@ -984,14 +1032,15 @@ impl Context {
         // 2. Let ec be the topmost execution context on the execution context stack whose ScriptOrModule component is not null.
         // 3. If no such execution context exists, return null. Otherwise, return ec's ScriptOrModule.
         if let Some(active_runnable) = &*self.vm.frame().active_runnable {
-            return Some(active_runnable.clone());
+            return Some(active_runnable.to_active_runnable());
         }
 
-        self.vm
-            .frames
-            .iter()
-            .rev()
-            .find_map(|frame| frame.active_runnable.clone())
+        self.vm.frames.iter().rev().find_map(|frame| {
+            frame
+                .active_runnable
+                .as_ref()
+                .map(crate::vm::HeapActiveRunnable::to_active_runnable)
+        })
     }
 
     /// Get `active function object`
@@ -1347,6 +1396,8 @@ impl ContextBuilder {
             options
         });
         let mut heap = boa_heap::Heap::new();
+        heap.set_generational(false);
+        heap.set_defer_zeal(true);
         crate::heap_bridge::sync_heap_options(&heap_options, &mut heap);
 
         let root_shape = RootShape::new_in(&mut heap);
@@ -1397,18 +1448,19 @@ impl ContextBuilder {
             instructions_remaining: self.instructions_remaining,
             kept_alive: Vec::new(),
             finalization_registries: Vec::new(),
+            next_finalization_registry_id: 1,
             host_hooks,
             clock,
             job_executor,
             module_loader,
             optimizer_options: OptimizerOptions::OPTIMIZE_ALL,
             heap_options,
-            heap,
             root_shape,
             lazy_compile: lazy_compile_default(),
             parser_identifier: 0,
             can_block: self.can_block,
             data: HostDefined::default(),
+            heap,
         };
 
         builtins::set_default_global_bindings(&mut context)?;

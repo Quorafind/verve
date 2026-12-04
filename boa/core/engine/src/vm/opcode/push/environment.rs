@@ -84,12 +84,10 @@ impl PushPrivateEnvironment {
             names.push(name);
         }
 
-        let ptr: *const _ = class.as_ref();
         let environment = HeapBox::new_in(
-            PrivateEnvironment::new(ptr.cast::<()>() as usize, names),
+            PrivateEnvironment::new(class.identity_hash() as usize, names),
             &mut context.heap,
-        )
-        .into_gc();
+        );
 
         class
             .downcast_mut::<OrdinaryFunction>()

@@ -16,7 +16,7 @@
 
 use std::ptr;
 
-use super::layout::{ObjectLayout, word};
+use super::layout::{ObjectLayout, cell_address, word};
 use crate::{
     JsObject, JsValue,
     builtins::{
@@ -111,9 +111,9 @@ pub(crate) struct TypedLayout {
     pub(crate) bytes_len: i32,
 }
 
-/// The address a value holding `object` has in its pointer bits.
+/// The heap cell address of `object`.
 fn address(object: &JsObject) -> usize {
-    (JsValue::from(object.clone()).raw_bits() & 0x0000_FFFF_FFFF_FFFF) as usize
+    cell_address(object)
 }
 
 /// The `N` words at `base + offset`.
@@ -140,10 +140,15 @@ fn offset(bytes: usize) -> Option<i32> {
 }
 
 /// A view of 8 bytes at `byte_offset` of a buffer, of the given kind and length.
-fn view(buffer: &JsObject, kind: TypedArrayKind, length: Option<u64>) -> Option<JsObject> {
+fn view(
+    buffer: &JsObject,
+    kind: TypedArrayKind,
+    length: Option<u64>,
+    heap: &mut boa_heap::Heap,
+) -> Option<JsObject> {
     let buffer = buffer.clone().downcast::<ArrayBuffer>().ok()?;
     let data = TypedArray::new(BufferObject::from_buffer(buffer), kind, 8, None, length);
-    Some(JsObject::from_proto_and_data(None, data))
+    Some(JsObject::from_proto_and_data_in(None, data, heap))
 }
 
 /// The layout of typed arrays, if every offset checks out against real objects.
@@ -154,14 +159,19 @@ pub(crate) fn compute(layout: &ObjectLayout) -> Option<TypedLayout> {
         return None;
     }
 
+    let mut heap = boa_heap::Heap::new();
     let mut bytes = AlignedVec::<u8>::with_capacity(64, 128);
     bytes.resize(LEN as usize, 0);
     let pointer = bytes.as_ptr() as u64;
-    let buffer =
-        JsObject::from_proto_and_data(None, ArrayBuffer::from_data(bytes, JsValue::undefined()));
+    let buffer = JsObject::from_proto_and_data_in(
+        None,
+        ArrayBuffer::from_data(bytes, JsValue::undefined()),
+        &mut heap,
+    );
     let buffer_address = address(&buffer);
-    let array = view(&buffer, TypedArrayKind::Uint16, Some(LENGTH))?;
-    let tracking = view(&buffer, TypedArrayKind::Uint16, None)?;
+    let buffer_bits = buffer.cell_ptr().to_raw_value()?.to_bits();
+    let array = view(&buffer, TypedArrayKind::Uint16, Some(LENGTH), &mut heap)?;
+    let tracking = view(&buffer, TypedArrayKind::Uint16, None, &mut heap)?;
     let array_address = address(&array);
 
     // SAFETY: the words are those of the fields of live objects, as `size_of` and the
@@ -172,7 +182,7 @@ pub(crate) fn compute(layout: &ObjectLayout) -> Option<TypedLayout> {
         let buffer_words = words::<{ size_of::<ArrayBuffer>() / 8 }>(buffer_address, data);
         let ta = ptr::from_ref(&*array.downcast_ref::<TypedArray>()?) as usize - array_address;
         let [first, second] = words::<2>(array_address, ta + TypedArray::BUFFER_OFFSET);
-        let buffer_index = find(&[first, second], buffer_address as u64)?;
+        let buffer_index = find(&[first, second], buffer_bits)?;
         let tag_index = 1 - buffer_index;
         let lengths = words::<2>(array_address, ta + TypedArray::ARRAY_LENGTH_OFFSET);
         let length_index = find(&lengths, LENGTH)?;
@@ -190,7 +200,11 @@ pub(crate) fn compute(layout: &ObjectLayout) -> Option<TypedLayout> {
             bytes_len: offset(data + find(&buffer_words, LEN)? * 8)?,
         }
     };
-    check(layout, &typed, &buffer, &array, &tracking).then_some(typed)
+    let ok = check(layout, &typed, &buffer, &array, &tracking, &mut heap);
+    drop(tracking);
+    drop(array);
+    drop(buffer);
+    ok.then_some(typed)
 }
 
 /// Whether `typed` reads what Rust says is in the objects it was found from: a view over a live
@@ -201,29 +215,35 @@ fn check(
     buffer: &JsObject,
     array: &JsObject,
     tracking: &JsObject,
+    heap: &mut boa_heap::Heap,
 ) -> bool {
     // SAFETY: the offsets are those of fields of the live objects, as found above.
     let live = unsafe {
         word(array, layout.vtable) == typed.vtable as u64
-            && word(array, layout.flag) == boa_gc::raw::BORROW_UNUSED as u64
+            && word(array, layout.flag) == 0
             && word(array, typed.buffer_tag) == typed.array_buffer_tag as u64
-            && word(array, typed.buffer) == address(buffer) as u64
+            && (word(array, typed.buffer) & 0x0000_FFFF_FFFF_FFFF) == address(buffer) as u64
             && word(array, typed.has_length) != 0
             && word(tracking, typed.has_length) == 0
             && word(array, typed.byte_offset) == 8
             && word(buffer, typed.bytes_len) == 40
             && word(buffer, typed.bytes) != 0
-            && word(buffer, layout.flag) == boa_gc::raw::BORROW_UNUSED as u64
+            && word(buffer, layout.flag) == 0
     };
     live && KINDS
         .iter()
-        .all(|&(kind, _)| kind_agrees(typed, buffer, kind))
+        .all(|&(kind, _)| kind_agrees(typed, buffer, kind, heap))
         && detaches(typed, buffer)
 }
 
 /// Whether the byte at the kind's offset is the kind's discriminant, as [`KIND_CLASSES`] has it.
-fn kind_agrees(typed: &TypedLayout, buffer: &JsObject, kind: TypedArrayKind) -> bool {
-    let Some(array) = view(buffer, kind, Some(1)) else {
+fn kind_agrees(
+    typed: &TypedLayout,
+    buffer: &JsObject,
+    kind: TypedArrayKind,
+    heap: &mut boa_heap::Heap,
+) -> bool {
+    let Some(array) = view(buffer, kind, Some(1), heap) else {
         return false;
     };
     let address = address(&array);

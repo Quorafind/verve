@@ -17,27 +17,18 @@ use crate::property::{PropertyDescriptor, PropertyKey};
 use crate::{Context, JsExpect, JsResult, JsString, JsValue, js_string, object::JsObject};
 use crate::{JsNativeError, Module};
 
-use super::{BindingName, ResolvedBinding};
+use super::{BindingName, HeapModule, ResolvedBinding};
 
 /// Module namespace exotic object.
 ///
 /// Exposes the bindings exported by a [`Module`] to be accessed from ECMAScript code.
 #[derive(Debug, Trace, Finalize)]
 pub struct ModuleNamespace {
-    module: Module,
+    module: HeapModule,
     #[unsafe_ignore_trace]
     exports: IndexSet<JsString, BuildHasherDefault<FxHasher>>,
     /// Cached binding resolutions for each export name.
     /// Populated once during namespace creation; bindings are immutable after linking.
-    ///
-    /// SAFETY: Every `Module` inside a `ResolvedBinding` is a transitive dependency
-    /// of the parent `module` field (which IS traced). Those modules are reachable
-    /// through `SourceTextModule::loaded_modules` / `SyntheticModule`, so tracing
-    /// them again here would be redundant. Skipping the trace avoids walking the
-    /// entire hashmap on every GC cycle. This is a performance optimization:
-    /// our GC already ignores pointers that were already traced, but this avoids
-    /// a lookup to check if the pointer is alive. The logic is correct either way.
-    #[unsafe_ignore_trace]
     resolved_bindings: FxHashMap<JsString, ResolvedBinding>,
     marker: Option<(JsString, HeapVal)>,
 }
@@ -68,7 +59,7 @@ impl ModuleNamespace {
     /// Abstract operation [`ModuleNamespaceCreate ( module, exports )`][spec].
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-modulenamespacecreate
-    pub(crate) fn create(module: Module, names: Vec<JsString>, context: &mut Context) -> JsObject {
+    pub(crate) fn create(module: &Module, names: Vec<JsString>, context: &mut Context) -> JsObject {
         // 1. Assert: module.[[Namespace]] is empty.
         // ignored since this is ensured by `Module::namespace`.
 
@@ -109,7 +100,7 @@ impl ModuleNamespace {
             .namespace()
             .create_in(
                 Self {
-                    module,
+                    module: module.to_heap(),
                     exports,
                     resolved_bindings,
                     marker: None,
@@ -120,7 +111,7 @@ impl ModuleNamespace {
     }
 
     pub(crate) fn create_with_marker(
-        module: Module,
+        module: &Module,
         names: Vec<JsString>,
         name: JsString,
         value: JsValue,
@@ -145,8 +136,8 @@ impl ModuleNamespace {
     }
 
     /// Gets the module associated with this namespace.
-    pub(crate) const fn module(&self) -> &Module {
-        &self.module
+    pub(crate) fn module(&self) -> Module {
+        self.module.to_module()
     }
 
     /// Gets a cached resolved binding for the given export name.

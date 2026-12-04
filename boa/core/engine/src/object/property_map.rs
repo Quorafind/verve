@@ -565,8 +565,7 @@ impl PropertyMap {
     #[must_use]
     #[inline]
     pub fn from_prototype_unique_shape(prototype: JsPrototype) -> Self {
-        let mut heap = boa_heap::Heap::new();
-        Self::from_prototype_unique_shape_in(prototype, &mut heap)
+        super::with_fallback_heap(|heap| Self::from_prototype_unique_shape_in(prototype, heap))
     }
 
     /// Construct a [`PropertyMap`] in `heap` with the given prototype and a unique [`Shape`].
@@ -590,8 +589,9 @@ impl PropertyMap {
         root_shape: &RootShape,
         prototype: JsPrototype,
     ) -> Self {
-        let mut heap = boa_heap::Heap::new();
-        Self::from_prototype_with_shared_shape_in(root_shape, prototype, &mut heap)
+        super::with_fallback_heap(|heap| {
+            Self::from_prototype_with_shared_shape_in(root_shape, prototype, heap)
+        })
     }
 
     /// Construct a [`PropertyMap`] in `heap` with the given prototype and a shared [`Shape`].
@@ -671,8 +671,7 @@ impl PropertyMap {
 
     /// Insert the given property descriptor with the given key [`PropertyMap`].
     pub fn insert(&mut self, key: &PropertyKey, property: PropertyDescriptor) -> bool {
-        let mut heap = boa_heap::Heap::new();
-        self.insert_in(key, property, &mut heap)
+        super::with_fallback_heap(|heap| self.insert_in(key, property, heap))
     }
 
     /// Insert the given property descriptor with the given key into [`PropertyMap`] using `heap`.
@@ -795,8 +794,7 @@ impl PropertyMap {
 
     /// Remove the property with the given key from the [`PropertyMap`].
     pub fn remove(&mut self, key: &PropertyKey) -> bool {
-        let mut heap = boa_heap::Heap::new();
-        self.remove_in(key, &mut heap)
+        super::with_fallback_heap(|heap| self.remove_in(key, heap))
     }
 
     /// Remove the property with the given key from the [`PropertyMap`] using `heap`.

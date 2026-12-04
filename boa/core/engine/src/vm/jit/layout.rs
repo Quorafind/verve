@@ -27,7 +27,7 @@ use thin_vec::ThinVec;
 use super::typed_elements::{self, TypedLayout};
 use crate::{
     JsObject, JsValue,
-    heap::HeapVal,
+    heap::{GcTraced, HeapRefCell, HeapVal},
     object::{
         ErasedObject, ErasedVTableObject, IndexedProperties, PropertyMap, VTABLE_OBJECT_OFFSETS,
     },
@@ -132,17 +132,68 @@ fn thin_vec_words() -> Option<(usize, usize)> {
     (probe(0.5f64)? == words && probe(HeapVal::undefined())? == words).then_some(words)
 }
 
+/// Probes `(flag_offset, value_offset)` inside `HeapRefCell<ErasedObject>` on a real cell.
+fn probe_ref_cell_offsets(cell_offset: usize) -> Option<(usize, usize)> {
+    let mut heap = boa_heap::Heap::new();
+    let object = JsObject::with_null_proto_in(&mut heap);
+    let ref_cell_base = cell_address(&object) + cell_offset;
+    let total = size_of::<HeapRefCell<ErasedObject>>();
+    let value_size = size_of::<ErasedObject>();
+    let value_offset = {
+        let guard = object.borrow();
+        (ptr::from_ref(&*guard) as usize).checked_sub(ref_cell_base)?
+    };
+    let word_size = size_of::<usize>();
+    if total < value_offset + value_size || !total.is_multiple_of(word_size) {
+        return None;
+    }
+    let read_isize = |off: usize| -> isize {
+        // SAFETY: `off` is word-aligned inside the live `HeapRefCell<ErasedObject>` metadata
+        // outside the payload `ErasedObject`; `RefCell`'s borrow flag is an initialized `isize`.
+        unsafe { ((ref_cell_base + off) as *const isize).read() }
+    };
+    let mut candidates = Vec::new();
+    for off in (0..total).step_by(word_size) {
+        if (value_offset..value_offset + value_size).contains(&off) {
+            continue;
+        }
+        if read_isize(off) == 0 {
+            candidates.push(off);
+        }
+    }
+    let read_matches: Vec<usize> = {
+        let _guard = object.borrow();
+        candidates
+            .into_iter()
+            .filter(|&off| read_isize(off) == 1)
+            .collect()
+    };
+    let write_matches: Vec<usize> = {
+        let _guard = object.borrow_mut();
+        read_matches
+            .into_iter()
+            .filter(|&off| read_isize(off) == -1)
+            .collect()
+    };
+    drop(object);
+    match write_matches.as_slice() {
+        [flag_offset] => Some((*flag_offset, value_offset)),
+        _ => None,
+    }
+}
+
 fn compute() -> Option<ObjectLayout> {
     let (vtable, cell) = VTABLE_OBJECT_OFFSETS;
-    let base = boa_gc::raw::gc_box_value_offset::<ErasedVTableObject>();
+    let base = boa_heap::cell_header_payload_offset::<GcTraced<ErasedVTableObject>>();
     let cell = base + cell;
-    let object = cell + boa_gc::raw::ref_cell_value_offset::<ErasedObject>();
+    let (flag_offset, value_offset) = probe_ref_cell_offsets(cell)?;
+    let object = cell + value_offset;
     let properties = object + offset_of!(ErasedObject, properties);
     let storage = properties + offset_of!(PropertyMap, storage);
     let (vec_pointer, vec_len) = vec_words()?;
     let (thin_len, thin_data) = thin_vec_words()?;
     let layout = ObjectLayout {
-        flag: offset(cell + boa_gc::raw::ref_cell_flag_offset::<ErasedObject>())?,
+        flag: offset(cell + flag_offset)?,
         vtable: offset(base + vtable)?,
         shape: offset(properties + offset_of!(PropertyMap, shape))?,
         storage_ptr: offset(storage + vec_pointer)?,
@@ -151,7 +202,7 @@ fn compute() -> Option<ObjectLayout> {
         indexed: offset(properties + offset_of!(PropertyMap, indexed_properties))?,
         thin_len: offset(thin_len)?,
         thin_data: offset(thin_data)?,
-        collections: boa_gc::raw::collections(),
+        collections: boa_heap::collection_epoch_ptr(),
         typed: None,
     };
     if !check(&layout) {
@@ -163,47 +214,57 @@ fn compute() -> Option<ObjectLayout> {
     })
 }
 
-/// Reads a word at `offset` from an object's allocation.
+/// Returns the heap cell address of `object` by dereferencing its `RawGlobalSlot` at `+8`,
+/// matching the sequence emitted by [`super::compiler`].
+pub(super) fn cell_address(object: &JsObject) -> usize {
+    let slot = (JsValue::from(object.clone()).raw_bits() & 0x0000_FFFF_FFFF_FFFF) as usize;
+    // SAFETY: `object` is a live `JsObject` whose `RawGlobalSlot` stores its `RawValue` at `+8`.
+    let raw = unsafe { ((slot + 8) as *const u64).read() };
+    let address = (raw & 0x0000_FFFF_FFFF_FFFF) as usize;
+    debug_assert_eq!(address, object.cell_ptr().addr());
+    address
+}
+
+/// Reads a word at `offset` from an object's cell allocation.
 ///
 /// # Safety
 ///
-/// `offset` must be within the object's allocation, at a word-aligned initialized field.
+/// `offset` must be within the object's cell allocation, at a word-aligned initialized field.
 pub(super) unsafe fn word(object: &JsObject, offset: i32) -> u64 {
-    let address = (JsValue::from(object.clone()).raw_bits() & 0x0000_FFFF_FFFF_FFFF) as usize
-        + offset as usize;
+    let address = cell_address(object) + offset as usize;
     // SAFETY: guaranteed by the caller.
     unsafe { (address as *const u64).read() }
 }
 
-/// Reads a byte at `offset` from an object's allocation.
+/// Reads a byte at `offset` from an object's cell allocation.
 ///
 /// # Safety
 ///
-/// `offset` must be within the object's allocation, at an initialized byte.
+/// `offset` must be within the object's cell allocation, at an initialized byte.
 unsafe fn byte(object: &JsObject, offset: i32) -> u8 {
-    let address = (JsValue::from(object.clone()).raw_bits() & 0x0000_FFFF_FFFF_FFFF) as usize
-        + offset as usize;
+    let address = cell_address(object) + offset as usize;
     // SAFETY: guaranteed by the caller.
     unsafe { (address as *const u8).read() }
 }
 
 /// Whether `layout` reads what Rust says is in a real object.
 fn check(layout: &ObjectLayout) -> bool {
-    let object = JsObject::with_null_proto();
+    let mut heap = boa_heap::Heap::new();
+    let object = JsObject::with_null_proto_in(&mut heap);
     object.borrow_mut().properties_mut().storage.extend([
         HeapVal::from_js_value(JsValue::from(1)),
         HeapVal::from_js_value(JsValue::from(2)),
     ]);
     // SAFETY: the offsets were computed for this type; what they find is checked below.
-    unsafe {
-        let unused = word(&object, layout.flag) == boa_gc::raw::BORROW_UNUSED as u64;
+    let ok = unsafe {
+        let unused = word(&object, layout.flag) == 0;
         let reading = {
             let _borrow = object.borrow();
             word(&object, layout.flag) == 1
         };
         let writing = {
             let _borrow = object.borrow_mut();
-            word(&object, layout.flag) == boa_gc::raw::BORROW_WRITING as u64
+            word(&object, layout.flag) == u64::MAX
         };
         let borrowed = object.borrow();
         let properties = borrowed.properties();
@@ -216,7 +277,9 @@ fn check(layout: &ObjectLayout) -> bool {
         drop(borrowed);
         let elements = check_elements(&object, layout);
         unused && reading && writing && shape && storage && vtable && extensible && elements
-    }
+    };
+    drop(object);
+    ok
 }
 
 /// Whether `layout` finds each dense kind of elements where Rust puts them.
