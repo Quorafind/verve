@@ -518,7 +518,7 @@ fn module_object(
     let folder = path.parent().unwrap_or(Path::new("")).to_path_buf();
     let module = object(context);
     if let Ok(prototype) = module_prototype(context) {
-        module.set_prototype(Some(prototype));
+        module.set_prototype_in(Some(prototype), context.heap_mut());
     }
     let exports = object(context);
     module.set(js_string!("id"), path_text(path), false, context)?;

@@ -1060,7 +1060,7 @@ const DIAGNOSTICS: &[(&str, usize, NativeFunctionPointer)] = &[
         let module = crate::modules::node_module(cx, "diagnostics_channel")?;
         let prototype = get(&get(&module, "TracingChannel", cx)?, "prototype", cx)?;
         let tracing = object(cx);
-        tracing.set_prototype(prototype.as_object());
+        tracing.set_prototype_in(prototype.as_object(), cx.heap_mut());
         for event in TRACING_EVENTS {
             let channel = if given.is_string() {
                 let name = format!("tracing:{}:{event}", crate::print(&given));

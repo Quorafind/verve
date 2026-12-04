@@ -2317,7 +2317,7 @@ fn promisify(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
     );
     // What it inherits and owns, as Node copies them over.
     if let Some(original) = f.as_object() {
-        wrapped.set_prototype(original.prototype());
+        wrapped.set_prototype_in(original.prototype(), context.heap_mut());
     }
     crate::native::hidden(&wrapped, custom_key, wrapped.clone(), context)?;
     Ok(wrapped.into())

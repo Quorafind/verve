@@ -57,7 +57,7 @@ pub fn attributes(this: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     let list = native::array(context, items.clone());
     if let Some(object) = list.as_object() {
         let prototype = crate::state::class_prototype(context, "NamedNodeMap");
-        object.set_prototype(Some(prototype));
+        object.set_prototype_in(Some(prototype), context.heap_mut());
         hidden(&object, js_string!("__owner"), this.clone(), context)?;
         for ((name, _), attr) in pairs.iter().zip(items) {
             if name.parse::<u32>().is_ok()
@@ -833,7 +833,7 @@ fn install_nodes_and_registry(context: &mut Context) -> JsResult<()> {
         true,
     )?;
     let array_prototype = context.intrinsics().constructors().array().prototype();
-    map.set_prototype(Some(array_prototype));
+    map.set_prototype_in(Some(array_prototype), context.heap_mut());
     simple_class(
         context,
         "ShadowRoot",

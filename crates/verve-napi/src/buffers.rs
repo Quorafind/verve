@@ -727,7 +727,7 @@ pub unsafe extern "C" fn node_api_create_buffer_from_arraybuffer(
             Ok(view) => view,
             Err(err) => return e.catch_js_error(err, cx),
         };
-        view.set_prototype(whole.as_object().and_then(|w| w.prototype()));
+        view.set_prototype_in(whole.as_object().and_then(|w| w.prototype()), cx.heap_mut());
         let handle = e.alloc_value(view.into());
         // SAFETY: `write_out` checks null before writing.
         unsafe { write_out(result, handle) }

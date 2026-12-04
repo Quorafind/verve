@@ -293,7 +293,7 @@ impl NapiEnv {
             next_callback_scope_id: Cell::new(1),
             tsfn_js: RefCell::new(HashMap::new()),
             finalizers: RefCell::new(Vec::new()),
-            swept_at: Cell::new(boa_gc::stats().collections),
+            swept_at: Cell::new(boa_engine::heap::collection_epoch() as usize),
             next_finalizer_id: Cell::new(1),
             posted_finalizers: RefCell::new(Vec::new()),
             external_string_finalizers: RefCell::new(Vec::new()),
@@ -628,7 +628,7 @@ impl NapiEnv {
     /// Takes out the finalizers of objects the collector has taken, once per collection; the
     /// wrap and type-tag tables lose their dead entries at the same time.
     fn sweep_dead(&self) -> Vec<PendingFinalizer> {
-        let collections = boa_gc::stats().collections;
+        let collections = boa_engine::heap::collection_epoch() as usize;
         if collections == self.swept_at.replace(collections) {
             return Vec::new();
         }

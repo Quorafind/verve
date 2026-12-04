@@ -545,7 +545,7 @@ fn on_constructed(stream: &JsValue, error: JsValue, context: &mut Context) -> Js
 fn readable_state(options: &JsValue, is_duplex: bool, context: &mut Context) -> JsResult<JsObject> {
     let state = object(context);
     if let Ok(prototype) = state_prototype(context, "ReadableState") {
-        state.set_prototype(Some(prototype));
+        state.set_prototype_in(Some(prototype), context.heap_mut());
     }
     let object_mode = get(options, "objectMode", context)?.to_boolean()
         || (is_duplex && get(options, "readableObjectMode", context)?.to_boolean());
@@ -2145,7 +2145,7 @@ fn writable_state(
 ) -> JsResult<JsObject> {
     let state = object(context);
     if let Ok(prototype) = state_prototype(context, "WritableState") {
-        state.set_prototype(Some(prototype));
+        state.set_prototype_in(Some(prototype), context.heap_mut());
     }
     let object_mode = get(options, "objectMode", context)?.to_boolean()
         || (is_duplex && get(options, "writableObjectMode", context)?.to_boolean());

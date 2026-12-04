@@ -309,7 +309,7 @@ pub(crate) fn make(context: &mut Context, bytes: Vec<u8>) -> JsResult<JsValue> {
 
 pub(crate) fn as_buffer(context: &mut Context, array: &JsObject) -> JsResult<()> {
     let prototype = buffer_prototype(context)?;
-    array.set_prototype(Some(prototype));
+    array.set_prototype_in(Some(prototype), context.heap_mut());
     Ok(())
 }
 
@@ -1511,7 +1511,7 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
         (uint8.prototype(), uint8.constructor())
     };
     let prototype = JsObject::with_null_proto_in(context.heap_mut());
-    prototype.set_prototype(Some(uint8_prototype));
+    prototype.set_prototype_in(Some(uint8_prototype), context.heap_mut());
     crate::native::methods(context, &prototype, METHODS)?;
     crate::native::methods(context, &prototype, NUMBERS)?;
     // `readUint16LE` and the rest, Node's other spelling.
@@ -1573,7 +1573,7 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
             .configurable(false),
         context,
     )?;
-    buffer.set_prototype(Some(uint8_constructor));
+    buffer.set_prototype_in(Some(uint8_constructor), context.heap_mut());
     crate::native::methods(context, &buffer, STATICS)?;
     buffer.set(js_string!("poolSize"), 8192, false, context)?;
     crate::native::define_global(context, "Buffer", buffer)?;

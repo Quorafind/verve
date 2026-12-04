@@ -515,7 +515,8 @@ fn sandbox_process(context: &mut Context, full: &JsObject) -> JsResult<JsObject>
     let limited = JsObject::with_object_proto_in(proto, context.heap_mut());
     // The running world's own `EventEmitter` is what it extends: the page's, if `full` were asked.
     let emitter = verve::events::emitter_class(context)?;
-    limited.set_prototype(emitter.get(js_string!("prototype"), context)?.as_object());
+    let proto = emitter.get(js_string!("prototype"), context)?.as_object();
+    limited.set_prototype_in(proto, context.heap_mut());
     for name in [
         "type",
         "platform",

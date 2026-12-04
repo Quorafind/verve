@@ -838,7 +838,7 @@ fn with_proto(context: &mut Context, class: &str) -> JsObject {
         && let Some(class) = class.as_object()
         && let Ok(prototype) = class.get(js_string!("prototype"), context)
     {
-        made.set_prototype(prototype.as_object());
+        made.set_prototype_in(prototype.as_object(), context.heap_mut());
     }
     made
 }
@@ -874,7 +874,7 @@ fn fire(target: &JsObject, kind: &str, extra: &[(&str, JsValue)], context: &mut 
             .and_then(|c| c.get(js_string!("prototype"), context).ok())
             .and_then(|p| p.as_object())
         {
-            ev.set_prototype(Some(proto));
+            ev.set_prototype_in(Some(proto), context.heap_mut());
         }
         ev
     } else {

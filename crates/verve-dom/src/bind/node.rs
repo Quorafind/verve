@@ -240,7 +240,7 @@ fn list_object(ids: Vec<NodeId>, class: &str, context: &mut Context) -> JsValue 
     let list = native::array(context, values);
     if let Some(object) = list.as_object() {
         let prototype = crate::state::class_prototype(context, class);
-        object.set_prototype(Some(prototype));
+        object.set_prototype_in(Some(prototype), context.heap_mut());
     }
     list
 }
@@ -1453,7 +1453,7 @@ fn install_doctype_and_lists(context: &mut Context) -> JsResult<()> {
                 global: true,
             },
         )?;
-        prototype.set_prototype(Some(array_prototype.clone()));
+        prototype.set_prototype_in(Some(array_prototype.clone()), context.heap_mut());
     }
     Ok(())
 }

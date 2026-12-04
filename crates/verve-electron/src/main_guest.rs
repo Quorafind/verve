@@ -114,7 +114,7 @@ impl MainGuest {
         let Some(source) = self.mem.as_ref().filter(|source| source.due()) else {
             return;
         };
-        let mut fields = crate::memtrace::gc();
+        let mut fields = crate::memtrace::gc(&self.runtime);
         fields.extend(crate::memtrace::code_cache(&self.runtime));
         source.set(fields);
     }

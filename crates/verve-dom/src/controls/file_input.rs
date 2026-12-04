@@ -101,7 +101,8 @@ pub(crate) fn files_of(context: &mut Context, id: NodeId) -> JsValue {
     let Some(object) = list.as_object() else {
         return list;
     };
-    object.set_prototype(Some(class_prototype(context, "FileList")));
+    let proto = class_prototype(context, "FileList");
+    object.set_prototype_in(Some(proto), context.heap_mut());
     shared(context).borrow_mut().file_lists.insert(id, object);
     list
 }
