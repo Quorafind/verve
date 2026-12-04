@@ -79,4 +79,4 @@ PR 描述给出删减行数、合并了哪些重复、`cargo test --workspace` �
 |---|---|---|
 | JIT-1 | J0-1、J0-2、J1-1、M-1、O-1 | 零耦合起步批次：`boa_jit_abi` 骨架先由主控落位；J0-1 经典基准、J0-2 运行模式与 test262 差分脚本、J1-1 `boa_heap` 核心堆、M-1 `boa_masm` x64 编码器、O-1 `boa_mir` 核心 IR 与校验器 |
 | JIT-2 | J1-2、M-2、O-2、O-3 | J1-1 合并后开 J1-2 句柄与新 `Trace`；M-1 后开 M-2；O-1 后并行开 O-2/O-3 |
-| JIT-3 | J1-3 → J1-4..J1-12 → J1-z | 引擎接入新堆，按目录分包迁移 `boa_engine`、`verve`、`verve-dom`、`verve-electron`、`verve-napi`，最后删除 `boa_gc` |
+| JIT-3 | J1-3、R1（并行）；随后 J1-4..J1-12 → J1-z | J1-3 引擎接入 `boa_heap`/`RawGlobalSlot`/`ManagedCell` 桥接，R1 独立线 `boa_regex` 编译器与双特化回溯 VM；随后 J1-4 切 `JsObject`/`PropertyMap`/`Weak*`，按目录迁移引擎与宿主，最后删除 `boa_gc` |
