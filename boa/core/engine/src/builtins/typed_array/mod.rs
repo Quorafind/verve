@@ -47,12 +47,12 @@ impl<T: TypedArrayMarker> IntrinsicObject for T {
         Self::STANDARD_CONSTRUCTOR(intrinsics.constructors()).constructor()
     }
 
-    fn init(realm: &Realm) {
-        let get_species = BuiltInBuilder::callable(realm, BuiltinTypedArray::get_species)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let get_species = BuiltInBuilder::callable(realm, heap, BuiltinTypedArray::get_species)
             .name(js_string!("get [Symbol.species]"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .prototype(
                 realm
                     .intrinsics()

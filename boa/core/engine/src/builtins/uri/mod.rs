@@ -47,18 +47,15 @@ pub struct UriFunctions {
     encode_uri_component: JsFunction,
 }
 
-impl Default for UriFunctions {
-    fn default() -> Self {
+impl UriFunctions {
+    pub(crate) fn uninit(heap: &mut boa_heap::Heap) -> Self {
         Self {
-            decode_uri: JsFunction::empty_intrinsic_function(false),
-            decode_uri_component: JsFunction::empty_intrinsic_function(false),
-            encode_uri: JsFunction::empty_intrinsic_function(false),
-            encode_uri_component: JsFunction::empty_intrinsic_function(false),
+            decode_uri: JsFunction::empty_intrinsic_function_in(false, heap),
+            decode_uri_component: JsFunction::empty_intrinsic_function_in(false, heap),
+            encode_uri: JsFunction::empty_intrinsic_function_in(false, heap),
+            encode_uri_component: JsFunction::empty_intrinsic_function_in(false, heap),
         }
     }
-}
-
-impl UriFunctions {
     pub(crate) fn decode_uri(&self) -> JsFunction {
         self.decode_uri.clone()
     }
@@ -81,8 +78,8 @@ impl UriFunctions {
 pub(crate) struct DecodeUri;
 
 impl IntrinsicObject for DecodeUri {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::callable_with_intrinsic::<Self>(realm, decode_uri)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::callable_with_intrinsic::<Self>(realm, heap, decode_uri)
             .name(Self::NAME)
             .length(1)
             .build();
@@ -99,8 +96,8 @@ impl BuiltInObject for DecodeUri {
 pub(crate) struct DecodeUriComponent;
 
 impl IntrinsicObject for DecodeUriComponent {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::callable_with_intrinsic::<Self>(realm, decode_uri_component)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::callable_with_intrinsic::<Self>(realm, heap, decode_uri_component)
             .name(Self::NAME)
             .length(1)
             .build();
@@ -121,8 +118,8 @@ impl BuiltInObject for DecodeUriComponent {
 pub(crate) struct EncodeUri;
 
 impl IntrinsicObject for EncodeUri {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::callable_with_intrinsic::<Self>(realm, encode_uri)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::callable_with_intrinsic::<Self>(realm, heap, encode_uri)
             .name(Self::NAME)
             .length(1)
             .build();
@@ -138,8 +135,8 @@ impl BuiltInObject for EncodeUri {
 pub(crate) struct EncodeUriComponent;
 
 impl IntrinsicObject for EncodeUriComponent {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::callable_with_intrinsic::<Self>(realm, encode_uri_component)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::callable_with_intrinsic::<Self>(realm, heap, encode_uri_component)
             .name(Self::NAME)
             .length(1)
             .build();

@@ -136,21 +136,23 @@ impl ApplyToObject for OrdinaryObject {
 ///
 /// The marker `ObjectType` restricts the methods that can be called depending on the
 /// type of object that is being constructed.
-#[derive(Debug)]
 #[must_use = "You need to call the `build` method in order for this to correctly assign the inner data"]
-pub(crate) struct BuiltInBuilder<'ctx, Kind> {
+pub(crate) struct BuiltInBuilder<'ctx, 'heap, Kind> {
     realm: &'ctx Realm,
+    heap: &'heap mut boa_heap::Heap,
     object: JsObject,
     kind: Kind,
     prototype: JsObject,
 }
 
-impl<'ctx> BuiltInBuilder<'ctx, OrdinaryObject> {
+impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, OrdinaryObject> {
     pub(crate) fn with_intrinsic<I: IntrinsicObject>(
         realm: &'ctx Realm,
-    ) -> BuiltInBuilder<'ctx, OrdinaryObject> {
+        heap: &'heap mut boa_heap::Heap,
+    ) -> BuiltInBuilder<'ctx, 'heap, OrdinaryObject> {
         BuiltInBuilder {
             realm,
+            heap,
             object: I::get(realm.intrinsics()),
             kind: OrdinaryObject,
             prototype: realm.intrinsics().constructors().object().prototype(),
@@ -158,8 +160,9 @@ impl<'ctx> BuiltInBuilder<'ctx, OrdinaryObject> {
     }
 }
 
-pub(crate) struct BuiltInConstructorWithPrototype<'ctx> {
+pub(crate) struct BuiltInConstructorWithPrototype<'ctx, 'heap> {
     realm: &'ctx Realm,
+    heap: &'heap mut boa_heap::Heap,
     function: NativeFunctionPointer,
     name: JsString,
     length: usize,
@@ -181,7 +184,7 @@ pub(crate) struct BuiltInConstructorWithPrototype<'ctx> {
 }
 
 #[allow(dead_code)]
-impl BuiltInConstructorWithPrototype<'_> {
+impl BuiltInConstructorWithPrototype<'_, '_> {
     /// The number of storage slots that are always present in a standard
     /// constructor object.
     ///
@@ -222,7 +225,7 @@ impl BuiltInConstructorWithPrototype<'_> {
         B: Into<FunctionBinding>,
     {
         let binding = binding.into();
-        let function = BuiltInBuilder::callable(self.realm, function)
+        let function = BuiltInBuilder::callable(self.realm, &mut *self.heap, function)
             .name(binding.name)
             .length(length)
             .build();
@@ -302,7 +305,7 @@ impl BuiltInConstructorWithPrototype<'_> {
         B: Into<FunctionBinding>,
     {
         let binding = binding.into();
-        let function = BuiltInBuilder::callable(self.realm, function)
+        let function = BuiltInBuilder::callable(self.realm, &mut *self.heap, function)
             .name(binding.name)
             .length(length)
             .build();
@@ -488,14 +491,15 @@ impl BuiltInConstructorWithPrototype<'_> {
     }
 }
 
-pub(crate) struct BuiltInCallable<'ctx> {
+pub(crate) struct BuiltInCallable<'ctx, 'heap> {
     realm: &'ctx Realm,
+    heap: &'heap mut boa_heap::Heap,
     function: NativeFunctionPointer,
     name: JsString,
     length: usize,
 }
 
-impl BuiltInCallable<'_> {
+impl BuiltInCallable<'_, '_> {
     /// Specify how many arguments the constructor function takes.
     ///
     /// Default is `0`.
@@ -514,7 +518,7 @@ impl BuiltInCallable<'_> {
     }
 
     pub(crate) fn build(self) -> JsFunction {
-        let object = self.realm.intrinsics().templates().function().create(
+        let object = self.realm.intrinsics().templates().function().create_in(
             NativeFunctionObject {
                 f: NativeFunction::from_fn_ptr(self.function),
                 name: self.name.clone(),
@@ -522,19 +526,22 @@ impl BuiltInCallable<'_> {
                 realm: Some(self.realm.clone()),
             },
             vec![JsValue::new(self.length), JsValue::new(self.name)],
+            self.heap,
         );
 
         JsFunction::from_object_unchecked(object)
     }
 }
 
-impl<'ctx> BuiltInBuilder<'ctx, OrdinaryObject> {
+impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, OrdinaryObject> {
     pub(crate) fn callable(
         realm: &'ctx Realm,
+        heap: &'heap mut boa_heap::Heap,
         function: NativeFunctionPointer,
-    ) -> BuiltInCallable<'ctx> {
+    ) -> BuiltInCallable<'ctx, 'heap> {
         BuiltInCallable {
             realm,
+            heap,
             function,
             length: 0,
             name: js_string!(),
@@ -543,10 +550,12 @@ impl<'ctx> BuiltInBuilder<'ctx, OrdinaryObject> {
 
     pub(crate) fn callable_with_intrinsic<I: IntrinsicObject>(
         realm: &'ctx Realm,
+        heap: &'heap mut boa_heap::Heap,
         function: NativeFunctionPointer,
-    ) -> BuiltInBuilder<'ctx, Callable<OrdinaryFunction>> {
+    ) -> BuiltInBuilder<'ctx, 'heap, Callable<OrdinaryFunction>> {
         BuiltInBuilder {
             realm,
+            heap,
             object: I::get(realm.intrinsics()),
             kind: Callable {
                 function,
@@ -561,11 +570,13 @@ impl<'ctx> BuiltInBuilder<'ctx, OrdinaryObject> {
 
     pub(crate) fn callable_with_object(
         realm: &'ctx Realm,
+        heap: &'heap mut boa_heap::Heap,
         object: JsObject,
         function: NativeFunctionPointer,
-    ) -> BuiltInBuilder<'ctx, Callable<OrdinaryFunction>> {
+    ) -> BuiltInBuilder<'ctx, 'heap, Callable<OrdinaryFunction>> {
         BuiltInBuilder {
             realm,
+            heap,
             object,
             kind: Callable {
                 function,
@@ -579,17 +590,19 @@ impl<'ctx> BuiltInBuilder<'ctx, OrdinaryObject> {
     }
 }
 
-impl<'ctx> BuiltInBuilder<'ctx, Callable<Constructor>> {
+impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, Callable<Constructor>> {
     /// Create a new builder for a constructor function.
     ///
     /// This sets the properties ahead of time for optimizations
     /// (less reallocations).
     pub(crate) fn from_standard_constructor<SC: BuiltInConstructor>(
         realm: &'ctx Realm,
-    ) -> BuiltInConstructorWithPrototype<'ctx> {
+        heap: &'heap mut boa_heap::Heap,
+    ) -> BuiltInConstructorWithPrototype<'ctx, 'heap> {
         let constructor = SC::STANDARD_CONSTRUCTOR(realm.intrinsics().constructors());
         BuiltInConstructorWithPrototype {
             realm,
+            heap,
             function: SC::constructor,
             name: js_string!(SC::NAME),
             length: SC::CONSTRUCTOR_ARGUMENTS,
@@ -622,7 +635,7 @@ impl<'ctx> BuiltInBuilder<'ctx, Callable<Constructor>> {
     }
 }
 
-impl<T> BuiltInBuilder<'_, T> {
+impl<T> BuiltInBuilder<'_, '_, T> {
     /// Adds a new static method to the builtin object.
     pub(crate) fn static_method<B>(
         self,
@@ -634,7 +647,7 @@ impl<T> BuiltInBuilder<'_, T> {
         B: Into<FunctionBinding>,
     {
         let binding = binding.into();
-        let function = BuiltInBuilder::callable(self.realm, function)
+        let function = BuiltInBuilder::callable(self.realm, &mut *self.heap, function)
             .name(binding.name)
             .length(length)
             .build();
@@ -704,7 +717,7 @@ impl<T> BuiltInBuilder<'_, T> {
     }
 }
 
-impl<FnTyp> BuiltInBuilder<'_, Callable<FnTyp>> {
+impl<FnTyp> BuiltInBuilder<'_, '_, Callable<FnTyp>> {
     /// Specify how many arguments the constructor function takes.
     ///
     /// Default is `0`.
@@ -723,7 +736,7 @@ impl<FnTyp> BuiltInBuilder<'_, Callable<FnTyp>> {
     }
 }
 
-impl BuiltInBuilder<'_, OrdinaryObject> {
+impl BuiltInBuilder<'_, '_, OrdinaryObject> {
     /// Build the builtin object.
     pub(crate) fn build(self) -> JsObject {
         self.kind.apply_to(&self.object);
@@ -734,7 +747,7 @@ impl BuiltInBuilder<'_, OrdinaryObject> {
     }
 }
 
-impl<FnTyp: ApplyToObject + IsConstructor> BuiltInBuilder<'_, Callable<FnTyp>> {
+impl<FnTyp: ApplyToObject + IsConstructor> BuiltInBuilder<'_, '_, Callable<FnTyp>> {
     /// Build the builtin callable.
     pub(crate) fn build(self) -> JsFunction {
         self.kind.apply_to(&self.object);

@@ -123,20 +123,20 @@ impl IntrinsicObject for Set {
     fn get(intrinsics: &Intrinsics) -> JsObject {
         Self::STANDARD_CONSTRUCTOR(intrinsics.constructors()).constructor()
     }
-    fn init(realm: &Realm) {
-        let get_species = BuiltInBuilder::callable(realm, Self::get_species)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let get_species = BuiltInBuilder::callable(realm, heap, Self::get_species)
             .name(js_string!("get [Symbol.species]"))
             .build();
 
-        let size_getter = BuiltInBuilder::callable(realm, Self::size_getter)
+        let size_getter = BuiltInBuilder::callable(realm, heap, Self::size_getter)
             .name(js_string!("get size"))
             .build();
 
-        let values_function = BuiltInBuilder::callable(realm, Self::values)
+        let values_function = BuiltInBuilder::callable(realm, heap, Self::values)
             .name(js_string!("values"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_accessor(
                 JsSymbol::species(),
                 Some(get_species),
@@ -220,10 +220,11 @@ impl BuiltInConstructor for Set {
         // 3. Set set.[[SetData]] to a new empty List.
         let prototype =
             get_prototype_from_constructor(new_target, StandardConstructors::set, context)?;
-        let set = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let set = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             OrderedSet::default(),
+            &mut context.heap,
         )
         .upcast();
 
@@ -847,10 +848,11 @@ impl Set {
         //     8. Let result be OrdinaryObjectCreate(%Set.prototype%, « [[SetData]] »).
         //     9. Set result.[[SetData]] to resultSetData.
         //     10. Return result.
-        Ok(JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().constructors().set().prototype(),
             result_set,
+            &mut context.heap,
         )
         .into())
     }
@@ -903,10 +905,11 @@ impl Set {
         // 8. Let result be OrdinaryObjectCreate(%Set.prototype%, « [[SetData]] »).
         // 9. Set result.[[SetData]] to resultSetData.
         // 10. Return result.
-        Ok(JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().constructors().set().prototype(),
             result_set,
+            &mut context.heap,
         )
         .into())
     }
@@ -1005,10 +1008,11 @@ impl Set {
         // 7. Let result be OrdinaryObjectCreate(%Set.prototype%, « [[SetData]] »).
         // 8. Set result.[[SetData]] to resultSetData.
         // 9. Return result.
-        Ok(JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().constructors().set().prototype(),
             result_set,
+            &mut context.heap,
         )
         .into())
     }
@@ -1101,10 +1105,11 @@ impl Set {
         // 7. Let result be OrdinaryObjectCreate(%Set.prototype%, « [[SetData]] »).
         // 8. Set result.[[SetData]] to resultSetData.
         // 9. Return result.
-        Ok(JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().constructors().set().prototype(),
             result_set,
+            &mut context.heap,
         )
         .into())
     }

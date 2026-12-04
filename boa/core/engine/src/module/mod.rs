@@ -804,33 +804,23 @@ impl Module {
     #[allow(dropping_copy_types)]
     #[inline]
     pub fn load_link_evaluate(&self, context: &mut Context) -> JsPromise {
+        let link_fn = NativeFunction::from_copy_closure_with_captures(
+            |_, _, module, context| {
+                module.link(context)?;
+                Ok(JsValue::undefined())
+            },
+            self.clone(),
+        )
+        .to_js_function_in(context.vm.realm(), &mut context.heap);
+        let eval_fn = NativeFunction::from_copy_closure_with_captures(
+            |_, _, module, context| Ok(module.evaluate(context)?.into()),
+            self.clone(),
+        )
+        .to_js_function_in(context.vm.realm(), &mut context.heap);
         self.load(context)
-            .then(
-                Some(
-                    NativeFunction::from_copy_closure_with_captures(
-                        |_, _, module, context| {
-                            module.link(context)?;
-                            Ok(JsValue::undefined())
-                        },
-                        self.clone(),
-                    )
-                    .to_js_function(context.realm()),
-                ),
-                None,
-                context,
-            )
+            .then(Some(link_fn), None, context)
             .expect("`then` cannot fail for a native `JsPromise`")
-            .then(
-                Some(
-                    NativeFunction::from_copy_closure_with_captures(
-                        |_, _, module, context| Ok(module.evaluate(context)?.into()),
-                        self.clone(),
-                    )
-                    .to_js_function(context.realm()),
-                ),
-                None,
-                context,
-            )
+            .then(Some(eval_fn), None, context)
             .expect("`then` cannot fail for a native `JsPromise`")
     }
 
@@ -1003,8 +993,10 @@ impl<T: IntoIterator<Item = (JsString, NativeFunction)> + Clone> IntoJsModule fo
             unsafe {
                 SyntheticModuleInitializer::from_closure(move |module, context| {
                     for (name, f) in names.iter().zip(fns.iter()) {
-                        module
-                            .set_export(name, f.clone().to_js_function(context.realm()).into())?;
+                        let js_fn = f
+                            .clone()
+                            .to_js_function_in(context.vm.realm(), &mut context.heap);
+                        module.set_export(name, js_fn.into())?;
                     }
                     Ok(())
                 })

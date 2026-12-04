@@ -58,11 +58,11 @@ pub(crate) struct RawJson;
 pub(crate) struct Json;
 
 impl IntrinsicObject for Json {
-    fn init(realm: &Realm) {
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
         let to_string_tag = JsSymbol::to_string_tag();
         let attribute = Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE;
 
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .static_method(Self::parse, js_string!("parse"), 2)
             .static_method(Self::stringify, js_string!("stringify"), 3)
             .static_method(Self::raw_json, js_string!("rawJSON"), 1)
@@ -114,7 +114,8 @@ impl Json {
             parse::Reader::new(json_string.as_str()).read_with_nodes(context)?;
 
         // a. Let root be ! OrdinaryObjectCreate(%Object.prototype%).
-        let root = JsObject::with_object_proto(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let root = JsObject::with_object_proto_in(proto, &mut context.heap);
 
         // b. Let rootName be the empty String.
         // c. Perform ! CreateDataPropertyOrThrow(root, rootName, unfiltered).
@@ -243,7 +244,8 @@ impl Json {
         // For objects/arrays or modified values: context = {} (no source property)
         // Per spec, source is only provided when the value is still the same
         // primitive that was produced by parsing the original JSON text.
-        let ctx_obj = JsObject::with_object_proto(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let ctx_obj = JsObject::with_object_proto_in(proto, &mut context.heap);
         if let Some(JsonNode::Primitive { source, value }) = source_node
             && JsValue::same_value(&val, value)
         {
@@ -320,7 +322,7 @@ impl Json {
 
         // 3. Let internalSlotsList be « [[IsRawJSON]] ».
         // 4. Let obj be OrdinaryObjectCreate(null, internalSlotsList).
-        let obj = JsObject::from_proto_and_data(None::<JsObject>, RawJson);
+        let obj = JsObject::from_proto_and_data_in(None::<JsObject>, RawJson, &mut context.heap);
 
         // 5. Perform ! CreateDataPropertyOrThrow(obj, "rawJSON", jsonString).
         obj.create_data_property_or_throw(js_string!("rawJSON"), json_string, context)
@@ -487,7 +489,8 @@ impl Json {
         };
 
         // 9. Let wrapper be ! OrdinaryObjectCreate(%Object.prototype%).
-        let wrapper = JsObject::with_object_proto(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let wrapper = JsObject::with_object_proto_in(proto, &mut context.heap);
 
         // 10. Perform ! CreateDataPropertyOrThrow(wrapper, the empty String, value).
         wrapper

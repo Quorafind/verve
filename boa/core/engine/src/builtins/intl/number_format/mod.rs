@@ -162,12 +162,12 @@ impl Service for NumberFormat {
 }
 
 impl IntrinsicObject for NumberFormat {
-    fn init(realm: &Realm) {
-        let get_format = BuiltInBuilder::callable(realm, Self::get_format)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let get_format = BuiltInBuilder::callable(realm, heap, Self::get_format)
             .name(js_string!("get format"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_method(
                 Self::supported_locales_of,
                 js_string!("supportedLocalesOf"),
@@ -241,10 +241,11 @@ impl BuiltInConstructor for NumberFormat {
 
         let number_format = Self::new(locales, options, context)?;
 
-        let number_format = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let number_format = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             number_format,
+            &mut context.heap,
         );
 
         // 31. Return unused.
@@ -604,7 +605,7 @@ impl NumberFormat {
             //     b. Set F.[[NumberFormat]] to nf.
             //     c. Set nf.[[BoundFormat]] to F.
             let bound_format = FunctionObjectBuilder::new(
-                context.realm(),
+                context.vm.realm(),
                 // Number Format Functions
                 // <https://tc39.es/ecma402/#sec-number-format-functions>
                 NativeFunction::from_copy_closure_with_captures(
@@ -625,7 +626,7 @@ impl NumberFormat {
                 ),
             )
             .length(2)
-            .build();
+            .build_in(&mut context.heap);
 
             nf.data_mut().bound_format = Some(bound_format.clone());
             bound_format

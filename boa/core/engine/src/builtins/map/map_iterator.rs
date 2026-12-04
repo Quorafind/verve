@@ -64,8 +64,8 @@ pub(crate) struct MapIterator {
 }
 
 impl IntrinsicObject for MapIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(realm.intrinsics().constructors().iterator().prototype())
             .static_method(Self::next, js_string!("next"), 0)
             .static_property(
@@ -100,10 +100,11 @@ impl MapIterator {
             next_index: 0,
             iteration_kind: kind,
         };
-        let map_iterator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let map_iterator = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().objects().iterator_prototypes().map(),
             iter,
+            &mut context.heap,
         );
         map_iterator.into()
     }

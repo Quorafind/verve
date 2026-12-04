@@ -19,8 +19,8 @@ pub(crate) struct Segments {
 }
 
 impl IntrinsicObject for Segments {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .static_method(Self::containing, js_string!("containing"), 1)
             .static_method(Self::iterator, JsSymbol::iterator(), 0)
             .build();
@@ -41,10 +41,11 @@ impl Segments {
         // 3. Set segments.[[SegmentsSegmenter]] to segmenter.
         // 4. Set segments.[[SegmentsString]] to string.
         // 5. Return segments.
-        JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().objects().segments_prototype(),
             Self { segmenter, string },
+            &mut context.heap,
         )
         .upcast()
     }

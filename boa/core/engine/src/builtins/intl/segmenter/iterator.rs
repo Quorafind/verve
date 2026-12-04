@@ -59,8 +59,8 @@ pub(crate) struct SegmentIterator {
 }
 
 impl IntrinsicObject for SegmentIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .static_property(
                 JsSymbol::to_string_tag(),
                 js_string!("Segmenter String Iterator"),
@@ -86,8 +86,8 @@ impl SegmentIterator {
         // 4. Set iterator.[[IteratedString]] to string.
         // 5. Set iterator.[[IteratedStringNextSegmentCodeUnitIndex]] to 0.
         // 6. Return iterator.
-        JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context
                 .intrinsics()
                 .objects()
@@ -98,6 +98,7 @@ impl SegmentIterator {
                 string,
                 next_segment_index: 0,
             },
+            &mut context.heap,
         )
         .upcast()
     }

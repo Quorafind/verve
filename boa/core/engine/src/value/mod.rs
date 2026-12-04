@@ -1035,38 +1035,50 @@ impl JsValue {
                 .with_message("cannot convert 'null' or 'undefined' to object")
                 .into()),
             JsVariant::Boolean(boolean) => Ok(context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .boolean()
-                .create(boolean, Vec::default())),
+                .create_in(boolean, Vec::default(), &mut context.heap)),
             JsVariant::Integer32(integer) => Ok(context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .number()
-                .create(f64::from(integer), Vec::default())),
+                .create_in(f64::from(integer), Vec::default(), &mut context.heap)),
             JsVariant::Float64(rational) => Ok(context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .number()
-                .create(rational, Vec::default())),
+                .create_in(rational, Vec::default(), &mut context.heap)),
             JsVariant::String(string) => {
                 let len = string.len();
                 Ok(context
+                    .vm
+                    .realm()
                     .intrinsics()
                     .templates()
                     .string()
-                    .create(string, vec![len.into()]))
+                    .create_in(string, vec![len.into()], &mut context.heap))
             }
             JsVariant::Symbol(symbol) => Ok(context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .symbol()
-                .create(symbol, Vec::default())),
+                .create_in(symbol, Vec::default(), &mut context.heap)),
             JsVariant::BigInt(bigint) => Ok(context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .bigint()
-                .create(bigint, Vec::default())),
+                .create_in(bigint, Vec::default(), &mut context.heap)),
             JsVariant::Object(jsobject) => Ok(jsobject),
         }
     }

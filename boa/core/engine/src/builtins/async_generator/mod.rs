@@ -70,8 +70,8 @@ pub struct AsyncGenerator {
 }
 
 impl IntrinsicObject for AsyncGenerator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(
                 realm
                     .intrinsics()
@@ -579,7 +579,7 @@ impl AsyncGenerator {
         // 11. Let fulfilledClosure be a new Abstract Closure with parameters (value) that captures generator and performs the following steps when called:
         // 12. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
         let on_fulfilled = FunctionObjectBuilder::new(
-            context.realm(),
+            context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, generator, context| {
                     // a. Assert: generator.[[AsyncGeneratorState]] is draining-queue.
@@ -605,12 +605,12 @@ impl AsyncGenerator {
         )
         .name(js_string!())
         .length(1)
-        .build();
+        .build_in(&mut context.heap);
 
         // 13. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures generator and performs the following steps when called:
         // 14. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
         let on_rejected = FunctionObjectBuilder::new(
-            context.realm(),
+            context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, generator, context| {
                     // a. Assert: generator.[[AsyncGeneratorState]] is draining-queue.
@@ -636,7 +636,7 @@ impl AsyncGenerator {
         )
         .name(js_string!())
         .length(1)
-        .build();
+        .build_in(&mut context.heap);
 
         // 15. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
         Promise::perform_promise_then(

@@ -19,7 +19,8 @@ static ALLOC: jemallocator::Jemalloc = jemallocator::Jemalloc;
 fn create_realm(c: &mut Criterion) {
     c.bench_function("Create Realm", move |b| {
         let root_shape = RootShape::default();
-        b.iter(|| Realm::create(&DefaultHooks, &root_shape));
+        let mut heap = boa_engine::heap::Heap::new();
+        b.iter(|| Realm::create_in(&DefaultHooks, &root_shape, &mut heap));
     });
 }
 

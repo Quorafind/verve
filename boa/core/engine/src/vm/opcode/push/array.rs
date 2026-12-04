@@ -16,10 +16,12 @@ impl StoreNewArray {
     #[inline(always)]
     pub(crate) fn operation(array: RegisterOperand, context: &mut Context) {
         let value = context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .array()
-            .create(Array, Vec::from([JsValue::new(0)]));
+            .create_in(Array, Vec::from([JsValue::new(0)]), &mut context.heap);
         context.vm.set_register(array.into(), value.into());
     }
 }

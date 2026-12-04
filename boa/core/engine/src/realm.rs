@@ -75,16 +75,27 @@ struct Inner {
 }
 
 impl Realm {
-    /// Create a new [`Realm`].
+    /// Create a new [`Realm`] in a fresh transitional [`boa_heap::Heap`].
     #[inline]
     pub fn create(hooks: &dyn HostHooks, root_shape: &RootShape) -> JsResult<Self> {
-        let intrinsics = Intrinsics::uninit(root_shape).ok_or_else(|| {
+        let mut heap = boa_heap::Heap::new();
+        Self::create_in(hooks, root_shape, &mut heap)
+    }
+
+    /// Create a new [`Realm`] in `heap`.
+    #[inline]
+    pub fn create_in(
+        hooks: &dyn HostHooks,
+        root_shape: &RootShape,
+        heap: &mut boa_heap::Heap,
+    ) -> JsResult<Self> {
+        let intrinsics = Intrinsics::uninit(root_shape, heap).ok_or_else(|| {
             JsNativeError::typ().with_message("failed to create the realm intrinsics")
         })?;
 
-        let global_object = hooks.create_global_object(&intrinsics);
+        let global_object = hooks.create_global_object_in(&intrinsics, heap);
         let global_this = hooks
-            .create_global_this(&intrinsics)
+            .create_global_this_in(&intrinsics, heap)
             .unwrap_or_else(|| global_object.clone());
         let environment = Gc::new(DeclarativeEnvironment::global());
         let scope = Scope::new_global();
@@ -103,7 +114,7 @@ impl Realm {
             }),
         };
 
-        realm.initialize();
+        realm.initialize(heap);
 
         Ok(realm)
     }

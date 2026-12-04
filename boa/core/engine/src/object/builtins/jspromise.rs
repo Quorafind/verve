@@ -166,10 +166,11 @@ impl JsPromise {
     where
         F: FnOnce(&ResolvingFunctions, &mut Context) -> JsResult<JsValue>,
     {
-        let promise = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let promise = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().constructors().promise().prototype(),
             Promise::new(),
+            &mut context.heap,
         );
         let resolvers = Promise::create_resolving_functions(&promise, context);
 
@@ -217,10 +218,11 @@ impl JsPromise {
     /// ```
     #[inline]
     pub fn new_pending(context: &mut Context) -> (Self, ResolvingFunctions) {
-        let promise = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let promise = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().constructors().promise().prototype(),
             Promise::new(),
+            &mut context.heap,
         );
         let resolvers = Promise::create_resolving_functions(&promise, context);
 
@@ -1123,11 +1125,9 @@ impl JsPromise {
             )
         };
 
-        drop(self.then(
-            Some(resolve.to_js_function(context.realm())),
-            Some(reject.to_js_function(context.realm())),
-            context,
-        )?);
+        let resolve = resolve.to_js_function_in(context.vm.realm(), &mut context.heap);
+        let reject = reject.to_js_function_in(context.vm.realm(), &mut context.heap);
+        drop(self.then(Some(resolve), Some(reject), context)?);
 
         Ok(JsFuture { inner: state })
     }
@@ -1238,7 +1238,7 @@ impl JsPromise {
         // 3. Let fulfilledClosure be a new Abstract Closure with parameters (value) that captures asyncContext and performs the following steps when called:
         // 4. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
         let on_fulfilled = FunctionObjectBuilder::new(
-            context.realm(),
+            context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, captures, context| {
                     // a. Let prevContext be the running execution context.
@@ -1293,7 +1293,7 @@ impl JsPromise {
         )
         .name(js_string!())
         .length(1)
-        .build();
+        .build_in(&mut context.heap);
 
         let stack = context.vm.stack.clone();
         let gen_ctx = GeneratorContext::from_current(context, None);
@@ -1302,7 +1302,7 @@ impl JsPromise {
         // 5. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures asyncContext and performs the following steps when called:
         // 6. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
         let on_rejected = FunctionObjectBuilder::new(
-            context.realm(),
+            context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, captures, context| {
                     // a. Let prevContext be the running execution context.
@@ -1359,7 +1359,7 @@ impl JsPromise {
         )
         .name(js_string!())
         .length(1)
-        .build();
+        .build_in(&mut context.heap);
 
         // 7. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
         Promise::perform_promise_then(

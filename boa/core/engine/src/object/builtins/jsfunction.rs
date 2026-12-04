@@ -122,14 +122,18 @@ impl JsFunction {
         Self { inner: object }
     }
 
-    /// Creates a new, empty intrinsic function object with only its function internal methods set.
+    /// Creates a new, empty intrinsic function object in `heap` with only its function internal
+    /// methods set.
     ///
     /// Mainly used to initialize objects before a [`Context`] is available to do so.
     ///
     /// [`Context`]: crate::Context
-    pub(crate) fn empty_intrinsic_function(constructor: bool) -> Self {
+    pub(crate) fn empty_intrinsic_function_in(
+        constructor: bool,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         Self {
-            inner: JsObject::from_proto_and_data(
+            inner: JsObject::from_proto_and_data_in(
                 None,
                 NativeFunctionObject {
                     f: NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())),
@@ -137,6 +141,7 @@ impl JsFunction {
                     constructor: constructor.then_some(ConstructorKind::Base),
                     realm: None,
                 },
+                heap,
             ),
         }
     }

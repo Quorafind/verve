@@ -100,15 +100,22 @@ impl ModuleNamespace {
         // Ignored because this is done by `Module::namespace`
 
         // 10. Return M.
-        context.intrinsics().templates().namespace().create(
-            Self {
-                module,
-                exports,
-                resolved_bindings,
-                marker: None,
-            },
-            vec![js_string!("Module").into()],
-        )
+        context
+            .vm
+            .realm()
+            .intrinsics()
+            .templates()
+            .namespace()
+            .create_in(
+                Self {
+                    module,
+                    exports,
+                    resolved_bindings,
+                    marker: None,
+                },
+                vec![js_string!("Module").into()],
+                &mut context.heap,
+            )
     }
 
     pub(crate) fn create_with_marker(

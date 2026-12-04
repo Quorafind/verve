@@ -324,6 +324,12 @@ impl NativeFunction {
     pub fn to_js_function(self, realm: &Realm) -> JsFunction {
         FunctionObjectBuilder::new(realm, self).build()
     }
+
+    /// Converts this `NativeFunction` into a `JsFunction` in `heap` without setting its name or length.
+    #[must_use]
+    pub fn to_js_function_in(self, realm: &Realm, heap: &mut boa_heap::Heap) -> JsFunction {
+        FunctionObjectBuilder::new(realm, self).build_in(heap)
+    }
 }
 
 const NATIVE_FUNCTION_CALL_FN: fn(
@@ -481,10 +487,12 @@ fn native_function_construct(
                         StandardConstructors::object,
                         context,
                     )?;
-                    Ok(JsObject::from_proto_and_data_with_shared_shape(
-                        context.root_shape(),
+                    let ctx: &mut Context = context;
+                    Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+                        &ctx.root_shape,
                         prototype,
                         OrdinaryObject,
+                        &mut ctx.heap,
                     )
                     .upcast())
                 } else {

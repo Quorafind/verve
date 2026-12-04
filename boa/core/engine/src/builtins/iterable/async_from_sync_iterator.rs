@@ -26,8 +26,8 @@ pub(crate) struct AsyncFromSyncIterator {
 }
 
 impl IntrinsicObject for AsyncFromSyncIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(
                 realm
                     .intrinsics()
@@ -62,8 +62,8 @@ impl AsyncFromSyncIterator {
     ) -> IteratorRecord {
         // 1. Let asyncIterator be OrdinaryObjectCreate(%AsyncFromSyncIteratorPrototype%, « [[SyncIteratorRecord]] »).
         // 2. Set asyncIterator.[[SyncIteratorRecord]] to syncIteratorRecord.
-        let async_iterator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let async_iterator = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context
                 .intrinsics()
                 .objects()
@@ -72,6 +72,7 @@ impl AsyncFromSyncIterator {
             Self {
                 sync_iterator_record,
             },
+            &mut context.heap,
         )
         .upcast();
 
@@ -361,7 +362,7 @@ impl AsyncFromSyncIterator {
         // that captures done and performs the following steps when called:
         // 10. Let onFulfilled be CreateBuiltinFunction(unwrap, 1, "", « »).
         let on_fulfilled = FunctionObjectBuilder::new(
-            context.realm(),
+            context.vm.realm(),
             NativeFunction::from_copy_closure(move |_this, args, context| {
                 // a. Return CreateIterResultObject(value, done).
                 Ok(create_iter_result_object(
@@ -373,7 +374,7 @@ impl AsyncFromSyncIterator {
         )
         .name(js_string!())
         .length(1)
-        .build();
+        .build_in(&mut context.heap);
 
         // 11. NOTE: onFulfilled is used when processing the "value" property of an
         // IteratorResult object in order to wait for its value if it is a promise and
@@ -392,7 +393,7 @@ impl AsyncFromSyncIterator {
             //        IteratorResult object it yields is a rejected promise.
             Some(
                 FunctionObjectBuilder::new(
-                    context.realm(),
+                    context.vm.realm(),
                     NativeFunction::from_copy_closure_with_captures(
                         |_this, args, iter, context| {
                             // i. Return ? IteratorClose(syncIteratorRecord, ThrowCompletion(error)).
@@ -406,7 +407,7 @@ impl AsyncFromSyncIterator {
                 )
                 .name(js_string!())
                 .length(1)
-                .build(),
+                .build_in(&mut context.heap),
             )
         };
 

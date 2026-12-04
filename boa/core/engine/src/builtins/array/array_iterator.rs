@@ -40,8 +40,8 @@ pub(crate) struct ArrayIterator {
 }
 
 impl IntrinsicObject for ArrayIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(realm.intrinsics().constructors().iterator().prototype())
             .static_method(Self::next, js_string!("next"), 0)
             .static_property(
@@ -78,12 +78,13 @@ impl ArrayIterator {
     pub(crate) fn create_array_iterator(
         array: JsObject,
         kind: PropertyNameKind,
-        context: &Context,
+        context: &mut Context,
     ) -> JsValue {
-        let array_iterator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let array_iterator = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().objects().iterator_prototypes().array(),
             Self::new(array, kind),
+            &mut context.heap,
         );
         array_iterator.into()
     }

@@ -138,7 +138,7 @@ pub struct Context {
     optimizer_options: OptimizerOptions,
     heap_options: HeapOptions,
     pub(crate) heap: boa_heap::Heap,
-    root_shape: RootShape,
+    pub(crate) root_shape: RootShape,
 
     /// Whether a function's body is compiled when it is first called, not with the code that
     /// declares it (see [`Context::set_lazy_compile`]).
@@ -308,11 +308,11 @@ impl Context {
         length: usize,
         body: NativeFunction,
     ) -> JsResult<()> {
-        let function = FunctionObjectBuilder::new(self.realm(), body)
+        let function = FunctionObjectBuilder::new(self.vm.realm(), body)
             .name(name.clone())
             .length(length)
             .constructor(true)
-            .build();
+            .build_in(&mut self.heap);
 
         self.global_object().define_property_or_throw(
             name,
@@ -341,11 +341,11 @@ impl Context {
         length: usize,
         body: NativeFunction,
     ) -> JsResult<()> {
-        let function = FunctionObjectBuilder::new(self.realm(), body)
+        let function = FunctionObjectBuilder::new(self.vm.realm(), body)
             .name(name.clone())
             .length(length)
             .constructor(false)
-            .build();
+            .build_in(&mut self.heap);
 
         self.global_object().define_property_or_throw(
             name,
@@ -609,7 +609,7 @@ impl Context {
 
     /// Create a new Realm with the default global bindings.
     pub fn create_realm(&mut self) -> JsResult<Realm> {
-        let realm = Realm::create(self.host_hooks.as_ref(), &self.root_shape)?;
+        let realm = Realm::create_in(self.host_hooks.as_ref(), &self.root_shape, &mut self.heap)?;
 
         let old_realm = self.enter_realm(realm);
 
@@ -1129,6 +1129,7 @@ pub struct ContextBuilder {
     clock: Option<Rc<dyn Clock>>,
     job_executor: Option<Rc<dyn JobExecutor>>,
     module_loader: Option<Rc<dyn DynModuleLoader>>,
+    heap_options: Option<HeapOptions>,
     can_block: bool,
     #[cfg(feature = "intl")]
     icu: Option<icu::IntlProvider>,
@@ -1162,6 +1163,7 @@ impl std::fmt::Debug for ContextBuilder {
                 "module_loader",
                 &self.module_loader.as_ref().map(|_| ModuleLoader),
             )
+            .field("heap_options", &self.heap_options)
             .field("can_block", &self.can_block);
 
         #[cfg(feature = "intl")]
@@ -1278,6 +1280,14 @@ impl ContextBuilder {
         self
     }
 
+    /// Configures the initial [`HeapOptions`] synchronized onto [`Context::heap`] before
+    /// the initial [`Realm`] is created.
+    #[must_use]
+    pub const fn heap_options(mut self, heap_options: HeapOptions) -> Self {
+        self.heap_options = Some(heap_options);
+        self
+    }
+
     /// [`AgentCanSuspend ( )`][spec] aka `[[CanBlock]]`
     ///
     /// Defines if this context can be suspended by calls to the [`Atomics.wait`][wait] function.
@@ -1323,11 +1333,21 @@ impl ContextBuilder {
             CANNOT_BLOCK_COUNTER.set(CANNOT_BLOCK_COUNTER.get() + 1);
         }
 
+        let heap_options = self.heap_options.unwrap_or_else(|| {
+            let mut options = HeapOptions::from_env();
+            if std::env::var_os("BOA_GC_ZEAL").is_none() {
+                options.zeal = boa_gc::zeal();
+            }
+            options
+        });
+        let mut heap = boa_heap::Heap::new();
+        crate::heap_bridge::sync_heap_options(&heap_options, &mut heap);
+
         let root_shape = RootShape::default();
 
         let host_hooks = self.host_hooks.unwrap_or(Rc::new(DefaultHooks));
         let clock = self.clock.unwrap_or_else(|| Rc::new(StdClock::new()));
-        let realm = Realm::create(host_hooks.as_ref(), &root_shape)?;
+        let realm = Realm::create_in(host_hooks.as_ref(), &root_shape, &mut heap)?;
         let vm = Vm::new(realm);
 
         let module_loader: Rc<dyn DynModuleLoader> = if let Some(loader) = self.module_loader {
@@ -1341,13 +1361,6 @@ impl ContextBuilder {
         let job_executor = self
             .job_executor
             .unwrap_or_else(|| Rc::new(SimpleJobExecutor::new()));
-
-        let mut heap_options = HeapOptions::from_env();
-        if std::env::var_os("BOA_GC_ZEAL").is_none() {
-            heap_options.zeal = boa_gc::zeal();
-        }
-        let mut heap = boa_heap::Heap::new();
-        crate::heap_bridge::sync_heap_options(&heap_options, &mut heap);
 
         let mut context = Context {
             interner: self.interner.unwrap_or_default(),

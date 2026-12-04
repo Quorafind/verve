@@ -28,10 +28,11 @@ impl JsSet {
     #[inline]
     pub fn new(context: &mut Context) -> Self {
         Self {
-            inner: JsObject::from_proto_and_data_with_shared_shape(
-                context.root_shape(),
+            inner: JsObject::from_proto_and_data_with_shared_shape_in(
+                &context.root_shape,
                 context.intrinsics().constructors().set().prototype(),
                 OrderedSet::new(),
+                &mut context.heap,
             ),
         }
     }
@@ -178,10 +179,11 @@ impl JsSet {
         }
 
         Self {
-            inner: JsObject::from_proto_and_data_with_shared_shape(
-                context.root_shape(),
+            inner: JsObject::from_proto_and_data_with_shared_shape_in(
+                &context.root_shape,
                 context.intrinsics().constructors().set().prototype(),
                 set,
+                &mut context.heap,
             ),
         }
     }

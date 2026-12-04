@@ -134,8 +134,8 @@ impl JsDataView {
                 .into());
         }
 
-        let obj = JsObject::new(
-            context.root_shape(),
+        let obj = JsObject::new_in(
+            &context.root_shape,
             prototype,
             DataView {
                 // 15. Set O.[[ViewedArrayBuffer]] to buffer.
@@ -145,6 +145,7 @@ impl JsDataView {
                 // 17. Set O.[[ByteOffset]] to offset.
                 byte_offset: offset,
             },
+            &mut context.heap,
         );
 
         // 18. Return O.

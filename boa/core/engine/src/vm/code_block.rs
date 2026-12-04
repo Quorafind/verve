@@ -1293,39 +1293,59 @@ pub(crate) fn create_function_object(
         context.realm().clone(),
     );
 
-    let templates = context.intrinsics().templates();
-
     let (mut template, storage, constructor_prototype) = if is_generator {
-        let prototype = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
-            if is_async {
-                context.intrinsics().objects().async_generator()
-            } else {
-                context.intrinsics().objects().generator()
-            },
+        let gen_proto = if is_async {
+            context.intrinsics().objects().async_generator()
+        } else {
+            context.intrinsics().objects().generator()
+        };
+        let prototype = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            gen_proto,
             OrdinaryObject,
+            &mut context.heap,
         );
 
         (
-            templates.function_with_prototype_without_proto().clone(),
+            context
+                .intrinsics()
+                .templates()
+                .function_with_prototype_without_proto()
+                .clone(),
             vec![length, name, prototype.into()],
             None,
         )
     } else if is_async {
         (
-            templates.function_without_proto().clone(),
+            context
+                .intrinsics()
+                .templates()
+                .function_without_proto()
+                .clone(),
             vec![length, name],
             None,
         )
     } else {
-        let constructor_prototype = templates
+        let constructor_prototype = context
+            .vm
+            .realm()
+            .intrinsics()
+            .templates()
             .function_prototype()
-            .create(OrdinaryObject, vec![JsValue::undefined()]);
+            .create_in(
+                OrdinaryObject,
+                vec![JsValue::undefined()],
+                &mut context.heap,
+            );
 
-        let template = templates.function_with_prototype_without_proto();
+        let template = context
+            .intrinsics()
+            .templates()
+            .function_with_prototype_without_proto()
+            .clone();
 
         (
-            template.clone(),
+            template,
             vec![length, name, constructor_prototype.clone().into()],
             Some(constructor_prototype),
         )
@@ -1333,7 +1353,7 @@ pub(crate) fn create_function_object(
 
     template.set_prototype(prototype);
 
-    let constructor = template.create(function, storage);
+    let constructor = template.create_in(function, storage, &mut context.heap);
 
     if let Some(constructor_prototype) = &constructor_prototype {
         constructor_prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
@@ -1369,46 +1389,78 @@ pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Con
     );
 
     if is_generator {
-        let prototype = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
-            if is_async {
-                context.intrinsics().objects().async_generator()
-            } else {
-                context.intrinsics().objects().generator()
-            },
+        let gen_proto = if is_async {
+            context.intrinsics().objects().async_generator()
+        } else {
+            context.intrinsics().objects().generator()
+        };
+        let prototype = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            gen_proto,
             OrdinaryObject,
+            &mut context.heap,
         );
         let template = if is_async {
-            context.intrinsics().templates().async_generator_function()
+            context
+                .vm
+                .realm()
+                .intrinsics()
+                .templates()
+                .async_generator_function()
         } else {
-            context.intrinsics().templates().generator_function()
+            context
+                .vm
+                .realm()
+                .intrinsics()
+                .templates()
+                .generator_function()
         };
 
-        template.create(function, vec![length, name, prototype.into()])
+        template.create_in(
+            function,
+            vec![length, name, prototype.into()],
+            &mut context.heap,
+        )
     } else if is_async {
         context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .async_function()
-            .create(function, vec![length, name])
+            .create_in(function, vec![length, name], &mut context.heap)
     } else if !has_prototype_property {
         context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .function()
-            .create(function, vec![length, name])
+            .create_in(function, vec![length, name], &mut context.heap)
     } else {
         let prototype = context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .function_prototype()
-            .create(OrdinaryObject, vec![JsValue::undefined()]);
+            .create_in(
+                OrdinaryObject,
+                vec![JsValue::undefined()],
+                &mut context.heap,
+            );
 
         let constructor = context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .function_with_prototype()
-            .create(function, vec![length, name, prototype.clone().into()]);
+            .create_in(
+                function,
+                vec![length, name, prototype.clone().into()],
+                &mut context.heap,
+            );
 
         prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
 

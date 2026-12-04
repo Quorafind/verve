@@ -145,11 +145,12 @@ impl ForInIterator {
     ///  - [ECMA reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-createforiniterator
-    pub(crate) fn create_for_in_iterator(object: JsObject, context: &Context) -> JsObject {
-        JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+    pub(crate) fn create_for_in_iterator(object: JsObject, context: &mut Context) -> JsObject {
+        JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().constructors().iterator().prototype(),
             Self::new(object),
+            &mut context.heap,
         )
         .upcast()
     }

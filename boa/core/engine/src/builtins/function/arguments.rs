@@ -41,10 +41,12 @@ impl UnmappedArguments {
         // 3. Set obj.[[ParameterMap]] to undefined.
         // skipped because the `Arguments` enum ensures ordinary argument objects don't have a `[[ParameterMap]]`
         let obj = context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .unmapped_arguments()
-            .create(
+            .create_in(
                 Self,
                 vec![
                     // 4. Perform DefinePropertyOrThrow(obj, "length", PropertyDescriptor { [[Value]]: 𝔽(len),
@@ -60,6 +62,7 @@ impl UnmappedArguments {
                     throw_type_error.clone().into(), // get
                     throw_type_error.into(),         // set
                 ],
+                &mut context.heap,
             );
 
         // 5. Let index be 0.
@@ -216,7 +219,8 @@ impl MappedArguments {
         binding_indices: &[Option<u32>],
         arguments_list: &[JsValue],
         env: &Gc<DeclarativeEnvironment>,
-        context: &Context,
+        realm: &crate::realm::Realm,
+        heap: &mut boa_heap::Heap,
     ) -> JsObject {
         // 1. Assert: formals does not contain a rest parameter, any binding patterns, or any initializers.
         // It may contain duplicate identifiers.
@@ -238,10 +242,10 @@ impl MappedArguments {
         };
 
         // %Array.prototype.values%
-        let values_function = context.intrinsics().objects().array_prototype_values();
+        let values_function = realm.intrinsics().objects().array_prototype_values();
 
         // 11. Set obj.[[ParameterMap]] to map.
-        let obj = context.intrinsics().templates().mapped_arguments().create(
+        let obj = realm.intrinsics().templates().mapped_arguments().create_in(
             map,
             vec![
                 // 16. Perform ! DefinePropertyOrThrow(obj, "length", PropertyDescriptor { [[Value]]: 𝔽(len),
@@ -255,6 +259,7 @@ impl MappedArguments {
                 // [[Value]]: func, [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: true }).
                 func.clone().into(),
             ],
+            heap,
         );
 
         // 14. Let index be 0.

@@ -1351,10 +1351,11 @@ impl JsNativeError {
             JsNativeErrorKind::Uri => (constructors.uri_error().prototype(), ErrorKind::Uri),
         };
 
-        let o = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let o = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             Error::with_stack(tag, stack.0.clone()),
+            &mut context.heap,
         )
         .upcast();
 

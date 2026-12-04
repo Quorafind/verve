@@ -87,8 +87,8 @@ impl IntrinsicObject for FinalizationRegistry {
         Self::STANDARD_CONSTRUCTOR(intrinsics.constructors()).constructor()
     }
 
-    fn init(realm: &Realm) {
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .property(
                 JsSymbol::to_string_tag(),
                 js_string!("FinalizationRegistry"),
@@ -162,7 +162,7 @@ impl BuiltInConstructor for FinalizationRegistry {
         let (sender, receiver) = async_channel::bounded(1);
         let cleanup_dirty = Arc::new(AtomicBool::new(false));
 
-        let registry = JsObject::new_unique(
+        let registry = JsObject::new_unique_in(
             prototype,
             FinalizationRegistry {
                 realm,
@@ -171,6 +171,7 @@ impl BuiltInConstructor for FinalizationRegistry {
                 cleanup_notifier: sender,
                 cleanup_dirty: Arc::clone(&cleanup_dirty),
             },
+            &mut context.heap,
         );
 
         let weak_registry = WeakGc::new(registry.inner());
