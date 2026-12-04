@@ -16,13 +16,15 @@ use crate::global::{Global, GlobalTable, GlobalValue};
 use crate::handle::{Gc, HeapCell, NoGc, Value};
 use crate::immix::ImmixSpace;
 use crate::large::LargeSpace;
+use crate::managed::ManagedCell;
 use crate::perm::PermSpace;
 use crate::raw::{
-    CellPtr, CellRef, CellShape, LARGE_THRESHOLD, LINE_SIZE, RawRegion, ScopeArena, SizeRule,
-    WeakSlotRef, align_up,
+    CellPtr, CellRef, CellShape, EphemeronValueSlotRef, GlobalSlab, LARGE_THRESHOLD, LINE_SIZE,
+    RawGlobalSlot, RawRegion, ScopeArena, SizeRule, WeakSlotRef, align_up,
 };
 use crate::scope::{Local, Scope};
 use crate::stats::{HeapConfig, HeapStats};
+use crate::trace::Trace;
 use crate::verify::{VerifyError, verify_heap};
 
 static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
@@ -50,6 +52,7 @@ pub struct Visitor {
     pub(crate) ephemerons: Vec<(CellPtr, CellPtr)>,
     pub(crate) weak_slots: Vec<WeakSlotRef>,
     pub(crate) ephemeron_slots: Vec<(WeakSlotRef, WeakSlotRef)>,
+    pub(crate) ephemeron_value_slots: Vec<(WeakSlotRef, EphemeronValueSlotRef)>,
 }
 
 impl Visitor {
@@ -66,7 +69,14 @@ impl Visitor {
             self.ephemerons.clear();
             self.weak_slots.clear();
             self.ephemeron_slots.clear();
+            self.ephemeron_value_slots.clear();
         }
+    }
+
+    /// Returns all strong [`CellPtr`] roots or edges recorded in this visitor.
+    #[must_use]
+    pub fn cells(&self) -> &[CellPtr] {
+        &self.cells
     }
 
     /// Records a strong outgoing reference to `cell`.
@@ -101,6 +111,23 @@ impl Visitor {
             self.ephemerons.push((k, v));
         }
     }
+
+    /// Records a weak-key ephemeron pair whose value is an arbitrary [`RawValue`].
+    ///
+    /// If `key` stays live, any object pointer inside `value` is marked; if `key` dies,
+    /// `key` is cleared to `None` and `value` is reset to [`RawValue::HOLE`].
+    pub fn visit_ephemeron_value(&mut self, key: WeakSlotRef, value: EphemeronValueSlotRef) {
+        self.ephemeron_value_slots.push((key, value));
+        if let Some(k) = key.get() {
+            let raw = value.get();
+            if let Some(addr) = raw.is_object().then(|| raw.as_pointer_addr()).flatten() {
+                match CellPtr::from_addr(addr) {
+                    Some(v) => self.ephemerons.push((k, v)),
+                    None => self.invalid_raw_targets.push(addr),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -108,6 +135,14 @@ struct MarkWork {
     stack: Vec<CellPtr>,
     visitor: Visitor,
     marked_bytes: usize,
+}
+
+struct InGcGuard(Rc<Cell<bool>>);
+
+impl Drop for InGcGuard {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 /// Single-threaded Immix-style garbage collected heap for Boa JIT v2 (J1 non-moving phase).
@@ -121,10 +156,15 @@ pub struct Heap {
     pub(crate) shape_types: HashMap<usize, TypeId>,
     pub(crate) scope_arena: ScopeArena,
     pub(crate) global_table: GlobalTable,
+    pub(crate) global_slab: GlobalSlab,
     config: HeapConfig,
     stats: HeapStats,
     allocated_since_gc: usize,
     next_gc_threshold: usize,
+    zeal_every: Option<u32>,
+    zeal_counter: u32,
+    verify_on_gc: bool,
+    in_gc: Rc<Cell<bool>>,
     finalization_regs: Vec<(CellPtr, FinalizationToken)>,
     pending_cleanups: Vec<FinalizationToken>,
 }
@@ -155,10 +195,15 @@ impl Heap {
             shape_types: HashMap::new(),
             scope_arena: ScopeArena::new(id),
             global_table: GlobalTable::new(id),
+            global_slab: GlobalSlab::default(),
             next_gc_threshold: config.gc_threshold_bytes,
             config,
             stats: HeapStats::default(),
             allocated_since_gc: 0,
+            zeal_every: None,
+            zeal_counter: 0,
+            verify_on_gc: false,
+            in_gc: Rc::new(Cell::new(false)),
             finalization_regs: Vec::new(),
             pending_cleanups: Vec::new(),
         }
@@ -203,6 +248,145 @@ impl Heap {
     pub fn scope<R>(&mut self, f: impl for<'s> FnOnce(&mut Self, &Scope<'s>) -> R) -> R {
         let (scope, _guard) = Scope::enter(Rc::clone(&self.scope_arena.0));
         f(self, &scope)
+    }
+
+    /// Enters a lexical root [`Scope`] on `heap_of(owner)` while passing `&mut T` into `f`.
+    ///
+    /// Enables safe wrappers such as `Context::scope` to lend both `&mut Context` and `&Scope<'s>`
+    /// with zero `unsafe` code while preserving the `for<'s>` non-escape guarantee.
+    pub fn scope_with<T, R>(
+        owner: &mut T,
+        heap_of: impl FnOnce(&T) -> &Self,
+        f: impl for<'s> FnOnce(&mut T, &Scope<'s>) -> R,
+    ) -> R {
+        let arena = Rc::clone(&heap_of(owner).scope_arena.0);
+        let (scope, _guard) = Scope::enter(arena);
+        f(owner, &scope)
+    }
+
+    /// Allocates a [`ManagedCell<T>`] using its automatic per-type [`CellShape`] and roots it in `scope`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `scope` belongs to another heap or `align_of::<T>() > CELL_ALIGN`.
+    #[must_use]
+    pub fn alloc_managed<'s, T: Trace + 'static>(
+        &mut self,
+        scope: &Scope<'s>,
+        value: T,
+    ) -> Local<'s, ManagedCell<T>> {
+        assert_eq!(scope.heap_id(), self.id, "Scope belongs to another Heap");
+        let ptr = self.alloc_managed_raw(value);
+        scope.root_cell_ptr(ptr)
+    }
+
+    /// Allocates a [`ManagedCell<T>`] without running a zeal collection hook (for callers that
+    /// already performed a full-root zeal collection right before allocation).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `scope` belongs to another heap or `align_of::<T>() > CELL_ALIGN`.
+    #[must_use]
+    pub fn alloc_managed_without_zeal<'s, T: Trace + 'static>(
+        &mut self,
+        scope: &Scope<'s>,
+        value: T,
+    ) -> Local<'s, ManagedCell<T>> {
+        assert_eq!(scope.heap_id(), self.id, "Scope belongs to another Heap");
+        let cell = ManagedCell::new(value);
+        let shape = cell.cell_header().shape();
+        let (aligned, fin) = self.prepare_fixed::<ManagedCell<T>>(shape);
+        let ptr = self.alloc_in_space(fin, aligned, false, |m, o| m.write_fixed(o, shape, cell));
+        scope.root_cell_ptr(ptr)
+    }
+
+    /// Allocates an unrooted [`ManagedCell<T>`] using its automatic per-type [`CellShape`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `align_of::<T>() > CELL_ALIGN`.
+    pub fn alloc_managed_raw<T: Trace + 'static>(&mut self, value: T) -> CellPtr {
+        let cell = ManagedCell::new(value);
+        let shape = cell.cell_header().shape();
+        self.alloc_fixed(shape, cell)
+    }
+
+    /// Allocates a persistent 8-byte immobile [`RawGlobalSlot`] rooted in this heap's slab.
+    ///
+    /// Does not trigger GC, so callers may invoke it inside a [`NoGc`] window.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `value` carries an object pointer that is not live in this heap.
+    #[must_use]
+    pub fn alloc_raw_global(&self, value: RawValue) -> RawGlobalSlot {
+        if let Some(ptr) = CellPtr::from_object_raw_value(value) {
+            assert!(self.is_live(ptr), "RawGlobalSlot target not live in Heap");
+        }
+        self.global_slab.alloc(value)
+    }
+
+    /// Returns the number of live (`count > 0`) [`RawGlobalSlot`] entries in this heap.
+    #[must_use]
+    pub fn live_raw_globals(&self) -> usize {
+        self.global_slab.live_count()
+    }
+
+    /// Returns the total number of slots allocated in this heap's [`RawGlobalSlot`] slab.
+    #[must_use]
+    pub fn raw_global_slot_count(&self) -> usize {
+        self.global_slab.slot_count()
+    }
+
+    /// Configures GC zeal frequency (`Some(1)` for every allocation, `Some(n)` for every `n`,
+    /// or `None` to disable). Values of `Some(0)` disable zeal.
+    pub const fn set_zeal(&mut self, every_n_allocs: Option<u32>) {
+        self.zeal_every = match every_n_allocs {
+            Some(n) if n >= 1 => Some(n),
+            _ => None,
+        };
+        self.zeal_counter = 0;
+    }
+
+    /// Returns the current GC zeal allocation interval, if enabled.
+    #[must_use]
+    pub const fn zeal(&self) -> Option<u32> {
+        self.zeal_every
+    }
+
+    /// Enables or disables automatic pre- and post-GC structural verification.
+    pub const fn set_verify_on_gc(&mut self, enabled: bool) {
+        self.verify_on_gc = enabled;
+    }
+
+    /// Returns `true` if automatic pre- and post-GC verification is enabled.
+    #[must_use]
+    pub const fn verify_on_gc(&self) -> bool {
+        self.verify_on_gc
+    }
+
+    /// Returns `true` if the next allocation would reach the configured GC zeal trigger.
+    #[must_use]
+    pub fn will_trigger_zeal(&self) -> bool {
+        let Some(every) = self.zeal_every else {
+            return false;
+        };
+        !self.in_gc.get() && self.zeal_counter.saturating_add(1) >= every
+    }
+
+    /// Records one allocation toward the configured GC zeal counter, collecting when reached.
+    pub fn note_allocation_zeal(&mut self) {
+        let Some(every) = self.zeal_every else {
+            return;
+        };
+        if self.in_gc.get() {
+            return;
+        }
+        self.zeal_counter = self.zeal_counter.saturating_add(1);
+        if self.zeal_counter >= every {
+            self.zeal_counter = 0;
+            self.collect_with_verify(&[]);
+        }
     }
 
     /// Safely allocates a fixed-size [`HeapCell`] and roots it inside `scope`.
@@ -274,12 +458,16 @@ impl Heap {
         debug_assert!(CellPtr::from_object_raw_value(value).is_none_or(|t| self.is_live(t)));
     }
 
-    fn alloc_managed(
+    fn alloc_in_space(
         &mut self,
         has_finalize: bool,
         aligned: usize,
+        check_zeal: bool,
         write: impl FnOnce(&mut RawRegion, usize) -> CellPtr,
     ) -> CellPtr {
+        if check_zeal {
+            self.note_allocation_zeal();
+        }
         let cell = if aligned <= LARGE_THRESHOLD {
             self.immix.alloc_with(has_finalize, aligned, write)
         } else {
@@ -300,7 +488,7 @@ impl Heap {
     /// Panics if `shape.kind.size` mismatches `size_of::<T>()` or `init` lacks a matching [`crate::CellHeader`].
     pub fn alloc_fixed<T: 'static>(&mut self, shape: &'static CellShape, init: T) -> CellPtr {
         let (aligned, fin) = self.prepare_fixed::<T>(shape);
-        self.alloc_managed(fin, aligned, |m, o| m.write_fixed(o, shape, init))
+        self.alloc_in_space(fin, aligned, true, |m, o| m.write_fixed(o, shape, init))
     }
 
     /// Allocates a variable-size cell with an automatic [`crate::CellHeader`] and zeroed payload slice.
@@ -318,7 +506,7 @@ impl Heap {
         self.register_shape(shape);
         let aligned = align_up(total_bytes, CELL_ALIGN);
         let fin = shape.kind.finalize.is_some();
-        let cell = self.alloc_managed(fin, aligned, |m, o| {
+        let cell = self.alloc_in_space(fin, aligned, true, |m, o| {
             m.write_dynamic(o, shape, total_bytes, init)
         });
         assert_eq!(cell.as_cell_ref().byte_size(), aligned);
@@ -409,9 +597,29 @@ impl Heap {
         self.collect(&[]);
     }
 
-    /// Runs a full non-moving mark-sweep collection from active [`Scope`]s, [`GlobalTable`], and `roots`.
+    /// Runs [`Heap::collect`], verifying heap invariants before and after when `verify_on_gc` is set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `verify_on_gc` is enabled and [`Heap::verify`] detects any violation.
+    pub fn collect_with_verify(&mut self, extra_roots: &[CellPtr]) {
+        if self.verify_on_gc {
+            let pre = self.verify(extra_roots);
+            assert!(pre.is_ok(), "pre-GC heap verification failed: {pre:?}");
+        }
+        self.collect(extra_roots);
+        if self.verify_on_gc {
+            let post = self.verify(extra_roots);
+            assert!(post.is_ok(), "post-GC heap verification failed: {post:?}");
+        }
+    }
+
+    /// Runs a full non-moving mark-sweep collection from active [`Scope`]s, [`GlobalTable`],
+    /// [`RawGlobalSlot`]s, and `roots`.
     pub fn collect(&mut self, roots: &[CellPtr]) {
         let started = Instant::now();
+        self.in_gc.set(true);
+        let _in_gc = InGcGuard(Rc::clone(&self.in_gc));
         self.immix.prepare_gc();
         self.large.prepare_gc();
 
@@ -427,6 +635,7 @@ impl Heap {
         };
         self.scope_arena.0.visit_active_slots(&mut collect_slot);
         self.global_table.visit_live_slots(&mut collect_slot);
+        self.global_slab.visit_live_slots(&mut collect_slot);
         for root in handle_roots {
             self.mark_cell(root, &mut work);
         }
@@ -439,6 +648,7 @@ impl Heap {
         run_finalizers(&dead);
         self.immix.sweep(self.config.max_pooled_blocks);
         self.large.sweep();
+        self.global_slab.reclaim_freed();
 
         let (elapsed, new_live) = (started.elapsed(), work.marked_bytes + self.perm.total_bytes);
         let s = &mut self.stats;
@@ -447,6 +657,7 @@ impl Heap {
         (s.live_bytes, s.last_pause, s.total_pause) = (new_live, elapsed, s.total_pause + elapsed);
         (s.immix_blocks, s.large_objects) = (self.immix.blocks.len(), self.large.cells.len());
         self.allocated_since_gc = 0;
+        self.zeal_counter = 0;
         self.next_gc_threshold = self.config.next_threshold(new_live);
     }
 
@@ -527,6 +738,12 @@ impl Heap {
             }
         }
         for &(k, v) in &visitor.ephemeron_slots {
+            if k.get().is_some_and(|c| !alive(c.addr())) {
+                k.clear();
+                v.clear();
+            }
+        }
+        for &(k, v) in &visitor.ephemeron_value_slots {
             if k.get().is_some_and(|c| !alive(c.addr())) {
                 k.clear();
                 v.clear();

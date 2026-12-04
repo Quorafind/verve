@@ -127,6 +127,9 @@ pub struct Vm {
 
     pub(crate) shadow_stack: ShadowStack,
 
+    /// Explicit [`boa_heap`] roots held on the VM stack during incremental J1 migration.
+    pub(crate) heap_roots: Vec<boa_heap::CellPtr>,
+
     /// The JIT's options, statistics, and whether to look for compiled code to run.
     #[cfg(feature = "jit")]
     pub(crate) jit: jit::JitVm,
@@ -204,6 +207,12 @@ impl Stack {
         Self {
             stack: Vec::with_capacity(capacity),
         }
+    }
+
+    /// Returns the active stack values slice for exact GC root scanning.
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[JsValue] {
+        &self.stack
     }
 
     /// Get a register value by index, relative to the given frame's `rp`.
@@ -514,6 +523,7 @@ impl Vm {
             run_depth: 0,
             native_stack_base: 0,
             shadow_stack: ShadowStack::default(),
+            heap_roots: Vec::new(),
             #[cfg(feature = "jit")]
             jit: jit::JitVm::new(),
             #[cfg(feature = "trace")]

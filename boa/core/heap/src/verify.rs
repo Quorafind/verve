@@ -116,6 +116,7 @@ fn verify_roots(heap: &Heap, extra_roots: &[CellPtr], errors: &mut Vec<VerifyErr
     };
     heap.scope_arena.0.visit_active_slots(&mut check_slot);
     heap.global_table.visit_live_slots(&mut check_slot);
+    heap.global_slab.visit_live_slots(&mut check_slot);
 }
 
 fn verify_cell(
@@ -163,9 +164,16 @@ fn verify_cell(
         .weak_slots
         .iter()
         .copied()
-        .chain(visitor.ephemeron_slots.iter().flat_map(|&(k, v)| [k, v]));
+        .chain(visitor.ephemeron_slots.iter().flat_map(|&(k, v)| [k, v]))
+        .chain(visitor.ephemeron_value_slots.iter().map(|&(k, _)| k));
     slots
         .filter_map(crate::raw::WeakSlotRef::get)
         .for_each(|c| check(c.addr()));
+    for &(_, val_slot) in &visitor.ephemeron_value_slots {
+        let val = val_slot.get();
+        if val.is_object() {
+            check(val.as_pointer_addr().unwrap_or(0));
+        }
+    }
     Some(aligned)
 }

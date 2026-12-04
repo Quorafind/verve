@@ -15,7 +15,13 @@ use boa_jit_abi::{CELL_ALIGN, FORWARDING_BIT, RawValue};
 
 use crate::gc::Visitor;
 
+mod global_slab;
 mod scope_arena;
+pub(crate) use global_slab::GlobalSlab;
+pub use global_slab::{
+    GlobalSlot, GlobalSlotHeader, RawGlobalSlot, clone_raw_global, drop_raw_global,
+    raw_global_value,
+};
 pub(crate) use scope_arena::{RawScopeSlot, ScopeArena, ScopeArenaInner};
 
 /// Size and alignment in bytes of every `ImmixSpace` block (32 `KiB`).
@@ -275,6 +281,89 @@ impl WeakSlotRef {
 /// Creates a [`WeakSlotRef`] for a [`WeakSlot`] traced inside a live cell or its owned storage.
 pub(crate) fn weak_slot_ref(slot: &WeakSlot) -> WeakSlotRef {
     WeakSlotRef(NonNull::from_ref(slot))
+}
+
+/// Ephemeron value slot storing a [`RawValue`] that GC resets to [`RawValue::HOLE`] if its key dies.
+#[repr(transparent)]
+#[derive(Debug)]
+pub struct EphemeronValueSlot(Cell<RawValue>);
+
+impl EphemeronValueSlot {
+    /// Creates a slot initialized with `value`.
+    #[must_use]
+    pub const fn new(value: RawValue) -> Self {
+        Self(Cell::new(value))
+    }
+
+    /// Reads the stored [`RawValue`].
+    #[must_use]
+    pub fn get(&self) -> RawValue {
+        self.0.get()
+    }
+
+    /// Replaces the stored [`RawValue`].
+    pub fn set(&self, value: RawValue) {
+        self.0.set(value);
+    }
+}
+
+/// Validated handle to an [`EphemeronValueSlot`] scoped to one GC or verification pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EphemeronValueSlotRef(NonNull<EphemeronValueSlot>);
+
+impl EphemeronValueSlotRef {
+    pub(crate) fn get(self) -> RawValue {
+        // SAFETY: Only dereferenced during internal GC/verify passes while live cells and their
+        // owned entry storage remain immobile and valid prior to finalization and sweep.
+        unsafe { self.0.as_ref().get() }
+    }
+
+    pub(crate) fn clear(self) {
+        // SAFETY: Same validity invariant as `get`; single-threaded interior mutability via `Cell`.
+        unsafe { self.0.as_ref().set(RawValue::HOLE) }
+    }
+}
+
+/// Creates an [`EphemeronValueSlotRef`] for a slot traced inside a live cell or its owned storage.
+pub(crate) fn ephemeron_value_slot_ref(slot: &EphemeronValueSlot) -> EphemeronValueSlotRef {
+    EphemeronValueSlotRef(NonNull::from_ref(slot))
+}
+
+/// Borrows the payload `T` stored at `value_offset` inside a `ManagedCell<T>` during tracing.
+pub(crate) fn ref_managed_payload<T: 'static>(cell: CellRef<'_>, value_offset: usize) -> &T {
+    assert!(
+        align_of::<T>() <= CELL_ALIGN
+            && value_offset >= CELL_ALIGN
+            && value_offset
+                .checked_add(size_of::<T>())
+                .is_some_and(|end| end <= cell.byte_size()),
+        "managed cell layout incompatible for tracing"
+    );
+    // SAFETY: Invoked exclusively by `ManagedCell<T>`'s private monomorphized `CellKind::trace`
+    // while the cell is live and initialized as `ManagedCell<T>` with `align_of::<T>() <= 8`.
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        &*cell.0.0.as_ptr().cast::<u8>().add(value_offset).cast::<T>()
+    }
+}
+
+/// Runs `T`'s destructor in place at `value_offset` inside a dead or tearing-down `ManagedCell<T>`.
+pub(crate) fn drop_managed_payload<T: 'static>(cell: CellRef<'_>, value_offset: usize) {
+    assert!(
+        align_of::<T>() <= CELL_ALIGN
+            && value_offset >= CELL_ALIGN
+            && value_offset
+                .checked_add(size_of::<T>())
+                .is_some_and(|end| end <= cell.byte_size()),
+        "managed cell layout incompatible for finalization"
+    );
+    // SAFETY: Invoked at most once by `ManagedCell<T>`'s private monomorphized `CellKind::finalize`
+    // under `&mut Heap` right before sweep or heap drop, so no references to `T` exist.
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        let ptr = cell.0.0.as_ptr().cast::<u8>().add(value_offset).cast::<T>();
+        ptr::drop_in_place(ptr);
+    }
 }
 
 /// Dereferences a verified live heap cell as `&'g T` within a `NoGc<'g>` window.

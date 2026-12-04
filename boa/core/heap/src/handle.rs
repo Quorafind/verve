@@ -8,7 +8,7 @@ use core::marker::PhantomData;
 use boa_jit_abi::{RawValue, ValueTag};
 
 use crate::gc::Heap;
-use crate::raw::{CellHeader, CellPtr, deref_cell};
+use crate::raw::{CellHeader, CellPtr, RawGlobalSlot, deref_cell};
 
 /// Fixed-size `#[repr(C)]` heap cell whose leading field at offset 0 is a [`CellHeader`].
 pub trait HeapCell: 'static {
@@ -151,6 +151,30 @@ impl<'g> Value<'g> {
         Self::from_raw(raw)
     }
 
+    /// Validates and wraps a [`RawValue`] inside the `no_gc` window, returning `None` if an
+    /// object pointer does not point to a live cell in `no_gc`'s heap.
+    #[must_use]
+    pub fn from_raw_checked(raw: RawValue, no_gc: NoGc<'g>) -> Option<Self> {
+        if raw.is_object() {
+            let ptr = CellPtr::from_object_raw_value(raw)?;
+            if !no_gc.heap().is_live(ptr) {
+                return None;
+            }
+        }
+        Some(Self::from_raw(raw))
+    }
+
+    /// Reads the [`RawValue`] stored in a live [`RawGlobalSlot`] into an unrooted [`Value<'g>`].
+    ///
+    /// Returns `None` if `slot` has reference count `0` or holds a dead object pointer.
+    #[must_use]
+    pub fn from_raw_global(slot: RawGlobalSlot, no_gc: NoGc<'g>) -> Option<Self> {
+        if slot.ref_count() == 0 {
+            return None;
+        }
+        Self::from_raw_checked(slot.get_raw(), no_gc)
+    }
+
     /// Encodes a live [`Gc<'g, T>`] handle as a [`Value<'g>`].
     #[must_use]
     pub fn from_gc<T: HeapCell>(gc: Gc<'g, T>) -> Self {
@@ -177,7 +201,9 @@ impl<'g> Value<'g> {
             #[doc = "Extracts a `bool`."] as_bool -> Option<bool> : |r| r.as_bool();
     }
 
-    pub(crate) fn as_cell_ptr(self) -> Option<CellPtr> {
+    /// Extracts the underlying [`CellPtr`] if this value carries a valid object pointer.
+    #[must_use]
+    pub fn as_cell_ptr(self) -> Option<CellPtr> {
         CellPtr::from_object_raw_value(self.raw)
     }
 
