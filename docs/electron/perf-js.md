@@ -663,3 +663,17 @@ what the rest is are in `docs/jit.md` "Results (P84 ...)". Micro-probes (compile
 `pinst.get()` 163.4 -> 120.4 / 218.4 -> 173.7, `bound()` 104.0 -> 100.5 / 121.2 -> 112.5, `forEach(zero)` 96.7 -> 90.9 / 95.2 -> 90.0. `error.stack` and `Error.captureStackTrace`
 output of a 21 KB script is byte-identical between the base and the branch, interpreted and forced. Release `verve.exe` grows from 26,787,328 to 26,838,016 bytes (+50,688, +0.19 %), release `electron` from 32,781,312 to 32,833,024 (+51,712, +0.16 %). After review the lend is taken only when the frame's function slot holds the callee (one pointer comparison; a proxy or bound function forwarding to its target gets owned handles): `zero()` 73.2 -> 66.4, `fib` JIT 237 -> 209, `oo` 617 -> 543 in an alternating round at load 15-30 %.
 Details in `packages/P84-call-frame.md`.
+
+### J0-1: classic JS benchmark suite baseline (JIT v2)
+
+Baseline for the five classic programs added in `scripts/js-bench/classic.js` (`run.sh --classic --runs 5`, median (best), ms) on branch `jit-v2/main` (from `main` `2a5ab8139`). Verve built with `cargo build --release --bin verve --no-default-features --features wasm,jit` (24,991,232 bytes), `--no-code-cache`, against Node v22.21.1. Machine CPU load (five 1 s samples via `Get-Counter '\Processor(_Total)\% Processor Time'`): 5.9–12.2 % before (median 10.3 %), 5.6–11.4 % after (median 7.1 %).
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `richards` | 10.0 (9.8) | 1311.9 (1290.0) | 3360.8 (3327.3) | 131× | 336× |
+| `deltablue` | 5.9 (5.7) | 1069.9 (1049.6) | 1469.2 (1465.5) | 181× | 249× |
+| `raytrace` | 5.9 (5.6) | 656.1 (648.8) | 937.1 (921.6) | 111× | 159× |
+| `navierstokes` | 3.7 (3.6) | 95.4 (93.4) | 259.0 (252.8) | 26× | 70× |
+| `splay` | 7.8 (7.1) | 162.4 (150.6) | 188.6 (177.6) | 21× | 24× |
+
+P60 smoke check (`run.sh --only template --runs 2`): Node 0.2 (0.1), Verve JIT 1.1 (0.9), Verve interp 0.9 (0.9). Details in `packages/J0-1-js-benchmarks.md`.
