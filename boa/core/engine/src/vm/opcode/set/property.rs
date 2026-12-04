@@ -37,7 +37,7 @@ fn set_new_own_property(
     }
     {
         let borrowed = object.borrow();
-        if !borrowed.extensible || borrowed.properties().get(key).is_some() {
+        if !borrowed.extensible() || borrowed.properties().get(key).is_some() {
             return false;
         }
     }
@@ -54,8 +54,8 @@ fn set_new_own_property(
         current = borrowed.shape().prototype();
     }
 
-    let from = object.borrow().shape().clone();
-    object.borrow_mut().properties.insert_in(
+    let from = object.borrow().shape().to_shape();
+    object.borrow_mut().properties_mut().insert_in(
         key,
         PropertyDescriptor::builder()
             .value(value)
@@ -103,14 +103,12 @@ fn cached_set(
     }
     drop(object_borrowed);
     let mut object_borrowed = object.borrow_mut();
-    let Some(stored) = object_borrowed
-        .properties_mut()
-        .storage
-        .get_mut(slot.index as usize)
-    else {
+    if (slot.index as usize) >= object_borrowed.properties().slot_count() {
         return Ok(false);
-    };
-    *stored = crate::heap::HeapVal::from_js_value(value.clone());
+    }
+    object_borrowed
+        .properties_mut()
+        .set_slot_value(slot.index, value.clone());
     Ok(true)
 }
 
@@ -142,7 +140,7 @@ fn set_by_name(
     let is_receiver = receiver
         .as_object()
         .is_some_and(|receiver| JsObject::equals(&object, &receiver));
-    if is_receiver && ic.adds.add(&object, &value) {
+    if is_receiver && ic.adds.add(&object, &value, &mut context.heap) {
         return Ok(());
     }
     let name: PropertyKey = ic.name.clone().into();
@@ -270,7 +268,7 @@ impl SetPropertyByValue {
                     let mut object_borrowed = object.borrow_mut();
 
                     // Cannot modify if not extensible.
-                    if !object_borrowed.extensible {
+                    if !object_borrowed.extensible() {
                         break 'fast_path;
                     }
 

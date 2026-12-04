@@ -159,9 +159,13 @@ pub struct Context {
 
     data: HostDefined<dyn Any>,
 
+    /// Per-object `[[PrivateElements]]` side table (`object -> ManagedCell<PrivateElementsCell>`).
+    /// Declared before `heap` so its weak table drops before `heap` tears down.
+    pub(crate) private_elements: boa_heap::HeapWeakMap,
+
     /// Garbage-collected heap for this context. Declared last so every rooted/weak handle on
     /// `Context` (`vm`, `kept_alive`, `finalization_registries`, `job_executor`, `module_loader`,
-    /// `data`) drops before `heap` tears down its slabs and spaces.
+    /// `data`, `private_elements`) drops before `heap` tears down its slabs and spaces.
     pub(crate) heap: boa_heap::Heap,
 }
 
@@ -1455,6 +1459,7 @@ impl ContextBuilder {
             parser_identifier: 0,
             can_block: self.can_block,
             data: HostDefined::default(),
+            private_elements: boa_heap::HeapWeakMap::new(),
             heap,
         };
 

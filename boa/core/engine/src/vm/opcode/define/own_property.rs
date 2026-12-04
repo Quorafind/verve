@@ -22,10 +22,10 @@ fn define_new_own_property(
         return false;
     }
     let mut borrowed = object.borrow_mut();
-    if !borrowed.extensible || borrowed.properties().get(key).is_some() {
+    if !borrowed.extensible() || borrowed.properties().get(key).is_some() {
         return false;
     }
-    borrowed.properties.insert_in(
+    borrowed.properties_mut().insert_in(
         key,
         PropertyDescriptor::builder()
             .value(value)

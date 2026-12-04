@@ -291,7 +291,7 @@ impl JsArrayBuffer {
     #[inline]
     #[must_use]
     pub fn data(&self) -> Option<Ref<'_, [u8]>> {
-        Ref::filter_map(self.inner.borrow(), |o| o.data().bytes()).ok()
+        Ref::filter_map(self.inner.borrow_data(), ArrayBuffer::bytes).ok()
     }
 
     /// Copies the contents of this [`JsArrayBuffer`] into a new [`Vec<u8>`].
@@ -353,7 +353,7 @@ impl JsArrayBuffer {
     #[inline]
     #[must_use]
     pub fn data_mut(&self) -> Option<RefMut<'_, [u8]>> {
-        RefMut::filter_map(self.inner.borrow_mut(), |o| o.data_mut().bytes_mut()).ok()
+        RefMut::filter_map(self.inner.borrow_data_mut(), ArrayBuffer::bytes_mut).ok()
     }
 }
 

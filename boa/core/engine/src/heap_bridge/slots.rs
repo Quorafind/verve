@@ -27,10 +27,11 @@ use boa_heap::{
 use crate::builtins::Number;
 use crate::object::internal_methods::InternalObjectMethods;
 use crate::object::{
-    BorrowError, BorrowMutError, ErasedObjectData, JsObject, JsPrototype, NativeObject, Object,
-    Ref, RefMut, cell_borrow, cell_borrow_mut, cell_downcast_mut, cell_downcast_ref,
-    cell_identity_hash, cell_is, cell_is_array, cell_is_callable, cell_is_constructor,
-    cell_to_js_object, cell_try_borrow, cell_try_borrow_mut, cell_vtable, managed_box_ref,
+    BorrowError, BorrowMutError, ErasedObjectData, JsObject, JsPrototype, NativeObject,
+    ObjectGuard, ObjectGuardMut, Ref, RefMut, cell_borrow, cell_borrow_mut, cell_downcast_mut,
+    cell_downcast_ref, cell_identity_hash, cell_is, cell_is_array, cell_is_callable,
+    cell_is_constructor, cell_to_js_object, cell_try_borrow, cell_try_borrow_mut, cell_vtable,
+    managed_box_ref,
 };
 use crate::value::hash::{hash_null, hash_number, hash_undefined};
 use crate::{JsBigInt, JsString, JsSymbol, JsValue, JsVariant};
@@ -273,14 +274,6 @@ impl HeapVal {
         }
     }
 
-    /// Returns the NaN-boxed raw 64-bit representation of this slot.
-    #[cfg(feature = "jit")]
-    #[inline]
-    #[must_use]
-    pub(crate) fn raw_bits(&self) -> u64 {
-        self.0.to_bits()
-    }
-
     /// Returns `true` if `self` and `other` are equal under ECMAScript `SameValue`.
     #[inline]
     #[must_use]
@@ -493,31 +486,47 @@ impl<T: NativeObject> HeapObj<T> {
         }
     }
 
-    /// Immutably borrows the underlying [`Object<T>`].
+    /// Immutably borrows the underlying object cell.
     #[inline]
     #[must_use]
     #[track_caller]
-    pub fn borrow(&self) -> Ref<'_, Object<T>> {
+    pub fn borrow(&self) -> ObjectGuard<'_, T> {
         cell_borrow::<T>(self.cell_ptr())
     }
 
-    /// Mutably borrows the underlying [`Object<T>`].
+    /// Mutably borrows the underlying object cell.
     #[inline]
     #[must_use]
     #[track_caller]
-    pub fn borrow_mut(&self) -> RefMut<'_, Object<T>> {
+    pub fn borrow_mut(&self) -> ObjectGuardMut<'_, T> {
         cell_borrow_mut::<T>(self.cell_ptr())
     }
 
-    /// Fallibly borrows the underlying [`Object<T>`] immutably.
+    /// Immutably borrows the typed inner native payload `T` directly.
     #[inline]
-    pub fn try_borrow(&self) -> Result<Ref<'_, Object<T>>, BorrowError> {
+    #[must_use]
+    #[track_caller]
+    pub fn borrow_data(&self) -> Ref<'_, T> {
+        cell_downcast_ref::<T>(self.cell_ptr()).expect("typed HeapObj<T> payload mismatch")
+    }
+
+    /// Mutably borrows the typed inner native payload `T` directly.
+    #[inline]
+    #[must_use]
+    #[track_caller]
+    pub fn borrow_data_mut(&self) -> RefMut<'_, T> {
+        cell_downcast_mut::<T>(self.cell_ptr()).expect("typed HeapObj<T> payload mismatch")
+    }
+
+    /// Fallibly borrows the underlying object cell immutably.
+    #[inline]
+    pub fn try_borrow(&self) -> Result<ObjectGuard<'_, T>, BorrowError> {
         cell_try_borrow::<T>(self.cell_ptr())
     }
 
-    /// Fallibly borrows the underlying [`Object<T>`] mutably.
+    /// Fallibly borrows the underlying object cell mutably.
     #[inline]
-    pub fn try_borrow_mut(&self) -> Result<RefMut<'_, Object<T>>, BorrowMutError> {
+    pub fn try_borrow_mut(&self) -> Result<ObjectGuardMut<'_, T>, BorrowMutError> {
         cell_try_borrow_mut::<T>(self.cell_ptr())
     }
 
@@ -1042,13 +1051,6 @@ impl<T: 'static> HeapRefCell<T> {
 }
 
 impl<T: ?Sized + 'static> HeapRefCell<T> {
-    /// Returns the underlying `std::cell::RefCell<T>`.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn as_ref_cell(&self) -> &RefCell<T> {
-        &self.0
-    }
-
     /// Immutably borrows the wrapped value.
     #[inline]
     #[must_use]
@@ -1125,10 +1127,3 @@ const _: () = {
     assert!(size_of::<Vec<HeapVal>>() == size_of::<Vec<JsValue>>());
     assert!(size_of::<thin_vec::ThinVec<HeapVal>>() == size_of::<thin_vec::ThinVec<JsValue>>());
 };
-
-/// Returns the monotonic garbage-collection epoch counter for the current thread.
-#[inline]
-#[must_use]
-pub(crate) fn gc_collection_epoch() -> u64 {
-    boa_heap::collection_epoch()
-}

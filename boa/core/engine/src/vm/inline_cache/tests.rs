@@ -46,7 +46,7 @@ fn get_own_property_internal_method() {
         "Since it's an owned property, this should be cacheable"
     );
 
-    let shape = o.borrow().shape().clone();
+    let shape = o.borrow().shape().to_shape();
 
     let slot = shape.lookup(&property);
 
@@ -90,7 +90,7 @@ fn get_internal_method() {
         "Since it's an owned property, this should be cacheable"
     );
 
-    let shape = o.borrow().shape().clone();
+    let shape = o.borrow().shape().to_shape();
 
     let slot = shape.lookup(&property);
 
@@ -137,7 +137,7 @@ fn get_internal_method_in_prototype() {
         "Since it's an prototype property, this should be cacheable"
     );
 
-    let shape = prototype.borrow().shape().clone();
+    let shape = prototype.borrow().shape().to_shape();
 
     let slot = shape.lookup(&property);
 
@@ -190,7 +190,7 @@ fn define_own_property_internal_method_non_existent_property() {
         "Since it's an owned property, this should be cacheable"
     );
 
-    let shape = o.borrow().shape().clone();
+    let shape = o.borrow().shape().to_shape();
 
     let slot = shape.lookup(&property);
 
@@ -255,7 +255,7 @@ fn define_own_property_internal_method_existing_property_property() {
         "Since it's an owned property, this should be cacheable"
     );
 
-    let shape = o.borrow().shape().clone();
+    let shape = o.borrow().shape().to_shape();
 
     let slot = shape.lookup(&property);
 
@@ -299,7 +299,7 @@ fn set_internal_method() {
         "Since it's an owned property, this should be cacheable"
     );
 
-    let shape = o.borrow().shape().clone();
+    let shape = o.borrow().shape().to_shape();
 
     let slot = shape.lookup(&property);
 
@@ -334,7 +334,7 @@ fn set_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
     let o = ObjectInitializer::new(context)
         .property(js_string!("test"), 0, Attribute::all())
         .build();
-    let o_shape = o.borrow().shape().clone();
+    let o_shape = o.borrow().shape().to_shape();
 
     function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
 
@@ -365,7 +365,7 @@ fn get_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
     let o = ObjectInitializer::new(context)
         .property(js_string!("test"), 0, Attribute::all())
         .build();
-    let o_shape = o.borrow().shape().clone();
+    let o_shape = o.borrow().shape().to_shape();
 
     function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
 
@@ -623,8 +623,7 @@ fn an_added_property_is_cached_per_site_and_a_changed_prototype_replaces_the_ent
             .unwrap()
             .borrow()
             .properties()
-            .storage
-            .len(),
+            .slot_count(),
         1
     );
 

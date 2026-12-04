@@ -197,6 +197,7 @@ define_u32_flags! {
         const HAS_PRIVATE_ELEMENTS = 1 << 4;
         const IS_PROTOTYPE = 1 << 5;
         const WATCHED = 1 << 6;
+        const IMMUTABLE_PROTO = 1 << 7;
     }
 }
 

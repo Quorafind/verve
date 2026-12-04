@@ -1,3 +1,4 @@
+use super::cell::{PrivateElementsCell, cell_header};
 use super::internal_methods::{InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS};
 use crate::js_error;
 use crate::value::JsVariant;
@@ -16,6 +17,8 @@ use crate::{
     string::StaticJsStrings,
     value::Type,
 };
+use boa_heap::{CellPtr, cell_ptr_from_raw_value, mark_dirty_cell};
+use thin_vec::ThinVec;
 
 /// Object integrity level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -415,7 +418,7 @@ impl JsObject {
             self.vtable().__get_own_property__,
             ORDINARY_INTERNAL_METHODS.__get_own_property__,
         ) {
-            return Ok(self.borrow().properties.contains_key(&key));
+            return Ok(self.borrow().properties().contains_key(&key));
         }
         let desc =
             self.__get_own_property__(&key, &mut InternalMethodPropertyContext::new(context))?;
@@ -686,7 +689,7 @@ impl JsObject {
         // NOTE: This is an optimization, most of the cases that `LengthOfArrayLike` will be called
         //       is for arrays. The "length" property of an array is stored in the first index.
         if self.is_array() {
-            let len_val = self.borrow().properties().storage[0].to_js_value();
+            let len_val = self.borrow().properties().get_slot_value(0);
             // NOTE: using `to_u32` instead of `to_length` is an optimization,
             //       since arrays are limited to [0, 2^32 - 1] range.
             return len_val.to_u32(context).map(u64::from);
@@ -984,18 +987,81 @@ impl JsObject {
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-privateelementfind
+    #[inline]
+    fn private_elements_cell(&self, context: &Context) -> Option<CellPtr> {
+        let cell = self.cell_ptr();
+        if !cell_header(cell).has_private_elements() {
+            return None;
+        }
+        let raw = context
+            .private_elements
+            .get_hashed(cell, self.identity_hash())?;
+        cell_ptr_from_raw_value(raw)
+    }
+
+    fn ensure_private_elements_cell(&self, context: &mut Context) -> CellPtr {
+        if let Some(existing) = self.private_elements_cell(context) {
+            return existing;
+        }
+        let list_cell = PrivateElementsCell::alloc_in(ThinVec::new(), &mut context.heap);
+        let obj_cell = self.cell_ptr();
+        cell_header(obj_cell).set_has_private_elements();
+        let raw = list_cell
+            .to_raw_value()
+            .expect("PrivateElementsCell fits in 48-bit RawValue");
+        context
+            .private_elements
+            .insert_hashed(obj_cell, self.identity_hash(), raw);
+        list_cell
+    }
+
+    /// Appends or merges a private element into `Context::private_elements` for this object.
+    pub(crate) fn append_private_element(
+        &self,
+        name: PrivateName,
+        element: PrivateElement,
+        context: &mut Context,
+    ) {
+        let list_cell = self.ensure_private_elements_cell(context);
+        let element = StoredPrivateElement::from_private_element(element);
+        let mut list = PrivateElementsCell::from_cell(list_cell).0.borrow_mut();
+        if let StoredPrivateElement::Accessor { getter, setter } = &element {
+            for (key, value) in list.iter_mut() {
+                if name == *key
+                    && let StoredPrivateElement::Accessor {
+                        getter: existing_getter,
+                        setter: existing_setter,
+                    } = value
+                {
+                    if existing_getter.is_none() {
+                        existing_getter.clone_from(getter);
+                    }
+                    if existing_setter.is_none() {
+                        existing_setter.clone_from(setter);
+                    }
+                    drop(list);
+                    mark_dirty_cell(list_cell);
+                    return;
+                }
+            }
+        }
+        list.push((name, element));
+        drop(list);
+        mark_dirty_cell(list_cell);
+    }
+
     #[allow(clippy::similar_names)]
     pub(crate) fn private_element_find(
         &self,
         name: &PrivateName,
         is_getter: bool,
         is_setter: bool,
+        context: &Context,
     ) -> Option<PrivateElement> {
-        // 1. If O.[[PrivateElements]] contains a PrivateElement whose [[Key]] is P, then
-        for (key, value) in &self.borrow().private_elements {
+        let list_cell = self.private_elements_cell(context)?;
+        let list = PrivateElementsCell::from_cell(list_cell).0.borrow();
+        for (key, value) in list.iter() {
             if key == name {
-                // a. Let entry be that PrivateElement.
-                // b. Return entry.
                 if let StoredPrivateElement::Accessor { getter, setter } = value {
                     if getter.is_some() && is_getter || setter.is_some() && is_setter {
                         return Some(value.to_private_element());
@@ -1005,8 +1071,6 @@ impl JsObject {
                 }
             }
         }
-
-        // 2. Return empty.
         None
     }
 
@@ -1039,7 +1103,7 @@ impl JsObject {
         }
 
         // 3. Let entry be PrivateElementFind(O, P).
-        let entry = self.private_element_find(name, false, false);
+        let entry = self.private_element_find(name, false, false, context);
 
         // 4. If entry is not empty, throw a TypeError exception.
         if entry.is_some() {
@@ -1047,10 +1111,7 @@ impl JsObject {
         }
 
         // 5. Append PrivateElement { [[Key]]: P, [[Kind]]: field, [[Value]]: value } to O.[[PrivateElements]].
-        self.borrow_mut().private_elements.push((
-            name.clone(),
-            StoredPrivateElement::Field(crate::heap::HeapVal::from_js_value(value)),
-        ));
+        self.append_private_element(name.clone(), PrivateElement::Field(value), context);
 
         // 5. Return unused.
         Ok(())
@@ -1103,7 +1164,7 @@ impl JsObject {
         }
 
         // 3. Let entry be PrivateElementFind(O, method.[[Key]]).
-        let entry = self.private_element_find(name, getter, setter);
+        let entry = self.private_element_find(name, getter, setter, context);
 
         // 4. If entry is not empty, throw a TypeError exception.
         if entry.is_some() {
@@ -1119,8 +1180,7 @@ impl JsObject {
         }
 
         // 5. Append method to O.[[PrivateElements]].
-        self.borrow_mut()
-            .append_private_element(name.clone(), method.clone());
+        self.append_private_element(name.clone(), method.clone(), context);
 
         // 6. Return unused.
         Ok(())
@@ -1140,7 +1200,7 @@ impl JsObject {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         // 1. Let entry be PrivateElementFind(O, P).
-        let entry = self.private_element_find(name, true, true);
+        let entry = self.private_element_find(name, true, true, context);
 
         match &entry {
             // 2. If entry is empty, throw a TypeError exception.
@@ -1162,7 +1222,7 @@ impl JsObject {
                         .with_message("private property was defined without a getter")
                 })?;
 
-                // 7. Return ? Call(getter, O).
+                // 7. Return ? Call(getter, O).
                 getter.call(&self.clone().into(), &[], context)
             }
         }
@@ -1182,41 +1242,33 @@ impl JsObject {
         value: JsValue,
         context: &mut Context,
     ) -> JsResult<()> {
-        // 1. Let entry be PrivateElementFind(O, P).
-        // Note: This function is inlined here for mutable access.
-        let mut object_mut = self.borrow_mut();
-        let entry = object_mut
-            .private_elements
+        let Some(list_cell) = self.private_elements_cell(context) else {
+            return Err(JsNativeError::typ()
+                .with_message("Private element does not exist on object")
+                .into());
+        };
+        let mut list = PrivateElementsCell::from_cell(list_cell).0.borrow_mut();
+        let entry = list
             .iter_mut()
-            .find_map(|(key, value)| if key == name { Some(value) } else { None });
+            .find_map(|(key, val)| if key == name { Some(val) } else { None });
 
         match entry {
-            // 2. If entry is empty, throw a TypeError exception.
             None => {
                 return Err(JsNativeError::typ()
                     .with_message("Private element does not exist on object")
                     .into());
             }
-
-            // 3. If entry.[[Kind]] is field, then
-            // a. Set entry.[[Value]] to value.
             Some(StoredPrivateElement::Field(field)) => {
                 *field = crate::heap::HeapVal::from_js_value(value);
+                drop(list);
+                mark_dirty_cell(list_cell);
             }
-
-            // 4. Else if entry.[[Kind]] is method, then
-            // a. Throw a TypeError exception.
             Some(StoredPrivateElement::Method(_)) => {
                 return Err(JsNativeError::typ()
                     .with_message("private method is not writable")
                     .into());
             }
-
-            // 5. Else,
             Some(StoredPrivateElement::Accessor { setter, .. }) => {
-                // a. Assert: entry.[[Kind]] is accessor.
-                // b. If entry.[[Set]] is undefined, throw a TypeError exception.
-                // c. Let setter be entry.[[Set]].
                 let setter = setter
                     .as_ref()
                     .map(crate::heap::HeapObj::to_js_object)
@@ -1224,14 +1276,10 @@ impl JsObject {
                         JsNativeError::typ()
                             .with_message("private property was defined without a setter")
                     })?;
-
-                // d. Perform ? Call(setter, O, « value »).
-                drop(object_mut);
+                drop(list);
                 setter.call(&self.clone().into(), &[value], context)?;
             }
         }
-
-        // 6. Return unused.
         Ok(())
     }
 
@@ -1463,7 +1511,7 @@ impl JsValue {
             && let Some((borrowed, _)) = Array::plain_dense_array_like(&obj, context)
         {
             return Ok(crate::builtins::array::fast::copy_dense_to_vec(
-                &borrowed.properties().indexed_properties,
+                &borrowed.properties().borrow_indexed(),
             ));
         }
 

@@ -10,8 +10,7 @@ use crate::{
     heap::HeapVal,
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
-        CONSTRUCTOR, ErasedObject, IndexedProperties, Ref,
-        internal_methods::ORDINARY_INTERNAL_METHODS,
+        CONSTRUCTOR, IndexedProperties, ObjectGuard, internal_methods::ORDINARY_INTERNAL_METHODS,
     },
     property::PropertyKey,
     symbol::JsSymbol,
@@ -39,7 +38,7 @@ fn is_intrinsic_species_getter(get: &JsValue) -> bool {
 fn has_no_indexed_elements(object: &JsObject) -> bool {
     object
         .try_borrow()
-        .is_ok_and(|obj| obj.properties().index_property_keys().next().is_none())
+        .is_ok_and(|obj| obj.properties().indexed_properties_is_empty())
 }
 
 /// Checks that `Array.prototype` -> `Object.prototype` -> `null` is intact with no indexed
@@ -121,17 +120,17 @@ fn dense_len(indexed: &IndexedProperties) -> Option<usize> {
 
 /// Checks that `o` is a default-shaped dense `Array` whose `length` equals its dense element count.
 /// Caller is responsible for validating the prototype chain.
-fn dense_array_ref(o: &JsObject, array_shape: usize) -> Option<(Ref<'_, ErasedObject>, usize)> {
+fn dense_array_ref(o: &JsObject, array_shape: usize) -> Option<(ObjectGuard<'_>, usize)> {
     if !o.is_array() {
         return None;
     }
     let obj = o.try_borrow().ok()?;
     let props = obj.properties();
-    if props.shape.to_addr_usize() != array_shape {
+    if props.shape().to_addr_usize() != array_shape {
         return None;
     }
-    let len = props.storage.first()?.as_number()?;
-    let elements = dense_len(&props.indexed_properties)?;
+    let len = props.get_slot_value(0).as_number()?;
+    let elements = dense_len(&props.borrow_indexed())?;
     if len.to_bits() != (elements as f64).to_bits() {
         return None;
     }
@@ -222,7 +221,7 @@ impl Array {
     pub(crate) fn plain_dense_array_like<'a>(
         o: &'a JsObject,
         context: &Context,
-    ) -> Option<(Ref<'a, ErasedObject>, usize)> {
+    ) -> Option<(ObjectGuard<'a>, usize)> {
         let templates = context.intrinsics().templates();
         if o.is_array() {
             let array_shape = templates.array().shape().to_addr_usize();
@@ -234,11 +233,11 @@ impl Array {
             let args_shape = templates.unmapped_arguments().shape().to_addr_usize();
             let obj = o.try_borrow().ok()?;
             let props = obj.properties();
-            if props.shape.to_addr_usize() != args_shape {
+            if props.shape().to_addr_usize() != args_shape {
                 return None;
             }
-            let len = props.storage.first()?.as_number()?;
-            let elements = dense_len(&props.indexed_properties)?;
+            let len = props.get_slot_value(0).as_number()?;
+            let elements = dense_len(&props.borrow_indexed())?;
             if len.to_bits() != (elements as f64).to_bits() {
                 return None;
             }
@@ -268,10 +267,10 @@ impl Array {
         let idx = usize::try_from(index).ok()?;
         let obj = o.try_borrow().ok()?;
         let props = obj.properties();
-        if props.shape.to_addr_usize() != array_shape {
+        if props.shape().to_addr_usize() != array_shape {
             return None;
         }
-        match &props.indexed_properties {
+        match &*props.borrow_indexed() {
             IndexedProperties::DenseI32(v) => v.get(idx).map(|&x| JsValue::new(x)),
             IndexedProperties::DenseF64(v) => v.get(idx).map(|&x| JsValue::new(x)),
             IndexedProperties::DenseElement(v) => v.get(idx).map(HeapVal::to_js_value),
@@ -296,7 +295,7 @@ impl Array {
         let (this_len, mut all_i32) = {
             let (borrowed, len) = dense_array_ref(&this_obj, array_shape)?;
             let is_i32 = matches!(
-                borrowed.properties().indexed_properties,
+                &*borrowed.properties().borrow_indexed(),
                 IndexedProperties::DenseI32(_)
             );
             (len, is_i32)
@@ -310,7 +309,7 @@ impl Array {
                 if let Some((borrowed, len)) = dense_array_ref(&arg_obj, array_shape) {
                     if len > 0
                         && !matches!(
-                            borrowed.properties().indexed_properties,
+                            &*borrowed.properties().borrow_indexed(),
                             IndexedProperties::DenseI32(_)
                         )
                     {
@@ -340,15 +339,14 @@ impl Array {
             let mut out = ThinVec::<i32>::with_capacity(cap);
             {
                 let borrowed = this_obj.borrow();
-                if let IndexedProperties::DenseI32(v) = &borrowed.properties().indexed_properties {
+                if let IndexedProperties::DenseI32(v) = &*borrowed.properties().borrow_indexed() {
                     out.extend_from_slice(v.as_slice());
                 }
             }
             for arg in args {
                 if let Some(arg_obj) = arg.as_object() {
                     let borrowed = arg_obj.borrow();
-                    if let IndexedProperties::DenseI32(v) =
-                        &borrowed.properties().indexed_properties
+                    if let IndexedProperties::DenseI32(v) = &*borrowed.properties().borrow_indexed()
                     {
                         out.extend_from_slice(v.as_slice());
                     }
@@ -361,14 +359,14 @@ impl Array {
             let mut out = ThinVec::<JsValue>::with_capacity(cap);
             {
                 let borrowed = this_obj.borrow();
-                append_dense_values(&borrowed.properties().indexed_properties, &mut out);
+                append_dense_values(&borrowed.properties().borrow_indexed(), &mut out);
             }
             for arg in args {
                 if let Some(arg_obj) = arg.as_object()
                     && arg_obj.is_array()
                 {
                     let borrowed = arg_obj.borrow();
-                    append_dense_values(&borrowed.properties().indexed_properties, &mut out);
+                    append_dense_values(&borrowed.properties().borrow_indexed(), &mut out);
                 } else {
                     out.push(arg.clone());
                 }
@@ -412,7 +410,7 @@ impl Array {
         let indexed = if count == 0 {
             IndexedProperties::default()
         } else {
-            match &borrowed.properties().indexed_properties {
+            match &*borrowed.properties().borrow_indexed() {
                 IndexedProperties::DenseI32(v) => {
                     let mut out = ThinVec::with_capacity(count);
                     out.extend_from_slice(&v[from..to]);

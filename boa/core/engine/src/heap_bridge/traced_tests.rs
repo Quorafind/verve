@@ -238,7 +238,7 @@ fn transitional_slot_wrappers_layout_and_semantics() {
     assert_eq!(align_of::<HeapWeakBox<u64>>(), 8);
     assert_eq!(size_of::<HeapRefCell<u64>>(), size_of::<RefCell<u64>>());
     assert_eq!(align_of::<HeapRefCell<u64>>(), align_of::<RefCell<u64>>());
-    assert_eq!(size_of::<Shape>(), 16);
+    assert_eq!(size_of::<Shape>(), 8);
     assert_eq!(size_of::<IndexedProperties>(), 16);
     assert_eq!(size_of::<ThinVec<HeapVal>>(), size_of::<ThinVec<JsValue>>());
 
@@ -299,7 +299,7 @@ fn forward_transition_weak_prototype_keys_collect_and_prune_dead_entries() {
 
     let proto_a = JsObject::with_null_proto_in(&mut heap);
     let weak_a = HeapWeakObj::from_js_object(&proto_a);
-    let shape_a = root.change_prototype_transition(Some(proto_a.clone()), &mut heap);
+    let shape_a = root.change_prototype_transition(&Some(proto_a.clone()), &mut heap);
     assert_eq!(root.prototype_transitions_count().0, 1);
     assert_eq!(
         root.lookup_prototype_transition(&Some(proto_a.clone()))
@@ -309,10 +309,9 @@ fn forward_transition_weak_prototype_keys_collect_and_prune_dead_entries() {
 
     // Dropping both `shape_a` and `proto_a` must allow GC to reclaim `proto_a` immediately
     // because `ForwardTransition` holds only a weak prototype key.
-    let _ = shape_a;
+    drop(shape_a);
     drop(proto_a);
     collect_with(&mut heap, |v| {
-        Trace::trace(&root, v);
         Trace::trace(&weak_a, v);
     });
     assert!(!weak_a.is_alive());
@@ -324,23 +323,21 @@ fn forward_transition_weak_prototype_keys_collect_and_prune_dead_entries() {
     // Mix one dying prototype with one live prototype; inserting a third prunes only the dead one.
     let proto_dead = JsObject::with_null_proto_in(&mut heap);
     let weak_dead = HeapWeakObj::from_js_object(&proto_dead);
-    let shape_dead = root.change_prototype_transition(Some(proto_dead.clone()), &mut heap);
+    let shape_dead = root.change_prototype_transition(&Some(proto_dead.clone()), &mut heap);
 
     let proto_live = JsObject::with_null_proto_in(&mut heap);
-    let shape_live = root.change_prototype_transition(Some(proto_live.clone()), &mut heap);
+    let shape_live = root.change_prototype_transition(&Some(proto_live.clone()), &mut heap);
     assert_eq!(root.prototype_transitions_count().0, 2);
 
-    let _ = shape_dead;
+    drop(shape_dead);
     drop(proto_dead);
     collect_with(&mut heap, |v| {
-        Trace::trace(&root, v);
-        Trace::trace(&shape_live, v);
         Trace::trace(&weak_dead, v);
     });
     assert!(!weak_dead.is_alive());
 
     let proto_new = JsObject::with_null_proto_in(&mut heap);
-    let shape_new = root.change_prototype_transition(Some(proto_new.clone()), &mut heap);
+    let shape_new = root.change_prototype_transition(&Some(proto_new.clone()), &mut heap);
     assert_eq!(root.prototype_transitions_count().0, 2);
     assert_eq!(
         root.lookup_prototype_transition(&Some(proto_live.clone()))
@@ -495,7 +492,7 @@ fn forward_transition_identity_hash_buckets_collisions_and_pruning() {
     let root = SharedShape::root_in(&mut heap);
 
     // Dedicated null-prototype slot coexists with object-prototype hash buckets.
-    let shape_null = root.change_prototype_transition(None, &mut heap);
+    let shape_null = root.change_prototype_transition(&None, &mut heap);
     assert_eq!(root.prototype_transitions_count().0, 1);
     assert_eq!(
         root.lookup_prototype_transition(&None)
@@ -513,8 +510,8 @@ fn forward_transition_identity_hash_buckets_collisions_and_pruning() {
     let weak_a = HeapWeakObj::from_js_object(&proto_a);
     let weak_b = HeapWeakObj::from_js_object(&proto_b);
 
-    let shape_a = root.change_prototype_transition(Some(proto_a.clone()), &mut heap);
-    let shape_b = root.change_prototype_transition(Some(proto_b.clone()), &mut heap);
+    let shape_a = root.change_prototype_transition(&Some(proto_a.clone()), &mut heap);
+    let shape_b = root.change_prototype_transition(&Some(proto_b.clone()), &mut heap);
     assert_ne!(shape_a.to_addr_usize(), shape_b.to_addr_usize());
     assert_eq!(root.prototype_transitions_count().0, 3);
 
@@ -534,12 +531,9 @@ fn forward_transition_identity_hash_buckets_collisions_and_pruning() {
     assert_eq!(root.prototype_transitions_count().0, 3);
 
     // Collect proto_a while keeping proto_b and null alive; lookup prunes only proto_a.
-    let _ = shape_a;
+    drop(shape_a);
     drop(proto_a);
     collect_with(&mut heap, |v| {
-        Trace::trace(&root, v);
-        Trace::trace(&shape_b, v);
-        Trace::trace(&shape_null, v);
         Trace::trace(&weak_a, v);
         Trace::trace(&weak_b, v);
     });
@@ -553,11 +547,10 @@ fn forward_transition_identity_hash_buckets_collisions_and_pruning() {
     assert_eq!(root.prototype_transitions_count().0, 2);
 
     // Collect remaining prototypes and shapes; empty bucket and null slot are pruned cleanly.
-    let _ = shape_b;
+    drop(shape_b);
     drop(proto_b);
-    let _ = shape_null;
+    drop(shape_null);
     collect_with(&mut heap, |v| {
-        Trace::trace(&root, v);
         Trace::trace(&weak_b, v);
     });
     assert!(!weak_b.is_alive());

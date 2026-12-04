@@ -26,7 +26,7 @@ use crate::{
         JsData, JsFunction, JsObject, JsPrototype,
         internal_methods::{
             CallValue, InternalMethodPropertyContext, InternalObjectMethods,
-            ORDINARY_INTERNAL_METHODS, is_compatible_property_descriptor,
+            ORDINARY_INTERNAL_METHODS_BASE, is_compatible_property_descriptor,
         },
         shape::slot::SlotAttributes,
     },
@@ -67,7 +67,7 @@ impl JsData for Proxy {
             __set__: proxy_exotic_set,
             __delete__: proxy_exotic_delete,
             __own_property_keys__: proxy_exotic_own_property_keys,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         static CALLABLE: InternalObjectMethods = InternalObjectMethods {

@@ -15,8 +15,7 @@ use crate::heap::{
     FacadeObject, FacadeValue, Heap, HeapValue, ManagedCell, Member, Trace, Value, ValueTag,
     Visitor,
 };
-use crate::object::internal_methods::ORDINARY_INTERNAL_METHODS;
-use crate::object::{FunctionObjectBuilder, JsObject, Object};
+use crate::object::{FunctionObjectBuilder, JsObject};
 use crate::vm::{GcZeal, HeapOptions};
 use crate::{Context, JsValue, NativeFunction, Source, js_string};
 
@@ -498,13 +497,9 @@ fn explicit_heap_object_constructors_and_default_hooks_work() {
     assert!(unique_typed.prototype().is_none());
     assert!(unique_typed.upcast().is_ordinary());
 
-    let from_vtable = JsObject::from_object_and_vtable_in(
-        Object::<OrdinaryObject>::default(),
-        &ORDINARY_INTERNAL_METHODS,
-        context.heap_mut(),
-    );
-    assert!(from_vtable.is_ordinary());
-    assert!(from_vtable.prototype().is_none());
+    let immutable_proto = JsObject::with_immutable_proto_in(context.heap_mut());
+    assert!(immutable_proto.is_ordinary());
+    assert!(immutable_proto.prototype().is_none());
 
     let default_global =
         DefaultHooks.create_global_object_in(context.vm.realm().intrinsics(), &mut context.heap);

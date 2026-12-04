@@ -157,8 +157,8 @@ fn assert_compiled(measured: Measured, what: &str) {
         "{what}: no compiled function is mapped: {measured:?}"
     );
     assert!(
-        measured.layout_checked,
-        "{what}: the object layout did not check out, so property accesses are helpers: {measured:?}"
+        !measured.layout_checked,
+        "{what}: legacy JIT v1 object layout probing must be disabled after J3-A2: {measured:?}"
     );
 }
 

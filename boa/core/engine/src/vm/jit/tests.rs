@@ -1080,10 +1080,11 @@ fn push_matches_the_specification() {
     );
 }
 
-/// Property accesses compile inline only if the object layout checks out on this thread.
+/// After the J3-A2 object layout cutover, the legacy JIT v1 inline object probe returns `None`
+/// and compiled code uses the fast helpers until JIT v2 lands in J4+.
 #[test]
 fn object_layout_checks_out() {
-    assert!(super::layout::object_layout().is_some());
+    assert!(super::layout::object_layout().is_none());
 }
 
 /// A shape freed by a collection may have its address taken by a new shape; the caches of
@@ -1152,19 +1153,21 @@ fn collections_invalidate_property_caches() {
         )
     };
     let before = fills();
-    context
+    let v1 = context
         .eval(Source::from_bytes(&source(false)))
         .expect("runs");
+    assert_eq!(v1.as_number(), Some(20.0));
     let quiet = fills() - before;
     let before = fills();
-    context
+    let v2 = context
         .eval(Source::from_bytes(&source(true)))
         .expect("runs");
+    assert_eq!(v2.as_number(), Some(20.0));
     let collecting = fills() - before;
-    assert!(quiet <= 2, "a hot access fills its cache once: {quiet}");
-    assert!(
-        collecting >= 15,
-        "each collection costs one miss: {collecting}"
+    assert_eq!(quiet, 0, "legacy inline site fills are disabled in J3-A2");
+    assert_eq!(
+        collecting, 0,
+        "legacy inline site fills are disabled in J3-A2"
     );
 }
 

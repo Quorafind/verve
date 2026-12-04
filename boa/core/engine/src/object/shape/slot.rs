@@ -1,8 +1,9 @@
 use bitflags::bitflags;
+
 pub(crate) type SlotIndex = u32;
 
 bitflags! {
-    /// Attributes of a slot.
+    /// Attributes of a property slot.
     #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub(crate) struct SlotAttributes: u8 {
         const WRITABLE = 0b0000_0001;
@@ -19,43 +20,59 @@ bitflags! {
 }
 
 impl SlotAttributes {
+    #[inline]
     pub(crate) const fn is_accessor_descriptor(self) -> bool {
         self.contains(Self::GET) || self.contains(Self::SET)
     }
 
+    #[inline]
     pub(crate) const fn has_get(self) -> bool {
         self.contains(Self::GET)
     }
+
+    #[inline]
     pub(crate) const fn has_set(self) -> bool {
         self.contains(Self::SET)
     }
 
-    /// Check if slot type width matches, this can only happens,
-    /// if they are both accessors, or both data properties.
-    pub(crate) const fn width_match(self, other: Self) -> bool {
-        self.is_accessor_descriptor() == other.is_accessor_descriptor()
+    #[inline]
+    pub(crate) const fn writable(self) -> bool {
+        self.contains(Self::WRITABLE)
     }
 
-    /// Get the width of the slot.
-    pub(crate) fn width(self) -> u32 {
-        // accessor take 2 positions in the storage to accommodate for the `get` and `set` fields.
-        1 + u32::from(self.is_accessor_descriptor())
+    #[inline]
+    pub(crate) const fn enumerable(self) -> bool {
+        self.contains(Self::ENUMERABLE)
     }
 
+    #[inline]
+    pub(crate) const fn configurable(self) -> bool {
+        self.contains(Self::CONFIGURABLE)
+    }
+
+    /// Unified `1 property = 1 slot` storage width (accessors store one `AccessorPairCell`).
+    #[inline]
+    #[allow(dead_code, clippy::unused_self)]
+    pub(crate) const fn width(self) -> u32 {
+        1
+    }
+
+    #[inline]
     pub(crate) const fn is_cacheable(self) -> bool {
         !self.contains(Self::NOT_CACHEABLE) && self.contains(Self::FOUND)
     }
 
     #[cfg(test)]
+    #[inline]
     pub(crate) const fn in_prototype(self) -> bool {
         self.contains(Self::PROTOTYPE)
     }
 }
 
-/// Represents an [`u32`] index and it's slot attributes of an element in a object storage.
+/// Logical slot index (`0..property_count`) and descriptor attributes for a named property.
 ///
-/// Slots can have different width depending on its attributes, accessors properties have width `2`,
-/// while data properties have width `1`.
+/// With unified `1 property = 1 slot`, indices `0..inobject_capacity` map directly to inline slots
+/// and indices `>= inobject_capacity` map to `SlotArrayCell[index - inobject_capacity]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Slot {
     pub(crate) index: SlotIndex,
@@ -63,6 +80,7 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    #[inline]
     pub(crate) const fn new() -> Self {
         Self {
             index: 0,
@@ -70,49 +88,19 @@ impl Slot {
         }
     }
 
+    #[inline]
     pub(crate) const fn is_cacheable(self) -> bool {
         self.attributes.is_cacheable()
     }
 
     #[cfg(test)]
+    #[inline]
     pub(crate) const fn in_prototype(self) -> bool {
         self.attributes.in_prototype()
     }
 
-    /// Get the width of the slot.
-    pub(crate) fn width(self) -> u32 {
-        self.attributes.width()
-    }
-
-    /// Calculate next slot from previous one.
-    ///
-    /// This is needed because slots do not have the same width.
-    pub(crate) fn from_previous(
-        previous_slot: Option<Self>,
-        new_attributes: SlotAttributes,
-    ) -> Self {
-        // If there was no previous slot then return 0 as the index.
-        let Some(previous_slot) = previous_slot else {
-            return Self {
-                index: 0,
-                attributes: new_attributes,
-            };
-        };
-
-        Self {
-            index: previous_slot.index + previous_slot.width(),
-            attributes: new_attributes,
-        }
-    }
-
+    #[inline]
     pub(crate) fn set_not_cacheable_if_already_prototype(&mut self) {
-        // NOTE(HalidOdat): This is a bit of a hack to avoid conditional branches.
-        //
-        // Equivalent to:
-        // if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-        //     slot.attributes |= SlotAttributes::NOT_CACHEABLE;
-        // }
-        //
         self.attributes |= SlotAttributes::from_bits_retain(
             (self.attributes.bits() & SlotAttributes::PROTOTYPE.bits()) << 2,
         );

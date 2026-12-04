@@ -3,7 +3,7 @@ use crate::{
     object::{JsObject, JsPrototype},
 };
 
-use super::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS};
+use super::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS_BASE};
 
 /// Definitions of the internal object methods for [**Immutable Prototype Exotic Objects**][spec].
 ///
@@ -11,7 +11,7 @@ use super::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS};
 pub(crate) static IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS: InternalObjectMethods =
     InternalObjectMethods {
         __set_prototype_of__: immutable_prototype_exotic_set_prototype_of,
-        ..ORDINARY_INTERNAL_METHODS
+        ..ORDINARY_INTERNAL_METHODS_BASE
     };
 
 /// [`[[SetPrototypeOf]] ( V )`][spec].

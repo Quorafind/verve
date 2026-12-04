@@ -26,8 +26,8 @@ use crate::{
     object::{
         JsData, JsFunction, JsObject, PrivateElement, PrivateName, Ref,
         internal_methods::{
-            CallValue, InternalMethodCallContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
-            get_prototype_from_constructor,
+            CallValue, InternalMethodCallContext, InternalObjectMethods,
+            ORDINARY_INTERNAL_METHODS_BASE, get_prototype_from_constructor,
         },
     },
     property::{Attribute, PropertyDescriptor, PropertyKey},
@@ -271,13 +271,13 @@ impl JsData for OrdinaryFunction {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
         static FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
             __call__: function_call,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         static CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
             __call__: function_call,
             __construct__: function_construct,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         if self.code.has_prototype_property() {
@@ -863,14 +863,14 @@ impl BuiltInFunctionObject {
             if len <= 8 {
                 let mut stack = [const { JsValue::undefined() }; 8];
                 crate::builtins::array::fast::copy_dense_into_slice(
-                    &borrowed.properties().indexed_properties,
+                    &borrowed.properties().borrow_indexed(),
                     &mut stack[..len],
                 );
                 drop(borrowed);
                 return func.call(this_arg, &stack[..len], context);
             }
             let arg_list = crate::builtins::array::fast::copy_dense_to_vec(
-                &borrowed.properties().indexed_properties,
+                &borrowed.properties().borrow_indexed(),
             );
             drop(borrowed);
             return func.call(this_arg, &arg_list, context);
@@ -1388,28 +1388,27 @@ fn own_prototype_object(new_target: &JsValue, context: &mut Context) -> Option<J
     }
     let function = function.borrow();
     let properties = function.properties();
+    let shape = properties.shape();
     let cached = context
         .vm
         .construct_prototype_slot
         .as_ref()
-        .filter(|(shape, _)| shape.points_to(&properties.shape))
+        .filter(|(cached_shape, _)| cached_shape.points_to(shape))
         .map(|(_, slot)| *slot);
     let slot = if let Some(slot) = cached {
         slot
     } else {
-        let slot = properties
-            .shape
-            .lookup(&PropertyKey::String(crate::object::PROTOTYPE))?;
+        let slot = shape.lookup(&PropertyKey::String(crate::object::PROTOTYPE))?;
         if slot.attributes.is_accessor_descriptor() {
             return None;
         }
         // A unique shape keeps its identity as properties come and go: not cacheable.
-        if !properties.shape.is_unique() {
-            context.vm.construct_prototype_slot = Some(((&properties.shape).into(), slot));
+        if !shape.is_unique() {
+            context.vm.construct_prototype_slot = Some((shape.into(), slot));
         }
         slot
     };
-    properties.storage[slot.index as usize].as_object()
+    properties.get_slot_value(slot.index).as_object()
 }
 
 /// The `this` of a construct call of `this_function_object` with `new_target`: the new object of

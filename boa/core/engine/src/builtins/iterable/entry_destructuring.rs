@@ -9,7 +9,7 @@ use crate::{
     builtins::iterable::Stepper,
     heap::HeapVal,
     js_string,
-    object::{JsObject, PropertyMap},
+    object::{JsObject, PropertiesView},
     property::PropertyKey,
     symbol::JsSymbol,
 };
@@ -61,24 +61,24 @@ pub(crate) fn entry_destructuring_is_unobservable(context: &Context) -> bool {
 }
 
 /// What an ordinary object holds under a string or symbol key of its own.
-enum Own<'a> {
+enum Own {
     Absent,
-    Data(&'a HeapVal),
+    Data(HeapVal),
     Accessor,
 }
 
-fn own<'a>(properties: &'a PropertyMap, key: &PropertyKey) -> Own<'a> {
-    match properties.shape.lookup(key) {
+fn own(properties: PropertiesView<'_>, key: &PropertyKey) -> Own {
+    match properties.shape().lookup(key) {
         None => Own::Absent,
         Some(slot) if slot.attributes.is_accessor_descriptor() => Own::Accessor,
-        Some(slot) => Own::Data(&properties.storage[slot.index as usize]),
+        Some(slot) => Own::Data(properties.get_slot_heap_val(slot.index)),
     }
 }
 
 /// Whether `object` has an own data property `key` holding `expected`.
 fn holds(object: &JsObject, key: &PropertyKey, expected: impl Fn(&HeapVal) -> bool) -> bool {
     object.try_borrow().is_ok_and(
-        |object| matches!(own(object.properties(), key), Own::Data(value) if expected(value)),
+        |object| matches!(own(object.properties(), key), Own::Data(ref value) if expected(value)),
     )
 }
 
@@ -87,6 +87,6 @@ fn holds(object: &JsObject, key: &PropertyKey, expected: impl Fn(&HeapVal) -> bo
 fn lacks_and_inherits(object: &JsObject, key: &PropertyKey, prototype: Option<&JsObject>) -> bool {
     object.try_borrow().is_ok_and(|object| {
         matches!(own(object.properties(), key), Own::Absent)
-            && object.properties().shape.prototype().as_ref() == prototype
+            && object.shape().prototype().as_ref() == prototype
     })
 }

@@ -1,31 +1,43 @@
 //! One-word heap-allocated [`ShapeCell`], prefix-shared [`DescriptorArrayData`], and weak
-//! transition table for JIT v2 objects (`docs/jit-v2/02-objects.md`).
+//! property/prototype transition tables for JIT v2 objects (`docs/jit-v2/02-objects.md`).
 //!
-//! `ShapeCell` stores a static [`CellHeader`] at `+0` and `instance_kind: &'static CellKind` at
-//! `+8` (`SHAPE_INSTANCE_KIND_OFFSET`), matching `boa_heap`'s `HEAP_SHAPE_BIT` protocol.
+//! Every named property occupies exactly 1 slot (`PropertyKind::slot_width() == 1`); accessors
+//! store an [`AccessorPair`](crate::object::cell::AccessorPair) cell in that slot.
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
-// J3-A1 foundation module wired into engine objects in J3-A2/J3-B.
-#![allow(dead_code)]
 
 use core::any::TypeId;
 use core::cell::{Cell, RefCell};
 use core::mem::{align_of, offset_of, size_of};
+use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::HashMap;
 
 use boa_heap::{
     CELL_ALIGN, CellHeader, CellKind, CellPtr, CellRef, CellShape, Heap, HeapCell, RawGlobalSlot,
     RawValue, SHAPE_INSTANCE_KIND_OFFSET, SizeRule, Trace, Visitor, WeakSlot, cell_prefix_ref,
-    cell_ptr_from_raw_value, drop_raw_global, managed_payload_ref, mark_dirty_cell,
-    raw_global_cell_ptr, raw_global_from_cell, raw_value_slot_ref, weak_slot_ref,
+    cell_ptr_from_raw_value, collection_epoch, drop_raw_global, managed_payload_ref,
+    mark_dirty_cell, raw_global_cell_ptr, raw_global_from_cell, raw_value_slot_ref, weak_slot_ref,
 };
 use boa_jit_abi::{ElementsKind, InstanceType, ShapeFlags};
+use rustc_hash::FxHashMap;
 
-use crate::property::{Attribute, PropertyKey};
+use crate::JsString;
+use crate::object::cell::{
+    DictProperties, NATIVE_INOBJECT_START_WORDS, NATIVE_OBJECT_CELL_KIND, ORDINARY_INOBJECT_SLOTS,
+    ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND, cell_header,
+};
+use crate::object::{JsPrototype, cell_to_js_object};
+use crate::property::PropertyKey;
+
+use super::slot::{Slot, SlotAttributes};
 
 const LINEAR_LOOKUP_LIMIT: usize = 8;
 const INITIAL_SLACK_COUNT: u8 = 7;
+
+/// Maximum shared transition depth or property count before switching an object to dictionary mode.
+pub(crate) const TRANSITION_COUNT_MAX: u16 = 1024;
+pub(crate) const SHARED_PROPERTY_LIMIT: u32 = 1020;
 
 static NEXT_SHAPE_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -36,6 +48,17 @@ pub(crate) enum SlotLocation {
     OutOfObject(u32),
 }
 
+impl SlotLocation {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn logical_index(self, inobj_cap: u16) -> u32 {
+        match self {
+            Self::InObject(idx) => idx as u32,
+            Self::OutOfObject(idx) => (inobj_cap as u32) + idx,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PropertyKind {
     Data,
@@ -43,15 +66,24 @@ pub(crate) enum PropertyKind {
 }
 
 impl PropertyKind {
-    const fn slot_width(self) -> u32 {
-        match self {
-            Self::Data => 1,
-            Self::Accessor => 2,
+    #[inline]
+    pub(crate) const fn slot_width(self) -> u32 {
+        let _ = self;
+        1
+    }
+
+    #[inline]
+    pub(crate) const fn from_slot_attributes(attrs: SlotAttributes) -> Self {
+        if attrs.is_accessor_descriptor() {
+            Self::Accessor
+        } else {
+            Self::Data
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
 pub(crate) enum FieldRepr {
     None,
     Int32,
@@ -60,15 +92,17 @@ pub(crate) enum FieldRepr {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
 pub(crate) enum Constness {
     Const,
     Mutable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
 pub(crate) struct PropertyDetails {
     pub(crate) location: SlotLocation,
-    pub(crate) attributes: Attribute,
+    pub(crate) attributes: SlotAttributes,
     pub(crate) kind: PropertyKind,
     pub(crate) repr: FieldRepr,
     pub(crate) constness: Constness,
@@ -133,48 +167,230 @@ impl DescriptorArrayData {
         true
     }
 
-    fn next_slot_location(&self, count: u32, inobj_cap: u16, kind: PropertyKind) -> SlotLocation {
+    fn next_slot_location(count: u32, inobj_cap: u16, kind: PropertyKind) -> SlotLocation {
+        let width = kind.slot_width();
+        debug_assert_eq!(width, 1);
+        let cap = u32::from(inobj_cap);
+        if count < cap {
+            SlotLocation::InObject(u16::try_from(count).expect("in-object slot fits in u16"))
+        } else {
+            SlotLocation::OutOfObject(count - cap)
+        }
+    }
+
+    fn keys(&self, count: u32) -> Vec<PropertyKey> {
         let entries = self.entries.borrow();
-        let (mut in_used, mut out_used) = (0u32, 0u32);
+        let slice = &entries[..count as usize];
+        slice
+            .iter()
+            .map(|e| &e.key)
+            .filter(|k| matches!(k, PropertyKey::String(_)))
+            .chain(
+                slice
+                    .iter()
+                    .map(|e| &e.key)
+                    .filter(|k| matches!(k, PropertyKey::Symbol(_))),
+            )
+            .cloned()
+            .collect()
+    }
+
+    fn collect_enumerable_string_keys(&self, count: u32, out: &mut Vec<JsString>) {
+        let entries = self.entries.borrow();
         for entry in &entries[..count as usize] {
-            let w = entry.details.kind.slot_width();
-            match entry.details.location {
-                SlotLocation::InObject(idx) => in_used = in_used.max(u32::from(idx) + w),
-                SlotLocation::OutOfObject(idx) => out_used = out_used.max(idx + w),
+            if entry.details.attributes.enumerable()
+                && let PropertyKey::String(s) = &entry.key
+            {
+                out.push(s.clone());
             }
         }
-        if in_used + kind.slot_width() <= u32::from(inobj_cap) {
-            SlotLocation::InObject(u16::try_from(in_used).expect("in-object slot fits in u16"))
-        } else {
-            SlotLocation::OutOfObject(out_used)
-        }
+    }
+
+    fn has_enumerable_string_key(&self, count: u32) -> bool {
+        let entries = self.entries.borrow();
+        entries[..count as usize].iter().any(|entry| {
+            entry.details.attributes.enumerable() && matches!(entry.key, PropertyKey::String(_))
+        })
+    }
+
+    pub(crate) fn snapshot_prefix(&self, count: u32) -> Vec<DescriptorEntry> {
+        self.entries.borrow()[..count as usize].to_vec()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TransitionKey {
-    AddProperty(PropertyKey, Attribute, PropertyKind),
-    ChangeAttributes(PropertyKey, Attribute, PropertyKind),
+    AddProperty(PropertyKey, SlotAttributes),
+    ChangeAttributes(PropertyKey, SlotAttributes),
+    #[allow(dead_code)]
     ElementsKind(ElementsKind),
 }
 
-#[derive(Debug)]
-enum TransitionsStore {
-    Single(TransitionKey, WeakSlot),
-    Table(HashMap<TransitionKey, WeakSlot>),
+/// Controls whether a shape transition preserves or replaces the parent prototype.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ProtoOverride {
+    Keep,
+    Set(Option<CellPtr>),
+}
+
+#[derive(Debug, Default)]
+struct PropertyTransitions {
+    map: FxHashMap<TransitionKey, WeakSlot>,
+    insertions_since_prune: u8,
+}
+
+impl PropertyTransitions {
+    fn insert(&mut self, key: TransitionKey, target: CellPtr) {
+        let prev = self.insertions_since_prune;
+        self.insertions_since_prune = prev.wrapping_add(1);
+        if prev == u8::MAX {
+            self.map.retain(|_, v| v.get().is_some());
+        }
+        self.map.insert(key, WeakSlot::new(Some(target)));
+    }
 }
 
 #[derive(Debug)]
-struct TransitionsData(RefCell<TransitionsStore>);
+struct ProtoEntry {
+    weak_proto: WeakSlot,
+    target: WeakSlot,
+}
+
+impl ProtoEntry {
+    #[inline]
+    fn is_alive(&self) -> bool {
+        self.weak_proto.get().is_some() && self.target.get().is_some()
+    }
+}
+
+#[derive(Debug)]
+struct ProtoTransitions {
+    null_target: Option<WeakSlot>,
+    buckets: FxHashMap<u32, Vec<ProtoEntry>>,
+    insertions_since_prune: u8,
+    last_prune_epoch: u64,
+}
+
+impl Default for ProtoTransitions {
+    fn default() -> Self {
+        Self {
+            null_target: None,
+            buckets: FxHashMap::default(),
+            insertions_since_prune: 0,
+            last_prune_epoch: collection_epoch(),
+        }
+    }
+}
+
+impl ProtoTransitions {
+    fn retain_live(&mut self, epoch: u64) {
+        self.last_prune_epoch = epoch;
+        if self.null_target.as_ref().is_some_and(|s| s.get().is_none()) {
+            self.null_target = None;
+        }
+        self.buckets.retain(|_, bucket| {
+            bucket.retain(ProtoEntry::is_alive);
+            !bucket.is_empty()
+        });
+    }
+
+    fn lookup(&mut self, proto: Option<CellPtr>) -> Option<CellPtr> {
+        let epoch = collection_epoch();
+        if self.last_prune_epoch != epoch {
+            self.retain_live(epoch);
+        }
+        let Some(target_proto) = proto else {
+            let hit = self.null_target.as_ref().and_then(WeakSlot::get);
+            if hit.is_none() {
+                self.null_target = None;
+            }
+            return hit;
+        };
+        let hash = cell_header(target_proto).identity_hash();
+        let bucket = self.buckets.get_mut(&hash)?;
+        let mut saw_dead = false;
+        let mut found = None;
+        for entry in bucket.iter() {
+            match (entry.weak_proto.get(), entry.target.get()) {
+                (Some(p), Some(shape)) if p == target_proto => {
+                    found = Some(shape);
+                    break;
+                }
+                (Some(_), Some(_)) => {}
+                _ => saw_dead = true,
+            }
+        }
+        if saw_dead {
+            bucket.retain(ProtoEntry::is_alive);
+            if bucket.is_empty() {
+                self.buckets.remove(&hash);
+            }
+        }
+        found
+    }
+
+    fn insert(&mut self, proto: Option<CellPtr>, target: CellPtr) {
+        let epoch = collection_epoch();
+        let prev = self.insertions_since_prune;
+        self.insertions_since_prune = prev.wrapping_add(1);
+        if prev == u8::MAX || self.last_prune_epoch != epoch {
+            self.retain_live(epoch);
+        }
+        let weak_target = WeakSlot::new(Some(target));
+        let Some(proto_cell) = proto else {
+            self.null_target = Some(weak_target);
+            return;
+        };
+        let hash = cell_header(proto_cell).identity_hash();
+        let bucket = self.buckets.entry(hash).or_default();
+        bucket.retain(ProtoEntry::is_alive);
+        if let Some(existing) = bucket
+            .iter_mut()
+            .find(|entry| entry.weak_proto.get() == Some(proto_cell))
+        {
+            existing.target = weak_target;
+        } else {
+            bucket.push(ProtoEntry {
+                weak_proto: WeakSlot::new(Some(proto_cell)),
+                target: weak_target,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        let null_count = usize::from(self.null_target.is_some());
+        let bucket_count: usize = self.buckets.values().map(Vec::len).sum();
+        null_count + bucket_count
+    }
+}
+
+#[derive(Debug, Default)]
+struct TransitionsInner {
+    properties: Option<Box<PropertyTransitions>>,
+    prototypes: Option<Box<ProtoTransitions>>,
+}
+
+#[derive(Debug, Default)]
+struct TransitionsData(RefCell<TransitionsInner>);
 
 impl Trace for TransitionsData {
     fn trace(&self, visitor: &mut Visitor) {
         visitor.note_weak_container();
-        match &*self.0.borrow() {
-            TransitionsStore::Single(_, target) => visitor.visit_weak_slot(weak_slot_ref(target)),
-            TransitionsStore::Table(map) => {
-                for slot in map.values() {
-                    visitor.visit_weak_slot(weak_slot_ref(slot));
+        let inner = self.0.borrow();
+        if let Some(ref props) = inner.properties {
+            for slot in props.map.values() {
+                visitor.visit_weak_slot(weak_slot_ref(slot));
+            }
+        }
+        if let Some(ref protos) = inner.prototypes {
+            if let Some(ref null_slot) = protos.null_target {
+                visitor.visit_weak_slot(weak_slot_ref(null_slot));
+            }
+            for bucket in protos.buckets.values() {
+                for entry in bucket {
+                    visitor.visit_weak_slot(weak_slot_ref(&entry.weak_proto));
+                    visitor.visit_weak_slot(weak_slot_ref(&entry.target));
                 }
             }
         }
@@ -182,57 +398,62 @@ impl Trace for TransitionsData {
 }
 
 impl TransitionsData {
-    fn alloc_single_in(key: TransitionKey, target: CellPtr, heap: &mut Heap) -> CellPtr {
-        heap.alloc_managed_raw(Self(RefCell::new(TransitionsStore::Single(
-            key,
-            WeakSlot::new(Some(target)),
-        ))))
+    fn alloc_in(heap: &mut Heap) -> CellPtr {
+        heap.alloc_managed_raw(Self::default())
     }
 
-    fn lookup(&self, key: &TransitionKey) -> Option<CellPtr> {
-        match &*self.0.borrow() {
-            TransitionsStore::Single(k, target) => (k == key).then(|| target.get())?,
-            TransitionsStore::Table(map) => map.get(key).and_then(WeakSlot::get),
+    fn lookup_property(&self, key: &TransitionKey) -> Option<CellPtr> {
+        let mut inner = self.0.borrow_mut();
+        let props = inner.properties.as_mut()?;
+        let hit = props.map.get(key).and_then(WeakSlot::get);
+        if hit.is_none() && props.map.contains_key(key) {
+            props.insertions_since_prune = 0;
+            props.map.retain(|_, v| v.get().is_some());
         }
+        hit
     }
 
-    fn insert(&self, key: TransitionKey, target: CellPtr) {
-        let mut store = self.0.borrow_mut();
-        match &mut *store {
-            TransitionsStore::Single(prev_key, prev_target) => {
-                if *prev_key == key || prev_target.get().is_none() {
-                    *prev_key = key;
-                    prev_target.set(Some(target));
-                    return;
-                }
-                let mut map = HashMap::with_capacity(4);
-                let old_key = core::mem::replace(prev_key, key.clone());
-                if let Some(prev) = prev_target.get() {
-                    map.insert(old_key, WeakSlot::new(Some(prev)));
-                }
-                map.insert(key, WeakSlot::new(Some(target)));
-                *store = TransitionsStore::Table(map);
-            }
-            TransitionsStore::Table(map) => {
-                map.insert(key, WeakSlot::new(Some(target)));
-            }
-        }
+    fn insert_property(&self, key: TransitionKey, target: CellPtr) {
+        let mut inner = self.0.borrow_mut();
+        inner
+            .properties
+            .get_or_insert_with(Box::default)
+            .insert(key, target);
+    }
+
+    fn lookup_prototype(&self, proto: Option<CellPtr>) -> Option<CellPtr> {
+        let mut inner = self.0.borrow_mut();
+        inner.prototypes.as_mut()?.lookup(proto)
+    }
+
+    fn insert_prototype(&self, proto: Option<CellPtr>, target: CellPtr) {
+        let mut inner = self.0.borrow_mut();
+        inner
+            .prototypes
+            .get_or_insert_with(Box::default)
+            .insert(proto, target);
     }
 }
 
-struct TempRoot(RawGlobalSlot);
+/// RAII temporary global root keeping a [`CellPtr`] live and relocated across heap allocations.
+pub(crate) struct TempRoot(RawGlobalSlot);
 
 impl TempRoot {
-    fn new(cell: CellPtr) -> Self {
+    #[inline]
+    #[must_use]
+    pub(crate) fn new(cell: CellPtr) -> Self {
         Self(raw_global_from_cell(cell))
     }
 
-    fn cell_ptr(&self) -> CellPtr {
+    #[inline]
+    #[must_use]
+    pub(crate) fn cell_ptr(&self) -> CellPtr {
         raw_global_cell_ptr(self.0).expect("TempRoot cell must remain live")
     }
 }
 
 impl Drop for TempRoot {
+    #[inline]
     fn drop(&mut self) {
         let _ = drop_raw_global(self.0);
     }
@@ -246,14 +467,17 @@ pub(crate) struct ShapeCell {
     pub(crate) instance_kind: &'static CellKind,
     pub(crate) prototype: Cell<RawValue>,
     pub(crate) parent: Cell<RawValue>,
+    /// Shared shape: `ManagedCell<DescriptorArrayData>`.
+    /// Dictionary shape: mirrors `ObjectHeader::slots` (`ManagedCell<DictProperties>` or `NULL`).
     pub(crate) descriptors: Cell<RawValue>,
     pub(crate) transitions: Cell<RawValue>,
     pub(crate) flags: Cell<ShapeFlags>,
-    pub(crate) property_count: u32,
+    pub(crate) property_count: Cell<u32>,
     pub(crate) id: u32,
     pub(crate) inobject_start: u16,
     pub(crate) inobject_capacity: Cell<u16>,
     pub(crate) instance_words: Cell<u16>,
+    pub(crate) transition_count: u16,
     pub(crate) instance_type: InstanceType,
     pub(crate) elements_kind: ElementsKind,
     pub(crate) construction_counter: Cell<u8>,
@@ -293,17 +517,20 @@ static SHAPE_CELL_SHAPE: CellShape = CellShape {
     kind: &SHAPE_CELL_KIND,
 };
 
-fn raw_from_opt_cell(cell: Option<CellPtr>) -> RawValue {
+#[inline]
+pub(crate) fn raw_from_opt_cell(cell: Option<CellPtr>) -> RawValue {
     cell.map_or(RawValue::NULL, |p| {
         p.to_raw_value().expect("live cell fits in 48-bit RawValue")
     })
 }
 
-fn borrow_descriptors<'a>(cell: CellPtr) -> &'a DescriptorArrayData {
+#[inline]
+pub(crate) fn borrow_descriptors<'a>(cell: CellPtr) -> &'a DescriptorArrayData {
     // SAFETY: `cell` is a live `ManagedCell<DescriptorArrayData>` while no GC runs.
     unsafe { managed_payload_ref::<DescriptorArrayData>(cell) }
 }
 
+#[inline]
 fn borrow_transitions<'a>(cell: CellPtr) -> &'a TransitionsData {
     // SAFETY: `cell` is a live `ManagedCell<TransitionsData>` while no GC runs.
     unsafe { managed_payload_ref::<TransitionsData>(cell) }
@@ -348,11 +575,12 @@ impl ShapeCell {
                 descriptors: Cell::new(raw_from_opt_cell(Some(desc_root.cell_ptr()))),
                 transitions: Cell::new(RawValue::NULL),
                 flags: Cell::new(ShapeFlags::STABLE),
-                property_count: 0,
+                property_count: Cell::new(0),
                 id: NEXT_SHAPE_ID.fetch_add(1, Ordering::Relaxed),
                 inobject_start,
                 inobject_capacity: Cell::new(inobject_capacity),
                 instance_words: Cell::new(instance_words),
+                transition_count: 0,
                 instance_type,
                 elements_kind,
                 construction_counter: Cell::new(INITIAL_SLACK_COUNT),
@@ -360,19 +588,182 @@ impl ShapeCell {
         )
     }
 
+    /// Allocates a fresh unique dictionary-mode [`ShapeCell`] (`ShapeFlags::DICTIONARY`).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn unique_in(
+        instance_kind: &'static CellKind,
+        instance_type: InstanceType,
+        elements_kind: ElementsKind,
+        inobject_start: u16,
+        inobject_capacity: u16,
+        prototype: Option<CellPtr>,
+        dict_cell: Option<CellPtr>,
+        property_count: u32,
+        heap: &mut Heap,
+    ) -> CellPtr {
+        let proto_root = prototype.map(TempRoot::new);
+        let dict_root = dict_cell.map(TempRoot::new);
+        let instance_words = inobject_start
+            .checked_add(inobject_capacity)
+            .expect("ShapeCell instance_words overflow");
+        heap.alloc_fixed(
+            &SHAPE_CELL_SHAPE,
+            Self {
+                header: CellHeader::new(&SHAPE_CELL_SHAPE),
+                instance_kind,
+                prototype: Cell::new(raw_from_opt_cell(
+                    proto_root.as_ref().map(TempRoot::cell_ptr),
+                )),
+                parent: Cell::new(RawValue::NULL),
+                descriptors: Cell::new(raw_from_opt_cell(
+                    dict_root.as_ref().map(TempRoot::cell_ptr),
+                )),
+                transitions: Cell::new(RawValue::NULL),
+                flags: Cell::new(ShapeFlags::DICTIONARY),
+                property_count: Cell::new(property_count),
+                id: NEXT_SHAPE_ID.fetch_add(1, Ordering::Relaxed),
+                inobject_start,
+                inobject_capacity: Cell::new(inobject_capacity),
+                instance_words: Cell::new(instance_words),
+                transition_count: 0,
+                instance_type,
+                elements_kind,
+                construction_counter: Cell::new(0),
+            },
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn unique_ordinary_in(prototype: Option<CellPtr>, heap: &mut Heap) -> CellPtr {
+        Self::unique_in(
+            &ORDINARY_OBJECT_CELL_KIND,
+            InstanceType::Ordinary,
+            ElementsKind::Empty,
+            ORDINARY_INOBJECT_START_WORDS,
+            ORDINARY_INOBJECT_SLOTS as u16,
+            prototype,
+            None,
+            0,
+            heap,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn unique_native_in(prototype: Option<CellPtr>, heap: &mut Heap) -> CellPtr {
+        Self::unique_in(
+            &NATIVE_OBJECT_CELL_KIND,
+            InstanceType::Boxed,
+            ElementsKind::Empty,
+            NATIVE_INOBJECT_START_WORDS,
+            0,
+            prototype,
+            None,
+            0,
+            heap,
+        )
+    }
+
+    /// Allocates a new dictionary [`ShapeCell`] inheriting `old_shape`'s instance layout and
+    /// prototype (or replacing the prototype when `override_proto` is `Some`), moving
+    /// `dict_cell` onto the new shape and detaching it from `old_shape` if `old_shape` was a
+    /// dictionary shape so weak caches and dead entries never retain stale storage.
+    #[must_use]
+    pub(crate) fn clone_as_new_dictionary_in(
+        old_shape: CellPtr,
+        override_proto: ProtoOverride,
+        dict_cell: Option<CellPtr>,
+        property_count: u32,
+        heap: &mut Heap,
+    ) -> CellPtr {
+        let old_root = TempRoot::new(old_shape);
+        let dict_root = dict_cell.map(TempRoot::new);
+        // SAFETY: `old_shape` is live.
+        let (kind, itype, ekind, start, cap, proto_raw) = {
+            let old = unsafe { Self::from_cell(old_shape) };
+            (
+                old.instance_kind,
+                old.instance_type,
+                old.elements_kind,
+                old.inobject_start,
+                old.inobject_capacity.get(),
+                old.prototype.get(),
+            )
+        };
+        let proto = match override_proto {
+            ProtoOverride::Keep => cell_ptr_from_raw_value(proto_raw),
+            ProtoOverride::Set(p) => p,
+        };
+        let fresh = Self::unique_in(
+            kind,
+            itype,
+            ekind,
+            start,
+            cap,
+            proto,
+            dict_root.as_ref().map(TempRoot::cell_ptr),
+            property_count,
+            heap,
+        );
+        // SAFETY: `old_root` keeps the previous `ShapeCell` live after allocation.
+        let old_live = unsafe { Self::from_cell(old_root.cell_ptr()) };
+        if old_live.is_dictionary() {
+            old_live.descriptors.set(RawValue::NULL);
+        }
+        fresh
+    }
+
     #[inline]
     #[must_use]
+    pub(crate) fn is_dictionary(&self) -> bool {
+        self.flags.get().contains(ShapeFlags::DICTIONARY)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_shared(&self) -> bool {
+        !self.is_dictionary()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_ordinary_kind(&self) -> bool {
+        ptr::eq(self.instance_kind, &raw const ORDINARY_OBJECT_CELL_KIND)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn property_count(&self) -> u32 {
+        self.property_count.get()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn unique_property_count(&self) -> u32 {
+        if self.is_dictionary() {
+            self.property_count.get()
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
     pub(crate) fn instance_byte_size(&self) -> usize {
         usize::from(self.instance_words.get()) * CELL_ALIGN
     }
 
+    #[inline]
     #[must_use]
-    pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<PropertyDetails> {
-        if self.property_count == 0 {
-            return None;
-        }
-        let desc_ptr = cell_ptr_from_raw_value(self.descriptors.get())?;
-        borrow_descriptors(desc_ptr).lookup(key, self.property_count)
+    pub(crate) fn prototype_ptr(&self) -> Option<CellPtr> {
+        cell_ptr_from_raw_value(self.prototype.get())
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn prototype(&self) -> JsPrototype {
+        self.prototype_ptr().map(cell_to_js_object)
     }
 
     #[inline]
@@ -381,30 +772,114 @@ impl ShapeCell {
         cell_ptr_from_raw_value(self.descriptors.get())
     }
 
-    fn lookup_transition(&self, key: &TransitionKey) -> Option<CellPtr> {
-        borrow_transitions(cell_ptr_from_raw_value(self.transitions.get())?).lookup(key)
+    #[inline]
+    pub(crate) fn set_descriptors(&self, owner: CellPtr, raw: RawValue) {
+        debug_assert_eq!(ptr::from_ref(self) as usize, owner.addr());
+        self.descriptors.set(raw);
+        if raw.is_object() {
+            mark_dirty_cell(owner);
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<PropertyDetails> {
+        if self.is_dictionary() || self.property_count.get() == 0 {
+            return None;
+        }
+        let desc_ptr = self.descriptors_ptr()?;
+        borrow_descriptors(desc_ptr).lookup(key, self.property_count.get())
+    }
+
+    #[must_use]
+    pub(crate) fn lookup_slot(&self, key: &PropertyKey) -> Option<Slot> {
+        if self.is_dictionary() {
+            return DictProperties::lookup(self.descriptors_ptr()?, key);
+        }
+        let details = self.lookup(key)?;
+        Some(Slot {
+            index: details.location.logical_index(self.inobject_capacity.get()),
+            attributes: details.attributes,
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn keys(&self) -> Vec<PropertyKey> {
+        if self.is_dictionary() {
+            return self
+                .descriptors_ptr()
+                .map_or_else(Vec::new, DictProperties::keys);
+        }
+        let count = self.property_count.get();
+        if count == 0 {
+            return Vec::new();
+        }
+        self.descriptors_ptr()
+            .map_or_else(Vec::new, |ptr| borrow_descriptors(ptr).keys(count))
+    }
+
+    pub(crate) fn collect_enumerable_string_keys(&self, out: &mut Vec<JsString>) {
+        if self.is_dictionary() {
+            if let Some(dict) = self.descriptors_ptr() {
+                DictProperties::collect_enumerable_string_keys(dict, out);
+            }
+            return;
+        }
+        let count = self.property_count.get();
+        if count == 0 {
+            return;
+        }
+        if let Some(ptr) = self.descriptors_ptr() {
+            borrow_descriptors(ptr).collect_enumerable_string_keys(count, out);
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn has_enumerable_string_key(&self) -> bool {
+        if self.is_dictionary() {
+            return self
+                .descriptors_ptr()
+                .is_some_and(DictProperties::has_enumerable_string_key);
+        }
+        let count = self.property_count.get();
+        if count == 0 {
+            return false;
+        }
+        self.descriptors_ptr()
+            .is_some_and(|ptr| borrow_descriptors(ptr).has_enumerable_string_key(count))
+    }
+
+    fn lookup_property_transition(&self, key: &TransitionKey) -> Option<CellPtr> {
+        borrow_transitions(cell_ptr_from_raw_value(self.transitions.get())?).lookup_property(key)
+    }
+
+    fn lookup_prototype_transition_raw(&self, proto: Option<CellPtr>) -> Option<CellPtr> {
+        borrow_transitions(cell_ptr_from_raw_value(self.transitions.get())?).lookup_prototype(proto)
     }
 
     #[must_use]
     pub(crate) fn transition_add_property_in(
         shape: CellPtr,
         key: PropertyKey,
-        attributes: Attribute,
-        kind: PropertyKind,
+        attributes: SlotAttributes,
         heap: &mut Heap,
     ) -> CellPtr {
-        let trans_key = TransitionKey::AddProperty(key.clone(), attributes, kind);
+        let trans_key = TransitionKey::AddProperty(key.clone(), attributes);
         // SAFETY: `shape` is a live `ShapeCell` and no GC occurs during lookup.
         let p = unsafe { Self::from_cell(shape) };
-        if let Some(hit) = p.lookup_transition(&trans_key) {
+        if let Some(hit) = p.lookup_property_transition(&trans_key) {
             return hit;
         }
-        let count = p.property_count;
+        let count = p.property_count.get();
+        let kind = PropertyKind::from_slot_attributes(attributes);
         let desc = borrow_descriptors(p.descriptors_ptr().expect("ShapeCell descriptors"));
         let entry = DescriptorEntry {
             key,
             details: PropertyDetails {
-                location: desc.next_slot_location(count, p.inobject_capacity.get(), kind),
+                location: DescriptorArrayData::next_slot_location(
+                    count,
+                    p.inobject_capacity.get(),
+                    kind,
+                ),
                 attributes,
                 kind,
                 repr: FieldRepr::None,
@@ -415,11 +890,11 @@ impl ShapeCell {
         let desc_root = if desc.try_append_shared(count, &entry) {
             None
         } else {
-            let mut cloned = desc.entries.borrow()[..count as usize].to_vec();
+            let mut cloned = desc.snapshot_prefix(count);
             cloned.push(entry);
             Some(TempRoot::new(DescriptorArrayData::alloc_in(cloned, heap)))
         };
-        Self::finish_transition_in(
+        Self::finish_property_transition_in(
             &parent_root,
             desc_root.as_ref(),
             count + 1,
@@ -433,30 +908,80 @@ impl ShapeCell {
     pub(crate) fn transition_change_attributes_in(
         shape: CellPtr,
         key: &PropertyKey,
-        attributes: Attribute,
-        kind: PropertyKind,
+        attributes: SlotAttributes,
         heap: &mut Heap,
     ) -> CellPtr {
-        let trans_key = TransitionKey::ChangeAttributes(key.clone(), attributes, kind);
+        let trans_key = TransitionKey::ChangeAttributes(key.clone(), attributes);
         // SAFETY: `shape` is a live `ShapeCell` and no GC occurs during lookup.
         let p = unsafe { Self::from_cell(shape) };
-        if let Some(hit) = p.lookup_transition(&trans_key) {
+        if let Some(hit) = p.lookup_property_transition(&trans_key) {
             return hit;
         }
-        let count = p.property_count;
+        let count = p.property_count.get();
         let desc = borrow_descriptors(p.descriptors_ptr().expect("ShapeCell descriptors"));
-        let mut cloned = desc.entries.borrow()[..count as usize].to_vec();
+        let mut cloned = desc.snapshot_prefix(count);
         let target = cloned
             .iter_mut()
             .find(|entry| &entry.key == key)
             .expect("transition_change_attributes_in requires an existing key");
-        (target.details.attributes, target.details.kind) = (attributes, kind);
+        target.details.attributes = attributes;
+        target.details.kind = PropertyKind::from_slot_attributes(attributes);
         let parent_root = TempRoot::new(shape);
         let desc_root = TempRoot::new(DescriptorArrayData::alloc_in(cloned, heap));
-        Self::finish_transition_in(&parent_root, Some(&desc_root), count, None, trans_key, heap)
+        Self::finish_property_transition_in(
+            &parent_root,
+            Some(&desc_root),
+            count,
+            None,
+            trans_key,
+            heap,
+        )
     }
 
     #[must_use]
+    pub(crate) fn transition_change_prototype_in(
+        shape: CellPtr,
+        prototype: Option<CellPtr>,
+        heap: &mut Heap,
+    ) -> CellPtr {
+        // SAFETY: `shape` is a live `ShapeCell` and no GC occurs during lookup.
+        let p = unsafe { Self::from_cell(shape) };
+        if p.is_dictionary() {
+            let dict = p.descriptors_ptr();
+            let count = p.property_count.get();
+            return Self::clone_as_new_dictionary_in(
+                shape,
+                ProtoOverride::Set(prototype),
+                dict,
+                count,
+                heap,
+            );
+        }
+        if let Some(hit) = p.lookup_prototype_transition_raw(prototype) {
+            return hit;
+        }
+        let parent_root = TempRoot::new(shape);
+        let proto_root = prototype.map(TempRoot::new);
+        let child = Self::alloc_child_shape_in(
+            &parent_root,
+            None,
+            p.property_count.get(),
+            None,
+            ProtoOverride::Set(proto_root.as_ref().map(TempRoot::cell_ptr)),
+            heap,
+        );
+        let child_root = TempRoot::new(child);
+        Self::record_prototype_transition(
+            &parent_root,
+            proto_root.as_ref().map(TempRoot::cell_ptr),
+            &child_root,
+            heap,
+        );
+        child_root.cell_ptr()
+    }
+
+    #[must_use]
+    #[allow(dead_code)]
     pub(crate) fn transition_elements_kind_in(
         shape: CellPtr,
         elements_kind: ElementsKind,
@@ -468,12 +993,12 @@ impl ShapeCell {
         if p.elements_kind == elements_kind {
             return shape;
         }
-        if let Some(hit) = p.lookup_transition(&trans_key) {
+        if let Some(hit) = p.lookup_property_transition(&trans_key) {
             return hit;
         }
-        let count = p.property_count;
+        let count = p.property_count.get();
         let parent_root = TempRoot::new(shape);
-        Self::finish_transition_in(
+        Self::finish_property_transition_in(
             &parent_root,
             None,
             count,
@@ -483,12 +1008,12 @@ impl ShapeCell {
         )
     }
 
-    fn finish_transition_in(
+    fn alloc_child_shape_in(
         parent_root: &TempRoot,
         new_desc: Option<&TempRoot>,
         property_count: u32,
         new_elements_kind: Option<ElementsKind>,
-        trans_key: TransitionKey,
+        new_prototype: ProtoOverride,
         heap: &mut Heap,
     ) -> CellPtr {
         let parent_ptr = parent_root.cell_ptr();
@@ -498,37 +1023,70 @@ impl ShapeCell {
             || p.descriptors.get(),
             |r| raw_from_opt_cell(Some(r.cell_ptr())),
         );
-        let child = heap.alloc_fixed(
+        let proto_raw = match new_prototype {
+            ProtoOverride::Keep => p.prototype.get(),
+            ProtoOverride::Set(proto) => raw_from_opt_cell(proto),
+        };
+        heap.alloc_fixed(
             &SHAPE_CELL_SHAPE,
             Self {
                 header: CellHeader::new(&SHAPE_CELL_SHAPE),
                 instance_kind: p.instance_kind,
-                prototype: Cell::new(p.prototype.get()),
+                prototype: Cell::new(proto_raw),
                 parent: Cell::new(raw_from_opt_cell(Some(parent_ptr))),
                 descriptors: Cell::new(desc_raw),
                 transitions: Cell::new(RawValue::NULL),
                 flags: Cell::new(p.flags.get().union(ShapeFlags::STABLE)),
-                property_count,
+                property_count: Cell::new(property_count),
                 id: NEXT_SHAPE_ID.fetch_add(1, Ordering::Relaxed),
                 inobject_start: p.inobject_start,
                 inobject_capacity: Cell::new(p.inobject_capacity.get()),
                 instance_words: Cell::new(p.instance_words.get()),
+                transition_count: p.transition_count.saturating_add(1),
                 instance_type: p.instance_type,
                 elements_kind: new_elements_kind.unwrap_or(p.elements_kind),
                 construction_counter: Cell::new(0),
             },
+        )
+    }
+
+    fn finish_property_transition_in(
+        parent_root: &TempRoot,
+        new_desc: Option<&TempRoot>,
+        property_count: u32,
+        new_elements_kind: Option<ElementsKind>,
+        trans_key: TransitionKey,
+        heap: &mut Heap,
+    ) -> CellPtr {
+        let child = Self::alloc_child_shape_in(
+            parent_root,
+            new_desc,
+            property_count,
+            new_elements_kind,
+            ProtoOverride::Keep,
+            heap,
         );
         let child_root = TempRoot::new(child);
-        Self::record_transition(parent_root, &child_root, trans_key, heap);
+        let trans_cell = Self::ensure_transitions_in(parent_root, heap);
+        borrow_transitions(trans_cell).insert_property(trans_key, child_root.cell_ptr());
         child_root.cell_ptr()
     }
 
-    fn record_transition(
+    fn record_prototype_transition(
         parent_root: &TempRoot,
+        proto: Option<CellPtr>,
         child_root: &TempRoot,
-        trans_key: TransitionKey,
         heap: &mut Heap,
     ) {
+        let proto_root = proto.map(TempRoot::new);
+        let trans_cell = Self::ensure_transitions_in(parent_root, heap);
+        borrow_transitions(trans_cell).insert_prototype(
+            proto_root.as_ref().map(TempRoot::cell_ptr),
+            child_root.cell_ptr(),
+        );
+    }
+
+    fn ensure_transitions_in(parent_root: &TempRoot, heap: &mut Heap) -> CellPtr {
         let parent_ptr = parent_root.cell_ptr();
         // SAFETY: `parent_root` keeps the parent `ShapeCell` live and non-forwarded.
         let parent = unsafe { Self::from_cell(parent_ptr) };
@@ -536,480 +1094,48 @@ impl ShapeCell {
             .flags
             .set(parent.flags.get().difference(ShapeFlags::STABLE));
         if let Some(trans_ptr) = cell_ptr_from_raw_value(parent.transitions.get()) {
-            borrow_transitions(trans_ptr).insert(trans_key, child_root.cell_ptr());
-            return;
+            return trans_ptr;
         }
-        let trans_cell = TransitionsData::alloc_single_in(trans_key, child_root.cell_ptr(), heap);
+        let trans_cell = TransitionsData::alloc_in(heap);
         let live_parent = parent_root.cell_ptr();
         // SAFETY: `parent_root` tracks the relocated parent `ShapeCell` after allocation.
         unsafe { Self::from_cell(live_parent) }
             .transitions
             .set(raw_from_opt_cell(Some(trans_cell)));
         mark_dirty_cell(live_parent);
+        trans_cell
+    }
+
+    #[cfg(test)]
+    pub(crate) fn property_transitions_count(&self) -> (usize, u8) {
+        let Some(ptr) = cell_ptr_from_raw_value(self.transitions.get()) else {
+            return (0, 0);
+        };
+        let inner = borrow_transitions(ptr).0.borrow();
+        inner
+            .properties
+            .as_ref()
+            .map_or((0, 0), |p| (p.map.len(), p.insertions_since_prune))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prototype_transitions_count(&self) -> (usize, u8) {
+        let Some(ptr) = cell_ptr_from_raw_value(self.transitions.get()) else {
+            return (0, 0);
+        };
+        let inner = borrow_transitions(ptr).0.borrow();
+        inner
+            .prototypes
+            .as_ref()
+            .map_or((0, 0), |p| (p.entry_count(), p.insertions_since_prune))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup_prototype_transition(&self, proto: Option<CellPtr>) -> Option<CellPtr> {
+        self.lookup_prototype_transition_raw(proto)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use core::slice;
-
-    use boa_heap::{
-        CellKind, CellPtr, CellRef, Heap, SizeRule, Trace, Visitor, cell_ptr_from_raw_value,
-        raw_value_slot_ref, untyped_cell_type_id,
-    };
-    use boa_jit_abi::{ElementsKind, INOBJECT_SLOTS_OFFSET, InstanceType, ObjectFlags};
-
-    use super::*;
-    use crate::heap::TracedValue;
-    use crate::object::header::ObjectHeader;
-    use crate::object::slots::SlotArray;
-    use crate::{Context, JsBigInt, JsString, js_string};
-
-    const INOBJ_START_WORDS: u16 = 4;
-    const INOBJ_SLOTS: u16 = 4;
-
-    fn ordinary_v2_size(cell: CellRef<'_>) -> usize {
-        let shape = cell.heap_shape().expect("heap shape");
-        // SAFETY: `shape` is a live (or evacuated) `ShapeCell`.
-        unsafe { ShapeCell::from_cell(shape) }.instance_byte_size()
-    }
-
-    unsafe fn inobject_slots<'a>(cell: CellPtr, count: usize) -> &'a [TracedValue] {
-        // SAFETY: `cell` holds `count` initialized `TracedValue` slots at 8-byte-aligned offset 32.
-        #[allow(clippy::cast_ptr_alignment)]
-        unsafe {
-            slice::from_raw_parts(
-                cell.as_ptr()
-                    .add(INOBJECT_SLOTS_OFFSET)
-                    .cast::<TracedValue>(),
-                count,
-            )
-        }
-    }
-
-    fn ordinary_v2_trace(cell: CellRef<'_>, visitor: &mut Visitor) {
-        let ptr = cell.cell_ptr();
-        let shape = cell.heap_shape().expect("heap shape");
-        // SAFETY: `ptr` and `shape` are live during STW GC trace.
-        let cap = usize::from(
-            unsafe { ShapeCell::from_cell(shape) }
-                .inobject_capacity
-                .get(),
-        );
-        // SAFETY: `ptr` begins with an initialized `ObjectHeader`.
-        unsafe { ObjectHeader::from_cell(ptr) }.trace(visitor);
-        // SAFETY: `ptr` holds `cap` initialized in-object slots at offset 32.
-        for slot in unsafe { inobject_slots(ptr, cap) } {
-            slot.trace(visitor);
-        }
-    }
-
-    fn ordinary_v2_finalize(cell: CellRef<'_>) {
-        let ptr = cell.cell_ptr();
-        let shape = cell.heap_shape().expect("heap shape");
-        // SAFETY: `shape` remains readable during finalization before sweep.
-        let cap = usize::from(
-            unsafe { ShapeCell::from_cell(shape) }
-                .inobject_capacity
-                .get(),
-        );
-        // SAFETY: Releases external RC leaves in `0..cap`.
-        for slot in unsafe { inobject_slots(ptr, cap) } {
-            slot.clear();
-        }
-    }
-
-    static ORDINARY_V2_KIND: CellKind = CellKind {
-        name: "TestOrdinaryObject64",
-        size: SizeRule::Dynamic(ordinary_v2_size),
-        trace: ordinary_v2_trace,
-        finalize: Some(ordinary_v2_finalize),
-        type_id: untyped_cell_type_id,
-    };
-
-    fn alloc_ordinary_64(shape: CellPtr, empty_slots: SlotArray, heap: &mut Heap) -> CellPtr {
-        heap.alloc_heap_shaped_raw(shape, 64, |base| {
-            // SAFETY: `base` is 8-byte aligned and writable for 64 bytes.
-            #[allow(clippy::cast_ptr_alignment)]
-            unsafe {
-                ObjectHeader::init_fields_raw(
-                    base,
-                    empty_slots.to_raw_value(),
-                    RawValue::NULL,
-                    ObjectFlags::EMPTY,
-                );
-                let inobj = base.add(INOBJECT_SLOTS_OFFSET).cast::<TracedValue>();
-                for i in 0..usize::from(INOBJ_SLOTS) {
-                    inobj.add(i).write(TracedValue::undefined());
-                }
-            }
-        })
-    }
-
-    fn set_named_property(
-        obj_root: &Cell<RawValue>,
-        key: &PropertyKey,
-        val: TracedValue,
-        heap: &mut Heap,
-    ) -> PropertyDetails {
-        let obj = cell_ptr_from_raw_value(obj_root.get()).expect("live obj");
-        // SAFETY: `obj` is a live 64B `TestOrdinaryObject`.
-        let shape_ptr = unsafe { ObjectHeader::from_cell(obj) }.shape_ptr();
-        let new_shape = ShapeCell::transition_add_property_in(
-            shape_ptr,
-            key.clone(),
-            Attribute::all(),
-            PropertyKind::Data,
-            heap,
-        );
-        let obj = cell_ptr_from_raw_value(obj_root.get()).expect("live obj");
-        // SAFETY: `new_shape` and `obj` are live.
-        let details = unsafe { ShapeCell::from_cell(new_shape) }
-            .lookup(key)
-            .expect("newly added key");
-        // SAFETY: `obj` is live; `set_shape` triggers write barrier.
-        let hdr = unsafe { ObjectHeader::from_cell(obj) };
-        hdr.set_shape(obj, new_shape);
-        match details.location {
-            SlotLocation::InObject(idx) => {
-                let is_obj = val.is_object();
-                // SAFETY: `idx < INOBJ_SLOTS`.
-                let slots = unsafe { inobject_slots(obj, usize::from(INOBJ_SLOTS)) };
-                drop(slots[usize::from(idx)].replace(val));
-                if is_obj {
-                    mark_dirty_cell(obj);
-                }
-            }
-            SlotLocation::OutOfObject(idx) => {
-                let cur = SlotArray::from_raw_value(hdr.slots_raw()).expect("SlotArray");
-                if idx >= cur.capacity() {
-                    let grown = SlotArray::grow_in(cur, idx + 1, heap);
-                    let live_obj = cell_ptr_from_raw_value(obj_root.get()).expect("obj");
-                    // SAFETY: `live_obj` is live; `set_slots` triggers write barrier.
-                    unsafe { ObjectHeader::from_cell(live_obj) }
-                        .set_slots(live_obj, grown.to_raw_value());
-                    grown.set(idx, val);
-                } else {
-                    cur.set(idx, val);
-                }
-            }
-        }
-        details
-    }
-
-    fn get_named_property(obj: CellPtr, key: &PropertyKey) -> Option<TracedValue> {
-        // SAFETY: `obj` and its `ShapeCell` are live.
-        let hdr = unsafe { ObjectHeader::from_cell(obj) };
-        // SAFETY: `hdr.shape_ptr()` is a live `ShapeCell`.
-        let details = unsafe { ShapeCell::from_cell(hdr.shape_ptr()) }.lookup(key)?;
-        match details.location {
-            SlotLocation::InObject(idx) => {
-                // SAFETY: `idx < INOBJ_SLOTS`.
-                let slots = unsafe { inobject_slots(obj, usize::from(INOBJ_SLOTS)) };
-                Some(slots[usize::from(idx)].clone())
-            }
-            SlotLocation::OutOfObject(idx) => {
-                Some(SlotArray::from_raw_value(hdr.slots_raw())?.get(idx))
-            }
-        }
-    }
-
-    fn run_moving_gc_rounds(
-        context: &mut Context,
-        obj1_slot: &Cell<RawValue>,
-        obj2_slot: &Cell<RawValue>,
-    ) {
-        for round in 0..4u32 {
-            let prev1 = cell_ptr_from_raw_value(obj1_slot.get()).expect("prev1");
-            let prev2 = cell_ptr_from_raw_value(obj2_slot.get()).expect("prev2");
-            // SAFETY: `prev1` is live before GC.
-            let prev_shape = unsafe { ObjectHeader::from_cell(prev1) }.shape_ptr();
-            let mut rv = Visitor::new();
-            rv.visit_raw_value_slot(raw_value_slot_ref(obj1_slot));
-            rv.visit_raw_value_slot(raw_value_slot_ref(obj2_slot));
-            context.trace_heap_roots(&mut rv);
-            if round % 2 == 0 {
-                context.heap_mut().collect_minor_with_roots_visitor(&rv);
-            } else {
-                context.heap_mut().collect_with_roots_visitor(&rv);
-                let now1 = cell_ptr_from_raw_value(obj1_slot.get()).expect("now1");
-                let now2 = cell_ptr_from_raw_value(obj2_slot.get()).expect("now2");
-                // SAFETY: `now1` is live right after full moving GC.
-                let now_shape = unsafe { ObjectHeader::from_cell(now1) }.shape_ptr();
-                assert_ne!(now1, prev1);
-                assert_ne!(now2, prev2);
-                assert_ne!(now_shape, prev_shape);
-            }
-            assert!(context.heap().verify_with_visitor(&rv).is_ok());
-        }
-    }
-
-    fn verify_eight_properties_after_gc(
-        context: &Context,
-        obj1: CellPtr,
-        obj2: CellPtr,
-        keys: &[PropertyKey],
-        str_val: &JsString,
-        big_val: &JsBigInt,
-    ) {
-        // SAFETY: Both objects are live and share the exact same relocated `ShapeCell`.
-        assert_eq!(
-            unsafe { ObjectHeader::from_cell(obj1) }.shape_ptr(),
-            unsafe { ObjectHeader::from_cell(obj2) }.shape_ptr()
-        );
-        assert_eq!(
-            get_named_property(obj1, &keys[0]).and_then(|v| v.as_i32()),
-            Some(10)
-        );
-        assert_eq!(
-            get_named_property(obj1, &keys[1]).and_then(|v| v.as_f64()),
-            Some(2.5)
-        );
-        assert_eq!(
-            get_named_property(obj1, &keys[2]).and_then(|v| v.as_string()),
-            Some(str_val.clone())
-        );
-        let child_in = get_named_property(obj1, &keys[3])
-            .and_then(|v| v.as_cell_ptr())
-            .expect("in");
-        assert!(context.heap().is_live(child_in));
-        assert_eq!(
-            get_named_property(obj1, &keys[4]).and_then(|v| v.as_bool()),
-            Some(true)
-        );
-        assert_eq!(
-            get_named_property(obj1, &keys[5]).and_then(|v| v.as_bigint()),
-            Some(big_val.clone())
-        );
-        let child_out = get_named_property(obj1, &keys[6])
-            .and_then(|v| v.as_cell_ptr())
-            .expect("out");
-        assert!(context.heap().is_live(child_out));
-        assert_eq!(
-            get_named_property(obj1, &keys[7]).and_then(|v| v.as_i32()),
-            Some(-77)
-        );
-        for (i, key) in keys.iter().enumerate() {
-            assert_eq!(
-                get_named_property(obj2, key).and_then(|v| v.as_i32()),
-                Some(i32::try_from(i).expect("i32"))
-            );
-        }
-    }
-
-    #[test]
-    fn ordinary_object_64b_eight_properties_and_moving_generational_gc() {
-        let mut context = Context::default();
-        context.heap_mut().set_generational(true);
-        context.heap_mut().set_move_all(true);
-        context.heap_mut().set_verify_on_gc(true);
-
-        let empty_slots = context.empty_slot_array;
-        let root_shape = ShapeCell::root_in(
-            &ORDINARY_V2_KIND,
-            InstanceType::Ordinary,
-            ElementsKind::Empty,
-            INOBJ_START_WORDS,
-            INOBJ_SLOTS,
-            None,
-            context.heap_mut(),
-        );
-        let obj1_slot = Cell::new(
-            alloc_ordinary_64(root_shape, empty_slots, context.heap_mut())
-                .to_raw_value()
-                .expect("obj1"),
-        );
-        let obj2_slot = Cell::new(
-            alloc_ordinary_64(root_shape, empty_slots, context.heap_mut())
-                .to_raw_value()
-                .expect("obj2"),
-        );
-        let child_in = context.heap_mut().alloc_managed_raw(111u64);
-        let child_out_slot = Cell::new(
-            context
-                .heap_mut()
-                .alloc_managed_raw(222u64)
-                .to_raw_value()
-                .expect("child_out"),
-        );
-        let keys: Vec<PropertyKey> = (0..8)
-            .map(|i| PropertyKey::from(JsString::from(format!("prop_{i}"))))
-            .collect();
-        let str_val = js_string!("v2_shape_string_leaf_value");
-        let big_val = JsBigInt::from(987_654_321_i64);
-
-        let in_vals = [
-            TracedValue::from_i32(10),
-            TracedValue::from_f64(2.5),
-            TracedValue::from_string(str_val.clone()),
-            TracedValue::from_cell_ptr(child_in),
-        ];
-        for (i, val) in in_vals.into_iter().enumerate() {
-            let d = set_named_property(&obj1_slot, &keys[i], val, context.heap_mut());
-            assert_eq!(
-                d.location,
-                SlotLocation::InObject(u16::try_from(i).expect("u16"))
-            );
-        }
-
-        let mut rv = Visitor::new();
-        for s in [&obj1_slot, &obj2_slot, &child_out_slot] {
-            rv.visit_raw_value_slot(raw_value_slot_ref(s));
-        }
-        context.trace_heap_roots(&mut rv);
-        context.heap_mut().collect_minor_with_roots_visitor(&rv);
-        let obj1_old = cell_ptr_from_raw_value(obj1_slot.get()).expect("obj1 old");
-        assert!(context.heap().is_old(obj1_old));
-        // SAFETY: `obj1_old` is live.
-        assert_eq!(
-            unsafe { ObjectHeader::from_cell(obj1_old) }.slots_ptr(),
-            Some(empty_slots.cell_ptr())
-        );
-
-        let live_out = cell_ptr_from_raw_value(child_out_slot.get()).expect("child_out");
-        let out_vals = [
-            TracedValue::from_bool(true),
-            TracedValue::from_bigint(big_val.clone()),
-            TracedValue::from_cell_ptr(live_out),
-            TracedValue::from_i32(-77),
-        ];
-        for (i, val) in out_vals.into_iter().enumerate() {
-            let d = set_named_property(&obj1_slot, &keys[4 + i], val, context.heap_mut());
-            assert_eq!(
-                d.location,
-                SlotLocation::OutOfObject(u32::try_from(i).expect("u32"))
-            );
-        }
-        for (i, key) in keys.iter().enumerate() {
-            let v = TracedValue::from_i32(i32::try_from(i).expect("i32"));
-            let _ = set_named_property(&obj2_slot, key, v, context.heap_mut());
-        }
-
-        run_moving_gc_rounds(&mut context, &obj1_slot, &obj2_slot);
-        let obj1_after = cell_ptr_from_raw_value(obj1_slot.get()).expect("obj1");
-        let obj2_after = cell_ptr_from_raw_value(obj2_slot.get()).expect("obj2");
-        verify_eight_properties_after_gc(
-            &context, obj1_after, obj2_after, &keys, &str_val, &big_val,
-        );
-        context.collect_heap();
-        assert!(context.verify_heap().is_ok());
-    }
-
-    #[test]
-    fn shape_prefix_sharing_lazy_hash_transitions_and_weak_gc() {
-        let mut heap = Heap::new();
-        heap.set_generational(true);
-        heap.set_move_all(true);
-        heap.set_verify_on_gc(true);
-
-        let root = ShapeCell::root_in(
-            &ORDINARY_V2_KIND,
-            InstanceType::Ordinary,
-            ElementsKind::Empty,
-            INOBJ_START_WORDS,
-            INOBJ_SLOTS,
-            None,
-            &mut heap,
-        );
-        let keys: Vec<PropertyKey> = (0..12)
-            .map(|i| PropertyKey::from(JsString::from(format!("k_{i}"))))
-            .collect();
-        let mut chain = vec![root];
-        for key in &keys {
-            let prev = *chain.last().expect("non-empty");
-            chain.push(ShapeCell::transition_add_property_in(
-                prev,
-                key.clone(),
-                Attribute::all(),
-                PropertyKind::Data,
-                &mut heap,
-            ));
-        }
-
-        let (mid, tip) = (chain[4], chain[12]);
-        // SAFETY: All shapes are live; linear chain shares one DescriptorArrayCell by prefix.
-        let mid_desc = unsafe {
-            let (m, t) = (ShapeCell::from_cell(mid), ShapeCell::from_cell(tip));
-            assert_eq!(m.descriptors_ptr(), t.descriptors_ptr());
-            for (i, key) in keys.iter().enumerate() {
-                assert!(t.lookup(key).is_some());
-                assert_eq!(m.lookup(key).is_some(), i < 4);
-            }
-            m.descriptors_ptr()
-        };
-
-        let branch_key = PropertyKey::from(js_string!("branch_only"));
-        let branch = ShapeCell::transition_add_property_in(
-            mid,
-            branch_key.clone(),
-            Attribute::all(),
-            PropertyKind::Data,
-            &mut heap,
-        );
-        // SAFETY: `branch` cloned the 4-entry prefix into a fresh DescriptorArrayCell.
-        unsafe {
-            let b = ShapeCell::from_cell(branch);
-            assert_ne!(b.descriptors_ptr(), mid_desc);
-            assert!(b.lookup(&branch_key).is_some() && b.lookup(&keys[4]).is_none());
-        }
-
-        let ro_k0 = ShapeCell::transition_change_attributes_in(
-            mid,
-            &keys[0],
-            Attribute::READONLY | Attribute::ENUMERABLE,
-            PropertyKind::Data,
-            &mut heap,
-        );
-        assert_eq!(
-            ShapeCell::transition_change_attributes_in(
-                mid,
-                &keys[0],
-                Attribute::READONLY | Attribute::ENUMERABLE,
-                PropertyKind::Data,
-                &mut heap,
-            ),
-            ro_k0
-        );
-        // SAFETY: `mid` retains WRITABLE while `ro_k0` is read-only.
-        unsafe {
-            assert!(
-                ShapeCell::from_cell(mid)
-                    .lookup(&keys[0])
-                    .expect("k0")
-                    .attributes
-                    .writable()
-            );
-            assert!(
-                !ShapeCell::from_cell(ro_k0)
-                    .lookup(&keys[0])
-                    .expect("k0")
-                    .attributes
-                    .writable()
-            );
-        }
-
-        let packed =
-            ShapeCell::transition_elements_kind_in(mid, ElementsKind::PackedInt32, &mut heap);
-        assert_eq!(
-            ShapeCell::transition_elements_kind_in(mid, ElementsKind::PackedInt32, &mut heap),
-            packed
-        );
-
-        let mid_root = Cell::new(mid.to_raw_value().expect("mid raw"));
-        let mut rv = Visitor::new();
-        rv.visit_raw_value_slot(raw_value_slot_ref(&mid_root));
-        heap.collect_with_roots_visitor(&rv);
-
-        assert!(!heap.is_live(branch) && !heap.is_live(ro_k0));
-        let relocated_mid = cell_ptr_from_raw_value(mid_root.get()).expect("relocated mid");
-        assert_ne!(relocated_mid, mid);
-        let recreated = ShapeCell::transition_add_property_in(
-            relocated_mid,
-            branch_key,
-            Attribute::all(),
-            PropertyKind::Data,
-            &mut heap,
-        );
-        assert!(heap.is_live(recreated) && heap.verify_with_visitor(&rv).is_ok());
-    }
-}
+#[path = "v2_tests.rs"]
+mod tests;

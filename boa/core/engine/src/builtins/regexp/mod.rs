@@ -2459,12 +2459,8 @@ const FLAG_GETTERS: [NativeFunctionPointer; 8] = [
     RegExp::get_sticky,
 ];
 #[inline]
-fn is_native_fn(
-    val: &crate::heap::HeapVal,
-    expected: NativeFunctionPointer,
-    realm: &Realm,
-) -> bool {
-    let Some(obj) = val.as_heap_object() else {
+fn is_native_fn(val: &JsValue, expected: NativeFunctionPointer, realm: &Realm) -> bool {
+    let Some(obj) = val.as_object() else {
         return false;
     };
     let Some(native) = obj.downcast_ref::<NativeFunctionObject>() else {
@@ -2507,7 +2503,7 @@ fn resolve_proto_slots(proto: &JsObject) -> Option<ProtoFastSlots> {
         *slot_out = slot.index;
     }
     Some(ProtoFastSlots {
-        proto_addr: std::ptr::from_ref(proto.as_ref()) as usize,
+        proto_addr: proto.cell_ptr().addr(),
         shape_addr: shape.to_addr_usize(),
         unique_count: shape.unique_property_count(),
         exec_slot: exec_slot.index,
@@ -2523,9 +2519,9 @@ fn proto_is_untouched(mode: ProtoCheck, context: &Context) -> bool {
         return false;
     };
     let props = proto_ref.properties();
-    let proto_addr = std::ptr::from_ref(proto.as_ref()) as usize;
-    let shape_addr = props.shape.to_addr_usize();
-    let unique_count = props.shape.unique_property_count();
+    let proto_addr = proto.cell_ptr().addr();
+    let shape_addr = props.shape().to_addr_usize();
+    let unique_count = props.shape().unique_property_count();
 
     let cached = PROTO_SLOTS.with_borrow(|slots| {
         slots
@@ -2551,39 +2547,40 @@ fn proto_is_untouched(mode: ProtoCheck, context: &Context) -> bool {
         let Ok(proto_ref2) = proto.try_borrow() else {
             return false;
         };
-        let storage = &proto_ref2.properties().storage;
-        return check_proto_storage(storage, resolved, mode, realm);
+        return check_proto_storage(proto_ref2.properties(), resolved, mode, realm);
     };
-    check_proto_storage(&props.storage, slots, mode, realm)
+    check_proto_storage(props, slots, mode, realm)
 }
 #[inline]
 fn check_proto_storage(
-    storage: &[crate::heap::HeapVal],
+    props: crate::object::PropertiesView<'_>,
     slots: ProtoFastSlots,
     mode: ProtoCheck,
     realm: &Realm,
 ) -> bool {
     let check_exec = matches!(mode, ProtoCheck::ExecOnly | ProtoCheck::Full);
     let check_flags = matches!(mode, ProtoCheck::FlagsOnly | ProtoCheck::Full);
+    let count = props.slot_count() as u32;
     if check_exec
-        && !storage
-            .get(slots.exec_slot as usize)
-            .is_some_and(|v| is_native_fn(v, RegExp::exec, realm))
+        && (slots.exec_slot >= count
+            || !is_native_fn(&props.get_slot_value(slots.exec_slot), RegExp::exec, realm))
     {
         return false;
     }
     if check_flags {
         if matches!(mode, ProtoCheck::Full)
-            && !storage
-                .get(slots.flags_slot as usize)
-                .is_some_and(|v| is_native_fn(v, RegExp::get_flags, realm))
+            && (slots.flags_slot >= count
+                || !is_native_fn(
+                    &props.get_slot_accessor(slots.flags_slot, false),
+                    RegExp::get_flags,
+                    realm,
+                ))
         {
             return false;
         }
         for (slot_idx, expected) in slots.flag_slots.into_iter().zip(FLAG_GETTERS) {
-            if !storage
-                .get(slot_idx as usize)
-                .is_some_and(|v| is_native_fn(v, expected, realm))
+            if slot_idx >= count
+                || !is_native_fn(&props.get_slot_accessor(slot_idx, false), expected, realm)
             {
                 return false;
             }
@@ -2630,7 +2627,7 @@ fn fast_regexp_for_exec(
         if !shape.is_shared() || shape.to_addr_usize() != template_shape.to_addr_usize() {
             return None;
         }
-        rx_ref.properties().storage.first()?.as_i32()?.max(0) as usize
+        rx_ref.properties().get_slot_value(0).as_i32()?.max(0) as usize
     };
     if !proto_is_untouched(mode, context) {
         return None;
@@ -2640,8 +2637,9 @@ fn fast_regexp_for_exec(
 }
 #[inline]
 fn write_fast_last_index(rx: &JsObject, value: usize) {
-    let mut rx_mut = rx.borrow_mut();
-    rx_mut.properties_mut().storage[0] = crate::heap::HeapVal::from_js_value(JsValue::new(value));
+    rx.borrow_mut()
+        .properties_mut()
+        .set_slot_value(0, JsValue::new(value));
 }
 #[inline]
 fn sorted_flags_string(flags: RegExpFlags) -> JsString {

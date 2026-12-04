@@ -26,8 +26,8 @@ pub use boa_heap::{
     raw_weak_from_cell, trace_cell,
 };
 pub use facade::{FacadeObject, FacadeValue};
+pub(crate) use slots::RootedBox;
 pub use slots::{HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakObj};
-pub(crate) use slots::{RootedBox, gc_collection_epoch};
 pub use traced::TracedValue;
 
 use crate::context::Context;
@@ -137,6 +137,7 @@ impl Context {
     pub fn trace_heap_roots(&self, visitor: &mut Visitor) {
         self.vm.trace_heap_roots(visitor);
         Trace::trace(&self.root_shape, visitor);
+        Trace::trace(&self.private_elements, visitor);
     }
 
     /// Runs an automatic generational (minor or full) garbage collection on [`Context::heap`]
@@ -147,6 +148,7 @@ impl Context {
         let mut visitor = Visitor::new();
         self.vm.trace_heap_roots(&mut visitor);
         Trace::trace(&self.root_shape, &mut visitor);
+        Trace::trace(&self.private_elements, &mut visitor);
         let kind = self.heap.collect_recommended_with_roots_visitor(&visitor);
         self.process_pending_finalizations();
         kind
@@ -161,6 +163,7 @@ impl Context {
         let mut visitor = Visitor::new();
         self.vm.trace_heap_roots(&mut visitor);
         Trace::trace(&self.root_shape, &mut visitor);
+        Trace::trace(&self.private_elements, &mut visitor);
         self.heap.collect_with_roots_visitor(&visitor);
         self.process_pending_finalizations();
     }

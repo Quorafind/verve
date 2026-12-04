@@ -164,10 +164,8 @@ impl BufferObject {
     #[must_use]
     pub(crate) fn as_buffer(&self) -> BufferRef<Ref<'_, ArrayBuffer>, Ref<'_, SharedArrayBuffer>> {
         match self {
-            Self::Buffer(buf) => BufferRef::Buffer(Ref::map(buf.borrow(), |o| o.data())),
-            Self::SharedBuffer(buf) => {
-                BufferRef::SharedBuffer(Ref::map(buf.borrow(), |o| o.data()))
-            }
+            Self::Buffer(buf) => BufferRef::Buffer(buf.borrow_data()),
+            Self::SharedBuffer(buf) => BufferRef::SharedBuffer(buf.borrow_data()),
         }
     }
 
@@ -178,12 +176,8 @@ impl BufferObject {
         &self,
     ) -> BufferRefMut<RefMut<'_, ArrayBuffer>, RefMut<'_, SharedArrayBuffer>> {
         match self {
-            Self::Buffer(buf) => {
-                BufferRefMut::Buffer(RefMut::map(buf.borrow_mut(), |o| o.data_mut()))
-            }
-            Self::SharedBuffer(buf) => {
-                BufferRefMut::SharedBuffer(RefMut::map(buf.borrow_mut(), |o| o.data_mut()))
-            }
+            Self::Buffer(buf) => BufferRefMut::Buffer(buf.borrow_data_mut()),
+            Self::SharedBuffer(buf) => BufferRefMut::SharedBuffer(buf.borrow_data_mut()),
         }
     }
 

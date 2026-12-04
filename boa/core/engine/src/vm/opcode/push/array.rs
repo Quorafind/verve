@@ -55,12 +55,15 @@ impl PushValueToArray {
         // Fast path: push directly to dense indexed storage.
         {
             let mut o_mut = o.borrow_mut();
-            let len = o_mut.properties().storage[0].as_i32();
+            let len = o_mut.properties().get_slot_value(0).as_i32();
             if let Some(len) = len
-                && o_mut.properties_mut().indexed_properties.push_dense(&value)
+                && o_mut
+                    .properties_mut()
+                    .push_dense_in(&value, &mut context.heap)
             {
-                o_mut.properties_mut().storage[0] =
-                    crate::heap::HeapVal::from_js_value(JsValue::new(len + 1));
+                o_mut
+                    .properties_mut()
+                    .set_slot_value(0, JsValue::new(len + 1));
                 return Ok(());
             }
         }
@@ -99,8 +102,7 @@ impl PushElisionToArray {
         o.set(StaticJsStrings::LENGTH, len + 1, true, context)?;
         o.borrow_mut()
             .properties_mut()
-            .indexed_properties
-            .transform_to_sparse();
+            .transform_to_sparse_in(&mut context.heap);
         Ok(())
     }
 }

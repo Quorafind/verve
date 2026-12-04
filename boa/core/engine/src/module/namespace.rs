@@ -8,7 +8,7 @@ use boa_heap::Trace;
 use crate::heap::HeapVal;
 use crate::object::internal_methods::immutable_prototype::immutable_prototype_exotic_set_prototype_of;
 use crate::object::internal_methods::{
-    InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+    InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS_BASE,
     ordinary_define_own_property, ordinary_delete, ordinary_get, ordinary_get_own_property,
     ordinary_has_property, ordinary_own_property_keys, ordinary_try_get,
 };
@@ -48,7 +48,7 @@ impl JsData for ModuleNamespace {
             __set__: module_namespace_exotic_set,
             __delete__: module_namespace_exotic_delete,
             __own_property_keys__: module_namespace_exotic_own_property_keys,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         &METHODS

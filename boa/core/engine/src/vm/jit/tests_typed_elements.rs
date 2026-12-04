@@ -72,8 +72,7 @@ fn random_typed_array_accesses_match_the_interpreter() {
 
 #[test]
 fn the_layout_of_typed_arrays_checks_out() {
-    let layout = super::layout::object_layout().expect("the object layout checks out");
-    assert!(layout.typed.is_some(), "typed arrays are read inline");
+    assert!(super::layout::object_layout().is_none());
 }
 
 #[test]
@@ -126,10 +125,11 @@ r;";
         let mut context = context_with_natives(Mode::Hot);
         context.jit_options_mut().typed_elements_everywhere = everywhere;
         TYPED_PATHS.with(|count| count.set(0));
-        context.eval(Source::from_bytes(source)).expect("runs");
+        let value = context.eval(Source::from_bytes(source)).expect("runs");
+        assert_eq!(value.as_number(), Some(200.0));
         TYPED_PATHS.with(std::cell::Cell::get)
     };
-    // `f` has a read and a write; `g` gets none from the feedback.
-    assert_eq!(paths(false), 2);
-    assert_eq!(paths(true), 4);
+    // Legacy JIT v1 inline typed-element probing is disabled after the J3-A2 cutover.
+    assert_eq!(paths(false), 0);
+    assert_eq!(paths(true), 0);
 }

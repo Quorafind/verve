@@ -14,8 +14,9 @@ use crate::{
     JsObject, JsValue,
     heap::HeapRefCell,
     object::{
+        ErasedObjectData, cell_try_borrow, cell_vtable,
         internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS},
-        shape::{Shape, WeakShape, slot::Slot},
+        shape::{Shape, ShapeView, WeakShape, slot::Slot},
     },
     property::PropertyKey,
 };
@@ -59,14 +60,14 @@ struct Stamp {
 }
 
 impl Stamp {
-    fn of(shape: &Shape) -> Self {
+    fn of(shape: ShapeView<'_>) -> Self {
         Self {
             shape: shape.into(),
             properties: shape.unique_property_count(),
         }
     }
 
-    fn holds(&self, shape: &Shape) -> bool {
+    fn holds(&self, shape: ShapeView<'_>) -> bool {
         self.shape.points_to(shape) && self.properties == shape.unique_property_count()
     }
 }
@@ -99,19 +100,20 @@ struct AddEntry {
 
 impl AddEntry {
     /// Whether the prototype chain of an object with shape `shape` is the one recorded.
-    fn chain_holds(&self, shape: &Shape) -> bool {
-        let mut prototype = shape.prototype();
+    fn chain_holds(&self, shape: ShapeView<'_>) -> bool {
+        let mut prototype = shape.prototype_ptr();
         for stamp in &self.chain {
-            let Some(object) = prototype else {
+            let Some(proto_cell) = prototype else {
                 return false;
             };
-            let Ok(object) = object.try_borrow() else {
+            let Ok(object) = cell_try_borrow::<ErasedObjectData>(proto_cell) else {
                 return false;
             };
-            if !stamp.holds(object.shape()) {
+            let proto_shape = object.shape();
+            if !stamp.holds(proto_shape) {
                 return false;
             }
-            prototype = object.shape().prototype();
+            prototype = proto_shape.prototype_ptr();
         }
         prototype.is_none()
     }
@@ -149,7 +151,12 @@ impl AddCache {
     /// Adds the property `index` slots into the storage of `object` with `value`, if the cache has
     /// the transition for the object's shape and it still holds. Returns whether it did.
     #[inline]
-    pub(crate) fn add(&self, object: &JsObject, value: &JsValue) -> bool {
+    pub(crate) fn add(
+        &self,
+        object: &JsObject,
+        value: &JsValue,
+        heap: &mut boa_heap::Heap,
+    ) -> bool {
         let Ok(entries) = self.entries.try_borrow() else {
             return false;
         };
@@ -159,27 +166,24 @@ impl AddCache {
         let Ok(mut object) = object.try_borrow_mut() else {
             return false;
         };
-        if !object.extensible {
+        if !object.extensible() {
             return false;
         }
-        let Some(entry) = entries
-            .iter()
-            .find(|entry| entry.from.points_to(object.shape()))
-        else {
+        let cur_shape = object.shape();
+        let Some(entry) = entries.iter().find(|entry| entry.from.points_to(cur_shape)) else {
             return false;
         };
-        let properties = object.properties_mut();
-        if properties.storage.len() != entry.index as usize || !entry.chain_holds(&properties.shape)
+        if object.properties().slot_count() != entry.index as usize || !entry.chain_holds(cur_shape)
         {
             return false;
         }
-        let Some(to) = entry.to.upgrade() else {
+        let Some(to_cell) = entry.to.upgrade_cell() else {
             return false;
         };
-        properties.shape = to;
-        properties
-            .storage
-            .push(crate::heap::HeapVal::from_js_value(value.clone()));
+        drop(entries);
+        object
+            .properties_mut()
+            .push_shared_slot_in(to_cell, value.clone(), heap);
         true
     }
 
@@ -201,7 +205,7 @@ impl AddCache {
         };
         if !to.is_shared()
             || attributes.is_accessor_descriptor()
-            || index as usize + 1 != borrowed.properties().storage.len()
+            || index as usize + 1 != borrowed.properties().slot_count()
         {
             return;
         }
@@ -209,13 +213,13 @@ impl AddCache {
             return;
         };
         let mut entries = self.entries.borrow_mut();
-        if entries.iter().any(|entry| entry.from.points_to(from)) {
+        if entries.iter().any(|entry| entry.from.points_to_shape(from)) {
             // The entry is out of date: a prototype changed, or the shape's was collected.
-            entries.retain(|entry| !entry.from.points_to(from));
+            entries.retain(|entry| !entry.from.points_to_shape(from));
         }
         if entries.len() == CAPACITY {
             // Shapes that were collected leave room before the site counts as having too many.
-            entries.retain(|entry| entry.from.upgrade().is_some());
+            entries.retain(|entry| entry.from.is_alive());
         }
         if entries.len() == CAPACITY {
             self.full.set(true);
@@ -233,16 +237,17 @@ impl AddCache {
 
 /// The stamps of the prototypes of an object with shape `shape`, nearest first, or `None` if the
 /// chain is longer than an entry holds or has an object whose methods are not ordinary.
-fn chain_of(shape: &Shape) -> Option<ArrayVec<Stamp, CAPACITY>> {
+fn chain_of(shape: ShapeView<'_>) -> Option<ArrayVec<Stamp, CAPACITY>> {
     let mut chain = ArrayVec::new();
-    let mut prototype = shape.prototype();
-    while let Some(object) = prototype {
-        if !has_ordinary_property_methods(object.vtable()) {
+    let mut prototype = shape.prototype_ptr();
+    while let Some(proto_cell) = prototype {
+        if !has_ordinary_property_methods(cell_vtable(proto_cell)) {
             return None;
         }
-        let object = object.try_borrow().ok()?;
-        chain.try_push(Stamp::of(object.shape())).ok()?;
-        prototype = object.shape().prototype();
+        let object = cell_try_borrow::<ErasedObjectData>(proto_cell).ok()?;
+        let proto_shape = object.shape();
+        chain.try_push(Stamp::of(proto_shape)).ok()?;
+        prototype = proto_shape.prototype_ptr();
     }
     Some(chain)
 }
