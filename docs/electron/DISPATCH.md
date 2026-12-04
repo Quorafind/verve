@@ -80,5 +80,6 @@ PR 描述给出删减行数、合并了哪些重复、`cargo test --workspace` �
 | JIT-1 | J0-1、J0-2、J1-1、M-1、O-1 | 零耦合起步批次：`boa_jit_abi` 骨架先由主控落位；J0-1 经典基准、J0-2 运行模式与 test262 差分脚本、J1-1 `boa_heap` 核心堆、M-1 `boa_masm` x64 编码器、O-1 `boa_mir` 核心 IR 与校验器 |
 | JIT-2 | J1-2、M-2、O-2、O-3 | J1-1 合并后开 J1-2 句柄与新 `Trace`；M-1 后开 M-2；O-1 后并行开 O-2/O-3 |
 | JIT-3 | J1-3、R1（并行） | J1-3 引擎接入 `boa_heap`/`RawGlobalSlot`/`ManagedCell` 桥接，R1 独立线 `boa_regex` 编译器与双特化回溯 VM（已合并） |
-| JIT-4 | J1-4、R2、O-4（并行） | J1-4 `boa_engine` 显式 `&mut Heap` 构造器与建堆顺序重构；R2 `boa_regex` x86-64 正则 JIT；O-4 `boa_mir` LICM、范围分析与逃逸分析/标量替换 |
-| JIT-5+ | J1-5 → J1-6..J1-11 → J1-12（原子翻闸）→ J1-z | 零跨堆环路线：先迁外部构造器与全部 `Trace` 到过渡抽象，J1-12 原子切 `JsObject`/`Weak*`/`vm/jit/` 到 `boa_heap`，J1-z 删 `boa_gc` |
+| JIT-4 | J1-4、R2、O-4（并行） | J1-4 `boa_engine` 显式 `&mut Heap` 构造器与建堆顺序重构；R2 `boa_regex` x86-64 正则 JIT；O-4 `boa_mir` LICM、范围分析与逃逸分析/标量替换（已合并） |
+| JIT-5 | J1-5、J1-6、J2a-1（并行） | J1-5 外部与宿主显式 `&mut Heap` 构造器及 `collect_gc` 收口；J1-6 零跨堆环过渡抽象底座（`TracedValue`/`HeapVal`/`HeapObj`/`HeapBox`）与 `boa_engine/src/object/` 迁移；J2a-1 `boa_heap` sticky 分代 minor GC 与写屏障 |
+| JIT-6+ | J1-7..J1-11 → J1-12（原子翻闸）→ J1-z | 按目录并行迁移 `environments/`/`module/`/`vm/`/`builtins/`/`verve` 的 `Trace` 到过渡抽象，J1-12 原子切 `JsObject`/`Weak*`/`vm/jit/` 到 `boa_heap`，J1-z 删 `boa_gc` |
