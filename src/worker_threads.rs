@@ -311,7 +311,7 @@ fn get_or_create_parent_port(ws: &Rc<NodeWorkerSelf>, context: &mut Context) -> 
     let port = object(context);
     if let Some(emitter_obj) = emitter.as_object() {
         let proto = emitter_obj.get(js_string!("prototype"), context)?;
-        port.set_prototype(proto.as_object());
+        port.set_prototype_in(proto.as_object(), context.heap_mut());
     }
     crate::call(context, &emitter, &port.clone().into(), &[])?;
     exports(

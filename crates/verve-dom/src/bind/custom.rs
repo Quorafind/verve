@@ -95,7 +95,7 @@ pub fn construct_html_element(
     };
     if let Some(id) = upgrading {
         let object = wrap(context, id).as_object().expect("a node's object");
-        object.set_prototype(Some(prototype));
+        object.set_prototype_in(Some(prototype), context.heap_mut());
         return Ok(object.into());
     }
     let id = with_dom(context, |dom| dom.create_element(&tag));

@@ -220,7 +220,7 @@ pub fn web_class(
 ) -> JsResult<(JsObject, JsObject)> {
     let prototype = object(context);
     if let Some((_, parent_proto)) = parent {
-        prototype.set_prototype(Some(parent_proto.clone()));
+        prototype.set_prototype_in(Some(parent_proto.clone()), context.heap_mut());
     }
     let realm = context.realm().clone();
     let constructor: JsObject = FunctionObjectBuilder::new(
@@ -246,7 +246,7 @@ pub fn web_class(
     .build_in(context.heap_mut())
     .into();
     if let Some((parent, _)) = parent {
-        constructor.set_prototype(Some(parent.clone()));
+        constructor.set_prototype_in(Some(parent.clone()), context.heap_mut());
     }
     crate::native::methods(context, &prototype, methods)?;
     crate::native::accessors(context, &prototype, accessors)?;
@@ -538,7 +538,7 @@ fn make_classes(context: &mut Context) -> JsResult<Dom> {
         0,
         |prototype, _, cx| {
             let controller = object(cx);
-            controller.set_prototype(Some(prototype.clone()));
+            controller.set_prototype_in(Some(prototype.clone()), cx.heap_mut());
             let signal = new_signal(cx)?;
             hidden(&controller, js_string!("__signal"), signal, cx)?;
             Ok(controller)
@@ -1434,7 +1434,7 @@ pub fn define_event_class(
     .constructor(true)
     .build_in(context.heap_mut());
     let constructor_object: JsObject = make.into();
-    constructor_object.set_prototype(Some(parent.0.clone()));
+    constructor_object.set_prototype_in(Some(parent.0.clone()), context.heap_mut());
     constructor_object.define_property_or_throw(
         js_string!("prototype"),
         PropertyDescriptor::builder()

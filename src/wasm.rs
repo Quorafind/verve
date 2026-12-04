@@ -142,7 +142,8 @@ fn with_proto(context: &mut Context, class: &str) -> JsResult<JsObject> {
     if let Some(namespace) = namespace.as_object()
         && let Some(class) = namespace.get(JsString::from(class), context)?.as_object()
     {
-        made.set_prototype(class.get(js_string!("prototype"), context)?.as_object());
+        let proto = class.get(js_string!("prototype"), context)?.as_object();
+        made.set_prototype_in(proto, context.heap_mut());
     }
     Ok(made)
 }
@@ -1200,7 +1201,8 @@ fn make_error(
         .transpose()?
         && let Some(class) = class.as_object()
     {
-        error.set_prototype(class.get(js_string!("prototype"), context)?.as_object());
+        let proto = class.get(js_string!("prototype"), context)?.as_object();
+        error.set_prototype_in(proto, context.heap_mut());
     }
     Ok(error.into())
 }

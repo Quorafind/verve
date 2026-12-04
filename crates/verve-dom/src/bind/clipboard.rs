@@ -264,7 +264,7 @@ fn construct_item(new_target: &JsValue, args: &[JsValue], cx: &mut Context) -> J
         ));
     }
     let item = native::object(cx);
-    item.set_prototype(Some(prototype));
+    item.set_prototype_in(Some(prototype), cx.heap_mut());
     let record = native::object(cx);
     for key in source.own_property_keys(cx)? {
         let name = key.to_string();

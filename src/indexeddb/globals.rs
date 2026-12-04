@@ -19,7 +19,7 @@ pub(super) fn install_factory_and_events(context: &mut Context) -> JsResult<()> 
     let classes = crate::dom_events::classes(context)?;
     let (event_ctor, event_proto) = classes.event;
     let prototype = object(context);
-    prototype.set_prototype(Some(event_proto));
+    prototype.set_prototype_in(Some(event_proto), context.heap_mut());
     let realm = context.realm().clone();
     let ctor: JsObject = FunctionObjectBuilder::new(
         &realm,
@@ -32,7 +32,7 @@ pub(super) fn install_factory_and_events(context: &mut Context) -> JsResult<()> 
                     None,
                     cx,
                 )?;
-                ev.set_prototype(Some(prototype.to_js_object()));
+                ev.set_prototype_in(Some(prototype.to_js_object()), cx.heap_mut());
                 let old_v = get(&init, "oldVersion", cx)?;
                 let new_v = get(&init, "newVersion", cx)?;
                 let old_num = if old_v.is_undefined() {
@@ -60,7 +60,7 @@ pub(super) fn install_factory_and_events(context: &mut Context) -> JsResult<()> 
     .constructor(true)
     .build_in(context.heap_mut())
     .into();
-    ctor.set_prototype(Some(event_ctor));
+    ctor.set_prototype_in(Some(event_ctor), context.heap_mut());
     hidden(&prototype, js_string!("constructor"), ctor.clone(), context)?;
     ctor.define_property_or_throw(
         js_string!("prototype"),

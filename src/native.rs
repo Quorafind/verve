@@ -446,7 +446,10 @@ pub(crate) fn instance(
     if let Some(new_target) = this.as_object() {
         let own = new_target.get(js_string!("prototype"), context)?;
         let made = object(context);
-        made.set_prototype(Some(own.as_object().unwrap_or_else(|| prototype.clone())));
+        made.set_prototype_in(
+            Some(own.as_object().unwrap_or_else(|| prototype.clone())),
+            context.heap_mut(),
+        );
         return Ok(made);
     }
     let given = crate::shared(context).called_on.borrow_mut().take();
@@ -457,7 +460,7 @@ pub(crate) fn instance(
         }
     }
     let made = object(context);
-    made.set_prototype(Some(prototype.clone()));
+    made.set_prototype_in(Some(prototype.clone()), context.heap_mut());
     Ok(made)
 }
 
@@ -590,7 +593,7 @@ pub fn class(context: &mut Context, spec: ClassSpec<'_>) -> JsResult<(JsObject, 
         None => None,
     };
     if let Some(parent_prototype) = parent_prototype {
-        prototype.set_prototype(Some(parent_prototype));
+        prototype.set_prototype_in(Some(parent_prototype), context.heap_mut());
     }
     let realm = context.realm().clone();
     let constructor: JsObject = FunctionObjectBuilder::new(
@@ -609,7 +612,7 @@ pub fn class(context: &mut Context, spec: ClassSpec<'_>) -> JsResult<(JsObject, 
     .build_in(context.heap_mut())
     .into();
     if let Some(parent) = spec.parent {
-        constructor.set_prototype(Some(parent.clone()));
+        constructor.set_prototype_in(Some(parent.clone()), context.heap_mut());
     }
     methods(context, &prototype, spec.methods)?;
     accessors(context, &prototype, spec.accessors)?;
@@ -684,7 +687,7 @@ pub fn plain_class(context: &mut Context, spec: PlainClass<'_>) -> JsResult<(JsO
     let class = constructor(context, spec.name, spec.length, spec.construct);
     let prototype = object(context);
     if let Some(parent) = spec.parent {
-        prototype.set_prototype(Some(parent));
+        prototype.set_prototype_in(Some(parent), context.heap_mut());
     }
     methods(context, &prototype, spec.methods)?;
     for (name, f) in spec.getters {

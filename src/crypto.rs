@@ -1414,7 +1414,7 @@ fn wrap_with_cipher(
 fn web_crypto(context: &mut Context) -> JsResult<JsObject> {
     let crypto = object(context);
     if let Ok(prototype) = class_prototype(context, "Crypto") {
-        crypto.set_prototype(Some(prototype));
+        crypto.set_prototype_in(Some(prototype), context.heap_mut());
     }
     let get_random_values = function(context, "getRandomValues", 1, |_, args, cx| {
         // Fills the typed array it is given and answers it.
@@ -1445,7 +1445,7 @@ fn web_crypto(context: &mut Context) -> JsResult<JsObject> {
     hidden(&crypto, js_string!("randomUUID"), uuid, context)?;
     let subtle = object(context);
     if let Ok(prototype) = class_prototype(context, "SubtleCrypto") {
-        subtle.set_prototype(Some(prototype));
+        subtle.set_prototype_in(Some(prototype), context.heap_mut());
     }
     methods(context, &subtle, SUBTLE_METHODS)?;
     crypto.set(js_string!("subtle"), subtle, false, context)?;
@@ -2345,7 +2345,7 @@ fn emitter_prototype(
     let prototype = object(context);
     let emitter = crate::modules::node_module(context, "events")?;
     if let Some(parent) = get(&emitter, "prototype", context)?.as_object() {
-        prototype.set_prototype(Some(parent));
+        prototype.set_prototype_in(Some(parent), context.heap_mut());
     }
     methods(context, &prototype, list)?;
     Ok(prototype)

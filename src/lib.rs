@@ -690,6 +690,11 @@ impl Runtime {
         &mut self.context
     }
 
+    /// Snapshot of this runtime's garbage-collected heap statistics.
+    pub fn heap_stats(&self) -> boa_engine::heap::HeapStats {
+        self.context.heap_stats()
+    }
+
     /// Makes `require` answer every module whose name starts with `prefix` with what `make`
     /// makes for that name — once for each name.
     pub fn define_builtin_family(&mut self, prefix: &str, make: ModuleMaker) {

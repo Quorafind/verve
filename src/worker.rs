@@ -937,7 +937,7 @@ fn worker_object(this: &JsValue, id: u32, context: &mut Context) -> JsResult<JsO
     let object = JsObject::with_object_proto_in(proto, context.heap_mut());
     if let Some(constructor) = this.as_object() {
         let prototype = constructor.get(js_string!("prototype"), context)?;
-        object.set_prototype(prototype.as_object());
+        object.set_prototype_in(prototype.as_object(), context.heap_mut());
     }
     let hidden = |value: JsValue, writable: bool| {
         PropertyDescriptor::builder()

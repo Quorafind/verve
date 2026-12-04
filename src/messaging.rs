@@ -89,7 +89,7 @@ pub(crate) fn make_classes(
             entangle(&one, &two)?;
             entangle(&two, &one)?;
             let channel = object(cx);
-            channel.set_prototype(Some(prototype.clone()));
+            channel.set_prototype_in(Some(prototype.clone()), cx.heap_mut());
             hidden(&channel, js_string!("__port1"), one, cx)?;
             hidden(&channel, js_string!("__port2"), two, cx)?;
             Ok(channel)

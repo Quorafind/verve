@@ -587,7 +587,7 @@ fn make_classes(context: &mut Context) -> JsResult<Classes> {
         .objects()
         .iterator_prototypes()
         .async_iterator();
-    iterator_proto.set_prototype(Some(async_iterator));
+    iterator_proto.set_prototype_in(Some(async_iterator), context.heap_mut());
     crate::native::methods(context, &iterator_proto, ITERATOR_METHODS)?;
     let (count_strategy, _) = web_class(
         context,
@@ -695,7 +695,7 @@ fn construct_strategy(
         .get(js_string!("prototype"), context)?
         .as_object()
     {
-        strategy.set_prototype(Some(prototype));
+        strategy.set_prototype_in(Some(prototype), context.heap_mut());
     }
     strategy.define_property_or_throw(
         js_string!("highWaterMark"),

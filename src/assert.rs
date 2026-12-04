@@ -844,8 +844,8 @@ fn assertion_error(context: &mut Context) -> JsResult<JsObject> {
         (error.prototype(), error.constructor())
     };
     let prototype = object(context);
-    prototype.set_prototype(Some(error_prototype));
-    class.set_prototype(Some(error_constructor));
+    prototype.set_prototype_in(Some(error_prototype), context.heap_mut());
+    class.set_prototype_in(Some(error_constructor), context.heap_mut());
     hidden(
         &prototype,
         js_string!("constructor"),

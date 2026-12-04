@@ -368,7 +368,7 @@ pub fn font_set(context: &mut Context) -> JsResult<JsValue> {
     let target = constructor_of(context, "EventTarget").expect("made");
     let set = target.construct(&[], None, context)?;
     let prototype = crate::state::class_prototype(context, "FontFaceSet");
-    set.set_prototype(Some(prototype));
+    set.set_prototype_in(Some(prototype), context.heap_mut());
     let ready = native::settled(Ok(set.clone().into()), context)?;
     let state = shared(context);
     let mut state = state.borrow_mut();

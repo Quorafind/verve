@@ -243,7 +243,7 @@ fn instance_of(new_target: &JsValue, context: &mut Context) -> JsResult<JsObject
     if let Some(target) = new_target.as_object()
         && let Some(prototype) = target.get(js_string!("prototype"), context)?.as_object()
     {
-        object.set_prototype(Some(prototype));
+        object.set_prototype_in(Some(prototype), context.heap_mut());
     }
     Ok(object)
 }

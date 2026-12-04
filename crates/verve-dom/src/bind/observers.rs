@@ -419,7 +419,7 @@ fn record_nodes(record: &Mutation) -> Vec<NodeId> {
 fn mutation_record(context: &mut Context, mutation: &Mutation) -> JsResult<JsValue> {
     let record = native::object(context);
     let prototype = crate::state::class_prototype(context, "MutationRecord");
-    record.set_prototype(Some(prototype));
+    record.set_prototype_in(Some(prototype), context.heap_mut());
     let target = wrap(context, mutation.target());
     set(&record, "target", target, context)?;
     let empty = node_list(Vec::new(), context);
@@ -641,7 +641,7 @@ fn resize_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>> {
         });
         let entry = native::object(context);
         let prototype = crate::state::class_prototype(context, "ResizeObserverEntry");
-        entry.set_prototype(Some(prototype));
+        entry.set_prototype_in(Some(prototype), context.heap_mut());
         let target = wrap(context, node);
         set(&entry, "target", target, context)?;
         let rect = rect_object(
@@ -721,7 +721,7 @@ fn intersection_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>
         };
         let entry = native::object(context);
         let prototype = crate::state::class_prototype(context, "IntersectionObserverEntry");
-        entry.set_prototype(Some(prototype));
+        entry.set_prototype_in(Some(prototype), context.heap_mut());
         let target = wrap(context, node);
         set(&entry, "target", target, context)?;
         set(&entry, "isIntersecting", intersecting, context)?;

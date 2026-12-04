@@ -1461,7 +1461,8 @@ fn open_dir(view: &View, args: &[JsValue], context: &mut Context) -> JsResult<Js
     options.set(js_string!("withFileTypes"), true, false, context)?;
     let entries = read_dir(view, &[js_text(&path), options.into()], context)?;
     let dir = object(context);
-    dir.set_prototype(Some(prototype_of("Dir", context)?));
+    let proto = prototype_of("Dir", context)?;
+    dir.set_prototype_in(Some(proto), context.heap_mut());
     dir.set(js_string!("path"), js_text(&path), false, context)?;
     hidden(&dir, js_string!("__entries"), entries, context)?;
     hidden(&dir, js_string!("__at"), 0, context)?;

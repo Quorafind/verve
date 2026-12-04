@@ -86,4 +86,4 @@ PR 描述给出删减行数、合并了哪些重复、`cargo test --workspace` �
 | JIT-7 | J1-9、J1-10、J1-11b（并行） | J1-9 `builtins/` 核心容器与异步内建迁移；J1-10 `builtins/` 其余内建与 `object/builtins/` 核查迁移；J1-11b `verve/src` 82 处 `Trace`/闭包捕获迁移与根 `tests/` 尾巴收口（已合并至 `main`） |
 | JIT-8a | J1-11c、J2b-1（并行） | J1-11c 跨模块 5 处边界残留收口；J2b-1 对象惰性 32 位身份哈希与移动安全 `ForwardTransition`/`HeapWeakMap`（已合并至 `main`） |
 | JIT-8b | J1-11d、J1-11e（并行） | J1-11d 翻闸前 `&mut Heap` 全链路透传、3 个 DST 延迟内化零 `unsafe`、`BufferObject`/`verve-napi` 与 107 处 `as_js_*` 收口；J1-11e `boa_jit_abi`/`boa_heap` 翻闸核心原语（`from_symbol_addr`、`TypeId`、`owner_slab`、`HeapWeakMap` drop 钩子、GC epoch）（已合并至 `main`） |
-| JIT-8c | J1-12（原子翻闸）→ J1-z | J1-12 原子切 `JsObject`/`JsValue`/过渡槽/`Weak*`/`vm/jit/` 到 `boa_heap`（跑 test262 差分 0 差异）；J1-z 删 `boa_gc` 与 Splay 停顿验收 |
+| JIT-8c | J1-12（原子翻闸）→ J1-z | J1-12 原子切 `JsObject`/`JsValue`/过渡槽/`Weak*`/`vm/jit/` 到 `boa_heap`（1,373/1,373 引擎单测与 6,385 项 test262 差分 0 差异，已合入 `main`）；下一步 J1-z 删 `boa_gc` 与 J1 release 基准验收 |

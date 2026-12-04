@@ -129,7 +129,7 @@ fn timeout(
     let class = get(&module, name, context)?;
     let prototype = get(&class, "prototype", context)?;
     let made = object(context);
-    made.set_prototype(prototype.as_object());
+    made.set_prototype_in(prototype.as_object(), context.heap_mut());
     hidden(&made, js_string!("_id"), id, context)?;
     hidden(&made, js_string!("_ref"), true, context)?;
     hidden(&made, js_string!("_onTimeout"), callback, context)?;

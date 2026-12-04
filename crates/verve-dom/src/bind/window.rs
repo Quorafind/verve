@@ -1184,7 +1184,7 @@ fn install_window_global(context: &mut Context) -> JsResult<()> {
     extend_prototype(context, &window, FRAME_FUNCTIONS, &[])?;
     verve::dom_events::install_window_target(context)?;
     let global = context.global_object();
-    global.set_prototype(Some(window));
+    global.set_prototype_in(Some(window), context.heap_mut());
     for name in ["window", "self", "top", "parent", "frames"] {
         global.define_property_or_throw(
             JsString::from(name),

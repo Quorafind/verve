@@ -204,7 +204,8 @@ pub(crate) fn prototype_of(class_name: &str, context: &mut Context) -> JsResult<
 
 pub(crate) fn stats_object(meta: &Meta, bigint: bool, context: &mut Context) -> JsResult<JsValue> {
     let stats = object(context);
-    stats.set_prototype(Some(prototype_of("Stats", context)?));
+    let proto = prototype_of("Stats", context)?;
+    stats.set_prototype_in(Some(proto), context.heap_mut());
     fill_stats(&stats, &meta.numbers(), bigint, context)?;
     Ok(stats.into())
 }
@@ -260,7 +261,8 @@ pub(crate) fn dirent(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let entry = object(context);
-    entry.set_prototype(Some(prototype_of("Dirent", context)?));
+    let proto = prototype_of("Dirent", context)?;
+    entry.set_prototype_in(Some(proto), context.heap_mut());
     entry.set(js_string!("name"), name, false, context)?;
     entry.set(js_string!("parentPath"), js_text(parent), false, context)?;
     entry.set(js_string!("path"), js_text(parent), false, context)?;

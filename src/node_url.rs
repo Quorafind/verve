@@ -317,7 +317,8 @@ fn optional(text: &Option<String>) -> JsValue {
 /// A `Url` object of `url`'s parts; `query` parsed when `parse_query` says so.
 fn legacy_object(url: &Legacy, parse_query: bool, context: &mut Context) -> JsResult<JsValue> {
     let out = object(context);
-    out.set_prototype(Some(url_prototype(context)?));
+    let proto = url_prototype(context)?;
+    out.set_prototype_in(Some(proto), context.heap_mut());
     fill_legacy(&out, url, parse_query, context)?;
     Ok(out.into())
 }

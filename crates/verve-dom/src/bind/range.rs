@@ -380,7 +380,7 @@ fn construct_static_range(
         made.as_object(),
         super::prototype_of_target(new_target, context),
     ) {
-        object.set_prototype(Some(prototype));
+        object.set_prototype_in(Some(prototype), context.heap_mut());
     }
     Ok(made)
 }
