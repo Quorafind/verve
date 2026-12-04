@@ -21,6 +21,7 @@ use crate::{
 };
 
 pub(crate) mod immutable_prototype;
+pub(crate) mod legacy_platform;
 pub(crate) mod string;
 
 /// A lightweight wrapper around [`Context`] used in [`InternalObjectMethods`].
@@ -824,15 +825,30 @@ pub(crate) fn ordinary_set(
 ) -> JsResult<bool> {
     // 1. Assert: IsPropertyKey(P) is true.
     // 2. Let ownDesc be ? O.[[GetOwnProperty]](P).
+    let own = obj.__get_own_property__(&key, context)?;
     // 3. Return OrdinarySetWithOwnDescriptor(O, P, V, Receiver, ownDesc).
+    ordinary_set_with_own_descriptor(obj, key, value, receiver, own, context)
+}
 
-    // OrdinarySetWithOwnDescriptor ( O, P, V, Receiver, ownDesc )
-    // https://tc39.es/ecma262/multipage/ordinary-and-exotic-objects-behaviours.html#sec-ordinarysetwithowndescriptor
-
+/// Abstract operation `OrdinarySetWithOwnDescriptor`, with `ownDesc` found by the caller (a
+/// legacy platform object's `[[Set]]` passes the one it found ignoring named properties).
+///
+/// More information:
+///  - [ECMAScript reference][spec]
+///
+/// [spec]: https://tc39.es/ecma262/multipage/ordinary-and-exotic-objects-behaviours.html#sec-ordinarysetwithowndescriptor
+pub(crate) fn ordinary_set_with_own_descriptor(
+    obj: &JsObject,
+    key: PropertyKey,
+    value: JsValue,
+    receiver: JsValue,
+    own: Option<PropertyDescriptor>,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<bool> {
     let mut has_own_desc = false;
 
     // 1. Assert: IsPropertyKey(P) is true.
-    let own_desc = if let Some(desc) = obj.__get_own_property__(&key, context)? {
+    let own_desc = if let Some(desc) = own {
         has_own_desc = true;
         desc
     }

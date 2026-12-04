@@ -218,6 +218,21 @@ always agree with one another.
   native thing — `verve-dom`'s one object per DOM node — keeps its objects this way, so a node a
   script let go of is collected and then freed.
 
+- `boa_engine`, `object/internal_methods/legacy_platform.rs`: WebIDL legacy platform objects
+  (§3.9), the objects with an indexed or named property getter. A host implements
+  `object::LegacyPlatformObject` (constants for `[LegacyOverrideBuiltIns]`,
+  `[LegacyUnenumerableNamedProperties]` and which getters, setters and deleters exist; methods
+  for the length, the indexed getter/setter and the named getter/setter/deleter and names) and
+  makes the object with `JsObject::from_proto_and_data_legacy_platform::<H, _, _>`, which gives
+  it the WebIDL `[[GetOwnProperty]]`, `[[Set]]`, `[[DefineOwnProperty]]`, `[[Delete]]`,
+  `[[PreventExtensions]]` and `[[OwnPropertyKeys]]` over its ordinary ones. A `Proxy` cannot do
+  this for `document`, a `<form>` or a `<select>`: the object must stay itself (`===`, its
+  listeners, its other worlds). Every lookup on such an object is marked not cacheable, so
+  neither the inline caches nor the JIT's sites remember a shape whose properties depend on the
+  host's tree. `ordinary_set` is split so `ordinary_set_with_own_descriptor` takes the own
+  descriptor that `[[Set]]` finds with named properties ignored. Verve's `verve-dom` uses it for
+  `document.name`, `form.name`/`form[i]` and `select[i]`.
+
 - `boa_string`, `str.rs`: `JsStr::index_of` starts at `from_index` instead of skipping that many
   windows from the front. `Windows` implements `next` only, so `skip(n)` walked n windows one at a
   time and every search from a position cost O(position) — 40k-part `split` 2,297 ms, 200k parts

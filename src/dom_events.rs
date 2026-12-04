@@ -33,6 +33,7 @@ use boa_gc::{Gc, GcRefCell};
 mod abort;
 mod hooks;
 mod host_event;
+mod legacy;
 mod worlds;
 
 pub(crate) use host_event::{address_event, finish_event};
@@ -40,6 +41,7 @@ pub(crate) use host_event::{address_event, finish_event};
 use abort::{SIGNAL_ACCESSORS, SIGNAL_METHODS, SIGNAL_STATICS};
 pub(crate) use abort::{abort, iterate, new_signal};
 pub use hooks::{EventParent, EventScope, is_composed, set_event_parent, set_event_scope};
+pub use legacy::legacy_host_target;
 pub use worlds::{Counterpart, set_world_counterpart};
 
 use crate::native::{arg, arg_text, closure, get, hidden, js_text, object, text_of, type_error};
@@ -1506,27 +1508,26 @@ pub fn default_prevented(event: &JsValue) -> JsResult<bool> {
 /// A new target on `prototype` that a host knows by `id` — a node of its document. See
 /// [`host_id`] and [`hold`].
 pub fn host_target(prototype: JsObject, id: u64) -> JsObject {
-    JsObject::from_proto_and_data(
-        prototype,
-        TargetData::new(Kind::Host {
-            id,
-            held: Vec::new(),
-        }),
-    )
+    JsObject::from_proto_and_data(prototype, host_data(id, None))
 }
 
 /// [`host_target`] for a node that has an object in another world already: `sibling`, which the
 /// new one shares its listeners with, as every world's objects for a node hear the same events.
 pub fn host_target_beside(prototype: JsObject, id: u64, sibling: &JsObject) -> JsObject {
+    JsObject::from_proto_and_data(prototype, host_data(id, Some(sibling)))
+}
+
+/// A host target's data: its own listeners, or those of `sibling`, its node's object in another
+/// world.
+fn host_data(id: u64, sibling: Option<&JsObject>) -> TargetData {
     let kind = Kind::Host {
         id,
         held: Vec::new(),
     };
-    let data = match sibling.downcast_ref::<TargetData>() {
+    match sibling.and_then(|sibling| sibling.downcast_ref::<TargetData>()) {
         Some(sibling) => sibling.sharing(kind),
         None => TargetData::new(kind),
-    };
-    JsObject::from_proto_and_data(prototype, data)
+    }
 }
 
 /// The number a host target was made with, when `object` is one.
