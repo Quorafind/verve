@@ -864,6 +864,7 @@ enum GenNodeKind {
 
 struct ModelNode {
     ptr: CellPtr,
+    pin: Option<crate::PinGuard>,
     kind: GenNodeKind,
     strong: Vec<Option<usize>>,
     weak: Option<usize>,
@@ -912,8 +913,10 @@ impl GenOracle {
         let id = self.nodes.len();
         let roll = self.rng.range(100);
         let (ptr, kind, slots, old) = self.alloc_node_by_roll(id, roll);
+        let pin = Some(self.heap.pin_cell(ptr));
         self.nodes.push(ModelNode {
             ptr,
+            pin,
             kind,
             strong: vec![None; slots],
             weak: None,
@@ -1223,6 +1226,7 @@ impl GenOracle {
             } else {
                 node.alive = false;
                 node.old = false;
+                node.pin = None;
                 if matches!(node.kind, GenNodeKind::Finalizable | GenNodeKind::Large) {
                     newly_dead_fin.insert(id as u64);
                 }

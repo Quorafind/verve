@@ -41,6 +41,7 @@ const _: () = {
     assert!(BLOCK_SIZE.is_power_of_two() && LINE_SIZE.is_power_of_two() && CELL_ALIGN == 8);
     assert!(LINES_PER_BLOCK == 128 && BITMAP_WORDS == 64 && LARGE_THRESHOLD < BLOCK_SIZE);
     assert!(size_of::<CellHeader>() == CELL_ALIGN && align_of::<CellHeader>() == CELL_ALIGN);
+    assert!(size_of::<CellHeader>() == size_of::<usize>());
     assert!(size_of::<Cell<RawValue>>() == CELL_ALIGN);
 };
 
@@ -58,7 +59,10 @@ pub const fn align_up(size: usize, align: usize) -> usize {
     }
 }
 
-/// Leading 8-byte header stored at the start of every heap cell (low bit reserved for J2b).
+/// Leading 8-byte header stored at the start of every heap cell.
+///
+/// Live cells store an 8-byte-aligned `&'static CellShape` pointer (low bit `0`); during J2b
+/// moving collection, evacuated source cells temporarily hold `(new_ptr.addr() | FORWARDING_BIT)`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellHeader(NonNull<CellShape>);
@@ -70,10 +74,34 @@ impl CellHeader {
         Self(NonNull::from_ref(shape))
     }
 
+    /// Returns `true` if this header currently stores a moving-GC forwarding pointer.
+    #[must_use]
+    pub fn is_forwarded(self) -> bool {
+        ((self.0.as_ptr() as usize) & FORWARDING_BIT) != 0
+    }
+
+    /// Returns the destination [`CellPtr`] if this header is forwarded, or `None` otherwise.
+    #[must_use]
+    pub fn forwarding_target(self) -> Option<CellPtr> {
+        let word = self.0.as_ptr() as usize;
+        ((word & FORWARDING_BIT) != 0)
+            .then(|| CellPtr::from_addr(word & !FORWARDING_BIT))
+            .flatten()
+    }
+
     /// Returns the static [`CellShape`] referenced by this header.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this header currently holds a forwarding pointer.
     #[must_use]
     pub fn shape(self) -> &'static CellShape {
-        // SAFETY: `CellHeader` is only built from `&'static CellShape`; J1 never forwards cells.
+        assert!(
+            !self.is_forwarded(),
+            "cannot read CellShape from a forwarded CellHeader"
+        );
+        // SAFETY: Non-forwarded `CellHeader` values are constructed exclusively from
+        // `&'static CellShape` pointers whose low bit is `0`.
         unsafe { self.0.as_ref() }
     }
 }
@@ -276,11 +304,43 @@ impl WeakSlotRef {
         // SAFETY: Same validity invariant as `get`; single-threaded interior mutability via `Cell`.
         unsafe { self.0.as_ref().set(None) }
     }
+
+    pub(crate) fn update(self, new_ptr: CellPtr) {
+        // SAFETY: Same validity invariant as `get`; single-threaded interior mutability via `Cell`.
+        unsafe { self.0.as_ref().set(Some(new_ptr)) }
+    }
 }
 
 /// Creates a [`WeakSlotRef`] for a [`WeakSlot`] traced inside a live cell or its owned storage.
 pub(crate) fn weak_slot_ref(slot: &WeakSlot) -> WeakSlotRef {
     WeakSlotRef(NonNull::from_ref(slot))
+}
+
+/// Validated handle to a [`Cell<RawValue>`] slot inside a live cell, scoped to one GC or
+/// verification pass so moving GC can update relocated pointers in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawValueSlotRef(NonNull<Cell<RawValue>>);
+
+impl RawValueSlotRef {
+    /// Reads the [`RawValue`] currently stored in this slot.
+    #[must_use]
+    pub fn get(&self) -> RawValue {
+        // SAFETY: Only dereferenced during internal GC/verify passes while the owning cell (or
+        // its owned heap buffer) remains live and stationary until the pass completes.
+        unsafe { self.0.as_ref().get() }
+    }
+
+    /// Overwrites the [`RawValue`] stored in this slot during moving-GC relocation.
+    pub fn set(&self, val: RawValue) {
+        // SAFETY: Same validity invariant as `get`; single-threaded interior mutability via `Cell`.
+        unsafe { self.0.as_ref().set(val) }
+    }
+}
+
+/// Creates a [`RawValueSlotRef`] for a [`Cell<RawValue>`] traced inside a live cell or its owned storage.
+#[must_use]
+pub fn raw_value_slot_ref(slot: &Cell<RawValue>) -> RawValueSlotRef {
+    RawValueSlotRef(NonNull::from_ref(slot))
 }
 
 /// Ephemeron value slot storing a [`RawValue`] that GC resets to [`RawValue::HOLE`] if its key dies.
@@ -322,11 +382,101 @@ impl EphemeronValueSlotRef {
         // SAFETY: Same validity invariant as `get`; single-threaded interior mutability via `Cell`.
         unsafe { self.0.as_ref().set(RawValue::HOLE) }
     }
+
+    pub(crate) fn update_object(self, new_ptr: CellPtr) {
+        let raw = new_ptr
+            .to_raw_value()
+            .expect("relocated cell fits in 48-bit aligned RawValue");
+        // SAFETY: Same validity invariant as `get`; single-threaded interior mutability via `Cell`.
+        unsafe { self.0.as_ref().set(raw) }
+    }
 }
 
 /// Creates an [`EphemeronValueSlotRef`] for a slot traced inside a live cell or its owned storage.
 pub(crate) fn ephemeron_value_slot_ref(slot: &EphemeronValueSlot) -> EphemeronValueSlotRef {
     EphemeronValueSlotRef(NonNull::from_ref(slot))
+}
+
+/// Overwrites `old`'s leading header word with a low-bit-tagged forwarding pointer to `new_ptr`.
+///
+/// # Panics
+///
+/// Panics if `old == new_ptr` or `new_ptr` is not aligned to [`CELL_ALIGN`].
+pub(crate) fn install_forwarding(old: CellPtr, new_ptr: CellPtr) {
+    assert!(old != new_ptr, "cannot install self-forwarding pointer");
+    let dst_addr = new_ptr.0.as_ptr().expose_provenance();
+    assert!(
+        dst_addr != 0 && dst_addr.is_multiple_of(CELL_ALIGN),
+        "forwarding target must be CELL_ALIGN-aligned"
+    );
+    let tagged = dst_addr | FORWARDING_BIT;
+    // SAFETY: Caller holds `&mut Heap` during GC evacuation and has just relocated `old`'s bytes
+    // to `new_ptr`, so no Rust references to `old` exist and the leading header word is aligned.
+    unsafe {
+        old.0.as_ptr().cast::<usize>().write(tagged);
+    }
+}
+
+/// Reads the forwarding destination stored in `cell`'s header word, or `None` if not forwarded.
+#[must_use]
+pub(crate) fn read_forwarding(cell: CellPtr) -> Option<CellPtr> {
+    let word = cell.read_header_word();
+    if (word & FORWARDING_BIT) == 0 {
+        return None;
+    }
+    CellPtr::from_addr(word & !FORWARDING_BIT)
+}
+
+/// Bitwise-copies `size` bytes of a live cell from `old` into `dst` at `dst_off` and installs a
+/// forwarding pointer at `old` without running `Drop` on the source copy.
+///
+/// # Panics
+///
+/// Panics if `size` or `dst_off` violates alignment/bounds, `old` is already forwarded, or
+/// source and destination byte ranges overlap.
+pub(crate) fn relocate_cell_bytes(
+    old: CellPtr,
+    dst: &mut RawRegion,
+    dst_off: usize,
+    size: usize,
+) -> CellPtr {
+    assert!(
+        size >= CELL_ALIGN
+            && size.is_multiple_of(CELL_ALIGN)
+            && dst_off.is_multiple_of(CELL_ALIGN)
+            && dst_off
+                .checked_add(size)
+                .is_some_and(|end| end <= dst.layout.size()),
+        "relocate_cell_bytes alignment or bounds violation"
+    );
+    assert!(
+        read_forwarding(old).is_none(),
+        "cannot relocate an already-forwarded cell"
+    );
+    let old_addr = old.addr();
+    let new_addr = dst.base_addr() + dst_off;
+    assert!(
+        old_addr + size <= new_addr || new_addr + size <= old_addr,
+        "relocate_cell_bytes source and destination overlap"
+    );
+    // SAFETY:
+    // 1. Caller holds `&mut Heap` during moving-GC evacuation, so no Rust references to `old`
+    //    or `dst[dst_off..dst_off + size]` exist.
+    // 2. Both source and destination are `CELL_ALIGN`-aligned, valid for `size` bytes, and
+    //    verified non-overlapping above.
+    // 3. Unpinned movable Rust cells (including `ManagedCell<T>`) are bitwise-relocatable;
+    //    ownership of all fields transfers to `new_ptr` while `old` only receives a forwarding
+    //    word and never executes a finalizer or `Drop`.
+    let new_ptr = unsafe {
+        let src_ptr = old.0.as_ptr().cast::<u8>();
+        let dst_word = dst.ptr.as_ptr().add(dst_off / CELL_ALIGN);
+        ptr::copy_nonoverlapping(src_ptr, dst_word.cast::<u8>(), size);
+        let _ = dst_word.expose_provenance();
+        CellPtr(NonNull::new_unchecked(dst_word.cast::<CellHeader>()))
+    };
+    debug_assert!(read_forwarding(new_ptr).is_none());
+    install_forwarding(old, new_ptr);
+    new_ptr
 }
 
 /// Borrows the payload `T` stored at `value_offset` inside a `ManagedCell<T>` during tracing.
@@ -397,7 +547,8 @@ impl RawRegion {
         #[allow(clippy::cast_ptr_alignment)]
         let raw = unsafe { alloc_zeroed(layout) }.cast::<u64>();
         let ptr = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout));
-        debug_assert!(ptr.as_ptr().expose_provenance().is_multiple_of(align));
+        let _ = ptr.as_ptr().expose_provenance();
+        debug_assert!((ptr.as_ptr() as usize).is_multiple_of(align));
         Self { ptr, layout }
     }
 

@@ -135,6 +135,10 @@ impl<T: HeapCell> Local<'_, T> {
     pub fn cell_ptr(self) -> CellPtr {
         CellPtr::from_object_raw_value(self.0.raw()).expect("Local<T> holds object CellPtr")
     }
+
+    pub(crate) const fn heap_id(self) -> u64 {
+        self.0.1
+    }
 }
 
 macro_rules! impl_local_traits {

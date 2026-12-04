@@ -17,10 +17,14 @@ use crate::handle::{Gc, HeapCell, NoGc, Value};
 use crate::immix::ImmixSpace;
 use crate::large::LargeSpace;
 use crate::managed::ManagedCell;
+use crate::moving::{
+    EvacSummary, PinGuard, PinTable, YoungBlockSnapshot, evacuate_immix_cells, relocate_cell_list,
+    relocate_root_tables, select_full_candidates, select_minor_candidates, snapshot_young_blocks,
+};
 use crate::perm::PermSpace;
 use crate::raw::{
     CellPtr, CellRef, CellShape, EphemeronValueSlotRef, GlobalSlab, LARGE_THRESHOLD, LINE_SIZE,
-    RawGlobalSlot, RawRegion, ScopeArena, SizeRule, WeakSlotRef, align_up,
+    RawGlobalSlot, RawRegion, RawValueSlotRef, ScopeArena, SizeRule, WeakSlotRef, align_up,
 };
 use crate::scope::{Local, Scope};
 use crate::stats::{HeapConfig, HeapStats};
@@ -57,6 +61,8 @@ pub struct FinalizationToken(pub u64);
 #[derive(Debug, Default)]
 pub struct Visitor {
     pub(crate) cells: Vec<CellPtr>,
+    pub(crate) value_slots: Vec<RawValueSlotRef>,
+    pub(crate) readonly_cells: Vec<CellPtr>,
     pub(crate) invalid_raw_targets: Vec<usize>,
     pub(crate) ephemerons: Vec<(CellPtr, CellPtr)>,
     pub(crate) weak_slots: Vec<WeakSlotRef>,
@@ -74,9 +80,11 @@ impl Visitor {
 
     pub(crate) fn clear(&mut self, all: bool) {
         self.cells.clear();
+        self.value_slots.clear();
         self.invalid_raw_targets.clear();
         self.saw_weak_or_ephemeron = false;
         if all {
+            self.readonly_cells.clear();
             self.ephemerons.clear();
             self.weak_slots.clear();
             self.ephemeron_slots.clear();
@@ -96,13 +104,32 @@ impl Visitor {
         &self.cells
     }
 
-    /// Records a strong outgoing reference to `cell`.
+    /// Records a read-only strong outgoing reference to `cell` (implicitly pins `cell` for the
+    /// current collection since the caller did not expose a writable slot).
     pub fn visit_cell(&mut self, cell: CellPtr) {
         self.cells.push(cell);
+        self.readonly_cells.push(cell);
     }
 
-    /// Records a NaN-boxed [`RawValue`]; J1 traces object pointers (`ValueTag::Object`).
+    /// Records a read-only NaN-boxed [`RawValue`]; traces object pointers (`ValueTag::Object`)
+    /// and implicitly pins any traced object for the current collection.
     pub fn visit_raw_value(&mut self, value: RawValue) {
+        if let Some(addr) = value.is_object().then(|| value.as_pointer_addr()).flatten() {
+            match CellPtr::from_addr(addr) {
+                Some(ptr) => {
+                    self.cells.push(ptr);
+                    self.readonly_cells.push(ptr);
+                }
+                None => self.invalid_raw_targets.push(addr),
+            }
+        }
+    }
+
+    /// Records a relocatable [`Cell<RawValue>`] slot inside a live heap cell so moving GC can
+    /// update relocated object pointers in place.
+    pub fn visit_raw_value_slot(&mut self, slot: RawValueSlotRef) {
+        self.value_slots.push(slot);
+        let value = slot.get();
         if let Some(addr) = value.is_object().then(|| value.as_pointer_addr()).flatten() {
             match CellPtr::from_addr(addr) {
                 Some(ptr) => self.cells.push(ptr),
@@ -111,10 +138,12 @@ impl Visitor {
         }
     }
 
-    /// Records an ephemeron dependency: `value` is marked only once `key` is marked.
+    /// Records a read-only ephemeron dependency: `value` is marked only once `key` is marked.
     pub fn visit_ephemeron(&mut self, key: CellPtr, value: CellPtr) {
         self.saw_weak_or_ephemeron = true;
         self.ephemerons.push((key, value));
+        self.readonly_cells.push(key);
+        self.readonly_cells.push(value);
     }
 
     /// Records a weak slot cleared to `None` if its target remains unmarked after marking.
@@ -156,6 +185,9 @@ struct MarkWork {
     stack: Vec<CellPtr>,
     visitor: Visitor,
     marked_bytes: usize,
+    live_immix: Vec<CellPtr>,
+    live_large: Vec<CellPtr>,
+    unmovable: HashSet<CellPtr>,
 }
 
 struct InGcGuard(Rc<Cell<bool>>);
@@ -179,8 +211,9 @@ pub struct Heap {
     pub(crate) global_table: GlobalTable,
     pub(crate) global_slab: GlobalSlab,
     pub(crate) remembered: RefCell<Vec<CellPtr>>,
-    weak_owners: Vec<CellPtr>,
+    pub(crate) weak_owners: Vec<CellPtr>,
     weak_owners_set: HashSet<CellPtr>,
+    pin_table: Rc<RefCell<PinTable>>,
     config: HeapConfig,
     stats: HeapStats,
     young_budget: usize,
@@ -188,8 +221,10 @@ pub struct Heap {
     zeal_every: Option<u32>,
     zeal_counter: u32,
     verify_on_gc: bool,
+    move_all: bool,
+    evacuate_young: bool,
     in_gc: Rc<Cell<bool>>,
-    finalization_regs: Vec<(CellPtr, FinalizationToken)>,
+    pub(crate) finalization_regs: Vec<(CellPtr, FinalizationToken)>,
     pending_cleanups: Vec<FinalizationToken>,
 }
 
@@ -223,6 +258,7 @@ impl Heap {
             remembered: RefCell::new(Vec::new()),
             weak_owners: Vec::new(),
             weak_owners_set: HashSet::new(),
+            pin_table: Rc::new(RefCell::new(PinTable::default())),
             young_budget: config.young_budget_bytes(),
             next_gc_threshold: config.gc_threshold_bytes,
             config,
@@ -230,6 +266,8 @@ impl Heap {
             zeal_every: None,
             zeal_counter: 0,
             verify_on_gc: false,
+            move_all: false,
+            evacuate_young: false,
             in_gc: Rc::new(Cell::new(false)),
             finalization_regs: Vec::new(),
             pending_cleanups: Vec::new(),
@@ -390,6 +428,69 @@ impl Heap {
     #[must_use]
     pub const fn verify_on_gc(&self) -> bool {
         self.verify_on_gc
+    }
+
+    /// Enables or disables `move_all` stress mode (corresponding to `BOA_GC_MOVE_ALL`), forcing
+    /// every movable, unpinned `ImmixSpace` survivor to relocate on every minor and full GC.
+    pub const fn set_move_all(&mut self, enabled: bool) {
+        self.move_all = enabled;
+    }
+
+    /// Returns `true` if `move_all` stress mode is currently enabled.
+    #[must_use]
+    pub const fn move_all(&self) -> bool {
+        self.move_all
+    }
+
+    /// Enables or disables eager young-generation survivor evacuation during minor collections.
+    pub const fn set_evacuate_young(&mut self, enabled: bool) {
+        self.evacuate_young = enabled;
+    }
+
+    /// Returns `true` if eager young-generation survivor evacuation is enabled.
+    #[must_use]
+    pub const fn evacuate_young(&self) -> bool {
+        self.evacuate_young
+    }
+
+    /// Pins the cell referenced by `local` at its current address until the returned [`PinGuard`]
+    /// is dropped. Multiple guards may pin the same cell concurrently.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `local` belongs to another heap or does not point to a live cell.
+    #[must_use]
+    pub fn pin<T: HeapCell>(&self, local: Local<'_, T>) -> PinGuard {
+        assert_eq!(local.heap_id(), self.id, "Local belongs to another Heap");
+        self.pin_cell(local.cell_ptr())
+    }
+
+    /// Pins `cell` at its current address until the returned [`PinGuard`] is dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cell` is not currently live in this heap.
+    #[must_use]
+    pub fn pin_cell(&self, cell: CellPtr) -> PinGuard {
+        assert!(self.is_live(cell), "cannot pin dead or foreign cell");
+        let bitmap = self
+            .immix
+            .side_at(cell.addr())
+            .map(|(table, off)| (table.pinned_bitmap_rc(), off));
+        PinTable::pin(&self.pin_table, cell, bitmap)
+    }
+
+    /// Returns `true` if `cell` is currently live and pinned against moving GC.
+    #[must_use]
+    pub fn is_pinned(&self, cell: CellPtr) -> bool {
+        if !self.is_live(cell) {
+            return false;
+        }
+        self.pin_table.borrow().is_pinned(cell.addr())
+            || self
+                .immix
+                .side_at(cell.addr())
+                .is_some_and(|(t, o)| t.is_pinned(o))
     }
 
     /// Returns `true` if the next allocation would reach the configured GC zeal trigger.
@@ -804,28 +905,41 @@ impl Heap {
         self.in_gc.set(true);
         let _in_gc = InGcGuard(Rc::clone(&self.in_gc));
 
+        let young_snaps = snapshot_young_blocks(&self.immix);
         self.immix.prepare_minor_gc();
 
         let mut work = MarkWork::default();
         self.mark_roots(roots, &mut work);
-        self.scan_remembered(&mut work);
+        let scanned_remembered = self.scan_remembered(&mut work);
         self.scan_old_weak_owners(&mut work);
         self.mark_to_fixed_point(&mut work);
+        work.unmovable
+            .extend(work.visitor.readonly_cells.iter().copied());
         self.clear_weak_and_cleanups(&work.visitor);
 
         let mut dead = Vec::new();
         self.immix.collect_finalizers_minor(&mut dead);
         self.large.collect_finalizers_minor(&mut dead);
         run_finalizers(&dead);
+
+        let evac = self.evacuate_and_relocate_minor(&mut work, &young_snaps, &scanned_remembered);
+
         self.immix.sweep_minor(self.config.max_pooled_blocks);
         self.large.sweep_minor();
+        self.prune_dead_pins();
         self.global_slab.reclaim_freed();
 
-        self.finish_minor_stats(started.elapsed(), work.marked_bytes);
+        self.finish_minor_stats(
+            started.elapsed(),
+            work.marked_bytes,
+            evac.moved_objects,
+            evac.moved_bytes,
+        );
     }
 
-    /// Runs a full non-moving mark-sweep collection across all spaces, keeping survivors sticky-marked
-    /// as old-generation cells for subsequent minor collections.
+    /// Runs a full mark-evacuate-sweep collection across all spaces, compacting fragmented
+    /// `ImmixSpace` blocks (or all movable blocks under `move_all`) and keeping survivors
+    /// sticky-marked as old-generation cells.
     pub fn collect_full(&mut self, roots: &[CellPtr]) {
         let started = Instant::now();
         self.in_gc.set(true);
@@ -842,21 +956,116 @@ impl Heap {
         self.mark_roots(roots, &mut work);
         self.trace_perm_roots(&mut work);
         self.mark_to_fixed_point(&mut work);
+        work.unmovable
+            .extend(work.visitor.readonly_cells.iter().copied());
         self.clear_weak_and_cleanups(&work.visitor);
 
         let mut dead = Vec::new();
         self.immix.collect_finalizers(true, &mut dead);
         self.large.collect_finalizers(true, &mut dead);
         run_finalizers(&dead);
+
+        let evac = self.evacuate_and_relocate_full(&mut work);
+
         self.immix.sweep(self.config.max_pooled_blocks);
         self.large.sweep();
+        self.prune_dead_pins();
         self.global_slab.reclaim_freed();
 
-        self.finish_full_stats(started.elapsed(), work.marked_bytes);
+        self.finish_full_stats(
+            started.elapsed(),
+            work.marked_bytes,
+            evac.moved_objects,
+            evac.moved_bytes,
+        );
+    }
+
+    fn evacuate_and_relocate_minor(
+        &mut self,
+        work: &mut MarkWork,
+        young_snaps: &HashMap<crate::immix::BlockAddr, YoungBlockSnapshot>,
+        scanned_remembered: &[CellPtr],
+    ) -> EvacSummary {
+        let candidates = select_minor_candidates(
+            &work.live_immix,
+            young_snaps,
+            self.move_all,
+            self.evacuate_young,
+        );
+        let summary = evacuate_immix_cells(
+            &mut self.immix,
+            &mut work.live_immix,
+            &candidates,
+            &work.unmovable,
+            &self.pin_table.borrow(),
+        );
+        if summary.moved_objects > 0 {
+            self.immix.finish_evac_blocks_minor(&summary.evac_blocks);
+            relocate_root_tables(
+                &self.scope_arena,
+                &self.global_table,
+                &self.global_slab,
+                &mut self.finalization_regs,
+                &mut self.weak_owners,
+                &mut self.weak_owners_set,
+            );
+            let mut visitor = Visitor::new();
+            let mut visited = HashSet::new();
+            relocate_cell_list(scanned_remembered, &mut visitor, &mut visited);
+            relocate_cell_list(&self.weak_owners, &mut visitor, &mut visited);
+            relocate_cell_list(&work.live_large, &mut visitor, &mut visited);
+            relocate_cell_list(&work.live_immix, &mut visitor, &mut visited);
+        }
+        summary
+    }
+
+    fn evacuate_and_relocate_full(&mut self, work: &mut MarkWork) -> EvacSummary {
+        let candidates = select_full_candidates(&self.immix, self.move_all);
+        let summary = evacuate_immix_cells(
+            &mut self.immix,
+            &mut work.live_immix,
+            &candidates,
+            &work.unmovable,
+            &self.pin_table.borrow(),
+        );
+        if summary.moved_objects > 0 {
+            relocate_root_tables(
+                &self.scope_arena,
+                &self.global_table,
+                &self.global_slab,
+                &mut self.finalization_regs,
+                &mut self.weak_owners,
+                &mut self.weak_owners_set,
+            );
+            let mut visitor = Visitor::new();
+            let mut visited = HashSet::new();
+            let perm_cells: Vec<CellPtr> = self
+                .perm
+                .cells
+                .iter()
+                .filter_map(|&addr| CellPtr::from_addr(addr))
+                .collect();
+            relocate_cell_list(&perm_cells, &mut visitor, &mut visited);
+            relocate_cell_list(&work.live_large, &mut visitor, &mut visited);
+            relocate_cell_list(&work.live_immix, &mut visitor, &mut visited);
+        }
+        summary
+    }
+
+    fn prune_dead_pins(&self) {
+        let (immix, large, perm) = (&self.immix, &self.large, &self.perm);
+        self.pin_table.borrow_mut().prune_dead(|addr| {
+            immix
+                .side_at(addr)
+                .is_some_and(|(t, o)| t.is_allocated(o) && t.line_mark(o / LINE_SIZE) != 0)
+                || large.cells.contains_key(&addr)
+                || perm.cells.contains(&addr)
+        });
     }
 
     fn mark_roots(&mut self, roots: &[CellPtr], work: &mut MarkWork) {
         for &root in roots {
+            work.unmovable.insert(root);
             self.mark_cell(root, work);
         }
         let mut handle_roots = Vec::new();
@@ -893,10 +1102,10 @@ impl Heap {
         }
     }
 
-    fn scan_remembered(&mut self, work: &mut MarkWork) {
+    fn scan_remembered(&mut self, work: &mut MarkWork) -> Vec<CellPtr> {
         let remembered = core::mem::take(self.remembered.get_mut());
         let mut rem_visitor = Visitor::new();
-        for owner in remembered {
+        for &owner in &remembered {
             self.clear_logged(owner);
             rem_visitor.clear(true);
             let r = owner.as_cell_ref();
@@ -904,10 +1113,13 @@ impl Heap {
             if rem_visitor.saw_weak_or_ephemeron {
                 self.record_weak_owner(owner);
             }
+            work.unmovable
+                .extend(rem_visitor.readonly_cells.iter().copied());
             for &child in &rem_visitor.cells {
                 self.mark_cell(child, work);
             }
         }
+        remembered
     }
 
     fn scan_old_weak_owners(&self, work: &mut MarkWork) {
@@ -918,7 +1130,13 @@ impl Heap {
         }
     }
 
-    fn finish_minor_stats(&mut self, elapsed: Duration, promoted_bytes: usize) {
+    fn finish_minor_stats(
+        &mut self,
+        elapsed: Duration,
+        promoted_bytes: usize,
+        moved_objects: u64,
+        moved_bytes: usize,
+    ) {
         let prev_young = self.stats.young_allocated_bytes;
         let reclaimed = prev_young.saturating_sub(promoted_bytes);
         let new_old = self.stats.old_live_bytes + promoted_bytes;
@@ -928,6 +1146,8 @@ impl Heap {
         s.collections += 1;
         s.minor_collections += 1;
         s.reclaimed_bytes += reclaimed;
+        s.moved_objects += moved_objects;
+        s.moved_bytes += moved_bytes;
         s.young_allocated_bytes = 0;
         s.old_live_bytes = new_old;
         (s.live_bytes, s.last_pause, s.total_pause) = (new_live, elapsed, s.total_pause + elapsed);
@@ -939,12 +1159,20 @@ impl Heap {
                 .adapt_young_budget(self.young_budget, prev_young, promoted_bytes);
     }
 
-    fn finish_full_stats(&mut self, elapsed: Duration, marked_bytes: usize) {
+    fn finish_full_stats(
+        &mut self,
+        elapsed: Duration,
+        marked_bytes: usize,
+        moved_objects: u64,
+        moved_bytes: usize,
+    ) {
         let new_live = marked_bytes + self.perm.total_bytes;
         let s = &mut self.stats;
         s.collections += 1;
         s.full_collections += 1;
         s.reclaimed_bytes += s.live_bytes.saturating_sub(new_live);
+        s.moved_objects += moved_objects;
+        s.moved_bytes += moved_bytes;
         s.young_allocated_bytes = 0;
         s.old_live_bytes = marked_bytes;
         (s.live_bytes, s.last_pause, s.total_pause) = (new_live, elapsed, s.total_pause + elapsed);
@@ -977,14 +1205,21 @@ impl Heap {
         if self.perm.cells.contains(&addr) {
             return false;
         }
-        let marked_size = if let Some(newly) = self.large.mark(addr) {
-            newly.then(|| cell.as_cell_ref().byte_size())
-        } else {
-            self.immix
-                .mark_with_size(addr, || cell.as_cell_ref().byte_size())
-        };
-        if let Some(size) = marked_size {
+        if let Some(newly) = self.large.mark(addr) {
+            if newly {
+                work.marked_bytes += cell.as_cell_ref().byte_size();
+                work.live_large.push(cell);
+                work.stack.push(cell);
+                return true;
+            }
+            return false;
+        }
+        if let Some(size) = self
+            .immix
+            .mark_with_size(addr, || cell.as_cell_ref().byte_size())
+        {
             work.marked_bytes += size;
+            work.live_immix.push(cell);
             work.stack.push(cell);
             return true;
         }
