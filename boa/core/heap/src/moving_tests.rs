@@ -1479,3 +1479,275 @@ fn randomized_moving_gc_oracle_3000_steps() {
         "each finalizer must run exactly once"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 6. J2b-1: Move-safe O(1) identity-hash index in `HeapWeakMap`
+// ---------------------------------------------------------------------------
+
+const COLLISION_HASH_A: u32 = 0xDEAD_BEEF;
+const COLLISION_HASH_B: u32 = 0xCAFE_BABE;
+
+struct HashedEntrySpec {
+    key: Global<ManagedCell<MovableNode>>,
+    hash: u32,
+    expected_scalar: Option<i32>,
+    expected_obj_id: Option<u64>,
+    last_key_ptr: CellPtr,
+    last_val_ptr: Option<CellPtr>,
+}
+
+fn verify_hashed_entries(
+    heap: &Heap,
+    map: &Global<ManagedCell<HeapWeakMap>>,
+    live: &mut [HashedEntrySpec],
+    relocate_from: usize,
+) {
+    let no_gc = heap.no_gc();
+    let wm = map.get(no_gc).as_ref().value();
+    assert_eq!(wm.len(), live.len());
+    for (idx, spec) in live.iter_mut().enumerate() {
+        let expect_relocated = idx >= relocate_from;
+        let cur_key = spec.key.cell_ptr();
+        if expect_relocated {
+            assert_ne!(
+                cur_key, spec.last_key_ptr,
+                "move_all GC must relocate weak-map key"
+            );
+        }
+        spec.last_key_ptr = cur_key;
+        assert!(wm.contains_key_hashed(cur_key, spec.hash));
+        let raw = wm
+            .get_hashed(cur_key, spec.hash)
+            .expect("live key must be found via stable identity hash");
+        if let Some(expected) = spec.expected_scalar {
+            assert_eq!(raw, RawValue::from_i32(expected));
+        } else if let Some(expected_id) = spec.expected_obj_id {
+            let val_cell = Value::from_raw_checked(raw, no_gc)
+                .and_then(|v| v.as_gc::<ManagedCell<MovableNode>>(no_gc))
+                .expect("ephemeron value object must stay live");
+            let cur_val = val_cell.cell_ptr();
+            if expect_relocated && let Some(prev_val) = spec.last_val_ptr {
+                assert_ne!(cur_val, prev_val, "move_all GC must relocate value object");
+            }
+            spec.last_val_ptr = Some(cur_val);
+            assert_eq!(val_cell.as_ref().value().id, expected_id);
+        }
+    }
+}
+
+fn insert_legacy_unhashed_entries(
+    heap: &mut Heap,
+    scope: &crate::Scope<'_>,
+    map: Local<'_, ManagedCell<HeapWeakMap>>,
+    drops: &Rc<Cell<usize>>,
+    live: &mut Vec<HashedEntrySpec>,
+) -> usize {
+    for j in 0..2usize {
+        let id = u64::try_from(500 + j).expect("u64");
+        let key = heap.alloc_managed(scope, MovableNode::new(id, drops, None));
+        let wm = map.get(heap.no_gc()).as_ref().value();
+        let scalar = i32::try_from(700 + j).expect("i32");
+        assert_eq!(wm.insert(key.cell_ptr(), RawValue::from_i32(scalar)), None);
+        let hash = 0x2000_0000 + u32::try_from(j).expect("u32");
+        assert_eq!(
+            wm.get_hashed(key.cell_ptr(), hash),
+            Some(RawValue::from_i32(scalar))
+        );
+        if j == 0 {
+            assert_eq!(
+                wm.insert_hashed(key.cell_ptr(), hash, RawValue::from_i32(777)),
+                Some(RawValue::from_i32(scalar))
+            );
+        }
+        live.push(HashedEntrySpec {
+            key: heap.make_global(key.get(heap.no_gc())),
+            hash,
+            expected_scalar: Some(if j == 0 { 777 } else { scalar }),
+            expected_obj_id: None,
+            last_key_ptr: key.cell_ptr(),
+            last_val_ptr: None,
+        });
+    }
+    2
+}
+
+fn populate_large_hashed_weak_map(
+    heap: &mut Heap,
+    drops: &Rc<Cell<usize>>,
+) -> (
+    Global<ManagedCell<HeapWeakMap>>,
+    Vec<HashedEntrySpec>,
+    usize,
+) {
+    let mut allocated_nodes = 0usize;
+    let (map_global, live) = heap.scope(|heap, scope| {
+        let map = heap.alloc_managed(scope, HeapWeakMap::new());
+        let mut live = Vec::new();
+        for i in 0..240usize {
+            let id = u64::try_from(i + 1).expect("u64");
+            let key = heap.alloc_managed(scope, MovableNode::new(id, drops, None));
+            allocated_nodes += 1;
+            let (hash, keep) = if i < 40 {
+                (COLLISION_HASH_A, i < 30)
+            } else if i < 80 {
+                (COLLISION_HASH_B, i < 70)
+            } else {
+                (0x1000_0000 + u32::try_from(i).expect("u32"), i % 2 == 0)
+            };
+            let (raw_val, expected_scalar, expected_obj_id, val_ptr) = if i % 4 == 0 {
+                let val_id = 10_000 + id;
+                let v = heap.alloc_managed(scope, MovableNode::new(val_id, drops, None));
+                allocated_nodes += 1;
+                (
+                    v.get(heap.no_gc()).to_raw_value(),
+                    None,
+                    Some(val_id),
+                    Some(v.cell_ptr()),
+                )
+            } else {
+                let scalar = i32::try_from(i * 3 + 7).expect("i32");
+                (RawValue::from_i32(scalar), Some(scalar), None, None)
+            };
+            let wm = map.get(heap.no_gc()).as_ref().value();
+            assert_eq!(wm.insert_hashed(key.cell_ptr(), hash, raw_val), None);
+            if i == 0 {
+                assert_eq!(
+                    wm.insert_hashed(key.cell_ptr(), hash, RawValue::from_i32(-1)),
+                    Some(raw_val)
+                );
+                assert_eq!(
+                    wm.insert_hashed(key.cell_ptr(), hash, raw_val),
+                    Some(RawValue::from_i32(-1))
+                );
+            }
+            assert_eq!(wm.is_indexed(), i >= 16);
+            if keep {
+                live.push(HashedEntrySpec {
+                    key: heap.make_global(key.get(heap.no_gc())),
+                    hash,
+                    expected_scalar,
+                    expected_obj_id,
+                    last_key_ptr: key.cell_ptr(),
+                    last_val_ptr: val_ptr,
+                });
+            }
+        }
+        allocated_nodes += insert_legacy_unhashed_entries(heap, scope, map, drops, &mut live);
+        let wm = map.get(heap.no_gc()).as_ref().value();
+        assert!(wm.is_indexed() && wm.bucket_count() < wm.len());
+        (heap.make_global(map.get(heap.no_gc())), live)
+    });
+    (map_global, live, allocated_nodes)
+}
+
+fn append_young_colliding_entries(
+    heap: &mut Heap,
+    map_global: &Global<ManagedCell<HeapWeakMap>>,
+    drops: &Rc<Cell<usize>>,
+    live: &mut Vec<HashedEntrySpec>,
+) -> usize {
+    heap.scope(|heap, scope| {
+        for j in 0..12usize {
+            let id = u64::try_from(900 + j).expect("u64");
+            let k = heap.alloc_managed(scope, MovableNode::new(id, drops, None));
+            let hash = if j % 2 == 0 {
+                COLLISION_HASH_A
+            } else {
+                COLLISION_HASH_B
+            };
+            let scalar = i32::try_from(9000 + j).expect("i32");
+            let wm = map_global.get(heap.no_gc()).as_ref().value();
+            assert_eq!(
+                wm.insert_hashed(k.cell_ptr(), hash, RawValue::from_i32(scalar)),
+                None
+            );
+            live.push(HashedEntrySpec {
+                key: heap.make_global(k.get(heap.no_gc())),
+                hash,
+                expected_scalar: Some(scalar),
+                expected_obj_id: None,
+                last_key_ptr: k.cell_ptr(),
+                last_val_ptr: None,
+            });
+        }
+    });
+    12
+}
+
+#[test]
+fn heap_weak_map_identity_hash_index_survives_moving_gc_and_collisions() {
+    let drops = Rc::new(Cell::new(0usize));
+    let mut heap = Heap::new();
+    heap.set_move_all(true);
+    heap.set_verify_on_gc(true);
+
+    let (map_global, mut live, mut total_nodes) = populate_large_hashed_weak_map(&mut heap, &drops);
+    let mut prev_map_ptr = map_global.cell_ptr();
+
+    // Minor GC followed by two full GCs under `move_all`: every key, value object, and map moves.
+    for round in 0..3usize {
+        if round == 0 {
+            heap.collect_minor_with_verify(&[]);
+        } else {
+            heap.collect_with_verify(&[]);
+        }
+        let cur_map_ptr = map_global.cell_ptr();
+        assert_ne!(cur_map_ptr, prev_map_ptr, "map itself must relocate");
+        prev_map_ptr = cur_map_ptr;
+        verify_hashed_entries(&heap, &map_global, &mut live, 0);
+    }
+
+    // Remove a mix of colliding and unique entries using `remove_hashed`.
+    let mut removed_count = 0usize;
+    let mut kept = Vec::with_capacity(live.len());
+    for (idx, spec) in live.into_iter().enumerate() {
+        if (idx < 15) || (30..45).contains(&idx) || (70..90).contains(&idx) {
+            let wm = map_global.get(heap.no_gc()).as_ref().value();
+            assert!(wm.remove_hashed(spec.key.cell_ptr(), spec.hash).is_some());
+            assert!(!wm.contains_key_hashed(spec.key.cell_ptr(), spec.hash));
+            assert_eq!(wm.get_hashed(spec.key.cell_ptr(), spec.hash), None);
+            removed_count += 1;
+        } else {
+            kept.push(spec);
+        }
+    }
+    assert_eq!(removed_count, 50);
+    live = kept;
+    let old_count = live.len();
+    verify_hashed_entries(&heap, &map_global, &mut live, usize::MAX);
+
+    // Insert new young colliding keys reusing vacated slots, then run minor moving GC
+    // (minor GC relocates the newly added young keys while leaving promoted old keys in place).
+    total_nodes += append_young_colliding_entries(&mut heap, &map_global, &drops, &mut live);
+    heap.collect_minor_with_verify(&[]);
+    verify_hashed_entries(&heap, &map_global, &mut live, old_count);
+
+    // Compact shrinks backing slots exactly to live count while preserving all colliding keys.
+    {
+        let wm = map_global.get(heap.no_gc()).as_ref().value();
+        assert!(wm.raw_slot_count() > wm.len());
+        wm.compact();
+        assert_eq!(wm.raw_slot_count(), live.len());
+        assert!(wm.is_indexed());
+    }
+    heap.collect_with_verify(&[]);
+    verify_hashed_entries(&heap, &map_global, &mut live, 0);
+
+    // Drop down to 10 survivors and verify compact returns to linear mode.
+    live.truncate(10);
+    heap.collect_with_verify(&[]);
+    {
+        let wm = map_global.get(heap.no_gc()).as_ref().value();
+        assert_eq!(wm.len(), 10);
+        wm.compact();
+        assert_eq!(wm.raw_slot_count(), 10);
+        assert!(!wm.is_indexed(), "compacting to <= 16 drops hash index");
+    }
+    verify_hashed_entries(&heap, &map_global, &mut live, usize::MAX);
+
+    drop(live);
+    drop(map_global);
+    heap.collect_with_verify(&[]);
+    assert_eq!(heap.stats().live_bytes, 0);
+    assert_eq!(drops.get(), total_nodes);
+}

@@ -121,6 +121,13 @@ impl<T: NativeObject> HeapObj<T> {
         JsObject::equals(&self.0, &other.0)
     }
 
+    /// Returns this object's move-stable, non-zero 32-bit identity hash.
+    #[inline]
+    #[must_use]
+    pub fn identity_hash(&self) -> u32 {
+        self.0.identity_hash()
+    }
+
     /// Returns a stable identity address for the underlying object allocation.
     #[inline]
     #[must_use]
@@ -162,7 +169,7 @@ impl<T: NativeObject> Eq for HeapObj<T> {}
 impl<T: NativeObject> Hash for HeapObj<T> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
+        self.identity_hash().hash(state);
     }
 }
 

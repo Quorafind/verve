@@ -2,13 +2,17 @@
 
 #![forbid(unsafe_code)]
 
+use core::hash::{Hash, Hasher};
 use core::mem::{align_of, size_of};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use boa_gc::{Gc, GcRefCell, WeakGc};
+use rustc_hash::FxHasher;
 use thin_vec::ThinVec;
+
+use crate::builtins::object::OrdinaryObject;
 
 use crate::heap::{
     HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakObj, ManagedCell, Trace,
@@ -371,4 +375,177 @@ fn object_storage_indexed_properties_and_private_elements_end_to_end() {
         ))
         .expect("end-to-end eval succeeds");
     assert_eq!(res.as_i32(), Some(44));
+}
+
+fn deterministic_hash<T: Hash>(value: &T) -> u64 {
+    let mut hasher = FxHasher::default();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn assert_js_map_set_with_colliding_object_keys() {
+    let mut context = Context::default();
+    let c1 = JsObject::with_object_proto(context.intrinsics());
+    let c2 = JsObject::with_object_proto(context.intrinsics());
+    let c3 = JsObject::with_object_proto(context.intrinsics());
+    for obj in [&c1, &c2, &c3] {
+        obj.set_identity_hash_for_test(0xABCD_1234);
+    }
+    let global = context.global_object();
+    global
+        .set(js_string!("c1"), c1, false, &mut context)
+        .expect("set c1");
+    global
+        .set(js_string!("c2"), c2, false, &mut context)
+        .expect("set c2");
+    global
+        .set(js_string!("c3"), c3, false, &mut context)
+        .expect("set c3");
+
+    let res = context
+        .eval(Source::from_bytes(
+            r#"
+            const m = new Map();
+            const s = new Set();
+            m.set(c1, 10).set(c2, 20).set(c3, 30);
+            s.add(c1).add(c2).add(c3);
+            const extras = [];
+            for (let i = 0; i < 24; i++) {
+                const o = { i };
+                extras.push(o);
+                m.set(o, i * 2);
+                s.add(o);
+            }
+            const beforeOk = m.size === 27 && s.size === 27
+                && m.get(c1) === 10 && m.get(c2) === 20 && m.get(c3) === 30
+                && extras.every((o, i) => m.get(o) === i * 2 && s.has(o));
+            m.delete(c2);
+            s.delete(c2);
+            beforeOk && m.size === 26 && s.size === 26
+                && m.get(c1) === 10 && !m.has(c2) && m.get(c3) === 30
+                && s.has(c1) && !s.has(c2) && s.has(c3);
+            "#,
+        ))
+        .expect("Map/Set eval succeeds");
+    assert_eq!(res.as_boolean(), Some(true));
+}
+
+#[test]
+fn js_object_identity_hash_lazy_stable_and_map_set_semantics() {
+    // 1. Lazy initialization, borrow_mut safety, and upcast/downcast consistency.
+    let typed = JsObject::new_unique(None, OrdinaryObject);
+    assert_eq!(typed.raw_identity_hash(), 0);
+    let h = {
+        let _mut_guard = typed.borrow_mut();
+        typed.identity_hash()
+    };
+    assert_ne!(h, 0);
+    assert_eq!(typed.raw_identity_hash(), h);
+    assert_eq!(typed.identity_hash(), h);
+    assert_eq!(typed.clone().identity_hash(), h);
+
+    let erased = typed.upcast();
+    assert_eq!(erased.identity_hash(), h);
+    assert_eq!(HeapObj::from(erased.clone()).identity_hash(), h);
+    let roundtrip = erased
+        .downcast::<OrdinaryObject>()
+        .expect("downcast back to OrdinaryObject");
+    assert_eq!(roundtrip.identity_hash(), h);
+
+    // 2. Hash for JsObject / JsValue / HeapObj depends only on identity_hash, not memory address.
+    let obj_a = JsObject::with_null_proto();
+    let obj_b = JsObject::with_null_proto();
+    assert!(!JsObject::equals(&obj_a, &obj_b));
+    obj_a.set_identity_hash_for_test(0x1357_2468);
+    obj_b.set_identity_hash_for_test(0x1357_2468);
+    assert_eq!(deterministic_hash(&obj_a), deterministic_hash(&obj_b));
+    assert_eq!(
+        deterministic_hash(&JsValue::from(obj_a.clone())),
+        deterministic_hash(&JsValue::from(obj_b.clone()))
+    );
+    assert_eq!(
+        deterministic_hash(&HeapObj::from(obj_a.clone())),
+        deterministic_hash(&HeapObj::from(obj_b.clone()))
+    );
+
+    let mut set = HashSet::new();
+    set.insert(obj_a.clone());
+    set.insert(obj_b.clone());
+    assert_eq!(set.len(), 2);
+    assert!(set.contains(&obj_a) && set.contains(&obj_b));
+
+    // 3. End-to-end JS Map and Set with colliding 32-bit identity hashes and distinct objects.
+    assert_js_map_set_with_colliding_object_keys();
+}
+
+#[test]
+fn forward_transition_identity_hash_buckets_collisions_and_pruning() {
+    let handle = std::thread::spawn(|| {
+        boa_gc::set_zeal(GcZeal::Off);
+        let root = SharedShape::root();
+
+        // Dedicated null-prototype slot coexists with object-prototype hash buckets.
+        let shape_null = root.change_prototype_transition(None);
+        assert_eq!(root.prototype_transitions_count().0, 1);
+        assert_eq!(
+            root.lookup_prototype_transition(&None)
+                .map(|s| s.to_addr_usize()),
+            Some(shape_null.to_addr_usize())
+        );
+
+        // Force three distinct prototype objects into the exact same 32-bit identity hash bucket.
+        let proto_a = JsObject::with_null_proto();
+        let proto_b = JsObject::with_null_proto();
+        let proto_c = JsObject::with_null_proto();
+        for proto in [&proto_a, &proto_b, &proto_c] {
+            proto.set_identity_hash_for_test(0x5A5A_A5A5);
+        }
+        let weak_a = HeapWeakObj::from_js_object(&proto_a);
+        let weak_b = HeapWeakObj::from_js_object(&proto_b);
+
+        let shape_a = root.change_prototype_transition(Some(proto_a.clone()));
+        let shape_b = root.change_prototype_transition(Some(proto_b.clone()));
+        assert_ne!(shape_a.to_addr_usize(), shape_b.to_addr_usize());
+        assert_eq!(root.prototype_transitions_count().0, 3);
+
+        // Both colliding prototypes hit their respective shapes; absent colliding proto_c misses
+        // without disturbing live entries in the same bucket.
+        assert_eq!(
+            root.lookup_prototype_transition(&Some(proto_a.clone()))
+                .map(|s| s.to_addr_usize()),
+            Some(shape_a.to_addr_usize())
+        );
+        assert_eq!(
+            root.lookup_prototype_transition(&Some(proto_b.clone()))
+                .map(|s| s.to_addr_usize()),
+            Some(shape_b.to_addr_usize())
+        );
+        assert!(root.lookup_prototype_transition(&Some(proto_c)).is_none());
+        assert_eq!(root.prototype_transitions_count().0, 3);
+
+        // Collect proto_a while keeping proto_b and null alive; lookup prunes only proto_a.
+        drop(shape_a);
+        drop(proto_a);
+        boa_gc::force_collect();
+        assert!(!weak_a.is_alive());
+        assert!(weak_b.is_alive());
+        assert_eq!(
+            root.lookup_prototype_transition(&Some(proto_b.clone()))
+                .map(|s| s.to_addr_usize()),
+            Some(shape_b.to_addr_usize())
+        );
+        assert_eq!(root.prototype_transitions_count().0, 2);
+
+        // Collect remaining prototypes and shapes; empty bucket and null slot are pruned cleanly.
+        drop(shape_b);
+        drop(proto_b);
+        drop(shape_null);
+        boa_gc::force_collect();
+        assert!(!weak_b.is_alive());
+        assert!(root.lookup_prototype_transition(&None).is_none());
+        assert_eq!(root.prototype_transitions_count().0, 0);
+    });
+    handle
+        .join()
+        .expect("identity-hash forward transition test thread succeeded");
 }
