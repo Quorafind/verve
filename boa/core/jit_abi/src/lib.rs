@@ -1,0 +1,461 @@
+//! Shared `#[repr(C)]` ABI definitions between `boa_heap`, `boa_masm`, `boa_mir`, and `boa_engine`.
+//!
+//! This crate has zero dependencies and holds only value encodings, layout offsets, status codes,
+//! and runtime helper identifiers so compiler crates never touch the runtime or GC heap.
+
+#![cfg_attr(not(test), forbid(clippy::unwrap_used))]
+
+use core::mem::{offset_of, size_of};
+
+/// Quiet canonical `NaN` bit pattern.
+pub const CANONICAL_NAN: u64 = 0x7FF8_0000_0000_0000;
+/// Upper-16-bit tag for 32-bit signed integers.
+pub const INT32_TAG: u64 = 0x7FF9_0000_0000_0000;
+/// Upper-16-bit tag for booleans (`0` = false, `1` = true).
+pub const BOOLEAN_TAG: u64 = 0x7FFA_0000_0000_0000;
+/// Encoded `false` value.
+pub const FALSE_BITS: u64 = BOOLEAN_TAG;
+/// Encoded `true` value.
+pub const TRUE_BITS: u64 = BOOLEAN_TAG | 1;
+/// Upper-16-bit tag for `null`, `undefined`, and the internal `HOLE` sentinel.
+pub const OTHER_TAG: u64 = 0x7FFB_0000_0000_0000;
+/// Encoded `null` value.
+pub const NULL_BITS: u64 = OTHER_TAG;
+/// Encoded `undefined` value.
+pub const UNDEFINED_BITS: u64 = OTHER_TAG | 1;
+/// Internal TDZ / sparse-element hole sentinel; must never escape to JavaScript.
+pub const HOLE_BITS: u64 = OTHER_TAG | 2;
+/// Upper-16-bit tag for GC object cell pointers.
+pub const OBJECT_TAG: u64 = 0x7FFC_0000_0000_0000;
+/// Upper-16-bit tag for string pointers.
+pub const STRING_TAG: u64 = 0x7FFD_0000_0000_0000;
+/// Upper-16-bit tag for symbol pointers.
+pub const SYMBOL_TAG: u64 = 0x7FFE_0000_0000_0000;
+/// Upper-16-bit tag for `BigInt` pointers.
+pub const BIGINT_TAG: u64 = 0x7FFF_0000_0000_0000;
+/// Mask extracting the upper 16 tag bits.
+pub const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
+/// Mask extracting the lower 48 pointer payload bits.
+pub const POINTER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+/// Minimum alignment in bytes for every heap cell.
+pub const CELL_ALIGN: usize = 8;
+/// Low-bit marker placed in a cell header word during moving GC forwarding (J2b).
+pub const FORWARDING_BIT: usize = 1;
+
+/// Classification of a NaN-boxed [`RawValue`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ValueTag {
+    /// IEEE-754 double (including canonical `NaN` and infinities).
+    Float64 = 0,
+    /// Signed 32-bit integer stored inline in the low 32 bits.
+    Int32 = 1,
+    /// JavaScript boolean (`true` or `false`).
+    Bool = 2,
+    /// JavaScript `null`.
+    Null = 3,
+    /// JavaScript `undefined`.
+    Undefined = 4,
+    /// Internal hole sentinel for TDZ and sparse arrays.
+    Hole = 5,
+    /// Pointer to a GC-managed object cell.
+    Object = 6,
+    /// Pointer to a string representation.
+    String = 7,
+    /// Pointer to a symbol representation.
+    Symbol = 8,
+    /// Pointer to a `BigInt` representation.
+    BigInt = 9,
+}
+
+/// NaN-boxed 64-bit value shared across the heap, JS stack frames, and JIT code.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RawValue(u64);
+
+impl RawValue {
+    /// Encoded `null`.
+    pub const NULL: Self = Self(NULL_BITS);
+    /// Encoded `undefined`.
+    pub const UNDEFINED: Self = Self(UNDEFINED_BITS);
+    /// Encoded internal hole sentinel.
+    pub const HOLE: Self = Self(HOLE_BITS);
+    /// Encoded `false`.
+    pub const FALSE: Self = Self(FALSE_BITS);
+    /// Encoded `true`.
+    pub const TRUE: Self = Self(TRUE_BITS);
+    /// Encoded canonical `NaN`.
+    pub const NAN: Self = Self(CANONICAL_NAN);
+
+    /// Wraps raw 64-bit payload bits without validating the tag.
+    #[must_use]
+    pub const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    /// Returns the underlying 64-bit representation.
+    #[must_use]
+    pub const fn to_bits(self) -> u64 {
+        self.0
+    }
+
+    /// Encodes a 32-bit signed integer.
+    #[must_use]
+    pub const fn from_i32(value: i32) -> Self {
+        #[allow(clippy::cast_sign_loss)]
+        Self(INT32_TAG | (value as u32 as u64))
+    }
+
+    /// Encodes an IEEE-754 double, canonicalizing all `NaN` payloads so they cannot forge tags.
+    #[must_use]
+    pub const fn from_f64(value: f64) -> Self {
+        if value.is_nan() {
+            Self::NAN
+        } else {
+            Self(value.to_bits())
+        }
+    }
+
+    /// Encodes a boolean.
+    #[must_use]
+    pub const fn from_bool(value: bool) -> Self {
+        if value { Self::TRUE } else { Self::FALSE }
+    }
+
+    /// Encodes an aligned non-null 48-bit pointer with the given pointer tag.
+    #[must_use]
+    const fn from_tagged_addr(tag: u64, addr: usize) -> Option<Self> {
+        let bits = addr as u64;
+        if bits == 0 || (bits & !POINTER_MASK) != 0 || (addr & (CELL_ALIGN - 1)) != 0 {
+            return None;
+        }
+        Some(Self(tag | bits))
+    }
+
+    /// Encodes a heap object cell address.
+    #[must_use]
+    pub const fn from_object_addr(addr: usize) -> Option<Self> {
+        Self::from_tagged_addr(OBJECT_TAG, addr)
+    }
+
+    /// Encodes a string pointer address.
+    #[must_use]
+    pub const fn from_string_addr(addr: usize) -> Option<Self> {
+        Self::from_tagged_addr(STRING_TAG, addr)
+    }
+
+    /// Encodes a symbol pointer address.
+    #[must_use]
+    pub const fn from_symbol_addr(addr: usize) -> Option<Self> {
+        Self::from_tagged_addr(SYMBOL_TAG, addr)
+    }
+
+    /// Encodes a `BigInt` pointer address.
+    #[must_use]
+    pub const fn from_bigint_addr(addr: usize) -> Option<Self> {
+        Self::from_tagged_addr(BIGINT_TAG, addr)
+    }
+
+    /// Classifies this value into its [`ValueTag`].
+    #[must_use]
+    pub const fn tag(self) -> ValueTag {
+        match self.0 & TAG_MASK {
+            INT32_TAG => ValueTag::Int32,
+            BOOLEAN_TAG => ValueTag::Bool,
+            OTHER_TAG => match self.0 {
+                NULL_BITS => ValueTag::Null,
+                UNDEFINED_BITS => ValueTag::Undefined,
+                HOLE_BITS => ValueTag::Hole,
+                _ => ValueTag::Float64,
+            },
+            OBJECT_TAG => ValueTag::Object,
+            STRING_TAG => ValueTag::String,
+            SYMBOL_TAG => ValueTag::Symbol,
+            BIGINT_TAG => ValueTag::BigInt,
+            _ => ValueTag::Float64,
+        }
+    }
+
+    /// Returns `true` if this value holds a tagged pointer (object, string, symbol, or `BigInt`).
+    #[must_use]
+    pub const fn is_pointer(self) -> bool {
+        (self.0 & TAG_MASK) >= OBJECT_TAG && (self.0 & TAG_MASK) <= BIGINT_TAG
+    }
+
+    /// Returns `true` if this value holds a heap object cell pointer.
+    #[must_use]
+    pub const fn is_object(self) -> bool {
+        (self.0 & TAG_MASK) == OBJECT_TAG
+    }
+
+    /// Returns `true` if this value is the internal `HOLE` sentinel.
+    #[must_use]
+    pub const fn is_hole(self) -> bool {
+        self.0 == HOLE_BITS
+    }
+
+    /// Extracts an inline `i32` if tagged as [`ValueTag::Int32`].
+    #[must_use]
+    pub const fn as_i32(self) -> Option<i32> {
+        if (self.0 & TAG_MASK) == INT32_TAG {
+            #[allow(clippy::cast_possible_truncation)]
+            Some((self.0 as u32).cast_signed())
+        } else {
+            None
+        }
+    }
+
+    /// Extracts a double if tagged as [`ValueTag::Float64`].
+    #[must_use]
+    pub const fn as_f64(self) -> Option<f64> {
+        if matches!(self.tag(), ValueTag::Float64) {
+            Some(f64::from_bits(self.0))
+        } else {
+            None
+        }
+    }
+
+    /// Extracts a boolean if tagged as [`ValueTag::Bool`].
+    #[must_use]
+    pub const fn as_bool(self) -> Option<bool> {
+        match self.0 {
+            FALSE_BITS => Some(false),
+            TRUE_BITS => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Extracts the 48-bit address if this value carries a tagged pointer.
+    #[must_use]
+    pub const fn as_pointer_addr(self) -> Option<usize> {
+        if self.is_pointer() {
+            #[allow(clippy::cast_possible_truncation)]
+            Some((self.0 & POINTER_MASK) as usize)
+        } else {
+            None
+        }
+    }
+}
+
+/// Fast-path bump-pointer allocation window embedded inside [`JitContext`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bump {
+    /// Address of the next free byte (8-byte aligned).
+    pub cursor: usize,
+    /// Exclusive upper bound of the current contiguous free line range.
+    pub limit: usize,
+}
+
+/// Machine-code-visible execution state shared between the runtime and JIT tiers.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JitContext {
+    /// Bump allocation cursor and limit for inline allocation fast paths.
+    pub bump: Bump,
+    /// Allocation budget threshold for triggering minor GC.
+    pub young_limit: usize,
+    /// Base address of the GC side table metadata (reserved for J2 write barriers).
+    pub side_table_base: usize,
+    /// Mask aligning a cell address down to its Immix block start.
+    pub block_mask: usize,
+    /// Exclusive upper bound of the JS stack.
+    pub stack_limit: usize,
+    /// Non-zero when a JavaScript exception is pending on the context.
+    pub pending_exception: u8,
+    /// Non-zero when an interrupt, GC safepoint, or termination was requested.
+    pub interrupt_flag: u8,
+}
+
+/// Fixed byte offsets of [`JitContext`] and [`Bump`] fields checked at compile time.
+pub mod jit_context_offsets {
+    use super::{Bump, JitContext, offset_of};
+
+    /// Byte offset of `Bump::cursor`.
+    pub const BUMP_CURSOR: usize = offset_of!(Bump, cursor);
+    /// Byte offset of `Bump::limit`.
+    pub const BUMP_LIMIT: usize = offset_of!(Bump, limit);
+    /// Byte offset of `JitContext::bump`.
+    pub const BUMP: usize = offset_of!(JitContext, bump);
+    /// Byte offset of `JitContext::bump.cursor`.
+    pub const CURSOR: usize = BUMP + BUMP_CURSOR;
+    /// Byte offset of `JitContext::bump.limit`.
+    pub const LIMIT: usize = BUMP + BUMP_LIMIT;
+    /// Byte offset of `JitContext::young_limit`.
+    pub const YOUNG_LIMIT: usize = offset_of!(JitContext, young_limit);
+    /// Byte offset of `JitContext::side_table_base`.
+    pub const SIDE_TABLE_BASE: usize = offset_of!(JitContext, side_table_base);
+    /// Byte offset of `JitContext::block_mask`.
+    pub const BLOCK_MASK: usize = offset_of!(JitContext, block_mask);
+    /// Byte offset of `JitContext::stack_limit`.
+    pub const STACK_LIMIT: usize = offset_of!(JitContext, stack_limit);
+    /// Byte offset of `JitContext::pending_exception`.
+    pub const PENDING_EXCEPTION: usize = offset_of!(JitContext, pending_exception);
+    /// Byte offset of `JitContext::interrupt_flag`.
+    pub const INTERRUPT_FLAG: usize = offset_of!(JitContext, interrupt_flag);
+}
+
+const _: () = {
+    assert!(size_of::<RawValue>() == 8);
+    assert!(size_of::<Bump>() == 2 * size_of::<usize>());
+    assert!(jit_context_offsets::CURSOR == 0);
+    assert!(jit_context_offsets::LIMIT == size_of::<usize>());
+    assert!(jit_context_offsets::YOUNG_LIMIT == 2 * size_of::<usize>());
+    assert!(jit_context_offsets::SIDE_TABLE_BASE == 3 * size_of::<usize>());
+    assert!(jit_context_offsets::BLOCK_MASK == 4 * size_of::<usize>());
+    assert!(jit_context_offsets::STACK_LIMIT == 5 * size_of::<usize>());
+    assert!(jit_context_offsets::PENDING_EXCEPTION == 6 * size_of::<usize>());
+    assert!(jit_context_offsets::INTERRUPT_FLAG == 6 * size_of::<usize>() + 1);
+};
+
+/// Status code returned across the `extern "C"` JIT/runtime boundary.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Status {
+    /// Completed normally; result is in the return register.
+    Ok = 0,
+    /// A JavaScript exception is stored on the context.
+    Exception = 1,
+    /// Execution must deoptimize to T0/T1.
+    Deopt = 2,
+}
+
+/// Identifiers of `extern "C"` runtime helper entry points callable from JIT code.
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuntimeFn {
+    /// Slow-path heap allocation when bump allocation overflows the current line range.
+    AllocSlow = 0,
+    /// Generational write barrier slow path.
+    WriteBarrier = 1,
+    /// Deoptimization exit handler.
+    Deoptimize = 2,
+    /// Tiering budget check and interrupt poll.
+    TieringCheck = 3,
+    /// Generic JS call fallback.
+    CallGeneric = 4,
+    /// Generic JS constructor fallback.
+    ConstructGeneric = 5,
+    /// Generic binary `+` (including string concatenation and `ToPrimitive`).
+    AddGeneric = 6,
+    /// Generic `ToBoolean` conversion.
+    ToBoolean = 7,
+    /// Generic named property lookup fallback.
+    GetNamedGeneric = 8,
+    /// Generic named property store fallback.
+    SetNamedGeneric = 9,
+    /// Generic keyed property lookup fallback.
+    GetKeyedGeneric = 10,
+    /// Generic keyed property store fallback.
+    SetKeyedGeneric = 11,
+    /// Throw a `ReferenceError` when reading an uninitialized TDZ hole.
+    ThrowTdzHole = 12,
+    /// Stack overflow `RangeError`.
+    ThrowStackOverflow = 13,
+}
+
+/// Pure-data layout table passed to compiler backends (`boa_mir`, `boa_masm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetLayout {
+    /// Pointer width in bytes (8 on 64-bit targets).
+    pub pointer_bytes: u8,
+    /// Size in bytes of every cell's leading header word.
+    pub cell_header_bytes: u8,
+    /// Byte offset of `JitContext::bump.cursor`.
+    pub jcx_bump_cursor: u16,
+    /// Byte offset of `JitContext::bump.limit`.
+    pub jcx_bump_limit: u16,
+    /// Byte offset of `JitContext::pending_exception`.
+    pub jcx_pending_exception: u16,
+    /// Byte offset of `JitContext::interrupt_flag`.
+    pub jcx_interrupt_flag: u16,
+}
+
+impl TargetLayout {
+    /// Layout constants for the current compilation target.
+    #[allow(clippy::cast_possible_truncation)]
+    pub const HOST: Self = Self {
+        pointer_bytes: size_of::<usize>() as u8,
+        cell_header_bytes: size_of::<usize>() as u8,
+        jcx_bump_cursor: jit_context_offsets::CURSOR as u16,
+        jcx_bump_limit: jit_context_offsets::LIMIT as u16,
+        jcx_pending_exception: jit_context_offsets::PENDING_EXCEPTION as u16,
+        jcx_interrupt_flag: jit_context_offsets::INTERRUPT_FLAG as u16,
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_value_round_trips_scalars_and_tags() {
+        assert_eq!(RawValue::NULL.tag(), ValueTag::Null);
+        assert_eq!(RawValue::UNDEFINED.tag(), ValueTag::Undefined);
+        assert_eq!(RawValue::HOLE.tag(), ValueTag::Hole);
+        assert!(RawValue::HOLE.is_hole());
+        assert!(!RawValue::UNDEFINED.is_hole());
+        assert_eq!(RawValue::from_bool(false).as_bool(), Some(false));
+        assert_eq!(RawValue::from_bool(true).as_bool(), Some(true));
+
+        for v in [i32::MIN, -1, 0, 1, 42, i32::MAX] {
+            let raw = RawValue::from_i32(v);
+            assert_eq!(raw.tag(), ValueTag::Int32);
+            assert_eq!(raw.as_i32(), Some(v));
+            assert!(!raw.is_pointer());
+        }
+
+        for f in [0.0, -0.0, 1.5, -1e100, f64::INFINITY, f64::NEG_INFINITY] {
+            let raw = RawValue::from_f64(f);
+            assert_eq!(raw.tag(), ValueTag::Float64);
+            assert_eq!(raw.as_f64().map(f64::to_bits), Some(f.to_bits()));
+        }
+
+        let crafted_nan = f64::from_bits(OBJECT_TAG | 0x1234_5678);
+        assert!(crafted_nan.is_nan());
+        let boxed_nan = RawValue::from_f64(crafted_nan);
+        assert_eq!(boxed_nan.to_bits(), CANONICAL_NAN);
+        assert_eq!(boxed_nan.tag(), ValueTag::Float64);
+        assert!(!boxed_nan.is_pointer());
+    }
+
+    #[test]
+    fn raw_value_validates_pointer_alignment_and_width() {
+        assert!(RawValue::from_object_addr(0).is_none());
+        assert!(RawValue::from_object_addr(0x1004).is_none());
+        assert!(RawValue::from_object_addr(1usize << 48).is_none());
+
+        let addr = 0x0000_1234_5678_9AB0usize;
+        let obj = RawValue::from_object_addr(addr).expect("valid aligned 48-bit address");
+        assert_eq!(obj.tag(), ValueTag::Object);
+        assert!(obj.is_object());
+        assert!(obj.is_pointer());
+        assert_eq!(obj.as_pointer_addr(), Some(addr));
+
+        let sym = RawValue::from_symbol_addr(addr).expect("valid symbol address");
+        assert_eq!(sym.tag(), ValueTag::Symbol);
+        assert!(!sym.is_object());
+        assert!(sym.is_pointer());
+        assert_eq!(sym.as_pointer_addr(), Some(addr));
+    }
+
+    #[test]
+    fn host_target_layout_matches_offsets() {
+        assert_eq!(
+            usize::from(TargetLayout::HOST.jcx_bump_cursor),
+            jit_context_offsets::CURSOR
+        );
+        assert_eq!(
+            usize::from(TargetLayout::HOST.jcx_bump_limit),
+            jit_context_offsets::LIMIT
+        );
+        assert_eq!(
+            usize::from(TargetLayout::HOST.jcx_pending_exception),
+            jit_context_offsets::PENDING_EXCEPTION
+        );
+        assert_eq!(
+            usize::from(TargetLayout::HOST.jcx_interrupt_flag),
+            jit_context_offsets::INTERRUPT_FLAG
+        );
+    }
+}

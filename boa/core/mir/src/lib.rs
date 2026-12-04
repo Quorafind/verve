@@ -1,0 +1,31 @@
+//! SSA mid-level IR, graph builder, dominator verifier, and text printer for Boa JIT v2 (T2).
+
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), forbid(clippy::unwrap_used))]
+pub mod builder;
+pub mod effects;
+pub mod index;
+pub mod ir;
+pub mod print;
+pub mod snapshot;
+#[cfg(test)]
+mod tests;
+pub mod verify;
+pub use builder::FuncBuilder;
+pub use effects::{AliasKinds, AliasSet, Effects};
+pub use index::{
+    AllocId, AtomId, BlockId, BuiltinId, FsId, FunctionRef, HeapRef, Idx, IndexVec, InstId,
+    ProtectorId, Reg, ValueId,
+};
+pub use ir::{
+    BitOp, Block, CallTarget, ConstVal, Def, DeoptReason, FieldKind, FloatCmp, FrameState, FsValue,
+    Func, Inst, IntCmp, IntrinsicOp, OnOverflow, Op, OpSignature, OperandRepr, Repr, Terminator,
+    TypeSet, TypedArrayKind, ValueData, VirtualObject,
+};
+pub use print::format_func;
+pub use snapshot::{
+    CompareBits, CompiledFunction, ConstSnap, Dependency, DependencyEpochs, FunctionSnap,
+    HandlerSnap, IcSnap, IcState, PropertyDetailsSnap, SfiFlags, ShapeSnap, SlotSnap, Snapshot,
+    StubField, StubSnap, TypeBits,
+};
+pub use verify::{DomTree, VerifyError, verify};

@@ -1,0 +1,358 @@
+//! Unsafe memory primitives, cell headers, and aligned backing regions.
+//!
+//! All `unsafe` code in `boa_heap` lives in this module; every other module is
+//! `#![forbid(unsafe_code)]`.
+
+use core::alloc::Layout;
+use core::cell::Cell;
+use core::fmt;
+use core::marker::PhantomData;
+use core::mem::{align_of, size_of};
+use core::ptr::{self, NonNull};
+use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
+
+use boa_jit_abi::{CELL_ALIGN, FORWARDING_BIT, RawValue};
+
+use crate::gc::Visitor;
+
+/// Size and alignment in bytes of every `ImmixSpace` block (32 `KiB`).
+pub const BLOCK_SIZE: usize = 32 * 1024;
+/// Size in bytes of every `ImmixSpace` line (256 B).
+pub const LINE_SIZE: usize = 256;
+/// Number of lines in one `ImmixSpace` block (128).
+pub const LINES_PER_BLOCK: usize = BLOCK_SIZE / LINE_SIZE;
+/// Bitmask aligning any address inside an `ImmixSpace` block down to its block base.
+pub const BLOCK_MASK: usize = !(BLOCK_SIZE - 1);
+/// Maximum byte size routed to `ImmixSpace`; larger cells go to `LargeSpace` (8 `KiB`).
+pub const LARGE_THRESHOLD: usize = 8 * 1024;
+/// Number of `u64` words in a per-block bitmap with 1 bit per 8 bytes (64).
+pub const BITMAP_WORDS: usize = BLOCK_SIZE / CELL_ALIGN / 64;
+
+const _: () = {
+    assert!(BLOCK_SIZE.is_power_of_two() && LINE_SIZE.is_power_of_two() && CELL_ALIGN == 8);
+    assert!(LINES_PER_BLOCK == 128 && BITMAP_WORDS == 64 && LARGE_THRESHOLD < BLOCK_SIZE);
+    assert!(size_of::<CellHeader>() == CELL_ALIGN && align_of::<CellHeader>() == CELL_ALIGN);
+    assert!(size_of::<Cell<RawValue>>() == CELL_ALIGN);
+};
+
+/// Rounds `size` up to the next multiple of power-of-two `align`.
+///
+/// # Panics
+///
+/// Panics if rounding `size` up overflows `usize`.
+#[must_use]
+pub const fn align_up(size: usize, align: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    match size.checked_add(align - 1) {
+        Some(v) => v & !(align - 1),
+        None => panic!("size overflow in align_up"),
+    }
+}
+
+/// Leading 8-byte header stored at the start of every heap cell (low bit reserved for J2b).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellHeader(NonNull<CellShape>);
+
+impl CellHeader {
+    /// Creates a header pointing to a static [`CellShape`].
+    #[must_use]
+    pub const fn new(shape: &'static CellShape) -> Self {
+        Self(NonNull::from_ref(shape))
+    }
+
+    /// Returns the static [`CellShape`] referenced by this header.
+    #[must_use]
+    pub fn shape(self) -> &'static CellShape {
+        // SAFETY: `CellHeader` is only built from `&'static CellShape`; J1 never forwards cells.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+/// Static descriptor referenced by every cell's leading [`CellHeader`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CellShape {
+    /// Sizing, tracing, and finalization rules shared by all cells with this shape.
+    pub kind: &'static CellKind,
+}
+
+/// Rule describing how a cell's byte size is computed.
+#[derive(Clone, Copy)]
+pub enum SizeRule {
+    /// Fixed unaligned byte size matching `size_of::<T>()`.
+    Fixed(usize),
+    /// Variable byte size computed from the initialized cell.
+    Dynamic(fn(CellRef<'_>) -> usize),
+}
+
+impl fmt::Debug for SizeRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fixed(n) => write!(f, "Fixed({n})"),
+            Self::Dynamic(_) => f.write_str("Dynamic(..)"),
+        }
+    }
+}
+
+/// Metadata defining sizing, tracing, and optional finalization for a family of cells.
+#[derive(Clone, Copy)]
+pub struct CellKind {
+    /// Diagnostic name of this cell kind.
+    pub name: &'static str,
+    /// Size rule for cells of this kind.
+    pub size: SizeRule,
+    /// Outgoing reference tracer invoked during GC marking and verification.
+    pub trace: fn(CellRef<'_>, &mut Visitor),
+    /// Optional finalizer called once on cell death or when the heap is dropped.
+    pub finalize: Option<fn(CellRef<'_>)>,
+}
+
+impl fmt::Debug for CellKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CellKind({}, {:?})", self.name, self.size)
+    }
+}
+
+/// Opaque, copyable handle to an allocated heap cell; borrow via [`crate::Heap::cell_ref`].
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CellPtr(NonNull<CellHeader>);
+
+impl CellPtr {
+    /// Returns the raw byte address of the cell start.
+    #[must_use]
+    pub fn addr(self) -> usize {
+        self.0.as_ptr() as usize
+    }
+
+    /// Encodes this cell address as a NaN-boxed [`RawValue`] object pointer.
+    #[must_use]
+    pub fn to_raw_value(self) -> Option<RawValue> {
+        RawValue::from_object_addr(self.addr())
+    }
+
+    pub(crate) fn from_addr(addr: usize) -> Option<Self> {
+        let ok = addr != 0 && addr.is_multiple_of(CELL_ALIGN);
+        ok.then(|| NonNull::new(ptr::with_exposed_provenance_mut(addr)))?
+            .map(Self)
+    }
+
+    pub(crate) fn read_header_word(self) -> usize {
+        // SAFETY: Only invoked on verified live cell addresses aligned to `CELL_ALIGN`.
+        unsafe { self.0.as_ptr().cast::<usize>().read() }
+    }
+
+    pub(crate) fn as_cell_ref<'a>(self) -> CellRef<'a> {
+        CellRef(self, PhantomData)
+    }
+}
+
+/// Short-lived borrowed view of a live heap cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellRef<'a>(CellPtr, PhantomData<&'a CellHeader>);
+
+impl<'a> CellRef<'a> {
+    /// Returns the [`CellShape`] stored in this cell's leading header.
+    #[must_use]
+    pub fn shape(self) -> &'static CellShape {
+        // SAFETY: `CellRef` is only built for live, initialized cells with valid headers.
+        let header = unsafe { self.0.0.as_ref() };
+        debug_assert!(((header.0.as_ptr() as usize) & FORWARDING_BIT) == 0);
+        header.shape()
+    }
+
+    /// Returns the [`CellKind`] for this cell.
+    #[must_use]
+    pub fn kind(self) -> &'static CellKind {
+        self.shape().kind
+    }
+
+    pub(crate) fn raw_byte_size(self) -> usize {
+        match self.kind().size {
+            SizeRule::Fixed(size) => size,
+            SizeRule::Dynamic(compute) => compute(self),
+        }
+    }
+
+    /// Returns the 8-byte aligned heap footprint of this cell.
+    #[must_use]
+    pub fn byte_size(self) -> usize {
+        align_up(self.raw_byte_size(), CELL_ALIGN)
+    }
+
+    /// Downcasts this cell to `&'a T` after checking shape identity, alignment, and size.
+    #[must_use]
+    pub fn downcast_ref<T: 'static>(self, expected_shape: &'static CellShape) -> Option<&'a T> {
+        let ok = ptr::eq(self.shape(), expected_shape)
+            && align_of::<T>() <= CELL_ALIGN
+            && size_of::<T>() <= self.byte_size();
+        // SAFETY: Shape identity, alignment <= `CELL_ALIGN`, and bounds were verified above.
+        ok.then(|| unsafe { &*self.0.0.as_ptr().cast::<T>() })
+    }
+
+    /// Reads the leading `u64` word right after [`CellHeader`] without calling [`SizeRule::Dynamic`].
+    #[must_use]
+    pub fn read_dynamic_len_word(self) -> u64 {
+        // SAFETY: Dynamic cells calling this store an initialized `u64` at byte offset 8.
+        unsafe { self.0.0.as_ptr().cast::<u64>().add(1).read() }
+    }
+
+    /// Views the payload immediately following [`CellHeader`] as mutable [`Cell<RawValue>`] slots.
+    #[must_use]
+    pub fn payload_values(self) -> &'a [Cell<RawValue>] {
+        let count = self.byte_size().saturating_sub(CELL_ALIGN) / CELL_ALIGN;
+        // SAFETY: `CellHeader` and `Cell<RawValue>` are 8-byte aligned and any 8 bytes form a `RawValue`.
+        unsafe { core::slice::from_raw_parts(self.0.0.as_ptr().add(1).cast(), count) }
+    }
+
+    /// Creates a validated [`WeakSlotRef`] for a [`WeakSlot`] residing inside this cell's payload.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` lies outside this cell's payload byte range.
+    #[must_use]
+    pub fn weak_slot_ref(self, slot: &WeakSlot) -> WeakSlotRef {
+        let (start, addr) = (self.0.addr(), ptr::from_ref(slot) as usize);
+        assert!(
+            addr >= start + CELL_ALIGN && addr + size_of::<WeakSlot>() <= start + self.byte_size()
+        );
+        WeakSlotRef(NonNull::from_ref(slot))
+    }
+}
+
+/// Weak reference slot inside a heap cell, cleared automatically by GC when its target dies.
+#[repr(transparent)]
+#[derive(Debug, Default)]
+pub struct WeakSlot(Cell<Option<CellPtr>>);
+
+impl WeakSlot {
+    /// Creates a weak slot initialized with `target`.
+    #[must_use]
+    pub const fn new(target: Option<CellPtr>) -> Self {
+        Self(Cell::new(target))
+    }
+
+    /// Returns the referenced cell, or `None` if empty or cleared by GC.
+    #[must_use]
+    pub fn get(&self) -> Option<CellPtr> {
+        self.0.get()
+    }
+
+    /// Updates the target of this weak slot.
+    pub fn set(&self, target: Option<CellPtr>) {
+        self.0.set(target);
+    }
+}
+
+/// Validated handle to a [`WeakSlot`] inside a live cell, scoped to one GC or verification pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeakSlotRef(NonNull<WeakSlot>);
+
+impl WeakSlotRef {
+    pub(crate) fn get(self) -> Option<CellPtr> {
+        // SAFETY: Built via `CellRef::weak_slot_ref` inside a live cell and used before sweep.
+        unsafe { self.0.as_ref().get() }
+    }
+
+    pub(crate) fn clear(self) {
+        // SAFETY: Same validity invariant as `get`; single-threaded interior mutability via `Cell`.
+        unsafe { self.0.as_ref().set(None) }
+    }
+}
+
+/// Owned, aligned, zero-initialized memory region backing all three heap spaces.
+#[derive(Debug)]
+pub(crate) struct RawRegion {
+    ptr: NonNull<u64>,
+    pub(crate) layout: Layout,
+}
+
+impl RawRegion {
+    pub(crate) fn new_aligned(byte_len: usize, align: usize) -> Self {
+        let aligned = align_up(byte_len.max(CELL_ALIGN), CELL_ALIGN);
+        assert!(align >= CELL_ALIGN);
+        let layout = Layout::from_size_align(aligned, align).expect("valid RawRegion layout");
+        // SAFETY: `aligned >= CELL_ALIGN > 0` and `align >= 8` is validated by `Layout`.
+        #[allow(clippy::cast_ptr_alignment)]
+        let raw = unsafe { alloc_zeroed(layout) }.cast::<u64>();
+        let ptr = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout));
+        debug_assert!(ptr.as_ptr().expose_provenance().is_multiple_of(align));
+        Self { ptr, layout }
+    }
+
+    pub(crate) fn base_addr(&self) -> usize {
+        self.ptr.as_ptr() as usize
+    }
+
+    pub(crate) fn cell_at(&self, offset: usize) -> CellPtr {
+        assert!(offset < self.layout.size() && offset.is_multiple_of(CELL_ALIGN));
+        // SAFETY: `offset` is 8-byte aligned and within `self.layout.size()`.
+        let hdr = unsafe { self.ptr.as_ptr().add(offset / CELL_ALIGN).cast() };
+        CellPtr(NonNull::new(hdr).expect("non-null"))
+    }
+
+    fn zero_slot(&mut self, offset: usize, aligned: usize) -> *mut u64 {
+        assert!(offset.is_multiple_of(CELL_ALIGN) && aligned.is_multiple_of(CELL_ALIGN));
+        assert!(
+            offset
+                .checked_add(aligned)
+                .is_some_and(|e| e <= self.layout.size())
+        );
+        // SAFETY: `[offset..offset + aligned)` lies in bounds and is 8-byte word-aligned.
+        unsafe {
+            let dst = self.ptr.as_ptr().add(offset / CELL_ALIGN);
+            dst.write_bytes(0, aligned / CELL_ALIGN);
+            dst
+        }
+    }
+
+    pub(crate) fn write_fixed<T: 'static>(
+        &mut self,
+        off: usize,
+        shape: &'static CellShape,
+        val: T,
+    ) -> CellPtr {
+        assert!(size_of::<T>() >= CELL_ALIGN && align_of::<T>() <= CELL_ALIGN);
+        let head_ptr = ptr::from_ref(&val).cast::<*const CellShape>();
+        // SAFETY: `size_of::<T>() >= size_of::<*const CellShape>()`; raw read preserves provenance.
+        assert!(
+            ptr::eq(unsafe { head_ptr.read_unaligned() }, shape),
+            "mismatched CellHeader"
+        );
+        let dst = self.zero_slot(off, align_up(size_of::<T>(), CELL_ALIGN));
+        // SAFETY: `dst` is 8-byte aligned, zeroed, and sized for `T`.
+        unsafe {
+            dst.cast::<T>().write(val);
+            CellPtr(NonNull::new_unchecked(dst.cast()))
+        }
+    }
+
+    pub(crate) fn write_dynamic<F: FnOnce(&mut [u8])>(
+        &mut self,
+        off: usize,
+        shape: &'static CellShape,
+        total: usize,
+        init: F,
+    ) -> CellPtr {
+        assert!(total >= CELL_ALIGN);
+        let dst = self.zero_slot(off, align_up(total, CELL_ALIGN));
+        // SAFETY: `dst` is 8-byte aligned, zeroed, and sized for `total`.
+        unsafe {
+            dst.cast::<CellHeader>().write(CellHeader::new(shape));
+            let body = core::slice::from_raw_parts_mut(
+                dst.cast::<u8>().add(CELL_ALIGN),
+                total - CELL_ALIGN,
+            );
+            init(body);
+            CellPtr(NonNull::new_unchecked(dst.cast()))
+        }
+    }
+}
+
+impl Drop for RawRegion {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `self.layout` in `RawRegion::new_aligned`.
+        unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout) }
+    }
+}
