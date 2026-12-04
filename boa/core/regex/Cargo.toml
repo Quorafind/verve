@@ -10,6 +10,7 @@ rust-version.workspace = true
 
 [dependencies]
 bitflags.workspace = true
+boa_masm.workspace = true
 
 [lints]
 workspace = true

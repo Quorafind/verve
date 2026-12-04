@@ -1,10 +1,12 @@
 //! Character classification, ECMAScript case canonicalization, and compiled character classes.
 
+#![forbid(unsafe_code)]
+
 use crate::Flags;
 
 pub(crate) const MAX_CP: u32 = 0x10_FFFF;
 const DIGIT_BITS: [u64; 2] = [0x03FF_0000_0000_0000, 0];
-const WORD_BITS: [u64; 2] = [0x03FF_0000_0000_0000, 0x07FF_FFFE_87FF_FFFE];
+pub(crate) const WORD_BITS: [u64; 2] = [0x03FF_0000_0000_0000, 0x07FF_FFFE_87FF_FFFE];
 const SPACE_BITS: [u64; 2] = [0x0000_0001_0000_3E00, 0];
 const SPACE_LO: [u32; 8] = [0xA0, 0x1680, 0x2000, 0x2028, 0x202F, 0x205F, 0x3000, 0xFEFF];
 const SPACE_HI: [u32; 8] = [0xA0, 0x1680, 0x200A, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF];
@@ -68,6 +70,39 @@ impl CharClass {
     pub fn ascii_only_bitmap(&self) -> Option<[u64; 2]> {
         let ok = !self.negated && self.ranges.is_empty() && !(self.unicode && self.ignore_case);
         ok.then_some(self.ascii_bits)
+    }
+    pub(crate) const fn is_negated(&self) -> bool {
+        self.negated
+    }
+    pub(crate) const fn ascii_bits(&self) -> [u64; 2] {
+        self.ascii_bits
+    }
+    pub(crate) fn ranges(&self) -> &[(u32, u32)] {
+        &self.ranges
+    }
+    /// Returns `true` if non-Unicode JIT matching (`ascii_bits` + `ranges` without
+    /// non-ASCII case folding) is bit-for-bit identical to `matches_u32`.
+    pub(crate) fn is_jit_compatible(&self) -> bool {
+        if !self.ignore_case || self.ranges.is_empty() || self.ranges == [(128, MAX_CP)] {
+            return true;
+        }
+        let is_space = self.ranges.len() == SPACE_LO.len()
+            && self
+                .ranges
+                .iter()
+                .copied()
+                .eq(SPACE_LO.into_iter().zip(SPACE_HI));
+        if is_space {
+            return true;
+        }
+        let mut cur = 128;
+        let mut not_space = Vec::with_capacity(SPACE_LO.len() + 1);
+        for (lo, hi) in SPACE_LO.into_iter().zip(SPACE_HI) {
+            not_space.push((cur, lo - 1));
+            cur = hi + 1;
+        }
+        not_space.push((cur, MAX_CP));
+        self.ranges == not_space
     }
     fn or_bits(&mut self, b: [u64; 2]) {
         self.ascii_bits = [self.ascii_bits[0] | b[0], self.ascii_bits[1] | b[1]];
