@@ -31,6 +31,7 @@ use crate::{
     builtins::{Promise, promise::PromiseCapability},
     bytecompiler::{BindingAccessOpcode, ByteCompiler, FunctionSpec, ToJsString},
     environments::{DeclarativeEnvironment, EnvironmentStack},
+    heap::{HeapBox, HeapRefCell},
     job::NativeAsyncJob,
     js_string,
     module::ModuleKind,
@@ -66,17 +67,17 @@ enum ModuleStatus {
         ancestor_index: usize,
     },
     PreLinked {
-        environment: Gc<DeclarativeEnvironment>,
+        environment: HeapBox<DeclarativeEnvironment>,
         context: SourceTextContext,
         ancestor_index: usize,
     },
     Linked {
-        environment: Gc<DeclarativeEnvironment>,
+        environment: HeapBox<DeclarativeEnvironment>,
         context: SourceTextContext,
         ancestor_index: usize,
     },
     Evaluating {
-        environment: Gc<DeclarativeEnvironment>,
+        environment: HeapBox<DeclarativeEnvironment>,
         context: SourceTextContext,
         top_level_capability: Option<PromiseCapability>,
         cycle_root: Module,
@@ -84,7 +85,7 @@ enum ModuleStatus {
         async_evaluation_order: Option<usize>,
     },
     EvaluatingAsync {
-        environment: Gc<DeclarativeEnvironment>,
+        environment: HeapBox<DeclarativeEnvironment>,
         context: SourceTextContext,
         top_level_capability: Option<PromiseCapability>,
         cycle_root: Module,
@@ -92,7 +93,7 @@ enum ModuleStatus {
         pending_async_dependencies: usize,
     },
     Evaluated {
-        environment: Gc<DeclarativeEnvironment>,
+        environment: HeapBox<DeclarativeEnvironment>,
         top_level_capability: Option<PromiseCapability>,
         cycle_root: Module,
         error: Option<JsError>,
@@ -201,7 +202,7 @@ impl ModuleStatus {
             | ModuleStatus::Linked { environment, .. }
             | ModuleStatus::Evaluating { environment, .. }
             | ModuleStatus::EvaluatingAsync { environment, .. }
-            | ModuleStatus::Evaluated { environment, .. } => Some(environment.clone()),
+            | ModuleStatus::Evaluated { environment, .. } => Some(environment.to_gc()),
         }
     }
 
@@ -228,7 +229,7 @@ impl ModuleStatus {
 #[boa_gc(unsafe_no_drop)]
 enum ModuleSource {
     Ast(#[unsafe_ignore_trace] Box<boa_ast::Module>),
-    Compiled(Box<CompiledModule>),
+    Compiled(Box<StoredCompiledModule>),
 }
 
 /// A module's compiled code: its scope, its body and the functions it declares, which linking
@@ -246,6 +247,40 @@ pub(crate) struct CompiledModule {
     pub(crate) eager: bool,
 }
 
+/// In-heap storage for [`CompiledModule`] using [`HeapBox<CodeBlock>`].
+#[derive(Debug, Clone, Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
+struct StoredCompiledModule {
+    #[unsafe_ignore_trace]
+    scope: boa_ast::scope::Scope,
+    codeblock: HeapBox<CodeBlock>,
+    #[unsafe_ignore_trace]
+    functions: Vec<(u32, BindingLocator)>,
+    eager: bool,
+}
+
+impl From<CompiledModule> for StoredCompiledModule {
+    fn from(compiled: CompiledModule) -> Self {
+        Self {
+            scope: compiled.scope,
+            codeblock: HeapBox::from_gc(compiled.codeblock),
+            functions: compiled.functions,
+            eager: compiled.eager,
+        }
+    }
+}
+
+impl StoredCompiledModule {
+    fn to_compiled(&self) -> CompiledModule {
+        CompiledModule {
+            scope: self.scope.clone(),
+            codeblock: self.codeblock.to_gc(),
+            functions: self.functions.clone(),
+            eager: self.eager,
+        }
+    }
+}
+
 /// The execution context of a [`SourceTextModule`].
 ///
 /// Stores the required context data that needs to be in place before executing the
@@ -253,7 +288,7 @@ pub(crate) struct CompiledModule {
 #[derive(Clone, Trace, Finalize)]
 #[boa_gc(unsafe_no_drop)]
 struct SourceTextContext {
-    codeblock: Gc<CodeBlock>,
+    codeblock: HeapBox<CodeBlock>,
     environments: EnvironmentStack,
     realm: Realm,
 }
@@ -273,10 +308,10 @@ impl std::fmt::Debug for SourceTextContext {
 /// [spec]: https://tc39.es/ecma262/#sec-source-text-module-records
 #[derive(Trace, Finalize)]
 pub(crate) struct SourceTextModule {
-    status: GcRefCell<ModuleStatus>,
-    loaded_modules: GcRefCell<FxHashMap<super::ModuleRequest, Module>>,
-    async_parent_modules: GcRefCell<Vec<Module>>,
-    import_meta: GcRefCell<Option<JsObject>>,
+    status: HeapRefCell<ModuleStatus>,
+    loaded_modules: HeapRefCell<FxHashMap<super::ModuleRequest, Module>>,
+    async_parent_modules: HeapRefCell<Vec<Module>>,
+    import_meta: HeapRefCell<Option<JsObject>>,
     #[unsafe_ignore_trace]
     code: ModuleCode,
 }
@@ -490,13 +525,13 @@ impl SourceTextModule {
         // }.
         // Most of this can be ignored, since `Status` takes care of the remaining state.
         Self {
-            status: GcRefCell::new(ModuleStatus::Unlinked {
+            status: HeapRefCell::new(ModuleStatus::Unlinked {
                 source: ModuleSource::Ast(Box::new(source)),
                 source_text,
             }),
-            loaded_modules: GcRefCell::default(),
-            async_parent_modules: GcRefCell::default(),
-            import_meta: GcRefCell::default(),
+            loaded_modules: HeapRefCell::default(),
+            async_parent_modules: HeapRefCell::default(),
+            import_meta: HeapRefCell::default(),
             code: ModuleCode {
                 has_tla,
                 requested_modules,
@@ -1678,7 +1713,7 @@ impl SourceTextModule {
         source_text: &SourceText,
         lazy: bool,
         context: &mut Context,
-    ) -> JsResult<CompiledModule> {
+    ) -> JsResult<StoredCompiledModule> {
         let env = source.scope().clone();
         let spanned_source_text = SpannedSourceText::new_source_only(source_text.clone());
         let mut compiler = ByteCompiler::new(
@@ -1788,8 +1823,8 @@ impl SourceTextModule {
 
         compiler.compile_module_item_list(source.items());
 
-        let codeblock = Gc::new(compiler.finish());
-        Ok(CompiledModule {
+        let codeblock = HeapBox::new(compiler.finish());
+        Ok(StoredCompiledModule {
             scope: env,
             codeblock,
             functions,
@@ -1827,7 +1862,7 @@ impl SourceTextModule {
             ModuleStatus::Unlinked {
                 source: ModuleSource::Compiled(compiled),
                 source_text,
-            } if compiled.eager => Some(((**compiled).clone(), source_text.clone())),
+            } if compiled.eager => Some((compiled.to_compiled(), source_text.clone())),
             _ => None,
         }
     }
@@ -1844,13 +1879,13 @@ impl SourceTextModule {
         source_text: SourceText,
     ) -> Self {
         Self {
-            status: GcRefCell::new(ModuleStatus::Unlinked {
-                source: ModuleSource::Compiled(Box::new(compiled)),
+            status: HeapRefCell::new(ModuleStatus::Unlinked {
+                source: ModuleSource::Compiled(Box::new(compiled.into())),
                 source_text,
             }),
-            loaded_modules: GcRefCell::default(),
-            async_parent_modules: GcRefCell::default(),
-            import_meta: GcRefCell::default(),
+            loaded_modules: HeapRefCell::default(),
+            async_parent_modules: HeapRefCell::default(),
+            import_meta: HeapRefCell::default(),
             code,
         }
     }
@@ -1910,7 +1945,7 @@ impl SourceTextModule {
         //
         // The module's code, compiled now from its syntax tree, or already (for a code cache, or
         // read from one).
-        let CompiledModule {
+        let StoredCompiledModule {
             scope: env,
             codeblock,
             functions,
@@ -2011,7 +2046,7 @@ impl SourceTextModule {
         // 14. Set the LexicalEnvironment of moduleContext to module.[[Environment]].
         // 15. Set the PrivateEnvironment of moduleContext to null.
         let call_frame = CallFrame::new(
-            codeblock.clone(),
+            codeblock.to_gc(),
             Some(ActiveRunnable::Module(module_self.clone())),
             envs,
             realm.clone(),
@@ -2106,7 +2141,7 @@ impl SourceTextModule {
         // 16. Set module.[[Context]] to moduleContext.
         self.status.borrow_mut().transition(|state| match state {
             ModuleStatus::Linking { ancestor_index, .. } => ModuleStatus::PreLinked {
-                environment: env,
+                environment: HeapBox::from_gc(env),
                 ancestor_index,
                 context: SourceTextContext {
                     codeblock,
@@ -2151,7 +2186,7 @@ impl SourceTextModule {
         // 7. Set the LexicalEnvironment of moduleContext to module.[[Environment]].
         let env_fp = environments.len() as u32;
         let callframe = CallFrame::new(
-            codeblock,
+            codeblock.into_gc(),
             Some(ActiveRunnable::Module(module_self.clone())),
             environments,
             realm,
@@ -2193,13 +2228,13 @@ impl SourceTextModule {
 
     /// Gets the loaded modules of this module.
     pub(crate) fn loaded_modules(&self) -> &GcRefCell<FxHashMap<super::ModuleRequest, Module>> {
-        &self.loaded_modules
+        self.loaded_modules.as_gc_ref_cell()
     }
 
     /// Gets the import meta object of this module, or initializes
     /// it using the provided callback.
     pub(crate) fn import_meta(&self) -> &GcRefCell<Option<JsObject>> {
-        &self.import_meta
+        self.import_meta.as_gc_ref_cell()
     }
 
     /// Gets the declarative environment of this module.

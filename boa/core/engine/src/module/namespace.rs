@@ -5,6 +5,7 @@ use rustc_hash::{FxHashMap, FxHasher};
 
 use boa_gc::{Finalize, Trace};
 
+use crate::heap::HeapVal;
 use crate::object::internal_methods::immutable_prototype::immutable_prototype_exotic_set_prototype_of;
 use crate::object::internal_methods::{
     InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
@@ -38,7 +39,7 @@ pub struct ModuleNamespace {
     /// a lookup to check if the pointer is alive. The logic is correct either way.
     #[unsafe_ignore_trace]
     resolved_bindings: FxHashMap<JsString, ResolvedBinding>,
-    marker: Option<(JsString, JsValue)>,
+    marker: Option<(JsString, HeapVal)>,
 }
 
 impl JsData for ModuleNamespace {
@@ -132,7 +133,7 @@ impl ModuleNamespace {
                 .expect("namespace factory creates a module namespace");
             if data.exports.insert(name.clone()) {
                 data.exports.sort();
-                data.marker = Some((name, value));
+                data.marker = Some((name, HeapVal::from_js_value(value)));
             }
         }
         namespace
@@ -343,7 +344,7 @@ fn module_namespace_exotic_try_get(
     if let Some((name, value)) = &obj.marker
         && name == &export_name
     {
-        return Ok(Some(value.clone()));
+        return Ok(Some(value.to_js_value()));
     }
 
     // 4. Let m be O.[[Module]].
@@ -436,7 +437,7 @@ fn module_namespace_exotic_get(
     if let Some((name, value)) = &obj.marker
         && name == &export_name
     {
-        return Ok(value.clone());
+        return Ok(value.to_js_value());
     }
 
     // 4. Let m be O.[[Module]].

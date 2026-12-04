@@ -5,6 +5,7 @@ use boa_gc::{Finalize, Trace};
 use crate::{
     JsSymbol,
     builtins::{Array, OrdinaryObject, iterable::IteratorPrototypes, uri::UriFunctions},
+    heap::HeapObj,
     js_string,
     object::{
         CONSTRUCTOR, JsFunction, JsObject, Object, PROTOTYPE,
@@ -72,32 +73,36 @@ impl Intrinsics {
 /// Stores a constructor (such as `Object`) and its corresponding prototype.
 #[derive(Debug, Trace, Finalize, Clone)]
 pub struct StandardConstructor {
-    constructor: JsFunction,
-    prototype: JsObject,
+    constructor: HeapObj,
+    prototype: HeapObj,
 }
 
 impl StandardConstructor {
     /// Creates an uninitialized `StandardConstructor` in `heap`.
     pub(crate) fn uninit(heap: &mut boa_heap::Heap) -> Self {
         Self {
-            constructor: JsFunction::empty_intrinsic_function_in(true, heap),
-            prototype: JsObject::with_null_proto_in(heap),
+            constructor: HeapObj::from_js_object(
+                JsFunction::empty_intrinsic_function_in(true, heap).into(),
+            ),
+            prototype: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
         }
     }
 
     /// Creates a new `StandardConstructor` from the constructor and the prototype.
     pub(crate) fn new(constructor: JsFunction, prototype: JsObject) -> Self {
         Self {
-            constructor,
-            prototype,
+            constructor: HeapObj::from_js_object(constructor.into()),
+            prototype: HeapObj::from_js_object(prototype),
         }
     }
 
     /// Build a constructor with a defined prototype in `heap`.
     fn with_prototype(prototype: JsObject, heap: &mut boa_heap::Heap) -> Self {
         Self {
-            constructor: JsFunction::empty_intrinsic_function_in(true, heap),
-            prototype,
+            constructor: HeapObj::from_js_object(
+                JsFunction::empty_intrinsic_function_in(true, heap).into(),
+            ),
+            prototype: HeapObj::from_js_object(prototype),
         }
     }
 
@@ -107,7 +112,7 @@ impl StandardConstructor {
     #[inline]
     #[must_use]
     pub fn prototype(&self) -> JsObject {
-        self.prototype.clone()
+        self.prototype.to_js_object()
     }
 
     /// Return the constructor object.
@@ -116,7 +121,7 @@ impl StandardConstructor {
     #[inline]
     #[must_use]
     pub fn constructor(&self) -> JsObject {
-        self.constructor.clone().into()
+        self.constructor.to_js_object()
     }
 }
 
@@ -222,10 +227,10 @@ impl StandardConstructors {
             async_generator_function: StandardConstructor::uninit(heap),
             proxy: StandardConstructor::uninit(heap),
             date: StandardConstructor::uninit(heap),
-            function: StandardConstructor {
-                constructor: JsFunction::empty_intrinsic_function_in(true, heap),
-                prototype: JsFunction::empty_intrinsic_function_in(false, heap).into(),
-            },
+            function: StandardConstructor::with_prototype(
+                JsFunction::empty_intrinsic_function_in(false, heap).into(),
+                heap,
+            ),
             async_function: StandardConstructor::uninit(heap),
             generator_function: StandardConstructor::uninit(heap),
             array: StandardConstructor::with_prototype(arr_proto, heap),
@@ -1084,76 +1089,76 @@ impl StandardConstructors {
 #[derive(Debug, Trace, Finalize)]
 pub struct IntrinsicObjects {
     /// [`%Reflect%`](https://tc39.es/ecma262/#sec-reflect)
-    reflect: JsObject,
+    reflect: HeapObj,
 
     /// [`%Math%`](https://tc39.es/ecma262/#sec-math)
-    math: JsObject,
+    math: HeapObj,
 
     /// [`%JSON%`](https://tc39.es/ecma262/#sec-json)
-    json: JsObject,
+    json: HeapObj,
 
     /// [`%ThrowTypeError%`](https://tc39.es/ecma262/#sec-%throwtypeerror%)
-    throw_type_error: JsFunction,
+    throw_type_error: HeapObj,
 
     /// [`%Array.prototype.values%`](https://tc39.es/ecma262/#sec-array.prototype.values)
-    array_prototype_values: JsFunction,
+    array_prototype_values: HeapObj,
 
     /// [`%Array.prototype.toString%`](https://tc39.es/ecma262/#sec-array.prototype.tostring)
-    array_prototype_to_string: JsFunction,
+    array_prototype_to_string: HeapObj,
 
     /// Cached iterator prototypes.
     iterator_prototypes: IteratorPrototypes,
 
     /// [`%GeneratorFunction.prototype.prototype%`](https://tc39.es/ecma262/#sec-properties-of-generator-prototype)
-    generator: JsObject,
+    generator: HeapObj,
 
     /// [`%AsyncGeneratorFunction.prototype.prototype%`](https://tc39.es/ecma262/#sec-properties-of-asyncgenerator-prototype)
-    async_generator: JsObject,
+    async_generator: HeapObj,
 
     /// [`%Atomics%`](https://tc39.es/ecma262/#sec-atomics)
-    atomics: JsObject,
+    atomics: HeapObj,
 
     /// [`%eval%`](https://tc39.es/ecma262/#sec-eval-x)
-    eval: JsFunction,
+    eval: HeapObj,
 
     /// URI related functions
     uri_functions: UriFunctions,
 
     /// [`%isFinite%`](https://tc39.es/ecma262/#sec-isfinite-number)
-    is_finite: JsFunction,
+    is_finite: HeapObj,
 
     /// [`%isNaN%`](https://tc39.es/ecma262/#sec-isnan-number)
-    is_nan: JsFunction,
+    is_nan: HeapObj,
 
     /// [`%parseFloat%`](https://tc39.es/ecma262/#sec-parsefloat-string)
-    parse_float: JsFunction,
+    parse_float: HeapObj,
 
     /// [`%parseInt%`](https://tc39.es/ecma262/#sec-parseint-string-radix)
-    parse_int: JsFunction,
+    parse_int: HeapObj,
 
     /// [`%escape%`](https://tc39.es/ecma262/#sec-escape-string)
     #[cfg(feature = "annex-b")]
-    escape: JsFunction,
+    escape: HeapObj,
 
     /// [`%unescape%`](https://tc39.es/ecma262/#sec-unescape-string)
     #[cfg(feature = "annex-b")]
-    unescape: JsFunction,
+    unescape: HeapObj,
 
     /// [`%Intl%`](https://tc39.es/ecma402/#intl-object)
     #[cfg(feature = "intl")]
-    intl: JsObject<Intl>,
+    intl: HeapObj<Intl>,
 
     /// [`%SegmentsPrototype%`](https://tc39.es/ecma402/#sec-%segmentsprototype%-object)
     #[cfg(feature = "intl")]
-    segments_prototype: JsObject,
+    segments_prototype: HeapObj,
 
     /// [`%Temporal%`](https://tc39.es/proposal-temporal/#sec-temporal-objects)
     #[cfg(feature = "temporal")]
-    temporal: JsObject,
+    temporal: HeapObj,
 
     /// [`%Temporal.Now%`](https://tc39.es/proposal-temporal/#sec-temporal-now-object)
     #[cfg(feature = "temporal")]
-    now: JsObject,
+    now: HeapObj,
 }
 
 impl IntrinsicObjects {
@@ -1166,35 +1171,40 @@ impl IntrinsicObjects {
     /// [`Realm::initialize`]: crate::realm::Realm::initialize
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn uninit(heap: &mut boa_heap::Heap) -> Option<Self> {
+        let empty_fn = |heap: &mut boa_heap::Heap| {
+            HeapObj::from_js_object(JsFunction::empty_intrinsic_function_in(false, heap).into())
+        };
+        let empty_obj =
+            |heap: &mut boa_heap::Heap| HeapObj::from_js_object(JsObject::with_null_proto_in(heap));
         Some(Self {
-            reflect: JsObject::with_null_proto_in(heap),
-            math: JsObject::with_null_proto_in(heap),
-            json: JsObject::with_null_proto_in(heap),
-            throw_type_error: JsFunction::empty_intrinsic_function_in(false, heap),
-            array_prototype_values: JsFunction::empty_intrinsic_function_in(false, heap),
-            array_prototype_to_string: JsFunction::empty_intrinsic_function_in(false, heap),
+            reflect: empty_obj(heap),
+            math: empty_obj(heap),
+            json: empty_obj(heap),
+            throw_type_error: empty_fn(heap),
+            array_prototype_values: empty_fn(heap),
+            array_prototype_to_string: empty_fn(heap),
             iterator_prototypes: IteratorPrototypes::uninit(heap),
-            generator: JsObject::with_null_proto_in(heap),
-            async_generator: JsObject::with_null_proto_in(heap),
-            atomics: JsObject::with_null_proto_in(heap),
-            eval: JsFunction::empty_intrinsic_function_in(false, heap),
+            generator: empty_obj(heap),
+            async_generator: empty_obj(heap),
+            atomics: empty_obj(heap),
+            eval: empty_fn(heap),
             uri_functions: UriFunctions::uninit(heap),
-            is_finite: JsFunction::empty_intrinsic_function_in(false, heap),
-            is_nan: JsFunction::empty_intrinsic_function_in(false, heap),
-            parse_float: JsFunction::empty_intrinsic_function_in(false, heap),
-            parse_int: JsFunction::empty_intrinsic_function_in(false, heap),
+            is_finite: empty_fn(heap),
+            is_nan: empty_fn(heap),
+            parse_float: empty_fn(heap),
+            parse_int: empty_fn(heap),
             #[cfg(feature = "annex-b")]
-            escape: JsFunction::empty_intrinsic_function_in(false, heap),
+            escape: empty_fn(heap),
             #[cfg(feature = "annex-b")]
-            unescape: JsFunction::empty_intrinsic_function_in(false, heap),
+            unescape: empty_fn(heap),
             #[cfg(feature = "intl")]
-            intl: JsObject::new_unique_in(None, Intl::new()?, heap),
+            intl: HeapObj::from_js_object(JsObject::new_unique_in(None, Intl::new()?, heap)),
             #[cfg(feature = "intl")]
-            segments_prototype: JsObject::with_null_proto_in(heap),
+            segments_prototype: empty_obj(heap),
             #[cfg(feature = "temporal")]
-            temporal: JsObject::with_null_proto_in(heap),
+            temporal: empty_obj(heap),
             #[cfg(feature = "temporal")]
-            now: JsObject::with_null_proto_in(heap),
+            now: empty_obj(heap),
         })
     }
 
@@ -1204,7 +1214,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn throw_type_error(&self) -> JsFunction {
-        self.throw_type_error.clone()
+        JsFunction::from_object_unchecked(self.throw_type_error.to_js_object())
     }
 
     /// Gets the [`%Array.prototype.values%`][spec] intrinsic function.
@@ -1213,7 +1223,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn array_prototype_values(&self) -> JsFunction {
-        self.array_prototype_values.clone()
+        JsFunction::from_object_unchecked(self.array_prototype_values.to_js_object())
     }
 
     /// Gets the [`%Array.prototype.toString%`][spec] intrinsic function.
@@ -1222,7 +1232,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn array_prototype_to_string(&self) -> JsFunction {
-        self.array_prototype_to_string.clone()
+        JsFunction::from_object_unchecked(self.array_prototype_to_string.to_js_object())
     }
 
     /// Gets the cached iterator prototypes.
@@ -1238,7 +1248,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn generator(&self) -> JsObject {
-        self.generator.clone()
+        self.generator.to_js_object()
     }
 
     /// Gets the [`%AsyncGeneratorFunction.prototype.prototype%`][spec] intrinsic object.
@@ -1247,7 +1257,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn async_generator(&self) -> JsObject {
-        self.async_generator.clone()
+        self.async_generator.to_js_object()
     }
 
     /// Gets the [`%Atomics%`][spec] intrinsic object.
@@ -1256,7 +1266,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn atomics(&self) -> JsObject {
-        self.atomics.clone()
+        self.atomics.to_js_object()
     }
 
     /// Gets the [`%eval%`][spec] intrinsic function.
@@ -1265,7 +1275,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn eval(&self) -> JsFunction {
-        self.eval.clone()
+        JsFunction::from_object_unchecked(self.eval.to_js_object())
     }
 
     /// Gets the URI intrinsic functions.
@@ -1281,7 +1291,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn reflect(&self) -> JsObject {
-        self.reflect.clone()
+        self.reflect.to_js_object()
     }
 
     /// Gets the [`%Math%`][spec] intrinsic object.
@@ -1290,7 +1300,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn math(&self) -> JsObject {
-        self.math.clone()
+        self.math.to_js_object()
     }
 
     /// Gets the [`%JSON%`][spec] intrinsic object.
@@ -1299,7 +1309,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn json(&self) -> JsObject {
-        self.json.clone()
+        self.json.to_js_object()
     }
 
     /// Gets the [`%isFinite%`][spec] intrinsic function.
@@ -1308,7 +1318,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn is_finite(&self) -> JsFunction {
-        self.is_finite.clone()
+        JsFunction::from_object_unchecked(self.is_finite.to_js_object())
     }
 
     /// Gets the [`%isNaN%`][spec] intrinsic function.
@@ -1317,7 +1327,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn is_nan(&self) -> JsFunction {
-        self.is_nan.clone()
+        JsFunction::from_object_unchecked(self.is_nan.to_js_object())
     }
 
     /// Gets the [`%parseFloat%`][spec] intrinsic function.
@@ -1326,7 +1336,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn parse_float(&self) -> JsFunction {
-        self.parse_float.clone()
+        JsFunction::from_object_unchecked(self.parse_float.to_js_object())
     }
 
     /// Gets the [`%parseInt%`][spec] intrinsic function.
@@ -1335,7 +1345,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn parse_int(&self) -> JsFunction {
-        self.parse_int.clone()
+        JsFunction::from_object_unchecked(self.parse_int.to_js_object())
     }
 
     /// Gets the [`%escape%`][spec] intrinsic function.
@@ -1345,7 +1355,7 @@ impl IntrinsicObjects {
     #[cfg(feature = "annex-b")]
     #[inline]
     pub fn escape(&self) -> JsFunction {
-        self.escape.clone()
+        JsFunction::from_object_unchecked(self.escape.to_js_object())
     }
 
     /// Gets the [`%unescape%`][spec] intrinsic function.
@@ -1355,7 +1365,7 @@ impl IntrinsicObjects {
     #[cfg(feature = "annex-b")]
     #[inline]
     pub fn unescape(&self) -> JsFunction {
-        self.unescape.clone()
+        JsFunction::from_object_unchecked(self.unescape.to_js_object())
     }
 
     /// Gets the [`%Intl%`][spec] intrinsic object.
@@ -1365,7 +1375,7 @@ impl IntrinsicObjects {
     #[cfg(feature = "intl")]
     #[inline]
     pub fn intl(&self) -> JsObject<Intl> {
-        self.intl.clone()
+        self.intl.to_js_object()
     }
 
     /// Gets the [`%SegmentsPrototype%`][spec] intrinsic object.
@@ -1374,7 +1384,7 @@ impl IntrinsicObjects {
     #[must_use]
     #[cfg(feature = "intl")]
     pub fn segments_prototype(&self) -> JsObject {
-        self.segments_prototype.clone()
+        self.segments_prototype.to_js_object()
     }
 
     /// Gets the [`%Temporal%`][spec] intrinsic object.
@@ -1384,7 +1394,7 @@ impl IntrinsicObjects {
     #[must_use]
     #[inline]
     pub fn temporal(&self) -> JsObject {
-        self.temporal.clone()
+        self.temporal.to_js_object()
     }
 
     /// Gets the [`%Temporal.Now%`][spec] intrinsic object.
@@ -1394,7 +1404,7 @@ impl IntrinsicObjects {
     #[must_use]
     #[inline]
     pub fn now(&self) -> JsObject {
-        self.now.clone()
+        self.now.to_js_object()
     }
 }
 

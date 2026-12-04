@@ -1,12 +1,16 @@
 use boa_ast::scope::Scope;
-use boa_gc::{Finalize, GcRefCell, Trace, custom_trace};
+use boa_gc::{Finalize, Trace, custom_trace};
 use std::cell::RefCell;
 
-use crate::{JsNativeError, JsObject, JsResult, JsValue, builtins::function::OrdinaryFunction};
+use crate::{
+    JsNativeError, JsObject, JsResult, JsValue,
+    builtins::function::OrdinaryFunction,
+    heap::{HeapObj, HeapRefCell, HeapVal},
+};
 
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct FunctionEnvironment {
-    bindings: GcRefCell<Vec<Option<JsValue>>>,
+    bindings: HeapRefCell<Vec<Option<HeapVal>>>,
     #[unsafe_ignore_trace]
     deletable_bindings: RefCell<Vec<bool>>,
     #[unsafe_ignore_trace]
@@ -22,7 +26,7 @@ impl FunctionEnvironment {
     /// Creates a new `FunctionEnvironment`.
     pub(crate) fn new(bindings_count: u32, slots: FunctionSlots, scope: Scope) -> Self {
         Self {
-            bindings: GcRefCell::new(vec![None; bindings_count as usize]),
+            bindings: HeapRefCell::new(vec![None; bindings_count as usize]),
             deletable_bindings: RefCell::new(vec![false; bindings_count as usize]),
             deleted_bindings: RefCell::new(vec![false; bindings_count as usize]),
             slots: Box::new(slots),
@@ -47,7 +51,9 @@ impl FunctionEnvironment {
     /// Panics if the binding value is out of range or not initialized.
     #[track_caller]
     pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
-        self.bindings.borrow()[index as usize].clone()
+        self.bindings.borrow()[index as usize]
+            .as_ref()
+            .map(HeapVal::to_js_value)
     }
 
     /// Sets the binding value from the environment by index.
@@ -57,7 +63,7 @@ impl FunctionEnvironment {
     /// Panics if the binding value is out of range.
     #[track_caller]
     pub(crate) fn set(&self, index: u32, value: JsValue) {
-        self.bindings.borrow_mut()[index as usize] = Some(value);
+        self.bindings.borrow_mut()[index as usize] = Some(HeapVal::from_js_value(value));
     }
 
     pub(crate) fn extend_from_compile(&self) {
@@ -137,19 +143,19 @@ impl FunctionEnvironment {
     pub(crate) fn bind_this_value(&self, value: JsObject) -> JsResult<()> {
         let mut this = self.slots.this.borrow_mut();
         match &*this {
-            ThisBindingStatus::Lexical => {
+            StoredThisBindingStatus::Lexical => {
                 unreachable!("1. Assert: envRec.[[ThisBindingStatus]] is not lexical.")
             }
-            ThisBindingStatus::Initialized(_) => {
+            StoredThisBindingStatus::Initialized(_) => {
                 // 2. If envRec.[[ThisBindingStatus]] is initialized, throw a ReferenceError exception.
                 return Err(JsNativeError::reference()
                     .with_message("cannot reinitialize `this` binding")
                     .into());
             }
-            ThisBindingStatus::Uninitialized => {
+            StoredThisBindingStatus::Uninitialized => {
                 // 3. Set envRec.[[ThisValue]] to V.
                 // 4. Set envRec.[[ThisBindingStatus]] to initialized.
-                *this = ThisBindingStatus::Initialized(value.into());
+                *this = StoredThisBindingStatus::Initialized(HeapVal::from_js_value(value.into()));
             }
         }
 
@@ -172,13 +178,14 @@ impl FunctionEnvironment {
     #[track_caller]
     pub(crate) fn has_super_binding(&self) -> bool {
         // 1.If envRec.[[ThisBindingStatus]] is lexical, return false.
-        if matches!(&*self.slots.this.borrow(), ThisBindingStatus::Lexical) {
+        if matches!(&*self.slots.this.borrow(), StoredThisBindingStatus::Lexical) {
             return false;
         }
 
         // 2. If envRec.[[FunctionObject]].[[HomeObject]] is undefined, return false; otherwise, return true.
         self.slots
             .function_object
+            .as_js_object()
             .downcast_ref::<OrdinaryFunction>()
             .expect("function object must be function")
             .get_home_object()
@@ -195,7 +202,7 @@ impl FunctionEnvironment {
     /// [spec]: https://tc39.es/ecma262/#sec-function-environment-records-hasthisbinding
     pub(crate) fn has_this_binding(&self) -> bool {
         // 1. If envRec.[[ThisBindingStatus]] is lexical, return false; otherwise, return true.
-        !matches!(&*self.slots.this.borrow(), ThisBindingStatus::Lexical)
+        !matches!(&*self.slots.this.borrow(), StoredThisBindingStatus::Lexical)
     }
 
     /// `GetThisBinding`
@@ -211,16 +218,16 @@ impl FunctionEnvironment {
     /// [spec]: https://tc39.es/ecma262/#sec-function-environment-records-getthisbinding
     pub(crate) fn get_this_binding(&self) -> JsResult<Option<JsValue>> {
         match &*self.slots.this.borrow() {
-            ThisBindingStatus::Lexical => Ok(None),
+            StoredThisBindingStatus::Lexical => Ok(None),
             // 2. If envRec.[[ThisBindingStatus]] is uninitialized, throw a ReferenceError exception.
-            ThisBindingStatus::Uninitialized => Err(JsNativeError::reference()
+            StoredThisBindingStatus::Uninitialized => Err(JsNativeError::reference()
                 .with_message(
                     "Must call super constructor in derived \
                     class before accessing 'this' or returning from derived constructor",
                 )
                 .into()),
             // 3. Return envRec.[[ThisValue]].
-            ThisBindingStatus::Initialized(this) => Ok(Some(this.clone())),
+            StoredThisBindingStatus::Initialized(this) => Ok(Some(this.to_js_value())),
         }
     }
 }
@@ -245,17 +252,37 @@ unsafe impl Trace for ThisBindingStatus {
     });
 }
 
+/// In-heap representation of [`ThisBindingStatus`] using [`HeapVal`].
+#[derive(Clone, Debug, Trace, Finalize)]
+enum StoredThisBindingStatus {
+    Lexical,
+    Uninitialized,
+    Initialized(HeapVal),
+}
+
+impl From<ThisBindingStatus> for StoredThisBindingStatus {
+    fn from(status: ThisBindingStatus) -> Self {
+        match status {
+            ThisBindingStatus::Lexical => Self::Lexical,
+            ThisBindingStatus::Uninitialized => Self::Uninitialized,
+            ThisBindingStatus::Initialized(value) => {
+                Self::Initialized(HeapVal::from_js_value(value))
+            }
+        }
+    }
+}
+
 /// Holds the internal slots of a function environment.
 #[derive(Clone, Debug, Trace, Finalize)]
 pub(crate) struct FunctionSlots {
     /// The `[[ThisValue]]` and `[[ThisBindingStatus]]`  internal slots.
-    this: GcRefCell<ThisBindingStatus>,
+    this: HeapRefCell<StoredThisBindingStatus>,
 
     /// The `[[FunctionObject]]` internal slot.
-    function_object: JsObject,
+    function_object: HeapObj,
 
     /// The `[[NewTarget]]` internal slot.
-    new_target: Option<JsObject>,
+    new_target: Option<HeapObj>,
 }
 
 impl FunctionSlots {
@@ -266,19 +293,22 @@ impl FunctionSlots {
         new_target: Option<JsObject>,
     ) -> Self {
         Self {
-            this: GcRefCell::new(this),
-            function_object,
-            new_target,
+            this: HeapRefCell::new(this.into()),
+            function_object: HeapObj::from_js_object(function_object),
+            new_target: new_target.map(HeapObj::from_js_object),
         }
     }
 
     /// Returns the value of the `[[FunctionObject]]` internal slot.
     pub(crate) const fn function_object(&self) -> &JsObject {
-        &self.function_object
+        self.function_object.as_js_object()
     }
 
     /// Returns the value of the `[[NewTarget]]` internal slot.
     pub(crate) const fn new_target(&self) -> Option<&JsObject> {
-        self.new_target.as_ref()
+        match &self.new_target {
+            Some(target) => Some(target.as_js_object()),
+            None => None,
+        }
     }
 }

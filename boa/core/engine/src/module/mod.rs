@@ -33,7 +33,7 @@ use boa_ast::declaration::ImportAttribute as AstImportAttribute;
 use boa_engine::js_string;
 use boa_engine::property::PropertyKey;
 use boa_engine::value::TryFromJs;
-use boa_gc::{Finalize, Gc, GcRefCell, Trace};
+use boa_gc::{Finalize, Gc, Trace};
 use boa_interner::Interner;
 use boa_parser::source::ReadChar;
 use boa_parser::{Parser, Source};
@@ -52,6 +52,7 @@ use crate::{
     builtins,
     builtins::promise::{PromiseCapability, PromiseState},
     environments::DeclarativeEnvironment,
+    heap::{HeapBox, HeapObj, HeapRefCell},
     object::{JsObject, JsPromise},
     realm::Realm,
 };
@@ -171,7 +172,7 @@ impl ModuleRequest {
 /// [spec]: https://tc39.es/ecma262/#sec-abstract-module-records
 #[derive(Clone, Trace, Finalize)]
 pub struct Module {
-    inner: Gc<ModuleRepr>,
+    inner: HeapBox<ModuleRepr>,
 }
 
 impl std::fmt::Debug for Module {
@@ -187,7 +188,7 @@ impl std::fmt::Debug for Module {
 #[derive(Trace, Finalize)]
 struct ModuleRepr {
     realm: Realm,
-    namespace: GcRefCell<Option<JsObject>>,
+    namespace: HeapRefCell<Option<HeapObj>>,
     kind: ModuleKind,
     host_defined: HostDefined,
     path: Option<PathBuf>,
@@ -287,9 +288,9 @@ impl Module {
         let src = SourceTextModule::new(module, context.interner(), source_text, path.clone());
 
         let module = Self {
-            inner: Gc::new(ModuleRepr {
+            inner: HeapBox::new(ModuleRepr {
                 realm,
-                namespace: GcRefCell::default(),
+                namespace: HeapRefCell::default(),
                 kind: ModuleKind::SourceText(Box::new(src)),
                 host_defined: HostDefined::default(),
                 path,
@@ -442,9 +443,9 @@ impl Module {
     ) -> Self {
         let module = SourceTextModule::from_compiled(code, compiled, source_text);
         Self {
-            inner: Gc::new(ModuleRepr {
+            inner: HeapBox::new(ModuleRepr {
                 realm,
-                namespace: GcRefCell::default(),
+                namespace: HeapRefCell::default(),
                 kind: ModuleKind::SourceText(Box::new(module)),
                 host_defined: HostDefined::default(),
                 path: path.map(Path::to_path_buf),
@@ -471,9 +472,9 @@ impl Module {
         let synth = SyntheticModule::new(names, evaluation_steps);
 
         Self {
-            inner: Gc::new(ModuleRepr {
+            inner: HeapBox::new(ModuleRepr {
                 realm,
-                namespace: GcRefCell::default(),
+                namespace: HeapRefCell::default(),
                 kind: ModuleKind::Synthetic(Box::new(synth)),
                 host_defined: HostDefined::default(),
                 path,
@@ -898,9 +899,13 @@ impl Module {
                     .collect();
 
                 //     d. Set namespace to ModuleNamespaceCreate(module, unambiguousNames).
-                ModuleNamespace::create(self.clone(), unambiguous_names, context)
+                HeapObj::from_js_object(ModuleNamespace::create(
+                    self.clone(),
+                    unambiguous_names,
+                    context,
+                ))
             })
-            .clone()
+            .to_js_object()
     }
 
     /// Preserves live bindings when a host exposes an additional namespace marker.
@@ -964,7 +969,7 @@ impl Module {
 impl PartialEq for Module {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Gc::ptr_eq(&self.inner, &other.inner)
+        HeapBox::ptr_eq(&self.inner, &other.inner)
     }
 }
 
