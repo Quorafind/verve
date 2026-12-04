@@ -1,17 +1,26 @@
-//! MIR optimization passes: representation selection, constant folding, GVN, and DCE.
+//! MIR optimization passes: representation selection, constant folding, GVN, LICM,
+//! range analysis, escape analysis/SRA, load forwarding/DSE, and DCE.
 
 pub mod const_fold;
 pub mod dce;
+pub mod escape;
 pub mod gvn;
+pub mod licm;
+pub mod range;
 pub mod repr;
 pub mod rewrite;
 
+#[cfg(test)]
+mod opt_tests;
 #[cfg(test)]
 mod tests;
 
 pub use const_fold::const_fold;
 pub use dce::dce;
+pub use escape::escape_and_forward;
 pub use gvn::gvn;
+pub use licm::licm;
+pub use range::{IntRange, range_analysis};
 pub use repr::propagate_types_and_simplify_boxes;
 pub use rewrite::replace_uses;
 
@@ -43,7 +52,14 @@ pub struct PipelineStats {
     pub const_fold_1: PassStats,
     /// Statistics from dominator-scoped global value numbering.
     pub gvn: PassStats,
-    /// Statistics from the second constant-folding pass after GVN.
+    /// Statistics from natural-loop invariant code motion.
+    pub licm: PassStats,
+    /// Statistics from integer range analysis and bounds/overflow elimination.
+    pub range: PassStats,
+    /// Statistics from escape analysis, scalar replacement, write-barrier elimination,
+    /// and intra-block load forwarding / dead-store elimination.
+    pub escape: PassStats,
+    /// Statistics from the second constant-folding pass after loop and scalar optimizations.
     pub const_fold_2: PassStats,
     /// Statistics from dead-code, unreachable-block, and unused-parameter elimination.
     pub dce: PassStats,
@@ -55,6 +71,9 @@ impl PipelineStats {
         self.repr.simplified
             + self.const_fold_1.simplified
             + self.gvn.simplified
+            + self.licm.simplified
+            + self.range.simplified
+            + self.escape.simplified
             + self.const_fold_2.simplified
             + self.dce.simplified
     }
@@ -64,12 +83,16 @@ impl PipelineStats {
         self.repr.eliminated
             + self.const_fold_1.eliminated
             + self.gvn.eliminated
+            + self.licm.eliminated
+            + self.range.eliminated
+            + self.escape.eliminated
             + self.const_fold_2.eliminated
             + self.dce.eliminated
     }
 }
 
-/// Runs the default MIR optimization pipeline (`repr -> const_fold -> gvn -> const_fold -> dce`).
+/// Runs the default MIR optimization pipeline
+/// (`repr -> const_fold -> gvn -> licm -> range -> escape -> const_fold -> dce`).
 ///
 /// In debug builds, [`verify`] runs after every pass to assert SSA and `FrameState` invariants.
 ///
@@ -96,6 +119,12 @@ fn run_pipeline_impl(func: &mut Func, check_each: bool) -> Result<PipelineStats,
     check(func)?;
     let gvn_stats = gvn(func);
     check(func)?;
+    let licm_stats = licm(func);
+    check(func)?;
+    let range_stats = range_analysis(func);
+    check(func)?;
+    let escape_stats = escape_and_forward(func);
+    check(func)?;
     let const_fold_2 = const_fold(func);
     check(func)?;
     let dce_stats = dce(func);
@@ -104,6 +133,9 @@ fn run_pipeline_impl(func: &mut Func, check_each: bool) -> Result<PipelineStats,
         repr,
         const_fold_1,
         gvn: gvn_stats,
+        licm: licm_stats,
+        range: range_stats,
+        escape: escape_stats,
         const_fold_2,
         dce: dce_stats,
     })
