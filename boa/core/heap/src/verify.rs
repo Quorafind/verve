@@ -67,6 +67,21 @@ struct VerifyCtx<'a> {
 }
 
 pub(crate) fn verify_heap(heap: &Heap, roots: &[CellPtr]) -> Result<(), Vec<VerifyError>> {
+    verify_heap_inner(heap, roots, None)
+}
+
+pub(crate) fn verify_heap_with_visitor(
+    heap: &Heap,
+    root_visitor: &Visitor,
+) -> Result<(), Vec<VerifyError>> {
+    verify_heap_inner(heap, &[], Some(root_visitor))
+}
+
+fn verify_heap_inner(
+    heap: &Heap,
+    roots: &[CellPtr],
+    root_visitor: Option<&Visitor>,
+) -> Result<(), Vec<VerifyError>> {
     let mut ctx = VerifyCtx {
         heap,
         remembered: heap.remembered.borrow().iter().copied().collect(),
@@ -76,7 +91,7 @@ pub(crate) fn verify_heap(heap: &Heap, roots: &[CellPtr]) -> Result<(), Vec<Veri
     ctx.verify_immix();
     ctx.verify_large();
     ctx.verify_perm();
-    ctx.verify_roots(roots);
+    ctx.verify_roots(roots, root_visitor);
     ctx.verify_registries();
     if ctx.errors.is_empty() {
         Ok(())
@@ -153,10 +168,37 @@ impl VerifyCtx<'_> {
         }
     }
 
-    fn verify_roots(&mut self, extra_roots: &[CellPtr]) {
+    fn verify_roots(&mut self, extra_roots: &[CellPtr], root_visitor: Option<&Visitor>) {
         for &r in extra_roots {
             if !self.heap.is_live(r) {
                 self.errors.push(VerifyError::InvalidRoot(r.addr()));
+            }
+        }
+        if let Some(rv) = root_visitor {
+            for &r in &rv.readonly_cells {
+                if !self.heap.is_live(r) {
+                    self.errors.push(VerifyError::InvalidRoot(r.addr()));
+                }
+            }
+            for &addr in &rv.invalid_raw_targets {
+                self.errors.push(VerifyError::InvalidRoot(addr));
+            }
+            for slot in &rv.value_slots {
+                let raw = slot.get();
+                if raw.is_object() {
+                    match raw.as_pointer_addr() {
+                        Some(addr) if self.heap.space_of_addr(addr).is_some() => {}
+                        Some(addr) => self.errors.push(VerifyError::InvalidRoot(addr)),
+                        None => self.errors.push(VerifyError::InvalidRoot(0)),
+                    }
+                }
+            }
+            for slot in &rv.weak_slots {
+                if let Some(c) = slot.get()
+                    && !self.heap.is_live(c)
+                {
+                    self.errors.push(VerifyError::InvalidRoot(c.addr()));
+                }
             }
         }
         let mut check_slot = |slot: &Cell<RawValue>| {
@@ -172,6 +214,7 @@ impl VerifyCtx<'_> {
         self.heap.scope_arena.0.visit_active_slots(&mut check_slot);
         self.heap.global_table.visit_live_slots(&mut check_slot);
         self.heap.global_slab.visit_live_slots(&mut check_slot);
+        self.heap.global_slab.visit_live_weak_slots(&mut check_slot);
     }
 
     fn verify_registries(&mut self) {
@@ -270,7 +313,8 @@ impl VerifyCtx<'_> {
                 check(val.as_pointer_addr().unwrap_or(0));
             }
         }
-        if self.heap.is_old(owner)
+        if self.heap.is_generational()
+            && self.heap.is_old(owner)
             && !(self.heap.is_logged(owner) && self.remembered.contains(&owner))
         {
             for &target in &self.visitor.cells {

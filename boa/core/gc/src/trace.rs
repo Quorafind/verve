@@ -22,13 +22,32 @@ use crate::GcErasedPointer;
 #[allow(missing_debug_implementations)]
 pub struct Tracer {
     queue: Vec<GcErasedPointer>,
+    external_visitor: *mut (),
 }
 
 impl Tracer {
     pub(crate) fn new() -> Self {
         Self {
             queue: Vec::default(),
+            external_visitor: std::ptr::null_mut(),
         }
+    }
+
+    /// Creates a [`Tracer`] carrying an opaque external GC visitor pointer for transitional bridges.
+    #[inline]
+    #[must_use]
+    pub fn with_external_visitor(external_visitor: *mut ()) -> Self {
+        Self {
+            queue: Vec::default(),
+            external_visitor,
+        }
+    }
+
+    /// Returns the opaque external GC visitor pointer attached to this tracer, or null if none.
+    #[inline]
+    #[must_use]
+    pub const fn external_visitor(&self) -> *mut () {
+        self.external_visitor
     }
 
     /// Marks `node` and pushes it to be traced if it has not been marked yet.
@@ -530,11 +549,25 @@ impl<T: Trace + Default> Finalize for Cell<T> {}
 // SAFETY: Taking and setting is done in a single action, and recursive traces should find a default
 // value instead of the original `T`, making this safe.
 unsafe impl<T: Trace + Default> Trace for Cell<T> {
-    custom_trace!(this, mark, {
-        let v = this.take();
-        mark(&v);
-        this.set(v);
-    });
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        // SAFETY: Tracing runs during STW collection with no concurrent mutators, so tracing the
+        // inner value in place preserves real addresses for moving-GC slot relocation.
+        unsafe { Trace::trace(&*self.as_ptr(), tracer) };
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: Same STW invariant as `trace`.
+        unsafe { Trace::trace_non_roots(&*self.as_ptr()) };
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        Finalize::finalize(self);
+        // SAFETY: Finalization runs during STW teardown with exclusive access.
+        unsafe { Trace::run_finalizer(&*self.as_ptr()) };
+    }
 }
 
 impl<T: Trace> Finalize for OnceCell<T> {}

@@ -355,7 +355,7 @@ fn relocate_raw_value_cell(slot: &Cell<RawValue>) {
     }
 }
 
-fn relocate_visitor_slots(visitor: &Visitor) {
+pub(crate) fn relocate_visitor_slots(visitor: &Visitor) {
     for slot in &visitor.value_slots {
         if let Some(old) = CellPtr::from_object_raw_value(slot.get())
             && let Some(new_ptr) = read_forwarding(old)
@@ -411,6 +411,7 @@ pub(crate) fn relocate_root_tables(
     scope_arena.0.visit_active_slots(relocate_raw_value_cell);
     global_table.visit_live_slots(relocate_raw_value_cell);
     global_slab.visit_live_slots(relocate_raw_value_cell);
+    global_slab.relocate_weak_slots(read_forwarding);
     for (target, _) in finalization_regs.iter_mut() {
         if let Some(new_ptr) = read_forwarding(*target) {
             *target = new_ptr;

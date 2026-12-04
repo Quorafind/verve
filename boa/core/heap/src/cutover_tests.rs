@@ -9,10 +9,11 @@ use core::mem::size_of;
 
 use crate::{
     BLOCK_MASK, CELL_ALIGN, CellHeader, CellKind, CellPtr, CellShape, CellSpace, Heap, HeapConfig,
-    HeapWeakMap, LARGE_THRESHOLD, LINE_SIZE, ManagedCell, RawValue, SizeRule,
-    cell_header_payload_offset, cell_ptr_from_raw_value, collection_epoch, collection_epoch_ptr,
-    drop_raw_global, managed_shape, raw_global_cell_ptr, raw_global_equals, raw_global_from_cell,
-    untyped_cell_type_id,
+    HeapWeakMap, LARGE_THRESHOLD, LINE_SIZE, ManagedCell, RawValue, SizeRule, Visitor,
+    cell_header_payload_offset, cell_ptr_from_raw_value, clone_raw_weak, collection_epoch,
+    collection_epoch_ptr, drop_raw_global, drop_raw_weak, managed_shape, raw_global_cell_ptr,
+    raw_global_equals, raw_global_from_cell, raw_value_slot_ref, raw_weak_cell_ptr,
+    raw_weak_from_cell, untyped_cell_type_id,
 };
 
 #[derive(boa_heap::Trace)]
@@ -535,4 +536,47 @@ fn collection_epoch_monotonic_and_should_collect_budget_and_zeal() {
     heap.set_zeal(None);
     assert!(!heap.will_trigger_zeal());
     assert!(!heap.should_collect());
+}
+
+#[test]
+fn raw_weak_slot_clears_on_death_relocates_on_move_all_and_reuses() {
+    use core::cell::Cell;
+
+    let mut heap = Heap::new();
+    heap.set_verify_on_gc(true);
+    heap.set_move_all(true);
+
+    let survivor = heap.alloc_managed_raw(SmallManaged { id: 10 });
+    let ephemeral = heap.alloc_managed_raw(SmallManaged { id: 20 });
+    let root_slot = Cell::new(survivor.to_raw_value().expect("survivor raw"));
+
+    let weak_live = raw_weak_from_cell(survivor);
+    let weak_live_clone = clone_raw_weak(weak_live);
+    let weak_dead = raw_weak_from_cell(ephemeral);
+    assert_eq!(heap.live_raw_weaks(), 2);
+    assert_eq!(raw_weak_cell_ptr(weak_live), Some(survivor));
+    assert_eq!(raw_weak_cell_ptr(weak_dead), Some(ephemeral));
+
+    // Full moving GC via `collect_with_roots_visitor`: relocates `root_slot` and `weak_live`,
+    // clears `weak_dead`.
+    let mut rv = Visitor::new();
+    rv.visit_raw_value_slot(raw_value_slot_ref(&root_slot));
+    heap.collect_with_roots_visitor(&rv);
+
+    let relocated = cell_ptr_from_raw_value(root_slot.get()).expect("relocated survivor");
+    assert_ne!(relocated, survivor);
+    assert_eq!(raw_weak_cell_ptr(weak_live), Some(relocated));
+    assert_eq!(raw_weak_cell_ptr(weak_live_clone), Some(relocated));
+    assert_eq!(raw_weak_cell_ptr(weak_dead), None);
+
+    // Releasing weak handles decrements refcounts and allows slot reuse on later allocations.
+    assert_eq!(drop_raw_weak(weak_dead), 0);
+    assert_eq!(drop_raw_weak(weak_live), 1);
+    assert_eq!(drop_raw_weak(weak_live_clone), 0);
+    assert_eq!(heap.live_raw_weaks(), 0);
+
+    let reused = raw_weak_from_cell(relocated);
+    assert_eq!(raw_weak_cell_ptr(reused), Some(relocated));
+    assert_eq!(drop_raw_weak(reused), 0);
+    assert!(heap.verify_with_visitor(&rv).is_ok());
 }

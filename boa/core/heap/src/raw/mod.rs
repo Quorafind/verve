@@ -22,8 +22,8 @@ mod global_slab;
 mod scope_arena;
 pub(crate) use global_slab::{GlobalSlab, GlobalSlabPtr};
 pub use global_slab::{
-    GlobalSlot, GlobalSlotHeader, RawGlobalSlot, clone_raw_global, drop_raw_global,
-    raw_global_equals, raw_global_value,
+    GlobalSlot, GlobalSlotHeader, RawGlobalSlot, RawWeakSlot, clone_raw_global, clone_raw_weak,
+    drop_raw_global, drop_raw_weak, raw_global_equals, raw_global_value, raw_weak_cell_ptr,
 };
 pub(crate) use scope_arena::{RawScopeSlot, ScopeArena, ScopeArenaInner};
 
@@ -227,7 +227,9 @@ impl CellPtr {
             || (shape.kind.type_id)() == TypeId::of::<ManagedCell<T>>()
     }
 
-    pub(crate) fn from_addr(addr: usize) -> Option<Self> {
+    /// Reconstructs a `CellPtr` from an aligned non-zero cell address (e.g. from a JIT cache).
+    #[must_use]
+    pub fn from_addr(addr: usize) -> Option<Self> {
         let ok = addr != 0 && addr.is_multiple_of(CELL_ALIGN);
         ok.then(|| NonNull::new(ptr::with_exposed_provenance_mut(addr)))?
             .map(Self)
@@ -372,7 +374,8 @@ impl WeakSlotRef {
 }
 
 /// Creates a [`WeakSlotRef`] for a [`WeakSlot`] traced inside a live cell or its owned storage.
-pub(crate) fn weak_slot_ref(slot: &WeakSlot) -> WeakSlotRef {
+#[must_use]
+pub fn weak_slot_ref(slot: &WeakSlot) -> WeakSlotRef {
     WeakSlotRef(NonNull::from_ref(slot))
 }
 
@@ -642,6 +645,26 @@ pub fn raw_global_from_cell(cell: CellPtr) -> RawGlobalSlot {
     // declared after all spaces in `Heap` so it outlives every live cell and finalizer.
     let slab = unsafe { slab_ptr.as_ref() };
     slab.alloc(raw)
+}
+
+/// Allocates a new persistent weak [`RawWeakSlot`] for `cell` in the [`crate::Heap`] that owns it,
+/// without requiring `&Heap` or thread-local storage.
+///
+/// # Panics
+///
+/// Panics if `cell` is forwarded, lacks an owning slab pointer, or exceeds the 48-bit NaN-boxed
+/// object address range.
+#[must_use]
+pub fn raw_weak_from_cell(cell: CellPtr) -> RawWeakSlot {
+    let slab_ptr =
+        read_owner_slab_checked(cell).expect("live non-forwarded cell must have an owning slab");
+    let raw = cell
+        .to_raw_value()
+        .expect("live cell fits in 48-bit aligned RawValue");
+    // SAFETY: `slab_ptr` points to `Heap.global_slab: Box<GlobalSlab>`, which is `!Unpin` and
+    // declared after all spaces in `Heap` so it outlives every live cell and finalizer.
+    let slab = unsafe { slab_ptr.as_ref() };
+    slab.alloc_weak(raw)
 }
 
 /// Decodes a NaN-boxed object [`RawValue`] into a [`CellPtr`], returning `None` for non-object
