@@ -1,8 +1,11 @@
 use std::{cell::RefCell, fmt::Debug};
 
-use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc};
+use boa_gc::{Finalize, Trace};
 
-use crate::property::PropertyKey;
+use crate::{
+    heap::{HeapBox, HeapObj, HeapRefCell, HeapWeakBox},
+    property::PropertyKey,
+};
 
 use super::{
     ChangeTransition, ChangeTransitionAction, JsPrototype, Shape, Slot,
@@ -19,7 +22,7 @@ struct Inner {
     property_table: RefCell<PropertyTableInner>,
 
     /// The prototype of the shape.
-    prototype: GcRefCell<JsPrototype>,
+    prototype: HeapRefCell<Option<HeapObj>>,
 }
 
 /// Represents a [`Shape`] that is not shared with any other object.
@@ -30,16 +33,20 @@ struct Inner {
 /// Cloning this does a shallow clone.
 #[derive(Default, Debug, Clone, Trace, Finalize)]
 pub(crate) struct UniqueShape {
-    inner: Gc<Inner>,
+    inner: HeapBox<Inner>,
 }
 
 impl UniqueShape {
     /// Create a new [`UniqueShape`].
     pub(crate) fn new(prototype: JsPrototype, property_table: PropertyTableInner) -> Self {
+        Self::new_from_heap_proto(prototype.map(HeapObj::from_js_object), property_table)
+    }
+
+    fn new_from_heap_proto(prototype: Option<HeapObj>, property_table: PropertyTableInner) -> Self {
         Self {
-            inner: Gc::new(Inner {
+            inner: HeapBox::new(Inner {
                 property_table: RefCell::new(property_table),
-                prototype: GcRefCell::new(prototype),
+                prototype: HeapRefCell::new(prototype),
             }),
         }
     }
@@ -50,12 +57,16 @@ impl UniqueShape {
         prototype: JsPrototype,
     ) {
         *self.inner.property_table.borrow_mut() = property_table;
-        *self.inner.prototype.borrow_mut() = prototype;
+        *self.inner.prototype.borrow_mut() = prototype.map(HeapObj::from_js_object);
     }
 
     /// Get the prototype of the [`UniqueShape`].
     pub(crate) fn prototype(&self) -> JsPrototype {
-        self.inner.prototype.borrow().clone()
+        self.inner
+            .prototype
+            .borrow()
+            .as_ref()
+            .map(HeapObj::to_js_object)
     }
 
     /// Get the property table of the [`UniqueShape`].
@@ -118,7 +129,7 @@ impl UniqueShape {
         }
 
         let prototype = self.inner.prototype.borrow_mut().take();
-        Self::new(prototype, property_table)
+        Self::new_from_heap_proto(prototype, property_table)
     }
 
     /// Does a property lookup on the [`UniqueShape`] returning the [`Slot`] where it's
@@ -158,7 +169,7 @@ impl UniqueShape {
             let property_table = std::mem::take(&mut *property_table);
             let prototype = self.inner.prototype.borrow_mut().take();
             return ChangeTransition {
-                shape: Self::new(prototype, property_table).into(),
+                shape: Self::new_from_heap_proto(prototype, property_table).into(),
                 action: ChangeTransitionAction::Nothing,
             };
         }
@@ -217,7 +228,7 @@ impl UniqueShape {
         }
 
         let prototype = self.inner.prototype.borrow_mut().take();
-        let shape = Self::new(prototype, property_table);
+        let shape = Self::new_from_heap_proto(prototype, property_table);
 
         ChangeTransition {
             shape: shape.into(),
@@ -264,7 +275,7 @@ impl UniqueShape {
 /// Represents a weak reference to [`UniqueShape`].
 #[derive(Debug, Clone, Trace, Finalize, PartialEq)]
 pub(crate) struct WeakUniqueShape {
-    inner: WeakGc<Inner>,
+    inner: HeapWeakBox<Inner>,
 }
 
 impl WeakUniqueShape {
@@ -288,7 +299,7 @@ impl WeakUniqueShape {
 impl From<&UniqueShape> for WeakUniqueShape {
     fn from(value: &UniqueShape) -> Self {
         WeakUniqueShape {
-            inner: WeakGc::new(&value.inner),
+            inner: HeapWeakBox::from_box(&value.inner),
         }
     }
 }

@@ -2,14 +2,19 @@
 //!
 //! This module re-exports the safe handle families from [`boa_heap`], synchronizes [`HeapOptions`]
 //! (`BOA_GC_ZEAL` / `BOA_HEAP_VERIFY`) into `Context::heap`, implements exact root tracing hooks
-//! for `Vm` and `Context`, and provides the 8-byte NaN-boxed [`FacadeValue`] / [`FacadeObject`]
-//! prototypes backed by [`RawGlobalSlot`].
+//! for `Vm` and `Context`, provides the 8-byte NaN-boxed [`FacadeValue`] / [`FacadeObject`] and
+//! [`TracedValue`] prototypes, and exports the J1 transitional in-heap slot wrappers
+//! ([`HeapVal`], [`HeapObj`], [`HeapWeakObj`], [`HeapBox`], [`HeapWeakBox`], [`HeapRefCell`]).
 
 #![forbid(unsafe_code)]
 
 mod facade;
+mod slots;
 #[cfg(test)]
 mod tests;
+mod traced;
+#[cfg(test)]
+mod traced_tests;
 
 pub use boa_heap::{
     Bump, CELL_ALIGN, CellHeader, CellKind, CellPtr, CellRef, CellShape, CellSpace,
@@ -20,6 +25,9 @@ pub use boa_heap::{
     clone_raw_global, drop_raw_global, managed_shape, raw_global_value, trace_cell,
 };
 pub use facade::{FacadeObject, FacadeValue};
+pub(crate) use slots::gc_collection_epoch;
+pub use slots::{HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakObj};
+pub use traced::TracedValue;
 
 use crate::context::Context;
 use crate::object::JsObject;

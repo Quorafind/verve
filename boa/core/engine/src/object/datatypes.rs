@@ -16,7 +16,9 @@ use std::{
 
 use boa_gc::{Ephemeron, Finalize, Gc, GcRefCell, Trace, WeakGc, WeakMap};
 
+use super::NativeObject;
 use super::internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS};
+use crate::heap::{HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakObj};
 
 /// Represents a type that can be stored inside a `JsObject`.
 ///
@@ -210,6 +212,18 @@ impl<T: Trace + ?Sized, V: Trace> JsData for Ephemeron<T, V> {}
 impl<T: Trace + ?Sized> JsData for GcRefCell<T> {}
 
 impl<K: Trace + ?Sized, V: Trace> JsData for WeakMap<K, V> {}
+
+impl JsData for HeapVal {}
+
+impl<T: NativeObject> JsData for HeapObj<T> {}
+
+impl<T: NativeObject> JsData for HeapWeakObj<T> {}
+
+impl<T: Trace + ?Sized + 'static> JsData for HeapBox<T> {}
+
+impl<T: Trace + ?Sized + 'static> JsData for HeapWeakBox<T> {}
+
+impl<T: ?Sized + 'static> JsData for HeapRefCell<T> {}
 
 /// Wrapper type to enforce consistent alignment for all [`JsData`] types.
 ///

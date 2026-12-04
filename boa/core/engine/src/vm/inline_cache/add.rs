@@ -169,7 +169,9 @@ impl AddCache {
             return false;
         };
         properties.shape = to;
-        properties.storage.push(value.clone());
+        properties
+            .storage
+            .push(crate::heap::HeapVal::from_js_value(value.clone()));
         true
     }
 

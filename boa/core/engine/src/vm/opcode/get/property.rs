@@ -19,7 +19,7 @@ fn get_by_name<const LENGTH: bool>(
         if let Some(object) = object.as_object()
             && object.is_array()
         {
-            let value = object.borrow().properties().storage[0].clone();
+            let value = object.borrow().properties().storage[0].to_js_value();
             context.vm.set_register(dst.into(), value);
             return Ok(());
         } else if let Some(string) = object.as_string() {

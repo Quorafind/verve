@@ -108,7 +108,7 @@ fn cached_set(
     else {
         return Ok(false);
     };
-    *stored = value.clone();
+    *stored = crate::heap::HeapVal::from_js_value(value.clone());
     Ok(true)
 }
 

@@ -13,6 +13,7 @@ use crate::{
     Context, JsString, JsSymbol, JsValue,
     builtins::{OrdinaryObject, function::ConstructorKind},
     context::intrinsics::StandardConstructor,
+    heap::{HeapObj, HeapVal},
     js_string,
     native_function::{NativeFunction, NativeFunctionObject},
     property::{Attribute, PropertyDescriptor, PropertyKey},
@@ -58,7 +59,7 @@ pub type JsPrototype = Option<JsObject>;
 /// The internal storage of an object's property values.
 ///
 /// The [`shape::Shape`] contains the property names and attributes.
-pub(crate) type ObjectStorage = Vec<JsValue>;
+pub(crate) type ObjectStorage = Vec<HeapVal>;
 
 /// This trait allows Rust types to be passed around as objects.
 ///
@@ -176,7 +177,7 @@ pub struct Object<T: ?Sized> {
     /// Whether it can have new properties added to it.
     pub(crate) extensible: bool,
     /// The `[[PrivateElements]]` internal slot.
-    private_elements: ThinVec<(PrivateName, PrivateElement)>,
+    private_elements: ThinVec<(PrivateName, StoredPrivateElement)>,
     /// The inner object data
     data: ObjectData<T>,
 }
@@ -211,6 +212,8 @@ impl PrivateName {
 
 /// The representation of private object elements.
 #[derive(Clone, Debug, Trace, Finalize)]
+// SAFETY: This type does not implement custom Drop.
+#[boa_gc(unsafe_no_drop)]
 pub enum PrivateElement {
     /// A private field.
     Field(JsValue),
@@ -226,6 +229,44 @@ pub enum PrivateElement {
         /// A setter function.
         setter: Option<JsObject>,
     },
+}
+
+/// In-heap storage representation for `Object::private_elements`.
+///
+/// Keeps [`PrivateElement`]'s public API unchanged while storing heap slots via [`HeapVal`] and
+/// [`HeapObj`].
+#[derive(Clone, Debug, Trace, Finalize)]
+enum StoredPrivateElement {
+    Field(HeapVal),
+    Method(HeapObj),
+    Accessor {
+        getter: Option<HeapObj>,
+        setter: Option<HeapObj>,
+    },
+}
+
+impl StoredPrivateElement {
+    fn from_private_element(element: PrivateElement) -> Self {
+        match element {
+            PrivateElement::Field(value) => Self::Field(HeapVal::from_js_value(value)),
+            PrivateElement::Method(method) => Self::Method(HeapObj::from_js_object(method)),
+            PrivateElement::Accessor { getter, setter } => Self::Accessor {
+                getter: getter.map(HeapObj::from_js_object),
+                setter: setter.map(HeapObj::from_js_object),
+            },
+        }
+    }
+
+    fn to_private_element(&self) -> PrivateElement {
+        match self {
+            Self::Field(value) => PrivateElement::Field(value.to_js_value()),
+            Self::Method(method) => PrivateElement::Method(method.to_js_object()),
+            Self::Accessor { getter, setter } => PrivateElement::Accessor {
+                getter: getter.as_ref().map(HeapObj::to_js_object),
+                setter: setter.as_ref().map(HeapObj::to_js_object),
+            },
+        }
+    }
 }
 
 impl<T: ?Sized> Object<T> {
@@ -308,10 +349,11 @@ impl<T: ?Sized> Object<T> {
 
     /// Append a private element to an object.
     pub(crate) fn append_private_element(&mut self, name: PrivateName, element: PrivateElement) {
-        if let PrivateElement::Accessor { getter, setter } = &element {
+        let element = StoredPrivateElement::from_private_element(element);
+        if let StoredPrivateElement::Accessor { getter, setter } = &element {
             for (key, value) in &mut self.private_elements {
                 if name == *key
-                    && let PrivateElement::Accessor {
+                    && let StoredPrivateElement::Accessor {
                         getter: existing_getter,
                         setter: existing_setter,
                     } = value

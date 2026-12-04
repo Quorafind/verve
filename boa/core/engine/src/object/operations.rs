@@ -10,7 +10,7 @@ use crate::{
     context::intrinsics::{StandardConstructor, StandardConstructors},
     error::JsNativeError,
     native_function::{NativeFunctionObject, call_native_direct, is_native_function_call},
-    object::{CONSTRUCTOR, JsObject, PROTOTYPE, PrivateElement, PrivateName},
+    object::{CONSTRUCTOR, JsObject, PROTOTYPE, PrivateElement, PrivateName, StoredPrivateElement},
     property::{PropertyDescriptor, PropertyDescriptorBuilder, PropertyKey, PropertyNameKind},
     realm::Realm,
     string::StaticJsStrings,
@@ -690,6 +690,7 @@ impl JsObject {
             // NOTE: using `to_u32` instead of `to_length` is an optimization,
             //       since arrays are limited to [0, 2^32 - 1] range.
             return borrowed_object.properties().storage[0]
+                .as_js_value()
                 .to_u32(context)
                 .map(u64::from);
         }
@@ -998,12 +999,12 @@ impl JsObject {
             if key == name {
                 // a. Let entry be that PrivateElement.
                 // b. Return entry.
-                if let PrivateElement::Accessor { getter, setter } = value {
+                if let StoredPrivateElement::Accessor { getter, setter } = value {
                     if getter.is_some() && is_getter || setter.is_some() && is_setter {
-                        return Some(value.clone());
+                        return Some(value.to_private_element());
                     }
                 } else {
-                    return Some(value.clone());
+                    return Some(value.to_private_element());
                 }
             }
         }
@@ -1049,9 +1050,10 @@ impl JsObject {
         }
 
         // 5. Append PrivateElement { [[Key]]: P, [[Kind]]: field, [[Value]]: value } to O.[[PrivateElements]].
-        self.borrow_mut()
-            .private_elements
-            .push((name.clone(), PrivateElement::Field(value)));
+        self.borrow_mut().private_elements.push((
+            name.clone(),
+            StoredPrivateElement::Field(crate::heap::HeapVal::from_js_value(value)),
+        ));
 
         // 5. Return unused.
         Ok(())
@@ -1201,27 +1203,30 @@ impl JsObject {
 
             // 3. If entry.[[Kind]] is field, then
             // a. Set entry.[[Value]] to value.
-            Some(PrivateElement::Field(field)) => {
-                *field = value;
+            Some(StoredPrivateElement::Field(field)) => {
+                *field = crate::heap::HeapVal::from_js_value(value);
             }
 
             // 4. Else if entry.[[Kind]] is method, then
             // a. Throw a TypeError exception.
-            Some(PrivateElement::Method(_)) => {
+            Some(StoredPrivateElement::Method(_)) => {
                 return Err(JsNativeError::typ()
                     .with_message("private method is not writable")
                     .into());
             }
 
             // 5. Else,
-            Some(PrivateElement::Accessor { setter, .. }) => {
+            Some(StoredPrivateElement::Accessor { setter, .. }) => {
                 // a. Assert: entry.[[Kind]] is accessor.
                 // b. If entry.[[Set]] is undefined, throw a TypeError exception.
                 // c. Let setter be entry.[[Set]].
-                let setter = setter.clone().ok_or_else(|| {
-                    JsNativeError::typ()
-                        .with_message("private property was defined without a setter")
-                })?;
+                let setter = setter
+                    .as_ref()
+                    .map(crate::heap::HeapObj::to_js_object)
+                    .ok_or_else(|| {
+                        JsNativeError::typ()
+                            .with_message("private property was defined without a setter")
+                    })?;
 
                 // d. Perform ? Call(setter, O, « value »).
                 drop(object_mut);

@@ -313,7 +313,7 @@ pub(crate) unsafe extern "C" fn jit_get_length(
                     .properties()
                     .storage
                     .first()
-                    .cloned()
+                    .map(crate::heap::HeapVal::to_js_value)
             })??
         } else if let Some(string) = base.as_string() {
             JsValue::from(string.len() as u32)
@@ -359,7 +359,7 @@ pub(crate) unsafe extern "C" fn jit_set_property(
             *borrowed
                 .properties_mut()
                 .storage
-                .get_mut(slot.index as usize)? = value;
+                .get_mut(slot.index as usize)? = crate::heap::HeapVal::from_js_value(value);
             drop(borrowed);
             fill(site, object, slot.index);
             Some(())
@@ -526,7 +526,8 @@ fn append_element(context: &Context, object: &JsObject, index: u32, value: &JsVa
     }
     if len.to_bits() == f64::from(index).to_bits() {
         // NOTE: The "length" property is the first slot.
-        properties.storage[0] = JsValue::new(u64::from(index) + 1);
+        properties.storage[0] =
+            crate::heap::HeapVal::from_js_value(JsValue::new(u64::from(index) + 1));
     }
     Some(())
 }

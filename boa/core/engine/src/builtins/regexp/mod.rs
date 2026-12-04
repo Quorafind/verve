@@ -2558,7 +2558,7 @@ fn proto_is_untouched(mode: ProtoCheck, context: &Context) -> bool {
 
 #[inline]
 fn check_proto_storage(
-    storage: &[JsValue],
+    storage: &[crate::heap::HeapVal],
     slots: ProtoFastSlots,
     mode: ProtoCheck,
     realm: &Realm,
@@ -2568,7 +2568,7 @@ fn check_proto_storage(
     if check_exec
         && !storage
             .get(slots.exec_slot as usize)
-            .is_some_and(|v| is_native_fn(v, RegExp::exec, realm))
+            .is_some_and(|v| is_native_fn(v.as_js_value(), RegExp::exec, realm))
     {
         return false;
     }
@@ -2576,14 +2576,14 @@ fn check_proto_storage(
         if matches!(mode, ProtoCheck::Full)
             && !storage
                 .get(slots.flags_slot as usize)
-                .is_some_and(|v| is_native_fn(v, RegExp::get_flags, realm))
+                .is_some_and(|v| is_native_fn(v.as_js_value(), RegExp::get_flags, realm))
         {
             return false;
         }
         for (slot_idx, expected) in slots.flag_slots.into_iter().zip(FLAG_GETTERS) {
             if !storage
                 .get(slot_idx as usize)
-                .is_some_and(|v| is_native_fn(v, expected, realm))
+                .is_some_and(|v| is_native_fn(v.as_js_value(), expected, realm))
             {
                 return false;
             }
@@ -2630,7 +2630,13 @@ fn fast_regexp_for_exec(
         if !shape.is_shared() || shape.to_addr_usize() != template_shape.to_addr_usize() {
             return None;
         }
-        rx_ref.properties().storage.first()?.as_i32()?.max(0) as usize
+        rx_ref
+            .properties()
+            .storage
+            .first()?
+            .as_js_value()
+            .as_i32()?
+            .max(0) as usize
     };
     if !proto_is_untouched(mode, context) {
         return None;
@@ -2642,7 +2648,7 @@ fn fast_regexp_for_exec(
 #[inline]
 fn write_fast_last_index(rx: &JsObject, value: usize) {
     let mut rx_mut = rx.borrow_mut();
-    rx_mut.properties_mut().storage[0] = JsValue::new(value);
+    rx_mut.properties_mut().storage[0] = crate::heap::HeapVal::from_js_value(JsValue::new(value));
 }
 
 #[inline]

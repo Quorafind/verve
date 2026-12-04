@@ -7,10 +7,15 @@ mod tests;
 use std::{collections::hash_map::RandomState, hash::Hash};
 
 use bitflags::bitflags;
-use boa_gc::{Finalize, Gc, Trace, WeakGc, empty_trace};
+use boa_gc::{Finalize, Trace, empty_trace};
 use indexmap::IndexMap;
 
-use crate::{JsObject, object::JsPrototype, property::PropertyKey};
+use crate::{
+    JsObject,
+    heap::{HeapBox, HeapObj, HeapWeakBox},
+    object::JsPrototype,
+    property::PropertyKey,
+};
 
 use self::forward_transition::ForwardTransition;
 
@@ -88,7 +93,7 @@ struct Inner {
     property_count: u32,
 
     /// Instance prototype `__proto__`.
-    prototype: JsPrototype,
+    prototype: Option<HeapObj>,
 
     // SAFETY: This is safe because nothing in [`PropertyTable`]
     //         needs tracing
@@ -110,7 +115,7 @@ struct Inner {
 /// Represents a shared object shape.
 #[derive(Debug, Trace, Finalize, Clone)]
 pub struct SharedShape {
-    inner: Gc<Inner>,
+    inner: HeapBox<Inner>,
 }
 
 impl SharedShape {
@@ -138,11 +143,11 @@ impl SharedShape {
     /// Get the prototype of the shape.
     #[must_use]
     pub fn prototype(&self) -> JsPrototype {
-        self.inner.prototype.clone()
+        self.inner.prototype.as_ref().map(HeapObj::to_js_object)
     }
     /// The prototype of the shape, without cloning it.
     pub(crate) fn prototype_ref(&self) -> Option<&JsObject> {
-        self.inner.prototype.as_ref()
+        self.inner.prototype.as_ref().map(HeapObj::as_js_object)
     }
 
     /// Get the property this [`SharedShape`] refers to.
@@ -165,13 +170,16 @@ impl SharedShape {
     /// Check if the shape has the given prototype.
     #[must_use]
     pub fn has_prototype(&self, prototype: &JsObject) -> bool {
-        self.inner.prototype.as_ref() == Some(prototype)
+        self.inner
+            .prototype
+            .as_ref()
+            .is_some_and(|proto| proto.as_js_object() == prototype)
     }
 
     /// Create a new [`SharedShape`].
     fn new(inner: Inner) -> Self {
         Self {
-            inner: Gc::new(inner),
+            inner: HeapBox::new(inner),
         }
     }
 
@@ -201,7 +209,7 @@ impl SharedShape {
         }
         let new_inner_shape = Inner {
             forward_transitions: ForwardTransition::default(),
-            prototype: prototype.clone(),
+            prototype: prototype.map(HeapObj::from_js_object),
             property_table: self.property_table().clone(),
             property_count: self.property_count(),
             previous: Some(self.clone()),
@@ -211,7 +219,7 @@ impl SharedShape {
         let new_shape = Self::new(new_inner_shape);
 
         self.forward_transitions()
-            .insert_prototype(prototype, &new_shape.inner);
+            .insert_prototype(new_shape.inner.prototype.as_ref(), &new_shape.inner);
 
         new_shape
     }
@@ -233,7 +241,7 @@ impl SharedShape {
             self.property_count(),
         );
         let new_inner_shape = Inner {
-            prototype: self.prototype(),
+            prototype: self.inner.prototype.clone(),
             forward_transitions: ForwardTransition::default(),
             property_table,
             property_count: self.property_count() + 1,
@@ -284,7 +292,7 @@ impl SharedShape {
             property_table.set_attributes_at_index(&key.property_key, key.attributes);
             let inner_shape = Inner {
                 forward_transitions: ForwardTransition::default(),
-                prototype: self.prototype(),
+                prototype: self.inner.prototype.clone(),
                 property_table,
                 property_count: self.property_count(),
                 previous: Some(self.clone()),
@@ -496,12 +504,25 @@ impl SharedShape {
         let ptr: *const _ = self.inner.as_ref();
         ptr as usize
     }
+
+    /// Returns `(entry_count, insertion_count_since_prune)` of this shape's prototype transition map.
+    #[cfg(test)]
+    pub(crate) fn prototype_transitions_count(&self) -> (usize, u8) {
+        self.forward_transitions().prototype_transitions_count()
+    }
+
+    /// Queries the weak prototype transition table without inserting a new transition.
+    #[cfg(test)]
+    pub(crate) fn lookup_prototype_transition(&self, prototype: &JsPrototype) -> Option<Self> {
+        let weak = self.forward_transitions().get_prototype(prototype)?;
+        weak.upgrade().map(|inner| Self { inner })
+    }
 }
 
 /// Represents a weak reference to [`SharedShape`].
 #[derive(Debug, Trace, Finalize, Clone, PartialEq)]
 pub(crate) struct WeakSharedShape {
-    inner: WeakGc<Inner>,
+    inner: HeapWeakBox<Inner>,
 }
 
 impl WeakSharedShape {
@@ -525,7 +546,7 @@ impl WeakSharedShape {
 impl From<&SharedShape> for WeakSharedShape {
     fn from(value: &SharedShape) -> Self {
         WeakSharedShape {
-            inner: WeakGc::new(&value.inner),
+            inner: HeapWeakBox::from_box(&value.inner),
         }
     }
 }

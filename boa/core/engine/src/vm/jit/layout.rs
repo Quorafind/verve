@@ -27,6 +27,7 @@ use thin_vec::ThinVec;
 use super::typed_elements::{self, TypedLayout};
 use crate::{
     JsObject, JsValue,
+    heap::HeapVal,
     object::{
         ErasedObject, ErasedVTableObject, IndexedProperties, PropertyMap, VTABLE_OBJECT_OFFSETS,
     },
@@ -79,17 +80,17 @@ fn offset(bytes: usize) -> Option<i32> {
     i32::try_from(bytes).ok()
 }
 
-/// Where a `Vec<JsValue>` keeps its pointer and its length, in bytes from its start.
+/// Where a `Vec<HeapVal>` keeps its pointer and its length, in bytes from its start.
 fn vec_words() -> Option<(usize, usize)> {
-    const WORDS: usize = size_of::<Vec<JsValue>>() / size_of::<usize>();
-    if size_of::<Vec<JsValue>>() != WORDS * size_of::<usize>() {
+    const WORDS: usize = size_of::<Vec<HeapVal>>() / size_of::<usize>();
+    if size_of::<Vec<HeapVal>>() != WORDS * size_of::<usize>() {
         return None;
     }
-    let mut vec: Vec<JsValue> = Vec::with_capacity(7);
+    let mut vec: Vec<HeapVal> = Vec::with_capacity(7);
     vec.extend([
-        JsValue::undefined(),
-        JsValue::undefined(),
-        JsValue::undefined(),
+        HeapVal::undefined(),
+        HeapVal::undefined(),
+        HeapVal::undefined(),
     ]);
     // SAFETY: a `Vec` is `WORDS` initialized words.
     let words = unsafe { ptr::from_ref(&vec).cast::<[usize; WORDS]>().read() };
@@ -128,7 +129,7 @@ fn thin_vec_words() -> Option<(usize, usize)> {
         Some((len, data))
     }
     let words = probe(7i32)?;
-    (probe(0.5f64)? == words && probe(JsValue::undefined())? == words).then_some(words)
+    (probe(0.5f64)? == words && probe(HeapVal::undefined())? == words).then_some(words)
 }
 
 fn compute() -> Option<ObjectLayout> {
@@ -189,11 +190,10 @@ unsafe fn byte(object: &JsObject, offset: i32) -> u8 {
 /// Whether `layout` reads what Rust says is in a real object.
 fn check(layout: &ObjectLayout) -> bool {
     let object = JsObject::with_null_proto();
-    object
-        .borrow_mut()
-        .properties_mut()
-        .storage
-        .extend([JsValue::from(1), JsValue::from(2)]);
+    object.borrow_mut().properties_mut().storage.extend([
+        HeapVal::from_js_value(JsValue::from(1)),
+        HeapVal::from_js_value(JsValue::from(2)),
+    ]);
     // SAFETY: the offsets were computed for this type; what they find is checked below.
     unsafe {
         let unused = word(&object, layout.flag) == boa_gc::raw::BORROW_UNUSED as u64;
@@ -238,7 +238,10 @@ unsafe fn check_elements(object: &JsObject, layout: &ObjectLayout) -> bool {
         ),
         (
             ObjectLayout::DENSE_ELEMENT,
-            IndexedProperties::DenseElement(ThinVec::from([JsValue::null(), JsValue::from(9)])),
+            IndexedProperties::DenseElement(ThinVec::from([
+                HeapVal::null(),
+                HeapVal::from_js_value(JsValue::from(9)),
+            ])),
             JsValue::from(9).raw_bits(),
         ),
     ];

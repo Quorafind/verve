@@ -129,7 +129,7 @@ impl ArrayIterator {
             .properties()
             .storage
             .first()
-            .and_then(JsValue::as_i32)
+            .and_then(|v| v.as_js_value().as_i32())
             .and_then(|length| u64::try_from(length).ok())
             .ok_or(Declined)?;
         if index >= length {

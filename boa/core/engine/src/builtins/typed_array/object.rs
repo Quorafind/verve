@@ -445,7 +445,7 @@ pub(crate) fn typed_array_length_guard(object: &JsObject) -> bool {
         if !slot.attributes.has_get() {
             return false;
         }
-        let get = borrowed.properties().storage[slot.index as usize].clone();
+        let get = borrowed.properties().storage[slot.index as usize].to_js_value();
         return is_intrinsic_length_getter(&get);
     }
 }

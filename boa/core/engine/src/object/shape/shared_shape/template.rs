@@ -3,6 +3,7 @@ use thin_vec::ThinVec;
 
 use crate::{
     JsValue,
+    heap::HeapVal,
     object::{
         IndexedProperties, JsObject, NativeObject, Object, ObjectData, PropertyMap,
         shape::slot::SlotAttributes,
@@ -117,7 +118,7 @@ impl ObjectTemplate {
             private_elements: ThinVec::new(),
         };
 
-        object.properties.storage = storage;
+        object.properties.storage = storage.into_iter().map(HeapVal::from_js_value).collect();
 
         JsObject::from_object_and_vtable(object, internal_methods)
     }
@@ -140,7 +141,7 @@ impl ObjectTemplate {
             private_elements: ThinVec::new(),
         };
 
-        object.properties.storage = storage;
+        object.properties.storage = storage.into_iter().map(HeapVal::from_js_value).collect();
 
         JsObject::from_object_and_vtable_in(object, internal_methods, heap)
     }
@@ -164,7 +165,7 @@ impl ObjectTemplate {
             private_elements: ThinVec::new(),
         };
 
-        object.properties.storage = storage;
+        object.properties.storage = storage.into_iter().map(HeapVal::from_js_value).collect();
 
         JsObject::from_object_and_vtable_in(object, internal_methods, heap)
     }

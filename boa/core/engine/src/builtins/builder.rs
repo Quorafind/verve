@@ -1,8 +1,10 @@
 use crate::{
-    JsObject, JsString, JsValue, NativeFunction, js_string,
+    JsObject, JsString, JsValue, NativeFunction,
+    heap::HeapVal,
+    js_string,
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
-        CONSTRUCTOR, FunctionBinding, JsFunction, JsPrototype, PROTOTYPE,
+        CONSTRUCTOR, FunctionBinding, JsFunction, JsPrototype, ObjectStorage, PROTOTYPE,
         shape::{property_table::PropertyTableInner, slot::SlotAttributes},
     },
     property::{Attribute, PropertyDescriptor, PropertyKey},
@@ -168,13 +170,13 @@ pub(crate) struct BuiltInConstructorWithPrototype<'ctx, 'heap> {
     length: usize,
 
     constructor_property_table: PropertyTableInner,
-    constructor_storage: Vec<JsValue>,
+    constructor_storage: ObjectStorage,
     constructor: JsObject,
     #[cfg(debug_assertions)]
     constructor_storage_slots_expected: usize,
 
     prototype_property_table: PropertyTableInner,
-    prototype_storage: Vec<JsValue>,
+    prototype_storage: ObjectStorage,
     prototype: JsObject,
     #[cfg(debug_assertions)]
     prototype_storage_slots_expected: usize,
@@ -240,7 +242,8 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
             binding.binding,
             SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE,
         );
-        self.constructor_storage.push(function.into());
+        self.constructor_storage
+            .push(HeapVal::from_js_value(function.into()));
         self
     }
 
@@ -255,7 +258,8 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
         debug_assert!(!self.constructor_property_table.map.contains_key(&key));
         self.constructor_property_table
             .insert(key, SlotAttributes::from_bits_truncate(attribute.bits()));
-        self.constructor_storage.push(value.into());
+        self.constructor_storage
+            .push(HeapVal::from_js_value(value.into()));
         self
     }
 
@@ -280,8 +284,8 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
         debug_assert!(!self.constructor_property_table.map.contains_key(&key));
         self.constructor_property_table.insert(key, attributes);
         self.constructor_storage.extend([
-            get.map(JsValue::new).unwrap_or_default(),
-            set.map(JsValue::new).unwrap_or_default(),
+            HeapVal::from_js_value(get.map(JsValue::new).unwrap_or_default()),
+            HeapVal::from_js_value(set.map(JsValue::new).unwrap_or_default()),
         ]);
         self
     }
@@ -320,7 +324,8 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
             binding.binding,
             SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE,
         );
-        self.prototype_storage.push(function.into());
+        self.prototype_storage
+            .push(HeapVal::from_js_value(function.into()));
         self
     }
 
@@ -335,7 +340,8 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
         debug_assert!(!self.prototype_property_table.map.contains_key(&key));
         self.prototype_property_table
             .insert(key, SlotAttributes::from_bits_truncate(attribute.bits()));
-        self.prototype_storage.push(value.into());
+        self.prototype_storage
+            .push(HeapVal::from_js_value(value.into()));
         self
     }
 
@@ -360,8 +366,8 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
         debug_assert!(!self.prototype_property_table.map.contains_key(&key));
         self.prototype_property_table.insert(key, attributes);
         self.prototype_storage.extend([
-            get.map(JsValue::new).unwrap_or_default(),
-            set.map(JsValue::new).unwrap_or_default(),
+            HeapVal::from_js_value(get.map(JsValue::new).unwrap_or_default()),
+            HeapVal::from_js_value(set.map(JsValue::new).unwrap_or_default()),
         ]);
         self
     }

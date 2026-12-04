@@ -1300,7 +1300,9 @@ fn own_prototype_object(new_target: &JsValue, context: &mut Context) -> Option<J
         }
         slot
     };
-    properties.storage[slot.index as usize].as_object()
+    properties.storage[slot.index as usize]
+        .as_js_value()
+        .as_object()
 }
 
 /// The `this` of a construct call of `this_function_object` with `new_target`: the new object of
