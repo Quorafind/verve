@@ -126,6 +126,9 @@ fn the_webs_pieces_libraries_test_for_are_there() {
                    s.remove(); return n + ' ' + sel })()",
                 "2 .b",
             ),
+            #[cfg(feature = "gpu")]
+            ("document.createElement('canvas').getContext('webgl') instanceof WebGLRenderingContext", "true"),
+            #[cfg(not(feature = "gpu"))]
             ("document.createElement('canvas').getContext('webgl')", "null"),
             #[cfg(feature = "canvas")]
             ("document.createElement('canvas').getContext('2d').measureText('hello').width > 0", "true"),
