@@ -1,5 +1,6 @@
 //! `@supports` and `CSS.supports()` condition evaluation (CSS Conditional Rules Level 3/4).
 
+use super::color;
 use super::logical::maybe_logical;
 use super::selector::SelectorList;
 use super::shorthand::expansion;
@@ -37,7 +38,8 @@ pub(crate) fn declaration_supported(property: &str, value: &str) -> bool {
         return false;
     }
     let lower_prop = prop.to_ascii_lowercase();
-    if !is_known_property(&lower_prop) {
+    let canonical = canonical_property(&lower_prop);
+    if !is_known_property(canonical) {
         return false;
     }
     let lower_val = val.to_ascii_lowercase();
@@ -48,7 +50,7 @@ pub(crate) fn declaration_supported(property: &str, value: &str) -> bool {
     {
         return true;
     }
-    value_supported(&lower_prop, &lower_val)
+    value_supported(canonical, &lower_val)
 }
 
 const KNOWN_PROPERTIES: &[&str] = &[
@@ -234,6 +236,15 @@ const KNOWN_PROPERTIES: &[&str] = &[
     "border-bottom-left-radius",
 ];
 
+fn canonical_property(prop: &str) -> &str {
+    prop.strip_prefix("-webkit-")
+        .filter(|rest| {
+            rest.starts_with("mask")
+                || matches!(*rest, "background-clip" | "backdrop-filter" | "clip-path")
+        })
+        .unwrap_or(prop)
+}
+
 fn is_known_property(prop: &str) -> bool {
     if is_inherited(prop)
         || initial_value(prop, None).is_some()
@@ -242,15 +253,11 @@ fn is_known_property(prop: &str) -> bool {
     {
         return true;
     }
-    let bare = prop
-        .strip_prefix("-webkit-")
-        .filter(|rest| rest.starts_with("mask"))
-        .unwrap_or(prop);
-    KNOWN_PROPERTIES.contains(&bare)
+    KNOWN_PROPERTIES.contains(&prop)
 }
 
 fn value_supported(prop: &str, val: &str) -> bool {
-    if val.contains("anchor(") || val.contains("scroll(") || val.contains("view(") {
+    if val.contains("anchor-size(") || val.contains("view(") {
         return false;
     }
     match prop {
@@ -288,9 +295,74 @@ fn value_supported(prop: &str, val: &str) -> bool {
                 "visible" | "hidden" | "clip" | "scroll" | "auto" | "overlay"
             )
         }),
-        "grid-template-columns" | "grid-template-rows" => val != "subgrid" && val != "masonry",
+        "grid-template-columns" | "grid-template-rows" => {
+            !val.split_whitespace().any(|w| w == "masonry")
+        }
+        "mix-blend-mode" | "background-blend-mode" => valid_blend_modes(val),
+        "container-type" => matches!(val, "normal" | "size" | "inline-size"),
+        "background-clip" => val.split(',').all(|part| {
+            matches!(
+                part.trim(),
+                "border-box" | "padding-box" | "content-box" | "text"
+            )
+        }),
+        "opacity" => valid_opacity(val),
+        "z-index" => valid_z_index(val),
+        "accent-color" | "caret-color" => val == "auto" || color::color(val).is_some(),
+        "color"
+        | "background-color"
+        | "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color"
+        | "outline-color"
+        | "text-decoration-color"
+        | "column-rule-color" => color::color(val).is_some(),
         _ => true,
     }
+}
+
+fn valid_blend_modes(val: &str) -> bool {
+    val.split(',').all(|part| {
+        matches!(
+            part.trim(),
+            "normal"
+                | "multiply"
+                | "screen"
+                | "overlay"
+                | "darken"
+                | "lighten"
+                | "color-dodge"
+                | "color-burn"
+                | "hard-light"
+                | "soft-light"
+                | "difference"
+                | "exclusion"
+                | "hue"
+                | "saturation"
+                | "color"
+                | "luminosity"
+        )
+    })
+}
+
+fn starts_math_fn(val: &str) -> bool {
+    val.starts_with("calc(")
+        || val.starts_with("min(")
+        || val.starts_with("max(")
+        || val.starts_with("clamp(")
+}
+
+fn valid_opacity(val: &str) -> bool {
+    if starts_math_fn(val) {
+        return true;
+    }
+    let num = val.strip_suffix('%').unwrap_or(val);
+    num.parse::<f32>().is_ok_and(f32::is_finite)
+}
+
+fn valid_z_index(val: &str) -> bool {
+    val == "auto" || starts_math_fn(val) || val.parse::<i32>().is_ok()
 }
 
 fn balanced_delimiters(text: &str) -> bool {

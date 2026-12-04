@@ -323,9 +323,17 @@ impl Reply {
     }
 
     fn fail(&self) {
+        self.fail_with(None);
+    }
+
+    fn fail_with(&self, detail: Option<String>) {
+        let description = match detail.filter(|d| !d.is_empty()) {
+            Some(detail) => format!("ERR_FAILED: {detail}"),
+            None => "ERR_FAILED".into(),
+        };
         let error = LoadError {
             code: -2,
-            description: "ERR_FAILED".into(),
+            description,
         };
         self.push(0, None, None, Vec::new(), Err(error));
     }
@@ -400,9 +408,64 @@ fn copy_of(reply: &Reply) -> Reply {
     }
 }
 
-fn failed(_: &JsValue, _: &[JsValue], reply: &Reply, _: &mut Context) -> JsResult<JsValue> {
-    reply.fail();
+fn failed(
+    _: &JsValue,
+    args: &[JsValue],
+    reply: &Reply,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    reply.fail_with(describe_rejection(args.first(), context));
     Ok(JsValue::undefined())
+}
+
+fn describe_rejection(value: Option<&JsValue>, context: &mut Context) -> Option<String> {
+    let val = value?;
+    let mut parts = Vec::new();
+    let msg = get(val, "message", context)
+        .ok()
+        .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+        .or_else(|| {
+            val.to_string(context)
+                .ok()
+                .map(|s| s.to_std_string_escaped())
+        })
+        .unwrap_or_default();
+    if !msg.is_empty() && msg != "undefined" {
+        parts.push(msg);
+    }
+    if let Ok(cause) = get(val, "cause", context)
+        && !cause.is_undefined()
+        && !cause.is_null()
+    {
+        let code = get(&cause, "code", context)
+            .ok()
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()));
+        let cause_msg = get(&cause, "message", context)
+            .ok()
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+            .or_else(|| {
+                cause
+                    .to_string(context)
+                    .ok()
+                    .map(|s| s.to_std_string_escaped())
+            });
+        let detail = match (code, cause_msg) {
+            (Some(c), Some(m)) if !m.contains(&c) => format!("{c}: {m}"),
+            (_, Some(m)) => m,
+            (Some(c), None) => c,
+            (None, None) => String::new(),
+        };
+        if !detail.is_empty() && detail != "undefined" {
+            parts.push(detail);
+        }
+    }
+    let joined = parts.join(" — ");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(180).collect())
+    }
 }
 
 /// The runtime's `fetch` answered. The page can replace what the chain calls on the response

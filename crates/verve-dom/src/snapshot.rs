@@ -21,6 +21,7 @@ pub struct SnapshotData {
     /// Moves whenever anything here may have changed.
     pub revision: u64,
     pub viewport: (f32, f32),
+    pub device_pixel_ratio: f32,
     pub url: String,
     pub scroll_offsets: std::collections::HashMap<NodeId, [f32; 2]>,
     /// 活跃媒体代的元数据；移除、空源和回收的节点不在这里，不保存像素。
@@ -62,6 +63,7 @@ impl Snapshot {
             styles,
             revision: self.revision,
             viewport: self.viewport,
+            device_pixel_ratio: self.device_pixel_ratio,
             url: self.url.clone(),
             scroll_offsets: self.scroll_offsets.clone(),
             media: self.media.clone(),
@@ -101,7 +103,7 @@ impl Snapshot {
     /// it is made for: what style is inherited from.
     pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
         match self.dom.get(id) {
-            Some(found) => found.parent,
+            Some(found) => found.parent(),
             None => self.pseudo_source(id).map(|(source, _)| source),
         }
     }

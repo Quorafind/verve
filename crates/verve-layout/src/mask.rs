@@ -147,9 +147,10 @@ impl MaskStyle {
             .map(|(layer, composite, luminance)| {
                 let fills = match layer {
                     Layer::Gradient(gradient) => vec![fill_of(gradient, size, rasters)],
-                    Layer::Picture(picture) => {
-                        picture.fill(size, border, padding).into_iter().collect()
-                    }
+                    Layer::Picture(picture) => picture
+                        .fill(size, border, padding, (size[0], size[1]))
+                        .into_iter()
+                        .collect(),
                 };
                 MaskLayer {
                     fills,

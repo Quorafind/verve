@@ -215,7 +215,7 @@ fn probe_placeholder_paint() -> Result<(), String> {
         r#"<input id="inp" placeholder="Type here">"#,
     );
     let has_red_placeholder = laid.list().items.iter().any(|item| match item {
-        PaintItem::Control { look, .. } => look.color[0] > 0.9 && look.color[1] < 0.1,
+        PaintItem::Control(ctrl) => ctrl.look.color[0] > 0.9 && ctrl.look.color[1] < 0.1,
         PaintItem::Glyphs { color, .. } => color[0] > 0.9 && color[1] < 0.1,
         _ => false,
     });

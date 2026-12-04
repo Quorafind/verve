@@ -119,3 +119,32 @@ fn object_url_bytes_come_from_runtime_storage_and_revoke_removes_them() {
         assert_eq!(other.object_url_bytes(&fetched_url), None);
     });
 }
+
+#[test]
+fn new_request_resolves_relative_urls_against_document_base() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            url: "https://example.test/app/page.html".into(),
+            ..Options::default()
+        });
+        let out = page.eval(
+            r#"
+            const r1 = new Request('/models/drone.glb');
+            const r2 = new Request('sub/data.bin', { method: 'POST' });
+            const r3 = new Request(r1);
+            [
+              r1 instanceof Request,
+              r1.url,
+              r2.url,
+              r2.method,
+              r3 instanceof Request,
+              r3.url,
+            ].join('|')
+            "#,
+        );
+        assert_eq!(
+            out,
+            "true|https://example.test/models/drone.glb|https://example.test/app/sub/data.bin|POST|true|https://example.test/models/drone.glb"
+        );
+    });
+}

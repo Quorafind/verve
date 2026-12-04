@@ -94,20 +94,30 @@ fn write(dom: &Dom, id: NodeId, out: &mut String, raw: bool, xml: bool) {
                         out.push('"');
                     }
                 }
-                if xml && !html && node.children.is_empty() {
+                if xml && !html && node.children().is_empty() {
                     out.push_str("/>");
                     continue;
                 }
                 out.push('>');
-                if html && VOID.contains(&tag.as_str()) {
+                if html && VOID.contains(&tag.as_ref()) {
                     continue;
                 }
                 stack.push((id, false, true));
                 let raw = html && raw_text(tag) == Some(false);
-                stack.extend(node.children.iter().rev().map(|child| (*child, raw, false)));
+                stack.extend(
+                    node.children()
+                        .iter()
+                        .rev()
+                        .map(|child| (*child, raw, false)),
+                );
             }
             NodeKind::Document | NodeKind::Fragment => {
-                stack.extend(node.children.iter().rev().map(|child| (*child, raw, false)));
+                stack.extend(
+                    node.children()
+                        .iter()
+                        .rev()
+                        .map(|child| (*child, raw, false)),
+                );
             }
         }
     }

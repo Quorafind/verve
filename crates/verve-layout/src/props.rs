@@ -6,25 +6,26 @@
 //! fall back to `auto` and are counted in [`BoxProps::unsupported`], so a page that leans on them
 //! can be told.
 
-use taffy::style_helpers::{TaffyAuto, auto, length, percent, zero};
-use taffy::{
-    AlignContent, AlignItems, BoxSizing, Clear, Dimension, FlexDirection, FlexWrap, Float,
-    LengthPercentage, LengthPercentageAuto, Overflow, Point, Rect, Size,
-};
+use std::rc::Rc;
+
+use taffy::style_helpers::{auto, length, percent, zero};
+use taffy::{BoxSizing, Dimension, LengthPercentage, LengthPercentageAuto};
 use verve_dom::css::{Style, color_with, initial_value};
 use verve_dom::{NodeId, Snapshot};
 
+mod taffy_style;
+
+use taffy_style::read_layout_style;
+
 use crate::calc_expr::{CalcExpr, encode_calc_handle};
 use crate::display_list::{AppRegionKind, Cursor, Rgba};
-use crate::grid::{self, Raw};
+use crate::grid;
 use crate::paint_style::{Paint, border_side_width};
+use crate::props_anchor::read_anchor_spec;
 pub(crate) use crate::props_anchor::{AnchorSide, AnchorSpec, MultiCol};
-use crate::props_anchor::{apply_flow_modes, intrinsic_svg, read_anchor_spec, read_multicol};
-use crate::replaced::{self, Replaced};
+use crate::replaced::Replaced;
 use crate::transform::{BoxTransform, parse_box_transform};
-use crate::value::{
-    Dim, DimVal, Units, call_arguments, length_percent, length_percent_calc, number, pixels,
-};
+use crate::value::{Dim, DimVal, Units, length_percent, length_percent_calc, number, pixels};
 
 /// CSS's `display`, reduced to what layout tells apart.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -186,6 +187,8 @@ impl Position {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Clip {
     Visible,
+    /// Visual clipping without creating a scroll container (CSS Overflow 3 `overflow: clip`).
+    Cut,
     /// Cut to the padding box and not scrollable by a person.
     Hidden,
     Scroll,
@@ -195,7 +198,8 @@ pub(crate) enum Clip {
 impl Clip {
     pub(crate) fn parse(text: &str) -> Self {
         match text.trim() {
-            "hidden" | "clip" => Clip::Hidden,
+            "clip" => Clip::Cut,
+            "hidden" => Clip::Hidden,
             "scroll" => Clip::Scroll,
             "auto" | "overlay" => Clip::Auto,
             _ => Clip::Visible,
@@ -204,6 +208,12 @@ impl Clip {
 
     pub(crate) fn clips(self) -> bool {
         self != Clip::Visible
+    }
+
+    /// Whether this overflow value establishes a scroll container (`hidden`, `scroll`, or `auto`,
+    /// but NOT `clip`, which clips visually without trapping `position: sticky`).
+    pub(crate) fn is_scroll_container(self) -> bool {
+        matches!(self, Clip::Hidden | Clip::Scroll | Clip::Auto)
     }
 }
 
@@ -219,6 +229,121 @@ pub(crate) struct Input {
     pub scrollbar: bool,
 }
 
+/// Rarely-set layout/paint metadata boxed out of [`BoxProps`] so common boxes stay compact.
+#[derive(Clone, Default)]
+pub(crate) struct BoxExtras {
+    pub transform: Option<BoxTransform>,
+    /// `top`, `right`, `bottom`, `left` of a sticky box, as pixel or percentage lengths.
+    pub sticky: [Option<Dim>; 4],
+    /// Deferred `calc()` / `min()` / `max()` / `clamp()` expressions referenced by box-local calc
+    /// handles inside `BoxProps::style`. `None` for boxes without mixed calc values.
+    pub calcs: Option<Box<[CalcExpr]>>,
+    pub grid_areas: grid::Areas,
+    /// The picture a replaced element shows, once it has arrived.
+    pub picture: Option<Replaced>,
+    /// CSS Anchor Positioning metadata (`anchor-name`, `position-anchor`, `anchor()` insets).
+    pub anchor: Option<Box<AnchorSpec>>,
+    /// CSS Multi-column container parameters (`column-count` / `column-width` / `column-gap`).
+    pub multicol: Option<MultiCol>,
+}
+
+impl BoxExtras {
+    fn is_empty(&self) -> bool {
+        let BoxExtras {
+            transform,
+            sticky,
+            calcs,
+            grid_areas,
+            picture,
+            anchor,
+            multicol,
+        } = self;
+        transform.is_none()
+            && *sticky == [None; 4]
+            && calcs.is_none()
+            && grid_areas.is_empty()
+            && picture.is_none()
+            && anchor.is_none()
+            && multicol.is_none()
+    }
+
+    fn same_but_looks(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                let BoxExtras {
+                    transform,
+                    sticky,
+                    calcs,
+                    grid_areas,
+                    picture,
+                    anchor,
+                    multicol,
+                } = a;
+                *transform == b.transform
+                    && *sticky == b.sticky
+                    && *calcs == b.calcs
+                    && *grid_areas == b.grid_areas
+                    && same_picture_layout(picture.as_ref(), b.picture.as_ref())
+                    && *anchor == b.anchor
+                    && *multicol == b.multicol
+            }
+            (Some(x), None) | (None, Some(x)) => x.is_empty(),
+        }
+    }
+
+    fn same_structure(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
+        let sticky_a = a.map_or([None; 4], |e| e.sticky);
+        let sticky_b = b.map_or([None; 4], |e| e.sticky);
+        let areas_a = a.map(|e| &e.grid_areas).filter(|g| !g.is_empty());
+        let areas_b = b.map(|e| &e.grid_areas).filter(|g| !g.is_empty());
+        let picture_a = a.and_then(|e| e.picture.as_ref());
+        let picture_b = b.and_then(|e| e.picture.as_ref());
+        let anchor_a = a.and_then(|e| e.anchor.as_ref());
+        let anchor_b = b.and_then(|e| e.anchor.as_ref());
+        let multicol_a = a.and_then(|e| e.multicol);
+        let multicol_b = b.and_then(|e| e.multicol);
+        // Destructure to keep every `BoxExtras` field explicitly accounted for.
+        if let Some(BoxExtras {
+            transform: _,
+            sticky: _,
+            calcs: _,
+            grid_areas: _,
+            picture: _,
+            anchor: _,
+            multicol: _,
+        }) = a
+        {}
+        sticky_a == sticky_b
+            && areas_a == areas_b
+            && same_picture_layout(picture_a, picture_b)
+            && anchor_a == anchor_b
+            && multicol_a == multicol_b
+    }
+}
+
+/// Whether two replaced-element pictures keep identical layout geometry (allowing a `<canvas>` to
+/// swap its generation key in place through `Step::Paint` without rebuilding `BoxTree`).
+fn same_picture_layout(a: Option<&Replaced>, b: Option<&Replaced>) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    let (crate::replaced::ReplacedKind::Picture(ka), crate::replaced::ReplacedKind::Picture(kb)) =
+        (a.kind, b.kind)
+    else {
+        return false;
+    };
+    let slot = crate::images::canvas_slot(ka);
+    slot.is_some()
+        && slot == crate::images::canvas_slot(kb)
+        && a.natural == b.natural
+        && a.fit == b.fit
+        && a.position == b.position
+}
+
 /// Everything layout and painting read of one node.
 #[derive(Clone)]
 pub(crate) struct BoxProps {
@@ -229,14 +354,9 @@ pub(crate) struct BoxProps {
     pub order: i32,
     pub opacity: f32,
     pub overflow: [Clip; 2],
-    pub transform: Option<BoxTransform>,
-    /// `top`, `right`, `bottom`, `left` of a sticky box, as pixel or percentage lengths.
-    pub sticky: [Option<Dim>; 4],
-    /// The taffy style, as it was read: what the taffy node was made from. Held while the box is
-    /// built, and by a box whose taffy style layout changes (see [`crate::tree::BoxNode::settled`]);
-    /// for every other box taffy's own copy is the same, and this is `None`
-    /// ([`crate::tree::BoxTree::style_of`]).
-    pub style: Option<Box<taffy::Style>>,
+    /// The taffy style, as it was read: what the taffy node was made from. Shared across
+    /// identical boxes and directly with `LayoutTree` when no local `calc()` remapping is needed.
+    pub style: Option<Rc<taffy::Style>>,
     pub paint: Paint,
     pub input: Input,
     /// A `filter`, `mix-blend-mode`, `isolation: isolate`, `contain: paint` or a `will-change` for
@@ -251,9 +371,6 @@ pub(crate) struct BoxProps {
     /// The share (`0.05` for `5%`) or calc index of a percentage/calc `padding-top` and
     /// `padding-bottom`, which taffy resolves against the wrong side and layout puts right afterwards.
     pub padding_percent: [Option<VerticalPadding>; 2],
-    /// Deferred `calc()` / `min()` / `max()` / `clamp()` expressions referenced by box-local calc
-    /// handles inside `self.style`. `None` for boxes without mixed calc values.
-    pub calcs: Option<Box<[CalcExpr]>>,
     /// CSS Sizing Level 3 intrinsic width keyword (`min-content`, `max-content`, `fit-content`).
     pub intrinsic_width: Option<IntrinsicSize>,
     /// The height of the one line a field shows when the field centres it in its box (an input,
@@ -261,9 +378,6 @@ pub(crate) struct BoxProps {
     pub centre: Option<f32>,
     /// How many properties fell back to `auto` or to their initial value.
     pub unsupported: u32,
-    pub grid_areas: grid::Areas,
-    /// The picture a replaced element shows, once it has arrived.
-    pub picture: Option<Replaced>,
     /// How a picture's size follows its ratio, which layout works out after the first pass.
     pub follow: Follow,
     /// The content size of a form control (P32). In a flex or grid container the style keeps
@@ -273,12 +387,10 @@ pub(crate) struct BoxProps {
     pub baseline: BaselineRule,
     /// Element is currently in the document's Top Layer (e.g. `<dialog>.showModal()`).
     pub top_layer: bool,
-    /// CSS Anchor Positioning metadata (`anchor-name`, `position-anchor`, `anchor()` insets).
-    pub anchor: Option<Box<AnchorSpec>>,
     /// CSS Subgrid flags `[columns_is_subgrid, rows_is_subgrid]`.
     pub subgrid: [bool; 2],
-    /// CSS Multi-column container parameters (`column-count` / `column-width` / `column-gap`).
-    pub multicol: Option<MultiCol>,
+    /// Rarely-set properties (transform, sticky, calcs, grid_areas, picture, anchor, multicol).
+    pub extras: Option<Box<BoxExtras>>,
 }
 
 /// Intrinsic width keyword from CSS Sizing Level 3 (`min-content`, `max-content`, `fit-content`).
@@ -352,9 +464,7 @@ impl BoxProps {
             order: 0,
             opacity: 1.,
             overflow: [Clip::Visible; 2],
-            transform: None,
-            sticky: [None; 4],
-            style: Some(Box::default()),
+            style: Some(Rc::new(taffy::Style::default())),
             paint: Paint::none(),
             input: Input {
                 visible: true,
@@ -367,20 +477,24 @@ impl BoxProps {
             contains_fixed: false,
             draws_itself: false,
             padding_percent: [None; 2],
-            calcs: None,
             intrinsic_width: None,
             centre: None,
             unsupported: 0,
-            grid_areas: grid::Areas::default(),
-            picture: None,
             follow: Follow::Nothing,
             intrinsic: [None; 2],
             baseline: BaselineRule::Last,
             top_layer: false,
-            anchor: None,
             subgrid: [false; 2],
-            multicol: None,
+            extras: None,
         }
+    }
+
+    /// Shared immutable anonymous block box props reused across every anonymous block box.
+    pub(crate) fn anonymous_rc() -> Rc<Self> {
+        thread_local! {
+            static ANON: Rc<BoxProps> = Rc::new(BoxProps::anonymous());
+        }
+        ANON.with(Rc::clone)
     }
 
     /// An anonymous `display: table` box wrapping orphan table-internal children.
@@ -394,25 +508,72 @@ impl BoxProps {
         props
     }
 
+    #[inline]
+    pub(crate) fn transform(&self) -> Option<&BoxTransform> {
+        self.extras.as_deref().and_then(|e| e.transform.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn sticky(&self) -> [Option<Dim>; 4] {
+        self.extras.as_deref().map_or([None; 4], |e| e.sticky)
+    }
+
+    #[inline]
+    pub(crate) fn grid_areas(&self) -> Option<&grid::Areas> {
+        self.extras
+            .as_deref()
+            .map(|e| &e.grid_areas)
+            .filter(|a| !a.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn picture(&self) -> Option<&Replaced> {
+        self.extras.as_deref().and_then(|e| e.picture.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn anchor(&self) -> Option<&AnchorSpec> {
+        self.extras.as_deref().and_then(|e| e.anchor.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn multicol(&self) -> Option<MultiCol> {
+        self.extras.as_deref().and_then(|e| e.multicol)
+    }
+
     /// Whether the box starts a stacking context of its own.
     pub(crate) fn is_stacking_context(&self, in_flex_or_grid: bool) -> bool {
         self.top_layer
             || self.position == Position::Fixed
             || self.position == Position::Sticky
             || self.opacity < 1.
-            || self.transform.is_some()
+            || self.transform().is_some()
             || self.isolated
             || (self.z_index.is_some() && (self.position.is_positioned() || in_flex_or_grid))
     }
 
-    /// Whether the box is a scroll container on either axis.
+    /// Whether the box visually clips its overflow on either axis.
     pub(crate) fn clips(&self) -> bool {
         self.overflow[0].clips() || self.overflow[1].clips()
     }
 
+    /// Whether the box establishes a scroll container on either axis (excluding `overflow: clip`).
+    pub(crate) fn is_scroll_container(&self) -> bool {
+        self.overflow[0].is_scroll_container() || self.overflow[1].is_scroll_container()
+    }
+
     /// The box-local deferred `calc()` expressions, if any.
+    #[inline]
     pub(crate) fn calcs(&self) -> &[CalcExpr] {
-        self.calcs.as_deref().unwrap_or(&[])
+        self.extras
+            .as_deref()
+            .and_then(|e| e.calcs.as_deref())
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    pub(crate) fn has_calcs(&self) -> bool {
+        self.extras.as_deref().is_some_and(|e| e.calcs.is_some())
     }
 
     /// The style, for what builds the box: it is there until the box is built.
@@ -422,11 +583,20 @@ impl BoxProps {
             .expect("a box being built has its style")
     }
 
-    /// The style, to change while the box is built.
-    pub(crate) fn style_mut(&mut self) -> &mut taffy::Style {
+    /// The shared style handle, for installing into `LayoutTree` without cloning.
+    pub(crate) fn style_rc(&self) -> &Rc<taffy::Style> {
         self.style
-            .as_deref_mut()
+            .as_ref()
             .expect("a box being built has its style")
+    }
+
+    /// The style, to change while the box is built (copy-on-write when shared).
+    pub(crate) fn style_mut(&mut self) -> &mut taffy::Style {
+        Rc::make_mut(
+            self.style
+                .as_mut()
+                .expect("a box being built has its style"),
+        )
     }
 
     /// Whether `other` is the same box but for its looks: everything but `paint`, `opacity` and
@@ -448,8 +618,6 @@ impl BoxProps {
             order,
             opacity: _,
             overflow,
-            transform,
-            sticky,
             style: _,
             paint: _,
             input: _,
@@ -457,19 +625,15 @@ impl BoxProps {
             contains_fixed,
             draws_itself,
             padding_percent,
-            calcs,
             intrinsic_width,
             centre,
             unsupported,
-            grid_areas,
-            picture,
             follow,
             intrinsic,
             baseline,
             top_layer,
-            anchor,
             subgrid,
-            multicol,
+            extras,
         } = self;
         *display == other.display
             && *position == other.position
@@ -477,9 +641,6 @@ impl BoxProps {
             && *z_index == other.z_index
             && *order == other.order
             && *overflow == other.overflow
-            && *transform == other.transform
-            && *sticky == other.sticky
-            && *calcs == other.calcs
             && *intrinsic_width == other.intrinsic_width
             && self
                 .style
@@ -492,15 +653,12 @@ impl BoxProps {
             && *padding_percent == other.padding_percent
             && *centre == other.centre
             && *unsupported == other.unsupported
-            && *grid_areas == other.grid_areas
-            && *picture == other.picture
             && *follow == other.follow
             && *intrinsic == other.intrinsic
             && *baseline == other.baseline
             && *top_layer == other.top_layer
-            && *anchor == other.anchor
             && *subgrid == other.subgrid
-            && *multicol == other.multicol
+            && BoxExtras::same_but_looks(extras.as_deref(), other.extras.as_deref())
     }
 
     /// Whether `other` keeps the same box-tree topology and layout-tree invariants as `self` so
@@ -515,8 +673,6 @@ impl BoxProps {
             order,
             opacity: _,
             overflow,
-            transform: _,
-            sticky,
             style: _,
             paint: _,
             input: _,
@@ -524,40 +680,32 @@ impl BoxProps {
             contains_fixed,
             draws_itself,
             padding_percent,
-            calcs: _,
             intrinsic_width: _,
             centre,
             unsupported: _,
-            grid_areas,
-            picture,
             follow,
             intrinsic,
             baseline,
             top_layer,
-            anchor,
             subgrid,
-            multicol,
+            extras,
         } = self;
         *display == other.display
             && *position == other.position
             && *float == other.float
             && *order == other.order
             && *overflow == other.overflow
-            && *sticky == other.sticky
             && *isolated == other.isolated
             && *contains_fixed == other.contains_fixed
             && *draws_itself == other.draws_itself
             && *padding_percent == other.padding_percent
             && *centre == other.centre
-            && *grid_areas == other.grid_areas
-            && *picture == other.picture
             && *follow == other.follow
             && *intrinsic == other.intrinsic
             && *baseline == other.baseline
             && *top_layer == other.top_layer
-            && *anchor == other.anchor
             && *subgrid == other.subgrid
-            && *multicol == other.multicol
+            && BoxExtras::same_structure(extras.as_deref(), other.extras.as_deref())
     }
 }
 
@@ -807,17 +955,27 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
     let transform = transform_of(&reader);
     reader.unsupported += u32::from(transform.as_ref().is_some_and(|t| t.lossy));
     let paint = Paint::read(snapshot, reader.style, &reader.units, reader.color);
-    let (isolated, contains_fixed) = containment(
-        &reader,
-        transform.is_some(),
-        paint.mask.is_some() || paint.clip_path.is_some() || paint.clip_shape.is_some(),
-    );
+    let (isolated, contains_fixed) =
+        containment(&reader, transform.is_some(), paint.has_clip_or_mask());
     let grid_areas = if matches!(display, Display::Grid | Display::InlineGrid) {
         grid::areas(reader.text_or("grid-template-areas", "none"))
     } else {
         grid::Areas::default()
     };
     let anchor = read_anchor_spec(|k| reader.text(k), &reader.units);
+    let sticky = sticky_insets(&reader, position);
+    let calcs =
+        (!reader.calcs.is_empty()).then(|| std::mem::take(&mut reader.calcs).into_boxed_slice());
+    let extras = BoxExtras {
+        transform,
+        sticky,
+        calcs,
+        grid_areas,
+        picture,
+        anchor,
+        multicol,
+    };
+    let extras = (!extras.is_empty()).then(|| Box::new(extras));
     BoxProps {
         display,
         position,
@@ -832,74 +990,23 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
             .and_then(number)
             .map_or(1., |o| o.clamp(0., 1.)),
         overflow: overflow_for(&reader, tag),
-        transform,
-        sticky: sticky_insets(&reader, position),
         paint,
         input: input_of(&reader),
         isolated,
         contains_fixed,
         draws_itself: false,
         padding_percent: reader.padding_percent,
-        calcs: (!reader.calcs.is_empty()).then(|| reader.calcs.into_boxed_slice()),
         intrinsic_width: reader.intrinsic_width,
         centre: crate::controls::centred_line(snapshot, node),
         unsupported: reader.unsupported,
-        style: Some(Box::new(style)),
-        grid_areas,
-        picture,
+        style: Some(Rc::new(style)),
         follow,
         intrinsic: [None; 2],
         baseline: BaselineRule::Last,
         top_layer,
-        anchor,
         subgrid,
-        multicol,
+        extras,
     }
-}
-
-fn read_layout_style(
-    reader: &mut Reader,
-    context: &ReadContext,
-    node: NodeId,
-    tag: Option<&str>,
-    display: Display,
-    position: Position,
-    float: bool,
-) -> (
-    taffy::Style,
-    [bool; 2],
-    Option<MultiCol>,
-    Option<Replaced>,
-    Follow,
-) {
-    let mut style = taffy::Style::default();
-    box_model(reader, &mut style, display, position, float);
-    item_alignment(reader, &mut style, display);
-    flex(reader, &mut style);
-    let subgrid = if matches!(display, Display::Grid | Display::InlineGrid) {
-        grid_container(reader, &mut style);
-        [
-            grid::is_subgrid(reader.text_or("grid-template-columns", "none")),
-            grid::is_subgrid(reader.text_or("grid-template-rows", "none")),
-        ]
-    } else {
-        [false; 2]
-    };
-    let multicol = read_multicol(|k| reader.text(k), &reader.units, display);
-    apply_flow_modes(|k| reader.text(k), display, multicol, &mut style);
-    let picture = replaced::read_picture(context.snapshot, node, tag, &reader.units);
-    let natural = picture
-        .as_ref()
-        .filter(|_| matches!(tag, Some("img" | "video")))
-        .map(|p| p.natural);
-    let follow = intrinsic(reader, tag, natural, &mut style);
-    if context.snapshot.dom.is_iframe_document_root(node) && style.size.height == Dimension::AUTO {
-        style.size.height = percent(1.);
-    }
-    if context.in_grid {
-        grid_item(reader, context.parent_areas, &mut style);
-    }
-    (style, subgrid, multicol, picture, follow)
 }
 
 fn input_of(reader: &Reader) -> Input {
@@ -937,14 +1044,21 @@ fn overflow_for(reader: &Reader, tag: Option<&str>) -> [Clip; 2] {
     }
 }
 
-/// `overflow` on each axis. When one axis clips, the other cannot be `visible`: it computes to
-/// `auto`.
+/// `overflow` on each axis. Per CSS Overflow 3, when one axis creates a scroll container
+/// (`hidden`/`scroll`/`auto`), the other axis cannot remain `visible` (computes to `auto`) or
+/// `clip` (computes to `hidden`). By contrast, `clip` paired with `visible` stays `[Clip, Visible]`
+/// without creating a scroll container.
 fn overflow_pair(reader: &Reader) -> [Clip; 2] {
     let x = Clip::parse(reader.text_or("overflow-x", "visible"));
     let y = Clip::parse(reader.text_or("overflow-y", "visible"));
-    match (x.clips(), y.clips()) {
-        (true, false) => [x, Clip::Auto],
-        (false, true) => [Clip::Auto, y],
+    let coerce = |other: Clip| match other {
+        Clip::Visible => Clip::Auto,
+        Clip::Cut => Clip::Hidden,
+        other => other,
+    };
+    match (x.is_scroll_container(), y.is_scroll_container()) {
+        (true, false) => [x, coerce(y)],
+        (false, true) => [coerce(x), y],
         _ => [x, y],
     }
 }
@@ -1037,430 +1151,4 @@ fn logical_side(value: &str, rtl: bool) -> &str {
 /// Whether `float: value` puts the box on the right.
 fn floats_right(value: &str, rtl: bool) -> bool {
     logical_side(value, rtl).eq_ignore_ascii_case("right")
-}
-
-/// Display, position, sizes, spacing and borders: the box itself.
-fn box_model(
-    reader: &mut Reader,
-    style: &mut taffy::Style,
-    display: Display,
-    position: Position,
-    float: bool,
-) {
-    style.display = match display {
-        Display::Flex | Display::InlineFlex => taffy::Display::Flex,
-        Display::Grid | Display::InlineGrid | Display::Table => taffy::Display::Grid,
-        Display::FlowRoot | Display::InlineBlock => taffy::Display::FlowRoot,
-        Display::None | Display::TableColumn => taffy::Display::None,
-        _ => taffy::Display::Block,
-    };
-    style.item_is_table = display == Display::Table;
-    style.direction = if reader
-        .text("direction")
-        .is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"))
-    {
-        taffy::Direction::Rtl
-    } else {
-        taffy::Direction::Ltr
-    };
-    style.text_align = match reader.text("text-align").map(str::trim) {
-        Some("-webkit-center" | "-moz-center") => taffy::TextAlign::LegacyCenter,
-        Some("-webkit-left" | "-moz-left") => taffy::TextAlign::LegacyLeft,
-        Some("-webkit-right" | "-moz-right") => taffy::TextAlign::LegacyRight,
-        _ => taffy::TextAlign::Auto,
-    };
-    style.box_sizing = if reader.text_or("box-sizing", "content-box") == "border-box" {
-        BoxSizing::BorderBox
-    } else {
-        BoxSizing::ContentBox
-    };
-    style.position = if position.is_out_of_flow() {
-        taffy::Position::Absolute
-    } else {
-        taffy::Position::Relative
-    };
-    if float {
-        style.float = if floats_right(reader.text_or("float", "none"), reader.container_is_rtl()) {
-            Float::Right
-        } else {
-            Float::Left
-        };
-    }
-    style.clear = match logical_side(reader.text_or("clear", "none"), reader.container_is_rtl()) {
-        "left" => Clear::Left,
-        "right" => Clear::Right,
-        "both" => Clear::Both,
-        _ => Clear::None,
-    };
-    let [overflow_x, overflow_y] = overflow_pair(reader);
-    style.overflow = Point {
-        x: taffy_overflow(overflow_x),
-        y: taffy_overflow(overflow_y),
-    };
-    let inset = |reader: &mut Reader, side: &str| {
-        if reader
-            .text(side)
-            .is_some_and(|t| call_arguments(t.trim(), "anchor").is_some())
-        {
-            return auto();
-        }
-        let dim = reader.dim(side);
-        reader.margin_dim(dim)
-    };
-    if matches!(
-        position,
-        Position::Relative | Position::Absolute | Position::Fixed
-    ) {
-        style.inset = Rect {
-            left: inset(reader, "left"),
-            right: inset(reader, "right"),
-            top: inset(reader, "top"),
-            bottom: inset(reader, "bottom"),
-        };
-    }
-    sizes(reader, style);
-    spacing(reader, style);
-    if position.is_out_of_flow() {
-        normalize_out_of_flow_margins(style);
-    }
-}
-
-/// CSS 2.1 §10.3.7 / §10.6.4: auto margins on an out-of-flow box resolve to 0 along any axis
-/// where either start or end inset is auto (taffy otherwise centres them).
-fn normalize_out_of_flow_margins(style: &mut taffy::Style) {
-    if style.inset.left.is_auto() || style.inset.right.is_auto() {
-        if style.margin.left.is_auto() {
-            style.margin.left = zero();
-        }
-        if style.margin.right.is_auto() {
-            style.margin.right = zero();
-        }
-    }
-    if style.inset.top.is_auto() || style.inset.bottom.is_auto() {
-        if style.margin.top.is_auto() {
-            style.margin.top = zero();
-        }
-        if style.margin.bottom.is_auto() {
-            style.margin.bottom = zero();
-        }
-    }
-}
-
-fn taffy_overflow(clip: Clip) -> Overflow {
-    match clip {
-        Clip::Visible => Overflow::Visible,
-        Clip::Hidden => Overflow::Hidden,
-        Clip::Scroll | Clip::Auto => Overflow::Scroll,
-    }
-}
-
-fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
-    let width = if let Some(kind) = reader.text("width").and_then(parse_intrinsic_size) {
-        reader.intrinsic_width = Some(kind);
-        auto()
-    } else {
-        let dim = reader.dim("width");
-        reader.dimension_of(dim)
-    };
-    let height = {
-        let dim = reader.dim("height");
-        reader.dimension_of(dim)
-    };
-    let min_w = {
-        let dim = reader.dim("min-width");
-        reader.dimension_of(dim)
-    };
-    let min_h = {
-        let dim = reader.dim("min-height");
-        reader.dimension_of(dim)
-    };
-    let max_w = {
-        let dim = reader.dim("max-width");
-        reader.dimension_of(dim)
-    };
-    let max_h = {
-        let dim = reader.dim("max-height");
-        reader.dimension_of(dim)
-    };
-    style.size = Size { width, height };
-    style.min_size = Size {
-        width: min_w,
-        height: min_h,
-    };
-    style.max_size = Size {
-        width: max_w,
-        height: max_h,
-    };
-    style.aspect_ratio = reader.text("aspect-ratio").and_then(aspect_ratio);
-}
-
-/// `16 / 9`, `1.5`, `auto 4 / 3`: the ratio, or `None` for `auto`.
-fn aspect_ratio(text: &str) -> Option<f32> {
-    let text = text.trim().trim_start_matches("auto").trim();
-    let (width, height) = text.split_once('/').unwrap_or((text, "1"));
-    let (width, height) = (number(width)?, number(height)?);
-    (width > 0. && height > 0.).then(|| width / height)
-}
-
-fn spacing(reader: &mut Reader, style: &mut taffy::Style) {
-    let mut margin = [auto::<LengthPercentageAuto>(); 4];
-    let mut padding = [zero::<LengthPercentage>(); 4];
-    let mut border = [zero::<LengthPercentage>(); 4];
-    for i in 0..4 {
-        margin[i] = match reader.text(MARGIN_SIDES[i]) {
-            None => zero(),
-            Some(text) => {
-                let dim = reader.parse_dim(text);
-                reader.margin_dim(dim)
-            }
-        };
-        if let Some(text) = reader.text(PADDING_SIDES[i]) {
-            let dim = reader.parse_dim(text);
-            padding[i] = match dim {
-                DimVal::Px(px) if px >= 0. => length(px),
-                DimVal::Percent(share) if share >= 0. => {
-                    if i % 2 == 0 {
-                        reader.padding_percent[i / 2] = Some(VerticalPadding::Percent(share));
-                    }
-                    percent(share)
-                }
-                DimVal::Calc(expr) => {
-                    let (idx, ptr) = reader.alloc_calc(expr.non_negative());
-                    if i % 2 == 0 {
-                        reader.padding_percent[i / 2] = Some(VerticalPadding::Calc(idx));
-                    }
-                    LengthPercentage::calc(ptr)
-                }
-                _ => zero(),
-            };
-        }
-        border[i] = length(reader.border_side(i));
-    }
-    style.margin = Rect {
-        top: margin[0],
-        right: margin[1],
-        bottom: margin[2],
-        left: margin[3],
-    };
-    style.padding = Rect {
-        top: padding[0],
-        right: padding[1],
-        bottom: padding[2],
-        left: padding[3],
-    };
-    style.border = Rect {
-        top: border[0],
-        right: border[1],
-        bottom: border[2],
-        left: border[3],
-    };
-}
-
-/// `align-*` and `justify-*`.
-fn item_alignment(reader: &Reader, style: &mut taffy::Style, display: Display) {
-    style.align_items = reader.text("align-items").and_then(item_align);
-    style.align_self = reader.text("align-self").and_then(item_align);
-    style.justify_items = reader.text("justify-items").and_then(item_align);
-    style.justify_self = reader.text("justify-self").and_then(item_align);
-    style.align_content = reader.text("align-content").and_then(content_align);
-    if display == Display::TableCell && style.align_content.is_none() {
-        style.align_content = match reader.text("vertical-align").map(str::trim) {
-            Some("top") => Some(AlignContent::START),
-            Some("middle") => Some(AlignContent::CENTER),
-            Some("bottom") => Some(AlignContent::END),
-            _ => None,
-        };
-    }
-    style.justify_content = reader.text("justify-content").and_then(content_align);
-}
-
-fn item_align(text: &str) -> Option<AlignItems> {
-    let word = text.split_whitespace().last()?;
-    Some(match word {
-        "start" | "left" => AlignItems::START,
-        "end" | "right" => AlignItems::END,
-        "flex-start" => AlignItems::FLEX_START,
-        "flex-end" => AlignItems::FLEX_END,
-        "self-start" => AlignItems::SELF_START,
-        "self-end" => AlignItems::SELF_END,
-        "center" => AlignItems::CENTER,
-        "baseline" | "first" | "last" => AlignItems::BASELINE,
-        "stretch" => AlignItems::STRETCH,
-        _ => return None,
-    })
-}
-
-fn content_align(text: &str) -> Option<AlignContent> {
-    let word = text.split_whitespace().last()?;
-    Some(match word {
-        "start" | "left" => AlignContent::START,
-        "end" | "right" => AlignContent::END,
-        "flex-start" => AlignContent::FLEX_START,
-        "flex-end" => AlignContent::FLEX_END,
-        "center" => AlignContent::CENTER,
-        "stretch" => AlignContent::STRETCH,
-        "space-between" => AlignContent::SPACE_BETWEEN,
-        "space-around" => AlignContent::SPACE_AROUND,
-        "space-evenly" => AlignContent::SPACE_EVENLY,
-        _ => return None,
-    })
-}
-
-fn flex(reader: &mut Reader, style: &mut taffy::Style) {
-    style.flex_direction = match reader.text_or("flex-direction", "row") {
-        "column" => FlexDirection::Column,
-        "row-reverse" => FlexDirection::RowReverse,
-        "column-reverse" => FlexDirection::ColumnReverse,
-        _ => FlexDirection::Row,
-    };
-    style.flex_wrap = match reader.text_or("flex-wrap", "nowrap") {
-        "wrap" => FlexWrap::Wrap,
-        "wrap-reverse" => FlexWrap::WrapReverse,
-        _ => FlexWrap::NoWrap,
-    };
-    style.flex_grow = reader
-        .text("flex-grow")
-        .and_then(number)
-        .unwrap_or(0.)
-        .max(0.);
-    style.flex_shrink = reader
-        .text("flex-shrink")
-        .and_then(number)
-        .unwrap_or(1.)
-        .max(0.);
-    let flex_basis = reader.dim("flex-basis");
-    style.flex_basis = reader.dimension_of(flex_basis);
-    style.gap = Size {
-        width: reader.length_or_zero("column-gap"),
-        height: reader.length_or_zero("row-gap"),
-    };
-}
-
-fn grid_container(reader: &Reader, style: &mut taffy::Style) {
-    let columns = grid::template(
-        reader.text_or("grid-template-columns", "none"),
-        &reader.units,
-    );
-    let rows = grid::template(reader.text_or("grid-template-rows", "none"), &reader.units);
-    let named = !columns.names.iter().all(Vec::is_empty);
-    if named {
-        style.grid_template_column_names = columns.names.clone();
-    }
-    if !rows.names.iter().all(Vec::is_empty) {
-        style.grid_template_row_names = rows.names.clone();
-    }
-    style.grid_template_columns = columns.tracks;
-    style.grid_template_rows = rows.tracks;
-    style.grid_auto_columns =
-        grid::auto_tracks(reader.text_or("grid-auto-columns", "auto"), &reader.units);
-    style.grid_auto_rows =
-        grid::auto_tracks(reader.text_or("grid-auto-rows", "auto"), &reader.units);
-    let flow = reader.text_or("grid-auto-flow", "row");
-    let dense = flow.contains("dense");
-    style.grid_auto_flow = match (flow.contains("column"), dense) {
-        (true, true) => taffy::GridAutoFlow::ColumnDense,
-        (true, false) => taffy::GridAutoFlow::Column,
-        (false, true) => taffy::GridAutoFlow::RowDense,
-        (false, false) => taffy::GridAutoFlow::Row,
-    };
-}
-
-/// A grid item's placement.
-fn grid_item(reader: &Reader, areas: Option<&grid::Areas>, style: &mut taffy::Style) {
-    let raw = Raw {
-        area: reader.text("grid-area"),
-        row: reader.text("grid-row"),
-        column: reader.text("grid-column"),
-        row_start: reader.text("grid-row-start"),
-        row_end: reader.text("grid-row-end"),
-        column_start: reader.text("grid-column-start"),
-        column_end: reader.text("grid-column-end"),
-    };
-    let none = grid::Areas::default();
-    let lines = grid::lines(&raw, areas.unwrap_or(&none));
-    style.grid_row = lines.row;
-    style.grid_column = lines.column;
-}
-
-/// The size of a replaced element that its attributes and the web platform give it: `<canvas>`,
-/// `<iframe>`, `<video>`, `<embed>`, `<object>` and `<svg>` are 300 by 150, and a picture is
-/// what its `width` and `height` say. A size a style sets wins.
-///
-/// An `<img>` whose picture has arrived is as big as the picture, or follows its ratio from the one
-/// side its attributes or its style give; before that, `width` and `height` together give the
-/// size. Answers how the size follows the ratio, if it does.
-fn intrinsic(
-    reader: &Reader,
-    tag: Option<&str>,
-    natural: Option<[f32; 2]>,
-    style: &mut taffy::Style,
-) -> Follow {
-    // A `<video>` with a poster is as big as its poster; without one, 300x150.
-    // `<audio controls>` defaults to 300x54 (Electron 39.8.10); without `controls` UA sets `display: none`.
-    if tag == Some("svg") {
-        return intrinsic_svg(
-            reader.snapshot,
-            reader.node,
-            &reader.units,
-            |k| reader.text(k),
-            style,
-        );
-    }
-    let sized_by_picture = tag == Some("img") || (tag == Some("video") && natural.is_some());
-    let (default_w, default_h) = match tag {
-        Some("video") if natural.is_some() => (None, None),
-        Some("audio") => (Some(300.), Some(54.)),
-        Some("canvas" | "iframe" | "video" | "embed" | "object") => (Some(300.), Some(150.)),
-        Some("img") => (None, None),
-        _ => return Follow::Nothing,
-    };
-    style.item_is_replaced = true;
-    let attribute = |name: &str| {
-        reader
-            .snapshot
-            .dom
-            .get(reader.node)
-            .and_then(|node| node.attr(name))
-            .and_then(|value| value.trim().trim_end_matches("px").parse::<f32>().ok())
-            .filter(|size| *size >= 0.)
-    };
-    // The attributes are presentational hints: a declaration of the property, `auto` too, wins.
-    // `<audio>` has no HTML `width`/`height` dimension attributes (HTML §4.8.16).
-    let said = |name: &str| reader.text(name).is_some();
-    let accepts_size_attrs = tag != Some("audio");
-    let wide = accepts_size_attrs
-        .then(|| attribute("width").filter(|_| !said("width")))
-        .flatten();
-    let high = accepts_size_attrs
-        .then(|| attribute("height").filter(|_| !said("height")))
-        .flatten();
-    let natural = natural.filter(|size| size[0] > 0. && size[1] > 0.);
-    let (css_wide, css_high) = (
-        style.size.width != Dimension::AUTO,
-        style.size.height != Dimension::AUTO,
-    );
-    if !css_wide {
-        style.size.width = wide.or(default_w).map_or(Dimension::AUTO, length);
-    }
-    if !css_high {
-        style.size.height = high.or(default_h).map_or(Dimension::AUTO, length);
-    }
-    let known = (
-        style.size.width != Dimension::AUTO,
-        style.size.height != Dimension::AUTO,
-    );
-    let (Some(size), true, None) = (natural, sized_by_picture, style.aspect_ratio) else {
-        return Follow::Nothing;
-    };
-    let ratio = size[0] / size[1];
-    match known {
-        (true, false) => Follow::Height(ratio),
-        (false, true) => Follow::Width(ratio),
-        (false, false) => {
-            style.size.width = length(size[0]);
-            style.size.height = length(size[1]);
-            Follow::Natural(size)
-        }
-        (true, true) => Follow::Nothing,
-    }
 }

@@ -173,6 +173,8 @@ pub struct Styler {
     pub(super) properties: HashMap<String, RegisteredProperty>,
     /// Whether any active rule is enclosed in a `@container` query.
     pub(super) has_container_queries: bool,
+    /// Whether any active rule is enclosed in a `@starting-style` block.
+    pub(super) has_starting_style: bool,
 }
 
 /// A sibling compound on the right side of `+` or `~`, optionally bounded by a `>` parent shape.
@@ -435,8 +437,18 @@ impl Styler {
                 }
                 out.revert |= rule.declarations.iter().any(says_revert);
                 out.has_container_queries |= !rule.containers.is_empty();
+                out.has_starting_style |= rule.starting;
                 out.features.note_declarations(&rule.declarations);
                 out.focus_within |= rule.selectors.says(&|p| matches!(p, Pseudo::FocusWithin));
+                for scope in &rule.scopes {
+                    for list in scope.root.iter().chain(scope.limit.iter()) {
+                        for selector in &list.0 {
+                            selector.visit(false, false, &mut |visit, in_has| {
+                                out.features.note(visit, in_has);
+                            });
+                        }
+                    }
+                }
                 for selector in &rule.selectors.0 {
                     selector.visit(true, false, &mut |visit, in_has| {
                         out.features.note(visit, in_has);
@@ -618,17 +630,18 @@ impl Styler {
         if let Some(list) = node.attr("id").and_then(|id| self.buckets.ids.get(id)) {
             emit(list, false);
         }
-        for (i, class) in node.classes.iter().enumerate() {
-            if node.classes[..i].iter().any(|prev| prev == class) {
+        let classes = node.classes();
+        for (i, class) in classes.iter().enumerate() {
+            if classes[..i].iter().any(|prev| prev == class) {
                 continue;
             }
-            if let Some(list) = self.buckets.classes.get(class.as_str()) {
+            if let Some(list) = self.buckets.classes.get(class.as_ref()) {
                 emit(list, false);
             }
         }
         if !self.buckets.attrs.is_empty() {
-            for (name, _) in &node.attrs {
-                if let Some(list) = self.buckets.attrs.get(name.as_str()) {
+            for (name, _) in node.attrs() {
+                if let Some(list) = self.buckets.attrs.get(name.as_ref()) {
                     emit(list, false);
                 }
             }
@@ -643,6 +656,6 @@ impl Styler {
 }
 
 fn is_document_root(dom: &Dom, node: &Node) -> bool {
-    node.parent
+    node.parent()
         .is_some_and(|p| matches!(dom.get(p).map(|n| &n.kind), Some(NodeKind::Document)))
 }

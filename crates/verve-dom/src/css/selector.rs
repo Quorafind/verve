@@ -441,7 +441,7 @@ impl Compound {
             let same = if node.namespace == Namespace::Html {
                 want.eq_ignore_ascii_case(tag)
             } else {
-                want == tag || want.eq_ignore_ascii_case(tag)
+                want.as_str() == tag.as_ref() || want.eq_ignore_ascii_case(tag)
             };
             if !same {
                 return false;
@@ -512,7 +512,7 @@ fn attr_value<'a>(dom: &Dom, id: NodeId, node: &'a Node, name: &str) -> Option<C
     match name {
         "class" => node
             .attr("class")
-            .map(|_| Cow::Owned(node.classes.join(" "))),
+            .map(|_| Cow::Owned(node.classes_joined())),
         "style" => dom.get_attr(id, "style").map(Cow::Owned),
         other => node.attr(other).map(Cow::Borrowed),
     }
@@ -592,8 +592,7 @@ impl Pseudo {
             Pseudo::ReadOnly => !editable(dom, id),
             Pseudo::ReadWrite => editable(dom, id),
             Pseudo::PlaceholderShown => {
-                node.attr("placeholder").is_some()
-                    && node.draft.as_ref().is_some_and(|d| d.is_empty())
+                node.attr("placeholder").is_some() && node.draft().is_some_and(|d| d.is_empty())
             }
             Pseudo::Empty => is_empty(dom, id),
             Pseudo::Root => dom
@@ -701,7 +700,7 @@ impl Pseudo {
 /// Whether `:checked` holds: a ticked box or radio, a chosen option.
 fn checked(dom: &Dom, id: NodeId, node: &Node, tag: &str) -> bool {
     match tag {
-        "input" => node.checked,
+        "input" => node.checked(),
         "option" => dom
             .parent(id)
             .and_then(|p| {

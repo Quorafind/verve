@@ -76,6 +76,13 @@ fn valid_float_value(value: &str) -> bool {
 /// The place of a rule that is in no layer: it beats every layer of its importance.
 pub(super) const LAYERLESS: u32 = u32::MAX;
 
+/// Enclosing `@scope (<root>) [to (<limit>)]` boundary (CSS Cascading 6).
+#[derive(Clone, Debug)]
+pub(super) struct ScopeBound {
+    pub(super) root: Option<SelectorList>,
+    pub(super) limit: Option<SelectorList>,
+}
+
 /// A style rule of a sheet, with the media queries and the layer it is in.
 #[derive(Clone, Debug)]
 pub(super) struct Rule {
@@ -84,6 +91,10 @@ pub(super) struct Rule {
     pub(super) media: Vec<MediaQuery>,
     /// Enclosing `@container` size queries, outermost first.
     pub(super) containers: Vec<ContainerQuery>,
+    /// Enclosing `@scope` boundaries, outermost first.
+    pub(super) scopes: Vec<ScopeBound>,
+    /// Whether this rule is inside a `@starting-style` block.
+    pub(super) starting: bool,
     /// The `@layer` it is in, as a place in its sheet's [`Sheet::layers`]; [`LAYERLESS`] when it
     /// is in none.
     pub(super) layer: u32,
@@ -205,6 +216,8 @@ struct SheetParser {
     keyframes: HashMap<String, Arc<Keyframes>>,
     properties: Vec<RegisteredProperty>,
     containers: Vec<ContainerQuery>,
+    scopes: Vec<ScopeBound>,
+    starting_depth: usize,
     anonymous: usize,
 }
 
@@ -294,10 +307,20 @@ impl SheetParser {
                 self.block(body, media, path);
                 self.containers.pop();
             }
-            "supports" if supports::evaluate(condition) => self.block(body, media, path),
-            "document" | "-moz-document" | "scope" | "starting-style" => {
-                self.block(body, media, path)
+            "scope" => {
+                if let Some(bound) = parse_scope_prelude(condition) {
+                    self.scopes.push(bound);
+                    self.block(body, media, path);
+                    self.scopes.pop();
+                }
             }
+            "starting-style" => {
+                self.starting_depth += 1;
+                self.block(body, media, path);
+                self.starting_depth -= 1;
+            }
+            "supports" if supports::evaluate(condition) => self.block(body, media, path),
+            "document" | "-moz-document" => self.block(body, media, path),
             _ => {}
         }
     }
@@ -339,6 +362,8 @@ impl SheetParser {
             declarations,
             media: media.to_vec(),
             containers: self.containers.clone(),
+            scopes: self.scopes.clone(),
+            starting: self.starting_depth > 0,
             layer,
             selector_pointer,
             required,
@@ -468,7 +493,19 @@ impl SheetParser {
                         .insert(name.to_owned(), Arc::new(Keyframes::parse(body)));
                 }
             }
-            "document" | "-moz-document" | "scope" | "starting-style" => {
+            "scope" => {
+                if let Some(bound) = parse_scope_prelude(condition) {
+                    self.scopes.push(bound);
+                    self.parse_style_body(parent, selectors, body, media, path, depth + 1);
+                    self.scopes.pop();
+                }
+            }
+            "starting-style" => {
+                self.starting_depth += 1;
+                self.parse_style_body(parent, selectors, body, media, path, depth + 1);
+                self.starting_depth -= 1;
+            }
+            "document" | "-moz-document" => {
                 self.parse_style_body(parent, selectors, body, media, path, depth + 1);
             }
             _ => {}
@@ -500,6 +537,49 @@ fn at_rule_parts(at_rule: &str) -> (&str, &str) {
         .find(|c: char| c.is_whitespace() || c == '(')
         .unwrap_or(at_rule.len());
     (&at_rule[..end], &at_rule[end..])
+}
+
+/// Parses `@scope [(<root>)] [to (<limit>)]` prelude.
+fn parse_scope_prelude(prelude: &str) -> Option<ScopeBound> {
+    let mut rest = prelude.trim();
+    if rest.is_empty() {
+        return Some(ScopeBound {
+            root: None,
+            limit: None,
+        });
+    }
+    let root = if rest.starts_with('(') {
+        let close = super::syntax::matching_parenthesis(rest, 0)?;
+        let inner = rest[1..close].trim();
+        let parsed = SelectorList::parse(inner).ok()?;
+        rest = rest[close + 1..].trim();
+        Some(parsed)
+    } else {
+        None
+    };
+    if rest.is_empty() {
+        return Some(ScopeBound { root, limit: None });
+    }
+    let after_to = rest
+        .get(..2)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("to"))
+        .and_then(|_| {
+            let tail = &rest[2..];
+            tail.starts_with(|c: char| c.is_whitespace() || c == '(')
+                .then(|| tail.trim_start())
+        })?;
+    if !after_to.starts_with('(') {
+        return None;
+    }
+    let close = super::syntax::matching_parenthesis(after_to, 0)?;
+    if !after_to[close + 1..].trim().is_empty() {
+        return None;
+    }
+    let limit = SelectorList::parse(after_to[1..close].trim()).ok()?;
+    Some(ScopeBound {
+        root,
+        limit: Some(limit),
+    })
 }
 
 /// Finds the first top-level `;` or `{` outside strings, parentheses, brackets and escapes.

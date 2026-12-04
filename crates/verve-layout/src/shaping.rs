@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::measure::{FontKey, FontMetrics, PlacedGlyph, ShapedRun, TextMeasurer};
+use crate::measure::{FontKey, FontMetrics, ShapedRun, TextMeasurer};
 
 /// What the cache weighs at most, in bytes (as [`weight`] counts them).
 const BUDGET: usize = 2 << 20;
@@ -37,9 +37,9 @@ struct Cache {
     clock: u64,
 }
 
-/// The weight of a run of `text` with `glyphs`: what it takes in memory, near enough.
-fn weight(text: &str, glyphs: usize) -> usize {
-    text.len() + glyphs * std::mem::size_of::<PlacedGlyph>() + 160
+/// The weight of a run of `text` with `glyph_bytes`: what it takes in memory, near enough.
+fn weight(text: &str, glyph_bytes: usize) -> usize {
+    text.len() + glyph_bytes + 160
 }
 
 impl Cache {
@@ -143,7 +143,7 @@ impl TextMeasurer for CachedMeasurer {
         let run = self.inner.shape(text, font, size);
         self.shaped.fetch_add(1, Ordering::Relaxed);
         let mut cache = self.lock();
-        let cost = weight(text, run.glyphs.len());
+        let cost = weight(text, run.glyphs.byte_size());
         let used = cache.clock;
         let replaced = cache.runs.entry(at).or_default().insert(
             text.into(),

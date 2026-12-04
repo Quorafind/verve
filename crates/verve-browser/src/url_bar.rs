@@ -238,7 +238,7 @@ pub fn error_page_html(url: &str, code: i32, description: &str) -> String {
   h1 {{ margin: 0 0 12px; font-size: 22px; color: #b91c1c; }}
   p {{ margin: 0 0 10px; line-height: 1.6; color: #4b5563; }}
   code {{
-    display: inline-block;
+    display: inline;
     padding: 2px 6px;
     background: #f3f4f6;
     border-radius: 4px;

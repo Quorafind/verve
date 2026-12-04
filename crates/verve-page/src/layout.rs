@@ -257,7 +257,7 @@ impl PageLayout {
                 left: Some(left),
                 top: Some(top),
             };
-            let moved = self.engine.borrow_mut().apply_scroll(&to);
+            let moved = self.engine.borrow_mut().apply_scroll_deferred(&to);
             // Where it is before the page hears of it: a `scroll` handler that scrolls it again is
             // another scroll, and ends the glide at the next step.
             let at = self.engine.borrow().scroll_offset(node);
@@ -282,7 +282,7 @@ impl PageLayout {
 
     fn scroll(&self, runtime: &mut Runtime, document: &Document, request: &ScrollRequest) {
         document.ensure_layout();
-        let moved = self.engine.borrow_mut().apply_scroll(request);
+        let moved = self.engine.borrow_mut().apply_scroll_deferred(request);
         self.settle_scroll(runtime, document, moved);
     }
 

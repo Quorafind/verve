@@ -107,6 +107,7 @@ impl Document {
             styles: view.computed.clone(),
             revision: state.layout_key().0,
             viewport: state.layout_key().1,
+            device_pixel_ratio: state.env.device_pixel_ratio,
             url: state.url.to_string(),
             scroll_offsets: state.scroll_offsets.clone(),
             media: state.media.snapshot(),

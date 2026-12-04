@@ -53,6 +53,8 @@ const PAINT: &[&str] = &[
     "mask-position",
     "mask-repeat",
     "mask-size",
+    "clip-path",
+    "-webkit-clip-path",
     "border-color",
     "border-radius",
     "outline",

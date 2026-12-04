@@ -16,8 +16,10 @@ mod drop;
 #[cfg(windows)]
 mod dwrite_fonts;
 mod echo;
+mod effects_bake;
 mod font_name;
 pub mod frame_stats;
+mod glyph_raster;
 pub mod gpu_warm;
 #[cfg(test)]
 mod hit_tests;

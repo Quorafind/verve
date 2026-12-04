@@ -13,7 +13,7 @@ use super::{ROOT_FONT_SIZE, font_size_px};
 const MAX_MEMO_COLORS: usize = 4096;
 const MAX_MEMO_MATH: usize = 4096;
 
-type MathKey = (u32, u32, u32, u32);
+type MathKey = (u32, u32, u32, u32, u32, u32);
 type MathMemo = HashMap<MathKey, HashMap<String, Option<String>>>;
 
 /// The computed text of colors and math functions already worked out, reused across refreshes.
@@ -149,7 +149,7 @@ pub(super) fn normalize_colors(
     }
 }
 
-/// Whether `text` mentions a viewport-relative length unit (`vw`, `vh`, `vmin`, `vmax`).
+/// Whether `text` mentions a viewport-relative length unit (`vw`, `vh`, `vi`, `vb`, `vmin`, `vmax`).
 fn has_viewport_unit(text: &str) -> bool {
     let bytes = text.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
@@ -157,12 +157,29 @@ fn has_viewport_unit(text: &str) -> bool {
             continue;
         }
         let next = bytes.get(i + 1).map(u8::to_ascii_lowercase);
-        if matches!(next, Some(b'w' | b'h')) {
+        if matches!(next, Some(b'w' | b'h' | b'i' | b'b')) {
             return true;
         }
         if next == Some(b'm')
             && let Some(tail) = bytes.get(i + 2..i + 4)
             && (tail.eq_ignore_ascii_case(b"in") || tail.eq_ignore_ascii_case(b"ax"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `text` mentions a container-query length unit (`cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`).
+pub(super) fn has_container_unit(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i].eq_ignore_ascii_case(&b'c')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'q')
+            && matches!(
+                bytes[i + 2].to_ascii_lowercase(),
+                b'w' | b'h' | b'i' | b'b' | b'm'
+            )
         {
             return true;
         }
@@ -202,8 +219,13 @@ fn computed_font_size(
 ) -> Option<f32> {
     let value = value.trim();
     let lower = value.to_ascii_lowercase();
-    if value.contains('(') || lower.ends_with("rem") || lower.ends_with("lh") {
-        if has_viewport_unit(value) {
+    if value.contains('(')
+        || lower.ends_with("rem")
+        || lower.ends_with("lh")
+        || has_container_unit(value)
+        || has_foldable_unit_suffix(&lower)
+    {
+        if has_viewport_unit(value) || has_container_unit(value) {
             *used_viewport = true;
         }
         let amount = length_calc_with_metrics(value, metrics, env)?;
@@ -218,6 +240,7 @@ pub(super) fn compute_font_size(
     style: &mut Style,
     inherited: &Style,
     (root_font, root_lh): (f32, f32),
+    (container_width, container_height): (Option<f32>, Option<f32>),
     env: &Environment,
     used_viewport: &mut bool,
 ) -> f32 {
@@ -231,6 +254,8 @@ pub(super) fn compute_font_size(
         root_font_size: root_font,
         line_height: parent_lh,
         root_line_height: root_lh,
+        container_width,
+        container_height,
     };
     let own = style
         .get("font-size")
@@ -247,13 +272,14 @@ pub(super) fn compute_font_size(
 }
 
 /// Resolves the element's `line-height` to pixels for `lh` / `rlh` unit evaluation.
-/// If `line-height` itself references `lh` / `rlh`, it resolves against the parent's line height
-/// and writes back the computed pixel value.
+/// If `line-height` itself references `lh` / `rlh` / `cq*`, it resolves against the parent's
+/// line height / query container and writes back the computed pixel value.
 pub(super) fn compute_line_height(
     style: &mut Style,
     inherited: &Style,
     font_size: f32,
     (root_font, root_lh): (f32, f32),
+    (container_width, container_height): (Option<f32>, Option<f32>),
     env: &Environment,
     used_viewport: &mut bool,
 ) -> f32 {
@@ -275,7 +301,7 @@ pub(super) fn compute_line_height(
     {
         return pct / 100. * font_size;
     }
-    if has_viewport_unit(trimmed) {
+    if has_viewport_unit(trimmed) || has_container_unit(trimmed) {
         *used_viewport = true;
     }
     let parent_font = inherited
@@ -288,21 +314,60 @@ pub(super) fn compute_line_height(
         root_font_size: root_font,
         line_height: parent_lh,
         root_line_height: root_lh,
+        container_width,
+        container_height,
     };
     let Some(amount) = length_calc_with_metrics(trimmed, metrics, env) else {
         return font_size * 1.2;
     };
     let px = amount.px + amount.percent / 100. * font_size;
-    if has_lh_unit(trimmed) {
+    if has_foldable_bare_unit(trimmed) {
         style.insert("line-height".into(), format_px(px));
     }
     px
 }
 
-fn has_lh_unit(text: &str) -> bool {
+fn has_foldable_unit_suffix(lower: &str) -> bool {
+    lower.ends_with("rlh")
+        || lower.ends_with("lh")
+        || lower.ends_with("cqw")
+        || lower.ends_with("cqh")
+        || lower.ends_with("cqi")
+        || lower.ends_with("cqb")
+        || lower.ends_with("cqmin")
+        || lower.ends_with("cqmax")
+        || lower.ends_with("rcap")
+        || lower.ends_with("cap")
+        || lower.ends_with("ric")
+        || lower.ends_with("ic")
+        || lower.ends_with("rex")
+        || lower.ends_with("rch")
+}
+
+/// Fast ASCII scan for bare length units that must be folded into pixels during cascade
+/// (`lh`/`rlh`, `cq*`, `cap`/`rcap`, `ic`/`ric`, `rex`/`rch`).
+fn has_foldable_bare_unit(text: &str) -> bool {
     let bytes = text.as_bytes();
+    if !bytes.iter().any(u8::is_ascii_digit) {
+        return false;
+    }
     for i in 0..bytes.len().saturating_sub(1) {
-        if bytes[i].eq_ignore_ascii_case(&b'l') && bytes[i + 1].eq_ignore_ascii_case(&b'h') {
+        let a = bytes[i].to_ascii_lowercase();
+        let b = bytes[i + 1].to_ascii_lowercase();
+        if (a == b'l' && b == b'h')
+            || (a == b'c' && b == b'q')
+            || (a == b'i' && b == b'c')
+            || (a == b'c'
+                && b == b'a'
+                && bytes
+                    .get(i + 2)
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&b'p')))
+            || (a == b'r'
+                && matches!(b, b'e' | b'c')
+                && bytes
+                    .get(i + 2)
+                    .is_some_and(|c| matches!(c.to_ascii_lowercase(), b'x' | b'h')))
+        {
             return true;
         }
     }
@@ -311,7 +376,8 @@ fn has_lh_unit(text: &str) -> bool {
 
 /// A value that is a mathematical function is computed: what is all absolute folds into
 /// pixels, what has a percentage in it keeps a `calc()` for the drawer to resolve against its
-/// basis. Bare `lh` / `rlh` lengths are resolved to computed pixels here as well.
+/// basis. Bare `lh` / `rlh` and container-query (`cq*`) lengths are resolved to computed pixels
+/// here as well.
 pub(super) fn compute_math(
     style: &mut Style,
     metrics: Metrics,
@@ -324,10 +390,12 @@ pub(super) fn compute_math(
         metrics.root_font_size.to_bits(),
         metrics.line_height.to_bits(),
         metrics.root_line_height.to_bits(),
+        metrics.container_width.map_or(u32::MAX, f32::to_bits),
+        metrics.container_height.map_or(u32::MAX, f32::to_bits),
     );
     for (property, value) in style.plain_iter_mut() {
         if value.contains('(') {
-            if has_viewport_unit(value) {
+            if has_viewport_unit(value) || has_container_unit(value) {
                 *used_viewport = true;
             }
             let by_metrics = memo.math.entry(key).or_default();
@@ -345,14 +413,17 @@ pub(super) fn compute_math(
                     *value = text;
                 }
             }
-        } else if !property.starts_with("--") && has_lh_unit(value) {
+        } else if !property.starts_with("--") && has_foldable_bare_unit(value) {
+            if has_container_unit(value) {
+                *used_viewport = true;
+            }
             let mut changed = false;
             let words: Vec<String> = value
                 .split_whitespace()
                 .map(|word| {
                     let bare = word.trim_end_matches(',');
                     let lower = bare.to_ascii_lowercase();
-                    if (lower.ends_with("rlh") || lower.ends_with("lh"))
+                    if has_foldable_unit_suffix(&lower)
                         && let Some(calc) = length_calc_with_metrics(bare, metrics, env)
                         && calc.percent == 0.
                     {

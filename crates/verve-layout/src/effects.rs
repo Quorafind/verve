@@ -437,7 +437,11 @@ impl BorderImageSpec {
         let source = if let Some(grad) = gradient::parse(raw_source, color, units) {
             Layer::Gradient(grad)
         } else {
-            let url = verve_dom::canvas::sources::url_of_layer(raw_source).and_then(|raw| {
+            let url = verve_dom::canvas::sources::url_of_layer_for(
+                raw_source,
+                snapshot.device_pixel_ratio,
+            )
+            .and_then(|raw| {
                 verve_dom::canvas::sources::resolve_against(&snapshot.base_url, &raw)
             })?;
             let image = snapshot.images.get(&url)?;
@@ -494,15 +498,25 @@ impl BorderImageSpec {
         size: [f32; 2],
         rasters: &mut Vec<RasterSpec>,
     ) -> Option<(Fill, [f32; 4])> {
-        let fill = match &self.source {
-            Layer::Gradient(g) => fill_of(g, size, rasters),
-            Layer::Picture(p) => p.fill(size, [0.; 4], [0.; 4])?,
+        let (fill, src_size) = match &self.source {
+            Layer::Gradient(g) => (fill_of(g, size, rasters), size),
+            Layer::Picture(p) => (
+                p.fill(size, [0.; 4], [0.; 4], (size[0], size[1]))?,
+                p.natural(),
+            ),
+        };
+        let to_frac = |dim: Dim, basis: f32| -> f32 {
+            match dim {
+                Dim::Percent(f) => f.clamp(0., 1.),
+                Dim::Px(n) if basis > 0. => (n / basis).clamp(0., 1.),
+                _ => 0.,
+            }
         };
         let slice = [
-            self.slice[0].resolve(size[1]),
-            self.slice[1].resolve(size[0]),
-            self.slice[2].resolve(size[1]),
-            self.slice[3].resolve(size[0]),
+            to_frac(self.slice[0], src_size[1]),
+            to_frac(self.slice[1], src_size[0]),
+            to_frac(self.slice[2], src_size[1]),
+            to_frac(self.slice[3], src_size[0]),
         ];
         Some((fill, slice))
     }

@@ -52,6 +52,10 @@ use verve_layout::{
     ResolvedScroller, Rgba, trace,
 };
 
+mod scopes;
+
+use scopes::EffectScopes;
+
 /// The width of the thin scrollbar a scroll container shows, and the gap to its edge.
 const THUMB: f32 = 6.;
 const GAP: f32 = 2.;
@@ -99,7 +103,8 @@ pub struct Command {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     /// A `box-shadow` of the box at `bounds`; the shadow's own offset, blur and spread are
-    /// applied by the painter.
+    /// applied by the painter. `cutout` is `true` for outer shadows under translucent/transparent
+    /// boxes so the shadow is punched out inside the box interior.
     Shadow {
         bounds: Rect,
         radii: [f32; 4],
@@ -108,6 +113,7 @@ pub enum Shape {
         spread: f32,
         color: Rgba,
         inset: bool,
+        cutout: bool,
     },
     Fill {
         bounds: Rect,
@@ -168,6 +174,15 @@ pub enum Shape {
         color: Rgba,
         dashed: bool,
     },
+    /// A complex border requiring per-side colors, mitered/rounded corners (including CSS
+    /// triangles), dotted strokes, or 3D double-ring (`groove`/`ridge`) rendering.
+    StyledBorder {
+        bounds: Rect,
+        radii: [f32; 4],
+        widths: [f32; 4],
+        colors: [Rgba; 4],
+        styles: [BorderLine; 4],
+    },
     /// A box fill with distinct horizontal and vertical corner radii (`border-radius: rx / ry`).
     EllipticalFill {
         bounds: Rect,
@@ -201,6 +216,26 @@ pub enum Shape {
         slice: [f32; 4],
         fill_center: bool,
     },
+    /// Opens / closes a `background-clip: text` group: `fills` are clipped to the glyphs inside.
+    TextClipBegin(Arc<TextClipPlan>),
+    TextClipEnd,
+    /// Opens / closes a rounded clip group (`overflow: hidden` with `border-radius` or
+    /// `clip-path: inset(... round ...)`).
+    RoundedClipBegin {
+        bounds: Rect,
+        radii: [f32; 4],
+    },
+    RoundedClipEnd,
+    /// Opens / closes an isolated group-opacity compositing scope (`opacity < 1` with overlaps).
+    OpacityBegin(f32),
+    OpacityEnd,
+}
+
+/// Fills lowered for a `background-clip: text` group, in window coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextClipPlan {
+    pub bounds: Rect,
+    pub fills: Vec<Command>,
 }
 
 impl Shape {
@@ -215,8 +250,11 @@ impl Shape {
             | Shape::Video { bounds, .. }
             | Shape::Caret { bounds, .. }
             | Shape::Border { bounds, .. }
+            | Shape::StyledBorder { bounds, .. }
             | Shape::BackdropFilter { bounds, .. }
             | Shape::BorderImage { bounds, .. } => Some(*bounds),
+            Shape::TextClipBegin(plan) => Some(plan.bounds),
+            Shape::RoundedClipBegin { bounds, .. } => Some(*bounds),
             Shape::Glyphs { .. }
             | Shape::MaskBegin(_)
             | Shape::MaskEnd
@@ -225,7 +263,23 @@ impl Shape {
             | Shape::BlendBegin(_)
             | Shape::BlendEnd
             | Shape::FilterBegin { .. }
-            | Shape::FilterEnd => None,
+            | Shape::FilterEnd
+            | Shape::TextClipEnd
+            | Shape::RoundedClipEnd
+            | Shape::OpacityBegin(_)
+            | Shape::OpacityEnd => None,
+        }
+    }
+
+    /// Bounding rectangle for offscreen effect baking and backdrop intersection (includes text).
+    pub(crate) fn effect_bounds(&self) -> Option<Rect> {
+        match self {
+            Shape::Glyphs { bounds, .. }
+            | Shape::FilterBegin { bounds, .. }
+            | Shape::RoundedClipBegin { bounds, .. } => Some(*bounds),
+            Shape::MaskBegin(mask) => Some(mask.bounds),
+            Shape::TextClipBegin(plan) => Some(plan.bounds),
+            other => other.place(),
         }
     }
 }
@@ -284,105 +338,66 @@ pub fn plan_within(
     lower(items, &masks, offset_of)
 }
 
-struct EffectScopes {
-    masks: Vec<usize>,
-    filter: Option<(Rect, Vec<FilterOp>)>,
-    blend: BlendMode,
-    transform: Option<[f32; 6]>,
+/// Identifies `PushOpacity` groups that contain at least one surface item (`Box`/`Image`/etc.)
+/// overlapping another visual item, so only genuinely overlapping groups pay for offscreen
+/// isolated group-opacity compositing.
+fn isolated_opacity_groups(items: &[Placed<'_>]) -> std::collections::HashSet<usize> {
+    let mut isolated = std::collections::HashSet::new();
+    if !items.iter().any(|p| p.opacity_group.is_some()) {
+        return isolated;
+    }
+    let mut by_group: std::collections::HashMap<usize, (bool, Vec<Rect>)> =
+        std::collections::HashMap::new();
+    for placed in items {
+        let Some((gid, _)) = placed.opacity_group else {
+            continue;
+        };
+        if isolated.contains(&gid) {
+            continue;
+        }
+        if matches!(
+            placed.item,
+            PaintItem::Hitbox { .. } | PaintItem::Scroller { .. }
+        ) {
+            continue;
+        }
+        let is_surface = matches!(
+            placed.item,
+            PaintItem::Box(_)
+                | PaintItem::Image { .. }
+                | PaintItem::Video { .. }
+                | PaintItem::BorderImage(_)
+                | PaintItem::Control(_)
+        );
+        let Some(rect) = placed.item.extent().map(|r| placed.in_window(r)) else {
+            continue;
+        };
+        let entry = by_group.entry(gid).or_insert_with(|| (false, Vec::new()));
+        entry.0 |= is_surface;
+        if entry.0
+            && (entry.1.len() >= 32
+                || entry
+                    .1
+                    .iter()
+                    .any(|prev| prev.intersection(&rect).is_some()))
+        {
+            isolated.insert(gid);
+        } else {
+            entry.1.push(rect);
+        }
+    }
+    isolated
 }
 
-impl EffectScopes {
-    fn new() -> Self {
-        Self {
-            masks: Vec::new(),
-            filter: None,
-            blend: BlendMode::Normal,
-            transform: None,
-        }
+fn text_clip_plan(bounds: Rect, fills: &[Fill], opacity: f32) -> TextClipPlan {
+    let mut commands = Vec::new();
+    let mut push = |shape| commands.push(Command { clip: None, shape });
+    for fill in fills {
+        lower_fill(fill, bounds, [0.; 4], opacity, &mut push);
     }
-    fn sync(
-        &mut self,
-        placed: &Placed<'_>,
-        all_masks: &[PlacedMask<'_>],
-        made: &mut [Option<Arc<MaskPlan>>],
-        commands: &mut Vec<Command>,
-    ) {
-        let mut chain = Vec::new();
-        let mut at = placed.mask;
-        while let Some(id) = at {
-            chain.push(id);
-            at = all_masks[id].parent;
-        }
-        chain.reverse();
-        let want_filter = placed.filter.map(|(b, f)| (b, f.to_vec()));
-        let shared = self
-            .masks
-            .iter()
-            .zip(&chain)
-            .take_while(|(a, b)| a == b)
-            .count();
-        let masks_changed = shared < self.masks.len() || shared < chain.len();
-        let filter_changed = masks_changed || self.filter != want_filter;
-        let blend_changed = filter_changed || self.blend != placed.blend_mode;
-        let transform_changed = blend_changed || self.transform != placed.transform;
-        if transform_changed && self.transform.take().is_some() {
-            commands.push(plain_cmd(Shape::TransformEnd));
-        }
-        if blend_changed && self.blend != BlendMode::Normal {
-            commands.push(plain_cmd(Shape::BlendEnd));
-            self.blend = BlendMode::Normal;
-        }
-        if filter_changed && self.filter.take().is_some() {
-            commands.push(plain_cmd(Shape::FilterEnd));
-        }
-        if masks_changed {
-            for _ in shared..self.masks.len() {
-                commands.push(end_mask());
-            }
-            self.masks.truncate(shared);
-            for &id in &chain[shared..] {
-                let plan = made[id].get_or_insert_with(|| Arc::new(mask_plan(&all_masks[id])));
-                commands.push(Command {
-                    clip: None,
-                    shape: Shape::MaskBegin(Arc::clone(plan)),
-                });
-                self.masks.push(id);
-            }
-        }
-        if let Some((bounds, filters)) = want_filter
-            && self.filter.is_none()
-        {
-            commands.push(plain_cmd(Shape::FilterBegin {
-                bounds,
-                filters: filters.clone(),
-            }));
-            self.filter = Some((bounds, filters));
-        }
-        if placed.blend_mode != BlendMode::Normal && self.blend == BlendMode::Normal {
-            commands.push(plain_cmd(Shape::BlendBegin(placed.blend_mode)));
-            self.blend = placed.blend_mode;
-        }
-        if let Some(matrix) = placed.transform
-            && self.transform.is_none()
-        {
-            commands.push(plain_cmd(Shape::TransformBegin(matrix)));
-            self.transform = Some(matrix);
-        }
-    }
-
-    fn close_all(&self, commands: &mut Vec<Command>) {
-        if self.transform.is_some() {
-            commands.push(plain_cmd(Shape::TransformEnd));
-        }
-        if self.blend != BlendMode::Normal {
-            commands.push(plain_cmd(Shape::BlendEnd));
-        }
-        if self.filter.is_some() {
-            commands.push(plain_cmd(Shape::FilterEnd));
-        }
-        for _ in &self.masks {
-            commands.push(end_mask());
-        }
+    TextClipPlan {
+        bounds,
+        fills: commands,
     }
 }
 
@@ -393,14 +408,23 @@ fn lower(
 ) -> Plan {
     let _span = trace::span("shell", "plan");
     let mut out = Plan::default();
+    let isolated = isolated_opacity_groups(&items);
     let mut scopes = EffectScopes::new();
     let mut made: Vec<Option<Arc<MaskPlan>>> = vec![None; masks.len()];
-    for (at, placed) in items.iter().enumerate() {
+    for (at, raw_placed) in items.iter().enumerate() {
         let start = out.commands.len();
+        let want_opacity = raw_placed
+            .opacity_group
+            .filter(|(gid, _)| isolated.contains(gid));
+        let mut effective = *raw_placed;
+        if let Some((_, group_alpha)) = want_opacity {
+            effective.opacity = (effective.opacity / group_alpha).clamp(0., 1.);
+        }
+        let placed = &effective;
         match placed.item {
-            PaintItem::Box { .. } => lower_box(placed, &mut out.commands),
+            PaintItem::Box(_) => lower_box(placed, &mut out.commands),
             PaintItem::Scroller { .. } => {
-                if let Some(scroller) = placed.scroller(offset_of) {
+                if let Some(scroller) = raw_placed.scroller(offset_of) {
                     lower_scrollbars(&scroller, &mut out.commands);
                 }
             }
@@ -430,14 +454,17 @@ fn lower(
                     });
                 }
             }
-            PaintItem::BorderImage { .. } => lower_border_image(placed, &mut out.commands),
+            PaintItem::BorderImage(_) => lower_border_image(placed, &mut out.commands),
             PaintItem::Hitbox { .. } => out.hitboxes.extend(placed.hitbox()),
-            PaintItem::Control { .. } => crate::controls::lower(placed, &mut out.commands),
+            PaintItem::Control(_) => crate::controls::lower(placed, &mut out.commands),
             _ => {}
         }
         if out.commands.len() > start {
             let shapes = out.commands.split_off(start);
-            scopes.sync(placed, masks, &mut made, &mut out.commands);
+            let group_for_cmd = (!matches!(placed.item, PaintItem::Scroller { .. }))
+                .then_some(want_opacity)
+                .flatten();
+            scopes.sync(placed, group_for_cmd, masks, &mut made, &mut out.commands);
             out.commands.extend(shapes);
         }
     }
@@ -493,18 +520,19 @@ pub(crate) fn fade(color: Rgba, opacity: f32) -> Rgba {
 }
 
 fn lower_box(placed: &Placed, out: &mut Vec<Command>) {
-    let PaintItem::Box {
+    let PaintItem::Box(item) = placed.item else {
+        return;
+    };
+    let verve_layout::BoxItem {
         bounds,
         radii,
         radii_y,
         background,
+        background_blend,
         border,
         shadows,
         ..
-    } = placed.item
-    else {
-        return;
-    };
+    } = &**item;
     let bounds = placed.in_window(*bounds);
     if bounds.width <= 0. || bounds.height <= 0. {
         return;
@@ -533,15 +561,42 @@ fn lower_box(placed: &Placed, out: &mut Vec<Command>) {
             shape,
         });
     };
+    let opaque_box = opacity >= 0.999
+        && background.iter().any(|fill| match fill {
+            Fill::Color(c) => c[3] >= 0.999,
+            Fill::Linear { stops, .. } => {
+                !stops.is_empty() && stops.iter().all(|(c, _)| c[3] >= 0.999)
+            }
+            _ => false,
+        });
     // The first shadow is on top, so the last is drawn first.
     for shadow in shadows.iter().rev().filter(|shadow| !shadow.inset) {
-        push(shadow_of(shadow, bounds, *radii, opacity));
+        push(shadow_of(shadow, bounds, *radii, opacity, !opaque_box));
     }
-    for fill in background {
-        lower_fill(fill, bounds, *radii, opacity, &mut push);
+    let has_bg_blend = background_blend.iter().any(|m| *m != BlendMode::Normal);
+    if has_bg_blend {
+        push(Shape::OpacityBegin(opacity));
+        for (idx, fill) in background.iter().enumerate() {
+            let mode = background_blend
+                .get(idx)
+                .copied()
+                .unwrap_or(BlendMode::Normal);
+            if mode != BlendMode::Normal {
+                push(Shape::BlendBegin(mode));
+            }
+            lower_fill(fill, bounds, *radii, 1., &mut push);
+            if mode != BlendMode::Normal {
+                push(Shape::BlendEnd);
+            }
+        }
+        push(Shape::OpacityEnd);
+    } else {
+        for fill in background {
+            lower_fill(fill, bounds, *radii, opacity, &mut push);
+        }
     }
     for shadow in shadows.iter().rev().filter(|shadow| shadow.inset) {
-        push(shadow_of(shadow, bounds, *radii, opacity));
+        push(shadow_of(shadow, bounds, *radii, opacity, false));
     }
     if border.is_visible() {
         lower_border(border, bounds, *radii, opacity, &mut push);
@@ -549,17 +604,17 @@ fn lower_box(placed: &Placed, out: &mut Vec<Command>) {
 }
 
 fn lower_border_image(placed: &Placed, out: &mut Vec<Command>) {
-    let PaintItem::BorderImage {
+    let PaintItem::BorderImage(item) = placed.item else {
+        return;
+    };
+    let verve_layout::BorderImageItem {
         bounds,
         widths,
         fill,
         slice,
         fill_center,
         ..
-    } = placed.item
-    else {
-        return;
-    };
+    } = &**item;
     let bounds = placed.in_window(*bounds);
     if bounds.width <= 0. || bounds.height <= 0. {
         return;
@@ -665,6 +720,7 @@ fn lower_tiles(
         step,
         count,
         frame,
+        fixed,
     } = fill
     else {
         return;
@@ -682,11 +738,16 @@ fn lower_tiles(
     } else {
         [0.; 4]
     };
+    let (ox, oy) = if *fixed {
+        (0., 0.)
+    } else {
+        (bounds.x, bounds.y)
+    };
     for j in 0..count[1] {
         for i in 0..count[0] {
             let at = Rect::new(
-                bounds.x + tile.x + i as f32 * step[0],
-                bounds.y + tile.y + j as f32 * step[1],
+                ox + tile.x + i as f32 * step[0],
+                oy + tile.y + j as f32 * step[1],
                 tile.width,
                 tile.height,
             );
@@ -808,7 +869,13 @@ fn lower_decoration(placed: &Placed, out: &mut Vec<Command>) {
     });
 }
 
-fn shadow_of(shadow: &verve_layout::Shadow, bounds: Rect, radii: [f32; 4], opacity: f32) -> Shape {
+fn shadow_of(
+    shadow: &verve_layout::Shadow,
+    bounds: Rect,
+    radii: [f32; 4],
+    opacity: f32,
+    cutout: bool,
+) -> Shape {
     Shape::Shadow {
         bounds,
         radii,
@@ -817,6 +884,7 @@ fn shadow_of(shadow: &verve_layout::Shadow, bounds: Rect, radii: [f32; 4], opaci
         spread: shadow.spread,
         color: fade(shadow.color, opacity),
         inset: shadow.inset,
+        cutout,
     }
 }
 
@@ -921,19 +989,6 @@ fn lower_strips(
     }
 }
 
-fn shade_border_color(color: Rgba, lighter: bool) -> Rgba {
-    if lighter {
-        [
-            color[0] + (1. - color[0]) * 0.45,
-            color[1] + (1. - color[1]) * 0.45,
-            color[2] + (1. - color[2]) * 0.45,
-            color[3],
-        ]
-    } else {
-        [color[0] * 0.55, color[1] * 0.55, color[2] * 0.55, color[3]]
-    }
-}
-
 fn lower_double_border(
     bounds: Rect,
     radii: [f32; 4],
@@ -1000,53 +1055,46 @@ fn lower_border(
         lower_double_border(bounds, radii, widths_drawn, base_colors[first], push);
         return;
     }
-    // 3D beveled borders (inset / outset / groove / ridge): top+left vs bottom+right shade/tint.
-    let colors = [0, 1, 2, 3].map(|side| {
-        let top_or_left = side == 0 || side == 3;
-        match border.styles[side] {
-            BorderLine::Inset | BorderLine::Groove => {
-                shade_border_color(base_colors[side], !top_or_left)
-            }
-            BorderLine::Outset | BorderLine::Ridge => {
-                shade_border_color(base_colors[side], top_or_left)
-            }
-            _ => base_colors[side],
-        }
+    let has_transparent_side = (0..4).any(|side| {
+        widths[side] > 0.
+            && border.colors[side][3] <= 0.
+            && !matches!(border.styles[side], BorderLine::None | BorderLine::Hidden)
     });
-    if (0..4).all(|side| !drawn(side) || colors[side] == colors[first]) {
-        let dashed = (0..4).any(|side| {
-            drawn(side) && matches!(border.styles[side], BorderLine::Dashed | BorderLine::Dotted)
-        });
+    let simple_style = (0..4).all(|side| {
+        !drawn(side)
+            || (base_colors[side] == base_colors[first]
+                && matches!(border.styles[side], BorderLine::Solid | BorderLine::Dashed)
+                && border.styles[side] == border.styles[first])
+    });
+    if simple_style && !has_transparent_side {
         push(Shape::Border {
             bounds,
             radii,
             widths: widths_drawn,
-            color: colors[first],
-            dashed,
+            color: base_colors[first],
+            dashed: border.styles[first] == BorderLine::Dashed,
         });
         return;
     }
-    // Several colors: the sides as strips, the top and the bottom taking the corners.
-    let [top, right, bottom, left] = widths_drawn;
-    let (x, y, w, h) = (bounds.x, bounds.y, bounds.width, bounds.height);
-    let mut strip = |side: usize, rect: Rect| {
-        push(filled(rect, [0.; 4], Paint::Solid(colors[side])));
-    };
-    if top > 0. {
-        strip(0, Rect::new(x, y, w, top));
-    }
-    if right > 0. {
-        strip(
-            1,
-            Rect::new(x + w - right, y + top, right, h - top - bottom),
-        );
-    }
-    if bottom > 0. {
-        strip(2, Rect::new(x, y + h - bottom, w, bottom));
-    }
-    if left > 0. {
-        strip(3, Rect::new(x, y + top, left, h - top - bottom));
-    }
+    // Complex borders: dotted, multi-color, rounded multi-color, mitered CSS triangles, or 3D
+    // (`inset` / `outset` / `groove` / `ridge`) — preserve all 4 widths (including transparent
+    // sides so triangles keep accurate miter geometry).
+    let miter_widths = [0, 1, 2, 3].map(|side| {
+        if widths[side] > 0.
+            && !matches!(border.styles[side], BorderLine::None | BorderLine::Hidden)
+        {
+            widths[side]
+        } else {
+            0.
+        }
+    });
+    push(Shape::StyledBorder {
+        bounds,
+        radii,
+        widths: miter_widths,
+        colors: base_colors,
+        styles: border.styles,
+    });
 }
 
 /// The thumbs of a scroll container's scrollbars: thin, over the content, at the edges of its
@@ -1092,361 +1140,7 @@ fn lower_scrollbars(scroller: &ResolvedScroller, out: &mut Vec<Command>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use verve_layout::{Border, Composite, Cursor, DecorationKind, FontKey, PlacedGlyph, Shadow};
-
-    const RED: Rgba = [1., 0., 0., 1.];
-    const BLUE: Rgba = [0., 0., 1., 1.];
-
-    fn boxed(background: Vec<Fill>, border: Border, shadows: Vec<Shadow>) -> PaintItem {
-        PaintItem::Box {
-            node: 1,
-            bounds: Rect::new(10., 20., 100., 50.),
-            radii: [4.; 4],
-            radii_y: None,
-            background,
-            border,
-            shadows,
-        }
-    }
-
-    fn list(items: Vec<PaintItem>) -> DisplayList {
-        DisplayList {
-            revision: 1,
-            items: items.into(),
-            rasters: Default::default(),
-            vectors: Default::default(),
-            root: None,
-            ..DisplayList::default()
-        }
-    }
-
-    fn shapes(items: Vec<PaintItem>) -> Vec<Shape> {
-        shapes_scrolled(items, [])
-    }
-
-    /// The shapes of `items`, with the frames of the list scrolled to `scrolls`.
-    fn shapes_scrolled<const N: usize>(
-        items: Vec<PaintItem>,
-        scrolls: [(NodeId, [f32; 2]); N],
-    ) -> Vec<Shape> {
-        let list = DisplayList {
-            scrolls: scrolls.into_iter().collect(),
-            ..list(items)
-        };
-        plan(&list, &|_| None)
-            .commands
-            .into_iter()
-            .map(|cmd| cmd.shape)
-            .collect()
-    }
-
-    fn words(node: NodeId, glyphs: &[f32]) -> PaintItem {
-        PaintItem::Glyphs {
-            node,
-            origin: [10., 30.],
-            font: FontKey(3),
-            size: 10.,
-            color: RED,
-            glyphs: glyphs
-                .iter()
-                .enumerate()
-                .map(|(byte, x)| PlacedGlyph {
-                    id: 7,
-                    x: *x,
-                    byte: byte as u32,
-                    is_emoji: false,
-                    font: FontKey(3),
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn a_run_of_text_is_a_box_for_the_cursor_that_no_event_is_resolved_to() {
-        let hitbox = PaintItem::Hitbox {
-            node: 1,
-            bounds: Rect::new(0., 0., 200., 50.),
-            cursor: Cursor::Pointer,
-            app_region: None,
-        };
-        // The element is node 1 and its words are the text node 2, which is not a hitbox.
-        let made = plan(&list(vec![hitbox, words(2, &[0., 6.])]), &|_| None);
-        assert_eq!(made.hitboxes.len(), 1);
-        assert_eq!(made.hitboxes[0].node, 1);
-        let [text] = &made.texts[..] else {
-            panic!("{:?}", made.texts)
-        };
-        assert_eq!((text.node, text.after), (2, 1));
-        // From the start of the words to a little past the last glyph, and a line high.
-        assert_eq!((text.bounds.x, text.bounds.width), (10., 12.));
-        assert!(text.bounds.contains(15., 30.) && !text.bounds.contains(40., 30.));
-    }
-
-    #[test]
-    fn a_hitbox_painted_after_a_run_covers_it_and_a_shadow_is_not_a_run() {
-        let over = |node| PaintItem::Hitbox {
-            node,
-            bounds: Rect::new(0., 0., 200., 50.),
-            cursor: Cursor::Auto,
-            app_region: None,
-        };
-        // Node 1's words, then a box over them (node 3); the words twice is a text shadow.
-        let made = plan(
-            &list(vec![
-                over(1),
-                words(2, &[0., 6.]),
-                words(2, &[0., 6.]),
-                over(3),
-            ]),
-            &|_| None,
-        );
-        assert_eq!(made.texts.len(), 1, "the shadow is not a run of text");
-        assert_eq!(made.hitboxes.len(), 2);
-        assert!(made.text_at(15., 30., 0).is_some());
-        assert!(made.text_at(15., 30., 1).is_none(), "covered by node 3");
-        // Wrapped lines of one text node are two runs, not a shadow.
-        let wrapped = plan(
-            &list(vec![over(1), words(2, &[0., 6.]), words(2, &[0., 6., 12.])]),
-            &|_| None,
-        );
-        assert_eq!(wrapped.texts.len(), 2);
-    }
-
-    #[test]
-    fn a_box_is_its_shadows_then_its_backgrounds_then_its_border() {
-        let shadow = |inset| Shadow {
-            offset: [1., 2.],
-            blur: 3.,
-            spread: 0.,
-            color: [0., 0., 0., 0.5],
-            inset,
-        };
-        let mut border = Border::NONE;
-        border.widths = [1.; 4];
-        border.colors = [RED; 4];
-        border.styles = [BorderLine::Solid; 4];
-        let drawn = shapes(vec![boxed(
-            vec![Fill::Color(BLUE)],
-            border,
-            vec![shadow(true), shadow(false)],
-        )]);
-        let kinds: Vec<&str> = drawn
-            .iter()
-            .map(|shape| match shape {
-                Shape::Shadow { inset: false, .. } => "drop",
-                Shape::Shadow { inset: true, .. } => "inset",
-                Shape::Fill { .. } | Shape::EllipticalFill { .. } => "fill",
-                Shape::Border { .. } | Shape::BorderImage { .. } => "border",
-                Shape::Glyphs { .. } | Shape::Decoration { .. } => "text",
-                Shape::Picture { .. } => "picture",
-                Shape::Video { .. } => "video",
-                Shape::Caret { .. } => "caret",
-                Shape::MaskBegin(_) | Shape::MaskEnd => "mask",
-                Shape::TransformBegin(_)
-                | Shape::TransformEnd
-                | Shape::BlendBegin(_)
-                | Shape::BlendEnd
-                | Shape::FilterBegin { .. }
-                | Shape::FilterEnd
-                | Shape::BackdropFilter { .. } => "effect",
-            })
-            .collect();
-        assert_eq!(kinds, ["drop", "fill", "inset", "border"]);
-    }
-
-    fn masked_box(mask: verve_layout::MaskItem, node: NodeId) -> Vec<PaintItem> {
-        vec![
-            PaintItem::PushMask(Arc::new(mask)),
-            boxed(vec![Fill::Color(BLUE)], Border::NONE, Vec::new()),
-            PaintItem::PopMask,
-            PaintItem::Hitbox {
-                node,
-                bounds: Rect::new(0., 0., 10., 10.),
-                cursor: Cursor::Auto,
-                app_region: None,
-            },
-        ]
-    }
-
-    #[test]
-    fn a_mask_group_is_a_pair_of_marks_around_the_shapes_with_its_layers_in_the_window() {
-        let mask = verve_layout::MaskItem {
-            bounds: Rect::new(5., 6., 30., 20.),
-            scrolls: Vec::new(),
-            layers: vec![
-                verve_layout::MaskLayer {
-                    fills: vec![Fill::Color(RED)],
-                    composite: Composite::Subtract,
-                    luminance: true,
-                },
-                verve_layout::MaskLayer {
-                    fills: Vec::new(),
-                    composite: Composite::Add,
-                    luminance: false,
-                },
-            ],
-            clip_shape: None,
-        };
-        let drawn = shapes(masked_box(mask, 1));
-        let [Shape::MaskBegin(plan), Shape::Fill { .. }, Shape::MaskEnd] = &drawn[..] else {
-            panic!("{drawn:?}");
-        };
-        assert_eq!(plan.bounds, Rect::new(5., 6., 30., 20.));
-        assert_eq!(plan.layers.len(), 2);
-        assert_eq!(plan.layers[0].composite, Composite::Subtract);
-        assert!(plan.layers[0].luminance);
-        assert!(
-            matches!(&plan.layers[0].commands[..], [Command { clip: None, shape: Shape::Fill { bounds, .. } }]
-                if *bounds == Rect::new(5., 6., 30., 20.))
-        );
-        assert!(plan.layers[1].commands.is_empty());
-        // The pointer still reaches the box: a mask does not change what is hit.
-        let made = plan_of(masked_box(
-            verve_layout::MaskItem {
-                bounds: Rect::new(0., 0., 10., 10.),
-                scrolls: Vec::new(),
-                layers: Vec::new(),
-                clip_shape: None,
-            },
-            7,
-        ));
-        assert_eq!(made.hitboxes.len(), 1);
-        assert_eq!(made.hitboxes[0].node, 7);
-    }
-
-    fn plan_of(items: Vec<PaintItem>) -> Plan {
-        plan(&list(items), &|_| None)
-    }
-
-    #[test]
-    fn a_frame_moves_what_is_in_it_and_opacity_fades_it() {
-        let items = vec![
-            PaintItem::PushScroll { node: 9 },
-            PaintItem::PushOpacity(0.5),
-            boxed(vec![Fill::Color(RED)], Border::NONE, Vec::new()),
-            PaintItem::PopOpacity,
-            PaintItem::PopScroll,
-            PaintItem::Scroller {
-                node: 9,
-                viewport: Rect::new(0., 0., 200., 100.),
-                content: [200., 400.],
-                scrollbar: true,
-            },
-        ];
-        let drawn = shapes_scrolled(items, [(9, [0., 15.])]);
-        assert_eq!(
-            drawn[0],
-            Shape::Fill {
-                bounds: Rect::new(10., 5., 100., 50.),
-                radii: [4.; 4],
-                paint: Paint::Solid([1., 0., 0., 0.5]),
-            }
-        );
-        // The thumb: a quarter of the track, a fifteenth of the way down the 300 it can scroll.
-        let Shape::Fill { bounds, .. } = &drawn[1] else {
-            panic!("a scrollbar, got {drawn:?}");
-        };
-        assert_eq!((bounds.height, bounds.y), (25., 15. / 300. * 75.));
-        assert_eq!(drawn.len(), 2, "no horizontal bar: the content fits across");
-    }
-
-    #[test]
-    fn text_in_a_frame_moves_with_it_and_fades_with_its_group() {
-        let glyph = |x| PlacedGlyph {
-            id: 7,
-            x,
-            byte: 0,
-            is_emoji: false,
-            font: FontKey(3),
-        };
-        let items = vec![
-            PaintItem::PushScroll { node: 9 },
-            PaintItem::PushOpacity(0.5),
-            PaintItem::Glyphs {
-                node: 1,
-                origin: [10., 30.],
-                font: FontKey(3),
-                size: 10.,
-                color: RED,
-                glyphs: vec![glyph(0.), glyph(6.)].into(),
-            },
-            PaintItem::Decoration {
-                kind: DecorationKind::Underline,
-                bounds: Rect::new(10., 32., 12., 1.),
-                color: BLUE,
-                style: DecorationStyle::Wavy,
-            },
-            PaintItem::PopOpacity,
-            PaintItem::PopScroll,
-            PaintItem::Scroller {
-                node: 9,
-                viewport: Rect::new(0., 0., 200., 100.),
-                content: [200., 400.],
-                scrollbar: false,
-            },
-        ];
-        let drawn = shapes_scrolled(items, [(9, [0., 15.])]);
-        let Shape::Glyphs {
-            origin,
-            color,
-            glyphs,
-            bounds,
-            ..
-        } = &drawn[0]
-        else {
-            panic!("glyphs first, got {drawn:?}");
-        };
-        assert_eq!((*origin, *color), ([10., 15.], [1., 0., 0., 0.5]));
-        assert_eq!(glyphs.len(), 2);
-        assert!(bounds.contains(10., 15.) && bounds.contains(21., 15.));
-        assert_eq!(
-            drawn[1],
-            Shape::Decoration {
-                bounds: Rect::new(10., 17., 12., 1.),
-                color: [0., 0., 1., 0.5],
-                style: DecorationStyle::Wavy,
-                through: false,
-            }
-        );
-    }
-
-    #[test]
-    fn more_than_two_stops_along_an_axis_are_strips_of_two() {
-        let fill = Fill::Linear {
-            angle: 90.,
-            stops: vec![(RED, 0.), (BLUE, 0.5), (RED, 1.)],
-        };
-        let drawn = shapes(vec![boxed(vec![fill], Border::NONE, Vec::new())]);
-        let bounds: Vec<Rect> = drawn
-            .iter()
-            .map(|shape| match shape {
-                Shape::Fill { bounds, .. } => *bounds,
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            bounds,
-            [Rect::new(10., 20., 50., 50.), Rect::new(60., 20., 50., 50.)]
-        );
-    }
-
-    #[test]
-    fn a_border_of_four_colors_is_four_strips() {
-        let mut border = Border::NONE;
-        border.widths = [2.; 4];
-        border.colors = [RED, BLUE, RED, BLUE];
-        border.styles = [BorderLine::Solid; 4];
-        let drawn = shapes(vec![boxed(Vec::new(), border, Vec::new())]);
-        assert_eq!(drawn.len(), 4);
-        assert!(
-            drawn
-                .iter()
-                .all(|shape| matches!(shape, Shape::Fill { .. }))
-        );
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod tile_tests {

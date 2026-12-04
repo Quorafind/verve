@@ -9,6 +9,8 @@ use verve::Runtime;
 use verve_dom::{Document, NodeId, Options, ScrollRequest, Snapshot};
 use verve_layout::{DisplayList, HeadlessMeasurer, LayoutEngine, PaintItem};
 
+pub mod incremental;
+
 /// How close a rectangle has to be: Chromium lays out in 1/64 of a pixel, taffy in `f32`.
 const TOLERANCE: f32 = 0.02;
 
@@ -162,8 +164,8 @@ impl Laid {
             .items
             .iter()
             .filter(|item| match item {
-                PaintItem::Box { node: n, .. }
-                | PaintItem::Image { node: n, .. }
+                PaintItem::Box(b) => b.node == node,
+                PaintItem::Image { node: n, .. }
                 | PaintItem::Video { node: n, .. }
                 | PaintItem::Hitbox { node: n, .. }
                 | PaintItem::Scroller { node: n, .. } => *n == node,

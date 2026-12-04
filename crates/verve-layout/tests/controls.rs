@@ -25,11 +25,10 @@ fn caret(page: &Laid, id: &str) -> Rect {
         .items
         .iter()
         .find_map(|item| match item {
-            PaintItem::Control {
-                node: n,
-                kind: ControlKind::TextField { caret, .. },
-                ..
-            } if *n == node => *caret,
+            PaintItem::Control(ctrl) if ctrl.node == node => match ctrl.kind {
+                ControlKind::TextField { caret, .. } => caret,
+                _ => None,
+            },
             _ => None,
         })
         .unwrap_or_else(|| panic!("{id} has no caret"))
@@ -41,12 +40,11 @@ fn highlights(page: &Laid) -> Vec<Rect> {
         .items
         .iter()
         .filter_map(|item| match item {
-            PaintItem::Box {
-                node: 0,
-                bounds,
-                background,
-                ..
-            } if matches!(background.first(), Some(Fill::Color(_))) => Some(*bounds),
+            PaintItem::Box(b)
+                if b.node == 0 && matches!(b.background.first(), Some(Fill::Color(_))) =>
+            {
+                Some(b.bounds)
+            }
             _ => None,
         })
         .collect()
@@ -344,11 +342,10 @@ fn an_authors_text_indent_pushes_a_file_inputs_button_and_text_along() {
             let node = page.node(id);
             (page.list().items.iter())
                 .find_map(|item| match item {
-                    PaintItem::Control {
-                        node: n,
-                        kind: ControlKind::File { inset, .. },
-                        ..
-                    } if *n == node => Some(*inset),
+                    PaintItem::Control(ctrl) if ctrl.node == node => match ctrl.kind {
+                        ControlKind::File { inset, .. } => Some(inset),
+                        _ => None,
+                    },
                     _ => None,
                 })
                 .expect("a file control")
@@ -490,7 +487,7 @@ fn contenteditable_paints_and_moves_caret_for_text_and_empty_lines() {
             .items
             .iter()
             .find_map(|item| match item {
-                PaintItem::Control { node, look, .. } if *node == ed_node => Some(look.caret),
+                PaintItem::Control(ctrl) if ctrl.node == ed_node => Some(ctrl.look.caret),
                 _ => None,
             })
             .expect("caret control item");

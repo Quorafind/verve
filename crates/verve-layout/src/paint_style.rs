@@ -146,15 +146,17 @@ fn expand_four(values: &[(f32, f32)]) -> Option<[(f32, f32); 4]> {
     }
 }
 
-/// The look of one box.
+const ZERO_RADII: [(Dim, Dim); 4] = [(Dim::Px(0.), Dim::Px(0.)); 4];
+
+/// Rarely-set visual effects boxed out of [`Paint`] so ordinary boxes stay compact.
 #[derive(Clone)]
-pub(crate) struct Paint {
-    pub background_color: Rgba,
-    /// The gradients of `background-image`, the first layer on top.
+pub(crate) struct PaintExtras {
+    /// The gradients and pictures of `background-image`, the first layer on top.
     pub layers: Vec<Layer>,
-    pub border: Border,
+    /// Per-layer `background-blend-mode` aligned with `layers` (empty when all `Normal`).
+    pub background_blend: Vec<BlendMode>,
     /// Each corner's horizontal and vertical radius.
-    radii: [(Dim, Dim); 4],
+    pub radii: [(Dim, Dim); 4],
     pub shadows: Vec<Shadow>,
     pub outline: Option<Outline>,
     /// The box's `mask-image`, if it has one.
@@ -167,12 +169,21 @@ pub(crate) struct Paint {
     pub filters: Vec<FilterOp>,
     /// CSS `backdrop-filter` operations.
     pub backdrop_filters: Vec<FilterOp>,
+    /// CSS `border-image` 9-slice specification.
+    pub border_image: Option<BorderImageSpec>,
+}
+
+/// The look of one box.
+#[derive(Clone)]
+pub(crate) struct Paint {
+    pub background_color: Rgba,
+    pub border: Border,
     /// CSS `mix-blend-mode`.
     pub blend_mode: BlendMode,
     /// Whether `background-clip: text` clips backgrounds to the element's text glyphs.
     pub clip_text: bool,
-    /// CSS `border-image` 9-slice specification.
-    pub border_image: Option<BorderImageSpec>,
+    /// Rarely-set paint attributes (radii, shadows, layers, filters, outline, mask, clip-path).
+    pub extras: Option<Box<PaintExtras>>,
 }
 
 impl Paint {
@@ -180,20 +191,73 @@ impl Paint {
     pub(crate) fn none() -> Paint {
         Paint {
             background_color: [0.; 4],
-            layers: Vec::new(),
             border: Border::NONE,
-            radii: [(Dim::Px(0.), Dim::Px(0.)); 4],
-            shadows: Vec::new(),
-            outline: None,
-            mask: None,
-            clip_path: None,
-            clip_shape: None,
-            filters: Vec::new(),
-            backdrop_filters: Vec::new(),
             blend_mode: BlendMode::Normal,
             clip_text: false,
-            border_image: None,
+            extras: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn layers(&self) -> &[Layer] {
+        self.extras.as_deref().map_or(&[], |e| &e.layers)
+    }
+
+    #[inline]
+    pub(crate) fn background_blends(&self) -> &[BlendMode] {
+        self.extras.as_deref().map_or(&[], |e| &e.background_blend)
+    }
+
+    #[inline]
+    pub(crate) fn shadows(&self) -> &[Shadow] {
+        self.extras.as_deref().map_or(&[], |e| &e.shadows)
+    }
+
+    #[inline]
+    pub(crate) fn outline(&self) -> Option<&Outline> {
+        self.extras.as_deref().and_then(|e| e.outline.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn mask(&self) -> Option<&MaskStyle> {
+        self.extras.as_deref().and_then(|e| e.mask.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn clip_path(&self) -> Option<&ClipInset> {
+        self.extras.as_deref().and_then(|e| e.clip_path.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn clip_shape(&self) -> Option<&ClipShapeSpec> {
+        self.extras.as_deref().and_then(|e| e.clip_shape.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn filters(&self) -> &[FilterOp] {
+        self.extras.as_deref().map_or(&[], |e| &e.filters)
+    }
+
+    #[inline]
+    pub(crate) fn backdrop_filters(&self) -> &[FilterOp] {
+        self.extras.as_deref().map_or(&[], |e| &e.backdrop_filters)
+    }
+
+    #[inline]
+    pub(crate) fn border_image(&self) -> Option<&BorderImageSpec> {
+        self.extras.as_deref().and_then(|e| e.border_image.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn has_clip_or_mask(&self) -> bool {
+        self.extras
+            .as_deref()
+            .is_some_and(|e| e.mask.is_some() || e.clip_path.is_some() || e.clip_shape.is_some())
+    }
+
+    #[inline]
+    fn radii_raw(&self) -> &[(Dim, Dim); 4] {
+        self.extras.as_deref().map_or(&ZERO_RADII, |e| &e.radii)
     }
 
     pub(crate) fn read(
@@ -210,7 +274,7 @@ impl Paint {
         let background_color = text("background-color")
             .and_then(|value| color_with(value, color))
             .unwrap_or([0.; 4]);
-        let layers = read_layers(snapshot, Some(style), color, units);
+        let (layers, background_blend) = read_layers(snapshot, Some(style), color, units);
         let radii = RADIUS_CORNERS.map(|prop| radius(text(prop), units));
         let shadows = text("box-shadow")
             .map(|value| shadow::parse(value, color, units))
@@ -234,21 +298,40 @@ impl Paint {
                 .any(|part| part.trim().eq_ignore_ascii_case("text"))
         });
         let border_image = BorderImageSpec::read(snapshot, style, color, units);
+        let outline = outline(&text, units, color);
+        let mask = MaskStyle::read(snapshot, Some(style), color, units);
+        let has_extras = !layers.is_empty()
+            || !background_blend.is_empty()
+            || radii != ZERO_RADII
+            || !shadows.is_empty()
+            || outline.is_some()
+            || mask.is_some()
+            || clip_path.is_some()
+            || clip_shape.is_some()
+            || !filters.is_empty()
+            || !backdrop_filters.is_empty()
+            || border_image.is_some();
+        let extras = has_extras.then(|| {
+            Box::new(PaintExtras {
+                layers,
+                background_blend,
+                radii,
+                shadows,
+                outline,
+                mask,
+                clip_path,
+                clip_shape,
+                filters,
+                backdrop_filters,
+                border_image,
+            })
+        });
         Paint {
             background_color,
-            layers,
             border,
-            radii,
-            shadows,
-            outline: outline(&text, units, color),
-            mask: MaskStyle::read(snapshot, Some(style), color, units),
-            clip_path,
-            clip_shape,
-            filters,
-            backdrop_filters,
             blend_mode,
             clip_text,
-            border_image,
+            extras,
         }
     }
 
@@ -278,17 +361,23 @@ impl Paint {
 
     /// Whether the corners are the same as `other`'s.
     pub(crate) fn same_corners(&self, other: &Paint) -> bool {
-        self.radii == other.radii
+        self.radii_raw() == other.radii_raw()
     }
 
     /// Resolves elliptical corner radii `(rx, Option<ry>)` with CSS Backgrounds 3 corner overlap
     /// scaling. Returns `ry = None` when all four corners are circular (`rx == ry`).
     pub(crate) fn radii_xy(&self, width: f32, height: f32) -> ([f32; 4], Option<[f32; 4]>) {
+        let Some(extras) = self.extras.as_deref() else {
+            return ([0.; 4], None);
+        };
+        if extras.radii == ZERO_RADII {
+            return ([0.; 4], None);
+        }
         let mut rx = [0.; 4];
         let mut ry = [0.; 4];
         for i in 0..4 {
-            rx[i] = resolve(self.radii[i].0, width).max(0.);
-            ry[i] = resolve(self.radii[i].1, height).max(0.);
+            rx[i] = resolve(extras.radii[i].0, width).max(0.);
+            ry[i] = resolve(extras.radii[i].1, height).max(0.);
         }
         let ratios = [
             width / (rx[0] + rx[1]),
@@ -316,7 +405,13 @@ impl Paint {
     /// its two radii, and radii that would overlap are scaled down together (CSS Backgrounds 3,
     /// "Corner Overlap").
     pub(crate) fn radii(&self, width: f32, height: f32) -> [f32; 4] {
-        let mut resolved = self.radii.map(|(x, y)| {
+        let Some(extras) = self.extras.as_deref() else {
+            return [0.; 4];
+        };
+        if extras.radii == ZERO_RADII {
+            return [0.; 4];
+        }
+        let mut resolved = extras.radii.map(|(x, y)| {
             let x = resolve(x, width);
             let y = resolve(y, height);
             x.min(y).max(0.)
@@ -345,25 +440,60 @@ impl Paint {
         &self,
         size: [f32; 2],
         padding: [f32; 4],
+        viewport: (f32, f32),
         rasters: &mut Vec<RasterSpec>,
     ) -> Vec<Fill> {
+        self.fills_and_blends(size, padding, viewport, rasters).0
+    }
+
+    /// The backgrounds back to front along with their aligned `background-blend-mode` list
+    /// (empty when every layer uses `Normal`).
+    pub(crate) fn fills_and_blends(
+        &self,
+        size: [f32; 2],
+        padding: [f32; 4],
+        viewport: (f32, f32),
+        rasters: &mut Vec<RasterSpec>,
+    ) -> (Vec<Fill>, Vec<BlendMode>) {
         let mut fills = Vec::new();
+        let layer_blends = self.background_blends();
+        let track_blend = !layer_blends.is_empty();
+        let mut blends = Vec::new();
         if self.background_color[3] > 0. {
             fills.push(Fill::Color(self.background_color));
+            if track_blend {
+                blends.push(BlendMode::Normal);
+            }
         }
         if size[0] <= 0. || size[1] <= 0. {
-            return fills;
+            return (fills, Vec::new());
         }
-        for layer in self.layers.iter().rev() {
+        for (idx, layer) in self.layers().iter().enumerate().rev() {
+            let mode = layer_blends.get(idx).copied().unwrap_or(BlendMode::Normal);
             match layer {
-                Layer::Gradient(gradient) => fills.push(fill_of(gradient, size, rasters)),
+                Layer::Gradient(gradient) => {
+                    fills.push(fill_of(gradient, size, rasters));
+                    if track_blend {
+                        blends.push(mode);
+                    }
+                }
                 Layer::Picture(picture) => {
                     let [top, right, bottom, left] = self.border.widths;
-                    fills.extend(picture.fill(size, [top, right, bottom, left], padding));
+                    if let Some(fill) =
+                        picture.fill(size, [top, right, bottom, left], padding, viewport)
+                    {
+                        fills.push(fill);
+                        if track_blend {
+                            blends.push(mode);
+                        }
+                    }
                 }
             }
         }
-        fills
+        if blends.iter().all(|m| *m == BlendMode::Normal) {
+            blends.clear();
+        }
+        (fills, blends)
     }
 }
 
@@ -541,20 +671,20 @@ mod tests {
 
     fn paint_with_radii(radii: [(Dim, Dim); 4]) -> Paint {
         Paint {
-            background_color: [0.; 4],
-            layers: Vec::new(),
-            border: Border::NONE,
-            radii,
-            shadows: Vec::new(),
-            outline: None,
-            mask: None,
-            clip_path: None,
-            clip_shape: None,
-            filters: Vec::new(),
-            backdrop_filters: Vec::new(),
-            blend_mode: BlendMode::Normal,
-            clip_text: false,
-            border_image: None,
+            extras: Some(Box::new(PaintExtras {
+                layers: Vec::new(),
+                background_blend: Vec::new(),
+                radii,
+                shadows: Vec::new(),
+                outline: None,
+                mask: None,
+                clip_path: None,
+                clip_shape: None,
+                filters: Vec::new(),
+                backdrop_filters: Vec::new(),
+                border_image: None,
+            })),
+            ..Paint::none()
         }
     }
 
@@ -574,20 +704,18 @@ mod tests {
 
     #[test]
     fn two_stop_gradients_and_axis_aligned_ones_stay_linear() {
-        let paint = Paint {
-            layers: [
-                "linear-gradient(45deg, red, blue)",
-                "linear-gradient(to right, red, lime, blue)",
-                "linear-gradient(30deg, red, lime, blue)",
-                "radial-gradient(red, blue)",
-                "repeating-linear-gradient(red, blue 10px)",
-            ]
-            .map(|text| Layer::Gradient(gradient(text)))
-            .to_vec(),
-            ..paint_with_radii([(Dim::Px(0.), Dim::Px(0.)); 4])
-        };
+        let mut paint = paint_with_radii(ZERO_RADII);
+        paint.extras.as_mut().expect("extras").layers = [
+            "linear-gradient(45deg, red, blue)",
+            "linear-gradient(to right, red, lime, blue)",
+            "linear-gradient(30deg, red, lime, blue)",
+            "radial-gradient(red, blue)",
+            "repeating-linear-gradient(red, blue 10px)",
+        ]
+        .map(|text| Layer::Gradient(gradient(text)))
+        .to_vec();
         let mut rasters = Vec::new();
-        let fills = paint.fills([100., 50.], [0.; 4], &mut rasters);
+        let fills = paint.fills([100., 50.], [0.; 4], (100., 50.), &mut rasters);
         // Back to front: the last layer is first.
         assert_eq!(fills.len(), 5);
         assert!(matches!(fills[0], Fill::Raster(_)));
@@ -599,7 +727,7 @@ mod tests {
         assert_eq!(rasters[0].size, [100., 50.]);
         // The same gradient at the same size is the same picture.
         let mut again = Vec::new();
-        paint.fills([100., 50.], [0.; 4], &mut again);
+        paint.fills([100., 50.], [0.; 4], (100., 50.), &mut again);
         assert_eq!(again, rasters);
     }
 

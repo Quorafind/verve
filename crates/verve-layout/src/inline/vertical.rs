@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use super::chunks::Piece;
-use super::ifc::{Ifc, Item};
+use super::ifc::Ifc;
 use super::lines::Acc;
 use super::style::{LineHeight, TextStyle, VerticalAlign};
 
@@ -46,14 +46,14 @@ pub(super) struct Solved {
     /// The baseline's distance from the top of the line.
     pub baseline: f32,
     /// How far below the line's baseline the baseline of each inline element, by index, is.
-    pub spans: HashMap<usize, f32>,
+    pub spans: HashMap<u32, f32>,
     /// The same for each atomic inline's baseline, by index.
-    pub atoms: HashMap<usize, f32>,
+    pub atoms: HashMap<u32, f32>,
 }
 
 impl Solved {
     /// How far below the line's baseline the baseline of text in `span` is.
-    pub(super) fn of_span(&self, span: Option<usize>) -> f32 {
+    pub(super) fn of_span(&self, span: Option<u32>) -> f32 {
         span.and_then(|span| self.spans.get(&span).copied())
             .unwrap_or(0.)
     }
@@ -102,13 +102,13 @@ struct Edge {
 /// What stands on a line: the inline elements with content, the text and the atomic inlines, the
 /// last two with the element they are in.
 struct Boxes {
-    spans: Vec<usize>,
-    texts: Vec<(Option<usize>, usize)>,
-    atoms: Vec<(Option<usize>, usize)>,
+    spans: Vec<u32>,
+    texts: Vec<(Option<u32>, u32)>,
+    atoms: Vec<(Option<u32>, u32)>,
 }
 
 fn boxes(acc: &Acc) -> Boxes {
-    let mut spans: Vec<usize> = Vec::new();
+    let mut spans: Vec<u32> = Vec::new();
     let mut texts = Vec::new();
     let mut atoms = Vec::new();
     let mut live = acc.carried.clone();
@@ -148,7 +148,7 @@ fn boxes(acc: &Acc) -> Boxes {
     }
 }
 
-fn mark(list: &mut Vec<usize>, spans: &[usize]) {
+fn mark(list: &mut Vec<u32>, spans: &[u32]) {
     for span in spans {
         if !list.contains(span) {
             list.push(*span);
@@ -162,8 +162,8 @@ struct Solver<'a> {
     basis: f32,
     top: f32,
     bottom: f32,
-    spans: HashMap<usize, Pos>,
-    atoms: HashMap<usize, Pos>,
+    spans: HashMap<u32, Pos>,
+    atoms: HashMap<u32, Pos>,
     edges: Vec<Edge>,
 }
 
@@ -193,14 +193,14 @@ pub(super) fn solve(ifc: &Ifc, acc: &Acc, basis: f32) -> Solved {
 }
 
 impl Solver<'_> {
-    fn style_of(&self, span: Option<usize>) -> &TextStyle {
+    fn style_of(&self, span: Option<u32>) -> &TextStyle {
         match span {
-            Some(span) => &self.ifc.spans[span].style,
+            Some(span) => &self.ifc.spans[span as usize].style,
             None => &self.ifc.root,
         }
     }
 
-    fn pos_of(&self, span: Option<usize>) -> Pos {
+    fn pos_of(&self, span: Option<u32>) -> Pos {
         span.and_then(|span| self.spans.get(&span).copied())
             .unwrap_or_default()
     }
@@ -216,7 +216,7 @@ impl Solver<'_> {
     /// Aligns a box of `style` in `parent`, or sets it aside for the line's edge as `id`.
     fn align(
         &mut self,
-        parent: Option<usize>,
+        parent: Option<u32>,
         id: usize,
         style: &TextStyle,
         size: (f32, f32),
@@ -245,32 +245,32 @@ impl Solver<'_> {
         }
     }
 
-    fn span(&mut self, span: usize) {
+    fn span(&mut self, span: u32) {
         let ifc = self.ifc;
-        let info = &ifc.spans[span];
+        let info = &ifc.spans[span as usize];
         let style = info.style.clone();
         let size = extents(&style);
-        let pos = self.align(info.parent, span, &style, size);
+        let pos = self.align(info.parent, span as usize, &style, size);
         self.spans.insert(span, pos);
         self.reach(pos, size);
     }
 
-    fn text(&mut self, span: Option<usize>, item: usize) {
+    fn text(&mut self, span: Option<u32>, item: u32) {
         let ifc = self.ifc;
-        let Some(Item::Text(text)) = ifc.items.get(item) else {
+        let Some(text) = ifc.texts.get(item as usize) else {
             return;
         };
         let pos = self.pos_of(span);
         self.reach(pos, extents(&text.style));
     }
 
-    fn atom(&mut self, span: Option<usize>, slot: usize) {
+    fn atom(&mut self, span: Option<u32>, slot: u32) {
         let ifc = self.ifc;
-        let atom = &ifc.atoms[slot];
+        let atom = &ifc.atoms[slot as usize];
         let style = atom.style.clone();
         let size = atom.extents(self.basis);
         // The ids of atomic inlines count down from the top, away from the elements'.
-        let pos = self.align(span, usize::MAX - slot, &style, size);
+        let pos = self.align(span, usize::MAX - slot as usize, &style, size);
         self.atoms.insert(slot, pos);
         self.reach(pos, size);
     }

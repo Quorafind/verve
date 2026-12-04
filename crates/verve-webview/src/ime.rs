@@ -29,7 +29,7 @@ pub(crate) fn editable_focus(snapshot: &Snapshot) -> Option<NodeId> {
 fn focused_draft(state: &DomState) -> Option<Draft> {
     let snapshot = state.snapshot.as_ref()?;
     let id = editable_focus(snapshot)?;
-    snapshot.dom.get(id)?.draft.clone()
+    snapshot.dom.get(id)?.draft().cloned()
 }
 
 /// A composition the platform has started: where, and as it was last spelled.
@@ -221,7 +221,7 @@ fn index_at(state: &DomState, point: Point<Pixels>) -> Option<usize> {
     let field =
         cursor::focused_field(snapshot).filter(|field| field.is_input() && !field.password())?;
     let node = field.node;
-    let draft = snapshot.dom.get(node)?.draft.as_ref()?;
+    let draft = snapshot.dom.get(node)?.draft()?;
     if draft.text().is_empty() {
         return Some(0);
     }

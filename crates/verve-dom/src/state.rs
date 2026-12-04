@@ -124,6 +124,12 @@ pub struct AnimationRecord {
     pub outcome: Option<crate::css::AnimationOutcome>,
     /// Milliseconds into its effect where it last ended or was cancelled.
     pub ended_at: f64,
+    /// Script-assigned `animation.id` string.
+    pub id_name: String,
+    /// Script-assigned `animation.effect` value, if any.
+    pub effect: Option<JsValue>,
+    /// Script-assigned `animation.timeline` value, if overridden.
+    pub timeline: Option<JsValue>,
 }
 
 pub struct State {

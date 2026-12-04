@@ -434,6 +434,11 @@ impl Document {
         state.load.waiting.len() + state.requests.iter().filter(|r| is_load_request(r)).count()
     }
 
+    /// Whether any render-blocking `<link rel="stylesheet">` in `<head>` is still fetching.
+    pub fn has_blocking_sheets(&self) -> bool {
+        self.state.borrow().load.blocking_sheets > 0
+    }
+
     /// Whether the page still has something coming that [`Document::pump_loads`] has to take.
     pub fn is_loading(&self) -> bool {
         let state = self.state.borrow();

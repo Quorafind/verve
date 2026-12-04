@@ -186,7 +186,7 @@ impl Echo {
         measurer: &dyn TextMeasurer,
     ) -> Option<DisplayList> {
         let field = echoable(view).filter(|field| self.node == Some(field.node))?;
-        let mut draft = view.dom.get(field.node)?.draft.clone()?;
+        let mut draft = view.dom.get(field.node)?.draft()?.clone();
         for (_, edit) in &self.edits {
             edit.apply(&mut draft);
         }
@@ -199,7 +199,7 @@ impl Echo {
 fn echoable(snapshot: &Snapshot) -> Option<crate::cursor::Field> {
     let field = crate::cursor::focused_field(snapshot).filter(crate::cursor::Field::echoable)?;
     let found = snapshot.dom.get(field.node)?;
-    let draft = found.draft.as_ref()?;
+    let draft = found.draft()?;
     let plain = !draft.has_selection() && draft.marked().is_none();
     let free = found.attr("maxlength").is_none() && found.attr("disabled").is_none();
     (plain && free).then_some(field)
@@ -228,7 +228,7 @@ fn redraw(
         return None;
     };
     let ink = list.items.iter().find_map(|item| match item {
-        PaintItem::Control { node: n, look, .. } if *n == node => Some(look.color),
+        PaintItem::Control(ctrl) if ctrl.node == node => Some(ctrl.look.color),
         _ => None,
     });
     // Always echo typed input in the control's foreground color (even when a custom
@@ -260,11 +260,12 @@ fn redraw(
                     });
                 }
             }
-            PaintItem::Control {
-                node: n,
-                kind: ControlKind::TextField { caret: Some(_), .. },
-                ..
-            } if *n == node => items.push(caret_at(item, origin[0] + across)),
+            PaintItem::Control(ctrl)
+                if ctrl.node == node
+                    && matches!(ctrl.kind, ControlKind::TextField { caret: Some(_), .. }) =>
+            {
+                items.push(caret_at(item, origin[0] + across))
+            }
             other => items.push(other.clone()),
         }
     }
@@ -279,12 +280,10 @@ fn redraw(
 /// The text field item `item` with its caret `x` along its frame.
 fn caret_at(item: &PaintItem, x: f32) -> PaintItem {
     let mut moved = item.clone();
-    if let PaintItem::Control {
-        kind: ControlKind::TextField {
+    if let PaintItem::Control(ctrl) = &mut moved
+        && let ControlKind::TextField {
             caret: Some(caret), ..
-        },
-        ..
-    } = &mut moved
+        } = &mut ctrl.kind
     {
         caret.x = x;
     }
@@ -359,16 +358,18 @@ mod tests {
             caret: [0., 0., 0., 1.],
             disabled: false,
         };
-        let field = |caret| PaintItem::Control {
-            node: 1,
-            bounds: Rect::new(0., 0., 100., 21.),
-            kind: ControlKind::TextField {
-                caret: Some(caret),
-                marked: Vec::new(),
-                multiline: false,
-                focused: true,
-            },
-            look: look.clone(),
+        let field = |caret| {
+            PaintItem::Control(Box::new(verve_layout::ControlItem {
+                node: 1,
+                bounds: Rect::new(0., 0., 100., 21.),
+                kind: ControlKind::TextField {
+                    caret: Some(caret),
+                    marked: Vec::new(),
+                    multiline: false,
+                    focused: true,
+                },
+                look: look.clone(),
+            }))
         };
         let list = DisplayList {
             items: vec![
@@ -390,7 +391,7 @@ mod tests {
         let drawn = redraw(&list, (1, false), &draft, &HeadlessMeasurer).expect("a field to draw");
         let [
             PaintItem::Glyphs { glyphs, color, .. },
-            PaintItem::Control { kind, .. },
+            PaintItem::Control(ctrl),
         ] = &drawn.items[..]
         else {
             panic!("{:?}", drawn.items);
@@ -399,9 +400,9 @@ mod tests {
         assert_eq!((glyphs.len(), *color), (3, look.color));
         let ControlKind::TextField {
             caret: Some(caret), ..
-        } = kind
+        } = &ctrl.kind
         else {
-            panic!("{kind:?}");
+            panic!("{:?}", ctrl.kind);
         };
         let width = HeadlessMeasurer.shape("abc", font, size).width;
         assert_eq!(caret.x, origin[0] + width);

@@ -137,17 +137,18 @@ fn measure(body: &[PaintItem]) -> (Option<Rect>, bool) {
             PaintItem::PushClip { .. }
             | PaintItem::PushOpacity(_)
             | PaintItem::PushMask(_)
-            | PaintItem::PushTransform(_)
-            | PaintItem::PushFilter { .. }
+            | PaintItem::PushFilter(_)
             | PaintItem::PushBlendMode(_)
             | PaintItem::PushTextClip { .. } => {
                 depth += 1;
             }
-            PaintItem::PushScroll { .. } | PaintItem::PopScroll => cullable = false,
+            PaintItem::PushScroll { .. }
+            | PaintItem::PopScroll
+            | PaintItem::PushTransform(_)
+            | PaintItem::PopTransform => cullable = false,
             PaintItem::PopClip
             | PaintItem::PopOpacity
             | PaintItem::PopMask
-            | PaintItem::PopTransform
             | PaintItem::PopFilter
             | PaintItem::PopBlendMode
             | PaintItem::PopTextClip => match depth.checked_sub(1) {

@@ -93,6 +93,46 @@ pub const PROBES: &[Probe] = &[
         gap: "",
         run: probe_border_image,
     },
+    Probe {
+        category: Category::BoxVisual,
+        id: "box.visual.rounded_overflow_clip",
+        name: "圆角 overflow: hidden 裁切传播",
+        expected: Status::Supported,
+        gap: "",
+        run: probe_rounded_overflow_clip,
+    },
+    Probe {
+        category: Category::BoxVisual,
+        id: "box.visual.opacity_group_isolation",
+        name: "组级 opacity 孤立合成作用域",
+        expected: Status::Supported,
+        gap: "",
+        run: probe_opacity_group_isolation,
+    },
+    Probe {
+        category: Category::BoxVisual,
+        id: "box.visual.background_blend_mode",
+        name: "background-blend-mode 盒内多背景混合",
+        expected: Status::Supported,
+        gap: "",
+        run: probe_background_blend_mode,
+    },
+    Probe {
+        category: Category::BoxVisual,
+        id: "box.visual.background_attachment_fixed",
+        name: "background-attachment: fixed 视口固定背景",
+        expected: Status::Supported,
+        gap: "",
+        run: probe_background_attachment_fixed,
+    },
+    Probe {
+        category: Category::BoxVisual,
+        id: "box.visual.image_set_dpr",
+        name: "image-set() 按 DPR 选源",
+        expected: Status::Supported,
+        gap: "",
+        run: probe_image_set_dpr,
+    },
 ];
 
 fn probe_border_box_aspect() -> Result<(), String> {
@@ -128,11 +168,7 @@ fn probe_gradients_shadow_opacity() -> Result<(), String> {
         return Err("缺少 PushOpacity(0.5)".into());
     }
     let a_box = laid.items_of("a").into_iter().find_map(|i| match i {
-        PaintItem::Box {
-            background,
-            shadows,
-            ..
-        } => Some((background, shadows)),
+        PaintItem::Box(b) => Some((b.background, b.shadows)),
         _ => None,
     });
     let Some((bg, shadows)) = a_box else {
@@ -287,10 +323,17 @@ fn probe_bg_clip_text() -> Result<(), String> {
         r#"<div id="t">Hello</div>"#,
     );
     if *a.list().items == *b.list().items {
-        Err("background-clip: text 未改变绘制输出".into())
-    } else {
-        Ok(())
+        return Err("background-clip: text 未改变绘制输出".into());
     }
+    let has_placed_clip = a
+        .list()
+        .placed(&|_| None)
+        .iter()
+        .any(|p| matches!(p.item, PaintItem::Glyphs { .. }) && p.text_clip.is_some());
+    if !has_placed_clip {
+        return Err("DisplayList::placed 未将 PushTextClip 传播至文字项".into());
+    }
+    Ok(())
 }
 
 fn probe_border_image() -> Result<(), String> {
@@ -307,4 +350,106 @@ fn probe_border_image() -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+fn probe_rounded_overflow_clip() -> Result<(), String> {
+    let laid = page(
+        r#"
+        #wrap { width: 80px; height: 80px; border-radius: 20px; overflow: hidden; }
+        #inner { width: 80px; height: 80px; background: red; }
+        "#,
+        r#"<div id="wrap"><div id="inner"></div></div>"#,
+    );
+    let has_rounded_clip = laid
+        .list()
+        .placed(&|_| None)
+        .iter()
+        .any(|p| p.rounded_clip.is_some_and(|(_, r)| r[0] >= 19.5));
+    if has_rounded_clip {
+        Ok(())
+    } else {
+        Err("overflow: hidden + border-radius 未传播 rounded_clip 到子元素".into())
+    }
+}
+
+fn probe_opacity_group_isolation() -> Result<(), String> {
+    let laid = page(
+        r#"
+        #g { opacity: 0.5; width: 80px; height: 80px; }
+        #a { width: 40px; height: 40px; background: red; }
+        #b { width: 40px; height: 40px; background: blue; margin-top: -20px; }
+        "#,
+        r#"<div id="g"><div id="a"></div><div id="b"></div></div>"#,
+    );
+    let grouped = laid
+        .list()
+        .placed(&|_| None)
+        .iter()
+        .filter(|p| p.opacity_group.is_some_and(|(_, a)| (a - 0.5).abs() < 0.01))
+        .count();
+    if grouped >= 2 {
+        Ok(())
+    } else {
+        Err(format!(
+            "期望 >=2 个子绘制项带 opacity_group，实测 {grouped}"
+        ))
+    }
+}
+
+fn probe_background_blend_mode() -> Result<(), String> {
+    let laid = page(
+        r#"
+        #t {
+            width: 80px; height: 80px;
+            background-color: red;
+            background-image: linear-gradient(green, blue);
+            background-blend-mode: multiply;
+        }
+        "#,
+        r#"<div id="t"></div>"#,
+    );
+    let has_blend = laid.items_of("t").into_iter().any(|item| match item {
+        PaintItem::Box(b) => b
+            .background_blend
+            .contains(&verve_layout::BlendMode::Multiply),
+        _ => false,
+    });
+    if has_blend {
+        Ok(())
+    } else {
+        Err("background-blend-mode: multiply 未写入 BoxItem::background_blend".into())
+    }
+}
+
+fn probe_background_attachment_fixed() -> Result<(), String> {
+    // 1x1 透明 PNG data URL
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let css = format!(
+        r#"#t {{ width: 80px; height: 80px; background-image: url("{png}"); background-attachment: fixed; }}"#
+    );
+    let laid = page(&css, r#"<div id="t"></div>"#);
+    let has_fixed = laid.items_of("t").into_iter().any(|item| match item {
+        PaintItem::Box(b) => b
+            .background
+            .iter()
+            .any(|fill| matches!(fill, Fill::Picture { fixed: true, .. })),
+        _ => false,
+    });
+    if has_fixed {
+        Ok(())
+    } else {
+        Err("background-attachment: fixed 未生成 Fill::Picture { fixed: true }".into())
+    }
+}
+
+fn probe_image_set_dpr() -> Result<(), String> {
+    use verve_dom::canvas::sources::url_of_layer_for;
+    let decl = r#"image-set(url("1x.png") 1x, url("2x.png") 2x)"#;
+    if url_of_layer_for(decl, 1.).as_deref() != Some("1x.png") {
+        return Err("image-set() 在 DPR=1 时未选中 1x.png".into());
+    }
+    if url_of_layer_for(decl, 2.).as_deref() != Some("2x.png") {
+        return Err("image-set() 在 DPR=2 时未选中 2x.png".into());
+    }
+    Ok(())
 }

@@ -79,7 +79,7 @@ fn is_input_valid(dom: &Dom, id: NodeId, node: &Node, required: bool) -> bool {
         .trim()
         .to_ascii_lowercase();
     match kind.as_str() {
-        "checkbox" | "radio" => !required || node.checked,
+        "checkbox" | "radio" => !required || node.checked(),
         "number" | "range" => is_numeric_input_valid(dom, id, node, required),
         "email" => {
             let val = dom.value(id);

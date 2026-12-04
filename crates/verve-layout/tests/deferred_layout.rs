@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use verve::Runtime;
-use verve_dom::{BoxAnswer, BoxQuery, Changes, Document, Layout, Options, ScrollRequest};
-use verve_layout::{HeadlessMeasurer, LayoutEngine};
+use verve_dom::{BoxAnswer, BoxQuery, Changes, Document, Layout, Options, Rect, ScrollRequest};
+use verve_layout::{Affine2D, HeadlessMeasurer, LayoutEngine, PaintItem};
 
 mod common;
 use common::on_page;
@@ -593,5 +593,349 @@ fn float_in_isolated_bfc_keeps_sibling_flex_edits_incremental() {
         let mut fresh1 = LayoutEngine::new(Arc::new(HeadlessMeasurer));
         fresh1.update(&u1.snapshot, &Changes::default());
         assert_eq!(engine.display_list().items, fresh1.display_list().items);
+    });
+}
+
+#[test]
+fn scrolled_transform_and_filter_use_viewport_origin_and_survive_culling() {
+    on_page(|| {
+        let html = r#"
+          <style>
+            body { margin: 0; height: 1600px; position: relative; }
+            #scaled {
+              position: absolute;
+              left: 0; top: 600px; width: 100px; height: 100px;
+              background: rgb(20, 180, 90);
+              transform: scale(1.5);
+              transform-origin: center center;
+            }
+            #filtered {
+              position: absolute;
+              left: 200px; top: 700px; width: 120px; height: 60px;
+              background: rgb(40, 80, 220);
+              filter: blur(2px);
+            }
+          </style>
+          <div id="scaled"></div>
+          <div id="filtered"></div>
+        "#;
+        let (_runtime, document, mut engine) = setup(html);
+        let u0 = document.update();
+        engine.update(&u0.snapshot, &u0.changes);
+
+        let (scaled_id, filtered_id) = {
+            let dom = document.dom();
+            (
+                dom.query(dom.document, "#scaled").unwrap(),
+                dom.query(dom.document, "#filtered").unwrap(),
+            )
+        };
+        let list = engine.display_list();
+        let scroller = list.root.expect("page has root scroll container");
+        let window = Rect::new(0., 0., 600., 400.);
+        let scroll_y = 500.;
+        let placed = list.placed_within(&|n| (n == scroller).then_some([0., scroll_y]), window);
+
+        // `#scaled` starts at doc y=600 -> window y=100 (center (50, 150)).
+        // Its scale(1.5) transform must anchor around window (50, 150), not doc (50, 650).
+        let scaled = placed
+            .iter()
+            .find(|p| matches!(p.item, PaintItem::Box(b) if b.node == scaled_id))
+            .expect("scrolled transformed box must not be culled");
+        let m = scaled.transform.expect("transform present");
+        let mapped_center = Affine2D { m }.map_point(50., 150.);
+        assert!(
+            (mapped_center[0] - 50.).abs() < 0.5 && (mapped_center[1] - 150.).abs() < 0.5,
+            "transform fixed point should be window center (50, 150), got {mapped_center:?}"
+        );
+
+        // `#filtered` starts at doc y=700 -> window y=200; filter bounds must subtract scroll_y.
+        let filtered = placed
+            .iter()
+            .find(|p| matches!(p.item, PaintItem::Box(b) if b.node == filtered_id))
+            .expect("scrolled filtered box must be visible");
+        let (f_bounds, _) = filtered.filter.expect("filter present");
+        assert!(
+            (f_bounds.y - 200.).abs() < 1.0,
+            "filter bounds y should be in window space (~200), got {f_bounds:?}"
+        );
+    });
+}
+
+#[test]
+fn svg_drawing_cache_reuses_key_across_transform_and_layout_and_invalidates_accurately() {
+    on_page(|| {
+        let html = r#"
+          <style>
+            body { margin: 0; color: rgb(200, 40, 40); }
+            #sib { width: 100px; height: 20px; }
+            #wrap { display: inline-block; }
+          </style>
+          <div id="sib">a</div>
+          <div id="wrap">
+            <svg id="map" width="120" height="80" viewBox="0 0 120 80">
+              <rect id="r" x="0" y="0" width="60" height="40" fill="currentColor"/>
+            </svg>
+          </div>
+        "#;
+        let (mut runtime, document, mut engine) = setup(html);
+        let u0 = document.update();
+        engine.update(&u0.snapshot, &u0.changes);
+        assert_eq!(engine.display_list().vectors.len(), 1);
+        let initial_key = engine.display_list().vectors[0].key;
+        let initial_src =
+            String::from_utf8_lossy(&engine.display_list().vectors[0].source).into_owned();
+        assert!(
+            initial_src.contains(r#"width="120""#) && initial_src.contains(r#"height="80""#),
+            "unexpected initial svg markup: {initial_src}"
+        );
+
+        // Scaling the `<svg>` via CSS transform must keep paint_rect size (120x80) and reuse key.
+        runtime
+            .eval("document.getElementById('map').style.transform = 'scale(4)';")
+            .expect("scale svg");
+        let u1 = document.update();
+        engine.update(&u1.snapshot, &u1.changes);
+        assert_eq!(engine.display_list().vectors.len(), 1);
+        assert_eq!(engine.display_list().vectors[0].key, initial_key);
+        let mut fresh1 = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+        fresh1.update(&u1.snapshot, &Changes::default());
+        assert_eq!(engine.display_list().vectors, fresh1.display_list().vectors);
+
+        // Relayout of an unrelated sibling must keep reusing the cached SVG drawing key.
+        runtime
+            .eval("document.getElementById('sib').style.height = '60px';")
+            .expect("resize sibling");
+        let u2 = document.update();
+        engine.update(&u2.snapshot, &u2.changes);
+        assert_eq!(engine.display_list().vectors[0].key, initial_key);
+
+        // Changing inherited `color` on an ancestor must invalidate the cached SVG drawing.
+        runtime
+            .eval("document.body.style.color = 'rgb(20, 140, 220)';")
+            .expect("change color");
+        let u3 = document.update();
+        engine.update(&u3.snapshot, &u3.changes);
+        assert_ne!(engine.display_list().vectors[0].key, initial_key);
+        let mut fresh3 = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+        fresh3.update(&u3.snapshot, &Changes::default());
+        assert_eq!(engine.display_list().items, fresh3.display_list().items);
+        assert_eq!(engine.display_list().vectors, fresh3.display_list().vectors);
+    });
+}
+
+#[test]
+fn clip_path_paints_incrementally_and_canvas_frame_uses_in_place_fast_path() {
+    on_page(|| {
+        let html = r#"
+          <style>
+            body { margin: 0; }
+            #glitch {
+              width: 120px; height: 80px;
+              background: rgb(220, 60, 60);
+              clip-path: inset(0px 0px 0px 0px);
+            }
+          </style>
+          <div id="glitch"></div>
+          <canvas id="c" width="64" height="64"></canvas>
+        "#;
+        let (mut runtime, document, mut engine) = setup(html);
+        runtime
+            .eval(
+                "const ctx = document.getElementById('c').getContext('2d'); \
+                 ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 0, 64, 64);",
+            )
+            .expect("draw canvas frame 1");
+        document.commit_canvases();
+        let u0 = document.update();
+        engine.update(&u0.snapshot, &u0.changes);
+
+        let canvas_id = {
+            let dom = document.dom();
+            dom.query(dom.document, "#c").unwrap()
+        };
+        let canvas_image_key = |items: &[PaintItem]| {
+            items.iter().find_map(|item| match item {
+                PaintItem::Image { node, image, .. } if *node == canvas_id => Some(*image),
+                _ => None,
+            })
+        };
+        let key0 = canvas_image_key(&engine.display_list().items).expect("canvas painted");
+
+        // Animating `clip-path` must take the paint-only path without relayout.
+        runtime
+            .eval("document.getElementById('glitch').style.clipPath = 'inset(10px 0px 20px 0px)';")
+            .expect("update clip-path");
+        let u1 = document.update();
+        let stats1 = engine.update_with_stats(&u1.snapshot, &u1.changes);
+        assert!(
+            !stats1.full,
+            "clip-path must not trigger full rebuild: {stats1:?}"
+        );
+        assert_eq!(
+            stats1.relayout_nodes, 0,
+            "clip-path must not relayout: {stats1:?}"
+        );
+        let mut fresh1 = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+        fresh1.update(&u1.snapshot, &Changes::default());
+        assert_eq!(engine.display_list().items, fresh1.display_list().items);
+
+        // Redrawing `<canvas>` at the same size must use the in-place canvas repaint fast path.
+        runtime
+            .eval("ctx.fillStyle = '#00ff00'; ctx.fillRect(0, 0, 64, 64);")
+            .expect("draw canvas frame 2");
+        document.commit_canvases();
+        let u2 = document.update();
+        let stats2 = engine.update_with_stats(&u2.snapshot, &u2.changes);
+        assert!(
+            !stats2.full,
+            "canvas frame must not full rebuild: {stats2:?}"
+        );
+        assert_eq!(
+            stats2.relayout_nodes, 0,
+            "canvas frame must not relayout: {stats2:?}"
+        );
+        assert_eq!(
+            stats2.rebuilt_chunks, 1,
+            "canvas frame should touch one chunk: {stats2:?}"
+        );
+        let key2 = canvas_image_key(&engine.display_list().items).expect("canvas still painted");
+        assert_ne!(key2, key0, "canvas image key generation must advance");
+        let mut fresh2 = LayoutEngine::new(Arc::new(HeadlessMeasurer));
+        fresh2.update(&u2.snapshot, &Changes::default());
+        assert_eq!(engine.display_list().items, fresh2.display_list().items);
+    });
+}
+
+#[test]
+fn flex_button_collapses_whitespace_and_auto_margin_does_not_double_center() {
+    on_page(|| {
+        let html = r#"
+          <style>
+            body { margin: 0; }
+            #hdr { display: flex; justify-content: center; width: 600px; height: 60px; }
+            #c { width: 400px; margin-left: auto; margin-right: auto; display: flex; align-items: center; }
+            #b { display: flex; align-items: center; gap: 4px; padding: 8px; border: 0; }
+          </style>
+          <header id="hdr">
+            <div id="c">
+              <button id="b" type="button">
+                		<svg width="16" height="16"></svg>
+                		<svg width="16" height="16"></svg>
+                	</button>
+            </div>
+          </header>
+        "#;
+        let (_runtime, document, mut engine) = setup(html);
+        let u0 = document.update();
+        engine.update(&u0.snapshot, &u0.changes);
+        let (c_id, b_id) = {
+            let dom = document.dom();
+            (
+                dom.query(dom.document, "#c").unwrap(),
+                dom.query(dom.document, "#b").unwrap(),
+            )
+        };
+        let c_rect = engine.rect(c_id).expect("#c rect");
+        let b_rect = engine.rect(b_id).expect("#b rect");
+        assert!(
+            (c_rect.x - 100.).abs() < 0.5,
+            "auto margins inside justify-content:center must not double-shift: {c_rect:?}"
+        );
+        assert!(
+            (b_rect.width - 52.).abs() < 1.0 && (b_rect.height - 32.).abs() < 1.0,
+            "button whitespace must collapse rather than inflate flex items: {b_rect:?}"
+        );
+    });
+}
+
+#[test]
+fn flex_column_in_block_honors_aspect_ratio_from_stretched_width() {
+    on_page(|| {
+        let html = r#"
+          <style>
+            body { margin: 0; }
+            #wrap { width: 220px; }
+            #phone {
+              display: flex;
+              flex-direction: column;
+              box-sizing: border-box;
+              border: 2px solid #444;
+              aspect-ratio: 1/2;
+            }
+            #top { height: 30px; flex-shrink: 0; }
+            #content { flex: 1 1 0%; }
+          </style>
+          <div id="wrap">
+            <div id="phone">
+              <div id="top"></div>
+              <div id="content"></div>
+            </div>
+          </div>
+        "#;
+        let (_runtime, document, mut engine) = setup(html);
+        let u0 = document.update();
+        engine.update(&u0.snapshot, &u0.changes);
+        let (phone_id, content_id) = {
+            let dom = document.dom();
+            (
+                dom.query(dom.document, "#phone").unwrap(),
+                dom.query(dom.document, "#content").unwrap(),
+            )
+        };
+        let phone = engine.rect(phone_id).expect("#phone rect");
+        let content = engine.rect(content_id).expect("#content rect");
+        assert!(
+            (phone.width - 220.).abs() < 0.5 && (phone.height - 440.).abs() < 0.5,
+            "aspect-ratio 1/2 on stretched flex column must resolve 220x440, got {phone:?}"
+        );
+        assert!(
+            (content.height - 406.).abs() < 1.0,
+            "flex: 1 body inside aspect-ratio phone must fill remaining 406px, got {content:?}"
+        );
+    });
+}
+
+#[test]
+fn sticky_scrolls_tracks_enclosing_scroller_and_overflow_clip_does_not_trap_sticky() {
+    on_page(|| {
+        let html = r#"
+          <style>
+            body { margin: 0; }
+            #wrap { height: 2000px; overflow-x: clip; }
+            #pin { position: sticky; top: 0; height: 400px; background: rgb(30, 60, 120); }
+          </style>
+          <div id="wrap">
+            <div id="pin"></div>
+          </div>
+        "#;
+        let (_runtime, document, mut engine) = setup(html);
+        let u0 = document.update();
+        engine.update(&u0.snapshot, &u0.changes);
+        let list = engine.display_list();
+        let root = list.root.expect("page scrolls");
+        assert!(
+            list.sticky_scrolls.contains(&root),
+            "root scroller must be flagged in sticky_scrolls: {:?}",
+            list.sticky_scrolls
+        );
+        let pin_id = {
+            let dom = document.dom();
+            dom.query(dom.document, "#pin").unwrap()
+        };
+        let moved = engine.apply_scroll_deferred(&ScrollRequest::To {
+            node: root,
+            left: None,
+            top: Some(500.),
+        });
+        assert_eq!(moved, vec![(root, [0., 500.])]);
+        let pin_rect = engine.rect(pin_id).expect("#pin rect");
+        assert!(
+            pin_rect.y.abs() < 0.5,
+            "sticky child inside overflow-x:clip must stay pinned at y=0, got {pin_rect:?}"
+        );
+        let list2 = engine.ensure_display_list();
+        assert_eq!(list2.scrolls.get(&root), Some(&[0., 500.]));
+        assert!(list2.sticky_scrolls.contains(&root));
     });
 }

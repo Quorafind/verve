@@ -10,16 +10,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::calc::milliseconds;
-use super::cascade::{Computed, Style};
+mod declared;
+mod scroll;
+
+use declared::{CssAnimation, animations, discrete_transition_value, transitions};
+pub use scroll::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
+
+use super::cascade::{Computed, Style, starting_style_of};
 use super::easing::Easing;
 use super::interpolate::{can_interpolate, interpolate};
 use super::sheet::{Declaration, declarations};
-use super::shorthand::{expansion, longhands};
+use super::shorthand::expansion;
 use super::styler::Styler;
 use super::syntax::{matching_brace, split_outside};
 use super::values::{initial_value, substitute};
-use crate::dom::NodeId;
+use crate::dom::{Dom, NodeId};
 
 /// Which way the iterations of an animation run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,87 +365,6 @@ fn sample(stops: &[(f32, &str, &Easing)], t: f32) -> String {
     stops.last().map_or_else(String::new, |s| s.1.to_owned())
 }
 
-/// Scroll container source for `animation-timeline: scroll(...)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollSource {
-    Nearest,
-    Root,
-    Self_,
-}
-
-/// Scroll axis for `animation-timeline: scroll(...)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollAxis {
-    Block,
-    Inline,
-    X,
-    Y,
-}
-
-/// Parsed CSS `animation-timeline: scroll([source] [axis])`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScrollTimeline {
-    pub source: ScrollSource,
-    pub axis: ScrollAxis,
-}
-
-impl ScrollTimeline {
-    pub(crate) fn parse(text: &str) -> Option<Self> {
-        let trimmed = text.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let args = lower
-            .strip_prefix("scroll(")
-            .and_then(|s| s.strip_suffix(')'))?;
-        let mut source = ScrollSource::Nearest;
-        let mut axis = ScrollAxis::Block;
-        for word in args.split_whitespace() {
-            match word {
-                "nearest" => source = ScrollSource::Nearest,
-                "root" => source = ScrollSource::Root,
-                "self" => source = ScrollSource::Self_,
-                "block" => axis = ScrollAxis::Block,
-                "inline" => axis = ScrollAxis::Inline,
-                "x" => axis = ScrollAxis::X,
-                "y" => axis = ScrollAxis::Y,
-                _ => return None,
-            }
-        }
-        Some(Self { source, axis })
-    }
-}
-
-/// Snapshot descriptor for an active scroll-driven CSS animation.
-#[derive(Clone, Debug)]
-pub struct ScrollAnimSpec {
-    pub node: NodeId,
-    pub timeline: ScrollTimeline,
-    keyframes: Arc<Keyframes>,
-    interval: Easing,
-    direction: Direction,
-    base: Arc<Style>,
-}
-
-impl PartialEq for ScrollAnimSpec {
-    fn eq(&self, other: &Self) -> bool {
-        self.node == other.node
-            && self.timeline == other.timeline
-            && self.direction == other.direction
-            && Arc::ptr_eq(&self.keyframes, &other.keyframes)
-    }
-}
-
-impl ScrollAnimSpec {
-    /// Evaluates the animated properties at normalized scroll progress `progress` in `0..=1`.
-    pub fn evaluate(&self, progress: f32) -> Style {
-        let clamped = progress.clamp(0., 1.);
-        let t = match self.direction {
-            Direction::Reverse | Direction::AlternateReverse => 1. - clamped,
-            Direction::Normal | Direction::Alternate => clamped,
-        };
-        self.keyframes.style_at(&self.base, t, &self.interval)
-    }
-}
-
 /// What an animation drives.
 enum Drives {
     Transition {
@@ -470,11 +394,11 @@ pub(crate) struct Running {
     pub(crate) timing: Timing,
     /// The time on the timeline `offset` was the animation's own; `None` while it waits for the
     /// next frame to say, or while it is held.
-    start: Option<f64>,
+    pub(crate) start: Option<f64>,
     /// How far into its effect it was at `start`, or where it waits to begin.
-    offset: f64,
+    pub(crate) offset: f64,
     /// Where a paused or finished animation stands.
-    hold: Option<f64>,
+    pub(crate) hold: Option<f64>,
     /// How fast it goes: `-1` for one played in reverse.
     pub(crate) rate: f64,
     pub(crate) state: PlayState,
@@ -768,7 +692,7 @@ impl AnimationStore {
         self.running.iter().find(|r| r.id == id)
     }
 
-    fn find_mut(&mut self, id: u32) -> Option<&mut Running> {
+    pub(crate) fn find_mut(&mut self, id: u32) -> Option<&mut Running> {
         self.running.iter_mut().find(|r| r.id == id)
     }
 
@@ -1095,6 +1019,7 @@ impl AnimationStore {
     /// begins; one that is gone, or a node that no longer asks, cancels.
     pub(crate) fn restart(
         &mut self,
+        dom: &Dom,
         styler: &Styler,
         (before, after): (&HashMap<NodeId, Option<Arc<Style>>>, &Computed),
         nodes: &[NodeId],
@@ -1104,12 +1029,25 @@ impl AnimationStore {
             let Some(base) = after.cascaded(*node) else {
                 continue;
             };
-            self.restart_transitions(*node, &base, before.get(node).and_then(Option::as_deref));
+            self.restart_transitions(
+                dom,
+                styler,
+                *node,
+                &base,
+                before.get(node).and_then(Option::as_deref),
+            );
             self.restart_animations(styler, *node, &base);
         }
     }
 
-    fn restart_transitions(&mut self, node: NodeId, base: &Style, previous: Option<&Style>) {
+    fn restart_transitions(
+        &mut self,
+        dom: &Dom,
+        styler: &Styler,
+        node: NodeId,
+        base: &Style,
+        previous: Option<&Style>,
+    ) {
         let has_running = self
             .running
             .iter()
@@ -1133,7 +1071,16 @@ impl AnimationStore {
         } else if !wanted.iter().any(|(_, timing, _)| timing.duration > 0.) {
             return;
         }
-        // A node new to the document does not transition into it.
+        // A newly appearing element (first style or `display: none` -> visible) uses
+        // `@starting-style` as its before-change style when any `@starting-style` rules exist.
+        let starting_prev;
+        let previous = if styler.has_starting_style && needs_starting_style(previous, base) {
+            starting_prev = Some(starting_style_of(dom, styler, node));
+            starting_prev.as_ref()
+        } else {
+            previous
+        };
+        // A node new to the document does not transition into it without `@starting-style`.
         let Some(previous) = previous else { return };
         // `all` moves whatever changed; a list moves the properties it names.
         let mut properties: Vec<&str> = wanted
@@ -1319,147 +1266,19 @@ impl AnimationStore {
     }
 }
 
-/// The items of a comma-separated list a property holds.
-fn listed(style: &Style, property: &str) -> Vec<String> {
-    style.get(property).map_or_else(Vec::new, |value| {
-        split_outside(value, ',')
-            .into_iter()
-            .map(|part| part.trim().to_owned())
-            .collect()
-    })
-}
-
-/// The item of a list at `index`, the list repeating to fill a longer one as CSS says.
-fn at(list: &[String], index: usize) -> Option<&str> {
-    (!list.is_empty()).then(|| list[index % list.len()].as_str())
-}
-
-/// The timing the `index`th entry of the lists `durations`, `delays` and `functions` give; a
-/// timing function nothing says is `ease`.
-fn timing_from(
-    durations: &[String],
-    delays: &[String],
-    functions: &[String],
-    index: usize,
-) -> Timing {
-    Timing {
-        duration: at(durations, index).and_then(milliseconds).unwrap_or(0.),
-        delay: at(delays, index).and_then(milliseconds).unwrap_or(0.),
-        easing: Easing::parse(at(functions, index).unwrap_or("ease")),
-        ..Timing::default()
+fn needs_starting_style(previous: Option<&Style>, base: &Style) -> bool {
+    let now_visible = base
+        .get("display")
+        .is_none_or(|d| !d.trim().eq_ignore_ascii_case("none"));
+    if !now_visible {
+        return false;
     }
-}
-
-/// The transitions a node's style asks for: each property (a shorthand opened into its
-/// longhands, or `all`, which is what a style that names none means) and when it runs. A
-/// transition shows its starting value through its delay.
-pub(crate) fn transitions(style: &Style) -> Vec<(String, Timing, bool)> {
-    let mut properties = listed(style, "transition-property");
-    if properties.is_empty() {
-        properties.push("all".to_owned());
+    match previous {
+        None => true,
+        Some(prev) => prev
+            .get("display")
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case("none")),
     }
-    let (durations, delays, functions, behaviors) = (
-        listed(style, "transition-duration"),
-        listed(style, "transition-delay"),
-        listed(style, "transition-timing-function"),
-        listed(style, "transition-behavior"),
-    );
-    let mut out = Vec::new();
-    for (index, property) in properties.iter().enumerate() {
-        if property == "none" {
-            continue;
-        }
-        let timing = Timing {
-            fill: Fill::Backwards,
-            ..timing_from(&durations, &delays, &functions, index)
-        };
-        let allow_discrete =
-            at(&behaviors, index).is_some_and(|b| b.trim().eq_ignore_ascii_case("allow-discrete"));
-        out.extend(
-            longhands(property)
-                .into_iter()
-                .map(|name| (name, timing.clone(), allow_discrete)),
-        );
-    }
-    out
-}
-
-/// CSS Transitions 2 §2.1 discrete transition value: `display` / `content-visibility` stay visible
-/// across the whole active interval `(0, 1)` so fade-out/in animations remain visible.
-fn discrete_transition_value(property: &str, from: &str, to: &str, progress: f32) -> String {
-    let (from, to) = (from.trim(), to.trim());
-    if property == "display" {
-        if from != "none" && to == "none" {
-            return if progress < 1. { from } else { to }.to_owned();
-        }
-        if from == "none" && to != "none" {
-            return if progress > 0. { to } else { from }.to_owned();
-        }
-    } else if property == "content-visibility" {
-        if from != "hidden" && to == "hidden" {
-            return if progress < 1. { from } else { to }.to_owned();
-        }
-        if from == "hidden" && to != "hidden" {
-            return if progress > 0. { to } else { from }.to_owned();
-        }
-    }
-    if progress < 0.5 { from } else { to }.to_owned()
-}
-
-/// One animation a node's style asks for.
-pub(crate) struct CssAnimation {
-    /// The `@keyframes` it runs.
-    pub(crate) name: String,
-    pub(crate) timing: Timing,
-    /// How it moves from one keyframe to the next: `animation-timing-function`, which is not
-    /// how the whole iteration moves.
-    pub(crate) interval: Easing,
-    pub(crate) paused: bool,
-    pub(crate) timeline: Option<ScrollTimeline>,
-}
-
-/// The animations a node's style asks for.
-pub(crate) fn animations(style: &Style) -> Vec<CssAnimation> {
-    let names = listed(style, "animation-name");
-    if names.is_empty() || names.iter().all(|name| name == "none") {
-        return Vec::new();
-    }
-    let (durations, delays, functions, counts, directions, fills, states, timelines) = (
-        listed(style, "animation-duration"),
-        listed(style, "animation-delay"),
-        listed(style, "animation-timing-function"),
-        listed(style, "animation-iteration-count"),
-        listed(style, "animation-direction"),
-        listed(style, "animation-fill-mode"),
-        listed(style, "animation-play-state"),
-        listed(style, "animation-timeline"),
-    );
-    names
-        .into_iter()
-        .enumerate()
-        .filter(|(_, name)| name != "none")
-        .map(|(index, name)| {
-            let iterations = at(&counts, index).map_or(1., |count| match count {
-                "infinite" => f64::INFINITY,
-                count => count.parse().unwrap_or(1.),
-            });
-            let mut timing = Timing {
-                iterations,
-                direction: at(&directions, index).map_or(Direction::Normal, Direction::from_name),
-                fill: at(&fills, index).map_or(Fill::None, Fill::from_name),
-                ..timing_from(&durations, &delays, &functions, index)
-            };
-            let interval = std::mem::replace(&mut timing.easing, Easing::Linear);
-            let timeline = at(&timelines, index).and_then(ScrollTimeline::parse);
-            CssAnimation {
-                name,
-                timing,
-                interval,
-                paused: at(&states, index) == Some("paused"),
-                timeline,
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]

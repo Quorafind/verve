@@ -193,8 +193,8 @@ struct Inner {
 }
 
 /// About what a shaped run costs to keep.
-fn weight_of(text: &str, glyphs: usize) -> usize {
-    text.len() + glyphs * std::mem::size_of::<PlacedGlyph>()
+fn weight_of(text: &str, glyph_bytes: usize) -> usize {
+    text.len() + glyph_bytes
 }
 
 impl Inner {
@@ -636,11 +636,12 @@ impl TextMeasurer for GpuiMeasurer {
                 })
             })
             .collect();
-        let cost = weight_of(text, glyphs.len());
+        let glyphs = verve_layout::GlyphBuf::from_placed(&glyphs);
+        let cost = weight_of(text, glyphs.byte_size());
         let shaped = Arc::new(ShapedRun {
             font,
             size,
-            glyphs: glyphs.into(),
+            glyphs,
             width: f32::from(layout.width),
         });
         inner.shaped_bytes += cost;

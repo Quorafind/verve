@@ -126,22 +126,26 @@ fn mixed_chinese_english_and_emoji_shape_to_real_glyphs() {
             );
         }
         assert!(run.glyphs.last().is_some_and(|glyph| glyph.is_emoji));
-        assert!(run.glyphs[..chars - 1].iter().all(|glyph| !glyph.is_emoji));
+        assert!(
+            run.glyphs
+                .iter()
+                .take(chars - 1)
+                .all(|glyph| !glyph.is_emoji)
+        );
 
         // The Chinese is drawn in Microsoft YaHei UI: shaped in that font alone it comes to the
         // same glyphs and widths, and not in the font the page asked for.
         let yahei = measurer.resolve(&["Microsoft YaHei UI".to_owned()], 400., false);
         let alone = measurer.shape("中文", yahei, 16.);
-        let [first, second, ..] = &run.glyphs[..] else {
+        let (Some(first), Some(second)) = (run.glyphs.get(0), run.glyphs.get(1)) else {
             panic!("glyphs");
         };
         assert_ne!(first.font, font, "the requested font has no 中");
-        assert_eq!(
-            (first.id, second.id),
-            (alone.glyphs[0].id, alone.glyphs[1].id)
-        );
-        assert!((second.x - first.x - (alone.glyphs[1].x - alone.glyphs[0].x)).abs() < 0.01);
-        let latin = &run.glyphs[2];
+        let a0 = alone.glyphs.get(0).expect("alone 0");
+        let a1 = alone.glyphs.get(1).expect("alone 1");
+        assert_eq!((first.id, second.id), (a0.id, a1.id));
+        assert!((second.x - first.x - (a1.x - a0.x)).abs() < 0.01);
+        let latin = run.glyphs.get(2).expect("latin");
         assert_eq!(latin.font, font, "the Latin stays in Segoe UI");
     });
 }

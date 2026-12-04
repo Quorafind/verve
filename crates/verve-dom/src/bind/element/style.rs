@@ -43,7 +43,7 @@ pub(super) const STYLE_METHODS: &[Method] = &[
         let id = style_node(this)?;
         let name = arg_text(args, 0, cx)?;
         let important = read_dom(cx, |dom| {
-            dom.get(id).is_some_and(|n| n.important.contains(&name))
+            dom.get(id).is_some_and(|n| n.has_important(&name))
         });
         Ok(js_text(if important { "important" } else { "" }))
     }),
@@ -64,7 +64,7 @@ pub(super) const STYLE_METHODS: &[Method] = &[
         let at = arg(args, 0).to_number(cx)? as usize;
         Ok(js_text(&read_dom(cx, |dom| {
             dom.get(id)
-                .and_then(|n| n.style.get(at).map(|(k, _)| k.clone()))
+                .and_then(|n| n.style().get(at).map(|(k, _)| k.to_string()))
                 .unwrap_or_default()
         })))
     }),
@@ -121,7 +121,7 @@ fn style_get(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValu
             })));
         }
         "length" => {
-            return Ok(read_dom(cx, |dom| dom.get(id).map_or(0, |n| n.style.len())).into());
+            return Ok(read_dom(cx, |dom| dom.get(id).map_or(0, |n| n.style().len())).into());
         }
         "parentRule" => return Ok(JsValue::null()),
         _ => {}
@@ -129,7 +129,7 @@ fn style_get(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValu
     if let Ok(index) = name.parse::<usize>() {
         return Ok(read_dom(cx, |dom| {
             dom.get(id)
-                .and_then(|n| n.style.get(index).map(|(k, _)| k.clone()))
+                .and_then(|n| n.style().get(index).map(|(k, _)| k.clone()))
         })
         .map_or(JsValue::undefined(), |k| js_text(&k)));
     }

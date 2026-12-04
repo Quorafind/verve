@@ -17,17 +17,29 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::hash::Hasher as _;
 use std::sync::Arc;
 
-use gpui::RenderImage;
+use gpui::{RenderImage, TextSystem};
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
-    DisplayList, ImageFrames, ImageKey, ImageTable, RasterSpec, VectorSpec, canvas_slot,
+    BlendMode, BorderLine, DisplayList, FilterOp, ImageFrames, ImageKey, ImageTable, RasterSpec,
+    Rgba, VectorSpec, canvas_slot,
 };
 use verve_page::{VideoFrame, VideoFrameTable};
 
-use crate::plan::{Command, MaskPlan};
+mod effect_key;
+
+use effect_key::{
+    hash_commands, hash_filters, hash_mask_plan, hash_paint, hash_rect_shifted,
+    hash_viewport_if_clipped,
+};
+
+use crate::effects_bake;
+use crate::glyph_raster::GlyphRasterizer;
+use crate::plan::{Command, MaskPlan, Paint, TextClipPlan};
 use crate::raster;
+use crate::screenshot::{GlyphCtx, filter_margin};
 
 /// The pictures of one window.
 #[derive(Default)]
@@ -38,8 +50,12 @@ pub(crate) struct Pictures {
     by_vector: HashMap<(ImageKey, u32, u32), Picture>,
     /// Live video textures indexed by DOM `NodeId` and monotonic frame sequence number.
     by_video: HashMap<NodeId, (u64, Picture)>,
-    /// Mask groups made into pictures, by what they were made from, and whether a frame drew them.
-    by_mask: HashMap<u64, (Option<Baked>, bool)>,
+    /// Offscreen effect groups (mask, filter, transform, blend, backdrop-filter, text-clip,
+    /// elliptical fill, rounded clip, opacity, styled border, border image, shadow cutout) made
+    /// into pictures, keyed by shift-normalized content hash with bounded idle retention.
+    by_mask: HashMap<u64, BakedEntry>,
+    /// Lazy software glyph rasterizer for offscreen text effects.
+    glyphs: GlyphRasterizer,
     table: Arc<ImageTable>,
     videos: Arc<VideoFrameTable>,
     retired: Vec<Arc<RenderImage>>,
@@ -53,6 +69,13 @@ pub(crate) struct Baked {
     pub image: Arc<RenderImage>,
     pub x: i32,
     pub y: i32,
+}
+
+/// Cached offscreen bake storing coordinates relative to its anchor's integer device shift.
+struct BakedEntry {
+    baked: Option<Baked>,
+    drawn: bool,
+    idle: u32,
 }
 
 struct Picture {
@@ -95,6 +118,11 @@ impl Pictures {
         shown(picture, opacity, &mut self.retired)
     }
 
+    /// Whether offscreen software glyph rasterization is available on this platform.
+    pub(crate) fn glyphs_available(&mut self) -> bool {
+        self.glyphs.is_available()
+    }
+
     /// The picture of a mask group (see [`crate::masked`]) for a window at `scale`: made when
     /// none was made from the same shapes, mask, pictures and scale, kept while frames draw it.
     pub(crate) fn masked(
@@ -102,54 +130,433 @@ impl Pictures {
         list: &DisplayList,
         (mask, group): (&MaskPlan, &[Command]),
         scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
     ) -> Option<Baked> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        // What a list makes is the same while its revision is; where the group is in the window
-        // moves with the scrolling, which the revision does not say. The text of the group is not
-        // part of the picture.
-        (list.revision, scale.to_bits(), Arc::as_ptr(&self.table)).hash(&mut hasher);
-        // A group that draws a video is made again for each of its frames, by the frame's own
-        // number; one without is kept while video elsewhere on the page plays.
-        for command in group {
-            if let crate::plan::Shape::Video { node, .. } = command.shape {
-                let seq = self.videos.get(node).map(|frame| frame.seq);
-                (node, seq).hash(&mut hasher);
-            }
-        }
-        let mut place = |rect: Rect| {
-            [rect.x, rect.y, rect.width, rect.height]
-                .map(f32::to_bits)
-                .hash(&mut hasher)
-        };
-        place(mask.bounds);
-        for command in group {
-            command.clip.map(&mut place);
-            command.shape.place().map(&mut place);
-        }
-        group.len().hash(&mut hasher);
+        let (dev_shift, shift) = anchor_shift([mask.bounds.x, mask.bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 1, group, shift);
+        hash_mask_plan(
+            &mut hasher,
+            list,
+            &self.table,
+            &self.videos,
+            mask,
+            shift,
+            scale,
+        );
         let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            crate::masked::bake(list, table, videos, group, mask, scale, ctx)
+        })
+    }
+
+    /// Cached offscreen bake of a CSS `filter` group.
+    pub(crate) fn filtered(
+        &mut self,
+        list: &DisplayList,
+        (bounds, filters, group): (Rect, &[FilterOp], &[Command]),
+        viewport: Rect,
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let margin = filter_margin(filters);
+        let expanded = expand_rect(bounds, margin);
+        let view_pad = expand_rect(viewport, margin);
+        let mut hasher = self.effect_hasher(list, scale, 2, group, shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        hash_viewport_if_clipped(&mut hasher, view_pad, expanded, shift, scale);
+        hash_filters(&mut hasher, filters);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_filter(
+                list, table, videos, bounds, filters, group, viewport, scale, ctx,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of a non-translation 2D `transform` group.
+    pub(crate) fn transformed(
+        &mut self,
+        list: &DisplayList,
+        (matrix, group): ([f32; 6], &[Command]),
+        viewport: Rect,
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let shift = [0., 0.];
+        let mut hasher = self.effect_hasher(list, scale, 3, group, shift);
+        matrix.map(f32::to_bits).hash(&mut hasher);
+        if let Some(raw) = effects_bake::commands_bounds(group) {
+            let transformed = effects_bake::transform_rect(raw, matrix);
+            hash_viewport_if_clipped(&mut hasher, viewport, transformed, shift, scale);
+        } else {
+            hash_rect_shifted(&mut hasher, viewport, shift, scale);
+        }
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, [0, 0], |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_transform(list, table, videos, matrix, group, viewport, scale, ctx)
+        })
+    }
+
+    /// Cached offscreen bake of a `backdrop-filter` region against intersecting prior commands.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn backdrop_filtered(
+        &mut self,
+        list: &DisplayList,
+        (under, bounds, radii, filters): (&[Command], Rect, [f32; 4], &[FilterOp]),
+        viewport: Rect,
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 4, under, shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        radii.map(f32::to_bits).hash(&mut hasher);
+        hash_viewport_if_clipped(&mut hasher, viewport, bounds, shift, scale);
+        hash_filters(&mut hasher, filters);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_backdrop_filter(
+                list, table, videos, under, bounds, radii, filters, viewport, scale, ctx,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of a `mix-blend-mode` group against intersecting prior commands.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn blended(
+        &mut self,
+        list: &DisplayList,
+        (under, mode, group): (&[Command], BlendMode, &[Command]),
+        viewport: Rect,
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let full = effects_bake::commands_bounds(group);
+        let anchor = full.map_or([0., 0.], |b| [b.x, b.y]);
+        let (dev_shift, shift) = anchor_shift(anchor, scale);
+        let mut hasher = self.effect_hasher(list, scale, 5, group, shift);
+        hash_commands(
+            &mut hasher,
+            list,
+            &self.table,
+            &self.videos,
+            under,
+            shift,
+            scale,
+        );
+        (mode as u8).hash(&mut hasher);
+        if let Some(bounds) = full {
+            hash_viewport_if_clipped(&mut hasher, viewport, bounds, shift, scale);
+        } else {
+            hash_rect_shifted(&mut hasher, viewport, shift, scale);
+        }
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_blend(
+                list, table, videos, under, mode, group, viewport, scale, ctx,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of a `background-clip: text` group.
+    pub(crate) fn text_clipped(
+        &mut self,
+        list: &DisplayList,
+        (plan, group): (&Arc<TextClipPlan>, &[Command]),
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        let (dev_shift, shift) = anchor_shift([plan.bounds.x, plan.bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 6, group, shift);
+        hash_rect_shifted(&mut hasher, plan.bounds, shift, scale);
+        hash_commands(
+            &mut hasher,
+            list,
+            &self.table,
+            &self.videos,
+            &plan.fills,
+            shift,
+            scale,
+        );
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_text_clip(list, table, videos, plan, group, scale, ctx)
+        })
+    }
+
+    /// Cached offscreen bake of a single elliptical `border-radius: rx / ry` fill.
+    pub(crate) fn elliptical_fill(
+        &mut self,
+        list: &DisplayList,
+        (bounds, radii_x, radii_y, paint): (Rect, [f32; 4], [f32; 4], &Paint),
+        scale: f32,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 7, &[], shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        radii_x.map(f32::to_bits).hash(&mut hasher);
+        radii_y.map(f32::to_bits).hash(&mut hasher);
+        hash_paint(&mut hasher, list, &self.table, paint);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, _| {
+            effects_bake::bake_elliptical_fill(
+                list, table, videos, bounds, radii_x, radii_y, paint, scale,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of a rounded clip group (`overflow: hidden` with `border-radius`).
+    pub(crate) fn rounded_clipped(
+        &mut self,
+        list: &DisplayList,
+        (bounds, radii, group): (Rect, [f32; 4], &[Command]),
+        viewport: Rect,
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 8, group, shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        radii.map(f32::to_bits).hash(&mut hasher);
+        hash_viewport_if_clipped(&mut hasher, viewport, bounds, shift, scale);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_rounded_clip(
+                list, table, videos, bounds, radii, group, viewport, scale, ctx,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of an isolated group-opacity compositing scope.
+    pub(crate) fn opacity_group(
+        &mut self,
+        list: &DisplayList,
+        (alpha, group): (f32, &[Command]),
+        viewport: Rect,
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let full = effects_bake::commands_bounds(group);
+        let anchor = full.map_or([0., 0.], |b| [b.x, b.y]);
+        let (dev_shift, shift) = anchor_shift(anchor, scale);
+        let mut hasher = self.effect_hasher(list, scale, 9, group, shift);
+        alpha.to_bits().hash(&mut hasher);
+        if let Some(bounds) = full {
+            hash_viewport_if_clipped(&mut hasher, viewport, bounds, shift, scale);
+        } else {
+            hash_rect_shifted(&mut hasher, viewport, shift, scale);
+        }
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_opacity_group(
+                list, table, videos, alpha, group, viewport, scale, ctx,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of a complex styled border.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn styled_border(
+        &mut self,
+        list: &DisplayList,
+        bounds: Rect,
+        radii: [f32; 4],
+        widths: [f32; 4],
+        colors: [Rgba; 4],
+        styles: [BorderLine; 4],
+        scale: f32,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 10, &[], shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        radii.map(f32::to_bits).hash(&mut hasher);
+        widths.map(f32::to_bits).hash(&mut hasher);
+        colors.map(|c| c.map(f32::to_bits)).hash(&mut hasher);
+        styles.map(|s| s as u8).hash(&mut hasher);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, _| {
+            effects_bake::bake_styled_border(
+                list, table, videos, bounds, radii, widths, colors, styles, scale,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of a 9-slice `border-image`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn border_image(
+        &mut self,
+        list: &DisplayList,
+        bounds: Rect,
+        widths: [f32; 4],
+        paint: &Paint,
+        slice: [f32; 4],
+        fill_center: bool,
+        scale: f32,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 11, &[], shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        widths.map(f32::to_bits).hash(&mut hasher);
+        slice.map(f32::to_bits).hash(&mut hasher);
+        fill_center.hash(&mut hasher);
+        hash_paint(&mut hasher, list, &self.table, paint);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, _| {
+            effects_bake::bake_border_image(
+                list,
+                table,
+                videos,
+                bounds,
+                widths,
+                paint,
+                slice,
+                fill_center,
+                scale,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of an outer drop shadow with interior cutout.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shadow_cutout(
+        &mut self,
+        list: &DisplayList,
+        bounds: Rect,
+        radii: [f32; 4],
+        (offset, blur, spread, color): ([f32; 2], f32, f32, Rgba),
+        viewport: Rect,
+        scale: f32,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let reach = blur.max(0.).ceil() + 2.;
+        let shape = Rect::new(
+            bounds.x + offset[0] - spread - reach,
+            bounds.y + offset[1] - spread - reach,
+            bounds.width + 2. * (spread + reach),
+            bounds.height + 2. * (spread + reach),
+        );
+        let mut hasher = self.effect_hasher(list, scale, 12, &[], shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        radii.map(f32::to_bits).hash(&mut hasher);
+        offset.map(f32::to_bits).hash(&mut hasher);
+        (blur.to_bits(), spread.to_bits()).hash(&mut hasher);
+        color.map(f32::to_bits).hash(&mut hasher);
+        hash_viewport_if_clipped(&mut hasher, viewport, shape, shift, scale);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, _| {
+            effects_bake::bake_shadow_cutout(
+                list, table, videos, bounds, radii, offset, blur, spread, color, viewport, scale,
+            )
+        })
+    }
+
+    fn effect_hasher(
+        &self,
+        list: &DisplayList,
+        scale: f32,
+        tag: u8,
+        commands: &[Command],
+        shift: [f32; 2],
+    ) -> std::collections::hash_map::DefaultHasher {
+        use std::hash::Hash;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (tag, scale.to_bits()).hash(&mut hasher);
+        hash_commands(
+            &mut hasher,
+            list,
+            &self.table,
+            &self.videos,
+            commands,
+            shift,
+            scale,
+        );
+        hasher
+    }
+
+    fn bake_cached_shifted(
+        &mut self,
+        key: u64,
+        dev_shift: [i32; 2],
+        make: impl FnOnce(
+            &ImageTable,
+            &VideoFrameTable,
+            &mut GlyphRasterizer,
+        ) -> Option<crate::masked::Baked>,
+    ) -> Option<Baked> {
+        let table = &self.table;
+        let videos = &self.videos;
+        let glyphs = &mut self.glyphs;
         let made = self.by_mask.entry(key).or_insert_with(|| {
-            let baked = crate::masked::bake(list, &self.table, &self.videos, group, mask, scale)
-                .and_then(|baked| {
-                    let (width, height) = (baked.pixmap.width(), baked.pixmap.height());
-                    let mut bytes = baked.pixmap.take();
-                    // Premultiplied RGBA to the straight-alpha BGRA of GPUI's sprites.
-                    verve_dom::canvas::unpremultiply(&mut bytes);
-                    for pixel in bytes.chunks_exact_mut(4) {
-                        pixel.swap(0, 2);
-                    }
-                    let image = image::RgbaImage::from_raw(width, height, bytes)?;
-                    Some(Baked {
-                        image: Arc::new(RenderImage::new(vec![image::Frame::new(image)])),
-                        x: baked.x,
-                        y: baked.y,
-                    })
+            let baked = make(table, videos, glyphs)
+                .and_then(pixmap_to_baked)
+                .map(|mut b| {
+                    b.x -= dev_shift[0];
+                    b.y -= dev_shift[1];
+                    b
                 });
-            (baked, false)
+            BakedEntry {
+                baked,
+                drawn: false,
+                idle: 0,
+            }
         });
-        made.1 = true;
-        made.0.clone()
+        made.drawn = true;
+        made.idle = 0;
+        made.baked.as_ref().map(|b| Baked {
+            image: Arc::clone(&b.image),
+            x: b.x + dev_shift[0],
+            y: b.y + dev_shift[1],
+        })
     }
 
     /// The pictures the page has decoded, as of now.
@@ -237,9 +644,11 @@ impl Pictures {
             .find(|spec| spec.key == key)
             .map(|spec| Arc::clone(&spec.source))
             .or_else(|| self.table.vector(key).cloned())?;
-        let width = pixels[0].round().clamp(1., MOST_SIDE as f32) as u32;
-        let height = pixels[1].round().clamp(1., MOST_SIDE as f32) as u32;
-        if u64::from(width) * u64::from(height) > MOST_PIXELS {
+        let (width, height) = crate::screenshot::clamp_svg_raster_size(pixels[0], pixels[1]);
+        if width > MOST_SIDE
+            || height > MOST_SIDE
+            || u64::from(width) * u64::from(height) > MOST_PIXELS
+        {
             return None;
         }
         // One size of a drawing at a time: the others were for a size it no longer has.
@@ -317,13 +726,37 @@ impl Pictures {
     /// The frame was drawn: the pictures it did not draw are given up.
     pub(crate) fn end_frame(&mut self) {
         let retired = &mut self.retired;
-        self.by_mask.retain(|_, (baked, drawn)| {
-            let keep = std::mem::take(drawn);
-            if !keep && let Some(baked) = baked.take() {
+        self.by_mask.retain(|_, entry| {
+            if std::mem::take(&mut entry.drawn) {
+                entry.idle = 0;
+                return true;
+            }
+            if entry.baked.is_none() {
+                return false;
+            }
+            entry.idle = entry.idle.saturating_add(1);
+            true
+        });
+        let mut idle_masks: Vec<(u64, u32, usize)> = self
+            .by_mask
+            .iter()
+            .filter(|(_, entry)| entry.idle > 0)
+            .map(|(key, entry)| {
+                let bytes = entry.baked.as_ref().map_or(0, |b| bytes_of(&b.image));
+                (*key, entry.idle, bytes)
+            })
+            .collect();
+        idle_masks.sort_by_key(|(_, idle, _)| *idle);
+        let mut held_masks = 0;
+        for (key, _, bytes) in idle_masks {
+            held_masks += bytes;
+            if held_masks > IDLE_BYTES
+                && let Some(entry) = self.by_mask.remove(&key)
+                && let Some(baked) = entry.baked
+            {
                 retired.push(baked.image);
             }
-            keep
-        });
+        }
         self.by_gradient
             .retain(|_, picture| picture.keep(retired, 0));
         // A drawing of a size or a text that a frame did not draw is no use to the next.
@@ -412,8 +845,8 @@ impl Pictures {
         for (_, (_, mut picture)) in self.by_video.drain() {
             picture.give_up(&mut self.retired);
         }
-        for (_, (baked, _)) in self.by_mask.drain() {
-            if let Some(baked) = baked {
+        for (_, entry) in self.by_mask.drain() {
+            if let Some(baked) = entry.baked {
                 self.retired.push(baked.image);
             }
         }
@@ -428,7 +861,48 @@ impl Pictures {
             let _ = window.drop_image(image);
         }
         self.retired.shrink_to_fit();
+        crate::screenshot::clear_vector_cache();
     }
+}
+
+fn pixmap_to_baked(baked: crate::masked::Baked) -> Option<Baked> {
+    let (width, height) = (baked.pixmap.width(), baked.pixmap.height());
+    let mut bytes = baked.pixmap.take();
+    // Premultiplied RGBA to the straight-alpha BGRA of GPUI's sprites.
+    verve_dom::canvas::unpremultiply(&mut bytes);
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let image = image::RgbaImage::from_raw(width, height, bytes)?;
+    Some(Baked {
+        image: Arc::new(RenderImage::new(vec![image::Frame::new(image)])),
+        x: baked.x,
+        y: baked.y,
+    })
+}
+
+/// Computes the integer device-pixel shift `(sx, sy)` and corresponding logical shift `(dx, dy)`
+/// so coordinates normalize to `[0, 1/scale)` while preserving subpixel alignment.
+fn anchor_shift(anchor: [f32; 2], scale: f32) -> ([i32; 2], [f32; 2]) {
+    let sx = (anchor[0] * scale).floor() as i32;
+    let sy = (anchor[1] * scale).floor() as i32;
+    ([sx, sy], [sx as f32 / scale, sy as f32 / scale])
+}
+
+fn expand_rect(rect: Rect, margin: f32) -> Rect {
+    Rect::new(
+        rect.x - margin,
+        rect.y - margin,
+        rect.width + 2. * margin,
+        rect.height + 2. * margin,
+    )
+}
+
+fn rect_contains(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.width <= outer.x + outer.width
+        && inner.y + inner.height <= outer.y + outer.height
 }
 
 impl Picture {
@@ -550,269 +1024,4 @@ fn fade(plain: &RenderImage, opacity: f32) -> Option<RenderImage> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use verve_layout::{ColorStop, Gradient, LinearDirection};
-
-    fn spec() -> RasterSpec {
-        let stop = |color| ColorStop {
-            color,
-            position: None,
-        };
-        RasterSpec {
-            key: ImageKey(1 << 63),
-            gradient: Gradient::Linear {
-                direction: LinearDirection::Angle(90.),
-                stops: vec![stop([1., 0., 0., 0.5]), stop([0., 0., 1., 0.5])],
-                repeating: false,
-            },
-            size: [4., 2.],
-        }
-    }
-
-    fn bytes(picture: &RenderImage) -> Vec<u8> {
-        picture.as_bytes(0).expect("pixels").to_vec()
-    }
-
-    #[test]
-    fn a_translucent_gradient_is_straight_alpha_and_fading_scales_only_alpha() {
-        let mut pictures = Pictures::default();
-        let plain = pictures.get(&spec(), 1., 1.).expect("a picture");
-        let first = bytes(&plain)[..4].to_vec();
-        // BGRA of a half-transparent, almost red pixel: its color is not darkened by its alpha.
-        assert!(first[2] > 200 && first[0] < 60, "{first:?}");
-        assert!((120..=135).contains(&first[3]), "{first:?}");
-        let faded = pictures.get(&spec(), 1., 0.5).expect("a picture");
-        let second = bytes(&faded)[..4].to_vec();
-        assert_eq!(second[..3], first[..3]);
-        assert_eq!(
-            u32::from(second[3]),
-            (f32::from(first[3]) * 0.5).round() as u32
-        );
-    }
-
-    fn table_of(color: u8) -> Arc<ImageTable> {
-        let bytes: Arc<[u8]> = Arc::from(vec![color, 0, 0, 255]);
-        let frames = ImageFrames {
-            width: 1,
-            height: 1,
-            frames: vec![(bytes, std::time::Duration::ZERO)],
-            loops: 1,
-        };
-        Arc::new(ImageTable::new([(ImageKey(3), Arc::new(frames))].into()))
-    }
-
-    #[test]
-    fn a_page_picture_is_made_once_remade_when_replaced_and_given_up_when_not_drawn() {
-        let mut pictures = Pictures::default();
-        assert!(pictures.image(ImageKey(3), 1.).is_none());
-        pictures.set_table(table_of(1));
-        let first = pictures.image(ImageKey(3), 1.).expect("a picture");
-        let again = pictures.image(ImageKey(3), 1.).expect("a picture");
-        assert!(Arc::ptr_eq(&first, &again));
-        assert_eq!(first.frame_count(), 1);
-        // The table replaced the picture: the old one is given up, the new one is made.
-        pictures.set_table(table_of(2));
-        let next = pictures.image(ImageKey(3), 1.).expect("a picture");
-        assert!(!Arc::ptr_eq(&first, &next));
-        assert_eq!(pictures.take_retired().len(), 1);
-        pictures.end_frame();
-        // Drawn once more within the grace period it is the same picture.
-        assert!(Arc::ptr_eq(
-            &next,
-            &pictures.image(ImageKey(3), 1.).unwrap()
-        ));
-        // Not drawn for a long while, it is kept while the table holds it and what is not drawn
-        // fits the budget,
-        for _ in 0..1000 {
-            pictures.end_frame();
-        }
-        assert!(pictures.take_retired().is_empty());
-        assert_eq!(pictures.by_page.len(), 1);
-        // and is given up at once when the renderer lets go of it (it is out of the table).
-        pictures.set_table(Arc::new(ImageTable::default()));
-        assert!(pictures.by_page.is_empty());
-        assert_eq!(pictures.take_retired().len(), 1);
-        // Pictures not drawn that do not fit the budget: the least recently drawn goes first.
-        // Each 2048x1280 BGRA image is 10 MiB: one fits within `IDLE_BYTES` (16 MiB), two do not.
-        let big = |_| {
-            Arc::new(ImageFrames {
-                width: 2048,
-                height: 1280,
-                frames: vec![(
-                    Arc::from(vec![0u8; 2048 * 1280 * 4]),
-                    std::time::Duration::ZERO,
-                )],
-                loops: 1,
-            })
-        };
-        pictures.set_table(Arc::new(ImageTable::new(
-            [(ImageKey(4), big(4)), (ImageKey(5), big(5))].into(),
-        )));
-        pictures.image(ImageKey(4), 1.).expect("a picture");
-        pictures.end_frame();
-        pictures.image(ImageKey(5), 1.).expect("a picture");
-        pictures.end_frame();
-        pictures.end_frame();
-        assert!(
-            !pictures.by_page.contains_key(&ImageKey(4)),
-            "the older goes first"
-        );
-        assert!(pictures.by_page.contains_key(&ImageKey(5)));
-    }
-
-    #[test]
-    fn a_faded_copy_is_kept_for_one_opacity_and_a_picture_not_drawn_is_given_up() {
-        let mut pictures = Pictures::default();
-        let a = pictures.get(&spec(), 1., 0.5).expect("a picture");
-        let b = pictures.get(&spec(), 1., 0.5).expect("a picture");
-        assert!(Arc::ptr_eq(&a, &b));
-        let c = pictures.get(&spec(), 1., 0.25).expect("a picture");
-        assert!(!Arc::ptr_eq(&a, &c));
-        // The copy for 0.5 is given up at once (a frame later it reaches the atlas).
-        assert_eq!(pictures.take_retired().len(), 1);
-        // A frame that draws nothing gives up the picture and its copy.
-        pictures.end_frame();
-        pictures.end_frame();
-        assert_eq!(pictures.take_retired().len(), 2);
-        assert!(pictures.by_gradient.is_empty());
-    }
-
-    #[test]
-    fn a_newer_generation_of_a_canvas_gives_up_the_older_at_once() {
-        let mut pictures = Pictures::default();
-        let surface = |color: u8| ImageFrames {
-            width: 1,
-            height: 1,
-            frames: vec![(Arc::from(vec![color, 0, 0, 255]), std::time::Duration::ZERO)],
-            loops: 1,
-        };
-        let (first, next) = (
-            verve_layout::canvas_key(9, 1),
-            verve_layout::canvas_key(9, 2),
-        );
-        let table =
-            |key, color| Arc::new(ImageTable::new([(key, Arc::new(surface(color)))].into()));
-        pictures.set_table(table(first, 1));
-        let old = pictures.image(first, 1.).expect("a surface");
-        pictures.set_table(table(next, 2));
-        let new = pictures.image(next, 1.).expect("a surface");
-        assert!(!Arc::ptr_eq(&old, &new));
-        // Not after a grace period of 300 frames: when the newer one is first drawn.
-        assert_eq!(pictures.take_retired().len(), 1);
-        assert_eq!(pictures.by_page.len(), 1);
-    }
-
-    #[test]
-    fn a_drawing_is_rasterised_for_the_size_asked_and_again_for_another() {
-        let mut pictures = Pictures::default();
-        let key = ImageKey(11);
-        let source: Arc<[u8]> = Arc::from(
-            &br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><rect width="4" height="2" fill="red"/></svg>"#[..],
-        );
-        let spec = [VectorSpec { key, source }];
-        let small = pictures.page(key, 1., &spec, [8., 4.]).expect("a picture");
-        assert_eq!(small.size(0).width.0, 8);
-        let again = pictures.page(key, 1., &spec, [8., 4.]).expect("a picture");
-        assert!(Arc::ptr_eq(&small, &again));
-        // Drawn at the size it is shown at, not stretched from the first.
-        let large = pictures.page(key, 1., &spec, [16., 8.]).expect("a picture");
-        assert_eq!((large.size(0).width.0, large.size(0).height.0), (16, 8));
-        // Red and opaque, as BGRA.
-        assert_eq!(&large.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
-        // One size at a time: the 8x4 one was given up when the 16x8 one was drawn.
-        assert_eq!(pictures.take_retired().len(), 1);
-        assert_eq!(pictures.by_vector.len(), 1);
-    }
-
-    #[test]
-    fn video_frames_replace_old_textures_immediately_without_leaking() {
-        let mut pictures = Pictures::default();
-        let frame_table = |seq: u64, b: u8| {
-            let frame = Arc::new(VideoFrame {
-                seq,
-                width: 2,
-                height: 2,
-                pixels: Arc::from([b, 0, 0, 255].repeat(4)),
-            });
-            Arc::new(VideoFrameTable::new([(7, frame)].into()))
-        };
-        assert!(pictures.set_videos(frame_table(1, 10)));
-        assert!(!pictures.set_videos(frame_table(1, 10)));
-        let first = pictures.video(7, 1.).expect("frame 1");
-        let again = pictures.video(7, 1.).expect("frame 1 cached");
-        assert!(Arc::ptr_eq(&first, &again));
-        assert!(pictures.take_retired().is_empty());
-
-        // New sequence number immediately retires the previous frame texture.
-        assert!(pictures.set_videos(frame_table(2, 20)));
-        assert_eq!(pictures.take_retired().len(), 1);
-        let second = pictures.video(7, 1.).expect("frame 2");
-        assert!(!Arc::ptr_eq(&first, &second));
-        assert_eq!(&bytes(&second)[..4], &[20, 0, 0, 255]);
-
-        // Removing the node from the table retires its texture immediately.
-        assert!(pictures.set_videos(Arc::new(VideoFrameTable::default())));
-        assert_eq!(pictures.take_retired().len(), 1);
-        assert!(pictures.by_video.is_empty());
-    }
-
-    #[test]
-    fn a_mask_without_video_is_kept_while_frames_change_and_one_with_video_is_remade() {
-        let mut pictures = Pictures::default();
-        let list = DisplayList::default();
-        let rect = Rect::new(0., 0., 4., 4.);
-        let mask = MaskPlan {
-            bounds: rect,
-            layers: Vec::new(),
-            clip_shape: None,
-        };
-        let fill = vec![Command {
-            clip: None,
-            shape: crate::plan::Shape::Fill {
-                bounds: rect,
-                radii: [0.; 4],
-                paint: crate::plan::Paint::Solid([1., 0., 0., 1.]),
-            },
-        }];
-        let video = vec![Command {
-            clip: None,
-            shape: crate::plan::Shape::Video {
-                bounds: rect,
-                visible: rect,
-                radii: [0.; 4],
-                node: 7,
-                alpha: 1.,
-            },
-        }];
-        let frames = |seq: u64| {
-            let frame = Arc::new(VideoFrame {
-                seq,
-                width: 2,
-                height: 2,
-                pixels: Arc::from([0u8, 0, 0, 255].repeat(4)),
-            });
-            Arc::new(VideoFrameTable::new([(7, frame)].into()))
-        };
-
-        pictures.set_videos(frames(1));
-        let _ = pictures.masked(&list, (&mask, &fill), 1.);
-        let _ = pictures.masked(&list, (&mask, &video), 1.);
-        assert_eq!(pictures.by_mask.len(), 2);
-
-        // The next frame: the group without video keeps its bake, the video's is made again.
-        pictures.set_videos(frames(2));
-        let _ = pictures.masked(&list, (&mask, &fill), 1.);
-        assert_eq!(
-            pictures.by_mask.len(),
-            2,
-            "no new bake for the group without video"
-        );
-        let _ = pictures.masked(&list, (&mask, &video), 1.);
-        assert_eq!(
-            pictures.by_mask.len(),
-            3,
-            "the video's group shows the new frame"
-        );
-    }
-}
+mod tests;

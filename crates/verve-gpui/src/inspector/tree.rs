@@ -311,14 +311,14 @@ fn describe(dom: &Dom, node: NodeId) -> (RowKind, String) {
             if let Some(id) = data.attr("id").filter(|id| !id.is_empty()) {
                 text.push_str(&format!(" id=\"{}\"", short(id)));
             }
-            if !data.classes.is_empty() {
-                text.push_str(&format!(" class=\"{}\"", short(&data.classes.join(" "))));
+            if !data.classes().is_empty() {
+                text.push_str(&format!(" class=\"{}\"", short(&data.classes_joined())));
             }
             // The classes are kept apart from the attributes, and written once above.
             let others = data
-                .attrs
+                .attrs()
                 .iter()
-                .filter(|(name, _)| name != "id" && name != "class");
+                .filter(|(name, _)| !matches!(name.as_ref(), "id" | "class"));
             for (name, value) in others {
                 text.push_str(&format!(" {name}=\"{}\"", short(value)));
             }

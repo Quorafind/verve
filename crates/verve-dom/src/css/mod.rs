@@ -213,6 +213,22 @@ mod tests {
         assert!(!supports::evaluate("(display: grid) and (foo: bar)"));
         assert!(supports::evaluate("selector(:has(> a))"));
         assert!(!supports::evaluate("(display: subgrid)"));
+        assert!(supports::evaluate("(grid-template-columns: subgrid)"));
+        assert!(!supports::evaluate("(grid-template-columns: masonry)"));
+        assert!(supports::evaluate("(top: anchor(bottom))"));
+        assert!(!supports::evaluate("(width: anchor-size(width))"));
+        assert!(supports::evaluate("(animation-timeline: scroll())"));
+        assert!(!supports::evaluate("(animation-timeline: view())"));
+        assert!(supports::evaluate("(-webkit-background-clip: text)"));
+        assert!(supports::evaluate("(color: oklch(0.6 0.2 30))"));
+        assert!(!supports::evaluate("(color: not-a-color)"));
+        assert!(supports::evaluate("(opacity: 0.5)"));
+        assert!(supports::evaluate("(opacity: 50%)"));
+        assert!(!supports::evaluate("(opacity: bogus)"));
+        assert!(supports::evaluate("(mix-blend-mode: multiply)"));
+        assert!(!supports::evaluate("(mix-blend-mode: bogus)"));
+        assert!(supports::evaluate("(z-index: 10)"));
+        assert!(!supports::evaluate("(z-index: 1.5)"));
 
         let mut dom = Dom::new();
         let parent = dom.create_element("div");

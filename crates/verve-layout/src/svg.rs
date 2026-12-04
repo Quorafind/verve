@@ -6,15 +6,15 @@
 //! The same tree gives the boxes of the elements inside, which `getBBox` and
 //! `getBoundingClientRect` answer.
 
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use resvg::{tiny_skia, usvg};
 use verve_dom::dom::Namespace;
 use verve_dom::html::qualified_name;
-use verve_dom::{NodeId, NodeKind, Rect, Snapshot};
+use verve_dom::{Changes, NodeId, NodeKind, Rect, Snapshot};
 
 use crate::display_list::ImageKey;
 use crate::images::KIND_BITS;
@@ -33,7 +33,9 @@ const PROPERTIES: &[&str] = &[
     "dominant-baseline",
     "clip-path",
     "mask",
+    "mask-type",
     "filter",
+    "vector-effect",
 ];
 
 /// What the layout applies to the picture of the `<svg>` box, so that it is not applied again
@@ -89,6 +91,8 @@ pub(crate) struct Written {
     refs: Vec<String>,
     /// Elements are being copied in from outside the drawing: they get no ids of their own.
     in_defs: bool,
+    /// Whether any `<use>` / gradient / pattern copied targets from outside this `<svg>` subtree.
+    pub has_external_refs: bool,
 }
 
 /// Whether `node` is the outermost `<svg>` of a drawing: the element that is a box of its own.
@@ -120,6 +124,7 @@ pub(crate) fn write(snapshot: &Snapshot, root: NodeId, size: [f32; 2]) -> Writte
         made: 0,
         refs: Vec::new(),
         in_defs: false,
+        has_external_refs: false,
     };
     // A `<use>` that points outside the drawing (an icon sprite in a hidden `<svg>`) draws what
     // it points at: the targets are copied in after the content, in a `<defs>`, and so are the
@@ -137,6 +142,7 @@ pub(crate) fn write(snapshot: &Snapshot, root: NodeId, size: [f32; 2]) -> Writte
         if out.ids.contains_key(&target) || !done.insert(target.clone()) {
             continue;
         }
+        out.has_external_refs = true;
         if let Some(node) = find_id(snapshot, &target) {
             let before = std::mem::take(&mut out.text);
             element(snapshot, node, None, &mut out);
@@ -199,7 +205,7 @@ fn element(snapshot: &Snapshot, id: NodeId, size: Option<[f32; 2]>, out: &mut Wr
     match &node.kind {
         NodeKind::Text(text) => escape(text, &mut out.text),
         NodeKind::Element(tag) => {
-            if matches!(tag.as_str(), "style" | "script" | "foreignobject") {
+            if matches!(tag.as_ref(), "style" | "script" | "foreignobject") {
                 return;
             }
             let name = qualified_name(dom, id, false);
@@ -435,14 +441,26 @@ pub(crate) struct Boxes {
 /// The boxes inside drawings, worked out once for each text: its key and the box of each id.
 pub(crate) type Cache = HashMap<ImageKey, Arc<HashMap<String, Boxes>>>;
 
+/// Cross-layout cache of serialized inline `<svg>` drawings, keyed by root DOM node.
+pub(crate) type DrawingCache = HashMap<NodeId, CachedDrawing>;
+
+/// One cached serialized inline `<svg>` reused across layouts while its subtree, inherited SVG
+/// styles, external references, and untransformed content size remain unchanged.
+pub(crate) struct CachedDrawing {
+    size: [u32; 2],
+    has_external_refs: bool,
+    drawing: Drawing,
+}
+
 /// One inline `<svg>` laid out.
+#[derive(Clone)]
 pub(crate) struct Drawing {
     pub key: ImageKey,
     pub source: Arc<[u8]>,
     /// The boxes of the elements inside, relative to the top left of the content box.
-    pub boxes: Vec<(NodeId, Rect)>,
+    pub boxes: Arc<[(NodeId, Rect)]>,
     /// What `getBBox` answers for each of them, and for the drawing itself.
-    pub bboxes: Vec<(NodeId, Rect)>,
+    pub bboxes: Arc<[(NodeId, Rect)]>,
 }
 
 /// The content box of box `index` when its border box is `rect`.
@@ -461,23 +479,255 @@ pub(crate) fn content_box(rect: Rect, laid: &Laid, index: usize) -> Rect {
 /// are not reparsed by usvg when toggled while keeping cache growth bounded.
 const MAX_CACHE: usize = 1024;
 
-/// The inline SVGs of the page, by box, written at the size they are laid out. `cache` holds
-/// previously measured drawings across layouts (bounded by [`MAX_CACHE`]).
+/// Invalidates entries in `prior` whose `<svg>` subtree, relevant root styles, inherited ancestor
+/// SVG styles, or external `#id` references changed between `old` and `new`.
+pub(crate) fn invalidate_drawings(
+    prior: &mut DrawingCache,
+    old: &Snapshot,
+    new: &Snapshot,
+    changes: &Changes,
+) {
+    if prior.is_empty() {
+        return;
+    }
+    if changes.restyled_all || old.base_url != new.base_url {
+        prior.clear();
+        return;
+    }
+    let mut ext_id_changed = false;
+    for &id in changes.removed.iter().chain(&changes.nodes) {
+        if node_touched_svg_id(old, new, id) {
+            ext_id_changed = true;
+        }
+        invalidate_svg_node(prior, old, new, id, false, &mut ext_id_changed);
+    }
+    let mut dirty_ancestors: HashSet<NodeId> = HashSet::new();
+    for &id in &changes.restyled {
+        if !invalidate_svg_node(prior, old, new, id, true, &mut ext_id_changed)
+            && inherited_style_changed(old, new, id)
+        {
+            dirty_ancestors.insert(id);
+        }
+    }
+    if ext_id_changed {
+        prior.retain(|_, cached| !cached.has_external_refs);
+    }
+    if !dirty_ancestors.is_empty() {
+        prior.retain(|&svg_root, _| {
+            let mut at = new.dom.parent(svg_root);
+            while let Some(cur) = at {
+                if dirty_ancestors.contains(&cur) {
+                    return false;
+                }
+                at = new.dom.parent(cur);
+            }
+            true
+        });
+    }
+}
+
+fn node_touched_svg_id(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
+    let (old_node, new_node) = (old.dom.get(id), new.dom.get(id));
+    if old_node.and_then(|n| n.attr("id")) != new_node.and_then(|n| n.attr("id"))
+        || ((old_node.is_none() || new_node.is_none())
+            && (subtree_has_svg_id(old, id) || subtree_has_svg_id(new, id)))
+    {
+        return true;
+    }
+    let (Some(before), Some(after)) = (old_node, new_node) else {
+        return false;
+    };
+    if before.children() == after.children() {
+        return false;
+    }
+    after
+        .children()
+        .iter()
+        .any(|c| !before.children().contains(c) && subtree_has_svg_id(new, *c))
+        || before
+            .children()
+            .iter()
+            .any(|c| !after.children().contains(c) && subtree_has_svg_id(old, *c))
+}
+
+fn invalidate_svg_node(
+    prior: &mut DrawingCache,
+    old: &Snapshot,
+    new: &Snapshot,
+    id: NodeId,
+    style_only: bool,
+    ext_id_changed: &mut bool,
+) -> bool {
+    let old_svg = old
+        .dom
+        .get(id)
+        .is_some_and(|n| n.namespace == Namespace::Svg);
+    let new_svg = new
+        .dom
+        .get(id)
+        .is_some_and(|n| n.namespace == Namespace::Svg);
+    if !old_svg && !new_svg {
+        return false;
+    }
+    if is_root(old, id) && is_root(new, id) {
+        let changed = if style_only {
+            svg_root_style_changed(old, new, id)
+        } else {
+            !same_svg_root_dom(old, new, id)
+        };
+        if changed {
+            prior.remove(&id);
+        }
+    } else {
+        if let Some(root) = svg_root_of(old, id) {
+            prior.remove(&root);
+        }
+        if let Some(root) = svg_root_of(new, id) {
+            prior.remove(&root);
+        }
+        if has_identified_svg_ancestor(old, id) || has_identified_svg_ancestor(new, id) {
+            *ext_id_changed = true;
+        }
+    }
+    true
+}
+
+fn svg_root_of(snapshot: &Snapshot, id: NodeId) -> Option<NodeId> {
+    let mut at = Some(id);
+    let mut root = None;
+    while let Some(cur) = at {
+        let node = snapshot.dom.get(cur)?;
+        if node.namespace != Namespace::Svg {
+            break;
+        }
+        if node.tag() == Some("svg") {
+            root = Some(cur);
+        }
+        at = node.parent();
+    }
+    root
+}
+
+fn has_identified_svg_ancestor(snapshot: &Snapshot, id: NodeId) -> bool {
+    let mut at = Some(id);
+    while let Some(cur) = at {
+        let Some(node) = snapshot.dom.get(cur) else {
+            break;
+        };
+        if node.namespace == Namespace::Svg && node.attr("id").is_some() {
+            return true;
+        }
+        at = node.parent();
+    }
+    false
+}
+
+fn subtree_has_svg_id(snapshot: &Snapshot, id: NodeId) -> bool {
+    let mut stack = vec![id];
+    while let Some(cur) = stack.pop() {
+        let Some(node) = snapshot.dom.get(cur) else {
+            continue;
+        };
+        if node.namespace == Namespace::Svg && node.attr("id").is_some() {
+            return true;
+        }
+        stack.extend(node.children().iter().copied());
+    }
+    false
+}
+
+/// Whether the non-CSS attributes and child list of an `<svg>` root are identical for serialization.
+/// Changes to `style`, `class`, `width`, or `height` on the root are handled via computed style
+/// and `paint_rect` size checks, so animating `style="transform: ..."` reuses the cached drawing.
+fn same_svg_root_dom(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
+    let (Some(before), Some(after)) = (old.dom.get(id), new.dom.get(id)) else {
+        return false;
+    };
+    if old.dom.flat_children(id) != new.dom.flat_children(id) {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (before.element_data(), after.element_data())
+        && Arc::ptr_eq(a, b)
+    {
+        return true;
+    }
+    fn relevant(attrs: &[(Arc<str>, Box<str>)]) -> impl Iterator<Item = &(Arc<str>, Box<str>)> {
+        attrs.iter().filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("style")
+                && !k.eq_ignore_ascii_case("class")
+                && !k.eq_ignore_ascii_case("width")
+                && !k.eq_ignore_ascii_case("height")
+        })
+    }
+    relevant(before.attrs()).eq(relevant(after.attrs()))
+}
+
+fn svg_root_style_changed(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
+    let (a, b) = (old.styles.style(id), new.styles.style(id));
+    if let (Some(a), Some(b)) = (a, b)
+        && std::ptr::eq(a, b)
+    {
+        return false;
+    }
+    for &prop in PROPERTIES {
+        if !ROOT_SKIPS.contains(&prop) && old.style(id, prop) != new.style(id, prop) {
+            return true;
+        }
+    }
+    for &prop in INHERITED {
+        if old.style(id, prop) != new.style(id, prop) {
+            return true;
+        }
+    }
+    (old.style(id, "display") == Some("none")) != (new.style(id, "display") == Some("none"))
+}
+
+fn inherited_style_changed(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
+    let (a, b) = (old.styles.style(id), new.styles.style(id));
+    if let (Some(a), Some(b)) = (a, b)
+        && std::ptr::eq(a, b)
+    {
+        return false;
+    }
+    INHERITED
+        .iter()
+        .any(|&prop| old.style(id, prop) != new.style(id, prop))
+}
+
+/// The inline SVGs of the page, by box, written at their untransformed layout content size
+/// (`placed.paint_rect`). `cache` holds previously measured drawings by XML hash, and `prior`
+/// reuses serialized drawings across layouts for unchanged `<svg>` roots.
 pub(crate) fn drawings(
     snapshot: &Snapshot,
     tree: &BoxTree,
     laid: &Laid,
     placed: &Placed,
     cache: &mut Cache,
+    prior: &mut DrawingCache,
 ) -> HashMap<usize, Drawing> {
     let mut out = HashMap::new();
     let mut kept = Cache::new();
+    let mut live_roots = HashSet::new();
     for (index, found) in tree.boxes.iter().enumerate() {
         if found.anonymous || !is_root(snapshot, found.node) {
             continue;
         }
-        let content = content_box(placed.rect[index], laid, index);
+        // Use the untransformed layout content box (`paint_rect`) rather than `placed.rect` so CSS
+        // `transform: scale(...)` animations keep the SVG key stable and never inflate raster size
+        // to tens of thousands of pixels (the transform is applied by `PushTransform` at paint time).
+        let content = content_box(placed.paint_rect[index], laid, index);
         if content.width <= 0. || content.height <= 0. {
+            continue;
+        }
+        let size_key = [content.width.to_bits(), content.height.to_bits()];
+        live_roots.insert(found.node);
+        if let Some(cached) = prior.get(&found.node)
+            && cached.size == size_key
+        {
+            if let Some(known) = cache.get(&cached.drawing.key) {
+                kept.insert(cached.drawing.key, Arc::clone(known));
+            }
+            out.insert(index, cached.drawing.clone());
             continue;
         }
         let written = write(snapshot, found.node, [content.width, content.height]);
@@ -487,32 +737,60 @@ pub(crate) fn drawings(
             .or_insert_with(|| Arc::new(id_boxes(&written.text)))
             .clone();
         kept.insert(key, Arc::clone(&known));
-        let boxes = written
+        let boxes: Arc<[(NodeId, Rect)]> = written
             .ids
             .iter()
             .filter_map(|(id, node)| Some((*node, known.get(id)?.window)))
             .collect();
         // The drawing itself is measured by `getBBox` alone: its box is the layout's.
-        let bboxes = written
+        let bboxes: Arc<[(NodeId, Rect)]> = written
             .ids
             .iter()
             .filter_map(|(id, node)| Some((*node, known.get(id)?.local)))
             .chain(known.get("").map(|both| (found.node, both.local)))
             .collect();
-        out.insert(
-            index,
-            Drawing {
-                key,
-                source: Arc::from(written.text.into_bytes()),
-                boxes,
-                bboxes,
+        let drawing = Drawing {
+            key,
+            source: Arc::from(written.text.into_bytes()),
+            boxes,
+            bboxes,
+        };
+        prior.insert(
+            found.node,
+            CachedDrawing {
+                size: size_key,
+                has_external_refs: written.has_external_refs,
+                drawing: drawing.clone(),
             },
         );
+        out.insert(index, drawing);
     }
     if cache.len() > MAX_CACHE {
         *cache = kept;
     }
+    if prior.len() > MAX_CACHE {
+        prior.retain(|root, _| live_roots.contains(root));
+    }
     out
+}
+
+/// Maps an SVG-local child box from untransformed `paint_rect` content coordinates into the
+/// viewport visual content box (`placed.rect`), accounting for CSS scale transforms on `<svg>`.
+fn map_to_viewport(laid: &Laid, placed: &Placed, index: usize, rect: Rect) -> Rect {
+    let vis = content_box(placed.rect[index], laid, index);
+    let paint = content_box(placed.paint_rect[index], laid, index);
+    if paint.width > 0. && paint.height > 0. {
+        let sx = vis.width / paint.width;
+        let sy = vis.height / paint.height;
+        Rect::new(
+            vis.x + rect.x * sx,
+            vis.y + rect.y * sy,
+            rect.width * sx,
+            rect.height * sy,
+        )
+    } else {
+        Rect::new(rect.x + vis.x, rect.y + vis.y, rect.width, rect.height)
+    }
 }
 
 /// Viewport border box of a single element inside an inline `<svg>`.
@@ -524,13 +802,7 @@ pub(crate) fn client_rect(
 ) -> Option<Rect> {
     drawings.iter().find_map(|(index, drawing)| {
         let (_, rect) = drawing.boxes.iter().find(|(id, _)| *id == node)?;
-        let origin = content_box(placed.rect[*index], laid, *index);
-        Some(Rect::new(
-            rect.x + origin.x,
-            rect.y + origin.y,
-            rect.width,
-            rect.height,
-        ))
+        Some(map_to_viewport(laid, placed, *index, *rect))
     })
 }
 
@@ -553,18 +825,10 @@ pub(crate) fn client_rects<'a>(
     drawings: &'a HashMap<usize, Drawing>,
 ) -> impl Iterator<Item = (NodeId, Rect)> + 'a {
     drawings.iter().flat_map(move |(index, drawing)| {
-        let origin = content_box(placed.rect[*index], laid, *index);
-        drawing.boxes.iter().map(move |(node, rect)| {
-            (
-                *node,
-                Rect::new(
-                    rect.x + origin.x,
-                    rect.y + origin.y,
-                    rect.width,
-                    rect.height,
-                ),
-            )
-        })
+        drawing
+            .boxes
+            .iter()
+            .map(move |(node, rect)| (*node, map_to_viewport(laid, placed, *index, *rect)))
     })
 }
 

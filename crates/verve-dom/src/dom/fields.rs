@@ -1,6 +1,5 @@
 //! What a person has put in a field: the typed text, the chosen options, a checkbox ticked.
 
-use super::attrs::upsert;
 use super::{Dom, Node, NodeId};
 use crate::field::Draft;
 
@@ -11,14 +10,14 @@ impl Dom {
         let Some(node) = self.get(id) else {
             return String::new();
         };
-        if node.tag() == Some("textarea") && !node.dirty_value {
+        if node.tag() == Some("textarea") && !node.dirty_value() {
             return self.text_content(id);
         }
         // A range keeps what was set in its draft apart from the default in its attribute.
         if node.tag() == Some("input") && crate::bind::element::input_type(self, id) == "range" {
             return self.range_value(id);
         }
-        if let Some(draft) = &node.draft {
+        if let Some(draft) = node.draft() {
             return draft.text().to_owned();
         }
         if node.tag() == Some("select") {
@@ -36,9 +35,9 @@ impl Dom {
         if self.get(id).and_then(|n| n.tag()) == Some("select") {
             let options = self.options(id);
             let index = options.iter().position(|o| self.option_value(*o) == value);
-            let changed = self.get(id).and_then(|n| n.selected) != index || index.is_none();
+            let changed = self.get(id).and_then(Node::selected) != index || index.is_none();
             if let Some(node) = self.node_mut(id) {
-                node.selected = index.or(Some(usize::MAX));
+                node.set_selected(index.or(Some(usize::MAX)));
             }
             self.mark(id);
             return changed;
@@ -46,7 +45,7 @@ impl Dom {
         let Some(node) = self.node_mut(id) else {
             return false;
         };
-        let changed = match &mut node.draft {
+        let changed = match node.draft_mut() {
             Some(draft) => {
                 let changed = draft.text() != value;
                 if changed {
@@ -54,12 +53,12 @@ impl Dom {
                     fresh.place(value.len());
                     *draft = fresh;
                 }
-                node.dirty_value = true;
+                node.set_dirty_value(true);
                 changed
             }
             None => {
                 let changed = node.attr("value") != Some(value);
-                upsert(&mut node.attrs, "value", value);
+                node.element_mut().upsert_attr("value", value);
                 changed
             }
         };
@@ -122,7 +121,7 @@ impl Dom {
     /// Chooses the `index`th option of a `<select>`.
     pub fn select_index(&mut self, select: NodeId, index: Option<usize>) {
         if let Some(node) = self.node_mut(select) {
-            node.selected = Some(index.unwrap_or(usize::MAX));
+            node.set_selected(Some(index.unwrap_or(usize::MAX)));
         }
         self.mark(select);
     }

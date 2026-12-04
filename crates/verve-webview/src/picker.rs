@@ -628,19 +628,13 @@ pub(crate) fn find(
     offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
 ) -> Option<(Rect, Opening)> {
     list.placed(offset_of).into_iter().find_map(|placed| {
-        let PaintItem::Control {
-            node: found,
-            bounds,
-            kind,
-            look,
-        } = placed.item
-        else {
+        let PaintItem::Control(ctrl) = placed.item else {
             return None;
         };
-        if *found != node || look.disabled {
+        if ctrl.node != node || ctrl.look.disabled {
             return None;
         }
-        let opening = match kind {
+        let opening = match &ctrl.kind {
             ControlKind::Color { value } => {
                 Opening::Color([0, 1, 2].map(|i| (value[i] * 255.).round() as u8))
             }
@@ -651,7 +645,7 @@ pub(crate) fn find(
             ControlKind::Date { kind, value } => Opening::Date(*kind, value.clone()),
             _ => return None,
         };
-        Some((placed.in_window(*bounds), opening))
+        Some((placed.in_window(ctrl.bounds), opening))
     })
 }
 

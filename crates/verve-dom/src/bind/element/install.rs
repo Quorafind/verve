@@ -627,7 +627,9 @@ fn install_handouts(context: &mut Context) -> JsResult<()> {
             |this, _, _: &(), cx| {
                 let id = list_node(this)?;
                 let classes = read_dom(cx, |dom| {
-                    dom.get(id).map(|n| n.classes.clone()).unwrap_or_default()
+                    dom.get(id)
+                        .map(|n| n.classes().to_vec())
+                        .unwrap_or_default()
                 });
                 let items: Vec<JsValue> = classes.iter().map(|c| js_text(c)).collect();
                 let list = native::array(cx, items);

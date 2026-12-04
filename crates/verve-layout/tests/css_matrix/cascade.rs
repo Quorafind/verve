@@ -91,6 +91,30 @@ pub const PROBES: &[Probe] = &[
         gap: "",
         run: probe_revert_ua,
     },
+    Probe {
+        category: Category::Cascade,
+        id: "cascade.supports.modern_features",
+        name: "@supports 现代特性与值校验 (subgrid / anchor() / scroll() / color)",
+        expected: Status::Supported,
+        gap: "",
+        run: probe_supports_modern_features,
+    },
+    Probe {
+        category: Category::Cascade,
+        id: "cascade.scope.root_and_limit",
+        name: "@scope (<root>) to (<limit>) 作用域隔离与就近优先级",
+        expected: Status::Supported,
+        gap: "",
+        run: probe_at_scope,
+    },
+    Probe {
+        category: Category::Cascade,
+        id: "cascade.starting_style.entry_transition",
+        name: "@starting-style 入场初态触发过渡",
+        expected: Status::Supported,
+        gap: "",
+        run: probe_starting_style,
+    },
 ];
 
 fn probe_layer_order() -> Result<(), String> {
@@ -248,6 +272,104 @@ fn probe_revert_ua() -> Result<(), String> {
     if weight != "700" && weight != "bold" {
         return Err(format!(
             "h1 font-weight:revert got {weight:?}, want \"700\" (UA bold)"
+        ));
+    }
+    Ok(())
+}
+
+fn probe_supports_modern_features() -> Result<(), String> {
+    let laid = page(
+        r#"
+        #a { width: 50px; height: 20px; }
+        #b { width: 50px; height: 20px; }
+        #c { width: 50px; height: 20px; }
+        #d { width: 50px; height: 20px; }
+        @supports (grid-template-columns: subgrid) and (top: anchor(bottom)) and (animation-timeline: scroll()) {
+            #a { width: 180px; }
+        }
+        @supports (grid-template-columns: masonry) { #b { width: 300px; } }
+        @supports (color: not-a-color) { #c { width: 300px; } }
+        @supports (animation-timeline: view()) { #d { width: 300px; } }
+        "#,
+        r#"<div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div>"#,
+    );
+    check_near("supported modern features apply", laid.rect("a")[2], 180.0)?;
+    check_near("masonry must be false", laid.rect("b")[2], 50.0)?;
+    check_near("invalid color must be false", laid.rect("c")[2], 50.0)?;
+    check_near("view() must be false", laid.rect("d")[2], 50.0)
+}
+
+fn probe_at_scope() -> Result<(), String> {
+    let laid = page(
+        r#"
+        div { height: 20px; }
+        .card, .item, .p { width: 50px; }
+        @scope (.card) to (.donut) {
+            :scope { width: 240px; }
+            .item { width: 160px; }
+        }
+        @scope (.inner) { .p { width: 140px; } }
+        @scope (.outer) { .p { width: 220px; } }
+        "#,
+        r#"
+        <div id="card" class="card">
+            <div id="in" class="item"></div>
+            <div class="donut"><div id="nested" class="item"></div></div>
+        </div>
+        <div id="out" class="item"></div>
+        <div class="outer"><div class="inner"><div id="prox" class="p"></div></div></div>
+        "#,
+    );
+    check_near(":scope root width", laid.rect("card")[2], 240.0)?;
+    check_near("in-scope item width", laid.rect("in")[2], 160.0)?;
+    check_near("donut limit excludes nested", laid.rect("nested")[2], 50.0)?;
+    check_near("outside scope unchanged", laid.rect("out")[2], 50.0)?;
+    check_near(
+        "nearer @scope wins by proximity",
+        laid.rect("prox")[2],
+        140.0,
+    )
+}
+
+fn probe_starting_style() -> Result<(), String> {
+    let mut laid = page(
+        r#"
+        #plain { width: 100px; height: 20px; opacity: 1; }
+        #t { width: 200px; height: 20px; opacity: 1; transition: opacity 200ms linear; }
+        @starting-style { #plain, #t { opacity: 0; } }
+        "#,
+        r#"<div id="plain"></div><div id="t"></div>"#,
+    );
+    // 无 transition 的常规元素终态不应被 @starting-style 污染
+    let steady = computed(&mut laid, "plain", "opacity")?;
+    if steady != "1" {
+        return Err(format!(
+            "@starting-style 污染了常规元素终态 opacity={steady:?}，期望 \"1\""
+        ));
+    }
+    // 切换 display:none -> block 后，应从 @starting-style 的 opacity:0 过渡到 1
+    laid.runtime
+        .eval("document.getElementById('t').style.display = 'none';")
+        .map_err(|e| e.to_string())?;
+    let _ = laid.document.update();
+    laid.runtime
+        .eval("document.getElementById('t').style.display = 'block';")
+        .map_err(|e| e.to_string())?;
+    let _ = laid.document.update();
+    let _ = laid.document.frame(&mut laid.runtime, 200.0);
+    let _ = laid.document.frame(&mut laid.runtime, 300.0);
+    let mid = computed(&mut laid, "t", "opacity")?;
+    let mid_f: f32 = mid.parse().unwrap_or(1.0);
+    if !(0.2..=0.8).contains(&mid_f) {
+        return Err(format!(
+            "@starting-style 入场过渡中点 opacity={mid:?}，期望约 0.5"
+        ));
+    }
+    let _ = laid.document.frame(&mut laid.runtime, 500.0);
+    let done = computed(&mut laid, "t", "opacity")?;
+    if done != "1" {
+        return Err(format!(
+            "@starting-style 过渡结束后 opacity={done:?}，期望 \"1\""
         ));
     }
     Ok(())

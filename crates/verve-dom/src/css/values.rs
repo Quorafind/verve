@@ -867,7 +867,8 @@ input[type=range] { margin: 2px; padding: 0; border: 0 none; background-color: t
 input[type=color] { box-sizing: border-box; padding: 1px 2px; border: 1px solid #767676; background-color: #f0f0f0 }
 input[type=date], input[type=time], input[type=datetime-local] { font-family: monospace; padding: 0 0 0 1px }
 input[type=file] { padding: 0; border: 0 none; background-color: transparent }
-input[type=button], input[type=submit], input[type=reset], button { box-sizing: border-box; padding: 1px 6px; border: 2px outset #767676; background-color: #f0f0f0; text-align: center; white-space: pre }
+input[type=button], input[type=submit], input[type=reset] { white-space: pre }
+input[type=button], input[type=submit], input[type=reset], button { box-sizing: border-box; padding: 1px 6px; border: 2px outset #767676; background-color: #f0f0f0; text-align: center }
 textarea { padding: 2px; border: 1px solid #767676; background-color: #fff; font-family: monospace; overflow: auto }
 textarea[wrap=off i] { white-space: pre }
 select { box-sizing: border-box; padding: 0; border: 1px solid #767676; background-color: #fff; white-space: pre }
