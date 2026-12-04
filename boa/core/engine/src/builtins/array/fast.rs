@@ -2,19 +2,20 @@
 //! `Array.prototype.forEach`, and array-like argument extraction (`Function.prototype.apply` /
 //! `CreateListFromArrayLike`).
 
-use thin_vec::ThinVec;
+use boa_heap::CellPtr;
+use boa_jit_abi::ElementsKind;
 
 use crate::{
     Context, JsObject, JsValue,
     builtins::function::arguments::UnmappedArguments,
-    heap::HeapVal,
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
-        CONSTRUCTOR, IndexedProperties, ObjectGuard, internal_methods::ORDINARY_INTERNAL_METHODS,
+        CONSTRUCTOR, ObjectGuard, PropertiesView,
+        elements::{Elements, join_elements_kind, merge_dense_kinds, value_to_element_traced},
+        internal_methods::ORDINARY_INTERNAL_METHODS,
     },
     property::PropertyKey,
     symbol::JsSymbol,
-    value::JsVariant,
 };
 
 use super::Array;
@@ -107,87 +108,81 @@ fn concat_realm_clean(context: &Context) -> Option<JsObject> {
     Some(object_prototype)
 }
 
-/// Returns the dense element count if `indexed` uses dense storage.
-#[inline]
-fn dense_len(indexed: &IndexedProperties) -> Option<usize> {
-    match indexed {
-        IndexedProperties::DenseI32(v) => Some(v.len()),
-        IndexedProperties::DenseF64(v) => Some(v.len()),
-        IndexedProperties::DenseElement(v) => Some(v.len()),
-        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => None,
-    }
-}
-
-/// Checks that `o` is a default-shaped dense `Array` whose `length` equals its dense element count.
-/// Caller is responsible for validating the prototype chain.
-fn dense_array_ref(o: &JsObject, array_shape: usize) -> Option<(ObjectGuard<'_>, usize)> {
+/// Checks that `o` is a default-shaped packed `ArrayObjectCell` whose prototype is `array_proto`.
+fn dense_array_ref(o: &JsObject, array_proto: CellPtr) -> Option<(ObjectGuard<'_>, usize)> {
     if !o.is_array() {
         return None;
     }
     let obj = o.try_borrow().ok()?;
-    let props = obj.properties();
-    if props.shape().to_addr_usize() != array_shape {
+    let shape = obj.shape();
+    if shape.property_count() != 0 || shape.prototype_ptr() != Some(array_proto) {
         return None;
     }
-    let len = props.get_slot_value(0).as_number()?;
-    let elements = dense_len(&props.borrow_indexed())?;
-    if len.to_bits() != (elements as f64).to_bits() {
+    let kind = shape.elements_kind();
+    if kind != ElementsKind::Empty && !kind.is_packed() {
         return None;
     }
-    Some((obj, elements))
+    let len = o.array_length() as usize;
+    Some((obj, len))
 }
 
-/// Copies dense indexed properties into a newly allocated `Vec<JsValue>`.
-pub(crate) fn copy_dense_to_vec(indexed: &IndexedProperties) -> Vec<JsValue> {
-    match indexed {
-        IndexedProperties::DenseI32(v) => v.iter().map(|&x| JsValue::new(x)).collect(),
-        IndexedProperties::DenseF64(v) => v.iter().map(|&x| JsValue::new(x)).collect(),
-        IndexedProperties::DenseElement(v) => v.iter().map(HeapVal::to_js_value).collect(),
-        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
-            unreachable!("caller validated dense storage")
-        }
+/// Copies `len` packed dense indexed elements into a newly allocated `Vec<JsValue>`.
+pub(crate) fn copy_dense_to_vec(props: PropertiesView<'_>, len: usize) -> Vec<JsValue> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let elems = props
+        .dense_elements()
+        .expect("caller validated packed dense elements");
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let idx = u32::try_from(i).expect("dense element index fits in u32");
+        out.push(
+            elems
+                .get_js_value(idx)
+                .expect("packed dense slot must not be a hole"),
+        );
+    }
+    out
+}
+
+/// Copies `out.len()` packed dense indexed elements into a pre-sized slice.
+pub(crate) fn copy_dense_into_slice(props: PropertiesView<'_>, out: &mut [JsValue]) {
+    if out.is_empty() {
+        return;
+    }
+    let elems = props
+        .dense_elements()
+        .expect("caller validated packed dense elements");
+    for (i, dst) in out.iter_mut().enumerate() {
+        let idx = u32::try_from(i).expect("dense element index fits in u32");
+        *dst = elems
+            .get_js_value(idx)
+            .expect("packed dense slot must not be a hole");
     }
 }
 
-/// Copies dense indexed properties into a pre-sized slice (`out.len() == elements`).
-pub(crate) fn copy_dense_into_slice(indexed: &IndexedProperties, out: &mut [JsValue]) {
-    match indexed {
-        IndexedProperties::DenseI32(v) => {
-            for (dst, &src) in out.iter_mut().zip(v.iter()) {
-                *dst = JsValue::new(src);
-            }
-        }
-        IndexedProperties::DenseF64(v) => {
-            for (dst, &src) in out.iter_mut().zip(v.iter()) {
-                *dst = JsValue::new(src);
-            }
-        }
-        IndexedProperties::DenseElement(v) => {
-            for (dst, src) in out.iter_mut().zip(v.iter()) {
-                *dst = src.to_js_value();
-            }
-        }
-        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
-            unreachable!("caller validated dense storage")
-        }
+/// Copies `0..len` packed elements from `src` into `dst` starting at `cursor`.
+fn append_dense_elements(src: &JsObject, dst: Elements, cursor: &mut u32) {
+    let len = src.array_length();
+    if len == 0 {
+        return;
     }
-}
-
-/// Appends dense elements of `indexed` into `out`.
-fn append_dense_values(indexed: &IndexedProperties, out: &mut ThinVec<JsValue>) {
-    match indexed {
-        IndexedProperties::DenseI32(v) => out.extend(v.iter().map(|&x| JsValue::new(x))),
-        IndexedProperties::DenseF64(v) => out.extend(v.iter().map(|&x| JsValue::new(x))),
-        IndexedProperties::DenseElement(v) => out.extend(v.iter().map(HeapVal::to_js_value)),
-        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
-            unreachable!("caller validated dense storage")
-        }
+    let borrowed = src.borrow();
+    let Some(src_elems) = borrowed.properties().dense_elements() else {
+        return;
+    };
+    for i in 0..len {
+        let val = src_elems
+            .get_traced(i)
+            .expect("packed dense slot must not be a hole");
+        dst.set_raw(*cursor, val);
+        *cursor += 1;
     }
 }
 
 /// Whether `o` is a plain ordinary non-array object whose prototype is `Object.prototype` or `null`
-/// and that has no own `@@isConcatSpreadable` property (so `IsConcatSpreadable(o)` is `false`
-/// without invoking any traps or getters).
+/// and that has no own `@@isConcatSpreadable` property.
 fn is_non_spreadable_plain_object(
     o: &JsObject,
     object_prototype: &JsObject,
@@ -214,32 +209,51 @@ fn is_non_spreadable_plain_object(
 
 impl Array {
     /// Returns a borrowed reference and dense element count if `o` is either:
-    /// - a default-shaped dense `Array` of the current realm with intact prototype chain, or
-    /// - a default-shaped dense `UnmappedArguments` object with clean `Object.prototype`,
+    /// - a default-shaped packed `Array` of the current realm with intact prototype chain, or
+    /// - a default-shaped packed `UnmappedArguments` object with clean `Object.prototype`,
     ///
-    /// and its `length` equals its dense element count (no holes).
+    /// and its `length` equals its contiguous dense element count (no holes).
     pub(crate) fn plain_dense_array_like<'a>(
         o: &'a JsObject,
         context: &Context,
     ) -> Option<(ObjectGuard<'a>, usize)> {
-        let templates = context.intrinsics().templates();
         if o.is_array() {
-            let array_shape = templates.array().shape().to_addr_usize();
-            let (obj, elements) = dense_array_ref(o, array_shape)?;
-            clean_array_prototype_chain(context)?;
-            return Some((obj, elements));
+            let (array_proto, _) = clean_array_prototype_chain(context)?;
+            return dense_array_ref(o, array_proto.cell_ptr());
         }
         if o.is::<UnmappedArguments>() {
-            let args_shape = templates.unmapped_arguments().shape().to_addr_usize();
+            let base = context
+                .intrinsics()
+                .templates()
+                .unmapped_arguments()
+                .shape()
+                .as_view();
             let obj = o.try_borrow().ok()?;
             let props = obj.properties();
-            if props.shape().to_addr_usize() != args_shape {
+            let shape = props.shape();
+            if !shape.is_shared()
+                || shape.property_count() != base.property_count()
+                || shape.prototype_ptr() != base.prototype_ptr()
+                || shape.shape_cell().descriptors_ptr() != base.shape_cell().descriptors_ptr()
+            {
                 return None;
             }
-            let len = props.get_slot_value(0).as_number()?;
-            let elements = dense_len(&props.borrow_indexed())?;
-            if len.to_bits() != (elements as f64).to_bits() {
+            let kind = shape.elements_kind();
+            if kind != ElementsKind::Empty && !kind.is_packed() {
                 return None;
+            }
+            // NOTE: `UnmappedArguments.length` remains in named slot 0.
+            let len_f = props.get_slot_value(0).as_number()?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let len = len_f as u32;
+            if len_f.to_bits() != f64::from(len).to_bits() {
+                return None;
+            }
+            if len > 0 {
+                let elems = props.dense_elements()?;
+                if elems.capacity() < len || !elems.has_element(len - 1) {
+                    return None;
+                }
             }
             let object_prototype = context.intrinsics().constructors().object().prototype();
             if object_prototype.try_borrow().ok()?.prototype().is_some()
@@ -247,35 +261,21 @@ impl Array {
             {
                 return None;
             }
-            return Some((obj, elements));
+            return Some((obj, len as usize));
         }
         None
     }
 
-    /// Fast element read for `Array.prototype.forEach`: if `o` is still a default-shaped dense
-    /// array containing own element `index`, reads it directly without prototype or virtual-method
-    /// dispatch. Own data properties shadow the prototype chain regardless of prototype mutations.
+    /// Fast element read for `Array.prototype.forEach`: if `o` is a dense `ArrayObjectCell`
+    /// containing own element `index`, reads it directly without prototype dispatch.
     #[inline]
-    pub(crate) fn dense_element_at(
-        o: &JsObject,
-        index: u64,
-        array_shape: usize,
-    ) -> Option<JsValue> {
+    pub(crate) fn dense_element_at(o: &JsObject, index: u64) -> Option<JsValue> {
         if !o.is_array() {
             return None;
         }
-        let idx = usize::try_from(index).ok()?;
+        let idx = u32::try_from(index).ok()?;
         let obj = o.try_borrow().ok()?;
-        let props = obj.properties();
-        if props.shape().to_addr_usize() != array_shape {
-            return None;
-        }
-        match &*props.borrow_indexed() {
-            IndexedProperties::DenseI32(v) => v.get(idx).map(|&x| JsValue::new(x)),
-            IndexedProperties::DenseF64(v) => v.get(idx).map(|&x| JsValue::new(x)),
-            IndexedProperties::DenseElement(v) => v.get(idx).map(HeapVal::to_js_value),
-            IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => None,
-        }
+        obj.properties().get_dense_property(idx)
     }
 
     /// Dense fast path for `Array.prototype.concat`. Returns `None` to fall back to the full spec
@@ -286,19 +286,11 @@ impl Array {
         context: &mut Context,
     ) -> Option<JsObject> {
         let this_obj = this.as_object()?;
-        let array_shape = context
-            .intrinsics()
-            .templates()
-            .array()
-            .shape()
-            .to_addr_usize();
-        let (this_len, mut all_i32) = {
-            let (borrowed, len) = dense_array_ref(&this_obj, array_shape)?;
-            let is_i32 = matches!(
-                &*borrowed.properties().borrow_indexed(),
-                IndexedProperties::DenseI32(_)
-            );
-            (len, is_i32)
+        let array_proto = context.intrinsics().constructors().array().prototype();
+        let array_proto_ptr = array_proto.cell_ptr();
+        let (this_len, mut out_kind) = {
+            let (borrowed, len) = dense_array_ref(&this_obj, array_proto_ptr)?;
+            (len, borrowed.properties().elements_kind())
         };
         let object_prototype = concat_realm_clean(context)?;
         let spread_key = PropertyKey::from(JsSymbol::is_concat_spreadable());
@@ -306,26 +298,20 @@ impl Array {
         let mut total: u64 = this_len as u64;
         for arg in args {
             if let Some(arg_obj) = arg.as_object() {
-                if let Some((borrowed, len)) = dense_array_ref(&arg_obj, array_shape) {
-                    if len > 0
-                        && !matches!(
-                            &*borrowed.properties().borrow_indexed(),
-                            IndexedProperties::DenseI32(_)
-                        )
-                    {
-                        all_i32 = false;
+                if let Some((borrowed, len)) = dense_array_ref(&arg_obj, array_proto_ptr) {
+                    if len > 0 {
+                        out_kind =
+                            merge_dense_kinds(out_kind, borrowed.properties().elements_kind());
                     }
                     total = total.checked_add(len as u64)?;
                 } else if is_non_spreadable_plain_object(&arg_obj, &object_prototype, &spread_key) {
-                    all_i32 = false;
+                    out_kind = join_elements_kind(out_kind, arg, false);
                     total = total.checked_add(1)?;
                 } else {
                     return None;
                 }
             } else {
-                if !matches!(arg.variant(), JsVariant::Integer32(_)) {
-                    all_i32 = false;
-                }
+                out_kind = join_elements_kind(out_kind, arg, false);
                 total = total.checked_add(1)?;
             }
         }
@@ -333,47 +319,33 @@ impl Array {
         if total >= u64::from(u32::MAX) {
             return None;
         }
-        let cap = usize::try_from(total).ok()?;
+        let total_u32 = u32::try_from(total).ok()?;
+        if total_u32 == 0 {
+            return Some(
+                context
+                    .vm
+                    .realm()
+                    .intrinsics()
+                    .templates()
+                    .array()
+                    .create_array_in(0, None, ElementsKind::Empty, &mut context.heap),
+            );
+        }
 
-        let indexed = if all_i32 {
-            let mut out = ThinVec::<i32>::with_capacity(cap);
+        let dst = Elements::alloc_in(total_u32, &mut context.heap);
+        let mut cursor = 0u32;
+        append_dense_elements(&this_obj, dst, &mut cursor);
+        for arg in args {
+            if let Some(arg_obj) = arg.as_object()
+                && arg_obj.is_array()
             {
-                let borrowed = this_obj.borrow();
-                if let IndexedProperties::DenseI32(v) = &*borrowed.properties().borrow_indexed() {
-                    out.extend_from_slice(v.as_slice());
-                }
+                append_dense_elements(&arg_obj, dst, &mut cursor);
+            } else {
+                dst.set_raw(cursor, value_to_element_traced(arg));
+                cursor += 1;
             }
-            for arg in args {
-                if let Some(arg_obj) = arg.as_object() {
-                    let borrowed = arg_obj.borrow();
-                    if let IndexedProperties::DenseI32(v) = &*borrowed.properties().borrow_indexed()
-                    {
-                        out.extend_from_slice(v.as_slice());
-                    }
-                } else if let JsVariant::Integer32(n) = arg.variant() {
-                    out.push(n);
-                }
-            }
-            IndexedProperties::DenseI32(out)
-        } else {
-            let mut out = ThinVec::<JsValue>::with_capacity(cap);
-            {
-                let borrowed = this_obj.borrow();
-                append_dense_values(&borrowed.properties().borrow_indexed(), &mut out);
-            }
-            for arg in args {
-                if let Some(arg_obj) = arg.as_object()
-                    && arg_obj.is_array()
-                {
-                    let borrowed = arg_obj.borrow();
-                    append_dense_values(&borrowed.properties().borrow_indexed(), &mut out);
-                } else {
-                    out.push(arg.clone());
-                }
-            }
-            IndexedProperties::from_dense_js_value(out)
-        };
-
+        }
+        debug_assert_eq!(cursor, total_u32);
         Some(
             context
                 .vm
@@ -381,12 +353,7 @@ impl Array {
                 .intrinsics()
                 .templates()
                 .array()
-                .create_with_indexed_properties_in(
-                    Array,
-                    vec![JsValue::new(cap)],
-                    indexed,
-                    &mut context.heap,
-                ),
+                .create_array_in(total_u32, Some(dst), out_kind, &mut context.heap),
         )
     }
 
@@ -401,37 +368,29 @@ impl Array {
         if o.is_array() {
             array_species_is_default(context)?;
         }
-        let from = usize::try_from(start).ok()?;
-        let to = usize::try_from(end).ok()?;
-        if from > to || to > elements {
+        let from = u32::try_from(start).ok()?;
+        let to = u32::try_from(end).ok()?;
+        let elements_u32 = u32::try_from(elements).ok()?;
+        if from > to || to > elements_u32 {
             return None;
         }
         let count = to - from;
-        let indexed = if count == 0 {
-            IndexedProperties::default()
-        } else {
-            match &*borrowed.properties().borrow_indexed() {
-                IndexedProperties::DenseI32(v) => {
-                    let mut out = ThinVec::with_capacity(count);
-                    out.extend_from_slice(&v[from..to]);
-                    IndexedProperties::DenseI32(out)
-                }
-                IndexedProperties::DenseF64(v) => {
-                    let mut out = ThinVec::with_capacity(count);
-                    out.extend_from_slice(&v[from..to]);
-                    IndexedProperties::DenseF64(out)
-                }
-                IndexedProperties::DenseElement(v) => {
-                    let mut out = ThinVec::with_capacity(count);
-                    out.extend_from_slice(&v[from..to]);
-                    IndexedProperties::DenseElement(out)
-                }
-                IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
-                    return None;
-                }
-            }
-        };
+        if count == 0 {
+            drop(borrowed);
+            return Some(
+                context
+                    .vm
+                    .realm()
+                    .intrinsics()
+                    .templates()
+                    .array()
+                    .create_array_in(0, None, ElementsKind::Empty, &mut context.heap),
+            );
+        }
+        let src_kind = borrowed.properties().elements_kind();
+        let src_elems = borrowed.properties().dense_elements()?;
         drop(borrowed);
+        let sliced = src_elems.slice_clone_in(from, to, &mut context.heap);
         Some(
             context
                 .vm
@@ -439,12 +398,7 @@ impl Array {
                 .intrinsics()
                 .templates()
                 .array()
-                .create_with_indexed_properties_in(
-                    Array,
-                    vec![JsValue::new(count)],
-                    indexed,
-                    &mut context.heap,
-                ),
+                .create_array_in(count, Some(sliced), src_kind, &mut context.heap),
         )
     }
 }

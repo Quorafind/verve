@@ -4,7 +4,7 @@ use boa_heap::Trace;
 
 use crate::{
     JsValue,
-    builtins::iterable::IteratorRecord,
+    builtins::iterable::{IteratorRecord, StoredIteratorRecord},
     heap::HeapObj,
     native_function::{CoroutineBranch, CoroutineState, NativeCoroutine},
     object::JsFunction,
@@ -20,7 +20,7 @@ pub(crate) enum Filter {
     #[default]
     Completed,
     Yielding {
-        iterated: IteratorRecord,
+        iterated: StoredIteratorRecord,
         predicate: HeapObj,
         counter: u64,
     },
@@ -38,65 +38,58 @@ impl Filter {
             // a. Let counter be 0.
             // b. Repeat,
             |completion, state, context| {
-                let st = state.take();
-
-                match &st {
-                    Self::Completed => {}
-                    Self::Yielding { iterated, .. } => {
+                let (mut iterated, predicate, mut counter) = match state.take() {
+                    Self::Completed => return CoroutineState::Break(Ok(())),
+                    Self::Yielding {
+                        iterated,
+                        predicate,
+                        counter,
+                    } => {
+                        let iterated = iterated.into_rooted();
+                        let predicate = predicate.into_js_object();
                         // 2. IfAbruptCloseIterator(completion, iterated).
                         iterated.if_abrupt_close_iterator(completion, context)?;
+                        (iterated, predicate, counter)
                     }
-                }
+                };
 
-                state.set(st);
                 loop {
-                    let st = state.take();
-                    match st {
-                        Self::Completed => {
-                            return CoroutineState::Break(Ok(()));
+                    // i. Let value be ? IteratorStepValue(iterated).
+                    // ii. If value is done, return ReturnCompletion(undefined).
+                    let Some(value) = iterated.step_value(context).branch()? else {
+                        return CoroutineState::Break(Ok(()));
+                    };
+
+                    // iii. Let selected be Completion(Call(predicate, undefined, « value, 𝔽(counter) »)).
+                    let selected = match predicate.call(
+                        &JsValue::undefined(),
+                        &[value.clone(), counter.into()],
+                        context,
+                    ) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            // iv. IfAbruptCloseIterator(selected, iterated).
+                            return iterated.close(Err(err), context).branch();
                         }
-                        Self::Yielding {
-                            mut iterated,
-                            predicate,
+                    };
+
+                    // vi. Set counter to counter + 1.
+                    counter += 1;
+
+                    // v. If ToBoolean(selected) is true, then
+                    if selected.to_boolean() {
+                        state.set(Self::Yielding {
+                            iterated: iterated.into_stored(),
+                            predicate: HeapObj::from_js_object(predicate),
                             counter,
-                        } => {
-                            // i. Let value be ? IteratorStepValue(iterated).
-                            // ii. If value is done, return ReturnCompletion(undefined).
-                            let Some(value) = iterated.step_value(context).branch()? else {
-                                return CoroutineState::Break(Ok(()));
-                            };
-
-                            // iii. Let selected be Completion(Call(predicate, undefined, « value, 𝔽(counter) »)).
-                            let selected = match predicate.to_js_object().call(
-                                &JsValue::undefined(),
-                                &[value.clone(), counter.into()],
-                                context,
-                            ) {
-                                Ok(val) => val,
-                                Err(err) => {
-                                    // iv. IfAbruptCloseIterator(selected, iterated).
-                                    return iterated.close(Err(err), context).branch();
-                                }
-                            };
-
-                            state.set(Self::Yielding {
-                                iterated,
-                                predicate,
-                                // vi. Set counter to counter + 1.
-                                counter: counter + 1,
-                            });
-
-                            // v. If ToBoolean(selected) is true, then
-                            if selected.to_boolean() {
-                                // 1. Let completion be Completion(Yield(value)).
-                                return CoroutineState::Continue(value);
-                            }
-                        }
+                        });
+                        // 1. Let completion be Completion(Yield(value)).
+                        return CoroutineState::Continue(value);
                     }
                 }
             },
             Cell::new(Self::Yielding {
-                iterated,
+                iterated: iterated.into_stored(),
                 predicate: HeapObj::from_js_object(predicate.into()),
                 counter: 0,
             }),

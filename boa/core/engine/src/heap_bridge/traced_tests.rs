@@ -20,7 +20,7 @@ use crate::heap::{
 };
 use crate::module::Module;
 use crate::object::shape::{Shape, SharedShape};
-use crate::object::{IndexedProperties, JsObject, WeakJsObject, fallback_heap_allocated_bytes};
+use crate::object::{JsObject, WeakJsObject, fallback_heap_allocated_bytes};
 use crate::script::Script;
 use crate::vm::{GcZeal, HeapOptions};
 use crate::{Context, JsBigInt, JsString, JsSymbol, JsValue, Source, js_string};
@@ -239,7 +239,7 @@ fn transitional_slot_wrappers_layout_and_semantics() {
     assert_eq!(size_of::<HeapRefCell<u64>>(), size_of::<RefCell<u64>>());
     assert_eq!(align_of::<HeapRefCell<u64>>(), align_of::<RefCell<u64>>());
     assert_eq!(size_of::<Shape>(), 8);
-    assert_eq!(size_of::<IndexedProperties>(), 16);
+    assert_eq!(size_of::<crate::object::cell::ArrayObjectCell>(), 40);
     assert_eq!(size_of::<ThinVec<HeapVal>>(), size_of::<ThinVec<JsValue>>());
 
     let hv = HeapVal::from(JsValue::from(99));

@@ -125,12 +125,7 @@ impl ArrayIterator {
         }
         let index = iterator.next_index;
         let array = iterator.array.try_borrow().map_err(|_| Declined)?;
-        let length = array
-            .properties()
-            .get_slot_value(0)
-            .as_i32()
-            .and_then(|length| u64::try_from(length).ok())
-            .ok_or(Declined)?;
+        let length = u64::from(crate::object::cell::cell_array_length(array.cell_ptr()));
         if index >= length {
             drop(array);
             iterator.done = true;

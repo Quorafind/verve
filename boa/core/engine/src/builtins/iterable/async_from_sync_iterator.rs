@@ -2,7 +2,9 @@ use crate::{
     Context, JsArgs, JsData, JsError, JsExpect, JsNativeError, JsResult, JsValue,
     builtins::{
         BuiltInBuilder, IntrinsicObject, Promise,
-        iterable::{IteratorRecord, IteratorResult, create_iter_result_object},
+        iterable::{
+            IteratorRecord, IteratorResult, StoredIteratorRecord, create_iter_result_object,
+        },
         promise::{PromiseCapability, if_abrupt_reject_promise},
     },
     context::intrinsics::Intrinsics,
@@ -22,7 +24,7 @@ use boa_heap::Trace;
 #[derive(Clone, Debug, Trace, JsData)]
 pub(crate) struct AsyncFromSyncIterator {
     // The [[SyncIteratorRecord]] internal slot.
-    sync_iterator_record: IteratorRecord,
+    sync_iterator_record: StoredIteratorRecord,
 }
 
 impl IntrinsicObject for AsyncFromSyncIterator {
@@ -70,7 +72,7 @@ impl AsyncFromSyncIterator {
                 .iterator_prototypes()
                 .async_from_sync_iterator(),
             Self {
-                sync_iterator_record,
+                sync_iterator_record: sync_iterator_record.into_stored(),
             },
             &mut context.heap,
         )
@@ -102,7 +104,7 @@ impl AsyncFromSyncIterator {
             .and_then(JsObject::downcast_ref::<Self>)
             .js_expect("async from sync iterator prototype must be object")?
             .sync_iterator_record
-            .clone();
+            .to_rooted();
 
         // 3. Let promiseCapability be ! NewPromiseCapability(%Promise%).
         let promise_capability = PromiseCapability::new(
@@ -146,9 +148,9 @@ impl AsyncFromSyncIterator {
             .and_then(JsObject::downcast_ref::<Self>)
             .js_expect("async from sync iterator prototype must be object")?
             .sync_iterator_record
-            .clone();
+            .to_rooted();
         // 5. Let syncIterator be syncIteratorRecord.[[Iterator]].
-        let sync_iterator = sync_iterator_record.iterator().clone();
+        let sync_iterator = sync_iterator_record.iterator();
 
         // 3. Let promiseCapability be ! NewPromiseCapability(%Promise%).
         let promise_capability = PromiseCapability::new(
@@ -228,9 +230,9 @@ impl AsyncFromSyncIterator {
             .and_then(JsObject::downcast_ref::<Self>)
             .js_expect("async from sync iterator prototype must be object")?
             .sync_iterator_record
-            .clone();
+            .to_rooted();
         // 5. Let syncIterator be syncIteratorRecord.[[Iterator]].
-        let sync_iterator = sync_iterator_record.iterator().clone();
+        let sync_iterator = sync_iterator_record.iterator();
 
         // 3. Let promiseCapability be ! NewPromiseCapability(%Promise%).
         let promise_capability = PromiseCapability::new(
@@ -397,12 +399,12 @@ impl AsyncFromSyncIterator {
                     NativeFunction::from_copy_closure_with_captures(
                         |_this, args, iter, context| {
                             // i. Return ? IteratorClose(syncIteratorRecord, ThrowCompletion(error)).
-                            iter.close(
+                            iter.to_rooted().close(
                                 Err(JsError::from_opaque(args.get_or_undefined(0).clone())),
                                 context,
                             )
                         },
-                        sync_iterator_record,
+                        sync_iterator_record.into_stored(),
                     ),
                 )
                 .name(js_string!())

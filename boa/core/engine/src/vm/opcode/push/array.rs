@@ -1,5 +1,7 @@
+use boa_jit_abi::ElementsKind;
+
 use crate::{
-    Context, JsExpect, JsResult, JsValue,
+    Context, JsExpect, JsResult,
     builtins::Array,
     string::StaticJsStrings,
     vm::opcode::{Operation, RegisterOperand},
@@ -21,7 +23,7 @@ impl StoreNewArray {
             .intrinsics()
             .templates()
             .array()
-            .create_in(Array, Vec::from([JsValue::new(0)]), &mut context.heap);
+            .create_array_in(0, None, ElementsKind::Empty, &mut context.heap);
         context.vm.set_register(array.into(), value.into());
     }
 }
@@ -52,20 +54,13 @@ impl PushValueToArray {
             .as_object()
             .js_expect("should be an object")?;
 
-        // Fast path: push directly to dense indexed storage.
+        // Fast path: push directly to dense `ElementsCell` and advance inline `length`.
+        if o.is_array()
+            && o.borrow_mut()
+                .properties_mut()
+                .push_dense_array_in(&value, &mut context.heap)
         {
-            let mut o_mut = o.borrow_mut();
-            let len = o_mut.properties().get_slot_value(0).as_i32();
-            if let Some(len) = len
-                && o_mut
-                    .properties_mut()
-                    .push_dense_in(&value, &mut context.heap)
-            {
-                o_mut
-                    .properties_mut()
-                    .set_slot_value(0, JsValue::new(len + 1));
-                return Ok(());
-            }
+            return Ok(());
         }
 
         // Slow path: fall through to the generic property machinery.
@@ -96,13 +91,17 @@ impl PushElisionToArray {
     pub(crate) fn operation(array: RegisterOperand, context: &mut Context) -> JsResult<()> {
         let array = context.vm.get_register(array.into()).clone();
         let o = array.as_object().js_expect("should always be an object")?;
+        if o.is_array()
+            && o.borrow_mut()
+                .properties_mut()
+                .push_elision_in(&mut context.heap)
+        {
+            return Ok(());
+        }
         let len = o
             .length_of_array_like(context)
             .js_expect("arrays should always have a 'length' property")?;
         o.set(StaticJsStrings::LENGTH, len + 1, true, context)?;
-        o.borrow_mut()
-            .properties_mut()
-            .transform_to_sparse_in(&mut context.heap);
         Ok(())
     }
 }
@@ -129,7 +128,8 @@ impl PushIteratorToArray {
             .frame_mut()
             .iterators
             .pop()
-            .js_expect("iterator stack should have at least an iterator")?;
+            .js_expect("iterator stack should have at least an iterator")?
+            .into_rooted();
         while let Some(next) = iterator.step_value(context)? {
             Array::push(&array, &[next], context)?;
         }

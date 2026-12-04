@@ -1,16 +1,18 @@
-//! Core JIT v2 object heap cells (`OrdinaryObjectCell` 64B, `NativeObjectCell` 56B) and
-//! auxiliary property/element/private-element storage cells.
+//! Core JIT v2 object heap cells (`OrdinaryObjectCell` 64B, `ArrayObjectCell` 40B,
+//! `NativeObjectCell` 56B) and auxiliary property/private-element storage cells.
 //!
-//! All JavaScript objects in the engine share exactly two GC [`CellKind`]s:
+//! All JavaScript objects in the engine share exactly three GC [`CellKind`]s:
 //! - [`ORDINARY_OBJECT_CELL_KIND`]: fixed 64B [`OrdinaryObjectCell`] (`ObjectHeader` + 4 inline
 //!   `TracedValue` slots, no vtable word).
+//! - [`ARRAY_OBJECT_CELL_KIND`]: fixed 40B [`ArrayObjectCell`] (`ObjectHeader` + inline `length`
+//!   + `array_flags`, 0 inline property slots).
 //! - [`NATIVE_OBJECT_CELL_KIND`]: fixed 56B non-generic [`NativeObjectCell`] (`ObjectHeader` +
 //!   `vtable` + `Box<dyn NativeCellData>`).
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
 use core::any::{Any, TypeId};
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr;
 
@@ -18,11 +20,14 @@ use boa_heap::{
     CELL_ALIGN, CellKind, CellPtr, CellRef, Heap, RawValue, SizeRule, Trace, Visitor,
     cell_prefix_ref, managed_payload_ref, mark_dirty_cell,
 };
-use boa_jit_abi::{INOBJECT_SLOTS_OFFSET, OBJECT_HEADER_SIZE, ObjectFlags};
+use boa_jit_abi::{
+    ARRAY_FLAGS_OFFSET, ARRAY_LENGTH_OFFSET, INOBJECT_SLOTS_OFFSET, InstanceType,
+    OBJECT_HEADER_SIZE, ObjectFlags,
+};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use thin_vec::ThinVec;
 
-use crate::builtins::OrdinaryObject;
+use crate::builtins::{Array, OrdinaryObject, array::ARRAY_EXOTIC_INTERNAL_METHODS};
 use crate::heap::{HeapRefCell, HeapVal, TracedValue};
 use crate::property::PropertyKey;
 use crate::{JsString, JsValue};
@@ -35,22 +40,34 @@ use super::internal_methods::{
 use super::shape::slot::{Slot, SlotAttributes};
 use super::shape::v2::ShapeCell;
 use super::{
-    BorrowError, BorrowMutError, IndexedProperties, NativeObject, PrivateName, Ref, RefMut,
-    StoredPrivateElement,
+    BorrowError, BorrowMutError, NativeObject, PrivateName, Ref, RefMut, StoredPrivateElement,
 };
 
 /// Number of inline property slots embedded inside every 64B [`OrdinaryObjectCell`].
 pub(crate) const ORDINARY_INOBJECT_SLOTS: usize = 4;
 /// Word offset (`32 / 8`) of the first inline slot in [`OrdinaryObjectCell`].
 pub(crate) const ORDINARY_INOBJECT_START_WORDS: u16 = 4;
+/// Word size (`40 / 8`) of [`ArrayObjectCell`] (0 inline property slots).
+pub(crate) const ARRAY_INOBJECT_START_WORDS: u16 = 5;
 /// Word size (`56 / 8`) of [`NativeObjectCell`] (0 inline slots).
 pub(crate) const NATIVE_INOBJECT_START_WORDS: u16 = 7;
+
+/// Bit 0 of `ArrayObjectCell::array_flags`: `length` property is writable (default `1`).
+pub(crate) const ARRAY_LENGTH_WRITABLE: u32 = 1 << 0;
 
 /// 64-byte (single cache line) heap cell for all ordinary JavaScript objects.
 #[repr(C)]
 pub(crate) struct OrdinaryObjectCell {
     pub(crate) header: ObjectHeader,
     pub(crate) inobject: [TracedValue; ORDINARY_INOBJECT_SLOTS],
+}
+
+/// 40-byte heap cell for all JavaScript `Array` objects (including `Array.prototype`).
+#[repr(C)]
+pub(crate) struct ArrayObjectCell {
+    pub(crate) header: ObjectHeader,
+    pub(crate) length: Cell<u32>,
+    pub(crate) array_flags: Cell<u32>,
 }
 
 /// Zero-overhead wrapper carrying a ZST `unit` field so erased mutable borrows need no `unsafe`.
@@ -128,9 +145,30 @@ const _: () = {
     assert!(offset_of!(OrdinaryObjectCell, inobject) == OBJECT_HEADER_SIZE);
     assert!(INOBJECT_SLOTS_OFFSET == OBJECT_HEADER_SIZE);
 
+    assert!(size_of::<ArrayObjectCell>() == 40);
+    assert!(align_of::<ArrayObjectCell>() == CELL_ALIGN);
+    assert!(offset_of!(ArrayObjectCell, header) == 0);
+    assert!(offset_of!(ArrayObjectCell, length) == ARRAY_LENGTH_OFFSET);
+    assert!(offset_of!(ArrayObjectCell, array_flags) == ARRAY_FLAGS_OFFSET);
+
     assert!(size_of::<NativeObjectCell>() == 56);
     assert!(align_of::<NativeObjectCell>() == CELL_ALIGN);
     assert!(offset_of!(NativeObjectCell, header) == 0);
+};
+
+fn trace_array_object_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
+    // SAFETY: Invoked by STW GC on a live, initialized `ArrayObjectCell`.
+    let obj = unsafe { cell_prefix_ref::<ArrayObjectCell>(cell.cell_ptr()) };
+    obj.header.trace(visitor);
+}
+
+/// Static [`CellKind`] for all 40B JavaScript `Array` objects.
+pub(crate) static ARRAY_OBJECT_CELL_KIND: CellKind = CellKind {
+    name: "ArrayObjectCell",
+    size: SizeRule::Fixed(size_of::<ArrayObjectCell>()),
+    trace: trace_array_object_cell,
+    finalize: None,
+    type_id: TypeId::of::<ArrayObjectCell>,
 };
 
 fn trace_ordinary_object_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
@@ -396,25 +434,6 @@ impl DictProperties {
     }
 }
 
-/// Transitional heap container wrapping [`IndexedProperties`] (replaced by `ElementsCell` in J3-B).
-#[derive(Debug, Default, Trace)]
-pub(crate) struct ElementsBox(pub(crate) HeapRefCell<IndexedProperties>);
-
-impl ElementsBox {
-    #[inline]
-    #[must_use]
-    pub(crate) fn alloc_in(indexed: IndexedProperties, heap: &mut Heap) -> CellPtr {
-        heap.alloc_managed_raw(Self(HeapRefCell::new(indexed)))
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn from_cell<'a>(cell: CellPtr) -> &'a Self {
-        // SAFETY: `cell` is a live `ManagedCell<ElementsBox>` while no GC runs.
-        unsafe { managed_payload_ref::<Self>(cell) }
-    }
-}
-
 /// Heap cell storing an object's `[[PrivateElements]]` inside `Context::private_elements`.
 #[derive(Debug, Default, Trace)]
 pub(crate) struct PrivateElementsCell(
@@ -465,6 +484,29 @@ pub(crate) fn cell_is_ordinary(cell: CellPtr) -> bool {
 }
 
 #[inline]
+#[must_use]
+pub(crate) fn cell_is_array(cell: CellPtr) -> bool {
+    let shape_ptr = cell_shape_ptr(cell);
+    // SAFETY: `shape_ptr` is a live `ShapeCell` on the mutator thread.
+    let shape = unsafe { ShapeCell::from_cell(shape_ptr) };
+    let is_arr = shape.instance_type == InstanceType::Array;
+    debug_assert_eq!(
+        is_arr,
+        ptr::eq(shape.instance_kind, &raw const ARRAY_OBJECT_CELL_KIND)
+    );
+    is_arr
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn cell_uses_header_borrow(cell: CellPtr) -> bool {
+    let shape_ptr = cell_shape_ptr(cell);
+    // SAFETY: `shape_ptr` is a live `ShapeCell` on the mutator thread.
+    let shape = unsafe { ShapeCell::from_cell(shape_ptr) };
+    !ptr::eq(shape.instance_kind, &raw const NATIVE_OBJECT_CELL_KIND)
+}
+
+#[inline]
 fn cell_ordinary_ref<'a>(cell: CellPtr) -> &'a OrdinaryObjectCell {
     debug_assert!(cell_is_ordinary(cell));
     // SAFETY: Verified `OrdinaryObjectCell` via its `ShapeCell::instance_kind`.
@@ -472,10 +514,45 @@ fn cell_ordinary_ref<'a>(cell: CellPtr) -> &'a OrdinaryObjectCell {
 }
 
 #[inline]
+fn cell_array_ref<'a>(cell: CellPtr) -> &'a ArrayObjectCell {
+    debug_assert!(cell_is_array(cell));
+    // SAFETY: Verified `ArrayObjectCell` via its `ShapeCell::instance_type`.
+    unsafe { cell_prefix_ref::<ArrayObjectCell>(cell) }
+}
+
+#[inline]
 fn cell_native_ref<'a>(cell: CellPtr) -> &'a NativeObjectCell {
-    debug_assert!(!cell_is_ordinary(cell));
+    debug_assert!(!cell_uses_header_borrow(cell));
     // SAFETY: Verified `NativeObjectCell` via its `ShapeCell::instance_kind`.
     unsafe { cell_prefix_ref::<NativeObjectCell>(cell) }
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn cell_array_length(cell: CellPtr) -> u32 {
+    cell_array_ref(cell).length.get()
+}
+
+#[inline]
+pub(crate) fn cell_set_array_length(cell: CellPtr, len: u32) {
+    cell_array_ref(cell).length.set(len);
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn cell_array_length_writable(cell: CellPtr) -> bool {
+    (cell_array_ref(cell).array_flags.get() & ARRAY_LENGTH_WRITABLE) != 0
+}
+
+#[inline]
+pub(crate) fn cell_set_array_length_writable(cell: CellPtr, writable: bool) {
+    let flags = &cell_array_ref(cell).array_flags;
+    let cur = flags.get();
+    if writable {
+        flags.set(cur | ARRAY_LENGTH_WRITABLE);
+    } else {
+        flags.set(cur & !ARRAY_LENGTH_WRITABLE);
+    }
 }
 
 #[inline]
@@ -487,6 +564,8 @@ pub(crate) fn cell_vtable(cell: CellPtr) -> &'static InternalObjectMethods {
         } else {
             &ORDINARY_INTERNAL_METHODS
         }
+    } else if cell_is_array(cell) {
+        &ARRAY_EXOTIC_INTERNAL_METHODS
     } else {
         cell_native_ref(cell).vtable
     }
@@ -497,6 +576,8 @@ pub(crate) fn cell_vtable(cell: CellPtr) -> &'static InternalObjectMethods {
 pub(crate) fn cell_type_name(cell: CellPtr) -> &'static str {
     if cell_is_ordinary(cell) {
         core::any::type_name::<OrdinaryObject>()
+    } else if cell_is_array(cell) {
+        core::any::type_name::<Array>()
     } else {
         cell_native_ref(cell).data.data_type_name()
     }
@@ -551,6 +632,35 @@ pub(crate) fn alloc_ordinary_cell_in(
     })
 }
 
+/// Allocates a 40B [`ArrayObjectCell`] with inline `length`, writable `length` flag, and empty
+/// `slots`/`elements` (`RawValue::NULL`).
+#[must_use]
+pub(crate) fn alloc_array_cell_in(
+    shape: CellPtr,
+    flags: ObjectFlags,
+    length: u32,
+    heap: &mut Heap,
+) -> CellPtr {
+    // SAFETY: `shape` is a live `ShapeCell` whose `instance_kind` is `ARRAY_OBJECT_CELL_KIND`.
+    debug_assert!(ptr::eq(
+        unsafe { ShapeCell::from_cell(shape) }.instance_kind,
+        &raw const ARRAY_OBJECT_CELL_KIND,
+    ));
+    heap.alloc_heap_shaped_raw(shape, size_of::<ArrayObjectCell>(), |base| {
+        // SAFETY: `base` is 8-byte aligned and writable for 40 bytes at verified ABI offsets.
+        #[allow(clippy::cast_ptr_alignment)]
+        unsafe {
+            ObjectHeader::init_fields_raw(base, RawValue::NULL, RawValue::NULL, flags);
+            base.add(ARRAY_LENGTH_OFFSET)
+                .cast::<Cell<u32>>()
+                .write(Cell::new(length));
+            base.add(ARRAY_FLAGS_OFFSET)
+                .cast::<Cell<u32>>()
+                .write(Cell::new(ARRAY_LENGTH_WRITABLE));
+        }
+    })
+}
+
 /// Allocates a 56B non-generic [`NativeObjectCell`] with empty `slots`/`elements` (`RawValue::NULL`).
 #[must_use]
 pub(crate) fn alloc_native_cell_in<T: NativeObject>(
@@ -591,6 +701,10 @@ thread_local! {
     /// returns standard `Ref`/`RefMut` without `unsafe impl Sync` or extra bytes on 64B cells.
     static ORDINARY_ZST_POOL: &'static [RefCell<OrdinaryObject>; 16] =
         Box::leak(Box::new(core::array::from_fn(|_| RefCell::new(OrdinaryObject))));
+
+    /// Per-thread ZST `RefCell<Array>` pool for compatibility `downcast_ref/mut::<Array>` calls.
+    static ARRAY_ZST_POOL: &'static [RefCell<Array>; 16] =
+        Box::leak(Box::new(core::array::from_fn(|_| RefCell::new(Array))));
 }
 
 #[inline]
@@ -598,13 +712,16 @@ thread_local! {
 pub(crate) fn cell_is<U: NativeObject>(cell: CellPtr) -> bool {
     if cell_is_ordinary(cell) {
         TypeId::of::<U>() == TypeId::of::<OrdinaryObject>()
+    } else if cell_is_array(cell) {
+        TypeId::of::<U>() == TypeId::of::<Array>()
     } else {
         cell_native_ref(cell).data.data_type_id() == TypeId::of::<U>()
     }
 }
 
 #[inline]
-fn borrow_ordinary_zst_ref<'a, U: NativeObject>(
+fn borrow_zst_ref<'a, Z: NativeObject, U: NativeObject>(
+    pool: &'static [RefCell<Z>; 16],
     header: &ObjectHeader,
     fallible: bool,
 ) -> Option<Ref<'a, U>> {
@@ -612,17 +729,17 @@ fn borrow_ordinary_zst_ref<'a, U: NativeObject>(
         assert!(fallible, "Object already mutably borrowed");
         return None;
     }
-    let pool = ORDINARY_ZST_POOL.with(|p| *p);
     let r = pool.iter().find_map(|slot| slot.try_borrow().ok())?;
     Some(Ref::map(r, |v| {
         let any: &dyn Any = v;
         any.downcast_ref::<U>()
-            .expect("TypeId verified as OrdinaryObject")
+            .expect("TypeId verified for ZST cell payload")
     }))
 }
 
 #[inline]
-fn borrow_ordinary_zst_mut<'a, U: NativeObject>(
+fn borrow_zst_mut<'a, Z: NativeObject, U: NativeObject>(
+    pool: &'static [RefCell<Z>; 16],
     cell: CellPtr,
     header: &ObjectHeader,
     fallible: bool,
@@ -631,13 +748,12 @@ fn borrow_ordinary_zst_mut<'a, U: NativeObject>(
         assert!(fallible, "Object already borrowed");
         return None;
     }
-    let pool = ORDINARY_ZST_POOL.with(|p| *p);
     let guard = pool.iter().find_map(|slot| slot.try_borrow_mut().ok())?;
     mark_dirty_cell(cell);
     Some(RefMut::map(guard, |v| {
         let any: &mut dyn Any = v;
         any.downcast_mut::<U>()
-            .expect("TypeId verified as OrdinaryObject")
+            .expect("TypeId verified for ZST cell payload")
     }))
 }
 
@@ -645,10 +761,16 @@ fn borrow_ordinary_zst_mut<'a, U: NativeObject>(
 #[track_caller]
 pub(crate) fn cell_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Option<Ref<'a, U>> {
     if cell_is_ordinary(cell) {
-        if TypeId::of::<U>() != TypeId::of::<OrdinaryObject>() {
-            return None;
-        }
-        return borrow_ordinary_zst_ref::<U>(cell_header(cell), false);
+        return (TypeId::of::<U>() == TypeId::of::<OrdinaryObject>()).then(|| {
+            let pool = ORDINARY_ZST_POOL.with(|p| *p);
+            borrow_zst_ref::<OrdinaryObject, U>(pool, cell_header(cell), false)
+        })?;
+    }
+    if cell_is_array(cell) {
+        return (TypeId::of::<U>() == TypeId::of::<Array>()).then(|| {
+            let pool = ARRAY_ZST_POOL.with(|p| *p);
+            borrow_zst_ref::<Array, U>(pool, cell_header(cell), false)
+        })?;
     }
     let rc = cell_native_ref(cell)
         .data
@@ -661,10 +783,16 @@ pub(crate) fn cell_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Option<Re
 #[track_caller]
 pub(crate) fn cell_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Option<RefMut<'a, U>> {
     if cell_is_ordinary(cell) {
-        if TypeId::of::<U>() != TypeId::of::<OrdinaryObject>() {
-            return None;
-        }
-        return borrow_ordinary_zst_mut::<U>(cell, cell_header(cell), false);
+        return (TypeId::of::<U>() == TypeId::of::<OrdinaryObject>()).then(|| {
+            let pool = ORDINARY_ZST_POOL.with(|p| *p);
+            borrow_zst_mut::<OrdinaryObject, U>(pool, cell, cell_header(cell), false)
+        })?;
+    }
+    if cell_is_array(cell) {
+        return (TypeId::of::<U>() == TypeId::of::<Array>()).then(|| {
+            let pool = ARRAY_ZST_POOL.with(|p| *p);
+            borrow_zst_mut::<Array, U>(pool, cell, cell_header(cell), false)
+        })?;
     }
     let rc = cell_native_ref(cell)
         .data
@@ -678,10 +806,16 @@ pub(crate) fn cell_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Option<Re
 #[inline]
 pub(crate) fn cell_try_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Option<Ref<'a, U>> {
     if cell_is_ordinary(cell) {
-        if TypeId::of::<U>() != TypeId::of::<OrdinaryObject>() {
-            return None;
-        }
-        return borrow_ordinary_zst_ref::<U>(cell_header(cell), true);
+        return (TypeId::of::<U>() == TypeId::of::<OrdinaryObject>()).then(|| {
+            let pool = ORDINARY_ZST_POOL.with(|p| *p);
+            borrow_zst_ref::<OrdinaryObject, U>(pool, cell_header(cell), true)
+        })?;
+    }
+    if cell_is_array(cell) {
+        return (TypeId::of::<U>() == TypeId::of::<Array>()).then(|| {
+            let pool = ARRAY_ZST_POOL.with(|p| *p);
+            borrow_zst_ref::<Array, U>(pool, cell_header(cell), true)
+        })?;
     }
     let rc = cell_native_ref(cell)
         .data
@@ -696,10 +830,16 @@ pub(crate) fn cell_try_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Optio
 #[inline]
 pub(crate) fn cell_try_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Option<RefMut<'a, U>> {
     if cell_is_ordinary(cell) {
-        if TypeId::of::<U>() != TypeId::of::<OrdinaryObject>() {
-            return None;
-        }
-        return borrow_ordinary_zst_mut::<U>(cell, cell_header(cell), true);
+        return (TypeId::of::<U>() == TypeId::of::<OrdinaryObject>()).then(|| {
+            let pool = ORDINARY_ZST_POOL.with(|p| *p);
+            borrow_zst_mut::<OrdinaryObject, U>(pool, cell, cell_header(cell), true)
+        })?;
+    }
+    if cell_is_array(cell) {
+        return (TypeId::of::<U>() == TypeId::of::<Array>()).then(|| {
+            let pool = ARRAY_ZST_POOL.with(|p| *p);
+            borrow_zst_mut::<Array, U>(pool, cell, cell_header(cell), true)
+        })?;
     }
     let rc = cell_native_ref(cell)
         .data

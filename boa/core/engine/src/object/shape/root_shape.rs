@@ -3,21 +3,24 @@ use core::any::TypeId;
 use boa_heap::{Heap, Trace};
 use boa_jit_abi::{ElementsKind, InstanceType};
 
-use crate::builtins::OrdinaryObject;
+use crate::builtins::{Array, OrdinaryObject};
 use crate::object::NativeObject;
 use crate::object::cell::{
-    NATIVE_INOBJECT_START_WORDS, NATIVE_OBJECT_CELL_KIND, ORDINARY_INOBJECT_SLOTS,
-    ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND,
+    ARRAY_INOBJECT_START_WORDS, ARRAY_OBJECT_CELL_KIND, NATIVE_INOBJECT_START_WORDS,
+    NATIVE_OBJECT_CELL_KIND, ORDINARY_INOBJECT_SLOTS, ORDINARY_INOBJECT_START_WORDS,
+    ORDINARY_OBJECT_CELL_KIND,
 };
 
 use super::HeapShape;
 use super::v2::{ShapeCell, TempRoot};
 
-/// Root [`ShapeCell`] pair (`ordinary` for 64B [`OrdinaryObjectCell`] and `native` for 56B
-/// [`NativeObjectCell`]) from which all shared transition trees originate.
+/// Root [`ShapeCell`] triple (`ordinary` for 64B [`OrdinaryObjectCell`], `array` for 40B
+/// [`ArrayObjectCell`], and `native` for 56B [`NativeObjectCell`]) from which all shared
+/// transition trees originate.
 #[derive(Debug, Clone, Trace)]
 pub struct RootShape {
     ordinary: HeapShape,
+    array: HeapShape,
     native: HeapShape,
 }
 
@@ -42,6 +45,15 @@ impl RootShape {
             None,
             heap,
         ));
+        let arr_root = TempRoot::new(ShapeCell::root_in(
+            &ARRAY_OBJECT_CELL_KIND,
+            InstanceType::Array,
+            ElementsKind::Empty,
+            ARRAY_INOBJECT_START_WORDS,
+            0,
+            None,
+            heap,
+        ));
         let native = ShapeCell::root_in(
             &NATIVE_OBJECT_CELL_KIND,
             InstanceType::Boxed,
@@ -53,6 +65,7 @@ impl RootShape {
         );
         Self {
             ordinary: HeapShape::from_cell_ptr(ord_root.cell_ptr()),
+            array: HeapShape::from_cell_ptr(arr_root.cell_ptr()),
             native: HeapShape::from_cell_ptr(native),
         }
     }
@@ -64,6 +77,13 @@ impl RootShape {
         &self.ordinary
     }
 
+    /// Root shared shape for 40B [`ArrayObjectCell`] instances.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn array(&self) -> &HeapShape {
+        &self.array
+    }
+
     /// Root shared shape for 56B [`NativeObjectCell`] instances.
     #[inline]
     #[must_use]
@@ -71,12 +91,15 @@ impl RootShape {
         &self.native
     }
 
-    /// Selects the root shape matching `T` (`ordinary` for [`OrdinaryObject`], `native` otherwise).
+    /// Selects the root shape matching `T` (`ordinary` for [`OrdinaryObject`], `array` for
+    /// [`Array`], `native` otherwise).
     #[inline]
     #[must_use]
     pub(crate) fn for_type<T: NativeObject>(&self) -> &HeapShape {
         if TypeId::of::<T>() == TypeId::of::<OrdinaryObject>() {
             &self.ordinary
+        } else if TypeId::of::<T>() == TypeId::of::<Array>() {
+            &self.array
         } else {
             &self.native
         }

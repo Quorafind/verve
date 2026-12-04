@@ -16,6 +16,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use boa_ast::scope::BindingLocatorScope;
+use boa_jit_abi::ElementsKind;
 
 use crate::{
     Context, JsObject, JsValue,
@@ -306,11 +307,7 @@ pub(crate) unsafe extern "C" fn jit_get_length(
     guarded(state, |context, code_block, rp| {
         let base = register(context, rp, object);
         let value = if base.with_object(JsObject::is_array) == Some(true) {
-            base.with_object(|array| {
-                let borrowed = array.try_borrow().ok()?;
-                let props = borrowed.properties();
-                (props.slot_count() > 0).then(|| props.get_slot_value(0))
-            })??
+            base.with_object(|array| JsValue::from(array.array_length()))?
         } else if let Some(string) = base.as_string() {
             JsValue::from(string.len() as u32)
         } else if let Some(length) = base
@@ -377,7 +374,7 @@ pub(crate) unsafe extern "C" fn jit_iterator_next(
         // JavaScript, so nothing can reach this frame's iterator stack meanwhile.
         let record = context.vm.frame().iterators.last()?;
         let stepper = record.stepper()?;
-        let iterator = record.iterator().clone();
+        let iterator = record.iterator();
         let mut second = None;
         let step = stepper
             .advance_quietly(&iterator, context, &mut second)
@@ -414,7 +411,7 @@ pub(crate) unsafe extern "C" fn jit_iterator_value(
     guarded(state, |context, _, rp| {
         let record = context.vm.frame().iterators.last()?;
         let value = if let Some(value) = record.unboxed_value() {
-            value.clone()
+            value
         } else {
             record.unboxed_step()?.into_value(context)
         };
@@ -500,7 +497,10 @@ pub(crate) unsafe extern "C" fn jit_set_element(
             if !borrowed.extensible() {
                 return None;
             }
-            if borrowed.properties_mut().set_dense_property(index, &value) {
+            if borrowed
+                .properties_mut()
+                .set_dense_existing_in(index, &value, &mut context.heap)
+            {
                 return Some(());
             }
         }
@@ -518,18 +518,13 @@ fn append_element(
     index: u32,
     value: &JsValue,
 ) -> Option<()> {
-    let (mut borrowed, len, elements) = Array::plain_dense_array(object, context)?;
-    // `length` is an array index, so `index + 1` is a valid one.
-    if index as usize != elements || len < elements as f64 || index == u32::MAX {
+    let (mut borrowed, len) = Array::plain_dense_array(object, context)?;
+    let kind = borrowed.properties().elements_kind();
+    if index != len || index == u32::MAX || (kind != ElementsKind::Empty && !kind.is_packed()) {
         return None;
     }
-    let mut properties = borrowed.properties_mut();
-    if !properties.push_dense_in(value, &mut context.heap) {
-        return None;
-    }
-    if len.to_bits() == f64::from(index).to_bits() {
-        // NOTE: The "length" property is the first slot.
-        properties.set_slot_value(0, JsValue::new(u64::from(index) + 1));
-    }
-    Some(())
+    borrowed
+        .properties_mut()
+        .push_dense_array_in(value, &mut context.heap)
+        .then_some(())
 }

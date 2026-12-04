@@ -1,21 +1,22 @@
 use core::any::TypeId;
 
 use boa_heap::{Heap, Trace};
-use boa_jit_abi::ObjectFlags;
+use boa_jit_abi::{ElementsKind, ObjectFlags};
 
 use crate::JsValue;
-use crate::builtins::OrdinaryObject;
+use crate::builtins::{Array, OrdinaryObject};
 use crate::heap::TracedValue;
 use crate::object::cell::{
-    AccessorPair, ElementsBox, ORDINARY_INOBJECT_SLOTS, alloc_native_cell_in,
+    AccessorPair, ORDINARY_INOBJECT_SLOTS, alloc_array_cell_in, alloc_native_cell_in,
     alloc_ordinary_cell_in, cell_header, cell_set_inobject,
 };
+use crate::object::elements::Elements;
 use crate::object::shape::v2::{PropertyKind, ShapeCell, TempRoot, borrow_descriptors};
 use crate::object::shape::{HeapShape, Shape};
 use crate::object::slots::SlotArray;
-use crate::object::{IndexedProperties, JsObject, NativeObject, cell_to_js_object};
+use crate::object::{JsObject, NativeObject, cell_to_js_object};
 
-/// Pre-built object template holding a shared [`ShapeCell`] bound to either ordinary or native
+/// Pre-built object template holding a shared [`ShapeCell`] bound to ordinary, array, or native
 /// object layout.
 #[derive(Debug, Clone, Trace)]
 pub(crate) struct ObjectTemplate {
@@ -55,6 +56,10 @@ impl ObjectTemplate {
     }
 
     /// Instantiates a JS object from this template with empty indexed properties.
+    ///
+    /// Accessor entries in the template's descriptor table consume two consecutive values
+    /// `(get, set)` from `storage` and pack them into a single [`AccessorPair`] cell so every
+    /// property occupies exactly 1 slot.
     #[must_use]
     pub(crate) fn create_in<T: NativeObject>(
         &self,
@@ -62,35 +67,13 @@ impl ObjectTemplate {
         storage: Vec<JsValue>,
         heap: &mut Heap,
     ) -> JsObject {
-        self.create_with_indexed_properties_in(data, storage, IndexedProperties::default(), heap)
-    }
-
-    /// Instantiates a JS object from this template with prebuilt indexed properties.
-    ///
-    /// Accessor entries in the template's descriptor table consume two consecutive values
-    /// `(get, set)` from `storage` and pack them into a single [`AccessorPair`] cell so every
-    /// property occupies exactly 1 slot.
-    #[must_use]
-    pub(crate) fn create_with_indexed_properties_in<T: NativeObject>(
-        &self,
-        data: T,
-        storage: Vec<JsValue>,
-        indexed_properties: IndexedProperties,
-        heap: &mut Heap,
-    ) -> JsObject {
         let is_ordinary = TypeId::of::<T>() == TypeId::of::<OrdinaryObject>();
+        let is_array = TypeId::of::<T>() == TypeId::of::<Array>();
         debug_assert_eq!(is_ordinary, self.shape.is_ordinary_kind());
+        debug_assert_eq!(is_array, self.shape.is_array_kind());
 
         let shape_root = TempRoot::new(self.shape.cell_ptr());
         let packed = pack_template_values(&shape_root, storage, heap);
-        let elem_root = if indexed_properties.is_empty() {
-            None
-        } else {
-            Some(TempRoot::new(ElementsBox::alloc_in(
-                indexed_properties,
-                heap,
-            )))
-        };
 
         let inobj_cap = if is_ordinary {
             ORDINARY_INOBJECT_SLOTS
@@ -112,6 +95,8 @@ impl ObjectTemplate {
 
         let obj_cell = if is_ordinary {
             alloc_ordinary_cell_in(shape_root.cell_ptr(), ObjectFlags::EMPTY, heap)
+        } else if is_array {
+            alloc_array_cell_in(shape_root.cell_ptr(), ObjectFlags::EMPTY, 0, heap)
         } else {
             let vtable = data.internal_methods();
             alloc_native_cell_in(
@@ -123,23 +108,13 @@ impl ObjectTemplate {
             )
         };
 
-        let hdr = cell_header(obj_cell);
         if let Some(ref slots) = slots_root {
-            hdr.set_slots(
+            cell_header(obj_cell).set_slots(
                 obj_cell,
                 slots
                     .cell_ptr()
                     .to_raw_value()
                     .expect("SlotArray fits in RawValue"),
-            );
-        }
-        if let Some(ref elems) = elem_root {
-            hdr.set_elements(
-                obj_cell,
-                elems
-                    .cell_ptr()
-                    .to_raw_value()
-                    .expect("ElementsBox fits in RawValue"),
             );
         }
         if is_ordinary {
@@ -148,6 +123,49 @@ impl ObjectTemplate {
             }
         }
         cell_to_js_object(obj_cell)
+    }
+
+    /// Direct fast constructor for a 40B [`ArrayObjectCell`] with inline `length`, optional
+    /// prebuilt dense [`Elements`], and target [`ElementsKind`].
+    #[must_use]
+    pub(crate) fn create_array_in(
+        &self,
+        length: u32,
+        elements: Option<Elements>,
+        kind: ElementsKind,
+        heap: &mut Heap,
+    ) -> JsObject {
+        debug_assert!(self.shape.is_array_kind());
+        let elem_root = elements.map(|e| TempRoot::new(e.cell_ptr()));
+        let base_shape = self.shape.cell_ptr();
+        let shape = if kind == ElementsKind::Empty {
+            base_shape
+        } else {
+            ShapeCell::transition_elements_kind_in(base_shape, kind, heap)
+        };
+        let obj_cell = alloc_array_cell_in(shape, ObjectFlags::EMPTY, length, heap);
+        if let Some(ref elems) = elem_root {
+            cell_header(obj_cell).set_elements(
+                obj_cell,
+                elems
+                    .cell_ptr()
+                    .to_raw_value()
+                    .expect("ElementsCell fits in RawValue"),
+            );
+        }
+        cell_to_js_object(obj_cell)
+    }
+
+    /// Direct fast constructor for a packed 40B [`ArrayObjectCell`] populated from `values`.
+    #[must_use]
+    pub(crate) fn create_array_from_values_in(
+        &self,
+        values: &[JsValue],
+        heap: &mut Heap,
+    ) -> JsObject {
+        let len = u32::try_from(values.len()).expect("array literal length fits in u32");
+        let (elems, kind) = Elements::from_slice_in(values, heap);
+        self.create_array_in(len, elems, kind, heap)
     }
 }
 

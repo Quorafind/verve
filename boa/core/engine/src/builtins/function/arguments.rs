@@ -72,10 +72,7 @@ impl UnmappedArguments {
         //    c. Set index to index + 1.
         obj.borrow_mut()
             .properties_mut()
-            .override_indexed_properties_in(
-                arguments_list.iter().cloned().collect(),
-                &mut context.heap,
-            );
+            .override_indexed_properties_in(arguments_list, &mut context.heap);
 
         // 9. Return obj.
         obj
@@ -274,7 +271,7 @@ impl MappedArguments {
         //     in the environment are initialized.
         obj.borrow_mut()
             .properties_mut()
-            .override_indexed_properties_in(arguments_list.iter().cloned().collect(), heap);
+            .override_indexed_properties_in(arguments_list, heap);
 
         // 22. Return obj.
         obj

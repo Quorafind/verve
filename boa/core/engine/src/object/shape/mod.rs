@@ -22,6 +22,7 @@ use boa_heap::{
     clone_raw_global, drop_raw_global, raw_global_cell_ptr, raw_global_from_cell,
     raw_value_slot_ref, weak_slot_ref,
 };
+use boa_jit_abi::ElementsKind;
 
 use crate::JsString;
 use crate::property::PropertyKey;
@@ -88,6 +89,19 @@ impl<'a> ShapeView<'a> {
     #[allow(dead_code)]
     pub(crate) fn is_ordinary_kind(self) -> bool {
         self.shape_cell().is_ordinary_kind()
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn is_array_kind(self) -> bool {
+        self.shape_cell().is_array_kind()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn elements_kind(self) -> ElementsKind {
+        self.shape_cell().elements_kind
     }
 
     #[inline]
@@ -434,6 +448,12 @@ impl HeapShape {
     #[must_use]
     pub(crate) fn is_ordinary_kind(&self) -> bool {
         self.as_view().is_ordinary_kind()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_array_kind(&self) -> bool {
+        self.as_view().is_array_kind()
     }
 
     #[inline]

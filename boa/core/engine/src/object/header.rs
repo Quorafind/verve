@@ -140,8 +140,8 @@ impl ObjectHeader {
 
     #[inline]
     #[must_use]
-    pub(crate) fn elements_ptr(&self) -> Option<CellPtr> {
-        cell_ptr_from_raw_value(self.elements.get())
+    pub(crate) fn elements_raw(&self) -> RawValue {
+        self.elements.get()
     }
 
     #[inline]

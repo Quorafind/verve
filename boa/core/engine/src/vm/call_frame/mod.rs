@@ -11,7 +11,7 @@ pub(crate) use lent::Lent;
 use super::{ActiveRunnable, HeapActiveRunnable};
 use crate::{
     JsValue,
-    builtins::iterable::IteratorRecord,
+    builtins::iterable::StoredIteratorRecord,
     bytecompiler::Register,
     environments::EnvironmentStack,
     heap::HeapBox,
@@ -65,7 +65,7 @@ pub struct CallFrame {
     pub(crate) rp: u32,
 
     // Iterators and their `[[Done]]` flags that must be closed when an abrupt completion is thrown.
-    pub(crate) iterators: ThinVec<IteratorRecord>,
+    pub(crate) iterators: ThinVec<StoredIteratorRecord>,
 
     // The stack of bindings being updated.
     // SAFETY: Nothing in `BindingLocator` requires tracing, so this is safe.

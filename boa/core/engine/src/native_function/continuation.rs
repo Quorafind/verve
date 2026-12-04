@@ -127,6 +127,7 @@ impl NativeCoroutine {
         completion: CompletionRecord,
         context: &mut Context,
     ) -> CoroutineState {
-        self.inner.as_inner().call(completion, context)
+        self.inner
+            .call_rooted(|inner| inner.call(completion, context))
     }
 }

@@ -51,7 +51,7 @@ pub(crate) fn entry_destructuring_is_unobservable(context: &Context) -> bool {
             .as_heap_object()
             .is_some_and(|method| method.equals_js_object(&values))
     }) && holds(&array_iterator_prototype, &next_key, |next| {
-        matches!(Stepper::of(next, context), Some(Stepper::Array))
+        matches!(Stepper::of_heap_val(next, context), Some(Stepper::Array))
     }) && lacks_and_inherits(
         &array_iterator_prototype,
         &return_key,
