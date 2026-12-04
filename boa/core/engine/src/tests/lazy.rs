@@ -3,7 +3,8 @@
 //! should.
 
 use crate::{
-    Context, JsValue, Source, builtins::function::OrdinaryFunction, js_string, vm::CodeBlock,
+    Context, JsValue, Source, builtins::function::OrdinaryFunction, heap::HeapBox, js_string,
+    vm::CodeBlock,
 };
 use indoc::indoc;
 
@@ -57,7 +58,7 @@ fn function_is_compiled_on_first_call() {
             .unwrap()
             .downcast_ref::<OrdinaryFunction>()
             .unwrap()
-            .code
+            .code_boxed()
             .clone()
     };
     let before = code(&f);
@@ -72,7 +73,7 @@ fn function_is_compiled_on_first_call() {
         "called: the function runs its compiled code"
     );
     assert!(!after.bytecode.bytes.is_empty());
-    assert!(boa_gc::Gc::ptr_eq(&CodeBlock::resolved(&before), &after));
+    assert!(HeapBox::ptr_eq(&CodeBlock::resolved(&before), &after));
 
     let mut eager = Context::default();
     eager.set_lazy_compile(false);

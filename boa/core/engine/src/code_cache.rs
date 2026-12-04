@@ -63,6 +63,7 @@ use crate::{
     JsBigInt, JsString, SpannedSourceText,
     builtins::function::ThisMode,
     bytecompiler::ToJsString,
+    heap::HeapBox,
     module::{CompiledModule, ImportAttribute, ModuleCode, ModuleRequest},
     realm::Realm,
     spanned_source_text::SourceText,
@@ -333,7 +334,7 @@ pub(crate) fn write_script(
             write_u8(&mut meta, binding.flags);
         }
     }
-    writer.collect_code(codeblock)?;
+    writer.collect_code(&HeapBox::from_gc(codeblock.clone()))?;
     writer.collect_scopes()?;
 
     let (scope_offsets, scope_payload) = writer.build_scopes()?;
@@ -357,7 +358,7 @@ struct Writer<'a> {
     scope_ids: FxHashMap<usize, u32>,
     scopes: Vec<Scope>,
     code_ids: FxHashMap<usize, u32>,
-    codes: Vec<Gc<CodeBlock>>,
+    codes: Vec<HeapBox<CodeBlock>>,
 }
 
 impl<'a> Writer<'a> {
@@ -474,7 +475,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Numbers a code block and those nested in it, parents first.
-    fn collect_code(&mut self, code: &Gc<CodeBlock>) -> Option<()> {
+    fn collect_code(&mut self, code: &HeapBox<CodeBlock>) -> Option<()> {
         let code = &CodeBlock::read_back(code)?;
         let address = std::ptr::from_ref::<CodeBlock>(code) as usize;
         if self.code_ids.contains_key(&address) {
@@ -1456,7 +1457,7 @@ impl CachedModule {
         for constant in raw.constants {
             constants.push(match constant {
                 RawConstant::String(string) => Constant::String(string),
-                RawConstant::Function(child) => Constant::Function(Gc::new(self.stub(child)?)),
+                RawConstant::Function(child) => Constant::Function(HeapBox::new(self.stub(child)?)),
                 RawConstant::BigInt(bigint) => Constant::BigInt(bigint),
                 RawConstant::Scope(scope) => Constant::Scope(scope),
             });
@@ -1768,7 +1769,7 @@ fn read_module_inner(
         verified_eagerly: eager_verify,
     });
     let module_scope = module.scope(module_scope_id)?;
-    let codeblock = Gc::new(module.code(0)?);
+    let codeblock = HeapBox::new(module.code(0)?);
     for (index, _) in &functions {
         match codeblock.constants.get(*index as usize) {
             Some(Constant::Function(_)) => {}

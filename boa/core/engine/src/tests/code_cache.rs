@@ -385,7 +385,7 @@ fn cached_functions_are_read_back_when_first_called() {
             .unwrap()
             .downcast_ref::<OrdinaryFunction>()
             .unwrap()
-            .code
+            .code_boxed()
             .clone()
     };
     let f = code("f", &mut context);

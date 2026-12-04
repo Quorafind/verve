@@ -20,7 +20,7 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     environments::{EnvironmentStack, FunctionSlots, PrivateEnvironment, ThisBindingStatus},
     error::JsNativeError,
-    heap::{HeapObj, HeapVal},
+    heap::{HeapBox, HeapObj, HeapVal},
     js_error, js_string,
     native_function::NativeFunctionObject,
     object::{
@@ -261,7 +261,7 @@ impl PrivateMethodList<'_> {
 #[derive(Debug, Trace, Finalize)]
 pub struct OrdinaryFunction {
     /// The code block containing the compiled function.
-    pub(crate) code: Gc<CodeBlock>,
+    pub(crate) code: HeapBox<CodeBlock>,
 
     /// The `[[Environment]]` internal slot.
     pub(crate) environments: EnvironmentStack,
@@ -305,7 +305,7 @@ impl JsData for OrdinaryFunction {
 
 impl OrdinaryFunction {
     pub(crate) fn new(
-        code: Gc<CodeBlock>,
+        code: HeapBox<CodeBlock>,
         environments: EnvironmentStack,
         script_or_module: Option<ActiveRunnable>,
         realm: Realm,
@@ -324,13 +324,19 @@ impl OrdinaryFunction {
     /// Returns the codeblock handle of the function.
     #[must_use]
     pub(crate) const fn code(&self) -> &Gc<CodeBlock> {
+        self.code.as_gc()
+    }
+
+    /// Returns the boxed codeblock handle of the function.
+    #[must_use]
+    pub(crate) const fn code_boxed(&self) -> &HeapBox<CodeBlock> {
         &self.code
     }
 
     /// Returns the codeblock of the function.
     #[must_use]
     pub fn codeblock(&self) -> &CodeBlock {
-        self.code()
+        &self.code
     }
 
     /// Push a private environment to the function.
@@ -1252,7 +1258,7 @@ pub(crate) unsafe fn lend_function_parts(function: &OrdinaryFunction) -> Functio
     // SAFETY: as the caller promises.
     unsafe {
         (
-            Lent::lend(&function.code),
+            Lent::lend(function.code()),
             Lent::lend(&function.environments),
             Lent::lend(&function.script_or_module),
             Lent::lend(&function.realm),
@@ -1263,7 +1269,7 @@ pub(crate) unsafe fn lend_function_parts(function: &OrdinaryFunction) -> Functio
 /// The parts of a frame for a call of `function`, which the frame owns.
 pub(crate) fn own_function_parts(function: &OrdinaryFunction) -> FunctionParts {
     (
-        Lent::owned(function.code.clone()),
+        Lent::owned(function.code.to_gc()),
         Lent::owned(function.environments.clone()),
         Lent::owned(function.script_or_module.clone()),
         Lent::owned(function.realm.clone()),
