@@ -10,7 +10,8 @@
 use std::sync::OnceLock;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace, object::builtins::JsDate,
+    Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace, heap::HeapObj,
+    object::builtins::JsDate,
 };
 
 use super::{
@@ -944,10 +945,13 @@ pub(crate) fn make(
 fn date_format(
     _: &JsValue,
     args: &[JsValue],
-    format: &JsObject,
+    format: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let data: DateFormatData = data_of(&format.clone().into(), "DateTimeFormat.prototype.format")?;
+    let data: DateFormatData = data_of(
+        &format.to_js_object().into(),
+        "DateTimeFormat.prototype.format",
+    )?;
     let t = time_of(&arg(args, 0), context)?;
     Ok(js_text(&joined(&format_parts(&data.options, t, context)?)))
 }

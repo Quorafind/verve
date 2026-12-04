@@ -21,11 +21,41 @@
 
 use boa_engine::{
     Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    builtins::promise::ResolvingFunctions,
+    heap::HeapObj,
     js_string,
     native_function::NativeFunctionPointer,
     object::{FunctionObjectBuilder, builtins::JsArray},
     property::{Attribute, PropertyDescriptor},
 };
+
+/// Promise resolving functions stored inside GC-traced structs or closure captures.
+#[derive(Clone, boa_gc::Trace, boa_gc::Finalize)]
+pub(crate) struct HeapResolvers {
+    pub(crate) resolve: HeapObj,
+    pub(crate) reject: HeapObj,
+}
+
+impl HeapResolvers {
+    pub(crate) fn from_resolvers(resolvers: ResolvingFunctions) -> Self {
+        Self {
+            resolve: HeapObj::from_js_object(resolvers.resolve.into()),
+            reject: HeapObj::from_js_object(resolvers.reject.into()),
+        }
+    }
+
+    pub(crate) fn resolve(&self, value: JsValue, context: &mut Context) -> JsResult<JsValue> {
+        self.resolve
+            .as_js_object()
+            .call(&JsValue::undefined(), &[value], context)
+    }
+
+    pub(crate) fn reject(&self, reason: JsValue, context: &mut Context) -> JsResult<JsValue> {
+        self.reject
+            .as_js_object()
+            .call(&JsValue::undefined(), &[reason], context)
+    }
+}
 
 /// The argument at `at`, or `undefined` when the call gave fewer.
 pub fn arg(args: &[JsValue], at: usize) -> JsValue {
@@ -533,10 +563,10 @@ impl Default for ClassSpec<'_> {
 fn construct(
     this: &JsValue,
     args: &[JsValue],
-    (prototype, init): &(JsObject, InitBox),
+    (prototype, init): &(HeapObj, InitBox),
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let target = instance(this, prototype, context)?;
+    let target = instance(this, prototype.as_js_object(), context)?;
     (init.0)(&target, args, context)?;
     Ok(target.into())
 }
@@ -567,7 +597,10 @@ pub fn class(context: &mut Context, spec: ClassSpec<'_>) -> JsResult<(JsObject, 
         &realm,
         NativeFunction::from_copy_closure_with_captures(
             construct,
-            (prototype.clone(), InitBox(spec.init)),
+            (
+                HeapObj::from_js_object(prototype.clone()),
+                InitBox(spec.init),
+            ),
         ),
     )
     .name(JsString::from(spec.name))
@@ -719,7 +752,8 @@ pub fn lazy_global(context: &mut Context, name: &str, make: GlobalMaker) -> JsRe
     let getter = FunctionObjectBuilder::new(
         &realm,
         NativeFunction::from_copy_closure_with_captures(
-            |_, _, (cell, make, name): &(JsObject, MakerBox, String), context| {
+            |_, _, (cell, make, name): &(HeapObj, MakerBox, String), context| {
+                let cell = cell.as_js_object();
                 if cell.has_own_property(js_string!("value"), context)? {
                     return cell.get(js_string!("value"), context);
                 }
@@ -734,7 +768,11 @@ pub fn lazy_global(context: &mut Context, name: &str, make: GlobalMaker) -> JsRe
                 }
                 Ok(value)
             },
-            (cell.clone(), MakerBox(make), name.to_owned()),
+            (
+                HeapObj::from_js_object(cell.clone()),
+                MakerBox(make),
+                name.to_owned(),
+            ),
         ),
     )
     .name(JsString::from(format!("get {name}")))
@@ -742,11 +780,12 @@ pub fn lazy_global(context: &mut Context, name: &str, make: GlobalMaker) -> JsRe
     let setter = FunctionObjectBuilder::new(
         &realm,
         NativeFunction::from_copy_closure_with_captures(
-            |_, args, cell: &JsObject, context| {
-                cell.set(js_string!("value"), arg(args, 0), false, context)?;
+            |_, args, cell: &HeapObj, context| {
+                cell.as_js_object()
+                    .set(js_string!("value"), arg(args, 0), false, context)?;
                 Ok(JsValue::undefined())
             },
-            cell,
+            HeapObj::from_js_object(cell),
         ),
     )
     .name(JsString::from(format!("set {name}")))

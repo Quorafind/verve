@@ -6,14 +6,15 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use boa_engine::builtins::promise::ResolvingFunctions;
+use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::object::builtins::JsPromise;
 use boa_engine::{Context, JsResult, JsValue, js_string};
 use boa_gc::{Finalize, Trace};
 
 use super::spec;
 use crate::native::{
-    arg, closure, function, get, invalid_arg_type, invoke, js_text, list_of, object, text_of,
+    HeapResolvers, arg, closure, function, get, invalid_arg_type, invoke, js_text, list_of, object,
+    text_of,
 };
 
 /// What the output of the program has come to so far.
@@ -32,8 +33,8 @@ struct Capture {
 /// What the handlers of one run share.
 #[derive(Clone, Trace, Finalize)]
 struct Run {
-    child: boa_engine::JsObject,
-    callback: JsValue,
+    child: HeapObj,
+    callback: HeapVal,
     #[unsafe_ignore_trace]
     capture: Rc<RefCell<Capture>>,
 }
@@ -93,8 +94,8 @@ fn run(
     let parsed = spec::parse(file, list, &options, context)?;
     let child = super::start(parsed, context)?;
     let run = Run {
-        child: child.clone(),
-        callback,
+        child: HeapObj::from(child.clone()),
+        callback: HeapVal::from(callback),
         capture: Rc::new(RefCell::new(capture)),
     };
     let this: JsValue = child.clone().into();
@@ -208,7 +209,7 @@ fn collect(
         (over, capture.kill_signal)
     };
     if let (true, signal) = exceeded {
-        let child: JsValue = run.child.clone().into();
+        let child: JsValue = run.child.to_js_object().into();
         invoke(&child, "kill", &[signal.into()], context)?;
         for name in ["stdout", "stderr"] {
             let stream = get(&child, name, context)?;
@@ -278,11 +279,12 @@ fn finish(
     if let Some(error) = failure.as_ref().and_then(JsValue::as_object) {
         error.set(js_string!("cmd"), js_text(&command), false, context)?;
     }
-    if run.callback.is_callable() {
+    let callback = run.callback.to_js_value();
+    if callback.is_callable() {
         let error = failure.unwrap_or_else(JsValue::null);
         crate::call(
             context,
-            &run.callback,
+            &callback,
             &JsValue::undefined(),
             &[error, stdout, stderr],
         )?;
@@ -304,7 +306,7 @@ fn exit_error(
     let object = boa_engine::JsNativeError::error()
         .with_message(message)
         .into_opaque(context);
-    let killed = get(&run.child.clone().into(), "killed", context)?;
+    let killed = get(&run.child.to_js_object().into(), "killed", context)?;
     object.set(js_string!("code"), code, false, context)?;
     object.set(js_string!("killed"), killed, false, context)?;
     object.set(js_string!("signal"), signal, false, context)?;
@@ -349,7 +351,13 @@ fn promised(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let (promise, resolvers) = JsPromise::new_pending(context);
-    let settle = closure(context, "", 3, settled, resolvers);
+    let settle = closure(
+        context,
+        "",
+        3,
+        settled,
+        HeapResolvers::from_resolvers(resolvers),
+    );
     let mut all = args.to_vec();
     all.push(settle.into());
     let child = if through_shell {
@@ -367,7 +375,7 @@ fn promised(
 fn settled(
     _: &JsValue,
     args: &[JsValue],
-    resolvers: &ResolvingFunctions,
+    resolvers: &HeapResolvers,
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let (error, stdout, stderr) = (arg(args, 0), arg(args, 1), arg(args, 2));
@@ -375,17 +383,13 @@ fn settled(
         let result = object(context);
         result.set(js_string!("stdout"), stdout, false, context)?;
         result.set(js_string!("stderr"), stderr, false, context)?;
-        resolvers
-            .resolve
-            .call(&JsValue::undefined(), &[result.into()], context)?;
+        resolvers.resolve(result.into(), context)?;
     } else {
         if let Some(e) = error.as_object() {
             e.set(js_string!("stdout"), stdout, false, context)?;
             e.set(js_string!("stderr"), stderr, false, context)?;
         }
-        resolvers
-            .reject
-            .call(&JsValue::undefined(), &[error], context)?;
+        resolvers.reject(error, context)?;
     }
     Ok(JsValue::undefined())
 }

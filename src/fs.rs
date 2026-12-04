@@ -15,6 +15,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use boa_engine::heap::HeapObj;
 use boa_engine::{
     Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, js_string,
     native_function::NativeFunctionPointer,
@@ -1676,14 +1677,8 @@ pub(super) const FILE_HANDLE_METHODS: &[(&str, usize, NativeFunctionPointer)] = 
 // ─── The module ─────────────────────────────────────────────────────────────────────────────
 
 /// `fs.promises.readFile`: the operation's outcome as a promise.
-fn promised(
-    this: &JsValue,
-    args: &[JsValue],
-    op: &JsValue,
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let outcome = crate::call(context, op, this, args);
-    settled(outcome, context)
+fn promised(this: &JsValue, args: &[JsValue], op: &HeapObj, cx: &mut Context) -> JsResult<JsValue> {
+    settled(crate::call(cx, &op.to_js_object().into(), this, args), cx)
 }
 
 /// The callback a callback form was given: its last argument, which must be a function.
@@ -1709,11 +1704,11 @@ fn callback_of<'a>(
 fn with_callback(
     this: &JsValue,
     args: &[JsValue],
-    op: &JsValue,
+    op: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let (callback, rest) = callback_of(args, context)?;
-    let outcome = crate::call(context, op, this, rest);
+    let outcome = crate::call(context, &op.to_js_object().into(), this, rest);
     let callback_args = match outcome {
         Ok(value) => vec![JsValue::null(), value],
         Err(error) => vec![error.into_opaque(context)?],
@@ -1764,7 +1759,6 @@ fn table_exports(
             *length,
             *operation,
         );
-        let op: JsValue = op.into();
         fs.set(
             JsString::from(format!("{name}Sync")),
             op.clone(),
@@ -1772,10 +1766,10 @@ fn table_exports(
             context,
         )?;
         if *in_promises {
-            let promise = closure(context, name, *length, promised, op.clone());
+            let promise = closure(context, name, *length, promised, HeapObj::from(op.clone()));
             promises.set(JsString::from(*name), promise, false, context)?;
         }
-        let callback = closure(context, name, *length + 1, with_callback, op);
+        let callback = closure(context, name, *length + 1, with_callback, HeapObj::from(op));
         fs.set(JsString::from(*name), callback, false, context)?;
     }
     async_io::install_write_exports(context, original, fs, promises)?;

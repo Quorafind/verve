@@ -4,6 +4,7 @@ use crate::{
     dom_events::{dispatch, dom, new_event, new_event_of},
     native::{arg, array, closure, get, hidden, invoke, js_text, list_of, object, text_of},
 };
+use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, js_string};
 use boa_gc::{Finalize, Trace};
 use std::{
@@ -47,7 +48,7 @@ impl Write for Memory {
 struct Wire {
     #[unsafe_ignore_trace]
     socket: RefCell<tungstenite::WebSocket<Memory>>,
-    transport: JsValue,
+    transport: HeapVal,
 }
 fn wire(target: &JsValue, cx: &mut Context) -> JsResult<JsObject> {
     get(target, "__webSocket", cx)?
@@ -64,7 +65,7 @@ fn flush(target: &JsValue, payload: usize, cx: &mut Context) -> JsResult<()> {
         let _ = ws.flush();
         (
             std::mem::take(&mut ws.get_mut().output),
-            native.transport.clone(),
+            native.transport.to_js_value(),
         )
     };
     if bytes.is_empty() {
@@ -74,13 +75,13 @@ fn flush(target: &JsValue, payload: usize, cx: &mut Context) -> JsResult<()> {
         cx,
         "",
         0,
-        |_, _, (target, payload): &(JsValue, f64), _| {
-            crate::messaging::socket_part(target, |_, _, _, buffered| {
+        |_, _, (target, payload): &(HeapVal, f64), _| {
+            crate::messaging::socket_part(target.as_js_value(), |_, _, _, buffered| {
                 *buffered = (*buffered - *payload).max(0.)
             })?;
             Ok(JsValue::undefined())
         },
-        (target.clone(), payload as f64),
+        (HeapVal::from_js_value(target.clone()), payload as f64),
     );
     let buffer = crate::encoding::make_buffer(cx, bytes)?;
     invoke(&transport, "write", &[buffer, callback.into()], cx)?;
@@ -115,7 +116,7 @@ fn finish(
             cx,
         )?;
     }
-    let class = dom(cx)?.close_event.clone();
+    let class = dom(cx)?.close_event.to_js_object();
     let close = new_event_of(
         cx,
         &class,
@@ -155,7 +156,7 @@ fn receive(target: &JsObject, bytes: Vec<u8>, cx: &mut Context) -> JsResult<()> 
         };
         match message {
             Ok(Message::Text(text)) => {
-                let class = dom(cx)?.message_event.clone();
+                let class = dom(cx)?.message_event.to_js_object();
                 let event =
                     new_event_of(cx, &class, "message", &[("data", js_text(text.as_str()))])?;
                 dispatch(target, &event, cx)?;
@@ -172,7 +173,7 @@ fn receive(target: &JsObject, bytes: Vec<u8>, cx: &mut Context) -> JsResult<()> 
                     let parts = array(cx, vec![buffer]);
                     blob.construct(&[parts], None, cx)?.into()
                 };
-                let class = dom(cx)?.message_event.clone();
+                let class = dom(cx)?.message_event.to_js_object();
                 let event = new_event_of(cx, &class, "message", &[("data", data)])?;
                 dispatch(target, &event, cx)?;
             }
@@ -301,7 +302,8 @@ pub(crate) fn connect(
         cx,
         "",
         3,
-        |_, args, (target, expected, offered): &(JsObject, String, Vec<String>), cx| {
+        |_, args, (target, expected, offered): &(HeapObj, String, Vec<String>), cx| {
+            let target_obj = target.as_js_object();
             let response = arg(args, 0);
             let transport = arg(args, 1);
             let h = get(&response, "headers", cx)?;
@@ -321,7 +323,7 @@ pub(crate) fn connect(
                 || (!offered.is_empty() && selected.is_empty())
                 || !get(&h, "sec-websocket-extensions", cx)?.is_undefined()
             {
-                fail(target, cx)?;
+                fail(target_obj, cx)?;
                 invoke(&transport, "destroy", &[], cx)?;
                 return Ok(JsValue::undefined());
             }
@@ -338,21 +340,31 @@ pub(crate) fn connect(
                 None,
                 Wire {
                     socket: RefCell::new(ws),
-                    transport: transport.clone(),
+                    transport: HeapVal::from_js_value(transport.clone()),
                 },
                 cx.heap_mut(),
             );
-            hidden(target, js_string!("__webSocket"), native, cx)?;
-            hidden(target, js_string!("__wsTransport"), transport.clone(), cx)?;
-            hidden(target, js_string!("__wsProtocol"), js_text(&selected), cx)?;
-            crate::messaging::socket_part(&target.clone().into(), |_, state, _, _| *state = 1)?;
+            hidden(target_obj, js_string!("__webSocket"), native, cx)?;
+            hidden(
+                target_obj,
+                js_string!("__wsTransport"),
+                transport.clone(),
+                cx,
+            )?;
+            hidden(
+                target_obj,
+                js_string!("__wsProtocol"),
+                js_text(&selected),
+                cx,
+            )?;
+            crate::messaging::socket_part(&target_obj.clone().into(), |_, state, _, _| *state = 1)?;
             let data = closure(
                 cx,
                 "",
                 1,
-                |_, args, target: &JsObject, cx| {
+                |_, args, target: &HeapObj, cx| {
                     let bytes = crate::encoding::bytes_of(&arg(args, 0), cx)?.unwrap_or_default();
-                    receive(target, bytes, cx)?;
+                    receive(target.as_js_object(), bytes, cx)?;
                     Ok(JsValue::undefined())
                 },
                 target.clone(),
@@ -362,22 +374,22 @@ pub(crate) fn connect(
                 cx,
                 "",
                 0,
-                |_, _, target: &JsObject, cx| {
-                    finish(target, 1006, "", false, cx)?;
+                |_, _, target: &HeapObj, cx| {
+                    finish(target.as_js_object(), 1006, "", false, cx)?;
                     Ok(JsValue::undefined())
                 },
                 target.clone(),
             );
             invoke(&transport, "once", &[js_text("close"), close.into()], cx)?;
             let event = new_event(cx, "open")?;
-            dispatch(target, &event, cx)?;
+            dispatch(target_obj, &event, cx)?;
             let head = crate::encoding::bytes_of(&arg(args, 2), cx)?.unwrap_or_default();
             if !head.is_empty() {
-                receive(target, head, cx)?;
+                receive(target_obj, head, cx)?;
             }
             Ok(JsValue::undefined())
         },
-        (target.clone(), expected, offered),
+        (HeapObj::from_js_object(target.clone()), expected, offered),
     );
     invoke(&request, "once", &[js_text("upgrade"), upgrade.into()], cx)?;
     for name in ["error", "response"] {
@@ -385,7 +397,8 @@ pub(crate) fn connect(
             cx,
             "",
             0,
-            |_, _, target: &JsObject, cx| {
+            |_, _, target: &HeapObj, cx| {
+                let target = target.as_js_object();
                 fail(target, cx)?;
                 let request = get(&target.clone().into(), "__wsRequest", cx)?;
                 let socket = get(&request, "socket", cx)?;
@@ -394,7 +407,7 @@ pub(crate) fn connect(
                 }
                 Ok(JsValue::undefined())
             },
-            target.clone(),
+            HeapObj::from_js_object(target.clone()),
         );
         invoke(&request, "once", &[js_text(name), error.into()], cx)?;
     }
@@ -457,7 +470,8 @@ pub(crate) fn close(
             cx,
             "",
             0,
-            |_, _, target: &JsValue, cx| {
+            |_, _, target: &HeapVal, cx| {
+                let target = target.as_js_value();
                 if crate::messaging::socket_part(target, |_, state, _, _| *state == 2)? {
                     if let Some(object) = target.as_object() {
                         finish(&object, 1006, "", false, cx)?;
@@ -467,7 +481,7 @@ pub(crate) fn close(
                 }
                 Ok(JsValue::undefined())
             },
-            target.clone(),
+            HeapVal::from_js_value(target.clone()),
         );
         let set = crate::native::global(cx, "setTimeout")?;
         if let Some(set) = set.as_callable() {

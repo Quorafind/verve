@@ -4,7 +4,9 @@
 //! module, `crate::child_process`.
 
 use boa_engine::{
-    Context, JsObject, JsResult, JsString, JsValue, js_string,
+    Context, JsObject, JsResult, JsString, JsValue,
+    heap::{HeapObj, HeapVal},
+    js_string,
     native_function::NativeFunctionPointer,
 };
 
@@ -77,23 +79,32 @@ pub(crate) fn fail_later_with(
         context,
         "",
         0,
-        |_, _, (target, error, close): &(JsObject, JsValue, JsValue), cx| {
-            let target: JsValue = target.clone().into();
+        |_, _, (target, error, close): &(HeapObj, HeapVal, HeapVal), cx| {
+            let target: JsValue = target.to_js_object().into();
             let listening = invoke(&target, "listenerCount", &[js_text("error")], cx)?;
             if listening.to_number(cx)? > 0. {
-                invoke(&target, "emit", &[js_text("error"), error.clone()], cx)?;
+                invoke(
+                    &target,
+                    "emit",
+                    &[js_text("error"), error.to_js_value()],
+                    cx,
+                )?;
             }
-            if close.is_object() {
+            if close.as_js_value().is_object() {
                 if let Some(t) = target.as_object() {
                     t.set(js_string!("destroyed"), true, false, cx)?;
                 }
                 let mut args = vec![js_text("close")];
-                args.extend(crate::native::list_of(close, cx)?);
+                args.extend(crate::native::list_of(close.as_js_value(), cx)?);
                 invoke(&target, "emit", &args, cx)?;
             }
             Ok(JsValue::undefined())
         },
-        (target.clone(), error, close),
+        (
+            HeapObj::from(target.clone()),
+            HeapVal::from(error),
+            HeapVal::from(close),
+        ),
     );
     crate::microtask(context, fire.into(), Vec::new());
 }
@@ -213,15 +224,15 @@ const SOCKET_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
                     cx,
                     "",
                     0,
-                    |_, _, s: &JsObject, cx| {
+                    |_, _, s: &HeapObj, cx| {
                         invoke(
-                            &s.clone().into(),
+                            &s.to_js_object().into(),
                             "emit",
                             &[js_text("close"), false.into()],
                             cx,
                         )
                     },
-                    socket.clone(),
+                    HeapObj::from(socket.clone()),
                 );
                 crate::microtask(cx, fire.into(), Vec::new());
             }

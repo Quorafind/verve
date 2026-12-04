@@ -42,13 +42,14 @@ use boa_engine::{
     Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Script, Source,
     context::intrinsics::Intrinsics,
     error::{EngineError, RuntimeLimitError},
+    heap::{HeapRefCell, HeapVal},
     js_string,
     module::{ModuleRequest, Referrer},
     native_function::NativeFunctionPointer,
     object::builtins::{JsProxy, JsWeakMap},
     realm::Realm,
 };
-use boa_gc::{Finalize, GcRefCell, Trace};
+use boa_gc::{Finalize, Trace};
 
 use crate::native::{
     ClassSpec, arg, arg_text, array, class, coded_error, exports, get, hidden, invoke, js_text,
@@ -90,7 +91,7 @@ struct Contextified {
     #[unsafe_ignore_trace]
     compiling: Cell<bool>,
     /// `importModuleDynamically`: the context's, or the last script's run in it.
-    import: GcRefCell<JsValue>,
+    import: HeapRefCell<HeapVal>,
 }
 
 fn contextified<R>(realm: &Realm, f: impl FnOnce(&Contextified) -> R) -> Option<R> {
@@ -127,8 +128,8 @@ pub(crate) fn guard_import(
         Referrer::Realm(realm) => realm.clone(),
         Referrer::Script(script) => script.realm().clone(),
     };
-    let callback = contextified(&realm, |c| c.import.borrow().clone())
-        .or_else(|| contextified(context.realm(), |c| c.import.borrow().clone()));
+    let callback = contextified(&realm, |c| c.import.borrow().to_js_value())
+        .or_else(|| contextified(context.realm(), |c| c.import.borrow().to_js_value()));
     let Some(callback) = callback else {
         return Ok(());
     };
@@ -334,7 +335,7 @@ fn create_context(
         #[cfg(feature = "wasm")]
         wasm: options.wasm,
         compiling: Cell::new(false),
-        import: GcRefCell::new(options.import),
+        import: HeapRefCell::new(HeapVal::from_js_value(options.import)),
     });
     let record =
         JsObject::from_proto_and_data_in(None, ContextRealm(realm.clone()), context.heap_mut());
@@ -537,7 +538,9 @@ fn run_script_in(
     let (code, filename) = script_code(this, context)?;
     let import = get(this, "__import", context)?;
     if !import.is_undefined() {
-        contextified(realm, |c| *c.import.borrow_mut() = import);
+        contextified(realm, |c| {
+            *c.import.borrow_mut() = HeapVal::from_js_value(import);
+        });
     }
     let timeout = timeout_of(options, context)?;
     run_in_realm(&code, &filename, realm, timeout, context)

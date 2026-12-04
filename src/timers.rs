@@ -9,13 +9,16 @@
 //! `scheduler.wait` and `scheduler.yield`.
 
 use boa_engine::{
-    Context, JsNativeError, JsObject, JsResult, JsSymbol, JsValue,
-    builtins::promise::ResolvingFunctions, js_string, native_function::NativeFunctionPointer,
+    Context, JsNativeError, JsResult, JsSymbol, JsValue,
+    heap::{HeapObj, HeapVal},
+    js_string,
+    native_function::NativeFunctionPointer,
     object::builtins::JsPromise,
 };
 
 use crate::native::{
-    ClassSpec, arg, array, class, closure, exports, function, get, hidden, invoke, js_text, object,
+    ClassSpec, HeapResolvers, arg, array, class, closure, exports, function, get, hidden, invoke,
+    js_text, object,
 };
 use crate::{Millis, Timer, hooks, shared};
 
@@ -195,12 +198,10 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
 fn fire(
     _: &JsValue,
     _: &[JsValue],
-    (resolvers, value): &(ResolvingFunctions, JsValue),
+    (resolvers, value): &(HeapResolvers, HeapVal),
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    resolvers
-        .resolve
-        .call(&JsValue::undefined(), std::slice::from_ref(value), context)?;
+    resolvers.resolve(value.to_js_value(), context)?;
     Ok(JsValue::undefined())
 }
 
@@ -208,16 +209,12 @@ fn fire(
 fn aborted(
     _: &JsValue,
     _: &[JsValue],
-    (resolvers, id, signal): &(ResolvingFunctions, JsValue, JsValue),
+    (resolvers, id, signal): &(HeapResolvers, u32, HeapVal),
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    if let Some(id) = id.as_number() {
-        crate::clear_timer(context, id as u32);
-    }
-    let error = abort_error(signal, context)?;
-    resolvers
-        .reject
-        .call(&JsValue::undefined(), &[error], context)?;
+    crate::clear_timer(context, *id);
+    let error = abort_error(signal.as_js_value(), context)?;
+    resolvers.reject(error, context)?;
     Ok(JsValue::undefined())
 }
 
@@ -234,7 +231,14 @@ fn delayed(
         return Ok(JsPromise::reject(boa_engine::JsError::from_opaque(error), context)?.into());
     }
     let (promise, resolvers) = JsPromise::new_pending(context);
-    let callback = closure(context, "", 0, fire, (resolvers.clone(), value));
+    let resolvers = HeapResolvers::from_resolvers(resolvers);
+    let callback = closure(
+        context,
+        "",
+        0,
+        fire,
+        (resolvers.clone(), HeapVal::from(value)),
+    );
     let id = crate::set_timeout_as(context, callback.into(), delay, false, true, Vec::new());
     if signal.is_object() {
         let listener = closure(
@@ -242,7 +246,7 @@ fn delayed(
             "",
             0,
             aborted,
-            (resolvers, JsValue::from(id), signal.clone()),
+            (resolvers, id, HeapVal::from(signal.clone())),
         );
         let once = object(context);
         once.set(js_string!("once"), true, false, context)?;
@@ -261,9 +265,10 @@ fn delayed(
 fn interval_tick(
     _: &JsValue,
     _: &[JsValue],
-    iterator: &JsObject,
+    iterator: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let iterator = iterator.as_js_object();
     let waiting =
         crate::native::list_of(&iterator.get(js_string!("__waiting"), context)?, context)?;
     let value = iterator.get(js_string!("__value"), context)?;
@@ -336,7 +341,13 @@ fn interval_iterator(delay: f64, value: JsValue, context: &mut Context) -> JsRes
     hidden(&iterator, js_string!("__ticks"), 0, context)?;
     let waiting = array(context, Vec::new());
     hidden(&iterator, js_string!("__waiting"), waiting, context)?;
-    let tick = closure(context, "", 0, interval_tick, iterator.clone());
+    let tick = closure(
+        context,
+        "",
+        0,
+        interval_tick,
+        HeapObj::from(iterator.clone()),
+    );
     let id = crate::set_timeout_as(context, tick.into(), delay, true, true, Vec::new());
     hidden(&iterator, js_string!("__id"), id, context)?;
     Ok(iterator.into())

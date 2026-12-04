@@ -4,9 +4,9 @@
 //! that world's own, which carries what the listener did to it (`preventDefault`,
 //! `stopPropagation`) back to the dispatch.
 
+use boa_engine::heap::{HeapBox, HeapObj, HeapRefCell, HeapVal};
 use boa_engine::realm::Realm;
 use boa_engine::{Context, Finalize, JsObject, JsResult, JsValue, Trace, js_string};
-use boa_gc::{Gc, GcRefCell};
 
 use super::{EventData, EventState, Kind, Listener, TargetData, call_listener, dom, holder};
 use crate::clone::Cloned;
@@ -51,7 +51,7 @@ fn counterpart(target: &JsValue, context: &mut Context) -> JsResult<Option<JsVal
 
 #[derive(Trace, Finalize)]
 struct Named {
-    prototype: JsObject,
+    prototype: HeapObj,
     #[unsafe_ignore_trace]
     name: &'static str,
 }
@@ -59,17 +59,17 @@ struct Named {
 /// The prototypes of the web classes a realm made, with their names: what tells an event's class
 /// without asking the page, whose `constructor` and globals are its own to change.
 #[derive(Clone, Trace, Finalize)]
-struct ClassNames(Gc<GcRefCell<Vec<Named>>>);
+struct ClassNames(HeapBox<HeapRefCell<Vec<Named>>>);
 
 /// Notes that `prototype` is the web class `name`'s in the running realm.
 pub(super) fn register_class(context: &Context, prototype: &JsObject, name: &'static str) {
     let names = realm_data::<ClassNames>(context).unwrap_or_else(|| {
-        let names = ClassNames(Gc::new(GcRefCell::new(Vec::new())));
+        let names = ClassNames(HeapBox::new(HeapRefCell::new(Vec::new())));
         set_realm_data(context, names.clone());
         names
     });
     names.0.borrow_mut().push(Named {
-        prototype: prototype.clone(),
+        prototype: HeapObj::from_js_object(prototype.clone()),
         name,
     });
 }
@@ -82,7 +82,7 @@ fn class_name(event: &JsObject, context: &Context) -> Option<&'static str> {
     while let Some(prototype) = at {
         if let Some(found) = names
             .iter()
-            .find(|n| JsObject::equals(&n.prototype, &prototype))
+            .find(|n| JsObject::equals(n.prototype.as_js_object(), &prototype))
         {
             return Some(found.name);
         }
@@ -98,7 +98,7 @@ fn class_prototype(name: &str, context: &Context) -> Option<JsObject> {
     names
         .iter()
         .find(|n| n.name == name)
-        .map(|n| n.prototype.clone())
+        .map(|n| n.prototype.to_js_object())
 }
 
 /// Calls `listener` in its own world for `event`, dispatched in another, at `this`.
@@ -169,6 +169,7 @@ fn mirror_of(event: &JsObject, source: &Source, context: &mut Context) -> JsResu
         Some(prototype) => prototype,
         None => dom(context)?
             .event
+            .as_js_object()
             .get(js_string!("prototype"), context)?
             .as_object()
             .expect("the Event class has a prototype"),
@@ -180,7 +181,7 @@ fn mirror_of(event: &JsObject, source: &Source, context: &mut Context) -> JsResu
     translate(&mut state, &source.realm, context)?;
     Ok(JsObject::from_proto_and_data_in(
         prototype,
-        EventData(GcRefCell::new(state)),
+        EventData(HeapRefCell::new(state)),
         context.heap_mut(),
     ))
 }
@@ -205,32 +206,23 @@ fn translate(state: &mut EventState, from: &Realm, context: &mut Context) -> JsR
             Err(_) => Ok(JsValue::null()),
         }
     };
-    state.target = same(&state.target, context)?;
-    state.current = same(&state.current, context)?;
+    state.target = HeapVal::from_js_value(same(state.target.as_js_value(), context)?);
+    state.current = HeapVal::from_js_value(same(state.current.as_js_value(), context)?);
     let mut path = Vec::with_capacity(state.path.len());
     for item in &state.path {
-        if let Some(item) = counterpart(item, context)? {
-            path.push(item);
+        if let Some(item) = counterpart(item.as_js_value(), context)? {
+            path.push(HeapVal::from_js_value(item));
         }
     }
     state.path = path;
     for (_, value) in &mut state.fields {
-        *value = mine(value, context)?;
+        *value = HeapVal::from_js_value(mine(value.as_js_value(), context)?);
     }
     Ok(())
 }
 
-/// A new target on `prototype` that a host knows by `id` — a node of its document. See
-/// [`super::host_id`] and [`super::hold`].
-pub fn host_target(prototype: JsObject, id: u64) -> JsObject {
-    let kind = Kind::Host {
-        id,
-        held: Vec::new(),
-    };
-    JsObject::from_proto_and_data(prototype, TargetData::new(kind))
-}
-
-/// [`host_target`] allocating in `heap`.
+/// A new target on `prototype` that a host knows by `id` — a node of its document — allocated in
+/// `heap`. See [`super::host_id`] and [`super::hold`].
 pub fn host_target_in(prototype: JsObject, id: u64, heap: &mut boa_engine::heap::Heap) -> JsObject {
     let kind = Kind::Host {
         id,
@@ -239,21 +231,8 @@ pub fn host_target_in(prototype: JsObject, id: u64, heap: &mut boa_engine::heap:
     JsObject::from_proto_and_data_in(prototype, TargetData::new(kind), heap)
 }
 
-/// [`host_target`] for a node that has an object in another world already: `sibling`, which the
+/// [`host_target_in`] for a node that has an object in another world already: `sibling`, which the
 /// new one shares its listeners with, as every world's objects for a node hear the same events.
-pub fn host_target_beside(prototype: JsObject, id: u64, sibling: &JsObject) -> JsObject {
-    let kind = Kind::Host {
-        id,
-        held: Vec::new(),
-    };
-    let data = match sibling.downcast_ref::<TargetData>() {
-        Some(sibling) => sibling.sharing(kind),
-        None => TargetData::new(kind),
-    };
-    JsObject::from_proto_and_data(prototype, data)
-}
-
-/// [`host_target_beside`] allocating in `heap`.
 pub fn host_target_beside_in(
     prototype: JsObject,
     id: u64,

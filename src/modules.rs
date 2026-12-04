@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use boa_engine::{
     Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Module, Source,
-    js_string, object::builtins::JsArray, script::Script,
+    heap::HeapVal, js_string, object::builtins::JsArray, script::Script,
 };
 
 use crate::fs::sys;
@@ -662,14 +662,14 @@ pub(crate) fn require_function(
 ) -> JsResult<JsValue> {
     let folder = &clean(folder);
     let captured = (
-        path_text(folder),
-        module.map_or(JsValue::undefined(), JsValue::from),
+        HeapVal::from(path_text(folder)),
+        HeapVal::from(module.map_or(JsValue::undefined(), JsValue::from)),
     );
     let require = closure(
         context,
         "require",
         1,
-        |_, args, (folder, module): &(JsValue, JsValue), context| {
+        |_, args, (folder, module): &(HeapVal, HeapVal), context| {
             let name = arg(args, 0);
             if !name.is_string() {
                 return Err(crate::native::coded_error(
@@ -691,9 +691,9 @@ pub(crate) fn require_function(
             }
             require(
                 context,
-                &folder_of(folder),
+                &folder_of(folder.as_js_value()),
                 &name,
-                module.as_object().as_ref(),
+                module.as_js_value().as_object().as_ref(),
             )
         },
         captured.clone(),
@@ -702,10 +702,10 @@ pub(crate) fn require_function(
         context,
         "resolve",
         2,
-        |_, args, (folder, _): &(JsValue, JsValue), context| {
+        |_, args, (folder, _): &(HeapVal, HeapVal), context| {
             let name = arg_text(args, 0, context)?;
             // `{ paths: [...] }`: the folders to resolve from instead of the module's own.
-            let mut folders = vec![folder_of(folder)];
+            let mut folders = vec![folder_of(folder.as_js_value())];
             if let Some(paths) = get(&arg(args, 1), "paths", context)?.as_object() {
                 folders = crate::native::list_of(&paths.into(), context)?
                     .iter()
@@ -728,12 +728,15 @@ pub(crate) fn require_function(
         context,
         "paths",
         1,
-        |_, args, (folder, _): &(JsValue, JsValue), context| {
+        |_, args, (folder, _): &(HeapVal, HeapVal), context| {
             let name = arg_text(args, 0, context)?;
             if is_builtin(context, &name) && !is_path(&name) {
                 return Ok(JsValue::null());
             }
-            Ok(array(context, lookup_paths(&folder_of(folder))))
+            Ok(array(
+                context,
+                lookup_paths(&folder_of(folder.as_js_value())),
+            ))
         },
         captured,
     );

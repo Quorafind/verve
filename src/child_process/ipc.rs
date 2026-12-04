@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
 use boa_gc::{Finalize, Trace};
 
@@ -91,7 +92,7 @@ fn frame(mode: Serialization, payload: &[u8]) -> Vec<u8> {
 /// What the data handler of one channel holds.
 #[derive(Clone, Trace, Finalize)]
 struct Receiver {
-    owner: JsObject,
+    owner: HeapObj,
     #[unsafe_ignore_trace]
     decoder: Rc<RefCell<Decoder>>,
     #[unsafe_ignore_trace]
@@ -124,16 +125,16 @@ pub(super) fn attach(
             context,
             name,
             0,
-            |_, _, (socket, refed): &(JsObject, bool), cx| {
-                network::set_ref(&socket.clone().into(), *refed, cx)
+            |_, _, (socket, refed): &(HeapObj, bool), cx| {
+                network::set_ref(&socket.to_js_object().into(), *refed, cx)
             },
-            (socket.clone(), refed),
+            (HeapObj::from(socket.clone()), refed),
         );
         channel.set(boa_engine::JsString::from(name), toggle, false, context)?;
     }
     owner.set(js_string!("channel"), channel, false, context)?;
     let receiver = Receiver {
-        owner: owner.clone(),
+        owner: HeapObj::from(owner.clone()),
         decoder: Rc::new(RefCell::new(Decoder::new(mode))),
         mode,
     };
@@ -144,11 +145,11 @@ pub(super) fn attach(
         context,
         "",
         0,
-        |_, _, owner: &JsObject, cx| {
-            disconnected(owner, cx)?;
+        |_, _, owner: &HeapObj, cx| {
+            disconnected(owner.as_js_object(), cx)?;
             Ok(JsValue::undefined())
         },
-        owner.clone(),
+        HeapObj::from(owner.clone()),
     );
     invoke(&this, "once", &[js_text("close"), on_close.into()], context)?;
     // An error on a channel is a disconnect, not a crash.
@@ -168,7 +169,7 @@ fn received(
         return Ok(JsValue::undefined());
     };
     let frames = receiver.decoder.borrow_mut().push(&bytes);
-    let owner: JsValue = receiver.owner.clone().into();
+    let owner: JsValue = receiver.owner.to_js_object().into();
     for payload in frames {
         match decode(receiver.mode, &payload, context) {
             Ok(message) if handle_cmd(&message, context)? == Some(CMD_ACK) => {
@@ -445,10 +446,15 @@ pub(super) fn send(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
                     context,
                     "",
                     0,
-                    |_, _, (owner, error): &(JsValue, JsValue), cx| {
-                        invoke(owner, "emit", &[js_text("error"), error.clone()], cx)
+                    |_, _, (owner, error): &(HeapVal, HeapVal), cx| {
+                        invoke(
+                            &owner.to_js_value(),
+                            "emit",
+                            &[js_text("error"), error.to_js_value()],
+                            cx,
+                        )
                     },
-                    (this.clone(), error),
+                    (HeapVal::from(this.clone()), HeapVal::from(error)),
                 );
                 crate::microtask(context, emit.into(), Vec::new());
             }
@@ -486,15 +492,17 @@ pub(super) fn send(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
         context,
         "",
         1,
-        |_, args, (callback, owner, socket): &(Option<JsValue>, JsValue, JsValue), cx| {
-            if get(socket, "writableLength", cx)?.as_number() == Some(0.) {
+        |_, args, (callback, owner, socket): &(Option<HeapVal>, HeapVal, HeapVal), cx| {
+            let socket = socket.to_js_value();
+            if get(&socket, "writableLength", cx)?.as_number() == Some(0.) {
+                let owner = owner.to_js_value();
                 let mut listeners = 0.;
                 for event in ["message", "disconnect"] {
-                    let count = invoke(owner, "listenerCount", &[js_text(event)], cx)?;
+                    let count = invoke(&owner, "listenerCount", &[js_text(event)], cx)?;
                     listeners += count.as_number().unwrap_or(0.);
                 }
                 if listeners == 0. {
-                    network::set_ref(socket, false, cx)?;
+                    network::set_ref(&socket, false, cx)?;
                 }
             }
             if let Some(callback) = callback {
@@ -504,11 +512,15 @@ pub(super) fn send(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
                 } else {
                     error
                 };
-                crate::call(cx, callback, &JsValue::undefined(), &[error])?;
+                crate::call(cx, &callback.to_js_value(), &JsValue::undefined(), &[error])?;
             }
             Ok(JsValue::undefined())
         },
-        (callback, this.clone(), socket.clone()),
+        (
+            callback.map(HeapVal::from),
+            HeapVal::from(this.clone()),
+            HeapVal::from(socket.clone()),
+        ),
     );
     invoke(&socket, "write", &[buffer, done.into()], context)
 }
@@ -648,8 +660,8 @@ pub(super) fn disconnect(
         context,
         "",
         0,
-        |_, _, socket: &JsValue, cx| invoke(socket, "destroy", &[], cx),
-        socket.clone(),
+        |_, _, socket: &HeapVal, cx| invoke(&socket.to_js_value(), "destroy", &[], cx),
+        HeapVal::from(socket.clone()),
     );
     invoke(&socket, "once", &[js_text("finish"), close.into()], context)?;
     invoke(&socket, "end", &[], context)?;
@@ -715,32 +727,33 @@ pub(crate) fn join_parent(context: &mut Context) -> JsResult<()> {
         context,
         "",
         1,
-        |_, args, socket: &JsObject, cx| {
+        |_, args, socket: &HeapObj, cx| {
             let event = crate::print(&arg(args, 0));
             if event == "message" || event == "disconnect" {
-                network::set_ref(&socket.clone().into(), true, cx)?;
+                network::set_ref(&socket.to_js_object().into(), true, cx)?;
             }
             Ok(JsValue::undefined())
         },
-        socket.clone(),
+        HeapObj::from(socket.clone()),
     );
     // And lets it go again once nobody does.
     let unwatch = closure(
         context,
         "",
         1,
-        |_, _, (process, socket): &(JsValue, JsObject), cx| {
+        |_, _, (process, socket): &(HeapVal, HeapObj), cx| {
+            let process = process.to_js_value();
             let mut listeners = 0.;
             for event in ["message", "disconnect"] {
-                let count = invoke(process, "listenerCount", &[js_text(event)], cx)?;
+                let count = invoke(&process, "listenerCount", &[js_text(event)], cx)?;
                 listeners += count.as_number().unwrap_or(0.);
             }
             if listeners == 0. {
-                network::set_ref(&socket.clone().into(), false, cx)?;
+                network::set_ref(&socket.to_js_object().into(), false, cx)?;
             }
             Ok(JsValue::undefined())
         },
-        (process.clone(), socket),
+        (HeapVal::from(process.clone()), HeapObj::from(socket)),
     );
     invoke(
         &process,

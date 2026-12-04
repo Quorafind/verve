@@ -20,6 +20,7 @@ mod number;
 
 use std::cmp::Ordering;
 
+use boa_engine::heap::HeapObj;
 use boa_engine::{
     Context, Finalize, JsData, JsObject, JsResult, JsString, JsSymbol, JsValue, NativeFunction,
     Trace, js_string,
@@ -359,17 +360,17 @@ fn intl_class(
     let constructor: JsObject = FunctionObjectBuilder::new(
         &realm,
         NativeFunction::from_copy_closure_with_captures(
-            |this, args, (prototype, make): &(JsObject, MakeBox), context| {
+            |this, args, (prototype, make): &(HeapObj, MakeBox), context| {
                 let own = match this.as_object() {
                     Some(new_target) => new_target
                         .get(js_string!("prototype"), context)?
                         .as_object(),
                     None => None,
                 };
-                let own = own.unwrap_or_else(|| prototype.clone());
+                let own = own.unwrap_or_else(|| prototype.to_js_object());
                 Ok((make.0)(&own, args, context)?.into())
             },
-            (prototype.clone(), MakeBox(make)),
+            (HeapObj::from(prototype.clone()), MakeBox(make)),
         ),
     )
     .name(JsString::from(name))
@@ -459,7 +460,7 @@ pub(crate) fn joined(parts: &[(&str, String)]) -> String {
 pub(crate) fn bound(
     this: &JsValue,
     key: &str,
-    f: fn(&JsValue, &[JsValue], &JsObject, &mut Context) -> JsResult<JsValue>,
+    f: fn(&JsValue, &[JsValue], &HeapObj, &mut Context) -> JsResult<JsValue>,
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let object = this
@@ -469,7 +470,7 @@ pub(crate) fn bound(
     if object.has_own_property(slot.clone(), context)? {
         return object.get(slot, context);
     }
-    let function = crate::native::closure(context, "", 1, f, object.clone());
+    let function = crate::native::closure(context, "", 1, f, HeapObj::from(object.clone()));
     hidden(&object, slot, function.clone(), context)?;
     Ok(function.into())
 }
@@ -673,10 +674,13 @@ fn make_collator(
 fn collator_compare(
     _: &JsValue,
     args: &[JsValue],
-    collator: &JsObject,
+    collator: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let data: CollatorData = data_of(&collator.clone().into(), "Collator.prototype.compare")?;
+    let data: CollatorData = data_of(
+        &collator.to_js_object().into(),
+        "Collator.prototype.compare",
+    )?;
     let a = arg_text(args, 0, context)?;
     let b = arg_text(args, 1, context)?;
     let order = collate_with(
@@ -1845,12 +1849,8 @@ fn route_prototypes(context: &mut Context) -> JsResult<()> {
             let a = text_of(this, cx)?;
             let b = arg_text(args, 0, cx)?;
             let collator = make_collator(&object(cx), &[arg(args, 1), arg(args, 2)], cx)?;
-            collator_compare(
-                &JsValue::undefined(),
-                &[js_text(&a), js_text(&b)],
-                &collator,
-                cx,
-            )
+            let pair = [js_text(&a), js_text(&b)];
+            collator_compare(&JsValue::undefined(), &pair, &HeapObj::from(collator), cx)
         })],
     )?;
     Ok(())

@@ -38,7 +38,7 @@ fn weak_ref_clears_across_turns_and_finalization_registry_runs() {
     .unwrap();
     rt.run_microtasks();
     // After the microtask checkpoint, kept objects are cleared so GC can collect `obj`.
-    verve::boa_gc::force_collect();
+    rt.context().collect_gc();
     rt.run_microtasks();
     assert_eq!(
         verve::print(

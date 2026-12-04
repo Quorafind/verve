@@ -15,8 +15,8 @@
 //! or read as a pathname against `baseURL`.
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, Trace, js_string,
-    native_function::NativeFunctionPointer,
+    Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, Trace, heap::HeapObj,
+    js_string, native_function::NativeFunctionPointer,
 };
 
 use crate::native::{arg, arg_text, get, invoke, js_text, object, text_of, type_error};
@@ -313,7 +313,7 @@ fn regex_of(parts: &[Part], segment: &str) -> (String, Vec<String>, bool) {
 /// its groups.
 #[derive(Trace, Finalize, JsData)]
 struct Pattern {
-    regexes: Vec<JsObject>,
+    regexes: Vec<HeapObj>,
     #[unsafe_ignore_trace]
     patterns: Vec<String>,
     #[unsafe_ignore_trace]
@@ -555,7 +555,7 @@ fn construct(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
                 COMPONENTS[at]
             ))
         })?;
-        regexes.push(regex);
+        regexes.push(HeapObj::from_js_object(regex));
         names.push(group_names);
     }
     let prototype = new_target
@@ -641,7 +641,13 @@ fn run(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Opti
     };
     let (regexes, names) = {
         let data = pattern.downcast_ref::<Pattern>().expect("a pattern");
-        (data.regexes.clone(), data.names.clone())
+        (
+            data.regexes
+                .iter()
+                .map(HeapObj::to_js_object)
+                .collect::<Vec<_>>(),
+            data.names.clone(),
+        )
     };
     let result = object(context);
     result.set(js_string!("inputs"), inputs, false, context)?;

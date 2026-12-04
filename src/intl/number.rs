@@ -6,7 +6,9 @@
 //! currency, unit), notations (standard, scientific, engineering, compact), digit options,
 //! grouping and sign display are all here; the words and symbols are English's.
 
-use boa_engine::{Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace, js_string};
+use boa_engine::{
+    Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace, heap::HeapObj, js_string,
+};
 
 use super::{
     Accessors, Methods, bound, data_of, joined, option, option_number, option_str, options_of,
@@ -950,10 +952,13 @@ fn format_value(
 fn number_format(
     _: &JsValue,
     args: &[JsValue],
-    format: &JsObject,
+    format: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let data: NumberFormatData = data_of(&format.clone().into(), "NumberFormat.prototype.format")?;
+    let data: NumberFormatData = data_of(
+        &format.to_js_object().into(),
+        "NumberFormat.prototype.format",
+    )?;
     let parts = format_value(&data.options, &arg(args, 0), context)?;
     Ok(js_text(&joined(&parts)))
 }

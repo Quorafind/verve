@@ -400,7 +400,7 @@ fn a_host_tree_carries_an_event_down_and_back_up_its_path() {
     let target = events::classes(context).unwrap().event_target;
     // Three nodes, 1 in 2 in 3, and 3 in the window.
     let nodes: Vec<JsObject> = (1..=3)
-        .map(|id| events::host_target(target.1.clone(), id))
+        .map(|id| events::host_target_in(target.1.clone(), id, context.heap_mut()))
         .collect();
     for (name, node) in ["a", "b", "c"].iter().zip(&nodes) {
         context

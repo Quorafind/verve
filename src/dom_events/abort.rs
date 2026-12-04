@@ -1,5 +1,6 @@
 //! `AbortController` and `AbortSignal`, and the iteration `AbortSignal.any` takes its signals by.
 
+use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::native_function::NativeFunctionPointer;
 use boa_engine::{Context, JsError, JsObject, JsResult, JsValue, js_string};
 
@@ -8,12 +9,12 @@ use crate::native::{arg, closure, type_error};
 
 /// A signal not aborted, of the realm's own `AbortSignal`.
 pub(crate) fn new_signal(context: &mut Context) -> JsResult<JsObject> {
-    let prototype = dom(context)?.abort_signal_proto.clone();
+    let prototype = dom(context)?.abort_signal_proto.to_js_object();
     Ok(JsObject::from_proto_and_data_in(
         prototype,
         TargetData::new(Kind::Signal {
             aborted: false,
-            reason: JsValue::undefined(),
+            reason: HeapVal::undefined(),
             removals: Vec::new(),
             dependents: Vec::new(),
         }),
@@ -25,7 +26,7 @@ fn signal_state(this: &JsValue) -> JsResult<(bool, JsValue)> {
     with_target(this, |data| match &*data.kind.borrow() {
         Kind::Signal {
             aborted, reason, ..
-        } => Ok((*aborted, reason.clone())),
+        } => Ok((*aborted, reason.to_js_value())),
         _ => Err(type_error("Illegal invocation")),
     })?
 }
@@ -54,19 +55,19 @@ pub(crate) fn abort(signal: &JsObject, reason: JsValue, context: &mut Context) -
             return Ok(None);
         }
         *aborted = true;
-        *own = reason.clone();
+        *own = HeapVal::from_js_value(reason.clone());
         Ok(Some((std::mem::take(removals), std::mem::take(dependents))))
     })??;
     let Some((removals, dependents)) = taken else {
         return Ok(());
     };
     for (target, listener) in removals {
-        take_off(&target, &listener);
+        take_off(target.as_js_object(), &listener);
     }
     let event = new_event(context, "abort")?;
     dispatch(signal, &event, context)?;
     for dependent in dependents {
-        abort(&dependent, reason.clone(), context)?;
+        abort(dependent.as_js_object(), reason.clone(), context)?;
     }
     Ok(())
 }
@@ -111,12 +112,12 @@ pub(super) const SIGNAL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
             cx,
             "",
             0,
-            |_, _, signal: &JsObject, cx| {
+            |_, _, signal: &HeapObj, cx| {
                 let reason = dom_exception(cx, "signal timed out", "TimeoutError");
-                abort(signal, reason, cx)?;
+                abort(signal.as_js_object(), reason, cx)?;
                 Ok(JsValue::undefined())
             },
-            signal.clone(),
+            HeapObj::from_js_object(signal.clone()),
         );
         crate::set_timeout_as(cx, fire.into(), ms, false, true, Vec::new());
         Ok(signal.into())
@@ -134,7 +135,7 @@ pub(super) const SIGNAL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
         for source in signals {
             with_target(&source, |data| {
                 if let Kind::Signal { dependents, .. } = &mut *data.kind.borrow_mut() {
-                    dependents.push(result.clone());
+                    dependents.push(HeapObj::from_js_object(result.clone()));
                 }
             })?;
         }

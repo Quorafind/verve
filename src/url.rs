@@ -7,7 +7,9 @@
 use std::cell::RefCell;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, Trace, js_string,
+    Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, Trace,
+    heap::{HeapObj, HeapRefCell},
+    js_string,
     native_function::NativeFunctionPointer,
     object::builtins::JsArray,
     property::{PropertyDescriptor, PropertyKey},
@@ -22,7 +24,7 @@ struct UrlData {
     #[unsafe_ignore_trace]
     url: RefCell<url::Url>,
     /// Its `searchParams`, made once.
-    params: boa_gc::GcRefCell<Option<JsObject>>,
+    params: HeapRefCell<Option<HeapObj>>,
 }
 
 #[derive(Trace, Finalize, JsData)]
@@ -30,7 +32,7 @@ struct ParamsData {
     #[unsafe_ignore_trace]
     pairs: RefCell<Vec<(String, String)>>,
     /// The URL these are the query of, if they are one's.
-    owner: boa_gc::GcRefCell<Option<JsObject>>,
+    owner: HeapRefCell<Option<HeapObj>>,
 }
 
 /// The prototype `new_target` names, or `fallback`'s.
@@ -81,7 +83,7 @@ fn construct_url(
         prototype,
         UrlData {
             url: RefCell::new(url),
-            params: boa_gc::GcRefCell::new(None),
+            params: HeapRefCell::new(None),
         },
         context.heap_mut(),
     );
@@ -104,7 +106,7 @@ fn change_url(this: &JsValue, f: impl FnOnce(&mut url::Url)) -> JsResult<()> {
             .downcast_ref::<UrlData>()
             .ok_or_else(|| type_error("not a URL"))?;
         f(&mut data.url.borrow_mut());
-        data.params.borrow().clone()
+        data.params.borrow().as_ref().map(HeapObj::to_js_object)
     };
     if let Some(params) = params
         && let Some(params) = params.downcast_ref::<ParamsData>()
@@ -246,7 +248,8 @@ fn search_params(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResu
         .ok_or_else(|| type_error("not a URL"))?
         .params
         .borrow()
-        .clone();
+        .as_ref()
+        .map(HeapObj::to_js_object);
     if let Some(params) = existing {
         return Ok(params.into());
     }
@@ -256,12 +259,12 @@ fn search_params(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResu
         prototype,
         ParamsData {
             pairs: RefCell::new(pairs),
-            owner: boa_gc::GcRefCell::new(Some(object.clone())),
+            owner: HeapRefCell::new(Some(HeapObj::from_js_object(object.clone()))),
         },
         context.heap_mut(),
     );
     if let Some(data) = object.downcast_ref::<UrlData>() {
-        *data.params.borrow_mut() = Some(params.clone());
+        *data.params.borrow_mut() = Some(HeapObj::from_js_object(params.clone()));
     }
     Ok(params.into())
 }
@@ -289,7 +292,7 @@ const URL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
             prototype,
             UrlData {
                 url: RefCell::new(url),
-                params: boa_gc::GcRefCell::new(None),
+                params: HeapRefCell::new(None),
             },
             cx.heap_mut(),
         );
@@ -381,7 +384,7 @@ fn construct_params(
         prototype,
         ParamsData {
             pairs: RefCell::new(pairs),
-            owner: boa_gc::GcRefCell::new(None),
+            owner: HeapRefCell::new(None),
         },
         context.heap_mut(),
     )
@@ -416,7 +419,10 @@ fn change_pairs(this: &JsValue, f: impl FnOnce(&mut Vec<(String, String)>)) -> J
     let (query, owner) = {
         let data = object.downcast_ref::<ParamsData>().expect("checked");
         f(&mut data.pairs.borrow_mut());
-        (serialize(&data.pairs.borrow()), data.owner.borrow().clone())
+        (
+            serialize(&data.pairs.borrow()),
+            data.owner.borrow().as_ref().map(HeapObj::to_js_object),
+        )
     };
     if let Some(owner) = owner
         && let Some(url) = owner.downcast_ref::<UrlData>()

@@ -12,7 +12,8 @@ mod subtle_asym;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use boa_engine::{
     Context, Finalize, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    Trace, js_string, native_function::NativeFunctionPointer, object::builtins::JsUint8Array,
+    Trace, heap::HeapObj, js_string, native_function::NativeFunctionPointer,
+    object::builtins::JsUint8Array,
 };
 use ghash::universal_hash::UniversalHash;
 pub(crate) use keys::decrypt_private_key_pkcs8_der;
@@ -21,8 +22,8 @@ use sha2::digest::DynDigest;
 use std::cell::RefCell;
 
 use crate::native::{
-    arg, arg_text, array, closure, coded_error, function, get, hidden, js_text, methods, object,
-    text_of, type_error,
+    arg, arg_text, array, coded_error, function, get, hidden, js_text, methods, object, text_of,
+    type_error,
 };
 
 // ─── Randomness ─────────────────────────────────────────────────────────────────────────────
@@ -2359,23 +2360,24 @@ fn maker(
     prototype: &JsObject,
     make: fn(&JsValue, &[JsValue], &JsObject, &mut Context) -> JsResult<JsValue>,
 ) -> JsResult<()> {
-    let function = closure(context, names.0, 2, make, prototype.clone());
-    module.set(JsString::from(names.0), function, false, context)?;
     let realm = context.realm().clone();
-    let class: JsObject = boa_engine::object::FunctionObjectBuilder::new(
-        &realm,
-        boa_engine::NativeFunction::from_copy_closure_with_captures(
-            move |_, args, prototype: &JsObject, context| {
-                make(&JsValue::undefined(), args, prototype, context)
+    let build = |name: &str, ctor: bool, cx: &mut Context| -> JsObject {
+        let f = boa_engine::NativeFunction::from_copy_closure_with_captures(
+            move |_, args, proto: &HeapObj, cx| {
+                make(&JsValue::undefined(), args, proto.as_js_object(), cx)
             },
-            prototype.clone(),
-        ),
-    )
-    .name(JsString::from(names.1))
-    .length(2)
-    .constructor(true)
-    .build_in(context.heap_mut())
-    .into();
+            HeapObj::from(prototype.clone()),
+        );
+        boa_engine::object::FunctionObjectBuilder::new(&realm, f)
+            .name(JsString::from(name))
+            .length(2)
+            .constructor(ctor)
+            .build_in(cx.heap_mut())
+            .into()
+    };
+    let function = build(names.0, false, context);
+    module.set(JsString::from(names.0), function, false, context)?;
+    let class = build(names.1, true, context);
     class.set(js_string!("prototype"), prototype.clone(), false, context)?;
     hidden(prototype, js_string!("constructor"), class.clone(), context)?;
     module.set(JsString::from(names.1), class, false, context)?;
