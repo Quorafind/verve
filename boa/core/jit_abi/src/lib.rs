@@ -261,6 +261,14 @@ pub struct JitContext {
     pub block_mask: usize,
     /// Exclusive upper bound of the JS stack.
     pub stack_limit: usize,
+    /// Pointer to the `[*const u8; RuntimeFn::COUNT]` table of `extern "C"` runtime helpers.
+    pub runtime_table: usize,
+    /// Pointer to the deoptimization value buffer filled by T2 guard exits.
+    pub deopt_buf: usize,
+    /// Pointer to the active `CodeCell` constant pool (`[RawValue]`).
+    pub const_pool: usize,
+    /// Pointer to the active `CodeCell`'s invalidation byte (`u8`, non-zero when invalidated).
+    pub code_invalidated: usize,
     /// Non-zero when a JavaScript exception is pending on the context.
     pub pending_exception: u8,
     /// Non-zero when an interrupt, GC safepoint, or termination was requested.
@@ -289,6 +297,14 @@ pub mod jit_context_offsets {
     pub const BLOCK_MASK: usize = offset_of!(JitContext, block_mask);
     /// Byte offset of `JitContext::stack_limit`.
     pub const STACK_LIMIT: usize = offset_of!(JitContext, stack_limit);
+    /// Byte offset of `JitContext::runtime_table`.
+    pub const RUNTIME_TABLE: usize = offset_of!(JitContext, runtime_table);
+    /// Byte offset of `JitContext::deopt_buf`.
+    pub const DEOPT_BUF: usize = offset_of!(JitContext, deopt_buf);
+    /// Byte offset of `JitContext::const_pool`.
+    pub const CONST_POOL: usize = offset_of!(JitContext, const_pool);
+    /// Byte offset of `JitContext::code_invalidated`.
+    pub const CODE_INVALIDATED: usize = offset_of!(JitContext, code_invalidated);
     /// Byte offset of `JitContext::pending_exception`.
     pub const PENDING_EXCEPTION: usize = offset_of!(JitContext, pending_exception);
     /// Byte offset of `JitContext::interrupt_flag`.
@@ -296,16 +312,21 @@ pub mod jit_context_offsets {
 }
 
 const _: () = {
+    const WORD: usize = size_of::<usize>();
     assert!(size_of::<RawValue>() == 8);
-    assert!(size_of::<Bump>() == 2 * size_of::<usize>());
+    assert!(size_of::<Bump>() == 2 * WORD);
     assert!(jit_context_offsets::CURSOR == 0);
-    assert!(jit_context_offsets::LIMIT == size_of::<usize>());
-    assert!(jit_context_offsets::YOUNG_LIMIT == 2 * size_of::<usize>());
-    assert!(jit_context_offsets::SIDE_TABLE_BASE == 3 * size_of::<usize>());
-    assert!(jit_context_offsets::BLOCK_MASK == 4 * size_of::<usize>());
-    assert!(jit_context_offsets::STACK_LIMIT == 5 * size_of::<usize>());
-    assert!(jit_context_offsets::PENDING_EXCEPTION == 6 * size_of::<usize>());
-    assert!(jit_context_offsets::INTERRUPT_FLAG == 6 * size_of::<usize>() + 1);
+    assert!(jit_context_offsets::LIMIT == WORD);
+    assert!(jit_context_offsets::YOUNG_LIMIT == 2 * WORD);
+    assert!(jit_context_offsets::SIDE_TABLE_BASE == 3 * WORD);
+    assert!(jit_context_offsets::BLOCK_MASK == 4 * WORD);
+    assert!(jit_context_offsets::STACK_LIMIT == 5 * WORD);
+    assert!(jit_context_offsets::RUNTIME_TABLE == 6 * WORD);
+    assert!(jit_context_offsets::DEOPT_BUF == 7 * WORD);
+    assert!(jit_context_offsets::CONST_POOL == 8 * WORD);
+    assert!(jit_context_offsets::CODE_INVALIDATED == 9 * WORD);
+    assert!(jit_context_offsets::PENDING_EXCEPTION == 10 * WORD);
+    assert!(jit_context_offsets::INTERRUPT_FLAG == 10 * WORD + 1);
 };
 
 /// Status code returned across the `extern "C"` JIT/runtime boundary.
@@ -354,6 +375,23 @@ pub enum RuntimeFn {
     ThrowStackOverflow = 13,
 }
 
+impl RuntimeFn {
+    /// Total number of runtime helper entries in the dispatch table.
+    pub const COUNT: usize = 14;
+
+    /// Returns the zero-based table slot index for this helper.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Returns the byte offset inside the `[*const u8; COUNT]` runtime table.
+    #[must_use]
+    pub const fn table_byte_offset(self) -> usize {
+        self.index() * size_of::<usize>()
+    }
+}
+
 /// Pure-data layout table passed to compiler backends (`boa_mir`, `boa_masm`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetLayout {
@@ -365,6 +403,14 @@ pub struct TargetLayout {
     pub jcx_bump_cursor: u16,
     /// Byte offset of `JitContext::bump.limit`.
     pub jcx_bump_limit: u16,
+    /// Byte offset of `JitContext::runtime_table`.
+    pub jcx_runtime_table: u16,
+    /// Byte offset of `JitContext::deopt_buf`.
+    pub jcx_deopt_buf: u16,
+    /// Byte offset of `JitContext::const_pool`.
+    pub jcx_const_pool: u16,
+    /// Byte offset of `JitContext::code_invalidated`.
+    pub jcx_code_invalidated: u16,
     /// Byte offset of `JitContext::pending_exception`.
     pub jcx_pending_exception: u16,
     /// Byte offset of `JitContext::interrupt_flag`.
@@ -379,6 +425,10 @@ impl TargetLayout {
         cell_header_bytes: size_of::<usize>() as u8,
         jcx_bump_cursor: jit_context_offsets::CURSOR as u16,
         jcx_bump_limit: jit_context_offsets::LIMIT as u16,
+        jcx_runtime_table: jit_context_offsets::RUNTIME_TABLE as u16,
+        jcx_deopt_buf: jit_context_offsets::DEOPT_BUF as u16,
+        jcx_const_pool: jit_context_offsets::CONST_POOL as u16,
+        jcx_code_invalidated: jit_context_offsets::CODE_INVALIDATED as u16,
         jcx_pending_exception: jit_context_offsets::PENDING_EXCEPTION as u16,
         jcx_interrupt_flag: jit_context_offsets::INTERRUPT_FLAG as u16,
     };
