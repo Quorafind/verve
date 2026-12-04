@@ -16,6 +16,7 @@ use crate::{
     builtins::{Array, BuiltInObject},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
+    heap::{HeapBox, HeapObj, HeapRefCell, HeapVal},
     job::{JobCallback, PromiseJob},
     js_string,
     native_function::NativeFunction,
@@ -29,7 +30,7 @@ use crate::{
     symbol::JsSymbol,
     value::JsValue,
 };
-use boa_gc::{Finalize, Gc, GcRefCell, Trace, custom_trace};
+use boa_gc::{Finalize, Trace, custom_trace};
 use boa_macros::JsData;
 #[cfg(feature = "experimental")]
 use std::cell::RefCell;
@@ -189,6 +190,58 @@ unsafe impl Trace for PromiseCapability {
     });
 }
 
+/// In-heap storage representation for [`ResolvingFunctions`].
+#[derive(Debug, Clone, Trace, Finalize)]
+pub(crate) struct StoredResolvingFunctions {
+    resolve: HeapObj,
+    reject: HeapObj,
+}
+
+impl StoredResolvingFunctions {
+    pub(crate) fn from_resolving_functions(functions: ResolvingFunctions) -> Self {
+        Self {
+            resolve: HeapObj::from_js_object(functions.resolve.into()),
+            reject: HeapObj::from_js_object(functions.reject.into()),
+        }
+    }
+
+    pub(crate) const fn resolve(&self) -> &JsObject {
+        self.resolve.as_js_object()
+    }
+
+    pub(crate) const fn reject(&self) -> &JsObject {
+        self.reject.as_js_object()
+    }
+}
+
+/// In-heap storage representation for [`PromiseCapability`].
+#[derive(Debug, Clone, Trace, Finalize)]
+pub(crate) struct StoredPromiseCapability {
+    #[allow(
+        dead_code,
+        reason = "keeps `[[Capability]].[[Promise]]` traced while stored in heap records"
+    )]
+    promise: HeapObj,
+    functions: StoredResolvingFunctions,
+}
+
+impl StoredPromiseCapability {
+    pub(crate) fn from_capability(capability: PromiseCapability) -> Self {
+        Self {
+            promise: HeapObj::from_js_object(capability.promise),
+            functions: StoredResolvingFunctions::from_resolving_functions(capability.functions),
+        }
+    }
+
+    pub(crate) const fn resolve(&self) -> &JsObject {
+        self.functions.resolve()
+    }
+
+    pub(crate) const fn reject(&self) -> &JsObject {
+        self.functions.reject()
+    }
+}
+
 /// The internal `PromiseReaction` data type.
 ///
 /// More information:
@@ -198,7 +251,7 @@ unsafe impl Trace for PromiseCapability {
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct ReactionRecord {
     /// The `[[Capability]]` field.
-    promise_capability: Option<PromiseCapability>,
+    promise_capability: Option<StoredPromiseCapability>,
 
     /// The `[[Type]]` field.
     #[unsafe_ignore_trace]
@@ -230,8 +283,8 @@ impl PromiseCapability {
     pub(crate) fn new(c: &JsObject, context: &mut Context) -> JsResult<Self> {
         #[derive(Debug, Clone, Trace, Finalize)]
         struct RejectResolve {
-            reject: JsValue,
-            resolve: JsValue,
+            reject: HeapVal,
+            resolve: HeapVal,
         }
 
         // 1. If IsConstructor(C) is false, throw a TypeError exception.
@@ -243,9 +296,9 @@ impl PromiseCapability {
 
         // 2. NOTE: C is assumed to be a constructor function that supports the parameter conventions of the Promise constructor (see 27.2.3.1).
         // 3. Let promiseCapability be the PromiseCapability Record { [[Promise]]: undefined, [[Resolve]]: undefined, [[Reject]]: undefined }.
-        let promise_capability = Gc::new(GcRefCell::new(RejectResolve {
-            reject: JsValue::undefined(),
-            resolve: JsValue::undefined(),
+        let promise_capability = HeapBox::new(HeapRefCell::new(RejectResolve {
+            reject: HeapVal::undefined(),
+            resolve: HeapVal::undefined(),
         }));
 
         // 4. Let executorClosure be a new Abstract Closure with parameters (resolve, reject) that captures promiseCapability and performs the following steps when called:
@@ -256,14 +309,14 @@ impl PromiseCapability {
                 |_this, args: &[JsValue], captures, _| {
                     let mut promise_capability = captures.borrow_mut();
                     // a. If promiseCapability.[[Resolve]] is not undefined, throw a TypeError exception.
-                    if !promise_capability.resolve.is_undefined() {
+                    if !promise_capability.resolve.as_js_value().is_undefined() {
                         return Err(JsNativeError::typ()
                             .with_message("promiseCapability.[[Resolve]] is not undefined")
                             .into());
                     }
 
                     // b. If promiseCapability.[[Reject]] is not undefined, throw a TypeError exception.
-                    if !promise_capability.reject.is_undefined() {
+                    if !promise_capability.reject.as_js_value().is_undefined() {
                         return Err(JsNativeError::typ()
                             .with_message("promiseCapability.[[Reject]] is not undefined")
                             .into());
@@ -273,10 +326,10 @@ impl PromiseCapability {
                     let reject = args.get_or_undefined(1);
 
                     // c. Set promiseCapability.[[Resolve]] to resolve.
-                    promise_capability.resolve = resolve.clone();
+                    promise_capability.resolve = HeapVal::from_js_value(resolve.clone());
 
                     // d. Set promiseCapability.[[Reject]] to reject.
-                    promise_capability.reject = reject.clone();
+                    promise_capability.reject = HeapVal::from_js_value(reject.clone());
 
                     // e. Return undefined.
                     Ok(JsValue::undefined())
@@ -294,8 +347,8 @@ impl PromiseCapability {
 
         let promise_capability = promise_capability.borrow();
 
-        let resolve = promise_capability.resolve.clone();
-        let reject = promise_capability.reject.clone();
+        let resolve = promise_capability.resolve.to_js_value();
+        let reject = promise_capability.reject.to_js_value();
 
         // 7. If IsCallable(promiseCapability.[[Resolve]]) is false, throw a TypeError exception.
         let resolve = resolve
@@ -654,14 +707,14 @@ impl Promise {
             #[unsafe_ignore_trace]
             already_called: Rc<Cell<bool>>,
             index: usize,
-            values: Gc<GcRefCell<Vec<JsValue>>>,
-            capability_resolve: JsFunction,
+            values: HeapBox<HeapRefCell<Vec<HeapVal>>>,
+            capability_resolve: HeapObj,
             #[unsafe_ignore_trace]
             remaining_elements_count: Rc<Cell<i32>>,
         }
 
         // 1. Let values be a new empty List.
-        let values = Gc::new(GcRefCell::new(Vec::new()));
+        let values = HeapBox::new(HeapRefCell::new(Vec::new()));
 
         // 2. Let remainingElementsCount be the Record { [[Value]]: 1 }.
         let remaining_elements_count = Rc::new(Cell::new(1));
@@ -672,7 +725,7 @@ impl Promise {
         // 4. Repeat,
         while let Some(next) = iterator_record.step_value(context)? {
             // c. Append undefined to values.
-            values.borrow_mut().push(JsValue::undefined());
+            values.borrow_mut().push(HeapVal::undefined());
 
             // d. Let nextPromise be ? Call(promiseResolve, constructor, « next »).
             let next_promise =
@@ -708,7 +761,7 @@ impl Promise {
 
                         // 8. Set values[index] to x.
                         captures.values.borrow_mut()[captures.index] =
-                            args.get_or_undefined(0).clone();
+                            HeapVal::from_js_value(args.get_or_undefined(0).clone());
 
                         // 9. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
                         captures
@@ -719,12 +772,17 @@ impl Promise {
                         if captures.remaining_elements_count.get() == 0 {
                             // a. Let valuesArray be CreateArrayFromList(values).
                             let values_array = Array::create_array_from_list(
-                                captures.values.borrow().as_slice().iter().cloned(),
+                                captures
+                                    .values
+                                    .borrow()
+                                    .as_slice()
+                                    .iter()
+                                    .map(HeapVal::to_js_value),
                                 context,
                             );
 
                             // b. Return ? Call(promiseCapability.[[Resolve]], undefined, « valuesArray »).
-                            return captures.capability_resolve.call(
+                            return captures.capability_resolve.as_js_object().call(
                                 &JsValue::undefined(),
                                 &[values_array.into()],
                                 context,
@@ -738,7 +796,9 @@ impl Promise {
                         already_called: Rc::new(Cell::new(false)),
                         index,
                         values: values.clone(),
-                        capability_resolve: result_capability.functions.resolve.clone(),
+                        capability_resolve: HeapObj::from_js_object(
+                            result_capability.functions.resolve.clone().into(),
+                        ),
                         remaining_elements_count: remaining_elements_count.clone(),
                     },
                 ),
@@ -772,8 +832,10 @@ impl Promise {
         //     ii. If remainingElementsCount.[[Value]] = 0, then
         if remaining_elements_count.get() == 0 {
             // 1. Let valuesArray be CreateArrayFromList(values).
-            let values_array =
-                Array::create_array_from_list(values.borrow().iter().cloned(), context);
+            let values_array = Array::create_array_from_list(
+                values.borrow().iter().map(HeapVal::to_js_value),
+                context,
+            );
 
             // 2. Perform ? Call(resultCapability.[[Resolve]], undefined, « valuesArray »).
             result_capability.functions.resolve.call(
@@ -869,14 +931,14 @@ impl Promise {
             #[unsafe_ignore_trace]
             already_called: Rc<Cell<bool>>,
             index: usize,
-            values: Gc<GcRefCell<Vec<JsValue>>>,
-            capability: JsFunction,
+            values: HeapBox<HeapRefCell<Vec<HeapVal>>>,
+            capability: HeapObj,
             #[unsafe_ignore_trace]
             remaining_elements: Rc<Cell<i32>>,
         }
 
         // 1. Let values be a new empty List.
-        let values = Gc::new(GcRefCell::new(Vec::new()));
+        let values = HeapBox::new(HeapRefCell::new(Vec::new()));
 
         // 2. Let remainingElementsCount be the Record { [[Value]]: 1 }.
         let remaining_elements_count = Rc::new(Cell::new(1));
@@ -887,7 +949,7 @@ impl Promise {
         // 4. Repeat,
         while let Some(next) = iterator_record.step_value(context)? {
             // c. Append undefined to values.
-            values.borrow_mut().push(JsValue::undefined());
+            values.borrow_mut().push(HeapVal::undefined());
 
             // d. Let nextPromise be ? Call(promiseResolve, constructor, « next »).
             let next_promise =
@@ -947,7 +1009,8 @@ impl Promise {
                         .js_expect("cannot fail per spec")?;
 
                         // 12. Set values[index] to obj.
-                        captures.values.borrow_mut()[captures.index] = obj.into();
+                        captures.values.borrow_mut()[captures.index] =
+                            HeapVal::from_js_value(obj.into());
 
                         // 13. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
                         captures
@@ -958,12 +1021,17 @@ impl Promise {
                         if captures.remaining_elements.get() == 0 {
                             // a. Let valuesArray be CreateArrayFromList(values).
                             let values_array = Array::create_array_from_list(
-                                captures.values.borrow().as_slice().iter().cloned(),
+                                captures
+                                    .values
+                                    .borrow()
+                                    .as_slice()
+                                    .iter()
+                                    .map(HeapVal::to_js_value),
                                 context,
                             );
 
                             // b. Return ? Call(promiseCapability.[[Resolve]], undefined, « valuesArray »).
-                            return captures.capability.call(
+                            return captures.capability.as_js_object().call(
                                 &JsValue::undefined(),
                                 &[values_array.into()],
                                 context,
@@ -977,7 +1045,9 @@ impl Promise {
                         already_called: already_called.clone(),
                         index,
                         values: values.clone(),
-                        capability: result_capability.functions.resolve.clone(),
+                        capability: HeapObj::from_js_object(
+                            result_capability.functions.resolve.clone().into(),
+                        ),
                         remaining_elements: remaining_elements_count.clone(),
                     },
                 ),
@@ -1038,7 +1108,8 @@ impl Promise {
                         .js_expect("cannot fail per spec")?;
 
                         // 12. Set values[index] to obj.
-                        captures.values.borrow_mut()[captures.index] = obj.into();
+                        captures.values.borrow_mut()[captures.index] =
+                            HeapVal::from_js_value(obj.into());
 
                         // 13. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
                         captures
@@ -1049,12 +1120,17 @@ impl Promise {
                         if captures.remaining_elements.get() == 0 {
                             // a. Let valuesArray be CreateArrayFromList(values).
                             let values_array = Array::create_array_from_list(
-                                captures.values.borrow().as_slice().iter().cloned(),
+                                captures
+                                    .values
+                                    .borrow()
+                                    .as_slice()
+                                    .iter()
+                                    .map(HeapVal::to_js_value),
                                 context,
                             );
 
                             // b. Return ? Call(promiseCapability.[[Resolve]], undefined, « valuesArray »).
-                            return captures.capability.call(
+                            return captures.capability.as_js_object().call(
                                 &JsValue::undefined(),
                                 &[values_array.into()],
                                 context,
@@ -1068,7 +1144,9 @@ impl Promise {
                         already_called,
                         index,
                         values: values.clone(),
-                        capability: result_capability.functions.resolve.clone(),
+                        capability: HeapObj::from_js_object(
+                            result_capability.functions.resolve.clone().into(),
+                        ),
                         remaining_elements: remaining_elements_count.clone(),
                     },
                 ),
@@ -1099,8 +1177,10 @@ impl Promise {
         //     ii. If remainingElementsCount.[[Value]] = 0, then
         if remaining_elements_count.get() == 0 {
             // 1. Let valuesArray be CreateArrayFromList(values).
-            let values_array =
-                Array::create_array_from_list(values.borrow().as_slice().iter().cloned(), context);
+            let values_array = Array::create_array_from_list(
+                values.borrow().as_slice().iter().map(HeapVal::to_js_value),
+                context,
+            );
 
             // 2. Perform ? Call(resultCapability.[[Resolve]], undefined, « valuesArray »).
             result_capability.functions.resolve.call(
@@ -1232,8 +1312,8 @@ impl Promise {
             variant: KeyedVariant,
             #[unsafe_ignore_trace]
             keys: Rc<RefCell<Vec<PropertyKey>>>,
-            values: Gc<GcRefCell<Vec<JsValue>>>,
-            capability: JsFunction,
+            values: HeapBox<HeapRefCell<Vec<HeapVal>>>,
+            capability: HeapObj,
             #[unsafe_ignore_trace]
             remaining_elements: Rc<Cell<i32>>,
         }
@@ -1245,7 +1325,7 @@ impl Promise {
         let keys = Rc::new(RefCell::new(Vec::new()));
 
         // 3. Let values be a new empty List.
-        let values = Gc::new(GcRefCell::new(Vec::new()));
+        let values = HeapBox::new(HeapRefCell::new(Vec::new()));
 
         // 4. Let remainingElementsCount be the Record { [[Value]]: 1 }.
         let remaining_elements_count = Rc::new(Cell::new(1));
@@ -1270,7 +1350,7 @@ impl Promise {
                 keys.borrow_mut().push(key);
 
                 // iii. Append undefined to values.
-                values.borrow_mut().push(JsValue::undefined());
+                values.borrow_mut().push(HeapVal::undefined());
 
                 // iv. Let nextPromise be ? Call(promiseResolve, constructor, « value »).
                 let next_promise =
@@ -1297,7 +1377,8 @@ impl Promise {
                             // 3. If variant is all, then
                             if captures.variant == KeyedVariant::All {
                                 // a. Set values[index] to x.
-                                captures.values.borrow_mut()[captures.index] = x;
+                                captures.values.borrow_mut()[captures.index] =
+                                    HeapVal::from_js_value(x);
                             } else {
                                 // 4. Else (variant is all-settled)
                                 // a. Let obj be OrdinaryObjectCreate(%Object.prototype%).
@@ -1315,7 +1396,8 @@ impl Promise {
                                 obj.create_data_property_or_throw(js_string!("value"), x, context)
                                     .js_expect("cannot fail per spec")?;
                                 // d. Set values[index] to obj.
-                                captures.values.borrow_mut()[captures.index] = obj.into();
+                                captures.values.borrow_mut()[captures.index] =
+                                    HeapVal::from_js_value(obj.into());
                             }
 
                             // 5. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
@@ -1332,7 +1414,7 @@ impl Promise {
                                     context,
                                 );
                                 // b. Return ? Call(resultCapability.[[Resolve]], undefined, « result »).
-                                return captures.capability.call(
+                                return captures.capability.as_js_object().call(
                                     &JsValue::undefined(),
                                     &[result.into()],
                                     context,
@@ -1348,7 +1430,9 @@ impl Promise {
                             variant,
                             keys: keys.clone(),
                             values: values.clone(),
-                            capability: result_capability.functions.resolve.clone(),
+                            capability: HeapObj::from_js_object(
+                                result_capability.functions.resolve.clone().into(),
+                            ),
                             remaining_elements: remaining_elements_count.clone(),
                         },
                     ),
@@ -1393,7 +1477,8 @@ impl Promise {
                                 obj.create_data_property_or_throw(js_string!("reason"), x, context)
                                     .js_expect("cannot fail per spec")?;
                                 // 6. Set values[index] to obj.
-                                captures.values.borrow_mut()[captures.index] = obj.into();
+                                captures.values.borrow_mut()[captures.index] =
+                                    HeapVal::from_js_value(obj.into());
 
                                 // 7. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
                                 captures
@@ -1407,7 +1492,7 @@ impl Promise {
                                         &captures.values.borrow(),
                                         context,
                                     );
-                                    return captures.capability.call(
+                                    return captures.capability.as_js_object().call(
                                         &JsValue::undefined(),
                                         &[result.into()],
                                         context,
@@ -1423,7 +1508,9 @@ impl Promise {
                                 variant,
                                 keys: keys.clone(),
                                 values: values.clone(),
-                                capability: result_capability.functions.resolve.clone(),
+                                capability: HeapObj::from_js_object(
+                                    result_capability.functions.resolve.clone().into(),
+                                ),
                                 remaining_elements: remaining_elements_count.clone(),
                             },
                         ),
@@ -1552,14 +1639,14 @@ impl Promise {
             #[unsafe_ignore_trace]
             already_called: Rc<Cell<bool>>,
             index: usize,
-            errors: Gc<GcRefCell<Vec<JsValue>>>,
-            capability_reject: JsFunction,
+            errors: HeapBox<HeapRefCell<Vec<HeapVal>>>,
+            capability_reject: HeapObj,
             #[unsafe_ignore_trace]
             remaining_elements_count: Rc<Cell<i32>>,
         }
 
         // 1. Let errors be a new empty List.
-        let errors = Gc::new(GcRefCell::new(Vec::new()));
+        let errors = HeapBox::new(HeapRefCell::new(Vec::new()));
 
         // 2. Let remainingElementsCount be the Record { [[Value]]: 1 }.
         let remaining_elements_count = Rc::new(Cell::new(1));
@@ -1571,7 +1658,7 @@ impl Promise {
         //     a. Let next be ? IteratorStepValue(iteratorRecord).
         while let Some(next) = iterator_record.step_value(context)? {
             // c. Append undefined to errors.
-            errors.borrow_mut().push(JsValue::undefined());
+            errors.borrow_mut().push(HeapVal::undefined());
 
             // d. Let nextPromise be ? Call(promiseResolve, constructor, « next »).
             let next_promise =
@@ -1608,7 +1695,7 @@ impl Promise {
 
                         // 8. Set errors[index] to x.
                         captures.errors.borrow_mut()[captures.index] =
-                            args.get_or_undefined(0).clone();
+                            HeapVal::from_js_value(args.get_or_undefined(0).clone());
 
                         // 9. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
                         captures
@@ -1624,14 +1711,14 @@ impl Promise {
                                     .errors
                                     .borrow()
                                     .iter()
-                                    .cloned()
+                                    .map(HeapVal::to_js_value)
                                     .map(JsError::from_opaque)
                                     .collect(),
                             )
                             .with_message("no promise in Promise.any was fulfilled.");
 
                             // c. Return ? Call(promiseCapability.[[Reject]], undefined, « error »).
-                            return captures.capability_reject.call(
+                            return captures.capability_reject.as_js_object().call(
                                 &JsValue::undefined(),
                                 &[error.into_opaque(context).into()],
                                 context,
@@ -1645,7 +1732,9 @@ impl Promise {
                         already_called: Rc::new(Cell::new(false)),
                         index,
                         errors: errors.clone(),
-                        capability_reject: result_capability.functions.reject.clone(),
+                        capability_reject: HeapObj::from_js_object(
+                            result_capability.functions.reject.clone().into(),
+                        ),
                         remaining_elements_count: remaining_elements_count.clone(),
                     },
                 ),
@@ -1682,7 +1771,7 @@ impl Promise {
                 errors
                     .borrow()
                     .iter()
-                    .cloned()
+                    .map(HeapVal::to_js_value)
                     .map(JsError::from_opaque)
                     .collect(),
             )
@@ -2013,8 +2102,8 @@ impl Promise {
         /// Capture object for the `thenFinallyClosure` abstract closure.
         #[derive(Debug, Trace, Finalize)]
         struct FinallyCaptures {
-            on_finally: JsFunction,
-            c: JsObject,
+            on_finally: HeapObj,
+            c: HeapObj,
         }
 
         // a. Let thenFinallyClosure be a new Abstract Closure with parameters (value) that captures onFinally and C and performs the following steps when called:
@@ -2025,18 +2114,21 @@ impl Promise {
                     /// Capture object for the abstract `returnValue` closure.
                     #[derive(Debug, Trace, Finalize)]
                     struct ReturnValueCaptures {
-                        value: JsValue,
+                        value: HeapVal,
                     }
 
                     let value = args.get_or_undefined(0);
 
                     // i. Let result be ? Call(onFinally, undefined).
-                    let result = captures
-                        .on_finally
-                        .call(&JsValue::undefined(), &[], context)?;
+                    let result = captures.on_finally.as_js_object().call(
+                        &JsValue::undefined(),
+                        &[],
+                        context,
+                    )?;
 
                     // ii. Let promise be ? PromiseResolve(C, result).
-                    let promise = Self::promise_resolve(&captures.c, result, context)?;
+                    let promise =
+                        Self::promise_resolve(captures.c.as_js_object(), result, context)?;
 
                     // iii. Let returnValue be a new Abstract Closure with no parameters that captures value and performs the following steps when called:
                     let return_value = FunctionObjectBuilder::new(
@@ -2044,10 +2136,10 @@ impl Promise {
                         NativeFunction::from_copy_closure_with_captures(
                             |_this, _args, captures, _context| {
                                 // 1. Return value.
-                                Ok(captures.value.clone())
+                                Ok(captures.value.to_js_value())
                             },
                             ReturnValueCaptures {
-                                value: value.clone(),
+                                value: HeapVal::from_js_value(value.clone()),
                             },
                         ),
                     );
@@ -2059,8 +2151,8 @@ impl Promise {
                     promise.invoke(js_string!("then"), &[value_thunk.into()], context)
                 },
                 FinallyCaptures {
-                    on_finally: on_finally.clone(),
-                    c: c.clone(),
+                    on_finally: HeapObj::from_js_object(on_finally.clone().into()),
+                    c: HeapObj::from_js_object(c.clone()),
                 },
             ),
         );
@@ -2079,18 +2171,21 @@ impl Promise {
                     /// Capture object for the abstract `throwReason` closure.
                     #[derive(Debug, Trace, Finalize)]
                     struct ThrowReasonCaptures {
-                        reason: JsValue,
+                        reason: HeapVal,
                     }
 
                     let reason = args.get_or_undefined(0);
 
                     // i. Let result be ? Call(onFinally, undefined).
-                    let result = captures
-                        .on_finally
-                        .call(&JsValue::undefined(), &[], context)?;
+                    let result = captures.on_finally.as_js_object().call(
+                        &JsValue::undefined(),
+                        &[],
+                        context,
+                    )?;
 
                     // ii. Let promise be ? PromiseResolve(C, result).
-                    let promise = Self::promise_resolve(&captures.c, result, context)?;
+                    let promise =
+                        Self::promise_resolve(captures.c.as_js_object(), result, context)?;
 
                     // iii. Let throwReason be a new Abstract Closure with no parameters that captures reason and performs the following steps when called:
                     let throw_reason = FunctionObjectBuilder::new(
@@ -2098,10 +2193,10 @@ impl Promise {
                         NativeFunction::from_copy_closure_with_captures(
                             |_this, _args, captures, _context| {
                                 // 1. Return ThrowCompletion(reason).
-                                Err(JsError::from_opaque(captures.reason.clone()))
+                                Err(JsError::from_opaque(captures.reason.to_js_value()))
                             },
                             ThrowReasonCaptures {
-                                reason: reason.clone(),
+                                reason: HeapVal::from_js_value(reason.clone()),
                             },
                         ),
                     );
@@ -2112,7 +2207,10 @@ impl Promise {
                     // v. Return ? Invoke(promise, "then", « thrower »).
                     promise.invoke(js_string!("then"), &[thrower.into()], context)
                 },
-                FinallyCaptures { on_finally, c },
+                FinallyCaptures {
+                    on_finally: HeapObj::from_js_object(on_finally.into()),
+                    c: HeapObj::from_js_object(c),
+                },
             ),
         );
 
@@ -2223,16 +2321,18 @@ impl Promise {
             //   a. Let onRejectedJobCallback be HostMakeJobCallback(onRejected).
             .map(|f| context.host_hooks().make_job_callback(f, context));
 
+        let stored_capability = result_capability.map(StoredPromiseCapability::from_capability);
+
         // 7. Let fulfillReaction be the PromiseReaction { [[Capability]]: resultCapability, [[Type]]: Fulfill, [[Handler]]: onFulfilledJobCallback }.
         let fulfill_reaction = ReactionRecord {
-            promise_capability: result_capability.clone(),
+            promise_capability: stored_capability.clone(),
             reaction_type: ReactionType::Fulfill,
             handler: on_fulfilled_job_callback,
         };
 
         // 8. Let rejectReaction be the PromiseReaction { [[Capability]]: resultCapability, [[Type]]: Reject, [[Handler]]: onRejectedJobCallback }.
         let reject_reaction = ReactionRecord {
-            promise_capability: result_capability,
+            promise_capability: stored_capability,
             reaction_type: ReactionType::Reject,
             handler: on_rejected_job_callback,
         };
@@ -2465,7 +2565,7 @@ impl Promise {
         // 1. Let alreadyResolved be the Record { [[Value]]: false }.
         // 5. Set resolve.[[Promise]] to promise.
         // 6. Set resolve.[[AlreadyResolved]] to alreadyResolved.
-        let promise = Gc::new(Cell::new(Some(promise.clone())));
+        let promise = HeapBox::new(Cell::new(Some(HeapObj::from_js_object(promise.clone()))));
 
         // 2. Let stepsResolve be the algorithm steps defined in Promise Resolve Functions.
         // 3. Let lengthResolve be the number of non-optional parameters of the function definition in Promise Resolve Functions.
@@ -2482,7 +2582,7 @@ impl Promise {
                     // 4. Let alreadyResolved be F.[[AlreadyResolved]].
                     // 5. If alreadyResolved.[[Value]] is true, return undefined.
                     // 6. Set alreadyResolved.[[Value]] to true.
-                    let Some(promise) = captures.take() else {
+                    let Some(promise) = captures.take().map(HeapObj::into_js_object) else {
                         return Ok(JsValue::undefined());
                     };
 
@@ -2579,7 +2679,7 @@ impl Promise {
                     // 4. Let alreadyResolved be F.[[AlreadyResolved]].
                     // 5. If alreadyResolved.[[Value]] is true, return undefined.
                     // 6. Set alreadyResolved.[[Value]] to true.
-                    let Some(promise) = captures.take() else {
+                    let Some(promise) = captures.take().map(HeapObj::into_js_object) else {
                         return Ok(JsValue::undefined());
                     };
 
@@ -2673,22 +2773,25 @@ fn new_promise_reaction_job(
             }
             Some(promise_capability_record) => {
                 // g. Assert: promiseCapability is a PromiseCapability Record.
-                let PromiseCapability {
-                    promise: _,
-                    functions: ResolvingFunctions { resolve, reject },
-                } = &promise_capability_record;
-
                 match handler_result {
                     // h. If handlerResult is an abrupt completion, then
                     Err(value) => {
                         // i. Return ? Call(promiseCapability.[[Reject]], undefined, « handlerResult.[[Value]] »).
-                        reject.call(&JsValue::undefined(), &[value], context)
+                        promise_capability_record.reject().call(
+                            &JsValue::undefined(),
+                            &[value],
+                            context,
+                        )
                     }
 
                     // i. Else,
                     Ok(value) => {
                         // i. Return ? Call(promiseCapability.[[Resolve]], undefined, « handlerResult.[[Value]] »).
-                        resolve.call(&JsValue::undefined(), &[value], context)
+                        promise_capability_record.resolve().call(
+                            &JsValue::undefined(),
+                            &[value],
+                            context,
+                        )
                     }
                 }
             }
@@ -2774,7 +2877,7 @@ enum KeyedVariant {
 /// [spec]: https://tc39.es/proposal-await-dictionary/#sec-createkeyedpromisecombinatorresultobject
 fn create_keyed_result_object(
     keys: &[PropertyKey],
-    values: &[JsValue],
+    values: &[HeapVal],
     context: &mut Context,
 ) -> JsObject {
     // 1. Assert: The number of elements in keys is the same as the number of elements in values.
@@ -2786,7 +2889,7 @@ fn create_keyed_result_object(
     // 3. For each integer i such that 0 ≤ i < the number of elements in keys, in ascending order, do
     for (key, value) in keys.iter().zip(values.iter()) {
         // a. Perform ! CreateDataPropertyOrThrow(obj, keys[i], values[i]).
-        obj.create_data_property_or_throw(key.clone(), value.clone(), context)
+        obj.create_data_property_or_throw(key.clone(), value.to_js_value(), context)
             .expect("cannot fail per spec");
     }
 

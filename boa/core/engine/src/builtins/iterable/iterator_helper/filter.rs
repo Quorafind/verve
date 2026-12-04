@@ -5,6 +5,7 @@ use boa_gc::{Finalize, Trace};
 use crate::{
     JsValue,
     builtins::iterable::IteratorRecord,
+    heap::HeapObj,
     native_function::{CoroutineBranch, CoroutineState, NativeCoroutine},
     object::JsFunction,
 };
@@ -21,7 +22,7 @@ pub(crate) enum Filter {
     Completed,
     Yielding {
         iterated: IteratorRecord,
-        predicate: JsFunction,
+        predicate: HeapObj,
         counter: u64,
     },
 }
@@ -67,7 +68,7 @@ impl Filter {
                             };
 
                             // iii. Let selected be Completion(Call(predicate, undefined, « value, 𝔽(counter) »)).
-                            let selected = match predicate.call(
+                            let selected = match predicate.as_js_object().call(
                                 &JsValue::undefined(),
                                 &[value.clone(), counter.into()],
                                 context,
@@ -97,7 +98,7 @@ impl Filter {
             },
             Cell::new(Self::Yielding {
                 iterated,
-                predicate,
+                predicate: HeapObj::from_js_object(predicate.into()),
                 counter: 0,
             }),
         )

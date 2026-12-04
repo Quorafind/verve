@@ -1,6 +1,6 @@
 //! Implements a map type that preserves insertion order.
 
-use crate::{JsData, JsValue, object::JsObject};
+use crate::{JsData, JsValue, heap::HeapVal, object::JsObject};
 use boa_gc::{Finalize, Trace, custom_trace};
 use indexmap::{Equivalent, IndexMap};
 use std::{
@@ -8,9 +8,82 @@ use std::{
     hash::{Hash, Hasher},
 };
 
+/// Maps a logical map value type `V` to its in-heap storage slot inside [`OrderedMap`].
+pub trait MapValue: Sized {
+    /// Underlying storage slot stored in the map.
+    type Slot;
+
+    /// Wraps a logical value into its in-heap slot.
+    fn into_slot(self) -> Self::Slot;
+
+    /// Unwraps an in-heap slot back into the logical value.
+    fn from_slot(slot: Self::Slot) -> Self;
+
+    /// Borrows the logical value from an in-heap slot.
+    fn as_value(slot: &Self::Slot) -> &Self;
+}
+
+impl MapValue for JsValue {
+    type Slot = HeapVal;
+
+    #[inline]
+    fn into_slot(self) -> Self::Slot {
+        HeapVal::from_js_value(self)
+    }
+
+    #[inline]
+    fn from_slot(slot: Self::Slot) -> Self {
+        slot.into_js_value()
+    }
+
+    #[inline]
+    fn as_value(slot: &Self::Slot) -> &Self {
+        slot.as_js_value()
+    }
+}
+
+impl MapValue for HeapVal {
+    type Slot = Self;
+
+    #[inline]
+    fn into_slot(self) -> Self::Slot {
+        self
+    }
+
+    #[inline]
+    fn from_slot(slot: Self::Slot) -> Self {
+        slot
+    }
+
+    #[inline]
+    fn as_value(slot: &Self::Slot) -> &Self {
+        slot
+    }
+}
+
+#[cfg(test)]
+impl MapValue for i32 {
+    type Slot = Self;
+
+    #[inline]
+    fn into_slot(self) -> Self::Slot {
+        self
+    }
+
+    #[inline]
+    fn from_slot(slot: Self::Slot) -> Self {
+        slot
+    }
+
+    #[inline]
+    fn as_value(slot: &Self::Slot) -> &Self {
+        slot
+    }
+}
+
 #[derive(PartialEq, Eq, Clone, Debug)]
 pub(crate) enum MapKey {
-    Key(JsValue),
+    Key(HeapVal),
     Empty(usize), // Necessary to ensure empty keys are still unique.
 }
 
@@ -18,7 +91,7 @@ pub(crate) enum MapKey {
 impl Hash for MapKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
-            Self::Key(v) => v.hash(state),
+            Self::Key(v) => v.as_js_value().hash(state),
             Self::Empty(e) => e.hash(state),
         }
     }
@@ -27,7 +100,7 @@ impl Hash for MapKey {
 impl Equivalent<MapKey> for JsValue {
     fn equivalent(&self, key: &MapKey) -> bool {
         match key {
-            MapKey::Key(v) => v == self,
+            MapKey::Key(v) => v.as_js_value() == self,
             MapKey::Empty(_) => false,
         }
     }
@@ -35,13 +108,16 @@ impl Equivalent<MapKey> for JsValue {
 
 /// A structure wrapping `indexmap::IndexMap`.
 #[derive(Finalize, JsData)]
-pub struct OrderedMap<V> {
-    map: IndexMap<MapKey, Option<V>>,
+pub struct OrderedMap<V: MapValue> {
+    map: IndexMap<MapKey, Option<V::Slot>>,
     lock: u32,
     empty_count: usize,
 }
 
-impl<V: Clone> Clone for OrderedMap<V> {
+impl<V: MapValue> Clone for OrderedMap<V>
+where
+    V::Slot: Clone,
+{
     fn clone(&self) -> Self {
         // The lock counts the iterators of the map this copy was taken from; it says nothing about
         // the copy, which nobody iterates yet. Carrying it over left the copy — `Set.prototype
@@ -55,7 +131,10 @@ impl<V: Clone> Clone for OrderedMap<V> {
     }
 }
 
-unsafe impl<V: Trace> Trace for OrderedMap<V> {
+unsafe impl<V: MapValue> Trace for OrderedMap<V>
+where
+    V::Slot: Trace,
+{
     custom_trace!(this, mark, {
         for (k, v) in &this.map {
             if let MapKey::Key(key) = k {
@@ -66,19 +145,22 @@ unsafe impl<V: Trace> Trace for OrderedMap<V> {
     });
 }
 
-impl<V: Debug> Debug for OrderedMap<V> {
+impl<V: MapValue> Debug for OrderedMap<V>
+where
+    V::Slot: Debug,
+{
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
         self.map.fmt(formatter)
     }
 }
 
-impl<V> Default for OrderedMap<V> {
+impl<V: MapValue> Default for OrderedMap<V> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<V> OrderedMap<V> {
+impl<V: MapValue> OrderedMap<V> {
     /// Creates a new empty `OrderedMap`.
     #[must_use]
     pub fn new() -> Self {
@@ -134,7 +216,13 @@ impl<V> OrderedMap<V> {
     ///
     /// Computes in **O(1)** time (amortized average).
     pub fn insert(&mut self, key: JsValue, value: V) -> Option<V> {
-        self.map.insert(MapKey::Key(key), Some(value)).flatten()
+        self.map
+            .insert(
+                MapKey::Key(HeapVal::from_js_value(key)),
+                Some(value.into_slot()),
+            )
+            .flatten()
+            .map(V::from_slot)
     }
 
     /// Remove the key-value pair equivalent to `key` and return
@@ -156,7 +244,7 @@ impl<V> OrderedMap<V> {
         // it, so the order they see is the same.
         self.map.insert(MapKey::Empty(self.empty_count), None);
         self.empty_count += 1;
-        let value = self.map.swap_remove(key).flatten();
+        let value = self.map.swap_remove(key).flatten().map(V::from_slot);
         self.compact();
         value
     }
@@ -189,7 +277,7 @@ impl<V> OrderedMap<V> {
     ///
     /// Computes in **O(1)** time (average).
     pub fn get(&self, key: &JsValue) -> Option<&V> {
-        self.map.get(key).and_then(Option::as_ref)
+        self.map.get(key).and_then(Option::as_ref).map(V::as_value)
     }
 
     /// Get a key-value pair by index.
@@ -200,7 +288,7 @@ impl<V> OrderedMap<V> {
     #[must_use]
     pub fn get_index(&self, index: usize) -> Option<(&JsValue, &V)> {
         if let (MapKey::Key(key), Some(value)) = self.map.get_index(index)? {
-            Some((key, value))
+            Some((key.as_js_value(), V::as_value(value)))
         } else {
             None
         }
@@ -210,7 +298,7 @@ impl<V> OrderedMap<V> {
     pub fn iter(&self) -> impl Iterator<Item = (&JsValue, &V)> {
         self.map.iter().filter_map(|o| {
             if let (MapKey::Key(key), Some(value)) = o {
-                Some((key, value))
+                Some((key.as_js_value(), V::as_value(value)))
             } else {
                 None
             }
@@ -259,16 +347,24 @@ impl<V> OrderedMap<V> {
     }
 }
 
-pub(crate) struct MapLock<'a, V: Trace + 'static>(&'a JsObject<OrderedMap<V>>);
+pub(crate) struct MapLock<'a, V: MapValue + 'static>(&'a JsObject<OrderedMap<V>>)
+where
+    V::Slot: Trace + Finalize + 'static;
 
-impl<'a, V: Trace + 'static> MapLock<'a, V> {
+impl<'a, V: MapValue + 'static> MapLock<'a, V>
+where
+    V::Slot: Trace + Finalize + 'static,
+{
     pub(crate) fn new(js_object: &'a JsObject<OrderedMap<V>>) -> Self {
         js_object.borrow_mut().data_mut().lock();
         Self(js_object)
     }
 }
 
-impl<V: Trace + 'static> Drop for MapLock<'_, V> {
+impl<V: MapValue + 'static> Drop for MapLock<'_, V>
+where
+    V::Slot: Trace + Finalize + 'static,
+{
     fn drop(&mut self) {
         self.0.borrow_mut().data_mut().unlock();
     }

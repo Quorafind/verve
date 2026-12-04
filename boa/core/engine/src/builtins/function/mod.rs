@@ -20,6 +20,7 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     environments::{EnvironmentStack, FunctionSlots, PrivateEnvironment, ThisBindingStatus},
     error::JsNativeError,
+    heap::{HeapObj, HeapVal},
     js_error, js_string,
     native_function::NativeFunctionObject,
     object::{
@@ -157,6 +158,100 @@ unsafe impl Trace for ClassFieldDefinition {
     }}
 }
 
+/// In-heap storage representation for `OrdinaryFunction::fields`.
+#[derive(Clone, Debug, Trace, Finalize)]
+enum StoredClassFieldDefinition {
+    Public(
+        #[unsafe_ignore_trace] PropertyKey,
+        HeapObj,
+        #[unsafe_ignore_trace] Option<PropertyKey>,
+    ),
+    Private(#[unsafe_ignore_trace] PrivateName, HeapObj),
+}
+
+impl StoredClassFieldDefinition {
+    fn to_class_field_definition(&self) -> ClassFieldDefinition {
+        match self {
+            Self::Public(key, func, name) => ClassFieldDefinition::Public(
+                key.clone(),
+                JsFunction::from_object_unchecked(func.to_js_object()),
+                name.clone(),
+            ),
+            Self::Private(name, func) => ClassFieldDefinition::Private(
+                name.clone(),
+                JsFunction::from_object_unchecked(func.to_js_object()),
+            ),
+        }
+    }
+}
+
+/// In-heap storage representation for `OrdinaryFunction::private_methods`.
+#[derive(Clone, Debug, Trace, Finalize)]
+enum StoredPrivateElement {
+    Field(HeapVal),
+    Method(HeapObj),
+    Accessor {
+        getter: Option<HeapObj>,
+        setter: Option<HeapObj>,
+    },
+}
+
+impl StoredPrivateElement {
+    fn from_private_element(element: PrivateElement) -> Self {
+        match element {
+            PrivateElement::Field(value) => Self::Field(HeapVal::from_js_value(value)),
+            PrivateElement::Method(method) => Self::Method(HeapObj::from_js_object(method)),
+            PrivateElement::Accessor { getter, setter } => Self::Accessor {
+                getter: getter.map(HeapObj::from_js_object),
+                setter: setter.map(HeapObj::from_js_object),
+            },
+        }
+    }
+
+    fn to_private_element(&self) -> PrivateElement {
+        match self {
+            Self::Field(value) => PrivateElement::Field(value.to_js_value()),
+            Self::Method(method) => PrivateElement::Method(method.to_js_object()),
+            Self::Accessor { getter, setter } => PrivateElement::Accessor {
+                getter: getter.as_ref().map(HeapObj::to_js_object),
+                setter: setter.as_ref().map(HeapObj::to_js_object),
+            },
+        }
+    }
+}
+
+/// Borrowed view over `OrdinaryFunction`'s stored class fields.
+pub(crate) struct ClassFieldList<'a>(&'a [StoredClassFieldDefinition]);
+
+impl ClassFieldList<'_> {
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn to_vec(&self) -> Vec<ClassFieldDefinition> {
+        self.0
+            .iter()
+            .map(StoredClassFieldDefinition::to_class_field_definition)
+            .collect()
+    }
+}
+
+/// Borrowed view over `OrdinaryFunction`'s stored private methods.
+pub(crate) struct PrivateMethodList<'a>(&'a [(PrivateName, StoredPrivateElement)]);
+
+impl PrivateMethodList<'_> {
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn to_vec(&self) -> Vec<(PrivateName, PrivateElement)> {
+        self.0
+            .iter()
+            .map(|(name, element)| (name.clone(), element.to_private_element()))
+            .collect()
+    }
+}
+
 /// Boa representation of a JavaScript Function Object.
 ///
 /// `FunctionBody` is specific to this interpreter, it will either be Rust code or JavaScript code
@@ -172,7 +267,7 @@ pub struct OrdinaryFunction {
     pub(crate) environments: EnvironmentStack,
 
     /// The `[[HomeObject]]` internal slot.
-    pub(crate) home_object: Option<JsObject>,
+    pub(crate) home_object: Option<HeapObj>,
 
     /// The `[[ScriptOrModule]]` internal slot.
     pub(crate) script_or_module: Option<ActiveRunnable>,
@@ -181,10 +276,10 @@ pub struct OrdinaryFunction {
     pub(crate) realm: Realm,
 
     /// The `[[Fields]]` internal slot.
-    fields: ThinVec<ClassFieldDefinition>,
+    fields: ThinVec<StoredClassFieldDefinition>,
 
     /// The `[[PrivateMethods]]` internal slot.
-    private_methods: ThinVec<(PrivateName, PrivateElement)>,
+    private_methods: ThinVec<(PrivateName, StoredPrivateElement)>,
 }
 
 impl JsData for OrdinaryFunction {
@@ -226,10 +321,16 @@ impl OrdinaryFunction {
         }
     }
 
+    /// Returns the codeblock handle of the function.
+    #[must_use]
+    pub(crate) const fn code(&self) -> &Gc<CodeBlock> {
+        &self.code
+    }
+
     /// Returns the codeblock of the function.
     #[must_use]
     pub fn codeblock(&self) -> &CodeBlock {
-        &self.code
+        self.code()
     }
 
     /// Push a private environment to the function.
@@ -248,18 +349,18 @@ impl OrdinaryFunction {
     }
 
     /// Returns a reference to the function `[[HomeObject]]` slot if present.
-    pub(crate) const fn get_home_object(&self) -> Option<&JsObject> {
-        self.home_object.as_ref()
+    pub(crate) fn get_home_object(&self) -> Option<&JsObject> {
+        self.home_object.as_ref().map(HeapObj::as_js_object)
     }
 
     ///  Sets the `[[HomeObject]]` slot if present.
     pub(crate) fn set_home_object(&mut self, object: JsObject) {
-        self.home_object = Some(object);
+        self.home_object = Some(HeapObj::from_js_object(object));
     }
 
     /// Returns the values of the `[[Fields]]` internal slot.
-    pub(crate) fn get_fields(&self) -> &[ClassFieldDefinition] {
-        &self.fields
+    pub(crate) fn get_fields(&self) -> ClassFieldList<'_> {
+        ClassFieldList(&self.fields)
     }
 
     /// Pushes a value to the `[[Fields]]` internal slot if present.
@@ -269,23 +370,30 @@ impl OrdinaryFunction {
         value: JsFunction,
         function_name: Option<PropertyKey>,
     ) {
-        self.fields
-            .push(ClassFieldDefinition::Public(key, value, function_name));
+        self.fields.push(StoredClassFieldDefinition::Public(
+            key,
+            HeapObj::from_js_object(value.into()),
+            function_name,
+        ));
     }
 
     /// Pushes a private value to the `[[Fields]]` internal slot if present.
     pub(crate) fn push_field_private(&mut self, name: PrivateName, value: JsFunction) {
-        self.fields.push(ClassFieldDefinition::Private(name, value));
+        self.fields.push(StoredClassFieldDefinition::Private(
+            name,
+            HeapObj::from_js_object(value.into()),
+        ));
     }
 
     /// Returns the values of the `[[PrivateMethods]]` internal slot.
-    pub(crate) fn get_private_methods(&self) -> &[(PrivateName, PrivateElement)] {
-        &self.private_methods
+    pub(crate) fn get_private_methods(&self) -> PrivateMethodList<'_> {
+        PrivateMethodList(&self.private_methods)
     }
 
     /// Pushes a private method to the `[[PrivateMethods]]` internal slot if present.
     pub(crate) fn push_private_method(&mut self, name: PrivateName, method: PrivateElement) {
-        self.private_methods.push((name, method));
+        self.private_methods
+            .push((name, StoredPrivateElement::from_private_element(method)));
     }
 
     /// Gets the `Realm` from where this function originates.

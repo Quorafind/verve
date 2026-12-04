@@ -19,6 +19,7 @@ use crate::{
     builtins::{BuiltInObject, array},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
+    heap::{HeapObj, HeapRefCell},
     js_string,
     native_function::NativeFunction,
     object::{
@@ -34,20 +35,20 @@ use crate::{
     string::StaticJsStrings,
     value::Type,
 };
-use boa_gc::{Finalize, GcRefCell, Trace};
+use boa_gc::{Finalize, Trace};
 use rustc_hash::FxHashSet;
 /// Javascript `Proxy` object.
 #[derive(Debug, Clone, Trace, Finalize)]
 pub struct Proxy {
     // (target, handler)
-    data: Option<(JsObject, JsObject)>,
+    data: Option<(HeapObj, HeapObj)>,
 }
 
 impl Proxy {
     /// Returns the underlying target object if this proxy has not been revoked.
     #[must_use]
     pub(crate) fn target(&self) -> Option<&JsObject> {
-        self.data.as_ref().map(|(target, _)| target)
+        self.data.as_ref().map(|(target, _)| target.as_js_object())
     }
 }
 
@@ -84,9 +85,9 @@ impl JsData for Proxy {
             return &BASIC;
         };
 
-        if data.0.is_constructor() {
+        if data.0.as_js_object().is_constructor() {
             &CONSTRUCTOR
-        } else if data.0.is_callable() {
+        } else if data.0.as_js_object().is_callable() {
             &CALLABLE
         } else {
             &BASIC
@@ -144,7 +145,10 @@ impl BuiltInConstructor for Proxy {
 impl Proxy {
     pub(crate) fn new(target: JsObject, handler: JsObject) -> Self {
         Self {
-            data: Some((target, handler)),
+            data: Some((
+                HeapObj::from_js_object(target),
+                HeapObj::from_js_object(handler),
+            )),
         }
     }
 
@@ -152,11 +156,14 @@ impl Proxy {
     ///
     /// It returns the (target, handler) of the proxy.
     pub(crate) fn try_data(&self) -> JsResult<(JsObject, JsObject)> {
-        self.data.clone().ok_or_else(|| {
-            JsNativeError::typ()
-                .with_message("Proxy object has empty handler and target")
-                .into()
-        })
+        self.data
+            .as_ref()
+            .map(|(target, handler)| (target.to_js_object(), handler.to_js_object()))
+            .ok_or_else(|| {
+                JsNativeError::typ()
+                    .with_message("Proxy object has empty handler and target")
+                    .into()
+            })
     }
 
     // `10.5.14 ProxyCreate ( target, handler )`
@@ -213,7 +220,8 @@ impl Proxy {
                     // e. Assert: p is a Proxy object.
                     // f. Set p.[[ProxyTarget]] to null.
                     // g. Set p.[[ProxyHandler]] to null.
-                    p.downcast_mut::<Proxy>()
+                    p.as_js_object()
+                        .downcast_mut::<Proxy>()
                         .js_expect("[[RevocableProxy]] must be a proxy object")?
                         .data = None;
                 }
@@ -222,7 +230,7 @@ impl Proxy {
                 // h. Return undefined.
                 Ok(JsValue::undefined())
             },
-            GcRefCell::new(Some(proxy)),
+            HeapRefCell::new(Some(HeapObj::from_js_object(proxy))),
         )
         .to_js_function_in(context.vm.realm(), &mut context.heap)
     }

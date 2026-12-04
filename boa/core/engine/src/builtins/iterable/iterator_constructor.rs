@@ -181,10 +181,10 @@ impl IteratorConstructor {
             )?;
 
             // d. Append the Record { [[OpenMethod]]: method, [[Iterable]]: item } to iterables.
-            iterables.push_back(IterableRecord {
-                iterable: item,
-                open_method: JsFunction::from_object_unchecked(method),
-            });
+            iterables.push_back(IterableRecord::new(
+                item,
+                JsFunction::from_object_unchecked(method),
+            ));
         }
 
         // 3. Let closure be a new Abstract Closure with no parameters that captures iterables

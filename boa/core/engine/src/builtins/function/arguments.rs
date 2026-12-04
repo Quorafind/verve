@@ -2,6 +2,7 @@ use crate::{
     Context, JsData, JsExpect, JsResult, JsValue,
     bytecompiler::ToJsString,
     environments::DeclarativeEnvironment,
+    heap::HeapBox,
     object::{
         JsObject,
         internal_methods::{
@@ -86,7 +87,7 @@ impl UnmappedArguments {
 pub(crate) struct MappedArguments {
     #[unsafe_ignore_trace]
     binding_indices: Vec<Option<u32>>,
-    environment: Gc<DeclarativeEnvironment>,
+    environment: HeapBox<DeclarativeEnvironment>,
 }
 
 impl JsData for MappedArguments {
@@ -238,7 +239,7 @@ impl MappedArguments {
         let range = binding_indices.len().min(len);
         let map = MappedArguments {
             binding_indices: binding_indices[..range].to_vec(),
-            environment: env.clone(),
+            environment: HeapBox::from_gc(env.clone()),
         };
 
         // %Array.prototype.values%

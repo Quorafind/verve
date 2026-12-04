@@ -2,6 +2,7 @@ use boa_gc::{Finalize, Trace};
 
 use crate::{
     Context, JsExpect, JsObject, JsResult, JsValue,
+    heap::{HeapObj, HeapVal},
     object::{
         JsData,
         internal_methods::{
@@ -13,9 +14,9 @@ use crate::{
 /// Binds a `Function Object` when `bind` is called.
 #[derive(Debug, Trace, Finalize)]
 pub struct BoundFunction {
-    target_function: JsObject,
-    this: JsValue,
-    args: Vec<JsValue>,
+    target_function: HeapObj,
+    this: HeapVal,
+    args: Vec<HeapVal>,
 }
 
 impl JsData for BoundFunction {
@@ -31,7 +32,7 @@ impl JsData for BoundFunction {
             ..ORDINARY_INTERNAL_METHODS
         };
 
-        if self.target_function.is_constructor() {
+        if self.target_function.as_js_object().is_constructor() {
             &CONSTRUCTOR_METHODS
         } else {
             &FUNCTION_METHODS
@@ -69,9 +70,9 @@ impl BoundFunction {
             &context.root_shape,
             proto,
             Self {
-                target_function,
-                this,
-                args,
+                target_function: HeapObj::from_js_object(target_function),
+                this: HeapVal::from_js_value(this),
+                args: args.into_iter().map(HeapVal::from_js_value).collect(),
             },
             &mut context.heap,
         )
@@ -81,19 +82,19 @@ impl BoundFunction {
     /// Get a reference to the bound function's this.
     #[must_use]
     pub const fn this(&self) -> &JsValue {
-        &self.this
+        self.this.as_js_value()
     }
 
     /// Get a reference to the bound function's target function.
     #[must_use]
     pub const fn target_function(&self) -> &JsObject {
-        &self.target_function
+        self.target_function.as_js_object()
     }
 
-    /// Get a reference to the bound function's args.
+    /// Get the bound function's args.
     #[must_use]
-    pub fn args(&self) -> &[JsValue] {
-        self.args.as_slice()
+    pub fn args(&self) -> Vec<JsValue> {
+        self.args.iter().map(HeapVal::to_js_value).collect()
     }
 }
 
@@ -134,7 +135,7 @@ fn bound_function_exotic_call(
     context
         .vm
         .stack
-        .calling_convention_insert_arguments(argument_count, bound_args);
+        .calling_convention_insert_arguments(argument_count, &bound_args);
 
     // 5. Return ? Call(target, boundThis, args).
     Ok(target.__call__(bound_args.len() + argument_count))
@@ -172,7 +173,7 @@ fn bound_function_exotic_construct(
     context
         .vm
         .stack
-        .calling_convention_insert_arguments(argument_count, bound_args);
+        .calling_convention_insert_arguments(argument_count, &bound_args);
 
     // 5. If SameValue(F, newTarget) is true, set newTarget to target.
     let function_object: JsValue = function_object.clone().into();
