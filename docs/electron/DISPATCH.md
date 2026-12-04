@@ -70,3 +70,13 @@ P61、P64、P65、P66 都改 `boa/core`：范围已在各自任务书里按目�
 你在 Verve 仓库做一次**只重构、不加功能**的整理。范围：<区域/包列表>。先读 `docs/electron/conventions.md` 的「精炼」「重构节奏」。
 要求：行为不变（现有测试不改，只可新增）；找出这些包之间的重复样板、不一致命名、过长函数和文件、死代码并收拢；
 PR 描述给出删减行数、合并了哪些重复、`cargo test --workspace` 结果和 `scripts/size-report` 前后对比。分支 `electron/refactor-<区域>`。
+
+---
+
+## JIT v2 派发批次（分支 `jit-v2/main`）
+
+| 批次 | 可同时派发 | 说明 |
+|---|---|---|
+| JIT-1 | J0-1、J0-2、J1-1、M-1、O-1 | 零耦合起步批次：`boa_jit_abi` 骨架先由主控落位；J0-1 经典基准、J0-2 运行模式与 test262 差分脚本、J1-1 `boa_heap` 核心堆、M-1 `boa_masm` x64 编码器、O-1 `boa_mir` 核心 IR 与校验器 |
+| JIT-2 | J1-2、M-2、O-2、O-3 | J1-1 合并后开 J1-2 句柄与新 `Trace`；M-1 后开 M-2；O-1 后并行开 O-2/O-3 |
+| JIT-3 | J1-3 → J1-4..J1-12 → J1-z | 引擎接入新堆，按目录分包迁移 `boa_engine`、`verve`、`verve-dom`、`verve-electron`、`verve-napi`，最后删除 `boa_gc` |
