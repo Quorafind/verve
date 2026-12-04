@@ -24,7 +24,7 @@ use boa_gc::{self, Finalize, Gc, GcRef, GcRefCell, GcRefMut, Trace};
 use core::ptr::fn_addr_eq;
 use std::collections::HashSet;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     error::Error,
     fmt::{self, Debug, Display},
@@ -78,15 +78,41 @@ impl<T: NativeObject> Clone for JsObject<T> {
     }
 }
 
-/// An `Object` that has an additional `vtable` with its internal methods.
+thread_local! {
+    /// Per-thread non-zero xorshift32 state for move-stable 32-bit object identity hashes.
+    static IDENTITY_HASH_STATE: Cell<u32> = const { Cell::new(0x9E37_79B9) };
+}
+
+/// Generates the next non-zero 32-bit object identity hash on the current thread.
+#[inline]
+fn next_identity_hash() -> u32 {
+    IDENTITY_HASH_STATE.with(|state| {
+        let mut x = state.get();
+        if x == 0 {
+            x = 0x9E37_79B9;
+        }
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        debug_assert_ne!(x, 0);
+        state.set(x);
+        x
+    })
+}
+
+/// An `Object` that has an additional `vtable` with its internal methods and a lazily
+/// initialized, move-stable 32-bit identity hash.
 // We have to skip implementing `Debug` for this because not using the
 // implementation of `Debug` for `JsObject` could easily cause stack overflows,
 // so we have to force our users to debug the `JsObject` instead.
 #[allow(missing_debug_implementations)]
+#[repr(C)]
 #[derive(Trace, Finalize)]
 pub(crate) struct VTableObject<T: NativeObject + ?Sized> {
     #[unsafe_ignore_trace]
     vtable: &'static InternalObjectMethods,
+    #[unsafe_ignore_trace]
+    identity_hash: Cell<u32>,
     object: GcRefCell<Object<T>>,
 }
 
@@ -135,8 +161,9 @@ impl JsObject {
         vtable: &'static InternalObjectMethods,
     ) -> Self {
         let inner = Gc::new(VTableObject {
-            object: GcRefCell::new(object),
             vtable,
+            identity_hash: Cell::new(0),
+            object: GcRefCell::new(object),
         });
 
         JsObject { inner }.upcast()
@@ -149,8 +176,9 @@ impl JsObject {
         _heap: &mut boa_heap::Heap,
     ) -> Self {
         let inner = Gc::new(VTableObject {
-            object: GcRefCell::new(object),
             vtable,
+            identity_hash: Cell::new(0),
+            object: GcRefCell::new(object),
         });
 
         JsObject { inner }.upcast()
@@ -257,13 +285,14 @@ impl JsObject {
     ) -> Self {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
+            vtable: internal_methods,
+            identity_hash: Cell::new(0),
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
-            vtable: internal_methods,
         });
 
         JsObject { inner }.upcast()
@@ -281,13 +310,14 @@ impl JsObject {
     ) -> Self {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
+            vtable: internal_methods,
+            identity_hash: Cell::new(0),
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
-            vtable: internal_methods,
         });
 
         JsObject { inner }.upcast()
@@ -306,6 +336,8 @@ impl JsObject {
     ) -> JsObject<T> {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
+            vtable: internal_methods,
+            identity_hash: Cell::new(0),
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_with_shared_shape(
@@ -315,7 +347,6 @@ impl JsObject {
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
-            vtable: internal_methods,
         });
 
         JsObject { inner }
@@ -1154,6 +1185,37 @@ impl<T: NativeObject> JsObject<T> {
         }
     }
 
+    /// Returns this object's move-stable, non-zero 32-bit identity hash.
+    ///
+    /// The hash is generated lazily on first request without borrowing the inner `GcRefCell`,
+    /// so calling this method never conflicts with an active `borrow_mut()`.
+    #[inline]
+    #[must_use]
+    pub fn identity_hash(&self) -> u32 {
+        let current = self.inner.identity_hash.get();
+        if current != 0 {
+            return current;
+        }
+        let generated = next_identity_hash();
+        self.inner.identity_hash.set(generated);
+        generated
+    }
+
+    /// Returns the raw stored identity hash (`0` if not yet lazily assigned).
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn raw_identity_hash(&self) -> u32 {
+        self.inner.identity_hash.get()
+    }
+
+    /// Overrides the stored identity hash in tests to deterministically exercise 32-bit collisions.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_identity_hash_for_test(&self, hash: u32) {
+        self.inner.identity_hash.set(hash);
+    }
+
     /// Create a new private name with this object as the unique identifier.
     pub(crate) fn private_name(&self, description: JsString) -> PrivateName {
         let ptr: *const _ = self.as_ref();
@@ -1187,6 +1249,8 @@ impl<T: NativeObject> JsObject<T> {
     pub fn new<O: Into<Option<JsObject>>>(root_shape: &RootShape, prototype: O, data: T) -> Self {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
+            vtable: internal_methods,
+            identity_hash: Cell::new(0),
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_with_shared_shape(
@@ -1196,7 +1260,6 @@ impl<T: NativeObject> JsObject<T> {
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
-            vtable: internal_methods,
         });
 
         Self { inner }
@@ -1211,6 +1274,8 @@ impl<T: NativeObject> JsObject<T> {
     ) -> Self {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
+            vtable: internal_methods,
+            identity_hash: Cell::new(0),
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_with_shared_shape(
@@ -1220,7 +1285,6 @@ impl<T: NativeObject> JsObject<T> {
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
-            vtable: internal_methods,
         });
 
         Self { inner }
@@ -1246,13 +1310,14 @@ impl<T: NativeObject> JsObject<T> {
     pub fn new_unique<O: Into<Option<JsObject>>>(prototype: O, data: T) -> Self {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
+            vtable: internal_methods,
+            identity_hash: Cell::new(0),
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
-            vtable: internal_methods,
         });
 
         Self { inner }
@@ -1266,13 +1331,14 @@ impl<T: NativeObject> JsObject<T> {
     ) -> Self {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
+            vtable: internal_methods,
+            identity_hash: Cell::new(0),
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
                 extensible: true,
                 private_elements: ThinVec::new(),
             }),
-            vtable: internal_methods,
         });
 
         Self { inner }
@@ -1360,8 +1426,9 @@ impl<T: NativeObject> PartialEq for JsObject<T> {
 impl<T: NativeObject> Eq for JsObject<T> {}
 
 impl<T: NativeObject> Hash for JsObject<T> {
+    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self.as_ref(), state);
+        self.identity_hash().hash(state);
     }
 }
 

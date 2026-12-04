@@ -8,73 +8,31 @@ use crate::object::{JsObject, JsPrototype};
 
 use super::{Inner as SharedShapeInner, TransitionKey};
 
-/// Weak prototype identity key used by [`ForwardTransition`] so prototype transition caches
-/// never retain strong references to unreachable prototype objects.
-#[derive(Debug, Clone, Trace, Finalize)]
-enum WeakProtoKey {
-    /// Represents the `null` prototype (`None`).
-    Null,
-    /// Weak reference paired with the prototype's immutable allocation address for O(1) indexing.
-    Object { addr: usize, weak: HeapWeakObj },
-}
-
-impl WeakProtoKey {
-    fn proto_addr(prototype: &JsPrototype) -> usize {
-        prototype.as_ref().map_or(0, |obj| {
-            std::ptr::from_ref(obj.as_ref()).cast::<()>() as usize
-        })
-    }
-
-    fn from_heap_prototype(prototype: Option<&crate::heap::HeapObj>) -> Self {
-        match prototype {
-            None => Self::Null,
-            Some(obj) => Self::Object {
-                addr: obj.addr(),
-                weak: obj.downgrade(),
-            },
-        }
-    }
-
-    const fn addr(&self) -> usize {
-        match self {
-            Self::Null => 0,
-            Self::Object { addr, .. } => *addr,
-        }
-    }
-
-    fn is_alive(&self) -> bool {
-        match self {
-            Self::Null => true,
-            Self::Object { weak, .. } => weak.is_alive(),
-        }
-    }
-
-    /// Verifies that this weak key is still alive and refers to the exact same prototype as `proto`.
-    ///
-    /// Guards against allocator address reuse (ABA) by upgrading the weak handle and checking
-    /// object identity.
-    fn matches_prototype(&self, proto: &JsPrototype) -> bool {
-        match (self, proto) {
-            (Self::Null, None) => true,
-            (Self::Object { weak, .. }, Some(target)) => weak
-                .upgrade()
-                .is_some_and(|live| JsObject::equals(&live, target)),
-            _ => false,
-        }
-    }
-}
-
-/// Entry stored in the weak prototype transition map.
+/// Entry stored inside a hash bucket of the weak prototype transition table.
 #[derive(Debug, Trace, Finalize)]
-struct PrototypeTransition {
-    key: WeakProtoKey,
+struct ProtoEntry {
+    weak_proto: HeapWeakObj,
     shape: HeapWeakBox<SharedShapeInner>,
 }
 
-impl PrototypeTransition {
+impl ProtoEntry {
     fn is_alive(&self) -> bool {
-        self.key.is_alive() && self.shape.is_upgradable()
+        self.weak_proto.is_alive() && self.shape.is_upgradable()
     }
+
+    /// Verifies that this weak key is still alive and refers to the exact same object as `target`.
+    fn matches(&self, target: &JsObject) -> bool {
+        self.weak_proto
+            .upgrade()
+            .is_some_and(|live| JsObject::equals(&live, target))
+    }
+}
+
+/// Result of a read-only probe into [`PrototypeTransitionMap`].
+enum ProbeOutcome {
+    Hit(HeapWeakBox<SharedShapeInner>),
+    MissClean,
+    MissWithDead,
 }
 
 /// Maps property transition keys to weak [`SharedShapeInner`] targets.
@@ -103,10 +61,12 @@ impl<T: Debug + Trace + Finalize> TransitionMap<T> {
     }
 }
 
-/// Maps prototype addresses to weak prototype transition entries.
+/// Maps move-stable 32-bit prototype identity hashes to buckets of weak prototype transition
+/// entries, alongside a dedicated slot for the `null` prototype.
 #[derive(Debug, Trace, Finalize)]
 struct PrototypeTransitionMap {
-    map: FxHashMap<usize, PrototypeTransition>,
+    null_transition: Option<HeapWeakBox<SharedShapeInner>>,
+    buckets: FxHashMap<u32, Vec<ProtoEntry>>,
     insertion_count_since_prune: u8,
     last_prune_epoch: u64,
 }
@@ -114,7 +74,8 @@ struct PrototypeTransitionMap {
 impl Default for PrototypeTransitionMap {
     fn default() -> Self {
         Self {
-            map: FxHashMap::default(),
+            null_transition: None,
+            buckets: FxHashMap::default(),
             insertion_count_since_prune: 0,
             last_prune_epoch: gc_collection_epoch(),
         }
@@ -130,7 +91,86 @@ impl PrototypeTransitionMap {
 
     fn retain_live(&mut self, epoch: u64) {
         self.last_prune_epoch = epoch;
-        self.map.retain(|_, entry| entry.is_alive());
+        if self
+            .null_transition
+            .as_ref()
+            .is_some_and(|shape| !shape.is_upgradable())
+        {
+            self.null_transition = None;
+        }
+        self.buckets.retain(|_, bucket| {
+            bucket.retain(ProtoEntry::is_alive);
+            !bucket.is_empty()
+        });
+    }
+
+    fn prune_target(&mut self, target_hash: Option<u32>) {
+        match target_hash {
+            None => {
+                if self
+                    .null_transition
+                    .as_ref()
+                    .is_some_and(|shape| !shape.is_upgradable())
+                {
+                    self.null_transition = None;
+                }
+            }
+            Some(hash) => {
+                if let Some(bucket) = self.buckets.get_mut(&hash) {
+                    bucket.retain(ProtoEntry::is_alive);
+                    if bucket.is_empty() {
+                        self.buckets.remove(&hash);
+                    }
+                }
+            }
+        }
+    }
+
+    fn probe_fast(&self, key: &JsPrototype, target_hash: Option<u32>) -> ProbeOutcome {
+        match (key, target_hash) {
+            (None, _) => match self.null_transition.as_ref() {
+                None => ProbeOutcome::MissClean,
+                Some(shape) if shape.is_upgradable() => ProbeOutcome::Hit(shape.clone()),
+                Some(_) => ProbeOutcome::MissWithDead,
+            },
+            (Some(target), Some(hash)) => {
+                let Some(bucket) = self.buckets.get(&hash) else {
+                    return ProbeOutcome::MissClean;
+                };
+                let mut saw_dead = false;
+                for entry in bucket {
+                    if !entry.is_alive() {
+                        saw_dead = true;
+                    } else if entry.matches(target) {
+                        return ProbeOutcome::Hit(entry.shape.clone());
+                    }
+                }
+                if saw_dead {
+                    ProbeOutcome::MissWithDead
+                } else {
+                    ProbeOutcome::MissClean
+                }
+            }
+            (Some(_), None) => ProbeOutcome::MissClean,
+        }
+    }
+
+    fn lookup_live(
+        &self,
+        key: &JsPrototype,
+        target_hash: Option<u32>,
+    ) -> Option<HeapWeakBox<SharedShapeInner>> {
+        match self.probe_fast(key, target_hash) {
+            ProbeOutcome::Hit(shape) => Some(shape),
+            ProbeOutcome::MissClean | ProbeOutcome::MissWithDead => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        let null_count = usize::from(self.null_transition.is_some());
+        let bucket_count: usize = self.buckets.values().map(Vec::len).sum();
+        null_count + bucket_count
     }
 }
 
@@ -163,7 +203,7 @@ impl ForwardTransition {
         properties.map.insert(key, value.downgrade());
     }
 
-    /// Insert a prototype transition keyed weakly by prototype identity.
+    /// Insert a prototype transition keyed weakly by the prototype's stable identity hash.
     pub(super) fn insert_prototype(
         &self,
         key: Option<&crate::heap::HeapObj>,
@@ -177,15 +217,24 @@ impl ForwardTransition {
             prototypes.retain_live(epoch);
         }
 
-        let weak_key = WeakProtoKey::from_heap_prototype(key);
-        let addr = weak_key.addr();
-        prototypes.map.insert(
-            addr,
-            PrototypeTransition {
-                key: weak_key,
-                shape: value.downgrade(),
-            },
-        );
+        let weak_shape = value.downgrade();
+        let Some(proto) = key else {
+            prototypes.null_transition = Some(weak_shape);
+            return;
+        };
+
+        let hash = proto.identity_hash();
+        let target = proto.as_js_object();
+        let bucket = prototypes.buckets.entry(hash).or_default();
+        bucket.retain(ProtoEntry::is_alive);
+        if let Some(existing) = bucket.iter_mut().find(|entry| entry.matches(target)) {
+            existing.shape = weak_shape;
+        } else {
+            bucket.push(ProtoEntry {
+                weak_proto: proto.downgrade(),
+                shape: weak_shape,
+            });
+        }
     }
 
     /// Get a property transition, returning [`None`] if absent.
@@ -199,22 +248,22 @@ impl ForwardTransition {
     }
 
     /// Get a prototype transition, lazily pruning dead weak keys after GC collections or
-    /// stale address collisions.
+    /// stale bucket entries.
     pub(super) fn get_prototype(&self, key: &JsPrototype) -> Option<HeapWeakBox<SharedShapeInner>> {
-        let addr = WeakProtoKey::proto_addr(key);
         let epoch = gc_collection_epoch();
 
-        let (needs_epoch_prune, stale_addr) = {
+        let (needs_epoch_prune, target_hash) = {
             let this = self.inner.borrow();
             let transitions = this.prototypes.as_ref()?;
+            let hash = key.as_ref().map(JsObject::identity_hash);
             if transitions.last_prune_epoch == epoch {
-                let entry = transitions.map.get(&addr)?;
-                if entry.key.matches_prototype(key) {
-                    return Some(entry.shape.clone());
+                match transitions.probe_fast(key, hash) {
+                    ProbeOutcome::Hit(shape) => return Some(shape),
+                    ProbeOutcome::MissClean => return None,
+                    ProbeOutcome::MissWithDead => (false, hash),
                 }
-                (false, true)
             } else {
-                (true, false)
+                (true, hash)
             }
         };
 
@@ -222,18 +271,12 @@ impl ForwardTransition {
         let transitions = this.prototypes.as_deref_mut()?;
         if needs_epoch_prune {
             transitions.retain_live(epoch);
-        } else if stale_addr {
-            transitions.map.remove(&addr);
+        } else {
+            transitions.prune_target(target_hash);
             return None;
         }
 
-        let entry = transitions.map.get(&addr)?;
-        if entry.key.matches_prototype(key) {
-            Some(entry.shape.clone())
-        } else {
-            transitions.map.remove(&addr);
-            None
-        }
+        transitions.lookup_live(key, target_hash)
     }
 
     /// Prunes the property [`HeapWeakBox`] entries that have been garbage collected.
@@ -274,7 +317,7 @@ impl ForwardTransition {
         let this = self.inner.borrow();
         this.prototypes.as_ref().map_or((0, 0), |transitions| {
             (
-                transitions.map.len(),
+                transitions.entry_count(),
                 transitions.insertion_count_since_prune,
             )
         })
