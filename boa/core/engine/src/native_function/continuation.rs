@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 
 use boa_gc::{Finalize, Gc, Trace};
 
-use crate::{Context, JsError, JsResult, JsValue, vm::CompletionRecord};
+use crate::{Context, JsError, JsResult, JsValue, heap::HeapBox, vm::CompletionRecord};
 
 /// Utility trait to make it easy to break from a coroutine using the `?` operator.
 pub(crate) trait CoroutineBranch<T> {
@@ -72,7 +72,7 @@ where
 /// **Undefined Behaviour**.
 #[derive(Clone, Trace, Finalize)]
 pub(crate) struct NativeCoroutine {
-    inner: Gc<dyn TraceableCoroutine>,
+    inner: HeapBox<dyn TraceableCoroutine>,
 }
 
 impl std::fmt::Debug for NativeCoroutine {
@@ -115,7 +115,7 @@ impl NativeCoroutine {
         // meaning this is safe.
         unsafe {
             Self {
-                inner: Gc::from_raw(ptr),
+                inner: HeapBox::from_gc(Gc::from_raw(ptr)),
             }
         }
     }

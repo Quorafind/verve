@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use boa_gc::{Finalize, Gc, Trace, custom_trace};
 use boa_string::JsString;
 
+use crate::heap::HeapBox;
 use crate::job::NativeAsyncJob;
 use crate::object::internal_methods::InternalMethodCallContext;
 use crate::value::JsVariant;
@@ -134,7 +135,7 @@ pub struct NativeFunction {
 #[derive(Clone)]
 enum Inner {
     PointerFn(NativeFunctionPointer),
-    Closure(Gc<dyn TraceableClosure>),
+    Closure(HeapBox<dyn TraceableClosure>),
 }
 
 // Manual implementation because deriving `Trace` triggers the `single_use_lifetimes` lint.
@@ -286,7 +287,7 @@ impl NativeFunction {
         // meaning this is safe.
         unsafe {
             Self {
-                inner: Inner::Closure(Gc::from_raw(ptr)),
+                inner: Inner::Closure(HeapBox::from_gc(Gc::from_raw(ptr))),
             }
         }
     }

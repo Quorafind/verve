@@ -12,6 +12,7 @@ use boa_macros::{Finalize, Trace};
 
 use crate::{
     JsObject, JsValue,
+    heap::HeapRefCell,
     object::{
         internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS},
         shape::{Shape, WeakShape, slot::Slot},
@@ -119,7 +120,7 @@ impl AddEntry {
 /// The adds a site has seen.
 #[derive(Clone, Debug, Default, Trace, Finalize)]
 pub(crate) struct AddCache {
-    entries: boa_gc::GcRefCell<Vec<AddEntry>>,
+    entries: HeapRefCell<Vec<AddEntry>>,
     /// Whether the site has seen too many shapes: it records no more.
     #[unsafe_ignore_trace]
     full: std::cell::Cell<bool>,
