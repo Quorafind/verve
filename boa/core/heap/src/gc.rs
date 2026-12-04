@@ -19,7 +19,8 @@ use crate::large::LargeSpace;
 use crate::managed::ManagedCell;
 use crate::moving::{
     EvacSummary, PinGuard, PinTable, YoungBlockSnapshot, evacuate_immix_cells, relocate_cell_list,
-    relocate_root_tables, select_full_candidates, select_minor_candidates, snapshot_young_blocks,
+    relocate_root_tables, relocate_visitor_slots, select_full_candidates, select_minor_candidates,
+    snapshot_young_blocks,
 };
 use crate::perm::PermSpace;
 use crate::raw::{
@@ -29,7 +30,7 @@ use crate::raw::{
 use crate::scope::{Local, Scope};
 use crate::stats::{HeapConfig, HeapStats};
 use crate::trace::Trace;
-use crate::verify::{VerifyError, verify_heap};
+use crate::verify::{VerifyError, verify_heap, verify_heap_with_visitor};
 
 static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -238,6 +239,33 @@ impl Drop for InGcGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HeapFlags(u8);
+
+impl HeapFlags {
+    const VERIFY_ON_GC: u8 = 1 << 0;
+    const MOVE_ALL: u8 = 1 << 1;
+    const EVACUATE_YOUNG: u8 = 1 << 2;
+    const GENERATIONAL: u8 = 1 << 3;
+    const DEFER_ZEAL: u8 = 1 << 4;
+
+    const fn default_flags() -> Self {
+        Self(Self::GENERATIONAL)
+    }
+
+    const fn get(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    const fn set(&mut self, bit: u8, enabled: bool) {
+        if enabled {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+}
+
 /// Single-threaded Immix-style sticky-generational garbage collected heap for Boa JIT v2.
 #[derive(Debug)]
 pub struct Heap {
@@ -262,9 +290,7 @@ pub struct Heap {
     next_gc_threshold: usize,
     zeal_every: Option<u32>,
     zeal_counter: u32,
-    verify_on_gc: bool,
-    move_all: bool,
-    evacuate_young: bool,
+    flags: HeapFlags,
     in_gc: Rc<Cell<bool>>,
     pub(crate) finalization_regs: Vec<(CellPtr, FinalizationToken)>,
     pending_cleanups: Vec<FinalizationToken>,
@@ -307,9 +333,7 @@ impl Heap {
             stats: HeapStats::default(),
             zeal_every: None,
             zeal_counter: 0,
-            verify_on_gc: false,
-            move_all: false,
-            evacuate_young: false,
+            flags: HeapFlags::default_flags(),
             in_gc: Rc::new(Cell::new(false)),
             finalization_regs: Vec::new(),
             pending_cleanups: Vec::new(),
@@ -441,6 +465,12 @@ impl Heap {
         self.global_slab.live_count()
     }
 
+    /// Returns the number of live (`count > 0`) [`crate::RawWeakSlot`] entries in this heap.
+    #[must_use]
+    pub fn live_raw_weaks(&self) -> usize {
+        self.global_slab.live_weak_count()
+    }
+
     /// Returns the total number of slots allocated in this heap's [`RawGlobalSlot`] slab.
     #[must_use]
     pub fn raw_global_slot_count(&self) -> usize {
@@ -465,36 +495,66 @@ impl Heap {
 
     /// Enables or disables automatic pre- and post-GC structural verification.
     pub const fn set_verify_on_gc(&mut self, enabled: bool) {
-        self.verify_on_gc = enabled;
+        self.flags.set(HeapFlags::VERIFY_ON_GC, enabled);
     }
 
     /// Returns `true` if automatic pre- and post-GC verification is enabled.
     #[must_use]
     pub const fn verify_on_gc(&self) -> bool {
-        self.verify_on_gc
+        self.flags.get(HeapFlags::VERIFY_ON_GC)
     }
 
     /// Enables or disables `move_all` stress mode (corresponding to `BOA_GC_MOVE_ALL`), forcing
     /// every movable, unpinned `ImmixSpace` survivor to relocate on every minor and full GC.
     pub const fn set_move_all(&mut self, enabled: bool) {
-        self.move_all = enabled;
+        self.flags.set(HeapFlags::MOVE_ALL, enabled);
     }
 
     /// Returns `true` if `move_all` stress mode is currently enabled.
     #[must_use]
     pub const fn move_all(&self) -> bool {
-        self.move_all
+        self.flags.get(HeapFlags::MOVE_ALL)
     }
 
     /// Enables or disables eager young-generation survivor evacuation during minor collections.
     pub const fn set_evacuate_young(&mut self, enabled: bool) {
-        self.evacuate_young = enabled;
+        self.flags.set(HeapFlags::EVACUATE_YOUNG, enabled);
     }
 
     /// Returns `true` if eager young-generation survivor evacuation is enabled.
     #[must_use]
     pub const fn evacuate_young(&self) -> bool {
-        self.evacuate_young
+        self.flags.get(HeapFlags::EVACUATE_YOUNG)
+    }
+
+    /// Enables or disables sticky-generational minor collections and write-barrier verification.
+    ///
+    /// Transitional runtimes whose containers mutate in-heap fields without calling
+    /// [`Heap::write_barrier`] should disable generational mode so automatic collections always
+    /// run full-heap mark-evacuate-sweep cycles.
+    pub const fn set_generational(&mut self, enabled: bool) {
+        self.flags.set(HeapFlags::GENERATIONAL, enabled);
+    }
+
+    /// Returns `true` if generational minor collections and write-barrier checks are enabled.
+    #[must_use]
+    pub const fn is_generational(&self) -> bool {
+        self.flags.get(HeapFlags::GENERATIONAL)
+    }
+
+    /// Enables or disables deferred zeal mode.
+    ///
+    /// When enabled, allocations increment the zeal counter without invoking an immediate
+    /// rootless GC; callers drive collection at VM safepoints when [`Heap::should_collect`] is
+    /// `true`.
+    pub const fn set_defer_zeal(&mut self, enabled: bool) {
+        self.flags.set(HeapFlags::DEFER_ZEAL, enabled);
+    }
+
+    /// Returns `true` if deferred zeal mode is enabled.
+    #[must_use]
+    pub const fn is_defer_zeal(&self) -> bool {
+        self.flags.get(HeapFlags::DEFER_ZEAL)
     }
 
     /// Pins the cell referenced by `local` at its current address until the returned [`PinGuard`]
@@ -546,7 +606,8 @@ impl Heap {
         !self.in_gc.get() && self.zeal_counter.saturating_add(1) >= every
     }
 
-    /// Records one allocation toward the configured GC zeal counter, collecting when reached.
+    /// Records one allocation toward the configured GC zeal counter, collecting when reached
+    /// unless [`Heap::is_defer_zeal`] is enabled.
     pub fn note_allocation_zeal(&mut self) {
         let Some(every) = self.zeal_every else {
             return;
@@ -555,7 +616,7 @@ impl Heap {
             return;
         }
         self.zeal_counter = self.zeal_counter.saturating_add(1);
-        if self.zeal_counter >= every {
+        if !self.is_defer_zeal() && self.zeal_counter >= every {
             self.zeal_counter = 0;
             self.collect_with_verify(&[]);
         }
@@ -836,22 +897,31 @@ impl Heap {
     /// Returns `true` when young-generation allocations reached the adaptive minor GC budget.
     #[must_use]
     pub const fn should_collect_minor(&self) -> bool {
-        self.stats.young_allocated_bytes >= self.young_budget
+        self.is_generational() && self.stats.young_allocated_bytes >= self.young_budget
     }
 
-    /// Returns `true` when old-generation live bytes reached the full GC threshold.
+    /// Returns `true` when old-generation (or total, in non-generational mode) live bytes reached
+    /// the full GC threshold.
     #[must_use]
     pub const fn should_collect_full(&self) -> bool {
-        self.stats.old_live_bytes >= self.next_gc_threshold
+        let live = if self.is_generational() {
+            self.stats.old_live_bytes
+        } else {
+            self.stats.live_bytes
+        };
+        live >= self.next_gc_threshold
     }
 
     /// Returns `true` when a minor/full allocation budget or GC zeal trigger has been reached.
     #[must_use]
     pub fn should_collect(&self) -> bool {
-        !self.in_gc.get()
-            && (self.should_collect_minor()
-                || self.should_collect_full()
-                || self.will_trigger_zeal())
+        let zeal_due = if self.is_defer_zeal() {
+            self.zeal_every
+                .is_some_and(|every| self.zeal_counter >= every)
+        } else {
+            self.will_trigger_zeal()
+        };
+        !self.in_gc.get() && (self.should_collect_minor() || self.should_collect_full() || zeal_due)
     }
 
     /// Returns the current adaptive minor GC young-generation budget in bytes.
@@ -917,7 +987,7 @@ impl Heap {
     }
 
     fn collect_kind_with_verify(&mut self, kind: GcKind, extra_roots: &[CellPtr]) {
-        if self.verify_on_gc {
+        if self.verify_on_gc() {
             let pre = self.verify(extra_roots);
             assert!(pre.is_ok(), "pre-GC heap verification failed: {pre:?}");
         }
@@ -925,8 +995,26 @@ impl Heap {
             GcKind::Minor => self.collect_minor(extra_roots),
             GcKind::Full => self.collect_full(extra_roots),
         }
-        if self.verify_on_gc {
+        if self.verify_on_gc() {
             let post = self.verify(extra_roots);
+            assert!(post.is_ok(), "post-GC heap verification failed: {post:?}");
+        }
+    }
+
+    /// Runs a full collection using an externally populated root [`Visitor`], verifying before
+    /// and after when `verify_on_gc` is set and relocating any writable root slots in place.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `verify_on_gc` is enabled and verification detects any violation.
+    pub fn collect_with_roots_visitor(&mut self, root_visitor: &Visitor) {
+        if self.verify_on_gc() {
+            let pre = self.verify_with_visitor(root_visitor);
+            assert!(pre.is_ok(), "pre-GC heap verification failed: {pre:?}");
+        }
+        self.collect_full_inner(&[], Some(root_visitor));
+        if self.verify_on_gc() {
+            let post = self.verify_with_visitor(root_visitor);
             assert!(post.is_ok(), "post-GC heap verification failed: {post:?}");
         }
     }
@@ -934,7 +1022,7 @@ impl Heap {
     /// Runs either a full or minor collection based on the old-generation threshold and returns
     /// which [`GcKind`] was executed.
     pub fn collect_recommended(&mut self, roots: &[CellPtr]) -> GcKind {
-        if self.should_collect_full() {
+        if !self.is_generational() || self.should_collect_full() {
             self.collect_full(roots);
             GcKind::Full
         } else {
@@ -992,6 +1080,10 @@ impl Heap {
     /// `ImmixSpace` blocks (or all movable blocks under `move_all`) and keeping survivors
     /// sticky-marked as old-generation cells.
     pub fn collect_full(&mut self, roots: &[CellPtr]) {
+        self.collect_full_inner(roots, None);
+    }
+
+    fn collect_full_inner(&mut self, roots: &[CellPtr], root_visitor: Option<&Visitor>) {
         let started = Instant::now();
         self.in_gc.set(true);
         let _in_gc = InGcGuard(Rc::clone(&self.in_gc));
@@ -1005,6 +1097,9 @@ impl Heap {
 
         let mut work = MarkWork::default();
         self.mark_roots(roots, &mut work);
+        if let Some(rv) = root_visitor {
+            self.mark_root_visitor(rv, &mut work);
+        }
         self.trace_perm_roots(&mut work);
         self.mark_to_fixed_point(&mut work);
         work.unmovable
@@ -1016,7 +1111,7 @@ impl Heap {
         self.large.collect_finalizers(true, &mut dead);
         run_finalizers(&dead);
 
-        let evac = self.evacuate_and_relocate_full(&mut work);
+        let evac = self.evacuate_and_relocate_full(&mut work, root_visitor);
 
         self.immix.sweep(self.config.max_pooled_blocks);
         self.large.sweep();
@@ -1040,8 +1135,8 @@ impl Heap {
         let candidates = select_minor_candidates(
             &work.live_immix,
             young_snaps,
-            self.move_all,
-            self.evacuate_young,
+            self.move_all(),
+            self.evacuate_young(),
         );
         let owner_slab = self.global_slab.owner_ptr();
         let summary = evacuate_immix_cells(
@@ -1072,8 +1167,12 @@ impl Heap {
         summary
     }
 
-    fn evacuate_and_relocate_full(&mut self, work: &mut MarkWork) -> EvacSummary {
-        let candidates = select_full_candidates(&self.immix, self.move_all);
+    fn evacuate_and_relocate_full(
+        &mut self,
+        work: &mut MarkWork,
+        root_visitor: Option<&Visitor>,
+    ) -> EvacSummary {
+        let candidates = select_full_candidates(&self.immix, self.move_all());
         let owner_slab = self.global_slab.owner_ptr();
         let summary = evacuate_immix_cells(
             &mut self.immix,
@@ -1092,6 +1191,9 @@ impl Heap {
                 &mut self.weak_owners,
                 &mut self.weak_owners_set,
             );
+            if let Some(rv) = root_visitor {
+                relocate_visitor_slots(rv);
+            }
             let mut visitor = Visitor::new();
             let mut visited = HashSet::new();
             let perm_cells: Vec<CellPtr> = self
@@ -1116,6 +1218,26 @@ impl Heap {
                 || large.cells.contains_key(&addr)
                 || perm.cells.contains(&addr)
         });
+    }
+
+    fn mark_root_visitor(&mut self, root_visitor: &Visitor, work: &mut MarkWork) {
+        work.unmovable
+            .extend(root_visitor.readonly_cells.iter().copied());
+        work.visitor
+            .ephemerons
+            .extend(root_visitor.ephemerons.iter().copied());
+        work.visitor
+            .weak_slots
+            .extend(root_visitor.weak_slots.iter().copied());
+        work.visitor
+            .ephemeron_slots
+            .extend(root_visitor.ephemeron_slots.iter().copied());
+        work.visitor
+            .ephemeron_value_slots
+            .extend(root_visitor.ephemeron_value_slots.iter().copied());
+        for &cell in &root_visitor.cells {
+            self.mark_cell(cell, work);
+        }
     }
 
     fn mark_roots(&mut self, roots: &[CellPtr], work: &mut MarkWork) {
@@ -1257,6 +1379,15 @@ impl Heap {
         verify_heap(self, roots)
     }
 
+    /// Verifies structural integrity using an externally populated root [`Visitor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns every detected [`VerifyError`] when any heap invariant fails.
+    pub fn verify_with_visitor(&self, root_visitor: &Visitor) -> Result<(), Vec<VerifyError>> {
+        verify_heap_with_visitor(self, root_visitor)
+    }
+
     fn mark_cell(&mut self, cell: CellPtr, work: &mut MarkWork) -> bool {
         let addr = cell.addr();
         if self.perm.cells.contains(&addr) {
@@ -1343,6 +1474,7 @@ impl Heap {
                 }
             }
         }
+        self.global_slab.clear_dead_weak_slots(alive);
         self.finalization_regs.retain(|&(target, token)| {
             let keep = alive(target.addr());
             if !keep {

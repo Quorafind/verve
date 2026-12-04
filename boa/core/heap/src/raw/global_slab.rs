@@ -12,6 +12,8 @@ use core::ptr::{self, NonNull};
 
 use boa_jit_abi::{CELL_ALIGN, RawValue};
 
+use super::CellPtr;
+
 const GLOBAL_CHUNK_LEN: usize = 256;
 const FLAG_FREE: u32 = 0;
 const FLAG_LIVE: u32 = 1;
@@ -55,6 +57,21 @@ const _: () = {
 };
 
 impl RawGlobalSlot {
+    /// Returns the underlying non-null pointer to the immobile [`GlobalSlot`], preserving provenance.
+    #[inline]
+    #[must_use]
+    pub const fn as_non_null(self) -> NonNull<GlobalSlot> {
+        self.0
+    }
+
+    /// Reconstructs a [`RawGlobalSlot`] from a non-null pointer previously obtained from
+    /// [`Self::as_non_null`].
+    #[inline]
+    #[must_use]
+    pub const fn from_non_null(ptr: NonNull<GlobalSlot>) -> Self {
+        Self(ptr)
+    }
+
     /// Returns the raw 8-byte aligned address of the underlying [`GlobalSlot`].
     #[must_use]
     pub fn addr(self) -> usize {
@@ -178,25 +195,117 @@ pub fn raw_global_equals(a: RawGlobalSlot, b: RawGlobalSlot) -> bool {
     a == b || a.get_raw() == b.get_raw()
 }
 
-/// Chunked immobile slab storing [`GlobalSlot`] entries for one [`crate::Heap`].
-#[derive(Default)]
-struct GlobalSlabState {
-    chunks: Vec<NonNull<[GlobalSlot; GLOBAL_CHUNK_LEN]>>,
-    allocated: usize,
-    free_list: Vec<RawGlobalSlot>,
+/// Stable 8-byte weak handle to an immobile weak slot inside [`GlobalSlab`].
+///
+/// Unlike [`RawGlobalSlot`], a `RawWeakSlot` does not root its target cell. When its target dies
+/// in a GC cycle, the slot is automatically cleared to [`RawValue::HOLE`]; when its target is
+/// relocated by a moving GC, the slot is automatically updated to the new [`CellPtr`].
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RawWeakSlot(NonNull<GlobalSlot>);
+
+const _: () = {
+    assert!(size_of::<RawWeakSlot>() == CELL_ALIGN);
+    assert!(align_of::<RawWeakSlot>() == CELL_ALIGN);
+};
+
+impl RawWeakSlot {
+    /// Increments the reference count of this live weak slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the slot has already been released (`count == 0`) or the count overflows `u32`.
+    pub fn inc_ref(self) {
+        // SAFETY: `self` points to an immobile weak slot owned by a live `GlobalSlab` chunk;
+        // single-threaded interior mutability is mediated solely through `Cell`.
+        let slot = unsafe { self.0.as_ref() };
+        let cur = slot.count.get();
+        assert!(cur > 0, "cannot retain a freed RawWeakSlot");
+        slot.count
+            .set(cur.checked_add(1).expect("RawWeakSlot refcount overflow"));
+    }
+
+    /// Decrements the reference count, clearing the stored value to [`RawValue::HOLE`] on zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the slot's reference count is already `0`.
+    #[must_use]
+    pub fn dec_ref(self) -> u32 {
+        // SAFETY: `self` points to an immobile weak slot owned by a live `GlobalSlab` chunk;
+        // single-threaded interior mutability is mediated solely through `Cell`.
+        let slot = unsafe { self.0.as_ref() };
+        let cur = slot.count.get();
+        assert!(cur > 0, "cannot release a freed RawWeakSlot");
+        let next = cur - 1;
+        slot.count.set(next);
+        if next == 0 {
+            slot.value.set(RawValue::HOLE);
+        }
+        next
+    }
+
+    /// Returns the current reference count of this weak slot.
+    #[must_use]
+    pub fn ref_count(self) -> u32 {
+        // SAFETY: `self` points to an immobile weak slot inside an active `GlobalSlab` chunk.
+        unsafe { self.0.as_ref().count.get() }
+    }
+
+    /// Reads the [`RawValue`] currently stored in this weak slot (`HOLE` once target died).
+    #[must_use]
+    pub fn get_raw(self) -> RawValue {
+        // SAFETY: `self` points to an immobile weak slot inside an active `GlobalSlab` chunk.
+        unsafe { self.0.as_ref().value.get() }
+    }
 }
 
-impl GlobalSlabState {
-    fn slot_ptr(&self, idx: usize) -> RawGlobalSlot {
+/// Retains `slot` by incrementing its reference count and returns a copy of the weak handle.
+///
+/// # Panics
+///
+/// Panics if `slot` is freed or overflows `u32`.
+#[must_use]
+pub fn clone_raw_weak(slot: RawWeakSlot) -> RawWeakSlot {
+    slot.inc_ref();
+    slot
+}
+
+/// Releases one reference to `slot`, clearing its value to [`RawValue::HOLE`] at zero.
+///
+/// # Panics
+///
+/// Panics if `slot` already has reference count `0`.
+#[must_use]
+pub fn drop_raw_weak(slot: RawWeakSlot) -> u32 {
+    slot.dec_ref()
+}
+
+/// Returns the live target [`CellPtr`] stored inside `slot`, or `None` if cleared.
+#[must_use]
+pub fn raw_weak_cell_ptr(slot: RawWeakSlot) -> Option<CellPtr> {
+    CellPtr::from_object_raw_value(slot.get_raw())
+}
+
+/// Chunked immobile pool of [`GlobalSlot`] entries (used independently for strong and weak slots).
+#[derive(Default)]
+struct SlotTable {
+    chunks: Vec<NonNull<[GlobalSlot; GLOBAL_CHUNK_LEN]>>,
+    allocated: usize,
+    free_list: Vec<NonNull<GlobalSlot>>,
+}
+
+impl SlotTable {
+    fn slot_ptr(&self, idx: usize) -> NonNull<GlobalSlot> {
         let base = self.chunks[idx / GLOBAL_CHUNK_LEN]
             .as_ptr()
             .cast::<GlobalSlot>();
         // SAFETY: `idx % GLOBAL_CHUNK_LEN < GLOBAL_CHUNK_LEN` inside an immobile owned chunk.
         let ptr = unsafe { base.add(idx % GLOBAL_CHUNK_LEN) };
-        RawGlobalSlot(NonNull::new(ptr).expect("non-null GlobalSlot"))
+        NonNull::new(ptr).expect("non-null GlobalSlot")
     }
 
-    fn alloc(&mut self, value: RawValue) -> RawGlobalSlot {
+    fn alloc(&mut self, value: RawValue) -> NonNull<GlobalSlot> {
         if self.free_list.is_empty() {
             self.reclaim_freed();
         }
@@ -218,7 +327,7 @@ impl GlobalSlabState {
         };
         // SAFETY: `slot` refers to an immobile, unshared-free `GlobalSlot` owned by `self.chunks`.
         unsafe {
-            let s = slot.0.as_ref();
+            let s = slot.as_ref();
             s.count.set(1);
             s.flags.set(FLAG_LIVE);
             s.value.set(value);
@@ -230,7 +339,7 @@ impl GlobalSlabState {
         for idx in 0..self.allocated {
             let slot = self.slot_ptr(idx);
             // SAFETY: `idx < self.allocated` lies inside an active immobile chunk owned by `self`.
-            let s = unsafe { slot.0.as_ref() };
+            let s = unsafe { slot.as_ref() };
             if s.flags.get() == FLAG_LIVE && s.count.get() == 0 {
                 s.flags.set(FLAG_FREE);
                 s.value.set(RawValue::HOLE);
@@ -243,7 +352,7 @@ impl GlobalSlabState {
         for idx in 0..self.allocated {
             let slot = self.slot_ptr(idx);
             // SAFETY: `idx < self.allocated` lies inside an active immobile chunk while `self` is borrowed.
-            let s = unsafe { slot.0.as_ref() };
+            let s = unsafe { slot.as_ref() };
             if s.count.get() > 0 {
                 f(&s.value);
             }
@@ -255,7 +364,7 @@ impl GlobalSlabState {
         for idx in 0..self.allocated {
             let slot = self.slot_ptr(idx);
             // SAFETY: `idx < self.allocated` lies inside an active immobile chunk while `self` is borrowed.
-            if unsafe { slot.0.as_ref().count.get() } > 0 {
+            if unsafe { slot.as_ref().count.get() } > 0 {
                 live += 1;
             }
         }
@@ -263,10 +372,10 @@ impl GlobalSlabState {
     }
 }
 
-impl Drop for GlobalSlabState {
+impl Drop for SlotTable {
     fn drop(&mut self) {
         for chunk in self.chunks.drain(..) {
-            // SAFETY: Each chunk came from `Box::into_raw` in `GlobalSlabState::alloc`. Only free
+            // SAFETY: Each chunk came from `Box::into_raw` in `SlotTable::alloc`. Only free
             // chunks whose slots have all dropped to zero so leaked out-of-order handles cannot UAF.
             let any_live = unsafe { chunk.as_ref().iter().any(|slot| slot.count.get() > 0) };
             if !any_live {
@@ -274,6 +383,52 @@ impl Drop for GlobalSlabState {
                 drop(unsafe { Box::from_raw(chunk.as_ptr()) });
             }
         }
+    }
+}
+
+/// Chunked immobile slab storing strong [`RawGlobalSlot`] and weak [`RawWeakSlot`] entries.
+#[derive(Default)]
+struct GlobalSlabState {
+    strong: SlotTable,
+    weak: SlotTable,
+}
+
+impl GlobalSlabState {
+    fn alloc(&mut self, value: RawValue) -> RawGlobalSlot {
+        RawGlobalSlot(self.strong.alloc(value))
+    }
+
+    fn alloc_weak(&mut self, value: RawValue) -> RawWeakSlot {
+        RawWeakSlot(self.weak.alloc(value))
+    }
+
+    fn reclaim_freed(&mut self) {
+        self.strong.reclaim_freed();
+        self.weak.reclaim_freed();
+    }
+
+    fn clear_dead_weak_slots(&self, is_alive: impl Fn(usize) -> bool) {
+        self.weak.visit_live_slots(|cell| {
+            if let Some(target) = CellPtr::from_object_raw_value(cell.get())
+                && !is_alive(target.addr())
+            {
+                cell.set(RawValue::HOLE);
+            }
+        });
+    }
+
+    fn relocate_weak_slots(&self, read_forwarding: impl Fn(CellPtr) -> Option<CellPtr>) {
+        self.weak.visit_live_slots(|cell| {
+            if let Some(old) = CellPtr::from_object_raw_value(cell.get())
+                && let Some(new_ptr) = read_forwarding(old)
+            {
+                cell.set(
+                    new_ptr
+                        .to_raw_value()
+                        .expect("relocated weak target fits in 48-bit aligned RawValue"),
+                );
+            }
+        });
     }
 }
 
@@ -331,20 +486,40 @@ impl GlobalSlab {
         self.state.borrow_mut().alloc(value)
     }
 
+    pub(crate) fn alloc_weak(&self, value: RawValue) -> RawWeakSlot {
+        self.state.borrow_mut().alloc_weak(value)
+    }
+
     pub(crate) fn reclaim_freed(&self) {
         self.state.borrow_mut().reclaim_freed();
     }
 
     pub(crate) fn visit_live_slots(&self, f: impl FnMut(&Cell<RawValue>)) {
-        self.state.borrow().visit_live_slots(f);
+        self.state.borrow().strong.visit_live_slots(f);
+    }
+
+    pub(crate) fn visit_live_weak_slots(&self, f: impl FnMut(&Cell<RawValue>)) {
+        self.state.borrow().weak.visit_live_slots(f);
+    }
+
+    pub(crate) fn clear_dead_weak_slots(&self, is_alive: impl Fn(usize) -> bool) {
+        self.state.borrow().clear_dead_weak_slots(is_alive);
+    }
+
+    pub(crate) fn relocate_weak_slots(&self, read_forwarding: impl Fn(CellPtr) -> Option<CellPtr>) {
+        self.state.borrow().relocate_weak_slots(read_forwarding);
     }
 
     pub(crate) fn live_count(&self) -> usize {
-        self.state.borrow().live_count()
+        self.state.borrow().strong.live_count()
+    }
+
+    pub(crate) fn live_weak_count(&self) -> usize {
+        self.state.borrow().weak.live_count()
     }
 
     pub(crate) fn slot_count(&self) -> usize {
-        self.state.borrow().allocated
+        self.state.borrow().strong.allocated
     }
 }
 
@@ -353,10 +528,12 @@ impl fmt::Debug for GlobalSlab {
         let s = self.state.borrow();
         write!(
             f,
-            "GlobalSlab(live={}, allocated={}, chunks={})",
-            s.live_count(),
-            s.allocated,
-            s.chunks.len()
+            "GlobalSlab(live={}, allocated={}, chunks={}, weak_live={}, weak_allocated={})",
+            s.strong.live_count(),
+            s.strong.allocated,
+            s.strong.chunks.len(),
+            s.weak.live_count(),
+            s.weak.allocated
         )
     }
 }
