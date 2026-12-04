@@ -31,21 +31,56 @@ impl Default for HeapConfig {
 }
 
 impl HeapConfig {
+    /// Returns the initial young-generation allocation budget in bytes before a minor GC triggers.
+    #[must_use]
+    pub const fn young_budget_bytes(&self) -> usize {
+        self.gc_threshold_bytes
+    }
+
     pub(crate) fn next_threshold(&self, live_bytes: usize) -> usize {
         (live_bytes.saturating_mul(self.growth_factor_percent.max(100)) / 100)
             .max(self.gc_threshold_bytes)
+    }
+
+    pub(crate) fn adapt_young_budget(
+        &self,
+        current: usize,
+        young_allocated: usize,
+        promoted: usize,
+    ) -> usize {
+        let min_budget = (self.gc_threshold_bytes / 2).max(1);
+        let max_budget = self.gc_threshold_bytes.saturating_mul(8).max(min_budget);
+        if young_allocated == 0 {
+            return current.clamp(min_budget, max_budget);
+        }
+        let next = if promoted.saturating_mul(4) <= young_allocated {
+            current.saturating_mul(3) / 2
+        } else if promoted.saturating_mul(2) >= young_allocated {
+            current.saturating_mul(3) / 4
+        } else {
+            current
+        };
+        next.clamp(min_budget, max_budget)
     }
 }
 
 /// Runtime statistics tracked by [`crate::Heap`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HeapStats {
-    /// Completed garbage collection cycles.
+    /// Completed garbage collection cycles (`minor_collections + full_collections`).
     pub collections: u64,
+    /// Completed generational minor GC cycles.
+    pub minor_collections: u64,
+    /// Completed full-heap GC cycles.
+    pub full_collections: u64,
     /// Cumulative bytes allocated across all spaces.
     pub allocated_bytes: usize,
     /// Currently live bytes (last GC survivors plus subsequent allocations).
     pub live_bytes: usize,
+    /// Bytes allocated into the young generation since the last GC cycle.
+    pub young_allocated_bytes: usize,
+    /// Live bytes promoted to the old generation across `ImmixSpace` and `LargeSpace`.
+    pub old_live_bytes: usize,
     /// Cumulative bytes reclaimed across completed GC cycles.
     pub reclaimed_bytes: usize,
     /// Wall-clock duration of the latest GC cycle.

@@ -1,14 +1,14 @@
-//! Core garbage collector: [`Heap`], [`Visitor`], ephemeron fixed-point, and full mark-sweep.
+//! Core garbage collector: [`Heap`], [`Visitor`], ephemeron fixed-point, and sticky generational GC.
 
 #![forbid(unsafe_code)]
 
 use core::any::TypeId;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use boa_jit_abi::{Bump, CELL_ALIGN, RawValue};
 
@@ -40,6 +40,15 @@ pub enum CellSpace {
     Perm,
 }
 
+/// Collection scope selected or executed by [`Heap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcKind {
+    /// Generational minor collection scanning roots, remembered old owners, and young cells.
+    Minor,
+    /// Full-heap mark-sweep collection reclaiming unreachable old and young cells.
+    Full,
+}
+
 /// Opaque identifier queued when a registered finalization target is collected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FinalizationToken(pub u64);
@@ -53,6 +62,7 @@ pub struct Visitor {
     pub(crate) weak_slots: Vec<WeakSlotRef>,
     pub(crate) ephemeron_slots: Vec<(WeakSlotRef, WeakSlotRef)>,
     pub(crate) ephemeron_value_slots: Vec<(WeakSlotRef, EphemeronValueSlotRef)>,
+    pub(crate) saw_weak_or_ephemeron: bool,
 }
 
 impl Visitor {
@@ -65,12 +75,19 @@ impl Visitor {
     pub(crate) fn clear(&mut self, all: bool) {
         self.cells.clear();
         self.invalid_raw_targets.clear();
+        self.saw_weak_or_ephemeron = false;
         if all {
             self.ephemerons.clear();
             self.weak_slots.clear();
             self.ephemeron_slots.clear();
             self.ephemeron_value_slots.clear();
         }
+    }
+
+    /// Marks the currently traced cell as a weak/ephemeron container so minor GC re-scans it even
+    /// if it currently holds no entries when promoted to the old generation.
+    pub const fn note_weak_container(&mut self) {
+        self.saw_weak_or_ephemeron = true;
     }
 
     /// Returns all strong [`CellPtr`] roots or edges recorded in this visitor.
@@ -96,16 +113,19 @@ impl Visitor {
 
     /// Records an ephemeron dependency: `value` is marked only once `key` is marked.
     pub fn visit_ephemeron(&mut self, key: CellPtr, value: CellPtr) {
+        self.saw_weak_or_ephemeron = true;
         self.ephemerons.push((key, value));
     }
 
     /// Records a weak slot cleared to `None` if its target remains unmarked after marking.
     pub fn visit_weak_slot(&mut self, slot: WeakSlotRef) {
+        self.saw_weak_or_ephemeron = true;
         self.weak_slots.push(slot);
     }
 
     /// Records a weak-slot ephemeron pair; both slots are cleared automatically if `key` dies.
     pub fn visit_ephemeron_slots(&mut self, key: WeakSlotRef, value: WeakSlotRef) {
+        self.saw_weak_or_ephemeron = true;
         self.ephemeron_slots.push((key, value));
         if let (Some(k), Some(v)) = (key.get(), value.get()) {
             self.ephemerons.push((k, v));
@@ -117,6 +137,7 @@ impl Visitor {
     /// If `key` stays live, any object pointer inside `value` is marked; if `key` dies,
     /// `key` is cleared to `None` and `value` is reset to [`RawValue::HOLE`].
     pub fn visit_ephemeron_value(&mut self, key: WeakSlotRef, value: EphemeronValueSlotRef) {
+        self.saw_weak_or_ephemeron = true;
         self.ephemeron_value_slots.push((key, value));
         if let Some(k) = key.get() {
             let raw = value.get();
@@ -145,7 +166,7 @@ impl Drop for InGcGuard {
     }
 }
 
-/// Single-threaded Immix-style garbage collected heap for Boa JIT v2 (J1 non-moving phase).
+/// Single-threaded Immix-style sticky-generational garbage collected heap for Boa JIT v2.
 #[derive(Debug)]
 pub struct Heap {
     id: u64,
@@ -157,9 +178,12 @@ pub struct Heap {
     pub(crate) scope_arena: ScopeArena,
     pub(crate) global_table: GlobalTable,
     pub(crate) global_slab: GlobalSlab,
+    pub(crate) remembered: RefCell<Vec<CellPtr>>,
+    weak_owners: Vec<CellPtr>,
+    weak_owners_set: HashSet<CellPtr>,
     config: HeapConfig,
     stats: HeapStats,
-    allocated_since_gc: usize,
+    young_budget: usize,
     next_gc_threshold: usize,
     zeal_every: Option<u32>,
     zeal_counter: u32,
@@ -196,10 +220,13 @@ impl Heap {
             scope_arena: ScopeArena::new(id),
             global_table: GlobalTable::new(id),
             global_slab: GlobalSlab::default(),
+            remembered: RefCell::new(Vec::new()),
+            weak_owners: Vec::new(),
+            weak_owners_set: HashSet::new(),
+            young_budget: config.young_budget_bytes(),
             next_gc_threshold: config.gc_threshold_bytes,
             config,
             stats: HeapStats::default(),
-            allocated_since_gc: 0,
             zeal_every: None,
             zeal_counter: 0,
             verify_on_gc: false,
@@ -453,9 +480,48 @@ impl Heap {
     }
 
     /// Generational write-barrier hook invoked by [`crate::Member::set`] and [`crate::HeapValue::set`].
+    ///
+    /// Fast-paths away non-object values, permanent/old targets, young owners, and already-logged
+    /// owners; otherwise marks `owner` logged and pushes it onto the remembered set for minor GC.
     pub fn write_barrier(&self, owner: CellPtr, value: RawValue) {
         debug_assert!(self.is_live(owner));
-        debug_assert!(CellPtr::from_object_raw_value(value).is_none_or(|t| self.is_live(t)));
+        let Some(target) = CellPtr::from_object_raw_value(value) else {
+            return;
+        };
+        debug_assert!(self.is_live(target));
+        if !self.is_young(target) {
+            return;
+        }
+        if self.try_log_old_owner(owner) {
+            self.remembered.borrow_mut().push(owner);
+        }
+    }
+
+    fn try_log_old_owner(&self, owner: CellPtr) -> bool {
+        let addr = owner.addr();
+        if let Some((table, off)) = self.immix.side_at(addr) {
+            return table.is_allocated(off)
+                && table.line_mark(off / LINE_SIZE) != 0
+                && table.is_marked(off)
+                && table.try_log(off);
+        }
+        if let Some(logged) = self.large.try_log_old(addr) {
+            return logged;
+        }
+        self.perm.try_log(addr)
+    }
+
+    fn clear_logged(&self, cell: CellPtr) {
+        let addr = cell.addr();
+        self.immix.clear_logged_at(addr);
+        self.large.clear_logged(addr);
+        self.perm.clear_logged(addr);
+    }
+
+    fn record_weak_owner(&mut self, cell: CellPtr) {
+        if self.weak_owners_set.insert(cell) {
+            self.weak_owners.push(cell);
+        }
     }
 
     fn alloc_in_space(
@@ -475,9 +541,9 @@ impl Heap {
         };
         self.stats.allocated_bytes += aligned;
         self.stats.live_bytes += aligned;
+        self.stats.young_allocated_bytes += aligned;
         (self.stats.immix_blocks, self.stats.large_objects) =
             (self.immix.blocks.len(), self.large.cells.len());
-        self.allocated_since_gc += aligned;
         cell
     }
 
@@ -527,6 +593,12 @@ impl Heap {
         self.stats.live_bytes += aligned;
         (self.stats.perm_objects, self.stats.perm_bytes) =
             (self.perm.cells.len(), self.perm.total_bytes);
+        let mut probe = Visitor::new();
+        let cell_ref = cell.as_cell_ref();
+        (cell_ref.kind().trace)(cell_ref, &mut probe);
+        if probe.saw_weak_or_ephemeron {
+            self.record_weak_owner(cell);
+        }
         cell
     }
 
@@ -540,6 +612,48 @@ impl Heap {
     #[must_use]
     pub fn is_live(&self, cell: CellPtr) -> bool {
         self.space_of(cell).is_some()
+    }
+
+    /// Returns `true` if `cell` is a live young-generation cell (unmarked since allocation).
+    #[must_use]
+    pub fn is_young(&self, cell: CellPtr) -> bool {
+        let addr = cell.addr();
+        if let Some((table, off)) = self.immix.side_at(addr) {
+            return table.is_allocated(off)
+                && table.line_mark(off / LINE_SIZE) != 0
+                && !table.is_marked(off);
+        }
+        self.large.is_young(addr)
+    }
+
+    /// Returns `true` if `cell` is a live old-generation cell (sticky-marked or in `PermSpace`).
+    #[must_use]
+    pub fn is_old(&self, cell: CellPtr) -> bool {
+        let addr = cell.addr();
+        if let Some((table, off)) = self.immix.side_at(addr) {
+            return table.is_allocated(off)
+                && table.line_mark(off / LINE_SIZE) != 0
+                && table.is_marked(off);
+        }
+        self.large.is_marked(addr) || self.perm.cells.contains(&addr)
+    }
+
+    /// Returns `true` if `cell` currently has its write-barrier logged bit set.
+    #[must_use]
+    pub fn is_logged(&self, cell: CellPtr) -> bool {
+        let addr = cell.addr();
+        if let Some((table, off)) = self.immix.side_at(addr) {
+            return table.is_allocated(off)
+                && table.line_mark(off / LINE_SIZE) != 0
+                && table.is_logged(off);
+        }
+        self.large.is_logged(addr) || self.perm.is_logged(addr)
+    }
+
+    /// Returns the number of old-generation owners currently queued in the remembered set.
+    #[must_use]
+    pub fn remembered_len(&self) -> usize {
+        self.remembered.borrow().len()
     }
 
     /// Identifies which [`CellSpace`] owns `cell`, or `None` if dead or foreign.
@@ -570,10 +684,39 @@ impl Heap {
         self.immix.bump
     }
 
-    /// Returns `true` when bytes allocated since the last GC reached the current budget.
+    /// Returns `true` when young-generation allocations reached the adaptive minor GC budget.
     #[must_use]
-    pub fn should_collect(&self) -> bool {
-        self.allocated_since_gc >= self.next_gc_threshold
+    pub const fn should_collect_minor(&self) -> bool {
+        self.stats.young_allocated_bytes >= self.young_budget
+    }
+
+    /// Returns `true` when old-generation live bytes reached the full GC threshold.
+    #[must_use]
+    pub const fn should_collect_full(&self) -> bool {
+        self.stats.old_live_bytes >= self.next_gc_threshold
+    }
+
+    /// Returns `true` when either a minor or full collection budget has been reached.
+    #[must_use]
+    pub const fn should_collect(&self) -> bool {
+        self.should_collect_minor() || self.should_collect_full()
+    }
+
+    /// Returns the current adaptive minor GC young-generation budget in bytes.
+    #[must_use]
+    pub const fn young_budget(&self) -> usize {
+        self.young_budget
+    }
+
+    /// Overrides the current minor GC young-generation budget in bytes.
+    pub const fn set_young_budget(&mut self, bytes: usize) {
+        self.young_budget = bytes;
+    }
+
+    /// Returns the current old-generation full GC threshold in bytes.
+    #[must_use]
+    pub const fn full_gc_threshold(&self) -> usize {
+        self.next_gc_threshold
     }
 
     /// Returns a snapshot of current heap statistics.
@@ -594,51 +737,110 @@ impl Heap {
 
     /// Runs a full non-moving mark-sweep collection using all active [`Scope`] and [`GlobalTable`] roots.
     pub fn collect_auto(&mut self) {
-        self.collect(&[]);
+        self.collect_full(&[]);
     }
 
-    /// Runs [`Heap::collect`], verifying heap invariants before and after when `verify_on_gc` is set.
+    /// Runs a generational minor collection using all active [`Scope`], [`GlobalTable`], and
+    /// [`RawGlobalSlot`] roots plus the remembered set.
+    pub fn collect_minor_auto(&mut self) {
+        self.collect_minor(&[]);
+    }
+
+    /// Runs [`Heap::collect_full`], verifying heap invariants before and after when `verify_on_gc` is set.
     ///
     /// # Panics
     ///
     /// Panics if `verify_on_gc` is enabled and [`Heap::verify`] detects any violation.
     pub fn collect_with_verify(&mut self, extra_roots: &[CellPtr]) {
+        self.collect_kind_with_verify(GcKind::Full, extra_roots);
+    }
+
+    /// Runs [`Heap::collect_minor`], verifying heap invariants before and after when `verify_on_gc` is set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `verify_on_gc` is enabled and [`Heap::verify`] detects any violation.
+    pub fn collect_minor_with_verify(&mut self, extra_roots: &[CellPtr]) {
+        self.collect_kind_with_verify(GcKind::Minor, extra_roots);
+    }
+
+    fn collect_kind_with_verify(&mut self, kind: GcKind, extra_roots: &[CellPtr]) {
         if self.verify_on_gc {
             let pre = self.verify(extra_roots);
             assert!(pre.is_ok(), "pre-GC heap verification failed: {pre:?}");
         }
-        self.collect(extra_roots);
+        match kind {
+            GcKind::Minor => self.collect_minor(extra_roots),
+            GcKind::Full => self.collect_full(extra_roots),
+        }
         if self.verify_on_gc {
             let post = self.verify(extra_roots);
             assert!(post.is_ok(), "post-GC heap verification failed: {post:?}");
         }
     }
 
+    /// Runs either a full or minor collection based on the old-generation threshold and returns
+    /// which [`GcKind`] was executed.
+    pub fn collect_recommended(&mut self, roots: &[CellPtr]) -> GcKind {
+        if self.should_collect_full() {
+            self.collect_full(roots);
+            GcKind::Full
+        } else {
+            self.collect_minor(roots);
+            GcKind::Minor
+        }
+    }
+
     /// Runs a full non-moving mark-sweep collection from active [`Scope`]s, [`GlobalTable`],
     /// [`RawGlobalSlot`]s, and `roots`.
     pub fn collect(&mut self, roots: &[CellPtr]) {
+        self.collect_full(roots);
+    }
+
+    /// Runs a sticky-generational minor collection scanning roots, remembered old owners, and
+    /// weak containers while leaving unreachable old cells untouched.
+    pub fn collect_minor(&mut self, roots: &[CellPtr]) {
         let started = Instant::now();
         self.in_gc.set(true);
         let _in_gc = InGcGuard(Rc::clone(&self.in_gc));
-        self.immix.prepare_gc();
-        self.large.prepare_gc();
+
+        self.immix.prepare_minor_gc();
 
         let mut work = MarkWork::default();
-        for &root in roots {
-            self.mark_cell(root, &mut work);
-        }
-        let mut handle_roots = Vec::new();
-        let mut collect_slot = |slot: &Cell<RawValue>| {
-            if let Some(ptr) = CellPtr::from_object_raw_value(slot.get()) {
-                handle_roots.push(ptr);
-            }
-        };
-        self.scope_arena.0.visit_active_slots(&mut collect_slot);
-        self.global_table.visit_live_slots(&mut collect_slot);
-        self.global_slab.visit_live_slots(&mut collect_slot);
-        for root in handle_roots {
-            self.mark_cell(root, &mut work);
-        }
+        self.mark_roots(roots, &mut work);
+        self.scan_remembered(&mut work);
+        self.scan_old_weak_owners(&mut work);
+        self.mark_to_fixed_point(&mut work);
+        self.clear_weak_and_cleanups(&work.visitor);
+
+        let mut dead = Vec::new();
+        self.immix.collect_finalizers_minor(&mut dead);
+        self.large.collect_finalizers_minor(&mut dead);
+        run_finalizers(&dead);
+        self.immix.sweep_minor(self.config.max_pooled_blocks);
+        self.large.sweep_minor();
+        self.global_slab.reclaim_freed();
+
+        self.finish_minor_stats(started.elapsed(), work.marked_bytes);
+    }
+
+    /// Runs a full non-moving mark-sweep collection across all spaces, keeping survivors sticky-marked
+    /// as old-generation cells for subsequent minor collections.
+    pub fn collect_full(&mut self, roots: &[CellPtr]) {
+        let started = Instant::now();
+        self.in_gc.set(true);
+        let _in_gc = InGcGuard(Rc::clone(&self.in_gc));
+
+        self.remembered.get_mut().clear();
+        self.weak_owners.clear();
+        self.weak_owners_set.clear();
+        self.immix.prepare_gc();
+        self.large.prepare_gc();
+        self.perm.clear_all_logged();
+
+        let mut work = MarkWork::default();
+        self.mark_roots(roots, &mut work);
+        self.trace_perm_roots(&mut work);
         self.mark_to_fixed_point(&mut work);
         self.clear_weak_and_cleanups(&work.visitor);
 
@@ -650,15 +852,106 @@ impl Heap {
         self.large.sweep();
         self.global_slab.reclaim_freed();
 
-        let (elapsed, new_live) = (started.elapsed(), work.marked_bytes + self.perm.total_bytes);
+        self.finish_full_stats(started.elapsed(), work.marked_bytes);
+    }
+
+    fn mark_roots(&mut self, roots: &[CellPtr], work: &mut MarkWork) {
+        for &root in roots {
+            self.mark_cell(root, work);
+        }
+        let mut handle_roots = Vec::new();
+        let mut collect_slot = |slot: &Cell<RawValue>| {
+            if let Some(ptr) = CellPtr::from_object_raw_value(slot.get()) {
+                handle_roots.push(ptr);
+            }
+        };
+        self.scope_arena.0.visit_active_slots(&mut collect_slot);
+        self.global_table.visit_live_slots(&mut collect_slot);
+        self.global_slab.visit_live_slots(&mut collect_slot);
+        for root in handle_roots {
+            self.mark_cell(root, work);
+        }
+    }
+
+    fn trace_perm_roots(&mut self, work: &mut MarkWork) {
+        let perm_cells: Vec<CellPtr> = self
+            .perm
+            .cells
+            .iter()
+            .filter_map(|&addr| CellPtr::from_addr(addr))
+            .collect();
+        for cell in perm_cells {
+            work.visitor.clear(false);
+            let r = cell.as_cell_ref();
+            (r.kind().trace)(r, &mut work.visitor);
+            if work.visitor.saw_weak_or_ephemeron {
+                self.record_weak_owner(cell);
+            }
+            for idx in 0..work.visitor.cells.len() {
+                self.mark_cell(work.visitor.cells[idx], work);
+            }
+        }
+    }
+
+    fn scan_remembered(&mut self, work: &mut MarkWork) {
+        let remembered = core::mem::take(self.remembered.get_mut());
+        let mut rem_visitor = Visitor::new();
+        for owner in remembered {
+            self.clear_logged(owner);
+            rem_visitor.clear(true);
+            let r = owner.as_cell_ref();
+            (r.kind().trace)(r, &mut rem_visitor);
+            if rem_visitor.saw_weak_or_ephemeron {
+                self.record_weak_owner(owner);
+            }
+            for &child in &rem_visitor.cells {
+                self.mark_cell(child, work);
+            }
+        }
+    }
+
+    fn scan_old_weak_owners(&self, work: &mut MarkWork) {
+        for &owner in &self.weak_owners {
+            work.visitor.clear(false);
+            let r = owner.as_cell_ref();
+            (r.kind().trace)(r, &mut work.visitor);
+        }
+    }
+
+    fn finish_minor_stats(&mut self, elapsed: Duration, promoted_bytes: usize) {
+        let prev_young = self.stats.young_allocated_bytes;
+        let reclaimed = prev_young.saturating_sub(promoted_bytes);
+        let new_old = self.stats.old_live_bytes + promoted_bytes;
+        let new_live = new_old + self.perm.total_bytes;
+
         let s = &mut self.stats;
         s.collections += 1;
-        s.reclaimed_bytes += s.live_bytes.saturating_sub(new_live);
+        s.minor_collections += 1;
+        s.reclaimed_bytes += reclaimed;
+        s.young_allocated_bytes = 0;
+        s.old_live_bytes = new_old;
         (s.live_bytes, s.last_pause, s.total_pause) = (new_live, elapsed, s.total_pause + elapsed);
         (s.immix_blocks, s.large_objects) = (self.immix.blocks.len(), self.large.cells.len());
-        self.allocated_since_gc = 0;
+
         self.zeal_counter = 0;
-        self.next_gc_threshold = self.config.next_threshold(new_live);
+        self.young_budget =
+            self.config
+                .adapt_young_budget(self.young_budget, prev_young, promoted_bytes);
+    }
+
+    fn finish_full_stats(&mut self, elapsed: Duration, marked_bytes: usize) {
+        let new_live = marked_bytes + self.perm.total_bytes;
+        let s = &mut self.stats;
+        s.collections += 1;
+        s.full_collections += 1;
+        s.reclaimed_bytes += s.live_bytes.saturating_sub(new_live);
+        s.young_allocated_bytes = 0;
+        s.old_live_bytes = marked_bytes;
+        (s.live_bytes, s.last_pause, s.total_pause) = (new_live, elapsed, s.total_pause + elapsed);
+        (s.immix_blocks, s.large_objects) = (self.immix.blocks.len(), self.large.cells.len());
+
+        self.zeal_counter = 0;
+        self.next_gc_threshold = self.config.next_threshold(marked_bytes);
     }
 
     /// Verifies structural integrity of all spaces, active [`Scope`]s, and [`GlobalTable`] roots.
@@ -704,6 +997,9 @@ impl Heap {
                 work.visitor.clear(false);
                 let r = cell.as_cell_ref();
                 (r.kind().trace)(r, &mut work.visitor);
+                if work.visitor.saw_weak_or_ephemeron {
+                    self.record_weak_owner(cell);
+                }
                 for idx in 0..work.visitor.cells.len() {
                     self.mark_cell(work.visitor.cells[idx], work);
                 }
