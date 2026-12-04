@@ -3,6 +3,8 @@
 //! All encodings follow the Intel 64 and IA-32 Architectures Software Developer's Manual
 //! (Vol. 2A–2C). Operand ordering matches Intel syntax (`dst, src`) across all methods.
 
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 mod encode;
 mod reg;
 
@@ -361,6 +363,7 @@ impl Assembler<X64> {
     }
 
     define_shift_family!(
+        (ror_cl, ror_imm, ror32_cl, ror32_imm, ShiftOp::Ror, "ror"),
         (shl_cl, shl_imm, shl32_cl, shl32_imm, ShiftOp::Shl, "shl"),
         (shr_cl, shr_imm, shr32_cl, shr32_imm, ShiftOp::Shr, "shr"),
         (sar_cl, sar_imm, sar32_cl, sar32_imm, ShiftOp::Sar, "sar"),

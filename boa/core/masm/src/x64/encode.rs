@@ -30,10 +30,11 @@ impl AluOp {
     }
 }
 
-/// Bitwise shift opcode extension in `/ext` of `D1`/`C1`/`D3`.
+/// Bitwise shift and rotate opcode extension in `/ext` of `D1`/`C1`/`D3`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ShiftOp {
+    Ror = 1,
     Shl = 4,
     Shr = 5,
     Sar = 7,
