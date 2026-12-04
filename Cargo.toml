@@ -23,7 +23,7 @@ path = "src/bin/verve.rs"
 # `verve-page`: shared page engine glue (layout/DOM bridge, async image decode, input protocol), with zero GPUI/Electron deps.
 # `verve-webview`: embeddable GPUI webview component (`DomView`, `DomElement`, `GpuiMeasurer`, `screenshot`), zero Electron deps.
 # `verve-browser`: standalone multi-tab sandboxed web browser, zero Electron deps.
-members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-page", "crates/verve-webview", "crates/verve-browser", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout"]
+members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-gpu", "crates/verve-page", "crates/verve-webview", "crates/verve-browser", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout"]
 # Boa keeps its own workspace, as upstream has it, so `git subtree pull` stays a plain merge.
 exclude = ["boa", "patches/taffy"]
 
