@@ -1,9 +1,13 @@
 use std::cell::RefCell;
 
 use boa_ast::scope::Scope;
-use boa_gc::{Finalize, GcRefCell, Trace};
+use boa_gc::{Finalize, Trace};
 
-use crate::{JsString, JsValue, module::Module};
+use crate::{
+    JsString, JsValue,
+    heap::{HeapRefCell, HeapVal},
+    module::Module,
+};
 
 /// Type of accessor used to access an indirect binding.
 #[derive(Debug, Clone)]
@@ -23,7 +27,7 @@ struct IndirectBinding {
 /// The type of binding a [`ModuleEnvironment`] can contain.
 #[derive(Clone, Debug, Trace, Finalize)]
 enum BindingType {
-    Direct(Option<JsValue>),
+    Direct(Option<HeapVal>),
     Indirect(IndirectBinding),
 }
 
@@ -36,7 +40,7 @@ enum BindingType {
 /// [spec]: https://tc39.es/ecma262/#sec-module-environment-records
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct ModuleEnvironment {
-    bindings: GcRefCell<Vec<BindingType>>,
+    bindings: HeapRefCell<Vec<BindingType>>,
 
     // Safety: Nothing in CompileTimeEnvironment needs tracing.
     #[unsafe_ignore_trace]
@@ -47,7 +51,7 @@ impl ModuleEnvironment {
     /// Creates a new `LexicalEnvironment`.
     pub(crate) fn new(bindings: u32, compile: Scope) -> Self {
         Self {
-            bindings: GcRefCell::new(vec![BindingType::Direct(None); bindings as usize]),
+            bindings: HeapRefCell::new(vec![BindingType::Direct(None); bindings as usize]),
             compile,
         }
     }
@@ -67,7 +71,7 @@ impl ModuleEnvironment {
         let bindings = self.bindings.borrow();
 
         match &bindings[index as usize] {
-            BindingType::Direct(v) => v.clone(),
+            BindingType::Direct(v) => v.as_ref().map(HeapVal::to_js_value),
             BindingType::Indirect(IndirectBinding { module, accessor }) => {
                 let env = module.environment()?;
 
@@ -103,7 +107,7 @@ impl ModuleEnvironment {
         let mut bindings = self.bindings.borrow_mut();
 
         match &mut bindings[index as usize] {
-            BindingType::Direct(v) => *v = Some(value),
+            BindingType::Direct(v) => *v = Some(HeapVal::from_js_value(value)),
             BindingType::Indirect(_) => {
                 panic!("cannot modify indirect references to other environments")
             }

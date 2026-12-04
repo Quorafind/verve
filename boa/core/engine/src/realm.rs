@@ -16,6 +16,7 @@ use crate::{
         intrinsics::{Intrinsics, StandardConstructor},
     },
     environments::DeclarativeEnvironment,
+    heap::{HeapBox, HeapObj, HeapRefCell},
     module::Module,
     object::shape::RootShape,
 };
@@ -30,14 +31,14 @@ use rustc_hash::FxHashMap;
 /// In the specification these are called Realm Records.
 #[derive(Clone, Trace, Finalize)]
 pub struct Realm {
-    inner: Gc<Inner>,
+    inner: HeapBox<Inner>,
 }
 
 impl Eq for Realm {}
 
 impl PartialEq for Realm {
     fn eq(&self, other: &Self) -> bool {
-        Gc::ptr_eq(&self.inner, &other.inner)
+        HeapBox::ptr_eq(&self.inner, &other.inner)
     }
 }
 
@@ -57,7 +58,7 @@ struct Inner {
     intrinsics: Intrinsics,
 
     /// The global declarative environment of this realm.
-    environment: Gc<DeclarativeEnvironment>,
+    environment: HeapBox<DeclarativeEnvironment>,
 
     /// The global scope of this realm.
     /// This is directly related to the global declarative environment.
@@ -65,13 +66,13 @@ struct Inner {
     #[unsafe_ignore_trace]
     scope: Scope,
 
-    global_object: JsObject,
-    global_this: JsObject,
-    template_map: GcRefCell<FxHashMap<u64, JsObject>>,
-    loaded_modules: GcRefCell<FxHashMap<JsString, Module>>,
-    host_classes: GcRefCell<FxHashMap<TypeId, StandardConstructor>>,
+    global_object: HeapObj,
+    global_this: HeapObj,
+    template_map: HeapRefCell<FxHashMap<u64, HeapObj>>,
+    loaded_modules: HeapRefCell<FxHashMap<JsString, Module>>,
+    host_classes: HeapRefCell<FxHashMap<TypeId, StandardConstructor>>,
 
-    host_defined: GcRefCell<HostDefined>,
+    host_defined: HeapRefCell<HostDefined>,
 }
 
 impl Realm {
@@ -97,20 +98,20 @@ impl Realm {
         let global_this = hooks
             .create_global_this_in(&intrinsics, heap)
             .unwrap_or_else(|| global_object.clone());
-        let environment = Gc::new(DeclarativeEnvironment::global());
+        let environment = HeapBox::new(DeclarativeEnvironment::global());
         let scope = Scope::new_global();
 
         let realm = Self {
-            inner: Gc::new(Inner {
+            inner: HeapBox::new(Inner {
                 intrinsics,
                 environment,
                 scope,
-                global_object,
-                global_this,
-                template_map: GcRefCell::default(),
-                loaded_modules: GcRefCell::default(),
-                host_classes: GcRefCell::default(),
-                host_defined: GcRefCell::default(),
+                global_object: HeapObj::from_js_object(global_object),
+                global_this: HeapObj::from_js_object(global_this),
+                template_map: HeapRefCell::default(),
+                loaded_modules: HeapRefCell::default(),
+                host_classes: HeapRefCell::default(),
+                host_defined: HeapRefCell::default(),
             }),
         };
 
@@ -174,7 +175,7 @@ impl Realm {
     }
 
     pub(crate) fn environment(&self) -> &Gc<DeclarativeEnvironment> {
-        &self.inner.environment
+        self.inner.environment.as_gc()
     }
 
     /// Returns the scope of this realm.
@@ -184,15 +185,15 @@ impl Realm {
     }
 
     pub(crate) fn global_object(&self) -> &JsObject {
-        &self.inner.global_object
+        self.inner.global_object.as_js_object()
     }
 
     pub(crate) fn global_this(&self) -> &JsObject {
-        &self.inner.global_this
+        self.inner.global_this.as_js_object()
     }
 
     pub(crate) fn loaded_modules(&self) -> &GcRefCell<FxHashMap<JsString, Module>> {
-        &self.inner.loaded_modules
+        self.inner.loaded_modules.as_gc_ref_cell()
     }
 
     /// Resizes the number of bindings on the global environment.
@@ -211,11 +212,18 @@ impl Realm {
     }
 
     pub(crate) fn push_template(&self, site: u64, template: JsObject) {
-        self.inner.template_map.borrow_mut().insert(site, template);
+        self.inner
+            .template_map
+            .borrow_mut()
+            .insert(site, HeapObj::from_js_object(template));
     }
 
     pub(crate) fn lookup_template(&self, site: u64) -> Option<JsObject> {
-        self.inner.template_map.borrow().get(&site).cloned()
+        self.inner
+            .template_map
+            .borrow()
+            .get(&site)
+            .map(HeapObj::to_js_object)
     }
 
     /// Register a property on the global object of this realm.

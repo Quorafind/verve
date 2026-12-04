@@ -1,5 +1,5 @@
 use boa_ast::scope::Scope;
-use boa_gc::{Finalize, Gc, GcRefCell, Trace};
+use boa_gc::{Finalize, Gc, Trace};
 use rustc_hash::FxHashSet;
 
 use super::{BindingName, ResolveExportError, ResolvedBinding};
@@ -9,6 +9,7 @@ use crate::{
     bytecompiler::ByteCompiler,
     class::{Class, ClassBuilder},
     environments::{DeclarativeEnvironment, EnvironmentStack},
+    heap::{HeapBox, HeapObj, HeapRefCell},
     js_string,
     object::JsPromise,
     vm::{ActiveRunnable, CallFrame, CodeBlock, source_info::SourcePath},
@@ -53,7 +54,7 @@ where
 /// **Undefined Behaviour**.
 #[derive(Clone, Trace, Finalize)]
 pub struct SyntheticModuleInitializer {
-    inner: Gc<dyn TraceableCallback>,
+    inner: HeapBox<dyn TraceableCallback>,
 }
 
 impl std::fmt::Debug for SyntheticModuleInitializer {
@@ -128,7 +129,7 @@ impl SyntheticModuleInitializer {
         // meaning this is safe.
         unsafe {
             Self {
-                inner: Gc::from_raw(ptr),
+                inner: HeapBox::from_gc(Gc::from_raw(ptr)),
             }
         }
     }
@@ -147,12 +148,12 @@ enum ModuleStatus {
     #[default]
     Unlinked,
     Linked {
-        environment: Gc<DeclarativeEnvironment>,
-        eval_context: (EnvironmentStack, Gc<CodeBlock>),
+        environment: HeapBox<DeclarativeEnvironment>,
+        eval_context: (EnvironmentStack, HeapBox<CodeBlock>),
     },
     Evaluated {
-        environment: Gc<DeclarativeEnvironment>,
-        promise: JsPromise,
+        environment: HeapBox<DeclarativeEnvironment>,
+        promise: HeapObj,
     },
 }
 
@@ -175,7 +176,7 @@ pub struct SyntheticModule {
     #[unsafe_ignore_trace]
     export_names: FxHashSet<JsString>,
     eval_steps: SyntheticModuleInitializer,
-    state: GcRefCell<ModuleStatus>,
+    state: HeapRefCell<ModuleStatus>,
 }
 
 impl std::fmt::Debug for SyntheticModule {
@@ -249,7 +250,7 @@ impl SyntheticModule {
         Self {
             export_names: names,
             eval_steps,
-            state: GcRefCell::default(),
+            state: HeapRefCell::default(),
         }
     }
 
@@ -335,7 +336,7 @@ impl SyntheticModule {
 
         module_scope.escape_all_bindings();
 
-        let cb = Gc::new(compiler.finish());
+        let cb = HeapBox::new(compiler.finish());
 
         let mut envs = EnvironmentStack::new();
         envs.push_module(module_scope);
@@ -358,7 +359,7 @@ impl SyntheticModule {
         self.state
             .borrow_mut()
             .transition(|_| ModuleStatus::Linked {
-                environment: env,
+                environment: HeapBox::from_gc(env),
                 eval_context: (envs, cb),
             });
 
@@ -389,7 +390,9 @@ impl SyntheticModule {
                 return Ok(promise);
             }
             ModuleStatus::Linked { eval_context, .. } => eval_context.clone(),
-            ModuleStatus::Evaluated { promise, .. } => return Ok(promise.clone()),
+            ModuleStatus::Evaluated { promise, .. } => {
+                return JsPromise::from_object(promise.to_js_object());
+            }
         };
         // 1. Let moduleContext be a new ECMAScript code execution context.
 
@@ -397,7 +400,7 @@ impl SyntheticModule {
 
         let env_fp = environments.len() as u32;
         let callframe = CallFrame::new(
-            codeblock,
+            codeblock.into_gc(),
             // 4. Set the ScriptOrModule of moduleContext to module.
             Some(ActiveRunnable::Module(module_self.clone())),
             // 5. Set the VariableEnvironment of moduleContext to module.[[Environment]].
@@ -441,7 +444,7 @@ impl SyntheticModule {
         self.state.borrow_mut().transition(|state| match state {
             ModuleStatus::Linked { environment, .. } => ModuleStatus::Evaluated {
                 environment,
-                promise: promise.clone(),
+                promise: HeapObj::from_js_object(promise.clone().into()),
             },
             _ => unreachable!("checks above ensure the module is linked"),
         });
@@ -454,7 +457,7 @@ impl SyntheticModule {
         match &*self.state.borrow() {
             ModuleStatus::Unlinked => None,
             ModuleStatus::Linked { environment, .. }
-            | ModuleStatus::Evaluated { environment, .. } => Some(environment.clone()),
+            | ModuleStatus::Evaluated { environment, .. } => Some(environment.to_gc()),
         }
     }
 }

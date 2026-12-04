@@ -19,6 +19,7 @@ use crate::{
     Context, HostDefined, JsResult, JsString, JsValue, Module, SpannedSourceText,
     bytecompiler::{ByteCompiler, global_declaration_instantiation_context},
     environments::EnvironmentStack,
+    heap::{HeapBox, HeapRefCell},
     js_string,
     realm::Realm,
     spanned_source_text::SourceText,
@@ -30,7 +31,7 @@ use crate::{
 /// [spec]: https://tc39.es/ecma262/#sec-script-records
 #[derive(Clone, Trace, Finalize)]
 pub struct Script {
-    inner: Gc<Inner>,
+    inner: HeapBox<Inner>,
 }
 
 impl std::fmt::Debug for Script {
@@ -46,13 +47,13 @@ impl std::fmt::Debug for Script {
 #[derive(Trace, Debug, Finalize)]
 enum ScriptPhase {
     Ast(#[unsafe_ignore_trace] boa_ast::Script),
-    Codeblock(Gc<CodeBlock>),
+    Codeblock(HeapBox<CodeBlock>),
 }
 
 #[derive(Trace, Finalize)]
 struct Inner {
     realm: Realm,
-    phase: GcRefCell<ScriptPhase>,
+    phase: HeapRefCell<ScriptPhase>,
     /// The global scope the script was parsed against, and the positions in it of its global
     /// lexical declarations. Parsing makes them, so the script's code can find them, but no
     /// other code may until the script's declarations are instantiated: they are hidden until
@@ -69,7 +70,7 @@ struct Inner {
     #[unsafe_ignore_trace]
     annex_b_binding: std::cell::Cell<bool>,
     source_text: SourceText,
-    loaded_modules: GcRefCell<FxHashMap<JsString, Module>>,
+    loaded_modules: HeapRefCell<FxHashMap<JsString, Module>>,
     host_defined: HostDefined,
     path: Option<PathBuf>,
 }
@@ -91,7 +92,7 @@ impl Script {
 
     /// Gets the loaded modules of this script.
     pub(crate) fn loaded_modules(&self) -> &GcRefCell<FxHashMap<JsString, Module>> {
-        &self.inner.loaded_modules
+        self.inner.loaded_modules.as_gc_ref_cell()
     }
 
     /// Abstract operation [`ParseScript ( sourceText, realm, hostDefined )`][spec].
@@ -123,15 +124,15 @@ impl Script {
         let source_text = SourceText::new(source);
 
         let script = Self {
-            inner: Gc::new(Inner {
+            inner: HeapBox::new(Inner {
                 realm: realm.unwrap_or_else(|| context.realm().clone()),
-                phase: GcRefCell::new(ScriptPhase::Ast(code)),
+                phase: HeapRefCell::new(ScriptPhase::Ast(code)),
                 global_scope: scope,
                 global_lexicals,
                 declared: std::cell::Cell::new(false),
                 annex_b_binding: std::cell::Cell::new(false),
                 source_text,
-                loaded_modules: GcRefCell::default(),
+                loaded_modules: HeapRefCell::default(),
                 host_defined: HostDefined::default(),
                 path,
             }),
@@ -291,15 +292,15 @@ impl Script {
     ) -> Self {
         let declared = global_lexicals.is_empty();
         Self {
-            inner: Gc::new(Inner {
+            inner: HeapBox::new(Inner {
                 global_scope: realm.scope().clone(),
                 realm,
-                phase: GcRefCell::new(ScriptPhase::Codeblock(codeblock)),
+                phase: HeapRefCell::new(ScriptPhase::Codeblock(HeapBox::from_gc(codeblock))),
                 global_lexicals,
                 declared: std::cell::Cell::new(declared),
                 annex_b_binding: std::cell::Cell::new(false),
                 source_text,
-                loaded_modules: GcRefCell::default(),
+                loaded_modules: HeapRefCell::default(),
                 host_defined: HostDefined::default(),
                 path: path.map(Path::to_path_buf),
             }),
@@ -355,7 +356,7 @@ impl Script {
         let cb = {
             let phase = self.inner.phase.borrow();
             let source = match &*phase {
-                ScriptPhase::Codeblock(codeblock) => return Ok(codeblock.clone()),
+                ScriptPhase::Codeblock(codeblock) => return Ok(codeblock.to_gc()),
                 ScriptPhase::Ast(source) => source,
             };
 
@@ -397,12 +398,12 @@ impl Script {
             compiler.global_declaration_instantiation(source);
             compiler.compile_statement_list(source.statements(), true, false);
 
-            Gc::new(compiler.finish())
+            HeapBox::new(compiler.finish())
         };
 
         *self.inner.phase.borrow_mut() = ScriptPhase::Codeblock(cb.clone());
 
-        Ok(cb)
+        Ok(cb.into_gc())
     }
 
     /// Evaluates this script and returns its result.

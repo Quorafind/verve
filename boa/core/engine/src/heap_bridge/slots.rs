@@ -134,6 +134,13 @@ impl<T: NativeObject> HeapObj<T> {
     pub fn downgrade(&self) -> HeapWeakObj<T> {
         HeapWeakObj(self.0.downgrade())
     }
+
+    /// Erases the concrete native object type `T` into a generic [`HeapObj`].
+    #[inline]
+    #[must_use]
+    pub fn upcast(self) -> HeapObj {
+        HeapObj(self.0.upcast())
+    }
 }
 
 impl<T: NativeObject> Clone for HeapObj<T> {
@@ -213,6 +220,20 @@ impl<T: NativeObject> HeapWeakObj<T> {
     pub fn is_alive(&self) -> bool {
         self.0.is_alive()
     }
+
+    /// Wraps a transitional [`WeakJsObject<T>`] handle into a [`HeapWeakObj<T>`].
+    #[inline]
+    #[must_use]
+    pub const fn from_weak_js_object(weak: WeakJsObject<T>) -> Self {
+        Self(weak)
+    }
+
+    /// Clones out the underlying [`WeakJsObject<T>`] during the J1 transition.
+    #[inline]
+    #[must_use]
+    pub fn to_weak_js_object(&self) -> WeakJsObject<T> {
+        self.0.clone()
+    }
 }
 
 impl<T: NativeObject> Clone for HeapWeakObj<T> {
@@ -244,6 +265,34 @@ impl<T: Trace + 'static> HeapBox<T> {
 }
 
 impl<T: Trace + ?Sized + 'static> HeapBox<T> {
+    /// Wraps an existing `boa_gc::Gc<T>` (including unsized trait objects) during J1 transition.
+    #[inline]
+    #[must_use]
+    pub const fn from_gc(gc: Gc<T>) -> Self {
+        Self(gc)
+    }
+
+    /// Clones out the underlying `boa_gc::Gc<T>` across transitional module boundaries.
+    #[inline]
+    #[must_use]
+    pub fn to_gc(&self) -> Gc<T> {
+        self.0.clone()
+    }
+
+    /// Consumes this [`HeapBox<T>`] and returns the underlying `boa_gc::Gc<T>`.
+    #[inline]
+    #[must_use]
+    pub fn into_gc(self) -> Gc<T> {
+        self.0
+    }
+
+    /// Borrows the underlying `boa_gc::Gc<T>` across transitional module boundaries.
+    #[inline]
+    #[must_use]
+    pub const fn as_gc(&self) -> &Gc<T> {
+        &self.0
+    }
+
     /// Borrows the contained value `T`.
     #[inline]
     #[must_use]
@@ -300,6 +349,22 @@ impl<T: Trace + Default + 'static> Default for HeapBox<T> {
 impl<T: Trace + fmt::Debug + ?Sized + 'static> fmt::Debug for HeapBox<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl<T: Trace + PartialEq + ?Sized + 'static> PartialEq for HeapBox<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        *self.0 == *other.0
+    }
+}
+
+impl<T: Trace + Eq + ?Sized + 'static> Eq for HeapBox<T> {}
+
+impl<T: Trace + Hash + ?Sized + 'static> Hash for HeapBox<T> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
     }
 }
 
@@ -375,6 +440,13 @@ impl<T: 'static> HeapRefCell<T> {
         Self(GcRefCell::new(value))
     }
 
+    /// Wraps an existing `boa_gc::GcRefCell<T>` during the J1 transition.
+    #[inline]
+    #[must_use]
+    pub const fn from_gc_ref_cell(cell: GcRefCell<T>) -> Self {
+        Self(cell)
+    }
+
     /// Consumes the cell and returns the wrapped value.
     #[inline]
     #[must_use]
@@ -384,6 +456,13 @@ impl<T: 'static> HeapRefCell<T> {
 }
 
 impl<T: ?Sized + 'static> HeapRefCell<T> {
+    /// Borrows the underlying `boa_gc::GcRefCell<T>` across transitional module boundaries.
+    #[inline]
+    #[must_use]
+    pub const fn as_gc_ref_cell(&self) -> &GcRefCell<T> {
+        &self.0
+    }
+
     /// Immutably borrows the wrapped value.
     #[inline]
     #[must_use]
@@ -425,6 +504,22 @@ impl<T: fmt::Debug + ?Sized + 'static> fmt::Debug for HeapRefCell<T> {
         fmt::Debug::fmt(&self.0, f)
     }
 }
+
+impl<T: Trace + Clone + 'static> Clone for HeapRefCell<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: PartialEq + ?Sized + 'static> PartialEq for HeapRefCell<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T: Eq + ?Sized + 'static> Eq for HeapRefCell<T> {}
 
 const _: () = {
     assert!(size_of::<HeapVal>() == size_of::<JsValue>());
