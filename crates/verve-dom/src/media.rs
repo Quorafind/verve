@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use boa_engine::{
     Context, Finalize, JsData, JsObject, JsResult, JsSymbol, JsValue, Trace,
-    builtins::promise::ResolvingFunctions,
+    heap::HeapObj,
     object::{WeakJsObject, builtins::JsPromise},
     property::PropertyDescriptor,
 };
@@ -209,13 +209,20 @@ impl MediaStore {
 // Promise 只由 JS 图保活。Rust 状态只握弱引用，避免 then 回调闭包把脱离的节点永久钉住。
 #[derive(Trace, Finalize, JsData)]
 struct PendingPlay {
-    resolvers: ResolvingFunctions,
+    resolve: HeapObj,
+    reject: HeapObj,
 }
 
 fn promise(context: &mut Context, node: NodeId, request: u64) -> JsResult<JsValue> {
     let (promise, resolvers) = JsPromise::new_pending(context);
-    let pending =
-        JsObject::from_proto_and_data_in(None, PendingPlay { resolvers }, context.heap_mut());
+    let pending = JsObject::from_proto_and_data_in(
+        None,
+        PendingPlay {
+            resolve: HeapObj::from_js_object(resolvers.resolve.into()),
+            reject: HeapObj::from_js_object(resolvers.reject.into()),
+        },
+        context.heap_mut(),
+    );
     JsObject::from(promise.clone()).define_property_or_throw(
         JsSymbol::new(None).expect("媒体 Promise 的 symbol 空间不会耗尽"),
         PropertyDescriptor::builder().value(pending.clone()),
@@ -270,22 +277,15 @@ fn settle(
         .map(|(name, message)| dom_error(context, message, name).into_opaque(context))
         .transpose()?;
     for object in pending {
-        let resolvers = object
-            .downcast_ref::<PendingPlay>()
-            .expect("pending play")
-            .resolvers
-            .clone();
+        let (resolve, reject) = {
+            let data = object.downcast_ref::<PendingPlay>().expect("pending play");
+            (data.resolve.to_js_object(), data.reject.to_js_object())
+        };
         match &reason {
-            Some(reason) => resolvers.reject.call(
-                &JsValue::undefined(),
-                std::slice::from_ref(reason),
-                context,
-            )?,
-            None => {
-                resolvers
-                    .resolve
-                    .call(&JsValue::undefined(), &[JsValue::undefined()], context)?
+            Some(reason) => {
+                reject.call(&JsValue::undefined(), std::slice::from_ref(reason), context)?
             }
+            None => resolve.call(&JsValue::undefined(), &[JsValue::undefined()], context)?,
         };
     }
     Ok(())

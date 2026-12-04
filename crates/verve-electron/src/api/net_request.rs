@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use boa_engine::heap::HeapVal;
 use boa_engine::object::builtins::JsUint8Array;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
 use verve::browser_net::{BrowserNet, InternalFetch, ResourceType, fetch_internal};
@@ -429,8 +430,8 @@ fn abort(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsVal
             context,
             "",
             0,
-            |_, _, this: &JsValue, cx| invoke(this, "emit", &[js_text("abort")], cx),
-            this.clone(),
+            |_, _, this: &HeapVal, cx| invoke(this.as_js_value(), "emit", &[js_text("abort")], cx),
+            HeapVal::from_js_value(this.clone()),
         );
         let process = native::global(context, "process")?;
         invoke(&process, "nextTick", &[announce.into()], context)?;

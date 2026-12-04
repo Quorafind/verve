@@ -12,10 +12,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsSymbol, JsValue, Trace, js_string,
-    object::builtins::{JsFunction, JsPromise},
+    Context, Finalize, JsData, JsObject, JsResult, JsSymbol, JsValue, Trace,
+    heap::{HeapObj, HeapRefCell, HeapVal},
+    js_string,
+    object::builtins::JsPromise,
 };
-use boa_gc::GcRefCell;
 use verve::native::{
     self, arg, function, get, hidden, illegal_constructor, js_text, text_of, type_error,
 };
@@ -84,13 +85,13 @@ struct Face {
     #[unsafe_ignore_trace]
     source: Source,
     /// The promise of `loaded`, and what settles it.
-    loaded: JsValue,
-    resolve: JsFunction,
-    reject: JsFunction,
+    loaded: HeapVal,
+    resolve: HeapObj,
+    reject: HeapObj,
 }
 
 #[derive(Trace, Finalize, JsData)]
-struct FaceData(GcRefCell<Face>);
+struct FaceData(HeapRefCell<Face>);
 
 /// What `ready` is: a promise already  or one waiting for the fonts loading now.
 enum Ready {
@@ -165,13 +166,13 @@ fn construct_face(
         descriptors,
         status: FaceStatus::Unloaded,
         source,
-        loaded: promise.into(),
-        resolve: resolvers.resolve,
-        reject: resolvers.reject,
+        loaded: HeapVal::from_js_value(promise.into()),
+        resolve: HeapObj::from_js_object(resolvers.resolve.into()),
+        reject: HeapObj::from_js_object(resolvers.reject.into()),
     };
     let object = JsObject::from_proto_and_data_in(
         prototype,
-        FaceData(GcRefCell::new(face)),
+        FaceData(HeapRefCell::new(face)),
         context.heap_mut(),
     );
     if has_bytes {
@@ -190,9 +191,9 @@ fn settle(context: &mut Context, face: &JsObject, outcome: FontOutcome) -> JsRes
             FaceStatus::Error
         };
         if ok {
-            f.resolve.clone()
+            f.resolve.to_js_object()
         } else {
-            f.reject.clone()
+            f.reject.to_js_object()
         }
     })?;
     let result: JsValue = if ok {
@@ -261,7 +262,7 @@ pub fn settle_face(context: &mut Context, id: FontFaceId, outcome: FontOutcome) 
 fn load_face(context: &mut Context, face: &JsObject) -> JsResult<JsValue> {
     let value = face.clone().into();
     let (id, source, loaded, status) = with_face(&value, |f| {
-        (f.id, f.source.clone(), f.loaded.clone(), f.status)
+        (f.id, f.source.clone(), f.loaded.to_js_value(), f.status)
     })?;
     if status == FaceStatus::Unloaded {
         with_face(&value, |f| f.status = FaceStatus::Loading)?;
@@ -523,7 +524,7 @@ const FACE_STATE: &[Accessor] = &[
     ),
     (
         "loaded",
-        Some(|this, _, _| with_face(this, |f| f.loaded.clone())),
+        Some(|this, _, _| with_face(this, |f| f.loaded.to_js_value())),
         None,
     ),
 ];

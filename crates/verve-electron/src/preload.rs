@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, Source, js_string};
 use verve::native::{self, arg};
 use verve::vfs::Overlay;
@@ -614,7 +615,7 @@ fn require_through(context: &mut Context, node: JsValue, sandboxed: bool) -> JsR
         context,
         "require",
         1,
-        |_, args, (node, sandboxed): &(JsValue, bool), cx| {
+        |_, args, (node, sandboxed): &(HeapVal, bool), cx| {
             let name = native::text_of(&arg(args, 0), cx)?;
             if matches!(
                 name.as_str(),
@@ -629,9 +630,9 @@ fn require_through(context: &mut Context, node: JsValue, sandboxed: bool) -> JsR
             if *sandboxed && !SANDBOX_MODULES.contains(&name.as_str()) {
                 return Err(native::error(format!("module not found: {name}")));
             }
-            verve::call(cx, node, &JsValue::undefined(), args)
+            verve::call(cx, node.as_js_value(), &JsValue::undefined(), args)
         },
-        (node.clone(), sandboxed),
+        (HeapVal::from_js_value(node.clone()), sandboxed),
     );
     if let (Some(inner), false) = (node.as_object(), sandboxed) {
         for key in ["resolve", "cache"] {
@@ -704,23 +705,26 @@ pub(crate) fn split_require(
     app: &JsValue,
     cwd: &JsValue,
 ) -> JsResult<JsValue> {
-    fn pick(spec: &JsValue, pair: &(JsObject, JsObject), cx: &mut Context) -> JsResult<JsObject> {
+    fn pick(spec: &JsValue, pair: &(HeapObj, HeapObj), cx: &mut Context) -> JsResult<JsObject> {
         let spec = native::text_of(spec, cx)?;
         Ok(if is_path_request(&spec) {
-            pair.1.clone()
+            pair.1.to_js_object()
         } else {
-            pair.0.clone()
+            pair.0.to_js_object()
         })
     }
     let (Some(app), Some(cwd)) = (app.as_object(), cwd.as_object()) else {
         return Ok(app.clone());
     };
-    let pair = (app.clone(), cwd.clone());
+    let pair = (
+        HeapObj::from_js_object(app.clone()),
+        HeapObj::from_js_object(cwd.clone()),
+    );
     let require = native::closure(
         context,
         "require",
         1,
-        |_, args, pair: &(JsObject, JsObject), cx| {
+        |_, args, pair: &(HeapObj, HeapObj), cx| {
             let target = pick(&arg(args, 0), pair, cx)?;
             target.call(&JsValue::undefined(), args, cx)
         },
@@ -730,7 +734,7 @@ pub(crate) fn split_require(
         context,
         "resolve",
         1,
-        |_, args, pair: &(JsObject, JsObject), cx| {
+        |_, args, pair: &(HeapObj, HeapObj), cx| {
             let target = pick(&arg(args, 0), pair, cx)?;
             let resolve = target.get(js_string!("resolve"), cx)?;
             verve::call(cx, &resolve, &JsValue::undefined(), args)

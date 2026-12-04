@@ -2,6 +2,7 @@
 //! realm's own `fetch` for the network's (`http`, `https`, `data`, `blob`), and the page's own
 //! `fetch` the same way round.
 
+use boa_engine::heap::HeapObj;
 use boa_engine::object::builtins::{JsArrayBuffer, JsFunction, JsPromise, JsUint8Array};
 use boa_engine::{Context, JsError, JsObject, JsResult, JsValue};
 use boa_gc::{Finalize, Trace};
@@ -136,7 +137,7 @@ struct Reply {
     token: u64,
     #[unsafe_ignore_trace]
     url: Url,
-    response: Option<JsObject>,
+    response: Option<HeapObj>,
     /// Whether this is the load of a document, which may turn out to be an attachment.
     document: bool,
 }
@@ -259,7 +260,7 @@ fn read_response(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsRe
     }
     let body = invoke(&response.clone().into(), "arrayBuffer", &[], context)?;
     let mut next = copy_of(reply);
-    next.response = Some(response);
+    next.response = Some(HeapObj::from_js_object(response));
     let on_body = closure(context, "body", 0, got_body, copy_of(&next));
     let on_error = closure(context, "failed", 0, failed, next);
     invoke(&body, "then", &[on_body.into(), on_error.into()], context)?;
@@ -304,7 +305,10 @@ fn got_body(
 }
 
 fn read_body(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsResult<()> {
-    let response: JsValue = reply.response.clone().map(Into::into).unwrap_or_default();
+    let response: JsValue = reply
+        .response
+        .as_ref()
+        .map_or_else(JsValue::default, |r| r.to_js_object().into());
     let status = get(&response, "status", context)?
         .to_u32(context)
         .unwrap_or(0) as u16;

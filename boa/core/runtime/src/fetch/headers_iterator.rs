@@ -7,8 +7,8 @@
 
 use boa_engine::{
     Context, JsData, JsResult, JsString, JsValue, boa_class,
-    builtins::iterable::create_iter_result_object, error::JsNativeError, interop::JsClass,
-    object::JsObject, object::builtins::JsArray,
+    builtins::iterable::create_iter_result_object, error::JsNativeError, heap::HeapObj,
+    interop::JsClass, object::JsObject, object::builtins::JsArray,
 };
 use boa_gc::{Finalize, Trace};
 
@@ -34,7 +34,7 @@ pub(crate) enum IterationKind {
 /// [spec]: https://fetch.spec.whatwg.org/#headers-class
 #[derive(Debug, Finalize, Trace, JsData)]
 pub(crate) struct HeadersIterator {
-    iterated_headers: JsObject<JsHeaders>,
+    iterated_headers: HeapObj<JsHeaders>,
     next_index: usize,
     #[unsafe_ignore_trace]
     iteration_kind: IterationKind,
@@ -60,6 +60,7 @@ impl HeadersIterator {
 
         let element = self
             .iterated_headers
+            .as_js_object()
             .borrow()
             .data()
             .headers
@@ -105,7 +106,7 @@ impl HeadersIterator {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         let iter = Self {
-            iterated_headers: headers,
+            iterated_headers: HeapObj::from_js_object(headers),
             next_index: 0,
             iteration_kind: kind,
         };

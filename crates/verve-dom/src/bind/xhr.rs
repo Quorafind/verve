@@ -6,6 +6,7 @@
 //! Synchronous requests (`open(…, false)`) are sent as asynchronous ones: nothing here may wait
 //! for the network.
 
+use boa_engine::heap::HeapVal;
 use boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
 use verve::native::{
     self, arg, arg_text, closure, get, illegal_constructor, js_text, list_of, text_of, type_error,
@@ -201,15 +202,15 @@ const XHR_METHODS: &[Method] = &[
             cx,
             "response",
             0,
-            |_, args, xhr: &JsValue, cx| answered(xhr, &arg(args, 0), cx),
-            this.clone(),
+            |_, args, xhr: &HeapVal, cx| answered(xhr.as_js_value(), &arg(args, 0), cx),
+            HeapVal::from_js_value(this.clone()),
         );
         let on_error = closure(
             cx,
             "error",
             0,
-            |_, _, xhr: &JsValue, cx| failed(xhr, "error", cx),
-            this.clone(),
+            |_, _, xhr: &HeapVal, cx| failed(xhr.as_js_value(), "error", cx),
+            HeapVal::from_js_value(this.clone()),
         );
         call_method(&promise, "then", &[on_response.into(), on_error.into()], cx)?;
         Ok(JsValue::undefined())
@@ -287,15 +288,15 @@ fn answered(xhr: &JsValue, response: &JsValue, context: &mut Context) -> JsResul
         context,
         "body",
         0,
-        |_, args, xhr: &JsValue, cx| loaded(xhr, &arg(args, 0), cx),
-        xhr.clone(),
+        |_, args, xhr: &HeapVal, cx| loaded(xhr.as_js_value(), &arg(args, 0), cx),
+        HeapVal::from_js_value(xhr.clone()),
     );
     let on_error = closure(
         context,
         "error",
         0,
-        |_, _, xhr: &JsValue, cx| failed(xhr, "error", cx),
-        xhr.clone(),
+        |_, _, xhr: &HeapVal, cx| failed(xhr.as_js_value(), "error", cx),
+        HeapVal::from_js_value(xhr.clone()),
     );
     call_method(&body, "then", &[on_body.into(), on_error.into()], context)?;
     Ok(JsValue::undefined())

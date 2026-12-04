@@ -8,8 +8,9 @@
 
 use std::sync::Arc;
 
+use boa_engine::heap::HeapObj;
 use boa_engine::object::WeakJsObject;
-use boa_engine::{Context, JsObject, JsResult, JsValue, builtins::promise::ResolvingFunctions};
+use boa_engine::{Context, JsObject, JsResult, JsValue};
 use verve::native::{self, arg, closure, js_text, text_of};
 
 use crate::Request;
@@ -314,7 +315,8 @@ fn rendered(context: &mut Context, node: NodeId, axis: Axis) -> u32 {
 /// A `decode()` promise waiting for the image: settled by [`deliver`].
 #[derive(boa_engine::Trace, boa_engine::Finalize, boa_engine::JsData)]
 struct PendingDecode {
-    resolvers: ResolvingFunctions,
+    resolve: HeapObj,
+    reject: HeapObj,
 }
 
 /// `img.decode()`: settled now when the image is, waiting for it otherwise.
@@ -337,8 +339,14 @@ fn decode_promise(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
 
 fn wait_for(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
     let (promise, resolvers) = boa_engine::object::builtins::JsPromise::new_pending(context);
-    let pending =
-        JsObject::from_proto_and_data_in(None, PendingDecode { resolvers }, context.heap_mut());
+    let pending = JsObject::from_proto_and_data_in(
+        None,
+        PendingDecode {
+            resolve: HeapObj::from_js_object(resolvers.resolve.into()),
+            reject: HeapObj::from_js_object(resolvers.reject.into()),
+        },
+        context.heap_mut(),
+    );
     let weak = pending.downgrade();
     if let Some(wrapper) = bind::node::existing_wrapper(context, node) {
         verve::dom_events::hold(&wrapper, |held| held.push(pending));
@@ -373,16 +381,17 @@ fn settle_promise(
     if let Some(wrapper) = bind::node::existing_wrapper(context, node) {
         verve::dom_events::hold(&wrapper, |held| held.retain(|object| *object != pending));
     }
-    let resolvers = pending
-        .downcast_ref::<PendingDecode>()
-        .expect("a pending decode")
-        .resolvers
-        .clone();
+    let (resolve, reject) = {
+        let data = pending
+            .downcast_ref::<PendingDecode>()
+            .expect("a pending decode");
+        (data.resolve.to_js_object(), data.reject.to_js_object())
+    };
     let (settle, value) = match failure {
-        None => (resolvers.resolve, JsValue::undefined()),
+        None => (resolve, JsValue::undefined()),
         Some(message) => {
             let error = decode_error(context, message);
-            (resolvers.reject, error.into_opaque(context)?)
+            (reject, error.into_opaque(context)?)
         }
     };
     settle.call(&JsValue::undefined(), &[value], context)?;

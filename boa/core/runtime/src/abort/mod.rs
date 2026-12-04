@@ -1,6 +1,7 @@
 //! `AbortController` and `AbortSignal` Web API implementations.
 
 use boa_engine::class::Class;
+use boa_engine::heap::{HeapObj, HeapRefCell, HeapVal};
 use boa_engine::job::GenericJob;
 use boa_engine::object::builtins::JsFunction;
 use boa_engine::realm::Realm;
@@ -8,7 +9,6 @@ use boa_engine::{
     Context, Finalize, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
     Trace, boa_class, boa_module, js_error, js_string,
 };
-use boa_gc::GcRefCell;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,8 +51,8 @@ fn make_abort_error(context: &mut Context) -> JsValue {
 pub struct JsAbortSignal {
     #[unsafe_ignore_trace]
     aborted: Cell<bool>,
-    reason: GcRefCell<Option<JsValue>>,
-    listeners: GcRefCell<Vec<AbortEventListener>>,
+    reason: HeapRefCell<Option<HeapVal>>,
+    listeners: HeapRefCell<Vec<AbortEventListener>>,
     #[unsafe_ignore_trace]
     cancel_token: CancellationToken,
 }
@@ -60,15 +60,15 @@ pub struct JsAbortSignal {
 #[derive(Debug, Clone, Trace, Finalize)]
 struct AbortEventListener {
     event_type: JsString,
-    callback: JsFunction,
+    callback: HeapObj,
 }
 
 impl Default for JsAbortSignal {
     fn default() -> Self {
         Self {
             aborted: Cell::new(false),
-            reason: GcRefCell::default(),
-            listeners: GcRefCell::default(),
+            reason: HeapRefCell::default(),
+            listeners: HeapRefCell::default(),
             cancel_token: CancellationToken::new(),
         }
     }
@@ -83,15 +83,15 @@ impl JsAbortSignal {
             return Ok(());
         }
         self.aborted.set(true);
-        *self.reason.borrow_mut() = Some(reason);
+        *self.reason.borrow_mut() = Some(HeapVal::from_js_value(reason));
 
         let abort = js_string!("abort");
-        let listeners: Vec<JsFunction> = self
+        let listeners: Vec<JsObject> = self
             .listeners
             .borrow()
             .iter()
             .filter(|listener| listener.event_type == abort)
-            .map(|listener| listener.callback.clone())
+            .map(|listener| listener.callback.to_js_object())
             .collect();
 
         let realm = context.realm().clone();
@@ -126,8 +126,8 @@ impl JsAbortSignal {
         }
         self.reason
             .borrow()
-            .clone()
-            .unwrap_or_else(|| make_abort_error(context))
+            .as_ref()
+            .map_or_else(|| make_abort_error(context), HeapVal::to_js_value)
     }
 
     /// Returns the cancellation token.
@@ -174,20 +174,22 @@ impl JsAbortSignal {
         {
             let listeners = self.listeners.borrow();
             if listeners.iter().any(|listener| {
-                listener.event_type == event_type && JsObject::equals(&listener.callback, &callback)
+                listener.event_type == event_type
+                    && JsObject::equals(listener.callback.as_js_object(), &callback)
             }) {
                 return;
             }
         }
         self.listeners.borrow_mut().push(AbortEventListener {
             event_type,
-            callback,
+            callback: HeapObj::from_js_object(callback.into()),
         });
     }
 
     fn remove_event_listener(&self, event_type: JsString, callback: JsFunction) {
         self.listeners.borrow_mut().retain(|listener| {
-            listener.event_type != event_type || !JsObject::equals(&listener.callback, &callback)
+            listener.event_type != event_type
+                || !JsObject::equals(listener.callback.as_js_object(), &callback)
         });
     }
 }
@@ -195,7 +197,7 @@ impl JsAbortSignal {
 /// The JavaScript `AbortController` class.
 #[derive(Debug, Clone, JsData, Trace, Finalize)]
 pub struct JsAbortController {
-    signal: JsObject,
+    signal: HeapObj,
 }
 
 #[boa_class(rename = "AbortController")]
@@ -204,18 +206,20 @@ impl JsAbortController {
     #[boa(constructor)]
     fn constructor(context: &mut Context) -> JsResult<Self> {
         let signal_obj = Class::from_data(JsAbortSignal::default(), context)?;
-        Ok(Self { signal: signal_obj })
+        Ok(Self {
+            signal: HeapObj::from_js_object(signal_obj),
+        })
     }
 
     #[boa(getter)]
     fn signal(&self) -> JsObject {
-        self.signal.clone()
+        self.signal.to_js_object()
     }
 
     fn abort(&self, reason: Option<JsValue>, context: &mut Context) -> JsResult<()> {
         let abort_reason = reason.unwrap_or_else(|| make_abort_error(context));
 
-        let Some(signal) = self.signal.downcast_ref::<JsAbortSignal>() else {
+        let Some(signal) = self.signal.as_js_object().downcast_ref::<JsAbortSignal>() else {
             return Err(js_error!(TypeError: "AbortController: invalid signal object"));
         };
         signal.signal_abort(abort_reason, context)

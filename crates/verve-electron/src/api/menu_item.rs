@@ -6,6 +6,7 @@
 //! `icon`, `submenu` and `commandId` are then read-only. The shell is told of an item by reading
 //! it again, not by hooking its properties ([`menu_state`](super::menu_state)).
 
+use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
 use verve::native::{self, ClassSpec, arg, js_text};
@@ -245,7 +246,16 @@ fn init(this: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<()
         context,
     )?;
     let user_click = native::get(&me, "click", context)?;
-    let click = native::closure(context, "click", 3, click_item, (this.clone(), user_click));
+    let click = native::closure(
+        context,
+        "click",
+        3,
+        click_item,
+        (
+            HeapObj::from_js_object(this.clone()),
+            HeapVal::from_js_value(user_click),
+        ),
+    );
     this.set(js_string!("click"), click, false, context)?;
     state.remember_item(id, this);
     Ok(())
@@ -288,9 +298,11 @@ fn infer_type(item: &JsObject, context: &mut Context) -> JsResult<()> {
 fn click_item(
     _: &JsValue,
     args: &[JsValue],
-    (item, user_click): &(JsObject, JsValue),
+    (item, user_click): &(HeapObj, HeapVal),
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let item = item.as_js_object();
+    let user_click = user_click.as_js_value();
     let role = text(item, "role", context)?;
     let flips = matches!(text(item, "type", context)?.as_str(), "checkbox" | "radio");
     if flips && !overrides_check(&role) {

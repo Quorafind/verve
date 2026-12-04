@@ -1,7 +1,7 @@
 use super::{Console, ConsoleState, Logger, NullLogger, formatter};
 use crate::test::{TestAction, run_test_actions, run_test_actions_with};
+use boa_engine::heap::{HeapBox, HeapRefCell};
 use boa_engine::{Context, JsError, JsResult, JsValue, js_string, property::Attribute};
-use boa_gc::{Gc, GcRefCell};
 use indoc::indoc;
 
 #[test]
@@ -115,7 +115,7 @@ fn console_log_cyclic() {
 /// A logger that records all log messages.
 #[derive(Clone, Debug, Default, boa_engine::Trace, boa_engine::Finalize)]
 pub(crate) struct RecordingLogger {
-    pub log: Gc<GcRefCell<String>>,
+    pub log: HeapBox<HeapRefCell<String>>,
 }
 
 impl Logger for RecordingLogger {

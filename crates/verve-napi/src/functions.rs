@@ -3,6 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
+use boa_engine::heap::HeapObj;
 use boa_engine::object::builtins::JsProxy;
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::PropertyDescriptor;
@@ -87,14 +88,14 @@ fn build_proxy_handler(
         cap,
     );
     let construct_trap = NativeFunction::from_copy_closure_with_captures(
-        |_handler, trap_args, (cap, default_proto): &(CallbackCapture, JsObject), cx| {
+        |_handler, trap_args, (cap, default_proto): &(CallbackCapture, HeapObj), cx| {
             let call_args = extract_arg_array(trap_args.get(1), cx)?;
             let new_target = trap_args.get(2).cloned().unwrap_or_else(JsValue::undefined);
             let inst_proto = new_target
                 .as_object()
                 .and_then(|nt| nt.get(js_string!("prototype"), cx).ok())
                 .and_then(|v| v.as_object())
-                .unwrap_or_else(|| default_proto.clone());
+                .unwrap_or_else(|| default_proto.to_js_object());
             let instance = JsObject::from_proto_and_data_in(Some(inst_proto), (), cx.heap_mut());
             let res =
                 invoke_napi_callback(*cap, instance.clone().into(), call_args, new_target, cx)?;
@@ -104,7 +105,7 @@ fn build_proxy_handler(
                 Ok(instance.into())
             }
         },
-        (cap, default_proto),
+        (cap, HeapObj::from_js_object(default_proto)),
     );
     let realm = cx.realm().clone();
     let apply_fn: JsObject = FunctionObjectBuilder::new(&realm, apply_trap)
