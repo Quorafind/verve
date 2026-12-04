@@ -849,16 +849,19 @@ pub(crate) fn accepted(
         cx,
         "",
         1,
-        |_, args, (server, socket): &(JsValue, JsValue), cx| {
+        |_, args, (server, socket): &(boa_engine::heap::HeapVal, boa_engine::heap::HeapVal), cx| {
             tcp::emit(
-                server,
+                server.as_js_value(),
                 "tlsClientError",
-                &[arg(args, 0), socket.clone()],
+                &[arg(args, 0), socket.to_js_value()],
                 cx,
             )?;
             Ok(JsValue::undefined())
         },
-        (server.clone(), socket.clone()),
+        (
+            boa_engine::heap::HeapVal::from_js_value(server.clone()),
+            boa_engine::heap::HeapVal::from_js_value(socket.clone()),
+        ),
     );
     tcp::put(socket, "__tlsHandshakeError", failed.clone(), cx)?;
     invoke(socket, "on", &[js_text("error"), failed.into()], cx)?;

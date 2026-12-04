@@ -20,7 +20,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use boa_engine::{
-    Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, js_string,
+    Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, heap::HeapVal,
+    js_string,
 };
 use url::Url;
 
@@ -225,16 +226,20 @@ fn run_resolve(
         context,
         "nextResolve",
         2,
-        |_, args, (level, hook_context, base): &(u32, JsValue, ResolveBase), context| {
+        |_, args, (level, hook_context, base): &(u32, HeapVal, ResolveBase), context| {
             let passed = arg(args, 1);
             let hook_context = if passed.is_object() {
                 passed
             } else {
-                hook_context.clone()
+                hook_context.to_js_value()
             };
             run_resolve(*level as usize, arg(args, 0), hook_context, base, context)
         },
-        ((level - 1) as u32, hook_context.clone(), base.clone()),
+        (
+            (level - 1) as u32,
+            HeapVal::from(hook_context.clone()),
+            base.clone(),
+        ),
     );
     let answer = crate::call(
         context,
@@ -384,16 +389,16 @@ fn run_load(
         context,
         "nextLoad",
         2,
-        |_, args, (level, hook_context): &(u32, JsValue), context| {
+        |_, args, (level, hook_context): &(u32, HeapVal), context| {
             let passed = arg(args, 1);
             let hook_context = if passed.is_object() {
                 passed
             } else {
-                hook_context.clone()
+                hook_context.to_js_value()
             };
             run_load(*level as usize, arg(args, 0), hook_context, context)
         },
-        ((level - 1) as u32, hook_context.clone()),
+        ((level - 1) as u32, HeapVal::from(hook_context.clone())),
     );
     let answer = crate::call(
         context,

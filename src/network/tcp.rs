@@ -9,7 +9,7 @@ use crate::native::{
     text_of,
 };
 use boa_engine::{
-    Context, JsData, JsObject, JsResult, JsString, JsValue, js_string,
+    Context, JsData, JsObject, JsResult, JsString, JsValue, heap::HeapVal, js_string,
     native_function::NativeFunctionPointer,
 };
 use boa_gc::Trace;
@@ -594,14 +594,18 @@ pub(crate) fn deliver(id: Id, target: &JsObject, event: Event, cx: &mut Context)
                 cx,
                 "",
                 0,
-                |_, _, (server, socket): &(JsValue, JsValue), cx| {
+                |_, _, (server, socket): &(HeapVal, HeapVal), cx| {
+                    let (server, socket) = (server.as_js_value(), socket.as_js_value());
                     let connections = get(server, "__networkConnections", cx)?;
                     let index = invoke(&connections, "indexOf", std::slice::from_ref(socket), cx)?;
                     invoke(&connections, "splice", &[index, 1.into()], cx)?;
                     finish_server_close(server, cx)?;
                     Ok(JsValue::undefined())
                 },
-                (this.clone(), socket_value.clone()),
+                (
+                    HeapVal::from_js_value(this.clone()),
+                    HeapVal::from_js_value(socket_value.clone()),
+                ),
             );
             invoke(&socket_value, "once", &[js_text("close"), close.into()], cx)?;
             emit(&this, "connection", std::slice::from_ref(&socket_value), cx)?;

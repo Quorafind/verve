@@ -26,7 +26,9 @@
 
 use boa_engine::{
     Context, JsData, JsError, JsObject, JsResult, JsString, JsValue,
-    builtins::promise::ResolvingFunctions, js_string,
+    builtins::promise::ResolvingFunctions,
+    heap::{HeapObj, HeapVal},
+    js_string,
 };
 use boa_gc::{Finalize, Trace};
 use std::io::Write;
@@ -37,7 +39,9 @@ use crate::browser_net::{
     ResponseHead, Route, fresh_id, gate,
 };
 use crate::fetch::{Fetched, FetchedBody, OutgoingBody};
-use crate::native::{arg, closure, get, hidden, invoke, js_text, list_of, object, text_of};
+use crate::native::{
+    HeapResolvers, arg, closure, get, hidden, invoke, js_text, list_of, object, text_of,
+};
 use crate::streams::{error_value, pending, reject, resolve, when};
 
 /// How long a kept-alive connection may sit unused before it is closed, as undici's default.
@@ -121,14 +125,14 @@ struct Hop {
 #[derive(Trace, Finalize, JsData)]
 struct Fetch {
     /// The response promise's, until it settles.
-    resolvers: Option<ResolvingFunctions>,
-    signal: JsValue,
-    on_abort: JsValue,
+    resolvers: Option<HeapResolvers>,
+    signal: HeapVal,
+    on_abort: HeapVal,
     /// This hop's `ClientRequest` and, once it answered, its `IncomingMessage`.
-    request: JsValue,
-    message: JsValue,
+    request: HeapVal,
+    message: HeapVal,
     /// The response's body, once there is a response with one.
-    stream: Option<JsObject>,
+    stream: Option<HeapObj>,
     #[unsafe_ignore_trace]
     hop: Hop,
     /// The host's watch over the request, when the realm has a hook.
@@ -172,11 +176,11 @@ fn begin(
     let fetch = JsObject::from_proto_and_data_in(
         None,
         Fetch {
-            resolvers: Some(resolvers.clone()),
-            signal: signal.clone(),
-            on_abort: JsValue::undefined(),
-            request: JsValue::undefined(),
-            message: JsValue::undefined(),
+            resolvers: Some(HeapResolvers::from_resolvers(resolvers.clone())),
+            signal: HeapVal::from_js_value(signal.clone()),
+            on_abort: HeapVal::undefined(),
+            request: HeapVal::undefined(),
+            message: HeapVal::undefined(),
             stream: None,
             hop: Hop {
                 url,
@@ -198,14 +202,15 @@ fn begin(
         cx.heap_mut(),
     );
     if signal.is_object() {
-        let listener: JsValue = closure(cx, "", 1, on_abort, fetch.clone()).into();
+        let listener: JsValue =
+            closure(cx, "", 1, on_abort, HeapObj::from_js_object(fetch.clone())).into();
         invoke(
             &signal,
             "addEventListener",
             &[js_text("abort"), listener.clone()],
             cx,
         )?;
-        with(&fetch, |f| f.on_abort = listener);
+        with(&fetch, |f| f.on_abort = HeapVal::from_js_value(listener));
     }
     match outgoing.body {
         OutgoingBody::None => send(&fetch, cx),
@@ -218,8 +223,9 @@ fn begin(
             when(
                 cx,
                 bytes,
-                fetch,
+                HeapObj::from_js_object(fetch),
                 |fetch, bytes, cx| {
+                    let fetch = fetch.as_js_object();
                     let bytes = crate::encoding::bytes_of(&bytes, cx)?.unwrap_or_default();
                     with(fetch, |f| f.hop.body = Some(bytes));
                     if !with(fetch, |f| f.hop.done) {
@@ -228,7 +234,7 @@ fn begin(
                     Ok(JsValue::undefined())
                 },
                 |fetch, reason, cx| {
-                    fail(fetch, reason, cx);
+                    fail(fetch.as_js_object(), reason, cx);
                     Ok(JsValue::undefined())
                 },
             )?;
@@ -493,14 +499,20 @@ fn dispatch(fetch: &JsObject, wire: Vec<(String, String)>, cx: &mut Context) -> 
     set_route(fetch, &options, &url, cx)?;
     let request = invoke(&module, "request", &[options.into()], cx)?;
     with(fetch, |f| {
-        f.request = request.clone();
-        f.message = JsValue::undefined();
+        f.request = HeapVal::from_js_value(request.clone());
+        f.message = HeapVal::undefined();
     });
     for (event, listener) in [
         ("response", on_response as Listener),
         ("error", on_request_error),
     ] {
-        let listener = closure(cx, "", 1, listener, (fetch.clone(), hop));
+        let listener = closure(
+            cx,
+            "",
+            1,
+            listener,
+            (HeapObj::from_js_object(fetch.clone()), hop),
+        );
         invoke(&request, "on", &[js_text(event), listener.into()], cx)?;
     }
     // A connection from the pool is in use again: its idle timer stops.
@@ -545,8 +557,8 @@ fn set_route(
     Ok(())
 }
 
-type Listener = fn(&JsValue, &[JsValue], &(JsObject, u32), &mut Context) -> JsResult<JsValue>;
-type BodyListener = fn(&JsValue, &[JsValue], &JsObject, &mut Context) -> JsResult<JsValue>;
+type Listener = fn(&JsValue, &[JsValue], &(HeapObj, u32), &mut Context) -> JsResult<JsValue>;
+type BodyListener = fn(&JsValue, &[JsValue], &HeapObj, &mut Context) -> JsResult<JsValue>;
 
 /// The request's headers as `http.request` takes them, with what undici adds when they are not
 /// there: `accept`, `accept-language`, `accept-encoding` (what this module decodes),
@@ -648,9 +660,10 @@ fn stale(fetch: &JsObject, hop: u32) -> bool {
 fn on_request_error(
     _: &JsValue,
     args: &[JsValue],
-    (fetch, hop): &(JsObject, u32),
+    (fetch, hop): &(HeapObj, u32),
     cx: &mut Context,
 ) -> JsResult<JsValue> {
+    let fetch = fetch.as_js_object();
     if !stale(fetch, *hop) {
         let cause = undici_cause(arg(args, 0), cx)?;
         fail(fetch, cause, cx);
@@ -661,9 +674,10 @@ fn on_request_error(
 fn on_response(
     _: &JsValue,
     args: &[JsValue],
-    (fetch, hop): &(JsObject, u32),
+    (fetch, hop): &(HeapObj, u32),
     cx: &mut Context,
 ) -> JsResult<JsValue> {
+    let fetch = fetch.as_js_object();
     let message = arg(args, 0);
     if stale(fetch, *hop) {
         drain(&message, cx)?;
@@ -864,14 +878,26 @@ fn respond(
             .join(",");
         let decoders = Decoder::chain(&encodings);
         let source = object(cx);
-        let pull = closure(cx, "pull", 1, pull_body, fetch.clone());
-        let cancel = closure(cx, "cancel", 1, cancel_body, fetch.clone());
+        let pull = closure(
+            cx,
+            "pull",
+            1,
+            pull_body,
+            HeapObj::from_js_object(fetch.clone()),
+        );
+        let cancel = closure(
+            cx,
+            "cancel",
+            1,
+            cancel_body,
+            HeapObj::from_js_object(fetch.clone()),
+        );
         source.set(js_string!("pull"), pull, false, cx)?;
         source.set(js_string!("cancel"), cancel, false, cx)?;
         let stream = crate::streams::new_readable(cx, &source.into(), &JsValue::undefined())?;
         with(fetch, |f| {
-            f.message = message.clone();
-            f.stream = Some(stream.clone());
+            f.message = HeapVal::from_js_value(message.clone());
+            f.stream = Some(HeapObj::from_js_object(stream.clone()));
             f.hop.decoders = decoders;
         });
         for (event, listener) in [
@@ -879,7 +905,7 @@ fn respond(
             ("end", on_body_end),
             ("error", on_body_error),
         ] {
-            let listener = closure(cx, "", 1, listener, fetch.clone());
+            let listener = closure(cx, "", 1, listener, HeapObj::from_js_object(fetch.clone()));
             invoke(message, "on", &[js_text(event), listener.into()], cx)?;
         }
         Some(FetchedBody::Stream(stream))
@@ -896,7 +922,7 @@ fn respond(
         cx,
     )?;
     if let Some(resolvers) = with(fetch, |f| f.resolvers.take()) {
-        resolve(&resolvers, response.into(), cx);
+        let _ = resolvers.resolve(response.into(), cx);
     }
     Ok(())
 }
@@ -905,15 +931,22 @@ fn respond(
 
 /// The body's stream, while the fetch is still going.
 fn live_stream(fetch: &JsObject) -> Option<JsObject> {
-    with(fetch, |f| if f.hop.done { None } else { f.stream.clone() })
+    with(fetch, |f| {
+        if f.hop.done {
+            None
+        } else {
+            f.stream.as_ref().map(HeapObj::to_js_object)
+        }
+    })
 }
 
 fn on_body_data(
     _: &JsValue,
     args: &[JsValue],
-    fetch: &JsObject,
+    fetch: &HeapObj,
     cx: &mut Context,
 ) -> JsResult<JsValue> {
+    let fetch = fetch.as_js_object();
     let Some(stream) = live_stream(fetch) else {
         return Ok(JsValue::undefined());
     };
@@ -937,19 +970,15 @@ fn on_body_data(
     if crate::streams::source_desired_size(&stream).is_some_and(|size| size <= 0.) {
         let message = with(fetch, |f| {
             f.hop.paused = true;
-            f.message.clone()
+            f.message.to_js_value()
         });
         invoke(&message, "pause", &[], cx)?;
     }
     Ok(JsValue::undefined())
 }
 
-fn on_body_end(
-    _: &JsValue,
-    _: &[JsValue],
-    fetch: &JsObject,
-    cx: &mut Context,
-) -> JsResult<JsValue> {
+fn on_body_end(_: &JsValue, _: &[JsValue], fetch: &HeapObj, cx: &mut Context) -> JsResult<JsValue> {
+    let fetch = fetch.as_js_object();
     let Some(stream) = live_stream(fetch) else {
         return Ok(JsValue::undefined());
     };
@@ -974,9 +1003,10 @@ fn on_body_end(
 fn on_body_error(
     _: &JsValue,
     args: &[JsValue],
-    fetch: &JsObject,
+    fetch: &HeapObj,
     cx: &mut Context,
 ) -> JsResult<JsValue> {
+    let fetch = fetch.as_js_object();
     if !with(fetch, |f| f.hop.done) {
         fail(fetch, arg(args, 0), cx);
     }
@@ -984,9 +1014,9 @@ fn on_body_error(
 }
 
 /// The source's `pull`: the reader wants more, so a paused message flows again.
-fn pull_body(_: &JsValue, _: &[JsValue], fetch: &JsObject, cx: &mut Context) -> JsResult<JsValue> {
-    let message = with(fetch, |f| {
-        std::mem::take(&mut f.hop.paused).then(|| f.message.clone())
+fn pull_body(_: &JsValue, _: &[JsValue], fetch: &HeapObj, cx: &mut Context) -> JsResult<JsValue> {
+    let message = with(fetch.as_js_object(), |f| {
+        std::mem::take(&mut f.hop.paused).then(|| f.message.to_js_value())
     });
     if let Some(message) = message {
         invoke(&message, "resume", &[], cx)?;
@@ -995,12 +1025,8 @@ fn pull_body(_: &JsValue, _: &[JsValue], fetch: &JsObject, cx: &mut Context) -> 
 }
 
 /// The source's `cancel`: the reader is done with the body, so is the connection.
-fn cancel_body(
-    _: &JsValue,
-    _: &[JsValue],
-    fetch: &JsObject,
-    cx: &mut Context,
-) -> JsResult<JsValue> {
+fn cancel_body(_: &JsValue, _: &[JsValue], fetch: &HeapObj, cx: &mut Context) -> JsResult<JsValue> {
+    let fetch = fetch.as_js_object();
     if !with(fetch, |f| f.hop.done) {
         watch(fetch, cx, |gate| gate.failed(NetError::from_code(-3)));
         finish(fetch, cx)?;
@@ -1024,11 +1050,12 @@ fn watch(fetch: &JsObject, cx: &mut Context, note: impl FnOnce(&mut Gate) -> Opt
 // ─── Endings ────────────────────────────────────────────────────────────────────────────────
 
 /// The signal's `abort`: the response rejects, or its body errors, with the signal's reason.
-fn on_abort(_: &JsValue, _: &[JsValue], fetch: &JsObject, cx: &mut Context) -> JsResult<JsValue> {
+fn on_abort(_: &JsValue, _: &[JsValue], fetch: &HeapObj, cx: &mut Context) -> JsResult<JsValue> {
+    let fetch = fetch.as_js_object();
     if with(fetch, |f| f.hop.done) {
         return Ok(JsValue::undefined());
     }
-    let signal = with(fetch, |f| f.signal.clone());
+    let signal = with(fetch, |f| f.signal.to_js_value());
     let reason = get(&signal, "reason", cx)?;
     watch(fetch, cx, |gate| gate.failed(NetError::from_code(-3)));
     end_with(fetch, reason, cx);
@@ -1057,9 +1084,14 @@ fn fail(fetch: &JsObject, cause: JsValue, cx: &mut Context) {
 
 /// Rejects the response or errors the body with `reason`, and closes the connection.
 fn end_with(fetch: &JsObject, reason: JsValue, cx: &mut Context) {
-    let (resolvers, stream) = with(fetch, |f| (f.resolvers.take(), f.stream.clone()));
+    let (resolvers, stream) = with(fetch, |f| {
+        (
+            f.resolvers.take(),
+            f.stream.as_ref().map(HeapObj::to_js_object),
+        )
+    });
     if let Some(resolvers) = resolvers {
-        reject(&resolvers, reason.clone(), cx);
+        let _ = resolvers.reject(reason.clone(), cx);
     }
     if let Some(stream) = stream {
         crate::streams::source_error(cx, &stream, reason);
@@ -1072,7 +1104,10 @@ fn end_with(fetch: &JsObject, reason: JsValue, cx: &mut Context) {
 fn finish(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
     let (signal, listener) = with(fetch, |f| {
         f.hop.done = true;
-        (f.signal.clone(), std::mem::take(&mut f.on_abort))
+        (
+            f.signal.to_js_value(),
+            std::mem::take(&mut f.on_abort).into_js_value(),
+        )
     });
     if listener.is_callable() {
         invoke(
@@ -1087,7 +1122,7 @@ fn finish(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
 
 /// Closes this hop's connection: it is not handed back to the pool half read.
 fn teardown(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
-    let request = with(fetch, |f| f.request.clone());
+    let request = with(fetch, |f| f.request.to_js_value());
     if request.is_object() {
         let socket = get(&request, "socket", cx)?;
         if socket.is_object() {

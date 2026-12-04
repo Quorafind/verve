@@ -16,7 +16,7 @@ use std::io::Write;
 
 use boa_engine::{
     Context, Finalize, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    Trace, js_string, native_function::NativeFunctionPointer,
+    Trace, heap::HeapObj, js_string, native_function::NativeFunctionPointer,
 };
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
@@ -739,7 +739,7 @@ fn with_callback(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResul
 fn stream_transform(
     this: &JsValue,
     args: &[JsValue],
-    codec: &JsObject,
+    codec: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let callback = arg(args, 2);
@@ -756,7 +756,7 @@ fn stream_transform(
             )?;
         }
         crate::native::invoke(
-            &codec.clone().into(),
+            &codec.to_js_object().into(),
             "push",
             &[crate::encoding::make_buffer(context, data)?],
             context,
@@ -769,10 +769,10 @@ fn stream_transform(
 fn stream_flush(
     _: &JsValue,
     args: &[JsValue],
-    codec: &JsObject,
+    codec: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let outcome = crate::native::invoke(&codec.clone().into(), "finish", &[], context);
+    let outcome = crate::native::invoke(&codec.to_js_object().into(), "finish", &[], context);
     answer_stream(&arg(args, 0), outcome, context)
 }
 
@@ -815,9 +815,21 @@ fn create_stream(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResul
         .ok_or_else(|| type_error("stream.Transform is not a class"))?;
     let codec = codec_object(context, kind, options)?;
     let config = object(context);
-    let transform = closure(context, "transform", 3, stream_transform, codec.clone());
+    let transform = closure(
+        context,
+        "transform",
+        3,
+        stream_transform,
+        HeapObj::from(codec.clone()),
+    );
     config.set(js_string!("transform"), transform, false, context)?;
-    let flush = closure(context, "flush", 1, stream_flush, codec.clone());
+    let flush = closure(
+        context,
+        "flush",
+        1,
+        stream_flush,
+        HeapObj::from(codec.clone()),
+    );
     config.set(js_string!("flush"), flush, false, context)?;
     let stream = transform_class.construct(&[config.into()], None, context)?;
     stream.set(js_string!("bytesWritten"), 0, false, context)?;
@@ -827,9 +839,9 @@ fn create_stream(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResul
         context,
         "flush",
         2,
-        |this, args, codec: &JsObject, cx| {
+        |this, args, codec: &HeapObj, cx| {
             // `stream.flush(kind?, callback?)`: what the codec holds, pushed on now.
-            let out = crate::native::invoke(&codec.clone().into(), "flush", &[], cx)?;
+            let out = crate::native::invoke(&codec.to_js_object().into(), "flush", &[], cx)?;
             if get(&out, "length", cx)?.to_number(cx)? > 0. {
                 crate::native::invoke(this, "push", &[out], cx)?;
             }
@@ -838,7 +850,7 @@ fn create_stream(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResul
             }
             Ok(JsValue::undefined())
         },
-        codec,
+        HeapObj::from(codec),
     );
     hidden(&stream, js_string!("flush"), flush_now, context)?;
     let calls_back: [(&str, NativeFunctionPointer); 3] = [
@@ -1292,14 +1304,19 @@ fn construct_web_codec(
     );
     let transform = crate::streams::native_transform(
         context,
-        state,
+        HeapObj::from(state),
         |state, chunk, controller, cx| {
             let bytes = crate::encoding::bytes_of(&chunk, cx)?.ok_or_else(|| {
                 type_error("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'")
             })?;
-            web_codec_step(state, controller, |codec| codec.push(&bytes), cx)
+            web_codec_step(
+                state.as_js_object(),
+                controller,
+                |codec| codec.push(&bytes),
+                cx,
+            )
         },
-        |state, controller, cx| web_codec_step(state, controller, Codec::finish, cx),
+        |state, controller, cx| web_codec_step(state.as_js_object(), controller, Codec::finish, cx),
     )?;
     Ok(crate::streams::pair_instance(
         context,

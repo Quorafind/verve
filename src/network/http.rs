@@ -6,6 +6,7 @@ use crate::native::{
     ClassSpec, arg, arg_text, array, class, closure, coded_error_value, function, get, hidden,
     invoke, js_text, list_of, object, text_of,
 };
+use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::{
     Context, JsData, JsObject, JsResult, JsString, JsValue, js_string,
     native_function::NativeFunctionPointer,
@@ -556,13 +557,12 @@ const OUTGOING: &[(&str, usize, NativeFunctionPointer)] = &[
             }
             bytes.extend_from_slice(b"\r\n");
         }
-        let callback = arg(args, 0);
-        let target = this.clone();
         let done = closure(
             cx,
             "",
             0,
-            |_, args, (target, cb): &(JsValue, JsValue), cx| {
+            |_, args, (target, cb): &(HeapVal, HeapVal), cx| {
+                let (target, cb) = (target.as_js_value(), cb.as_js_value());
                 put(target, "finished", true, cx)?;
                 if !get(target, "__httpClient", cx)?.to_boolean() {
                     let socket = get(target, "socket", cx)?;
@@ -578,7 +578,7 @@ const OUTGOING: &[(&str, usize, NativeFunctionPointer)] = &[
                 }
                 Ok(JsValue::undefined())
             },
-            (target, callback),
+            (HeapVal::from(this.clone()), HeapVal::from(arg(args, 0))),
         );
         wire(this, bytes, done.into(), cx)?;
         Ok(JsValue::undefined())
@@ -822,15 +822,19 @@ fn on_data(socket: &JsValue, data: Vec<u8>, cx: &mut Context) -> JsResult<()> {
                         emit(&request, "information", &[message], cx)?;
                         continue;
                     }
+                    let pair = (
+                        HeapVal::from(request.clone()),
+                        HeapVal::from(socket.clone()),
+                    );
                     let done = closure(
                         cx,
                         "",
                         0,
-                        |_, _, (request, socket): &(JsValue, JsValue), cx| {
-                            release(request, socket, cx)?;
+                        |_, _, (req, sock): &(HeapVal, HeapVal), cx| {
+                            release(req.as_js_value(), sock.as_js_value(), cx)?;
                             Ok(JsValue::undefined())
                         },
-                        (request.clone(), socket.clone()),
+                        pair,
                     );
                     invoke(&message, "once", &[js_text("end"), done.into()], cx)?;
                     emit(&request, "response", &[message], cx)?;
@@ -895,16 +899,17 @@ fn attach(socket: &JsValue, response: bool, server: JsValue, cx: &mut Context) -
     let native = JsObject::from_proto_and_data_in(None, data, cx.heap_mut());
     put(socket, "__httpParser", native, cx)?;
     put(socket, "__httpServer", server, cx)?;
+    let sock = HeapVal::from(socket.clone());
     let data = closure(
         cx,
         "",
         1,
-        |_, args, socket: &JsValue, cx| {
+        |_, args, sock: &HeapVal, cx| {
             let bytes = crate::encoding::bytes_of(&arg(args, 0), cx)?.unwrap_or_default();
-            on_data(socket, bytes, cx)?;
+            on_data(sock.as_js_value(), bytes, cx)?;
             Ok(JsValue::undefined())
         },
-        socket.clone(),
+        sock.clone(),
     );
     put(socket, "__httpDataHandler", data.clone(), cx)?;
     invoke(socket, "on", &[js_text("data"), data.into()], cx)?;
@@ -912,7 +917,8 @@ fn attach(socket: &JsValue, response: bool, server: JsValue, cx: &mut Context) -
         cx,
         "",
         0,
-        |_, _, socket: &JsValue, cx| {
+        |_, _, sock: &HeapVal, cx| {
+            let socket = sock.as_js_value();
             let native = parser(socket, cx)?;
             let until_close = native
                 .downcast_ref::<Data>()
@@ -931,29 +937,30 @@ fn attach(socket: &JsValue, response: bool, server: JsValue, cx: &mut Context) -
             }
             Ok(JsValue::undefined())
         },
-        socket.clone(),
+        sock.clone(),
     );
     invoke(socket, "on", &[js_text("end"), end.into()], cx)?;
     let errors = closure(
         cx,
         "",
         1,
-        |_, args, socket: &JsValue, cx| {
-            let request = get(socket, "__httpRequest", cx)?;
+        |_, args, sock: &HeapVal, cx| {
+            let request = get(sock.as_js_value(), "__httpRequest", cx)?;
             if request.is_object() {
                 put(&request, "__httpErrored", true, cx)?;
                 emit(&request, "error", &[arg(args, 0)], cx)?;
             }
             Ok(JsValue::undefined())
         },
-        socket.clone(),
+        sock.clone(),
     );
     invoke(socket, "on", &[js_text("error"), errors.into()], cx)?;
     let closed = closure(
         cx,
         "",
         0,
-        |_, _, socket: &JsValue, cx| {
+        |_, _, sock: &HeapVal, cx| {
+            let socket = sock.as_js_value();
             let agent = get(socket, "__httpAgent", cx)?;
             let key = text_of(&get(socket, "__httpPoolKey", cx)?, cx)?;
             for map in ["sockets", "freeSockets"] {
@@ -990,7 +997,7 @@ fn attach(socket: &JsValue, response: bool, server: JsValue, cx: &mut Context) -
             }
             Ok(JsValue::undefined())
         },
-        socket.clone(),
+        sock,
     );
     invoke(socket, "on", &[js_text("close"), closed.into()], cx)?;
     Ok(())
@@ -1498,11 +1505,11 @@ fn request(args: &[JsValue], https: bool, cx: &mut Context) -> JsResult<JsValue>
         cx,
         "",
         0,
-        |_, _, (req, socket): &(JsValue, JsValue), cx| {
-            emit(req, "socket", std::slice::from_ref(socket), cx)?;
+        |_, _, (req, sock): &(HeapVal, HeapVal), cx| {
+            emit(req.as_js_value(), "socket", &[sock.to_js_value()], cx)?;
             Ok(JsValue::undefined())
         },
-        (req.clone(), socket),
+        (HeapVal::from(req.clone()), HeapVal::from(socket)),
     );
     crate::microtask(cx, fire.into(), Vec::new());
     Ok(req)
@@ -1532,28 +1539,21 @@ fn init_server(target: &JsObject, args: &[JsValue], cx: &mut Context) -> JsResul
         cx,
         "",
         1,
-        |_, args, server: &JsValue, cx| {
+        |_, args, srv: &HeapVal, cx| {
             let socket = arg(args, 0);
-            attach(&socket, false, server.clone(), cx)?;
-            let timeout = get(server, "timeout", cx)?;
+            attach(&socket, false, srv.to_js_value(), cx)?;
+            let timeout = get(srv.as_js_value(), "timeout", cx)?;
             invoke(&socket, "setTimeout", &[timeout], cx)?;
             Ok(JsValue::undefined())
         },
-        server.clone(),
+        HeapVal::from(server.clone()),
     );
-    invoke(
-        &server,
-        "on",
-        &[
-            js_text(if secure {
-                "secureConnection"
-            } else {
-                "connection"
-            }),
-            accept.into(),
-        ],
-        cx,
-    )?;
+    let ev = if secure {
+        "secureConnection"
+    } else {
+        "connection"
+    };
+    invoke(&server, "on", &[js_text(ev), accept.into()], cx)?;
     if let Some(cb) = args.iter().rev().find(|v| v.is_callable()) {
         invoke(&server, "on", &[js_text("request"), cb.clone()], cx)?;
     }
@@ -1579,16 +1579,16 @@ fn init_server(target: &JsObject, args: &[JsValue], cx: &mut Context) -> JsResul
         Ok(JsValue::undefined())
     });
     put(&server, "closeIdleConnections", close_idle, cx)?;
-    let original = get(&server, "close", cx)?;
+    let orig = HeapVal::from(get(&server, "close", cx)?);
     let close = closure(
         cx,
         "close",
         1,
-        |this, args, original: &JsValue, cx| {
+        |this, args, orig: &HeapVal, cx| {
             invoke(this, "closeIdleConnections", &[], cx)?;
-            crate::call(cx, original, this, args)
+            crate::call(cx, orig.as_js_value(), this, args)
         },
-        original,
+        orig,
     );
     put(&server, "close", close, cx)?;
     let timeout = function(cx, "setTimeout", 2, |this, args, cx| {
@@ -1735,8 +1735,8 @@ pub(crate) fn install(module: &JsObject, https: bool, cx: &mut Context) -> JsRes
         cx,
         "createServer",
         2,
-        |_, args, server: &JsObject, cx| Ok(server.construct(args, None, cx)?.into()),
-        server,
+        |_, args, s: &HeapObj, cx| Ok(s.as_js_object().construct(args, None, cx)?.into()),
+        HeapObj::from(server),
     );
     module.set(js_string!("createServer"), create, false, cx)?;
     Ok(())

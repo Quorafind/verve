@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 use boa_engine::{
     Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    heap::HeapVal,
     js_string,
     native_function::NativeFunctionPointer,
     object::{
@@ -819,7 +820,7 @@ fn streaming(args: &[JsValue], context: &mut Context, instantiating: bool) -> Js
     let next = FunctionObjectBuilder::new(
         &realm,
         NativeFunction::from_copy_closure_with_captures(
-            |_, args, (imports, instantiating): &(JsValue, bool), cx| {
+            |_, args, (imports, instantiating): &(HeapVal, bool), cx| {
                 let namespace = cx.global_object().get(js_string!("WebAssembly"), cx)?;
                 let name = if *instantiating {
                     js_string!("instantiate")
@@ -827,9 +828,9 @@ fn streaming(args: &[JsValue], context: &mut Context, instantiating: bool) -> Js
                     js_string!("compile")
                 };
                 let f = namespace.as_object().expect("WebAssembly").get(name, cx)?;
-                crate::call(cx, &f, &namespace, &[arg(args, 0), imports.clone()])
+                crate::call(cx, &f, &namespace, &[arg(args, 0), imports.to_js_value()])
             },
-            (arg(args, 1), instantiating),
+            (HeapVal::from(arg(args, 1)), instantiating),
         ),
     )
     .build_in(context.heap_mut());

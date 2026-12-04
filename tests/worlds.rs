@@ -3,7 +3,7 @@
 
 use boa_engine::property::Attribute;
 use boa_engine::{JsObject, JsValue, js_string};
-use verve::dom_events::{self, host_target, host_target_beside, set_world_counterpart};
+use verve::dom_events::{self, host_target_beside_in, host_target_in, set_world_counterpart};
 use verve::{MAIN_WORLD, Runtime, WorldId};
 
 fn run(rt: &mut Runtime, world: WorldId, source: &str) -> String {
@@ -108,8 +108,8 @@ fn node_in_both(rt: &mut Runtime, world: WorldId) {
         proto
     };
     let (first, second) = (proto(rt, MAIN_WORLD), proto(rt, world));
-    let main = host_target(first, 7);
-    let other = host_target_beside(second, 7, &main);
+    let main = host_target_in(first, 7, rt.context().heap_mut());
+    let other = host_target_beside_in(second, 7, &main, rt.context().heap_mut());
     for (world, node) in [(MAIN_WORLD, main), (world, other)] {
         let previous = rt.enter_world(world);
         rt.context()
@@ -215,7 +215,11 @@ fn a_dropped_runtime_frees_its_realms() {
                 "new Event('x'); new Headers(); new ReadableStream(); new MessageChannel(); 0",
             );
             let global = rt.world_global(id).expect("a global");
-            let probe = JsObject::from_proto_and_data(None, Probe(Freed(freed[at].clone())));
+            let probe = JsObject::from_proto_and_data_in(
+                None,
+                Probe(Freed(freed[at].clone())),
+                rt.context().heap_mut(),
+            );
             global
                 .set(
                     js_string!("probe"),

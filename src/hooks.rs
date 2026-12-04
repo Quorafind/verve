@@ -22,6 +22,7 @@ use boa_engine::{
     Context, JsData, JsError, JsObject, JsResult, JsString, JsValue,
     builtins::promise::{OperationType, Promise, PromiseState},
     context::{HostHooks, intrinsics::Intrinsics},
+    heap::{HeapObj, HeapVal},
     job::{JobCallback, PromiseJob},
     js_string,
     native_function::NativeFunctionPointer,
@@ -93,11 +94,16 @@ pub(crate) fn carry_callback(callback: JsValue, context: &mut Context) -> JsValu
         context,
         "",
         0,
-        |this, args, (callback, pairs): &(JsValue, JsValue), cx| {
-            let snapshot = snapshot_of(pairs, cx)?;
-            within(cx, snapshot, |cx| crate::call(cx, callback, this, args))
+        |this, args, (callback, pairs): &(HeapVal, HeapVal), cx| {
+            let snapshot = snapshot_of(pairs.as_js_value(), cx)?;
+            within(cx, snapshot, |cx| {
+                crate::call(cx, callback.as_js_value(), this, args)
+            })
         },
-        (callback, pairs),
+        (
+            HeapVal::from_js_value(callback),
+            HeapVal::from_js_value(pairs),
+        ),
     )
     .into()
 }
@@ -109,10 +115,9 @@ pub(crate) fn carry_callback(callback: JsValue, context: &mut Context) -> JsValu
 /// [`report_rejections`].
 pub(crate) struct Hooks;
 
-/// The stores a reaction was registered under, kept on its job callback. Untraced: what it holds
-/// is held from Rust, and so is a root.
+/// The stores a reaction was registered under, kept on its job callback.
 #[derive(Trace, Finalize, JsData)]
-struct Registered(#[unsafe_ignore_trace] Vec<(JsObject, JsValue)>);
+struct Registered(Vec<(HeapObj, HeapVal)>);
 
 impl HostHooks for Hooks {
     fn create_global_object_in(
@@ -135,7 +140,16 @@ impl HostHooks for Hooks {
     }
 
     fn make_job_callback(&self, callback: JsFunction, context: &mut Context) -> JobCallback {
-        JobCallback::new(callback, Registered(current(context)))
+        let snapshot = current(context)
+            .into_iter()
+            .map(|(storage, store)| {
+                (
+                    HeapObj::from_js_object(storage),
+                    HeapVal::from_js_value(store),
+                )
+            })
+            .collect();
+        JobCallback::new(callback, Registered(snapshot))
     }
 
     fn call_job_callback(
@@ -146,9 +160,15 @@ impl HostHooks for Hooks {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         match job.host_defined().downcast_ref::<Registered>() {
-            Some(Registered(snapshot)) => within(context, snapshot.clone(), |context| {
-                job.callback().call(this, args, context)
-            }),
+            Some(Registered(snapshot)) => {
+                let snapshot = snapshot
+                    .iter()
+                    .map(|(storage, store)| (storage.to_js_object(), store.to_js_value()))
+                    .collect();
+                within(context, snapshot, |context| {
+                    job.callback().call(this, args, context)
+                })
+            }
             None => job.callback().call(this, args, context),
         }
     }
@@ -389,11 +409,11 @@ fn snapshot(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsVal
         context,
         "runInAsyncScope",
         1,
-        |_, args, pairs: &JsValue, cx| {
-            let snapshot = snapshot_of(pairs, cx)?;
+        |_, args, pairs: &HeapVal, cx| {
+            let snapshot = snapshot_of(pairs.as_js_value(), cx)?;
             within(cx, snapshot, |cx| call_rest(cx, args, 0))
         },
-        pairs,
+        HeapVal::from_js_value(pairs),
     )
     .into())
 }
@@ -405,16 +425,22 @@ fn bound(context: &mut Context, f: JsValue, this: JsValue) -> JsValue {
         context,
         "bound",
         0,
-        |call_this, args, (f, this, pairs): &(JsValue, JsValue, JsValue), cx| {
-            let snapshot = snapshot_of(pairs, cx)?;
-            let this = if this.is_undefined() {
+        |call_this, args, (f, this, pairs): &(HeapVal, HeapVal, HeapVal), cx| {
+            let snapshot = snapshot_of(pairs.as_js_value(), cx)?;
+            let this = if this.as_js_value().is_undefined() {
                 call_this.clone()
             } else {
-                this.clone()
+                this.to_js_value()
             };
-            within(cx, snapshot, |cx| crate::call(cx, f, &this, args))
+            within(cx, snapshot, |cx| {
+                crate::call(cx, f.as_js_value(), &this, args)
+            })
         },
-        (f, this, pairs),
+        (
+            HeapVal::from_js_value(f),
+            HeapVal::from_js_value(this),
+            HeapVal::from_js_value(pairs),
+        ),
     )
     .into()
 }

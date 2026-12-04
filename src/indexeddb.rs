@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 use boa_engine::{
     Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    heap::{HeapObj, HeapVal},
     js_string,
     native_function::NativeFunctionPointer,
     object::{
@@ -1042,16 +1043,11 @@ fn answer(
     outcome: Result<JsValue, (String, String)>,
 ) -> JsResult<()> {
     let captures = (
-        request.clone(),
+        HeapObj::from(request.clone()),
         tx.map_or(-1., f64::from),
-        match &outcome {
-            Ok(value) => (
-                true,
-                value.clone(),
-                JsValue::undefined(),
-                JsValue::undefined(),
-            ),
-            Err((name, message)) => (false, JsValue::undefined(), js_text(name), js_text(message)),
+        match outcome {
+            Ok(value) => (true, HeapVal::from(value), String::new(), String::new()),
+            Err((name, message)) => (false, HeapVal::from(JsValue::undefined()), name, message),
         },
     );
     task(
@@ -1060,19 +1056,19 @@ fn answer(
             |_,
              _,
              (request, tx, (ok, value, name, message)): &(
-                JsObject,
+                HeapObj,
                 f64,
-                (bool, JsValue, JsValue, JsValue),
+                (bool, HeapVal, String, String),
             ),
              cx| {
+                let request = request.as_js_object();
                 let tx = (*tx >= 0.).then_some(*tx as u32);
                 request.set(js_string!("readyState"), js_string!("done"), false, cx)?;
                 if *ok {
-                    request.set(js_string!("result"), value.clone(), false, cx)?;
+                    request.set(js_string!("result"), value.to_js_value(), false, cx)?;
                     fire(request, "success", &[], cx);
                 } else {
-                    let (name, message) = (text_of(name, cx)?, text_of(message, cx)?);
-                    let error = dom_exception(cx, &name, &message);
+                    let error = dom_exception(cx, name, message);
                     request.set(js_string!("error"), error.clone(), false, cx)?;
                     let prevented = fire(request, "error", &[], cx);
                     if let Some(tx) = tx {
@@ -1223,16 +1219,17 @@ fn abort(context: &mut Context, tx: u32) -> JsResult<()> {
     task(
         context,
         NativeFunction::from_copy_closure_with_captures(
-            |_, _, (object, open_request): &(JsObject, JsValue), cx| {
-                fire(object, "abort", &[], cx);
-                if let Some(request) = open_request.as_object() {
+            |_, _, (object, open_request): &(HeapObj, Option<HeapObj>), cx| {
+                fire(object.as_js_object(), "abort", &[], cx);
+                if let Some(request) = open_request {
+                    let request = request.as_js_object();
                     let error = dom_exception(cx, "AbortError", "The version change was aborted.");
                     request.set(js_string!("error"), error, false, cx)?;
-                    fire(&request, "error", &[], cx);
+                    fire(request, "error", &[], cx);
                 }
                 Ok(JsValue::undefined())
             },
-            (object, open_request.map_or(JsValue::null(), JsValue::from)),
+            (HeapObj::from(object), open_request.map(HeapObj::from)),
         ),
     )
 }
@@ -1311,7 +1308,8 @@ fn open(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
     task(
         context,
         NativeFunction::from_copy_closure_with_captures(
-            |_, _, (request, tx, old, new): &(JsObject, f64, f64, f64), cx| {
+            |_, _, (request, tx, old, new): &(HeapObj, f64, f64, f64), cx| {
+                let request = request.as_js_object();
                 let tx = *tx as u32;
                 request.set(js_string!("readyState"), js_string!("done"), false, cx)?;
                 fire(
@@ -1326,7 +1324,7 @@ fn open(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
                 check_done(cx, tx).map(|_| JsValue::undefined())
             },
             (
-                request.clone(),
+                HeapObj::from(request.clone()),
                 f64::from(tx_id),
                 old as f64,
                 version as f64,

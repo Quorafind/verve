@@ -28,7 +28,9 @@
 
 use std::path::{Path, PathBuf};
 
-use boa_engine::{Context, JsError, JsNativeError, JsResult, JsString, JsValue, js_string};
+use boa_engine::{
+    Context, JsError, JsNativeError, JsResult, JsString, JsValue, heap::HeapObj, js_string,
+};
 use oxc_allocator::{Allocator, ArenaVec};
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -706,15 +708,23 @@ fn utf8_len(first: u8) -> usize {
 /// does, that it is experimental.
 pub(crate) fn strip_function(context: &mut Context) -> JsResult<JsValue> {
     let state = object(context);
-    Ok(closure(context, "stripTypeScriptTypes", 1, call, state).into())
+    Ok(closure(
+        context,
+        "stripTypeScriptTypes",
+        1,
+        call,
+        HeapObj::from(state),
+    )
+    .into())
 }
 
 fn call(
     _: &JsValue,
     args: &[JsValue],
-    state: &boa_engine::JsObject,
+    state: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let state = state.as_js_object();
     if !state.get(js_string!("warned"), context)?.to_boolean() {
         state.set(js_string!("warned"), true, false, context)?;
         let process = crate::native::global(context, "process")?;

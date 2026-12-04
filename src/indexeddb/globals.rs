@@ -3,7 +3,9 @@
 use std::cmp::Ordering;
 
 use boa_engine::{
-    Context, JsObject, JsResult, JsValue, NativeFunction, js_string,
+    Context, JsObject, JsResult, JsValue, NativeFunction,
+    heap::HeapObj,
+    js_string,
     native_function::NativeFunctionPointer,
     object::{FunctionObjectBuilder, builtins::JsArray},
     property::{Attribute, PropertyDescriptor},
@@ -22,11 +24,15 @@ pub(super) fn install_factory_and_events(context: &mut Context) -> JsResult<()> 
     let ctor: JsObject = FunctionObjectBuilder::new(
         &realm,
         NativeFunction::from_copy_closure_with_captures(
-            |_, args, (event_ctor, prototype): &(JsObject, JsObject), cx| {
+            |_, args, (event_ctor, prototype): &(HeapObj, HeapObj), cx| {
                 let kind = arg_text(args, 0, cx)?;
                 let init = arg(args, 1);
-                let ev = event_ctor.construct(&[js_text(&kind), init.clone()], None, cx)?;
-                ev.set_prototype(Some(prototype.clone()));
+                let ev = event_ctor.as_js_object().construct(
+                    &[js_text(&kind), init.clone()],
+                    None,
+                    cx,
+                )?;
+                ev.set_prototype(Some(prototype.to_js_object()));
                 let old_v = get(&init, "oldVersion", cx)?;
                 let new_v = get(&init, "newVersion", cx)?;
                 let old_num = if old_v.is_undefined() {
@@ -43,7 +49,10 @@ pub(super) fn install_factory_and_events(context: &mut Context) -> JsResult<()> 
                 ev.set(js_string!("newVersion"), new_val, false, cx)?;
                 Ok(ev.into())
             },
-            (event_ctor.clone(), prototype.clone()),
+            (
+                HeapObj::from(event_ctor.clone()),
+                HeapObj::from(prototype.clone()),
+            ),
         ),
     )
     .name(js_string!("IDBVersionChangeEvent"))
