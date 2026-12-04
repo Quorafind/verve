@@ -8,6 +8,7 @@
 use crate::{
     Context, JsData, JsResult, JsString, JsValue,
     error::JsNativeError,
+    heap::HeapObj,
     object::{
         JsObject,
         internal_methods::{InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS},
@@ -26,7 +27,7 @@ use std::collections::VecDeque;
 struct FastState {
     obj_shape: Shape,
     obj_unique_count: u32,
-    proto: Option<JsObject>,
+    proto: Option<HeapObj>,
     proto_shape: Option<Shape>,
     proto_unique_count: u32,
     keys: Vec<JsString>,
@@ -71,7 +72,7 @@ impl FastState {
         Some(Self {
             obj_shape,
             obj_unique_count,
-            proto,
+            proto: proto.map(HeapObj::from_js_object),
             proto_shape,
             proto_unique_count,
             keys,
@@ -91,7 +92,7 @@ impl FastState {
             return false;
         }
         if let (Some(proto), Some(proto_shape)) = (&self.proto, &self.proto_shape) {
-            let Ok(proto_ref) = proto.try_borrow() else {
+            let Ok(proto_ref) = proto.as_js_object().try_borrow() else {
                 return false;
             };
             let proto_props = proto_ref.properties();
@@ -115,7 +116,7 @@ impl FastState {
 /// [spec]: https://tc39.es/ecma262/#sec-for-in-iterator-objects
 #[derive(Debug, Clone, Finalize, Trace, JsData)]
 pub(crate) struct ForInIterator {
-    object: JsObject,
+    object: HeapObj,
     fast: Option<FastState>,
     done: bool,
     visited_keys: FxHashSet<JsString>,
@@ -126,7 +127,7 @@ pub(crate) struct ForInIterator {
 impl ForInIterator {
     fn new(object: JsObject) -> Self {
         Self {
-            object,
+            object: HeapObj::from_js_object(object),
             fast: None,
             done: false,
             visited_keys: FxHashSet::default(),
@@ -188,7 +189,7 @@ impl ForInIterator {
             return Ok(None);
         }
         if let Some(ref mut fast) = iterator.fast {
-            if !fast.is_still_valid(&iterator.object) {
+            if !fast.is_still_valid(iterator.object.as_js_object()) {
                 return Err(());
             }
             return if fast.pos < fast.keys.len() {
@@ -202,7 +203,7 @@ impl ForInIterator {
             };
         }
         if !iterator.object_was_visited
-            && let Some(mut fast) = FastState::try_new(&iterator.object)
+            && let Some(mut fast) = FastState::try_new(iterator.object.as_js_object())
         {
             return if fast.pos < fast.keys.len() {
                 let key = fast.keys[fast.pos].clone();
@@ -233,7 +234,7 @@ impl ForInIterator {
 
         // Continue on fast path if active and unmodified.
         if let Some(mut fast) = iterator.fast.take() {
-            if fast.is_still_valid(&iterator.object) {
+            if fast.is_still_valid(iterator.object.as_js_object()) {
                 return if fast.pos < fast.keys.len() {
                     let key = fast.keys[fast.pos].clone();
                     fast.pos += 1;
@@ -246,7 +247,7 @@ impl ForInIterator {
             }
             iterator.deopt_fast(&fast);
         } else if !iterator.object_was_visited
-            && let Some(mut fast) = FastState::try_new(&iterator.object)
+            && let Some(mut fast) = FastState::try_new(iterator.object.as_js_object())
         {
             return if fast.pos < fast.keys.len() {
                 let key = fast.keys[fast.pos].clone();
@@ -259,7 +260,7 @@ impl ForInIterator {
             };
         }
 
-        let mut object = iterator.object.clone();
+        let mut object = iterator.object.to_js_object();
         loop {
             if !iterator.object_was_visited {
                 // Skip scanning the terminal ordinary prototype (typically `Object.prototype`)
@@ -311,7 +312,7 @@ impl ForInIterator {
                 iterator.done = true;
                 return Ok(None);
             }
-            iterator.object = object.clone();
+            iterator.object = HeapObj::from_js_object(object.clone());
             iterator.object_was_visited = false;
         }
     }

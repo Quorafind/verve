@@ -15,6 +15,7 @@ use crate::{
     builtins::{BuiltInBuilder, IntrinsicObject, iterable::create_iter_result_object, regexp},
     context::intrinsics::Intrinsics,
     error::JsNativeError,
+    heap::HeapObj,
     js_string,
     object::JsObject,
     property::Attribute,
@@ -32,7 +33,7 @@ use regexp::{RegExp, advance_string_index};
 /// [spec]: https://tc39.es/ecma262/#sec-regexp-string-iterator-objects
 #[derive(Debug, Clone, Finalize, Trace, JsData)]
 pub(crate) struct RegExpStringIterator {
-    matcher: JsObject,
+    matcher: HeapObj,
     string: JsString,
     global: bool,
     unicode: bool,
@@ -61,7 +62,7 @@ impl IntrinsicObject for RegExpStringIterator {
 impl RegExpStringIterator {
     fn new(matcher: JsObject, string: JsString, global: bool, unicode: bool) -> Self {
         Self {
-            matcher,
+            matcher: HeapObj::from_js_object(matcher),
             string,
             global,
             unicode,
@@ -136,7 +137,7 @@ impl RegExpStringIterator {
                 ));
             }
             (
-                iterator.matcher.clone(),
+                iterator.matcher.to_js_object(),
                 iterator.string.clone(),
                 iterator.global,
                 iterator.unicode,

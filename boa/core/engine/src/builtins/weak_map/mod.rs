@@ -14,6 +14,7 @@ use crate::{
         map::add_entries_from_iterable,
     },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+    heap::HeapVal,
     js_error, js_string,
     object::{ErasedVTableObject, JsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
@@ -23,7 +24,7 @@ use crate::{
 };
 use boa_gc::{Finalize, Trace};
 
-pub(crate) type NativeWeakMap = boa_gc::WeakMap<ErasedVTableObject, JsValue>;
+pub(crate) type NativeWeakMap = boa_gc::WeakMap<ErasedVTableObject, HeapVal>;
 
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct WeakMap;
@@ -197,7 +198,7 @@ impl WeakMap {
         if let Some(entry) = map.get(key.inner())
             && let Some(val) = entry.value()
         {
-            Ok(val.clone())
+            Ok(val.to_js_value())
         } else {
             Ok(JsValue::undefined())
         }
@@ -279,7 +280,10 @@ impl WeakMap {
         // ii. Return M.
         // 6. Let p be the Record { [[Key]]: key, [[Value]]: value }.
         // 7. Append p to entries.
-        map.insert(key.inner(), args.get_or_undefined(1).clone());
+        map.insert(
+            key.inner(),
+            HeapVal::from_js_value(args.get_or_undefined(1).clone()),
+        );
 
         // 8. Return M.
         Ok(this.clone())
@@ -329,14 +333,14 @@ impl WeakMap {
             && let Some(value) = existing.value()
         {
             // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
-            return Ok(value.clone());
+            return Ok(value.to_js_value());
         }
 
         // 5-6. Insert the new record with provided value and return it.
         let value = args.get_or_undefined(1).clone();
         map.borrow_mut()
             .data_mut()
-            .insert(key.inner(), value.clone());
+            .insert(key.inner(), HeapVal::from_js_value(value.clone()));
         Ok(value)
     }
 
@@ -391,7 +395,7 @@ impl WeakMap {
             && let Some(value) = existing.value()
         {
             // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
-            return Ok(value.clone());
+            return Ok(value.to_js_value());
         }
 
         // 6. Let value be ? Call(callback, undefined, « key »).
@@ -405,7 +409,7 @@ impl WeakMap {
         // 8-10. Insert or update the entry and return value.
         map.borrow_mut()
             .data_mut()
-            .insert(key_obj.inner(), value.clone());
+            .insert(key_obj.inner(), HeapVal::from_js_value(value.clone()));
         Ok(value)
     }
 }
