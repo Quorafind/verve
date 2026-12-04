@@ -1,11 +1,10 @@
 //! Flat 32-byte [`ObjectHeader`] shared by all JIT v2 JavaScript object cells.
 //!
 //! Layout (`#[repr(C)]`, 32 bytes, 8-byte aligned): `+0` heap `ShapeCell` word (`HEAP_SHAPE_BIT`),
-//! `+8` out-of-object `slots`, `+16` indexed `elements`, `+24` lazy `hash`, `+28` [`ObjectFlags`].
+//! `+8` out-of-object `slots`, `+16` indexed `elements`, `+24` lazy `hash`, `+28` `flags`
+//! (low 16 bits hold [`ObjectFlags`], high 16 bits hold transitional `ObjectGuard` borrow state).
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
-// J3-A1 foundation module wired into engine objects in J3-A2/J3-B.
-#![allow(dead_code)]
 
 use core::cell::Cell;
 use core::mem::{align_of, offset_of, size_of};
@@ -19,7 +18,15 @@ use boa_jit_abi::{
     OBJECT_HEADER_SIZE, OBJECT_SHAPE_OFFSET, OBJECT_SLOTS_OFFSET, ObjectFlags,
 };
 
+use super::shape::v2::ShapeCell;
+use super::{BorrowError, BorrowMutError};
+
 const HEADER_FLAGS_MASK: usize = CELL_ALIGN - 1;
+const LOW_FLAGS_MASK: u32 = 0x0000_FFFF;
+const BORROW_MASK: u32 = 0xFFFF_0000;
+const BORROW_SHIFT: u32 = 16;
+const BORROW_MUT: u32 = 0xFFFF;
+const BORROW_MAX_READERS: u32 = 0xFFFE;
 
 /// Leading 32-byte header embedded at offset `0` of every JIT v2 object cell.
 #[repr(C)]
@@ -40,6 +47,7 @@ const _: () = {
     assert!(offset_of!(ObjectHeader, elements) == OBJECT_ELEMENTS_OFFSET);
     assert!(offset_of!(ObjectHeader, hash) == OBJECT_HASH_OFFSET);
     assert!(offset_of!(ObjectHeader, flags) == OBJECT_FLAGS_OFFSET);
+    assert!((ObjectFlags::ALL.bits() & BORROW_MASK) == 0);
 };
 
 impl ObjectHeader {
@@ -66,6 +74,7 @@ impl ObjectHeader {
         flags: ObjectFlags,
     ) {
         debug_assert!((cell_base as usize).is_multiple_of(CELL_ALIGN));
+        debug_assert!((flags.bits() & BORROW_MASK) == 0);
         // SAFETY: `cell_base` is 8-byte aligned and covers 32 bytes at verified field offsets.
         #[allow(clippy::cast_ptr_alignment)]
         unsafe {
@@ -84,7 +93,7 @@ impl ObjectHeader {
             cell_base
                 .add(OBJECT_FLAGS_OFFSET)
                 .cast::<Cell<u32>>()
-                .write(Cell::new(flags.bits()));
+                .write(Cell::new(flags.bits() & LOW_FLAGS_MASK));
         }
     }
 
@@ -100,6 +109,11 @@ impl ObjectHeader {
     #[inline]
     pub(crate) fn set_shape(&self, owner: CellPtr, new_shape: CellPtr) {
         debug_assert_eq!(core::ptr::from_ref(self) as usize, owner.addr());
+        // SAFETY: Both `old_shape` and `new_shape` are live `ShapeCell`s on the mutator thread.
+        debug_assert!(core::ptr::eq(
+            unsafe { ShapeCell::from_cell(self.shape_ptr()) }.instance_kind,
+            unsafe { ShapeCell::from_cell(new_shape) }.instance_kind,
+        ));
         set_heap_shape(owner, new_shape);
     }
 
@@ -126,8 +140,8 @@ impl ObjectHeader {
 
     #[inline]
     #[must_use]
-    pub(crate) fn elements_raw(&self) -> RawValue {
-        self.elements.get()
+    pub(crate) fn elements_ptr(&self) -> Option<CellPtr> {
+        cell_ptr_from_raw_value(self.elements.get())
     }
 
     #[inline]
@@ -151,21 +165,114 @@ impl ObjectHeader {
         assigned
     }
 
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn raw_identity_hash(&self) -> u32 {
+        self.hash.get()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_identity_hash(&self, hash: u32) {
+        self.hash.set(hash);
+    }
+
     #[inline]
     #[must_use]
     pub(crate) fn flags(&self) -> ObjectFlags {
-        ObjectFlags::from_bits_retain(self.flags.get())
+        ObjectFlags::from_bits_retain(self.flags.get() & LOW_FLAGS_MASK)
     }
 
     #[inline]
     pub(crate) fn set_flags(&self, flags: ObjectFlags) {
-        self.flags.set(flags.bits());
+        let high = self.flags.get() & BORROW_MASK;
+        self.flags.set(high | (flags.bits() & LOW_FLAGS_MASK));
     }
 
     #[inline]
     #[must_use]
     pub(crate) fn is_extensible(&self) -> bool {
         !self.flags().contains(ObjectFlags::NOT_EXTENSIBLE)
+    }
+
+    #[inline]
+    pub(crate) fn set_extensible(&self, extensible: bool) {
+        let cur = self.flags();
+        let next = if extensible {
+            cur.difference(ObjectFlags::NOT_EXTENSIBLE)
+        } else {
+            cur.union(ObjectFlags::NOT_EXTENSIBLE)
+        };
+        self.set_flags(next);
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_immutable_proto(&self) -> bool {
+        self.flags().contains(ObjectFlags::IMMUTABLE_PROTO)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_private_elements(&self) -> bool {
+        self.flags().contains(ObjectFlags::HAS_PRIVATE_ELEMENTS)
+    }
+
+    #[inline]
+    pub(crate) fn set_has_private_elements(&self) {
+        self.set_flags(self.flags().union(ObjectFlags::HAS_PRIVATE_ELEMENTS));
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_borrowed(&self) -> bool {
+        (self.flags.get() >> BORROW_SHIFT) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_mutably_borrowed(&self) -> bool {
+        (self.flags.get() >> BORROW_SHIFT) == BORROW_MUT
+    }
+
+    #[inline]
+    pub(crate) fn try_acquire_read(&self) -> Result<(), BorrowError> {
+        let raw = self.flags.get();
+        let state = raw >> BORROW_SHIFT;
+        if state >= BORROW_MAX_READERS {
+            return Err(BorrowError);
+        }
+        self.flags
+            .set(((state + 1) << BORROW_SHIFT) | (raw & LOW_FLAGS_MASK));
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn release_read(&self) {
+        let raw = self.flags.get();
+        let state = raw >> BORROW_SHIFT;
+        debug_assert!((1..=BORROW_MAX_READERS).contains(&state));
+        self.flags
+            .set(((state - 1) << BORROW_SHIFT) | (raw & LOW_FLAGS_MASK));
+    }
+
+    #[inline]
+    pub(crate) fn try_acquire_write(&self) -> Result<(), BorrowMutError> {
+        let raw = self.flags.get();
+        if (raw >> BORROW_SHIFT) != 0 {
+            return Err(BorrowMutError);
+        }
+        self.flags
+            .set((BORROW_MUT << BORROW_SHIFT) | (raw & LOW_FLAGS_MASK));
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn release_write(&self) {
+        let raw = self.flags.get();
+        debug_assert_eq!(raw >> BORROW_SHIFT, BORROW_MUT);
+        self.flags.set(raw & LOW_FLAGS_MASK);
     }
 
     /// Traces the relocatable `slots` and `elements` slots (`shape` is traced via `HEAP_SHAPE_BIT`).

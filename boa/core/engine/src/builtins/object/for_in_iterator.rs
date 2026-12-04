@@ -12,7 +12,7 @@ use crate::{
     object::{
         JsObject,
         internal_methods::{InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS},
-        shape::Shape,
+        shape::HeapShape,
     },
     property::PropertyKey,
 };
@@ -25,10 +25,10 @@ use std::collections::VecDeque;
 /// (the common `Object.prototype` case).
 #[derive(Debug, Clone, Trace)]
 struct FastState {
-    obj_shape: Shape,
+    obj_shape: HeapShape,
     obj_unique_count: u32,
     proto: Option<HeapObj>,
-    proto_shape: Option<Shape>,
+    proto_shape: Option<HeapShape>,
     proto_unique_count: u32,
     keys: Vec<JsString>,
     pos: usize,
@@ -36,39 +36,41 @@ struct FastState {
 
 impl FastState {
     fn try_new(obj: &HeapObj) -> Option<Self> {
-        if !std::ptr::eq(obj.vtable(), &ORDINARY_INTERNAL_METHODS) {
+        if !std::ptr::eq(obj.vtable(), &raw const ORDINARY_INTERNAL_METHODS) {
             return None;
         }
         let obj_ref = obj.try_borrow().ok()?;
         let obj_props = obj_ref.properties();
-        if !obj_props.indexed_properties.is_empty() {
+        if !obj_props.indexed_properties_is_empty() {
             return None;
         }
-        let obj_shape = obj_props.shape.clone();
-        let obj_unique_count = obj_shape.unique_property_count();
-        let proto = obj_shape.prototype();
+        let obj_shape_view = obj_props.shape();
+        let obj_shape = obj_shape_view.to_heap_shape();
+        let obj_unique_count = obj_shape_view.unique_property_count();
+        let proto = obj_shape_view.prototype();
 
         let (proto_shape, proto_unique_count) = if let Some(ref proto_obj) = proto {
-            if !std::ptr::eq(proto_obj.vtable(), &ORDINARY_INTERNAL_METHODS) {
+            if !std::ptr::eq(proto_obj.vtable(), &raw const ORDINARY_INTERNAL_METHODS) {
                 return None;
             }
             let proto_ref = proto_obj.try_borrow().ok()?;
             let proto_props = proto_ref.properties();
-            if proto_props.shape.prototype().is_some()
-                || !proto_props.indexed_properties.is_empty()
-                || proto_props.shape.has_enumerable_string_key()
+            let proto_sv = proto_props.shape();
+            if proto_sv.prototype().is_some()
+                || !proto_props.indexed_properties_is_empty()
+                || proto_sv.has_enumerable_string_key()
             {
                 return None;
             }
-            let ps = proto_props.shape.clone();
-            let pc = ps.unique_property_count();
+            let ps = proto_sv.to_heap_shape();
+            let pc = proto_sv.unique_property_count();
             (Some(ps), pc)
         } else {
             (None, 0)
         };
 
         let mut keys = Vec::new();
-        obj_shape.collect_enumerable_string_keys(&mut keys);
+        obj_shape_view.collect_enumerable_string_keys(&mut keys);
         Some(Self {
             obj_shape,
             obj_unique_count,
@@ -85,9 +87,10 @@ impl FastState {
             return false;
         };
         let obj_props = obj_ref.properties();
-        if !obj_props.indexed_properties.is_empty()
-            || !obj_props.shape.same_identity(&self.obj_shape)
-            || obj_props.shape.unique_property_count() != self.obj_unique_count
+        let obj_sv = obj_props.shape();
+        if !obj_props.indexed_properties_is_empty()
+            || !obj_sv.same_heap_shape(&self.obj_shape)
+            || obj_sv.unique_property_count() != self.obj_unique_count
         {
             return false;
         }
@@ -96,9 +99,10 @@ impl FastState {
                 return false;
             };
             let proto_props = proto_ref.properties();
-            if !proto_props.indexed_properties.is_empty()
-                || !proto_props.shape.same_identity(proto_shape)
-                || proto_props.shape.unique_property_count() != self.proto_unique_count
+            let proto_sv = proto_props.shape();
+            if !proto_props.indexed_properties_is_empty()
+                || !proto_sv.same_heap_shape(proto_shape)
+                || proto_sv.unique_property_count() != self.proto_unique_count
             {
                 return false;
             }
@@ -159,8 +163,20 @@ impl ForInIterator {
     /// Transitions an invalidated [`FastState`] into the exact equivalent slow-path state.
     fn deopt_fast(&mut self, fast: &FastState) {
         let next_key = fast.keys.get(fast.pos);
+        let shape_keys = fast.obj_shape.keys();
+        if shape_keys.is_empty() && !fast.keys.is_empty() {
+            // Detached old dictionary shape: preserve visited/remaining boundary from cached keys.
+            for key in &fast.keys[..fast.pos] {
+                self.visited_keys.insert(key.clone());
+            }
+            for key in &fast.keys[fast.pos..] {
+                self.remaining_keys.push_back(key.clone());
+            }
+            self.object_was_visited = true;
+            return;
+        }
         let mut reached_remaining = false;
-        for key in fast.obj_shape.keys() {
+        for key in shape_keys {
             let PropertyKey::String(name) = key else {
                 continue;
             };
@@ -265,13 +281,15 @@ impl ForInIterator {
             if !iterator.object_was_visited {
                 // Skip scanning the terminal ordinary prototype (typically `Object.prototype`)
                 // when it has no indexed properties and no enumerable string keys.
-                let skip_terminal = std::ptr::eq(object.vtable(), &ORDINARY_INTERNAL_METHODS)
-                    && object.try_borrow().is_ok_and(|obj_ref| {
-                        let props = obj_ref.properties();
-                        props.shape.prototype().is_none()
-                            && props.indexed_properties.is_empty()
-                            && !props.shape.has_enumerable_string_key()
-                    });
+                let skip_terminal =
+                    std::ptr::eq(object.vtable(), &raw const ORDINARY_INTERNAL_METHODS)
+                        && object.try_borrow().is_ok_and(|obj_ref| {
+                            let props = obj_ref.properties();
+                            let sv = props.shape();
+                            sv.prototype().is_none()
+                                && props.indexed_properties_is_empty()
+                                && !sv.has_enumerable_string_key()
+                        });
                 if skip_terminal {
                     iterator.done = true;
                     return Ok(None);

@@ -6,7 +6,8 @@ use crate::{
     object::{
         JsData,
         internal_methods::{
-            CallValue, InternalMethodCallContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+            CallValue, InternalMethodCallContext, InternalObjectMethods,
+            ORDINARY_INTERNAL_METHODS_BASE,
         },
     },
 };
@@ -24,12 +25,12 @@ impl JsData for BoundFunction {
         static CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
             __call__: bound_function_exotic_call,
             __construct__: bound_function_exotic_construct,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         static FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
             __call__: bound_function_exotic_call,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         if self.target_function.is_constructor() {

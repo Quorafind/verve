@@ -1,11 +1,9 @@
 use crate::{
-    JsObject, JsString, JsValue, NativeFunction,
-    heap::HeapVal,
-    js_string,
+    JsObject, JsString, JsValue, NativeFunction, js_string,
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
-        CONSTRUCTOR, FunctionBinding, JsFunction, JsPrototype, ObjectStorage, PROTOTYPE,
-        shape::{property_table::PropertyTableInner, slot::SlotAttributes},
+        CONSTRUCTOR, FunctionBinding, JsFunction, JsPrototype, PROTOTYPE,
+        guard::PendingPropertyValue, shape::slot::SlotAttributes,
     },
     property::{Attribute, PropertyDescriptor, PropertyKey},
     realm::Realm,
@@ -173,14 +171,12 @@ pub(crate) struct BuiltInConstructorWithPrototype<'ctx, 'heap> {
     name: JsString,
     length: usize,
 
-    constructor_property_table: PropertyTableInner,
-    constructor_storage: ObjectStorage,
+    constructor_entries: Vec<(PropertyKey, SlotAttributes, PendingPropertyValue)>,
     constructor: JsObject,
     #[cfg(debug_assertions)]
     constructor_storage_slots_expected: usize,
 
-    prototype_property_table: PropertyTableInner,
-    prototype_storage: ObjectStorage,
+    prototype_entries: Vec<(PropertyKey, SlotAttributes, PendingPropertyValue)>,
     prototype: JsObject,
     #[cfg(debug_assertions)]
     prototype_storage_slots_expected: usize,
@@ -238,16 +234,15 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
 
         debug_assert!(
             !self
-                .constructor_property_table
-                .map
-                .contains_key(&binding.binding)
+                .constructor_entries
+                .iter()
+                .any(|(k, _, _)| k == &binding.binding)
         );
-        self.constructor_property_table.insert(
+        self.constructor_entries.push((
             binding.binding,
             SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE,
-        );
-        self.constructor_storage
-            .push(HeapVal::from_js_value(function.into()));
+            PendingPropertyValue::Data(function.into()),
+        ));
         self
     }
 
@@ -259,11 +254,12 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
     {
         let key = key.into();
 
-        debug_assert!(!self.constructor_property_table.map.contains_key(&key));
-        self.constructor_property_table
-            .insert(key, SlotAttributes::from_bits_truncate(attribute.bits()));
-        self.constructor_storage
-            .push(HeapVal::from_js_value(value.into()));
+        debug_assert!(!self.constructor_entries.iter().any(|(k, _, _)| k == &key));
+        self.constructor_entries.push((
+            key,
+            SlotAttributes::from_bits_truncate(attribute.bits()),
+            PendingPropertyValue::Data(value.into()),
+        ));
         self
     }
 
@@ -285,12 +281,15 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
 
         let key = key.into();
 
-        debug_assert!(!self.constructor_property_table.map.contains_key(&key));
-        self.constructor_property_table.insert(key, attributes);
-        self.constructor_storage.extend([
-            HeapVal::from_js_value(get.map(JsValue::new).unwrap_or_default()),
-            HeapVal::from_js_value(set.map(JsValue::new).unwrap_or_default()),
-        ]);
+        debug_assert!(!self.constructor_entries.iter().any(|(k, _, _)| k == &key));
+        self.constructor_entries.push((
+            key,
+            attributes,
+            PendingPropertyValue::Accessor {
+                get: get.map(JsValue::new).unwrap_or_default(),
+                set: set.map(JsValue::new).unwrap_or_default(),
+            },
+        ));
         self
     }
 
@@ -320,16 +319,15 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
 
         debug_assert!(
             !self
-                .prototype_property_table
-                .map
-                .contains_key(&binding.binding)
+                .prototype_entries
+                .iter()
+                .any(|(k, _, _)| k == &binding.binding)
         );
-        self.prototype_property_table.insert(
+        self.prototype_entries.push((
             binding.binding,
             SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE,
-        );
-        self.prototype_storage
-            .push(HeapVal::from_js_value(function.into()));
+            PendingPropertyValue::Data(function.into()),
+        ));
         self
     }
 
@@ -341,11 +339,12 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
     {
         let key = key.into();
 
-        debug_assert!(!self.prototype_property_table.map.contains_key(&key));
-        self.prototype_property_table
-            .insert(key, SlotAttributes::from_bits_truncate(attribute.bits()));
-        self.prototype_storage
-            .push(HeapVal::from_js_value(value.into()));
+        debug_assert!(!self.prototype_entries.iter().any(|(k, _, _)| k == &key));
+        self.prototype_entries.push((
+            key,
+            SlotAttributes::from_bits_truncate(attribute.bits()),
+            PendingPropertyValue::Data(value.into()),
+        ));
         self
     }
 
@@ -367,12 +366,15 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
 
         let key = key.into();
 
-        debug_assert!(!self.prototype_property_table.map.contains_key(&key));
-        self.prototype_property_table.insert(key, attributes);
-        self.prototype_storage.extend([
-            HeapVal::from_js_value(get.map(JsValue::new).unwrap_or_default()),
-            HeapVal::from_js_value(set.map(JsValue::new).unwrap_or_default()),
-        ]);
+        debug_assert!(!self.prototype_entries.iter().any(|(k, _, _)| k == &key));
+        self.prototype_entries.push((
+            key,
+            attributes,
+            PendingPropertyValue::Accessor {
+                get: get.map(JsValue::new).unwrap_or_default(),
+                set: set.map(JsValue::new).unwrap_or_default(),
+            },
+        ));
         self
     }
 
@@ -405,67 +407,35 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
         self = self.property(CONSTRUCTOR, object, attributes);
         #[cfg(debug_assertions)]
         assert!(
-            self.prototype_storage.len()
+            self.prototype_entries.len()
                 <= self.prototype_storage_slots_expected + Self::OWN_PROTOTYPE_STORAGE_SLOTS,
             "expected to allocate at most {} prototype storage slots, got {}. \
                 constant {}::PROTOTYPE_STORAGE_SLOTS may need to be adjusted",
             self.prototype_storage_slots_expected,
-            self.prototype_storage.len() - Self::OWN_PROTOTYPE_STORAGE_SLOTS,
+            self.prototype_entries.len() - Self::OWN_PROTOTYPE_STORAGE_SLOTS,
             self.name.display_escaped(),
         );
 
         #[cfg(debug_assertions)]
         assert!(
-            self.constructor_storage.len()
+            self.constructor_entries.len()
                 <= self.constructor_storage_slots_expected + Self::OWN_CONSTRUCTOR_STORAGE_SLOTS,
             "expected to allocate at most {} constructor storage slots, got {}. \
             constant {}::CONSTRUCTOR_STORAGE_SLOTS may need to be adjusted",
             self.constructor_storage_slots_expected,
-            self.constructor_storage.len() - Self::OWN_CONSTRUCTOR_STORAGE_SLOTS,
+            self.constructor_entries.len() - Self::OWN_CONSTRUCTOR_STORAGE_SLOTS,
             self.name.display_escaped(),
         );
 
         {
+            let inherits = self.inherits.take();
+            let entries = std::mem::take(&mut self.prototype_entries);
             let mut prototype = self.prototype.borrow_mut();
-            prototype
-                .properties_mut()
-                .shape
-                .as_unique()
-                .expect("The object should have a unique shape")
-                .override_internal(self.prototype_property_table, self.inherits);
-
-            let prototype_old_storage = std::mem::replace(
-                &mut prototype.properties_mut().storage,
-                self.prototype_storage,
-            );
-
-            debug_assert_eq!(prototype_old_storage.len(), 0);
+            debug_assert_eq!(prototype.properties().slot_count(), 0);
+            prototype.init_unique_properties_in(&inherits, entries, self.heap);
         }
 
-        {
-            let mut function = self
-                .constructor
-                .downcast_mut::<NativeFunctionObject>()
-                .expect("Builtin must be a function object");
-            function.f = NativeFunction::from_fn_ptr(self.function);
-            function.constructor = Some(ConstructorKind::Base);
-            function.realm = Some(self.realm.clone());
-        }
-
-        let mut object = self.constructor.borrow_mut();
-        object
-            .properties_mut()
-            .shape
-            .as_unique()
-            .expect("The object should have a unique shape")
-            .override_internal(self.constructor_property_table, self.__proto__);
-
-        let object_old_storage = std::mem::replace(
-            &mut object.properties_mut().storage,
-            self.constructor_storage,
-        );
-
-        debug_assert_eq!(object_old_storage.len(), 0);
+        self.install_constructor_fn();
     }
 
     pub(crate) fn build_without_prototype(mut self) {
@@ -473,7 +443,10 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
         let name = self.name.clone();
         self = self.static_property(js_string!("length"), length, Attribute::CONFIGURABLE);
         self = self.static_property(js_string!("name"), name, Attribute::CONFIGURABLE);
+        self.install_constructor_fn();
+    }
 
+    fn install_constructor_fn(self) {
         {
             let mut function = self
                 .constructor
@@ -483,21 +456,9 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
             function.constructor = Some(ConstructorKind::Base);
             function.realm = Some(self.realm.clone());
         }
-
         let mut object = self.constructor.borrow_mut();
-        object
-            .properties_mut()
-            .shape
-            .as_unique()
-            .expect("The object should have a unique shape")
-            .override_internal(self.constructor_property_table, self.__proto__);
-
-        let object_old_storage = std::mem::replace(
-            &mut object.properties_mut().storage,
-            self.constructor_storage,
-        );
-
-        debug_assert_eq!(object_old_storage.len(), 0);
+        debug_assert_eq!(object.properties().slot_count(), 0);
+        object.init_unique_properties_in(&self.__proto__, self.constructor_entries, self.heap);
     }
 }
 
@@ -616,22 +577,14 @@ impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, Callable<Constructor>> {
             function: SC::constructor,
             name: js_string!(SC::NAME),
             length: SC::CONSTRUCTOR_ARGUMENTS,
-            constructor_property_table: PropertyTableInner::with_capacity(
-                SC::CONSTRUCTOR_STORAGE_SLOTS
-                    + BuiltInConstructorWithPrototype::OWN_CONSTRUCTOR_STORAGE_SLOTS,
-            ),
-            constructor_storage: Vec::with_capacity(
+            constructor_entries: Vec::with_capacity(
                 SC::CONSTRUCTOR_STORAGE_SLOTS
                     + BuiltInConstructorWithPrototype::OWN_CONSTRUCTOR_STORAGE_SLOTS,
             ),
             constructor: constructor.constructor(),
             #[cfg(debug_assertions)]
             constructor_storage_slots_expected: SC::CONSTRUCTOR_STORAGE_SLOTS,
-            prototype_property_table: PropertyTableInner::with_capacity(
-                SC::PROTOTYPE_STORAGE_SLOTS
-                    + BuiltInConstructorWithPrototype::OWN_PROTOTYPE_STORAGE_SLOTS,
-            ),
-            prototype_storage: Vec::with_capacity(
+            prototype_entries: Vec::with_capacity(
                 SC::PROTOTYPE_STORAGE_SLOTS
                     + BuiltInConstructorWithPrototype::OWN_PROTOTYPE_STORAGE_SLOTS,
             ),

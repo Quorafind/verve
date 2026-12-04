@@ -257,7 +257,7 @@ impl<T: NativeObject> JsClass<T> {
     /// during the construction of the `JsClass` instance.
     #[must_use]
     pub fn borrow(&self) -> Ref<'_, T> {
-        Ref::map(self.inner.borrow(), |obj| obj.data())
+        self.inner.borrow_data()
     }
 
     /// Borrow a mutable reference to the class instance of type `T`.
@@ -267,7 +267,7 @@ impl<T: NativeObject> JsClass<T> {
     /// Panics if the object is currently mutably borrowed.
     #[must_use]
     pub fn borrow_mut(&self) -> RefMut<'_, T> {
-        RefMut::map(self.inner.borrow_mut(), |obj| obj.data_mut())
+        self.inner.borrow_data_mut()
     }
 }
 

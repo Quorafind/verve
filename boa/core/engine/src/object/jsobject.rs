@@ -2,10 +2,19 @@
 //!
 //! The `JsObject` is a garbage collected Object.
 
+#[cfg(feature = "jit")]
+use super::cell::cell_try_downcast_mut as raw_cell_try_downcast_mut;
 use super::{
-    JsPrototype, NativeObject, Object, ObjectData, PrivateName, PropertyMap,
+    JsPrototype, NativeObject, ObjectGuard, ObjectGuardMut, PrivateName,
+    cell::{
+        alloc_native_cell_in, alloc_ordinary_cell_in, cell_downcast_mut as raw_cell_downcast_mut,
+        cell_downcast_ref as raw_cell_downcast_ref, cell_header, cell_is as raw_cell_is,
+        cell_try_downcast_ref as raw_cell_try_downcast_ref, cell_type_name,
+        cell_vtable as raw_cell_vtable,
+    },
+    guard::GuardCell,
     internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS},
-    shape::RootShape,
+    shape::{RootShape, v2::ShapeCell},
 };
 use crate::{
     Context, JsData, JsResult, JsString, JsSymbol, JsValue,
@@ -16,7 +25,6 @@ use crate::{
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
-    heap::HeapRefCell,
     js_error, js_string,
     property::{PropertyDescriptor, PropertyKey},
     value::PreferredType,
@@ -24,10 +32,12 @@ use crate::{
 #[cfg(not(feature = "jsvalue-enum"))]
 use boa_heap::GlobalSlot;
 use boa_heap::{
-    CellPtr, RawGlobalSlot, RawWeakSlot, Trace, cell_payload_prefix_ref, clone_raw_global,
-    clone_raw_weak, drop_raw_global, drop_raw_weak, managed_payload_ref, raw_global_cell_ptr,
-    raw_global_equals, raw_global_from_cell, raw_weak_cell_ptr, raw_weak_from_cell,
+    CellPtr, RawGlobalSlot, RawWeakSlot, Trace, clone_raw_global, clone_raw_weak, drop_raw_global,
+    drop_raw_weak, managed_payload_ref, raw_global_cell_ptr, raw_global_equals,
+    raw_global_from_cell, raw_weak_cell_ptr, raw_weak_from_cell,
 };
+use boa_jit_abi::ObjectFlags;
+use core::any::TypeId;
 use core::ptr::fn_addr_eq;
 use std::collections::HashSet;
 use std::{
@@ -40,7 +50,6 @@ use std::{
     mem::ManuallyDrop,
     result::Result as StdResult,
 };
-use thin_vec::ThinVec;
 
 #[cfg(not(feature = "jsvalue-enum"))]
 use std::ptr::NonNull;
@@ -50,18 +59,6 @@ pub type Ref<'a, T> = std::cell::Ref<'a, T>;
 
 /// A wrapper type for a mutably borrowed type T.
 pub type RefMut<'a, T> = std::cell::RefMut<'a, T>;
-
-pub(crate) type ErasedVTableObject = VTableObject<ErasedObjectData>;
-
-/// Where an object's vtable and its `GcRefCell<Object>` are in a [`VTableObject`], for the JIT.
-#[cfg(feature = "jit")]
-pub(crate) const VTABLE_OBJECT_OFFSETS: (usize, usize) = (
-    std::mem::offset_of!(ErasedVTableObject, vtable),
-    std::mem::offset_of!(ErasedVTableObject, object),
-);
-
-/// An `Object` with inner data set to `ErasedObjectData`.
-pub type ErasedObject = Object<ErasedObjectData>;
 
 /// A erased object data type that must never be used directly.
 #[derive(Debug, Copy, Clone, Trace)]
@@ -121,21 +118,21 @@ pub(crate) fn fallback_heap_allocated_bytes() -> usize {
     FALLBACK_HEAP.with(|heap| heap.borrow().stats().allocated_bytes)
 }
 
-/// Allocates a [`VTableObject<T>`] cell inside `heap` and returns a rooted [`JsObject<T>`].
-fn alloc_vtable_object<T: NativeObject>(
-    vtable: &'static InternalObjectMethods,
-    object: Object<T>,
+/// Allocates either a 64B `OrdinaryObjectCell` (when `T == OrdinaryObject`) or a 56B
+/// non-generic `NativeObjectCell` in `heap` and returns a rooted [`JsObject<T>`].
+fn alloc_object_in<T: NativeObject>(
+    shape: CellPtr,
+    flags: ObjectFlags,
+    data: T,
     heap: &mut boa_heap::Heap,
 ) -> JsObject<T> {
-    let cell = heap.alloc_managed_raw(VTableObject {
-        vtable,
-        identity_hash: Cell::new(0),
-        object: HeapRefCell::new(object),
-    });
-    JsObject {
-        slot: raw_global_from_cell(cell),
-        _marker: PhantomData,
-    }
+    let cell = if TypeId::of::<T>() == TypeId::of::<OrdinaryObject>() {
+        alloc_ordinary_cell_in(shape, flags, heap)
+    } else {
+        let vtable = data.internal_methods();
+        alloc_native_cell_in(shape, flags, vtable, data, heap)
+    };
+    cell_to_js_object(cell)
 }
 
 /// Generates the next non-zero 32-bit object identity hash on the current thread.
@@ -153,22 +150,6 @@ pub(super) fn next_identity_hash() -> u32 {
         state.set(x);
         x
     })
-}
-
-/// An `Object` that has an additional `vtable` with its internal methods and a lazily
-/// initialized, move-stable 32-bit identity hash.
-// We have to skip implementing `Debug` for this because not using the
-// implementation of `Debug` for `JsObject` could easily cause stack overflows,
-// so we have to force our users to debug the `JsObject` instead.
-#[allow(missing_debug_implementations)]
-#[repr(C)]
-#[derive(Trace)]
-pub(crate) struct VTableObject<T: NativeObject + ?Sized> {
-    #[boa_heap(ignore)]
-    vtable: &'static InternalObjectMethods,
-    #[boa_heap(ignore)]
-    identity_hash: Cell<u32>,
-    object: HeapRefCell<Object<T>>,
 }
 
 impl JsObject {
@@ -211,13 +192,15 @@ impl JsObject {
         Self::with_object_proto(intrinsics)
     }
 
-    /// Creates a new `JsObject` in `heap` from its inner object and its vtable.
-    pub(crate) fn from_object_and_vtable_in<T: NativeObject>(
-        object: Object<T>,
-        vtable: &'static InternalObjectMethods,
-        heap: &mut boa_heap::Heap,
-    ) -> Self {
-        alloc_vtable_object(vtable, object, heap).upcast()
+    /// Creates a new ordinary object in `heap` with an immutable `null` prototype (`Object.prototype`).
+    #[must_use]
+    pub(crate) fn with_immutable_proto_in(heap: &mut boa_heap::Heap) -> Self {
+        let shape = ShapeCell::unique_ordinary_in(None, heap);
+        cell_to_js_object(alloc_ordinary_cell_in(
+            shape,
+            ObjectFlags::IMMUTABLE_PROTO,
+            heap,
+        ))
     }
 
     /// Creates a new ordinary object with its prototype set to the `Object` prototype.
@@ -332,14 +315,7 @@ impl JsObject {
         data: T,
         heap: &mut boa_heap::Heap,
     ) -> Self {
-        let internal_methods = data.internal_methods();
-        let object = Object {
-            data: ObjectData::new(data),
-            properties: PropertyMap::from_prototype_unique_shape_in(prototype.into(), heap),
-            extensible: true,
-            private_elements: ThinVec::new(),
-        };
-        alloc_vtable_object(internal_methods, object, heap).upcast()
+        JsObject::new_unique_in(prototype, data, heap).upcast()
     }
 
     /// Creates a new typed object in `heap` using a shared shape rooted at `root_shape`.
@@ -353,18 +329,7 @@ impl JsObject {
         data: T,
         heap: &mut boa_heap::Heap,
     ) -> JsObject<T> {
-        let internal_methods = data.internal_methods();
-        let object = Object {
-            data: ObjectData::new(data),
-            properties: PropertyMap::from_prototype_with_shared_shape_in(
-                root_shape,
-                prototype.into(),
-                heap,
-            ),
-            extensible: true,
-            private_elements: ThinVec::new(),
-        };
-        alloc_vtable_object(internal_methods, object, heap)
+        JsObject::new_in(root_shape, prototype, data, heap)
     }
 
     /// Downcasts the object's inner data if the object is of type `T`.
@@ -741,7 +706,7 @@ impl JsObject {
         // a recursive structure
         // We can follow v8 & SpiderMonkey's lead and return a default value for the hint in this situation
         // (see https://repl.it/repls/IvoryCircularCertification#index.js)
-        let recursion_limiter = RecursionLimiter::new(self.as_ref());
+        let recursion_limiter = RecursionLimiter::from_addr(self.cell_ptr().addr());
         if recursion_limiter.live {
             // we're in a recursive object, bail
             return Ok(match hint {
@@ -885,10 +850,10 @@ Cannot both specify accessors and a value or writable attribute",
         let mut obj = Some(self.clone());
 
         while let Some(o) = obj {
-            if let Some(v) = o.borrow().properties.get(key) {
+            if let Some(v) = o.borrow().properties().get(key) {
                 return Some(v);
             }
-            obj = o.borrow().prototype().clone();
+            obj = o.borrow().prototype();
         }
         None
     }
@@ -929,13 +894,13 @@ impl<T: NativeObject> JsObject<T> {
     #[inline]
     #[must_use]
     #[track_caller]
-    pub fn borrow(&self) -> Ref<'_, Object<T>> {
+    pub fn borrow(&self) -> ObjectGuard<'_, T> {
         self.try_borrow().expect("Object already mutably borrowed")
     }
 
     /// Mutably borrows the Object.
     ///
-    /// The borrow lasts until the returned `RefMut` exits scope.
+    /// The borrow lasts until the returned [`ObjectGuardMut`] exits scope.
     /// The object cannot be borrowed while this borrow is active.
     ///
     /// # Panics
@@ -959,13 +924,29 @@ impl<T: NativeObject> JsObject<T> {
     #[inline]
     #[must_use]
     #[track_caller]
-    pub fn borrow_mut(&self) -> RefMut<'_, Object<T>> {
+    pub fn borrow_mut(&self) -> ObjectGuardMut<'_, T> {
         self.try_borrow_mut().expect("Object already borrowed")
+    }
+
+    /// Immutably borrows the typed inner payload `T` directly as a [`Ref`].
+    #[inline]
+    #[must_use]
+    #[track_caller]
+    pub fn borrow_data(&self) -> Ref<'_, T> {
+        raw_cell_downcast_ref::<T>(self.cell_ptr()).expect("typed JsObject<T> payload mismatch")
+    }
+
+    /// Mutably borrows the typed inner payload `T` directly as a [`RefMut`].
+    #[inline]
+    #[must_use]
+    #[track_caller]
+    pub fn borrow_data_mut(&self) -> RefMut<'_, T> {
+        raw_cell_downcast_mut::<T>(self.cell_ptr()).expect("typed JsObject<T> payload mismatch")
     }
 
     /// Immutably borrows the `Object`, returning an error if the value is currently mutably borrowed.
     ///
-    /// The borrow lasts until the returned `GcCellRef` exits scope.
+    /// The borrow lasts until the returned [`ObjectGuard`] exits scope.
     /// Multiple immutable borrows can be taken out at the same time.
     ///
     /// This is the non-panicking variant of [`borrow`](#method.borrow).
@@ -982,13 +963,13 @@ impl<T: NativeObject> JsObject<T> {
     /// assert!(result.is_ok());
     /// ```
     #[inline]
-    pub fn try_borrow(&self) -> StdResult<Ref<'_, Object<T>>, BorrowError> {
-        self.vtable_object().object.try_borrow()
+    pub fn try_borrow(&self) -> StdResult<ObjectGuard<'_, T>, BorrowError> {
+        ObjectGuard::try_new(GuardCell::Global(self.slot))
     }
 
     /// Mutably borrows the object, returning an error if the value is currently borrowed.
     ///
-    /// The borrow lasts until the returned `RefMut` exits scope.
+    /// The borrow lasts until the returned [`ObjectGuardMut`] exits scope.
     /// The object cannot be borrowed while this borrow is active.
     ///
     /// This is the non-panicking variant of [`borrow_mut`](#method.borrow_mut).
@@ -1005,11 +986,8 @@ impl<T: NativeObject> JsObject<T> {
     /// assert!(result.is_ok());
     /// ```
     #[inline]
-    pub fn try_borrow_mut(&self) -> StdResult<RefMut<'_, Object<T>>, BorrowMutError> {
-        let cell = self.cell_ptr();
-        let guard = cell_vtable_object::<T>(cell).object.try_borrow_mut()?;
-        boa_heap::mark_dirty_cell(cell);
-        Ok(guard)
+    pub fn try_borrow_mut(&self) -> StdResult<ObjectGuardMut<'_, T>, BorrowMutError> {
+        ObjectGuardMut::try_new(GuardCell::Global(self.slot))
     }
 
     /// Checks if the garbage collected memory is the same.
@@ -1066,7 +1044,7 @@ impl<T: NativeObject> JsObject<T> {
     ///
     /// Panics if the object is currently mutably borrowed.
     pub(crate) fn extensible(&self) -> bool {
-        self.borrow().extensible
+        self.borrow().extensible()
     }
 
     /// Set the prototype of the object.
@@ -1140,14 +1118,12 @@ impl<T: NativeObject> JsObject<T> {
         raw_global_cell_ptr(self.slot).expect("live JsObject must reference a valid heap cell")
     }
 
+    /// Returns the current heap cell address of this object (diagnostic use only; may change after
+    /// moving GC).
     #[inline]
-    fn vtable_object(&self) -> &VTableObject<T> {
-        let cell = self.cell_ptr();
-        // SAFETY: `self.slot` roots a live `ManagedCell<VTableObject<U>>` for some
-        // `U: NativeObject` whose leading `#[repr(C)]` prefix matches `VTableObject<T>` (either
-        // `T == U` or `T == ErasedObjectData` with `size_of::<ErasedObjectData>() == 0`); no GC
-        // runs while `&self` is borrowed.
-        unsafe { cell_payload_prefix_ref::<VTableObject<T>>(cell) }
+    #[must_use]
+    pub fn addr(&self) -> usize {
+        self.cell_ptr().addr()
     }
 
     /// It determines if Object is a callable function with a `[[Call]]` internal method.
@@ -1178,7 +1154,7 @@ impl<T: NativeObject> JsObject<T> {
     }
 
     pub(crate) fn vtable(&self) -> &'static InternalObjectMethods {
-        self.vtable_object().vtable
+        raw_cell_vtable(self.cell_ptr())
     }
 
     /// A reference to this object that does not keep it alive: what a host keeps beside an
@@ -1208,14 +1184,14 @@ impl<T: NativeObject> JsObject<T> {
     #[inline]
     #[must_use]
     pub(crate) fn raw_identity_hash(&self) -> u32 {
-        self.vtable_object().identity_hash.get()
+        cell_header(self.cell_ptr()).raw_identity_hash()
     }
 
     /// Overrides the stored identity hash in tests to deterministically exercise 32-bit collisions.
     #[cfg(test)]
     #[inline]
     pub(crate) fn set_identity_hash_for_test(&self, hash: u32) {
-        self.vtable_object().identity_hash.set(hash);
+        cell_header(self.cell_ptr()).set_identity_hash(hash);
     }
 
     /// Create a new private name with a move-stable identifier bound to this object.
@@ -1258,18 +1234,14 @@ impl<T: NativeObject> JsObject<T> {
         data: T,
         heap: &mut boa_heap::Heap,
     ) -> Self {
-        let internal_methods = data.internal_methods();
-        let object = Object {
-            data: ObjectData::new(data),
-            properties: PropertyMap::from_prototype_with_shared_shape_in(
-                root_shape,
-                prototype.into(),
-                heap,
-            ),
-            extensible: true,
-            private_elements: ThinVec::new(),
-        };
-        alloc_vtable_object(internal_methods, object, heap)
+        let base_shape = root_shape.for_type::<T>().cell_ptr();
+        if !heap.is_live(base_shape) {
+            return Self::new_unique_in(prototype, data, heap);
+        }
+        let prototype = prototype.into();
+        let proto_ptr = prototype.as_ref().map(JsObject::cell_ptr);
+        let shape = ShapeCell::transition_change_prototype_in(base_shape, proto_ptr, heap);
+        alloc_object_in(shape, ObjectFlags::EMPTY, data, heap)
     }
 
     /// Creates a new `JsObject` from prototype, and data.
@@ -1299,14 +1271,14 @@ impl<T: NativeObject> JsObject<T> {
         data: T,
         heap: &mut boa_heap::Heap,
     ) -> Self {
-        let internal_methods = data.internal_methods();
-        let object = Object {
-            data: ObjectData::new(data),
-            properties: PropertyMap::from_prototype_unique_shape_in(prototype.into(), heap),
-            extensible: true,
-            private_elements: ThinVec::new(),
+        let prototype = prototype.into();
+        let proto_ptr = prototype.as_ref().map(JsObject::cell_ptr);
+        let shape = if TypeId::of::<T>() == TypeId::of::<OrdinaryObject>() {
+            ShapeCell::unique_ordinary_in(proto_ptr, heap)
+        } else {
+            ShapeCell::unique_native_in(proto_ptr, heap)
         };
-        alloc_vtable_object(internal_methods, object, heap)
+        alloc_object_in(shape, ObjectFlags::EMPTY, data, heap)
     }
 
     /// Upcasts this object's inner data from a specific type `T` to an erased type
@@ -1331,13 +1303,6 @@ impl<T: NativeObject> JsObject<T> {
             slot: this.slot,
             _marker: PhantomData,
         }
-    }
-}
-
-impl<T: NativeObject> AsRef<RefCell<Object<T>>> for JsObject<T> {
-    #[inline]
-    fn as_ref(&self) -> &RefCell<Object<T>> {
-        self.vtable_object().object.as_ref_cell()
     }
 }
 
@@ -1491,7 +1456,12 @@ impl RecursionLimiter {
     /// by the hashset.
     pub fn new<T: ?Sized>(o: &T) -> Self {
         let ptr: *const _ = o;
-        let ptr = ptr.cast::<()>() as usize;
+        Self::from_addr(ptr.cast::<()>() as usize)
+    }
+
+    /// Tracks recursion using a raw object cell address.
+    #[must_use]
+    pub(crate) fn from_addr(ptr: usize) -> Self {
         let (top_level, visited, live) = SEEN.with(|hm| {
             let mut hm = hm.borrow_mut();
             let top_level = hm.is_empty();
@@ -1515,19 +1485,12 @@ impl RecursionLimiter {
 
 impl<T: NativeObject> Debug for JsObject<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let limiter = RecursionLimiter::new(self.as_ref());
+        let addr = self.cell_ptr().addr();
+        let limiter = RecursionLimiter::from_addr(addr);
 
-        // Typically, using `!limiter.live` would be good enough here.
-        // However, the JS object hierarchy involves quite a bit of repetition, and the sheer amount of data makes
-        // understanding the Debug output impossible; limiting the usefulness of it.
-        //
-        // Instead, we check if the object has appeared before in the entire graph. This means that objects will appear
-        // at most once, hopefully making things a bit clearer.
         if !limiter.visited && !limiter.live {
-            let ptr: *const _ = self.as_ref();
-            let ptr = ptr.cast::<()>();
             let obj = self.borrow();
-            let kind = obj.data().type_name_of_value();
+            let kind = cell_type_name(self.cell_ptr());
             if self.is_callable() {
                 let name_prop = obj
                     .properties()
@@ -1540,17 +1503,17 @@ impl<T: NativeObject> Debug for JsObject<T> {
                         .unwrap_or_default(),
                 };
 
-                return f.write_fmt(format_args!("({:?}) {:?} 0x{:X}", kind, name, ptr as usize));
+                return f.write_fmt(format_args!("({kind:?}) {name:?} 0x{addr:X}"));
             }
 
-            f.write_fmt(format_args!("({:?}) 0x{:X}", kind, ptr as usize))
+            f.write_fmt(format_args!("({kind:?}) 0x{addr:X}"))
         } else {
             f.write_str("{ ... }")
         }
     }
 }
 
-// ---- `boa_heap` managed cell accessors ----
+// ---- `boa_heap` cell accessors ----
 // Kept in `object/jsobject.rs` so `heap_bridge/` stays 100% `#![forbid(unsafe_code)]`.
 
 /// Borrows the payload `T` inside a live `ManagedCell<T>`.
@@ -1561,7 +1524,7 @@ pub(crate) fn managed_box_ref<'a, T: Trace + 'static>(cell: CellPtr) -> &'a T {
     unsafe { managed_payload_ref::<T>(cell) }
 }
 
-/// Wraps a live `VTableObject<T>` cell into a rooted [`JsObject<T>`].
+/// Wraps a live JIT v2 object cell into a rooted [`JsObject<T>`].
 #[inline]
 pub(crate) fn cell_to_js_object<T: NativeObject>(cell: CellPtr) -> JsObject<T> {
     JsObject {
@@ -1570,25 +1533,9 @@ pub(crate) fn cell_to_js_object<T: NativeObject>(cell: CellPtr) -> JsObject<T> {
     }
 }
 
-/// Returns the erased `VTableObject` prefix for a live object cell.
-#[inline]
-fn cell_erased_vtable<'a>(cell: CellPtr) -> &'a ErasedVTableObject {
-    // SAFETY: `cell` refers to a live `ManagedCell<VTableObject<U>>` whose leading
-    // `#[repr(C)]` prefix matches `ErasedVTableObject` (`size_of::<ErasedObjectData>() == 0`).
-    unsafe { cell_payload_prefix_ref::<ErasedVTableObject>(cell) }
-}
-
-/// Returns the `VTableObject<T>` prefix for a live object cell known to store `T` (or erased).
-#[inline]
-fn cell_vtable_object<'a, T: NativeObject>(cell: CellPtr) -> &'a VTableObject<T> {
-    // SAFETY: `cell` refers to a live `ManagedCell<VTableObject<U>>` compatible with `T`
-    // (`T == U` or `T == ErasedObjectData`), and no GC runs while the returned borrow is live.
-    unsafe { cell_payload_prefix_ref::<VTableObject<T>>(cell) }
-}
-
 #[inline]
 pub(crate) fn cell_vtable(cell: CellPtr) -> &'static InternalObjectMethods {
-    cell_erased_vtable(cell).vtable
+    raw_cell_vtable(cell)
 }
 
 #[inline]
@@ -1614,101 +1561,61 @@ pub(crate) fn cell_is_array(cell: CellPtr) -> bool {
 
 #[inline]
 pub(crate) fn cell_identity_hash(cell: CellPtr) -> u32 {
-    let vt = cell_erased_vtable(cell);
-    let current = vt.identity_hash.get();
-    if current != 0 {
-        return current;
-    }
-    let generated = next_identity_hash();
-    vt.identity_hash.set(generated);
-    generated
+    cell_header(cell).identity_hash()
 }
 
 #[inline]
 pub(crate) fn cell_is<U: NativeObject>(cell: CellPtr) -> bool {
-    cell.is_managed::<VTableObject<U>>()
+    raw_cell_is::<U>(cell)
 }
 
 #[inline]
 #[track_caller]
-pub(crate) fn cell_borrow<'a, T: NativeObject>(cell: CellPtr) -> Ref<'a, Object<T>> {
+pub(crate) fn cell_borrow<'a, T: NativeObject>(cell: CellPtr) -> ObjectGuard<'a, T> {
     cell_try_borrow::<T>(cell).expect("Object already mutably borrowed")
 }
 
 #[inline]
 #[track_caller]
-pub(crate) fn cell_borrow_mut<'a, T: NativeObject>(cell: CellPtr) -> RefMut<'a, Object<T>> {
+pub(crate) fn cell_borrow_mut<'a, T: NativeObject>(cell: CellPtr) -> ObjectGuardMut<'a, T> {
     cell_try_borrow_mut::<T>(cell).expect("Object already borrowed")
 }
 
 #[inline]
 pub(crate) fn cell_try_borrow<'a, T: NativeObject>(
     cell: CellPtr,
-) -> StdResult<Ref<'a, Object<T>>, BorrowError> {
-    cell_vtable_object::<T>(cell).object.try_borrow()
+) -> StdResult<ObjectGuard<'a, T>, BorrowError> {
+    ObjectGuard::try_new(GuardCell::Raw(cell))
 }
 
 #[inline]
 pub(crate) fn cell_try_borrow_mut<'a, T: NativeObject>(
     cell: CellPtr,
-) -> StdResult<RefMut<'a, Object<T>>, BorrowMutError> {
-    let guard = cell_vtable_object::<T>(cell).object.try_borrow_mut()?;
-    boa_heap::mark_dirty_cell(cell);
-    Ok(guard)
+) -> StdResult<ObjectGuardMut<'a, T>, BorrowMutError> {
+    ObjectGuardMut::try_new(GuardCell::Raw(cell))
 }
 
 #[inline]
 #[track_caller]
 pub(crate) fn cell_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Option<Ref<'a, U>> {
-    if !cell_is::<U>(cell) {
-        return None;
-    }
-    // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<VTableObject<U>>`.
-    let vt = unsafe { managed_payload_ref::<VTableObject<U>>(cell) };
-    Some(Ref::map(vt.object.borrow(), Object::data))
+    raw_cell_downcast_ref::<U>(cell)
 }
 
 #[inline]
 #[track_caller]
 pub(crate) fn cell_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Option<RefMut<'a, U>> {
-    if !cell_is::<U>(cell) {
-        return None;
-    }
-    // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<VTableObject<U>>`.
-    let vt = unsafe { managed_payload_ref::<VTableObject<U>>(cell) };
-    let guard = RefMut::map(vt.object.borrow_mut(), Object::data_mut);
-    boa_heap::mark_dirty_cell(cell);
-    Some(guard)
+    raw_cell_downcast_mut::<U>(cell)
 }
 
 #[inline]
 pub(crate) fn cell_try_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Option<Ref<'a, U>> {
-    if !cell_is::<U>(cell) {
-        return None;
-    }
-    // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<VTableObject<U>>`.
-    let vt = unsafe { managed_payload_ref::<VTableObject<U>>(cell) };
-    vt.object
-        .try_borrow()
-        .ok()
-        .map(|obj| Ref::map(obj, Object::data))
+    raw_cell_try_downcast_ref::<U>(cell)
 }
 
 #[cfg(feature = "jit")]
 #[inline]
 pub(crate) fn cell_try_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Option<RefMut<'a, U>> {
-    if !cell_is::<U>(cell) {
-        return None;
-    }
-    // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<VTableObject<U>>`.
-    let vt = unsafe { managed_payload_ref::<VTableObject<U>>(cell) };
-    let guard = vt
-        .object
-        .try_borrow_mut()
-        .ok()
-        .map(|obj| RefMut::map(obj, Object::data_mut))?;
-    boa_heap::mark_dirty_cell(cell);
-    Some(guard)
+    raw_cell_try_downcast_mut::<U>(cell)
 }
 
 /// Heap-traced wrapper around [`boa_heap::HeapWeakMap`] for `WeakMap` and `WeakSet`.

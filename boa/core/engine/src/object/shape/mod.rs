@@ -1,75 +1,218 @@
-//! Implements object shapes.
+//! Unified single-track heap [`ShapeCell`] handles ([`Shape`], [`HeapShape`], [`WeakShape`],
+//! [`ShapeView`]) and [`RootShape`].
 
-pub(crate) mod property_table;
+#![cfg_attr(not(test), forbid(clippy::unwrap_used))]
+
 mod root_shape;
-pub(crate) mod shared_shape;
+pub(crate) mod shared_shape {
+    pub(crate) mod template;
+}
 pub(crate) mod slot;
-pub(crate) mod unique_shape;
 pub(crate) mod v2;
+
 pub use root_shape::RootShape;
-pub use shared_shape::SharedShape;
-pub(crate) use unique_shape::UniqueShape;
 
-use std::fmt::Debug;
+use core::cell::Cell;
+use core::fmt::{self, Debug};
+use core::marker::PhantomData;
+use core::mem::{align_of, size_of};
 
-use boa_heap::Trace;
-
-use crate::property::PropertyKey;
-
-use self::{
-    shared_shape::{TransitionKey, WeakSharedShape},
-    slot::Slot,
-    unique_shape::WeakUniqueShape,
+use boa_heap::{
+    CellPtr, Heap, RawGlobalSlot, RawValue, Trace, Visitor, WeakSlot, cell_ptr_from_raw_value,
+    clone_raw_global, drop_raw_global, raw_global_cell_ptr, raw_global_from_cell,
+    raw_value_slot_ref, weak_slot_ref,
 };
 
+use crate::JsString;
+use crate::property::PropertyKey;
+
+use self::slot::Slot;
+#[cfg(test)]
+use self::slot::SlotAttributes;
+use self::v2::{ShapeCell, TempRoot};
 use super::JsPrototype;
 
-/// Action to be performed after a property attribute change
-//
-// Example: of { get/set x() { ... }, y: ... } into { x: ..., y: ... }
-//
-//                 0       1       2
-//    Storage: | get x | set x |   y   |
-//
-// We delete at position of x which is index 0 (it spans two elements) + 1:
-//
-//                 0      1
-//    Storage: |   x  |   y   |
-pub(crate) enum ChangeTransitionAction {
-    /// Do nothing to storage.
-    Nothing,
+/// Public alias kept for API compatibility; all shapes use unified [`ShapeCell`].
+pub type SharedShape = Shape;
 
-    /// Remove element at (index + 1) from storage.
-    Remove,
-
-    /// Insert element at (index + 1) into storage.
-    Insert,
+/// Zero-overhead borrowed view of a live [`ShapeCell`] valid while no GC runs.
+#[derive(Clone, Copy)]
+pub(crate) struct ShapeView<'a> {
+    ptr: CellPtr,
+    _life: PhantomData<&'a ShapeCell>,
 }
 
-/// The result of a change property attribute transition.
-pub(crate) struct ChangeTransition<T> {
-    /// The shape after transition.
-    pub(crate) shape: T,
-
-    /// The needed action to be performed after transition to the object storage.
-    pub(crate) action: ChangeTransitionAction,
+impl Debug for ShapeView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ShapeView").field(&self.ptr).finish()
+    }
 }
 
-/// The internal representation of [`Shape`].
-///
-/// `repr(u64)`: a tag word and a pointer word, with no padding, so two shapes are the same
-/// exactly when their two words are; the JIT compares them so.
-#[derive(Debug, Trace, Clone)]
-#[repr(u64)]
-enum Inner {
-    Unique(UniqueShape),
-    Shared(SharedShape),
+impl<'a> ShapeView<'a> {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_cell(ptr: CellPtr) -> Self {
+        Self {
+            ptr,
+            _life: PhantomData,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn cell_ptr(self) -> CellPtr {
+        self.ptr
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn shape_cell(self) -> &'a ShapeCell {
+        // SAFETY: `ShapeView<'a>` is created from a live, non-forwarded `ShapeCell` under no-GC.
+        unsafe { ShapeCell::from_cell(self.ptr) }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_shared(self) -> bool {
+        self.shape_cell().is_shared()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_unique(self) -> bool {
+        self.shape_cell().is_dictionary()
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn is_ordinary_kind(self) -> bool {
+        self.shape_cell().is_ordinary_kind()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn prototype(self) -> JsPrototype {
+        self.shape_cell().prototype()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn prototype_ptr(self) -> Option<CellPtr> {
+        self.shape_cell().prototype_ptr()
+    }
+
+    /// Returns the prototype cell pointer only for a shared shape (whose prototype never mutates).
+    #[inline]
+    #[must_use]
+    pub(crate) fn shared_prototype_ptr(self) -> Option<CellPtr> {
+        let cell = self.shape_cell();
+        cell.is_shared().then(|| cell.prototype_ptr())?
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn lookup(self, key: &PropertyKey) -> Option<Slot> {
+        self.shape_cell().lookup_slot(key)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn property_count(self) -> u32 {
+        self.shape_cell().property_count()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn unique_property_count(self) -> u32 {
+        self.shape_cell().unique_property_count()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn inobject_capacity(self) -> u16 {
+        self.shape_cell().inobject_capacity.get()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn keys(self) -> Vec<PropertyKey> {
+        self.shape_cell().keys()
+    }
+
+    #[inline]
+    pub(crate) fn collect_enumerable_string_keys(self, out: &mut Vec<JsString>) {
+        self.shape_cell().collect_enumerable_string_keys(out);
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_enumerable_string_key(self) -> bool {
+        self.shape_cell().has_enumerable_string_key()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_addr_usize(self) -> usize {
+        self.ptr.addr()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn same_heap_shape(self, other: &HeapShape) -> bool {
+        self.ptr == other.cell_ptr()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_shape(self) -> Shape {
+        Shape::from_cell_ptr(self.ptr)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_heap_shape(self) -> HeapShape {
+        HeapShape::from_cell_ptr(self.ptr)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn downgrade(self) -> WeakShape {
+        WeakShape::from_cell_ptr(self.ptr)
+    }
 }
 
-/// Represents the shape of an object.
-#[derive(Debug, Trace, Clone)]
+/// Rooted 8-byte handle (`RawGlobalSlot`) to an in-heap [`ShapeCell`].
+#[repr(transparent)]
 pub struct Shape {
-    inner: Inner,
+    slot: RawGlobalSlot,
+}
+
+const _: () = {
+    assert!(size_of::<Shape>() == 8);
+    assert!(align_of::<Shape>() == 8);
+};
+
+impl Clone for Shape {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            slot: clone_raw_global(self.slot),
+        }
+    }
+}
+
+impl Drop for Shape {
+    #[inline]
+    fn drop(&mut self) {
+        let _ = drop_raw_global(self.slot);
+    }
+}
+
+impl Debug for Shape {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Shape").field(&self.cell_ptr()).finish()
+    }
 }
 
 impl Default for Shape {
@@ -80,283 +223,399 @@ impl Default for Shape {
 }
 
 impl Shape {
-    /// Creates an empty unique [`Shape`] allocated in `heap`.
-    #[inline]
-    pub(crate) fn default_in(heap: &mut boa_heap::Heap) -> Self {
-        UniqueShape::default_in(heap).into()
-    }
-    /// The max transition count of a [`SharedShape`] from the root node,
-    /// before the shape will be converted into a [`UniqueShape`]
-    ///
-    /// NOTE: This only applies to [`SharedShape`].
-    const TRANSITION_COUNT_MAX: u16 = 1024;
-
-    /// The two words of the shape: equal for two shapes exactly when they are the same.
-    #[cfg(feature = "jit")]
-    pub(crate) fn words(&self) -> [u64; 2] {
-        const _: () = assert!(size_of::<Shape>() == 16);
-        // SAFETY: a shape is two initialized words (`Inner` is `repr(u64)` over a pointer).
-        unsafe { std::ptr::from_ref(self).cast::<[u64; 2]>().read() }
-    }
-
-    /// Returns `true` if it's a shared shape, `false` otherwise.
     #[inline]
     #[must_use]
-    pub const fn is_shared(&self) -> bool {
-        matches!(self.inner, Inner::Shared(_))
+    pub(crate) fn from_cell_ptr(cell: CellPtr) -> Self {
+        Self {
+            slot: raw_global_from_cell(cell),
+        }
     }
 
-    /// Returns `true` if it's a unique shape, `false` otherwise.
     #[inline]
     #[must_use]
-    pub const fn is_unique(&self) -> bool {
-        matches!(self.inner, Inner::Unique(_))
+    pub(crate) fn cell_ptr(&self) -> CellPtr {
+        raw_global_cell_ptr(self.slot).expect("live Shape must reference a valid ShapeCell")
     }
 
-    pub(crate) const fn as_unique(&self) -> Option<&UniqueShape> {
-        if let Inner::Unique(shape) = &self.inner {
-            return Some(shape);
-        }
-        None
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_view(&self) -> ShapeView<'_> {
+        ShapeView::from_cell(self.cell_ptr())
     }
 
-    /// Create an insert property transitions returning the new transitioned [`Shape`].
-    ///
-    /// NOTE: This assumes that there is no property with the given key!
-    pub(crate) fn insert_property_transition(
-        &self,
-        key: TransitionKey,
-        heap: &mut boa_heap::Heap,
-    ) -> Self {
-        match &self.inner {
-            Inner::Shared(shape) => {
-                let shape = shape.insert_property_transition(key, heap);
-                if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
-                    return shape.to_unique(heap).into();
-                }
-                shape.into()
-            }
-            Inner::Unique(shape) => shape.insert_property_transition(key).into(),
-        }
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn to_heap_shape(&self) -> HeapShape {
+        HeapShape::from_cell_ptr(self.cell_ptr())
     }
 
-    /// Create a change attribute property transitions returning [`ChangeTransition`] containing the new [`Shape`]
-    /// and actions to be performed
-    ///
-    /// NOTE: This assumes that there already is a property with the given key!
-    pub(crate) fn change_attributes_transition(
-        &self,
-        key: TransitionKey,
-        heap: &mut boa_heap::Heap,
-    ) -> ChangeTransition<Self> {
-        match &self.inner {
-            Inner::Shared(shape) => {
-                let change_transition = shape.change_attributes_transition(key, heap);
-                let shape =
-                    if change_transition.shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
-                        change_transition.shape.to_unique(heap).into()
-                    } else {
-                        change_transition.shape.into()
-                    };
-                ChangeTransition {
-                    shape,
-                    action: change_transition.action,
-                }
-            }
-            Inner::Unique(shape) => shape.change_attributes_transition(&key, heap),
-        }
+    #[inline]
+    #[must_use]
+    pub(crate) fn downgrade(&self) -> WeakShape {
+        WeakShape::from_cell_ptr(self.cell_ptr())
     }
 
-    /// Remove a property property from the [`Shape`] returning the new transitioned [`Shape`].
-    ///
-    /// NOTE: This assumes that there already is a property with the given key!
-    pub(crate) fn remove_property_transition(
-        &self,
-        key: &PropertyKey,
-        heap: &mut boa_heap::Heap,
-    ) -> Self {
-        match &self.inner {
-            Inner::Shared(shape) => {
-                let shape = shape.remove_property_transition(key, heap);
-                if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
-                    return shape.to_unique(heap).into();
-                }
-                shape.into()
-            }
-            Inner::Unique(shape) => shape.remove_property_transition(key, heap).into(),
-        }
+    #[inline]
+    #[must_use]
+    pub(crate) fn default_in(heap: &mut Heap) -> Self {
+        Self::from_cell_ptr(ShapeCell::unique_ordinary_in(None, heap))
     }
 
-    /// Create a prototype transitions returning the new transitioned [`Shape`].
-    pub(crate) fn change_prototype_transition(
-        &self,
-        prototype: JsPrototype,
-        heap: &mut boa_heap::Heap,
-    ) -> Self {
-        match &self.inner {
-            Inner::Shared(shape) => {
-                let shape = shape.change_prototype_transition(prototype, heap);
-                if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
-                    return shape.to_unique(heap).into();
-                }
-                shape.into()
-            }
-            Inner::Unique(shape) => shape.change_prototype_transition(prototype, heap).into(),
-        }
+    /// Creates a shared root ordinary [`Shape`] in `heap`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn root_in(heap: &mut Heap) -> Self {
+        use crate::object::cell::{
+            ORDINARY_INOBJECT_SLOTS, ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND,
+        };
+        use boa_jit_abi::{ElementsKind, InstanceType};
+        Self::from_cell_ptr(ShapeCell::root_in(
+            &ORDINARY_OBJECT_CELL_KIND,
+            InstanceType::Ordinary,
+            ElementsKind::Empty,
+            ORDINARY_INOBJECT_START_WORDS,
+            ORDINARY_INOBJECT_SLOTS as u16,
+            None,
+            heap,
+        ))
     }
 
-    /// The prototype of a shared shape, without cloning it (`None` for a unique shape, whose
-    /// prototype can be changed in place and has to be read through its cell).
-    pub(crate) fn shared_prototype(&self) -> Option<&crate::heap::HeapObj> {
-        match &self.inner {
-            Inner::Shared(shape) => shape.prototype_ref(),
-            Inner::Unique(_) => None,
-        }
+    /// Returns `true` if this is a shared transition-tree shape.
+    #[inline]
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        self.as_view().is_shared()
     }
 
-    /// Get the [`JsPrototype`] of the [`Shape`].
+    /// Returns `true` if this is a unique dictionary-mode shape.
+    #[inline]
+    #[must_use]
+    pub fn is_unique(&self) -> bool {
+        self.as_view().is_unique()
+    }
+
+    /// Gets the [`JsPrototype`] of this [`Shape`].
+    #[inline]
     #[must_use]
     pub fn prototype(&self) -> JsPrototype {
-        match &self.inner {
-            Inner::Shared(shape) => shape.prototype(),
-            Inner::Unique(shape) => shape.prototype(),
-        }
+        self.as_view().prototype()
     }
 
-    /// Lookup a property in the shape
+    #[cfg(test)]
     #[inline]
+    #[must_use]
     pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<Slot> {
-        match &self.inner {
-            Inner::Shared(shape) => shape.lookup(key),
-            Inner::Unique(shape) => shape.lookup(key),
-        }
+        self.as_view().lookup(key)
     }
 
-    /// The number of properties of a unique shape, which gains properties in place and keeps its
-    /// identity; zero for a shared shape, which never changes. Two unique shapes that are the same
-    /// shape and have the same count have the same table: losing a property, or changing the
-    /// kind or attributes of one, makes a new shape.
-    #[inline]
-    pub(crate) fn unique_property_count(&self) -> u32 {
-        match &self.inner {
-            Inner::Shared(_) => 0,
-            Inner::Unique(shape) => shape.property_count(),
-        }
-    }
-
-    /// Returns the keys of the [`Shape`], in insertion order.
+    /// Returns the keys of this [`Shape`]: strings in insertion order followed by symbols.
     #[inline]
     #[must_use]
     pub fn keys(&self) -> Vec<PropertyKey> {
-        match &self.inner {
-            Inner::Shared(shape) => shape.keys(),
-            Inner::Unique(shape) => shape.keys(),
-        }
+        self.as_view().keys()
     }
 
-    /// Return location in memory of the [`Shape`].
+    /// Returns the current heap address of the underlying [`ShapeCell`].
     #[inline]
     #[must_use]
     pub fn to_addr_usize(&self) -> usize {
-        match &self.inner {
-            Inner::Shared(shape) => shape.to_addr_usize(),
-            Inner::Unique(shape) => shape.to_addr_usize(),
-        }
+        self.cell_ptr().addr()
     }
 
-    /// Returns `true` if both shapes refer to the exact same underlying shape node.
+    #[cfg(test)]
+    pub(crate) fn change_prototype_transition(
+        &self,
+        prototype: &JsPrototype,
+        heap: &mut Heap,
+    ) -> Self {
+        let proto = prototype.as_ref().map(super::JsObject::cell_ptr);
+        Self::from_cell_ptr(ShapeCell::transition_change_prototype_in(
+            self.cell_ptr(),
+            proto,
+            heap,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_property_transition(
+        &self,
+        key: PropertyKey,
+        attributes: SlotAttributes,
+        heap: &mut Heap,
+    ) -> Self {
+        Self::from_cell_ptr(ShapeCell::transition_add_property_in(
+            self.cell_ptr(),
+            key,
+            attributes,
+            heap,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn property_transitions_count(&self) -> (usize, u8) {
+        self.as_view().shape_cell().property_transitions_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prototype_transitions_count(&self) -> (usize, u8) {
+        self.as_view().shape_cell().prototype_transitions_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup_prototype_transition(&self, prototype: &JsPrototype) -> Option<Self> {
+        let proto = prototype.as_ref().map(super::JsObject::cell_ptr);
+        self.as_view()
+            .shape_cell()
+            .lookup_prototype_transition(proto)
+            .map(Self::from_cell_ptr)
+    }
+}
+
+/// In-heap 8-byte relocatable strong reference to a [`ShapeCell`] (zero cycle leak).
+#[repr(transparent)]
+pub(crate) struct HeapShape(Cell<RawValue>);
+
+const _: () = {
+    assert!(size_of::<HeapShape>() == 8);
+    assert!(align_of::<HeapShape>() == 8);
+};
+
+impl Trace for HeapShape {
+    #[inline]
+    fn trace(&self, visitor: &mut Visitor) {
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.0));
+    }
+}
+
+impl Clone for HeapShape {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(Cell::new(self.0.get()))
+    }
+}
+
+impl Debug for HeapShape {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("HeapShape").field(&self.0.get()).finish()
+    }
+}
+
+impl HeapShape {
     #[inline]
     #[must_use]
-    pub(crate) fn same_identity(&self, other: &Self) -> bool {
-        match (&self.inner, &other.inner) {
-            (Inner::Shared(a), Inner::Shared(b)) => a.to_addr_usize() == b.to_addr_usize(),
-            (Inner::Unique(a), Inner::Unique(b)) => a.to_addr_usize() == b.to_addr_usize(),
-            _ => false,
-        }
+    pub(crate) fn from_cell_ptr(cell: CellPtr) -> Self {
+        Self(Cell::new(
+            cell.to_raw_value()
+                .expect("live ShapeCell fits in 48-bit aligned RawValue"),
+        ))
     }
 
-    /// Appends enumerable string keys of this shape in insertion order.
-    #[inline]
-    pub(crate) fn collect_enumerable_string_keys(&self, out: &mut Vec<crate::JsString>) {
-        match &self.inner {
-            Inner::Shared(shape) => shape.collect_enumerable_string_keys(out),
-            Inner::Unique(shape) => shape.collect_enumerable_string_keys(out),
-        }
-    }
-
-    /// Returns whether this shape contains any enumerable string key.
     #[inline]
     #[must_use]
-    pub(crate) fn has_enumerable_string_key(&self) -> bool {
-        match &self.inner {
-            Inner::Shared(shape) => shape.has_enumerable_string_key(),
-            Inner::Unique(shape) => shape.has_enumerable_string_key(),
-        }
+    pub(crate) fn cell_ptr(&self) -> CellPtr {
+        cell_ptr_from_raw_value(self.0.get())
+            .expect("HeapShape must reference a valid live ShapeCell")
     }
-}
 
-impl From<UniqueShape> for Shape {
-    fn from(shape: UniqueShape) -> Self {
-        Self {
-            inner: Inner::Unique(shape),
-        }
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_view(&self) -> ShapeView<'_> {
+        ShapeView::from_cell(self.cell_ptr())
     }
-}
 
-impl From<SharedShape> for Shape {
-    fn from(shape: SharedShape) -> Self {
-        Self {
-            inner: Inner::Shared(shape),
-        }
-    }
-}
-
-/// Represents a weak reaference to an object's [`Shape`].
-#[derive(Debug, Trace, Clone, PartialEq)]
-pub(crate) enum WeakShape {
-    Unique(WeakUniqueShape),
-    Shared(WeakSharedShape),
-}
-
-impl WeakShape {
-    /// Return location in memory of the [`Shape`].
-    ///
-    /// Returns `0` if the shape has been freed.
     #[inline]
     #[must_use]
     pub(crate) fn to_addr_usize(&self) -> usize {
-        self.upgrade().as_ref().map_or(0, Shape::to_addr_usize)
+        self.cell_ptr().addr()
     }
 
-    /// Whether this is a weak reference to `shape`, which is alive; changes no reference count.
     #[inline]
     #[must_use]
-    pub(crate) fn points_to(&self, shape: &Shape) -> bool {
-        match (self, &shape.inner) {
-            (WeakShape::Shared(weak), Inner::Shared(shape)) => weak.points_to(shape),
-            (WeakShape::Unique(weak), Inner::Unique(shape)) => weak.points_to(shape),
-            _ => false,
-        }
+    pub(crate) fn is_ordinary_kind(&self) -> bool {
+        self.as_view().is_ordinary_kind()
     }
 
-    /// Return location in memory of the [`Shape`].
-    ///
-    /// Returns `0` if the shape has been freed.
     #[inline]
     #[must_use]
+    pub(crate) fn has_prototype(&self, prototype: &super::JsObject) -> bool {
+        self.as_view().prototype_ptr() == Some(prototype.cell_ptr())
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn keys(&self) -> Vec<PropertyKey> {
+        self.as_view().keys()
+    }
+
+    #[must_use]
+    pub(crate) fn change_prototype_transition(
+        &self,
+        prototype: &JsPrototype,
+        heap: &mut Heap,
+    ) -> Self {
+        let self_root = TempRoot::new(self.cell_ptr());
+        let proto = prototype.as_ref().map(super::JsObject::cell_ptr);
+        let next = ShapeCell::transition_change_prototype_in(self_root.cell_ptr(), proto, heap);
+        Self::from_cell_ptr(next)
+    }
+}
+
+/// 8-byte weak reference to a [`ShapeCell`] backed by [`boa_heap::WeakSlot`].
+#[repr(transparent)]
+#[derive(Debug)]
+pub(crate) struct WeakShape(WeakSlot);
+
+const _: () = {
+    assert!(size_of::<WeakShape>() == 8);
+    assert!(align_of::<WeakShape>() == 8);
+};
+
+impl Trace for WeakShape {
+    #[inline]
+    fn trace(&self, visitor: &mut Visitor) {
+        visitor.visit_weak_slot(weak_slot_ref(&self.0));
+    }
+}
+
+impl Clone for WeakShape {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(WeakSlot::new(self.0.get()))
+    }
+}
+
+impl PartialEq for WeakShape {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl WeakShape {
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_cell_ptr(cell: CellPtr) -> Self {
+        Self(WeakSlot::new(Some(cell)))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_addr_usize(&self) -> usize {
+        self.0.get().map_or(0, CellPtr::addr)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn points_to(&self, shape: ShapeView<'_>) -> bool {
+        self.0.get() == Some(shape.cell_ptr())
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn points_to_shape(&self, shape: &Shape) -> bool {
+        self.0.get() == Some(shape.cell_ptr())
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn upgrade_cell(&self) -> Option<CellPtr> {
+        self.0.get()
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
     pub(crate) fn upgrade(&self) -> Option<Shape> {
-        match self {
-            WeakShape::Shared(shape) => Some(shape.upgrade()?.into()),
-            WeakShape::Unique(shape) => Some(shape.upgrade()?.into()),
-        }
+        self.0.get().map(Shape::from_cell_ptr)
+    }
+}
+
+impl From<ShapeView<'_>> for WeakShape {
+    #[inline]
+    fn from(value: ShapeView<'_>) -> Self {
+        value.downgrade()
     }
 }
 
 impl From<&Shape> for WeakShape {
+    #[inline]
     fn from(value: &Shape) -> Self {
-        match &value.inner {
-            Inner::Shared(shape) => WeakShape::Shared(shape.into()),
-            Inner::Unique(shape) => WeakShape::Unique(shape.into()),
+        value.downgrade()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use boa_heap::{Heap, Visitor};
+
+    use super::*;
+    use crate::{JsObject, JsSymbol};
+
+    fn collect(heap: &mut Heap) {
+        let visitor = Visitor::new();
+        heap.collect_with_roots_visitor(&visitor);
+    }
+
+    #[test]
+    fn test_prune_property_on_counter_limit() {
+        let mut heap = Heap::new();
+        let shape = Shape::root_in(&mut heap);
+        let attrs =
+            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
+
+        for i in 0..255 {
+            assert_eq!(shape.property_transitions_count(), (i, i as u8));
+            drop(shape.insert_property_transition(
+                PropertyKey::Symbol(JsSymbol::new(None).expect("symbol")),
+                attrs,
+                &mut heap,
+            ));
         }
+        assert_eq!(shape.property_transitions_count(), (255, 255));
+        collect(&mut heap);
+
+        drop(shape.insert_property_transition(
+            PropertyKey::Symbol(JsSymbol::new(None).expect("symbol")),
+            attrs,
+            &mut heap,
+        ));
+        assert_eq!(shape.property_transitions_count(), (1, 0));
+
+        drop(shape.insert_property_transition(
+            PropertyKey::Symbol(JsSymbol::new(None).expect("symbol")),
+            attrs,
+            &mut heap,
+        ));
+        assert_eq!(shape.property_transitions_count(), (2, 1));
+    }
+
+    #[test]
+    fn test_prune_prototype_on_counter_limit() {
+        let mut heap = Heap::new();
+        let shape = Shape::root_in(&mut heap);
+        assert_eq!(shape.prototype_transitions_count(), (0, 0));
+
+        for i in 0..255 {
+            assert_eq!(shape.prototype_transitions_count(), (i, i as u8));
+            let proto = JsObject::with_null_proto_in(&mut heap);
+            drop(shape.change_prototype_transition(&Some(proto), &mut heap));
+        }
+        collect(&mut heap);
+        assert_eq!(shape.prototype_transitions_count(), (255, 255));
+
+        let proto = JsObject::with_null_proto_in(&mut heap);
+        drop(shape.change_prototype_transition(&Some(proto), &mut heap));
+        assert_eq!(shape.prototype_transitions_count(), (1, 0));
+
+        let proto = JsObject::with_null_proto_in(&mut heap);
+        drop(shape.change_prototype_transition(&Some(proto), &mut heap));
+        assert_eq!(shape.prototype_transitions_count(), (2, 1));
     }
 }

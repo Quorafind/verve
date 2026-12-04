@@ -131,7 +131,9 @@ impl InPrivate {
             .resolve_private_identifier(name)
             .expect("private name must be in environment");
 
-        let value = rhs.private_element_find(&name, true, true).is_some();
+        let value = rhs
+            .private_element_find(&name, true, true, context)
+            .is_some();
 
         context.vm.set_register(dst.into(), value.into());
         Ok(())

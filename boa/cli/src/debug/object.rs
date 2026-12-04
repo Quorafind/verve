@@ -17,8 +17,7 @@ fn id(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
             .into());
     };
 
-    let ptr: *const _ = object.as_ref();
-    Ok(js_string!(format!("0x{:X}", ptr.cast::<()>() as usize)).into())
+    Ok(js_string!(format!("0x{:X}", object.addr())).into())
 }
 
 /// Returns objects pointer in memory.

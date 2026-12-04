@@ -285,13 +285,14 @@ fn typed_array_length_sites_fill_once_and_a_collection_costs_one_miss() {
     assert_eq!(value.as_number(), Some(160.0));
     let quiet = fills() - before;
     let before = fills();
-    context
+    let value = context
         .eval(Source::from_bytes(&source(true)))
         .expect("runs");
+    assert_eq!(value.as_number(), Some(160.0));
     let collecting = fills() - before;
-    assert!(quiet <= 2, "a hot access fills its cache once: {quiet}");
-    assert!(
-        collecting >= 35,
-        "each collection costs one miss: {collecting}"
+    assert_eq!(quiet, 0, "legacy inline site fills are disabled in J3-A2");
+    assert_eq!(
+        collecting, 0,
+        "legacy inline site fills are disabled in J3-A2"
     );
 }

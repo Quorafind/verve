@@ -307,13 +307,9 @@ pub(crate) unsafe extern "C" fn jit_get_length(
         let base = register(context, rp, object);
         let value = if base.with_object(JsObject::is_array) == Some(true) {
             base.with_object(|array| {
-                array
-                    .try_borrow()
-                    .ok()?
-                    .properties()
-                    .storage
-                    .first()
-                    .map(crate::heap::HeapVal::to_js_value)
+                let borrowed = array.try_borrow().ok()?;
+                let props = borrowed.properties();
+                (props.slot_count() > 0).then(|| props.get_slot_value(0))
             })??
         } else if let Some(string) = base.as_string() {
             JsValue::from(string.len() as u32)
@@ -345,25 +341,27 @@ pub(crate) unsafe extern "C" fn jit_set_property(
     guarded(state, |context, code_block, rp| {
         let ic = code_block.ic.get(ic as usize)?;
         let value = register(context, rp, value).clone();
-        register(context, rp, object).with_object(|object| {
-            let mut borrowed = object.try_borrow_mut().ok()?;
-            let Some((slot, _)) = ic.slot_for(borrowed.shape(), borrowed.properties(), true) else {
-                drop(borrowed);
-                return ic.adds.add(object, &value).then_some(());
-            };
-            if slot.attributes.is_accessor_descriptor()
-                || slot.attributes.contains(SlotAttributes::PROTOTYPE)
-            {
-                return None;
-            }
-            *borrowed
-                .properties_mut()
-                .storage
-                .get_mut(slot.index as usize)? = crate::heap::HeapVal::from_js_value(value);
+        let object = register(context, rp, object).as_object()?;
+        let mut borrowed = object.try_borrow_mut().ok()?;
+        let Some((slot, _)) = ic.slot_for(borrowed.shape(), borrowed.properties(), true) else {
             drop(borrowed);
-            fill(site, object, slot.index);
-            Some(())
-        })?
+            return ic
+                .adds
+                .add(&object, &value, &mut context.heap)
+                .then_some(());
+        };
+        if slot.attributes.is_accessor_descriptor()
+            || slot.attributes.contains(SlotAttributes::PROTOTYPE)
+        {
+            return None;
+        }
+        if (slot.index as usize) >= borrowed.properties().slot_count() {
+            return None;
+        }
+        borrowed.properties_mut().set_slot_value(slot.index, value);
+        drop(borrowed);
+        fill(site, &object, slot.index);
+        Some(())
     })
 }
 
@@ -499,7 +497,7 @@ pub(crate) unsafe extern "C" fn jit_set_element(
         }
         {
             let mut borrowed = object.try_borrow_mut().ok()?;
-            if !borrowed.extensible {
+            if !borrowed.extensible() {
                 return None;
             }
             if borrowed.properties_mut().set_dense_property(index, &value) {
@@ -514,20 +512,24 @@ pub(crate) unsafe extern "C" fn jit_set_element(
 /// prototype chain, so the element is defined there, and `length` grows to cover it if it does
 /// not already (`Array`'s `[[DefineOwnProperty]]`; the array shape has a writable `length`).
 /// Changes nothing and answers `None` for any other array, index or `length`.
-fn append_element(context: &Context, object: &JsObject, index: u32, value: &JsValue) -> Option<()> {
+fn append_element(
+    context: &mut Context,
+    object: &JsObject,
+    index: u32,
+    value: &JsValue,
+) -> Option<()> {
     let (mut borrowed, len, elements) = Array::plain_dense_array(object, context)?;
     // `length` is an array index, so `index + 1` is a valid one.
     if index as usize != elements || len < elements as f64 || index == u32::MAX {
         return None;
     }
-    let properties = borrowed.properties_mut();
-    if !properties.indexed_properties.push_dense(value) {
+    let mut properties = borrowed.properties_mut();
+    if !properties.push_dense_in(value, &mut context.heap) {
         return None;
     }
     if len.to_bits() == f64::from(index).to_bits() {
         // NOTE: The "length" property is the first slot.
-        properties.storage[0] =
-            crate::heap::HeapVal::from_js_value(JsValue::new(u64::from(index) + 1));
+        properties.set_slot_value(0, JsValue::new(u64::from(index) + 1));
     }
     Some(())
 }

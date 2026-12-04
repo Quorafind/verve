@@ -6,13 +6,15 @@ use boa_heap::Trace;
 use crate::builtins::intl::Intl;
 use crate::{
     JsSymbol,
-    builtins::{Array, OrdinaryObject, iterable::IteratorPrototypes, uri::UriFunctions},
+    builtins::{Array, iterable::IteratorPrototypes, uri::UriFunctions},
     heap::HeapObj,
     js_string,
     object::{
-        CONSTRUCTOR, JsFunction, JsObject, Object, PROTOTYPE,
-        internal_methods::immutable_prototype::IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
-        shape::{RootShape, shared_shape::template::ObjectTemplate},
+        CONSTRUCTOR, JsFunction, JsObject, PROTOTYPE,
+        shape::{
+            RootShape, Shape, shared_shape::template::ObjectTemplate, slot::SlotAttributes,
+            v2::ShapeCell,
+        },
     },
     property::{Attribute, PropertyKey},
 };
@@ -212,11 +214,7 @@ pub struct StandardConstructors {
 impl StandardConstructors {
     /// Creates an uninitialized set of standard constructors in `heap`.
     pub(crate) fn uninit(heap: &mut boa_heap::Heap) -> Self {
-        let obj_proto = JsObject::from_object_and_vtable_in(
-            Object::<OrdinaryObject>::default_in(heap),
-            &IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
-            heap,
-        );
+        let obj_proto = JsObject::with_immutable_proto_in(heap);
         let arr_proto = JsObject::from_proto_and_data_in(None, Array, heap);
         let num_proto = JsObject::from_proto_and_data_in(None, 0.0, heap);
         let bool_proto = JsObject::from_proto_and_data_in(None, false, heap);
@@ -1443,191 +1441,304 @@ pub(crate) struct ObjectTemplates {
     wait_async: ObjectTemplate,
 }
 
+/// Rooted stack helper used while constructing [`ObjectTemplates`] so shapes stay live across GC.
+#[derive(Clone)]
+struct RootedTemplate(Shape);
+
+impl RootedTemplate {
+    fn from_root(root: &crate::object::shape::HeapShape) -> Self {
+        Self(Shape::from_cell_ptr(root.cell_ptr()))
+    }
+
+    fn with_prototype(
+        root: &crate::object::shape::HeapShape,
+        prototype: &JsObject,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
+        let mut t = Self::from_root(root);
+        t.set_prototype(prototype, heap);
+        t
+    }
+
+    fn set_prototype(&mut self, prototype: &JsObject, heap: &mut boa_heap::Heap) -> &mut Self {
+        let next = ShapeCell::transition_change_prototype_in(
+            self.0.cell_ptr(),
+            Some(prototype.cell_ptr()),
+            heap,
+        );
+        self.0 = Shape::from_cell_ptr(next);
+        self
+    }
+
+    fn property(
+        &mut self,
+        key: PropertyKey,
+        attribute: Attribute,
+        heap: &mut boa_heap::Heap,
+    ) -> &mut Self {
+        let attrs = SlotAttributes::from_bits_truncate(attribute.bits());
+        let next = ShapeCell::transition_add_property_in(self.0.cell_ptr(), key, attrs, heap);
+        self.0 = Shape::from_cell_ptr(next);
+        self
+    }
+
+    fn accessor(
+        &mut self,
+        key: PropertyKey,
+        get: bool,
+        set: bool,
+        attribute: Attribute,
+        heap: &mut boa_heap::Heap,
+    ) -> &mut Self {
+        let mut attrs = SlotAttributes::from_bits_truncate(attribute.bits());
+        attrs.set(SlotAttributes::GET, get);
+        attrs.set(SlotAttributes::SET, set);
+        let next = ShapeCell::transition_add_property_in(self.0.cell_ptr(), key, attrs, heap);
+        self.0 = Shape::from_cell_ptr(next);
+        self
+    }
+
+    fn finish(&self) -> ObjectTemplate {
+        ObjectTemplate::from_shape(&self.0)
+    }
+}
+
+struct OrdinaryTemplates {
+    ordinary_object: RootedTemplate,
+    function_prototype: RootedTemplate,
+    iterator_result: RootedTemplate,
+    with_resolvers: RootedTemplate,
+    wait_async: RootedTemplate,
+}
+
+fn build_ordinary_templates(
+    root_shape: &RootShape,
+    constructors: &StandardConstructors,
+    heap: &mut boa_heap::Heap,
+) -> OrdinaryTemplates {
+    let ordinary_root = root_shape.ordinary();
+    let ordinary_object =
+        RootedTemplate::with_prototype(ordinary_root, &constructors.object().prototype(), heap);
+
+    let mut function_prototype = ordinary_object.clone();
+    function_prototype.property(
+        CONSTRUCTOR.into(),
+        Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
+        heap,
+    );
+
+    let mut iterator_result = ordinary_object.clone();
+    iterator_result
+        .property(
+            js_string!("value").into(),
+            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+            heap,
+        )
+        .property(
+            js_string!("done").into(),
+            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+            heap,
+        );
+
+    let mut with_resolvers = ordinary_object.clone();
+    with_resolvers
+        .property(js_string!("promise").into(), Attribute::all(), heap)
+        .property(js_string!("resolve").into(), Attribute::all(), heap)
+        .property(js_string!("reject").into(), Attribute::all(), heap);
+
+    let mut wait_async = ordinary_object.clone();
+    wait_async
+        .property(js_string!("async").into(), Attribute::all(), heap)
+        .property(js_string!("value").into(), Attribute::all(), heap);
+
+    OrdinaryTemplates {
+        ordinary_object,
+        function_prototype,
+        iterator_result,
+        with_resolvers,
+        wait_async,
+    }
+}
+
+struct FunctionTemplates {
+    function: RootedTemplate,
+    function_without_proto: RootedTemplate,
+    async_function: RootedTemplate,
+    function_with_prototype: RootedTemplate,
+    generator_function: RootedTemplate,
+    async_generator_function: RootedTemplate,
+    function_with_prototype_without_proto: RootedTemplate,
+}
+
+fn build_function_templates(
+    root_shape: &RootShape,
+    constructors: &StandardConstructors,
+    length_key: &PropertyKey,
+    heap: &mut boa_heap::Heap,
+) -> FunctionTemplates {
+    let native_root = root_shape.native();
+    let mut function = RootedTemplate::from_root(native_root);
+    function
+        .property(
+            length_key.clone(),
+            Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
+            heap,
+        )
+        .property(
+            js_string!("name").into(),
+            Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
+            heap,
+        );
+
+    let function_without_proto = function.clone();
+    let mut async_function = function.clone();
+    let mut function_with_prototype = function.clone();
+    function_with_prototype.property(
+        PROTOTYPE.into(),
+        Attribute::WRITABLE | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
+        heap,
+    );
+    let mut generator_function = function_with_prototype.clone();
+    let mut async_generator_function = function_with_prototype.clone();
+    let function_with_prototype_without_proto = function_with_prototype.clone();
+
+    function.set_prototype(&constructors.function().prototype(), heap);
+    function_with_prototype.set_prototype(&constructors.function().prototype(), heap);
+    async_function.set_prototype(&constructors.async_function().prototype(), heap);
+    generator_function.set_prototype(&constructors.generator_function().prototype(), heap);
+    async_generator_function
+        .set_prototype(&constructors.async_generator_function().prototype(), heap);
+
+    FunctionTemplates {
+        function,
+        function_without_proto,
+        async_function,
+        function_with_prototype,
+        generator_function,
+        async_generator_function,
+        function_with_prototype_without_proto,
+    }
+}
+
+struct ArgumentsTemplates {
+    unmapped: RootedTemplate,
+    mapped: RootedTemplate,
+}
+
+fn build_arguments_templates(
+    root_shape: &RootShape,
+    constructors: &StandardConstructors,
+    length_key: PropertyKey,
+    heap: &mut boa_heap::Heap,
+) -> ArgumentsTemplates {
+    // Both UnmappedArguments and MappedArguments are NativeObjectCells, so they must derive
+    // from `root_shape.native()` (never `ordinary_object`) to keep instance kinds matching.
+    let mut unmapped = RootedTemplate::with_prototype(
+        root_shape.native(),
+        &constructors.object().prototype(),
+        heap,
+    );
+    unmapped
+        .property(
+            length_key,
+            Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            heap,
+        )
+        .property(
+            JsSymbol::iterator().into(),
+            Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            heap,
+        );
+    let mut mapped = unmapped.clone();
+    unmapped.accessor(
+        js_string!("callee").into(),
+        true,
+        true,
+        Attribute::NON_ENUMERABLE | Attribute::PERMANENT,
+        heap,
+    );
+    mapped.property(
+        js_string!("callee").into(),
+        Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+        heap,
+    );
+    ArgumentsTemplates { unmapped, mapped }
+}
+
 impl ObjectTemplates {
     pub(crate) fn new(
         root_shape: &RootShape,
         constructors: &StandardConstructors,
         heap: &mut boa_heap::Heap,
     ) -> Self {
-        let root_shape = root_shape.shape();
+        let ord = build_ordinary_templates(root_shape, constructors, heap);
+        let native_root = root_shape.native();
+        let length_key: PropertyKey = js_string!("length").into();
 
-        // pre-initialize used shapes.
-        let ordinary_object =
-            ObjectTemplate::with_prototype(root_shape, constructors.object().prototype(), heap);
-        let mut array = ObjectTemplate::new(root_shape);
-        let length_property_key: PropertyKey = js_string!("length").into();
-        array.property(
-            length_property_key.clone(),
-            Attribute::WRITABLE | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
-            heap,
-        );
-        array.set_prototype(constructors.array().prototype(), heap);
+        let mut array = RootedTemplate::from_root(native_root);
+        array
+            .property(
+                length_key.clone(),
+                Attribute::WRITABLE | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
+                heap,
+            )
+            .set_prototype(&constructors.array().prototype(), heap);
 
         let number =
-            ObjectTemplate::with_prototype(root_shape, constructors.number().prototype(), heap);
+            RootedTemplate::with_prototype(native_root, &constructors.number().prototype(), heap);
         let symbol =
-            ObjectTemplate::with_prototype(root_shape, constructors.symbol().prototype(), heap);
+            RootedTemplate::with_prototype(native_root, &constructors.symbol().prototype(), heap);
         let bigint =
-            ObjectTemplate::with_prototype(root_shape, constructors.bigint().prototype(), heap);
+            RootedTemplate::with_prototype(native_root, &constructors.bigint().prototype(), heap);
         let boolean =
-            ObjectTemplate::with_prototype(root_shape, constructors.boolean().prototype(), heap);
-        let mut string = ObjectTemplate::new(root_shape);
-        string.property(
-            length_property_key.clone(),
-            Attribute::READONLY | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
-            heap,
-        );
-        string.set_prototype(constructors.string().prototype(), heap);
+            RootedTemplate::with_prototype(native_root, &constructors.boolean().prototype(), heap);
 
-        let mut regexp_without_proto = ObjectTemplate::new(root_shape);
+        let mut string = RootedTemplate::from_root(native_root);
+        string
+            .property(
+                length_key.clone(),
+                Attribute::READONLY | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
+                heap,
+            )
+            .set_prototype(&constructors.string().prototype(), heap);
+
+        let mut regexp_without_proto = RootedTemplate::from_root(native_root);
         regexp_without_proto.property(js_string!("lastIndex").into(), Attribute::WRITABLE, heap);
-
         let mut regexp = regexp_without_proto.clone();
-        regexp.set_prototype(constructors.regexp().prototype(), heap);
+        regexp.set_prototype(&constructors.regexp().prototype(), heap);
 
-        let name_property_key: PropertyKey = js_string!("name").into();
-        let mut function = ObjectTemplate::new(root_shape);
-        function.property(
-            length_property_key.clone(),
-            Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
-            heap,
-        );
-        function.property(
-            name_property_key,
-            Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
-            heap,
-        );
+        let fns = build_function_templates(root_shape, constructors, &length_key, heap);
+        let args = build_arguments_templates(root_shape, constructors, length_key, heap);
 
-        let function_without_proto = function.clone();
-        let mut async_function = function.clone();
-        let mut function_with_prototype = function.clone();
-
-        function_with_prototype.property(
-            PROTOTYPE.into(),
-            Attribute::WRITABLE | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
-            heap,
-        );
-        let mut generator_function = function_with_prototype.clone();
-        let mut async_generator_function = function_with_prototype.clone();
-
-        let function_with_prototype_without_proto = function_with_prototype.clone();
-
-        function.set_prototype(constructors.function().prototype(), heap);
-        function_with_prototype.set_prototype(constructors.function().prototype(), heap);
-        async_function.set_prototype(constructors.async_function().prototype(), heap);
-        generator_function.set_prototype(constructors.generator_function().prototype(), heap);
-        async_generator_function
-            .set_prototype(constructors.async_generator_function().prototype(), heap);
-
-        let mut function_prototype = ordinary_object.clone();
-        function_prototype.property(
-            CONSTRUCTOR.into(),
-            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
-            heap,
-        );
-
-        let mut unmapped_arguments = ordinary_object.clone();
-
-        // 4. Perform DefinePropertyOrThrow(obj, "length", PropertyDescriptor { [[Value]]: 𝔽(len),
-        // [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: true }).
-        unmapped_arguments.property(
-            length_property_key,
-            Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
-            heap,
-        );
-
-        // 7. Perform ! DefinePropertyOrThrow(obj, @@iterator, PropertyDescriptor {
-        // [[Value]]: %Array.prototype.values%, [[Writable]]: true, [[Enumerable]]: false,
-        // [[Configurable]]: true }).
-        unmapped_arguments.property(
-            JsSymbol::iterator().into(),
-            Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
-            heap,
-        );
-
-        let mut mapped_arguments = unmapped_arguments.clone();
-
-        // 8. Perform ! DefinePropertyOrThrow(obj, "callee", PropertyDescriptor {
-        // [[Get]]: %ThrowTypeError%, [[Set]]: %ThrowTypeError%, [[Enumerable]]: false,
-        // [[Configurable]]: false }).
-        unmapped_arguments.accessor(
-            js_string!("callee").into(),
-            true,
-            true,
-            Attribute::NON_ENUMERABLE | Attribute::PERMANENT,
-            heap,
-        );
-
-        // 21. Perform ! DefinePropertyOrThrow(obj, "callee", PropertyDescriptor {
-        // [[Value]]: func, [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: true }).
-        mapped_arguments.property(
-            js_string!("callee").into(),
-            Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
-            heap,
-        );
-
-        let mut iterator_result = ordinary_object.clone();
-        iterator_result.property(
-            js_string!("value").into(),
-            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-            heap,
-        );
-        iterator_result.property(
-            js_string!("done").into(),
-            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-            heap,
-        );
-
-        let mut namespace = ObjectTemplate::new(root_shape);
+        let mut namespace = RootedTemplate::from_root(native_root);
         namespace.property(JsSymbol::to_string_tag().into(), Attribute::empty(), heap);
 
-        let with_resolvers = {
-            let mut with_resolvers = ordinary_object.clone();
-
-            with_resolvers
-                // 4. Perform ! CreateDataPropertyOrThrow(obj, "promise", promiseCapability.[[Promise]]).
-                .property(js_string!("promise").into(), Attribute::all(), heap)
-                // 5. Perform ! CreateDataPropertyOrThrow(obj, "resolve", promiseCapability.[[Resolve]]).
-                .property(js_string!("resolve").into(), Attribute::all(), heap)
-                // 6. Perform ! CreateDataPropertyOrThrow(obj, "reject", promiseCapability.[[Reject]]).
-                .property(js_string!("reject").into(), Attribute::all(), heap);
-
-            with_resolvers
-        };
-
-        let wait_async = {
-            let mut obj = ordinary_object.clone();
-
-            obj.property(js_string!("async").into(), Attribute::all(), heap)
-                .property(js_string!("value").into(), Attribute::all(), heap);
-
-            obj
-        };
-
         Self {
-            iterator_result,
-            ordinary_object,
-            array,
-            number,
-            string,
-            symbol,
-            bigint,
-            boolean,
-            regexp,
-            regexp_without_proto,
-            unmapped_arguments,
-            mapped_arguments,
-            function_with_prototype,
-            function_prototype,
-            function,
-            async_function,
-            generator_function,
-            async_generator_function,
-            function_without_proto,
-            function_with_prototype_without_proto,
-            namespace,
-            with_resolvers,
-            wait_async,
+            iterator_result: ord.iterator_result.finish(),
+            ordinary_object: ord.ordinary_object.finish(),
+            array: array.finish(),
+            number: number.finish(),
+            string: string.finish(),
+            symbol: symbol.finish(),
+            bigint: bigint.finish(),
+            boolean: boolean.finish(),
+            regexp: regexp.finish(),
+            regexp_without_proto: regexp_without_proto.finish(),
+            unmapped_arguments: args.unmapped.finish(),
+            mapped_arguments: args.mapped.finish(),
+            function_with_prototype: fns.function_with_prototype.finish(),
+            function_prototype: ord.function_prototype.finish(),
+            function: fns.function.finish(),
+            async_function: fns.async_function.finish(),
+            generator_function: fns.generator_function.finish(),
+            async_generator_function: fns.async_generator_function.finish(),
+            function_without_proto: fns.function_without_proto.finish(),
+            function_with_prototype_without_proto: fns
+                .function_with_prototype_without_proto
+                .finish(),
+            namespace: namespace.finish(),
+            with_resolvers: ord.with_resolvers.finish(),
+            wait_async: ord.wait_async.finish(),
         }
     }
 

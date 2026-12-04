@@ -12,7 +12,7 @@ use crate::{
     object::{
         JsData, JsObject,
         internal_methods::{
-            InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+            InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS_BASE,
             ordinary_define_own_property, ordinary_delete, ordinary_get, ordinary_get_own_property,
             ordinary_has_property, ordinary_prevent_extensions, ordinary_set, ordinary_try_get,
         },
@@ -53,21 +53,11 @@ impl JsData for TypedArray {
             __delete__: typed_array_exotic_delete,
             __own_property_keys__: typed_array_exotic_own_property_keys,
             __prevent_extensions__: typed_array_exotic_prevent_extensions,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         &METHODS
     }
-}
-
-// Where a typed array keeps the fields compiled code reads, in bytes from the start of the
-// `TypedArray` (`vm/jit/typed_elements.rs` finds the rest by looking at real ones).
-#[cfg(feature = "jit")]
-impl TypedArray {
-    pub(crate) const BUFFER_OFFSET: usize = std::mem::offset_of!(Self, viewed_array_buffer);
-    pub(crate) const KIND_OFFSET: usize = std::mem::offset_of!(Self, kind);
-    pub(crate) const BYTE_OFFSET_OFFSET: usize = std::mem::offset_of!(Self, byte_offset);
-    pub(crate) const ARRAY_LENGTH_OFFSET: usize = std::mem::offset_of!(Self, array_length);
 }
 
 impl TypedArray {
@@ -445,7 +435,7 @@ pub(crate) fn typed_array_length_guard(object: &JsObject) -> bool {
         if !slot.attributes.has_get() {
             return false;
         }
-        let get = borrowed.properties().storage[slot.index as usize].to_js_value();
+        let get = borrowed.properties().get_slot_accessor(slot.index, false);
         return is_intrinsic_length_getter(&get);
     }
 }
@@ -783,7 +773,7 @@ pub(crate) fn typed_array_exotic_own_property_keys(
     //     a. Append P to keys.
     // 5. For each own property key P of O such that P is a Symbol, in ascending chronological order of property creation, do
     //     a. Append P to keys.
-    keys.extend(obj.borrow().properties.shape.keys());
+    keys.extend(obj.borrow().shape().keys());
 
     // 6. Return keys.
     Ok(keys)

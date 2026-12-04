@@ -17,12 +17,11 @@ use crate::{
     builtins::{BuiltInObject, Number, iterable::if_abrupt_close_iterator},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
-    heap::HeapVal,
     js_string,
     object::{
-        CONSTRUCTOR, IndexedProperties, JsData, JsObject,
+        CONSTRUCTOR, IndexedProperties, JsData, JsObject, ObjectGuardMut,
         internal_methods::{
-            InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+            InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS_BASE,
             get_prototype_from_constructor, ordinary_define_own_property,
             ordinary_get_own_property,
         },
@@ -66,7 +65,7 @@ pub(crate) struct Array;
 /// [spec]: https://tc39.es/ecma262/#sec-array-exotic-objects
 pub(crate) static ARRAY_EXOTIC_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
     __define_own_property__: array_exotic_define_own_property,
-    ..ORDINARY_INTERNAL_METHODS
+    ..ORDINARY_INTERNAL_METHODS_BASE
 };
 
 impl JsData for Array {
@@ -282,7 +281,7 @@ impl BuiltInConstructor for Array {
             array
                 .borrow_mut()
                 .properties_mut()
-                .override_indexed_properties(args.iter().cloned().collect());
+                .override_indexed_properties_in(args.iter().cloned().collect(), &mut context.heap);
 
             // e. Assert: The mathematical value of array's "length" property is numberOfArgs.
             // f. Return array.
@@ -296,7 +295,7 @@ impl Array {
     fn set_length(o: &JsObject, len: u64, context: &mut Context) -> JsResult<()> {
         if o.is_array() && len < (2u64.pow(32) - 1) {
             let mut borrowed_object = o.borrow_mut();
-            if borrowed_object.properties().shape.to_addr_usize()
+            if borrowed_object.shape().to_addr_usize()
                 == context
                     .intrinsics()
                     .templates()
@@ -305,8 +304,9 @@ impl Array {
                     .to_addr_usize()
             {
                 // NOTE: The "length" property is the first element.
-                borrowed_object.properties_mut().storage[0] =
-                    HeapVal::from_js_value(JsValue::new(len));
+                borrowed_object
+                    .properties_mut()
+                    .set_slot_value(0, JsValue::new(len));
                 return Ok(());
             }
         }
@@ -919,22 +919,18 @@ impl Array {
     pub(crate) fn plain_dense_array<'a>(
         o: &'a JsObject,
         context: &Context,
-    ) -> Option<(
-        crate::object::RefMut<'a, crate::object::ErasedObject>,
-        f64,
-        usize,
-    )> {
+    ) -> Option<(ObjectGuardMut<'a>, f64, usize)> {
         if !o.is_array() {
             return None;
         }
         let intrinsics = context.intrinsics();
         let array_shape = intrinsics.templates().array().shape().to_addr_usize();
         let object = o.try_borrow_mut().ok()?;
-        if !object.extensible || object.properties().shape.to_addr_usize() != array_shape {
+        if !object.extensible() || object.shape().to_addr_usize() != array_shape {
             return None;
         }
         // The prototypes, as the shape has them.
-        let array_prototype = object.properties().shape.prototype()?;
+        let array_prototype = object.shape().prototype()?;
         let object_prototype = array_prototype.try_borrow().ok()?.prototype()?;
         if !JsObject::equals(
             &object_prototype,
@@ -946,14 +942,14 @@ impl Array {
         let no_elements = |object: &JsObject| {
             object
                 .try_borrow()
-                .is_ok_and(|object| object.properties().index_property_keys().next().is_none())
+                .is_ok_and(|object| object.properties().indexed_properties_is_empty())
         };
         if !no_elements(&array_prototype) || !no_elements(&object_prototype) {
             return None;
         }
         let properties = object.properties();
-        let len = properties.storage.first()?.as_number()?;
-        let elements = match &properties.indexed_properties {
+        let len = properties.get_slot_value(0).as_number()?;
+        let elements = match &*properties.borrow_indexed() {
             IndexedProperties::DenseI32(vec) => vec.len(),
             IndexedProperties::DenseF64(vec) => vec.len(),
             IndexedProperties::DenseElement(vec) => vec.len(),
@@ -967,21 +963,21 @@ impl Array {
     /// `push` onto a [plain dense array](Self::plain_dense_array) whose length is its count of
     /// elements: the steps append each value and then set `length`, as `set_length` sets it.
     /// Returns the new length, or `None` to take the steps.
-    fn push_dense(o: &JsObject, args: &[JsValue], context: &Context) -> Option<u64> {
+    fn push_dense(o: &JsObject, args: &[JsValue], context: &mut Context) -> Option<u64> {
         let (mut object, len, elements) = Self::plain_dense_array(o, context)?;
         let new_len = elements as u64 + args.len() as u64;
         // A length that is not an array index after the push takes the steps (which throw).
         if len.to_bits() != (elements as f64).to_bits() || new_len >= u64::from(u32::MAX) {
             return None;
         }
-        let properties = object.properties_mut();
+        let mut properties = object.properties_mut();
         for value in args {
-            if !properties.indexed_properties.push_dense(value) {
+            if !properties.push_dense_in(value, &mut context.heap) {
                 return None;
             }
         }
         // NOTE: The "length" property is the first element.
-        properties.storage[0] = HeapVal::from_js_value(JsValue::new(new_len));
+        properties.set_slot_value(0, JsValue::new(new_len));
         Some(new_len)
     }
 
@@ -989,19 +985,25 @@ impl Array {
     /// [plain dense array](Self::plain_dense_array) with no hole before `start`: each `Set`
     /// writes an element or appends one, and `length` does not change. Returns `false`, having
     /// changed nothing, to take the steps.
-    fn fill_dense(o: &JsObject, start: u64, end: u64, value: &JsValue, context: &Context) -> bool {
+    fn fill_dense(
+        o: &JsObject,
+        start: u64,
+        end: u64,
+        value: &JsValue,
+        context: &mut Context,
+    ) -> bool {
         let Some((mut object, len, elements)) = Self::plain_dense_array(o, context) else {
             return false;
         };
         if start > elements as u64 || end as f64 > len {
             return false;
         }
-        let properties = object.properties_mut();
+        let mut properties = object.properties_mut();
         for index in start..end {
             let done = if index < elements as u64 {
                 properties.set_dense_property(index as u32, value)
             } else {
-                properties.indexed_properties.push_dense(value)
+                properties.push_dense_in(value, &mut context.heap)
             };
             debug_assert!(done, "dense elements stay dense");
         }
@@ -1335,30 +1337,23 @@ impl Array {
         // TODO: this optimization could be generalized to many other objects with
         // slot-based dense property maps.
         if o.is_array() {
-            let mut o_borrow = o.borrow_mut();
-            if let IndexedProperties::DenseI32(dense) =
-                &mut o_borrow.properties_mut().indexed_properties
-                && len <= dense.len() as u64
-            {
-                let v = dense.remove(0);
-                drop(o_borrow);
-                Self::set_length(&o, len - 1, context)?;
-                return Ok(v.into());
-            }
-            if let IndexedProperties::DenseF64(dense) =
-                &mut o_borrow.properties_mut().indexed_properties
-                && len <= dense.len() as u64
-            {
-                let v = dense.remove(0);
-                drop(o_borrow);
-                Self::set_length(&o, len - 1, context)?;
-                return Ok(v.into());
-            }
-            if let Some(dense) = o_borrow.properties_mut().dense_indexed_properties_mut()
-                && len <= dense.len() as u64
-            {
-                let v = dense.remove(0).into_js_value();
-                drop(o_borrow);
+            let shifted = o
+                .borrow_mut()
+                .properties_mut()
+                .with_existing_indexed_mut(|indexed| match indexed {
+                    IndexedProperties::DenseI32(dense) if len <= dense.len() as u64 => {
+                        Some(JsValue::from(dense.remove(0)))
+                    }
+                    IndexedProperties::DenseF64(dense) if len <= dense.len() as u64 => {
+                        Some(JsValue::from(dense.remove(0)))
+                    }
+                    IndexedProperties::DenseElement(dense) if len <= dense.len() as u64 => {
+                        Some(dense.remove(0).into_js_value())
+                    }
+                    _ => None,
+                })
+                .flatten();
+            if let Some(v) = shifted {
                 Self::set_length(&o, len - 1, context)?;
                 return Ok(v);
             }
@@ -3669,7 +3664,7 @@ fn array_exotic_define_own_property(
             // we know the position of the "length" property.
             if u64::from(new_len) < (2u64.pow(32) - 1) {
                 let borrowed_object = obj.borrow();
-                if borrowed_object.properties().shape.to_addr_usize()
+                if borrowed_object.shape().to_addr_usize()
                     == context
                         .intrinsics()
                         .templates()
@@ -3677,14 +3672,14 @@ fn array_exotic_define_own_property(
                         .shape()
                         .to_addr_usize()
                 {
-                    let old_len = borrowed_object.properties().storage[0].to_js_value();
+                    let old_len = borrowed_object.properties().get_slot_value(0);
                     drop(borrowed_object);
                     let old_len = old_len.to_u32(context)?;
                     if new_len >= old_len {
                         if ordinary_define_own_property(obj, key, desc, context)? {
-                            let mut borrowed_object = obj.borrow_mut();
-                            borrowed_object.properties_mut().storage[0] =
-                                HeapVal::from_js_value(JsValue::new(new_len));
+                            obj.borrow_mut()
+                                .properties_mut()
+                                .set_slot_value(0, JsValue::new(new_len));
                             return Ok(true);
                         }
                         return Ok(false);
@@ -3852,8 +3847,9 @@ fn array_set_length(
     let ordered_keys = {
         let mut keys: Vec<_> = obj
             .borrow()
-            .properties
-            .index_property_keys()
+            .properties()
+            .index_property_keys_vec()
+            .into_iter()
             .filter(|idx| new_len <= *idx && *idx < u32::MAX)
             .collect();
         keys.sort_unstable_by(|x, y| y.cmp(x));

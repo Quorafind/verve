@@ -6,7 +6,7 @@ use crate::{
     object::{
         JsObject,
         internal_methods::{
-            InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+            InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS_BASE,
             ordinary_define_own_property, ordinary_delete, ordinary_get, ordinary_get_own_property,
             ordinary_set, ordinary_try_get,
         },
@@ -72,7 +72,10 @@ impl UnmappedArguments {
         //    c. Set index to index + 1.
         obj.borrow_mut()
             .properties_mut()
-            .override_indexed_properties(arguments_list.iter().cloned().collect());
+            .override_indexed_properties_in(
+                arguments_list.iter().cloned().collect(),
+                &mut context.heap,
+            );
 
         // 9. Return obj.
         obj
@@ -98,7 +101,7 @@ impl JsData for MappedArguments {
             __get__: arguments_exotic_get,
             __set__: arguments_exotic_set,
             __delete__: arguments_exotic_delete,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         &METHODS
@@ -271,7 +274,7 @@ impl MappedArguments {
         //     in the environment are initialized.
         obj.borrow_mut()
             .properties_mut()
-            .override_indexed_properties(arguments_list.iter().cloned().collect());
+            .override_indexed_properties_in(arguments_list.iter().cloned().collect(), heap);
 
         // 22. Return obj.
         obj

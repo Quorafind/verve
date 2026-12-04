@@ -173,7 +173,7 @@ impl JsValue {
                 } else {
                     let mut map = Map::new();
 
-                    for index in obj.borrow().properties().index_property_keys() {
+                    for index in obj.borrow().properties().index_property_keys_vec() {
                         let key = index.to_string();
                         let value = value_by_prop_key(index.into(), context)?;
                         if let Some(value) = value {
@@ -181,7 +181,7 @@ impl JsValue {
                         }
                     }
 
-                    for property_key in obj.borrow().properties().shape.keys() {
+                    for property_key in obj.borrow().shape().keys() {
                         let key = match &property_key {
                             PropertyKey::String(string) => string.to_std_string_escaped(),
                             PropertyKey::Index(i) => i.get().to_string(),

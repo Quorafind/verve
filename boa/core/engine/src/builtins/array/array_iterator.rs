@@ -127,9 +127,8 @@ impl ArrayIterator {
         let array = iterator.array.try_borrow().map_err(|_| Declined)?;
         let length = array
             .properties()
-            .storage
-            .first()
-            .and_then(crate::heap::HeapVal::as_i32)
+            .get_slot_value(0)
+            .as_i32()
             .and_then(|length| u64::try_from(length).ok())
             .ok_or(Declined)?;
         if index >= length {

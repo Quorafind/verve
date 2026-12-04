@@ -18,7 +18,7 @@ use crate::{
     object::{
         FunctionObjectBuilder, JsData, JsFunction, JsPromise,
         internal_methods::{
-            CallValue, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+            CallValue, InternalObjectMethods, ORDINARY_INTERNAL_METHODS_BASE,
             get_prototype_from_constructor,
         },
     },
@@ -98,13 +98,13 @@ impl JsData for NativeFunctionObject {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
         static FUNCTION: InternalObjectMethods = InternalObjectMethods {
             __call__: native_function_call,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         static CONSTRUCTOR: InternalObjectMethods = InternalObjectMethods {
             __call__: native_function_call,
             __construct__: native_function_construct,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         if self.constructor.is_some() {

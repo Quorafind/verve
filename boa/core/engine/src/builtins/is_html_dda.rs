@@ -17,7 +17,8 @@ use crate::{
     object::{
         JsData, JsObject,
         internal_methods::{
-            CallValue, InternalMethodCallContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+            CallValue, InternalMethodCallContext, InternalObjectMethods,
+            ORDINARY_INTERNAL_METHODS_BASE,
         },
     },
 };
@@ -36,7 +37,7 @@ impl JsData for IsHTMLDDA {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
         static IS_HTML_DDA_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
             __call__: is_html_dda_call,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
         &IS_HTML_DDA_INTERNAL_METHODS
     }

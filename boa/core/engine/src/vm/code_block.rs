@@ -1368,8 +1368,10 @@ pub(crate) fn create_function_object(
     let constructor = template.create_in(function, storage, &mut context.heap);
 
     if let Some(constructor_prototype) = &constructor_prototype {
-        constructor_prototype.borrow_mut().properties_mut().storage[0] =
-            crate::heap::HeapVal::from_js_value(constructor.clone().into());
+        constructor_prototype
+            .borrow_mut()
+            .properties_mut()
+            .set_slot_value(0, constructor.clone().into());
     }
     constructor
 }
@@ -1478,8 +1480,10 @@ pub(crate) fn create_function_object_fast(
                 &mut context.heap,
             );
 
-        prototype.borrow_mut().properties_mut().storage[0] =
-            crate::heap::HeapVal::from_js_value(constructor.clone().into());
+        prototype
+            .borrow_mut()
+            .properties_mut()
+            .set_slot_value(0, constructor.clone().into());
 
         constructor
     }

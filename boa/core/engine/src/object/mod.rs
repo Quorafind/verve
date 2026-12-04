@@ -2,16 +2,14 @@
 //!
 //! For the builtin object wrappers, please see [`object::builtins`][builtins] for implementors.
 
-use datatypes::ObjectData;
+pub use guard::{ObjectGuard, ObjectGuardMut, PropertiesView, PropertiesViewMut};
 pub use jsobject::{RecursionLimiter, Ref, RefMut};
 pub use operations::IntegrityLevel;
 pub use property_map::*;
-use thin_vec::ThinVec;
 
-use self::{internal_methods::ORDINARY_INTERNAL_METHODS, shape::Shape};
 use crate::{
     Context, JsString, JsSymbol, JsValue,
-    builtins::{OrdinaryObject, function::ConstructorKind},
+    builtins::function::ConstructorKind,
     context::intrinsics::StandardConstructor,
     heap::{HeapObj, HeapVal},
     js_string,
@@ -30,6 +28,8 @@ use std::{
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod cell;
+pub(crate) mod guard;
 pub(crate) mod header;
 pub(crate) mod internal_methods;
 pub(crate) mod slots;
@@ -57,11 +57,6 @@ pub const PROTOTYPE: JsString = js_string!("prototype");
 ///
 /// A `None` values means that the prototype is the `null` value.
 pub type JsPrototype = Option<JsObject>;
-
-/// The internal storage of an object's property values.
-///
-/// The [`shape::Shape`] contains the property names and attributes.
-pub(crate) type ObjectStorage = Vec<HeapVal>;
 
 /// This trait allows Rust types to be passed around as objects.
 ///
@@ -166,46 +161,6 @@ impl dyn NativeObject {
     }
 }
 
-/// The internal representation of a JavaScript object.
-#[derive(Debug, Trace)]
-// SAFETY: This type must use `#[repr(C)]` to prevent the compiler from reordering fields,
-//         as it is used for casting between types.
-#[repr(C)]
-pub struct Object<T: ?Sized> {
-    /// The collection of properties contained in the object
-    pub(crate) properties: PropertyMap,
-    /// Whether it can have new properties added to it.
-    pub(crate) extensible: bool,
-    /// The `[[PrivateElements]]` internal slot.
-    private_elements: ThinVec<(PrivateName, StoredPrivateElement)>,
-    /// The inner object data
-    data: ObjectData<T>,
-}
-
-impl<T: Default> Default for Object<T> {
-    fn default() -> Self {
-        Self {
-            properties: PropertyMap::default(),
-            extensible: true,
-            private_elements: ThinVec::new(),
-            data: ObjectData::default(),
-        }
-    }
-}
-
-impl<T: Default> Object<T> {
-    /// Creates a default [`Object<T>`] whose property map shape is allocated in `heap`.
-    #[must_use]
-    pub(crate) fn default_in(heap: &mut boa_heap::Heap) -> Self {
-        Self {
-            properties: PropertyMap::default_in(heap),
-            extensible: true,
-            private_elements: ThinVec::new(),
-            data: ObjectData::default(),
-        }
-    }
-}
-
 /// A Private Name.
 #[derive(Clone, Debug, PartialEq, Eq, Trace)]
 pub struct PrivateName {
@@ -242,12 +197,9 @@ pub enum PrivateElement {
     },
 }
 
-/// In-heap storage representation for `Object::private_elements`.
-///
-/// Keeps [`PrivateElement`]'s public API unchanged while storing heap slots via [`HeapVal`] and
-/// [`HeapObj`].
+/// In-heap storage representation for private elements stored inside `Context::private_elements`.
 #[derive(Clone, Debug, Trace)]
-enum StoredPrivateElement {
+pub(crate) enum StoredPrivateElement {
     Field(HeapVal),
     Method(HeapObj),
     Accessor {
@@ -257,7 +209,7 @@ enum StoredPrivateElement {
 }
 
 impl StoredPrivateElement {
-    fn from_private_element(element: PrivateElement) -> Self {
+    pub(crate) fn from_private_element(element: PrivateElement) -> Self {
         match element {
             PrivateElement::Field(value) => Self::Field(HeapVal::from_js_value(value)),
             PrivateElement::Method(method) => Self::Method(HeapObj::from_js_object(method)),
@@ -268,7 +220,7 @@ impl StoredPrivateElement {
         }
     }
 
-    fn to_private_element(&self) -> PrivateElement {
+    pub(crate) fn to_private_element(&self) -> PrivateElement {
         match self {
             Self::Field(value) => PrivateElement::Field(value.to_js_value()),
             Self::Method(method) => PrivateElement::Method(method.to_js_object()),
@@ -277,121 +229,6 @@ impl StoredPrivateElement {
                 setter: setter.as_ref().map(HeapObj::to_js_object),
             },
         }
-    }
-}
-
-impl<T: ?Sized> Object<T> {
-    /// Returns the shape of the object.
-    #[must_use]
-    pub const fn shape(&self) -> &Shape {
-        &self.properties.shape
-    }
-
-    /// Returns the data of the object.
-    #[inline]
-    #[must_use]
-    pub fn data(&self) -> &T {
-        self.data.as_ref()
-    }
-
-    /// Returns the data of the object.
-    #[inline]
-    #[must_use]
-    pub fn data_mut(&mut self) -> &mut T {
-        self.data.as_mut()
-    }
-
-    /// Gets the prototype instance of this object.
-    #[inline]
-    #[must_use]
-    pub fn prototype(&self) -> JsPrototype {
-        self.properties.shape.prototype()
-    }
-
-    /// Sets the prototype instance of the object.
-    ///
-    /// [More information][spec]
-    ///
-    /// [spec]: https://tc39.es/ecma262/#sec-invariants-of-the-essential-internal-methods
-    #[track_caller]
-    pub fn set_prototype<O: Into<JsPrototype>>(&mut self, prototype: O) -> bool {
-        with_fallback_heap(|heap| self.set_prototype_in(prototype, heap))
-    }
-
-    /// Sets the prototype instance of the object, allocating any new shape in `heap`.
-    #[track_caller]
-    pub fn set_prototype_in<O: Into<JsPrototype>>(
-        &mut self,
-        prototype: O,
-        heap: &mut boa_heap::Heap,
-    ) -> bool {
-        let prototype = prototype.into();
-        if self.extensible {
-            self.properties.shape = self
-                .properties
-                .shape
-                .change_prototype_transition(prototype, heap);
-            true
-        } else {
-            // If target is non-extensible, [[SetPrototypeOf]] must return false
-            // unless V is the SameValue as the target's observed [[GetPrototypeOf]] value.
-            self.prototype() == prototype
-        }
-    }
-
-    /// Returns the properties of the object.
-    #[inline]
-    #[must_use]
-    pub const fn properties(&self) -> &PropertyMap {
-        &self.properties
-    }
-
-    #[inline]
-    pub(crate) fn properties_mut(&mut self) -> &mut PropertyMap {
-        &mut self.properties
-    }
-
-    /// Inserts a field in the object `properties` using `heap` without checking if it's writable.
-    pub(crate) fn insert_in<K, P>(&mut self, key: K, property: P, heap: &mut boa_heap::Heap) -> bool
-    where
-        K: Into<PropertyKey>,
-        P: Into<PropertyDescriptor>,
-    {
-        self.properties
-            .insert_in(&key.into(), property.into(), heap)
-    }
-
-    /// Helper function for property removal without checking if it's configurable.
-    ///
-    /// Returns `true` if the property was removed, `false` otherwise.
-    #[inline]
-    pub(crate) fn remove_in(&mut self, key: &PropertyKey, heap: &mut boa_heap::Heap) -> bool {
-        self.properties.remove_in(key, heap)
-    }
-
-    /// Append a private element to an object.
-    pub(crate) fn append_private_element(&mut self, name: PrivateName, element: PrivateElement) {
-        let element = StoredPrivateElement::from_private_element(element);
-        if let StoredPrivateElement::Accessor { getter, setter } = &element {
-            for (key, value) in &mut self.private_elements {
-                if name == *key
-                    && let StoredPrivateElement::Accessor {
-                        getter: existing_getter,
-                        setter: existing_setter,
-                    } = value
-                {
-                    if existing_getter.is_none() {
-                        existing_getter.clone_from(getter);
-                    }
-                    if existing_setter.is_none() {
-                        existing_setter.clone_from(setter);
-                    }
-                    return;
-                }
-            }
-        }
-
-        self.private_elements.push((name, element));
     }
 }
 
@@ -514,16 +351,44 @@ impl<'realm> FunctionObjectBuilder<'realm> {
     #[must_use]
     pub fn build_in(mut self, heap: &mut boa_heap::Heap) -> JsFunction {
         self.function.materialize_in(heap);
-        let object = self.realm.intrinsics().templates().function().create_in(
-            NativeFunctionObject {
-                f: self.function,
-                name: self.name.clone(),
-                constructor: self.constructor,
-                realm: Some(self.realm.clone()),
-            },
-            vec![self.length.into(), self.name.into()],
-            heap,
-        );
+        let template = self.realm.intrinsics().templates().function();
+        let data = NativeFunctionObject {
+            f: self.function,
+            name: self.name.clone(),
+            constructor: self.constructor,
+            realm: Some(self.realm.clone()),
+        };
+        let object = if heap.is_live(template.shape().cell_ptr()) {
+            template.create_in(data, vec![self.length.into(), self.name.into()], heap)
+        } else {
+            let proto = self
+                .realm
+                .intrinsics()
+                .constructors()
+                .function()
+                .prototype();
+            let obj = JsObject::new_unique_in(proto, data, heap).upcast();
+            let ro = Attribute::CONFIGURABLE;
+            obj.insert_in(
+                js_string!("length"),
+                PropertyDescriptor::builder()
+                    .value(self.length)
+                    .writable(ro.writable())
+                    .enumerable(ro.enumerable())
+                    .configurable(ro.configurable()),
+                heap,
+            );
+            obj.insert_in(
+                js_string!("name"),
+                PropertyDescriptor::builder()
+                    .value(self.name)
+                    .writable(ro.writable())
+                    .enumerable(ro.enumerable())
+                    .configurable(ro.configurable()),
+                heap,
+            );
+            obj
+        };
 
         JsFunction::from_object_unchecked(object)
     }
@@ -694,9 +559,9 @@ impl<'ctx> ObjectInitializer<'ctx> {
 pub struct ConstructorBuilder<'ctx> {
     context: &'ctx mut Context,
     function: NativeFunction,
-    constructor_object: Object<OrdinaryObject>,
+    static_properties: Vec<(PropertyKey, PropertyDescriptor)>,
     has_prototype_property: bool,
-    prototype: Object<OrdinaryObject>,
+    prototype: JsObject,
     name: JsString,
     length: usize,
     callable: bool,
@@ -709,23 +574,12 @@ impl<'ctx> ConstructorBuilder<'ctx> {
     /// Create a new `ConstructorBuilder`.
     #[inline]
     pub fn new(context: &'ctx mut Context, function: NativeFunction) -> ConstructorBuilder<'ctx> {
-        let constructor_props = PropertyMap::default_in(&mut context.heap);
-        let prototype_props = PropertyMap::default_in(&mut context.heap);
+        let prototype = JsObject::with_null_proto_in(&mut context.heap);
         Self {
             context,
             function,
-            constructor_object: Object {
-                data: ObjectData::new(OrdinaryObject),
-                properties: constructor_props,
-                extensible: true,
-                private_elements: ThinVec::new(),
-            },
-            prototype: Object {
-                data: ObjectData::new(OrdinaryObject),
-                properties: prototype_props,
-                extensible: true,
-                private_elements: ThinVec::new(),
-            },
+            static_properties: Vec::new(),
+            prototype,
             length: 0,
             name: js_string!(),
             callable: true,
@@ -777,15 +631,15 @@ impl<'ctx> ConstructorBuilder<'ctx> {
             .constructor(false)
             .build_in(&mut self.context.heap);
 
-        self.constructor_object.insert_in(
+        self.static_properties.push((
             binding.binding,
             PropertyDescriptor::builder()
                 .value(function)
                 .writable(true)
                 .enumerable(false)
-                .configurable(true),
-            &mut self.context.heap,
-        );
+                .configurable(true)
+                .build(),
+        ));
         self
     }
 
@@ -815,9 +669,9 @@ impl<'ctx> ConstructorBuilder<'ctx> {
             .value(value)
             .writable(attribute.writable())
             .enumerable(attribute.enumerable())
-            .configurable(attribute.configurable());
-        self.constructor_object
-            .insert_in(key, property, &mut self.context.heap);
+            .configurable(attribute.configurable())
+            .build();
+        self.static_properties.push((key.into(), property));
         self
     }
 
@@ -857,9 +711,9 @@ impl<'ctx> ConstructorBuilder<'ctx> {
             .maybe_get(get)
             .maybe_set(set)
             .enumerable(attribute.enumerable())
-            .configurable(attribute.configurable());
-        self.constructor_object
-            .insert_in(key, property, &mut self.context.heap);
+            .configurable(attribute.configurable())
+            .build();
+        self.static_properties.push((key.into(), property));
         self
     }
 
@@ -881,9 +735,7 @@ impl<'ctx> ConstructorBuilder<'ctx> {
         K: Into<PropertyKey>,
         P: Into<PropertyDescriptor>,
     {
-        let property = property.into();
-        self.constructor_object
-            .insert_in(key, property, &mut self.context.heap);
+        self.static_properties.push((key.into(), property.into()));
         self
     }
 
@@ -983,14 +835,9 @@ impl<'ctx> ConstructorBuilder<'ctx> {
                     .object()
                     .prototype();
                 self.prototype
-                    .set_prototype_in(obj_proto, &mut self.context.heap);
+                    .set_prototype_in(Some(obj_proto), &mut self.context.heap);
             }
-
-            JsObject::from_object_and_vtable_in(
-                self.prototype,
-                &ORDINARY_INTERNAL_METHODS,
-                &mut self.context.heap,
-            )
+            self.prototype
         };
 
         let constructor = {
@@ -1001,46 +848,39 @@ impl<'ctx> ConstructorBuilder<'ctx> {
                 constructor: self.kind,
                 realm: Some(self.context.realm().clone()),
             };
-            let internal_methods = data.internal_methods();
-            let mut constructor = Object {
-                properties: self.constructor_object.properties,
-                extensible: self.constructor_object.extensible,
-                private_elements: self.constructor_object.private_elements,
-                data: ObjectData::new(data),
-            };
-
-            constructor.insert_in(StaticJsStrings::LENGTH, length, &mut self.context.heap);
-            constructor.insert_in(js_string!("name"), name, &mut self.context.heap);
-
-            if let Some(proto) = self.custom_prototype.take() {
-                constructor.set_prototype_in(proto, &mut self.context.heap);
+            let ctor_proto = if let Some(proto) = self.custom_prototype.take() {
+                proto
             } else {
-                let fn_proto = self
-                    .context
-                    .intrinsics()
-                    .constructors()
-                    .function()
-                    .prototype();
-                constructor.set_prototype_in(fn_proto, &mut self.context.heap);
+                Some(
+                    self.context
+                        .intrinsics()
+                        .constructors()
+                        .function()
+                        .prototype(),
+                )
+            };
+            let constructor =
+                JsObject::from_proto_and_data_in(ctor_proto, data, &mut self.context.heap);
+            {
+                let mut ctor_mut = constructor.borrow_mut();
+                for (key, prop) in self.static_properties {
+                    ctor_mut.insert_in(key, prop, &mut self.context.heap);
+                }
+                ctor_mut.insert_in(StaticJsStrings::LENGTH, length, &mut self.context.heap);
+                ctor_mut.insert_in(js_string!("name"), name, &mut self.context.heap);
+                if self.has_prototype_property {
+                    ctor_mut.insert_in(
+                        PROTOTYPE,
+                        PropertyDescriptor::builder()
+                            .value(prototype.clone())
+                            .writable(false)
+                            .enumerable(false)
+                            .configurable(false),
+                        &mut self.context.heap,
+                    );
+                }
             }
-
-            if self.has_prototype_property {
-                constructor.insert_in(
-                    PROTOTYPE,
-                    PropertyDescriptor::builder()
-                        .value(prototype.clone())
-                        .writable(false)
-                        .enumerable(false)
-                        .configurable(false),
-                    &mut self.context.heap,
-                );
-            }
-
-            JsObject::from_object_and_vtable_in(
-                constructor,
-                internal_methods,
-                &mut self.context.heap,
-            )
+            constructor
         };
 
         {

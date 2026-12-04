@@ -4,7 +4,7 @@ use crate::{
     property::{PropertyDescriptor, PropertyKey},
 };
 
-use super::{InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS};
+use super::{InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS_BASE};
 
 impl JsData for JsString {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
@@ -12,7 +12,7 @@ impl JsData for JsString {
             __get_own_property__: string_exotic_get_own_property,
             __define_own_property__: string_exotic_define_own_property,
             __own_property_keys__: string_exotic_own_property_keys,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         &METHODS
@@ -62,7 +62,7 @@ pub(crate) fn string_exotic_define_own_property(
     // 3. If stringDesc is not undefined, then
     if let Some(string_desc) = string_desc {
         // a. Let extensible be S.[[Extensible]].
-        let extensible = obj.borrow().extensible;
+        let extensible = obj.borrow().extensible();
         // b. Return ! IsCompatiblePropertyDescriptor(extensible, Desc, stringDesc).
         Ok(super::is_compatible_property_descriptor(
             extensible,
@@ -107,8 +107,9 @@ pub(crate) fn string_exotic_own_property_keys(
     //      a. Add P as the last element of keys.
     let mut remaining_indices: Vec<_> = obj
         .borrow()
-        .properties
-        .index_property_keys()
+        .properties()
+        .index_property_keys_vec()
+        .into_iter()
         .filter(|idx| (*idx as usize) >= len)
         .collect();
     remaining_indices.sort_unstable();
@@ -121,7 +122,7 @@ pub(crate) fn string_exotic_own_property_keys(
     // 8. For each own property key P of O such that Type(P) is Symbol, in ascending
     // chronological order of property creation, do
     //      a. Add P as the last element of keys.
-    keys.extend(obj.borrow().properties.shape.keys());
+    keys.extend(obj.borrow().shape().keys());
 
     // 9. Return keys.
     Ok(keys)
