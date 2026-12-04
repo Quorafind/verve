@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use boa_jit_abi::{Bump, CELL_ALIGN, RawValue};
+use boa_jit_abi::{Bump, CELL_ALIGN, FORWARDING_BIT, HEAP_SHAPE_BIT, RawValue};
 
 use crate::global::{Global, GlobalTable, GlobalValue};
 use crate::handle::{Gc, HeapCell, NoGc, Value};
@@ -24,8 +24,9 @@ use crate::moving::{
 };
 use crate::perm::PermSpace;
 use crate::raw::{
-    CellPtr, CellRef, CellShape, EphemeronValueSlotRef, GlobalSlab, LARGE_THRESHOLD, LINE_SIZE,
-    RawGlobalSlot, RawRegion, RawValueSlotRef, ScopeArena, SizeRule, WeakSlotRef, align_up,
+    CellHeader, CellPtr, CellRef, CellShape, EphemeronValueSlotRef, GlobalSlab, LARGE_THRESHOLD,
+    LINE_SIZE, RawGlobalSlot, RawRegion, RawValueSlotRef, ScopeArena, SizeRule, WeakSlotRef,
+    align_up, drop_raw_global, raw_global_cell_ptr, raw_global_from_cell, read_shape_instance_kind,
 };
 use crate::scope::{Local, Scope};
 use crate::stats::{HeapConfig, HeapStats};
@@ -91,6 +92,7 @@ type EphemeronValueEntry = (WeakSlotRef, EphemeronValueSlotRef, Option<fn(RawVal
 #[derive(Debug, Default)]
 pub struct Visitor {
     pub(crate) cells: Vec<CellPtr>,
+    pub(crate) direct_cells: Vec<CellPtr>,
     pub(crate) value_slots: Vec<RawValueSlotRef>,
     pub(crate) readonly_cells: Vec<CellPtr>,
     pub(crate) invalid_raw_targets: Vec<usize>,
@@ -110,6 +112,7 @@ impl Visitor {
 
     pub(crate) fn clear(&mut self, all: bool) {
         self.cells.clear();
+        self.direct_cells.clear();
         self.value_slots.clear();
         self.invalid_raw_targets.clear();
         self.saw_weak_or_ephemeron = false;
@@ -138,6 +141,7 @@ impl Visitor {
     /// current collection since the caller did not expose a writable slot).
     pub fn visit_cell(&mut self, cell: CellPtr) {
         self.cells.push(cell);
+        self.direct_cells.push(cell);
         self.readonly_cells.push(cell);
     }
 
@@ -148,6 +152,7 @@ impl Visitor {
             match CellPtr::from_addr(addr) {
                 Some(ptr) => {
                     self.cells.push(ptr);
+                    self.direct_cells.push(ptr);
                     self.readonly_cells.push(ptr);
                 }
                 None => self.invalid_raw_targets.push(addr),
@@ -802,8 +807,10 @@ impl Heap {
     ) -> CellPtr {
         assert!(matches!(shape.kind.size, SizeRule::Dynamic(_)) && total_bytes >= CELL_ALIGN);
         self.register_shape(shape);
-        let aligned = align_up(total_bytes, CELL_ALIGN);
-        let fin = shape.kind.finalize.is_some();
+        let (aligned, fin) = (
+            align_up(total_bytes, CELL_ALIGN),
+            shape.kind.finalize.is_some(),
+        );
         let cell = self.alloc_in_space(fin, aligned, true, |m, o| {
             m.write_dynamic(o, shape, total_bytes, init)
         });
@@ -811,17 +818,110 @@ impl Heap {
         cell
     }
 
-    /// Allocates an immortal, non-moving fixed-size cell in `PermSpace`.
+    /// Allocates a variable-size cell in `ImmixSpace` (`<= 8 KiB`) or `LargeSpace`, passing its
+    /// `CELL_ALIGN`-aligned base pointer (`+0`, header written, bytes `8..total_bytes` zeroed) to `init`.
     ///
     /// # Panics
     ///
-    /// Panics if `shape.kind.size` mismatches `size_of::<T>()` or `init` lacks a matching [`crate::CellHeader`].
-    pub fn alloc_perm<T: 'static>(&mut self, shape: &'static CellShape, init: T) -> CellPtr {
-        let (aligned, fin) = self.prepare_fixed::<T>(shape);
-        let owner_slab = self.global_slab.owner_ptr();
-        let cell = self.perm.alloc_with(owner_slab, fin, aligned, |m, o| {
-            m.write_fixed(o, shape, init)
+    /// Panics if `shape.kind.size` is not `SizeRule::Dynamic`, `total_bytes < 8`, or the size rule disagrees.
+    pub fn alloc_dynamic_raw<F: FnOnce(*mut u8)>(
+        &mut self,
+        shape: &'static CellShape,
+        total_bytes: usize,
+        init: F,
+    ) -> CellPtr {
+        assert!(matches!(shape.kind.size, SizeRule::Dynamic(_)) && total_bytes >= CELL_ALIGN);
+        self.register_shape(shape);
+        let (aligned, fin) = (
+            align_up(total_bytes, CELL_ALIGN),
+            shape.kind.finalize.is_some(),
+        );
+        let cell = self.alloc_in_space(fin, aligned, true, |m, o| {
+            m.write_raw_cell(o, CellHeader::new(shape), total_bytes, init)
         });
+        assert_eq!(cell.as_cell_ref().byte_size(), aligned);
+        cell
+    }
+
+    /// Allocates an immortal, non-moving variable-size cell in `PermSpace` with raw base-pointer init.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `shape.kind.size` is not `SizeRule::Dynamic`, `total_bytes < 8`, or the size rule disagrees.
+    pub fn alloc_perm_dynamic_raw<F: FnOnce(*mut u8)>(
+        &mut self,
+        shape: &'static CellShape,
+        total_bytes: usize,
+        init: F,
+    ) -> CellPtr {
+        assert!(matches!(shape.kind.size, SizeRule::Dynamic(_)) && total_bytes >= CELL_ALIGN);
+        self.register_shape(shape);
+        let (aligned, fin) = (
+            align_up(total_bytes, CELL_ALIGN),
+            shape.kind.finalize.is_some(),
+        );
+        let cell = self.alloc_in_perm(fin, aligned, |m, o| {
+            m.write_raw_cell(o, CellHeader::new(shape), total_bytes, init)
+        });
+        assert_eq!(cell.as_cell_ref().byte_size(), aligned);
+        cell
+    }
+
+    /// Allocates a heap-shaped cell (`HEAP_SHAPE_BIT`) in `ImmixSpace` or `LargeSpace`, writing
+    /// `shape.addr() | HEAP_SHAPE_BIT [| PREFIX_SLAB_BIT]` at `+0` and passing `+0` to `init`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `shape` is not a live static-header cell, `total_bytes < 8`, or size mismatches.
+    pub fn alloc_heap_shaped_raw<F: FnOnce(*mut u8)>(
+        &mut self,
+        shape: CellPtr,
+        total_bytes: usize,
+        init: F,
+    ) -> CellPtr {
+        assert!(
+            self.is_live(shape)
+                && (shape.read_header_word() & (FORWARDING_BIT | HEAP_SHAPE_BIT)) == 0
+                && total_bytes >= CELL_ALIGN
+        );
+        let live_shape = if !self.is_defer_zeal() && self.will_trigger_zeal() {
+            let root = raw_global_from_cell(shape);
+            self.note_allocation_zeal();
+            let updated = raw_global_cell_ptr(root).expect("rooted heap shape survived zeal GC");
+            let _ = drop_raw_global(root);
+            updated
+        } else {
+            self.note_allocation_zeal();
+            shape
+        };
+        let kind = read_shape_instance_kind(live_shape);
+        let aligned = align_up(total_bytes, CELL_ALIGN);
+        if let SizeRule::Fixed(n) = kind.size {
+            assert_eq!(align_up(n, CELL_ALIGN), aligned);
+        }
+        let fin = kind.finalize.is_some();
+        let cell = self.alloc_in_space(fin, aligned, false, |m, o| {
+            m.write_raw_cell(
+                o,
+                CellHeader::from_heap_shape(live_shape),
+                total_bytes,
+                init,
+            )
+        });
+        assert_eq!(cell.as_cell_ref().byte_size(), aligned);
+        cell
+    }
+
+    fn alloc_in_perm(
+        &mut self,
+        has_finalize: bool,
+        aligned: usize,
+        write: impl FnOnce(&mut RawRegion, usize) -> CellPtr,
+    ) -> CellPtr {
+        let owner_slab = self.global_slab.owner_ptr();
+        let cell = self
+            .perm
+            .alloc_with(owner_slab, has_finalize, aligned, write);
         self.stats.allocated_bytes += aligned;
         self.stats.live_bytes += aligned;
         (self.stats.perm_objects, self.stats.perm_bytes) =
@@ -833,6 +933,16 @@ impl Heap {
             self.record_weak_owner(cell);
         }
         cell
+    }
+
+    /// Allocates an immortal, non-moving fixed-size cell in `PermSpace`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `shape.kind.size` mismatches `size_of::<T>()` or `init` lacks a matching [`crate::CellHeader`].
+    pub fn alloc_perm<T: 'static>(&mut self, shape: &'static CellShape, init: T) -> CellPtr {
+        let (aligned, fin) = self.prepare_fixed::<T>(shape);
+        self.alloc_in_perm(fin, aligned, |m, o| m.write_fixed(o, shape, init))
     }
 
     /// Borrows a validated [`CellRef`] if `cell` currently refers to a live cell in any space.
@@ -1311,8 +1421,13 @@ impl Heap {
         work.visitor
             .ephemeron_value_slots
             .extend(root_visitor.ephemeron_value_slots.iter().copied());
-        for &cell in &root_visitor.cells {
+        for &cell in &root_visitor.direct_cells {
             self.mark_cell(cell, work);
+        }
+        for slot in &root_visitor.value_slots {
+            if let Some(cell) = CellPtr::from_object_raw_value(slot.get()) {
+                self.mark_cell(cell, work);
+            }
         }
     }
 
@@ -1345,6 +1460,9 @@ impl Heap {
         for cell in perm_cells {
             work.visitor.clear(false);
             let r = cell.as_cell_ref();
+            if let Some(shape) = r.heap_shape() {
+                self.mark_cell(shape, work);
+            }
             (r.kind().trace)(r, &mut work.visitor);
             if work.visitor.saw_weak_or_ephemeron {
                 self.record_weak_owner(cell);
@@ -1362,6 +1480,9 @@ impl Heap {
             self.clear_logged(owner);
             rem_visitor.clear(true);
             let r = owner.as_cell_ref();
+            if let Some(shape) = r.heap_shape() {
+                self.mark_cell(shape, work);
+            }
             (r.kind().trace)(r, &mut rem_visitor);
             if rem_visitor.saw_weak_or_ephemeron {
                 self.record_weak_owner(owner);
@@ -1495,6 +1616,9 @@ impl Heap {
             while let Some(cell) = work.stack.pop() {
                 work.visitor.clear(false);
                 let r = cell.as_cell_ref();
+                if let Some(shape) = r.heap_shape() {
+                    self.mark_cell(shape, work);
+                }
                 (r.kind().trace)(r, &mut work.visitor);
                 if work.visitor.saw_weak_or_ephemeron {
                     self.record_weak_owner(cell);

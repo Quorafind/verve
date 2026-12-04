@@ -12,7 +12,9 @@ use core::mem::{align_of, size_of};
 use core::ptr::{self, NonNull};
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
 
-use boa_jit_abi::{CELL_ALIGN, FORWARDING_BIT, RawValue};
+use boa_jit_abi::{
+    CELL_ALIGN, FORWARDING_BIT, HEAP_SHAPE_BIT, RawValue, SHAPE_INSTANCE_KIND_OFFSET,
+};
 
 use crate::gc::Visitor;
 use crate::immix::BlockSideTable;
@@ -47,7 +49,8 @@ pub const IMMIX_HEADER_BYTES: usize = 2 * CELL_ALIGN;
 /// Low-bit marker (`bit 1`) placed in `LargeSpace` and `PermSpace` cell headers to indicate that
 /// the owning [`GlobalSlab`] pointer is stored at `cell.addr() - CELL_ALIGN`.
 pub const PREFIX_SLAB_BIT: usize = 0x2;
-const HEADER_FLAGS_MASK: usize = FORWARDING_BIT | PREFIX_SLAB_BIT;
+/// Bitmask of all low header flag bits (`FORWARDING_BIT | PREFIX_SLAB_BIT | HEAP_SHAPE_BIT`).
+pub(crate) const HEADER_FLAGS_MASK: usize = FORWARDING_BIT | PREFIX_SLAB_BIT | HEAP_SHAPE_BIT;
 
 const _: () = {
     assert!(BLOCK_SIZE.is_power_of_two() && LINE_SIZE.is_power_of_two() && CELL_ALIGN == 8);
@@ -59,7 +62,11 @@ const _: () = {
     assert!(size_of::<Cell<RawValue>>() == CELL_ALIGN);
     assert!(align_of::<CellShape>() >= CELL_ALIGN);
     assert!((FORWARDING_BIT & PREFIX_SLAB_BIT) == 0);
+    assert!((FORWARDING_BIT & HEAP_SHAPE_BIT) == 0);
+    assert!((PREFIX_SLAB_BIT & HEAP_SHAPE_BIT) == 0);
+    assert!(HEADER_FLAGS_MASK == 0x7);
     assert!((HEADER_FLAGS_MASK & !(CELL_ALIGN - 1)) == 0);
+    assert!(SHAPE_INSTANCE_KIND_OFFSET == CELL_ALIGN);
 };
 
 /// Rounds `size` up to the next multiple of power-of-two `align`.
@@ -93,13 +100,24 @@ impl CellHeader {
         Self(NonNull::from_ref(shape))
     }
 
+    /// Creates a header pointing to a heap `ShapeCell` tagged with [`HEAP_SHAPE_BIT`].
+    #[must_use]
+    pub fn from_heap_shape(shape: CellPtr) -> Self {
+        let tagged = shape
+            .0
+            .as_ptr()
+            .cast::<CellShape>()
+            .map_addr(|addr| addr | HEAP_SHAPE_BIT);
+        // SAFETY: `shape` is non-null and 8-byte aligned; bit 2 preserves non-null provenance.
+        Self(unsafe { NonNull::new_unchecked(tagged) })
+    }
+
     /// Returns a copy of this header with [`PREFIX_SLAB_BIT`] set.
     #[must_use]
     pub fn with_prefix_slab(self) -> Self {
         debug_assert!(!self.is_forwarded());
         let tagged = self.0.as_ptr().map_addr(|addr| addr | PREFIX_SLAB_BIT);
-        // SAFETY: `self.0` is non-null and setting `PREFIX_SLAB_BIT` keeps it non-null while
-        // preserving pointer provenance of the underlying `&'static CellShape`.
+        // SAFETY: Setting `PREFIX_SLAB_BIT` keeps `self.0` non-null with intact provenance.
         Self(unsafe { NonNull::new_unchecked(tagged) })
     }
 
@@ -107,6 +125,21 @@ impl CellHeader {
     #[must_use]
     pub fn has_prefix_slab(self) -> bool {
         ((self.0.as_ptr() as usize) & PREFIX_SLAB_BIT) != 0
+    }
+
+    /// Returns `true` if [`HEAP_SHAPE_BIT`] is set on a non-forwarded header word.
+    #[must_use]
+    pub fn has_heap_shape(self) -> bool {
+        let word = self.0.as_ptr() as usize;
+        (word & FORWARDING_BIT) == 0 && (word & HEAP_SHAPE_BIT) != 0
+    }
+
+    /// Returns the raw heap `ShapeCell` pointer if [`HEAP_SHAPE_BIT`] is set.
+    #[must_use]
+    pub fn heap_shape(self) -> Option<CellPtr> {
+        self.has_heap_shape()
+            .then(|| CellPtr::from_addr((self.0.as_ptr() as usize) & !HEADER_FLAGS_MASK))
+            .flatten()
     }
 
     /// Returns `true` if this header currently stores a moving-GC forwarding pointer.
@@ -128,17 +161,17 @@ impl CellHeader {
     ///
     /// # Panics
     ///
-    /// Panics if this header currently holds a forwarding pointer.
+    /// Panics if this header holds a forwarding pointer or a heap shape ([`HEAP_SHAPE_BIT`]).
     #[must_use]
     pub fn shape(self) -> &'static CellShape {
         assert!(
-            !self.is_forwarded(),
-            "cannot read CellShape from a forwarded CellHeader"
+            !self.is_forwarded() && !self.has_heap_shape(),
+            "cannot read static CellShape from a forwarded or heap-shaped CellHeader"
         );
         let clean = self.0.as_ptr().map_addr(|addr| addr & !HEADER_FLAGS_MASK);
-        // SAFETY: Non-forwarded `CellHeader` values are constructed from 8-byte-aligned
-        // `&'static CellShape` pointers, optionally tagged with `PREFIX_SLAB_BIT`. Masking off
-        // `HEADER_FLAGS_MASK` with `map_addr` preserves provenance and restores `&'static CellShape`.
+        // SAFETY: Non-forwarded, non-heap-shaped `CellHeader` values are constructed from
+        // 8-byte-aligned `&'static CellShape` pointers, optionally tagged with `PREFIX_SLAB_BIT`.
+        // Masking off `HEADER_FLAGS_MASK` with `map_addr` preserves provenance.
         unsafe { &*clean }
     }
 }
@@ -214,6 +247,12 @@ impl CellPtr {
         self.0.as_ptr() as usize
     }
 
+    /// Returns a provenance-preserving byte pointer to the start of this cell.
+    #[must_use]
+    pub fn as_ptr(self) -> *mut u8 {
+        self.0.as_ptr().cast::<u8>()
+    }
+
     /// Encodes this cell address as a NaN-boxed [`RawValue`] object pointer.
     #[must_use]
     pub fn to_raw_value(self) -> Option<RawValue> {
@@ -226,7 +265,7 @@ impl CellPtr {
     /// `&CellShape` pointer identity across crates or codegen units.
     #[must_use]
     pub fn is_managed<T: Trace + 'static>(self) -> bool {
-        if (self.read_header_word() & FORWARDING_BIT) != 0 {
+        if (self.read_header_word() & (FORWARDING_BIT | HEAP_SHAPE_BIT)) != 0 {
             return false;
         }
         let shape = self.as_cell_ref().shape();
@@ -264,7 +303,22 @@ impl CellPtr {
 pub struct CellRef<'a>(CellPtr, PhantomData<&'a CellHeader>);
 
 impl<'a> CellRef<'a> {
-    /// Returns the [`CellShape`] stored in this cell's leading header.
+    /// Returns the [`CellPtr`] for this borrowed cell.
+    #[must_use]
+    pub const fn cell_ptr(self) -> CellPtr {
+        self.0
+    }
+
+    /// Returns a provenance-preserving read-only byte pointer to the start of this cell.
+    #[must_use]
+    pub fn as_ptr(self) -> *const u8 {
+        self.0.as_ptr()
+    }
+
+    /// Returns the static [`CellShape`] stored in this cell's leading header.
+    ///
+    /// # Panics
+    /// Panics if this cell uses a heap-allocated shape ([`HEAP_SHAPE_BIT`]).
     #[must_use]
     pub fn shape(self) -> &'static CellShape {
         // SAFETY: `CellRef` is only built for live, initialized cells with valid headers.
@@ -273,10 +327,24 @@ impl<'a> CellRef<'a> {
         header.shape()
     }
 
-    /// Returns the [`CellKind`] for this cell.
+    /// Returns this cell's heap `ShapeCell` if [`HEAP_SHAPE_BIT`] is set, following at most one
+    /// moving-GC forwarding pointer if the shape was already evacuated in the current cycle.
+    #[must_use]
+    pub fn heap_shape(self) -> Option<CellPtr> {
+        let word = self.0.read_header_word();
+        debug_assert!((word & FORWARDING_BIT) == 0);
+        if (word & HEAP_SHAPE_BIT) == 0 {
+            return None;
+        }
+        let shape_ptr = CellPtr::from_addr(word & !HEADER_FLAGS_MASK)?;
+        Some(read_forwarding(shape_ptr).unwrap_or(shape_ptr))
+    }
+
+    /// Returns the [`CellKind`] for this cell, resolving [`HEAP_SHAPE_BIT`] via `instance_kind`.
     #[must_use]
     pub fn kind(self) -> &'static CellKind {
-        self.shape().kind
+        self.heap_shape()
+            .map_or_else(|| self.shape().kind, read_shape_instance_kind)
     }
 
     pub(crate) fn raw_byte_size(self) -> usize {
@@ -295,6 +363,9 @@ impl<'a> CellRef<'a> {
     /// Downcasts this cell to `&'a T` after checking shape identity, alignment, and size.
     #[must_use]
     pub fn downcast_ref<T: 'static>(self, expected_shape: &'static CellShape) -> Option<&'a T> {
+        if self.heap_shape().is_some() {
+            return None;
+        }
         let shape = self.shape();
         let same_type = ptr::eq(shape, expected_shape)
             || ((shape.kind.type_id)() == TypeId::of::<T>()
@@ -465,6 +536,61 @@ impl EphemeronValueSlotRef {
 /// Creates an [`EphemeronValueSlotRef`] for a slot traced inside a live cell or its owned storage.
 pub(crate) fn ephemeron_value_slot_ref(slot: &EphemeronValueSlot) -> EphemeronValueSlotRef {
     EphemeronValueSlotRef(NonNull::from_ref(slot))
+}
+
+/// Reads `&'static CellKind` at [`SHAPE_INSTANCE_KIND_OFFSET`] inside a live heap `ShapeCell`.
+pub(crate) fn read_shape_instance_kind(shape: CellPtr) -> &'static CellKind {
+    debug_assert!((shape.read_header_word() & (FORWARDING_BIT | HEAP_SHAPE_BIT)) == 0);
+    debug_assert!(shape.as_cell_ref().byte_size() >= SHAPE_INSTANCE_KIND_OFFSET + CELL_ALIGN);
+    // SAFETY: Every live `ShapeCell` stores an initialized `&'static CellKind` at offset `+8`.
+    unsafe {
+        shape
+            .0
+            .as_ptr()
+            .add(SHAPE_INSTANCE_KIND_OFFSET / CELL_ALIGN)
+            .cast::<&'static CellKind>()
+            .read()
+    }
+}
+
+fn write_heap_shape_word(cell: CellPtr, shape: CellPtr, flags: usize) {
+    let tagged = shape
+        .0
+        .as_ptr()
+        .cast::<CellShape>()
+        .map_addr(|addr| addr | flags);
+    // SAFETY: `cell` is a live, 8-byte aligned cell on the single mutator thread; `tagged`
+    // preserves `shape`'s pointer provenance and `cell`'s low header flags.
+    unsafe {
+        cell.0
+            .as_ptr()
+            .write(CellHeader(NonNull::new_unchecked(tagged)));
+    }
+}
+
+/// Replaces `owner`'s heap shape pointer, preserving low header flags, and fires the write barrier.
+///
+/// # Panics
+/// Panics if `owner` lacks [`HEAP_SHAPE_BIT`] or either cell is forwarded.
+pub fn set_heap_shape(owner: CellPtr, new_shape: CellPtr) {
+    let old_word = owner.read_header_word();
+    assert!((old_word & FORWARDING_BIT) == 0 && (old_word & HEAP_SHAPE_BIT) != 0);
+    assert!((new_shape.read_header_word() & (FORWARDING_BIT | HEAP_SHAPE_BIT)) == 0);
+    write_heap_shape_word(owner, new_shape, old_word & HEADER_FLAGS_MASK);
+    mark_dirty_cell(owner);
+}
+
+/// Relocates `cell`'s `+0` heap shape pointer in place if its shape was forwarded during GC.
+pub(crate) fn relocate_heap_shape_header(cell: CellPtr) {
+    let word = cell.read_header_word();
+    if (word & FORWARDING_BIT) != 0 || (word & HEAP_SHAPE_BIT) == 0 {
+        return;
+    }
+    if let Some(old_shape) = CellPtr::from_addr(word & !HEADER_FLAGS_MASK)
+        && let Some(new_shape) = read_forwarding(old_shape)
+    {
+        write_heap_shape_word(cell, new_shape, word & HEADER_FLAGS_MASK);
+    }
 }
 
 /// Overwrites `old`'s leading header word with a low-bit-tagged forwarding pointer to `new_ptr`.
@@ -791,6 +917,25 @@ pub const fn cell_header_payload_offset<T: Trace + 'static>() -> usize {
     ManagedCell::<T>::value_offset()
 }
 
+/// Borrows a `#[repr(C)]` prefix `T` starting at byte offset `0` of a live, non-forwarded cell.
+///
+/// # Safety
+/// Caller guarantees `cell` is live, initialized with `#[repr(C)]` prefix `T`, immobile for `'a`,
+/// and unaliased by `&mut`.
+///
+/// # Panics
+/// Panics if `cell` is forwarded, `align_of::<T>() > CELL_ALIGN`, or `size_of::<T>()` exceeds bounds.
+#[must_use]
+pub unsafe fn cell_prefix_ref<'a, T: 'static>(cell: CellPtr) -> &'a T {
+    assert!((cell.read_header_word() & FORWARDING_BIT) == 0);
+    assert!(align_of::<T>() <= CELL_ALIGN && size_of::<T>() <= cell.as_cell_ref().byte_size());
+    // SAFETY: Caller upholds liveness, immobility, and initialization; header, align, bounds checked.
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        &*cell.0.as_ptr().cast::<T>()
+    }
+}
+
 /// Borrows a `#[repr(C)]` prefix `T` starting at byte offset [`CELL_ALIGN`] inside a live,
 /// non-forwarded heap cell without checking concrete [`TypeId`] or borrowing [`crate::Heap`].
 ///
@@ -1006,18 +1151,32 @@ impl RawRegion {
         total: usize,
         init: F,
     ) -> CellPtr {
+        self.write_raw_cell(off, CellHeader::new(shape), total, |base| {
+            // SAFETY: `base` is valid for `total >= CELL_ALIGN` zeroed bytes.
+            init(unsafe {
+                core::slice::from_raw_parts_mut(base.add(CELL_ALIGN), total - CELL_ALIGN)
+            });
+        })
+    }
+
+    pub(crate) fn write_raw_cell<F: FnOnce(*mut u8)>(
+        &mut self,
+        off: usize,
+        header: CellHeader,
+        total: usize,
+        init: F,
+    ) -> CellPtr {
         assert!(total >= CELL_ALIGN);
         let dst = self.zero_slot(off, align_up(total, CELL_ALIGN));
-        // SAFETY: `dst` is 8-byte aligned, zeroed, and sized for `total`.
-        unsafe {
-            dst.cast::<CellHeader>().write(CellHeader::new(shape));
-            let body = core::slice::from_raw_parts_mut(
-                dst.cast::<u8>().add(CELL_ALIGN),
-                total - CELL_ALIGN,
-            );
-            init(body);
+        // SAFETY: `dst` is 8-byte aligned, zeroed, and sized for `total`; `init` receives the
+        // cell base pointer with bytes `0..CELL_ALIGN` already initialized to `header`.
+        let cell = unsafe {
+            dst.cast::<CellHeader>().write(header);
+            init(dst.cast::<u8>());
             CellPtr(NonNull::new_unchecked(dst.cast()))
-        }
+        };
+        debug_assert_eq!(cell.read_header_word(), header.0.as_ptr() as usize);
+        cell
     }
 }
 
@@ -1245,5 +1404,103 @@ mod tests {
             assert_eq!(managed_payload_ref::<BigCell>(perm).extra, 99);
         }
         assert!(heap.verify(&[immix, large]).is_ok());
+    }
+
+    #[repr(C)]
+    struct RawDynamicHeader {
+        header: CellHeader,
+        cap: u32,
+        used: u32,
+    }
+    fn raw_dyn_size(cell: CellRef<'_>) -> usize {
+        // SAFETY: `cap` (`u32`) is initialized at 4-byte-aligned offset `8`; avoids `byte_size` recursion.
+        #[allow(clippy::cast_ptr_alignment)]
+        let cap = unsafe { cell.as_ptr().cast::<u32>().add(2).read() };
+        16 + (cap as usize) * CELL_ALIGN
+    }
+    static RAW_DYN_KIND: CellKind = CellKind {
+        name: "RawDynTest",
+        size: SizeRule::Dynamic(raw_dyn_size),
+        trace: |_, _| {},
+        finalize: None,
+        type_id: untyped_cell_type_id,
+    };
+    static RAW_DYN_SHAPE: CellShape = CellShape {
+        kind: &RAW_DYN_KIND,
+    };
+
+    #[repr(C)]
+    struct RawShapeCell {
+        header: CellHeader,
+        instance_kind: &'static CellKind,
+    }
+    static RAW_SHAPE_KIND: CellKind = CellKind {
+        name: "RawShapeCell",
+        size: SizeRule::Fixed(size_of::<RawShapeCell>()),
+        trace: |_, _| {},
+        finalize: None,
+        type_id: TypeId::of::<RawShapeCell>,
+    };
+    static RAW_SHAPE_STATIC: CellShape = CellShape {
+        kind: &RAW_SHAPE_KIND,
+    };
+    static RAW_SHAPED_OBJ_KIND: CellKind = CellKind {
+        name: "RawShapedObj",
+        size: SizeRule::Fixed(32),
+        trace: |_, _| {},
+        finalize: None,
+        type_id: untyped_cell_type_id,
+    };
+
+    #[test]
+    fn raw_dynamic_and_heap_shaped_missing_write_barrier_verified() {
+        let mut heap = Heap::new();
+        heap.set_generational(true);
+        let perm_empty = heap.alloc_perm_dynamic_raw(&RAW_DYN_SHAPE, 16, |_| {});
+        let dyn_cell = heap.alloc_dynamic_raw(&RAW_DYN_SHAPE, 40, |base| {
+            // SAFETY: `base` is 8-byte aligned and writable for 40 bytes (`+8..40`).
+            #[allow(clippy::cast_ptr_alignment)]
+            unsafe {
+                base.add(8).cast::<u32>().write(3);
+                base.add(12).cast::<u32>().write(1);
+            }
+        });
+        assert_eq!(heap.cell_ref(perm_empty).expect("perm").byte_size(), 16);
+        assert_eq!(heap.cell_ref(dyn_cell).expect("dyn").byte_size(), 40);
+        // SAFETY: `dyn_cell` is live and initialized with `RawDynamicHeader`.
+        let hdr = unsafe { cell_prefix_ref::<RawDynamicHeader>(dyn_cell) };
+        assert_eq!(
+            (hdr.cap, hdr.used, hdr.header.is_forwarded()),
+            (3, 1, false)
+        );
+
+        let mk = |h: &mut Heap| {
+            h.alloc_fixed(
+                &RAW_SHAPE_STATIC,
+                RawShapeCell {
+                    header: CellHeader::new(&RAW_SHAPE_STATIC),
+                    instance_kind: &RAW_SHAPED_OBJ_KIND,
+                },
+            )
+        };
+        let old_shape = mk(&mut heap);
+        let obj = heap.alloc_heap_shaped_raw(old_shape, 32, |_| {});
+        heap.collect_full(&[obj]);
+        assert!(heap.is_old(obj));
+
+        let young_shape = mk(&mut heap);
+        // SAFETY: Test intentionally skips write barrier to prove `verify()` catches it.
+        unsafe {
+            obj.0
+                .as_ptr()
+                .write(CellHeader::from_heap_shape(young_shape));
+        }
+        let errs = heap.verify(&[obj]).expect_err("missing write barrier");
+        assert!(errs.contains(&crate::VerifyError::MissingWriteBarrier {
+            owner: obj,
+            target: young_shape,
+        }));
+        set_heap_shape(obj, young_shape);
+        assert!(heap.verify(&[obj]).is_ok());
     }
 }
