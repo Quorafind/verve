@@ -105,7 +105,7 @@ fn compiled_callee(
     let callee = vm.stack.calling_convention_get_function(argument_count);
     let object = callee.as_object()?;
     let function = object.try_downcast_ref::<OrdinaryFunction>()?;
-    let code = &function.code;
+    let code = function.code_boxed();
     if code.is_lazy() || code.is_class_constructor() || !code.jit.is_compiled() {
         return None;
     }

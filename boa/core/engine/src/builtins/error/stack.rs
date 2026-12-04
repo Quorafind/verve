@@ -67,7 +67,7 @@ pub(super) fn function_identity(function: &JsValue) -> Option<crate::vm::source_
     let function = function.downcast_ref::<OrdinaryFunction>()?;
     // A function compiled when first called runs its compiled code, so its frames are those.
     Some(
-        crate::vm::CodeBlock::resolved(&function.code)
+        crate::vm::CodeBlock::resolved(function.code_boxed())
             .source_info
             .clone(),
     )

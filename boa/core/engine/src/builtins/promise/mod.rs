@@ -80,10 +80,30 @@ impl PromiseState {
     }
 }
 
+/// In-heap storage representation for a [`Promise`]'s internal state.
+#[derive(Debug, Clone, Trace, Finalize)]
+enum StoredPromiseState {
+    Pending,
+    Fulfilled(HeapVal),
+    Rejected(HeapVal),
+}
+
+impl StoredPromiseState {
+    #[inline]
+    #[must_use]
+    fn to_promise_state(&self) -> PromiseState {
+        match self {
+            Self::Pending => PromiseState::Pending,
+            Self::Fulfilled(v) => PromiseState::Fulfilled(v.to_js_value()),
+            Self::Rejected(v) => PromiseState::Rejected(v.to_js_value()),
+        }
+    }
+}
+
 /// The internal representation of a `Promise` object.
 #[derive(Debug, Trace, Finalize, JsData)]
 pub struct Promise {
-    state: PromiseState,
+    state: StoredPromiseState,
     fulfill_reactions: Vec<ReactionRecord>,
     reject_reactions: Vec<ReactionRecord>,
     handled: bool,
@@ -516,7 +536,7 @@ impl Promise {
     /// Creates a new, pending `Promise`.
     pub(crate) fn new() -> Self {
         Self {
-            state: PromiseState::Pending,
+            state: StoredPromiseState::Pending,
             fulfill_reactions: Vec::default(),
             reject_reactions: Vec::default(),
             handled: false,
@@ -524,8 +544,8 @@ impl Promise {
     }
 
     /// Gets the current state of the promise.
-    pub(crate) const fn state(&self) -> &PromiseState {
-        &self.state
+    pub(crate) fn state(&self) -> PromiseState {
+        self.state.to_promise_state()
     }
 
     /// [`Promise.try ( callbackfn, ...args )`][spec]
@@ -2340,7 +2360,7 @@ impl Promise {
         let (state, handled) = {
             let promise = promise.borrow_mut();
             let promise = promise.data();
-            (promise.state.clone(), promise.handled)
+            (promise.state(), promise.handled)
         };
 
         match state {
@@ -2357,10 +2377,9 @@ impl Promise {
 
             // 10. Else if promise.[[PromiseState]] is fulfilled, then
             //   a. Let value be promise.[[PromiseResult]].
-            PromiseState::Fulfilled(ref value) => {
+            PromiseState::Fulfilled(value) => {
                 //   b. Let fulfillJob be NewPromiseReactionJob(fulfillReaction, value).
-                let fulfill_job =
-                    new_promise_reaction_job(fulfill_reaction, value.clone(), context);
+                let fulfill_job = new_promise_reaction_job(fulfill_reaction, value, context);
 
                 //   c. Perform HostEnqueuePromiseJob(fulfillJob.[[Job]], fulfillJob.[[Realm]]).
                 context
@@ -2371,7 +2390,7 @@ impl Promise {
             // 11. Else,
             //   a. Assert: The value of promise.[[PromiseState]] is rejected.
             //   b. Let reason be promise.[[PromiseResult]].
-            PromiseState::Rejected(ref reason) => {
+            PromiseState::Rejected(reason) => {
                 //   c. If promise.[[PromiseIsHandled]] is false, perform HostPromiseRejectionTracker(promise, "handle").
                 if !handled {
                     context.host_hooks().promise_rejection_tracker(
@@ -2382,7 +2401,7 @@ impl Promise {
                 }
 
                 //   d. Let rejectJob be NewPromiseReactionJob(rejectReaction, reason).
-                let reject_job = new_promise_reaction_job(reject_reaction, reason.clone(), context);
+                let reject_job = new_promise_reaction_job(reject_reaction, reason, context);
 
                 //   e. Perform HostEnqueuePromiseJob(rejectJob.[[Job]], rejectJob.[[Realm]]).
                 context
@@ -2484,7 +2503,7 @@ impl Promise {
 
             // 1. Assert: The value of promise.[[PromiseState]] is pending.
             assert!(
-                matches!(promise.state, PromiseState::Pending),
+                matches!(promise.state, StoredPromiseState::Pending),
                 "promise was not pending"
             );
 
@@ -2502,7 +2521,7 @@ impl Promise {
 
             // 3. Set promise.[[PromiseResult]] to value.
             // 6. Set promise.[[PromiseState]] to fulfilled.
-            promise.state = PromiseState::Fulfilled(value);
+            promise.state = StoredPromiseState::Fulfilled(HeapVal::from_js_value(value));
 
             // 8. Return unused.
         }
@@ -2527,7 +2546,7 @@ impl Promise {
 
                 // 1. Assert: The value of promise.[[PromiseState]] is pending.
                 assert!(
-                    matches!(promise.state, PromiseState::Pending),
+                    matches!(promise.state, StoredPromiseState::Pending),
                     "Expected promise.[[PromiseState]] to be pending"
                 );
 
@@ -2545,7 +2564,7 @@ impl Promise {
 
                 // 3. Set promise.[[PromiseResult]] to reason.
                 // 6. Set promise.[[PromiseState]] to rejected.
-                promise.state = PromiseState::Rejected(reason);
+                promise.state = StoredPromiseState::Rejected(HeapVal::from_js_value(reason));
 
                 promise.handled
             };

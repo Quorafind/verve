@@ -2,6 +2,7 @@ use crate::{
     JsString, SpannedSourceText,
     builtins::function::ThisMode,
     bytecompiler::ByteCompiler,
+    heap::HeapBox,
     js_string,
     vm::{
         CodeBlock, CodeBlockFlags, LazyCode,
@@ -12,7 +13,6 @@ use boa_ast::{
     function::{FormalParameterList, FunctionBody},
     scope::{FunctionScopes, Scope},
 };
-use boa_gc::Gc;
 use boa_interner::Interner;
 
 /// `FunctionCompiler` is used to compile AST functions to bytecode.
@@ -59,7 +59,7 @@ impl PendingFunction {
 
     /// Compiles the body, as [`FunctionCompiler::compile`] does for a function it compiles at
     /// once. The functions nested in it are compiled lazily too, unless `eager`.
-    pub(crate) fn compile(self, eager: bool, interner: &mut Interner) -> Gc<CodeBlock> {
+    pub(crate) fn compile(self, eager: bool, interner: &mut Interner) -> HeapBox<CodeBlock> {
         let Self {
             compiler,
             parameters,
@@ -188,9 +188,9 @@ impl FunctionCompiler {
         scopes: &FunctionScopes,
         contains_direct_eval: bool,
         interner: &mut Interner,
-    ) -> Gc<CodeBlock> {
+    ) -> HeapBox<CodeBlock> {
         if self.lazy {
-            return Gc::new(self.stub(
+            return HeapBox::new(self.stub(
                 parameters,
                 body,
                 variable_environment,
@@ -271,7 +271,7 @@ impl FunctionCompiler {
         contains_direct_eval: bool,
         lazy_nested: bool,
         interner: &mut Interner,
-    ) -> Gc<CodeBlock> {
+    ) -> HeapBox<CodeBlock> {
         self.strict = self.strict || body.strict();
 
         let length = parameters.length();
@@ -377,6 +377,6 @@ impl FunctionCompiler {
 
         let code = compiler.finish();
 
-        Gc::new(code)
+        HeapBox::new(code)
     }
 }

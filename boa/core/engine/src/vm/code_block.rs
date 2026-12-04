@@ -14,7 +14,7 @@ use crate::{
 };
 use bitflags::bitflags;
 use boa_ast::scope::{BindingLocator, Scope};
-use boa_gc::{Finalize, Gc, Trace, empty_trace};
+use boa_gc::{Finalize, Trace, empty_trace};
 use boa_interner::Interner;
 use itertools::Itertools;
 use std::{cell::Cell, fmt::Display, fmt::Write as _};
@@ -103,7 +103,7 @@ impl Handler {
 pub(crate) enum Constant {
     /// Property field names and private names `[[description]]`s.
     String(JsString),
-    Function(Gc<CodeBlock>),
+    Function(HeapBox<CodeBlock>),
     BigInt(#[unsafe_ignore_trace] JsBigInt),
 
     /// Declarative or function scope.
@@ -228,8 +228,8 @@ impl LazyCode {
     }
 
     /// The compiled code, if the function has been compiled.
-    pub(crate) fn get(&self) -> Option<Gc<CodeBlock>> {
-        self.compiled.borrow().as_ref().map(HeapBox::to_gc)
+    pub(crate) fn get(&self) -> Option<HeapBox<CodeBlock>> {
+        self.compiled.borrow().clone()
     }
 
     /// The compiled code, compiling it first if it is not yet. `eager` compiles the functions
@@ -241,7 +241,7 @@ impl LazyCode {
         stub: &CodeBlock,
         eager: bool,
         interner: &mut Interner,
-    ) -> Result<Gc<CodeBlock>, &'static str> {
+    ) -> Result<HeapBox<CodeBlock>, &'static str> {
         if let Some(code) = self.get() {
             return Ok(code);
         }
@@ -262,13 +262,13 @@ impl LazyCode {
         };
         let code = match pending {
             Pending::Ast(function) => function.compile(eager, interner),
-            Pending::Cached(module, index) => Gc::new(module.code(index)?),
+            Pending::Cached(module, index) => HeapBox::new(module.code(index)?),
         };
         debug_assert!(
             stub.agrees_with(&code),
             "a lazily compiled function must be what its stub said it would be"
         );
-        *self.compiled.borrow_mut() = Some(HeapBox::from_gc(code.clone()));
+        *self.compiled.borrow_mut() = Some(code.clone());
         Ok(code)
     }
 }
@@ -320,9 +320,9 @@ impl CodeBlock {
     /// compiling it now if it has not been. An error, saying why, if it must be compiled and
     /// cannot be: see `LazyCode::compile`.
     pub(crate) fn compiled(
-        code: &Gc<Self>,
+        code: &HeapBox<Self>,
         interner: &mut Interner,
-    ) -> Result<Gc<Self>, &'static str> {
+    ) -> Result<HeapBox<Self>, &'static str> {
         match &code.lazy {
             None => Ok(code.clone()),
             Some(lazy) => lazy.compile(code, false, interner),
@@ -331,7 +331,7 @@ impl CodeBlock {
 
     /// Like [`CodeBlock::compiled`], with the functions nested in the body compiled at once
     /// too; for code being compiled with the interner it was parsed with, so it always can be.
-    pub(crate) fn compiled_eagerly(code: &Gc<Self>, interner: &mut Interner) -> Gc<Self> {
+    pub(crate) fn compiled_eagerly(code: &HeapBox<Self>, interner: &mut Interner) -> HeapBox<Self> {
         match &code.lazy {
             None => code.clone(),
             Some(lazy) => lazy
@@ -343,7 +343,7 @@ impl CodeBlock {
     /// The code that runs for this function without compiling anything: this code block, the
     /// body compiled from it, or the code block read back from a code cache for it, which is
     /// made now if it is not yet. `None` for a function still to compile from its syntax tree.
-    pub(crate) fn read_back(code: &Gc<Self>) -> Option<Gc<Self>> {
+    pub(crate) fn read_back(code: &HeapBox<Self>) -> Option<HeapBox<Self>> {
         let Some(lazy) = &code.lazy else {
             return Some(code.clone());
         };
@@ -358,7 +358,7 @@ impl CodeBlock {
     }
 
     /// This code block, or the body compiled from it if it has been compiled: never compiles.
-    pub(crate) fn resolved(code: &Gc<Self>) -> Gc<Self> {
+    pub(crate) fn resolved(code: &HeapBox<Self>) -> HeapBox<Self> {
         code.lazy
             .as_ref()
             .and_then(|lazy| lazy.get())
@@ -500,13 +500,13 @@ impl CodeBlock {
         panic!("expected string constant at index {index}")
     }
 
-    /// Get the function ([`Gc<CodeBlock>`]) constant from the [`CodeBlock`].
+    /// Get the function ([`HeapBox<CodeBlock>`]) constant from the [`CodeBlock`].
     ///
     /// # Panics
     ///
     /// If the type of the [`Constant`] is not [`Constant::Function`].
     /// Or `index` is greater or equal to length of `constants`.
-    pub(crate) fn constant_function(&self, index: usize) -> Gc<Self> {
+    pub(crate) fn constant_function(&self, index: usize) -> HeapBox<Self> {
         if let Some(Constant::Function(value)) = self.constants.get(index) {
             return value.clone();
         }
@@ -1270,7 +1270,7 @@ impl Display for CodeBlock {
 ///
 /// This is slower than direct object template construction that is done in [`create_function_object_fast`].
 pub(crate) fn create_function_object(
-    code: Gc<CodeBlock>,
+    code: HeapBox<CodeBlock>,
     prototype: JsObject,
     context: &mut Context,
 ) -> JsObject {
@@ -1368,7 +1368,10 @@ pub(crate) fn create_function_object(
 /// This is preferred over [`create_function_object`] if prototype is [`None`],
 /// because it constructs the function from a pre-initialized object template,
 /// with all the properties and prototype set.
-pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Context) -> JsObject {
+pub(crate) fn create_function_object_fast(
+    code: HeapBox<CodeBlock>,
+    context: &mut Context,
+) -> JsObject {
     // Once a function's body is compiled, its new function objects start with that code.
     let code = if code.is_lazy() {
         CodeBlock::resolved(&code)

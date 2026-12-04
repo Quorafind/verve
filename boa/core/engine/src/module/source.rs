@@ -31,7 +31,7 @@ use crate::{
     builtins::{Promise, promise::PromiseCapability},
     bytecompiler::{BindingAccessOpcode, ByteCompiler, FunctionSpec, ToJsString},
     environments::{DeclarativeEnvironment, EnvironmentStack},
-    heap::{HeapBox, HeapRefCell},
+    heap::{HeapBox, HeapObj, HeapRefCell},
     job::NativeAsyncJob,
     js_string,
     module::ModuleKind,
@@ -229,7 +229,7 @@ impl ModuleStatus {
 #[boa_gc(unsafe_no_drop)]
 enum ModuleSource {
     Ast(#[unsafe_ignore_trace] Box<boa_ast::Module>),
-    Compiled(Box<StoredCompiledModule>),
+    Compiled(Box<CompiledModule>),
 }
 
 /// A module's compiled code: its scope, its body and the functions it declares, which linking
@@ -239,46 +239,12 @@ enum ModuleSource {
 pub(crate) struct CompiledModule {
     #[unsafe_ignore_trace]
     pub(crate) scope: boa_ast::scope::Scope,
-    pub(crate) codeblock: Gc<CodeBlock>,
+    pub(crate) codeblock: HeapBox<CodeBlock>,
     /// Each function declaration: its index in the body's constants, and its binding.
     #[unsafe_ignore_trace]
     pub(crate) functions: Vec<(u32, BindingLocator)>,
     /// Whether every function in it is compiled, as a code cache needs.
     pub(crate) eager: bool,
-}
-
-/// In-heap storage for [`CompiledModule`] using [`HeapBox<CodeBlock>`].
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
-struct StoredCompiledModule {
-    #[unsafe_ignore_trace]
-    scope: boa_ast::scope::Scope,
-    codeblock: HeapBox<CodeBlock>,
-    #[unsafe_ignore_trace]
-    functions: Vec<(u32, BindingLocator)>,
-    eager: bool,
-}
-
-impl From<CompiledModule> for StoredCompiledModule {
-    fn from(compiled: CompiledModule) -> Self {
-        Self {
-            scope: compiled.scope,
-            codeblock: HeapBox::from_gc(compiled.codeblock),
-            functions: compiled.functions,
-            eager: compiled.eager,
-        }
-    }
-}
-
-impl StoredCompiledModule {
-    fn to_compiled(&self) -> CompiledModule {
-        CompiledModule {
-            scope: self.scope.clone(),
-            codeblock: self.codeblock.to_gc(),
-            functions: self.functions.clone(),
-            eager: self.eager,
-        }
-    }
 }
 
 /// The execution context of a [`SourceTextModule`].
@@ -311,7 +277,7 @@ pub(crate) struct SourceTextModule {
     status: HeapRefCell<ModuleStatus>,
     loaded_modules: HeapRefCell<FxHashMap<super::ModuleRequest, Module>>,
     async_parent_modules: HeapRefCell<Vec<Module>>,
-    import_meta: HeapRefCell<Option<JsObject>>,
+    import_meta: HeapRefCell<Option<HeapObj>>,
     #[unsafe_ignore_trace]
     code: ModuleCode,
 }
@@ -1713,7 +1679,7 @@ impl SourceTextModule {
         source_text: &SourceText,
         lazy: bool,
         context: &mut Context,
-    ) -> JsResult<StoredCompiledModule> {
+    ) -> JsResult<CompiledModule> {
         let env = source.scope().clone();
         let spanned_source_text = SpannedSourceText::new_source_only(source_text.clone());
         let mut compiler = ByteCompiler::new(
@@ -1824,7 +1790,7 @@ impl SourceTextModule {
         compiler.compile_module_item_list(source.items());
 
         let codeblock = HeapBox::new(compiler.finish());
-        Ok(StoredCompiledModule {
+        Ok(CompiledModule {
             scope: env,
             codeblock,
             functions,
@@ -1862,7 +1828,7 @@ impl SourceTextModule {
             ModuleStatus::Unlinked {
                 source: ModuleSource::Compiled(compiled),
                 source_text,
-            } if compiled.eager => Some((compiled.to_compiled(), source_text.clone())),
+            } if compiled.eager => Some(((**compiled).clone(), source_text.clone())),
             _ => None,
         }
     }
@@ -1880,7 +1846,7 @@ impl SourceTextModule {
     ) -> Self {
         Self {
             status: HeapRefCell::new(ModuleStatus::Unlinked {
-                source: ModuleSource::Compiled(Box::new(compiled.into())),
+                source: ModuleSource::Compiled(Box::new(compiled)),
                 source_text,
             }),
             loaded_modules: HeapRefCell::default(),
@@ -1945,7 +1911,7 @@ impl SourceTextModule {
         //
         // The module's code, compiled now from its syntax tree, or already (for a code cache, or
         // read from one).
-        let StoredCompiledModule {
+        let CompiledModule {
             scope: env,
             codeblock,
             functions,
@@ -2233,8 +2199,15 @@ impl SourceTextModule {
 
     /// Gets the import meta object of this module, or initializes
     /// it using the provided callback.
-    pub(crate) fn import_meta(&self) -> &GcRefCell<Option<JsObject>> {
-        self.import_meta.as_gc_ref_cell()
+    pub(crate) fn get_or_init_import_meta(&self, init: impl FnOnce() -> JsObject) -> JsObject {
+        if let Some(import_meta) = self.import_meta.borrow().as_ref() {
+            return import_meta.to_js_object();
+        }
+        let import_meta = init();
+        self.import_meta
+            .borrow_mut()
+            .get_or_insert_with(|| HeapObj::from_js_object(import_meta))
+            .to_js_object()
     }
 
     /// Gets the declarative environment of this module.
