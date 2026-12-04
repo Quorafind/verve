@@ -17,6 +17,7 @@ use crate::{
     builtins::{BuiltInObject, Number, iterable::if_abrupt_close_iterator},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
+    heap::HeapVal,
     js_string,
     object::{
         CONSTRUCTOR, IndexedProperties, JsData, JsObject,
@@ -305,7 +306,8 @@ impl Array {
                     .to_addr_usize()
             {
                 // NOTE: The "length" property is the first element.
-                borrowed_object.properties_mut().storage[0] = JsValue::new(len);
+                borrowed_object.properties_mut().storage[0] =
+                    HeapVal::from_js_value(JsValue::new(len));
                 return Ok(());
             }
         }
@@ -951,7 +953,7 @@ impl Array {
             return None;
         }
         let properties = object.properties();
-        let len = properties.storage.first()?.as_number()?;
+        let len = properties.storage.first()?.as_js_value().as_number()?;
         let elements = match &properties.indexed_properties {
             IndexedProperties::DenseI32(vec) => vec.len(),
             IndexedProperties::DenseF64(vec) => vec.len(),
@@ -980,7 +982,7 @@ impl Array {
             }
         }
         // NOTE: The "length" property is the first element.
-        properties.storage[0] = JsValue::new(new_len);
+        properties.storage[0] = HeapVal::from_js_value(JsValue::new(new_len));
         Some(new_len)
     }
 
@@ -1356,7 +1358,7 @@ impl Array {
             if let Some(dense) = o_borrow.properties_mut().dense_indexed_properties_mut()
                 && len <= dense.len() as u64
             {
-                let v = dense.remove(0);
+                let v = dense.remove(0).into_js_value();
                 drop(o_borrow);
                 Self::set_length(&o, len - 1, context)?;
                 return Ok(v);
@@ -3676,13 +3678,14 @@ fn array_exotic_define_own_property(
                         .shape()
                         .to_addr_usize()
                 {
-                    let old_len = borrowed_object.properties().storage[0].clone();
+                    let old_len = borrowed_object.properties().storage[0].to_js_value();
                     drop(borrowed_object);
                     let old_len = old_len.to_u32(context)?;
                     if new_len >= old_len {
                         if ordinary_define_own_property(obj, key, desc, context)? {
                             let mut borrowed_object = obj.borrow_mut();
-                            borrowed_object.properties_mut().storage[0] = JsValue::new(new_len);
+                            borrowed_object.properties_mut().storage[0] =
+                                HeapVal::from_js_value(JsValue::new(new_len));
                             return Ok(true);
                         }
                         return Ok(false);

@@ -70,7 +70,7 @@ fn own<'a>(properties: &'a PropertyMap, key: &PropertyKey) -> Own<'a> {
     match properties.shape.lookup(key) {
         None => Own::Absent,
         Some(slot) if slot.attributes.is_accessor_descriptor() => Own::Accessor,
-        Some(slot) => Own::Data(&properties.storage[slot.index as usize]),
+        Some(slot) => Own::Data(properties.storage[slot.index as usize].as_js_value()),
     }
 }
 

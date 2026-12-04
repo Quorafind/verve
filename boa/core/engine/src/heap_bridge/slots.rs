@@ -1,0 +1,454 @@
+//! Zero-cross-heap-cycle transitional slot wrappers for J1-6..J1-11.
+//!
+//! Each wrapper is `#[repr(transparent)]` over its current `boa_gc` / `JsValue` / `JsObject`
+//! backing representation so existing memory layouts (including the baseline JIT `ObjectLayout`
+//! and 16-byte `Shape`) remain byte-identical during progressive migration, while exposing the
+//! explicit slot API shape expected at the J1-12 atomic cutover into `boa_heap`.
+
+#![forbid(unsafe_code)]
+
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::mem::{align_of, size_of};
+use core::ops::Deref;
+
+use boa_gc::{Finalize, Gc, GcRef, GcRefCell, GcRefMut, Trace, WeakGc};
+
+use crate::JsValue;
+use crate::object::{
+    BorrowError, BorrowMutError, ErasedObjectData, JsObject, NativeObject, WeakJsObject,
+};
+
+/// In-heap JavaScript value slot.
+///
+/// Intentionally does **not** implement `Deref<Target = JsValue>` so every read/write crossing
+/// between heap storage and rooted facade handles stays explicit ahead of the J1-12 cutover.
+#[repr(transparent)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
+pub struct HeapVal(JsValue);
+
+impl HeapVal {
+    /// Wraps a [`JsValue`] into an in-heap slot.
+    #[inline]
+    #[must_use]
+    pub const fn from_js_value(value: JsValue) -> Self {
+        Self(value)
+    }
+
+    /// Clones the stored slot out as a rooted [`JsValue`].
+    #[inline]
+    #[must_use]
+    pub fn to_js_value(&self) -> JsValue {
+        self.0.clone()
+    }
+
+    /// Consumes this slot and returns the underlying [`JsValue`].
+    #[inline]
+    #[must_use]
+    pub fn into_js_value(self) -> JsValue {
+        self.0
+    }
+
+    /// Borrows the underlying [`JsValue`] for read-only inspection during the J1 transition.
+    #[inline]
+    #[must_use]
+    pub const fn as_js_value(&self) -> &JsValue {
+        &self.0
+    }
+
+    /// Creates a slot initialized to JavaScript `undefined`.
+    #[inline]
+    #[must_use]
+    pub const fn undefined() -> Self {
+        Self(JsValue::undefined())
+    }
+
+    /// Creates a slot initialized to JavaScript `null`.
+    #[inline]
+    #[must_use]
+    pub const fn null() -> Self {
+        Self(JsValue::null())
+    }
+}
+
+impl From<JsValue> for HeapVal {
+    #[inline]
+    fn from(value: JsValue) -> Self {
+        Self::from_js_value(value)
+    }
+}
+
+/// In-heap strong object reference slot.
+#[repr(transparent)]
+#[derive(Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
+pub struct HeapObj<T: NativeObject = ErasedObjectData>(JsObject<T>);
+
+impl<T: NativeObject> HeapObj<T> {
+    /// Wraps a [`JsObject<T>`] into an in-heap object slot.
+    #[inline]
+    #[must_use]
+    pub const fn from_js_object(object: JsObject<T>) -> Self {
+        Self(object)
+    }
+
+    /// Clones the stored slot out as a rooted [`JsObject<T>`].
+    #[inline]
+    #[must_use]
+    pub fn to_js_object(&self) -> JsObject<T> {
+        self.0.clone()
+    }
+
+    /// Consumes this slot and returns the underlying [`JsObject<T>`].
+    #[inline]
+    #[must_use]
+    pub fn into_js_object(self) -> JsObject<T> {
+        self.0
+    }
+
+    /// Borrows the underlying [`JsObject<T>`] for read-only inspection during the J1 transition.
+    #[inline]
+    #[must_use]
+    pub const fn as_js_object(&self) -> &JsObject<T> {
+        &self.0
+    }
+
+    /// Returns `true` if `self` and `other` point to the exact same object allocation.
+    #[inline]
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        JsObject::equals(&self.0, &other.0)
+    }
+
+    /// Returns a stable identity address for the underlying object allocation.
+    #[inline]
+    #[must_use]
+    pub fn addr(&self) -> usize {
+        core::ptr::from_ref(self.0.as_ref()).cast::<()>() as usize
+    }
+
+    /// Creates a non-owning weak handle referencing this object.
+    #[inline]
+    #[must_use]
+    pub fn downgrade(&self) -> HeapWeakObj<T> {
+        HeapWeakObj(self.0.downgrade())
+    }
+}
+
+impl<T: NativeObject> Clone for HeapObj<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: NativeObject> PartialEq for HeapObj<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other)
+    }
+}
+
+impl<T: NativeObject> Eq for HeapObj<T> {}
+
+impl<T: NativeObject> Hash for HeapObj<T> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl<T: NativeObject> fmt::Debug for HeapObj<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("HeapObj").field(&self.0).finish()
+    }
+}
+
+impl<T: NativeObject> From<JsObject<T>> for HeapObj<T> {
+    #[inline]
+    fn from(object: JsObject<T>) -> Self {
+        Self::from_js_object(object)
+    }
+}
+
+/// In-heap weak object reference slot that does not keep its target alive.
+#[repr(transparent)]
+#[derive(Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
+pub struct HeapWeakObj<T: NativeObject = ErasedObjectData>(WeakJsObject<T>);
+
+impl<T: NativeObject> HeapWeakObj<T> {
+    /// Creates a weak object slot from a [`JsObject<T>`].
+    #[inline]
+    #[must_use]
+    pub fn from_js_object(object: &JsObject<T>) -> Self {
+        Self(object.downgrade())
+    }
+
+    /// Creates a weak object slot from a [`HeapObj<T>`].
+    #[inline]
+    #[must_use]
+    pub fn from_heap_obj(object: &HeapObj<T>) -> Self {
+        object.downgrade()
+    }
+
+    /// Upgrades to a strong [`JsObject<T>`] if the target has not been collected.
+    #[inline]
+    #[must_use]
+    pub fn upgrade(&self) -> Option<JsObject<T>> {
+        self.0.upgrade()
+    }
+
+    /// Upgrades to a strong [`HeapObj<T>`] if the target has not been collected.
+    #[inline]
+    #[must_use]
+    pub fn upgrade_heap(&self) -> Option<HeapObj<T>> {
+        self.0.upgrade().map(HeapObj::from_js_object)
+    }
+
+    /// Returns `true` if the target object is still alive.
+    #[inline]
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.0.is_alive()
+    }
+}
+
+impl<T: NativeObject> Clone for HeapWeakObj<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: NativeObject> fmt::Debug for HeapWeakObj<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("HeapWeakObj").field(&self.0).finish()
+    }
+}
+
+/// In-heap GC-managed strong pointer to an internal engine cell `T`.
+#[repr(transparent)]
+#[derive(Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
+pub struct HeapBox<T: Trace + ?Sized + 'static>(Gc<T>);
+
+impl<T: Trace + 'static> HeapBox<T> {
+    /// Allocates `value` in the managed heap.
+    #[inline]
+    #[must_use]
+    pub fn new(value: T) -> Self {
+        Self(Gc::new(value))
+    }
+}
+
+impl<T: Trace + ?Sized + 'static> HeapBox<T> {
+    /// Borrows the contained value `T`.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn as_ref(&self) -> &T {
+        &self.0
+    }
+
+    /// Returns `true` if `a` and `b` point to the exact same heap allocation.
+    #[inline]
+    #[must_use]
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Gc::ptr_eq(&a.0, &b.0)
+    }
+
+    /// Creates a weak reference to this [`HeapBox<T>`].
+    #[inline]
+    #[must_use]
+    pub fn downgrade(&self) -> HeapWeakBox<T> {
+        HeapWeakBox(WeakGc::new(&self.0))
+    }
+}
+
+impl<T: Trace + ?Sized + 'static> AsRef<T> for HeapBox<T> {
+    #[inline]
+    fn as_ref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Trace + ?Sized + 'static> Deref for HeapBox<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Trace + ?Sized + 'static> Clone for HeapBox<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: Trace + Default + 'static> Default for HeapBox<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T: Trace + fmt::Debug + ?Sized + 'static> fmt::Debug for HeapBox<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+/// In-heap weak pointer to a [`HeapBox<T>`].
+#[repr(transparent)]
+#[derive(Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
+pub struct HeapWeakBox<T: Trace + ?Sized + 'static>(WeakGc<T>);
+
+impl<T: Trace + ?Sized + 'static> HeapWeakBox<T> {
+    /// Creates a weak handle referencing `boxed`.
+    #[inline]
+    #[must_use]
+    pub fn from_box(boxed: &HeapBox<T>) -> Self {
+        boxed.downgrade()
+    }
+
+    /// Upgrades to a strong [`HeapBox<T>`] if the allocation is still alive.
+    #[inline]
+    #[must_use]
+    pub fn upgrade(&self) -> Option<HeapBox<T>> {
+        self.0.upgrade().map(HeapBox)
+    }
+
+    /// Returns `true` if the referenced allocation has not been collected.
+    #[inline]
+    #[must_use]
+    pub fn is_upgradable(&self) -> bool {
+        self.0.is_upgradable()
+    }
+
+    /// Returns `true` if this weak reference points to `target` while `target` is alive.
+    #[inline]
+    #[must_use]
+    pub fn points_to(&self, target: &HeapBox<T>) -> bool {
+        self.0.points_to(&target.0)
+    }
+}
+
+impl<T: Trace + 'static> Clone for HeapWeakBox<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: Trace + 'static> PartialEq for HeapWeakBox<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T: Trace + 'static> Eq for HeapWeakBox<T> {}
+
+impl<T: Trace + fmt::Debug + ?Sized + 'static> fmt::Debug for HeapWeakBox<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+/// In-heap interior-mutable cell with dynamically checked borrows.
+#[repr(transparent)]
+#[derive(Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
+pub struct HeapRefCell<T: ?Sized + 'static>(GcRefCell<T>);
+
+impl<T: 'static> HeapRefCell<T> {
+    /// Creates a new [`HeapRefCell`] containing `value`.
+    #[inline]
+    #[must_use]
+    pub const fn new(value: T) -> Self {
+        Self(GcRefCell::new(value))
+    }
+
+    /// Consumes the cell and returns the wrapped value.
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.0.into_inner()
+    }
+}
+
+impl<T: ?Sized + 'static> HeapRefCell<T> {
+    /// Immutably borrows the wrapped value.
+    #[inline]
+    #[must_use]
+    #[track_caller]
+    pub fn borrow(&self) -> GcRef<'_, T> {
+        self.0.borrow()
+    }
+
+    /// Mutably borrows the wrapped value.
+    #[inline]
+    #[must_use]
+    #[track_caller]
+    pub fn borrow_mut(&self) -> GcRefMut<'_, T> {
+        self.0.borrow_mut()
+    }
+
+    /// Fallibly borrows the wrapped value immutably.
+    #[inline]
+    pub fn try_borrow(&self) -> Result<GcRef<'_, T>, BorrowError> {
+        self.0.try_borrow().map_err(|_| BorrowError)
+    }
+
+    /// Fallibly borrows the wrapped value mutably.
+    #[inline]
+    pub fn try_borrow_mut(&self) -> Result<GcRefMut<'_, T>, BorrowMutError> {
+        self.0.try_borrow_mut().map_err(|_| BorrowMutError)
+    }
+}
+
+impl<T: Default + 'static> Default for HeapRefCell<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T: fmt::Debug + ?Sized + 'static> fmt::Debug for HeapRefCell<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+const _: () = {
+    assert!(size_of::<HeapVal>() == size_of::<JsValue>());
+    assert!(align_of::<HeapVal>() == align_of::<JsValue>());
+    assert!(size_of::<HeapObj>() == size_of::<JsObject>());
+    assert!(align_of::<HeapObj>() == align_of::<JsObject>());
+    assert!(size_of::<HeapWeakObj>() == size_of::<WeakJsObject>());
+    assert!(align_of::<HeapWeakObj>() == align_of::<WeakJsObject>());
+    assert!(size_of::<HeapBox<u64>>() == size_of::<Gc<u64>>());
+    assert!(align_of::<HeapBox<u64>>() == align_of::<Gc<u64>>());
+    assert!(size_of::<HeapWeakBox<u64>>() == size_of::<WeakGc<u64>>());
+    assert!(align_of::<HeapWeakBox<u64>>() == align_of::<WeakGc<u64>>());
+    assert!(size_of::<HeapRefCell<u64>>() == size_of::<GcRefCell<u64>>());
+    assert!(align_of::<HeapRefCell<u64>>() == align_of::<GcRefCell<u64>>());
+    assert!(size_of::<Vec<HeapVal>>() == size_of::<Vec<JsValue>>());
+    assert!(size_of::<thin_vec::ThinVec<HeapVal>>() == size_of::<thin_vec::ThinVec<JsValue>>());
+};
+
+/// Returns the monotonic garbage-collection epoch counter for the current thread.
+///
+/// Used by weak caches (such as `ForwardTransition` prototype maps) to lazily prune dead weak
+/// entries once per collection without scanning on hot paths when no GC has occurred.
+#[inline]
+#[must_use]
+pub(crate) fn gc_collection_epoch() -> u64 {
+    boa_gc::stats().collections as u64
+}

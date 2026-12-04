@@ -7,6 +7,7 @@ use thin_vec::ThinVec;
 use crate::{
     Context, JsObject, JsValue,
     builtins::function::arguments::UnmappedArguments,
+    heap::HeapVal,
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
         CONSTRUCTOR, ErasedObject, IndexedProperties, Ref,
@@ -129,7 +130,7 @@ fn dense_array_ref(o: &JsObject, array_shape: usize) -> Option<(Ref<'_, ErasedOb
     if props.shape.to_addr_usize() != array_shape {
         return None;
     }
-    let len = props.storage.first()?.as_number()?;
+    let len = props.storage.first()?.as_js_value().as_number()?;
     let elements = dense_len(&props.indexed_properties)?;
     if len.to_bits() != (elements as f64).to_bits() {
         return None;
@@ -142,7 +143,7 @@ pub(crate) fn copy_dense_to_vec(indexed: &IndexedProperties) -> Vec<JsValue> {
     match indexed {
         IndexedProperties::DenseI32(v) => v.iter().map(|&x| JsValue::new(x)).collect(),
         IndexedProperties::DenseF64(v) => v.iter().map(|&x| JsValue::new(x)).collect(),
-        IndexedProperties::DenseElement(v) => v.as_slice().to_vec(),
+        IndexedProperties::DenseElement(v) => v.iter().map(HeapVal::to_js_value).collect(),
         IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
             unreachable!("caller validated dense storage")
         }
@@ -163,7 +164,9 @@ pub(crate) fn copy_dense_into_slice(indexed: &IndexedProperties, out: &mut [JsVa
             }
         }
         IndexedProperties::DenseElement(v) => {
-            out.clone_from_slice(v.as_slice());
+            for (dst, src) in out.iter_mut().zip(v.iter()) {
+                *dst = src.to_js_value();
+            }
         }
         IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
             unreachable!("caller validated dense storage")
@@ -176,7 +179,7 @@ fn append_dense_values(indexed: &IndexedProperties, out: &mut ThinVec<JsValue>) 
     match indexed {
         IndexedProperties::DenseI32(v) => out.extend(v.iter().map(|&x| JsValue::new(x))),
         IndexedProperties::DenseF64(v) => out.extend(v.iter().map(|&x| JsValue::new(x))),
-        IndexedProperties::DenseElement(v) => out.extend_from_slice(v.as_slice()),
+        IndexedProperties::DenseElement(v) => out.extend(v.iter().map(HeapVal::to_js_value)),
         IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
             unreachable!("caller validated dense storage")
         }
@@ -234,7 +237,7 @@ impl Array {
             if props.shape.to_addr_usize() != args_shape {
                 return None;
             }
-            let len = props.storage.first()?.as_number()?;
+            let len = props.storage.first()?.as_js_value().as_number()?;
             let elements = dense_len(&props.indexed_properties)?;
             if len.to_bits() != (elements as f64).to_bits() {
                 return None;
@@ -271,7 +274,7 @@ impl Array {
         match &props.indexed_properties {
             IndexedProperties::DenseI32(v) => v.get(idx).map(|&x| JsValue::new(x)),
             IndexedProperties::DenseF64(v) => v.get(idx).map(|&x| JsValue::new(x)),
-            IndexedProperties::DenseElement(v) => v.get(idx).cloned(),
+            IndexedProperties::DenseElement(v) => v.get(idx).map(HeapVal::to_js_value),
             IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => None,
         }
     }

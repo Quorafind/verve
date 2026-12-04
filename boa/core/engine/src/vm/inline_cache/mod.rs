@@ -70,7 +70,7 @@ impl CacheEntry {
                 receiver
                     .storage
                     .get(index)
-                    .map_or(Read::Unreadable, |value| Read::Value(value.clone()))
+                    .map_or(Read::Unreadable, |value| Read::Value(value.to_js_value()))
             };
         };
         // A prototype entry is only recorded for a receiver with a shared shape.
@@ -87,7 +87,7 @@ impl CacheEntry {
             .properties()
             .storage
             .get(index)
-            .map_or(Read::Unreadable, |value| Read::Value(value.clone()))
+            .map_or(Read::Unreadable, |value| Read::Value(value.to_js_value()))
     }
 }
 
