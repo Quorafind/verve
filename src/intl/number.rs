@@ -6,9 +6,8 @@
 //! currency, unit), notations (standard, scientific, engineering, compact), digit options,
 //! grouping and sign display are all here; the words and symbols are English's.
 
-use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace, heap::HeapObj, js_string,
-};
+use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, heap::HeapObj, js_string};
+use boa_heap::Trace;
 
 use super::{
     Accessors, Methods, bound, data_of, joined, option, option_number, option_str, options_of,
@@ -561,7 +560,6 @@ fn unit_text(id: &str, display: &str, one: bool) -> (String, bool) {
 }
 
 // ─── NumberFormat ───────────────────────────────────────────────────────────────────────────
-
 #[derive(Clone, Debug)]
 pub(crate) struct NumberOptions {
     locale: String,
@@ -577,10 +575,9 @@ pub(crate) struct NumberOptions {
     grouping: String,
     digits: Digits,
 }
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct NumberFormatData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     options: NumberOptions,
 }
 
@@ -1095,7 +1092,6 @@ pub(crate) fn to_locale(
     let parts = format_value(&options, &value, context)?;
     Ok(js_text(&joined(&parts)))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

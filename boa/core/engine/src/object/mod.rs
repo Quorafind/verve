@@ -21,7 +21,7 @@ use crate::{
     string::StaticJsStrings,
 };
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use std::{
     any::{Any, TypeId},
     fmt::Debug,
@@ -165,9 +165,7 @@ impl dyn NativeObject {
 }
 
 /// The internal representation of a JavaScript object.
-#[derive(Debug, Finalize, Trace)]
-// SAFETY: This does not implement drop, so this is safe.
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Trace)]
 // SAFETY: This type must use `#[repr(C)]` to prevent the compiler from reordering fields,
 //         as it is used for casting between types.
 #[repr(C)]
@@ -207,7 +205,7 @@ impl<T: Default> Object<T> {
 }
 
 /// A Private Name.
-#[derive(Clone, Debug, PartialEq, Eq, Trace, Finalize)]
+#[derive(Clone, Debug, PartialEq, Eq, Trace)]
 pub struct PrivateName {
     /// The `[[Description]]` internal slot of the private name.
     description: JsString,
@@ -224,9 +222,7 @@ impl PrivateName {
 }
 
 /// The representation of private object elements.
-#[derive(Clone, Debug, Trace, Finalize)]
-// SAFETY: This type does not implement custom Drop.
-#[boa_gc(unsafe_no_drop)]
+#[derive(Clone, Debug)]
 pub enum PrivateElement {
     /// A private field.
     Field(JsValue),
@@ -248,7 +244,7 @@ pub enum PrivateElement {
 ///
 /// Keeps [`PrivateElement`]'s public API unchanged while storing heap slots via [`HeapVal`] and
 /// [`HeapObj`].
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 enum StoredPrivateElement {
     Field(HeapVal),
     Method(HeapObj),
@@ -351,18 +347,6 @@ impl<T: ?Sized> Object<T> {
     #[inline]
     pub(crate) fn properties_mut(&mut self) -> &mut PropertyMap {
         &mut self.properties
-    }
-
-    /// Inserts a field in the object `properties` without checking if it's writable.
-    ///
-    /// If a field was already in the object with the same name, then `true` is returned
-    /// otherwise, `false` is returned.
-    pub(crate) fn insert<K, P>(&mut self, key: K, property: P) -> bool
-    where
-        K: Into<PropertyKey>,
-        P: Into<PropertyDescriptor>,
-    {
-        with_fallback_heap(|heap| self.insert_in(key, property, heap))
     }
 
     /// Inserts a field in the object `properties` using `heap` without checking if it's writable.

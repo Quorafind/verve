@@ -8,8 +8,7 @@
 
 use std::rc::Rc;
 
-use boa_gc::{Finalize, Trace, custom_trace};
-use boa_heap::Heap;
+use boa_heap::{Heap, Trace, Visitor};
 
 use crate::heap::HeapBox;
 
@@ -17,7 +16,6 @@ use crate::heap::HeapBox;
 ///
 /// Only holds leaf erased closures/coroutines/callbacks whose JS references live in the GC
 /// heap, so `Rc` cycles cannot occur.
-#[derive(Finalize)]
 pub(crate) struct TracedRc<T: Trace + 'static>(Rc<T>);
 
 impl<T: Trace + 'static> TracedRc<T> {
@@ -48,16 +46,15 @@ impl<T: Trace + 'static> std::ops::Deref for TracedRc<T> {
     }
 }
 
-// SAFETY: `TracedRc<T>` forwards all tracing directly to its `T: Trace` pointee.
-unsafe impl<T: Trace + 'static> Trace for TracedRc<T> {
-    custom_trace!(this, mark, {
-        mark(&*this.0);
-    });
+impl<T: Trace + 'static> Trace for TracedRc<T> {
+    #[inline]
+    fn trace(&self, visitor: &mut Visitor) {
+        (*self.0).trace(visitor);
+    }
 }
 
 /// Fixed-size in-heap wrapper around a dynamically dispatched `T: Trace + ?Sized`.
-#[derive(Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Trace)]
 pub(crate) enum ErasedStorage<T: Trace + ?Sized + 'static> {
     /// Unique ownership extracted from `Pending` with zero extra indirection.
     Owned(Box<T>),
@@ -79,8 +76,7 @@ impl<T: Trace + ?Sized + 'static> ErasedStorage<T> {
 ///
 /// Starts in `Pending` before a `&mut Heap` is available and moves into `Heap(HeapBox<...>)`
 /// on [`Self::materialize_in`].
-#[derive(Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Trace)]
 pub(crate) enum DeferredBox<T: Trace + ?Sized + 'static> {
     Pending(Option<TracedRc<Box<T>>>),
     Heap(HeapBox<ErasedStorage<T>>),

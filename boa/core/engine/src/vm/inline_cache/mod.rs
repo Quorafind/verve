@@ -2,7 +2,7 @@ use arrayvec::ArrayVec;
 use itertools::Itertools;
 use std::{cell::Cell, fmt};
 
-use boa_macros::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     JsString, JsValue,
@@ -26,14 +26,14 @@ pub(crate) use add::{AddCache, has_ordinary_property_methods};
 pub(crate) const PIC_CAPACITY: usize = 4;
 
 /// A cached shape-to-slot mapping for a polymorphic inline cache.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 pub(crate) struct CacheEntry {
     /// A weak reference is kept to the shape to avoid the shape preventing deallocation.
     pub(crate) shape: WeakShape,
     /// For a slot in the receiver's prototype, the shape that prototype had when the entry was
     /// recorded; a hit needs the prototype to still have it.
     pub(crate) prototype_shape: Option<WeakShape>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) slot: Slot,
 }
 
@@ -92,7 +92,7 @@ impl CacheEntry {
 }
 
 /// An inline cache entry for a property access.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 pub(crate) struct InlineCache {
     /// The property that is accessed.
     pub(crate) name: JsString,
@@ -101,7 +101,7 @@ pub(crate) struct InlineCache {
     pub(crate) entries: HeapRefCell<ArrayVec<CacheEntry, PIC_CAPACITY>>,
 
     /// Whether this access site has seen too many shapes and should no longer be cached.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) megamorphic: Cell<bool>,
 
     /// The properties this site has created, for a set.

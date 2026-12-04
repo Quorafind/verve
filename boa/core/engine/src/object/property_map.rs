@@ -13,12 +13,12 @@ use crate::{
     JsValue,
     property::{DescriptorKind, PropertyDescriptorBuilder},
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use rustc_hash::FxHashMap;
 use std::{collections::hash_map, iter::FusedIterator};
 use thin_vec::ThinVec;
 
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 enum StoredDescriptorKind {
     Data {
         value: Option<HeapVal>,
@@ -32,7 +32,7 @@ enum StoredDescriptorKind {
 }
 
 /// In-heap storage mirror of [`PropertyDescriptor`] used by [`IndexedProperties::SparseProperty`].
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub struct StoredPropertyDescriptor {
     enumerable: Option<bool>,
     configurable: Option<bool>,
@@ -111,7 +111,7 @@ impl StoredPropertyDescriptor {
 ///
 /// `repr(u64)`: a tag word (the variants in order from 0) and the payload's word, which the
 /// JIT reads.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 #[repr(u64)]
 pub enum IndexedProperties {
     /// Dense [`i32`] storage.
@@ -601,7 +601,7 @@ impl<'a> IntoIterator for &'a IndexedProperties {
 /// A [`PropertyMap`] contains all the properties of an object.
 ///
 /// The property values are stored in different data structures based on keys.
-#[derive(Default, Debug, Trace, Finalize)]
+#[derive(Default, Debug, Trace)]
 pub struct PropertyMap {
     /// Properties stored with integers as keys.
     pub(crate) indexed_properties: IndexedProperties,

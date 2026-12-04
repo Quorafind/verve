@@ -6,7 +6,6 @@ use crate::{
     value::TryFromJs,
 };
 
-use boa_gc::{Finalize, Trace};
 use std::ops::Deref;
 
 /// `JsDataView` provides a wrapper for Boa's implementation of the ECMAScript `DataView` object
@@ -29,8 +28,7 @@ use std::ops::Deref;
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone)]
 pub struct JsDataView {
     inner: JsObject<DataView>,
 }

@@ -1,6 +1,6 @@
 use std::any::{Any, TypeId};
 
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::{Trace, Visitor};
 use hashbrown::hash_map::HashMap;
 
 use crate::object::NativeObject;
@@ -24,17 +24,13 @@ impl<T: ?Sized> Default for HostDefined<T> {
     }
 }
 
-// SAFETY: All traceable values are marked here, making this implementation
-// safe.
-unsafe impl<T: ?Sized + Trace> Trace for HostDefined<T> {
-    custom_trace!(this, mark, {
-        for value in this.types.values() {
-            mark(value);
+impl<T: ?Sized + Trace> Trace for HostDefined<T> {
+    fn trace(&self, visitor: &mut Visitor) {
+        for value in self.types.values() {
+            value.trace(visitor);
         }
-    });
+    }
 }
-
-impl<T: ?Sized + Finalize> Finalize for HostDefined<T> {}
 
 impl HostDefined<dyn Any> {
     /// Insert a type into the [`HostDefined`].

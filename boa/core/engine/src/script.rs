@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashMap;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_parser::{Parser, Source, source::ReadChar};
 
 use crate::{
@@ -30,13 +30,13 @@ use crate::{
 /// ECMAScript's [**Script Record**][spec].
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-script-records
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 pub struct Script {
     inner: RootedBox<Inner>,
 }
 
 /// Unrooted in-heap reference to a [`Script`] record.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 pub(crate) struct HeapScript {
     inner: HeapBox<Inner>,
 }
@@ -70,14 +70,12 @@ impl std::fmt::Debug for Script {
             .finish()
     }
 }
-
-#[derive(Trace, Debug, Finalize)]
+#[derive(Trace, Debug)]
 enum ScriptPhase {
-    Ast(#[unsafe_ignore_trace] boa_ast::Script),
+    Ast(#[boa_heap(ignore)] boa_ast::Script),
     Codeblock(HeapBox<CodeBlock>),
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Inner {
     realm: Realm,
     phase: HeapRefCell<ScriptPhase>,
@@ -85,16 +83,16 @@ struct Inner {
     /// lexical declarations. Parsing makes them, so the script's code can find them, but no
     /// other code may until the script's declarations are instantiated: they are hidden until
     /// then, and again if that fails.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     global_scope: boa_ast::scope::Scope,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     global_lexicals: std::ops::Range<u32>,
     /// Whether the script's global lexical declarations are instantiated.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     declared: std::cell::Cell<bool>,
     /// Whether compiling it made a global var binding for a block-level function declaration
     /// (Annex B.3.2.2), which code read back would not make.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     annex_b_binding: std::cell::Cell<bool>,
     source_text: SourceText,
     loaded_modules: HeapRefCell<FxHashMap<JsString, HeapModule>>,

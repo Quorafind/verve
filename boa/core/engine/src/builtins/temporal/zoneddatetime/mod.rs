@@ -18,7 +18,7 @@ use crate::{
     string::StaticJsStrings,
     value::{IntoOrUndefined, PreferredType},
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use cow_utils::CowUtils;
 use icu_calendar::AnyCalendarKind;
 use temporal_rs::{
@@ -52,8 +52,8 @@ use super::{
 /// [spec]: https://tc39.es/proposal-temporal/#sec-temporal-zoneddatetime-objects
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/ZonedDateTime
 /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.ZonedDateTime.html
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
-#[boa_gc(unsafe_empty_trace)] // Safety: Does not contain any traceable fields.
+#[derive(Debug, Clone, Trace, JsData)]
+#[boa_heap(empty)] // Safety: Does not contain any traceable fields.
 pub struct ZonedDateTime {
     pub(crate) inner: Box<ZonedDateTimeInner>,
 }

@@ -1,6 +1,6 @@
 mod options;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use fixed_decimal::{CompactDecimal, Decimal, SignedRoundingMode, UnsignedRoundingMode};
 use icu_locale::Locale;
 use icu_plurals::{
@@ -28,10 +28,9 @@ use super::{
     number_format::{DigitFormatOptions, Extrema, NotationKind},
     options::{IntlOptions, coerce_options_to_object},
 };
-
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, JsData)]
 // SAFETY: `PluralRules` doesn't contain any traceable data.
-#[boa_gc(unsafe_empty_trace)]
+#[boa_heap(empty)]
 pub(crate) struct PluralRules {
     locale: Locale,
     native: PluralRulesWithRanges<NativePluralRules>,
@@ -448,7 +447,6 @@ impl PluralRules {
         Ok(options.build().into())
     }
 }
-
 #[derive(Debug)]
 #[allow(unused)] // Will be used when we implement `selectRange`
 struct ResolvedPlural {

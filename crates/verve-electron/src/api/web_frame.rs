@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::object::builtins::JsPromise;
 use boa_engine::{
-    Context, Finalize, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Source,
-    Trace, js_string,
+    Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Source, js_string,
 };
+use boa_heap::Trace;
 use verve::native::{self, ClassSpec, NewOnly, arg};
 use verve::{MAIN_WORLD, current_world};
 
@@ -230,7 +230,7 @@ fn execute_in_world(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
 }
 
 /// Resolvers and callback held by an in-flight `executeJavaScript` promise.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct PendingExecute {
     resolve: HeapObj,
     reject: HeapObj,

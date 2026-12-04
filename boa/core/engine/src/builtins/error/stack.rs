@@ -23,7 +23,7 @@ use crate::{
     },
 };
 use boa_ast::Position;
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use super::Error;
 
@@ -74,9 +74,9 @@ pub(super) fn function_identity(function: &JsValue) -> Option<crate::vm::source_
 }
 
 /// One frame of a stack, as V8 shows and describes it.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 // SAFETY: Nothing in `CallSite` needs tracing, so this is safe.
-#[boa_gc(unsafe_empty_trace)]
+#[boa_heap(empty)]
 pub(super) struct CallSite {
     function_name: Option<JsString>,
     file_name: Option<JsString>,
@@ -240,7 +240,7 @@ pub(super) fn capture_stack_trace(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    #[derive(Trace, Finalize)]
+    #[derive(Trace)]
     struct Captured {
         backtrace: Backtrace,
         formatted: HeapRefCell<Option<HeapVal>>,

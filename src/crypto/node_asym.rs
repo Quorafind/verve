@@ -6,9 +6,10 @@
 use std::cell::RefCell;
 
 use boa_engine::{
-    Context, Finalize, JsBigInt, JsData, JsObject, JsResult, JsString, JsValue, Trace, js_string,
+    Context, JsBigInt, JsData, JsObject, JsResult, JsString, JsValue, js_string,
     native_function::NativeFunctionPointer,
 };
+use boa_heap::Trace;
 use p256::elliptic_curve::sec1::ToEncodedPoint as _;
 use rsa::traits::PublicKeyParts as _;
 
@@ -38,9 +39,9 @@ const RSA_PKCS1_PSS_PADDING: i32 = 6;
 const RSA_PSS_SALTLEN_DIGEST: i64 = -1;
 
 /// Native storage for a public or private `crypto.KeyObject`.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(super) struct AsymKeyObject {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(super) key: AsymKey,
 }
 
@@ -489,12 +490,11 @@ pub(super) fn create_private_key(
 }
 
 // ─── createSign / Sign & createVerify / Verify ──────────────────────────────────────────────
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct SignVerifyState {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     alg: HashAlg,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     buf: RefCell<Vec<u8>>,
 }
 
@@ -889,12 +889,11 @@ pub(super) fn diffie_hellman(_: &JsValue, args: &[JsValue], cx: &mut Context) ->
         .map_err(|m| coded_error(cx, &m, "ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY"))?;
     crate::encoding::make_buffer(cx, secret)
 }
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct EcdhState {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     curve: Curve,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     key: RefCell<Option<AsymKey>>,
 }
 

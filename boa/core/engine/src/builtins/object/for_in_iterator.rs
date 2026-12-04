@@ -16,14 +16,14 @@ use crate::{
     },
     property::PropertyKey,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use rustc_hash::FxHashSet;
 use std::collections::VecDeque;
 
 /// Fast-path snapshot for iterating an ordinary object with no indexed properties
 /// whose prototype chain ends at `null` or at an ordinary prototype with no enumerable keys
 /// (the common `Object.prototype` case).
-#[derive(Debug, Clone, Finalize, Trace)]
+#[derive(Debug, Clone, Trace)]
 struct FastState {
     obj_shape: Shape,
     obj_unique_count: u32,
@@ -114,7 +114,7 @@ impl FastState {
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-for-in-iterator-objects
-#[derive(Debug, Clone, Finalize, Trace, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub(crate) struct ForInIterator {
     object: HeapObj,
     fast: Option<FastState>,

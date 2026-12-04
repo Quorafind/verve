@@ -652,7 +652,6 @@ dependencies = [
  "async-channel",
  "bitflags 2.13.2",
  "boa_ast",
- "boa_gc",
  "boa_heap",
  "boa_interner",
  "boa_jit_abi",
@@ -701,17 +700,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "boa_gc"
-version = "0.22.0"
-dependencies = [
- "arrayvec",
- "boa_macros",
- "boa_string",
- "hashbrown 0.17.1",
- "thin-vec",
-]
-
-[[package]]
 name = "boa_heap"
 version = "0.22.0"
 dependencies = [
@@ -726,7 +714,7 @@ dependencies = [
 name = "boa_interner"
 version = "0.22.0"
 dependencies = [
- "boa_gc",
+ "boa_heap",
  "boa_macros",
  "hashbrown 0.17.1",
  "indexmap",
@@ -7295,7 +7283,7 @@ dependencies = [
  "aes",
  "base64 0.23.1",
  "boa_engine",
- "boa_gc",
+ "boa_heap",
  "brotli",
  "crc32fast",
  "flate2",
@@ -7368,7 +7356,7 @@ name = "verve-dom"
 version = "0.1.0"
 dependencies = [
  "boa_engine",
- "boa_gc",
+ "boa_heap",
  "fontdb",
  "image",
  "rustybuzz",
@@ -7385,7 +7373,7 @@ name = "verve-electron"
 version = "0.1.0"
 dependencies = [
  "boa_engine",
- "boa_gc",
+ "boa_heap",
  "cookie",
  "getrandom 0.3.4",
  "image",
@@ -7443,7 +7431,7 @@ name = "verve-napi"
 version = "0.1.0"
 dependencies = [
  "boa_engine",
- "boa_gc",
+ "boa_heap",
  "libc",
  "windows-sys 0.61.2",
 ]

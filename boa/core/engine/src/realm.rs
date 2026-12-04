@@ -23,13 +23,13 @@ use crate::{
 use boa_ast::scope::Scope;
 use boa_engine::JsValue;
 use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use rustc_hash::FxHashMap;
 
 /// Representation of a Realm.
 ///
 /// In the specification these are called Realm Records.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 pub struct Realm {
     inner: RootedBox<Inner>,
 }
@@ -52,8 +52,7 @@ impl std::fmt::Debug for Realm {
             .finish()
     }
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Inner {
     intrinsics: Intrinsics,
 
@@ -63,7 +62,7 @@ struct Inner {
     /// The global scope of this realm.
     /// This is directly related to the global declarative environment.
     // Safety: Nothing in `Scope` needs tracing.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     scope: Scope,
 
     global_object: HeapObj,

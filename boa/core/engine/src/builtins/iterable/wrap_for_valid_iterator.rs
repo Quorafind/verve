@@ -17,7 +17,7 @@ use crate::{
     object::JsObject,
     realm::Realm,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use super::IteratorRecord;
 
@@ -27,7 +27,7 @@ use super::IteratorRecord;
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-wrapforvaliditeratorprototype-object
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct WrapForValidIterator {
     /// `[[Iterated]]` — the iterator record this wrapper delegates to.
     pub(crate) iterated: IteratorRecord,

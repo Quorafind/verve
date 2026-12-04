@@ -1,5 +1,4 @@
 //! Boa's implementation of ECMAScript's global `Promise` object.
-
 #[cfg(test)]
 mod tests;
 
@@ -30,7 +29,7 @@ use crate::{
     symbol::JsSymbol,
     value::JsValue,
 };
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::Trace;
 use boa_macros::JsData;
 #[cfg(feature = "experimental")]
 use std::cell::RefCell;
@@ -39,7 +38,7 @@ use std::{cell::Cell, rc::Rc};
 // ==================== Public API ====================
 
 /// The current state of a [`Promise`].
-#[derive(Debug, Clone, Finalize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromiseState {
     /// The promise hasn't been resolved.
     Pending,
@@ -47,15 +46,6 @@ pub enum PromiseState {
     Fulfilled(JsValue),
     /// The promise was rejected with a failure reason.
     Rejected(JsValue),
-}
-
-unsafe impl Trace for PromiseState {
-    custom_trace!(this, mark, {
-        match this {
-            Self::Fulfilled(v) | Self::Rejected(v) => mark(v),
-            Self::Pending => {}
-        }
-    });
 }
 
 impl PromiseState {
@@ -81,7 +71,7 @@ impl PromiseState {
 }
 
 /// In-heap storage representation for a [`Promise`]'s internal state.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 enum StoredPromiseState {
     Pending,
     Fulfilled(HeapVal),
@@ -101,7 +91,7 @@ impl StoredPromiseState {
 }
 
 /// The internal representation of a `Promise` object.
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub struct Promise {
     state: StoredPromiseState,
     fulfill_reactions: Vec<ReactionRecord>,
@@ -139,20 +129,12 @@ pub enum OperationType {
 /// the resolution value.
 ///
 /// [`Promise()`]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/Promise
-#[derive(Debug, Clone, Finalize)]
+#[derive(Debug, Clone)]
 pub struct ResolvingFunctions {
     /// The `resolveFunc` parameter of the executor passed to `Promise()`.
     pub resolve: JsFunction,
     /// The `rejectFunc` parameter of the executor passed to `Promise()`.
     pub reject: JsFunction,
-}
-
-// Manually implementing `Trace` to allow destructuring.
-unsafe impl Trace for ResolvingFunctions {
-    custom_trace!(this, mark, {
-        mark(&this.resolve);
-        mark(&this.reject);
-    });
 }
 
 // ==================== Private API ====================
@@ -193,7 +175,7 @@ pub(crate) use if_abrupt_reject_promise;
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-promisecapability-records
-#[derive(Debug, Clone, Finalize)]
+#[derive(Debug, Clone)]
 pub(crate) struct PromiseCapability {
     /// The `[[Promise]]` field.
     pub(crate) promise: JsObject,
@@ -202,16 +184,8 @@ pub(crate) struct PromiseCapability {
     pub(crate) functions: ResolvingFunctions,
 }
 
-// SAFETY: manually implementing `Trace` to allow destructuring.
-unsafe impl Trace for PromiseCapability {
-    custom_trace!(this, mark, {
-        mark(&this.promise);
-        mark(&this.functions);
-    });
-}
-
 /// In-heap storage representation for [`ResolvingFunctions`].
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct StoredResolvingFunctions {
     resolve: HeapObj,
     reject: HeapObj,
@@ -235,7 +209,7 @@ impl StoredResolvingFunctions {
 }
 
 /// In-heap storage representation for [`PromiseCapability`].
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct StoredPromiseCapability {
     promise: HeapObj,
     functions: StoredResolvingFunctions,
@@ -277,14 +251,13 @@ impl StoredPromiseCapability {
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-promisereaction-records
-#[derive(Debug, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Trace)]
 pub(crate) struct ReactionRecord {
     /// The `[[Capability]]` field.
     promise_capability: Option<StoredPromiseCapability>,
 
     /// The `[[Type]]` field.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     reaction_type: ReactionType,
 
     /// The `[[Handler]]` field.
@@ -311,7 +284,7 @@ impl PromiseCapability {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-newpromisecapability
     pub(crate) fn new(c: &JsObject, context: &mut Context) -> JsResult<Self> {
-        #[derive(Debug, Clone, Trace, Finalize)]
+        #[derive(Debug, Clone, Trace)]
         struct RejectResolve {
             reject: HeapVal,
             resolve: HeapVal,
@@ -735,14 +708,14 @@ impl Promise {
         promise_resolve: &JsObject,
         context: &mut Context,
     ) -> JsResult<JsObject> {
-        #[derive(Debug, Trace, Finalize)]
+        #[derive(Debug, Trace)]
         struct ResolveElementCaptures {
-            #[unsafe_ignore_trace]
+            #[boa_heap(ignore)]
             already_called: Rc<Cell<bool>>,
             index: usize,
             values: HeapBox<HeapRefCell<Vec<HeapVal>>>,
             capability_resolve: HeapObj,
-            #[unsafe_ignore_trace]
+            #[boa_heap(ignore)]
             remaining_elements_count: Rc<Cell<i32>>,
         }
 
@@ -959,14 +932,14 @@ impl Promise {
         promise_resolve: &JsObject,
         context: &mut Context,
     ) -> JsResult<JsObject> {
-        #[derive(Debug, Trace, Finalize)]
+        #[derive(Debug, Trace)]
         struct ResolveRejectElementCaptures {
-            #[unsafe_ignore_trace]
+            #[boa_heap(ignore)]
             already_called: Rc<Cell<bool>>,
             index: usize,
             values: HeapBox<HeapRefCell<Vec<HeapVal>>>,
             capability: HeapObj,
-            #[unsafe_ignore_trace]
+            #[boa_heap(ignore)]
             remaining_elements: Rc<Cell<i32>>,
         }
 
@@ -1336,18 +1309,18 @@ impl Promise {
         promise_resolve: &JsObject,
         context: &mut Context,
     ) -> JsResult<JsValue> {
-        #[derive(Debug, Trace, Finalize)]
+        #[derive(Debug, Trace)]
         struct KeyedResolveCaptures {
-            #[unsafe_ignore_trace]
+            #[boa_heap(ignore)]
             already_called: Rc<Cell<bool>>,
             index: usize,
-            #[unsafe_ignore_trace]
+            #[boa_heap(ignore)]
             variant: KeyedVariant,
-            #[unsafe_ignore_trace]
+            #[boa_heap(ignore)]
             keys: Rc<RefCell<Vec<PropertyKey>>>,
             values: HeapBox<HeapRefCell<Vec<HeapVal>>>,
             capability: HeapObj,
-            #[unsafe_ignore_trace]
+            #[boa_heap(ignore)]
             remaining_elements: Rc<Cell<i32>>,
         }
 
@@ -1667,14 +1640,14 @@ impl Promise {
         promise_resolve: &JsObject,
         context: &mut Context,
     ) -> JsResult<JsObject> {
-        #[derive(Debug, Trace, Finalize)]
+        #[derive(Debug, Trace)]
         struct RejectElementCaptures {
-            #[unsafe_ignore_trace]
+            #[boa_heap(ignore)]
             already_called: Rc<Cell<bool>>,
             index: usize,
             errors: HeapBox<HeapRefCell<Vec<HeapVal>>>,
             capability_reject: HeapObj,
-            #[unsafe_ignore_trace]
+            #[boa_heap(ignore)]
             remaining_elements_count: Rc<Cell<i32>>,
         }
 
@@ -2133,7 +2106,7 @@ impl Promise {
         context: &mut Context,
     ) -> (JsFunction, JsFunction) {
         /// Capture object for the `thenFinallyClosure` abstract closure.
-        #[derive(Debug, Trace, Finalize)]
+        #[derive(Debug, Trace)]
         struct FinallyCaptures {
             on_finally: HeapObj,
             c: HeapObj,
@@ -2145,7 +2118,7 @@ impl Promise {
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, captures, context| {
                     /// Capture object for the abstract `returnValue` closure.
-                    #[derive(Debug, Trace, Finalize)]
+                    #[derive(Debug, Trace)]
                     struct ReturnValueCaptures {
                         value: HeapVal,
                     }
@@ -2202,7 +2175,7 @@ impl Promise {
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, captures, context| {
                     /// Capture object for the abstract `throwReason` closure.
-                    #[derive(Debug, Trace, Finalize)]
+                    #[derive(Debug, Trace)]
                     struct ThrowReasonCaptures {
                         reason: HeapVal,
                     }
@@ -2892,7 +2865,6 @@ fn new_promise_resolve_thenable_job(
     // 6. Return the Record { [[Job]]: job, [[Realm]]: thenRealm }.
     PromiseJob::with_realm(job, realm)
 }
-
 #[cfg(feature = "experimental")]
 /// Variant for the `PerformPromiseAllKeyed` algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2902,7 +2874,6 @@ enum KeyedVariant {
     /// `Promise.allSettledKeyed` — resolves when all promises settle.
     AllSettled,
 }
-
 #[cfg(feature = "experimental")]
 /// `CreateKeyedPromiseCombinatorResultObject ( keys, values )`
 ///

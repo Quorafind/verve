@@ -74,9 +74,11 @@ impl JsValue {
                         .writable(true)
                         .enumerable(true)
                         .configurable(true);
-                    js_obj
-                        .borrow_mut()
-                        .insert(js_string!(key.clone()), property);
+                    js_obj.borrow_mut().insert_in(
+                        js_string!(key.clone()),
+                        property,
+                        &mut context.heap,
+                    );
                 }
 
                 Ok(js_obj.into())

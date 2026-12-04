@@ -2,7 +2,7 @@
 
 use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::{Context, JsResult, JsValue, js_string};
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use verve::native::{self, arg, closure, get, js_text, text_of, type_error};
 
 use crate::state::shared;
@@ -20,7 +20,6 @@ fn response_url_getter(context: &mut Context) -> Option<boa_engine::JsValue> {
         .ok()?;
     get(&descriptor, "get", context).ok()
 }
-
 pub fn install(context: &mut Context) -> JsResult<()> {
     let global = context.global_object();
     let original = global.get(js_string!("fetch"), context)?;
@@ -50,7 +49,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
 }
 
 /// What the page's `fetch` (and the `XMLHttpRequest` that asks through its twin) keeps.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct Captures {
     original: HeapObj,
     request: HeapVal,

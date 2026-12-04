@@ -145,11 +145,10 @@ pub trait Overlay: Send + Sync {
 
 // SAFETY: an overlay holds no garbage-collected value — it is the embedder's own, and `View`
 // keeps it only for as long as a call, or a stream, reads through it.
-unsafe impl boa_gc::Trace for View {
-    boa_gc::empty_trace!();
+impl boa_heap::Trace for View {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
-
-impl boa_gc::Finalize for View {}
 
 /// The overlays a realm reads through, and whether `process.noAsar` puts them aside.
 #[derive(Default)]

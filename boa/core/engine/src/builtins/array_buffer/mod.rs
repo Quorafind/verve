@@ -11,10 +11,9 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub(crate) mod shared;
-pub(crate) mod utils;
-
 #[cfg(test)]
 mod tests;
+pub(crate) mod utils;
 
 use std::ops::{Deref, DerefMut};
 
@@ -35,7 +34,7 @@ use crate::{
     string::StaticJsStrings,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use self::utils::{SliceRef, SliceRefMut};
 
@@ -46,7 +45,6 @@ use super::{
 /// `Vec`, but aligned to a 64-bit memory address.
 pub type AlignedVec<T> = AVec<T, ConstAlign<64>>;
 pub(crate) type AlignedBox<T> = ABox<T, ConstAlign<64>>;
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BufferRef<B, S> {
     Buffer(B),
@@ -85,7 +83,6 @@ where
         }
     }
 }
-
 #[derive(Debug)]
 pub(crate) enum BufferRefMut<B, S> {
     Buffer(B),
@@ -124,8 +121,7 @@ where
 }
 
 /// An in-heap reference to a bytes buffer object (`ArrayBuffer` or `SharedArrayBuffer`).
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) enum BufferObject {
     Buffer(HeapObj<ArrayBuffer>),
     SharedBuffer(HeapObj<SharedArrayBuffer>),
@@ -280,10 +276,10 @@ impl BufferData {
 }
 
 /// The internal representation of an `ArrayBuffer` object.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub struct ArrayBuffer {
     /// The `[[ArrayBufferData]]` internal slot.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     data: Option<BufferData>,
 
     /// The `[[ArrayBufferMaxByteLength]]` internal slot.

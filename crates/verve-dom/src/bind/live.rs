@@ -10,25 +10,25 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, Trace, js_string,
+    Context, JsData, JsObject, JsResult, JsString, JsValue, js_string,
     object::builtins::JsProxyBuilder, property::PropertyKey,
 };
+use boa_heap::Trace;
 use verve::native::{arg, hidden};
 
 use super::node::{read_dom, wrap};
 use crate::dom::{Dom, NodeId};
 
 type Query = Rc<dyn Fn(&Dom) -> Vec<NodeId>>;
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Live {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     query: Query,
     /// The nodes, and the arena's `revision` they were found at.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     found: RefCell<Option<(u64, Rc<Vec<NodeId>>)>>,
     /// Whether an `HTMLCollection`: its items are also properties, by `id` and `name`.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     named: bool,
 }
 

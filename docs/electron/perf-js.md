@@ -677,3 +677,17 @@ Baseline for the five classic programs added in `scripts/js-bench/classic.js` (`
 | `splay` | 7.8 (7.1) | 162.4 (150.6) | 188.6 (177.6) | 21× | 24× |
 
 P60 smoke check (`run.sh --only template --runs 2`): Node 0.2 (0.1), Verve JIT 1.1 (0.9), Verve interp 0.9 (0.9). Details in `packages/J0-1-js-benchmarks.md`.
+
+### J1-z2: `boa_heap` full cutover and `boa_gc` removal (Phase J1 complete)
+
+Classic suite (`run.sh --classic --runs 3`, median (best), ms) on branch `jit-v2/main` after removing `boa_gc` completely and migrating all types to `#[derive(boa_heap::Trace)]`. Verve built with `cargo build --release --bin verve --no-default-features --features wasm,jit` (25,222,656 bytes), `--no-code-cache`, against Node v22.21.1. Note: generational minor GC (`J2`), inline object slots / holey elements (`J3`), raw-value `JsStack` (`J4`), CacheIR (`J5`), T1 (`J6`), and T2 (`J7`) are not yet enabled; old Cranelift baseline runs in cutover fallback mode for pointer accesses.
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `richards` | 10.4 (10.4) | 2457.1 (2453.6) | 4364.1 (4353.1) | 236× | 420× |
+| `deltablue` | 5.9 (5.8) | 1743.6 (1738.1) | 2332.2 (2319.3) | 296× | 395× |
+| `raytrace` | 5.5 (5.5) | 904.5 (901.1) | 1442.5 (1439.3) | 164× | 262× |
+| `navierstokes` | 3.7 (3.5) | 120.3 (119.7) | 410.1 (409.3) | 33× | 111× |
+| `splay` | 7.2 (7.2) | 197.9 (196.5) | 278.4 (273.8) | 27× | 39× |
+
+Compared to J1-12 (before `boa_gc` removal and `GcTraced` elimination), removing the synthetic `Finalize` `Drop` impls and `boa_gc::Tracer` bridge immediately recovered 10–19 % interpreter throughput and 4–10 % JIT throughput across all five programs (`richards` interp 5353.8 -> 4364.1 ms, `navierstokes` interp 503.4 -> 410.1 ms, `splay` interp 308.5 -> 278.4 ms). Details in `packages/J1-z2-remove-boa-gc.md`.

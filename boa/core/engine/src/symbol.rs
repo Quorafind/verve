@@ -25,7 +25,7 @@ use crate::{
     js_string,
     string::{JsString, StaticJsStrings},
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use tag_ptr::{Tagged, UnwrappedTagged};
 
 use boa_macros::{JsData, js_str};
@@ -139,10 +139,10 @@ pub(crate) struct RawJsSymbol {
 }
 
 /// This represents a JavaScript symbol primitive.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 // Safety: JsSymbol does not contain any objects which needs to be traced,
 // so this is safe.
-#[boa_gc(unsafe_empty_trace)]
+#[boa_heap(empty)]
 #[allow(clippy::module_name_repetitions)]
 pub struct JsSymbol {
     repr: Tagged<RawJsSymbol>,
@@ -348,7 +348,6 @@ impl JsSymbol {
 pub struct WeakJsSymbol {
     inner: WeakSymbolInner,
 }
-
 #[derive(Debug, Clone)]
 enum WeakSymbolInner {
     /// A well-known symbol, which is never dropped.
@@ -447,7 +446,6 @@ impl Hash for JsSymbol {
         self.hash().hash(state);
     }
 }
-
 #[cfg(test)]
 mod tests {
     use boa_macros::js_str;

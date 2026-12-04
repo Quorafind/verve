@@ -107,7 +107,6 @@ fn context_scope_nesting_escape_and_interleaved_js_eval() {
 #[test]
 fn context_heap_options_sync_verify_and_zeal_to_boa_heap() {
     let handle = std::thread::spawn(|| {
-        boa_gc::set_zeal(GcZeal::Off);
         let drops = Arc::new(AtomicUsize::new(0));
         let mut context = Context::default();
         assert_eq!(context.heap().zeal(), None);
@@ -152,7 +151,6 @@ fn context_heap_options_sync_verify_and_zeal_to_boa_heap() {
 #[test]
 fn vm_heap_roots_keep_cells_alive_across_zeal_and_reclaim_on_pop() {
     let handle = std::thread::spawn(|| {
-        boa_gc::set_zeal(GcZeal::Off);
         let drops = Arc::new(AtomicUsize::new(0));
         let mut context = Context::default();
         context.set_heap_options(HeapOptions {
@@ -419,9 +417,8 @@ fn context_create_realm_uses_realm_create_in_and_isolates_realms() {
 }
 
 #[test]
-fn context_collect_gc_reclaims_boa_heap_cells_and_cycles_without_boa_gc() {
+fn context_collect_gc_reclaims_boa_heap_cells_and_cycles() {
     let handle = std::thread::spawn(|| {
-        boa_gc::set_zeal(GcZeal::Off);
         let heap_drops = Arc::new(AtomicUsize::new(0));
         let mut context = ContextBuilder::new()
             .heap_options(HeapOptions {
@@ -447,11 +444,9 @@ fn context_collect_gc_reclaims_boa_heap_cells_and_cycles_without_boa_gc() {
 
         assert_eq!(heap_drops.load(Ordering::Relaxed), 0);
         assert!(weak_cycle.is_alive());
-        let boa_gc_collections_before = boa_gc::stats().collections;
 
         context.collect_gc();
 
-        assert_eq!(boa_gc::stats().collections, boa_gc_collections_before);
         assert_eq!(heap_drops.load(Ordering::Relaxed), 1);
         assert!(!context.heap().is_live(heap_cell_ptr));
         assert!(!weak_cycle.is_alive());

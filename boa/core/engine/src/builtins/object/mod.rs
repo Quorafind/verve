@@ -35,7 +35,7 @@ use crate::{
     symbol::JsSymbol,
     value::JsValue,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_macros::js_str;
 use tap::{Conv, Pipe};
 
@@ -44,8 +44,8 @@ pub(crate) mod for_in_iterator;
 mod tests;
 
 /// An ordinary Javascript `Object`.
-#[derive(Debug, Default, Clone, Copy, Trace, Finalize, JsData)]
-#[boa_gc(empty_trace)]
+#[derive(Debug, Default, Clone, Copy, Trace, JsData)]
+#[boa_heap(empty)]
 pub struct OrdinaryObject;
 
 impl IntrinsicObject for OrdinaryObject {

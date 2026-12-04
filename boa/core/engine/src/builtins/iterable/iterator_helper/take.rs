@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     JsValue,
@@ -13,8 +13,7 @@ use crate::{
 /// Takes `limit` values from the underlying iterator, and drops the rest.
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-iterator.prototype.take
-#[derive(Trace, Finalize, Default)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Trace, Default)]
 pub(crate) enum Take {
     #[default]
     Completed,

@@ -25,7 +25,7 @@ use crate::{
     symbol::JsSymbol,
     vm::CompletionRecord,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 /// `IfAbruptCloseIterator ( value, iteratorRecord )`, but specialized
 /// for usage in coroutines.
@@ -69,7 +69,7 @@ pub(crate) use take::Take;
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-iterator-helper-objects
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct IteratorHelper {
     pub(crate) coroutine: Option<NativeCoroutine>,
 }

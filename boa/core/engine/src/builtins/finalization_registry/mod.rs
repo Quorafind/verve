@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     Context, JsArgs, JsData, JsObject, JsResult, JsSymbol, JsValue, JsVariant,
@@ -24,12 +24,11 @@ use crate::{
 };
 
 use super::{BuiltInConstructor, BuiltInObject, IntrinsicObject, builder::BuiltInBuilder};
-
 #[cfg(test)]
 mod tests;
 
 /// A cell tracked by a [`FinalizationRegistry`].
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct RegistryCell {
     target: HeapWeakObj,
     held_value: HeapVal,
@@ -42,14 +41,14 @@ pub(crate) struct RegistryCell {
 /// when a value registered with the registry has been reclaimed (garbage-collected).
 ///
 /// [`FinalizationRegistry`]: https://tc39.es/ecma262/#sec-finalization-registry-objects
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(crate) struct FinalizationRegistry {
     registry_id: u64,
     realm: Realm,
     callback: StoredJobCallback,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     _cleanup_notifier: async_channel::Sender<()>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     cleanup_dirty: Arc<AtomicBool>,
     cells: Vec<RegistryCell>,
 }

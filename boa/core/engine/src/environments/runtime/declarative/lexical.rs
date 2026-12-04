@@ -1,11 +1,10 @@
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     JsValue,
     heap::{HeapRefCell, HeapVal},
 };
-
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub(crate) struct LexicalEnvironment {
     bindings: HeapRefCell<Vec<Option<HeapVal>>>,
 }

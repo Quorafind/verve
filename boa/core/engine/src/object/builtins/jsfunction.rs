@@ -5,7 +5,6 @@ use crate::{
     builtins::function::ConstructorKind, native_function::NativeFunctionObject, object::JsObject,
     value::TryFromJs,
 };
-use boa_gc::{Finalize, Trace};
 use std::marker::PhantomData;
 use std::ops::Deref;
 
@@ -42,7 +41,7 @@ impl_try_into_js_args!(a: A, b: B, c: C, d: D, e: E);
 /// actually have strong typing).
 ///
 /// To create this type, use the [`JsFunction::typed`] method.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct TypedJsFunction<A: TryIntoJsArguments, R: TryFromJs> {
     inner: JsFunction,
     _args: PhantomData<A>,
@@ -111,7 +110,7 @@ impl<A: TryIntoJsArguments, R: TryFromJs> From<TypedJsFunction<A, R>> for JsFunc
 }
 
 /// JavaScript `Function` rust object.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct JsFunction {
     inner: JsObject,
 }

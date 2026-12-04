@@ -24,11 +24,11 @@
 //! be run once, and putting a `JobExecutor` on a garbage collected object is not allowed.
 //!
 //! In addition to that, not implementing `Trace` makes it so that the garbage collector can consider
-//! any captured variables inside jobs as roots, since you cannot store jobs within a [`Gc`].
+//! any captured variables inside jobs as roots, since you cannot store jobs within a [`HeapBox`].
 //!
 //! [Job]: https://tc39.es/ecma262/#sec-jobs
 //! [JobCallback]: https://tc39.es/ecma262/#sec-jobcallback-records
-//! [`Gc`]: boa_gc::Gc
+//! [`HeapBox`]: crate::heap::HeapBox
 
 use crate::context::time::{JsDuration, JsInstant};
 use crate::sys::time;
@@ -38,7 +38,7 @@ use crate::{
     object::{JsFunction, NativeObject},
     realm::Realm,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use futures_concurrency::future::FutureGroup;
 use futures_lite::{StreamExt, future};
 use portable_atomic::AtomicBool;
@@ -685,8 +685,7 @@ impl JobCallback {
 }
 
 /// In-heap storage mirror of [`JobCallback`] holding an unrooted [`HeapObj`] handle.
-#[derive(Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Trace)]
 pub(crate) struct StoredJobCallback {
     callback: HeapObj,
     host_defined: Box<dyn NativeObject>,
@@ -891,7 +890,6 @@ impl JobExecutor for IdleJobExecutor {
         Ok(())
     }
 }
-
 #[derive(Debug)]
 enum ClockJob {
     Timeout(TimeoutJob),

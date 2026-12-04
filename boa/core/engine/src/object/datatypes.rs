@@ -14,7 +14,7 @@ use std::{
     sync::atomic,
 };
 
-use boa_gc::{Ephemeron, Finalize, Gc, GcRefCell, Trace, WeakGc, WeakMap};
+use boa_heap::Trace;
 
 use super::NativeObject;
 use super::internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS};
@@ -27,11 +27,11 @@ use crate::heap::{HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakO
 /// # Example
 ///
 /// ```
-/// use boa_engine::{Finalize, JsData, JsObject, Trace};
+/// use boa_engine::{JsData, JsObject};
+/// use boa_heap::Trace;
 ///
-/// #[derive(Trace, Finalize, JsData)]
+/// #[derive(Trace, JsData)]
 /// struct CustomStruct {
-///     #[unsafe_ignore_trace]
 ///     counter: usize,
 /// }
 ///
@@ -203,16 +203,6 @@ impl<T> JsData for Cell<Option<T>> {}
 #[cfg(feature = "intl")]
 default_impls!(icu_locale::Locale);
 
-impl<T: Trace + ?Sized> JsData for Gc<T> {}
-
-impl<T: Trace + ?Sized> JsData for WeakGc<T> {}
-
-impl<T: Trace + ?Sized, V: Trace> JsData for Ephemeron<T, V> {}
-
-impl<T: Trace + ?Sized> JsData for GcRefCell<T> {}
-
-impl<K: Trace + ?Sized, V: Trace> JsData for WeakMap<K, V> {}
-
 impl JsData for HeapVal {}
 
 impl<T: NativeObject> JsData for HeapObj<T> {}
@@ -233,9 +223,7 @@ impl<T: ?Sized + 'static> JsData for HeapRefCell<T> {}
 ///
 ///
 /// Use [`ObjectData::new`] to construct safely. Inner data is accessible via [`AsRef`] and [`AsMut`].
-#[derive(Debug, Finalize, Trace)]
-// SAFETY: This does not implement drop, so this is safe.
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Trace)]
 #[repr(C, align(8))]
 #[non_exhaustive]
 pub(crate) struct ObjectData<T: ?Sized> {

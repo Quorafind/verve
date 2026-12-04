@@ -5,9 +5,8 @@ use crate::store::JsValueStore;
 use boa_engine::job::NativeAsyncJob;
 use boa_engine::object::builtins::JsFunction;
 use boa_engine::value::TryIntoJs;
-use boa_engine::{
-    Context, Finalize, JsData, JsError, JsResult, JsString, JsValue, Trace, js_string,
-};
+use boa_engine::{Context, JsData, JsError, JsResult, JsString, JsValue, js_string};
+use boa_heap::Trace;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
 
@@ -15,9 +14,9 @@ use futures::channel::mpsc::UnboundedSender;
 /// object and calls it if it is a function. Note that this does not support
 /// event listeners, only checks the (made-up) `onMessageQueue` property. It
 /// also does not check the `targetOrigin` and accepts all messages.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub struct OnMessageQueueSender {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     sender: UnboundedSender<JsValueStore>,
 }
 

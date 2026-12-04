@@ -23,7 +23,7 @@ use crate::{
     symbol::JsSymbol,
     value::JsValue,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_macros::{js_str, utf16};
 use boa_parser::lexer::regex::RegExpFlags;
 use regress::{Flags, Range, Regex};
@@ -37,7 +37,6 @@ use thin_vec::ThinVec;
 const COMPILED_LIMIT: usize = 1024;
 /// Maximum Latin-1 subject length widened on the stack instead of heap `Rc<[u16]>` + TLS.
 const STACK_WIDEN_MAX: usize = 128;
-
 #[derive(Clone, Copy)]
 struct ProtoFastSlots {
     proto_addr: usize,
@@ -73,9 +72,9 @@ pub(crate) use regexp_string_iterator::RegExpStringIterator;
 mod tests;
 
 /// The internal representation of a `RegExp` object.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 // Safety: `RegExp` does not contain any objects which needs to be traced, so this is safe.
-#[boa_gc(unsafe_empty_trace)]
+#[boa_heap(empty)]
 pub struct RegExp {
     /// Regex matcher, shared across instances compiled from the same `(pattern, flags)` and
     /// cloned by reference count during execution.
@@ -2442,7 +2441,6 @@ impl Drop for ReleaseWidened {
         WIDENED.with_borrow_mut(Option::take);
     }
 }
-
 #[derive(Clone, Copy)]
 enum ProtoCheck {
     ExecOnly,
@@ -2460,7 +2458,6 @@ const FLAG_GETTERS: [NativeFunctionPointer; 8] = [
     RegExp::get_unicode_sets,
     RegExp::get_sticky,
 ];
-
 #[inline]
 fn is_native_fn(
     val: &crate::heap::HeapVal,
@@ -2559,7 +2556,6 @@ fn proto_is_untouched(mode: ProtoCheck, context: &Context) -> bool {
     };
     check_proto_storage(&props.storage, slots, mode, realm)
 }
-
 #[inline]
 fn check_proto_storage(
     storage: &[crate::heap::HeapVal],
@@ -2642,13 +2638,11 @@ fn fast_regexp_for_exec(
     let data = rx.downcast_ref::<RegExp>()?;
     Some((Rc::clone(&data.matcher), data.flags, last_index))
 }
-
 #[inline]
 fn write_fast_last_index(rx: &JsObject, value: usize) {
     let mut rx_mut = rx.borrow_mut();
     rx_mut.properties_mut().storage[0] = crate::heap::HeapVal::from_js_value(JsValue::new(value));
 }
-
 #[inline]
 fn sorted_flags_string(flags: RegExpFlags) -> JsString {
     let mut buf = [0u8; 8];
@@ -2670,7 +2664,6 @@ fn sorted_flags_string(flags: RegExpFlags) -> JsString {
     }
     JsString::from(JsStr::latin1(&buf[..len]))
 }
-
 #[inline]
 fn with_input_units<R>(
     input: &JsString,
@@ -2693,7 +2686,6 @@ fn with_input_units<R>(
         JsStrVariant::Utf16(units) => f(units, full_unicode),
     }
 }
-
 #[inline]
 fn find_next_match(
     matcher: &Regex,

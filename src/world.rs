@@ -11,7 +11,8 @@ use std::cell::RefCell;
 
 use boa_engine::object::JsData;
 use boa_engine::realm::Realm;
-use boa_engine::{Context, Finalize, JsObject, JsResult, Trace};
+use boa_engine::{Context, JsObject, JsResult};
+use boa_heap::Trace;
 
 use crate::{Runtime, globals};
 
@@ -26,7 +27,7 @@ struct Worlds(RefCell<Vec<(Realm, JsObject)>>);
 
 /// What a realm keeps of the host's. The collector traces into it, so the handles inside are
 /// the realm's own and not roots: a realm that kept them as roots would never be freed.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct Held<T: Trace + 'static>(pub T);
 
 impl<T: Trace + 'static> JsData for Held<T> {}

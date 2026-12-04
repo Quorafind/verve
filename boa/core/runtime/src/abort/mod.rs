@@ -6,13 +6,13 @@ use boa_engine::job::GenericJob;
 use boa_engine::object::builtins::JsFunction;
 use boa_engine::realm::Realm;
 use boa_engine::{
-    Context, Finalize, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    Trace, boa_class, boa_module, js_error, js_string,
+    Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, boa_class,
+    boa_module, js_error, js_string,
 };
+use boa_heap::Trace;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-
 #[cfg(test)]
 mod tests;
 
@@ -47,17 +47,16 @@ fn make_abort_error(context: &mut Context) -> JsValue {
 }
 
 /// The JavaScript `AbortSignal` class.
-#[derive(Debug, Clone, JsData, Trace, Finalize)]
+#[derive(Debug, Clone, JsData, Trace)]
 pub struct JsAbortSignal {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     aborted: Cell<bool>,
     reason: HeapRefCell<Option<HeapVal>>,
     listeners: HeapRefCell<Vec<AbortEventListener>>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     cancel_token: CancellationToken,
 }
-
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 struct AbortEventListener {
     event_type: JsString,
     callback: HeapObj,
@@ -136,7 +135,6 @@ impl JsAbortSignal {
         self.cancel_token.clone()
     }
 }
-
 #[boa_class(rename = "AbortSignal")]
 #[boa(rename_all = "camelCase")]
 impl JsAbortSignal {
@@ -193,11 +191,10 @@ impl JsAbortSignal {
 }
 
 /// The JavaScript `AbortController` class.
-#[derive(Debug, Clone, JsData, Trace, Finalize)]
+#[derive(Debug, Clone, JsData, Trace)]
 pub struct JsAbortController {
     signal: HeapObj,
 }
-
 #[boa_class(rename = "AbortController")]
 #[boa(rename_all = "camelCase")]
 impl JsAbortController {

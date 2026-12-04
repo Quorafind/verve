@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use icu_list::{
     ListFormatter, ListFormatterPreferences,
     options::{ListFormatterOptions, ListLength},
@@ -33,10 +33,9 @@ use super::{
 
 mod options;
 pub(crate) use options::*;
-
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, JsData)]
 // Safety: `ListFormat` only contains non-traceable types.
-#[boa_gc(unsafe_empty_trace)]
+#[boa_heap(empty)]
 pub(crate) struct ListFormat {
     locale: Locale,
     typ: ListFormatType,

@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use rustc_hash::FxHashMap;
 
 use crate::heap::{HeapBox, HeapObj, HeapRefCell, HeapWeakBox, HeapWeakObj, gc_collection_epoch};
@@ -9,7 +9,7 @@ use crate::object::{JsObject, JsPrototype};
 use super::{Inner as SharedShapeInner, TransitionKey};
 
 /// Entry stored inside a hash bucket of the weak prototype transition table.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 struct ProtoEntry {
     weak_proto: HeapWeakObj,
     shape: HeapWeakBox<SharedShapeInner>,
@@ -43,15 +43,15 @@ enum ProbeOutcome {
 }
 
 /// Maps property transition keys to weak [`SharedShapeInner`] targets.
-#[derive(Debug, Trace, Finalize)]
-struct TransitionMap<T: Debug + Trace + Finalize> {
+#[derive(Debug, Trace)]
+struct TransitionMap<T: Debug + Trace> {
     map: FxHashMap<T, HeapWeakBox<SharedShapeInner>>,
 
     /// Counts insertions since the last prune operation; wraps every 256 insertions.
     insertion_count_since_prune: u8,
 }
 
-impl<T: Debug + Trace + Finalize> Default for TransitionMap<T> {
+impl<T: Debug + Trace> Default for TransitionMap<T> {
     fn default() -> Self {
         Self {
             map: FxHashMap::default(),
@@ -60,7 +60,7 @@ impl<T: Debug + Trace + Finalize> Default for TransitionMap<T> {
     }
 }
 
-impl<T: Debug + Trace + Finalize> TransitionMap<T> {
+impl<T: Debug + Trace> TransitionMap<T> {
     fn get_and_increment_count(&mut self) -> u8 {
         let result = self.insertion_count_since_prune;
         self.insertion_count_since_prune = self.insertion_count_since_prune.wrapping_add(1);
@@ -70,7 +70,7 @@ impl<T: Debug + Trace + Finalize> TransitionMap<T> {
 
 /// Maps move-stable 32-bit prototype identity hashes to buckets of weak prototype transition
 /// entries, alongside a dedicated slot for the `null` prototype.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 struct PrototypeTransitionMap {
     null_transition: Option<HeapWeakBox<SharedShapeInner>>,
     buckets: FxHashMap<u32, Vec<ProtoEntry>>,
@@ -182,7 +182,7 @@ impl PrototypeTransitionMap {
 }
 
 /// The internal representation of [`ForwardTransition`].
-#[derive(Default, Debug, Trace, Finalize)]
+#[derive(Default, Debug, Trace)]
 struct Inner {
     properties: Option<Box<TransitionMap<TransitionKey>>>,
     prototypes: Option<Box<PrototypeTransitionMap>>,
@@ -192,7 +192,7 @@ struct Inner {
 ///
 /// Both property and prototype transitions hold weak references so unreachable shapes and
 /// prototype objects can be garbage collected without leaking.
-#[derive(Default, Debug, Trace, Finalize)]
+#[derive(Default, Debug, Trace)]
 pub(super) struct ForwardTransition {
     inner: HeapRefCell<Inner>,
 }

@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use super::DeferredBox;
 use crate::{Context, JsError, JsResult, JsValue, vm::CompletionRecord};
@@ -37,8 +37,7 @@ pub(crate) type CoroutineState = ControlFlow<JsResult<()>, JsValue>;
 trait TraceableCoroutine: Trace {
     fn call(&self, completion: CompletionRecord, context: &mut Context) -> CoroutineState;
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Coroutine<F, T>
 where
     F: Fn(CompletionRecord, &T, &mut Context) -> CoroutineState,
@@ -47,7 +46,7 @@ where
     // SAFETY: `NativeCoroutine`'s safe API ensures only `Copy` closures are stored; its unsafe API,
     // on the other hand, explains the invariants to hold in order for this to be safe, shifting
     // the responsibility to the caller.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     f: F,
     captures: T,
 }
@@ -71,8 +70,7 @@ where
 /// to use. All other closures can also be stored in a `NativeCoroutine`, albeit by using an `unsafe`
 /// API, but note that passing closures implicitly capturing traceable types could cause
 /// **Undefined Behaviour**.
-#[derive(Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Clone, Trace)]
 pub(crate) struct NativeCoroutine {
     inner: DeferredBox<dyn TraceableCoroutine>,
 }

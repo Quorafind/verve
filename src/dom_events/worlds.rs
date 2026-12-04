@@ -6,7 +6,8 @@
 
 use boa_engine::heap::{HeapBox, HeapObj, HeapRefCell, HeapVal};
 use boa_engine::realm::Realm;
-use boa_engine::{Context, Finalize, JsObject, JsResult, JsValue, Trace, js_string};
+use boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
+use boa_heap::Trace;
 
 use super::{EventData, EventState, Kind, Listener, TargetData, call_listener, dom, holder};
 use crate::clone::Cloned;
@@ -18,7 +19,6 @@ use crate::world::{
 /// the same thing in this world, or `None` when this world has none to give. See
 /// [`set_world_counterpart`].
 pub type Counterpart = fn(target: &JsValue, context: &mut Context) -> JsResult<Option<JsValue>>;
-
 #[derive(Clone, Copy)]
 struct CounterpartHook(Counterpart);
 
@@ -48,17 +48,16 @@ fn counterpart(target: &JsValue, context: &mut Context) -> JsResult<Option<JsVal
 }
 
 // ---------- the classes of a world, by name ----------
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Named {
     prototype: HeapObj,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     name: &'static str,
 }
 
 /// The prototypes of the web classes a realm made, with their names: what tells an event's class
 /// without asking the page, whose `constructor` and globals are its own to change.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct ClassNames(HeapBox<HeapRefCell<Vec<Named>>>);
 
 /// Notes that `prototype` is the web class `name`'s in the running realm.

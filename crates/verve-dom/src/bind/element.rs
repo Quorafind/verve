@@ -446,10 +446,10 @@ pub enum Reflect {
 #[derive(Clone)]
 struct Reflected(JsString, Reflect);
 
-impl boa_gc::Finalize for Reflected {}
 // SAFETY: a string and a plain enum hold no garbage-collected value that needs tracing.
-unsafe impl boa_gc::Trace for Reflected {
-    boa_gc::empty_trace!();
+impl boa_heap::Trace for Reflected {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// Puts a property on `prototype` for each `(property, attribute, how)`.

@@ -49,7 +49,7 @@ use boa_engine::{
     object::builtins::{JsProxy, JsWeakMap},
     realm::Realm,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::native::{
     ClassSpec, arg, arg_text, array, class, coded_error, exports, get, hidden, invoke, js_text,
@@ -80,15 +80,15 @@ pub(crate) fn global_object(
 }
 
 /// What a context's realm keeps of its options, in its `[[HostDefined]]`.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Contextified {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     strings: bool,
     #[cfg(feature = "wasm")]
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     wasm: bool,
     /// Set while `compileFunction` compiles in the realm: the ban is on the context's code.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     compiling: Cell<bool>,
     /// `importModuleDynamically`: the context's, or the last script's run in it.
     import: HeapRefCell<HeapVal>,
@@ -229,7 +229,7 @@ pub(crate) struct DisabledProto(pub(crate) &'static str);
 struct Contexts(JsWeakMap);
 
 /// The record a context's object is mapped to.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct ContextRealm(Realm);
 
 fn contexts(context: &mut Context) -> JsWeakMap {

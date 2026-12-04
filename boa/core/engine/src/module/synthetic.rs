@@ -1,5 +1,5 @@
 use boa_ast::scope::Scope;
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use rustc_hash::FxHashSet;
 
 use super::{BindingName, ResolveExportError, ResolvedBinding};
@@ -19,8 +19,7 @@ use crate::{
 trait TraceableCallback: Trace {
     fn call(&self, module: &SyntheticModule, context: &mut Context) -> JsResult<()>;
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Callback<F, T>
 where
     F: Fn(&SyntheticModule, &T, &mut Context) -> JsResult<()>,
@@ -29,7 +28,7 @@ where
     // SAFETY: `SyntheticModuleInitializer`'s safe API ensures only `Copy` closures are stored; its unsafe API,
     // on the other hand, explains the invariants to hold in order for this to be safe, shifting
     // the responsibility to the caller.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     f: F,
     captures: T,
 }
@@ -53,8 +52,7 @@ where
 /// to use. All other closures can also be stored in a `NativeFunction`, albeit by using an `unsafe`
 /// API, but note that passing closures implicitly capturing traceable types could cause
 /// **Undefined Behaviour**.
-#[derive(Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Clone, Trace)]
 pub struct SyntheticModuleInitializer {
     inner: DeferredBox<dyn TraceableCallback>,
 }
@@ -143,8 +141,7 @@ impl SyntheticModuleInitializer {
 }
 
 /// Current status of a [`SyntheticModule`].
-#[derive(Debug, Trace, Finalize, Default)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Trace, Default)]
 enum ModuleStatus {
     #[default]
     Unlinked,
@@ -172,9 +169,9 @@ impl ModuleStatus {
 /// ECMAScript's [**Synthetic Module Records**][spec].
 ///
 /// [spec]: https://tc39.es/proposal-json-modules/#sec-synthetic-module-records
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub struct SyntheticModule {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     export_names: FxHashSet<JsString>,
     eval_steps: SyntheticModuleInitializer,
     state: HeapRefCell<ModuleStatus>,

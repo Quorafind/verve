@@ -46,7 +46,7 @@ use boa_ast::{
     },
     scope::BindingLocatorScope,
 };
-use boa_gc::{self, Finalize, Trace, custom_trace};
+use boa_heap::Trace;
 use boa_interner::Sym;
 use boa_macros::js_str;
 use boa_parser::{Parser, Source};
@@ -56,9 +56,7 @@ use super::Proxy;
 
 pub(crate) mod arguments;
 mod bound;
-
 pub use bound::BoundFunction;
-
 #[cfg(test)]
 mod tests;
 
@@ -68,7 +66,7 @@ mod tests;
 ///  - [ECMAScript specification][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-ecmascript-function-objects
-#[derive(Debug, Trace, Finalize, PartialEq, Eq, Clone)]
+#[derive(Debug, Trace, PartialEq, Eq, Copy, Clone)]
 pub enum ThisMode {
     /// The `this` value refers to the `this` value of a lexically enclosing function.
     Lexical,
@@ -136,7 +134,7 @@ impl ConstructorKind {
 ///  - [ECMAScript specification][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-classfielddefinition-record-specification-type
-#[derive(Clone, Debug, Finalize)]
+#[derive(Clone, Debug)]
 pub enum ClassFieldDefinition {
     /// A class field definition with a `string` or `symbol` as a name.
     Public(PropertyKey, JsFunction, Option<PropertyKey>),
@@ -145,28 +143,15 @@ pub enum ClassFieldDefinition {
     Private(PrivateName, JsFunction),
 }
 
-unsafe impl Trace for ClassFieldDefinition {
-    custom_trace! {this, mark, {
-        match this {
-            Self::Public(_key, func, _) => {
-                mark(func);
-            }
-            Self::Private(_, func) => {
-                mark(func);
-            }
-        }
-    }}
-}
-
 /// In-heap storage representation for `OrdinaryFunction::fields`.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 enum StoredClassFieldDefinition {
     Public(
-        #[unsafe_ignore_trace] PropertyKey,
+        #[boa_heap(ignore)] PropertyKey,
         HeapObj,
-        #[unsafe_ignore_trace] Option<PropertyKey>,
+        #[boa_heap(ignore)] Option<PropertyKey>,
     ),
-    Private(#[unsafe_ignore_trace] PrivateName, HeapObj),
+    Private(#[boa_heap(ignore)] PrivateName, HeapObj),
 }
 
 impl StoredClassFieldDefinition {
@@ -186,7 +171,7 @@ impl StoredClassFieldDefinition {
 }
 
 /// In-heap storage representation for `OrdinaryFunction::private_methods`.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 enum StoredPrivateElement {
     Field(HeapVal),
     Method(HeapObj),
@@ -258,7 +243,7 @@ impl PrivateMethodList<'_> {
 /// (AST Node).
 ///
 /// <https://tc39.es/ecma262/#sec-ecmascript-function-objects>
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct OrdinaryFunction {
     /// The code block containing the compiled function.
     pub(crate) code: HeapBox<CodeBlock>,

@@ -1,13 +1,12 @@
 mod forward_transition;
 pub(crate) mod template;
-
 #[cfg(test)]
 mod tests;
 
 use std::{collections::hash_map::RandomState, hash::Hash};
 
 use bitflags::bitflags;
-use boa_gc::{Finalize, Trace, empty_trace};
+use boa_heap::Trace;
 use indexmap::IndexMap;
 
 use crate::{
@@ -25,7 +24,7 @@ use super::{
 };
 
 /// Represent a [`SharedShape`] property transition.
-#[derive(Debug, Finalize, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct TransitionKey {
     pub(crate) property_key: PropertyKey,
     pub(crate) attributes: SlotAttributes,
@@ -33,8 +32,9 @@ pub(crate) struct TransitionKey {
 
 // SAFETY: Non of the member of this struct are garbage collected,
 //         so this should be fine.
-unsafe impl Trace for TransitionKey {
-    empty_trace!();
+impl Trace for TransitionKey {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 const INSERT_PROPERTY_TRANSITION_TYPE: u8 = 0b0000_0000;
@@ -47,7 +47,7 @@ const RESERVED_TRANSITION_TYPE: u8 = 0b0000_0011;
 
 bitflags! {
     /// Flags of a shape.
-    #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Finalize)]
+    #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
     pub struct ShapeFlags: u8 {
         /// Represents the transition type of a [`SharedShape`].
         const TRANSITION_TYPE = 0b0000_0011;
@@ -79,12 +79,13 @@ impl ShapeFlags {
 
 // SAFETY: Non of the member of this struct are garbage collected,
 //         so this should be fine.
-unsafe impl Trace for ShapeFlags {
-    empty_trace!();
+impl Trace for ShapeFlags {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// The internal representation of a [`SharedShape`].
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 struct Inner {
     /// See [`ForwardTransition`].
     forward_transitions: ForwardTransition,
@@ -97,7 +98,7 @@ struct Inner {
 
     // SAFETY: This is safe because nothing in [`PropertyTable`]
     //         needs tracing
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     property_table: PropertyTable,
 
     /// The previous shape in the transition chain.
@@ -113,7 +114,7 @@ struct Inner {
 }
 
 /// Represents a shared object shape.
-#[derive(Debug, Trace, Finalize, Clone)]
+#[derive(Debug, Trace, Clone)]
 pub struct SharedShape {
     inner: HeapBox<Inner>,
 }
@@ -537,7 +538,7 @@ impl SharedShape {
 }
 
 /// Represents a weak reference to [`SharedShape`].
-#[derive(Debug, Trace, Finalize, Clone, PartialEq)]
+#[derive(Debug, Trace, Clone, PartialEq)]
 pub(crate) struct WeakSharedShape {
     inner: HeapWeakBox<Inner>,
 }

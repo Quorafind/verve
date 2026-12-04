@@ -20,7 +20,7 @@ use crate::{
     string::StaticJsStrings,
 };
 use crate::{builtins::temporal::options::get_digits_option, value::JsVariant};
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use num_traits::{AsPrimitive, PrimInt};
 use temporal_rs::{
     PlainTime as PlainTimeInner,
@@ -30,7 +30,6 @@ use temporal_rs::{
     partial::PartialTime,
     primitive::FiniteF64,
 };
-
 #[cfg(test)]
 mod tests;
 
@@ -45,8 +44,8 @@ mod tests;
 /// [spec]: https://tc39.es/proposal-temporal/#sec-temporal-plaintime-objects
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/PlainTime
 /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.PlainTime.html
-#[derive(Debug, Clone, Copy, Trace, Finalize, JsData)]
-#[boa_gc(unsafe_empty_trace)] // Safety: PlainTimeInner does not contain any traceable types.
+#[derive(Debug, Clone, Copy, Trace, JsData)]
+#[boa_heap(empty)] // Safety: PlainTimeInner does not contain any traceable types.
 pub struct PlainTime {
     inner: PlainTimeInner,
 }

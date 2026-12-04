@@ -3,30 +3,17 @@
 #![allow(clippy::inline_always)]
 
 use crate::{Context, JsError, JsResult, JsValue};
-use boa_gc::{Finalize, Trace, custom_trace};
 use std::ops::ControlFlow;
 
 /// An implementation of the ECMAScript's `CompletionRecord` [specification] for
 /// Boa's VM output Completion and Result.
 ///
 /// [specification]: https://tc39.es/ecma262/#sec-completion-record-specification-type
-#[derive(Debug, Clone, Finalize)]
+#[derive(Debug, Clone)]
 pub(crate) enum CompletionRecord {
     Normal(JsValue),
     Return(JsValue),
     Throw(JsError),
-}
-
-// SAFETY: this matches all possible variants and traces
-// their inner contents, which makes this safe.
-unsafe impl Trace for CompletionRecord {
-    custom_trace!(this, mark, {
-        match this {
-            Self::Normal(v) => mark(v),
-            Self::Return(r) => mark(r),
-            Self::Throw(th) => mark(th),
-        }
-    });
 }
 
 // ---- `CompletionRecord` methods ----

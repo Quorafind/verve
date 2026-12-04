@@ -641,7 +641,7 @@ app.whenReady().then(() => {
 fn collect_until(app: &App, done: impl Fn(&App) -> bool) -> bool {
     app.run_until(
         |app| {
-            app.hub.to_main(|_| boa_engine::gc::force_collect());
+            app.hub.to_main(|main| main.collect_gc());
             done(app)
         },
         TIMEOUT,

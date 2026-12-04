@@ -7,9 +7,8 @@ use super::HttpRequest;
 use super::headers::JsHeaders;
 use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::value::{Convert, TryFromJs};
-use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, Trace, boa_class, js_error,
-};
+use boa_engine::{Context, JsData, JsObject, JsResult, JsString, JsValue, boa_class, js_error};
+use boa_heap::Trace;
 use either::Either;
 use std::mem;
 
@@ -26,7 +25,7 @@ fn opt_heap_obj_from_js(value: &JsValue, context: &mut Context) -> JsResult<Opti
 ///
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/API/RequestInit
 // TODO: This class does not contain all fields that are defined in the spec.
-#[derive(Debug, Clone, TryFromJs, Trace, Finalize)]
+#[derive(Debug, Clone, TryFromJs, Trace)]
 pub struct RequestInit {
     #[boa(from_js_with = "opt_heap_val_from_js")]
     body: Option<HeapVal>,
@@ -121,9 +120,9 @@ impl RequestInit {
 /// The `Request` interface of the [Fetch API][mdn] represents a resource request.
 ///
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API
-#[derive(Clone, Debug, JsData, Trace, Finalize)]
+#[derive(Clone, Debug, JsData, Trace)]
 pub struct JsRequest {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     inner: HttpRequest<Vec<u8>>,
     signal: Option<HeapObj>,
 }
@@ -205,7 +204,6 @@ impl From<HttpRequest<Vec<u8>>> for JsRequest {
         }
     }
 }
-
 #[boa_class(rename = "Request")]
 #[boa(rename_all = "camelCase")]
 impl JsRequest {

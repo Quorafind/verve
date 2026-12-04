@@ -9,9 +9,8 @@
 //! were observed on Electron 39.8.10 (see `tests/drag.rs`).
 
 use boa_engine::heap::{HeapObj, HeapRefCell, HeapVal};
-use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsSymbol, JsValue, Trace, js_string,
-};
+use boa_engine::{Context, JsData, JsObject, JsResult, JsSymbol, JsValue, js_string};
+use boa_heap::Trace;
 use verve::native::{self, arg, arg_text, illegal_constructor, js_text, type_error};
 
 use super::{Accessor, Method, WebIdlClass, prototype_of_target, set, webidl_class};
@@ -49,13 +48,12 @@ impl Entry {
         }
     }
 }
-
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 enum HeapEntry {
     Text {
-        #[unsafe_ignore_trace]
+        #[boa_heap(ignore)]
         kind: String,
-        #[unsafe_ignore_trace]
+        #[boa_heap(ignore)]
         data: String,
     },
     File(HeapObj),
@@ -79,32 +77,28 @@ impl HeapEntry {
         }
     }
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Store {
     entries: Vec<HeapEntry>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     mode: Mode,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     drop_effect: String,
     /// Whether a script has set `dropEffect`: an explicit `none` is not the same as leaving it.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     drop_effect_set: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     effect_allowed: String,
     /// Where `setDragImage` said the image's hot spot is: recorded, never drawn.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     image: Option<(i32, i32)>,
     items: Option<HeapObj>,
 }
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Transfer(HeapRefCell<Store>);
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct ItemList(HeapObj);
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Item {
     transfer: HeapObj,
     entry: HeapEntry,

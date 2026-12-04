@@ -7,7 +7,7 @@ use std::ptr::null_mut;
 
 use boa_engine::object::builtins::{JsDate, JsPromise};
 use boa_engine::{JsBigInt, JsData, JsNativeError, JsObject, JsSymbol, JsValue};
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::env::{
     NapiEnv, RefSlot, TypeTagEntry, WrapEntry, napi_entry, napi_entry_basic, napi_entry_no_cx,
@@ -23,9 +23,9 @@ use crate::sys::{
 // ─── External Values ────────────────────────────────────────────────────────────────────────
 
 /// Native storage backing a `napi_external` JS object.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(crate) struct ExternalData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) data: *mut c_void,
 }
 
@@ -33,7 +33,6 @@ pub(crate) struct ExternalData {
 pub(crate) fn is_external_object(obj: &JsObject) -> bool {
     obj.downcast_ref::<ExternalData>().is_some()
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_external(
     env: napi_env,
@@ -52,7 +51,6 @@ pub unsafe extern "C" fn napi_create_external(
         unsafe { write_out(result, handle) }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_value_external(
     env: napi_env,
@@ -76,7 +74,6 @@ pub unsafe extern "C" fn napi_get_value_external(
 }
 
 // ─── Wrap / Unwrap / Remove Wrap & Finalizers ───────────────────────────────────────────────
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_wrap(
     env: napi_env,
@@ -123,7 +120,6 @@ pub unsafe extern "C" fn napi_wrap(
         napi_ok
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_unwrap(
     env: napi_env,
@@ -151,7 +147,6 @@ pub unsafe extern "C" fn napi_unwrap(
         unsafe { write_out(result, ptr) }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_remove_wrap(
     env: napi_env,
@@ -196,7 +191,6 @@ pub unsafe extern "C" fn napi_remove_wrap(
         napi_ok
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_add_finalizer(
     env: napi_env,
@@ -224,7 +218,6 @@ pub unsafe extern "C" fn napi_add_finalizer(
 }
 
 // ─── References ─────────────────────────────────────────────────────────────────────────────
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_reference(
     env: napi_env,
@@ -250,7 +243,6 @@ pub unsafe extern "C" fn napi_create_reference(
         napi_ok
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_delete_reference(env: napi_env, r#ref: napi_ref) -> napi_status {
     napi_entry_basic(env, |e| {
@@ -262,7 +254,6 @@ pub unsafe extern "C" fn napi_delete_reference(env: napi_env, r#ref: napi_ref) -
         napi_ok
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_reference_ref(
     env: napi_env,
@@ -298,7 +289,6 @@ pub unsafe extern "C" fn napi_reference_ref(
         napi_ok
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_reference_unref(
     env: napi_env,
@@ -332,7 +322,6 @@ pub unsafe extern "C" fn napi_reference_unref(
         napi_ok
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_reference_value(
     env: napi_env,
@@ -372,7 +361,6 @@ pub unsafe extern "C" fn napi_get_reference_value(
 }
 
 // ─── Instance Data & Type Tags ──────────────────────────────────────────────────────────────
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_set_instance_data(
     env: napi_env,
@@ -387,7 +375,6 @@ pub unsafe extern "C" fn napi_set_instance_data(
         napi_ok
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_instance_data(
     env: napi_env,
@@ -399,7 +386,6 @@ pub unsafe extern "C" fn napi_get_instance_data(
         unsafe { write_out(data, ptr) }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_type_tag_object(
     env: napi_env,
@@ -434,7 +420,6 @@ pub unsafe extern "C" fn napi_type_tag_object(
         napi_ok
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_check_object_type_tag(
     env: napi_env,
@@ -467,7 +452,6 @@ pub unsafe extern "C" fn napi_check_object_type_tag(
 }
 
 // ─── Promises ───────────────────────────────────────────────────────────────────────────────
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_promise(
     env: napi_env,
@@ -491,7 +475,6 @@ pub unsafe extern "C" fn napi_create_promise(
         napi_ok
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_resolve_deferred(
     env: napi_env,
@@ -512,7 +495,6 @@ pub unsafe extern "C" fn napi_resolve_deferred(
         }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_reject_deferred(
     env: napi_env,
@@ -533,7 +515,6 @@ pub unsafe extern "C" fn napi_reject_deferred(
         }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_is_promise(
     env: napi_env,
@@ -553,7 +534,6 @@ pub unsafe extern "C" fn napi_is_promise(
 }
 
 // ─── Date & Symbol ──────────────────────────────────────────────────────────────────────────
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_date(
     env: napi_env,
@@ -570,7 +550,6 @@ pub unsafe extern "C" fn napi_create_date(
         unsafe { write_out(result, handle) }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_is_date(
     env: napi_env,
@@ -588,7 +567,6 @@ pub unsafe extern "C" fn napi_is_date(
         unsafe { write_out(is_date, ok) }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_date_value(
     env: napi_env,
@@ -615,7 +593,6 @@ pub unsafe extern "C" fn napi_get_date_value(
         }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_symbol(
     env: napi_env,
@@ -667,7 +644,6 @@ fn bigint_to_sign_and_words(bi: &JsBigInt) -> (c_int, Vec<u64>) {
     }
     (sign, words)
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_bigint_int64(
     env: napi_env,
@@ -680,7 +656,6 @@ pub unsafe extern "C" fn napi_create_bigint_int64(
         unsafe { write_out(result, handle) }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_bigint_uint64(
     env: napi_env,
@@ -697,7 +672,6 @@ pub unsafe extern "C" fn napi_create_bigint_uint64(
 /// The most 64-bit words a BigInt may have: V8's `BigInt::kMaxLength` on a 64-bit target
 /// (`kMaxLengthBits`, 2^30 bits).
 const BIGINT_MAX_WORDS: usize = (1 << 30) / 64;
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_bigint_words(
     env: napi_env,
@@ -750,7 +724,6 @@ pub unsafe extern "C" fn napi_create_bigint_words(
         unsafe { write_out(result, handle) }
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_value_bigint_int64(
     env: napi_env,
@@ -785,7 +758,6 @@ pub unsafe extern "C" fn napi_get_value_bigint_int64(
         napi_ok
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_value_bigint_uint64(
     env: napi_env,
@@ -819,7 +791,6 @@ pub unsafe extern "C" fn napi_get_value_bigint_uint64(
         napi_ok
     })
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_value_bigint_words(
     env: napi_env,

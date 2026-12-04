@@ -35,7 +35,7 @@
 //! that would go through one fails with `ERR_PROXY_INVALID_CONFIG` rather than going direct.
 
 use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, js_string};
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use std::net::IpAddr;
 use std::rc::Rc;
 
@@ -111,9 +111,9 @@ pub(crate) struct Via {
 }
 
 /// A [`Via`] as a value only Rust makes: the hidden `__verveVia` of a connection's options.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct ViaData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     via: Via,
 }
 
@@ -162,9 +162,9 @@ pub(crate) fn direct(options: &JsObject, cx: &mut Context) -> JsResult<()> {
 }
 
 /// An agent's own proxy configuration, from its `proxyEnv`.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(crate) struct ConfigData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub config: Rc<Config>,
 }
 
@@ -319,7 +319,6 @@ struct Bypass {
     host: Pattern,
     port: Option<u16>,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Pattern {
     Any,
@@ -419,7 +418,6 @@ fn bits(ip: &IpAddr) -> (bool, u128) {
         },
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

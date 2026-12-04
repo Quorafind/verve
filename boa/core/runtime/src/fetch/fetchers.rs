@@ -3,13 +3,14 @@
 use crate::fetch::Fetcher;
 use crate::fetch::request::JsRequest;
 use crate::fetch::response::JsResponse;
-use boa_engine::{Context, Finalize, JsData, JsObject, JsResult, Trace, js_error};
+use boa_engine::{Context, JsData, JsObject, JsResult, js_error};
+use boa_heap::Trace;
 use std::cell::RefCell;
 use std::future;
 use std::rc::Rc;
 
 /// Implementation of `Fetcher` which will always reject any fetch.
-#[derive(Clone, Debug, Trace, Finalize, JsData)]
+#[derive(Copy, Clone, Debug, Trace, JsData)]
 pub struct ErrorFetcher;
 
 impl Fetcher for ErrorFetcher {
@@ -27,12 +28,11 @@ impl Fetcher for ErrorFetcher {
 
 /// Implementation of `Fetcher` that uses the blocking `reqwest` library as the backend.
 #[cfg(feature = "reqwest-blocking")]
-#[derive(Default, Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Default, Debug, Clone, Trace, JsData)]
 pub struct BlockingReqwestFetcher {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     client: reqwest::blocking::Client,
 }
-
 #[cfg(feature = "reqwest-blocking")]
 impl Fetcher for BlockingReqwestFetcher {
     fn fetch(

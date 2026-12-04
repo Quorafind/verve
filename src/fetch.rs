@@ -18,7 +18,7 @@ use boa_engine::{
     Context, JsData, JsError, JsObject, JsResult, JsSymbol, JsValue, js_string,
     native_function::NativeFunctionPointer,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::native::{
     HeapResolvers, arg, arg_text, array, get, js_text, list_of, object, text_of, type_error,
@@ -29,8 +29,7 @@ use crate::streams::{
 };
 
 // ─── The classes, made once ─────────────────────────────────────────────────────────────────
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct Classes {
     headers: HeapObj,
     headers_proto: HeapObj,
@@ -119,11 +118,11 @@ fn make_classes(context: &mut Context) -> JsResult<Classes> {
 
 /// A header list: names in lower case, in the order they were added; `immutable` for a
 /// `Response.error()`'s or `Response.redirect()`'s.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Headers {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     list: Vec<(String, String)>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     immutable: bool,
 }
 
@@ -398,7 +397,7 @@ fn content_type(headers: &JsObject) -> String {
 // ─── Bodies ─────────────────────────────────────────────────────────────────────────────────
 
 /// A body: none, bytes not yet asked for as a stream, or a stream.
-#[derive(Trace, Finalize, Clone)]
+#[derive(Trace, Clone)]
 enum Body {
     Empty,
     Bytes(Vec<u8>),
@@ -559,10 +558,10 @@ fn consume(context: &mut Context, target: &JsObject) -> JsResult<JsValue> {
 }
 
 /// Every chunk of a stream, read to its end and joined.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Collect {
     reader: HeapObj,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     bytes: Vec<u8>,
     resolvers: HeapResolvers,
 }
@@ -725,15 +724,14 @@ struct RequestFields {
     duplex: String,
     destination: String,
 }
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Request {
     body: Body,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     used: bool,
     headers: HeapObj,
     signal: HeapVal,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     fields: RequestFields,
 }
 
@@ -996,22 +994,21 @@ const REQUEST_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 ];
 
 // ─── Response ───────────────────────────────────────────────────────────────────────────────
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Response {
     body: Body,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     used: bool,
     headers: HeapObj,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     status: u16,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     status_text: String,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     kind: &'static str,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     url: String,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     redirected: bool,
 }
 
@@ -1246,15 +1243,13 @@ const RESPONSE_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
 ];
 
 // ─── FormData ───────────────────────────────────────────────────────────────────────────────
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Entry {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     name: String,
     value: HeapVal,
 }
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct FormData {
     entries: Vec<Entry>,
 }

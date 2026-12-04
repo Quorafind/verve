@@ -12,7 +12,7 @@
 
 mod consts;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use self::consts::{
     is_uri_reserved_or_number_sign, is_uri_reserved_or_uri_unescaped_or_number_sign,
@@ -33,7 +33,7 @@ use crate::{
 /// Intrinsics for the [`URI Handling Functions`][spec].
 ///
 /// [spec]: https://tc39.es/ecma262/multipage/global-object.html#sec-uri-handling-functions
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct UriFunctions {
     /// %decodeURI%
     decode_uri: HeapObj,
@@ -535,7 +535,6 @@ fn decode_hex_byte(high: u16, low: u16) -> Option<u8> {
         _ => None,
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

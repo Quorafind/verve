@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::{Trace, Visitor};
 use fixed_decimal::{Decimal, FloatPrecision, SignDisplay};
 use icu_decimal::{
     CompactDecimalFormatter, DecimalFormatter, DecimalFormatterPreferences, FormattedDecimal,
@@ -110,8 +110,7 @@ impl Formatter {
     }
 }
 
-#[derive(Debug, Finalize, JsData)]
-// Safety: `NumberFormat` only contains non-traceable types.
+#[derive(Debug, JsData)]
 pub(crate) struct NumberFormat {
     locale: Locale,
     formatter: Formatter,
@@ -123,14 +122,11 @@ pub(crate) struct NumberFormat {
     bound_format: Option<HeapObj>,
 }
 
-// SAFETY: the implementation correctly traces the only field
-// that needs tracing.
-unsafe impl Trace for NumberFormat {
-    custom_trace!(this, mark, {
-        if let Some(f) = &this.bound_format {
-            mark(f);
-        }
-    });
+impl Trace for NumberFormat {
+    #[inline]
+    fn trace(&self, visitor: &mut Visitor) {
+        self.bound_format.trace(visitor);
+    }
 }
 
 impl NumberFormat {

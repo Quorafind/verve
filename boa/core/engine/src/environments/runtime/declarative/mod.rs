@@ -9,7 +9,7 @@ pub(crate) use lexical::LexicalEnvironment;
 pub(crate) use module::ModuleEnvironment;
 
 use crate::{JsResult, JsValue};
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use std::cell::Cell;
 
 /// A declarative environment holds binding values at runtime.
@@ -33,10 +33,10 @@ use std::cell::Cell;
 /// are marked as poisoned.
 /// All poisoned environments have to be checked for added bindings.
 /// Module Environments are never poisoned as they run in strict mode.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub(crate) struct DeclarativeEnvironment {
     kind: DeclarativeEnvironmentKind,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     poisoned: Cell<bool>,
     with: bool,
 }
@@ -153,7 +153,7 @@ impl DeclarativeEnvironment {
 }
 
 /// The kind of the declarative environment.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub(crate) enum DeclarativeEnvironmentKind {
     /// Only stores lexical bindings.
     Lexical(LexicalEnvironment),

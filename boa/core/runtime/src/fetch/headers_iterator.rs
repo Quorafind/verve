@@ -10,7 +10,7 @@ use boa_engine::{
     builtins::iterable::create_iter_result_object, error::JsNativeError, heap::HeapObj,
     interop::JsClass, object::JsObject, object::builtins::JsArray,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use super::headers::JsHeaders;
 
@@ -32,14 +32,13 @@ pub(crate) enum IterationKind {
 ///  - [Fetch specification][spec]
 ///
 /// [spec]: https://fetch.spec.whatwg.org/#headers-class
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct HeadersIterator {
     iterated_headers: HeapObj<JsHeaders>,
     next_index: usize,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     iteration_kind: IterationKind,
 }
-
 #[boa_class(rename = "Headers Iterator")]
 impl HeadersIterator {
     /// Prevent direct construction — `HeadersIterator` instances are only

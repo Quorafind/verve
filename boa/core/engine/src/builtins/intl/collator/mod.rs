@@ -1,4 +1,4 @@
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::{Trace, Visitor};
 use icu_collator::{
     CollatorPreferences,
     options::{AlternateHandling, MaxVariable},
@@ -37,7 +37,7 @@ mod options;
 mod tests;
 pub(crate) use options::*;
 
-#[derive(Debug, Finalize, JsData)]
+#[derive(Debug, JsData)]
 #[allow(clippy::struct_field_names)]
 pub(crate) struct Collator {
     locale: Locale,
@@ -51,9 +51,11 @@ pub(crate) struct Collator {
     bound_compare: Option<HeapObj>,
 }
 
-// SAFETY: only `bound_compare` is a traceable object.
-unsafe impl Trace for Collator {
-    custom_trace!(this, mark, mark(&this.bound_compare));
+impl Trace for Collator {
+    #[inline]
+    fn trace(&self, visitor: &mut Visitor) {
+        self.bound_compare.trace(visitor);
+    }
 }
 
 impl Collator {

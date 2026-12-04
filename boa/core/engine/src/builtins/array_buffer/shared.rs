@@ -5,7 +5,7 @@ use std::{
 
 use portable_atomic::{AtomicU8, AtomicUsize};
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     Context, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
@@ -27,13 +27,12 @@ use super::{get_max_byte_len, utils::copy_shared_to_shared};
 ///
 /// This struct implements `Send` and `Sync`, meaning it can be shared between threads
 /// running different JS code at the same time.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub struct SharedArrayBuffer {
     // Shared buffers cannot be detached.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     data: Arc<Inner>,
 }
-
 #[derive(Debug)]
 struct Inner {
     // Technically we should have an `[[ArrayBufferData]]` internal slot,

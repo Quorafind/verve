@@ -133,11 +133,10 @@ struct ReadSource {
     held: RefCell<Held>,
 }
 
-impl boa_gc::Finalize for ReadSource {}
-
 // SAFETY: a view and bytes hold no garbage-collected value.
-unsafe impl boa_gc::Trace for ReadSource {
-    boa_gc::empty_trace!();
+impl boa_heap::Trace for ReadSource {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// One read of a file stream: the chunk at its position, through the view it was made with.

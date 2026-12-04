@@ -25,7 +25,7 @@ use crate::{
         shadow_stack::{ErrorStack, ShadowEntry},
     },
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_macros::js_str;
 
 pub(crate) mod aggregate;
@@ -34,11 +34,10 @@ pub(crate) mod range;
 pub(crate) mod reference;
 mod stack;
 pub(crate) mod syntax;
-pub(crate) mod r#type;
-pub(crate) mod uri;
-
 #[cfg(test)]
 mod tests;
+pub(crate) mod r#type;
+pub(crate) mod uri;
 
 pub(crate) use self::aggregate::AggregateError;
 pub(crate) use self::eval::EvalError;
@@ -55,8 +54,8 @@ use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 /// A tag of built-in `Error` object, [ECMAScript spec][spec].
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-error-objects
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Trace, Finalize, JsData)]
-#[boa_gc(empty_trace)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Trace, JsData)]
+#[boa_heap(empty)]
 #[non_exhaustive]
 pub enum ErrorKind {
     /// The `AggregateError` object type.
@@ -136,12 +135,12 @@ pub enum ErrorKind {
 /// [`JsNativeErrorKind`][crate::error::JsNativeErrorKind].
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-error-objects
-#[derive(Debug, Clone, PartialEq, Eq, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, PartialEq, Eq, Trace, JsData)]
 pub struct Error {
     pub(crate) tag: ErrorKind,
 
     // The position of where the Error was created does not affect equality check.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) stack: IgnoreEq<ErrorStack>,
 }
 

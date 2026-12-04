@@ -1,14 +1,12 @@
 use crate::{
-    JsObject, JsSymbol,
-    object::{shape::slot::SlotAttributes, trace_gc_into_heap},
-    property::PropertyKey,
+    JsObject, JsSymbol, heap::Trace, object::shape::slot::SlotAttributes, property::PropertyKey,
 };
 
 use super::{SharedShape, TransitionKey};
 
 fn collect_shape(heap: &mut boa_heap::Heap, shape: &SharedShape) {
     let mut visitor = boa_heap::Visitor::new();
-    trace_gc_into_heap(shape, &mut visitor);
+    Trace::trace(shape, &mut visitor);
     heap.collect_with_roots_visitor(&visitor);
 }
 

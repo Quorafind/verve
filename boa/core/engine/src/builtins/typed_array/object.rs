@@ -20,7 +20,7 @@ use crate::{
     property::{PropertyDescriptor, PropertyKey},
     string::StaticJsStrings,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_macros::js_str;
 
 use super::{BuiltinTypedArray, ContentType, TypedArrayKind, is_valid_integer_index};
@@ -32,7 +32,7 @@ use super::{BuiltinTypedArray, ContentType, TypedArrayKind, is_valid_integer_ind
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-typedarray-exotic-objects
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub struct TypedArray {
     viewed_array_buffer: BufferObject,
     kind: TypedArrayKind,

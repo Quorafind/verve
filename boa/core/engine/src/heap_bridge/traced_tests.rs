@@ -19,9 +19,7 @@ use crate::heap::{
     TracedValue, ValueTag, Visitor,
 };
 use crate::object::shape::{Shape, SharedShape};
-use crate::object::{
-    IndexedProperties, JsObject, WeakJsObject, fallback_heap_allocated_bytes, trace_gc_into_heap,
-};
+use crate::object::{IndexedProperties, JsObject, WeakJsObject, fallback_heap_allocated_bytes};
 use crate::vm::{GcZeal, HeapOptions};
 use crate::{Context, JsBigInt, JsString, JsSymbol, JsValue, Source, js_string};
 
@@ -266,7 +264,7 @@ fn transitional_slot_wrappers_layout_and_semantics() {
     assert!(weak_obj.upgrade_heap().is_some_and(|u| u.ptr_eq(&ho)));
     drop(set);
     drop(obj);
-    collect_with(&mut heap, |v| trace_gc_into_heap(&weak_obj, v));
+    collect_with(&mut heap, |v| Trace::trace(&weak_obj, v));
     assert!(!weak_obj.is_alive());
     assert!(weak_obj.upgrade().is_none());
     assert!(!out_weak.is_alive());
@@ -286,7 +284,7 @@ fn transitional_slot_wrappers_layout_and_semantics() {
     }
     assert!(HeapBox::ptr_eq(&boxed, &weak_box.upgrade().expect("live")));
     let _ = boxed;
-    collect_with(&mut heap, |v| trace_gc_into_heap(&weak_box, v));
+    collect_with(&mut heap, |v| Trace::trace(&weak_box, v));
     assert!(!weak_box.is_upgradable());
     assert!(weak_box.upgrade().is_none());
     assert_eq!(HeapRefCell::new(7u32).into_inner(), 7);
@@ -309,11 +307,11 @@ fn forward_transition_weak_prototype_keys_collect_and_prune_dead_entries() {
 
     // Dropping both `shape_a` and `proto_a` must allow GC to reclaim `proto_a` immediately
     // because `ForwardTransition` holds only a weak prototype key.
-    drop(shape_a);
+    let _ = shape_a;
     drop(proto_a);
     collect_with(&mut heap, |v| {
-        trace_gc_into_heap(&root, v);
-        trace_gc_into_heap(&weak_a, v);
+        Trace::trace(&root, v);
+        Trace::trace(&weak_a, v);
     });
     assert!(!weak_a.is_alive());
 
@@ -330,12 +328,12 @@ fn forward_transition_weak_prototype_keys_collect_and_prune_dead_entries() {
     let shape_live = root.change_prototype_transition(Some(proto_live.clone()), &mut heap);
     assert_eq!(root.prototype_transitions_count().0, 2);
 
-    drop(shape_dead);
+    let _ = shape_dead;
     drop(proto_dead);
     collect_with(&mut heap, |v| {
-        trace_gc_into_heap(&root, v);
-        trace_gc_into_heap(&shape_live, v);
-        trace_gc_into_heap(&weak_dead, v);
+        Trace::trace(&root, v);
+        Trace::trace(&shape_live, v);
+        Trace::trace(&weak_dead, v);
     });
     assert!(!weak_dead.is_alive());
 
@@ -534,14 +532,14 @@ fn forward_transition_identity_hash_buckets_collisions_and_pruning() {
     assert_eq!(root.prototype_transitions_count().0, 3);
 
     // Collect proto_a while keeping proto_b and null alive; lookup prunes only proto_a.
-    drop(shape_a);
+    let _ = shape_a;
     drop(proto_a);
     collect_with(&mut heap, |v| {
-        trace_gc_into_heap(&root, v);
-        trace_gc_into_heap(&shape_b, v);
-        trace_gc_into_heap(&shape_null, v);
-        trace_gc_into_heap(&weak_a, v);
-        trace_gc_into_heap(&weak_b, v);
+        Trace::trace(&root, v);
+        Trace::trace(&shape_b, v);
+        Trace::trace(&shape_null, v);
+        Trace::trace(&weak_a, v);
+        Trace::trace(&weak_b, v);
     });
     assert!(!weak_a.is_alive());
     assert!(weak_b.is_alive());
@@ -553,12 +551,12 @@ fn forward_transition_identity_hash_buckets_collisions_and_pruning() {
     assert_eq!(root.prototype_transitions_count().0, 2);
 
     // Collect remaining prototypes and shapes; empty bucket and null slot are pruned cleanly.
-    drop(shape_b);
+    let _ = shape_b;
     drop(proto_b);
-    drop(shape_null);
+    let _ = shape_null;
     collect_with(&mut heap, |v| {
-        trace_gc_into_heap(&root, v);
-        trace_gc_into_heap(&weak_b, v);
+        Trace::trace(&root, v);
+        Trace::trace(&weak_b, v);
     });
     assert!(!weak_b.is_alive());
     assert!(root.lookup_prototype_transition(&None).is_none());
@@ -566,9 +564,8 @@ fn forward_transition_identity_hash_buckets_collisions_and_pruning() {
 }
 
 #[test]
-fn cutover_zero_boa_gc_allocations_and_zero_fallback_heap_on_js_eval() {
+fn cutover_zero_fallback_heap_allocations_on_js_eval() {
     let handle = std::thread::spawn(|| {
-        let gc_bytes_before = boa_gc::stats().bytes_allocated;
         let fallback_before = fallback_heap_allocated_bytes();
 
         let mut context = ContextBuilder::new()
@@ -613,7 +610,6 @@ fn cutover_zero_boa_gc_allocations_and_zero_fallback_heap_on_js_eval() {
         assert!(context.verify_heap().is_ok());
 
         assert!(context.heap_stats().allocated_bytes > 0);
-        assert_eq!(boa_gc::stats().bytes_allocated, gc_bytes_before);
         assert_eq!(fallback_heap_allocated_bytes(), fallback_before);
     });
     handle.join().expect("cutover allocation thread succeeded");

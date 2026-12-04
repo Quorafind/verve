@@ -1,4 +1,4 @@
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     Context, JsArgs, JsNativeError, JsResult, JsString, JsValue,
@@ -23,7 +23,7 @@ use crate::{
 ///  - [ECMAScript Reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-weak-ref-objects
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct WeakRef;
 
 impl IntrinsicObject for WeakRef {
@@ -138,7 +138,6 @@ impl WeakRef {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use indoc::indoc;

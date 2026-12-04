@@ -18,8 +18,7 @@ use crate::{
     string::StaticJsStrings,
     value::IntoOrUndefined,
 };
-use boa_gc::{Finalize, Trace};
-
+use boa_heap::Trace;
 #[cfg(test)]
 mod tests;
 
@@ -54,8 +53,8 @@ use super::{
 /// [spec]: https://tc39.es/proposal-temporal/#sec-temporal-plaindatetime-objects
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/PlainDateTime
 /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.PlainDateTime.html
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
-#[boa_gc(unsafe_empty_trace)] // Safety: InnerDateTime does not contain any traceable types.
+#[derive(Debug, Clone, Trace, JsData)]
+#[boa_heap(empty)] // Safety: InnerDateTime does not contain any traceable types.
 pub struct PlainDateTime {
     pub(crate) inner: InnerDateTime,
 }

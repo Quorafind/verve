@@ -20,7 +20,7 @@ use crate::{
 };
 use boa_ast::Position;
 use boa_ast::scope::BindingLocator;
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_string::JsString;
 use thin_vec::ThinVec;
 
@@ -42,7 +42,6 @@ bitflags::bitflags! {
         const THIS_VALUE_CACHED = 0b0000_1000;
     }
 }
-
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct CallFrameLocation {
     pub function_name: JsString,
@@ -51,7 +50,7 @@ pub struct CallFrameLocation {
 }
 
 /// A `CallFrame` holds the state of a function call.
-#[derive(Debug, Finalize, Trace)]
+#[derive(Debug, Trace)]
 pub struct CallFrame {
     /// The code this frame runs. Lent by the callee for the frame of an ordinary function.
     pub(crate) code_block: Lent<HeapBox<CodeBlock>>,
@@ -70,7 +69,7 @@ pub struct CallFrame {
 
     // The stack of bindings being updated.
     // SAFETY: Nothing in `BindingLocator` requires tracing, so this is safe.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) binding_stack: ThinVec<BindingLocator>,
 
     /// How many iterations a loop has done.
@@ -86,7 +85,7 @@ pub struct CallFrame {
     pub(crate) realm: Lent<Realm>,
 
     // SAFETY: Nothing in `CallFrameFlags` requires tracing, so this is safe.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) flags: CallFrameFlags,
 }
 

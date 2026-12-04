@@ -2,12 +2,12 @@
 
 use crate::fetch::request::JsRequest;
 use crate::fetch::response::JsResponse;
-use boa_engine::{Context, Finalize, JsData, JsResult, JsString, Trace, js_error};
+use boa_engine::{Context, JsData, JsResult, JsString, js_error};
+use boa_heap::Trace;
 use http::{Request, Response, Uri};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-
 #[cfg(test)]
 mod e2e;
 #[cfg(test)]
@@ -22,11 +22,11 @@ mod response;
 ///
 /// The actual safety of this implementation is not guaranteed, as it
 /// is only intended for testing purposes.
-#[derive(Default, Debug, Trace, Finalize, JsData)]
+#[derive(Default, Debug, Trace, JsData)]
 pub struct TestFetcher {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     requests_received: RefCell<Vec<Request<Vec<u8>>>>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     request_mapper: HashMap<Uri, Response<Vec<u8>>>,
 }
 

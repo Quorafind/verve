@@ -5,14 +5,13 @@ mod root_shape;
 pub(crate) mod shared_shape;
 pub(crate) mod slot;
 pub(crate) mod unique_shape;
-
 pub use root_shape::RootShape;
 pub use shared_shape::SharedShape;
 pub(crate) use unique_shape::UniqueShape;
 
 use std::fmt::Debug;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::property::PropertyKey;
 
@@ -59,7 +58,7 @@ pub(crate) struct ChangeTransition<T> {
 ///
 /// `repr(u64)`: a tag word and a pointer word, with no padding, so two shapes are the same
 /// exactly when their two words are; the JIT compares them so.
-#[derive(Debug, Trace, Finalize, Clone)]
+#[derive(Debug, Trace, Clone)]
 #[repr(u64)]
 enum Inner {
     Unique(UniqueShape),
@@ -67,7 +66,7 @@ enum Inner {
 }
 
 /// Represents the shape of an object.
-#[derive(Debug, Trace, Finalize, Clone)]
+#[derive(Debug, Trace, Clone)]
 pub struct Shape {
     inner: Inner,
 }
@@ -312,7 +311,7 @@ impl From<SharedShape> for Shape {
 }
 
 /// Represents a weak reaference to an object's [`Shape`].
-#[derive(Debug, Trace, Finalize, Clone, PartialEq)]
+#[derive(Debug, Trace, Clone, PartialEq)]
 pub(crate) enum WeakShape {
     Unique(WeakUniqueShape),
     Shared(WeakSharedShape),

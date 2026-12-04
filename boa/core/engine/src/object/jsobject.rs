@@ -16,20 +16,17 @@ use crate::{
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
-    heap::{
-        GcTraced, HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakObj, RootedBox,
-        TracedValue,
-    },
+    heap::HeapRefCell,
     js_error, js_string,
     property::{PropertyDescriptor, PropertyKey},
     value::PreferredType,
 };
-use boa_gc::{self, Finalize, Trace};
+#[cfg(not(feature = "jsvalue-enum"))]
+use boa_heap::GlobalSlot;
 use boa_heap::{
-    CellPtr, GlobalSlot, RawGlobalSlot, RawWeakSlot, cell_payload_prefix_ref, clone_raw_global,
+    CellPtr, RawGlobalSlot, RawWeakSlot, Trace, cell_payload_prefix_ref, clone_raw_global,
     clone_raw_weak, drop_raw_global, drop_raw_weak, managed_payload_ref, raw_global_cell_ptr,
-    raw_global_equals, raw_global_from_cell, raw_value_slot_ref, raw_weak_cell_ptr,
-    raw_weak_from_cell, weak_slot_ref,
+    raw_global_equals, raw_global_from_cell, raw_weak_cell_ptr, raw_weak_from_cell,
 };
 use core::ptr::fn_addr_eq;
 use std::collections::HashSet;
@@ -67,7 +64,7 @@ pub(crate) const VTABLE_OBJECT_OFFSETS: (usize, usize) = (
 pub type ErasedObject = Object<ErasedObjectData>;
 
 /// A erased object data type that must never be used directly.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Copy, Clone, Trace)]
 pub struct ErasedObjectData {}
 
 impl JsData for ErasedObjectData {}
@@ -101,14 +98,6 @@ impl<T: NativeObject> Drop for JsObject<T> {
     }
 }
 
-impl<T: NativeObject> Finalize for JsObject<T> {}
-
-// SAFETY: `JsObject` holds an immobile `RawGlobalSlot` whose target is traced and relocated
-// directly by `boa_heap::GlobalSlab`.
-unsafe impl<T: NativeObject> Trace for JsObject<T> {
-    boa_gc::empty_trace!();
-}
-
 thread_local! {
     /// Per-thread non-zero xorshift32 state for move-stable 32-bit object identity hashes.
     static IDENTITY_HASH_STATE: Cell<u32> = const { Cell::new(0x9E37_79B9) };
@@ -138,11 +127,11 @@ fn alloc_vtable_object<T: NativeObject>(
     object: Object<T>,
     heap: &mut boa_heap::Heap,
 ) -> JsObject<T> {
-    let cell = heap.alloc_managed_raw(GcTraced(VTableObject {
+    let cell = heap.alloc_managed_raw(VTableObject {
         vtable,
         identity_hash: Cell::new(0),
         object: HeapRefCell::new(object),
-    }));
+    });
     JsObject {
         slot: raw_global_from_cell(cell),
         _marker: PhantomData,
@@ -173,11 +162,11 @@ fn next_identity_hash() -> u32 {
 // so we have to force our users to debug the `JsObject` instead.
 #[allow(missing_debug_implementations)]
 #[repr(C)]
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct VTableObject<T: NativeObject + ?Sized> {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     vtable: &'static InternalObjectMethods,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     identity_hash: Cell<u32>,
     object: HeapRefCell<Object<T>>,
 }
@@ -387,9 +376,10 @@ impl JsObject {
     /// # Examples
     ///
     /// ```
-    /// # use boa_engine::{JsObject, JsData, Trace, Finalize};
+    /// # use boa_engine::{JsObject, JsData};
+    /// # use boa_heap::Trace;
     /// # use boa_engine::builtins::object::OrdinaryObject;
-    /// #[derive(Debug, Trace, Finalize, JsData)]
+    /// #[derive(Debug, Trace, JsData)]
     /// struct CustomStruct;
     ///
     /// let obj = JsObject::from_proto_and_data(None, OrdinaryObject);
@@ -438,9 +428,10 @@ impl JsObject {
     /// # Examples
     ///
     /// ```
-    /// # use boa_engine::{JsObject, JsData, Trace, Finalize};
+    /// # use boa_engine::{JsObject, JsData};
+    /// # use boa_heap::Trace;
     /// # use boa_engine::builtins::object::OrdinaryObject;
-    /// #[derive(Debug, Trace, Finalize, JsData)]
+    /// #[derive(Debug, Trace, JsData)]
     /// struct CustomStruct;
     ///
     /// let obj = JsObject::from_proto_and_data(None, OrdinaryObject);
@@ -467,9 +458,10 @@ impl JsObject {
     /// # Examples
     ///
     /// ```
-    /// # use boa_engine::{JsObject, JsData, Trace, Finalize};
+    /// # use boa_engine::{JsObject, JsData};
+    /// # use boa_heap::Trace;
     /// # use boa_engine::builtins::object::OrdinaryObject;
-    /// #[derive(Debug, Trace, Finalize, JsData)]
+    /// #[derive(Debug, Trace, JsData)]
     /// struct CustomStruct;
     ///
     /// let obj = JsObject::from_proto_and_data(None, OrdinaryObject);
@@ -510,9 +502,10 @@ impl JsObject {
     /// # Examples
     ///
     /// ```
-    /// # use boa_engine::{JsObject, JsData, Trace, Finalize};
+    /// # use boa_engine::{JsObject, JsData};
+    /// # use boa_heap::Trace;
     /// # use boa_engine::builtins::object::OrdinaryObject;
-    /// #[derive(Debug, Trace, Finalize, JsData)]
+    /// #[derive(Debug, Trace, JsData)]
     /// struct CustomStruct;
     ///
     /// let obj = JsObject::from_proto_and_data(None, OrdinaryObject);
@@ -1107,16 +1100,6 @@ impl<T: NativeObject> JsObject<T> {
         self.borrow_mut().set_prototype_in(prototype, heap)
     }
 
-    /// Helper function for property insertion.
-    #[track_caller]
-    pub(crate) fn insert<K, P>(&self, key: K, property: P) -> bool
-    where
-        K: Into<PropertyKey>,
-        P: Into<PropertyDescriptor>,
-    {
-        self.borrow_mut().insert(key, property)
-    }
-
     /// Helper function for property insertion allocating shapes in `heap`.
     #[track_caller]
     pub(crate) fn insert_in<K, P>(&self, key: K, property: P, heap: &mut boa_heap::Heap) -> bool
@@ -1136,7 +1119,7 @@ impl<T: NativeObject> JsObject<T> {
         K: Into<PropertyKey>,
         P: Into<PropertyDescriptor>,
     {
-        self.insert(key.into(), property)
+        with_fallback_heap(|heap| self.insert_in(key.into(), property, heap))
     }
 
     /// Inserts a field in the object `properties` using `heap` without checking if it's writable.
@@ -1157,11 +1140,11 @@ impl<T: NativeObject> JsObject<T> {
     #[inline]
     fn vtable_object(&self) -> &VTableObject<T> {
         let cell = self.cell_ptr();
-        // SAFETY: `self.slot` roots a live `ManagedCell<GcTraced<VTableObject<U>>>` for some
+        // SAFETY: `self.slot` roots a live `ManagedCell<VTableObject<U>>` for some
         // `U: NativeObject` whose leading `#[repr(C)]` prefix matches `VTableObject<T>` (either
         // `T == U` or `T == ErasedObjectData` with `size_of::<ErasedObjectData>() == 0`); no GC
         // runs while `&self` is borrowed.
-        unsafe { &cell_payload_prefix_ref::<GcTraced<VTableObject<T>>>(cell).0 }
+        unsafe { cell_payload_prefix_ref::<VTableObject<T>>(cell) }
     }
 
     /// It determines if Object is a callable function with a `[[Call]]` internal method.
@@ -1398,13 +1381,6 @@ impl<T: NativeObject> Drop for WeakJsObject<T> {
     }
 }
 
-impl<T: NativeObject> Finalize for WeakJsObject<T> {}
-
-// SAFETY: `WeakJsObject` holds an immobile `RawWeakSlot` cleared and relocated by `GlobalSlab`.
-unsafe impl<T: NativeObject> Trace for WeakJsObject<T> {
-    boa_gc::empty_trace!();
-}
-
 impl<T: NativeObject> Debug for WeakJsObject<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("WeakJsObject")
@@ -1571,39 +1547,15 @@ impl<T: NativeObject> Debug for JsObject<T> {
     }
 }
 
-// ---- J1-12 `boa_gc::Trace` -> `boa_heap::Visitor` bridge and cell accessors ----
+// ---- `boa_heap` managed cell accessors ----
 // Kept in `object/jsobject.rs` so `heap_bridge/` stays 100% `#![forbid(unsafe_code)]`.
 
-/// Bridges a `boa_gc::Trace` value into `boa_heap::Visitor` by attaching `visitor` as the
-/// tracer's external visitor pointer for the duration of this call.
+/// Borrows the payload `T` inside a live `ManagedCell<T>`.
 #[inline]
-pub(crate) fn trace_gc_into_heap<T: Trace + ?Sized>(value: &T, visitor: &mut boa_heap::Visitor) {
-    let mut tracer = boa_gc::Tracer::with_external_visitor(std::ptr::from_mut(visitor).cast());
-    // SAFETY: `tracer` lives strictly for this call while `visitor` is exclusively borrowed.
-    unsafe { value.trace(&mut tracer) };
-}
-
-/// Runs `f` with the active `&mut boa_heap::Visitor` attached to `tracer`, if any.
-#[inline]
-pub(crate) fn with_heap_visitor(
-    tracer: &mut boa_gc::Tracer,
-    f: impl FnOnce(&mut boa_heap::Visitor),
-) {
-    let ptr = tracer.external_visitor().cast::<boa_heap::Visitor>();
-    if !ptr.is_null() {
-        // SAFETY: Non-null `external_visitor` pointers are created solely by `trace_gc_into_heap`
-        // from a live `&mut boa_heap::Visitor` for the duration of that call.
-        let visitor = unsafe { &mut *ptr };
-        f(visitor);
-    }
-}
-
-/// Borrows the payload `T` inside a live `ManagedCell<GcTraced<T>>`.
-#[inline]
-pub(crate) fn managed_gc_traced_ref<'a, T: Trace + 'static>(cell: CellPtr) -> &'a T {
+pub(crate) fn managed_box_ref<'a, T: Trace + 'static>(cell: CellPtr) -> &'a T {
     // SAFETY: Caller holds a live `HeapBox<T>` / `RootedBox<T>` whose cell was allocated as
-    // `ManagedCell<GcTraced<T>>` and cannot be collected or relocated while the borrow is live.
-    unsafe { &managed_payload_ref::<GcTraced<T>>(cell).0 }
+    // `ManagedCell<T>` and cannot be collected or relocated while the borrow is live.
+    unsafe { managed_payload_ref::<T>(cell) }
 }
 
 /// Wraps a live `VTableObject<T>` cell into a rooted [`JsObject<T>`].
@@ -1618,17 +1570,17 @@ pub(crate) fn cell_to_js_object<T: NativeObject>(cell: CellPtr) -> JsObject<T> {
 /// Returns the erased `VTableObject` prefix for a live object cell.
 #[inline]
 fn cell_erased_vtable<'a>(cell: CellPtr) -> &'a ErasedVTableObject {
-    // SAFETY: `cell` refers to a live `ManagedCell<GcTraced<VTableObject<U>>>` whose leading
+    // SAFETY: `cell` refers to a live `ManagedCell<VTableObject<U>>` whose leading
     // `#[repr(C)]` prefix matches `ErasedVTableObject` (`size_of::<ErasedObjectData>() == 0`).
-    unsafe { &cell_payload_prefix_ref::<GcTraced<ErasedVTableObject>>(cell).0 }
+    unsafe { cell_payload_prefix_ref::<ErasedVTableObject>(cell) }
 }
 
 /// Returns the `VTableObject<T>` prefix for a live object cell known to store `T` (or erased).
 #[inline]
 fn cell_vtable_object<'a, T: NativeObject>(cell: CellPtr) -> &'a VTableObject<T> {
-    // SAFETY: `cell` refers to a live `ManagedCell<GcTraced<VTableObject<U>>>` compatible with `T`
+    // SAFETY: `cell` refers to a live `ManagedCell<VTableObject<U>>` compatible with `T`
     // (`T == U` or `T == ErasedObjectData`), and no GC runs while the returned borrow is live.
-    unsafe { &cell_payload_prefix_ref::<GcTraced<VTableObject<T>>>(cell).0 }
+    unsafe { cell_payload_prefix_ref::<VTableObject<T>>(cell) }
 }
 
 #[inline]
@@ -1671,7 +1623,7 @@ pub(crate) fn cell_identity_hash(cell: CellPtr) -> u32 {
 
 #[inline]
 pub(crate) fn cell_is<U: NativeObject>(cell: CellPtr) -> bool {
-    cell.is_managed::<GcTraced<VTableObject<U>>>()
+    cell.is_managed::<VTableObject<U>>()
 }
 
 #[inline]
@@ -1706,8 +1658,8 @@ pub(crate) fn cell_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Option<Re
     if !cell_is::<U>(cell) {
         return None;
     }
-    // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<GcTraced<VTableObject<U>>>`.
-    let vt = unsafe { &managed_payload_ref::<GcTraced<VTableObject<U>>>(cell).0 };
+    // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<VTableObject<U>>`.
+    let vt = unsafe { managed_payload_ref::<VTableObject<U>>(cell) };
     Some(Ref::map(vt.object.borrow(), Object::data))
 }
 
@@ -1717,8 +1669,8 @@ pub(crate) fn cell_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Option<Re
     if !cell_is::<U>(cell) {
         return None;
     }
-    // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<GcTraced<VTableObject<U>>>`.
-    let vt = unsafe { &managed_payload_ref::<GcTraced<VTableObject<U>>>(cell).0 };
+    // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<VTableObject<U>>`.
+    let vt = unsafe { managed_payload_ref::<VTableObject<U>>(cell) };
     Some(RefMut::map(vt.object.borrow_mut(), Object::data_mut))
 }
 
@@ -1727,8 +1679,8 @@ pub(crate) fn cell_try_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Optio
     if !cell_is::<U>(cell) {
         return None;
     }
-    // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<GcTraced<VTableObject<U>>>`.
-    let vt = unsafe { &managed_payload_ref::<GcTraced<VTableObject<U>>>(cell).0 };
+    // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<VTableObject<U>>`.
+    let vt = unsafe { managed_payload_ref::<VTableObject<U>>(cell) };
     vt.object
         .try_borrow()
         .ok()
@@ -1741,161 +1693,14 @@ pub(crate) fn cell_try_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Optio
     if !cell_is::<U>(cell) {
         return None;
     }
-    // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<GcTraced<VTableObject<U>>>`.
-    let vt = unsafe { &managed_payload_ref::<GcTraced<VTableObject<U>>>(cell).0 };
+    // SAFETY: `cell_is::<U>(cell)` verified that `cell` is a `ManagedCell<VTableObject<U>>`.
+    let vt = unsafe { managed_payload_ref::<VTableObject<U>>(cell) };
     vt.object
         .try_borrow_mut()
         .ok()
         .map(|obj| RefMut::map(obj, Object::data_mut))
 }
 
-// ---- `boa_gc::Trace` implementations for `heap_bridge` slots ----
-
-// SAFETY: Forwards the `Cell<RawValue>` slot to `boa_heap::Visitor::visit_raw_value_slot`.
-unsafe impl Trace for TracedValue {
-    #[inline]
-    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
-        with_heap_visitor(tracer, |v| boa_heap::Trace::trace(self, v));
-    }
-
-    #[inline]
-    unsafe fn trace_non_roots(&self) {}
-
-    #[inline]
-    fn run_finalizer(&self) {
-        Finalize::finalize(self);
-    }
-}
-
-// SAFETY: Delegates directly to `TracedValue::trace`.
-unsafe impl Trace for HeapVal {
-    #[inline]
-    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
-        with_heap_visitor(tracer, |v| boa_heap::Trace::trace(self.as_traced(), v));
-    }
-
-    #[inline]
-    unsafe fn trace_non_roots(&self) {}
-
-    #[inline]
-    fn run_finalizer(&self) {
-        Finalize::finalize(self);
-    }
-}
-
-// SAFETY: Exposes the underlying `Cell<RawValue>` slot for exact tracing and moving relocation.
-unsafe impl<T: NativeObject> Trace for HeapObj<T> {
-    #[inline]
-    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
-        with_heap_visitor(tracer, |v| {
-            v.visit_raw_value_slot(raw_value_slot_ref(self.raw_slot()));
-        });
-    }
-
-    #[inline]
-    unsafe fn trace_non_roots(&self) {}
-
-    #[inline]
-    fn run_finalizer(&self) {
-        Finalize::finalize(self);
-    }
-}
-
-// SAFETY: Registers the in-heap `WeakSlot` with `boa_heap::Visitor` for clearing and relocation.
-unsafe impl<T: NativeObject> Trace for HeapWeakObj<T> {
-    #[inline]
-    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
-        with_heap_visitor(tracer, |v| {
-            v.visit_weak_slot(weak_slot_ref(self.weak_slot()));
-        });
-    }
-
-    #[inline]
-    unsafe fn trace_non_roots(&self) {}
-
-    #[inline]
-    fn run_finalizer(&self) {
-        Finalize::finalize(self);
-    }
-}
-
-// SAFETY: Exposes the underlying `Cell<RawValue>` slot for exact tracing and moving relocation.
-unsafe impl<T: Trace + 'static> Trace for HeapBox<T> {
-    #[inline]
-    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
-        with_heap_visitor(tracer, |v| {
-            v.visit_raw_value_slot(raw_value_slot_ref(self.raw_slot()));
-        });
-    }
-
-    #[inline]
-    unsafe fn trace_non_roots(&self) {}
-
-    #[inline]
-    fn run_finalizer(&self) {
-        Finalize::finalize(self);
-    }
-}
-
-// SAFETY: Registers the in-heap `WeakSlot` with `boa_heap::Visitor` for clearing and relocation.
-unsafe impl<T: Trace + 'static> Trace for HeapWeakBox<T> {
-    #[inline]
-    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
-        with_heap_visitor(tracer, |v| {
-            v.visit_weak_slot(weak_slot_ref(self.weak_slot()));
-        });
-    }
-
-    #[inline]
-    unsafe fn trace_non_roots(&self) {}
-
-    #[inline]
-    fn run_finalizer(&self) {
-        Finalize::finalize(self);
-    }
-}
-
-// SAFETY: Borrows the contained `RefCell<T>` immutably during STW tracing and traces `T`.
-unsafe impl<T: Trace + ?Sized + 'static> Trace for HeapRefCell<T> {
-    #[inline]
-    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
-        let guard = self.as_ref_cell().borrow();
-        // SAFETY: `guard` holds an active immutable borrow of `T` for the duration of this trace.
-        unsafe { (*guard).trace(tracer) };
-    }
-
-    #[inline]
-    unsafe fn trace_non_roots(&self) {}
-
-    #[inline]
-    fn run_finalizer(&self) {
-        Finalize::finalize(self);
-    }
-}
-
-// SAFETY: `RootedBox<T>` holds an immobile `RawGlobalSlot` traced and relocated by `GlobalSlab`.
-unsafe impl<T: Trace + 'static> Trace for RootedBox<T> {
-    boa_gc::empty_trace!();
-}
-
-/// Safe `boa_gc::Trace` adapter around [`boa_heap::HeapWeakMap`] for `WeakMap` and `WeakSet`.
-#[derive(Debug, JsData)]
+/// Heap-traced wrapper around [`boa_heap::HeapWeakMap`] for `WeakMap` and `WeakSet`.
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct TracedWeakMap(pub(crate) boa_heap::HeapWeakMap);
-
-impl Finalize for TracedWeakMap {}
-
-// SAFETY: Delegates directly to `boa_heap::HeapWeakMap::trace` via `with_heap_visitor`.
-unsafe impl Trace for TracedWeakMap {
-    #[inline]
-    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
-        with_heap_visitor(tracer, |v| boa_heap::Trace::trace(&self.0, v));
-    }
-
-    #[inline]
-    unsafe fn trace_non_roots(&self) {}
-
-    #[inline]
-    fn run_finalizer(&self) {
-        Finalize::finalize(self);
-    }
-}

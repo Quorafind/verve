@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     JsValue,
@@ -15,8 +15,7 @@ use crate::{
 /// Maps all values of the underlying iterator with `mapper`.
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-iterator.prototype.map
-#[derive(Trace, Finalize, Default)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Trace, Default)]
 pub(crate) enum Map {
     #[default]
     Completed,

@@ -15,7 +15,6 @@ use core::cell::Cell;
 use core::fmt;
 use core::mem::{ManuallyDrop, align_of, size_of};
 
-use boa_gc::Finalize;
 use boa_heap::{
     CellPtr, Gc, Heap, HeapCell, NoGc, RawValue, Trace, Value, ValueTag, Visitor,
     cell_ptr_from_raw_value, raw_value_slot_ref,
@@ -392,8 +391,6 @@ impl Drop for TracedValue {
         release_external_leaf(old_raw);
     }
 }
-
-impl Finalize for TracedValue {}
 
 impl Trace for TracedValue {
     #[inline]

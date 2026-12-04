@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     builtins::iterable::IteratorRecord,
@@ -12,8 +12,7 @@ use crate::{
 /// Drops `limit` values from the underlying iterator, then yields the rest.
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-iterator.prototype.drop
-#[derive(Trace, Finalize, Default)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Trace, Default)]
 pub(crate) enum Drop {
     #[default]
     Completed,

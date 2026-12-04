@@ -35,10 +35,10 @@ use crate::{
     string::StaticJsStrings,
     value::Type,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use rustc_hash::FxHashSet;
 /// Javascript `Proxy` object.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub struct Proxy {
     // (target, handler)
     data: Option<(HeapObj, HeapObj)>,
@@ -1260,6 +1260,5 @@ fn proxy_exotic_construct(
     context.vm.stack.push(new_obj);
     Ok(CallValue::Complete)
 }
-
 #[cfg(test)]
 mod tests;

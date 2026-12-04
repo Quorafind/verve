@@ -35,11 +35,10 @@ use boa_ast::declaration::ImportAttribute as AstImportAttribute;
 use boa_engine::js_string;
 use boa_engine::property::PropertyKey;
 use boa_engine::value::TryFromJs;
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_interner::Interner;
 use boa_parser::source::ReadChar;
 use boa_parser::{Parser, Source};
-
 pub use loader::*;
 pub use namespace::ModuleNamespace;
 use source::SourceTextModule;
@@ -67,7 +66,7 @@ mod synthetic;
 /// Import attribute.
 ///
 /// [spec]: https://tc39.es/ecma262/#table-importattribute-fields
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Trace, Finalize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Trace)]
 pub struct ImportAttribute {
     key: JsString,
     value: JsString,
@@ -100,7 +99,7 @@ impl ImportAttribute {
 /// should be (referrer, specifier, attributes).
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-modulerequest-record
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Trace, Finalize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Trace)]
 pub struct ModuleRequest {
     specifier: JsString,
     attributes: Box<[ImportAttribute]>,
@@ -174,13 +173,13 @@ static NEXT_MODULE_ID: AtomicU64 = AtomicU64::new(1);
 /// ECMAScript's [**Abstract module record**][spec].
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-abstract-module-records
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 pub struct Module {
     inner: RootedBox<ModuleRepr>,
 }
 
 /// Unrooted in-heap reference to a [`Module`] record.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 pub(crate) struct HeapModule {
     inner: HeapBox<ModuleRepr>,
 }
@@ -240,8 +239,7 @@ impl std::fmt::Debug for Module {
             .finish()
     }
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct ModuleRepr {
     id: u64,
     realm: Realm,
@@ -252,7 +250,7 @@ struct ModuleRepr {
 }
 
 /// The kind of a [`Module`].
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub(crate) enum ModuleKind {
     /// A [**Source Text Module Record**](https://tc39.es/ecma262/#sec-source-text-module-records)
     SourceText(Box<SourceTextModule>),
@@ -273,7 +271,7 @@ impl ModuleKind {
 /// Return value of the [`Module::resolve_export`] operation.
 ///
 /// Indicates how to access a specific export in a module.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct ResolvedBinding {
     module: HeapModule,
     binding_name: BindingName,
@@ -283,7 +281,7 @@ pub(crate) struct ResolvedBinding {
 ///
 /// Note that a resolved binding can resolve to a single binding inside a module (`export var a = 1"`)
 /// or to a whole module namespace (`export * as ns from "mod.js"`).
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) enum BindingName {
     /// A local binding.
     Name(JsString),
@@ -312,7 +310,6 @@ impl ResolvedBinding {
         &self.binding_name
     }
 }
-
 #[derive(Debug, Clone)]
 struct GraphLoadingState {
     capability: PromiseCapability,
@@ -320,7 +317,6 @@ struct GraphLoadingState {
     pending_modules: Cell<usize>,
     visited: RefCell<HashSet<Module>>,
 }
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ResolveExportError {
     NotFound,
@@ -567,10 +563,10 @@ impl Module {
             &[js_string!("default")],
             SyntheticModuleInitializer::from_copy_closure_with_captures(
                 move |m, value, _ctx| {
-                    m.set_export(&js_string!("default"), value.clone())?;
+                    m.set_export(&js_string!("default"), value.to_js_value())?;
                     Ok(())
                 },
-                value,
+                crate::heap::HeapVal::from_js_value(value),
             ),
             None,
             None,
@@ -1086,10 +1082,10 @@ impl<T: IntoIterator<Item = (JsString, NativeFunction)> + Clone> IntoJsModule fo
         )
     }
 }
-
 #[test]
 #[allow(clippy::missing_panics_doc)]
 fn into_js_module() {
+    use boa_engine::heap::HeapVal;
     use boa_engine::interop::{ContextData, JsRest};
     use boa_engine::{
         Context, IntoJsFunctionCopied, JsData, JsValue, Module, Source, UnsafeIntoJsFunction,
@@ -1098,8 +1094,8 @@ fn into_js_module() {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    #[derive(Clone, Trace, Finalize, JsData)]
-    struct ResultType(#[unsafe_ignore_trace] Rc<RefCell<JsValue>>);
+    #[derive(Clone, Trace, JsData)]
+    struct ResultType(#[boa_heap(ignore)] Rc<RefCell<HeapVal>>);
 
     let loader = Rc::new(MapModuleLoader::default());
     let mut context = Context::builder()
@@ -1111,7 +1107,7 @@ fn into_js_module() {
     let bar_count = Rc::new(RefCell::new(0));
     let dad_count = Rc::new(RefCell::new(0));
 
-    context.insert_data(ResultType(Rc::new(RefCell::new(JsValue::undefined()))));
+    context.insert_data(ResultType(Rc::new(RefCell::new(HeapVal::undefined()))));
 
     let module = unsafe {
         vec![
@@ -1157,7 +1153,7 @@ fn into_js_module() {
             (
                 js_string!("send"),
                 (move |value: JsValue, ContextData(result): ContextData<ResultType>| {
-                    *result.0.borrow_mut() = value;
+                    *result.0.borrow_mut() = HeapVal::from_js_value(value);
                 })
                 .into_js_function_copied(&mut context),
             ),
@@ -1194,14 +1190,18 @@ fn into_js_module() {
         promise_result.state()
     );
 
-    let result = context.get_data::<ResultType>().unwrap().0.borrow().clone();
+    let result = context
+        .get_data::<ResultType>()
+        .unwrap()
+        .0
+        .borrow()
+        .to_js_value();
 
     assert_eq!(*foo_count.borrow(), 2);
     assert_eq!(*bar_count.borrow(), 15);
     assert_eq!(*dad_count.borrow(), 24);
     assert_eq!(result.try_js_into(&mut context), Ok(1u32));
 }
-
 #[test]
 fn can_throw_exception() {
     use boa_engine::{
@@ -1247,7 +1247,6 @@ fn can_throw_exception() {
         Some(&js_string!("from javascript").into())
     );
 }
-
 #[test]
 fn test_module_request_attribute_sorting() {
     let request1 = ModuleRequest::new(

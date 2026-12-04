@@ -16,14 +16,14 @@ use boa_engine::object::FunctionObjectBuilder;
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::realm::Realm;
 use boa_engine::{
-    Context, Finalize, JsData, JsError, JsObject, JsResult, JsString, JsSymbol, JsValue,
-    NativeObject, Trace, boa_module, js_error, js_string, native_function::NativeFunction,
+    Context, JsData, JsError, JsObject, JsResult, JsString, JsSymbol, JsValue, NativeObject,
+    boa_module, js_error, js_string, native_function::NativeFunction,
 };
+use boa_heap::Trace;
 use either::Either;
 use http::{HeaderName, HeaderValue, Request as HttpRequest, Request};
 use std::cell::RefCell;
 use std::rc::Rc;
-
 pub mod headers;
 pub mod headers_iterator;
 pub mod request;
@@ -31,7 +31,6 @@ pub mod response;
 pub mod tests;
 
 mod fetchers;
-
 #[doc(inline)]
 pub use fetchers::*;
 
@@ -66,8 +65,8 @@ pub trait Fetcher: NativeObject {
 /// A reference counted pointer to a `Fetcher` implementation. This is so we can
 /// add this to the context, but we need to be able to keep an `Rc<>` structure
 /// to make API calls.
-#[derive(Debug, Trace, Finalize, JsData)]
-struct FetcherRc<T: Fetcher>(#[unsafe_ignore_trace] pub Rc<T>);
+#[derive(Debug, Trace, JsData)]
+struct FetcherRc<T: Fetcher>(#[boa_heap(ignore)] pub Rc<T>);
 
 impl<T: Fetcher> Clone for FetcherRc<T> {
     fn clone(&self) -> Self {

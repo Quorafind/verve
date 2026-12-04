@@ -29,7 +29,7 @@ use boa_engine::{
     object::builtins::{JsFunction, JsPromise},
     realm::Realm,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::native::{
     ClassSpec, arg, array, class, closure, coded_error, exports, function, get, hidden, js_text,
@@ -116,7 +116,7 @@ pub(crate) fn carry_callback(callback: JsValue, context: &mut Context) -> JsValu
 pub(crate) struct Hooks;
 
 /// The stores a reaction was registered under, kept on its job callback.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Registered(Vec<(HeapObj, HeapVal)>);
 
 impl HostHooks for Hooks {
@@ -446,7 +446,6 @@ fn bound(context: &mut Context, f: JsValue, this: JsValue) -> JsValue {
 }
 
 // ─── async_hooks engine ─────────────────────────────────────────────────────────────────────
-
 struct AsyncHookEntry {
     id: u32,
     enabled: bool,
@@ -455,7 +454,6 @@ struct AsyncHookEntry {
     after: Option<JsValue>,
     destroy: Option<JsValue>,
 }
-
 struct AsyncHooksState {
     next_async_id: Cell<u64>,
     next_hook_id: Cell<u32>,

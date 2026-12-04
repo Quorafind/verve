@@ -8,19 +8,18 @@ use boa_ast::Position;
 
 mod builder;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_string::JsString;
 pub(crate) use builder::SourceMapBuilder;
 
 use crate::SpannedSourceText;
-
 #[cfg(test)]
 mod tests;
 
 /// Source information.
-#[derive(Debug, Default, Clone, Finalize, Trace)]
+#[derive(Debug, Default, Clone, Trace)]
 // SAFETY: Nothing in Inner needs tracing, so this is safe.
-#[boa_gc(unsafe_empty_trace)]
+#[boa_heap(empty)]
 pub(crate) struct SourceInfo {
     inner: Rc<Inner>,
 }
@@ -63,7 +62,6 @@ impl SourceInfo {
         Rc::as_ptr(&self.inner).addr()
     }
 }
-
 #[derive(Debug, Default, Clone)]
 struct Inner {
     map: SourceMap,

@@ -23,12 +23,13 @@ use std::cell::Cell;
 
 use boa_engine::heap::{Heap, HeapBox, HeapObj, HeapRefCell, HeapVal};
 use boa_engine::{
-    Context, Finalize, JsData, JsError, JsObject, JsResult, JsString, JsSymbol, JsValue,
-    NativeFunction, Trace, js_string,
+    Context, JsData, JsError, JsObject, JsResult, JsString, JsSymbol, JsValue, NativeFunction,
+    js_string,
     native_function::NativeFunctionPointer,
     object::FunctionObjectBuilder,
     property::{Attribute, PropertyDescriptor},
 };
+use boa_heap::Trace;
 
 mod abort;
 mod hooks;
@@ -48,7 +49,7 @@ use crate::native::{arg, arg_text, closure, get, hidden, js_text, object, text_o
 
 /// One listener added to a target. Shared between the target's list and a dispatch going on,
 /// so one taken off mid-dispatch is not called after.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct Listener {
     kind: String,
     callback: HeapVal,
@@ -63,7 +64,7 @@ pub(crate) struct Listener {
 }
 
 /// What a target is, beyond its listeners.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) enum Kind {
     Plain,
     Signal {
@@ -99,8 +100,7 @@ pub(crate) enum Kind {
         held: Vec<HeapObj>,
     },
 }
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(crate) struct TargetData {
     /// The listeners, in the order they were added; the list a node's objects in other worlds
     /// share.
@@ -128,8 +128,7 @@ impl TargetData {
         }
     }
 }
-
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct EventState {
     kind: String,
     bubbles: bool,
@@ -152,18 +151,16 @@ struct EventState {
     /// What an event derived from `Event` adds: `detail`, `data`, `code`…
     fields: Vec<(String, HeapVal)>,
 }
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct EventData(HeapRefCell<EventState>);
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(crate) struct DomExceptionData {
     pub(crate) name: String,
     pub(crate) message: String,
 }
 
 /// The realm's own classes, held apart from the globals the host may replace.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct Dom {
     pub(crate) event_target: HeapObj,
     pub(crate) event: HeapObj,
@@ -197,14 +194,13 @@ pub(crate) fn dom(context: &mut Context) -> JsResult<HeapBox<Dom>> {
 /// What a web class's constructor does with the prototype the object is to have (the
 /// subclass's, under `extends`) and the arguments: makes the object.
 pub type Make = fn(&JsObject, &[JsValue], &mut Context) -> JsResult<JsObject>;
-
 #[derive(Clone, Copy)]
 struct MakeBox(Make, &'static str);
 
-impl Finalize for MakeBox {}
 // SAFETY: a function pointer and a static string hold no garbage-collected value.
-unsafe impl Trace for MakeBox {
-    boa_gc::empty_trace!();
+impl Trace for MakeBox {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// A class as the web has them: constructed only with `new`, made by `make` on the prototype
@@ -812,7 +808,7 @@ pub(crate) fn new_event_of(
 
 /// The window's own listeners, once a host made the global object a target; see
 /// [`install_window_target`].
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct WindowTarget(HeapObj);
 
 /// The object holding `this`'s listeners: `this` itself, or — for the global object, or no
@@ -1492,14 +1488,13 @@ impl FieldDefault {
         }
     }
 }
-
 #[derive(Clone, Copy)]
 struct FieldList(&'static [(&'static str, FieldDefault)]);
 
-impl Finalize for FieldList {}
 // SAFETY: static names and plain values hold no garbage-collected value.
-unsafe impl Trace for FieldList {
-    boa_gc::empty_trace!();
+impl Trace for FieldList {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// A field of an event made by one of the realm's event classes (`detail`, `clientX`…).
@@ -1531,7 +1526,6 @@ pub fn set_trusted(event: &JsValue, trusted: bool) -> JsResult<()> {
 pub fn default_prevented(event: &JsValue) -> JsResult<bool> {
     with_event(event, |state| state.canceled)
 }
-
 pub use worlds::{host_target_beside_in, host_target_in};
 
 /// The number a host target was made with, when `object` is one.

@@ -38,7 +38,7 @@ use crate::{
     string::StaticJsStrings,
 };
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use icu_calendar::{Iso, preferences::CalendarAlgorithm};
 use icu_datetime::{
     DateTimeFormatter, DateTimeFormatterPreferences,
@@ -60,10 +60,8 @@ use icu_time::{
 use timezone_provider::provider::TimeZoneId;
 
 mod options;
-
 #[cfg(all(test, feature = "intl_bundled"))]
 mod tests;
-
 #[derive(Debug, Clone)]
 pub(crate) enum FormatTimeZone {
     UtcOffset(UtcOffset),
@@ -78,9 +76,8 @@ impl FormatTimeZone {
         }
     }
 }
-
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_empty_trace)] // Safety: No traceable types
+#[derive(Debug, Clone, Trace)]
+#[boa_heap(empty)] // Safety: No traceable types
 #[allow(dead_code)]
 struct DateTimeFormatData {
     locale: Locale,
@@ -96,7 +93,7 @@ struct DateTimeFormatData {
 }
 
 /// JavaScript `Intl.DateTimeFormat` object.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub(crate) struct DateTimeFormat {
     data: DateTimeFormatData,
     bound_format: Option<HeapObj>,

@@ -1,12 +1,12 @@
 //! Implements a set type that preserves insertion order.
 
 use crate::{JsData, JsValue, builtins::map::ordered_map::MapKey, heap::HeapVal, object::JsObject};
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::{Trace, Visitor};
 use indexmap::IndexSet;
 use std::{cell::Cell, fmt::Debug, rc::Rc};
 
 /// A type wrapping `indexmap::IndexSet`
-#[derive(Default, Finalize, JsData)]
+#[derive(Default, JsData)]
 pub struct OrderedSet {
     inner: IndexSet<MapKey>,
     lock: Rc<Cell<u32>>,
@@ -25,14 +25,14 @@ impl Clone for OrderedSet {
     }
 }
 
-unsafe impl Trace for OrderedSet {
-    custom_trace!(this, mark, {
-        for v in &this.inner {
+impl Trace for OrderedSet {
+    fn trace(&self, visitor: &mut Visitor) {
+        for v in &self.inner {
             if let MapKey::Key(v) = v {
-                mark(v);
+                v.trace(visitor);
             }
         }
-    });
+    }
 }
 
 impl Debug for OrderedSet {

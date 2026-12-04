@@ -1,5 +1,7 @@
 // This example shows how to manipulate a Javascript array using Rust code.
 
+use std::{cell::RefCell, rc::Rc};
+
 use boa_engine::{
     Context, JsNativeError, JsResult, JsValue, js_string,
     native_function::NativeFunction,
@@ -9,7 +11,7 @@ use boa_engine::{
     },
     property::Attribute,
 };
-use boa_gc::{Gc, GcRefCell};
+use boa_heap::Trace;
 
 fn main() -> JsResult<()> {
     // We create a new `Context` to create a new Javascript executor.
@@ -91,8 +93,11 @@ fn main() -> JsResult<()> {
     );
 
     // forEach
+    #[derive(Clone, Trace)]
+    struct Sum(#[boa_heap(ignore)] Rc<RefCell<u8>>);
+
     let array = JsUint8Array::from_iter(vec![1, 2, 3, 4, 5], context)?;
-    let num_to_modify = Gc::new(GcRefCell::new(0u8));
+    let num_to_modify = Sum(Rc::new(RefCell::new(0u8)));
 
     let js_function = FunctionObjectBuilder::new(
         context.realm(),
@@ -105,17 +110,17 @@ fn main() -> JsResult<()> {
                     .to_uint8(inner_context)
                     .expect("error at number conversion");
 
-                *captures.borrow_mut() += element;
+                *captures.0.borrow_mut() += element;
                 Ok(JsValue::undefined())
             },
-            Gc::clone(&num_to_modify),
+            num_to_modify.clone(),
         ),
     )
     .build();
 
     let _unused = array.for_each(js_function, None, context);
 
-    let borrow = *num_to_modify.borrow();
+    let borrow = *num_to_modify.0.borrow();
     assert_eq!(borrow, 15u8);
 
     // includes

@@ -6,10 +6,9 @@ use boa_engine::object::builtins::{JsArrayBuffer, JsDataView, JsTypedArray, JsUi
 use boa_engine::realm::Realm;
 use boa_engine::value::TryFromJs;
 use boa_engine::{
-    Context, Finalize, JsData, JsResult, JsString, JsValue, Trace, boa_class, boa_module, js_error,
-    js_string,
+    Context, JsData, JsResult, JsString, JsValue, boa_class, boa_module, js_error, js_string,
 };
-
+use boa_heap::Trace;
 #[cfg(test)]
 mod tests;
 
@@ -51,7 +50,6 @@ const TEXT_DECODER_LABELS: &[(&str, Encoding)] = &[
     ("utf-16", Encoding::Utf16Le),
     ("utf-16le", Encoding::Utf16Le),
 ];
-
 #[inline]
 fn resolve_text_decoder_label(label: &str) -> Option<Encoding> {
     let label = label.trim_matches(['\u{0009}', '\u{000A}', '\u{000C}', '\u{000D}', '\u{0020}']);
@@ -67,14 +65,13 @@ fn resolve_text_decoder_label(label: &str) -> Option<Encoding> {
 /// a specific character encoding, like `utf-8`.
 ///
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/API/TextDecoder
-#[derive(Debug, Default, Clone, JsData, Trace, Finalize)]
+#[derive(Debug, Default, Copy, Clone, JsData, Trace)]
 pub struct TextDecoder {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     encoding: Encoding,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     ignore_bom: bool,
 }
-
 #[boa_class]
 impl TextDecoder {
     /// The [`TextDecoder()`][mdn] constructor returns a new `TextDecoder` object.
@@ -211,9 +208,8 @@ impl TextDecoder {
 /// The `TextEncoder`[mdn] class represents a UTF-8 encoder.
 ///
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/API/TextEncoder
-#[derive(Debug, Default, Clone, JsData, Trace, Finalize)]
+#[derive(Debug, Default, Copy, Clone, JsData, Trace)]
 pub struct TextEncoder;
-
 #[boa_class]
 impl TextEncoder {
     /// The [`TextEncoder()`][mdn] constructor returns a newly created `TextEncoder` object.
