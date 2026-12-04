@@ -533,3 +533,112 @@ fn explicit_heap_object_constructors_and_default_hooks_work() {
         .expect("FunctionObjectBuilder::build_in call succeeds");
     assert_eq!(result.as_i32(), Some(7));
 }
+
+#[test]
+fn heap_bridge_slots_implement_boa_heap_trace() {
+    use crate::heap::{HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakObj};
+
+    fn assert_boa_heap_trace<T: Trace>() {}
+
+    assert_boa_heap_trace::<HeapVal>();
+    assert_boa_heap_trace::<HeapObj>();
+    assert_boa_heap_trace::<HeapWeakObj>();
+    assert_boa_heap_trace::<HeapBox<u64>>();
+    assert_boa_heap_trace::<HeapWeakBox<u64>>();
+    assert_boa_heap_trace::<HeapRefCell<HeapVal>>();
+    assert_boa_heap_trace::<super::RootedBox<u64>>();
+}
+
+#[test]
+fn sparse_properties_and_job_callback_survive_move_all() {
+    use crate::job::{JobCallback, StoredJobCallback};
+    use crate::property::{PropertyDescriptorBuilder, PropertyKey};
+
+    let mut context = ContextBuilder::new()
+        .heap_options(HeapOptions {
+            zeal: GcZeal::Off,
+            move_all: true,
+            verify: true,
+        })
+        .build()
+        .expect("context build");
+
+    let target = JsObject::with_null_proto_in(context.heap_mut());
+    let payload = JsObject::with_null_proto_in(context.heap_mut());
+    payload
+        .set(js_string!("tag"), 42, false, &mut context)
+        .expect("set payload");
+    let getter = FunctionObjectBuilder::new(
+        context.vm.realm(),
+        NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::new(99))),
+    )
+    .build_in(&mut context.heap);
+
+    target.borrow_mut().properties_mut().insert_in(
+        &PropertyKey::from(0u32),
+        PropertyDescriptorBuilder::new()
+            .value(payload)
+            .writable(false)
+            .enumerable(true)
+            .configurable(true)
+            .build(),
+        context.heap_mut(),
+    );
+    target.borrow_mut().properties_mut().insert_in(
+        &PropertyKey::from(7u32),
+        PropertyDescriptorBuilder::new()
+            .get(getter.clone())
+            .enumerable(false)
+            .configurable(true)
+            .build(),
+        context.heap_mut(),
+    );
+
+    let cb_box = super::RootedBox::new_in(
+        StoredJobCallback::from_job_callback(JobCallback::new(getter, OrdinaryObject)),
+        context.heap_mut(),
+    );
+    context.collect_gc();
+    assert!(context.verify_heap().is_ok());
+
+    let p0 = target
+        .borrow()
+        .properties()
+        .get(&PropertyKey::from(0u32))
+        .expect("index 0");
+    assert_eq!(p0.writable(), Some(false));
+    let p0_obj = p0
+        .value()
+        .and_then(JsValue::as_object)
+        .expect("payload object");
+    assert_eq!(
+        p0_obj
+            .get(js_string!("tag"), &mut context)
+            .expect("tag")
+            .as_i32(),
+        Some(42)
+    );
+
+    let p7 = target
+        .borrow()
+        .properties()
+        .get(&PropertyKey::from(7u32))
+        .expect("index 7");
+    let getter_val = p7.get().and_then(JsValue::as_callable).expect("getter");
+    assert_eq!(
+        getter_val
+            .call(&JsValue::undefined(), &[], &mut context)
+            .expect("call")
+            .as_i32(),
+        Some(99)
+    );
+    assert_eq!(
+        cb_box
+            .callback()
+            .call(&JsValue::undefined(), &[], &mut context)
+            .expect("cb")
+            .as_i32(),
+        Some(99)
+    );
+    assert!(context.verify_heap().is_ok());
+}

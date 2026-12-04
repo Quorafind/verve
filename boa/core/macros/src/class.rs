@@ -411,10 +411,11 @@ impl Accessor {
         let getter = if let Some(getter) = self.getter.as_ref() {
             let body = getter.body.clone();
             quote! {
-                Some(
+                Some({
+                    let realm = builder.context().realm().clone();
                     boa_engine::NativeFunction::from_fn_ptr( #body )
-                        .to_js_function(builder.context().realm())
-                )
+                        .to_js_function_in(&realm, builder.context().heap_mut())
+                })
             }
         } else {
             quote! { None }
@@ -422,10 +423,11 @@ impl Accessor {
         let setter = if let Some(setter) = self.setter.as_ref() {
             let body = setter.body.clone();
             quote! {
-                Some(
+                Some({
+                    let realm = builder.context().realm().clone();
                     boa_engine::NativeFunction::from_fn_ptr( #body )
-                        .to_js_function(builder.context().realm())
-                )
+                        .to_js_function_in(&realm, builder.context().heap_mut())
+                })
             }
         } else {
             quote! { None }

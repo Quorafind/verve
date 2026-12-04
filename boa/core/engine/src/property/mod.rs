@@ -264,6 +264,17 @@ impl PropertyDescriptor {
         &self.kind
     }
 
+    /// Consumes this descriptor and returns its `(enumerable, configurable, kind)` parts.
+    #[inline]
+    #[must_use]
+    pub(crate) fn into_parts(mut self) -> (Option<bool>, Option<bool>, DescriptorKind) {
+        (
+            self.enumerable,
+            self.configurable,
+            std::mem::take(&mut self.kind),
+        )
+    }
+
     /// Creates a new [`PropertyDescriptorBuilder`].
     #[inline]
     #[must_use]

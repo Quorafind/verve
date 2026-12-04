@@ -508,8 +508,13 @@ dependencies = [
 name = "boa_heap"
 version = "0.22.0"
 dependencies = [
+ "arrayvec",
  "boa_jit_abi",
  "boa_macros",
+ "boa_string",
+ "either",
+ "icu_locale_core",
+ "thin-vec",
  "trybuild",
 ]
 

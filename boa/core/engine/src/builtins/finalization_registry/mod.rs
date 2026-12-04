@@ -15,7 +15,7 @@ use crate::{
     Context, JsArgs, JsData, JsObject, JsResult, JsSymbol, JsValue, JsVariant,
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     heap::{FinalizationToken, HeapVal, HeapWeakObj},
-    job::{Job, JobCallback, NativeAsyncJob},
+    job::{Job, JobCallback, NativeAsyncJob, StoredJobCallback},
     js_error, js_string,
     object::{JsFunction, WeakJsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
@@ -46,7 +46,7 @@ pub(crate) struct RegistryCell {
 pub(crate) struct FinalizationRegistry {
     registry_id: u64,
     realm: Realm,
-    callback: JobCallback,
+    callback: StoredJobCallback,
     #[unsafe_ignore_trace]
     _cleanup_notifier: async_channel::Sender<()>,
     #[unsafe_ignore_trace]
@@ -126,7 +126,9 @@ impl BuiltInConstructor for FinalizationRegistry {
         let realm = context.vm.frame().realm.clone();
 
         // 6. Set finalizationRegistry.[[CleanupCallback]] to HostMakeJobCallback(cleanupCallback).
-        let callback = context.host_hooks().make_job_callback(callback, context);
+        let callback = StoredJobCallback::from_job_callback(
+            context.host_hooks().make_job_callback(callback, context),
+        );
 
         // 7. Set finalizationRegistry.[[Cells]] to a new empty List.
         let cells = Vec::new();
@@ -362,8 +364,12 @@ impl FinalizationRegistry {
         // 2. Let callback be finalizationRegistry.[[CleanupCallback]].
         let callback = std::mem::replace(
             &mut obj.borrow_mut().data_mut().callback,
-            JobCallback::new(context.intrinsics().objects().throw_type_error(), ()),
-        );
+            StoredJobCallback::from_job_callback(JobCallback::new(
+                context.intrinsics().objects().throw_type_error(),
+                (),
+            )),
+        )
+        .into_job_callback();
 
         let mut i = 0;
         let result = loop {
@@ -392,7 +398,7 @@ impl FinalizationRegistry {
             }
         };
 
-        obj.borrow_mut().data_mut().callback = callback;
+        obj.borrow_mut().data_mut().callback = StoredJobCallback::from_job_callback(callback);
 
         // 4. Return unused.
         result
