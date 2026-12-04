@@ -1,6 +1,6 @@
 [package]
 name = "boa_mir"
-description = "SSA mid-level IR, verifier, passes, and lowering for Boa JIT v2 optimizing tier."
+description = "SSA mid-level IR, verifier, passes, and Cranelift lowering for Boa JIT v2 optimizing tier."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -11,6 +11,14 @@ rust-version.workspace = true
 [dependencies]
 bitflags.workspace = true
 boa_jit_abi.workspace = true
+# Cranelift backend for lowering MIR to native machine code (matches boa_engine version).
+cranelift-codegen = { version = "~0.135.7", default-features = false, features = ["std", "host-arch"] }
+cranelift-frontend = { version = "~0.135.7", default-features = false, features = ["std"] }
+cranelift-native = { version = "~0.135.7", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# Executable page mapping for end-to-end execution tests of lowered MIR functions.
+region = "3.0.2"
 
 [lints]
 workspace = true

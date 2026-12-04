@@ -1,0 +1,342 @@
+//! Lowering of scalar MIR operations: constants, conversions, arithmetic, comparisons, and intrinsics.
+
+use boa_jit_abi::{
+    CANONICAL_NAN, HOLE_BITS, INT32_TAG, NULL_BITS, OBJECT_TAG, POINTER_MASK, RuntimeFn,
+    STRING_TAG, TAG_MASK, UNDEFINED_BITS,
+};
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::immediates::Ieee64;
+use cranelift_codegen::ir::types::{F64, I8, I32, I64};
+use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Value};
+
+use crate::index::{FsId, InstId, ValueId};
+use crate::ir::{BitOp, ConstVal, DeoptReason, FloatCmp, IntCmp, IntrinsicOp, OnOverflow, Op};
+
+use super::{LowerError, Lowerer, ValRes};
+
+/// Byte offset of `ArrayObject::length` (`u32`) after the 4-word `ObjectHeader`.
+const ARRAY_LENGTH_OFFSET: i32 = 32;
+/// Byte offset of a string cell's `length` (`u32`) after its 1-word header.
+const STRING_LENGTH_OFFSET: i32 = 8;
+
+#[derive(Clone, Copy)]
+enum I32Bin {
+    Add,
+    Sub,
+    Mul,
+}
+
+#[derive(Clone, Copy)]
+enum F64Bin {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Clone, Copy)]
+enum ConvKind {
+    UnboxI32,
+    BoxI32,
+    I32ToF64,
+}
+
+impl Lowerer<'_, '_> {
+    pub(super) fn lower_inst(&mut self, iid: InstId) -> Result<(), LowerError> {
+        let inst = &self.func.insts[iid];
+        let fs = inst.fs;
+        let out = match &inst.op {
+            Op::Const(c) => Some(self.lower_const(*c)?),
+            Op::Param(i) => Some(self.load_t(I64, self.args_ptr, i32::from(*i) * 8)),
+            Op::LoadFrameReg(r) => Some(self.load_t(I64, self.args_ptr, i32::from(r.raw()) * 8)),
+            Op::GuardShape(o, s) => self.lower_guard_shape(*o, *s, req_fs(fs)?)?,
+            Op::GuardInt32(v) => self.lower_guard_tag(*v, INT32_TAG, req_fs(fs)?)?,
+            Op::GuardNumber(v) => self.lower_guard_number(*v, req_fs(fs)?)?,
+            Op::GuardString(v) => self.lower_guard_tag(*v, STRING_TAG, req_fs(fs)?)?,
+            Op::GuardObject(v) => self.lower_guard_tag(*v, OBJECT_TAG, req_fs(fs)?)?,
+            Op::GuardBounds(i, l) => self.lower_guard_bounds(*i, *l, req_fs(fs)?)?,
+            Op::GuardNotHole(v) => self.lower_guard_not_hole(*v, req_fs(fs)?)?,
+            Op::GuardFunction(c, e) => self.lower_guard_function(*c, *e, req_fs(fs)?)?,
+            Op::GuardValidity(c) => self.lower_guard_validity(*c, req_fs(fs)?)?,
+            Op::GuardProtector(p) => self.lower_guard_protector(*p, req_fs(fs)?)?,
+            Op::UnboxInt32(v) => Some(self.lower_conv(*v, ConvKind::UnboxI32)?),
+            Op::UnboxFloat64(v) => Some(self.lower_unbox_f64(*v)?),
+            Op::BoxInt32(v) => Some(self.lower_conv(*v, ConvKind::BoxI32)?),
+            Op::BoxFloat64(v) => Some(self.lower_box_f64(*v)?),
+            Op::Int32ToFloat64(v) => Some(self.lower_conv(*v, ConvKind::I32ToF64)?),
+            Op::TruncateToInt32(v) => Some(self.lower_trunc_to_i32(*v)?),
+            Op::AddI32(a, b, o) => Some(self.lower_i32_bin(I32Bin::Add, *a, *b, *o, fs)?),
+            Op::SubI32(a, b, o) => Some(self.lower_i32_bin(I32Bin::Sub, *a, *b, *o, fs)?),
+            Op::MulI32(a, b, o) => Some(self.lower_i32_bin(I32Bin::Mul, *a, *b, *o, fs)?),
+            Op::DivI32(a, b, o) => Some(self.lower_i32_divmod(false, *a, *b, *o, fs)?),
+            Op::ModI32(a, b, o) => Some(self.lower_i32_divmod(true, *a, *b, *o, fs)?),
+            Op::BitOpI32(op, a, b) => Some(self.lower_bit_op(*op, *a, *b)?),
+            Op::AddF64(a, b) => Some(self.lower_f64_bin(F64Bin::Add, *a, *b)?),
+            Op::SubF64(a, b) => Some(self.lower_f64_bin(F64Bin::Sub, *a, *b)?),
+            Op::MulF64(a, b) => Some(self.lower_f64_bin(F64Bin::Mul, *a, *b)?),
+            Op::DivF64(a, b) => Some(self.lower_f64_bin(F64Bin::Div, *a, *b)?),
+            Op::CmpI32(op, a, b) => Some(self.lower_cmp_i32(*op, *a, *b)?),
+            Op::CmpF64(op, a, b) => Some(self.lower_cmp_f64(*op, *a, *b)?),
+            Op::CmpTaggedIdentity(a, b) => Some(self.lower_cmp_id(*a, *b)?),
+            Op::LoadField(o, k, off, r) => Some(self.lower_load_field(*o, *k, *off, *r)?),
+            Op::StoreField(o, k, off, v, wb) => self.lower_store_field(*o, *k, *off, *v, *wb)?,
+            Op::LoadElement(o, i) => Some(self.lower_load_element(*o, *i)?),
+            Op::StoreElement(o, i, v, wb) => self.lower_store_element(*o, *i, *v, *wb)?,
+            Op::LoadTypedElement(o, i, k) => Some(self.lower_load_typed_element(*o, *i, *k)?),
+            Op::StoreTypedElement(o, i, v, k) => self.lower_store_typed_element(*o, *i, *v, *k)?,
+            Op::Allocate(s, w) => Some(self.lower_allocate(*s, *w, req_fs(fs)?)?),
+            Op::CallJs(t, r, a) => Some(self.lower_call_js(*t, *r, a, req_fs(fs)?)?),
+            Op::CallRuntime(f, a) => Some(self.lower_call_runtime(*f, a, req_fs(fs)?)?),
+            Op::CallNative(b, r, a) => Some(self.lower_call_native(*b, *r, a, req_fs(fs)?)?),
+            Op::Intrinsic(op) => Some(self.lower_intrinsic(*op, fs)?),
+        };
+        if let (Some(vid), Some(val)) = (inst.result, out) {
+            self.bind_value(vid, val);
+        }
+        Ok(())
+    }
+
+    fn lower_const(&mut self, c: ConstVal) -> ValRes {
+        Ok(match c {
+            ConstVal::Undefined => self.iconst64(UNDEFINED_BITS),
+            ConstVal::Null => self.iconst64(NULL_BITS),
+            ConstVal::Hole => self.iconst64(HOLE_BITS),
+            ConstVal::Bool(b) => self.b.ins().iconst(I8, i64::from(b)),
+            ConstVal::Int32(n) => self.b.ins().iconst(I32, i64::from(n)),
+            ConstVal::Float64(bits) => self.b.ins().f64const(Ieee64::with_bits(bits)),
+            ConstVal::Word(w) => self.iconst64(w),
+            ConstVal::Heap(href) => self.load_heap_ref(href)?,
+            ConstVal::Raw(raw) => self.iconst64(raw.to_bits()),
+        })
+    }
+
+    fn lower_conv(&mut self, v: ValueId, kind: ConvKind) -> ValRes {
+        let x = self.clif_val(v)?;
+        Ok(match kind {
+            ConvKind::UnboxI32 => self.b.ins().ireduce(I32, x),
+            ConvKind::BoxI32 => {
+                let wide = self.b.ins().uextend(I64, x);
+                let tag = self.iconst64(INT32_TAG);
+                self.b.ins().bor(wide, tag)
+            }
+            ConvKind::I32ToF64 => self.b.ins().fcvt_from_sint(F64, x),
+        })
+    }
+
+    fn lower_unbox_f64(&mut self, v: ValueId) -> ValRes {
+        let raw = self.clif_val(v)?;
+        let (mask, int_tag) = (self.iconst64(TAG_MASK), self.iconst64(INT32_TAG));
+        let tag = self.b.ins().band(raw, mask);
+        let is_int = self.b.ins().icmp(IntCC::Equal, tag, int_tag);
+        let i32_val = self.b.ins().ireduce(I32, raw);
+        let from_int = self.b.ins().fcvt_from_sint(F64, i32_val);
+        let as_f64 = self.b.ins().bitcast(F64, MemFlagsData::new(), raw);
+        Ok(self.b.ins().select(is_int, from_int, as_f64))
+    }
+
+    fn lower_box_f64(&mut self, v: ValueId) -> ValRes {
+        let f = self.clif_val(v)?;
+        let raw = self.b.ins().bitcast(I64, MemFlagsData::new(), f);
+        let is_nan = self.b.ins().fcmp(FloatCC::Unordered, f, f);
+        let nan = self.iconst64(CANONICAL_NAN);
+        Ok(self.b.ins().select(is_nan, nan, raw))
+    }
+
+    fn lower_trunc_to_i32(&mut self, v: ValueId) -> ValRes {
+        let f = self.clif_val(v)?;
+        let (mag, inf) = (self.b.ins().fabs(f), self.b.ins().f64const(f64::INFINITY));
+        let is_finite = self.b.ins().fcmp(FloatCC::LessThan, mag, inf);
+        let wide = self.b.ins().fcvt_to_sint_sat(I64, f);
+        let (low, zero) = (self.b.ins().ireduce(I32, wide), self.b.ins().iconst(I32, 0));
+        Ok(self.b.ins().select(is_finite, low, zero))
+    }
+
+    fn lower_i32_bin(
+        &mut self,
+        kind: I32Bin,
+        a: ValueId,
+        b: ValueId,
+        overflow: OnOverflow,
+        fs: Option<FsId>,
+    ) -> ValRes {
+        let (x, y) = (self.clif_val(a)?, self.clif_val(b)?);
+        match overflow {
+            OnOverflow::Wrap => Ok(match kind {
+                I32Bin::Add => self.b.ins().iadd(x, y),
+                I32Bin::Sub => self.b.ins().isub(x, y),
+                I32Bin::Mul => self.b.ins().imul(x, y),
+            }),
+            OnOverflow::Deopt => {
+                let fs_id = req_fs(fs)?;
+                let (x64, y64) = (self.b.ins().sextend(I64, x), self.b.ins().sextend(I64, y));
+                let res64 = match kind {
+                    I32Bin::Add => self.b.ins().iadd(x64, y64),
+                    I32Bin::Sub => self.b.ins().isub(x64, y64),
+                    I32Bin::Mul => self.b.ins().imul(x64, y64),
+                };
+                let res32 = self.b.ins().ireduce(I32, res64);
+                let back64 = self.b.ins().sextend(I64, res32);
+                let ok = self.b.ins().icmp(IntCC::Equal, res64, back64);
+                self.emit_guard_check(ok, fs_id, DeoptReason::Overflow)?;
+                Ok(res32)
+            }
+        }
+    }
+
+    fn lower_i32_divmod(
+        &mut self,
+        is_rem: bool,
+        a: ValueId,
+        b: ValueId,
+        overflow: OnOverflow,
+        fs: Option<FsId>,
+    ) -> ValRes {
+        let (x, y) = (self.clif_val(a)?, self.clif_val(b)?);
+        let y_zero = self.b.ins().icmp_imm_s(IntCC::Equal, y, 0);
+        let x_min = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, x, i64::from(i32::MIN));
+        let y_neg1 = self.b.ins().icmp_imm_s(IntCC::Equal, y, -1);
+        let min_neg1 = self.b.ins().band(x_min, y_neg1);
+        let bad = self.b.ins().bor(y_zero, min_neg1);
+        match overflow {
+            OnOverflow::Deopt => {
+                let safe = self.b.ins().icmp_imm_s(IntCC::Equal, bad, 0);
+                self.emit_guard_check(safe, req_fs(fs)?, DeoptReason::DivisionByZero)?;
+                Ok(self.emit_sdiv_or_srem(is_rem, x, y))
+            }
+            OnOverflow::Wrap => {
+                let (div_bb, trap_bb, done_bb) = (
+                    self.b.create_block(),
+                    self.cold_block(),
+                    self.b.create_block(),
+                );
+                self.b.append_block_param(done_bb, I32);
+                self.b.ins().brif(bad, trap_bb, &[], div_bb, &[]);
+
+                self.b.switch_to_block(div_bb);
+                let res = self.emit_sdiv_or_srem(is_rem, x, y);
+                self.b.ins().jump(done_bb, &[BlockArg::Value(res)]);
+
+                self.b.switch_to_block(trap_bb);
+                let zero = self.b.ins().iconst(I32, 0);
+                let fb = if is_rem {
+                    zero
+                } else {
+                    let min_val = self.b.ins().iconst(I32, i64::from(i32::MIN));
+                    self.b.ins().select(min_neg1, min_val, zero)
+                };
+                self.b.ins().jump(done_bb, &[BlockArg::Value(fb)]);
+                self.b.switch_to_block(done_bb);
+                Ok(self.b.block_params(done_bb)[0])
+            }
+        }
+    }
+
+    fn emit_sdiv_or_srem(&mut self, is_rem: bool, x: Value, y: Value) -> Value {
+        if is_rem {
+            self.b.ins().srem(x, y)
+        } else {
+            self.b.ins().sdiv(x, y)
+        }
+    }
+
+    fn lower_f64_bin(&mut self, kind: F64Bin, a: ValueId, b: ValueId) -> ValRes {
+        let (x, y) = (self.clif_val(a)?, self.clif_val(b)?);
+        Ok(match kind {
+            F64Bin::Add => self.b.ins().fadd(x, y),
+            F64Bin::Sub => self.b.ins().fsub(x, y),
+            F64Bin::Mul => self.b.ins().fmul(x, y),
+            F64Bin::Div => self.b.ins().fdiv(x, y),
+        })
+    }
+
+    fn lower_bit_op(&mut self, op: BitOp, a: ValueId, b: ValueId) -> ValRes {
+        let (x, y) = (self.clif_val(a)?, self.clif_val(b)?);
+        Ok(match op {
+            BitOp::And => self.b.ins().band(x, y),
+            BitOp::Or => self.b.ins().bor(x, y),
+            BitOp::Xor => self.b.ins().bxor(x, y),
+            BitOp::Shl | BitOp::Shr | BitOp::Ushr => {
+                let amt = self.b.ins().band_imm_s(y, 31);
+                match op {
+                    BitOp::Shl => self.b.ins().ishl(x, amt),
+                    BitOp::Shr => self.b.ins().sshr(x, amt),
+                    BitOp::Ushr => self.b.ins().ushr(x, amt),
+                    BitOp::And | BitOp::Or | BitOp::Xor => unreachable!(),
+                }
+            }
+        })
+    }
+    fn lower_cmp_i32(&mut self, op: IntCmp, a: ValueId, b: ValueId) -> ValRes {
+        let (x, y) = (self.clif_val(a)?, self.clif_val(b)?);
+        let cc = match op {
+            IntCmp::Eq => IntCC::Equal,
+            IntCmp::Ne => IntCC::NotEqual,
+            IntCmp::Lt => IntCC::SignedLessThan,
+            IntCmp::Le => IntCC::SignedLessThanOrEqual,
+            IntCmp::Gt => IntCC::SignedGreaterThan,
+            IntCmp::Ge => IntCC::SignedGreaterThanOrEqual,
+            IntCmp::Ult => IntCC::UnsignedLessThan,
+            IntCmp::Ule => IntCC::UnsignedLessThanOrEqual,
+            IntCmp::Ugt => IntCC::UnsignedGreaterThan,
+            IntCmp::Uge => IntCC::UnsignedGreaterThanOrEqual,
+        };
+        Ok(self.b.ins().icmp(cc, x, y))
+    }
+    fn lower_cmp_f64(&mut self, op: FloatCmp, a: ValueId, b: ValueId) -> ValRes {
+        let (x, y) = (self.clif_val(a)?, self.clif_val(b)?);
+        let cc = match op {
+            FloatCmp::Eq => FloatCC::Equal,
+            FloatCmp::Ne => FloatCC::NotEqual,
+            FloatCmp::Lt => FloatCC::LessThan,
+            FloatCmp::Le => FloatCC::LessThanOrEqual,
+            FloatCmp::Gt => FloatCC::GreaterThan,
+            FloatCmp::Ge => FloatCC::GreaterThanOrEqual,
+        };
+        Ok(self.b.ins().fcmp(cc, x, y))
+    }
+    fn lower_cmp_id(&mut self, a: ValueId, b: ValueId) -> ValRes {
+        let (x, y) = (self.clif_val(a)?, self.clif_val(b)?);
+        Ok(self.b.ins().icmp(IntCC::Equal, x, y))
+    }
+    fn lower_intrinsic(&mut self, op: IntrinsicOp, fs: Option<FsId>) -> ValRes {
+        match op {
+            IntrinsicOp::MathAbsF64(v)
+            | IntrinsicOp::MathSqrtF64(v)
+            | IntrinsicOp::MathFloorF64(v) => {
+                let x = self.clif_val(v)?;
+                Ok(match op {
+                    IntrinsicOp::MathAbsF64(_) => self.b.ins().fabs(x),
+                    IntrinsicOp::MathSqrtF64(_) => self.b.ins().sqrt(x),
+                    IntrinsicOp::MathFloorF64(_) => self.b.ins().floor(x),
+                    IntrinsicOp::ArrayLength(_)
+                    | IntrinsicOp::StringLength(_)
+                    | IntrinsicOp::StringConcat(_, _) => unreachable!(),
+                })
+            }
+            IntrinsicOp::ArrayLength(o) => {
+                let ptr = self.untag_pointer(self.clif_val(o)?);
+                Ok(self.load_t(I32, ptr, ARRAY_LENGTH_OFFSET))
+            }
+            IntrinsicOp::StringLength(s) => {
+                let ptr = self.untag_pointer(self.clif_val(s)?);
+                Ok(self.load_t(I32, ptr, STRING_LENGTH_OFFSET))
+            }
+            IntrinsicOp::StringConcat(a, b) => {
+                self.lower_call_runtime(RuntimeFn::AddGeneric, &[a, b], req_fs(fs)?)
+            }
+        }
+    }
+    pub(super) fn untag_pointer(&mut self, tagged: Value) -> Value {
+        let mask = self.iconst64(POINTER_MASK);
+        self.b.ins().band(tagged, mask)
+    }
+}
+
+fn req_fs(fs: Option<FsId>) -> Result<FsId, LowerError> {
+    fs.ok_or_else(|| {
+        LowerError::Cranelift("instruction is missing required frame state".to_owned())
+    })
+}

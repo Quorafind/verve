@@ -6,6 +6,8 @@ pub mod builder;
 pub mod effects;
 pub mod index;
 pub mod ir;
+pub mod lower;
+pub mod pass;
 pub mod print;
 pub mod snapshot;
 #[cfg(test)]
