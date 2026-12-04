@@ -2,11 +2,11 @@ use arrayvec::ArrayVec;
 use itertools::Itertools;
 use std::{cell::Cell, fmt};
 
-use boa_gc::GcRefCell;
 use boa_macros::{Finalize, Trace};
 
 use crate::{
     JsString, JsValue,
+    heap::HeapRefCell,
     object::{
         PropertyMap,
         shape::{
@@ -98,7 +98,7 @@ pub(crate) struct InlineCache {
     pub(crate) name: JsString,
 
     /// Multiple cached shape-to-slot entries.
-    pub(crate) entries: GcRefCell<ArrayVec<CacheEntry, PIC_CAPACITY>>,
+    pub(crate) entries: HeapRefCell<ArrayVec<CacheEntry, PIC_CAPACITY>>,
 
     /// Whether this access site has seen too many shapes and should no longer be cached.
     #[unsafe_ignore_trace]
@@ -127,7 +127,7 @@ impl InlineCache {
     pub(crate) fn new(name: JsString) -> Self {
         Self {
             name,
-            entries: GcRefCell::new(ArrayVec::new()),
+            entries: HeapRefCell::new(ArrayVec::new()),
             megamorphic: Cell::new(false),
             adds: AddCache::default(),
         }

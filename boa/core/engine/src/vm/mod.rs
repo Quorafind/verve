@@ -839,7 +839,7 @@ impl Context {
 
         // Only print a functions compiled output if it has not been printed already
         if !frame.code_block.traced.get() {
-            println!("{}", frame.code_block);
+            println!("{}", frame.code_block());
             frame.code_block.traced.set(true);
         }
         println!(

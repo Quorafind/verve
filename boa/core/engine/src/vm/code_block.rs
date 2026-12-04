@@ -9,11 +9,12 @@ use crate::{
         function::{OrdinaryFunction, ThisMode},
     },
     bytecompiler::PendingFunction,
+    heap::{HeapBox, HeapRefCell},
     object::JsObject,
 };
 use bitflags::bitflags;
 use boa_ast::scope::{BindingLocator, Scope};
-use boa_gc::{Finalize, Gc, GcRefCell, Trace, empty_trace};
+use boa_gc::{Finalize, Gc, Trace, empty_trace};
 use boa_interner::Interner;
 use itertools::Itertools;
 use std::{cell::Cell, fmt::Display, fmt::Write as _};
@@ -195,7 +196,7 @@ pub(crate) struct LazyCode {
     // `Gc`.
     #[unsafe_ignore_trace]
     pending: std::cell::RefCell<Option<Pending>>,
-    compiled: GcRefCell<Option<Gc<CodeBlock>>>,
+    compiled: HeapRefCell<Option<HeapBox<CodeBlock>>>,
 }
 
 /// Where a pending function's code comes from.
@@ -211,7 +212,7 @@ impl LazyCode {
     pub(crate) fn new(pending: PendingFunction) -> Self {
         Self {
             pending: std::cell::RefCell::new(Some(Pending::Ast(Box::new(pending)))),
-            compiled: GcRefCell::new(None),
+            compiled: HeapRefCell::new(None),
         }
     }
 
@@ -222,13 +223,13 @@ impl LazyCode {
     ) -> Self {
         Self {
             pending: std::cell::RefCell::new(Some(Pending::Cached(module, index))),
-            compiled: GcRefCell::new(None),
+            compiled: HeapRefCell::new(None),
         }
     }
 
     /// The compiled code, if the function has been compiled.
     pub(crate) fn get(&self) -> Option<Gc<CodeBlock>> {
-        self.compiled.borrow().clone()
+        self.compiled.borrow().as_ref().map(HeapBox::to_gc)
     }
 
     /// The compiled code, compiling it first if it is not yet. `eager` compiles the functions
@@ -267,7 +268,7 @@ impl LazyCode {
             stub.agrees_with(&code),
             "a lazily compiled function must be what its stub said it would be"
         );
-        *self.compiled.borrow_mut() = Some(code.clone());
+        *self.compiled.borrow_mut() = Some(HeapBox::from_gc(code.clone()));
         Ok(code)
     }
 }

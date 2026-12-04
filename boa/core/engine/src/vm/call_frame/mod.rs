@@ -14,6 +14,7 @@ use crate::{
     builtins::iterable::IteratorRecord,
     bytecompiler::Register,
     environments::EnvironmentStack,
+    heap::HeapBox,
     realm::Realm,
     vm::{CodeBlock, SourcePath},
 };
@@ -53,7 +54,7 @@ pub struct CallFrameLocation {
 #[derive(Debug, Finalize, Trace)]
 pub struct CallFrame {
     /// The code this frame runs. Lent by the callee for the frame of an ordinary function.
-    pub(crate) code_block: Lent<Gc<CodeBlock>>,
+    pub(crate) code_block: Lent<HeapBox<CodeBlock>>,
     pub(crate) pc: u32,
     /// The frame pointer, points to the start of this frame's data in the stack
     /// (i.e., the `this` value position).
@@ -89,6 +90,11 @@ pub struct CallFrame {
     pub(crate) flags: CallFrameFlags,
 }
 
+const _: () = {
+    assert!(size_of::<Lent<HeapBox<CodeBlock>>>() == size_of::<Lent<Gc<CodeBlock>>>());
+    assert!(align_of::<Lent<HeapBox<CodeBlock>>>() == align_of::<Lent<Gc<CodeBlock>>>());
+};
+
 impl Clone for CallFrame {
     /// A frame whose handles are all its own, lent ones counted.
     fn clone(&self) -> Self {
@@ -116,7 +122,7 @@ impl CallFrame {
     #[inline]
     #[must_use]
     pub fn code_block(&self) -> &Gc<CodeBlock> {
-        &self.code_block
+        self.code_block.as_gc()
     }
 
     /// Retrieves a tuple of `(`[`JsString`]`, `[`SourcePath`]`, `[`Position`]`)` to know the
@@ -169,8 +175,8 @@ impl CallFrame {
         environments: EnvironmentStack,
         realm: Realm,
     ) -> Self {
-        Self::with_handles(
-            Lent::owned(code_block),
+        Self::with_boxed_handles(
+            Lent::owned(HeapBox::from_gc(code_block)),
             Lent::owned(active_runnable),
             Lent::owned(environments),
             Lent::owned(realm),
@@ -178,8 +184,26 @@ impl CallFrame {
     }
 
     /// Creates a new `CallFrame` from handles that may be lent by the callee.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "keeps `FunctionParts` signature unchanged while wrapping into `HeapBox`"
+    )]
     pub(crate) fn with_handles(
         code_block: Lent<Gc<CodeBlock>>,
+        active_runnable: Lent<Option<ActiveRunnable>>,
+        environments: Lent<EnvironmentStack>,
+        realm: Lent<Realm>,
+    ) -> Self {
+        Self::with_boxed_handles(
+            Lent::owned(HeapBox::from_gc((*code_block).clone())),
+            active_runnable,
+            environments,
+            realm,
+        )
+    }
+
+    fn with_boxed_handles(
+        code_block: Lent<HeapBox<CodeBlock>>,
         active_runnable: Lent<Option<ActiveRunnable>>,
         environments: Lent<EnvironmentStack>,
         realm: Lent<Realm>,
