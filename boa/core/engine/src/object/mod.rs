@@ -29,6 +29,7 @@ use std::{
 mod tests;
 
 pub(crate) mod cell;
+pub(crate) mod elements;
 pub(crate) mod guard;
 pub(crate) mod header;
 pub(crate) mod internal_methods;

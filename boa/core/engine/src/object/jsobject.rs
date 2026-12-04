@@ -7,8 +7,10 @@ use super::cell::cell_try_downcast_mut as raw_cell_try_downcast_mut;
 use super::{
     JsPrototype, NativeObject, ObjectGuard, ObjectGuardMut, PrivateName,
     cell::{
-        alloc_native_cell_in, alloc_ordinary_cell_in, cell_downcast_mut as raw_cell_downcast_mut,
+        alloc_array_cell_in, alloc_native_cell_in, alloc_ordinary_cell_in, cell_array_length,
+        cell_array_length_writable, cell_downcast_mut as raw_cell_downcast_mut,
         cell_downcast_ref as raw_cell_downcast_ref, cell_header, cell_is as raw_cell_is,
+        cell_is_array as raw_cell_is_array, cell_set_array_length, cell_set_array_length_writable,
         cell_try_downcast_ref as raw_cell_try_downcast_ref, cell_type_name,
         cell_vtable as raw_cell_vtable,
     },
@@ -19,7 +21,7 @@ use super::{
 use crate::{
     Context, JsData, JsResult, JsString, JsSymbol, JsValue,
     builtins::{
-        array::ARRAY_EXOTIC_INTERNAL_METHODS,
+        Array,
         array_buffer::{ArrayBuffer, BufferObject, SharedArrayBuffer},
         object::OrdinaryObject,
     },
@@ -118,8 +120,8 @@ pub(crate) fn fallback_heap_allocated_bytes() -> usize {
     FALLBACK_HEAP.with(|heap| heap.borrow().stats().allocated_bytes)
 }
 
-/// Allocates either a 64B `OrdinaryObjectCell` (when `T == OrdinaryObject`) or a 56B
-/// non-generic `NativeObjectCell` in `heap` and returns a rooted [`JsObject<T>`].
+/// Allocates a 64B `OrdinaryObjectCell` (`T == OrdinaryObject`), a 40B `ArrayObjectCell`
+/// (`T == Array`), or a 56B non-generic `NativeObjectCell` in `heap`.
 fn alloc_object_in<T: NativeObject>(
     shape: CellPtr,
     flags: ObjectFlags,
@@ -128,6 +130,8 @@ fn alloc_object_in<T: NativeObject>(
 ) -> JsObject<T> {
     let cell = if TypeId::of::<T>() == TypeId::of::<OrdinaryObject>() {
         alloc_ordinary_cell_in(shape, flags, heap)
+    } else if TypeId::of::<T>() == TypeId::of::<Array>() {
+        alloc_array_cell_in(shape, flags, 0, heap)
     } else {
         let vtable = data.internal_methods();
         alloc_native_cell_in(shape, flags, vtable, data, heap)
@@ -531,7 +535,33 @@ impl JsObject {
     #[must_use]
     #[track_caller]
     pub fn is_array(&self) -> bool {
-        std::ptr::eq(self.vtable(), &raw const ARRAY_EXOTIC_INTERNAL_METHODS)
+        raw_cell_is_array(self.cell_ptr())
+    }
+
+    /// Reads the inline `u32` `length` field of an [`ArrayObjectCell`](super::cell::ArrayObjectCell).
+    #[inline]
+    #[must_use]
+    pub(crate) fn array_length(&self) -> u32 {
+        cell_array_length(self.cell_ptr())
+    }
+
+    /// Sets the inline `u32` `length` field of an [`ArrayObjectCell`](super::cell::ArrayObjectCell).
+    #[inline]
+    pub(crate) fn set_array_length(&self, len: u32) {
+        cell_set_array_length(self.cell_ptr(), len);
+    }
+
+    /// Returns whether the inline `length` property of an `ArrayObjectCell` is writable.
+    #[inline]
+    #[must_use]
+    pub(crate) fn array_length_writable(&self) -> bool {
+        cell_array_length_writable(self.cell_ptr())
+    }
+
+    /// Sets whether the inline `length` property of an `ArrayObjectCell` is writable.
+    #[inline]
+    pub(crate) fn set_array_length_writable(&self, writable: bool) {
+        cell_set_array_length_writable(self.cell_ptr(), writable);
     }
 
     /// The inner implementation of `deep_strict_equals`, which keeps a list of values we've
@@ -1275,6 +1305,8 @@ impl<T: NativeObject> JsObject<T> {
         let proto_ptr = prototype.as_ref().map(JsObject::cell_ptr);
         let shape = if TypeId::of::<T>() == TypeId::of::<OrdinaryObject>() {
             ShapeCell::unique_ordinary_in(proto_ptr, heap)
+        } else if TypeId::of::<T>() == TypeId::of::<Array>() {
+            ShapeCell::unique_array_in(proto_ptr, heap)
         } else {
             ShapeCell::unique_native_in(proto_ptr, heap)
         };
@@ -1556,7 +1588,7 @@ pub(crate) fn cell_is_constructor(cell: CellPtr) -> bool {
 
 #[inline]
 pub(crate) fn cell_is_array(cell: CellPtr) -> bool {
-    std::ptr::eq(cell_vtable(cell), &raw const ARRAY_EXOTIC_INTERNAL_METHODS)
+    raw_cell_is_array(cell)
 }
 
 #[inline]

@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use boa_heap::{Heap, Trace, Visitor};
 
-use crate::heap::HeapBox;
+use crate::heap::{HeapBox, RootedBox};
 
 /// Reference-counted wrapper that forwards GC tracing to its pointee.
 ///
@@ -124,6 +124,22 @@ impl<T: Trace + ?Sized + 'static> DeferredBox<T> {
             Self::Pending(Some(rc)) => rc,
             Self::Pending(None) => unreachable!("DeferredBox::materialize_in never leaves None"),
             Self::Heap(boxed) => boxed.as_ref().as_inner(),
+        }
+    }
+
+    /// Invokes `f` with the underlying `T` while rooting a materialized heap box across the call
+    /// and marking it dirty on return so interior-mutable writes trigger the generational barrier.
+    #[inline]
+    pub(crate) fn call_rooted<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        match self {
+            Self::Pending(Some(rc)) => f(rc),
+            Self::Pending(None) => unreachable!("DeferredBox::materialize_in never leaves None"),
+            Self::Heap(boxed) => {
+                let rooted = RootedBox::from_heap_box(boxed);
+                let result = f(rooted.as_inner());
+                rooted.mark_dirty();
+                result
+            }
         }
     }
 }

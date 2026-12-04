@@ -16,7 +16,11 @@ impl GetIterator {
     pub(crate) fn operation(value: RegisterOperand, context: &mut Context) -> JsResult<()> {
         let value = context.vm.get_register(value.into()).clone();
         let iterator = value.get_iterator(IteratorHint::Sync, context)?;
-        context.vm.frame_mut().iterators.push(iterator);
+        context
+            .vm
+            .frame_mut()
+            .iterators
+            .push(iterator.into_stored());
         Ok(())
     }
 }
@@ -39,7 +43,11 @@ impl GetAsyncIterator {
     pub(crate) fn operation(value: RegisterOperand, context: &mut Context) -> JsResult<()> {
         let value = context.vm.get_register(value.into()).clone();
         let iterator = value.get_iterator(IteratorHint::Async, context)?;
-        context.vm.frame_mut().iterators.push(iterator);
+        context
+            .vm
+            .frame_mut()
+            .iterators
+            .push(iterator.into_stored());
         Ok(())
     }
 }

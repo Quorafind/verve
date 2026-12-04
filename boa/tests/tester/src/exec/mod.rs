@@ -623,8 +623,9 @@ fn is_error_type(error: &JsError, target_type: ErrorType, context: &mut Context)
 /// Registers the print function in the context.
 fn register_print_fn(context: &mut Context, async_result: AsyncResult) {
     // We use `FunctionBuilder` to define a closure with additional captures.
+    let realm = context.realm().clone();
     let js_function = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         // SAFETY: `AsyncResult` has only non-traceable captures, making this safe.
         unsafe {
             NativeFunction::from_closure(move |_, args, context| {
@@ -651,7 +652,7 @@ fn register_print_fn(context: &mut Context, async_result: AsyncResult) {
     )
     .name("print")
     .length(1)
-    .build();
+    .build_in(context.heap_mut());
 
     context
         .register_global_property(

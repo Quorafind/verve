@@ -19,8 +19,9 @@ fn get_by_name<const LENGTH: bool>(
         if let Some(object) = object.as_object()
             && object.is_array()
         {
-            let value = object.borrow().properties().get_slot_value(0);
-            context.vm.set_register(dst.into(), value);
+            context
+                .vm
+                .set_register(dst.into(), JsValue::new(object.array_length()));
             return Ok(());
         } else if let Some(string) = object.as_string() {
             // NOTE: Since we’re using the prototype returned directly by `base_class()`,

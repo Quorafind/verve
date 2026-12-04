@@ -1675,14 +1675,11 @@ impl ObjectTemplates {
         let native_root = root_shape.native();
         let length_key: PropertyKey = js_string!("length").into();
 
-        let mut array = RootedTemplate::from_root(native_root);
-        array
-            .property(
-                length_key.clone(),
-                Attribute::WRITABLE | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
-                heap,
-            )
-            .set_prototype(&constructors.array().prototype(), heap);
+        let array = RootedTemplate::with_prototype(
+            root_shape.array(),
+            &constructors.array().prototype(),
+            heap,
+        );
 
         let number =
             RootedTemplate::with_prototype(native_root, &constructors.number().prototype(), heap);
@@ -1762,12 +1759,11 @@ impl ObjectTemplates {
         &self.ordinary_object
     }
 
-    /// Cached array object template.
+    /// Cached array object template (`ArrayObjectCell`, inline `"length"`).
     ///
     /// Transitions:
     ///
-    /// 1. `"length"`: (`WRITABLE`, `PERMANENT`,`NON_ENUMERABLE`)
-    /// 2. `__proto__`: `Array.prototype`
+    /// 1. `__proto__`: `Array.prototype`
     pub(crate) const fn array(&self) -> &ObjectTemplate {
         &self.array
     }

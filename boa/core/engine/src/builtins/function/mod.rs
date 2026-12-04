@@ -863,15 +863,14 @@ impl BuiltInFunctionObject {
             if len <= 8 {
                 let mut stack = [const { JsValue::undefined() }; 8];
                 crate::builtins::array::fast::copy_dense_into_slice(
-                    &borrowed.properties().borrow_indexed(),
+                    borrowed.properties(),
                     &mut stack[..len],
                 );
                 drop(borrowed);
                 return func.call(this_arg, &stack[..len], context);
             }
-            let arg_list = crate::builtins::array::fast::copy_dense_to_vec(
-                &borrowed.properties().borrow_indexed(),
-            );
+            let arg_list =
+                crate::builtins::array::fast::copy_dense_to_vec(borrowed.properties(), len);
             drop(borrowed);
             return func.call(this_arg, &arg_list, context);
         }

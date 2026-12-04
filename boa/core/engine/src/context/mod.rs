@@ -149,6 +149,9 @@ pub struct Context {
     /// Permanent `capacity = 0` singleton [`crate::object::slots::SlotArray`] cached per context.
     #[allow(dead_code)]
     pub(crate) empty_slot_array: crate::object::slots::SlotArray,
+    /// Permanent `capacity = 0` singleton [`crate::object::elements::Elements`] cached per context.
+    #[allow(dead_code)]
+    pub(crate) empty_elements: crate::object::elements::Elements,
 
     /// Whether a function's body is compiled when it is first called, not with the code that
     /// declares it (see [`Context::set_lazy_compile`]).
@@ -1399,6 +1402,7 @@ impl ContextBuilder {
 
         let root_shape = RootShape::new_in(&mut heap);
         let empty_slot_array = crate::object::slots::SlotArray::empty_in(&mut heap);
+        let empty_elements = crate::object::elements::Elements::empty_in(&mut heap);
 
         let host_hooks = self.host_hooks.unwrap_or(Rc::new(DefaultHooks));
         let clock = self.clock.unwrap_or_else(|| Rc::new(StdClock::new()));
@@ -1455,6 +1459,7 @@ impl ContextBuilder {
             heap_options,
             root_shape,
             empty_slot_array,
+            empty_elements,
             lazy_compile: lazy_compile_default(),
             parser_identifier: 0,
             can_block: self.can_block,

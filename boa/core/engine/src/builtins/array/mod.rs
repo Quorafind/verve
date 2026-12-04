@@ -10,7 +10,7 @@
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array
 
 use boa_heap::Trace;
-use thin_vec::ThinVec;
+use boa_jit_abi::{ElementsKind, ObjectFlags};
 
 use crate::{
     Context, JsArgs, JsExpect, JsResult, JsString,
@@ -19,12 +19,18 @@ use crate::{
     error::JsNativeError,
     js_string,
     object::{
-        CONSTRUCTOR, IndexedProperties, JsData, JsObject, ObjectGuardMut,
+        CONSTRUCTOR, JsData, JsObject, ObjectGuardMut,
+        cell::alloc_array_cell_in,
+        cell_to_js_object,
+        elements::make_holey,
+        guard::array_length_descriptor,
         internal_methods::{
             InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS_BASE,
-            get_prototype_from_constructor, ordinary_define_own_property,
-            ordinary_get_own_property,
+            get_prototype_from_constructor, is_compatible_property_descriptor,
+            ordinary_define_own_property, ordinary_delete, ordinary_get, ordinary_get_own_property,
+            ordinary_set, ordinary_try_get,
         },
+        shape::{slot::SlotAttributes, v2::ShapeCell},
     },
     property::{Attribute, PropertyDescriptor, PropertyKey, PropertyNameKind},
     realm::Realm,
@@ -64,7 +70,13 @@ pub(crate) struct Array;
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-array-exotic-objects
 pub(crate) static ARRAY_EXOTIC_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __get_own_property__: array_exotic_get_own_property,
     __define_own_property__: array_exotic_define_own_property,
+    __get__: array_exotic_get,
+    __try_get__: array_exotic_try_get,
+    __set__: array_exotic_set,
+    __delete__: array_exotic_delete,
+    __own_property_keys__: array_exotic_own_property_keys,
     ..ORDINARY_INTERNAL_METHODS_BASE
 };
 
@@ -117,11 +129,6 @@ impl IntrinsicObject for Array {
                 Some(get_species),
                 None,
                 Attribute::CONFIGURABLE,
-            )
-            .property(
-                StaticJsStrings::LENGTH,
-                0,
-                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::PERMANENT,
             )
             .method(Self::at, js_string!("at"), 1)
             .method(Self::concat, js_string!("concat"), 1)
@@ -195,7 +202,7 @@ impl BuiltInObject for Array {
 }
 
 impl BuiltInConstructor for Array {
-    const PROTOTYPE_STORAGE_SLOTS: usize = 41;
+    const PROTOTYPE_STORAGE_SLOTS: usize = 40;
     const CONSTRUCTOR_STORAGE_SLOTS: usize = 6;
 
     const CONSTRUCTOR_ARGUMENTS: usize = 1;
@@ -270,7 +277,23 @@ impl BuiltInConstructor for Array {
             debug_assert!(number_of_args >= 2);
 
             // b. Let array be ? ArrayCreate(numberOfArgs, proto).
-            let array = Self::array_create(number_of_args as u64, Some(prototype), context)?;
+            if context
+                .intrinsics()
+                .templates()
+                .array()
+                .has_prototype(&prototype)
+            {
+                return Ok(context
+                    .vm
+                    .realm()
+                    .intrinsics()
+                    .templates()
+                    .array()
+                    .create_array_from_values_in(args, &mut context.heap)
+                    .into());
+            }
+
+            let array = Self::array_create(0, Some(prototype), context)?;
 
             // c. Let k be 0.
             // d. Repeat, while k < numberOfArgs,
@@ -281,7 +304,9 @@ impl BuiltInConstructor for Array {
             array
                 .borrow_mut()
                 .properties_mut()
-                .override_indexed_properties_in(args.iter().cloned().collect(), &mut context.heap);
+                .override_indexed_properties_in(args, &mut context.heap);
+            let len = u32::try_from(number_of_args).expect("constructor args length fits in u32");
+            array.set_array_length(len);
 
             // e. Assert: The mathematical value of array's "length" property is numberOfArgs.
             // f. Return array.
@@ -291,22 +316,33 @@ impl BuiltInConstructor for Array {
 }
 
 impl Array {
-    /// Optimized helper function, that sets the length of the array.
+    /// Optimized helper function that sets the inline length of an array when writable and dense.
     fn set_length(o: &JsObject, len: u64, context: &mut Context) -> JsResult<()> {
-        if o.is_array() && len < (2u64.pow(32) - 1) {
-            let mut borrowed_object = o.borrow_mut();
-            if borrowed_object.shape().to_addr_usize()
-                == context
-                    .intrinsics()
-                    .templates()
-                    .array()
-                    .shape()
-                    .to_addr_usize()
-            {
-                // NOTE: The "length" property is the first element.
-                borrowed_object
+        if o.is_array()
+            && let Ok(new_len) = u32::try_from(len)
+            && o.array_length_writable()
+        {
+            let old_len = o.array_length();
+            if new_len == old_len {
+                return Ok(());
+            }
+            if new_len > old_len {
+                let mut borrowed = o.borrow_mut();
+                let kind = borrowed.properties().elements_kind();
+                if kind == ElementsKind::Empty || kind.is_packed() {
+                    borrowed
+                        .properties_mut()
+                        .transition_elements_kind_in(make_holey(kind), &mut context.heap);
+                }
+                drop(borrowed);
+                o.set_array_length(new_len);
+                return Ok(());
+            }
+            if !o.borrow().properties().is_dictionary_elements() {
+                o.borrow_mut()
                     .properties_mut()
-                    .set_slot_value(0, JsValue::new(len));
+                    .truncate_dense_in(new_len, &mut context.heap);
+                o.set_array_length(new_len);
                 return Ok(());
             }
         }
@@ -327,13 +363,18 @@ impl Array {
         context: &mut Context,
     ) -> JsResult<JsObject> {
         // 1. If length > 2^32 - 1, throw a RangeError exception.
-        if length > 2u64.pow(32) - 1 {
+        let Ok(len) = u32::try_from(length) else {
             return Err(JsNativeError::range()
                 .with_message("array exceeded max size")
                 .into());
-        }
+        };
+        let kind = if len == 0 {
+            ElementsKind::Empty
+        } else {
+            ElementsKind::HoleyInt32
+        };
 
-        // Fast path:
+        // Fast path: default `%Array.prototype%` without pre-allocating backing elements.
         if prototype.is_none() {
             return Ok(context
                 .vm
@@ -341,18 +382,12 @@ impl Array {
                 .intrinsics()
                 .templates()
                 .array()
-                .create_in(Array, vec![JsValue::new(length)], &mut context.heap));
+                .create_array_in(len, None, kind, &mut context.heap));
         }
 
-        // 7. Return A.
-        // 2. If proto is not present, set proto to %Array.prototype%.
-        // 3. Let A be ! MakeBasicObject(« [[Prototype]], [[Extensible]] »).
-        // 4. Set A.[[Prototype]] to proto.
-        // 5. Set A.[[DefineOwnProperty]] as specified in 10.4.2.1.
         let prototype =
             prototype.unwrap_or_else(|| context.intrinsics().constructors().array().prototype());
 
-        // Fast path:
         if context
             .intrinsics()
             .templates()
@@ -365,31 +400,22 @@ impl Array {
                 .intrinsics()
                 .templates()
                 .array()
-                .create_in(Array, vec![JsValue::new(length)], &mut context.heap));
+                .create_array_in(len, None, kind, &mut context.heap));
         }
 
-        let array = JsObject::from_proto_and_data_with_shared_shape_in(
-            &context.root_shape,
-            prototype,
-            Array,
+        let base_shape = context.root_shape.array().cell_ptr();
+        let with_proto = ShapeCell::transition_change_prototype_in(
+            base_shape,
+            Some(prototype.cell_ptr()),
             &mut context.heap,
-        )
-        .upcast();
-
-        // 6. Perform ! OrdinaryDefineOwnProperty(A, "length", PropertyDescriptor { [[Value]]: 𝔽(length), [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: false }).
-        ordinary_define_own_property(
-            &array,
-            &StaticJsStrings::LENGTH.into(),
-            PropertyDescriptor::builder()
-                .value(length)
-                .writable(true)
-                .enumerable(false)
-                .configurable(false)
-                .build(),
-            &mut InternalMethodPropertyContext::new(context),
-        )?;
-
-        Ok(array)
+        );
+        let shape = if kind == ElementsKind::Empty {
+            with_proto
+        } else {
+            ShapeCell::transition_elements_kind_in(with_proto, kind, &mut context.heap)
+        };
+        let cell = alloc_array_cell_in(shape, ObjectFlags::EMPTY, len, &mut context.heap);
+        Ok(cell_to_js_object(cell))
     }
 
     /// Utility for constructing `Array` objects from an iterator of `JsValue`s.
@@ -402,29 +428,14 @@ impl Array {
     where
         I: IntoIterator<Item = JsValue>,
     {
-        // 1. Assert: elements is a List whose elements are all ECMAScript language values.
-        // 2. Let array be ! ArrayCreate(0).
-        // 3. Let n be 0.
-        // 4. For each element e of elements, do
-        //     a. Perform ! CreateDataPropertyOrThrow(array, ! ToString(𝔽(n)), e).
-        //     b. Set n to n + 1.
-        // 5. Return array.
-        // NOTE: This deviates from the spec, but it should have the same behaviour.
-        let elements: ThinVec<_> = elements.into_iter().collect();
-        let length = elements.len();
-
+        let elements: Vec<JsValue> = elements.into_iter().collect();
         context
             .vm
             .realm()
             .intrinsics()
             .templates()
             .array()
-            .create_with_indexed_properties_in(
-                Array,
-                vec![JsValue::new(length)],
-                IndexedProperties::from_dense_js_value(elements),
-                &mut context.heap,
-            )
+            .create_array_from_values_in(&elements, &mut context.heap)
     }
 
     /// Utility function for concatenating array objects.
@@ -908,30 +919,28 @@ impl Array {
         Ok(len.into())
     }
 
-    /// Whether `Set` of an element of `o` at or below its count of elements can do no more than
-    /// write that element or append one, as `PropertyMap::set_dense_property` and
-    /// [`IndexedProperties::push_dense`] do: `o` is an array with this realm's array shape
-    /// (its one property a writable `length`, its prototype this realm's `Array.prototype`),
-    /// extensible, with dense elements; `Array.prototype` has no elements and this realm's
-    /// `Object.prototype` as its prototype, which has none either and a null prototype. Then
-    /// `Set` finds no element on the prototype chain, and defines one at the end. Returns `o`
-    /// borrowed, its length and its count of elements.
+    /// Checks whether `o` is a plain extensible `ArrayObjectCell` with writable `length`, no own
+    /// named properties, default `Array.prototype -> Object.prototype -> null` chain with no
+    /// indexed elements on either prototype, and non-dictionary elements storage.
     pub(crate) fn plain_dense_array<'a>(
         o: &'a JsObject,
         context: &Context,
-    ) -> Option<(ObjectGuardMut<'a>, f64, usize)> {
-        if !o.is_array() {
+    ) -> Option<(ObjectGuardMut<'a>, u32)> {
+        if !o.is_array() || !o.array_length_writable() {
             return None;
         }
         let intrinsics = context.intrinsics();
-        let array_shape = intrinsics.templates().array().shape().to_addr_usize();
+        let expected_array_proto = intrinsics.constructors().array().prototype();
         let object = o.try_borrow_mut().ok()?;
-        if !object.extensible() || object.shape().to_addr_usize() != array_shape {
+        let shape = object.shape();
+        if !object.extensible()
+            || shape.property_count() != 0
+            || shape.prototype_ptr() != Some(expected_array_proto.cell_ptr())
+            || shape.elements_kind() == ElementsKind::Dictionary
+        {
             return None;
         }
-        // The prototypes, as the shape has them.
-        let array_prototype = object.shape().prototype()?;
-        let object_prototype = array_prototype.try_borrow().ok()?.prototype()?;
+        let object_prototype = expected_array_proto.try_borrow().ok()?.prototype()?;
         if !JsObject::equals(
             &object_prototype,
             &intrinsics.constructors().object().prototype(),
@@ -939,52 +948,37 @@ impl Array {
         {
             return None;
         }
-        let no_elements = |object: &JsObject| {
-            object
-                .try_borrow()
-                .is_ok_and(|object| object.properties().indexed_properties_is_empty())
+        let no_elements = |obj: &JsObject| {
+            obj.try_borrow()
+                .is_ok_and(|obj| obj.properties().indexed_properties_is_empty())
         };
-        if !no_elements(&array_prototype) || !no_elements(&object_prototype) {
+        if !no_elements(&expected_array_proto) || !no_elements(&object_prototype) {
             return None;
         }
-        let properties = object.properties();
-        let len = properties.get_slot_value(0).as_number()?;
-        let elements = match &*properties.borrow_indexed() {
-            IndexedProperties::DenseI32(vec) => vec.len(),
-            IndexedProperties::DenseF64(vec) => vec.len(),
-            IndexedProperties::DenseElement(vec) => vec.len(),
-            IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
-                return None;
-            }
-        };
-        Some((object, len, elements))
+        Some((object, o.array_length()))
     }
 
-    /// `push` onto a [plain dense array](Self::plain_dense_array) whose length is its count of
-    /// elements: the steps append each value and then set `length`, as `set_length` sets it.
-    /// Returns the new length, or `None` to take the steps.
+    /// `push` onto a packed [plain dense array](Self::plain_dense_array).
     fn push_dense(o: &JsObject, args: &[JsValue], context: &mut Context) -> Option<u64> {
-        let (mut object, len, elements) = Self::plain_dense_array(o, context)?;
-        let new_len = elements as u64 + args.len() as u64;
-        // A length that is not an array index after the push takes the steps (which throw).
-        if len.to_bits() != (elements as f64).to_bits() || new_len >= u64::from(u32::MAX) {
+        let (mut object, len) = Self::plain_dense_array(o, context)?;
+        let kind = object.properties().elements_kind();
+        if kind != ElementsKind::Empty && !kind.is_packed() {
+            return None;
+        }
+        let new_len = u64::from(len) + args.len() as u64;
+        if new_len >= u64::from(u32::MAX) {
             return None;
         }
         let mut properties = object.properties_mut();
         for value in args {
-            if !properties.push_dense_in(value, &mut context.heap) {
-                return None;
-            }
+            let pushed = properties.push_dense_array_in(value, &mut context.heap);
+            debug_assert!(pushed, "packed plain array push must stay dense");
         }
-        // NOTE: The "length" property is the first element.
-        properties.set_slot_value(0, JsValue::new(new_len));
         Some(new_len)
     }
 
-    /// The loop of `fill` over `start..end` (within the length), on a
-    /// [plain dense array](Self::plain_dense_array) with no hole before `start`: each `Set`
-    /// writes an element or appends one, and `length` does not change. Returns `false`, having
-    /// changed nothing, to take the steps.
+    /// The loop of `fill` over `start..end` (within `length`) on a
+    /// [plain dense array](Self::plain_dense_array).
     fn fill_dense(
         o: &JsObject,
         start: u64,
@@ -992,22 +986,18 @@ impl Array {
         value: &JsValue,
         context: &mut Context,
     ) -> bool {
-        let Some((mut object, len, elements)) = Self::plain_dense_array(o, context) else {
+        let Some((mut object, len)) = Self::plain_dense_array(o, context) else {
             return false;
         };
-        if start > elements as u64 || end as f64 > len {
+        let (Ok(start_u32), Ok(end_u32)) = (u32::try_from(start), u32::try_from(end)) else {
+            return false;
+        };
+        if end_u32 > len {
             return false;
         }
-        let mut properties = object.properties_mut();
-        for index in start..end {
-            let done = if index < elements as u64 {
-                properties.set_dense_property(index as u32, value)
-            } else {
-                properties.push_dense_in(value, &mut context.heap)
-            };
-            debug_assert!(done, "dense elements stay dense");
-        }
-        true
+        object
+            .properties_mut()
+            .fill_dense_range_in(start_u32, end_u32, value, &mut context.heap)
     }
 
     /// `Array.prototype.pop()`
@@ -1068,19 +1058,11 @@ impl Array {
         // 1. Let O be ? ToObject(this value).
         let o = this.to_object(context)?;
         // 2. Let len be ? LengthOfArrayLike(O).
-        let (len, dense_shape) =
+        let (len, is_dense_array) =
             if let Some((_, elements)) = Self::plain_dense_array_like(&o, context) {
-                let shape = o.is_array().then(|| {
-                    context
-                        .intrinsics()
-                        .templates()
-                        .array()
-                        .shape()
-                        .to_addr_usize()
-                });
-                (elements as u64, shape)
+                (elements as u64, o.is_array())
             } else {
-                (o.length_of_array_like(context)?, None)
+                (o.length_of_array_like(context)?, false)
             };
         // 3. If IsCallable(callbackfn) is false, throw a TypeError exception.
         let callback = args.get_or_undefined(0).as_callable().ok_or_else(|| {
@@ -1094,9 +1076,13 @@ impl Array {
             // b. Let kPresent be ? HasProperty(O, Pk).
             // c. If kPresent is true, then
             // c.i. Let kValue be ? Get(O, Pk).
-            let k_value = match dense_shape.and_then(|shape| Self::dense_element_at(&o, k, shape)) {
-                Some(v) => Some(v),
-                None => o.try_get(k, context)?,
+            let k_value = if is_dense_array {
+                match Self::dense_element_at(&o, k) {
+                    Some(v) => Some(v),
+                    None => o.try_get(k, context)?,
+                }
+            } else {
+                o.try_get(k, context)?
             };
             if let Some(k_value) = k_value {
                 // ii. Perform ? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »).
@@ -1333,30 +1319,15 @@ impl Array {
             return Ok(JsValue::undefined());
         }
 
-        // Small optimization for arrays using dense properties
-        // TODO: this optimization could be generalized to many other objects with
-        // slot-based dense property maps.
-        if o.is_array() {
-            let shifted = o
+        // Fast path for packed arrays with writable length: shift elements left in place.
+        if o.is_array()
+            && let Ok(len_u32) = u32::try_from(len)
+            && let Some(first) = o
                 .borrow_mut()
                 .properties_mut()
-                .with_existing_indexed_mut(|indexed| match indexed {
-                    IndexedProperties::DenseI32(dense) if len <= dense.len() as u64 => {
-                        Some(JsValue::from(dense.remove(0)))
-                    }
-                    IndexedProperties::DenseF64(dense) if len <= dense.len() as u64 => {
-                        Some(JsValue::from(dense.remove(0)))
-                    }
-                    IndexedProperties::DenseElement(dense) if len <= dense.len() as u64 => {
-                        Some(dense.remove(0).into_js_value())
-                    }
-                    _ => None,
-                })
-                .flatten();
-            if let Some(v) = shifted {
-                Self::set_length(&o, len - 1, context)?;
-                return Ok(v);
-            }
+                .shift_dense_in(len_u32, &mut context.heap)
+        {
+            return Ok(first);
         }
 
         // 4. Let first be ? Get(O, "0").
@@ -3635,6 +3606,142 @@ pub(crate) fn find_via_predicate(
     Ok((JsValue::new(-1), JsValue::undefined()))
 }
 
+/// `[[GetOwnProperty]]` for array exotic objects: synthesizes inline `"length"` descriptor.
+#[allow(clippy::unnecessary_wraps)]
+fn array_exotic_get_own_property(
+    obj: &JsObject,
+    key: &PropertyKey,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<Option<PropertyDescriptor>> {
+    if matches!(key, PropertyKey::String(s) if *s == StaticJsStrings::LENGTH) {
+        context.slot().attributes |= SlotAttributes::NOT_CACHEABLE;
+        return Ok(Some(array_length_descriptor(obj.cell_ptr())));
+    }
+    ordinary_get_own_property(obj, key, context)
+}
+
+/// `[[Get]]` for array exotic objects: reads inline `"length"` and dense indices directly.
+fn array_exotic_get(
+    obj: &JsObject,
+    key: &PropertyKey,
+    receiver: JsValue,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<JsValue> {
+    match key {
+        PropertyKey::String(s) if *s == StaticJsStrings::LENGTH => {
+            context.slot().attributes |= SlotAttributes::NOT_CACHEABLE;
+            Ok(JsValue::new(obj.array_length()))
+        }
+        PropertyKey::Index(index) => {
+            if let Some(val) = obj.borrow().properties().get_dense_property(index.get()) {
+                return Ok(val);
+            }
+            ordinary_get(obj, key, receiver, context)
+        }
+        _ => ordinary_get(obj, key, receiver, context),
+    }
+}
+
+/// Combined `HasProperty` + `[[Get]]` for array exotic objects.
+fn array_exotic_try_get(
+    obj: &JsObject,
+    key: &PropertyKey,
+    receiver: JsValue,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<Option<JsValue>> {
+    match key {
+        PropertyKey::String(s) if *s == StaticJsStrings::LENGTH => {
+            context.slot().attributes |= SlotAttributes::NOT_CACHEABLE;
+            Ok(Some(JsValue::new(obj.array_length())))
+        }
+        PropertyKey::Index(index) => {
+            if let Some(val) = obj.borrow().properties().get_dense_property(index.get()) {
+                return Ok(Some(val));
+            }
+            ordinary_try_get(obj, key, receiver, context)
+        }
+        _ => ordinary_try_get(obj, key, receiver, context),
+    }
+}
+
+/// `[[Set]]` for array exotic objects.
+///
+/// When `receiver != obj` (e.g. `const sub = Object.create([1, 2]); sub.length = 99`), delegates
+/// to `OrdinarySet` so the parent array's inline `length` is never mutated.
+fn array_exotic_set(
+    obj: &JsObject,
+    key: PropertyKey,
+    value: JsValue,
+    receiver: JsValue,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<bool> {
+    let is_self_receiver = receiver
+        .as_object()
+        .is_some_and(|recv| JsObject::equals(obj, &recv));
+    match &key {
+        PropertyKey::String(s) if *s == StaticJsStrings::LENGTH => {
+            context.slot().attributes |= SlotAttributes::NOT_CACHEABLE;
+            if is_self_receiver {
+                if !obj.array_length_writable() {
+                    return Ok(false);
+                }
+                return array_set_length(
+                    obj,
+                    &PropertyDescriptor::builder().value(value).build(),
+                    context,
+                );
+            }
+            ordinary_set(obj, key, value, receiver, context)
+        }
+        PropertyKey::Index(index) if is_self_receiver => {
+            if obj.borrow_mut().properties_mut().set_dense_existing_in(
+                index.get(),
+                &value,
+                &mut context.heap,
+            ) {
+                return Ok(true);
+            }
+            ordinary_set(obj, key, value, receiver, context)
+        }
+        _ => ordinary_set(obj, key, value, receiver, context),
+    }
+}
+
+/// `[[Delete]]` for array exotic objects: `"length"` is non-configurable and always returns `false`.
+fn array_exotic_delete(
+    obj: &JsObject,
+    key: &PropertyKey,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<bool> {
+    if matches!(key, PropertyKey::String(s) if *s == StaticJsStrings::LENGTH) {
+        return Ok(false);
+    }
+    ordinary_delete(obj, key, context)
+}
+
+/// `[[OwnPropertyKeys]]` for array exotic objects: ascending indices, then `"length"`, then
+/// remaining string keys and symbol keys in creation order.
+#[allow(clippy::unnecessary_wraps)]
+fn array_exotic_own_property_keys(
+    obj: &JsObject,
+    _context: &mut Context,
+) -> JsResult<Vec<PropertyKey>> {
+    let mut keys = Vec::new();
+    let ordered_indexes = {
+        let borrowed = obj.borrow();
+        let props = borrowed.properties();
+        let mut indexes = props.index_property_keys_vec();
+        if props.is_dictionary_elements() {
+            indexes.sort_unstable();
+        }
+        indexes
+    };
+    keys.extend(ordered_indexes.into_iter().map(Into::into));
+    keys.push(StaticJsStrings::LENGTH.into());
+    keys.extend(obj.borrow().shape().keys());
+    Ok(keys)
+}
+
 /// Define an own property for an array exotic object.
 ///
 /// More information:
@@ -3647,103 +3754,97 @@ fn array_exotic_define_own_property(
     desc: PropertyDescriptor,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<bool> {
-    // 1. Assert: IsPropertyKey(P) is true.
     match key {
-        // 2. If P is "length", then
-        PropertyKey::String(s) if s == &StaticJsStrings::LENGTH => {
-            // a. Return ? ArraySetLength(A, Desc).
-
-            array_set_length(obj, desc, context)
+        PropertyKey::String(s) if *s == StaticJsStrings::LENGTH => {
+            context.slot().attributes |= SlotAttributes::NOT_CACHEABLE;
+            array_set_length(obj, &desc, context)
         }
-        // 3. Else if P is an array index, then
         PropertyKey::Index(index) => {
             let index = index.get();
-            let new_len = index + 1;
-
-            // Optimization: If the shape of the object is the array template shape,
-            // we know the position of the "length" property.
-            if u64::from(new_len) < (2u64.pow(32) - 1) {
-                let borrowed_object = obj.borrow();
-                if borrowed_object.shape().to_addr_usize()
-                    == context
-                        .intrinsics()
-                        .templates()
-                        .array()
-                        .shape()
-                        .to_addr_usize()
-                {
-                    let old_len = borrowed_object.properties().get_slot_value(0);
-                    drop(borrowed_object);
-                    let old_len = old_len.to_u32(context)?;
-                    if new_len >= old_len {
-                        if ordinary_define_own_property(obj, key, desc, context)? {
-                            obj.borrow_mut()
-                                .properties_mut()
-                                .set_slot_value(0, JsValue::new(new_len));
-                            return Ok(true);
-                        }
-                        return Ok(false);
-                    }
-                }
-            }
-
-            // a. Let oldLenDesc be OrdinaryGetOwnProperty(A, "length").
-            let old_len_desc =
-                ordinary_get_own_property(obj, &StaticJsStrings::LENGTH.into(), context)?
-                    .expect("the property descriptor must exist");
-
-            // b. Assert: ! IsDataDescriptor(oldLenDesc) is true.
-            debug_assert!(old_len_desc.is_data_descriptor());
-
-            // c. Assert: oldLenDesc.[[Configurable]] is false.
-            debug_assert!(!old_len_desc.expect_configurable());
-
-            // d. Let oldLen be oldLenDesc.[[Value]].
-            // e. Assert: oldLen is a non-negative integral Number.
-            // f. Let index be ! ToUint32(P).
-            let old_len = old_len_desc
-                .expect_value()
-                .to_u32(context)
-                .js_expect("this ToUint32 call must not fail")?;
-
-            // g. If index ≥ oldLen and oldLenDesc.[[Writable]] is false, return false.
-            if index >= old_len && !old_len_desc.expect_writable() {
+            let old_len = obj.array_length();
+            if index >= old_len && !obj.array_length_writable() {
                 return Ok(false);
             }
-
-            // h. Let succeeded be ! OrdinaryDefineOwnProperty(A, P, Desc).
             if ordinary_define_own_property(obj, key, desc, context)? {
-                // j. If index ≥ oldLen, then
                 if index >= old_len {
-                    // i. Set oldLenDesc.[[Value]] to index + 1𝔽.
-                    let old_len_desc = PropertyDescriptor::builder()
-                        .value(new_len)
-                        .maybe_writable(old_len_desc.writable())
-                        .maybe_enumerable(old_len_desc.enumerable())
-                        .maybe_configurable(old_len_desc.configurable());
-
-                    // ii. Set succeeded to OrdinaryDefineOwnProperty(A, "length", oldLenDesc).
-                    let succeeded = ordinary_define_own_property(
-                        obj,
-                        &StaticJsStrings::LENGTH.into(),
-                        old_len_desc.into(),
-                        context,
-                    )?;
-
-                    // iii. Assert: succeeded is true.
-                    debug_assert!(succeeded);
+                    obj.set_array_length(index + 1);
                 }
-
-                // k. Return true.
                 Ok(true)
             } else {
-                // i. If succeeded is false, return false.
                 Ok(false)
             }
         }
-        // 4. Return OrdinaryDefineOwnProperty(A, P, Desc).
         _ => ordinary_define_own_property(obj, key, desc, context),
     }
+}
+
+/// Deletes dictionary-mode array elements `>= new_len` in descending index order, rolling back
+/// inline `length` and persisting `new_writable` if any element is non-configurable.
+fn shrink_dictionary_array_elements(
+    obj: &JsObject,
+    new_len: u32,
+    new_writable: bool,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<bool> {
+    let ordered_keys = {
+        let mut keys: Vec<u32> = obj
+            .borrow()
+            .properties()
+            .index_property_keys_vec()
+            .into_iter()
+            .filter(|idx| *idx >= new_len && *idx < u32::MAX)
+            .collect();
+        keys.sort_unstable_by(|a, b| b.cmp(a));
+        keys
+    };
+    for index in ordered_keys {
+        if !obj.__delete__(&index.into(), context)? {
+            obj.set_array_length(index + 1);
+            if !new_writable {
+                obj.set_array_length_writable(false);
+            }
+            return Ok(false);
+        }
+    }
+    if !new_writable {
+        obj.set_array_length_writable(false);
+    }
+    Ok(true)
+}
+
+/// Applies `ArraySetLength` when `new_len >= old_len` (zero element pre-allocation).
+fn grow_or_keep_array_length(
+    obj: &JsObject,
+    old_len: u32,
+    new_len: u32,
+    desc: &PropertyDescriptor,
+    old_len_desc: PropertyDescriptor,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> bool {
+    let new_len_desc = PropertyDescriptor::builder()
+        .value(new_len)
+        .maybe_writable(desc.writable())
+        .maybe_enumerable(desc.enumerable())
+        .maybe_configurable(desc.configurable())
+        .build();
+    if !is_compatible_property_descriptor(obj.extensible(), new_len_desc, Some(old_len_desc)) {
+        return false;
+    }
+    if new_len > old_len {
+        let mut borrowed = obj.borrow_mut();
+        let cur_kind = borrowed.properties().elements_kind();
+        if cur_kind == ElementsKind::Empty || cur_kind.is_packed() {
+            borrowed
+                .properties_mut()
+                .transition_elements_kind_in(make_holey(cur_kind), &mut context.heap);
+        }
+        drop(borrowed);
+        obj.set_array_length(new_len);
+    }
+    if desc.writable() == Some(false) {
+        obj.set_array_length_writable(false);
+    }
+    true
 }
 
 /// Abstract operation `ArraySetLength ( A, Desc )`
@@ -3754,22 +3855,24 @@ fn array_exotic_define_own_property(
 /// [spec]: https://tc39.es/ecma262/#sec-arraysetlength
 fn array_set_length(
     obj: &JsObject,
-    desc: PropertyDescriptor,
+    desc: &PropertyDescriptor,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<bool> {
-    // 1. If Desc.[[Value]] is absent, then
+    // 1. If Desc.[[Value]] is absent, validate and apply directly to inline `"length"`.
     let Some(new_len_val) = desc.value() else {
-        // a. Return OrdinaryDefineOwnProperty(A, "length", Desc).
-        return ordinary_define_own_property(obj, &StaticJsStrings::LENGTH.into(), desc, context);
+        let current = array_length_descriptor(obj.cell_ptr());
+        if !is_compatible_property_descriptor(obj.extensible(), desc.clone(), Some(current)) {
+            return Ok(false);
+        }
+        if desc.writable() == Some(false) {
+            obj.set_array_length_writable(false);
+        }
+        return Ok(true);
     };
 
-    // 3. Let newLen be ? ToUint32(Desc.[[Value]]).
+    // 3-5. Convert and validate `newLen` (may invoke user `valueOf`/`toString`).
     let new_len = new_len_val.to_u32(context)?;
-
-    // 4. Let numberLen be ? ToNumber(Desc.[[Value]]).
     let number_len = new_len_val.to_number(context)?;
-
-    // 5. If SameValueZero(newLen, numberLen) is false, throw a RangeError exception.
     #[allow(clippy::float_cmp)]
     if f64::from(new_len) != number_len {
         return Err(JsNativeError::range()
@@ -3777,127 +3880,46 @@ fn array_set_length(
             .into());
     }
 
-    // 2. Let newLenDesc be a copy of Desc.
-    // 6. Set newLenDesc.[[Value]] to newLen.
-    let mut new_len_desc = PropertyDescriptor::builder()
+    // 6-11. Re-read inline `"length"` after conversions; grow/keep does not pre-allocate.
+    let old_len = obj.array_length();
+    let old_writable = obj.array_length_writable();
+    let old_len_desc = array_length_descriptor(obj.cell_ptr());
+    if new_len >= old_len {
+        return Ok(grow_or_keep_array_length(
+            obj,
+            old_len,
+            new_len,
+            desc,
+            old_len_desc,
+            context,
+        ));
+    }
+
+    // 12-16. Shrinking length.
+    if !old_writable {
+        return Ok(false);
+    }
+    let new_writable = desc.writable().unwrap_or(true);
+    let temp_desc = PropertyDescriptor::builder()
         .value(new_len)
-        .maybe_writable(desc.writable())
+        .writable(true)
         .maybe_enumerable(desc.enumerable())
-        .maybe_configurable(desc.configurable());
-
-    // 7. Let oldLenDesc be OrdinaryGetOwnProperty(A, "length").
-    let old_len_desc = ordinary_get_own_property(obj, &StaticJsStrings::LENGTH.into(), context)?
-        .expect("the property descriptor must exist");
-
-    // 8. Assert: ! IsDataDescriptor(oldLenDesc) is true.
-    debug_assert!(old_len_desc.is_data_descriptor());
-
-    // 9. Assert: oldLenDesc.[[Configurable]] is false.
-    debug_assert!(!old_len_desc.expect_configurable());
-
-    // 10. Let oldLen be oldLenDesc.[[Value]].
-    let old_len = old_len_desc.expect_value();
-
-    // 11. If newLen ≥ oldLen, then
-    if new_len >= old_len.to_u32(context)? {
-        // a. Return OrdinaryDefineOwnProperty(A, "length", newLenDesc).
-        return ordinary_define_own_property(
-            obj,
-            &StaticJsStrings::LENGTH.into(),
-            new_len_desc.build(),
-            context,
-        );
-    }
-
-    // 12. If oldLenDesc.[[Writable]] is false, return false.
-    if !old_len_desc.expect_writable() {
+        .maybe_configurable(desc.configurable())
+        .build();
+    if !is_compatible_property_descriptor(obj.extensible(), temp_desc, Some(old_len_desc)) {
         return Ok(false);
     }
+    obj.set_array_length(new_len);
 
-    // 13. If newLenDesc.[[Writable]] is absent or has the value true, let newWritable be true.
-    let new_writable = if new_len_desc.inner().writable().unwrap_or(true) {
-        true
-    }
-    // 14. Else,
-    else {
-        // a. NOTE: Setting the [[Writable]] attribute to false is deferred in case any
-        // elements cannot be deleted.
-        // c. Set newLenDesc.[[Writable]] to true.
-        new_len_desc = new_len_desc.writable(true);
-
-        // b. Let newWritable be false.
-        false
-    };
-
-    // 15. Let succeeded be ! OrdinaryDefineOwnProperty(A, "length", newLenDesc).
-    // 16. If succeeded is false, return false.
-    if !ordinary_define_own_property(
-        obj,
-        &StaticJsStrings::LENGTH.into(),
-        new_len_desc.clone().build(),
-        context,
-    )
-    .js_expect("this OrdinaryDefineOwnProperty call must not fail")?
-    {
-        return Ok(false);
-    }
-
-    // 17. For each own property key P of A that is an array index, whose numeric value is
-    // greater than or equal to newLen, in descending numeric index order, do
-    let ordered_keys = {
-        let mut keys: Vec<_> = obj
-            .borrow()
-            .properties()
-            .index_property_keys_vec()
-            .into_iter()
-            .filter(|idx| new_len <= *idx && *idx < u32::MAX)
-            .collect();
-        keys.sort_unstable_by(|x, y| y.cmp(x));
-        keys
-    };
-
-    for index in ordered_keys {
-        // a. Let deleteSucceeded be ! A.[[Delete]](P).
-        // b. If deleteSucceeded is false, then
-        if !obj.__delete__(&index.into(), context)? {
-            // i. Set newLenDesc.[[Value]] to ! ToUint32(P) + 1𝔽.
-            new_len_desc = new_len_desc.value(index + 1);
-
-            // ii. If newWritable is false, set newLenDesc.[[Writable]] to false.
-            if !new_writable {
-                new_len_desc = new_len_desc.writable(false);
-            }
-
-            // iii. Perform ! OrdinaryDefineOwnProperty(A, "length", newLenDesc).
-            ordinary_define_own_property(
-                obj,
-                &StaticJsStrings::LENGTH.into(),
-                new_len_desc.build(),
-                context,
-            )
-            .js_expect("this OrdinaryDefineOwnProperty call must not fail")?;
-
-            // iv. Return false.
-            return Ok(false);
+    // 17-19. Truncate dense storage in O(delta) or delete dictionary keys descending.
+    if !obj.borrow().properties().is_dictionary_elements() {
+        obj.borrow_mut()
+            .properties_mut()
+            .truncate_dense_in(new_len, &mut context.heap);
+        if !new_writable {
+            obj.set_array_length_writable(false);
         }
+        return Ok(true);
     }
-
-    // 18. If newWritable is false, then
-    if !new_writable {
-        // a. Set succeeded to ! OrdinaryDefineOwnProperty(A, "length",
-        // PropertyDescriptor { [[Writable]]: false }).
-        let succeeded = ordinary_define_own_property(
-            obj,
-            &StaticJsStrings::LENGTH.into(),
-            PropertyDescriptor::builder().writable(false).build(),
-            context,
-        )
-        .js_expect("this OrdinaryDefineOwnProperty call must not fail")?;
-
-        // b. Assert: succeeded is true.
-        debug_assert!(succeeded);
-    }
-
-    // 19. Return true.
-    Ok(true)
+    shrink_dictionary_array_elements(obj, new_len, new_writable, context)
 }

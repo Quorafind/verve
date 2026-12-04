@@ -3,9 +3,19 @@ use std::cell::Cell;
 use boa_heap::Trace;
 
 use crate::{
-    builtins::iterable::IteratorRecord,
+    builtins::iterable::{IteratorRecord, StoredIteratorRecord},
     native_function::{CoroutineBranch, CoroutineState, NativeCoroutine},
 };
+
+enum ActiveDrop {
+    Dropping {
+        limit: Option<u64>,
+        iterated: IteratorRecord,
+    },
+    Yielding {
+        iterated: IteratorRecord,
+    },
+}
 
 /// [`Iterator.prototype.drop(limit)`][spec]
 ///
@@ -18,10 +28,10 @@ pub(crate) enum Drop {
     Completed,
     Dropping {
         limit: Option<u64>,
-        iterated: IteratorRecord,
+        iterated: StoredIteratorRecord,
     },
     Yielding {
-        iterated: IteratorRecord,
+        iterated: StoredIteratorRecord,
     },
 }
 
@@ -38,23 +48,25 @@ impl Drop {
             // a. Let remaining be integerLimit.
             // c. Repeat,
             |completion, state, context| {
-                let st = state.take();
-
-                match &st {
-                    Self::Completed => {}
-                    Self::Dropping { iterated, .. } | Self::Yielding { iterated } => {
+                let mut active = match state.take() {
+                    Self::Completed => return CoroutineState::Break(Ok(())),
+                    Self::Dropping { limit, iterated } => {
+                        let iterated = iterated.into_rooted();
                         // iv. IfAbruptCloseIterator(completion, iterated).
                         iterated.if_abrupt_close_iterator(completion, context)?;
+                        ActiveDrop::Dropping { limit, iterated }
                     }
-                }
-
-                state.set(st);
+                    Self::Yielding { iterated } => {
+                        let iterated = iterated.into_rooted();
+                        // iv. IfAbruptCloseIterator(completion, iterated).
+                        iterated.if_abrupt_close_iterator(completion, context)?;
+                        ActiveDrop::Yielding { iterated }
+                    }
+                };
 
                 loop {
-                    let st = state.take();
-                    match st {
-                        Self::Completed => return CoroutineState::Break(Ok(())),
-                        Self::Dropping {
+                    match active {
+                        ActiveDrop::Dropping {
                             limit: None,
                             mut iterated,
                         } => {
@@ -63,7 +75,7 @@ impl Drop {
                             while !iterated.step(context).branch()? {}
                             return CoroutineState::Break(Ok(()));
                         }
-                        Self::Dropping {
+                        ActiveDrop::Dropping {
                             limit: Some(mut limit),
                             mut iterated,
                         } => {
@@ -80,13 +92,15 @@ impl Drop {
                                 }
                             }
 
-                            state.set(Self::Yielding { iterated });
+                            active = ActiveDrop::Yielding { iterated };
                         }
-                        Self::Yielding { mut iterated } => {
+                        ActiveDrop::Yielding { mut iterated } => {
                             // i. Let value be ? IteratorStepValue(iterated).
                             return match iterated.step_value(context).branch()? {
                                 Some(value) => {
-                                    state.set(Self::Yielding { iterated });
+                                    state.set(Self::Yielding {
+                                        iterated: iterated.into_stored(),
+                                    });
                                     // iii. Let completion be Completion(Yield(value)).
                                     CoroutineState::Continue(value)
                                 }
@@ -97,7 +111,10 @@ impl Drop {
                     }
                 }
             },
-            Cell::new(Self::Dropping { limit, iterated }),
+            Cell::new(Self::Dropping {
+                limit,
+                iterated: iterated.into_stored(),
+            }),
         )
     }
 }

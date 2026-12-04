@@ -686,13 +686,9 @@ impl JsObject {
     pub(crate) fn length_of_array_like(&self, context: &mut Context) -> JsResult<u64> {
         // 1. Assert: Type(obj) is Object.
 
-        // NOTE: This is an optimization, most of the cases that `LengthOfArrayLike` will be called
-        //       is for arrays. The "length" property of an array is stored in the first index.
+        // Fast path: read the inline 32-bit `length` field on 40B `ArrayObjectCell`.
         if self.is_array() {
-            let len_val = self.borrow().properties().get_slot_value(0);
-            // NOTE: using `to_u32` instead of `to_length` is an optimization,
-            //       since arrays are limited to [0, 2^32 - 1] range.
-            return len_val.to_u32(context).map(u64::from);
+            return Ok(u64::from(self.array_length()));
         }
 
         // 2. Return ℝ(? ToLength(? Get(obj, "length"))).
@@ -1508,10 +1504,11 @@ impl JsValue {
         })?;
 
         if element_types.is_empty()
-            && let Some((borrowed, _)) = Array::plain_dense_array_like(&obj, context)
+            && let Some((borrowed, len)) = Array::plain_dense_array_like(&obj, context)
         {
             return Ok(crate::builtins::array::fast::copy_dense_to_vec(
-                &borrowed.properties().borrow_indexed(),
+                borrowed.properties(),
+                len,
             ));
         }
 

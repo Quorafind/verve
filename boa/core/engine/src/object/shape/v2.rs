@@ -24,7 +24,8 @@ use rustc_hash::FxHashMap;
 
 use crate::JsString;
 use crate::object::cell::{
-    DictProperties, NATIVE_INOBJECT_START_WORDS, NATIVE_OBJECT_CELL_KIND, ORDINARY_INOBJECT_SLOTS,
+    ARRAY_INOBJECT_START_WORDS, ARRAY_OBJECT_CELL_KIND, DictProperties,
+    NATIVE_INOBJECT_START_WORDS, NATIVE_OBJECT_CELL_KIND, ORDINARY_INOBJECT_SLOTS,
     ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND, cell_header,
 };
 use crate::object::{JsPrototype, cell_to_js_object};
@@ -222,7 +223,6 @@ impl DescriptorArrayData {
 enum TransitionKey {
     AddProperty(PropertyKey, SlotAttributes),
     ChangeAttributes(PropertyKey, SlotAttributes),
-    #[allow(dead_code)]
     ElementsKind(ElementsKind),
 }
 
@@ -650,6 +650,21 @@ impl ShapeCell {
     }
 
     #[must_use]
+    pub(crate) fn unique_array_in(prototype: Option<CellPtr>, heap: &mut Heap) -> CellPtr {
+        Self::unique_in(
+            &ARRAY_OBJECT_CELL_KIND,
+            InstanceType::Array,
+            ElementsKind::Empty,
+            ARRAY_INOBJECT_START_WORDS,
+            0,
+            prototype,
+            None,
+            0,
+            heap,
+        )
+    }
+
+    #[must_use]
     pub(crate) fn unique_native_in(prototype: Option<CellPtr>, heap: &mut Heap) -> CellPtr {
         Self::unique_in(
             &NATIVE_OBJECT_CELL_KIND,
@@ -676,6 +691,25 @@ impl ShapeCell {
         property_count: u32,
         heap: &mut Heap,
     ) -> CellPtr {
+        Self::clone_as_new_dictionary_with_kind_in(
+            old_shape,
+            override_proto,
+            dict_cell,
+            property_count,
+            None,
+            heap,
+        )
+    }
+
+    #[must_use]
+    fn clone_as_new_dictionary_with_kind_in(
+        old_shape: CellPtr,
+        override_proto: ProtoOverride,
+        dict_cell: Option<CellPtr>,
+        property_count: u32,
+        override_elements_kind: Option<ElementsKind>,
+        heap: &mut Heap,
+    ) -> CellPtr {
         let old_root = TempRoot::new(old_shape);
         let dict_root = dict_cell.map(TempRoot::new);
         // SAFETY: `old_shape` is live.
@@ -684,7 +718,7 @@ impl ShapeCell {
             (
                 old.instance_kind,
                 old.instance_type,
-                old.elements_kind,
+                override_elements_kind.unwrap_or(old.elements_kind),
                 old.inobject_start,
                 old.inobject_capacity.get(),
                 old.prototype.get(),
@@ -723,6 +757,12 @@ impl ShapeCell {
     #[must_use]
     pub(crate) fn is_shared(&self) -> bool {
         !self.is_dictionary()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_array_kind(&self) -> bool {
+        ptr::eq(self.instance_kind, &raw const ARRAY_OBJECT_CELL_KIND)
     }
 
     #[inline]
@@ -981,18 +1021,29 @@ impl ShapeCell {
     }
 
     #[must_use]
-    #[allow(dead_code)]
     pub(crate) fn transition_elements_kind_in(
         shape: CellPtr,
         elements_kind: ElementsKind,
         heap: &mut Heap,
     ) -> CellPtr {
-        let trans_key = TransitionKey::ElementsKind(elements_kind);
         // SAFETY: `shape` is a live `ShapeCell` and no GC occurs during lookup.
         let p = unsafe { Self::from_cell(shape) };
         if p.elements_kind == elements_kind {
             return shape;
         }
+        if p.is_dictionary() {
+            let dict = p.descriptors_ptr();
+            let count = p.property_count.get();
+            return Self::clone_as_new_dictionary_with_kind_in(
+                shape,
+                ProtoOverride::Keep,
+                dict,
+                count,
+                Some(elements_kind),
+                heap,
+            );
+        }
+        let trans_key = TransitionKey::ElementsKind(elements_kind);
         if let Some(hit) = p.lookup_property_transition(&trans_key) {
             return hit;
         }

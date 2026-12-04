@@ -1,6 +1,6 @@
 use boa_engine::{
     Context, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, js_string,
-    object::{IndexProperties, ObjectInitializer},
+    object::ObjectInitializer,
 };
 
 /// Returns objects pointer in memory.
@@ -34,13 +34,7 @@ fn indexed_storage_type(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsRes
             .into());
     };
 
-    let typ = match object.borrow().properties().index_properties() {
-        IndexProperties::DenseI32(_) => "DenseI32",
-        IndexProperties::DenseF64(_) => "DenseF64",
-        IndexProperties::DenseElement(_) => "DenseElement",
-        IndexProperties::SparseElement(_) => "SparseElement",
-        IndexProperties::SparseProperty(_) => "SparseProperty",
-    };
+    let typ = object.borrow().properties().elements_kind_name();
     Ok(js_string!(typ).into())
 }
 

@@ -149,7 +149,7 @@ impl IteratorConstructor {
                 .iterator_prototypes()
                 .wrap_for_valid_iterator(),
             WrapForValidIterator {
-                iterated: iterator_record,
+                iterated: iterator_record.into_stored(),
             },
             &mut context.heap,
         );

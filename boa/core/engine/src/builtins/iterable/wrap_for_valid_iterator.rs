@@ -19,7 +19,7 @@ use crate::{
 };
 use boa_heap::Trace;
 
-use super::IteratorRecord;
+use super::StoredIteratorRecord;
 
 /// The internal representation of a `WrapForValidIterator` object.
 ///
@@ -30,7 +30,7 @@ use super::IteratorRecord;
 #[derive(Debug, Trace, JsData)]
 pub(crate) struct WrapForValidIterator {
     /// `[[Iterated]]` — the iterator record this wrapper delegates to.
-    pub(crate) iterated: IteratorRecord,
+    pub(crate) iterated: StoredIteratorRecord,
 }
 
 impl IntrinsicObject for WrapForValidIterator {
@@ -68,15 +68,15 @@ impl WrapForValidIterator {
             JsNativeError::typ().with_message("WrapForValidIterator method called on non-object")
         })?;
 
-        let wrapper = object.downcast_mut::<Self>().ok_or_else(|| {
+        let wrapper = object.downcast_ref::<Self>().ok_or_else(|| {
             JsNativeError::typ()
                 .with_message("WrapForValidIterator method called on incompatible object")
         })?;
 
         // 3. Let iteratorRecord be O.[[Iterated]].
         // 4. Return ? Call(iteratorRecord.[[NextMethod]], iteratorRecord.[[Iterator]]).
-        let next_method = wrapper.iterated.next_method().clone();
-        let iterator = wrapper.iterated.iterator().clone();
+        let next_method = wrapper.iterated.next_method();
+        let iterator = wrapper.iterated.iterator();
         drop(wrapper);
 
         next_method.call(&iterator.into(), &[], context)
@@ -99,13 +99,13 @@ impl WrapForValidIterator {
             JsNativeError::typ().with_message("WrapForValidIterator method called on non-object")
         })?;
 
-        let wrapper = object.downcast_mut::<Self>().ok_or_else(|| {
+        let wrapper = object.downcast_ref::<Self>().ok_or_else(|| {
             JsNativeError::typ()
                 .with_message("WrapForValidIterator method called on incompatible object")
         })?;
 
         // 3. Let iterator be O.[[Iterated]].[[Iterator]].
-        let iterator = wrapper.iterated.iterator().clone();
+        let iterator = wrapper.iterated.iterator();
         drop(wrapper);
 
         // 4. Assert: iterator is an Object.

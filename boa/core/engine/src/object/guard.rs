@@ -12,21 +12,28 @@
 use core::any::{Any, TypeId};
 use core::fmt::{self, Debug};
 use core::marker::PhantomData;
-use core::ops::Deref;
 
 use boa_heap::{CellPtr, Heap, RawGlobalSlot, RawValue, mark_dirty_cell, raw_global_cell_ptr};
+use boa_jit_abi::ElementsKind;
 use thin_vec::ThinVec;
 
 use crate::JsValue;
-use crate::builtins::OrdinaryObject;
+use crate::builtins::{Array, OrdinaryObject};
 use crate::heap::{HeapVal, TracedValue};
 use crate::property::{PropertyDescriptor, PropertyKey};
+use crate::string::StaticJsStrings;
 
 use super::cell::{
-    AccessorPair, DictEntry, DictProperties, ElementsBox, cell_borrow_native_mut_typed,
-    cell_borrow_native_mut_unit, cell_borrow_native_typed, cell_borrow_native_unit,
-    cell_clear_inobject, cell_get_inobject, cell_header, cell_is_ordinary, cell_set_inobject,
-    cell_shape_ptr,
+    AccessorPair, DictEntry, DictProperties, cell_array_length, cell_array_length_writable,
+    cell_borrow_native_mut_typed, cell_borrow_native_mut_unit, cell_borrow_native_typed,
+    cell_borrow_native_unit, cell_clear_inobject, cell_get_inobject, cell_header, cell_is_array,
+    cell_is_ordinary, cell_set_array_length, cell_set_inobject, cell_shape_ptr,
+    cell_uses_header_borrow,
+};
+use super::elements::{
+    Elements, SPARSE_ELEMENTS_THRESHOLD, SparseElements, default_data_descriptor,
+    elements_kind_name, is_default_data_descriptor, join_elements_kind, make_holey,
+    next_elements_capacity, should_transition_to_dictionary, value_to_element_traced,
 };
 use super::shape::ShapeView;
 use super::shape::slot::{Slot, SlotAttributes};
@@ -36,8 +43,8 @@ use super::shape::v2::{
 };
 use super::slots::SlotArray;
 use super::{
-    BorrowError, BorrowMutError, ErasedObjectData, IndexedProperties, JsObject, JsPrototype,
-    NativeObject, Ref, RefMut, with_fallback_heap,
+    BorrowError, BorrowMutError, ErasedObjectData, JsObject, JsPrototype, NativeObject, Ref,
+    RefMut, with_fallback_heap,
 };
 
 /// Live object cell reference carried by [`ObjectGuard`] / [`ObjectGuardMut`].
@@ -114,36 +121,25 @@ impl PackedWriteVal {
     }
 }
 
-thread_local! {
-    static EMPTY_INDEXED: &'static IndexedProperties =
-        Box::leak(Box::new(IndexedProperties::DenseI32(ThinVec::new())));
-}
-
-/// Shared borrow over an object's [`IndexedProperties`], returning an empty sentinel when
-/// `ObjectHeader::elements` is `RawValue::NULL`.
-pub(crate) enum IndexedPropertiesRef<'a> {
-    Empty(&'static IndexedProperties),
-    Borrowed(Ref<'a, IndexedProperties>),
-}
-
-impl Deref for IndexedPropertiesRef<'_> {
-    type Target = IndexedProperties;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Empty(empty) => empty,
-            Self::Borrowed(r) => r,
-        }
-    }
+/// Builds the ECMAScript `"length"` property descriptor for an inline [`ArrayObjectCell`].
+#[inline]
+#[must_use]
+pub(crate) fn array_length_descriptor(cell: CellPtr) -> PropertyDescriptor {
+    PropertyDescriptor::builder()
+        .value(cell_array_length(cell))
+        .writable(cell_array_length_writable(cell))
+        .enumerable(false)
+        .configurable(false)
+        .build()
 }
 
 // ---- Shared borrow guard ----
 
 const ORDINARY_ZST: OrdinaryObject = OrdinaryObject;
+const ARRAY_ZST: Array = Array;
 
 enum BorrowToken<'a, T: NativeObject> {
-    Ordinary,
+    Header,
     NativeErased(#[allow(dead_code)] Ref<'a, ()>),
     NativeTyped(Ref<'a, T>),
 }
@@ -158,7 +154,7 @@ pub struct ObjectGuard<'a, T: NativeObject = ErasedObjectData> {
 impl<T: NativeObject> Drop for ObjectGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        if matches!(self.token, BorrowToken::Ordinary) {
+        if matches!(self.token, BorrowToken::Header) {
             cell_header(self.cell.cell_ptr()).release_read();
         }
     }
@@ -176,18 +172,22 @@ impl<T: NativeObject> ObjectGuard<'_, T> {
     pub(crate) fn try_new(cell: GuardCell) -> Result<Self, BorrowError> {
         let ptr = cell.cell_ptr();
         let token = if TypeId::of::<T>() == TypeId::of::<ErasedObjectData>() {
-            if cell_is_ordinary(ptr) {
+            if cell_uses_header_borrow(ptr) {
                 cell_header(ptr).try_acquire_read()?;
-                BorrowToken::Ordinary
+                BorrowToken::Header
             } else {
                 BorrowToken::NativeErased(cell_borrow_native_unit(ptr)?)
             }
         } else if TypeId::of::<T>() == TypeId::of::<OrdinaryObject>() {
             debug_assert!(cell_is_ordinary(ptr));
             cell_header(ptr).try_acquire_read()?;
-            BorrowToken::Ordinary
+            BorrowToken::Header
+        } else if TypeId::of::<T>() == TypeId::of::<Array>() {
+            debug_assert!(cell_is_array(ptr));
+            cell_header(ptr).try_acquire_read()?;
+            BorrowToken::Header
         } else {
-            debug_assert!(!cell_is_ordinary(ptr));
+            debug_assert!(!cell_uses_header_borrow(ptr));
             BorrowToken::NativeTyped(cell_borrow_native_typed::<T>(ptr)?)
         };
         Ok(Self {
@@ -240,10 +240,16 @@ impl<T: NativeObject> ObjectGuard<'_, T> {
     pub fn data(&self) -> &T {
         match &self.token {
             BorrowToken::NativeTyped(r) => r,
-            BorrowToken::Ordinary => {
-                let any: &dyn Any = &ORDINARY_ZST;
-                any.downcast_ref::<T>()
-                    .expect("OrdinaryObjectCell data() requires T = OrdinaryObject")
+            BorrowToken::Header => {
+                if TypeId::of::<T>() == TypeId::of::<OrdinaryObject>() {
+                    let any: &dyn Any = &ORDINARY_ZST;
+                    any.downcast_ref::<T>()
+                        .expect("OrdinaryObjectCell data() requires T = OrdinaryObject")
+                } else {
+                    let any: &dyn Any = &ARRAY_ZST;
+                    any.downcast_ref::<T>()
+                        .expect("ArrayObjectCell data() requires T = Array")
+                }
             }
             BorrowToken::NativeErased(_) => {
                 panic!("cannot call data() on type-erased ObjectGuard<ErasedObjectData>")
@@ -255,7 +261,8 @@ impl<T: NativeObject> ObjectGuard<'_, T> {
 // ---- Exclusive mutable borrow guard ----
 
 enum BorrowTokenMut<'a, T: NativeObject> {
-    Ordinary { zst: OrdinaryObject },
+    HeaderOrdinary { zst: OrdinaryObject },
+    HeaderArray { zst: Array },
     NativeErased(#[allow(dead_code)] RefMut<'a, ()>),
     NativeTyped(RefMut<'a, T>),
 }
@@ -270,7 +277,10 @@ pub struct ObjectGuardMut<'a, T: NativeObject = ErasedObjectData> {
 impl<T: NativeObject> Drop for ObjectGuardMut<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        if matches!(self.token, BorrowTokenMut::Ordinary { .. }) {
+        if matches!(
+            self.token,
+            BorrowTokenMut::HeaderOrdinary { .. } | BorrowTokenMut::HeaderArray { .. }
+        ) {
             cell_header(self.cell.cell_ptr()).release_write();
         }
     }
@@ -290,20 +300,27 @@ impl<T: NativeObject> ObjectGuardMut<'_, T> {
         let token = if TypeId::of::<T>() == TypeId::of::<ErasedObjectData>() {
             if cell_is_ordinary(ptr) {
                 cell_header(ptr).try_acquire_write()?;
-                BorrowTokenMut::Ordinary {
+                BorrowTokenMut::HeaderOrdinary {
                     zst: OrdinaryObject,
                 }
+            } else if cell_is_array(ptr) {
+                cell_header(ptr).try_acquire_write()?;
+                BorrowTokenMut::HeaderArray { zst: Array }
             } else {
                 BorrowTokenMut::NativeErased(cell_borrow_native_mut_unit(ptr)?)
             }
         } else if TypeId::of::<T>() == TypeId::of::<OrdinaryObject>() {
             debug_assert!(cell_is_ordinary(ptr));
             cell_header(ptr).try_acquire_write()?;
-            BorrowTokenMut::Ordinary {
+            BorrowTokenMut::HeaderOrdinary {
                 zst: OrdinaryObject,
             }
+        } else if TypeId::of::<T>() == TypeId::of::<Array>() {
+            debug_assert!(cell_is_array(ptr));
+            cell_header(ptr).try_acquire_write()?;
+            BorrowTokenMut::HeaderArray { zst: Array }
         } else {
-            debug_assert!(!cell_is_ordinary(ptr));
+            debug_assert!(!cell_uses_header_borrow(ptr));
             BorrowTokenMut::NativeTyped(cell_borrow_native_mut_typed::<T>(ptr)?)
         };
         Ok(Self {
@@ -397,10 +414,15 @@ impl<T: NativeObject> ObjectGuardMut<'_, T> {
     pub fn data(&self) -> &T {
         match &self.token {
             BorrowTokenMut::NativeTyped(r) => r,
-            BorrowTokenMut::Ordinary { zst } => {
+            BorrowTokenMut::HeaderOrdinary { zst } => {
                 let any: &dyn Any = zst;
                 any.downcast_ref::<T>()
                     .expect("OrdinaryObjectCell data() requires T = OrdinaryObject")
+            }
+            BorrowTokenMut::HeaderArray { zst } => {
+                let any: &dyn Any = zst;
+                any.downcast_ref::<T>()
+                    .expect("ArrayObjectCell data() requires T = Array")
             }
             BorrowTokenMut::NativeErased(_) => {
                 panic!("cannot call data() on type-erased ObjectGuardMut<ErasedObjectData>")
@@ -418,10 +440,15 @@ impl<T: NativeObject> ObjectGuardMut<'_, T> {
                 mark_dirty_cell(ptr);
                 r
             }
-            BorrowTokenMut::Ordinary { zst } => {
+            BorrowTokenMut::HeaderOrdinary { zst } => {
                 let any: &mut dyn Any = zst;
                 any.downcast_mut::<T>()
                     .expect("OrdinaryObjectCell data_mut() requires T = OrdinaryObject")
+            }
+            BorrowTokenMut::HeaderArray { zst } => {
+                let any: &mut dyn Any = zst;
+                any.downcast_mut::<T>()
+                    .expect("ArrayObjectCell data_mut() requires T = Array")
             }
             BorrowTokenMut::NativeErased(_) => {
                 panic!("cannot call data_mut() on type-erased ObjectGuardMut<ErasedObjectData>")
@@ -586,7 +613,13 @@ impl<'a> PropertiesView<'a> {
     #[must_use]
     pub fn get(self, key: &PropertyKey) -> Option<PropertyDescriptor> {
         if let PropertyKey::Index(index) = key {
-            return self.borrow_indexed().get(index.get());
+            return self.get_indexed(index.get());
+        }
+        let cell = self.cell_ptr();
+        if cell_is_array(cell)
+            && matches!(key, PropertyKey::String(s) if *s == StaticJsStrings::LENGTH)
+        {
+            return Some(array_length_descriptor(cell));
         }
         let slot = self.shape().lookup(key)?;
         Some(self.get_storage(slot))
@@ -600,7 +633,14 @@ impl<'a> PropertiesView<'a> {
         out_slot: &mut Slot,
     ) -> Option<PropertyDescriptor> {
         if let PropertyKey::Index(index) = key {
-            return self.borrow_indexed().get(index.get());
+            return self.get_indexed(index.get());
+        }
+        let cell = self.cell_ptr();
+        if cell_is_array(cell)
+            && matches!(key, PropertyKey::String(s) if *s == StaticJsStrings::LENGTH)
+        {
+            out_slot.attributes |= SlotAttributes::NOT_CACHEABLE;
+            return Some(array_length_descriptor(cell));
         }
         let slot = self.shape().lookup(key)?;
         out_slot.index = slot.index;
@@ -615,7 +655,13 @@ impl<'a> PropertiesView<'a> {
     #[must_use]
     pub fn contains_key(self, key: &PropertyKey) -> bool {
         if let PropertyKey::Index(index) = key {
-            return self.borrow_indexed().contains_key(index.get());
+            return self.contains_indexed(index.get());
+        }
+        let cell = self.cell_ptr();
+        if cell_is_array(cell)
+            && matches!(key, PropertyKey::String(s) if *s == StaticJsStrings::LENGTH)
+        {
+            return true;
         }
         self.shape().lookup(key).is_some()
     }
@@ -625,7 +671,14 @@ impl<'a> PropertiesView<'a> {
     #[must_use]
     pub(crate) fn contains_key_with_slot(self, key: &PropertyKey, out_slot: &mut Slot) -> bool {
         if let PropertyKey::Index(index) = key {
-            return self.borrow_indexed().contains_key(index.get());
+            return self.contains_indexed(index.get());
+        }
+        let cell = self.cell_ptr();
+        if cell_is_array(cell)
+            && matches!(key, PropertyKey::String(s) if *s == StaticJsStrings::LENGTH)
+        {
+            out_slot.attributes |= SlotAttributes::NOT_CACHEABLE;
+            return true;
         }
         if let Some(slot) = self.shape().lookup(key) {
             out_slot.index = slot.index;
@@ -637,58 +690,138 @@ impl<'a> PropertiesView<'a> {
         false
     }
 
+    /// Returns the [`ElementsKind`] recorded on this object's [`ShapeCell`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn elements_kind(self) -> ElementsKind {
+        self.shape().elements_kind()
+    }
+
+    /// Returns a diagnostic string naming this object's current [`ElementsKind`].
+    #[inline]
+    #[must_use]
+    pub fn elements_kind_name(self) -> &'static str {
+        elements_kind_name(self.elements_kind())
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_dictionary_elements(self) -> bool {
+        self.elements_kind() == ElementsKind::Dictionary
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn dense_elements(self) -> Option<Elements> {
+        if self.is_dictionary_elements() {
+            return None;
+        }
+        Elements::from_raw_value(cell_header(self.cell_ptr()).elements_raw())
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn sparse_elements(self) -> Option<SparseElements> {
+        if !self.is_dictionary_elements() {
+            return None;
+        }
+        SparseElements::from_raw_value(cell_header(self.cell_ptr()).elements_raw())
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn get_indexed(self, index: u32) -> Option<PropertyDescriptor> {
+        if self.is_dictionary_elements() {
+            return self.sparse_elements()?.get_descriptor(index);
+        }
+        let val = self.dense_elements()?.get_js_value(index)?;
+        Some(default_data_descriptor(val))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains_indexed(self, index: u32) -> bool {
+        if self.is_dictionary_elements() {
+            return self
+                .sparse_elements()
+                .is_some_and(|s| s.contains_key(index));
+        }
+        self.dense_elements().is_some_and(|e| e.has_element(index))
+    }
+
     /// Returns `true` if this object has no indexed elements.
     #[inline]
     #[must_use]
     pub(crate) fn indexed_properties_is_empty(self) -> bool {
-        let Some(elem_cell) = cell_header(self.cell_ptr()).elements_ptr() else {
+        let kind = self.elements_kind();
+        if kind == ElementsKind::Empty {
             return true;
-        };
-        ElementsBox::from_cell(elem_cell).0.borrow().is_empty()
-    }
-
-    /// Borrows this object's [`IndexedProperties`] (returns an empty sentinel when `elements == NULL`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn borrow_indexed(self) -> IndexedPropertiesRef<'a> {
-        let Some(elem_cell) = cell_header(self.cell_ptr()).elements_ptr() else {
-            return IndexedPropertiesRef::Empty(EMPTY_INDEXED.with(|e| *e));
-        };
-        IndexedPropertiesRef::Borrowed(ElementsBox::from_cell(elem_cell).0.borrow())
+        }
+        if kind == ElementsKind::Dictionary {
+            return self.sparse_elements().is_none_or(SparseElements::is_empty);
+        }
+        let cell = self.cell_ptr();
+        if kind.is_packed() && cell_is_array(cell) {
+            return cell_array_length(cell) == 0;
+        }
+        self.dense_elements()
+            .is_none_or(|elems| !elems.has_any_element())
     }
 
     #[inline]
     #[must_use]
     pub(crate) fn get_dense_property(self, index: u32) -> Option<JsValue> {
-        let elem_cell = cell_header(self.cell_ptr()).elements_ptr()?;
-        ElementsBox::from_cell(elem_cell)
-            .0
-            .borrow()
-            .get_dense_property(index)
+        self.dense_elements()?.get_js_value(index)
     }
 
-    #[inline]
     #[must_use]
     pub(crate) fn to_dense_indexed_properties(self) -> Option<ThinVec<JsValue>> {
-        let Some(elem_cell) = cell_header(self.cell_ptr()).elements_ptr() else {
+        let kind = self.elements_kind();
+        if kind == ElementsKind::Dictionary {
+            return None;
+        }
+        if kind == ElementsKind::Empty {
             return Some(ThinVec::new());
+        }
+        let cell = self.cell_ptr();
+        let Some(elems) = self.dense_elements() else {
+            return (cell_is_array(cell) && cell_array_length(cell) == 0).then(ThinVec::new);
         };
-        ElementsBox::from_cell(elem_cell)
-            .0
-            .borrow()
-            .to_dense_indexed_properties()
+        if cell_is_array(cell) {
+            let len = cell_array_length(cell);
+            let mut out = ThinVec::with_capacity(len as usize);
+            for i in 0..len {
+                out.push(elems.get_js_value(i)?);
+            }
+            return Some(out);
+        }
+        if !kind.is_packed() {
+            return None;
+        }
+        let cap = elems.capacity();
+        let mut out = ThinVec::new();
+        for i in 0..cap {
+            if let Some(v) = elems.get_js_value(i) {
+                out.push(v);
+            } else {
+                break;
+            }
+        }
+        Some(out)
     }
 
     #[must_use]
     pub(crate) fn index_property_keys_vec(self) -> Vec<u32> {
-        let Some(elem_cell) = cell_header(self.cell_ptr()).elements_ptr() else {
-            return Vec::new();
-        };
-        ElementsBox::from_cell(elem_cell)
-            .0
-            .borrow()
-            .keys()
-            .collect()
+        if self.is_dictionary_elements() {
+            return self
+                .sparse_elements()
+                .map_or_else(Vec::new, SparseElements::keys_vec);
+        }
+        let mut keys = Vec::new();
+        if let Some(elems) = self.dense_elements() {
+            elems.collect_keys(&mut keys);
+        }
+        keys
     }
 }
 
@@ -764,13 +897,7 @@ impl PropertiesViewMut<'_> {
         heap: &mut Heap,
     ) -> bool {
         if let PropertyKey::Index(index) = key {
-            let elem_cell = self.ensure_elements_box_in(heap);
-            let replaced = ElementsBox::from_cell(elem_cell)
-                .0
-                .borrow_mut()
-                .insert(index.get(), property);
-            mark_dirty_cell(elem_cell);
-            return replaced;
+            return self.insert_indexed_in(index.get(), property, heap);
         }
         let attributes = property.to_slot_attributes();
         let packed = if attributes.is_accessor_descriptor() {
@@ -790,17 +917,7 @@ impl PropertiesViewMut<'_> {
     /// Removes `key` from this object inside `heap`.
     pub fn remove_in(&mut self, key: &PropertyKey, heap: &mut Heap) -> bool {
         if let PropertyKey::Index(index) = key {
-            let Some(elem_cell) = cell_header(self.cell.cell_ptr()).elements_ptr() else {
-                return false;
-            };
-            let removed = ElementsBox::from_cell(elem_cell)
-                .0
-                .borrow_mut()
-                .remove(index.get());
-            if removed {
-                mark_dirty_cell(elem_cell);
-            }
-            return removed;
+            return self.remove_indexed_in(index.get(), heap);
         }
         if self.shape().is_shared() {
             if self.shape().lookup(key).is_none() {
@@ -810,6 +927,315 @@ impl PropertiesViewMut<'_> {
             return true;
         }
         self.remove_dictionary_in(key, heap)
+    }
+
+    /// Transitions this object's [`ShapeCell`] to `next_kind` inside `heap`.
+    pub(crate) fn transition_elements_kind_in(&mut self, next_kind: ElementsKind, heap: &mut Heap) {
+        let obj_ptr = self.cell.cell_ptr();
+        let old_shape = cell_shape_ptr(obj_ptr);
+        if ShapeView::from_cell(old_shape).elements_kind() == next_kind {
+            return;
+        }
+        let obj_root = TempRoot::new(obj_ptr);
+        let next_shape = ShapeCell::transition_elements_kind_in(old_shape, next_kind, heap);
+        self.cell.refresh(&obj_root);
+        let live_obj = obj_root.cell_ptr();
+        cell_header(live_obj).set_shape(live_obj, next_shape);
+    }
+
+    /// Ensures a writable (non-COW) dense [`Elements`] store with at least `min_cap` slots.
+    pub(crate) fn ensure_dense_writable_in(&mut self, min_cap: u32, heap: &mut Heap) -> Elements {
+        debug_assert!(!self.as_view().is_dictionary_elements());
+        let obj_ptr = self.cell.cell_ptr();
+        let existing = Elements::from_raw_value(cell_header(obj_ptr).elements_raw());
+        if let Some(elems) = existing
+            && elems.capacity() >= min_cap
+            && !elems.is_cow()
+        {
+            return elems;
+        }
+        let obj_root = TempRoot::new(obj_ptr);
+        let new_elems = match existing {
+            Some(elems) if elems.capacity() >= min_cap => elems.clone_in(heap),
+            Some(elems) => Elements::grow_in(elems, min_cap, heap),
+            None => Elements::alloc_in(next_elements_capacity(0, min_cap), heap),
+        };
+        self.cell.refresh(&obj_root);
+        let live_obj = obj_root.cell_ptr();
+        cell_header(live_obj).set_elements(live_obj, new_elems.to_raw_value());
+        new_elems
+    }
+
+    /// Transitions this object's elements store to [`ElementsKind::Dictionary`] (`SparseElementsCell`).
+    pub(crate) fn convert_elements_to_dictionary_in(&mut self, heap: &mut Heap) -> SparseElements {
+        if self.as_view().is_dictionary_elements()
+            && let Some(existing) = self.as_view().sparse_elements()
+        {
+            return existing;
+        }
+        let obj_ptr = self.cell.cell_ptr();
+        let obj_root = TempRoot::new(obj_ptr);
+        let dense = if self.as_view().is_dictionary_elements() {
+            None
+        } else {
+            Elements::from_raw_value(cell_header(obj_ptr).elements_raw())
+        };
+        let sparse = SparseElements::from_dense_in(dense, heap);
+        let sparse_root = TempRoot::new(sparse.cell_ptr());
+        let old_shape = cell_shape_ptr(obj_root.cell_ptr());
+        let dict_shape =
+            ShapeCell::transition_elements_kind_in(old_shape, ElementsKind::Dictionary, heap);
+        self.cell.refresh(&obj_root);
+        let live_obj = obj_root.cell_ptr();
+        let live_sparse = SparseElements::from_cell(sparse_root.cell_ptr());
+        cell_header(live_obj).set_elements(live_obj, live_sparse.to_raw_value());
+        cell_header(live_obj).set_shape(live_obj, dict_shape);
+        live_sparse
+    }
+
+    fn insert_indexed_in(&mut self, index: u32, desc: PropertyDescriptor, heap: &mut Heap) -> bool {
+        let cur_kind = self.as_view().elements_kind();
+        if cur_kind == ElementsKind::Dictionary || !is_default_data_descriptor(&desc) {
+            let sparse = self.convert_elements_to_dictionary_in(heap);
+            return sparse.insert_descriptor(index, desc);
+        }
+        let Some(value) = desc.value() else {
+            let sparse = self.convert_elements_to_dictionary_in(heap);
+            return sparse.insert_descriptor(index, desc);
+        };
+        let obj_ptr = self.cell.cell_ptr();
+        let existing = Elements::from_raw_value(cell_header(obj_ptr).elements_raw());
+        let cap = existing.map_or(0, Elements::capacity);
+        let is_arr = cell_is_array(obj_ptr);
+        let (logical_len, creates_hole) = if is_arr {
+            let len = cell_array_length(obj_ptr);
+            (len, index > len)
+        } else {
+            let prev_present = index == 0 || existing.is_some_and(|e| e.has_element(index - 1));
+            (cap, !prev_present)
+        };
+        if index >= logical_len.saturating_add(SPARSE_ELEMENTS_THRESHOLD)
+            || index >= cap.saturating_add(SPARSE_ELEMENTS_THRESHOLD)
+        {
+            let sparse = self.convert_elements_to_dictionary_in(heap);
+            return sparse.insert_descriptor(index, desc);
+        }
+        let min_cap = index.saturating_add(1);
+        if index >= cap {
+            let new_cap = next_elements_capacity(cap, min_cap);
+            if new_cap >= SPARSE_ELEMENTS_THRESHOLD {
+                let non_hole = if is_arr && cur_kind.is_packed() {
+                    logical_len
+                } else {
+                    existing.map_or(0, |e| e.count_non_hole(cap))
+                };
+                if should_transition_to_dictionary(
+                    logical_len,
+                    index,
+                    new_cap,
+                    non_hole.saturating_add(1),
+                ) {
+                    let sparse = self.convert_elements_to_dictionary_in(heap);
+                    return sparse.insert_descriptor(index, desc);
+                }
+            }
+        }
+        let next_kind = join_elements_kind(cur_kind, value, creates_hole);
+        if next_kind != cur_kind {
+            self.transition_elements_kind_in(next_kind, heap);
+        }
+        let elems = self.ensure_dense_writable_in(min_cap, heap);
+        let replaced = elems.has_element(index);
+        elems.set_raw(index, value_to_element_traced(value));
+        replaced
+    }
+
+    fn remove_indexed_in(&mut self, index: u32, heap: &mut Heap) -> bool {
+        let cur_kind = self.as_view().elements_kind();
+        if cur_kind == ElementsKind::Dictionary {
+            return self
+                .as_view()
+                .sparse_elements()
+                .is_some_and(|s| s.remove(index));
+        }
+        if !self.as_view().contains_indexed(index) {
+            return false;
+        }
+        let elems = self.ensure_dense_writable_in(index + 1, heap);
+        elems.set_hole(index);
+        if cur_kind.is_packed() {
+            self.transition_elements_kind_in(make_holey(cur_kind), heap);
+        }
+        true
+    }
+
+    /// Overwrites an existing non-hole dense indexed slot in place (zero element copies on kind
+    /// generalization; clones first if COW). Returns `false` for holes, out-of-bounds, or
+    /// dictionary elements.
+    pub(crate) fn set_dense_existing_in(
+        &mut self,
+        index: u32,
+        value: &JsValue,
+        heap: &mut Heap,
+    ) -> bool {
+        let cur_kind = self.as_view().elements_kind();
+        if cur_kind == ElementsKind::Dictionary || !self.as_view().contains_indexed(index) {
+            return false;
+        }
+        let next_kind = join_elements_kind(cur_kind, value, false);
+        if next_kind != cur_kind {
+            self.transition_elements_kind_in(next_kind, heap);
+        }
+        let elems = self.ensure_dense_writable_in(index + 1, heap);
+        elems.set_raw(index, value_to_element_traced(value));
+        true
+    }
+
+    /// Appends `value` at `ArrayObjectCell::length` in dense storage and increments `length`.
+    /// Returns `false` if the array is dictionary-mode, at max length, or too sparse.
+    pub(crate) fn push_dense_array_in(&mut self, value: &JsValue, heap: &mut Heap) -> bool {
+        let obj_ptr = self.cell.cell_ptr();
+        if !cell_is_array(obj_ptr) {
+            return false;
+        }
+        let cur_kind = self.as_view().elements_kind();
+        if cur_kind == ElementsKind::Dictionary {
+            return false;
+        }
+        let len = cell_array_length(obj_ptr);
+        if len == u32::MAX {
+            return false;
+        }
+        let existing = Elements::from_raw_value(cell_header(obj_ptr).elements_raw());
+        let cap = existing.map_or(0, Elements::capacity);
+        if len >= cap.saturating_add(SPARSE_ELEMENTS_THRESHOLD) {
+            return false;
+        }
+        let min_cap = len + 1;
+        if len >= cap && cur_kind.is_holey() {
+            let new_cap = next_elements_capacity(cap, min_cap);
+            if new_cap >= SPARSE_ELEMENTS_THRESHOLD {
+                let non_hole = existing.map_or(0, |e| e.count_non_hole(cap));
+                if should_transition_to_dictionary(len, len, new_cap, non_hole.saturating_add(1)) {
+                    return false;
+                }
+            }
+        }
+        let next_kind = join_elements_kind(cur_kind, value, false);
+        if next_kind != cur_kind {
+            self.transition_elements_kind_in(next_kind, heap);
+        }
+        let elems = self.ensure_dense_writable_in(min_cap, heap);
+        elems.set_raw(len, value_to_element_traced(value));
+        cell_set_array_length(self.cell.cell_ptr(), min_cap);
+        true
+    }
+
+    /// Appends a hole (`RawValue::HOLE`) to an `ArrayObjectCell` literal without degrading to
+    /// dictionary storage: promotes `Empty`/`Packed*` to `Holey*` and increments `length`.
+    pub(crate) fn push_elision_in(&mut self, heap: &mut Heap) -> bool {
+        let obj_ptr = self.cell.cell_ptr();
+        if !cell_is_array(obj_ptr) {
+            return false;
+        }
+        let len = cell_array_length(obj_ptr);
+        if len == u32::MAX {
+            return false;
+        }
+        let cur_kind = self.as_view().elements_kind();
+        if cur_kind == ElementsKind::Empty || cur_kind.is_packed() {
+            self.transition_elements_kind_in(make_holey(cur_kind), heap);
+        }
+        cell_set_array_length(self.cell.cell_ptr(), len + 1);
+        true
+    }
+
+    /// Truncates dense `[new_len..capacity)` slots to `HOLE` (cloning first if COW).
+    pub(crate) fn truncate_dense_in(&mut self, new_len: u32, heap: &mut Heap) {
+        if self.as_view().is_dictionary_elements() {
+            return;
+        }
+        let Some(existing) = self.as_view().dense_elements() else {
+            return;
+        };
+        let cap = existing.capacity();
+        if cap <= new_len {
+            return;
+        }
+        let elems = self.ensure_dense_writable_in(cap, heap);
+        elems.truncate(new_len);
+    }
+
+    /// Shifts a packed `ArrayObjectCell` left by one element (`Array.prototype.shift` fast path).
+    pub(crate) fn shift_dense_in(&mut self, len: u32, heap: &mut Heap) -> Option<JsValue> {
+        let obj_ptr = self.cell.cell_ptr();
+        if !cell_is_array(obj_ptr)
+            || len == 0
+            || !cell_array_length_writable(obj_ptr)
+            || !self.as_view().elements_kind().is_packed()
+        {
+            return None;
+        }
+        let elems = self.ensure_dense_writable_in(len, heap);
+        let first = elems.shift_left(len);
+        cell_set_array_length(self.cell.cell_ptr(), len - 1);
+        Some(first)
+    }
+
+    /// Fills dense indices `[start..end)` of a plain array with `value`.
+    pub(crate) fn fill_dense_range_in(
+        &mut self,
+        start: u32,
+        end: u32,
+        value: &JsValue,
+        heap: &mut Heap,
+    ) -> bool {
+        if start >= end {
+            return true;
+        }
+        let cur_kind = self.as_view().elements_kind();
+        if cur_kind == ElementsKind::Dictionary {
+            return false;
+        }
+        let cap = self
+            .as_view()
+            .dense_elements()
+            .map_or(0, Elements::capacity);
+        if start > cap || (start > 0 && end > cap && cur_kind.is_holey()) {
+            return false;
+        }
+        let next_kind = join_elements_kind(cur_kind, value, false);
+        if next_kind != cur_kind {
+            self.transition_elements_kind_in(next_kind, heap);
+        }
+        let elems = self.ensure_dense_writable_in(end, heap);
+        for idx in start..end {
+            elems.set_raw(idx, value_to_element_traced(value));
+        }
+        true
+    }
+
+    /// Replaces indexed properties with a tightly packed dense `ElementsCell` inside `heap`.
+    pub(crate) fn override_indexed_properties_in(
+        &mut self,
+        properties: &[JsValue],
+        heap: &mut Heap,
+    ) {
+        if properties.is_empty() {
+            let cell = self.cell.cell_ptr();
+            cell_header(cell).set_elements(cell, RawValue::NULL);
+            return;
+        }
+        let obj_root = TempRoot::new(self.cell.cell_ptr());
+        let (elems, kind) = Elements::from_slice_in(properties, heap);
+        let elems_root = elems.map(|e| TempRoot::new(e.cell_ptr()));
+        let old_shape = cell_shape_ptr(obj_root.cell_ptr());
+        let next_shape = ShapeCell::transition_elements_kind_in(old_shape, kind, heap);
+        self.cell.refresh(&obj_root);
+        let live_obj = obj_root.cell_ptr();
+        let raw_elems = raw_from_opt_cell(elems_root.as_ref().map(TempRoot::cell_ptr));
+        cell_header(live_obj).set_elements(live_obj, raw_elems);
+        cell_header(live_obj).set_shape(live_obj, next_shape);
     }
 
     /// Appends a single shared data slot and transitions the object to `target_shape`
@@ -837,74 +1263,6 @@ impl PropertiesViewMut<'_> {
             old_count,
             TracedValue::from_js_value(value),
         );
-    }
-
-    /// Sets an existing dense indexed slot without allocating.
-    #[inline]
-    pub(crate) fn set_dense_property(&mut self, index: u32, value: &JsValue) -> bool {
-        let Some(elem_cell) = cell_header(self.cell.cell_ptr()).elements_ptr() else {
-            return false;
-        };
-        let ok = ElementsBox::from_cell(elem_cell)
-            .0
-            .borrow_mut()
-            .set_dense_property(index, value);
-        if ok {
-            mark_dirty_cell(elem_cell);
-        }
-        ok
-    }
-
-    /// Pushes `value` onto dense indexed storage, lazily allocating [`ElementsBox`] in `heap`.
-    #[inline]
-    pub(crate) fn push_dense_in(&mut self, value: &JsValue, heap: &mut Heap) -> bool {
-        let elem_cell = self.ensure_elements_box_in(heap);
-        let ok = ElementsBox::from_cell(elem_cell)
-            .0
-            .borrow_mut()
-            .push_dense(value);
-        if ok {
-            mark_dirty_cell(elem_cell);
-        }
-        ok
-    }
-
-    /// Replaces indexed properties with a dense [`JsValue`] vector inside `heap`.
-    pub(crate) fn override_indexed_properties_in(
-        &mut self,
-        properties: ThinVec<JsValue>,
-        heap: &mut Heap,
-    ) {
-        if properties.is_empty() {
-            let cell = self.cell.cell_ptr();
-            cell_header(cell).set_elements(cell, RawValue::NULL);
-            return;
-        }
-        let elem_cell = self.ensure_elements_box_in(heap);
-        *ElementsBox::from_cell(elem_cell).0.borrow_mut() =
-            IndexedProperties::from_dense_js_value(properties);
-        mark_dirty_cell(elem_cell);
-    }
-
-    /// Converts this object's indexed properties to sparse storage inside `heap`.
-    pub(crate) fn transform_to_sparse_in(&mut self, heap: &mut Heap) {
-        let elem_cell = self.ensure_elements_box_in(heap);
-        ElementsBox::from_cell(elem_cell)
-            .0
-            .borrow_mut()
-            .transform_to_sparse();
-        mark_dirty_cell(elem_cell);
-    }
-
-    /// Runs `f` on an existing [`IndexedProperties`] cell if allocated (returns `None` if empty).
-    pub(crate) fn with_existing_indexed_mut<R>(
-        &mut self,
-        f: impl FnOnce(&mut IndexedProperties) -> R,
-    ) -> Option<R> {
-        let elem_cell = cell_header(self.cell.cell_ptr()).elements_ptr()?;
-        let out = f(&mut ElementsBox::from_cell(elem_cell).0.borrow_mut());
-        mark_dirty_cell(elem_cell);
-        Some(out)
     }
 
     /// Replaces named properties and prototype with a fresh dictionary [`ShapeCell`] (builder path).
@@ -958,18 +1316,6 @@ impl PropertiesViewMut<'_> {
     }
 
     // ---- Internal shared/dictionary transition helpers ----
-
-    fn ensure_elements_box_in(&mut self, heap: &mut Heap) -> CellPtr {
-        if let Some(existing) = cell_header(self.cell.cell_ptr()).elements_ptr() {
-            return existing;
-        }
-        let obj_root = TempRoot::new(self.cell.cell_ptr());
-        let elem_cell = ElementsBox::alloc_in(IndexedProperties::default(), heap);
-        self.cell.refresh(&obj_root);
-        let live_obj = obj_root.cell_ptr();
-        cell_header(live_obj).set_elements(live_obj, raw_from_opt_cell(Some(elem_cell)));
-        elem_cell
-    }
 
     fn ensure_slot_array_cap_in(&mut self, min_cap: u32, heap: &mut Heap) {
         let obj_ptr = self.cell.cell_ptr();

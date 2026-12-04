@@ -272,10 +272,11 @@ impl SetPropertyByValue {
                         break 'fast_path;
                     }
 
-                    if object_borrowed
-                        .properties_mut()
-                        .set_dense_property(index.get(), &value)
-                    {
+                    if object_borrowed.properties_mut().set_dense_existing_in(
+                        index.get(),
+                        &value,
+                        &mut context.heap,
+                    ) {
                         return Ok(());
                     }
                 }
