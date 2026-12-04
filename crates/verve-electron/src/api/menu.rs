@@ -587,7 +587,13 @@ fn help_menu(context: &mut Context) -> JsResult<JsObject> {
         ];
         let mut links = Vec::new();
         for (label, url) in pairs {
-            let click = native::closure(context, "click", 0, open_link, js_text(&url));
+            let click = native::closure(
+                context,
+                "click",
+                0,
+                |_, _, url: &String, cx| open_link(url, cx),
+                url,
+            );
             let item = define::record(
                 context,
                 &[("label", js_text(label)), ("click", click.into())],
@@ -601,14 +607,9 @@ fn help_menu(context: &mut Context) -> JsResult<JsObject> {
 }
 
 /// A link of the Help menu: `shell.openExternal(url)`.
-fn open_link(
-    _: &JsValue,
-    _: &[JsValue],
-    url: &JsValue,
-    context: &mut Context,
-) -> JsResult<JsValue> {
+fn open_link(url: &str, context: &mut Context) -> JsResult<JsValue> {
     let shell = super::shell::make(context)?;
-    native::invoke(&shell, "openExternal", std::slice::from_ref(url), context)
+    native::invoke(&shell, "openExternal", &[js_text(url)], context)
 }
 
 // ---------- popup ----------

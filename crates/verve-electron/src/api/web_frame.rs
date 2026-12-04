@@ -4,16 +4,17 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use boa_engine::builtins::promise::ResolvingFunctions;
+use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::object::builtins::JsPromise;
 use boa_engine::{
-    Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Source, js_string,
+    Context, Finalize, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Source,
+    Trace, js_string,
 };
 use verve::native::{self, ClassSpec, NewOnly, arg};
 use verve::{MAIN_WORLD, current_world};
 
 use super::context_bridge::bridge_value;
-use super::define::{self, Args, Fields};
+use super::define::{Args, Fields};
 use crate::msg::FromRenderer;
 use crate::preload::{self, setup};
 
@@ -228,6 +229,16 @@ fn execute_in_world(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
     answer(last, world, callback, context)
 }
 
+/// Resolvers and callback held by an in-flight `executeJavaScript` promise.
+#[derive(Trace, Finalize)]
+struct PendingExecute {
+    resolve: HeapObj,
+    reject: HeapObj,
+    callback: HeapVal,
+    from: u32,
+    to: u32,
+}
+
 /// The promise `executeJavaScript` answers: the result — after a promise it is has settled —
 /// crossed to the world that asked.
 fn answer(
@@ -245,12 +256,15 @@ fn answer(
     };
     let waited = JsPromise::resolve(value, context)?;
     let (promise, resolvers) = JsPromise::new_pending(context);
+    let resolve = HeapObj::from_js_object(resolvers.resolve.into());
+    let reject = HeapObj::from_js_object(resolvers.reject.into());
     let on_value = native::closure(
         context,
         "",
         1,
-        |_, args, (resolvers, callback, from, to): &(ResolvingFunctions, JsValue, u32, u32), cx| {
-            let outcome = match bridge_value(&arg(args, 0), *from, *to, cx) {
+        |_, args, pending: &PendingExecute, cx| {
+            let callback = pending.callback.as_js_value();
+            let outcome = match bridge_value(&arg(args, 0), pending.from, pending.to, cx) {
                 Ok(value) => {
                     if callback.is_callable() {
                         verve::call(
@@ -264,23 +278,35 @@ fn answer(
                 }
                 Err(error) => Err(error.into_opaque(cx).unwrap_or_default()),
             };
-            define::settle(cx, resolvers, outcome)?;
+            let (settler, value) = match outcome {
+                Ok(value) => (pending.resolve.as_js_object(), value),
+                Err(reason) => (pending.reject.as_js_object(), reason),
+            };
+            settler.call(&JsValue::undefined(), &[value], cx)?;
             Ok(JsValue::undefined())
         },
-        (resolvers.clone(), callback.unwrap_or_default(), from, to),
+        PendingExecute {
+            resolve,
+            reject: reject.clone(),
+            callback: HeapVal::from_js_value(callback.unwrap_or_default()),
+            from,
+            to,
+        },
     );
     let on_error = native::closure(
         context,
         "",
         1,
-        |_, _, resolvers: &ResolvingFunctions, cx| {
+        |_, _, reject: &HeapObj, cx| {
             let error = JsNativeError::error()
                 .with_message(SCRIPT_FAILED)
                 .into_opaque(cx);
-            define::settle(cx, resolvers, Err(error.into()))?;
+            reject
+                .as_js_object()
+                .call(&JsValue::undefined(), &[error.into()], cx)?;
             Ok(JsValue::undefined())
         },
-        resolvers,
+        reject,
     );
     waited.then(
         Some(boa_engine::object::builtins::JsFunction::from_object(on_value).expect("a function")),

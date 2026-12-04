@@ -7,7 +7,9 @@
 //! [`crate::Request`] it reads with [`crate::Document::take_requests`].
 
 use boa_engine::{
-    Context, JsObject, JsResult, JsString, JsValue, js_string,
+    Context, JsObject, JsResult, JsString, JsValue,
+    heap::HeapVal,
+    js_string,
     object::builtins::JsProxyBuilder,
     property::{Attribute, PropertyDescriptor},
 };
@@ -320,18 +322,18 @@ pub(crate) fn traverse(context: &mut Context, delta: i64) -> JsResult<JsValue> {
             context,
             "popstate",
             0,
-            |_, _, value: &JsValue, cx| {
+            |_, _, value: &HeapVal, cx| {
                 let global: JsValue = cx.global_object().into();
                 super::events::fire(
                     cx,
                     &global,
                     "PopStateEvent",
                     "popstate",
-                    &[("state", value.clone()), ("bubbles", false.into())],
+                    &[("state", value.to_js_value()), ("bubbles", false.into())],
                 )?;
                 Ok(JsValue::undefined())
             },
-            value,
+            HeapVal::from_js_value(value),
         );
         verve::set_timeout(context, fire.into(), 0., false, Vec::new());
     }
@@ -630,7 +632,7 @@ const FRAME_FUNCTIONS: &[Method] = &[
             cx,
             "idle",
             0,
-            |_, _, callback: &JsValue, cx| {
+            |_, _, callback: &HeapVal, cx| {
                 let deadline = native::object(cx);
                 let start = verve::now(cx);
                 set(&deadline, "didTimeout", false, cx)?;
@@ -642,9 +644,14 @@ const FRAME_FUNCTIONS: &[Method] = &[
                     start,
                 );
                 set(&deadline, "timeRemaining", remaining, cx)?;
-                verve::call(cx, callback, &JsValue::undefined(), &[deadline.into()])
+                verve::call(
+                    cx,
+                    callback.as_js_value(),
+                    &JsValue::undefined(),
+                    &[deadline.into()],
+                )
             },
-            callback,
+            HeapVal::from_js_value(callback),
         );
         Ok(verve::set_timeout(cx, run.into(), 1., false, Vec::new()).into())
     }),
@@ -767,7 +774,7 @@ fn post_message(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
         context,
         "message",
         0,
-        |_, _, (data, origin): &(JsValue, JsString), cx| {
+        |_, _, (data, origin): &(HeapVal, JsString), cx| {
             let global: JsValue = cx.global_object().into();
             let event = verve::dom_events::classes(cx)?;
             let _ = event;
@@ -778,7 +785,7 @@ fn post_message(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
             let init = super::dictionary(
                 cx,
                 &[
-                    ("data", data.clone()),
+                    ("data", data.to_js_value()),
                     ("origin", origin.clone().into()),
                     ("source", global.clone()),
                 ],
@@ -787,7 +794,7 @@ fn post_message(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
             verve::dom_events::dispatch_value(&global, &message, cx)?;
             Ok(JsValue::undefined())
         },
-        (data, JsString::from(origin)),
+        (HeapVal::from_js_value(data), JsString::from(origin)),
     );
     verve::set_timeout(context, deliver.into(), 0., false, Vec::new());
     Ok(JsValue::undefined())

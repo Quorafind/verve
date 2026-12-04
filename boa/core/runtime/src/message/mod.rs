@@ -7,6 +7,7 @@
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/API/Window/postMessage
 
 use crate::store::JsValueStore;
+use boa_engine::heap::HeapVal;
 use boa_engine::realm::Realm;
 use boa_engine::value::TryFromJs;
 use boa_engine::{
@@ -67,10 +68,16 @@ impl<T: MessageSender> Clone for MessageSenderRc<T> {
     }
 }
 
+fn opt_heap_vals_from_js(value: &JsValue, context: &mut Context) -> JsResult<Option<Vec<HeapVal>>> {
+    Ok(Option::<Vec<JsValue>>::try_from_js(value, context)?
+        .map(|items| items.into_iter().map(HeapVal::from_js_value).collect()))
+}
+
 /// Options that can be passed as the second argument to `postMessage`.
 #[derive(Debug, Default, TryFromJs, Trace, Finalize)]
 pub struct PostMessageOptions {
-    transfer: Option<Vec<JsValue>>,
+    #[boa(from_js_with = "opt_heap_vals_from_js")]
+    transfer: Option<Vec<HeapVal>>,
     target_origin: Option<JsString>,
 }
 
@@ -101,6 +108,7 @@ fn get_sender<T: MessageSender>(context: &mut Context) -> JsResult<Rc<T>> {
 pub mod js_module {
     use crate::message::{MessageSender, PostMessageOptions, get_sender};
     use crate::store::JsValueStore;
+    use boa_engine::heap::HeapVal;
     use boa_engine::value::TryFromJs;
     use boa_engine::{Context, JsValue};
     use boa_engine::{JsResult, js_error};
@@ -125,7 +133,11 @@ pub mod js_module {
         {
             if let Ok(options) = PostMessageOptions::try_from_js(&target_origin_or_options, context)
             {
-                (options.target_origin.clone(), options.transfer.clone())
+                let transfer = options
+                    .transfer
+                    .as_ref()
+                    .map(|items| items.iter().map(HeapVal::to_js_value).collect());
+                (options.target_origin.clone(), transfer)
             } else if let Some(target_origin) = target_origin_or_options.as_string() {
                 (Some(target_origin), transfer)
             } else {

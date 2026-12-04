@@ -13,7 +13,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use boa_engine::gc::{Finalize, Gc, Trace, WeakGc};
+use boa_engine::gc::{Finalize, Trace};
+use boa_engine::heap::{HeapBox, HeapObj, HeapWeakBox};
 use boa_engine::object::builtins::{JsFunction, JsPromise};
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
@@ -44,10 +45,10 @@ pub(crate) struct IpcState {
     pub(crate) pages: RefCell<BTreeMap<ContentsId, Contents>>,
     /// The reply of the last `sendSync` heard, to see after its listeners ran whether it was
     /// answered.
-    last_sync: RefCell<Option<WeakGc<ReplySlot>>>,
+    last_sync: RefCell<Option<HeapWeakBox<ReplySlot>>>,
     /// The `sendSync` events still without an answer, with how many times each was looked for, and
     /// when the collector next looks for the ones let go.
-    unanswered: RefCell<Vec<(WeakGc<ReplySlot>, u8)>>,
+    unanswered: RefCell<Vec<(HeapWeakBox<ReplySlot>, u8)>>,
     sweep_due: Cell<Option<Instant>>,
 }
 
@@ -232,7 +233,7 @@ fn make_event(
         "get senderFrame",
         0,
         sender_frame,
-        (id, page.frame.clone()),
+        (id, HeapObj::from_js_object(page.frame.clone())),
     );
     let accessor = PropertyDescriptor::builder()
         .get(frame)
@@ -252,11 +253,11 @@ fn make_event(
 fn sender_frame(
     _: &JsValue,
     _: &[JsValue],
-    (id, frame): &(ContentsId, JsObject),
+    (id, frame): &(ContentsId, HeapObj),
     context: &mut Context,
 ) -> JsResult<JsValue> {
     if contents_ipc::is_open(context, *id) {
-        Ok(frame.clone().into())
+        Ok(frame.to_js_object().into())
     } else {
         Ok(JsValue::null())
     }
@@ -393,10 +394,10 @@ fn sync_heard(
         return Ok(());
     }
     let event = make_event(Heard::Sync, page, id, context)?;
-    let slot = Gc::new(ReplySlot {
+    let slot = HeapBox::new(ReplySlot {
         reply: RefCell::new(Some(reply)),
     });
-    *state(context)?.last_sync.borrow_mut() = Some(WeakGc::new(&slot));
+    *state(context)?.last_sync.borrow_mut() = Some(slot.downgrade());
     let setter = native::closure(context, "set returnValue", 1, set_return_value, slot);
     let getter = native::function(context, "get returnValue", 0, |_, _, _| {
         Ok(JsValue::undefined())
@@ -415,7 +416,7 @@ fn sync_heard(
 fn set_return_value(
     _: &JsValue,
     args: &[JsValue],
-    slot: &Gc<ReplySlot>,
+    slot: &HeapBox<ReplySlot>,
     context: &mut Context,
 ) -> JsResult<JsValue> {
     if slot.reply.borrow().is_none() {
