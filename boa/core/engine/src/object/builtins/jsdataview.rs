@@ -139,7 +139,7 @@ impl JsDataView {
             prototype,
             DataView {
                 // 15. Set O.[[ViewedArrayBuffer]] to buffer.
-                viewed_array_buffer: BufferObject::Buffer(buffer.into()),
+                viewed_array_buffer: BufferObject::from_buffer(buffer.into()),
                 // 16. Set O.[[ByteLength]] to viewByteLength.
                 byte_length: view_byte_len,
                 // 17. Set O.[[ByteOffset]] to offset.

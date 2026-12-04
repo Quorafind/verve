@@ -288,13 +288,16 @@ impl Module {
         let src = SourceTextModule::new(module, context.interner(), source_text, path.clone());
 
         let module = Self {
-            inner: HeapBox::new(ModuleRepr {
-                realm,
-                namespace: HeapRefCell::default(),
-                kind: ModuleKind::SourceText(Box::new(src)),
-                host_defined: HostDefined::default(),
-                path,
-            }),
+            inner: HeapBox::new_in(
+                ModuleRepr {
+                    realm,
+                    namespace: HeapRefCell::default(),
+                    kind: ModuleKind::SourceText(Box::new(src)),
+                    host_defined: HostDefined::default(),
+                    path,
+                },
+                &mut context.heap,
+            ),
         };
         if crate::code_cache::round_trip() {
             return module.through_code_cache(context);
@@ -342,12 +345,14 @@ impl Module {
         let Some((compiled, source_text)) = module.cacheable() else {
             return Ok(None);
         };
+        let (interner, heap) = context.interner_and_heap_mut();
         Ok(crate::code_cache::write_module(
             module.code(),
             &compiled,
             &source_text,
             self.realm(),
-            context.interner(),
+            interner,
+            heap,
         ))
     }
 
@@ -389,12 +394,14 @@ impl Module {
     ) -> JsResult<Self> {
         let realm = realm.unwrap_or_else(|| context.realm().clone());
         let source_text = SourceText::from_utf8(source);
+        let (interner, heap) = context.interner_and_heap_mut();
         let (code, compiled) = crate::code_cache::read_module_authenticated(
             bytes.into(),
             &source_text,
             path,
             &realm,
-            context.interner_mut(),
+            interner,
+            heap,
         )
         .map_err(|reason| {
             JsNativeError::error().with_message(format!("code cache refused: {reason}"))
@@ -405,6 +412,7 @@ impl Module {
             source_text,
             path,
             realm,
+            &mut context.heap,
         ))
     }
 
@@ -415,22 +423,19 @@ impl Module {
         realm: Realm,
         context: &mut Context,
     ) -> JsResult<Self> {
-        let (code, compiled) = crate::code_cache::read_module(
-            bytes,
-            &source_text,
-            path,
-            &realm,
-            context.interner_mut(),
-        )
-        .map_err(|reason| {
-            JsNativeError::error().with_message(format!("code cache refused: {reason}"))
-        })?;
+        let (interner, heap) = context.interner_and_heap_mut();
+        let (code, compiled) =
+            crate::code_cache::read_module(bytes, &source_text, path, &realm, interner, heap)
+                .map_err(|reason| {
+                    JsNativeError::error().with_message(format!("code cache refused: {reason}"))
+                })?;
         Ok(Self::from_cached_parts(
             code,
             compiled,
             source_text,
             path,
             realm,
+            &mut context.heap,
         ))
     }
 
@@ -440,16 +445,20 @@ impl Module {
         source_text: SourceText,
         path: Option<&Path>,
         realm: Realm,
+        heap: &mut boa_heap::Heap,
     ) -> Self {
         let module = SourceTextModule::from_compiled(code, compiled, source_text);
         Self {
-            inner: HeapBox::new(ModuleRepr {
-                realm,
-                namespace: HeapRefCell::default(),
-                kind: ModuleKind::SourceText(Box::new(module)),
-                host_defined: HostDefined::default(),
-                path: path.map(Path::to_path_buf),
-            }),
+            inner: HeapBox::new_in(
+                ModuleRepr {
+                    realm,
+                    namespace: HeapRefCell::default(),
+                    kind: ModuleKind::SourceText(Box::new(module)),
+                    host_defined: HostDefined::default(),
+                    path: path.map(Path::to_path_buf),
+                },
+                heap,
+            ),
         }
     }
 
@@ -462,23 +471,27 @@ impl Module {
     #[inline]
     pub fn synthetic(
         export_names: &[JsString],
-        evaluation_steps: SyntheticModuleInitializer,
+        mut evaluation_steps: SyntheticModuleInitializer,
         path: Option<PathBuf>,
         realm: Option<Realm>,
         context: &mut Context,
     ) -> Self {
         let names = export_names.iter().cloned().collect();
         let realm = realm.unwrap_or_else(|| context.realm().clone());
+        evaluation_steps.materialize_in(&mut context.heap);
         let synth = SyntheticModule::new(names, evaluation_steps);
 
         Self {
-            inner: HeapBox::new(ModuleRepr {
-                realm,
-                namespace: HeapRefCell::default(),
-                kind: ModuleKind::Synthetic(Box::new(synth)),
-                host_defined: HostDefined::default(),
-                path,
-            }),
+            inner: HeapBox::new_in(
+                ModuleRepr {
+                    realm,
+                    namespace: HeapRefCell::default(),
+                    kind: ModuleKind::Synthetic(Box::new(synth)),
+                    host_defined: HostDefined::default(),
+                    path,
+                },
+                &mut context.heap,
+            ),
         }
     }
 

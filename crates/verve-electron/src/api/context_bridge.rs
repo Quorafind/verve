@@ -470,7 +470,7 @@ fn call_across(crossing: &Crossing, args: &[JsValue], context: &mut Context) -> 
     }
     let called = crossing
         .original
-        .as_js_object()
+        .to_js_object()
         .call(&JsValue::undefined(), &converted, context);
     match called {
         Ok(result) => bridge_value(&result, from, to, context).map_err(|error| {
@@ -529,7 +529,7 @@ fn proxy_promise(
                         Err(reason) => (on_reject, reason),
                     };
                     settler
-                        .as_js_object()
+                        .to_js_object()
                         .call(&JsValue::undefined(), &[outcome], context)
                 },
                 settlers.clone(),

@@ -595,7 +595,7 @@ pub(crate) fn deliver(id: Id, target: &JsObject, event: Event, cx: &mut Context)
                 "",
                 0,
                 |_, _, (server, socket): &(HeapVal, HeapVal), cx| {
-                    let (server, socket) = (server.as_js_value(), socket.as_js_value());
+                    let (server, socket) = (&server.to_js_value(), &socket.to_js_value());
                     let connections = get(server, "__networkConnections", cx)?;
                     let index = invoke(&connections, "indexOf", std::slice::from_ref(socket), cx)?;
                     invoke(&connections, "splice", &[index, 1.into()], cx)?;

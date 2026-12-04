@@ -1330,7 +1330,7 @@ impl OrdinaryObject {
                     let property_key = key.to_property_key(context)?;
 
                     // b. Perform ! CreateDataPropertyOrThrow(obj, propertyKey, value).
-                    obj.as_js_object().create_data_property_or_throw(
+                    obj.to_js_object().create_data_property_or_throw(
                         property_key,
                         value.clone(),
                         context,

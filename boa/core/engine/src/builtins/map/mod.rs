@@ -372,7 +372,7 @@ impl Map {
         // 4. For each Record { [[Key]], [[Value]] } p of M.[[MapData]], do
         //    a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
         // 5. Return undefined.
-        Ok(map.borrow().data().get(&key).cloned().unwrap_or_default())
+        Ok(map.borrow().data().get(&key).unwrap_or_default())
     }
 
     /// `Map.prototype.clear( )`

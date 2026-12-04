@@ -27,7 +27,7 @@ use crate::{
     builtins::BuiltInObject,
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
-    heap::HeapVal,
+    heap::{HeapObj, HeapVal},
     js_string,
     object::{JsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
@@ -123,19 +123,21 @@ where
     }
 }
 
-/// A `JsObject` containing a bytes buffer as its inner data.
+/// An in-heap reference to a bytes buffer object (`ArrayBuffer` or `SharedArrayBuffer`).
 #[derive(Debug, Clone, Trace, Finalize)]
 #[boa_gc(unsafe_no_drop)]
 pub(crate) enum BufferObject {
-    Buffer(JsObject<ArrayBuffer>),
-    SharedBuffer(JsObject<SharedArrayBuffer>),
+    Buffer(HeapObj<ArrayBuffer>),
+    SharedBuffer(HeapObj<SharedArrayBuffer>),
 }
+
+const _: () = assert!(size_of::<BufferObject>() == 16);
 
 impl From<BufferObject> for JsObject {
     fn from(value: BufferObject) -> Self {
         match value {
-            BufferObject::Buffer(buf) => buf.upcast(),
-            BufferObject::SharedBuffer(buf) => buf.upcast(),
+            BufferObject::Buffer(buf) => buf.into_js_object().upcast(),
+            BufferObject::SharedBuffer(buf) => buf.into_js_object().upcast(),
         }
     }
 }
@@ -147,6 +149,20 @@ impl From<BufferObject> for JsValue {
 }
 
 impl BufferObject {
+    /// Wraps an [`ArrayBuffer`] object into a [`BufferObject`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_buffer(buffer: JsObject<ArrayBuffer>) -> Self {
+        Self::Buffer(HeapObj::from_js_object(buffer))
+    }
+
+    /// Wraps a [`SharedArrayBuffer`] object into a [`BufferObject`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_shared_buffer(buffer: JsObject<SharedArrayBuffer>) -> Self {
+        Self::SharedBuffer(HeapObj::from_js_object(buffer))
+    }
+
     /// Gets the buffer data of the object.
     #[inline]
     #[must_use]
@@ -182,9 +198,9 @@ impl BufferObject {
     #[track_caller]
     pub(crate) fn equals(lhs: &Self, rhs: &Self) -> bool {
         match (lhs, rhs) {
-            (BufferObject::Buffer(lhs), BufferObject::Buffer(rhs)) => JsObject::equals(lhs, rhs),
+            (BufferObject::Buffer(lhs), BufferObject::Buffer(rhs)) => lhs.ptr_eq(rhs),
             (BufferObject::SharedBuffer(lhs), BufferObject::SharedBuffer(rhs)) => {
-                if JsObject::equals(lhs, rhs) {
+                if lhs.ptr_eq(rhs) {
                     return true;
                 }
 
@@ -381,7 +397,7 @@ impl ArrayBuffer {
     ///
     /// Throws an error if the provided detach key is invalid.
     pub fn detach(&mut self, key: &JsValue) -> JsResult<Option<AlignedVec<u8>>> {
-        if !JsValue::same_value(self.detach_key.as_js_value(), key) {
+        if !self.detach_key.same_value_with(key) {
             return Err(JsNativeError::typ()
                 .with_message("Cannot detach array buffer with different key")
                 .into());
@@ -883,7 +899,7 @@ impl ArrayBuffer {
             .filter(|_| !TO_FIXED_LENGTH);
 
         // 8. If arrayBuffer.[[ArrayBufferDetachKey]] is not undefined, throw a TypeError exception.
-        if !buf.borrow().data().detach_key.as_js_value().is_undefined() {
+        if !buf.borrow().data().detach_key.is_undefined() {
             buf.borrow_mut().data_mut().data = Some(taken);
             return Err(JsNativeError::typ()
                 .with_message("cannot transfer a buffer with a detach key")

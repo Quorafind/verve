@@ -118,23 +118,19 @@ impl ArrayIterator {
     ) -> Result<Option<JsValue>, Declined> {
         let mut iterator = object.try_downcast_mut::<Self>().ok_or(Declined)?;
         let kind = iterator.kind;
-        if matches!(kind, PropertyNameKind::Key) || !iterator.array.as_js_object().is_array() {
+        if matches!(kind, PropertyNameKind::Key) || !iterator.array.is_array() {
             return Err(Declined);
         }
         if iterator.done {
             return Ok(None);
         }
         let index = iterator.next_index;
-        let array = iterator
-            .array
-            .as_js_object()
-            .try_borrow()
-            .map_err(|_| Declined)?;
+        let array = iterator.array.try_borrow().map_err(|_| Declined)?;
         let length = array
             .properties()
             .storage
             .first()
-            .and_then(|v| v.as_js_value().as_i32())
+            .and_then(crate::heap::HeapVal::as_i32)
             .and_then(|length| u64::try_from(length).ok())
             .ok_or(Declined)?;
         if index >= length {

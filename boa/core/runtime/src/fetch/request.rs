@@ -98,7 +98,7 @@ impl RequestInit {
 
         if let Some(body) = &self.body {
             // TODO: add more support types.
-            if let Some(body) = body.as_js_value().as_string() {
+            if let Some(body) = body.as_string() {
                 let body = body.to_std_string().map_err(
                     |_| js_error!(TypeError: "Request constructor: body is not a valid string"),
                 )?;

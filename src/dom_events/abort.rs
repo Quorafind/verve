@@ -10,14 +10,18 @@ use crate::native::{arg, closure, type_error};
 /// A signal not aborted, of the realm's own `AbortSignal`.
 pub(crate) fn new_signal(context: &mut Context) -> JsResult<JsObject> {
     let prototype = dom(context)?.abort_signal_proto.to_js_object();
-    Ok(JsObject::from_proto_and_data_in(
-        prototype,
-        TargetData::new(Kind::Signal {
+    let data = TargetData::new(
+        Kind::Signal {
             aborted: false,
             reason: HeapVal::undefined(),
             removals: Vec::new(),
             dependents: Vec::new(),
-        }),
+        },
+        context.heap_mut(),
+    );
+    Ok(JsObject::from_proto_and_data_in(
+        prototype,
+        data,
         context.heap_mut(),
     ))
 }
@@ -62,12 +66,12 @@ pub(crate) fn abort(signal: &JsObject, reason: JsValue, context: &mut Context) -
         return Ok(());
     };
     for (target, listener) in removals {
-        take_off(target.as_js_object(), &listener);
+        take_off(&target.to_js_object(), &listener);
     }
     let event = new_event(context, "abort")?;
     dispatch(signal, &event, context)?;
     for dependent in dependents {
-        abort(dependent.as_js_object(), reason.clone(), context)?;
+        abort(&dependent.to_js_object(), reason.clone(), context)?;
     }
     Ok(())
 }
@@ -114,7 +118,7 @@ pub(super) const SIGNAL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
             0,
             |_, _, signal: &HeapObj, cx| {
                 let reason = dom_exception(cx, "signal timed out", "TimeoutError");
-                abort(signal.as_js_object(), reason, cx)?;
+                abort(&signal.to_js_object(), reason, cx)?;
                 Ok(JsValue::undefined())
             },
             HeapObj::from_js_object(signal.clone()),

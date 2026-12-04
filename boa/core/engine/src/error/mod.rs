@@ -1,7 +1,10 @@
 //! Error-related types and conversions.
 
+mod stored;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use stored::StoredError;
 
 use crate::{
     Context, JsResult, JsString, JsValue,
@@ -9,7 +12,6 @@ use crate::{
         Array,
         error::{Error, ErrorKind},
     },
-    heap::HeapVal,
     js_string,
     object::JsObject,
     property::PropertyDescriptor,
@@ -234,7 +236,7 @@ impl PartialEq for JsError {
 #[derive(Debug, Clone, PartialEq, Eq, Trace, Finalize)]
 #[boa_gc(unsafe_no_drop)]
 enum Repr {
-    Opaque(HeapVal),
+    Opaque(JsValue),
     Native(Box<JsNativeError>),
     Engine(EngineError),
 }
@@ -465,7 +467,7 @@ impl JsError {
             error.stack.0.backtrace().cloned()
         });
         Self {
-            inner: Repr::Opaque(HeapVal::from_js_value(value)),
+            inner: Repr::Opaque(value),
             backtrace,
         }
     }
@@ -511,7 +513,6 @@ impl JsError {
                 Ok(obj.into())
             }
             Repr::Opaque(v) => {
-                let v = v.into_js_value();
                 // Store the backtrace in the Error object for opaque errors
                 // too (e.g. explicit `throw new Error(...)`).
                 if let Some(backtrace) = self.backtrace
@@ -570,7 +571,6 @@ impl JsError {
             Repr::Engine(e) => Err(TryNativeError::EngineError { source: e.clone() }),
             Repr::Native(e) => Ok(e.as_ref().clone()),
             Repr::Opaque(val) => {
-                let val = val.as_js_value();
                 let obj = val
                     .as_object()
                     .ok_or_else(|| TryNativeError::NotAnErrorObject(val.clone()))?;
@@ -687,7 +687,7 @@ impl JsError {
     pub const fn as_opaque(&self) -> Option<&JsValue> {
         match self.inner {
             Repr::Native(_) | Repr::Engine(_) => None,
-            Repr::Opaque(ref v) => Some(v.as_js_value()),
+            Repr::Opaque(ref v) => Some(v),
         }
     }
 
@@ -870,7 +870,7 @@ impl fmt::Display for JsError {
         match &self.inner {
             Repr::Native(e) => e.fmt(f)?,
             Repr::Engine(e) => e.fmt(f)?,
-            Repr::Opaque(v) => v.as_js_value().display().fmt(f)?,
+            Repr::Opaque(v) => v.display().fmt(f)?,
         }
 
         if let Some(shadow_stack) = &self.backtrace {

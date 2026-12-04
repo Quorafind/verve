@@ -127,7 +127,6 @@ impl SegmentIterator {
             // 3. Let segmenter be iterator.[[IteratingSegmenter]].
             let segmenter = iter
                 .segmenter
-                .as_js_object()
                 .downcast_ref::<Segmenter>()
                 .js_expect("segment iterator object should contain a segmenter")
                 .ok()?;

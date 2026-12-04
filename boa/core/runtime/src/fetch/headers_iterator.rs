@@ -60,7 +60,6 @@ impl HeadersIterator {
 
         let element = self
             .iterated_headers
-            .as_js_object()
             .borrow()
             .data()
             .headers

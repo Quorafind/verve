@@ -193,7 +193,7 @@ fn from_stream(
         context,
         "",
         1,
-        |_, args, chunks: &HeapVal, cx| invoke(chunks.as_js_value(), "push", &[arg(args, 0)], cx),
+        |_, args, chunks: &HeapVal, cx| invoke(&chunks.to_js_value(), "push", &[arg(args, 0)], cx),
         HeapVal::from_js_value(chunks.clone()),
     );
     let on_end = native::closure(
@@ -202,12 +202,7 @@ fn from_stream(
         0,
         |_, _, (serial, chunks, init): &(u64, HeapVal, HeapObj), cx| {
             let buffer = native::global(cx, "Buffer")?;
-            let joined = invoke(
-                &buffer,
-                "concat",
-                std::slice::from_ref(chunks.as_js_value()),
-                cx,
-            )?;
+            let joined = invoke(&buffer, "concat", &[chunks.to_js_value()], cx)?;
             let bytes = verve::encoding::bytes_of(&joined, cx)?.unwrap_or_default();
             respond(cx, *serial, bytes, init.to_js_object())?;
             Ok(JsValue::undefined())

@@ -35,7 +35,7 @@ struct FastState {
 }
 
 impl FastState {
-    fn try_new(obj: &JsObject) -> Option<Self> {
+    fn try_new(obj: &HeapObj) -> Option<Self> {
         if !std::ptr::eq(obj.vtable(), &ORDINARY_INTERNAL_METHODS) {
             return None;
         }
@@ -80,7 +80,7 @@ impl FastState {
         })
     }
 
-    fn is_still_valid(&self, obj: &JsObject) -> bool {
+    fn is_still_valid(&self, obj: &HeapObj) -> bool {
         let Ok(obj_ref) = obj.try_borrow() else {
             return false;
         };
@@ -92,7 +92,7 @@ impl FastState {
             return false;
         }
         if let (Some(proto), Some(proto_shape)) = (&self.proto, &self.proto_shape) {
-            let Ok(proto_ref) = proto.as_js_object().try_borrow() else {
+            let Ok(proto_ref) = proto.try_borrow() else {
                 return false;
             };
             let proto_props = proto_ref.properties();
@@ -189,7 +189,7 @@ impl ForInIterator {
             return Ok(None);
         }
         if let Some(ref mut fast) = iterator.fast {
-            if !fast.is_still_valid(iterator.object.as_js_object()) {
+            if !fast.is_still_valid(&iterator.object) {
                 return Err(());
             }
             return if fast.pos < fast.keys.len() {
@@ -203,7 +203,7 @@ impl ForInIterator {
             };
         }
         if !iterator.object_was_visited
-            && let Some(mut fast) = FastState::try_new(iterator.object.as_js_object())
+            && let Some(mut fast) = FastState::try_new(&iterator.object)
         {
             return if fast.pos < fast.keys.len() {
                 let key = fast.keys[fast.pos].clone();
@@ -234,7 +234,7 @@ impl ForInIterator {
 
         // Continue on fast path if active and unmodified.
         if let Some(mut fast) = iterator.fast.take() {
-            if fast.is_still_valid(iterator.object.as_js_object()) {
+            if fast.is_still_valid(&iterator.object) {
                 return if fast.pos < fast.keys.len() {
                     let key = fast.keys[fast.pos].clone();
                     fast.pos += 1;
@@ -247,7 +247,7 @@ impl ForInIterator {
             }
             iterator.deopt_fast(&fast);
         } else if !iterator.object_was_visited
-            && let Some(mut fast) = FastState::try_new(iterator.object.as_js_object())
+            && let Some(mut fast) = FastState::try_new(&iterator.object)
         {
             return if fast.pos < fast.keys.len() {
                 let key = fast.keys[fast.pos].clone();

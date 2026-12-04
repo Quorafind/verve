@@ -274,8 +274,9 @@ pub(crate) fn write_module(
     source_text: &SourceText,
     realm: &Realm,
     interner: &Interner,
+    heap: &mut boa_heap::Heap,
 ) -> Option<Vec<u8>> {
-    let mut writer = Writer::new(realm, interner);
+    let mut writer = Writer::new(realm, interner, heap);
     writer.collect_code(&compiled.codeblock)?;
     let root = writer.scope_ref(&compiled.scope)?;
     writer.collect_scopes()?;
@@ -308,6 +309,7 @@ pub(crate) fn write_script(
     realm: &Realm,
     interner: &Interner,
     global_lexicals: &std::ops::Range<u32>,
+    heap: &mut boa_heap::Heap,
 ) -> Option<Vec<u8>> {
     let parts = realm.scope().parts();
     let start = global_lexicals.start as usize;
@@ -322,7 +324,7 @@ pub(crate) fn write_script(
         }
     }
 
-    let mut writer = Writer::new(realm, interner);
+    let mut writer = Writer::new(realm, interner, heap);
     let mut meta = Vec::new();
     write_u32(&mut meta, lexicals.len() as u32);
     if !lexicals.is_empty() {
@@ -352,6 +354,7 @@ pub(crate) fn write_script(
 
 struct Writer<'a> {
     interner: &'a Interner,
+    heap: &'a mut boa_heap::Heap,
     global: Scope,
     string_ids: FxHashMap<JsString, u32>,
     strings: Vec<JsString>,
@@ -362,9 +365,10 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(realm: &Realm, interner: &'a Interner) -> Self {
+    fn new(realm: &Realm, interner: &'a Interner, heap: &'a mut boa_heap::Heap) -> Self {
         Self {
             interner,
+            heap,
             global: realm.scope().clone(),
             string_ids: FxHashMap::default(),
             strings: Vec::new(),
@@ -476,7 +480,7 @@ impl<'a> Writer<'a> {
 
     /// Numbers a code block and those nested in it, parents first.
     fn collect_code(&mut self, code: &HeapBox<CodeBlock>) -> Option<()> {
-        let code = &CodeBlock::read_back(code)?;
+        let code = &CodeBlock::read_back(code, self.heap)?;
         let address = std::ptr::from_ref::<CodeBlock>(code) as usize;
         if self.code_ids.contains_key(&address) {
             return None;
@@ -626,7 +630,7 @@ impl<'a> Writer<'a> {
                 }
                 Constant::Function(function) => {
                     write_u8(out, 1);
-                    let function = CodeBlock::read_back(function)?;
+                    let function = CodeBlock::read_back(function, self.heap)?;
                     let address = std::ptr::from_ref::<CodeBlock>(&*function) as usize;
                     let id = *self.code_ids.get(&address)?;
                     write_u32(out, id);
@@ -1431,7 +1435,11 @@ impl CachedModule {
     /// Makes the code block `index` from its record, with stubs for the code blocks it nests.
     /// In authenticated on-demand mode (`!self.verified_eagerly`), runs full bytecode, table,
     /// handler, source-map, and global-binding verification on this record before returning it.
-    pub(crate) fn code(self: &Rc<Self>, index: usize) -> Read<CodeBlock> {
+    pub(crate) fn code(
+        self: &Rc<Self>,
+        index: usize,
+        heap: &mut boa_heap::Heap,
+    ) -> Read<CodeBlock> {
         let slice = self.codes_sec.item(&self.bytes, index)?;
         let mut reader = Reader {
             bytes: slice,
@@ -1457,7 +1465,9 @@ impl CachedModule {
         for constant in raw.constants {
             constants.push(match constant {
                 RawConstant::String(string) => Constant::String(string),
-                RawConstant::Function(child) => Constant::Function(HeapBox::new(self.stub(child)?)),
+                RawConstant::Function(child) => {
+                    Constant::Function(HeapBox::new_in(self.stub(child)?, heap))
+                }
                 RawConstant::BigInt(bigint) => Constant::BigInt(bigint),
                 RawConstant::Scope(scope) => Constant::Scope(scope),
             });
@@ -1658,6 +1668,7 @@ pub(crate) fn read_module(
     path: Option<&Path>,
     realm: &Realm,
     interner: &mut Interner,
+    heap: &mut boa_heap::Heap,
 ) -> Read<(ModuleCode, CompiledModule)> {
     read_module_inner(
         CacheBytes::Borrowed(bytes),
@@ -1665,6 +1676,7 @@ pub(crate) fn read_module(
         path,
         realm,
         interner,
+        heap,
         true,
     )
 }
@@ -1678,6 +1690,7 @@ pub(crate) fn read_module_authenticated(
     path: Option<&Path>,
     realm: &Realm,
     interner: &mut Interner,
+    heap: &mut boa_heap::Heap,
 ) -> Read<(ModuleCode, CompiledModule)> {
     read_module_inner(
         CacheBytes::Buffer(bytes),
@@ -1685,6 +1698,7 @@ pub(crate) fn read_module_authenticated(
         path,
         realm,
         interner,
+        heap,
         false,
     )
 }
@@ -1695,6 +1709,7 @@ fn read_module_inner(
     path: Option<&Path>,
     realm: &Realm,
     interner: &mut Interner,
+    heap: &mut boa_heap::Heap,
     eager_verify: bool,
 ) -> Read<(ModuleCode, CompiledModule)> {
     let slice = bytes.as_slice();
@@ -1769,7 +1784,7 @@ fn read_module_inner(
         verified_eagerly: eager_verify,
     });
     let module_scope = module.scope(module_scope_id)?;
-    let codeblock = HeapBox::new(module.code(0)?);
+    let codeblock = HeapBox::new_in(module.code(0, heap)?, heap);
     for (index, _) in &functions {
         match codeblock.constants.get(*index as usize) {
             Some(Constant::Function(_)) => {}
@@ -1800,8 +1815,16 @@ pub(crate) fn read_script(
     source_text: &SourceText,
     path: Option<&Path>,
     realm: &Realm,
+    heap: &mut boa_heap::Heap,
 ) -> Read<(Gc<CodeBlock>, std::ops::Range<u32>)> {
-    read_script_inner(CacheBytes::Borrowed(bytes), source_text, path, realm, true)
+    read_script_inner(
+        CacheBytes::Borrowed(bytes),
+        source_text,
+        path,
+        realm,
+        heap,
+        true,
+    )
 }
 
 /// Authenticated zero-copy version of [`read_script`]: verifies the header, global lexical
@@ -1812,8 +1835,16 @@ pub(crate) fn read_script_authenticated(
     source_text: &SourceText,
     path: Option<&Path>,
     realm: &Realm,
+    heap: &mut boa_heap::Heap,
 ) -> Read<(Gc<CodeBlock>, std::ops::Range<u32>)> {
-    read_script_inner(CacheBytes::Buffer(bytes), source_text, path, realm, false)
+    read_script_inner(
+        CacheBytes::Buffer(bytes),
+        source_text,
+        path,
+        realm,
+        heap,
+        false,
+    )
 }
 
 fn read_script_inner(
@@ -1821,6 +1852,7 @@ fn read_script_inner(
     source_text: &SourceText,
     path: Option<&Path>,
     realm: &Realm,
+    heap: &mut boa_heap::Heap,
     eager_verify: bool,
 ) -> Read<(Gc<CodeBlock>, std::ops::Range<u32>)> {
     let slice = bytes.as_slice();
@@ -1907,7 +1939,7 @@ fn read_script_inner(
         path,
         verified_eagerly: eager_verify,
     });
-    let codeblock = Gc::new(script.code(0)?);
+    let codeblock = HeapBox::new_in(script.code(0, heap)?, heap).into_gc();
     let range = if script.pending_lexicals.is_empty() {
         0..0
     } else {

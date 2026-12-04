@@ -162,19 +162,19 @@ impl OrderedSet {
     /// Valid indices are 0 <= `index` < `self.len()`
     /// Computes in O(1) time.
     #[must_use]
-    pub fn get_index(&self, index: usize) -> Option<&JsValue> {
+    pub fn get_index(&self, index: usize) -> Option<JsValue> {
         if let MapKey::Key(value) = self.inner.get_index(index)? {
-            Some(value.as_js_value())
+            Some(value.to_js_value())
         } else {
             None
         }
     }
 
     /// Return an iterator over the values of the set, in their order
-    pub fn iter(&self) -> impl Iterator<Item = &JsValue> {
+    pub fn iter(&self) -> impl Iterator<Item = JsValue> {
         self.inner.iter().filter_map(|v| {
             if let MapKey::Key(v) = v {
-                Some(v.as_js_value())
+                Some(v.to_js_value())
             } else {
                 None
             }

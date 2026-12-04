@@ -556,6 +556,7 @@ pub struct ByteCompiler<'ctx> {
     pub(crate) emitted_mapped_arguments_object_opcode: bool,
 
     pub(crate) interner: &'ctx mut Interner,
+    pub(crate) heap: &'ctx mut boa_heap::Heap,
     spanned_source_text: SpannedSourceText,
 
     pub(crate) global_lexs: Vec<u32>,
@@ -612,6 +613,7 @@ impl<'ctx> ByteCompiler<'ctx> {
         is_async: bool,
         is_generator: bool,
         interner: &'ctx mut Interner,
+        heap: &'ctx mut boa_heap::Heap,
         in_with: bool,
         spanned_source_text: SpannedSourceText,
         source_path: SourcePath,
@@ -683,6 +685,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             variable_scope,
             lexical_scope,
             interner,
+            heap,
             spanned_source_text,
             source_path,
 
@@ -2513,6 +2516,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 scopes,
                 function.contains_direct_eval,
                 self.interner,
+                self.heap,
             );
 
         self.push_function_to_constants(code)
@@ -2595,6 +2599,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 scopes,
                 function.contains_direct_eval,
                 self.interner,
+                self.heap,
             );
 
         let index = self.push_function_to_constants(code);
@@ -2646,6 +2651,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 scopes,
                 function.contains_direct_eval,
                 self.interner,
+                self.heap,
             );
 
         let index = self.push_function_to_constants(code);
@@ -2819,7 +2825,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 if let Constant::Function(code) = constant
                     && code.is_lazy()
                 {
-                    *code = CodeBlock::compiled_eagerly(code, self.interner);
+                    *code = CodeBlock::compiled_eagerly(code, self.interner, self.heap);
                 }
             }
         }

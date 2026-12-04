@@ -173,7 +173,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
                         "bound",
                         0,
                         |call_this, call_args, (f, domain): &(HeapVal, HeapVal), cx| {
-                            let (f, domain) = (f.as_js_value(), domain.as_js_value());
+                            let (f, domain) = (&f.to_js_value(), &domain.to_js_value());
                             let Some(d) = domain.as_object() else {
                                 return crate::call(cx, f, call_this, call_args);
                             };
@@ -209,7 +209,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
                         "intercepted",
                         0,
                         |call_this, call_args, (f, domain): &(HeapVal, HeapVal), cx| {
-                            let (f, domain) = (f.as_js_value(), domain.as_js_value());
+                            let (f, domain) = (&f.to_js_value(), &domain.to_js_value());
                             let first = arg(call_args, 0);
                             if !first.is_null_or_undefined() {
                                 if let Some(d) = domain.as_object() {
@@ -268,7 +268,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         context,
         "create",
         0,
-        |_, _, ctor: &HeapObj, cx| Ok(ctor.as_js_object().construct(&[], None, cx)?.into()),
+        |_, _, ctor: &HeapObj, cx| Ok(ctor.to_js_object().construct(&[], None, cx)?.into()),
         HeapObj::from(domain_ctor.clone()),
     );
     module.set(js_string!("Domain"), domain_ctor, false, context)?;

@@ -46,7 +46,7 @@ fn classes(context: &mut Context) -> JsResult<HeapBox<Classes>> {
     if let Some(classes) = crate::world::realm_data::<HeapBox<Classes>>(context) {
         return Ok(classes);
     }
-    let classes = HeapBox::new(make_classes(context)?);
+    let classes = HeapBox::new_in(make_classes(context)?, context.heap_mut());
     crate::world::set_realm_data(context, classes.clone());
     Ok(classes)
 }
@@ -523,7 +523,7 @@ fn body_stream(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult
 fn body_used(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     let target = bodied(this)?;
     Ok(with_body(&target, |body, used| {
-        *used || matches!(body, Body::Stream(s) if crate::streams::is_disturbed(s.as_js_object()))
+        *used || matches!(body, Body::Stream(s) if crate::streams::is_disturbed(&s.to_js_object()))
     })
     .unwrap_or(false)
     .into())
@@ -532,7 +532,8 @@ fn body_used(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue
 /// Reads the whole body, once: a promise of its bytes as a `Uint8Array`.
 fn consume(context: &mut Context, target: &JsObject) -> JsResult<JsValue> {
     let taken = with_body(target, |body, used| {
-        let disturbed = matches!(body, Body::Stream(s) if is_disturbed_or_locked(s.as_js_object()));
+        let disturbed =
+            matches!(body, Body::Stream(s) if is_disturbed_or_locked(&s.to_js_object()));
         if *used || disturbed {
             return Err(());
         }
@@ -553,7 +554,7 @@ fn consume(context: &mut Context, target: &JsObject) -> JsResult<JsValue> {
             let bytes = u8array(bytes.clone(), context)?;
             crate::native::settled(Ok(bytes), context)
         }
-        Ok(Body::Stream(stream)) => read_all(context, stream.as_js_object()),
+        Ok(Body::Stream(stream)) => read_all(context, &stream.to_js_object()),
     }
 }
 
@@ -593,7 +594,7 @@ fn collect_step(context: &mut Context, collect: &JsObject) -> JsResult<()> {
         read.into(),
         HeapObj::from(collect.clone()),
         |collect, result, cx| {
-            let collect = collect.as_js_object();
+            let collect = &collect.to_js_object();
             let (reader, resolvers) = {
                 let c = collect.downcast_ref::<Collect>().expect("a collect");
                 (c.reader.to_js_object(), c.resolvers.clone())
@@ -627,7 +628,6 @@ fn collect_step(context: &mut Context, collect: &JsObject) -> JsResult<()> {
         },
         |collect, reason, cx| {
             let resolvers = collect
-                .as_js_object()
                 .downcast_ref::<Collect>()
                 .map(|c| c.resolvers.clone())
                 .expect("a collect");
@@ -779,7 +779,7 @@ fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) ->
             let r = other.downcast_ref::<Request>().expect("a Request");
             (
                 r.fields.clone(),
-                headers_list(r.headers.as_js_object()),
+                headers_list(&r.headers.to_js_object()),
                 r.signal.to_js_value(),
                 Some((r.body.clone(), r.used)),
             )
@@ -952,12 +952,12 @@ const REQUEST_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPo
 /// A body copied for `clone()`: a stream is teed, one branch kept, the other given.
 fn clone_body(context: &mut Context, target: &JsObject) -> JsResult<Body> {
     let (body, used) = with_body(target, |body, used| (body.clone(), *used)).expect("a body");
-    if used || matches!(&body, Body::Stream(s) if is_disturbed_or_locked(s.as_js_object())) {
+    if used || matches!(&body, Body::Stream(s) if is_disturbed_or_locked(&s.to_js_object())) {
         return Err(type_error("Cannot clone a body that was already read"));
     }
     Ok(match &body {
         Body::Stream(stream) => {
-            let (mine, theirs) = crate::streams::tee(context, stream.as_js_object())?;
+            let (mine, theirs) = crate::streams::tee(context, &stream.to_js_object())?;
             with_body(target, |body, _| *body = Body::Stream(HeapObj::from(mine)));
             Body::Stream(HeapObj::from(theirs))
         }
@@ -971,7 +971,7 @@ const REQUEST_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         let body = clone_body(cx, &request)?;
         let (headers, signal, fields) = {
             let r = request.downcast_ref::<Request>().expect("a Request");
-            let list = headers_list(r.headers.as_js_object());
+            let list = headers_list(&r.headers.to_js_object());
             (list, r.signal.clone(), r.fields.clone())
         };
         let headers = new_headers(cx, headers, false)?;
@@ -1147,9 +1147,9 @@ const RESPONSE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         let body = clone_body(cx, &response)?;
         let (headers, status, status_text, kind, url, redirected, immutable) = {
             let r = response.downcast_ref::<Response>().expect("a Response");
-            let immutable = with_headers(r.headers.as_js_object(), |h| h.immutable);
+            let immutable = with_headers(&r.headers.to_js_object(), |h| h.immutable);
             (
-                headers_list(r.headers.as_js_object()),
+                headers_list(&r.headers.to_js_object()),
                 r.status,
                 r.status_text.clone(),
                 r.kind,
@@ -1621,7 +1621,7 @@ pub(crate) fn outgoing(
     let class = classes(context)?.request.to_js_object();
     let request = class.construct(&[input.clone(), init.clone()], None, context)?;
     let body = with_body(&request, |body, used| {
-        if *used || matches!(body, Body::Stream(s) if is_disturbed_or_locked(s.as_js_object())) {
+        if *used || matches!(body, Body::Stream(s) if is_disturbed_or_locked(&s.to_js_object())) {
             return Err(type_error("Body is unusable: Body has already been read"));
         }
         let taken = std::mem::replace(body, Body::Empty);
@@ -1638,7 +1638,7 @@ pub(crate) fn outgoing(
         url: r.fields.url.clone(),
         method: r.fields.method.clone(),
         redirect: r.fields.redirect.clone(),
-        headers: headers_list(r.headers.as_js_object()),
+        headers: headers_list(&r.headers.to_js_object()),
         body,
         signal: r.signal.to_js_value(),
     })

@@ -185,7 +185,6 @@ impl FunctionEnvironment {
         // 2. If envRec.[[FunctionObject]].[[HomeObject]] is undefined, return false; otherwise, return true.
         self.slots
             .function_object
-            .as_js_object()
             .downcast_ref::<OrdinaryFunction>()
             .expect("function object must be function")
             .get_home_object()
@@ -300,15 +299,12 @@ impl FunctionSlots {
     }
 
     /// Returns the value of the `[[FunctionObject]]` internal slot.
-    pub(crate) const fn function_object(&self) -> &JsObject {
-        self.function_object.as_js_object()
+    pub(crate) fn function_object(&self) -> JsObject {
+        self.function_object.to_js_object()
     }
 
     /// Returns the value of the `[[NewTarget]]` internal slot.
-    pub(crate) const fn new_target(&self) -> Option<&JsObject> {
-        match &self.new_target {
-            Some(target) => Some(target.as_js_object()),
-            None => None,
-        }
+    pub(crate) fn new_target(&self) -> Option<JsObject> {
+        self.new_target.as_ref().map(HeapObj::to_js_object)
     }
 }

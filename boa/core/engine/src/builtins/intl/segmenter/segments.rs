@@ -72,7 +72,6 @@ impl Segments {
         // 3. Let segmenter be segments.[[SegmentsSegmenter]].
         let segmenter = segments
             .segmenter
-            .as_js_object()
             .downcast_ref::<Segmenter>()
             .js_expect("segments object should contain a segmenter")?;
 

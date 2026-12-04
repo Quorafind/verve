@@ -59,7 +59,12 @@ impl PendingFunction {
 
     /// Compiles the body, as [`FunctionCompiler::compile`] does for a function it compiles at
     /// once. The functions nested in it are compiled lazily too, unless `eager`.
-    pub(crate) fn compile(self, eager: bool, interner: &mut Interner) -> HeapBox<CodeBlock> {
+    pub(crate) fn compile(
+        self,
+        eager: bool,
+        interner: &mut Interner,
+        heap: &mut boa_heap::Heap,
+    ) -> HeapBox<CodeBlock> {
         let Self {
             compiler,
             parameters,
@@ -79,6 +84,7 @@ impl PendingFunction {
             contains_direct_eval,
             !eager,
             interner,
+            heap,
         )
     }
 }
@@ -188,17 +194,21 @@ impl FunctionCompiler {
         scopes: &FunctionScopes,
         contains_direct_eval: bool,
         interner: &mut Interner,
+        heap: &mut boa_heap::Heap,
     ) -> HeapBox<CodeBlock> {
         if self.lazy {
-            return HeapBox::new(self.stub(
-                parameters,
-                body,
-                variable_environment,
-                lexical_environment,
-                scopes,
-                contains_direct_eval,
-                interner,
-            ));
+            return HeapBox::new_in(
+                self.stub(
+                    parameters,
+                    body,
+                    variable_environment,
+                    lexical_environment,
+                    scopes,
+                    contains_direct_eval,
+                    interner,
+                ),
+                heap,
+            );
         }
         self.compile_now(
             parameters,
@@ -209,6 +219,7 @@ impl FunctionCompiler {
             contains_direct_eval,
             false,
             interner,
+            heap,
         )
     }
 
@@ -271,6 +282,7 @@ impl FunctionCompiler {
         contains_direct_eval: bool,
         lazy_nested: bool,
         interner: &mut Interner,
+        heap: &mut boa_heap::Heap,
     ) -> HeapBox<CodeBlock> {
         self.strict = self.strict || body.strict();
 
@@ -285,6 +297,7 @@ impl FunctionCompiler {
             self.r#async,
             self.generator,
             interner,
+            heap,
             self.in_with,
             self.spanned_source_text,
             self.source_path,
@@ -377,6 +390,6 @@ impl FunctionCompiler {
 
         let code = compiler.finish();
 
-        HeapBox::new(code)
+        HeapBox::new_in(code, heap)
     }
 }

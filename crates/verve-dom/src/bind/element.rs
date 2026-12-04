@@ -351,8 +351,8 @@ pub fn request_scroll(context: &mut Context, request: crate::ScrollRequest) {
             "scroll",
             0,
             |_, _, node: &HeapVal, cx| {
-                let node = node.as_js_value();
-                let Some(id) = node_id(node) else {
+                let node = node.to_js_value();
+                let Some(id) = node_id(&node) else {
                     return Ok(JsValue::undefined());
                 };
                 let root = read_dom(cx, |dom| dom.html);
@@ -366,7 +366,13 @@ pub fn request_scroll(context: &mut Context, request: crate::ScrollRequest) {
                         &[("bubbles", true.into())],
                     )?;
                 } else {
-                    super::events::fire(cx, node, "Event", "scroll", &[("bubbles", false.into())])?;
+                    super::events::fire(
+                        cx,
+                        &node,
+                        "Event",
+                        "scroll",
+                        &[("bubbles", false.into())],
+                    )?;
                 }
                 Ok(JsValue::undefined())
             },

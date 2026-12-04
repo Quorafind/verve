@@ -106,7 +106,7 @@ impl SiteCache {
                     .properties()
                     .storage
                     .get(self.slot.get() as usize)
-                    .is_some_and(|getter| getter.as_js_value().raw_bits() == self.getter.get());
+                    .is_some_and(|getter| getter.raw_bits() == self.getter.get());
             }
         }
         false
@@ -147,7 +147,7 @@ impl SiteCache {
                 else {
                     return;
                 };
-                self.getter.set(getter.as_js_value().raw_bits());
+                self.getter.set(getter.raw_bits());
                 let [tag, pointer] = borrowed.shape().words();
                 self.shape[0].set(tag);
                 self.shape[1].set(pointer);

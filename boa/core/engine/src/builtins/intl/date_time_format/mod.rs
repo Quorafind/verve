@@ -287,7 +287,7 @@ impl DateTimeFormat {
                         };
 
                         // 5. Return ? FormatDateTime(dtf, x).
-                        format_timestamp_with_dtf(dtf.as_js_object().borrow().data(), x, context)
+                        format_timestamp_with_dtf(dtf.borrow().data(), x, context)
                     },
                     HeapObj::from_js_object(dtf_clone),
                 ),

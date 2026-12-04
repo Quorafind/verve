@@ -225,7 +225,7 @@ fn begin(
                 bytes,
                 HeapObj::from_js_object(fetch),
                 |fetch, bytes, cx| {
-                    let fetch = fetch.as_js_object();
+                    let fetch = &fetch.to_js_object();
                     let bytes = crate::encoding::bytes_of(&bytes, cx)?.unwrap_or_default();
                     with(fetch, |f| f.hop.body = Some(bytes));
                     if !with(fetch, |f| f.hop.done) {
@@ -234,7 +234,7 @@ fn begin(
                     Ok(JsValue::undefined())
                 },
                 |fetch, reason, cx| {
-                    fail(fetch.as_js_object(), reason, cx);
+                    fail(&fetch.to_js_object(), reason, cx);
                     Ok(JsValue::undefined())
                 },
             )?;
@@ -663,7 +663,7 @@ fn on_request_error(
     (fetch, hop): &(HeapObj, u32),
     cx: &mut Context,
 ) -> JsResult<JsValue> {
-    let fetch = fetch.as_js_object();
+    let fetch = &fetch.to_js_object();
     if !stale(fetch, *hop) {
         let cause = undici_cause(arg(args, 0), cx)?;
         fail(fetch, cause, cx);
@@ -677,7 +677,7 @@ fn on_response(
     (fetch, hop): &(HeapObj, u32),
     cx: &mut Context,
 ) -> JsResult<JsValue> {
-    let fetch = fetch.as_js_object();
+    let fetch = &fetch.to_js_object();
     let message = arg(args, 0);
     if stale(fetch, *hop) {
         drain(&message, cx)?;
@@ -946,7 +946,7 @@ fn on_body_data(
     fetch: &HeapObj,
     cx: &mut Context,
 ) -> JsResult<JsValue> {
-    let fetch = fetch.as_js_object();
+    let fetch = &fetch.to_js_object();
     let Some(stream) = live_stream(fetch) else {
         return Ok(JsValue::undefined());
     };
@@ -978,7 +978,7 @@ fn on_body_data(
 }
 
 fn on_body_end(_: &JsValue, _: &[JsValue], fetch: &HeapObj, cx: &mut Context) -> JsResult<JsValue> {
-    let fetch = fetch.as_js_object();
+    let fetch = &fetch.to_js_object();
     let Some(stream) = live_stream(fetch) else {
         return Ok(JsValue::undefined());
     };
@@ -1006,7 +1006,7 @@ fn on_body_error(
     fetch: &HeapObj,
     cx: &mut Context,
 ) -> JsResult<JsValue> {
-    let fetch = fetch.as_js_object();
+    let fetch = &fetch.to_js_object();
     if !with(fetch, |f| f.hop.done) {
         fail(fetch, arg(args, 0), cx);
     }
@@ -1015,7 +1015,7 @@ fn on_body_error(
 
 /// The source's `pull`: the reader wants more, so a paused message flows again.
 fn pull_body(_: &JsValue, _: &[JsValue], fetch: &HeapObj, cx: &mut Context) -> JsResult<JsValue> {
-    let message = with(fetch.as_js_object(), |f| {
+    let message = with(&fetch.to_js_object(), |f| {
         std::mem::take(&mut f.hop.paused).then(|| f.message.to_js_value())
     });
     if let Some(message) = message {
@@ -1026,7 +1026,7 @@ fn pull_body(_: &JsValue, _: &[JsValue], fetch: &HeapObj, cx: &mut Context) -> J
 
 /// The source's `cancel`: the reader is done with the body, so is the connection.
 fn cancel_body(_: &JsValue, _: &[JsValue], fetch: &HeapObj, cx: &mut Context) -> JsResult<JsValue> {
-    let fetch = fetch.as_js_object();
+    let fetch = &fetch.to_js_object();
     if !with(fetch, |f| f.hop.done) {
         watch(fetch, cx, |gate| gate.failed(NetError::from_code(-3)));
         finish(fetch, cx)?;
@@ -1051,7 +1051,7 @@ fn watch(fetch: &JsObject, cx: &mut Context, note: impl FnOnce(&mut Gate) -> Opt
 
 /// The signal's `abort`: the response rejects, or its body errors, with the signal's reason.
 fn on_abort(_: &JsValue, _: &[JsValue], fetch: &HeapObj, cx: &mut Context) -> JsResult<JsValue> {
-    let fetch = fetch.as_js_object();
+    let fetch = &fetch.to_js_object();
     if with(fetch, |f| f.hop.done) {
         return Ok(JsValue::undefined());
     }

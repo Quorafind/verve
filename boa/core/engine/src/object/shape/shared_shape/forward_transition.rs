@@ -3,7 +3,7 @@ use std::fmt::Debug;
 use boa_gc::{Finalize, Trace};
 use rustc_hash::FxHashMap;
 
-use crate::heap::{HeapBox, HeapRefCell, HeapWeakBox, HeapWeakObj, gc_collection_epoch};
+use crate::heap::{HeapBox, HeapObj, HeapRefCell, HeapWeakBox, HeapWeakObj, gc_collection_epoch};
 use crate::object::{JsObject, JsPrototype};
 
 use super::{Inner as SharedShapeInner, TransitionKey};
@@ -25,6 +25,13 @@ impl ProtoEntry {
         self.weak_proto
             .upgrade()
             .is_some_and(|live| JsObject::equals(&live, target))
+    }
+
+    /// Verifies that this weak key is still alive and refers to the exact same object as `target`.
+    fn matches_heap(&self, target: &HeapObj) -> bool {
+        self.weak_proto
+            .upgrade()
+            .is_some_and(|live| target.equals_js_object(&live))
     }
 }
 
@@ -206,7 +213,7 @@ impl ForwardTransition {
     /// Insert a prototype transition keyed weakly by the prototype's stable identity hash.
     pub(super) fn insert_prototype(
         &self,
-        key: Option<&crate::heap::HeapObj>,
+        key: Option<&HeapObj>,
         value: &HeapBox<SharedShapeInner>,
     ) {
         let mut this = self.inner.borrow_mut();
@@ -224,10 +231,9 @@ impl ForwardTransition {
         };
 
         let hash = proto.identity_hash();
-        let target = proto.as_js_object();
         let bucket = prototypes.buckets.entry(hash).or_default();
         bucket.retain(ProtoEntry::is_alive);
-        if let Some(existing) = bucket.iter_mut().find(|entry| entry.matches(target)) {
+        if let Some(existing) = bucket.iter_mut().find(|entry| entry.matches_heap(proto)) {
             existing.shape = weak_shape;
         } else {
             bucket.push(ProtoEntry {

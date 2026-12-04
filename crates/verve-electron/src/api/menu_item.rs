@@ -301,10 +301,9 @@ fn click_item(
     (item, user_click): &(HeapObj, HeapVal),
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let item = item.as_js_object();
-    let user_click = user_click.as_js_value();
-    let role = text(item, "role", context)?;
-    let flips = matches!(text(item, "type", context)?.as_str(), "checkbox" | "radio");
+    let item = item.to_js_object();
+    let role = text(&item, "role", context)?;
+    let flips = matches!(text(&item, "type", context)?.as_str(), "checkbox" | "radio");
     if flips && !overrides_check(&role) {
         let checked = native::get(&item.clone().into(), "checked", context)?.to_boolean();
         item.set(js_string!("checked"), !checked, false, context)?;

@@ -267,7 +267,7 @@ fn once_call(
     state: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let state = state.as_js_object();
+    let state = &state.to_js_object();
     if state.get(js_string!("fired"), context)?.to_boolean() {
         return Ok(JsValue::undefined());
     }
@@ -684,7 +684,7 @@ fn static_once(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
         "resolver",
         0,
         |_, args, state: &HeapObj, cx| {
-            let state = state.as_js_object();
+            let state = &state.to_js_object();
             once_settle(state, cx)?;
             let value = array(cx, args.to_vec());
             let resolve = state.get(js_string!("resolve"), cx)?;
@@ -713,7 +713,7 @@ fn static_once(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
                 "errorListener",
                 1,
                 |_, args, state: &HeapObj, cx| {
-                    let state = state.as_js_object();
+                    let state = &state.to_js_object();
                     once_settle(state, cx)?;
                     let reject = state.get(js_string!("reject"), cx)?;
                     crate::call(cx, &reject, &JsValue::undefined(), &[arg(args, 0)])
@@ -740,7 +740,7 @@ fn static_once(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
             "abortListener",
             0,
             |_, _, state: &HeapObj, cx| {
-                let state = state.as_js_object();
+                let state = &state.to_js_object();
                 once_settle(state, cx)?;
                 let signal = state.get(js_string!("signal"), cx)?;
                 let reason = get(&signal, "reason", cx)?;
@@ -819,7 +819,7 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
         "eventHandler",
         0,
         |_, args, state: &HeapObj, cx| {
-            let state = state.as_js_object();
+            let state = &state.to_js_object();
             let value = if is_event_target(&state.get(js_string!("emitter"), cx)?, cx)? {
                 arg(args, 0)
             } else {
@@ -858,7 +858,7 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
                 "errorHandler",
                 1,
                 |_, args, state: &HeapObj, cx| {
-                    let state = state.as_js_object();
+                    let state = &state.to_js_object();
                     on_iterator_stop(state, cx)?;
                     match take_pending(state, cx)? {
                         Some((_, reject)) => {
@@ -893,7 +893,7 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
                 "closeHandler",
                 0,
                 |_, _, state: &HeapObj, cx| {
-                    iterator_return(state.as_js_object(), cx)?;
+                    iterator_return(&state.to_js_object(), cx)?;
                     Ok(JsValue::undefined())
                 },
                 HeapObj::from(state.clone()),
@@ -929,7 +929,7 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
                 "abortListener",
                 0,
                 |_, _, state: &HeapObj, cx| {
-                    let state = state.as_js_object();
+                    let state = &state.to_js_object();
                     let signal = state.get(js_string!("signal"), cx)?;
                     let reason = get(&signal, "reason", cx)?;
                     let error = abort_error(cx, reason);
@@ -967,7 +967,7 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
         "next",
         0,
         |_, _, state: &HeapObj, cx| {
-            let state = state.as_js_object();
+            let state = &state.to_js_object();
             let queue = state.get(js_string!("queue"), cx)?;
             if get(&queue, "length", cx)?.to_number(cx)? > 0. {
                 let value = invoke(&queue, "shift", &[], cx)?;
@@ -996,7 +996,7 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
         "return",
         0,
         |_, _, state: &HeapObj, cx| {
-            iterator_return(state.as_js_object(), cx)?;
+            iterator_return(&state.to_js_object(), cx)?;
             let result = iterator_result(JsValue::undefined(), true, cx)?;
             Ok(JsPromise::resolve(result, cx)?.into())
         },
@@ -1007,7 +1007,7 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
         "throw",
         1,
         |_, args, state: &HeapObj, cx| {
-            let state = state.as_js_object();
+            let state = &state.to_js_object();
             on_iterator_stop(state, cx)?;
             state.set(js_string!("finished"), true, false, cx)?;
             Ok(JsPromise::reject(JsError::from_opaque(arg(args, 0)), cx)?.into())

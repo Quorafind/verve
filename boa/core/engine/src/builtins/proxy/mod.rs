@@ -47,8 +47,8 @@ pub struct Proxy {
 impl Proxy {
     /// Returns the underlying target object if this proxy has not been revoked.
     #[must_use]
-    pub(crate) fn target(&self) -> Option<&JsObject> {
-        self.data.as_ref().map(|(target, _)| target.as_js_object())
+    pub(crate) fn target(&self) -> Option<JsObject> {
+        self.data.as_ref().map(|(target, _)| target.to_js_object())
     }
 }
 
@@ -85,9 +85,9 @@ impl JsData for Proxy {
             return &BASIC;
         };
 
-        if data.0.as_js_object().is_constructor() {
+        if data.0.is_constructor() {
             &CONSTRUCTOR
-        } else if data.0.as_js_object().is_callable() {
+        } else if data.0.is_callable() {
             &CALLABLE
         } else {
             &BASIC
@@ -220,8 +220,7 @@ impl Proxy {
                     // e. Assert: p is a Proxy object.
                     // f. Set p.[[ProxyTarget]] to null.
                     // g. Set p.[[ProxyHandler]] to null.
-                    p.as_js_object()
-                        .downcast_mut::<Proxy>()
+                    p.downcast_mut::<Proxy>()
                         .js_expect("[[RevocableProxy]] must be a proxy object")?
                         .data = None;
                 }

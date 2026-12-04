@@ -216,8 +216,8 @@ pub struct NapiEnv {
     pub(crate) callbacks: RefCell<Vec<CallbackFrame>>,
     pub(crate) refs: RefCell<HashMap<usize, RefSlot>>,
     pub(crate) next_ref_id: Cell<usize>,
-    pub(crate) wraps: RefCell<HashMap<usize, WrapEntry>>,
-    pub(crate) type_tags: RefCell<HashMap<usize, TypeTagEntry>>,
+    pub(crate) wraps: RefCell<HashMap<usize, Vec<WrapEntry>>>,
+    pub(crate) type_tags: RefCell<HashMap<usize, Vec<TypeTagEntry>>>,
     pub(crate) deferreds: RefCell<HashMap<usize, ResolvingFunctions>>,
     pub(crate) next_deferred_id: Cell<usize>,
     pub(crate) async_works: RefCell<HashMap<usize, Arc<AsyncWorkInner>>>,
@@ -320,10 +320,11 @@ impl NapiEnv {
         self.active_ref_count.fetch_sub(1, Ordering::SeqCst);
     }
 
-    /// Returns a stable GC-heap address key for `obj` (always paired with `WeakJsObject::upgrade`
-    /// + `JsObject::equals` to prevent ABA reuse after collection).
+    /// Returns a move-stable identity hash key for `obj` (stored in per-hash buckets and always
+    /// paired with `WeakJsObject::upgrade` + `JsObject::equals` to handle 32-bit hash collisions
+    /// and prevent ABA reuse after collection).
     pub(crate) fn object_id(obj: &JsObject) -> usize {
-        std::ptr::from_ref(obj.as_ref()).cast::<()>() as usize
+        obj.identity_hash() as usize
     }
 
     /// Registers a finalizer to run once the collector has taken `obj`; `from_gc` as in
@@ -631,14 +632,16 @@ impl NapiEnv {
         if collections == self.swept_at.replace(collections) {
             return Vec::new();
         }
-        // The wrap and type-tag tables are keyed by address: entries of dead objects go now,
-        // or every short-lived wrapped object would keep one until the isolate ends.
-        self.wraps
-            .borrow_mut()
-            .retain(|_, entry| entry.weak.upgrade().is_some());
-        self.type_tags
-            .borrow_mut()
-            .retain(|_, entry| entry.weak.upgrade().is_some());
+        // The wrap and type-tag tables are keyed by identity hash: prune dead weak entries so
+        // short-lived wrapped objects do not accumulate until the isolate ends.
+        self.wraps.borrow_mut().retain(|_, bucket| {
+            bucket.retain(|entry| entry.weak.upgrade().is_some());
+            !bucket.is_empty()
+        });
+        self.type_tags.borrow_mut().retain(|_, bucket| {
+            bucket.retain(|entry| entry.weak.upgrade().is_some());
+            !bucket.is_empty()
+        });
         let mut list = self.finalizers.borrow_mut();
         let (dead, alive) = std::mem::take(&mut *list)
             .into_iter()

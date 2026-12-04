@@ -5,10 +5,9 @@
 
 use std::cell::RefCell;
 
-use boa_gc::{Finalize, Gc, Trace, custom_trace};
+use boa_gc::{Finalize, Trace, custom_trace};
 use boa_string::JsString;
 
-use crate::heap::HeapBox;
 use crate::job::NativeAsyncJob;
 use crate::object::internal_methods::InternalMethodCallContext;
 use crate::value::JsVariant;
@@ -27,8 +26,10 @@ use crate::{
 };
 
 mod continuation;
+mod erased;
 
 pub(crate) use continuation::{CoroutineBranch, CoroutineState, NativeCoroutine};
+pub(crate) use erased::DeferredBox;
 
 /// The required signature for all native built-in function pointers.
 ///
@@ -127,25 +128,22 @@ impl JsData for NativeFunctionObject {
 /// to use. All other closures can also be stored in a `NativeFunction`, albeit by using an `unsafe`
 /// API, but note that passing closures implicitly capturing traceable types could cause
 /// **Undefined Behaviour**.
-#[derive(Clone, Finalize)]
+#[derive(Clone, Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
 pub struct NativeFunction {
     inner: Inner,
 }
 
-#[derive(Clone)]
-enum Inner {
-    PointerFn(NativeFunctionPointer),
-    Closure(HeapBox<dyn TraceableClosure>),
-}
+#[derive(Clone, Copy)]
+struct FnPtr(NativeFunctionPointer);
 
-// Manual implementation because deriving `Trace` triggers the `single_use_lifetimes` lint.
-// SAFETY: Only closures can contain `Trace` captures, so this implementation is safe.
-unsafe impl Trace for NativeFunction {
-    custom_trace!(this, mark, {
-        if let Inner::Closure(c) = &this.inner {
-            mark(c);
-        }
-    });
+impl Finalize for FnPtr {}
+
+#[derive(Clone, Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
+enum Inner {
+    PointerFn(#[unsafe_ignore_trace] FnPtr),
+    Closure(DeferredBox<dyn TraceableClosure>),
 }
 
 impl std::fmt::Debug for NativeFunction {
@@ -159,7 +157,7 @@ impl NativeFunction {
     #[inline]
     pub fn from_fn_ptr(function: NativeFunctionPointer) -> Self {
         Self {
-            inner: Inner::PointerFn(function),
+            inner: Inner::PointerFn(FnPtr(function)),
         }
     }
 
@@ -277,18 +275,20 @@ impl NativeFunction {
         F: Fn(&JsValue, &[JsValue], &T, &mut Context) -> JsResult<JsValue> + 'static,
         T: Trace + 'static,
     {
-        // Hopefully, this unsafe operation will be replaced by the `CoerceUnsized` API in the
-        // future: https://github.com/rust-lang/rust/issues/18598
-        let ptr = Gc::into_raw(Gc::new(Closure {
+        let boxed: Box<dyn TraceableClosure> = Box::new(Closure {
             f: closure,
             captures,
-        }));
-        // SAFETY: The pointer returned by `into_raw` is only used to coerce to a trait object,
-        // meaning this is safe.
-        unsafe {
-            Self {
-                inner: Inner::Closure(HeapBox::from_gc(Gc::from_raw(ptr))),
-            }
+        });
+        Self {
+            inner: Inner::Closure(DeferredBox::pending(boxed)),
+        }
+    }
+
+    /// Materializes a pending closure into `heap` as a fixed-size [`HeapBox`].
+    #[inline]
+    pub(crate) fn materialize_in(&mut self, heap: &mut boa_heap::Heap) {
+        if let Inner::Closure(closure) = &mut self.inner {
+            closure.materialize_in(heap);
         }
     }
 
@@ -301,8 +301,8 @@ impl NativeFunction {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         match self.inner {
-            Inner::PointerFn(f) => f(this, args, context),
-            Inner::Closure(ref c) => c.call(this, args, context),
+            Inner::PointerFn(FnPtr(f)) => f(this, args, context),
+            Inner::Closure(ref c) => c.as_inner().call(this, args, context),
         }
     }
 
@@ -313,7 +313,7 @@ impl NativeFunction {
     #[must_use]
     pub(crate) const fn as_fn_ptr(&self) -> Option<NativeFunctionPointer> {
         match &self.inner {
-            Inner::PointerFn(f) => Some(*f),
+            Inner::PointerFn(FnPtr(f)) => Some(*f),
             Inner::Closure(_) => None,
         }
     }

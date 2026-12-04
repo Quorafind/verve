@@ -157,16 +157,16 @@ pub(crate) fn make_classes(
 // ─── MessagePort ────────────────────────────────────────────────────────────────────────────
 
 fn new_port(proto: &JsObject, context: &mut Context) -> JsObject {
-    JsObject::from_proto_and_data_in(
-        proto.clone(),
-        TargetData::new(Kind::Port {
+    let data = TargetData::new(
+        Kind::Port {
             other: None,
             started: false,
             closed: false,
             queue: Vec::new(),
-        }),
+        },
         context.heap_mut(),
-    )
+    );
+    JsObject::from_proto_and_data_in(proto.clone(), data, context.heap_mut())
 }
 
 fn entangle(port: &JsObject, with: &JsObject) -> JsResult<()> {
@@ -201,7 +201,7 @@ fn deliver(
     port: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let port = port.as_js_object();
+    let port = &port.to_js_object();
     let (data, ports) = (arg(args, 0), arg(args, 1));
     let ready = with_target(&port.clone().into(), |target| {
         match &mut *target.kind.borrow_mut() {
@@ -342,7 +342,7 @@ fn with_end<T>(
     let remotes = messaging.remotes.borrow();
     let (_, end) = remotes
         .iter()
-        .find(|(driven, _)| JsObject::equals(driven.as_js_object(), &object))?;
+        .find(|(driven, _)| driven.equals_js_object(&object))?;
     Some(use_end(end))
 }
 
@@ -353,7 +353,7 @@ fn take_end(port: &JsValue, context: &mut Context) -> Option<PortEnd> {
     let mut remotes = messaging.remotes.borrow_mut();
     let at = remotes
         .iter()
-        .position(|(driven, _)| JsObject::equals(driven.as_js_object(), &object))?;
+        .position(|(driven, _)| driven.equals_js_object(&object))?;
     Some(remotes.remove(at).1)
 }
 
@@ -392,7 +392,7 @@ pub fn release_port(port: &JsValue, context: &mut Context) -> JsResult<PortEnd> 
     }
     let (kept, sent) = remote_port_pair();
     if let Some(peer) = peer {
-        attach(peer.as_js_object(), kept, context)?;
+        attach(&peer.to_js_object(), kept, context)?;
     }
     Ok(sent)
 }
@@ -554,14 +554,14 @@ fn make_channel(
         ));
     }
     let name = arg_text(args, 0, context)?;
-    let channel = JsObject::from_proto_and_data_in(
-        prototype.clone(),
-        TargetData::new(Kind::Channel {
+    let data = TargetData::new(
+        Kind::Channel {
             name,
             closed: false,
-        }),
+        },
         context.heap_mut(),
     );
+    let channel = JsObject::from_proto_and_data_in(prototype.clone(), data, context.heap_mut());
     dom(context)?
         .messaging
         .channels
@@ -583,7 +583,7 @@ fn deliver_broadcast(
     channel: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let channel = channel.as_js_object();
+    let channel = &channel.to_js_object();
     if channel_state(&channel.clone().into())?.1 {
         return Ok(JsValue::undefined());
     }
@@ -609,7 +609,7 @@ const CHANNEL_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             .channels
             .borrow()
             .iter()
-            .filter(|c| !JsObject::equals(c.as_js_object(), &me))
+            .filter(|c| !c.equals_js_object(&me))
             .map(HeapObj::to_js_object)
             .collect();
         for channel in listeners {
@@ -639,7 +639,7 @@ const CHANNEL_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             .messaging
             .channels
             .borrow_mut()
-            .retain(|c| !JsObject::equals(c.as_js_object(), &me));
+            .retain(|c| !c.equals_js_object(&me));
         Ok(JsValue::undefined())
     }),
 ];
@@ -700,16 +700,16 @@ fn make_socket(
         ));
     }
     let href = url.to_string();
-    let socket = JsObject::from_proto_and_data_in(
-        prototype.clone(),
-        TargetData::new(Kind::Socket {
+    let data = TargetData::new(
+        Kind::Socket {
             url: href.clone(),
             state: 0,
             binary_type: "blob".into(),
             buffered: 0.,
-        }),
+        },
         context.heap_mut(),
     );
+    let socket = JsObject::from_proto_and_data_in(prototype.clone(), data, context.heap_mut());
     if crate::network::websocket::connect(&socket, &url, &arg(args, 1), context)? {
         return Ok(socket);
     }
@@ -731,7 +731,7 @@ fn fail_socket(
     socket: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let socket = socket.as_js_object();
+    let socket = &socket.to_js_object();
     let url = with_target(&socket.clone().into(), |data| {
         match &mut *data.kind.borrow_mut() {
             Kind::Socket { state, url, .. } if *state != 3 => {

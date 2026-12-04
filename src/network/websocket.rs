@@ -76,7 +76,7 @@ fn flush(target: &JsValue, payload: usize, cx: &mut Context) -> JsResult<()> {
         "",
         0,
         |_, _, (target, payload): &(HeapVal, f64), _| {
-            crate::messaging::socket_part(target.as_js_value(), |_, _, _, buffered| {
+            crate::messaging::socket_part(&target.to_js_value(), |_, _, _, buffered| {
                 *buffered = (*buffered - *payload).max(0.)
             })?;
             Ok(JsValue::undefined())
@@ -303,7 +303,7 @@ pub(crate) fn connect(
         "",
         3,
         |_, args, (target, expected, offered): &(HeapObj, String, Vec<String>), cx| {
-            let target_obj = target.as_js_object();
+            let target_obj = &target.to_js_object();
             let response = arg(args, 0);
             let transport = arg(args, 1);
             let h = get(&response, "headers", cx)?;
@@ -364,7 +364,7 @@ pub(crate) fn connect(
                 1,
                 |_, args, target: &HeapObj, cx| {
                     let bytes = crate::encoding::bytes_of(&arg(args, 0), cx)?.unwrap_or_default();
-                    receive(target.as_js_object(), bytes, cx)?;
+                    receive(&target.to_js_object(), bytes, cx)?;
                     Ok(JsValue::undefined())
                 },
                 target.clone(),
@@ -375,7 +375,7 @@ pub(crate) fn connect(
                 "",
                 0,
                 |_, _, target: &HeapObj, cx| {
-                    finish(target.as_js_object(), 1006, "", false, cx)?;
+                    finish(&target.to_js_object(), 1006, "", false, cx)?;
                     Ok(JsValue::undefined())
                 },
                 target.clone(),
@@ -398,7 +398,7 @@ pub(crate) fn connect(
             "",
             0,
             |_, _, target: &HeapObj, cx| {
-                let target = target.as_js_object();
+                let target = &target.to_js_object();
                 fail(target, cx)?;
                 let request = get(&target.clone().into(), "__wsRequest", cx)?;
                 let socket = get(&request, "socket", cx)?;
@@ -471,7 +471,7 @@ pub(crate) fn close(
             "",
             0,
             |_, _, target: &HeapVal, cx| {
-                let target = target.as_js_value();
+                let target = &target.to_js_value();
                 if crate::messaging::socket_part(target, |_, state, _, _| *state == 2)? {
                     if let Some(object) = target.as_object() {
                         finish(&object, 1006, "", false, cx)?;

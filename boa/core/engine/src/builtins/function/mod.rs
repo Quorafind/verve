@@ -354,9 +354,9 @@ impl OrdinaryFunction {
         self.code.in_class_field_initializer()
     }
 
-    /// Returns a reference to the function `[[HomeObject]]` slot if present.
-    pub(crate) fn get_home_object(&self) -> Option<&JsObject> {
-        self.home_object.as_ref().map(HeapObj::as_js_object)
+    /// Returns the function `[[HomeObject]]` slot if present.
+    pub(crate) fn get_home_object(&self) -> Option<JsObject> {
+        self.home_object.as_ref().map(HeapObj::to_js_object)
     }
 
     ///  Sets the `[[HomeObject]]` slot if present.
@@ -454,7 +454,10 @@ impl IntrinsicObject for BuiltInFunctionObject {
             .length(0)
             .build();
 
-        prototype.set_prototype(Some(realm.intrinsics().constructors().object().prototype()));
+        prototype.set_prototype_in(
+            Some(realm.intrinsics().constructors().object().prototype()),
+            heap,
+        );
     }
 
     fn get(intrinsics: &Intrinsics) -> JsObject {
@@ -804,6 +807,8 @@ impl BuiltInFunctionObject {
             Some(span),
         );
 
+        let realm_scope = context.realm().scope().clone();
+        let (interner, heap) = context.interner_and_heap_mut();
         let code = FunctionCompiler::new(spanned_source_text)
             .name(js_string!("anonymous"))
             .generator(generator)
@@ -813,11 +818,12 @@ impl BuiltInFunctionObject {
             .compile(
                 function.parameters(),
                 function.body(),
-                context.realm().scope().clone(),
-                context.realm().scope().clone(),
+                realm_scope.clone(),
+                realm_scope,
                 function.scopes(),
                 function.contains_direct_eval(),
-                context.interner_mut(),
+                interner,
+                heap,
             );
 
         let saved = context.vm.frame_mut().environments.pop_to_global();
@@ -1155,7 +1161,8 @@ fn compile_lazy_function<'a>(
     let code = function.code.clone();
     let realm = function.realm().clone();
     drop(function);
-    let compiled = CodeBlock::compiled(&code, context.interner_mut()).map_err(|reason| {
+    let (interner, heap) = context.interner_and_heap_mut();
+    let compiled = CodeBlock::compiled(&code, interner, heap).map_err(|reason| {
         JsNativeError::typ()
             .with_message(reason)
             .with_realm(realm.clone())
@@ -1353,7 +1360,9 @@ pub(crate) fn enter_ordinary_function(
     if has_binding_identifier {
         let frame = context.vm.frame_mut();
         let global = frame.realm.environment();
-        let index = frame.environments.push_lexical(1, global);
+        let index = frame
+            .environments
+            .push_lexical(1, global, &mut context.heap);
         frame.environments.put_lexical_value(
             BindingLocatorScope::Stack(index),
             0,
@@ -1376,6 +1385,7 @@ pub(crate) fn enter_ordinary_function(
             scope,
             FunctionSlots::new(this, function_object.clone(), None),
             global,
+            &mut context.heap,
         );
     }
 
@@ -1414,9 +1424,7 @@ fn own_prototype_object(new_target: &JsValue, context: &mut Context) -> Option<J
         }
         slot
     };
-    properties.storage[slot.index as usize]
-        .as_js_value()
-        .as_object()
+    properties.storage[slot.index as usize].as_object()
 }
 
 /// The `this` of a construct call of `this_function_object` with `new_target`: the new object of
@@ -1470,7 +1478,9 @@ fn push_construct_scopes(
     if has_binding_identifier {
         let frame = context.vm.frame_mut();
         let global = frame.realm.environment();
-        let index = frame.environments.push_lexical(1, global);
+        let index = frame
+            .environments
+            .push_lexical(1, global, &mut context.heap);
         frame.environments.put_lexical_value(
             BindingLocatorScope::Stack(index),
             0,
@@ -1499,6 +1509,7 @@ fn push_construct_scopes(
                 ),
             ),
             global,
+            &mut context.heap,
         );
     }
     Ok(())

@@ -108,6 +108,7 @@ impl ByteCompiler<'_> {
             false,
             false,
             self.interner,
+            self.heap,
             self.in_with,
             spanned_source_text,
             self.source_path.clone(),
@@ -173,7 +174,7 @@ impl ByteCompiler<'_> {
             class.super_ref.is_some(),
         );
 
-        let code = HeapBox::new(compiler.finish());
+        let code = HeapBox::new_in(compiler.finish(), self.heap);
         let index = self.push_function_to_constants(code);
 
         let class_register = self.register_allocator.alloc();
@@ -434,6 +435,7 @@ impl ByteCompiler<'_> {
                         false,
                         false,
                         self.interner,
+                        self.heap,
                         self.in_with,
                         self.spanned_source_text.clone_only_source(),
                         self.source_path.clone(),
@@ -461,7 +463,7 @@ impl ByteCompiler<'_> {
 
                     field_compiler.code_block_flags |= CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER;
 
-                    let code = HeapBox::new(field_compiler.finish());
+                    let code = HeapBox::new_in(field_compiler.finish(), self.heap);
                     let index = self.push_function_to_constants(code);
 
                     let dst = self.register_allocator.alloc();
@@ -486,6 +488,7 @@ impl ByteCompiler<'_> {
                         false,
                         false,
                         self.interner,
+                        self.heap,
                         self.in_with,
                         self.spanned_source_text.clone_only_source(),
                         self.source_path.clone(),
@@ -508,7 +511,7 @@ impl ByteCompiler<'_> {
 
                     field_compiler.code_block_flags |= CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER;
 
-                    let code = HeapBox::new(field_compiler.finish());
+                    let code = HeapBox::new_in(field_compiler.finish(), self.heap);
                     let index = self.push_function_to_constants(code);
                     let dst = self.register_allocator.alloc();
                     self.emit_get_function(&dst, index);
@@ -539,6 +542,7 @@ impl ByteCompiler<'_> {
                         false,
                         false,
                         self.interner,
+                        self.heap,
                         self.in_with,
                         self.spanned_source_text.clone_only_source(),
                         self.source_path.clone(),
@@ -565,7 +569,7 @@ impl ByteCompiler<'_> {
                     field_compiler.code_block_flags |= CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER;
 
                     let code = field_compiler.finish();
-                    let code = HeapBox::new(code);
+                    let code = HeapBox::new_in(code, self.heap);
 
                     static_elements.push(StaticElement::StaticField {
                         code,
@@ -584,6 +588,7 @@ impl ByteCompiler<'_> {
                         false,
                         false,
                         self.interner,
+                        self.heap,
                         self.in_with,
                         self.spanned_source_text.clone_only_source(),
                         self.source_path.clone(),
@@ -610,7 +615,7 @@ impl ByteCompiler<'_> {
                     field_compiler.code_block_flags |= CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER;
 
                     let code = field_compiler.finish();
-                    let code = HeapBox::new(code);
+                    let code = HeapBox::new_in(code, self.heap);
 
                     static_elements.push(StaticElement::StaticField {
                         code,
@@ -628,6 +633,7 @@ impl ByteCompiler<'_> {
                         false,
                         false,
                         self.interner,
+                        self.heap,
                         self.in_with,
                         self.spanned_source_text.clone_only_source(),
                         self.source_path.clone(),
@@ -654,7 +660,7 @@ impl ByteCompiler<'_> {
                         );
                     }
 
-                    let code = HeapBox::new(compiler.finish());
+                    let code = HeapBox::new_in(compiler.finish(), self.heap);
                     static_elements.push(StaticElement::StaticBlock(code));
                 }
             }

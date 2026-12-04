@@ -46,13 +46,13 @@ impl HeapResolvers {
 
     pub(crate) fn resolve(&self, value: JsValue, context: &mut Context) -> JsResult<JsValue> {
         self.resolve
-            .as_js_object()
+            .to_js_object()
             .call(&JsValue::undefined(), &[value], context)
     }
 
     pub(crate) fn reject(&self, reason: JsValue, context: &mut Context) -> JsResult<JsValue> {
         self.reject
-            .as_js_object()
+            .to_js_object()
             .call(&JsValue::undefined(), &[reason], context)
     }
 }
@@ -566,7 +566,7 @@ fn construct(
     (prototype, init): &(HeapObj, InitBox),
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let target = instance(this, prototype.as_js_object(), context)?;
+    let target = instance(this, &prototype.to_js_object(), context)?;
     (init.0)(&target, args, context)?;
     Ok(target.into())
 }
@@ -753,7 +753,7 @@ pub fn lazy_global(context: &mut Context, name: &str, make: GlobalMaker) -> JsRe
         &realm,
         NativeFunction::from_copy_closure_with_captures(
             |_, _, (cell, make, name): &(HeapObj, MakerBox, String), context| {
-                let cell = cell.as_js_object();
+                let cell = &cell.to_js_object();
                 if cell.has_own_property(js_string!("value"), context)? {
                     return cell.get(js_string!("value"), context);
                 }
@@ -781,7 +781,7 @@ pub fn lazy_global(context: &mut Context, name: &str, make: GlobalMaker) -> JsRe
         &realm,
         NativeFunction::from_copy_closure_with_captures(
             |_, args, cell: &HeapObj, context| {
-                cell.as_js_object()
+                cell.to_js_object()
                     .set(js_string!("value"), arg(args, 0), false, context)?;
                 Ok(JsValue::undefined())
             },

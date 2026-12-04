@@ -5,8 +5,9 @@
 //! and the guard below answers whether any of that protocol has been touched.
 
 use crate::{
-    Context, JsValue,
+    Context,
     builtins::iterable::Stepper,
+    heap::HeapVal,
     js_string,
     object::{JsObject, PropertyMap},
     property::PropertyKey,
@@ -47,8 +48,8 @@ pub(crate) fn entry_destructuring_is_unobservable(context: &Context) -> bool {
 
     holds(&array_prototype, &iterator_key, |method| {
         method
-            .as_object()
-            .is_some_and(|method| JsObject::equals(&method, &values))
+            .as_heap_object()
+            .is_some_and(|method| method.equals_js_object(&values))
     }) && holds(&array_iterator_prototype, &next_key, |next| {
         matches!(Stepper::of(next, context), Some(Stepper::Array))
     }) && lacks_and_inherits(
@@ -62,7 +63,7 @@ pub(crate) fn entry_destructuring_is_unobservable(context: &Context) -> bool {
 /// What an ordinary object holds under a string or symbol key of its own.
 enum Own<'a> {
     Absent,
-    Data(&'a JsValue),
+    Data(&'a HeapVal),
     Accessor,
 }
 
@@ -70,12 +71,12 @@ fn own<'a>(properties: &'a PropertyMap, key: &PropertyKey) -> Own<'a> {
     match properties.shape.lookup(key) {
         None => Own::Absent,
         Some(slot) if slot.attributes.is_accessor_descriptor() => Own::Accessor,
-        Some(slot) => Own::Data(properties.storage[slot.index as usize].as_js_value()),
+        Some(slot) => Own::Data(&properties.storage[slot.index as usize]),
     }
 }
 
 /// Whether `object` has an own data property `key` holding `expected`.
-fn holds(object: &JsObject, key: &PropertyKey, expected: impl Fn(&JsValue) -> bool) -> bool {
+fn holds(object: &JsObject, key: &PropertyKey, expected: impl Fn(&HeapVal) -> bool) -> bool {
     object.try_borrow().is_ok_and(
         |object| matches!(own(object.properties(), key), Own::Data(value) if expected(value)),
     )

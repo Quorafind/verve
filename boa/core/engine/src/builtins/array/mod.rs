@@ -953,7 +953,7 @@ impl Array {
             return None;
         }
         let properties = object.properties();
-        let len = properties.storage.first()?.as_js_value().as_number()?;
+        let len = properties.storage.first()?.as_number()?;
         let elements = match &properties.indexed_properties {
             IndexedProperties::DenseI32(vec) => vec.len(),
             IndexedProperties::DenseF64(vec) => vec.len(),
@@ -3433,37 +3433,37 @@ impl Array {
         {
             let mut obj = unscopable_list.borrow_mut();
             // 2. Perform ! CreateDataPropertyOrThrow(unscopableList, "at", true).
-            obj.insert(js_string!("at"), true_prop.clone());
+            obj.insert_in(js_string!("at"), true_prop.clone(), heap);
             // 3. Perform ! CreateDataPropertyOrThrow(unscopableList, "copyWithin", true).
-            obj.insert(js_string!("copyWithin"), true_prop.clone());
+            obj.insert_in(js_string!("copyWithin"), true_prop.clone(), heap);
             // 4. Perform ! CreateDataPropertyOrThrow(unscopableList, "entries", true).
-            obj.insert(js_string!("entries"), true_prop.clone());
+            obj.insert_in(js_string!("entries"), true_prop.clone(), heap);
             // 5. Perform ! CreateDataPropertyOrThrow(unscopableList, "fill", true).
-            obj.insert(js_string!("fill"), true_prop.clone());
+            obj.insert_in(js_string!("fill"), true_prop.clone(), heap);
             // 6. Perform ! CreateDataPropertyOrThrow(unscopableList, "find", true).
-            obj.insert(js_string!("find"), true_prop.clone());
+            obj.insert_in(js_string!("find"), true_prop.clone(), heap);
             // 7. Perform ! CreateDataPropertyOrThrow(unscopableList, "findIndex", true).
-            obj.insert(js_string!("findIndex"), true_prop.clone());
+            obj.insert_in(js_string!("findIndex"), true_prop.clone(), heap);
             // 8. Perform ! CreateDataPropertyOrThrow(unscopableList, "findLast", true).
-            obj.insert(js_string!("findLast"), true_prop.clone());
+            obj.insert_in(js_string!("findLast"), true_prop.clone(), heap);
             // 9. Perform ! CreateDataPropertyOrThrow(unscopableList, "findLastIndex", true).
-            obj.insert(js_string!("findLastIndex"), true_prop.clone());
+            obj.insert_in(js_string!("findLastIndex"), true_prop.clone(), heap);
             // 10. Perform ! CreateDataPropertyOrThrow(unscopableList, "flat", true).
-            obj.insert(js_string!("flat"), true_prop.clone());
+            obj.insert_in(js_string!("flat"), true_prop.clone(), heap);
             // 11. Perform ! CreateDataPropertyOrThrow(unscopableList, "flatMap", true).
-            obj.insert(js_string!("flatMap"), true_prop.clone());
+            obj.insert_in(js_string!("flatMap"), true_prop.clone(), heap);
             // 12. Perform ! CreateDataPropertyOrThrow(unscopableList, "includes", true).
-            obj.insert(js_string!("includes"), true_prop.clone());
+            obj.insert_in(js_string!("includes"), true_prop.clone(), heap);
             // 13. Perform ! CreateDataPropertyOrThrow(unscopableList, "keys", true).
-            obj.insert(js_string!("keys"), true_prop.clone());
+            obj.insert_in(js_string!("keys"), true_prop.clone(), heap);
             // 14. Perform ! CreateDataPropertyOrThrow(unscopableList, "toReversed", true).
-            obj.insert(js_string!("toReversed"), true_prop.clone());
+            obj.insert_in(js_string!("toReversed"), true_prop.clone(), heap);
             // 15. Perform ! CreateDataPropertyOrThrow(unscopableList, "toSorted", true).
-            obj.insert(js_string!("toSorted"), true_prop.clone());
+            obj.insert_in(js_string!("toSorted"), true_prop.clone(), heap);
             // 16. Perform ! CreateDataPropertyOrThrow(unscopableList, "toSpliced", true).
-            obj.insert(js_string!("toSpliced"), true_prop.clone());
+            obj.insert_in(js_string!("toSpliced"), true_prop.clone(), heap);
             // 17. Perform ! CreateDataPropertyOrThrow(unscopableList, "values", true).
-            obj.insert(js_string!("values"), true_prop);
+            obj.insert_in(js_string!("values"), true_prop, heap);
         }
 
         // 13. Return unscopableList.

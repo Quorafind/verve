@@ -430,7 +430,7 @@ fn abort(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsVal
             context,
             "",
             0,
-            |_, _, this: &HeapVal, cx| invoke(this.as_js_value(), "emit", &[js_text("abort")], cx),
+            |_, _, this: &HeapVal, cx| invoke(&this.to_js_value(), "emit", &[js_text("abort")], cx),
             HeapVal::from_js_value(this.clone()),
         );
         let process = native::global(context, "process")?;

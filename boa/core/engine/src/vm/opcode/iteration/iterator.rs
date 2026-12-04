@@ -264,7 +264,7 @@ impl IteratorValue {
     #[inline(always)]
     pub(crate) fn operation(value: RegisterOperand, context: &mut Context) -> JsResult<()> {
         let record = context.vm.frame().iterators.last();
-        if let Some(iter_value) = record.and_then(IteratorRecord::unboxed_value).cloned() {
+        if let Some(iter_value) = record.and_then(IteratorRecord::unboxed_value) {
             context.vm.set_register(value.into(), iter_value);
             return Ok(());
         }

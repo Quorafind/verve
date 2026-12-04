@@ -78,7 +78,7 @@ fn fetch_of(
 ) -> JsResult<JsValue> {
     let input = arg(args, 0);
     let is_request =
-        input.is_object() && input.instance_of(captures.request.as_js_value(), context)?;
+        input.is_object() && input.instance_of(&captures.request.to_js_value(), context)?;
     let address = if is_request {
         text_of(&get(&input, "url", context)?, context)?
     } else {
@@ -115,7 +115,7 @@ fn fetch_of(
             sent[0] = js_text(url.as_str());
         }
     }
-    captures.original.as_js_object().call(this, &sent, context)
+    captures.original.to_js_object().call(this, &sent, context)
 }
 
 /// Whether a page with no origin (a document of a non-standard custom scheme) asks `url`, a

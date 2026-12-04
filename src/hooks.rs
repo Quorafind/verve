@@ -95,9 +95,9 @@ pub(crate) fn carry_callback(callback: JsValue, context: &mut Context) -> JsValu
         "",
         0,
         |this, args, (callback, pairs): &(HeapVal, HeapVal), cx| {
-            let snapshot = snapshot_of(pairs.as_js_value(), cx)?;
+            let snapshot = snapshot_of(&pairs.to_js_value(), cx)?;
             within(cx, snapshot, |cx| {
-                crate::call(cx, callback.as_js_value(), this, args)
+                crate::call(cx, &callback.to_js_value(), this, args)
             })
         },
         (
@@ -410,7 +410,7 @@ fn snapshot(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsVal
         "runInAsyncScope",
         1,
         |_, args, pairs: &HeapVal, cx| {
-            let snapshot = snapshot_of(pairs.as_js_value(), cx)?;
+            let snapshot = snapshot_of(&pairs.to_js_value(), cx)?;
             within(cx, snapshot, |cx| call_rest(cx, args, 0))
         },
         HeapVal::from_js_value(pairs),
@@ -426,14 +426,14 @@ fn bound(context: &mut Context, f: JsValue, this: JsValue) -> JsValue {
         "bound",
         0,
         |call_this, args, (f, this, pairs): &(HeapVal, HeapVal, HeapVal), cx| {
-            let snapshot = snapshot_of(pairs.as_js_value(), cx)?;
-            let this = if this.as_js_value().is_undefined() {
+            let snapshot = snapshot_of(&pairs.to_js_value(), cx)?;
+            let this = if this.is_undefined() {
                 call_this.clone()
             } else {
                 this.to_js_value()
             };
             within(cx, snapshot, |cx| {
-                crate::call(cx, f.as_js_value(), &this, args)
+                crate::call(cx, &f.to_js_value(), &this, args)
             })
         },
         (

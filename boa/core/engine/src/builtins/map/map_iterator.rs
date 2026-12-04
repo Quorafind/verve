@@ -37,7 +37,7 @@ impl MapIteratorLock {
     /// abandoned half-way is finalized instead.
     fn release(mut self) {
         if let Some(js_object) = self.0.take() {
-            js_object.as_js_object().borrow_mut().data_mut().unlock();
+            js_object.borrow_mut().data_mut().unlock();
         }
     }
 }
@@ -45,7 +45,7 @@ impl MapIteratorLock {
 impl Finalize for MapIteratorLock {
     fn finalize(&self) {
         if let Some(js_object) = &self.0 {
-            js_object.as_js_object().borrow_mut().data_mut().unlock();
+            js_object.borrow_mut().data_mut().unlock();
         }
     }
 }
@@ -142,18 +142,12 @@ impl MapIterator {
 
         if let Some(obj) = map_iterator.iterated_map.take() {
             let e = {
-                let entries = obj
-                    .0
-                    .as_ref()
-                    .expect("a taken lock is still held here")
-                    .as_js_object();
+                let entries = obj.0.as_ref().expect("a taken lock is still held here");
                 let mut entries = entries.borrow_mut();
                 let entries = entries.data_mut();
                 let len = entries.full_len();
                 loop {
-                    let element = entries
-                        .get_index(map_iterator.next_index)
-                        .map(|(v, k)| (v.clone(), k.clone()));
+                    let element = entries.get_index(map_iterator.next_index);
                     map_iterator.next_index += 1;
                     if element.is_some() || map_iterator.next_index >= len {
                         break element;

@@ -170,7 +170,8 @@ pub trait HostHooks {
     ///
     /// [ihdr]: https://tc39.es/ecma262/#sec-initializehostdefinedrealm
     fn create_global_object(&self, intrinsics: &Intrinsics) -> JsObject {
-        JsObject::with_object_proto(intrinsics)
+        let mut heap = boa_heap::Heap::new();
+        JsObject::with_object_proto_in(intrinsics.constructors().object().prototype(), &mut heap)
     }
 
     /// Creates the global object of a new [`Context`] from the initial intrinsics in `heap`.
@@ -181,9 +182,9 @@ pub trait HostHooks {
     fn create_global_object_in(
         &self,
         intrinsics: &Intrinsics,
-        _heap: &mut boa_heap::Heap,
+        heap: &mut boa_heap::Heap,
     ) -> JsObject {
-        self.create_global_object(intrinsics)
+        JsObject::with_object_proto_in(intrinsics.constructors().object().prototype(), heap)
     }
 
     /// Creates the global `this` of a new [`Context`] from the initial intrinsics.

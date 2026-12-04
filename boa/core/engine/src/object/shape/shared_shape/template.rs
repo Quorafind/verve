@@ -28,9 +28,13 @@ impl ObjectTemplate {
         }
     }
 
-    /// Create and [`ObjectTemplate`] with a prototype.
-    pub(crate) fn with_prototype(shape: &SharedShape, prototype: JsObject) -> Self {
-        let shape = shape.change_prototype_transition(Some(prototype));
+    /// Create an [`ObjectTemplate`] with a prototype.
+    pub(crate) fn with_prototype(
+        shape: &SharedShape,
+        prototype: JsObject,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
+        let shape = shape.change_prototype_transition(Some(prototype), heap);
         Self { shape }
     }
 
@@ -42,8 +46,14 @@ impl ObjectTemplate {
     /// Set the prototype of the [`ObjectTemplate`].
     ///
     /// This assumes that the prototype has not been set yet.
-    pub(crate) fn set_prototype(&mut self, prototype: JsObject) -> &mut Self {
-        self.shape = self.shape.change_prototype_transition(Some(prototype));
+    pub(crate) fn set_prototype(
+        &mut self,
+        prototype: JsObject,
+        heap: &mut boa_heap::Heap,
+    ) -> &mut Self {
+        self.shape = self
+            .shape
+            .change_prototype_transition(Some(prototype), heap);
         self
     }
 
@@ -56,14 +66,22 @@ impl ObjectTemplate {
     ///
     /// This assumes that the property with the given key was not previously set
     /// and that it's a string or symbol.
-    pub(crate) fn property(&mut self, key: PropertyKey, attributes: Attribute) -> &mut Self {
+    pub(crate) fn property(
+        &mut self,
+        key: PropertyKey,
+        attributes: Attribute,
+        heap: &mut boa_heap::Heap,
+    ) -> &mut Self {
         debug_assert!(!matches!(&key, PropertyKey::Index(_)));
 
         let attributes = SlotAttributes::from_bits_truncate(attributes.bits());
-        self.shape = self.shape.insert_property_transition(TransitionKey {
-            property_key: key,
-            attributes,
-        });
+        self.shape = self.shape.insert_property_transition(
+            TransitionKey {
+                property_key: key,
+                attributes,
+            },
+            heap,
+        );
         self
     }
 
@@ -77,6 +95,7 @@ impl ObjectTemplate {
         get: bool,
         set: bool,
         attributes: Attribute,
+        heap: &mut boa_heap::Heap,
     ) -> &mut Self {
         // TODO: We don't support indexed keys.
         debug_assert!(!matches!(&key, PropertyKey::Index(_)));
@@ -98,29 +117,21 @@ impl ObjectTemplate {
             result
         };
 
-        self.shape = self.shape.insert_property_transition(TransitionKey {
-            property_key: key,
-            attributes,
-        });
+        self.shape = self.shape.insert_property_transition(
+            TransitionKey {
+                property_key: key,
+                attributes,
+            },
+            heap,
+        );
         self
     }
 
-    /// Create an object from the [`ObjectTemplate`].
-    ///
-    /// The storage must match the properties provided.
+    /// Create an object from the [`ObjectTemplate`] (test-only transitional entry point).
+    #[cfg(test)]
     pub(crate) fn create<T: NativeObject>(&self, data: T, storage: Vec<JsValue>) -> JsObject {
-        let internal_methods = data.internal_methods();
-
-        let mut object = Object {
-            data: ObjectData::new(data),
-            extensible: true,
-            properties: PropertyMap::new(self.shape.clone().into(), IndexedProperties::default()),
-            private_elements: ThinVec::new(),
-        };
-
-        object.properties.storage = storage.into_iter().map(HeapVal::from_js_value).collect();
-
-        JsObject::from_object_and_vtable(object, internal_methods)
+        let mut heap = boa_heap::Heap::new();
+        self.create_in(data, storage, &mut heap)
     }
 
     /// Create an object from the [`ObjectTemplate`] in `heap`.

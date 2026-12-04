@@ -146,7 +146,7 @@ pub(super) fn attach(
         "",
         0,
         |_, _, owner: &HeapObj, cx| {
-            disconnected(owner.as_js_object(), cx)?;
+            disconnected(&owner.to_js_object(), cx)?;
             Ok(JsValue::undefined())
         },
         HeapObj::from(owner.clone()),

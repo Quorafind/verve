@@ -258,10 +258,13 @@ pub(super) fn capture_stack_trace(
 
     // The stack is formatted when first read, as in V8, so a `message` or `name` set after the
     // capture is in its first line.
-    let captured = HeapBox::new(Captured {
-        backtrace,
-        formatted: HeapRefCell::new(None),
-    });
+    let captured = HeapBox::new_in(
+        Captured {
+            backtrace,
+            formatted: HeapRefCell::new(None),
+        },
+        &mut context.heap,
+    );
     let get = FunctionObjectBuilder::new(
         context.vm.realm(),
         NativeFunction::from_copy_closure_with_captures(

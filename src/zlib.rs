@@ -1310,13 +1310,15 @@ fn construct_web_codec(
                 type_error("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'")
             })?;
             web_codec_step(
-                state.as_js_object(),
+                &state.to_js_object(),
                 controller,
                 |codec| codec.push(&bytes),
                 cx,
             )
         },
-        |state, controller, cx| web_codec_step(state.as_js_object(), controller, Codec::finish, cx),
+        |state, controller, cx| {
+            web_codec_step(&state.to_js_object(), controller, Codec::finish, cx)
+        },
     )?;
     Ok(crate::streams::pair_instance(
         context,

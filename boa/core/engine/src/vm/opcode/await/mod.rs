@@ -56,7 +56,7 @@ impl Await {
 
         let r#gen = GeneratorContext::from_current(context, None);
 
-        let captures = HeapBox::new(Cell::new(Some(r#gen)));
+        let captures = HeapBox::new_in(Cell::new(Some(r#gen)), &mut context.heap);
 
         // 3. Let fulfilledClosure be a new Abstract Closure with parameters (value) that captures asyncContext and performs the following steps when called:
         // 4. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).

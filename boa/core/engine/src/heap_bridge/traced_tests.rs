@@ -245,11 +245,11 @@ fn transitional_slot_wrappers_layout_and_semantics() {
     let handle = std::thread::spawn(|| {
         boa_gc::set_zeal(GcZeal::Off);
         let hv = HeapVal::from(JsValue::from(99));
-        assert_eq!(hv.as_js_value().as_i32(), Some(99));
+        assert_eq!(hv.as_i32(), Some(99));
         assert_eq!(hv.to_js_value().as_i32(), Some(99));
         assert_eq!(hv.clone().into_js_value().as_i32(), Some(99));
-        assert!(HeapVal::undefined().as_js_value().is_undefined());
-        assert!(HeapVal::null().as_js_value().is_null());
+        assert!(HeapVal::undefined().is_undefined());
+        assert!(HeapVal::null().is_null());
 
         let obj = JsObject::with_null_proto();
         let ho = HeapObj::from(obj.clone());
@@ -270,7 +270,8 @@ fn transitional_slot_wrappers_layout_and_semantics() {
         assert!(!weak_obj.is_alive());
         assert!(weak_obj.upgrade().is_none());
 
-        let boxed = HeapBox::new(HeapRefCell::new(10u32));
+        let mut heap = boa_heap::Heap::new();
+        let boxed = HeapBox::new_in(HeapRefCell::new(10u32), &mut heap);
         let weak_box = HeapWeakBox::from_box(&boxed);
         assert!(weak_box.points_to(&boxed));
         assert_eq!(*boxed.borrow(), 10);
@@ -295,11 +296,12 @@ fn transitional_slot_wrappers_layout_and_semantics() {
 fn forward_transition_weak_prototype_keys_collect_and_prune_dead_entries() {
     let handle = std::thread::spawn(|| {
         boa_gc::set_zeal(GcZeal::Off);
-        let root = SharedShape::root();
+        let mut heap = boa_heap::Heap::new();
+        let root = SharedShape::root_in(&mut heap);
 
-        let proto_a = JsObject::with_null_proto();
+        let proto_a = JsObject::with_null_proto_in(&mut heap);
         let weak_a = HeapWeakObj::from_js_object(&proto_a);
-        let shape_a = root.change_prototype_transition(Some(proto_a.clone()));
+        let shape_a = root.change_prototype_transition(Some(proto_a.clone()), &mut heap);
         assert_eq!(root.prototype_transitions_count().0, 1);
         assert_eq!(
             root.lookup_prototype_transition(&Some(proto_a.clone()))
@@ -319,12 +321,12 @@ fn forward_transition_weak_prototype_keys_collect_and_prune_dead_entries() {
         assert_eq!(root.prototype_transitions_count().0, 0);
 
         // Mix one dying prototype with one live prototype; inserting a third prunes only the dead one.
-        let proto_dead = JsObject::with_null_proto();
+        let proto_dead = JsObject::with_null_proto_in(&mut heap);
         let weak_dead = HeapWeakObj::from_js_object(&proto_dead);
-        let shape_dead = root.change_prototype_transition(Some(proto_dead.clone()));
+        let shape_dead = root.change_prototype_transition(Some(proto_dead.clone()), &mut heap);
 
-        let proto_live = JsObject::with_null_proto();
-        let shape_live = root.change_prototype_transition(Some(proto_live.clone()));
+        let proto_live = JsObject::with_null_proto_in(&mut heap);
+        let shape_live = root.change_prototype_transition(Some(proto_live.clone()), &mut heap);
         assert_eq!(root.prototype_transitions_count().0, 2);
 
         drop(shape_dead);
@@ -332,8 +334,8 @@ fn forward_transition_weak_prototype_keys_collect_and_prune_dead_entries() {
         boa_gc::force_collect();
         assert!(!weak_dead.is_alive());
 
-        let proto_new = JsObject::with_null_proto();
-        let shape_new = root.change_prototype_transition(Some(proto_new.clone()));
+        let proto_new = JsObject::with_null_proto_in(&mut heap);
+        let shape_new = root.change_prototype_transition(Some(proto_new.clone()), &mut heap);
         assert_eq!(root.prototype_transitions_count().0, 2);
         assert_eq!(
             root.lookup_prototype_transition(&Some(proto_live))
@@ -482,10 +484,11 @@ fn js_object_identity_hash_lazy_stable_and_map_set_semantics() {
 fn forward_transition_identity_hash_buckets_collisions_and_pruning() {
     let handle = std::thread::spawn(|| {
         boa_gc::set_zeal(GcZeal::Off);
-        let root = SharedShape::root();
+        let mut heap = boa_heap::Heap::new();
+        let root = SharedShape::root_in(&mut heap);
 
         // Dedicated null-prototype slot coexists with object-prototype hash buckets.
-        let shape_null = root.change_prototype_transition(None);
+        let shape_null = root.change_prototype_transition(None, &mut heap);
         assert_eq!(root.prototype_transitions_count().0, 1);
         assert_eq!(
             root.lookup_prototype_transition(&None)
@@ -494,17 +497,17 @@ fn forward_transition_identity_hash_buckets_collisions_and_pruning() {
         );
 
         // Force three distinct prototype objects into the exact same 32-bit identity hash bucket.
-        let proto_a = JsObject::with_null_proto();
-        let proto_b = JsObject::with_null_proto();
-        let proto_c = JsObject::with_null_proto();
+        let proto_a = JsObject::with_null_proto_in(&mut heap);
+        let proto_b = JsObject::with_null_proto_in(&mut heap);
+        let proto_c = JsObject::with_null_proto_in(&mut heap);
         for proto in [&proto_a, &proto_b, &proto_c] {
             proto.set_identity_hash_for_test(0x5A5A_A5A5);
         }
         let weak_a = HeapWeakObj::from_js_object(&proto_a);
         let weak_b = HeapWeakObj::from_js_object(&proto_b);
 
-        let shape_a = root.change_prototype_transition(Some(proto_a.clone()));
-        let shape_b = root.change_prototype_transition(Some(proto_b.clone()));
+        let shape_a = root.change_prototype_transition(Some(proto_a.clone()), &mut heap);
+        let shape_b = root.change_prototype_transition(Some(proto_b.clone()), &mut heap);
         assert_ne!(shape_a.to_addr_usize(), shape_b.to_addr_usize());
         assert_eq!(root.prototype_transitions_count().0, 3);
 

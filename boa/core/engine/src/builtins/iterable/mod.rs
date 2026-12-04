@@ -286,8 +286,8 @@ impl Stepper {
     /// the `done` and `value` of a fresh ordinary object runs no user code, so the object can be
     /// skipped. A function from another realm is left alone: `next` would run there, creating its
     /// arrays with that realm's prototypes.
-    pub(super) fn of(next_method: &JsValue, context: &Context) -> Option<Self> {
-        let function = next_method.as_object()?;
+    pub(super) fn of(next_method: &HeapVal, context: &Context) -> Option<Self> {
+        let function = next_method.as_heap_object()?;
         let native = function.downcast_ref::<NativeFunctionObject>()?;
         if native.realm.as_ref() != Some(context.realm()) {
             return None;
@@ -390,7 +390,7 @@ impl JsValue {
         // 4. Let iteratorRecord be the Iterator Record { [[Iterator]]: iterator, [[NextMethod]]: nextMethod, [[Done]]: false }.
         // 5. Return iteratorRecord.
         let mut record = IteratorRecord::new(iterator_obj.clone(), next_method);
-        record.stepper = Stepper::of(record.next_method.as_js_value(), context);
+        record.stepper = Stepper::of(&record.next_method, context);
         Ok(record)
     }
 
@@ -472,8 +472,8 @@ impl IteratorResult {
     }
 
     /// Gets the inner object of this `IteratorResult`.
-    pub(crate) const fn object(&self) -> &JsObject {
-        self.object.as_js_object()
+    pub(crate) fn object(&self) -> JsObject {
+        self.object.to_js_object()
     }
 
     /// `IteratorComplete ( iterResult )`
@@ -490,7 +490,7 @@ impl IteratorResult {
         // 1. Return ToBoolean(? Get(iterResult, "done")).
         Ok(self
             .object
-            .as_js_object()
+            .to_js_object()
             .get(js_string!("done"), context)?
             .to_boolean())
     }
@@ -508,7 +508,7 @@ impl IteratorResult {
     #[inline]
     pub fn value(&self, context: &mut Context) -> JsResult<JsValue> {
         // 1. Return ? Get(iterResult, "value").
-        self.object.as_js_object().get(js_string!("value"), context)
+        self.object.to_js_object().get(js_string!("value"), context)
     }
 }
 
@@ -589,20 +589,20 @@ impl IteratorRecord {
     }
 
     /// Get the `[[Iterator]]` field of the `IteratorRecord`.
-    pub(crate) const fn iterator(&self) -> &JsObject {
-        self.iterator.as_js_object()
+    pub(crate) fn iterator(&self) -> JsObject {
+        self.iterator.to_js_object()
     }
 
     /// Gets the `[[NextMethod]]` field of the `IteratorRecord`.
-    pub(crate) const fn next_method(&self) -> &JsValue {
-        self.next_method.as_js_value()
+    pub(crate) fn next_method(&self) -> JsValue {
+        self.next_method.to_js_value()
     }
 
     /// Gets the last result object of the iterator record, making it if the last step was made
     /// without one.
     pub(crate) fn last_result_object(&self, context: &mut Context) -> JsObject {
         match &self.last_result {
-            LastResult::Object(result) => result.object().clone(),
+            LastResult::Object(result) => result.object(),
             LastResult::Value(_) | LastResult::Entry(..) => {
                 let value = self.unboxed_step_value(context);
                 create_iter_result_object(value, self.done, context)
@@ -699,7 +699,7 @@ impl IteratorRecord {
         // simplifies the instructions below.
         self.set_done_on_err(|iter| {
             iter.next_method
-                .as_js_value()
+                .to_js_value()
                 .call(
                     &iter.iterator.to_js_object().into(),
                     value.map_or(&[], std::slice::from_ref),
@@ -717,9 +717,9 @@ impl IteratorRecord {
 
     /// The value of the last step if it was made without a result object and is not an entry,
     /// the common case that needs neither a [`Step`] nor a [`Context`].
-    pub(crate) const fn unboxed_value(&self) -> Option<&JsValue> {
+    pub(crate) fn unboxed_value(&self) -> Option<JsValue> {
         match &self.last_result {
-            LastResult::Value(value) => Some(value.as_js_value()),
+            LastResult::Value(value) => Some(value.to_js_value()),
             _ => None,
         }
     }
@@ -770,7 +770,8 @@ impl IteratorRecord {
         self.set_done_on_err(|iter| {
             if let Some(stepper) = iter.stepper {
                 let mut second = None;
-                let step = stepper.advance(iter.iterator.as_js_object(), context, &mut second);
+                let iterator = iter.iterator.to_js_object();
+                let step = stepper.advance(&iterator, context, &mut second);
                 return iter.finish_unboxed_step(step, second);
             }
 
@@ -859,7 +860,7 @@ impl IteratorRecord {
         // 1. Assert: Type(iteratorRecord.[[Iterator]]) is Object.
 
         // 2. Let iterator be iteratorRecord.[[Iterator]].
-        let iterator = self.iterator.as_js_object();
+        let iterator = self.iterator.to_js_object();
 
         // 3. Let innerResult be Completion(GetMethod(iterator, "return")).
         let inner_result = iterator.get_method(js_string!("return"), context);

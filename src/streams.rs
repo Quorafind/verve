@@ -287,7 +287,7 @@ pub(crate) fn classes(context: &mut Context) -> JsResult<HeapBox<Classes>> {
     if let Some(classes) = crate::world::realm_data::<HeapBox<Classes>>(context) {
         return Ok(classes);
     }
-    let classes = HeapBox::new(make_classes(context)?);
+    let classes = HeapBox::new_in(make_classes(context)?, context.heap_mut());
     crate::world::set_realm_data(context, classes.clone());
     Ok(classes)
 }
@@ -946,13 +946,13 @@ fn setup_readable(
         started,
         HeapObj::from(stream.clone()),
         |stream, _, cx| {
-            let stream = stream.as_js_object();
+            let stream = &stream.to_js_object();
             with_readable(stream, |r| r.started = true);
             pull_if_needed(cx, stream);
             Ok(JsValue::undefined())
         },
         |stream, reason, cx| {
-            readable_error(cx, stream.as_js_object(), reason);
+            readable_error(cx, &stream.to_js_object(), reason);
             Ok(JsValue::undefined())
         },
     )?;
@@ -1015,7 +1015,7 @@ fn pull_if_needed(context: &mut Context, stream: &JsObject) {
         promise,
         HeapObj::from(stream.clone()),
         |stream, _, cx| {
-            let stream = stream.as_js_object();
+            let stream = &stream.to_js_object();
             let again = with_readable(stream, |r| {
                 r.pulling = false;
                 std::mem::take(&mut r.pull_again)
@@ -1026,7 +1026,7 @@ fn pull_if_needed(context: &mut Context, stream: &JsObject) {
             Ok(JsValue::undefined())
         },
         |stream, reason, cx| {
-            readable_error(cx, stream.as_js_object(), reason);
+            readable_error(cx, &stream.to_js_object(), reason);
             Ok(JsValue::undefined())
         },
     );
@@ -1140,7 +1140,7 @@ fn enqueue(context: &mut Context, stream: &JsObject, chunk: JsValue) -> JsResult
         }
         Some(ReadRequest::Into(resolvers, view)) => {
             let data = crate::encoding::bytes_of(&chunk, context)?.unwrap_or_default();
-            let (filled, rest) = fill(view.as_js_object(), &data, context)?;
+            let (filled, rest) = fill(&view.to_js_object(), &data, context)?;
             if !rest.is_empty() {
                 let size = rest.len() as f64;
                 let rest = HeapVal::from(u8array(rest, context)?);
@@ -1230,9 +1230,9 @@ fn stream_read(context: &mut Context, stream: &JsObject, request: ReadRequest) -
                         }
                         ReadRequest::Into(_, view) => {
                             let data =
-                                crate::encoding::bytes_of(chunk.value.as_js_value(), context)?
+                                crate::encoding::bytes_of(&chunk.value.to_js_value(), context)?
                                     .unwrap_or_default();
-                            let (filled, rest) = fill(view.as_js_object(), &data, context)?;
+                            let (filled, rest) = fill(&view.to_js_object(), &data, context)?;
                             let used = (data.len() - rest.len()) as f64;
                             if !rest.is_empty() {
                                 let size = rest.len() as f64;
@@ -1623,10 +1623,7 @@ fn iteration_of(value: &JsValue) -> JsResult<JsObject> {
 
 fn finish_iter(cx: &mut Context, iteration: &HeapObj) {
     let reader = {
-        let mut i = iteration
-            .as_js_object()
-            .downcast_mut::<Iteration>()
-            .expect("an iteration");
+        let mut i = iteration.downcast_mut::<Iteration>().expect("an iteration");
         i.done = true;
         i.reader.to_js_object()
     };
@@ -1729,7 +1726,7 @@ fn readable_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
         state.clone(),
         |_, args, (iterator, next, is_async), cx| {
             let controller = HeapVal::from(arg(args, 0));
-            let result = match crate::call(cx, next.as_js_value(), iterator.as_js_value(), &[]) {
+            let result = match crate::call(cx, &next.to_js_value(), &iterator.to_js_value(), &[]) {
                 Ok(result) => result,
                 Err(error) => {
                     let reason = error_value(error, cx);
@@ -1746,7 +1743,7 @@ fn readable_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
                         return Err(type_error("The iterator's result is not an object"));
                     }
                     if get(&result, "done", cx)?.to_boolean() {
-                        invoke(controller.as_js_value(), "close", &[], cx)?;
+                        invoke(&controller.to_js_value(), "close", &[], cx)?;
                         return Ok(JsValue::undefined());
                     }
                     let value = get(&result, "value", cx)?;
@@ -1756,7 +1753,7 @@ fn readable_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
                         value,
                         controller.clone(),
                         |controller, value, cx| {
-                            invoke(controller.as_js_value(), "enqueue", &[value], cx)
+                            invoke(&controller.to_js_value(), "enqueue", &[value], cx)
                         },
                         rethrow,
                     )?
@@ -1773,7 +1770,7 @@ fn readable_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
         1,
         state,
         |_, args, (iterator, _, _), cx| {
-            let iterator = iterator.as_js_value();
+            let iterator = &iterator.to_js_value();
             let ret = match get(iterator, "return", cx) {
                 Ok(ret) => ret,
                 Err(error) => {
@@ -1854,7 +1851,7 @@ pub(crate) fn tee(context: &mut Context, stream: &JsObject) -> JsResult<(JsObjec
     for which in 0..2usize {
         let source = object(context);
         let pull = native(context, "pull", 1, tee_slot.clone(), |_, _, tee, cx| {
-            tee_pull(cx, tee.as_js_object())?;
+            tee_pull(cx, &tee.to_js_object())?;
             settled(Ok(JsValue::undefined()), cx)
         });
         let cancel = native(
@@ -1862,7 +1859,7 @@ pub(crate) fn tee(context: &mut Context, stream: &JsObject) -> JsResult<(JsObjec
             "cancel",
             1,
             (tee_slot.clone(), which),
-            |_, args, (tee, which), cx| tee_cancel(cx, tee.as_js_object(), *which, arg(args, 0)),
+            |_, args, (tee, which), cx| tee_cancel(cx, &tee.to_js_object(), *which, arg(args, 0)),
         );
         source.set(js_string!("pull"), pull, false, context)?;
         source.set(js_string!("cancel"), cancel, false, context)?;
@@ -1885,7 +1882,7 @@ pub(crate) fn tee(context: &mut Context, stream: &JsObject) -> JsResult<(JsObjec
         tee_slot,
         ignore,
         |tee, reason, cx| {
-            let tee = tee.as_js_object();
+            let tee = &tee.to_js_object();
             let branches: Vec<JsObject> = tee
                 .downcast_ref::<Tee>()
                 .map(|t| t.branches.iter().map(HeapObj::to_js_object).collect())
@@ -1921,7 +1918,7 @@ fn tee_pull(context: &mut Context, tee: &JsObject) -> JsResult<()> {
         promise.into(),
         HeapObj::from(tee.clone()),
         |tee, result, cx| {
-            let tee = tee.as_js_object();
+            let tee = &tee.to_js_object();
             let (branches, cancelled, bytes) = {
                 let t = tee.downcast_ref::<Tee>().expect("a tee");
                 let bs: Vec<_> = t.branches.iter().map(HeapObj::to_js_object).collect();
@@ -1970,10 +1967,7 @@ fn tee_pull(context: &mut Context, tee: &JsObject) -> JsResult<()> {
             Ok(JsValue::undefined())
         },
         |tee, _, _| {
-            tee.as_js_object()
-                .downcast_mut::<Tee>()
-                .expect("a tee")
-                .reading = false;
+            tee.downcast_mut::<Tee>().expect("a tee").reading = false;
             Ok(JsValue::undefined())
         },
     )?;
@@ -2083,7 +2077,7 @@ fn pipe_to(
             return Ok(promise.into());
         }
         let listener = native(context, "abort", 1, pipe_slot.clone(), |_, _, pipe, cx| {
-            pipe_abort(cx, pipe.as_js_object())?;
+            pipe_abort(cx, &pipe.to_js_object())?;
             Ok(JsValue::undefined())
         });
         pipe.downcast_mut::<Pipe>().expect("a pipe").listener = HeapVal::from(listener.clone());
@@ -2106,7 +2100,7 @@ fn pipe_to(
         pipe_slot.clone(),
         ignore,
         |pipe, reason, cx| {
-            pipe_source_errored(cx, pipe.as_js_object(), reason)?;
+            pipe_source_errored(cx, &pipe.to_js_object(), reason)?;
             Ok(JsValue::undefined())
         },
     )?;
@@ -2121,7 +2115,7 @@ fn pipe_to(
         pipe_slot,
         ignore,
         |pipe, reason, cx| {
-            pipe_dest_errored(cx, pipe.as_js_object(), reason)?;
+            pipe_dest_errored(cx, &pipe.to_js_object(), reason)?;
             Ok(JsValue::undefined())
         },
     )?;
@@ -2174,7 +2168,6 @@ fn pipe_step(context: &mut Context, pipe: &JsObject) -> JsResult<()> {
         .downcast_ref::<Pipe>()
         .and_then(|p| {
             p.writer
-                .as_js_object()
                 .downcast_ref::<Writer>()
                 .map(|w| w.ready.to_js_object())
         })
@@ -2184,7 +2177,7 @@ fn pipe_step(context: &mut Context, pipe: &JsObject) -> JsResult<()> {
         ready.into(),
         HeapObj::from(pipe.clone()),
         |pipe, _, cx| {
-            let pipe_obj = pipe.as_js_object();
+            let pipe_obj = &pipe.to_js_object();
             if pipe_flags(pipe_obj).0 {
                 return Ok(JsValue::undefined());
             }
@@ -2198,7 +2191,7 @@ fn pipe_step(context: &mut Context, pipe: &JsObject) -> JsResult<()> {
                 promise.into(),
                 pipe.clone(),
                 |pipe, result, cx| {
-                    let pipe = pipe.as_js_object();
+                    let pipe = &pipe.to_js_object();
                     if pipe_flags(pipe).0 {
                         return Ok(JsValue::undefined());
                     }
@@ -2243,11 +2236,11 @@ fn pipe_source_closed(context: &mut Context, pipe: &JsObject) -> JsResult<()> {
         closed,
         HeapObj::from(pipe.clone()),
         |pipe, _, cx| {
-            pipe_finish(cx, pipe.as_js_object(), Ok(()))?;
+            pipe_finish(cx, &pipe.to_js_object(), Ok(()))?;
             Ok(JsValue::undefined())
         },
         |pipe, reason, cx| {
-            pipe_finish(cx, pipe.as_js_object(), Err(reason))?;
+            pipe_finish(cx, &pipe.to_js_object(), Err(reason))?;
             Ok(JsValue::undefined())
         },
     )?;
@@ -2259,7 +2252,7 @@ fn pipe_finish_err(
     _: JsValue,
     cx: &mut Context,
 ) -> JsResult<JsValue> {
-    pipe_finish(cx, pipe.as_js_object(), Err(reason.to_js_value()))?;
+    pipe_finish(cx, &pipe.to_js_object(), Err(reason.to_js_value()))?;
     Ok(JsValue::undefined())
 }
 
@@ -2275,7 +2268,7 @@ fn pipe_error_after(
         (HeapObj::from(pipe.clone()), HeapVal::from(reason)),
         pipe_finish_err,
         |(pipe, _), error, cx| {
-            pipe_finish(cx, pipe.as_js_object(), Err(error))?;
+            pipe_finish(cx, &pipe.to_js_object(), Err(error))?;
             Ok(JsValue::undefined())
         },
     )?;
@@ -2361,7 +2354,7 @@ fn pipe_abort(context: &mut Context, pipe: &JsObject) -> JsResult<()> {
             Ok(JsValue::undefined())
         },
         |(pipe, reason, _), _, cx| {
-            pipe_finish(cx, pipe.as_js_object(), Err(reason.to_js_value()))?;
+            pipe_finish(cx, &pipe.to_js_object(), Err(reason.to_js_value()))?;
             Ok(JsValue::undefined())
         },
     )?;
@@ -2576,13 +2569,13 @@ fn setup_writable(
         started,
         HeapObj::from(stream.clone()),
         |stream, _, cx| {
-            let stream = stream.as_js_object();
+            let stream = &stream.to_js_object();
             with_writable(stream, |w| w.started = true);
             advance(cx, stream)?;
             Ok(JsValue::undefined())
         },
         |stream, reason, cx| {
-            let stream = stream.as_js_object();
+            let stream = &stream.to_js_object();
             with_writable(stream, |w| w.started = true);
             deal_with_rejection(cx, stream, reason)?;
             Ok(JsValue::undefined())
@@ -2781,7 +2774,7 @@ fn advance(context: &mut Context, stream: &JsObject) -> JsResult<()> {
                 promise,
                 HeapObj::from(stream.clone()),
                 |stream, _, cx| {
-                    let (resolvers, abort, writer) = with_writable(stream.as_js_object(), |w| {
+                    let (resolvers, abort, writer) = with_writable(&stream.to_js_object(), |w| {
                         w.in_flight_close = false;
                         if w.phase == WPhase::Erroring {
                             w.error = HeapVal::undefined();
@@ -2801,7 +2794,7 @@ fn advance(context: &mut Context, stream: &JsObject) -> JsResult<()> {
                     Ok(JsValue::undefined())
                 },
                 |stream, reason, cx| {
-                    let stream = stream.as_js_object();
+                    let stream = &stream.to_js_object();
                     let (resolvers, abort) = with_writable(stream, |w| {
                         w.in_flight_close = false;
                         (w.close_resolvers.take(), w.abort.take())
@@ -2824,7 +2817,7 @@ fn advance(context: &mut Context, stream: &JsObject) -> JsResult<()> {
                 promise,
                 HeapObj::from(stream.clone()),
                 |stream, _, cx| {
-                    let stream = stream.as_js_object();
+                    let stream = &stream.to_js_object();
                     let done = with_writable(stream, |w| {
                         w.in_flight_write = false;
                         let done = w.queue.pop_front();
@@ -2841,7 +2834,7 @@ fn advance(context: &mut Context, stream: &JsObject) -> JsResult<()> {
                     Ok(JsValue::undefined())
                 },
                 |stream, reason, cx| {
-                    let stream = stream.as_js_object();
+                    let stream = &stream.to_js_object();
                     let done = with_writable(stream, |w| {
                         w.in_flight_write = false;
                         let done = w.queue.pop_front();
@@ -2915,24 +2908,19 @@ fn finish_erroring(context: &mut Context, stream: &JsObject) -> JsResult<()> {
         reject_close_and_closed(context, stream);
         return Ok(());
     }
-    let promise = promise_call(
-        &sink,
-        &abort_fn,
-        std::slice::from_ref(abort.reason.as_js_value()),
-        context,
-    )?;
+    let promise = promise_call(&sink, &abort_fn, &[abort.reason.to_js_value()], context)?;
     when(
         context,
         promise,
         (HeapObj::from(stream.clone()), abort.resolvers.clone()),
         |(stream, resolvers), _, cx| {
             let _ = resolvers.resolve(JsValue::undefined(), cx);
-            reject_close_and_closed(cx, stream.as_js_object());
+            reject_close_and_closed(cx, &stream.to_js_object());
             Ok(JsValue::undefined())
         },
         |(stream, resolvers), reason, cx| {
             let _ = resolvers.reject(reason, cx);
-            reject_close_and_closed(cx, stream.as_js_object());
+            reject_close_and_closed(cx, &stream.to_js_object());
             Ok(JsValue::undefined())
         },
     )?;
@@ -3270,11 +3258,11 @@ fn make_transform(
         "write",
         1,
         stream_slot.clone(),
-        |_, args, s, cx| sink_write(cx, s.as_js_object(), arg(args, 0)),
+        |_, args, s, cx| sink_write(cx, &s.to_js_object(), arg(args, 0)),
     );
     sink.set(js_string!("write"), write, false, context)?;
     let close = native(context, "close", 0, stream_slot.clone(), |_, _, s, cx| {
-        sink_close(cx, s.as_js_object())
+        sink_close(cx, &s.to_js_object())
     });
     sink.set(js_string!("close"), close, false, context)?;
     let abort = native(
@@ -3282,14 +3270,14 @@ fn make_transform(
         "abort",
         1,
         stream_slot.clone(),
-        |_, args, s, cx| sink_abort(cx, s.as_js_object(), arg(args, 0)),
+        |_, args, s, cx| sink_abort(cx, &s.to_js_object(), arg(args, 0)),
     );
     sink.set(js_string!("abort"), abort, false, context)?;
     let source = object(context);
     source.set(js_string!("start"), starting, false, context)?;
     let pull = native(context, "pull", 0, stream_slot.clone(), |_, _, s, cx| {
-        set_backpressure(cx, s.as_js_object(), false);
-        let changed = with_transform(s.as_js_object(), |t| {
+        set_backpressure(cx, &s.to_js_object(), false);
+        let changed = with_transform(&s.to_js_object(), |t| {
             t.backpressure_changed
                 .as_ref()
                 .map(|(p, _)| p.to_js_object())
@@ -3298,7 +3286,7 @@ fn make_transform(
     });
     source.set(js_string!("pull"), pull, false, context)?;
     let cancel = native(context, "cancel", 1, stream_slot, |_, args, s, cx| {
-        source_cancel(cx, s.as_js_object(), arg(args, 0))
+        source_cancel(cx, &s.to_js_object(), arg(args, 0))
     });
     source.set(js_string!("cancel"), cancel, false, context)?;
     let writable = new_writable(context, &sink.into(), writable_strategy)?;
@@ -3425,7 +3413,7 @@ fn perform_transform(
         HeapObj::from(stream.clone()),
         |_, _, _| Ok(JsValue::undefined()),
         |stream, reason, cx| {
-            transform_error(cx, stream.as_js_object(), reason.clone());
+            transform_error(cx, &stream.to_js_object(), reason.clone());
             Err(JsError::from_opaque(reason))
         },
     )?
@@ -3447,12 +3435,12 @@ fn sink_write(context: &mut Context, stream: &JsObject, chunk: JsValue) -> JsRes
             changed.into(),
             (HeapObj::from(stream.clone()), HeapVal::from(chunk)),
             |(stream, chunk), _, cx| {
-                let (_, writable) = transform_sides(stream.as_js_object());
+                let (_, writable) = transform_sides(&stream.to_js_object());
                 let (phase, error) = with_writable(&writable, |w| (w.phase, w.error.to_js_value()));
                 if phase == WPhase::Erroring {
                     return Err(JsError::from_opaque(error));
                 }
-                perform_transform(cx, stream.as_js_object(), chunk.to_js_value())
+                perform_transform(cx, &stream.to_js_object(), chunk.to_js_value())
             },
             rethrow,
         )?
@@ -3476,7 +3464,7 @@ fn sink_close(context: &mut Context, stream: &JsObject) -> JsResult<JsValue> {
         promise,
         HeapObj::from(stream.clone()),
         |stream, _, cx| {
-            let (readable, _) = transform_sides(stream.as_js_object());
+            let (readable, _) = transform_sides(&stream.to_js_object());
             let (phase, error) = with_readable(&readable, |r| (r.phase, r.error.to_js_value()));
             if phase == Phase::Errored {
                 return Err(JsError::from_opaque(error));
@@ -3487,7 +3475,7 @@ fn sink_close(context: &mut Context, stream: &JsObject) -> JsResult<JsValue> {
             Ok(JsValue::undefined())
         },
         |stream, reason, cx| {
-            let (readable, _) = transform_sides(stream.as_js_object());
+            let (readable, _) = transform_sides(&stream.to_js_object());
             readable_error(cx, &readable, reason.clone());
             Err(JsError::from_opaque(reason))
         },
@@ -3512,13 +3500,17 @@ fn sink_abort(context: &mut Context, stream: &JsObject, reason: JsValue) -> JsRe
         |(stream, reason), _, cx| {
             readable_error(
                 cx,
-                &transform_sides(stream.as_js_object()).0,
+                &transform_sides(&stream.to_js_object()).0,
                 reason.to_js_value(),
             );
             Ok(JsValue::undefined())
         },
         |(stream, _), error, cx| {
-            readable_error(cx, &transform_sides(stream.as_js_object()).0, error.clone());
+            readable_error(
+                cx,
+                &transform_sides(&stream.to_js_object()).0,
+                error.clone(),
+            );
             Err(JsError::from_opaque(error))
         },
     )?
@@ -3533,11 +3525,11 @@ fn source_cancel(context: &mut Context, stream: &JsObject, reason: JsValue) -> J
         promise,
         cap,
         |(stream, reason), _, cx| {
-            error_writable_and_unblock(cx, stream.as_js_object(), reason.to_js_value());
+            error_writable_and_unblock(cx, &stream.to_js_object(), reason.to_js_value());
             Ok(JsValue::undefined())
         },
         |(stream, _), error, cx| {
-            error_writable_and_unblock(cx, stream.as_js_object(), error.clone());
+            error_writable_and_unblock(cx, &stream.to_js_object(), error.clone());
             Err(JsError::from_opaque(error))
         },
     )?
@@ -3727,7 +3719,7 @@ fn construct_text_encoder_stream(
         context,
         HeapObj::from(carry),
         |carry, chunk, controller, cx| {
-            let carry = carry.as_js_object();
+            let carry = &carry.to_js_object();
             let text = chunk.to_string(cx)?;
             let mut units = text.to_vec();
             if let Some(high) = carry
@@ -3754,7 +3746,6 @@ fn construct_text_encoder_stream(
         },
         |carry, controller, cx| {
             if carry
-                .as_js_object()
                 .downcast_mut::<TextCarry>()
                 .and_then(|mut c| c.high_surrogate.take())
                 .is_some()
@@ -3923,10 +3914,7 @@ fn construct_text_decoder_stream(
                 type_error("TextDecoderStream: a chunk must be an ArrayBuffer or a view of one")
             })?;
             let text = {
-                let mut c = carry
-                    .as_js_object()
-                    .downcast_mut::<TextCarry>()
-                    .expect("a carry");
+                let mut c = carry.downcast_mut::<TextCarry>().expect("a carry");
                 c.pending.extend(bytes);
                 decode_carry(&mut c, false)
             };
@@ -3937,10 +3925,7 @@ fn construct_text_decoder_stream(
             Ok(())
         },
         |carry, controller, cx| {
-            let mut c = carry
-                .as_js_object()
-                .downcast_mut::<TextCarry>()
-                .expect("a carry");
+            let mut c = carry.downcast_mut::<TextCarry>().expect("a carry");
             let text = decode_carry(&mut c, true).map_err(type_error)?;
             if !text.is_empty() {
                 transform_enqueue(cx, controller, js_text(&text))?;

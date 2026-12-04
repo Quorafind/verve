@@ -101,7 +101,7 @@ fn on_data(
     interface: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let interface = interface.as_js_object();
+    let interface = &interface.to_js_object();
     let chunk = arg(args, 0);
     let text = match crate::encoding::bytes_of(&chunk, context)? {
         Some(bytes) => {
@@ -145,7 +145,7 @@ fn on_end(
     interface: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let interface = interface.as_js_object();
+    let interface = &interface.to_js_object();
     let rest = text_of(&interface.get(js_string!("__partial"), context)?, context)?;
     if !rest.is_empty() {
         hidden(interface, js_string!("__partial"), js_text(""), context)?;

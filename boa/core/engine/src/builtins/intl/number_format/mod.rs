@@ -620,14 +620,7 @@ impl NumberFormat {
                         let mut x = to_intl_mathematical_value(value, context)?;
 
                         // 5. Return FormatNumeric(nf, x).
-                        Ok(js_string!(
-                            nf.as_js_object()
-                                .borrow()
-                                .data()
-                                .format(&mut x)
-                                .write_to_string()
-                        )
-                        .into())
+                        Ok(js_string!(nf.borrow().data().format(&mut x).write_to_string()).into())
                     },
                     HeapObj::from_js_object(nf_clone),
                 ),

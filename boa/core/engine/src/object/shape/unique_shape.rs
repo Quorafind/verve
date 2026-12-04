@@ -31,23 +31,39 @@ struct Inner {
 /// the builtin object.
 ///
 /// Cloning this does a shallow clone.
-#[derive(Default, Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace, Finalize)]
 pub(crate) struct UniqueShape {
     inner: HeapBox<Inner>,
 }
 
 impl UniqueShape {
-    /// Create a new [`UniqueShape`].
-    pub(crate) fn new(prototype: JsPrototype, property_table: PropertyTableInner) -> Self {
-        Self::new_from_heap_proto(prototype.map(HeapObj::from_js_object), property_table)
+    /// Creates an empty [`UniqueShape`] with no prototype in `heap`.
+    pub(crate) fn default_in(heap: &mut boa_heap::Heap) -> Self {
+        Self::new_from_heap_proto(None, PropertyTableInner::default(), heap)
     }
 
-    fn new_from_heap_proto(prototype: Option<HeapObj>, property_table: PropertyTableInner) -> Self {
+    /// Create a new [`UniqueShape`] in `heap`.
+    pub(crate) fn new(
+        prototype: JsPrototype,
+        property_table: PropertyTableInner,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
+        Self::new_from_heap_proto(prototype.map(HeapObj::from_js_object), property_table, heap)
+    }
+
+    fn new_from_heap_proto(
+        prototype: Option<HeapObj>,
+        property_table: PropertyTableInner,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         Self {
-            inner: HeapBox::new(Inner {
-                property_table: RefCell::new(property_table),
-                prototype: HeapRefCell::new(prototype),
-            }),
+            inner: HeapBox::new_in(
+                Inner {
+                    property_table: RefCell::new(property_table),
+                    prototype: HeapRefCell::new(prototype),
+                },
+                heap,
+            ),
         }
     }
 
@@ -89,7 +105,11 @@ impl UniqueShape {
     /// Remove a property from the [`UniqueShape`].
     ///
     /// This will cause the current shape to be invalidated, and a new [`UniqueShape`] will be returned.
-    pub(crate) fn remove_property_transition(&self, key: &PropertyKey) -> Self {
+    pub(crate) fn remove_property_transition(
+        &self,
+        key: &PropertyKey,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         let mut property_table = self.property_table().borrow_mut();
         let Some((index, _attributes)) = property_table.map.remove(key) else {
             return self.clone();
@@ -129,7 +149,7 @@ impl UniqueShape {
         }
 
         let prototype = self.inner.prototype.borrow_mut().take();
-        Self::new_from_heap_proto(prototype, property_table)
+        Self::new_from_heap_proto(prototype, property_table, heap)
     }
 
     /// Does a property lookup on the [`UniqueShape`] returning the [`Slot`] where it's
@@ -154,6 +174,7 @@ impl UniqueShape {
     pub(crate) fn change_attributes_transition(
         &self,
         key: &TransitionKey,
+        heap: &mut boa_heap::Heap,
     ) -> ChangeTransition<Shape> {
         let mut property_table = self.property_table().borrow_mut();
         let Some((index, slot)) = property_table.map.get_mut(&key.property_key) else {
@@ -169,7 +190,7 @@ impl UniqueShape {
             let property_table = std::mem::take(&mut *property_table);
             let prototype = self.inner.prototype.borrow_mut().take();
             return ChangeTransition {
-                shape: Self::new_from_heap_proto(prototype, property_table).into(),
+                shape: Self::new_from_heap_proto(prototype, property_table, heap).into(),
                 action: ChangeTransitionAction::Nothing,
             };
         }
@@ -228,7 +249,7 @@ impl UniqueShape {
         }
 
         let prototype = self.inner.prototype.borrow_mut().take();
-        let shape = Self::new_from_heap_proto(prototype, property_table);
+        let shape = Self::new_from_heap_proto(prototype, property_table, heap);
 
         ChangeTransition {
             shape: shape.into(),
@@ -239,13 +260,17 @@ impl UniqueShape {
     /// Change the prototype of the [`UniqueShape`].
     ///
     /// This will cause the current shape to be invalidated, and a new [`UniqueShape`] will be returned.
-    pub(crate) fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
+    pub(crate) fn change_prototype_transition(
+        &self,
+        prototype: JsPrototype,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         let mut property_table = self.inner.property_table.borrow_mut();
 
         // We need to create a new unique shape,
         // to invalidate any pointers to this shape i.e inline caches.
         let property_table = std::mem::take(&mut *property_table);
-        Self::new(prototype, property_table)
+        Self::new(prototype, property_table, heap)
     }
 
     /// Gets all keys first strings then symbols in creation order.
