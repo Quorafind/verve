@@ -267,20 +267,77 @@ impl Drop for Runtime {
 }
 
 /// `VERVE_JIT=0` switches the JIT off, `VERVE_JIT_THRESHOLD=<n>` sets its compile threshold, and
-/// `VERVE_JIT_BACKGROUND=0` compiles inline. Boa's `BOA_JIT*` variables apply first.
+/// `VERVE_JIT_BACKGROUND=0` compiles inline. Boa's `BOA_JIT*` and `BOA_TIER` variables apply first.
 #[cfg(feature = "jit")]
 pub(crate) fn jit_from_env(context: &mut Context) {
-    let options = context.jit_options_mut();
-    if let Ok(value) = std::env::var("VERVE_JIT") {
-        options.enabled = !matches!(value.trim(), "0" | "off" | "false" | "no");
+    apply_verve_jit_env(context.jit_options_mut(), |key| std::env::var(key).ok());
+}
+
+#[cfg(feature = "jit")]
+fn apply_verve_jit_env<F>(options: &mut boa_engine::vm::JitOptions, lookup: F)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(value) = lookup("VERVE_JIT") {
+        let enabled = !matches!(value.trim(), "0" | "off" | "false" | "no");
+        options.enabled = enabled;
+        if !enabled {
+            options.tier = boa_engine::vm::TierMode::T0;
+        } else if options.tier == boa_engine::vm::TierMode::T0 {
+            options.tier = boa_engine::vm::TierMode::Default;
+        }
     }
-    if let Some(threshold) = std::env::var("VERVE_JIT_THRESHOLD")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
+    if let Some(threshold) =
+        lookup("VERVE_JIT_THRESHOLD").and_then(|value| value.trim().parse().ok())
     {
         options.threshold = threshold;
     }
-    if let Ok(value) = std::env::var("VERVE_JIT_BACKGROUND") {
+    if let Some(value) = lookup("VERVE_JIT_BACKGROUND") {
         options.background = !matches!(value.trim(), "0" | "off" | "false" | "no");
+    }
+}
+
+#[cfg(all(test, feature = "jit"))]
+mod tests {
+    use boa_engine::vm::{JitOptions, TierMode};
+
+    use super::apply_verve_jit_env;
+
+    #[test]
+    fn verve_jit_zero_disables_jit_and_sets_t0() {
+        let mut options = JitOptions::default();
+        apply_verve_jit_env(&mut options, |key| match key {
+            "VERVE_JIT" => Some("0".to_string()),
+            _ => None,
+        });
+        assert!(!options.enabled);
+        assert_eq!(options.tier, TierMode::T0);
+    }
+
+    #[test]
+    fn verve_jit_overrides_threshold_background_and_reenables_from_t0() {
+        let mut options = JitOptions::default();
+        options.apply_tier(TierMode::T0);
+        apply_verve_jit_env(&mut options, |key| match key {
+            "VERVE_JIT" => Some("1".to_string()),
+            "VERVE_JIT_THRESHOLD" => Some("64".to_string()),
+            "VERVE_JIT_BACKGROUND" => Some("0".to_string()),
+            _ => None,
+        });
+        assert!(options.enabled);
+        assert_eq!(options.tier, TierMode::Default);
+        assert_eq!(options.threshold, 64);
+        assert!(!options.background);
+    }
+
+    #[test]
+    fn verve_jit_unset_preserves_boa_tier_mode() {
+        let mut options = JitOptions::default();
+        options.apply_tier(TierMode::T1Eager);
+        apply_verve_jit_env(&mut options, |_| None);
+        assert!(options.enabled);
+        assert_eq!(options.tier, TierMode::T1Eager);
+        assert_eq!(options.threshold, 0);
+        assert!(!options.background);
     }
 }

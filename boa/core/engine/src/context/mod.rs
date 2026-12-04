@@ -24,7 +24,9 @@ use timezone_provider::experimental_tzif::ZeroCompiledTzdbProvider;
 use crate::job::Job;
 use crate::js_error;
 use crate::module::DynModuleLoader;
-use crate::vm::{CodeBlock, RuntimeLimits, create_function_object_fast};
+use crate::vm::{
+    CodeBlock, HeapOptions, HeapOptionsGuard, RuntimeLimits, create_function_object_fast,
+};
 use crate::{
     HostDefined, JsError, JsNativeError, JsResult, JsString, JsValue, Source, builtins,
     builtins::finalization_registry::FinalizationRegistry,
@@ -134,6 +136,7 @@ pub struct Context {
     module_loader: Rc<dyn DynModuleLoader>,
 
     optimizer_options: OptimizerOptions,
+    heap_options: HeapOptions,
     root_shape: RootShape,
 
     /// Whether a function's body is compiled when it is first called, not with the code that
@@ -159,7 +162,8 @@ impl std::fmt::Debug for Context {
             .field("hooks", &"HostHooks")
             .field("clock", &"Clock")
             .field("module_loader", &"ModuleLoader")
-            .field("optimizer_options", &self.optimizer_options);
+            .field("optimizer_options", &self.optimizer_options)
+            .field("heap_options", &self.heap_options);
 
         #[cfg(feature = "intl")]
         debug.field("intl_provider", &self.intl_provider);
@@ -672,6 +676,30 @@ impl Context {
     #[inline]
     pub fn runtime_limits_mut(&mut self) -> &mut RuntimeLimits {
         &mut self.vm.runtime_limits
+    }
+
+    /// Returns the [`HeapOptions`] for this context.
+    #[inline]
+    #[must_use]
+    pub const fn heap_options(&self) -> &HeapOptions {
+        &self.heap_options
+    }
+
+    /// Returns a mutable guard for this context's [`HeapOptions`].
+    ///
+    /// Changes to [`HeapOptions::zeal`] are synchronized with `boa_gc` when the guard drops.
+    #[inline]
+    pub fn heap_options_mut(&mut self) -> HeapOptionsGuard<'_> {
+        HeapOptionsGuard::new(&mut self.heap_options)
+    }
+
+    /// Replaces this context's [`HeapOptions`], synchronizing [`HeapOptions::zeal`] with `boa_gc`.
+    #[inline]
+    pub fn set_heap_options(&mut self, options: HeapOptions) {
+        if options.zeal != self.heap_options.zeal {
+            boa_gc::set_zeal(options.zeal);
+        }
+        self.heap_options = options;
     }
 
     /// Returns `true` if this context can be suspended by an `Atomics.wait` call.
@@ -1309,6 +1337,11 @@ impl ContextBuilder {
             .job_executor
             .unwrap_or_else(|| Rc::new(SimpleJobExecutor::new()));
 
+        let mut heap_options = HeapOptions::from_env();
+        if std::env::var_os("BOA_GC_ZEAL").is_none() {
+            heap_options.zeal = boa_gc::zeal();
+        }
+
         let mut context = Context {
             interner: self.interner.unwrap_or_default(),
             vm,
@@ -1343,6 +1376,7 @@ impl ContextBuilder {
             job_executor,
             module_loader,
             optimizer_options: OptimizerOptions::OPTIMIZE_ALL,
+            heap_options,
             root_shape,
             lazy_compile: lazy_compile_default(),
             parser_identifier: 0,

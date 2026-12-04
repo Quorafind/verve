@@ -35,6 +35,7 @@ pub(crate) use {
     inline_cache::InlineCache,
 };
 
+pub use options::{DeoptStress, GcZeal, HeapOptions, HeapOptionsGuard, TierMode};
 pub use runtime_limits::RuntimeLimits;
 pub use sampling::{JsProfile, ProfileSnapshot, SampleHandle};
 pub use {
@@ -50,6 +51,7 @@ mod call_frame;
 mod code_block;
 mod completion_record;
 mod inline_cache;
+pub(crate) mod options;
 mod runtime_limits;
 
 pub(crate) mod opcode;
