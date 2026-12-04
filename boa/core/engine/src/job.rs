@@ -34,6 +34,7 @@ use crate::context::time::{JsDuration, JsInstant};
 use crate::sys::time;
 use crate::{
     Context, JsResult, JsValue,
+    heap::HeapObj,
     object::{JsFunction, NativeObject},
     realm::Realm,
 };
@@ -638,7 +639,6 @@ impl PromiseJob {
 /// [`JobCallback`][spec] records.
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-jobcallback-records
-#[derive(Trace, Finalize)]
 pub struct JobCallback {
     callback: JsFunction,
     host_defined: Box<dyn NativeObject>,
@@ -681,6 +681,53 @@ impl JobCallback {
     #[inline]
     pub fn host_defined_mut(&mut self) -> &mut dyn NativeObject {
         &mut *self.host_defined
+    }
+}
+
+/// In-heap storage mirror of [`JobCallback`] holding an unrooted [`HeapObj`] handle.
+#[derive(Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
+pub(crate) struct StoredJobCallback {
+    callback: HeapObj,
+    host_defined: Box<dyn NativeObject>,
+}
+
+impl Debug for StoredJobCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredJobCallback")
+            .field("callback", &self.callback)
+            .field("host_defined", &"dyn NativeObject")
+            .finish()
+    }
+}
+
+impl StoredJobCallback {
+    /// Converts a rooted [`JobCallback`] into an in-heap [`StoredJobCallback`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_job_callback(job: JobCallback) -> Self {
+        Self {
+            callback: HeapObj::from_js_object(job.callback.into()),
+            host_defined: job.host_defined,
+        }
+    }
+
+    /// Upgrades this in-heap record back into a rooted [`JobCallback`] for off-heap execution.
+    #[inline]
+    #[must_use]
+    pub(crate) fn into_job_callback(self) -> JobCallback {
+        JobCallback {
+            callback: JsFunction::from_object_unchecked(self.callback.to_js_object()),
+            host_defined: self.host_defined,
+        }
+    }
+
+    /// Returns a rooted clone of the callback function.
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn callback(&self) -> JsFunction {
+        JsFunction::from_object_unchecked(self.callback.to_js_object())
     }
 }
 

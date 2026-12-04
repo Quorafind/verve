@@ -8,9 +8,22 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+thin-vec = ["dep:thin-vec"]
+arrayvec = ["dep:arrayvec"]
+boa_string = ["dep:boa_string"]
+icu = ["dep:icu_locale_core"]
+either = ["dep:either"]
+
 [dependencies]
 boa_jit_abi.workspace = true
 boa_macros.workspace = true
+
+thin-vec = { workspace = true, optional = true }
+arrayvec = { workspace = true, optional = true }
+boa_string = { workspace = true, optional = true }
+icu_locale_core = { workspace = true, optional = true }
+either = { workspace = true, optional = true }
 
 [dev-dependencies]
 trybuild.workspace = true

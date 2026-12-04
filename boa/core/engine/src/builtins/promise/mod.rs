@@ -17,7 +17,7 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     heap::{HeapBox, HeapObj, HeapRefCell, HeapVal},
-    job::{JobCallback, PromiseJob},
+    job::{JobCallback, PromiseJob, StoredJobCallback},
     js_string,
     native_function::NativeFunction,
     object::{
@@ -260,6 +260,15 @@ impl StoredPromiseCapability {
     pub(crate) fn reject(&self) -> JsObject {
         self.functions.reject()
     }
+    pub(crate) fn into_capability(self) -> PromiseCapability {
+        PromiseCapability {
+            promise: self.promise.to_js_object(),
+            functions: ResolvingFunctions {
+                resolve: JsFunction::from_object_unchecked(self.functions.resolve()),
+                reject: JsFunction::from_object_unchecked(self.functions.reject()),
+            },
+        }
+    }
 }
 
 /// The internal `PromiseReaction` data type.
@@ -269,6 +278,7 @@ impl StoredPromiseCapability {
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-promisereaction-records
 #[derive(Debug, Trace, Finalize)]
+#[boa_gc(unsafe_no_drop)]
 pub(crate) struct ReactionRecord {
     /// The `[[Capability]]` field.
     promise_capability: Option<StoredPromiseCapability>,
@@ -278,7 +288,7 @@ pub(crate) struct ReactionRecord {
     reaction_type: ReactionType,
 
     /// The `[[Handler]]` field.
-    handler: Option<JobCallback>,
+    handler: Option<StoredJobCallback>,
 }
 
 /// The `[[Type]]` field values of a `PromiseReaction` record.
@@ -2350,14 +2360,14 @@ impl Promise {
         let fulfill_reaction = ReactionRecord {
             promise_capability: stored_capability.clone(),
             reaction_type: ReactionType::Fulfill,
-            handler: on_fulfilled_job_callback,
+            handler: on_fulfilled_job_callback.map(StoredJobCallback::from_job_callback),
         };
 
         // 8. Let rejectReaction be the PromiseReaction { [[Capability]]: resultCapability, [[Type]]: Reject, [[Handler]]: onRejectedJobCallback }.
         let reject_reaction = ReactionRecord {
             promise_capability: stored_capability,
             reaction_type: ReactionType::Reject,
-            handler: on_rejected_job_callback,
+            handler: on_rejected_job_callback.map(StoredJobCallback::from_job_callback),
         };
 
         let (state, handled) = {
@@ -2732,11 +2742,16 @@ impl Promise {
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-newpromisereactionjob
 fn new_promise_reaction_job(
-    mut reaction: ReactionRecord,
+    reaction: ReactionRecord,
     argument: JsValue,
     context: &mut Context,
 ) -> PromiseJob {
-    // Inverting order since `job` captures `reaction` by value.
+    // Upgrade in-heap slots to rooted handles before moving into an off-heap job closure.
+    let mut promise_capability = reaction
+        .promise_capability
+        .map(StoredPromiseCapability::into_capability);
+    let reaction_type = reaction.reaction_type;
+    let mut handler = reaction.handler.map(StoredJobCallback::into_job_callback);
 
     // 2. Let handlerRealm be null.
     // 3. If reaction.[[Handler]] is not empty, then
@@ -2745,8 +2760,7 @@ fn new_promise_reaction_job(
     //   c. Else, set handlerRealm to the current Realm Record.
     //   d. NOTE: handlerRealm is never null unless the handler is undefined. When the handler is a
     // revoked Proxy and no ECMAScript code runs, handlerRealm is used to create error objects.
-    let realm = reaction
-        .handler
+    let realm = handler
         .as_ref()
         .and_then(|handler| handler.callback().get_function_realm(context).ok())
         .unwrap_or_else(|| context.realm().clone());
@@ -2754,11 +2768,9 @@ fn new_promise_reaction_job(
     // 1. Let job be a new Job Abstract Closure with no parameters that captures reaction and argument and performs the following steps when called:
     let job = move |context: &mut Context| {
         //   a. Let promiseCapability be reaction.[[Capability]].
-        let promise_capability = reaction.promise_capability.take();
-        //   b. Let type be reaction.[[Type]].
-        let reaction_type = reaction.reaction_type;
+        let promise_capability = promise_capability.take();
         //   c. Let handler be reaction.[[Handler]].
-        let handler = reaction.handler.take();
+        let handler = handler.take();
 
         let handler_result = match handler {
             // d. If handler is empty, then

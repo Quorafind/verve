@@ -25,10 +25,12 @@ use std::{cell::Cell, rc::Rc};
 
 use boa_gc::{Finalize, Trace};
 
+type JsOrderedMap = OrderedMap<JsValue>;
+
 #[derive(Debug, Trace, Finalize)]
 #[boa_gc(unsafe_no_drop)]
 struct MapIteratorLock {
-    map: Option<HeapObj<OrderedMap<JsValue>>>,
+    map: Option<HeapObj<JsOrderedMap>>,
     #[unsafe_ignore_trace]
     lock: Option<Rc<Cell<u32>>>,
 }

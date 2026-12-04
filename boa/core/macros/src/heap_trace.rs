@@ -16,7 +16,7 @@ const FORBIDDEN_TYPES: &[&str] = &["JsValue", "JsObject", "Global", "GlobalValue
 
 /// Entry point for `#[derive(HeapTrace)]`.
 pub(crate) fn derive_heap_trace(mut input: DeriveInput) -> syn::Result<TokenStream> {
-    reject_container_attrs(&input.attrs)?;
+    let is_empty = parse_container_attrs(&input.attrs)?;
     let params: HashSet<String> = input
         .generics
         .type_params()
@@ -24,8 +24,10 @@ pub(crate) fn derive_heap_trace(mut input: DeriveInput) -> syn::Result<TokenStre
         .collect();
     let (mut bounds, mut errors) = (Vec::new(), None);
     let body = match &input.data {
-        Data::Struct(s) => build_struct_body(&s.fields, &params, &mut bounds, &mut errors),
-        Data::Enum(e) => build_enum_body(e, &params, &mut bounds, &mut errors),
+        Data::Struct(s) => {
+            build_struct_body(&s.fields, &params, is_empty, &mut bounds, &mut errors)
+        }
+        Data::Enum(e) => build_enum_body(e, &params, is_empty, &mut bounds, &mut errors),
         Data::Union(u) => {
             return Err(syn::Error::new_spanned(
                 u.union_token,
@@ -45,6 +47,14 @@ pub(crate) fn derive_heap_trace(mut input: DeriveInput) -> syn::Result<TokenStre
     }
     let name = &input.ident;
     let (impl_g, ty_g, where_c) = input.generics.split_for_impl();
+    if is_empty {
+        return Ok(quote! {
+            impl #impl_g ::boa_heap::Trace for #name #ty_g #where_c {
+                #[inline]
+                fn trace(&self, _visitor: &mut ::boa_heap::Visitor) {}
+            }
+        });
+    }
     Ok(quote! {
         impl #impl_g ::boa_heap::Trace for #name #ty_g #where_c {
             #[inline]
@@ -59,13 +69,14 @@ pub(crate) fn derive_heap_trace(mut input: DeriveInput) -> syn::Result<TokenStre
 fn build_struct_body(
     fields: &Fields,
     params: &HashSet<String>,
+    is_empty: bool,
     bounds: &mut Vec<Type>,
     errors: &mut Option<syn::Error>,
 ) -> TokenStream {
     let stmts = fields
         .iter()
         .enumerate()
-        .filter(|&(_, f)| inspect_field(f, params, bounds, errors))
+        .filter(|&(_, f)| inspect_field(f, params, is_empty, bounds, errors))
         .map(|(i, f)| {
             let acc = f.ident.as_ref().map_or_else(
                 || {
@@ -82,18 +93,19 @@ fn build_struct_body(
 fn build_enum_body(
     data: &syn::DataEnum,
     params: &HashSet<String>,
+    is_empty: bool,
     bounds: &mut Vec<Type>,
     errors: &mut Option<syn::Error>,
 ) -> TokenStream {
     let mut arms = Vec::with_capacity(data.variants.len());
     for variant in &data.variants {
-        if let Err(err) = reject_container_attrs(&variant.attrs) {
+        if let Err(err) = reject_variant_attrs(&variant.attrs) {
             push_err(errors, err);
         }
         let v = &variant.ident;
         let (mut pats, mut calls) = (Vec::new(), Vec::new());
         for (i, f) in variant.fields.iter().enumerate() {
-            let traced = inspect_field(f, params, bounds, errors);
+            let traced = inspect_field(f, params, is_empty, bounds, errors);
             let bind = f.ident.clone().unwrap_or_else(|| format_ident!("__f_{i}"));
             if traced {
                 pats.push(quote! { #bind });
@@ -120,6 +132,7 @@ fn build_enum_body(
 fn inspect_field(
     field: &Field,
     params: &HashSet<String>,
+    is_empty: bool,
     bounds: &mut Vec<Type>,
     errors: &mut Option<syn::Error>,
 ) -> bool {
@@ -137,7 +150,6 @@ fn inspect_field(
         }
         mentions |= !params.is_empty()
             && path.leading_colon.is_none()
-            && path.segments.len() == 1
             && path
                 .segments
                 .first()
@@ -147,14 +159,32 @@ fn inspect_field(
         push_err(errors, e);
         false
     });
-    if !ignored && mentions {
+    if !is_empty && !ignored && mentions {
         bounds.push(field.ty.clone());
     }
-    !ignored
+    !is_empty && !ignored
 }
 
-fn reject_container_attrs(attrs: &[Attribute]) -> syn::Result<()> {
-    let msg = "`#[boa_heap(...)]` is only supported on fields (e.g. `#[boa_heap(ignore)]`)";
+fn parse_container_attrs(attrs: &[Attribute]) -> syn::Result<bool> {
+    let mut is_empty = false;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("boa_heap")) {
+        attr.parse_nested_meta(|m| {
+            if m.path.is_ident("empty") && m.input.is_empty() {
+                is_empty = true;
+                Ok(())
+            } else {
+                Err(m.error(
+                    "unknown container `#[boa_heap(...)]` attribute; only `#[boa_heap(empty)]` is supported",
+                ))
+            }
+        })?;
+    }
+    Ok(is_empty)
+}
+
+fn reject_variant_attrs(attrs: &[Attribute]) -> syn::Result<()> {
+    let msg = "`#[boa_heap(...)]` is not supported on enum variants; \
+               use `#[boa_heap(empty)]` on the container or `#[boa_heap(ignore)]` on fields";
     attrs
         .iter()
         .find(|a| a.path().is_ident("boa_heap"))
@@ -245,5 +275,58 @@ fn push_err(slot: &mut Option<syn::Error>, err: syn::Error) {
     match slot {
         Some(existing) => existing.combine(err),
         None => *slot = Some(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::derive_heap_trace;
+    use quote::quote;
+
+    #[test]
+    fn empty_container_skips_trace_and_bounds() {
+        let input: syn::DeriveInput = syn::parse2(quote! {
+            #[boa_heap(empty)]
+            struct Plain<T> {
+                inner: T,
+            }
+        })
+        .expect("parse struct");
+        let tokens = derive_heap_trace(input)
+            .expect("empty derive succeeds")
+            .to_string();
+        assert!(tokens.contains("fn trace (& self , _visitor : & mut :: boa_heap :: Visitor) { }"));
+        assert!(!tokens.contains("where"));
+    }
+
+    #[test]
+    fn empty_container_still_rejects_rooted_handles() {
+        let input: syn::DeriveInput = syn::parse2(quote! {
+            #[boa_heap(empty)]
+            enum BadEnum {
+                One(Option<JsValue>),
+                Two { obj: GlobalValue },
+            }
+        })
+        .expect("parse enum");
+        let err = derive_heap_trace(input).expect_err("must reject rooted handles");
+        let msg = err.to_string();
+        assert!(msg.contains("JsValue"));
+    }
+
+    #[test]
+    fn assoc_type_mentions_generates_where_bound() {
+        let input: syn::DeriveInput = syn::parse2(quote! {
+            struct Holder<T: SomeTrait> {
+                assoc: T::Assoc,
+                opt: Option<T::Assoc>,
+            }
+        })
+        .expect("parse assoc struct");
+        let tokens = derive_heap_trace(input)
+            .expect("assoc derive succeeds")
+            .to_string();
+        assert!(tokens.contains("T :: Assoc : :: boa_heap :: Trace"));
+        assert!(tokens.contains("Option < T :: Assoc > : :: boa_heap :: Trace"));
     }
 }

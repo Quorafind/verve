@@ -580,6 +580,23 @@ pub(crate) fn drop_managed_payload<T: 'static>(cell: CellRef<'_>, value_offset: 
     }
 }
 
+/// Traces the value inside `cell` in place during STW GC marking, relocation, or verification.
+///
+/// Reading `cell` by value (`Cell::get`) would move inner relocatable slots (`HeapValue`,
+/// `Member`, `WeakSlot`, etc.) onto the stack and hand [`Visitor`] dangling stack addresses
+/// instead of the live heap slots.
+#[inline]
+pub(crate) fn trace_cell_in_place<T: Trace + ?Sized>(cell: &Cell<T>, visitor: &mut Visitor) {
+    // SAFETY: `Trace::trace` runs exclusively during STW GC marking, relocation, or heap
+    // verification while no mutator holds a concurrent mutable borrow or mutates `cell`.
+    // `cell.as_ptr()` points to the live, initialized `T` in place, so borrowing it immutably for
+    // the duration of `T::trace` avoids copying onto the stack and preserves the real heap
+    // addresses of any nested relocatable slots.
+    unsafe {
+        (*cell.as_ptr()).trace(visitor);
+    }
+}
+
 /// Dereferences a verified live heap cell as `&'g T` within a `NoGc<'g>` window.
 ///
 /// Callers must have verified that `cell` is live in the heap borrowed for `'g` and that its

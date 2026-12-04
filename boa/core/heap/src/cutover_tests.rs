@@ -580,3 +580,233 @@ fn raw_weak_slot_clears_on_death_relocates_on_move_all_and_reuses() {
     assert_eq!(drop_raw_weak(reused), 0);
     assert!(heap.verify_with_visitor(&rv).is_ok());
 }
+
+#[derive(boa_heap::Trace)]
+struct CellSlotHolder {
+    value_cell: core::cell::Cell<crate::HeapValue>,
+    opt_cell: core::cell::Cell<Option<crate::HeapValue>>,
+    weak_live: core::cell::Cell<crate::WeakSlot>,
+    weak_dead: core::cell::Cell<crate::WeakSlot>,
+    raw_pinned: core::cell::Cell<RawValue>,
+}
+
+fn read_cell_heap_value(cell: &core::cell::Cell<crate::HeapValue>) -> RawValue {
+    let val = cell.take();
+    let raw = val.raw();
+    cell.set(val);
+    raw
+}
+
+fn read_small_managed_id(heap: &Heap, ptr: CellPtr) -> u64 {
+    heap.cell_ref(ptr)
+        .expect("SmallManaged live")
+        .downcast_ref::<ManagedCell<SmallManaged>>(managed_shape::<SmallManaged>())
+        .expect("SmallManaged")
+        .value()
+        .id
+}
+
+#[test]
+fn cell_in_place_trace_relocates_nested_slots_under_move_all() {
+    use core::cell::Cell;
+
+    let mut heap = Heap::new();
+    heap.set_verify_on_gc(true);
+    heap.set_move_all(true);
+
+    let (g_holder, g_weak_target, old) = heap.scope(|heap, scope| {
+        let a = heap.alloc_managed(scope, SmallManaged { id: 101 });
+        let b = heap.alloc_managed(scope, SmallManaged { id: 202 });
+        let c = heap.alloc_managed(scope, SmallManaged { id: 303 });
+        let dead = heap.alloc_managed(scope, SmallManaged { id: 404 });
+        let pinned = heap.alloc_managed(scope, SmallManaged { id: 505 });
+
+        let no_gc = heap.no_gc();
+        let holder = heap.alloc_managed(
+            scope,
+            CellSlotHolder {
+                value_cell: Cell::new(crate::HeapValue::new(a.get(no_gc).to_value())),
+                opt_cell: Cell::new(Some(crate::HeapValue::new(b.get(no_gc).to_value()))),
+                weak_live: Cell::new(crate::WeakSlot::new(Some(c.cell_ptr()))),
+                weak_dead: Cell::new(crate::WeakSlot::new(Some(dead.cell_ptr()))),
+                raw_pinned: Cell::new(pinned.cell_ptr().to_raw_value().expect("pinned raw")),
+            },
+        );
+        let no_gc = heap.no_gc();
+        let old = [
+            holder.cell_ptr(),
+            a.cell_ptr(),
+            b.cell_ptr(),
+            c.cell_ptr(),
+            pinned.cell_ptr(),
+        ];
+        (
+            heap.make_global(holder.get(no_gc)),
+            heap.make_global(c.get(no_gc)),
+            old,
+        )
+    });
+
+    heap.collect_minor_with_verify(&[]);
+    heap.collect_with_verify(&[]);
+
+    assert_ne!(g_holder.cell_ptr(), old[0]);
+    let holder = g_holder.get(heap.no_gc()).as_ref().value();
+
+    let new_a =
+        cell_ptr_from_raw_value(read_cell_heap_value(&holder.value_cell)).expect("relocated a");
+    assert_ne!(new_a, old[1]);
+    assert_eq!(read_small_managed_id(&heap, new_a), 101);
+
+    let opt = holder.opt_cell.take();
+    let new_b = cell_ptr_from_raw_value(opt.as_ref().expect("opt some").raw()).expect("b");
+    holder.opt_cell.set(opt);
+    assert_ne!(new_b, old[2]);
+    assert_eq!(read_small_managed_id(&heap, new_b), 202);
+
+    let weak_live = holder.weak_live.take();
+    let new_c = weak_live.get().expect("weak live surviving");
+    holder.weak_live.set(weak_live);
+    assert_ne!(new_c, old[3]);
+    assert_eq!(new_c, g_weak_target.cell_ptr());
+
+    let weak_dead = holder.weak_dead.take();
+    assert_eq!(weak_dead.get(), None);
+    holder.weak_dead.set(weak_dead);
+
+    assert_eq!(
+        cell_ptr_from_raw_value(holder.raw_pinned.get()),
+        Some(old[4])
+    );
+    assert!(heap.verify_auto().is_ok());
+}
+
+struct NonTracePayload(u32);
+
+#[derive(boa_heap::Trace)]
+#[boa_heap(empty)]
+struct EmptyTracedGeneric<T> {
+    inner: T,
+    payload: NonTracePayload,
+}
+
+#[derive(boa_heap::Trace)]
+#[boa_heap(empty)]
+enum EmptyTracedEnum<T> {
+    First(T),
+    Second { payload: NonTracePayload },
+}
+
+trait AssocTrait {
+    type Item;
+}
+
+struct HeapValueAssoc;
+impl AssocTrait for HeapValueAssoc {
+    type Item = crate::HeapValue;
+}
+
+#[derive(boa_heap::Trace)]
+struct AssocHolder<A: AssocTrait> {
+    item: A::Item,
+    opt: Option<A::Item>,
+}
+
+fn assert_trace_impl<T: crate::Trace + ?Sized>() {}
+
+#[test]
+fn heap_trace_extended_std_and_feature_impls() {
+    use core::cell::OnceCell;
+    use core::num::{NonZeroI8, NonZeroU64};
+    use core::sync::atomic::AtomicUsize;
+    use core::time::Duration;
+    use std::borrow::Cow;
+    use std::collections::{BinaryHeap, LinkedList};
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::time::{Instant, SystemTime};
+
+    assert_trace_impl::<EmptyTracedGeneric<NonTracePayload>>();
+    assert_trace_impl::<EmptyTracedEnum<NonTracePayload>>();
+    assert_trace_impl::<str>();
+    assert_trace_impl::<&'static NonTracePayload>();
+    assert_trace_impl::<Cow<'static, str>>();
+    assert_trace_impl::<TypeId>();
+    assert_trace_impl::<Path>();
+    assert_trace_impl::<PathBuf>();
+    assert_trace_impl::<NonZeroI8>();
+    assert_trace_impl::<NonZeroU64>();
+    assert_trace_impl::<AtomicUsize>();
+    assert_trace_impl::<OnceCell<crate::HeapValue>>();
+    assert_trace_impl::<(Instant, SystemTime, Duration, Rc<str>)>();
+    assert_trace_impl::<BinaryHeap<u32>>();
+    assert_trace_impl::<LinkedList<crate::HeapValue>>();
+    assert_trace_impl::<(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)>();
+    assert_trace_impl::<fn(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8) -> u8>();
+    #[cfg(feature = "thin-vec")]
+    assert_trace_impl::<thin_vec::ThinVec<crate::HeapValue>>();
+    #[cfg(feature = "arrayvec")]
+    assert_trace_impl::<arrayvec::ArrayVec<crate::HeapValue, 4>>();
+    #[cfg(feature = "boa_string")]
+    assert_trace_impl::<boa_string::JsString>();
+    #[cfg(feature = "icu")]
+    {
+        assert_trace_impl::<icu_locale_core::Locale>();
+        assert_trace_impl::<icu_locale_core::LanguageIdentifier>();
+    }
+    #[cfg(feature = "either")]
+    assert_trace_impl::<either::Either<crate::HeapValue, u32>>();
+}
+
+#[test]
+fn heap_trace_empty_and_assoc_types_relocate_under_move_all() {
+    let mut heap = Heap::new();
+    heap.set_move_all(true);
+    heap.set_verify_on_gc(true);
+
+    let (g_assoc, old_target) = heap.scope(|heap, scope| {
+        let target = heap.alloc_managed(scope, SmallManaged { id: 777 });
+        let empty = EmptyTracedGeneric {
+            inner: NonTracePayload(1),
+            payload: NonTracePayload(2),
+        };
+        assert_eq!(empty.inner.0 + empty.payload.0, 3);
+        let empty_a = EmptyTracedEnum::First(NonTracePayload(3));
+        let empty_b = EmptyTracedEnum::Second::<NonTracePayload> {
+            payload: NonTracePayload(4),
+        };
+        let sum = match (&empty_a, &empty_b) {
+            (EmptyTracedEnum::First(a), EmptyTracedEnum::Second { payload: b }) => a.0 + b.0,
+            _ => 0,
+        };
+        assert_eq!(sum, 7);
+        let mut vis = Visitor::new();
+        crate::Trace::trace(&empty, &mut vis);
+        crate::Trace::trace(&empty_a, &mut vis);
+        crate::Trace::trace(&empty_b, &mut vis);
+        assert!(vis.cells().is_empty());
+
+        let val = target.get(heap.no_gc()).to_value();
+        let holder = heap.alloc_managed(
+            scope,
+            AssocHolder::<HeapValueAssoc> {
+                item: crate::HeapValue::new(val),
+                opt: Some(crate::HeapValue::new(val)),
+            },
+        );
+        (
+            heap.make_global(holder.get(heap.no_gc())),
+            target.cell_ptr(),
+        )
+    });
+
+    heap.collect_with_verify(&[]);
+    let holder = g_assoc.get(heap.no_gc()).as_ref().value();
+    let relocated = cell_ptr_from_raw_value(holder.item.raw()).expect("relocated assoc item");
+    assert_ne!(relocated, old_target);
+    assert_eq!(
+        cell_ptr_from_raw_value(holder.opt.as_ref().expect("opt").raw()),
+        Some(relocated)
+    );
+    assert!(heap.verify_auto().is_ok());
+}

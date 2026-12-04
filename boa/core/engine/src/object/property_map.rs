@@ -9,11 +9,85 @@ use super::{
 };
 use crate::heap::HeapVal;
 use crate::value::JsVariant;
-use crate::{JsValue, property::PropertyDescriptorBuilder};
+use crate::{
+    JsValue,
+    property::{DescriptorKind, PropertyDescriptorBuilder},
+};
 use boa_gc::{Finalize, Trace};
 use rustc_hash::FxHashMap;
 use std::{collections::hash_map, iter::FusedIterator};
 use thin_vec::ThinVec;
+
+#[derive(Debug, Clone, Trace, Finalize)]
+enum StoredDescriptorKind {
+    Data {
+        value: Option<HeapVal>,
+        writable: Option<bool>,
+    },
+    Accessor {
+        get: Option<HeapVal>,
+        set: Option<HeapVal>,
+    },
+    Generic,
+}
+
+/// In-heap storage mirror of [`PropertyDescriptor`] used by [`IndexedProperties::SparseProperty`].
+#[derive(Debug, Clone, Trace, Finalize)]
+pub struct StoredPropertyDescriptor {
+    enumerable: Option<bool>,
+    configurable: Option<bool>,
+    kind: StoredDescriptorKind,
+}
+
+impl StoredPropertyDescriptor {
+    fn from_property_descriptor(desc: PropertyDescriptor) -> Self {
+        let (enumerable, configurable, mut kind) = desc.into_parts();
+        let kind = match &mut kind {
+            DescriptorKind::Data { value, writable } => StoredDescriptorKind::Data {
+                value: value.take().map(HeapVal::from_js_value),
+                writable: *writable,
+            },
+            DescriptorKind::Accessor { get, set } => StoredDescriptorKind::Accessor {
+                get: get.take().map(HeapVal::from_js_value),
+                set: set.take().map(HeapVal::from_js_value),
+            },
+            DescriptorKind::Generic => StoredDescriptorKind::Generic,
+        };
+        Self {
+            enumerable,
+            configurable,
+            kind,
+        }
+    }
+
+    const fn from_simple_value(value: HeapVal) -> Self {
+        Self {
+            enumerable: Some(true),
+            configurable: Some(true),
+            kind: StoredDescriptorKind::Data {
+                value: Some(value),
+                writable: Some(true),
+            },
+        }
+    }
+
+    fn to_property_descriptor(&self) -> PropertyDescriptor {
+        let builder = PropertyDescriptorBuilder::new()
+            .maybe_enumerable(self.enumerable)
+            .maybe_configurable(self.configurable);
+        match &self.kind {
+            StoredDescriptorKind::Data { value, writable } => builder
+                .maybe_value(value.as_ref().map(HeapVal::to_js_value))
+                .maybe_writable(*writable)
+                .build(),
+            StoredDescriptorKind::Accessor { get, set } => builder
+                .maybe_get(get.as_ref().map(HeapVal::to_js_value))
+                .maybe_set(set.as_ref().map(HeapVal::to_js_value))
+                .build(),
+            StoredDescriptorKind::Generic => builder.build(),
+        }
+    }
+}
 
 /// This represents all the indexed properties.
 ///
@@ -53,7 +127,7 @@ pub enum IndexedProperties {
     SparseElement(Box<FxHashMap<u32, HeapVal>>),
 
     /// Sparse storage that keeps full property descriptors.
-    SparseProperty(Box<FxHashMap<u32, PropertyDescriptor>>),
+    SparseProperty(Box<FxHashMap<u32, StoredPropertyDescriptor>>),
 }
 
 const _: () = {
@@ -108,7 +182,11 @@ impl IndexedProperties {
             Self::DenseF64(vec) => vec.get(key as usize).copied()?.into(),
             Self::DenseElement(vec) => vec.get(key as usize)?.to_js_value(),
             Self::SparseElement(map) => map.get(&key)?.to_js_value(),
-            Self::SparseProperty(map) => return map.get(&key).cloned(),
+            Self::SparseProperty(map) => {
+                return map
+                    .get(&key)
+                    .map(StoredPropertyDescriptor::to_property_descriptor);
+            }
         };
 
         Some(
@@ -124,8 +202,8 @@ impl IndexedProperties {
     /// Helper function for converting from a dense storage type to sparse storage type.
     fn convert_dense_to_sparse<T>(
         vec: &mut ThinVec<T>,
-        to_js: fn(T) -> JsValue,
-    ) -> FxHashMap<u32, PropertyDescriptor> {
+        to_heap: fn(T) -> HeapVal,
+    ) -> FxHashMap<u32, StoredPropertyDescriptor> {
         let data = std::mem::take(vec);
 
         data.into_iter()
@@ -133,12 +211,7 @@ impl IndexedProperties {
             .map(|(index, value)| {
                 (
                     index as u32,
-                    PropertyDescriptorBuilder::new()
-                        .writable(true)
-                        .enumerable(true)
-                        .configurable(true)
-                        .value(to_js(value))
-                        .build(),
+                    StoredPropertyDescriptor::from_simple_value(to_heap(value)),
                 )
             })
             .collect()
@@ -157,30 +230,30 @@ impl IndexedProperties {
     }
 
     fn convert_to_sparse_and_insert(&mut self, key: u32, property: PropertyDescriptor) -> bool {
+        let stored = StoredPropertyDescriptor::from_property_descriptor(property);
         let mut descriptors = match self {
-            Self::DenseI32(vec) => Self::convert_dense_to_sparse(vec, JsValue::from),
-            Self::DenseF64(vec) => Self::convert_dense_to_sparse(vec, JsValue::from),
-            Self::DenseElement(vec) => Self::convert_dense_to_sparse(vec, HeapVal::into_js_value),
+            Self::DenseI32(vec) => {
+                Self::convert_dense_to_sparse(vec, |v| HeapVal::from_js_value(JsValue::from(v)))
+            }
+            Self::DenseF64(vec) => {
+                Self::convert_dense_to_sparse(vec, |v| HeapVal::from_js_value(JsValue::from(v)))
+            }
+            Self::DenseElement(vec) => Self::convert_dense_to_sparse(vec, std::convert::identity),
             Self::SparseElement(map) => map
                 .iter()
                 .map(|(&index, value)| {
                     (
                         index,
-                        PropertyDescriptorBuilder::new()
-                            .writable(true)
-                            .enumerable(true)
-                            .configurable(true)
-                            .value(value.to_js_value())
-                            .build(),
+                        StoredPropertyDescriptor::from_simple_value(value.clone()),
                     )
                 })
                 .collect(),
             Self::SparseProperty(map) => {
-                return map.insert(key, property).is_some();
+                return map.insert(key, stored).is_some();
             }
         };
 
-        let replaced = descriptors.insert(key, property).is_some();
+        let replaced = descriptors.insert(key, stored).is_some();
         *self = Self::SparseProperty(Box::new(descriptors));
         replaced
     }
@@ -332,15 +405,14 @@ impl IndexedProperties {
             Self::SparseElement(map) => map
                 .insert(key, HeapVal::from_js_value(value.clone()))
                 .is_some(),
-            Self::SparseProperty(map) => {
-                let descriptor = PropertyDescriptorBuilder::new()
-                    .value(value.clone())
-                    .writable(true)
-                    .enumerable(true)
-                    .configurable(true)
-                    .build();
-                map.insert(key, descriptor).is_some()
-            }
+            Self::SparseProperty(map) => map
+                .insert(
+                    key,
+                    StoredPropertyDescriptor::from_simple_value(HeapVal::from_js_value(
+                        value.clone(),
+                    )),
+                )
+                .is_some(),
         }
     }
 
@@ -1013,7 +1085,7 @@ pub enum IndexProperties<'a> {
     SparseElement(hash_map::Iter<'a, u32, HeapVal>),
 
     /// An iterator over sparse, `HashMap` backed indexed property entries storing descriptors.
-    SparseProperty(hash_map::Iter<'a, u32, PropertyDescriptor>),
+    SparseProperty(hash_map::Iter<'a, u32, StoredPropertyDescriptor>),
 }
 
 impl Iterator for IndexProperties<'_> {
@@ -1031,7 +1103,9 @@ impl Iterator for IndexProperties<'_> {
                 .next()
                 .map(|(index, value)| (index, value.to_js_value()))?,
             Self::SparseProperty(map) => {
-                return map.next().map(|(index, value)| (*index, value.clone()));
+                return map
+                    .next()
+                    .map(|(index, value)| (*index, value.to_property_descriptor()));
             }
             Self::SparseElement(map) => map
                 .next()
@@ -1083,7 +1157,7 @@ pub enum IndexPropertyKeys<'a> {
     Dense(std::ops::Range<u32>),
 
     /// An iterator over sparse, `HashMap` backed indexed property entries of an `Object`.
-    SparseProperty(hash_map::Keys<'a, u32, PropertyDescriptor>),
+    SparseProperty(hash_map::Keys<'a, u32, StoredPropertyDescriptor>),
 
     /// An iterator over sparse, `HashMap` backed indexed property entries storing values.
     SparseElement(hash_map::Keys<'a, u32, HeapVal>),
@@ -1138,7 +1212,7 @@ pub enum IndexPropertyValues<'a> {
     DenseElement(std::slice::Iter<'a, HeapVal>),
 
     /// An iterator over sparse, `HashMap` backed indexed property entries of an `Object`.
-    SparseProperty(hash_map::Values<'a, u32, PropertyDescriptor>),
+    SparseProperty(hash_map::Values<'a, u32, StoredPropertyDescriptor>),
 
     /// An iterator over sparse, `HashMap` backed indexed property entries storing values.
     SparseElement(hash_map::Values<'a, u32, HeapVal>),
@@ -1152,7 +1226,11 @@ impl Iterator for IndexPropertyValues<'_> {
             Self::DenseI32(vec) => vec.next().copied()?.into(),
             Self::DenseF64(vec) => vec.next().copied()?.into(),
             Self::DenseElement(vec) => vec.next().map(HeapVal::to_js_value)?,
-            Self::SparseProperty(map) => return map.next().cloned(),
+            Self::SparseProperty(map) => {
+                return map
+                    .next()
+                    .map(StoredPropertyDescriptor::to_property_descriptor);
+            }
             Self::SparseElement(map) => map.next().map(HeapVal::to_js_value)?,
         };
 
