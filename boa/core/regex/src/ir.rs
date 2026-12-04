@@ -1,5 +1,7 @@
 //! Linear bytecode IR, typed identifiers, and prefilter metadata for compiled regular expressions.
 
+#![forbid(unsafe_code)]
+
 use crate::{CharClass, Flags};
 
 /// Bytecode instruction program counter.

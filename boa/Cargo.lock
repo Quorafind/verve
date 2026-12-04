@@ -624,6 +624,7 @@ name = "boa_regex"
 version = "0.22.0"
 dependencies = [
  "bitflags 2.13.1",
+ "boa_masm",
 ]
 
 [[package]]

@@ -1,5 +1,7 @@
 //! ECMAScript regular expression flags (`g`, `i`, `m`, `s`, `u`, `y`, `d`).
 
+#![forbid(unsafe_code)]
+
 use crate::RegexError;
 use bitflags::bitflags;
 

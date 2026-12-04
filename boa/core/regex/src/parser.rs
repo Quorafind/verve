@@ -1,5 +1,7 @@
 //! Single-pass recursive-descent ECMAScript regex parser emitting linear bytecode.
 
+#![forbid(unsafe_code)]
+
 use crate::char_class::{MAX_CP, canonicalize};
 use crate::compiler::{
     AtomKind, Res, apply_quant, emit, emit_shifted, merge_lit, prefilter_at, to_u32,

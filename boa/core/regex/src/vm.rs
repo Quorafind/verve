@@ -1,5 +1,7 @@
 //! Monomorphized Latin-1 and UTF-16 explicit-stack backtracking VM.
 
+#![forbid(unsafe_code)]
+
 use crate::char_class::{ascii_bit, canonicalize, is_line_terminator, is_word_char};
 use crate::compiler::Res;
 use crate::ir::{
@@ -71,6 +73,9 @@ impl CompiledRegex {
     #[must_use]
     pub fn instructions(&self) -> &[Inst] {
         &self.program.instructions
+    }
+    pub(crate) const fn program(&self) -> &Program {
+        &self.program
     }
     /// Finds the first match in a Latin-1 buffer at or after `start`.
     #[must_use]
@@ -147,7 +152,12 @@ impl CompiledRegex {
         }
         out
     }
-    fn search<I: Input + ?Sized>(&self, inp: &I, start: usize, limit: u64) -> Res<Option<Match>> {
+    pub(crate) fn search<I: Input + ?Sized>(
+        &self,
+        inp: &I,
+        start: usize,
+        limit: u64,
+    ) -> Res<Option<Match>> {
         let prog = &self.program;
         let mut vm = Vm {
             prog,
@@ -179,7 +189,7 @@ impl CompiledRegex {
         Ok(None)
     }
 }
-trait Input {
+pub(crate) trait Input {
     fn len(&self) -> usize;
     fn unit(&self, i: usize) -> u16;
     fn step(&self, pos: usize, rev: bool, uni: bool) -> Option<(u32, usize)>;
@@ -218,7 +228,12 @@ impl Input for [u16] {
         Some((u32::from(u), if rev { i } else { i + 1 }))
     }
 }
-fn find_pf<I: Input + ?Sized>(inp: &I, pos: usize, pf: &Prefilter, sticky: bool) -> Option<usize> {
+pub(crate) fn find_pf<I: Input + ?Sized>(
+    inp: &I,
+    pos: usize,
+    pf: &Prefilter,
+    sticky: bool,
+) -> Option<usize> {
     let n = inp.len();
     let pre = |p: &[u16], i: usize| p.iter().enumerate().all(|(k, &u)| inp.unit(i + k) == u);
     match pf {

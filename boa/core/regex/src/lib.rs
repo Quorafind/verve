@@ -1,21 +1,26 @@
-//! ECMAScript regular expression compiler and backtracking VM for Boa JIT v2 (R1).
+//! ECMAScript regular expression compiler, backtracking VM (R1), and x86-64 JIT (R2).
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(unsafe_code))]
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
 mod char_class;
 mod compiler;
 mod flags;
 mod ir;
+mod jit;
 mod parser;
 #[cfg(test)]
 mod tests;
+#[allow(unsafe_code)]
+#[path = "jit/trampoline.rs"]
+mod trampoline;
 mod vm;
 
 pub use char_class::CharClass;
 use core::fmt;
 pub use flags::Flags;
 pub use ir::{ClassId, GroupId, Inst, LookaroundKind, MarkId, Pc, Prefilter, SubProgramId};
+pub use jit::JitRegex;
 pub use vm::{CompiledRegex, DEFAULT_MAX_STEPS, Match};
 
 /// Errors produced while compiling or executing a regular expression.

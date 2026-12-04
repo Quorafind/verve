@@ -1,5 +1,7 @@
 //! Optimizing linear bytecode builder and prefilter extractor for ECMAScript regexes.
 
+#![forbid(unsafe_code)]
+
 use crate::char_class::ascii_char_bits;
 use crate::ir::{ClassId, GroupId, Inst, MarkId, Pc, Prefilter, Program};
 use crate::{Flags, RegexError};
