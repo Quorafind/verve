@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use core::cell::Cell;
 use std::collections::HashMap;
 
 use boa_jit_abi::{Bump, CELL_ALIGN};
@@ -9,6 +10,10 @@ use boa_jit_abi::{Bump, CELL_ALIGN};
 use crate::raw::{
     BITMAP_WORDS, BLOCK_MASK, BLOCK_SIZE, CellPtr, LINE_SIZE, LINES_PER_BLOCK, RawRegion,
 };
+
+const LINE_FREE: u8 = 0;
+const LINE_YOUNG: u8 = 1;
+const LINE_OLD: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct BlockAddr(usize);
@@ -19,7 +24,7 @@ pub struct BlockSideTable {
     mark_bitmap: [u64; BITMAP_WORDS],
     alloc_bitmap: [u64; BITMAP_WORDS],
     line_marks: [u8; LINES_PER_BLOCK],
-    logged_bitmap: [u64; BITMAP_WORDS],
+    logged_bitmap: [Cell<u64>; BITMAP_WORDS],
     pinned_bitmap: [u64; BITMAP_WORDS],
     finalizers: Vec<u16>,
 }
@@ -37,8 +42,8 @@ impl BlockSideTable {
         Self {
             mark_bitmap: [0; BITMAP_WORDS],
             alloc_bitmap: [0; BITMAP_WORDS],
-            line_marks: [0; LINES_PER_BLOCK],
-            logged_bitmap: [0; BITMAP_WORDS],
+            line_marks: [LINE_FREE; LINES_PER_BLOCK],
+            logged_bitmap: [const { Cell::new(0) }; BITMAP_WORDS],
             pinned_bitmap: [0; BITMAP_WORDS],
             finalizers: Vec::new(),
         }
@@ -59,20 +64,36 @@ impl BlockSideTable {
         }
     }
 
-    fn mark_lines(&mut self, offset: usize, size: usize) {
-        self.line_marks[offset / LINE_SIZE..=(offset + size - 1) / LINE_SIZE].fill(1);
+    fn mark_lines_young(&mut self, offset: usize, size: usize) {
+        for mark in &mut self.line_marks[offset / LINE_SIZE..=(offset + size - 1) / LINE_SIZE] {
+            if *mark == LINE_FREE {
+                *mark = LINE_YOUNG;
+            }
+        }
+    }
+
+    fn mark_lines_old(&mut self, offset: usize, size: usize) {
+        self.line_marks[offset / LINE_SIZE..=(offset + size - 1) / LINE_SIZE].fill(LINE_OLD);
+    }
+
+    pub(crate) fn clear_young_lines(&mut self) {
+        for mark in &mut self.line_marks {
+            if *mark == LINE_YOUNG {
+                *mark = LINE_FREE;
+            }
+        }
     }
 
     pub(crate) fn record_alloc(&mut self, offset: usize, size: usize, has_finalize: bool) {
         Self::write_bit(&mut self.alloc_bitmap, offset, true);
-        self.mark_lines(offset, size);
+        self.mark_lines_young(offset, size);
         if has_finalize {
             self.finalizers
                 .push(u16::try_from(offset).expect("u16 offset"));
         }
     }
 
-    /// Returns `true` if the cell at `offset` was marked in the current GC cycle.
+    /// Returns `true` if the cell at `offset` is marked (old/sticky or marked in current GC).
     #[must_use]
     pub fn is_marked(&self, offset: usize) -> bool {
         Self::test(&self.mark_bitmap, offset)
@@ -84,7 +105,7 @@ impl BlockSideTable {
         Self::test(&self.alloc_bitmap, offset)
     }
 
-    /// Returns the line mark byte for `line` (`0` = free, non-zero = occupied).
+    /// Returns the line mark byte for `line` (`0` = free, `1` = young-only, `2` = old live).
     #[must_use]
     pub fn line_mark(&self, line: usize) -> u8 {
         self.line_marks[line]
@@ -93,12 +114,37 @@ impl BlockSideTable {
     /// Returns `true` if the J2a write-barrier logged bit is set for `offset`.
     #[must_use]
     pub fn is_logged(&self, offset: usize) -> bool {
-        Self::test(&self.logged_bitmap, offset)
+        let w = offset / CELL_ALIGN;
+        (self.logged_bitmap[w / 64].get() & (1u64 << (w % 64))) != 0
     }
 
     /// Sets or clears the J2a write-barrier logged bit for `offset`.
     pub fn set_logged(&mut self, offset: usize, value: bool) {
-        Self::write_bit(&mut self.logged_bitmap, offset, value);
+        self.set_logged_cell(offset, value);
+    }
+
+    pub(crate) fn set_logged_cell(&self, offset: usize, value: bool) {
+        let w = offset / CELL_ALIGN;
+        let mask = 1u64 << (w % 64);
+        let cell = &self.logged_bitmap[w / 64];
+        let bits = cell.get();
+        if value {
+            cell.set(bits | mask);
+        } else {
+            cell.set(bits & !mask);
+        }
+    }
+
+    pub(crate) fn try_log(&self, offset: usize) -> bool {
+        let w = offset / CELL_ALIGN;
+        let mask = 1u64 << (w % 64);
+        let cell = &self.logged_bitmap[w / 64];
+        let bits = cell.get();
+        if (bits & mask) != 0 {
+            return false;
+        }
+        cell.set(bits | mask);
+        true
     }
 
     /// Returns `true` if the J2b pinned bit is set for `offset`.
@@ -113,10 +159,12 @@ impl BlockSideTable {
     }
 
     pub(crate) fn clear(&mut self, reset_all: bool) {
-        (self.mark_bitmap, self.line_marks) = ([0; BITMAP_WORDS], [0; LINES_PER_BLOCK]);
+        (self.mark_bitmap, self.line_marks) = ([0; BITMAP_WORDS], [LINE_FREE; LINES_PER_BLOCK]);
+        for word in &mut self.logged_bitmap {
+            *word.get_mut() = 0;
+        }
         if reset_all {
             self.alloc_bitmap = [0; BITMAP_WORDS];
-            self.logged_bitmap = [0; BITMAP_WORDS];
             self.pinned_bitmap = [0; BITMAP_WORDS];
             self.finalizers.clear();
         }
@@ -137,7 +185,8 @@ impl BlockSideTable {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.alloc_bitmap == [0; BITMAP_WORDS]
-            && self.line_marks == [0; LINES_PER_BLOCK]
+            && self.line_marks == [LINE_FREE; LINES_PER_BLOCK]
+            && self.logged_bitmap.iter().all(|c| c.get() == 0)
             && self.finalizers.is_empty()
     }
 }
@@ -148,6 +197,7 @@ pub(crate) struct ImmixBlock {
     pub(crate) side: Box<BlockSideTable>,
     next_scan_line: usize,
     pub(crate) in_free_pool: bool,
+    has_young: bool,
 }
 
 impl ImmixBlock {
@@ -155,12 +205,12 @@ impl ImmixBlock {
         let needed = min_bytes.div_ceil(LINE_SIZE);
         let mut i = self.next_scan_line;
         while i < LINES_PER_BLOCK {
-            if self.side.line_marks[i] != 0 {
+            if self.side.line_marks[i] != LINE_FREE {
                 i += 1;
                 continue;
             }
             let start = i;
-            while i < LINES_PER_BLOCK && self.side.line_marks[i] == 0 {
+            while i < LINES_PER_BLOCK && self.side.line_marks[i] == LINE_FREE {
                 i += 1;
             }
             if i - start >= needed {
@@ -171,6 +221,39 @@ impl ImmixBlock {
         self.next_scan_line = LINES_PER_BLOCK;
         None
     }
+
+    fn classify_after_sweep(
+        &mut self,
+        id: BlockAddr,
+        max_pooled: usize,
+        free: &mut Vec<BlockAddr>,
+        recycle: &mut Vec<BlockAddr>,
+    ) -> bool {
+        let used = self
+            .side
+            .line_marks
+            .iter()
+            .filter(|&&m| m != LINE_FREE)
+            .count();
+        match used {
+            0 if free.len() < max_pooled => {
+                self.side.clear(true);
+                (self.next_scan_line, self.in_free_pool) = (0, true);
+                free.push(id);
+                true
+            }
+            0 => false,
+            n if n < LINES_PER_BLOCK => {
+                self.next_scan_line = 0;
+                recycle.push(id);
+                true
+            }
+            _ => {
+                self.next_scan_line = LINES_PER_BLOCK;
+                true
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -180,6 +263,7 @@ pub(crate) struct ImmixSpace {
     overflow_bump: Bump,
     recyclable_blocks: Vec<BlockAddr>,
     free_blocks: Vec<BlockAddr>,
+    young_blocks: Vec<BlockAddr>,
 }
 
 impl ImmixSpace {
@@ -196,6 +280,7 @@ impl ImmixSpace {
             side,
             next_scan_line: 0,
             in_free_pool: false,
+            has_young: false,
         };
         assert!(self.blocks.insert(id, blk).is_none());
         id
@@ -264,6 +349,10 @@ impl ImmixSpace {
         let b = self.blocks.get_mut(&id).expect("reserved");
         let ptr = write(&mut b.mem, off);
         b.side.record_alloc(off, aligned_bytes, has_finalize);
+        if !b.has_young {
+            b.has_young = true;
+            self.young_blocks.push(id);
+        }
         ptr
     }
 
@@ -274,6 +363,12 @@ impl ImmixSpace {
         self.blocks
             .get(&BlockAddr(base))
             .map(|b| (&*b.side, addr - base))
+    }
+
+    pub(crate) fn clear_logged_at(&self, addr: usize) {
+        if let Some((table, off)) = self.side_at(addr) {
+            table.set_logged_cell(off, false);
+        }
     }
 
     pub(crate) fn mark_with_size(
@@ -291,28 +386,35 @@ impl ImmixSpace {
         }
         let size = size_fn();
         BlockSideTable::write_bit(&mut table.mark_bitmap, off, true);
-        table.mark_lines(off, size);
+        table.mark_lines_old(off, size);
         Some(size)
     }
 
     pub(crate) fn prepare_gc(&mut self) {
         (self.bump, self.overflow_bump) = (Bump::default(), Bump::default());
         self.recyclable_blocks.clear();
+        self.young_blocks.clear();
         for b in self.blocks.values_mut().filter(|b| !b.in_free_pool) {
+            b.has_young = false;
             b.side.clear(false);
         }
     }
 
+    pub(crate) fn prepare_minor_gc(&mut self) {
+        (self.bump, self.overflow_bump) = (Bump::default(), Bump::default());
+    }
+
     pub(crate) fn collect_finalizers(&mut self, only_unmarked: bool, out: &mut Vec<CellPtr>) {
         for b in self.blocks.values_mut() {
-            let (mem, marks) = (&b.mem, &b.side.mark_bitmap);
-            b.side.finalizers.retain(|&off| {
-                let keep = only_unmarked && BlockSideTable::test(marks, usize::from(off));
-                if !keep {
-                    out.push(mem.cell_at(usize::from(off)));
-                }
-                keep
-            });
+            collect_block_finalizers(b, only_unmarked, out);
+        }
+    }
+
+    pub(crate) fn collect_finalizers_minor(&mut self, out: &mut Vec<CellPtr>) {
+        for &id in &self.young_blocks {
+            if let Some(b) = self.blocks.get_mut(&id) {
+                collect_block_finalizers(b, true, out);
+            }
         }
     }
 
@@ -323,20 +425,39 @@ impl ImmixSpace {
                 return true;
             }
             b.side.alloc_bitmap = b.side.mark_bitmap;
-            match b.side.line_marks.iter().filter(|&&m| m != 0).count() {
-                0 if free.len() < max_pooled => {
-                    b.side.clear(true);
-                    (b.next_scan_line, b.in_free_pool) = (0, true);
-                    free.push(id);
-                }
-                0 => return false,
-                n if n < LINES_PER_BLOCK => {
-                    b.next_scan_line = 0;
-                    recycle.push(id);
-                }
-                _ => b.next_scan_line = LINES_PER_BLOCK,
-            }
-            true
+            b.classify_after_sweep(id, max_pooled, free, recycle)
         });
     }
+
+    pub(crate) fn sweep_minor(&mut self, max_pooled: usize) {
+        let young = core::mem::take(&mut self.young_blocks);
+        for id in young {
+            let keep = {
+                let b = self.blocks.get_mut(&id).expect("young block exists");
+                b.has_young = false;
+                b.side.alloc_bitmap = b.side.mark_bitmap;
+                b.side.clear_young_lines();
+                b.classify_after_sweep(
+                    id,
+                    max_pooled,
+                    &mut self.free_blocks,
+                    &mut self.recyclable_blocks,
+                )
+            };
+            if !keep {
+                self.blocks.remove(&id);
+            }
+        }
+    }
+}
+
+fn collect_block_finalizers(b: &mut ImmixBlock, only_unmarked: bool, out: &mut Vec<CellPtr>) {
+    let (mem, marks) = (&b.mem, &b.side.mark_bitmap);
+    b.side.finalizers.retain(|&off| {
+        let keep = only_unmarked && BlockSideTable::test(marks, usize::from(off));
+        if !keep {
+            out.push(mem.cell_at(usize::from(off)));
+        }
+        keep
+    });
 }

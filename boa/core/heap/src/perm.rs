@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use core::cell::RefCell;
 use std::collections::HashSet;
 
 use boa_jit_abi::CELL_ALIGN;
@@ -13,6 +14,7 @@ pub(crate) struct PermSpace {
     chunks: Vec<RawRegion>,
     cursor: usize,
     pub(crate) cells: HashSet<usize>,
+    logged: RefCell<HashSet<usize>>,
     pub(crate) finalizers: Vec<CellPtr>,
     pub(crate) total_bytes: usize,
 }
@@ -49,5 +51,21 @@ impl PermSpace {
         }
         self.total_bytes += aligned_bytes;
         ptr
+    }
+
+    pub(crate) fn is_logged(&self, addr: usize) -> bool {
+        self.logged.borrow().contains(&addr)
+    }
+
+    pub(crate) fn try_log(&self, addr: usize) -> bool {
+        self.cells.contains(&addr) && self.logged.borrow_mut().insert(addr)
+    }
+
+    pub(crate) fn clear_logged(&self, addr: usize) {
+        self.logged.borrow_mut().remove(&addr);
+    }
+
+    pub(crate) fn clear_all_logged(&mut self) {
+        self.logged.get_mut().clear();
     }
 }

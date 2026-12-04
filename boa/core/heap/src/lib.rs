@@ -31,13 +31,15 @@ mod weak_map;
 #[cfg(test)]
 mod bridge_tests;
 #[cfg(test)]
+mod generational_tests;
+#[cfg(test)]
 mod handle_tests;
 #[cfg(test)]
 mod tests;
 
 pub use boa_jit_abi::{Bump, CELL_ALIGN, RawValue, ValueTag};
 pub use boa_macros::HeapTrace as Trace;
-pub use gc::{CellSpace, FinalizationToken, Heap, Visitor};
+pub use gc::{CellSpace, FinalizationToken, GcKind, Heap, Visitor};
 pub use global::{Global, GlobalTable, GlobalValue};
 pub use handle::{Gc, HeapCell, NoGc, Value};
 pub use immix::BlockSideTable;

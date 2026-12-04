@@ -124,6 +124,7 @@ impl HeapWeakMap {
 
 impl Trace for HeapWeakMap {
     fn trace(&self, visitor: &mut Visitor) {
+        visitor.note_weak_container();
         let entries = self.entries.borrow();
         for entry in entries.iter() {
             if entry.key.get().is_some() {
