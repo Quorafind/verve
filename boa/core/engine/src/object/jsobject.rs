@@ -220,6 +220,16 @@ impl JsObject {
         data: T,
     ) -> Self {
         let internal_methods = data.internal_methods();
+        Self::from_proto_and_data_with_methods(prototype, data, internal_methods)
+    }
+
+    /// [`JsObject::from_proto_and_data`] with internal methods other than the data's own: a
+    /// legacy platform object's (see [`crate::object::LegacyPlatformObject`]).
+    pub(crate) fn from_proto_and_data_with_methods<O: Into<Option<Self>>, T: NativeObject>(
+        prototype: O,
+        data: T,
+        internal_methods: &'static InternalObjectMethods,
+    ) -> Self {
         let inner = Gc::new(VTableObject {
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
