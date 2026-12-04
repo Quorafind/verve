@@ -8,4 +8,5 @@ pub mod cookies;
 pub mod discard;
 pub mod history;
 pub mod page_guest;
+pub mod proxy;
 pub mod url_bar;

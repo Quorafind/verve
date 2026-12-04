@@ -702,6 +702,9 @@ fn build_sandbox_runtime() -> Runtime {
         fs_write: FsAccess::Only(Vec::new()),
         ..Permissions::default()
     });
+    if let Some(proxy) = crate::proxy::detect() {
+        runtime.set_proxy_env(Some(proxy));
+    }
     runtime.set_web_modules(true);
     let context = runtime.context();
     let global = context.global_object();
