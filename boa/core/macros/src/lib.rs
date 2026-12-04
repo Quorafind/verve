@@ -22,6 +22,7 @@ use synstructure::{AddBounds, Structure, decl_derive};
 mod embedded_module_loader;
 
 mod class;
+mod heap_trace;
 mod module;
 mod utils;
 mod value;
@@ -454,6 +455,15 @@ decl_derive! {
 #[allow(clippy::needless_pass_by_value)]
 fn derive_js_data(s: Structure<'_>) -> proc_macro2::TokenStream {
     s.unbound_impl(quote!(::boa_engine::JsData), quote!())
+}
+
+/// Derives `boa_heap::Trace` for heap-managed structs and enums while rejecting rooted handles.
+#[proc_macro_derive(HeapTrace, attributes(boa_heap))]
+pub fn derive_heap_trace(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    heap_trace::derive_heap_trace(input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 /// Derives the `TryFromJs` trait, with the `#[boa()]` attribute.

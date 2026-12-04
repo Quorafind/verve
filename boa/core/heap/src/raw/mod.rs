@@ -15,6 +15,9 @@ use boa_jit_abi::{CELL_ALIGN, FORWARDING_BIT, RawValue};
 
 use crate::gc::Visitor;
 
+mod scope_arena;
+pub(crate) use scope_arena::{RawScopeSlot, ScopeArena, ScopeArenaInner};
+
 /// Size and alignment in bytes of every `ImmixSpace` block (32 `KiB`).
 pub const BLOCK_SIZE: usize = 32 * 1024;
 /// Size in bytes of every `ImmixSpace` line (256 B).
@@ -138,6 +141,13 @@ impl CellPtr {
             .map(Self)
     }
 
+    pub(crate) fn from_object_raw_value(raw: RawValue) -> Option<Self> {
+        raw.is_object()
+            .then(|| raw.as_pointer_addr())
+            .flatten()
+            .and_then(Self::from_addr)
+    }
+
     pub(crate) fn read_header_word(self) -> usize {
         // SAFETY: Only invoked on verified live cell addresses aligned to `CELL_ALIGN`.
         unsafe { self.0.as_ptr().cast::<usize>().read() }
@@ -251,7 +261,8 @@ pub struct WeakSlotRef(NonNull<WeakSlot>);
 
 impl WeakSlotRef {
     pub(crate) fn get(self) -> Option<CellPtr> {
-        // SAFETY: Built via `CellRef::weak_slot_ref` inside a live cell and used before sweep.
+        // SAFETY: Only dereferenced during internal GC/verify passes while live cells and their
+        // owned weak slots remain immobile and valid prior to finalization and sweep.
         unsafe { self.0.as_ref().get() }
     }
 
@@ -259,6 +270,26 @@ impl WeakSlotRef {
         // SAFETY: Same validity invariant as `get`; single-threaded interior mutability via `Cell`.
         unsafe { self.0.as_ref().set(None) }
     }
+}
+
+/// Creates a [`WeakSlotRef`] for a [`WeakSlot`] traced inside a live cell or its owned storage.
+pub(crate) fn weak_slot_ref(slot: &WeakSlot) -> WeakSlotRef {
+    WeakSlotRef(NonNull::from_ref(slot))
+}
+
+/// Dereferences a verified live heap cell as `&'g T` within a `NoGc<'g>` window.
+///
+/// Callers must have verified that `cell` is live in the heap borrowed for `'g` and that its
+/// [`CellShape`] is registered for `TypeId::of::<T>()`.
+pub(crate) fn deref_cell<'g, T: 'static>(cell: CellPtr) -> &'g T {
+    let cell_ref = cell.as_cell_ref();
+    assert!(
+        align_of::<T>() <= CELL_ALIGN && size_of::<T>() <= cell_ref.byte_size(),
+        "cell layout incompatible with requested HeapCell type"
+    );
+    // SAFETY: The caller (`Gc<'g, T>`) guarantees `cell` is live in the heap borrowed for `'g`
+    // (blocking GC and deallocation) and was initialized as `T` (checked via shape `TypeId`).
+    unsafe { &*cell.0.as_ptr().cast::<T>() }
 }
 
 /// Owned, aligned, zero-initialized memory region backing all three heap spaces.

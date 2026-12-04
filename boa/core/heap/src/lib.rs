@@ -1,28 +1,48 @@
-//! Immix-style garbage collected heap and cell runtime for Boa JIT v2.
+//! Immix-style garbage collected heap, compile-time safe handles, and cell runtime for Boa JIT v2.
 //!
 //! Implements the J1 non-moving core heap with `ImmixSpace`, `LargeSpace`, `PermSpace`,
-//! iterative mark-sweep collection, ephemerons, weak slots, finalizers, and `Heap::verify`.
-//! All `unsafe` code is encapsulated inside [`raw`].
+//! four handle families (`NoGc`/`Gc`/`Value`, `Scope`/`Local`/`LocalValue`,
+//! `GlobalTable`/`Global`/`GlobalValue`, `Member`/`HeapValue`/`WeakMember`),
+//! iterative mark-sweep collection, ephemerons, weak slots, finalizers, `Trace` derive,
+//! and `Heap::verify`. All `unsafe` code is encapsulated inside [`raw`].
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
+#[cfg(test)]
+extern crate self as boa_heap;
+#[cfg(test)]
+use trybuild as _;
+
 mod gc;
+mod global;
+mod handle;
 mod immix;
 mod large;
+mod member;
 mod perm;
 mod raw;
+mod scope;
 mod stats;
+mod trace;
 mod verify;
 
 #[cfg(test)]
+mod handle_tests;
+#[cfg(test)]
 mod tests;
 
-pub use boa_jit_abi::{Bump, CELL_ALIGN, RawValue};
+pub use boa_jit_abi::{Bump, CELL_ALIGN, RawValue, ValueTag};
+pub use boa_macros::HeapTrace as Trace;
 pub use gc::{CellSpace, FinalizationToken, Heap, Visitor};
+pub use global::{Global, GlobalTable, GlobalValue};
+pub use handle::{Gc, HeapCell, NoGc, Value};
 pub use immix::BlockSideTable;
+pub use member::{HeapValue, Member, WeakMember};
 pub use raw::{
     BITMAP_WORDS, BLOCK_MASK, BLOCK_SIZE, CellHeader, CellKind, CellPtr, CellRef, CellShape,
     LARGE_THRESHOLD, LINE_SIZE, LINES_PER_BLOCK, SizeRule, WeakSlot, WeakSlotRef, align_up,
 };
+pub use scope::{Local, LocalValue, Scope};
 pub use stats::{DEFAULT_GC_THRESHOLD_BYTES, DEFAULT_MAX_POOLED_BLOCKS, HeapConfig, HeapStats};
+pub use trace::{Trace, trace_cell};
 pub use verify::VerifyError;

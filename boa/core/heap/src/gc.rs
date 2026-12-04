@@ -2,21 +2,30 @@
 
 #![forbid(unsafe_code)]
 
+use core::any::TypeId;
+use core::cell::Cell;
 use core::mem::size_of;
-use std::collections::HashSet;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Instant;
 
 use boa_jit_abi::{Bump, CELL_ALIGN, RawValue};
 
+use crate::global::{Global, GlobalTable, GlobalValue};
+use crate::handle::{Gc, HeapCell, NoGc, Value};
 use crate::immix::ImmixSpace;
 use crate::large::LargeSpace;
 use crate::perm::PermSpace;
 use crate::raw::{
-    CellPtr, CellRef, CellShape, LARGE_THRESHOLD, LINE_SIZE, RawRegion, SizeRule, WeakSlotRef,
-    align_up,
+    CellPtr, CellRef, CellShape, LARGE_THRESHOLD, LINE_SIZE, RawRegion, ScopeArena, SizeRule,
+    WeakSlotRef, align_up,
 };
+use crate::scope::{Local, Scope};
 use crate::stats::{HeapConfig, HeapStats};
 use crate::verify::{VerifyError, verify_heap};
+
+static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Space that owns a live cell inside [`Heap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -104,10 +113,14 @@ struct MarkWork {
 /// Single-threaded Immix-style garbage collected heap for Boa JIT v2 (J1 non-moving phase).
 #[derive(Debug)]
 pub struct Heap {
+    id: u64,
     pub(crate) immix: ImmixSpace,
     pub(crate) large: LargeSpace,
     pub(crate) perm: PermSpace,
     pub(crate) known_shapes: HashSet<usize>,
+    pub(crate) shape_types: HashMap<usize, TypeId>,
+    pub(crate) scope_arena: ScopeArena,
+    pub(crate) global_table: GlobalTable,
     config: HeapConfig,
     stats: HeapStats,
     allocated_since_gc: usize,
@@ -132,11 +145,16 @@ impl Heap {
     /// Creates a new heap with custom configuration.
     #[must_use]
     pub fn with_config(config: HeapConfig) -> Self {
+        let id = NEXT_HEAP_ID.fetch_add(1, Ordering::Relaxed);
         Self {
+            id,
             immix: ImmixSpace::default(),
             large: LargeSpace::default(),
             perm: PermSpace::default(),
             known_shapes: HashSet::new(),
+            shape_types: HashMap::new(),
+            scope_arena: ScopeArena::new(id),
+            global_table: GlobalTable::new(id),
             next_gc_threshold: config.gc_threshold_bytes,
             config,
             stats: HeapStats::default(),
@@ -146,10 +164,114 @@ impl Heap {
         }
     }
 
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Registers a static [`CellShape`] as valid for heap verification.
     pub fn register_shape(&mut self, shape: &'static CellShape) {
         self.known_shapes
             .insert(core::ptr::from_ref(shape) as usize);
+    }
+
+    pub(crate) fn shape_matches_type<T: 'static>(&self, shape: &'static CellShape) -> bool {
+        self.shape_types.get(&(core::ptr::from_ref(shape) as usize)) == Some(&TypeId::of::<T>())
+    }
+
+    fn prepare_fixed<T: 'static>(&mut self, shape: &'static CellShape) -> (usize, bool) {
+        assert!(matches!(shape.kind.size, SizeRule::Fixed(n) if n == size_of::<T>()));
+        let addr = core::ptr::from_ref(shape) as usize;
+        self.known_shapes.insert(addr);
+        if let Some(&prev) = self.shape_types.get(&addr) {
+            assert_eq!(prev, TypeId::of::<T>(), "CellShape reused across types");
+        } else {
+            self.shape_types.insert(addr, TypeId::of::<T>());
+        }
+        (
+            align_up(size_of::<T>(), CELL_ALIGN),
+            shape.kind.finalize.is_some(),
+        )
+    }
+
+    /// Borrows this heap immutably to open a no-GC window for [`Gc`] and [`Value`] handles.
+    #[must_use]
+    pub const fn no_gc(&self) -> NoGc<'_> {
+        NoGc(self)
+    }
+
+    /// Enters a lexical root [`Scope`]; all [`Local`] slots are released on exit or panic unwind.
+    pub fn scope<R>(&mut self, f: impl for<'s> FnOnce(&mut Self, &Scope<'s>) -> R) -> R {
+        let (scope, _guard) = Scope::enter(Rc::clone(&self.scope_arena.0));
+        f(self, &scope)
+    }
+
+    /// Safely allocates a fixed-size [`HeapCell`] and roots it inside `scope`.
+    ///
+    /// # Panics
+    /// Panics if `scope` belongs to another heap or `init.cell_header()` disagrees with `shape`.
+    #[must_use]
+    pub fn alloc<'s, T: HeapCell>(
+        &mut self,
+        scope: &Scope<'s>,
+        shape: &'static CellShape,
+        init: T,
+    ) -> Local<'s, T> {
+        assert_eq!(scope.heap_id(), self.id, "Scope belongs to another Heap");
+        assert!(
+            core::ptr::eq(init.cell_header().shape(), shape),
+            "header shape mismatch"
+        );
+        let ptr = self.alloc_fixed(shape, init);
+        scope.root_cell_ptr(ptr)
+    }
+
+    /// Creates a persistent, reference-counted [`Global<T>`] root for a live cell.
+    ///
+    /// # Panics
+    /// Panics if `value` does not belong to this heap.
+    #[must_use]
+    pub fn make_global<T: HeapCell>(&self, value: Gc<'_, T>) -> Global<T> {
+        assert!(
+            self.is_live(value.cell_ptr()),
+            "Global target not live in Heap"
+        );
+        self.global_table.insert_typed(value.cell_ptr())
+    }
+
+    /// Creates a persistent, reference-counted [`GlobalValue`] root for an arbitrary value.
+    ///
+    /// # Panics
+    /// Panics if `value` carries an object pointer not live in this heap.
+    #[must_use]
+    pub fn make_global_value(&self, value: Value<'_>) -> GlobalValue {
+        if let Some(ptr) = value.as_cell_ptr() {
+            assert!(self.is_live(ptr), "GlobalValue target not live in Heap");
+        }
+        self.global_table.insert_value(value.raw())
+    }
+
+    /// Returns a read-only view of this heap's persistent [`GlobalTable`].
+    #[must_use]
+    pub const fn global_table(&self) -> &GlobalTable {
+        &self.global_table
+    }
+
+    /// Returns the number of currently live [`Global`] / [`GlobalValue`] root slots.
+    #[must_use]
+    pub fn live_globals(&self) -> usize {
+        self.global_table.live_count()
+    }
+
+    /// Returns the number of currently active [`Local`] / [`LocalValue`] root slots.
+    #[must_use]
+    pub fn live_locals(&self) -> usize {
+        self.scope_arena.0.live_count()
+    }
+
+    /// Generational write-barrier hook invoked by [`crate::Member::set`] and [`crate::HeapValue::set`].
+    pub fn write_barrier(&self, owner: CellPtr, value: RawValue) {
+        debug_assert!(self.is_live(owner));
+        debug_assert!(CellPtr::from_object_raw_value(value).is_none_or(|t| self.is_live(t)));
     }
 
     fn alloc_managed(
@@ -177,10 +299,7 @@ impl Heap {
     ///
     /// Panics if `shape.kind.size` mismatches `size_of::<T>()` or `init` lacks a matching [`crate::CellHeader`].
     pub fn alloc_fixed<T: 'static>(&mut self, shape: &'static CellShape, init: T) -> CellPtr {
-        assert!(matches!(shape.kind.size, SizeRule::Fixed(n) if n == size_of::<T>()));
-        self.register_shape(shape);
-        let aligned = align_up(size_of::<T>(), CELL_ALIGN);
-        let fin = shape.kind.finalize.is_some();
+        let (aligned, fin) = self.prepare_fixed::<T>(shape);
         self.alloc_managed(fin, aligned, |m, o| m.write_fixed(o, shape, init))
     }
 
@@ -212,10 +331,7 @@ impl Heap {
     ///
     /// Panics if `shape.kind.size` mismatches `size_of::<T>()` or `init` lacks a matching [`crate::CellHeader`].
     pub fn alloc_perm<T: 'static>(&mut self, shape: &'static CellShape, init: T) -> CellPtr {
-        assert!(matches!(shape.kind.size, SizeRule::Fixed(n) if n == size_of::<T>()));
-        self.register_shape(shape);
-        let aligned = align_up(size_of::<T>(), CELL_ALIGN);
-        let fin = shape.kind.finalize.is_some();
+        let (aligned, fin) = self.prepare_fixed::<T>(shape);
         let cell = self
             .perm
             .alloc_with(fin, aligned, |m, o| m.write_fixed(o, shape, init));
@@ -288,7 +404,12 @@ impl Heap {
         core::mem::take(&mut self.pending_cleanups)
     }
 
-    /// Runs a full non-moving mark-sweep collection starting from `roots`.
+    /// Runs a full non-moving mark-sweep collection using all active [`Scope`] and [`GlobalTable`] roots.
+    pub fn collect_auto(&mut self) {
+        self.collect(&[]);
+    }
+
+    /// Runs a full non-moving mark-sweep collection from active [`Scope`]s, [`GlobalTable`], and `roots`.
     pub fn collect(&mut self, roots: &[CellPtr]) {
         let started = Instant::now();
         self.immix.prepare_gc();
@@ -296,6 +417,17 @@ impl Heap {
 
         let mut work = MarkWork::default();
         for &root in roots {
+            self.mark_cell(root, &mut work);
+        }
+        let mut handle_roots = Vec::new();
+        let mut collect_slot = |slot: &Cell<RawValue>| {
+            if let Some(ptr) = CellPtr::from_object_raw_value(slot.get()) {
+                handle_roots.push(ptr);
+            }
+        };
+        self.scope_arena.0.visit_active_slots(&mut collect_slot);
+        self.global_table.visit_live_slots(&mut collect_slot);
+        for root in handle_roots {
             self.mark_cell(root, &mut work);
         }
         self.mark_to_fixed_point(&mut work);
@@ -318,7 +450,16 @@ impl Heap {
         self.next_gc_threshold = self.config.next_threshold(new_live);
     }
 
-    /// Verifies structural integrity of all spaces, cell headers, line marks, edges, and `roots`.
+    /// Verifies structural integrity of all spaces, active [`Scope`]s, and [`GlobalTable`] roots.
+    ///
+    /// # Errors
+    ///
+    /// Returns every detected [`VerifyError`] when any heap invariant fails.
+    pub fn verify_auto(&self) -> Result<(), Vec<VerifyError>> {
+        self.verify(&[])
+    }
+
+    /// Verifies structural integrity of all spaces, cell headers, line marks, edges, and roots.
     ///
     /// # Errors
     ///

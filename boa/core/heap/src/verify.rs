@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use boa_jit_abi::{CELL_ALIGN, FORWARDING_BIT};
+use core::cell::Cell;
+
+use boa_jit_abi::{CELL_ALIGN, FORWARDING_BIT, RawValue};
 
 use crate::gc::{Heap, Visitor};
 use crate::raw::{BLOCK_SIZE, CellPtr, LINE_SIZE, align_up};
@@ -88,16 +90,32 @@ pub(crate) fn verify_heap(heap: &Heap, roots: &[CellPtr]) -> Result<(), Vec<Veri
             errors.push(VerifyError::InvalidHeader(addr));
         }
     }
-    for &r in roots {
-        if !heap.is_live(r) {
-            errors.push(VerifyError::InvalidRoot(r.addr()));
-        }
-    }
+    verify_roots(heap, roots, &mut errors);
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
     }
+}
+
+fn verify_roots(heap: &Heap, extra_roots: &[CellPtr], errors: &mut Vec<VerifyError>) {
+    for &r in extra_roots {
+        if !heap.is_live(r) {
+            errors.push(VerifyError::InvalidRoot(r.addr()));
+        }
+    }
+    let mut check_slot = |slot: &Cell<RawValue>| {
+        let raw = slot.get();
+        if raw.is_object() {
+            match raw.as_pointer_addr() {
+                Some(addr) if heap.space_of_addr(addr).is_some() => {}
+                Some(addr) => errors.push(VerifyError::InvalidRoot(addr)),
+                None => errors.push(VerifyError::InvalidRoot(0)),
+            }
+        }
+    };
+    heap.scope_arena.0.visit_active_slots(&mut check_slot);
+    heap.global_table.visit_live_slots(&mut check_slot);
 }
 
 fn verify_cell(
