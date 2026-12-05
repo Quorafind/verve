@@ -18,6 +18,7 @@ pub(crate) mod atoms;
 mod attr_ids;
 mod attrs;
 mod copies;
+mod direction;
 mod edit;
 mod fields;
 mod ids;
@@ -32,6 +33,7 @@ mod shadow;
 mod text;
 
 pub(crate) use attrs::class_words;
+pub use direction::TextDirection;
 pub(crate) use edit::Edit;
 pub(crate) use ids::pseudo_place;
 pub use ids::{DEFAULT_MAX_NODES, is_pseudo_node, pseudo_node};
@@ -144,6 +146,8 @@ pub struct Dom {
     pub max_nodes: usize,
     /// The files each `type=file` input holds (P32).
     pub(crate) files: HashMap<NodeId, Vec<std::path::PathBuf>>,
+    /// The message `setCustomValidity()` gave each control that has one.
+    pub(crate) custom_validity: HashMap<NodeId, String>,
     /// Whether any node has ever had an inline style declaration using the `inherit` keyword.
     inline_inherit: bool,
     /// Decoded URL fragment (`#id`) used to evaluate `:target`.
@@ -215,6 +219,7 @@ impl Dom {
             sibling_hint: Default::default(),
             max_nodes: DEFAULT_MAX_NODES,
             files: HashMap::new(),
+            custom_validity: HashMap::new(),
             inline_inherit: false,
             target_fragment: None,
             top_layer: Vec::new(),
@@ -633,6 +638,14 @@ impl Dom {
     /// form element pointer.
     pub(crate) fn link_form(&mut self, control: NodeId, form: NodeId) {
         self.form_links.insert(control, form);
+    }
+
+    /// The form the parser gave `control`, while that still holds.
+    pub(crate) fn linked_form(&self, control: NodeId) -> Option<NodeId> {
+        self.form_links
+            .get(&control)
+            .copied()
+            .filter(|form| self.exists(*form))
     }
 
     /// Forgets the parser's form for `control`: its `form` attribute changed.
@@ -1139,6 +1152,7 @@ impl Dom {
             }
         }
         self.mark_children_from(parent, at);
+        self.options_inserted(&nodes);
         self.record(Mutation::ChildList {
             target: parent,
             added: nodes,

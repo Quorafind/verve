@@ -6,10 +6,12 @@ use std::collections::{HashMap, HashSet};
 use super::pseudo::PseudoElement;
 use super::scope::{Aside, Reach};
 
+mod form_state;
 mod parse;
 mod reads;
 mod visit;
 use crate::dom::{Dom, Namespace, Node, NodeId, NodeKind};
+use form_state::{indeterminate, is_default};
 pub(super) use parse::Parser;
 pub(super) use visit::Visit;
 
@@ -97,6 +99,11 @@ pub(super) enum Pseudo {
     Modal,
     Link,
     Defined,
+    /// `:default`: a box or option checked by its markup, a form's default button.
+    Default,
+    /// `:indeterminate`: a checkbox so set, a radio whose group has none checked, a progress
+    /// bar without a value.
+    Indeterminate,
     /// `:open`: a `<details>` or `<dialog>` open.
     Open,
     /// What is never so here: `:visited`, `:fullscreen`…
@@ -612,6 +619,8 @@ impl Pseudo {
             Pseudo::Link => matches!(tag, "a" | "area") && node.attr("href").is_some(),
             Pseudo::Defined => true,
             Pseudo::Never => false,
+            Pseudo::Default => is_default(dom, id, node, tag),
+            Pseudo::Indeterminate => indeterminate(dom, id, node, tag),
             Pseudo::Open => matches!(tag, "details" | "dialog") && node.attr("open").is_some(),
             Pseudo::Nth {
                 a,
@@ -758,16 +767,13 @@ fn lang_matches(dom: &Dom, id: NodeId, want: &str) -> bool {
     false
 }
 
-/// Whether `:dir(want)` holds: the nearest `dir` attribute up the tree, `ltr` when there is none.
+/// Whether `:dir(want)` holds: the element's directionality is `want`.
 fn dir_matches(dom: &Dom, id: NodeId, want: &str) -> bool {
-    let mut at = Some(id);
-    while let Some(node) = at {
-        if let Some(dir) = dom.get(node).and_then(|n| n.attr("dir")) {
-            return dir.eq_ignore_ascii_case(want);
-        }
-        at = dom.parent(node);
-    }
-    want == "ltr"
+    let has = match dom.directionality(id) {
+        crate::dom::TextDirection::Ltr => "ltr",
+        crate::dom::TextDirection::Rtl => "rtl",
+    };
+    want.eq_ignore_ascii_case(has)
 }
 
 /// The specificity of the most specific selector of `list`.

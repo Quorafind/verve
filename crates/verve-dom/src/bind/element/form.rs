@@ -3,50 +3,97 @@
 use boa_engine::{Context, JsResult, JsValue};
 use verve::native::{self, arg, arg_text, js_text};
 
-use super::{Reflect, tag_of};
+use super::tag_of;
 use crate::bind::node::{read_dom, with_dom, wrap_opt};
-use crate::bind::{Accessor, Method, node_id, node_of, opt_string, set};
+use crate::bind::{Accessor, Method, node_id, node_of, opt_string};
+use crate::controls::input_value::{Facets, Mode, mode, sanitize, selection_applies};
+use crate::controls::text_selection::{RangeMode, Selection};
 use crate::dom::{Dom, NodeId};
+
+/// The selection of the field `id`, `None` where the selection APIs do not apply.
+fn selection_of(context: &mut Context, id: NodeId) -> Option<Selection> {
+    with_dom(context, |dom| {
+        selection_applies(dom, id)
+            .then(|| dom.text_selection(id))
+            .flatten()
+    })
+}
 
 fn selection_part(this: &JsValue, context: &mut Context, end: bool) -> JsResult<JsValue> {
     let id = node_of(this)?;
-    Ok(read_dom(context, |dom| {
-        dom.get(id).and_then(|n| n.draft()).map(|d| {
-            let range = d.selection();
-            d.offset_to_utf16(if end { range.end } else { range.start })
-        })
-    })
-    .map_or(JsValue::null(), JsValue::from))
+    Ok(selection_of(context, id).map_or(JsValue::null(), |s| {
+        JsValue::from(if end { s.end } else { s.start } as f64)
+    }))
 }
 
-/// Makes the field's draft the text it shows, before an edit to it.
+/// A WebIDL `unsigned long`: what is past the end of a field's text is its end.
+fn offset(value: &JsValue, context: &mut Context) -> JsResult<usize> {
+    Ok(value.to_u32(context)? as usize)
+}
+
+/// Makes the field's draft the text it shows, before an edit to it, where its caret and
+/// selection are; the value is the field's own from then on.
 pub fn ensure_draft(dom: &mut Dom, id: NodeId) {
-    let value = dom.value(id);
+    dom.sync_draft(id);
     if let Some(node) = dom.get_mut(id)
         && node.draft().is_some()
-        && !node.dirty_value()
     {
-        let at = value.len();
-        let mut draft = crate::field::Draft::new(value);
-        draft.place(at);
-        node.set_draft(Some(draft));
         node.set_dirty_value(true);
     }
 }
 
-fn set_selection(context: &mut Context, id: NodeId, start: Option<f64>, end: Option<f64>) {
-    with_dom(context, |dom| {
-        ensure_draft(dom, id);
-        if let Some(draft) = dom.get_mut(id).and_then(|n| n.draft_mut()) {
-            let range = draft.selection();
-            let start = start.map_or(range.start, |s| draft.offset_from_utf16(s.max(0.) as usize));
-            let end = end
-                .map_or(range.end, |e| draft.offset_from_utf16(e.max(0.) as usize))
-                .max(start);
-            draft.place(start);
-            draft.extend_to(end);
-        }
-    });
+/// Refuses the selection APIs where they do not apply: an input of a type with no text to
+/// select (`number`, `email`, a checkbox, …).
+fn check_selectable(context: &mut Context, id: NodeId) -> JsResult<()> {
+    if read_dom(context, |dom| selection_applies(dom, id)) {
+        return Ok(());
+    }
+    let kind = read_dom(context, |dom| input_type(dom, id));
+    Err(crate::bind::dom_error(
+        context,
+        &format!("The input element's type ('{kind}') does not support selection."),
+        "InvalidStateError",
+    ))
+}
+
+/// HTML's "set the selection range" of `this`, with a `select` event queued when it changed
+/// the selection.
+fn set_selection(
+    this: &JsValue,
+    context: &mut Context,
+    start: usize,
+    end: usize,
+    backward: bool,
+) -> JsResult<JsValue> {
+    let id = node_of(this)?;
+    if with_dom(context, |dom| {
+        dom.set_selection_range(id, start, end, backward)
+    }) {
+        queue_select(this, context)?;
+    }
+    Ok(JsValue::undefined())
+}
+
+/// Queues the `select` event of a field whose selection changed, as a task of its own.
+fn queue_select(this: &JsValue, context: &mut Context) -> JsResult<()> {
+    let task = native::closure(
+        context,
+        "",
+        0,
+        |_, _, field: &JsValue, cx| {
+            crate::bind::events::fire_event(cx, field, "Event", "select", &[], true)?;
+            Ok(JsValue::undefined())
+        },
+        this.clone(),
+    );
+    let timer = native::global(context, "setTimeout")?;
+    verve::call(
+        context,
+        &timer,
+        &JsValue::undefined(),
+        &[task.into(), 0.into()],
+    )?;
+    Ok(())
 }
 
 pub(super) const FIELD_ACCESSORS: &[Accessor] = &[
@@ -57,11 +104,22 @@ pub(super) const FIELD_ACCESSORS: &[Accessor] = &[
             let id = node_of(this)?;
             let value = opt_string(args, 0, cx)?.unwrap_or_default();
             crate::controls::file_input::set_value(cx, id, &value)?;
-            // A field's text never holds a line break unless it is a textarea's.
+            // A field's text never holds a line break unless it is a textarea's; an input's is
+            // what its type makes of it, and a button's or a checkbox's is its attribute.
             let value = if tag_of(cx, id).as_deref() == Some("input") {
-                value.replace(['\r', '\n'], "")
+                let (kind, facets) = read_dom(cx, |dom| (input_type(dom, id), Facets::of(dom, id)));
+                if matches!(mode(&kind), Mode::Default | Mode::DefaultOn) {
+                    with_dom(cx, |dom| dom.set_attr(id, "value", &value));
+                    return Ok(JsValue::undefined());
+                }
+                if kind == "range" {
+                    value.replace(['\r', '\n'], "")
+                } else {
+                    sanitize(&kind, &value, facets)
+                }
             } else {
-                value
+                // A textarea's value has its line breaks as line feeds.
+                value.replace("\r\n", "\n").replace('\r', "\n")
             };
             // A script's value ends the field's undo history, also when it is the text it had.
             crate::state::shared(cx)
@@ -69,6 +127,9 @@ pub(super) const FIELD_ACCESSORS: &[Accessor] = &[
                 .field_history
                 .remove(&id);
             with_dom(cx, |dom| {
+                // What the field held is what the new value is told apart from, for whether the
+                // caret goes to the end.
+                dom.sync_draft(id);
                 if let Some(node) = dom.get_mut(id) {
                     node.set_dirty_value(true);
                 }
@@ -107,9 +168,12 @@ pub(super) const FIELD_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| selection_part(this, cx, false)),
         Some(|this, args, cx| {
             let id = node_of(this)?;
-            let start = arg(args, 0).to_number(cx)?;
-            set_selection(cx, id, Some(start), None);
-            Ok(JsValue::undefined())
+            let start = offset(&arg(args, 0), cx)?;
+            check_selectable(cx, id)?;
+            let Some(now) = selection_of(cx, id) else {
+                return Ok(JsValue::undefined());
+            };
+            set_selection(this, cx, start, now.end.max(start), now.backward)
         }),
     ),
     (
@@ -117,28 +181,31 @@ pub(super) const FIELD_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| selection_part(this, cx, true)),
         Some(|this, args, cx| {
             let id = node_of(this)?;
-            let end = arg(args, 0).to_number(cx)?;
-            set_selection(cx, id, None, Some(end));
-            Ok(JsValue::undefined())
+            let end = offset(&arg(args, 0), cx)?;
+            check_selectable(cx, id)?;
+            let Some(now) = selection_of(cx, id) else {
+                return Ok(JsValue::undefined());
+            };
+            set_selection(this, cx, now.start, end, now.backward)
         }),
     ),
     (
         "selectionDirection",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            Ok(js_text(read_dom(cx, |dom| {
-                if dom
-                    .get(id)
-                    .and_then(|n| n.draft())
-                    .is_some_and(|d| d.is_reversed())
-                {
-                    "backward"
-                } else {
-                    "forward"
-                }
-            })))
+            Ok(selection_of(cx, id).map_or(JsValue::null(), |s| {
+                js_text(if s.backward { "backward" } else { "forward" })
+            }))
         }),
-        Some(|_, _, _| Ok(JsValue::undefined())),
+        Some(|this, args, cx| {
+            let id = node_of(this)?;
+            let backward = opt_string(args, 0, cx)?.is_some_and(|d| d == "backward");
+            check_selectable(cx, id)?;
+            let Some(now) = selection_of(cx, id) else {
+                return Ok(JsValue::undefined());
+            };
+            set_selection(this, cx, now.start, now.end, backward)
+        }),
     ),
     (
         "textLength",
@@ -150,94 +217,79 @@ pub(super) const FIELD_ACCESSORS: &[Accessor] = &[
     ),
     ("form", Some(|this, _, cx| form_of(this, cx)), None),
     ("labels", Some(|this, _, cx| labels_of(this, cx)), None),
-    ("validity", Some(|_, _, cx| validity(cx)), None),
-    ("validationMessage", Some(|_, _, _| Ok(js_text(""))), None),
-    ("willValidate", Some(|_, _, _| Ok(true.into())), None),
 ];
 
 pub(super) const FIELD_METHODS: &[Method] = &[
     ("select", 0, |this, _, cx| {
         let id = node_of(this)?;
+        if selection_of(cx, id).is_some() {
+            return set_selection(this, cx, 0, usize::MAX, false);
+        }
+        // A field of a type with no selection to script (`email`, `number`) still selects
+        // what it shows.
         with_dom(cx, |dom| {
-            ensure_draft(dom, id);
             if let Some(draft) = dom.get_mut(id).and_then(|n| n.draft_mut()) {
                 draft.select_all();
             }
         });
-        crate::bind::events::fire(cx, this, "Event", "select", &[("bubbles", true.into())])?;
         Ok(JsValue::undefined())
     }),
-    ("setSelectionRange", 3, |this, args, cx| {
+    ("setSelectionRange", 2, |this, args, cx| {
         let id = node_of(this)?;
-        let start = arg(args, 0).to_number(cx)?;
-        let end = arg(args, 1).to_number(cx)?;
-        set_selection(cx, id, Some(start), Some(end));
-        Ok(JsValue::undefined())
+        let start = offset(&arg(args, 0), cx)?;
+        let end = offset(&arg(args, 1), cx)?;
+        let backward = opt_string(args, 2, cx)?.is_some_and(|d| d == "backward");
+        check_selectable(cx, id)?;
+        set_selection(this, cx, start, end, backward)
     }),
-    ("setRangeText", 4, |this, args, cx| {
+    ("setRangeText", 1, |this, args, cx| {
         let id = node_of(this)?;
+        // The two overloads: the replacement alone, or with a start, an end and a mode.
+        if args.is_empty() || args.len() == 2 {
+            return Err(boa_engine::JsNativeError::typ()
+                .with_message("setRangeText() takes a replacement, and a start and an end")
+                .into());
+        }
         let replacement = arg_text(args, 0, cx)?;
-        let (start, end) = (arg(args, 1), arg(args, 2));
-        with_dom(cx, |dom| {
-            ensure_draft(dom, id);
-            if let Some(draft) = dom.get_mut(id).and_then(|n| n.draft_mut()) {
-                if !start.is_undefined() {
-                    let s = start.as_number().unwrap_or(0.) as usize;
-                    let e = end.as_number().unwrap_or(s as f64) as usize;
-                    let (s, e) = (draft.offset_from_utf16(s), draft.offset_from_utf16(e));
-                    draft.place(s);
-                    draft.extend_to(e.max(s));
+        let (range, mode) = if args.len() == 1 {
+            (None, RangeMode::Preserve)
+        } else {
+            let (start, end) = (offset(&args[1], cx)?, offset(&args[2], cx)?);
+            let mode = match args.get(3).filter(|m| !m.is_undefined()) {
+                Some(mode) => {
+                    let mode = mode.to_string(cx)?.to_std_string_escaped();
+                    RangeMode::parse(&mode).ok_or_else(|| {
+                        boa_engine::JsNativeError::typ().with_message(format!(
+                            "'{mode}' is not a valid value for enumeration SelectionMode"
+                        ))
+                    })?
                 }
-                draft.insert(&replacement);
-            }
-            dom.mark(id);
-        });
+                None => RangeMode::Preserve,
+            };
+            (Some((start, end)), mode)
+        };
+        check_selectable(cx, id)?;
+        if let Some((start, end)) = range
+            && start > end
+        {
+            return Err(crate::bind::dom_error(
+                cx,
+                "The provided start is after the end.",
+                "IndexSizeError",
+            ));
+        }
+        if with_dom(cx, |dom| dom.set_range_text(id, &replacement, range, mode)) {
+            queue_select(this, cx)?;
+        }
         Ok(JsValue::undefined())
     }),
-    ("checkValidity", 0, |_, _, _| Ok(true.into())),
-    ("reportValidity", 0, |_, _, _| Ok(true.into())),
-    ("setCustomValidity", 1, |_, _, _| Ok(JsValue::undefined())),
 ];
 
-fn validity(context: &mut Context) -> JsResult<JsValue> {
-    let object = native::object(context);
-    for key in [
-        "badInput",
-        "customError",
-        "patternMismatch",
-        "rangeOverflow",
-        "rangeUnderflow",
-        "stepMismatch",
-        "tooLong",
-        "tooShort",
-        "typeMismatch",
-        "valueMissing",
-    ] {
-        set(&object, key, false, context)?;
-    }
-    set(&object, "valid", true, context)?;
-    Ok(object.into())
-}
-
 /// The form an element is in, or the one its `form` attribute names.
-fn form_of(this: &JsValue, context: &mut Context) -> JsResult<JsValue> {
+/// The `form` of a form-associated element: its form owner.
+pub(crate) fn form_of(this: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     let id = node_of(this)?;
-    let form = read_dom(context, |dom| {
-        if let Some(named) = dom.get_attr(id, "form") {
-            return dom
-                .descendants(dom.document)
-                .into_iter()
-                .find(|n| dom.get_attr(*n, "id").as_deref() == Some(named.as_str()));
-        }
-        let mut at = dom.parent(id);
-        while let Some(node) = at {
-            if dom.get(node).and_then(|n| n.tag()) == Some("form") {
-                return Some(node);
-            }
-            at = dom.parent(node);
-        }
-        None
-    });
+    let form = read_dom(context, |dom| dom.form_owner(id));
     Ok(wrap_opt(context, form))
 }
 
@@ -323,31 +375,6 @@ pub(super) const INPUT_ACCESSORS: &[Accessor] = &[
         }),
     ),
     (
-        "valueAsNumber",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            Ok(read_dom(cx, |dom| {
-                dom.value(id).trim().parse::<f64>().unwrap_or(f64::NAN)
-            })
-            .into())
-        }),
-        Some(|this, args, cx| {
-            let id = node_of(this)?;
-            let n = arg(args, 0).to_number(cx)?;
-            with_dom(cx, |dom| {
-                dom.set_value(
-                    id,
-                    &if n.is_nan() {
-                        String::new()
-                    } else {
-                        n.to_string()
-                    },
-                )
-            });
-            Ok(JsValue::undefined())
-        }),
-    ),
-    (
         "files",
         Some(|this, _, cx| Ok(crate::controls::file_input::files_of(cx, node_of(this)?))),
         Some(|this, args, cx| {
@@ -373,74 +400,17 @@ pub(super) const INPUT_ACCESSORS: &[Accessor] = &[
 /// An `<input>`'s type, as the `type` property answers it: one of the known, lower-cased; `text`
 /// for any other.
 pub fn input_type(dom: &Dom, id: NodeId) -> String {
-    let declared = dom
-        .get_attr(id, "type")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match declared.as_str() {
-        "hidden" | "text" | "search" | "tel" | "url" | "email" | "password" | "date" | "month"
-        | "week" | "time" | "datetime-local" | "number" | "range" | "color" | "checkbox"
-        | "radio" | "file" | "submit" | "image" | "reset" | "button" => declared,
-        _ => "text".to_owned(),
-    }
+    crate::controls::input_value::type_of(dom.get_attr(id, "type").as_deref())
 }
-
-pub(super) const INPUT_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("name", "name", Reflect::Text),
-    ("placeholder", "placeholder", Reflect::Text),
-    ("min", "min", Reflect::Text),
-    ("max", "max", Reflect::Text),
-    ("step", "step", Reflect::Text),
-    ("pattern", "pattern", Reflect::Text),
-    ("minLength", "minlength", Reflect::Number(-1)),
-    ("maxLength", "maxlength", Reflect::Number(-1)),
-    ("size", "size", Reflect::Number(20)),
-    ("required", "required", Reflect::Flag),
-    ("disabled", "disabled", Reflect::Flag),
-    ("readOnly", "readonly", Reflect::Flag),
-    ("multiple", "multiple", Reflect::Flag),
-    ("spellcheck", "spellcheck", Reflect::Flag),
-    ("autocomplete", "autocomplete", Reflect::Text),
-    ("accept", "accept", Reflect::Text),
-    ("alt", "alt", Reflect::Text),
-    ("src", "src", Reflect::Url),
-    ("formAction", "formaction", Reflect::Url),
-    ("formMethod", "formmethod", Reflect::Text),
-    ("formNoValidate", "formnovalidate", Reflect::Flag),
-    ("formTarget", "formtarget", Reflect::Text),
-    ("width", "width", Reflect::Number(0)),
-    ("height", "height", Reflect::Number(0)),
-];
 
 pub(super) const TEXTAREA_ACCESSORS: &[Accessor] =
     &[("type", Some(|_, _, _| Ok(js_text("textarea"))), None)];
 
-pub(super) const TEXTAREA_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("name", "name", Reflect::Text),
-    ("placeholder", "placeholder", Reflect::Text),
-    ("rows", "rows", Reflect::Number(2)),
-    ("cols", "cols", Reflect::Number(20)),
-    ("wrap", "wrap", Reflect::Text),
-    ("minLength", "minlength", Reflect::Number(-1)),
-    ("maxLength", "maxlength", Reflect::Number(-1)),
-    ("required", "required", Reflect::Flag),
-    ("disabled", "disabled", Reflect::Flag),
-    ("readOnly", "readonly", Reflect::Flag),
-    ("autocomplete", "autocomplete", Reflect::Text),
-    ("spellcheck", "spellcheck", Reflect::Flag),
-];
-
 // ─── Select and option ──────────────────────────────────────────────────────────────────────
 
+/// The `<select>` whose options `option` is among.
 fn select_of_option(dom: &Dom, option: NodeId) -> Option<NodeId> {
-    let parent = dom.parent(option)?;
-    match dom.get(parent).and_then(|n| n.tag()) {
-        Some("select") => Some(parent),
-        Some("optgroup") | Some("datalist") => dom
-            .parent(parent)
-            .filter(|p| dom.get(*p).and_then(|n| n.tag()) == Some("select")),
-        _ => None,
-    }
+    dom.select_of_option(option)
 }
 
 fn is_multiple(dom: &Dom, select: NodeId) -> bool {
@@ -454,9 +424,7 @@ pub fn option_selected(dom: &Dom, option: NodeId) -> bool {
             .get(option)
             .is_some_and(|n| n.checked() || (!n.dirty_checked() && n.attr("selected").is_some())),
         Some(select) => dom.selected_option(select) == Some(option),
-        None => dom
-            .get(option)
-            .is_some_and(|n| n.attr("selected").is_some()),
+        None => dom.option_own_selectedness(option),
     }
 }
 
@@ -478,7 +446,13 @@ pub fn set_option_selected(dom: &mut Dom, option: NodeId, on: bool) {
                 dom.select_index(select, None);
             }
         }
-        None => {}
+        // An option in no select keeps what it is set to, for the select it joins.
+        None => {
+            if let Some(node) = dom.get_mut(option) {
+                node.set_checked(on);
+                node.set_dirty_checked(true);
+            }
+        }
     }
 }
 
@@ -519,7 +493,7 @@ pub(super) const SELECT_ACCESSORS: &[Accessor] = &[
         "options",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            crate::bind::live::same_collection(this, "options", cx, move |dom| dom.options(id))
+            crate::bind::live::options_collection(this, cx, move |dom| dom.options(id))
         }),
         None,
     ),
@@ -589,7 +563,6 @@ pub(super) const SELECT_ACCESSORS: &[Accessor] = &[
     ),
     ("form", Some(|this, _, cx| form_of(this, cx)), None),
     ("labels", Some(|this, _, cx| labels_of(this, cx)), None),
-    ("validity", Some(|_, _, cx| validity(cx)), None),
 ];
 
 pub(super) const SELECT_METHODS: &[Method] = &[
@@ -629,18 +602,6 @@ pub(super) const SELECT_METHODS: &[Method] = &[
         }
         Ok(JsValue::undefined())
     }),
-    ("checkValidity", 0, |_, _, _| Ok(true.into())),
-    ("reportValidity", 0, |_, _, _| Ok(true.into())),
-    ("setCustomValidity", 1, |_, _, _| Ok(JsValue::undefined())),
-];
-
-pub(super) const SELECT_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("name", "name", Reflect::Text),
-    ("multiple", "multiple", Reflect::Flag),
-    ("disabled", "disabled", Reflect::Flag),
-    ("required", "required", Reflect::Flag),
-    ("size", "size", Reflect::Number(0)),
-    ("autocomplete", "autocomplete", Reflect::Text),
 ];
 
 pub(super) const OPTION_ACCESSORS: &[Accessor] = &[
@@ -720,11 +681,6 @@ pub(super) const OPTION_ACCESSORS: &[Accessor] = &[
     ("form", Some(|this, _, cx| form_of(this, cx)), None),
 ];
 
-pub(super) const OPTION_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("defaultSelected", "selected", Reflect::Flag),
-    ("disabled", "disabled", Reflect::Flag),
-];
-
 // ─── Buttons, forms, labels ─────────────────────────────────────────────────────────────────
 
 pub(super) const BUTTON_ACCESSORS: &[Accessor] = &[
@@ -754,16 +710,6 @@ pub(super) const BUTTON_ACCESSORS: &[Accessor] = &[
     ),
     ("form", Some(|this, _, cx| form_of(this, cx)), None),
     ("labels", Some(|this, _, cx| labels_of(this, cx)), None),
-    ("validity", Some(|_, _, cx| validity(cx)), None),
-];
-
-pub(super) const BUTTON_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("name", "name", Reflect::Text),
-    ("value", "value", Reflect::Text),
-    ("disabled", "disabled", Reflect::Flag),
-    ("autofocus", "autofocus", Reflect::Flag),
-    ("formAction", "formaction", Reflect::Url),
-    ("formNoValidate", "formnovalidate", Reflect::Flag),
 ];
 
 /// The controls a form holds, in document order.
@@ -835,29 +781,30 @@ pub(super) const FORM_METHODS: &[Method] = &[
                             *draft = crate::field::Draft::new(default);
                         }
                     }
+                    // A select's reset: each option's selectedness back to its attribute's.
+                    if dom.get(control).and_then(|n| n.tag()) == Some("select") {
+                        for option in dom.options(control) {
+                            if let Some(node) = dom.get_mut(option) {
+                                node.set_dirty_checked(false);
+                                node.set_checked(false);
+                            }
+                        }
+                    }
                 }
             });
             crate::controls::file_input::reset(cx, id);
         }
         Ok(JsValue::undefined())
     }),
-    ("checkValidity", 0, |_, _, _| Ok(true.into())),
-    ("reportValidity", 0, |_, _, _| Ok(true.into())),
-];
-
-pub(super) const FORM_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("action", "action", Reflect::Url),
-    ("method", "method", Reflect::Keyword("get")),
-    ("name", "name", Reflect::Text),
-    ("target", "target", Reflect::Text),
-    (
-        "enctype",
-        "enctype",
-        Reflect::Keyword("application/x-www-form-urlencoded"),
-    ),
-    ("noValidate", "novalidate", Reflect::Flag),
-    ("autocomplete", "autocomplete", Reflect::Keyword("on")),
-    ("acceptCharset", "accept-charset", Reflect::Text),
+    ("checkValidity", 0, |this, _, cx| {
+        let id = node_of(this)?;
+        Ok(crate::bind::validation::check_form(cx, id)?.into())
+    }),
+    // Nothing shows the problems to the person: the events are the report.
+    ("reportValidity", 0, |this, _, cx| {
+        let id = node_of(this)?;
+        Ok(crate::bind::validation::check_form(cx, id)?.into())
+    }),
 ];
 
 /// What a `<label>` is for: the control its `for` names, or the first one inside it.
@@ -887,5 +834,21 @@ pub(super) const LABEL_ACCESSORS: &[Accessor] = &[
         }),
         None,
     ),
-    ("form", Some(|this, _, cx| form_of(this, cx)), None),
+    // The form owner of the control it labels, when that is form-associated.
+    (
+        "form",
+        Some(|this, _, cx| {
+            let id = node_of(this)?;
+            let form = read_dom(cx, |dom| {
+                let control = label_control(dom, id)?;
+                let associated = matches!(
+                    dom.get(control).and_then(|n| n.tag()),
+                    Some("button" | "input" | "output" | "select" | "textarea")
+                );
+                associated.then(|| dom.form_owner(control)).flatten()
+            });
+            Ok(wrap_opt(cx, form))
+        }),
+        None,
+    ),
 ];

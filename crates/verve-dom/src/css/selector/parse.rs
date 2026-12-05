@@ -616,14 +616,16 @@ impl<'a> Parser<'a> {
             "only-child" => only(false),
             "only-of-type" => only(true),
             "visited" | "target-within" | "fullscreen" | "popover-open" | "autofill"
-            | "-webkit-autofill" | "indeterminate" | "playing" | "paused"
-            | "picture-in-picture" => Pseudo::Never,
+            | "-webkit-autofill" | "playing" | "paused" | "picture-in-picture" | "local-link" => {
+                Pseudo::Never
+            }
+            "indeterminate" => Pseudo::Indeterminate,
             "open" => Pseudo::Open,
             "invalid" | "user-invalid" => Pseudo::Invalid,
             "valid" | "user-valid" => Pseudo::Valid,
             "in-range" => Pseudo::InRange,
             "out-of-range" => Pseudo::OutOfRange,
-            "default" | "local-link" => Pseudo::Defined,
+            "default" => Pseudo::Default,
             other
                 if other.starts_with("-webkit-")
                     || other.starts_with("-moz-")

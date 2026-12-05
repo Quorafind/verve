@@ -13,7 +13,7 @@ use boa_engine::{Context, JsObject, JsResult, JsValue, builtins::promise::Resolv
 use verve::native::{self, arg, closure, js_text, text_of};
 
 use crate::Request;
-use crate::bind::element::{Reflect, absolute_url};
+use crate::bind::element::absolute_url;
 use crate::bind::node::{read_dom, with_dom};
 use crate::bind::{self, Accessor, Method, node_of};
 use crate::canvas::image::{ElementImage, Keep, Status, image_size};
@@ -62,18 +62,6 @@ pub const IMAGE_ACCESSORS: &[Accessor] = &[
 pub const IMAGE_METHODS: &[Method] = &[("decode", 0, |this, _, cx| {
     decode_promise(cx, node_of(this)?)
 })];
-
-pub const IMAGE_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("srcset", "srcset", Reflect::Text),
-    ("sizes", "sizes", Reflect::Text),
-    ("alt", "alt", Reflect::Text),
-    ("loading", "loading", Reflect::Keyword("eager")),
-    ("decoding", "decoding", Reflect::Keyword("auto")),
-    ("crossOrigin", "crossorigin", Reflect::Text),
-    ("useMap", "usemap", Reflect::Text),
-    ("isMap", "ismap", Reflect::Flag),
-    ("referrerPolicy", "referrerpolicy", Reflect::Text),
-];
 
 fn source(this: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     let id = node_of(this)?;

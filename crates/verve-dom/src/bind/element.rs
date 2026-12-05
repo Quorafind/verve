@@ -6,10 +6,8 @@
 //! [`crate::Document::set_layout`]): `getBoundingClientRect`, `scrollWidth`…; `client*` and
 //! `offset*` are `geometry`'s.
 
-use boa_engine::{
-    Context, JsObject, JsResult, JsString, JsValue, js_string, property::PropertyDescriptor,
-};
-use verve::native::{self, arg, arg_text, closure, get, js_text, text_of};
+use boa_engine::{Context, JsResult, JsValue, js_string};
+use verve::native::{self, arg, arg_text, closure, get, js_text};
 
 use super::geometry::{self, Part};
 use super::node::{read_dom, with_dom, wrap, wrap_opt};
@@ -21,6 +19,13 @@ use crate::{Align, Rect};
 mod install;
 pub use install::install;
 
+mod reflect;
+pub(crate) use form::form_of;
+use reflect::parse_integer;
+pub(crate) use reflect::{parse_float, parse_non_negative};
+
+mod reflected;
+
 mod class_list;
 use class_list::*;
 
@@ -31,10 +36,9 @@ pub use style::{declaration_proxy, style_proxy};
 mod form;
 pub(crate) use form::form_controls;
 use form::{
-    BUTTON_ACCESSORS, BUTTON_REFLECTED, FIELD_ACCESSORS, FIELD_METHODS, FORM_ACCESSORS,
-    FORM_METHODS, FORM_REFLECTED, INPUT_ACCESSORS, INPUT_REFLECTED, LABEL_ACCESSORS,
-    OPTION_ACCESSORS, OPTION_REFLECTED, SELECT_ACCESSORS, SELECT_METHODS, SELECT_REFLECTED,
-    TEXTAREA_ACCESSORS, TEXTAREA_REFLECTED,
+    BUTTON_ACCESSORS, FIELD_ACCESSORS, FIELD_METHODS, FORM_ACCESSORS, FORM_METHODS,
+    INPUT_ACCESSORS, LABEL_ACCESSORS, OPTION_ACCESSORS, SELECT_ACCESSORS, SELECT_METHODS,
+    TEXTAREA_ACCESSORS,
 };
 pub use form::{ensure_draft, input_type, label_control, option_selected, set_option_selected};
 
@@ -43,7 +47,7 @@ use widgets::*;
 
 mod anchor;
 pub use anchor::url_parts;
-use anchor::{ANCHOR_ACCESSORS, ANCHOR_METHODS, ANCHOR_REFLECTED};
+use anchor::{ANCHOR_ACCESSORS, ANCHOR_METHODS};
 
 mod table;
 use table::*;
@@ -113,6 +117,12 @@ pub fn html_class(tag: &str) -> &'static str {
         "track" => "HTMLTrackElement",
         "menu" => "HTMLMenuElement",
         "datalist" => "HTMLDataListElement",
+        "param" => "HTMLParamElement",
+        "marquee" => "HTMLMarqueeElement",
+        "frameset" => "HTMLFrameSetElement",
+        "frame" => "HTMLFrameElement",
+        "dir" => "HTMLDirectoryElement",
+        "font" => "HTMLFontElement",
         "applet" | "bgsound" | "blink" | "isindex" | "keygen" | "multicol" | "nextid"
         | "spacer" => "HTMLUnknownElement",
         _ => "HTMLElement",
@@ -152,6 +162,12 @@ const PLAIN_HTML_CLASSES: &[&str] = &[
     "HTMLTrackElement",
     "HTMLMenuElement",
     "HTMLDataListElement",
+    "HTMLParamElement",
+    "HTMLMarqueeElement",
+    "HTMLFrameSetElement",
+    "HTMLFrameElement",
+    "HTMLDirectoryElement",
+    "HTMLFontElement",
     "HTMLUnknownElement",
     "HTMLSourceElement",
     "HTMLOptGroupElement",
@@ -417,121 +433,6 @@ pub fn scroll_to(
 pub(crate) fn absolute_url(context: &Context, value: String) -> String {
     let base = shared(context).borrow().base_url();
     base.join(&value).map_or(value, |url| url.to_string())
-}
-
-/// How a property reflects its attribute.
-#[derive(Clone, Copy)]
-pub enum Reflect {
-    /// The attribute's text, `""` when absent.
-    Text,
-    /// Whether the attribute is there.
-    Flag,
-    /// A whole number, with a default when absent or not a number.
-    Number(i32),
-    /// An address, resolved against the document's.
-    Url,
-    /// One of a set of keywords, lower-cased, with a default.
-    Keyword(&'static str),
-}
-
-/// What a reflected property captures: its attribute's name, and how it reflects it.
-#[derive(Clone)]
-struct Reflected(JsString, Reflect);
-
-impl boa_gc::Finalize for Reflected {}
-// SAFETY: a string and a plain enum hold no garbage-collected value that needs tracing.
-unsafe impl boa_gc::Trace for Reflected {
-    boa_gc::empty_trace!();
-}
-
-/// Puts a property on `prototype` for each `(property, attribute, how)`.
-pub fn reflect(
-    context: &mut Context,
-    prototype: &JsObject,
-    list: &[(&str, &str, Reflect)],
-) -> JsResult<()> {
-    for (property, attribute, how) in list {
-        let captures = Reflected(JsString::from(*attribute), *how);
-        let getter = closure(
-            context,
-            &format!("get {property}"),
-            0,
-            reflected_get,
-            captures.clone(),
-        );
-        let setter = closure(
-            context,
-            &format!("set {property}"),
-            0,
-            reflected_set,
-            captures,
-        );
-        prototype.define_property_or_throw(
-            JsString::from(*property),
-            PropertyDescriptor::builder()
-                .get(getter)
-                .set(setter)
-                .enumerable(true)
-                .configurable(true),
-            context,
-        )?;
-    }
-    Ok(())
-}
-
-fn reflected_get(
-    this: &JsValue,
-    _: &[JsValue],
-    r: &Reflected,
-    cx: &mut Context,
-) -> JsResult<JsValue> {
-    let id = node_of(this)?;
-    let name = r.0.to_std_string_escaped();
-    let value = read_dom(cx, |dom| dom.get_attr(id, &name));
-    Ok(match r.1 {
-        Reflect::Text => js_text(&value.unwrap_or_default()),
-        Reflect::Flag => value.is_some().into(),
-        Reflect::Number(default) => value
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .unwrap_or(default)
-            .into(),
-        Reflect::Url => js_text(&value.map_or(String::new(), |v| absolute_url(cx, v))),
-        Reflect::Keyword(default) => js_text(
-            &value
-                .map(|v| v.to_ascii_lowercase())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| default.to_owned()),
-        ),
-    })
-}
-
-fn reflected_set(
-    this: &JsValue,
-    args: &[JsValue],
-    r: &Reflected,
-    cx: &mut Context,
-) -> JsResult<JsValue> {
-    let id = node_of(this)?;
-    let name = r.0.to_std_string_escaped();
-    let value = arg(args, 0);
-    if let Reflect::Flag = r.1 {
-        let on = value.to_boolean();
-        with_dom(cx, |dom| {
-            if on {
-                dom.set_attr(id, &name, "")
-            } else {
-                dom.remove_attr(id, &name)
-            }
-        });
-    } else {
-        let value = if let Reflect::Number(_) = r.1 {
-            (value.to_number(cx)? as i64).to_string()
-        } else {
-            text_of(&value, cx)?
-        };
-        with_dom(cx, |dom| dom.set_attr(id, &name, &value));
-    }
-    Ok(JsValue::undefined())
 }
 
 // ─── Element ────────────────────────────────────────────────────────────────────────────────
@@ -1157,7 +1058,8 @@ const HTML_ELEMENT_ACCESSORS: &[Accessor] = &[
             Ok(read_dom(cx, |dom| {
                 let node = dom.get(id);
                 node.and_then(|n| n.attr("tabindex"))
-                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .and_then(parse_integer)
+                    .and_then(|n| i32::try_from(n).ok())
                     .unwrap_or_else(|| {
                         let natural = node.and_then(|n| n.tag()).is_some_and(|t| {
                             matches!(
@@ -1172,7 +1074,7 @@ const HTML_ELEMENT_ACCESSORS: &[Accessor] = &[
         }),
         Some(|this, args, cx| {
             let id = node_of(this)?;
-            let value = arg(args, 0).to_number(cx)? as i64;
+            let value = arg(args, 0).to_i32(cx)?;
             with_dom(cx, |dom| dom.set_attr(id, "tabindex", &value.to_string()));
             Ok(JsValue::undefined())
         }),
@@ -1237,29 +1139,6 @@ const HTML_ELEMENT_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| geometry::offset_parent(this, cx)),
         None,
     ),
-    (
-        "inert",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            Ok(read_dom(cx, |dom| dom.get_attr(id, "inert").is_some()).into())
-        }),
-        None,
-    ),
-];
-
-const HTML_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("title", "title", Reflect::Text),
-    ("lang", "lang", Reflect::Text),
-    ("dir", "dir", Reflect::Keyword("")),
-    ("hidden", "hidden", Reflect::Flag),
-    ("accessKey", "accesskey", Reflect::Text),
-    ("autofocus", "autofocus", Reflect::Flag),
-    ("nonce", "nonce", Reflect::Text),
-    ("inputMode", "inputmode", Reflect::Text),
-    ("enterKeyHint", "enterkeyhint", Reflect::Text),
-    ("autocapitalize", "autocapitalize", Reflect::Text),
-    ("translate", "translate", Reflect::Flag),
-    ("popover", "popover", Reflect::Text),
 ];
 
 const HTML_ELEMENT_METHODS: &[Method] = &[

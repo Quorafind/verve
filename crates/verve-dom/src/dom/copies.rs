@@ -1,5 +1,7 @@
 //! Copies of nodes, as `cloneNode` makes them: a node alone, or with everything in it.
 
+use std::collections::HashMap;
+
 use super::{Dom, NodeId, node};
 
 impl Dom {
@@ -16,10 +18,21 @@ impl Dom {
     /// copied.
     fn clone_descendants(&mut self, from: NodeId, to: NodeId) {
         let mut stack = vec![(from, to)];
+        let mut copied = HashMap::new();
         while let Some((from, to)) = stack.pop() {
+            copied.insert(from, to);
             let copies = self.clone_children(from, to, &mut stack);
             if let Some(node) = self.node_mut(to) {
                 *node.children_mut() = node::Children::from_vec(copies);
+            }
+        }
+        // A copied select has chosen the copy of the option its original chose.
+        for (&original, &copy) in &copied {
+            let chosen = self.get(original).and_then(|n| n.selected());
+            if let Some(chosen) = chosen.filter(|c| *c != usize::MAX)
+                && let Some(node) = self.node_mut(copy)
+            {
+                node.set_selected(copied.get(&(chosen as NodeId)).map(|o| *o as usize));
             }
         }
     }
@@ -53,6 +66,10 @@ impl Dom {
         let mut node = self.get(id)?.clone();
         *node.children_mut() = node::Children::Empty;
         node.set_parent(None);
+        // A field's copy has its value, and the caret a new field has: at the start.
+        if let Some(draft) = node.draft_mut() {
+            draft.place(0);
+        }
         let style = node.tag() == Some("style");
         let copy = self.insert(node);
         if style {

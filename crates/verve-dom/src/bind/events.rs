@@ -797,7 +797,7 @@ pub fn set_checked(context: &mut Context, id: NodeId, on: bool) {
             node.set_dirty_checked(true);
         }
         if radio && on {
-            for other in radio_group(dom, id) {
+            for other in dom.radio_group(id) {
                 if other != id
                     && let Some(node) = dom.get_mut(other)
                 {
@@ -809,35 +809,6 @@ pub fn set_checked(context: &mut Context, id: NodeId, on: bool) {
     });
 }
 
-/// The radio buttons of `id`'s group: the same `name`, in the same form (or none).
-fn radio_group(dom: &crate::dom::Dom, id: NodeId) -> Vec<NodeId> {
-    let Some(name) = dom.get_attr(id, "name").filter(|n| !n.is_empty()) else {
-        return vec![id];
-    };
-    let form = |n: NodeId| {
-        let mut at = dom.parent(n);
-        while let Some(p) = at {
-            if dom.get(p).and_then(|x| x.tag()) == Some("form") {
-                return Some(p);
-            }
-            at = dom.parent(p);
-        }
-        None
-    };
-    let own_form = form(id);
-    let root = own_form.unwrap_or_else(|| dom.root_of(id));
-    dom.descendants(root)
-        .into_iter()
-        .filter(|n| {
-            dom.get(*n).is_some_and(|x| {
-                x.tag() == Some("input")
-                    && x.attr("type")
-                        .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
-                    && x.attr("name") == Some(name.as_str())
-            }) && form(*n) == own_form
-        })
-        .collect()
-}
 /// What a click did to a checkbox or radio before it was heard: the tick of each box of the
 /// group (a radio's group is all its buttons) and whether the checkbox was in the middle state.
 type Ticked = (Vec<(NodeId, bool)>, bool);
@@ -849,7 +820,7 @@ fn tick(context: &mut Context, node: NodeId, kind: Activation) -> Ticked {
     let radio = kind == Activation::Radio;
     let (was, dash) = read_dom(context, |dom| {
         let group: Vec<(NodeId, bool)> = if radio {
-            radio_group(dom, node)
+            dom.radio_group(node)
                 .into_iter()
                 .map(|n| (n, dom.get(n).is_some_and(|x| x.checked())))
                 .collect()
@@ -1102,22 +1073,13 @@ fn follow_link(context: &mut Context, link: NodeId) -> JsResult<()> {
     Ok(())
 }
 
+/// The form `id` acts on: itself when it is one, else its form owner.
 fn form_of(context: &Context, id: NodeId) -> Option<NodeId> {
     read_dom(context, |dom| {
-        if let Some(named) = dom.get_attr(id, "form") {
-            return dom
-                .descendants(dom.document)
-                .into_iter()
-                .find(|n| dom.get_attr(*n, "id").as_deref() == Some(named.as_str()));
+        if dom.get(id).and_then(|n| n.tag()) == Some("form") {
+            return Some(id);
         }
-        let mut at = Some(id);
-        while let Some(node) = at {
-            if dom.get(node).and_then(|n| n.tag()) == Some("form") {
-                return Some(node);
-            }
-            at = dom.parent(node);
-        }
-        None
+        dom.form_owner(id)
     })
 }
 

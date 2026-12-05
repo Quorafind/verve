@@ -35,6 +35,10 @@ pub struct Draft {
     /// every intermediate spelling instead of replacing the one before it — typing 加载 into
     /// the search box left `jjiajia'zjia'zai加载` standing in it.
     marked: Option<Range<usize>>,
+    /// Where a script left a caret with the backward direction (`selectionDirection =
+    /// "backward"` with nothing selected): a caret alone has no direction of its own to keep.
+    /// Moving the caret anywhere else lets it go.
+    backward_caret: Option<usize>,
 }
 
 impl Draft {
@@ -47,7 +51,26 @@ impl Draft {
             anchor: text.len(),
             text,
             marked: None,
+            backward_caret: None,
         }
+    }
+
+    /// Puts `text` in place of the draft's, the caret and the selection kept where they were
+    /// as far as the new text reaches: what a field whose default value changed keeps.
+    pub fn reset_text(&mut self, text: impl Into<String>) {
+        self.text = text.into();
+        self.marked = None;
+        self.caret = self.boundary(self.caret);
+        self.anchor = self.boundary(self.anchor);
+    }
+
+    /// Selects `range` as a script does (`setSelectionRange`): the caret at its start when
+    /// `backward`, at its end otherwise; a caret alone keeps the direction too.
+    pub fn select_range(&mut self, range: Range<usize>, backward: bool) {
+        self.marked = None;
+        let (start, end) = (self.boundary(range.start), self.boundary(range.end));
+        (self.anchor, self.caret) = if backward { (end, start) } else { (start, end) };
+        self.backward_caret = (backward && start == end).then_some(start);
     }
 
     pub fn text(&self) -> &str {
@@ -75,6 +98,7 @@ impl Draft {
     /// asks, because it is what tells an input method which end it is extending.
     pub fn is_reversed(&self) -> bool {
         self.caret < self.anchor
+            || (self.caret == self.anchor && self.backward_caret == Some(self.caret))
     }
 
     pub fn selected_text(&self) -> &str {
@@ -98,6 +122,8 @@ impl Draft {
         self.marked = None;
         self.caret = self.boundary(at);
         self.anchor = self.caret;
+        // A caret put down anew has no direction, even where a script left one backward.
+        self.backward_caret = None;
     }
 
     /// Drags the caret to `at` and leaves the anchor where it is: a selection being pulled out

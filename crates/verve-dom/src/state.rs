@@ -878,6 +878,7 @@ impl State {
             self.field_history.remove(id);
             self.file_lists.remove(id);
             self.dom.files.remove(id);
+            self.dom.custom_validity.remove(id);
         }
         crate::canvas::forget(self, gone);
         self.load.forget(gone);

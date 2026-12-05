@@ -2,7 +2,7 @@
 //! `CDATASection`, `Comment`, `DocumentFragment`, `DocumentType`, `NodeList`, `FileList`, and
 //! `HTMLCollection`.
 
-use boa_engine::{Context, JsResult, JsValue};
+use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
 use verve::native::{arg, arg_text, illegal_constructor, js_text, list_of, type_error};
 
 use super::node::{
@@ -606,8 +606,60 @@ pub(super) fn install_doctype_and_lists(context: &mut Context) -> JsResult<()> {
         )?;
         prototype.set_prototype(Some(array_prototype.clone()));
     }
+    webidl_class(
+        context,
+        WebIdlClass {
+            name: "HTMLOptionsCollection",
+            length: 0,
+            construct: illegal_constructor,
+            parent: Some("HTMLCollection"),
+            methods: OPTIONS_METHODS,
+            accessors: OPTIONS_ACCESSORS,
+            statics: &[],
+            global: true,
+        },
+    )?;
     Ok(())
 }
+
+/// The `<select>` an `HTMLOptionsCollection` lists the options of.
+fn select_of(this: &JsValue, context: &mut Context) -> JsResult<JsObject> {
+    let select = match this.as_object() {
+        Some(list) => list.get(js_string!("__select"), context)?,
+        None => JsValue::undefined(),
+    };
+    select
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))
+}
+
+/// Calls the select's own method `name`, which the collection passes its call on to.
+fn on_select(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+    name: &str,
+) -> JsResult<JsValue> {
+    let select = select_of(this, context)?;
+    let method = select.get(JsString::from(name), context)?;
+    verve::call(context, &method, &select.into(), args)
+}
+
+const OPTIONS_METHODS: &[Method] = &[
+    ("add", 1, |this, args, cx| on_select(this, args, cx, "add")),
+    ("remove", 1, |this, args, cx| {
+        on_select(this, args, cx, "remove")
+    }),
+];
+
+const OPTIONS_ACCESSORS: &[Accessor] = &[(
+    "selectedIndex",
+    Some(|this, _, cx| select_of(this, cx)?.get(js_string!("selectedIndex"), cx)),
+    Some(|this, args, cx| {
+        select_of(this, cx)?.set(js_string!("selectedIndex"), arg(args, 0), true, cx)?;
+        Ok(JsValue::undefined())
+    }),
+)];
 
 const LIST_METHODS: &[Method] = &[("item", 1, |this, args, cx| {
     let at = arg(args, 0).to_number(cx)?;
