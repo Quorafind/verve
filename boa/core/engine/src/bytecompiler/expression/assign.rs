@@ -61,66 +61,80 @@ impl ByteCompiler<'_> {
                 } else {
                     let rhs = compiler.register_allocator.alloc();
                     compiler.compile_expr(expr, &rhs);
+                    let slot =
+                        compiler.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::BinaryOp);
                     match op {
                         AssignOp::Add => compiler.bytecode.emit_add(
                             dst.variable(),
                             dst.variable(),
                             rhs.variable(),
+                            slot,
                         ),
                         AssignOp::Sub => compiler.bytecode.emit_sub(
                             dst.variable(),
                             dst.variable(),
                             rhs.variable(),
+                            slot,
                         ),
                         AssignOp::Mul => compiler.bytecode.emit_mul(
                             dst.variable(),
                             dst.variable(),
                             rhs.variable(),
+                            slot,
                         ),
                         AssignOp::Div => compiler.bytecode.emit_div(
                             dst.variable(),
                             dst.variable(),
                             rhs.variable(),
+                            slot,
                         ),
                         AssignOp::Mod => compiler.bytecode.emit_mod(
                             dst.variable(),
                             dst.variable(),
                             rhs.variable(),
+                            slot,
                         ),
                         AssignOp::Exp => compiler.bytecode.emit_pow(
                             dst.variable(),
                             dst.variable(),
                             rhs.variable(),
+                            slot,
                         ),
                         AssignOp::And => compiler.bytecode.emit_bit_and(
                             dst.variable(),
                             dst.variable(),
                             rhs.variable(),
+                            slot,
                         ),
                         AssignOp::Or => compiler.bytecode.emit_bit_or(
                             dst.variable(),
                             dst.variable(),
                             rhs.variable(),
+                            slot,
                         ),
                         AssignOp::Xor => compiler.bytecode.emit_bit_xor(
                             dst.variable(),
                             dst.variable(),
                             rhs.variable(),
+                            slot,
                         ),
                         AssignOp::Shl => compiler.bytecode.emit_shift_left(
                             dst.variable(),
                             dst.variable(),
                             rhs.variable(),
+                            slot,
                         ),
                         AssignOp::Shr => compiler.bytecode.emit_shift_right(
                             dst.variable(),
                             dst.variable(),
                             rhs.variable(),
+                            slot,
                         ),
                         AssignOp::Ushr => compiler.bytecode.emit_unsigned_shift_right(
                             dst.variable(),
                             dst.variable(),
                             rhs.variable(),
+                            slot,
                         ),
                         _ => unreachable!(),
                     }

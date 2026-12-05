@@ -1,5 +1,9 @@
 use super::{IndexOperand, RegisterOperand};
-use crate::{Context, JsResult, error::JsNativeError, vm::opcode::Operation};
+use crate::{
+    Context, JsResult,
+    error::JsNativeError,
+    vm::{feedback::record_compare_feedback, opcode::Operation},
+};
 
 pub(crate) mod logical;
 pub(crate) mod macro_defined;
@@ -17,11 +21,19 @@ pub(crate) struct StrictEq;
 impl StrictEq {
     #[inline(always)]
     pub(super) fn operation(
-        (dst, lhs, rhs): (RegisterOperand, RegisterOperand, RegisterOperand),
+        (dst, lhs, rhs, slot): (
+            RegisterOperand,
+            RegisterOperand,
+            RegisterOperand,
+            IndexOperand,
+        ),
         context: &mut Context,
     ) {
         let lhs = context.vm.get_register_slot(lhs.into());
         let rhs = context.vm.get_register_slot(rhs.into());
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            record_compare_feedback(fb, u32::from(slot), lhs.raw(), rhs.raw());
+        }
         let value = lhs.strict_equals(rhs);
         context
             .vm
@@ -45,11 +57,19 @@ pub(crate) struct StrictNotEq;
 impl StrictNotEq {
     #[inline(always)]
     pub(super) fn operation(
-        (dst, lhs, rhs): (RegisterOperand, RegisterOperand, RegisterOperand),
+        (dst, lhs, rhs, slot): (
+            RegisterOperand,
+            RegisterOperand,
+            RegisterOperand,
+            IndexOperand,
+        ),
         context: &mut Context,
     ) {
         let lhs = context.vm.get_register_slot(lhs.into());
         let rhs = context.vm.get_register_slot(rhs.into());
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            record_compare_feedback(fb, u32::from(slot), lhs.raw(), rhs.raw());
+        }
         let value = !lhs.strict_equals(rhs);
         context
             .vm

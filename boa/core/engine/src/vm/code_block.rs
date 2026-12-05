@@ -319,6 +319,10 @@ pub struct CodeBlock {
 
     /// Lazily allocated [`SharedFunctionInfo`] cell shared by all closures of this `CodeBlock`.
     pub(crate) sfi: HeapOptCell,
+
+    /// Feedback slot kinds registered by the bytecode compiler (JIT v2 J5-1).
+    #[boa_heap(ignore)]
+    pub(crate) feedback_metadata: super::feedback::FeedbackMetadata,
 }
 
 /// The body of a function that is compiled when the function is first called (see
@@ -406,8 +410,8 @@ impl LazyCode {
         *self.compiled.borrow_mut() = Some(code.clone());
         stub.mark_dirty();
         if let Some(sfi_cell) = stub.sfi.get() {
-            SharedFunctionInfo::update_compiled(sfi_cell, &code);
-            code.sfi.set(sfi_cell);
+            let live_sfi = SharedFunctionInfo::update_compiled(sfi_cell, &code, heap);
+            code.sfi.set(live_sfi);
             code.mark_dirty();
         }
         Ok(code)
@@ -449,6 +453,7 @@ impl CodeBlock {
             traced: Cell::new(false),
             lazy: None,
             sfi: HeapOptCell::none(),
+            feedback_metadata: super::feedback::FeedbackMetadata::default(),
         }
     }
 
@@ -474,13 +479,19 @@ impl CodeBlock {
             flags,
             heap,
         );
+        let sfi_root = crate::object::shape::v2::TempRoot::new(sfi_cell);
+        if !self.is_lazy() {
+            let meta_cell = self.feedback_metadata.alloc_cell_in(heap);
+            SharedFunctionInfo::set_feedback_metadata(sfi_root.cell_ptr(), meta_cell);
+        }
+        let live_sfi = sfi_root.cell_ptr();
         let live_owner = owner_root.cell_ptr();
         // SAFETY: `live_owner` is the rooted `ManagedCell<CodeBlock>` for `self`.
         unsafe { managed_payload_ref::<Self>(live_owner) }
             .sfi
-            .set(sfi_cell);
+            .set(live_sfi);
         mark_dirty_cell(live_owner);
-        sfi_cell
+        live_sfi
     }
 
     /// Resolves or lazily allocates the [`SharedFunctionInfo`] for a `ManagedCell<CodeBlock>`.
@@ -761,28 +772,129 @@ impl CodeBlock {
             | Instruction::CreateUnmappedArgumentsObject { dst }
             | Instruction::RestParameterInit { dst }
             | Instruction::StoreNewArray { dst } => format!("dst:{dst}"),
-            Instruction::Add { lhs, rhs, dst }
-            | Instruction::Sub { lhs, rhs, dst }
-            | Instruction::Div { lhs, rhs, dst }
-            | Instruction::Mul { lhs, rhs, dst }
-            | Instruction::Mod { lhs, rhs, dst }
-            | Instruction::Pow { lhs, rhs, dst }
-            | Instruction::ShiftRight { lhs, rhs, dst }
-            | Instruction::ShiftLeft { lhs, rhs, dst }
-            | Instruction::UnsignedShiftRight { lhs, rhs, dst }
-            | Instruction::BitOr { lhs, rhs, dst }
-            | Instruction::BitAnd { lhs, rhs, dst }
-            | Instruction::BitXor { lhs, rhs, dst }
-            | Instruction::In { lhs, rhs, dst }
-            | Instruction::Eq { lhs, rhs, dst }
-            | Instruction::StrictEq { lhs, rhs, dst }
-            | Instruction::NotEq { lhs, rhs, dst }
-            | Instruction::StrictNotEq { lhs, rhs, dst }
-            | Instruction::GreaterThan { lhs, rhs, dst }
-            | Instruction::GreaterThanOrEq { lhs, rhs, dst }
-            | Instruction::LessThan { lhs, rhs, dst }
-            | Instruction::LessThanOrEq { lhs, rhs, dst }
-            | Instruction::InstanceOf { lhs, rhs, dst } => {
+            Instruction::Add {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::Sub {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::Div {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::Mul {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::Mod {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::Pow {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::ShiftRight {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::ShiftLeft {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::UnsignedShiftRight {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::BitOr {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::BitAnd {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::BitXor {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::Eq {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::StrictEq {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::NotEq {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::StrictNotEq {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::GreaterThan {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::GreaterThanOrEq {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::LessThan {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::LessThanOrEq {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            } => {
+                format!("lhs:{lhs}, rhs:{rhs}, dst:{dst}, fb:{slot}")
+            }
+            Instruction::In { lhs, rhs, dst } | Instruction::InstanceOf { lhs, rhs, dst } => {
                 format!("lhs:{lhs}, rhs:{rhs}, dst:{dst}")
             }
             Instruction::InPrivate { dst, index, rhs } => {
@@ -828,9 +940,11 @@ impl CodeBlock {
             | Instruction::StoreObjectLiteral { index, dst }
             | Instruction::StoreArrayLiteral { index, dst }
             | Instruction::ThisForObjectEnvironmentName { index, dst }
-            | Instruction::GetFunction { index, dst }
             | Instruction::GetArgument { index, dst } => {
                 format!("index:{index}, dst:{dst}")
+            }
+            Instruction::GetFunction { index, dst, slot } => {
+                format!("index:{index}, dst:{dst}, fb:{slot}")
             }
             Instruction::InitInObjectSlot {
                 object,
@@ -857,13 +971,19 @@ impl CodeBlock {
                 func,
                 args_start,
                 argument_count,
-            } => format!("dst:{dst}, this:{this}, func:{func}, args:{args_start}+{argument_count}"),
+                slot,
+            } => {
+                format!(
+                    "dst:{dst}, this:{this}, func:{func}, args:{args_start}+{argument_count}, fb:{slot}"
+                )
+            }
             Instruction::ConstructReg {
                 dst,
                 func,
                 args_start,
                 argument_count,
-            } => format!("dst:{dst}, func:{func}, args:{args_start}+{argument_count}"),
+                slot,
+            } => format!("dst:{dst}, func:{func}, args:{args_start}+{argument_count}, fb:{slot}"),
             Instruction::JumpIfTrue { address, value }
             | Instruction::JumpIfFalse { address, value }
             | Instruction::JumpIfNotUndefined { address, value }
@@ -873,11 +993,33 @@ impl CodeBlock {
             | Instruction::Coalesce { address, value } => {
                 format!("value:{value}, address:{address}")
             }
-            Instruction::JumpIfNotLessThan { address, lhs, rhs }
-            | Instruction::JumpIfNotLessThanOrEqual { address, lhs, rhs }
-            | Instruction::JumpIfNotGreaterThan { address, lhs, rhs }
-            | Instruction::JumpIfNotGreaterThanOrEqual { address, lhs, rhs }
-            | Instruction::JumpIfNotEqual { address, lhs, rhs } => {
+            Instruction::JumpIfNotLessThan {
+                address,
+                lhs,
+                rhs,
+                slot,
+            }
+            | Instruction::JumpIfNotLessThanOrEqual {
+                address,
+                lhs,
+                rhs,
+                slot,
+            }
+            | Instruction::JumpIfNotGreaterThan {
+                address,
+                lhs,
+                rhs,
+                slot,
+            }
+            | Instruction::JumpIfNotGreaterThanOrEqual {
+                address,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                format!("lhs:{lhs}, rhs:{rhs}, address:{address}, fb:{slot}")
+            }
+            Instruction::JumpIfNotEqual { address, lhs, rhs } => {
                 format!("lhs:{lhs}, rhs:{rhs}, address:{address}")
             }
             Instruction::Case {

@@ -47,7 +47,7 @@ use crate::{
     vm::{
         ArrayLiteralSite, CallFrame, CodeBlock, CodeBlockFlags, Constant, GeneratorResumeKind,
         GlobalFunctionBinding, Handler, InlineCache, ObjectLiteralSite,
-        opcode::{Address, BindingOpcode, BytecodeEmitter, RegisterOperand},
+        opcode::{Address, BindingOpcode, BytecodeEmitter, IndexOperand, RegisterOperand},
         source_info::{SourceInfo, SourceMap, SourceMapBuilder, SourcePath},
     },
 };
@@ -536,6 +536,7 @@ pub struct ByteCompiler<'ctx> {
     pub(crate) expected_properties: u16,
     pub(crate) object_literals: Vec<ObjectLiteralSite>,
     pub(crate) array_literals: Vec<ArrayLiteralSite>,
+    pub(crate) feedback: crate::vm::feedback::FeedbackMetadataBuilder,
     literals_map: FxHashMap<Literal, u32>,
     names_map: FxHashMap<Sym, u32>,
     bindings_map: FxHashMap<BindingLocator, u32>,
@@ -680,6 +681,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             expected_properties: 0,
             object_literals: Vec::default(),
             array_literals: Vec::default(),
+            feedback: crate::vm::feedback::FeedbackMetadataBuilder::default(),
 
             literals_map: FxHashMap::default(),
             names_map: FxHashMap::default(),
@@ -904,9 +906,18 @@ impl<'ctx> ByteCompiler<'ctx> {
             .pop_source_position(start_pc.as_u32());
     }
 
+    #[inline]
+    pub(crate) fn alloc_feedback_slot(
+        &mut self,
+        kind: boa_jit_abi::FeedbackSlotKind,
+    ) -> IndexOperand {
+        self.feedback.alloc_slot(kind).into()
+    }
+
     pub(crate) fn emit_get_function(&mut self, dst: &Register, index: u32) {
+        let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Closure);
         self.bytecode
-            .emit_get_function(dst.variable(), index.into());
+            .emit_get_function(dst.variable(), index.into(), slot);
     }
 
     fn pop_into_register(&mut self, dst: &Register) {
@@ -1345,8 +1356,13 @@ impl<'ctx> ByteCompiler<'ctx> {
     ) -> Option<Label> {
         use crate::vm::opcode::BytecodeEmitter;
 
-        let emit_fn: fn(&mut BytecodeEmitter, Address, RegisterOperand, RegisterOperand) = match op
-        {
+        let emit_fn: fn(
+            &mut BytecodeEmitter,
+            Address,
+            RegisterOperand,
+            RegisterOperand,
+            IndexOperand,
+        ) = match op {
             RelationalOp::LessThan => BytecodeEmitter::emit_jump_if_not_less_than,
             RelationalOp::LessThanOrEqual => BytecodeEmitter::emit_jump_if_not_less_than_or_equal,
             RelationalOp::GreaterThan => BytecodeEmitter::emit_jump_if_not_greater_than,
@@ -1360,22 +1376,26 @@ impl<'ctx> ByteCompiler<'ctx> {
             Some(h) if h.is_rhs => {
                 let rhs = h.register.variable();
                 self.compile_expr_operand(binary.lhs(), |compiler, lhs| {
+                    let slot = compiler.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
                     label_index = compiler.next_opcode_location();
-                    emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs);
+                    emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs, slot);
                 });
             }
             Some(h) => {
                 let lhs = h.register.variable();
                 self.compile_expr_operand(binary.rhs(), |compiler, rhs| {
+                    let slot = compiler.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
                     label_index = compiler.next_opcode_location();
-                    emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs);
+                    emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs, slot);
                 });
             }
             None => {
                 self.compile_expr_operand(binary.lhs(), |compiler, lhs| {
                     compiler.compile_expr_operand(binary.rhs(), |compiler, rhs| {
+                        let slot =
+                            compiler.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
                         label_index = compiler.next_opcode_location();
-                        emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs);
+                        emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs, slot);
                     });
                 });
             }
@@ -2202,12 +2222,14 @@ impl<'ctx> ByteCompiler<'ctx> {
                         let reg = arg_regs.reg(i as u32);
                         self.compile_expr(arg, &reg);
                     }
+                    let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Call);
                     self.bytecode.emit_call_reg(
                         value.variable(),
                         this.variable(),
                         value.variable(),
                         arg_regs.start_operand(),
                         (args.len() as u32).into(),
+                        slot,
                     );
                     self.register_allocator.dealloc_range(arg_regs);
                 }
@@ -2698,11 +2720,22 @@ impl<'ctx> ByteCompiler<'ctx> {
             .any(|arg| matches!(arg, Expression::Spread(_)));
         let is_direct_eval = kind == CallKind::Call
             && matches!(call.function().flatten(), Expression::Identifier(ident) if ident.sym() == Sym::EVAL);
-        if !contains_spread
-            && !is_direct_eval
-            && matches!(dst, CallResultDest::Register(_) | CallResultDest::Discard)
-        {
-            self.compile_call_reg(call, kind == CallKind::New, dst);
+        if !contains_spread && !is_direct_eval {
+            match dst {
+                CallResultDest::Register(_) | CallResultDest::Discard => {
+                    self.compile_call_reg(call, kind == CallKind::New, dst);
+                }
+                CallResultDest::Stack => {
+                    let tmp = self.register_allocator.alloc();
+                    self.compile_call_reg(
+                        call,
+                        kind == CallKind::New,
+                        CallResultDest::Register(&tmp),
+                    );
+                    self.push_from_register(&tmp);
+                    self.register_allocator.dealloc(tmp);
+                }
+            }
             return;
         }
 
@@ -2881,12 +2914,14 @@ impl<'ctx> ByteCompiler<'ctx> {
             compiler.compile_expr(arg, &reg);
         }
 
+        let slot = compiler.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Call);
         if is_new {
             compiler.bytecode.emit_construct_reg(
                 dst_op,
                 func_reg.variable(),
                 arg_regs.start_operand(),
                 (args.len() as u32).into(),
+                slot,
             );
         } else {
             let this_op = this_reg.as_ref().map_or_else(
@@ -2899,6 +2934,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 func_reg.variable(),
                 arg_regs.start_operand(),
                 (args.len() as u32).into(),
+                slot,
             );
         }
 
@@ -2971,6 +3007,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             traced: Cell::new(false),
             lazy: None,
             sfi: crate::heap::HeapOptCell::none(),
+            feedback_metadata: self.feedback.build(),
         }
     }
 

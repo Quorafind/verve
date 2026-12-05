@@ -61,14 +61,15 @@ impl ByteCompiler<'_> {
         lhs: RegisterOperand,
     ) {
         self.compile_expr_operand(rhs_expr, |self_, rhs| {
+            let slot = self_.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::BinaryOp);
             let bytecode = &mut self_.bytecode;
             match op {
-                ArithmeticOp::Add => bytecode.emit_add(dst.variable(), lhs, rhs),
-                ArithmeticOp::Sub => bytecode.emit_sub(dst.variable(), lhs, rhs),
-                ArithmeticOp::Div => bytecode.emit_div(dst.variable(), lhs, rhs),
-                ArithmeticOp::Mul => bytecode.emit_mul(dst.variable(), lhs, rhs),
-                ArithmeticOp::Exp => bytecode.emit_pow(dst.variable(), lhs, rhs),
-                ArithmeticOp::Mod => bytecode.emit_mod(dst.variable(), lhs, rhs),
+                ArithmeticOp::Add => bytecode.emit_add(dst.variable(), lhs, rhs, slot),
+                ArithmeticOp::Sub => bytecode.emit_sub(dst.variable(), lhs, rhs, slot),
+                ArithmeticOp::Div => bytecode.emit_div(dst.variable(), lhs, rhs, slot),
+                ArithmeticOp::Mul => bytecode.emit_mul(dst.variable(), lhs, rhs, slot),
+                ArithmeticOp::Exp => bytecode.emit_pow(dst.variable(), lhs, rhs, slot),
+                ArithmeticOp::Mod => bytecode.emit_mod(dst.variable(), lhs, rhs, slot),
             }
         });
     }
@@ -81,19 +82,20 @@ impl ByteCompiler<'_> {
         lhs: RegisterOperand,
     ) {
         self.compile_expr_operand(rhs_expr, |self_, rhs| {
+            let slot = self_.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::BinaryOp);
             let bytecode = &mut self_.bytecode;
             match op {
-                BitwiseOp::And => bytecode.emit_bit_and(dst.variable(), lhs, rhs),
-                BitwiseOp::Or => bytecode.emit_bit_or(dst.variable(), lhs, rhs),
-                BitwiseOp::Xor => bytecode.emit_bit_xor(dst.variable(), lhs, rhs),
+                BitwiseOp::And => bytecode.emit_bit_and(dst.variable(), lhs, rhs, slot),
+                BitwiseOp::Or => bytecode.emit_bit_or(dst.variable(), lhs, rhs, slot),
+                BitwiseOp::Xor => bytecode.emit_bit_xor(dst.variable(), lhs, rhs, slot),
                 BitwiseOp::Shl => {
-                    bytecode.emit_shift_left(dst.variable(), lhs, rhs);
+                    bytecode.emit_shift_left(dst.variable(), lhs, rhs, slot);
                 }
                 BitwiseOp::Shr => {
-                    bytecode.emit_shift_right(dst.variable(), lhs, rhs);
+                    bytecode.emit_shift_right(dst.variable(), lhs, rhs, slot);
                 }
                 BitwiseOp::UShr => {
-                    bytecode.emit_unsigned_shift_right(dst.variable(), lhs, rhs);
+                    bytecode.emit_unsigned_shift_right(dst.variable(), lhs, rhs, slot);
                 }
             }
         });
@@ -106,35 +108,54 @@ impl ByteCompiler<'_> {
         dst: &Register,
         lhs: RegisterOperand,
     ) {
-        self.compile_expr_operand(rhs_expr, |self_, rhs| {
-            let bytecode = &mut self_.bytecode;
-            match op {
-                RelationalOp::Equal => bytecode.emit_eq(dst.variable(), lhs, rhs),
-                RelationalOp::NotEqual => {
-                    bytecode.emit_not_eq(dst.variable(), lhs, rhs);
-                }
-                RelationalOp::StrictEqual => {
-                    bytecode.emit_strict_eq(dst.variable(), lhs, rhs);
-                }
-                RelationalOp::StrictNotEqual => {
-                    bytecode.emit_strict_not_eq(dst.variable(), lhs, rhs);
-                }
-                RelationalOp::GreaterThan => {
-                    bytecode.emit_greater_than(dst.variable(), lhs, rhs);
-                }
-                RelationalOp::GreaterThanOrEqual => {
-                    bytecode.emit_greater_than_or_eq(dst.variable(), lhs, rhs);
-                }
-                RelationalOp::LessThan => {
-                    bytecode.emit_less_than(dst.variable(), lhs, rhs);
-                }
-                RelationalOp::LessThanOrEqual => {
-                    bytecode.emit_less_than_or_eq(dst.variable(), lhs, rhs);
-                }
-                RelationalOp::In => bytecode.emit_in(dst.variable(), lhs, rhs),
-                RelationalOp::InstanceOf => {
-                    bytecode.emit_instance_of(dst.variable(), lhs, rhs);
-                }
+        self.compile_expr_operand(rhs_expr, |self_, rhs| match op {
+            RelationalOp::Equal => {
+                let slot = self_.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
+                self_.bytecode.emit_eq(dst.variable(), lhs, rhs, slot);
+            }
+            RelationalOp::NotEqual => {
+                let slot = self_.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
+                self_.bytecode.emit_not_eq(dst.variable(), lhs, rhs, slot);
+            }
+            RelationalOp::StrictEqual => {
+                let slot = self_.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
+                self_
+                    .bytecode
+                    .emit_strict_eq(dst.variable(), lhs, rhs, slot);
+            }
+            RelationalOp::StrictNotEqual => {
+                let slot = self_.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
+                self_
+                    .bytecode
+                    .emit_strict_not_eq(dst.variable(), lhs, rhs, slot);
+            }
+            RelationalOp::GreaterThan => {
+                let slot = self_.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
+                self_
+                    .bytecode
+                    .emit_greater_than(dst.variable(), lhs, rhs, slot);
+            }
+            RelationalOp::GreaterThanOrEqual => {
+                let slot = self_.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
+                self_
+                    .bytecode
+                    .emit_greater_than_or_eq(dst.variable(), lhs, rhs, slot);
+            }
+            RelationalOp::LessThan => {
+                let slot = self_.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
+                self_
+                    .bytecode
+                    .emit_less_than(dst.variable(), lhs, rhs, slot);
+            }
+            RelationalOp::LessThanOrEqual => {
+                let slot = self_.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
+                self_
+                    .bytecode
+                    .emit_less_than_or_eq(dst.variable(), lhs, rhs, slot);
+            }
+            RelationalOp::In => self_.bytecode.emit_in(dst.variable(), lhs, rhs),
+            RelationalOp::InstanceOf => {
+                self_.bytecode.emit_instance_of(dst.variable(), lhs, rhs);
             }
         });
     }

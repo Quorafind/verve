@@ -135,13 +135,41 @@ impl SharedFunctionInfo {
         mark_dirty_cell(sfi_cell);
     }
 
-    /// Updates `sfi_cell` in place after lazy compilation produces `compiled`.
     #[inline]
-    pub(crate) fn update_compiled(sfi_cell: CellPtr, compiled: &HeapBox<CodeBlock>) {
-        Self::set_bytecode(sfi_cell, compiled.cell_ptr());
-        let sfi = Self::from_cell(sfi_cell);
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn feedback_metadata_cell(&self) -> Option<CellPtr> {
+        cell_ptr_from_raw_value(self.feedback_metadata.get())
+    }
+
+    #[inline]
+    pub(crate) fn set_feedback_metadata(sfi_cell: CellPtr, metadata_cell: CellPtr) {
+        let raw = metadata_cell
+            .to_raw_value()
+            .expect("FeedbackMetadata cell fits in RawValue");
+        Self::from_cell(sfi_cell).feedback_metadata.set(raw);
+        mark_dirty_cell(sfi_cell);
+    }
+
+    /// Updates `sfi_cell` in place after lazy compilation produces `compiled` and returns the
+    /// possibly relocated `sfi_cell`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn update_compiled(
+        sfi_cell: CellPtr,
+        compiled: &HeapBox<CodeBlock>,
+        heap: &mut Heap,
+    ) -> CellPtr {
+        let sfi_root = TempRoot::new(sfi_cell);
+        let code_root = TempRoot::new(compiled.cell_ptr());
+        let meta_cell = compiled.feedback_metadata.alloc_cell_in(heap);
+        let live_sfi = sfi_root.cell_ptr();
+        Self::set_bytecode(live_sfi, code_root.cell_ptr());
+        Self::set_feedback_metadata(live_sfi, meta_cell);
+        let sfi = Self::from_cell(live_sfi);
         sfi.flags.set(sfi_flags_from_code_block(compiled));
         sfi.expected_properties.set(compiled.expected_properties);
+        live_sfi
     }
 }
 

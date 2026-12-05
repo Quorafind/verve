@@ -1,6 +1,9 @@
 use crate::{
     Context, JsResult,
-    vm::opcode::{Address, Operation, RegisterOperand},
+    vm::{
+        feedback::{FeedbackVector, record_compare_feedback},
+        opcode::{Address, IndexOperand, Operation, RegisterOperand},
+    },
 };
 use thin_vec::ThinVec;
 
@@ -46,11 +49,19 @@ impl JumpLoop {
         let back_dist = frame.pc.saturating_sub(target).max(1) as i32;
         frame.pc = target;
 
-        let remaining = context.vm.tiering_budget.get() - back_dist;
-        if remaining <= 0 {
-            context.tiering_safepoint()?;
+        if let Some(fb) = frame.feedback.get() {
+            if FeedbackVector::deduct_budget(fb, back_dist) {
+                FeedbackVector::increment_ticks(fb);
+                FeedbackVector::reset_budget(fb, crate::vm::interp::INITIAL_TIERING_BUDGET);
+                context.tiering_safepoint()?;
+            }
         } else {
-            context.vm.tiering_budget.set(remaining);
+            let remaining = context.vm.tiering_budget.get() - back_dist;
+            if remaining <= 0 {
+                context.tiering_safepoint()?;
+            } else {
+                context.vm.tiering_budget.set(remaining);
+            }
         }
         Ok(())
     }
@@ -164,9 +175,14 @@ pub(crate) struct JumpIfNotLessThan;
 impl JumpIfNotLessThan {
     #[inline(always)]
     pub(crate) fn operation(
-        (address, lhs, rhs): (Address, RegisterOperand, RegisterOperand),
+        (address, lhs, rhs, slot): (Address, RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            let lhs_raw = context.vm.get_register_slot(lhs.into()).raw();
+            let rhs_raw = context.vm.get_register_slot(rhs.into()).raw();
+            record_compare_feedback(fb, u32::from(slot), lhs_raw, rhs_raw);
+        }
         let lhs = context.vm.get_register(lhs.into());
         let rhs = context.vm.get_register(rhs.into());
         if let Some(result) = lhs.lt_fast(&rhs) {
@@ -198,9 +214,14 @@ pub(crate) struct JumpIfNotLessThanOrEqual;
 impl JumpIfNotLessThanOrEqual {
     #[inline(always)]
     pub(crate) fn operation(
-        (address, lhs, rhs): (Address, RegisterOperand, RegisterOperand),
+        (address, lhs, rhs, slot): (Address, RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            let lhs_raw = context.vm.get_register_slot(lhs.into()).raw();
+            let rhs_raw = context.vm.get_register_slot(rhs.into()).raw();
+            record_compare_feedback(fb, u32::from(slot), lhs_raw, rhs_raw);
+        }
         let lhs = context.vm.get_register(lhs.into());
         let rhs = context.vm.get_register(rhs.into());
         if let Some(result) = lhs.le_fast(&rhs) {
@@ -232,9 +253,14 @@ pub(crate) struct JumpIfNotGreaterThan;
 impl JumpIfNotGreaterThan {
     #[inline(always)]
     pub(crate) fn operation(
-        (address, lhs, rhs): (Address, RegisterOperand, RegisterOperand),
+        (address, lhs, rhs, slot): (Address, RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            let lhs_raw = context.vm.get_register_slot(lhs.into()).raw();
+            let rhs_raw = context.vm.get_register_slot(rhs.into()).raw();
+            record_compare_feedback(fb, u32::from(slot), lhs_raw, rhs_raw);
+        }
         let lhs = context.vm.get_register(lhs.into());
         let rhs = context.vm.get_register(rhs.into());
         if let Some(result) = lhs.gt_fast(&rhs) {
@@ -266,9 +292,14 @@ pub(crate) struct JumpIfNotGreaterThanOrEqual;
 impl JumpIfNotGreaterThanOrEqual {
     #[inline(always)]
     pub(crate) fn operation(
-        (address, lhs, rhs): (Address, RegisterOperand, RegisterOperand),
+        (address, lhs, rhs, slot): (Address, RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            let lhs_raw = context.vm.get_register_slot(lhs.into()).raw();
+            let rhs_raw = context.vm.get_register_slot(rhs.into()).raw();
+            record_compare_feedback(fb, u32::from(slot), lhs_raw, rhs_raw);
+        }
         let lhs = context.vm.get_register(lhs.into());
         let rhs = context.vm.get_register(rhs.into());
         if let Some(result) = lhs.ge_fast(&rhs) {
