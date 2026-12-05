@@ -72,6 +72,7 @@ pub(crate) fn build_osr_mir_from_bytecode(
         max_arg_count,
         uses_this: ctx.uses_this,
         uses_env_chain: ctx.uses_env_chain,
+        is_pure_read_only: ctx.is_pure_read_only,
         env_stack_idx: ctx.env_stack_idx,
         global_env_len: ctx.global_env_len,
         consts: ctx.consts,

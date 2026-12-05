@@ -44,6 +44,7 @@ pub(crate) struct BuiltMir {
     pub(crate) max_arg_count: u32,
     pub(crate) uses_this: bool,
     pub(crate) uses_env_chain: bool,
+    pub(crate) is_pure_read_only: bool,
     pub(crate) env_stack_idx: Option<u32>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) consts: HeapConstPool,
@@ -184,6 +185,7 @@ pub(crate) fn build_mir_from_bytecode(
         max_arg_count,
         uses_this: ctx.uses_this,
         uses_env_chain: ctx.uses_env_chain,
+        is_pure_read_only: ctx.is_pure_read_only,
         env_stack_idx: ctx.env_stack_idx,
         global_env_len: ctx.global_env_len,
         consts: ctx.consts,
@@ -317,6 +319,7 @@ pub(super) fn branch_target(instr: &Instruction) -> Option<u32> {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct GraphCtx {
     pub(super) b: FuncBuilder,
     pub(super) reg_count: usize,
@@ -324,6 +327,7 @@ pub(super) struct GraphCtx {
     pub(super) pure_for_self_call: bool,
     pub(super) uses_this: bool,
     pub(super) uses_env_chain: bool,
+    pub(super) is_pure_read_only: bool,
     pub(super) env_stack_idx: Option<u32>,
     pub(super) global_env_len: Option<usize>,
     pub(super) snap: OptSnapshot,
@@ -397,6 +401,7 @@ impl GraphCtx {
             pure_for_self_call,
             uses_this: false,
             uses_env_chain: false,
+            is_pure_read_only: true,
             env_stack_idx: None,
             global_env_len: None,
             snap,
@@ -436,6 +441,7 @@ impl GraphCtx {
             pure_for_self_call: false,
             uses_this: false,
             uses_env_chain: false,
+            is_pure_read_only: true,
             env_stack_idx: None,
             global_env_len: None,
             snap,

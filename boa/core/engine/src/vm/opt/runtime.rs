@@ -30,19 +30,19 @@ use super::graph::MAX_T2_ARGS;
 use super::osr::OSR_BUF_LEN;
 
 /// Maximum number of deoptimization buffer slots supported per exit point.
-const MAX_DEOPT_SLOTS: usize = 128;
+pub(super) const MAX_DEOPT_SLOTS: usize = 128;
 /// Maximum deoptimizations before marking a function `NO_SPECULATION` to prevent deopt loops.
 const MAX_DEOPTS_BEFORE_BAIL: u16 = 8;
 
 /// Uniform C ABI entry signature emitted by `boa_mir::lower`.
-type T2EntryFn = unsafe extern "C" fn(*mut JitContext, *const u64, *mut u64) -> u32;
+pub(super) type T2EntryFn = unsafe extern "C" fn(*mut JitContext, *const u64, *mut u64) -> u32;
 
 /// Execution context passed via `jcx: *mut JitContext` (`offset 0`) into compiled T2 machine code.
 #[repr(C)]
-struct T2ExecCtx {
-    jcx: JitContext,
-    context: *mut Context,
-    last_deopt_id: u32,
+pub(super) struct T2ExecCtx {
+    pub(super) jcx: JitContext,
+    pub(super) context: *mut Context,
+    pub(super) last_deopt_id: u32,
 }
 
 const _: () = assert!(core::mem::offset_of!(T2ExecCtx, jcx) == 0);
@@ -80,7 +80,7 @@ extern "C" fn rt_t2_get_global_decl(jcx: *mut JitContext, idx_bits: u64) -> u64 
         .map_or(HOLE_BITS, |v| TracedValue::from_js_value(v).to_bits())
 }
 
-fn build_runtime_table() -> [*const u8; RuntimeFn::COUNT] {
+pub(super) fn build_runtime_table() -> [*const u8; RuntimeFn::COUNT] {
     let mut table = [ptr::null::<u8>(); RuntimeFn::COUNT];
     table[RuntimeFn::Deoptimize.index()] = rt_t2_deoptimize as *const u8;
     table[RuntimeFn::WriteBarrier.index()] = rt_t2_write_barrier as *const u8;
@@ -88,7 +88,7 @@ fn build_runtime_table() -> [*const u8; RuntimeFn::COUNT] {
     table
 }
 
-fn dependencies_intact(context: &Context, deps: &[Dependency]) -> bool {
+pub(super) fn dependencies_intact(context: &Context, deps: &[Dependency]) -> bool {
     let protectors = context.protectors();
     for &dep in deps {
         if let Dependency::Protector(pid) = dep {

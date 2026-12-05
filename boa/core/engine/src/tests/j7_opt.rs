@@ -506,3 +506,59 @@ fn t2_osr_enters_hot_top_level_and_function_loops_with_exact_deopt() {
         .expect("gc osr eval");
     assert_eq!(got_gc, expected);
 }
+
+#[test]
+fn t2_direct_callback_accelerates_array_sort_map_filter_reduce_safely() {
+    let script = r#"
+        function runPipeline(scale) {
+            const arr = [];
+            for (let i = 0; i < 200; i++) arr.push(((i * 73 + 19) % 200) - 100);
+            arr.sort((a, b) => a - b);
+            const mapped = arr.map((x) => x * scale + 1);
+            const filtered = mapped.filter((x) => (x & 1) === 0);
+            const total = filtered.reduce((acc, x) => acc + x, 0);
+            // Mutation/hole edge cases mid-iteration must match spec identically.
+            const holey = [1, 2, 3, 4, 5, 6];
+            const hMap = holey.map((v, idx, a) => {
+                if (idx === 1) delete a[3];
+                return v * 10;
+            });
+            let errTag = "none";
+            try {
+                [3, 1, 2].sort((a, b) => {
+                    if (a === 1 || b === 1) throw new Error("boom");
+                    return a - b;
+                });
+            } catch (e) {
+                errTag = e.message;
+            }
+            return [
+                arr[0], arr[199], mapped.length, filtered.length, total,
+                hMap.length, 3 in hMap, hMap[4], errTag
+            ].join("|");
+        }
+        [runPipeline(3), runPipeline(5)].join("::")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0
+        .eval(Source::from_bytes(script))
+        .expect("t0 array direct eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default array direct eval");
+    assert_eq!(got_def, expected);
+
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    let got_gc = gc_ctx
+        .eval(Source::from_bytes(script))
+        .expect("gc array direct eval");
+    assert_eq!(got_gc, expected);
+}

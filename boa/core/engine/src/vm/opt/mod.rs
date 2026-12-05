@@ -6,6 +6,8 @@
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod code;
 #[cfg(target_arch = "x86_64")]
+pub(crate) mod direct;
+#[cfg(target_arch = "x86_64")]
 mod emit_mem;
 #[cfg(target_arch = "x86_64")]
 mod graph;
@@ -15,6 +17,9 @@ mod inline;
 mod osr;
 #[cfg(target_arch = "x86_64")]
 mod runtime;
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) use direct::DirectT2Callback;
 
 use std::ops::ControlFlow;
 
@@ -340,6 +345,7 @@ fn lower_mir_to_opt_code(
             max_arg_count: built.max_arg_count,
             uses_this: built.uses_this,
             uses_env_chain: built.uses_env_chain,
+            is_pure_read_only: built.is_pure_read_only,
             env_stack_idx: built.env_stack_idx,
             global_env_len: built.global_env_len,
             osr_pc,

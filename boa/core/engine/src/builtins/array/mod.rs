@@ -45,6 +45,7 @@ use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
 pub(crate) mod array_iterator;
 pub(crate) mod fast;
+mod fast_iter;
 use crate::value::JsVariant;
 pub(crate) use array_iterator::ArrayIterator;
 
@@ -1515,11 +1516,13 @@ impl Array {
         let callback = args.get_or_undefined(0).as_callable().ok_or_else(|| {
             JsNativeError::typ().with_message("Array.prototype.map: Callbackfn is not callable")
         })?;
+        let this_arg = args.get_or_undefined(1);
+        if let Some(fast_res) = Self::map_dense_fast(&o, len, &callback, this_arg, context)? {
+            return Ok(fast_res);
+        }
 
         // 4. Let A be ? ArraySpeciesCreate(O, len).
         let a = Self::array_species_create(&o, len, context)?;
-
-        let this_arg = args.get_or_undefined(1);
 
         // 5. Let k be 0.
         // 6. Repeat, while k < len,
@@ -2660,6 +2663,9 @@ impl Array {
             JsNativeError::typ().with_message("Array.prototype.filter: `callback` must be callable")
         })?;
         let this_arg = args.get_or_undefined(1);
+        if let Some(fast_res) = Self::filter_dense_fast(&o, length, &callback, this_arg, context)? {
+            return Ok(fast_res);
+        }
 
         // 4. Let A be ? ArraySpeciesCreate(O, 0).
         let a = Self::array_species_create(&o, 0, context)?;
@@ -2831,6 +2837,12 @@ impl Array {
         // 3. Let len be ? LengthOfArrayLike(obj).
         let len = obj.length_of_array_like(context)?;
 
+        if let Some(cmp) = comparefn.as_ref()
+            && let Some(fast_res) = Self::sort_dense_fast(&obj, len, cmp, context)?
+        {
+            return Ok(fast_res);
+        }
+
         // 4. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
         let sort_compare =
             |x: &JsValue, y: &JsValue, context: &mut Context| -> JsResult<Ordering> {
@@ -2953,6 +2965,9 @@ impl Array {
                     "Array.prototype.reduce: called on an empty array and with no initial value",
                 )
                 .into());
+        }
+        if let Some(fast_res) = Self::reduce_dense_fast(&o, len, &callback, args.get(1), context)? {
+            return Ok(fast_res);
         }
 
         // 5. Let k be 0.
