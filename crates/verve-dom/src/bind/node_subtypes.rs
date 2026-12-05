@@ -399,7 +399,13 @@ fn construct_node(
     make: impl FnOnce(&mut Dom) -> NodeId,
 ) -> JsResult<JsValue> {
     let prototype = prototype_of_target(new_target, context)?;
-    let id = with_dom(context, make);
+    // Of the document of the window whose constructor made it.
+    let doc = super::frames::window_document(context);
+    let id = with_dom(context, |dom| {
+        let id = make(dom);
+        dom.set_owner(id, doc);
+        id
+    });
     let object = verve::dom_events::host_target(prototype, host_id_of(id));
     adopt(context, id, &object);
     Ok(object.into())

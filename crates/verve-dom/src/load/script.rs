@@ -188,7 +188,7 @@ fn collect(state: &State, roots: &[NodeId]) -> Found {
             && state.dom.get(parent).and_then(|n| n.tag()) == Some("script")
             && !state.dom.is_started(parent)
             && state.dom.is_connected(parent)
-            && state.dom.in_window_document(parent)
+            && state.runs_scripts(parent)
             && !state.dom.in_template(parent)
             && !found.scripts.contains(&parent)
         {
@@ -208,11 +208,11 @@ fn collect(state: &State, roots: &[NodeId]) -> Found {
         .filter(|id| !state.dom.in_template(*id));
     for id in nodes {
         match state.dom.get(id).and_then(|n| n.tag()) {
-            // A frame's document's scripts are not the window's to run.
+            // Those of a document no window shows, or of a sandboxed frame, do not run.
             Some("script")
                 if !state.dom.is_started(id)
                     && state.dom.is_connected(id)
-                    && state.dom.in_window_document(id) =>
+                    && state.runs_scripts(id) =>
             {
                 found.scripts.push(id)
             }
@@ -292,13 +292,13 @@ fn schedule(context: &mut Context, node: NodeId, prepared: Prepared, parser: boo
         }
         if !module && !parser {
             // A script put in the page runs as it is put in.
-            let name = shared(context).borrow().url.to_string();
+            let name = inline_name(context, node);
             let keep = kept(false, &prepared.text);
             return run_classic(context, node, &prepared.text, &name, false, keep);
         }
         if !module && parser && shared(context).borrow().load.blocking_sheets == 0 {
             // The parser runs an inline script where it stands.
-            let name = shared(context).borrow().url.to_string();
+            let name = inline_name(context, node);
             let keep = kept(false, &prepared.text);
             return run_classic(context, node, &prepared.text, &name, true, keep);
         }
@@ -387,14 +387,19 @@ pub(super) fn execute(doc: &Document, runtime: &mut verve::Runtime, script: Scri
         return fire_on(context, script.node, "error");
     }
     if script.module {
+        // A script of a document no window shows any more (its frame went) does not run.
+        let home = crate::bind::node::read_dom(context, |dom| dom.node_document(script.node));
+        let Ok(Some(world)) = crate::bind::frames::world_for(context, home) else {
+            return;
+        };
         let apart = std::mem::replace(&mut doc.state.borrow_mut().load.apart, true);
-        modules::run(doc, runtime, &script);
+        modules::run(doc, runtime, &script, world);
         doc.state.borrow_mut().load.apart = apart;
     } else {
         let name = script
             .url
             .as_ref()
-            .map_or_else(|| doc.state.borrow().url.to_string(), |url| url.to_string());
+            .map_or_else(|| inline_name(context, script.node), |url| url.to_string());
         let parser = script.flow == Flow::Blocking;
         let apart = std::mem::replace(&mut shared(context).borrow_mut().load.apart, !parser);
         let keep = kept(script.url.is_some(), &script.text);
@@ -420,9 +425,21 @@ fn kept(external: bool, text: &str) -> bool {
     external || text.len() >= INLINE_KEPT
 }
 
-/// Runs `source` as a classic script of `node`, which `document.currentScript` is meanwhile.
-/// A script the parser stopped at (`parser`) is where `document.write` goes in meanwhile, and
-/// so is any script it runs in turn.
+/// The name an inline script's errors give: its document's address.
+fn inline_name(context: &Context, node: NodeId) -> String {
+    let state = shared(context);
+    let state = state.borrow();
+    state
+        .document_url(state.dom.node_document(node))
+        .to_string()
+}
+
+/// Runs `source` as a classic script of `node`, which `document.currentScript` is meanwhile, in
+/// the world of the window of its document, whoever put it there: a preload that inserts one
+/// does not run it in its own world, with its own `process` and its imports; a script of a
+/// document no window shows any more (its frame went) does not run. A script the parser stopped
+/// at (`parser`) is where `document.write` goes in meanwhile, and so is any script it runs in
+/// turn.
 fn run_classic(
     context: &mut Context,
     node: NodeId,
@@ -431,6 +448,10 @@ fn run_classic(
     parser: bool,
     keep: bool,
 ) {
+    let home = crate::bind::node::read_dom(context, |dom| dom.node_document(node));
+    let Ok(Some(world)) = crate::bind::frames::world_for(context, home) else {
+        return;
+    };
     let (before, writing, point) = {
         let state = shared(context);
         let mut state = state.borrow_mut();
@@ -444,9 +465,7 @@ fn run_classic(
         };
         (before, writing, point)
     };
-    // The document's scripts are the main world's, whoever put them there: a preload that
-    // inserts one does not run it in its own world, with its own `process` and its imports.
-    let result = verve::in_world(context, verve::MAIN_WORLD, |context| {
+    let result = verve::in_world(context, world, |context| {
         // `Context::eval`, in two steps to time them. The code cache, if the runtime has one,
         // reads the compiled script back (`verve::classic_script`); its key has the global scope
         // of the realm the script compiles in, which here is the main world's.
@@ -471,7 +490,8 @@ fn run_classic(
         }
     }
     if let Err(error) = result {
-        uncaught(context, &error, name);
+        // Heard by the script's own window.
+        verve::in_world(context, world, |context| uncaught(context, &error, name));
     }
 }
 

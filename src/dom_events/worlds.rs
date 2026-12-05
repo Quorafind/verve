@@ -101,6 +101,12 @@ fn class_prototype(name: &str, context: &Context) -> Option<JsObject> {
         .map(|n| n.prototype.clone())
 }
 
+/// Whether code of the worlds `a` and `b` sees the same objects: the same world, or the page's
+/// realms (the window's and its frames'), which share theirs and hear an event as it is.
+pub(super) fn same_objects(context: &Context, a: crate::WorldId, b: crate::WorldId) -> bool {
+    a == b || crate::world::object_world(context, a) == crate::world::object_world(context, b)
+}
+
 /// Calls `listener` in its own world for `event`, dispatched in another, at `this`.
 pub(super) fn call_in_world(
     listener: &Listener,

@@ -259,10 +259,15 @@ fn redirected(doc: &Document, runtime: &mut verve::Runtime, asked: &str, found: 
     runtime.set_import_map(Some(map));
 }
 
-/// Runs a module script whose graph is in.
-pub(super) fn run(doc: &Document, runtime: &mut verve::Runtime, script: &Script) {
-    // The main world's, whichever world is running when the document gets to it.
-    let running = runtime.enter_world(verve::MAIN_WORLD);
+/// Runs a module script whose graph is in, in `world`, its document's window's.
+pub(super) fn run(
+    doc: &Document,
+    runtime: &mut verve::Runtime,
+    script: &Script,
+    world: verve::WorldId,
+) {
+    // Its window's world's, whichever world is running when the document gets to it.
+    let running = runtime.enter_world(world);
     let mut timed = verve::timing::scope(
         "module-run",
         || script.url.as_ref().map_or_else(String::new, Url::to_string),
@@ -277,7 +282,10 @@ pub(super) fn run(doc: &Document, runtime: &mut verve::Runtime, script: &Script)
             runtime.import_module(found.as_ref().unwrap_or(url).as_str(), None)
         }
         None => {
-            let base = doc.state.borrow().base_url();
+            let base = {
+                let state = doc.state.borrow();
+                state.document_base(state.dom.node_document(script.node))
+            };
             let mut name = base.clone();
             name.set_fragment(Some(&format!("module-{}", script.node)));
             runtime.load_esm(Path::new(name.as_str()), &script.text)

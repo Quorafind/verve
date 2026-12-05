@@ -132,8 +132,9 @@ pub use process::{
 };
 pub use sockets::status_text;
 pub use world::{
-    MAIN_WORLD, WorldId, current_world, in_realm, in_world, make_world, world_global,
-    world_of_global, world_realm,
+    MAIN_WORLD, WorldId, current_world, discard_world, in_realm, in_world, is_frame_world,
+    live_worlds, make_frame_world, make_world, object_world, world_global, world_of_global,
+    world_realm,
 };
 
 use std::cell::{Cell, RefCell};
@@ -187,20 +188,6 @@ pub enum Level {
     Debug,
 }
 
-/// A timer `setTimeout` or `setInterval` started.
-struct Timer {
-    due: Millis,
-    repeat: Option<Millis>,
-    callback: JsValue,
-    args: Vec<JsValue>,
-    /// Whether it keeps a process waiting for it: Node's `ref()` and `unref()`.
-    refed: bool,
-    /// Whether a host that holds timers back (a page out of sight) holds this one: the page's own
-    /// `setTimeout` and `setInterval`, which is all a browser's background throttling holds. The
-    /// ones the runtime sets for its messages, events and loads are not.
-    throttle: bool,
-}
-
 /// What a host is told with when work arrives for its realm from another thread — I/O the
 /// network finished, a message a worker sent — so it can sleep until then instead of looking
 /// every millisecond. See [`Runtime::set_waker`].
@@ -234,7 +221,7 @@ impl WakeSlot {
 struct Shared {
     clock: Box<dyn Fn() -> Millis>,
     next_timer: Cell<u32>,
-    timers: RefCell<BTreeMap<u32, Timer>>,
+    timers: RefCell<BTreeMap<u32, timers::Timer>>,
     builtins: RefCell<HashMap<String, JsValue>>,
     /// Families of built-in modules: every name starting with the prefix is made by the
     /// function, once, and kept with the rest.

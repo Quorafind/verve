@@ -72,15 +72,34 @@ impl Dom {
             let root = self.root_of(at);
             match self.shadow_host(root) {
                 Some(host) => at = host,
-                None => return self.document_of(root).unwrap_or(self.document),
+                None => {
+                    return self.document_of(root).unwrap_or_else(|| {
+                        self.owners
+                            .get(&root)
+                            .copied()
+                            .filter(|doc| self.exists(*doc))
+                            .unwrap_or(self.document)
+                    });
+                }
             }
         }
     }
 
-    /// Whether `id` belongs to the window's document rather than to a frame's: the window's
-    /// scripts are the only ones that run.
-    pub fn in_window_document(&self, id: NodeId) -> bool {
-        self.node_document(id) == self.document
+    /// Makes `doc` the node document of `id`, the root of a tree that is no document's: a node
+    /// a document made, or adopted.
+    pub fn set_owner(&mut self, id: NodeId, doc: NodeId) {
+        if doc == self.document {
+            self.owners.remove(&id);
+        } else {
+            self.owners.insert(id, doc);
+        }
+    }
+
+    /// Whether the document `id` is in is shown by a window: the window's own, or a frame's.
+    /// Only such a document's scripts and handlers run.
+    pub fn has_window(&self, id: NodeId) -> bool {
+        let doc = self.node_document(id);
+        doc == self.document || self.iframe_host(doc).is_some()
     }
 
     /// Whether `id` is the root element (`<html>`) directly inside an iframe subdocument.
@@ -138,6 +157,15 @@ impl Dom {
         self.iframes.hosts.insert(doc, iframe);
         self.set_connected(doc, true);
         crate::html::parse_document(self, doc, markup);
+        // P-frames step 3: a frame's own parser runs these, in order.
+        let scripts: Vec<NodeId> = self
+            .descendants(doc)
+            .into_iter()
+            .filter(|id| self.get(*id).and_then(|n| n.tag()) == Some("script"))
+            .collect();
+        for script in scripts {
+            self.mark_started(script);
+        }
         self.mark(iframe);
         self.mark(doc);
         doc

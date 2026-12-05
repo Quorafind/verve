@@ -21,8 +21,9 @@ pub type WorldId = u32;
 /// The world a runtime starts with.
 pub const MAIN_WORLD: WorldId = 0;
 
-/// The realms made, the first being the runtime's own.
-struct Worlds(RefCell<Vec<(Realm, JsObject)>>);
+/// The realms made, the first being the runtime's own; `None` where a world was discarded, so
+/// that the others keep their ids.
+struct Worlds(RefCell<Vec<Option<(Realm, JsObject)>>>);
 
 /// What a realm keeps of the host's. The collector traces into it, so the handles inside are
 /// the realm's own and not roots: a realm that kept them as roots would never be freed.
@@ -31,12 +32,12 @@ pub(crate) struct Held<T: Trace + 'static>(pub T);
 
 impl<T: Trace + 'static> JsData for Held<T> {}
 
-/// The worlds made, each with its global object; the first is the running realm's when none was
-/// made.
-fn list(context: &Context) -> Vec<(Realm, JsObject)> {
+/// The worlds made, each with its global object (`None` for one discarded); the first is the
+/// running realm's when none was made.
+fn list(context: &Context) -> Vec<Option<(Realm, JsObject)>> {
     match context.get_data::<Worlds>() {
         Some(worlds) => worlds.0.borrow().clone(),
-        None => vec![(context.realm().clone(), context.global_object())],
+        None => vec![Some((context.realm().clone(), context.global_object()))],
     }
 }
 
@@ -49,7 +50,11 @@ pub fn current_world(context: &Context) -> WorldId {
     let worlds = worlds.0.borrow();
     worlds
         .iter()
-        .position(|(realm, _)| realm == context.realm())
+        .position(|world| {
+            world
+                .as_ref()
+                .is_some_and(|(realm, _)| realm == context.realm())
+        })
         .map_or(MAIN_WORLD, |at| at as WorldId)
 }
 
@@ -71,29 +76,34 @@ pub fn in_world<R>(context: &mut Context, world: WorldId, f: impl FnOnce(&mut Co
 
 /// The realm of `world`, if there is one.
 pub fn world_realm(context: &Context, world: WorldId) -> Option<Realm> {
-    list(context)
-        .get(world as usize)
-        .map(|(realm, _)| realm.clone())
+    let world = list(context).get(world as usize).cloned().flatten();
+    world.map(|(realm, _)| realm)
 }
 
 /// The global object of `world`, if there is one.
 pub fn world_global(context: &Context, world: WorldId) -> Option<JsObject> {
-    list(context)
-        .get(world as usize)
-        .map(|(_, global)| global.clone())
+    let world = list(context).get(world as usize).cloned().flatten();
+    world.map(|(_, global)| global)
 }
 
 /// The world whose global object `object` is.
 pub fn world_of_global(context: &Context, object: &JsObject) -> Option<WorldId> {
-    let at = list(context)
-        .iter()
-        .position(|(_, global)| JsObject::equals(global, object))?;
+    let at = list(context).iter().position(|world| {
+        world
+            .as_ref()
+            .is_some_and(|(_, global)| JsObject::equals(global, object))
+    })?;
     Some(at as WorldId)
 }
 
-/// How many worlds there are.
-pub(crate) fn count(context: &Context) -> usize {
-    list(context).len()
+/// The worlds there are, but for those discarded.
+pub fn live_worlds(context: &Context) -> Vec<WorldId> {
+    let worlds = list(context);
+    let live = worlds
+        .iter()
+        .enumerate()
+        .filter(|(_, world)| world.is_some());
+    live.map(|(at, _)| at as WorldId).collect()
 }
 
 /// What the running world kept as a `T`.
@@ -116,6 +126,7 @@ pub(crate) fn set_realm_data<T: Trace + 'static>(context: &Context, value: T) {
 pub(crate) fn every_world<T: Clone + Trace + 'static>(context: &Context) -> Vec<T> {
     list(context)
         .iter()
+        .flatten()
         .filter_map(|(realm, _)| realm_data_of::<T>(realm))
         .collect()
 }
@@ -128,7 +139,7 @@ pub(crate) fn every_world<T: Clone + Trace + 'static>(context: &Context) -> Vec<
 pub fn make_world(context: &mut Context) -> JsResult<WorldId> {
     if context.get_data::<Worlds>().is_none() {
         let first = (context.realm().clone(), context.global_object());
-        context.insert_data(Worlds(RefCell::new(vec![first])));
+        context.insert_data(Worlds(RefCell::new(vec![Some(first)])));
     }
     let realm = context.create_realm()?;
     let previous = context.enter_realm(realm.clone());
@@ -137,7 +148,7 @@ pub fn make_world(context: &mut Context) -> JsResult<WorldId> {
     let world = {
         let worlds = context.get_data::<Worlds>().expect("the worlds are kept");
         let mut worlds = worlds.0.borrow_mut();
-        worlds.push((realm, context.global_object()));
+        worlds.push(Some((realm, context.global_object())));
         (worlds.len() - 1) as WorldId
     };
     let installed = globals::install(context);
@@ -149,6 +160,62 @@ pub fn make_world(context: &mut Context) -> JsResult<WorldId> {
         return Err(error);
     }
     Ok(world)
+}
+
+/// What marks a frame's world: its window is one of its own, and the page's node objects are
+/// its as much as the first world's.
+#[derive(Clone, Trace, Finalize)]
+struct FrameRealm;
+
+/// Makes a world for a frame's document, as [`make_world`] does, but one of the page's own
+/// realms rather than an isolated world beside it: its window keeps listeners of its own, and an
+/// event of the page reaches its listeners as it is, not mirrored (see [`object_world`]).
+///
+/// # Errors
+///
+/// What the world's globals could not be installed for.
+pub fn make_frame_world(context: &mut Context) -> JsResult<WorldId> {
+    let world = make_world(context)?;
+    if let Some(realm) = world_realm(context, world) {
+        realm.host_defined_mut().insert(Held(FrameRealm));
+    }
+    Ok(world)
+}
+
+/// Whether `world` is a frame's, made by [`make_frame_world`].
+pub fn is_frame_world(context: &Context, world: WorldId) -> bool {
+    world != MAIN_WORLD
+        && world_realm(context, world)
+            .is_some_and(|realm| realm_data_of::<FrameRealm>(&realm).is_some())
+}
+
+/// The world whose objects the code of `world` sees the page's nodes as: the first world's for
+/// a frame's, its own for any other.
+pub fn object_world(context: &Context, world: WorldId) -> WorldId {
+    if is_frame_world(context, world) {
+        MAIN_WORLD
+    } else {
+        world
+    }
+}
+
+/// Discards `world`, which no code is to run in again (the realm of a frame whose document went):
+/// its timers are cleared, its modules forgotten, and its realm is let go of, to be collected
+/// once nothing holds its objects. Its id is not given to another. The first world is never
+/// discarded.
+pub fn discard_world(context: &mut Context, world: WorldId) {
+    if world == MAIN_WORLD {
+        return;
+    }
+    let gone = context.get_data::<Worlds>().and_then(|worlds| {
+        let mut worlds = worlds.0.borrow_mut();
+        worlds.get_mut(world as usize).and_then(Option::take)
+    });
+    if gone.is_none() {
+        return;
+    }
+    crate::timers::clear_world(context, world);
+    crate::modules::forget_world(context, world);
 }
 
 impl Runtime {

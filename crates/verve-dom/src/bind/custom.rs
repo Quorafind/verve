@@ -98,7 +98,12 @@ pub fn construct_html_element(
         object.set_prototype(Some(prototype));
         return Ok(object.into());
     }
-    let id = with_dom(context, |dom| dom.create_element(&tag));
+    let doc = super::frames::window_document(context);
+    let id = with_dom(context, |dom| {
+        let id = dom.create_element(&tag);
+        dom.set_owner(id, doc);
+        id
+    });
     let object = verve::dom_events::host_target(prototype, super::node::host_id_of(id));
     super::node::adopt(context, id, &object);
     shared(context).borrow_mut().custom.nodes.insert(id);

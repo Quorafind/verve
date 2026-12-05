@@ -1,0 +1,97 @@
+# Frames: a realm per frame, and the origin boundary
+
+Status: 2026-12-05. Frames load their documents since 21d1a569a; steps 1 and 2 below are done
+(`crates/verve-dom/src/bind/frames.rs`), the rest is design.
+
+## Where we are
+
+An `<iframe>` gets the document its `src` names (`crates/verve-dom/src/load/frames.rs`): read in its
+own encoding, at its own address, with its own base URL and origin. Its document lives in the one
+arena (`Dom`) beside the window's and is laid out inside the frame's box. Its scripts do not run:
+the frame has no realm. `contentWindow` is a plain object copying some of the window's globals.
+
+## What Chromium does, and what goes wrong with it
+
+Chromium gives every frame a realm, and puts a frame of another site in a process of its own (site
+isolation). The web sees the HTML rules: a frame of another origin is a `WindowProxy` with a dozen
+members (`postMessage`, `location`'s `href` setter, `frames`, `length`, `top`, `parent`, `opener`,
+`closed`, `close`, `focus`, `blur`) and everything else throws `SecurityError`. The trouble people
+meet with frames comes from that boundary and from what it costs:
+
+1. "Blocked a frame with origin … from accessing a cross-origin frame": a `SecurityError` that
+   does not say what to do instead.
+2. A frame that refuses to show (`X-Frame-Options`, CSP `frame-ancestors`) is a grey box, and the
+   reason is in the console only.
+3. `postMessage` is the one way across, and it is easy to get wrong: `targetOrigin` `*`, a
+   listener that does not check `event.origin`, a message sent before the frame listens.
+4. An app (Electron) that owns both sides still cannot reach in: it turns `webSecurity` off for
+   the whole window, or strips headers, or injects preloads into every subframe.
+5. A process per site costs memory and start-up time, and every message crosses a process.
+6. A frame's cookies and storage are a third party's: logins inside frames break.
+
+## What Verve does
+
+All frames run in the one context, each in a realm of its own (a world, `src/world.rs`). There is
+no process to cross, so the boundary is drawn by the objects a realm is given, not by a process.
+
+### Same origin
+
+- A frame's document gets a world when it first needs one: a script to run, a handler to compile,
+  or `contentWindow` asked for. A frame that only shows (an ad's static page, a picture, text)
+  costs no realm.
+- Its global is the frame's `Window`: `document` is the frame's document, `location` its address,
+  `parent`, `top`, `frameElement`, `frames`, `length` and `name` say where it is. Timers, the job
+  queue and the event loop are the runtime's, shared.
+- A node has one object for all the page's realms: the one of the realm of its document (where it
+  was made, for a node made outside a document). `iframe.contentDocument instanceof
+  iframe.contentWindow.Document` holds. Electron's isolated worlds keep objects of their own.
+- The frame's scripts run in its realm in document order, as the window's do; its `load` comes
+  after its own subresources, then the frame element's, then the window's.
+- When the frame goes elsewhere or is removed, its world is discarded: its timers stop and its
+  realm can be collected.
+
+### Another origin
+
+- The web sees exactly the HTML rules, so pages behave as in Chromium. `contentWindow` of a frame
+  of another origin is a cross-origin `WindowProxy` made for the realm that asks. Its `SecurityError`
+  names both origins and points at `postMessage`, which is item 1 fixed without loosening anything.
+- `postMessage` is delivered as a task in the receiving realm, its data cloned with the runtime's
+  structured clone (no serialization to bytes, no process). `event.origin` and `event.source` are
+  the sender's, found from the realm that called (a small Boa patch: `Context::caller_realm`).
+- A frame refused by `X-Frame-Options` or `frame-ancestors` shows a document that says so, and
+  the console says which header refused it (item 2).
+- The embedder decides where the boundary may be crossed, per frame, without turning security off
+  for the window (item 4): Electron's `webSecurity: false` makes every frame of the window
+  same-origin to it, as Electron does; `webFrameMain.executeJavaScript` runs in any frame's realm;
+  a session can allow a frame to show despite `X-Frame-Options` for origins it names. A browser
+  (verve-browser) crosses none.
+- In one process, item 5 is gone: a frame of another site costs a realm, and a message costs a
+  clone.
+
+### Later
+
+Storage and cookies partitioned by top-level site (item 6), `sandbox`, `allow`, `loading=lazy`
+for frames, a frame's own viewport for media queries and scrolling.
+
+What a frame's window still shares with the window's, until it is its own: the custom element
+registry, `localStorage` and `document.cookie` (the window's origin), `matchMedia` and the
+viewport sizes, the selection, and the session history (a frame's navigations add no entry).
+`iframe.sandbox` is read from the attribute only: the IDL attribute (a `DOMTokenList`, as
+`relList` is) is not there yet.
+
+## Order of work
+
+Each step is merged when its tests and the WPT frame set (`E:/verve-test/wpt-results/frames-set.txt`)
+show no loss.
+
+1. Worlds that can be discarded; `Context::caller_realm`. Done.
+2. A world per frame document: its window, `document`, `location`; `contentWindow`; one object per
+   node across the page's realms; the event path from a frame's document to its window. Done:
+   scripts and handlers put in a frame's document run there; those its own markup brings are
+   held back until step 3. A frame sandboxed without `allow-scripts` runs none, and without
+   `allow-same-origin` has an opaque origin. A node out of any tree keeps its node document.
+3. A frame's scripts and handlers run in its realm, in order; its `DOMContentLoaded` and `load`.
+4. `postMessage` across windows with `origin` and `source`.
+5. The cross-origin `WindowProxy` and `Location`, with their `SecurityError`.
+6. `X-Frame-Options` and `frame-ancestors`, with a document that says why.
+7. Electron: `webSecurity: false`, frames in `webFrameMain`.

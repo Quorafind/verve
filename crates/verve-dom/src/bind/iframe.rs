@@ -220,15 +220,20 @@ pub(crate) fn content_window(
     let Some(doc) = with_dom(context, |dom| dom.ensure_iframe_document(id)) else {
         return Ok(JsValue::null());
     };
-    Ok(window_for_document(doc, context)?.into())
+    window_for_iframe_doc(doc, context)
 }
 
-/// Returns (creating on demand) the `contentWindow` object associated with an iframe's
-/// subdocument `doc`, or `None` if `doc` is not hosted by an iframe.
+/// The window of the frame's document `doc`: the global object of its realm, for a frame of the
+/// window's origin; a stand-in with no document for one of another; `null` for a document no
+/// frame shows.
 pub(crate) fn window_for_iframe_doc(doc: NodeId, context: &mut Context) -> JsResult<JsValue> {
     let is_iframe = read_dom(context, |dom| dom.iframe_host(doc).is_some());
     if !is_iframe {
         return Ok(JsValue::null());
+    }
+    if shared(context).borrow().may_reach(doc) {
+        let window = super::frames::window_of(context, doc)?;
+        return Ok(window.map_or(JsValue::null(), JsValue::from));
     }
     Ok(window_for_document(doc, context)?.into())
 }

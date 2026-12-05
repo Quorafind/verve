@@ -39,6 +39,7 @@ impl Dom {
                 }
                 stack.extend(self.shadows.forget(at));
                 stack.extend(self.iframes.forget(at));
+                self.owners.remove(&at);
                 slot.connected = false;
                 // A place whose generations ran out is retired: no id is ever given twice.
                 if slot.generation < MAX_GENERATION {

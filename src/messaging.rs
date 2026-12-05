@@ -459,7 +459,7 @@ pub(crate) fn active(context: &Context) -> bool {
 /// came.
 pub(crate) fn poll(context: &mut Context) -> bool {
     let mut any = false;
-    for world in 0..crate::world::count(context) as crate::WorldId {
+    for world in crate::world::live_worlds(context) {
         any |= crate::world::in_world(context, world, poll_world);
     }
     any

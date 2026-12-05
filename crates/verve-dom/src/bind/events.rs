@@ -27,12 +27,28 @@ pub fn parent(
         return Ok(None);
     };
     let composed = verve::dom_events::is_composed(event);
+    let (main, framed) = read_dom(context, |dom| {
+        (id == dom.document, dom.iframe_host(id).is_some())
+    });
+    if main {
+        // The window's, seen from a frame's world; the running world's own global otherwise,
+        // which an isolated world's listeners find their counterpart of.
+        let window = if super::frames::in_frame(context) {
+            verve::world_global(context, verve::MAIN_WORLD)
+        } else {
+            Some(context.global_object())
+        };
+        return Ok(window.map(JsValue::from));
+    }
+    if framed {
+        let world = shared(context).borrow().load.frames.world_of(id);
+        return Ok(world
+            .and_then(|world| verve::world_global(context, world))
+            .map(JsValue::from));
+    }
     let next = {
         let state = shared(context);
         let state = state.borrow();
-        if id == state.dom.document {
-            return Ok(Some(context.global_object().into()));
-        }
         // A slotted node is heard by its slot before the host it is drawn in.
         match state.dom.assigned_slot(id).or_else(|| state.dom.parent(id)) {
             Some(parent) => Some(parent),

@@ -190,3 +190,32 @@ fn a_missing_document_and_a_picture_are_documents_too() {
         "gone,http://page/p.png"
     );
 }
+
+#[test]
+fn a_frames_location_and_history_move_the_frame_alone() {
+    let page = "<iframe id=f src=sub/c.html></iframe>";
+    let c: &[u8] = b"<p id=p>c</p>";
+    let d: &[u8] = b"<p id=p>d</p>";
+    let answers = session(
+        page,
+        &[
+            ("sub/c.html", c, "text/html"),
+            ("sub/d.html", d, "text/html"),
+        ],
+        &[
+            "var w = f.contentWindow; w.location.hash = 'x';              [w.location.href, w.document.URL, document.URL].join()",
+            "w.history.pushState(null, '', 'e.html?q');              [w.location.pathname, w.location.search, document.URL].join()",
+            "w.location.href = 'd.html'; ''",
+            "[f.contentDocument.getElementById('p').textContent,               f.contentWindow.location.pathname, f.contentWindow !== w, document.URL].join()",
+        ],
+    );
+    assert_eq!(
+        answers,
+        [
+            "http://page/sub/c.html#x,http://page/sub/c.html#x,http://page/a.html",
+            "/sub/e.html,?q,http://page/a.html",
+            "",
+            "d,/sub/d.html,true,http://page/a.html",
+        ]
+    );
+}

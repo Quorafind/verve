@@ -48,7 +48,7 @@ fn handler_of(state: &State, node: NodeId, name: &str) -> Option<Handler> {
     // `createHTMLDocument`) or a frame's: their markup is inert here, and `<body onfocus>` there
     // must not reach the window.
     let foreign = (state.dom.document_of(node).is_some() && !state.dom.is_connected(node))
-        || !state.dom.in_window_document(node);
+        || !state.runs_scripts(node);
     let content = state
         .template_contents
         .values()
@@ -108,12 +108,17 @@ fn is_handler(name: &str) -> bool {
     name.len() > 2 && name.starts_with("on")
 }
 
-/// Puts a handler on its target in the main world, as Chromium compiles a content attribute: a
-/// handler an isolated world's script inserted is the page's, not the isolated world's.
+/// Puts a handler on its target in the world of the window of its document, as Chromium
+/// compiles a content attribute: a handler an isolated world's script inserted is the page's,
+/// not the isolated world's, and one in a frame's document is the frame's.
 fn install(context: &mut Context, handler: Handler) {
-    verve::in_world(context, verve::MAIN_WORLD, |context| {
-        install_here(context, handler)
-    });
+    let doc = crate::bind::node::read_dom(context, |dom| dom.node_document(handler.0));
+    let world = match crate::bind::frames::world_for(context, doc) {
+        Ok(Some(world)) => world,
+        Ok(None) => return,
+        Err(error) => return verve::report(context, &error),
+    };
+    verve::in_world(context, world, |context| install_here(context, handler));
 }
 
 fn install_here(context: &mut Context, (node, name, body, to_window): Handler) {
@@ -134,9 +139,11 @@ fn install_here(context: &mut Context, (node, name, body, to_window): Handler) {
     // Compiled by a script of the document's address, not from Rust with no script at all: the
     // handler is then its own referrer for an `import()`, as a script of the document is,
     // and never the script that happens to be calling it (or inserting it).
-    let address = shared(context)
-        .try_borrow()
-        .map_or_else(|_| "about:blank".to_owned(), |state| state.url.to_string());
+    let doc = crate::bind::frames::window_document(context);
+    let address = shared(context).try_borrow().map_or_else(
+        |_| "about:blank".to_owned(),
+        |state| state.document_url(doc).to_string(),
+    );
     let literal = serde_json::to_string(&body).unwrap_or_else(|_| "\"\"".to_owned());
     let compile = format!("new Function('event', {literal})");
     let compiled = context.eval(Source::from_bytes(&compile).with_path(Path::new(&address)));

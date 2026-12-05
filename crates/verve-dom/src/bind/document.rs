@@ -149,9 +149,29 @@ fn child_tagged(dom: &Dom, doc: NodeId, tag: &str) -> Option<NodeId> {
         .find(|c| dom.get(*c).and_then(|n| n.tag()) == Some(tag))
 }
 
-/// The element `createElement` makes: one of a custom element's class when its tag was
-/// defined.
-pub fn create_element(context: &mut Context, tag: &str, namespace: Namespace) -> JsResult<JsValue> {
+/// Makes a node with `make` for the document `this`: that document is its node document.
+fn create_in(
+    this: &JsValue,
+    context: &mut Context,
+    make: impl FnOnce(&mut Dom) -> NodeId,
+) -> JsValue {
+    let doc = document_of(this, context);
+    let id = with_dom(context, |dom| {
+        let id = make(dom);
+        dom.set_owner(id, doc);
+        id
+    });
+    wrap(context, id)
+}
+
+/// The element `createElement` makes for the document `this`: one of a custom element's class
+/// when its tag was defined.
+pub fn create_element(
+    this: &JsValue,
+    context: &mut Context,
+    tag: &str,
+    namespace: Namespace,
+) -> JsResult<JsValue> {
     if tag.is_empty()
         || !tag
             .chars()
@@ -172,43 +192,40 @@ pub fn create_element(context: &mut Context, tag: &str, namespace: Namespace) ->
     {
         return super::custom::create(context, &class);
     }
-    let id = with_dom(context, |dom| dom.create_element_ns(tag, namespace));
-    Ok(wrap(context, id))
+    Ok(create_in(this, context, |dom| {
+        dom.create_element_ns(tag, namespace)
+    }))
 }
 
 const DOCUMENT_METHODS: &[Method] = &[
     ("getAnimations", 0, super::animation::document_animations),
-    ("createElement", 2, |_, args, cx| {
+    ("createElement", 2, |this, args, cx| {
         let tag = arg_text(args, 0, cx)?;
-        create_element(cx, &tag, Namespace::Html)
+        create_element(this, cx, &tag, Namespace::Html)
     }),
-    ("createElementNS", 3, |_, args, cx| {
+    ("createElementNS", 3, |this, args, cx| {
         let namespace = opt_string(args, 0, cx)?;
         let name = arg_text(args, 1, cx)?;
         let local = name.rsplit(':').next().unwrap_or(&name).to_owned();
-        create_element(cx, &local, Namespace::from_uri(namespace.as_deref()))
+        create_element(this, cx, &local, Namespace::from_uri(namespace.as_deref()))
     }),
-    ("createTextNode", 1, |_, args, cx| {
+    ("createTextNode", 1, |this, args, cx| {
         let content = arg_text(args, 0, cx)?;
-        let id = with_dom(cx, |dom| dom.create_text(&content));
-        Ok(wrap(cx, id))
+        Ok(create_in(this, cx, |dom| dom.create_text(&content)))
     }),
-    ("createCDATASection", 1, |_, args, cx| {
+    ("createCDATASection", 1, |this, args, cx| {
         let content = arg_text(args, 0, cx)?;
-        let id = with_dom(cx, |dom| dom.create_text(&content));
-        Ok(wrap(cx, id))
+        Ok(create_in(this, cx, |dom| dom.create_text(&content)))
     }),
-    ("createDocumentFragment", 0, |_, _, cx| {
-        let id = with_dom(cx, Dom::create_fragment);
-        Ok(wrap(cx, id))
+    ("createDocumentFragment", 0, |this, _, cx| {
+        Ok(create_in(this, cx, Dom::create_fragment))
     }),
-    ("createComment", 1, |_, args, cx| {
+    ("createComment", 1, |this, args, cx| {
         let data = opt_string(args, 0, cx)?.unwrap_or_default();
-        let id = with_dom(cx, |dom| dom.create_comment(&data));
-        Ok(wrap(cx, id))
+        Ok(create_in(this, cx, |dom| dom.create_comment(&data)))
     }),
     // A target that is no XML name, or data that would end the instruction early, is refused.
-    ("createProcessingInstruction", 2, |_, args, cx| {
+    ("createProcessingInstruction", 2, |this, args, cx| {
         let target = arg_text(args, 0, cx)?;
         let data = arg_text(args, 1, cx)?;
         let name_start = |c: char| c.is_alphabetic() || c == '_' || c == ':';
@@ -223,8 +240,9 @@ const DOCUMENT_METHODS: &[Method] = &[
                 "InvalidCharacterError",
             ));
         }
-        let id = with_dom(cx, |dom| dom.create_processing_instruction(&target, &data));
-        Ok(wrap(cx, id))
+        Ok(create_in(this, cx, |dom| {
+            dom.create_processing_instruction(&target, &data)
+        }))
     }),
     ("createAttribute", 1, |this, args, cx| {
         let name = arg_text(args, 0, cx)?;
@@ -295,7 +313,7 @@ const DOCUMENT_METHODS: &[Method] = &[
     ("hasFocus", 0, |_, _, cx| {
         Ok(shared(cx).borrow().window_focused.into())
     }),
-    ("importNode", 2, |_, args, cx| {
+    ("importNode", 2, |this, args, cx| {
         let id = super::node_arg(args, 0, "importNode", "Document")?;
         if read_dom(cx, |dom| {
             matches!(dom.get(id).map(|n| &n.kind), Some(NodeKind::Document))
@@ -307,10 +325,15 @@ const DOCUMENT_METHODS: &[Method] = &[
             ));
         }
         let deep = arg(args, 1).to_boolean();
-        let copy = with_dom(cx, |dom| dom.clone_node(id, deep));
+        let doc = document_of(this, cx);
+        let copy = with_dom(cx, |dom| {
+            let copy = dom.clone_node(id, deep)?;
+            dom.set_owner(copy, doc);
+            Some(copy)
+        });
         Ok(wrap_opt(cx, copy))
     }),
-    ("adoptNode", 1, |_, args, cx| {
+    ("adoptNode", 1, |this, args, cx| {
         let node = arg(args, 0);
         let id = super::node_arg(args, 0, "adoptNode", "Document")?;
         if read_dom(cx, |dom| {
@@ -322,7 +345,11 @@ const DOCUMENT_METHODS: &[Method] = &[
                 "NotSupportedError",
             ));
         }
-        with_dom(cx, |dom| dom.detach(id));
+        let doc = document_of(this, cx);
+        with_dom(cx, |dom| {
+            dom.detach(id);
+            dom.set_owner(id, doc);
+        });
         Ok(node)
     }),
     ("elementFromPoint", 2, |_, args, cx| {
@@ -1043,14 +1070,25 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
-/// `document.location`'s getter: the window's `location`, for the window's document; `null`
-/// for any other. A document's object has it as its own property (see `legacy`).
+/// `document.location`'s getter: its window's `location`, for a document a window shows (the
+/// window's, a frame's); `null` for any other. A document's object has it as its own property
+/// (see `legacy`).
 pub(super) fn location_get(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let doc = document_of(this, cx);
-    if read_dom(cx, |dom| doc != dom.document) {
+    if read_dom(cx, |dom| doc == dom.document) {
+        let window = verve::world_global(cx, verve::MAIN_WORLD);
+        return match window {
+            Some(window) if super::frames::in_frame(cx) => window.get(js_string!("location"), cx),
+            _ => cx.global_object().get(js_string!("location"), cx),
+        };
+    }
+    if !shared(cx).borrow().may_reach(doc) {
         return Ok(JsValue::null());
     }
-    cx.global_object().get(js_string!("location"), cx)
+    match super::frames::window_of(cx, doc)? {
+        Some(window) => window.get(js_string!("location"), cx),
+        None => Ok(JsValue::null()),
+    }
 }
 
 /// `document.location`'s setter: navigates, as setting `location.href` does.
