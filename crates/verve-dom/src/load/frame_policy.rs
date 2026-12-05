@@ -54,7 +54,7 @@ pub(crate) fn refusal(
             for ancestor in &ancestors {
                 if !ancestor
                     .as_ref()
-                    .is_some_and(|ancestor| allows(&sources, ancestor, url))
+                    .is_some_and(|ancestor| allows(state, &sources, ancestor, url))
                 {
                     return Some(Refusal::FrameAncestors {
                         directive,
@@ -69,15 +69,19 @@ pub(crate) fn refusal(
 }
 
 /// The origin of the document `doc`, one a frame is in, as an address; `None` for an opaque one.
+/// The embedder's standard schemes (Electron's `app:`) have origins too.
 fn ancestor_origin(state: &State, doc: NodeId) -> Option<Url> {
-    if state.document_origin(doc) == "null" {
+    let origin = state.document_origin(doc);
+    if origin == "null" {
         return None;
     }
-    let url = state.document_url(state.origin_document(doc));
-    let origin = url.origin();
-    origin
-        .is_tuple()
-        .then(|| Url::parse(&origin.ascii_serialization()).ok())?
+    Url::parse(&origin).ok()
+}
+
+/// Whether the addresses `a` and `b` have one origin, an opaque one never.
+fn same_origin(state: &State, a: &Url, b: &Url) -> bool {
+    let origin = state.origin_text(a);
+    origin != "null" && origin == state.origin_text(b)
 }
 
 fn written(state: &State, origin: Option<&Url>) -> String {
@@ -120,11 +124,10 @@ fn frame_options(
         [_, _, ..] => None,
         [value] if value == "deny" => refused(None),
         [value] if value == "sameorigin" => {
-            let own = url.origin();
             let foreign = ancestors.iter().find(|ancestor| {
                 ancestor
                     .as_ref()
-                    .is_none_or(|ancestor| ancestor.origin() != own)
+                    .is_none_or(|ancestor| !same_origin(state, ancestor, url))
             })?;
             refused(Some(written(state, foreign.as_ref())))
         }
@@ -157,17 +160,17 @@ fn frame_ancestors_directives(headers: &[(String, String)]) -> Vec<String> {
 
 /// Whether the source list `sources` lets the document of origin `ancestor` frame the resource at
 /// `own` (CSP's "does url match source list", for `frame-ancestors`: a path is not looked at).
-fn allows(sources: &[&str], ancestor: &Url, own: &Url) -> bool {
+fn allows(state: &State, sources: &[&str], ancestor: &Url, own: &Url) -> bool {
     sources
         .iter()
-        .any(|source| matches(&source.to_ascii_lowercase(), ancestor, own))
+        .any(|source| matches(state, &source.to_ascii_lowercase(), ancestor, own))
 }
 
-fn matches(source: &str, ancestor: &Url, own: &Url) -> bool {
+fn matches(state: &State, source: &str, ancestor: &Url, own: &Url) -> bool {
     match source {
         "'none'" => false,
         "'self'" => {
-            ancestor.origin() == own.origin()
+            same_origin(state, ancestor, own)
                 || (scheme_matches(own.scheme(), ancestor.scheme())
                     && ancestor.host_str() == own.host_str()
                     && (ancestor.port_or_known_default() == own.port_or_known_default()

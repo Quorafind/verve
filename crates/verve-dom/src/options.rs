@@ -56,6 +56,11 @@ pub struct Options {
     /// `X-Frame-Options` and `frame-ancestors` say: an app that owns both sides lets its own site
     /// be framed without turning anything else off. Empty in a browser.
     pub framing_allowed: Vec<String>,
+    /// Whether the same-origin policy holds between the page's documents. Off (Electron's
+    /// `webSecurity: false`), every document of the page reaches into every other, frames of
+    /// another origin and opaque ones too, as Blink's universal access lets it;
+    /// `X-Frame-Options` and `frame-ancestors` still hold.
+    pub web_security: bool,
 }
 
 impl Default for Options {
@@ -81,6 +86,7 @@ impl Default for Options {
             autoplay_policy: AutoplayPolicy::default(),
             media_can_play: None,
             framing_allowed: Vec::new(),
+            web_security: true,
         }
     }
 }

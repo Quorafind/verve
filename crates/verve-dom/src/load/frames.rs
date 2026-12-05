@@ -278,7 +278,11 @@ impl State {
 
     /// Whether the documents `a` and `b` have the same origin: one an opaque origin is the same
     /// as only where it came from, and a frame sandboxed without `allow-same-origin` has one.
+    /// Without web security every document of the page is taken for one of the same.
     pub(crate) fn same_origin_documents(&self, a: NodeId, b: NodeId) -> bool {
+        if self.universal_access {
+            return true;
+        }
         if a != b
             && (self.sandboxed(a, "allow-same-origin") || self.sandboxed(b, "allow-same-origin"))
         {

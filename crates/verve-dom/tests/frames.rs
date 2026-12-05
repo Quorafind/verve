@@ -54,7 +54,7 @@ fn session(page: &str, served: &[(&str, &[u8], &'static str)], steps: &[&str]) -
     let steps: Vec<String> = steps.iter().map(|s| (*s).to_owned()).collect();
     let served = serve(page, served);
     on_page(move || {
-        let mut page = open(served, Vec::new());
+        let mut page = open(served, |_| ());
         steps
             .iter()
             .map(|step| {
@@ -79,13 +79,14 @@ fn serve(
     served
 }
 
-/// The page at `http://page/a.html`, loaded, the embedder letting `framing_allowed` be framed.
-fn open(served: HashMap<String, (Vec<u8>, &'static str)>, framing_allowed: Vec<String>) -> Page {
-    let mut page = Page::new(Options {
+/// The page at `http://page/a.html`, loaded, with the options `embedder` sets.
+fn open(served: HashMap<String, (Vec<u8>, &'static str)>, embedder: fn(&mut Options)) -> Page {
+    let mut options = Options {
         loader: Some(Box::new(Served(served))),
-        framing_allowed,
         ..Options::default()
-    });
+    };
+    embedder(&mut options);
+    let mut page = Page::new(options);
     page.document
         .navigate_initial(&mut page.runtime, "http://page/a.html");
     settle(&mut page);
@@ -103,15 +104,14 @@ fn settle(page: &mut Page) {
     }
 }
 
-/// Loads `page` (its frames answered by `c.html`, with the headers their query names), the
-/// embedder letting `allowed` be framed whatever their headers say; answers what `probe`
-/// evaluates to, the text of the document each frame (`#f`, `#g`, ...) shows, and the console.
-fn framing(page: &str, allowed: &[&str], probe: &str) -> (String, Vec<String>, String) {
+/// Loads `page` (its frames answered by `c.html`, with the headers their query names), with the
+/// options `embedder` sets; answers what `probe` evaluates to, the text of the document each frame
+/// (`#f`, `#g`, ...) shows, and the console.
+fn framing(page: &str, embedder: fn(&mut Options), probe: &str) -> (String, Vec<String>, String) {
     let served = serve(page, &[("c.html", b"<p id=p>c</p>", "text/html")]);
-    let allowed: Vec<String> = allowed.iter().map(|origin| (*origin).to_owned()).collect();
     let probe = probe.to_owned();
     on_page(move || {
-        let mut page = open(served, allowed);
+        let mut page = open(served, embedder);
         let answer = page.eval(&probe);
         let texts = {
             let dom = page.document.dom();
@@ -480,7 +480,7 @@ fn a_frame_its_x_frame_options_refuses_says_why_and_reaches_no_one() {
     let probe = "var reach = (step) => { try { return step() } catch (e) { return e.name } }; \
                  [f.contentDocument, g.contentDocument, h.contentDocument.body.textContent, \
                  reach(() => f.contentWindow.location.href)].join()";
-    let (answer, texts, console) = framing(page, &[], probe);
+    let (answer, texts, console) = framing(page, |_| (), probe);
     assert_eq!(answer, ",,c,SecurityError");
     assert!(
         texts[0].contains("no page may show it in a frame"),
@@ -510,12 +510,12 @@ fn frame_ancestors_decides_over_x_frame_options() {
                 <iframe id=g src=\"//other/c.html?h-content-security-policy=frame-ancestors+'self'\"></iframe>\
                 <iframe id=h src=\"//other/c.html?h-content-security-policy=frame-ancestors+http://*.page+http://page&h-x-frame-options=deny\"></iframe>\
                 <iframe id=i src=\"//other/c.html?h-content-security-policy=frame-ancestors+https:\"></iframe>";
-    let (_, texts, console) = framing(page, &[], "''");
+    let (_, texts, console) = framing(page, |_| (), "''");
     assert_eq!(texts[0], "c");
     // A source with a path names no origin; `/` is no path.
     let paths = "<iframe id=f src=\"c.html?h-content-security-policy=frame-ancestors+http://page/a.html\"></iframe>\
                  <iframe id=g src=\"c.html?h-content-security-policy=frame-ancestors+http://page/\"></iframe>";
-    let (_, path_texts, _) = framing(paths, &[], "''");
+    let (_, path_texts, _) = framing(paths, |_| (), "''");
     assert!(path_texts[0].contains("refused"), "{}", path_texts[0]);
     assert_eq!(path_texts[1], "c");
     assert!(
@@ -539,7 +539,36 @@ fn frame_ancestors_decides_over_x_frame_options() {
 fn an_embedder_lets_the_origins_it_names_be_framed() {
     let page = "<iframe id=f src='//other/c.html?h-x-frame-options=deny'></iframe>\
                 <iframe id=g src='//elsewhere/c.html?h-x-frame-options=deny'></iframe>";
-    let (_, texts, _) = framing(page, &["http://other"], "''");
+    let allow = |options: &mut Options| options.framing_allowed = vec!["http://other".to_owned()];
+    let (_, texts, _) = framing(page, allow, "''");
     assert_eq!(texts[0], "c");
     assert!(texts[1].contains("refused"), "{}", texts[1]);
+}
+
+#[test]
+fn without_web_security_every_frame_reaches_into_every_other() {
+    let page = "<iframe id=f src='//other/c.html'></iframe>\
+                <iframe id=g src='//other/c.html?h-x-frame-options=deny'></iframe>\
+                <iframe id=h sandbox=allow-scripts srcdoc='<p>s</p>'></iframe>";
+    let probe = "var reach = (step) => { try { return String(step()) } catch (e) { return e.name } }; \
+                 [reach(() => f.contentDocument && f.contentDocument.body.textContent), \
+                 reach(() => f.contentWindow.location.href), \
+                 reach(() => f.contentWindow.eval('frameElement.id')), \
+                 reach(() => f.contentWindow.eval('parent.document.title = \"t\"')), \
+                 reach(() => g.contentDocument && g.contentDocument.title), \
+                 reach(() => h.contentDocument && h.contentDocument.body.textContent)].join()";
+    let off = |options: &mut Options| options.web_security = false;
+    let (answer, texts, _) = framing(page, off, probe);
+    assert_eq!(
+        answer,
+        "c,http://other/c.html,f,t,other refused to be framed,s"
+    );
+    // `X-Frame-Options` still holds.
+    assert!(texts[1].contains("refused"), "{}", texts[1]);
+    // With it, none of that crosses.
+    let (answer, _, _) = framing(page, |_| (), probe);
+    assert_eq!(
+        answer,
+        "null,SecurityError,SecurityError,SecurityError,null,null"
+    );
 }

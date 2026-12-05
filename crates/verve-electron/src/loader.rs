@@ -36,6 +36,8 @@ pub struct ElectronLoader {
     /// The numbers of the asks, shared by every document of the app: an answer that comes
     /// late, for a document that is gone, finds no ask in the document that replaced it.
     next: Arc<AtomicU64>,
+    /// The page's `webSecurity`: off, any page may read a file on this machine.
+    web_security: bool,
 }
 
 impl ElectronLoader {
@@ -54,7 +56,15 @@ impl ElectronLoader {
             outbox: Rc::default(),
             calls: Rc::default(),
             next: calls,
+            web_security: true,
         }
+    }
+
+    /// This loader with the page's `webSecurity`.
+    #[must_use]
+    pub fn with_web_security(mut self, on: bool) -> Self {
+        self.web_security = on;
+        self
     }
 
     /// How many asks the main process has not answered yet.
@@ -98,13 +108,15 @@ impl ElectronLoader {
     /// (no initiator) may read any. The rule holds whether the file is read here or a `file`
     /// handler answers for it (Electron 39.8.10, probe5: with such a handler an `app://` page
     /// still fails to `fetch`, `XMLHttpRequest`, `<img>` and `<script>` a `file:` address, and
-    /// a `loadFile` page still reads it).
-    fn file_allowed(request: &LoadRequest) -> bool {
+    /// a `loadFile` page still reads it). With `webSecurity: false` any page may (Electron
+    /// 39.8.10, frames-probe: an `http:` page's `<img>` shows a `file:` picture).
+    fn file_allowed(&self, request: &LoadRequest) -> bool {
         let local = matches!(request.url.host_str(), None | Some("" | "localhost"));
-        let allowed = request
-            .initiator
-            .as_ref()
-            .is_none_or(|from| from.scheme() == "file");
+        let allowed = !self.web_security
+            || request
+                .initiator
+                .as_ref()
+                .is_none_or(|from| from.scheme() == "file");
         local && allowed
     }
 
@@ -178,7 +190,7 @@ fn destination_name(destination: Destination) -> &'static str {
 impl Loader for ElectronLoader {
     fn fetch(&self, request: LoadRequest, done: Box<dyn FnOnce(LoadResult)>) {
         match request.url.scheme() {
-            "file" if !Self::file_allowed(&request) => {
+            "file" if !self.file_allowed(&request) => {
                 done(LoadResult::failed(request.url, -10, "ERR_ACCESS_DENIED"))
             }
             scheme if self.session.handles(scheme) => self.ask(request, done),
