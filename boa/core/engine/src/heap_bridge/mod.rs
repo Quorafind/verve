@@ -145,8 +145,9 @@ impl Context {
     /// Runs an automatic generational (minor or full) garbage collection on [`Context::heap`]
     /// according to the heap's current thresholds and generational mode.
     pub fn collect_heap_auto(&mut self) -> GcKind {
-        // Clear the single-slot weak construct cache before GC so no off-heap `WeakSlot` dangles.
+        // Clear off-heap weak caches before GC so no `WeakSlot` dangles.
         self.vm.construct_prototype_slot = None;
+        self.vm.megamorphic_cache.clear();
         let mut visitor = Visitor::new();
         self.vm.trace_heap_roots(&mut visitor);
         Trace::trace(&self.root_shape, &mut visitor);
@@ -160,8 +161,9 @@ impl Context {
     /// `RawGlobalSlot`, `Vm`, and `Context` roots, relocating movable root slots in place, and
     /// routing any newly dead `FinalizationRegistry` targets into pending cleanups.
     pub fn collect_heap(&mut self) {
-        // Clear the single-slot weak construct cache before GC so no off-heap `WeakSlot` dangles.
+        // Clear off-heap weak caches before GC so no `WeakSlot` dangles.
         self.vm.construct_prototype_slot = None;
+        self.vm.megamorphic_cache.clear();
         let mut visitor = Visitor::new();
         self.vm.trace_heap_roots(&mut visitor);
         Trace::trace(&self.root_shape, &mut visitor);
