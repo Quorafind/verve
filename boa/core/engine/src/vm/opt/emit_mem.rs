@@ -28,6 +28,7 @@ use crate::vm::opcode::{IndexOperand, RegisterOperand};
 use boa_ast::scope::BindingLocatorScope;
 
 use super::graph::{BuildFailure, GraphCtx};
+use super::inline::{InlineCallee, snapshot_inline_callee};
 
 /// Parameter index reserved in `args_buf` for the single captured `ContextCell` pointer.
 pub(crate) const ENV_PARAM_IDX: u16 = 14;
@@ -132,10 +133,20 @@ pub(crate) struct OptSnapshot {
     pub(crate) self_fn: Option<CellPtr>,
     pub(crate) math_fns: Vec<(MathIntrinsic, CellPtr)>,
     pub(crate) bindings: Vec<BindingMeta>,
+    pub(crate) inline_callees: FxHashMap<usize, InlineCallee>,
 }
 
 impl OptSnapshot {
     pub(crate) fn capture(context: &Context, code: &CodeBlock, fb_cell: Option<CellPtr>) -> Self {
+        Self::capture_with_depth(context, code, fb_cell, 0)
+    }
+
+    pub(crate) fn capture_with_depth(
+        context: &Context,
+        code: &CodeBlock,
+        fb_cell: Option<CellPtr>,
+        depth: u8,
+    ) -> Self {
         let mut fb_bits = Vec::new();
         let mut ic_entries = Vec::new();
         let mut call_entries = Vec::new();
@@ -153,32 +164,25 @@ impl OptSnapshot {
                 call_entries.push((cstate, ctarget));
             }
         }
-        let self_fn = context
-            .vm
-            .frames
-            .last()
-            .filter(|f| f.function_index() < context.vm.stack.len())
-            .and_then(|f| context.vm.stack.get_function(f))
-            .map(|o| o.cell_ptr());
-        let bindings = code
-            .bindings
-            .iter()
-            .map(|b| match b.scope() {
-                BindingLocatorScope::GlobalDeclarative => {
-                    BindingMeta::GlobalDeclarative(b.binding_index())
-                }
-                BindingLocatorScope::Stack(env_idx) => BindingMeta::StackDeclarative {
-                    env_idx,
-                    slot_idx: b.binding_index(),
-                },
-                BindingLocatorScope::GlobalObject => BindingMeta::Other,
+        let self_fn = (depth == 0)
+            .then(|| {
+                context
+                    .vm
+                    .frames
+                    .last()
+                    .filter(|f| f.function_index() < context.vm.stack.len())
+                    .and_then(|f| context.vm.stack.get_function(f))
+                    .map(|o| o.cell_ptr())
             })
-            .collect();
+            .flatten();
+        let bindings = snapshot_bindings(code);
         let global_object = context.global_object().cell_ptr();
         let (global_dict_slots, global_env_len) =
             snapshot_global_dict_slots(context, code, global_object);
         let math_cell = context.intrinsics().objects().math().cell_ptr();
         let math_dict_slots = snapshot_dict_slots(code, math_cell);
+        let inline_callees =
+            snapshot_inline_callees(context, &call_entries, self_fn, global_object, depth);
         Self {
             fb_bits,
             ic_entries,
@@ -190,8 +194,50 @@ impl OptSnapshot {
             self_fn,
             math_fns: snapshot_math_fns(context),
             bindings,
+            inline_callees,
         }
     }
+}
+
+fn snapshot_bindings(code: &CodeBlock) -> Vec<BindingMeta> {
+    code.bindings
+        .iter()
+        .map(|b| match b.scope() {
+            BindingLocatorScope::GlobalDeclarative => {
+                BindingMeta::GlobalDeclarative(b.binding_index())
+            }
+            BindingLocatorScope::Stack(env_idx) => BindingMeta::StackDeclarative {
+                env_idx,
+                slot_idx: b.binding_index(),
+            },
+            BindingLocatorScope::GlobalObject => BindingMeta::Other,
+        })
+        .collect()
+}
+
+fn snapshot_inline_callees(
+    context: &Context,
+    call_entries: &[(u8, Option<CellPtr>)],
+    self_fn: Option<CellPtr>,
+    global_object: CellPtr,
+    depth: u8,
+) -> FxHashMap<usize, InlineCallee> {
+    let mut map = FxHashMap::default();
+    for &(cstate, ctarget) in call_entries {
+        if cstate != call_state::MONOMORPHIC_FN {
+            continue;
+        }
+        let Some(target) = ctarget else {
+            continue;
+        };
+        if self_fn == Some(target) || map.contains_key(&target.addr()) {
+            continue;
+        }
+        if let Some(callee) = snapshot_inline_callee(context, target, global_object, depth) {
+            map.insert(target.addr(), callee);
+        }
+    }
+    map
 }
 
 fn snapshot_dict_slots(code: &CodeBlock, obj_cell: CellPtr) -> Vec<Option<DictSlot>> {
@@ -372,7 +418,9 @@ const fn u32_off(v: usize) -> u32 {
 
 impl GraphCtx {
     pub(super) fn emit_this_load(&mut self, dst: RegisterOperand) {
-        self.uses_this = true;
+        if self.inline_caller_fs.is_none() {
+            self.uses_this = true;
+        }
         self.set_reg(dst, self.this_param, TypeSet::ANY_JS);
     }
 
@@ -817,9 +865,11 @@ impl GraphCtx {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_call_reg(
         &mut self,
         dst: RegisterOperand,
+        this_reg: RegisterOperand,
         func: RegisterOperand,
         args_start: RegisterOperand,
         argument_count: IndexOperand,
@@ -877,6 +927,11 @@ impl GraphCtx {
             }
             let ret = self.b.emit_val(Op::CallSelf(call_args), Some(fs));
             self.set_reg(dst, ret, TypeSet::ANY_JS);
+            return Ok(());
+        }
+
+        // Fast path 3: monomorphic small ordinary JS callee inlining.
+        if self.try_emit_inlined_call(dst, this_reg, func, target_cell, (start, argc), fs)? {
             return Ok(());
         }
 

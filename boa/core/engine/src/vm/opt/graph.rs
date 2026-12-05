@@ -147,10 +147,10 @@ const fn as_fused_jump(instr: &Instruction) -> Option<FusedJump> {
     m!(JumpIfNotLessThan => RelCmp::Lt, JumpIfNotLessThanOrEqual => RelCmp::Le, JumpIfNotGreaterThan => RelCmp::Gt, JumpIfNotGreaterThanOrEqual => RelCmp::Ge)
 }
 
-struct DecodedInst {
-    pc: u32,
-    next_pc: u32,
-    instr: Instruction,
+pub(super) struct DecodedInst {
+    pub(super) pc: u32,
+    pub(super) next_pc: u32,
+    pub(super) instr: Instruction,
 }
 
 /// Attempts to build a verified MIR [`Func`] from `code` and optional live `fb_cell`.
@@ -190,7 +190,7 @@ pub(crate) fn build_mir_from_bytecode(
     })
 }
 
-fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u32>, u32, bool)> {
+pub(super) fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u32>, u32, bool)> {
     let bc = Bytecode {
         bytes: bytes.to_vec().into_boxed_slice(),
     };
@@ -328,20 +328,26 @@ pub(super) struct GraphCtx {
     pub(super) global_env_len: Option<usize>,
     pub(super) snap: OptSnapshot,
     pub(super) consts: HeapConstPool,
-    pc_to_block: FxHashMap<u32, BlockId>,
-    block_params: FxHashMap<BlockId, Vec<ValueId>>,
+    pub(super) pc_to_block: FxHashMap<u32, BlockId>,
+    pub(super) block_params: FxHashMap<BlockId, Vec<ValueId>>,
     /// Current SSA values for virtual registers `0..reg_count` plus accumulator at `reg_count`.
     pub(super) state: Vec<ValueId>,
     /// Known scalar tags tracked per slot inside a basic block to emit tight guards.
     pub(super) state_ty: Vec<TypeSet>,
     /// Cached `Op::Param(i)` emitted in entry block.
-    params: Vec<ValueId>,
+    pub(super) params: Vec<ValueId>,
     /// Cached `Op::Param(THIS_PARAM_IDX)` emitted in entry block.
     pub(super) this_param: ValueId,
     /// Cached `Op::Param(ENV_PARAM_IDX)` emitted in entry block.
     pub(super) env_param: ValueId,
     /// Intra-block virtual operand stack for `PushFromRegister`/`PopIntoRegister`/`Pop`.
-    vstack: Vec<(ValueId, TypeSet)>,
+    pub(super) vstack: Vec<(ValueId, TypeSet)>,
+    /// Active monomorphic inlining depth (`0` = top-level function).
+    pub(super) inline_depth: u8,
+    /// Caller's `CallReg` `FrameState` reused for all guards while emitting an inlined callee.
+    pub(super) inline_caller_fs: Option<FsId>,
+    /// Merge block receiving the return value when emitting an inlined callee.
+    pub(super) inline_return_bb: Option<BlockId>,
 }
 
 impl GraphCtx {
@@ -403,6 +409,9 @@ impl GraphCtx {
             this_param,
             env_param,
             vstack: Vec::new(),
+            inline_depth: 0,
+            inline_caller_fs: None,
+            inline_return_bb: None,
         }
     }
 
@@ -428,6 +437,9 @@ impl GraphCtx {
         if !self.vstack.is_empty() {
             return None;
         }
+        if let Some(cfs) = self.inline_caller_fs {
+            return Some(cfs);
+        }
         let registers = self.state.iter().map(|&v| FsValue::Value(v)).collect();
         Some(self.b.create_frame_state(FrameState {
             function: FunctionRef::new(0),
@@ -445,7 +457,7 @@ impl GraphCtx {
         self.params.get(usize::from(idx)).copied()
     }
 
-    fn emit_blocks(
+    pub(super) fn emit_blocks(
         &mut self,
         decoded: &[DecodedInst],
         leaders: &[u32],
@@ -480,12 +492,23 @@ impl GraphCtx {
                         args: self.state.clone(),
                     });
                 } else {
-                    let accum = self.state[self.reg_count];
-                    self.b.terminate(Terminator::Return(accum));
+                    self.terminate_return();
                 }
             }
         }
         Ok(())
+    }
+
+    fn terminate_return(&mut self) {
+        let accum = self.state[self.reg_count];
+        if let Some(ret_bb) = self.inline_return_bb {
+            self.b.terminate(Terminator::Jump {
+                target: ret_bb,
+                args: vec![accum],
+            });
+        } else {
+            self.b.terminate(Terminator::Return(accum));
+        }
     }
 
     pub(super) fn c_val(&mut self, c: ConstVal) -> ValueId {
@@ -565,8 +588,7 @@ impl GraphCtx {
                 if !self.vstack.is_empty() {
                     return Err(BuildFailure::Unsupported);
                 }
-                self.b
-                    .terminate(Terminator::Return(self.state[self.reg_count]));
+                self.terminate_return();
                 return Ok(true);
             }
             Instruction::Jump { address } | Instruction::JumpLoop { address } => {
@@ -656,13 +678,13 @@ impl GraphCtx {
             }
             Instruction::CallReg {
                 dst,
+                this,
                 func,
                 args_start,
                 argument_count,
                 slot,
-                ..
             } => {
-                self.emit_call_reg(dst, func, args_start, argument_count, slot, pc)?;
+                self.emit_call_reg(dst, this, func, args_start, argument_count, slot, pc)?;
                 Ok(false)
             }
             Instruction::JumpIfNotEqual { address, lhs, rhs } => self

@@ -10,6 +10,8 @@ mod emit_mem;
 #[cfg(target_arch = "x86_64")]
 mod graph;
 #[cfg(target_arch = "x86_64")]
+mod inline;
+#[cfg(target_arch = "x86_64")]
 mod runtime;
 
 use std::ops::ControlFlow;
@@ -221,6 +223,7 @@ fn lower_mir_to_opt_code(
             global_env_len: built.global_env_len,
             osr_pc: None,
             invalidated: Box::new(Cell::new(0)),
+            stress_hits: Cell::new(0),
             dependencies: output.compiled.dependencies.into_boxed_slice(),
         },
         const_cells,

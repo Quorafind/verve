@@ -291,3 +291,135 @@ fn t2_optimizes_self_recursion_math_intrinsics_this_and_closures() {
         }
     }
 }
+
+#[test]
+fn t2_inlines_monomorphic_getters_setters_and_helpers_with_exact_deopt() {
+    let script = r#"
+        var MASK = 3;
+        function Box(v, s) {
+            this.v = v;
+            this.state = s;
+        }
+        Box.prototype.get = function () { return this.v; };
+        Box.prototype.clearBit = function () { this.state = this.state & MASK; };
+        function sq(x) { return x * x; }
+        function norm2(a, b) { return sq(a) + sq(b); }
+        function runBatch(arr, n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                const o = arr[i & 3];
+                acc += o.get() + norm2(i & 7, 3);
+                o.clearBit();
+            }
+            return acc;
+        }
+        const items = [new Box(1, 7), new Box(2, 6), new Box(3, 5), new Box(4, 15)];
+        // Warm up callees and caller in T1/T2.
+        const r1 = runBatch(items, 8);
+        const r2 = runBatch(items, 500);
+        // Trigger monomorphic GuardFunction / GuardShape deopt mid-loop with zero drift.
+        const rogue = [
+            new Box(10, 7),
+            { v: 20, state: 9, get() { return 200; }, clearBit() { this.state = 99; } },
+            new Box(30, 5),
+            new Box(40, 15),
+        ];
+        const r3 = runBatch(rogue, 8);
+        [r1, r2, r3, items[0].state, items[3].state, rogue[1].state].join("|")
+    "#;
+
+    let mut t2 = Context::default();
+    t2.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let res = t2.eval(Source::from_bytes(script)).expect("t2 inline eval");
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 inline eval");
+    assert_eq!(res, expected);
+
+    // Re-run warm pure loop and assert `runBatch` holds live T2 OptCode with inlined calls.
+    let mut warm = Context::default();
+    warm.jit_options_mut().apply_tier(TierMode::Default);
+    let warm_script = r#"
+        var MASK = 3;
+        function Box(v, s) { this.v = v; this.state = s; }
+        Box.prototype.get = function () { return this.v; };
+        Box.prototype.clearBit = function () { this.state = this.state & MASK; };
+        function sq(x) { return x * x; }
+        function norm2(a, b) { return sq(a) + sq(b); }
+        function runBatch(arr, n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                const o = arr[i & 3];
+                acc += o.get() + norm2(i & 7, 3);
+                o.clearBit();
+            }
+            return acc;
+        }
+        const items = [new Box(1, 7), new Box(2, 6), new Box(3, 5), new Box(4, 15)];
+        let total = 0;
+        for (let k = 0; k < 250; k++) total += runBatch(items, 16);
+        total
+    "#;
+    let w_t2 = warm
+        .eval(Source::from_bytes(warm_script))
+        .expect("warm t2 eval");
+    let mut warm_t0 = Context::default();
+    warm_t0.jit_options_mut().apply_tier(TierMode::T0);
+    let w_t0 = warm_t0
+        .eval(Source::from_bytes(warm_script))
+        .expect("warm t0 eval");
+    assert_eq!(w_t2, w_t0);
+
+    let f = warm
+        .global_object()
+        .get(crate::JsString::from("runBatch"), &mut warm)
+        .expect("runBatch");
+    let obj = f.as_object().expect("runBatch obj");
+    let fb = crate::object::cell::cell_function_feedback_cell(obj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+    let has_opt = fb
+        .and_then(crate::vm::feedback::FeedbackVector::optimized_code)
+        .is_some();
+    if !has_opt {
+        let of = obj
+            .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+            .expect("ordinary fn");
+        let diag = crate::vm::opt::diagnose_code_block(&warm, of.codeblock(), fb);
+        panic!("runBatch should have live inlined T2 OptCode installed; diag={diag:?}");
+    }
+}
+
+#[test]
+fn t2_deopt_stress_first_and_random_match_t0() {
+    let script = r#"
+        function add2(a, b) { return a + b; }
+        function sumUp(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += add2(i, 1);
+            return s;
+        }
+        let out = 0;
+        for (let k = 0; k < 40; k++) out += sumUp(25);
+        out
+    "#;
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 stress eval");
+
+    for stress in [
+        crate::vm::DeoptStress::First,
+        crate::vm::DeoptStress::Random {
+            seed: 42,
+            probability: 0.5,
+        },
+    ] {
+        let mut ctx = Context::default();
+        ctx.jit_options_mut().apply_tier(TierMode::T2Eager);
+        ctx.jit_options_mut().deopt_stress = stress;
+        let got = ctx
+            .eval(Source::from_bytes(script))
+            .expect("t2 stress eval");
+        assert_eq!(got, expected, "deopt stress {stress:?} mismatch");
+    }
+}

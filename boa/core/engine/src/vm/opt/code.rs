@@ -29,6 +29,7 @@ pub(crate) struct OptCode {
     pub(crate) global_env_len: Option<usize>,
     pub(crate) osr_pc: Option<u32>,
     pub(crate) invalidated: Box<Cell<u8>>,
+    pub(crate) stress_hits: Cell<u32>,
     pub(crate) dependencies: Box<[Dependency]>,
 }
 
