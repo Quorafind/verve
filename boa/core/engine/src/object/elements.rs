@@ -328,18 +328,33 @@ impl Elements {
         debug_assert!(!self.is_cow() && len > 0);
         // SAFETY: `self.0` is a live, non-forwarded `ElementsCell` while no GC runs.
         let slots = unsafe { elements_slice(self.0) };
-        let count = len as usize;
-        let first = slots[0].replace(TracedValue::hole());
-        let mut has_obj = false;
-        for i in 0..(count - 1) {
-            let moved = slots[i + 1].replace(TracedValue::hole());
-            has_obj |= moved.is_object();
-            drop(slots[i].replace(moved));
+        let count = (len as usize).min(slots.len());
+        if count == 0 {
+            return JsValue::undefined();
         }
-        if has_obj {
+        let first = slots[0].replace(TracedValue::hole());
+        if count > 1 {
+            // SAFETY: `self.0` is live, exclusively mutated (non-COW), and `1..count` lies within
+            // `capacity`. Moving `TracedValue` bit patterns preserves every external RC refcount
+            // 1:1; writing `TracedValue::hole()` into slot `count - 1` avoids double-dropping the
+            // moved-left tail element.
+            #[allow(clippy::cast_ptr_alignment)]
+            unsafe {
+                let base = self
+                    .0
+                    .as_ptr()
+                    .add(ELEMENTS_DATA_OFFSET)
+                    .cast::<TracedValue>();
+                core::ptr::copy(base.add(1), base, count - 1);
+                core::ptr::write(base.add(count - 1), TracedValue::hole());
+            }
             mark_dirty_cell(self.0);
         }
-        first.to_js_value()
+        if first.is_hole() {
+            JsValue::undefined()
+        } else {
+            first.to_js_value()
+        }
     }
 
     /// Returns `true` if at least one slot in `0..capacity` is not `HOLE`.

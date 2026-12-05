@@ -58,6 +58,12 @@ const T2_OSR_TICK_THRESHOLD: u16 = 4;
 /// Maximum T2 compilation attempts per SFI before permanently sticking to T1.
 #[cfg(target_arch = "x86_64")]
 const MAX_OPT_ATTEMPTS: u16 = 10;
+/// Extra invocations/ticks allowed for `NeedsFeedback` warmup before bailing out on permanently
+/// un-cacheable IC sites (e.g. unique-shape builtin prototypes).
+#[cfg(target_arch = "x86_64")]
+const MAX_NEEDS_FB_INVOCATIONS: u32 = T2_INVOCATION_THRESHOLD + 64;
+#[cfg(target_arch = "x86_64")]
+const MAX_NEEDS_FB_OSR_TICKS: u16 = T2_OSR_TICK_THRESHOLD + 16;
 
 /// Attempts to execute the active top JS frame in compiled T2 optimized machine code.
 ///
@@ -216,7 +222,14 @@ fn compile_and_install_t2(
     let cb = context.vm.frame().code_block.clone();
     let mut built = match graph::build_mir_from_bytecode(context, &cb, Some(fb_root.cell_ptr())) {
         Ok(b) => b,
-        Err(graph::BuildFailure::NeedsFeedback) => return None,
+        Err(graph::BuildFailure::NeedsFeedback) => {
+            if context.vm.jit_options.tier != TierMode::T2Eager
+                && FeedbackVector::invocation_count(fb_root.cell_ptr()) >= MAX_NEEDS_FB_INVOCATIONS
+            {
+                FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+            }
+            return None;
+        }
         Err(graph::BuildFailure::Unsupported) => {
             FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
             return None;
@@ -258,7 +271,12 @@ fn compile_and_install_osr(
     let mut built =
         match osr::build_osr_mir_from_bytecode(context, &cb, Some(fb_root.cell_ptr()), loop_pc) {
             Ok(b) => b,
-            Err(graph::BuildFailure::NeedsFeedback) => return None,
+            Err(graph::BuildFailure::NeedsFeedback) => {
+                if FeedbackVector::profiler_ticks(fb_root.cell_ptr()) >= MAX_NEEDS_FB_OSR_TICKS {
+                    FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+                }
+                return None;
+            }
             Err(graph::BuildFailure::Unsupported) => {
                 // Another inner loop in this function may still be OSR-eligible; only give up
                 // permanently once the per-SFI attempt budget is exhausted.

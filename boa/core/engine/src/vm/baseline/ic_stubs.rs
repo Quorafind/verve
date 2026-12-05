@@ -128,6 +128,26 @@ fn try_compile_leaf_fast_stub(stub: &CacheIrStub) -> Option<Vec<u8>> {
                 return emit_leaf_own_load(shape_field, slot_field, false);
             }
         }
+        FastStub::ProtoLoad {
+            shape_field,
+            validity_field,
+            holder_field,
+            in_object,
+            ..
+        } => {
+            let (CacheIrInstr::LoadProtoFixedSlot { slot_field, .. }
+            | CacheIrInstr::LoadProtoDynamicSlot { slot_field, .. }) = instrs[3]
+            else {
+                return None;
+            };
+            return emit_leaf_proto_load(
+                shape_field,
+                validity_field,
+                holder_field,
+                slot_field,
+                in_object,
+            );
+        }
         FastStub::ArrayLength => return emit_leaf_array_length(),
         FastStub::DenseElementLoad => return emit_leaf_dense_load(),
         _ => {}
@@ -161,6 +181,81 @@ fn emit_leaf_own_load(shape_field: u16, slot_field: u16, in_object: bool) -> Opt
     asm.jcc(Cond::Ne, miss);
 
     // Load slot index and read fixed or dynamic slot.
+    asm.mov32_rm(Gpr::Rdx, Mem::disp(Gpr::R10, slot_disp));
+    if in_object {
+        asm.mov_rm(
+            Gpr::Rax,
+            Mem::indexed(Gpr::Rcx, Gpr::Rdx, Scale::X8, INOBJECT_SLOTS_OFFSET as i32),
+        );
+    } else {
+        asm.mov_rm(Gpr::Rcx, Mem::disp(Gpr::Rcx, OBJECT_SLOTS_OFFSET as i32));
+        asm.mov_rr(Gpr::R11, Gpr::Rcx);
+        asm.shr_imm(Gpr::R11, 48);
+        asm.cmp32_ri(Gpr::R11, OBJ_TAG_HI);
+        asm.jcc(Cond::Ne, miss);
+        asm.shl_imm(Gpr::Rcx, 16);
+        asm.shr_imm(Gpr::Rcx, 16);
+        asm.mov_rm(
+            Gpr::Rax,
+            Mem::indexed(Gpr::Rcx, Gpr::Rdx, Scale::X8, SLOT_ARRAY_DATA_OFFSET as i32),
+        );
+    }
+    asm.ret();
+
+    masm.bind(miss).ok()?;
+    masm.load_imm64(Gpr::Rax, HOLE_BITS);
+    masm.asm_mut().ret();
+    masm.finish().ok()
+}
+
+fn emit_leaf_proto_load(
+    shape_field: u16,
+    validity_field: u16,
+    holder_field: u16,
+    slot_field: u16,
+    in_object: bool,
+) -> Option<Vec<u8>> {
+    let shape_disp = field_disp(shape_field, STUB_FIELD_WEAK_OFFSET)?;
+    let validity_disp = field_disp(validity_field, STUB_FIELD_WEAK_OFFSET)?;
+    let holder_disp = field_disp(holder_field, STUB_FIELD_WEAK_OFFSET)?;
+    let slot_disp = field_disp(slot_field, STUB_FIELD_SCALAR_OFFSET)?;
+    let mut masm = X64MacroAssembler::new();
+    let miss = masm.new_label();
+
+    let asm = masm.asm_mut();
+    // GuardToObject on RCX -> RCX = raw object CellPtr.
+    asm.mov_rr(Gpr::Rax, Gpr::Rcx);
+    asm.shr_imm(Gpr::Rax, 48);
+    asm.cmp32_ri(Gpr::Rax, OBJ_TAG_HI);
+    asm.jcc(Cond::Ne, miss);
+    asm.shl_imm(Gpr::Rcx, 16);
+    asm.shr_imm(Gpr::Rcx, 16);
+
+    // GuardShape against fields[shape_field].weak.
+    asm.mov_rm(Gpr::R10, Mem::disp(Gpr::R8, STUB_FIELDS_PTR_OFFSET as i32));
+    asm.mov_rm(Gpr::R11, Mem::disp(Gpr::R10, shape_disp));
+    asm.test_rr(Gpr::R11, Gpr::R11);
+    asm.jcc(Cond::E, miss);
+    asm.mov_rm(Gpr::Rax, Mem::disp(Gpr::Rcx, OBJECT_SHAPE_OFFSET as i32));
+    asm.and_ri(Gpr::Rax, -8);
+    asm.cmp_rr(Gpr::Rax, Gpr::R11);
+    asm.jcc(Cond::Ne, miss);
+
+    // GuardValidity on fields[validity_field].weak.
+    asm.mov_rm(Gpr::R11, Mem::disp(Gpr::R10, validity_disp));
+    asm.test_rr(Gpr::R11, Gpr::R11);
+    asm.jcc(Cond::E, miss);
+    asm.movzx_rm8(
+        Gpr::Rax,
+        Mem::disp(Gpr::R11, VALIDITY_CELL_VALID_OFFSET as i32),
+    );
+    asm.test32_rr(Gpr::Rax, Gpr::Rax);
+    asm.jcc(Cond::E, miss);
+
+    // Load prototype holder and read fixed or dynamic slot directly.
+    asm.mov_rm(Gpr::Rcx, Mem::disp(Gpr::R10, holder_disp));
+    asm.test_rr(Gpr::Rcx, Gpr::Rcx);
+    asm.jcc(Cond::E, miss);
     asm.mov32_rm(Gpr::Rdx, Mem::disp(Gpr::R10, slot_disp));
     if in_object {
         asm.mov_rm(

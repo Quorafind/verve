@@ -696,3 +696,84 @@ fn t1_div_mod_and_closure_self_rec_and_holey_array_compile_to_t2() {
         crate::vm::feedback::FeedbackVector::flags(lfb)
     );
 }
+
+#[test]
+fn o1_holey_shift_regexp_match_template_and_osr_retry_cap() {
+    let script = r#"
+        // 1. Holey dense array shift with strings, holes, and length decrement.
+        const a = new Array(8);
+        a[0] = "alpha";
+        a[2] = "gamma";
+        a[5] = { x: 42 };
+        const s0 = a.shift();
+        const s1 = a.shift();
+        const s2 = a.shift();
+
+        // 2. Custom prototype setter must NOT be bypassed by holey shift.
+        const proto = Object.create(Array.prototype);
+        let protoReads = 0;
+        Object.defineProperty(proto, 0, {
+            get() { protoReads++; return "fromProto"; },
+            configurable: true,
+        });
+        const custom = new Array(3);
+        Object.setPrototypeOf(custom, proto);
+        custom[2] = "tail";
+        const sc = custom.shift();
+
+        // 3. RegExp match array template preserves exact properties and descriptors.
+        const re = /(foo)(\d+)/;
+        const m = re.exec("xxfoo99yy");
+        const desc = Object.getOwnPropertyDescriptor(m, "index");
+        const keys = Object.keys(m).join(",");
+
+        // 4. Loop calling Array.prototype.push stops OSR retry spinning after attempt budget.
+        var pushLoop = function () {
+            let out = [];
+            for (let i = 0; i < 4000; i++) {
+                out.push(i);
+                if (out.length > 200) out = [];
+            }
+            return out.length;
+        };
+        const pLen = pushLoop();
+
+        [
+            s0, String(s1), s2, a.length, 0 in a, a[2].x,
+            sc, protoReads,
+            m[0], m[1], m[2], m.index, m.input, String(m.groups),
+            desc.writable, desc.enumerable, desc.configurable, keys,
+            pLen,
+        ].join("|")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o1 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o1 eval");
+    assert_eq!(got_def, expected);
+
+    let pf = def
+        .global_object()
+        .get(crate::JsString::from("pushLoop"), &mut def)
+        .expect("pushLoop");
+    let pobj = pf.as_object().expect("pushLoop obj");
+    let pfb = crate::object::cell::cell_function_feedback_cell(pobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("pushLoop fb");
+    assert_ne!(
+        crate::vm::feedback::FeedbackVector::flags(pfb) & boa_jit_abi::feedback_flags::OSR_FAILED,
+        0,
+        "pushLoop must cap OSR retries and set OSR_FAILED instead of spinning"
+    );
+
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc o1 eval");
+    assert_eq!(got_gc, expected);
+}
