@@ -289,6 +289,64 @@ const PORT_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     }),
 ];
 
+// ─── A window's messages ────────────────────────────────────────────────────────────────────
+
+/// What `window.postMessage` sends, made now in the running realm (the window posted to): a copy
+/// of `message` with `transfer` (a transfer list, or `undefined`) moved, as `structuredClone`
+/// makes it, and the `MessagePort`s that list moves with it, for the event's `ports`.
+///
+/// # Errors
+///
+/// A `DataCloneError` for what cannot be copied or moved, and what reading `transfer` threw.
+pub fn window_message(
+    message: &JsValue,
+    transfer: &JsValue,
+    context: &mut Context,
+) -> JsResult<(JsValue, Vec<JsObject>)> {
+    let list = if transfer.is_null_or_undefined() {
+        Vec::new()
+    } else {
+        crate::dom_events::iterate(transfer, context)?
+    };
+    let ports = (list.iter())
+        .filter_map(JsValue::as_object)
+        .filter(crate::dom_events::is_port)
+        .collect();
+    let list = boa_engine::object::builtins::JsArray::from_iter(list, context);
+    let copy = crate::web::structured_clone(message, &list.into(), context)?;
+    Ok((copy, ports))
+}
+
+/// Fires `message` at the running realm's window: a `MessageEvent` of the realm's own class with
+/// `data`, `origin`, `source` and `ports`, as HTML's "window post message steps" end.
+///
+/// # Errors
+///
+/// What making the event threw; a listener's error is reported, not thrown.
+pub fn fire_window_message(
+    context: &mut Context,
+    data: JsValue,
+    origin: &str,
+    source: JsValue,
+    ports: Vec<JsObject>,
+) -> JsResult<()> {
+    let class = dom(context)?.message_event.clone();
+    let ports = boa_engine::object::builtins::JsArray::from_iter(
+        ports.into_iter().map(JsValue::from),
+        context,
+    );
+    let fields = [
+        ("data", data),
+        ("origin", js_text(origin)),
+        ("source", source),
+        ("ports", ports.into()),
+    ];
+    let event = new_event_of(context, &class, "message", &fields)?;
+    let window: JsValue = context.global_object().into();
+    crate::dom_events::dispatch_value(&window, &event, context)?;
+    Ok(())
+}
+
 // ─── Ports whose other end is in another isolate ────────────────────────────────────────────
 
 /// A `MessagePort` in this realm driven by `end`: the way a page holds one half of a channel

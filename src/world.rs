@@ -58,6 +58,21 @@ pub fn current_world(context: &Context) -> WorldId {
         .map_or(MAIN_WORLD, |at| at as WorldId)
 }
 
+/// The world of the code that called the native function now running
+/// ([`Context::caller_realm`]): a frame's, when its script calls its parent window's
+/// `postMessage`. [`current_world`] when it is called from its own world.
+pub fn caller_world(context: &Context) -> WorldId {
+    let Some(worlds) = context.get_data::<Worlds>() else {
+        return MAIN_WORLD;
+    };
+    let caller = context.caller_realm();
+    let worlds = worlds.0.borrow();
+    worlds
+        .iter()
+        .position(|world| world.as_ref().is_some_and(|(realm, _)| realm == caller))
+        .map_or_else(|| current_world(context), |at| at as WorldId)
+}
+
 /// Runs `f` with `realm` as the running one, and the one that was running again after.
 pub fn in_realm<R>(context: &mut Context, realm: &Realm, f: impl FnOnce(&mut Context) -> R) -> R {
     let outer = context.enter_realm(realm.clone());

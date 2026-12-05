@@ -815,42 +815,6 @@ pub fn media_changed(context: &mut Context) -> JsResult<()> {
 
 // ─── The window's functions ─────────────────────────────────────────────────────────────────
 
-fn post_message(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let clone = context
-        .global_object()
-        .get(js_string!("structuredClone"), context)?;
-    let data = verve::call(context, &clone, &JsValue::undefined(), &[arg(args, 0)])?;
-    let origin = location_part("origin", context);
-    let deliver = closure(
-        context,
-        "message",
-        0,
-        |_, _, (data, origin): &(JsValue, JsString), cx| {
-            let global: JsValue = cx.global_object().into();
-            let event = verve::dom_events::classes(cx)?;
-            let _ = event;
-            let class = cx.global_object().get(js_string!("MessageEvent"), cx)?;
-            let Some(class) = class.as_object() else {
-                return Ok(JsValue::undefined());
-            };
-            let init = super::dictionary(
-                cx,
-                &[
-                    ("data", data.clone()),
-                    ("origin", origin.clone().into()),
-                    ("source", global.clone()),
-                ],
-            )?;
-            let message = class.construct(&[js_text("message"), init.into()], None, cx)?;
-            verve::dom_events::dispatch_value(&global, &message, cx)?;
-            Ok(JsValue::undefined())
-        },
-        (data, JsString::from(origin)),
-    );
-    verve::set_timeout(context, deliver.into(), 0., false, Vec::new());
-    Ok(JsValue::undefined())
-}
-
 const WINDOW_FUNCTIONS: &[Method] = &[
     ("matchMedia", 1, match_media),
     ("getComputedStyle", 2, |_, args, cx| {
@@ -871,7 +835,7 @@ const WINDOW_FUNCTIONS: &[Method] = &[
         super::element::scroll_to(root, args, cx, true)
     }),
     ("getSelection", 0, |_, _, cx| super::range::selection(cx)),
-    ("postMessage", 2, post_message),
+    ("postMessage", 2, super::messages::post_message),
     ("alert", 1, |_, args, cx| {
         let message = opt_string(args, 0, cx)?.unwrap_or_default();
         shared(cx)
@@ -983,9 +947,14 @@ const WINDOW_ACCESSORS: &[Accessor] = &[
     ("screenY", Some(|_, _, _| Ok(0.into())), None),
     ("screenLeft", Some(|_, _, _| Ok(0.into())), None),
     ("screenTop", Some(|_, _, _| Ok(0.into())), None),
+    // The origin of the window's document: a frame's `about:srcdoc` has its parent's, a
+    // sandboxed frame's is opaque.
     (
         "origin",
-        Some(|_, _, cx| Ok(js_text(&location_part("origin", cx)))),
+        Some(|_, _, cx| {
+            let doc = super::frames::window_document(cx);
+            Ok(js_text(&shared(cx).borrow().document_origin(doc)))
+        }),
         None,
     ),
 ];

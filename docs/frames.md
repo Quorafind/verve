@@ -1,8 +1,8 @@
 # Frames: a realm per frame, and the origin boundary
 
-Status: 2026-12-05. Frames load their documents since 21d1a569a; steps 1 to 3 below are done
-(`crates/verve-dom/src/bind/frames.rs`, `crates/verve-dom/src/load/frame_parse.rs`), the rest is
-design.
+Status: 2026-12-05. Frames load their documents since 21d1a569a; steps 1 to 4 below are done
+(`crates/verve-dom/src/bind/frames.rs`, `crates/verve-dom/src/load/frame_parse.rs`,
+`crates/verve-dom/src/bind/messages.rs`), the rest is design.
 
 ## Where we are
 
@@ -106,7 +106,17 @@ show no loss.
    listener can hear them. In a page that does not load (no loader, no page handed over), a frame's
    document is read whole at once and its scripts do not run, as before. A frame's import map is
    ignored: the page keeps one, the window's.
-4. `postMessage` across windows with `origin` and `source`.
+4. `postMessage` across windows with `origin` and `source`. Done: the window posted to is the
+   realm whose method was called, the poster the realm that called it (`Context::caller_realm`).
+   Both overloads (`targetOrigin, transfer` and an options dictionary); `/` is the poster's
+   origin; a `targetOrigin` that is no address throws `SyntaxError`. The message is copied at once
+   in the realm it goes to (`verve::messaging::window_message`, ports moved as themselves) and heard
+   there as a task; `origin` is the poster's document's (its parent's for `about:srcdoc`, `null`
+   when sandboxed, `file://` for local pages as Chromium writes it), `source` the poster's window
+   as the receiver sees it: the same object as its `contentWindow`, `parent` or `window`. A
+   message meant for another origin is dropped when it arrives, and the console names both
+   origins. A frame of another origin is still the stand-in window until step 5; its `postMessage`
+   forwards to the frame's realm. `self.origin` is the document's origin now (not its URL's).
 5. The cross-origin `WindowProxy` and `Location`, with their `SecurityError`.
 6. `X-Frame-Options` and `frame-ancestors`, with a document that says why.
 7. Electron: `webSecurity: false`, frames in `webFrameMain`.

@@ -110,3 +110,39 @@ fn a_sandboxed_frame_runs_no_script_and_without_allow_same_origin_is_out_of_reac
     let probe = "const f = document.createElement('iframe');          f.setAttribute('sandbox', 'allow-same-origin'); document.body.appendChild(f);          const d = f.contentDocument;          d.body.innerHTML = '<b id=b onclick=\"top.ran = 1\">x</b>';          const s = d.createElement('script'); s.textContent = 'top.ran = 2'; d.body.appendChild(s);          d.getElementById('b').click();          const g = document.createElement('iframe'); g.setAttribute('sandbox', 'allow-scripts');          document.body.appendChild(g);          [typeof ran, d.getElementById('b').onclick, g.contentDocument, g.contentWindow !== null].join()";
     assert_eq!(steps(&[probe])[0], "undefined,,,true");
 }
+
+#[test]
+fn a_message_says_who_posted_it_and_is_heard_in_the_window_posted_to() {
+    let answers = steps(&[
+        &format!(
+            "{FRAME} var w = f.contentWindow; var got = []; \
+             addEventListener('message', e => got.push(['top', e.data.n, e.origin, \
+                 e.source === w, e.ports.length].join(':'))); \
+             w.eval(\"addEventListener('message', e => {{ top.got.push(['frame', e.data.n, e.origin, \
+                 e.source === parent, e.data instanceof Object].join(':')); \
+                 parent.postMessage({{n: 2}}, '*'); }})\"); \
+             w.postMessage({{n: 1}}, '/'); [w.origin, origin].join()"
+        ),
+        "got.join(' ')",
+    ]);
+    assert_eq!(
+        answers,
+        [
+            "http://page,http://page",
+            "frame:1:http://page:true:true top:2:http://page:true:0"
+        ]
+    );
+}
+
+#[test]
+fn a_message_for_another_origin_is_dropped_and_a_bad_target_origin_throws() {
+    let answers = steps(&[
+        "var r = []; try { postMessage(1, 'nope') } catch (e) { r.push(e.name) } \
+         addEventListener('message', e => r.push(e.data + ':' + e.ports.length)); \
+         const ch = new MessageChannel(); \
+         postMessage('a', 'http://other'); postMessage('b', {targetOrigin: 'http://page/x'}); \
+         postMessage('c'); postMessage('d', '*', [ch.port1]); r.join()",
+        "r.join()",
+    ]);
+    assert_eq!(answers, ["SyntaxError", "SyntaxError,b:0,c:0,d:1"]);
+}

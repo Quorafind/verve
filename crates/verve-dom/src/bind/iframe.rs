@@ -283,6 +283,9 @@ fn window_for_document(doc: NodeId, context: &mut Context) -> JsResult<JsObject>
         }
     }
 
+    // A frame of another origin is reached by what is posted to it.
+    let post = super::messages::forwarder(context, doc);
+    win.set(js_string!("postMessage"), post, false, context)?;
     define_metrics(&win, context)?;
     shared(context)
         .borrow_mut()
