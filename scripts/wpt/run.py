@@ -259,7 +259,9 @@ def main():
     parser.add_argument("--wpt", required=True, help="the web-platform-tests checkout")
     parser.add_argument("--runner", required=True, help="the verve-wpt binary")
     parser.add_argument("--out", required=True, help="directory for results")
-    parser.add_argument("--base", default="http://127.0.0.1:8000", help="where wpt serve answers")
+    parser.add_argument(
+        "--base", default="http://web-platform.test:8000", help="where wpt serve answers"
+    )
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--limit", type=int, default=0, help="run only the first N tests")
     parser.add_argument("--summarise-only", action="store_true")

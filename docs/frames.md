@@ -88,10 +88,10 @@ viewport sizes, the selection, and the session history (a frame's navigations ad
 Left from the steps below: the initial `about:blank` window reused for the first same-origin
 document (step 5); code still running in a discarded frame's realm taken for the top window's
 (step 5); `Content-Security-Policy-Report-Only`, violation reports and `securitypolicyviolation`
-(step 6); preloads and `ipcRenderer` in frames (`nodeIntegrationInSubFrames`, step 7). The
-web-platform-tests that frame another origin need hosts that resolve: `wpt serve` with
-`browser_host` `web-platform.test` and a host resolver in `verve-wpt` that sends its names to
-`127.0.0.1`.
+(step 6); preloads and `ipcRenderer` in frames (`nodeIntegrationInSubFrames`, step 7). Found
+once the tests of other origins ran: `document.domain` is not implemented (Chromium ignores its
+setter by default since 115, so the tests that rely on it fail there too), and a module script of
+another origin runs without a CORS check (`module/crossorigin.html`).
 
 ## Order of work
 
@@ -173,9 +173,11 @@ show no loss.
    says what Chromium says. The embedder names origins that may be framed whatever they answer
    (`Options::framing_allowed`; Electron's session gets it in step 7). The network path keeps the
    two headers for it. Not done: `Content-Security-Policy-Report-Only`, violation reports and the
-   `securitypolicyviolation` event. The web-platform-tests that frame another origin do not run
-   here (`wpt serve` on `127.0.0.1` names hosts like `www.127.0.0.1`, which no URL parser
-   accepts), so the unit tests in `crates/verve-dom/tests/frames.rs` cover those cases.
+   `securitypolicyviolation` event. The web-platform-tests that frame another origin run since
+   `wpt serve` names its origins `web-platform.test`, `www1.web-platform.test`, … and
+   `not-web-platform.test`, which `verve-wpt` resolves to `127.0.0.1` itself (`verve::map_host`):
+   the framing set went from 90 to 184 of 192 subtests. The unit tests in
+   `crates/verve-dom/tests/frames.rs` cover the same cases.
 7. Electron: `webSecurity: false`, frames in `webFrameMain`. Done, as Electron 39.8.10 does it
    (probes in `E:/verve-test/frames-probe`):
    - `webPreferences.webSecurity: false` turns `Options::web_security` off: every document of the

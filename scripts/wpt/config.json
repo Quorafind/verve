@@ -1,5 +1,5 @@
 {
-  "browser_host": "127.0.0.1",
+  "browser_host": "web-platform.test",
   "server_host": "127.0.0.1",
   "check_subdomains": false,
   "bind_address": true
