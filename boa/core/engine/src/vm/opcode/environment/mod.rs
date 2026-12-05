@@ -127,7 +127,7 @@ impl SuperCall {
             .vm
             .stack
             .calling_convention_get_function(argument_count.into())
-            .clone();
+            .to_js_value();
 
         let Some(super_constructor) = super_constructor.as_constructor() else {
             return Err(JsNativeError::typ()
@@ -268,9 +268,12 @@ impl SuperCallDerived {
 
         context.vm.stack.push(JsValue::undefined());
         context.vm.stack.push(super_constructor.clone());
-        for argument in Vec::from(context.vm.stack.get_arguments(context.vm.frame())) {
-            context.vm.stack.push(argument.clone());
-        }
+        let args = context
+            .vm
+            .stack
+            .get_arguments_raw(context.vm.frame())
+            .to_vec();
+        context.vm.stack.extend_from_vec(args);
         context.vm.stack.push(new_target);
 
         super_constructor

@@ -20,10 +20,12 @@ impl StrictEq {
         (dst, lhs, rhs): (RegisterOperand, RegisterOperand, RegisterOperand),
         context: &mut Context,
     ) {
-        let lhs = context.vm.get_register(lhs.into());
-        let rhs = context.vm.get_register(rhs.into());
+        let lhs = context.vm.get_register_slot(lhs.into());
+        let rhs = context.vm.get_register_slot(rhs.into());
         let value = lhs.strict_equals(rhs);
-        context.vm.set_register(dst.into(), value.into());
+        context
+            .vm
+            .set_register_raw(dst.into(), crate::heap::TracedValue::from_bool(value));
     }
 }
 
@@ -46,10 +48,12 @@ impl StrictNotEq {
         (dst, lhs, rhs): (RegisterOperand, RegisterOperand, RegisterOperand),
         context: &mut Context,
     ) {
-        let lhs = context.vm.get_register(lhs.into());
-        let rhs = context.vm.get_register(rhs.into());
+        let lhs = context.vm.get_register_slot(lhs.into());
+        let rhs = context.vm.get_register_slot(rhs.into());
         let value = !lhs.strict_equals(rhs);
-        context.vm.set_register(dst.into(), value.into());
+        context
+            .vm
+            .set_register_raw(dst.into(), crate::heap::TracedValue::from_bool(value));
     }
 }
 

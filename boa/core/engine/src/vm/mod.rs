@@ -33,6 +33,7 @@ pub(crate) use {
         ObjectLiteralSite, create_function_object, create_function_object_fast,
     },
     completion_record::CompletionRecord,
+    frame::JsStack,
     inline_cache::InlineCache,
     sfi::SharedFunctionInfo,
 };
@@ -48,6 +49,7 @@ pub(crate) use code_block::GlobalFunctionBinding;
 mod call_frame;
 mod code_block;
 mod completion_record;
+pub(crate) mod frame;
 mod inline_cache;
 pub(crate) mod options;
 mod runtime_limits;
@@ -79,9 +81,9 @@ pub struct Vm {
     /// present at position 0 so the stack is never empty.
     pub(crate) frames: Vec<CallFrame>,
 
-    pub(crate) stack: Stack,
+    pub(crate) stack: JsStack,
 
-    pub(crate) return_value: JsValue,
+    pub(crate) return_value: crate::heap::TracedValue,
 
     /// When an error is thrown, the pending exception is set.
     ///
@@ -179,292 +181,6 @@ impl std::ops::Deref for PoppedArguments {
     }
 }
 
-/// The stack holds the [`JsValue`]s for the calling convention and registers.
-///
-/// The stack is persistent across frames.
-/// It's addressing is relative to the frame pointer (`fp`) in each [`CallFrame`].
-///
-/// The stack stores the following elements:
-/// - The function prologue
-///   - The `this` value of the function
-///   - The function object itself
-/// - The arguments of the function
-/// - The register file for the frame
-/// - Some manually pushed values like the return value of a function.
-///
-/// ```text
-///  Stack: | this | func | arg1 | ... | argN | reg0 | reg1 | ... | regK |
-///           ▲                                  ▲
-///           └─ fp                              └─ rp
-/// ```
-#[derive(Clone, Debug)]
-pub(crate) struct Stack {
-    stack: Vec<JsValue>,
-}
-
-impl Stack {
-    /// Creates a new stack with the given capacity.
-    fn new(capacity: usize) -> Self {
-        Self {
-            stack: Vec::with_capacity(capacity),
-        }
-    }
-
-    /// Get a register value by index, relative to the given frame's `rp`.
-    pub(crate) fn get_register(&self, frame: &CallFrame, index: usize) -> Option<&JsValue> {
-        self.stack.get(frame.rp as usize + index)
-    }
-
-    /// Set a register value by index, relative to the given frame's `rp`.
-    pub(crate) fn set_register(&mut self, frame: &CallFrame, index: usize, value: JsValue) {
-        self.stack[frame.rp as usize + index] = value;
-    }
-
-    /// Truncate the stack to the given frame.
-    pub(crate) fn truncate_to_frame(&mut self, frame: &CallFrame) {
-        self.stack.truncate(frame.frame_pointer());
-    }
-
-    /// Split the stack at the given frame.
-    pub(crate) fn split_off_frame(&mut self, frame: &CallFrame) -> Self {
-        let frame_pointer = frame.frame_pointer();
-        Self {
-            stack: self.stack.split_off(frame_pointer),
-        }
-    }
-
-    /// Get the `this` value of the given frame.
-    pub(crate) fn get_this(&self, frame: &CallFrame) -> JsValue {
-        self.stack[frame.this_index()].clone()
-    }
-
-    /// Set the `this` value of the given frame.
-    pub(crate) fn set_this(&mut self, frame: &CallFrame, this: JsValue) {
-        self.stack[frame.this_index()] = this;
-    }
-
-    /// Get the function object of the given frame.
-    pub(crate) fn get_function(&self, frame: &CallFrame) -> Option<JsObject> {
-        if let Some(object) = self.stack[frame.function_index()].as_object() {
-            return Some(object.clone());
-        }
-        None
-    }
-
-    /// Get the function arguments of the given frame.
-    pub(crate) fn get_arguments(&self, frame: &CallFrame) -> &[JsValue] {
-        &self.stack[frame.arguments_range()]
-    }
-
-    /// Get a single function argument of the given frame by index.
-    pub(crate) fn get_argument(&self, frame: &CallFrame, index: usize) -> Option<&JsValue> {
-        self.get_arguments(frame).get(index)
-    }
-
-    /// Get the rest arguments of the given frame.
-    pub(crate) fn pop_rest_arguments(&mut self, frame: &CallFrame) -> Option<Vec<JsValue>> {
-        let argument_count = frame.argument_count as usize;
-        let param_count = frame.code_block().parameter_length as usize;
-        if argument_count < param_count {
-            return None;
-        }
-        let args_start = frame.fp as usize + CallFrame::FUNCTION_PROLOGUE as usize;
-        let args_end = args_start + argument_count;
-        let rest_count = argument_count - param_count + 1;
-
-        Some(
-            self.stack
-                .drain((args_end - rest_count)..args_end)
-                .collect(),
-        )
-    }
-
-    /// Push a value on the stack.
-    pub(crate) fn push<T>(&mut self, value: T)
-    where
-        T: Into<JsValue>,
-    {
-        self.stack.push(value.into());
-    }
-
-    /// Pop a value off the stack.
-    ///
-    /// # Panics
-    ///
-    /// If there is nothing to pop, then this will panic.
-    #[track_caller]
-    pub(crate) fn pop(&mut self) -> JsValue {
-        self.stack.pop().expect("stack was empty")
-    }
-
-    /// Pop the function arguments according to the calling convention.
-    /// This will pop the last `argument_count` values from the stack.
-    ///
-    /// A few arguments are kept inline, without allocating: native functions are called with
-    /// them on every call.
-    pub(crate) fn calling_convention_pop_arguments(
-        &mut self,
-        argument_count: usize,
-    ) -> PoppedArguments {
-        let index = self.stack.len() - argument_count;
-        if argument_count <= PoppedArguments::INLINE {
-            PoppedArguments::Inline(self.stack.drain(index..).collect())
-        } else {
-            PoppedArguments::Heap(self.stack.split_off(index))
-        }
-    }
-
-    /// Push the function arguments according to the calling convention.
-    /// This will push the given values onto the stack.
-    pub(crate) fn calling_convention_push_arguments(&mut self, values: &[JsValue]) {
-        self.stack.extend_from_slice(values);
-    }
-
-    /// The value `n` places below the top of the stack (0 is the top).
-    pub(crate) fn nth_from_top(&self, n: usize) -> Option<&JsValue> {
-        self.stack
-            .len()
-            .checked_sub(n + 1)
-            .and_then(|i| self.stack.get(i))
-    }
-
-    /// Get the function object at the top of the stack according to the calling convention.
-    #[track_caller]
-    pub(crate) fn calling_convention_get_function(&self, argument_count: usize) -> &JsValue {
-        let index = self.stack.len() - 1 - argument_count;
-        self.stack
-            .get(index)
-            .expect("invalid calling convention function index")
-    }
-
-    /// Set the function object value at the top of the stack according to the calling convention.
-    #[track_caller]
-    pub(crate) fn calling_convention_set_function(
-        &mut self,
-        argument_count: usize,
-        function: JsValue,
-    ) {
-        let index = self.stack.len() - 1 - argument_count;
-        self.stack[index] = function;
-    }
-
-    /// Set the `this` value at the top of the stack according to the calling convention.
-    #[track_caller]
-    pub(crate) fn calling_convention_set_this(&mut self, argument_count: usize, function: JsValue) {
-        let index = self.stack.len() - 2 - argument_count;
-        self.stack[index] = function;
-    }
-
-    /// Insert the function arguments at the top of the stack according to the calling convention.
-    /// This will insert the given values at the position of the function arguments.
-    pub(crate) fn calling_convention_insert_arguments(
-        &mut self,
-        existing_argument_count: usize,
-        arguments: &[JsValue],
-    ) {
-        let index = self.stack.len() - existing_argument_count;
-        self.stack.splice(index..index, arguments.iter().cloned());
-    }
-
-    #[cfg(feature = "trace")]
-    const MAX_VALUE_LEN: usize = 18;
-    #[cfg(feature = "trace")]
-    const MAX_STACK_WIDTH: usize = 68;
-
-    #[cfg(feature = "trace")]
-    fn raw_value(value: &JsValue) -> String {
-        match value {
-            v if v.is_callable() => "func".to_string(),
-            v if v.is_object() => "obj".to_string(),
-            v if v.is_undefined() => "und".to_string(),
-            v if v.is_null() => "null".to_string(),
-            v => v.display().to_string(),
-        }
-    }
-
-    #[cfg(feature = "trace")]
-    fn truncate_display(val: &str) -> String {
-        if val.len() <= Self::MAX_VALUE_LEN {
-            return val.to_string();
-        }
-        let mut end = Self::MAX_VALUE_LEN - 2;
-        while !val.is_char_boundary(end) && end > 0 {
-            end -= 1;
-        }
-        format!("{}..", &val[..end])
-    }
-
-    #[cfg(feature = "trace")]
-    fn display_trace(&self, frame: &CallFrame, frame_count: usize) -> String {
-        let total = self.stack.len();
-        if total == 0 {
-            return "[ <empty> ]".to_string();
-        }
-
-        let mut groups: Vec<(String, usize, Option<usize>)> = Vec::new();
-        let mut force_truncate = false;
-
-        // Lazily group values to avoid eagerly evaluating `raw_value` for the entire stack.
-        for (idx, v) in self.stack.iter().enumerate().rev() {
-            let is_frame = frame.frame_pointer() == idx;
-            let raw = Self::raw_value(v);
-
-            if !is_frame
-                && let Some(last) = groups.last_mut()
-                && last.0 == raw
-                && last.2.is_none()
-            {
-                last.1 += 1;
-            } else {
-                let marker = if is_frame { Some(frame_count) } else { None };
-                groups.push((raw, 1, marker));
-
-                // If groups is large enough to mathematically guarantee overflowing the display width,
-                // we can stop evaluating to save instruction budget / time.
-                if groups.len() > Self::MAX_STACK_WIDTH / 2 {
-                    force_truncate = true;
-                    break;
-                }
-            }
-        }
-
-        let mut string = String::from("[ ");
-        let mut truncated = force_truncate;
-        let suffix = format!(".. ({total} total) ]");
-
-        for (i, (val, count, marker)) in groups.iter().enumerate() {
-            let display_val = Self::truncate_display(val);
-            let part = if *count > 1 {
-                format!("{display_val} (x{count})")
-            } else {
-                display_val
-            };
-
-            let separator = if let Some(fc) = marker {
-                format!(" |{fc}|")
-            } else if i + 1 < groups.len() {
-                ",".to_string()
-            } else {
-                String::new()
-            };
-
-            let addition = format!("{part}{separator} ");
-            if string.len() + addition.len() + suffix.len() > Self::MAX_STACK_WIDTH {
-                truncated = true;
-                break;
-            }
-            string.push_str(&addition);
-        }
-
-        if truncated {
-            string.push_str(&suffix);
-        } else {
-            string.push(']');
-        }
-        string
-    }
-}
-
 /// Active runnable in the current vm context.
 #[derive(Debug, Clone, Trace)]
 pub enum ActiveRunnable {
@@ -526,8 +242,8 @@ impl Vm {
         ));
         Self {
             frames,
-            stack: Stack::new(1024),
-            return_value: JsValue::undefined(),
+            stack: JsStack::new(),
+            return_value: crate::heap::TracedValue::undefined(),
             pending_exception: None,
             runtime_limits: RuntimeLimits::default(),
             requests: None,
@@ -550,53 +266,43 @@ impl Vm {
 
     #[track_caller]
     #[inline]
-    pub(crate) fn set_register(&mut self, index: usize, value: JsValue) {
+    pub(crate) fn set_register_raw(&mut self, index: usize, value: crate::heap::TracedValue) {
         let rp = self.frame().rp as usize;
-        debug_assert!(
-            rp + index < self.stack.stack.len(),
-            "register index out of bounds: rp {rp}, index {index}, stack len {}",
-            self.stack.stack.len()
-        );
-        // SAFETY: Register indices are determined by the bytecode compiler and are
-        // guaranteed to be within the register bounds for well-formed bytecode. The
-        // debug_assert above catches any compiler bugs during development.
-        unsafe {
-            *self.stack.stack.get_unchecked_mut(rp + index) = value;
-        }
+        self.stack.set_slot(rp + index, value);
     }
 
     #[track_caller]
     #[inline]
-    pub(crate) fn get_register(&self, index: usize) -> &JsValue {
+    pub(crate) fn set_register(&mut self, index: usize, value: JsValue) {
+        self.set_register_raw(index, crate::heap::TracedValue::from_js_value(value));
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(crate) fn get_register_slot(&self, index: usize) -> &crate::heap::TracedValue {
         let rp = self.frame().rp as usize;
-        debug_assert!(
-            rp + index < self.stack.stack.len(),
-            "register index out of bounds: rp {rp}, index {index}, stack len {}",
-            self.stack.stack.len()
-        );
-        // SAFETY: Register indices are determined by the bytecode compiler and are
-        // guaranteed to be within the register bounds for well-formed bytecode. The
-        // debug_assert above catches any compiler bugs during development.
-        unsafe { self.stack.stack.get_unchecked(rp + index) }
+        self.stack.get_slot(rp + index)
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(crate) fn get_register(&self, index: usize) -> JsValue {
+        self.get_register_slot(index).to_js_value()
+    }
+
+    /// Takes the raw [`TracedValue`] from a register, replacing it with `undefined`.
+    #[track_caller]
+    #[inline]
+    pub(crate) fn take_register_raw(&mut self, index: usize) -> crate::heap::TracedValue {
+        let rp = self.frame().rp as usize;
+        self.stack.take_slot(rp + index)
     }
 
     /// Takes the value from a register, replacing it with `undefined`.
-    ///
-    /// Use this instead of `get_register().clone()` when the register value is
-    /// consumed and won't be read again, to avoid unnecessary Gc refcount increments.
     #[track_caller]
     #[inline]
     pub(crate) fn take_register(&mut self, index: usize) -> JsValue {
-        let rp = self.frame().rp as usize;
-        debug_assert!(
-            rp + index < self.stack.stack.len(),
-            "register index out of bounds: rp {rp}, index {index}, stack len {}",
-            self.stack.stack.len()
-        );
-        // SAFETY: Register indices are determined by the bytecode compiler and are
-        // guaranteed to be within the register bounds for well-formed bytecode. The
-        // debug_assert above catches any compiler bugs during development.
-        unsafe { std::mem::take(self.stack.stack.get_unchecked_mut(rp + index)) }
+        self.take_register_raw(index).into_js_value()
     }
 
     /// Set the promise capability for the current frame.
@@ -617,12 +323,18 @@ impl Vm {
         }
 
         let rp = self.frame().rp as usize;
-        self.stack.stack[rp + CallFrame::PROMISE_CAPABILITY_PROMISE_REGISTER_INDEX] =
-            promise_capability.promise.into();
-        self.stack.stack[rp + CallFrame::PROMISE_CAPABILITY_RESOLVE_REGISTER_INDEX] =
-            promise_capability.functions.resolve.into();
-        self.stack.stack[rp + CallFrame::PROMISE_CAPABILITY_REJECT_REGISTER_INDEX] =
-            promise_capability.functions.reject.into();
+        self.stack.set_slot(
+            rp + CallFrame::PROMISE_CAPABILITY_PROMISE_REGISTER_INDEX,
+            crate::heap::TracedValue::from_js_value(promise_capability.promise.into()),
+        );
+        self.stack.set_slot(
+            rp + CallFrame::PROMISE_CAPABILITY_RESOLVE_REGISTER_INDEX,
+            crate::heap::TracedValue::from_js_value(promise_capability.functions.resolve.into()),
+        );
+        self.stack.set_slot(
+            rp + CallFrame::PROMISE_CAPABILITY_REJECT_REGISTER_INDEX,
+            crate::heap::TracedValue::from_js_value(promise_capability.functions.reject.into()),
+        );
 
         Ok(())
     }
@@ -641,22 +353,19 @@ impl Vm {
         let rp = self.frame().rp as usize;
         let promise = self
             .stack
-            .stack
-            .get(rp + CallFrame::PROMISE_CAPABILITY_PROMISE_REGISTER_INDEX)
-            .and_then(JsValue::as_object)
+            .get_slot_checked(rp + CallFrame::PROMISE_CAPABILITY_PROMISE_REGISTER_INDEX)
+            .and_then(crate::heap::TracedValue::as_object)
             .js_expect("registers must have a promise capability")?;
         let resolve = self
             .stack
-            .stack
-            .get(rp + CallFrame::PROMISE_CAPABILITY_RESOLVE_REGISTER_INDEX)
-            .and_then(JsValue::as_object)
+            .get_slot_checked(rp + CallFrame::PROMISE_CAPABILITY_RESOLVE_REGISTER_INDEX)
+            .and_then(crate::heap::TracedValue::as_object)
             .and_then(JsFunction::from_object)
             .js_expect("registers must have a resolve function")?;
         let reject = self
             .stack
-            .stack
-            .get(rp + CallFrame::PROMISE_CAPABILITY_REJECT_REGISTER_INDEX)
-            .and_then(JsValue::as_object)
+            .get_slot_checked(rp + CallFrame::PROMISE_CAPABILITY_REJECT_REGISTER_INDEX)
+            .and_then(crate::heap::TracedValue::as_object)
             .and_then(JsFunction::from_object)
             .js_expect("registers must have a reject function")?;
 
@@ -675,8 +384,7 @@ impl Vm {
 
         let rp = self.frame().rp as usize;
         self.stack
-            .stack
-            .get(rp + CallFrame::ASYNC_GENERATOR_OBJECT_REGISTER_INDEX)
+            .get_slot_checked(rp + CallFrame::ASYNC_GENERATOR_OBJECT_REGISTER_INDEX)
             .expect("registers must have an async generator object")
             .as_object()
     }
@@ -720,21 +428,18 @@ impl Vm {
 
     pub(crate) fn push_frame(&mut self, mut frame: CallFrame) {
         // Each function call starts with an implicit `undefined` return value.
-        self.return_value = JsValue::undefined();
+        self.return_value.clear();
 
         // NOTE: We need to check if we already pushed the registers,
         //       since generator-like functions push the same call
         //       frame with pre-built stack and registers (fp and rp already set).
         if !frame.registers_already_pushed() {
-            let current_stack_length = self.stack.stack.len() as u32;
+            let current_stack_length = self.stack.len() as u32;
             frame.fp = current_stack_length - frame.argument_count - CallFrame::FUNCTION_PROLOGUE;
 
             let register_count = frame.code_block.register_count as usize;
-            frame.rp = self.stack.stack.len() as u32;
-            // `undefined` owns nothing: made in place, rather than cloned as `resize` would.
-            self.stack
-                .stack
-                .extend(std::iter::repeat_with(JsValue::undefined).take(register_count));
+            frame.rp = current_stack_length;
+            self.stack.extend_undefined(register_count);
         }
 
         // Keep carrying the last active runnable in case the current callframe
@@ -797,16 +502,34 @@ impl Vm {
         true
     }
 
-    pub(crate) fn get_return_value(&self) -> JsValue {
+    #[inline]
+    pub(crate) fn get_return_value_raw(&self) -> crate::heap::TracedValue {
         self.return_value.clone()
     }
 
-    pub(crate) fn set_return_value(&mut self, value: JsValue) {
-        self.return_value = value;
+    #[inline]
+    pub(crate) fn set_return_value_raw(&mut self, value: crate::heap::TracedValue) {
+        drop(self.return_value.replace(value));
     }
 
+    #[inline]
+    pub(crate) fn take_return_value_raw(&mut self) -> crate::heap::TracedValue {
+        self.return_value.take()
+    }
+
+    #[inline]
+    pub(crate) fn get_return_value(&self) -> JsValue {
+        self.return_value.to_js_value()
+    }
+
+    #[inline]
+    pub(crate) fn set_return_value(&mut self, value: JsValue) {
+        self.set_return_value_raw(crate::heap::TracedValue::from_js_value(value));
+    }
+
+    #[inline]
     pub(crate) fn take_return_value(&mut self) -> JsValue {
-        std::mem::take(&mut self.return_value)
+        self.take_return_value_raw().into_js_value()
     }
 }
 #[allow(clippy::print_stdout)]
@@ -1000,23 +723,23 @@ impl Context {
         let frame = self.vm.frames.last().expect("frame must exist");
         self.vm.stack.truncate_to_frame(frame);
 
-        let result = self.vm.take_return_value();
+        let result = self.vm.take_return_value_raw();
         if exit_early {
-            return ControlFlow::Break(CompletionRecord::Return(result));
+            return ControlFlow::Break(CompletionRecord::Return(result.into_js_value()));
         }
 
-        self.vm.stack.push(result);
+        self.vm.stack.push_raw(result);
         self.vm.pop_frame().expect("frame must exist");
         ControlFlow::Continue(())
     }
 
     fn handle_yield(&mut self) -> ControlFlow<CompletionRecord> {
-        let result = self.vm.take_return_value();
+        let result = self.vm.take_return_value_raw();
         if self.vm.frame().exit_early() {
-            return ControlFlow::Break(CompletionRecord::Normal(result));
+            return ControlFlow::Break(CompletionRecord::Normal(result.into_js_value()));
         }
 
-        self.vm.stack.push(result);
+        self.vm.stack.push_raw(result);
         self.vm.pop_frame().expect("frame must exist");
         ControlFlow::Continue(())
     }
@@ -1227,8 +950,11 @@ impl Context {
         {
             return true;
         }
-        // Must throw if the stack size exceeds the defined maximum length.
-        if self.vm.runtime_limits.stack_size_limit() <= self.vm.stack.stack.len() {
+        // Must throw if the stack size exceeds the configured limit or approaches the reserved guard.
+        let stack_len = self.vm.stack.len();
+        if self.vm.runtime_limits.stack_size_limit() <= stack_len
+            || self.vm.stack.soft_limit_slots() <= stack_len
+        {
             return true;
         }
 

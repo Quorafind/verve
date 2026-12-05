@@ -100,8 +100,8 @@ fn get_by_value<const PUSH_KEY: bool>(
     ),
     context: &mut Context,
 ) -> JsResult<()> {
-    let key_value = context.vm.get_register(key.into()).clone();
-    let base = context.vm.get_register(object.into()).clone();
+    let key_value = context.vm.get_register(key.into());
+    let base = context.vm.get_register(object.into());
     if base.is_null_or_undefined() {
         return Err(nullish_base_error(&base, Some(&key_value), false));
     }
@@ -185,7 +185,7 @@ impl GetLengthProperty {
         (dst, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.vm.get_register(object.into()).clone();
+        let object = context.vm.get_register(object.into());
         get_by_name::<true>((dst, &object, &object, index), context)
     }
 }
@@ -209,7 +209,7 @@ impl GetPropertyByName {
         (dst, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.vm.get_register(object.into()).clone();
+        let object = context.vm.get_register(object.into());
         get_by_name::<false>((dst, &object, &object, index), context)
     }
 }
@@ -238,8 +238,8 @@ impl GetPropertyByNameWithThis {
         ),
         context: &mut Context,
     ) -> JsResult<()> {
-        let receiver = context.vm.get_register(receiver.into()).clone();
-        let object = context.vm.get_register(value.into()).clone();
+        let receiver = context.vm.get_register(receiver.into());
+        let object = context.vm.get_register(value.into());
         get_by_name::<false>((dst, &object, &receiver, index), context)
     }
 }

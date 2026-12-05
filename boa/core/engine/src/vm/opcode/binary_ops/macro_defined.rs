@@ -22,16 +22,14 @@ macro_rules! implement_bin_ops {
                 let rhs = context.vm.get_register(rhs.into());
 
                 $(
-                // Fast path: try numeric operation without cloning.
-                if let Some(value) = JsValue::$fast_fn(lhs, rhs) {
+                // Fast path: try numeric operation without full coercion.
+                if let Some(value) = JsValue::$fast_fn(&lhs, &rhs) {
                     context.vm.set_register(dst.into(), value.into());
                     return Ok(());
                 }
                 )?
 
-                // Slow path: clone and use full method with type coercion.
-                let lhs = lhs.clone();
-                let rhs = rhs.clone();
+                // Slow path: full method with type coercion.
                 let value = lhs.$op(&rhs, context)?;
                 context.vm.set_register(dst.into(), value.into());
                 Ok(())

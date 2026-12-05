@@ -21,7 +21,7 @@ impl CreateMappedArgumentsObject {
             .get_function(context.vm.frame())
             .expect("there should be a function object");
         let code = frame.code_block().clone();
-        let args = context.vm.stack.get_arguments(context.vm.frame());
+        let args = context.vm.stack.get_arguments_vec(context.vm.frame());
         let env = {
             let frame = context.vm.frame();
             frame
@@ -33,7 +33,7 @@ impl CreateMappedArgumentsObject {
         let arguments = MappedArguments::new(
             &function_object,
             &code.mapped_arguments_binding_indices,
-            args,
+            &args,
             &env,
             context.vm.realm(),
             &mut context.heap,
@@ -58,7 +58,7 @@ pub(crate) struct CreateUnmappedArgumentsObject;
 impl CreateUnmappedArgumentsObject {
     #[inline(always)]
     pub(super) fn operation(dst: RegisterOperand, context: &mut Context) {
-        let args = context.vm.stack.get_arguments(context.vm.frame()).to_vec();
+        let args = context.vm.stack.get_arguments_vec(context.vm.frame());
         let arguments = UnmappedArguments::new(&args, context);
         context.vm.set_register(dst.into(), arguments.into());
     }

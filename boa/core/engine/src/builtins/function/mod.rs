@@ -1316,8 +1316,7 @@ pub(crate) fn callee_parts<'a>(
         .vm
         .stack
         .nth_from_top(trailing + argument_count - 1)
-        .and_then(|callee| callee.with_object(|callee| callee == function_object))
-        .unwrap_or(false);
+        .is_some_and(|callee| callee.equals_object(function_object));
     if in_slot {
         // SAFETY: the slot holds the function, as just checked.
         Ok(unsafe { lend_function_parts(&function) })

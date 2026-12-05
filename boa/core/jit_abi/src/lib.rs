@@ -168,6 +168,41 @@ pub const CONTEXT_SLOTS_OFFSET: usize = 24;
 /// `ContextHeader::flags` bit: dynamic `eval` may have added bindings to this scope chain.
 pub const CONTEXT_FLAG_POISONED: u32 = 1 << 0;
 
+/// Byte offset of `FrameHeader::caller_fp` (`*mut u64`, null at entry frames).
+pub const FRAME_CALLER_FP_OFFSET: usize = 0;
+/// Byte offset of `FrameHeader::return_pc` (`u32`).
+pub const FRAME_RETURN_PC_OFFSET: usize = 8;
+/// Byte offset of `FrameHeader::argc` (`u32`).
+pub const FRAME_ARGC_OFFSET: usize = 12;
+/// Byte offset of `FrameHeader::function` (`RawValue`).
+pub const FRAME_FUNCTION_OFFSET: usize = 16;
+/// Byte offset of `FrameHeader::context` (`RawValue`).
+pub const FRAME_CONTEXT_OFFSET: usize = 24;
+/// Byte offset of `FrameHeader::new_target` (`RawValue`).
+pub const FRAME_NEW_TARGET_OFFSET: usize = 32;
+/// Byte offset of `FrameHeader::feedback` (`RawValue`).
+pub const FRAME_FEEDBACK_OFFSET: usize = 40;
+/// Byte offset of `FrameHeader::bytecode` (`RawValue`).
+pub const FRAME_BYTECODE_OFFSET: usize = 48;
+/// Byte offset of `FrameHeader::pc` (`u32`).
+pub const FRAME_PC_OFFSET: usize = 56;
+/// Byte offset of `FrameHeader::flags` (`FrameHeaderFlags` / `u32`).
+pub const FRAME_FLAGS_OFFSET: usize = 60;
+/// Byte offset of `FrameHeader::arg_slots` (`u32`, total argument slots below `this`).
+pub const FRAME_ARG_SLOTS_OFFSET: usize = 64;
+/// Byte offset of `FrameHeader::reg_count` (`u32`, register slots above the header).
+pub const FRAME_REG_COUNT_OFFSET: usize = 68;
+/// Fixed byte size of `FrameHeader` (`72` bytes = `9` 64-bit words).
+pub const FRAME_HEADER_SIZE: usize = 72;
+/// Number of 64-bit value words occupied by `FrameHeader`.
+pub const FRAME_HEADER_WORDS: usize = FRAME_HEADER_SIZE / CELL_ALIGN;
+/// Signed byte offset from `fp` to the frame's `this` slot (`fp - 1` word).
+pub const FRAME_THIS_OFFSET: isize = -8;
+/// Signed byte offset from `fp` to `args[0]` (`fp - 2` words; `args[i]` sits at `fp - 16 - i * 8`).
+pub const FRAME_ARG0_OFFSET: isize = -16;
+/// Signed byte offset from `fp` to `registers[0]` (`fp + FRAME_HEADER_SIZE`).
+pub const FRAME_REG0_OFFSET: isize = FRAME_HEADER_SIZE.cast_signed();
+
 /// Coarse runtime classification stored on `ShapeCell` to dispatch object internal methods.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -360,6 +395,17 @@ define_u32_flags! {
         const HAS_FUNCTION_SCOPE = 1 << 8;
         const IS_LAZY = 1 << 9;
         const LEXICAL_THIS = 1 << 10;
+    }
+}
+
+define_u32_flags! {
+    /// Per-frame 32-bit flag word stored in `FrameHeader::flags`.
+    pub struct FrameHeaderFlags {
+        const CONSTRUCT = 1 << 0;
+        const ENTRY = 1 << 1;
+        const BASELINE = 1 << 2;
+        const EXIT_EARLY = 1 << 3;
+        const THIS_VALUE_CACHED = 1 << 4;
     }
 }
 
@@ -724,6 +770,26 @@ const _: () = {
             && CONTEXT_SLOTS_OFFSET == 24
             && CONTEXT_FLAG_POISONED == 1
     );
+    assert!(
+        size_of::<FrameHeaderFlags>() == 4
+            && FRAME_CALLER_FP_OFFSET == 0
+            && FRAME_RETURN_PC_OFFSET == 8
+            && FRAME_ARGC_OFFSET == 12
+            && FRAME_FUNCTION_OFFSET == 16
+            && FRAME_CONTEXT_OFFSET == 24
+            && FRAME_NEW_TARGET_OFFSET == 32
+            && FRAME_FEEDBACK_OFFSET == 40
+            && FRAME_BYTECODE_OFFSET == 48
+            && FRAME_PC_OFFSET == 56
+            && FRAME_FLAGS_OFFSET == 60
+            && FRAME_ARG_SLOTS_OFFSET == 64
+            && FRAME_REG_COUNT_OFFSET == 68
+            && FRAME_HEADER_SIZE == 72
+            && FRAME_HEADER_WORDS == 9
+            && FRAME_THIS_OFFSET == -8
+            && FRAME_ARG0_OFFSET == -16
+            && FRAME_REG0_OFFSET == 72
+    );
 };
 
 /// Status code returned across the `extern "C"` JIT/runtime boundary.
@@ -971,5 +1037,9 @@ mod tests {
                 .difference(SfiFlags::IS_LAZY)
                 .contains(SfiFlags::IS_LAZY)
         );
+        let frame_flags = FrameHeaderFlags::CONSTRUCT | FrameHeaderFlags::ENTRY;
+        assert!(frame_flags.contains(FrameHeaderFlags::CONSTRUCT));
+        assert!(frame_flags.contains(FrameHeaderFlags::ENTRY));
+        assert!(!frame_flags.contains(FrameHeaderFlags::BASELINE));
     }
 }

@@ -13,10 +13,10 @@ pub(crate) struct LogicalNot;
 impl LogicalNot {
     #[inline(always)]
     pub(crate) fn operation(value: RegisterOperand, context: &mut Context) {
-        context.vm.set_register(
-            value.into(),
-            (!context.vm.get_register(value.into()).to_boolean()).into(),
-        );
+        let v = !context.vm.get_register_slot(value.into()).to_boolean();
+        context
+            .vm
+            .set_register_raw(value.into(), crate::heap::TracedValue::from_bool(v));
     }
 }
 

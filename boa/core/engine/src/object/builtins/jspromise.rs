@@ -1232,6 +1232,7 @@ impl JsPromise {
     ) {
         use crate::{
             builtins::{async_generator::AsyncGenerator, generator::GeneratorContext},
+            heap::HeapBox,
             js_string,
             object::FunctionObjectBuilder,
             vm::CompletionRecord,
@@ -1239,133 +1240,76 @@ impl JsPromise {
         use std::cell::Cell;
         use std::ops::ControlFlow;
 
+        fn resume_native_continuation(
+            completion: CompletionRecord,
+            continuation: &crate::native_function::NativeCoroutine,
+            gen_cell: &HeapBox<Cell<Option<GeneratorContext>>>,
+            context: &mut Context,
+        ) -> JsResult<JsValue> {
+            let mut r#gen = gen_cell.take().js_expect("should only run once")?;
+            let async_generator = r#gen.async_generator_object()?;
+
+            let call_res = r#gen
+                .with_resumed_frame(context, false, |context| {
+                    match continuation.call(completion, context) {
+                        ControlFlow::Continue(value) => {
+                            JsPromise::resolve(value, context)?
+                                .await_native(continuation.clone(), context);
+                            Ok(())
+                        }
+                        ControlFlow::Break(Err(err)) => Err(err),
+                        ControlFlow::Break(Ok(())) => Ok(()),
+                    }
+                })
+                .map_err(JsError::from)?;
+
+            if let Some(async_generator) = async_generator {
+                async_generator
+                    .downcast_mut::<AsyncGenerator>()
+                    .js_expect("must be async generator")?
+                    .context = Some(r#gen);
+            }
+            call_res?;
+            Ok(JsValue::undefined())
+        }
+
         continuation.materialize_in(&mut context.heap);
 
-        // Clone the stack since we split it.
-        let stack = context.vm.stack.clone();
-        let gen_ctx = GeneratorContext::from_current(context, None);
-        context.vm.stack = stack;
+        let gen_ctx = GeneratorContext::snapshot_current(context);
+        let gen_cell = HeapBox::new_in(Cell::new(Some(gen_ctx)), &mut context.heap);
 
-        // 3. Let fulfilledClosure be a new Abstract Closure with parameters (value) that captures asyncContext and performs the following steps when called:
-        // 4. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
         let on_fulfilled = FunctionObjectBuilder::new(
             context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, captures, context| {
-                    // a. Let prevContext be the running execution context.
-                    // b. Suspend prevContext.
-                    // c. Push asyncContext onto the execution context stack; asyncContext is now the running execution context.
-                    // d. Resume the suspended evaluation of asyncContext using NormalCompletion(value) as the result of the operation that suspended it.
-
-                    let continuation = &captures.0;
-                    let mut r#gen = captures.1.take().js_expect("should only run once")?;
-
-                    // NOTE: We need to get the object before resuming, since it could clear the stack.
-                    let async_generator = r#gen.async_generator_object()?;
-
-                    std::mem::swap(&mut context.vm.stack, &mut r#gen.stack);
-                    let frame = r#gen
-                        .call_frame
-                        .take()
-                        .js_expect("should have a call frame")?;
-                    let fp = frame.fp;
-                    let rp = frame.rp;
-                    context.vm.push_frame(frame);
-                    context.vm.frame_mut().fp = fp;
-                    context.vm.frame_mut().rp = rp;
-
-                    match continuation.call(
+                    resume_native_continuation(
                         CompletionRecord::Normal(args.get_or_undefined(0).clone()),
+                        &captures.0,
+                        &captures.1,
                         context,
-                    ) {
-                        ControlFlow::Continue(value) => JsPromise::resolve(value, context)?
-                            .await_native(continuation.clone(), context),
-                        ControlFlow::Break(Err(err)) => return Err(err),
-                        ControlFlow::Break(Ok(())) => {}
-                    }
-
-                    std::mem::swap(&mut context.vm.stack, &mut r#gen.stack);
-                    r#gen.call_frame = context.vm.pop_frame();
-                    assert!(r#gen.call_frame.is_some());
-
-                    if let Some(async_generator) = async_generator {
-                        async_generator
-                            .downcast_mut::<AsyncGenerator>()
-                            .js_expect("must be async generator")?
-                            .context = Some(r#gen);
-                    }
-
-                    // e. Assert: When we reach this step, asyncContext has already been removed from the execution context stack and prevContext is the currently running execution context.
-                    // f. Return undefined.
-                    Ok(JsValue::undefined())
+                    )
                 },
-                (continuation.clone(), Cell::new(Some(gen_ctx))),
+                (continuation.clone(), gen_cell.clone()),
             ),
         )
         .name(js_string!())
         .length(1)
         .build_in(&mut context.heap);
 
-        let stack = context.vm.stack.clone();
-        let gen_ctx = GeneratorContext::from_current(context, None);
-        context.vm.stack = stack;
-
-        // 5. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures asyncContext and performs the following steps when called:
-        // 6. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
         let on_rejected = FunctionObjectBuilder::new(
             context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, captures, context| {
-                    // a. Let prevContext be the running execution context.
-                    // b. Suspend prevContext.
-                    // c. Push asyncContext onto the execution context stack; asyncContext is now the running execution context.
-                    // d. Resume the suspended evaluation of asyncContext using ThrowCompletion(reason) as the result of the operation that suspended it.
-                    // e. Assert: When we reach this step, asyncContext has already been removed from the execution context stack and prevContext is the currently running execution context.
-                    // f. Return undefined.
-
-                    let continuation = &captures.0;
-                    let mut r#gen = captures.1.take().js_expect("should only run once")?;
-
-                    // NOTE: We need to get the object before resuming, since it could clear the stack.
-                    let async_generator = r#gen.async_generator_object()?;
-
-                    std::mem::swap(&mut context.vm.stack, &mut r#gen.stack);
-                    let frame = r#gen
-                        .call_frame
-                        .take()
-                        .js_expect("should have a call frame")?;
-                    let fp = frame.fp;
-                    let rp = frame.rp;
-                    context.vm.push_frame(frame);
-                    context.vm.frame_mut().fp = fp;
-                    context.vm.frame_mut().rp = rp;
-
-                    match continuation.call(
+                    resume_native_continuation(
                         CompletionRecord::Throw(JsError::from_opaque(
                             args.get_or_undefined(0).clone(),
                         )),
+                        &captures.0,
+                        &captures.1,
                         context,
-                    ) {
-                        ControlFlow::Continue(value) => JsPromise::resolve(value, context)?
-                            .await_native(continuation.clone(), context),
-                        ControlFlow::Break(Err(err)) => return Err(err),
-                        ControlFlow::Break(Ok(())) => {}
-                    }
-
-                    std::mem::swap(&mut context.vm.stack, &mut r#gen.stack);
-                    r#gen.call_frame = context.vm.pop_frame();
-                    assert!(r#gen.call_frame.is_some());
-
-                    if let Some(async_generator) = async_generator {
-                        async_generator
-                            .downcast_mut::<AsyncGenerator>()
-                            .js_expect("must be async generator")?
-                            .context = Some(r#gen);
-                    }
-
-                    Ok(JsValue::undefined())
+                    )
                 },
-                (continuation, Cell::new(Some(gen_ctx))),
+                (continuation, gen_cell),
             ),
         )
         .name(js_string!())
