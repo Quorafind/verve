@@ -351,6 +351,7 @@ impl BrowserWindow {
             visible: activate,
             measurer: Arc::clone(&self.measurer),
             cookies: self.cookies.clone(),
+            remote_fonts: false,
             wake: Arc::new(move || {
                 let _ = wake_tx.try_send(());
             }),

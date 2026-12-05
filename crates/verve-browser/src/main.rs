@@ -133,6 +133,7 @@ fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duratio
         visible: true,
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
+        remote_fonts: false,
         wake: Arc::new(|| {}),
     });
 

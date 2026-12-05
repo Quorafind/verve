@@ -161,6 +161,7 @@ fn renders_webgpu_and_webgl2_canvases_end_to_end() {
         visible: true,
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
+        remote_fonts: false,
         wake: Arc::new(|| {}),
     });
 
@@ -221,6 +222,7 @@ fn live_airwars_threejs_smoke() {
         visible: true,
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
+        remote_fonts: false,
         wake: Arc::new(|| {}),
     });
 

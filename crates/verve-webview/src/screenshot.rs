@@ -4,7 +4,9 @@
 //! It replays the same [plan](crate::plan) the GPUI element does, with tiny-skia. Its edges are its
 //! own (anti-aliasing, the blur of a shadow), so a comparison with another renderer allows a
 //! little difference. Inset shadows and dashed borders are not drawn as such: an inset shadow is
-//! left out and a dashed border is solid.
+//! left out and a dashed border is solid. Text is drawn only when the caller lends a
+//! [`GlyphRaster`] ([`render_with_text`]), or, in an effect baked offscreen, by the window's
+//! glyph rasterizer ([`GlyphCtx`]): the painter has no fonts of its own.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -15,12 +17,12 @@ use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use tiny_skia::{
     BlendMode as SkiaBlendMode, Color, FillRule, FilterQuality, Mask, Paint, Path as SkiaPath,
-    PathBuilder, Pattern, Pixmap, PixmapPaint, SpreadMode, Transform,
+    PathBuilder, Pattern, Pixmap, PixmapPaint, PremultipliedColorU8, SpreadMode, Transform,
 };
 use verve_dom::canvas::{blur_pixels, unpremultiply};
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
-    BorderLine, DecorationStyle, DisplayList, FilterOp, ImageKey, ImageTable, Rgba,
+    BorderLine, DecorationStyle, DisplayList, FilterOp, FontKey, Glyphs, ImageKey, ImageTable, Rgba,
 };
 use verve_page::VideoFrameTable;
 
@@ -149,15 +151,66 @@ pub fn render_with_videos(
     list: &DisplayList,
     images: &ImageTable,
     videos: &VideoFrameTable,
+    size: (u32, u32),
+    background: Option<Rgba>,
+    offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+) -> Option<Pixmap> {
+    render_inner(list, images, videos, size, background, offset_of, None)
+}
+
+/// A glyph made into coverage for a screenshot: `width` x `height` bytes, one a pixel, row by
+/// row, with the top left corner `left`, `top` pixels from the pen position on the baseline.
+pub struct GlyphMask {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    pub coverage: Vec<u8>,
+}
+
+/// What draws the text of a screenshot: the text system that shaped the page, which knows the
+/// fonts its [`FontKey`]s name.
+pub trait GlyphRaster {
+    /// Glyph `glyph` of `font` at `size` pixels; `None` when it has nothing to draw.
+    fn glyph(&self, font: FontKey, glyph: u32, size: f32) -> Option<Arc<GlyphMask>>;
+}
+
+/// [`render_with_videos`] with the page's text, made into coverage by `glyphs`.
+pub fn render_with_text(
+    list: &DisplayList,
+    images: &ImageTable,
+    videos: &VideoFrameTable,
+    size: (u32, u32),
+    background: Option<Rgba>,
+    offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+    glyphs: &dyn GlyphRaster,
+) -> Option<Pixmap> {
+    render_inner(
+        list,
+        images,
+        videos,
+        size,
+        background,
+        offset_of,
+        Some(glyphs),
+    )
+}
+
+fn render_inner(
+    list: &DisplayList,
+    images: &ImageTable,
+    videos: &VideoFrameTable,
     (width, height): (u32, u32),
     background: Option<Rgba>,
     offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+    glyphs: Option<&dyn GlyphRaster>,
 ) -> Option<Pixmap> {
     let mut picture = Pixmap::new(width.max(1), height.max(1))?;
     if let Some([r, g, b, a]) = background {
         picture.fill(Color::from_rgba(r, g, b, a)?);
     }
     let mut painter = Painter::over(picture, list, images, videos);
+    painter.glyphs = glyphs;
     painter.run(&plan::plan(list, offset_of).commands);
     Some(painter.picture)
 }
@@ -183,6 +236,11 @@ pub fn png_with_videos(
 ) -> Result<Vec<u8>, String> {
     let picture = render_with_videos(list, images, videos, size, background, &|_| None)
         .ok_or("the picture has no size")?;
+    encode_png(picture)
+}
+
+/// A rendered picture as PNG bytes.
+pub fn encode_png(picture: Pixmap) -> Result<Vec<u8>, String> {
     let (width, height) = (picture.width(), picture.height());
     // The picture is premultiplied; a PNG is straight.
     let mut pixels = picture.take();
@@ -262,6 +320,8 @@ pub(crate) struct Painter<'a> {
     transforms: Vec<Transform>,
     /// Active `mix-blend-mode` stack (`Shape::BlendBegin` / `BlendEnd`).
     blends: Vec<SkiaBlendMode>,
+    /// What draws text; without it text is left out. Masked groups are drawn without it.
+    glyphs: Option<&'a dyn GlyphRaster>,
 }
 
 impl<'a> Painter<'a> {
@@ -296,6 +356,7 @@ impl<'a> Painter<'a> {
             mask: None,
             transforms: Vec::new(),
             blends: Vec::new(),
+            glyphs: None,
         }
     }
 
@@ -389,6 +450,7 @@ impl<'a> Painter<'a> {
             let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
             let mut sub =
                 Painter::over_with_glyphs(content, self.list, self.images, self.videos, glyph_ctx);
+            sub.glyphs = self.glyphs;
             sub.run(&masked::moved_all(group, (left, top), 1.));
             sub.picture
         };
@@ -448,6 +510,7 @@ impl<'a> Painter<'a> {
             let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
             let mut sub =
                 Painter::over_with_glyphs(pixmap, self.list, self.images, self.videos, glyph_ctx);
+            sub.glyphs = self.glyphs;
             sub.run(&masked::moved_all(group, (left, top), 1.));
             sub.picture
         };
@@ -484,6 +547,7 @@ impl<'a> Painter<'a> {
             let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
             let mut sub =
                 Painter::over_with_glyphs(pixmap, self.list, self.images, self.videos, glyph_ctx);
+            sub.glyphs = self.glyphs;
             sub.run(&masked::moved_all(group, (left, top), 1.));
             apply_filters(&mut sub.picture, filters);
             sub.picture
@@ -518,6 +582,7 @@ impl<'a> Painter<'a> {
             self.videos,
             self.glyph_ctx.as_mut().map(GlyphCtx::reborrow),
         );
+        mask_painter.glyphs = self.glyphs;
         for cmd in group {
             if let Shape::Glyphs {
                 origin,
@@ -569,6 +634,7 @@ impl<'a> Painter<'a> {
                 self.videos,
                 self.glyph_ctx.as_mut().map(GlyphCtx::reborrow),
             );
+            over.glyphs = self.glyphs;
             over.run(&masked::moved_all(group, (left, top), 1.));
             fill_painter.picture = over.picture;
         }
@@ -665,9 +731,15 @@ impl<'a> Painter<'a> {
         origin: [f32; 2],
         size: f32,
         color: Rgba,
-        glyphs: &verve_layout::Glyphs,
+        glyphs: &Glyphs,
         mask: Option<&Mask>,
     ) {
+        // A raster the caller lent (`render_with_text`) draws the text; else the painter's own
+        // glyph rasterizer does, when it has one.
+        if let Some(raster) = self.glyphs {
+            self.draw_lent_glyphs(raster, origin, size, color, glyphs, mask);
+            return;
+        }
         if color[3] <= 0.004 || self.glyph_ctx.is_none() {
             return;
         }
@@ -720,6 +792,48 @@ impl<'a> Painter<'a> {
                 self.picture
                     .draw_pixmap(0, 0, gpix.as_ref(), &paint, placed_xf, mask);
             }
+        }
+    }
+
+    /// Lays each glyph's coverage from `raster`, in `color`, with its pen position on the
+    /// baseline at `origin` moved by the glyph's `x`, snapped to the pixel as the coverage was
+    /// made for.
+    fn draw_lent_glyphs(
+        &mut self,
+        raster: &dyn GlyphRaster,
+        origin: [f32; 2],
+        size: f32,
+        [r, g, b, a]: Rgba,
+        glyphs: &Glyphs,
+        mask: Option<&Mask>,
+    ) {
+        let paint = PixmapPaint {
+            blend_mode: self.current_blend(),
+            ..PixmapPaint::default()
+        };
+        let transform = self.current_transform();
+        let channel = |value: f32, coverage: f32| (value * coverage * 255.).round() as u8;
+        for glyph in glyphs.iter() {
+            let Some(coverage) = raster.glyph(glyph.font, glyph.id, size) else {
+                continue;
+            };
+            let Some(mut tinted) = Pixmap::new(coverage.width, coverage.height) else {
+                continue;
+            };
+            for (pixel, &cover) in tinted.pixels_mut().iter_mut().zip(&coverage.coverage) {
+                let alpha = a * f32::from(cover) / 255.;
+                *pixel = PremultipliedColorU8::from_rgba(
+                    channel(r, alpha),
+                    channel(g, alpha),
+                    channel(b, alpha),
+                    channel(1., alpha),
+                )
+                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+            }
+            let x = (origin[0] + glyph.x).round() as i32 + coverage.left;
+            let y = origin[1].round() as i32 + coverage.top;
+            self.picture
+                .draw_pixmap(x, y, tinted.as_ref(), &paint, transform, mask);
         }
     }
 
