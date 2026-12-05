@@ -217,7 +217,20 @@ impl EnvironmentStack {
         self.push_env(Environment::Object(HeapObj::from_js_object(object)), heap);
     }
 
-    /// Push a lexical environment on the environments stack and return it's index.
+    /// Returns the top-most enclosing `ContextCell` pointer in this environment chain, if any.
+    #[inline]
+    pub(crate) fn top_context_cell(&self) -> Option<boa_heap::CellPtr> {
+        for (env, _) in self.iter_from_tip() {
+            if let Some(decl) = env.as_declarative()
+                && let Some(ctx) = decl.context_cell()
+            {
+                return Some(ctx);
+            }
+        }
+        None
+    }
+
+    /// Push a lexical environment on the environments stack and return its index.
     pub(crate) fn push_lexical(
         &mut self,
         bindings_count: u32,
@@ -225,13 +238,17 @@ impl EnvironmentStack {
         heap: &mut boa_heap::Heap,
     ) -> u32 {
         let (poisoned, with) = self.compute_poisoned_with(global);
-
+        let parent_ctx = self.top_context_cell();
         let index = self.depth;
+        let lex = LexicalEnvironment::new_in(parent_ctx, bindings_count, heap);
+        if poisoned {
+            lex.set_poisoned(true);
+        }
 
         self.push_env(
             Environment::Declarative(HeapBox::new_in(
                 DeclarativeEnvironment::new(
-                    DeclarativeEnvironmentKind::Lexical(LexicalEnvironment::new(bindings_count)),
+                    DeclarativeEnvironmentKind::Lexical(lex),
                     poisoned,
                     with,
                 ),
@@ -252,17 +269,18 @@ impl EnvironmentStack {
         heap: &mut boa_heap::Heap,
     ) {
         let num_bindings = scope.num_bindings_non_local();
-
         let (poisoned, with) = self.compute_poisoned_with(global);
+        let parent_ctx = self.top_context_cell();
+        let func_env =
+            FunctionEnvironment::new_in(parent_ctx, num_bindings, function_slots, scope, heap);
+        if poisoned {
+            func_env.set_poisoned(true);
+        }
 
         self.push_env(
             Environment::Declarative(HeapBox::new_in(
                 DeclarativeEnvironment::new(
-                    DeclarativeEnvironmentKind::Function(FunctionEnvironment::new(
-                        num_bindings,
-                        function_slots,
-                        scope,
-                    )),
+                    DeclarativeEnvironmentKind::Function(func_env),
                     poisoned,
                     with,
                 ),

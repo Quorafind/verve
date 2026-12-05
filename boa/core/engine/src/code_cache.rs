@@ -1541,6 +1541,7 @@ impl CachedModule {
             #[cfg(feature = "trace")]
             traced: std::cell::Cell::new(false),
             lazy: None,
+            sfi: crate::heap::HeapOptCell::none(),
         })
     }
 }

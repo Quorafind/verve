@@ -20,12 +20,16 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     environments::{EnvironmentStack, FunctionSlots, PrivateEnvironment, ThisBindingStatus},
     error::JsNativeError,
-    heap::{HeapBox, HeapObj, HeapOptCell, HeapVal},
+    heap::{HeapBox, HeapObj, HeapVal},
     js_error, js_string,
     native_function::NativeFunctionObject,
     object::{
         JsData, JsFunction, JsObject, PrivateElement, PrivateName, Ref,
-        cell::{ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND, alloc_ordinary_cell_in},
+        cell::{
+            ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND, alloc_ordinary_cell_in,
+            cell_function_home_object, cell_function_initial_shape, cell_function_set_home_object,
+            cell_function_set_initial_shape, cell_function_sfi,
+        },
         cell_to_js_object,
         internal_methods::{
             CallValue, InternalMethodCallContext, InternalObjectMethods,
@@ -38,7 +42,10 @@ use crate::{
     string::StaticJsStrings,
     symbol::JsSymbol,
     value::IntegerOrInfinity,
-    vm::{ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock, HeapActiveRunnable, Lent},
+    vm::{
+        ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock, HeapActiveRunnable, Lent,
+        SharedFunctionInfo,
+    },
 };
 use boa_ast::{
     Position, Span, Spanned, StatementList,
@@ -49,7 +56,7 @@ use boa_ast::{
     },
     scope::BindingLocatorScope,
 };
-use boa_heap::{Trace, mark_dirty_cell};
+use boa_heap::{CellPtr, Trace};
 use boa_interner::Sym;
 use boa_jit_abi::{ElementsKind, InstanceType, ObjectFlags};
 use boa_macros::js_str;
@@ -241,6 +248,19 @@ impl PrivateMethodList<'_> {
     }
 }
 
+/// Internal method table for non-constructor ECMAScript ordinary functions.
+pub(crate) static FUNCTION_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __call__: function_call,
+    ..ORDINARY_INTERNAL_METHODS_BASE
+};
+
+/// Internal method table for constructor ECMAScript ordinary functions.
+pub(crate) static CONSTRUCTOR_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __call__: function_call,
+    __construct__: function_construct,
+    ..ORDINARY_INTERNAL_METHODS_BASE
+};
+
 /// Boa representation of a JavaScript Function Object.
 ///
 /// `FunctionBody` is specific to this interpreter, it will either be Rust code or JavaScript code
@@ -255,9 +275,6 @@ pub struct OrdinaryFunction {
     /// The `[[Environment]]` internal slot.
     pub(crate) environments: EnvironmentStack,
 
-    /// The `[[HomeObject]]` internal slot.
-    pub(crate) home_object: Option<HeapObj>,
-
     /// The `[[ScriptOrModule]]` internal slot.
     pub(crate) script_or_module: Option<HeapActiveRunnable>,
 
@@ -270,27 +287,18 @@ pub struct OrdinaryFunction {
     /// The `[[PrivateMethods]]` internal slot.
     private_methods: ThinVec<(PrivateName, StoredPrivateElement)>,
 
-    /// Constructor initial `ShapeCell` for slack tracking (`7 -> 0` shrinking).
-    pub(crate) initial_shape: HeapOptCell,
+    /// Enclosing [`FunctionObjectCell`](crate::object::cell::FunctionObjectCell) refreshed on
+    /// borrow so flat prefix fields (`home_object`) can be accessed without aliasing `data`.
+    #[boa_heap(ignore)]
+    owner: std::cell::Cell<Option<CellPtr>>,
 }
 
 impl JsData for OrdinaryFunction {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
-        static FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
-            __call__: function_call,
-            ..ORDINARY_INTERNAL_METHODS_BASE
-        };
-
-        static CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
-            __call__: function_call,
-            __construct__: function_construct,
-            ..ORDINARY_INTERNAL_METHODS_BASE
-        };
-
         if self.code.has_prototype_property() {
-            &CONSTRUCTOR_METHODS
+            &CONSTRUCTOR_INTERNAL_METHODS
         } else {
-            &FUNCTION_METHODS
+            &FUNCTION_INTERNAL_METHODS
         }
     }
 }
@@ -305,13 +313,18 @@ impl OrdinaryFunction {
         Self {
             code,
             environments,
-            home_object: None,
             script_or_module: script_or_module.map(|r| r.to_heap()),
             realm,
             fields: ThinVec::default(),
             private_methods: ThinVec::default(),
-            initial_shape: HeapOptCell::none(),
+            owner: std::cell::Cell::new(None),
         }
+    }
+
+    /// Refreshes the cached owning `FunctionObjectCell` pointer for the current no-GC borrow.
+    #[inline]
+    pub(crate) fn set_owner(&self, cell: CellPtr) {
+        self.owner.set(Some(cell));
     }
 
     /// Returns the codeblock handle of the function.
@@ -349,12 +362,15 @@ impl OrdinaryFunction {
 
     /// Returns the function `[[HomeObject]]` slot if present.
     pub(crate) fn get_home_object(&self) -> Option<JsObject> {
-        self.home_object.as_ref().map(HeapObj::to_js_object)
+        self.owner.get().and_then(cell_function_home_object)
     }
 
-    ///  Sets the `[[HomeObject]]` slot if present.
+    /// Sets the `[[HomeObject]]` slot on the owning `FunctionObjectCell`.
+    #[expect(clippy::needless_pass_by_value)]
     pub(crate) fn set_home_object(&mut self, object: JsObject) {
-        self.home_object = Some(HeapObj::from_js_object(object));
+        if let Some(owner) = self.owner.get() {
+            cell_function_set_home_object(owner, &object);
+        }
     }
 
     /// Returns the values of the `[[Fields]]` internal slot.
@@ -1163,7 +1179,12 @@ fn compile_lazy_function<'a>(
     // parsed since declared, before that script has run and made room for it: make room.
     realm.resize_global_env();
     if let Some(mut function) = function_object.downcast_mut::<OrdinaryFunction>() {
-        function.code = compiled;
+        function.code = compiled.clone();
+    }
+    if let Some(sfi_cell) = cell_function_sfi(function_object.cell_ptr()) {
+        SharedFunctionInfo::update_compiled(sfi_cell, &compiled);
+        compiled.sfi.set(sfi_cell);
+        compiled.mark_dirty();
     }
     Ok(function_object
         .downcast_ref::<OrdinaryFunction>()
@@ -1436,8 +1457,8 @@ fn allocate_constructor_this(
                 .expected_properties
                 .saturating_add(base_expected_properties)
         };
-        let existing = func.initial_shape.get().filter(|&s| {
-            // SAFETY: `s` is kept live by `func.initial_shape`.
+        let existing = cell_function_initial_shape(target_obj.cell_ptr()).filter(|&s| {
+            // SAFETY: `s` is kept live by `FunctionObjectCell::initial_shape`.
             unsafe { ShapeCell::from_cell(s) }.prototype_ptr() == Some(proto_ptr)
         });
         drop(func);
@@ -1479,9 +1500,8 @@ fn allocate_constructor_this(
             .construction_counter
             .set(6);
         let target_cell = target_obj.cell_ptr();
-        if let Some(func) = target_obj.downcast_ref::<OrdinaryFunction>() {
-            func.initial_shape.set(s);
-            mark_dirty_cell(target_cell);
+        if target_obj.is::<OrdinaryFunction>() {
+            cell_function_set_initial_shape(target_cell, s);
         }
         s
     };

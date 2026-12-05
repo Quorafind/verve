@@ -24,7 +24,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::JsString;
 use crate::object::cell::{
-    ARRAY_OBJECT_CELL_KIND, ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND, cell_header,
+    ARRAY_OBJECT_CELL_KIND, FUNCTION_OBJECT_CELL_KIND, ORDINARY_INOBJECT_START_WORDS,
+    ORDINARY_OBJECT_CELL_KIND, cell_header,
 };
 use crate::object::dictionary::NameDictionary;
 use crate::object::prototype::ensure_prototype_object;
@@ -976,6 +977,12 @@ impl ShapeCell {
     #[must_use]
     pub(crate) fn is_ordinary_kind(&self) -> bool {
         ptr::eq(self.instance_kind, &raw const ORDINARY_OBJECT_CELL_KIND)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_function_kind(&self) -> bool {
+        ptr::eq(self.instance_kind, &raw const FUNCTION_OBJECT_CELL_KIND)
     }
 
     #[inline]

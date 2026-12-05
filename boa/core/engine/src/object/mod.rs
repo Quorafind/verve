@@ -357,7 +357,7 @@ impl<'realm> FunctionObjectBuilder<'realm> {
     #[must_use]
     pub fn build_in(mut self, heap: &mut boa_heap::Heap) -> JsFunction {
         self.function.materialize_in(heap);
-        let template = self.realm.intrinsics().templates().function();
+        let template = self.realm.intrinsics().templates().native_function();
         let data = NativeFunctionObject {
             f: self.function,
             name: self.name.clone(),
