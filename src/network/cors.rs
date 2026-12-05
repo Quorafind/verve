@@ -6,7 +6,11 @@
 //! Each hop of the request is tainted as the standard taints it: `basic` while it stays on the
 //! request's origin, then `cors` or `opaque` for good. A `cors` hop carries `Origin` and its
 //! response must allow it; a `cors` response shows only the headers it may, an `opaque` one
-//! nothing at all.
+//! nothing at all. A `cors` request that is not simple is first asked about ([`preflight`]).
+
+mod preflight;
+
+pub(crate) use preflight::PreflightCache;
 
 /// How the request may cross origins: the `mode` of its `Request`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,56 +139,66 @@ impl Cors {
         if self.tainting != Tainting::Cors {
             return Ok(());
         }
+        self.allows(headers)
+            .map_err(|reason| self.blocked(url, &reason))
+    }
+
+    /// The console's message for a request to `url` the policy refused for `reason`.
+    fn blocked(&self, url: &url::Url, reason: &str) -> String {
         let origin = self.request_origin();
-        let blocked = |reason: String| {
-            format!(
-                "Access to fetch at '{url}' from origin '{origin}' has been blocked by CORS \
-                 policy: {reason}"
-            )
-        };
+        format!(
+            "Access to fetch at '{url}' from origin '{origin}' has been blocked by CORS policy: \
+             {reason}"
+        )
+    }
+
+    /// Whether response `headers` allow the request's origin (and its credentials): the error
+    /// is why not.
+    fn allows(&self, headers: &[(String, String)]) -> Result<(), String> {
+        let origin = self.request_origin();
         let allowed = values(headers, "access-control-allow-origin");
         let allowed = match allowed.as_slice() {
             [] => {
-                return Err(blocked(
+                return Err(
                     "No 'Access-Control-Allow-Origin' header is present on the requested \
                      resource."
                         .to_owned(),
-                ));
+                );
             }
             [one] => one.trim(),
             many => {
-                return Err(blocked(format!(
+                return Err(format!(
                     "The 'Access-Control-Allow-Origin' header contains multiple values '{}', \
                      but only one is allowed.",
                     many.join(", ")
-                )));
+                ));
             }
         };
         if allowed == "*" && !self.include {
             return Ok(());
         }
         if allowed == "*" {
-            return Err(blocked(
+            return Err(
                 "The value of the 'Access-Control-Allow-Origin' header in the response must \
                  not be the wildcard '*' when the request's credentials mode is 'include'."
                     .to_owned(),
-            ));
+            );
         }
         if allowed != origin {
-            return Err(blocked(format!(
+            return Err(format!(
                 "The 'Access-Control-Allow-Origin' header has a value '{allowed}' that is not \
                  equal to the supplied origin '{origin}'."
-            )));
+            ));
         }
         if self.include {
             let credentials = values(headers, "access-control-allow-credentials");
             if credentials.as_slice() != ["true"] {
-                return Err(blocked(format!(
+                return Err(format!(
                     "The value of the 'Access-Control-Allow-Credentials' header in the response \
                      is '{}' which must be 'true' when the request's credentials mode is \
                      'include'.",
                     credentials.join(", ")
-                )));
+                ));
             }
         }
         Ok(())

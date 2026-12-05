@@ -1,6 +1,6 @@
 # CORS: the same-origin policy for what a page fetches
 
-Status: 2026-12-06. Step 1 done; the steps below are in order of work.
+Status: 2026-12-06. Steps 1 and 2 done; the steps below are in order of work.
 
 ## Where we are
 
@@ -65,8 +65,21 @@ page about servers it may not read.
 `cors/` 43 → 141 of 414 subtests, `fetch/api/` 1163 → 1419 of 2411, `xhr/` 519 → 553: 1725 → 2113 of
 4086 in all (`wpt-results/cors-cors1`). One loss is on purpose: `redirect-origin.any.html` wants no
 `Origin` on a same-origin `POST` after a 307 or 308, where the standard (and Chromium) send one.
-Most of what still fails wants preflights (step 2), `Origin` on every non-`GET` request with the
-referrer policy's say, or cookies.
+Most of what still failed wanted preflights (step 2), `Origin` on every non-`GET` request with
+the referrer policy's say, or cookies.
+
+## Where step 2 left it
+
+The preflight is `src/network/cors/preflight.rs`: `start` sends it as the hop's first request
+(`OPTIONS`, no body, the host not asked, as Chromium's `webRequest` is not), `on_response` hands
+its answer to the policy, and a request that may go is sent on the same hop. What an answer
+allows is kept per realm (`network::State::preflights`) per request origin, URL and credentials,
+for its `Access-Control-Max-Age` (5 seconds without one, two hours at most, as Chromium caps it).
+A refusal names the method or header that was not allowed, or the answer's status.
+
+`cors/` 141 → 231 of 414 subtests, `fetch/api/` 1419 → 1538, `xhr/` 553 → 568: 2113 → 2337
+(`wpt-results/cors-cors2`). Not done: the preflight sends no `Referer`, and an `XMLHttpRequest`
+with upload listeners is not forced to preflight (the standard's use-CORS-preflight flag).
 
 ## Order of work
 

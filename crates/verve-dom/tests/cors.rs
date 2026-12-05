@@ -5,6 +5,8 @@ mod common;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, TcpListener};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{Page, on_page};
 use verve_dom::Options;
@@ -14,11 +16,15 @@ const OTHER: &str = "cors.verve-test.invalid";
 
 /// Serves on the loopback, forever: `/plain` answers without CORS, `/open` allows any origin
 /// and exposes `x-shown`, `/origin` answers the request's `Origin`, `/to?<url>` redirects there.
+/// A preflight of `/put` allows `PUT` with `x-custom` for a minute, one of `/deny` allows
+/// nothing; `/preflights` counts the preflights.
 fn serve() -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback port");
     let port = listener.local_addr().unwrap().port();
+    let preflights = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            let preflights = Arc::clone(&preflights);
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut first = String::new();
@@ -36,7 +42,26 @@ fn serve() -> u16 {
                     }
                 }
                 let target = first.split(' ').nth(1).unwrap_or("/").to_owned();
-                let (status, headers, body) = match target.split_once('?') {
+                let open = "access-control-allow-origin: *\r\n".to_owned();
+                let (status, headers, body) = if first.starts_with("OPTIONS ") {
+                    preflights.fetch_add(1, Ordering::SeqCst);
+                    let allowed = if target == "/put" {
+                        "access-control-allow-methods: PUT\r\naccess-control-allow-headers: X-Custom\r\naccess-control-max-age: 60\r\n"
+                    } else {
+                        ""
+                    };
+                    ("204 No Content", format!("{open}{allowed}"), String::new())
+                } else if target == "/preflights" {
+                    (
+                        "200 OK",
+                        open,
+                        preflights.load(Ordering::SeqCst).to_string(),
+                    )
+                } else if target == "/put" {
+                    let method = first.split(' ').next().unwrap_or_default().to_owned();
+                    ("200 OK", open, format!("put {method}"))
+                } else {
+                    match target.split_once('?') {
                     Some(("/to", to)) => ("302 Found", format!("location: {to}\r\naccess-control-allow-origin: *\r\n"), String::new()),
                     _ => match target.as_str() {
                         "/plain" => ("200 OK", "x-hidden: 1\r\nset-cookie: a=b\r\n".to_owned(), "secret".to_owned()),
@@ -44,6 +69,7 @@ fn serve() -> u16 {
                         "/origin" => ("200 OK", "access-control-allow-origin: *\r\n".to_owned(), origin),
                         _ => ("404 Not Found", String::new(), String::new()),
                     },
+                }
                 };
                 let mut stream = stream;
                 let _ = write!(
@@ -135,6 +161,40 @@ fn a_page_reads_another_origin_only_as_cors_allows() {
                  'http://127.0.0.1:{port}' has been blocked by CORS policy: No \
                  'Access-Control-Allow-Origin' header"
             )),
+            "{console}"
+        );
+    });
+}
+
+#[test]
+fn a_request_that_is_not_simple_is_asked_about_first_and_the_answer_is_kept() {
+    on_page(|| {
+        let port = serve();
+        let mut page = page_at(port, true);
+        page.eval(&format!(
+            r#"
+            globalThis.out = [];
+            const a = 'http://a.{OTHER}:{port}';
+            const put = () => fetch(a + '/put', {{method: 'PUT', headers: {{'x-custom': '1'}}}}).then(r => r.text());
+            put().then(text => {{ out.push('first ' + text); return put(); }})
+                .then(text => out.push('again ' + text), e => out.push('again ' + e.message));
+            fetch(a + '/deny', {{method: 'PUT'}}).then(() => out.push('deny went'), e => out.push('deny ' + e.message));
+            "#
+        ));
+        assert_eq!(
+            outcome(&mut page, 3),
+            ["again put PUT", "deny Failed to fetch", "first put PUT"]
+        );
+        // The second `PUT` went on the first answer, kept for its minute.
+        page.eval(&format!(
+            "out = []; fetch('http://a.{OTHER}:{port}/preflights').then(r => r.text()).then(n => out.push(n))"
+        ));
+        assert_eq!(outcome(&mut page, 1), ["2"]);
+        let console = page.console();
+        assert!(
+            console.contains(
+                "Method PUT is not allowed by Access-Control-Allow-Methods in preflight response."
+            ),
             "{console}"
         );
     });

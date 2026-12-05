@@ -45,6 +45,10 @@ use crate::native::{
 };
 use crate::streams::{error_value, pending, reject, resolve, when};
 
+mod policy;
+
+use policy::{blocked, cors_redirect, preflight_of, preflighted};
+
 /// How long a kept-alive connection may sit unused before it is closed, as undici's default.
 const IDLE_MS: u32 = 4_000;
 
@@ -118,8 +122,15 @@ struct Hop {
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     redirect: Redirect,
-    /// Redirects followed so far; also which request's events are this hop's.
+    /// Redirects followed so far.
     redirects: u32,
+    /// Which request's events are current: grows with each redirect and each preflight
+    /// answered, so a late event of an earlier request is ignored.
+    sends: u32,
+    /// The request out now is the CORS preflight of this hop's.
+    preflight: bool,
+    /// The redirect count at which this request's preflight was answered: the hop goes.
+    preflighted: Option<u32>,
     /// Answered and read to the end, failed, cancelled or aborted: nothing more to do.
     done: bool,
     /// The message is paused because the body's queue is full.
@@ -199,6 +210,9 @@ fn begin(
                 body: None,
                 redirect,
                 redirects: 0,
+                sends: 0,
+                preflight: false,
+                preflighted: None,
                 done: false,
                 paused: false,
                 decoders: Vec::new(),
@@ -372,7 +386,7 @@ fn start(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
             f.hop.method.clone(),
             f.hop.headers.clone(),
             f.hop.body.clone(),
-            f.hop.redirects,
+            f.hop.sends,
         )
     });
     if let Some(cors) = &cors {
@@ -402,6 +416,12 @@ fn start(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
         return Err(JsError::from_opaque(refusal));
     }
     let agent = with(fetch, |f| f.gate.as_ref().and_then(|g| g.net.user_agent()));
+    if let Some(asked) = preflight_of(fetch, cx) {
+        // The network's own request: the host is not asked about it.
+        with(fetch, |f| f.hop.preflight = true);
+        let wire = wire_list(&asked, "OPTIONS", None, agent.as_deref());
+        return dispatch(fetch, wire, cx);
+    }
     let wire = wire_list(&headers, &method, body.as_deref(), agent.as_deref());
     // A request the host watches waits for its say before it is sent.
     let watch = with(fetch, |f| {
@@ -464,6 +484,7 @@ fn redirect_to(fetch: &JsObject, to: &str, cx: &mut Context) {
             return Err("redirect count exceeded".to_owned());
         }
         hop.redirects += 1;
+        hop.sends += 1;
         hop.url = next;
         Ok(())
     });
@@ -492,11 +513,16 @@ fn note_redirect(fetch: &JsObject, response: ResponseHead, to: &str, cx: &mut Co
 /// Puts the request on the wire with these headers.
 fn dispatch(fetch: &JsObject, wire: Vec<(String, String)>, cx: &mut Context) -> JsResult<()> {
     let (url, method, body, hop) = with(fetch, |f| {
+        let preflight = f.hop.preflight;
         (
             f.hop.url.clone(),
-            f.hop.method.clone(),
-            f.hop.body.clone(),
-            f.hop.redirects,
+            if preflight {
+                "OPTIONS".to_owned()
+            } else {
+                f.hop.method.clone()
+            },
+            if preflight { None } else { f.hop.body.clone() },
+            f.hop.sends,
         )
     });
     let https = url.scheme() == "https";
@@ -682,7 +708,7 @@ fn agent(module: &JsValue, cx: &mut Context) -> JsResult<JsValue> {
 
 /// Whether a listener belongs to a hop the fetch has moved past, or to a fetch already over.
 fn stale(fetch: &JsObject, hop: u32) -> bool {
-    with(fetch, |f| f.hop.done || f.hop.redirects != hop)
+    with(fetch, |f| f.hop.done || f.hop.sends != hop)
 }
 
 fn on_request_error(
@@ -730,6 +756,10 @@ fn on_response(
         status_text,
         headers,
     };
+    if with(fetch, |f| f.hop.preflight) {
+        preflighted(fetch, &message, &head, cx)?;
+        return Ok(JsValue::undefined());
+    }
     let watch = with(fetch, |f| {
         f.gate.as_ref().map(|g| (Rc::clone(&g.net), g.head.clone()))
     });
@@ -858,6 +888,7 @@ fn follow(fetch: &JsObject, status: u16, location: &str) -> Result<(), String> {
             return Err("redirect count exceeded".into());
         }
         hop.redirects += 1;
+        hop.sends += 1;
         if ((status == 301 || status == 302) && hop.method == "POST")
             || (status == 303 && hop.method != "GET" && hop.method != "HEAD")
         {
@@ -1238,32 +1269,6 @@ fn undici_cause(error: JsValue, cx: &mut Context) -> JsResult<JsValue> {
     super::tcp::put(&cause, "name", js_text("RequestAbortedError"), cx)?;
     super::tcp::put(&cause, "cause", error, cx)?;
     Ok(cause)
-}
-
-/// The same-origin policy refused the request: the console says why, as Chromium's does, and
-/// the page gets only what Chromium's gets, `TypeError: Failed to fetch`.
-fn blocked(fetch: &JsObject, message: &str, cx: &mut Context) {
-    if with(fetch, |f| f.hop.done) {
-        return;
-    }
-    let console = crate::native::global(cx, "console").unwrap_or_default();
-    let _ = invoke(&console, "error", &[js_text(message)], cx);
-    watch(fetch, cx, |gate| gate.failed(NetError::from_code(-2)));
-    let reason = crate::native::construct_global(cx, "TypeError", &[js_text("Failed to fetch")])
-        .map(JsValue::from)
-        .unwrap_or_default();
-    end_with(fetch, reason, cx);
-}
-
-/// Whether the same-origin policy lets the request follow a redirect to `location`: the
-/// console's message when it does not.
-fn cors_redirect(fetch: &JsObject, location: &str) -> Option<String> {
-    with(fetch, |f| {
-        let hop = &mut f.hop;
-        let next = hop.url.join(location).ok()?;
-        let cors = hop.cors.as_mut()?;
-        cors.redirect(&hop.url, &next).err()
-    })
 }
 
 /// `TypeError: fetch failed`, as undici rejects with for any network error.
