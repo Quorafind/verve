@@ -1045,7 +1045,7 @@ fn a_script_in_a_template_runs_when_its_content_is_put_in_the_page() {
     let mut page = loaded(&[], &html);
     assert_eq!(page.log(), ["tpl", "tpl"]);
     let copy = format!(
-        "{LOG}<script>var s = document.createElement('script'); s.text = `__log.push(\"1\")`; document.body.append(s); document.body.append(s.cloneNode(true));</script>"
+        "{LOG}<body><script>var s = document.createElement('script'); s.text = `__log.push(\"1\")`; document.body.append(s); document.body.append(s.cloneNode(true));</script>"
     );
     let mut page = loaded(&[], &copy);
     assert_eq!(page.log(), ["1"]);

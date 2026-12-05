@@ -101,9 +101,23 @@ const DOCUMENT_METHODS: &[Method] = &[
         let id = with_dom(cx, |dom| dom.create_comment(&data));
         Ok(wrap(cx, id))
     }),
+    // A target that is no XML name, or data that would end the instruction early, is refused.
     ("createProcessingInstruction", 2, |_, args, cx| {
-        let data = opt_string(args, 1, cx)?.unwrap_or_default();
-        let id = with_dom(cx, |dom| dom.create_comment(&data));
+        let target = arg_text(args, 0, cx)?;
+        let data = arg_text(args, 1, cx)?;
+        let name_start = |c: char| c.is_alphabetic() || c == '_' || c == ':';
+        let valid = target.chars().next().is_some_and(name_start)
+            && target
+                .chars()
+                .all(|c| name_start(c) || c.is_alphanumeric() || matches!(c, '-' | '.' | '\u{b7}'));
+        if !valid || data.contains("?>") {
+            return Err(dom_error(
+                cx,
+                "Failed to execute 'createProcessingInstruction' on 'Document': The target or data is not valid.",
+                "InvalidCharacterError",
+            ));
+        }
+        let id = with_dom(cx, |dom| dom.create_processing_instruction(&target, &data));
         Ok(wrap(cx, id))
     }),
     ("createAttribute", 1, |this, args, cx| {
@@ -821,7 +835,13 @@ const IMPLEMENTATION_METHODS: &[Method] = &[
     }),
     ("createDocumentType", 3, |_, args, cx| {
         let name = arg_text(args, 0, cx)?;
-        let id = with_dom(cx, |dom| dom.create_doctype(&name));
+        let public = arg_text(args, 1, cx)?;
+        let system = arg_text(args, 2, cx)?;
+        let id = with_dom(cx, |dom| {
+            let id = dom.create_doctype(&name);
+            dom.set_doctype_ids(id, &public, &system);
+            id
+        });
         Ok(wrap(cx, id))
     }),
     ("hasFeature", 0, |_, _, _| Ok(true.into())),

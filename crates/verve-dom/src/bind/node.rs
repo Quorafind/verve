@@ -20,7 +20,7 @@ use super::node_subtypes::{install_character_data, install_doctype_and_lists, in
 use super::{
     Accessor, Method, WebIdlClass, dom_error, node_arg, node_id, node_of, opt_string, webidl_class,
 };
-use crate::dom::{Dom, Namespace, NodeId, NodeKind};
+use crate::dom::{Dom, Namespace, Node, NodeId, NodeKind};
 use crate::state::shared;
 
 /// What distinguishes a node's number among host targets: bit 40. An animation's is bit 41, in
@@ -173,6 +173,7 @@ fn class_name(dom: &Dom, id: NodeId) -> Option<&'static str> {
         NodeKind::Document => "Document",
         NodeKind::Text(_) => "Text",
         NodeKind::Comment(_) => "Comment",
+        NodeKind::ProcessingInstruction { .. } => "ProcessingInstruction",
         NodeKind::Fragment => "DocumentFragment",
         NodeKind::Doctype(_) => "DocumentType",
         NodeKind::Element(tag) => match node.namespace {
@@ -433,7 +434,12 @@ fn can_hold(
                 !dom.contains(*id, parent)
                     && matches!(
                         dom.get(*id).map(|n| &n.kind),
-                        Some(NodeKind::Element(_) | NodeKind::Doctype(_) | NodeKind::Comment(_))
+                        Some(
+                            NodeKind::Element(_)
+                                | NodeKind::Doctype(_)
+                                | NodeKind::Comment(_)
+                                | NodeKind::ProcessingInstruction { .. }
+                        )
                     )
             })
     } else {
@@ -502,6 +508,7 @@ const NODE_ACCESSORS: &[Accessor] = &[
             Ok(read_dom(cx, |dom| match dom.get(id).map(|n| &n.kind) {
                 Some(NodeKind::Element(_)) => 1,
                 Some(NodeKind::Text(_)) => 3,
+                Some(NodeKind::ProcessingInstruction { .. }) => 7,
                 Some(NodeKind::Comment(_)) => 8,
                 Some(NodeKind::Document) => 9,
                 Some(NodeKind::Doctype(_)) => 10,
@@ -520,6 +527,7 @@ const NODE_ACCESSORS: &[Accessor] = &[
                     Some(NodeKind::Element(_)) => crate::html::qualified_name(dom, id, true),
                     Some(NodeKind::Text(_)) => "#text".into(),
                     Some(NodeKind::Comment(_)) => "#comment".into(),
+                    Some(NodeKind::ProcessingInstruction(pi)) => pi.target.to_string(),
                     Some(NodeKind::Document) => "#document".into(),
                     Some(NodeKind::Doctype(name)) => name.to_string(),
                     _ => "#document-fragment".into(),
@@ -619,9 +627,9 @@ const NODE_ACCESSORS: &[Accessor] = &[
         "nodeValue",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            Ok(read_dom(cx, |dom| match dom.get(id).map(|n| &n.kind) {
-                Some(NodeKind::Text(t) | NodeKind::Comment(t)) => js_text(t),
-                _ => JsValue::null(),
+            Ok(read_dom(cx, |dom| match dom.get(id).and_then(Node::data) {
+                Some(t) => js_text(t),
+                None => JsValue::null(),
             }))
         }),
         // A text's or a comment's own; on anything else, nothing.

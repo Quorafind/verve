@@ -65,6 +65,14 @@ fn write(dom: &Dom, id: NodeId, out: &mut String, raw: bool, xml: bool) {
                 out.push_str(data);
                 out.push_str("-->");
             }
+            // HTML writes `<?target data>`; XML closes it with `?>`.
+            NodeKind::ProcessingInstruction(pi) => {
+                out.push_str("<?");
+                out.push_str(&pi.target);
+                out.push(' ');
+                out.push_str(&pi.data);
+                out.push_str(if xml { "?>" } else { ">" });
+            }
             NodeKind::Doctype(name) => {
                 out.push_str("<!DOCTYPE ");
                 out.push_str(name);

@@ -10,6 +10,9 @@ impl Dom {
         } else {
             name.to_owned()
         };
+        if name == "form" {
+            self.unlink_form(id);
+        }
         let old = if self.record_mutations || self.watch_attrs {
             self.get_attr(id, &name)
         } else {
@@ -53,6 +56,9 @@ impl Dom {
         }
         if saw_inherit {
             self.inline_inherit = true;
+        }
+        if name == "nonce" && self.get(id).is_some_and(|n| n.is_element()) {
+            self.nonces.insert(id, value.to_owned());
         }
         if matches!(name.as_str(), "src" | "srcdoc") && !self.is_blank_iframe(id) {
             self.detach_iframe_document(id);
@@ -107,6 +113,9 @@ impl Dom {
         } else {
             name.to_owned()
         };
+        if name == "form" {
+            self.unlink_form(id);
+        }
         let old = self.get_attr(id, &name);
         if old.is_none() {
             return;
@@ -128,6 +137,9 @@ impl Dom {
             } else {
                 self.mark(id);
             }
+        }
+        if name == "nonce" && self.get(id).is_some_and(|n| n.is_element()) {
+            self.nonces.insert(id, String::new());
         }
         if matches!(name.as_str(), "src" | "srcdoc") && !self.is_blank_iframe(id) {
             self.detach_iframe_document(id);
@@ -156,6 +168,11 @@ impl Dom {
             "style" => node.attr("style").map(|_| style_text(node)),
             other => node.attr(other).map(str::to_owned),
         }
+    }
+
+    /// Sets the element's cryptographic nonce, leaving its `nonce` attribute as it is.
+    pub fn set_nonce(&mut self, id: NodeId, nonce: &str) {
+        self.nonces.insert(id, nonce.to_owned());
     }
 
     /// Every attribute, `class` and `style` as their text, in the order they were set.
@@ -273,4 +290,11 @@ fn style_text(node: &Node) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The classes `value` names: its words between runs of ASCII whitespace.
+pub(crate) fn class_words(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(['\t', '\n', '\x0C', '\r', ' '])
+        .filter(|word| !word.is_empty())
 }

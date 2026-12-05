@@ -17,6 +17,7 @@ use crate::input::LastInput;
 pub(crate) mod atoms;
 mod attr_ids;
 mod attrs;
+mod copies;
 mod edit;
 mod fields;
 mod ids;
@@ -28,7 +29,9 @@ mod node;
 mod ranges;
 mod reclaim;
 mod shadow;
+mod text;
 
+pub(crate) use attrs::class_words;
 pub(crate) use edit::Edit;
 pub(crate) use ids::pseudo_place;
 pub use ids::{DEFAULT_MAX_NODES, is_pseudo_node, pseudo_node};
@@ -37,7 +40,7 @@ use iframe::Iframes;
 pub(crate) use mutation::AttrChange;
 pub use mutation::Mutation;
 pub use names::{camel_name, css_name, parse_style};
-pub use node::{ControlState, ElementData, Namespace, Node, NodeId, NodeKind};
+pub use node::{ControlState, ElementData, Instruction, Namespace, Node, NodeId, NodeKind};
 pub(crate) use ranges::{Contents, Ranges, utf16_len};
 pub use ranges::{Direction, RangeData, RangeError};
 use shadow::Shadows;
@@ -64,6 +67,16 @@ pub struct Dom {
     started: HashSet<NodeId>,
     /// The `<link>`s the page's own parser made.
     parser_made: HashSet<NodeId>,
+    /// Each element's cryptographic nonce, HTML's `[[CryptographicNonce]]`, for those whose
+    /// `nonce` was ever set: what `nonce` reads, which setting it changes without the attribute.
+    nonces: HashMap<NodeId, String>,
+    /// Each doctype's public and system identifiers, for those that have any.
+    doctype_ids: HashMap<NodeId, (String, String)>,
+    /// The form the parser gave each control it made while a form was open, by the control:
+    /// HTML's "parser inserted flag", which keeps a control in `<table><form><tr><td><input>`
+    /// the form's though the form is not around it. It lasts until the two are no longer in
+    /// one tree, or the control's `form` attribute changes.
+    form_links: HashMap<NodeId, NodeId>,
     pub html: NodeId,
     pub head: NodeId,
     pub body: NodeId,
@@ -165,6 +178,9 @@ impl Dom {
             document: 0,
             started: HashSet::new(),
             parser_made: HashSet::new(),
+            nonces: HashMap::new(),
+            doctype_ids: HashMap::new(),
+            form_links: HashMap::new(),
             html: 0,
             head: 0,
             body: 0,
@@ -603,6 +619,45 @@ impl Dom {
         self.insert(Node::new(NodeKind::Doctype(name.into())))
     }
 
+    /// Gives the doctype its public and system identifiers.
+    pub fn set_doctype_ids(&mut self, id: NodeId, public: &str, system: &str) {
+        if public.is_empty() && system.is_empty() {
+            self.doctype_ids.remove(&id);
+        } else {
+            self.doctype_ids
+                .insert(id, (public.to_owned(), system.to_owned()));
+        }
+    }
+
+    /// Makes `form` the form owner of `control`, which the parser just made while `form` was its
+    /// form element pointer.
+    pub(crate) fn link_form(&mut self, control: NodeId, form: NodeId) {
+        self.form_links.insert(control, form);
+    }
+
+    /// Forgets the parser's form for `control`: its `form` attribute changed.
+    pub(crate) fn unlink_form(&mut self, control: NodeId) {
+        self.form_links.remove(&control);
+    }
+
+    /// The doctype's public and system identifiers, `""` for those it has not.
+    pub fn doctype_ids(&self, id: NodeId) -> (&str, &str) {
+        self.doctype_ids
+            .get(&id)
+            .map_or(("", ""), |(public, system)| {
+                (public.as_str(), system.as_str())
+            })
+    }
+
+    pub fn create_processing_instruction(&mut self, target: &str, data: &str) -> NodeId {
+        self.insert(Node::new(NodeKind::ProcessingInstruction(Box::new(
+            node::Instruction {
+                target: target.into(),
+                data: Arc::from(data),
+            },
+        ))))
+    }
+
     /// A document of its own, outside the window's: what `DOMParser` makes.
     pub fn create_document(&mut self) -> NodeId {
         self.insert(Node::new(NodeKind::Document))
@@ -911,6 +966,18 @@ impl Dom {
         if let Some(node) = self.node_mut(id) {
             node.set_parent(None);
         }
+        // A control the parser gave a form loses it once the two are in different trees.
+        if !self.form_links.is_empty() {
+            let apart: Vec<NodeId> = self
+                .form_links
+                .iter()
+                .filter(|(control, form)| self.root_of(**control) != self.root_of(**form))
+                .map(|(control, _)| *control)
+                .collect();
+            for control in apart {
+                self.form_links.remove(&control);
+            }
+        }
         if self
             .focused
             .is_some_and(|focused| self.contains(id, focused))
@@ -948,7 +1015,10 @@ impl Dom {
         let child_kind = &self.get(child).expect("checked").kind;
         if matches!(
             parent_kind,
-            NodeKind::Text(_) | NodeKind::Comment(_) | NodeKind::Doctype(_)
+            NodeKind::Text(_)
+                | NodeKind::Comment(_)
+                | NodeKind::ProcessingInstruction(_)
+                | NodeKind::Doctype(_)
         ) || matches!(child_kind, NodeKind::Document)
         {
             return false;
@@ -1103,82 +1173,6 @@ impl Dom {
         self.mark(id);
     }
 
-    /// The text of the node and everything in it, as `textContent` reads it.
-    pub fn text_content(&self, id: NodeId) -> String {
-        // A comment's is its own data; inside anything else, comments are no text.
-        if let Some(NodeKind::Comment(data)) = self.get(id).map(|n| &n.kind) {
-            return data.to_string();
-        }
-        let mut out = String::new();
-        self.collect_text(id, &mut out);
-        out
-    }
-
-    fn collect_text(&self, id: NodeId, out: &mut String) {
-        let mut stack = vec![id];
-        while let Some(at) = stack.pop() {
-            let Some(node) = self.get(at) else { continue };
-            match &node.kind {
-                NodeKind::Text(text) => out.push_str(text),
-                NodeKind::Comment(_) | NodeKind::Doctype(_) => {}
-                _ => stack.extend(node.children().iter().rev()),
-            }
-        }
-    }
-
-    /// Replaces everything in the node with one run of text, as setting `textContent` does; a
-    /// text node's or a comment's own data, for those.
-    pub fn set_text(&mut self, id: NodeId, text: &str) {
-        let old = match self.get(id).map(|n| &n.kind) {
-            Some(NodeKind::Text(own) | NodeKind::Comment(own)) => Some(own.to_string()),
-            _ => None,
-        };
-        if let Some(old) = old {
-            if old == text {
-                return;
-            }
-            if !self.ranges.quiet && !self.ranges.is_empty() {
-                self.ranges_data_replaced(id, 0, utf16_len(&old), utf16_len(text));
-            }
-            if let Some(Node {
-                kind: NodeKind::Text(own) | NodeKind::Comment(own),
-                ..
-            }) = self.node_mut(id)
-            {
-                *own = Arc::from(text);
-            }
-            self.mark(id);
-            self.record(Mutation::CharacterData { target: id, old });
-            return;
-        }
-        self.empty(id);
-        if !text.is_empty() {
-            let run = self.create_text(text);
-            self.append(id, run);
-        }
-    }
-
-    /// 解析器追加相邻文本时只扩展尾部，不反复复制已有内容。
-    pub(crate) fn append_text(&mut self, id: NodeId, text: &str) {
-        let old = self
-            .record_mutations
-            .then(|| self.get(id).and_then(Node::data).unwrap_or("").to_owned());
-        if let Some(Node {
-            kind: NodeKind::Text(own),
-            ..
-        }) = self.node_mut(id)
-        {
-            let mut joined = String::with_capacity(own.len() + text.len());
-            joined.push_str(own);
-            joined.push_str(text);
-            *own = Arc::from(joined);
-            self.mark(id);
-            if let Some(old) = old {
-                self.record(Mutation::CharacterData { target: id, old });
-            }
-        }
-    }
-
     /// Every element under `root`, in document order, `root` itself left out.
     pub fn descendants(&self, root: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
@@ -1237,68 +1231,6 @@ impl Dom {
         };
         let scope = self.scope_of(root);
         selector.select(self, self.descendants(root), Some(scope), false)
-    }
-
-    /// A copy of the node — and of everything in it, when `deep`. The copy is in no tree.
-    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> Option<NodeId> {
-        let copy = self.clone_one(id)?;
-        if deep {
-            self.clone_descendants(id, copy);
-        }
-        Some(copy)
-    }
-
-    /// Copies what is under `from` to under `to`. A loop, not a recursion: a tree of any depth is
-    /// copied.
-    fn clone_descendants(&mut self, from: NodeId, to: NodeId) {
-        let mut stack = vec![(from, to)];
-        while let Some((from, to)) = stack.pop() {
-            let copies = self.clone_children(from, to, &mut stack);
-            if let Some(node) = self.node_mut(to) {
-                *node.children_mut() = node::Children::from_vec(copies);
-            }
-        }
-    }
-
-    /// Copies the children of `from` as the children of `to` (the copies get `to` as their
-    /// parent), and queues each pair of original and copy on `stack` to be copied in turn.
-    fn clone_children(
-        &mut self,
-        from: NodeId,
-        to: NodeId,
-        stack: &mut Vec<(NodeId, NodeId)>,
-    ) -> Vec<NodeId> {
-        let children = self.children(from).to_vec();
-        let mut copies = Vec::with_capacity(children.len());
-        for child in children {
-            let Some(made) = self.clone_one(child) else {
-                continue;
-            };
-            if let Some(node) = self.node_mut(made) {
-                node.set_parent(Some(to));
-            }
-            self.roots.remove(&made);
-            copies.push(made);
-            stack.push((child, made));
-        }
-        copies
-    }
-
-    /// A copy of the node alone, in no tree.
-    fn clone_one(&mut self, id: NodeId) -> Option<NodeId> {
-        let mut node = self.get(id)?.clone();
-        *node.children_mut() = node::Children::Empty;
-        node.set_parent(None);
-        let style = node.tag() == Some("style");
-        let copy = self.insert(node);
-        if style {
-            self.styles.insert(copy);
-        }
-        // A script that has run has run: so does its copy (HTML's "already started").
-        if self.started.contains(&id) {
-            self.started.insert(copy);
-        }
-        Some(copy)
     }
 
     /// Whether the node is drawn: in the document, and neither it nor anything it is in hidden

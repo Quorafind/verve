@@ -327,6 +327,10 @@ fn describe(dom: &Dom, node: NodeId) -> (RowKind, String) {
         }
         NodeKind::Text(text) => (RowKind::Text, format!("\"{}\"", short(text.trim()))),
         NodeKind::Comment(text) => (RowKind::Comment, format!("<!-- {} -->", short(text.trim()))),
+        NodeKind::ProcessingInstruction(pi) => (
+            RowKind::Comment,
+            format!("<?{} {}>", pi.target, short(pi.data.trim())),
+        ),
         NodeKind::Doctype(name) => (RowKind::Doctype, format!("<!DOCTYPE {name}>")),
         NodeKind::Document | NodeKind::Fragment => (RowKind::Element, String::new()),
     }

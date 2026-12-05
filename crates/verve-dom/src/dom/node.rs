@@ -23,8 +23,19 @@ pub enum NodeKind {
     /// `<!-- … -->`: in the tree, never drawn — what frameworks anchor their blocks to.
     Comment(Arc<str>),
     Fragment,
-    /// `<!DOCTYPE html>`, by its name.
+    /// `<!DOCTYPE html>`, by its name (its public and system identifiers are kept beside it,
+    /// in the document).
     Doctype(Box<str>),
+    /// `<?target data>`: a processing instruction, character data like a comment. Boxed, so a
+    /// node's kind stays as small as the other kinds make it.
+    ProcessingInstruction(Box<Instruction>),
+}
+
+/// A processing instruction's target and its data, the data shared as a text node's is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instruction {
+    pub target: Box<str>,
+    pub data: Arc<str>,
 }
 
 /// The namespace an element is in, as `namespaceURI` answers it.
@@ -632,10 +643,20 @@ impl Node {
             .map(|(_, value)| value.as_ref())
     }
 
-    /// The text of a text node or a comment.
+    /// The text of a text node, a comment or a processing instruction.
     pub fn data(&self) -> Option<&str> {
         match &self.kind {
             NodeKind::Text(text) | NodeKind::Comment(text) => Some(text),
+            NodeKind::ProcessingInstruction(instruction) => Some(&instruction.data),
+            _ => None,
+        }
+    }
+
+    /// The text [`Node::data`] reads, to replace.
+    pub(crate) fn data_mut(&mut self) -> Option<&mut Arc<str>> {
+        match &mut self.kind {
+            NodeKind::Text(text) | NodeKind::Comment(text) => Some(text),
+            NodeKind::ProcessingInstruction(instruction) => Some(&mut instruction.data),
             _ => None,
         }
     }

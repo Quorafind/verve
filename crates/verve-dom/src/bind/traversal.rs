@@ -50,6 +50,7 @@ fn shown(dom: &Dom, id: NodeId, what: u32) -> bool {
     let bit = match dom.get(id).map(|n| &n.kind) {
         Some(NodeKind::Element(_)) => 0x1,
         Some(NodeKind::Text(_)) => 0x4,
+        Some(NodeKind::ProcessingInstruction(_)) => 0x40,
         Some(NodeKind::Comment(_)) => 0x80,
         Some(NodeKind::Document) => 0x100,
         Some(NodeKind::Fragment) => 0x400,

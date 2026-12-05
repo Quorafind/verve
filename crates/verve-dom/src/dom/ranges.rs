@@ -14,7 +14,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use super::{Dom, NodeId, NodeKind};
+use super::{Dom, Node, NodeId, NodeKind};
 use crate::field::utf16_offset_to_utf8;
 use crate::layout_provider::Boundary;
 
@@ -347,10 +347,13 @@ impl Dom {
 impl Dom {
     /// How many places a boundary may be at in `id`: units of text, children otherwise.
     pub fn node_length(&self, id: NodeId) -> usize {
-        match self.get(id).map(|n| &n.kind) {
-            Some(NodeKind::Text(t) | NodeKind::Comment(t)) => utf16_len(t),
-            Some(NodeKind::Doctype(_)) | None => 0,
-            Some(_) => self.children(id).len(),
+        let Some(node) = self.get(id) else {
+            return 0;
+        };
+        match (&node.kind, node.data()) {
+            (_, Some(t)) => utf16_len(t),
+            (NodeKind::Doctype(_), _) => 0,
+            _ => self.children(id).len(),
         }
     }
 
@@ -358,15 +361,15 @@ impl Dom {
     pub fn is_character_data(&self, id: NodeId) -> bool {
         matches!(
             self.get(id).map(|n| &n.kind),
-            Some(NodeKind::Text(_) | NodeKind::Comment(_))
+            Some(NodeKind::Text(_) | NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. })
         )
     }
 
     /// The characters of a text or comment node between two UTF-16 offsets.
     pub fn data_between(&self, id: NodeId, from: usize, to: usize) -> String {
-        match self.get(id).map(|n| &n.kind) {
-            Some(NodeKind::Text(t) | NodeKind::Comment(t)) => utf16_slice(t, from, to).to_owned(),
-            _ => String::new(),
+        match self.get(id).and_then(Node::data) {
+            Some(t) => utf16_slice(t, from, to).to_owned(),
+            None => String::new(),
         }
     }
 
@@ -595,8 +598,7 @@ impl Dom {
     /// Replaces `count` units of a text node's data from `offset` with `data`; boundaries in it
     /// follow. Clamps `offset` and `count` onto the data.
     pub fn replace_data(&mut self, id: NodeId, offset: usize, count: usize, data: &str) {
-        let Some(NodeKind::Text(own) | NodeKind::Comment(own)) = self.get(id).map(|n| &n.kind)
-        else {
+        let Some(own) = self.get(id).and_then(Node::data) else {
             return;
         };
         let total = utf16_len(own);
@@ -857,7 +859,7 @@ impl Dom {
         );
         if matches!(
             self.get(container).map(|n| &n.kind),
-            Some(NodeKind::Comment(_))
+            Some(NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. })
         ) || text && self.parent(container).is_none()
             || container == node
         {
