@@ -1039,6 +1039,16 @@ fn overflow_for(reader: &Reader, tag: Option<&str>) -> [Clip; 2] {
     let pair = overflow_pair(reader);
     if tag == Some("iframe") && reader.snapshot.dom.iframe_document(reader.node).is_some() {
         pair.map(|clip| if clip.clips() { clip } else { Clip::Hidden })
+    } else if crate::controls::is_text_field(reader.snapshot, reader.node) {
+        // The sheet gives a text field `overflow: clip`, yet its text scrolls to the caret, as
+        // in Chromium, whose inner editor is the scroller: here the field itself scrolls.
+        pair.map(|clip| {
+            if clip == Clip::Cut {
+                Clip::Hidden
+            } else {
+                clip
+            }
+        })
     } else {
         pair
     }
