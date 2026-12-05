@@ -101,8 +101,10 @@ boa_heap = { workspace = true, features = ["thin-vec", "boa_string", "arrayvec"]
 boa_interner.workspace = true
 boa_jit_abi.workspace = true
 boa_macros.workspace = true
+boa_masm.workspace = true
 boa_ast.workspace = true
 boa_parser.workspace = true
+boa_regex.workspace = true
 boa_string.workspace = true
 cow-utils.workspace = true
 futures-lite.workspace = true

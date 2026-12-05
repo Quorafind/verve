@@ -144,8 +144,8 @@ impl CompiledRegex {
             out.push(m);
             if s < e {
                 pos = e;
-            } else if let Some((_, n)) = inp.step(e, false, uni) {
-                pos = n;
+            } else if e < inp.len() {
+                pos = inp.advance(e, uni);
             } else {
                 break;
             }
@@ -170,8 +170,12 @@ impl CompiledRegex {
             limit,
             rev: false,
         };
-        let (sticky, mut pos) = (prog.flags.contains(Flags::STICKY), start);
-        while let Some(cand) = find_pf(inp, pos, &prog.prefilter, sticky) {
+        let (sticky, uni, mut pos) = (
+            prog.flags.contains(Flags::STICKY),
+            prog.flags.contains(Flags::UNICODE),
+            start,
+        );
+        while let Some(cand) = find_pf(inp, pos, &prog.prefilter, sticky, uni) {
             vm.slots.fill(None);
             vm.marks.fill(0);
             vm.undo.clear();
@@ -184,7 +188,7 @@ impl CompiledRegex {
             if sticky {
                 break;
             }
-            pos = cand + 1;
+            pos = inp.advance(cand, uni);
         }
         Ok(None)
     }
@@ -193,6 +197,8 @@ pub(crate) trait Input {
     fn len(&self) -> usize;
     fn unit(&self, i: usize) -> u16;
     fn step(&self, pos: usize, rev: bool, uni: bool) -> Option<(u32, usize)>;
+    fn advance(&self, pos: usize, uni: bool) -> usize;
+    fn is_trailing_surrogate_at(&self, pos: usize) -> bool;
 }
 impl Input for [u8] {
     fn len(&self) -> usize {
@@ -204,6 +210,12 @@ impl Input for [u8] {
     fn step(&self, pos: usize, rev: bool, _: bool) -> Option<(u32, usize)> {
         let i = if rev { pos.checked_sub(1)? } else { pos };
         Some((u32::from(*self.get(i)?), if rev { i } else { i + 1 }))
+    }
+    fn advance(&self, pos: usize, _uni: bool) -> usize {
+        pos.saturating_add(1)
+    }
+    fn is_trailing_surrogate_at(&self, _pos: usize) -> bool {
+        false
     }
 }
 impl Input for [u16] {
@@ -227,12 +239,29 @@ impl Input for [u16] {
         }
         Some((u32::from(u), if rev { i } else { i + 1 }))
     }
+    fn advance(&self, pos: usize, uni: bool) -> usize {
+        if uni
+            && pos + 1 < self.len()
+            && (0xD800..=0xDBFF).contains(&self[pos])
+            && (0xDC00..=0xDFFF).contains(&self[pos + 1])
+        {
+            return pos + 2;
+        }
+        pos.saturating_add(1)
+    }
+    fn is_trailing_surrogate_at(&self, pos: usize) -> bool {
+        pos > 0
+            && pos < self.len()
+            && (0xD800..=0xDBFF).contains(&self[pos - 1])
+            && (0xDC00..=0xDFFF).contains(&self[pos])
+    }
 }
 pub(crate) fn find_pf<I: Input + ?Sized>(
     inp: &I,
     pos: usize,
     pf: &Prefilter,
     sticky: bool,
+    uni: bool,
 ) -> Option<usize> {
     let n = inp.len();
     let pre = |p: &[u16], i: usize| p.iter().enumerate().all(|(k, &u)| inp.unit(i + k) == u);
@@ -242,10 +271,15 @@ pub(crate) fn find_pf<I: Input + ?Sized>(
         Prefilter::LiteralPrefix(p) => {
             let max = n.checked_sub(p.len())?;
             (!p.is_empty() && pos <= max).then_some(())?;
-            (pos..=if sticky { pos } else { max }).find(|&i| pre(p, i))
+            (pos..=if sticky { pos } else { max })
+                .find(|&i| (!uni || !inp.is_trailing_surrogate_at(i)) && pre(p, i))
         }
         Prefilter::AsciiStartBitmap(b) => {
-            let end = if sticky { (pos + 1).min(n) } else { n };
+            let end = if sticky {
+                pos.saturating_add(1).min(n)
+            } else {
+                n
+            };
             (pos..end).find(|&i| ascii_bit(*b, u32::from(inp.unit(i))))
         }
     }
