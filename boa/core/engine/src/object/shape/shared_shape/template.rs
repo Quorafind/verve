@@ -177,6 +177,49 @@ impl ObjectTemplate {
         let (elems, kind) = Elements::from_slice_in(values, heap);
         self.create_array_in(len, elems, kind, heap)
     }
+
+    /// Direct fast constructor for an [`ArrayObjectCell`] whose shape already defines `named.len()`
+    /// trailing named properties stored in a [`SlotArray`] (e.g. `RegExp` match arrays).
+    #[must_use]
+    pub(crate) fn create_array_with_named_slots_in(
+        &self,
+        values: &[JsValue],
+        named: &[JsValue],
+        heap: &mut Heap,
+    ) -> JsObject {
+        debug_assert!(self.shape.is_array_kind());
+        let len = u32::try_from(values.len()).expect("array literal length fits in u32");
+        let (elems, _) = Elements::from_slice_in(values, heap);
+        let elem_root = elems.map(|e| TempRoot::new(e.cell_ptr()));
+
+        let slot_arr = SlotArray::alloc_in(
+            u32::try_from(named.len()).expect("named slot count fits in u32"),
+            heap,
+        );
+        for (i, val) in named.iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            slot_arr.set(i as u32, TracedValue::from_js_value(val.clone()));
+        }
+        let slot_root = TempRoot::new(slot_arr.cell_ptr());
+
+        let obj_cell = alloc_array_cell_in(self.shape.cell_ptr(), ObjectFlags::EMPTY, len, heap);
+        if let Some(ref er) = elem_root {
+            cell_header(obj_cell).set_elements(
+                obj_cell,
+                er.cell_ptr()
+                    .to_raw_value()
+                    .expect("ElementsCell fits in RawValue"),
+            );
+        }
+        cell_header(obj_cell).set_slots(
+            obj_cell,
+            slot_root
+                .cell_ptr()
+                .to_raw_value()
+                .expect("SlotArrayCell fits in RawValue"),
+        );
+        cell_to_js_object(obj_cell)
+    }
 }
 
 enum PackedSlot {

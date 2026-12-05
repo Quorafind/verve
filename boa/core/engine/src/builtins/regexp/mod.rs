@@ -1219,16 +1219,29 @@ impl RegExp {
         debug_assert!(n < (1u64 << 32) - 1);
 
         let (groups, group_names) = Self::make_groups(input, match_value, has_indices, context)?;
+        let named = [JsValue::from(start), input.clone().into(), groups];
 
-        let mut elements = ThinVec::with_capacity(n as usize + 1);
-        elements.push(input.get_expect(start..end).into());
-        for i in 1..=n {
-            elements.push(Self::capture_value(input, match_value.group(i as usize)));
-        }
-        let a = Array::create_array_from_list(elements, context);
-        a.create_data_property_or_throw(js_string!("index"), start, context)?;
-        a.create_data_property_or_throw(js_string!("input"), input.clone(), context)?;
-        a.create_data_property_or_throw(js_string!("groups"), groups, context)?;
+        let a = if n == 0 {
+            let single = [JsValue::from(input.get_expect(start..end))];
+            context
+                .intrinsics()
+                .templates()
+                .regexp_match_array()
+                .clone()
+                .create_array_with_named_slots_in(&single, &named, &mut context.heap)
+        } else {
+            let mut elements = ThinVec::with_capacity(n as usize + 1);
+            elements.push(input.get_expect(start..end).into());
+            for i in 1..=n {
+                elements.push(Self::capture_value(input, match_value.group(i as usize)));
+            }
+            context
+                .intrinsics()
+                .templates()
+                .regexp_match_array()
+                .clone()
+                .create_array_with_named_slots_in(&elements, &named, &mut context.heap)
+        };
 
         if has_indices {
             let indices = Self::make_match_indices(match_value, n, group_names, context)?;

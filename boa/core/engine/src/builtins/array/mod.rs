@@ -1328,16 +1328,35 @@ impl Array {
             return Ok(JsValue::undefined());
         }
 
-        // Fast path for packed arrays with writable length: shift elements left in place.
+        // Fast path for dense (packed or clean-proto holey) arrays with writable length.
         if o.is_array()
             && !o.is_prototype_or_watched()
             && let Ok(len_u32) = u32::try_from(len)
-            && let Some(first) = o
-                .borrow_mut()
-                .properties_mut()
-                .shift_dense_in(len_u32, &mut context.heap)
         {
-            return Ok(first);
+            let array_proto = context
+                .protectors()
+                .is_intact(ProtectorKind::NoElements)
+                .then(|| {
+                    context
+                        .intrinsics()
+                        .constructors()
+                        .array()
+                        .prototype()
+                        .cell_ptr()
+                });
+            let shifted = {
+                let mut borrowed = o.borrow_mut();
+                let default_proto_clean =
+                    array_proto.is_some() && borrowed.shape().prototype_ptr() == array_proto;
+                borrowed.properties_mut().shift_dense_in(
+                    len_u32,
+                    default_proto_clean,
+                    &mut context.heap,
+                )
+            };
+            if let Some(first) = shifted {
+                return Ok(first);
+            }
         }
 
         // 4. Let first be ? Get(O, "0").
