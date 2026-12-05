@@ -102,12 +102,14 @@ fn a_frame_shows_the_document_its_src_names_before_the_window_loads() {
 fn a_frame_that_says_no_encoding_is_in_its_parents_when_they_share_an_origin() {
     let page = "<meta charset=euc-kr><iframe id=f src=c.html></iframe><iframe id=g src=//other/c.html></iframe>";
     let child: &[u8] = b"<p id=p>\xc7\xd1</p>";
-    let probe = "[f.contentDocument.characterSet, f.contentDocument.getElementById('p').textContent, \
-                 g.contentDocument, g.contentWindow.document, g.contentWindow.location.href].join()";
+    let probe = "var reach = (step) => { try { return step() } catch (e) { return e.name } }; \
+                 [f.contentDocument.characterSet, f.contentDocument.getElementById('p').textContent, \
+                 g.contentDocument, reach(() => g.contentWindow.document), \
+                 reach(() => g.contentWindow.location.href)].join()";
     // The other origin's frame is shown, but its document is its own.
     assert_eq!(
         loaded(page, &[("c.html", child, "text/html")], probe),
-        "EUC-KR,\u{d55c},,,http://other/c.html"
+        "EUC-KR,\u{d55c},,SecurityError,SecurityError"
     );
 }
 
@@ -287,7 +289,7 @@ fn a_frames_location_and_history_move_the_frame_alone() {
             "var w = f.contentWindow; w.location.hash = 'x';              [w.location.href, w.document.URL, document.URL].join()",
             "w.history.pushState(null, '', 'e.html?q');              [w.location.pathname, w.location.search, document.URL].join()",
             "w.location.href = 'd.html'; ''",
-            "[f.contentDocument.getElementById('p').textContent,               f.contentWindow.location.pathname, f.contentWindow !== w, document.URL].join()",
+            "[f.contentDocument.getElementById('p').textContent,               f.contentWindow.location.pathname, f.contentWindow === w, document.URL].join()",
         ],
     );
     assert_eq!(
@@ -324,6 +326,95 @@ fn a_frame_of_another_origin_is_reached_by_messages_both_ways() {
             "null",
             "\"ready\"|http://other|true \
              {\"echo\":\"hi\",\"from\":\"http://page\",\"self\":\"http://other\"}|http://other|true"
+        ]
+    );
+}
+
+#[test]
+fn a_frames_window_is_one_object_whatever_the_frame_shows() {
+    let page = "<iframe id=f src=c.html></iframe>";
+    let c: &[u8] = b"<p id=p>c</p>";
+    let d: &[u8] = b"<p id=p>d</p>";
+    let answers = session(
+        page,
+        &[("c.html", c, "text/html"), ("d.html", d, "text/html")],
+        &[
+            "var w = f.contentWindow; w.location.href = '//other/d.html'; ''",
+            "[f.contentWindow === w, frames[0] === w, window[0] === w, f.contentDocument].join()",
+            "try { w.document; 'reached' } catch (e) { e.name + ': ' + e.message.slice(0, 104) }",
+            "w.location.href = 'http://page/c.html'; ''",
+            "[f.contentWindow === w, w.document.getElementById('p').textContent].join()",
+            "var g = f, d = f.contentDocument; g.remove(); \
+             [w.closed, g.contentWindow, w.document === d, w.status, w.parent, w.top].join()",
+            "document.body.append(g); ''",
+            "[g.contentWindow !== w, g.contentWindow.parent === window, w.closed, w.parent].join()",
+        ],
+    );
+    assert_eq!(
+        answers,
+        [
+            "",
+            "true,true,true,",
+            "SecurityError: Blocked a frame with origin \"http://page\" from accessing a \
+             cross-origin frame with origin \"http://other\"",
+            "",
+            "true,c",
+            "true,,true,,,",
+            "",
+            "true,true,true,",
+        ]
+    );
+}
+
+#[test]
+fn a_frames_own_code_sees_its_window_as_its_parent_does() {
+    let page = "<iframe id=f src=c.html></iframe>";
+    let c: &[u8] = b"<p id=p>c</p>";
+    let probe = "var w = f.contentWindow; [w.eval(\"[this === window, globalThis === window, \
+        self === window, frames === window, document.defaultView === window, \
+        (function () { return this })() === window, parent.frames[0] === window].join()\"), \
+        w.eval(\"var r; addEventListener('x', function (e) { r = [e.target === window, \
+        e.currentTarget === window, this === window].join() }); dispatchEvent(new Event('x')); r\"), \
+        [w.window === w, w.parent === window, w.top === window, w.document.defaultView === w, \
+        w instanceof w.Window].join()].join(' | ')";
+    assert_eq!(
+        loaded(page, &[("c.html", c, "text/html")], probe),
+        "true,true,true,true,true,true,true | true,true,true | true,true,true,true,true"
+    );
+}
+
+#[test]
+fn a_window_of_another_origin_offers_only_what_crosses() {
+    let page = "<script>var got; addEventListener('message', e => got = e.data);</script>\
+                <iframe id=f src=//other/c.html></iframe>";
+    // The frame looks at the window: its parent, of another origin.
+    let child: &[u8] = b"<script>var r = []; try { parent.document } catch (e) { r.push(e.name) } \
+        r.push(parent === top, parent.parent === parent, parent.self === parent, parent.length, \
+        parent[0] === window, typeof parent.postMessage, parent.opener, parent.then, \
+        Object.getPrototypeOf(parent)); parent.postMessage(r.join(), '*');</script>";
+    let answers = session(
+        page,
+        &[("c.html", child, "text/html")],
+        &[
+            "got",
+            "var w = f.contentWindow; [w.postMessage === w.postMessage, w.location === w.location, \
+             w.window === w, w.parent === window, w.top === window, w.closed, w.length, \
+             Object.getPrototypeOf(w), Object.isExtensible(w), \
+             Object.getOwnPropertyNames(w).join(' ')].join()",
+            "var errors = []; for (const step of [() => w.location.href, () => w.name, \
+             () => { w.foo = 1 }, () => Object.defineProperty(w, 'foo', {value: 1}), \
+             () => delete w.location, () => 'foo' in w, () => w.location.hash]) \
+             { try { step(); errors.push('ok') } catch (e) { errors.push(e.name) } } errors.join()",
+        ],
+    );
+    assert_eq!(
+        answers,
+        [
+            "SecurityError,true,true,true,1,true,function,,,",
+            "true,true,true,true,true,false,0,,true,window self location close closed focus blur \
+             frames length top opener parent postMessage then",
+            "SecurityError,SecurityError,SecurityError,SecurityError,SecurityError,SecurityError,\
+             SecurityError",
         ]
     );
 }

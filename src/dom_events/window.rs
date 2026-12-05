@@ -2,7 +2,7 @@
 //! realm's own. Every isolated world's window is the first world's, and shares its listeners; a
 //! frame's window (`crate::world::make_frame_world`) is one of its own.
 
-use boa_engine::{Context, Finalize, JsObject, JsResult, Trace};
+use boa_engine::{Context, Finalize, JsObject, JsResult, JsValue, Trace};
 
 use super::{Kind, TargetData, classes};
 use crate::world::{
@@ -21,14 +21,46 @@ pub(super) fn running(context: &Context) -> Option<JsObject> {
 }
 
 /// The target of the window whose global object `object` is: the running realm's, or another's
-/// (a frame's window, reached from its parent's code or by an event its document heard).
+/// (a frame's window, reached from its parent's code or by an event its document heard). A
+/// host's `WindowProxy` stands for the window it shows now (see [`set_window_proxies`]).
 pub(super) fn of(object: &JsObject, context: &Context) -> Option<JsObject> {
     if JsObject::equals(object, &context.global_object()) {
         return running(context);
     }
-    let world = world_of_global(context, object)?;
+    let world = match world_of_global(context, object) {
+        Some(world) => world,
+        None => {
+            let window = context.get_data::<WindowProxies>()?.0(object, context)?;
+            world_of_global(context, &window)?
+        }
+    };
     let realm = world_realm(context, world)?;
     realm_data_of::<WindowTarget>(&realm).map(|w| w.0.clone())
+}
+
+/// What code sees of `target`: a frame's window (its world's global object) is seen through its
+/// `WindowProxy`, as `this`, `target` and `currentTarget` of what is heard there.
+pub(super) fn exposed(target: &JsValue, context: &Context) -> JsValue {
+    let Some(object) = target.as_object() else {
+        return target.clone();
+    };
+    world_of_global(context, &object)
+        .filter(|world| *world != MAIN_WORLD)
+        .and_then(|world| crate::world::window_proxy_of(context, world))
+        .map_or_else(|| target.clone(), JsValue::from)
+}
+
+/// How a host finds the window a `WindowProxy` of its own shows now.
+struct WindowProxies(fn(&JsObject, &Context) -> Option<JsObject>);
+
+/// Lets `window_of` say which window (global object) an object that stands for one shows now,
+/// as a host's `WindowProxy` does: `addEventListener` and `dispatchEvent` called on it reach that
+/// window's listeners. `None` for any other object.
+pub fn set_window_proxies(
+    context: &mut Context,
+    window_of: fn(&JsObject, &Context) -> Option<JsObject>,
+) {
+    context.insert_data(WindowProxies(window_of));
 }
 
 /// Makes the global object an event target — the window: `addEventListener` called on it (or

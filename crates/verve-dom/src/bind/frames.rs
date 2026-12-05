@@ -6,13 +6,13 @@
 //! an isolated world (Electron's preload) keeps objects of its own. A frame's world is discarded
 //! when its document is no longer shown.
 
-use boa_engine::native_function::NativeFunctionPointer;
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
 use verve::native::{self, js_text};
 use verve::{MAIN_WORLD, WorldId};
 
 use super::node::{read_dom, wrap_opt};
+use super::window_proxy::Browsing;
 use crate::dom::NodeId;
 use crate::state::{State, shared};
 use crate::{Options, install_classes};
@@ -33,6 +33,13 @@ pub(crate) fn window_document(context: &Context) -> NodeId {
 pub(crate) fn window_base(context: &Context) -> url::Url {
     let doc = window_document(context);
     shared(context).borrow().document_base(doc)
+}
+
+/// Whether code of the running world may reach the document `doc`: whether it has the origin of
+/// the running window's document.
+pub(crate) fn may_reach(context: &Context, doc: NodeId) -> bool {
+    let viewer = window_document(context);
+    shared(context).borrow().same_origin_documents(viewer, doc)
 }
 
 /// Whether the running world is a frame's.
@@ -66,8 +73,24 @@ pub(crate) fn world_for(context: &mut Context, doc: NodeId) -> JsResult<Option<W
     }
     match existing {
         Some(world) => Ok(Some(world)),
-        None => make(context, doc).map(Some),
+        None => {
+            let iframe = read_dom(context, |dom| dom.iframe_host(doc)).expect("a frame's document");
+            let proxy = super::window_proxy::proxy(context, Browsing::Frame(iframe));
+            make(context, doc, &proxy).map(Some)
+        }
     }
+}
+
+/// The window of `doc`, a document the frame of the `WindowProxy` `proxy` showed when it was
+/// discarded and whose window was never made: made now, for code of its origin that holds the
+/// proxy still. It is discarded as soon as the tree next changes, but kept by the proxy.
+pub(crate) fn window_of_discarded(
+    context: &mut Context,
+    doc: NodeId,
+    proxy: &JsObject,
+) -> JsResult<Option<JsObject>> {
+    let world = make(context, doc, proxy)?;
+    Ok(verve::world_global(context, world))
 }
 
 /// The window of `doc`: its world's global object.
@@ -91,9 +114,13 @@ pub(crate) fn class_world(context: &mut Context, id: NodeId) -> WorldId {
     }
 }
 
-/// Makes the world of the frame's document `doc`.
-fn make(context: &mut Context, doc: NodeId) -> JsResult<WorldId> {
-    let world = verve::make_frame_world(context)?;
+/// Makes the world of the frame's document `doc`, whose global `this` is its frame's
+/// `WindowProxy`, `proxy`.
+fn make(context: &mut Context, doc: NodeId, proxy: &JsObject) -> JsResult<WorldId> {
+    let world = verve::make_frame_world(context, proxy.clone())?;
+    if let Some(window) = verve::world_global(context, world) {
+        super::window_proxy::showed(proxy, window, doc);
+    }
     let options = {
         let state = shared(context);
         let mut state = state.borrow_mut();
@@ -115,22 +142,38 @@ fn make(context: &mut Context, doc: NodeId) -> JsResult<WorldId> {
             global.delete_property_or_throw(boa_engine::JsString::from(name), context)?;
         }
         install_classes(context, &options)?;
-        install_frame_window(context)
+        install_frame_window(context, proxy, doc)
     })?;
     Ok(world)
 }
 
-/// What a frame's window says of where it is, over what the window's classes gave it.
-fn install_frame_window(context: &mut Context) -> JsResult<()> {
+/// What a frame's window says of where it is, over what the window's classes gave it: it is its
+/// `WindowProxy` to its own code, as `window`, `self` and `frames`; it is `closed` once its frame
+/// shows its document `doc` no more.
+fn install_frame_window(context: &mut Context, proxy: &JsObject, doc: NodeId) -> JsResult<()> {
     let global = context.global_object();
-    let accessors: [(&str, NativeFunctionPointer); 4] = [
+    for key in ["window", "self", "frames"] {
+        global.define_property_or_throw(
+            js_string!(key),
+            PropertyDescriptor::builder()
+                .value(proxy.clone())
+                .writable(true)
+                .enumerable(true)
+                .configurable(true),
+            context,
+        )?;
+    }
+    // What says where the window is asks its own document, not the running world: code still
+    // running in a window that was discarded is not the page's.
+    let accessors: [(&str, ShownFn); 5] = [
         ("parent", parent),
         ("top", top),
         ("frameElement", frame_element),
         ("name", name),
+        ("closed", closed),
     ];
     for (key, getter) in accessors {
-        let getter = native::function(context, key, 0, getter);
+        let getter = native::closure(context, key, 0, getter, Shown(doc));
         global.define_property_or_throw(
             js_string!(key),
             PropertyDescriptor::builder()
@@ -143,30 +186,47 @@ fn install_frame_window(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
-/// The `<iframe>` showing the running world's document, if it is a frame's.
-fn host_iframe(context: &Context) -> Option<NodeId> {
-    let doc = window_document(context);
-    read_dom(context, |dom| dom.iframe_host(doc))
+/// The document a frame's window is of, kept by its getters.
+#[derive(Clone, boa_engine::Trace, boa_engine::Finalize)]
+struct Shown(#[unsafe_ignore_trace] NodeId);
+
+type ShownFn = fn(&JsValue, &[JsValue], &Shown, &mut Context) -> JsResult<JsValue>;
+
+/// A frame's window's `closed`: whether its frame shows its document no more.
+fn closed(_: &JsValue, _: &[JsValue], shown: &Shown, context: &mut Context) -> JsResult<JsValue> {
+    Ok(read_dom(context, |dom| dom.iframe_host(shown.0).is_none()).into())
 }
 
-/// A frame's `parent`: the window of the document its `<iframe>` is in.
-fn parent(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let Some(iframe) = host_iframe(context) else {
-        return Ok(context.global_object().into());
+/// A frame's `parent`: the window of the document its `<iframe>` is in, as the frame sees it;
+/// `null` once its frame shows it no more.
+fn parent(_: &JsValue, _: &[JsValue], shown: &Shown, context: &mut Context) -> JsResult<JsValue> {
+    let Some(iframe) = read_dom(context, |dom| dom.iframe_host(shown.0)) else {
+        return Ok(JsValue::null());
     };
-    let doc = read_dom(context, |dom| dom.node_document(iframe));
-    Ok(window_of(context, doc)?.map_or(JsValue::null(), JsValue::from))
+    let parent = read_dom(context, |dom| dom.node_document(iframe));
+    Ok(super::window_proxy::seen_by(context, shown.0, parent))
 }
 
-/// A frame's `top`: the window's.
-fn top(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(verve::world_global(context, MAIN_WORLD).map_or(JsValue::null(), JsValue::from))
+/// A frame's `top`: the window's, as the frame sees it; `null` once its frame shows it no more.
+fn top(_: &JsValue, _: &[JsValue], shown: &Shown, context: &mut Context) -> JsResult<JsValue> {
+    let (shown_now, main) = read_dom(context, |dom| {
+        (dom.iframe_host(shown.0).is_some(), dom.document)
+    });
+    if !shown_now {
+        return Ok(JsValue::null());
+    }
+    Ok(super::window_proxy::seen_by(context, shown.0, main))
 }
 
 /// A frame's `frameElement`: its `<iframe>`, when the document that holds it has the frame's
 /// origin; else `null`.
-fn frame_element(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let doc = window_document(context);
+fn frame_element(
+    _: &JsValue,
+    _: &[JsValue],
+    shown: &Shown,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let doc = shown.0;
     let iframe = {
         let state = shared(context);
         let state = state.borrow();
@@ -179,9 +239,11 @@ fn frame_element(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<
 }
 
 /// A frame's `name`: its `<iframe>`'s.
-fn name(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let iframe = host_iframe(context);
-    let name = iframe.and_then(|iframe| read_dom(context, |dom| dom.get_attr(iframe, "name")));
+fn name(_: &JsValue, _: &[JsValue], shown: &Shown, context: &mut Context) -> JsResult<JsValue> {
+    let name = read_dom(context, |dom| {
+        dom.iframe_host(shown.0)
+            .and_then(|iframe| dom.get_attr(iframe, "name"))
+    });
     Ok(js_text(&name.unwrap_or_default()))
 }
 
@@ -210,6 +272,13 @@ pub(crate) fn length(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsRes
 /// Discards the worlds of the frames' documents no frame shows any more: their timers stop, and
 /// their realms can be collected.
 pub(crate) fn retire(context: &mut Context) {
+    // The frames whose `<iframe>` left: their `WindowProxy` keeps the window each showed.
+    let discarded = shared(context).borrow_mut().dom.take_discarded_frames();
+    for (iframe, doc) in discarded {
+        let world = shared(context).borrow().load.frames.world_of(doc);
+        let window = world.and_then(|world| verve::world_global(context, world));
+        super::window_proxy::discard(context, iframe, doc, window);
+    }
     let gone = {
         let state = shared(context);
         let mut state = state.borrow_mut();

@@ -42,6 +42,7 @@ pub mod shape;
 pub(crate) use builtins::*;
 
 pub use datatypes::JsData;
+pub use internal_methods::host_exotic::HostExotic;
 pub use internal_methods::legacy_platform::LegacyPlatformObject;
 pub use jsobject::*;
 

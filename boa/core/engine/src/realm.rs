@@ -78,13 +78,23 @@ impl Realm {
     /// Create a new [`Realm`].
     #[inline]
     pub fn create(hooks: &dyn HostHooks, root_shape: &RootShape) -> JsResult<Self> {
+        Self::create_with_this(hooks, root_shape, None)
+    }
+
+    /// Create a new [`Realm`] whose global `this` is `global_this` when it is given, rather than
+    /// what the hooks make: a host's `WindowProxy` for a frame's realm, made before the realm.
+    pub(crate) fn create_with_this(
+        hooks: &dyn HostHooks,
+        root_shape: &RootShape,
+        global_this: Option<JsObject>,
+    ) -> JsResult<Self> {
         let intrinsics = Intrinsics::uninit(root_shape).ok_or_else(|| {
             JsNativeError::typ().with_message("failed to create the realm intrinsics")
         })?;
 
         let global_object = hooks.create_global_object(&intrinsics);
-        let global_this = hooks
-            .create_global_this(&intrinsics)
+        let global_this = global_this
+            .or_else(|| hooks.create_global_this(&intrinsics))
             .unwrap_or_else(|| global_object.clone());
         let environment = Gc::new(DeclarativeEnvironment::global());
         let scope = Scope::new_global();

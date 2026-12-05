@@ -564,7 +564,19 @@ impl Context {
 
     /// Create a new Realm with the default global bindings.
     pub fn create_realm(&mut self) -> JsResult<Realm> {
-        let realm = Realm::create(self.host_hooks.as_ref(), &self.root_shape)?;
+        self.create_realm_with_this(None)
+    }
+
+    /// Creates a new [`Realm`], as [`Context::create_realm`] does, whose global `this` (top-level
+    /// `this`, `globalThis`, a sloppy function's `this`) is `global_this` when it is given: a
+    /// host's `WindowProxy` for its frame's realm. The global object stays the realm's own.
+    ///
+    /// # Errors
+    ///
+    /// What setting up the realm's global bindings threw.
+    pub fn create_realm_with_this(&mut self, global_this: Option<JsObject>) -> JsResult<Realm> {
+        let realm =
+            Realm::create_with_this(self.host_hooks.as_ref(), &self.root_shape, global_this)?;
 
         let old_realm = self.enter_realm(realm);
 

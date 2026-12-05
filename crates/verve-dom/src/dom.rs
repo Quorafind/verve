@@ -873,6 +873,7 @@ impl Dom {
                 if connected {
                     stack.extend(self.iframes.doc_of_host(at));
                 } else if let Some(doc) = self.iframes.forget(at) {
+                    self.iframes.discarded.push((at, doc));
                     detached_docs.push(doc);
                     stack.push(doc);
                 }

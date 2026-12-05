@@ -314,11 +314,6 @@ impl State {
         self.dom.has_window(id) && !self.sandboxed(self.dom.node_document(id), "allow-scripts")
     }
 
-    /// Whether the window's scripts may reach into the document `doc`.
-    pub(crate) fn may_reach(&self, doc: NodeId) -> bool {
-        self.same_origin_documents(self.dom.document, doc)
-    }
-
     /// The documents `iframe` is in, from its own out to the window's.
     fn frame_ancestors(&self, iframe: NodeId) -> Vec<NodeId> {
         let mut found = Vec::new();

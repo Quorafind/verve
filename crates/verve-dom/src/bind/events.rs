@@ -40,11 +40,21 @@ pub fn parent(
         };
         return Ok(window.map(JsValue::from));
     }
+    // A frame's document is heard by its window, which code sees through its `WindowProxy`; a
+    // window never made has no listener.
     if framed {
-        let world = shared(context).borrow().load.frames.world_of(id);
-        return Ok(world
-            .and_then(|world| verve::world_global(context, world))
-            .map(JsValue::from));
+        let host = {
+            let state = shared(context);
+            let state = state.borrow();
+            state
+                .load
+                .frames
+                .world_of(id)
+                .and(state.dom.iframe_host(id))
+        };
+        return Ok(host.map(|iframe| {
+            super::window_proxy::proxy(context, super::window_proxy::Browsing::Frame(iframe)).into()
+        }));
     }
     let next = {
         let state = shared(context);

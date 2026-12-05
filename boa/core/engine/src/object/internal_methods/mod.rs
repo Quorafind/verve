@@ -21,6 +21,7 @@ use crate::{
 };
 
 pub(crate) mod immutable_prototype;
+pub(crate) mod host_exotic;
 pub(crate) mod legacy_platform;
 pub(crate) mod string;
 

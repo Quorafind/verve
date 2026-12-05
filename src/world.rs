@@ -152,11 +152,16 @@ pub(crate) fn every_world<T: Clone + Trace + 'static>(context: &Context) -> Vec<
 ///
 /// A global that could not be installed.
 pub fn make_world(context: &mut Context) -> JsResult<WorldId> {
+    make_world_with(context, None)
+}
+
+/// [`make_world`], the realm's global `this` being `global_this` when it is given.
+fn make_world_with(context: &mut Context, global_this: Option<JsObject>) -> JsResult<WorldId> {
     if context.get_data::<Worlds>().is_none() {
         let first = (context.realm().clone(), context.global_object());
         context.insert_data(Worlds(RefCell::new(vec![Some(first)])));
     }
-    let realm = context.create_realm()?;
+    let realm = context.create_realm_with_this(global_this)?;
     let previous = context.enter_realm(realm.clone());
     // Made one of the worlds before the globals are installed, so that what the install makes
     // from the world's built-ins (`events` for `process`) is this world's, not the page's.
@@ -178,23 +183,34 @@ pub fn make_world(context: &mut Context) -> JsResult<WorldId> {
 }
 
 /// What marks a frame's world: its window is one of its own, and the page's node objects are
-/// its as much as the first world's.
+/// its as much as the first world's. Keeps the frame's `WindowProxy`, its global `this`.
 #[derive(Clone, Trace, Finalize)]
-struct FrameRealm;
+struct FrameRealm(JsObject);
 
 /// Makes a world for a frame's document, as [`make_world`] does, but one of the page's own
 /// realms rather than an isolated world beside it: its window keeps listeners of its own, and an
-/// event of the page reaches its listeners as it is, not mirrored (see [`object_world`]).
+/// event of the page reaches its listeners as it is, not mirrored (see [`object_world`]). Its
+/// global `this` is `window_proxy`, the host's `WindowProxy` for the frame: what `this` at the
+/// top of a script, `globalThis` and a sloppy function's `this` are.
 ///
 /// # Errors
 ///
 /// What the world's globals could not be installed for.
-pub fn make_frame_world(context: &mut Context) -> JsResult<WorldId> {
-    let world = make_world(context)?;
+pub fn make_frame_world(context: &mut Context, window_proxy: JsObject) -> JsResult<WorldId> {
+    let world = make_world_with(context, Some(window_proxy.clone()))?;
     if let Some(realm) = world_realm(context, world) {
-        realm.host_defined_mut().insert(Held(FrameRealm));
+        realm
+            .host_defined_mut()
+            .insert(Held(FrameRealm(window_proxy)));
     }
     Ok(world)
+}
+
+/// The `WindowProxy` of the frame's world `world` (see [`make_frame_world`]): what code sees of
+/// its window. `None` for any other world.
+pub fn window_proxy_of(context: &Context, world: WorldId) -> Option<JsObject> {
+    let realm = world_realm(context, world)?;
+    realm_data_of::<FrameRealm>(&realm).map(|frame| frame.0.clone())
 }
 
 /// Whether `world` is a frame's, made by [`make_frame_world`].

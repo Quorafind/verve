@@ -623,11 +623,12 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| {
             let doc = document_of(this, cx);
             let window = read_dom(cx, |dom| doc == dom.document);
-            if window {
-                Ok(cx.global_object().into())
-            } else {
-                super::iframe::window_for_iframe_doc(doc, cx)
+            // The window's own code (an isolated world's too) is handed its own global.
+            if window && !super::frames::in_frame(cx) {
+                return Ok(cx.global_object().into());
             }
+            let viewer = super::frames::window_document(cx);
+            Ok(super::window_proxy::seen_by(cx, viewer, doc))
         }),
         None,
     ),
@@ -1091,7 +1092,7 @@ pub(super) fn location_get(this: &JsValue, _: &[JsValue], cx: &mut Context) -> J
             _ => cx.global_object().get(js_string!("location"), cx),
         };
     }
-    if !shared(cx).borrow().may_reach(doc) {
+    if !super::frames::may_reach(cx, doc) {
         return Ok(JsValue::null());
     }
     match super::frames::window_of(cx, doc)? {

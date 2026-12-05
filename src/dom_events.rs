@@ -43,7 +43,7 @@ use abort::{SIGNAL_ACCESSORS, SIGNAL_METHODS, SIGNAL_STATICS};
 pub(crate) use abort::{abort, iterate, new_signal};
 pub use hooks::{EventParent, EventScope, is_composed, set_event_parent, set_event_scope};
 pub use host::{hold, host_id, host_target, host_target_beside, keep, kept, legacy_host_target};
-pub use window::install_window_target;
+pub use window::{install_window_target, set_window_proxies};
 pub use worlds::{Counterpart, set_world_counterpart};
 
 use crate::native::{arg, arg_text, closure, get, hidden, js_text, object, text_of, type_error};
@@ -1002,6 +1002,7 @@ pub(crate) fn dispatch(
 /// [`dispatch`], at a target that may be the window (the global object).
 pub fn dispatch_value(target: &JsValue, event: &JsObject, context: &mut Context) -> JsResult<bool> {
     let _timed = crate::timing::span(crate::timing::Account::Events);
+    let target = &window::exposed(target, context);
     let ours = event.downcast_ref::<EventData>().is_some();
     if !ours {
         // An event made by the host's classes: heard by its type, at its target alone, its own
