@@ -43,6 +43,7 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
         s.title_fallback = options.title.clone();
         s.navigator = (options.user_agent.clone(), options.language.clone());
         s.schemes = schemes::Schemes::new(&options.standard_schemes, &options.secure_schemes);
+        s.framing_allowed = options.framing_allowed.clone();
         s.load.loader = options.loader.take().map(Rc::from);
         s.cookies = options.cookies.take().map(Rc::from);
         s.permissions = options.permissions.take().map(Rc::from);

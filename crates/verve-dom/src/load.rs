@@ -19,6 +19,7 @@ use crate::html::{Step, StreamParser};
 use crate::{Document, FontFaceId, FontOutcome, Request};
 
 mod frame_parse;
+mod frame_policy;
 mod frames;
 mod handlers;
 mod modules;

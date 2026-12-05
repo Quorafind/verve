@@ -138,6 +138,9 @@ pub struct State {
     pub title_fallback: String,
     /// The embedder's custom schemes: which have an origin and which are secure.
     pub schemes: crate::schemes::Schemes,
+    /// The origins whose documents a frame shows whatever their framing headers say
+    /// (`Options::framing_allowed`).
+    pub(crate) framing_allowed: Vec<String>,
     /// What the window's `navigator` was given (user agent, language), for a world made later.
     pub navigator: (Option<String>, Option<String>),
     /// Each node's object in each world, held without keeping it alive.
@@ -343,6 +346,7 @@ impl State {
             url,
             title_fallback: String::new(),
             schemes: crate::schemes::Schemes::default(),
+            framing_allowed: Vec::new(),
             navigator: (None, None),
             wrappers: HashMap::new(),
             links: HashMap::new(),

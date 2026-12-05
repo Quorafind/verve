@@ -14,7 +14,8 @@ use std::collections::HashMap;
 use common::{Page, on_page};
 use verve_dom::{LoadRequest, LoadResult, Loader, Options};
 
-/// Answers `http://<any host>/<path>` with bytes and a `Content-Type`, and 404 for the rest.
+/// Answers `http://<any host>/<path>` with bytes and a `Content-Type`, and 404 for the rest; each
+/// `h-<name>=<value>` of the query is a header of the answer.
 struct Served(HashMap<String, (Vec<u8>, &'static str)>);
 
 impl Loader for Served {
@@ -24,11 +25,19 @@ impl Loader for Served {
             Some((body, mime)) => (200, body.clone(), *mime),
             None => (404, b"<p id=p>gone</p>".to_vec(), "text/html"),
         };
+        let headers = request
+            .url
+            .query_pairs()
+            .filter_map(|(name, value)| {
+                let name = name.strip_prefix("h-")?.to_owned();
+                Some((name, value.into_owned()))
+            })
+            .collect();
         done(LoadResult {
             status,
             url: request.url,
             mime: Some(mime.to_owned()),
-            headers: Vec::new(),
+            headers,
             body: Ok(body),
         });
     }
@@ -42,29 +51,10 @@ impl Loader for Served {
 /// asks for; then evaluates each of `steps`, letting what it asked for come in (and the timers due
 /// within a second run) after it, and answers what each evaluated to.
 fn session(page: &str, served: &[(&str, &[u8], &'static str)], steps: &[&str]) -> Vec<String> {
-    let mut served: HashMap<String, (Vec<u8>, &'static str)> = served
-        .iter()
-        .map(|(name, body, mime)| ((*name).to_owned(), (body.to_vec(), *mime)))
-        .collect();
-    served.insert("a.html".to_owned(), (page.as_bytes().to_vec(), "text/html"));
     let steps: Vec<String> = steps.iter().map(|s| (*s).to_owned()).collect();
+    let served = serve(page, served);
     on_page(move || {
-        let mut page = Page::new(Options {
-            loader: Some(Box::new(Served(served))),
-            ..Options::default()
-        });
-        page.document
-            .navigate_initial(&mut page.runtime, "http://page/a.html");
-        let settle = |page: &mut Page| {
-            for _ in 0..200 {
-                let pumped = page.document.pump_loads(&mut page.runtime);
-                page.settle();
-                if !pumped && !page.document.is_loading() {
-                    break;
-                }
-            }
-        };
-        settle(&mut page);
+        let mut page = open(served, Vec::new());
         steps
             .iter()
             .map(|step| {
@@ -73,6 +63,68 @@ fn session(page: &str, served: &[(&str, &[u8], &'static str)], steps: &[&str]) -
                 answer
             })
             .collect()
+    })
+}
+
+/// What `served` answers, with `page` at `a.html`.
+fn serve(
+    page: &str,
+    served: &[(&str, &[u8], &'static str)],
+) -> HashMap<String, (Vec<u8>, &'static str)> {
+    let mut served: HashMap<String, (Vec<u8>, &'static str)> = served
+        .iter()
+        .map(|(name, body, mime)| ((*name).to_owned(), (body.to_vec(), *mime)))
+        .collect();
+    served.insert("a.html".to_owned(), (page.as_bytes().to_vec(), "text/html"));
+    served
+}
+
+/// The page at `http://page/a.html`, loaded, the embedder letting `framing_allowed` be framed.
+fn open(served: HashMap<String, (Vec<u8>, &'static str)>, framing_allowed: Vec<String>) -> Page {
+    let mut page = Page::new(Options {
+        loader: Some(Box::new(Served(served))),
+        framing_allowed,
+        ..Options::default()
+    });
+    page.document
+        .navigate_initial(&mut page.runtime, "http://page/a.html");
+    settle(&mut page);
+    page
+}
+
+/// Lets what the page asked for come in, and the timers due within a second run.
+fn settle(page: &mut Page) {
+    for _ in 0..200 {
+        let pumped = page.document.pump_loads(&mut page.runtime);
+        page.settle();
+        if !pumped && !page.document.is_loading() {
+            break;
+        }
+    }
+}
+
+/// Loads `page` (its frames answered by `c.html`, with the headers their query names), the
+/// embedder letting `allowed` be framed whatever their headers say; answers what `probe`
+/// evaluates to, the text of the document each frame (`#f`, `#g`, ...) shows, and the console.
+fn framing(page: &str, allowed: &[&str], probe: &str) -> (String, Vec<String>, String) {
+    let served = serve(page, &[("c.html", b"<p id=p>c</p>", "text/html")]);
+    let allowed: Vec<String> = allowed.iter().map(|origin| (*origin).to_owned()).collect();
+    let probe = probe.to_owned();
+    on_page(move || {
+        let mut page = open(served, allowed);
+        let answer = page.eval(&probe);
+        let texts = {
+            let dom = page.document.dom();
+            ["#f", "#g", "#h", "#i"]
+                .iter()
+                .filter_map(|selector| dom.query(dom.document, selector))
+                .map(|iframe| {
+                    dom.iframe_document(iframe)
+                        .map_or_else(String::new, |doc| dom.text_content(doc))
+                })
+                .collect()
+        };
+        (answer, texts, page.console())
     })
 }
 
@@ -417,4 +469,77 @@ fn a_window_of_another_origin_offers_only_what_crosses() {
              SecurityError",
         ]
     );
+}
+
+#[test]
+fn a_frame_its_x_frame_options_refuses_says_why_and_reaches_no_one() {
+    let page = "<iframe id=f src='c.html?h-x-frame-options=DENY'></iframe>\
+                <iframe id=g src='//other/c.html?h-x-frame-options=sameorigin'></iframe>\
+                <iframe id=h src='c.html?h-x-frame-options=sameorigin'></iframe>\
+                <iframe id=i src='c.html?h-x-frame-options=deny,allowall'></iframe>";
+    let probe = "var reach = (step) => { try { return step() } catch (e) { return e.name } }; \
+                 [f.contentDocument, g.contentDocument, h.contentDocument.body.textContent, \
+                 reach(() => f.contentWindow.location.href)].join()";
+    let (answer, texts, console) = framing(page, &[], probe);
+    assert_eq!(answer, ",,c,SecurityError");
+    assert!(
+        texts[0].contains("no page may show it in a frame"),
+        "{}",
+        texts[0]
+    );
+    assert!(
+        texts[1].contains("only pages of its own origin may show it in a frame")
+            && texts[1].contains("http://page"),
+        "{}",
+        texts[1]
+    );
+    assert_eq!(texts[2], "c");
+    assert!(texts[3].contains("contradict"), "{}", texts[3]);
+    assert!(
+        console.contains(
+            "Refused to display 'http://page/c.html?h-x-frame-options=DENY' in a frame because \
+             it set 'X-Frame-Options' to 'deny'."
+        ),
+        "{console}"
+    );
+}
+
+#[test]
+fn frame_ancestors_decides_over_x_frame_options() {
+    let page = "<iframe id=f src=\"c.html?h-content-security-policy=frame-ancestors+'self'\"></iframe>\
+                <iframe id=g src=\"//other/c.html?h-content-security-policy=frame-ancestors+'self'\"></iframe>\
+                <iframe id=h src=\"//other/c.html?h-content-security-policy=frame-ancestors+http://*.page+http://page&h-x-frame-options=deny\"></iframe>\
+                <iframe id=i src=\"//other/c.html?h-content-security-policy=frame-ancestors+https:\"></iframe>";
+    let (_, texts, console) = framing(page, &[], "''");
+    assert_eq!(texts[0], "c");
+    // A source with a path names no origin; `/` is no path.
+    let paths = "<iframe id=f src=\"c.html?h-content-security-policy=frame-ancestors+http://page/a.html\"></iframe>\
+                 <iframe id=g src=\"c.html?h-content-security-policy=frame-ancestors+http://page/\"></iframe>";
+    let (_, path_texts, _) = framing(paths, &[], "''");
+    assert!(path_texts[0].contains("refused"), "{}", path_texts[0]);
+    assert_eq!(path_texts[1], "c");
+    assert!(
+        texts[1].contains("frame-ancestors 'self'") && texts[1].contains("http://page"),
+        "{}",
+        texts[1]
+    );
+    assert_eq!(texts[2], "c");
+    assert!(texts[3].contains("frame-ancestors https:"), "{}", texts[3]);
+    assert!(
+        console.contains(
+            "Refused to frame 'http://other/c.html?h-content-security-policy=frame-ancestors+%27self%27' \
+             because an ancestor violates the following Content Security Policy directive: \
+             \"frame-ancestors 'self'\"."
+        ),
+        "{console}"
+    );
+}
+
+#[test]
+fn an_embedder_lets_the_origins_it_names_be_framed() {
+    let page = "<iframe id=f src='//other/c.html?h-x-frame-options=deny'></iframe>\
+                <iframe id=g src='//elsewhere/c.html?h-x-frame-options=deny'></iframe>";
+    let (_, texts, _) = framing(page, &["http://other"], "''");
+    assert_eq!(texts[0], "c");
+    assert!(texts[1].contains("refused"), "{}", texts[1]);
 }

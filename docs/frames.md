@@ -1,9 +1,9 @@
 # Frames: a realm per frame, and the origin boundary
 
-Status: 2026-12-05. Frames load their documents since 21d1a569a; steps 1 to 5 below are done
+Status: 2026-12-05. Frames load their documents since 21d1a569a; steps 1 to 6 below are done
 (`crates/verve-dom/src/bind/frames.rs`, `crates/verve-dom/src/load/frame_parse.rs`,
-`crates/verve-dom/src/bind/messages.rs`, `crates/verve-dom/src/bind/window_proxy.rs`), the rest is
-design.
+`crates/verve-dom/src/bind/messages.rs`, `crates/verve-dom/src/bind/window_proxy.rs`,
+`crates/verve-dom/src/load/frame_policy.rs`), the rest is design.
 
 ## Where we are
 
@@ -148,5 +148,21 @@ show no loss.
    the frame goes to first (HTML reuses it, so `location` and expandos survive); code still
    running in a discarded window's realm is taken for the top window's (`verve::current_world`
    finds no world for it), so its `location` reads the top window's address.
-6. `X-Frame-Options` and `frame-ancestors`, with a document that says why.
+6. `X-Frame-Options` and `frame-ancestors`, with a document that says why
+   (`crates/verve-dom/src/load/frame_policy.rs`). Before a frame reads what came, the
+   `frame-ancestors` directive of each enforced `Content-Security-Policy` (the first of a policy)
+   is matched against the origin of every document the frame is in: an opaque origin matches
+   nothing, a source with a path other than `/` matches no origin. When no policy says
+   `frame-ancestors`, `X-Frame-Options` is read as HTML has it: `deny` refuses, `sameorigin`
+   refuses unless every document the frame is in has the response's origin, values that differ
+   refuse when one of them is known, anything else is ignored. A refused frame shows a document
+   of Verve's that says which header refused it, what the header said and which page it was
+   asked for, at a `data:` address, so its origin is opaque (as Chromium's error page:
+   `contentDocument` is `null`, its `location` throws); the frame hears `load`, and the console
+   says what Chromium says. The embedder names origins that may be framed whatever they answer
+   (`Options::framing_allowed`; Electron's session gets it in step 7). The network path keeps the
+   two headers for it. Not done: `Content-Security-Policy-Report-Only`, violation reports and the
+   `securitypolicyviolation` event. The web-platform-tests that frame another origin do not run
+   here (`wpt serve` on `127.0.0.1` names hosts like `www.127.0.0.1`, which no URL parser
+   accepts), so the unit tests in `crates/verve-dom/tests/frames.rs` cover those cases.
 7. Electron: `webSecurity: false`, frames in `webFrameMain`.

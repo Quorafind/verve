@@ -52,6 +52,10 @@ pub struct Options {
     pub autoplay_policy: AutoplayPolicy,
     /// 同步媒体格式能力查询回调（供 `HTMLMediaElement.canPlayType()` 与 `<source>` 选源使用）。
     pub media_can_play: Option<MediaTypeCheck>,
+    /// The origins (`https://example.com`) whose documents a frame shows whatever their
+    /// `X-Frame-Options` and `frame-ancestors` say: an app that owns both sides lets its own site
+    /// be framed without turning anything else off. Empty in a browser.
+    pub framing_allowed: Vec<String>,
 }
 
 impl Default for Options {
@@ -76,6 +80,7 @@ impl Default for Options {
             workers_node: false,
             autoplay_policy: AutoplayPolicy::default(),
             media_can_play: None,
+            framing_allowed: Vec::new(),
         }
     }
 }

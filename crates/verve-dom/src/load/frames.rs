@@ -239,7 +239,7 @@ impl State {
     /// The document whose origin `doc` has: a frame's document at `about:blank` or
     /// `about:srcdoc` has its parent's, and one at a `blob:` the window's, whose scripts alone
     /// make blobs.
-    fn origin_document(&self, doc: NodeId) -> NodeId {
+    pub(crate) fn origin_document(&self, doc: NodeId) -> NodeId {
         let url = self.document_url(doc);
         match self.dom.iframe_host(doc) {
             Some(host) if is_about(&url, "blank") || is_about(&url, "srcdoc") => {
@@ -315,7 +315,7 @@ impl State {
     }
 
     /// The documents `iframe` is in, from its own out to the window's.
-    fn frame_ancestors(&self, iframe: NodeId) -> Vec<NodeId> {
+    pub(crate) fn frame_ancestors(&self, iframe: NodeId) -> Vec<NodeId> {
         let mut found = Vec::new();
         let mut doc = self.dom.node_document(iframe);
         while found.len() <= DEEPEST && !found.contains(&doc) {
@@ -418,7 +418,9 @@ pub(crate) fn shown(context: &mut Context, iframe: NodeId, doc: NodeId, url: Url
     state.load.frames.urls.insert(doc, url);
 }
 
-/// The document a frame was sent to has come: it is read into the frame, which hears `load`.
+/// The document a frame was sent to has come: it is read into the frame, which hears `load`. A
+/// document whose `X-Frame-Options` or `frame-ancestors` refuses the pages the frame is in is not:
+/// the frame shows one that says why, of an opaque origin, and the console says it.
 pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, result: LoadResult) {
     let (markup, encoding, url) = {
         let state = shared(context);
@@ -429,6 +431,19 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
             return;
         }
         let url = result.url;
+        if let Some(refusal) = super::frame_policy::refusal(&state, iframe, &url, &result.headers) {
+            let framing = state.document_origin(state.dom.node_document(iframe));
+            let markup = super::frame_policy::refused_document(&refusal, &url, &framing);
+            let said = super::frame_policy::console_text(&refusal, &url);
+            drop(state);
+            verve::console_line(context, verve::Level::Error, said);
+            let refused = Url::parse(REFUSED_URL).expect("a valid address");
+            let (_, reads) = super::begin_frame(context, iframe, &markup, UTF_8, Some(refused));
+            if !reads {
+                fire_load(context, iframe);
+            }
+            return;
+        }
         let (markup, encoding) = match &result.body {
             // What is to be saved, or did not come, shows an empty document.
             Ok(bytes) if !is_attachment(&result.headers) => {
@@ -450,6 +465,10 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
         fire_load(context, iframe);
     }
 }
+
+/// Where the document a refused frame shows says it is: a `data:` address, so that its origin is
+/// opaque (no page reaches into it, as none reaches into Chromium's error page).
+const REFUSED_URL: &str = "data:text/html,refused-to-frame";
 
 /// A frame's document is in at `url`: its elements are settled and the frame hears `load`.
 fn arrived_at(context: &mut Context, iframe: NodeId, doc: NodeId, url: Url) {
