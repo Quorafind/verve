@@ -661,7 +661,13 @@ const NODE_ACCESSORS: &[Accessor] = &[
     ),
     (
         "baseURI",
-        Some(|_, _, cx| Ok(js_text(shared(cx).borrow().base_url().as_str()))),
+        Some(|this, _, cx| {
+            let id = node_of(this)?;
+            let state = shared(cx);
+            let state = state.borrow();
+            let base = state.document_base(state.dom.node_document(id));
+            Ok(js_text(base.as_str()))
+        }),
         None,
     ),
 ];

@@ -113,7 +113,7 @@ fn read(state: &State, node: NodeId) -> Option<Prepared> {
         .filter(|s| !s.trim().is_empty());
     let resolved = src
         .as_ref()
-        .and_then(|s| state.parse_url(s.trim_ascii()).ok());
+        .and_then(|s| state.parse_url_for(node, s.trim_ascii()).ok());
     let has = |name: &str| state.dom.get_attr(node, name).is_some();
     Some(Prepared {
         kind,
@@ -188,6 +188,7 @@ fn collect(state: &State, roots: &[NodeId]) -> Found {
             && state.dom.get(parent).and_then(|n| n.tag()) == Some("script")
             && !state.dom.is_started(parent)
             && state.dom.is_connected(parent)
+            && state.dom.in_window_document(parent)
             && !state.dom.in_template(parent)
             && !found.scripts.contains(&parent)
         {
@@ -207,7 +208,12 @@ fn collect(state: &State, roots: &[NodeId]) -> Found {
         .filter(|id| !state.dom.in_template(*id));
     for id in nodes {
         match state.dom.get(id).and_then(|n| n.tag()) {
-            Some("script") if !state.dom.is_started(id) && state.dom.is_connected(id) => {
+            // A frame's document's scripts are not the window's to run.
+            Some("script")
+                if !state.dom.is_started(id)
+                    && state.dom.is_connected(id)
+                    && state.dom.in_window_document(id) =>
+            {
                 found.scripts.push(id)
             }
             Some("link") if state.dom.is_connected(id) => found.links.push(id),

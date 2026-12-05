@@ -66,7 +66,7 @@ pub const IMAGE_METHODS: &[Method] = &[("decode", 0, |this, _, cx| {
 fn source(this: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     let id = node_of(this)?;
     let value = read_dom(context, |dom| dom.get_attr(id, "src")).unwrap_or_default();
-    Ok(js_text(&absolute_url(context, value)))
+    Ok(js_text(&absolute_url(context, id, value)))
 }
 
 /// Setting the source starts the load at once, as in a browser, so its events are due.
@@ -86,7 +86,8 @@ fn set_source(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
 pub(crate) fn sync(state: &mut State, node: NodeId) {
     let chosen = super::sources::current(state, node);
     let density = chosen.as_ref().map_or(1., |(_, density)| *density);
-    let wanted = chosen.and_then(|(source, _)| resolve(&state.base_url(), &source));
+    let base = state.document_base(state.dom.node_document(node));
+    let wanted = chosen.and_then(|(source, _)| resolve(&base, &source));
     let named = state
         .images
         .nodes

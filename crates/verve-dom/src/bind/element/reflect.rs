@@ -140,7 +140,7 @@ fn reflected_get(
         Reflect::NullableText => text.map_or(JsValue::null(), js_text),
         Reflect::Nonce => js_text(&read_dom(cx, |dom| dom.nonce(id))),
         Reflect::Flag => value.is_some().into(),
-        Reflect::Url => js_text(&value.map_or(String::new(), |v| absolute_url(cx, v))),
+        Reflect::Url => js_text(&value.map_or(String::new(), |v| absolute_url(cx, id, v))),
         Reflect::Keyword(set) => text
             .map_or(set.missing, |text| set.keyword(text))
             .map_or(JsValue::null(), js_text),

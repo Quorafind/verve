@@ -105,7 +105,7 @@ pub(crate) fn on_connected(context: &mut Context, roots: &[NodeId]) {
 }
 
 /// Gives each of `iframes` the document its `srcdoc` or its `blob:` `src` holds, and queues its
-/// `load`. A frame that names another place keeps no document here: the embedder's to load.
+/// `load`. A frame that names another place is sent there: the loader brings its document.
 pub(crate) fn navigate(context: &mut Context, iframes: &[NodeId]) {
     let mut queued = false;
     for &iframe in iframes {
@@ -119,28 +119,41 @@ pub(crate) fn navigate(context: &mut Context, iframes: &[NodeId]) {
                 state.dom.get_attr(iframe, "srcdoc"),
                 state.dom.get_attr(iframe, "src"),
             ) {
-                // A `srcdoc` is text already, UTF-8; a blob's bytes say what they are in.
-                (Some(srcdoc), _) => Some((srcdoc, encoding_rs::UTF_8)),
-                (None, Some(src)) if src.trim_start().starts_with("blob:") => {
-                    verve::blob::object_url_bytes(src.trim(), context)
-                        .map(|bytes| crate::charset::read_document(&bytes, None, true))
+                // A `srcdoc` is text already, UTF-8; a blob's bytes say what they are in, else
+                // are in the encoding of the document that made the blob's URL.
+                (Some(srcdoc), _) => Some((srcdoc, encoding_rs::UTF_8, "about:srcdoc".to_owned())),
+                (None, Some(src)) if src.trim_ascii_start().starts_with("blob:") => {
+                    let src = src.trim_ascii().to_owned();
+                    let parent = state.dom.encoding_of(iframe);
+                    verve::blob::object_url_bytes(&src, context).map(|bytes| {
+                        let (markup, encoding) =
+                            crate::charset::read_document(&bytes, None, true, Some(parent));
+                        (markup, encoding, src)
+                    })
                 }
                 _ => None,
             }
         };
-        let Some((markup, encoding)) = markup else {
+        let Some((markup, encoding, url)) = markup else {
+            crate::load::navigate_frame(context, iframe);
             continue;
         };
-        let state = shared(context);
-        let mut state = state.borrow_mut();
-        let doc = state.dom.load_iframe_document(iframe, &markup);
-        state.dom.set_document_encoding(doc, encoding);
-        if !state.pending_iframe_loads.contains(&iframe) {
-            state.pending_iframe_loads.push(iframe);
-        }
-        if !state.iframe_load_queued {
-            state.iframe_load_queued = true;
-            queued = true;
+        let doc = {
+            let state = shared(context);
+            let mut state = state.borrow_mut();
+            let doc = state.dom.load_iframe_document(iframe, &markup);
+            state.dom.set_document_encoding(doc, encoding);
+            if !state.pending_iframe_loads.contains(&iframe) {
+                state.pending_iframe_loads.push(iframe);
+            }
+            if !state.iframe_load_queued {
+                state.iframe_load_queued = true;
+                queued = true;
+            }
+            doc
+        };
+        if let Ok(url) = url::Url::parse(&url) {
+            crate::load::frame_shown(context, iframe, doc, url);
         }
     }
     if queued {
@@ -193,6 +206,7 @@ pub(crate) fn content_document(
 ) -> JsResult<JsValue> {
     let id = node_of(this)?;
     let doc = with_dom(context, |dom| dom.ensure_iframe_document(id));
+    let doc = doc.filter(|doc| shared(context).borrow().may_reach(*doc));
     Ok(wrap_opt(context, doc))
 }
 
@@ -226,7 +240,18 @@ fn window_for_document(doc: NodeId, context: &mut Context) -> JsResult<JsObject>
     let host_iframe = read_dom(context, |dom| dom.iframe_host(doc));
     let win = native::object(context);
     let host_global = context.global_object();
-    let doc_value = wrap(context, doc);
+    let (reachable, url) = {
+        let state = shared(context);
+        let state = state.borrow();
+        (state.may_reach(doc), state.document_url(doc))
+    };
+    // A frame of another origin keeps its document to itself.
+    let doc_value = if reachable {
+        wrap(context, doc)
+    } else {
+        JsValue::null()
+    };
+    let location = location_of(&url, context)?;
     let frame_value = wrap_opt(context, host_iframe);
 
     for (key, value) in [
@@ -236,6 +261,7 @@ fn window_for_document(doc: NodeId, context: &mut Context) -> JsResult<JsObject>
         ("parent", host_global.clone().into()),
         ("top", host_global.clone().into()),
         ("frameElement", frame_value),
+        ("location", location.into()),
         ("onbeforeunload", JsValue::null()),
         ("onload", JsValue::null()),
         ("name", js_text("")),
@@ -251,6 +277,16 @@ fn window_for_document(doc: NodeId, context: &mut Context) -> JsResult<JsObject>
         }
     }
 
+    define_metrics(&win, context)?;
+    shared(context)
+        .borrow_mut()
+        .iframe_windows
+        .insert(doc, win.clone());
+    Ok(win)
+}
+
+/// The window's size and density on a frame's window, and `closed`.
+fn define_metrics(win: &JsObject, context: &mut Context) -> JsResult<()> {
     let accessors: &[Accessor] = &[
         (
             "devicePixelRatio",
@@ -290,9 +326,42 @@ fn window_for_document(doc: NodeId, context: &mut Context) -> JsResult<JsObject>
             .build(),
         context,
     )?;
-    shared(context)
-        .borrow_mut()
-        .iframe_windows
-        .insert(doc, win.clone());
-    Ok(win)
+    Ok(())
+}
+
+/// What a frame's `location` says of the address its document is at. It is read only: a frame
+/// goes elsewhere when its `src` changes.
+fn location_of(url: &url::Url, context: &mut Context) -> JsResult<JsObject> {
+    let location = native::object(context);
+    let port = url.port().map(|port| port.to_string()).unwrap_or_default();
+    let host = match url.host_str() {
+        Some(host) if port.is_empty() => host.to_owned(),
+        Some(host) => format!("{host}:{port}"),
+        None => String::new(),
+    };
+    let search = url.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let hash = url
+        .fragment()
+        .filter(|f| !f.is_empty())
+        .map(|f| format!("#{f}"))
+        .unwrap_or_default();
+    let origin = shared(context).borrow().schemes.origin_of(url);
+    for (key, value) in [
+        ("href", url.as_str().to_owned()),
+        ("origin", origin),
+        ("protocol", format!("{}:", url.scheme())),
+        ("host", host),
+        ("hostname", url.host_str().unwrap_or("").to_owned()),
+        ("port", port),
+        ("pathname", url.path().to_owned()),
+        ("search", search),
+        ("hash", hash),
+    ] {
+        location.set(js_string!(key), js_text(&value), false, context)?;
+    }
+    let to_string = native::function(context, "toString", 0, |this, _, cx| {
+        verve::native::get(this, "href", cx)
+    });
+    location.set(js_string!("toString"), to_string, false, context)?;
+    Ok(location)
 }

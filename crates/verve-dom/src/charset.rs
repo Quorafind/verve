@@ -64,26 +64,46 @@ fn declared(content_type: Option<&str>) -> Option<&'static Encoding> {
 
 /// A document's text, and the encoding it is in (HTML § 13.2.3.1, the encoding sniffing
 /// algorithm). A byte order mark says which; else the `charset` of its `Content-Type`; else a
-/// `<meta>` in its first 1024 bytes. Else, for a document of the user's own (`local`: not from
-/// the network, which browsers sniff UTF-8 for, as they do `file:`), UTF-8 if its bytes are
-/// UTF-8; else windows-1252, the default of an English browser.
+/// `<meta>` in its first 1024 bytes; else `parent`, the encoding of the same-origin document whose
+/// frame it is in. Else, for a document of the user's own (`local`: not from the network, which
+/// browsers sniff UTF-8 for, as they do `file:`), UTF-8 if its bytes are UTF-8; else
+/// windows-1252, the default of an English browser.
 pub(crate) fn read_document(
     bytes: &[u8],
     content_type: Option<&str>,
     local: bool,
+    parent: Option<&'static Encoding>,
 ) -> (String, &'static Encoding) {
     let encoding = declared(content_type)
         .or_else(|| prescan::prescan(&bytes[..bytes.len().min(1024)]))
-        .unwrap_or_else(|| {
-            if local && std::str::from_utf8(bytes).is_ok() {
-                UTF_8
-            } else {
-                WINDOWS_1252
-            }
-        });
+        .unwrap_or_else(|| undeclared(bytes, local, parent));
     // A byte order mark wins over what was declared.
     let (text, used, _) = encoding.decode(bytes);
     (text.into_owned(), used)
+}
+
+/// A text document's text (`text/plain` and the like), and the encoding it is in: as
+/// [`read_document`], without looking for a `<meta>`, which text has none of.
+pub(crate) fn read_text(
+    bytes: &[u8],
+    content_type: Option<&str>,
+    local: bool,
+    parent: Option<&'static Encoding>,
+) -> (String, &'static Encoding) {
+    let encoding = declared(content_type).unwrap_or_else(|| undeclared(bytes, local, parent));
+    let (text, used, _) = encoding.decode(bytes);
+    (text.into_owned(), used)
+}
+
+/// The encoding of a document that says none: its parent's, unless that is UTF-16, which a
+/// document without a byte order mark cannot be in; else UTF-8 for a local one that is UTF-8;
+/// else windows-1252.
+fn undeclared(bytes: &[u8], local: bool, parent: Option<&'static Encoding>) -> &'static Encoding {
+    match parent {
+        Some(parent) if parent != UTF_16BE && parent != UTF_16LE => parent,
+        _ if local && std::str::from_utf8(bytes).is_ok() => UTF_8,
+        _ => WINDOWS_1252,
+    }
 }
 
 /// A classic script's text (HTML's "fetch a classic script"): a byte order mark says which
@@ -187,7 +207,7 @@ mod tests {
     };
     use url::Url;
 
-    use super::{parse_url, read_document, read_style_sheet};
+    use super::{parse_url, read_document, read_style_sheet, read_text};
 
     #[test]
     fn reads_a_document_in_the_encoding_it_says_it_is_in() {
@@ -196,12 +216,14 @@ mod tests {
             b"\xFF\xFEH\x00i\x00",
             Some("text/html; charset=euc-kr"),
             false,
+            None,
         );
         assert_eq!((text.as_str(), used), ("Hi", UTF_16LE));
         let (text, used) = read_document(
             b"Fran\xe7ais \x80",
             Some("text/html; charset=ISO-8859-1"),
             false,
+            None,
         );
         assert_eq!(
             (text.as_str(), used),
@@ -211,6 +233,7 @@ mod tests {
             b"<meta charset=shift_jis>\x82\xa0",
             Some("text/html"),
             false,
+            None,
         );
         assert_eq!(
             (text.as_str(), used),
@@ -219,9 +242,23 @@ mod tests {
         // Nothing said: windows-1252 from the network, even for UTF-8 bytes; a local file's
         // UTF-8 is sniffed.
         let utf8 = "\u{20ac}".as_bytes();
-        assert_eq!(read_document(utf8, None, false).1, WINDOWS_1252);
-        assert_eq!(read_document(utf8, None, true).1, UTF_8);
-        assert_eq!(read_document(b"\x80", None, true).1, WINDOWS_1252);
+        assert_eq!(read_document(utf8, None, false, None).1, WINDOWS_1252);
+        assert_eq!(read_document(utf8, None, true, None).1, UTF_8);
+        assert_eq!(read_document(b"\x80", None, true, None).1, WINDOWS_1252);
+        // A frame's document that says nothing is in its parent's encoding, but for UTF-16;
+        // what it says wins. Text says nothing in a meta.
+        assert_eq!(
+            read_document(b"x", None, false, Some(SHIFT_JIS)).1,
+            SHIFT_JIS
+        );
+        assert_eq!(
+            read_document(b"x", None, false, Some(UTF_16LE)).1,
+            WINDOWS_1252
+        );
+        let declared = read_document(b"<meta charset=euc-kr>", None, false, Some(SHIFT_JIS));
+        assert_eq!(declared.1, EUC_KR);
+        let text = read_text(b"<meta charset=euc-kr>", None, false, Some(SHIFT_JIS));
+        assert_eq!(text.1, SHIFT_JIS);
     }
 
     #[test]

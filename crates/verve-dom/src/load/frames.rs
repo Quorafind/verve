@@ -1,0 +1,380 @@
+//! Frames: an `<iframe>` whose `src` names a place is given the document the loader brings from
+//! there, as a browser navigates the frame (HTML's "process the iframe attributes" and
+//! "navigate"). Each frame's document keeps its own address, which its `URL`, its base URL and
+//! the URLs its elements name follow; its own encoding, its parent's when it says none; and its
+//! own origin, which decides whether the window's scripts may reach into it. The scripts of a
+//! frame's document do not run: a frame has no realm of its own yet.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+use boa_engine::Context;
+use encoding_rs::{Encoding, UTF_8};
+use url::Url;
+
+use super::{Destination, LoadResult, Wait, is_attachment, net};
+use crate::charset::{read_document, read_text};
+use crate::dom::NodeId;
+use crate::state::{State, shared};
+
+/// How deep frames may go inside frames.
+const DEEPEST: usize = 16;
+
+/// The address of each frame's document, and the navigation each frame is on.
+#[derive(Debug, Default)]
+pub(crate) struct Frames {
+    /// Each frame's document's address; a frame's document with none is at `about:blank`.
+    urls: HashMap<NodeId, Url>,
+    /// The navigation each `<iframe>` is on: what comes for an older one is dropped.
+    navigations: HashMap<NodeId, u64>,
+    next: u64,
+    /// Each frame's document's base URL, with the revision of the tree it was found at: every
+    /// URL its elements name is parsed against it.
+    bases: RefCell<HashMap<NodeId, (u64, Url)>>,
+}
+
+impl Frames {
+    pub(super) fn forget(&mut self, gone: &HashSet<NodeId>) {
+        self.urls.retain(|doc, _| !gone.contains(doc));
+        self.navigations.retain(|iframe, _| !gone.contains(iframe));
+        self.bases.borrow_mut().retain(|doc, _| !gone.contains(doc));
+    }
+
+    /// Starts a navigation of `iframe`, which takes over from any it was on.
+    fn begin(&mut self, iframe: NodeId) -> u64 {
+        self.next += 1;
+        self.navigations.insert(iframe, self.next);
+        self.next
+    }
+
+    fn is_current(&self, iframe: NodeId, navigation: u64) -> bool {
+        self.navigations.get(&iframe) == Some(&navigation)
+    }
+}
+
+/// What a response is shown as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Markup, and what the markup parser stands in for: there is no XML parser.
+    Html,
+    /// Text shown as it is: `text/plain`, a script, a sheet, JSON.
+    Text,
+    Image,
+    /// What a browser saves rather than shows.
+    Other,
+}
+
+impl Kind {
+    /// What a response with the `Content-Type` `mime` is shown as; one without any is markup.
+    pub(crate) fn of(mime: Option<&str>) -> Self {
+        let Some(mime) = mime else {
+            return Self::Html;
+        };
+        let essence = mime
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match essence.as_str() {
+            "" | "text/html" | "application/xhtml+xml" | "text/xml" | "application/xml" => {
+                Self::Html
+            }
+            "application/json"
+            | "application/javascript"
+            | "application/x-javascript"
+            | "application/ecmascript" => Self::Text,
+            essence if essence.ends_with("+xml") => Self::Html,
+            essence if essence.ends_with("+json") || essence.starts_with("text/") => Self::Text,
+            essence if essence.starts_with("image/") => Self::Image,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The markup a document of `kind` at `url` is read from, and the encoding it is in. Text goes
+/// in a `<pre>`, as Chromium shows it; a picture in an `<img>`.
+pub(crate) fn markup_of(
+    kind: Kind,
+    bytes: &[u8],
+    mime: Option<&str>,
+    url: &Url,
+    parent: Option<&'static Encoding>,
+) -> (String, &'static Encoding) {
+    let local = !net::is_network(url.scheme());
+    match kind {
+        Kind::Html => read_document(bytes, mime, local, parent),
+        Kind::Text => {
+            let (text, encoding) = read_text(bytes, mime, local, parent);
+            let mut markup = String::with_capacity(text.len() + 80);
+            // The newline after `<pre>` is the parser's to drop, so the text's own first one
+            // stays.
+            markup.push_str("<pre style=\"word-wrap: break-word; white-space: pre-wrap;\">\n");
+            for c in text.chars() {
+                match c {
+                    '&' => markup.push_str("&amp;"),
+                    '<' => markup.push_str("&lt;"),
+                    // Text reads a NUL as U+FFFD, where markup would drop it.
+                    '\0' => markup.push('\u{fffd}'),
+                    c => markup.push(c),
+                }
+            }
+            markup.push_str("</pre>");
+            (markup, encoding)
+        }
+        Kind::Image => {
+            let src = url.as_str().replace('&', "&amp;").replace('"', "&quot;");
+            let markup = format!("<body style=\"margin: 0px\"><img src=\"{src}\"></body>");
+            (markup, UTF_8)
+        }
+        Kind::Other => (String::new(), UTF_8),
+    }
+}
+
+fn is_about(url: &Url, path: &str) -> bool {
+    url.scheme() == "about" && url.path() == path
+}
+
+impl State {
+    /// The address of the document `doc`: the window's, or a frame's own (`about:blank` for a
+    /// frame's that has none); else, for a document a script made, the window's.
+    pub(crate) fn document_url(&self, doc: NodeId) -> Url {
+        if doc == self.dom.document {
+            return self.url.clone();
+        }
+        match self.load.frames.urls.get(&doc) {
+            Some(url) => url.clone(),
+            None if self.dom.iframe_host(doc).is_some() => about("blank"),
+            None => self.url.clone(),
+        }
+    }
+
+    /// The base URL of the document `doc`: its first `<base href>` against its address. A
+    /// frame's document at `about:blank` or `about:srcdoc` has its parent's (HTML's "fallback
+    /// base URL").
+    pub(crate) fn document_base(&self, doc: NodeId) -> Url {
+        if doc == self.dom.document {
+            return self.base_url();
+        }
+        let revision = self.dom.revision;
+        if let Some((at, base)) = self.load.frames.bases.borrow().get(&doc)
+            && *at == revision
+        {
+            return base.clone();
+        }
+        let url = self.document_url(doc);
+        let fallback = match self.dom.iframe_host(doc) {
+            Some(host) if is_about(&url, "blank") || is_about(&url, "srcdoc") => {
+                self.document_base(self.dom.node_document(host))
+            }
+            _ => url,
+        };
+        let base = self.dom.query(doc, "base[href]");
+        let base = base
+            .and_then(|node| self.dom.get_attr(node, "href"))
+            .and_then(|href| fallback.join(href.trim_ascii()).ok())
+            .unwrap_or(fallback);
+        let mut bases = self.load.frames.bases.borrow_mut();
+        bases.insert(doc, (revision, base.clone()));
+        base
+    }
+
+    /// `input` parsed as a URL by the document `node` is in: against that document's base URL,
+    /// its query in that document's encoding.
+    pub(crate) fn parse_url_for(&self, node: NodeId, input: &str) -> Result<Url, url::ParseError> {
+        let doc = self.dom.node_document(node);
+        if doc == self.dom.document {
+            return self.parse_url(input);
+        }
+        let encoding = self.dom.document_encoding(doc);
+        crate::charset::parse_url(&self.document_base(doc), input, encoding)
+    }
+
+    /// The document whose origin `doc` has: a frame's document at `about:blank` or
+    /// `about:srcdoc` has its parent's, and one at a `blob:` the window's, whose scripts alone
+    /// make blobs.
+    fn origin_document(&self, doc: NodeId) -> NodeId {
+        let url = self.document_url(doc);
+        match self.dom.iframe_host(doc) {
+            Some(host) if is_about(&url, "blank") || is_about(&url, "srcdoc") => {
+                self.origin_document(self.dom.node_document(host))
+            }
+            Some(_) if url.scheme() == "blob" => self.dom.document,
+            _ => doc,
+        }
+    }
+
+    /// Whether a document at `url` has the origin of the document `doc`: local pages (`file:`)
+    /// each other's too, as Electron lets them be.
+    fn shares_origin(&self, url: &Url, doc: NodeId) -> bool {
+        let other = self.document_url(self.origin_document(doc));
+        (url.scheme() == "file" && other.scheme() == "file")
+            || self.schemes.same_origin(url, &other)
+    }
+
+    /// Whether the documents `a` and `b` have the same origin: one an opaque origin is the same
+    /// as only where it came from.
+    pub(crate) fn same_origin_documents(&self, a: NodeId, b: NodeId) -> bool {
+        let (a, b) = (self.origin_document(a), self.origin_document(b));
+        a == b || self.shares_origin(&self.document_url(a), b)
+    }
+
+    /// Whether the window's scripts may reach into the document `doc`.
+    pub(crate) fn may_reach(&self, doc: NodeId) -> bool {
+        self.same_origin_documents(self.dom.document, doc)
+    }
+
+    /// The documents `iframe` is in, from its own out to the window's.
+    fn frame_ancestors(&self, iframe: NodeId) -> Vec<NodeId> {
+        let mut found = Vec::new();
+        let mut doc = self.dom.node_document(iframe);
+        while found.len() <= DEEPEST && !found.contains(&doc) {
+            found.push(doc);
+            match self.dom.iframe_host(doc) {
+                Some(host) => doc = self.dom.node_document(host),
+                None => break,
+            }
+        }
+        found
+    }
+}
+
+fn about(path: &str) -> Url {
+    Url::parse(&format!("about:{path}")).expect("an about: URL parses")
+}
+
+/// What a frame is to show next.
+enum Target {
+    /// Nothing changes: `javascript:`, a frame in a page that loads nothing, or one that would
+    /// frame a document it is in.
+    Stay,
+    /// A new `about:blank`, for a `src` that does not parse or names `about:`.
+    Blank,
+    Fetch(Url, u64),
+}
+
+/// Sends `iframe` to what its `src` names. A `src` that does not parse is `about:blank`; a
+/// `javascript:` one runs nothing here, and one naming a document the frame is in already (or
+/// frames too deep) is refused, as HTML's "shared attribute processing steps" refuse it.
+pub(crate) fn navigate(context: &mut Context, iframe: NodeId) {
+    let target = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        let src = state.dom.get_attr(iframe, "src").unwrap_or_default();
+        let url = state.parse_url_for(iframe, src.trim_ascii()).ok();
+        let ancestors = state.frame_ancestors(iframe);
+        let framed = |url: &Url| {
+            ancestors.len() > DEEPEST
+                || ancestors.iter().any(|doc| {
+                    let mut seen = state.document_url(*doc);
+                    seen.set_fragment(None);
+                    let mut url = url.clone();
+                    url.set_fragment(None);
+                    seen == url
+                })
+        };
+        match url {
+            None => Target::Blank,
+            Some(url) if url.scheme() == "about" => Target::Blank,
+            Some(url) if url.scheme() == "javascript" || !state.load.active || framed(&url) => {
+                Target::Stay
+            }
+            Some(url) => Target::Fetch(url, state.load.frames.begin(iframe)),
+        }
+    };
+    match target {
+        Target::Stay => {}
+        Target::Blank => {
+            let doc = {
+                let state = shared(context);
+                let mut state = state.borrow_mut();
+                state.load.frames.begin(iframe);
+                state.dom.load_iframe_document(iframe, "")
+            };
+            arrived_at(context, iframe, doc, about("blank"));
+        }
+        Target::Fetch(url, navigation) => fetch(context, iframe, url, navigation),
+    }
+}
+
+/// Sends `iframe` to `url`, as a link in its document does.
+pub(crate) fn go(context: &mut Context, iframe: NodeId, url: Url) {
+    let navigation = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        if !state.load.active {
+            return;
+        }
+        state.load.frames.begin(iframe)
+    };
+    fetch(context, iframe, url, navigation);
+}
+
+fn fetch(context: &mut Context, iframe: NodeId, url: Url, navigation: u64) {
+    net::start(
+        context,
+        url,
+        Destination::Frame,
+        Wait::Frame(iframe, navigation),
+    );
+}
+
+/// `iframe` shows a document other than one fetched for it (its `srcdoc`, a `blob:`): what was
+/// on its way is no longer wanted. The document is at `url`.
+pub(crate) fn shown(context: &mut Context, iframe: NodeId, doc: NodeId, url: Url) {
+    let state = shared(context);
+    let mut state = state.borrow_mut();
+    state.load.frames.begin(iframe);
+    state.load.frames.urls.insert(doc, url);
+}
+
+/// The document a frame was sent to has come: it is read into the frame, which hears `load`.
+pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, result: LoadResult) {
+    {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        if !state.dom.is_connected_iframe(iframe)
+            || !state.load.frames.is_current(iframe, navigation)
+        {
+            return;
+        }
+        let url = result.url;
+        let (markup, encoding) = match &result.body {
+            // What is to be saved, or did not come, shows an empty document.
+            Ok(bytes) if !is_attachment(&result.headers) => {
+                let mime = result.mime.as_deref();
+                // A document that says no encoding is in its parent's, when they share an origin.
+                let parent_doc = state.dom.node_document(iframe);
+                let parent = state
+                    .shares_origin(&url, parent_doc)
+                    .then(|| state.dom.document_encoding(parent_doc));
+                markup_of(Kind::of(mime), bytes, mime, &url, parent)
+            }
+            _ => (String::new(), UTF_8),
+        };
+        let doc = state.dom.load_iframe_document(iframe, &markup);
+        state.dom.set_document_encoding(doc, encoding);
+        state.load.frames.urls.insert(doc, url);
+    }
+    fire_load(context, iframe);
+}
+
+/// A frame's document is in at `url`: its elements are settled and the frame hears `load`.
+fn arrived_at(context: &mut Context, iframe: NodeId, doc: NodeId, url: Url) {
+    shared(context)
+        .borrow_mut()
+        .load
+        .frames
+        .urls
+        .insert(doc, url);
+    fire_load(context, iframe);
+}
+
+/// Settles what the new document brought (its sheets and pictures are asked for), then fires
+/// `load` at the frame: before its window's, which waited for it.
+fn fire_load(context: &mut Context, iframe: NodeId) {
+    crate::bind::node::with_dom(context, |_| ());
+    if let Err(error) = crate::bind::events::fire_at(context, iframe, "Event", "load", &[], true) {
+        verve::report(context, &error);
+    }
+}

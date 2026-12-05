@@ -165,6 +165,7 @@ impl ElectronLoader {
 fn destination_name(destination: Destination) -> &'static str {
     match destination {
         Destination::Document => "document",
+        Destination::Frame => "iframe",
         Destination::Script | Destination::Module => "script",
         Destination::Style => "style",
         Destination::Image | Destination::Icon => "image",

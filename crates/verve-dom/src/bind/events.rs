@@ -1050,12 +1050,24 @@ fn toggle_details(context: &mut Context, summary: NodeId, trusted: bool) -> JsRe
 /// A click on a link: a download, a new window or a navigation, by its `download` and `target`.
 fn follow_link(context: &mut Context, link: NodeId) -> JsResult<()> {
     let href = read_dom(context, |dom| dom.get_attr(link, "href")).unwrap_or_default();
-    let resolved = shared(context)
-        .borrow()
-        .parse_url(&href)
-        .map(|u| u.to_string())
-        .unwrap_or(href);
+    let parsed = shared(context).borrow().parse_url_for(link, &href);
     let target = read_dom(context, |dom| dom.get_attr(link, "target")).unwrap_or_default();
+    // A link in a frame's document takes that frame (or its parent's, for `_parent`) along.
+    let frame = read_dom(context, |dom| {
+        let own = dom.iframe_host(dom.node_document(link));
+        match target.trim().to_ascii_lowercase().as_str() {
+            "" | "_self" => own,
+            "_parent" => own.and_then(|host| dom.iframe_host(dom.node_document(host))),
+            _ => None,
+        }
+    });
+    if let (Some(iframe), Ok(url)) = (frame, &parsed)
+        && read_dom(context, |dom| dom.get_attr(link, "download")).is_none()
+    {
+        crate::load::frame_go(context, iframe, url.clone());
+        return Ok(());
+    }
+    let resolved = parsed.map(|u| u.to_string()).unwrap_or(href);
     let download = read_dom(context, |dom| dom.get_attr(link, "download"));
     if let Some(name) = download {
         let filename = (!name.is_empty()).then_some(name);

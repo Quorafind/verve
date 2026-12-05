@@ -431,8 +431,8 @@ pub fn scroll_to(
 
 /// `value` resolved against the document's address, its query in the document's encoding; as
 /// written when it cannot be.
-pub(crate) fn absolute_url(context: &Context, value: String) -> String {
-    let parsed = shared(context).borrow().parse_url(&value);
+pub(crate) fn absolute_url(context: &Context, node: NodeId, value: String) -> String {
+    let parsed = shared(context).borrow().parse_url_for(node, &value);
     parsed.map_or(value, |url| url.to_string())
 }
 
