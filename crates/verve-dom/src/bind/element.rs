@@ -34,13 +34,13 @@ use style::{STYLE_METHODS, dataset_proxy};
 pub use style::{declaration_proxy, style_proxy};
 
 mod form;
-pub(crate) use form::form_controls;
 use form::{
     BUTTON_ACCESSORS, FIELD_ACCESSORS, FIELD_METHODS, FORM_ACCESSORS, FORM_METHODS,
     INPUT_ACCESSORS, LABEL_ACCESSORS, OPTION_ACCESSORS, SELECT_ACCESSORS, SELECT_METHODS,
     TEXTAREA_ACCESSORS,
 };
 pub use form::{ensure_draft, input_type, label_control, option_selected, set_option_selected};
+pub(crate) use form::{form_controls, form_elements};
 
 mod widgets;
 use widgets::*;

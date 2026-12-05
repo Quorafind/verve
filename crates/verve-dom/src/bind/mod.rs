@@ -24,6 +24,7 @@ pub mod fetch;
 pub mod fonts;
 mod geometry;
 pub mod iframe;
+mod legacy;
 pub mod live;
 pub mod mse;
 mod named;

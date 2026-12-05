@@ -26,6 +26,7 @@ mod iframe;
 mod iterators;
 pub(crate) mod marks;
 mod mutation;
+mod named_values;
 mod names;
 mod node;
 mod ranges;
@@ -122,6 +123,8 @@ pub struct Dom {
     pub(crate) watch_attrs: bool,
     /// The numbers of the attributes an `Attr` was taken of.
     attr_ids: attr_ids::AttrIds,
+    /// How many elements have each `id` and `name`: see [`Dom::may_be_named`].
+    named_values: named_values::NamedValues,
     /// Trees in no tree: candidates for reclaiming.
     roots: HashSet<NodeId>,
     /// Nodes the host itself holds — the document, the places it puts things — never reclaimed.
@@ -210,6 +213,7 @@ impl Dom {
             attr_log: Vec::new(),
             watch_attrs: false,
             attr_ids: attr_ids::AttrIds::default(),
+            named_values: named_values::NamedValues::default(),
             relinked: Vec::new(),
             mutations: Vec::new(),
             record_mutations: false,
@@ -268,6 +272,7 @@ impl Dom {
 
     fn insert(&mut self, node: Node) -> NodeId {
         self.live += 1;
+        self.named_values.add_node(&node);
         self.revision = self.revision.wrapping_add(1);
         let id = match self.free.pop() {
             Some(index) => {

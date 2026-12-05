@@ -31,6 +31,7 @@ impl Dom {
                 continue;
             }
             if let Some(node) = slot.node.take() {
+                self.named_values.remove_node(&node);
                 match Arc::try_unwrap(node) {
                     Ok(mut node) => stack.extend(node.children_mut().take_vec()),
                     Err(shared) => stack.extend(shared.children().iter().copied()),

@@ -649,21 +649,6 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         }),
     ),
     (
-        "location",
-        Some(|this, _, cx| {
-            let doc = document_of(this, cx);
-            if read_dom(cx, |dom| doc != dom.document) {
-                return Ok(JsValue::null());
-            }
-            cx.global_object().get(js_string!("location"), cx)
-        }),
-        Some(|_, args, cx| {
-            let href = arg_text(args, 0, cx)?;
-            super::window::navigate(cx, &href, false)?;
-            Ok(JsValue::undefined())
-        }),
-    ),
-    (
         "URL",
         Some(|_, _, cx| Ok(js_text(shared(cx).borrow().url.as_str()))),
         None,
@@ -938,7 +923,7 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
 fn tagged_collection(
     this: &JsValue,
     context: &mut Context,
-    key: &str,
+    key: &'static str,
     tags: &'static [&'static str],
 ) -> JsResult<JsValue> {
     let doc = document_of(this, context);
@@ -1052,6 +1037,23 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
+/// `document.location`'s getter: the window's `location`, for the window's document; `null`
+/// for any other. A document's object has it as its own property (see `legacy`).
+pub(super) fn location_get(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let doc = document_of(this, cx);
+    if read_dom(cx, |dom| doc != dom.document) {
+        return Ok(JsValue::null());
+    }
+    cx.global_object().get(js_string!("location"), cx)
+}
+
+/// `document.location`'s setter: navigates, as setting `location.href` does.
+pub(super) fn location_set(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let href = arg_text(args, 0, cx)?;
+    super::window::navigate(cx, &href, false)?;
+    Ok(JsValue::undefined())
+}
+
 fn install_documents(context: &mut Context) -> JsResult<()> {
     let (_, document) = webidl_class(
         context,
@@ -1062,7 +1064,8 @@ fn install_documents(context: &mut Context) -> JsResult<()> {
             construct: |new_target, _, cx| {
                 let prototype = super::prototype_of_target(new_target, cx)?;
                 let id = with_dom(cx, Dom::create_document);
-                let object = verve::dom_events::host_target(prototype, super::node::host_id_of(id));
+                let host = super::node::host_id_of(id);
+                let object = super::legacy::node_object(cx, id, prototype, host, None);
                 super::node::adopt(cx, id, &object);
                 Ok(object.into())
             },

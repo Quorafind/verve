@@ -11,7 +11,7 @@
 //! everything connected lives as long as the page.
 
 use boa_engine::{Context, JsObject, JsResult, JsValue};
-use verve::native::{self, arg, get, illegal_constructor, js_text, text_of};
+use verve::native::{arg, get, illegal_constructor, js_text, text_of};
 
 pub use super::node_subtypes::{
     CHILD_NODE_ACCESSORS, CHILD_NODE_METHODS, PARENT_NODE_ACCESSORS, PARENT_NODE_METHODS,
@@ -213,10 +213,9 @@ fn make_wrapper(context: &mut Context, id: NodeId) -> Option<JsObject> {
             state.prototype(world, class_name(&state.dom, id)?)
         }
     };
-    let object = match sibling_wrapper(context, id) {
-        Some(sibling) => verve::dom_events::host_target_beside(prototype, host_id_of(id), &sibling),
-        None => verve::dom_events::host_target(prototype, host_id_of(id)),
-    };
+    let sibling = sibling_wrapper(context, id);
+    let object =
+        super::legacy::node_object(context, id, prototype, host_id_of(id), sibling.as_ref());
     shared(context)
         .borrow_mut()
         .wrappers
@@ -231,19 +230,9 @@ pub fn wrap_opt(context: &mut Context, id: Option<NodeId>) -> JsValue {
     }
 }
 
-/// The objects of `ids`, as a `NodeList`: an array, with `item`.
+/// The objects of `ids` as they are now, as a static `NodeList`.
 pub fn node_list(ids: Vec<NodeId>, context: &mut Context) -> JsValue {
-    list_object(ids, "NodeList", context)
-}
-
-fn list_object(ids: Vec<NodeId>, class: &str, context: &mut Context) -> JsValue {
-    let values = ids.into_iter().map(|id| wrap(context, id)).collect();
-    let list = native::array(context, values);
-    if let Some(object) = list.as_object() {
-        let prototype = crate::state::class_prototype(context, class);
-        object.set_prototype(Some(prototype));
-    }
-    list
+    super::live::static_node_list(context, ids)
 }
 
 /// Remembers `object` as the node's object, linked to its parent's.
