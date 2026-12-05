@@ -16,10 +16,8 @@ impl GetArgument {
         let value = context
             .vm
             .stack
-            .get_argument(context.vm.frame(), index.into())
-            .cloned()
-            .unwrap_or_default();
-        context.vm.set_register(dst.into(), value);
+            .get_argument_raw(context.vm.frame(), index.into());
+        context.vm.set_register_raw(dst.into(), value);
     }
 }
 

@@ -75,10 +75,10 @@ impl Vm {
 
     /// Traces all exact [`boa_heap`] roots reachable from this [`Vm`].
     ///
-    /// Covers the VM's explicit managed root stack and every active call frame (`code_block`,
-    /// `iterators`, `active_runnable`, `environments`, `realm`). Stack values, `return_value`,
-    /// `pending_exception`, `native_active_function`, and `vm.realm` hold `RawGlobalSlot` roots
-    /// scanned directly by `boa_heap::GlobalSlab`.
+    /// Covers the VM's explicit managed root stack, every active call frame, the fixed-address
+    /// [`JsStack`](crate::vm::JsStack) slots, and `return_value`. `pending_exception`,
+    /// `native_active_function`, and `vm.realm` hold `RawGlobalSlot` roots scanned by
+    /// `boa_heap::GlobalSlab`.
     pub fn trace_heap_roots(&self, visitor: &mut Visitor) {
         for &cell in &self.heap_roots {
             visitor.visit_cell(cell);
@@ -86,6 +86,8 @@ impl Vm {
         for frame in &self.frames {
             Trace::trace(frame, visitor);
         }
+        self.stack.trace_roots(visitor);
+        self.return_value.trace(visitor);
     }
 }
 

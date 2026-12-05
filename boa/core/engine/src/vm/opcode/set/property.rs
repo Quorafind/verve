@@ -117,7 +117,7 @@ fn set_by_name(
     index: IndexOperand,
     context: &mut Context,
 ) -> JsResult<()> {
-    let value = context.vm.get_register(value.into()).clone();
+    let value = context.vm.get_register(value.into());
 
     if value_object.is_null_or_undefined() {
         let name = context.vm.frame().code_block().ic[usize::from(index)]
@@ -192,7 +192,7 @@ impl SetPropertyByName {
         (value, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.vm.get_register(object.into()).clone();
+        let object = context.vm.get_register(object.into());
         set_by_name(value, &object, &object, index, context)
     }
 }
@@ -221,8 +221,8 @@ impl SetPropertyByNameWithThis {
         ),
         context: &mut Context,
     ) -> JsResult<()> {
-        let value_object = context.vm.get_register(object.into()).clone();
-        let receiver = context.vm.get_register(receiver.into()).clone();
+        let value_object = context.vm.get_register(object.into());
+        let receiver = context.vm.get_register(receiver.into());
         set_by_name(value, &value_object, &receiver, index, context)
     }
 }
@@ -251,10 +251,10 @@ impl SetPropertyByValue {
         ),
         context: &mut Context,
     ) -> JsResult<()> {
-        let value = context.vm.get_register(value.into()).clone();
-        let key = context.vm.get_register(key.into()).clone();
-        let receiver = context.vm.get_register(receiver.into()).clone();
-        let object = context.vm.get_register(object.into()).clone();
+        let value = context.vm.get_register(value.into());
+        let key = context.vm.get_register(key.into());
+        let receiver = context.vm.get_register(receiver.into());
+        let object = context.vm.get_register(object.into());
         if object.is_null_or_undefined() {
             return Err(nullish_base_error(&object, Some(&key), true));
         }
@@ -332,8 +332,8 @@ impl SetPropertyGetterByName {
         (object, value, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.vm.get_register(object.into()).clone();
-        let value = context.vm.get_register(value.into()).clone();
+        let object = context.vm.get_register(object.into());
+        let value = context.vm.get_register(value.into());
         let name = context
             .vm
             .frame()
@@ -380,9 +380,9 @@ impl SetPropertyGetterByValue {
         (value, key, object): (RegisterOperand, RegisterOperand, RegisterOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let value = context.vm.get_register(value.into()).clone();
-        let key = context.vm.get_register(key.into()).clone();
-        let object = context.vm.get_register(object.into()).clone();
+        let value = context.vm.get_register(value.into());
+        let key = context.vm.get_register(key.into());
+        let object = context.vm.get_register(object.into());
         let object = object.to_object(context)?;
         let name = key.to_property_key(context)?;
 
@@ -424,8 +424,8 @@ impl SetPropertySetterByName {
         (object, value, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.vm.get_register(object.into()).clone();
-        let value = context.vm.get_register(value.into()).clone();
+        let object = context.vm.get_register(object.into());
+        let value = context.vm.get_register(value.into());
         let name = context
             .vm
             .frame()
@@ -473,9 +473,9 @@ impl SetPropertySetterByValue {
         (value, key, object): (RegisterOperand, RegisterOperand, RegisterOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let value = context.vm.get_register(value.into()).clone();
-        let key = context.vm.get_register(key.into()).clone();
-        let object = context.vm.get_register(object.into()).clone();
+        let value = context.vm.get_register(value.into());
+        let key = context.vm.get_register(key.into());
+        let object = context.vm.get_register(object.into());
 
         let object = object.to_object(context)?;
         let name = key.to_property_key(context)?;
@@ -518,8 +518,8 @@ impl SetFunctionName {
         (function, name, prefix): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let function = context.vm.get_register(function.into()).clone();
-        let name = context.vm.get_register(name.into()).clone();
+        let function = context.vm.get_register(function.into());
+        let name = context.vm.get_register(name.into());
         let name = match name.variant() {
             JsVariant::String(name) => PropertyKey::from(name.clone()),
             JsVariant::Symbol(name) => PropertyKey::from(name.clone()),

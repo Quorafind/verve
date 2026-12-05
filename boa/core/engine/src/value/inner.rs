@@ -152,3 +152,42 @@ pub(crate) fn clone_bigint_leaf(raw: RawValue) -> Option<JsBigInt> {
     let b = unsafe { ManuallyDrop::new(JsBigInt::from_raw(ptr.as_ptr())) };
     Some((*b).clone())
 }
+
+/// Transfers ownership of a [`JsString`] out of a `STRING_TAG` [`RawValue`] without touching refcount.
+#[inline]
+#[must_use]
+pub(crate) fn unpack_string_leaf(raw: RawValue) -> Option<JsString> {
+    if raw.tag() != ValueTag::String {
+        return None;
+    }
+    let addr = raw.as_pointer_addr()?;
+    let ptr = NonNull::new(ptr::with_exposed_provenance_mut(addr))?;
+    // SAFETY: Caller transfers ownership of one `JsString` handle packed by `pack_string_leaf`.
+    Some(unsafe { JsString::from_raw(ptr) })
+}
+
+/// Transfers ownership of a [`JsSymbol`] out of a `SYMBOL_TAG` [`RawValue`] without touching refcount.
+#[inline]
+#[must_use]
+pub(crate) fn unpack_symbol_leaf(raw: RawValue) -> Option<JsSymbol> {
+    if raw.tag() != ValueTag::Symbol {
+        return None;
+    }
+    let addr = raw.as_pointer_addr()?;
+    let ptr = NonNull::new(ptr::with_exposed_provenance_mut(addr))?;
+    // SAFETY: Caller transfers ownership of one `JsSymbol` handle packed by `pack_symbol_leaf`.
+    Some(unsafe { JsSymbol::from_raw(ptr) })
+}
+
+/// Transfers ownership of a [`JsBigInt`] out of a `BIGINT_TAG` [`RawValue`] without touching refcount.
+#[inline]
+#[must_use]
+pub(crate) fn unpack_bigint_leaf(raw: RawValue) -> Option<JsBigInt> {
+    if raw.tag() != ValueTag::BigInt {
+        return None;
+    }
+    let addr = raw.as_pointer_addr()?;
+    let ptr = NonNull::new(ptr::with_exposed_provenance_mut(addr))?;
+    // SAFETY: Caller transfers ownership of one `JsBigInt` handle packed by `pack_bigint_leaf`.
+    Some(unsafe { JsBigInt::from_raw(ptr.as_ptr()) })
+}

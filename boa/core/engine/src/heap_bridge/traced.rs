@@ -23,7 +23,8 @@ use boa_heap::{
 use crate::object::{ErasedObjectData, cell_to_js_object};
 use crate::value::inner::{
     clone_bigint_leaf, clone_string_leaf, clone_symbol_leaf, pack_bigint_leaf, pack_string_leaf,
-    pack_symbol_leaf, release_external_leaf, retain_external_leaf,
+    pack_symbol_leaf, release_external_leaf, retain_external_leaf, unpack_bigint_leaf,
+    unpack_string_leaf, unpack_symbol_leaf,
 };
 use crate::{JsBigInt, JsObject, JsString, JsSymbol, JsValue, JsVariant};
 
@@ -173,6 +174,34 @@ impl TracedValue {
         }
     }
 
+    /// Consumes this [`TracedValue`] and converts it into a rooted [`JsValue`], moving external RC
+    /// leaves without touching their reference counts.
+    #[inline]
+    #[must_use]
+    pub(crate) fn into_js_value(self) -> JsValue {
+        let raw = self.into_raw_forget();
+        match raw.tag() {
+            ValueTag::Undefined | ValueTag::Hole => JsValue::undefined(),
+            ValueTag::Null => JsValue::null(),
+            ValueTag::Bool => JsValue::new(raw.as_bool().unwrap_or(false)),
+            ValueTag::Int32 => JsValue::new(raw.as_i32().unwrap_or(0)),
+            ValueTag::Float64 => JsValue::new(raw.as_f64().unwrap_or(f64::NAN)),
+            ValueTag::String => {
+                unpack_string_leaf(raw).map_or_else(JsValue::undefined, JsValue::new)
+            }
+            ValueTag::Symbol => {
+                unpack_symbol_leaf(raw).map_or_else(JsValue::undefined, JsValue::new)
+            }
+            ValueTag::BigInt => {
+                unpack_bigint_leaf(raw).map_or_else(JsValue::undefined, JsValue::new)
+            }
+            ValueTag::Object => cell_ptr_from_raw_value(raw)
+                .map_or_else(JsValue::undefined, |cell| {
+                    JsValue::from(cell_to_js_object::<ErasedObjectData>(cell))
+                }),
+        }
+    }
+
     /// Consumes `self` and returns its raw bits without releasing any owned external RC leaf.
     ///
     /// Callers storing the returned [`RawValue`] in an untyped container (such as `HeapWeakMap`)
@@ -234,6 +263,81 @@ impl TracedValue {
     #[must_use]
     pub fn is_null(&self) -> bool {
         self.0.get().to_bits() == RawValue::NULL.to_bits()
+    }
+
+    /// Returns `true` if this slot currently holds `null` or `undefined`.
+    #[inline]
+    #[must_use]
+    pub fn is_null_or_undefined(&self) -> bool {
+        let bits = self.0.get().to_bits();
+        bits == RawValue::NULL.to_bits() || bits == RawValue::UNDEFINED.to_bits()
+    }
+
+    /// Evaluates ECMAScript `ToBoolean` directly on this slot without allocating a `RawGlobalSlot`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_boolean(&self) -> bool {
+        let raw = self.0.get();
+        match raw.tag() {
+            ValueTag::Null | ValueTag::Undefined | ValueTag::Hole => false,
+            ValueTag::Bool => raw.as_bool().unwrap_or(false),
+            ValueTag::Int32 => raw.as_i32().unwrap_or(0) != 0,
+            ValueTag::Float64 => {
+                let n = raw.as_f64().unwrap_or(f64::NAN);
+                n != 0.0 && !n.is_nan()
+            }
+            ValueTag::Symbol => true,
+            ValueTag::String => self.as_string().is_some_and(|s| !s.is_empty()),
+            ValueTag::BigInt => self.as_bigint().is_some_and(|b| !b.is_zero()),
+            ValueTag::Object => {
+                #[cfg(feature = "annex-b")]
+                if let Some(obj) = self.as_object()
+                    && obj.is::<crate::builtins::is_html_dda::IsHTMLDDA>()
+                {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    /// Evaluates ECMAScript `===` directly on two slots without allocating `RawGlobalSlot`s.
+    #[allow(clippy::float_cmp)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn strict_equals(&self, other: &Self) -> bool {
+        let lhs = self.0.get();
+        let rhs = other.0.get();
+        match (lhs.tag(), rhs.tag()) {
+            (ValueTag::Int32, ValueTag::Float64) => {
+                f64::from(lhs.as_i32().unwrap_or(0)) == rhs.as_f64().unwrap_or(f64::NAN)
+            }
+            (ValueTag::Float64, ValueTag::Int32) => {
+                lhs.as_f64().unwrap_or(f64::NAN) == f64::from(rhs.as_i32().unwrap_or(0))
+            }
+            (ValueTag::Float64, ValueTag::Float64) => {
+                lhs.as_f64().unwrap_or(f64::NAN) == rhs.as_f64().unwrap_or(f64::NAN)
+            }
+            (ValueTag::Int32, ValueTag::Int32)
+            | (ValueTag::Bool, ValueTag::Bool)
+            | (ValueTag::Object, ValueTag::Object)
+            | (ValueTag::Symbol, ValueTag::Symbol) => lhs.to_bits() == rhs.to_bits(),
+            (ValueTag::Null, ValueTag::Null) | (ValueTag::Undefined, ValueTag::Undefined) => true,
+            (ValueTag::String, ValueTag::String) => {
+                lhs.to_bits() == rhs.to_bits() || self.as_string() == other.as_string()
+            }
+            (ValueTag::BigInt, ValueTag::BigInt) => {
+                lhs.to_bits() == rhs.to_bits() || self.as_bigint() == other.as_bigint()
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if this slot holds the exact same heap object cell as `object`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn equals_object(&self, object: &JsObject) -> bool {
+        self.as_cell_ptr() == Some(object.cell_ptr())
     }
 
     /// Returns `true` if this slot currently holds the internal `HOLE` sentinel.
@@ -358,6 +462,14 @@ impl TracedValue {
         let new_raw = value.0.get();
         let _ = ManuallyDrop::new(value);
         let old_raw = self.0.replace(new_raw);
+        Self(Cell::new(old_raw))
+    }
+
+    /// Takes the value out of this slot, replacing it with `undefined`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn take(&self) -> Self {
+        let old_raw = self.0.replace(RawValue::UNDEFINED);
         Self(Cell::new(old_raw))
     }
 
