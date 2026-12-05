@@ -3,9 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::effects::AliasSet;
+use crate::effects::{AliasKinds, AliasSet};
 use crate::index::{BlockId, FsId, HeapRef, Idx, InstId, ValueId};
-use crate::ir::{ConstVal, FieldKind, FsValue, Func, Op, Repr, Terminator, VirtualObject};
+use crate::ir::{
+    ConstVal, FieldKind, FsValue, Func, Op, Repr, Terminator, TypedArrayKind, VirtualObject,
+};
 use crate::pass::PassStats;
 use crate::pass::rewrite::{compact_func, replace_uses, resolve_root};
 use crate::verify::DomTree;
@@ -427,11 +429,13 @@ fn eliminate_young_write_barriers(func: &mut Func, dom: &DomTree) -> usize {
 
 fn forward_and_dse(func: &mut Func, dom: &DomTree) -> PassStats {
     let (mut stats, mut repls) = (PassStats::default(), HashMap::new());
+    let typed_alias = AliasSet::from_kinds(AliasKinds::TYPED_DATA);
     for &bid in dom.rpo() {
         let old = func.blocks[bid].insts.clone();
         let mut kept: Vec<Option<InstId>> = Vec::with_capacity(old.len());
         let mut known: HashMap<FieldKey, (ValueId, AliasSet)> = HashMap::new();
         let mut pending: HashMap<FieldKey, (usize, AliasSet)> = HashMap::new();
+        let mut known_typed: HashMap<(ValueId, ValueId, TypedArrayKind), ValueId> = HashMap::new();
         for iid in old {
             let inst = &func.insts[iid];
             let eff = inst.op.effects();
@@ -453,6 +457,23 @@ fn forward_and_dse(func: &mut Func, dom: &DomTree) -> PassStats {
                 kept.push(Some(iid));
                 continue;
             }
+            if let Op::LoadTypedRaw(ptr, idx, kind) = inst.op {
+                let tkey = (resolve_root(ptr, &repls), resolve_root(idx, &repls), kind);
+                if let Some(&val) = known_typed.get(&tkey)
+                    && let Some(res) = inst.result
+                    && func.values[val].repr == func.values[res].repr
+                {
+                    repls.insert(res, val);
+                    stats.eliminated += 1;
+                    continue;
+                }
+                pending.retain(|_, (_, wa)| !eff.reads.intersects(wa));
+                if let Some(res) = inst.result {
+                    known_typed.insert(tkey, res);
+                }
+                kept.push(Some(iid));
+                continue;
+            }
             if eff.can_deopt || eff.can_throw || eff.can_gc {
                 pending.clear();
             } else if !eff.reads.is_empty() {
@@ -470,10 +491,25 @@ fn forward_and_dse(func: &mut Func, dom: &DomTree) -> PassStats {
                 kept.push(Some(iid));
                 continue;
             }
+            if let Op::StoreTypedRaw(ptr, idx, val, kind) = inst.op {
+                known_typed.clear();
+                // Only lossless-width kinds can forward the stored register directly to a load.
+                if matches!(kind, TypedArrayKind::Float64 | TypedArrayKind::Int32) {
+                    let tkey = (resolve_root(ptr, &repls), resolve_root(idx, &repls), kind);
+                    known_typed.insert(tkey, resolve_root(val, &repls));
+                }
+                known.retain(|_, (_, ka)| !eff.writes.intersects(ka));
+                kept.push(Some(iid));
+                continue;
+            }
             if eff.can_gc {
                 known.clear();
+                known_typed.clear();
             } else if !eff.writes.is_empty() {
                 known.retain(|_, (_, ka)| !eff.writes.intersects(ka));
+                if eff.writes.intersects(&typed_alias) {
+                    known_typed.clear();
+                }
             }
             kept.push(Some(iid));
         }

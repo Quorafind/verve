@@ -5,8 +5,8 @@ use boa_jit_abi::{
     ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET, HEAP_SHAPE_BIT, HOLE_BITS, InstanceType,
     NULL_BITS, OBJECT_ELEMENTS_OFFSET, OBJECT_FLAGS_OFFSET, OBJECT_HASH_OFFSET, OBJECT_TAG,
     ObjectFlags, RuntimeFn, SHAPE_ELEMENTS_KIND_OFFSET, SHAPE_INSTANCE_TYPE_OFFSET, TAG_MASK,
-    TYPED_ARRAY_BUFFER_OFFSET, TYPED_ARRAY_BYTE_OFFSET_OFFSET, TYPED_ARRAY_FLAGS_OFFSET,
-    TYPED_ARRAY_KIND_OFFSET, UNDEFINED_BITS, jit_context_offsets,
+    TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET, TYPED_ARRAY_BYTE_OFFSET_OFFSET,
+    TYPED_ARRAY_FLAGS_OFFSET, TYPED_ARRAY_KIND_OFFSET, UNDEFINED_BITS, jit_context_offsets,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
@@ -233,6 +233,18 @@ impl Lowerer<'_, '_> {
         let data_ptr = self.load_t(self.ptr_ty, buf_ptr, jcx_offset(ARRAY_BUFFER_DATA_OFFSET));
         let byte_off = self.load_t(I64, ptr, jcx_offset(TYPED_ARRAY_BYTE_OFFSET_OFFSET));
         Ok(self.b.ins().iadd(data_ptr, byte_off))
+    }
+
+    pub(super) fn lower_load_typed_length(&mut self, obj: ValueId, fs: FsId) -> ValRes {
+        let ptr = self.untag_pointer(self.clif_val(obj)?);
+        let len64 = self.load_t(I64, ptr, jcx_offset(TYPED_ARRAY_ARRAY_LENGTH_OFFSET));
+        let max_i32 = self.iconst64(i32::MAX as u64);
+        let fits = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, len64, max_i32);
+        self.emit_guard_check(fits, fs, DeoptReason::Overflow)?;
+        Ok(self.b.ins().ireduce(I32, len64))
     }
 
     fn is_object_tag(&mut self, v: Value) -> Value {

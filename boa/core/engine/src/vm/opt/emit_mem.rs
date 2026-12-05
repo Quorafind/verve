@@ -7,8 +7,11 @@ use boa_heap::{CellPtr, RawValue};
 use boa_jit_abi::{
     CONTEXT_SLOTS_OFFSET, ELEMENTS_CAPACITY_OFFSET, FeedbackIcState, INOBJECT_SLOTS_OFFSET,
     OBJECT_ELEMENTS_OFFSET, OBJECT_SLOTS_OFFSET, RuntimeFn, SLOT_ARRAY_DATA_OFFSET,
-    SLOT_ARRAY_USED_OFFSET, TYPED_ARRAY_ARRAY_LENGTH_OFFSET, call_state,
+    SLOT_ARRAY_USED_OFFSET, call_state,
 };
+
+// Compile-time check that `boa_mir`'s `STRING_LENGTH_OFFSET` (40) matches `JsStringVTable::len`.
+const _: () = assert!(boa_string::JS_STRING_LEN_OFFSET == 40);
 use boa_mir::{
     CallTarget, ConstVal, DeoptReason, FieldKind, HeapRef, IntCmp, IntrinsicOp, Op, ProtectorId,
     Repr, Terminator, TypeSet, TypedArrayKind as MirTypedKind, ValueId,
@@ -102,6 +105,7 @@ pub(crate) enum MonoIc {
         dynamic_index: u32,
     },
     ArrayLength,
+    StringLength,
     TypedArrayLength(MirTypedKind),
     DenseElementLoad,
     DenseElementStore,
@@ -158,6 +162,9 @@ pub(crate) struct OptSnapshot {
     pub(crate) global_object: CellPtr,
     pub(crate) global_dict_slots: Vec<Option<DictSlot>>,
     pub(crate) math_dict_slots: Vec<Option<DictSlot>>,
+    pub(crate) regexp_shape: CellPtr,
+    pub(crate) regexp_proto: CellPtr,
+    pub(crate) regexp_proto_dict_slots: Vec<Option<DictSlot>>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) self_fn: Option<CellPtr>,
     pub(crate) math_fns: Vec<(MathIntrinsic, CellPtr)>,
@@ -213,6 +220,14 @@ impl OptSnapshot {
             snapshot_global_dict_slots(context, code, global_object);
         let math_cell = context.intrinsics().objects().math().cell_ptr();
         let math_dict_slots = snapshot_dict_slots(code, math_cell);
+        let regexp_shape = context.intrinsics().templates().regexp().shape().cell_ptr();
+        let regexp_proto = context
+            .intrinsics()
+            .constructors()
+            .regexp()
+            .prototype()
+            .cell_ptr();
+        let regexp_proto_dict_slots = snapshot_proto_dict_slots(code, regexp_shape, regexp_proto);
         let inline_callees =
             snapshot_inline_callees(context, &call_entries, self_fn, global_object, depth);
         let inline_ctors =
@@ -225,6 +240,9 @@ impl OptSnapshot {
             global_object,
             global_dict_slots,
             math_dict_slots,
+            regexp_shape,
+            regexp_proto,
+            regexp_proto_dict_slots,
             global_env_len,
             self_fn,
             math_fns: snapshot_math_fns(context),
@@ -358,6 +376,43 @@ fn snapshot_dict_slots(code: &CodeBlock, obj_cell: CellPtr) -> Vec<Option<DictSl
                 NameDictionary::from_cell(dict).jit_data_slot_layout(&key)?;
             Some(DictSlot {
                 shape,
+                dict,
+                version,
+                value_offset,
+            })
+        })
+        .collect()
+}
+
+/// Snapshots dictionary-mode data properties inherited directly from `proto_cell` by instances
+/// with `instance_shape`, excluding any property shadowed as an own property on `instance_shape`.
+fn snapshot_proto_dict_slots(
+    code: &CodeBlock,
+    instance_shape: CellPtr,
+    proto_cell: CellPtr,
+) -> Vec<Option<DictSlot>> {
+    let inst_view = ShapeView::from_cell(instance_shape);
+    if inst_view.is_unique() || inst_view.prototype_ptr() != Some(proto_cell) {
+        return Vec::new();
+    }
+    let proto_shape = cell_shape_ptr(proto_cell);
+    if !ShapeView::from_cell(proto_shape).is_unique() {
+        return Vec::new();
+    }
+    let Some(dict) = cell_header(proto_cell).slots_ptr() else {
+        return Vec::new();
+    };
+    code.ic
+        .iter()
+        .map(|name| {
+            let key = PropertyKey::String(name.clone());
+            if inst_view.lookup(&key).is_some() {
+                return None;
+            }
+            let (version, value_offset) =
+                NameDictionary::from_cell(dict).jit_data_slot_layout(&key)?;
+            Some(DictSlot {
+                shape: proto_shape,
                 dict,
                 version,
                 value_offset,
@@ -511,12 +566,12 @@ fn classify_stub(stub: &CacheIrStub) -> MonoIc {
             dynamic_index,
         }),
         FastStub::ArrayLength => MonoIc::ArrayLength,
+        FastStub::StringLength => MonoIc::StringLength,
         FastStub::DenseElementLoad => MonoIc::DenseElementLoad,
         FastStub::DenseElementStore => MonoIc::DenseElementStore,
-        FastStub::TypedElementLoad
-        | FastStub::TypedElementStore
-        | FastStub::None
-        | FastStub::StringLength => classify_typed_stub(stub),
+        FastStub::TypedElementLoad | FastStub::TypedElementStore | FastStub::None => {
+            classify_typed_stub(stub)
+        }
     }
 }
 
@@ -705,18 +760,35 @@ impl GraphCtx {
         pc: u32,
     ) -> Result<bool, BuildFailure> {
         let obj = self.reg_val(value);
-        if matches!(self.ic_plan(slot), IcPlan::Mono(MonoIc::Uninitialized))
-            && let Some(mslot) = self
+        if matches!(self.ic_plan(slot), IcPlan::Mono(MonoIc::Uninitialized)) {
+            if let Some(mslot) = self
                 .snap
                 .math_dict_slots
                 .get(usize::from(ic_index))
                 .copied()
                 .flatten()
-        {
-            let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
-            let val = self.emit_dict_slot_load(obj, mslot, fs);
-            self.set_reg(dst, val, TypeSet::ANY_JS);
-            return Ok(false);
+            {
+                let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                let val = self.emit_dict_slot_load(obj, mslot, fs);
+                self.set_reg(dst, val, TypeSet::ANY_JS);
+                return Ok(false);
+            }
+            if let Some(rslot) = self
+                .snap
+                .regexp_proto_dict_slots
+                .get(usize::from(ic_index))
+                .copied()
+                .flatten()
+            {
+                let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                let rx_sref = self.consts.intern(self.snap.regexp_shape);
+                self.b.emit_void(Op::GuardShape(obj, rx_sref), Some(fs));
+                let proto_ref = self.consts.intern(self.snap.regexp_proto);
+                let proto_val = self.c_val(ConstVal::Heap(proto_ref));
+                let val = self.emit_dict_slot_load(proto_val, rslot, fs);
+                self.set_reg(dst, val, TypeSet::ANY_JS);
+                return Ok(false);
+            }
         }
         self.emit_get_named_from_val(dst, obj, slot, pc)
     }
@@ -855,6 +927,14 @@ impl GraphCtx {
                 let zero = self.c_i32(0);
                 let ok = self.b.emit_val(Op::CmpI32(IntCmp::Ge, len, zero), None);
                 self.emit_deopt_if_false(ok, fs, DeoptReason::Overflow);
+                self.box_set_i32(dst, len);
+                Ok(false)
+            }
+            IcPlan::Mono(MonoIc::StringLength) => {
+                self.b.emit_void(Op::GuardString(obj), Some(fs));
+                let len = self
+                    .b
+                    .emit_val(Op::Intrinsic(IntrinsicOp::StringLength(obj)), None);
                 self.box_set_i32(dst, len);
                 Ok(false)
             }
@@ -1458,30 +1538,7 @@ impl GraphCtx {
     }
 
     fn emit_typed_len_i32(&mut self, obj: ValueId, fs: boa_mir::FsId) -> ValueId {
-        let lo = self.b.emit_val(
-            Op::LoadField(
-                obj,
-                FieldKind::Fixed,
-                u32_off(TYPED_ARRAY_ARRAY_LENGTH_OFFSET),
-                Repr::Int32,
-            ),
-            None,
-        );
-        let hi = self.b.emit_val(
-            Op::LoadField(
-                obj,
-                FieldKind::Fixed,
-                u32_off(TYPED_ARRAY_ARRAY_LENGTH_OFFSET + 4),
-                Repr::Int32,
-            ),
-            None,
-        );
-        let zero = self.c_i32(0);
-        let hi_zero = self.b.emit_val(Op::CmpI32(IntCmp::Eq, hi, zero), None);
-        self.emit_deopt_if_false(hi_zero, fs, DeoptReason::Overflow);
-        let lo_non_neg = self.b.emit_val(Op::CmpI32(IntCmp::Ge, lo, zero), None);
-        self.emit_deopt_if_false(lo_non_neg, fs, DeoptReason::Overflow);
-        lo
+        self.b.emit_val(Op::LoadTypedLength(obj), Some(fs))
     }
 
     fn ic_plan(&self, slot: IndexOperand) -> IcPlan {

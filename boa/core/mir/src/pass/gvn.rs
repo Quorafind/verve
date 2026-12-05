@@ -181,6 +181,7 @@ fn canonicalize_op(op: &Op, replacements: &HashMap<ValueId, ValueId>) -> Op {
         | Op::LoadTypedElement(_, _, _)
         | Op::StoreTypedElement(_, _, _, _)
         | Op::LoadTypedData(_, _)
+        | Op::LoadTypedLength(_)
         | Op::LoadTypedRaw(_, _, _)
         | Op::StoreTypedRaw(_, _, _, _)
         | Op::Allocate(_, _)

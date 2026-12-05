@@ -3,10 +3,12 @@
 //! Liveness seeding preserves all side-effecting instructions, guards, terminators, and every
 //! SSA value referenced transitively by live `FrameState` chains and `VirtualObject` fields.
 
-use crate::index::{AllocId, FsId, InstId, ValueId};
+use std::collections::HashMap;
+
+use crate::index::{AllocId, BlockId, FsId, InstId, ValueId};
 use crate::ir::{Def, FsValue, Func, Terminator};
 use crate::pass::PassStats;
-use crate::pass::rewrite::compact_func;
+use crate::pass::rewrite::{compact_func, replace_uses, resolve_root};
 use crate::verify::DomTree;
 
 struct Liveness {
@@ -91,13 +93,14 @@ impl Liveness {
     }
 }
 
-/// Removes unreachable blocks, dead pure instructions, and unused block parameters while
-/// keeping all live `FrameState` and `VirtualObject` dependencies intact.
+/// Removes unreachable blocks, trivial block parameters, dead pure instructions, and unused
+/// block parameters while keeping all live `FrameState` and `VirtualObject` dependencies intact.
 pub fn dce(func: &mut Func) -> PassStats {
     let mut stats = PassStats::default();
     if func.blocks.get(func.entry).is_none() {
         return stats;
     }
+    stats.simplified += simplify_trivial_params(func);
     let dom = DomTree::compute(func);
     let mut reachable = vec![false; func.blocks.len()];
     for &bid in dom.rpo() {
@@ -137,6 +140,85 @@ pub fn dce(func: &mut Func) -> PassStats {
         compact_func(func, Some(&reachable));
     }
     stats
+}
+
+/// Replaces trivial block parameters whose non-self incoming values from reachable predecessors
+/// all resolve to a single dominating SSA value (exposing loop-invariant outer values to LICM,
+/// GVN, and range analysis).
+fn simplify_trivial_params(func: &mut Func) -> usize {
+    let dom = DomTree::compute(func);
+    let mut inst_block = vec![None; func.insts.len()];
+    for &bid in dom.rpo() {
+        for &iid in &func.blocks[bid].insts {
+            inst_block[iid.index()] = Some(bid);
+        }
+    }
+    let mut in_edges: Vec<Vec<Vec<ValueId>>> = vec![Vec::new(); func.blocks.len()];
+    for &bid in dom.rpo() {
+        func.blocks[bid]
+            .term
+            .visit_edges(|dst, args| in_edges[dst.index()].push(args.to_vec()));
+    }
+    let def_block = |v: ValueId| -> Option<BlockId> {
+        match func.values[v].def {
+            Def::Param(b, _) => Some(b),
+            Def::Inst(iid) => inst_block[iid.index()],
+        }
+    };
+
+    let mut repls: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut changed = true;
+    while core::mem::take(&mut changed) {
+        for &bid in dom.rpo() {
+            let edges = &in_edges[bid.index()];
+            if edges.is_empty() {
+                continue;
+            }
+            for (idx, &param) in func.blocks[bid].params.iter().enumerate() {
+                if repls.contains_key(&param) {
+                    continue;
+                }
+                let mut unique: Option<ValueId> = None;
+                let mut conflict = false;
+                for args in edges {
+                    let Some(&raw_arg) = args.get(idx) else {
+                        conflict = true;
+                        break;
+                    };
+                    let arg = resolve_root(raw_arg, &repls);
+                    if arg == param {
+                        continue;
+                    }
+                    match unique {
+                        None => unique = Some(arg),
+                        Some(prev) if prev == arg => {}
+                        Some(_) => {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if conflict {
+                    continue;
+                }
+                if let Some(cand) = unique
+                    && func.values[cand].repr == func.values[param].repr
+                    && let Some(cand_blk) = def_block(cand)
+                    && cand_blk != bid
+                    && dom.dominates(cand_blk, bid)
+                {
+                    repls.insert(param, cand);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if repls.is_empty() {
+        return 0;
+    }
+    let count = repls.len();
+    replace_uses(func, &repls);
+    count
 }
 
 fn compute_liveness(func: &Func, dom: &DomTree) -> (Vec<bool>, Vec<bool>) {

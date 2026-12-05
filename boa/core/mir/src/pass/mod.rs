@@ -113,6 +113,10 @@ pub fn run_default_pipeline_checked(func: &mut Func) -> Result<PipelineStats, Ve
 
 fn run_pipeline_impl(func: &mut Func, check_each: bool) -> Result<PipelineStats, Vec<VerifyError>> {
     let check = |f: &Func| if check_each { verify(f) } else { Ok(()) };
+    // Eliminate unreachable blocks and trivial loop-invariant block parameters upfront so repr
+    // unboxing, GVN, LICM, and range analysis see outer SSA definitions directly.
+    let dce_init = dce(func);
+    check(func)?;
     let mut repr = propagate_types_and_simplify_boxes(func);
     check(func)?;
     let const_fold_1 = const_fold(func);
@@ -138,8 +142,8 @@ fn run_pipeline_impl(func: &mut Func, check_each: bool) -> Result<PipelineStats,
     let const_fold_2 = const_fold(func);
     check(func)?;
     let mut dce_stats = dce(func);
-    dce_stats.simplified += dce_pre.simplified;
-    dce_stats.eliminated += dce_pre.eliminated;
+    dce_stats.simplified += dce_init.simplified + dce_pre.simplified;
+    dce_stats.eliminated += dce_init.eliminated + dce_pre.eliminated;
     check(func)?;
     Ok(PipelineStats {
         repr,

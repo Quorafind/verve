@@ -1083,11 +1083,16 @@ impl RegExp {
             })?;
 
         // 3. Let S be ? ToString(string).
-        let arg_str = args.get_or_undefined(0).to_string(context)?;
+        let input_arg = args.get_or_undefined(0);
+        let matched = if let Some(s) = input_arg.as_string() {
+            Self::abstract_builtin_exec(obj, &s, context)?
+        } else {
+            let owned = input_arg.to_string(context)?;
+            Self::abstract_builtin_exec(obj, &owned, context)?
+        };
 
         // 4. Return ? RegExpBuiltinExec(R, S).
-        (Self::abstract_builtin_exec(obj, &arg_str, context)?)
-            .map_or_else(|| Ok(JsValue::null()), |v| Ok(v.into()))
+        Ok(matched.map_or_else(JsValue::null, Into::into))
     }
 
     /// `22.2.5.2.1 RegExpExec ( R, S )`
@@ -1145,7 +1150,11 @@ impl RegExp {
         input: &JsString,
         context: &mut Context,
     ) -> JsResult<Option<JsObject>> {
-        let rx = this.borrow().data().clone();
+        let (matcher, flags) = {
+            let rx_ref = this.borrow();
+            let data = rx_ref.data();
+            (Rc::clone(&data.matcher), data.flags)
+        };
         let this = this.upcast();
 
         // 1. Let length be the length of S.
@@ -1161,9 +1170,9 @@ impl RegExp {
         };
 
         // 3-6. Flags.
-        let global = rx.flags.contains(RegExpFlags::GLOBAL);
-        let sticky = rx.flags.contains(RegExpFlags::STICKY);
-        let has_indices = rx.flags.contains(RegExpFlags::HAS_INDICES);
+        let global = flags.contains(RegExpFlags::GLOBAL);
+        let sticky = flags.contains(RegExpFlags::STICKY);
+        let has_indices = flags.contains(RegExpFlags::HAS_INDICES);
 
         // 7. If global is false and sticky is false, set lastIndex to 0.
         if !global && !sticky {
@@ -1172,7 +1181,7 @@ impl RegExp {
 
         // 9. If flags contains "u" or flags contains "v", let fullUnicode be true; else false.
         let full_unicode =
-            rx.flags.contains(RegExpFlags::UNICODE) || rx.flags.contains(RegExpFlags::UNICODE_SETS);
+            flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
 
         // 13.a. If lastIndex > length, then
         if last_index > length {
@@ -1184,7 +1193,7 @@ impl RegExp {
         }
 
         // 13.b-e. Execute matcher at or after `last_index`.
-        let Some(match_value) = rx.matcher.find_next(
+        let Some(match_value) = matcher.find_next(
             input,
             last_index as usize,
             sticky,
@@ -1218,29 +1227,54 @@ impl RegExp {
         let n = match_value.captures_len() as u64;
         debug_assert!(n < (1u64 << 32) - 1);
 
-        let (groups, group_names) = Self::make_groups(input, match_value, has_indices, context)?;
-        let named = [JsValue::from(start), input.clone().into(), groups];
-
-        let a = if n == 0 {
-            let single = [JsValue::from(input.get_expect(start..end))];
-            context
+        if n == 0 && !has_indices && !match_value.has_named_groups() {
+            let shape = context
                 .intrinsics()
                 .templates()
                 .regexp_match_array()
-                .clone()
-                .create_array_with_named_slots_in(&single, &named, &mut context.heap)
+                .shape()
+                .cell_ptr();
+            let matched = input.get_expect(start..end);
+            return Ok(
+                crate::object::shape::shared_shape::template::ObjectTemplate::create_regexp_match_0_in(
+                    shape,
+                    matched,
+                    start,
+                    input,
+                    &mut context.heap,
+                ),
+            );
+        }
+
+        let (groups, group_names) = Self::make_groups(input, match_value, has_indices, context)?;
+        let named = [JsValue::from(start), input.clone().into(), groups];
+        let shape = context
+            .intrinsics()
+            .templates()
+            .regexp_match_array()
+            .shape()
+            .cell_ptr();
+
+        let a = if n == 0 {
+            let single = [JsValue::from(input.get_expect(start..end))];
+            crate::object::shape::shared_shape::template::ObjectTemplate::create_array_with_named_slots_from_shape_in(
+                shape,
+                &single,
+                &named,
+                &mut context.heap,
+            )
         } else {
             let mut elements = ThinVec::with_capacity(n as usize + 1);
             elements.push(input.get_expect(start..end).into());
             for i in 1..=n {
                 elements.push(Self::capture_value(input, match_value.group(i as usize)));
             }
-            context
-                .intrinsics()
-                .templates()
-                .regexp_match_array()
-                .clone()
-                .create_array_with_named_slots_in(&elements, &named, &mut context.heap)
+            crate::object::shape::shared_shape::template::ObjectTemplate::create_array_with_named_slots_from_shape_in(
+                shape,
+                &elements,
+                &named,
+                &mut context.heap,
+            )
         };
 
         if has_indices {

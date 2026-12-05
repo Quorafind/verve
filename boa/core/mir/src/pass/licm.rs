@@ -15,7 +15,7 @@ use crate::verify::DomTree;
 enum HoistKind {
     Pure,
     Read,
-    Guard(FsId),
+    Guard,
 }
 
 struct LoopState {
@@ -28,6 +28,7 @@ struct LoopState {
     write_sets: Vec<AliasSet>,
     preheader: Option<BlockId>,
     preheader_fs: Option<FsId>,
+    header_synth_fs: Option<FsId>,
 }
 
 impl LoopState {
@@ -41,6 +42,15 @@ impl LoopState {
     }
 
     fn is_fs_invariant(&self, func: &Func, root: FsId) -> bool {
+        self.check_fs_values(func, root, false)
+    }
+
+    fn is_fs_header_substitutable(&self, func: &Func, root: FsId) -> bool {
+        self.check_fs_values(func, root, true)
+    }
+
+    fn check_fs_values(&self, func: &Func, root: FsId, allow_header_params: bool) -> bool {
+        let hdr_params = &func.blocks[self.header].params;
         let (mut seen_fs, mut seen_alloc, mut work) = (Vec::new(), Vec::new(), Vec::new());
         let mut cur = Some(root);
         while let Some(fid) = cur.filter(|id| !seen_fs.contains(id)) {
@@ -51,7 +61,11 @@ impl LoopState {
             fs.visit_values(|fv| work.push(fv));
             while let Some(fv) = work.pop() {
                 match fv {
-                    FsValue::Value(v) if self.val_in_loop(func, v) => return false,
+                    FsValue::Value(v) if self.val_in_loop(func, v) => {
+                        if !(allow_header_params && hdr_params.contains(&v)) {
+                            return false;
+                        }
+                    }
                     FsValue::Materialize(aid) if !seen_alloc.contains(&aid) => {
                         seen_alloc.push(aid);
                         if let Some(obj) = func.allocations.get(aid) {
@@ -68,6 +82,43 @@ impl LoopState {
             cur = fs.outer;
         }
         true
+    }
+
+    fn scan_header_synth_fs(&self, func: &Func) -> Option<FsId> {
+        for &iid in &func.blocks[self.header].insts {
+            let inst = &func.insts[iid];
+            let eff = inst.op.effects();
+            let barrier = !eff.writes.is_empty() || eff.can_gc || eff.can_throw;
+            if let Some(fs) = inst
+                .fs
+                .filter(|&f| self.is_fs_header_substitutable(func, f))
+            {
+                return Some(fs);
+            }
+            if barrier {
+                break;
+            }
+        }
+        None
+    }
+
+    fn materialize_preheader_fs(&mut self, func: &mut Func, ph: BlockId) -> Option<FsId> {
+        if let Some(fs) = self.preheader_fs {
+            return Some(fs);
+        }
+        let hdr_fs = self.header_synth_fs?;
+        let args = match &func.blocks[ph].term {
+            Terminator::Jump { target, args } if *target == self.header => args.clone(),
+            _ => return None,
+        };
+        let hdr_params = func.blocks[self.header].params.clone();
+        if args.len() != hdr_params.len() || args.iter().any(|&a| self.val_in_loop(func, a)) {
+            return None;
+        }
+        let map: HashMap<ValueId, ValueId> = hdr_params.into_iter().zip(args).collect();
+        let synth = clone_fs_substituting(func, hdr_fs, &map);
+        self.preheader_fs = Some(synth);
+        Some(synth)
     }
 
     fn scan_safe_fs(&self, func: &Func, bid: BlockId, from_end: bool) -> Option<FsId> {
@@ -125,7 +176,7 @@ impl LoopState {
             op.visit_operands(|v| blocked |= guarded.0.contains(&v));
             return (!blocked).then_some(HoistKind::Read);
         }
-        self.preheader_fs.map(HoistKind::Guard)
+        (self.preheader_fs.is_some() || self.header_synth_fs.is_some()).then_some(HoistKind::Guard)
     }
 }
 
@@ -231,7 +282,11 @@ fn hoist_loop(func: &mut Func, header: BlockId, stats: &mut PassStats) {
                         lp.preheader = Some(created);
                         created
                     };
-                    if let HoistKind::Guard(fs_id) = kind {
+                    if matches!(kind, HoistKind::Guard) {
+                        let Some(fs_id) = lp.materialize_preheader_fs(func, ph) else {
+                            kept.push(iid);
+                            continue;
+                        };
                         func.insts[iid].fs = Some(fs_id);
                     }
                     func.blocks[ph].insts.push(iid);
@@ -302,8 +357,12 @@ fn build_loop_state(func: &Func, dom: &DomTree, header: BlockId) -> Option<LoopS
         write_sets,
         preheader,
         preheader_fs: None,
+        header_synth_fs: None,
     };
     lp.preheader_fs = find_preheader_fs(func, dom, &lp);
+    if lp.preheader_fs.is_none() {
+        lp.header_synth_fs = lp.scan_header_synth_fs(func);
+    }
     Some(lp)
 }
 
@@ -410,4 +469,45 @@ fn create_preheader(func: &mut Func, header: BlockId, outside_preds: &[BlockId])
         }
     }
     preheader
+}
+
+fn clone_fs_substituting(func: &mut Func, fs_id: FsId, map: &HashMap<ValueId, ValueId>) -> FsId {
+    let new_outer = func.frame_states[fs_id]
+        .outer
+        .map(|o| clone_fs_substituting(func, o, map));
+    let mut cloned = func.frame_states[fs_id].clone();
+    cloned.outer = new_outer;
+    let mut remap = |fv: &mut FsValue| match *fv {
+        FsValue::Value(v) => {
+            if let Some(&repl) = map.get(&v) {
+                *fv = FsValue::Value(repl);
+            }
+        }
+        FsValue::Materialize(aid) => {
+            let mut obj = func.allocations[aid].clone();
+            let mut changed = false;
+            for f in &mut obj.fields {
+                if let FsValue::Value(v) = *f
+                    && let Some(&repl) = map.get(&v)
+                {
+                    *f = FsValue::Value(repl);
+                    changed = true;
+                }
+            }
+            if changed {
+                let new_aid = func.allocations.push(obj);
+                *fv = FsValue::Materialize(new_aid);
+            }
+        }
+        FsValue::Const(_) | FsValue::Undefined | FsValue::OptimizedOut => {}
+    };
+    remap(&mut cloned.this);
+    remap(&mut cloned.context);
+    for a in &mut cloned.args {
+        remap(a);
+    }
+    for r in &mut cloned.registers {
+        remap(r);
+    }
+    func.frame_states.push(cloned)
 }

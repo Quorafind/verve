@@ -3,30 +3,33 @@
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
-use core::mem::offset_of;
+use core::mem::{ManuallyDrop, offset_of};
 use std::ops::ControlFlow;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
 use boa_heap::{CellPtr, RawValue, ValueTag, Visitor};
 use boa_jit_abi::{
     Bump, CELL_ALIGN, HOLE_BITS, INOBJECT_SLOTS_OFFSET, JitContext, MAX_T2_SELF_RECURSION,
-    ObjectFlags, RuntimeFn, Status, UNDEFINED_BITS, feedback_flags,
+    NULL_BITS, ObjectFlags, RuntimeFn, Status, UNDEFINED_BITS, feedback_flags,
 };
 use boa_masm::Assembler;
 use boa_masm::exec::{ExecError, ExecRegion, LiveCode};
 use boa_masm::x64::{Gpr, Mem, X64};
 use boa_mir::{AllocId, ConstVal, DeoptReason, Dependency, FsValue, Repr, VirtualObject};
+use boa_string::JsString;
 use rustc_hash::FxHashMap;
 
 use crate::Context;
+use crate::builtins::RegExp;
 use crate::builtins::function::{OrdinaryFunction, callee_parts, enter_ordinary_function};
 use crate::environments::Environment;
 use crate::error::JsNativeError;
 use crate::heap::TracedValue;
+use crate::native_function::{NativeFunctionObject, NativeFunctionPointer};
 use crate::object::cell::{
     alloc_ordinary_cell_in, cell_function_direct_info, cell_function_feedback_cell,
-    cell_is_function, cell_set_inobject,
+    cell_is_function, cell_set_inobject, cell_try_downcast_ref,
 };
 use crate::object::protectors::ProtectorKind;
 use crate::object::shape::v2::TempRoot;
@@ -326,8 +329,15 @@ extern "C" fn rt_t2_call_generic(
         unsafe { core::slice::from_raw_parts(args_ptr, argc) }
     };
 
-    // Fast path: zero-CallFrame direct T2-to-T2 call for already-compiled hot targets.
+    // Fast path 1: zero-CallFrame direct T2-to-T2 call for already-compiled hot targets.
     if let Some(res_bits) = try_direct_t2_call(exec, context, callee_bits, this_bits, args_slice) {
+        return res_bits;
+    }
+
+    // Fast path 2: direct `RegExp.prototype.exec(string)` avoiding `JsObject::call` and string clone.
+    if let Some(res_bits) =
+        try_direct_regexp_exec(exec, context, callee_bits, this_bits, args_slice)
+    {
         return res_bits;
     }
 
@@ -344,12 +354,26 @@ extern "C" fn rt_t2_call_generic(
     };
     let callee_obj = cell_to_js_object::<ErasedObjectData>(callee_cell);
     let this_val = TracedValue::clone_from_raw(RawValue::from_bits(this_bits)).into_js_value();
-    let mut js_args = Vec::with_capacity(args_slice.len());
-    for &bits in args_slice {
-        js_args.push(TracedValue::clone_from_raw(RawValue::from_bits(bits)).into_js_value());
-    }
+    let call_res = if args_slice.len() <= 4 {
+        let mut stack_args = [
+            JsValue::undefined(),
+            JsValue::undefined(),
+            JsValue::undefined(),
+            JsValue::undefined(),
+        ];
+        for (dst, &bits) in stack_args.iter_mut().zip(args_slice) {
+            *dst = TracedValue::clone_from_raw(RawValue::from_bits(bits)).into_js_value();
+        }
+        callee_obj.call(&this_val, &stack_args[..args_slice.len()], context)
+    } else {
+        let mut js_args = Vec::with_capacity(args_slice.len());
+        for &bits in args_slice {
+            js_args.push(TracedValue::clone_from_raw(RawValue::from_bits(bits)).into_js_value());
+        }
+        callee_obj.call(&this_val, &js_args, context)
+    };
 
-    match callee_obj.call(&this_val, &js_args, context) {
+    match call_res {
         Ok(val) => {
             let traced = TracedValue::from_js_value(val);
             let bits = traced.to_bits();
@@ -362,6 +386,54 @@ extern "C" fn rt_t2_call_generic(
             context.vm.pending_exception = Some(err);
             exec.jcx.pending_exception = 1;
             UNDEFINED_BITS
+        }
+    }
+}
+
+fn try_direct_regexp_exec(
+    exec: &mut T2ExecCtx,
+    context: &mut Context,
+    callee_bits: u64,
+    this_bits: u64,
+    args_slice: &[u64],
+) -> Option<u64> {
+    let arg0_bits = *args_slice.first()?;
+    let arg0_raw = RawValue::from_bits(arg0_bits);
+    if arg0_raw.tag() != ValueTag::String {
+        return None;
+    }
+    let callee_cell = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(callee_bits))?;
+    let expected: NativeFunctionPointer = RegExp::exec;
+    let is_exec = cell_try_downcast_ref::<NativeFunctionObject>(callee_cell)
+        .and_then(|nf| nf.f.as_fn_ptr())
+        .is_some_and(|fp| ptr::fn_addr_eq(fp, expected));
+    if !is_exec {
+        return None;
+    }
+    let this_cell = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(this_bits))?;
+    let rx_obj = cell_to_js_object::<ErasedObjectData>(this_cell)
+        .downcast::<RegExp>()
+        .ok()?;
+    if context.heap.should_collect() {
+        let _ = context.collect_heap_auto();
+    }
+    let str_ptr = NonNull::new(ptr::with_exposed_provenance_mut(
+        arg0_raw.as_pointer_addr()?,
+    ))?;
+    // SAFETY: `arg0_raw` is a live `STRING_TAG` value kept alive by the caller's T2 frame;
+    // wrapping in `ManuallyDrop` borrows `&JsString` without touching refcount.
+    let input = unsafe { ManuallyDrop::new(JsString::from_raw(str_ptr)) };
+    match RegExp::abstract_builtin_exec(rx_obj, &input, context) {
+        Ok(Some(arr)) => Some(
+            arr.cell_ptr()
+                .to_raw_value()
+                .map_or(UNDEFINED_BITS, RawValue::to_bits),
+        ),
+        Ok(None) => Some(NULL_BITS),
+        Err(err) => {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            Some(UNDEFINED_BITS)
         }
     }
 }

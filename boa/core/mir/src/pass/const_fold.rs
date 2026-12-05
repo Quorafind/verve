@@ -175,6 +175,7 @@ fn eval_const_op(op: &Op, consts: &HashMap<ValueId, ConstVal>) -> FoldOutcome {
         | Op::LoadTypedElement(_, _, _)
         | Op::StoreTypedElement(_, _, _, _)
         | Op::LoadTypedData(_, _)
+        | Op::LoadTypedLength(_)
         | Op::LoadTypedRaw(_, _, _)
         | Op::StoreTypedRaw(_, _, _, _)
         | Op::Allocate(_, _)

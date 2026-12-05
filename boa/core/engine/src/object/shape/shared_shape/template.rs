@@ -1,9 +1,8 @@
 use core::any::TypeId;
 
-use boa_heap::{Heap, Trace};
+use boa_heap::{CellPtr, Heap, Trace};
 use boa_jit_abi::{ElementsKind, ObjectFlags};
 
-use crate::JsValue;
 use crate::builtins::{Array, OrdinaryObject, function::OrdinaryFunction};
 use crate::heap::TracedValue;
 use crate::object::cell::{
@@ -15,6 +14,7 @@ use crate::object::shape::v2::{PropertyKind, ShapeCell, TempRoot, borrow_descrip
 use crate::object::shape::{HeapShape, Shape};
 use crate::object::slots::SlotArray;
 use crate::object::{JsObject, NativeObject, cell_to_js_object};
+use crate::{JsString, JsValue};
 
 /// Pre-built object template holding a shared [`ShapeCell`] bound to ordinary, array, or native
 /// object layout.
@@ -181,13 +181,12 @@ impl ObjectTemplate {
     /// Direct fast constructor for an [`ArrayObjectCell`] whose shape already defines `named.len()`
     /// trailing named properties stored in a [`SlotArray`] (e.g. `RegExp` match arrays).
     #[must_use]
-    pub(crate) fn create_array_with_named_slots_in(
-        &self,
+    pub(crate) fn create_array_with_named_slots_from_shape_in(
+        shape: CellPtr,
         values: &[JsValue],
         named: &[JsValue],
         heap: &mut Heap,
     ) -> JsObject {
-        debug_assert!(self.shape.is_array_kind());
         let len = u32::try_from(values.len()).expect("array literal length fits in u32");
         let (elems, _) = Elements::from_slice_in(values, heap);
         let elem_root = elems.map(|e| TempRoot::new(e.cell_ptr()));
@@ -202,7 +201,7 @@ impl ObjectTemplate {
         }
         let slot_root = TempRoot::new(slot_arr.cell_ptr());
 
-        let obj_cell = alloc_array_cell_in(self.shape.cell_ptr(), ObjectFlags::EMPTY, len, heap);
+        let obj_cell = alloc_array_cell_in(shape, ObjectFlags::EMPTY, len, heap);
         if let Some(ref er) = elem_root {
             cell_header(obj_cell).set_elements(
                 obj_cell,
@@ -214,6 +213,40 @@ impl ObjectTemplate {
         cell_header(obj_cell).set_slots(
             obj_cell,
             slot_root
+                .cell_ptr()
+                .to_raw_value()
+                .expect("SlotArrayCell fits in RawValue"),
+        );
+        cell_to_js_object(obj_cell)
+    }
+
+    /// Specialized zero-capture `RegExp` match array constructor (`[matched]` with named slots
+    /// `index`, `input`, `groups = undefined`), avoiding `ObjectTemplate` cloning and `ThinVec`.
+    #[must_use]
+    pub(crate) fn create_regexp_match_0_in(
+        shape: CellPtr,
+        matched: JsString,
+        start: usize,
+        input: &JsString,
+        heap: &mut Heap,
+    ) -> JsObject {
+        let elems = Elements::from_single_in(JsValue::from(matched), heap);
+        let slot_arr = SlotArray::alloc_in(3, heap);
+        slot_arr.set(0, TracedValue::from_js_value(JsValue::from(start)));
+        slot_arr.set(1, TracedValue::from_js_value(JsValue::from(input.clone())));
+        slot_arr.set(2, TracedValue::undefined());
+
+        let obj_cell = alloc_array_cell_in(shape, ObjectFlags::EMPTY, 1, heap);
+        cell_header(obj_cell).set_elements(
+            obj_cell,
+            elems
+                .cell_ptr()
+                .to_raw_value()
+                .expect("ElementsCell fits in RawValue"),
+        );
+        cell_header(obj_cell).set_slots(
+            obj_cell,
+            slot_arr
                 .cell_ptr()
                 .to_raw_value()
                 .expect("SlotArrayCell fits in RawValue"),

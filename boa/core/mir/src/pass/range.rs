@@ -440,7 +440,9 @@ impl RangeAnalyzer {
         if let Op::Const(ConstVal::Int32(k)) = *op {
             return (None, IntRange::const_val(k));
         }
-        if let Op::Intrinsic(IntrinsicOp::ArrayLength(_) | IntrinsicOp::StringLength(_)) = *op {
+        if let Op::Intrinsic(IntrinsicOp::ArrayLength(_) | IntrinsicOp::StringLength(_))
+        | Op::LoadTypedLength(_) = *op
+        {
             return (None, IntRange::NON_NEG_I32);
         }
         if let Op::BitOpI32(bo, a, b) = *op {
