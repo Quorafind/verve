@@ -1,13 +1,6 @@
-//! Core JIT v2 object heap cells (`OrdinaryObjectCell` 64B, `ArrayObjectCell` 40B,
+//! Core JIT v2 object heap cells (`OrdinaryObjectCell`, `ArrayObjectCell` 40B,
+//! `ArrayBufferObjectCell`, `TypedArrayObjectCell` 64B, `DataViewObjectCell` 64B,
 //! `NativeObjectCell` 56B) and auxiliary property/private-element storage cells.
-//!
-//! All JavaScript objects in the engine share exactly three GC [`CellKind`]s:
-//! - [`ORDINARY_OBJECT_CELL_KIND`]: fixed 64B [`OrdinaryObjectCell`] (`ObjectHeader` + 4 inline
-//!   `TracedValue` slots, no vtable word).
-//! - [`ARRAY_OBJECT_CELL_KIND`]: fixed 40B [`ArrayObjectCell`] (`ObjectHeader` + inline `length`
-//!   + `array_flags`, 0 inline property slots).
-//! - [`NATIVE_OBJECT_CELL_KIND`]: fixed 56B non-generic [`NativeObjectCell`] (`ObjectHeader` +
-//!   `vtable` + `Box<dyn NativeCellData>`).
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
@@ -18,16 +11,28 @@ use core::ptr;
 
 use boa_heap::{
     CELL_ALIGN, CellKind, CellPtr, CellRef, Heap, RawValue, SizeRule, Trace, Visitor,
-    cell_prefix_ref, managed_payload_ref, mark_dirty_cell,
+    cell_prefix_ref, cell_ptr_from_raw_value, managed_payload_ref, mark_dirty_cell,
+    raw_value_slot_ref,
 };
 use boa_jit_abi::{
-    ARRAY_FLAGS_OFFSET, ARRAY_LENGTH_OFFSET, INOBJECT_SLOTS_OFFSET, InstanceType,
-    OBJECT_HEADER_SIZE, ObjectFlags,
+    ARRAY_BUFFER_BYTE_LENGTH_OFFSET, ARRAY_BUFFER_DATA_OFFSET, ARRAY_BUFFER_FLAGS_OFFSET,
+    ARRAY_BUFFER_MAX_BYTE_LENGTH_OFFSET, ARRAY_FLAGS_OFFSET, ARRAY_LENGTH_OFFSET,
+    DATA_VIEW_BUFFER_OFFSET, DATA_VIEW_BYTE_LENGTH_OFFSET, DATA_VIEW_BYTE_OFFSET_OFFSET,
+    DATA_VIEW_FLAG_AUTO_LENGTH, DATA_VIEW_FLAG_SHARED_BUFFER, DATA_VIEW_FLAGS_OFFSET,
+    INOBJECT_SLOTS_OFFSET, InstanceType, OBJECT_HEADER_SIZE, ObjectFlags,
+    TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET, TYPED_ARRAY_BYTE_OFFSET_OFFSET,
+    TYPED_ARRAY_FLAG_AUTO_LENGTH, TYPED_ARRAY_FLAG_SHARED_BUFFER, TYPED_ARRAY_FLAGS_OFFSET,
+    TYPED_ARRAY_KIND_OFFSET,
 };
 use thin_vec::ThinVec;
 
 use crate::JsValue;
-use crate::builtins::{Array, OrdinaryObject, array::ARRAY_EXOTIC_INTERNAL_METHODS};
+use crate::builtins::{
+    Array, DataView, OrdinaryObject,
+    array::ARRAY_EXOTIC_INTERNAL_METHODS,
+    array_buffer::{ArrayBuffer, BufferObject, SharedArrayBuffer},
+    typed_array::{TypedArray, TypedArrayKind, object::TYPED_ARRAY_EXOTIC_INTERNAL_METHODS},
+};
 use crate::heap::{HeapRefCell, HeapVal, TracedValue};
 
 use super::header::ObjectHeader;
@@ -38,25 +43,32 @@ use super::internal_methods::{
 use super::shape::v2::ShapeCell;
 use super::{
     BorrowError, BorrowMutError, NativeObject, PrivateName, Ref, RefMut, StoredPrivateElement,
+    cell_to_js_object,
 };
 
-/// Number of inline property slots embedded inside every 64B [`OrdinaryObjectCell`].
+/// Default number of inline property slots embedded inside a plain [`OrdinaryObjectCell`].
 pub(crate) const ORDINARY_INOBJECT_SLOTS: usize = 4;
 /// Word offset (`32 / 8`) of the first inline slot in [`OrdinaryObjectCell`].
 pub(crate) const ORDINARY_INOBJECT_START_WORDS: u16 = 4;
 /// Word size (`40 / 8`) of [`ArrayObjectCell`] (0 inline property slots).
 pub(crate) const ARRAY_INOBJECT_START_WORDS: u16 = 5;
+/// Word size of [`ArrayBufferObjectCell`] (0 inline property slots).
+pub(crate) const ARRAY_BUFFER_INOBJECT_START_WORDS: u16 =
+    (size_of::<ArrayBufferObjectCell>() / CELL_ALIGN) as u16;
+/// Word size (`64 / 8`) of [`TypedArrayObjectCell`] (0 inline property slots).
+pub(crate) const TYPED_ARRAY_INOBJECT_START_WORDS: u16 = 8;
+/// Word size (`64 / 8`) of [`DataViewObjectCell`] (0 inline property slots).
+pub(crate) const DATA_VIEW_INOBJECT_START_WORDS: u16 = 8;
 /// Word size (`56 / 8`) of [`NativeObjectCell`] (0 inline slots).
 pub(crate) const NATIVE_INOBJECT_START_WORDS: u16 = 7;
 
 /// Bit 0 of `ArrayObjectCell::array_flags`: `length` property is writable (default `1`).
 pub(crate) const ARRAY_LENGTH_WRITABLE: u32 = 1 << 0;
 
-/// 64-byte (single cache line) heap cell for all ordinary JavaScript objects.
+/// Variable-size heap cell prefix for ordinary JavaScript objects (`32 + inobject_capacity * 8`).
 #[repr(C)]
 pub(crate) struct OrdinaryObjectCell {
     pub(crate) header: ObjectHeader,
-    pub(crate) inobject: [TracedValue; ORDINARY_INOBJECT_SLOTS],
 }
 
 /// 40-byte heap cell for all JavaScript `Array` objects (including `Array.prototype`).
@@ -65,6 +77,46 @@ pub(crate) struct ArrayObjectCell {
     pub(crate) header: ObjectHeader,
     pub(crate) length: Cell<u32>,
     pub(crate) array_flags: Cell<u32>,
+}
+
+/// Fixed-layout heap cell for JavaScript `ArrayBuffer` objects.
+///
+/// The first 64 bytes expose flat ABI fields (`data_ptr`, `byte_length`, `max_byte_length`,
+/// `ab_flags`) directly readable by JIT code without borrowing; `detach_key` and inline
+/// `RefCell<ArrayBuffer>` follow immediately with zero outer `Box` indirection.
+#[repr(C)]
+pub(crate) struct ArrayBufferObjectCell {
+    pub(crate) header: ObjectHeader,
+    pub(crate) data_ptr: Cell<*mut u8>,
+    pub(crate) byte_length: Cell<usize>,
+    pub(crate) max_byte_length: Cell<u64>,
+    pub(crate) ab_flags: Cell<u32>,
+    _pad: u32,
+    pub(crate) detach_key: TracedValue,
+    pub(crate) backing: RefCell<ArrayBuffer>,
+}
+
+/// 64-byte (single cache line) finalizer-free heap cell for all JavaScript `TypedArray` views.
+#[repr(C)]
+pub(crate) struct TypedArrayObjectCell {
+    pub(crate) header: ObjectHeader,
+    pub(crate) buffer: Cell<RawValue>,
+    pub(crate) byte_offset: Cell<u64>,
+    pub(crate) array_length: Cell<u64>,
+    pub(crate) kind: TypedArrayKind,
+    pub(crate) ta_flags: u8,
+    _pad: [u8; 6],
+}
+
+/// 64-byte (single cache line) finalizer-free heap cell for all JavaScript `DataView` objects.
+#[repr(C)]
+pub(crate) struct DataViewObjectCell {
+    pub(crate) header: ObjectHeader,
+    pub(crate) buffer: Cell<RawValue>,
+    pub(crate) byte_offset: Cell<u64>,
+    pub(crate) byte_length: Cell<u64>,
+    pub(crate) dv_flags: u32,
+    _pad: u32,
 }
 
 /// Zero-overhead wrapper carrying a ZST `unit` field so erased mutable borrows need no `unsafe`.
@@ -136,59 +188,184 @@ pub(crate) struct NativeObjectCell {
 }
 
 const _: () = {
-    assert!(size_of::<OrdinaryObjectCell>() == 64);
-    assert!(align_of::<OrdinaryObjectCell>() == CELL_ALIGN);
-    assert!(offset_of!(OrdinaryObjectCell, header) == 0);
-    assert!(offset_of!(OrdinaryObjectCell, inobject) == OBJECT_HEADER_SIZE);
-    assert!(INOBJECT_SLOTS_OFFSET == OBJECT_HEADER_SIZE);
-
-    assert!(size_of::<ArrayObjectCell>() == 40);
-    assert!(align_of::<ArrayObjectCell>() == CELL_ALIGN);
-    assert!(offset_of!(ArrayObjectCell, header) == 0);
-    assert!(offset_of!(ArrayObjectCell, length) == ARRAY_LENGTH_OFFSET);
-    assert!(offset_of!(ArrayObjectCell, array_flags) == ARRAY_FLAGS_OFFSET);
-
-    assert!(size_of::<NativeObjectCell>() == 56);
-    assert!(align_of::<NativeObjectCell>() == CELL_ALIGN);
-    assert!(offset_of!(NativeObjectCell, header) == 0);
+    type Ord = OrdinaryObjectCell;
+    type Arr = ArrayObjectCell;
+    type Ab = ArrayBufferObjectCell;
+    type Ta = TypedArrayObjectCell;
+    type Dv = DataViewObjectCell;
+    type Nat = NativeObjectCell;
+    assert!(
+        size_of::<Ord>() == OBJECT_HEADER_SIZE
+            && align_of::<Ord>() == CELL_ALIGN
+            && offset_of!(Ord, header) == 0
+            && INOBJECT_SLOTS_OFFSET == OBJECT_HEADER_SIZE
+    );
+    assert!(
+        size_of::<Arr>() == 40
+            && align_of::<Arr>() == CELL_ALIGN
+            && offset_of!(Arr, header) == 0
+            && offset_of!(Arr, length) == ARRAY_LENGTH_OFFSET
+            && offset_of!(Arr, array_flags) == ARRAY_FLAGS_OFFSET
+    );
+    assert!(
+        size_of::<Ab>().is_multiple_of(CELL_ALIGN)
+            && align_of::<Ab>() == CELL_ALIGN
+            && offset_of!(Ab, header) == 0
+            && offset_of!(Ab, data_ptr) == ARRAY_BUFFER_DATA_OFFSET
+            && offset_of!(Ab, byte_length) == ARRAY_BUFFER_BYTE_LENGTH_OFFSET
+            && offset_of!(Ab, max_byte_length) == ARRAY_BUFFER_MAX_BYTE_LENGTH_OFFSET
+            && offset_of!(Ab, ab_flags) == ARRAY_BUFFER_FLAGS_OFFSET
+            && offset_of!(Ab, detach_key) == 64
+            && offset_of!(Ab, backing) == 72
+    );
+    assert!(
+        size_of::<Ta>() == 64
+            && align_of::<Ta>() == CELL_ALIGN
+            && offset_of!(Ta, header) == 0
+            && offset_of!(Ta, buffer) == TYPED_ARRAY_BUFFER_OFFSET
+            && offset_of!(Ta, byte_offset) == TYPED_ARRAY_BYTE_OFFSET_OFFSET
+            && offset_of!(Ta, array_length) == TYPED_ARRAY_ARRAY_LENGTH_OFFSET
+            && offset_of!(Ta, kind) == TYPED_ARRAY_KIND_OFFSET
+            && offset_of!(Ta, ta_flags) == TYPED_ARRAY_FLAGS_OFFSET
+    );
+    assert!(
+        size_of::<Dv>() == 64
+            && align_of::<Dv>() == CELL_ALIGN
+            && offset_of!(Dv, header) == 0
+            && offset_of!(Dv, buffer) == DATA_VIEW_BUFFER_OFFSET
+            && offset_of!(Dv, byte_offset) == DATA_VIEW_BYTE_OFFSET_OFFSET
+            && offset_of!(Dv, byte_length) == DATA_VIEW_BYTE_LENGTH_OFFSET
+            && offset_of!(Dv, dv_flags) == DATA_VIEW_FLAGS_OFFSET
+    );
+    assert!(
+        size_of::<Nat>() == 56 && align_of::<Nat>() == CELL_ALIGN && offset_of!(Nat, header) == 0
+    );
 };
+
+const fn fixed_cell_kind<T: 'static>(
+    name: &'static str,
+    trace: fn(CellRef<'_>, &mut Visitor),
+    finalize: Option<fn(CellRef<'_>)>,
+) -> CellKind {
+    CellKind {
+        name,
+        size: SizeRule::Fixed(size_of::<T>()),
+        trace,
+        finalize,
+        type_id: TypeId::of::<T>,
+    }
+}
+
+/// # Safety
+/// `base.add(off)` must be aligned for `T` and writable within the cell allocation.
+#[inline]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn write_field<T>(base: *mut u8, off: usize, val: T) {
+    // SAFETY: Forwarded from caller.
+    unsafe { base.add(off).cast::<T>().write(val) };
+}
 
 fn trace_array_object_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
     // SAFETY: Invoked by STW GC on a live, initialized `ArrayObjectCell`.
-    let obj = unsafe { cell_prefix_ref::<ArrayObjectCell>(cell.cell_ptr()) };
-    obj.header.trace(visitor);
+    unsafe { cell_prefix_ref::<ArrayObjectCell>(cell.cell_ptr()) }
+        .header
+        .trace(visitor);
 }
 
-/// Static [`CellKind`] for all 40B JavaScript `Array` objects.
-pub(crate) static ARRAY_OBJECT_CELL_KIND: CellKind = CellKind {
-    name: "ArrayObjectCell",
-    size: SizeRule::Fixed(size_of::<ArrayObjectCell>()),
-    trace: trace_array_object_cell,
-    finalize: None,
-    type_id: TypeId::of::<ArrayObjectCell>,
-};
+pub(crate) static ARRAY_OBJECT_CELL_KIND: CellKind =
+    fixed_cell_kind::<ArrayObjectCell>("ArrayObjectCell", trace_array_object_cell, None);
+
+fn trace_array_buffer_object_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
+    // SAFETY: Invoked by STW GC on a live, initialized `ArrayBufferObjectCell`.
+    let obj = unsafe { cell_prefix_ref::<ArrayBufferObjectCell>(cell.cell_ptr()) };
+    obj.header.trace(visitor);
+    obj.detach_key.trace(visitor);
+}
+
+fn finalize_array_buffer_object_cell(cell: CellRef<'_>) {
+    let base = cell.as_ptr();
+    // SAFETY: Invoked at most once on a dead `ArrayBufferObjectCell` before sweep; clears
+    // `detach_key` RC leaf and drops inline `RefCell<ArrayBuffer>` backing.
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        (*base
+            .add(offset_of!(ArrayBufferObjectCell, detach_key))
+            .cast::<TracedValue>())
+        .clear();
+        ptr::drop_in_place(
+            base.add(offset_of!(ArrayBufferObjectCell, backing))
+                .cast_mut()
+                .cast::<RefCell<ArrayBuffer>>(),
+        );
+    }
+}
+
+pub(crate) static ARRAY_BUFFER_OBJECT_CELL_KIND: CellKind = fixed_cell_kind::<ArrayBufferObjectCell>(
+    "ArrayBufferObjectCell",
+    trace_array_buffer_object_cell,
+    Some(finalize_array_buffer_object_cell),
+);
+
+fn trace_buffer_view_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
+    // SAFETY: Both `TypedArrayObjectCell` and `DataViewObjectCell` start with `ObjectHeader`
+    // followed immediately at `+32` by `buffer: Cell<RawValue>`.
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        ObjectHeader::from_cell(cell.cell_ptr()).trace(visitor);
+        let buf = &*cell
+            .as_ptr()
+            .add(TYPED_ARRAY_BUFFER_OFFSET)
+            .cast::<Cell<RawValue>>();
+        visitor.visit_raw_value_slot(raw_value_slot_ref(buf));
+    }
+}
+
+pub(crate) static TYPED_ARRAY_OBJECT_CELL_KIND: CellKind =
+    fixed_cell_kind::<TypedArrayObjectCell>("TypedArrayObjectCell", trace_buffer_view_cell, None);
+pub(crate) static DATA_VIEW_OBJECT_CELL_KIND: CellKind =
+    fixed_cell_kind::<DataViewObjectCell>("DataViewObjectCell", trace_buffer_view_cell, None);
+
+#[inline]
+fn ordinary_shape_gc(cell: CellRef<'_>) -> &ShapeCell {
+    let shape_ptr = cell
+        .heap_shape()
+        .expect("OrdinaryObjectCell must carry a heap ShapeCell");
+    // SAFETY: `cell.heap_shape()` follows moving-GC forwarding pointers to a live `ShapeCell`.
+    unsafe { ShapeCell::from_cell(shape_ptr) }
+}
+
+fn ordinary_object_size(cell: CellRef<'_>) -> usize {
+    usize::from(ordinary_shape_gc(cell).instance_words.get()) * CELL_ALIGN
+}
+
+#[inline]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn ordinary_inobj_slice<'a>(base: *const u8, cap: usize) -> &'a [TracedValue] {
+    // SAFETY: Caller guarantees `base` is an `OrdinaryObjectCell` with `cap` initialized slots.
+    unsafe { core::slice::from_raw_parts(base.add(INOBJECT_SLOTS_OFFSET).cast(), cap) }
+}
 
 fn trace_ordinary_object_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
     // SAFETY: Invoked by STW GC on a live, initialized `OrdinaryObjectCell`.
-    let obj = unsafe { cell_prefix_ref::<OrdinaryObjectCell>(cell.cell_ptr()) };
-    obj.header.trace(visitor);
-    for slot in &obj.inobject {
+    unsafe { ObjectHeader::from_cell(cell.cell_ptr()) }.trace(visitor);
+    let cap = usize::from(ordinary_shape_gc(cell).inobject_capacity.get());
+    // SAFETY: `cap == shape.inobject_capacity()`; all slots lie within `instance_words * 8`.
+    for slot in unsafe { ordinary_inobj_slice(cell.as_ptr(), cap) } {
         slot.trace(visitor);
     }
 }
 
 fn finalize_ordinary_object_cell(cell: CellRef<'_>) {
-    // SAFETY: Invoked at most once on a dead/tearing-down `OrdinaryObjectCell` before sweep.
-    let obj = unsafe { cell_prefix_ref::<OrdinaryObjectCell>(cell.cell_ptr()) };
-    for slot in &obj.inobject {
+    let cap = usize::from(ordinary_shape_gc(cell).inobject_capacity.get());
+    // SAFETY: Invoked at most once before sweep; `ShapeCell` has no finalizer and stays readable.
+    for slot in unsafe { ordinary_inobj_slice(cell.as_ptr(), cap) } {
         slot.clear();
     }
 }
 
-/// Static [`CellKind`] for all 64B ordinary JS objects.
 pub(crate) static ORDINARY_OBJECT_CELL_KIND: CellKind = CellKind {
     name: "OrdinaryObjectCell",
-    size: SizeRule::Fixed(size_of::<OrdinaryObjectCell>()),
+    size: SizeRule::Dynamic(ordinary_object_size),
     trace: trace_ordinary_object_cell,
     finalize: Some(finalize_ordinary_object_cell),
     type_id: TypeId::of::<OrdinaryObjectCell>,
@@ -215,14 +392,11 @@ fn finalize_native_object_cell(cell: CellRef<'_>) {
     }
 }
 
-/// Static [`CellKind`] for all 56B non-generic native/builtin/host JS objects.
-pub(crate) static NATIVE_OBJECT_CELL_KIND: CellKind = CellKind {
-    name: "NativeObjectCell",
-    size: SizeRule::Fixed(size_of::<NativeObjectCell>()),
-    trace: trace_native_object_cell,
-    finalize: Some(finalize_native_object_cell),
-    type_id: TypeId::of::<NativeObjectCell>,
-};
+pub(crate) static NATIVE_OBJECT_CELL_KIND: CellKind = fixed_cell_kind::<NativeObjectCell>(
+    "NativeObjectCell",
+    trace_native_object_cell,
+    Some(finalize_native_object_cell),
+);
 
 /// Immutable `(get, set)` pair stored in a single property slot (`1 property = 1 slot`).
 #[derive(Debug, Trace)]
@@ -290,56 +464,213 @@ pub(crate) fn cell_shape_ptr(cell: CellPtr) -> CellPtr {
 }
 
 #[inline]
+fn cell_shape<'a>(cell: CellPtr) -> &'a ShapeCell {
+    // SAFETY: `cell_shape_ptr` is a live `ShapeCell` on the mutator thread.
+    unsafe { ShapeCell::from_cell(cell_shape_ptr(cell)) }
+}
+
+#[inline]
 #[must_use]
 pub(crate) fn cell_is_ordinary(cell: CellPtr) -> bool {
-    let shape_ptr = cell_shape_ptr(cell);
-    // SAFETY: `shape_ptr` is a live `ShapeCell` on the mutator thread.
-    let shape = unsafe { ShapeCell::from_cell(shape_ptr) };
-    ptr::eq(shape.instance_kind, &raw const ORDINARY_OBJECT_CELL_KIND)
+    ptr::eq(
+        cell_shape(cell).instance_kind,
+        &raw const ORDINARY_OBJECT_CELL_KIND,
+    )
 }
 
 #[inline]
 #[must_use]
 pub(crate) fn cell_is_array(cell: CellPtr) -> bool {
-    let shape_ptr = cell_shape_ptr(cell);
-    // SAFETY: `shape_ptr` is a live `ShapeCell` on the mutator thread.
-    let shape = unsafe { ShapeCell::from_cell(shape_ptr) };
-    let is_arr = shape.instance_type == InstanceType::Array;
-    debug_assert_eq!(
-        is_arr,
-        ptr::eq(shape.instance_kind, &raw const ARRAY_OBJECT_CELL_KIND)
-    );
-    is_arr
+    cell_shape(cell).instance_type == InstanceType::Array
 }
 
 #[inline]
 #[must_use]
-pub(crate) fn cell_uses_header_borrow(cell: CellPtr) -> bool {
-    let shape_ptr = cell_shape_ptr(cell);
-    // SAFETY: `shape_ptr` is a live `ShapeCell` on the mutator thread.
-    let shape = unsafe { ShapeCell::from_cell(shape_ptr) };
-    !ptr::eq(shape.instance_kind, &raw const NATIVE_OBJECT_CELL_KIND)
+pub(crate) fn cell_is_array_buffer(cell: CellPtr) -> bool {
+    cell_shape(cell).instance_type == InstanceType::ArrayBuffer
 }
 
 #[inline]
-fn cell_ordinary_ref<'a>(cell: CellPtr) -> &'a OrdinaryObjectCell {
-    debug_assert!(cell_is_ordinary(cell));
-    // SAFETY: Verified `OrdinaryObjectCell` via its `ShapeCell::instance_kind`.
-    unsafe { cell_prefix_ref::<OrdinaryObjectCell>(cell) }
+#[must_use]
+pub(crate) fn cell_is_typed_array(cell: CellPtr) -> bool {
+    cell_shape(cell).instance_type == InstanceType::TypedArray
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn cell_is_data_view(cell: CellPtr) -> bool {
+    cell_shape(cell).instance_type == InstanceType::DataView
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn cell_is_fixed_layout(cell: CellPtr) -> bool {
+    !ptr::eq(
+        cell_shape(cell).instance_kind,
+        &raw const NATIVE_OBJECT_CELL_KIND,
+    )
+}
+
+#[inline]
+fn cell_ordinary_slot_ref<'a>(cell: CellPtr, idx: usize) -> &'a TracedValue {
+    let cap = usize::from(cell_shape(cell).inobject_capacity.get());
+    assert!(
+        idx < cap,
+        "in-object slot index {idx} out of bounds ({cap})"
+    );
+    // SAFETY: Verified `OrdinaryObjectCell` with `idx < inobject_capacity`; slot is 8-byte aligned.
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        &*cell
+            .as_ptr()
+            .add(INOBJECT_SLOTS_OFFSET + idx * CELL_ALIGN)
+            .cast::<TracedValue>()
+    }
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn cell_array_buffer_ref<'a>(cell: CellPtr) -> &'a ArrayBufferObjectCell {
+    debug_assert!(cell_is_array_buffer(cell));
+    // SAFETY: Verified `ArrayBufferObjectCell` via its `ShapeCell::instance_type`.
+    unsafe { cell_prefix_ref::<ArrayBufferObjectCell>(cell) }
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn cell_typed_array_ref<'a>(cell: CellPtr) -> &'a TypedArrayObjectCell {
+    debug_assert!(cell_is_typed_array(cell));
+    // SAFETY: Verified `TypedArrayObjectCell` via its `ShapeCell::instance_type`.
+    unsafe { cell_prefix_ref::<TypedArrayObjectCell>(cell) }
 }
 
 #[inline]
 fn cell_array_ref<'a>(cell: CellPtr) -> &'a ArrayObjectCell {
     debug_assert!(cell_is_array(cell));
     // SAFETY: Verified `ArrayObjectCell` via its `ShapeCell::instance_type`.
-    unsafe { cell_prefix_ref::<ArrayObjectCell>(cell) }
+    unsafe { cell_prefix_ref(cell) }
 }
 
 #[inline]
 fn cell_native_ref<'a>(cell: CellPtr) -> &'a NativeObjectCell {
-    debug_assert!(!cell_uses_header_borrow(cell));
+    debug_assert!(!cell_is_fixed_layout(cell));
     // SAFETY: Verified `NativeObjectCell` via its `ShapeCell::instance_kind`.
-    unsafe { cell_prefix_ref::<NativeObjectCell>(cell) }
+    unsafe { cell_prefix_ref(cell) }
+}
+
+#[inline]
+fn buffer_object_from_raw(raw: RawValue, shared: bool) -> BufferObject {
+    let buf = cell_ptr_from_raw_value(raw).expect("buffer view cell pointer live");
+    if shared {
+        BufferObject::from_shared_buffer(cell_to_js_object::<SharedArrayBuffer>(buf))
+    } else {
+        BufferObject::from_buffer(cell_to_js_object::<ArrayBuffer>(buf))
+    }
+}
+
+impl TypedArrayObjectCell {
+    #[inline]
+    pub(crate) fn array_length(&self) -> Option<u64> {
+        ((self.ta_flags & TYPED_ARRAY_FLAG_AUTO_LENGTH) == 0).then(|| self.array_length.get())
+    }
+    #[inline]
+    pub(crate) const fn is_shared(&self) -> bool {
+        (self.ta_flags & TYPED_ARRAY_FLAG_SHARED_BUFFER) != 0
+    }
+    #[inline]
+    pub(crate) fn buffer_cell(&self) -> CellPtr {
+        cell_ptr_from_raw_value(self.buffer.get()).expect("TypedArrayObjectCell::buffer live")
+    }
+    #[inline]
+    pub(crate) fn buffer_object(&self) -> BufferObject {
+        buffer_object_from_raw(self.buffer.get(), self.is_shared())
+    }
+}
+
+/// Writes flat 64B ABI fields of [`ArrayBufferObjectCell`] via disjoint pointers (`+32..60`).
+#[inline]
+pub(crate) fn cell_array_buffer_write_flat(
+    cell: CellPtr,
+    ptr: *mut u8,
+    len: usize,
+    max: u64,
+    flags: u32,
+) {
+    debug_assert!(cell_is_array_buffer(cell));
+    let b = cell.as_ptr();
+    // SAFETY: `cell` is a live `ArrayBufferObjectCell`; `+32..60` is disjoint from `backing` (`+72..`).
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        (*b.add(ARRAY_BUFFER_DATA_OFFSET).cast::<Cell<*mut u8>>()).set(ptr);
+        (*b.add(ARRAY_BUFFER_BYTE_LENGTH_OFFSET).cast::<Cell<usize>>()).set(len);
+        (*b.add(ARRAY_BUFFER_MAX_BYTE_LENGTH_OFFSET)
+            .cast::<Cell<u64>>())
+        .set(max);
+        (*b.add(ARRAY_BUFFER_FLAGS_OFFSET).cast::<Cell<u32>>()).set(flags);
+    }
+}
+
+#[inline]
+pub(crate) fn cell_array_buffer_detach_key<'a>(cell: CellPtr) -> &'a TracedValue {
+    debug_assert!(cell_is_array_buffer(cell));
+    // SAFETY: `detach_key` at `+64..72` is disjoint from `backing` (`+72..`).
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        &*cell
+            .as_ptr()
+            .add(offset_of!(ArrayBufferObjectCell, detach_key))
+            .cast()
+    }
+}
+
+#[inline]
+pub(crate) fn cell_array_buffer_data<'a>(cell: CellPtr) -> Option<Ref<'a, [u8]>> {
+    Ref::filter_map(
+        cell_array_buffer_ref(cell).backing.borrow(),
+        ArrayBuffer::bytes,
+    )
+    .ok()
+}
+
+#[inline]
+pub(crate) fn cell_array_buffer_data_mut<'a>(cell: CellPtr) -> Option<RefMut<'a, [u8]>> {
+    RefMut::filter_map(
+        cell_array_buffer_ref(cell).backing.borrow_mut(),
+        ArrayBuffer::bytes_mut,
+    )
+    .ok()
+}
+
+#[inline]
+pub(crate) fn cell_typed_array_snapshot(cell: CellPtr) -> Option<TypedArray> {
+    if !cell_is_typed_array(cell) {
+        return None;
+    }
+    let ta = cell_typed_array_ref(cell);
+    let len = ta.array_length();
+    Some(TypedArray::new(
+        ta.buffer_object(),
+        ta.kind,
+        ta.byte_offset.get(),
+        len.map(|n| n * ta.kind.element_size()),
+        len,
+    ))
+}
+
+#[inline]
+pub(crate) fn cell_data_view_snapshot(cell: CellPtr) -> Option<DataView> {
+    if !cell_is_data_view(cell) {
+        return None;
+    }
+    // SAFETY: Verified `DataViewObjectCell` via `cell_is_data_view`.
+    let dv = unsafe { cell_prefix_ref::<DataViewObjectCell>(cell) };
+    let shared = (dv.dv_flags & DATA_VIEW_FLAG_SHARED_BUFFER) != 0;
+    let len = ((dv.dv_flags & DATA_VIEW_FLAG_AUTO_LENGTH) == 0).then(|| dv.byte_length.get());
+    Some(DataView {
+        viewed_array_buffer: buffer_object_from_raw(dv.buffer.get(), shared),
+        byte_offset: dv.byte_offset.get(),
+        byte_length: len,
+    })
 }
 
 #[inline]
@@ -373,41 +704,44 @@ pub(crate) fn cell_set_array_length_writable(cell: CellPtr, writable: bool) {
 #[inline]
 #[must_use]
 pub(crate) fn cell_vtable(cell: CellPtr) -> &'static InternalObjectMethods {
-    if cell_is_ordinary(cell) {
-        if cell_header(cell).is_immutable_proto() {
-            &IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS
-        } else {
-            &ORDINARY_INTERNAL_METHODS
+    match cell_shape(cell).instance_type {
+        InstanceType::Ordinary => {
+            if cell_header(cell).is_immutable_proto() {
+                &IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS
+            } else {
+                &ORDINARY_INTERNAL_METHODS
+            }
         }
-    } else if cell_is_array(cell) {
-        &ARRAY_EXOTIC_INTERNAL_METHODS
-    } else {
-        cell_native_ref(cell).vtable
+        InstanceType::Array => &ARRAY_EXOTIC_INTERNAL_METHODS,
+        InstanceType::ArrayBuffer | InstanceType::DataView => &ORDINARY_INTERNAL_METHODS,
+        InstanceType::TypedArray => &TYPED_ARRAY_EXOTIC_INTERNAL_METHODS,
+        _ => cell_native_ref(cell).vtable,
     }
 }
 
 #[inline]
 #[must_use]
 pub(crate) fn cell_type_name(cell: CellPtr) -> &'static str {
-    if cell_is_ordinary(cell) {
-        core::any::type_name::<OrdinaryObject>()
-    } else if cell_is_array(cell) {
-        core::any::type_name::<Array>()
-    } else {
-        cell_native_ref(cell).data.data_type_name()
+    match cell_shape(cell).instance_type {
+        InstanceType::Ordinary => core::any::type_name::<OrdinaryObject>(),
+        InstanceType::Array => core::any::type_name::<Array>(),
+        InstanceType::ArrayBuffer => core::any::type_name::<ArrayBuffer>(),
+        InstanceType::TypedArray => core::any::type_name::<TypedArray>(),
+        InstanceType::DataView => core::any::type_name::<DataView>(),
+        _ => cell_native_ref(cell).data.data_type_name(),
     }
 }
 
 #[inline]
 #[must_use]
 pub(crate) fn cell_get_inobject(cell: CellPtr, idx: usize) -> TracedValue {
-    cell_ordinary_ref(cell).inobject[idx].clone()
+    cell_ordinary_slot_ref(cell, idx).clone()
 }
 
 #[inline]
 pub(crate) fn cell_set_inobject(cell: CellPtr, idx: usize, val: TracedValue) {
     let is_obj = val.is_object();
-    drop(cell_ordinary_ref(cell).inobject[idx].replace(val));
+    drop(cell_ordinary_slot_ref(cell, idx).replace(val));
     if is_obj {
         mark_dirty_cell(cell);
     }
@@ -415,14 +749,72 @@ pub(crate) fn cell_set_inobject(cell: CellPtr, idx: usize, val: TracedValue) {
 
 #[inline]
 pub(crate) fn cell_clear_inobject(cell: CellPtr) {
-    let obj = cell_ordinary_ref(cell);
-    for slot in &obj.inobject {
+    let cap = usize::from(cell_shape(cell).inobject_capacity.get());
+    // SAFETY: Verified `OrdinaryObjectCell` with `cap == shape.inobject_capacity()`.
+    for slot in unsafe { ordinary_inobj_slice(cell.as_ptr(), cap) } {
         slot.clear();
     }
 }
 
-/// Allocates a 64B [`OrdinaryObjectCell`] with empty `slots`/`elements` (`RawValue::NULL`) and
-/// 4 `undefined` inline slots.
+pub(crate) fn cell_layout_for_type<T: NativeObject>(
+    data: &T,
+) -> (
+    &'static CellKind,
+    InstanceType,
+    boa_jit_abi::ElementsKind,
+    u16,
+) {
+    use boa_jit_abi::ElementsKind::Empty;
+    let id = TypeId::of::<T>();
+    if id == TypeId::of::<TypedArray>() {
+        let ek = coerce_any(data)
+            .downcast_ref::<TypedArray>()
+            .expect("TypedArray")
+            .kind()
+            .to_elements_kind();
+        return (
+            &TYPED_ARRAY_OBJECT_CELL_KIND,
+            InstanceType::TypedArray,
+            ek,
+            TYPED_ARRAY_INOBJECT_START_WORDS,
+        );
+    }
+    let (k, t, s): (&'static CellKind, InstanceType, u16) = if id == TypeId::of::<OrdinaryObject>()
+    {
+        (
+            &ORDINARY_OBJECT_CELL_KIND,
+            InstanceType::Ordinary,
+            ORDINARY_INOBJECT_START_WORDS,
+        )
+    } else if id == TypeId::of::<Array>() {
+        (
+            &ARRAY_OBJECT_CELL_KIND,
+            InstanceType::Array,
+            ARRAY_INOBJECT_START_WORDS,
+        )
+    } else if id == TypeId::of::<ArrayBuffer>() {
+        (
+            &ARRAY_BUFFER_OBJECT_CELL_KIND,
+            InstanceType::ArrayBuffer,
+            ARRAY_BUFFER_INOBJECT_START_WORDS,
+        )
+    } else if id == TypeId::of::<DataView>() {
+        (
+            &DATA_VIEW_OBJECT_CELL_KIND,
+            InstanceType::DataView,
+            DATA_VIEW_INOBJECT_START_WORDS,
+        )
+    } else {
+        (
+            &NATIVE_OBJECT_CELL_KIND,
+            InstanceType::Boxed,
+            NATIVE_INOBJECT_START_WORDS,
+        )
+    };
+    (k, t, Empty, s)
+}
+
+/// Allocates a variable-size [`OrdinaryObjectCell`] sized by `shape.instance_words`.
 #[must_use]
 pub(crate) fn alloc_ordinary_cell_in(
     shape: CellPtr,
@@ -430,25 +822,23 @@ pub(crate) fn alloc_ordinary_cell_in(
     heap: &mut Heap,
 ) -> CellPtr {
     // SAFETY: `shape` is a live `ShapeCell` whose `instance_kind` is `ORDINARY_OBJECT_CELL_KIND`.
-    debug_assert!(ptr::eq(
-        unsafe { ShapeCell::from_cell(shape) }.instance_kind,
-        &raw const ORDINARY_OBJECT_CELL_KIND,
-    ));
-    heap.alloc_heap_shaped_raw(shape, size_of::<OrdinaryObjectCell>(), |base| {
-        // SAFETY: `base` is 8-byte aligned and writable for 64 bytes (`ObjectHeader` + 4 slots).
+    let sc = unsafe { ShapeCell::from_cell(shape) };
+    let cap = usize::from(sc.inobject_capacity.get());
+    let total_bytes = usize::from(sc.instance_words.get()) * CELL_ALIGN;
+    heap.alloc_heap_shaped_raw(shape, total_bytes, |base| {
+        // SAFETY: `base` is 8-byte aligned and writable for `total_bytes`.
         #[allow(clippy::cast_ptr_alignment)]
         unsafe {
             ObjectHeader::init_fields_raw(base, RawValue::NULL, RawValue::NULL, flags);
             let inobj = base.add(INOBJECT_SLOTS_OFFSET).cast::<TracedValue>();
-            for i in 0..ORDINARY_INOBJECT_SLOTS {
+            for i in 0..cap {
                 inobj.add(i).write(TracedValue::undefined());
             }
         }
     })
 }
 
-/// Allocates a 40B [`ArrayObjectCell`] with inline `length`, writable `length` flag, and empty
-/// `slots`/`elements` (`RawValue::NULL`).
+/// Allocates a 40B [`ArrayObjectCell`] with inline `length` and writable flag.
 #[must_use]
 pub(crate) fn alloc_array_cell_in(
     shape: CellPtr,
@@ -456,27 +846,132 @@ pub(crate) fn alloc_array_cell_in(
     length: u32,
     heap: &mut Heap,
 ) -> CellPtr {
-    // SAFETY: `shape` is a live `ShapeCell` whose `instance_kind` is `ARRAY_OBJECT_CELL_KIND`.
-    debug_assert!(ptr::eq(
-        unsafe { ShapeCell::from_cell(shape) }.instance_kind,
-        &raw const ARRAY_OBJECT_CELL_KIND,
-    ));
     heap.alloc_heap_shaped_raw(shape, size_of::<ArrayObjectCell>(), |base| {
         // SAFETY: `base` is 8-byte aligned and writable for 40 bytes at verified ABI offsets.
-        #[allow(clippy::cast_ptr_alignment)]
         unsafe {
             ObjectHeader::init_fields_raw(base, RawValue::NULL, RawValue::NULL, flags);
-            base.add(ARRAY_LENGTH_OFFSET)
-                .cast::<Cell<u32>>()
-                .write(Cell::new(length));
-            base.add(ARRAY_FLAGS_OFFSET)
-                .cast::<Cell<u32>>()
-                .write(Cell::new(ARRAY_LENGTH_WRITABLE));
+            write_field(base, ARRAY_LENGTH_OFFSET, Cell::new(length));
+            write_field(base, ARRAY_FLAGS_OFFSET, Cell::new(ARRAY_LENGTH_WRITABLE));
         }
     })
 }
 
-/// Allocates a 56B non-generic [`NativeObjectCell`] with empty `slots`/`elements` (`RawValue::NULL`).
+fn alloc_view_cell_in(
+    shape: CellPtr,
+    flags: ObjectFlags,
+    buf: &BufferObject,
+    off: u64,
+    len_opt: Option<u64>,
+    kind_prefix: Option<u8>,
+    heap: &mut Heap,
+) -> CellPtr {
+    const _: () = assert!(
+        TYPED_ARRAY_FLAG_SHARED_BUFFER == 1
+            && TYPED_ARRAY_FLAG_AUTO_LENGTH == 2
+            && DATA_VIEW_FLAG_SHARED_BUFFER == 1
+            && DATA_VIEW_FLAG_AUTO_LENGTH == 2
+    );
+    let mut vf = u8::from(buf.is_shared());
+    let len = len_opt.unwrap_or_else(|| {
+        vf |= 2;
+        u64::MAX
+    });
+    let tail = if let Some(k) = kind_prefix {
+        [k, vf, 0, 0, 0, 0, 0, 0]
+    } else {
+        let f = u32::from(vf).to_ne_bytes();
+        [f[0], f[1], f[2], f[3], 0, 0, 0, 0]
+    };
+    let cell = heap.alloc_heap_shaped_raw(shape, 64, |b| {
+        let raw = buf
+            .cell_ptr()
+            .to_raw_value()
+            .expect("buffer fits in RawValue");
+        // SAFETY: `b` is 8-byte aligned and writable for 64 bytes matching both view cell layouts.
+        unsafe {
+            ObjectHeader::init_fields_raw(b, RawValue::NULL, RawValue::NULL, flags);
+            write_field(b, 32, Cell::new(raw));
+            write_field(b, 40, Cell::new(off));
+            write_field(b, 48, Cell::new(len));
+            write_field(b, 56, tail);
+        }
+    });
+    mark_dirty_cell(cell);
+    cell
+}
+
+/// Allocates the fixed-layout or native heap cell matching `T`.
+#[must_use]
+pub(crate) fn alloc_object_cell_in<T: NativeObject>(
+    shape: CellPtr,
+    flags: ObjectFlags,
+    data: T,
+    heap: &mut Heap,
+) -> CellPtr {
+    let id = TypeId::of::<T>();
+    if id == TypeId::of::<OrdinaryObject>() {
+        alloc_ordinary_cell_in(shape, flags, heap)
+    } else if id == TypeId::of::<Array>() {
+        alloc_array_cell_in(shape, flags, 0, heap)
+    } else if id == TypeId::of::<ArrayBuffer>() {
+        let mut slot = Some(data);
+        let mut ab = coerce_any_mut(&mut slot)
+            .downcast_mut::<Option<ArrayBuffer>>()
+            .and_then(Option::take)
+            .expect("ArrayBuffer");
+        let key = ab.take_init_detach_key();
+        let key_is_obj = key.is_object();
+        let cell = heap.alloc_heap_shaped_raw(shape, size_of::<ArrayBufferObjectCell>(), |b| {
+            let (ptr, len, max, ab_flags) = ab.compute_flat_fields();
+            // SAFETY: `b` is 8-byte aligned and writable for `ArrayBufferObjectCell` fields.
+            unsafe {
+                ObjectHeader::init_fields_raw(b, RawValue::NULL, RawValue::NULL, flags);
+                write_field(b, ARRAY_BUFFER_DATA_OFFSET, Cell::new(ptr));
+                write_field(b, ARRAY_BUFFER_BYTE_LENGTH_OFFSET, Cell::new(len));
+                write_field(b, ARRAY_BUFFER_MAX_BYTE_LENGTH_OFFSET, Cell::new(max));
+                write_field(b, ARRAY_BUFFER_FLAGS_OFFSET, Cell::new(ab_flags));
+                write_field(b, 60, 0u32);
+                write_field(b, 64, TracedValue::from_js_value(key));
+                write_field(b, 72, RefCell::new(ab));
+            }
+        });
+        if key_is_obj {
+            mark_dirty_cell(cell);
+        }
+        cell
+    } else if id == TypeId::of::<TypedArray>() {
+        let ta = coerce_any(&data)
+            .downcast_ref::<TypedArray>()
+            .expect("TypedArray");
+        alloc_view_cell_in(
+            shape,
+            flags,
+            ta.viewed_array_buffer(),
+            ta.byte_offset(),
+            ta.raw_array_length(),
+            Some(ta.kind() as u8),
+            heap,
+        )
+    } else if id == TypeId::of::<DataView>() {
+        let dv = coerce_any(&data)
+            .downcast_ref::<DataView>()
+            .expect("DataView");
+        alloc_view_cell_in(
+            shape,
+            flags,
+            &dv.viewed_array_buffer,
+            dv.byte_offset,
+            dv.byte_length,
+            None,
+            heap,
+        )
+    } else {
+        let vtable = data.internal_methods();
+        alloc_native_cell_in(shape, flags, vtable, data, heap)
+    }
+}
+
+/// Allocates a 56B non-generic [`NativeObjectCell`].
 #[must_use]
 pub(crate) fn alloc_native_cell_in<T: NativeObject>(
     shape: CellPtr,
@@ -485,26 +980,16 @@ pub(crate) fn alloc_native_cell_in<T: NativeObject>(
     data: T,
     heap: &mut Heap,
 ) -> CellPtr {
-    // SAFETY: `shape` is a live `ShapeCell` whose `instance_kind` is `NATIVE_OBJECT_CELL_KIND`.
-    debug_assert!(ptr::eq(
-        unsafe { ShapeCell::from_cell(shape) }.instance_kind,
-        &raw const NATIVE_OBJECT_CELL_KIND,
-    ));
     let boxed: Box<dyn NativeCellData> = Box::new(NativeBox(HeapRefCell::new(NativeSlot {
         unit: (),
         inner: data,
     })));
     heap.alloc_heap_shaped_raw(shape, size_of::<NativeObjectCell>(), |base| {
         // SAFETY: `base` is 8-byte aligned and writable for 56 bytes at verified field offsets.
-        #[allow(clippy::cast_ptr_alignment)]
         unsafe {
             ObjectHeader::init_fields_raw(base, RawValue::NULL, RawValue::NULL, flags);
-            base.add(offset_of!(NativeObjectCell, vtable))
-                .cast::<&'static InternalObjectMethods>()
-                .write(vtable);
-            base.add(offset_of!(NativeObjectCell, data))
-                .cast::<Box<dyn NativeCellData>>()
-                .write(boxed);
+            write_field(base, offset_of!(NativeObjectCell, vtable), vtable);
+            write_field(base, offset_of!(NativeObjectCell, data), boxed);
         }
     })
 }
@@ -512,12 +997,8 @@ pub(crate) fn alloc_native_cell_in<T: NativeObject>(
 // ---- Dynamic type checks and downcasting ----
 
 thread_local! {
-    /// Per-thread ZST `RefCell<OrdinaryObject>` pool so `downcast_ref/mut::<OrdinaryObject>`
-    /// returns standard `Ref`/`RefMut` without `unsafe impl Sync` or extra bytes on 64B cells.
     static ORDINARY_ZST_POOL: &'static [RefCell<OrdinaryObject>; 16] =
         Box::leak(Box::new(core::array::from_fn(|_| RefCell::new(OrdinaryObject))));
-
-    /// Per-thread ZST `RefCell<Array>` pool for compatibility `downcast_ref/mut::<Array>` calls.
     static ARRAY_ZST_POOL: &'static [RefCell<Array>; 16] =
         Box::leak(Box::new(core::array::from_fn(|_| RefCell::new(Array))));
 }
@@ -525,30 +1006,33 @@ thread_local! {
 #[inline]
 #[must_use]
 pub(crate) fn cell_is<U: NativeObject>(cell: CellPtr) -> bool {
-    if cell_is_ordinary(cell) {
-        TypeId::of::<U>() == TypeId::of::<OrdinaryObject>()
-    } else if cell_is_array(cell) {
-        TypeId::of::<U>() == TypeId::of::<Array>()
-    } else {
-        cell_native_ref(cell).data.data_type_id() == TypeId::of::<U>()
+    match cell_shape(cell).instance_type {
+        InstanceType::Ordinary => TypeId::of::<U>() == TypeId::of::<OrdinaryObject>(),
+        InstanceType::Array => TypeId::of::<U>() == TypeId::of::<Array>(),
+        InstanceType::ArrayBuffer => TypeId::of::<U>() == TypeId::of::<ArrayBuffer>(),
+        InstanceType::TypedArray => TypeId::of::<U>() == TypeId::of::<TypedArray>(),
+        InstanceType::DataView => TypeId::of::<U>() == TypeId::of::<DataView>(),
+        _ => cell_native_ref(cell).data.data_type_id() == TypeId::of::<U>(),
     }
+}
+
+#[inline]
+fn coerce_any<T: 'static>(v: &T) -> &dyn Any {
+    v
+}
+
+#[inline]
+fn coerce_any_mut<T: 'static>(v: &mut T) -> &mut dyn Any {
+    v
 }
 
 #[inline]
 fn borrow_zst_ref<'a, Z: NativeObject, U: NativeObject>(
     pool: &'static [RefCell<Z>; 16],
-    header: &ObjectHeader,
-    fallible: bool,
 ) -> Option<Ref<'a, U>> {
-    if header.is_mutably_borrowed() {
-        assert!(fallible, "Object already mutably borrowed");
-        return None;
-    }
-    let r = pool.iter().find_map(|slot| slot.try_borrow().ok())?;
+    let r = pool.iter().find_map(|s| s.try_borrow().ok())?;
     Some(Ref::map(r, |v| {
-        let any: &dyn Any = v;
-        any.downcast_ref::<U>()
-            .expect("TypeId verified for ZST cell payload")
+        coerce_any(v).downcast_ref::<U>().expect("ZST TypeId")
     }))
 }
 
@@ -556,116 +1040,112 @@ fn borrow_zst_ref<'a, Z: NativeObject, U: NativeObject>(
 fn borrow_zst_mut<'a, Z: NativeObject, U: NativeObject>(
     pool: &'static [RefCell<Z>; 16],
     cell: CellPtr,
-    header: &ObjectHeader,
-    fallible: bool,
 ) -> Option<RefMut<'a, U>> {
-    if header.is_borrowed() {
-        assert!(fallible, "Object already borrowed");
-        return None;
-    }
-    let guard = pool.iter().find_map(|slot| slot.try_borrow_mut().ok())?;
+    let g = pool.iter().find_map(|s| s.try_borrow_mut().ok())?;
     mark_dirty_cell(cell);
-    Some(RefMut::map(guard, |v| {
-        let any: &mut dyn Any = v;
-        any.downcast_mut::<U>()
-            .expect("TypeId verified for ZST cell payload")
+    Some(RefMut::map(g, |v| {
+        coerce_any_mut(v).downcast_mut::<U>().expect("ZST TypeId")
     }))
 }
 
 #[inline]
 #[track_caller]
+fn cell_downcast_ref_inner<'a, U: NativeObject>(
+    cell: CellPtr,
+    fallible: bool,
+) -> Option<Ref<'a, U>> {
+    match cell_shape(cell).instance_type {
+        InstanceType::Ordinary => (TypeId::of::<U>() == TypeId::of::<OrdinaryObject>())
+            .then(|| borrow_zst_ref::<OrdinaryObject, U>(ORDINARY_ZST_POOL.with(|p| *p)))?,
+        InstanceType::Array => (TypeId::of::<U>() == TypeId::of::<Array>())
+            .then(|| borrow_zst_ref::<Array, U>(ARRAY_ZST_POOL.with(|p| *p)))?,
+        InstanceType::ArrayBuffer if TypeId::of::<U>() == TypeId::of::<ArrayBuffer>() => {
+            let b = &cell_array_buffer_ref(cell).backing;
+            let g = if fallible {
+                b.try_borrow().ok()?
+            } else {
+                b.borrow()
+            };
+            Some(Ref::map(g, |ab| {
+                coerce_any(ab).downcast_ref::<U>().expect("ArrayBuffer")
+            }))
+        }
+        InstanceType::ArrayBuffer | InstanceType::TypedArray | InstanceType::DataView => None,
+        _ => {
+            let rc = cell_native_ref(cell)
+                .data
+                .as_any_refcell()
+                .downcast_ref::<HeapRefCell<NativeSlot<U>>>()?;
+            let g = if fallible {
+                rc.try_borrow().ok()?
+            } else {
+                rc.borrow()
+            };
+            Some(Ref::map(g, |slot| &slot.inner))
+        }
+    }
+}
+
+#[inline]
+#[track_caller]
+fn cell_downcast_mut_inner<'a, U: NativeObject>(
+    cell: CellPtr,
+    fallible: bool,
+) -> Option<RefMut<'a, U>> {
+    match cell_shape(cell).instance_type {
+        InstanceType::Ordinary => (TypeId::of::<U>() == TypeId::of::<OrdinaryObject>())
+            .then(|| borrow_zst_mut::<OrdinaryObject, U>(ORDINARY_ZST_POOL.with(|p| *p), cell))?,
+        InstanceType::Array => (TypeId::of::<U>() == TypeId::of::<Array>())
+            .then(|| borrow_zst_mut::<Array, U>(ARRAY_ZST_POOL.with(|p| *p), cell))?,
+        InstanceType::ArrayBuffer if TypeId::of::<U>() == TypeId::of::<ArrayBuffer>() => {
+            let b = &cell_array_buffer_ref(cell).backing;
+            let mut g = if fallible {
+                b.try_borrow_mut().ok()?
+            } else {
+                b.borrow_mut()
+            };
+            g.set_owner(cell);
+            Some(RefMut::map(g, |ab| {
+                coerce_any_mut(ab).downcast_mut::<U>().expect("ArrayBuffer")
+            }))
+        }
+        InstanceType::ArrayBuffer | InstanceType::TypedArray | InstanceType::DataView => None,
+        _ => {
+            let rc = cell_native_ref(cell)
+                .data
+                .as_any_refcell()
+                .downcast_ref::<HeapRefCell<NativeSlot<U>>>()?;
+            let g = if fallible {
+                rc.try_borrow_mut().ok()?
+            } else {
+                rc.borrow_mut()
+            };
+            mark_dirty_cell(cell);
+            Some(RefMut::map(g, |slot| &mut slot.inner))
+        }
+    }
+}
+
+#[inline]
+#[track_caller]
 pub(crate) fn cell_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Option<Ref<'a, U>> {
-    if cell_is_ordinary(cell) {
-        return (TypeId::of::<U>() == TypeId::of::<OrdinaryObject>()).then(|| {
-            let pool = ORDINARY_ZST_POOL.with(|p| *p);
-            borrow_zst_ref::<OrdinaryObject, U>(pool, cell_header(cell), false)
-        })?;
-    }
-    if cell_is_array(cell) {
-        return (TypeId::of::<U>() == TypeId::of::<Array>()).then(|| {
-            let pool = ARRAY_ZST_POOL.with(|p| *p);
-            borrow_zst_ref::<Array, U>(pool, cell_header(cell), false)
-        })?;
-    }
-    let rc = cell_native_ref(cell)
-        .data
-        .as_any_refcell()
-        .downcast_ref::<HeapRefCell<NativeSlot<U>>>()?;
-    Some(Ref::map(rc.borrow(), |slot| &slot.inner))
+    cell_downcast_ref_inner::<U>(cell, false)
 }
 
 #[inline]
 #[track_caller]
 pub(crate) fn cell_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Option<RefMut<'a, U>> {
-    if cell_is_ordinary(cell) {
-        return (TypeId::of::<U>() == TypeId::of::<OrdinaryObject>()).then(|| {
-            let pool = ORDINARY_ZST_POOL.with(|p| *p);
-            borrow_zst_mut::<OrdinaryObject, U>(pool, cell, cell_header(cell), false)
-        })?;
-    }
-    if cell_is_array(cell) {
-        return (TypeId::of::<U>() == TypeId::of::<Array>()).then(|| {
-            let pool = ARRAY_ZST_POOL.with(|p| *p);
-            borrow_zst_mut::<Array, U>(pool, cell, cell_header(cell), false)
-        })?;
-    }
-    let rc = cell_native_ref(cell)
-        .data
-        .as_any_refcell()
-        .downcast_ref::<HeapRefCell<NativeSlot<U>>>()?;
-    let guard = RefMut::map(rc.borrow_mut(), |slot| &mut slot.inner);
-    mark_dirty_cell(cell);
-    Some(guard)
+    cell_downcast_mut_inner::<U>(cell, false)
 }
 
 #[inline]
 pub(crate) fn cell_try_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Option<Ref<'a, U>> {
-    if cell_is_ordinary(cell) {
-        return (TypeId::of::<U>() == TypeId::of::<OrdinaryObject>()).then(|| {
-            let pool = ORDINARY_ZST_POOL.with(|p| *p);
-            borrow_zst_ref::<OrdinaryObject, U>(pool, cell_header(cell), true)
-        })?;
-    }
-    if cell_is_array(cell) {
-        return (TypeId::of::<U>() == TypeId::of::<Array>()).then(|| {
-            let pool = ARRAY_ZST_POOL.with(|p| *p);
-            borrow_zst_ref::<Array, U>(pool, cell_header(cell), true)
-        })?;
-    }
-    let rc = cell_native_ref(cell)
-        .data
-        .as_any_refcell()
-        .downcast_ref::<HeapRefCell<NativeSlot<U>>>()?;
-    rc.try_borrow()
-        .ok()
-        .map(|r| Ref::map(r, |slot| &slot.inner))
+    cell_downcast_ref_inner::<U>(cell, true)
 }
 
-#[cfg(feature = "jit")]
 #[inline]
 pub(crate) fn cell_try_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Option<RefMut<'a, U>> {
-    if cell_is_ordinary(cell) {
-        return (TypeId::of::<U>() == TypeId::of::<OrdinaryObject>()).then(|| {
-            let pool = ORDINARY_ZST_POOL.with(|p| *p);
-            borrow_zst_mut::<OrdinaryObject, U>(pool, cell, cell_header(cell), true)
-        })?;
-    }
-    if cell_is_array(cell) {
-        return (TypeId::of::<U>() == TypeId::of::<Array>()).then(|| {
-            let pool = ARRAY_ZST_POOL.with(|p| *p);
-            borrow_zst_mut::<Array, U>(pool, cell, cell_header(cell), true)
-        })?;
-    }
-    let rc = cell_native_ref(cell)
-        .data
-        .as_any_refcell()
-        .downcast_ref::<HeapRefCell<NativeSlot<U>>>()?;
-    let guard = rc
-        .try_borrow_mut()
-        .ok()
-        .map(|r| RefMut::map(r, |slot| &mut slot.inner))?;
-    mark_dirty_cell(cell);
-    Some(guard)
+    cell_downcast_mut_inner::<U>(cell, true)
 }
 
 #[inline]
@@ -678,34 +1158,6 @@ pub(crate) fn cell_borrow_native_mut_unit<'a>(
     cell: CellPtr,
 ) -> Result<RefMut<'a, ()>, BorrowMutError> {
     let guard = cell_native_ref(cell).data.try_borrow_mut_unit()?;
-    mark_dirty_cell(cell);
-    Ok(guard)
-}
-
-#[inline]
-pub(crate) fn cell_borrow_native_typed<'a, T: NativeObject>(
-    cell: CellPtr,
-) -> Result<Ref<'a, T>, BorrowError> {
-    let rc = cell_native_ref(cell)
-        .data
-        .as_any_refcell()
-        .downcast_ref::<HeapRefCell<NativeSlot<T>>>()
-        .expect("typed JsObject<T> must match NativeObjectCell payload");
-    rc.try_borrow().map(|r| Ref::map(r, |slot| &slot.inner))
-}
-
-#[inline]
-pub(crate) fn cell_borrow_native_mut_typed<'a, T: NativeObject>(
-    cell: CellPtr,
-) -> Result<RefMut<'a, T>, BorrowMutError> {
-    let rc = cell_native_ref(cell)
-        .data
-        .as_any_refcell()
-        .downcast_ref::<HeapRefCell<NativeSlot<T>>>()
-        .expect("typed JsObject<T> must match NativeObjectCell payload");
-    let guard = rc
-        .try_borrow_mut()
-        .map(|r| RefMut::map(r, |slot| &mut slot.inner))?;
     mark_dirty_cell(cell);
     Ok(guard)
 }

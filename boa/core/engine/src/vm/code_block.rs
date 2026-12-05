@@ -9,15 +9,20 @@ use crate::{
         function::{OrdinaryFunction, ThisMode},
     },
     bytecompiler::PendingFunction,
-    heap::{HeapBox, HeapRefCell},
-    object::JsObject,
+    heap::{HeapBox, HeapOptCell, HeapRefCell, TracedValue},
+    object::{JsObject, shape::WeakShape},
 };
 use bitflags::bitflags;
 use boa_ast::scope::{BindingLocator, Scope};
-use boa_heap::Trace;
+use boa_heap::{Trace, WeakSlot, weak_slot_ref};
 use boa_interner::Interner;
+use boa_jit_abi::ElementsKind;
 use itertools::Itertools;
-use std::{cell::Cell, fmt::Display, fmt::Write as _};
+use std::{
+    cell::{Cell, RefCell},
+    fmt::Display,
+    fmt::Write as _,
+};
 use thin_vec::ThinVec;
 
 use super::{
@@ -121,6 +126,125 @@ pub(crate) struct GlobalFunctionBinding {
     pub(crate) function_index: u32,
 }
 
+/// Weak `(ShapeCell, proto)` cache shared by object/array literal sites across realms.
+#[derive(Debug, Default)]
+pub(crate) struct LiteralShapeCache(RefCell<Option<(WeakShape, WeakSlot)>>);
+
+impl LiteralShapeCache {
+    pub(crate) fn get(&self, proto: boa_heap::CellPtr) -> Option<boa_heap::CellPtr> {
+        let g = self.0.borrow();
+        let (s, p) = g.as_ref()?;
+        (p.get() == Some(proto)).then(|| s.upgrade_cell()).flatten()
+    }
+
+    pub(crate) fn set(&self, shape: boa_heap::CellPtr, proto: boa_heap::CellPtr) {
+        *self.0.borrow_mut() = Some((WeakShape::from_cell_ptr(shape), WeakSlot::new(Some(proto))));
+    }
+}
+
+impl Clone for LiteralShapeCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Trace for LiteralShapeCache {
+    fn trace(&self, visitor: &mut boa_heap::Visitor) {
+        visitor.note_weak_container();
+        if let Some((ref s, ref p)) = *self.0.borrow() {
+            s.trace(visitor);
+            visitor.visit_weak_slot(weak_slot_ref(p));
+        }
+    }
+}
+
+/// Pre-built shape site for a plain named object literal (`1 <= keys.len() <= 64`).
+#[derive(Debug, Clone, Trace)]
+pub(crate) struct ObjectLiteralSite {
+    pub(crate) keys: Box<[JsString]>,
+    pub(crate) cached_shape: LiteralShapeCache,
+}
+
+impl ObjectLiteralSite {
+    pub(crate) fn new(keys: Box<[JsString]>) -> Self {
+        Self {
+            keys,
+            cached_shape: LiteralShapeCache::default(),
+        }
+    }
+}
+
+/// Compile-time constant element stored inside an [`ArrayLiteralSite`].
+#[derive(Debug, Clone)]
+pub(crate) enum ArrayLiteralElement {
+    Hole,
+    Int32(i32),
+    Float64(f64),
+    Bool(bool),
+    Null,
+    Undefined,
+    String(JsString),
+}
+
+impl ArrayLiteralElement {
+    pub(crate) fn to_traced_value(&self) -> TracedValue {
+        match self {
+            Self::Hole => TracedValue::hole(),
+            Self::Int32(i) => TracedValue::from_i32(*i),
+            Self::Float64(f) => TracedValue::from_f64(*f),
+            Self::Bool(b) => TracedValue::from_bool(*b),
+            Self::Null => TracedValue::null(),
+            Self::Undefined => TracedValue::undefined(),
+            Self::String(s) => TracedValue::from_string(s.clone()),
+        }
+    }
+}
+
+/// Copy-on-write constant array literal template site (`1 <= elements.len() <= 1024`).
+#[derive(Debug, Clone, Trace)]
+pub(crate) struct ArrayLiteralSite {
+    #[boa_heap(ignore)]
+    pub(crate) elements: Box<[ArrayLiteralElement]>,
+    #[boa_heap(ignore)]
+    pub(crate) elements_kind: ElementsKind,
+    pub(crate) elements_template: HeapOptCell,
+    pub(crate) cached_shape: LiteralShapeCache,
+}
+
+impl ArrayLiteralSite {
+    pub(crate) fn new(elements: Box<[ArrayLiteralElement]>) -> Self {
+        let hole = elements
+            .iter()
+            .any(|e| matches!(e, ArrayLiteralElement::Hole));
+        let any = elements.iter().any(|e| {
+            !matches!(
+                e,
+                ArrayLiteralElement::Hole
+                    | ArrayLiteralElement::Int32(_)
+                    | ArrayLiteralElement::Float64(_)
+            )
+        });
+        let float = !any
+            && elements
+                .iter()
+                .any(|e| matches!(e, ArrayLiteralElement::Float64(_)));
+        let elements_kind = match (any, float, hole) {
+            (true, _, true) => ElementsKind::HoleyAny,
+            (true, _, false) => ElementsKind::PackedAny,
+            (false, true, true) => ElementsKind::HoleyNumber,
+            (false, true, false) => ElementsKind::PackedNumber,
+            (false, false, true) => ElementsKind::HoleyInt32,
+            (false, false, false) => ElementsKind::PackedInt32,
+        };
+        Self {
+            elements,
+            elements_kind,
+            elements_template: HeapOptCell::none(),
+            cached_shape: LiteralShapeCache::default(),
+        }
+    }
+}
+
 /// The internal representation of a JavaScript function.
 ///
 /// A `CodeBlock` is generated for each function compiled by the
@@ -162,6 +286,15 @@ pub struct CodeBlock {
     /// inline caching
     pub(crate) ic: Box<[InlineCache]>,
 
+    /// Static estimate of own properties assigned on `this` (or public class fields) for slack tracking.
+    pub(crate) expected_properties: u16,
+
+    /// Pre-built object literal sites referenced by `Opcode::StoreObjectLiteral`.
+    pub(crate) object_literals: Box<[ObjectLiteralSite]>,
+
+    /// Copy-on-write constant array literal sites referenced by `Opcode::StoreArrayLiteral`.
+    pub(crate) array_literals: Box<[ArrayLiteralSite]>,
+
     /// Bytecode to source code mapping.
     pub(crate) source_info: SourceInfo,
 
@@ -195,7 +328,7 @@ pub(crate) struct LazyCode {
     // Safety: nothing pending needs tracing: a syntax tree, scopes, strings and bytes hold no
     // `Gc`.
     #[boa_heap(ignore)]
-    pending: std::cell::RefCell<Option<Pending>>,
+    pending: RefCell<Option<Pending>>,
     compiled: HeapRefCell<Option<HeapBox<CodeBlock>>>,
 }
 
@@ -211,7 +344,7 @@ enum Pending {
 impl LazyCode {
     pub(crate) fn new(pending: PendingFunction) -> Self {
         Self {
-            pending: std::cell::RefCell::new(Some(Pending::Ast(Box::new(pending)))),
+            pending: RefCell::new(Some(Pending::Ast(Box::new(pending)))),
             compiled: HeapRefCell::new(None),
         }
     }
@@ -222,7 +355,7 @@ impl LazyCode {
         index: usize,
     ) -> Self {
         Self {
-            pending: std::cell::RefCell::new(Some(Pending::Cached(module, index))),
+            pending: RefCell::new(Some(Pending::Cached(module, index))),
             compiled: HeapRefCell::new(None),
         }
     }
@@ -294,6 +427,9 @@ impl CodeBlock {
             parameter_length: 0,
             handlers: ThinVec::default(),
             ic: Box::default(),
+            expected_properties: 0,
+            object_literals: Box::default(),
+            array_literals: Box::default(),
             source_info: SourceInfo::new(
                 SourceMap::new(Box::default(), SourcePath::None),
                 name,
@@ -390,6 +526,7 @@ impl CodeBlock {
             && self.length == code.length
             && self.parameter_length == code.parameter_length
             && self.this_mode == code.this_mode
+            && self.expected_properties == code.expected_properties
             && self.name() == code.name()
             && code.lazy.is_none()
     }
@@ -647,10 +784,19 @@ impl CodeBlock {
                 format!("value:{value}, dst:{dst}")
             }
             Instruction::StoreLiteral { index, dst }
+            | Instruction::StoreObjectLiteral { index, dst }
+            | Instruction::StoreArrayLiteral { index, dst }
             | Instruction::ThisForObjectEnvironmentName { index, dst }
             | Instruction::GetFunction { index, dst }
             | Instruction::GetArgument { index, dst } => {
                 format!("index:{index}, dst:{dst}")
+            }
+            Instruction::InitInObjectSlot {
+                object,
+                value,
+                index,
+            } => {
+                format!("object:{object}, value:{value}, slot:{index}")
             }
             Instruction::ThrowNewTypeError { message }
             | Instruction::ThrowNewReferenceError { message } => format!("message:{message}"),
@@ -1119,10 +1265,7 @@ impl CodeBlock {
             | Instruction::Reserved52
             | Instruction::Reserved53
             | Instruction::Reserved54
-            | Instruction::Reserved55
-            | Instruction::Reserved56
-            | Instruction::Reserved57
-            | Instruction::Reserved58 => unreachable!("Reserved opcodes are unreachable"),
+            | Instruction::Reserved55 => unreachable!("Reserved opcodes are unreachable"),
         }
     }
 }

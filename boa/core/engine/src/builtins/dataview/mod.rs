@@ -15,7 +15,9 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
-    object::{JsObject, internal_methods::get_prototype_from_constructor},
+    object::{
+        JsObject, cell::cell_data_view_snapshot, internal_methods::get_prototype_from_constructor,
+    },
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
@@ -35,11 +37,17 @@ use super::{
 };
 
 /// The internal representation of a `DataView` object.
-#[derive(Debug, Clone, Trace, JsData)]
+///
+#[derive(Debug, Clone, JsData)]
 pub struct DataView {
     pub(crate) viewed_array_buffer: BufferObject,
     pub(crate) byte_length: Option<u64>,
     pub(crate) byte_offset: u64,
+}
+
+impl Trace for DataView {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 impl DataView {
@@ -332,10 +340,9 @@ impl DataView {
     ) -> JsResult<JsValue> {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[DataView]]).
-        let object = this.as_object();
-        let view = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+        let view = this
+            .as_object()
+            .and_then(|o| cell_data_view_snapshot(o.cell_ptr()))
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
         // 4. Let buffer be O.[[ViewedArrayBuffer]].
@@ -362,10 +369,9 @@ impl DataView {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[DataView]]).
         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
-        let object = this.as_object();
-        let view = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+        let view = this
+            .as_object()
+            .and_then(|o| cell_data_view_snapshot(o.cell_ptr()))
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
 
         // 4. Let viewRecord be MakeDataViewWithBufferWitnessRecord(O, seq-cst).
@@ -405,10 +411,9 @@ impl DataView {
     ) -> JsResult<JsValue> {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[DataView]]).
-        let object = this.as_object();
-        let view = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+        let view = this
+            .as_object()
+            .and_then(|o| cell_data_view_snapshot(o.cell_ptr()))
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
 
         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
@@ -449,10 +454,9 @@ impl DataView {
     ) -> JsResult<JsValue> {
         // 1. Perform ? RequireInternalSlot(view, [[DataView]]).
         // 2. Assert: view has a [[ViewedArrayBuffer]] internal slot.
-        let object = view.as_object();
-        let view = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+        let view = view
+            .as_object()
+            .and_then(|o| cell_data_view_snapshot(o.cell_ptr()))
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
 
         // 3. Let getIndex be ? ToIndex(requestIndex).
@@ -791,10 +795,9 @@ impl DataView {
     ) -> JsResult<JsValue> {
         // 1. Perform ? RequireInternalSlot(view, [[DataView]]).
         // 2. Assert: view has a [[ViewedArrayBuffer]] internal slot.
-        let object = view.as_object();
-        let view = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+        let view = view
+            .as_object()
+            .and_then(|o| cell_data_view_snapshot(o.cell_ptr()))
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
 
         // 3. Let getIndex be ? ToIndex(requestIndex).

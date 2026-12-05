@@ -409,10 +409,9 @@ impl BuiltinTypedArray {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
-        let object = this.as_object();
-        let ta = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<TypedArray>)
+        let ta = this
+            .as_object()
+            .and_then(|o| crate::object::cell::cell_typed_array_snapshot(o.cell_ptr()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("`this` is not a typed array object")
             })?;
@@ -432,10 +431,9 @@ impl BuiltinTypedArray {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
-        let object = this.as_object();
-        let ta = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<TypedArray>)
+        let ta = this
+            .as_object()
+            .and_then(|o| crate::object::cell::cell_typed_array_snapshot(o.cell_ptr()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("`this` is not a typed array object")
             })?;
@@ -463,10 +461,9 @@ impl BuiltinTypedArray {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
-        let object = this.as_object();
-        let ta = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<TypedArray>)
+        let ta = this
+            .as_object()
+            .and_then(|o| crate::object::cell::cell_typed_array_snapshot(o.cell_ptr()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("Value is not a typed array object")
             })?;
@@ -1327,10 +1324,9 @@ impl BuiltinTypedArray {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
         // 3. Assert: O has [[ViewedArrayBuffer]] and [[ArrayLength]] internal slots.
-        let object = this.as_object();
-        let ta = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<TypedArray>)
+        let ta = this
+            .as_object()
+            .and_then(|o| crate::object::cell::cell_typed_array_snapshot(o.cell_ptr()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("`this` is not a typed array object")
             })?;
@@ -2485,9 +2481,9 @@ impl BuiltinTypedArray {
         })?;
 
         let (len, is_fixed_len) = {
-            let o = array.downcast_ref::<TypedArray>().ok_or_else(|| {
-                JsNativeError::typ().with_message("Value is not a typed array object")
-            })?;
+            let o = crate::object::cell::cell_typed_array_snapshot(array.cell_ptr()).ok_or_else(
+                || JsNativeError::typ().with_message("Value is not a typed array object"),
+            )?;
             let buf = o.viewed_array_buffer().as_buffer();
             let Some((buf_len, is_fixed_len)) = buf
                 .bytes(Ordering::SeqCst)
@@ -2683,8 +2679,13 @@ impl BuiltinTypedArray {
         Ok(this
             .as_object()
             .and_then(|obj| {
-                obj.downcast_ref::<TypedArray>()
-                    .map(|o| o.kind().js_name().into())
+                let cell = obj.cell_ptr();
+                crate::object::cell::cell_is_typed_array(cell).then(|| {
+                    crate::object::cell::cell_typed_array_ref(cell)
+                        .kind
+                        .js_name()
+                        .into()
+                })
             })
             .unwrap_or_default())
     }
@@ -3295,7 +3296,7 @@ fn compare_typed_array_elements(
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-isvalidintegerindex
 pub(crate) fn is_valid_integer_index(obj: &JsObject, index: f64) -> JsResult<bool> {
-    let inner = obj.downcast_ref::<TypedArray>().js_expect(
+    let inner = crate::object::cell::cell_typed_array_snapshot(obj.cell_ptr()).js_expect(
         "integer indexed exotic method should only be callable from TypedArray objects",
     )?;
 

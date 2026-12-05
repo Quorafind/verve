@@ -18,16 +18,17 @@ use boa_jit_abi::ElementsKind;
 use thin_vec::ThinVec;
 
 use crate::JsValue;
-use crate::builtins::{Array, OrdinaryObject};
+use crate::builtins::{Array, DataView, OrdinaryObject, typed_array::TypedArray};
 use crate::heap::TracedValue;
 use crate::property::{PropertyDescriptor, PropertyKey};
 use crate::string::StaticJsStrings;
 
 use super::cell::{
-    AccessorPair, cell_array_length, cell_array_length_writable, cell_borrow_native_mut_typed,
-    cell_borrow_native_mut_unit, cell_borrow_native_typed, cell_borrow_native_unit,
-    cell_clear_inobject, cell_get_inobject, cell_header, cell_is_array, cell_is_ordinary,
-    cell_set_array_length, cell_set_inobject, cell_shape_ptr, cell_uses_header_borrow,
+    AccessorPair, cell_array_length, cell_array_length_writable, cell_borrow_native_mut_unit,
+    cell_borrow_native_unit, cell_clear_inobject, cell_data_view_snapshot, cell_get_inobject,
+    cell_header, cell_is_array, cell_is_fixed_layout, cell_is_ordinary, cell_set_array_length,
+    cell_set_inobject, cell_shape_ptr, cell_try_downcast_mut, cell_try_downcast_ref,
+    cell_typed_array_snapshot,
 };
 use super::dictionary::NameDictionary;
 use super::elements::{
@@ -137,11 +138,18 @@ pub(crate) fn array_length_descriptor(cell: CellPtr) -> PropertyDescriptor {
 
 // ---- Shared borrow guard ----
 
-const ORDINARY_ZST: OrdinaryObject = OrdinaryObject;
-const ARRAY_ZST: Array = Array;
+#[inline]
+fn downcast_owned<V: 'static, T: 'static>(v: V) -> T {
+    let mut slot = Some(v);
+    let any: &mut dyn Any = &mut slot;
+    any.downcast_mut::<Option<T>>()
+        .and_then(Option::take)
+        .expect("typed JsObject<T> payload mismatch")
+}
 
 enum BorrowToken<'a, T: NativeObject> {
-    Header,
+    FixedErased,
+    Owned(T),
     NativeErased(#[allow(dead_code)] Ref<'a, ()>),
     NativeTyped(Ref<'a, T>),
 }
@@ -151,15 +159,6 @@ pub struct ObjectGuard<'a, T: NativeObject = ErasedObjectData> {
     cell: GuardCell,
     token: BorrowToken<'a, T>,
     _life: PhantomData<&'a T>,
-}
-
-impl<T: NativeObject> Drop for ObjectGuard<'_, T> {
-    #[inline]
-    fn drop(&mut self) {
-        if matches!(self.token, BorrowToken::Header) {
-            cell_header(self.cell.cell_ptr()).release_read();
-        }
-    }
 }
 
 impl<T: NativeObject> Debug for ObjectGuard<'_, T> {
@@ -174,23 +173,25 @@ impl<T: NativeObject> ObjectGuard<'_, T> {
     pub(crate) fn try_new(cell: GuardCell) -> Result<Self, BorrowError> {
         let ptr = cell.cell_ptr();
         let token = if TypeId::of::<T>() == TypeId::of::<ErasedObjectData>() {
-            if cell_uses_header_borrow(ptr) {
-                cell_header(ptr).try_acquire_read()?;
-                BorrowToken::Header
+            if cell_is_fixed_layout(ptr) {
+                BorrowToken::FixedErased
             } else {
                 BorrowToken::NativeErased(cell_borrow_native_unit(ptr)?)
             }
         } else if TypeId::of::<T>() == TypeId::of::<OrdinaryObject>() {
-            debug_assert!(cell_is_ordinary(ptr));
-            cell_header(ptr).try_acquire_read()?;
-            BorrowToken::Header
+            BorrowToken::Owned(downcast_owned(OrdinaryObject))
         } else if TypeId::of::<T>() == TypeId::of::<Array>() {
-            debug_assert!(cell_is_array(ptr));
-            cell_header(ptr).try_acquire_read()?;
-            BorrowToken::Header
+            BorrowToken::Owned(downcast_owned(Array))
+        } else if TypeId::of::<T>() == TypeId::of::<TypedArray>() {
+            BorrowToken::Owned(downcast_owned(
+                cell_typed_array_snapshot(ptr).expect("TypedArray cell"),
+            ))
+        } else if TypeId::of::<T>() == TypeId::of::<DataView>() {
+            BorrowToken::Owned(downcast_owned(
+                cell_data_view_snapshot(ptr).expect("DataView cell"),
+            ))
         } else {
-            debug_assert!(!cell_uses_header_borrow(ptr));
-            BorrowToken::NativeTyped(cell_borrow_native_typed::<T>(ptr)?)
+            BorrowToken::NativeTyped(cell_try_downcast_ref::<T>(ptr).ok_or(BorrowError)?)
         };
         Ok(Self {
             cell,
@@ -242,18 +243,8 @@ impl<T: NativeObject> ObjectGuard<'_, T> {
     pub fn data(&self) -> &T {
         match &self.token {
             BorrowToken::NativeTyped(r) => r,
-            BorrowToken::Header => {
-                if TypeId::of::<T>() == TypeId::of::<OrdinaryObject>() {
-                    let any: &dyn Any = &ORDINARY_ZST;
-                    any.downcast_ref::<T>()
-                        .expect("OrdinaryObjectCell data() requires T = OrdinaryObject")
-                } else {
-                    let any: &dyn Any = &ARRAY_ZST;
-                    any.downcast_ref::<T>()
-                        .expect("ArrayObjectCell data() requires T = Array")
-                }
-            }
-            BorrowToken::NativeErased(_) => {
+            BorrowToken::Owned(v) => v,
+            BorrowToken::FixedErased | BorrowToken::NativeErased(_) => {
                 panic!("cannot call data() on type-erased ObjectGuard<ErasedObjectData>")
             }
         }
@@ -263,8 +254,8 @@ impl<T: NativeObject> ObjectGuard<'_, T> {
 // ---- Exclusive mutable borrow guard ----
 
 enum BorrowTokenMut<'a, T: NativeObject> {
-    HeaderOrdinary { zst: OrdinaryObject },
-    HeaderArray { zst: Array },
+    FixedErased,
+    Owned(T),
     NativeErased(#[allow(dead_code)] RefMut<'a, ()>),
     NativeTyped(RefMut<'a, T>),
 }
@@ -274,18 +265,6 @@ pub struct ObjectGuardMut<'a, T: NativeObject = ErasedObjectData> {
     cell: GuardCell,
     token: BorrowTokenMut<'a, T>,
     _life: PhantomData<&'a mut T>,
-}
-
-impl<T: NativeObject> Drop for ObjectGuardMut<'_, T> {
-    #[inline]
-    fn drop(&mut self) {
-        if matches!(
-            self.token,
-            BorrowTokenMut::HeaderOrdinary { .. } | BorrowTokenMut::HeaderArray { .. }
-        ) {
-            cell_header(self.cell.cell_ptr()).release_write();
-        }
-    }
 }
 
 impl<T: NativeObject> Debug for ObjectGuardMut<'_, T> {
@@ -300,30 +279,25 @@ impl<T: NativeObject> ObjectGuardMut<'_, T> {
     pub(crate) fn try_new(cell: GuardCell) -> Result<Self, BorrowMutError> {
         let ptr = cell.cell_ptr();
         let token = if TypeId::of::<T>() == TypeId::of::<ErasedObjectData>() {
-            if cell_is_ordinary(ptr) {
-                cell_header(ptr).try_acquire_write()?;
-                BorrowTokenMut::HeaderOrdinary {
-                    zst: OrdinaryObject,
-                }
-            } else if cell_is_array(ptr) {
-                cell_header(ptr).try_acquire_write()?;
-                BorrowTokenMut::HeaderArray { zst: Array }
+            if cell_is_fixed_layout(ptr) {
+                BorrowTokenMut::FixedErased
             } else {
                 BorrowTokenMut::NativeErased(cell_borrow_native_mut_unit(ptr)?)
             }
         } else if TypeId::of::<T>() == TypeId::of::<OrdinaryObject>() {
-            debug_assert!(cell_is_ordinary(ptr));
-            cell_header(ptr).try_acquire_write()?;
-            BorrowTokenMut::HeaderOrdinary {
-                zst: OrdinaryObject,
-            }
+            BorrowTokenMut::Owned(downcast_owned(OrdinaryObject))
         } else if TypeId::of::<T>() == TypeId::of::<Array>() {
-            debug_assert!(cell_is_array(ptr));
-            cell_header(ptr).try_acquire_write()?;
-            BorrowTokenMut::HeaderArray { zst: Array }
+            BorrowTokenMut::Owned(downcast_owned(Array))
+        } else if TypeId::of::<T>() == TypeId::of::<TypedArray>() {
+            BorrowTokenMut::Owned(downcast_owned(
+                cell_typed_array_snapshot(ptr).expect("TypedArray cell"),
+            ))
+        } else if TypeId::of::<T>() == TypeId::of::<DataView>() {
+            BorrowTokenMut::Owned(downcast_owned(
+                cell_data_view_snapshot(ptr).expect("DataView cell"),
+            ))
         } else {
-            debug_assert!(!cell_uses_header_borrow(ptr));
-            BorrowTokenMut::NativeTyped(cell_borrow_native_mut_typed::<T>(ptr)?)
+            BorrowTokenMut::NativeTyped(cell_try_downcast_mut::<T>(ptr).ok_or(BorrowMutError)?)
         };
         Ok(Self {
             cell,
@@ -431,17 +405,8 @@ impl<T: NativeObject> ObjectGuardMut<'_, T> {
     pub fn data(&self) -> &T {
         match &self.token {
             BorrowTokenMut::NativeTyped(r) => r,
-            BorrowTokenMut::HeaderOrdinary { zst } => {
-                let any: &dyn Any = zst;
-                any.downcast_ref::<T>()
-                    .expect("OrdinaryObjectCell data() requires T = OrdinaryObject")
-            }
-            BorrowTokenMut::HeaderArray { zst } => {
-                let any: &dyn Any = zst;
-                any.downcast_ref::<T>()
-                    .expect("ArrayObjectCell data() requires T = Array")
-            }
-            BorrowTokenMut::NativeErased(_) => {
+            BorrowTokenMut::Owned(v) => v,
+            BorrowTokenMut::FixedErased | BorrowTokenMut::NativeErased(_) => {
                 panic!("cannot call data() on type-erased ObjectGuardMut<ErasedObjectData>")
             }
         }
@@ -457,17 +422,8 @@ impl<T: NativeObject> ObjectGuardMut<'_, T> {
                 mark_dirty_cell(ptr);
                 r
             }
-            BorrowTokenMut::HeaderOrdinary { zst } => {
-                let any: &mut dyn Any = zst;
-                any.downcast_mut::<T>()
-                    .expect("OrdinaryObjectCell data_mut() requires T = OrdinaryObject")
-            }
-            BorrowTokenMut::HeaderArray { zst } => {
-                let any: &mut dyn Any = zst;
-                any.downcast_mut::<T>()
-                    .expect("ArrayObjectCell data_mut() requires T = Array")
-            }
-            BorrowTokenMut::NativeErased(_) => {
+            BorrowTokenMut::Owned(v) => v,
+            BorrowTokenMut::FixedErased | BorrowTokenMut::NativeErased(_) => {
                 panic!("cannot call data_mut() on type-erased ObjectGuardMut<ErasedObjectData>")
             }
         }

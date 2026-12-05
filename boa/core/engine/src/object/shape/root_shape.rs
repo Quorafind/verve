@@ -3,24 +3,30 @@ use core::any::TypeId;
 use boa_heap::{Heap, Trace};
 use boa_jit_abi::{ElementsKind, InstanceType};
 
-use crate::builtins::{Array, OrdinaryObject};
+use crate::builtins::{
+    Array, DataView, OrdinaryObject, array_buffer::ArrayBuffer, typed_array::TypedArray,
+};
 use crate::object::NativeObject;
 use crate::object::cell::{
-    ARRAY_INOBJECT_START_WORDS, ARRAY_OBJECT_CELL_KIND, NATIVE_INOBJECT_START_WORDS,
-    NATIVE_OBJECT_CELL_KIND, ORDINARY_INOBJECT_SLOTS, ORDINARY_INOBJECT_START_WORDS,
-    ORDINARY_OBJECT_CELL_KIND,
+    ARRAY_BUFFER_INOBJECT_START_WORDS, ARRAY_BUFFER_OBJECT_CELL_KIND, ARRAY_INOBJECT_START_WORDS,
+    ARRAY_OBJECT_CELL_KIND, DATA_VIEW_INOBJECT_START_WORDS, DATA_VIEW_OBJECT_CELL_KIND,
+    NATIVE_INOBJECT_START_WORDS, NATIVE_OBJECT_CELL_KIND, ORDINARY_INOBJECT_SLOTS,
+    ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND, TYPED_ARRAY_INOBJECT_START_WORDS,
+    TYPED_ARRAY_OBJECT_CELL_KIND,
 };
 
 use super::HeapShape;
 use super::v2::{ShapeCell, TempRoot};
 
-/// Root [`ShapeCell`] triple (`ordinary` for 64B [`OrdinaryObjectCell`], `array` for 40B
-/// [`ArrayObjectCell`], and `native` for 56B [`NativeObjectCell`]) from which all shared
-/// transition trees originate.
+/// Root [`ShapeCell`] family (`ordinary`, `array`, `array_buffer`, `typed_array`, `data_view`,
+/// and `native`) from which all shared transition trees originate.
 #[derive(Debug, Clone, Trace)]
 pub struct RootShape {
     ordinary: HeapShape,
     array: HeapShape,
+    array_buffer: HeapShape,
+    typed_array: HeapShape,
+    data_view: HeapShape,
     native: HeapShape,
 }
 
@@ -36,41 +42,65 @@ impl RootShape {
     #[inline]
     #[must_use]
     pub fn new_in(heap: &mut Heap) -> Self {
-        let ord_root = TempRoot::new(ShapeCell::root_in(
+        let mut mk = |k, it, s, c| {
+            TempRoot::new(ShapeCell::root_in(
+                k,
+                it,
+                ElementsKind::Empty,
+                s,
+                c,
+                None,
+                heap,
+            ))
+        };
+        let o = mk(
             &ORDINARY_OBJECT_CELL_KIND,
             InstanceType::Ordinary,
-            ElementsKind::Empty,
             ORDINARY_INOBJECT_START_WORDS,
             ORDINARY_INOBJECT_SLOTS as u16,
-            None,
-            heap,
-        ));
-        let arr_root = TempRoot::new(ShapeCell::root_in(
+        );
+        let a = mk(
             &ARRAY_OBJECT_CELL_KIND,
             InstanceType::Array,
-            ElementsKind::Empty,
             ARRAY_INOBJECT_START_WORDS,
             0,
-            None,
-            heap,
-        ));
-        let native = ShapeCell::root_in(
+        );
+        let ab = mk(
+            &ARRAY_BUFFER_OBJECT_CELL_KIND,
+            InstanceType::ArrayBuffer,
+            ARRAY_BUFFER_INOBJECT_START_WORDS,
+            0,
+        );
+        let ta = mk(
+            &TYPED_ARRAY_OBJECT_CELL_KIND,
+            InstanceType::TypedArray,
+            TYPED_ARRAY_INOBJECT_START_WORDS,
+            0,
+        );
+        let dv = mk(
+            &DATA_VIEW_OBJECT_CELL_KIND,
+            InstanceType::DataView,
+            DATA_VIEW_INOBJECT_START_WORDS,
+            0,
+        );
+        let n = mk(
             &NATIVE_OBJECT_CELL_KIND,
             InstanceType::Boxed,
-            ElementsKind::Empty,
             NATIVE_INOBJECT_START_WORDS,
             0,
-            None,
-            heap,
         );
+        let h = |r: TempRoot| HeapShape::from_cell_ptr(r.cell_ptr());
         Self {
-            ordinary: HeapShape::from_cell_ptr(ord_root.cell_ptr()),
-            array: HeapShape::from_cell_ptr(arr_root.cell_ptr()),
-            native: HeapShape::from_cell_ptr(native),
+            ordinary: h(o),
+            array: h(a),
+            array_buffer: h(ab),
+            typed_array: h(ta),
+            data_view: h(dv),
+            native: h(n),
         }
     }
 
-    /// Root shared shape for 64B [`OrdinaryObjectCell`] instances.
+    /// Root shared shape for [`OrdinaryObjectCell`] instances.
     #[inline]
     #[must_use]
     pub(crate) const fn ordinary(&self) -> &HeapShape {
@@ -91,8 +121,7 @@ impl RootShape {
         &self.native
     }
 
-    /// Selects the root shape matching `T` (`ordinary` for [`OrdinaryObject`], `array` for
-    /// [`Array`], `native` otherwise).
+    /// Selects the root shape matching `T`.
     #[inline]
     #[must_use]
     pub(crate) fn for_type<T: NativeObject>(&self) -> &HeapShape {
@@ -100,6 +129,12 @@ impl RootShape {
             &self.ordinary
         } else if TypeId::of::<T>() == TypeId::of::<Array>() {
             &self.array
+        } else if TypeId::of::<T>() == TypeId::of::<ArrayBuffer>() {
+            &self.array_buffer
+        } else if TypeId::of::<T>() == TypeId::of::<TypedArray>() {
+            &self.typed_array
+        } else if TypeId::of::<T>() == TypeId::of::<DataView>() {
+            &self.data_view
         } else {
             &self.native
         }

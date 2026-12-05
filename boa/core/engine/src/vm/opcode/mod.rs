@@ -2329,12 +2329,12 @@ generate_opcodes! {
     Reserved54 => Reserved,
     /// Reserved [`Opcode`].
     Reserved55 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved56 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved57 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved58 => Reserved,
+    /// Allocates an ordinary object at the pre-built shape of `object_literals[index]`.
+    StoreObjectLiteral { dst: RegisterOperand, index: IndexOperand },
+    /// Writes `value` directly into in-object slot `index` of `object`.
+    InitInObjectSlot { object: RegisterOperand, value: RegisterOperand, index: IndexOperand },
+    /// Allocates an array sharing the COW constant elements template `array_literals[index]`.
+    StoreArrayLiteral { dst: RegisterOperand, index: IndexOperand },
     /// Gets the current value of the iterator record for a `[key, value]` pattern of two plain
     /// names, without the array when the record's step is an entry and destructuring that array
     /// cannot be observed.

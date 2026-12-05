@@ -3,27 +3,30 @@
 //! The `JsObject` is a garbage collected Object.
 
 #[cfg(feature = "jit")]
-use super::cell::cell_try_downcast_mut as raw_cell_try_downcast_mut;
+use super::cell::{
+    cell_try_downcast_mut as raw_cell_try_downcast_mut,
+    cell_try_downcast_ref as raw_cell_try_downcast_ref,
+};
 use super::{
     JsPrototype, NativeObject, ObjectGuard, ObjectGuardMut, PrivateName,
     cell::{
-        alloc_array_cell_in, alloc_native_cell_in, alloc_ordinary_cell_in, cell_array_length,
+        alloc_object_cell_in, alloc_ordinary_cell_in, cell_array_length,
         cell_array_length_writable, cell_downcast_mut as raw_cell_downcast_mut,
         cell_downcast_ref as raw_cell_downcast_ref, cell_header, cell_is as raw_cell_is,
-        cell_is_array as raw_cell_is_array, cell_set_array_length, cell_set_array_length_writable,
-        cell_try_downcast_ref as raw_cell_try_downcast_ref, cell_type_name,
+        cell_is_array as raw_cell_is_array, cell_layout_for_type, cell_set_array_length,
+        cell_set_array_length_writable, cell_shape_ptr, cell_type_name,
         cell_vtable as raw_cell_vtable,
     },
     guard::GuardCell,
     internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS},
-    shape::{RootShape, v2::ShapeCell},
+    shape::{RootShape, ShapeView, v2::ShapeCell},
 };
 use crate::{
     Context, JsData, JsResult, JsString, JsSymbol, JsValue,
     builtins::{
-        Array,
         array_buffer::{ArrayBuffer, BufferObject, SharedArrayBuffer},
         object::OrdinaryObject,
+        typed_array::TypedArray,
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
@@ -39,7 +42,7 @@ use boa_heap::{
     raw_global_from_cell, raw_weak_cell_ptr, raw_weak_from_cell,
 };
 use boa_jit_abi::ObjectFlags;
-use core::any::TypeId;
+use core::any::{Any, TypeId};
 use core::ptr::fn_addr_eq;
 use std::collections::HashSet;
 use std::{
@@ -120,23 +123,13 @@ pub(crate) fn fallback_heap_allocated_bytes() -> usize {
     FALLBACK_HEAP.with(|heap| heap.borrow().stats().allocated_bytes)
 }
 
-/// Allocates a 64B `OrdinaryObjectCell` (`T == OrdinaryObject`), a 40B `ArrayObjectCell`
-/// (`T == Array`), or a 56B non-generic `NativeObjectCell` in `heap`.
 fn alloc_object_in<T: NativeObject>(
     shape: CellPtr,
     flags: ObjectFlags,
     data: T,
     heap: &mut boa_heap::Heap,
 ) -> JsObject<T> {
-    let cell = if TypeId::of::<T>() == TypeId::of::<OrdinaryObject>() {
-        alloc_ordinary_cell_in(shape, flags, heap)
-    } else if TypeId::of::<T>() == TypeId::of::<Array>() {
-        alloc_array_cell_in(shape, flags, 0, heap)
-    } else {
-        let vtable = data.internal_methods();
-        alloc_native_cell_in(shape, flags, vtable, data, heap)
-    };
-    cell_to_js_object(cell)
+    cell_to_js_object(alloc_object_cell_in(shape, flags, data, heap))
 }
 
 /// Generates the next non-zero 32-bit object identity hash on the current thread.
@@ -450,6 +443,7 @@ impl JsObject {
     /// [`downcast_ref`](Self::downcast_ref), but `None` while the object is mutably borrowed.
     ///
     /// For the paths that must not panic and have a slow path to fall back on.
+    #[cfg(feature = "jit")]
     #[must_use]
     pub(crate) fn try_downcast_ref<T: NativeObject>(&self) -> Option<Ref<'_, T>> {
         cell_try_downcast_ref::<T>(self.cell_ptr())
@@ -1065,16 +1059,13 @@ impl<T: NativeObject> JsObject<T> {
     #[must_use]
     #[track_caller]
     pub fn prototype(&self) -> JsPrototype {
-        self.borrow().prototype()
+        ShapeView::from_cell(cell_shape_ptr(self.cell_ptr())).prototype()
     }
 
     /// Get the extensibility of the object.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the object is currently mutably borrowed.
+    #[inline]
     pub(crate) fn extensible(&self) -> bool {
-        self.borrow().extensible()
+        cell_header(self.cell_ptr()).is_extensible()
     }
 
     /// Single bit-test fast guard checking if this object is a prototype or protector-watched.
@@ -1276,6 +1267,16 @@ impl<T: NativeObject> JsObject<T> {
             return Self::new_unique_in(prototype, data, heap);
         }
         let prototype = prototype.into();
+        let base_shape = if TypeId::of::<T>() == TypeId::of::<TypedArray>() {
+            let any: &dyn Any = &data;
+            let kind = any
+                .downcast_ref::<TypedArray>()
+                .expect("TypeId verified for TypedArray")
+                .kind();
+            ShapeCell::transition_elements_kind_in(base_shape, kind.to_elements_kind(), heap)
+        } else {
+            base_shape
+        };
         let proto_ptr = prototype.as_ref().map(JsObject::cell_ptr);
         let shape = ShapeCell::transition_change_prototype_in(base_shape, proto_ptr, heap);
         alloc_object_in(shape, ObjectFlags::EMPTY, data, heap)
@@ -1309,14 +1310,15 @@ impl<T: NativeObject> JsObject<T> {
         heap: &mut boa_heap::Heap,
     ) -> Self {
         let prototype = prototype.into();
-        let proto_ptr = prototype.as_ref().map(JsObject::cell_ptr);
-        let shape = if TypeId::of::<T>() == TypeId::of::<OrdinaryObject>() {
-            ShapeCell::unique_ordinary_in(proto_ptr, heap)
-        } else if TypeId::of::<T>() == TypeId::of::<Array>() {
-            ShapeCell::unique_array_in(proto_ptr, heap)
-        } else {
-            ShapeCell::unique_native_in(proto_ptr, heap)
-        };
+        let (kind, itype, ekind, start) = cell_layout_for_type(&data);
+        let shape = ShapeCell::unique_fixed_in(
+            kind,
+            itype,
+            ekind,
+            start,
+            prototype.as_ref().map(JsObject::cell_ptr),
+            heap,
+        );
         alloc_object_in(shape, ObjectFlags::EMPTY, data, heap)
     }
 
@@ -1646,6 +1648,7 @@ pub(crate) fn cell_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Option<Re
     raw_cell_downcast_mut::<U>(cell)
 }
 
+#[cfg(feature = "jit")]
 #[inline]
 pub(crate) fn cell_try_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Option<Ref<'a, U>> {
     raw_cell_try_downcast_ref::<U>(cell)

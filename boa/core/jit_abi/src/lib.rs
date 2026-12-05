@@ -68,6 +68,46 @@ pub const SLOT_ARRAY_DATA_OFFSET: usize = 16;
 pub const ARRAY_LENGTH_OFFSET: usize = 32;
 /// Byte offset of `ArrayObjectCell::flags` (`u32`).
 pub const ARRAY_FLAGS_OFFSET: usize = 36;
+/// Byte offset of `ArrayBufferObjectCell::data_ptr` (`*mut u8`).
+pub const ARRAY_BUFFER_DATA_OFFSET: usize = 32;
+/// Byte offset of `ArrayBufferObjectCell::byte_length` (`usize`).
+pub const ARRAY_BUFFER_BYTE_LENGTH_OFFSET: usize = 40;
+/// Byte offset of `ArrayBufferObjectCell::max_byte_length` (`u64`, `u64::MAX` = fixed).
+pub const ARRAY_BUFFER_MAX_BYTE_LENGTH_OFFSET: usize = 48;
+/// Byte offset of `ArrayBufferObjectCell::ab_flags` (`u32`).
+pub const ARRAY_BUFFER_FLAGS_OFFSET: usize = 56;
+/// `ab_flags` bit: backing store has been detached.
+pub const ARRAY_BUFFER_FLAG_DETACHED: u32 = 1 << 0;
+/// `ab_flags` bit: backing store is externally owned host memory.
+pub const ARRAY_BUFFER_FLAG_EXTERNAL: u32 = 1 << 1;
+/// `ab_flags` bit: buffer is resizable (`max_byte_length != u64::MAX`).
+pub const ARRAY_BUFFER_FLAG_RESIZABLE: u32 = 1 << 2;
+/// Byte offset of `TypedArrayObjectCell::buffer` (`RawValue`).
+pub const TYPED_ARRAY_BUFFER_OFFSET: usize = 32;
+/// Byte offset of `TypedArrayObjectCell::byte_offset` (`u64`).
+pub const TYPED_ARRAY_BYTE_OFFSET_OFFSET: usize = 40;
+/// Byte offset of `TypedArrayObjectCell::array_length` (`u64`, `u64::MAX` = auto).
+pub const TYPED_ARRAY_ARRAY_LENGTH_OFFSET: usize = 48;
+/// Byte offset of `TypedArrayObjectCell::kind` (`u8`).
+pub const TYPED_ARRAY_KIND_OFFSET: usize = 56;
+/// Byte offset of `TypedArrayObjectCell::ta_flags` (`u8`).
+pub const TYPED_ARRAY_FLAGS_OFFSET: usize = 57;
+/// `ta_flags` bit: backing buffer is a `SharedArrayBuffer`.
+pub const TYPED_ARRAY_FLAG_SHARED_BUFFER: u8 = 1 << 0;
+/// `ta_flags` bit: view tracks its resizable buffer's length (`auto`).
+pub const TYPED_ARRAY_FLAG_AUTO_LENGTH: u8 = 1 << 1;
+/// Byte offset of `DataViewObjectCell::buffer` (`RawValue`).
+pub const DATA_VIEW_BUFFER_OFFSET: usize = 32;
+/// Byte offset of `DataViewObjectCell::byte_offset` (`u64`).
+pub const DATA_VIEW_BYTE_OFFSET_OFFSET: usize = 40;
+/// Byte offset of `DataViewObjectCell::byte_length` (`u64`, `u64::MAX` = auto).
+pub const DATA_VIEW_BYTE_LENGTH_OFFSET: usize = 48;
+/// Byte offset of `DataViewObjectCell::dv_flags` (`u32`).
+pub const DATA_VIEW_FLAGS_OFFSET: usize = 56;
+/// `dv_flags` bit: backing buffer is a `SharedArrayBuffer`.
+pub const DATA_VIEW_FLAG_SHARED_BUFFER: u32 = 1 << 0;
+/// `dv_flags` bit: view tracks its resizable buffer's length (`auto`).
+pub const DATA_VIEW_FLAG_AUTO_LENGTH: u32 = 1 << 1;
 /// Byte offset of `ElementsCell::capacity` (`u32`).
 pub const ELEMENTS_CAPACITY_OFFSET: usize = 8;
 /// Byte offset of `ElementsCell::flags` (`u32`).
@@ -522,6 +562,20 @@ const _: () = {
     assert!(SLOT_ARRAY_DATA_OFFSET == 16);
     assert!(ARRAY_LENGTH_OFFSET == OBJECT_HEADER_SIZE);
     assert!(ARRAY_FLAGS_OFFSET == 36);
+    assert!(
+        ARRAY_BUFFER_DATA_OFFSET == OBJECT_HEADER_SIZE && ARRAY_BUFFER_BYTE_LENGTH_OFFSET == 40
+    );
+    assert!(ARRAY_BUFFER_MAX_BYTE_LENGTH_OFFSET == 48 && ARRAY_BUFFER_FLAGS_OFFSET == 56);
+    assert!(
+        TYPED_ARRAY_BUFFER_OFFSET == OBJECT_HEADER_SIZE && TYPED_ARRAY_BYTE_OFFSET_OFFSET == 40
+    );
+    assert!(
+        TYPED_ARRAY_ARRAY_LENGTH_OFFSET == 48
+            && TYPED_ARRAY_KIND_OFFSET == 56
+            && TYPED_ARRAY_FLAGS_OFFSET == 57
+    );
+    assert!(DATA_VIEW_BUFFER_OFFSET == OBJECT_HEADER_SIZE && DATA_VIEW_BYTE_OFFSET_OFFSET == 40);
+    assert!(DATA_VIEW_BYTE_LENGTH_OFFSET == 48 && DATA_VIEW_FLAGS_OFFSET == 56);
     assert!(ELEMENTS_CAPACITY_OFFSET == 8);
     assert!(ELEMENTS_FLAGS_OFFSET == 12);
     assert!(ELEMENTS_DATA_OFFSET == 16);

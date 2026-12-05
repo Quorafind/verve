@@ -417,7 +417,7 @@ impl Atomics {
         // 2. Let buffer be taRecord.[[Object]].[[ViewedArrayBuffer]].
         // 3. If IsSharedArrayBuffer(buffer) is false, throw a TypeError exception.
         let buffer = match ta.borrow().data().viewed_array_buffer() {
-            BufferObject::SharedBuffer(buf) => buf.to_js_object(),
+            BufferObject::SharedBuffer(buf) => buf.clone(),
             BufferObject::Buffer(_) => {
                 return Err(JsNativeError::typ()
                     .with_message("cannot use `ArrayBuffer` for an atomic wait")

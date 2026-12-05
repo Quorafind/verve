@@ -29,8 +29,8 @@ pub use sampling::{JsProfile, ProfileSnapshot, SampleHandle};
 pub(crate) use {
     call_frame::CallFrameFlags,
     code_block::{
-        CodeBlockFlags, Constant, Handler, LazyCode, create_function_object,
-        create_function_object_fast,
+        ArrayLiteralElement, ArrayLiteralSite, CodeBlockFlags, Constant, Handler, LazyCode,
+        ObjectLiteralSite, create_function_object, create_function_object_fast,
     },
     completion_record::CompletionRecord,
     inline_cache::InlineCache,
@@ -61,6 +61,8 @@ pub use jit::{JitOptions, JitStats, JitUnavailable, jit_unavailable, object_layo
 #[cfg(feature = "flowgraph")]
 pub mod flowgraph;
 pub(crate) mod source_info;
+#[cfg(test)]
+pub(crate) use code_block::LiteralShapeCache;
 #[cfg(test)]
 mod tests;
 

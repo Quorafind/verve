@@ -1109,7 +1109,32 @@ impl<T: PartialEq + ?Sized + 'static> PartialEq for HeapRefCell<T> {
 
 impl<T: Eq + ?Sized + 'static> Eq for HeapRefCell<T> {}
 
+/// Optional 8B in-heap GC cell pointer (`RawValue::NULL` when absent), relocated by moving GC.
+#[repr(transparent)]
+#[derive(Debug, Clone)]
+pub(crate) struct HeapOptCell(Cell<RawValue>);
+
+impl Trace for HeapOptCell {
+    fn trace(&self, visitor: &mut Visitor) {
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.0));
+    }
+}
+
+impl HeapOptCell {
+    pub(crate) const fn none() -> Self {
+        Self(Cell::new(RawValue::NULL))
+    }
+    pub(crate) fn get(&self) -> Option<CellPtr> {
+        cell_ptr_from_raw_value(self.0.get())
+    }
+    pub(crate) fn set(&self, cell: CellPtr) {
+        self.0
+            .set(cell.to_raw_value().expect("live cell fits in RawValue"));
+    }
+}
+
 const _: () = {
+    assert!(size_of::<HeapOptCell>() == 8 && align_of::<HeapOptCell>() == 8);
     assert!(size_of::<HeapVal>() == 8);
     assert!(align_of::<HeapVal>() == 8);
     assert!(size_of::<HeapObj>() == 8);

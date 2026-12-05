@@ -20,15 +20,18 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     environments::{EnvironmentStack, FunctionSlots, PrivateEnvironment, ThisBindingStatus},
     error::JsNativeError,
-    heap::{HeapBox, HeapObj, HeapVal},
+    heap::{HeapBox, HeapObj, HeapOptCell, HeapVal},
     js_error, js_string,
     native_function::NativeFunctionObject,
     object::{
         JsData, JsFunction, JsObject, PrivateElement, PrivateName, Ref,
+        cell::{ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND, alloc_ordinary_cell_in},
+        cell_to_js_object,
         internal_methods::{
             CallValue, InternalMethodCallContext, InternalObjectMethods,
             ORDINARY_INTERNAL_METHODS_BASE, get_prototype_from_constructor,
         },
+        shape::v2::ShapeCell,
     },
     property::{Attribute, PropertyDescriptor, PropertyKey},
     realm::Realm,
@@ -46,8 +49,9 @@ use boa_ast::{
     },
     scope::BindingLocatorScope,
 };
-use boa_heap::Trace;
+use boa_heap::{Trace, mark_dirty_cell};
 use boa_interner::Sym;
+use boa_jit_abi::{ElementsKind, InstanceType, ObjectFlags};
 use boa_macros::js_str;
 use boa_parser::{Parser, Source};
 use thin_vec::ThinVec;
@@ -265,6 +269,9 @@ pub struct OrdinaryFunction {
 
     /// The `[[PrivateMethods]]` internal slot.
     private_methods: ThinVec<(PrivateName, StoredPrivateElement)>,
+
+    /// Constructor initial `ShapeCell` for slack tracking (`7 -> 0` shrinking).
+    pub(crate) initial_shape: HeapOptCell,
 }
 
 impl JsData for OrdinaryFunction {
@@ -303,6 +310,7 @@ impl OrdinaryFunction {
             realm,
             fields: ThinVec::default(),
             private_methods: ThinVec::default(),
+            initial_shape: HeapOptCell::none(),
         }
     }
 
@@ -1410,15 +1418,90 @@ fn own_prototype_object(new_target: &JsValue, context: &mut Context) -> Option<J
     properties.get_slot_value(slot.index).as_object()
 }
 
+/// Allocates a constructor `this` using `new.target`'s slack-tracked `initial_shape` when available.
+fn allocate_constructor_this(
+    base_expected_properties: u16,
+    new_target: &JsValue,
+    this_function_object: &JsObject,
+    prototype: JsObject,
+    context: &mut Context,
+) -> JsObject {
+    let target_info = new_target.as_object().and_then(|target_obj| {
+        let func = target_obj.downcast_ref::<OrdinaryFunction>()?;
+        let proto_ptr = prototype.cell_ptr();
+        let expected = if target_obj == *this_function_object {
+            func.code.expected_properties
+        } else {
+            func.code
+                .expected_properties
+                .saturating_add(base_expected_properties)
+        };
+        let existing = func.initial_shape.get().filter(|&s| {
+            // SAFETY: `s` is kept live by `func.initial_shape`.
+            unsafe { ShapeCell::from_cell(s) }.prototype_ptr() == Some(proto_ptr)
+        });
+        drop(func);
+        Some((target_obj, existing, expected))
+    });
+    let Some((target_obj, cached_shape, expected_props)) = target_info else {
+        return JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            prototype,
+            OrdinaryObject,
+            &mut context.heap,
+        )
+        .upcast();
+    };
+    let shape_ptr = if let Some(s) = cached_shape {
+        // SAFETY: `s` is live on the mutator thread.
+        let sc = unsafe { ShapeCell::from_cell(s) };
+        let next = sc.construction_counter.get().saturating_sub(1);
+        if sc.construction_counter.get() > 0 {
+            sc.construction_counter.set(next);
+            if next == 0 {
+                ShapeCell::finish_slack_tracking(s);
+            }
+        }
+        s
+    } else {
+        let cap = (u32::from(expected_props) + 8).clamp(4, 64) as u16;
+        let s = ShapeCell::root_in(
+            &ORDINARY_OBJECT_CELL_KIND,
+            InstanceType::Ordinary,
+            ElementsKind::Empty,
+            ORDINARY_INOBJECT_START_WORDS,
+            cap,
+            Some(prototype.cell_ptr()),
+            &mut context.heap,
+        );
+        // SAFETY: `s` was just allocated on the mutator thread (`7 -> 6` counts first construction).
+        unsafe { ShapeCell::from_cell(s) }
+            .construction_counter
+            .set(6);
+        let target_cell = target_obj.cell_ptr();
+        if let Some(func) = target_obj.downcast_ref::<OrdinaryFunction>() {
+            func.initial_shape.set(s);
+            mark_dirty_cell(target_cell);
+        }
+        s
+    };
+    cell_to_js_object(alloc_ordinary_cell_in(
+        shape_ptr,
+        ObjectFlags::EMPTY,
+        &mut context.heap,
+    ))
+}
+
 /// The `this` of a construct call of `this_function_object` with `new_target`: the new object of
 /// a base constructor, or none for a derived one, which gets it from `super()`.
 fn construct_this(
-    code: &CodeBlock,
+    is_derived: bool,
+    base_expected_properties: u16,
     new_target: &JsValue,
     this_function_object: &JsObject,
     context: &mut Context,
 ) -> JsResult<Option<JsObject>> {
-    Ok(if code.is_derived_constructor() {
+    Ok(if is_derived {
         None
     } else {
         // If the prototype of the constructor is not an object, then use the default object
@@ -1431,13 +1514,13 @@ fn construct_this(
                 get_prototype_from_constructor(new_target, StandardConstructors::object, context)?
             }
         };
-        let this = JsObject::from_proto_and_data_with_shared_shape_in(
-            &context.root_shape,
+        let this = allocate_constructor_this(
+            base_expected_properties,
+            new_target,
+            this_function_object,
             prototype,
-            OrdinaryObject,
-            &mut context.heap,
-        )
-        .upcast();
+            context,
+        );
 
         this.initialize_instance_elements(this_function_object, context)?;
 
@@ -1520,20 +1603,40 @@ fn function_construct(
         "only ordinary functions can be constructed"
     );
 
+    let function = if function.code.is_lazy() {
+        compile_lazy_function(this_function_object, function, context.context())?
+    } else {
+        function
+    };
+    let is_derived = function.code.is_derived_constructor();
+    let expected_properties = function.code.expected_properties;
+    drop(function);
+
     // The new target is on top of the callee's arguments.
+    let new_target = context.vm.stack.pop();
+
+    // `construct_this` may execute arbitrary JS (e.g. `newTarget.prototype` getters or class field
+    // initializers) and trigger a moving GC, so borrow `FunctionParts` only after it returns.
+    let this = construct_this(
+        is_derived,
+        expected_properties,
+        &new_target,
+        this_function_object,
+        context,
+    )?;
+
+    let function = this_function_object
+        .downcast_ref::<OrdinaryFunction>()
+        .js_expect("not a function")?;
     let (code, environments, script_or_module, realm) = callee_parts(
         this_function_object,
         function,
-        2,
+        1,
         argument_count,
         context.context(),
     )?;
 
     let env_fp = environments.len() as u32;
-
-    let new_target = context.vm.stack.pop();
-
-    let this = construct_this(&code, &new_target, this_function_object, context)?;
 
     let mut frame = CallFrame::with_handles(code, script_or_module, environments, realm)
         .with_argument_count(argument_count as u32)

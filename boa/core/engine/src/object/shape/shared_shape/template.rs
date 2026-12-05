@@ -7,8 +7,8 @@ use crate::JsValue;
 use crate::builtins::{Array, OrdinaryObject};
 use crate::heap::TracedValue;
 use crate::object::cell::{
-    AccessorPair, ORDINARY_INOBJECT_SLOTS, alloc_array_cell_in, alloc_native_cell_in,
-    alloc_ordinary_cell_in, cell_header, cell_set_inobject,
+    AccessorPair, alloc_array_cell_in, alloc_native_cell_in, alloc_ordinary_cell_in, cell_header,
+    cell_set_inobject,
 };
 use crate::object::elements::Elements;
 use crate::object::shape::v2::{PropertyKind, ShapeCell, TempRoot, borrow_descriptors};
@@ -76,7 +76,7 @@ impl ObjectTemplate {
         let packed = pack_template_values(&shape_root, storage, heap);
 
         let inobj_cap = if is_ordinary {
-            ORDINARY_INOBJECT_SLOTS
+            usize::from(self.shape.as_view().inobject_capacity())
         } else {
             0
         };

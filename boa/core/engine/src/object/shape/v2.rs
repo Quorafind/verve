@@ -20,13 +20,11 @@ use boa_heap::{
     mark_dirty_cell, raw_global_cell_ptr, raw_global_from_cell, raw_value_slot_ref, weak_slot_ref,
 };
 use boa_jit_abi::{ElementsKind, InstanceType, ShapeFlags};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::JsString;
 use crate::object::cell::{
-    ARRAY_INOBJECT_START_WORDS, ARRAY_OBJECT_CELL_KIND, NATIVE_INOBJECT_START_WORDS,
-    NATIVE_OBJECT_CELL_KIND, ORDINARY_INOBJECT_SLOTS, ORDINARY_INOBJECT_START_WORDS,
-    ORDINARY_OBJECT_CELL_KIND, cell_header,
+    ARRAY_OBJECT_CELL_KIND, ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND, cell_header,
 };
 use crate::object::dictionary::NameDictionary;
 use crate::object::prototype::ensure_prototype_object;
@@ -448,6 +446,23 @@ impl TransitionsData {
         }
         props.map.len()
     }
+
+    fn collect_live_targets(&self, out: &mut Vec<CellPtr>) {
+        let inner = self.0.borrow();
+        if let Some(ref props) = inner.properties {
+            out.extend(props.map.values().filter_map(WeakSlot::get));
+        }
+        if let Some(ref protos) = inner.prototypes {
+            out.extend(protos.null_target.as_ref().and_then(WeakSlot::get));
+            out.extend(
+                protos
+                    .buckets
+                    .values()
+                    .flatten()
+                    .filter_map(|e| e.target.get()),
+            );
+        }
+    }
 }
 
 /// RAII temporary global root keeping a [`CellPtr`] live and relocated across heap allocations.
@@ -668,45 +683,30 @@ impl ShapeCell {
 
     #[must_use]
     pub(crate) fn unique_ordinary_in(prototype: Option<CellPtr>, heap: &mut Heap) -> CellPtr {
-        Self::unique_in(
+        Self::unique_fixed_in(
             &ORDINARY_OBJECT_CELL_KIND,
             InstanceType::Ordinary,
             ElementsKind::Empty,
             ORDINARY_INOBJECT_START_WORDS,
-            ORDINARY_INOBJECT_SLOTS as u16,
             prototype,
-            None,
-            0,
-            ShapeFlags::EMPTY,
-            None,
             heap,
         )
     }
 
     #[must_use]
-    pub(crate) fn unique_array_in(prototype: Option<CellPtr>, heap: &mut Heap) -> CellPtr {
+    pub(crate) fn unique_fixed_in(
+        kind: &'static CellKind,
+        itype: InstanceType,
+        ekind: ElementsKind,
+        start: u16,
+        prototype: Option<CellPtr>,
+        heap: &mut Heap,
+    ) -> CellPtr {
         Self::unique_in(
-            &ARRAY_OBJECT_CELL_KIND,
-            InstanceType::Array,
-            ElementsKind::Empty,
-            ARRAY_INOBJECT_START_WORDS,
-            0,
-            prototype,
-            None,
-            0,
-            ShapeFlags::EMPTY,
-            None,
-            heap,
-        )
-    }
-
-    #[must_use]
-    pub(crate) fn unique_native_in(prototype: Option<CellPtr>, heap: &mut Heap) -> CellPtr {
-        Self::unique_in(
-            &NATIVE_OBJECT_CELL_KIND,
-            InstanceType::Boxed,
-            ElementsKind::Empty,
-            NATIVE_INOBJECT_START_WORDS,
+            kind,
+            itype,
+            ekind,
+            start,
             0,
             prototype,
             None,
@@ -795,7 +795,7 @@ impl ShapeCell {
         let old_root = TempRoot::new(old_shape);
         let dict_root = dict_cell.map(TempRoot::new);
         // SAFETY: `old_shape` is live.
-        let (kind, itype, ekind, start, cap, proto_raw, extra_flags, info_ptr) = {
+        let (kind, itype, ekind, start, proto_raw, extra_flags, info_ptr) = {
             let old = unsafe { Self::from_cell(old_shape) };
             let keep_flags = ShapeFlags::from_bits_retain(
                 old.flags.get().bits()
@@ -806,7 +806,6 @@ impl ShapeCell {
                 old.instance_type,
                 override_elements_kind.unwrap_or(old.elements_kind),
                 old.inobject_start,
-                old.inobject_capacity.get(),
                 old.prototype.get(),
                 keep_flags,
                 old.proto_info_ptr(),
@@ -821,7 +820,7 @@ impl ShapeCell {
             itype,
             ekind,
             start,
-            cap,
+            0,
             proto,
             dict_root.as_ref().map(TempRoot::cell_ptr),
             property_count,
@@ -897,6 +896,51 @@ impl ShapeCell {
         self.proto_info.set(raw);
         if raw.is_object() {
             mark_dirty_cell(owner);
+        }
+    }
+
+    /// Completes slack tracking for `root`: scans live transitions and tightens unused inline slack.
+    pub(crate) fn finish_slack_tracking(root: CellPtr) {
+        // SAFETY: `root` is a live `ShapeCell` on the mutator thread; no allocations occur here.
+        let initial_cap = {
+            let sc = unsafe { Self::from_cell(root) };
+            sc.construction_counter.set(0);
+            if !sc.is_ordinary_kind() || sc.is_dictionary() {
+                return;
+            }
+            sc.inobject_capacity.get()
+        };
+        let (mut visited, mut seen, mut stack, mut max_used) =
+            (Vec::new(), FxHashSet::default(), vec![root], 0u16);
+        while let Some(cur_ptr) = stack.pop() {
+            if !seen.insert(cur_ptr) {
+                continue;
+            }
+            // SAFETY: `cur_ptr` came from `root` or a live `WeakSlot` in `TransitionsData`.
+            let sc = unsafe { Self::from_cell(cur_ptr) };
+            if sc.is_dictionary() || !sc.is_ordinary_kind() {
+                continue;
+            }
+            visited.push(cur_ptr);
+            max_used = max_used.max(
+                u16::try_from(sc.property_count.get())
+                    .unwrap_or(u16::MAX)
+                    .min(initial_cap),
+            );
+            if let Some(trans_ptr) = cell_ptr_from_raw_value(sc.transitions.get()) {
+                borrow_transitions(trans_ptr).collect_live_targets(&mut stack);
+            }
+        }
+        if max_used >= initial_cap {
+            return;
+        }
+        let new_words = ORDINARY_INOBJECT_START_WORDS + max_used;
+        for shape_ptr in visited {
+            // SAFETY: Every `shape_ptr` is a live `ShapeCell` on the mutator thread.
+            let sc = unsafe { Self::from_cell(shape_ptr) };
+            sc.inobject_capacity.set(max_used);
+            sc.instance_words.set(new_words);
+            sc.construction_counter.set(0);
         }
     }
 
