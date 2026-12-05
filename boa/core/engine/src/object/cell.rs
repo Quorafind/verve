@@ -24,20 +24,17 @@ use boa_jit_abi::{
     ARRAY_FLAGS_OFFSET, ARRAY_LENGTH_OFFSET, INOBJECT_SLOTS_OFFSET, InstanceType,
     OBJECT_HEADER_SIZE, ObjectFlags,
 };
-use rustc_hash::{FxBuildHasher, FxHashMap};
 use thin_vec::ThinVec;
 
+use crate::JsValue;
 use crate::builtins::{Array, OrdinaryObject, array::ARRAY_EXOTIC_INTERNAL_METHODS};
 use crate::heap::{HeapRefCell, HeapVal, TracedValue};
-use crate::property::PropertyKey;
-use crate::{JsString, JsValue};
 
 use super::header::ObjectHeader;
 use super::internal_methods::{
     InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
     immutable_prototype::IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
 };
-use super::shape::slot::{Slot, SlotAttributes};
 use super::shape::v2::ShapeCell;
 use super::{
     BorrowError, BorrowMutError, NativeObject, PrivateName, Ref, RefMut, StoredPrivateElement,
@@ -249,188 +246,6 @@ impl AccessorPair {
     pub(crate) fn from_cell<'a>(cell: CellPtr) -> &'a Self {
         // SAFETY: `cell` is a live `ManagedCell<AccessorPair>` while no GC runs.
         unsafe { managed_payload_ref::<Self>(cell) }
-    }
-}
-
-/// Entry stored inside a transitional [`DictProperties`] table.
-#[derive(Debug, Trace)]
-pub(crate) struct DictEntry {
-    #[boa_heap(ignore)]
-    pub(crate) key: PropertyKey,
-    #[boa_heap(ignore)]
-    pub(crate) attributes: SlotAttributes,
-    pub(crate) value: TracedValue,
-}
-
-/// Insertion-ordered hash table backing dictionary-mode named properties (replaced in J3-C).
-#[derive(Debug, Default, Trace)]
-pub(crate) struct DictPropertiesInner {
-    pub(crate) entries: Vec<DictEntry>,
-    #[boa_heap(ignore)]
-    pub(crate) map: FxHashMap<PropertyKey, u32>,
-    #[boa_heap(ignore)]
-    pub(crate) version: u32,
-}
-
-/// Heap-managed dictionary property container (`ManagedCell<DictProperties>`).
-#[derive(Debug, Default, Trace)]
-pub(crate) struct DictProperties(pub(crate) HeapRefCell<DictPropertiesInner>);
-
-impl DictProperties {
-    #[must_use]
-    pub(crate) fn alloc_in(entries: Vec<DictEntry>, heap: &mut Heap) -> CellPtr {
-        let mut map = FxHashMap::with_capacity_and_hasher(entries.len(), FxBuildHasher);
-        for (idx, entry) in entries.iter().enumerate() {
-            let idx_u32 = u32::try_from(idx).expect("dictionary property count fits in u32");
-            map.insert(entry.key.clone(), idx_u32);
-        }
-        let version = u32::try_from(entries.len()).unwrap_or(u32::MAX);
-        heap.alloc_managed_raw(Self(HeapRefCell::new(DictPropertiesInner {
-            entries,
-            map,
-            version,
-        })))
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn from_cell<'a>(cell: CellPtr) -> &'a Self {
-        // SAFETY: `cell` is a live `ManagedCell<DictProperties>` while no GC runs.
-        unsafe { managed_payload_ref::<Self>(cell) }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn lookup(cell: CellPtr, key: &PropertyKey) -> Option<Slot> {
-        let inner = Self::from_cell(cell).0.borrow();
-        let &idx = inner.map.get(key)?;
-        Some(Slot {
-            index: idx,
-            attributes: inner.entries[idx as usize].attributes,
-        })
-    }
-
-    #[must_use]
-    pub(crate) fn keys(cell: CellPtr) -> Vec<PropertyKey> {
-        let inner = Self::from_cell(cell).0.borrow();
-        inner
-            .entries
-            .iter()
-            .map(|e| &e.key)
-            .filter(|k| matches!(k, PropertyKey::String(_)))
-            .chain(
-                inner
-                    .entries
-                    .iter()
-                    .map(|e| &e.key)
-                    .filter(|k| matches!(k, PropertyKey::Symbol(_))),
-            )
-            .cloned()
-            .collect()
-    }
-
-    pub(crate) fn collect_enumerable_string_keys(cell: CellPtr, out: &mut Vec<JsString>) {
-        let inner = Self::from_cell(cell).0.borrow();
-        for entry in &inner.entries {
-            if entry.attributes.contains(SlotAttributes::ENUMERABLE)
-                && let PropertyKey::String(s) = &entry.key
-            {
-                out.push(s.clone());
-            }
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn has_enumerable_string_key(cell: CellPtr) -> bool {
-        let inner = Self::from_cell(cell).0.borrow();
-        inner.entries.iter().any(|entry| {
-            entry.attributes.contains(SlotAttributes::ENUMERABLE)
-                && matches!(entry.key, PropertyKey::String(_))
-        })
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn len(cell: CellPtr) -> usize {
-        Self::from_cell(cell).0.borrow().entries.len()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn get_entry(cell: CellPtr, idx: usize) -> Option<(SlotAttributes, TracedValue)> {
-        let inner = Self::from_cell(cell).0.borrow();
-        let entry = inner.entries.get(idx)?;
-        Some((entry.attributes, entry.value.clone()))
-    }
-
-    #[inline]
-    pub(crate) fn set_value(cell: CellPtr, idx: usize, val: TracedValue) -> bool {
-        let is_obj = val.is_object();
-        let mut inner = Self::from_cell(cell).0.borrow_mut();
-        let Some(entry) = inner.entries.get_mut(idx) else {
-            return false;
-        };
-        drop(entry.value.replace(val));
-        drop(inner);
-        if is_obj {
-            mark_dirty_cell(cell);
-        }
-        true
-    }
-
-    /// Inserts or updates a property in place. Returns `(slot_index, existed, attrs_changed)`.
-    pub(crate) fn insert_or_update(
-        cell: CellPtr,
-        key: PropertyKey,
-        attributes: SlotAttributes,
-        value: TracedValue,
-    ) -> (u32, bool, bool) {
-        let is_obj = value.is_object();
-        let mut inner = Self::from_cell(cell).0.borrow_mut();
-        let result = if let Some(&idx) = inner.map.get(&key) {
-            let entry = &mut inner.entries[idx as usize];
-            let attrs_changed = entry.attributes != attributes;
-            entry.attributes = attributes;
-            drop(entry.value.replace(value));
-            if attrs_changed {
-                inner.version = inner.version.wrapping_add(1);
-            }
-            (idx, true, attrs_changed)
-        } else {
-            let idx = u32::try_from(inner.entries.len()).expect("dictionary slot fits in u32");
-            inner.map.insert(key.clone(), idx);
-            inner.entries.push(DictEntry {
-                key,
-                attributes,
-                value,
-            });
-            inner.version = inner.version.wrapping_add(1);
-            (idx, false, false)
-        };
-        drop(inner);
-        if is_obj {
-            mark_dirty_cell(cell);
-        }
-        result
-    }
-
-    pub(crate) fn remove(cell: CellPtr, key: &PropertyKey) -> bool {
-        let mut inner = Self::from_cell(cell).0.borrow_mut();
-        let Some(idx) = inner.map.remove(key) else {
-            return false;
-        };
-        let idx_usize = idx as usize;
-        inner.entries.remove(idx_usize);
-        for new_idx in idx_usize..inner.entries.len() {
-            let k = inner.entries[new_idx].key.clone();
-            if let Some(slot) = inner.map.get_mut(&k) {
-                *slot = u32::try_from(new_idx).expect("dictionary index fits in u32");
-            }
-        }
-        inner.version = inner.version.wrapping_add(1);
-        drop(inner);
-        mark_dirty_cell(cell);
-        true
     }
 }
 

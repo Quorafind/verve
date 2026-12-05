@@ -10,7 +10,7 @@ use crate::{
     object::{internal_methods::InternalMethodPropertyContext, shape::slot::SlotAttributes},
     property::{PropertyDescriptor, PropertyKey},
     vm::{
-        inline_cache::{AddCache, has_ordinary_property_methods},
+        inline_cache::{AddCache, InlineCache, has_ordinary_property_methods},
         opcode::Operation,
     },
 };
@@ -29,27 +29,26 @@ fn set_new_own_property(
     object: &JsObject,
     key: &PropertyKey,
     value: JsValue,
-    adds: &AddCache,
     heap: &mut boa_heap::Heap,
-) -> bool {
-    if !has_ordinary_property_methods(object.vtable()) {
-        return false;
+) -> Option<crate::object::shape::Shape> {
+    if object.is_prototype_or_watched() || !has_ordinary_property_methods(object.vtable()) {
+        return None;
     }
     {
         let borrowed = object.borrow();
         if !borrowed.extensible() || borrowed.properties().get(key).is_some() {
-            return false;
+            return None;
         }
     }
 
     let mut current = object.prototype();
     while let Some(prototype) = current {
         if !has_ordinary_property_methods(prototype.vtable()) {
-            return false;
+            return None;
         }
         let borrowed = prototype.borrow();
         if borrowed.properties().get(key).is_some() {
-            return false;
+            return None;
         }
         current = borrowed.shape().prototype();
     }
@@ -65,8 +64,7 @@ fn set_new_own_property(
             .build(),
         heap,
     );
-    adds.record(&from, key, object);
-    true
+    Some(from)
 }
 
 /// Sets through the inline cache if it has a valid entry for the object, returning whether it did.
@@ -98,12 +96,12 @@ fn cached_set(
         return Ok(true);
     }
 
-    if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+    if slot.attributes.contains(SlotAttributes::PROTOTYPE) || object.is_prototype_or_watched() {
         return Ok(false);
     }
     drop(object_borrowed);
     let mut object_borrowed = object.borrow_mut();
-    if (slot.index as usize) >= object_borrowed.properties().slot_count() {
+    if !object_borrowed.properties().has_live_slot(slot.index) {
         return Ok(false);
     }
     object_borrowed
@@ -133,20 +131,31 @@ fn set_by_name(
         return Ok(());
     }
 
-    let ic = &context.vm.frame().code_block().ic[usize::from(index)];
-
+    let ic_idx = usize::from(index);
     // `[[Set]]` inserts on the receiver, so the shortcuts only apply when the receiver is the
     // object being written through.
     let is_receiver = receiver
         .as_object()
         .is_some_and(|receiver| JsObject::equals(&object, &receiver));
-    if is_receiver && ic.adds.add(&object, &value, &mut context.heap) {
+    if is_receiver
+        && context.vm.frame().code_block().ic[ic_idx]
+            .adds
+            .add(&object, &value, &mut context.heap)
+    {
         return Ok(());
     }
-    let name: PropertyKey = ic.name.clone().into();
+    let name: PropertyKey = context.vm.frame().code_block().ic[ic_idx]
+        .name
+        .clone()
+        .into();
     if is_receiver
-        && set_new_own_property(&object, &name, value.clone(), &ic.adds, &mut context.heap)
+        && let Some(from) = set_new_own_property(&object, &name, value.clone(), &mut context.heap)
     {
+        if let Some(entry) = AddCache::prepare_record(&from, &name, &object, &mut context.heap) {
+            context.vm.frame().code_block().ic[ic_idx]
+                .adds
+                .push_entry(entry);
+        }
         return Ok(());
     }
 
@@ -164,10 +173,7 @@ fn set_by_name(
         && slot.is_cacheable()
         && !matches!(&name, PropertyKey::String(s) if *s == js_str!("length"))
     {
-        let ic = &context.vm.frame().code_block.ic[usize::from(index)];
-        let object_borrowed = object.borrow();
-        let shape = object_borrowed.shape();
-        ic.set(shape, slot);
+        InlineCache::record_in_frame(ic_idx, &object, slot, true, context);
     }
 
     Ok(())
@@ -264,7 +270,7 @@ impl SetPropertyByValue {
                     .as_object()
                     .is_some_and(|receiver| JsObject::equals(&object, &receiver))
             {
-                if object.is_array() {
+                if object.is_array() && !object.is_prototype_or_watched() {
                     let mut object_borrowed = object.borrow_mut();
 
                     // Cannot modify if not extensible.

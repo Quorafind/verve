@@ -30,6 +30,7 @@ use crate::{
             ordinary_define_own_property, ordinary_delete, ordinary_get, ordinary_get_own_property,
             ordinary_set, ordinary_try_get,
         },
+        protectors::ProtectorKind,
         shape::{slot::SlotAttributes, v2::ShapeCell},
     },
     property::{Attribute, PropertyDescriptor, PropertyKey, PropertyNameKind},
@@ -319,6 +320,7 @@ impl Array {
     /// Optimized helper function that sets the inline length of an array when writable and dense.
     fn set_length(o: &JsObject, len: u64, context: &mut Context) -> JsResult<()> {
         if o.is_array()
+            && !o.is_prototype_or_watched()
             && let Ok(new_len) = u32::try_from(len)
             && o.array_length_writable()
         {
@@ -486,6 +488,24 @@ impl Array {
         length: u64,
         context: &mut Context,
     ) -> JsResult<JsObject> {
+        // Fast path: unmodified current-realm array with intact `ArraySpecies` protector.
+        if original_array.is_array() && context.protectors().is_intact(ProtectorKind::ArraySpecies)
+        {
+            let expected_proto = context
+                .intrinsics()
+                .constructors()
+                .array()
+                .prototype()
+                .cell_ptr();
+            let plain_current_realm = original_array.try_borrow().is_ok_and(|obj| {
+                let shape = obj.shape();
+                shape.property_count() == 0 && shape.prototype_ptr() == Some(expected_proto)
+            });
+            if plain_current_realm {
+                return Self::array_create(length, None, context);
+            }
+        }
+
         // 1. Let isArray be ? IsArray(originalArray).
         // 2. If isArray is false, return ? ArrayCreate(length).
         if !original_array.is_array_abstract()? {
@@ -920,17 +940,20 @@ impl Array {
     }
 
     /// Checks whether `o` is a plain extensible `ArrayObjectCell` with writable `length`, no own
-    /// named properties, default `Array.prototype -> Object.prototype -> null` chain with no
-    /// indexed elements on either prototype, and non-dictionary elements storage.
+    /// named properties, default `Array.prototype` of the current realm, intact `NoElements`
+    /// protector, and non-dictionary elements storage.
     pub(crate) fn plain_dense_array<'a>(
         o: &'a JsObject,
         context: &Context,
     ) -> Option<(ObjectGuardMut<'a>, u32)> {
-        if !o.is_array() || !o.array_length_writable() {
+        if !o.is_array()
+            || o.is_prototype_or_watched()
+            || !o.array_length_writable()
+            || !context.protectors().is_intact(ProtectorKind::NoElements)
+        {
             return None;
         }
-        let intrinsics = context.intrinsics();
-        let expected_array_proto = intrinsics.constructors().array().prototype();
+        let expected_array_proto = context.intrinsics().constructors().array().prototype();
         let object = o.try_borrow_mut().ok()?;
         let shape = object.shape();
         if !object.extensible()
@@ -938,21 +961,6 @@ impl Array {
             || shape.prototype_ptr() != Some(expected_array_proto.cell_ptr())
             || shape.elements_kind() == ElementsKind::Dictionary
         {
-            return None;
-        }
-        let object_prototype = expected_array_proto.try_borrow().ok()?.prototype()?;
-        if !JsObject::equals(
-            &object_prototype,
-            &intrinsics.constructors().object().prototype(),
-        ) || object_prototype.try_borrow().ok()?.prototype().is_some()
-        {
-            return None;
-        }
-        let no_elements = |obj: &JsObject| {
-            obj.try_borrow()
-                .is_ok_and(|obj| obj.properties().indexed_properties_is_empty())
-        };
-        if !no_elements(&expected_array_proto) || !no_elements(&object_prototype) {
             return None;
         }
         Some((object, o.array_length()))
@@ -1321,6 +1329,7 @@ impl Array {
 
         // Fast path for packed arrays with writable length: shift elements left in place.
         if o.is_array()
+            && !o.is_prototype_or_watched()
             && let Ok(len_u32) = u32::try_from(len)
             && let Some(first) = o
                 .borrow_mut()
@@ -3693,7 +3702,7 @@ fn array_exotic_set(
             }
             ordinary_set(obj, key, value, receiver, context)
         }
-        PropertyKey::Index(index) if is_self_receiver => {
+        PropertyKey::Index(index) if is_self_receiver && !obj.is_prototype_or_watched() => {
             if obj.borrow_mut().properties_mut().set_dense_existing_in(
                 index.get(),
                 &value,

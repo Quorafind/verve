@@ -24,10 +24,12 @@ use rustc_hash::FxHashMap;
 
 use crate::JsString;
 use crate::object::cell::{
-    ARRAY_INOBJECT_START_WORDS, ARRAY_OBJECT_CELL_KIND, DictProperties,
-    NATIVE_INOBJECT_START_WORDS, NATIVE_OBJECT_CELL_KIND, ORDINARY_INOBJECT_SLOTS,
-    ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND, cell_header,
+    ARRAY_INOBJECT_START_WORDS, ARRAY_OBJECT_CELL_KIND, NATIVE_INOBJECT_START_WORDS,
+    NATIVE_OBJECT_CELL_KIND, ORDINARY_INOBJECT_SLOTS, ORDINARY_INOBJECT_START_WORDS,
+    ORDINARY_OBJECT_CELL_KIND, cell_header,
 };
+use crate::object::dictionary::NameDictionary;
+use crate::object::prototype::ensure_prototype_object;
 use crate::object::{JsPrototype, cell_to_js_object};
 use crate::property::PropertyKey;
 
@@ -39,6 +41,8 @@ const INITIAL_SLACK_COUNT: u8 = 7;
 /// Maximum shared transition depth or property count before switching an object to dictionary mode.
 pub(crate) const TRANSITION_COUNT_MAX: u16 = 1024;
 pub(crate) const SHARED_PROPERTY_LIMIT: u32 = 1020;
+/// Maximum outgoing property branches from a single shared shape before switching to dictionary mode.
+pub(crate) const MAX_SHAPE_BRANCHES: usize = 64;
 
 static NEXT_SHAPE_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -433,6 +437,17 @@ impl TransitionsData {
             .get_or_insert_with(Box::default)
             .insert(proto, target);
     }
+
+    fn live_property_branch_count(&self) -> usize {
+        let mut inner = self.0.borrow_mut();
+        let Some(props) = inner.properties.as_mut() else {
+            return 0;
+        };
+        if props.map.len() >= MAX_SHAPE_BRANCHES {
+            props.map.retain(|_, v| v.get().is_some());
+        }
+        props.map.len()
+    }
 }
 
 /// RAII temporary global root keeping a [`CellPtr`] live and relocated across heap allocations.
@@ -467,10 +482,12 @@ pub(crate) struct ShapeCell {
     pub(crate) instance_kind: &'static CellKind,
     pub(crate) prototype: Cell<RawValue>,
     pub(crate) parent: Cell<RawValue>,
-    /// Shared shape: `ManagedCell<DescriptorArrayData>`.
-    /// Dictionary shape: mirrors `ObjectHeader::slots` (`ManagedCell<DictProperties>` or `NULL`).
+    /// Shared/prototype fast shape: `ManagedCell<DescriptorArrayData>`.
+    /// Dictionary shape: mirrors `ObjectHeader::slots` (`NameDictionaryCell` or `NULL`).
     pub(crate) descriptors: Cell<RawValue>,
     pub(crate) transitions: Cell<RawValue>,
+    /// `ManagedCell<ProtoInfo>` for `PROTOTYPE_SHAPE` or `WATCHED` shapes (`NULL` otherwise).
+    pub(crate) proto_info: Cell<RawValue>,
     pub(crate) flags: Cell<ShapeFlags>,
     pub(crate) property_count: Cell<u32>,
     pub(crate) id: u32,
@@ -503,6 +520,7 @@ fn trace_shape_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
     visitor.visit_raw_value_slot(raw_value_slot_ref(&shape.parent));
     visitor.visit_raw_value_slot(raw_value_slot_ref(&shape.descriptors));
     visitor.visit_raw_value_slot(raw_value_slot_ref(&shape.transitions));
+    visitor.visit_raw_value_slot(raw_value_slot_ref(&shape.proto_info));
 }
 
 static SHAPE_CELL_KIND: CellKind = CellKind {
@@ -559,6 +577,9 @@ impl ShapeCell {
         heap: &mut Heap,
     ) -> CellPtr {
         let proto_root = prototype.map(TempRoot::new);
+        if let Some(ref p) = proto_root {
+            let _ = ensure_prototype_object(p.cell_ptr(), heap);
+        }
         let desc_root = TempRoot::new(DescriptorArrayData::alloc_in(Vec::new(), heap));
         let instance_words = inobject_start
             .checked_add(inobject_capacity)
@@ -574,6 +595,7 @@ impl ShapeCell {
                 parent: Cell::new(RawValue::NULL),
                 descriptors: Cell::new(raw_from_opt_cell(Some(desc_root.cell_ptr()))),
                 transitions: Cell::new(RawValue::NULL),
+                proto_info: Cell::new(RawValue::NULL),
                 flags: Cell::new(ShapeFlags::STABLE),
                 property_count: Cell::new(0),
                 id: NEXT_SHAPE_ID.fetch_add(1, Ordering::Relaxed),
@@ -588,7 +610,8 @@ impl ShapeCell {
         )
     }
 
-    /// Allocates a fresh unique dictionary-mode [`ShapeCell`] (`ShapeFlags::DICTIONARY`).
+    /// Allocates a fresh unique dictionary-mode [`ShapeCell`] (`ShapeFlags::DICTIONARY`),
+    /// optionally carrying inherited `PROTOTYPE_SHAPE`/`WATCHED` flags and `proto_info`.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn unique_in(
@@ -600,10 +623,16 @@ impl ShapeCell {
         prototype: Option<CellPtr>,
         dict_cell: Option<CellPtr>,
         property_count: u32,
+        extra_flags: ShapeFlags,
+        proto_info: Option<CellPtr>,
         heap: &mut Heap,
     ) -> CellPtr {
         let proto_root = prototype.map(TempRoot::new);
         let dict_root = dict_cell.map(TempRoot::new);
+        let info_root = proto_info.map(TempRoot::new);
+        if let Some(ref p) = proto_root {
+            let _ = ensure_prototype_object(p.cell_ptr(), heap);
+        }
         let instance_words = inobject_start
             .checked_add(inobject_capacity)
             .expect("ShapeCell instance_words overflow");
@@ -620,7 +649,10 @@ impl ShapeCell {
                     dict_root.as_ref().map(TempRoot::cell_ptr),
                 )),
                 transitions: Cell::new(RawValue::NULL),
-                flags: Cell::new(ShapeFlags::DICTIONARY),
+                proto_info: Cell::new(raw_from_opt_cell(
+                    info_root.as_ref().map(TempRoot::cell_ptr),
+                )),
+                flags: Cell::new(ShapeFlags::DICTIONARY.union(extra_flags)),
                 property_count: Cell::new(property_count),
                 id: NEXT_SHAPE_ID.fetch_add(1, Ordering::Relaxed),
                 inobject_start,
@@ -645,6 +677,8 @@ impl ShapeCell {
             prototype,
             None,
             0,
+            ShapeFlags::EMPTY,
+            None,
             heap,
         )
     }
@@ -660,6 +694,8 @@ impl ShapeCell {
             prototype,
             None,
             0,
+            ShapeFlags::EMPTY,
+            None,
             heap,
         )
     }
@@ -675,6 +711,8 @@ impl ShapeCell {
             prototype,
             None,
             0,
+            ShapeFlags::EMPTY,
+            None,
             heap,
         )
     }
@@ -701,6 +739,50 @@ impl ShapeCell {
         )
     }
 
+    /// Clones a shared fast-mode [`ShapeCell`] into an exclusive non-shared fast-mode shape
+    /// (with a private copy of its descriptor prefix) carrying `extra_flags` and `proto_info`.
+    #[must_use]
+    pub(crate) fn clone_as_exclusive_in(
+        old_shape: CellPtr,
+        extra_flags: ShapeFlags,
+        proto_info: Option<CellPtr>,
+        heap: &mut Heap,
+    ) -> CellPtr {
+        let old_root = TempRoot::new(old_shape);
+        let info_root = proto_info.map(TempRoot::new);
+        // SAFETY: `old_shape` is live under no-GC.
+        let (count, snapshot) = {
+            let old = unsafe { Self::from_cell(old_shape) };
+            let count = old.property_count.get();
+            let snap = old.descriptors_ptr().map_or_else(Vec::new, |ptr| {
+                borrow_descriptors(ptr).snapshot_prefix(count)
+            });
+            (count, snap)
+        };
+        let desc_root = TempRoot::new(DescriptorArrayData::alloc_in(snapshot, heap));
+        let child = Self::alloc_child_shape_in(
+            &old_root,
+            Some(&desc_root),
+            count,
+            None,
+            ProtoOverride::Keep,
+            heap,
+        );
+        // SAFETY: `child` was just allocated; set exclusive metadata before publishing.
+        let c = unsafe { Self::from_cell(child) };
+        c.parent.set(RawValue::NULL);
+        c.flags.set(
+            c.flags
+                .get()
+                .difference(ShapeFlags::STABLE)
+                .union(extra_flags),
+        );
+        c.proto_info.set(raw_from_opt_cell(
+            info_root.as_ref().map(TempRoot::cell_ptr),
+        ));
+        child
+    }
+
     #[must_use]
     fn clone_as_new_dictionary_with_kind_in(
         old_shape: CellPtr,
@@ -713,8 +795,12 @@ impl ShapeCell {
         let old_root = TempRoot::new(old_shape);
         let dict_root = dict_cell.map(TempRoot::new);
         // SAFETY: `old_shape` is live.
-        let (kind, itype, ekind, start, cap, proto_raw) = {
+        let (kind, itype, ekind, start, cap, proto_raw, extra_flags, info_ptr) = {
             let old = unsafe { Self::from_cell(old_shape) };
+            let keep_flags = ShapeFlags::from_bits_retain(
+                old.flags.get().bits()
+                    & (ShapeFlags::PROTOTYPE_SHAPE.bits() | ShapeFlags::WATCHED.bits()),
+            );
             (
                 old.instance_kind,
                 old.instance_type,
@@ -722,6 +808,8 @@ impl ShapeCell {
                 old.inobject_start,
                 old.inobject_capacity.get(),
                 old.prototype.get(),
+                keep_flags,
+                old.proto_info_ptr(),
             )
         };
         let proto = match override_proto {
@@ -737,6 +825,8 @@ impl ShapeCell {
             proto,
             dict_root.as_ref().map(TempRoot::cell_ptr),
             property_count,
+            extra_flags,
+            info_ptr,
             heap,
         );
         // SAFETY: `old_root` keeps the previous `ShapeCell` live after allocation.
@@ -757,6 +847,79 @@ impl ShapeCell {
     #[must_use]
     pub(crate) fn is_shared(&self) -> bool {
         !self.is_dictionary()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_prototype_shape(&self) -> bool {
+        self.flags.get().contains(ShapeFlags::PROTOTYPE_SHAPE)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_watched(&self) -> bool {
+        self.flags.get().contains(ShapeFlags::WATCHED)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_prototype_or_watched(&self) -> bool {
+        const MASK: u32 = ShapeFlags::PROTOTYPE_SHAPE.bits() | ShapeFlags::WATCHED.bits();
+        (self.flags.get().bits() & MASK) != 0
+    }
+
+    /// Returns `true` when this shape is owned exclusively by a single object (never cached in
+    /// shared transition trees).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_exclusive(&self) -> bool {
+        const MASK: u32 = ShapeFlags::DICTIONARY.bits()
+            | ShapeFlags::PROTOTYPE_SHAPE.bits()
+            | ShapeFlags::WATCHED.bits();
+        (self.flags.get().bits() & MASK) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn parent_ptr(&self) -> Option<CellPtr> {
+        cell_ptr_from_raw_value(self.parent.get())
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn proto_info_ptr(&self) -> Option<CellPtr> {
+        cell_ptr_from_raw_value(self.proto_info.get())
+    }
+
+    #[inline]
+    pub(crate) fn set_proto_info(&self, owner: CellPtr, raw: RawValue) {
+        debug_assert_eq!(ptr::from_ref(self) as usize, owner.addr());
+        self.proto_info.set(raw);
+        if raw.is_object() {
+            mark_dirty_cell(owner);
+        }
+    }
+
+    pub(crate) fn exceeds_branch_limit(
+        &self,
+        is_add: bool,
+        key: &PropertyKey,
+        attributes: SlotAttributes,
+    ) -> bool {
+        if self.is_exclusive() {
+            return false;
+        }
+        let Some(ptr) = cell_ptr_from_raw_value(self.transitions.get()) else {
+            return false;
+        };
+        let trans = borrow_transitions(ptr);
+        let tkey = if is_add {
+            TransitionKey::AddProperty(key.clone(), attributes)
+        } else {
+            TransitionKey::ChangeAttributes(key.clone(), attributes)
+        };
+        trans.lookup_property(&tkey).is_none()
+            && trans.live_property_branch_count() >= MAX_SHAPE_BRANCHES
     }
 
     #[inline]
@@ -833,7 +996,7 @@ impl ShapeCell {
     #[must_use]
     pub(crate) fn lookup_slot(&self, key: &PropertyKey) -> Option<Slot> {
         if self.is_dictionary() {
-            return DictProperties::lookup(self.descriptors_ptr()?, key);
+            return NameDictionary::from_cell(self.descriptors_ptr()?).lookup(key);
         }
         let details = self.lookup(key)?;
         Some(Slot {
@@ -847,7 +1010,7 @@ impl ShapeCell {
         if self.is_dictionary() {
             return self
                 .descriptors_ptr()
-                .map_or_else(Vec::new, DictProperties::keys);
+                .map_or_else(Vec::new, |ptr| NameDictionary::from_cell(ptr).keys());
         }
         let count = self.property_count.get();
         if count == 0 {
@@ -860,7 +1023,7 @@ impl ShapeCell {
     pub(crate) fn collect_enumerable_string_keys(&self, out: &mut Vec<JsString>) {
         if self.is_dictionary() {
             if let Some(dict) = self.descriptors_ptr() {
-                DictProperties::collect_enumerable_string_keys(dict, out);
+                NameDictionary::from_cell(dict).collect_enumerable_string_keys(out);
             }
             return;
         }
@@ -878,7 +1041,7 @@ impl ShapeCell {
         if self.is_dictionary() {
             return self
                 .descriptors_ptr()
-                .is_some_and(DictProperties::has_enumerable_string_key);
+                .is_some_and(|ptr| NameDictionary::from_cell(ptr).has_enumerable_string_key());
         }
         let count = self.property_count.get();
         if count == 0 {
@@ -906,7 +1069,8 @@ impl ShapeCell {
         let trans_key = TransitionKey::AddProperty(key.clone(), attributes);
         // SAFETY: `shape` is a live `ShapeCell` and no GC occurs during lookup.
         let p = unsafe { Self::from_cell(shape) };
-        if let Some(hit) = p.lookup_property_transition(&trans_key) {
+        let exclusive = p.is_exclusive();
+        if !exclusive && let Some(hit) = p.lookup_property_transition(&trans_key) {
             return hit;
         }
         let count = p.property_count.get();
@@ -954,7 +1118,8 @@ impl ShapeCell {
         let trans_key = TransitionKey::ChangeAttributes(key.clone(), attributes);
         // SAFETY: `shape` is a live `ShapeCell` and no GC occurs during lookup.
         let p = unsafe { Self::from_cell(shape) };
-        if let Some(hit) = p.lookup_property_transition(&trans_key) {
+        let exclusive = p.is_exclusive();
+        if !exclusive && let Some(hit) = p.lookup_property_transition(&trans_key) {
             return hit;
         }
         let count = p.property_count.get();
@@ -984,32 +1149,42 @@ impl ShapeCell {
         prototype: Option<CellPtr>,
         heap: &mut Heap,
     ) -> CellPtr {
-        // SAFETY: `shape` is a live `ShapeCell` and no GC occurs during lookup.
-        let p = unsafe { Self::from_cell(shape) };
+        let parent_root = TempRoot::new(shape);
+        let proto_root = prototype.map(TempRoot::new);
+        if let Some(ref p) = proto_root {
+            let _ = ensure_prototype_object(p.cell_ptr(), heap);
+        }
+        let live_shape = parent_root.cell_ptr();
+        let live_proto = proto_root.as_ref().map(TempRoot::cell_ptr);
+        // SAFETY: `live_shape` is rooted by `parent_root` and no GC occurs during lookup.
+        let p = unsafe { Self::from_cell(live_shape) };
         if p.is_dictionary() {
             let dict = p.descriptors_ptr();
             let count = p.property_count.get();
             return Self::clone_as_new_dictionary_in(
-                shape,
-                ProtoOverride::Set(prototype),
+                live_shape,
+                ProtoOverride::Set(live_proto),
                 dict,
                 count,
                 heap,
             );
         }
-        if let Some(hit) = p.lookup_prototype_transition_raw(prototype) {
+        let exclusive = p.is_exclusive();
+        if !exclusive && let Some(hit) = p.lookup_prototype_transition_raw(live_proto) {
             return hit;
         }
-        let parent_root = TempRoot::new(shape);
-        let proto_root = prototype.map(TempRoot::new);
+        let count = p.property_count.get();
         let child = Self::alloc_child_shape_in(
             &parent_root,
             None,
-            p.property_count.get(),
+            count,
             None,
-            ProtoOverride::Set(proto_root.as_ref().map(TempRoot::cell_ptr)),
+            ProtoOverride::Set(live_proto),
             heap,
         );
+        if exclusive {
+            return child;
+        }
         let child_root = TempRoot::new(child);
         Self::record_prototype_transition(
             &parent_root,
@@ -1043,8 +1218,9 @@ impl ShapeCell {
                 heap,
             );
         }
+        let exclusive = p.is_exclusive();
         let trans_key = TransitionKey::ElementsKind(elements_kind);
-        if let Some(hit) = p.lookup_property_transition(&trans_key) {
+        if !exclusive && let Some(hit) = p.lookup_property_transition(&trans_key) {
             return hit;
         }
         let count = p.property_count.get();
@@ -1078,6 +1254,11 @@ impl ShapeCell {
             ProtoOverride::Keep => p.prototype.get(),
             ProtoOverride::Set(proto) => raw_from_opt_cell(proto),
         };
+        let next_flags = if p.is_exclusive() {
+            p.flags.get().difference(ShapeFlags::STABLE)
+        } else {
+            p.flags.get().union(ShapeFlags::STABLE)
+        };
         heap.alloc_fixed(
             &SHAPE_CELL_SHAPE,
             Self {
@@ -1087,7 +1268,8 @@ impl ShapeCell {
                 parent: Cell::new(raw_from_opt_cell(Some(parent_ptr))),
                 descriptors: Cell::new(desc_raw),
                 transitions: Cell::new(RawValue::NULL),
-                flags: Cell::new(p.flags.get().union(ShapeFlags::STABLE)),
+                proto_info: Cell::new(p.proto_info.get()),
+                flags: Cell::new(next_flags),
                 property_count: Cell::new(property_count),
                 id: NEXT_SHAPE_ID.fetch_add(1, Ordering::Relaxed),
                 inobject_start: p.inobject_start,
@@ -1117,6 +1299,10 @@ impl ShapeCell {
             ProtoOverride::Keep,
             heap,
         );
+        // SAFETY: `parent_root` keeps the parent `ShapeCell` live.
+        if unsafe { Self::from_cell(parent_root.cell_ptr()) }.is_exclusive() {
+            return child;
+        }
         let child_root = TempRoot::new(child);
         let trans_cell = Self::ensure_transitions_in(parent_root, heap);
         borrow_transitions(trans_cell).insert_property(trans_key, child_root.cell_ptr());

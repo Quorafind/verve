@@ -215,6 +215,36 @@ impl ObjectHeader {
 
     #[inline]
     #[must_use]
+    pub(crate) fn is_prototype(&self) -> bool {
+        self.flags().contains(ObjectFlags::IS_PROTOTYPE)
+    }
+
+    #[inline]
+    pub(crate) fn set_is_prototype(&self) {
+        self.set_flags(self.flags().union(ObjectFlags::IS_PROTOTYPE));
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_watched(&self) -> bool {
+        self.flags().contains(ObjectFlags::WATCHED)
+    }
+
+    #[inline]
+    pub(crate) fn set_watched(&self) {
+        self.set_flags(self.flags().union(ObjectFlags::WATCHED));
+    }
+
+    /// Single bit-test fast guard rejecting objects that are either prototypes or protector-watched.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_prototype_or_watched(&self) -> bool {
+        const MASK: u32 = ObjectFlags::IS_PROTOTYPE.bits() | ObjectFlags::WATCHED.bits();
+        (self.flags.get() & MASK) != 0
+    }
+
+    #[inline]
+    #[must_use]
     pub(crate) fn has_private_elements(&self) -> bool {
         self.flags().contains(ObjectFlags::HAS_PRIVATE_ELEMENTS)
     }

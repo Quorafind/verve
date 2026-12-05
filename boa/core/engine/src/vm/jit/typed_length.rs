@@ -6,7 +6,7 @@
 
 use super::layout::SiteCache;
 use crate::{
-    JsObject, JsValue,
+    Context, JsObject, JsValue,
     builtins::typed_array::object::{typed_array_length_guard, typed_array_length_read},
 };
 
@@ -17,8 +17,12 @@ impl SiteCache {
     /// Returns the `length` of `object` when it is a typed array with the intrinsic getter.
     #[inline]
     #[allow(clippy::unused_self)]
-    pub(crate) fn typed_array_length(&self, object: &JsObject) -> Option<JsValue> {
-        if typed_array_length_guard(object) {
+    pub(crate) fn typed_array_length(
+        &self,
+        object: &JsObject,
+        context: &Context,
+    ) -> Option<JsValue> {
+        if typed_array_length_guard(object, context) {
             typed_array_length_read(object)
         } else {
             None

@@ -86,6 +86,12 @@ impl<'a> ShapeView<'a> {
 
     #[inline]
     #[must_use]
+    pub(crate) fn is_prototype_or_watched(self) -> bool {
+        self.shape_cell().is_prototype_or_watched()
+    }
+
+    #[inline]
+    #[must_use]
     #[allow(dead_code)]
     pub(crate) fn is_ordinary_kind(self) -> bool {
         self.shape_cell().is_ordinary_kind()
@@ -114,14 +120,6 @@ impl<'a> ShapeView<'a> {
     #[must_use]
     pub(crate) fn prototype_ptr(self) -> Option<CellPtr> {
         self.shape_cell().prototype_ptr()
-    }
-
-    /// Returns the prototype cell pointer only for a shared shape (whose prototype never mutates).
-    #[inline]
-    #[must_use]
-    pub(crate) fn shared_prototype_ptr(self) -> Option<CellPtr> {
-        let cell = self.shape_cell();
-        cell.is_shared().then(|| cell.prototype_ptr())?
     }
 
     #[inline]
@@ -528,12 +526,6 @@ impl WeakShape {
     #[inline]
     #[must_use]
     pub(crate) fn points_to(&self, shape: ShapeView<'_>) -> bool {
-        self.0.get() == Some(shape.cell_ptr())
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn points_to_shape(&self, shape: &Shape) -> bool {
         self.0.get() == Some(shape.cell_ptr())
     }
 

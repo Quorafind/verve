@@ -98,11 +98,4 @@ impl Slot {
     pub(crate) const fn in_prototype(self) -> bool {
         self.attributes.in_prototype()
     }
-
-    #[inline]
-    pub(crate) fn set_not_cacheable_if_already_prototype(&mut self) {
-        self.attributes |= SlotAttributes::from_bits_retain(
-            (self.attributes.bits() & SlotAttributes::PROTOTYPE.bits()) << 2,
-        );
-    }
 }

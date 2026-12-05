@@ -56,6 +56,7 @@ impl PushValueToArray {
 
         // Fast path: push directly to dense `ElementsCell` and advance inline `length`.
         if o.is_array()
+            && !o.is_prototype_or_watched()
             && o.borrow_mut()
                 .properties_mut()
                 .push_dense_array_in(&value, &mut context.heap)
@@ -92,6 +93,7 @@ impl PushElisionToArray {
         let array = context.vm.get_register(array.into()).clone();
         let o = array.as_object().js_expect("should always be an object")?;
         if o.is_array()
+            && !o.is_prototype_or_watched()
             && o.borrow_mut()
                 .properties_mut()
                 .push_elision_in(&mut context.heap)

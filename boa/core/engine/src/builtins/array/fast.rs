@@ -8,11 +8,11 @@ use boa_jit_abi::ElementsKind;
 use crate::{
     Context, JsObject, JsValue,
     builtins::function::arguments::UnmappedArguments,
-    native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
-        CONSTRUCTOR, ObjectGuard, PropertiesView,
+        ObjectGuard, PropertiesView,
         elements::{Elements, join_elements_kind, merge_dense_kinds, value_to_element_traced},
         internal_methods::ORDINARY_INTERNAL_METHODS,
+        protectors::ProtectorKind,
     },
     property::PropertyKey,
     symbol::JsSymbol,
@@ -20,77 +20,23 @@ use crate::{
 
 use super::Array;
 
-/// Whether `get` is the intrinsic getter of `%Array%[@@species]`.
-fn is_intrinsic_species_getter(get: &JsValue) -> bool {
-    let Some(function) = get.as_object() else {
-        return false;
-    };
-    let Some(native) = function.try_downcast_ref::<NativeFunctionObject>() else {
-        return false;
-    };
-    let Some(pointer) = native.f.as_fn_ptr() else {
-        return false;
-    };
-    let intrinsic: NativeFunctionPointer = Array::get_species;
-    pointer as usize == intrinsic as usize
-}
-
-/// Whether an object holds no own indexed elements.
-fn has_no_indexed_elements(object: &JsObject) -> bool {
-    object
-        .try_borrow()
-        .is_ok_and(|obj| obj.properties().indexed_properties_is_empty())
-}
-
-/// Checks that `Array.prototype` -> `Object.prototype` -> `null` is intact with no indexed
-/// elements on either prototype.
-fn clean_array_prototype_chain(context: &Context) -> Option<(JsObject, JsObject)> {
-    let intrinsics = context.intrinsics();
-    let array_prototype = intrinsics.constructors().array().prototype();
-    let object_prototype = intrinsics.constructors().object().prototype();
-    let proto_of_array = array_prototype.try_borrow().ok()?.prototype()?;
-    if !JsObject::equals(&proto_of_array, &object_prototype)
-        || object_prototype.try_borrow().ok()?.prototype().is_some()
-    {
-        return None;
-    }
-    if !has_no_indexed_elements(&array_prototype) || !has_no_indexed_elements(&object_prototype) {
-        return None;
-    }
-    Some((array_prototype, object_prototype))
-}
-
 /// Checks that `ArraySpeciesCreate(O, len)` for a default-shaped `Array` of the current realm is
-/// observably equivalent to creating a fresh `%Array%` with no user-visible lookups or getters.
-fn array_species_is_default(context: &Context) -> Option<(JsObject, JsObject)> {
-    let (array_prototype, object_prototype) = clean_array_prototype_chain(context)?;
-    let array_ctor = context.intrinsics().constructors().array().constructor();
-    let ctor_key = PropertyKey::from(CONSTRUCTOR);
-    let ctor_ok = array_prototype
-        .try_borrow()
-        .ok()?
-        .properties()
-        .get(&ctor_key)
-        .and_then(|desc| desc.value().and_then(JsValue::as_object))
-        .is_some_and(|ctor| JsObject::equals(&ctor, &array_ctor));
-    if !ctor_ok {
-        return None;
-    }
-    let species_key = PropertyKey::from(JsSymbol::species());
-    let species_ok = array_ctor
-        .try_borrow()
-        .ok()?
-        .properties()
-        .get(&species_key)
-        .and_then(|desc| desc.get().cloned())
-        .is_some_and(|getter| is_intrinsic_species_getter(&getter));
-    species_ok.then_some((array_prototype, object_prototype))
+/// observably equivalent to creating a fresh `%Array%` via O(1) protector reads.
+#[inline]
+fn array_species_is_default(context: &Context) -> bool {
+    let p = context.protectors();
+    p.is_intact(ProtectorKind::NoElements) && p.is_intact(ProtectorKind::ArraySpecies)
 }
 
 /// Checks that `concat` on default-shaped arrays and plain objects will not observe a custom
 /// `constructor`, `@@species`, or prototype `@@isConcatSpreadable`.
 fn concat_realm_clean(context: &Context) -> Option<JsObject> {
-    let (array_prototype, object_prototype) = array_species_is_default(context)?;
+    if !array_species_is_default(context) {
+        return None;
+    }
+    let intrinsics = context.intrinsics();
+    let array_prototype = intrinsics.constructors().array().prototype();
+    let object_prototype = intrinsics.constructors().object().prototype();
     let spread_key = PropertyKey::from(JsSymbol::is_concat_spreadable());
     if array_prototype
         .try_borrow()
@@ -217,8 +163,11 @@ impl Array {
         o: &'a JsObject,
         context: &Context,
     ) -> Option<(ObjectGuard<'a>, usize)> {
+        if !context.protectors().is_intact(ProtectorKind::NoElements) {
+            return None;
+        }
         if o.is_array() {
-            let (array_proto, _) = clean_array_prototype_chain(context)?;
+            let array_proto = context.intrinsics().constructors().array().prototype();
             return dense_array_ref(o, array_proto.cell_ptr());
         }
         if o.is::<UnmappedArguments>() {
@@ -254,12 +203,6 @@ impl Array {
                 if elems.capacity() < len || !elems.has_element(len - 1) {
                     return None;
                 }
-            }
-            let object_prototype = context.intrinsics().constructors().object().prototype();
-            if object_prototype.try_borrow().ok()?.prototype().is_some()
-                || !has_no_indexed_elements(&object_prototype)
-            {
-                return None;
             }
             return Some((obj, len as usize));
         }
@@ -365,8 +308,8 @@ impl Array {
         context: &mut Context,
     ) -> Option<JsObject> {
         let (borrowed, elements) = Self::plain_dense_array_like(o, context)?;
-        if o.is_array() {
-            array_species_is_default(context)?;
+        if o.is_array() && !array_species_is_default(context) {
+            return None;
         }
         let from = u32::try_from(start).ok()?;
         let to = u32::try_from(end).ok()?;
