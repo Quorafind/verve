@@ -16,21 +16,37 @@ use boa_mir::{
 };
 use rustc_hash::FxHashMap;
 
+use crate::Context;
 use crate::vm::CodeBlock;
-use crate::vm::feedback::FeedbackVector;
 use crate::vm::opcode::{Address, Bytecode, IndexOperand, Instruction, RegisterOperand};
+
+use super::emit_mem::{ENV_PARAM_IDX, HeapConstPool, OptSnapshot, THIS_PARAM_IDX};
 
 /// Maximum virtual register count compiled by T2 to keep SSA block-parameter overhead tiny.
 const MAX_T2_REGISTERS: u32 = 64;
 /// Maximum bytecode length compiled by T2.
 const MAX_T2_BYTECODE_LEN: usize = 4096;
-/// Maximum argument index copied into the stack argument buffer for T2 calls.
-pub(crate) const MAX_T2_ARGS: u32 = 16;
+/// Maximum formal argument index copied into the stack argument buffer for T2 calls (`0..14`).
+pub(crate) const MAX_T2_ARGS: u32 = 14;
+
+/// Reason why MIR construction declined a function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildFailure {
+    /// Function uses unsupported opcodes/features; permanently stay on T1.
+    Unsupported,
+    /// At least one IC or call feedback slot is still uninitialized; retry after T1 collects data.
+    NeedsFeedback,
+}
 
 /// Output of bytecode-to-MIR graph construction prior to optimization and lowering.
 pub(crate) struct BuiltMir {
     pub(crate) func: Func,
     pub(crate) max_arg_count: u32,
+    pub(crate) uses_this: bool,
+    pub(crate) uses_env_chain: bool,
+    pub(crate) env_stack_idx: Option<u32>,
+    pub(crate) global_env_len: Option<usize>,
+    pub(crate) consts: HeapConstPool,
 }
 
 #[derive(Clone, Copy)]
@@ -108,7 +124,7 @@ const fn as_bit_op(instr: &Instruction) -> Option<(BitOp, BinOperands)> {
 }
 
 const fn as_cmp_op(instr: &Instruction) -> Option<(RelCmp, BinOperands)> {
-    match_bin4!(instr, LessThan => RelCmp::Lt, LessThanOrEq => RelCmp::Le, GreaterThan => RelCmp::Gt, GreaterThanOrEq => RelCmp::Ge, StrictEq => RelCmp::StrictEq, StrictNotEq => RelCmp::StrictNe)
+    match_bin4!(instr, LessThan => RelCmp::Lt, LessThanOrEq => RelCmp::Le, GreaterThan => RelCmp::Gt, GreaterThanOrEq => RelCmp::Ge, StrictEq => RelCmp::StrictEq, StrictNotEq => RelCmp::StrictNe, Eq => RelCmp::StrictEq, NotEq => RelCmp::StrictNe)
 }
 
 type FusedJump = (
@@ -138,47 +154,43 @@ struct DecodedInst {
 }
 
 /// Attempts to build a verified MIR [`Func`] from `code` and optional live `fb_cell`.
-///
-/// Returns `None` if the function uses opcodes outside the T2 fast subset (leaving execution on T1).
 pub(crate) fn build_mir_from_bytecode(
+    context: &Context,
     code: &CodeBlock,
     fb_cell: Option<CellPtr>,
-) -> Option<BuiltMir> {
+) -> Result<BuiltMir, BuildFailure> {
     let bytes = &code.bytecode.bytes;
     if bytes.is_empty()
         || bytes.len() > MAX_T2_BYTECODE_LEN
         || code.register_count > MAX_T2_REGISTERS
         || !code.handlers.is_empty()
     {
-        return None;
+        return Err(BuildFailure::Unsupported);
     }
 
-    let (decoded, leaders, max_arg_count) = scan_and_validate(bytes)?;
-    let fb_bits = snapshot_feedback_bits(fb_cell);
+    let (decoded, leaders, max_arg_count, pure_for_self_call) =
+        scan_and_validate(bytes).ok_or(BuildFailure::Unsupported)?;
+    let snap = OptSnapshot::capture(context, code, fb_cell);
     let mut ctx = GraphCtx::new(
         code.register_count as usize,
         max_arg_count,
-        fb_bits,
+        pure_for_self_call,
+        snap,
         &leaders,
     );
     ctx.emit_blocks(&decoded, &leaders)?;
-    Some(BuiltMir {
+    Ok(BuiltMir {
         func: ctx.b.finish(),
         max_arg_count,
+        uses_this: ctx.uses_this,
+        uses_env_chain: ctx.uses_env_chain,
+        env_stack_idx: ctx.env_stack_idx,
+        global_env_len: ctx.global_env_len,
+        consts: ctx.consts,
     })
 }
 
-fn snapshot_feedback_bits(fb_cell: Option<CellPtr>) -> Vec<u8> {
-    let Some(fb) = fb_cell else {
-        return Vec::new();
-    };
-    FeedbackVector::slots(fb)
-        .iter()
-        .map(|s| s.bits.get())
-        .collect()
-}
-
-fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u32>, u32)> {
+fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u32>, u32, bool)> {
     let bc = Bytecode {
         bytes: bytes.to_vec().into_boxed_slice(),
     };
@@ -186,6 +198,7 @@ fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u32>, u32)> 
     let mut leader_set = BTreeSet::new();
     leader_set.insert(0u32);
     let mut max_args = 0u32;
+    let mut pure_for_self_call = true;
 
     let mut pc = 0usize;
     while pc < bytes.len() {
@@ -194,6 +207,14 @@ fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u32>, u32)> 
         let next_u32 = u32::try_from(next_pc).ok()?;
         if !is_supported_instr(&instr) {
             return None;
+        }
+        if matches!(
+            instr,
+            Instruction::SetPropertyByName { .. }
+                | Instruction::SetPropertyByValue { .. }
+                | Instruction::This { .. }
+        ) {
+            pure_for_self_call = false;
         }
         if let Instruction::GetArgument { index, .. } = instr {
             let idx = u32::from(index);
@@ -219,7 +240,7 @@ fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u32>, u32)> 
     }
 
     let leaders: Vec<u32> = leader_set.into_iter().collect();
-    Some((decoded, leaders, max_args))
+    Some((decoded, leaders, max_args, pure_for_self_call))
 }
 
 const fn is_supported_instr(instr: &Instruction) -> bool {
@@ -242,6 +263,15 @@ const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::StoreFloat { .. }
                 | Instruction::StoreDouble { .. }
                 | Instruction::GetArgument { .. }
+                | Instruction::This { .. }
+                | Instruction::GetName { .. }
+                | Instruction::GetNameGlobal { .. }
+                | Instruction::GetPropertyByName { .. }
+                | Instruction::GetLengthProperty { .. }
+                | Instruction::SetPropertyByName { .. }
+                | Instruction::GetPropertyByValue { .. }
+                | Instruction::SetPropertyByValue { .. }
+                | Instruction::CallReg { .. }
                 | Instruction::SetAccumulator { .. }
                 | Instruction::SetRegisterFromAccumulator { .. }
                 | Instruction::PushFromRegister { .. }
@@ -260,6 +290,7 @@ const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::JumpIfFalse { .. }
                 | Instruction::JumpIfNotUndefined { .. }
                 | Instruction::JumpIfNullOrUndefined { .. }
+                | Instruction::JumpIfNotEqual { .. }
                 | Instruction::LogicalAnd { .. }
                 | Instruction::LogicalOr { .. }
                 | Instruction::Coalesce { .. }
@@ -274,6 +305,7 @@ fn branch_target(instr: &Instruction) -> Option<u32> {
         | Instruction::JumpIfFalse { address, .. }
         | Instruction::JumpIfNotUndefined { address, .. }
         | Instruction::JumpIfNullOrUndefined { address, .. }
+        | Instruction::JumpIfNotEqual { address, .. }
         | Instruction::LogicalAnd { address, .. }
         | Instruction::LogicalOr { address, .. }
         | Instruction::Coalesce { address, .. }
@@ -285,24 +317,41 @@ fn branch_target(instr: &Instruction) -> Option<u32> {
     }
 }
 
-struct GraphCtx {
-    b: FuncBuilder,
-    reg_count: usize,
-    fb_bits: Vec<u8>,
+pub(super) struct GraphCtx {
+    pub(super) b: FuncBuilder,
+    pub(super) reg_count: usize,
+    pub(super) max_arg_count: u32,
+    pub(super) pure_for_self_call: bool,
+    pub(super) uses_this: bool,
+    pub(super) uses_env_chain: bool,
+    pub(super) env_stack_idx: Option<u32>,
+    pub(super) global_env_len: Option<usize>,
+    pub(super) snap: OptSnapshot,
+    pub(super) consts: HeapConstPool,
     pc_to_block: FxHashMap<u32, BlockId>,
     block_params: FxHashMap<BlockId, Vec<ValueId>>,
     /// Current SSA values for virtual registers `0..reg_count` plus accumulator at `reg_count`.
-    state: Vec<ValueId>,
+    pub(super) state: Vec<ValueId>,
     /// Known scalar tags tracked per slot inside a basic block to emit tight guards.
-    state_ty: Vec<TypeSet>,
+    pub(super) state_ty: Vec<TypeSet>,
     /// Cached `Op::Param(i)` emitted in entry block.
     params: Vec<ValueId>,
+    /// Cached `Op::Param(THIS_PARAM_IDX)` emitted in entry block.
+    pub(super) this_param: ValueId,
+    /// Cached `Op::Param(ENV_PARAM_IDX)` emitted in entry block.
+    pub(super) env_param: ValueId,
     /// Intra-block virtual operand stack for `PushFromRegister`/`PopIntoRegister`/`Pop`.
     vstack: Vec<(ValueId, TypeSet)>,
 }
 
 impl GraphCtx {
-    fn new(reg_count: usize, max_arg_count: u32, fb_bits: Vec<u8>, leaders: &[u32]) -> Self {
+    fn new(
+        reg_count: usize,
+        max_arg_count: u32,
+        pure_for_self_call: bool,
+        snap: OptSnapshot,
+        leaders: &[u32],
+    ) -> Self {
         let mut b = FuncBuilder::new();
         let entry_block = b.entry_block();
         let mut pc_to_block = FxHashMap::default();
@@ -325,6 +374,8 @@ impl GraphCtx {
             #[allow(clippy::cast_possible_truncation)]
             params.push(b.emit_val(Op::Param(i as u16), None));
         }
+        let env_param = b.emit_val(Op::Param(ENV_PARAM_IDX), None);
+        let this_param = b.emit_val(Op::Param(THIS_PARAM_IDX), None);
         let undef = b.emit_val(Op::Const(ConstVal::Undefined), None);
         let init_state = vec![undef; slot_count];
         let pc0_bb = pc_to_block[&0];
@@ -336,31 +387,44 @@ impl GraphCtx {
         Self {
             b,
             reg_count,
-            fb_bits,
+            max_arg_count,
+            pure_for_self_call,
+            uses_this: false,
+            uses_env_chain: false,
+            env_stack_idx: None,
+            global_env_len: None,
+            snap,
+            consts: HeapConstPool::default(),
             pc_to_block,
             block_params,
             state: init_state,
             state_ty: vec![TypeSet::ANY_JS; slot_count],
             params,
+            this_param,
+            env_param,
             vstack: Vec::new(),
         }
     }
 
     fn slot_bits(&self, slot: IndexOperand) -> u8 {
-        self.fb_bits.get(usize::from(slot)).copied().unwrap_or(0)
+        self.snap
+            .fb_bits
+            .get(usize::from(slot))
+            .copied()
+            .unwrap_or(0)
     }
 
-    fn reg_val(&self, reg: RegisterOperand) -> ValueId {
+    pub(super) fn reg_val(&self, reg: RegisterOperand) -> ValueId {
         self.state[usize::from(reg)]
     }
 
-    fn set_reg(&mut self, reg: RegisterOperand, val: ValueId, ty: TypeSet) {
+    pub(super) fn set_reg(&mut self, reg: RegisterOperand, val: ValueId, ty: TypeSet) {
         let idx = usize::from(reg);
         self.state[idx] = val;
         self.state_ty[idx] = ty;
     }
 
-    fn frame_state(&mut self, pc: u32) -> Option<FsId> {
+    pub(super) fn frame_state(&mut self, pc: u32) -> Option<FsId> {
         if !self.vstack.is_empty() {
             return None;
         }
@@ -381,7 +445,11 @@ impl GraphCtx {
         self.params.get(usize::from(idx)).copied()
     }
 
-    fn emit_blocks(&mut self, decoded: &[DecodedInst], leaders: &[u32]) -> Option<()> {
+    fn emit_blocks(
+        &mut self,
+        decoded: &[DecodedInst],
+        leaders: &[u32],
+    ) -> Result<(), BuildFailure> {
         let mut idx = 0usize;
         for (li, &leader_pc) in leaders.iter().enumerate() {
             let next_leader = leaders.get(li + 1).copied().unwrap_or(u32::MAX);
@@ -402,7 +470,7 @@ impl GraphCtx {
             }
 
             if !self.vstack.is_empty() {
-                return None;
+                return Err(BuildFailure::Unsupported);
             }
             if !terminated {
                 if let Some(&fallthrough_pc) = leaders.get(li + 1) {
@@ -417,14 +485,14 @@ impl GraphCtx {
                 }
             }
         }
-        Some(())
+        Ok(())
     }
 
-    fn c_val(&mut self, c: ConstVal) -> ValueId {
+    pub(super) fn c_val(&mut self, c: ConstVal) -> ValueId {
         self.b.emit_val(Op::Const(c), None)
     }
 
-    fn c_i32(&mut self, n: i32) -> ValueId {
+    pub(super) fn c_i32(&mut self, n: i32) -> ValueId {
         self.c_val(ConstVal::Int32(n))
     }
 
@@ -432,7 +500,12 @@ impl GraphCtx {
         self.c_val(ConstVal::Float64(x.to_bits()))
     }
 
-    fn emit_instr(&mut self, instr: &Instruction, pc: u32, next_pc: u32) -> Option<bool> {
+    fn emit_instr(
+        &mut self,
+        instr: &Instruction,
+        pc: u32,
+        next_pc: u32,
+    ) -> Result<bool, BuildFailure> {
         match *instr {
             Instruction::Move { dst, src } => {
                 let s = usize::from(src);
@@ -462,9 +535,11 @@ impl GraphCtx {
             Instruction::StoreFloat { dst, value } => self.emit_const_f64(dst, f64::from(value)),
             Instruction::StoreDouble { dst, value } => self.emit_const_f64(dst, value),
             Instruction::GetArgument { index, dst } => {
-                let v = self.param_val(u16::try_from(u32::from(index)).ok()?)?;
+                let idx = u16::try_from(u32::from(index)).map_err(|_| BuildFailure::Unsupported)?;
+                let v = self.param_val(idx).ok_or(BuildFailure::Unsupported)?;
                 self.set_reg(dst, v, TypeSet::ANY_JS);
             }
+            Instruction::This { dst } => self.emit_this_load(dst),
             Instruction::SetAccumulator { src } => {
                 let s = usize::from(src);
                 self.state[self.reg_count] = self.state[s];
@@ -479,35 +554,148 @@ impl GraphCtx {
                 self.vstack.push((self.state[s], self.state_ty[s]));
             }
             Instruction::PopIntoRegister { dst } => {
-                let (v, ty) = self.vstack.pop()?;
+                let (v, ty) = self.vstack.pop().ok_or(BuildFailure::Unsupported)?;
                 self.set_reg(dst, v, ty);
             }
             Instruction::Pop => {
-                let _ = self.vstack.pop()?;
+                let _ = self.vstack.pop().ok_or(BuildFailure::Unsupported)?;
             }
             Instruction::CheckReturn => {}
             Instruction::Return => {
                 if !self.vstack.is_empty() {
-                    return None;
+                    return Err(BuildFailure::Unsupported);
                 }
                 self.b
                     .terminate(Terminator::Return(self.state[self.reg_count]));
-                return Some(true);
+                return Ok(true);
             }
             Instruction::Jump { address } | Instruction::JumpLoop { address } => {
                 if !self.vstack.is_empty() {
-                    return None;
+                    return Err(BuildFailure::Unsupported);
                 }
-                let target = *self.pc_to_block.get(&u32::from(address))?;
+                let target = *self
+                    .pc_to_block
+                    .get(&u32::from(address))
+                    .ok_or(BuildFailure::Unsupported)?;
                 self.b.terminate(Terminator::Jump {
                     target,
                     args: self.state.clone(),
                 });
-                return Some(true);
+                return Ok(true);
             }
-            _ => return self.emit_arith_or_bit(instr, pc, next_pc),
+            _ => return self.emit_mem_or_compute(instr, pc, next_pc),
         }
-        Some(false)
+        Ok(false)
+    }
+
+    fn emit_mem_or_compute(
+        &mut self,
+        instr: &Instruction,
+        pc: u32,
+        next_pc: u32,
+    ) -> Result<bool, BuildFailure> {
+        match *instr {
+            Instruction::GetName { dst, binding_index } => {
+                self.emit_get_name(dst, binding_index, pc)?;
+                Ok(false)
+            }
+            Instruction::GetNameGlobal {
+                dst,
+                binding_index,
+                ic_index,
+                slot,
+            } => {
+                self.emit_get_name_global(dst, binding_index, ic_index, slot, pc)?;
+                Ok(false)
+            }
+            Instruction::GetPropertyByName {
+                dst,
+                value,
+                ic_index,
+                slot,
+                ..
+            }
+            | Instruction::GetLengthProperty {
+                dst,
+                value,
+                ic_index,
+                slot,
+                ..
+            } => {
+                self.emit_get_named(dst, value, ic_index, slot, pc)?;
+                Ok(false)
+            }
+            Instruction::SetPropertyByName {
+                value,
+                object,
+                slot,
+                ..
+            } => {
+                self.emit_set_named(value, object, slot, pc)?;
+                Ok(false)
+            }
+            Instruction::GetPropertyByValue {
+                dst,
+                key,
+                receiver,
+                object,
+                slot,
+            } => {
+                self.emit_get_keyed(dst, key, receiver, object, slot, pc)?;
+                Ok(false)
+            }
+            Instruction::SetPropertyByValue {
+                value,
+                key,
+                receiver,
+                object,
+                slot,
+            } => {
+                self.emit_set_keyed(value, key, receiver, object, slot, pc)?;
+                Ok(false)
+            }
+            Instruction::CallReg {
+                dst,
+                func,
+                args_start,
+                argument_count,
+                slot,
+                ..
+            } => {
+                self.emit_call_reg(dst, func, args_start, argument_count, slot, pc)?;
+                Ok(false)
+            }
+            Instruction::JumpIfNotEqual { address, lhs, rhs } => self
+                .emit_jump_not_eq(address, lhs, rhs, pc, next_pc)
+                .ok_or(BuildFailure::Unsupported),
+            _ => self
+                .emit_arith_or_bit(instr, pc, next_pc)
+                .ok_or(BuildFailure::Unsupported),
+        }
+    }
+
+    fn emit_jump_not_eq(
+        &mut self,
+        address: Address,
+        lhs: RegisterOperand,
+        rhs: RegisterOperand,
+        pc: u32,
+        next_pc: u32,
+    ) -> Option<bool> {
+        let fs = self.frame_state(pc)?;
+        let use_float = self.state_ty[usize::from(lhs)] == TypeSet::DOUBLE
+            || self.state_ty[usize::from(rhs)] == TypeSet::DOUBLE;
+        let cond = if use_float {
+            let (a, b) = (self.guard_unbox_f64(lhs, fs), self.guard_unbox_f64(rhs, fs));
+            self.b.emit_val(Op::CmpF64(FloatCmp::Eq, a, b), None)
+        } else {
+            let (a, b) = (self.guard_unbox_i32(lhs, fs), self.guard_unbox_i32(rhs, fs));
+            self.b.emit_val(Op::CmpI32(IntCmp::Eq, a, b), None)
+        };
+        let jump_bb = *self.pc_to_block.get(&u32::from(address))?;
+        let fall_bb = *self.pc_to_block.get(&next_pc)?;
+        self.branch_state(cond, fall_bb, jump_bb);
+        Some(true)
     }
 
     fn emit_arith_or_bit(&mut self, instr: &Instruction, pc: u32, next_pc: u32) -> Option<bool> {
@@ -559,24 +747,24 @@ impl GraphCtx {
         }
     }
 
-    fn guard_unbox_i32(&mut self, reg: RegisterOperand, fs: FsId) -> ValueId {
+    pub(super) fn guard_unbox_i32(&mut self, reg: RegisterOperand, fs: FsId) -> ValueId {
         let v = self.reg_val(reg);
         self.b.emit_void(Op::GuardInt32(v), Some(fs));
         self.b.emit_val(Op::UnboxInt32(v), None)
     }
 
-    fn guard_unbox_f64(&mut self, reg: RegisterOperand, fs: FsId) -> ValueId {
+    pub(super) fn guard_unbox_f64(&mut self, reg: RegisterOperand, fs: FsId) -> ValueId {
         let v = self.reg_val(reg);
         self.b.emit_void(Op::GuardNumber(v), Some(fs));
         self.b.emit_val(Op::UnboxFloat64(v), None)
     }
 
-    fn box_set_i32(&mut self, dst: RegisterOperand, val: ValueId) {
+    pub(super) fn box_set_i32(&mut self, dst: RegisterOperand, val: ValueId) {
         let boxed = self.b.emit_val(Op::BoxInt32(val), None);
         self.set_reg(dst, boxed, TypeSet::INT32);
     }
 
-    fn box_set_f64(&mut self, dst: RegisterOperand, val: ValueId) {
+    pub(super) fn box_set_f64(&mut self, dst: RegisterOperand, val: ValueId) {
         let boxed = self.b.emit_val(Op::BoxFloat64(val), None);
         self.set_reg(dst, boxed, TypeSet::DOUBLE);
     }
@@ -919,7 +1107,7 @@ impl GraphCtx {
         out
     }
 
-    fn emit_deopt_if_false(&mut self, cond: ValueId, fs: FsId, reason: DeoptReason) {
+    pub(super) fn emit_deopt_if_false(&mut self, cond: ValueId, fs: FsId, reason: DeoptReason) {
         let (ok_bb, deopt_bb) = (self.b.create_block(), self.b.create_block());
         self.b.terminate(Terminator::Branch {
             cond,

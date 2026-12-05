@@ -283,6 +283,8 @@ pub(crate) struct CacheIrStub {
     pub(crate) fields: Box<[StubFieldEntry]>,
     pub(crate) fast: FastStub,
     pub(crate) ops_hash: u64,
+    /// `TypedArrayKind` discriminant (`u8::MAX` when not a `TypedArray` stub), used by T2 MIR.
+    pub(crate) typed_kind: u8,
 }
 
 /// Byte offset from `ManagedCell<CacheIrStub>` start to `CacheIrStub::jit_entry` (`usize`).
@@ -339,6 +341,7 @@ impl CacheIrStub {
             fields,
             fast,
             ops_hash,
+            typed_kind: u8::MAX,
         })
     }
 

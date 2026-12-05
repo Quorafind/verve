@@ -11,7 +11,10 @@ use boa_heap::CellPtr;
 use boa_jit_abi::{FeedbackIcState, InstanceType};
 
 use crate::builtins::typed_array::object::{typed_array_length_guard, typed_array_length_read};
-use crate::object::cell::{cell_header, cell_is_array, cell_shape_ptr, cell_vtable};
+use crate::object::cell::{
+    cell_header, cell_is_array, cell_is_typed_array, cell_shape_ptr, cell_typed_array_ref,
+    cell_vtable,
+};
 use crate::object::internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS};
 use crate::object::protectors::ProtectorKind;
 use crate::object::prototype::ensure_valid_cell;
@@ -189,6 +192,7 @@ pub(crate) fn attach_get_length(
     }
     let mut w = CacheIrWriter::new(IcKind::GetNamed.input_count());
     let inp = w.input(0);
+    let mut typed_kind = u8::MAX;
     if let Some(obj) = receiver.as_object() {
         if cell_is_array(obj.cell_ptr()) {
             let o = w.guard_to_object(inp);
@@ -203,6 +207,9 @@ pub(crate) fn attach_get_length(
             w.guard_not_detached(o);
             let len = w.load_typed_length(o);
             w.return_value(len);
+            if cell_is_typed_array(obj.cell_ptr()) {
+                typed_kind = cell_typed_array_ref(obj.cell_ptr()).kind as u8;
+            }
         } else {
             return;
         }
@@ -214,7 +221,8 @@ pub(crate) fn attach_get_length(
         return;
     }
     let (ops, fields) = w.finish();
-    if let Ok(stub) = CacheIrStub::new(IcKind::GetNamed, ops, fields) {
+    if let Ok(mut stub) = CacheIrStub::new(IcKind::GetNamed, ops, fields) {
+        stub.typed_kind = typed_kind;
         let _ = attach_compiled_stub(fb_cell, fb_slot, stub, context);
     }
 }
@@ -613,6 +621,7 @@ pub(crate) fn attach_get_keyed(
     }
     let mut w = CacheIrWriter::new(IcKind::GetKeyed.input_count());
     let (recv, key) = (w.input(0), w.input(1));
+    let mut typed_kind = u8::MAX;
     if is_array {
         let o = w.guard_to_object(recv);
         w.guard_is_array(o);
@@ -626,6 +635,11 @@ pub(crate) fn attach_get_keyed(
         let idx = w.guard_is_int32(key);
         let val = w.load_typed_element(o, idx);
         w.return_value(val);
+        if let Some(obj) = base.as_object()
+            && cell_is_typed_array(obj.cell_ptr())
+        {
+            typed_kind = cell_typed_array_ref(obj.cell_ptr()).kind as u8;
+        }
     } else if base.is_string() {
         let s = w.guard_is_string(recv);
         let idx = w.guard_is_int32(key);
@@ -635,7 +649,8 @@ pub(crate) fn attach_get_keyed(
         return;
     }
     let (ops, fields) = w.finish();
-    if let Ok(stub) = CacheIrStub::new(IcKind::GetKeyed, ops, fields) {
+    if let Ok(mut stub) = CacheIrStub::new(IcKind::GetKeyed, ops, fields) {
+        stub.typed_kind = typed_kind;
         let _ = attach_compiled_stub(fb_cell, fb_slot, stub, context);
     }
 }
@@ -644,6 +659,7 @@ pub(crate) fn attach_get_keyed(
 pub(crate) fn attach_set_keyed(
     fb_cell: CellPtr,
     fb_slot: u32,
+    base: &JsObject,
     is_array: bool,
     is_typed_array: bool,
     context: &mut Context,
@@ -653,6 +669,7 @@ pub(crate) fn attach_set_keyed(
     }
     let mut w = CacheIrWriter::new(IcKind::SetKeyed.input_count());
     let (recv, key, val) = (w.input(0), w.input(1), w.input(2));
+    let mut typed_kind = u8::MAX;
     if is_array {
         let o = w.guard_to_object(recv);
         w.guard_is_array(o);
@@ -666,11 +683,15 @@ pub(crate) fn attach_set_keyed(
         let idx = w.guard_is_int32(key);
         w.store_typed_element(o, idx, val);
         w.return_unit();
+        if cell_is_typed_array(base.cell_ptr()) {
+            typed_kind = cell_typed_array_ref(base.cell_ptr()).kind as u8;
+        }
     } else {
         return;
     }
     let (ops, fields) = w.finish();
-    if let Ok(stub) = CacheIrStub::new(IcKind::SetKeyed, ops, fields) {
+    if let Ok(mut stub) = CacheIrStub::new(IcKind::SetKeyed, ops, fields) {
+        stub.typed_kind = typed_kind;
         let _ = attach_compiled_stub(fb_cell, fb_slot, stub, context);
     }
 }
