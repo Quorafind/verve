@@ -9,8 +9,65 @@ use crate::native::{
 use boa_engine::{Context, JsObject, JsResult, JsValue, js_string, object::builtins::JsPromise};
 use std::{
     collections::HashMap,
-    net::{SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    sync::{PoisonError, RwLock},
 };
+
+/// The names this process answers itself, as a hosts file does: a domain, and every name under
+/// it, with the address they reach. Asked before the system resolver, for every connection and
+/// for `dns.lookup`. A test harness whose one server stands for several origins
+/// (`web-platform.test`, `www1.web-platform.test`, …) points them all at its loopback address.
+static HOSTS: RwLock<Vec<(String, IpAddr)>> = RwLock::new(Vec::new());
+
+/// Makes `domain`, and every name under it, resolve to `address` in this process (see [`HOSTS`]).
+/// A name mapped to this machine is also reached without a proxy, as `localhost` is.
+pub fn map_host(domain: &str, address: IpAddr) {
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    let mut hosts = HOSTS.write().unwrap_or_else(PoisonError::into_inner);
+    hosts.retain(|(known, _)| *known != domain);
+    hosts.push((domain, address));
+}
+
+/// The address [`map_host`] gave `host`, or a domain it is under.
+pub(crate) fn mapped(host: &str) -> Option<IpAddr> {
+    let hosts = HOSTS.read().unwrap_or_else(PoisonError::into_inner);
+    if hosts.is_empty() {
+        return None;
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let under = |domain: &str| {
+        host.strip_suffix(domain)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    };
+    hosts
+        .iter()
+        .find(|(domain, _)| under(domain))
+        .map(|(_, address)| *address)
+}
+
+/// The answer for a name [`map_host`] gave an address, without asking the system: `None` for
+/// any other name, and for the record queries, which go to the name servers.
+fn mapped_answer(query: &Query) -> Option<Result<Answer, String>> {
+    let address = mapped(&query.host)?;
+    let family = if address.is_ipv4() { 4 } else { 6 };
+    let fits = query.family == 0 || query.family == family;
+    if let Some(port) = query.kind.strip_prefix("connect:") {
+        let Ok(port) = port.parse::<u16>() else {
+            return Some(Err("EINVAL".into()));
+        };
+        let addresses = if fits {
+            vec![SocketAddr::new(address, port)]
+        } else {
+            Vec::new()
+        };
+        return Some(Ok(Answer::Connect(addresses)));
+    }
+    match query.kind.as_str() {
+        "lookup" if fits => Some(Ok(Answer::Lookup(vec![(address.to_string(), family)]))),
+        "lookup" => Some(Err("ENOTFOUND".into())),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Query {
@@ -46,6 +103,9 @@ pub(crate) struct Pending {
 }
 
 pub(crate) fn resolve(query: Query) -> Result<Answer, String> {
+    if let Some(answer) = mapped_answer(&query) {
+        return answer;
+    }
     if let Some(port) = query.kind.strip_prefix("connect:") {
         let port = port.parse::<u16>().map_err(|_| "EINVAL".to_owned())?;
         let addresses = (query.host.as_str(), port)

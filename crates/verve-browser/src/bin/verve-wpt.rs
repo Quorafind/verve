@@ -3,6 +3,11 @@
 //! per test on stdout. `scripts/wpt/run.py` makes the lists, restarts the binary after a crash and
 //! sums the lines up.
 //!
+//! The server's origins are `web-platform.test`, the names under it (`www`, `www1`, …) and
+//! `not-web-platform.test`, as `scripts/wpt/config.json` has them: this process resolves all of
+//! them to `127.0.0.1` itself ([`verve::map_host`]), so the tests that frame, fetch or message
+//! another origin run, with no hosts file and no proxy in the way.
+//!
 //! A testharness list has a line `<url>\t<timeout ms>` per test. The pages must come from a
 //! `wpt serve` whose `resources/testharnessreport.js` leaves the harness's results, as a JSON
 //! string, in `window.__verveWptResult` (`scripts/wpt/testharnessreport.js`); the binary loads
@@ -219,6 +224,9 @@ impl SystemGlyphs {
 }
 
 fn main() -> ExitCode {
+    for domain in ["web-platform.test", "not-web-platform.test"] {
+        verve::map_host(domain, std::net::Ipv4Addr::LOCALHOST.into());
+    }
     let Some(args) = parse_args() else {
         eprintln!("usage: verve-wpt [--reftest] [--headless-text] [--save-failures <dir>] <list>");
         return ExitCode::FAILURE;

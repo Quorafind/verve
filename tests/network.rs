@@ -1,7 +1,7 @@
 //! Frozen Node v22.21.1 observations (the Node 22.20 API target), plus native I/O acceptance.
 //! No Node installation is required for these tests. Slow acceptance tests are explicitly ignored.
 use std::time::{Duration, Instant};
-use verve::{ListenPermission, NetworkRule, Permissions, Runtime};
+use verve::{ListenPermission, NetworkRule, Permissions, ProxyEnv, Runtime};
 
 #[path = "support/tls.rs"]
 mod tls;
@@ -26,20 +26,34 @@ fn run(script: &str, permissions: Permissions) -> String {
     )
 }
 fn run_at(script: &str, permissions: Permissions, entry: std::path::PathBuf) -> String {
+    run_routed(script, permissions, entry, None)
+}
+fn run_routed(
+    script: &str,
+    permissions: Permissions,
+    entry: std::path::PathBuf,
+    proxy: Option<ProxyEnv>,
+) -> String {
     let script = script.to_owned();
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             verve::set_thread_stack(16 * 1024 * 1024);
-            run_inner(&script, permissions, &entry)
+            run_inner(&script, permissions, &entry, proxy)
         })
         .unwrap()
         .join()
         .unwrap()
 }
-fn run_inner(script: &str, permissions: Permissions, entry: &std::path::Path) -> String {
+fn run_inner(
+    script: &str,
+    permissions: Permissions,
+    entry: &std::path::Path,
+    proxy: Option<ProxyEnv>,
+) -> String {
     let mut rt = Runtime::new();
     rt.set_permissions(permissions);
+    rt.set_proxy_env(proxy);
     rt.eval(&tls::prelude()).unwrap();
     rt.load_module(entry, script).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -165,6 +179,39 @@ fn tcp_socket_options_and_inactivity_timeout_are_chainable() {
             granted()
         ),
         "[true,20]"
+    );
+}
+/// A name the process maps to this machine reaches it, from `dns.lookup` to `fetch`, and is not
+/// sent to the realm's proxy (here one that refuses every connection), as `localhost` is not.
+#[test]
+fn mapped_hosts_resolve_to_their_address_without_the_proxy() {
+    verve::map_host(
+        "mapped.verve-test.invalid",
+        std::net::Ipv4Addr::LOCALHOST.into(),
+    );
+    let proxy = ProxyEnv {
+        http_proxy: Some("http://127.0.0.1:9".into()),
+        ..ProxyEnv::default()
+    };
+    let script = r#"
+        const dns=require('dns'),http=require('http');const out=[];
+        dns.lookup('www1.mapped.verve-test.invalid',(e,address,family)=>{
+            out.push(address+'/'+family);
+            const server=http.createServer((q,s)=>s.end('served '+q.headers.host.split(':')[0]));
+            server.listen(0,'127.0.0.1',async()=>{
+                const port=server.address().port;
+                try{
+                    const r=await fetch('http://www.mapped.verve-test.invalid:'+port+'/');
+                    out.push(await r.text());
+                }catch(e){out.push('fetch failed: '+(e.cause&&e.cause.code||e.message))}
+                dns.lookup('Mapped.Verve-Test.invalid.',(e,a)=>{out.push(a);globalThis.result=out;server.close()});
+            });
+        });
+    "#;
+    let entry = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/network-entry.cjs");
+    assert_eq!(
+        run_routed(script, granted(), entry, Some(proxy)),
+        r#"["127.0.0.1/4","served www.mapped.verve-test.invalid","127.0.0.1"]"#
     );
 }
 #[test]
