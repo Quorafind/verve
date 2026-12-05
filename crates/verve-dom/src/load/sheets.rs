@@ -77,7 +77,7 @@ pub(super) fn fetched(doc: &Document, node: NodeId, blocking: bool, result: Load
         {
             let text = net::decoded_text_for(bytes, result.mime.as_deref(), false);
             let tree = state.dom.root_of(node);
-            let sheet = Sheet::parse(&text);
+            let sheet = Sheet::parse(&text).with_base(result.url.clone());
             let owner = SheetOwner::Link(node);
             state.sheets.push(SheetRecord { owner, sheet, tree });
             // Where its element is in the page, not when it came.
@@ -133,7 +133,7 @@ fn take_import(
     }
     let text = net::decoded_text_for(bytes, result.mime.as_deref(), false);
     let tree = state.dom.root_of(node);
-    let sheet = Sheet::parse(&text);
+    let sheet = Sheet::parse(&text).with_base(result.url.clone());
     let owner = SheetOwner::Import(node, rank.clone());
     state.sheets.push(SheetRecord { owner, sheet, tree });
     state.order_sheets();

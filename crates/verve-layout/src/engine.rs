@@ -241,8 +241,8 @@ impl LayoutEngine {
     /// Notes a face the page registered with `@font-face`; every later layout asks for it by its
     /// family. Answers whether the face is new, in which case the next [`LayoutEngine::update`]
     /// lays everything out again (text laid out in a fallback font is shaped again).
-    pub fn register_font(&mut self, family: &str, weight: f32, italic: bool) -> bool {
-        self.fonts.register(family, weight, italic)
+    pub fn register_font(&mut self, family: &str, face: &crate::FaceDescriptors) -> bool {
+        self.fonts.register(family, face)
     }
 
     /// The measurer text is shaped with.

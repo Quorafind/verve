@@ -21,7 +21,7 @@ use gpui::{Platform, TextSystem};
 use verve::Runtime;
 use verve_dom::{Document, NodeId, Options};
 use verve_gpui::GpuiMeasurer;
-use verve_layout::{LayoutEngine, TextMeasurer, fonts};
+use verve_layout::{FaceDescriptors, FontRequest, LayoutEngine, TextMeasurer, fonts};
 
 mod support;
 use support::on_thread;
@@ -107,7 +107,7 @@ fn mixed_chinese_english_and_emoji_shape_to_real_glyphs() {
         let (measurer, _platform) = measurer();
         let text = "中文English混排😀";
         let families = stack(&["Segoe UI"]);
-        let font = measurer.resolve(&families, 400., false);
+        let font = measurer.resolve(&families, FontRequest::default());
         let run = measurer.shape(text, font, 16.);
         let chars = text.chars().count();
         assert_eq!(run.glyphs.len(), chars, "a glyph for each character");
@@ -135,7 +135,7 @@ fn mixed_chinese_english_and_emoji_shape_to_real_glyphs() {
 
         // The Chinese is drawn in Microsoft YaHei UI: shaped in that font alone it comes to the
         // same glyphs and widths, and not in the font the page asked for.
-        let yahei = measurer.resolve(&["Microsoft YaHei UI".to_owned()], 400., false);
+        let yahei = measurer.resolve(&["Microsoft YaHei UI".to_owned()], FontRequest::default());
         let alone = measurer.shape("中文", yahei, 16.);
         let (Some(first), Some(second)) = (run.glyphs.get(0), run.glyphs.get(1)) else {
             panic!("glyphs");
@@ -163,7 +163,7 @@ fn line_heights_of_normal_are_the_ones_chromium_gives() {
             ("Courier New", [(13., 15.), (16., 18.), (20., 23.)]),
         ];
         for (family, sizes) in frozen {
-            let font = measurer.resolve(&[family.to_owned()], 400., false);
+            let font = measurer.resolve(&[family.to_owned()], FontRequest::default());
             for (size, line) in sizes {
                 let m = measurer.metrics(font, size);
                 assert_eq!(
@@ -179,7 +179,7 @@ fn line_heights_of_normal_are_the_ones_chromium_gives() {
             ("Consolas", 15.),
             ("Times New Roman", 14.),
         ] {
-            let font = measurer.resolve(&[family.to_owned()], 400., false);
+            let font = measurer.resolve(&[family.to_owned()], FontRequest::default());
             assert_eq!(measurer.metrics(font, 16.).ascent, baseline, "{family}");
         }
     });
@@ -195,7 +195,7 @@ fn text_is_as_wide_as_chromium_measures_it() {
             ("Consolas", 26.390_625),
             ("Times New Roman", 27.562_5),
         ] {
-            let font = measurer.resolve(&[family.to_owned()], 400., false);
+            let font = measurer.resolve(&[family.to_owned()], FontRequest::default());
             let run = measurer.shape("Hxg", font, 16.);
             assert!(
                 (run.width - width).abs() < 0.1,
@@ -263,26 +263,36 @@ fn a_registered_face_is_the_font_its_family_names() {
         // Brand is not installed: the text is in Arial until the face arrives.
         assert!((width(&page) - 28.453).abs() < 0.1, "{}", width(&page));
         // The face's own family (Consolas) is installed, and the alias is not its name.
-        assert!(measurer.add_face("Brand", 400., false, bytes.clone().into()));
-        assert!(page.engine.register_font("Brand", 400., false));
+        assert!(measurer.add_face("Brand", &FaceDescriptors::default(), bytes.clone().into()));
+        assert!(
+            page.engine
+                .register_font("Brand", &FaceDescriptors::default())
+        );
         let update = page.document.update();
         page.engine.update(&update.snapshot, &update.changes);
         assert!((width(&page) - 26.391).abs() < 0.1, "{}", width(&page));
         // The same bytes again (a reload) and a bold face under the same alias both work, and
         // the bold one is another font.
-        assert!(measurer.add_face("Brand", 400., false, bytes.into()));
+        assert!(measurer.add_face("Brand", &FaceDescriptors::default(), bytes.into()));
         let bold = std::fs::read(r"C:\Windows\Fonts\consolab.ttf").expect("Consolas Bold");
-        assert!(measurer.add_face("Brand", 700., false, bold.into()));
+        assert!(measurer.add_face(
+            "Brand",
+            &FaceDescriptors {
+                weight: [700.; 2],
+                ..FaceDescriptors::default()
+            },
+            bold.into(),
+        ));
         let brand = ["Brand".to_owned(), "Arial".to_owned()];
         let (regular, heavy) = (
-            measurer.resolve(&brand, 400., false),
-            measurer.resolve(&brand, 700., false),
+            measurer.resolve(&brand, FontRequest::default()),
+            measurer.resolve(&brand, FontRequest::weight(700.)),
         );
         assert_ne!(regular, heavy);
         assert!((measurer.shape("Hxg", heavy, 16.).width - 26.391).abs() < 0.1);
         assert!((measurer.shape("Hxg", regular, 16.).width - 26.391).abs() < 0.1);
         // Bytes that are not a font are refused.
-        assert!(!measurer.add_face("Junk", 400., false, vec![0u8; 16].into()));
+        assert!(!measurer.add_face("Junk", &FaceDescriptors::default(), vec![0u8; 16].into()));
         let _ = page.runtime;
     });
 }
@@ -292,22 +302,22 @@ fn a_family_is_installed_by_any_name_it_has_and_a_face_is_the_page_s_own() {
     on_thread(|| {
         let (measurer, _platform) = measurer();
         // These names are not the ones a zh-CN system lists its families by.
-        let missing = measurer.resolve(&["No Such Family Anywhere".into()], 400., false);
+        let missing = measurer.resolve(&["No Such Family Anywhere".into()], FontRequest::default());
         for name in ["Microsoft YaHei", "SimSun", "SimHei"] {
-            let font = measurer.resolve(&[name.to_owned()], 400., false);
+            let font = measurer.resolve(&[name.to_owned()], FontRequest::default());
             assert_ne!(font, missing, "{name} is dropped as not installed");
         }
         // A face a page registers is not another page's.
         let bytes = std::fs::read(r"C:\Windows\Fonts\consola.ttf").expect("Consolas is installed");
         let first: Arc<dyn TextMeasurer> = Arc::clone(&measurer).for_page();
         let second: Arc<dyn TextMeasurer> = Arc::clone(&measurer).for_page();
-        assert!(first.add_face("Brand", 400., false, bytes.into()));
+        assert!(first.add_face("Brand", &FaceDescriptors::default(), bytes.into()));
         let brand = ["Brand".to_owned()];
-        assert_ne!(first.resolve(&brand, 400., false), missing);
+        assert_ne!(first.resolve(&brand, FontRequest::default()), missing);
         let elsewhere = ["Not Declared Here".to_owned()];
         assert_eq!(
-            second.resolve(&brand, 400., false),
-            second.resolve(&elsewhere, 400., false)
+            second.resolve(&brand, FontRequest::default()),
+            second.resolve(&elsewhere, FontRequest::default())
         );
     });
 }
@@ -322,18 +332,125 @@ fn missing_font_stack_resolves_same_as_first_installed_family() {
         missing_stack.push("-apple-system".to_owned());
         missing_stack.push("BlinkMacSystemFont".to_owned());
         missing_stack.push("Segoe UI".to_owned());
-        let resolved = measurer.resolve(&missing_stack, 400., false);
-        let segoe = measurer.resolve(&["Segoe UI".to_owned()], 400., false);
+        let resolved = measurer.resolve(&missing_stack, FontRequest::default());
+        let segoe = measurer.resolve(&["Segoe UI".to_owned()], FontRequest::default());
         assert_eq!(resolved, segoe);
 
         // Uninstalled families alone still fall back cleanly to the default font.
         let only_missing: Vec<String> = (0..5)
             .map(|i| format!("__verve_only_missing_{i}__"))
             .collect();
-        let fallback = measurer.resolve(&only_missing, 400., false);
+        let fallback = measurer.resolve(&only_missing, FontRequest::default());
         assert_eq!(
             fallback,
-            measurer.resolve(&["__verve_another_missing__".to_owned()], 400., false)
+            measurer.resolve(
+                &["__verve_another_missing__".to_owned()],
+                FontRequest::default()
+            )
+        );
+    });
+}
+
+#[test]
+fn faces_are_matched_by_their_descriptors_and_draw_only_their_characters() {
+    on_thread(|| {
+        let (measurer, _platform) = measurer();
+        let regular = std::fs::read(r"C:\Windows\Fonts\consola.ttf").expect("Consolas");
+        let bold = std::fs::read(r"C:\Windows\Fonts\consolab.ttf").expect("Consolas Bold");
+        let page: Arc<dyn TextMeasurer> = Arc::clone(&measurer).for_page();
+        // Two files that call themselves Consolas, declared at the same weight under two names,
+        // are two fonts: each draws as its own.
+        let face = FaceDescriptors::default();
+        assert!(page.add_face("Light", &face, regular.clone().into()));
+        assert!(page.add_face("Heavy", &face, bold.clone().into()));
+        let font = |names: &[&str], request: FontRequest| {
+            let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+            page.resolve(&names, request)
+        };
+        let drawn = |key| {
+            page.shape("H", key, 16.)
+                .glyphs
+                .get(0)
+                .expect("a glyph")
+                .font
+        };
+        let (light, heavy) = (
+            font(&["Light"], FontRequest::default()),
+            font(&["Heavy"], FontRequest::default()),
+        );
+        assert_ne!(drawn(light), drawn(heavy));
+        // The width picks between faces before the weight does.
+        let expanded = FaceDescriptors {
+            stretch: [125.; 2],
+            ..FaceDescriptors::default()
+        };
+        assert!(page.add_face("Wide", &face, regular.into()));
+        assert!(page.add_face("Wide", &expanded, bold.into()));
+        let wide = FontRequest {
+            stretch: 125.,
+            ..FontRequest::default()
+        };
+        assert_eq!(drawn(font(&["Wide"], wide)), drawn(heavy));
+        assert_eq!(drawn(font(&["Wide"], FontRequest::default())), drawn(light));
+        // A face for the capitals alone draws only them; the rest, and the line's height, are the
+        // next family's.
+        let capitals = FaceDescriptors {
+            unicode_range: vec![0x41..=0x5A],
+            ..FaceDescriptors::default()
+        };
+        assert!(
+            page.add_face(
+                "Caps",
+                &capitals,
+                std::fs::read(r"C:\Windows\Fonts\consolab.ttf")
+                    .unwrap()
+                    .into()
+            )
+        );
+        let mixed = font(&["Caps", "Arial"], FontRequest::default());
+        let arial = font(&["Arial"], FontRequest::default());
+        let run = page.shape("Hx", mixed, 16.);
+        let (capital, rest) = (page.shape("H", heavy, 16.), page.shape("x", arial, 16.));
+        assert_eq!(
+            run.glyphs.get(0).expect("a glyph").id,
+            capital.glyphs.get(0).expect("a glyph").id,
+            "the capital in the face"
+        );
+        assert_ne!(
+            capital.glyphs.get(0).expect("a glyph").id,
+            page.shape("H", arial, 16.)
+                .glyphs
+                .get(0)
+                .expect("a glyph")
+                .id
+        );
+        assert!(
+            (run.glyphs.get(1).expect("a glyph").x - capital.width).abs() < 0.01,
+            "{run:?}"
+        );
+        assert_eq!(
+            run.glyphs.get(1).expect("a glyph").id,
+            rest.glyphs.get(0).expect("a glyph").id,
+            "the rest in Arial"
+        );
+        assert!((run.width - run.glyphs.get(1).expect("a glyph").x - rest.width).abs() < 0.01);
+        assert_eq!(page.metrics(mixed, 16.), page.metrics(arial, 16.));
+        // A variable font declared for a range of weights draws each weight asked of it.
+        let variable = std::fs::read(r"C:\Windows\Fonts\SegUIVar.ttf").expect("Segoe UI Variable");
+        let weights = FaceDescriptors {
+            weight: [100., 900.],
+            ..FaceDescriptors::default()
+        };
+        assert!(page.add_face("Var", &weights, variable.into()));
+        let width = |weight: f32| {
+            page.shape("aaaa", font(&["Var"], FontRequest::weight(weight)), 32.)
+                .width
+        };
+        assert!(
+            width(900.) > width(100.) + 4.,
+            "{} {}",
+            width(100.),
+            width(900.)
         );
     });
 }

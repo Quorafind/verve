@@ -54,10 +54,102 @@ pub struct FontFaceId(pub(crate) u32);
 pub struct FontData {
     /// The family the page calls it by.
     pub family: String,
-    /// The weight (the lower end of a range) and slant the face declared.
-    pub weight: f32,
-    pub italic: bool,
+    /// What its `@font-face` rule or `FontFace` says it is for.
+    pub face: FaceDescriptors,
+    /// An OpenType font: a WOFF or WOFF2 file is unpacked before it gets here.
     pub bytes: std::sync::Arc<[u8]>,
+}
+
+/// What a face is for, from its descriptors: CSS's font matching picks among the faces of a
+/// family by these, not by what the font file says of itself. Every range is in order, the
+/// smaller end first, however the page wrote it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceDescriptors {
+    /// The weights it is for.
+    pub weight: [f32; 2],
+    /// Its slant.
+    pub slant: Slant,
+    /// The widths it is for, in percent of normal.
+    pub stretch: [f32; 2],
+    /// The characters it draws: empty for every one.
+    pub unicode_range: Vec<std::ops::RangeInclusive<u32>>,
+}
+
+impl Default for FaceDescriptors {
+    fn default() -> Self {
+        Self {
+            weight: [400., 400.],
+            slant: Slant::Normal,
+            stretch: [100., 100.],
+            unicode_range: Vec::new(),
+        }
+    }
+}
+
+impl FaceDescriptors {
+    /// Whether the face draws `c`.
+    pub fn covers(&self, c: char) -> bool {
+        self.unicode_range.is_empty()
+            || self
+                .unicode_range
+                .iter()
+                .any(|range| range.contains(&u32::from(c)))
+    }
+}
+
+/// A slant: a face's, from its `font-style` descriptor, or the one text asks for with the
+/// property.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Slant {
+    Normal,
+    Italic,
+    /// Slanted by angles in degrees, the smaller first: a face's range, or the one angle text
+    /// asks for, twice.
+    Oblique(f32, f32),
+}
+
+impl Slant {
+    /// The slant `font-style` text names: `normal`, `italic`, `oblique` (14 degrees) or
+    /// `oblique` with an angle, or with two for a face's range. Anything else is normal.
+    pub fn parse(text: &str) -> Self {
+        let mut words = text.split_whitespace();
+        match words.next().map(str::to_ascii_lowercase).as_deref() {
+            Some("italic") => Self::Italic,
+            Some("oblique") => {
+                let angles: Vec<f32> = words
+                    .filter_map(crate::css::angle)
+                    .filter(|angle| angle.is_finite())
+                    .collect();
+                match angles[..] {
+                    [one] => Self::Oblique(one, one),
+                    [a, b, ..] => Self::Oblique(a.min(b), a.max(b)),
+                    [] => Self::Oblique(14., 14.),
+                }
+            }
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// The width a `font-stretch` keyword or percentage names, in percent of normal.
+pub fn stretch_percent(word: &str) -> Option<f32> {
+    Some(match word.trim().to_ascii_lowercase().as_str() {
+        "ultra-condensed" => 50.,
+        "extra-condensed" => 62.5,
+        "condensed" => 75.,
+        "semi-condensed" => 87.5,
+        "normal" => 100.,
+        "semi-expanded" => 112.5,
+        "expanded" => 125.,
+        "extra-expanded" => 150.,
+        "ultra-expanded" => 200.,
+        other => other
+            .strip_suffix('%')?
+            .trim()
+            .parse()
+            .ok()
+            .filter(|percent: &f32| percent.is_finite() && *percent > 0.)?,
+    })
 }
 
 /// Takes the bytes of a declared font and answers whether the page's text can use them.

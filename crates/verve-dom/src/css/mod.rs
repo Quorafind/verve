@@ -96,7 +96,7 @@ pub use media::{Environment, MediaQuery};
 pub use memory::StyleMemory;
 pub use pseudo::{ContentItem, PseudoBox, PseudoElement, ScrollbarPart};
 pub use selector::{MatchContext, Selector, SelectorError, SelectorList};
-pub use sheet::{Declaration, Sheet, declarations, split_rules};
+pub use sheet::{Declaration, FontFaceRule, Sheet, declarations, split_rules};
 pub use styler::Styler;
 pub(crate) use syntax::family_names;
 pub use syntax::{

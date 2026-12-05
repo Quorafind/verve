@@ -22,7 +22,7 @@ use verve_dom::{NodeId, Rect, Snapshot};
 use crate::display_list::Rgba;
 use crate::inline::query::x_at;
 use crate::inline::{Fragment, InlineLayout, LineBox, TextFragment};
-use crate::measure::{Glyphs, TextMeasurer};
+use crate::measure::{FontRequest, Glyphs, TextMeasurer};
 use crate::props::{BaselineRule, BoxProps};
 use crate::value::{Units, pixels};
 
@@ -649,7 +649,7 @@ pub(crate) fn empty_glyphs(
     }
     let size = font_size(snapshot, node);
     let families = crate::fonts::split_families(snapshot.style(node, "font-family").unwrap_or(""));
-    let font = measurer.resolve(&families, 400., false);
+    let font = measurer.resolve(&families, FontRequest::default());
     let metrics = measurer.metrics(font, size);
     // The line of the text the field will hold: the inline layout's own, which is the font's
     // normal line unrounded (the rounded one is what a field's height is made of).
@@ -722,7 +722,7 @@ fn text_width(
     size: f32,
 ) -> f32 {
     let families = crate::fonts::split_families(snapshot.style(node, "font-family").unwrap_or(""));
-    let font = measurer.resolve(&families, 400., false);
+    let font = measurer.resolve(&families, FontRequest::default());
     measurer.shape(text, font, size).width
 }
 
@@ -736,7 +736,7 @@ fn select_width(
     list: bool,
 ) -> f32 {
     let families = crate::fonts::split_families(snapshot.style(node, "font-family").unwrap_or(""));
-    let font = measurer.resolve(&families, 400., false);
+    let font = measurer.resolve(&families, FontRequest::default());
     let dom = &snapshot.dom;
     let widest = dom
         .options(node)

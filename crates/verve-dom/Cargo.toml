@@ -34,6 +34,10 @@ skrifa = { optional = true, version = "0.36", default-features = false, features
 # WebGPU and WebGL 1/2: cross-platform wgpu backend, opt-in so embedders like Electron keep their
 # binary size budget unless enabled.
 verve-gpu = { optional = true, path = "../verve-gpu" }
+# Web fonts served as WOFF (zlib per table) and WOFF2 (one Brotli stream) are unpacked into the
+# OpenType file the text system reads (`woff.rs`).
+flate2 = "1"
+brotli-decompressor = "5"
 
 [features]
 default = ["canvas"]
@@ -50,6 +54,8 @@ path = "src/bin/verve-dom.rs"
 
 [dev-dependencies]
 verve = { path = "../..", default-features = false, features = ["npm"] }
+# The WOFF2 tests pack their fonts with brotli's encoder.
+brotli = "8"
 
 [lints]
 workspace = true
