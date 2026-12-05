@@ -375,6 +375,11 @@ pub(crate) fn call_native_direct(
         .shadow_stack
         .push_native(pc, name, native_source_info);
 
+    // The realm that calls, for a function of another realm to ask; none for one of its own.
+    let prev_caller = match realm_to_swap {
+        Some(_) => context.vm.caller_realm.replace(context.realm().clone()),
+        None => context.vm.caller_realm.take(),
+    };
     if let Some(ref mut swap) = realm_to_swap {
         context.swap_realm(swap);
     }
@@ -392,6 +397,7 @@ pub(crate) fn call_native_direct(
     if let Some(ref mut swap) = realm_to_swap {
         context.swap_realm(swap);
     }
+    context.vm.caller_realm = prev_caller;
 
     context.vm.shadow_stack.pop();
 
@@ -458,6 +464,12 @@ fn native_function_construct(
 
     let mut realm = realm.unwrap_or_else(|| context.realm().clone());
 
+    let calling = context.realm().clone();
+    let prev_caller = if realm == calling {
+        context.vm.caller_realm.take()
+    } else {
+        context.vm.caller_realm.replace(calling)
+    };
     context.swap_realm(&mut realm);
     context.vm.native_active_function = Some(this_function_object);
 
@@ -498,6 +510,7 @@ fn native_function_construct(
 
     context.vm.native_active_function = None;
     context.swap_realm(&mut realm);
+    context.vm.caller_realm = prev_caller;
 
     context.vm.shadow_stack.pop();
 

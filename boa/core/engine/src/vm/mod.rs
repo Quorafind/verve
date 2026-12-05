@@ -106,6 +106,10 @@ pub struct Vm {
     /// because we don't push a frame for them.
     pub(crate) native_active_function: Option<JsObject>,
 
+    /// The realm that called the native function running, when it is not the function's own:
+    /// see [`Context::caller_realm`](crate::Context::caller_realm).
+    pub(crate) caller_realm: Option<Realm>,
+
     /// Number of nested host calls that re-enter the VM via `Context::run()`.
     ///
     /// This is incremented by high-level host entry points such as
@@ -507,6 +511,7 @@ impl Vm {
             requests: None,
             sampler: None,
             native_active_function: None,
+            caller_realm: None,
             host_call_depth: 0,
             construct_prototype_slot: None,
             run_depth: 0,

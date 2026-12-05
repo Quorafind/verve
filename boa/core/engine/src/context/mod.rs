@@ -467,6 +467,14 @@ impl Context {
         &self.vm.frame().realm
     }
 
+    /// The realm of the code that called the native function now running: another realm's when
+    /// a script of one calls a function another made (a frame's window calling its parent's
+    /// `postMessage`), else [`Context::realm`].
+    #[must_use]
+    pub fn caller_realm(&self) -> &Realm {
+        self.vm.caller_realm.as_ref().unwrap_or_else(|| self.realm())
+    }
+
     /// Set the value of trace on the context
     #[cfg(feature = "trace")]
     #[inline]
