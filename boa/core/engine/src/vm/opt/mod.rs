@@ -294,9 +294,9 @@ fn compile_and_install_osr(
             return None;
         }
         Err(graph::BuildFailure::Unsupported) => {
-            // Another inner loop in this function may still be OSR-eligible; only give up
-            // permanently once the per-SFI attempt budget is exhausted.
-            if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) > MAX_OPT_ATTEMPTS {
+            // Another inner loop in this function may still be OSR-eligible; bail out of OSR
+            // after a few attempts without exhausting whole-function T2's `MAX_OPT_ATTEMPTS`.
+            if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) >= 4 {
                 FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
             }
             return None;
@@ -367,18 +367,55 @@ fn lower_mir_to_opt_code(
     let region = ExecRegion::new(&output.compiled.code, &live, None).ok()?;
 
     let mut const_cells = Vec::with_capacity(output.compiled.constants.len());
-    for &href in &output.compiled.constants {
+    let mut href_to_pool: rustc_hash::FxHashMap<boa_mir::HeapRef, boa_mir::HeapRef> =
+        rustc_hash::FxHashMap::default();
+    for (idx, &href) in output.compiled.constants.iter().enumerate() {
         const_cells.push(built.consts.resolve(href)?);
+        let pool_ref = boa_mir::HeapRef::new(u32::try_from(idx).ok()?);
+        href_to_pool.entry(href).or_insert(pool_ref);
+    }
+    let mut remap_href = |href: boa_mir::HeapRef| -> Option<boa_mir::HeapRef> {
+        if let Some(&mapped) = href_to_pool.get(&href) {
+            return Some(mapped);
+        }
+        let cell = built.consts.resolve(href)?;
+        let pool_ref = boa_mir::HeapRef::new(u32::try_from(const_cells.len()).ok()?);
+        const_cells.push(cell);
+        href_to_pool.insert(href, pool_ref);
+        Some(pool_ref)
+    };
+    let mut allocations_vec = Vec::with_capacity(built.func.allocations.len());
+    for (_, vobj) in built.func.allocations.iter_enumerated() {
+        let mut cloned = vobj.clone();
+        cloned.shape = remap_href(cloned.shape)?;
+        for fv in &mut cloned.fields {
+            if let boa_mir::FsValue::Const(boa_mir::ConstVal::Heap(ref mut h)) = *fv {
+                *h = remap_href(*h)?;
+            }
+        }
+        allocations_vec.push(cloned);
+    }
+    let mut frame_states_vec = Vec::with_capacity(built.func.frame_states.len());
+    for (_, fs) in built.func.frame_states.iter_enumerated() {
+        let mut cloned = fs.clone();
+        if let boa_mir::FsValue::Const(boa_mir::ConstVal::Heap(ref mut h)) = cloned.this {
+            *h = remap_href(*h)?;
+        }
+        if let boa_mir::FsValue::Const(boa_mir::ConstVal::Heap(ref mut h)) = cloned.context {
+            *h = remap_href(*h)?;
+        }
+        for fv in cloned.args.iter_mut().chain(&mut cloned.registers) {
+            if let boa_mir::FsValue::Const(boa_mir::ConstVal::Heap(ref mut h)) = *fv {
+                *h = remap_href(*h)?;
+            }
+        }
+        frame_states_vec.push(cloned);
     }
     let const_pool: Box<[Cell<RawValue>]> = (0..const_cells.len())
         .map(|_| Cell::new(RawValue::UNDEFINED))
         .collect();
-    let frame_states: Box<[_]> = built
-        .func
-        .frame_states
-        .iter_enumerated()
-        .map(|(_, fs)| fs.clone())
-        .collect();
+    let frame_states = frame_states_vec.into_boxed_slice();
+    let allocations = allocations_vec.into_boxed_slice();
     let mut safepoints: Vec<(u32, Box<[u32]>)> = output
         .compiled
         .safepoints
@@ -387,6 +424,11 @@ fn lower_mir_to_opt_code(
         .collect();
     safepoints.sort_unstable_by_key(|(pc, _)| *pc);
     let is_strict = cb.strict();
+    let has_alloc = built
+        .func
+        .insts
+        .iter_enumerated()
+        .any(|(_, inst)| matches!(inst.op, boa_mir::Op::Allocate(_, _)));
     let direct_call_ok = osr_pc.is_none()
         && cb.is_ordinary()
         && !cb.is_class_constructor()
@@ -402,6 +444,7 @@ fn lower_mir_to_opt_code(
             realm_global: Cell::new(RawValue::UNDEFINED),
             deopt_layouts: output.deopt_layouts.into_boxed_slice(),
             frame_states,
+            allocations,
             safepoints: safepoints.into_boxed_slice(),
             register_count: cb.register_count,
             max_arg_count: built.max_arg_count,
@@ -410,10 +453,12 @@ fn lower_mir_to_opt_code(
             is_pure_read_only: built.is_pure_read_only,
             is_strict,
             direct_call_ok,
+            has_alloc,
             env_stack_idx: built.env_stack_idx,
             global_env_len: built.global_env_len,
             osr_pc,
             invalidated: Box::new(Cell::new(0)),
+            source_info: Box::new(cb.source_info.clone()),
             stress_hits: Cell::new(0),
             dependencies: output.compiled.dependencies.into_boxed_slice(),
         },

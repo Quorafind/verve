@@ -113,7 +113,7 @@ pub fn run_default_pipeline_checked(func: &mut Func) -> Result<PipelineStats, Ve
 
 fn run_pipeline_impl(func: &mut Func, check_each: bool) -> Result<PipelineStats, Vec<VerifyError>> {
     let check = |f: &Func| if check_each { verify(f) } else { Ok(()) };
-    let repr = propagate_types_and_simplify_boxes(func);
+    let mut repr = propagate_types_and_simplify_boxes(func);
     check(func)?;
     let const_fold_1 = const_fold(func);
     check(func)?;
@@ -123,11 +123,23 @@ fn run_pipeline_impl(func: &mut Func, check_each: bool) -> Result<PipelineStats,
     check(func)?;
     let range_stats = range_analysis(func);
     check(func)?;
+    // Prune dead block parameters (e.g. loop-carried registers dead at loop headers) before
+    // escape analysis so non-escaping loop-local allocations qualify for scalar replacement (SRA).
+    let dce_pre = dce(func);
+    check(func)?;
     let escape_stats = escape_and_forward(func);
     check(func)?;
+    if escape_stats.is_changed() {
+        let repr2 = propagate_types_and_simplify_boxes(func);
+        repr.simplified += repr2.simplified;
+        repr.eliminated += repr2.eliminated;
+        check(func)?;
+    }
     let const_fold_2 = const_fold(func);
     check(func)?;
-    let dce_stats = dce(func);
+    let mut dce_stats = dce(func);
+    dce_stats.simplified += dce_pre.simplified;
+    dce_stats.eliminated += dce_pre.eliminated;
     check(func)?;
     Ok(PipelineStats {
         repr,

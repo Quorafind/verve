@@ -777,6 +777,39 @@ pub(crate) fn cell_function_inline_info(
     Some((resolved, data.realm.global_object().cell_ptr(), env_clean))
 }
 
+/// Returns `(resolved_code, realm_global_cell, env_clean)` for an ordinary base constructor
+/// without class fields or private methods, without allocating or triggering GC.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+#[must_use]
+pub(crate) fn cell_function_ctor_info(
+    cell: CellPtr,
+) -> Option<(crate::heap::HeapBox<CodeBlock>, CellPtr, bool)> {
+    if !cell_is_function(cell) {
+        return None;
+    }
+    let data = cell_function_data_ref(cell).try_borrow().ok()?;
+    if !data.get_fields().is_empty() || !data.get_private_methods().is_empty() {
+        return None;
+    }
+    let resolved = CodeBlock::resolved(data.code());
+    if resolved.is_lazy()
+        || !resolved.has_prototype_property()
+        || !resolved.is_ordinary()
+        || resolved.is_derived_constructor()
+        || resolved.in_class_field_initializer()
+    {
+        return None;
+    }
+    let global_env = data.realm.environment();
+    let env_clean = !global_env.poisoned()
+        && data
+            .environments
+            .current_declarative_ref(global_env)
+            .is_some_and(|env| !env.with() && !env.poisoned());
+    Some((resolved, data.realm.global_object().cell_ptr(), env_clean))
+}
+
 /// Returns `(realm_global_cell, env_clean, env_ctx_bits)` for a direct pure-T2 callback call
 /// without allocating or triggering GC.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]

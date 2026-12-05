@@ -1006,3 +1006,275 @@ fn o2_poly_ic_generic_call_cold_deopt_closure_inline_and_moving_gc() {
         .expect("stress o2 eval");
     assert_eq!(got_stress, expected);
 }
+
+#[test]
+fn o3_nursery_alloc_sra_ctor_inline_and_deopt_materialization() {
+    let script = r#"
+        (function () {
+            // 1. Class constructor + pure constructor-method inlining + SRA (`raytrace` / `oo` pattern).
+            class Vec3 {
+                constructor(x, y, z) {
+                    this.x = x;
+                    this.y = y;
+                    this.z = z;
+                }
+                sub(o) {
+                    return new Vec3(this.x - o.x, this.y - o.y, this.z - o.z);
+                }
+                scale(s) {
+                    return new Vec3(this.x * s, this.y * s, this.z * s);
+                }
+                dot(o) {
+                    return this.x * o.x + this.y * o.y + this.z * o.z;
+                }
+            }
+            function sraDot(a, b) {
+                const d = a.sub(b);
+                const s = d.scale(2.0);
+                return s.dot(d);
+            }
+            const va = new Vec3(3.5, -1.25, 4.0);
+            const vb = new Vec3(1.0, 0.75, -2.0);
+            let sraSum = 0.0;
+            for (let i = 0; i < 1100; i++) {
+                sraSum += sraDot(va, vb);
+            }
+
+            class A {
+                constructor(x) { this.x = x; }
+                get() { return this.x; }
+                add(o) { return new A(this.x + o.get()); }
+            }
+            class B extends A {
+                get() { return this.x + 1; }
+            }
+            let curA = new A(0);
+            const stepB = new B(1);
+            for (let i = 0; i < 500; i++) {
+                curA = curA.add(stepB);
+            }
+
+            // 2. Escaping nursery bump allocations crossing multiple 32KB Immix blocks + GC.
+            class Node {
+                constructor(k, next) {
+                    this.key = k;
+                    this.next = next;
+                }
+            }
+            function buildChain(n) {
+                let head = null;
+                for (let i = 0; i < n; i++) {
+                    head = new Node(i, head);
+                }
+                let sum = 0;
+                let p = head;
+                while (p !== null) {
+                    sum = (sum + p.key) | 0;
+                    p = p.next;
+                }
+                return sum;
+            }
+            let chainTotal = 0;
+            for (let r = 0; r < 40; r++) {
+                chainTotal = (chainTotal + buildChain(150)) | 0;
+            }
+
+            // 3. VirtualObject exact deoptimization materialization (shared reference + shape + proto).
+            class Pt {
+                constructor(x, y) {
+                    this.x = x;
+                    this.y = y;
+                }
+            }
+            function matOnDeopt(x, y, flag) {
+                const p = new Pt(x, y);
+                const q = p;
+                const s = p.x + p.y;
+                if (flag === 1) {
+                    // Cold block truncates to Deopt(Unreached) with virtual `p` & `q` live!
+                    return [p.x, p.y, p === q, p instanceof Pt, Object.keys(p).join(",")].join(":");
+                }
+                return s;
+            }
+            let matWarm = 0;
+            for (let i = 0; i < 1100; i++) {
+                matWarm += matOnDeopt(i, i + 1, 0);
+            }
+            const matCold = matOnDeopt(17, 25, 1);
+
+            // 4. Object literal allocation (SRA + escaping + RC string fallback).
+            function makeLit(a, b, escapeFlag) {
+                const o = { a: a, nested: { v: b } };
+                const e = {};
+                if (escapeFlag) {
+                    return o.a + o.nested.v + Object.keys(e).length;
+                }
+                return o.a * 3 + o.nested.v;
+            }
+            let litAcc = 0;
+            for (let i = 0; i < 1100; i++) {
+                litAcc += makeLit(i, i + 2, false);
+            }
+            const litEsc = makeLit(10, 5, true);
+            const litStr = makeLit("hi", 7, false);
+
+            // 5. Constructor `.prototype` replacement invalidates/deopts inlined ctor.
+            function Foo(v) { this.v = v; }
+            Foo.prototype.tag = "old";
+            function makeFoo(v) { return new Foo(v); }
+            let fooSum = 0;
+            for (let i = 0; i < 1100; i++) {
+                const f = makeFoo(i);
+                fooSum += f.v + (f.tag === "old" ? 1 : 0);
+            }
+            Foo.prototype = { tag: "new" };
+            const fooAfter = makeFoo(99);
+
+            // 6. Prototype chain setter added after warmup invalidates/deopts inlined ctor.
+            class Bar {
+                constructor(x) { this.x = x; }
+            }
+            function makeBar(x) { return new Bar(x); }
+            let barAcc = 0;
+            for (let i = 0; i < 1100; i++) {
+                barAcc += makeBar(i).x;
+            }
+            let setterHit = 0;
+            Object.defineProperty(Bar.prototype, "x", {
+                set(v) { setterHit += v; },
+                configurable: true,
+            });
+            const barAfter = makeBar(42);
+
+            globalThis.__o3_sraDot = sraDot;
+            globalThis.__o3_buildChain = buildChain;
+            globalThis.__o3_makeLit = makeLit;
+
+            return [
+                Math.round(sraSum * 100),
+                curA.x,
+                chainTotal,
+                matWarm,
+                matCold,
+                litAcc,
+                litEsc,
+                litStr,
+                fooSum,
+                fooAfter.v,
+                fooAfter.tag,
+                barAcc,
+                setterHit,
+                Object.prototype.hasOwnProperty.call(barAfter, "x"),
+            ].join("|");
+        })()
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o3 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o3 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify `sraDot`, `buildChain`, and `makeLit` compiled to T2 without bailing out.
+    for name in ["__o3_sraDot", "__o3_buildChain"] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        let diag = crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
+            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(fb)));
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} should have live T2 OptCode (inv={}, flags={:#x}, diag={diag:?})",
+            crate::vm::feedback::FeedbackVector::invocation_count(fb),
+            crate::vm::feedback::FeedbackVector::flags(fb)
+        );
+    }
+
+    // Verify SRA truly eliminates heap allocation in a pure temporary Vec3 loop!
+    let sra_bench_script = r#"
+        (function () {
+            class V3 {
+                constructor(x, y, z) { this.x = x; this.y = y; this.z = z; }
+                sub(o) { return new V3(this.x - o.x, this.y - o.y, this.z - o.z); }
+                dot(o) { return this.x * o.x + this.y * o.y + this.z * o.z; }
+            }
+            const a = new V3(3.0, 4.0, 5.0);
+            const b = new V3(1.0, 2.0, 3.0);
+            function hotSra(n) {
+                let s = 0.0;
+                for (let i = 0; i < n; i++) {
+                    const d = a.sub(b);
+                    s += d.dot(d);
+                }
+                return s;
+            }
+            for (let i = 0; i < 1100; i++) hotSra(20);
+            globalThis.__o3_hotSra = hotSra;
+            return hotSra(10);
+        })()
+    "#;
+    drop(
+        def.eval(Source::from_bytes(sra_bench_script))
+            .expect("sra warmup"),
+    );
+    let hf = def
+        .global_object()
+        .get(crate::JsString::from("__o3_hotSra"), &mut def)
+        .expect("hotSra");
+    let hobj = hf.as_object().expect("hotSra obj");
+    let hfb = crate::object::cell::cell_function_feedback_cell(hobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("hotSra fb");
+    assert!(
+        crate::vm::feedback::FeedbackVector::optimized_code(hfb).is_some(),
+        "__o3_hotSra must have live T2 OptCode (inv={}, flags={:#x})",
+        crate::vm::feedback::FeedbackVector::invocation_count(hfb),
+        crate::vm::feedback::FeedbackVector::flags(hfb)
+    );
+    let alloc_before = def.heap().stats().allocated_bytes;
+    let sra_res = def
+        .eval(Source::from_bytes("__o3_hotSra(10000)"))
+        .expect("sra run");
+    let alloc_after = def.heap().stats().allocated_bytes;
+    assert_eq!(sra_res.as_number(), Some(120_000.0));
+    // 10,000 iterations of `new V3` would allocate 560,000 bytes without SRA; allow tiny eval overhead only.
+    assert!(
+        alloc_after - alloc_before < 4_096,
+        "expected SRA zero-alloc in hotSra(10000), allocated {} bytes",
+        alloc_after - alloc_before
+    );
+
+    // T2Eager mode.
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager o3 eval");
+    assert_eq!(got_eager, expected);
+
+    // Moving GC + Heap Verify + GC Zeal stress across inline nursery allocations & safepoints!
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    gc_ctx.heap_mut().set_zeal(Some(40));
+    let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc o3 eval");
+    assert_eq!(got_gc, expected);
+
+    // DeoptStress::First mode.
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o3 eval");
+    assert_eq!(got_stress, expected);
+}

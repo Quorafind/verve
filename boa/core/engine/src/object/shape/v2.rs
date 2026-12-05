@@ -1118,6 +1118,19 @@ impl ShapeCell {
         borrow_transitions(cell_ptr_from_raw_value(self.transitions.get())?).lookup_property(key)
     }
 
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[must_use]
+    pub(crate) fn lookup_add_property_transition(
+        &self,
+        key: PropertyKey,
+        attributes: SlotAttributes,
+    ) -> Option<CellPtr> {
+        if self.is_exclusive() || self.is_dictionary() {
+            return None;
+        }
+        self.lookup_property_transition(&TransitionKey::AddProperty(key, attributes))
+    }
+
     fn lookup_prototype_transition_raw(&self, proto: Option<CellPtr>) -> Option<CellPtr> {
         borrow_transitions(cell_ptr_from_raw_value(self.transitions.get())?).lookup_prototype(proto)
     }

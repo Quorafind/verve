@@ -68,6 +68,7 @@ thread_local! {
     static DEOPT_CALLS: Cell<u32> = const { Cell::new(0) };
     static LAST_DEOPT_ID: Cell<u32> = const { Cell::new(u32::MAX) };
     static ALLOC_SLOW_CALLS: Cell<u32> = const { Cell::new(0) };
+    static LAST_ALLOC_SHAPE: Cell<u64> = const { Cell::new(0) };
     static LAST_ALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
     static ALLOC_SLOW_RESULT: Cell<u64> = const { Cell::new(0) };
     static ADD_MODE: Cell<u8> = const { Cell::new(0) };
@@ -77,6 +78,7 @@ fn reset_tls() {
     DEOPT_CALLS.with(|c| c.set(0));
     LAST_DEOPT_ID.with(|c| c.set(u32::MAX));
     ALLOC_SLOW_CALLS.with(|c| c.set(0));
+    LAST_ALLOC_SHAPE.with(|c| c.set(0));
     LAST_ALLOC_BYTES.with(|c| c.set(0));
     ALLOC_SLOW_RESULT.with(|c| c.set(0));
     ADD_MODE.with(|c| c.set(0));
@@ -87,8 +89,9 @@ extern "C" fn rt_deoptimize(_jcx: *mut JitContext, deopt_id: u32) {
     LAST_DEOPT_ID.with(|c| c.set(deopt_id));
 }
 
-extern "C" fn rt_alloc_slow(_jcx: *mut JitContext, bytes: u64) -> u64 {
+extern "C" fn rt_alloc_slow(_jcx: *mut JitContext, shape_bits: u64, bytes: u64) -> u64 {
     ALLOC_SLOW_CALLS.with(|c| c.set(c.get() + 1));
+    LAST_ALLOC_SHAPE.with(|c| c.set(shape_bits));
     LAST_ALLOC_BYTES.with(|c| c.set(bytes));
     ALLOC_SLOW_RESULT.with(Cell::get)
 }
@@ -367,33 +370,35 @@ fn exec_inline_allocate_fast_and_slow_path() {
         registers: vec![FsValue::Value(p0)],
         ..empty_fs(0)
     });
-    let obj = b.emit_val(Op::Allocate(HeapRef::new(0), 4), Some(fs));
-    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 8, p0, false), None);
+    let obj = b.emit_val(Op::Allocate(HeapRef::new(0), 6), Some(fs));
+    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 32, p0, false), None);
     b.terminate(Terminator::Return(obj));
 
     let out = lower_and_compile(&b.finish(), &LowerOptions::default()).expect("compile allocate");
     let exec = ExecCode::from_bytes(&out.compiled.code);
     let table = make_runtime_table();
 
-    let mut bump_mem = [0u64; 8];
-    let mut slow_mem = [0u64; 4];
+    let mut bump_mem = [0u64; 12];
+    let mut slow_mem = [0u64; 6];
     let slow_obj = RawValue::from_object_addr(slow_mem.as_mut_ptr() as usize).unwrap();
     ALLOC_SLOW_RESULT.with(|c| c.set(slow_obj.to_bits()));
 
-    let shape_word = 0x0000_1234_5678_9AB0u64;
-    let const_pool = [shape_word];
+    let shape_addr = 0x0000_1234_5678_9AB0usize;
+    let shape_raw = RawValue::from_object_addr(shape_addr).unwrap().to_bits();
+    let expected_hdr = (shape_addr as u64) | (boa_jit_abi::HEAP_SHAPE_BIT as u64);
+    let const_pool = [shape_raw];
     let bump_start = bump_mem.as_mut_ptr() as usize;
     let mut jcx = JitContext {
         bump: Bump {
             cursor: bump_start,
-            limit: bump_start + 64,
+            limit: bump_start + 96,
         },
         runtime_table: table.as_ptr() as usize,
         const_pool: const_pool.as_ptr() as usize,
         ..JitContext::default()
     };
 
-    // First fast allocation (32 bytes).
+    // First fast allocation (48 bytes = 6 words: 4 header + 2 in-object slots).
     let payload1 = RawValue::from_i32(111).to_bits();
     let (s1, r1) = exec.call(&mut jcx, &[payload1]);
     assert_eq!(s1, Status::Ok as u32);
@@ -401,34 +406,43 @@ fn exec_inline_allocate_fast_and_slow_path() {
         r1,
         RawValue::from_object_addr(bump_start).unwrap().to_bits()
     );
-    assert_eq!(jcx.bump.cursor, bump_start + 32);
-    assert_eq!(bump_mem[0], shape_word);
-    assert_eq!(bump_mem[1], payload1);
+    assert_eq!(jcx.bump.cursor, bump_start + 48);
+    assert_eq!(bump_mem[0], expected_hdr);
+    assert_eq!(bump_mem[1], boa_jit_abi::NULL_BITS);
+    assert_eq!(bump_mem[2], boa_jit_abi::NULL_BITS);
+    assert_eq!(bump_mem[3], 0);
+    assert_eq!(bump_mem[4], payload1);
+    assert_eq!(bump_mem[5], boa_jit_abi::UNDEFINED_BITS);
     assert_eq!(ALLOC_SLOW_CALLS.with(Cell::get), 0);
 
-    // Second fast allocation (32 bytes, fills bump window exactly).
+    // Second fast allocation (48 bytes, fills bump window exactly).
     let payload2 = RawValue::from_i32(222).to_bits();
     let (s2, r2) = exec.call(&mut jcx, &[payload2]);
     assert_eq!(s2, Status::Ok as u32);
     assert_eq!(
         r2,
-        RawValue::from_object_addr(bump_start + 32)
+        RawValue::from_object_addr(bump_start + 48)
             .unwrap()
             .to_bits()
     );
-    assert_eq!(jcx.bump.cursor, bump_start + 64);
-    assert_eq!(bump_mem[4], shape_word);
-    assert_eq!(bump_mem[5], payload2);
+    assert_eq!(jcx.bump.cursor, bump_start + 96);
+    assert_eq!(bump_mem[6], expected_hdr);
+    assert_eq!(bump_mem[7], boa_jit_abi::NULL_BITS);
+    assert_eq!(bump_mem[8], boa_jit_abi::NULL_BITS);
+    assert_eq!(bump_mem[9], 0);
+    assert_eq!(bump_mem[10], payload2);
+    assert_eq!(bump_mem[11], boa_jit_abi::UNDEFINED_BITS);
     assert_eq!(ALLOC_SLOW_CALLS.with(Cell::get), 0);
 
-    // Third allocation overflows bump window and invokes RuntimeFn::AllocSlow.
+    // Third allocation overflows bump window and invokes RuntimeFn::AllocSlow(jcx, shape_raw, bytes).
     let payload3 = RawValue::from_i32(333).to_bits();
     let (s3, r3) = exec.call(&mut jcx, &[payload3]);
     assert_eq!(s3, Status::Ok as u32);
     assert_eq!(r3, slow_obj.to_bits());
     assert_eq!(ALLOC_SLOW_CALLS.with(Cell::get), 1);
-    assert_eq!(LAST_ALLOC_BYTES.with(Cell::get), 32);
-    assert_eq!(slow_mem[1], payload3);
+    assert_eq!(LAST_ALLOC_SHAPE.with(Cell::get), shape_raw);
+    assert_eq!(LAST_ALLOC_BYTES.with(Cell::get), 48);
+    assert_eq!(slow_mem[4], payload3);
 }
 
 #[test]

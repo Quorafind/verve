@@ -10,13 +10,14 @@ use std::rc::Rc;
 
 use boa_heap::{CellPtr, RawValue, ValueTag, Visitor};
 use boa_jit_abi::{
-    HOLE_BITS, JitContext, MAX_T2_SELF_RECURSION, RuntimeFn, Status, UNDEFINED_BITS, feedback_flags,
+    Bump, CELL_ALIGN, HOLE_BITS, INOBJECT_SLOTS_OFFSET, JitContext, MAX_T2_SELF_RECURSION,
+    ObjectFlags, RuntimeFn, Status, UNDEFINED_BITS, feedback_flags,
 };
 use boa_masm::Assembler;
 use boa_masm::exec::{ExecError, ExecRegion, LiveCode};
 use boa_masm::x64::{Gpr, Mem, X64};
-use boa_mir::lower::DeoptLayout;
-use boa_mir::{ConstVal, DeoptReason, Dependency, FrameState, FsValue, Repr};
+use boa_mir::{AllocId, ConstVal, DeoptReason, Dependency, FsValue, Repr, VirtualObject};
+use rustc_hash::FxHashMap;
 
 use crate::Context;
 use crate::builtins::function::{OrdinaryFunction, callee_parts, enter_ordinary_function};
@@ -24,17 +25,19 @@ use crate::environments::Environment;
 use crate::error::JsNativeError;
 use crate::heap::TracedValue;
 use crate::object::cell::{
-    cell_function_direct_info, cell_function_feedback_cell, cell_is_function,
+    alloc_ordinary_cell_in, cell_function_direct_info, cell_function_feedback_cell,
+    cell_is_function, cell_set_inobject,
 };
 use crate::object::protectors::ProtectorKind;
 use crate::object::shape::v2::TempRoot;
-use crate::object::{ErasedObjectData, cell_to_js_object};
+use crate::object::{ErasedObjectData, JsObject, cell_to_js_object};
 use crate::value::JsValue;
-use crate::vm::CompletionRecord;
 use crate::vm::baseline::code_cell::CodeCell;
 use crate::vm::feedback::{FeedbackCell, FeedbackVector};
 use crate::vm::options::DeoptStress;
 use crate::vm::sfi::SharedFunctionInfo;
+use crate::vm::source_info::SourceInfo;
+use crate::vm::{CompletionRecord, Lent};
 
 use super::code::OptCode;
 use super::emit_mem::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
@@ -69,6 +72,7 @@ pub(super) struct T2ExecCtx {
     pub(super) jcx: JitContext,
     pub(super) context: *mut Context,
     pub(super) opt_cell: usize,
+    pub(super) bump_start: usize,
     pub(super) safepoint_ret_pc: usize,
     pub(super) safepoint_caller_sp: usize,
     pub(super) last_deopt_id: u32,
@@ -91,6 +95,11 @@ impl T2SafepointTrampoline {
     /// Emits and maps the shared `CallGeneric` safepoint trampoline.
     pub(crate) fn new_call_generic(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
         Self::new_for_target(live, rt_t2_call_generic as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `AllocSlow` safepoint trampoline.
+    pub(crate) fn new_alloc_slow(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_alloc_slow as *const () as usize as u64)
     }
 
     pub(crate) fn new_for_target(live: &Rc<LiveCode>, target_addr: u64) -> Result<Self, ExecError> {
@@ -192,6 +201,86 @@ fn pin_rc_return(exec: &mut T2ExecCtx, traced: TracedValue) {
     }
 }
 
+#[inline]
+fn refresh_jit_bump(exec: &mut T2ExecCtx, heap: &boa_heap::Heap) {
+    let w = heap.jit_bump_window();
+    exec.jcx.bump = w;
+    exec.bump_start = w.cursor;
+}
+
+#[inline]
+fn sync_jit_bump(exec: &mut T2ExecCtx, heap: &mut boa_heap::Heap) {
+    let end = exec.jcx.bump.cursor;
+    if end > exec.bump_start {
+        heap.commit_jit_bump(exec.bump_start, end);
+    }
+    exec.jcx.bump = Bump::default();
+    exec.bump_start = 0;
+}
+
+struct T2BumpRefreshGuard {
+    exec: *mut T2ExecCtx,
+}
+
+impl T2BumpRefreshGuard {
+    fn new(exec: &mut T2ExecCtx) -> Self {
+        Self {
+            exec: ptr::from_mut(exec),
+        }
+    }
+}
+
+impl Drop for T2BumpRefreshGuard {
+    fn drop(&mut self) {
+        // SAFETY: `exec` and `exec.context` stay live for the full runtime helper call.
+        unsafe {
+            let exec = &mut *self.exec;
+            let context = &*exec.context;
+            refresh_jit_bump(exec, &context.heap);
+        }
+    }
+}
+
+extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, _bytes: u64) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    // Commit any prior inline-allocated nursery cells before touching the heap or triggering GC.
+    sync_jit_bump(exec, &mut context.heap);
+    let _bump_guard = T2BumpRefreshGuard::new(exec);
+
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return UNDEFINED_BITS;
+    };
+    let Some(shape_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(shape_bits))
+    else {
+        return UNDEFINED_BITS;
+    };
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: shape_bits,
+            this_bits: UNDEFINED_BITS,
+            args_ptr: ptr::null(),
+            argc: 0,
+        },
+    );
+    let shape_root = TempRoot::new(shape_cell);
+    if context.heap.should_collect() {
+        let _ = context.collect_heap_auto();
+    }
+    let obj_cell =
+        alloc_ordinary_cell_in(shape_root.cell_ptr(), ObjectFlags::EMPTY, &mut context.heap);
+    obj_cell
+        .to_raw_value()
+        .map_or(UNDEFINED_BITS, RawValue::to_bits)
+}
+
 extern "C" fn rt_t2_call_generic(
     jcx: *mut JitContext,
     callee_bits: u64,
@@ -204,6 +293,15 @@ extern "C" fn rt_t2_call_generic(
     // SAFETY: `exec.context` points to the live active `Context`.
     let context = unsafe { &mut *exec.context };
     let argc = usize::try_from(argc_u64).unwrap_or(0);
+
+    // Commit inline-allocated nursery objects before entering any nested call or GC.
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
 
     let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
         return UNDEFINED_BITS;
@@ -268,6 +366,31 @@ extern "C" fn rt_t2_call_generic(
     }
 }
 
+struct DirectShadowGuard {
+    context: *mut Context,
+}
+
+impl DirectShadowGuard {
+    #[inline]
+    fn push(context: &mut Context, source_info: *const SourceInfo) -> Self {
+        // SAFETY: `source_info` points to heap-boxed `OptCode::source_info`, which stays live and
+        // unmoved until this guard pops before returning from `try_direct_t2_call`.
+        let lent = unsafe { Lent::lend(&*source_info) };
+        context.vm.shadow_stack.push_bytecode(0, lent);
+        Self {
+            context: ptr::from_mut(context),
+        }
+    }
+}
+
+impl Drop for DirectShadowGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `context` outlives the guard across the direct T2 call.
+        unsafe { (*self.context).vm.shadow_stack.pop() };
+    }
+}
+
 fn try_direct_t2_call(
     parent_exec: &mut T2ExecCtx,
     context: &mut Context,
@@ -312,10 +435,12 @@ fn try_direct_t2_call(
         uses_this,
         is_strict,
         is_pure,
+        has_alloc,
         env_idx,
         uses_env_chain,
         global_env_len,
         realm_global_raw,
+        source_info_ptr,
     ) = unsafe {
         let opt = OptCode::from_cell(opt_cell);
         if !opt.direct_call_ok || opt.osr_pc.is_some() || opt.is_invalidated() {
@@ -333,10 +458,12 @@ fn try_direct_t2_call(
             opt.uses_this,
             opt.is_strict,
             opt.is_pure_read_only,
+            opt.has_alloc,
             opt.env_stack_idx,
             opt.uses_env_chain,
             opt.global_env_len,
             opt.realm_global.get(),
+            ptr::from_ref(opt.source_info.as_ref()),
         )
     };
 
@@ -389,12 +516,17 @@ fn try_direct_t2_call(
         },
         context: ptr::from_mut(context),
         opt_cell: opt_cell.addr(),
+        bump_start: 0,
         safepoint_ret_pc: 0,
         safepoint_caller_sp: 0,
         last_deopt_id: u32::MAX,
         rc_pin_spill: false,
         rc_pin_pool: Vec::new(),
     };
+    if has_alloc {
+        refresh_jit_bump(&mut child_exec, &context.heap);
+    }
+    let shadow_guard = DirectShadowGuard::push(context, source_info_ptr);
 
     let mut out_ret = UNDEFINED_BITS;
     // SAFETY: `entry_ptr` points to verified Cranelift machine code matching `T2EntryFn`;
@@ -403,6 +535,10 @@ fn try_direct_t2_call(
         let func: T2EntryFn = core::mem::transmute(entry_ptr);
         func(&raw mut child_exec.jcx, args_buf.as_ptr(), &raw mut out_ret)
     };
+    drop(shadow_guard);
+    if has_alloc {
+        sync_jit_bump(&mut child_exec, &mut context.heap);
+    }
 
     if status == Status::Ok as u32 {
         if is_external_rc_bits(out_ret) {
@@ -442,7 +578,7 @@ fn try_direct_t2_call(
         callee_cell,
         this_bits,
         args_slice,
-        opt_root.cell_ptr(),
+        &opt_root,
         child_exec.last_deopt_id,
         deopt_buf,
         child_exec.rc_pin_spill,
@@ -471,36 +607,34 @@ fn resume_deopted_direct_t2(
     callee_cell: CellPtr,
     this_bits: u64,
     args_slice: &[u64],
-    opt_cell: CellPtr,
+    opt_root: &TempRoot,
     deopt_id: u32,
     deopt_buf: &[u64; MAX_DEOPT_SLOTS],
     rc_pin_spill: bool,
 ) -> crate::JsResult<JsValue> {
-    // Materialize into rooted `JsValue`s before pushing the frame (so any GC is safe).
-    // SAFETY: `opt_cell` is rooted by caller's `TempRoot` and no GC runs while reading metadata.
-    let (resume_pc, materialized_js) = unsafe {
-        let opt = OptCode::from_cell(opt_cell);
-        let layout = &opt.deopt_layouts[deopt_id as usize];
-        if rc_pin_spill {
-            opt.invalidated.set(0);
-        } else {
-            opt.invalidate();
-        }
-        let fs = &opt.frame_states[layout.fs.index()];
-        let raw_vals = materialize_frame_state(fs, layout, deopt_buf, &opt.const_pool);
-        let js_vals: Vec<JsValue> = raw_vals
-            .into_iter()
-            .map(|r| TracedValue::clone_from_raw(r).into_js_value())
-            .collect();
-        (fs.bytecode_offset, js_vals)
-    };
-
+    // Root `callee`, `this`, and `args` before materialization (which may allocate virtual objects).
     let callee_obj = cell_to_js_object::<ErasedObjectData>(callee_cell);
     let this_val = TracedValue::clone_from_raw(RawValue::from_bits(this_bits)).into_js_value();
     let mut js_args = Vec::with_capacity(args_slice.len());
     for &bits in args_slice {
         js_args.push(TracedValue::clone_from_raw(RawValue::from_bits(bits)).into_js_value());
     }
+
+    // SAFETY: `opt_root` roots the live `OptCode`.
+    let (resume_pc, _) = unsafe {
+        let opt = OptCode::from_cell(opt_root.cell_ptr());
+        let layout = &opt.deopt_layouts[deopt_id as usize];
+        if rc_pin_spill {
+            opt.invalidated.set(0);
+        } else {
+            opt.invalidate();
+        }
+        (
+            opt.frame_states[layout.fs.index()].bytecode_offset,
+            layout.reason,
+        )
+    };
+    let materialized_js = materialize_frame_state_js(context, opt_root, deopt_id, deopt_buf);
 
     context.vm.stack.push(this_val);
     context.vm.stack.push(callee_obj.clone());
@@ -585,12 +719,16 @@ extern "C" fn rt_t2_get_global_decl(jcx: *mut JitContext, idx_bits: u64) -> u64 
         .map_or(HOLE_BITS, |v| TracedValue::from_js_value(v).to_bits())
 }
 
-pub(super) fn build_runtime_table(call_trampoline: *const u8) -> [*const u8; RuntimeFn::COUNT] {
+pub(super) fn build_runtime_table(
+    call_trampoline: *const u8,
+    alloc_trampoline: *const u8,
+) -> [*const u8; RuntimeFn::COUNT] {
     let mut table = [ptr::null::<u8>(); RuntimeFn::COUNT];
     table[RuntimeFn::Deoptimize.index()] = rt_t2_deoptimize as *const u8;
     table[RuntimeFn::WriteBarrier.index()] = rt_t2_write_barrier as *const u8;
     table[RuntimeFn::GetNamedGeneric.index()] = rt_t2_get_global_decl as *const u8;
     table[RuntimeFn::CallGeneric.index()] = call_trampoline;
+    table[RuntimeFn::AllocSlow.index()] = alloc_trampoline;
     table
 }
 
@@ -678,6 +816,7 @@ struct OptLaunch {
     inv_ptr: usize,
     max_args: usize,
     uses_this: bool,
+    has_alloc: bool,
     env_idx: Option<u32>,
     init_self_depth: u32,
 }
@@ -718,6 +857,7 @@ fn validate_opt_launch(context: &Context, opt_cell: CellPtr) -> Option<OptLaunch
             inv_ptr: opt.invalidated_ptr(),
             max_args: opt.max_arg_count as usize,
             uses_this: opt.uses_this,
+            has_alloc: opt.has_alloc,
             env_idx: opt.env_stack_idx,
             init_self_depth,
         })
@@ -781,7 +921,12 @@ fn invoke_opt_code(
         .baseline
         .ensure_t2_call_trampoline()
         .unwrap_or(ptr::null());
-    let table = build_runtime_table(call_tramp);
+    let alloc_tramp = context
+        .vm
+        .baseline
+        .ensure_t2_alloc_trampoline()
+        .unwrap_or(ptr::null());
+    let table = build_runtime_table(call_tramp, alloc_tramp);
     let mut deopt_buf = core::mem::MaybeUninit::<[u64; MAX_DEOPT_SLOTS]>::uninit();
     let mut exec_ctx = T2ExecCtx {
         jcx: JitContext {
@@ -796,12 +941,16 @@ fn invoke_opt_code(
         },
         context: ptr::from_mut(context),
         opt_cell: opt_root.cell_ptr().addr(),
+        bump_start: 0,
         safepoint_ret_pc: 0,
         safepoint_caller_sp: 0,
         last_deopt_id: u32::MAX,
         rc_pin_spill: false,
         rc_pin_pool: Vec::new(),
     };
+    if launch.has_alloc {
+        refresh_jit_bump(&mut exec_ctx, &context.heap);
+    }
 
     let mut out_ret = RawValue::UNDEFINED.to_bits();
     // SAFETY: `launch.entry_ptr` points to verified Cranelift machine code matching `T2EntryFn`;
@@ -810,6 +959,9 @@ fn invoke_opt_code(
         let func: T2EntryFn = core::mem::transmute(launch.entry_ptr);
         func(&raw mut exec_ctx.jcx, args_ptr, &raw mut out_ret)
     };
+    if launch.has_alloc {
+        sync_jit_bump(&mut exec_ctx, &mut context.heap);
+    }
 
     match status {
         x if x == Status::Ok as u32 => {
@@ -820,13 +972,13 @@ fn invoke_opt_code(
         }
         x if x == Status::Deopt as u32 => {
             // SAFETY: `deopt_buf` slots `0..live_values.len() (+1 if after_call)` were initialized
-            // by the cold deopt exit, and `materialize_frame_state` only reads those initialized slots.
+            // by the cold deopt exit, and `materialize_frame_state_js` only reads those initialized slots.
             let deopt_slice = unsafe {
                 core::slice::from_raw_parts(deopt_buf.as_ptr().cast::<u64>(), MAX_DEOPT_SLOTS)
             };
             handle_t2_deopt(
                 context,
-                opt_root.cell_ptr(),
+                opt_root,
                 exec_ctx.last_deopt_id,
                 deopt_slice,
                 is_osr,
@@ -927,15 +1079,15 @@ fn populate_t2_args(
 
 fn handle_t2_deopt(
     context: &mut Context,
-    opt_cell: CellPtr,
+    opt_root: &TempRoot,
     deopt_id: u32,
     deopt_buf: &[u64],
     is_osr: bool,
     rc_pin_spill: bool,
 ) {
-    // SAFETY: `opt_cell` is rooted by caller's `TempRoot` and no GC runs while reading metadata.
-    let (resume_pc, reason, materialized) = unsafe {
-        let opt = OptCode::from_cell(opt_cell);
+    // SAFETY: `opt_root` roots the live `OptCode` and no GC runs while reading metadata.
+    let (resume_pc, reason) = unsafe {
+        let opt = OptCode::from_cell(opt_root.cell_ptr());
         let layout = &opt.deopt_layouts[deopt_id as usize];
         let reason = layout.reason;
         if rc_pin_spill {
@@ -943,14 +1095,13 @@ fn handle_t2_deopt(
         } else if !(is_osr && reason == DeoptReason::Unreached) {
             opt.invalidate();
         }
-        let fs = &opt.frame_states[layout.fs.index()];
-        let vals = materialize_frame_state(fs, layout, deopt_buf, &opt.const_pool);
-        (fs.bytecode_offset, reason, vals)
+        (opt.frame_states[layout.fs.index()].bytecode_offset, reason)
     };
+    let materialized = materialize_frame_state_js(context, opt_root, deopt_id, deopt_buf);
 
     let reg_count = context.vm.frame().code_block.register_count as usize;
-    for (idx, raw) in materialized.iter().copied().enumerate() {
-        let val = TracedValue::clone_from_raw(raw);
+    for (idx, js_val) in materialized.into_iter().enumerate() {
+        let val = TracedValue::from_js_value(js_val);
         if idx < reg_count {
             context.vm.set_register_raw(idx, val);
         } else if idx == reg_count {
@@ -984,44 +1135,167 @@ fn handle_t2_deopt(
     }
 }
 
-fn materialize_frame_state(
-    fs: &FrameState,
-    layout: &DeoptLayout,
+/// Materializes a deoptimized frame's registers into GC-rooted [`JsValue`]s, allocating and
+/// populating any escape-analyzed [`VirtualObject`]s in exact Moving-GC-safe order.
+fn materialize_frame_state_js(
+    context: &mut Context,
+    opt_root: &TempRoot,
+    deopt_id: u32,
     deopt_buf: &[u64],
-    const_pool: &[core::cell::Cell<RawValue>],
-) -> Vec<RawValue> {
+) -> Vec<JsValue> {
+    // Phase 1 (zero GC): decode every raw deopt_buf slot into a GC-rooted `JsValue` and
+    // snapshot the frame state (and virtual object descriptors when needed).
+    // SAFETY: `opt_root` roots `OptCode`; no heap allocation occurs in this block.
+    let (fs, allocs, slots, after_call_ret) = unsafe {
+        let opt = OptCode::from_cell(opt_root.cell_ptr());
+        let layout = &opt.deopt_layouts[deopt_id as usize];
+        let fs = &opt.frame_states[layout.fs.index()];
+        let mut slots = Vec::with_capacity(layout.value_reprs.len());
+        for (i, &repr) in layout.value_reprs.iter().enumerate() {
+            let bits = deopt_buf.get(i).copied().unwrap_or(UNDEFINED_BITS);
+            let raw = decode_deopt_slot(bits, repr);
+            slots.push(TracedValue::clone_from_raw(raw).into_js_value());
+        }
+        let after_call_ret = fs.after_call.map(|_| {
+            let ret_bits = deopt_buf
+                .get(layout.value_reprs.len())
+                .copied()
+                .unwrap_or(UNDEFINED_BITS);
+            TracedValue::clone_from_raw(RawValue::from_bits(ret_bits)).into_js_value()
+        });
+        let has_mat = matches!(fs.this, FsValue::Materialize(_))
+            || matches!(fs.context, FsValue::Materialize(_))
+            || fs
+                .args
+                .iter()
+                .chain(&fs.registers)
+                .any(|v| matches!(v, FsValue::Materialize(_)));
+        let allocs = if has_mat {
+            opt.allocations.to_vec()
+        } else {
+            Vec::new()
+        };
+        (fs.clone(), allocs, slots, after_call_ret)
+    };
+
+    // Phase 2 (Moving-GC safe): walk values in the exact order of `boa_mir::lower::deopt::collect_live_values`.
     let mut cursor = 0usize;
+    let mut mat_cache: FxHashMap<AllocId, JsObject> = FxHashMap::default();
+    drop(resolve_fs_value(
+        fs.this,
+        &mut cursor,
+        &slots,
+        &allocs,
+        opt_root,
+        &mut mat_cache,
+        context,
+    ));
+    drop(resolve_fs_value(
+        fs.context,
+        &mut cursor,
+        &slots,
+        &allocs,
+        opt_root,
+        &mut mat_cache,
+        context,
+    ));
+    for &fv in &fs.args {
+        drop(resolve_fs_value(
+            fv,
+            &mut cursor,
+            &slots,
+            &allocs,
+            opt_root,
+            &mut mat_cache,
+            context,
+        ));
+    }
     let mut out = Vec::with_capacity(fs.registers.len());
     for &fv in &fs.registers {
-        let raw = match fv {
-            FsValue::Value(_) => {
-                let bits = deopt_buf
-                    .get(cursor)
-                    .copied()
-                    .unwrap_or(RawValue::UNDEFINED.to_bits());
-                let repr = layout
-                    .value_reprs
-                    .get(cursor)
-                    .copied()
-                    .unwrap_or(Repr::Tagged);
-                cursor += 1;
-                decode_deopt_slot(bits, repr)
-            }
-            FsValue::Const(c) => decode_const_val(c, const_pool),
-            FsValue::Undefined | FsValue::OptimizedOut | FsValue::Materialize(_) => {
-                RawValue::UNDEFINED
-            }
-        };
-        out.push(raw);
+        out.push(resolve_fs_value(
+            fv,
+            &mut cursor,
+            &slots,
+            &allocs,
+            opt_root,
+            &mut mat_cache,
+            context,
+        ));
     }
-    if let Some(dst_reg) = fs.after_call {
-        let ret_bits = deopt_buf.get(cursor).copied().unwrap_or(UNDEFINED_BITS);
+    if let (Some(dst_reg), Some(ret_val)) = (fs.after_call, after_call_ret) {
         let idx = usize::from(dst_reg.raw());
         if idx < out.len() {
-            out[idx] = RawValue::from_bits(ret_bits);
+            out[idx] = ret_val;
         }
     }
     out
+}
+
+fn resolve_fs_value(
+    fv: FsValue,
+    cursor: &mut usize,
+    slots: &[JsValue],
+    allocs: &[VirtualObject],
+    opt_root: &TempRoot,
+    mat_cache: &mut FxHashMap<AllocId, JsObject>,
+    context: &mut Context,
+) -> JsValue {
+    match fv {
+        FsValue::Value(_) => {
+            let val = slots.get(*cursor).cloned().unwrap_or_default();
+            *cursor += 1;
+            val
+        }
+        FsValue::Const(c) => {
+            // SAFETY: `opt_root` keeps `OptCode` live and relocated across any prior materializations.
+            let raw = unsafe {
+                let opt = OptCode::from_cell(opt_root.cell_ptr());
+                decode_const_val(c, &opt.const_pool)
+            };
+            TracedValue::clone_from_raw(raw).into_js_value()
+        }
+        FsValue::Undefined | FsValue::OptimizedOut => JsValue::undefined(),
+        FsValue::Materialize(aid) => {
+            if let Some(existing) = mat_cache.get(&aid) {
+                return JsValue::from(existing.clone());
+            }
+            let Some(vobj) = allocs.get(aid.index()) else {
+                return JsValue::undefined();
+            };
+            // Resolve every field value first so `cursor` advances identically to `collect_fs_value`.
+            let mut field_vals = Vec::with_capacity(vobj.fields.len());
+            for &field_fv in &vobj.fields {
+                field_vals.push(resolve_fs_value(
+                    field_fv, cursor, slots, allocs, opt_root, mat_cache, context,
+                ));
+            }
+            // Fetch the up-to-date (possibly GC-relocated) shape cell from `OptCode::const_pool`.
+            // SAFETY: `opt_root` roots `OptCode` and its traced `const_pool`.
+            let shape_raw = unsafe {
+                let opt = OptCode::from_cell(opt_root.cell_ptr());
+                opt.const_pool
+                    .get(vobj.shape.index())
+                    .map_or(RawValue::UNDEFINED, core::cell::Cell::get)
+            };
+            let Some(shape_cell) = boa_heap::cell_ptr_from_raw_value(shape_raw) else {
+                return JsValue::undefined();
+            };
+            let obj_cell =
+                alloc_ordinary_cell_in(shape_cell, ObjectFlags::EMPTY, &mut context.heap);
+            let obj = cell_to_js_object::<ErasedObjectData>(obj_cell);
+            for (&off, val) in vobj.field_offsets.iter().zip(field_vals) {
+                let off_usize = off as usize;
+                if off_usize >= INOBJECT_SLOTS_OFFSET
+                    && (off_usize - INOBJECT_SLOTS_OFFSET).is_multiple_of(CELL_ALIGN)
+                {
+                    let slot_idx = (off_usize - INOBJECT_SLOTS_OFFSET) / CELL_ALIGN;
+                    cell_set_inobject(obj.cell_ptr(), slot_idx, TracedValue::from_js_value(val));
+                }
+            }
+            mat_cache.insert(aid, obj.clone());
+            JsValue::from(obj)
+        }
+    }
 }
 
 #[inline]

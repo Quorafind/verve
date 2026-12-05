@@ -63,6 +63,8 @@ pub(crate) struct BaselineEngine {
     #[cfg(target_arch = "x86_64")]
     t2_call_trampoline: Option<T2SafepointTrampoline>,
     #[cfg(target_arch = "x86_64")]
+    t2_alloc_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
     ic_stubs: IcStubCache,
     compiled: u64,
     rejected: u64,
@@ -88,6 +90,8 @@ impl BaselineEngine {
             trampoline: None,
             #[cfg(target_arch = "x86_64")]
             t2_call_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_alloc_trampoline: None,
             #[cfg(target_arch = "x86_64")]
             ic_stubs: IcStubCache::new(),
             compiled: 0,
@@ -166,6 +170,24 @@ impl BaselineEngine {
             self.t2_call_trampoline = Some(t);
         }
         self.t2_call_trampoline
+            .as_ref()
+            .map(T2SafepointTrampoline::entry_ptr)
+    }
+
+    /// Ensures the shared T2 `AllocSlow` safepoint trampoline is compiled and returns its address.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn ensure_t2_alloc_trampoline(&mut self) -> Option<*const u8> {
+        if self.unavailable.is_some() {
+            return None;
+        }
+        if self.t2_alloc_trampoline.is_none() {
+            let Ok(t) = T2SafepointTrampoline::new_alloc_slow(&self.trampoline_live) else {
+                self.unavailable = Some(JitUnavailable::NoExecutableMemory);
+                return None;
+            };
+            self.t2_alloc_trampoline = Some(t);
+        }
+        self.t2_alloc_trampoline
             .as_ref()
             .map(T2SafepointTrampoline::entry_ptr)
     }

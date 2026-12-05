@@ -2,10 +2,11 @@
 
 use boa_jit_abi::{
     ARRAY_BUFFER_DATA_OFFSET, ARRAY_BUFFER_FLAG_DETACHED, ARRAY_BUFFER_FLAGS_OFFSET,
-    ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET, HOLE_BITS, InstanceType, OBJECT_FLAGS_OFFSET,
-    OBJECT_TAG, ObjectFlags, RuntimeFn, SHAPE_ELEMENTS_KIND_OFFSET, SHAPE_INSTANCE_TYPE_OFFSET,
-    TAG_MASK, TYPED_ARRAY_BUFFER_OFFSET, TYPED_ARRAY_BYTE_OFFSET_OFFSET, TYPED_ARRAY_FLAGS_OFFSET,
-    TYPED_ARRAY_KIND_OFFSET, jit_context_offsets,
+    ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET, HEAP_SHAPE_BIT, HOLE_BITS, InstanceType,
+    NULL_BITS, OBJECT_ELEMENTS_OFFSET, OBJECT_FLAGS_OFFSET, OBJECT_HASH_OFFSET, OBJECT_TAG,
+    ObjectFlags, RuntimeFn, SHAPE_ELEMENTS_KIND_OFFSET, SHAPE_INSTANCE_TYPE_OFFSET, TAG_MASK,
+    TYPED_ARRAY_BUFFER_OFFSET, TYPED_ARRAY_BYTE_OFFSET_OFFSET, TYPED_ARRAY_FLAGS_OFFSET,
+    TYPED_ARRAY_KIND_OFFSET, UNDEFINED_BITS, jit_context_offsets,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
@@ -564,15 +565,37 @@ impl Lowerer<'_, '_> {
 
         self.b.switch_to_block(fast_bb);
         self.store_t(next, self.jcx, jcx_offset(jit_context_offsets::CURSOR));
-        let shape_word = self.load_heap_ref(shape)?;
-        self.store_t(shape_word, cursor, 0);
+        let shape_raw = self.load_heap_ref(shape)?;
+        let shape_addr = self.untag_pointer(shape_raw);
+        let heap_bit = self.iconst64(HEAP_SHAPE_BIT as u64);
+        let header_word = self.b.ins().bor(shape_addr, heap_bit);
+        self.store_t(header_word, cursor, 0);
+        if words >= 2 {
+            let null_bits = self.iconst64(NULL_BITS);
+            self.store_t(null_bits, cursor, OBJECT_SLOTS_OFFSET);
+            if words >= 3 {
+                self.store_t(null_bits, cursor, jcx_offset(OBJECT_ELEMENTS_OFFSET));
+            }
+        }
+        if words >= 4 {
+            let zero = self.b.ins().iconst(I64, 0);
+            self.store_t(zero, cursor, jcx_offset(OBJECT_HASH_OFFSET));
+        }
+        if words > 4 {
+            let undef = self.iconst64(UNDEFINED_BITS);
+            for w in 4..words {
+                self.store_t(undef, cursor, i32::from(w) * 8);
+            }
+        }
         let tag = self.iconst64(OBJECT_TAG);
         let tagged = self.b.ins().bor(cursor, tag);
         self.b.ins().jump(done_bb, &[BlockArg::Value(tagged)]);
 
         self.b.switch_to_block(slow_bb);
+        let slow_shape = self.load_heap_ref(shape)?;
         let bytes_arg = self.b.ins().iconst(I64, bytes);
-        let slow_res = self.emit_runtime_call_raw(RuntimeFn::AllocSlow, &[bytes_arg], fs)?;
+        let slow_res =
+            self.emit_runtime_call_raw(RuntimeFn::AllocSlow, &[slow_shape, bytes_arg], fs)?;
         self.b.ins().jump(done_bb, &[BlockArg::Value(slow_res)]);
 
         self.b.switch_to_block(done_bb);

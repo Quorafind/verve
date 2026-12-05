@@ -20,7 +20,7 @@ use crate::vm::opcode::{Bytecode, Instruction};
 use super::emit_mem::OptSnapshot;
 use super::graph::{
     BuildFailure, BuiltMir, DecodedInst, GraphCtx, MAX_T2_ARGS, MAX_T2_BYTECODE_LEN,
-    MAX_T2_REGISTERS, branch_target, is_supported_instr,
+    MAX_T2_REGISTERS, branch_target, compute_reg_liveness, is_supported_instr,
 };
 
 /// Stack buffer capacity (`u64` words) passed via `args_ptr` into OSR `T2EntryFn`:
@@ -62,6 +62,7 @@ pub(crate) fn build_osr_mir_from_bytecode(
         collect_osr_region(&decoded, &all_leaders, loop_header_pc, max_backedge_pc)
             .ok_or(BuildFailure::Unsupported)?;
 
+    let live_in = compute_reg_liveness(&decoded, &all_leaders, code.register_count as usize);
     let snap = OptSnapshot::capture(context, code, fb_cell);
     let mut ctx = build_osr_ctx(
         code.register_count as usize,
@@ -70,6 +71,7 @@ pub(crate) fn build_osr_mir_from_bytecode(
         &reachable,
         loop_header_pc,
         warm_for_cold_deopt,
+        live_in,
     );
     emit_osr_blocks(
         &mut ctx,
@@ -137,7 +139,12 @@ fn outer_loop_is_pure(decoded: &[DecodedInst], target_pc: u32, backedge_pc: u32)
         if item.pc > backedge_pc {
             break;
         }
-        if !is_supported_instr(&item.instr) || matches!(item.instr, Instruction::CallReg { .. }) {
+        if !is_supported_instr(&item.instr)
+            || matches!(
+                item.instr,
+                Instruction::CallReg { .. } | Instruction::ConstructReg { .. }
+            )
+        {
             return false;
         }
     }
@@ -162,7 +169,11 @@ fn collect_osr_region(
         for item in insts {
             let in_tail = item.pc > max_backedge_pc;
             if !is_supported_instr(&item.instr)
-                || (in_tail && matches!(item.instr, Instruction::CallReg { .. }))
+                || (in_tail
+                    && matches!(
+                        item.instr,
+                        Instruction::CallReg { .. } | Instruction::ConstructReg { .. }
+                    ))
             {
                 terminated = true;
                 break;
@@ -220,6 +231,7 @@ fn build_osr_ctx(
     reachable_leaders: &[u32],
     loop_header_pc: u32,
     warm_for_cold_deopt: bool,
+    live_in: FxHashMap<u32, u128>,
 ) -> GraphCtx {
     let mut b = FuncBuilder::new();
     let entry_block = b.entry_block();
@@ -273,6 +285,7 @@ fn build_osr_ctx(
         this_param,
         env_param,
         warm_for_cold_deopt,
+        live_in,
     )
 }
 

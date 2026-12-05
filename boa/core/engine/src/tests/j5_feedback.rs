@@ -175,6 +175,7 @@ fn closures_from_same_site_share_feedback_cell_and_vector_across_moving_gc() {
 #[test]
 fn call_feedback_transitions_monomorphic_fn_to_sfi_to_megamorphic_and_clears_weak_targets() {
     let context = &mut Context::default();
+    disable_eager_t2(context);
     context.heap_mut().set_verify_on_gc(true);
     context.heap_mut().set_move_all(true);
 
