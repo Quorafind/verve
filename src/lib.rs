@@ -132,9 +132,9 @@ pub use process::{
 };
 pub use sockets::status_text;
 pub use world::{
-    MAIN_WORLD, WorldId, current_world, discard_world, in_realm, in_world, is_frame_world,
-    live_worlds, make_frame_world, make_world, object_world, world_global, world_of_global,
-    world_realm,
+    MAIN_WORLD, WorldId, caller_world, current_world, discard_world, in_realm, in_world,
+    is_frame_world, live_worlds, make_frame_world, make_world, object_world, world_global,
+    world_of_global, world_realm,
 };
 
 use std::cell::{Cell, RefCell};

@@ -258,6 +258,24 @@ impl State {
             || self.schemes.same_origin(url, &other)
     }
 
+    /// The origin of the document `doc` as `self.origin` and a message's `origin` write it:
+    /// `"null"` for an opaque one (a frame sandboxed without `allow-same-origin`), its parent's
+    /// for `about:blank` and `about:srcdoc`.
+    pub(crate) fn document_origin(&self, doc: NodeId) -> String {
+        if self.sandboxed(doc, "allow-same-origin") {
+            return "null".to_owned();
+        }
+        self.origin_text(&self.document_url(self.origin_document(doc)))
+    }
+
+    /// The origin of `url`, written: `file://` for a local page's, as Chromium writes it.
+    pub(crate) fn origin_text(&self, url: &Url) -> String {
+        if url.scheme() == "file" {
+            return "file://".to_owned();
+        }
+        self.schemes.origin_of(url)
+    }
+
     /// Whether the documents `a` and `b` have the same origin: one an opaque origin is the same
     /// as only where it came from, and a frame sandboxed without `allow-same-origin` has one.
     pub(crate) fn same_origin_documents(&self, a: NodeId, b: NodeId) -> bool {

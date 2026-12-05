@@ -39,8 +39,8 @@ impl Loader for Served {
 }
 
 /// Loads `http://page/a.html` with `page` as its markup, the rest of `served` answering what it
-/// asks for; then evaluates each of `steps`, letting what it asked for come in after it, and
-/// answers what each evaluated to.
+/// asks for; then evaluates each of `steps`, letting what it asked for come in (and the timers due
+/// within a second run) after it, and answers what each evaluated to.
 fn session(page: &str, served: &[(&str, &[u8], &'static str)], steps: &[&str]) -> Vec<String> {
     let mut served: HashMap<String, (Vec<u8>, &'static str)> = served
         .iter()
@@ -57,7 +57,9 @@ fn session(page: &str, served: &[(&str, &[u8], &'static str)], steps: &[&str]) -
             .navigate_initial(&mut page.runtime, "http://page/a.html");
         let settle = |page: &mut Page| {
             for _ in 0..200 {
-                if !page.document.pump_loads(&mut page.runtime) && !page.document.is_loading() {
+                let pumped = page.document.pump_loads(&mut page.runtime);
+                page.settle();
+                if !pumped && !page.document.is_loading() {
                     break;
                 }
             }
@@ -295,6 +297,33 @@ fn a_frames_location_and_history_move_the_frame_alone() {
             "/sub/e.html,?q,http://page/a.html",
             "",
             "d,/sub/d.html,true,http://page/a.html",
+        ]
+    );
+}
+
+#[test]
+fn a_frame_of_another_origin_is_reached_by_messages_both_ways() {
+    let page = "<script>var got = []; addEventListener('message', e => \
+                got.push([JSON.stringify(e.data), e.origin, e.source === f.contentWindow].join('|')));\
+                </script><iframe id=f src=//other/c.html></iframe>";
+    let child: &[u8] = b"<script>addEventListener('message', e => \
+        e.source.postMessage({echo: e.data, from: e.origin, self: origin}, e.origin)); \
+        parent.postMessage('ready', '*');</script>";
+    let answers = session(
+        page,
+        &[("c.html", child, "text/html")],
+        &[
+            "f.contentWindow.postMessage('hi', 'http://other'); \
+             f.contentWindow.postMessage('wrong', 'http://page'); String(f.contentDocument)",
+            "got.join(' ')",
+        ],
+    );
+    assert_eq!(
+        answers,
+        [
+            "null",
+            "\"ready\"|http://other|true \
+             {\"echo\":\"hi\",\"from\":\"http://page\",\"self\":\"http://other\"}|http://other|true"
         ]
     );
 }

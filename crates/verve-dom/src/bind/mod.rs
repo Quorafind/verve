@@ -27,6 +27,7 @@ mod geometry;
 pub mod iframe;
 mod legacy;
 pub mod live;
+mod messages;
 pub mod mse;
 mod named;
 pub mod navigation;
