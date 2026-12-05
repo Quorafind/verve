@@ -1,9 +1,10 @@
 # Frames: a realm per frame, and the origin boundary
 
-Status: 2026-12-05. Frames load their documents since 21d1a569a; steps 1 to 6 below are done
+Status: 2026-12-05. Frames load their documents since 21d1a569a; the seven steps below are done
 (`crates/verve-dom/src/bind/frames.rs`, `crates/verve-dom/src/load/frame_parse.rs`,
 `crates/verve-dom/src/bind/messages.rs`, `crates/verve-dom/src/bind/window_proxy.rs`,
-`crates/verve-dom/src/load/frame_policy.rs`), the rest is design.
+`crates/verve-dom/src/load/frame_policy.rs`, `crates/verve-dom/src/load/frame_tree.rs`,
+`crates/verve-electron/src/api/sub_frames.rs`); "Later" is what is left.
 
 ## Where we are
 
@@ -66,8 +67,10 @@ no process to cross, so the boundary is drawn by the objects a realm is given, n
 - The embedder decides where the boundary may be crossed, per frame, without turning security off
   for the window (item 4): Electron's `webSecurity: false` makes every frame of the window
   same-origin to it, as Electron does; `webFrameMain.executeJavaScript` runs in any frame's realm;
-  a session can allow a frame to show despite `X-Frame-Options` for origins it names. A browser
-  (verve-browser) crosses none.
+  an app frames a site that refuses it the way Electron apps do, taking `X-Frame-Options` away in
+  `session.webRequest.onHeadersReceived`, and an embedder of verve-dom can name origins that may be
+  framed whatever they answer (`Options::framing_allowed`). A browser (verve-browser) crosses
+  none.
 - In one process, item 5 is gone: a frame of another site costs a realm, and a message costs a
   clone.
 
@@ -81,6 +84,14 @@ registry, `localStorage` and `document.cookie` (the window's origin), `matchMedi
 viewport sizes, the selection, and the session history (a frame's navigations add no entry).
 `iframe.sandbox` is read from the attribute only: the IDL attribute (a `DOMTokenList`, as
 `relList` is) is not there yet.
+
+Left from the steps below: the initial `about:blank` window reused for the first same-origin
+document (step 5); code still running in a discarded frame's realm taken for the top window's
+(step 5); `Content-Security-Policy-Report-Only`, violation reports and `securitypolicyviolation`
+(step 6); preloads and `ipcRenderer` in frames (`nodeIntegrationInSubFrames`, step 7). The
+web-platform-tests that frame another origin need hosts that resolve: `wpt serve` with
+`browser_host` `web-platform.test` and a host resolver in `verve-wpt` that sends its names to
+`127.0.0.1`.
 
 ## Order of work
 
@@ -165,4 +176,30 @@ show no loss.
    `securitypolicyviolation` event. The web-platform-tests that frame another origin do not run
    here (`wpt serve` on `127.0.0.1` names hosts like `www.127.0.0.1`, which no URL parser
    accepts), so the unit tests in `crates/verve-dom/tests/frames.rs` cover those cases.
-7. Electron: `webSecurity: false`, frames in `webFrameMain`.
+7. Electron: `webSecurity: false`, frames in `webFrameMain`. Done, as Electron 39.8.10 does it
+   (probes in `E:/verve-test/frames-probe`):
+   - `webPreferences.webSecurity: false` turns `Options::web_security` off: every document of the
+     page reaches into every other (Blink's universal access), frames of another origin, sandboxed
+     and refused ones too, while `X-Frame-Options` and `frame-ancestors` still hold. The page's
+     loader then lets any page read a file on this machine (`fetch`, XHR, `<img>`, `<script>`).
+     Not as Electron: a `file:` frame in an `http:` page stays closed to it there (its own
+     process), and is open here.
+   - verve-dom numbers each frame and says what happens to it among the load events
+     (`LoadEvent::Frame`, `crates/verve-dom/src/load/frame_tree.rs`): made, sent to a document
+     (said before the frames that document makes; the frames of the one before are gone), loaded,
+     failed (a refused frame: `-27`, `ERR_BLOCKED_BY_RESPONSE`), gone with the frames in it.
+     `Document::frame_world` is the realm of a frame's document.
+   - The main process keeps one `WebFrameMain` for each frame (`api/sub_frames.rs`): `frames`,
+     `framesInSubtree` (level by level), `parent`, `top`, `url` (a refused frame keeps the address
+     it was sent to, of origin `null`), `origin`, `name`, `routingId` and `frameTreeNodeId` (one
+     number, no other frame of the app has it), the page's `processId`, `executeJavaScript` in the
+     frame's realm, `reload`, `webFrameMain.fromId` and `fromFrameToken`; `webContents` emits
+     `frame-created`, `did-frame-navigate`, `did-frame-finish-load`, `did-fail-provisional-load`
+     and `did-fail-load` for them with `isMainFrame` false. A frame taken out of the page is
+     disposed of: `detached` and `isDestroyed()` are true, and the rest throws "Render frame was
+     disposed before WebFrameMain could be accessed". A frame's document has no `ipcRenderer`
+     (there is no `nodeIntegrationInSubFrames`), so what `send` and `postMessage` send it is
+     dropped.
+   - An app that takes `X-Frame-Options` away in `onHeadersReceived` gets the frame shown: the
+     header is read after the session's listeners changed the response. Electron has no call
+     that names origins to be framed, so `Options::framing_allowed` is not given to its pages.

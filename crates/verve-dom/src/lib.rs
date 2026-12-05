@@ -100,7 +100,9 @@ pub use field::{Draft, utf8_offset_to_utf16, utf16_offset_to_utf8};
 pub use input::{Key, Modifiers, Pointer};
 pub use install::install;
 pub(crate) use install::install_classes;
-pub use load::{Destination, LoadError, LoadEvent, LoadRequest, LoadResult, Loader, Ready};
+pub use load::{
+    Destination, FrameEvent, LoadError, LoadEvent, LoadRequest, LoadResult, Loader, Ready,
+};
 pub use media::{
     AppendMode, EndOfStreamError, MediaCommand, MediaCommandKind, MediaError, MediaSettings,
     MediaSourceReadyState, MediaState, MediaUpdate, MseErrorKind,

@@ -53,6 +53,7 @@ pub(crate) mod session;
 pub(crate) mod session_proxy;
 pub(crate) mod session_stubs;
 pub(crate) mod shell;
+pub(crate) mod sub_frames;
 pub(crate) mod system_preferences;
 pub(crate) mod tray;
 pub(crate) mod web_contents;

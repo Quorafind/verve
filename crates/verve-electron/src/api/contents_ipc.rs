@@ -121,6 +121,7 @@ pub(crate) fn forget(context: &mut Context, id: ContentsId) {
         return;
     };
     shared(context).hub.set_devtools_open(id, false);
+    super::sub_frames::forget_page(context, id);
     let gone = state.pages.borrow_mut().remove(&id);
     if let Some(page) = gone {
         ipc_main::forget_handlers(context, &[&page.ipc, &page.frame_ipc]);

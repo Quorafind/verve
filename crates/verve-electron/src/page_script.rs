@@ -31,6 +31,16 @@ pub(crate) fn run(runtime: &mut Runtime, code: &str, world: i32) -> Result<JsVal
     evaluate(code, world, context)
 }
 
+/// Runs `code` in `world`, the realm of one of the page's frames, as [`run`] runs it in the
+/// page's.
+pub(crate) fn run_in(
+    runtime: &mut Runtime,
+    code: &str,
+    world: verve::WorldId,
+) -> Result<JsValue, JsError> {
+    evaluate(code, world, runtime.context())
+}
+
 /// Tells the main process, as `call`, how the script went: what it gave once a promise it gave is
 /// settled, or the failure. Called after what the script asked of the window (`window.open`) was
 /// queued, so the main process hears that first, as it does in Electron.
