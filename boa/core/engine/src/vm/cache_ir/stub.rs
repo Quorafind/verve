@@ -2,7 +2,10 @@
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
-use boa_heap::{CellPtr, Heap, Trace, Visitor, WeakSlot, weak_slot_ref};
+use core::cell::Cell;
+use core::mem::{align_of, offset_of, size_of};
+
+use boa_heap::{CellPtr, Heap, ManagedCell, Trace, Visitor, WeakSlot, weak_slot_ref};
 use boa_jit_abi::FeedbackIcState;
 
 use crate::JsString;
@@ -44,125 +47,185 @@ impl IcKind {
 }
 
 /// Kind of weak heap cell held inside a [`StubFieldEntry`].
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum StubFieldKind {
-    Shape,
-    Holder,
-    ValidityCell,
-    Function,
+    Shape = 0,
+    Holder = 1,
+    ValidityCell = 2,
+    Function = 3,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum StubFieldTag {
+    WeakCell = 0,
+    Offset = 1,
+    Int = 2,
+    Key = 3,
 }
 
 /// Out-of-line constant data field referenced by `FieldIdx` from a `CacheIR` opcode stream.
+///
+/// Uses a fixed `#[repr(C)]` layout so compiled T1 `CacheIR` stubs read live GC-updated
+/// [`WeakSlot`] pointers at offset `0` and scalar constants (`Offset`/`Int`) at offset `8`
+/// directly from `fields_ptr + idx * STUB_FIELD_STRIDE`.
+#[repr(C)]
 #[derive(Debug)]
-pub(crate) enum StubFieldEntry {
-    WeakCell { kind: StubFieldKind, slot: WeakSlot },
-    Offset(u32),
-    Int(i32),
-    Key(JsString),
+pub(crate) struct StubFieldEntry {
+    weak: WeakSlot,
+    scalar: u64,
+    tag: StubFieldTag,
+    weak_kind: StubFieldKind,
+    key: Option<JsString>,
 }
+
+/// Byte stride between adjacent [`StubFieldEntry`] records in `CacheIrStub::fields`.
+#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) const STUB_FIELD_STRIDE: usize = size_of::<StubFieldEntry>();
+/// Byte offset of [`WeakSlot`] (`Option<CellPtr>`, 8B) inside [`StubFieldEntry`].
+#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) const STUB_FIELD_WEAK_OFFSET: usize = offset_of!(StubFieldEntry, weak);
+/// Byte offset of `scalar` (`u64`) inside [`StubFieldEntry`].
+#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) const STUB_FIELD_SCALAR_OFFSET: usize = offset_of!(StubFieldEntry, scalar);
+
+const _: () = {
+    assert!(size_of::<WeakSlot>() == 8);
+    assert!(STUB_FIELD_WEAK_OFFSET == 0);
+    assert!(STUB_FIELD_SCALAR_OFFSET == 8);
+};
 
 impl StubFieldEntry {
     #[inline]
     #[must_use]
     pub(crate) fn weak_cell(kind: StubFieldKind, cell: CellPtr) -> Self {
-        Self::WeakCell {
-            kind,
-            slot: WeakSlot::new(Some(cell)),
+        Self {
+            weak: WeakSlot::new(Some(cell)),
+            scalar: 0,
+            tag: StubFieldTag::WeakCell,
+            weak_kind: kind,
+            key: None,
         }
     }
 
     #[inline]
     #[must_use]
     pub(crate) const fn offset(v: u32) -> Self {
-        Self::Offset(v)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn int(v: i32) -> Self {
-        Self::Int(v)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn key(k: JsString) -> Self {
-        Self::Key(k)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn as_cell(&self) -> Option<CellPtr> {
-        match self {
-            Self::WeakCell { slot, .. } => slot.get(),
-            _ => None,
+        Self {
+            weak: WeakSlot::new(None),
+            scalar: v as u64,
+            tag: StubFieldTag::Offset,
+            weak_kind: StubFieldKind::Shape,
+            key: None,
         }
     }
 
     #[inline]
     #[must_use]
+    pub(crate) const fn int(v: i32) -> Self {
+        Self {
+            weak: WeakSlot::new(None),
+            scalar: (v as i64).cast_unsigned(),
+            tag: StubFieldTag::Int,
+            weak_kind: StubFieldKind::Shape,
+            key: None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn key(k: JsString) -> Self {
+        Self {
+            weak: WeakSlot::new(None),
+            scalar: 0,
+            tag: StubFieldTag::Key,
+            weak_kind: StubFieldKind::Shape,
+            key: Some(k),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_cell(&self) -> Option<CellPtr> {
+        (self.tag == StubFieldTag::WeakCell)
+            .then(|| self.weak.get())
+            .flatten()
+    }
+
+    #[inline]
+    #[must_use]
     pub(crate) const fn as_offset(&self) -> Option<u32> {
-        match self {
-            Self::Offset(v) => Some(*v),
-            _ => None,
+        if matches!(self.tag, StubFieldTag::Offset) {
+            #[allow(clippy::cast_possible_truncation)]
+            Some(self.scalar as u32)
+        } else {
+            None
         }
     }
 
     #[inline]
     #[must_use]
     pub(crate) const fn as_int(&self) -> Option<i32> {
-        match self {
-            Self::Int(v) => Some(*v),
-            _ => None,
+        if matches!(self.tag, StubFieldTag::Int) {
+            #[allow(clippy::cast_possible_truncation)]
+            Some((self.scalar as u32).cast_signed())
+        } else {
+            None
         }
     }
 
     #[inline]
     #[must_use]
     pub(crate) fn as_key(&self) -> Option<&JsString> {
-        match self {
-            Self::Key(k) => Some(k),
-            _ => None,
-        }
+        (self.tag == StubFieldTag::Key)
+            .then_some(self.key.as_ref())
+            .flatten()
     }
 
     /// Returns `true` if this field holds a dead weak reference or an invalidated `ValidityCell`.
     #[inline]
     #[must_use]
     pub(crate) fn is_stale(&self) -> bool {
-        match self {
-            Self::WeakCell { kind, slot } => match slot.get() {
-                None => true,
-                Some(cell) if *kind == StubFieldKind::ValidityCell => {
-                    !ValidityCell::is_valid_cell(cell)
-                }
-                Some(_) => false,
-            },
-            Self::Offset(_) | Self::Int(_) | Self::Key(_) => false,
+        if self.tag != StubFieldTag::WeakCell {
+            return false;
+        }
+        match self.weak.get() {
+            None => true,
+            Some(cell) if self.weak_kind == StubFieldKind::ValidityCell => {
+                !ValidityCell::is_valid_cell(cell)
+            }
+            Some(_) => false,
         }
     }
 
     fn same_entry(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::WeakCell { kind: k1, slot: s1 }, Self::WeakCell { kind: k2, slot: s2 }) => {
-                k1 == k2 && s1.get() == s2.get()
+        if self.tag != other.tag {
+            return false;
+        }
+        match self.tag {
+            StubFieldTag::WeakCell => {
+                self.weak_kind == other.weak_kind && self.weak.get() == other.weak.get()
             }
-            (Self::Offset(a), Self::Offset(b)) => a == b,
-            (Self::Int(a), Self::Int(b)) => a == b,
-            (Self::Key(a), Self::Key(b)) => a == b,
-            _ => false,
+            StubFieldTag::Offset | StubFieldTag::Int => self.scalar == other.scalar,
+            StubFieldTag::Key => self.key == other.key,
         }
     }
 }
 
 impl Trace for StubFieldEntry {
     fn trace(&self, visitor: &mut Visitor) {
-        match self {
-            Self::WeakCell { slot, .. } => {
+        match self.tag {
+            StubFieldTag::WeakCell => {
                 visitor.note_weak_container();
-                visitor.visit_weak_slot(weak_slot_ref(slot));
+                visitor.visit_weak_slot(weak_slot_ref(&self.weak));
             }
-            Self::Key(s) => s.trace(visitor),
-            Self::Offset(_) | Self::Int(_) => {}
+            StubFieldTag::Key => {
+                if let Some(ref s) = self.key {
+                    s.trace(visitor);
+                }
+            }
+            StubFieldTag::Offset | StubFieldTag::Int => {}
         }
     }
 }
@@ -202,15 +265,49 @@ pub(crate) enum FastStub {
 }
 
 /// In-heap `CacheIR` stub cell linked from a [`FeedbackVector`] `Ic` slot.
+///
+/// The leading fields (`jit_entry`, `next`, `fields_ptr`) sit at fixed `#[repr(C)]` offsets inside
+/// `ManagedCell<CacheIrStub>` so T1 IC sites can traverse the polymorphic chain and dispatch shared
+/// compiled native stubs directly in machine code.
+#[repr(C)]
 #[derive(Debug)]
 pub(crate) struct CacheIrStub {
+    /// Compiled native stub entry address (`0` when unsupported or JIT is disabled).
+    pub(crate) jit_entry: Cell<usize>,
+    /// Next stub cell in polymorphic chain (`RawValue::NULL` or `OBJECT_TAG | next_cell`).
+    pub(crate) next: HeapOptCell,
+    /// Stable pointer to `fields[0]` (heap-allocated `Box<[StubFieldEntry]>` never moves).
+    pub(crate) fields_ptr: *const StubFieldEntry,
     pub(crate) kind: IcKind,
     pub(crate) ops: Box<[u8]>,
     pub(crate) fields: Box<[StubFieldEntry]>,
     pub(crate) fast: FastStub,
     pub(crate) ops_hash: u64,
-    pub(crate) next: HeapOptCell,
 }
+
+/// Byte offset from `ManagedCell<CacheIrStub>` start to `CacheIrStub::jit_entry` (`usize`).
+#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) const STUB_JIT_ENTRY_OFFSET: usize =
+    boa_heap::cell_header_payload_offset::<CacheIrStub>() + offset_of!(CacheIrStub, jit_entry);
+/// Byte offset from `ManagedCell<CacheIrStub>` start to `CacheIrStub::next` (`RawValue`).
+#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) const STUB_NEXT_OFFSET: usize =
+    boa_heap::cell_header_payload_offset::<CacheIrStub>() + offset_of!(CacheIrStub, next);
+/// Byte offset from `ManagedCell<CacheIrStub>` start to `CacheIrStub::fields_ptr` (`*const`).
+#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) const STUB_FIELDS_PTR_OFFSET: usize =
+    boa_heap::cell_header_payload_offset::<CacheIrStub>() + offset_of!(CacheIrStub, fields_ptr);
+
+const _: () = {
+    assert!(align_of::<CacheIrStub>() <= boa_heap::CELL_ALIGN);
+    assert!(
+        size_of::<ManagedCell<CacheIrStub>>()
+            >= boa_heap::cell_header_payload_offset::<CacheIrStub>() + size_of::<CacheIrStub>()
+    );
+    assert!(STUB_JIT_ENTRY_OFFSET == 8);
+    assert!(STUB_NEXT_OFFSET == 16);
+    assert!(STUB_FIELDS_PTR_OFFSET == 24);
+};
 
 impl Trace for CacheIrStub {
     fn trace(&self, visitor: &mut Visitor) {
@@ -232,13 +329,16 @@ impl CacheIrStub {
         verify_cache_ir(&ops, fields.len(), kind.input_count())?;
         let fast = detect_fast_stub(kind, &ops, &fields);
         let ops_hash = hash_stub_ops(kind as u8, &ops);
+        let fields_ptr = fields.as_ptr();
         Ok(Self {
+            jit_entry: Cell::new(0),
+            next: HeapOptCell::none(),
+            fields_ptr,
             kind,
             ops,
             fields,
             fast,
             ops_hash,
-            next: HeapOptCell::none(),
         })
     }
 

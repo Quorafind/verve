@@ -30,6 +30,22 @@ use super::stub::{CacheIrStub, IcKind, attach_stub_to_slot};
 
 const MAX_PROTO_CHAIN_DEPTH: usize = 1024;
 
+/// Compiles (or reuses) the shared T1 native machine-code stub when JIT is enabled, then attaches
+/// `stub` to `(fb_cell, fb_slot)`.
+fn attach_compiled_stub(
+    fb_cell: CellPtr,
+    fb_slot: u32,
+    stub: CacheIrStub,
+    context: &mut Context,
+) -> FeedbackIcState {
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    if context.vm.jit_options.enabled {
+        let entry = context.vm.baseline.compile_ic_stub(&stub);
+        stub.jit_entry.set(entry);
+    }
+    attach_stub_to_slot(fb_cell, fb_slot, stub, &mut context.heap)
+}
+
 /// Whether `vtable` runs the ordinary object's property internal methods.
 #[inline]
 #[must_use]
@@ -199,7 +215,7 @@ pub(crate) fn attach_get_length(
     }
     let (ops, fields) = w.finish();
     if let Ok(stub) = CacheIrStub::new(IcKind::GetNamed, ops, fields) {
-        let _ = attach_stub_to_slot(fb_cell, fb_slot, stub, &mut context.heap);
+        let _ = attach_compiled_stub(fb_cell, fb_slot, stub, context);
     }
 }
 
@@ -279,7 +295,7 @@ fn attach_own_get_data(
         return;
     };
     let shape_root = TempRoot::new(shape_cell);
-    let state = attach_stub_to_slot(fb_cell, fb_slot, stub, &mut context.heap);
+    let state = attach_compiled_stub(fb_cell, fb_slot, stub, context);
     if state == FeedbackIcState::Megamorphic {
         insert_megamorphic(
             shape_root.cell_ptr(),
@@ -379,7 +395,7 @@ fn attach_proto_get(
     let Ok(stub) = CacheIrStub::new(kind, ops, fields) else {
         return;
     };
-    let state = attach_stub_to_slot(live_fb, fb_slot, stub, &mut context.heap);
+    let state = attach_compiled_stub(live_fb, fb_slot, stub, context);
     if state == FeedbackIcState::Megamorphic && !accessor {
         insert_megamorphic(
             shape_root.cell_ptr(),
@@ -445,7 +461,7 @@ pub(crate) fn attach_set_named(
         let (ops, fields) = w.finish();
         if let Ok(stub) = CacheIrStub::new(IcKind::SetNamed, ops, fields) {
             let shape_root = TempRoot::new(shape_cell);
-            let state = attach_stub_to_slot(fb_cell, fb_slot, stub, &mut context.heap);
+            let state = attach_compiled_stub(fb_cell, fb_slot, stub, context);
             if state == FeedbackIcState::Megamorphic {
                 insert_megamorphic(
                     shape_root.cell_ptr(),
@@ -511,7 +527,7 @@ fn attach_proto_setter(
     w.return_unit();
     let (ops, fields) = w.finish();
     if let Ok(stub) = CacheIrStub::new(IcKind::SetNamed, ops, fields) {
-        let _ = attach_stub_to_slot(fb_root.cell_ptr(), fb_slot, stub, &mut context.heap);
+        let _ = attach_compiled_stub(fb_root.cell_ptr(), fb_slot, stub, context);
     }
 }
 
@@ -579,7 +595,7 @@ pub(crate) fn attach_add_named(
     w.return_unit();
     let (ops, fields) = w.finish();
     if let Ok(stub) = CacheIrStub::new(IcKind::SetNamed, ops, fields) {
-        let _ = attach_stub_to_slot(fb_root.cell_ptr(), fb_slot, stub, &mut context.heap);
+        let _ = attach_compiled_stub(fb_root.cell_ptr(), fb_slot, stub, context);
     }
 }
 
@@ -620,7 +636,7 @@ pub(crate) fn attach_get_keyed(
     }
     let (ops, fields) = w.finish();
     if let Ok(stub) = CacheIrStub::new(IcKind::GetKeyed, ops, fields) {
-        let _ = attach_stub_to_slot(fb_cell, fb_slot, stub, &mut context.heap);
+        let _ = attach_compiled_stub(fb_cell, fb_slot, stub, context);
     }
 }
 
@@ -655,7 +671,7 @@ pub(crate) fn attach_set_keyed(
     }
     let (ops, fields) = w.finish();
     if let Ok(stub) = CacheIrStub::new(IcKind::SetKeyed, ops, fields) {
-        let _ = attach_stub_to_slot(fb_cell, fb_slot, stub, &mut context.heap);
+        let _ = attach_compiled_stub(fb_cell, fb_slot, stub, context);
     }
 }
 

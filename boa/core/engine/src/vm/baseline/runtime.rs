@@ -15,7 +15,27 @@ use crate::Context;
 use crate::heap::TracedValue;
 use crate::vm::opcode::{Opcode, dispatch_opcode};
 
+use boa_jit_abi::RawValue;
+
 use super::trampoline::{T1Exit, T1RuntimeCtx};
+
+/// Write-barrier helper called from compiled T1 `CacheIR` store stubs when writing a heap object
+/// pointer into an existing cell (`OrdinaryObjectCell`, `SlotArrayCell`, or `ElementsCell`).
+pub(crate) extern "C" fn rt_mark_dirty_cell(cell_ptr: *mut u8) {
+    if let Some(cell) = CellPtr::from_addr(cell_ptr as usize) {
+        boa_heap::mark_dirty_cell(cell);
+    }
+}
+
+/// Slow-path register write invoked when a T1 IC load produces an external reference-counted leaf
+/// (`String` / `Symbol` / `BigInt`). Retains one reference count and updates `dst` without GC.
+pub(crate) extern "C" fn rt_store_cloned_raw(rctx_ptr: *mut T1RuntimeCtx, dst: u32, raw_bits: u64) {
+    // SAFETY: `rctx_ptr` and `rctx.context` are live during T1 execution; `raw_bits` is a live
+    // NaN-boxed value read from a rooted object/array slot with no GC in between.
+    let context = unsafe { &mut *(*rctx_ptr).context };
+    let val = TracedValue::clone_from_raw(RawValue::from_bits(raw_bits));
+    context.vm.set_register_raw(dst as usize, val);
+}
 
 /// Slow-path register write invoked when overwriting a slot that currently holds an external
 /// reference-counted leaf (`String` / `Symbol` / `BigInt`) with a non-RC `RawValue`.
