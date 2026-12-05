@@ -2865,6 +2865,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
             lazy: None,
+            sfi: crate::heap::HeapOptCell::none(),
         }
     }
 

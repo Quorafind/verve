@@ -106,6 +106,13 @@ impl<'a> ShapeView<'a> {
 
     #[inline]
     #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn is_function_kind(self) -> bool {
+        self.shape_cell().is_function_kind()
+    }
+
+    #[inline]
+    #[must_use]
     pub(crate) fn elements_kind(self) -> ElementsKind {
         self.shape_cell().elements_kind
     }
@@ -452,6 +459,12 @@ impl HeapShape {
     #[must_use]
     pub(crate) fn is_array_kind(&self) -> bool {
         self.as_view().is_array_kind()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_function_kind(&self) -> bool {
+        self.as_view().is_function_kind()
     }
 
     #[inline]

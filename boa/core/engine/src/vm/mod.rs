@@ -34,6 +34,7 @@ pub(crate) use {
     },
     completion_record::CompletionRecord,
     inline_cache::InlineCache,
+    sfi::SharedFunctionInfo,
 };
 pub use {
     call_frame::{CallFrame, GeneratorResumeKind},
@@ -50,6 +51,7 @@ mod completion_record;
 mod inline_cache;
 pub(crate) mod options;
 mod runtime_limits;
+pub(crate) mod sfi;
 
 #[cfg(feature = "jit")]
 mod jit_compat;

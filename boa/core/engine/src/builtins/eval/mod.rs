@@ -329,7 +329,10 @@ impl Eval {
         // Strict calls don't need extensions, since all strict eval calls push a new
         // function environment before evaluating.
         if !strict {
-            var_environment.extend_from_compile();
+            crate::environments::DeclarativeEnvironment::extend_from_compile_in(
+                &var_environment,
+                &mut context.heap,
+            );
         }
 
         let env_fp = context.vm.frame().environments.len() as u32;

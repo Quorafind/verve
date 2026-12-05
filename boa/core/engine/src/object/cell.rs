@@ -19,10 +19,12 @@ use boa_jit_abi::{
     ARRAY_BUFFER_MAX_BYTE_LENGTH_OFFSET, ARRAY_FLAGS_OFFSET, ARRAY_LENGTH_OFFSET,
     DATA_VIEW_BUFFER_OFFSET, DATA_VIEW_BYTE_LENGTH_OFFSET, DATA_VIEW_BYTE_OFFSET_OFFSET,
     DATA_VIEW_FLAG_AUTO_LENGTH, DATA_VIEW_FLAG_SHARED_BUFFER, DATA_VIEW_FLAGS_OFFSET,
-    INOBJECT_SLOTS_OFFSET, InstanceType, OBJECT_HEADER_SIZE, ObjectFlags,
-    TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET, TYPED_ARRAY_BYTE_OFFSET_OFFSET,
-    TYPED_ARRAY_FLAG_AUTO_LENGTH, TYPED_ARRAY_FLAG_SHARED_BUFFER, TYPED_ARRAY_FLAGS_OFFSET,
-    TYPED_ARRAY_KIND_OFFSET,
+    FUNCTION_CONTEXT_OFFSET, FUNCTION_ENTRY_OFFSET, FUNCTION_FEEDBACK_CELL_OFFSET,
+    FUNCTION_FLAT_PREFIX_SIZE, FUNCTION_HOME_OBJECT_OFFSET, FUNCTION_INITIAL_SHAPE_OFFSET,
+    FUNCTION_SFI_OFFSET, INOBJECT_SLOTS_OFFSET, InstanceType, OBJECT_HEADER_SIZE, ObjectFlags,
+    SfiFlags, TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET,
+    TYPED_ARRAY_BYTE_OFFSET_OFFSET, TYPED_ARRAY_FLAG_AUTO_LENGTH, TYPED_ARRAY_FLAG_SHARED_BUFFER,
+    TYPED_ARRAY_FLAGS_OFFSET, TYPED_ARRAY_KIND_OFFSET,
 };
 use thin_vec::ThinVec;
 
@@ -31,19 +33,21 @@ use crate::builtins::{
     Array, DataView, OrdinaryObject,
     array::ARRAY_EXOTIC_INTERNAL_METHODS,
     array_buffer::{ArrayBuffer, BufferObject, SharedArrayBuffer},
+    function::{CONSTRUCTOR_INTERNAL_METHODS, FUNCTION_INTERNAL_METHODS, OrdinaryFunction},
     typed_array::{TypedArray, TypedArrayKind, object::TYPED_ARRAY_EXOTIC_INTERNAL_METHODS},
 };
 use crate::heap::{HeapRefCell, HeapVal, TracedValue};
+use crate::vm::{CodeBlock, SharedFunctionInfo};
 
 use super::header::ObjectHeader;
 use super::internal_methods::{
     InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
     immutable_prototype::IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
 };
-use super::shape::v2::ShapeCell;
+use super::shape::v2::{ShapeCell, TempRoot};
 use super::{
-    BorrowError, BorrowMutError, NativeObject, PrivateName, Ref, RefMut, StoredPrivateElement,
-    cell_to_js_object,
+    BorrowError, BorrowMutError, JsObject, NativeObject, PrivateName, Ref, RefMut,
+    StoredPrivateElement, cell_to_js_object,
 };
 
 /// Default number of inline property slots embedded inside a plain [`OrdinaryObjectCell`].
@@ -59,6 +63,9 @@ pub(crate) const ARRAY_BUFFER_INOBJECT_START_WORDS: u16 =
 pub(crate) const TYPED_ARRAY_INOBJECT_START_WORDS: u16 = 8;
 /// Word size (`64 / 8`) of [`DataViewObjectCell`] (0 inline property slots).
 pub(crate) const DATA_VIEW_INOBJECT_START_WORDS: u16 = 8;
+/// Word size of [`FunctionObjectCell`] (0 inline property slots).
+pub(crate) const FUNCTION_INOBJECT_START_WORDS: u16 =
+    (size_of::<FunctionObjectCell>() / CELL_ALIGN) as u16;
 /// Word size (`56 / 8`) of [`NativeObjectCell`] (0 inline slots).
 pub(crate) const NATIVE_INOBJECT_START_WORDS: u16 = 7;
 
@@ -117,6 +124,23 @@ pub(crate) struct DataViewObjectCell {
     pub(crate) byte_length: Cell<u64>,
     pub(crate) dv_flags: u32,
     _pad: u32,
+}
+
+/// Fixed-layout heap cell for ECMAScript ordinary functions (`OrdinaryFunction`).
+///
+/// The first 80 bytes expose JIT-readable flat ABI fields (`sfi`, `context`, `feedback_cell`,
+/// `entry`, `initial_shape`, `home_object`) followed immediately by inline
+/// `HeapRefCell<OrdinaryFunction>` with zero outer `Box` indirection.
+#[repr(C)]
+pub(crate) struct FunctionObjectCell {
+    pub(crate) header: ObjectHeader,
+    pub(crate) sfi: Cell<RawValue>,
+    pub(crate) context: Cell<RawValue>,
+    pub(crate) feedback_cell: Cell<RawValue>,
+    pub(crate) entry: Cell<usize>,
+    pub(crate) initial_shape: Cell<RawValue>,
+    pub(crate) home_object: Cell<RawValue>,
+    pub(crate) data: HeapRefCell<OrdinaryFunction>,
 }
 
 /// Zero-overhead wrapper carrying a ZST `unit` field so erased mutable borrows need no `unsafe`.
@@ -193,6 +217,7 @@ const _: () = {
     type Ab = ArrayBufferObjectCell;
     type Ta = TypedArrayObjectCell;
     type Dv = DataViewObjectCell;
+    type FnObj = FunctionObjectCell;
     type Nat = NativeObjectCell;
     assert!(
         size_of::<Ord>() == OBJECT_HEADER_SIZE
@@ -236,6 +261,18 @@ const _: () = {
             && offset_of!(Dv, byte_offset) == DATA_VIEW_BYTE_OFFSET_OFFSET
             && offset_of!(Dv, byte_length) == DATA_VIEW_BYTE_LENGTH_OFFSET
             && offset_of!(Dv, dv_flags) == DATA_VIEW_FLAGS_OFFSET
+    );
+    assert!(
+        size_of::<FnObj>().is_multiple_of(CELL_ALIGN)
+            && align_of::<FnObj>() == CELL_ALIGN
+            && offset_of!(FnObj, header) == 0
+            && offset_of!(FnObj, sfi) == FUNCTION_SFI_OFFSET
+            && offset_of!(FnObj, context) == FUNCTION_CONTEXT_OFFSET
+            && offset_of!(FnObj, feedback_cell) == FUNCTION_FEEDBACK_CELL_OFFSET
+            && offset_of!(FnObj, entry) == FUNCTION_ENTRY_OFFSET
+            && offset_of!(FnObj, initial_shape) == FUNCTION_INITIAL_SHAPE_OFFSET
+            && offset_of!(FnObj, home_object) == FUNCTION_HOME_OBJECT_OFFSET
+            && offset_of!(FnObj, data) == FUNCTION_FLAT_PREFIX_SIZE
     );
     assert!(
         size_of::<Nat>() == 56 && align_of::<Nat>() == CELL_ALIGN && offset_of!(Nat, header) == 0
@@ -324,6 +361,38 @@ pub(crate) static TYPED_ARRAY_OBJECT_CELL_KIND: CellKind =
     fixed_cell_kind::<TypedArrayObjectCell>("TypedArrayObjectCell", trace_buffer_view_cell, None);
 pub(crate) static DATA_VIEW_OBJECT_CELL_KIND: CellKind =
     fixed_cell_kind::<DataViewObjectCell>("DataViewObjectCell", trace_buffer_view_cell, None);
+
+fn trace_function_object_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
+    // SAFETY: Invoked by STW GC on a live, initialized `FunctionObjectCell`.
+    let obj = unsafe { cell_prefix_ref::<FunctionObjectCell>(cell.cell_ptr()) };
+    obj.header.trace(visitor);
+    visitor.visit_raw_value_slot(raw_value_slot_ref(&obj.sfi));
+    visitor.visit_raw_value_slot(raw_value_slot_ref(&obj.context));
+    visitor.visit_raw_value_slot(raw_value_slot_ref(&obj.feedback_cell));
+    visitor.visit_raw_value_slot(raw_value_slot_ref(&obj.initial_shape));
+    visitor.visit_raw_value_slot(raw_value_slot_ref(&obj.home_object));
+    obj.data.trace(visitor);
+}
+
+fn finalize_function_object_cell(cell: CellRef<'_>) {
+    let base = cell.as_ptr();
+    // SAFETY: Invoked at most once on a dead/tearing-down `FunctionObjectCell` before sweep;
+    // drops inline `HeapRefCell<OrdinaryFunction>` at its verified offset.
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        ptr::drop_in_place(
+            base.add(offset_of!(FunctionObjectCell, data))
+                .cast_mut()
+                .cast::<HeapRefCell<OrdinaryFunction>>(),
+        );
+    }
+}
+
+pub(crate) static FUNCTION_OBJECT_CELL_KIND: CellKind = fixed_cell_kind::<FunctionObjectCell>(
+    "FunctionObjectCell",
+    trace_function_object_cell,
+    Some(finalize_function_object_cell),
+);
 
 #[inline]
 fn ordinary_shape_gc(cell: CellRef<'_>) -> &ShapeCell {
@@ -504,6 +573,12 @@ pub(crate) fn cell_is_data_view(cell: CellPtr) -> bool {
 
 #[inline]
 #[must_use]
+pub(crate) fn cell_is_function(cell: CellPtr) -> bool {
+    cell_shape(cell).instance_type == InstanceType::Function
+}
+
+#[inline]
+#[must_use]
 pub(crate) fn cell_is_fixed_layout(cell: CellPtr) -> bool {
     !ptr::eq(
         cell_shape(cell).instance_kind,
@@ -555,6 +630,104 @@ fn cell_native_ref<'a>(cell: CellPtr) -> &'a NativeObjectCell {
     debug_assert!(!cell_is_fixed_layout(cell));
     // SAFETY: Verified `NativeObjectCell` via its `ShapeCell::instance_kind`.
     unsafe { cell_prefix_ref(cell) }
+}
+
+/// # Safety
+/// `cell` must be a live `FunctionObjectCell` and `offset` must be a `Cell<RawValue>` prefix field.
+#[inline]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn cell_function_opt_ptr(cell: CellPtr, offset: usize) -> Option<CellPtr> {
+    debug_assert!(cell_is_function(cell));
+    // SAFETY: Forwarded from caller; `+32..80` is disjoint from `data` (`+80..`).
+    cell_ptr_from_raw_value(unsafe { &*cell.as_ptr().add(offset).cast::<Cell<RawValue>>() }.get())
+}
+
+/// # Safety
+/// `cell` must be a live `FunctionObjectCell` and `offset` must be a `Cell<RawValue>` prefix field.
+#[inline]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn cell_function_write_ptr(cell: CellPtr, offset: usize, target: CellPtr) {
+    debug_assert!(cell_is_function(cell));
+    let raw = target
+        .to_raw_value()
+        .expect("heap cell fits in 48-bit aligned RawValue");
+    // SAFETY: Forwarded from caller; `+32..80` is disjoint from `data` (`+80..`).
+    unsafe { &*cell.as_ptr().add(offset).cast::<Cell<RawValue>>() }.set(raw);
+    mark_dirty_cell(cell);
+}
+
+#[inline]
+#[allow(clippy::cast_ptr_alignment)]
+fn cell_function_data_ref<'a>(cell: CellPtr) -> &'a HeapRefCell<OrdinaryFunction> {
+    debug_assert!(cell_is_function(cell));
+    // SAFETY: Verified `FunctionObjectCell`; `data` at `+80..` is disjoint from `+0..80`.
+    unsafe { &*cell.as_ptr().add(FUNCTION_FLAT_PREFIX_SIZE).cast() }
+}
+
+#[inline]
+fn take_typed<T: 'static, U: 'static>(data: T) -> U {
+    let mut slot = Some(data);
+    coerce_any_mut(&mut slot)
+        .downcast_mut::<Option<U>>()
+        .and_then(Option::take)
+        .expect("verified TypeId")
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn cell_function_sfi(cell: CellPtr) -> Option<CellPtr> {
+    // SAFETY: `FUNCTION_SFI_OFFSET` (`+32`) is a `Cell<RawValue>` prefix field.
+    unsafe { cell_function_opt_ptr(cell, FUNCTION_SFI_OFFSET) }
+}
+#[inline]
+pub(crate) fn cell_function_set_sfi(cell: CellPtr, sfi: CellPtr) {
+    // SAFETY: `FUNCTION_SFI_OFFSET` (`+32`) is a `Cell<RawValue>` prefix field.
+    unsafe { cell_function_write_ptr(cell, FUNCTION_SFI_OFFSET, sfi) };
+}
+#[cfg(test)]
+pub(crate) fn cell_function_context(cell: CellPtr) -> Option<CellPtr> {
+    // SAFETY: `FUNCTION_CONTEXT_OFFSET` (`+40`) is a `Cell<RawValue>` prefix field.
+    unsafe { cell_function_opt_ptr(cell, FUNCTION_CONTEXT_OFFSET) }
+}
+#[cfg(test)]
+pub(crate) fn cell_function_feedback_cell(cell: CellPtr) -> Option<CellPtr> {
+    // SAFETY: `FUNCTION_FEEDBACK_CELL_OFFSET` (`+48`) is a `Cell<RawValue>` prefix field.
+    unsafe { cell_function_opt_ptr(cell, FUNCTION_FEEDBACK_CELL_OFFSET) }
+}
+#[cfg(test)]
+#[allow(clippy::cast_ptr_alignment)]
+pub(crate) fn cell_function_entry(cell: CellPtr) -> usize {
+    debug_assert!(cell_is_function(cell));
+    // SAFETY: `FUNCTION_ENTRY_OFFSET` (`+56`) holds `Cell<usize>` disjoint from `data`.
+    unsafe {
+        &*cell
+            .as_ptr()
+            .add(FUNCTION_ENTRY_OFFSET)
+            .cast::<Cell<usize>>()
+    }
+    .get()
+}
+#[inline]
+#[must_use]
+pub(crate) fn cell_function_initial_shape(cell: CellPtr) -> Option<CellPtr> {
+    // SAFETY: `FUNCTION_INITIAL_SHAPE_OFFSET` (`+64`) is a `Cell<RawValue>` prefix field.
+    unsafe { cell_function_opt_ptr(cell, FUNCTION_INITIAL_SHAPE_OFFSET) }
+}
+#[inline]
+pub(crate) fn cell_function_set_initial_shape(cell: CellPtr, shape: CellPtr) {
+    // SAFETY: `FUNCTION_INITIAL_SHAPE_OFFSET` (`+64`) is a `Cell<RawValue>` prefix field.
+    unsafe { cell_function_write_ptr(cell, FUNCTION_INITIAL_SHAPE_OFFSET, shape) };
+}
+#[inline]
+#[must_use]
+pub(crate) fn cell_function_home_object(cell: CellPtr) -> Option<JsObject> {
+    // SAFETY: `FUNCTION_HOME_OBJECT_OFFSET` (`+72`) is a `Cell<RawValue>` prefix field.
+    unsafe { cell_function_opt_ptr(cell, FUNCTION_HOME_OBJECT_OFFSET) }.map(cell_to_js_object)
+}
+#[inline]
+pub(crate) fn cell_function_set_home_object(cell: CellPtr, obj: &JsObject) {
+    // SAFETY: `FUNCTION_HOME_OBJECT_OFFSET` (`+72`) is a `Cell<RawValue>` prefix field.
+    unsafe { cell_function_write_ptr(cell, FUNCTION_HOME_OBJECT_OFFSET, obj.cell_ptr()) };
 }
 
 #[inline]
@@ -714,6 +887,19 @@ pub(crate) fn cell_vtable(cell: CellPtr) -> &'static InternalObjectMethods {
         InstanceType::Array => &ARRAY_EXOTIC_INTERNAL_METHODS,
         InstanceType::ArrayBuffer | InstanceType::DataView => &ORDINARY_INTERNAL_METHODS,
         InstanceType::TypedArray => &TYPED_ARRAY_EXOTIC_INTERNAL_METHODS,
+        InstanceType::Function => {
+            let is_ctor = cell_function_sfi(cell).is_some_and(|sfi| {
+                SharedFunctionInfo::from_cell(sfi)
+                    .flags
+                    .get()
+                    .contains(SfiFlags::HAS_PROTOTYPE_PROPERTY)
+            });
+            if is_ctor {
+                &CONSTRUCTOR_INTERNAL_METHODS
+            } else {
+                &FUNCTION_INTERNAL_METHODS
+            }
+        }
         _ => cell_native_ref(cell).vtable,
     }
 }
@@ -727,6 +913,7 @@ pub(crate) fn cell_type_name(cell: CellPtr) -> &'static str {
         InstanceType::ArrayBuffer => core::any::type_name::<ArrayBuffer>(),
         InstanceType::TypedArray => core::any::type_name::<TypedArray>(),
         InstanceType::DataView => core::any::type_name::<DataView>(),
+        InstanceType::Function => core::any::type_name::<OrdinaryFunction>(),
         _ => cell_native_ref(cell).data.data_type_name(),
     }
 }
@@ -802,6 +989,12 @@ pub(crate) fn cell_layout_for_type<T: NativeObject>(
             &DATA_VIEW_OBJECT_CELL_KIND,
             InstanceType::DataView,
             DATA_VIEW_INOBJECT_START_WORDS,
+        )
+    } else if id == TypeId::of::<OrdinaryFunction>() {
+        (
+            &FUNCTION_OBJECT_CELL_KIND,
+            InstanceType::Function,
+            FUNCTION_INOBJECT_START_WORDS,
         )
     } else {
         (
@@ -899,6 +1092,54 @@ fn alloc_view_cell_in(
     cell
 }
 
+/// Allocates a fixed-layout [`FunctionObjectCell`] with inline `HeapRefCell<OrdinaryFunction>`
+/// and lazily bound [`SharedFunctionInfo`].
+#[must_use]
+pub(crate) fn alloc_function_cell_in(
+    shape: CellPtr,
+    flags: ObjectFlags,
+    func: OrdinaryFunction,
+    heap: &mut Heap,
+) -> CellPtr {
+    let existing_sfi = func.code.sfi.get();
+    let top_ctx = func.environments.top_context_cell();
+    let sfi_raw = existing_sfi
+        .and_then(CellPtr::to_raw_value)
+        .unwrap_or(RawValue::NULL);
+    let ctx_raw = top_ctx
+        .and_then(CellPtr::to_raw_value)
+        .unwrap_or(RawValue::NULL);
+    let cell = heap.alloc_heap_shaped_raw(shape, size_of::<FunctionObjectCell>(), |b| {
+        // SAFETY: `b` is 8-byte aligned and writable for `FunctionObjectCell` fields.
+        unsafe {
+            ObjectHeader::init_fields_raw(b, RawValue::NULL, RawValue::NULL, flags);
+            write_field(b, FUNCTION_SFI_OFFSET, Cell::new(sfi_raw));
+            write_field(b, FUNCTION_CONTEXT_OFFSET, Cell::new(ctx_raw));
+            write_field(b, FUNCTION_FEEDBACK_CELL_OFFSET, Cell::new(RawValue::NULL));
+            write_field(b, FUNCTION_ENTRY_OFFSET, Cell::new(0usize));
+            write_field(b, FUNCTION_INITIAL_SHAPE_OFFSET, Cell::new(RawValue::NULL));
+            write_field(b, FUNCTION_HOME_OBJECT_OFFSET, Cell::new(RawValue::NULL));
+            write_field(b, FUNCTION_FLAT_PREFIX_SIZE, HeapRefCell::new(func));
+        }
+    });
+    if existing_sfi.is_none() {
+        let func_root = TempRoot::new(cell);
+        let code_cell = cell_function_data_ref(func_root.cell_ptr())
+            .borrow()
+            .code
+            .cell_ptr();
+        let sfi_cell = CodeBlock::shared_function_info_for_cell(code_cell, heap);
+        let live = func_root.cell_ptr();
+        cell_function_set_sfi(live, sfi_cell);
+        cell_function_data_ref(live).borrow().set_owner(live);
+        live
+    } else {
+        cell_function_data_ref(cell).borrow().set_owner(cell);
+        mark_dirty_cell(cell);
+        cell
+    }
+}
+
 /// Allocates the fixed-layout or native heap cell matching `T`.
 #[must_use]
 pub(crate) fn alloc_object_cell_in<T: NativeObject>(
@@ -913,11 +1154,7 @@ pub(crate) fn alloc_object_cell_in<T: NativeObject>(
     } else if id == TypeId::of::<Array>() {
         alloc_array_cell_in(shape, flags, 0, heap)
     } else if id == TypeId::of::<ArrayBuffer>() {
-        let mut slot = Some(data);
-        let mut ab = coerce_any_mut(&mut slot)
-            .downcast_mut::<Option<ArrayBuffer>>()
-            .and_then(Option::take)
-            .expect("ArrayBuffer");
+        let mut ab: ArrayBuffer = take_typed(data);
         let key = ab.take_init_detach_key();
         let key_is_obj = key.is_object();
         let cell = heap.alloc_heap_shaped_raw(shape, size_of::<ArrayBufferObjectCell>(), |b| {
@@ -964,6 +1201,8 @@ pub(crate) fn alloc_object_cell_in<T: NativeObject>(
             None,
             heap,
         )
+    } else if id == TypeId::of::<OrdinaryFunction>() {
+        alloc_function_cell_in(shape, flags, take_typed(data), heap)
     } else {
         let vtable = data.internal_methods();
         alloc_native_cell_in(shape, flags, vtable, data, heap)
@@ -1011,6 +1250,7 @@ pub(crate) fn cell_is<U: NativeObject>(cell: CellPtr) -> bool {
         InstanceType::ArrayBuffer => TypeId::of::<U>() == TypeId::of::<ArrayBuffer>(),
         InstanceType::TypedArray => TypeId::of::<U>() == TypeId::of::<TypedArray>(),
         InstanceType::DataView => TypeId::of::<U>() == TypeId::of::<DataView>(),
+        InstanceType::Function => TypeId::of::<U>() == TypeId::of::<OrdinaryFunction>(),
         _ => cell_native_ref(cell).data.data_type_id() == TypeId::of::<U>(),
     }
 }
@@ -1069,7 +1309,22 @@ fn cell_downcast_ref_inner<'a, U: NativeObject>(
                 coerce_any(ab).downcast_ref::<U>().expect("ArrayBuffer")
             }))
         }
-        InstanceType::ArrayBuffer | InstanceType::TypedArray | InstanceType::DataView => None,
+        InstanceType::Function if TypeId::of::<U>() == TypeId::of::<OrdinaryFunction>() => {
+            let rc = cell_function_data_ref(cell);
+            let g = if fallible {
+                rc.try_borrow().ok()?
+            } else {
+                rc.borrow()
+            };
+            g.set_owner(cell);
+            Some(Ref::map(g, |f| {
+                coerce_any(f).downcast_ref::<U>().expect("OrdinaryFunction")
+            }))
+        }
+        InstanceType::ArrayBuffer
+        | InstanceType::TypedArray
+        | InstanceType::DataView
+        | InstanceType::Function => None,
         _ => {
             let rc = cell_native_ref(cell)
                 .data
@@ -1108,7 +1363,25 @@ fn cell_downcast_mut_inner<'a, U: NativeObject>(
                 coerce_any_mut(ab).downcast_mut::<U>().expect("ArrayBuffer")
             }))
         }
-        InstanceType::ArrayBuffer | InstanceType::TypedArray | InstanceType::DataView => None,
+        InstanceType::Function if TypeId::of::<U>() == TypeId::of::<OrdinaryFunction>() => {
+            let rc = cell_function_data_ref(cell);
+            let g = if fallible {
+                rc.try_borrow_mut().ok()?
+            } else {
+                rc.borrow_mut()
+            };
+            g.set_owner(cell);
+            mark_dirty_cell(cell);
+            Some(RefMut::map(g, |f| {
+                coerce_any_mut(f)
+                    .downcast_mut::<U>()
+                    .expect("OrdinaryFunction")
+            }))
+        }
+        InstanceType::ArrayBuffer
+        | InstanceType::TypedArray
+        | InstanceType::DataView
+        | InstanceType::Function => None,
         _ => {
             let rc = cell_native_ref(cell)
                 .data

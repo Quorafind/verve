@@ -489,16 +489,21 @@ impl BuiltInCallable<'_, '_> {
     }
 
     pub(crate) fn build(self) -> JsFunction {
-        let object = self.realm.intrinsics().templates().function().create_in(
-            NativeFunctionObject {
-                f: NativeFunction::from_fn_ptr(self.function),
-                name: self.name.clone(),
-                constructor: None,
-                realm: Some(self.realm.clone()),
-            },
-            vec![JsValue::new(self.length), JsValue::new(self.name)],
-            self.heap,
-        );
+        let object = self
+            .realm
+            .intrinsics()
+            .templates()
+            .native_function()
+            .create_in(
+                NativeFunctionObject {
+                    f: NativeFunction::from_fn_ptr(self.function),
+                    name: self.name.clone(),
+                    constructor: None,
+                    realm: Some(self.realm.clone()),
+                },
+                vec![JsValue::new(self.length), JsValue::new(self.name)],
+                self.heap,
+            );
 
         JsFunction::from_object_unchecked(object)
     }

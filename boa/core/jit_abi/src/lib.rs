@@ -117,6 +117,57 @@ pub const ELEMENTS_DATA_OFFSET: usize = 16;
 /// Byte offset of `ShapeCell::instance_kind` (`&'static CellKind`).
 pub const SHAPE_INSTANCE_KIND_OFFSET: usize = 8;
 
+/// Byte offset of `FunctionObjectCell::sfi` (`Cell<RawValue>`).
+pub const FUNCTION_SFI_OFFSET: usize = 32;
+/// Byte offset of `FunctionObjectCell::context` (`Cell<RawValue>`).
+pub const FUNCTION_CONTEXT_OFFSET: usize = 40;
+/// Byte offset of `FunctionObjectCell::feedback_cell` (`Cell<RawValue>`).
+pub const FUNCTION_FEEDBACK_CELL_OFFSET: usize = 48;
+/// Byte offset of `FunctionObjectCell::entry` (`Cell<usize>`).
+pub const FUNCTION_ENTRY_OFFSET: usize = 56;
+/// Byte offset of `FunctionObjectCell::initial_shape` (`Cell<RawValue>`).
+pub const FUNCTION_INITIAL_SHAPE_OFFSET: usize = 64;
+/// Byte offset of `FunctionObjectCell::home_object` (`Cell<RawValue>`).
+pub const FUNCTION_HOME_OBJECT_OFFSET: usize = 72;
+/// Byte size of the flat JIT-visible prefix of `FunctionObjectCell` (`+0..80`).
+pub const FUNCTION_FLAT_PREFIX_SIZE: usize = 80;
+
+/// Byte offset of `SharedFunctionInfo::bytecode` (`Cell<RawValue>`).
+pub const SFI_BYTECODE_OFFSET: usize = 8;
+/// Byte offset of `SharedFunctionInfo::feedback_metadata` (`Cell<RawValue>`).
+pub const SFI_FEEDBACK_METADATA_OFFSET: usize = 16;
+/// Byte offset of `SharedFunctionInfo::baseline_code` (`Cell<RawValue>`).
+pub const SFI_BASELINE_CODE_OFFSET: usize = 24;
+/// Byte offset of `SharedFunctionInfo::length` (`u16`).
+pub const SFI_LENGTH_OFFSET: usize = 32;
+/// Byte offset of `SharedFunctionInfo::formal_count` (`u16`).
+pub const SFI_FORMAL_COUNT_OFFSET: usize = 34;
+/// Byte offset of `SharedFunctionInfo::expected_properties` (`Cell<u16>`).
+pub const SFI_EXPECTED_PROPERTIES_OFFSET: usize = 36;
+/// Byte offset of `SharedFunctionInfo::kind` (`FunctionKind`).
+pub const SFI_KIND_OFFSET: usize = 38;
+/// Byte offset of `SharedFunctionInfo::tier` (`Cell<TierState>`).
+pub const SFI_TIER_OFFSET: usize = 39;
+/// Byte offset of `SharedFunctionInfo::flags` (`Cell<SfiFlags>`).
+pub const SFI_FLAGS_OFFSET: usize = 40;
+/// Byte offset of `SharedFunctionInfo::deopt_count` (`Cell<u16>`).
+pub const SFI_DEOPT_COUNT_OFFSET: usize = 44;
+/// Byte offset of `SharedFunctionInfo::opt_attempts` (`Cell<u16>`).
+pub const SFI_OPT_ATTEMPTS_OFFSET: usize = 46;
+/// Fixed byte size of `SharedFunctionInfo`.
+pub const SFI_SIZE: usize = 48;
+
+/// Byte offset of `ContextHeader::parent` (`Cell<RawValue>`).
+pub const CONTEXT_PARENT_OFFSET: usize = 8;
+/// Byte offset of `ContextHeader::length` (`u32`).
+pub const CONTEXT_LENGTH_OFFSET: usize = 16;
+/// Byte offset of `ContextHeader::flags` (`Cell<u32>`).
+pub const CONTEXT_FLAGS_OFFSET: usize = 20;
+/// Byte offset of the first `TracedValue` slot in `ContextCell`.
+pub const CONTEXT_SLOTS_OFFSET: usize = 24;
+/// `ContextHeader::flags` bit: dynamic `eval` may have added bindings to this scope chain.
+pub const CONTEXT_FLAG_POISONED: u32 = 1 << 0;
+
 /// Coarse runtime classification stored on `ShapeCell` to dispatch object internal methods.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -252,6 +303,63 @@ define_u32_flags! {
         const WATCHED = 1 << 5;
         const DEPRECATED = 1 << 6;
         const STABLE = 1 << 7;
+    }
+}
+
+/// Execution tier state stored on `SharedFunctionInfo::tier`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TierState {
+    /// Executing in the T0 bytecode interpreter.
+    #[default]
+    Interpreted = 0,
+    /// Executing in the T1 baseline template JIT.
+    Baseline = 1,
+    /// Executing in the T2 optimizing JIT.
+    Optimized = 2,
+    /// T1 baseline compilation failed or was disabled for this function.
+    BaselineFailed = 3,
+    /// T2 optimizing compilation failed or hit the retry limit.
+    OptimizedFailed = 4,
+}
+
+/// ECMAScript function kind stored on `SharedFunctionInfo::kind`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum FunctionKind {
+    /// Ordinary function declaration or expression.
+    #[default]
+    Normal = 0,
+    /// Arrow function (`=>`) with lexical `this`.
+    Arrow = 1,
+    /// Concise method, getter, or setter without a `"prototype"` property.
+    Method = 2,
+    /// Base class constructor (`class C {}`).
+    BaseConstructor = 3,
+    /// Derived class constructor (`class D extends B {}`).
+    DerivedConstructor = 4,
+    /// Generator function (`function*`).
+    Generator = 5,
+    /// Async function (`async function`).
+    Async = 6,
+    /// Async generator function (`async function*`).
+    AsyncGenerator = 7,
+}
+
+define_u32_flags! {
+    /// Per-`SharedFunctionInfo` 32-bit flag word stored in `SharedFunctionInfo::flags`.
+    pub struct SfiFlags {
+        const STRICT = 1 << 0;
+        const HAS_BINDING_IDENTIFIER = 1 << 1;
+        const IS_CLASS_CONSTRUCTOR = 1 << 2;
+        const IN_CLASS_FIELD_INITIALIZER = 1 << 3;
+        const IS_DERIVED_CONSTRUCTOR = 1 << 4;
+        const IS_ASYNC = 1 << 5;
+        const IS_GENERATOR = 1 << 6;
+        const HAS_PROTOTYPE_PROPERTY = 1 << 7;
+        const HAS_FUNCTION_SCOPE = 1 << 8;
+        const IS_LAZY = 1 << 9;
+        const LEXICAL_THIS = 1 << 10;
     }
 }
 
@@ -584,6 +692,38 @@ const _: () = {
     assert!(size_of::<ElementsKind>() == 1);
     assert!(size_of::<ObjectFlags>() == 4);
     assert!(size_of::<ShapeFlags>() == 4);
+    assert!(size_of::<TierState>() == 1 && size_of::<FunctionKind>() == 1);
+    assert!(size_of::<SfiFlags>() == 4);
+    assert!(
+        FUNCTION_SFI_OFFSET == OBJECT_HEADER_SIZE
+            && FUNCTION_CONTEXT_OFFSET == 40
+            && FUNCTION_FEEDBACK_CELL_OFFSET == 48
+            && FUNCTION_ENTRY_OFFSET == 56
+            && FUNCTION_INITIAL_SHAPE_OFFSET == 64
+            && FUNCTION_HOME_OBJECT_OFFSET == 72
+            && FUNCTION_FLAT_PREFIX_SIZE == 80
+    );
+    assert!(
+        SFI_BYTECODE_OFFSET == 8
+            && SFI_FEEDBACK_METADATA_OFFSET == 16
+            && SFI_BASELINE_CODE_OFFSET == 24
+            && SFI_LENGTH_OFFSET == 32
+            && SFI_FORMAL_COUNT_OFFSET == 34
+            && SFI_EXPECTED_PROPERTIES_OFFSET == 36
+            && SFI_KIND_OFFSET == 38
+            && SFI_TIER_OFFSET == 39
+            && SFI_FLAGS_OFFSET == 40
+            && SFI_DEOPT_COUNT_OFFSET == 44
+            && SFI_OPT_ATTEMPTS_OFFSET == 46
+            && SFI_SIZE == 48
+    );
+    assert!(
+        CONTEXT_PARENT_OFFSET == 8
+            && CONTEXT_LENGTH_OFFSET == 16
+            && CONTEXT_FLAGS_OFFSET == 20
+            && CONTEXT_SLOTS_OFFSET == 24
+            && CONTEXT_FLAG_POISONED == 1
+    );
 };
 
 /// Status code returned across the `extern "C"` JIT/runtime boundary.
@@ -819,5 +959,17 @@ mod tests {
         let sf = ShapeFlags::STABLE.union(ShapeFlags::PROTOTYPE_SHAPE);
         assert!(sf.contains(ShapeFlags::STABLE));
         assert_eq!(ShapeFlags::from_bits_truncate(u32::MAX), ShapeFlags::ALL);
+
+        assert_eq!(TierState::default(), TierState::Interpreted);
+        assert_eq!(TierState::OptimizedFailed as u8, 4);
+        assert_eq!(FunctionKind::default(), FunctionKind::Normal);
+        assert_eq!(FunctionKind::AsyncGenerator as u8, 7);
+        let sfi_flags = SfiFlags::STRICT | SfiFlags::HAS_PROTOTYPE_PROPERTY | SfiFlags::IS_LAZY;
+        assert!(sfi_flags.contains(SfiFlags::HAS_PROTOTYPE_PROPERTY));
+        assert!(
+            !sfi_flags
+                .difference(SfiFlags::IS_LAZY)
+                .contains(SfiFlags::IS_LAZY)
+        );
     }
 }

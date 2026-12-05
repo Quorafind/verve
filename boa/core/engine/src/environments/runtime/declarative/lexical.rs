@@ -1,47 +1,52 @@
-use boa_heap::Trace;
+use boa_heap::{CellPtr, Heap, Trace};
 
-use crate::{
-    JsValue,
-    heap::{HeapRefCell, HeapVal},
-};
+use crate::JsValue;
+use crate::environments::ContextCellHandle;
+
 #[derive(Debug, Trace)]
 pub(crate) struct LexicalEnvironment {
-    bindings: HeapRefCell<Vec<Option<HeapVal>>>,
+    bindings: ContextCellHandle,
 }
 
 impl LexicalEnvironment {
-    /// Creates a new `LexicalEnvironment`.
-    pub(crate) fn new(bindings: u32) -> Self {
+    /// Creates a new `LexicalEnvironment` backed by an in-heap `ContextCell`.
+    pub(crate) fn new_in(parent: Option<CellPtr>, bindings: u32, heap: &mut Heap) -> Self {
         Self {
-            bindings: HeapRefCell::new(vec![None; bindings as usize]),
+            bindings: ContextCellHandle::alloc_in(parent, bindings, heap),
         }
     }
 
-    /// Gets the binding value from the environment by it's index.
+    /// Returns the underlying `ContextCell` pointer.
+    #[inline]
+    pub(crate) fn context_cell(&self) -> CellPtr {
+        self.bindings.cell_ptr()
+    }
+
+    /// Sets or clears the `CONTEXT_FLAG_POISONED` flag on the backing `ContextCell`.
+    #[inline]
+    pub(crate) fn set_poisoned(&self, poisoned: bool) {
+        self.bindings.set_poisoned(poisoned);
+    }
+
+    /// Gets the binding value from the environment by its index.
     ///
     /// # Panics
     ///
-    /// Panics if the binding value is out of range or not initialized.
+    /// Panics if the binding index is out of range.
     #[track_caller]
+    #[inline]
     pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
-        self.bindings.borrow()[index as usize]
-            .as_ref()
-            .map(HeapVal::to_js_value)
+        self.bindings.get(index)
     }
 
     /// Sets the binding value from the environment by index.
     ///
     /// # Panics
     ///
-    /// Panics if the binding value is out of range.
+    /// Panics if the binding index is out of range.
     #[track_caller]
+    #[inline]
     pub(super) fn set(&self, index: u32, value: JsValue) {
-        self.bindings.borrow_mut()[index as usize] = Some(HeapVal::from_js_value(value));
-    }
-
-    /// Gets the bindings of this poisonable environment.
-    #[expect(dead_code)]
-    pub(crate) const fn bindings(&self) -> &HeapRefCell<Vec<Option<HeapVal>>> {
-        &self.bindings
+        self.bindings.set(index, value);
     }
 }

@@ -1,15 +1,16 @@
 use boa_ast::scope::Scope;
-use boa_heap::Trace;
+use boa_heap::{CellPtr, Heap, Trace};
 use std::cell::RefCell;
 
 use crate::{
     JsNativeError, JsObject, JsResult, JsValue,
     builtins::function::OrdinaryFunction,
+    environments::ContextCellHandle,
     heap::{HeapObj, HeapRefCell, HeapVal},
 };
 #[derive(Debug, Trace)]
 pub(crate) struct FunctionEnvironment {
-    bindings: HeapRefCell<Vec<Option<HeapVal>>>,
+    bindings: ContextCellHandle,
     #[boa_heap(ignore)]
     deletable_bindings: RefCell<Vec<bool>>,
     #[boa_heap(ignore)]
@@ -22,15 +23,39 @@ pub(crate) struct FunctionEnvironment {
 }
 
 impl FunctionEnvironment {
-    /// Creates a new `FunctionEnvironment`.
-    pub(crate) fn new(bindings_count: u32, slots: FunctionSlots, scope: Scope) -> Self {
+    /// Creates a new `FunctionEnvironment` backed by an in-heap `ContextCell`.
+    pub(crate) fn new_in(
+        parent: Option<CellPtr>,
+        bindings_count: u32,
+        slots: FunctionSlots,
+        scope: Scope,
+        heap: &mut Heap,
+    ) -> Self {
         Self {
-            bindings: HeapRefCell::new(vec![None; bindings_count as usize]),
+            bindings: ContextCellHandle::alloc_in(parent, bindings_count, heap),
             deletable_bindings: RefCell::new(vec![false; bindings_count as usize]),
             deleted_bindings: RefCell::new(vec![false; bindings_count as usize]),
             slots: Box::new(slots),
             scope,
         }
+    }
+
+    /// Returns the underlying `ContextCell` pointer.
+    #[inline]
+    pub(crate) fn context_cell(&self) -> CellPtr {
+        self.bindings.cell_ptr()
+    }
+
+    /// Returns the current number of binding slots stored in the backing `ContextCell`.
+    #[inline]
+    pub(crate) fn bindings_len(&self) -> u32 {
+        self.bindings.len()
+    }
+
+    /// Sets or clears the `CONTEXT_FLAG_POISONED` flag on the backing `ContextCell`.
+    #[inline]
+    pub(crate) fn set_poisoned(&self, poisoned: bool) {
+        self.bindings.set_poisoned(poisoned);
     }
 
     /// Gets the slots of this function environment.
@@ -43,46 +68,38 @@ impl FunctionEnvironment {
         &self.scope
     }
 
-    /// Gets the binding value from the environment by it's index.
+    /// Gets the binding value from the environment by its index.
     ///
     /// # Panics
     ///
-    /// Panics if the binding value is out of range or not initialized.
+    /// Panics if the binding index is out of range.
     #[track_caller]
+    #[inline]
     pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
-        self.bindings.borrow()[index as usize]
-            .as_ref()
-            .map(HeapVal::to_js_value)
+        self.bindings.get(index)
     }
 
     /// Sets the binding value from the environment by index.
     ///
     /// # Panics
     ///
-    /// Panics if the binding value is out of range.
+    /// Panics if the binding index is out of range.
     #[track_caller]
+    #[inline]
     pub(super) fn set(&self, index: u32, value: JsValue) {
-        self.bindings.borrow_mut()[index as usize] = Some(HeapVal::from_js_value(value));
+        self.bindings.set(index, value);
     }
 
-    pub(crate) fn extend_from_compile(&self) {
-        let compile_bindings_len = self.scope.num_bindings() as usize;
-        let mut bindings = self.bindings.borrow_mut();
-        let bindings_len = bindings.len();
-
-        if compile_bindings_len <= bindings_len {
-            return;
-        }
-
-        bindings.resize(compile_bindings_len, None);
+    /// Installs a freshly grown `ContextCell` and marks newly added `eval` bindings deletable.
+    pub(super) fn apply_extended_context(&self, new_ctx: CellPtr, new_len: usize) {
+        let old_len = self.bindings.len() as usize;
+        self.bindings.replace_cell_ptr(new_ctx);
 
         let mut deletable_bindings = self.deletable_bindings.borrow_mut();
-        deletable_bindings.resize(compile_bindings_len, false);
-        deletable_bindings[bindings_len..].fill(true);
+        deletable_bindings.resize(new_len, false);
+        deletable_bindings[old_len..].fill(true);
 
-        self.deleted_bindings
-            .borrow_mut()
-            .resize(compile_bindings_len, false);
+        self.deleted_bindings.borrow_mut().resize(new_len, false);
     }
 
     pub(crate) fn is_deleted_binding(&self, index: u32) -> bool {
@@ -125,7 +142,7 @@ impl FunctionEnvironment {
             return false;
         }
 
-        self.bindings.borrow_mut()[index] = None;
+        self.bindings.clear_slot(index as u32);
         self.deleted_bindings.borrow_mut()[index] = true;
         true
     }

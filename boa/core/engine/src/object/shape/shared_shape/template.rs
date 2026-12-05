@@ -4,11 +4,11 @@ use boa_heap::{Heap, Trace};
 use boa_jit_abi::{ElementsKind, ObjectFlags};
 
 use crate::JsValue;
-use crate::builtins::{Array, OrdinaryObject};
+use crate::builtins::{Array, OrdinaryObject, function::OrdinaryFunction};
 use crate::heap::TracedValue;
 use crate::object::cell::{
-    AccessorPair, alloc_array_cell_in, alloc_native_cell_in, alloc_ordinary_cell_in, cell_header,
-    cell_set_inobject,
+    AccessorPair, alloc_array_cell_in, alloc_function_cell_in, alloc_native_cell_in,
+    alloc_ordinary_cell_in, cell_header, cell_set_inobject,
 };
 use crate::object::elements::Elements;
 use crate::object::shape::v2::{PropertyKind, ShapeCell, TempRoot, borrow_descriptors};
@@ -69,8 +69,10 @@ impl ObjectTemplate {
     ) -> JsObject {
         let is_ordinary = TypeId::of::<T>() == TypeId::of::<OrdinaryObject>();
         let is_array = TypeId::of::<T>() == TypeId::of::<Array>();
+        let is_function = TypeId::of::<T>() == TypeId::of::<OrdinaryFunction>();
         debug_assert_eq!(is_ordinary, self.shape.is_ordinary_kind());
         debug_assert_eq!(is_array, self.shape.is_array_kind());
+        debug_assert_eq!(is_function, self.shape.is_function_kind());
 
         let shape_root = TempRoot::new(self.shape.cell_ptr());
         let packed = pack_template_values(&shape_root, storage, heap);
@@ -97,6 +99,14 @@ impl ObjectTemplate {
             alloc_ordinary_cell_in(shape_root.cell_ptr(), ObjectFlags::EMPTY, heap)
         } else if is_array {
             alloc_array_cell_in(shape_root.cell_ptr(), ObjectFlags::EMPTY, 0, heap)
+        } else if is_function {
+            let mut slot = Some(data);
+            let any: &mut dyn core::any::Any = &mut slot;
+            let func = any
+                .downcast_mut::<Option<OrdinaryFunction>>()
+                .and_then(Option::take)
+                .expect("OrdinaryFunction");
+            alloc_function_cell_in(shape_root.cell_ptr(), ObjectFlags::EMPTY, func, heap)
         } else {
             let vtable = data.internal_methods();
             alloc_native_cell_in(

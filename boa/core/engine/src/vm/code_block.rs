@@ -14,7 +14,9 @@ use crate::{
 };
 use bitflags::bitflags;
 use boa_ast::scope::{BindingLocator, Scope};
-use boa_heap::{Trace, WeakSlot, weak_slot_ref};
+use boa_heap::{
+    CellPtr, Heap, Trace, WeakSlot, managed_payload_ref, mark_dirty_cell, weak_slot_ref,
+};
 use boa_interner::Interner;
 use boa_jit_abi::ElementsKind;
 use itertools::Itertools;
@@ -28,6 +30,7 @@ use thin_vec::ThinVec;
 use super::{
     InlineCache,
     opcode::{Address, Bytecode, Instruction, InstructionIterator},
+    sfi::{SharedFunctionInfo, function_kind_from_code_block, sfi_flags_from_code_block},
     source_info::{SourceInfo, SourceMap, SourcePath},
 };
 
@@ -131,13 +134,13 @@ pub(crate) struct GlobalFunctionBinding {
 pub(crate) struct LiteralShapeCache(RefCell<Option<(WeakShape, WeakSlot)>>);
 
 impl LiteralShapeCache {
-    pub(crate) fn get(&self, proto: boa_heap::CellPtr) -> Option<boa_heap::CellPtr> {
+    pub(crate) fn get(&self, proto: CellPtr) -> Option<CellPtr> {
         let g = self.0.borrow();
         let (s, p) = g.as_ref()?;
         (p.get() == Some(proto)).then(|| s.upgrade_cell()).flatten()
     }
 
-    pub(crate) fn set(&self, shape: boa_heap::CellPtr, proto: boa_heap::CellPtr) {
+    pub(crate) fn set(&self, shape: CellPtr, proto: CellPtr) {
         *self.0.borrow_mut() = Some((WeakShape::from_cell_ptr(shape), WeakSlot::new(Some(proto))));
     }
 }
@@ -313,6 +316,9 @@ pub struct CodeBlock {
     /// the compiled code. Such a code block has no bytecode of its own and never runs; its
     /// function objects run the compiled one. `None` for code compiled at once.
     pub(crate) lazy: Option<Box<LazyCode>>,
+
+    /// Lazily allocated [`SharedFunctionInfo`] cell shared by all closures of this `CodeBlock`.
+    pub(crate) sfi: HeapOptCell,
 }
 
 /// The body of a function that is compiled when the function is first called (see
@@ -369,7 +375,7 @@ impl LazyCode {
         stub: &HeapBox<CodeBlock>,
         eager: bool,
         interner: &mut Interner,
-        heap: &mut boa_heap::Heap,
+        heap: &mut Heap,
     ) -> Result<HeapBox<CodeBlock>, &'static str> {
         if let Some(code) = self.get() {
             return Ok(code);
@@ -399,6 +405,11 @@ impl LazyCode {
         );
         *self.compiled.borrow_mut() = Some(code.clone());
         stub.mark_dirty();
+        if let Some(sfi_cell) = stub.sfi.get() {
+            SharedFunctionInfo::update_compiled(sfi_cell, &code);
+            code.sfi.set(sfi_cell);
+            code.mark_dirty();
+        }
         Ok(code)
     }
 }
@@ -437,7 +448,47 @@ impl CodeBlock {
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
             lazy: None,
+            sfi: HeapOptCell::none(),
         }
+    }
+
+    /// Returns this `CodeBlock`'s cached [`SharedFunctionInfo`] cell, allocating and attaching
+    /// one lazily on first use so every closure of this function literal shares the same SFI.
+    #[must_use]
+    pub(crate) fn shared_function_info(&self, owner_cell: CellPtr, heap: &mut Heap) -> CellPtr {
+        if let Some(sfi) = self.sfi.get() {
+            return sfi;
+        }
+        let length = u16::try_from(self.length).unwrap_or(u16::MAX);
+        let formal_count = u16::try_from(self.parameter_length).unwrap_or(u16::MAX);
+        let expected_properties = self.expected_properties;
+        let kind = function_kind_from_code_block(self);
+        let flags = sfi_flags_from_code_block(self);
+        let owner_root = crate::object::shape::v2::TempRoot::new(owner_cell);
+        let sfi_cell = SharedFunctionInfo::alloc_in(
+            owner_root.cell_ptr(),
+            length,
+            formal_count,
+            expected_properties,
+            kind,
+            flags,
+            heap,
+        );
+        let live_owner = owner_root.cell_ptr();
+        // SAFETY: `live_owner` is the rooted `ManagedCell<CodeBlock>` for `self`.
+        unsafe { managed_payload_ref::<Self>(live_owner) }
+            .sfi
+            .set(sfi_cell);
+        mark_dirty_cell(live_owner);
+        sfi_cell
+    }
+
+    /// Resolves or lazily allocates the [`SharedFunctionInfo`] for a `ManagedCell<CodeBlock>`.
+    #[must_use]
+    pub(crate) fn shared_function_info_for_cell(owner_cell: CellPtr, heap: &mut Heap) -> CellPtr {
+        // SAFETY: Caller guarantees `owner_cell` is a live `ManagedCell<CodeBlock>`.
+        let code = unsafe { managed_payload_ref::<Self>(owner_cell) };
+        code.shared_function_info(owner_cell, heap)
     }
 
     /// Whether this is the code block of a function whose body is compiled when it is first
@@ -453,7 +504,7 @@ impl CodeBlock {
     pub(crate) fn compiled(
         code: &HeapBox<Self>,
         interner: &mut Interner,
-        heap: &mut boa_heap::Heap,
+        heap: &mut Heap,
     ) -> Result<HeapBox<Self>, &'static str> {
         match &code.lazy {
             None => Ok(code.clone()),
@@ -466,7 +517,7 @@ impl CodeBlock {
     pub(crate) fn compiled_eagerly(
         code: &HeapBox<Self>,
         interner: &mut Interner,
-        heap: &mut boa_heap::Heap,
+        heap: &mut Heap,
     ) -> HeapBox<Self> {
         match &code.lazy {
             None => code.clone(),
@@ -479,10 +530,7 @@ impl CodeBlock {
     /// The code that runs for this function without compiling anything: this code block, the
     /// body compiled from it, or the code block read back from a code cache for it, which is
     /// made now if it is not yet. `None` for a function still to compile from its syntax tree.
-    pub(crate) fn read_back(
-        code: &HeapBox<Self>,
-        heap: &mut boa_heap::Heap,
-    ) -> Option<HeapBox<Self>> {
+    pub(crate) fn read_back(code: &HeapBox<Self>, heap: &mut Heap) -> Option<HeapBox<Self>> {
         let Some(lazy) = &code.lazy else {
             return Some(code.clone());
         };

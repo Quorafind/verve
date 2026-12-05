@@ -8,8 +8,11 @@ pub(crate) use global::GlobalEnvironment;
 pub(crate) use lexical::LexicalEnvironment;
 pub(crate) use module::ModuleEnvironment;
 
-use crate::{JsObject, JsResult, JsString, JsValue, heap::HeapBox, module::Module};
-use boa_heap::Trace;
+use crate::{
+    JsObject, JsResult, JsString, JsValue, environments::ContextCellHandle, heap::HeapBox,
+    module::Module, object::shape::v2::TempRoot,
+};
+use boa_heap::{CellPtr, Heap, Trace, managed_payload_ref, mark_dirty_cell};
 use std::cell::Cell;
 
 /// A declarative environment holds binding values at runtime.
@@ -180,12 +183,34 @@ impl DeclarativeEnvironment {
     /// Poisons this environment for future binding searches.
     pub(crate) fn poison(&self) {
         self.poisoned.set(true);
+        self.kind.set_context_poisoned(true);
     }
 
-    /// Extends the environment with the bindings from the compile time environment.
-    pub(crate) fn extend_from_compile(&self) {
-        if let Some(env) = self.kind().as_function() {
-            env.extend_from_compile();
+    /// Returns the backing `ContextCell` pointer when this is a lexical or function environment.
+    #[inline]
+    pub(crate) fn context_cell(&self) -> Option<CellPtr> {
+        self.kind.context_cell()
+    }
+
+    /// Extends the environment with bindings dynamically added by direct `eval`, allocating a
+    /// larger `ContextCell` in `heap` when needed while preserving moving-GC safety.
+    pub(crate) fn extend_from_compile_in(this: &HeapBox<Self>, heap: &mut Heap) {
+        let Some(env) = this.kind().as_function() else {
+            return;
+        };
+        let target_len = env.compile().num_bindings();
+        if target_len <= env.bindings_len() {
+            return;
+        }
+        let old_ctx = env.context_cell();
+        let env_root = TempRoot::new(this.cell_ptr());
+        let new_ctx = ContextCellHandle::grow_raw_in(old_ctx, target_len, heap);
+        let live_env_cell = env_root.cell_ptr();
+        // SAFETY: `live_env_cell` is the rooted `ManagedCell<DeclarativeEnvironment>` for `this`.
+        let live_env = unsafe { managed_payload_ref::<Self>(live_env_cell) };
+        if let Some(func_env) = live_env.kind().as_function() {
+            func_env.apply_extended_context(new_ctx, target_len as usize);
+            mark_dirty_cell(live_env_cell);
         }
     }
 }
@@ -204,6 +229,26 @@ pub(crate) enum DeclarativeEnvironmentKind {
 }
 
 impl DeclarativeEnvironmentKind {
+    /// Returns the backing `ContextCell` pointer if this kind stores bindings in a `ContextCell`.
+    #[inline]
+    pub(crate) fn context_cell(&self) -> Option<CellPtr> {
+        match self {
+            Self::Lexical(inner) => Some(inner.context_cell()),
+            Self::Function(inner) => Some(inner.context_cell()),
+            Self::Global(_) | Self::Module(_) => None,
+        }
+    }
+
+    /// Synchronizes `CONTEXT_FLAG_POISONED` onto the backing `ContextCell`, if any.
+    #[inline]
+    pub(crate) fn set_context_poisoned(&self, poisoned: bool) {
+        match self {
+            Self::Lexical(inner) => inner.set_poisoned(poisoned),
+            Self::Function(inner) => inner.set_poisoned(poisoned),
+            Self::Global(_) | Self::Module(_) => {}
+        }
+    }
+
     /// Unwraps the inner function environment if possible. Returns `None` otherwise.
     pub(crate) const fn as_function(&self) -> Option<&FunctionEnvironment> {
         if let Self::Function(fun) = &self {

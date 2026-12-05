@@ -1440,6 +1440,7 @@ pub(crate) struct ObjectTemplates {
     function_prototype: ObjectTemplate,
 
     function: ObjectTemplate,
+    native_function: ObjectTemplate,
     async_function: ObjectTemplate,
     generator_function: ObjectTemplate,
     async_generator_function: ObjectTemplate,
@@ -1575,6 +1576,7 @@ fn build_ordinary_templates(
 
 struct FunctionTemplates {
     function: RootedTemplate,
+    native_function: RootedTemplate,
     function_without_proto: RootedTemplate,
     async_function: RootedTemplate,
     function_with_prototype: RootedTemplate,
@@ -1589,8 +1591,8 @@ fn build_function_templates(
     length_key: &PropertyKey,
     heap: &mut boa_heap::Heap,
 ) -> FunctionTemplates {
-    let native_root = root_shape.native();
-    let mut function = RootedTemplate::from_root(native_root);
+    let function_root = root_shape.function();
+    let mut function = RootedTemplate::from_root(function_root);
     function
         .property(
             length_key.clone(),
@@ -1622,8 +1624,24 @@ fn build_function_templates(
     async_generator_function
         .set_prototype(&constructors.async_generator_function().prototype(), heap);
 
+    // Native/builtin callable objects stay on `NativeObjectCell`, never `FunctionObjectCell`.
+    let mut native_function = RootedTemplate::from_root(root_shape.native());
+    native_function
+        .property(
+            length_key.clone(),
+            Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
+            heap,
+        )
+        .property(
+            js_string!("name").into(),
+            Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
+            heap,
+        )
+        .set_prototype(&constructors.function().prototype(), heap);
+
     FunctionTemplates {
         function,
+        native_function,
         function_without_proto,
         async_function,
         function_with_prototype,
@@ -1739,6 +1757,7 @@ impl ObjectTemplates {
             function_with_prototype: fns.function_with_prototype.finish(),
             function_prototype: ord.function_prototype.finish(),
             function: fns.function.finish(),
+            native_function: fns.native_function.finish(),
             async_function: fns.async_function.finish(),
             generator_function: fns.generator_function.finish(),
             async_generator_function: fns.async_generator_function.finish(),
@@ -1901,6 +1920,17 @@ impl ObjectTemplates {
     /// 3. `__proto__`: `Function.prototype`
     pub(crate) const fn function(&self) -> &ObjectTemplate {
         &self.function
+    }
+
+    /// Cached native/builtin function object property template (`NativeObjectCell`).
+    ///
+    /// Transitions:
+    ///
+    /// 1. `"length"`: (`READONLY`, `NON_ENUMERABLE`, `CONFIGURABLE`)
+    /// 2. `"name"`: (`READONLY`, `NON_ENUMERABLE`, `CONFIGURABLE`)
+    /// 3. `__proto__`: `Function.prototype`
+    pub(crate) const fn native_function(&self) -> &ObjectTemplate {
+        &self.native_function
     }
 
     /// Cached function object property template.
