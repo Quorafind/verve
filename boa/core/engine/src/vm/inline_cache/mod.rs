@@ -291,27 +291,6 @@ impl InlineCache {
         }
     }
 
-    /// The cached slot for `shape` and its value (see [`CacheEntry::read`]), if the cache has
-    /// it, leaving the cache as it is: compiled code's fast path, which falls back to the
-    /// interpreter (and [`Self::get`]) on a miss.
-    #[cfg(feature = "jit")]
-    pub(crate) fn slot_for(
-        &self,
-        shape: ShapeView<'_>,
-        receiver: PropertiesView<'_>,
-        for_set: bool,
-    ) -> Option<(Slot, JsValue)> {
-        if self.megamorphic.get() {
-            return None;
-        }
-        let entries = self.entries.try_borrow().ok()?;
-        let entry = entries.iter().find(|entry| entry.shape.points_to(shape))?;
-        match entry.read(shape, receiver, for_set) {
-            Read::Value(value) => Some((entry.slot, value)),
-            Read::Stale | Read::Unreadable => None,
-        }
-    }
-
     /// Returns the cached slot for `shape` and its value (see [`CacheEntry::read`]), if the
     /// cache has an entry for the shape that still holds.
     ///

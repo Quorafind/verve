@@ -240,38 +240,6 @@ impl ForInIterator {
         }
     }
 
-    /// Steps the `ForInIterator` without running JavaScript or allocating on the GC heap,
-    /// returning `Err(())` if the slow path is needed.
-    #[cfg(feature = "jit")]
-    pub(crate) fn advance_quietly(iterator_obj: &JsObject) -> Result<Option<JsValue>, ()> {
-        if !iterator_obj.is::<Self>() || iterator_obj.try_borrow_mut().is_err() {
-            return Err(());
-        }
-        let mut guard = iterator_obj.downcast_mut::<Self>().ok_or(())?;
-        let iterator = &mut *guard;
-        if iterator.done {
-            return Ok(None);
-        }
-        if let Some(ref mut fast) = iterator.fast {
-            if !fast.is_still_valid(&iterator.object) {
-                return Err(());
-            }
-            if let Some(val) = fast.next_key() {
-                return Ok(Some(val));
-            }
-            iterator.done = true;
-            iterator.fast = None;
-            return Ok(None);
-        }
-        if !iterator.object_was_visited {
-            let target = iterator.object.to_js_object();
-            if let Some(fast) = FastState::try_new(&target, None) {
-                return Ok(iterator.install_fast(fast, iterator_obj));
-            }
-        }
-        Err(())
-    }
-
     fn advance_slow(&mut self, context: &mut Context) -> JsResult<Option<JsValue>> {
         let mut object = self.object.to_js_object();
         loop {

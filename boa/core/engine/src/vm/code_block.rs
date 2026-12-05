@@ -309,11 +309,6 @@ pub struct CodeBlock {
     #[boa_heap(ignore)]
     pub(crate) traced: Cell<bool>,
 
-    /// How hot the code is, and its compiled code once it is.
-    #[cfg(feature = "jit")]
-    #[boa_heap(ignore)]
-    pub(crate) jit: super::jit::JitSlot,
-
     /// For a function whose body is compiled when it is first called: what that needs, then
     /// the compiled code. Such a code block has no bytecode of its own and never runs; its
     /// function objects run the compiled one. `None` for code compiled at once.
@@ -441,8 +436,6 @@ impl CodeBlock {
             debug_id: CodeBlock::get_next_codeblock_id(),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
-            #[cfg(feature = "jit")]
-            jit: super::jit::JitSlot::default(),
             lazy: None,
         }
     }

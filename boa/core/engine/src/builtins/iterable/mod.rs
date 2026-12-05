@@ -329,37 +329,7 @@ impl Stepper {
             Self::ForIn => ForInIterator::advance(iterator, context),
         }
     }
-
-    /// [`advance`](Self::advance) when it is known to run no JavaScript and not to fail;
-    /// [`Declined`], with nothing changed, when that cannot be known.
-    #[cfg(feature = "jit")]
-    pub(crate) fn advance_quietly(
-        self,
-        iterator: &JsObject,
-        context: &mut Context,
-        second: &mut Option<JsValue>,
-    ) -> Result<Option<JsValue>, Declined> {
-        let right_type = match self {
-            Self::Array => return ArrayIterator::advance_dense(iterator, second),
-            Self::ForIn => return ForInIterator::advance_quietly(iterator).map_err(|()| Declined),
-            Self::Map => iterator.is::<MapIterator>(),
-            Self::Set => iterator.is::<SetIterator>(),
-            Self::String => iterator.is::<StringIterator>(),
-        };
-        // These read nothing but their own state and make arrays and substrings. An iterator
-        // that is borrowed is declined, as `advance` would panic at it.
-        if right_type && iterator.try_borrow_mut().is_ok() {
-            self.advance(iterator, context, second)
-                .map_err(|_| Declined)
-        } else {
-            Err(Declined)
-        }
-    }
 }
-
-/// A step that was not made because it might run JavaScript or fail.
-#[cfg(feature = "jit")]
-pub(crate) struct Declined;
 
 /// Iterator hint for `GetIterator`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

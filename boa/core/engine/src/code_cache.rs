@@ -1540,8 +1540,6 @@ impl CachedModule {
             debug_id: CodeBlock::get_next_codeblock_id(),
             #[cfg(feature = "trace")]
             traced: std::cell::Cell::new(false),
-            #[cfg(feature = "jit")]
-            jit: crate::vm::jit::JitSlot::default(),
             lazy: None,
         })
     }

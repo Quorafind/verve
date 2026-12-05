@@ -449,7 +449,7 @@ fn first_call_from_another_context() {
 
 #[cfg(feature = "jit")]
 #[test]
-fn jit_compiles_lazily_compiled_functions() {
+fn jit_options_with_lazily_compiled_functions() {
     let source = indoc! {r#"
         function sum(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i * 3) | 0; return s; }
         function outer(n) { const inner = (k) => sum(k) + 1; return inner(n); }
@@ -467,9 +467,9 @@ fn jit_compiles_lazily_compiled_functions() {
                 .unwrap()
                 .to_std_string_escaped(),
         );
-        if crate::vm::jit_unavailable().is_none() {
-            assert!(context.jit_stats().compiled > 0, "lazy: {lazy}");
-        }
+        assert_eq!(crate::vm::jit_unavailable(), None);
+        // J4-1 retired the legacy Cranelift baseline JIT; J6 will restore `compiled > 0`.
+        assert_eq!(context.jit_stats().compiled, 0, "lazy: {lazy}");
     }
     assert_eq!(results[0], results[1]);
     assert_eq!(results[0], "1498636");

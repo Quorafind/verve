@@ -13,8 +13,6 @@ impl IncrementLoopIteration {
     pub(crate) fn operation((): (), context: &mut Context) -> JsResult<()> {
         context.check_interrupt()?;
         let max = context.vm.runtime_limits.loop_iteration_limit();
-        #[cfg(feature = "jit")]
-        let jit = context.vm.jit.options.enabled;
         let frame = context.vm.frame_mut();
         let previous_iteration_count = frame.loop_iteration_count;
 
@@ -23,12 +21,6 @@ impl IncrementLoopIteration {
         }
 
         frame.loop_iteration_count = previous_iteration_count.wrapping_add(1);
-
-        // The loop makes its code hotter, or can go on in compiled code.
-        #[cfg(feature = "jit")]
-        if jit && frame.code_block.jit.wants_entry() {
-            context.vm.jit.pending = true;
-        }
         Ok(())
     }
 }
