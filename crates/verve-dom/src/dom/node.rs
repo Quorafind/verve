@@ -376,8 +376,9 @@ pub struct ControlState {
     pub dirty_checked: bool,
     /// A checkbox's `indeterminate`: shown as a dash, until a click or a script clears it.
     pub indeterminate: bool,
-    /// A `<select>`'s chosen option, by its place among the options; `None` until one is
-    /// chosen, when the first (or the one marked `selected`) is.
+    /// A `<select>`'s chosen option, by its node id (`usize::MAX` for none chosen); `None`
+    /// until one is chosen, when the first one marked `selected`, or else the first that can be
+    /// chosen, is. A chosen option that has left the select's options counts as `None`.
     pub selected: Option<usize>,
 }
 

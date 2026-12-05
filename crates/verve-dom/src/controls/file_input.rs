@@ -56,7 +56,13 @@ pub(crate) fn value(dom: &Dom, id: NodeId) -> Option<String> {
 
 /// What `value` answers for `id`: a file input's fake path, or the field's own text.
 pub(crate) fn value_of(dom: &Dom, id: NodeId) -> String {
-    value(dom, id).unwrap_or_else(|| dom.value(id))
+    value(dom, id).unwrap_or_else(|| {
+        if dom.get(id).and_then(|n| n.tag()) == Some("input") {
+            dom.input_value(id)
+        } else {
+            dom.value(id)
+        }
+    })
 }
 
 /// The getter of a field's `value`.

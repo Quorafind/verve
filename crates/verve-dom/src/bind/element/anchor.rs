@@ -3,7 +3,6 @@
 use boa_engine::{Context, JsResult, JsValue};
 use verve::native::{arg_text, js_text};
 
-use super::Reflect;
 use crate::bind::node::{read_dom, with_dom};
 use crate::bind::{Accessor, Method, node_of};
 use crate::state::shared;
@@ -146,13 +145,3 @@ pub(super) const ANCHOR_METHODS: &[Method] = &[("toString", 0, |this, _, cx| {
             .unwrap_or_default(),
     ))
 })];
-
-pub(super) const ANCHOR_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("target", "target", Reflect::Text),
-    ("rel", "rel", Reflect::Text),
-    ("download", "download", Reflect::Text),
-    ("hreflang", "hreflang", Reflect::Text),
-    ("type", "type", Reflect::Text),
-    ("referrerPolicy", "referrerpolicy", Reflect::Text),
-    ("ping", "ping", Reflect::Text),
-];

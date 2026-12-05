@@ -87,12 +87,19 @@ fn index_of(key: &PropertyKey) -> Option<usize> {
     }
 }
 
-/// The first of `nodes` whose `id` or `name` is `name`: `namedItem`.
+/// The first of `nodes` whose `id` is `name`, or for an HTML element whose `name` is:
+/// `namedItem`. The empty string names nothing.
 pub fn named_item(context: &Context, nodes: &[NodeId], name: &str) -> Option<NodeId> {
+    if name.is_empty() {
+        return None;
+    }
     read_dom(context, |dom| {
         nodes.iter().copied().find(|id| {
             dom.get_attr(*id, "id").as_deref() == Some(name)
-                || dom.get_attr(*id, "name").as_deref() == Some(name)
+                || (dom
+                    .get(*id)
+                    .is_some_and(|n| n.namespace == crate::dom::Namespace::Html)
+                    && dom.get_attr(*id, "name").as_deref() == Some(name))
         })
     })
 }
@@ -126,10 +133,37 @@ fn trap_has(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Js
     if let Some(at) = index_of(&key) {
         return Ok((at < live.nodes(context).len()).into());
     }
-    Ok(
-        (key == PropertyKey::from(js_string!("length")) || target.has_property(key, context)?)
-            .into(),
-    )
+    if key == PropertyKey::from(js_string!("length"))
+        || target.has_property(key.clone(), context)?
+    {
+        return Ok(true.into());
+    }
+    // An `HTMLCollection` has the names of its elements as properties too.
+    let named = match &key {
+        PropertyKey::String(name) if live.named => {
+            let nodes = live.nodes(context);
+            named_item(context, &nodes, &name.to_std_string_escaped()).is_some()
+        }
+        _ => false,
+    };
+    Ok(named.into())
+}
+
+/// `select.options`, the same each time: the select's options, live, as an
+/// `HTMLOptionsCollection`, which keeps the select for what it passes on to it
+/// (`selectedIndex`, `add()`, `remove()`).
+pub fn options_collection(
+    this: &JsValue,
+    context: &mut Context,
+    query: impl Fn(&Dom) -> Vec<NodeId> + 'static,
+) -> JsResult<JsValue> {
+    same_object(this, "options", context, |context| {
+        let made = build(context, "HTMLOptionsCollection", Rc::new(query), true)?;
+        if let Some(list) = made.as_object() {
+            hidden(&list, js_string!("__select"), this.clone(), context)?;
+        }
+        Ok(made)
+    })
 }
 
 /// [`collection`], the same one each time `this` is asked for `key`.

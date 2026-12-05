@@ -23,7 +23,7 @@ pub(crate) fn js_number(number: f64) -> String {
 }
 
 /// How many digits `number` has after the point, `None` when JavaScript writes it with an exponent.
-fn decimals(number: f64) -> Option<i32> {
+pub(crate) fn decimals(number: f64) -> Option<i32> {
     let text = js_number(number);
     if text.contains('e') {
         return None;
@@ -37,7 +37,7 @@ fn decimals(number: f64) -> Option<i32> {
 /// `value` rounded to `places` digits after the point: steps like 0.1 add up to
 /// 0.30000000000000004, and what a person would write is kept. Near the end of what a double
 /// holds exactly the value is left alone.
-fn tidy(value: f64, places: i32) -> f64 {
+pub(crate) fn tidy(value: f64, places: i32) -> f64 {
     let scale = 10_f64.powi(places);
     if value.abs() * scale > 1e15 {
         return value;

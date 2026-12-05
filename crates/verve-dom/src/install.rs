@@ -133,6 +133,8 @@ pub(crate) fn install_classes(context: &mut Context, options: &Options) -> JsRes
     bind::xhr::install(context)?;
     bind::animation::install(context)?;
     bind::traversal::install(context)?;
+    bind::validation::install(context)?;
+    bind::numeric::install(context)?;
     bind::events::install_handlers(context)?;
     editing::install(context)?;
     let document_id = shared(context).borrow().dom.document;

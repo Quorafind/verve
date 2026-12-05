@@ -1,7 +1,6 @@
 //! A node's attributes, classes and inline style: written, read and logged for the observers.
 
 use super::{AttrChange, Dom, Mutation, Namespace, NodeId, parse_style};
-use crate::field::Draft;
 
 impl Dom {
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
@@ -18,6 +17,7 @@ impl Dom {
         } else {
             None
         };
+        let old_type = self.input_type_before(id, &name);
         let Some(node) = self.node_mut(id) else {
             return;
         };
@@ -40,10 +40,13 @@ impl Dom {
                 data.upsert_attr("style", value);
             }
             "value" if node.draft().is_some() => {
-                // The default value: what the field shows until something is typed or set.
+                // The default value: what the field shows until something is typed or set. The
+                // caret stays where it is, as far as the new text goes.
                 node.element_mut().upsert_attr(&name, value);
-                if !node.dirty_value() {
-                    node.set_draft(Some(Draft::new(value)));
+                if !node.dirty_value()
+                    && let Some(draft) = node.draft_mut()
+                {
+                    draft.reset_text(value);
                 }
             }
             "checked" if node.tag() == Some("input") => {
@@ -57,8 +60,14 @@ impl Dom {
         if saw_inherit {
             self.inline_inherit = true;
         }
+        if let Some(old_type) = old_type {
+            self.input_type_changed(id, &old_type);
+        }
         if name == "nonce" && self.get(id).is_some_and(|n| n.is_element()) {
             self.nonces.insert(id, value.to_owned());
+        }
+        if name == "selected" {
+            self.option_selected_attr_changed(id, true);
         }
         if matches!(name.as_str(), "src" | "srcdoc") && !self.is_blank_iframe(id) {
             self.detach_iframe_document(id);
@@ -75,6 +84,14 @@ impl Dom {
             name,
             old,
         });
+    }
+
+    /// The type an `<input>` has before its `type` attribute (`name`) changes; `None` for any
+    /// other change.
+    fn input_type_before(&self, id: NodeId, name: &str) -> Option<String> {
+        let node = self.get(id)?;
+        (name == "type" && node.namespace == Namespace::Html && node.tag() == Some("input"))
+            .then(|| crate::controls::input_value::type_of(node.attr("type")))
     }
 
     fn log_attr(&mut self, id: NodeId, name: &str, old: Option<String>, new: Option<String>) {
@@ -120,6 +137,7 @@ impl Dom {
         if old.is_none() {
             return;
         }
+        let old_type = self.input_type_before(id, &name);
         self.attr_ids.forget(id, &name);
         if let Some(node) = self.node_mut(id) {
             match name.as_str() {
@@ -127,6 +145,11 @@ impl Dom {
                 "style" => node.element_mut().clear_style(),
                 "checked" if node.tag() == Some("input") && !node.dirty_checked() => {
                     node.set_checked(false);
+                }
+                "value" if !node.dirty_value() && node.tag() == Some("input") => {
+                    if let Some(draft) = node.draft_mut() {
+                        draft.reset_text("");
+                    }
                 }
                 _ => {}
             }
@@ -138,8 +161,14 @@ impl Dom {
                 self.mark(id);
             }
         }
+        if let Some(old_type) = old_type {
+            self.input_type_changed(id, &old_type);
+        }
         if name == "nonce" && self.get(id).is_some_and(|n| n.is_element()) {
             self.nonces.insert(id, String::new());
+        }
+        if name == "selected" {
+            self.option_selected_attr_changed(id, false);
         }
         if matches!(name.as_str(), "src" | "srcdoc") && !self.is_blank_iframe(id) {
             self.detach_iframe_document(id);
@@ -164,6 +193,15 @@ impl Dom {
             name
         };
         node.attr(name).map(str::to_owned)
+    }
+
+    /// The element's cryptographic nonce: what its `nonce` attribute last held, or a script
+    /// last set as its `nonce`; `""` for neither.
+    pub fn nonce(&self, id: NodeId) -> String {
+        match self.nonces.get(&id) {
+            Some(nonce) => nonce.clone(),
+            None => self.get_attr(id, "nonce").unwrap_or_default(),
+        }
     }
 
     /// Sets the element's cryptographic nonce, leaving its `nonce` attribute as it is.

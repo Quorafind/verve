@@ -35,6 +35,63 @@ fn root_element(dom: &Dom, doc: NodeId) -> Option<NodeId> {
         .find(|c| dom.get(*c).is_some_and(|n| n.is_element()))
 }
 
+/// The document's `html` element: its document element, when that is an HTML `<html>`.
+fn html_element(dom: &Dom, doc: NodeId) -> Option<NodeId> {
+    root_element(dom, doc).filter(|html| {
+        dom.get(*html)
+            .is_some_and(|n| n.namespace == Namespace::Html && n.tag() == Some("html"))
+    })
+}
+
+/// Whether `id` is an HTML `<body>` or `<frameset>`.
+fn is_body_or_frameset(dom: &Dom, id: NodeId) -> bool {
+    dom.get(id).is_some_and(|n| {
+        n.namespace == Namespace::Html && matches!(n.tag(), Some("body" | "frameset"))
+    })
+}
+
+/// The document's body element: the first `<body>` or `<frameset>` child of its `html` element.
+fn body_element(dom: &Dom, doc: NodeId) -> Option<NodeId> {
+    let html = html_element(dom, doc)?;
+    (dom.children(html).iter().copied()).find(|c| is_body_or_frameset(dom, *c))
+}
+
+/// The document's body element when it is a `<body>` (not a `<frameset>`): what the obsolete
+/// colour attributes of the document read and write.
+fn body_for_colors(dom: &Dom, doc: NodeId) -> Option<NodeId> {
+    body_element(dom, doc).filter(|body| dom.get(*body).and_then(|n| n.tag()) == Some("body"))
+}
+
+/// `document.fgColor` and its kin: the body's `name` attribute, `""` without one.
+fn body_color(this: &JsValue, cx: &mut Context, name: &str) -> JsResult<JsValue> {
+    let doc = document_of(this, cx);
+    let value = read_dom(cx, |dom| {
+        body_for_colors(dom, doc).and_then(|body| dom.get_attr(body, name))
+    });
+    Ok(js_text(value.as_deref().unwrap_or("")))
+}
+
+/// Sets the body's `name` attribute (`null` as `""`); nothing without a `<body>`.
+fn set_body_color(
+    this: &JsValue,
+    args: &[JsValue],
+    cx: &mut Context,
+    name: &str,
+) -> JsResult<JsValue> {
+    let doc = document_of(this, cx);
+    let value = if args.first().is_some_and(JsValue::is_null) {
+        String::new()
+    } else {
+        arg_text(args, 0, cx)?
+    };
+    with_dom(cx, |dom| {
+        if let Some(body) = body_for_colors(dom, doc) {
+            dom.set_attr(body, name, &value);
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
 fn child_tagged(dom: &Dom, doc: NodeId, tag: &str) -> Option<NodeId> {
     let html = root_element(dom, doc)?;
     dom.children(html)
@@ -383,22 +440,56 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         "body",
         Some(|this, _, cx| {
             let doc = document_of(this, cx);
-            let id = read_dom(cx, |dom| child_tagged(dom, doc, "body"));
+            let id = read_dom(cx, |dom| body_element(dom, doc));
             Ok(wrap_opt(cx, id))
         }),
         Some(|this, args, cx| {
             let doc = document_of(this, cx);
-            let body = super::node_arg(args, 0, "body", "Document")?;
-            with_dom(cx, |dom| {
-                if let Some(html) = root_element(dom, doc) {
-                    if let Some(old) = child_tagged(dom, doc, "body") {
-                        dom.insert_before(html, body, Some(old));
-                        dom.detach(old);
-                    } else {
-                        dom.append(html, body);
-                    }
-                }
+            // An `HTMLElement?`: anything else is a type error, a wrong element a hierarchy one.
+            let value = arg(args, 0);
+            let element = super::node_id(&value).filter(|id| {
+                read_dom(cx, |dom| {
+                    dom.get(*id)
+                        .is_some_and(|n| n.namespace == Namespace::Html && n.is_element())
+                })
             });
+            if element.is_none() && !value.is_null() {
+                return Err(verve::native::type_error(
+                    "Failed to set the 'body' property on 'Document': The provided value is not of type 'HTMLElement'.",
+                ));
+            }
+            let body = element.filter(|id| read_dom(cx, |dom| is_body_or_frameset(dom, *id)));
+            let Some(body) = body else {
+                return Err(dom_error(
+                    cx,
+                    "Failed to set the 'body' property on 'Document': The new body element is not a <body> or <frameset>.",
+                    "HierarchyRequestError",
+                ));
+            };
+            // In place of the body element there is, or else last in the document element.
+            let (old, root) = read_dom(cx, |dom| (body_element(dom, doc), root_element(dom, doc)));
+            if old == Some(body) {
+                return Ok(JsValue::undefined());
+            }
+            match (old, root) {
+                (Some(old), _) => {
+                    let parent = read_dom(cx, |dom| dom.parent(old)).unwrap_or(doc);
+                    with_dom(cx, |dom| {
+                        dom.insert_before(parent, body, Some(old));
+                        dom.detach(old);
+                    });
+                }
+                (None, Some(root)) => with_dom(cx, |dom| {
+                    dom.append(root, body);
+                }),
+                (None, None) => {
+                    return Err(dom_error(
+                        cx,
+                        "Failed to set the 'body' property on 'Document': There is no document element.",
+                        "HierarchyRequestError",
+                    ));
+                }
+            }
             Ok(JsValue::undefined())
         }),
     ),
@@ -620,8 +711,50 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "dir",
-        Some(|_, _, _| Ok(js_text(""))),
-        Some(|_, _, _| Ok(JsValue::undefined())),
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            let dir = read_dom(cx, |dom| {
+                let html = html_element(dom, doc)?;
+                let dir = dom.get_attr(html, "dir")?.to_ascii_lowercase();
+                matches!(dir.as_str(), "ltr" | "rtl" | "auto").then_some(dir)
+            });
+            Ok(js_text(dir.as_deref().unwrap_or("")))
+        }),
+        Some(|this, args, cx| {
+            let doc = document_of(this, cx);
+            let value = arg_text(args, 0, cx)?;
+            with_dom(cx, |dom| {
+                if let Some(html) = html_element(dom, doc) {
+                    dom.set_attr(html, "dir", &value);
+                }
+            });
+            Ok(JsValue::undefined())
+        }),
+    ),
+    (
+        "fgColor",
+        Some(|this, _, cx| body_color(this, cx, "text")),
+        Some(|this, args, cx| set_body_color(this, args, cx, "text")),
+    ),
+    (
+        "bgColor",
+        Some(|this, _, cx| body_color(this, cx, "bgcolor")),
+        Some(|this, args, cx| set_body_color(this, args, cx, "bgcolor")),
+    ),
+    (
+        "linkColor",
+        Some(|this, _, cx| body_color(this, cx, "link")),
+        Some(|this, args, cx| set_body_color(this, args, cx, "link")),
+    ),
+    (
+        "vlinkColor",
+        Some(|this, _, cx| body_color(this, cx, "vlink")),
+        Some(|this, args, cx| set_body_color(this, args, cx, "vlink")),
+    ),
+    (
+        "alinkColor",
+        Some(|this, _, cx| body_color(this, cx, "alink")),
+        Some(|this, args, cx| set_body_color(this, args, cx, "alink")),
     ),
     (
         "currentScript",

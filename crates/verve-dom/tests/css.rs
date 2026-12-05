@@ -645,3 +645,30 @@ fn bucket_keys_hover_granularity_and_chains_match_oracle() {
         assert!(page.document.restyle_disagreements().is_empty());
     });
 }
+
+#[test]
+fn headings_defaults_and_indeterminate_controls_match_their_pseudo_classes() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                document.body.innerHTML =
+                    '<h1></h1><h3></h3><h7></h7><form><input type=checkbox checked><input type=radio name=r>' +
+                    '<input type=radio name=r><button type=button></button><button></button><input type=submit>' +
+                    '<select><option>a<option selected>b</select></form><progress></progress><progress value=1></progress>' +
+                    '<details open></details><details></details><p></p>';
+                const which = (selector) => [...document.body.querySelectorAll(selector)]
+                    .map((e) => e.localName + (e.type ? ':' + e.type : '')).join(' ');
+                const box = document.createElement('input');
+                box.type = 'checkbox';
+                box.indeterminate = true;
+                document.body.append(box);
+                [which(':heading'), which(':heading(3, 4)'), which(':default'), which(':indeterminate'),
+                 which(':open'), which(':local-link'), document.querySelectorAll(':heading(0)').length].join('|')
+            "#
+            ),
+            "h1 h3|h3|input:checkbox button:submit option|input:radio input:radio progress input:checkbox|details||0"
+        );
+    });
+}

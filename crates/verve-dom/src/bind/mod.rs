@@ -29,6 +29,7 @@ pub mod mse;
 pub mod navigation;
 pub mod node;
 mod node_subtypes;
+pub mod numeric;
 pub mod observers;
 pub mod permissions;
 pub mod platform;
@@ -39,6 +40,7 @@ pub mod slot;
 pub mod svg;
 pub mod template;
 pub mod traversal;
+pub mod validation;
 pub mod window;
 pub mod xhr;
 

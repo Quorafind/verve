@@ -31,16 +31,19 @@ impl Dom {
     pub fn selected_option(&self, select: NodeId) -> Option<NodeId> {
         let options = self.options(select);
         match self.get(select)?.selected() {
-            Some(index) => options.get(index).copied(),
-            None => options
+            Some(usize::MAX) => None,
+            Some(chosen) if options.contains(&(chosen as NodeId)) => Some(chosen as NodeId),
+            // The first option marked selected (an option that joins later with its selectedness
+            // set is chosen as it joins); else a drop-down shows its first option a person could
+            // choose.
+            _ => options
                 .iter()
                 .copied()
-                .find(|o| self.get(*o).is_some_and(|n| n.attr("selected").is_some()))
+                .find(|o| self.option_own_selectedness(*o))
                 .or_else(|| {
-                    options
-                        .first()
-                        .copied()
-                        .filter(|_| !self.is_list_select(select))
+                    (!self.is_list_select(select))
+                        .then(|| options.iter().copied().find(|o| !self.option_disabled(*o)))
+                        .flatten()
                 }),
         }
     }
