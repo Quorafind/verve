@@ -303,6 +303,39 @@ fn latin1_utf16_parity_and_unicode_surrogates() {
 }
 
 #[test]
+fn unicode_mode_failure_and_empty_advance_skip_surrogate_pairs() {
+    // Low surrogate pattern must not match inside a valid surrogate pair under `u`,
+    // whether prefiltered (`LiteralPrefix`) or unprefiltered (`CharClass`).
+    let pair = [0xD834u16, 0xDF06];
+    let lit_low = CompiledRegex::compile(r"\uDF06", Flags::UNICODE).unwrap();
+    assert_eq!(lit_low.find_utf16(&pair, 0), None);
+    assert_eq!(lit_low.find_utf16(&[0xDF06], 0).unwrap().range, (0, 1));
+
+    let cls_low = CompiledRegex::compile(r"[\uDC00-\uDFFF]", Flags::UNICODE).unwrap();
+    assert_eq!(cls_low.find_utf16(&pair, 0), None);
+    assert_eq!(
+        cls_low
+            .find_utf16(&[0xD834, 0xDF06, 0xDF06], 0)
+            .unwrap()
+            .range,
+        (2, 3)
+    );
+
+    // Non-Unicode mode matches individual UTF-16 code units including trailing surrogates.
+    let non_u_low = CompiledRegex::compile(r"[\uDC00-\uDFFF]", Flags::empty()).unwrap();
+    assert_eq!(non_u_low.find_utf16(&pair, 0).unwrap().range, (1, 2));
+
+    // Empty matches in Unicode mode step over the full surrogate pair.
+    let empty_u = CompiledRegex::compile("(?:)", Flags::GLOBAL | Flags::UNICODE).unwrap();
+    let ranges: Vec<_> = empty_u
+        .find_all_utf16(&to_utf16("a😀b"))
+        .into_iter()
+        .map(|m| m.range)
+        .collect();
+    assert_eq!(ranges, vec![(0, 0), (1, 1), (3, 3), (4, 4)]);
+}
+
+#[test]
 fn bench_js_token_pattern_matches_node_v22_golden() {
     // Frozen output from Node v22.21.1 running scripts/js-bench/bench.js TOKEN_PATTERN.
     const TOKEN_PATTERN: &str = r#"//[^\n]*|\s+|[A-Za-z_$][\w$]*|\d+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|===|!==|=>|&&|\|\||[+\-*/%<>=!?:;,.(){}\[\]]"#;

@@ -165,6 +165,19 @@ impl RegExpStringIterator {
         unicode: bool,
         context: &mut Context,
     ) -> JsResult<JsValue> {
+        // Fast path: unmodified RegExp instance under an intact `RegExpExec` protector.
+        if let Some((result, done)) =
+            RegExp::try_fast_iterator_step(matcher, string, global, unicode, context)?
+        {
+            if done {
+                Self::complete(object);
+            }
+            return Ok(match result {
+                Some(m) => create_iter_result_object(m.into(), false, context),
+                None => create_iter_result_object(JsValue::undefined(), true, context),
+            });
+        }
+
         // TODO: This is the code that should be created as a closure in create_regexp_string_iterator.
 
         // i. Let match be ? RegExpExec(R, S).

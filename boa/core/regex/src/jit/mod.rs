@@ -175,6 +175,7 @@ impl JitRegex {
     fn find_all<I: JitInput + ?Sized>(&self, input: &I) -> Vec<Match> {
         let mut out = Vec::new();
         let mut pos = 0;
+        let uni = self.fallback.flags().contains(Flags::UNICODE);
         while let Ok(Some(m)) = self
             .search_with_bt_cap(input, pos, DEFAULT_MAX_STEPS, DEFAULT_BT_CAP)
             .0
@@ -184,7 +185,7 @@ impl JitRegex {
             if s < e {
                 pos = e;
             } else if e < input.len() {
-                pos = e + 1;
+                pos = input.advance(e, uni);
             } else {
                 break;
             }
@@ -202,6 +203,7 @@ impl JitRegex {
         let prog = self.fallback.program();
         let region = I::region(self);
         let sticky = prog.flags.contains(Flags::STICKY);
+        let uni = prog.flags.contains(Flags::UNICODE);
         let cap_slots = usize::from(prog.capture_count) * 2;
         let mark_count = usize::from(prog.mark_count);
 
@@ -211,7 +213,7 @@ impl JitRegex {
 
         let mut steps_left = max_steps;
         let mut pos = start;
-        while let Some(cand) = find_pf(input, pos, &prog.prefilter, sticky) {
+        while let Some(cand) = find_pf(input, pos, &prog.prefilter, sticky, uni) {
             let cap_slice = captures.as_mut_slice();
             let mark_slice = marks.as_mut_slice();
             let bt_slice = bt_stack.as_mut_slice();
@@ -245,7 +247,7 @@ impl JitRegex {
                     if sticky {
                         break;
                     }
-                    pos = cand + 1;
+                    pos = input.advance(cand, uni);
                 }
                 JitStatus::StepLimit => {
                     return (Err(RegexError::StepLimitExceeded), false);
