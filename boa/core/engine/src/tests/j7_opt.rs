@@ -1347,8 +1347,8 @@ fn o4_typed_loop_hoisting_string_len_and_regexp_exec_fast_path() {
             weird.lastIndex = { valueOf() { gets++; return 1; } };
             const weirdHit = weird.exec("zabz");
 
-            // 5. Sequential multi-loop single-invocation OSR (like bench.js `typed`):
-            // second loop at higher PC must replace first loop's OSR entry cleanly.
+            // 5. Sequential multi-loop OSR across repeated calls (like bench.js `typed`):
+            // both the init loop and the nested compute loop must stay resident in the OSR chain.
             function seqOsrTyped() {
                 const a = new Float64Array(2000);
                 for (let i = 0; i < a.length; i++) a[i] = i * 0.5;
@@ -1361,7 +1361,8 @@ fn o4_typed_loop_hoisting_string_len_and_regexp_exec_fast_path() {
                 }
                 return Math.round(acc);
             }
-            const seqRes = seqOsrTyped();
+            const seqRes1 = seqOsrTyped();
+            const seqRes2 = seqOsrTyped();
 
             globalThis.__o4_typedLoop = typedLoop;
             globalThis.__o4_tokenizeLoop = tokenizeLoop;
@@ -1373,7 +1374,8 @@ fn o4_typed_loop_hoisting_string_len_and_regexp_exec_fast_path() {
                 tokRes,
                 weirdHit ? weirdHit[0] + "@" + weirdHit.index : "null",
                 gets,
-                seqRes,
+                seqRes1,
+                seqRes2,
             ].join("|");
         })()
     "#;

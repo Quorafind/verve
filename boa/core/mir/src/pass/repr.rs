@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use crate::index::{BlockId, Idx, InstId, ValueId};
-use crate::ir::{Def, Func, Inst, Op, Repr, Terminator, TypeSet, ValueData};
+use crate::index::{BlockId, FsId, FunctionRef, Idx, InstId, ValueId};
+use crate::ir::{Def, FrameState, FsValue, Func, Inst, Op, Repr, Terminator, TypeSet, ValueData};
 use crate::pass::PassStats;
 use crate::pass::rewrite::{compact_func, replace_uses, resolve_root};
 use crate::verify::DomTree;
@@ -333,6 +333,8 @@ enum UnboxKind {
 
 fn unbox_tagged_block_params(func: &mut Func, dom: &DomTree) -> usize {
     let mut changed = 0usize;
+    let can_osr = can_guard_osr_entry(func);
+    let mut osr_fs: Option<FsId> = None;
     for &bid in dom.rpo() {
         let params = func.blocks[bid].params.clone();
         if params.is_empty() {
@@ -342,17 +344,94 @@ fn unbox_tagged_block_params(func: &mut Func, dom: &DomTree) -> usize {
             if func.values[param].repr != Repr::Tagged {
                 continue;
             }
-            let Some((group, kind)) = collect_unboxable_group(func, (bid, pidx, param)) else {
+            let Some((group, kind, needs_osr_fs)) =
+                collect_unboxable_group(func, (bid, pidx, param), can_osr)
+            else {
                 continue;
             };
-            apply_group_unbox(func, &group, kind);
+            let entry_fs = if needs_osr_fs {
+                let Some(fs) = osr_fs.or_else(|| build_osr_entry_fs(func)) else {
+                    continue;
+                };
+                osr_fs = Some(fs);
+                Some(fs)
+            } else {
+                None
+            };
+            apply_group_unbox(func, &group, kind, entry_fs);
             changed += group.len();
         }
     }
     changed
 }
 
-fn collect_incoming_args(func: &Func, target_bid: BlockId, pidx: usize) -> Vec<ValueId> {
+fn can_guard_osr_entry(func: &Func) -> bool {
+    let Some((osr_hdr, _)) = func.osr_entry else {
+        return false;
+    };
+    let jumps_to_hdr = matches!(
+        func.blocks[func.entry].term,
+        Terminator::Jump { target, .. } if target == osr_hdr
+    );
+    if !jumps_to_hdr {
+        return false;
+    }
+    for &iid in &func.blocks[func.entry].insts {
+        let eff = func.insts[iid].op.effects();
+        if !eff.writes.is_empty() || eff.can_gc || eff.can_throw {
+            return false;
+        }
+    }
+    let mut slot_count: Option<usize> = None;
+    for (_, fs) in func.frame_states.iter_enumerated() {
+        if fs.outer.is_some() {
+            continue;
+        }
+        if fs.registers.is_empty() {
+            return false;
+        }
+        match slot_count {
+            None => slot_count = Some(fs.registers.len()),
+            Some(n) if n != fs.registers.len() => return false,
+            Some(_) => {}
+        }
+    }
+    slot_count.is_some()
+}
+
+fn build_osr_entry_fs(func: &mut Func) -> Option<FsId> {
+    let (_, osr_pc) = func.osr_entry?;
+    let first_fs = func
+        .frame_states
+        .iter_enumerated()
+        .find_map(|(_, fs)| fs.outer.is_none().then_some(fs))?;
+    let slot_count = first_fs.registers.len();
+    let function: FunctionRef = first_fs.function;
+    let mut registers = vec![FsValue::OptimizedOut; slot_count];
+    for &iid in &func.blocks[func.entry].insts {
+        let inst = &func.insts[iid];
+        if let Op::LoadFrameReg(reg) = inst.op
+            && let Some(val) = inst.result
+        {
+            let idx = reg.index();
+            if idx < slot_count {
+                registers[idx] = FsValue::Value(val);
+            }
+        }
+    }
+    Some(func.frame_states.push(FrameState {
+        function,
+        bytecode_offset: osr_pc,
+        outer: None,
+        this: FsValue::Undefined,
+        args: Vec::new(),
+        registers,
+        context: FsValue::Undefined,
+        after_call: None,
+    }))
+}
+
+fn collect_incoming_args(func: &Func, target_bid: BlockId, pidx: usize) -> Vec<(BlockId, ValueId)> {
     let mut out = Vec::new();
     for idx in 0..func.blocks.len() {
         let src = BlockId::from_index(idx);
@@ -360,7 +439,7 @@ fn collect_incoming_args(func: &Func, target_bid: BlockId, pidx: usize) -> Vec<V
             if dst == target_bid
                 && let Some(&arg) = args.get(pidx)
             {
-                out.push(arg);
+                out.push((src, arg));
             }
         });
     }
@@ -370,20 +449,27 @@ fn collect_incoming_args(func: &Func, target_bid: BlockId, pidx: usize) -> Vec<V
 type ParamSlot = (BlockId, usize, ValueId);
 
 /// Collects a closed connected component of `Repr::Tagged` block parameters (e.g. a loop-carried
-/// accumulator threaded through nested loops) whose external incoming values are all `BoxInt32`
-/// and/or `BoxFloat64`. Mixed `BoxInt32` + `BoxFloat64` promotes losslessly to `UnboxKind::Float64`.
-fn collect_unboxable_group(func: &Func, seed: ParamSlot) -> Option<(Vec<ParamSlot>, UnboxKind)> {
+/// accumulator threaded through nested loops) whose external incoming values are all `BoxInt32`,
+/// `BoxFloat64`, or guardable OSR entry `LoadFrameReg`s. Mixed `BoxInt32` + `BoxFloat64` promotes
+/// losslessly to `UnboxKind::Float64`.
+fn collect_unboxable_group(
+    func: &Func,
+    seed: ParamSlot,
+    can_osr: bool,
+) -> Option<(Vec<ParamSlot>, UnboxKind, bool)> {
+    let osr_hdr = func.osr_entry.map(|(h, _)| h);
     let mut group = vec![seed];
     let mut work = vec![seed];
     let mut saw_int = false;
     let mut saw_float = false;
+    let mut saw_osr_load = false;
 
     while let Some((bid, pidx, _param)) = work.pop() {
         let edges = collect_incoming_args(func, bid, pidx);
         if edges.is_empty() {
             return None;
         }
-        for arg in edges {
+        for (src_bid, arg) in edges {
             if group.iter().any(|&(_, _, p)| p == arg) {
                 continue;
             }
@@ -396,6 +482,11 @@ fn collect_unboxable_group(func: &Func, seed: ParamSlot) -> Option<(Vec<ParamSlo
                 Def::Inst(iid) => match func.insts[iid].op {
                     Op::BoxInt32(_) => saw_int = true,
                     Op::BoxFloat64(_) => saw_float = true,
+                    Op::LoadFrameReg(_)
+                        if can_osr && src_bid == func.entry && Some(bid) == osr_hdr =>
+                    {
+                        saw_osr_load = true;
+                    }
                     _ => return None,
                 },
                 Def::Param(_, _) => return None,
@@ -403,14 +494,8 @@ fn collect_unboxable_group(func: &Func, seed: ParamSlot) -> Option<(Vec<ParamSlo
         }
     }
 
-    let kind = if saw_float && !saw_int {
-        UnboxKind::Float64
-    } else if saw_int && !saw_float {
-        UnboxKind::Int32
-    } else if saw_float && saw_int {
-        // Mixed Int32 + Float64 phis only promote to unboxed Float64 when consumed as Float64
-        // (e.g. `let s = 0; for (...) s += f[i]`) and never guarded/unboxed as Int32.
-        let (mut has_float_use, mut has_int_use) = (false, false);
+    let (mut has_float_use, mut has_int_use) = (false, false);
+    if saw_osr_load || (saw_float && saw_int) {
         for (_, inst) in func.insts.iter_enumerated() {
             match inst.op {
                 Op::UnboxFloat64(v) if group.iter().any(|&(_, _, p)| p == v) => {
@@ -422,18 +507,36 @@ fn collect_unboxable_group(func: &Func, seed: ParamSlot) -> Option<(Vec<ParamSlo
                 _ => {}
             }
         }
-        if has_float_use && !has_int_use {
+    }
+
+    let kind = if saw_osr_load {
+        if saw_int && !saw_float && has_int_use {
+            UnboxKind::Int32
+        } else if saw_float && has_float_use && !has_int_use {
             UnboxKind::Float64
         } else {
             return None;
         }
+    } else if saw_float && !saw_int {
+        UnboxKind::Float64
+    } else if saw_int && !saw_float {
+        UnboxKind::Int32
+    } else if saw_float && saw_int && has_float_use && !has_int_use {
+        // Mixed Int32 + Float64 phis only promote to unboxed Float64 when consumed as Float64
+        // (e.g. `let s = 0; for (...) s += f[i]`) and never guarded/unboxed as Int32.
+        UnboxKind::Float64
     } else {
         return None;
     };
-    Some((group, kind))
+    Some((group, kind, saw_osr_load))
 }
 
-fn apply_group_unbox(func: &mut Func, group: &[ParamSlot], kind: UnboxKind) {
+fn apply_group_unbox(
+    func: &mut Func,
+    group: &[ParamSlot],
+    kind: UnboxKind,
+    osr_entry_fs: Option<FsId>,
+) {
     let (new_repr, new_ty) = match kind {
         UnboxKind::Int32 => (Repr::Int32, TypeSet::INT32),
         UnboxKind::Float64 => (Repr::Float64, TypeSet::DOUBLE),
@@ -481,7 +584,84 @@ fn apply_group_unbox(func: &mut Func, group: &[ParamSlot], kind: UnboxKind) {
 
     // Phase 2: rewrite every incoming edge of every param in the group directly to unboxed values.
     for &(bid, pidx, _param) in group {
-        rewrite_incoming_edges_unboxed(func, bid, pidx, kind, &param_for_box);
+        rewrite_incoming_edges_unboxed(func, bid, pidx, kind, &param_for_box, osr_entry_fs);
+    }
+}
+
+fn unwrap_incoming_val(
+    f: &mut Func,
+    src_bid: BlockId,
+    v: ValueId,
+    kind: UnboxKind,
+    param_for_box: &HashMap<ValueId, ValueId>,
+    osr_entry_fs: Option<FsId>,
+) -> ValueId {
+    if let Some(&orig_param) = param_for_box.get(&v) {
+        return orig_param;
+    }
+    if f.values[v].repr
+        == match kind {
+            UnboxKind::Int32 => Repr::Int32,
+            UnboxKind::Float64 => Repr::Float64,
+        }
+    {
+        return v;
+    }
+    match def_op(f, v).cloned() {
+        Some(Op::BoxInt32(x)) if kind == UnboxKind::Int32 => x,
+        Some(Op::BoxFloat64(x)) if kind == UnboxKind::Float64 => x,
+        Some(Op::BoxInt32(x)) if kind == UnboxKind::Float64 => {
+            // Promote Int32 entry edge losslessly to Float64 at the end of `src_bid`.
+            let cvt_iid = f.insts.push(Inst {
+                op: Op::Int32ToFloat64(x),
+                result: None,
+                fs: None,
+            });
+            let cvt_val = f.values.push(ValueData {
+                repr: Repr::Float64,
+                ty: TypeSet::DOUBLE,
+                def: Def::Inst(cvt_iid),
+            });
+            f.insts[cvt_iid].result = Some(cvt_val);
+            f.blocks[src_bid].insts.push(cvt_iid);
+            cvt_val
+        }
+        Some(Op::LoadFrameReg(_)) if src_bid == f.entry => {
+            let (guard_op, unbox_op, repr, ty) = match kind {
+                UnboxKind::Int32 => (
+                    Op::GuardInt32(v),
+                    Op::UnboxInt32(v),
+                    Repr::Int32,
+                    TypeSet::INT32,
+                ),
+                UnboxKind::Float64 => (
+                    Op::GuardNumber(v),
+                    Op::UnboxFloat64(v),
+                    Repr::Float64,
+                    TypeSet::DOUBLE,
+                ),
+            };
+            let guard_iid = f.insts.push(Inst {
+                op: guard_op,
+                result: None,
+                fs: osr_entry_fs,
+            });
+            f.blocks[src_bid].insts.push(guard_iid);
+            let unbox_iid = f.insts.push(Inst {
+                op: unbox_op,
+                result: None,
+                fs: None,
+            });
+            let unbox_val = f.values.push(ValueData {
+                repr,
+                ty,
+                def: Def::Inst(unbox_iid),
+            });
+            f.insts[unbox_iid].result = Some(unbox_val);
+            f.blocks[src_bid].insts.push(unbox_iid);
+            unbox_val
+        }
+        _ => v,
     }
 }
 
@@ -491,41 +671,8 @@ fn rewrite_incoming_edges_unboxed(
     pidx: usize,
     kind: UnboxKind,
     param_for_box: &HashMap<ValueId, ValueId>,
+    osr_entry_fs: Option<FsId>,
 ) {
-    let unwrap_in = |f: &mut Func, src_bid: BlockId, v: ValueId| -> ValueId {
-        if let Some(&orig_param) = param_for_box.get(&v) {
-            return orig_param;
-        }
-        if f.values[v].repr
-            == match kind {
-                UnboxKind::Int32 => Repr::Int32,
-                UnboxKind::Float64 => Repr::Float64,
-            }
-        {
-            return v;
-        }
-        match def_op(f, v).cloned() {
-            Some(Op::BoxInt32(x)) if kind == UnboxKind::Int32 => x,
-            Some(Op::BoxFloat64(x)) if kind == UnboxKind::Float64 => x,
-            Some(Op::BoxInt32(x)) if kind == UnboxKind::Float64 => {
-                // Promote Int32 entry edge losslessly to Float64 at the end of `src_bid`.
-                let cvt_iid = f.insts.push(Inst {
-                    op: Op::Int32ToFloat64(x),
-                    result: None,
-                    fs: None,
-                });
-                let cvt_val = f.values.push(ValueData {
-                    repr: Repr::Float64,
-                    ty: TypeSet::DOUBLE,
-                    def: Def::Inst(cvt_iid),
-                });
-                f.insts[cvt_iid].result = Some(cvt_val);
-                f.blocks[src_bid].insts.push(cvt_iid);
-                cvt_val
-            }
-            _ => v,
-        }
-    };
     for src_idx in 0..func.blocks.len() {
         let src_bid = BlockId::from_index(src_idx);
         let mut raw_slots: Vec<(usize, ValueId)> = Vec::new();
@@ -579,7 +726,12 @@ fn rewrite_incoming_edges_unboxed(
         }
         let updates: Vec<(usize, ValueId)> = raw_slots
             .into_iter()
-            .map(|(slot, a)| (slot, unwrap_in(func, src_bid, a)))
+            .map(|(slot, a)| {
+                (
+                    slot,
+                    unwrap_incoming_val(func, src_bid, a, kind, param_for_box, osr_entry_fs),
+                )
+            })
             .collect();
         apply_edge_updates(&mut func.blocks[src_bid].term, pidx, &updates);
     }

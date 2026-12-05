@@ -1189,20 +1189,28 @@ fn handle_t2_deopt(
     // Clear the invalidated optimized code so T1 collects fresh feedback before re-optimizing,
     // and permanently bail out to T1 if deoptimizations exceed `MAX_DEOPTS_BEFORE_BAIL`.
     if let Some(fb) = context.vm.frame().feedback.get() {
+        let sfi_opt = context.vm.frame().code_block.sfi.get();
+        let base_code =
+            sfi_opt.and_then(|sfi| SharedFunctionInfo::from_cell(sfi).baseline_code_cell());
         if is_osr {
-            FeedbackVector::set_osr_code(fb, None);
+            if FeedbackVector::osr_code(fb) == Some(opt_root.cell_ptr()) {
+                // SAFETY: `opt_root` roots the live `OptCode` cell.
+                let next = unsafe { OptCode::from_cell(opt_root.cell_ptr()) }.next_osr_cell();
+                FeedbackVector::set_osr_code(fb, next);
+                if let Some(bc) = base_code {
+                    CodeCell::set_osr_code(bc, next);
+                }
+            }
         } else {
             FeedbackVector::set_optimized_code(fb, None);
+            if let Some(bc) = base_code {
+                CodeCell::set_opt_code(bc, None);
+            }
         }
-        if let Some(sfi) = context.vm.frame().code_block.sfi.get() {
-            if !is_osr
-                && let Some(base_code) = SharedFunctionInfo::from_cell(sfi).baseline_code_cell()
-            {
-                CodeCell::set_opt_code(base_code, None);
-            }
-            if SharedFunctionInfo::increment_deopt_count(sfi) >= MAX_DEOPTS_BEFORE_BAIL {
-                FeedbackVector::or_flags(fb, feedback_flags::NO_SPECULATION);
-            }
+        if let Some(sfi) = sfi_opt
+            && SharedFunctionInfo::increment_deopt_count(sfi) >= MAX_DEOPTS_BEFORE_BAIL
+        {
+            FeedbackVector::or_flags(fb, feedback_flags::NO_SPECULATION);
         }
     }
 }
