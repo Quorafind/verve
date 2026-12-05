@@ -830,3 +830,11 @@ Rebase onto the next release tag when Su moves to it, and drop what upstream has
   to the realm's global scope in the withdrawn state via `Scope::append_withdrawn`, so
   `Script::evaluate` instantiates globals and enforces redeclaration errors identically to a fresh
   parse. Non-strict scripts with Annex B.3.2.2 block-level function declarations remain skipped.
+- `boa_engine`, `vm/mod.rs`, `native_function/mod.rs`, `context/mod.rs` (frames):
+  `Context::caller_realm()` answers the realm of the code that called the native function now
+  running, when that function belongs to another realm (`Context::realm()` is then the
+  function's); else the running realm. A call into a function of another realm keeps the
+  caller's realm in `Vm::caller_realm` and gives the old value back after; a call within one
+  realm clears it for its time, so a native function called from a native one of its own realm
+  answers its own. One `Option` moved in and out per native call. Verve's `verve-dom` uses it for
+  the `source` and `origin` of a message one window posts to another.
