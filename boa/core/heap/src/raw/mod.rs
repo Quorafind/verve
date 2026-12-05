@@ -874,6 +874,29 @@ pub fn mark_dirty_cell(cell: CellPtr) {
     }
 }
 
+/// Idempotently registers a live `ImmixSpace` cell for GC finalization on death.
+///
+/// Used by lazy-finalizer cell families (such as `OrdinaryObjectCell` and `ElementsCell`) that
+/// skip finalizer registration at allocation time and register only when an external refcounted
+/// leaf (`String`/`Symbol`/`BigInt`) is first stored into them. `LargeSpace` and `PermSpace`
+/// cells already register finalizers on allocation and return immediately.
+#[inline]
+pub fn register_cell_finalizer(cell: CellPtr) {
+    let header_word = cell.read_header_word();
+    if (header_word & (FORWARDING_BIT | PREFIX_SLAB_BIT)) != 0 {
+        return;
+    }
+    let block_base = cell.0.as_ptr().map_addr(|addr| addr & BLOCK_MASK);
+    let off = cell.addr() & (BLOCK_SIZE - 1);
+    // SAFETY: Every live `ImmixSpace` block stores its `!Unpin` boxed `*const BlockSideTable` at
+    // offset `8..16`, which outlives all cells in the block and mutates only via `Cell`/`RefCell`.
+    let side_ptr = unsafe { block_base.cast::<*const BlockSideTable>().add(1).read() };
+    // SAFETY: Non-null `side_ptr` references the live `BlockSideTable` for this block.
+    if let Some(side) = unsafe { side_ptr.as_ref() } {
+        side.register_finalizer(off);
+    }
+}
+
 /// Decodes a NaN-boxed object [`RawValue`] into a [`CellPtr`], returning `None` for non-object
 /// values or null/misaligned addresses.
 #[inline]

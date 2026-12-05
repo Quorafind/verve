@@ -9,7 +9,6 @@ use boa_heap::{CellPtr, RawValue};
 use boa_jit_abi::{JitContext, MAX_T2_SELF_RECURSION, RuntimeFn, Status, feedback_flags};
 
 use crate::Context;
-use crate::heap::TracedValue;
 use crate::object::JsObject;
 use crate::object::cell::{
     cell_function_direct_info, cell_function_feedback_cell, cell_is_function,
@@ -62,6 +61,13 @@ pub(crate) fn js_value_to_raw_fast(value: &JsValue) -> Option<RawValue> {
     }
 }
 
+/// Maximum deoptimizations tolerated by a single [`DirectT2Callback`] (e.g. `Int32 -> Float64`
+/// feedback widening mid-loop) before permanently falling back to standard `JsObject::call`.
+const MAX_DIRECT_DEOPT_RETRIES: u8 = 4;
+/// Number of fallback calls skipped before probing `FeedbackVector` again after a deopt so the
+/// callback has time to cross `T2_INVOCATION_THRESHOLD` and recompile with widened feedback.
+const DEOPT_REWARM_SKIP: u8 = 24;
+
 /// Reusable zero-frame direct caller for a pure read-only T2-compiled JS callback.
 ///
 /// Tracks `heap.stats().collections` so any intervening moving GC refreshes cached pointers from
@@ -71,7 +77,70 @@ pub(crate) struct DirectT2Callback {
     target: Option<DirectTarget>,
     table: [*const u8; RuntimeFn::COUNT],
     deopt_buf: [u64; MAX_DEOPT_SLOTS],
+    args_buf: [u64; ARGS_BUF_LEN],
+    deopt_retries: u8,
+    rewarm_skip: u8,
     disabled: bool,
+}
+
+/// Tight-loop direct execution session for a verified pure read-only T2 callback.
+///
+/// Because `OptCode::is_pure_read_only` forbids heap writes, allocations, GC, and generic calls,
+/// `exec_ctx` and `args_buf` remain valid across arbitrarily many consecutive calls until the
+/// first `Status::Deopt` or loop exit.
+pub(crate) struct DirectT2Batch {
+    entry_ptr: *const u8,
+    exec_ctx: T2ExecCtx,
+    args_buf: [u64; ARGS_BUF_LEN],
+}
+
+impl DirectT2Batch {
+    #[inline]
+    pub(crate) fn call_2(&mut self, a: RawValue, b: RawValue) -> Option<RawValue> {
+        self.args_buf[0] = a.to_bits();
+        self.args_buf[1] = b.to_bits();
+        self.invoke()
+    }
+
+    #[inline]
+    pub(crate) fn call_3(&mut self, a: RawValue, b: RawValue, c: RawValue) -> Option<RawValue> {
+        self.args_buf[0] = a.to_bits();
+        self.args_buf[1] = b.to_bits();
+        self.args_buf[2] = c.to_bits();
+        self.invoke()
+    }
+
+    #[inline]
+    pub(crate) fn call_4(
+        &mut self,
+        a: RawValue,
+        b: RawValue,
+        c: RawValue,
+        d: RawValue,
+    ) -> Option<RawValue> {
+        self.args_buf[0] = a.to_bits();
+        self.args_buf[1] = b.to_bits();
+        self.args_buf[2] = c.to_bits();
+        self.args_buf[3] = d.to_bits();
+        self.invoke()
+    }
+
+    #[inline]
+    fn invoke(&mut self) -> Option<RawValue> {
+        let mut out_ret = RawValue::UNDEFINED.to_bits();
+        // SAFETY: `self.entry_ptr` points to verified pure read-only Cranelift machine code
+        // matching `T2EntryFn`; `exec_ctx`, `args_buf`, and `out_ret` stay live across the call
+        // and no GC or heap mutation can occur inside a pure read-only T2 callee.
+        let status = unsafe {
+            let func: T2EntryFn = core::mem::transmute(self.entry_ptr);
+            func(
+                &raw mut self.exec_ctx.jcx,
+                self.args_buf.as_ptr(),
+                &raw mut out_ret,
+            )
+        };
+        (status == Status::Ok as u32).then(|| RawValue::from_bits(out_ret))
+    }
 }
 
 impl DirectT2Callback {
@@ -83,8 +152,78 @@ impl DirectT2Callback {
             target: None,
             table: build_runtime_table(ptr::null(), ptr::null()),
             deopt_buf: [0u64; MAX_DEOPT_SLOTS],
+            args_buf: [RawValue::UNDEFINED.to_bits(); ARGS_BUF_LEN],
+            deopt_retries: 0,
+            rewarm_skip: 0,
             disabled: false,
         }
+    }
+
+    /// Records a deoptimization from a direct T2 call so the callback can re-collect widened
+    /// feedback (e.g. `Int32 -> Float64`) and resume direct T2 execution after recompilation.
+    #[cold]
+    pub(crate) fn note_deopt(&mut self) {
+        self.target = None;
+        self.deopt_retries = self.deopt_retries.saturating_add(1);
+        if self.deopt_retries >= MAX_DIRECT_DEOPT_RETRIES {
+            self.disabled = true;
+        } else {
+            self.rewarm_skip = DEOPT_REWARM_SKIP;
+        }
+    }
+
+    /// Prepares a tight-loop [`DirectT2Batch`] when `callback` is currently compiled to a valid
+    /// pure read-only T2 function.
+    #[inline]
+    pub(crate) fn begin_batch(&mut self, context: &mut Context) -> Option<DirectT2Batch> {
+        if self.disabled {
+            return None;
+        }
+        if self.rewarm_skip > 0 {
+            self.rewarm_skip -= 1;
+            return None;
+        }
+        let target = self.ensure_target(context)?;
+        if !fast_guard_intact(context, target) {
+            self.target = None;
+            return None;
+        }
+        let avail = context
+            .runtime_limits()
+            .recursion_limit()
+            .saturating_sub(context.vm.frames.len());
+        if avail <= usize::from(super::inline::MAX_INLINE_DEPTH) {
+            return None;
+        }
+        let init_self_depth = MAX_T2_SELF_RECURSION
+            .saturating_sub(u32::try_from(avail).unwrap_or(MAX_T2_SELF_RECURSION));
+        let mut args_buf = [RawValue::UNDEFINED.to_bits(); ARGS_BUF_LEN];
+        args_buf[usize::from(ENV_PARAM_IDX)] = target.env_bits;
+        let exec_ctx = T2ExecCtx {
+            jcx: JitContext {
+                side_table_base: 1,
+                runtime_table: self.table.as_ptr() as usize,
+                deopt_buf: self.deopt_buf.as_mut_ptr() as usize,
+                const_pool: target.const_pool_ptr,
+                code_invalidated: target.inv_ptr,
+                self_depth: init_self_depth,
+                self_entry: target.entry_ptr as usize,
+                ..JitContext::default()
+            },
+            context: ptr::from_mut(context),
+            opt_cell: 0,
+            bump_start: 0,
+            safepoint_ret_pc: 0,
+            safepoint_caller_sp: 0,
+            last_deopt_id: u32::MAX,
+            rc_pin_spill: false,
+            rc_pin_pool: Vec::new(),
+        };
+        Some(DirectT2Batch {
+            entry_ptr: target.entry_ptr,
+            exec_ctx,
+            args_buf,
+        })
     }
 
     /// Invokes the callback directly in T2 machine code and returns the raw NaN-boxed result.
@@ -101,29 +240,27 @@ impl DirectT2Callback {
         if self.disabled {
             return None;
         }
+        if self.rewarm_skip > 0 {
+            self.rewarm_skip -= 1;
+            return None;
+        }
         let target = self.ensure_target(context)?;
         if !fast_guard_intact(context, target) {
             self.target = None;
             return None;
         }
-        let Some(raw) = invoke_direct(target, args, &self.table, &mut self.deopt_buf, context)
-        else {
-            self.target = None;
-            self.disabled = true;
+        let Some(raw) = invoke_direct(
+            target,
+            args,
+            &self.table,
+            &mut self.deopt_buf,
+            &mut self.args_buf,
+            context,
+        ) else {
+            self.note_deopt();
             return None;
         };
         Some(raw)
-    }
-
-    /// Invokes the callback directly in T2 machine code and converts the result to [`JsValue`].
-    #[inline]
-    pub(crate) fn try_call_raw(
-        &mut self,
-        args: &[RawValue],
-        context: &mut Context,
-    ) -> Option<JsValue> {
-        let raw = self.try_call_raw_bits(args, context)?;
-        Some(TracedValue::clone_from_raw(raw).to_js_value())
     }
 
     #[inline]
@@ -205,7 +342,12 @@ fn load_pure_opt_meta(opt_cell: CellPtr, context: &Context) -> Option<OptMeta> {
     // SAFETY: `opt_cell` is live in `FeedbackVector::optimized_code`; read-only check never GCs.
     unsafe {
         let opt = OptCode::from_cell(opt_cell);
-        if !opt.is_pure_read_only || opt.uses_this || opt.osr_pc.is_some() || opt.is_invalidated() {
+        if !opt.is_pure_read_only
+            || opt.has_alloc
+            || opt.uses_this
+            || opt.osr_pc.is_some()
+            || opt.is_invalidated()
+        {
             return None;
         }
         if !dependencies_intact(context, &opt.dependencies) {
@@ -254,6 +396,7 @@ fn invoke_direct(
     args: &[RawValue],
     table: &[*const u8; RuntimeFn::COUNT],
     deopt_buf: &mut [u64; MAX_DEOPT_SLOTS],
+    args_buf: &mut [u64; ARGS_BUF_LEN],
     context: &mut Context,
 ) -> Option<RawValue> {
     let avail = context
@@ -266,10 +409,12 @@ fn invoke_direct(
     let init_self_depth =
         MAX_T2_SELF_RECURSION.saturating_sub(u32::try_from(avail).unwrap_or(MAX_T2_SELF_RECURSION));
 
-    let mut args_buf = [RawValue::UNDEFINED.to_bits(); ARGS_BUF_LEN];
     let copy_len = args.len().min(target.max_args.min(MAX_T2_ARGS as usize));
     for (dst, src) in args_buf[..copy_len].iter_mut().zip(&args[..copy_len]) {
         *dst = src.to_bits();
+    }
+    for slot in &mut args_buf[copy_len..target.max_args.min(MAX_T2_ARGS as usize)] {
+        *slot = RawValue::UNDEFINED.to_bits();
     }
     args_buf[usize::from(ENV_PARAM_IDX)] = target.env_bits;
 

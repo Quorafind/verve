@@ -152,11 +152,23 @@ fn eval_const_op(op: &Op, consts: &HashMap<ValueId, ConstVal>) -> FoldOutcome {
         Op::GuardInt32(v) => tag_is(v, |t| t == ValueTag::Int32),
         Op::GuardNumber(v) => tag_is(v, |t| matches!(t, ValueTag::Int32 | ValueTag::Float64)),
         Op::GuardString(v) => tag_is(v, |t| t == ValueTag::String),
-        Op::GuardObject(v) => tag_is(v, |t| t == ValueTag::Object),
+        Op::GuardObject(v) => guard(
+            matches!(consts.get(&v), Some(ConstVal::Heap(_)))
+                || c_raw(consts, v).is_some_and(|r| r.tag() == ValueTag::Object),
+        ),
         Op::GuardNotHole(v) => guard(is_const_not_hole(consts.get(&v))),
-        Op::GuardNotRc(v) => tag_is(v, |t| {
-            !matches!(t, ValueTag::String | ValueTag::Symbol | ValueTag::BigInt)
-        }),
+        Op::GuardNotRc(v) => guard(
+            matches!(consts.get(&v), Some(ConstVal::Heap(_)))
+                || c_raw(consts, v).is_some_and(|r| {
+                    !matches!(
+                        r.tag(),
+                        ValueTag::String | ValueTag::Symbol | ValueTag::BigInt
+                    )
+                }),
+        ),
+        Op::GuardFunction(v, expected) => {
+            guard(matches!(consts.get(&v), Some(ConstVal::Heap(h)) if *h == expected))
+        }
         Op::GuardBounds(i, l) => guard(ip(i, l).is_some_and(|(x, len)| x >= 0 && x < len)),
         Op::Const(_)
         | Op::Param(_)
@@ -165,7 +177,6 @@ fn eval_const_op(op: &Op, consts: &HashMap<ValueId, ConstVal>) -> FoldOutcome {
         | Op::TestShape(_, _)
         | Op::GuardDenseArray(_)
         | Op::GuardDenseStore(_, _, _)
-        | Op::GuardFunction(_, _)
         | Op::GuardValidity(_)
         | Op::GuardProtector(_)
         | Op::LoadField(_, _, _, _)

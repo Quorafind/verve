@@ -495,6 +495,9 @@ define_u32_flags! {
         const IS_PROTOTYPE = 1 << 5;
         const WATCHED = 1 << 6;
         const IMMUTABLE_PROTO = 1 << 7;
+        // Set lazily once any external RC leaf (`String`/`Symbol`/`BigInt`) is stored in an
+        // in-object slot so only RC-bearing objects register GC finalizers.
+        const HAS_RC_FINALIZER = 1 << 8;
     }
 }
 

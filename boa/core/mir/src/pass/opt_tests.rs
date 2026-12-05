@@ -1156,3 +1156,66 @@ fn osr_entry_load_frame_reg_unboxes_int32_and_float64_loop_params() {
         0
     );
 }
+
+#[test]
+fn non_object_write_barriers_and_heap_const_guards_eliminated() {
+    let mut b = FuncBuilder::new();
+    let entry = b.entry_block();
+    b.switch_to_block(entry);
+    let obj = b.emit_val(Op::Param(0), None);
+    let dyn_val = b.emit_val(Op::Param(1), None);
+    let fs = b.create_frame_state(FrameState {
+        function: FunctionRef::new(0),
+        bytecode_offset: 0,
+        outer: None,
+        this: FsValue::Undefined,
+        args: Vec::new(),
+        registers: vec![FsValue::Value(obj), FsValue::Value(dyn_val)],
+        context: FsValue::Undefined,
+        after_call: None,
+    });
+    let forty_two = b.emit_val(
+        Op::Const(ConstVal::Raw(boa_jit_abi::RawValue::from_i32(42))),
+        None,
+    );
+    b.emit_void(
+        Op::StoreField(obj, FieldKind::Fixed, 32, forty_two, true),
+        None,
+    );
+    b.emit_void(
+        Op::StoreField(obj, FieldKind::Fixed, 40, dyn_val, true),
+        None,
+    );
+    let fn_const = b.emit_val(Op::Const(ConstVal::Heap(HeapRef::new(3))), None);
+    b.emit_void(Op::GuardObject(fn_const), Some(fs));
+    b.emit_void(Op::GuardNotRc(fn_const), Some(fs));
+    b.emit_void(Op::GuardFunction(fn_const, HeapRef::new(3)), Some(fs));
+    b.terminate(Terminator::Return(fn_const));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    run_default_pipeline_checked(&mut func).expect("O5 pipeline must stay valid");
+    assert_eq!(verify(&func), Ok(()));
+
+    let mut wb_true = 0usize;
+    let mut wb_false = 0usize;
+    for &iid in &func.blocks[entry].insts {
+        if let Op::StoreField(_, FieldKind::Fixed, _, _, wb) = func.insts[iid].op {
+            if wb {
+                wb_true += 1;
+            } else {
+                wb_false += 1;
+            }
+        }
+    }
+    assert_eq!(wb_false, 1, "scalar Int32 store must drop write barrier");
+    assert_eq!(wb_true, 1, "unknown Tagged store must retain write barrier");
+    assert_eq!(
+        count_ops_in(&func, entry, |op| matches!(
+            op,
+            Op::GuardObject(_) | Op::GuardNotRc(_) | Op::GuardFunction(_, _)
+        )),
+        0,
+        "heap constant guards must fold away"
+    );
+}

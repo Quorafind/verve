@@ -65,6 +65,13 @@ impl HeapVal {
         self.0.to_js_value()
     }
 
+    /// Returns the raw NaN-boxed representation without cloning any external RC leaf.
+    #[inline]
+    #[must_use]
+    pub(crate) fn raw(&self) -> RawValue {
+        self.0.raw()
+    }
+
     /// Consumes this slot and returns a rooted [`JsValue`].
     #[inline]
     #[must_use]

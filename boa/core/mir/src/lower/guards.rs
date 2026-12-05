@@ -247,10 +247,11 @@ impl Lowerer<'_, '_> {
         Ok(self.b.ins().ireduce(I32, len64))
     }
 
-    fn is_object_tag(&mut self, v: Value) -> Value {
-        let (mask, obj_tag) = (self.iconst64(TAG_MASK), self.iconst64(OBJECT_TAG));
-        let tag = self.b.ins().band(v, mask);
-        self.b.ins().icmp(IntCC::Equal, tag, obj_tag)
+    pub(super) fn is_object_tag(&mut self, v: Value) -> Value {
+        let top16 = self.b.ins().ushr_imm_s(v, 48);
+        #[allow(clippy::cast_possible_truncation)]
+        let tag_hi = i64::from((OBJECT_TAG >> 48) as u16);
+        self.b.ins().icmp_imm_s(IntCC::Equal, top16, tag_hi)
     }
 
     pub(super) fn lower_guard_bounds(&mut self, idx: ValueId, len: ValueId, fs: FsId) -> OptVal {

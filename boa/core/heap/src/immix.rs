@@ -3,9 +3,46 @@
 #![forbid(unsafe_code)]
 
 use core::cell::{Cell, Ref, RefCell};
+use core::hash::{BuildHasher, Hasher};
 use core::marker::PhantomPinned;
 use std::collections::HashMap;
 use std::rc::Rc;
+
+/// Fast multiplicative hasher for 32 `KiB`-aligned internal [`BlockAddr`] keys.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BlockAddrBuildHasher;
+
+pub(crate) struct BlockAddrHasher(u64);
+
+impl Hasher for BlockAddrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = ((i as u64) >> 15).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+impl BuildHasher for BlockAddrBuildHasher {
+    type Hasher = BlockAddrHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        BlockAddrHasher(0)
+    }
+}
+
+pub(crate) type BlockMap<V> = HashMap<BlockAddr, V, BlockAddrBuildHasher>;
 
 use boa_jit_abi::{Bump, CELL_ALIGN};
 
@@ -42,6 +79,7 @@ pub struct BlockSideTable {
     alloc_bitmap: [Cell<u64>; BITMAP_WORDS],
     line_marks: [Cell<u8>; LINES_PER_BLOCK],
     logged_bitmap: [Cell<u64>; BITMAP_WORDS],
+    finalizer_bitmap: [Cell<u64>; BITMAP_WORDS],
     pinned_bitmap: RefCell<Rc<[Cell<u64>; BITMAP_WORDS]>>,
     finalizers: RefCell<Vec<u16>>,
     _pinned: PhantomPinned,
@@ -62,6 +100,7 @@ impl BlockSideTable {
             alloc_bitmap: [const { Cell::new(0) }; BITMAP_WORDS],
             line_marks: [const { Cell::new(LINE_FREE) }; LINES_PER_BLOCK],
             logged_bitmap: [const { Cell::new(0) }; BITMAP_WORDS],
+            finalizer_bitmap: [const { Cell::new(0) }; BITMAP_WORDS],
             pinned_bitmap: RefCell::new(Rc::new([const { Cell::new(0) }; BITMAP_WORDS])),
             finalizers: RefCell::new(Vec::new()),
             _pinned: PhantomPinned,
@@ -96,14 +135,33 @@ impl BlockSideTable {
         }
     }
 
+    #[inline]
+    pub(crate) fn has_finalizer(&self, offset: usize) -> bool {
+        Self::test(&self.finalizer_bitmap, offset)
+    }
+
+    /// Idempotently registers `offset` in this block's finalizer list.
+    #[inline]
+    pub(crate) fn register_finalizer(&self, offset: usize) {
+        debug_assert!(offset >= IMMIX_HEADER_BYTES);
+        let w = offset / CELL_ALIGN;
+        let mask = 1u64 << (w % 64);
+        let cell = &self.finalizer_bitmap[w / 64];
+        let bits = cell.get();
+        if (bits & mask) == 0 {
+            cell.set(bits | mask);
+            self.finalizers
+                .borrow_mut()
+                .push(u16::try_from(offset).expect("u16 offset"));
+        }
+    }
+
     pub(crate) fn record_alloc(&self, offset: usize, size: usize, has_finalize: bool) {
         debug_assert!(offset >= IMMIX_HEADER_BYTES);
         set_cell_bitmap_bit(&self.alloc_bitmap, offset, true);
         self.mark_lines_young(offset, size);
         if has_finalize {
-            self.finalizers
-                .borrow_mut()
-                .push(u16::try_from(offset).expect("u16 offset"));
+            self.register_finalizer(offset);
         }
     }
 
@@ -113,9 +171,7 @@ impl BlockSideTable {
         set_cell_bitmap_bit(&self.mark_bitmap, offset, true);
         self.mark_lines_old(offset, size);
         if has_finalize {
-            self.finalizers
-                .borrow_mut()
-                .push(u16::try_from(offset).expect("u16 offset"));
+            self.register_finalizer(offset);
         }
     }
 
@@ -247,6 +303,9 @@ impl BlockSideTable {
             for word in &self.alloc_bitmap {
                 word.set(0);
             }
+            for word in &self.finalizer_bitmap {
+                word.set(0);
+            }
             *self.pinned_bitmap.borrow_mut() = Rc::new([const { Cell::new(0) }; BITMAP_WORDS]);
             self.finalizers.borrow_mut().clear();
         }
@@ -373,16 +432,20 @@ impl ImmixBlock {
             self.side.mark_lines_old(off, size);
         }
         let marks = &self.side.mark_bitmap;
-        self.side
-            .finalizers
-            .borrow_mut()
-            .retain(|&off| BlockSideTable::test(marks, usize::from(off)));
+        let fin_bits = &self.side.finalizer_bitmap;
+        self.side.finalizers.borrow_mut().retain(|&off| {
+            let keep = BlockSideTable::test(marks, usize::from(off));
+            if !keep {
+                set_cell_bitmap_bit(fin_bits, usize::from(off), false);
+            }
+            keep
+        });
     }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ImmixSpace {
-    pub(crate) blocks: HashMap<BlockAddr, ImmixBlock>,
+    pub(crate) blocks: BlockMap<ImmixBlock>,
     pub(crate) bump: Bump,
     overflow_bump: Bump,
     recyclable_blocks: Vec<BlockAddr>,
@@ -529,8 +592,9 @@ impl ImmixSpace {
                 size >= CELL_ALIGN && size.is_multiple_of(CELL_ALIGN) && addr + size <= end,
                 "invalid JIT cell size {size} at {addr:#x} (end {end:#x})",
             );
-            let fin = cell_ref.kind().finalize.is_some();
-            b.side.record_alloc(addr - base, size, fin);
+            // JIT inline TLAB allocations carry no external RC leaves on creation; any subsequent
+            // RC store lazily registers the cell via `register_cell_finalizer`.
+            b.side.record_alloc(addr - base, size, false);
             addr += size;
         }
         if !b.has_young {
@@ -659,10 +723,11 @@ impl ImmixSpace {
 }
 
 fn collect_block_finalizers(b: &ImmixBlock, only_unmarked: bool, out: &mut Vec<CellPtr>) {
-    let (mem, marks) = (&b.mem, &b.side.mark_bitmap);
+    let (mem, marks, fin_bits) = (&b.mem, &b.side.mark_bitmap, &b.side.finalizer_bitmap);
     b.side.finalizers.borrow_mut().retain(|&off| {
         let keep = only_unmarked && BlockSideTable::test(marks, usize::from(off));
         if !keep {
+            set_cell_bitmap_bit(fin_bits, usize::from(off), false);
             out.push(mem.cell_at(usize::from(off)));
         }
         keep

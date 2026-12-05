@@ -64,8 +64,8 @@ pub use raw::{
     cell_payload_prefix_ref, cell_prefix_ref, cell_ptr_from_raw_value, clone_raw_global,
     clone_raw_weak, drop_raw_global, drop_raw_weak, managed_payload_ref, mark_dirty_cell,
     raw_global_cell_ptr, raw_global_equals, raw_global_from_cell, raw_global_value,
-    raw_value_slot_ref, raw_weak_cell_ptr, raw_weak_from_cell, set_heap_shape,
-    untyped_cell_type_id, weak_slot_ref,
+    raw_value_slot_ref, raw_weak_cell_ptr, raw_weak_from_cell, register_cell_finalizer,
+    set_heap_shape, untyped_cell_type_id, weak_slot_ref,
 };
 pub use scope::{Local, LocalValue, Scope};
 pub use stats::{DEFAULT_GC_THRESHOLD_BYTES, DEFAULT_MAX_POOLED_BLOCKS, HeapConfig, HeapStats};

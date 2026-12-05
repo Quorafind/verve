@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::effects::{AliasKinds, AliasSet};
 use crate::index::{BlockId, FsId, HeapRef, Idx, InstId, ValueId};
 use crate::ir::{
-    ConstVal, FieldKind, FsValue, Func, Op, Repr, Terminator, TypedArrayKind, VirtualObject,
+    ConstVal, FieldKind, FsValue, Func, Op, Repr, Terminator, TypeSet, TypedArrayKind,
+    VirtualObject,
 };
 use crate::pass::PassStats;
 use crate::pass::rewrite::{compact_func, replace_uses, resolve_root};
@@ -408,19 +409,32 @@ fn eliminate_young_write_barriers(func: &mut Func, dom: &DomTree) -> usize {
     for &bid in dom.rpo() {
         let mut young: HashSet<ValueId> = HashSet::new();
         for &iid in &func.blocks[bid].insts {
-            let inst = &mut func.insts[iid];
-            if matches!(inst.op, Op::Allocate(_, _)) {
-                young.clear();
-                young.extend(inst.result);
-            } else if inst.op.effects().can_gc {
-                young.clear();
-            } else if let Op::StoreField(o, FieldKind::Fixed | FieldKind::Context, _, _, ref mut wb) =
-                inst.op
-                && *wb
-                && young.contains(&o)
-            {
-                *wb = false;
-                simplified += 1;
+            let can_gc = func.insts[iid].op.effects().can_gc;
+            match func.insts[iid].op {
+                Op::Allocate(_, _) => {
+                    young.clear();
+                    young.extend(func.insts[iid].result);
+                }
+                Op::StoreField(o, kind, off, val, true) => {
+                    let ty = func.values[val].ty;
+                    let non_obj = !ty.is_empty() && !ty.contains(TypeSet::OBJECT);
+                    let young_ok =
+                        matches!(kind, FieldKind::Fixed | FieldKind::Context) && young.contains(&o);
+                    if non_obj || young_ok {
+                        func.insts[iid].op = Op::StoreField(o, kind, off, val, false);
+                        simplified += 1;
+                    }
+                }
+                Op::StoreElement(o, idx, val, true) => {
+                    let ty = func.values[val].ty;
+                    let non_obj = !ty.is_empty() && !ty.contains(TypeSet::OBJECT);
+                    if non_obj || young.contains(&o) {
+                        func.insts[iid].op = Op::StoreElement(o, idx, val, false);
+                        simplified += 1;
+                    }
+                }
+                _ if can_gc => young.clear(),
+                _ => {}
             }
         }
     }

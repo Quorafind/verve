@@ -12,7 +12,7 @@ use core::ptr;
 use boa_heap::{
     CELL_ALIGN, CellKind, CellPtr, CellRef, Heap, RawValue, SizeRule, Trace, Visitor,
     cell_prefix_ref, cell_ptr_from_raw_value, managed_payload_ref, mark_dirty_cell,
-    raw_value_slot_ref,
+    raw_value_slot_ref, register_cell_finalizer,
 };
 use boa_jit_abi::{
     ARRAY_BUFFER_BYTE_LENGTH_OFFSET, ARRAY_BUFFER_DATA_OFFSET, ARRAY_BUFFER_FLAGS_OFFSET,
@@ -1041,9 +1041,17 @@ pub(crate) fn cell_get_inobject(cell: CellPtr, idx: usize) -> TracedValue {
 #[inline]
 pub(crate) fn cell_set_inobject(cell: CellPtr, idx: usize, val: TracedValue) {
     let is_obj = val.is_object();
+    let is_rc = val.is_external_leaf();
     drop(cell_ordinary_slot_ref(cell, idx).replace(val));
     if is_obj {
         mark_dirty_cell(cell);
+    } else if is_rc {
+        let hdr = cell_header(cell);
+        let flags = hdr.flags.get();
+        if !flags.contains(ObjectFlags::HAS_RC_FINALIZER) {
+            hdr.flags.set(flags | ObjectFlags::HAS_RC_FINALIZER);
+            register_cell_finalizer(cell);
+        }
     }
 }
 
@@ -1131,7 +1139,7 @@ pub(crate) fn alloc_ordinary_cell_in(
     let sc = unsafe { ShapeCell::from_cell(shape) };
     let cap = usize::from(sc.inobject_capacity.get());
     let total_bytes = usize::from(sc.instance_words.get()) * CELL_ALIGN;
-    heap.alloc_heap_shaped_raw(shape, total_bytes, |base| {
+    heap.alloc_heap_shaped_raw_lazy_fin(shape, total_bytes, |base| {
         // SAFETY: `base` is 8-byte aligned and writable for `total_bytes`.
         #[allow(clippy::cast_ptr_alignment)]
         unsafe {
