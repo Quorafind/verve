@@ -153,11 +153,16 @@ fn eval_const_op(op: &Op, consts: &HashMap<ValueId, ConstVal>) -> FoldOutcome {
         Op::GuardString(v) => tag_is(v, |t| t == ValueTag::String),
         Op::GuardObject(v) => tag_is(v, |t| t == ValueTag::Object),
         Op::GuardNotHole(v) => guard(is_const_not_hole(consts.get(&v))),
+        Op::GuardNotRc(v) => tag_is(v, |t| {
+            !matches!(t, ValueTag::String | ValueTag::Symbol | ValueTag::BigInt)
+        }),
         Op::GuardBounds(i, l) => guard(ip(i, l).is_some_and(|(x, len)| x >= 0 && x < len)),
         Op::Const(_)
         | Op::Param(_)
         | Op::LoadFrameReg(_)
         | Op::GuardShape(_, _)
+        | Op::GuardDenseArray(_)
+        | Op::GuardDenseStore(_, _, _)
         | Op::GuardFunction(_, _)
         | Op::GuardValidity(_)
         | Op::GuardProtector(_)
@@ -167,7 +172,11 @@ fn eval_const_op(op: &Op, consts: &HashMap<ValueId, ConstVal>) -> FoldOutcome {
         | Op::StoreElement(_, _, _, _)
         | Op::LoadTypedElement(_, _, _)
         | Op::StoreTypedElement(_, _, _, _)
+        | Op::LoadTypedData(_, _)
+        | Op::LoadTypedRaw(_, _, _)
+        | Op::StoreTypedRaw(_, _, _, _)
         | Op::Allocate(_, _)
+        | Op::CallSelf(_)
         | Op::CallJs(_, _, _)
         | Op::CallRuntime(_, _)
         | Op::CallNative(_, _, _) => FoldOutcome::Unchanged,
@@ -276,11 +285,26 @@ fn fold_cmp_tagged(
 }
 
 fn fold_intrinsic(iop: IntrinsicOp, consts: &HashMap<ValueId, ConstVal>) -> Option<ConstVal> {
+    match iop {
+        IntrinsicOp::MathImulI32(a, b) => {
+            return Some(ConstVal::Int32(
+                c_i32(consts, a)?.wrapping_mul(c_i32(consts, b)?),
+            ));
+        }
+        IntrinsicOp::MathClz32I32(v) => {
+            #[allow(clippy::cast_possible_wrap)]
+            return Some(ConstVal::Int32(c_i32(consts, v)?.leading_zeros() as i32));
+        }
+        _ => {}
+    }
     let (v, f): (ValueId, fn(f64) -> f64) = match iop {
         IntrinsicOp::MathAbsF64(v) => (v, f64::abs),
         IntrinsicOp::MathSqrtF64(v) => (v, f64::sqrt),
         IntrinsicOp::MathFloorF64(v) => (v, f64::floor),
-        IntrinsicOp::ArrayLength(_)
+        IntrinsicOp::MathCeilF64(v) => (v, f64::ceil),
+        IntrinsicOp::MathImulI32(_, _)
+        | IntrinsicOp::MathClz32I32(_)
+        | IntrinsicOp::ArrayLength(_)
         | IntrinsicOp::StringLength(_)
         | IntrinsicOp::StringConcat(_, _) => {
             return None;

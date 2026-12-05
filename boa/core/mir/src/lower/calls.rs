@@ -1,8 +1,9 @@
 //! Lowering of runtime, JS, and native calls, write-barrier slow paths, and post-call checks.
 
-use boa_jit_abi::{RuntimeFn, jit_context_offsets};
-use cranelift_codegen::ir::types::{I8, I64};
-use cranelift_codegen::ir::{InstBuilder, SigRef, Value};
+use boa_jit_abi::{MAX_T2_SELF_RECURSION, RuntimeFn, Status, jit_context_offsets};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::types::{I8, I32, I64};
+use cranelift_codegen::ir::{InstBuilder, SigRef, StackSlotData, StackSlotKind, Value};
 
 use crate::index::{BuiltinId, FsId, ValueId};
 use crate::ir::{CallTarget, DeoptReason};
@@ -10,6 +11,61 @@ use crate::ir::{CallTarget, DeoptReason};
 use super::{LowerError, Lowerer, ValRes, jcx_offset};
 
 impl Lowerer<'_, '_> {
+    pub(super) fn lower_call_self(&mut self, args: &[ValueId], fs: FsId) -> ValRes {
+        let entry = self.load_jcx_ptr(jit_context_offsets::SELF_ENTRY);
+        let depth_off = jcx_offset(jit_context_offsets::SELF_DEPTH);
+        let depth = self.load_t(I32, self.jcx, depth_off);
+        let has_entry = self.b.ins().icmp_imm_s(IntCC::NotEqual, entry, 0);
+        let depth_ok = self.b.ins().icmp_imm_s(
+            IntCC::UnsignedLessThan,
+            depth,
+            i64::from(MAX_T2_SELF_RECURSION),
+        );
+        let can_call = self.b.ins().band(has_entry, depth_ok);
+        let deopt_bb = self.register_deopt(fs, DeoptReason::GuardFail)?;
+        let (call_bb, ok_bb) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(can_call, call_bb, &[], deopt_bb, &[]);
+
+        self.b.switch_to_block(call_bb);
+        let arg_bytes = u32::try_from(args.len().max(1).saturating_mul(8))
+            .map_err(|_| LowerError::Cranelift("CallSelf argument buffer overflow".to_owned()))?;
+        let args_slot = self.b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            arg_bytes,
+            3,
+        ));
+        let ret_slot =
+            self.b
+                .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        for (i, &arg) in args.iter().enumerate() {
+            let v = self.clif_val(arg)?;
+            let off = i32::try_from(i * 8)
+                .map_err(|_| LowerError::Cranelift("CallSelf arg offset overflow".to_owned()))?;
+            self.b.ins().stack_store(self.ptr_ty, v, args_slot, off);
+        }
+        let next_depth = self.b.ins().iadd_imm_s(depth, 1);
+        self.store_t(next_depth, self.jcx, depth_off);
+
+        let args_addr = self.b.ins().stack_addr(self.ptr_ty, args_slot, 0);
+        let ret_addr = self.b.ins().stack_addr(self.ptr_ty, ret_slot, 0);
+        let sig = self.self_call_sig();
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, entry, &[self.jcx, args_addr, ret_addr]);
+        let status = self.b.inst_results(call)[0];
+        self.store_t(depth, self.jcx, depth_off);
+
+        let is_ok = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, i64::from(Status::Ok as u32));
+        self.b.ins().brif(is_ok, ok_bb, &[], deopt_bb, &[]);
+
+        self.b.switch_to_block(ok_bb);
+        Ok(self.b.ins().stack_load(self.ptr_ty, I64, ret_slot, 0))
+    }
+
     pub(super) fn lower_call_runtime(
         &mut self,
         rt_fn: RuntimeFn,
@@ -161,6 +217,15 @@ impl Lowerer<'_, '_> {
         }
         let sig_ref = self.import_sig(&[self.ptr_ty, I64, I64], None);
         self.sigs.wb = Some(sig_ref);
+        sig_ref
+    }
+
+    fn self_call_sig(&mut self) -> SigRef {
+        if let Some(sig) = self.sigs.self_call {
+            return sig;
+        }
+        let sig_ref = self.import_sig(&[self.ptr_ty, self.ptr_ty, self.ptr_ty], Some(I32));
+        self.sigs.self_call = Some(sig_ref);
         sig_ref
     }
 }
