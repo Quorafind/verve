@@ -322,7 +322,12 @@ fn through_fetch(
             );
             call_args.push(init.into());
         }
-        let call = |cx: &mut Context| verve::call(cx, &fetch, &JsValue::undefined(), &call_args);
+        // The DOM's own load: its headers are the browser's, not a page's.
+        let call = |cx: &mut Context| {
+            verve::browser_net::as_host(cx, |cx| {
+                verve::call(cx, &fetch, &JsValue::undefined(), &call_args)
+            })
+        };
         let promise = match &cors {
             // The page's own load: the same-origin policy holds for it.
             Some(cors) => verve::browser_net::as_page(context, &cors.origin, cors.what, call)?,

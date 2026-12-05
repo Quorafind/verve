@@ -401,3 +401,39 @@ fn a_request_carries_cookies_and_keeps_new_ones_as_its_credentials_mode_says() {
         );
     });
 }
+
+#[test]
+fn a_page_may_not_set_what_only_the_browser_sets_nor_read_set_cookie() {
+    on_page(|| {
+        let port = serve();
+        let mut page = page_at(port, true);
+        page.eval(&format!(
+            r#"
+            globalThis.out = [];
+            const names = (headers) => [...headers.keys()].join(',');
+            out.push('request ' + names(new Request('/x', {{headers: {{Cookie: 'a=b', Host: 'h', 'Sec-Thing': '1', 'X-Custom': '1'}}}}).headers));
+            out.push('no-cors ' + names(new Request('/x', {{mode: 'no-cors', headers: {{'X-Custom': '1', Accept: 'text/html'}}}}).headers));
+            out.push('response ' + names(new Response(null, {{headers: {{'Set-Cookie': 'a=b', 'X-A': '1'}}}}).headers));
+            out.push('headers ' + names(new Headers({{Cookie: 'a=b'}})));
+            fetch('http://127.0.0.1:{port}/cookie', {{headers: {{Cookie: 'forged=1'}}}})
+                .then(r => r.text()).then(text => out.push('sent ' + text));
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', 'http://127.0.0.1:{port}/cookie');
+            xhr.withCredentials = true;
+            xhr.send();
+            try {{ xhr.withCredentials = false; out.push('changed'); }} catch (e) {{ out.push('xhr ' + e.name); }}
+            "#
+        ));
+        assert_eq!(
+            outcome(&mut page, 6),
+            [
+                "headers cookie",
+                "no-cors accept",
+                "request x-custom",
+                "response x-a",
+                "sent none",
+                "xhr InvalidStateError",
+            ]
+        );
+    });
+}
