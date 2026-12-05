@@ -151,6 +151,36 @@ impl SharedFunctionInfo {
         mark_dirty_cell(sfi_cell);
     }
 
+    #[cfg(feature = "jit")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn baseline_code_cell(&self) -> Option<CellPtr> {
+        cell_ptr_from_raw_value(self.baseline_code.get())
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn set_baseline_code(sfi_cell: CellPtr, code_cell: CellPtr) {
+        let raw = code_cell.to_raw_value().expect("CodeCell fits in RawValue");
+        let sfi = Self::from_cell(sfi_cell);
+        sfi.baseline_code.set(raw);
+        sfi.tier.set(TierState::Baseline);
+        mark_dirty_cell(sfi_cell);
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn tier(&self) -> TierState {
+        self.tier.get()
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn set_tier(sfi_cell: CellPtr, tier: TierState) {
+        Self::from_cell(sfi_cell).tier.set(tier);
+    }
+
     /// Updates `sfi_cell` in place after lazy compilation produces `compiled` and returns the
     /// possibly relocated `sfi_cell`.
     #[inline]

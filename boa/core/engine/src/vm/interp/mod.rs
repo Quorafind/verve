@@ -147,6 +147,10 @@ impl Context {
             .safepoint_count
             .set(self.vm.safepoint_count.get().wrapping_add(1));
         self.vm.tiering_budget.set(INITIAL_TIERING_BUDGET);
+        #[cfg(feature = "jit")]
+        if self.vm.jit_options.enabled {
+            self.vm.jit_check_pending.set(true);
+        }
         self.check_interrupt()?;
         if self.heap.should_collect() {
             let _ = self.collect_heap_auto();
@@ -407,14 +411,30 @@ impl Context {
 
     /// Hot T0 interpreter loop: single direct-match dispatch with zero per-instruction GC polling.
     fn run_loop_fast(&mut self) -> CompletionRecord {
-        while let Some(&byte) = self
-            .vm
-            .frame()
-            .code_block
-            .bytecode
-            .bytes
-            .get(self.vm.frame().pc as usize)
-        {
+        #[cfg(feature = "jit")]
+        if self.vm.jit_options.enabled {
+            self.vm.jit_check_pending.set(true);
+        }
+        loop {
+            #[cfg(feature = "jit")]
+            if self.vm.jit_check_pending.replace(false)
+                && let Some(flow) = crate::vm::baseline::try_enter_t1(self)
+            {
+                match flow {
+                    ControlFlow::Break(value) => return value,
+                    ControlFlow::Continue(()) => continue,
+                }
+            }
+            let Some(&byte) = self
+                .vm
+                .frame()
+                .code_block
+                .bytecode
+                .bytes
+                .get(self.vm.frame().pc as usize)
+            else {
+                break;
+            };
             let opcode = Opcode::decode(byte);
             let res = self.execute_one(
                 |context, opcode| {
@@ -436,14 +456,30 @@ impl Context {
     #[cold]
     #[inline(never)]
     fn run_loop_zeal(&mut self) -> CompletionRecord {
-        while let Some(&byte) = self
-            .vm
-            .frame()
-            .code_block
-            .bytecode
-            .bytes
-            .get(self.vm.frame().pc as usize)
-        {
+        #[cfg(feature = "jit")]
+        if self.vm.jit_options.enabled {
+            self.vm.jit_check_pending.set(true);
+        }
+        loop {
+            #[cfg(feature = "jit")]
+            if self.vm.jit_check_pending.replace(false)
+                && let Some(flow) = crate::vm::baseline::try_enter_t1(self)
+            {
+                match flow {
+                    ControlFlow::Break(value) => return value,
+                    ControlFlow::Continue(()) => continue,
+                }
+            }
+            let Some(&byte) = self
+                .vm
+                .frame()
+                .code_block
+                .bytecode
+                .bytes
+                .get(self.vm.frame().pc as usize)
+            else {
+                break;
+            };
             let opcode = Opcode::decode(byte);
             match self.execute_one(
                 |context, opcode| {

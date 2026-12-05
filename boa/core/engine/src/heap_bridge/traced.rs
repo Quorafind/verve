@@ -80,6 +80,16 @@ impl TracedValue {
         Self(Cell::new(RawValue::from_bool(value)))
     }
 
+    /// Creates a `TracedValue` from raw NaN-boxed bits guaranteed NOT to be an external RC leaf.
+    #[cfg(feature = "jit")]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_non_rc_bits(bits: u64) -> Self {
+        let raw = RawValue::from_bits(bits);
+        debug_assert!(!is_external_leaf_tag(raw.tag()));
+        Self(Cell::new(raw))
+    }
+
     /// Creates a `TracedValue` holding a bare untracked [`boa_heap::CellPtr`] under `OBJECT_TAG`.
     #[must_use]
     pub fn from_gc<T: HeapCell>(gc: Gc<'_, T>) -> Self {

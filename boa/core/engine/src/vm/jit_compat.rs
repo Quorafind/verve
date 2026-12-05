@@ -210,7 +210,7 @@ impl Context {
     /// What the JIT has done in this context.
     #[must_use]
     pub fn jit_stats(&self) -> JitStats {
-        JitStats::default()
+        self.vm.baseline.stats()
     }
 }
 
@@ -302,7 +302,7 @@ mod option_tests {
     }
 
     #[test]
-    fn compat_shell_evaluates_and_reports_zero_stats() {
+    fn compat_shell_evaluates_and_reports_stats_by_tier() {
         let source = "function add(a, b) { return a + b; } add(20, 22)";
 
         for tier in ["t0", "t1-eager"] {
@@ -311,7 +311,13 @@ mod option_tests {
                 JitOptions::from_lookup(|key| (key == "BOA_TIER").then(|| tier.to_string()));
             let value = context.eval(Source::from_bytes(source)).expect("evaluates");
             assert_eq!(value.as_number(), Some(42.0));
-            assert_eq!(context.jit_stats(), JitStats::default());
+            if tier == "t0" || !cfg!(target_arch = "x86_64") {
+                assert_eq!(context.jit_stats(), JitStats::default());
+            } else {
+                let stats = context.jit_stats();
+                assert!(stats.compiled > 0, "t1-eager should compile: {stats:?}");
+                assert!(stats.entries > 0, "t1-eager should enter T1: {stats:?}");
+            }
             assert_eq!(context.jit_options().enabled, tier != "t0");
         }
         assert_eq!(jit_unavailable(), None);

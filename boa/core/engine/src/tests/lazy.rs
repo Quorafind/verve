@@ -468,8 +468,11 @@ fn jit_options_with_lazily_compiled_functions() {
                 .to_std_string_escaped(),
         );
         assert_eq!(crate::vm::jit_unavailable(), None);
-        // J4-1 retired the legacy Cranelift baseline JIT; J6 will restore `compiled > 0`.
-        assert_eq!(context.jit_stats().compiled, 0, "lazy: {lazy}");
+        if cfg!(target_arch = "x86_64") {
+            let stats = context.jit_stats();
+            assert!(stats.compiled > 0, "lazy: {lazy}, stats: {stats:?}");
+            assert!(stats.entries > 0, "lazy: {lazy}, stats: {stats:?}");
+        }
     }
     assert_eq!(results[0], results[1]);
     assert_eq!(results[0], "1498636");

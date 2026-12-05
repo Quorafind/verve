@@ -41,6 +41,8 @@ pub use {
 pub(crate) use call_frame::Lent;
 pub(crate) use code_block::GlobalFunctionBinding;
 
+#[cfg(feature = "jit")]
+pub(crate) mod baseline;
 pub(crate) mod cache_ir;
 mod call_frame;
 mod code_block;
@@ -141,6 +143,14 @@ pub struct Vm {
     /// The JIT's runtime options.
     #[cfg(feature = "jit")]
     pub(crate) jit_options: JitOptions,
+
+    /// T1 baseline JIT engine state and executable-memory accounting.
+    #[cfg(feature = "jit")]
+    pub(crate) baseline: baseline::BaselineEngine,
+
+    /// Set on frame push or tiering safepoint so the T0 loop checks T1 entry with zero per-op cost.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_check_pending: Cell<bool>,
 
     #[cfg(feature = "trace")]
     pub(crate) trace: bool,
@@ -246,6 +256,10 @@ impl Vm {
             EnvironmentStack::new(),
             realm,
         ));
+        #[cfg(feature = "jit")]
+        let jit_options = JitOptions::from_env();
+        #[cfg(feature = "jit")]
+        let baseline = baseline::BaselineEngine::new(&jit_options);
         Self {
             frames,
             stack: JsStack::new(),
@@ -265,7 +279,11 @@ impl Vm {
             tiering_budget: Cell::new(interp::INITIAL_TIERING_BUDGET),
             safepoint_count: Cell::new(0),
             #[cfg(feature = "jit")]
-            jit_options: JitOptions::from_env(),
+            jit_options,
+            #[cfg(feature = "jit")]
+            baseline,
+            #[cfg(feature = "jit")]
+            jit_check_pending: Cell::new(false),
             #[cfg(feature = "trace")]
             trace: false,
             #[cfg(feature = "trace")]
@@ -465,6 +483,10 @@ impl Vm {
         self.shadow_stack.push_bytecode(current_pc, source_info);
 
         self.frames.push(frame);
+        #[cfg(feature = "jit")]
+        if self.jit_options.enabled {
+            self.jit_check_pending.set(true);
+        }
     }
 
     pub(crate) fn push_frame_with_stack(
@@ -485,7 +507,12 @@ impl Vm {
             return None;
         }
         self.shadow_stack.pop();
-        self.frames.pop()
+        let popped = self.frames.pop();
+        #[cfg(feature = "jit")]
+        if popped.is_some() && self.jit_options.enabled {
+            self.jit_check_pending.set(true);
+        }
+        popped
     }
 
     /// Handles an exception thrown at position `pc`.

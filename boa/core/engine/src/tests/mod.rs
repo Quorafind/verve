@@ -18,6 +18,7 @@ mod j4_js_stack;
 mod j4_sfi_context;
 mod j5_cache_ir;
 mod j5_feedback;
+mod j6_baseline;
 mod job;
 mod lazy;
 mod operators;
