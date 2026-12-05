@@ -1,4 +1,7 @@
-use super::{BindingAccessOpcode, ByteCompiler, FunctionSpec, Literal, Register, ToJsString};
+use super::{
+    BindingAccessOpcode, ByteCompiler, FunctionSpec, Literal, Register, ToJsString,
+    function::collect_this_property_assignments,
+};
 use crate::{
     SpannedSourceText,
     heap::HeapBox,
@@ -16,6 +19,7 @@ use boa_ast::{
     scope::Scope,
 };
 use boa_interner::Sym;
+use rustc_hash::FxHashSet;
 use thin_vec::ThinVec;
 
 // Static class elements that are initialized at a later time in the class creation.
@@ -173,6 +177,24 @@ impl ByteCompiler<'_> {
             CodeBlockFlags::IS_DERIVED_CONSTRUCTOR,
             class.super_ref.is_some(),
         );
+        let (mut seen, mut computed) = (FxHashSet::default(), 0usize);
+        for element in class.elements {
+            if let ClassElement::FieldDefinition(field) = element {
+                match field.name() {
+                    PropertyName::Literal(ident) => {
+                        seen.insert(ident.sym());
+                    }
+                    PropertyName::Computed(_) => computed += 1,
+                }
+            }
+        }
+        if let Some(expr) = &class.constructor {
+            collect_this_property_assignments(expr.body().statement_list(), &mut seen);
+        }
+        compiler.expected_properties = seen
+            .len()
+            .saturating_add(computed)
+            .min(usize::from(u16::MAX)) as u16;
 
         let code = HeapBox::new_in(compiler.finish(), self.heap);
         let index = self.push_function_to_constants(code);

@@ -7,7 +7,10 @@ use crate::{
         typed_array::{BuiltinTypedArray, TypedArray, TypedArrayKind},
     },
     error::JsNativeError,
-    object::{JsArrayBuffer, JsFunction, JsObject, JsSharedArrayBuffer},
+    object::{
+        JsArrayBuffer, JsFunction, JsObject, JsSharedArrayBuffer,
+        cell::{cell_is_typed_array, cell_typed_array_ref},
+    },
     value::{IntoOrUndefined, TryFromJs},
 };
 use std::ops::Deref;
@@ -42,9 +45,8 @@ impl JsTypedArray {
     #[inline]
     #[must_use]
     pub fn kind(&self) -> Option<TypedArrayKind> {
-        self.inner
-            .downcast_ref::<TypedArray>()
-            .map(|arr| arr.kind())
+        let cell = self.inner.cell_ptr();
+        cell_is_typed_array(cell).then(|| cell_typed_array_ref(cell).kind)
     }
 
     /// Get the length of the array.
@@ -1001,11 +1003,8 @@ macro_rules! JsTypedArrayType {
             )]
             #[inline]
             pub fn from_object(object: JsObject) -> JsResult<Self> {
-                let is_kind = if let Some(int) = object.downcast_ref::<TypedArray>() {
-                    int.kind() == $kind
-                } else {
-                    false
-                };
+                let cell = object.cell_ptr();
+                let is_kind = cell_is_typed_array(cell) && cell_typed_array_ref(cell).kind == $kind;
                 if is_kind {
                     Ok(Self {
                         inner: JsTypedArray {

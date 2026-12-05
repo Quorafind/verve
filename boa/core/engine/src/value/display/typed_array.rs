@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::atomic::Ordering;
 
-use crate::{JsObject, JsValue, builtins::typed_array::TypedArray};
+use crate::{JsObject, JsValue, object::cell::cell_typed_array_snapshot};
 
 /// Formats a `TypedArray` object for display, e.g. `Uint8Array(3) [ 1, 2, 3 ]`.
 ///
@@ -12,9 +12,7 @@ pub(super) fn log_typed_array(
     show_elements: bool,
     print_internals: bool,
 ) -> fmt::Result {
-    let inner = obj
-        .downcast_ref::<TypedArray>()
-        .expect("must be a TypedArray object");
+    let inner = cell_typed_array_snapshot(obj.cell_ptr()).expect("must be a TypedArray object");
     let kind = inner.kind();
     let type_name = kind.js_name().to_std_string_lossy();
 

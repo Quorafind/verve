@@ -12,6 +12,7 @@ mod function;
 mod generators;
 mod interrupt;
 mod iterators;
+mod j3d;
 mod job;
 mod lazy;
 mod operators;

@@ -344,6 +344,9 @@ impl CodeBlock {
                 | Instruction::PushElisionToArray { .. }
                 | Instruction::PushIteratorToArray { .. }
                 | Instruction::StoreNewArray { .. }
+                | Instruction::StoreObjectLiteral { .. }
+                | Instruction::InitInObjectSlot { .. }
+                | Instruction::StoreArrayLiteral { .. }
                 | Instruction::GeneratorYield { .. }
                 | Instruction::AsyncGeneratorYield { .. }
                 | Instruction::AsyncGeneratorClose
@@ -430,10 +433,7 @@ impl CodeBlock {
                 | Instruction::Reserved52
                 | Instruction::Reserved53
                 | Instruction::Reserved54
-                | Instruction::Reserved55
-                | Instruction::Reserved56
-                | Instruction::Reserved57
-                | Instruction::Reserved58 => unreachable!("Reserved opcodes are unreachable"),
+                | Instruction::Reserved55 => unreachable!("Reserved opcodes are unreachable"),
             }
         }
 

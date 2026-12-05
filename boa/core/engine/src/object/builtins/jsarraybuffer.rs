@@ -7,9 +7,14 @@ use crate::{
     builtins::array_buffer::ArrayBuffer,
     context::intrinsics::StandardConstructors,
     error::JsNativeError,
-    object::{JsObject, internal_methods::get_prototype_from_constructor},
+    object::{
+        JsObject,
+        cell::{cell_array_buffer_data, cell_array_buffer_data_mut, cell_array_buffer_ref},
+        internal_methods::get_prototype_from_constructor,
+    },
     value::TryFromJs,
 };
+use boa_jit_abi::ARRAY_BUFFER_FLAG_EXTERNAL;
 use std::ops::Deref;
 
 /// `JsArrayBuffer` provides a wrapper for Boa's implementation of the ECMAScript `ArrayBuffer` object
@@ -166,7 +171,8 @@ impl JsArrayBuffer {
     #[inline]
     #[must_use]
     pub fn is_external(&self) -> bool {
-        self.inner.borrow().data().is_external()
+        (cell_array_buffer_ref(self.inner.cell_ptr()).ab_flags.get() & ARRAY_BUFFER_FLAG_EXTERNAL)
+            != 0
     }
 
     /// Set a maximum length for the underlying array buffer.
@@ -219,7 +225,9 @@ impl JsArrayBuffer {
     #[inline]
     #[must_use]
     pub fn byte_length(&self) -> usize {
-        self.inner.borrow().data().len()
+        cell_array_buffer_ref(self.inner.cell_ptr())
+            .byte_length
+            .get()
     }
 
     /// Take the inner `ArrayBuffer`'s `array_buffer_data` field and replace it with `None`
@@ -291,7 +299,7 @@ impl JsArrayBuffer {
     #[inline]
     #[must_use]
     pub fn data(&self) -> Option<Ref<'_, [u8]>> {
-        Ref::filter_map(self.inner.borrow_data(), ArrayBuffer::bytes).ok()
+        cell_array_buffer_data(self.inner.cell_ptr())
     }
 
     /// Copies the contents of this [`JsArrayBuffer`] into a new [`Vec<u8>`].
@@ -353,7 +361,7 @@ impl JsArrayBuffer {
     #[inline]
     #[must_use]
     pub fn data_mut(&self) -> Option<RefMut<'_, [u8]>> {
-        RefMut::filter_map(self.inner.borrow_data_mut(), ArrayBuffer::bytes_mut).ok()
+        cell_array_buffer_data_mut(self.inner.cell_ptr())
     }
 }
 

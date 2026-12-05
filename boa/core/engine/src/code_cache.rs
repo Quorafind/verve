@@ -68,7 +68,8 @@ use crate::{
     spanned_source_text::SourceText,
     string::JsStrVariant,
     vm::{
-        CodeBlock, CodeBlockFlags, Constant, GlobalFunctionBinding, Handler, InlineCache, LazyCode,
+        ArrayLiteralElement, ArrayLiteralSite, CodeBlock, CodeBlockFlags, Constant,
+        GlobalFunctionBinding, Handler, InlineCache, LazyCode, ObjectLiteralSite,
         opcode::{Address, Bytecode, Opcode, Operand},
         source_info::{Entry, SourceInfo, SourceMap, SourcePath},
     },
@@ -76,7 +77,7 @@ use crate::{
 
 const MAGIC: [u8; 4] = *b"BOAC";
 /// The layout of what is written down; changed whenever it changes.
-const FORMAT: u32 = 5;
+const FORMAT: u32 = 6;
 /// More registers than a frame of real code has, so a count beyond it is refused.
 const MAX_REGISTERS: u32 = 1 << 20;
 
@@ -612,6 +613,7 @@ impl<'a> Writer<'a> {
                 write_u64(out, span.end().pos() as u64);
             }
         }
+        write_u32(out, u32::from(code.expected_properties));
 
         // Code body.
         write_u32(out, code.register_count);
@@ -658,6 +660,38 @@ impl<'a> Writer<'a> {
         write_u32(out, code.ic.len() as u32);
         for ic in &code.ic {
             self.write_string_ref(out, &ic.name);
+        }
+        write_u32(out, code.object_literals.len() as u32);
+        for s in &code.object_literals {
+            write_u32(out, s.keys.len() as u32);
+            s.keys.iter().for_each(|k| self.write_string_ref(out, k));
+        }
+        write_u32(out, code.array_literals.len() as u32);
+        for s in &code.array_literals {
+            write_u32(out, s.elements.len() as u32);
+            for e in &s.elements {
+                match e {
+                    ArrayLiteralElement::Hole => write_u8(out, 0),
+                    ArrayLiteralElement::Int32(i) => {
+                        write_u8(out, 1);
+                        write_u32(out, i.cast_unsigned());
+                    }
+                    ArrayLiteralElement::Float64(f) => {
+                        write_u8(out, 2);
+                        write_u64(out, f.to_bits());
+                    }
+                    ArrayLiteralElement::Bool(b) => {
+                        write_u8(out, 3);
+                        write_u8(out, u8::from(*b));
+                    }
+                    ArrayLiteralElement::Null => write_u8(out, 4),
+                    ArrayLiteralElement::Undefined => write_u8(out, 5),
+                    ArrayLiteralElement::String(st) => {
+                        write_u8(out, 6);
+                        self.write_string_ref(out, st);
+                    }
+                }
+            }
         }
 
         // Delta + zigzag encoded source map.
@@ -1269,6 +1303,8 @@ fn read_stub_header(
     } else {
         None
     };
+    let expected_properties =
+        u16::try_from(reader.u32()?).map_err(|_| "expected_properties out of range")?;
     Ok(StubHeader {
         flags,
         length,
@@ -1276,6 +1312,7 @@ fn read_stub_header(
         this_mode,
         name,
         span,
+        expected_properties,
     })
 }
 
@@ -1286,6 +1323,7 @@ struct StubHeader {
     this_mode: ThisMode,
     name: JsString,
     span: Option<LinearSpan>,
+    expected_properties: u16,
 }
 
 /// A code block as read, before the code blocks it nests are made.
@@ -1298,6 +1336,8 @@ struct RawCode {
     bindings: Box<[BindingLocator]>,
     handlers: ThinVec<Handler>,
     ic: Box<[InlineCache]>,
+    object_literals: Box<[ObjectLiteralSite]>,
+    array_literals: Box<[ArrayLiteralSite]>,
     entries: Box<[Entry]>,
     global_lexs: Box<[u32]>,
     global_fns: Box<[GlobalFunctionBinding]>,
@@ -1422,6 +1462,7 @@ impl CachedModule {
         code.flags.set(meta.flags);
         code.this_mode = meta.this_mode;
         code.parameter_length = meta.parameter_length;
+        code.expected_properties = meta.expected_properties;
         code.source_info = SourceInfo::new(
             SourceMap::new(Box::default(), self.path.clone()),
             meta.name,
@@ -1485,6 +1526,9 @@ impl CachedModule {
             bindings: raw.bindings,
             handlers: raw.handlers,
             ic: raw.ic,
+            expected_properties: raw.stub.expected_properties,
+            object_literals: raw.object_literals,
+            array_literals: raw.array_literals,
             source_info: SourceInfo::new(
                 SourceMap::new(raw.entries, self.path.clone()),
                 raw.stub.name,
@@ -2056,6 +2100,7 @@ fn skim_code(reader: &mut Reader<'_>, ctx: &SkimCtx<'_>) -> Read<Vec<usize>> {
             return Err("a span outside the source text");
         }
     }
+    let _ = u16::try_from(reader.u32()?).map_err(|_| "expected_properties out of range")?;
 
     let register_count = reader.u32()?;
     check_register_count(flags, register_count)?;
@@ -2134,7 +2179,9 @@ fn skim_code(reader: &mut Reader<'_>, ctx: &SkimCtx<'_>) -> Read<Vec<usize>> {
             return Err("no such string");
         }
     }
-    check_indices(&indices, &kinds, bindings, ics)?;
+    let obj_lits = decode_object_literals(reader, ctx.string_count, None)?.0;
+    let arr_lits = decode_array_literals(reader, ctx.string_count, None)?.0;
+    check_indices(&indices, &kinds, [bindings, ics, obj_lits, arr_lits])?;
     drop(read_source_map(reader, false)?);
 
     let kind_of = |index: u32| kinds.get(index as usize).copied();
@@ -2158,15 +2205,93 @@ fn skim_code(reader: &mut Reader<'_>, ctx: &SkimCtx<'_>) -> Read<Vec<usize>> {
     Ok(functions)
 }
 
+fn decode_str(
+    reader: &mut Reader<'_>,
+    string_count: usize,
+    get: Option<&dyn Fn(u32) -> Read<JsString>>,
+) -> Read<Option<JsString>> {
+    let id = reader.u32()?;
+    if let Some(f) = get {
+        Ok(Some(f(id)?))
+    } else if (id as usize) < string_count {
+        Ok(None)
+    } else {
+        Err("no such string")
+    }
+}
+
+fn decode_object_literals(
+    reader: &mut Reader<'_>,
+    string_count: usize,
+    get: Option<&dyn Fn(u32) -> Read<JsString>>,
+) -> Read<(usize, Box<[ObjectLiteralSite]>)> {
+    let count = reader.count(1)?;
+    let mut sites = Vec::new();
+    for _ in 0..count {
+        let n = reader.count(1)?;
+        if !(1..=64).contains(&n) {
+            return Err("invalid object literal key count");
+        }
+        let mut keys = Vec::new();
+        for _ in 0..n {
+            if let Some(s) = decode_str(reader, string_count, get)? {
+                keys.push(s);
+            }
+        }
+        if get.is_some() {
+            sites.push(ObjectLiteralSite::new(keys.into_boxed_slice()));
+        }
+    }
+    Ok((count, sites.into_boxed_slice()))
+}
+
+fn decode_array_literals(
+    reader: &mut Reader<'_>,
+    string_count: usize,
+    get: Option<&dyn Fn(u32) -> Read<JsString>>,
+) -> Read<(usize, Box<[ArrayLiteralSite]>)> {
+    let count = reader.count(1)?;
+    let mut sites = Vec::new();
+    for _ in 0..count {
+        let n = reader.count(1)?;
+        if !(1..=1024).contains(&n) {
+            return Err("invalid array literal element count");
+        }
+        let mut elems = Vec::new();
+        for _ in 0..n {
+            let elem = match reader.u8()? {
+                0 => ArrayLiteralElement::Hole,
+                1 => ArrayLiteralElement::Int32(reader.u32()?.cast_signed()),
+                2 => ArrayLiteralElement::Float64(f64::from_bits(reader.u64()?)),
+                3 => ArrayLiteralElement::Bool(reader.bool()?),
+                4 => ArrayLiteralElement::Null,
+                5 => ArrayLiteralElement::Undefined,
+                6 => decode_str(reader, string_count, get)?
+                    .map_or(ArrayLiteralElement::Undefined, ArrayLiteralElement::String),
+                _ => return Err("unknown array literal element tag"),
+            };
+            if get.is_some() {
+                elems.push(elem);
+            }
+        }
+        if get.is_some() {
+            sites.push(ArrayLiteralSite::new(elems.into_boxed_slice()));
+        }
+    }
+    Ok((count, sites.into_boxed_slice()))
+}
+
 /// Checks each index the instructions hold against the table their instruction reads it from:
 /// `kinds` the kinds of the constants (0 a string, 1 a function, 2 a bigint, 3 a scope), and how
-/// many bindings and inline caches there are.
-fn check_indices(indices: &[(Table, u32)], kinds: &[u8], bindings: usize, ics: usize) -> Read<()> {
+/// many bindings, inline caches, object literal sites, and array literal sites there are.
+fn check_indices(indices: &[(Table, u32)], kinds: &[u8], counts: [usize; 4]) -> Read<()> {
     for (table, value) in indices {
         let value = *value as usize;
         let fits = match table {
-            Table::Binding => value < bindings,
-            Table::InlineCache => value < ics,
+            Table::Binding => value < counts[0],
+            Table::InlineCache => value < counts[1],
+            Table::ObjectLiteral => value < counts[2],
+            Table::ArrayLiteral => value < counts[3],
             Table::String => kinds.get(value) == Some(&0),
             Table::Function => kinds.get(value) == Some(&1),
             Table::StringOrBigInt => matches!(kinds.get(value), Some(0 | 2)),
@@ -2185,6 +2310,8 @@ fn check_indices(indices: &[(Table, u32)], kinds: &[u8], bindings: usize, ics: u
 enum Table {
     Binding,
     InlineCache,
+    ObjectLiteral,
+    ArrayLiteral,
     String,
     StringOrBigInt,
     Function,
@@ -2215,9 +2342,11 @@ fn operand_use(opcode: Opcode, field: &str) -> Option<Use> {
         | (Opcode::InPrivate | Opcode::ThrowMutateImmutable, "index") => Use::Index(Table::String),
         (Opcode::StoreLiteral, "index") => Use::Index(Table::StringOrBigInt),
         (Opcode::GetFunction, "index") => Use::Index(Table::Function),
+        (Opcode::StoreObjectLiteral, "index") => Use::Index(Table::ObjectLiteral),
+        (Opcode::StoreArrayLiteral, "index") => Use::Index(Table::ArrayLiteral),
         (Opcode::JumpTable, "index") | (Opcode::TemplateCreate, "values") => Use::Register,
         (_, "argument_count" | "done" | "is_anonymous_function" | "phase" | "prefix")
-        | (Opcode::GetArgument, "index") => Use::Plain,
+        | (Opcode::GetArgument | Opcode::InitInObjectSlot, "index") => Use::Plain,
         _ => return None,
     })
 }
@@ -2396,8 +2525,16 @@ fn read_code(
     for _ in 0..n {
         ic.push(InlineCache::new(get_string(reader.u32()?)?));
     }
+    let object_literals = decode_object_literals(reader, usize::MAX, Some(get_string))?.1;
+    let array_literals = decode_array_literals(reader, usize::MAX, Some(get_string))?.1;
     if let Some((_, ref indices)) = verified {
-        check_indices(indices, &kinds, bindings.len(), ic.len())?;
+        let counts = [
+            bindings.len(),
+            ic.len(),
+            object_literals.len(),
+            array_literals.len(),
+        ];
+        check_indices(indices, &kinds, counts)?;
     }
 
     let entries = read_source_map(reader, true)?;
@@ -2446,6 +2583,8 @@ fn read_code(
         bindings: bindings.into_boxed_slice(),
         handlers,
         ic: ic.into_boxed_slice(),
+        object_literals,
+        array_literals,
         entries: entries.into_boxed_slice(),
         global_lexs: global_lexs.into_boxed_slice(),
         global_fns: global_fns.into_boxed_slice(),
@@ -2522,19 +2661,37 @@ mod tests {
                 (Table::Function, 1)
             ]
         ));
-        assert!(check_indices(&indices, &[0, 1], 2, 0).is_ok());
+        assert!(check_indices(&indices, &[0, 1], [2, 0, 0, 0]).is_ok());
         assert!(
-            check_indices(&indices, &[0, 1], 1, 0).is_err(),
+            check_indices(&indices, &[0, 1], [1, 0, 0, 0]).is_err(),
             "binding 1 of 1"
         );
         assert!(
-            check_indices(&indices, &[1, 1], 2, 0).is_err(),
+            check_indices(&indices, &[1, 1], [2, 0, 0, 0]).is_err(),
             "a literal that is a function"
         );
         assert!(
-            check_indices(&indices, &[0, 0], 2, 0).is_err(),
+            check_indices(&indices, &[0, 0], [2, 0, 0, 0]).is_err(),
             "a function that is a string"
         );
+
+        let lit_code = bytes(|e| {
+            e.emit_store_object_literal(RegisterOperand::new(0), IndexOperand::new(0));
+            e.emit_init_in_object_slot(
+                RegisterOperand::new(0),
+                RegisterOperand::new(0),
+                IndexOperand::new(0),
+            );
+            e.emit_store_array_literal(RegisterOperand::new(0), IndexOperand::new(0));
+        });
+        let (_, lit_indices) = verify_bytecode(&lit_code, 1).expect("valid literal bytecode");
+        assert!(matches!(
+            lit_indices.as_slice(),
+            [(Table::ObjectLiteral, 0), (Table::ArrayLiteral, 0)]
+        ));
+        assert!(check_indices(&lit_indices, &[], [0, 0, 1, 1]).is_ok());
+        assert!(check_indices(&lit_indices, &[], [0, 0, 0, 1]).is_err());
+        assert!(check_indices(&lit_indices, &[], [0, 0, 1, 0]).is_err());
     }
 
     #[test]

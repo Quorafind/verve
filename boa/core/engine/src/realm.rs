@@ -16,14 +16,19 @@ use crate::{
         intrinsics::{Intrinsics, StandardConstructor},
     },
     environments::DeclarativeEnvironment,
-    heap::{HeapBox, HeapObj, HeapRefCell, RootedBox},
+    heap::{HeapBox, HeapObj, HeapOptCell, HeapRefCell, RootedBox},
     module::HeapModule,
-    object::{Ref, RefMut, shape::RootShape},
+    object::{
+        Ref, RefMut,
+        cell::{ORDINARY_INOBJECT_SLOTS, ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND},
+        shape::{RootShape, v2::ShapeCell},
+    },
 };
 use boa_ast::scope::Scope;
 use boa_engine::JsValue;
 use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
 use boa_heap::Trace;
+use boa_jit_abi::{ElementsKind, InstanceType};
 use rustc_hash::FxHashMap;
 
 /// Representation of a Realm.
@@ -70,6 +75,7 @@ struct Inner {
     template_map: HeapRefCell<FxHashMap<u64, HeapObj>>,
     loaded_modules: HeapRefCell<FxHashMap<JsString, HeapModule>>,
     host_classes: HeapRefCell<FxHashMap<TypeId, StandardConstructor>>,
+    ordinary_literal_roots: Box<[HeapOptCell]>,
 
     host_defined: HeapRefCell<HostDefined>,
 }
@@ -110,6 +116,9 @@ impl Realm {
                     template_map: HeapRefCell::default(),
                     loaded_modules: HeapRefCell::default(),
                     host_classes: HeapRefCell::default(),
+                    ordinary_literal_roots: std::iter::repeat_with(HeapOptCell::none)
+                        .take(64)
+                        .collect(),
                     host_defined: HeapRefCell::default(),
                 },
                 heap,
@@ -233,6 +242,44 @@ impl Realm {
             .borrow()
             .get(&site)
             .map(HeapObj::to_js_object)
+    }
+
+    /// Returns the shared root [`ShapeCell`] for plain object literals with `cap` (`1..=64`)
+    /// in-object slots in this realm, creating and caching it on first use.
+    pub(crate) fn ordinary_literal_root(
+        &self,
+        cap: u16,
+        heap: &mut boa_heap::Heap,
+    ) -> boa_heap::CellPtr {
+        if usize::from(cap) == ORDINARY_INOBJECT_SLOTS {
+            return self
+                .intrinsics()
+                .templates()
+                .ordinary_object()
+                .shape()
+                .cell_ptr();
+        }
+        let slot = &self.inner.ordinary_literal_roots[usize::from(cap - 1)];
+        if let Some(root) = slot.get() {
+            return root;
+        }
+        let proto = self.intrinsics().constructors().object().prototype();
+        let root = ShapeCell::root_in(
+            &ORDINARY_OBJECT_CELL_KIND,
+            InstanceType::Ordinary,
+            ElementsKind::Empty,
+            ORDINARY_INOBJECT_START_WORDS,
+            cap,
+            Some(proto.cell_ptr()),
+            heap,
+        );
+        // SAFETY: `root` was just allocated on the mutator thread.
+        unsafe { ShapeCell::from_cell(root) }
+            .construction_counter
+            .set(0);
+        slot.set(root);
+        self.inner.mark_dirty();
+        root
     }
 
     /// Register a property on the global object of this realm.

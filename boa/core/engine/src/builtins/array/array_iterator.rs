@@ -11,7 +11,6 @@ use crate::{
     builtins::{
         BuiltInBuilder, IntrinsicObject, JsValue,
         iterable::{join_step, step_to_result_object},
-        typed_array::TypedArray,
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
@@ -170,7 +169,8 @@ impl ArrayIterator {
             )
         };
 
-        let len = if let Some(f) = array.downcast_ref::<TypedArray>() {
+        let len = if let Some(f) = crate::object::cell::cell_typed_array_snapshot(array.cell_ptr())
+        {
             let buf = f.viewed_array_buffer().as_buffer();
             let Some(buf) = buf
                 .bytes(std::sync::atomic::Ordering::SeqCst)

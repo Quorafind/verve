@@ -18,7 +18,7 @@ use std::ops::Deref;
 use super::{Access, CallResultDest, Callable, NodeKind, Register, ToJsString};
 use crate::{
     bytecompiler::{ByteCompiler, Literal},
-    vm::{CallFrame, GeneratorResumeKind},
+    vm::{ArrayLiteralElement, ArrayLiteralSite, CallFrame, GeneratorResumeKind},
 };
 use boa_ast::{
     Expression,
@@ -28,10 +28,24 @@ use boa_ast::{
         literal::{
             Literal as AstLiteral, LiteralKind as AstLiteralKind, TemplateElement, TemplateLiteral,
         },
-        operator::Conditional,
+        operator::{Conditional, unary::UnaryOp},
     },
 };
 use thin_vec::ThinVec;
+
+/// Maximum constant array literal length eligible for COW template allocation.
+const MAX_FAST_ARRAY_LITERAL_LEN: usize = 1024;
+
+#[inline]
+fn classify_f64_element(n: f64) -> ArrayLiteralElement {
+    #[allow(clippy::cast_possible_truncation)]
+    let as_i32 = n as i32;
+    if n.to_bits() == f64::from(as_i32).to_bits() {
+        ArrayLiteralElement::Int32(as_i32)
+    } else {
+        ArrayLiteralElement::Float64(n)
+    }
+}
 
 impl ByteCompiler<'_> {
     fn compile_literal(&mut self, lit: &AstLiteral, dst: &Register) {
@@ -87,6 +101,48 @@ impl ByteCompiler<'_> {
         }
     }
 
+    fn try_extract_const_array_elements(
+        &self,
+        elements: &[Option<Expression>],
+    ) -> Option<Box<[ArrayLiteralElement]>> {
+        if elements.is_empty() || elements.len() > MAX_FAST_ARRAY_LITERAL_LEN {
+            return None;
+        }
+        elements
+            .iter()
+            .map(|e| match e {
+                None => Some(ArrayLiteralElement::Hole),
+                Some(Expression::Literal(lit)) => match lit.kind() {
+                    AstLiteralKind::Int(i) => Some(ArrayLiteralElement::Int32(*i)),
+                    AstLiteralKind::Num(n) => Some(classify_f64_element(*n)),
+                    AstLiteralKind::Bool(b) => Some(ArrayLiteralElement::Bool(*b)),
+                    AstLiteralKind::Null => Some(ArrayLiteralElement::Null),
+                    AstLiteralKind::Undefined => Some(ArrayLiteralElement::Undefined),
+                    AstLiteralKind::String(s) => {
+                        Some(ArrayLiteralElement::String(s.to_js_string(self.interner())))
+                    }
+                    AstLiteralKind::BigInt(_) => None,
+                },
+                Some(Expression::Unary(u)) if u.op() == UnaryOp::Minus => {
+                    let Expression::Literal(lit) = u.target() else {
+                        return None;
+                    };
+                    match lit.kind() {
+                        AstLiteralKind::Int(0) => Some(ArrayLiteralElement::Float64(-0.0)),
+                        AstLiteralKind::Int(i) => Some(i.checked_neg().map_or_else(
+                            || ArrayLiteralElement::Float64(-f64::from(*i)),
+                            ArrayLiteralElement::Int32,
+                        )),
+                        AstLiteralKind::Num(n) => Some(classify_f64_element(-*n)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Vec::into_boxed_slice)
+    }
+
     pub(crate) fn compile_expr_impl(&mut self, expr: &Expression, dst: &Register) {
         match expr {
             Expression::Literal(lit) => self.compile_literal(lit, dst),
@@ -110,6 +166,13 @@ impl ByteCompiler<'_> {
             Expression::Conditional(op) => self.compile_conditional(op, dst),
             Expression::ArrayLiteral(literal) => {
                 let dst_op = dst.variable();
+                if let Some(elems) = self.try_extract_const_array_elements(literal.as_ref()) {
+                    let idx =
+                        u32::try_from(self.array_literals.len()).expect("array literal count");
+                    self.array_literals.push(ArrayLiteralSite::new(elems));
+                    self.bytecode.emit_store_array_literal(dst_op, idx.into());
+                    return;
+                }
                 self.bytecode.emit_store_new_array(dst_op);
 
                 for element in literal.as_ref() {

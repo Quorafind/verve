@@ -1,10 +1,16 @@
-use boa_jit_abi::ElementsKind;
+use boa_jit_abi::{ElementsKind, ObjectFlags};
 
 use crate::{
     Context, JsExpect, JsResult,
     builtins::Array,
+    object::{
+        cell::{alloc_array_cell_in, cell_header},
+        cell_to_js_object,
+        elements::Elements,
+        shape::v2::ShapeCell,
+    },
     string::StaticJsStrings,
-    vm::opcode::{Operation, RegisterOperand},
+    vm::opcode::{IndexOperand, Operation, RegisterOperand},
 };
 
 /// `StoreNewArray` implements the Opcode Operation for `Opcode::StoreNewArray`
@@ -32,6 +38,70 @@ impl Operation for StoreNewArray {
     const NAME: &'static str = "StoreNewArray";
     const INSTRUCTION: &'static str = "INST - StoreNewArray";
     const COST: u8 = 3;
+}
+
+/// Allocates an `ArrayObjectCell` sharing a lazily built COW `ElementsCell` template.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StoreArrayLiteral;
+
+impl StoreArrayLiteral {
+    #[inline(always)]
+    pub(crate) fn operation((dst, index): (RegisterOperand, IndexOperand), context: &mut Context) {
+        let idx = u32::from(index) as usize;
+        let (len, kind, has_tpl) = {
+            let s = &context.vm.frame().code_block.array_literals[idx];
+            (
+                s.elements.len() as u32,
+                s.elements_kind,
+                s.elements_template.get().is_some(),
+            )
+        };
+        if !has_tpl {
+            let elems_src = context.vm.frame().code_block.array_literals[idx]
+                .elements
+                .to_vec();
+            let elems = Elements::alloc_in(len, &mut context.heap);
+            for (i, e) in elems_src.iter().enumerate() {
+                if !matches!(e, crate::vm::ArrayLiteralElement::Hole) {
+                    elems.set_raw(i as u32, e.to_traced_value());
+                }
+            }
+            elems.set_cow(true);
+            let cb = &context.vm.frame().code_block;
+            cb.array_literals[idx]
+                .elements_template
+                .set(elems.cell_ptr());
+            cb.mark_dirty();
+        }
+        let intr = context.vm.realm().intrinsics();
+        let proto = intr.constructors().array().prototype();
+        let hit = context.vm.frame().code_block.array_literals[idx]
+            .cached_shape
+            .get(proto.cell_ptr());
+        let shape = hit.unwrap_or_else(|| {
+            let base = intr.templates().array().shape().cell_ptr();
+            let t = ShapeCell::transition_elements_kind_in(base, kind, &mut context.heap);
+            context.vm.frame().code_block.array_literals[idx]
+                .cached_shape
+                .set(t, proto.cell_ptr());
+            t
+        });
+        let arr = alloc_array_cell_in(shape, ObjectFlags::EMPTY, len, &mut context.heap);
+        let tpl = context.vm.frame().code_block.array_literals[idx]
+            .elements_template
+            .get()
+            .expect("COW template");
+        cell_header(arr).set_elements(arr, tpl.to_raw_value().expect("ElementsCell RawValue"));
+        context
+            .vm
+            .set_register(dst.into(), cell_to_js_object::<Array>(arr).upcast().into());
+    }
+}
+
+impl Operation for StoreArrayLiteral {
+    const NAME: &'static str = "StoreArrayLiteral";
+    const INSTRUCTION: &'static str = "INST - StoreArrayLiteral";
+    const COST: u8 = 2;
 }
 
 /// `PushValueToArray` implements the Opcode Operation for `Opcode::PushValueToArray`

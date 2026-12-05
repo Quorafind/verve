@@ -117,14 +117,24 @@ mod declines_a_borrowed_object {
         let context = &mut Context::default();
         let array = object(context, "new Uint8Array([7, 8])");
         {
+            // Fixed-layout TypedArray cells carry no header borrow lock; reading through
+            // shortcuts while an erased guard is held remains sound and panic-free.
             let _writing = array.borrow_mut();
-            assert!(typed_array_element_get_shortcut(&array, 0).is_none());
-            assert!(
-                typed_array_element_set_shortcut(&array, 0, &JsValue::from(1), context).is_none()
+            assert_eq!(
+                typed_array_element_get_shortcut(&array, 0),
+                Some(JsValue::from(7))
             );
-            assert!(typed_array_length_read(&array).is_none());
-            assert!(!typed_array_length_guard(&array, context));
+            assert!(
+                typed_array_element_set_shortcut(&array, 0, &JsValue::from(1), context)
+                    .is_some_and(|r| r.is_ok())
+            );
+            assert_eq!(typed_array_length_read(&array), Some(JsValue::from(2)));
+            assert!(typed_array_length_guard(&array, context));
         }
+        assert_eq!(
+            typed_array_element_get_shortcut(&array, 0),
+            Some(JsValue::from(1))
+        );
         assert_eq!(
             typed_array_element_get_shortcut(&array, 1),
             Some(JsValue::from(8))
@@ -138,8 +148,9 @@ mod declines_a_borrowed_object {
         let context = &mut Context::default();
         let array = object(context, "new Uint8Array(2)");
         let prototype = array.prototype().expect("has a prototype");
+        // Prototypes are fixed-layout ordinary cells without a header borrow lock.
         let _writing = prototype.borrow_mut();
-        assert!(!typed_array_length_guard(&array, context));
+        assert!(typed_array_length_guard(&array, context));
     }
 
     #[cfg(feature = "jit")]
