@@ -5,9 +5,9 @@
 
 use boa_heap::{CellPtr, RawValue, ValueTag, cell_ptr_from_raw_value};
 use boa_jit_abi::{
-    CONTEXT_SLOTS_OFFSET, ELEMENTS_CAPACITY_OFFSET, FeedbackIcState, INOBJECT_SLOTS_OFFSET,
-    OBJECT_ELEMENTS_OFFSET, OBJECT_SLOTS_OFFSET, RuntimeFn, SLOT_ARRAY_DATA_OFFSET,
-    SLOT_ARRAY_USED_OFFSET, call_state,
+    CONTEXT_SLOTS_OFFSET, ELEMENTS_CAPACITY_OFFSET, ElementsKind, FeedbackIcState,
+    INOBJECT_SLOTS_OFFSET, OBJECT_ELEMENTS_OFFSET, OBJECT_SLOTS_OFFSET, RuntimeFn,
+    SLOT_ARRAY_DATA_OFFSET, SLOT_ARRAY_USED_OFFSET, call_state,
 };
 
 // Compile-time check that `boa_mir`'s `STRING_LENGTH_OFFSET` (40) matches `JsStringVTable::len`.
@@ -19,11 +19,12 @@ use boa_mir::{
 use rustc_hash::FxHashMap;
 
 use crate::Context;
-use crate::object::cell::{cell_header, cell_shape_ptr};
+use crate::object::cell::{cell_get_inobject_raw, cell_header, cell_is_function, cell_shape_ptr};
 use crate::object::dictionary::{NAME_DICT_VERSION_OFFSET, NameDictionary};
 use crate::object::protectors::ProtectorKind;
 use crate::object::shape::ShapeView;
 use crate::object::shape::v2::ShapeCell;
+use crate::object::slots::SlotArray;
 use crate::property::PropertyKey;
 use crate::vm::CodeBlock;
 use crate::vm::cache_ir::{CacheIrStub, FastStub, IcKind};
@@ -31,7 +32,7 @@ use crate::vm::feedback::FeedbackVector;
 use crate::vm::opcode::{IndexOperand, RegisterOperand};
 use boa_ast::scope::BindingLocatorScope;
 
-use super::graph::{BuildFailure, GraphCtx};
+use super::graph::{BuildFailure, GraphCtx, InlineFrame};
 use super::inline::{
     CtorSnap, InlineCallee, InlineOutcome, snapshot_inline_callee, snapshot_inline_ctor,
 };
@@ -73,6 +74,7 @@ pub(crate) enum MathIntrinsic {
     Sqrt,
     Floor,
     Ceil,
+    Trunc,
     Imul,
     Clz32,
 }
@@ -178,6 +180,9 @@ pub(crate) struct OptSnapshot {
     pub(crate) regexp_shape: CellPtr,
     pub(crate) regexp_proto: CellPtr,
     pub(crate) regexp_proto_dict_slots: Vec<Option<DictSlot>>,
+    pub(crate) array_shapes: Vec<CellPtr>,
+    pub(crate) array_proto: CellPtr,
+    pub(crate) array_proto_dict_slots: Vec<Option<DictSlot>>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) self_fn: Option<CellPtr>,
     pub(crate) math_fns: Vec<(MathIntrinsic, CellPtr)>,
@@ -189,8 +194,13 @@ pub(crate) struct OptSnapshot {
 }
 
 impl OptSnapshot {
-    pub(crate) fn capture(context: &Context, code: &CodeBlock, fb_cell: Option<CellPtr>) -> Self {
-        Self::capture_with_depth(context, code, fb_cell, 0)
+    pub(crate) fn capture(
+        context: &Context,
+        code: &CodeBlock,
+        fb_cell: Option<CellPtr>,
+        warm_for_cold_deopt: bool,
+    ) -> Self {
+        Self::capture_with_depth(context, code, fb_cell, 0, warm_for_cold_deopt)
     }
 
     pub(crate) fn capture_with_depth(
@@ -198,6 +208,7 @@ impl OptSnapshot {
         code: &CodeBlock,
         fb_cell: Option<CellPtr>,
         depth: u8,
+        warm_for_cold_deopt: bool,
     ) -> Self {
         let mut fb_bits = Vec::new();
         let mut ic_entries = Vec::new();
@@ -241,10 +252,32 @@ impl OptSnapshot {
             .prototype()
             .cell_ptr();
         let regexp_proto_dict_slots = snapshot_proto_dict_slots(code, regexp_shape, regexp_proto);
-        let inline_callees =
-            snapshot_inline_callees(context, &call_entries, self_fn, global_object, depth);
-        let inline_ctors =
-            snapshot_inline_ctors(context, &call_entries, self_fn, global_object, depth);
+        let array_base_shape = context.intrinsics().templates().array().shape().cell_ptr();
+        let array_proto = context
+            .intrinsics()
+            .constructors()
+            .array()
+            .prototype()
+            .cell_ptr();
+        let (array_shapes, array_proto_dict_slots) =
+            snapshot_array_proto_dict_slots(code, array_base_shape, array_proto);
+        let inline_callees = snapshot_inline_callees(
+            context,
+            &call_entries,
+            &ic_entries,
+            self_fn,
+            global_object,
+            depth,
+            warm_for_cold_deopt,
+        );
+        let inline_ctors = snapshot_inline_ctors(
+            context,
+            &call_entries,
+            self_fn,
+            global_object,
+            depth,
+            warm_for_cold_deopt,
+        );
         let (empty_obj_shape, object_literal_shapes) = snapshot_object_shapes(context, code);
         Self {
             fb_bits,
@@ -256,6 +289,9 @@ impl OptSnapshot {
             regexp_shape,
             regexp_proto,
             regexp_proto_dict_slots,
+            array_shapes,
+            array_proto,
+            array_proto_dict_slots,
             global_env_len,
             self_fn,
             math_fns: snapshot_math_fns(context),
@@ -315,26 +351,79 @@ fn raw_const_type_set(raw: RawValue) -> TypeSet {
     }
 }
 
+/// Reads the live JS function `CellPtr` stored at a `ProtoLoad` holder slot without touching RC or GC.
+pub(super) fn read_proto_load_fn(
+    holder: CellPtr,
+    slot_index: u32,
+    in_object: bool,
+) -> Option<CellPtr> {
+    let raw = if in_object {
+        cell_get_inobject_raw(holder, slot_index as usize)?
+    } else {
+        let slots_arr = SlotArray::from_raw_value(cell_header(holder).slots.get())?;
+        if slot_index >= slots_arr.used() {
+            return None;
+        }
+        RawValue::from_bits(slots_arr.get(slot_index).to_bits())
+    };
+    let cell = cell_ptr_from_raw_value(raw)?;
+    cell_is_function(cell).then_some(cell)
+}
+
 fn snapshot_inline_callees(
     context: &Context,
     call_entries: &[(u8, Option<CellPtr>)],
+    ic_entries: &[IcPlan],
     self_fn: Option<CellPtr>,
     global_object: CellPtr,
     depth: u8,
+    warm_for_cold_deopt: bool,
 ) -> FxHashMap<usize, InlineCallee> {
     let mut map = FxHashMap::default();
-    for &(cstate, ctarget) in call_entries {
-        if cstate != call_state::MONOMORPHIC_FN {
-            continue;
-        }
-        let Some(target) = ctarget else {
-            continue;
-        };
+    let mut try_add = |target: CellPtr| {
         if self_fn == Some(target) || map.contains_key(&target.addr()) {
-            continue;
+            return;
         }
-        if let Some(callee) = snapshot_inline_callee(context, target, global_object, depth) {
+        if let Some(callee) =
+            snapshot_inline_callee(context, target, global_object, depth, warm_for_cold_deopt)
+        {
             map.insert(target.addr(), callee);
+        }
+    };
+    for &(cstate, ctarget) in call_entries {
+        if cstate == call_state::MONOMORPHIC_FN
+            && let Some(target) = ctarget
+        {
+            try_add(target);
+        }
+    }
+    for plan in ic_entries {
+        match plan {
+            IcPlan::Mono(MonoIc::ProtoLoad {
+                holder,
+                slot_index,
+                in_object,
+                ..
+            }) => {
+                if let Some(fn_cell) = read_proto_load_fn(*holder, *slot_index, *in_object) {
+                    try_add(fn_cell);
+                }
+            }
+            IcPlan::Poly(entries) => {
+                for entry in entries {
+                    if let MonoIc::ProtoLoad {
+                        holder,
+                        slot_index,
+                        in_object,
+                        ..
+                    } = *entry
+                        && let Some(fn_cell) = read_proto_load_fn(holder, slot_index, in_object)
+                    {
+                        try_add(fn_cell);
+                    }
+                }
+            }
+            IcPlan::Mono(_) => {}
         }
     }
     map
@@ -346,6 +435,7 @@ fn snapshot_inline_ctors(
     self_fn: Option<CellPtr>,
     global_object: CellPtr,
     depth: u8,
+    warm_for_cold_deopt: bool,
 ) -> FxHashMap<usize, CtorSnap> {
     let mut map = FxHashMap::default();
     for &(cstate, ctarget) in call_entries {
@@ -358,7 +448,7 @@ fn snapshot_inline_ctors(
         if self_fn == Some(target) || map.contains_key(&target.addr()) {
             continue;
         }
-        let snap = snapshot_inline_ctor(context, target, global_object, depth);
+        let snap = snapshot_inline_ctor(context, target, global_object, depth, warm_for_cold_deopt);
         if !matches!(snap, CtorSnap::Unsupported) {
             map.insert(target.addr(), snap);
         }
@@ -465,6 +555,74 @@ fn snapshot_proto_dict_slots(
         .collect()
 }
 
+/// Snapshots dictionary-mode data properties inherited from `Array.prototype` across all
+/// zero-own-property dense/empty `Array` transition shapes reachable from `array_base_shape`.
+fn snapshot_array_proto_dict_slots(
+    code: &CodeBlock,
+    array_base_shape: CellPtr,
+    array_proto: CellPtr,
+) -> (Vec<CellPtr>, Vec<Option<DictSlot>>) {
+    const KINDS: [ElementsKind; 6] = [
+        ElementsKind::PackedInt32,
+        ElementsKind::PackedNumber,
+        ElementsKind::PackedAny,
+        ElementsKind::HoleyInt32,
+        ElementsKind::HoleyNumber,
+        ElementsKind::HoleyAny,
+    ];
+    let base_view = ShapeView::from_cell(array_base_shape);
+    if base_view.is_unique()
+        || base_view.property_count() != 0
+        || base_view.prototype_ptr() != Some(array_proto)
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let proto_shape = cell_shape_ptr(array_proto);
+    if !ShapeView::from_cell(proto_shape).is_unique() {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(dict) = cell_header(array_proto).slots_ptr() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut shapes = vec![array_base_shape];
+    let mut idx = 0usize;
+    while idx < shapes.len() && shapes.len() < 8 {
+        let cur = shapes[idx];
+        idx += 1;
+        // SAFETY: `cur` is a live `ShapeCell` reachable from the realm's array template under no-GC.
+        let sc = unsafe { ShapeCell::from_cell(cur) };
+        for kind in KINDS {
+            if let Some(child) = sc.lookup_elements_kind_transition(kind)
+                && !shapes.contains(&child)
+            {
+                let cv = ShapeView::from_cell(child);
+                if !cv.is_unique()
+                    && cv.property_count() == 0
+                    && cv.prototype_ptr() == Some(array_proto)
+                {
+                    shapes.push(child);
+                }
+            }
+        }
+    }
+    let slots = code
+        .ic
+        .iter()
+        .map(|name| {
+            let key = PropertyKey::String(name.clone());
+            let (version, value_offset) =
+                NameDictionary::from_cell(dict).jit_data_slot_layout(&key)?;
+            Some(DictSlot {
+                shape: proto_shape,
+                dict,
+                version,
+                value_offset,
+            })
+        })
+        .collect();
+    (shapes, slots)
+}
+
 fn snapshot_global_dict_slots(
     context: &Context,
     code: &CodeBlock,
@@ -485,6 +643,7 @@ fn snapshot_math_fns(context: &Context) -> Vec<(MathIntrinsic, CellPtr)> {
         ("sqrt", MathIntrinsic::Sqrt),
         ("floor", MathIntrinsic::Floor),
         ("ceil", MathIntrinsic::Ceil),
+        ("trunc", MathIntrinsic::Trunc),
         ("imul", MathIntrinsic::Imul),
         ("clz32", MathIntrinsic::Clz32),
     ];
@@ -656,7 +815,7 @@ const fn u32_off(v: usize) -> u32 {
 
 impl GraphCtx {
     pub(super) fn emit_this_load(&mut self, dst: RegisterOperand) {
-        if self.inline_caller_fs.is_none() {
+        if self.inline_frame.is_none() {
             self.uses_this = true;
         }
         self.set_reg(dst, self.this_param, TypeSet::ANY_JS);
@@ -704,7 +863,7 @@ impl GraphCtx {
                 Ok(())
             }
             BindingMeta::StackDeclarative { env_idx, slot_idx } => {
-                if self.inline_caller_fs.is_none() {
+                if self.inline_frame.is_none() {
                     if let Some(prev) = self.env_stack_idx
                         && prev != env_idx
                     {
@@ -848,6 +1007,41 @@ impl GraphCtx {
                 self.set_reg(dst, val, TypeSet::ANY_JS);
                 return Ok(false);
             }
+            if !self.snap.array_shapes.is_empty()
+                && let Some(aslot) = self
+                    .snap
+                    .array_proto_dict_slots
+                    .get(usize::from(ic_index))
+                    .copied()
+                    .flatten()
+            {
+                let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                let shapes = self.snap.array_shapes.clone();
+                let hit_bb = self.b.create_block();
+                for shape in shapes {
+                    let sref = self.consts.intern(shape);
+                    let cond = self.b.emit_val(Op::TestShape(obj, sref), None);
+                    let miss_bb = self.b.create_block();
+                    self.b.terminate(Terminator::Branch {
+                        cond,
+                        then_target: hit_bb,
+                        then_args: Vec::new(),
+                        else_target: miss_bb,
+                        else_args: Vec::new(),
+                    });
+                    self.b.switch_to_block(miss_bb);
+                }
+                self.b.terminate(Terminator::Deopt {
+                    fs,
+                    reason: DeoptReason::ShapeMismatch,
+                });
+                self.b.switch_to_block(hit_bb);
+                let proto_ref = self.consts.intern(self.snap.array_proto);
+                let proto_val = self.c_val(ConstVal::Heap(proto_ref));
+                let val = self.emit_dict_slot_load(proto_val, aslot, fs);
+                self.set_reg(dst, val, TypeSet::ANY_JS);
+                return Ok(false);
+            }
         }
         self.emit_get_named_from_val(dst, obj, slot, pc)
     }
@@ -908,9 +1102,28 @@ impl GraphCtx {
                     self.emit_load_dynamic_slot(hval, slot_index, fs)?
                 };
                 self.set_reg(dst, v, TypeSet::ANY_JS);
+                if let Some(fn_cell) = read_proto_load_fn(holder, slot_index, in_object)
+                    && self.snap.inline_callees.contains_key(&fn_cell.addr())
+                {
+                    self.reg_known_fns[usize::from(dst)] = Some(vec![fn_cell]);
+                }
                 Ok(false)
             }
             IcPlan::Poly(entries) => {
+                let mut poly_fns: Vec<CellPtr> = Vec::new();
+                for entry in &entries {
+                    if let MonoIc::ProtoLoad {
+                        holder,
+                        slot_index,
+                        in_object,
+                        ..
+                    } = *entry
+                        && let Some(fn_cell) = read_proto_load_fn(holder, slot_index, in_object)
+                        && !poly_fns.contains(&fn_cell)
+                    {
+                        poly_fns.push(fn_cell);
+                    }
+                }
                 let merge_bb = self.b.create_block();
                 let res = self
                     .b
@@ -976,6 +1189,12 @@ impl GraphCtx {
                 });
                 self.b.switch_to_block(merge_bb);
                 self.set_reg(dst, res, TypeSet::ANY_JS);
+                if poly_fns
+                    .iter()
+                    .any(|f| self.snap.inline_callees.contains_key(&f.addr()))
+                {
+                    self.reg_known_fns[usize::from(dst)] = Some(poly_fns);
+                }
                 Ok(false)
             }
             IcPlan::Mono(MonoIc::ArrayLength) => {
@@ -1369,7 +1588,32 @@ impl GraphCtx {
             }
 
             // Fast path 3: monomorphic small ordinary JS callee inlining.
-            match self.try_emit_inlined_call(dst, this_reg, func, target_cell, (start, argc), fs)? {
+            match self.try_emit_inlined_call(
+                dst,
+                this_reg,
+                func,
+                target_cell,
+                (start, argc),
+                (pc, next_pc),
+                fs,
+            )? {
+                InlineOutcome::Continued => return Ok(false),
+                InlineOutcome::Terminated => return Ok(true),
+                InlineOutcome::NotInlined => {}
+            }
+        }
+
+        // Fast path 4: 1–4 target polymorphic devirtualized inlining from `ProtoLoad` ICs.
+        if let Some(candidates) = self.reg_known_fns[usize::from(func)].clone() {
+            match self.try_emit_poly_inlined_call(
+                dst,
+                this_reg,
+                func,
+                &candidates,
+                (start, argc),
+                (pc, next_pc),
+                fs,
+            )? {
                 InlineOutcome::Continued => return Ok(false),
                 InlineOutcome::Terminated => return Ok(true),
                 InlineOutcome::NotInlined => {}
@@ -1377,7 +1621,7 @@ impl GraphCtx {
         }
 
         // General path: safepoint-backed `CallJs` -> `rt_t2_call_generic` (with T2-to-T2 fast path).
-        if self.inline_caller_fs.is_some() {
+        if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
             return Err(BuildFailure::Unsupported);
         }
         self.is_pure_read_only = false;
@@ -1453,6 +1697,7 @@ impl GraphCtx {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_construct_reg(
         &mut self,
         dst: RegisterOperand,
@@ -1461,6 +1706,7 @@ impl GraphCtx {
         argument_count: IndexOperand,
         slot: IndexOperand,
         pc: u32,
+        next_pc: u32,
     ) -> Result<bool, BuildFailure> {
         let (cstate, ctarget) = self
             .snap
@@ -1483,25 +1729,38 @@ impl GraphCtx {
                 self.snap.inline_ctors.get(&target_cell.addr()),
                 Some(CtorSnap::WarmingUp)
             ) {
-                return self.emit_cold_unreached_or_needs_fb(pc);
-            }
-            let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
-            self.is_pure_read_only = false;
-            match self.try_emit_inlined_construct(dst, func, target_cell, (start, argc), fs)? {
-                InlineOutcome::Continued => return Ok(false),
-                InlineOutcome::Terminated => return Ok(true),
-                InlineOutcome::NotInlined => {}
+                if !self.warm_for_cold_deopt {
+                    return Err(BuildFailure::NeedsFeedback);
+                }
+            } else {
+                let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                self.is_pure_read_only = false;
+                match self.try_emit_inlined_construct(dst, func, target_cell, (start, argc), fs)? {
+                    InlineOutcome::Continued => return Ok(false),
+                    InlineOutcome::Terminated => return Ok(true),
+                    InlineOutcome::NotInlined => {}
+                }
             }
         }
-        if self.can_soft_deopt_cold() {
-            let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
-            self.b.terminate(Terminator::Deopt {
-                fs,
-                reason: DeoptReason::Unreached,
-            });
-            return Ok(true);
+        if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+            return Err(BuildFailure::Unsupported);
         }
-        Err(BuildFailure::Unsupported)
+        // General fallback: safepoint-backed `RuntimeFn::ConstructGeneric`.
+        self.is_pure_read_only = false;
+        let after_fs = self
+            .after_call_frame_state(next_pc, dst)
+            .ok_or(BuildFailure::Unsupported)?;
+        let mut rt_args = Vec::with_capacity(argc + 1);
+        rt_args.push(self.reg_val(func));
+        for i in 0..argc {
+            rt_args.push(self.state[start + i]);
+        }
+        let ret = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::ConstructGeneric, rt_args),
+            Some(after_fs),
+        );
+        self.set_reg(dst, ret, TypeSet::OBJECT);
+        Ok(false)
     }
 
     fn emit_cold_unreached_or_needs_fb(&mut self, pc: u32) -> Result<bool, BuildFailure> {
@@ -1533,7 +1792,8 @@ impl GraphCtx {
             MathIntrinsic::Abs
             | MathIntrinsic::Sqrt
             | MathIntrinsic::Floor
-            | MathIntrinsic::Ceil => {
+            | MathIntrinsic::Ceil
+            | MathIntrinsic::Trunc => {
                 if argc < 1 {
                     return Err(BuildFailure::Unsupported);
                 }
@@ -1543,6 +1803,7 @@ impl GraphCtx {
                     MathIntrinsic::Sqrt => IntrinsicOp::MathSqrtF64(a),
                     MathIntrinsic::Floor => IntrinsicOp::MathFloorF64(a),
                     MathIntrinsic::Ceil => IntrinsicOp::MathCeilF64(a),
+                    MathIntrinsic::Trunc => IntrinsicOp::MathTruncF64(a),
                     _ => unreachable!(),
                 };
                 let res = self.b.emit_val(Op::Intrinsic(iop), None);

@@ -339,6 +339,13 @@ impl FeedbackVector {
     }
 
     #[inline]
+    pub(crate) fn reset_tiering_counters(cell: CellPtr) {
+        let hdr = Self::header(cell);
+        hdr.invocation_count.set(0);
+        hdr.profiler_ticks.set(0);
+    }
+
+    #[inline]
     #[must_use]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn invocation_count(cell: CellPtr) -> u32 {

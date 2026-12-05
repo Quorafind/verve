@@ -103,6 +103,7 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
             | IntrinsicOp::MathSqrtF64(v)
             | IntrinsicOp::MathFloorF64(v)
             | IntrinsicOp::MathCeilF64(v)
+            | IntrinsicOp::MathTruncF64(v)
             | IntrinsicOp::MathClz32I32(v)
             | IntrinsicOp::ArrayLength(v)
             | IntrinsicOp::StringLength(v) => *v = map(*v),

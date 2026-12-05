@@ -72,6 +72,13 @@ impl Lowerer<'_, '_> {
         args: &[ValueId],
         fs: FsId,
     ) -> ValRes {
+        if rt_fn == RuntimeFn::ConstructGeneric {
+            let (&ctor_vid, rest) = args.split_first().ok_or_else(|| {
+                LowerError::Cranelift("ConstructGeneric requires constructor operand".to_owned())
+            })?;
+            let ctor = self.clif_val(ctor_vid)?;
+            return self.emit_generic_construct(ctor, rest, fs);
+        }
         let raw_args: Vec<Value> = args
             .iter()
             .map(|&a| self.clif_val(a))
@@ -113,12 +120,29 @@ impl Lowerer<'_, '_> {
         fs: FsId,
     ) -> ValRes {
         let recv = self.clif_val(receiver)?;
+        let (args_ptr, arg_len) = self.pack_stack_args(args, "CallGeneric")?;
+        self.emit_runtime_call_raw(
+            RuntimeFn::CallGeneric,
+            &[callee, recv, args_ptr, arg_len],
+            fs,
+        )
+    }
+
+    fn emit_generic_construct(&mut self, ctor: Value, args: &[ValueId], fs: FsId) -> ValRes {
+        let (args_ptr, arg_len) = self.pack_stack_args(args, "ConstructGeneric")?;
+        self.emit_runtime_call_raw(RuntimeFn::ConstructGeneric, &[ctor, args_ptr, arg_len], fs)
+    }
+
+    fn pack_stack_args(
+        &mut self,
+        args: &[ValueId],
+        label: &str,
+    ) -> Result<(Value, Value), LowerError> {
         let args_ptr = if args.is_empty() {
             self.b.ins().iconst(self.ptr_ty, 0)
         } else {
-            let arg_bytes = u32::try_from(args.len().saturating_mul(8)).map_err(|_| {
-                LowerError::Cranelift("CallGeneric argument buffer overflow".to_owned())
-            })?;
+            let arg_bytes = u32::try_from(args.len().saturating_mul(8))
+                .map_err(|_| LowerError::Cranelift(format!("{label} argument buffer overflow")))?;
             let args_slot = self.b.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 arg_bytes,
@@ -126,20 +150,15 @@ impl Lowerer<'_, '_> {
             ));
             for (i, &arg) in args.iter().enumerate() {
                 let v = self.clif_val(arg)?;
-                let off = i32::try_from(i * 8).map_err(|_| {
-                    LowerError::Cranelift("CallGeneric arg offset overflow".to_owned())
-                })?;
+                let off = i32::try_from(i * 8)
+                    .map_err(|_| LowerError::Cranelift(format!("{label} arg offset overflow")))?;
                 self.b.ins().stack_store(self.ptr_ty, v, args_slot, off);
             }
             self.b.ins().stack_addr(self.ptr_ty, args_slot, 0)
         };
         #[allow(clippy::cast_possible_wrap)]
         let arg_len = self.b.ins().iconst(I64, args.len() as i64);
-        self.emit_runtime_call_raw(
-            RuntimeFn::CallGeneric,
-            &[callee, recv, args_ptr, arg_len],
-            fs,
-        )
+        Ok((args_ptr, arg_len))
     }
 
     pub(super) fn emit_runtime_call_raw(

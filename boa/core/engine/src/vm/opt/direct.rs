@@ -150,7 +150,7 @@ impl DirectT2Callback {
         Self {
             callback,
             target: None,
-            table: build_runtime_table(ptr::null(), ptr::null()),
+            table: build_runtime_table(ptr::null(), ptr::null(), ptr::null()),
             deopt_buf: [0u64; MAX_DEOPT_SLOTS],
             args_buf: [RawValue::UNDEFINED.to_bits(); ARGS_BUF_LEN],
             deopt_retries: 0,

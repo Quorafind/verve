@@ -332,13 +332,15 @@ impl Lowerer<'_, '_> {
             IntrinsicOp::MathAbsF64(v)
             | IntrinsicOp::MathSqrtF64(v)
             | IntrinsicOp::MathFloorF64(v)
-            | IntrinsicOp::MathCeilF64(v) => {
+            | IntrinsicOp::MathCeilF64(v)
+            | IntrinsicOp::MathTruncF64(v) => {
                 let x = self.clif_val(v)?;
                 Ok(match op {
                     IntrinsicOp::MathAbsF64(_) => self.b.ins().fabs(x),
                     IntrinsicOp::MathSqrtF64(_) => self.b.ins().sqrt(x),
                     IntrinsicOp::MathFloorF64(_) => self.b.ins().floor(x),
                     IntrinsicOp::MathCeilF64(_) => self.b.ins().ceil(x),
+                    IntrinsicOp::MathTruncF64(_) => self.b.ins().trunc(x),
                     _ => unreachable!(),
                 })
             }

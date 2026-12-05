@@ -1038,6 +1038,19 @@ pub(crate) fn cell_get_inobject(cell: CellPtr, idx: usize) -> TracedValue {
     cell_ordinary_slot_ref(cell, idx).clone()
 }
 
+/// Reads an in-object property slot's raw NaN-boxed bits without touching refcounts or GC.
+#[inline]
+#[must_use]
+pub(crate) fn cell_get_inobject_raw(cell: CellPtr, idx: usize) -> Option<RawValue> {
+    let shape = cell_shape(cell);
+    if !shape.is_ordinary_kind() || idx >= usize::from(shape.inobject_capacity.get()) {
+        return None;
+    }
+    Some(RawValue::from_bits(
+        cell_ordinary_slot_ref(cell, idx).to_bits(),
+    ))
+}
+
 #[inline]
 pub(crate) fn cell_set_inobject(cell: CellPtr, idx: usize, val: TracedValue) {
     let is_obj = val.is_object();

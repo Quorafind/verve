@@ -337,6 +337,7 @@ fn fold_intrinsic(iop: IntrinsicOp, consts: &HashMap<ValueId, ConstVal>) -> Opti
         IntrinsicOp::MathSqrtF64(v) => (v, f64::sqrt),
         IntrinsicOp::MathFloorF64(v) => (v, f64::floor),
         IntrinsicOp::MathCeilF64(v) => (v, f64::ceil),
+        IntrinsicOp::MathTruncF64(v) => (v, f64::trunc),
         IntrinsicOp::MathImulI32(_, _)
         | IntrinsicOp::MathClz32I32(_)
         | IntrinsicOp::ArrayLength(_)
