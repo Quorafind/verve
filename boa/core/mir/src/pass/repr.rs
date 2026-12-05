@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use crate::index::{Idx, InstId, ValueId};
-use crate::ir::{Def, Func, Op, Repr, TypeSet};
+use crate::index::{BlockId, Idx, InstId, ValueId};
+use crate::ir::{Def, Func, Inst, Op, Repr, Terminator, TypeSet, ValueData};
 use crate::pass::PassStats;
 use crate::pass::rewrite::{compact_func, replace_uses, resolve_root};
 use crate::verify::DomTree;
@@ -15,13 +15,15 @@ pub fn propagate_types_and_simplify_boxes(func: &mut Func) -> PassStats {
     if func.blocks.get(func.entry).is_none() {
         return stats;
     }
-    for _ in 0..4 {
+    for _ in 0..6 {
         let dom = DomTree::compute(func);
         stats.simplified += propagate_types_to_fixpoint(func, &dom);
+        let unboxed = unbox_tagged_block_params(func, &dom);
+        stats.simplified += unboxed;
         let (simplified, eliminated) = simplify_boxes_and_guards(func, &dom);
         stats.simplified += simplified;
         stats.eliminated += eliminated;
-        if simplified == 0 && eliminated == 0 {
+        if unboxed == 0 && simplified == 0 && eliminated == 0 {
             break;
         }
     }
@@ -305,4 +307,222 @@ fn simplify_boxes_and_guards(func: &mut Func, dom: &DomTree) -> (usize, usize) {
         compact_func(func, None);
     }
     (simplified, eliminated)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnboxKind {
+    Int32,
+    Float64,
+}
+
+fn unbox_tagged_block_params(func: &mut Func, dom: &DomTree) -> usize {
+    let mut in_edges: Vec<Vec<(BlockId, Vec<ValueId>)>> = vec![Vec::new(); func.blocks.len()];
+    for &bid in dom.rpo() {
+        func.blocks[bid].term.visit_edges(|dst, args| {
+            in_edges[dst.index()].push((bid, args.to_vec()));
+        });
+    }
+
+    let mut changed = 0usize;
+    for &bid in dom.rpo() {
+        let params = func.blocks[bid].params.clone();
+        if params.is_empty() || in_edges[bid.index()].is_empty() {
+            continue;
+        }
+        for (pidx, param) in params.into_iter().enumerate() {
+            if func.values[param].repr != Repr::Tagged {
+                continue;
+            }
+            let Some(kind) = detect_unboxable_param(func, param, pidx, &in_edges[bid.index()])
+            else {
+                continue;
+            };
+            apply_param_unbox(func, bid, param, pidx, kind);
+            changed += 1;
+        }
+    }
+    changed
+}
+
+fn detect_unboxable_param(
+    func: &Func,
+    param: ValueId,
+    pidx: usize,
+    edges: &[(BlockId, Vec<ValueId>)],
+) -> Option<UnboxKind> {
+    let mut kind: Option<UnboxKind> = None;
+    for (_, args) in edges {
+        let &arg = args.get(pidx)?;
+        if arg == param {
+            continue;
+        }
+        let arg_kind = match def_op(func, arg)? {
+            Op::BoxInt32(_) => UnboxKind::Int32,
+            Op::BoxFloat64(_) => UnboxKind::Float64,
+            _ => return None,
+        };
+        if let Some(prev) = kind {
+            if prev != arg_kind {
+                return None;
+            }
+        } else {
+            kind = Some(arg_kind);
+        }
+    }
+    kind
+}
+
+fn apply_param_unbox(func: &mut Func, bid: BlockId, param: ValueId, pidx: usize, kind: UnboxKind) {
+    let (new_repr, new_ty, box_op) = match kind {
+        UnboxKind::Int32 => (Repr::Int32, TypeSet::INT32, Op::BoxInt32(param)),
+        UnboxKind::Float64 => (Repr::Float64, TypeSet::DOUBLE, Op::BoxFloat64(param)),
+    };
+    let box_iid = func.insts.push(Inst {
+        op: box_op,
+        result: None,
+        fs: None,
+    });
+    let box_val = func.values.push(ValueData {
+        repr: Repr::Tagged,
+        ty: new_ty,
+        def: Def::Inst(box_iid),
+    });
+    func.insts[box_iid].result = Some(box_val);
+
+    // Rewrite every non-FrameState use of `param` to `box_val` first, then switch incoming edges
+    // to `bid` directly to the unboxed operands (turning self-loops `box_val` back into `param`).
+    let mut repls = HashMap::new();
+    repls.insert(param, box_val);
+    replace_uses_outside_frame_states(func, &repls, box_iid);
+
+    func.values[param].repr = new_repr;
+    func.values[param].ty = new_ty;
+    rewrite_incoming_edges_unboxed(func, bid, param, box_val, pidx, kind);
+    func.blocks[bid].insts.insert(0, box_iid);
+}
+
+fn rewrite_incoming_edges_unboxed(
+    func: &mut Func,
+    bid: BlockId,
+    param: ValueId,
+    box_val: ValueId,
+    pidx: usize,
+    kind: UnboxKind,
+) {
+    let unwrap = |f: &Func, v: ValueId| -> ValueId {
+        if v == box_val || v == param {
+            return param;
+        }
+        match def_op(f, v) {
+            Some(Op::BoxInt32(x)) if kind == UnboxKind::Int32 => *x,
+            Some(Op::BoxFloat64(x)) if kind == UnboxKind::Float64 => *x,
+            _ => v,
+        }
+    };
+    for src_idx in 0..func.blocks.len() {
+        let src_bid = BlockId::from_index(src_idx);
+        let mut updates: Vec<(usize, ValueId)> = Vec::new();
+        match &func.blocks[src_bid].term {
+            Terminator::Jump { target, args } if *target == bid => {
+                if let Some(&a) = args.get(pidx) {
+                    updates.push((0, unwrap(func, a)));
+                }
+            }
+            Terminator::Branch {
+                then_target,
+                then_args,
+                else_target,
+                else_args,
+                ..
+            } => {
+                if *then_target == bid
+                    && let Some(&a) = then_args.get(pidx)
+                {
+                    updates.push((0, unwrap(func, a)));
+                }
+                if *else_target == bid
+                    && let Some(&a) = else_args.get(pidx)
+                {
+                    updates.push((1, unwrap(func, a)));
+                }
+            }
+            Terminator::Switch {
+                cases,
+                default_target,
+                default_args,
+                ..
+            } => {
+                for (ci, (_, t, a)) in cases.iter().enumerate() {
+                    if *t == bid
+                        && let Some(&v) = a.get(pidx)
+                    {
+                        updates.push((ci, unwrap(func, v)));
+                    }
+                }
+                if *default_target == bid
+                    && let Some(&v) = default_args.get(pidx)
+                {
+                    updates.push((cases.len(), unwrap(func, v)));
+                }
+            }
+            _ => {}
+        }
+        apply_edge_updates(&mut func.blocks[src_bid].term, pidx, &updates);
+    }
+}
+
+fn apply_edge_updates(term: &mut Terminator, pidx: usize, updates: &[(usize, ValueId)]) {
+    if updates.is_empty() {
+        return;
+    }
+    match term {
+        Terminator::Jump { args, .. } => args[pidx] = updates[0].1,
+        Terminator::Branch {
+            then_args,
+            else_args,
+            ..
+        } => {
+            for &(slot, val) in updates {
+                if slot == 0 {
+                    then_args[pidx] = val;
+                } else {
+                    else_args[pidx] = val;
+                }
+            }
+        }
+        Terminator::Switch {
+            cases,
+            default_args,
+            ..
+        } => {
+            let n = cases.len();
+            for &(slot, val) in updates {
+                if slot == n {
+                    default_args[pidx] = val;
+                } else {
+                    cases[slot].2[pidx] = val;
+                }
+            }
+        }
+        Terminator::Return(_) | Terminator::Deopt { .. } => {}
+    }
+}
+
+fn replace_uses_outside_frame_states(
+    func: &mut Func,
+    repls: &HashMap<ValueId, ValueId>,
+    skip_inst: InstId,
+) {
+    let saved_fs = func.frame_states.clone();
+    let saved_allocs = func.allocations.clone();
+    replace_uses(func, repls);
+    // Restore FrameStates & VirtualObjects so deopt captures the unboxed param directly, and
+    // restore `skip_inst`'s operand back to the unboxed `param`.
+    func.frame_states = saved_fs;
+    func.allocations = saved_allocs;
+    let orig = *repls.keys().next().expect("single replacement");
+    match &mut func.insts[skip_inst].op {
+        Op::BoxInt32(v) | Op::BoxFloat64(v) => *v = orig,
+        _ => {}
+    }
 }

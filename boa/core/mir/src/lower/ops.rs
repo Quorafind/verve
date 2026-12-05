@@ -176,7 +176,17 @@ impl Lowerer<'_, '_> {
                 };
                 let res32 = self.b.ins().ireduce(I32, res64);
                 let back64 = self.b.ins().sextend(I64, res32);
-                let ok = self.b.ins().icmp(IntCC::Equal, res64, back64);
+                let mut ok = self.b.ins().icmp(IntCC::Equal, res64, back64);
+                if matches!(kind, I32Bin::Mul) {
+                    // Deoptimize on signed negative zero (`a * b == -0.0` when result is 0 and
+                    // either operand is negative).
+                    let is_zero = self.b.ins().icmp_imm_s(IntCC::Equal, res32, 0);
+                    let or_xy = self.b.ins().bor(x, y);
+                    let has_neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, or_xy, 0);
+                    let neg_zero = self.b.ins().band(is_zero, has_neg);
+                    let not_neg_zero = self.b.ins().icmp_imm_s(IntCC::Equal, neg_zero, 0);
+                    ok = self.b.ins().band(ok, not_neg_zero);
+                }
                 self.emit_guard_check(ok, fs_id, DeoptReason::Overflow)?;
                 Ok(res32)
             }

@@ -1,6 +1,8 @@
 //! Lowering of MIR guards, field/element memory operations, write barriers, and inline allocation.
 
-use boa_jit_abi::{HOLE_BITS, OBJECT_TAG, RuntimeFn, TAG_MASK, jit_context_offsets};
+use boa_jit_abi::{
+    ELEMENTS_DATA_OFFSET, HOLE_BITS, OBJECT_TAG, RuntimeFn, TAG_MASK, jit_context_offsets,
+};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{BlockArg, InstBuilder, Type, Value};
@@ -13,6 +15,9 @@ use super::{LowerError, Lowerer, OptVal, ValRes, jcx_offset, repr_to_clif};
 
 /// Byte offset of `ObjectHeader::slots` (`Member<SlotArray>`) in an object cell.
 const OBJECT_SLOTS_OFFSET: i32 = 8;
+/// Byte offset of `ElementsCell` data payload (`ELEMENTS_DATA_OFFSET`).
+const ELEMENTS_DATA_I32: i32 = 16;
+const _: () = assert!(ELEMENTS_DATA_OFFSET == 16);
 
 impl Lowerer<'_, '_> {
     pub(super) fn emit_guard_check(
@@ -84,10 +89,10 @@ impl Lowerer<'_, '_> {
 
         self.b.switch_to_block(check_hdr);
         let ptr = self.untag_pointer(v);
-        let (actual, exp) = (
-            self.load_t(I64, ptr, 0),
-            self.load_heap_ref(expected_shape)?,
-        );
+        let raw_hdr = self.load_t(I64, ptr, 0);
+        let actual = self.b.ins().band_imm_s(raw_hdr, -8);
+        let exp_raw = self.load_heap_ref(expected_shape)?;
+        let exp = self.untag_pointer(exp_raw);
         let ok = self.b.ins().icmp(IntCC::Equal, actual, exp);
         self.b.ins().brif(ok, cont_bb, &[], deopt_bb, &[]);
         self.b.switch_to_block(cont_bb);
@@ -115,7 +120,7 @@ impl Lowerer<'_, '_> {
         self.br_nz(ptr, check_byte, deopt_bb);
 
         self.b.switch_to_block(check_byte);
-        let valid = self.load_t(I8, ptr, 0);
+        let valid = self.load_t(I8, ptr, 8);
         self.br_nz(valid, cont_bb, deopt_bb);
         self.b.switch_to_block(cont_bb);
         Ok(None)
@@ -155,7 +160,7 @@ impl Lowerer<'_, '_> {
     }
     pub(super) fn lower_load_element(&mut self, obj: ValueId, idx: ValueId) -> ValRes {
         let addr = self.element_addr(obj, idx, 3)?;
-        Ok(self.load_t(I64, addr, 0))
+        Ok(self.load_t(I64, addr, ELEMENTS_DATA_I32))
     }
     pub(super) fn lower_store_element(
         &mut self,
@@ -169,7 +174,7 @@ impl Lowerer<'_, '_> {
             self.clif_val(val)?,
             self.element_addr(obj, idx, 3)?,
         );
-        self.store_wb(owner, stored, addr, 0, barrier);
+        self.store_wb(owner, stored, addr, ELEMENTS_DATA_I32, barrier);
         Ok(None)
     }
     fn store_wb(&mut self, owner: Value, val: Value, addr: Value, imm: i32, wb: bool) {
