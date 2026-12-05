@@ -76,18 +76,21 @@ impl RawGlobalSlot {
     }
 
     /// Returns the raw 8-byte aligned address of the underlying [`GlobalSlot`].
+    #[inline]
     #[must_use]
     pub fn addr(self) -> usize {
         self.0.as_ptr().expose_provenance()
     }
 
     /// Encodes this slot pointer into `OBJECT_TAG | addr` bits for an 8-byte NaN-boxed facade.
+    #[inline]
     #[must_use]
     pub fn to_tagged_object_bits(self) -> Option<u64> {
         RawValue::from_object_addr(self.addr()).map(RawValue::to_bits)
     }
 
     /// Decodes a `RawGlobalSlot` from `OBJECT_TAG | addr` bits produced by [`Self::to_tagged_object_bits`].
+    #[inline]
     #[must_use]
     pub fn from_tagged_object_bits(bits: u64) -> Option<Self> {
         let raw = RawValue::from_bits(bits);
@@ -103,6 +106,7 @@ impl RawGlobalSlot {
     /// # Panics
     ///
     /// Panics if the slot has already been released (`count == 0`) or the count overflows `u32`.
+    #[inline]
     pub fn inc_ref(self) {
         // SAFETY: `self` points to an immobile `GlobalSlot` owned by a live `GlobalSlab` chunk;
         // single-threaded interior mutability is mediated solely through `Cell`.
@@ -120,12 +124,14 @@ impl RawGlobalSlot {
     /// # Panics
     ///
     /// Panics if the slot's reference count is already `0`.
+    #[inline]
     #[must_use]
     pub fn dec_ref(self) -> u32 {
         release_slot(self.0, "RawGlobalSlot")
     }
 
     /// Returns the current reference count of this slot.
+    #[inline]
     #[must_use]
     pub fn ref_count(self) -> u32 {
         // SAFETY: `self` points to an immobile `GlobalSlot` inside an active `GlobalSlab` chunk.
@@ -133,6 +139,7 @@ impl RawGlobalSlot {
     }
 
     /// Reads the [`RawValue`] currently stored in this slot.
+    #[inline]
     #[must_use]
     pub fn get_raw(self) -> RawValue {
         // SAFETY: `self` points to an immobile `GlobalSlot` inside an active `GlobalSlab` chunk.
@@ -144,6 +151,7 @@ impl RawGlobalSlot {
     /// # Panics
     ///
     /// Panics if the slot has already been released (`count == 0`).
+    #[inline]
     pub fn set_raw(self, value: RawValue) {
         // SAFETY: `self` points to an immobile `GlobalSlot` inside an active `GlobalSlab` chunk.
         let slot = unsafe { self.0.as_ref() };
@@ -160,6 +168,7 @@ impl RawGlobalSlot {
 /// # Panics
 ///
 /// Panics if `slot` is freed or overflows `u32`.
+#[inline]
 #[must_use]
 pub fn clone_raw_global(slot: RawGlobalSlot) -> RawGlobalSlot {
     slot.inc_ref();
@@ -171,18 +180,21 @@ pub fn clone_raw_global(slot: RawGlobalSlot) -> RawGlobalSlot {
 /// # Panics
 ///
 /// Panics if `slot` already has reference count `0`.
+#[inline]
 #[must_use]
 pub fn drop_raw_global(slot: RawGlobalSlot) -> u32 {
     slot.dec_ref()
 }
 
 /// Reads the underlying [`RawValue`] currently stored inside `slot`.
+#[inline]
 #[must_use]
 pub fn raw_global_value(slot: RawGlobalSlot) -> RawValue {
     slot.get_raw()
 }
 
 /// Returns `true` if `a` and `b` refer to the same slot or currently store equal [`RawValue`]s.
+#[inline]
 #[must_use]
 pub fn raw_global_equals(a: RawGlobalSlot, b: RawGlobalSlot) -> bool {
     a == b || a.get_raw() == b.get_raw()
@@ -314,6 +326,7 @@ impl SlotChunk {
     }
 }
 
+#[inline]
 fn release_slot(ptr: NonNull<GlobalSlot>, kind: &str) -> u32 {
     // SAFETY: `ptr` points to an immobile `GlobalSlot` owned by a live `SlotChunk`;
     // single-threaded interior mutability is mediated solely through `Cell`.
@@ -323,25 +336,30 @@ fn release_slot(ptr: NonNull<GlobalSlot>, kind: &str) -> u32 {
     let next = cur - 1;
     slot.count.set(next);
     if next == 0 {
-        slot.value.set(RawValue::HOLE);
-        if slot.flags.get() == FLAG_LIVE {
-            slot.flags.set(FLAG_FREE);
-            // SAFETY: `ptr` lies inside a 4096-byte-aligned `SlotChunk` allocation; masking down
-            // to `CHUNK_ALIGN` aligns to `align_of::<SlotChunk>()` while preserving provenance, and
-            // `chunk.queue` stays valid even after `SlotTable` drops (leaked chunks retain their
-            // `Rc<FreedQueue>` with `alive == false`).
-            #[allow(clippy::cast_ptr_alignment)]
-            let chunk_ptr = ptr
-                .as_ptr()
-                .map_addr(|addr| addr & !(CHUNK_ALIGN - 1))
-                .cast::<SlotChunk>();
-            let queue = unsafe { &(*chunk_ptr).queue };
-            if queue.alive.get() {
-                queue.slots.borrow_mut().push(ptr);
-            }
-        }
+        release_slot_zero(ptr, slot);
     }
     next
+}
+
+#[cold]
+fn release_slot_zero(ptr: NonNull<GlobalSlot>, slot: &GlobalSlot) {
+    slot.value.set(RawValue::HOLE);
+    if slot.flags.get() == FLAG_LIVE {
+        slot.flags.set(FLAG_FREE);
+        // SAFETY: `ptr` lies inside a 4096-byte-aligned `SlotChunk` allocation; masking down
+        // to `CHUNK_ALIGN` aligns to `align_of::<SlotChunk>()` while preserving provenance, and
+        // `chunk.queue` stays valid even after `SlotTable` drops (leaked chunks retain their
+        // `Rc<FreedQueue>` with `alive == false`).
+        #[allow(clippy::cast_ptr_alignment)]
+        let chunk_ptr = ptr
+            .as_ptr()
+            .map_addr(|addr| addr & !(CHUNK_ALIGN - 1))
+            .cast::<SlotChunk>();
+        let queue = unsafe { &(*chunk_ptr).queue };
+        if queue.alive.get() {
+            queue.slots.borrow_mut().push(ptr);
+        }
+    }
 }
 
 /// Chunked immobile pool of [`GlobalSlot`] entries (used independently for strong and weak slots).
@@ -365,6 +383,7 @@ impl SlotTable {
         NonNull::new(ptr).expect("non-null GlobalSlot")
     }
 
+    #[inline]
     fn alloc(&mut self, value: RawValue) -> NonNull<GlobalSlot> {
         let reused = self.freed_queue.slots.borrow_mut().pop();
         let slot = if let Some(reused) = reused {
@@ -534,6 +553,7 @@ impl GlobalSlab {
         GlobalSlabPtr(NonNull::new(ptr).expect("non-null GlobalSlab"))
     }
 
+    #[inline]
     pub(crate) fn alloc(&self, value: RawValue) -> RawGlobalSlot {
         self.state.borrow_mut().alloc(value)
     }

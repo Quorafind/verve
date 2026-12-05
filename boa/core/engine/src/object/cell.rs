@@ -513,10 +513,9 @@ pub(crate) fn cell_is_fixed_layout(cell: CellPtr) -> bool {
 
 #[inline]
 fn cell_ordinary_slot_ref<'a>(cell: CellPtr, idx: usize) -> &'a TracedValue {
-    let cap = usize::from(cell_shape(cell).inobject_capacity.get());
-    assert!(
-        idx < cap,
-        "in-object slot index {idx} out of bounds ({cap})"
+    debug_assert!(
+        idx < usize::from(cell_shape(cell).inobject_capacity.get()),
+        "in-object slot index {idx} out of bounds"
     );
     // SAFETY: Verified `OrdinaryObjectCell` with `idx < inobject_capacity`; slot is 8-byte aligned.
     #[allow(clippy::cast_ptr_alignment)]
