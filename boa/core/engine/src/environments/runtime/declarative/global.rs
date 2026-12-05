@@ -1,11 +1,20 @@
+use std::cell::RefCell;
+
 use crate::{
     JsValue,
-    heap::{HeapRefCell, HeapVal},
+    heap::{HeapBox, HeapRefCell, HeapVal},
+    object::prototype::{HeapValidityCell, ValidityCell},
 };
-use boa_heap::Trace;
+use boa_heap::{CellPtr, Heap, RawValue, Trace};
+
+use super::DeclarativeEnvironment;
+
 #[derive(Debug, Trace)]
 pub(crate) struct GlobalEnvironment {
     bindings: HeapRefCell<Vec<Option<HeapVal>>>,
+    #[boa_heap(ignore)]
+    mutated: RefCell<Vec<bool>>,
+    slot_validities: HeapRefCell<Vec<Option<HeapValidityCell>>>,
 }
 
 impl GlobalEnvironment {
@@ -13,6 +22,8 @@ impl GlobalEnvironment {
     pub(crate) fn new() -> Self {
         Self {
             bindings: HeapRefCell::new(Vec::new()),
+            mutated: RefCell::new(Vec::new()),
+            slot_validities: HeapRefCell::new(Vec::new()),
         }
     }
 
@@ -30,12 +41,101 @@ impl GlobalEnvironment {
 
     /// Sets the binding value from the environment by index.
     ///
+    /// Overwriting an already-initialized slot marks it mutated and invalidates any T2
+    /// constant-folding [`ValidityCell`] attached to that slot.
+    ///
     /// # Panics
     ///
     /// Panics if the binding value is out of range.
     #[track_caller]
     pub(super) fn set(&self, index: u32, value: JsValue) {
-        self.bindings.borrow_mut()[index as usize] = Some(HeapVal::from_js_value(value));
+        let idx = index as usize;
+        let was_initialized = {
+            let mut bindings = self.bindings.borrow_mut();
+            let prev = bindings[idx].replace(HeapVal::from_js_value(value));
+            prev.is_some()
+        };
+        if was_initialized {
+            let mut mutated = self.mutated.borrow_mut();
+            if mutated.len() <= idx {
+                mutated.resize(idx + 1, false);
+            }
+            mutated[idx] = true;
+            drop(mutated);
+            if let Some(Some(vc)) = self.slot_validities.borrow().get(idx) {
+                vc.invalidate();
+            }
+        }
+    }
+
+    /// Ensures every initialized, never-overwritten global declarative slot has a live
+    /// [`ValidityCell`] so T2 snapshots can constant-fold global `const`/`class`/`let` reads.
+    pub(crate) fn ensure_const_validities(
+        owner: &HeapBox<DeclarativeEnvironment>,
+        heap: &mut Heap,
+    ) {
+        let needed: Vec<usize> = {
+            let Some(global) = owner.kind().as_global() else {
+                return;
+            };
+            let bindings = global.bindings.borrow();
+            let mutated = global.mutated.borrow();
+            let validities = global.slot_validities.borrow();
+            let mut out = Vec::new();
+            for (idx, slot) in bindings.iter().enumerate() {
+                if slot.is_some()
+                    && !mutated.get(idx).copied().unwrap_or(false)
+                    && !validities
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .is_some_and(HeapValidityCell::is_valid)
+                {
+                    out.push(idx);
+                }
+            }
+            out
+        };
+        if needed.is_empty() {
+            return;
+        }
+        let mut touched = false;
+        for idx in needed {
+            let vc = ValidityCell::new_in(heap);
+            let Some(global) = owner.kind().as_global() else {
+                return;
+            };
+            if global.mutated.borrow().get(idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let mut validities = global.slot_validities.borrow_mut();
+            if validities.len() <= idx {
+                validities.resize(idx + 1, None);
+            }
+            validities[idx] = Some(HeapValidityCell::from_cell_ptr(vc));
+            touched = true;
+        }
+        if touched {
+            owner.mark_dirty();
+        }
+    }
+
+    /// Zero-GC snapshot of a never-overwritten initialized global declarative slot.
+    pub(crate) fn const_slot_snapshot(&self, index: u32) -> Option<(RawValue, CellPtr)> {
+        let idx = index as usize;
+        if self.mutated.borrow().get(idx).copied().unwrap_or(false) {
+            return None;
+        }
+        let raw = self.bindings.borrow().get(idx)?.as_ref()?.raw();
+        if raw.is_hole() {
+            return None;
+        }
+        let vc = self
+            .slot_validities
+            .borrow()
+            .get(idx)?
+            .as_ref()?
+            .cell_ptr()?;
+        ValidityCell::is_valid_cell(vc).then_some((raw, vc))
     }
 
     /// Gets the bindings of this poisonable environment.

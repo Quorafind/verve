@@ -1585,3 +1585,78 @@ fn o4_navierstokes_multi_loop_osr_and_float_bitop_t2() {
         .expect("eager ns eval");
     assert_eq!(got_eager, expected);
 }
+
+#[test]
+fn o5_global_decl_const_folding_invalidation_and_reduce_overflow_recovery() {
+    let script = r#"
+        const C_ADD = 7;
+        let gMutable = 10;
+        class Boxed {
+            constructor(v) { this.v = v; }
+            get() { return this.v; }
+        }
+        function bumpGlobal() { gMutable = 100; }
+        function compute(n, trigger) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                acc += C_ADD + gMutable;
+                if (trigger && i === 5) bumpGlobal();
+            }
+            const b = new Boxed(acc);
+            return b.get();
+        }
+        let warm = 0;
+        for (let k = 0; k < 40; k++) warm += compute(8, false);
+        const midDeopt = compute(10, true);
+        const afterDeopt = compute(4, false);
+
+        // Closure-style map/filter/reduce crossing i32::MAX overflow in reduce.
+        const values = new Array(80000);
+        for (let i = 0; i < values.length; i++) values[i] = i;
+        const scale = 3;
+        const reduced = values
+            .map((v) => v * scale + 1)
+            .filter((v) => (v & 3) === 0)
+            .reduce((sum, v) => sum + v, 0);
+
+        // Sort numeric array crossing warmup into direct raw T2 batch.
+        const arr = new Array(200);
+        let x = 12345;
+        for (let i = 0; i < arr.length; i++) {
+            x = (x * 1103515245 + 12345) & 0x7fffffff;
+            arr[i] = x;
+        }
+        arr.sort((p, q) => p - q);
+
+        // Lazy finalizer stress: mix scalar-only objects and string-bearing objects/arrays.
+        const mix = [];
+        for (let i = 0; i < 400; i++) {
+            const o = { a: i, b: i * 2 };
+            if ((i & 3) === 0) o.a = 'str_' + i;
+            mix.push(o);
+        }
+
+        warm + "|" + midDeopt + "|" + afterDeopt + "|" + reduced + "|" + arr[0] + "|" + arr[199] + "|" + mix[100].a;
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o5 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o5 eval");
+    assert_eq!(got_def, expected);
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o5 eval");
+    assert_eq!(got_eager, expected);
+}

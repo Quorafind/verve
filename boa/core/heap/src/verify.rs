@@ -135,7 +135,11 @@ impl VerifyCtx<'_> {
                 let Some(sz) = self.verify_cell(cell, BLOCK_SIZE - off, false, false) else {
                     continue;
                 };
-                if cell.as_cell_ref().kind().finalize.is_some() {
+                if block.side.has_finalizer(off) {
+                    if cell.as_cell_ref().kind().finalize.is_none() {
+                        self.errors
+                            .push(VerifyError::InconsistentFinalizers(block.mem.base_addr()));
+                    }
                     expected_fin.insert(u16::try_from(off).expect("u16 offset"));
                 }
                 for line in off / LINE_SIZE..=(off + sz - 1) / LINE_SIZE {

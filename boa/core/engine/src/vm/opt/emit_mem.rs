@@ -3,7 +3,7 @@
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
-use boa_heap::{CellPtr, RawValue};
+use boa_heap::{CellPtr, RawValue, ValueTag, cell_ptr_from_raw_value};
 use boa_jit_abi::{
     CONTEXT_SLOTS_OFFSET, ELEMENTS_CAPACITY_OFFSET, FeedbackIcState, INOBJECT_SLOTS_OFFSET,
     OBJECT_ELEMENTS_OFFSET, OBJECT_SLOTS_OFFSET, RuntimeFn, SLOT_ARRAY_DATA_OFFSET,
@@ -137,9 +137,22 @@ pub(crate) enum IcPlan {
 const MAX_POLY_SHAPES: usize = 4;
 
 #[derive(Clone, Copy)]
+pub(crate) enum GlobalConstVal {
+    Raw(RawValue),
+    Object(CellPtr),
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum BindingMeta {
     GlobalDeclarative(u32),
-    StackDeclarative { env_idx: u32, slot_idx: u32 },
+    GlobalConst {
+        val: GlobalConstVal,
+        validity: CellPtr,
+    },
+    StackDeclarative {
+        env_idx: u32,
+        slot_idx: u32,
+    },
     Other,
 }
 
@@ -214,7 +227,7 @@ impl OptSnapshot {
                     .map(|o| o.cell_ptr())
             })
             .flatten();
-        let bindings = snapshot_bindings(code);
+        let bindings = snapshot_bindings(context, code);
         let global_object = context.global_object().cell_ptr();
         let (global_dict_slots, global_env_len) =
             snapshot_global_dict_slots(context, code, global_object);
@@ -255,12 +268,20 @@ impl OptSnapshot {
     }
 }
 
-fn snapshot_bindings(code: &CodeBlock) -> Vec<BindingMeta> {
+fn snapshot_bindings(context: &Context, code: &CodeBlock) -> Vec<BindingMeta> {
+    let env = context.vm.frame().realm.environment();
+    let global_env = (!env.poisoned()).then(|| env.kind().as_global()).flatten();
     code.bindings
         .iter()
         .map(|b| match b.scope() {
             BindingLocatorScope::GlobalDeclarative => {
-                BindingMeta::GlobalDeclarative(b.binding_index())
+                let idx = b.binding_index();
+                if let Some((raw, validity)) = global_env.and_then(|g| g.const_slot_snapshot(idx))
+                    && let Some(val) = global_const_val_from_raw(raw)
+                {
+                    return BindingMeta::GlobalConst { val, validity };
+                }
+                BindingMeta::GlobalDeclarative(idx)
             }
             BindingLocatorScope::Stack(env_idx) => BindingMeta::StackDeclarative {
                 env_idx,
@@ -269,6 +290,29 @@ fn snapshot_bindings(code: &CodeBlock) -> Vec<BindingMeta> {
             BindingLocatorScope::GlobalObject => BindingMeta::Other,
         })
         .collect()
+}
+
+fn global_const_val_from_raw(raw: RawValue) -> Option<GlobalConstVal> {
+    match raw.tag() {
+        ValueTag::Int32
+        | ValueTag::Float64
+        | ValueTag::Bool
+        | ValueTag::Null
+        | ValueTag::Undefined => Some(GlobalConstVal::Raw(raw)),
+        ValueTag::Object => cell_ptr_from_raw_value(raw).map(GlobalConstVal::Object),
+        _ => None,
+    }
+}
+
+fn raw_const_type_set(raw: RawValue) -> TypeSet {
+    match raw.tag() {
+        ValueTag::Int32 => TypeSet::INT32,
+        ValueTag::Float64 => TypeSet::DOUBLE,
+        ValueTag::Bool => TypeSet::BOOL,
+        ValueTag::Null => TypeSet::NULL,
+        ValueTag::Undefined => TypeSet::UNDEFINED,
+        _ => TypeSet::ANY_JS,
+    }
 }
 
 fn snapshot_inline_callees(
@@ -633,6 +677,21 @@ impl GraphCtx {
             .copied()
             .unwrap_or(BindingMeta::Other);
         match meta {
+            BindingMeta::GlobalConst { val, validity } => {
+                let v_ref = self.consts.intern(validity);
+                self.b.emit_void(Op::GuardValidity(v_ref), Some(fs));
+                let (v, ty) = match val {
+                    GlobalConstVal::Raw(raw) => {
+                        (self.c_val(ConstVal::Raw(raw)), raw_const_type_set(raw))
+                    }
+                    GlobalConstVal::Object(cell) => {
+                        let href = self.consts.intern(cell);
+                        (self.c_val(ConstVal::Heap(href)), TypeSet::OBJECT)
+                    }
+                };
+                self.set_reg(dst, v, ty);
+                Ok(())
+            }
             BindingMeta::GlobalDeclarative(slot_idx) => {
                 let idx_i32 = i32::try_from(slot_idx).map_err(|_| BuildFailure::Unsupported)?;
                 let idx_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(idx_i32)));

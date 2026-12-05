@@ -19,7 +19,7 @@ mod osr;
 pub(crate) mod runtime;
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) use direct::DirectT2Callback;
+pub(crate) use direct::{DirectT2Batch, DirectT2Callback};
 
 use std::ops::ControlFlow;
 
@@ -28,6 +28,7 @@ use crate::vm::CompletionRecord;
 
 #[cfg(target_arch = "x86_64")]
 use {
+    crate::environments::DeclarativeEnvironment,
     crate::heap::{HeapBox, HeapOptCell},
     crate::object::shape::v2::TempRoot,
     crate::vm::CodeBlock,
@@ -251,9 +252,12 @@ fn compile_and_install_t2(
     let fb_root = TempRoot::new(fb_cell);
     let base_root = TempRoot::new(base_code_cell);
 
-    // Ensure SFI exists before capturing raw `CellPtr`s into `built.consts` (zero GC afterward).
+    // Ensure SFI and global declarative const validities exist before capturing raw `CellPtr`s
+    // into `built.consts` (zero GC afterward).
     let sfi_cell = CodeBlock::shared_function_info_for_cell(cb_cell, &mut context.heap);
     let sfi_root = TempRoot::new(sfi_cell);
+    let global_env = context.vm.frame().realm.environment().clone();
+    DeclarativeEnvironment::ensure_global_const_validities(&global_env, &mut context.heap);
 
     let start = Instant::now();
     let cb = context.vm.frame().code_block.clone();
@@ -311,6 +315,8 @@ fn compile_and_install_osr(
 
     let sfi_cell = CodeBlock::shared_function_info_for_cell(cb_cell, &mut context.heap);
     let sfi_root = TempRoot::new(sfi_cell);
+    let global_env = context.vm.frame().realm.environment().clone();
+    DeclarativeEnvironment::ensure_global_const_validities(&global_env, &mut context.heap);
 
     let start = Instant::now();
     let cb = context.vm.frame().code_block.clone();

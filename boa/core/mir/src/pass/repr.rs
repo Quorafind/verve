@@ -273,7 +273,25 @@ fn classify_inst(
             }
             BoxAction::Keep
         }
-        ReprOp::Other => BoxAction::Keep,
+        ReprOp::Other => match func.insts[iid].op {
+            Op::StoreField(o, k, off, val, true) => {
+                let ty = eff_ty(r(val), base, refined);
+                if !ty.is_empty() && !ty.contains(TypeSet::OBJECT) {
+                    BoxAction::RewriteOp(Op::StoreField(o, k, off, val, false))
+                } else {
+                    BoxAction::Keep
+                }
+            }
+            Op::StoreElement(o, idx, val, true) => {
+                let ty = eff_ty(r(val), base, refined);
+                if !ty.is_empty() && !ty.contains(TypeSet::OBJECT) {
+                    BoxAction::RewriteOp(Op::StoreElement(o, idx, val, false))
+                } else {
+                    BoxAction::Keep
+                }
+            }
+            _ => BoxAction::Keep,
+        },
     }
 }
 

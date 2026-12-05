@@ -51,6 +51,9 @@ use super::osr::OSR_BUF_LEN;
 pub(super) const MAX_DEOPT_SLOTS: usize = 128;
 /// Maximum deoptimizations before marking a function `NO_SPECULATION` to prevent deopt loops.
 const MAX_DEOPTS_BEFORE_BAIL: u16 = 8;
+/// Maximum nested T2 frames on the native stack (via `CallGeneric` / `host_call_depth`) before
+/// yielding to the flat VM loop, preventing OS stack overflow on 1 MiB Windows threads.
+const MAX_T2_NATIVE_DEPTH: usize = 32;
 /// Maximum external RC leaves pinned per active T2 frame before soft-deoptimizing to drain them.
 const MAX_RC_PIN_POOL: usize = 64;
 
@@ -474,6 +477,8 @@ fn try_direct_t2_call(
     if opts.deopt_stress != DeoptStress::Off
         || context.vm.requests.is_some()
         || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
+        || context.vm.active_t2_safepoints.len() >= MAX_T2_NATIVE_DEPTH
+        || context.vm.host_call_depth >= MAX_T2_NATIVE_DEPTH
     {
         return None;
     }
@@ -894,6 +899,11 @@ struct OptLaunch {
 }
 
 fn validate_opt_launch(context: &Context, opt_cell: CellPtr) -> Option<OptLaunch> {
+    if context.vm.active_t2_safepoints.len() >= MAX_T2_NATIVE_DEPTH
+        || context.vm.host_call_depth >= MAX_T2_NATIVE_DEPTH
+    {
+        return None;
+    }
     let avail = context
         .runtime_limits()
         .recursion_limit()

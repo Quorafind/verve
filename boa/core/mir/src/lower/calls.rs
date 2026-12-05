@@ -169,13 +169,18 @@ impl Lowerer<'_, '_> {
     }
 
     pub(super) fn emit_write_barrier(&mut self, owner: Value, value: Value) {
-        let side_table = self.load_jcx_ptr(jit_context_offsets::SIDE_TABLE_BASE);
-        let (wb_bb, inv_bb, call_bb, cont_bb) = (
+        let is_obj = self.is_object_tag(value);
+        let (chk_bb, wb_bb, inv_bb, call_bb, cont_bb) = (
+            self.cold_block(),
             self.cold_block(),
             self.cold_block(),
             self.cold_block(),
             self.b.create_block(),
         );
+        self.b.ins().brif(is_obj, chk_bb, &[], cont_bb, &[]);
+
+        self.b.switch_to_block(chk_bb);
+        let side_table = self.load_jcx_ptr(jit_context_offsets::SIDE_TABLE_BASE);
         self.br_nz(side_table, wb_bb, cont_bb);
 
         self.b.switch_to_block(wb_bb);
