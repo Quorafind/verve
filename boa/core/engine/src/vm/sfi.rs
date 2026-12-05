@@ -181,6 +181,26 @@ impl SharedFunctionInfo {
         Self::from_cell(sfi_cell).tier.set(tier);
     }
 
+    /// Increments and returns the saturating deoptimization count recorded for this SFI.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn increment_deopt_count(sfi_cell: CellPtr) -> u16 {
+        let sfi = Self::from_cell(sfi_cell);
+        let next = sfi.deopt_count.get().saturating_add(1);
+        sfi.deopt_count.set(next);
+        next
+    }
+
+    /// Increments and returns the saturating T2 optimization attempt count for this SFI.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn increment_opt_attempts(sfi_cell: CellPtr) -> u16 {
+        let sfi = Self::from_cell(sfi_cell);
+        let next = sfi.opt_attempts.get().saturating_add(1);
+        sfi.opt_attempts.set(next);
+        next
+    }
+
     /// Updates `sfi_cell` in place after lazy compilation produces `compiled` and returns the
     /// possibly relocated `sfi_cell`.
     #[inline]

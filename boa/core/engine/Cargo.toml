@@ -91,9 +91,8 @@ xsum = ["dep:xsum"]
 # Native Backtraces
 native-backtrace = []
 
-# JIT compilation feature gate (legacy Cranelift baseline JIT retired in J4-1;
-# keeps `JitOptions` / `JitStats` compatibility surface until JIT v2 lands in J6).
-jit = []
+# JIT compilation feature gate (T1 baseline JIT + T2 SSA optimizing compiler).
+jit = ["dep:boa_mir"]
 
 [dependencies]
 tag_ptr.workspace = true
@@ -102,6 +101,7 @@ boa_interner.workspace = true
 boa_jit_abi.workspace = true
 boa_macros.workspace = true
 boa_masm.workspace = true
+boa_mir = { workspace = true, optional = true }
 boa_ast.workspace = true
 boa_parser.workspace = true
 boa_regex.workspace = true
