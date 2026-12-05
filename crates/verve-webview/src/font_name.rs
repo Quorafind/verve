@@ -80,9 +80,133 @@ pub fn family_names(bytes: &[u8]) -> Vec<String> {
     names
 }
 
+/// The weight and slant the font in `bytes` says it has (its `OS/2` table): what picks it out
+/// among the fonts of its family. 400 and upright when it does not say.
+pub fn own_style(bytes: &[u8]) -> (f32, bool) {
+    let Some((offset, _)) = table(bytes, b"OS/2") else {
+        return (400., false);
+    };
+    let weight = be16(bytes, offset + 4)
+        .filter(|weight| (1..=1000).contains(weight))
+        .map_or(400., f32::from);
+    // fsSelection: bit 0 italic, bit 9 oblique.
+    let italic = be16(bytes, offset + 62).is_some_and(|selection| selection & 0x0201 != 0);
+    (weight, italic)
+}
+
+/// `name` ids that say what family a font is in, or name the font after it: the family and the
+/// full and PostScript names, and the typographic and WWS families with their styles.
+const FAMILY_IDS: [u16; 7] = [1, 4, 6, 16, 17, 21, 22];
+const SUBFAMILY: u16 = 2;
+/// Unicode BMP, the encoding of Windows' strings.
+const UNICODE_BMP: u16 = 1;
+
+/// The font in `bytes` with `family` as its only family name: its `name` table's family, full
+/// and PostScript names become `family`, and the typographic and WWS families go, so a text
+/// system that finds fonts by family finds this one by `family` and nothing else does. Every
+/// other name (copyright, the names of a variable font's instances) stays. `None` for a
+/// collection, bytes that are not an OpenType font, or names too long to write back.
+pub fn renamed(bytes: &[u8], family: &str) -> Option<Vec<u8>> {
+    let (flavor, tables) = verve_dom::woff::sfnt_tables(bytes)?;
+    // (platform, encoding, language, id, the string's bytes)
+    let mut records: Vec<(u16, u16, u16, u16, Vec<u8>)> = Vec::new();
+    if let Some((_, name)) = tables.iter().find(|(tag, _)| tag == b"name") {
+        let count = usize::from(be16(name, 2)?);
+        let strings = usize::from(be16(name, 4)?);
+        for index in 0..count {
+            let field = |at: usize| be16(name, 6 + index * 12 + at);
+            let [platform, encoding, language, id, size, start] = [0, 2, 4, 6, 8, 10].map(field);
+            let (Some(platform), Some(encoding), Some(language), Some(id)) =
+                (platform, encoding, language, id)
+            else {
+                return None;
+            };
+            // A language given by tag (format 1) has no place in the format written here.
+            if FAMILY_IDS.contains(&id) || language >= 0x8000 {
+                continue;
+            }
+            let from = strings + usize::from(start?);
+            let text = name.get(from..from + usize::from(size?))?;
+            records.push((platform, encoding, language, id, text.to_vec()));
+        }
+    }
+    let utf16 =
+        |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+    for id in [FAMILY, 4, 6] {
+        records.push((WINDOWS, UNICODE_BMP, ENGLISH_US, id, utf16(family)));
+    }
+    if !records
+        .iter()
+        .any(|record| record.0 == WINDOWS && record.3 == SUBFAMILY)
+    {
+        records.push((
+            WINDOWS,
+            UNICODE_BMP,
+            ENGLISH_US,
+            SUBFAMILY,
+            utf16("Regular"),
+        ));
+    }
+    records.sort_by_key(|record| (record.0, record.1, record.2, record.3));
+    let count = u16::try_from(records.len()).ok()?;
+    let mut table = Vec::new();
+    table.extend(0u16.to_be_bytes());
+    table.extend(count.to_be_bytes());
+    table.extend(u16::try_from(6 + 12 * records.len()).ok()?.to_be_bytes());
+    let mut storage: Vec<u8> = Vec::new();
+    for (platform, encoding, language, id, text) in &records {
+        let start = u16::try_from(storage.len()).ok()?;
+        let size = u16::try_from(text.len()).ok()?;
+        for value in [*platform, *encoding, *language, *id, size, start] {
+            table.extend(value.to_be_bytes());
+        }
+        storage.extend(text);
+    }
+    table.extend(storage);
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = tables
+        .into_iter()
+        .filter(|(tag, _)| tag != b"name")
+        .map(|(tag, data)| (tag, data.to_vec()))
+        .collect();
+    tables.push((*b"name", table));
+    verve_dom::woff::write_sfnt(flavor, tables).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renamed_font_has_its_new_family_and_keeps_its_other_names() {
+        let font = font_with(&[
+            (3, ENGLISH_US, 1, "Brand"),
+            (3, ENGLISH_US, 2, "Bold"),
+            (3, ENGLISH_US, 16, "Brand Family"),
+            (1, 0, 1, "Mac Brand"),
+            (3, ENGLISH_US, 0, "Copyright"),
+            (3, ENGLISH_US, 256, "Instance"),
+        ]);
+        let font = renamed(&font, "verve-face-1").expect("a font");
+        assert_eq!(family_names(&font), ["verve-face-1"]);
+        let (_, tables) = verve_dom::woff::sfnt_tables(&font).unwrap();
+        let name = tables.iter().find(|(tag, _)| tag == b"name").unwrap().1;
+        let text = String::from_utf8_lossy(name);
+        let kept =
+            |word: &str| text.contains(&word.chars().flat_map(|c| ['\0', c]).collect::<String>());
+        assert!(kept("Copyright") && kept("Instance") && kept("Bold"));
+        assert!(!kept("Brand Family") && !kept("Mac Brand"));
+        assert!(renamed(b"ttcf and nothing else", "x").is_none());
+    }
+
+    #[test]
+    fn a_font_says_its_weight_and_slant_in_its_os2_table() {
+        let mut os2 = vec![0u8; 78];
+        os2[4..6].copy_from_slice(&700u16.to_be_bytes());
+        os2[62..64].copy_from_slice(&1u16.to_be_bytes());
+        let font = verve_dom::woff::write_sfnt(0x0001_0000, vec![(*b"OS/2", os2)]).unwrap();
+        assert_eq!(own_style(&font), (700., true));
+        assert_eq!(own_style(&[0; 12]), (400., false));
+    }
 
     /// A font of one table: `name`, with the records given as (platform, language, id, text).
     fn font_with(records: &[(u16, u16, u16, &str)]) -> Vec<u8> {

@@ -160,14 +160,13 @@ impl PageLayout {
             document.set_font_provider(Some(Box::new(move |font: FontData| {
                 let FontData {
                     family,
-                    weight,
-                    italic,
+                    face,
                     bytes,
                 } = font;
-                if !measurer.add_face(&family, weight, italic, bytes) {
+                if !measurer.add_face(&family, &face, bytes) {
                     return false;
                 }
-                fonts.borrow_mut().register_font(&family, weight, italic);
+                fonts.borrow_mut().register_font(&family, &face);
                 true
             })));
         }

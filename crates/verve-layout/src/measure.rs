@@ -8,10 +8,62 @@
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+pub use verve_dom::{FaceDescriptors, Slant};
+
 /// A font, as the measurer that resolved it names it: opaque, and good on any thread (GPUI's
 /// implementation keeps a `gpui::FontId` in it).
 #[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
 pub struct FontKey(pub u64);
+
+/// What text asks of a font beyond its families: its `font-weight`, `font-style` and
+/// `font-stretch`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FontRequest {
+    pub weight: f32,
+    pub slant: Slant,
+    /// The width, in percent of normal.
+    pub stretch: f32,
+}
+
+impl Default for FontRequest {
+    fn default() -> Self {
+        Self {
+            weight: 400.,
+            slant: Slant::Normal,
+            stretch: 100.,
+        }
+    }
+}
+
+impl FontRequest {
+    /// The request at `weight`, upright and of normal width.
+    pub fn weight(weight: f32) -> Self {
+        Self {
+            weight,
+            ..Self::default()
+        }
+    }
+
+    /// Whether it asks for a slanted face (italic or oblique).
+    pub fn slanted(&self) -> bool {
+        self.slant != Slant::Normal
+    }
+
+    /// The request as bits, for a key: equal requests, equal bits.
+    pub fn bits(&self) -> [u32; 4] {
+        let (kind, angle) = match self.slant {
+            Slant::Normal => (0, 0.),
+            Slant::Italic => (1, 0.),
+            Slant::Oblique(angle, _) => (2, angle),
+        };
+        [
+            self.weight.to_bits(),
+            kind,
+            angle.to_bits(),
+            self.stretch.to_bits(),
+        ]
+    }
+}
 
 /// What a font measures at one size, in CSS pixels.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -452,18 +504,18 @@ pub struct ShapedRun {
 /// What layout asks of whoever owns the fonts. Calls come from the renderer's thread; an
 /// implementation caches, because layout asks for the same run again after every change.
 pub trait TextMeasurer: Send + Sync + 'static {
-    /// The font a `font-family` list (already split) names at a weight and slant; when none of
-    /// them is found, the fallback chain's.
-    fn resolve(&self, families: &[String], weight: f32, italic: bool) -> FontKey;
+    /// The font a `font-family` list (already split) names for a weight, slant and width; when
+    /// none of them is found, the fallback chain's.
+    fn resolve(&self, families: &[String], request: FontRequest) -> FontKey;
     /// What `font` measures at `size`.
     fn metrics(&self, font: FontKey, size: f32) -> FontMetrics;
     /// `text` shaped in one font.
     fn shape(&self, text: &str, font: FontKey, size: f32) -> Arc<ShapedRun>;
     /// Takes the bytes of a face a page declared (`FontFace`, `@font-face`) to draw with as
-    /// `family`; answers whether they were a font it can use. The faces are the page's: another
-    /// page does not see the name. A measurer with no fonts at all takes any bytes, as
-    /// [`HeadlessMeasurer`] does.
-    fn add_face(&self, _family: &str, _weight: f32, _italic: bool, _bytes: Arc<[u8]>) -> bool {
+    /// `family`, for what its descriptors say; answers whether they were a font it can use. The
+    /// faces are the page's: another page does not see the name. A measurer with no fonts at all
+    /// takes any bytes, as [`HeadlessMeasurer`] does.
+    fn add_face(&self, _family: &str, _face: &FaceDescriptors, _bytes: Arc<[u8]>) -> bool {
         false
     }
     /// The measurer a page uses: its own faces, over what the measurer shares among pages (the
@@ -492,8 +544,8 @@ impl TextMeasurer for HeadlessMeasurer {
         self
     }
 
-    fn resolve(&self, _families: &[String], weight: f32, italic: bool) -> FontKey {
-        FontKey((u64::from(weight.round() as u32) << 1) | u64::from(italic))
+    fn resolve(&self, _families: &[String], request: FontRequest) -> FontKey {
+        FontKey((u64::from(request.weight.round() as u32) << 1) | u64::from(request.slanted()))
     }
 
     fn metrics(&self, _font: FontKey, size: f32) -> FontMetrics {
@@ -506,7 +558,7 @@ impl TextMeasurer for HeadlessMeasurer {
         }
     }
 
-    fn add_face(&self, _family: &str, _weight: f32, _italic: bool, _bytes: Arc<[u8]>) -> bool {
+    fn add_face(&self, _family: &str, _face: &FaceDescriptors, _bytes: Arc<[u8]>) -> bool {
         // No fonts to refuse a face: a headless page's fonts all load, and measure the same.
         true
     }
@@ -548,7 +600,7 @@ mod tests {
     #[test]
     fn headless_runs_are_half_an_em_a_character() {
         let measurer = HeadlessMeasurer;
-        let font = measurer.resolve(&["serif".into()], 400., false);
+        let font = measurer.resolve(&["serif".into()], FontRequest::default());
         let run = measurer.shape("héllo", font, 20.);
         assert_eq!(run.width, 50.);
         assert_eq!(run.glyphs.len(), 5);
@@ -562,10 +614,17 @@ mod tests {
     #[test]
     fn headless_fonts_differ_by_weight_and_slant() {
         let measurer = HeadlessMeasurer;
-        let plain = measurer.resolve(&[], 400., false);
-        assert_ne!(plain, measurer.resolve(&[], 700., false));
-        assert_ne!(plain, measurer.resolve(&[], 400., true));
-        assert_eq!(plain, measurer.resolve(&["a".into()], 400., false));
+        let plain = measurer.resolve(&[], FontRequest::default());
+        assert_ne!(plain, measurer.resolve(&[], FontRequest::weight(700.)));
+        let italic = FontRequest {
+            slant: Slant::Italic,
+            ..FontRequest::default()
+        };
+        assert_ne!(plain, measurer.resolve(&[], italic));
+        assert_eq!(
+            plain,
+            measurer.resolve(&["a".into()], FontRequest::default())
+        );
     }
 
     #[test]

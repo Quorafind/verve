@@ -113,10 +113,52 @@ pub struct RegisteredProperty {
     pub initial_value: Option<String>,
 }
 
+/// A `@font-face` rule: one face of a family, and where its font comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFaceRule {
+    /// Its descriptors as written, by lower-case name: `font-family`, `src`, `unicode-range`…
+    descriptors: Vec<(String, String)>,
+}
+
+impl FontFaceRule {
+    /// The rule whose body is `body`; `None` without a family or a source, which make no face.
+    fn parse(body: &str) -> Option<Self> {
+        let descriptors: Vec<(String, String)> = declarations(body)
+            .into_iter()
+            .map(|d| (d.name.to_ascii_lowercase(), d.value.trim().to_owned()))
+            .collect();
+        let rule = Self { descriptors };
+        (rule.descriptor("font-family").is_some() && rule.descriptor("src").is_some())
+            .then_some(rule)
+    }
+
+    /// The value of the descriptor `name` (lower case), the last given; `None` when absent or
+    /// empty.
+    pub fn descriptor(&self, name: &str) -> Option<&str> {
+        self.descriptors
+            .iter()
+            .rev()
+            .find(|(given, value)| given == name && !value.is_empty())
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Every descriptor, by lower-case name, in the order written.
+    pub fn descriptors(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.descriptors
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+}
+
 /// One stylesheet: a `<style>`'s text, an adopted sheet, the embedder's own.
 #[derive(Clone, Debug, Default)]
 pub struct Sheet {
     id: u64,
+    /// The address it was fetched from, which its `url()`s are relative to; `None` for one in the
+    /// page (a `<style>`, an adopted sheet), whose are relative to the document's.
+    base: Option<url::Url>,
+    /// Its `@font-face` rules, in order.
+    font_faces: Vec<Arc<FontFaceRule>>,
     pub(super) rules: Vec<Arc<Rule>>,
     /// Every layer it declares, by its full name (`a`, then `a.b`), in the order it declares
     /// them. A layer written without a name is `<n>`, `n` being its number in the sheet.
@@ -136,12 +178,30 @@ impl Sheet {
         parser.block(&strip_comments(text), &[], "");
         Self {
             id: NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed),
+            base: None,
+            font_faces: parser.font_faces,
             rules: parser.rules,
             layers: parser.layers,
             keyframes: parser.keyframes,
             properties: parser.properties,
             source,
         }
+    }
+
+    /// The sheet as fetched from `url`, which its `url()`s are relative to.
+    pub(crate) fn with_base(mut self, url: url::Url) -> Self {
+        self.base = Some(url);
+        self
+    }
+
+    /// The address its `url()`s are relative to, when it is not the document's.
+    pub(crate) fn base(&self) -> Option<&url::Url> {
+        self.base.as_ref()
+    }
+
+    /// Its `@font-face` rules, in order.
+    pub(crate) fn font_faces(&self) -> &[Arc<FontFaceRule>] {
+        &self.font_faces
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -215,6 +275,7 @@ struct SheetParser {
     layers: Vec<String>,
     keyframes: HashMap<String, Arc<Keyframes>>,
     properties: Vec<RegisteredProperty>,
+    font_faces: Vec<Arc<FontFaceRule>>,
     containers: Vec<ContainerQuery>,
     scopes: Vec<ScopeBound>,
     starting_depth: usize,
@@ -300,6 +361,12 @@ impl SheetParser {
             "property" => {
                 if let Some(reg) = parse_at_property(condition, body) {
                     self.properties.push(reg);
+                }
+            }
+            // A face is the page's whatever media it is under: it loads only when text uses it.
+            "font-face" => {
+                if let Some(rule) = FontFaceRule::parse(body) {
+                    self.font_faces.push(Arc::new(rule));
                 }
             }
             "container" => {

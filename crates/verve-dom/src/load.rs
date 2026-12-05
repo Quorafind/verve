@@ -523,6 +523,10 @@ impl Document {
     /// Takes what has arrived and moves the page on as far as it can go. Answers whether
     /// anything happened. The embedder calls it on its beat, and while [`Document::is_loading`].
     pub fn pump_loads(&self, runtime: &mut verve::Runtime) -> bool {
+        // The faces of the sheets' `@font-face` rules start loading when text can use them.
+        if let Err(error) = crate::bind::fonts::sync_css_faces(runtime.context()) {
+            verve::report(runtime.context(), &error);
+        }
         if !self.state.borrow().load.active {
             let has_pending = !self.state.borrow().load.waiting.is_empty()
                 || !self.state.borrow().load.inbox.borrow().is_empty();

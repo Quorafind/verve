@@ -16,7 +16,7 @@ use super::space::{Transform, WhiteSpace};
 use crate::cache::{LayoutCache, is_cacheable_text};
 use crate::display_list::{Border, DecorationKind, Rgba};
 use crate::fonts::{self, FontRegistry, Platform};
-use crate::measure::{FontKey, FontMetrics, TextMeasurer};
+use crate::measure::{FontKey, FontMetrics, FontRequest, Slant, TextMeasurer};
 use crate::paint_style::{Paint, border_side_width};
 use crate::shadow;
 use crate::value::{Dim, Units, length_percent, number, pixels, words};
@@ -370,13 +370,15 @@ fn from_reader(
         .unwrap_or([0., 0., 0., 1.]);
     let declared = fonts::split_families(reader.text_or("font-family", ""));
     let families = fonts::stack(reader.env.platform, &declared, lang, reader.env.registry);
-    let italic = matches!(
-        reader
-            .text_or("font-style", "normal")
-            .split_whitespace()
-            .next(),
-        Some("italic" | "oblique")
-    );
+    let request = FontRequest {
+        weight,
+        slant: Slant::parse(reader.text_or("font-style", "normal")),
+        stretch: reader
+            .text("font-stretch")
+            .or_else(|| reader.text("font-width"))
+            .and_then(verve_dom::stretch_percent)
+            .unwrap_or(100.),
+    };
     let wrap = reader
         .text("overflow-wrap")
         .filter(|text| *text != "normal")
@@ -389,7 +391,7 @@ fn from_reader(
         overflow_wrap = OverflowWrap::Anywhere;
         word_break = "normal";
     }
-    let font = reader.env.measurer.resolve(&families, weight, italic);
+    let font = reader.env.measurer.resolve(&families, request);
     let own_decorations = decorations(reader, color);
     let own_shadows = text_shadows(reader, color);
     let default_paint = Arc::new(TextPaint {

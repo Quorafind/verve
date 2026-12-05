@@ -705,7 +705,11 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
             super::platform::set_adopted_sheets(node_of(this)?, "Document", &arg(args, 0), cx)
         }),
     ),
-    ("fonts", Some(|_, _, cx| super::fonts::font_set(cx)), None),
+    (
+        "fonts",
+        Some(|_, _, cx| super::fonts::document_fonts(cx)),
+        None,
+    ),
     (
         "timeline",
         Some(|_, _, cx| {

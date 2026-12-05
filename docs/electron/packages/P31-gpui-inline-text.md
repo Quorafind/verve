@@ -104,7 +104,9 @@ trait TextMeasurer { /* … */
 }
 // verve-dom：字体字节到手（`new FontFace(f, buffer)` 立即；`new FontFace(f, 'url(..)')` 在 `load()` 取回后）时，先问宿主的字体钩子，
 // 钩子答 true 才把 face 置为 loaded，答 false 置为 error：
-pub struct FontData { pub family: String, pub weight: f32, pub italic: bool, pub bytes: Arc<[u8]> }
+pub struct FontData { pub family: String, pub face: FaceDescriptors, pub bytes: Arc<[u8]> }
+// 描述符：字重范围、倾斜（normal / italic / oblique 角度范围）、宽度范围（%）、unicode-range（空 = 全部）；反写的范围已理顺。
+pub struct FaceDescriptors { pub weight: [f32; 2], pub slant: Slant, pub stretch: [f32; 2], pub unicode_range: Vec<RangeInclusive<u32>> }
 pub type FontProvider = Box<dyn Fn(FontData) -> bool>;
 impl Document {
     pub fn set_font_provider(&self, provider: Option<FontProvider>);
@@ -114,8 +116,9 @@ impl Document {
 ```
 
 `PageLayout` 装的钩子：`measurer.add_face(..)`，成功则 `LayoutEngine::register_font(..)`（下一次 `update` 整体重排）并让文档的布局失效；
-`loaded`/`document.fonts.ready` 在钩子返回之后才 resolve，所以脚本在 `ready` 之后量到的宽度已经是新字体的。只支持 ttf/otf；woff/woff2 的字节注册失败，face 置为 `error`。
-样式表里的 `@font-face` 规则 verve-dom 还没有读（P22 的），只有脚本的 `FontFace` 对象走这条通道。
+`loaded`/`document.fonts.ready` 在钩子返回之后才 resolve，所以脚本在 `ready` 之后量到的宽度已经是新字体的。ttf/otf 原样交出；
+woff/woff2 由 verve-dom 先解成 OpenType 再交给钩子（`woff.rs`，见下）；EOT、SVG 字体不选。样式表里的 `@font-face` 规则也走这条通道
+（`bind/fonts.rs` 的 `sync_css_faces`：规则成为 `document.fonts` 里的 face，文字用得到时才加载）。
 
 ## 规则
 
@@ -212,12 +215,12 @@ verve-dom：`Document::selection_boundaries(&self, runtime) -> Option<(Boundary,
 - 夹具 `tests/electron/apps/text/`：段落、标题、列表、代码块、链接、中英混排、RTL 一段；截图与真实 Electron 对比，
   每行基线位置差 ≤ 2px、行数一致（文字像素本身不比，字体渲染不同）。
 - 脚本 `document.createRange()` 选中一个跨行 `<span>`，`range.getClientRects().length === 2`。
-- `@font-face` 加载一个 woff2 以外的 ttf 字体（woff2 解码 v1 不做，见"不做"），`document.fonts.ready` 后测得宽度变化。
+- `@font-face` 加载一个 ttf / woff / woff2 字体，`document.fonts.ready` 后测得宽度变化。
 
 ## 不做
 
-完整双向算法、竖排、`ruby`、`hyphens: auto`、`text-shadow` 模糊、`font-display` 除 swap 外的值、woff/woff2 解码
-（若需要，P20 加 `woff2` 解码后交来 ttf 字节；记录在 P41）、`initial-letter`、标点挤压与行尾悬挂。
+完整双向算法、竖排、`ruby`、`hyphens: auto`、`text-shadow` 模糊、`font-display` 除 swap 外的值、WOFF2 字体集合、
+网页字体之间按缺字回退（GPUI 的回退只认系统字体）、`initial-letter`、标点挤压与行尾悬挂。
 
 ## 状态
 
@@ -352,11 +355,20 @@ cargo clippy --locked -p verve-layout -p verve-dom -p verve-electron --all-targe
   命中（点 → 文本位置）是 `text_position_at`（第一阶段），现在绑到 `document.caretRangeFromPoint` 与 `document.caretPositionFromPoint`（`bind/caret.rs`）；**鼠标拖选等 P32 转发指针**，到时 P32 调 `Document::text_position_at` 设选区即可。
 - **`@font-face` 通道**：见上面的契约：渲染器线程直接 `add_fonts`（不加 `FromRenderer::Font`/`FontsChanged`，P02 表里那一行划掉了）。`Document::set_font_provider`（verve-dom）在字节到手时（`new FontFace(f, buffer)`，或 `load()` 取回 `url()` 后的 `settle_font_bytes`）问宿主，
   答 true 才 `loaded`；`PageLayout` 的钩子 = `measurer.add_face` + `LayoutEngine::register_font` + 让文档的布局失效，`document.fonts.ready` 在这之后 resolve，所以之后量到的宽度是新字体的。
-  GPUI 的 `add_fonts` 按字体自己 name 表的族名登记：`add_face` 读字节里的 `name` 表（`font_name.rs`：nameID 16，没有就 1；Windows 平台、UTF-16BE；美国英语在前），逐个问文字系统“有没有这个族”，取第一个有的；都没有就返回 false，**不会把能用的面换成解析不到的名字**。
-  同一份字节（页面重载、另一页）按字节的哈希只 `add_fonts` 一次；同一别名的第二个字重/斜体（常规 + 粗体）各自登记，`resolve` 按字重与斜体取最近的。别名表（CSS 族名 → 字体面）是**页面自己的**：`Hub` 经 `TextMeasurer::for_page()` 给每个页面一个测量器，页面之间共用文字系统与缓存（`resolved` 按替换后的名字键，`runs` 按 (字体, 字号, 文本)），所以页面 B 的 `font-family: Brand` 看不到页面 A 的 `Brand`，A 注册也不清别人的缓存。
-  **做不到的**：`add_fonts` 进的是 app 共用的 `TextSystem`，是全局的、撤不掉：字体字节一经任何页面声明就留在 app 的字体集里，内部族名与系统已装的族同名（如 Consolas）时，DirectWrite 先搜自定义集合，所以这个面对**所有页面**盖过系统同名族；`delete`/`clear` 一个 `FontFace` 不会反注册它。
+  GPUI 的 `add_fonts` 按字体自己 name 表的族名登记，所以 `add_face` 先把字节的 `name` 表改写成一个独有的族名 `verve-face-<字节哈希>`（`font_name::renamed`：
+  族名、全名、PostScript 名换掉，typographic / WWS 族名去掉，其余名字——版权、可变字体实例名——留着），再 `add_fonts`、问文字系统有没有这个族；没有就返回 false，
+  **不会把能用的面换成解析不到的名字**。改不了名的（字体集合 ttc）照旧按自己的族名登记（nameID 16，没有就 1）。字体自己 `OS/2` 的字重与斜体用来在 GPUI 里点名这个字体。
+  同一份字节（页面重载、另一页）按字节的哈希只 `add_fonts` 一次。同一别名下的面按描述符各自登记（描述符全同的后来者替换前者），`resolve(families, FontRequest)` 用
+  CSS Fonts 4 §5.2 的匹配（`verve_layout::fonts::matching`：先宽度、再倾斜（含 oblique 角度）、再字重，各按标准的先后顺序）选面；只差 `unicode-range` 的几个面合成一个，
+  后声明的先试。栈里有带 `unicode-range` 的面时，`shape` 逐字符取栈里第一个覆盖它的字体分段排版（GPUI 一行多个 `TextRun`），每段的回退是它后面的已装族；
+  行的上下沿取第一个覆盖空格的字体（CSS 的 first available font）。没有 `unicode-range` 的栈照旧：首个字体 + 懒挂的回退。
+  **GPUI 的回退只在系统字体集里找**（`generate_font_fallbacks` 用 system collection），所以网页字体之间按“缺字”回退做不到，只按 `unicode-range` 分。别名表（CSS 族名 → 字体面）是**页面自己的**：`Hub` 经 `TextMeasurer::for_page()` 给每个页面一个测量器，页面之间共用文字系统与缓存（`resolved` 按替换后的名字键，`runs` 按 (字体, 字号, 文本)），所以页面 B 的 `font-family: Brand` 看不到页面 A 的 `Brand`，A 注册也不清别人的缓存。
+  **做不到的**：`add_fonts` 进的是 app 共用的 `TextSystem`，是全局的、撤不掉：字体字节一经任何页面声明就留在 app 的字体集里，`delete`/`clear` 一个 `FontFace` 不会反注册它。
+  因为改了独有的族名，它不再盖过系统同名族（以前 Consolas 的副本会对所有页面盖过已装的 Consolas）；ttc 照旧会。WPT 跑测程序的 `--install-fonts` 要的正是“像已装的一样”，
+  走 `GpuiMeasurer::install_font`（不改名）。
   “某个族系统有没有”由文字系统自己答（`resolve_font` 不落到回退即有），按名字缓存：`Microsoft YaHei`、`SimSun`、`SimHei` 这类在中文系统里本地化名为“微软雅黑”等的族不再被丢掉。
-  只有 ttf/otf（woff/woff2 的字节 `add_fonts` 不收，face 置为 `error`）；样式表里的 `@font-face` 规则 verve-dom 还没读（P22），只有脚本的 `FontFace` 走这条通道。
+  WOFF / WOFF2：verve-dom 的 `woff.rs` 按 W3C 格式解包（WOFF 每表 zlib；WOFF2 一个 Brotli 流，还原 `glyf`/`loca`/`hmtx` 变换），WOFF2 字体集合不收；
+  与 fontTools 对过 WPT 里全部 114 个 woff/woff2（逐表、逐字形）。坏文件是错误不是 panic，face 置为 `error`。
 - **测试**（全部没有跑过）：`verve-layout --test text_paint`（无头：字形、装饰、行内盒、选区、顺序、裁剪）；`verve-gpui --lib`（plan 的 Glyphs/Decoration）；`verve-dom --test fonts`/`layout_provider`（字体钩子、caret、选区端点）；
   `verve-gpui --test text`（Windows 真字体、无窗口：混排每个字形有宽度且无缺字、YaHei UI 为中文回退、Chromium 的行高/基线/宽度/sub/sup、注册的面改变宽度）；`--test text_fixture`（夹具的每个块的行数与每行上下沿、块的位置与高度，与 Chromium 差 ≤ 2px）；
   两个 `#[ignore = "opens real windows"]`：夹具的 `--screenshot`（只验退出码与尺寸）与 `text-2000` 的帧时间（p95 < 4 ms，release）。夹具与 Electron 的基准：`tests/electron/apps/text/`（`expected-chromium.json` 与 `.png`，`VERVE_TEXT_JSON=… VERVE_TEXT_PNG=… electron tests/electron/apps/text` 重做）。

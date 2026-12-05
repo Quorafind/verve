@@ -63,6 +63,7 @@ mod state;
 mod storage;
 mod update;
 mod window_state;
+pub mod woff;
 mod world;
 
 pub use layout_provider::{
@@ -71,7 +72,10 @@ pub use layout_provider::{
     PositionProvider, RangeProvider, SvgBox, SvgProvider,
 };
 pub use update::{Changes, Update};
-pub use window_state::{Align, FontData, FontFaceId, FontOutcome, FontProvider, ScrollRequest};
+pub use window_state::{
+    Align, FaceDescriptors, FontData, FontFaceId, FontOutcome, FontProvider, ScrollRequest, Slant,
+    stretch_percent,
+};
 
 use std::cell::{Ref, RefCell};
 use std::collections::HashSet;
