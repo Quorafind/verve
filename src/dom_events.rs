@@ -32,8 +32,8 @@ use boa_gc::{Gc, GcRefCell};
 
 mod abort;
 mod hooks;
+mod host;
 mod host_event;
-mod legacy;
 mod worlds;
 
 pub(crate) use host_event::{address_event, finish_event};
@@ -41,7 +41,7 @@ pub(crate) use host_event::{address_event, finish_event};
 use abort::{SIGNAL_ACCESSORS, SIGNAL_METHODS, SIGNAL_STATICS};
 pub(crate) use abort::{abort, iterate, new_signal};
 pub use hooks::{EventParent, EventScope, is_composed, set_event_parent, set_event_scope};
-pub use legacy::legacy_host_target;
+pub use host::{hold, host_id, host_target, host_target_beside, keep, kept, legacy_host_target};
 pub use worlds::{Counterpart, set_world_counterpart};
 
 use crate::native::{arg, arg_text, closure, get, hidden, js_text, object, text_of, type_error};
@@ -99,6 +99,8 @@ pub(crate) enum Kind {
     Host {
         id: u64,
         held: Vec<JsObject>,
+        /// The objects `[SameObject]` attributes answer, by attribute (see [`kept`]).
+        kept: Vec<host::Kept>,
     },
 }
 
@@ -1503,49 +1505,6 @@ pub fn set_trusted(event: &JsValue, trusted: bool) -> JsResult<()> {
 /// Whether a listener called `preventDefault` on `event` (when it could).
 pub fn default_prevented(event: &JsValue) -> JsResult<bool> {
     with_event(event, |state| state.canceled)
-}
-
-/// A new target on `prototype` that a host knows by `id` — a node of its document. See
-/// [`host_id`] and [`hold`].
-pub fn host_target(prototype: JsObject, id: u64) -> JsObject {
-    JsObject::from_proto_and_data(prototype, host_data(id, None))
-}
-
-/// [`host_target`] for a node that has an object in another world already: `sibling`, which the
-/// new one shares its listeners with, as every world's objects for a node hear the same events.
-pub fn host_target_beside(prototype: JsObject, id: u64, sibling: &JsObject) -> JsObject {
-    JsObject::from_proto_and_data(prototype, host_data(id, Some(sibling)))
-}
-
-/// A host target's data: its own listeners, or those of `sibling`, its node's object in another
-/// world.
-fn host_data(id: u64, sibling: Option<&JsObject>) -> TargetData {
-    let kind = Kind::Host {
-        id,
-        held: Vec::new(),
-    };
-    match sibling.and_then(|sibling| sibling.downcast_ref::<TargetData>()) {
-        Some(sibling) => sibling.sharing(kind),
-        None => TargetData::new(kind),
-    }
-}
-
-/// The number a host target was made with, when `object` is one.
-pub fn host_id(object: &JsObject) -> Option<u64> {
-    let data = object.downcast_ref::<TargetData>()?;
-    match &*data.kind.borrow() {
-        Kind::Host { id, .. } => Some(*id),
-        _ => None,
-    }
-}
-
-/// Changes what a host target keeps alive with it. Does nothing for any other object.
-pub fn hold(object: &JsObject, f: impl FnOnce(&mut Vec<JsObject>)) {
-    if let Some(data) = object.downcast_ref::<TargetData>()
-        && let Kind::Host { held, .. } = &mut *data.kind.borrow_mut()
-    {
-        f(held);
-    }
 }
 
 /// Makes the global object an event target — the window: `addEventListener` called on it (or
